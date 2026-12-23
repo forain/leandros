@@ -1,6 +1,6 @@
 # M9 Venus-decisive verification on the Linux box (2026-08-06)
 
-Lane I. Box `forain@172.16.158.150`, `/home/forain/Projects/leandros`, branch
+Lane I. Box `user@192.0.2.150`, `~/Projects/leandros`, branch
 `main` at `0df1810` ("drm: honour the host's requested blob cacheability").
 EndeavourOS, QEMU 11.0.1, virglrenderer 1.3.0, Mesa 26.1.3, host GPU
 AMD Ryzen 9 7950X iGPU (RADV RAPHAEL_MENDOCINO).

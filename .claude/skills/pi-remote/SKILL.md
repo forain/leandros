@@ -24,6 +24,11 @@ How it works
   entered with `kexec -l ... --reuse-cmdline; kexec -e` (firmware cmdline kept).
 - `kernel` is the rpi5 `target/final-aarch64/kernel-direct` ELF (not
   kernel.img); `pi-deploy` refuses an ELF whose lowest PT_LOAD is not 0x200000.
+- `pi-deploy` refuses, before it uploads anything, when the kernel needs login
+  ids and the Pi's `/bin/greetd` lacks the string `loginuid`: the desktop would
+  have no keyboard or mouse. Update the root first:
+  `./scripts/build-all.sh --arch aarch64 && python3 scripts/remote.py pi-sync`,
+  then build with `--rpi5` and deploy again.
 - Slots: `trial` = last deployed; `good` = promoted; `prev` = the good before.
   `pi-promote` only works while the running kernel was kexec'd from `trial`.
 - Recovery: power-cycle. The firmware boots the card's kernel.img (the

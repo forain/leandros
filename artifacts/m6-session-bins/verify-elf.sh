@@ -1,7 +1,7 @@
 #!/bin/sh
 # Verify a target ELF: ET_DYN, PT_INTERP, DT_NEEDED closure against merged sysroot.
 # Usage: verify-elf.sh <arch> <elf>
-S3=/Users/forain/code/leandros-artifacts/m3-gl-stack/sysroot
+S3=$HOME/code/leandros-artifacts/m3-gl-stack/sysroot
 RE=/opt/homebrew/opt/llvm/bin/llvm-readelf
 arch="$1"; elf="$2"; S=$S3-$arch
 echo "===== $elf ($arch) ====="

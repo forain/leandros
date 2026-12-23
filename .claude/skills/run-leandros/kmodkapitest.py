@@ -4,7 +4,7 @@
 The module-API self test (kernel/src/ktest.rs t_kmodkapi: the kapi_* exports, registry records, gates) runs in the
 kernel when `ktest=kmodkapi` is on the command line. This boots a clone of the Limine image with that knob and
 requires `[KTEST] {KT} PASS` in the console log, no `[KTEST] ... FAIL` line and no `[WDOG]` tick warning.
-Opt-in suite (`runtests.py <arch> kmodkapi --suite kmodkapi`), not in the default run.
+Suite `runtests.py <arch> kmodkapi --suite kmodkapi`, and part of the default run.
 Usage: LEANDROS_RUN_ID=<lane> python3 kmodkapitest.py [aarch64|x86_64]
 """
 import os, re, shutil, subprocess, sys, tempfile, time

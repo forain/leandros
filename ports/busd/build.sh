@@ -50,6 +50,7 @@ VERSION=0.5.0
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$HERE/.work"
 PKG="$HERE/../dbus/session-pkg"
+# Images are staged in a tree of their own: scripts/m5-ship-dir.sh. Only a run by hand writes into the shared one.
 SHIP="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}"
 SRC="$WORK/busd-$VERSION"
 

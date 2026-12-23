@@ -1,5 +1,7 @@
 # Kernel Wave K2 — Event-Loop Layer, Design
 
+> **Record.** Built, then extended by tagged and keyed wakes and a ready list. inotify became a full implementation, not a stub. Current description: [Event loop](../kernel/event-loop.md).
+
 Scope: make epoll/poll/select actually *block* on a waitqueue instead of yield-spinning;
 add signalfd4, inotify stubs; fix /proc/self/exe. Consumers: tokio/mio (working via
 busy-poll today), calloop/Smithay (M4-M5), and a compositor + D-Bus + a dozen clients.

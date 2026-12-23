@@ -93,11 +93,9 @@ case ":$PATH:" in *:/bin:*)     : ;; *) PATH="$PATH:/bin"     ;; esac
 export PATH
 
 # ---- system D-Bus alias -----------------------------------------------------
-# LeandrOS runs no system D-Bus broker (no systemd, no logind/locale1/upower).
-# Alias the system bus to the session bus so zbus Connection::system() gets a
-# working connection: the system *services* are still absent, and every COSMIC
-# component degrades per-name (a warn, a never-firing signal stream) — the
-# graceful path they already implement for minimal distros. Without this,
+# The session does not use the real system bus (/run/dbus/system_bus_socket,
+# docs/desktop/session.md). Alias the system bus to the session bus so zbus
+# Connection::system() finds the services that are activated there. Without this,
 # Connection::system() fails at connect() and cosmic-settings-daemon's theme
 # watcher errors out and retries in a loop (it needs watch_time_changes(),
 # which opens a system-bus connection). The session busd listens on the fixed
@@ -195,12 +193,9 @@ export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 # NULL-transfer crash at first scanout (root-caused in M5f). --no-xwayland avoids
 # that path entirely.
 #
-# dbus-run-session and this launcher are POSIX-sh SCRIPTS. The LeandrOS kernel
-# execve()s ELF only -- it has NO "#!"-shebang binfmt -- so a script can never be
-# exec'd directly; it must be handed to the shell as an argument. brush is
-# installed as /bin/sh, so we invoke dbus-run-session as `sh <script>` rather
-# than relying on shebang interpretation. (This launcher itself is likewise run
-# as `sh /bin/start-cosmic-leandros`.)
+# dbus-run-session and this launcher are POSIX-sh SCRIPTS and are run as
+# `sh <script>` (brush is installed as /bin/sh). That dates from a kernel without
+# "#!" support, which it has now.
 # FULL PATHS for every binary brush itself exec's: brush's exec PATH-search does
 # NOT fall through /usr/bin→/bin, so a bare `cosmic-session` fails even though it
 # is on PATH. cosmic-session (/bin) and cosmic-comp (/bin) are addressed by

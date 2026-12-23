@@ -48,8 +48,8 @@ Files:
 ## 2. Pull + disassemble (Mac; iasl is installed at /opt/homebrew/bin/iasl)
 ```sh
 # under $SP/lock.sh laptop, laptop on a trial built from lane/lapdsdt (merge main first, INTEL=1)
-for t in $(ssh root@172.16.149.179 ls /sys/firmware/acpi/tables); do
-  ssh root@172.16.149.179 cat /sys/firmware/acpi/tables/$t > $SP/acpi/$t.dat; done
+for t in $(ssh root@192.0.2.179 ls /sys/firmware/acpi/tables); do
+  ssh root@192.0.2.179 cat /sys/firmware/acpi/tables/$t > $SP/acpi/$t.dat; done
 cd $SP/acpi && iasl -e SSDT*.dat -d DSDT.dat   # -> DSDT.dsl
 ```
 (Use the remote.py pull/run helpers from the laptop-remote-debug skill if plain ssh as root is not set up.) Check that

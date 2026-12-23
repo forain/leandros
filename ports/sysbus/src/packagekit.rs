@@ -11,10 +11,12 @@
 //!   service user and never write anything. package_id is
 //!   `name;version;arch;installed:alpine` or `...;available:alpine`.
 //! * Write operations (RefreshCache, InstallPackages, RemovePackages,
-//!   UpdatePackages) exec the set-user-ID-root `/usr/libexec/leandros-pk-helper`
-//!   (src/bin/leandros-pk-helper.rs): it authorises the real uid (root or the
-//!   wheel group), validates names and runs /usr/sbin/apk. A refusal (exit
-//!   77) becomes ErrorCode not-authorized.
+//!   UpdatePackages) need root: `/usr/libexec/leandros-pk-helper`
+//!   (src/bin/leandros-pk-helper.rs) validates names and runs /usr/sbin/apk.
+//!   A facade that runs as root starts it; otherwise the user is asked for the
+//!   password, for each change, and sudo starts it (src/pkauth.rs). Refreshing
+//!   the package lists needs no password (/etc/sudoers). A refusal becomes
+//!   ErrorCode not-authorized, a second change at the same time cannot-get-lock.
 //! * InstallFiles and GetDetailsLocal answer ErrorCode not-supported and
 //!   Finished(failed). Nothing pretends to succeed.
 //!
@@ -27,7 +29,6 @@
 //! One stderr line per transaction (role, args, result) is the audit log.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,7 @@ const NAME: &str = "org.freedesktop.PackageKit";
 const ROOT_PATH: &str = "/org/freedesktop/PackageKit";
 const TX_IFACE: &str = "org.freedesktop.PackageKit.Transaction";
 pub(crate) const APK: &str = "/sbin/apk.static";
-pub(crate) const HELPER: &str = "/usr/libexec/leandros-pk-helper";
+pub(crate) use crate::pkop::HELPER;
 
 // PkRoleEnum
 const ROLE_DEPENDS_ON: u32 = 2;
@@ -81,11 +82,13 @@ const STATUS_FINISHED: u32 = 18;
 
 // PkErrorEnum
 const ERR_NOT_SUPPORTED: u32 = 3;
-const ERR_INTERNAL: u32 = 4;
+pub(crate) const ERR_INTERNAL: u32 = 4;
 const ERR_ID_INVALID: u32 = 6;
 const ERR_NOT_FOUND: u32 = 8;
 const ERR_TRANSACTION: u32 = 16;
-const ERR_NOT_AUTHORIZED: u32 = 48;
+/// cannot-get-lock
+pub(crate) const ERR_BUSY: u32 = 26;
+pub(crate) const ERR_NOT_AUTHORIZED: u32 = 48;
 
 // PkExitEnum
 const EXIT_SUCCESS: u32 = 1;
@@ -103,8 +106,7 @@ const FILTER_NOT_INSTALLED: u64 = 1 << 3;
 const FILTER_NEWEST: u64 = 1 << 16;
 const FILTER_ARCH: u64 = 1 << 18;
 
-/// The helper's "not authorised" exit status.
-pub(crate) const HELPER_EXIT_DENIED: i32 = 77;
+pub(crate) use crate::pkop::EXIT_DENIED as HELPER_EXIT_DENIED;
 
 fn log(msg: std::fmt::Arguments<'_>) {
     crate::log("packagekit", msg);
@@ -115,14 +117,7 @@ static TX_LIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 // ---------------------------------------------------------------- apk side
 
-/// `[a-z0-9][a-z0-9._+-]*`, at most 128: the same rule the helper enforces.
-pub(crate) fn valid_name(n: &str) -> bool {
-    let b = n.as_bytes();
-    !b.is_empty()
-        && b.len() <= 128
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'+' | b'-'))
-}
+pub(crate) use crate::pkop::valid_name;
 
 pub(crate) fn arch() -> String {
     std::fs::read_to_string("/etc/apk/arch")
@@ -439,85 +434,85 @@ async fn do_op(ctx: &Ctx, op: &Op) -> Result<(), (u32, String)> {
 }
 
 async fn write_op(ctx: &Ctx, verb: &str, ids: &[String], status: u32) -> Result<(), (u32, String)> {
-    let names: Vec<String> = ids.iter().map(|i| name_of_id(i)).collect::<Result<_, _>>()?;
+    let mut names: Vec<String> = ids.iter().map(|i| name_of_id(i)).collect::<Result<_, _>>()?;
     if names.is_empty() && verb != "upgrade" {
         return Err((ERR_ID_INVALID, "no package ids".into()));
+    }
+    // More names than the question can show: if they are all there is to update, it is "all packages".
+    if verb == "upgrade" && names.len() > crate::pkop::MAX_NAMES {
+        let wanted: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        if apk_list(&["--upgradable"]).await?.iter().all(|p| wanted.contains(p.name.as_str())) {
+            names.clear();
+        }
     }
     ctx.set_status(status);
     helper(ctx, verb, &names, status).await
 }
 
-/// Run the setuid helper, streaming apk's "(i/n) Installing pkg (ver)" lines
-/// as ItemProgress and Percentage (best effort), and map its exit status.
+/// One line of apk's output: "(3/10) Installing foo (1.2-r0)" becomes ItemProgress and Percentage
+/// (best effort).
+async fn progress(ctx: &Ctx, arch: &str, l: &str, default_status: u32) {
+    let Some((frac, rest)) = l.strip_prefix('(').and_then(|r| r.split_once(") ")) else { return };
+    let Some((i, n)) = frac.split_once('/') else { return };
+    let (Ok(i), Ok(n)) = (i.parse::<u32>(), n.parse::<u32>()) else { return };
+    let mut w = rest.split_whitespace();
+    let (Some(what), Some(pkg)) = (w.next(), w.next()) else { return };
+    let ver = w.next().map(|v| v.trim_matches(|c| c == '(' || c == ')')).unwrap_or("");
+    let status = match what {
+        "Purging" => STATUS_REMOVE,
+        "Upgrading" | "Downgrading" => STATUS_UPDATE,
+        "Installing" | "Reinstalling" => STATUS_INSTALL,
+        _ => default_status,
+    };
+    let id = format!("{pkg};{ver};{arch};{}:alpine", if status == STATUS_REMOVE { "installed" } else { "available" });
+    ctx.set_status(status);
+    ctx.st.lock().unwrap().last_package = id.clone();
+    ctx.set_pct(i.saturating_sub(1).saturating_mul(100) / n.max(1));
+    ctx.emit("ItemProgress", &(id.as_str(), status, 0u32)).await;
+    ctx.set_pct(i.saturating_mul(100) / n.max(1));
+    ctx.emit("ItemProgress", &(id.as_str(), status, 100u32)).await;
+}
+
+/// Run the helper as root and map its exit status. How it becomes root: see the top of the file.
 async fn helper(ctx: &Ctx, verb: &str, names: &[String], default_status: u32) -> Result<(), (u32, String)> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (verb_s, names_v) = (verb.to_string(), names.to_vec());
-    let task = tokio::task::spawn_blocking(move || -> Result<(i32, String, String), String> {
-        let mut child = Command::new(HELPER)
-            .arg(&verb_s)
-            .args(&names_v)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot run {HELPER}: {e}"))?;
-        let mut err = child.stderr.take().unwrap();
-        let t = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
-        });
-        let mut all = String::new();
-        for l in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-            all.push_str(&l);
-            all.push('\n');
-            let _ = tx.send(l);
-        }
-        let st = child.wait().map_err(|e| e.to_string())?;
-        Ok((st.code().unwrap_or(-1), all, t.join().unwrap_or_default()))
-    });
-    let arch = arch();
-    while let Some(l) = rx.recv().await {
-        // "(3/10) Installing foo (1.2-r0)"
-        let Some(rest) = l.strip_prefix('(') else { continue };
-        let Some((frac, rest)) = rest.split_once(") ") else { continue };
-        let Some((i, n)) = frac.split_once('/') else { continue };
-        let (Ok(i), Ok(n)) = (i.parse::<u32>(), n.parse::<u32>()) else { continue };
-        let mut w = rest.split_whitespace();
-        let (Some(what), Some(pkg)) = (w.next(), w.next()) else { continue };
-        let ver = w.next().map(|v| v.trim_matches(|c| c == '(' || c == ')')).unwrap_or("");
-        let status = match what {
-            "Purging" => STATUS_REMOVE,
-            "Upgrading" | "Downgrading" => STATUS_UPDATE,
-            "Installing" | "Reinstalling" => STATUS_INSTALL,
-            _ => default_status,
-        };
-        let id = format!("{pkg};{ver};{arch};{}:alpine", if status == STATUS_REMOVE { "installed" } else { "available" });
-        ctx.set_status(status);
-        ctx.st.lock().unwrap().last_package = id.clone();
-        ctx.set_pct(i.saturating_sub(1) * 100 / n.max(1));
-        ctx.emit("ItemProgress", &(id.as_str(), status, 0u32)).await;
-        ctx.set_pct(i * 100 / n.max(1));
-        ctx.emit("ItemProgress", &(id.as_str(), status, 100u32)).await;
+    use crate::pkauth;
+    // Before anybody is asked for a password.
+    crate::pkop::check(verb, names).map_err(|e| (ERR_TRANSACTION, e))?;
+    // SAFETY: plain getter.
+    let root = unsafe { libc::getuid() } == 0;
+    if !root && !pkauth::may_administer() {
+        return Err((ERR_NOT_AUTHORIZED, "only administrators (members of the group wheel) may change packages".into()));
     }
-    let (code, stdout, stderr) = match task.await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return Err((ERR_INTERNAL, e)),
-        Err(e) => return Err((ERR_INTERNAL, format!("helper task: {e}"))),
+    let mut op = if root {
+        pkauth::start_directly(&[HELPER], verb, names).await?
+    } else if verb == "update" {
+        pkauth::start_directly(&[crate::pkop::SUDO, "-n", HELPER], verb, names).await?
+    } else {
+        pkauth::start(&ctx.conn, verb, names).await?
+    };
+    let arch = arch();
+    let mut out = String::new();
+    let code = loop {
+        match op.next().await? {
+            pkauth::Output::Line(l) => {
+                progress(ctx, &arch, &l, default_status).await;
+                out.push_str(&l);
+                out.push('\n');
+            }
+            pkauth::Output::Exit(c) => break c,
+        }
     };
     if code == 0 {
         ctx.set_pct(100);
         return Ok(());
     }
-    let msg = {
-        let e = tail_lines(&stderr, 3);
-        if e.is_empty() { tail_lines(&stdout, 3) } else { e }
+    let msg = tail_lines(&out, 3);
+    let low = out.to_lowercase();
+    let pk = match code {
+        crate::pkop::EXIT_BUSY => ERR_BUSY,
+        _ if low.contains("no such package") || low.contains("unable to select") => ERR_NOT_FOUND,
+        _ => ERR_TRANSACTION,
     };
-    if code == HELPER_EXIT_DENIED {
-        return Err((ERR_NOT_AUTHORIZED, msg));
-    }
-    let low = format!("{stdout}\n{stderr}").to_lowercase();
-    let pk = if low.contains("no such package") || low.contains("unable to select") { ERR_NOT_FOUND } else { ERR_TRANSACTION };
     Err((pk, format!("{verb} failed ({code}): {msg}")))
 }
 
@@ -750,7 +745,13 @@ impl Root {
         "leandros-sysbus packagekit (apk backend)".into()
     }
     fn can_authorize(&self, _action_id: String) -> u32 {
-        1 // yes: the helper decides by group
+        // PkAuthorizeEnum: yes for root, interactive for an administrator, otherwise no.
+        // SAFETY: plain getter.
+        match unsafe { libc::getuid() } {
+            0 => 1,
+            _ if crate::pkauth::may_administer() => 3,
+            _ => 2,
+        }
     }
     fn get_time_since_action(&self, _role: u32) -> u32 {
         0

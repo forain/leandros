@@ -211,7 +211,7 @@ impl Mon {
     /// key's no-port-forwarding) allow a `-L` (local) or `-R` request?
     fn forwarding_allowed(&self, local: bool) -> bool {
         use crate::TcpFwd::*;
-        if self.key_opts.no_port_forwarding {
+        if self.key_opts.no_port_forwarding || self.cfg.disable_forwarding {
             return false;
         }
         match self.cfg.allow_tcp_forwarding {
@@ -238,6 +238,13 @@ impl Mon {
         if accounts::locked(user) {
             return Err("account is locked");
         }
+        if let Some(why) = &cfg.refuse {
+            log(&format!("{}: sshd_config {why}", self.peer));
+            return Err("sshd_config has a restriction this server cannot enforce");
+        }
+        if !cfg.rules.is_empty() {
+            return cfg.rules.check(&user.name, &accounts::group_names(user), self.peer.ip());
+        }
         Ok(())
     }
 
@@ -255,8 +262,8 @@ impl Mon {
             log(&format!("{}: {method} for {user}: {why}", self.peer));
             return false;
         }
-        if password == user && !dev_password_allowed(eff.dev_password_auth, self.peer) {
-            log(&format!("{}: {method} for {user}: dev password refused from the network (use a key)", self.peer));
+        if password == user && !dev_password_allowed(eff.dev_password_auth) {
+            log(&format!("{}: {method} for {user}: development password refused, this image was not built for a virtual machine (use a key, or set a password)", self.peer));
             return false;
         }
         if accounts::verify_password(&u, password) {
@@ -1124,6 +1131,7 @@ impl Mon {
                 if let Some(p) = &scope_procs {
                     crate::cgsession::join(p);
                 }
+                crate::cgsession::new_login(uid);
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -1188,54 +1196,9 @@ impl Mon {
 
     /// Unix-socket forwarding (`direct-streamlocal` / `streamlocal-forward`): AllowStreamLocalForwarding
     /// and the key's no-port-forwarding decide; the socket is opened as the user.
-    /// Fork a child that drops to the user and runs `body`; returns its pipe output.
+    /// Run `body` in a child with the user's identity; returns its pipe output (at most 64 KiB).
     fn as_user_child(&self, user: &User, body: impl FnOnce(RawFd)) -> Vec<u8> {
-        let groups = accounts::groups_of(user);
-        let (uid, gid) = (user.uid, user.gid);
-        let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Vec::new();
-        }
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
-            }
-            return Vec::new();
-        }
-        if pid == 0 {
-            unsafe {
-                libc::close(fds[0]);
-                if uid != 0
-                    && (libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
-                        || libc::setresgid(gid, gid, gid) != 0
-                        || libc::setresuid(uid, uid, uid) != 0
-                        || libc::getuid() != uid
-                        || libc::geteuid() != uid
-                        || libc::setuid(0) == 0)
-                {
-                    libc::_exit(1)
-                }
-            }
-            body(fds[1]);
-            unsafe { libc::_exit(0) }
-        }
-        unsafe { libc::close(fds[1]) };
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 || out.len() > 65536 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n as usize]);
-        }
-        unsafe {
-            libc::close(fds[0]);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-        }
-        out
+        accounts::as_user_child(user, true, 65536, body).unwrap_or_default()
     }
 
     /// Read a regular file with the user's identity (after the privilege drop), like
@@ -1244,11 +1207,12 @@ impl Mon {
         let path = path.to_string();
         self.as_user_child(user, move |w| {
             use std::io::Read;
-            if let Ok(f) = std::fs::File::open(&path) {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(&path) {
                 if f.metadata().map(|m| m.is_file()).unwrap_or(false) {
                     let mut data = Vec::new();
                     let _ = f.take(65536).read_to_end(&mut data);
-                    unsafe { libc::write(w, data.as_ptr().cast(), data.len()) };
+                    accounts::write_all_fd(w, &data);
                 }
             }
         })
@@ -1279,6 +1243,7 @@ impl Mon {
         {
             use crate::TcpFwd::*;
             let ok = !self.key_opts.no_port_forwarding
+                && !eff.disable_forwarding
                 && match eff.allow_streamlocal_forwarding {
                     All => true,
                     No => false,
@@ -1318,6 +1283,7 @@ impl Mon {
                     let _ = rpc::send(b, rpc::ERR, 0, &w.0, &[]);
                     libc::_exit(1)
                 };
+                crate::cgsession::new_login(uid);
                 if uid != 0 {
                     if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
                         || libc::setresgid(gid, gid, gid) != 0
@@ -1422,6 +1388,7 @@ impl Mon {
                     let _ = rpc::send(b, rpc::ERR, 0, &w.0, &[]);
                     libc::_exit(1)
                 };
+                crate::cgsession::new_login(uid);
                 if uid != 0 {
                     if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
                         || libc::setresgid(gid, gid, gid) != 0

@@ -37,6 +37,8 @@ The architecture token can appear anywhere in the argument list; the default is 
 | `--usb-stick[=mbr\|gpt]` | Boot from an xHCI USB mass-storage stick holding both the ESP and the root file system, the way real hardware boots; no virtio disks |
 | `--usb-input[=kbd,mouse,tablet]` | Keyboard and pointer as USB HID devices on xHCI instead of virtio-input (default `kbd,mouse`) |
 | `--no-i8042` | x86-64: remove q35's PS/2 controller, so USB is the only keyboard path |
+| `--reset-home`, `--scratch-home` | Recreate the `/home` volume first, or boot a throwaway clone of it ([below](#disks)) |
+| `--install-target=<img>[,nvme\|virtio]`, `--boot-disk=<img>[,nvme\|virtio]` | Attach a disk for the installer (24 GiB, sparse, made when missing), or boot from such a disk alone |
 | `--hda[=output\|duplex\|micro]` | Intel HD Audio (ICH9 plus QEMU's `hda-*` codec) instead of virtio-sound, to exercise the PC's audio driver ([audio](../audio.md#the-intel-hd-audio-driver)). `LEANDROS_AUDIO_WAV=<file>` records everything the guest plays |
 
 ## Accelerators
@@ -106,7 +108,7 @@ Inside the guest, software rendering is opt-in for debugging only: `touch /etc/l
 | `vdb` | `f2fs-data0-<arch>.img` | Root file system (`/dev/root`) |
 | `vdc` | `f2fs-data1-<arch>.img` | `/home` (mounted by label, `LABEL=leandros-home`) |
 
-`build-all.sh` writes the first two on every build, data0 populated with the full userland ([building](building.md#what-the-build-does)). The `/home` volume is created once (8 GiB sparse, seeded with the home skeleton) and then kept across boots **and builds**: it is where user data lives. `run-qemu.sh` boots it as is; `--reset-home` recreates it first, `--scratch-home` boots a throwaway copy-on-write clone instead (the run's `/home` writes are discarded). If the root image is missing, the runner creates a blank 64 MB F2FS volume in its place — enough for the kernel to mount, not a usable root. A `--usb-stick` boot has no virtio disks: root and `/home` are partitions of the stick image, and regenerating that image keeps its home partition.
+`build-all.sh` writes the first two on every build, data0 populated with the full userland ([building](building.md#what-the-build-does)). The `/home` volume is created once (8 GiB sparse, seeded with the home skeleton) and then kept across boots **and builds**: it is where user data lives. `run-qemu.sh` boots it as is; `--reset-home` recreates it first, `--scratch-home` boots a throwaway copy-on-write clone instead (the run's `/home` writes are discarded). If the root image is missing, the runner creates a blank 64 MB volume in its place: the kernel and `init` start, but there is no usable root. Run `build-all.sh` first. A `--usb-stick` boot has no virtio disks: root and `/home` are partitions of the stick image, and regenerating that image keeps its home partition.
 
 Block devices use `disable-legacy=on` (modern, non-transitional virtio) on AArch64: transitional devices trigger a QEMU 10.x deadlock in the doorbell write handler on `virt`, where the coroutine block I/O path needs the iothread event loop that cannot run inside the MMIO handler.
 
@@ -119,7 +121,7 @@ With `--usb-stick`, the stick is the only disk: `scripts/write-usb.sh` builds `l
 | `socket_vmnet` (vmnet.framework) | macOS, when its daemon is running | `192.168.105.2`, routable from the host |
 | user-mode (SLIRP) | Linux, or a Mac without `socket_vmnet` | `10.0.2.15` behind NAT; gateway and DNS `10.0.2.2` |
 
-Either way the guest configures itself over DHCP with `servers/net`'s smoltcp client, so nothing in the guest needs to know which backend it got; only inbound connections differ (SLIRP needs `-netdev user,hostfwd=…`). If `socket_vmnet` is installed but its daemon is not running, the script says so and falls back to SLIRP instead of failing. `LEANDROS_NET=user` forces SLIRP on a Mac (for a run that needs the `10.0.2.x` layout).
+Either way the guest configures itself over DHCP with `servers/net`'s smoltcp client, so nothing in the guest needs to know which backend it got; only inbound connections differ (SLIRP forwards only the SSH port below). If `socket_vmnet` is installed but its daemon is not running, the script says so and falls back to SLIRP instead of failing. `LEANDROS_NET=user` forces SLIRP on a Mac (for a run that needs the `10.0.2.x` layout).
 
 **SSH into the guest.** The guest's sshd listens on port 22 ([programs](../userland/programs.md#sshd)).
 - **On SLIRP**, both runners forward it to `127.0.0.1:<port>` on the host. The port is
@@ -154,6 +156,9 @@ Before launching, the runner prints `STALE IMAGE` if the boot image is older tha
 | `LEANDROS_QEMU_PREFIX` | Use the QEMU (and firmware) under this prefix |
 | `LEANDROS_VNC`, `LEANDROS_NO_VIEWER` | macOS VNC listener / suppress the auto-viewer |
 | `LEANDROS_NET=user`, `LEANDROS_MAC` | Force SLIRP / set the NIC MAC |
+| `LEANDROS_NIC=e1000e`, `LEANDROS_NIC2=1\|wifisim` | Another model for the first NIC / a second virtio NIC on `10.0.3.0/24`, or the simulated Wi-Fi |
+| `LEANDROS_AUDIO_WAV=<file>` | Record the guest's sound into a WAV file |
+| `LEANDROS_RESET_HOME=1` | As `--reset-home` |
 | `LEANDROS_SLIRP_RESOLV=<file>\|host` | Linux hosts only. When the host resolver is a VPN forwarder whose UDP relay drops replies under load, `run-qemu.sh` starts QEMU in a private user and mount namespace whose `/etc/resolv.conf` lists the real upstream resolvers (SLIRP forwards DNS to whatever the host file names). The guest still resolves through its own code and a real DNS server. `<file>` picks the list; `host` turns the namespace off |
 | `LEANDROS_SSH_PORT` | Host port forwarded to the guest's sshd on SLIRP |
 | `LEANDROS_RUN_ID` | Scopes the derived MAC (and the driver's paths) per instance |

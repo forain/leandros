@@ -110,9 +110,9 @@ With `acpi=force` on the kernel command line the kernel ignores any DTB and take
 
 ### MSI / MSI-X through the GICv3 ITS
 
-`arch/aarch64/src/its.rs` drives one ITS (frame from the MADT ITS entry, else the DTB `arm,gic-v3-its` node) after the allocator and KVA window exist (`a64_its_init` in `kernel/src/main.rs`). It programs the device and collection `GITS_BASER` tables, a 4 KiB command queue (MAPD/MAPC/MAPTI/INV/SYNC/DISCARD, issued synchronously), and the boot CPU's redistributor LPI tables (`GICR_PROPBASER`/`PENDBASER`, IDbits 13, 256 LPIs from INTID 8192). All LPIs target collection 0 = the boot CPU. DeviceID = PCI RID (`bus<<8|dev<<3|func`) unless an IORT PCI root-complex ID mapping to an ITS group was found (`boot::acpi_a64::parse_iort`, `its::set_rid_map`). `drivers::irq` then allocates an LPI per vector (`request_msi`, `MsixTable::request`); the message address is `GITS_TRANSLATER` (ITS base + 0x10040) and the data is the EventID. `dispatch_line` routes INTIDs >= 8192 to the LPI table. `/proc/interrupts` lists registered sources (`ITS-MSI` for LPIs). Users: virtio-net RX (MSI-X, else INTx), NVMe I/O CQ with `nvme.msix=1` (completion stays polled; the vector only counts).
+`arch/aarch64/src/its.rs` drives one ITS (frame from the MADT ITS entry, else the DTB `arm,gic-v3-its` node) after the allocator and KVA window exist (`a64_its_init` in `kernel/src/main.rs`). It programs the device and collection `GITS_BASER` tables, a command queue (MAPD/MAPC/MAPTI/INV/SYNC/DISCARD, issued synchronously), and the boot CPU's redistributor LPI tables (`GICR_PROPBASER`/`PENDBASER`, IDbits 13, 256 LPIs from INTID 8192). All LPIs target collection 0 = the boot CPU. DeviceID = PCI RID (`bus<<8|dev<<3|func`) unless an IORT PCI root-complex ID mapping to an ITS group was found (`boot::acpi_a64::parse_iort`, `its::set_rid_map`). `drivers::irq` then allocates an LPI per vector (`request_msi`, `MsixTable::request`); the message address is `GITS_TRANSLATER` (ITS base + 0x10040) and the data is the EventID. `dispatch_line` routes INTIDs >= 8192 to the LPI table. `/proc/interrupts` lists registered sources (`ITS-MSI` for LPIs). Users: virtio-net RX (MSI-X, else INTx), NVMe I/O CQ with `nvme.msix=1` (completion stays polled; the vector only counts).
 
-`gic.its=0` keeps INTx. Without an ITS (GICv2, rpi5/raspi4b builds, ITS init failure) nothing changes. A kernel entered by kexec that finds LPIs still enabled in the redistributor refuses the ITS and keeps INTx; `kexec_quiesce` disables the ITS and tries to clear EnableLPIs. Limits: flat device table with DeviceIDs < 65536 (no Indirect tables), one ITS, BSP-only delivery, no GICv4. Test: `runtests.py aarch64 <tag> a64its` (`a64itstest.py`, QEMU TCG `its=on`). Real Graviton is unverified.
+`gic.its=0` keeps INTx. Without an ITS (GICv2, rpi5/raspi4b builds, ITS init failure) nothing changes. A kernel entered by kexec that finds LPIs still enabled in the redistributor refuses the ITS and keeps INTx; `kexec_quiesce` disables the ITS and tries to clear EnableLPIs. Limits: one ITS, BSP-only delivery, no GICv4. Test: `runtests.py aarch64 <tag> a64its` (`a64itstest.py`, QEMU TCG `its=on`). Real Graviton is unverified.
 
 ### GICv3 ITS and the return to user (December 2026)
 
@@ -123,7 +123,7 @@ With `acpi=force` on the kernel command line the kernel ignores any DTB and take
 
 ### Detect the GIC version by behaviour, not by ID register
 
-Covered above: both ID-register methods were measured to give the wrong answer or fault on one of the two configurations the code must run on. The `ARE` write-and-read-back is defined on both and harmless on both. The port was small because the kernel consumes only four interrupt sources and allocates no MSI, so no ITS was needed.
+Covered above: both ID-register methods were measured to give the wrong answer or fault on one of the two configurations the code must run on. The `ARE` write-and-read-back is defined on both and harmless on both. The port was small because the kernel consumes only four interrupt sources and allocated no MSI at the time; the ITS came later ([see above](#msi--msi-x-through-the-gicv3-its)).
 
 ### Normal-NC for anything bulk, Device for registers
 
@@ -131,14 +131,11 @@ Covered above: both ID-register methods were measured to give the wrong answer o
 
 ## Limitations and open work
 
-- **PAN is on** (`SCTLR_EL1.SPAN = 0`, so every exception entry sets `PSTATE.PAN`; `[MMU] PAN on (strict)`; `pan=audit|off` relax it, see [memory.md](memory.md#smepsmap-and-pan-are-on-uaccess-is-the-only-way-in)). Executable user pages still clear PXN as well as UXN, so the kernel could execute user code ([memory.md](memory.md#limitations-and-open-work)).
+- **PAN is on** (`SCTLR_EL1.SPAN = 0`, so every exception entry sets `PSTATE.PAN`; `[MMU] PAN on (strict)`; `pan=audit|off` relax it, see [memory.md](memory.md#smepsmap-and-pan-are-on-uaccess-is-the-only-way-in)). PXN is set on every user page, so the kernel cannot execute user code.
 - **MSI/MSI-X needs the ITS**: on GICv2, rpi5/raspi4b builds, or after an ITS init failure, `request_msi` and `MsixTable::enable` still return `Unsupported` and drivers stay on INTx (see the ITS section above).
 - **No device identity pages in user roots** (2026-11-16): every TTBR0 root used to carry kernel-only identity mappings at the QEMU virt UART, GICD and GICC addresses, which silently shadowed a user mapping at the same address (a static ET_EXEC above 128 MiB, such as MAME, faulted for ever at `0x8010000`). The kernel reaches those devices through the HHDM alias, so the pages and the matching `mmap` reserved-range special case are gone; `execdev` pins it.
-- `AT_HWCAP` is 0, so userspace selects baseline (non-crypto, non-atomics-extension) code paths.
-- The direct-boot park loop still elects on `MPIDR.Aff0` (the `raspi4b` path).
 - AArch64 direct boot under HVF hangs (an upstream QEMU class); UEFI/Limine is the default under HVF ([boot.md](boot.md#limitations-and-open-work)).
 - HVF constraint for drivers: if LLVM compiles an MMIO `read_volatile` into a writeback addressing form (`ldrb w8, [x19, #2]!`), the access traps with `ISV=0`, which HVF cannot emulate, and QEMU aborts with `Assertion isv failed`. virtio-input's config accessors use plain `ldrb`/`strb` asm for this reason; other drivers' `read_volatile` MMIO has the same latent exposure whenever codegen picks a writeback form ([hardware/virtual-machines.md](../hardware/virtual-machines.md)).
-- Pi 5 SMP and the cache-cleaned `AP_BOOT_PARAMS` are untested on the board since the dense-index rewrite; watch the first `[SMP]` line ([hardware/raspberry-pi-5.md](../hardware/raspberry-pi-5.md)).
 
 ## Code and tests
 

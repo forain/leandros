@@ -4,11 +4,13 @@
 # {"rep":N,"os":"<os>","case":"<case>",...}, the format scripts/ec2bench/aggregate.py reads.
 #
 #   sh perfab-guest.sh <os> <rep> <ec2bench-binary> <nvme-device|-> [group...]
-#   groups: micro (syscall..stream), net (loopback tcp/udp), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs); default: micro net blk
-# Env: FSROWS (space separated fs rows, default all; `[ -z FSROWS ]` also skips the create/write rows when set) IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
+#   groups: micro (syscall..stream), net (loopback tcp/udp), vnet (to servers on the host, over virtio-net), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs); default: micro net blk
+# Env: VNETPORT (first of the three server ports on the host, set by perfab.sh) FSROWS (space separated fs rows, default all; `[ -z FSROWS ]` also skips the create/write rows when set) IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
 OS="$1"; REP="$2"; B="$3"; DEV="$4"; shift 4
 GROUPS_="${*:-micro net blk}"
 fsecs="${FSSECS:-2}"
+# untar_tar: the static busybox and the archive perfab.sh put beside this script
+HERE_="${0%/*}"; EC2BENCH_BUSYBOX="$HERE_/pfb-busybox"; EC2BENCH_TAR="$HERE_/pfb-src.tar"; export EC2BENCH_BUSYBOX EC2BENCH_TAR
 n="${NETSECS:-5}"; d="${DISKSECS:-5}"; m="${MICROSECS:-1}"
 PB="${PORTBASE:-$((6000 + REP * 10))}"
 
@@ -51,7 +53,7 @@ fsrows() {
     [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"
     [ "$3" = rw ] || return 0
     [ -n "$FSROWS" ] && return 0
-    for c in create_unlink1 create_unlink4 write_fsync bigappend untar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
+    for c in create_unlink1 create_unlink4 write_fsync bigappend untar untar_tar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
 }
 
 for g in $GROUPS_; do
@@ -88,6 +90,15 @@ for g in $GROUPS_; do
         sleep 3
         kill $p4 2>/dev/null
         want udp_lo_rx && tag udp_lo_rx </tmp/sink.out
+        ;;
+    vnet)
+        # guest to host over virtio-net: ec2bench's servers run on the host (perfab.sh), reached as 10.0.2.2
+        if [ -z "$VNETPORT" ]; then echo "perfab-guest: no servers on the host (VNETPORT), vnet skipped" >&2; continue; fi
+        h=10.0.2.2
+        run1 vnet_tcp "$B" tcp $h "$VNETPORT" "$n" 1 S; run1 vnet_tcp "$B" tcp $h "$VNETPORT" "$n" 1 R
+        run1 vnet_tcp "$B" tcp $h "$VNETPORT" "$n" 4 S; run1 vnet_tcp "$B" tcp $h "$VNETPORT" "$n" 4 R
+        run1 vnet_udprr "$B" udprr $h $((VNETPORT + 1)) 64 "$n"; run1 vnet_udprr "$B" udprr $h $((VNETPORT + 1)) 1400 "$n"
+        run1 vnet_tcprr "$B" tcprr $h $((VNETPORT + 2)) 64 "$n"; run1 vnet_tcprr "$B" tcprr $h $((VNETPORT + 2)) 1400 "$n"
         ;;
     blk)
         if [ "$DEV" = "-" ] || [ ! -b "$DEV" ]; then echo "perfab-guest: no block device '$DEV', blk skipped" >&2; continue; fi

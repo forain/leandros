@@ -6,9 +6,9 @@ LeandrOS began with a ten-call native ABI built around IPC ports. It has since g
 
 | Item | Value |
 |---|---|
-| Dispatcher | `syscall_dispatch` → `dispatch` → `dispatch_inner` in [kernel/src/syscall.rs](../../kernel/src/syscall.rs) (~11.8k lines; older docs say ~7.5k) |
-| Linux numbers named | ~219 on AArch64, ~208 on x86-64 (`mod nr`, one per architecture) |
-| Private calls | 510–523 and 590, identical on both architectures |
+| Dispatcher | `syscall_dispatch` → `dispatch` → `dispatch_inner` in [kernel/src/syscall.rs](../../kernel/src/syscall.rs) (~22k lines) |
+| Linux numbers named | 263 on AArch64, 289 on x86-64 (`mod nr`, one per architecture) |
+| Private calls | 510–523, 590 and 591, identical on both architectures |
 | Unknown number | `ENOSYS`, logged unconditionally: `[SYSCALL] ENOSYS nr=… pid=…` |
 | Interrupt state | IRQs masked for the whole call ([scheduler.md](scheduler.md#preemption-and-the-kernels-interrupt-model)) |
 
@@ -54,6 +54,7 @@ Those numbers collided with Linux's (0 is `read` on x86-64), so when the persona
 | 515–520, 523 | `SYS_BLKDEV_COUNT/INFO/NAME`, `SYS_PCIDEV_COUNT/INFO`, `SYS_USBDEV_COUNT/INFO` | Device enumeration behind `lsblk`, `lspci`, `lsusb` (Linux does this through sysfs and ioctls) |
 | 521 / 522 | `SYS_MOUNTS_COUNT/INFO` | The live mount table for `mount`/`lsblk` |
 | 590 | `SYS_DBG_SERIAL_WRITE` | Gated debug: write a short user string straight to the serial transmitter, framed, so a checkpoint survives a compositor owning the console |
+| 591 | `SYS_SECPROBE` | Root-only probe `privtest` uses to check, from inside the kernel, that hardware hardening is active (`ENOSYS` on x86-64) |
 
 Everything else uses Linux numbers. Programs written for LeandrOS reach the private calls through `leandros-libc`; ported software never needs them.
 
@@ -70,7 +71,7 @@ Coverage, by area (each links to the page that owns the semantics):
 - I/O and files: the full VFS surface, `openat`/`faccessat2`/`renameat2`/`utimensat`, xattrs, `getdents64`, pipes, `eventfd`, `inotify`, `fanotify` (notification groups, `FAN_REPORT_FID`/`DIR_FID`/`NAME` info records, `FAN_OPEN_EXEC_PERM`, `FAN_DENY_ERRNO`), `name_to_handle_at`/`open_by_handle_at` (the same FID handle format as fanotify), `memfd_create`, `close_range`, `sendfile`, `splice`/`tee`/`vmsplice` ([servers/vfs.md](../servers/vfs.md));
 - event loops: `poll`/`ppoll`, `select`/`pselect6`, `epoll_*` ([event-loop.md](event-loop.md));
 - sockets: AF_UNIX, AF_INET (TCP/UDP/ICMP), `SCM_RIGHTS`, `sendmmsg`/`recvmmsg`, UDP GSO ([servers/networking.md](../servers/networking.md));
-- misc: `uname`, `getrandom`, `reboot`, `getcpu`, `getrusage` and `wait4`'s `rusage` (user/system split, maxrss carried across execve, minflt/majflt where a fault is major only when it reached a device, nvcsw/nivcsw; `RUSAGE_THREAD` is the thread's own), `unshare` (`CLONE_FS`), `capget`/`capset`.
+- misc: `uname`, `getrandom`, `reboot`, `getcpu`, `getrusage` and `wait4`'s `rusage` (user/system split, maxrss carried across execve, minflt/majflt where a fault is major only when it reached a device, nvcsw/nivcsw; `RUSAGE_THREAD` is the thread's own), `unshare` and `setns` ([namespaces.md](namespaces.md)), `capget`/`capset`.
 
 Deliberate non-implementations answer the way Linux would for the caller: root-only operations the kernel does not implement (`acct`, `swapon`, `iopl`/`ioperm`) return `EPERM` to an unprivileged caller, as Linux's capability check would, and `ENOSYS` to root. `kexec_file_load` (x86-64 320, AArch64 294) and `reboot(LINUX_REBOOT_CMD_KEXEC)` are implemented and root-only ([boot.md](boot.md#kexec-leandros-to-leandros)); `kexec_load` (the segment-list form) is not.
 
@@ -97,7 +98,7 @@ Every path-taking syscall funnels through one resolver ([kernel/src/syscall.rs](
 
 The servers receive the `KPath` pointer in place of the user pointer. That works because kernel memory is mapped in every address space and the caller stays blocked in `call_port` for the whole round trip, so the buffer outlives every server that reads it. Symlink following and per-component permission checks happen in the VFS and f2fs resolution that consumes the path ([servers/vfs.md](../servers/vfs.md)). Paths follow Linux's limits: `PATH_MAX` = 4096 bytes per path string (NUL included), `NAME_MAX` = 255 per component, `ENAMETOOLONG` beyond; the servers accept host-absolute paths up to `HOST_PATH_MAX` = 8192 (a jail root plus a full path). Alias mounts (a chroot's `/proc`, `/dev`, bind mounts) and `openat2`'s `RESOLVE_*` walk are described in [servers/vfs.md](../servers/vfs.md#path-resolution).
 
-`clone3` translates `struct clone_args` (size-versioned: `EINVAL` below 64 bytes, `E2BIG` above a page or for unknown non-zero fields) onto the clone path: flags, `pidfd`, `child_tid`, `parent_tid`, `exit_signal`, `stack`+`stack_size` and `tls`; `set_tid` picks the child's pid: root only (EPERM otherwise), one level (EINVAL for more), EEXIST when a live task, group, session or zombie uses it. `CLONE_INTO_CGROUP` and `CLONE_CLEAR_SIGHAND` are `EINVAL`. `CLONE_PIDFD` reserves the descriptor before the child exists, so a full table fails the clone with `EMFILE` and no child. The exit signal (clone's CSIGNAL byte, clone3's `exit_signal`) is what the parent gets when the child exits, and 0 sends nothing. A child whose exit signal is not SIGCHLD is a clone child: only `__WCLONE` or `__WALL` waits see it, as on Linux. An orphan reports to init with SIGCHLD. `PR_SET_PDEATHSIG` fires when the thread that created the process exits, or when its whole parent process does. That thread's children then become the process's own.
+`clone3` translates `struct clone_args` (size-versioned: `EINVAL` below 64 bytes, `E2BIG` above a page or for unknown non-zero fields) onto the clone path: flags, `pidfd`, `child_tid`, `parent_tid`, `exit_signal`, `stack`+`stack_size` and `tls`; `set_tid` picks the child's pid: with `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` in the initial user namespace (EPERM otherwise), one level (EINVAL for more), EEXIST when a live task, group, session or zombie uses it. `CLONE_INTO_CGROUP` and `CLONE_CLEAR_SIGHAND` are `EINVAL`. `CLONE_PIDFD` reserves the descriptor before the child exists, so a full table fails the clone with `EMFILE` and no child. The exit signal (clone's CSIGNAL byte, clone3's `exit_signal`) is what the parent gets when the child exits, and 0 sends nothing. A child whose exit signal is not SIGCHLD is a clone child: only `__WCLONE` or `__WALL` waits see it, as on Linux. An orphan reports to init with SIGCHLD. `PR_SET_PDEATHSIG` fires when the thread that created the process exits, or when its whole parent process does. That thread's children then become the process's own.
 
 ### errno conventions
 
@@ -132,15 +133,12 @@ The path table remains only as the fallback.
 
 ### Probed syscalls that answer ENOSYS on purpose, and statx mount ids
 
-Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, as a Linux built without `CONFIG_KEYS` (or older than 6.8) does; podman, crun and systemd helpers probe them once and fall back to `/proc/self/mountinfo`. `statx` reports `STATX_MNT_ID` (`stx_mnt_id` at offset 144) derived from `st_dev`: libglnx's `chase` (flatpak, ostree) refuses a `statx` without it. A bind mount shares its source's id, which only makes mount-crossing checks lenient.
+Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, as a Linux built without `CONFIG_KEYS` (or older than 6.8) does; podman, crun and systemd helpers probe them once and fall back to `/proc/self/mountinfo`. `statx` reports `STATX_MNT_ID` (`stx_mnt_id` at offset 144), the id `/proc/self/mountinfo` shows for the mount of that `st_dev`: libglnx's `chase` (flatpak, ostree) refuses a `statx` without it. A bind mount shares its source's id, which only makes mount-crossing checks lenient.
 
 ## Limitations and open work
 
-- `KPATH_MAX` is 256 bytes, far below Linux's 4096.
-- The vDSO ([time](time.md)) has the clocks only, no `rt_sigreturn`: on AArch64 a one-page trampoline for it is mapped at `0x7fff_ff00_0000` (musl installs handlers without `SA_RESTORER`).
-- `getcpu` reports CPU 0; `sched_setaffinity` is accepted and ignored ([scheduler.md](scheduler.md#affinity)).
-- Several pointer arguments are still validated only shallowly (ioctl `arg` for block/DRM/tty, `getdents64`/`getcwd` buffers checked for one byte, `mount`, the `memfd_create` name), and some server paths still dereference user memory under their own locks (lane uptrfault's list); a bad pointer there kills the caller instead of returning `EFAULT`.
-- epoll: nested-epoll `ELOOP` and `EPOLLEXCLUSIVE` `EINVAL` checks are missing (a nested registration does follow its instance across `dup`/`close`, see [event-loop.md](event-loop.md#nested-epoll-follows-the-instance-not-the-number)); `CLOSE_RANGE_UNSHARE` in a multithreaded caller lets siblings see the closes (tracked on the [project board](https://github.com/users/forain/projects/1)).
+- The vDSO answers the clock calls without a system call where the counter allows it ([time.md](time.md)); on AArch64 a one-page `rt_sigreturn` trampoline is mapped at `0x7fff_ff00_0000` instead (musl installs handlers without `SA_RESTORER`).
+- Not implemented: `kexec_load`, kernel keyrings, `statmount`/`listmount`, io_uring, process accounting and swap. Open work is on the [project board](https://github.com/users/forain/projects/1).
 
 ## Code and tests
 
@@ -150,12 +148,12 @@ Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, 
 | Entry stubs | [arch/x86_64/src/syscall.rs](../../arch/x86_64/src/syscall.rs), [arch/aarch64/src/exception_asm.s](../../arch/aarch64/src/exception_asm.s) |
 | Userspace wrappers for private calls | [userland/libc](../../userland/libc) |
 
-Every regression suite is, in effect, a syscall conformance test; `uptrtest` drives 26 syscalls against lazy, file-backed, CoW and stack buffers plus deliberate `EFAULT` cases; `vfstest` covers the resolver (`*at` with real dirfds, chroot confinement, symlinks across mounts); `privtest` and `nettest` are C sources compiled unchanged for a Linux host and for LeandrOS, so every expectation in them has been checked against Linux. See [development/testing.md](../development/testing.md).
+Every regression suite is, in effect, a syscall conformance test; `uptrtest` drives 26 syscalls against lazy, file-backed, CoW and stack buffers plus deliberate `EFAULT` cases; `vfstest` covers the resolver (`*at` with real dirfds, chroot confinement, symlinks across mounts); `nettest` and `proctest` are C sources compiled unchanged for a Linux host and for LeandrOS, so every expectation in them has been checked against Linux. See [development/testing.md](../development/testing.md).
 
 ## See also
 
 - [ipc.md](ipc.md) — the native IPC calls
 - [processes.md](processes.md) — `clone`, `execve`, `wait4`
-- [modules.md](modules.md) — `init_module` / `finit_module` / `delete_module` (module loading; `delete_module` is `EBUSY`)
+- [modules.md](modules.md) — `init_module` / `finit_module` / `delete_module` (module loading and unloading)
 - [servers/README.md](../servers/README.md) — where most of the Linux surface is implemented
 - [arch-x86_64.md](arch-x86_64.md), [arch-aarch64.md](arch-aarch64.md) — the entry paths

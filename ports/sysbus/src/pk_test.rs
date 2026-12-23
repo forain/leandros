@@ -152,6 +152,11 @@ pub async fn run(c: zbus::Connection) -> (u32, u32) {
         Ok("gone".to_string())
     });
     check!("unprivileged refused (exit 77)", async {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(HELPER).map_err(|e| e.to_string())?.permissions().mode() & 0o7777;
+        if mode != 0o755 {
+            return Err(format!("{HELPER} has mode {mode:o}, wanted 755"));
+        }
         let rc = helper_as(65534, &["add", "htop"])?;
         if rc == HELPER_EXIT_DENIED {
             Ok(format!("exit {rc}"))

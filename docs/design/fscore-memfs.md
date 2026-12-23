@@ -1,5 +1,7 @@
 # memfs: tmpfs on fscore (lane memfs, 2026-12-09)
 
+> **Record.** Built and since then on by default (`tmpfs.memfs=0` goes back). Current description: [fscore](../servers/fscore.md).
+
 `servers/memfs` reimplements tmpfs as an `fscore` filesystem (`MemFs`: `SuperOps + InodeOps + FileOps +
 AddressSpaceOps`) served by the generic `fscore::serve::Serve` (walk, permissions, sticky, ACL and xattr
 namespace rules, rename rules and open-file table all come from `serve.rs` / `serve/mutate.rs`). The old tmpfs

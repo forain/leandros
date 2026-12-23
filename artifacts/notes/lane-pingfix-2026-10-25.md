@@ -3,7 +3,7 @@
 ## Verdict: ROOT-CAUSED (stale /bin/ping on the stick), debug-print FIXED
 
 ### ping 100% loss on the laptop
-- Not a kernel/net bug. On the laptop (kernel `#1 97ffd47688`), `nettest -g 172.16.0.2`
+- Not a kernel/net bug. On the laptop (kernel `#1 97ffd47688`), `nettest -g 192.0.2.2`
   passes icmp_raw/icmp_dgram 4/4 and `/tmp/ping-new` (current x86_64 build, md5 caac72c2…)
   gets 2/2 replies from the Mac, while `/bin/ping` (md5 9dc45685…, 239456 B) times out
   against the same target in the same session.

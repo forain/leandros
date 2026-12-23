@@ -612,7 +612,7 @@ TREE: reverted ALL M5d changes -> clean at c576f81 (instrumentation, GETPLANE/AD
 Resumed. main c576f81 clean, 0 qemu. Disk 446Gi free. Read full M5d trail.
 
 ### ★★★★ M5e TASK 1 SOLVED BY SOURCE ANALYSIS — loader needs NO synthetic sysfs/device-info ★★★★
-Read Mesa 25.3.6 loader (~/.claude-forain/jobs/afde2e74/tmp/mesa-wave2/src/mesa). The M5d llvmpipe
+Read Mesa 25.3.6 loader (~/.claude/jobs/afde2e74/tmp/mesa-wave2/src/mesa). The M5d llvmpipe
 EGL failures were a DRIVER-SELECTION bug, NOT a device-info gap:
 - gbm_dri.c dri_device_create: if !GBM_ALWAYS_SOFTWARE -> dri_screen_create (tries HARDWARE driver
   by kernel DRM version name "leandros-drm" -> get_driver_descriptor miss -> kmsro STUB ->

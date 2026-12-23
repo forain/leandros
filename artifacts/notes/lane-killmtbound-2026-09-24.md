@@ -2,7 +2,7 @@
 
 Machine: linux desktop, x86_64/KVM (also verified aarch64/TCG on the same box).
 Base `origin/main` `d16c563`. Branch `lane/killmtbound`, head `c0f56d1` (pushed).
-Worktree: `/run/media/forain/samsung970pro512/leandros-siblings/leandros-killmtbound`.
+Worktree: `/mnt/disk/leandros-siblings/leandros-killmtbound`.
 
 ## Problem
 

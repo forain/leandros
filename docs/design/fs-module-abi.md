@@ -1,8 +1,9 @@
 # File-system module ABI (lane kfsabi)
 
-A file system can be built as a loadable module (`=m`) the way a driver can. Design and lane plan:
-`orch/designs/fskmod-plan.md`. This file says what exists and how to write one. The first user is the
-test module `modules/hellofs`; xfs follows (lane xfsmod).
+> **Record.** Built and in use by xfs, FUSE, FAT and overlay. This is the current description of the ABI; building and loading modules is in [Loadable kernel modules](../kernel/modules.md).
+
+A file system can be built as a loadable module (`=m`) the way a driver can. This file says what exists and how to write one. The first user is the
+test module `modules/hellofs`; xfs, FUSE, FAT and overlay followed.
 
 ## What crosses the boundary
 
@@ -221,7 +222,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * **Suite** `fusemod` (`fusemodtest.py`, private `FUSE_FS=m` kernel, `configs/fusemod.config`): `/bin/fusemini` (a 150-line real daemon,
   `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EBUSY (open fd, mounted, open file at
   umount), reload x3, 100x mount/umount against a background rmmod loop (memory <= control + 4 MiB, no fd leak), `modules.blacklist=fuse`.
-  Farm: `RG_KCFG=fusemod regress3.sh <ref> x86_64 --suite fusemod --suite fuse`.
+  Farm: `RG_KCFG=fusemod` with the suites `fusemod` and `fuse`.
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
   open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk` (EINVAL under `=m`; the
@@ -248,7 +249,7 @@ adapter, and pins the layer ports. For `=m` it then **stages** the resolved laye
 `umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EBUSY while any overlay is mounted (the module's
 superblock count, like xfs/fuse). Suite `ovlmod` (`ovlmodtest.py`, private `OVERLAY_FS=m` kernel): no overlay at boot, autoload on mount,
 copy-up/create/whiteout through the module, EBUSY while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
-`modules.blacklist=overlay`. Farm: `RG_KCFG=ovlmod regress3.sh <ref> x86_64 --suite ovlmod --suite ovl`.
+`modules.blacklist=overlay`. Farm: `RG_KCFG=ovlmod` with the suites `ovlmod` and `ovl`.
 
 **mmap redirects to the real layer; rmmod with live redirected mappings works (lane ovlmmap3, ABI v5).** `KFsOps` gained the slot
 `map_target(sb, ino, fh, shared, *KRealTarget) -> 0 (out set) | 1 (none) | -errno` (add-only; a v4 module has no slot and the adapter answers
@@ -270,7 +271,7 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 ## ABI v6 (lane fsabi6)
 
-Design: orch/designs/fsmodabi.md. Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.
+Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.
 
 **Version.** `KFsTypeOps.abi` (`major << 16 | minor`, `KFS_ABI`); minor = the number of `KFsOps` slots. A table whose `size` stops before the
 field reads as 1.0. `kapi_fs_abi()` returns the kernel's word. `kapi_fs_register` answers `-71` (EPROTO) and logs `[kmod] fs abi major X != Y`

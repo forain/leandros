@@ -189,6 +189,7 @@ pub use hw::{dc_range, flips, present};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     fn pattern(w: usize, h: usize, pitch: usize) -> Vec<u8> {
         let mut v = vec![0xEEu8; pitch * h];

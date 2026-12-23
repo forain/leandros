@@ -1,4 +1,4 @@
-# lane rekeychk - Anvara 60 s GTK rekeys vs ping gaps and "undecrypted" (openbugs L12 #54), 2026-10-25
+# lane rekeychk - HomeAP 60 s GTK rekeys vs ping gaps and "undecrypted" (openbugs L12 #54), 2026-10-25
 
 Verdict: PARTIAL / gaps REFUTED as rekey-caused; "undecrypted" ROOT-CAUSED to missed group-key handshakes (cause of the miss open).
 

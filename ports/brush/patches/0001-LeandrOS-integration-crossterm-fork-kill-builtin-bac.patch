@@ -1,5 +1,5 @@
 From 78302b5050c7c6ac62393bb536a7a4b93292b7ab Mon Sep 17 00:00:00 2001
-From: Leandro Forain <leandro.forain@instructure.com>
+From: LeandrOS <leandros@example.org>
 Date: Fri, 18 Sep 2026 00:55:50 -0300
 Subject: [PATCH 1/6] LeandrOS integration: crossterm fork, kill builtin,
  background job pids
@@ -47,7 +47,7 @@ index b759572c..7cb6a8c1 100644
 +# (from a timeout or a signal-interrupted poll) used to get handed to the
 +# NEXT caller of cursor::position(), which is what made reedline paint
 +# command output over itself on aarch64 (TODO item 17). See
-+# /Users/forain/code/crossterm's git history for the patch. Covers reedline's
++# ~/code/crossterm's git history for the patch. Covers reedline's
 +# transitive crossterm dependency too, since this is a workspace-wide patch.
 +[patch.crates-io]
 +crossterm = { path = "../crossterm" }

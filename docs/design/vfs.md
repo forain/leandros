@@ -1,5 +1,7 @@
 # VFS
 
+> **Record.** Current for special files; the VFS as a whole is described in [VFS](../servers/vfs.md).
+
 ## Specials (FIFO, UNIX socket, character and block device nodes)
 
 Specials are served by the VFS; a filesystem only stores the inode. Device nodes are emitted by f2fs and tmpfs, named

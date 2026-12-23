@@ -35,7 +35,7 @@ of 3). After: 36/36, `excl: exclusive=1 woken=1`, control `exclusive=0 woken=3`.
   RELIBC_LINKED test programs use it (lane nowake): the desktop (Firefox, COSMIC)
   is musl, whose poll() is the kernel's ppoll. Changed anyway: relibc poll/ppoll
   now call the kernel's ppoll directly (relibc branch `leandros/epollabi`
-  9928b292 in /Users/forain/code/relibc-epollabi, on master 10ef96ee; not merged
+  9928b292 in ~/code/relibc-epollabi, on master 10ef96ee; not merged
   into relibc master — build with LEANDROS_RELIBC_DIR or merge it there).
 - Kernel zero-timeout / single-fd path (what Firefox's VA-API pool hits): a probe
   of an ordinary descriptor looked it up three times (`resolve_fd`,

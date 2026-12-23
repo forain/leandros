@@ -1193,6 +1193,16 @@ impl Dev {
         self.rx_release(out);
     }
 
+    /// The old pairwise key is out of the receiver: deliver what still waits
+    /// under it, then start the receive packet numbers of the next one.
+    fn rx_key_change(&mut self) {
+        let mut out = Vec::new();
+        for r in self.agg.tids.iter_mut().flatten() { r.flush(&mut out); }
+        self.rx_release(out);
+        RX_MGMT_PN.store(0, Ordering::Relaxed);
+        if let Some(g) = self.guard.as_mut() { g.pairwise_key(); }
+    }
+
     /// Frames a reorder buffer released, in order.
     fn rx_release(&mut self, out: Vec<RxItem>) {
         for it in out {
@@ -1369,7 +1379,8 @@ impl Dev {
             let mut v = Vec::with_capacity(n);
             v.extend_from_slice(eth);
             wm::gk::note_eapol_rx(ht::qos_tid_seq(frame).map_or(0xff, |(t, _)| t));
-            if self.notifs.len() < 512 { self.notifs.push_back(RxPacket { cmd: 1, group: 0xff, seq: 0x8000, data: v }); }
+            let seq = if wf::frame_control(frame).unwrap_or(0) & wf::fc::PROTECTED != 0 { EAPOL_PROTECTED } else { 0x8000 };
+            if self.notifs.len() < 512 { self.notifs.push_back(RxPacket { cmd: 1, group: 0xff, seq, data: v }); }
             else { wm::gk::note_eapol_qfull(); }
             return;
         }
@@ -3163,6 +3174,11 @@ fn sae_auth(st: &mut sae::Sae, b: &wf::Bss, own: &[u8; 6], h2e: bool, aborted: &
 fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut u32) -> Res<()> {
     if eth.len() < 14 { return Ok(()); }
     let src = &eth[0..6];
+    if sup.needs_snonce() {
+        let mut n = [0u8; 32];
+        sched::random::fill(&mut n);
+        sup.set_snonce(n);
+    }
     for ev in sup.on_eapol(&eth[14..]) {
         use crate::wifi_crypto::HsEvent;
         match ev {
@@ -3175,14 +3191,25 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 if !with_dev(|d| tx_data(d, &f, true)).unwrap_or(false) { log("EAPOL transmit failed"); } else { *sent += 1; }
             }
             HsEvent::InstallPtk(tk) => {
-                // Let message 4 leave in the clear before the key changes TX.
+                // Let message 4 leave (in the clear, or under the old key) before the key changes TX.
                 msleep(5);
+                if with_dev(|d| d.link.as_ref().is_some_and(|l| l.tk.is_some())).unwrap_or(false) {
+                    // A running link. Once the firmware has answered, every frame
+                    // it decrypted with the old key has been taken in.
+                    let r = send(cmd::ADD_STA_KEY, None, &asc::remove_sta_key(AP_STA_ID, 0))?;
+                    let st = cmd::le32(&r, 0).unwrap_or(0) & 0xff;
+                    if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("old pairwise key", st)); }
+                    with_dev(|d| d.rx_key_change());
+                }
                 let r = send(cmd::ADD_STA_KEY, None, &asc::add_sta_key_ccmp(AP_STA_ID, 0, 0, &tk, false))?;
                 let st = cmd::le32(&r, 0).unwrap_or(0) & 0xff;
                 if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("pairwise key", st)); }
                 with_dev(|d| {
+                    let first = d.link.as_ref().is_some_and(|l| l.tk.is_none());
+                    // Queued frames carry their key and packet number: both change at once.
                     if let Some(l) = d.link.as_mut() { l.tk = Some(tk); l.pn = 0; }
-                    if let Some(g) = d.guard.as_mut() { g.pairwise_key(); }
+                    // On a running link the numbers restarted before the key came in.
+                    if first { if let Some(g) = d.guard.as_mut() { g.pairwise_key(); } }
                 });
                 log("pairwise key (CCMP) installed");
             }
@@ -3416,10 +3443,21 @@ fn monitor_once(bssid: &[u8; 6], budget_ms: u64) -> Option<Fail> {
                         }
                     }
                 } else if p.group == 0xff && p.cmd == 1 {
-                    // EAPOL after completion: group rekey.
+                    // EAPOL after completion: a rekey.
+                    let ki = p.data.get(14..).and_then(wc::parse_eapol_key).map_or(0, |k| k.key_info);
+                    let pairwise = ki & wc::key_info::TYPE_PAIRWISE != 0;
+                    // As wpa_supplicant: with PMF a new handshake starts encrypted.
+                    if PMF_ON.load(Ordering::Relaxed) && pairwise && ki & wc::key_info::MIC == 0 && p.seq != EAPOL_PROTECTED {
+                        ilog!("EAPOL: message 1 in the clear on a protected link ignored");
+                        continue;
+                    }
                     let mut n = 0;
                     let r = GROUP_REKEY.lock().as_mut().map(|s| handle_eapol(s, &p.data, &mut n));
-                    if let Some(Err(e)) = r { ilog!("group rekey failed: {:?}", e); }
+                    if let Some(Err(e)) = r {
+                        // Without the pairwise key both sides have, the link is over.
+                        if pairwise { ilog!("pairwise rekey failed: {:?}", e); return Some(e.into()); }
+                        ilog!("group rekey failed: {:?}", e);
+                    }
                 } else if p.group <= 1 && p.cmd == cmd::MISSED_BEACONS_NOTIFICATION {
                     let since_rx = cmd::le32(&p.data, 4).unwrap_or(0);
                     let consec = cmd::le32(&p.data, 8).unwrap_or(0);
@@ -3487,7 +3525,9 @@ fn monitor_link(bssid: &[u8; 6]) -> Disc {
     }
 }
 
-/// The completed supplicant, kept for group-key rekeys.
+/// `RxPacket::seq` of an EAPOL frame that arrived encrypted.
+const EAPOL_PROTECTED: u16 = 0x8001;
+/// The completed supplicant, kept for rekeys.
 static GROUP_REKEY: Mutex<Option<crate::wifi_crypto::Supplicant>> = Mutex::new(None);
 /// WPA3 allowed (iwlwifi.sae, default on): SAE, and PMF on PSK networks that demand it.
 static PMF_CAPABLE: AtomicBool = AtomicBool::new(true);

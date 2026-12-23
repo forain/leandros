@@ -16,17 +16,22 @@ fn die(msg: &str) -> ! {
 const USAGE: &str = "usage:
   leandros-install list [--json] [--allow-removable]
   leandros-install install --target /dev/X --yes [--root-gib N] [--allow-removable]
-                           [--no-verify] [--zero-fill] [--json] [--dry-run]
+                           [--no-verify] [--zero-fill] [--erase-windows-boot] [--json] [--dry-run]
+                           (--erase-windows-boot also erases an EFI partition that starts a Windows on another disk)
   leandros-install install --mode dualboot --target /dev/X --use-free --yes [--root-gib N]
-                           [--json] [--dry-run]   (installs only into unallocated space)
+                           [--windows] [--json] [--dry-run]   (installs only into unallocated space; --windows
+                           accepts a disk only Windows boots from, LeandrOS then needs a firmware boot entry)
   leandros-install install --mode dualboot --target /dev/X --after-shrink --yes [--root-gib N]
                            [--json] [--dry-run]   (session B: needs shrink-status ready_b; shrinks the
                            p2 GPT entry to the shrunk filesystem, then installs into the freed gap)
   leandros-install install --mode dualboot --target /dev/X --reinstall [--keep-home|--wipe-home]
                            --yes [--json] [--dry-run]   (rewrite the existing LeandrOS partition set in
                            place: GPT untouched, home kept by default, marker-owned ESP files only)
-  leandros-install repair-esp [--boot DEV] [--esp DEV]
-      recreate the three LeandrOS files on a dual-boot disk's shared ESP (runs espctl repair-esp)
+  leandros-install repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]
+      recreate the three LeandrOS files on a dual-boot disk's shared ESP (runs espctl repair-esp, which refuses while a
+      Windows that starts from it is not shut down cleanly; --ignore-windows writes all the same)
+  leandros-install check-windows --target /dev/X [--json]
+      gate W1 alone: fails while a Windows on the disk, or one that starts from its ESP, is not shut down cleanly
   leandros-install gaps --dev FILE|/dev/X [--sector-size 512|4096]
   leandros-install shrink --part /dev/Xp2 --to SIZE [--dry-run] --yes [--json]
       session A of the dual-boot ext4 shrink (filesystem only, GPT untouched)
@@ -118,6 +123,8 @@ fn parse_opts(args: &[String]) -> Opts {
             "--keep-home" => { o.wipe_home = false; i += 1; }
             "--wipe-home" => { o.wipe_home = true; i += 1; }
             "--use-free" => { o.use_free = true; i += 1; }
+            "--windows" => { o.windows = true; i += 1; }
+            "--erase-windows-boot" => { o.erase_windows_boot = true; i += 1; }
             "--after-shrink" => { o.after_shrink = true; o.use_free = true; i += 1; }
             "--backup-root" => { o.backup_root = Some(args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"))); i += 2; }
             "--user" => { o.setup_args.user = Some(val(i)); i += 2; }
@@ -191,12 +198,24 @@ fn run_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("repair-esp") => {
-            // The ESP logic lives in espctl (fatfs, owner markers); one implementation.
+            // The ESP logic lives in espctl (fatfs, owner markers); one implementation. It calls `check-windows` first.
             let st = std::process::Command::new("espctl").arg("repair-esp").args(&args[1..]).status();
             match st {
                 Ok(s) if s.success() => {}
                 Ok(s) => bye(s.code().unwrap_or(1)),
                 Err(e) => die(&format!("cannot run espctl: {e}")),
+            }
+        }
+        Some("check-windows") => {
+            let o = parse_opts(&args);
+            let out = Out { json: o.json };
+            match o.target.as_deref().ok_or("--target /dev/X is required".to_string()).and_then(|t| leandros_install::dualboot::check_windows(t, &out)) {
+                Ok(true) => {}
+                Ok(false) => bye(1),
+                Err(e) => {
+                    out.error(&e);
+                    bye(2); // not a refusal
+                }
             }
         }
         Some("shrink") | Some("shrink-status") => {

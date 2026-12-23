@@ -17,7 +17,7 @@ The `arch-x86_64` crate is everything the kernel needs from an x86-64 CPU: per-C
 | APIC timer, TSC frequency, monotonic clock | [arch/x86_64/src/timer.rs](../../arch/x86_64/src/timer.rs) |
 | IOAPIC, 8259 masking, PS/2 keyboard, RTC, ACPI power | `ioapic.rs`, `pic.rs`, `keyboard.rs`, `rtc.rs`, `power.rs` |
 
-Fixed vectors: 0–31 exceptions, **32** the timer, **33** the PS/2 keyboard (IOAPIC IRQ 1, registered as a fixed vector), **0x40** the reschedule IPI, **0xFD** the TLB-shootdown IPI, **0xFF** spurious. Every other vector 0x21–0xEF is a dynamic device vector.
+Fixed vectors: 0–31 exceptions, **32** the timer, **33** the PS/2 keyboard (IOAPIC IRQ 1, registered as a fixed vector), **0x40** the reschedule IPI, **0xFB** the cross-CPU MSR call, **0xFC** the KVM vCPU kick, **0xFD** the TLB-shootdown IPI, **0xFF** spurious. Every other vector 0x21–0xEF is a dynamic device vector.
 
 ## How it works
 
@@ -58,7 +58,7 @@ The entry assembly uses deliberate shortcuts — for instance it trusts the live
 
 CPUs come from the ACPI MADT (Local APIC and Local x2APIC entries with Enabled set, deduplicated, BSP excluded; disabled and hot-plug entries are counted, never started). The trampoline is copied to physical page `0x7000` (kept out of the buddy allocator with the rest of the first megabyte); its GDT/GDTR sit at `+0xE00`, and a size check refuses SMP rather than let code and GDT overlap. Start-up is **targeted**: INIT to every target, one 10 ms wait, then per AP publish its stack and APIC ID, SIPI, ~200 µs, SIPI, and wait for it to count itself online. The trampoline computes its own APIC ID from CPUID (leaf 0xB EDX, else leaf 1 EBX[31:24]) and claims the parameter block with `lock cmpxchg` only if the published ID is its own; the BSP fences off a non-responder with the same `cmpxchg`, so a late riser parks in `cli; hlt` instead of sharing the next AP's stack. The trampoline enables `EFER.NXE` together with `LME`, because NX bits in the page tables are reserved until then; it sets only `PE` and `PG` in `CR0`. In `sched_ap_entry` each AP adopts the BSP's PAT first, then runs the same `enable_sse` as the BSP — which is where `CR0.WP` is set (until 2026-09-27 APs ran with `WP=0`, so kernel stores into CoW and read-only user pages silently succeeded and ten `uptrtest` CoW cases failed on x86-64 only) — then initialises its APIC, GDT/TSS, SYSCALL MSRs and local timer, and parks until the scheduler opens. Rationale and the topology matrix: [scheduler.md](scheduler.md#dense-cpu-indices-decided-at-bring-up).
 
-SMT topology (`arch_core_of`) is derived from the APIC ID shifted by the SMT width from CPUID, so the idle-CPU picker can prefer a whole idle core.
+SMT topology (`arch_core_of`) is derived from the APIC ID shifted by the SMT width from CPUID, so the idle-CPU picker can prefer a whole idle core. What an idle CPU executes (HLT, or MWAIT C-states on request) is in [scheduler.md](scheduler.md#idle-states).
 
 ### PAT, identical on every CPU
 
@@ -75,7 +75,7 @@ Measured benefit: a 1 MiB `memcpy` into a host-visible virtio-gpu blob, WC media
 
 ### TLB shootdown
 
-`LOADED_ROOT[cpu]` is published at every CR3 write, ordered against the PTE store by a fence (Dekker style). `arch_tlb_flush_range(root, va, pages)` does a local `invlpg` and sends vector 0xFD **only to CPUs that currently have `root` loaded** — none at all for a single-threaded process. Acknowledgements are per-CPU flush generations, not a global lock; the initiator's wait is bounded (200 k spins), and every IRQ-masked spin loop in the kernel — on an address space's `busy` flag, on a `TrackedMutex`, or waiting for an ack — services pending flushes itself, because a target spinning with IRQs masked would otherwise never take the IPI. The ICR write is IRQ-safe. Numbers are in [memory.md](memory.md#tlb-shootdown).
+`LOADED_ROOT[cpu]` is published at every CR3 write, ordered against the PTE store by a fence (Dekker style). `arch_tlb_flush_range(root, va, pages)` does a local `invlpg` and sends vector 0xFD **only to CPUs that currently have `root` loaded** — none at all for a single-threaded process. In x2APIC mode one ICR write reaches a whole cluster of targets, or all other CPUs at once (`tlb.ipicast=0` sends one per CPU). Acknowledgements are per-CPU flush generations, not a global lock; the initiator's wait is bounded (200 k spins), and every IRQ-masked spin loop in the kernel — on an address space's `busy` flag, on a `TrackedMutex`, or waiting for an ack — services pending flushes itself, because a target spinning with IRQs masked would otherwise never take the IPI. The ICR write is IRQ-safe. Numbers are in [memory.md](memory.md#tlb-shootdown).
 
 ### Timer and TSC
 

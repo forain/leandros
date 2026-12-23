@@ -44,7 +44,14 @@ mcopy -oi "$TFAT" "$LIMINE_DIR/limine-bios.sys" ::/boot/limine/limine-bios.sys
 mcopy -oi "$TFAT" "$LIMINE_DIR/limine-bios.sys" ::/limine-bios.sys
 mcopy -oi "$TFAT" "target/final-$ARCH/kernel" ::/kernel.elf
 mcopy -oi "$TFAT" "initrd-$ARCH.cpio" ::/initrd.gz
-mcopy -oi "$TFAT" limine/limine.conf ::/limine.conf
+# The QEMU image's own copy, as in build-all.sh: the root volume by label, and the mark of an image
+# built for a virtual machine.
+QCONF="limine-qemu-$ARCH.conf"
+awk '{ print } /^[ \t]*path:.*kernel/ && !done { print "\tcmdline: root=LABEL=leandros-root leandros.vmimage=1"; done = 1 }' \
+    limine/limine.conf > "$QCONF"
+grep -q "root=LABEL=leandros-root" "$QCONF" || { echo "limine.conf: no kernel path line" >&2; exit 1; }
+mcopy -oi "$TFAT" "$QCONF" ::/limine.conf
+rm -f "$QCONF"
 dd if="$TFAT" of="$IMG" bs=512 seek=2048 conv=notrunc 2>/dev/null
 rm -f "$TFAT"
 if [[ "$ARCH" == "x86_64" ]]; then

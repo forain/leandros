@@ -24,7 +24,7 @@ and MJPEG (those + 848x480, 960x540, 1280x720), all 30 fps; 7 isoch alts on ep 0
 Negotiated MJPEG 640x480 → max_payload 3072 → alt 7 (1024 x 3, burst 2, 240 TDs).
 30/30 frames, all start with JPEG SOI `ffd8`, sizes 6852 → 27712 B as auto-exposure ramps, checksums
 differ frame to frame (e.g. 143cb891, c01122f9, …, 9681973c); payloads 16032, dropped 0, device
-errors 0, isoch missed 0, underrun 0. Logs: artifacts/remote-logs/20261027-222111-172.16.149.179/klog-all.txt.
+errors 0, isoch missed 0, underrun 0. Logs: artifacts/remote-logs/20261027-222111-192.0.2.179/klog-all.txt.
 
 ## Next steps (V4L2 + camtest)
 1. Device node: `/dev/video0` (char 81:0) in the VFS device list (servers/vfs/src/lib.rs, like /dev/dri),

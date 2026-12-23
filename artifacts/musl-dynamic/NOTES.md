@@ -1,6 +1,6 @@
 # musl DYNAMIC linking world — K3-prep lane
 
-Workdir: `/Users/forain/.claude-forain/jobs/afde2e74/tmp/musl-dynamic`
+Workdir: `~/.claude/jobs/afde2e74/tmp/musl-dynamic`
 Goal: build a real, DYNAMIC musl userland (`ld-musl-<arch>.so.1` + `libc.so` + crt objects +
 headers) for x86_64-linux-musl and aarch64-linux-musl, plus a test corpus (C dynamic exe, dlopen,
 Rust dynamic-musl), then extract the exact loader/auxv expectations (PT_INTERP, DT_NEEDED, ET_DYN,

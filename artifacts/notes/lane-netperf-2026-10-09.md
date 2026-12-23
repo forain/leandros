@@ -26,7 +26,7 @@ Other limits found on the way: UDP sockets had 8 or 16 receive slots
 the daemon's readiness publication was a system-wide `wake_poll()` herd per
 pass, which could not simply be run 10x more often.
 
-The internet line itself (Mac on the same LAN, 192.168.8.1): ~14 Mbit/s for
+The internet line itself (Mac on the same LAN, 198.51.100.1): ~14 Mbit/s for
 one `curl` stream from cachefly (CDN, ~35 ms), ~16 Mbit/s with four, ~3.8
 Mbit/s from tele2 (path-limited). So on the PC the expected ceiling is the
 line, roughly 15-30 Mbit/s depending on the moment, not 1 Gbit/s.
@@ -105,7 +105,7 @@ Same stick procedure as lane/r8169 (`net.test=1` default). Expected:
 
 ```
 [r8169] interrupt: MSI vector 0x41 (RX + link/errors)
-NETCHECK ping: PASS gateway 192.168.8.1: 4/4 replies, avg ~1 ms        (was 12.1 ms)
+NETCHECK ping: PASS gateway 198.51.100.1: 4/4 replies, avg ~1 ms        (was 12.1 ms)
 NETCHECK download: PASS ... from cachefly.cachefly.net ... = 15-30 Mbit/s   (was 2.0 from tele2)
   download| far speedtest.tele2.net: ... 3-5 Mbit/s                      (path-limited, like the Mac)
 NETCHECK download4: PASS 4 streams ... ~15-30 Mbit/s

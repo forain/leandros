@@ -13,7 +13,7 @@ Branch lane/displays @ 59057ac (base f0c8994), pushed.
 - Artifacts (not in git): cosmic-randr built unmodified at 6e8e795 (the rev cosmic-settings pins) to ~/code/leandros-artifacts/m6-session-bins/out/cosmic-randr-{aarch64,x86_64}, stripped, NEEDED libc only. Copied to the same path on the desktop.
 
 ## State when stopped
-- Builds were still running: Mac aarch64 (worktree ~/code/leandros-displays) and desktop x86_64 (worktree /run/media/forain/samsung970pro512/leandros-siblings/leandros-displays, built with SKIP_FIREFOX/SKIP_PORTAL). Neither has finished, so nothing is booted and nothing is verified.
+- Builds were still running: Mac aarch64 (worktree ~/code/leandros-displays) and desktop x86_64 (worktree /mnt/disk/leandros-siblings/leandros-displays, built with SKIP_FIREFOX/SKIP_PORTAL). Neither has finished, so nothing is booted and nothing is verified.
 - Helper: scratchpad dsp.py (key/type/click/shot through driver.py).
 - Next steps: boot --virgl on both arches; cat the active_page state file; screenshot the launcher before Enter; run `cosmic-randr list` from serial with XDG_RUNTIME_DIR=/run/user/1000; open the Displays page; try `cosmic-randr mode <out> 1024 768`, revert, scale 1.25 then revert; drmsmoke 78+; COSMIC smoke.
 - Open risk: whether a mode switch presents correctly (present_blob_fb scans out at the fb size, which should follow; the legacy flip path uses crtc.mode).

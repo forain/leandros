@@ -2,7 +2,7 @@
 
 ## L6.8 "deploy-files ~0.2 MB/s" — PARTIAL (cause found; one driver bug fixed; rest is the radio link)
 
-### Where the time goes (good kernel cf0514ad, Anvara 5G ch 40, -77 dBm, no Ethernet cable: eth0 `link: down`)
+### Where the time goes (good kernel cf0514ad, HomeAP 5G ch 40, -77 dBm, no Ethernet cable: eth0 `link: down`)
 
 | path | result |
 |---|---|
@@ -34,7 +34,7 @@ re-checked at most every 2 s) it starts the legacy chain. HT entries keep STBC o
 Host tests `stbc_legacy_chain_starts_on_the_antenna_that_delivers` (fails without the fix) and
 `stbc_legacy_chain_keeps_antenna_when_equal` (no flapping at 50 vs 55 %); iwlwifi-tests 140/140.
 
-### After (trial deployspeed-legant = main cbcdf0f0 + fix, same BSS Anvara 5G, -79 dBm)
+### After (trial deployspeed-legant = main cbcdf0f0 + fix, same BSS HomeAP 5G, -79 dBm)
 
 | | before (good) | after (trial) |
 |---|---|---|
@@ -50,14 +50,14 @@ rc flipped once (`toggles 1`, `ant B`). PROMOTED as good on the laptop.
 - The link itself: -77..-79 dBm on 5 GHz, rc lives at 6M legacy; MCS0-3 deliver 8-50 %.
   Laptop placement or an Ethernet cable is the real fix for deploy speed (e1000e is idle).
 - Downlink varies 4-9 Mbit/s run to run (AP side, ap_retry ~20 %).
-- After the reboot autoconnect picked 2.4 GHz "Anvara" (-74 dBm) over "Anvara 5G" (-77..-79):
+- After the reboot autoconnect picked 2.4 GHz "HomeAP" (-74 dBm) over "HomeAP 5G" (-77..-79):
   there 4.4 Mbit/s up / 3.8 down. Which band is better here is not settled.
 - `netctl connect SSID --bssid` reports `unsupported-security` / `no-secret` for a saved
-  WPA2/WPA3 profile; `connect --uuid` works. Repro: `netctl connect "Anvara 5G" --bssid <mac>`.
+  WPA2/WPA3 profile; `connect --uuid` works. Repro: `netctl connect "HomeAP 5G" --bssid <mac>`.
 
 ## L6.4 TLS "Decryption failed" over Wi-Fi
 
-VERIFIED (no TLS error) on trial/good deployspeed-legant, Anvara 5G (-79 dBm, wifi0 only).
+VERIFIED (no TLS error) on trial/good deployspeed-legant, HomeAP 5G (-79 dBm, wifi0 only).
 The guest has no curl; git over HTTPS (git 2.47.3, TLS) is the client: `git clone --depth 1
 https://github.com/torvalds/linux /tmp/lx` twice (245 s and 144 s; pack size not recorded, est. ~250 MB).
 Both downloads completed without any TLS / "decryption failed" / "bad record mac" error, est. ~500 MB in

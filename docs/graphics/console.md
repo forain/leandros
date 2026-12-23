@@ -40,7 +40,7 @@ Console and klog lines carry a monotonic uptime stamp (`printk.time=0` disables 
 
 ### Atomic writes
 
-Console writes are atomic (`b3659fa`). They were not always: a kernel trace interleaved mid-sequence with the shell's `ESC[38;5;` prompt colour once spliced into a literal `ESC[3i` — ANSI *media copy* — which opened a print dialog on the host terminal. The CSI final-byte alphabet is now restricted to what the console implements, and kernel log lines print whole through a per-CPU outbox, so they no longer interleave into a `Password:` prompt either. They also wait, for up to about two seconds, while a program is in the middle of a line that it prints with several writes.
+Console writes are atomic (`b3659fa`). They were not always: a kernel trace interleaved mid-sequence with the shell's `ESC[38;5;` prompt colour once spliced into a literal `ESC[3i` — ANSI *media copy* — which opened a print dialog on the host terminal. The CSI final-byte alphabet is now restricted to what the console implements, and kernel log lines print whole through a per-CPU outbox, so they no longer interleave into a `Password:` prompt either. The servers write many lines in pieces; `sched::conline` collects those per task, because the outbox alone splits a line whose writer moves to another CPU. They also wait, for up to about two seconds, while a program is in the middle of a line that it prints with several writes.
 
 ### Never read the surface you draw on
 
@@ -87,7 +87,6 @@ Writes to `/dev/fb0` are copied into the console shadow and transferred to the h
 
 - The vector-font path is dormant; only the bitmap font ships.
 - Kernel log lines go to VT 1's plane only (as with `console=tty1`).
-- On return to VT 1 from a compositor, the console text flashes until the compositor's first present, because the libseat shim never sets `KD_GRAPHICS` on that VT.
 - Combining marks are dropped rather than composed, and wide glyphs come from the same bitmap font, so coverage outside Latin is limited.
 - A scroll is still a full-surface blit and transfer.
 

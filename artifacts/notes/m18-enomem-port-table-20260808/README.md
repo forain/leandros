@@ -1,6 +1,6 @@
 # "Out of memory" was 64 IPC ports, and the fix is not more RAM
 
-2026-08-08, Linux box (`forain@172.16.158.150`), **x86_64/KVM only**, QEMU 11.0.1,
+2026-08-08, Linux box (`user@192.0.2.150`), **x86_64/KVM only**, QEMU 11.0.1,
 release builds, fresh f2fs images. aarch64 is the Mac lane's to confirm.
 
 Harnesses: `artifacts/m17_census.py` (unchanged, inherited), `artifacts/m18_regress.py`,

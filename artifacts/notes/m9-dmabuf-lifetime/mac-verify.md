@@ -642,6 +642,6 @@ helpers in `drivers/src/drm_device_interface.rs`, all marked `LANE T THROWAWAY`.
 `/opt/homebrew/share/qemu/edk2-arm-vars.fd`. It is `.gitignore`d. Every future aarch64
 worktree lane needs this, or QEMU exits instantly with an empty serial log (§1bis).
 
-Raw logs: `/private/tmp/claude-501/-Users-forain-code-leandros/b625f53e-1f90-454e-8d4a-e4da9aae5da2/scratchpad/`
+Raw logs: `/tmp/leandros-notes/b625f53e-1f90-454e-8d4a-e4da9aae5da2/scratchpad/`
 (`T-aaA-*`, `T-aaB-*`, `T-leak-*`, `T-leak2-*`, `T-x86A-*`, `T-build-*`, `T-kern-*`),
 plus the liveness screenshot `T-leak2-screen.png`.

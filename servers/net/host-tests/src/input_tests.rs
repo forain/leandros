@@ -288,6 +288,45 @@ fn tcp_needs_two_unicast_ends() {
     assert_eq!(h.set.get::<tcp::Socket>(s).state(), tcp::State::SynReceived);
 }
 
+/// A reset ends a connection only at the next expected sequence number; elsewhere in the window it is
+/// asked back about, once a second, and outside the window it is dropped.
+#[test]
+fn a_reset_must_name_the_next_byte() {
+    for v6 in [false, true] {
+        let mut h = acquainted();
+        let b = || tcp::SocketBuffer::new(vec![0; 4096]);
+        let mut s = tcp::Socket::new(b(), b());
+        s.listen(80).unwrap();
+        let s = h.set.add(s);
+        let seg = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
+            let t = tcp_msg(4000, 80, seq, ack, flags, &[], data);
+            if v6 { eth(0x86dd, &ip6(PEER6, ME6, 6, 64, &t)) } else { eth(0x0800, &ip4(PEER4, ME4, 6, 1, 0, &t)) }
+        };
+        let at = if v6 { 54 } else { 34 };
+        let word = |f: &[u8], o: usize| u32::from_be_bytes(f[at + o..at + o + 4].try_into().unwrap());
+        let out = h.feed(seg(999, 0, 2, &[]));
+        assert_eq!(out.len(), 1);
+        let mine = word(&out[0], 4).wrapping_add(1);
+        h.feed(seg(1000, mine, 16, b"0123456789"));
+        assert_eq!(h.set.get::<tcp::Socket>(s).state(), tcp::State::Established);
+        for _ in 0..3 { h.now += 200; h.poll(); }
+        for seq in [0, 999, 1000, 1009, 1000 + 4096, 0x9000_0000] {
+            assert!(h.feed(seg(seq, 0, 4, &[])).is_empty(), "v6 {v6}: outside, {seq}");
+        }
+        for round in 0..3 {
+            let out = h.feed(seg(1011 + round, 0, 4, &[]));
+            assert_eq!(out.len(), 1, "v6 {v6}: in the window");
+            assert_eq!((out[0][at + 13], word(&out[0], 8)), (16, 1010), "v6 {v6}: an ACK of what is expected");
+            for seq in 1011..1060 { assert!(h.feed(seg(seq, 0, 4, &[])).is_empty(), "v6 {v6}: one a second"); }
+            h.now += 1000;
+        }
+        assert_eq!(h.set.get::<tcp::Socket>(s).state(), tcp::State::Established);
+        assert_eq!(h.set.get::<tcp::Socket>(s).recv_queue(), 10, "the data is still there");
+        assert!(h.feed(seg(1010, 0, 4, &[])).is_empty());
+        assert_eq!(h.set.get::<tcp::Socket>(s).state(), tcp::State::Closed);
+    }
+}
+
 /// Fragments of `msg` as (offset, end) ranges, the last one marked by `end == msg.len()`.
 fn frags(v6: bool, src: u8, id: u16, msg: &[u8], ranges: &[(usize, usize)]) -> Vec<Vec<u8>> {
     ranges.iter().map(|&(a, b)| {

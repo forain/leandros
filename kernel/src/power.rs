@@ -349,7 +349,6 @@ fn stop_other_cpus() {
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
     if n <= 1 { return; }
     crate::stoptest::go();
-    crate::stoptest::report();
     #[cfg(target_arch = "aarch64")]
     {
         arch_aarch64::exception::IRQ_DIVERT.store(stop_park as fn() -> ! as usize, Ordering::Release);
@@ -374,6 +373,7 @@ fn stop_other_cpus() {
     arch_x86_64::idt::NMI_DIVERT.store(0, Ordering::Release);
     crate::console_after_stop();
     let us = sched::monotonic_ns().saturating_sub(t0) / 1000;
+    crate::stoptest::report(); // only now: a CPU still running writes to the UART as well
     if got == want {
         say(format_args!("[POWER] other CPUs stopped: {} of {} in {} us\n", got.count_ones(), want.count_ones(), us));
     } else {

@@ -87,10 +87,7 @@ static CONSOLE_HWM: AtomicUsize = AtomicUsize::new(0);
 fn report_tty_table_full(bit: u32, what: &str) {
     static REPORTED: AtomicU32 = AtomicU32::new(0);
     if REPORTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 { return; }
-    extern "C" { fn arch_serial_putc(c: u8); }
-    let msg: &[&[u8]] = &[b"\n[TTY] per-process ", what.as_bytes(),
-                          b" table FULL -- tty::MAX_PROCS, not RAM\n"];
-    for part in msg { for &b in *part { unsafe { arch_serial_putc(b); } } }
+    for part in ["\n[TTY] per-process ", what, " table FULL -- tty::MAX_PROCS, not RAM\n"] { sched::conline::puts(part); }
 }
 const MAX_TIMERS: usize = 8;   // per process POSIX timers (timer_create)
 /// The interval timers (`setitimer`/`alarm`) have reserved slots of their own
@@ -212,19 +209,92 @@ static CONSOLE_FG_PGID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::
 /// writes it as a plain device, exactly as on Linux.
 static CONSOLE_SID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
 
+/// Generation of the console's login descriptors: raised by every hangup.
+///
+/// A console descriptor carries 0 (init and the services it starts, whose
+/// stdio is the system console: never hung up, as Linux's `/dev/console`) or
+/// the generation of the login session it came from (see
+/// `vfs::console_ctty_taken`). Written with [`CONSOLE_SID`] held.
+static CONSOLE_GEN: AtomicU32 = AtomicU32::new(1);
+
+/// True when a console descriptor of generation `gen` was hung up: it reads
+/// EOF and everything else on it fails with EIO.
+#[inline]
+pub fn console_hung(gen: u32) -> bool {
+    gen != 0 && gen != CONSOLE_GEN.load(Ordering::Acquire)
+}
+
+/// The generation a console descriptor of session `sid` carries, None when the
+/// console is not its controlling terminal.
+pub fn console_ctty_gen(sid: u32) -> Option<u32> {
+    let s = CONSOLE_SID.lock();
+    if sid != 0 && *s == sid { Some(CONSOLE_GEN.load(Ordering::Acquire)) } else { None }
+}
+
+/// Drops the console's unread input, which the kernel holds.
+static CONSOLE_FLUSH: spin::Once<fn()> = spin::Once::new();
+
+/// Register what a console hangup calls to drop unread input.
+pub fn register_console_flush(f: fn()) { CONSOLE_FLUSH.call_once(|| f); }
+
+/// Hang the console up if session `sid` controls it. Some(foreground group)
+/// when it did.
+fn console_hang_up(sid: u32) -> Option<u32> {
+    if sid == 0 { return None; }
+    let fg = {
+        let mut s = CONSOLE_SID.lock();
+        if *s != sid { return None; }
+        *s = 0;
+        let gen = CONSOLE_GEN.load(Ordering::Relaxed).wrapping_add(1);
+        CONSOLE_GEN.store(if gen == 0 { 1 } else { gen }, Ordering::Release);
+        core::mem::take(&mut *CONSOLE_FG_PGID.lock())
+    };
+    // Linux tty_ldisc_hangup() flushes too. After the generation: the old
+    // descriptors read nothing any more.
+    if let Some(flush) = CONSOLE_FLUSH.get() { flush(); }
+    // Readers and pollers of the hung-up descriptors look again. A broadcast:
+    // they park on input keys, and this is one per logout.
+    sched::wake_poll();
+    Some(fg)
+}
+
+/// The leader of session `sid` exited (scheduler hook): hang up its
+/// controlling terminal, whichever kind it is, with SIGHUP and SIGCONT to the
+/// foreground group (Linux `disassociate_ctty(1)`).
+pub fn session_leader_exited(sid: u32) {
+    let (vt, login) = (vt::text_vt_of(sid), sched::audit::session_of(sid));
+    pty::session_leader_exited(sid);
+    if let Some(fg) = console_hang_up(sid) {
+        if fg != 0 {
+            let _ = sched::kill_pgrp_in(fg, sid, 1, sched::SigInfo::KERNEL);
+            let _ = sched::kill_pgrp_in(fg, sid, 18, sched::SigInfo::KERNEL);
+        }
+    }
+    vt::text_session_ended(vt, login);
+}
+
+/// `vhangup(2)`: hang up the caller's controlling terminal, if it has one.
+/// Every descriptor opened on it so far is dead, the caller's included; the
+/// session leader gets SIGHUP and SIGCONT (Linux `tty_vhangup_self`). The
+/// caller has checked CAP_SYS_TTY_CONFIG.
+pub fn vhangup() {
+    let (sid, _) = sched::current_sid_pgid();
+    let (vt, login) = (vt::text_vt_of(sid), sched::audit::session_of(sid));
+    if pty::hang_up_session(sid) || console_hang_up(sid).is_some() {
+        sched::deliver_signal_process(sid, 1, sched::SigInfo::KERNEL);
+        sched::deliver_signal_process(sid, 18, sched::SigInfo::KERNEL);
+        vt::text_session_ended(vt, login);
+    }
+}
+
 /// The console's current foreground process group (0 = unset).
 pub fn console_fg_pgid() -> u32 { *CONSOLE_FG_PGID.lock() }
 
-/// Session leader `sid` exited: the console is nobody's terminal, until a session takes it again.
-pub(crate) fn console_session_ended(sid: u32) {
-    let mut s = CONSOLE_SID.lock();
-    if *s != sid { return; }
-    *s = 0;
-    *CONSOLE_FG_PGID.lock() = 0;
-}
-
 /// Does session `sid` hold the console as its controlling terminal?
 pub fn console_is_ctty_of(sid: u32) -> bool { sid != 0 && *CONSOLE_SID.lock() == sid }
+
+/// The session the console controls; 0 = none.
+pub(crate) fn console_sid() -> u32 { *CONSOLE_SID.lock() }
 
 /// Session `sid`'s controlling terminal as Linux numbers it, for
 /// `/proc/<pid>/stat`: `(major, minor, foreground pgrp)`. A pty slave is
@@ -338,6 +408,18 @@ pub fn console_intercept_byte(b: u8) -> bool {
     true
 }
 
+/// Linux `tiocsctty()`: only a session leader may take a controlling terminal
+/// (and only when it has none yet, which the caller checks).
+pub(crate) fn may_claim_ctty(sid: u32) -> bool {
+    sid != 0 && sched::current_tgid() == sid
+}
+
+/// `TIOCSCTTY` with argument 1 takes a terminal from the session it controls;
+/// that needs CAP_SYS_ADMIN.
+pub(crate) fn may_steal_ctty(arg: usize) -> bool {
+    arg == 1 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)
+}
+
 /// Job-control ioctls shared by the console and slot paths. Returns None
 /// for commands that belong to `termios_ioctl`.
 fn jobctl_ioctl(cmd: usize, arg_ptr: usize) -> Option<Message> {
@@ -345,6 +427,7 @@ fn jobctl_ioctl(cmd: usize, arg_ptr: usize) -> Option<Message> {
     const TIOCGPGRP: usize = 0x540F;
     const TIOCSPGRP: usize = 0x5410;
     const TIOCGSID:  usize = 0x5429;
+    const TIOCNOTTY: usize = 0x5422;
     match cmd {
         TIOCGPGRP => {
             if arg_ptr == 0 { return Some(err_reply(-14)); }
@@ -387,9 +470,33 @@ fn jobctl_ioctl(cmd: usize, arg_ptr: usize) -> Option<Message> {
             // Acquiring the controlling terminal also makes the caller's
             // process group foreground (matches how shells use it), and
             // records the caller's session as the one the console controls.
+            // The same rules as a pty's (`pty::ioctl`).
             let (sid, pgid) = sched::current_sid_pgid();
-            *CONSOLE_SID.lock() = sid;
+            let leader = may_claim_ctty(sid);
+            let may = leader && pty::ctty_for_sid(sid).is_none();
+            let steal = may_steal_ctty(arg_ptr);
+            let mut owner = CONSOLE_SID.lock();
+            if leader && *owner == sid { return Some(ok_reply()); }
+            if !may || (*owner != 0 && !steal) { return Some(err_reply(-1)); } // EPERM
+            *owner = sid;
             *CONSOLE_FG_PGID.lock() = pgid;
+            Some(ok_reply())
+        }
+        TIOCNOTTY => {
+            // Linux disassociate_ctty(); see `pty::ioctl`.
+            let (sid, _) = sched::current_sid_pgid();
+            let leader = sched::current_tgid() == sid;
+            let fg = {
+                let mut owner = CONSOLE_SID.lock();
+                if sid == 0 || *owner != sid { return Some(err_reply(-25)); } // ENOTTY
+                if !leader { return Some(ok_reply()); }
+                *owner = 0;
+                core::mem::take(&mut *CONSOLE_FG_PGID.lock())
+            };
+            if fg != 0 {
+                let _ = sched::kill_pgrp_in(fg, sid, 1, sched::SigInfo::KERNEL);
+                let _ = sched::kill_pgrp_in(fg, sid, 18, sched::SigInfo::KERNEL);
+            }
             Some(ok_reply())
         }
         TIOCGSID => {

@@ -4,7 +4,7 @@ Lane: HOST-ONLY, repo-read-only. Workdir: ~/code/leandros-artifacts/m6-session-b
 Foundation: m3-gl-stack/sysroot-{x86_64,aarch64} (read-only ref) + own toolchain copy
 (m6-session-bins/toolchain, copied from m3-gl-stack/toolchain) + own .cargo/config.toml
 per crate (gen-cargo-config.sh) pointing zig-ld-lld at the m3 sysroots.
-Sources: /Users/forain/code/cosmic-epoch/<crate> copied into m6-session-bins/src/<crate>
+Sources: ~/code/cosmic-epoch/<crate> copied into m6-session-bins/src/<crate>
 (read-only checkout upstream; our copy gets .cargo/config.toml added, no other patches
 unless documented).
 

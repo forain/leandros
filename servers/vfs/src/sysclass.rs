@@ -344,8 +344,8 @@ fn cpu_dirent(dev: u16, idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, 
 
 // ---------------------------------------------------------------------------
 // `/sys/dev/char`: the directory itself is generated so its listing shows the
-// DRM nodes (226:*, staged on disk) next to the evdev nodes (13:*, symlinks to
-// the class entries). Children other than `13:*` stay on disk.
+// DRM nodes (226:*, from the sysfs server's static tree) next to the evdev nodes
+// (13:*, symlinks to the class entries).
 
 const CHAR_CLS: u16 = 0xB;
 pub const LVL_CHAR: u8 = 0xB0;
@@ -452,7 +452,7 @@ pub fn expand(path: &[u8], follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, 
     let mut cur = path.to_vec();
     let mut hops = 0;
     let mut changed = false;
-    // The staged card links (`/sys/class/drm/card0`, `/sys/dev/char/226:0`)
+    // The card links (`/sys/class/drm/card0`, `/sys/dev/char/226:0`)
     // are followed here so the generated card directory (connectors) is seen
     // through them as well; the filesystem server would resolve them itself,
     // out of reach of the overlay.

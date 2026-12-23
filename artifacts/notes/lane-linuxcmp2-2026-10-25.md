@@ -9,9 +9,9 @@ the same AP2 throughput as LeandrOS, or less, in the same 20-minute window.
   x86_64 read-only reader (scripts/linuxcmp/f2rd.c): checkpoint pick, journal overlay, NAT and dentry lookup, as
   scripts/fsck-f2fs.py does. It reads /etc/leandros/wifi.conf from the raw sda2 into shell variables. The PSK goes
   only into tmpfs /tmp/w.conf, which is removed at finish, and only its length is logged.
-  Verified: md5 of /etc/passwd matches on the Mac and in Linux under QEMU, and the laptop log says `ssid=Anvara psk_len=8`.
+  Verified: md5 of /etc/passwd matches on the Mac and in Linux under QEMU, and the laptop log says `ssid=HomeAP psk_len=8`.
 - campaign.sh runs inside one laptop lock hold: ours o1, Linux L1, ours o2, Linux L2, ours o3, all between 04:24 and 04:47.
-  Each round is AP2 6 MiB x3 and control 24 MiB x2, received by the laptop from the Mac (172.16.166.21).
+  Each round is AP2 6 MiB x3 and control 24 MiB x2, received by the laptop from the Mac (192.0.2.21).
   Linux uses wget from server.py. LeandrOS uses `ssh cat >/dev/null`, because the image has no wget/curl.
 
 ## Numbers (Mbit/s, laptop RX)
@@ -28,10 +28,10 @@ Both OSes move together with time (L1 and o1 good, then o2 and L2 bad). Linux is
   in this test, so it is a possible later improvement, not the L6.1 cause.
 
 ## Notes
-- The "19-21 Mbit/s other AP" from the rxap2 lane was Anvara 5G (8a:78:48:d8:7e:7a, ch40). The ctl BSSID here is the same
+- The "19-21 Mbit/s other AP" from the rxap2 lane was HomeAP 5G (02:00:00:00:10:18, ch40). The ctl BSSID here is the same
   router's 2.4 GHz radio, and it is as slow as AP2 on both OSes. The slowness is 2.4 GHz at this spot
   (-73..-78 dBm, a congested band with 13+ BSS), not AP2 specifically and not our driver.
-- Rekeys: Anvara rekeyed its group key every 60 s for lane rekeychk during the whole window. A GTK rekey affects
+- Rekeys: HomeAP rekeyed its group key every 60 s for lane rekeychk during the whole window. A GTK rekey affects
   only group traffic plus one 2-frame handshake per minute, and both OSes ran under it. It cannot explain a 2x swing,
   and it does not bias the comparison.
 - Open (new): in o3, right after `netctl connect --bssid 02:00:00:00:10:12`, ssh and ping to the laptop were dead for

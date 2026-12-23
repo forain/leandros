@@ -210,3 +210,63 @@ fn mkhome_default_user_is_unchanged_and_user_changes_only_the_skeleton() {
     let long = "a".repeat(32);
     mkhome::build_for(64 << 20, &uuid, 1_700_000_000, &long).unwrap();
 }
+
+/// A root with the per-machine state of a system that has run.
+fn used_root(tag: &str) -> PathBuf {
+    let r = root(tag);
+    for (f, text) in [
+        ("etc/machine-id", "0123456789abcdef0123456789abcdef\n"),
+        ("var/lib/dbus/machine-id", "0123456789abcdef0123456789abcdef\n"),
+        ("var/lib/dhcp6/duid", "00:03"),
+        ("etc/ssh/ssh_host_ed25519_key", "key"),
+        ("etc/ssh/ssh_host_ed25519_key.pub", "pub"),
+        ("etc/ssh/sshd_config", "Port 22\n"),
+        ("var/lib/bluetooth/linkkeys", "k"),
+        ("var/lib/bluetooth/hid-x/cache", "k"),
+        ("var/log/sshd.log", "log"),
+        ("var/log/sub/a.log", "log"),
+        ("etc/leandros/network/profiles.a", "p"),
+        ("root/.ssh/authorized_keys", "k"),
+    ] {
+        fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+        fs::write(r.join(f), text).unwrap();
+    }
+    r
+}
+
+#[test]
+fn an_installed_system_gets_its_own_identity() {
+    use leandros_install::identity;
+    let r = used_root("ident");
+    let shadow = fs::read(r.join("etc/shadow")).unwrap();
+    identity::renew(&r).unwrap();
+    for f in ["etc/machine-id", "var/lib/dbus/machine-id", "var/lib/dhcp6/duid", "etc/ssh/ssh_host_ed25519_key", "etc/ssh/ssh_host_ed25519_key.pub", "var/lib/bluetooth/linkkeys", "var/lib/bluetooth/hid-x"] {
+        assert!(!r.join(f).exists(), "{f} is still there");
+    }
+    for f in ["var/log/sshd.log", "var/log/sub/a.log"] {
+        assert_eq!(fs::read(r.join(f)).unwrap(), b"", "{f}");
+    }
+    assert_eq!(fs::read_to_string(r.join("etc/ssh/sshd_config")).unwrap(), "Port 22\n");
+    assert_eq!(fs::read(r.join("etc/shadow")).unwrap(), shadow, "accounts are not touched");
+    assert_eq!(identity::kept(&r).len(), 2);
+    // Again, and on a root that never ran: nothing to do.
+    identity::renew(&r).unwrap();
+    let empty = root("ident-empty");
+    identity::renew(&empty).unwrap();
+    assert!(identity::kept(&empty).is_empty());
+}
+
+#[test]
+fn the_identity_step_stays_inside_the_copy() {
+    let r = used_root("ident-link");
+    let out = tmp("ident-outside");
+    fs::write(out.join("machine-id"), "x").unwrap();
+    fs::write(out.join("a.log"), "x").unwrap();
+    fs::remove_dir_all(r.join("var/lib/dbus")).unwrap();
+    std::os::unix::fs::symlink(&out, r.join("var/lib/dbus")).unwrap();
+    std::os::unix::fs::symlink(&out, r.join("var/log/dir")).unwrap();
+    std::os::unix::fs::symlink(out.join("a.log"), r.join("var/log/b.log")).unwrap();
+    leandros_install::identity::renew(&r).unwrap();
+    assert_eq!(fs::read_to_string(out.join("machine-id")).unwrap(), "x");
+    assert_eq!(fs::read_to_string(out.join("a.log")).unwrap(), "x");
+}

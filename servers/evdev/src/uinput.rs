@@ -88,6 +88,15 @@ fn with_ctxs<R>(f: impl FnOnce(&mut [Ctx; MAX_CTX]) -> R) -> R {
     r
 }
 
+/// Is node `dev` a gamepad and nothing else? By what it can send, not by name:
+/// joystick or gamepad buttons, and neither letter keys nor a mouse button.
+pub fn is_gamepad(dev: usize) -> bool {
+    with_ctxs(|cs| cs.iter().find(|c| c.in_use && c.created && c.dev == dev as u32).map_or(false, |c| {
+        let has = |k: usize| c.key[k / 8] & (1 << (k % 8)) != 0;
+        (has(0x120) || has(0x130)) && !(16..=50).any(has) && !has(0x110)
+    }))
+}
+
 /// Fill the EVIOCGBIT bitmap of event type `ev` for the uinput node `dev_id`.
 pub fn fill_bits(dev_id: usize, ev: usize, buf: &mut [u8]) {
     with_ctxs(|cs| {

@@ -322,7 +322,7 @@ landing** (see the standing rule). See item 7.
 
 Two `main`s, and **neither is a fast-forward of the other**:
 
-| | this Mac | the Linux box (`forain@172.16.158.150:/home/forain/Projects/leandros`) |
+| | this Mac | the Linux box (`user@192.0.2.150:~/Projects/leandros`) |
 |---|---|---|
 | | `18a7a9f` drm: honour the host's requested blob cacheability | `eccc4e9` mkfs: stage vkswap when the venus artifact tree provides it |
 | | `c5abb8d` drm: decode FB_DAMAGE_CLIPS and present only the damaged rects | `e083202` drm: export Venus blob handles through `PRIME_HANDLE_TO_FD` |
@@ -570,8 +570,8 @@ on non-UEFI boot modes and on macOS rather than degrading, on the principle that
 way of getting it wrong fails silently downstream. Edit out its TODO-item citation
 before landing.
 
-**Environment, still true.** The box is `forain@172.16.158.150`,
-`/home/forain/Projects/leandros`, EndeavourOS (**Arch, not Debian**), virglrenderer
+**Environment, still true.** The box is `user@192.0.2.150`,
+`~/Projects/leandros`, EndeavourOS (**Arch, not Debian**), virglrenderer
 1.3.0, QEMU 11.0.1, Mesa 26.1.3, host GPU a Ryzen 9 7950X iGPU (RADV
 RAPHAEL_MENDOCINO). aarch64 there needs `-cpu max,lpa2=off` (the Limine 11.4.1 FEAT_LPA2
 wedge). macOS has no EGL and no blob-capable device at all — see Standing context. The

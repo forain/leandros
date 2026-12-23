@@ -34,7 +34,7 @@ pre-fix run. build-all --arch aarch64 --rpi5 release OK, QEMU aarch64 (HVF) /bin
 
 ## Next Pi boot: what to look for
 - Success: diag +10s `hw tx N>2`, `txring ... stalls 0`, `rxring head == hw slot` (or close to it), sw rx keeps
-  rising, a DHCP lease on eth0 from 192.168.2.1, and a lease visible on the Mac's bridge101.
+  rising, a DHCP lease on eth0 from 198.51.100.1, and a lease visible on the Mac's bridge101.
 - `stalls >0` with `ctrl0-3` showing USED (bit 31) on posted slots: the NC writes still do not reach DRAM.
   Next suspect is the vmap WC attribute on the Pi; try Device-nGnRE (Uncached) for the desc pages.
 - RX head stuck while `rxd[head]` shows bit 0 set: the CPU sees USED but does not consume it. Look at netd.

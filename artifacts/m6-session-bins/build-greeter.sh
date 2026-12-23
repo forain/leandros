@@ -9,8 +9,8 @@
 set -e
 arch="$1"
 [ -n "$arch" ] || { echo "usage: build-greeter.sh <aarch64|x86_64>"; exit 2; }
-D=/Users/forain/code/leandros-artifacts/m6-session-bins
-S=/Users/forain/code/leandros-artifacts/m3-gl-stack/sysroot-$arch
+D=$HOME/code/leandros-artifacts/m6-session-bins
+S=$HOME/code/leandros-artifacts/m3-gl-stack/sysroot-$arch
 
 export BINDGEN_EXTRA_CLANG_ARGS="-I$S/usr/include"
 export VERGEN_GIT_SHA=leandros

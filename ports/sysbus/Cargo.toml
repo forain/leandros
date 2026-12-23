@@ -18,6 +18,10 @@ path = "src/bin/busctl.rs"
 name = "leandros-pk-helper"
 path = "src/bin/leandros-pk-helper.rs"
 
+[[bin]]
+name = "polkit-agent-helper-1"
+path = "src/bin/polkit-agent-helper-1.rs"
+
 [dependencies]
 # zbus 5 (busd 0.5.0 uses the same major), tokio flavour only.
 zbus = { version = "5.13", default-features = false, features = ["tokio"] }
@@ -25,10 +29,12 @@ tokio = { version = "1", default-features = false, features = ["rt", "macros", "
 libc = "0.2"
 serde = "1"
 futures-util = { version = "0.3", default-features = false }
+# crates/ holds links to lib/: cargo puts the absolute path of a dependency outside this workspace into the names of its
+# symbols, and the compiler into panic messages, so the programs differed between two trees of the same commit.
 # The /dev/netctl contract (shared with the kernel), for the NetworkManager shim.
-netctl-abi = { path = "../../lib/netctl-abi" }
+netctl-abi = { path = "crates/netctl-abi" }
 # The btd.sock wire format (docs/servers/bluetooth.md), for the org.bluez shim.
-bt-host = { path = "../../lib/bt-host" }
+bt-host = { path = "crates/bt-host" }
 
 [profile.release]
 opt-level = "s"

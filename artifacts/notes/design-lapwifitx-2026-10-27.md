@@ -1,6 +1,6 @@
 # lane/lapwifitx: design and handoff (2026-10-27)
 
-Worktree `/Users/forain/code/leandros-lapwifitx`, branch `lane/lapwifitx` (based on main a775dba7). Not merged, not pushed.
+Worktree `~/code/leandros-lapwifitx`, branch `lane/lapwifitx` (based on main a775dba7). Not merged, not pushed.
 Laptop data was never collected for this lane: the laptop lock was held by another lane all session and SSH timed out.
 
 ## Branch state
@@ -87,7 +87,7 @@ This is the spec given to the worker.
 
 ## Not done, by decision
 Preferring 5 GHz in autoconnect: drivers/src/wifi_mgr.rs `pick_auto` / `auto_key` already prefer 5 GHz, but only
-within equal priority. The profile priority (`Anvara` 10 vs `Anvara 5G` 0) comes first by design (NM semantics).
+within equal priority. The profile priority (`HomeAP` 10 vs `HomeAP 5G` 0) comes first by design (NM semantics).
 Overriding it would disobey the user's explicit priorities, so this was left alone.
 
 ## Test plan
@@ -99,10 +99,10 @@ Overriding it would disobey the user's explicit priorities, so this was left alo
      grow by about 200.
    - Switch live: `netctl profiles` (for the uuid), then `(sleep 1; netctl connect --uuid <5G uuid>) &`. Never print
      passwords. Wait for `ht:` to show `width 80 vht`.
-   - Run `LEANDROS_REMOTE=172.16.149.179 python3 scripts/wifibench.py --mb 32 --runs 3` three times. Target: upload
+   - Run `LEANDROS_REMOTE=192.0.2.179 python3 scripts/wifibench.py --mb 32 --runs 3` three times. Target: upload
      clearly above 44 Mbit/s. The tx_ba deltas must show partial and bars as a small fraction of ba, and
      unsolicited <= bars.
-   - Switch to 'Anvara' (2.4 GHz HT20) and run wifibench 3x again. The baseline is down 45.3 / up 39.5.
+   - Switch to 'HomeAP' (2.4 GHz HT20) and run wifibench 3x again. The baseline is down 45.3 / up 39.5.
    - Boot `good` back before releasing the lock.
 3. Expected log lines:
    - `rate control: start at VHT<m>x<n>/80 ...` with a rates list ending in `VHT9x2/80`.

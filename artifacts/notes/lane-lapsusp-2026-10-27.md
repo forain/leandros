@@ -16,7 +16,7 @@
   QEMU x86 FADT: LOW_POWER_S0=0, \_S3_ typ 1/1.
 
 ## NOT done
-- Real laptop: never ran. 172.16.149.179 was unreachable (ssh "Host is down") for the whole window;
+- Real laptop: never ran. 192.0.2.179 was unreachable (ssh "Host is down") for the whole window;
   nothing was deployed (upload failed before arming). Laptop state unknown (not caused by this lane).
 - Step 2 (real S3) not started.
 

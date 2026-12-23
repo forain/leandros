@@ -1,6 +1,6 @@
 # lane iwlgaps 2026-11-11 - REFUTED (no code change)
 
-Item: iwlwifi gaps (TODO). Laptop 840 G5 / 8265, AP "Anvara" ch 1 (2.4 GHz), same spot, Linux 7.2.9 baseline vs main d831fc3f.
+Item: iwlwifi gaps (TODO). Laptop 840 G5 / 8265, AP "HomeAP" ch 1 (2.4 GHz), same spot, Linux 7.2.9 baseline vs main d831fc3f.
 
 - Already implemented (TODO text was stale): WMM parameter updates from later beacons (`wmm_new`/`wmm_updates`,
   `ht:` line "wmm set N updates M"), STATISTICS_NOTIFICATION v13 (`fw_stats:` in /proc/net/nic), antenna comparison
@@ -11,6 +11,6 @@ Item: iwlwifi gaps (TODO). Laptop 840 G5 / 8265, AP "Anvara" ch 1 (2.4 GHz), sam
   (~20.6 Mbit/s), pull 9 s (~35 Mbit/s). fw_stats cts_timeout 791 -> 937, ack_timeout 26 -> 265 over a 5 min idle ping:
   channel contention, same as lane wifi2's ch 6 numbers. No driver-side cause found; Linux exposes no per-station retries
   without iw/debugfs rc_stats here, so no retry A/B.
-- Not measured: 5 GHz MIMO/STBC/SGI (the stick has only the "Anvara" profile; the 5G passphrase was not available; Linux's
+- Not measured: 5 GHz MIMO/STBC/SGI (the stick has only the "HomeAP" profile; the 5G passphrase was not available; Linux's
   profile is user data and was not read).
 - Left open in TODO: 5 GHz TX MIMO A/B once a 5G profile is on the stick.

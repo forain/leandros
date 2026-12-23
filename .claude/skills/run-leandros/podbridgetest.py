@@ -17,7 +17,9 @@ Exit status 0 iff every check passed.
 import http.server
 import os
 import re
+import socket
 import socketserver
+import struct
 import sys
 import threading
 
@@ -33,6 +35,25 @@ class _S6(socketserver.ThreadingTCPServer):
     import socket as _so
     address_family = _so.AF_INET6
     daemon_threads = True
+
+
+class _D6(socketserver.ThreadingUDPServer):
+    """A DNS server for one answer: every question gets the AAAA record DNS6_ANSWER."""
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
+DNS6_ANSWER = "2001:db8::6b17"
+
+
+class _Dh(socketserver.BaseRequestHandler):
+    def handle(self):
+        q, sock = self.request
+        end = q.find(b"\0", 12) + 5  # the name, type and class
+        if len(q) < 17 or end < 17 or end > len(q):
+            return
+        rr = b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, DNS6_ANSWER)
+        sock.sendto(q[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + q[12:end] + rr, self.client_address)
 
 
 class _H(http.server.BaseHTTPRequestHandler):
@@ -62,8 +83,14 @@ def main():
         srv6 = _S6(("::", 0), _H)
         port6 = srv6.server_address[1]
         threading.Thread(target=srv6.serve_forever, daemon=True).start()
-    except OSError:
-        srv6, port6 = None, 0
+    except OSError as e:
+        srv6, port6, why6 = None, 0, e
+    try:
+        dsrv6 = _D6(("::", 0), _Dh)
+        dport6 = dsrv6.server_address[1]
+        threading.Thread(target=dsrv6.serve_forever, daemon=True).start()
+    except OSError as e:
+        dport6, dwhy6 = 0, e
     res = []
 
     def run(cmd, timeout=240):
@@ -71,6 +98,11 @@ def main():
         # Drop kernel log lines ([FORK], [SYSCALL] ...) interleaved on the console.
         lines = [l for l in r.get("output", "").splitlines() if not re.match(r"^(0x)*\[", l)]
         return r.get("rc"), "\n".join(lines)
+
+    def run_whole(cmd):
+        # The output in one write at the end: traceroute6 prints a hop in parts and waits in between, and a kernel log
+        # line in the middle of the hop made it unreadable.
+        return run(f"{cmd} >/tmp/pb.out 2>&1; r=$?; cat /tmp/pb.out; (exit $r)")
 
     def check(name, ok, detail=""):
         res.append(ok)
@@ -109,7 +141,7 @@ def main():
         if rc == 0 and "Address" in out:
             check("podman_dns", True)
         else:
-            print(f"podman_dns: SKIP rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+            print(f"podman_dns: SKIP nslookup of example.com got no answer, rc={rc} " + out.strip()[-120:].replace("\n", " | "))
 
         # L0 (podl0) REFUTED: podman 5.8.9 rejects `--network=pasta` as root ("pasta networking is
         # only supported for rootless mode or when inside a nested userns"), a podman-side gate.
@@ -193,6 +225,25 @@ def main():
         srv_tcp("pbxsrv", "--network=pbx2 -p 18083:80", 80)
         rc, out = run(f"podman run --rm --network=pbx1 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
         check("podman_publish_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        # The same from a network whose containers appear under a given address of the host outside.
+        run(f"podman network rm -f pbx3 >/dev/null 2>&1; podman network create -o outbound_addr4={nicip} pbx3 2>&1")
+        rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
+        check("podman_outbound_addr_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{gw}:{port}/ 2>&1; podman network rm -f pbx3 >/dev/null 2>&1")
+        check("podman_outbound_addr_out", "hello-from-host-podbridge" in out, out.strip()[-120:].replace("\n", " | "))
+        # Without a published port two networks are separate (netavark 2: also with default options); inside one they are
+        # not, names are resolved, and the way out stays open.
+        rc, out = run("podman inspect pbxsrv -f '{{.NetworkSettings.Networks.pbx2.IPAddress}}' 2>&1")
+        xm = re.search(r"\d+\.\d+\.\d+\.\d+", out)
+        xip = xm.group(0) if xm else "0.0.0.0"
+        rc, out = run(f"podman run --rm --network=pbx2 {IMG} sh -c 'wget -T 10 -qO- http://pbxsrv/ 2>&1; sleep 1; wget -T 10 -qO- http://{xip}/ 2>&1'")
+        check("podman_net_inside", out.count("hello-pbxsrv") == 2, f"ip={xip} rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        rc, out = run(f"podman run --rm --network=pbx1 {IMG} sh -c 'wget -T 6 -qO- http://{xip}/ 2>&1; echo W=$?; "
+                      f"wget -T 10 -qO- http://{gw}:{port}/ 2>&1; echo O=$?'")
+        wm = re.search(r"W=(\d+)", out)
+        check("podman_net_separate", xm is not None and wm is not None and wm.group(1) != "0" and "hello-pbxsrv" not in out,
+              f"ip={xip} rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        check("podman_net_out", "hello-from-host-podbridge" in out, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
         run("podman rm -f pbxsrv >/dev/null 2>&1; podman network rm -f pbx1 pbx2 >/dev/null 2>&1")
 
         # --internal: a default route added by hand must still not leave the network.
@@ -203,6 +254,29 @@ def main():
         wm = re.search(r"W=(\d+)", out)
         check("podman_internal_unreachable", wm is not None and wm.group(1) != "0" and "hello-from-host" not in out, out.strip()[-160:].replace("\n", " | "))
         run("podman network rm -f pbint2 >/dev/null 2>&1")
+
+        # Routed between two networks that are not separated, with a firewall on top: what pbf1 begins is answered,
+        # pbf2 begins nothing.
+        run("for n in pbf1 pbf2; do podman network rm -f $n; podman network create -o isolate=false $n; done >/dev/null 2>&1")
+        srv_tcp("pbfsrv", "--network=pbf2", 80)
+        run(f"podman run -d --rm --name pbfcli --network=pbf1 {IMG} sleep 300 2>&1")
+        ips = []
+        for c, n in (("pbfcli", "pbf1"), ("pbfsrv", "pbf2")):
+            rc, o = run(f"podman inspect {c} -f '{{{{.NetworkSettings.Networks.{n}.IPAddress}}}}' 2>&1")
+            am = re.search(r"\d+\.\d+\.\d+\.\d+", o)
+            ips.append(am.group(0) if am else "0.0.0.0")
+        rc, o = run("podman network inspect pbf2 -f '{{.NetworkInterface}}' 2>&1")
+        fif = o.strip().split("\n")[-1].strip()
+        rc, o = run("nft add table inet pbf && nft add chain inet pbf f '{ type filter hook forward priority -10 ; }' && "
+                    f"nft add rule inet pbf f iifname {fif} ct state established,related accept && nft add rule inet pbf f iifname {fif} drop 2>&1")
+        check("podman_flow_rules", rc == 0, f"if={fif} rc={rc} " + o.strip()[-160:].replace("\n", " | "))
+        rc, o = run(f"podman exec pbfcli wget -T 10 -qO- http://{ips[1]}/ 2>&1")
+        check("podman_flow_tcp", "hello-pbfsrv" in o, f"rc={rc} " + o.strip()[-120:].replace("\n", " | "))
+        rc, o = run(f"podman exec pbfcli ping -c 3 -W 3 {ips[1]} 2>&1")
+        check("podman_flow_ping", rc == 0, f"rc={rc} " + o.strip()[-120:].replace("\n", " | "))
+        rc, o = run(f"podman exec pbfsrv ping -c 2 -W 2 {ips[0]} 2>&1")
+        check("podman_flow_other_way", rc != 0 and "100% packet loss" in o, f"rc={rc} " + o.strip()[-120:].replace("\n", " | "))
+        run("nft delete table inet pbf; podman rm -f pbfsrv pbfcli >/dev/null 2>&1; podman network rm -f pbf1 pbf2 >/dev/null 2>&1")
 
         # Teardown: 5 create/remove cycles leave the ruleset where it started.
         run(f"i=0; while [ $i -lt 5 ]; do podman run -d --rm --name pbcyc -p 18090:80 {IMG} sleep 30 >/dev/null 2>&1; "
@@ -255,12 +329,29 @@ def main():
             print("podman_v6_ping_diag7: " + dg.strip().replace("\n", " | ")[:1200], flush=True)
             print("podman_v6_ping_diag4: " + dg.strip().replace("\n", " | "), flush=True)
             print("podman_v6_ping_diag3: " + dg.strip().replace("\n", " | ")[-300:], flush=True)
-        rc, out = run(f"podman run --rm --network pb6 {IMG} nslookup -type=AAAA example.com {dns6} 2>&1")
-        check6("podman_v6_dns_udp", rc == 0 and re.search(r"Address.*:.*:", out) is not None, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
-        if port6 and v6ok:
+        # UDP through NAT66 to a server of this test: needs no resolver of the machine that runs the VM.
+        if v6ok and not dport6:
+            print(f"podman_v6_udp: SKIP the DNS server of the test did not start: {dwhy6}")
+        elif v6ok:
+            rc, out = run_whole(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; nslookup -type=AAAA example.com [{gw6}]:{dport6}'")
+            check6("podman_v6_udp", rc == 0 and DNS6_ANSWER in out, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        # slirp's DNS address leads to an IPv6 resolver of that machine. If it has none, the same question from the host
+        # namespace gets no answer either, and there is nothing to test, as long as podman_v6_udp has tested UDP.
+        rc, out = run_whole(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; nslookup -type=AAAA example.com {dns6}'")
+        dns_ok = rc == 0 and re.search(r"Address.*:.*:", out) is not None
+        rc2 = 0
+        if not dns_ok and dport6 and v6ok:
+            rc2, _ = run_whole(f"podman run --rm --network=host {IMG} nslookup -type=AAAA example.com {dns6}")
+        if rc2 != 0:
+            print(f"podman_v6_dns_udp: SKIP {dns6} does not answer the host namespace either")
+        else:
+            check6("podman_v6_dns_udp", dns_ok, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        if v6ok and not port6:
+            print(f"podman_v6_tcp: SKIP the HTTP server of the test did not start: {why6}")
+        elif v6ok:
             rc, out = run(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; wget -T 10 -qO- http://[{gw6}]:{port6}/ | grep -q hello-from-host-podbridge' 2>&1")
             check6("podman_v6_tcp", rc == 0, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
-        rc, out = run(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 1 -q 1 -w 4 2001:4860:4860::8888' 2>&1")
+        rc, out = run_whole(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 1 -q 1 -w 4 2001:4860:4860::8888'")
         # Time Exceeded for a forwarded flow (fwd6::time_exceeded) reaches traceroute6's raw ICMPv6 socket,
         # which never sent anything itself: the first hop prints an address.
         te_ok = re.search(r"^\s*1\s+[0-9a-f]+:[0-9a-f:]+\s", out, re.M) is not None
@@ -268,7 +359,7 @@ def main():
         # Port Unreachable for a forwarded UDP flow (fwd6::icmp6_err_rx): traceroute6's UDP probe to a closed port on the
         # gateway (hop 1 is the bridge's Time Exceeded, hop 2 the NAT66'd probe the host refuses) comes back translated to
         # the container's addresses, or traceroute6 cannot match it to its probe and prints "*" for hop 2.
-        rc, out = run(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 2 -q 1 -w 4 {gw6}' 2>&1")
+        rc, out = run_whole(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 2 -q 1 -w 4 {gw6}'")
         # slirp answers from its link-local address, so the hop prints as fe80::2%N.
         pu = re.search(r"^\s*2\s+([0-9a-f]+:[0-9a-f:]+(?:%\S+)?)\s+\d", out, re.M)
         check6("podman_v6_port_unreach", pu is not None,

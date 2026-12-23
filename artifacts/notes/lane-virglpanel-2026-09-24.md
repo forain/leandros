@@ -1,7 +1,7 @@
 # Lane virglpanel, 2026-09-25
 
 Branch `lane/virglpanel` (from origin/integ-wave-0924 6de1f1e, plus a merge of origin/lane/macgpu ee7e01c because the virgl scanout needs it). Pushed.
-Worktrees: Mac `~/code/leandros-virglpanel`, desktop `/run/media/forain/samsung970pro512/leandros-siblings/leandros-virglpanel`. Desktop scratch: `/run/media/forain/samsung970pro512/virglpanel-tmp/` (build.sh, type.py, zb/).
+Worktrees: Mac `~/code/leandros-virglpanel`, desktop `/mnt/disk/leandros-siblings/leandros-virglpanel`. Desktop scratch: `/mnt/disk/virglpanel-tmp/` (build.sh, type.py, zb/).
 
 ## Bug 1: no panel or dock under virgl (FIXED, `4544e3d`)
 

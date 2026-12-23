@@ -13,6 +13,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/darwin-sdk.sh"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Images are staged in a tree of their own: scripts/m5-ship-dir.sh. Only a run by hand writes into the shared one.
 SHIP="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}"
 
 case "${1:-both}" in
@@ -32,18 +33,20 @@ for arch in "${ARCHES[@]}"; do
   ( cd "$HERE" && \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    RUSTFLAGS="-C relocation-model=static" \
+    RUSTFLAGS="-C relocation-model=static --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
     cargo "+$PIN" build --release --locked --target "$target" )
-  install -d "$SHIP/$arch/usr/libexec"
+  install -d "$SHIP/$arch/usr/libexec" "$SHIP/$arch/usr/lib/polkit-1"
   install -m 0755 "$HERE/target/$target/release/leandros-sysbus" \
     "$SHIP/$arch/usr/libexec/leandros-sysbus"
-  # The setuid-root half of the PackageKit facade (mkfs packs it 04755).
+  # The PackageKit facade's root part (started by sudo), and the program cosmic-osd's password dialog starts.
   install -m 0755 "$HERE/target/$target/release/leandros-pk-helper" \
     "$SHIP/$arch/usr/libexec/leandros-pk-helper"
+  install -m 0755 "$HERE/target/$target/release/polkit-agent-helper-1" \
+    "$SHIP/$arch/usr/lib/polkit-1/polkit-agent-helper-1"
   install -d "$SHIP/$arch/usr/bin"
   # /usr/bin/pkcon: the PackageKit client, as a tiny sh wrapper.
   printf '#!/bin/sh\nexec /usr/libexec/leandros-sysbus pkcon "$@"\n' > "$SHIP/$arch/usr/bin/pkcon"
   chmod 0755 "$SHIP/$arch/usr/bin/pkcon"
   install -m 0755 "$HERE/target/$target/release/busctl" "$SHIP/$arch/usr/bin/busctl"
-  echo "staged $arch: usr/libexec/leandros-sysbus usr/libexec/leandros-pk-helper usr/bin/busctl usr/bin/pkcon"
+  echo "staged $arch: usr/libexec/leandros-sysbus usr/libexec/leandros-pk-helper usr/lib/polkit-1/polkit-agent-helper-1 usr/bin/busctl usr/bin/pkcon"
 done

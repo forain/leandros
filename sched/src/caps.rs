@@ -1,10 +1,12 @@
 //! Per-thread Linux capability sets: [effective, permitted, inheritable,
-//! bounding], bits 0..40 (CAP_CHOWN..CAP_CHECKPOINT_RESTORE).
+//! bounding, ambient], bits 0..40 (CAP_CHOWN..CAP_CHECKPOINT_RESTORE), and the
+//! securebits.
 //!
-//! A root task starts with everything but an empty inheritable set; uid
-//! transitions and execve follow capabilities(7) without file capabilities
-//! or ambient caps. Most privilege checks in the kernel still test euid 0;
-//! `capable()` is the entry point for the ones converted to real caps.
+//! A root task starts with everything but an empty inheritable and ambient
+//! set; uid transitions and execve follow capabilities(7) without file
+//! capabilities. Privilege checks in the kernel and the servers use
+//! `host_capable` (host-wide rights) and `ns_capable_in` (rights over a user
+//! namespace) or their `_of` forms for another task.
 
 use crate::task::Task;
 use crate::{current_pid, RUN_QUEUE};

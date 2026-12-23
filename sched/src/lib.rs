@@ -24,6 +24,7 @@ extern crate alloc;
 
 pub mod clone;
 pub mod oom;
+pub mod audit;
 pub mod asfree;
 pub mod aswalk;
 pub mod wedge;
@@ -64,6 +65,7 @@ pub mod uaccess;
 // Kernel facilities for in-kernel drivers (lane kfacil, 2026-10-07): IRQ
 // context queries, sleeping locks, kernel threads with arguments, a work
 // queue and high-resolution timers. See artifacts/notes/lane-kfacil-2026-10-07.md.
+pub mod conline;
 pub mod irqctx;
 pub mod spinheld;
 pub mod lockdep;

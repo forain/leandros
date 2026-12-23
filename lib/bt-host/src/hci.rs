@@ -12,6 +12,7 @@ pub mod op {
     pub const INQUIRY_CANCEL: u16 = 0x0402;
     pub const CREATE_CONN: u16 = 0x0405;
     pub const DISCONNECT: u16 = 0x0406;
+    pub const CREATE_CONN_CANCEL: u16 = 0x0408;
     pub const ACCEPT_CONN: u16 = 0x0409;
     pub const REJECT_CONN: u16 = 0x040a;
     pub const LINK_KEY_REPLY: u16 = 0x040b;
@@ -42,6 +43,7 @@ pub mod op {
     pub const READ_ENC_KEY_SIZE: u16 = 0x1408;
     pub const LE_SET_EVENT_MASK: u16 = 0x2001;
     pub const LE_READ_BUFFER_SIZE: u16 = 0x2002;
+    pub const LE_SET_ADV_ENABLE: u16 = 0x200a;
     pub const LE_SET_SCAN_PARAMS: u16 = 0x200b;
     pub const LE_SET_SCAN_ENABLE: u16 = 0x200c;
 }

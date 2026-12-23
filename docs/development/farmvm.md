@@ -1,10 +1,9 @@
 # farmvm: a LeandrOS KVM guest sized as a farm host
 
 `scripts/farmvm.sh` boots the x86_64 build in a KVM guest with a chosen CPU
-count and RAM, plus a large sparse f2fs data disk. It is farmhost stage 1
-(design: `farmhost.md`, lane list item 1): the place where `qemuhost`,
-`taskmax`, `selfbuild32` and `lockprof` run on the Linux desktop before
-anything runs on bare metal.
+count and RAM, plus a large sparse f2fs data disk. It is the place where `qemuhost`,
+`taskmax`, `selfbuild32` and `lockprof` run on a Linux host before
+anything runs on bare metal. The measurements below are of December 2026.
 
 ```
 ./scripts/build-all.sh --arch x86_64          # images the guest boots

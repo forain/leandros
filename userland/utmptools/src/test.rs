@@ -58,10 +58,64 @@ unsafe fn run(path: &[u8], args: &[&[u8]], out: &mut [u8]) -> usize {
     n
 }
 
+/// Connect to a unix stream socket; negative on an error.
+unsafe fn connect(path: &[u8]) -> isize {
+    #[cfg(target_arch = "x86_64")]
+    const NR: (usize, usize) = (41, 42);
+    #[cfg(not(target_arch = "x86_64"))]
+    const NR: (usize, usize) = (198, 203);
+    let fd = utmpx::sys(NR.0, [1, 1 | 0o2000000, 0, 0, 0, 0]);
+    if fd < 0 { return fd; }
+    let mut addr = [0u8; 110];
+    addr[0] = 1; // AF_UNIX
+    addr[2..2 + path.len()].copy_from_slice(path);
+    let r = utmpx::sys(NR.1, [fd as usize, addr.as_ptr() as usize, 2 + path.len(), 0, 0, 0]);
+    if r < 0 { utmpx::close(fd); return r; }
+    fd
+}
+
+/// With several idle connections of another user open, a request of root is still answered soon.
+unsafe fn answered_beside_idle(path: &[u8], request: &[u8], max_ms: i64) -> bool {
+    let mut fds = [0i32; 2];
+    if l::pipe(fds.as_mut_ptr()) != 0 { return false; }
+    let mut hold = [0i32; 2];
+    if l::pipe(hold.as_mut_ptr()) != 0 { return false; }
+    let pid = l::fork();
+    if pid == 0 {
+        l::close(hold[1]);
+        if l::setresuid(65534, 65534, 65534) != 0 { l::exit(1); }
+        for _ in 0..12 { connect(path); }
+        let _ = sys_write(fds[1], b"x");
+        let mut b = [0u8; 1];
+        let _ = sys_read(hold[0], &mut b); // until the parent closes its end
+        l::exit(0);
+    }
+    l::close(fds[1]);
+    l::close(hold[0]);
+    let mut b = [0u8; 1];
+    let mut ok = matches!(sys_read(fds[0], &mut b), Ok(1));
+    let ms = || { let (s, us) = utmpx::now(); s * 1000 + us / 1000 };
+    for _ in 0..3 {
+        let t0 = ms();
+        let c = connect(path);
+        ok = ok && c >= 0 && utmpx::write(c, request) == request.len() as isize && utmpx::read(c, &mut b) == 1;
+        if c >= 0 { utmpx::close(c); }
+        ok = ok && ms() - t0 <= max_ms;
+    }
+    l::close(fds[0]);
+    l::close(hold[1]);
+    let mut st = 0i32;
+    l::wait4(pid, &mut st, 0, core::ptr::null_mut());
+    ok
+}
+
 fn contains(h: &[u8], n: &[u8]) -> bool { h.windows(n.len()).any(|w| w == n) }
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
+    check(answered_beside_idle(utmpx::UTMP_SOCK, b"r", 2000), "utmpd answers beside idle connections");
+    // Not a power action: init answers "invalid".
+    check(answered_beside_idle(b"/run/user/initctl\0", b"nothing\n", 2000), "init's control socket answers beside idle connections");
     let mut up = [0i32; 2];
     let mut go = [0i32; 2];
     l::pipe(up.as_mut_ptr());

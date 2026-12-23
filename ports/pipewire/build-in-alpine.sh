@@ -15,7 +15,6 @@
 #   /pkgs          the locked packages: target/, and cross/ for a foreign container
 #   /out           ports/pipewire/out; this writes /out/<arch>.alpine/
 #   /leandros-libc the guest's musl libc.so (optional) for the symbol audit
-#   /imglib/N      the image's own /usr/lib sources (optional)
 #
 # Not shipped: the ALSA/v4l2/libcamera/bluez/avb SPA plugins (LeandrOS has no
 # /dev/snd, /dev/video*, bluetooth), JACK/ROC/AVB/RTP/zeroconf modules.
@@ -140,24 +139,8 @@ esac
   readelf --dyn-syms -W "$R/lib/ld-musl-$ARCH.so.1" | grep -qw __stack_chk_guard || { echo "libc does not export __stack_chk_guard"; exit 5; }
 
   # -- unresolved-symbol audit (same method as ports/portal) ------------------------
-  img_lib() {
-    grep -qx "$1" /src/image-sonames.txt 2>/dev/null || return 1
-    for d in /imglib/*; do
-      [ -e "$d/$1" ] && { readlink -f "$d/$1"; return 0; }
-    done
-    return 1
-  }
   if [ -f /leandros-libc/libc.so ]; then
-    : > "$S/COLLISIONS.txt"
-    echo /leandros-libc/libc.so > /tmp/deflibs
-    for f in $(cat /tmp/all-elves); do
-      b=$(basename "$f")
-      if [ "$f" = "$S/usr/lib/$b" ] && [ "$b" != libpipewire-0.3.so.0 ] && il=$(img_lib "$b"); then
-        echo "$b  image=$il" >> "$S/COLLISIONS.txt"; echo "$il" >> /tmp/deflibs
-      else
-        echo "$f" >> /tmp/deflibs
-      fi
-    done
+    { echo /leandros-libc/libc.so; cat /tmp/all-elves; } > /tmp/deflibs
     for f in $(cat /tmp/deflibs); do
       readelf --dyn-syms -W "$f" | awk '$7!="UND" && $8!="" {sub(/@.*/,"",$8); print $8}'
     done | sort -u > /tmp/defined
@@ -165,7 +148,6 @@ esac
       readelf --dyn-syms -W "$f" | awk '$7=="UND" && $5!="WEAK" && $8!="" {sub(/@.*/,"",$8); print $8}' | sort -u \
         | comm -23 - /tmp/defined | sed "s|^|${f#$S}: |"
     done > "$S/SYMCHECK.txt"
-    echo "sonames where the image's copy wins: $(wc -l < "$S/COLLISIONS.txt")"; cat "$S/COLLISIONS.txt"
     echo "unresolved strong symbols: $(wc -l < "$S/SYMCHECK.txt")"; head -60 "$S/SYMCHECK.txt"
   else
     echo "no /leandros-libc/libc.so mounted; symbol audit skipped" > "$S/SYMCHECK.txt"

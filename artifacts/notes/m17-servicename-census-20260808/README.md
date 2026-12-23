@@ -1,6 +1,6 @@
 # The census, and why the ServiceUnknown reply is right and still not landable
 
-2026-08-08, Linux box (`forain@172.16.158.150`), **x86_64/KVM only**, QEMU 11.0.1,
+2026-08-08, Linux box (`user@192.0.2.150`), **x86_64/KVM only**, QEMU 11.0.1,
 fresh f2fs images per boot, release builds. aarch64 is the Mac lane's to confirm.
 
 Harness: `artifacts/m17_census.py` + `artifacts/m6-session-data/m17-census`.

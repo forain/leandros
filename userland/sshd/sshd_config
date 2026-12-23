@@ -1,8 +1,12 @@
 # /etc/ssh/sshd_config -- LeandrOS sshd (userland/sshd, built on russh).
-# The OpenSSH keywords below are the ones this server understands; anything
-# else is logged to /var/log/sshd.log and ignored. Restart: kill the sshd
-# process, init starts it again. Disable at boot: touch /etc/ssh/sshd_not_to_be_run
-# (or boot with sshd=0 on the kernel command line).
+# The OpenSSH keywords below are the ones this server understands. Another keyword
+# is logged to /var/log/sshd.log and ignored only when nobody gets in because of
+# that; with an unknown keyword, or one that restricts access and is not supported,
+# sshd runs but refuses every login (inside Match: the logins the block applies to).
+# ALWAYS check a changed file with `sshd -t`. Of a repeated keyword the
+# first value counts. Restart: kill the sshd process, init starts it again. Disable
+# at boot: touch /etc/ssh/sshd_not_to_be_run (or boot with sshd=0 on the kernel
+# command line).
 
 Port 22
 # Without ListenAddress lines sshd listens on 0.0.0.0 and :: (all interfaces).
@@ -17,15 +21,21 @@ HostKey /etc/ssh/ssh_host_ed25519_key
 # root may log in with a key from /root/.ssh/authorized_keys, not a password.
 PermitRootLogin prohibit-password
 PasswordAuthentication yes
-# A password equal to the user name (the dev images' defaults) is accepted
-# only from loopback, QEMU user networking (10.0.2.0/24) and the macOS
-# host under socket_vmnet (192.168.105.1); LAN peers need a key.
+# A password equal to the user name (the dev images' defaults) is accepted only in
+# an image built for a virtual machine (leandros.vmimage=1 on its kernel command
+# line); on every other system use a key or set a password. yes | no | local
 DevPasswordAuthentication local
 PubkeyAuthentication yes
 PermitEmptyPasswords no
 AuthorizedKeysFile .ssh/authorized_keys
 MaxAuthTries 6
 LoginGraceTime 120
+
+# Who may log in at all (names, * and ? patterns, USER@ADDRESS; also inside Match):
+#AllowUsers alice bob@192.0.2.0/24
+#DenyUsers guest
+#AllowGroups ssh
+#DenyGroups nossh
 
 Subsystem sftp /usr/lib/ssh/sftp-server
 

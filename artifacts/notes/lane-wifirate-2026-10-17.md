@@ -37,7 +37,7 @@ Not done: STATISTICS_NOTIFICATION is still ignored, because its layout is versio
 
 ## Laptop A/B test plan (no deploy done; kernel `wifirate-<hash>` built)
 
-Use the laptop-deploy-kernel skill and add the knobs per boot. Take credentials from the existing profiles, never from the cmdline. Run each case on **Anvara (2.4 GHz)** and on **Anvara 5G**, with the laptop in the same spot as the -57 dBm logs.
+Use the laptop-deploy-kernel skill and add the knobs per boot. Take credentials from the existing profiles, never from the cmdline. Run each case on **HomeAP (2.4 GHz)** and on **HomeAP 5G**, with the laptop in the same spot as the -57 dBm logs.
 
 | Boot | Knobs | Purpose |
 |---|---|---|
@@ -63,5 +63,5 @@ How to read the histograms:
 Expectations:
 - On 2.4 GHz at -57 dBm, rc should settle at the highest rate with ≥85 % success, likely 36–48 M. Overall failures should drop from about 40 % to under 10 %.
 - Ping max should fall from about 750 ms to below about 100 ms under load, thanks to backpressure.
-- Anvara 5G should start at 54 M and stay at a high rate if the signal is better there.
+- HomeAP 5G should start at 54 M and stay at a high rate if the signal is better there.
 - If boot A already shows mostly 8a/bt_kill, BT coex is the culprit rather than rate. Boot D is then the real fix candidate (a default change would need the BT-audio test).

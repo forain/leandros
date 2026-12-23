@@ -1,10 +1,9 @@
 #!/bin/sh
-# Wi-Fi connect stamper (init starts it today)
-# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+# Records each Wi-Fi connect in its profile (autoconnect order across boots).
+# Supervised by runit; init starts it itself only without runit (`svc=0`) or with a `down` file here.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if [ ! -x /bin/netctl ]; then
-    echo "svc: netctl-watch: /bin/netctl is not installed, staying down"
+if [ ! -x /bin/netctl ] || [ ! -e /dev/netctl ]; then
     sv once .
     exit 0
 fi

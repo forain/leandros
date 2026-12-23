@@ -208,7 +208,7 @@ Userland (bthid):
   skipped otherwise (rg, coreutils :532-536, disktester, ...). The Pi card was prepared before rg was
   built for aarch64 / before /bin/dmesg existed (userland/dmesg, 04819f7d, 2026-10-27), and pi-sync
   (45 pending changes) has not run since. Worktrees are siblings of the main checkout
-  (/Users/forain/code/leandros-*), so `../ripgrep` and `../coreutils` resolve from them too; the
+  (~/code/leandros-*), so `../ripgrep` and `../coreutils` resolve from them too; the
   aarch64 rg exists now (../ripgrep/target/aarch64-unknown-linux-musl/release/rg).
 - The Pi login PATH is /bin only (init exports /bin:/usr/bin at main.rs:805/1080/1111/1140; the shell
   profile on the card apparently does not), so /sbin and /usr/sbin tools look absent too.

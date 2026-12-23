@@ -22,7 +22,8 @@ fn fix_cmdline(val: &str, root_partuuid: &str, extra: Option<&str>) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut seen_root = false;
     for t in val.split_whitespace() {
-        if t.starts_with("usbms.") {
+        // leandros.vmimage: only the image built for a virtual machine carries this mark.
+        if t.starts_with("usbms.") || t.starts_with("leandros.vmimage=") {
             continue;
         }
         // A caller-supplied write policy replaces any inherited one.
@@ -304,19 +305,23 @@ pub fn preview_conf_rw(src: &Dev, root_partuuid: &str, extra: &str) -> io::Resul
 }
 
 /// What a dual-boot install adds to the shared ESP: (path, content). Nothing
-/// else on the ESP is created, changed or deleted.
-pub fn shared_files(efi_name: &str, limine_bin: &[u8], boot_partuuid: &str) -> Vec<(String, Vec<u8>)> {
+/// else on the ESP is created, changed or deleted. `menu`: the ESP has a
+/// systemd-boot menu, which gets an entry.
+pub fn shared_files(efi_name: &str, limine_bin: &[u8], boot_partuuid: &str, menu: bool) -> Vec<(String, Vec<u8>)> {
     let conf = format!(
         "timeout: 0\nserial: yes\n\n/LeandrOS\n\tprotocol: efi\n\tpath: guid({}):/EFI/BOOT/{}\n",
         boot_partuuid, efi_name
     );
     let entry = format!("title LeandrOS\nefi /EFI/leandros/{}\nsort-key zz-leandros\n", efi_name);
-    vec![
+    let mut v = vec![
         (format!("EFI/leandros/{}", efi_name), limine_bin.to_vec()),
         ("EFI/leandros/limine.conf".to_string(), conf.into_bytes()),
-        ("loader/entries/leandros.conf".to_string(), entry.into_bytes()),
-        ("EFI/leandros/.leandros-owned".to_string(), format!("{}\n", boot_partuuid).into_bytes()),
-    ]
+    ];
+    if menu {
+        v.push(("loader/entries/leandros.conf".to_string(), entry.into_bytes()));
+    }
+    v.push(("EFI/leandros/.leandros-owned".to_string(), format!("{}\n", boot_partuuid).into_bytes()));
+    v
 }
 
 /// Read-only look at a shared ESP: (fat32, dirty bit set, free bytes,
@@ -327,6 +332,8 @@ pub struct EspProbe {
     pub free_bytes: u64,
     pub has_entries_dir: bool,
     pub has_ours: bool,
+    /// Windows' boot manager is on this ESP.
+    pub has_windows: bool,
 }
 
 pub fn probe_shared(dev: &Dev) -> io::Result<EspProbe> {
@@ -345,9 +352,15 @@ pub fn probe_shared(dev: &Dev) -> io::Result<EspProbe> {
     let root = fs.root_dir();
     let has_entries_dir = root.open_dir("loader/entries").is_ok();
     let has_ours = root.open_dir("EFI/leandros").is_ok() || root.open_file("loader/entries/leandros.conf").is_ok();
+    // Only "not there" is a no.
+    let has_windows = match root.open_file(crate::windows::BOOTMGR) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     drop(root);
     drop(fs);
-    Ok(EspProbe { fat32, dirty, free_bytes, has_entries_dir, has_ours })
+    Ok(EspProbe { fat32, dirty, free_bytes, has_entries_dir, has_ours, has_windows })
 }
 
 /// Write `files` onto the (writable) shared ESP window and verify them by
@@ -390,8 +403,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_entry_only_with_a_menu() {
+        let names = |menu| shared_files("BOOTX64.EFI", b"x", "aa-bb", menu).into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(names(true).len(), 4);
+        assert_eq!(names(false), ["EFI/leandros/BOOTX64.EFI", "EFI/leandros/limine.conf", "EFI/leandros/.leandros-owned"]);
+    }
+
+    #[test]
     fn rewrite() {
-        let t = "timeout: 0\n\n/LeandrOS\n\tprotocol: limine\n\tpath: boot():/kernel.elf\n\tcmdline: root=PARTUUID=aaaa-02 usbms.delay_us=5 quiet leandros.kid=1\n\n/Two\n\tpath: x\n";
+        let t = "timeout: 0\n\n/LeandrOS\n\tprotocol: limine\n\tpath: boot():/kernel.elf\n\tcmdline: root=PARTUUID=aaaa-02 usbms.delay_us=5 quiet leandros.vmimage=1 leandros.kid=1\n\n/Two\n\tpath: x\n";
         let r = rewrite_conf(t, "BBBB", true);
         assert!(r.contains("cmdline: root=PARTUUID=BBBB quiet leandros.kid=1 nvme.rw=1"), "{r}");
         assert!(!r.contains("usbms"));

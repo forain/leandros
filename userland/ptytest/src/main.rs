@@ -74,6 +74,7 @@ const TIOCGPTPEER: c_ulong = 0x5441;
 
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
+const SIGQUIT: c_int = 3;
 const SIGWINCH: c_int = 28;
 
 const PROT_READ: c_int = 1;
@@ -173,6 +174,7 @@ extern "C" {
     pub fn kill(pid: pid_t, sig: c_int) -> c_int;
     pub fn setpgid(pid: pid_t, pgid: pid_t) -> c_int;
     pub fn setsid() -> pid_t;
+    pub fn vhangup() -> c_int;
     pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> c_int;
     pub fn isatty(fd: c_int) -> c_int;
@@ -694,7 +696,7 @@ unsafe fn test_tiocsig(m: c_int, n: usize) -> bool {
         if !child_login_tty(n) {
             _exit(1);
         }
-        signal(SIGUSR1, on_usr1 as *const () as usize);
+        signal(SIGQUIT, on_usr1 as *const () as usize);
         write(1, b"R\n".as_ptr() as *const c_void, 2);
         let mut waited = 0;
         while USR1.load(Ordering::SeqCst) == 0 && waited < 500 {
@@ -707,13 +709,79 @@ unsafe fn test_tiocsig(m: c_int, n: usize) -> bool {
     let mut acc = [0u8; 128];
     let mut len = 0usize;
     let ready = expect(m, b"R\r\n", &mut acc, &mut len, 5000);
-    // Out-of-range numbers are EINVAL and must not signal anyone.
+    // Anything but the keyboard's signals is EINVAL and must not signal anyone.
     let bad = ioctl(m, TIOCSIG, 0usize as *mut c_void) != 0
-        && ioctl(m, TIOCSIG, 65usize as *mut c_void) != 0;
-    let ok = ioctl(m, TIOCSIG, SIGUSR1 as usize as *mut c_void) == 0;
+        && ioctl(m, TIOCSIG, 65usize as *mut c_void) != 0
+        && ioctl(m, TIOCSIG, SIGUSR1 as usize as *mut c_void) != 0;
+    let ok = ioctl(m, TIOCSIG, SIGQUIT as usize as *mut c_void) == 0;
     let mut status: c_int = 0;
     waitpid(child, &mut status, 0);
     report(b"tiocsig", ready && bad && ok && shared_get(5) == 1)
+}
+
+// ── Who may take, give up and signal a terminal ──────────────────────────────
+
+unsafe fn test_ctty_rules(m: c_int, n: usize) -> bool {
+    const TIOCNOTTY: c_ulong = 0x5422;
+    const EPERM: c_int = 1;
+    const EINVAL: c_int = 22;
+    const ENOTTY: c_int = 25;
+    unsafe fn fails(fd: c_int, cmd: c_ulong, arg: usize, e: c_int) -> bool {
+        ioctl(fd, cmd, arg as *mut c_void) == -1 && *__errno_location() == e
+    }
+    let mut path = [0u8; 16];
+    pts_path(n, &mut path);
+    let owner = fork();
+    if owner == 0 {
+        if child_take_ctty(n) < 0 { _exit(1); }
+        shared_set(22, 1);
+        for _ in 0..500 { if shared_get(23) != 0 { _exit(0); } msleep(10); }
+        _exit(2);
+    }
+    for _ in 0..500 { if shared_get(22) != 0 { break; } msleep(10); }
+    let other = fork();
+    if other == 0 {
+        let s = open(path.as_ptr(), O_RDWR | O_NOCTTY);
+        if s < 0 { _exit(1); }
+        // Not this session's terminal.
+        if !fails(s, TIOCNOTTY, 0, ENOTTY) { _exit(2); }
+        if !fails(s, TIOCSIG, SIGINT as usize, ENOTTY) { _exit(3); }
+        if !fails(m, TIOCSIG, 9, EINVAL) { _exit(4); }
+        setsid();
+        if !fails(s, TIOCSCTTY, 0, EPERM) { _exit(5); }
+        // A session leader with a terminal of its own takes no second one;
+        // claiming the one it has again is fine.
+        let Some((_m2, n2)) = open_master(true) else { _exit(6) };
+        pts_path(n2, &mut path);
+        let s2 = open(path.as_ptr(), O_RDWR | O_NOCTTY);
+        if s2 < 0 || ioctl(s2, TIOCSCTTY, core::ptr::null_mut()) != 0
+            || ioctl(s2, TIOCSCTTY, core::ptr::null_mut()) != 0 { _exit(7); }
+        if !fails(s, TIOCSCTTY, 1, EPERM) { _exit(8); }
+        // A member of the session is not its leader.
+        let c = fork();
+        if c == 0 {
+            _exit(if fails(s, TIOCSCTTY, 0, EPERM) { 0 } else { 1 });
+        }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        if st != 0 { _exit(9); }
+        // Given up: no terminal, and it is free again.
+        signal(SIGHUP, 1);
+        if ioctl(s2, TIOCNOTTY, core::ptr::null_mut()) != 0 { _exit(10); }
+        if open(b"/dev/tty\0".as_ptr(), O_RDWR) >= 0 { _exit(11); }
+        if ioctl(s2, TIOCSCTTY, core::ptr::null_mut()) != 0 { _exit(12); }
+        _exit(0);
+    }
+    let mut st: c_int = -1;
+    waitpid(other, &mut st, 0);
+    shared_set(23, 1);
+    let mut own: c_int = -1;
+    waitpid(owner, &mut own, 0);
+    if st != 0 || own != 0 {
+        out(b"  ctty_rules: step "); out_num((st as usize >> 8) & 0xff);
+        out(b" owner="); out_num((own as usize >> 8) & 0xff); out(b"\n");
+    }
+    report(b"ctty_rules", st == 0 && own == 0)
 }
 
 // ── 10. ^C signals the foreground job and nothing else ───────────────────────
@@ -853,6 +921,64 @@ unsafe fn test_leader_exit_hup(m: c_int, n: usize) -> bool {
         }
     }
     report(b"leader_exit_hup", ok)
+}
+
+// ── vhangup(2): every open slave is dead, the next one is a fresh terminal ───
+
+static HUPS: AtomicU32 = AtomicU32::new(0);
+extern "C" fn on_vhup(_sig: c_int) { HUPS.fetch_add(1, Ordering::SeqCst); }
+
+/// Reads EOF, and writes and terminal ioctls fail with EIO.
+unsafe fn is_hung_up(fd: c_int) -> bool {
+    const EIO: c_int = 5;
+    let mut buf = [0u8; 8];
+    let mut t = termios::blank();
+    try_read(fd, &mut buf) == 0
+        && write(fd, b"x".as_ptr() as *const c_void, 1) == -1 && *__errno_location() == EIO
+        && ioctl(fd, TCGETS, &mut t as *mut termios as *mut c_void) == -1 && *__errno_location() == EIO
+}
+
+unsafe fn test_vhangup(m: c_int, n: usize) -> bool {
+    let mut path = [0u8; 16];
+    pts_path(n, &mut path);
+    let before = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if before < 0 {
+        return report(b"vhangup", false);
+    }
+    let child = fork();
+    if child == 0 {
+        close(m);
+        let fd = child_take_ctty(n);
+        if fd < 0 {
+            _exit(1);
+        }
+        signal(SIGHUP, on_vhup as *const () as usize);
+        if vhangup() != 0 { _exit(2); }
+        if HUPS.load(Ordering::SeqCst) != 1 { _exit(3); }
+        if !is_hung_up(fd) || !is_hung_up(before) { _exit(4); }
+        // No controlling terminal any more, and a new one can be taken.
+        if open(b"/dev/tty\0".as_ptr(), O_RDWR) >= 0 { _exit(5); }
+        let again = open(path.as_ptr(), O_RDWR);
+        if again < 0 || ioctl(again, TIOCSCTTY, core::ptr::null_mut()) != 0 { _exit(6); }
+        _exit(0);
+    }
+    let mut status: c_int = 0;
+    waitpid(child, &mut status, 0);
+    let old = is_hung_up(before);
+    let fresh = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    let mut buf = [0u8; 16];
+    let works = fresh >= 0 && write_all(m, b"new\n") && try_read(fresh, &mut buf) == 4 && &buf[..4] == b"new\n";
+    // The old descriptor sees nothing of the new terminal's input.
+    let apart = write_all(m, b"more\n") && try_read(before, &mut buf) == 0;
+    close(before);
+    if fresh >= 0 { close(fresh); }
+    if status != 0 || !old || !works || !apart {
+        out(b"  vhangup: child="); out_num(status as usize >> 8);
+        out(b" old="); out_num(old as usize);
+        out(b" works="); out_num(works as usize);
+        out(b" apart="); out_num(apart as usize); out(b"\n");
+    }
+    report(b"vhangup", status == 0 && old && works && apart)
 }
 
 // ── 12. /dev/tty is the *controlling* terminal, not the machine console ──────
@@ -1200,7 +1326,7 @@ unsafe fn with_pair(name: &[u8], f: unsafe fn(c_int, usize) -> bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
-    const TOTAL: usize = 20;
+    const TOTAL: usize = 22;
     let mut passed = 0usize;
 
     let (m, s) = match open_pair() {
@@ -1247,9 +1373,11 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if with_pair(b"child_stdio", test_child_stdio) { passed += 1; }
     if with_pair(b"sigwinch", test_sigwinch) { passed += 1; }
     if with_pair(b"tiocsig", test_tiocsig) { passed += 1; }
+    if with_pair(b"ctty_rules", test_ctty_rules) { passed += 1; }
     if with_pair(b"sigint_fg_only", test_sigint) { passed += 1; }
     if with_pair(b"sighup_on_close", test_sighup) { passed += 1; }
     if with_pair(b"leader_exit_hup", test_leader_exit_hup) { passed += 1; }
+    if with_pair(b"vhangup", test_vhangup) { passed += 1; }
     if with_pair(b"devtty_is_ctty", test_devtty) { passed += 1; }
     if with_pair(b"devtty_enxio_after_hangup", test_devtty_after_hangup) { passed += 1; }
     if test_master_eio() { passed += 1; }

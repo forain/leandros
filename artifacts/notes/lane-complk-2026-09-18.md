@@ -3,7 +3,7 @@
 Item: "~140 MB of kernel memory leaks per `cosmic-comp` death; a respawn storm
 ends in `[BUDDY] Allocation failed`" (TODO.md "Open work", lane/zinkimg finding).
 
-Machine: linux desktop 172.16.158.150, x86_64/KVM for iteration; aarch64 verified
+Machine: linux desktop 192.0.2.150, x86_64/KVM for iteration; aarch64 verified
 on the Mac (HVF). Default greeter boot, compositor killed with `kill -9` from the
 serial root shell, buddy census read from the Ctrl-T dump (`[TASKS] buddy
 free_pages=… blocks/order:…`).

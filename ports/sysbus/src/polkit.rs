@@ -9,9 +9,12 @@
 //! Authorization answers are the conservative polkit answer for "no rule
 //! grants this": a subject running as uid 0 is authorized (polkit always
 //! authorizes root), and anyone else is not authorized and not offered a
-//! challenge. A challenge would need polkit-agent-helper-1 to verify a
-//! password, and LeandrOS does not ship one. So no caller is ever granted
-//! more than its uid already has.
+//! challenge. So no caller is ever granted more than its uid already has.
+//!
+//! The agent's dialog is used all the same, by the PackageKit facade: `Current` of the interface
+//! org.leandros.AuthenticationAgents names the agent, and packagekit.rs calls it. Nothing is
+//! authorized by that: sudo checks the password (src/bin/polkit-agent-helper-1.rs). Only cosmic-osd
+//! can register, and the first one stays as long as it is on the bus.
 //!
 //! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
 //! broker. fprintd's verify/enroll actions are granted to any login user, mounting removable media to one whose process belongs
@@ -197,31 +200,72 @@ struct Authority {
     agents: Mutex<Vec<(Subject, String, String)>>,
 }
 
+/// The session's dialog, by either name of the directory.
+const AGENT_EXE: [&str; 2] = ["/usr/bin/cosmic-osd", "/bin/cosmic-osd"];
+
+async fn on_the_bus(conn: &zbus::Connection, name: &str) -> bool {
+    let Ok(name) = zbus::names::BusName::try_from(name) else { return false };
+    match zbus::fdo::DBusProxy::new(conn).await {
+        Ok(bus) => bus.name_has_owner(name).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+impl Authority {
+    async fn register(&self, conn: &zbus::Connection, subject: Subject, locale: String, path: String, sender: Option<String>) -> zbus::fdo::Result<()> {
+        let denied = |m: &str| Err(zbus::fdo::Error::AccessDenied(m.into()));
+        let Some(sender) = sender else { return denied("no sender") };
+        let name = zbus::names::BusName::try_from(sender.as_str()).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let pid = zbus::fdo::DBusProxy::new(conn).await?.get_connection_unix_process_id(name).await?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+        if !AGENT_EXE.iter().any(|a| exe == std::path::Path::new(a)) {
+            log(format_args!("agent refused: {sender} pid {pid} {}", exe.display()));
+            return denied("only cosmic-osd is an authentication agent here");
+        }
+        let others: Vec<String> = self.agents.lock().unwrap().iter().map(|a| a.2.clone()).filter(|s| *s != sender).collect();
+        let mut gone = Vec::new();
+        for o in others {
+            if on_the_bus(conn, &o).await {
+                log(format_args!("agent refused: {sender}, {o} is registered"));
+                return denied("an authentication agent is registered already");
+            }
+            gone.push(o);
+        }
+        let mut agents = self.agents.lock().unwrap();
+        // Another one may have come while the bus was asked.
+        if agents.iter().any(|a| a.2 != sender && !gone.contains(&a.2)) {
+            return denied("an authentication agent is registered already");
+        }
+        log(format_args!("agent registered: {sender} {path} ({} {locale})", subject.0));
+        agents.clear();
+        agents.push((subject, path, sender));
+        Ok(())
+    }
+}
+
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
 impl Authority {
-    fn register_authentication_agent(
+    async fn register_authentication_agent(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         locale: String,
         object_path: String,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
-    ) {
-        let sender = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
-        log(format_args!("agent registered: {sender} {object_path} ({} {locale})", subject.0));
-        let mut agents = self.agents.lock().unwrap();
-        agents.retain(|a| a.2 != sender);
-        agents.push((subject, object_path, sender));
+    ) -> zbus::fdo::Result<()> {
+        self.register(conn, subject, locale, object_path, hdr.sender().map(|s| s.to_string())).await
     }
 
-    fn register_authentication_agent_with_options(
+    async fn register_authentication_agent_with_options(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         locale: String,
         object_path: String,
         _options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
-    ) {
-        self.register_authentication_agent(subject, locale, object_path, hdr)
+    ) -> zbus::fdo::Result<()> {
+        self.register(conn, subject, locale, object_path, hdr.sender().map(|s| s.to_string())).await
     }
 
     fn unregister_authentication_agent(
@@ -303,9 +347,34 @@ impl Authority {
     }
 }
 
+/// Where the session's password dialog is, for services of the same session.
+struct Agents;
+
+#[zbus::interface(name = "org.leandros.AuthenticationAgents")]
+impl Agents {
+    /// Bus name and object path of the agent.
+    async fn current(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) -> zbus::fdo::Result<(String, String)> {
+        let authority = server.interface::<_, Authority>(PATH).await?;
+        let agent = {
+            let a = authority.get().await;
+            let a = a.agents.lock().unwrap();
+            a.first().map(|(_, path, sender)| (sender.clone(), path.clone()))
+        };
+        match agent {
+            Some(a) if on_the_bus(conn, &a.0).await => Ok(a),
+            _ => Err(zbus::fdo::Error::Failed("no authentication agent is registered".into())),
+        }
+    }
+}
+
 pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus::Connection> {
     builder
         .serve_at(PATH, Authority { agents: Mutex::new(Vec::new()) })?
+        .serve_at(PATH, Agents)?
         .name(NAME)?
         .build()
         .await

@@ -11,7 +11,7 @@ python3 scripts/remote.py status            # kernel, uptime, cmdline, boot entr
 ```
 
 - The key is `~/.ssh/leandros_remote` (`LEANDROS_REMOTE_KEY` overrides; `remote.py keygen` creates it). `write-usb.sh` copies its public half to the ESP as `/leandros/authorized_keys`, and `espctl boot` imports it into `/root/.ssh` on every boot. Root logs in by key only. `remote.py setup` prints the one-time steps when no key is on the stick.
-- Host keys are kept in `~/.ssh/leandros_known_hosts`; a re-flashed stick has a new one (`remote.py forget-host`).
+- Host keys are kept in `~/.ssh/leandros_known_hosts`; a re-flashed stick has a new one, and so has a system installed from a stick (`remote.py forget-host`).
 - The machine gets its address by DHCP, on Ethernet or on Wi-Fi with the saved profiles ([../servers/netctl.md](../servers/netctl.md)). The console line `DHCP configured, address: X (ifname)` is printed once per interface.
 - `LEANDROS_REMOTE=qemu` reads the SLIRP port forward that the QEMU driver recorded for `LEANDROS_RUN_ID`. Use `LEANDROS_NET=user` for it: under `socket_vmnet` a macOS host cannot reach the guest. A stick image built with `scripts/write-usb.sh <arch> --image <img>` and booted with `LEANDROS_USB_STICK=<img>` has the laptop's ESP, log partition and boot entries.
 
@@ -23,6 +23,7 @@ python3 scripts/remote.py status            # kernel, uptime, cmdline, boot entr
 | `push <local> <remote>`, `pull <remote> <local>` | copy a file or directory, sha256-verified; `push` writes a temporary name and renames it, and skips identical files |
 | `deploy-files LOCAL:REMOTE[:MODE] …` or `--manifest F` | upload many files. A running binary keeps its old inode, so restart the process to use the new one |
 | `deploy-kernel [--kernel F] [--initrd F] [--cmdline ARGS] [--netwatch S] [--no-arm] [--reboot [--promote]]` | install the release kernel and initrd as the trial entry ([below](#trial-kernels)) |
+| `dev-sync [--dry-run] [--list]` | update the root file system of an x86-64 machine in place from the current build (the engine of `pi-sync`) |
 | `promote`, `discard` | make the trial the good entry, or drop it |
 | `espctl <args…>` | run `espctl` in the guest: `status`, `arm`, `disarm`, `default <trial\|good\|factory>`, `cmdline <slot> <args…>`, `klog [--all\|--list\|--boot N]`, `ls`/`cat`/`get`/`put`/`rm` on the ESP |
 | `logs [--out DIR]` | fetch the console log of this boot and of the four kept boots, status, partitions, `limine.conf`, `/var/log` and `/tmp/*.log` into `artifacts/remote-logs/<time>-<host>/` |
@@ -81,7 +82,7 @@ For a kernel-only A/B, build only the kernel and reuse the initrd already on the
 
 ### Taking the laptop: the lock and the verify-then-promote rule
 
-One laptop serves every lane, so deploy, measure and promote happen inside **one hold** of the orchestration directory's `lock.sh laptop` (the same script takes `qemu`, `box` and `merge` slots; stale locks from a dead pid are reclaimed). Three rules came from incidents:
+One laptop serves every lane, so deploy, measure and promote happen inside **one hold** of the laptop's lock, which `device-update.sh` takes (the lock script is not part of the repository). Three rules came from incidents:
 
 - **A trial is built from current `main`.** Merge `main` into the lane right before the build; a promotion from an older base silently drops other lanes' fixes from the good kernel. Report both the promoted hash and the `main` commit it contains.
 - **Check that the booted kernel is yours before measuring or promoting.** Another lane may have booted its own trial in between: compare `uname -v` and the slot ids with the build you deployed, and never drop the lock between that check and `promote` (a wrong promotion happened on 2026-10-28).
@@ -97,7 +98,7 @@ Logins for scripted desktop sessions are stored outside the repository; read the
 2. It checks that ssh works, that the **booted slot is the trial and its id is the one just deployed**, that `uname -v` contains the tag, and that the kernel log has no panic, watchdog or oops line. On the laptop it also waits out the netwatch window (default 180 s, `DEVUPDATE_NETWATCH_WAIT=S` overrides) and requires that a marker written on this boot survived, so a trial that reboots itself is caught. On the Pi it prints `/proc/leandros_sd`, the SD driver's write-policy state.
 3. Only if every check passed does it promote the trial to good. Any failure exits 1, prints the recovery step and leaves the previous good kernel in place; it never changes the default boot entry and never prints command lines or secrets.
 
-`--trial-only` does the same deploy and all checks in the same hold but never promotes (it prints `TRIAL OK (not promoted)`), `--append ARGS` adds trial knobs to the trial's command line, and `--persist ARGS` names the knobs that may become part of the good entry. Promotion keeps the good entry's previous arguments and adds only the `--persist` ones, so a trial knob such as `netwatch=`, `f2fs.rf=0`, `iwlwifi.igtk=1` or `i915.extpipe=1` never becomes a default by accident. A kexec-started trial ignores an inherited `leandros.tryboot=1`, so a Pi deploy no longer arms a 900 s deadline that would reset it into Linux. On the dual-boot laptop, whose firmware default is Linux, always pass `--via-linux`. `LEANDROS_REMOTE=qemu` runs the same flow against a VM with no netwatch wait, which is how the script itself is tested.
+`--trial-only` does the same deploy and all checks in the same hold but never promotes (it prints `TRIAL OK (not promoted)`), `--append ARGS` adds trial knobs to the trial's command line, and `--persist ARGS` names the knobs that may become part of the good entry. Promotion keeps the good entry's previous arguments and adds only the `--persist` ones, so a trial knob such as `netwatch=`, `f2fs.rf=0`, `iwlwifi.igtk=1` or `i915.extpipe=1` never becomes a default by accident. A kexec-started trial ignores an inherited `leandros.tryboot=1`, so a Pi deploy no longer arms a 900 s deadline that would reset it into Linux. On the dual-boot laptop, whose firmware default is Linux, always pass `--via-linux`. `--sync-root` also updates the root file system from the same build (`dev-sync`, `pi-sync` on the Pi): after the trial passed its checks and before it is promoted, so a sync that fails leaves the previous good kernel in place. `LEANDROS_REMOTE=qemu` runs the same flow against a VM with no netwatch wait, which is how the script itself is tested.
 
 [`scripts/check-rpi5.sh`](../../scripts/check-rpi5.sh) is the seconds-long compile check for the Pi 5 kernel variant (`cargo check` with exactly the feature set `build-all.sh --rpi5` derives from the Kconfig, plus the host-side `rpi_misc_logic` tests, a check that the SD driver's command writes stay gated, and a build of the `hdmi-audio` module). Run it before merging kernel or driver changes, since most lanes never boot a Pi; `CHECK_PROFILE=usbroot` checks the no-SD-driver profile and `CHECK_FEATURE=raspi4b` the Pi 4 variant.
 
@@ -111,6 +112,7 @@ python3 scripts/remote.py pi-deploy [--append ARGS]    # upload to /boot/pi/tria
 python3 scripts/remote.py pi-status                    # slots, running kernel, cmdline
 python3 scripts/remote.py pi-promote                   # trial -> good, old good -> prev (only if running the trial)
 python3 scripts/remote.py pi-boot good [--append ARGS] # after a power cycle: back to the promoted kernel
+python3 scripts/remote.py pi-card status               # the card's own kernel slots (raspberry-pi-5.md)
 python3 scripts/remote.py pi-sync [--dry-run] [--list] # update the root file system in place
 ```
 
@@ -126,7 +128,7 @@ From a root SSH login, a COSMIC session can be started without touching the mach
 
 greetd then ends the greeter and starts the session as the user, exactly as a login at the keyboard does. Send `{"type":"cancel_session"}` first if a previous attempt left a session half-created. Pass the password to the client at run time (an environment variable or a prompt); never write it into a script, a log or a commit.
 
-This client exists: `/bin/greetd-login` ([userland/greetdlogin](../../userland/greetdlogin/src/main.rs)) reads the password from stdin and starts the session from `cosmic.desktop`'s `Exec=`. From the Mac, one command logs in and waits until `cosmic-comp` and `cosmic-panel` run as the user:
+This client exists: `/bin/greetd-login` ([userland/greetdlogin](../../userland/greetdlogin/src/main.rs)) reads the password from stdin and starts the session from `cosmic.desktop`'s `Exec=`. One command on the development machine logs in and waits until `cosmic-comp` and `cosmic-panel` run as the user:
 
 ```sh
 LEANDROS_REMOTE=<ip> scripts/desktop-login.sh <credentials-file>   # file: user=NAME / pass=PASSWORD lines

@@ -82,6 +82,7 @@ pub(crate) enum Snap {
 pub(crate) enum SnapSet {
     /// Its number and start time (`sched::task_start_ns`).
     Oom(u32, u64),
+    LoginUid(u32),
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
     Cgroup(crate::cgroupfs::Ctl),

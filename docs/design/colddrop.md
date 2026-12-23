@@ -1,6 +1,8 @@
 # colddrop: drop_caches that makes reads cold (2026-12-12, lane colddrop)
 
-Full diagnosis and protocol: the orchestration design `colddrop.md` (artifacts/orch/designs). What landed:
+> **Record.** Built. The f2fs parts have since moved to the shared `Serve` code and some names changed; current description: [fscore](../servers/fscore.md#shrinkers-and-drop_caches).
+
+What landed:
 
 * `mm/src/shrink.rs`: shrinker registry (fixed-size, `register`/`unregister`, `shrink_all(level, reason, want)`), order
   0 dentry/inode, 1 page cache, 2 fs metadata, 3 block layer. Built-in `pagecache` shrinker. Counters rendered by

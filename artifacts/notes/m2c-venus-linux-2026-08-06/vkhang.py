@@ -2,7 +2,7 @@
 """Localize the aarch64 vktest hang: reproduce, then probe guest liveness."""
 import subprocess, sys, os, time, threading, re, socket
 
-REPO = "/home/forain/Projects/leandros"
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
 LOG = "/tmp/vkhang_serial.log"
 MON = "/tmp/vkhang_mon.sock"
 FW = "/usr/share/edk2/aarch64/QEMU_EFI.fd"

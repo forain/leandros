@@ -2871,15 +2871,19 @@ fn dispatch_inner(
         RT_TGSIGQUEUEINFO => sys_rt_sigqueueinfo(Some(a0), a1, a2, a3),
 
         // ── Privilege ─────────────────────────────────────────────────────────
+        VHANGUP => {
+            if !sched::caps::host_capable(sched::caps::CAP_SYS_TTY_CONFIG) { return -1; }
+            tty_server::vhangup();
+            0
+        }
         // Root-only operations this kernel does not implement: an unprivileged
         // caller gets Linux's answer (EPERM — the capability check comes before
         // anything else there), root gets ENOSYS.
-        ACCT | VHANGUP | SWAPON | SWAPOFF | KEXEC_LOAD => {
-            // Linux: acct/CAP_SYS_PACCT, vhangup/CAP_SYS_TTY_CONFIG, swapon+swapoff/CAP_SYS_ADMIN,
+        ACCT | SWAPON | SWAPOFF | KEXEC_LOAD => {
+            // Linux: acct/CAP_SYS_PACCT, swapon+swapoff/CAP_SYS_ADMIN,
             // kexec_load/CAP_SYS_BOOT, each in the initial user namespace.
             let cap = match number {
                 ACCT => sched::caps::CAP_SYS_PACCT,
-                VHANGUP => sched::caps::CAP_SYS_TTY_CONFIG,
                 KEXEC_LOAD => sched::caps::CAP_SYS_BOOT,
                 _ => sched::caps::CAP_SYS_ADMIN,
             };
@@ -8611,6 +8615,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let exec_tgid = sched::current_tgid();
     let mut fd_err = 0;
     if sched::fdkey::any() {
+        // A kill waits: until the copy has the process's name nobody else could give it back.
+        sched::ksync::must_finish_begin();
         match sched::fdkey::override_of(my_tid) {
             None => if let Err(e) = fd_leave_to_sharers(exec_tgid) { fd_err = e; },
             // The caller's table is not the one named by the tgid. With the
@@ -8635,6 +8641,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 }
             }
         }
+        sched::ksync::must_finish_end();
     }
     if fd_err < 0 {
         // No memory for the copy, and no way back to the old image: the process ends, as on Linux, rather than run the
@@ -9033,6 +9040,15 @@ fn read_input_byte() -> Option<u8> {
     }
 }
 
+/// Drop what was typed on the console and not read yet: a hangup's flush. The
+/// events go through the keymap like a reader's, so it knows which modifier
+/// keys are down. Bounded, so somebody typing cannot hold it up.
+fn console_flush_input() {
+    for _ in 0..4096 {
+        if read_input_byte().is_none() { break; }
+    }
+}
+
 /// sys_write(fd, buf, count) — write bytes to a file descriptor.
 ///
 /// fd 1/2 write directly to serial.  All other fds route through VFS.
@@ -9114,6 +9130,14 @@ fn console_wlock_key(tty: usize) -> u64 { sched::poll_key(sched::poll_class::CON
 /// `interrupted()` misses them.
 fn tty_interrupted() -> bool { interrupted() || sched::signal::stop_or_exit_pending() }
 
+/// What a write to the console descriptor `fd` must pass first: EIO when the
+/// login session it belongs to was hung up, else the TOSTOP job-control gate
+/// (SIGTTOU to a background writer of its controlling console).
+fn console_out_gate(pid: u32, fd: usize) -> isize {
+    if vfs::fd_console_hung(pid, fd) { return -5; }
+    tty_server::console_write_check()
+}
+
 struct ConsoleWriteGuard(usize);
 impl Drop for ConsoleWriteGuard {
     fn drop(&mut self) {
@@ -9184,6 +9208,8 @@ fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) ->
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
     let mut done = 0usize;
+    // Asked again per chunk: a hangup ends a write that is under way.
+    let gen = vfs::fd_console_gen(pid, fd);
     while done < count {
         // A signal ends a long write with the partial count (Linux do_tty_write).
         if done > 0 && tty_interrupted() { break; }
@@ -9195,6 +9221,8 @@ fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) ->
             if done == 0 { return -14; }
             break;
         }
+        // After the copy, which may have waited for a page.
+        if tty_server::console_hung(gen) { return if done == 0 { -5 } else { done as isize }; }
         done += n;
         held = console_emit_chunk(&mut bounce, held + n, done == count);
     }
@@ -9211,6 +9239,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
     let mut total = 0usize;
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
+    let gen = vfs::fd_console_gen(pid, fd); // see console_write_from_user
     'iov: for i in 0..iovcnt {
         if total == MAX_RW_COUNT { break; }
         let iov_addr = iov_ptr + i * 16;
@@ -9232,6 +9261,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
                 if total == 0 { return -14; }
                 break 'iov;
             }
+            if tty_server::console_hung(gen) { return if total == 0 { -5 } else { total as isize }; }
             total += n;
             pos += n;
             held += n;
@@ -9309,9 +9339,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         // dup2'd back onto 1/2) is console output too.
         f if !is_file && ((matches!(f, 1 | 2) && !vfs::fd_redirected(pid, f))
             || (f < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, f, true))) => {
-            // Job control (TOSTOP): a background writer of its controlling
-            // console takes SIGTTOU; see console_read_check for the shape.
-            let jc = tty_server::console_write_check();
+            let jc = console_out_gate(pid, fd);
             if jc != 0 { return jc; }
 
             trace_fd_route(fd, "console");
@@ -9457,15 +9485,18 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                 && vfs::fd_vt_number(current_pid(), f) != Some(0)) => {
             if count == 0 { return 0; }
             if !is_kernel && !validate_user_buf(buf_ptr, count) { return -14; }
+            // A descriptor of a login session that was hung up reads EOF.
+            // This and the next check hold for a kernel buffer too (splice):
+            // it is the caller's descriptor either way.
+            let gen = vfs::fd_console_gen(current_pid(), f);
+            if tty_server::console_hung(gen) { return 0; }
             // Job control: a background process of the console's session
             // reading its controlling terminal is stopped with SIGTTIN (EIO if
             // it cannot be) before any input is consumed. The stop runs
             // inside the check; it returns once the group is continued in
             // the foreground, or with the errno to report.
-            if !is_kernel {
-                let jc = tty_server::console_read_check();
-                if jc != 0 { return jc; }
-            }
+            let jc = tty_server::console_read_check();
+            if jc != 0 { return jc; }
             // Edge-triggered epoll consumers (crossterm/mio's TTY reader is
             // exactly this) set O_NONBLOCK and expect a "readable" epoll
             // notification to be followed by read-until-EAGAIN, not a
@@ -9489,6 +9520,9 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             let mut spins = 0u32;
             // Yield-loop until evdev has at least one key event.
             let first = loop {
+                // Before each look at the queue: the input typed after a
+                // hangup belongs to the next login.
+                if tty_server::console_hung(gen) { return 0; }
                 match read_input_byte() {
                     Some(b) => break b,
                     None    => {
@@ -9518,7 +9552,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                             // input, signals and the deadline reach it.
                             console_read_park(monotonic_ns() + CONSOLE_READ_BACKSTOP_NS);
                             if console_input_pending() || evdev_server::has_key_event(0)
-                                || interrupted() {
+                                || interrupted() || tty_server::console_hung(gen) {
                                 sched::block_on_poll_cancel();
                             } else {
                                 sched::block_on_poll_commit();
@@ -9535,7 +9569,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             kbuf[0] = first;
             let mut n = 1usize;
             // Drain any additional bytes that arrived without blocking.
-            while n < count {
+            while n < count && !tty_server::console_hung(gen) {
                 match read_input_byte() {
                     Some(b) => { kbuf[n] = b; n += 1; }
                     None    => break,
@@ -9554,7 +9588,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             // delay readline/vim use.
             const ESC_COALESCE_TICKS: u64 = 3;
             let mut deadline = ticks().wrapping_add(ESC_COALESCE_TICKS);
-            while n < count && console_ends_mid_escape(&kbuf[..n]) {
+            while n < count && !tty_server::console_hung(gen) && console_ends_mid_escape(&kbuf[..n]) {
                 match read_input_byte() {
                     Some(b) => {
                         kbuf[n] = b; n += 1;
@@ -9567,6 +9601,9 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                     }
                 }
             }
+            // Hung up while the bytes were collected: they may be the next
+            // login's, so this reader does not get them.
+            if tty_server::console_hung(gen) { return 0; }
             if is_kernel {
                 unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), buf_ptr as *mut u8, n); }
             } else {
@@ -9698,8 +9735,8 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     let console = !r.is_held() && ((matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)));
     if console {
-        // Same TOSTOP job-control gate as sys_write's console arm.
-        let jc = tty_server::console_write_check();
+        // Same gate as sys_write's console arm.
+        let jc = console_out_gate(pid, fd);
         if jc != 0 { return jc; }
         // Gather every iovec into ONE kernel buffer, then hand the console a
         // single write. musl's stdio and tracing's fmt layer both emit a log
@@ -12309,9 +12346,11 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
 /// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
 /// registered for the generic (VFS path) layer adapter.
 static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, u32, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     let mut st: Vec<&[u8]> = Vec::new();
     for c in p.split(|&b| b == b'/') {
@@ -12326,6 +12365,7 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
 /// goes through the generic `VfsFs` adapter over the VFS path operations. Err = errno.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
     let mut abs: Vec<u8> = Vec::new();
     if !path.starts_with('/') {
@@ -12432,8 +12472,13 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
     }
 }
 
+/// CONFIG_OVERLAY_FS=n: no such file system, also when a module of that name registers (it was built for another kernel).
+#[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+pub(crate) fn mount_overlay(_c: &MountCall<'_>) -> isize { -19 }
+
 /// mount -t overlay. With `upperdir`/`workdir` the overlay is writable (copy-up, whiteouts, dirops); layers may be on
 /// any mounted file system. Without an upper layer, or with `ro`, it is read-only.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let Ok(ds) = core::str::from_utf8(&data) else { return -22 };
@@ -14152,12 +14197,37 @@ fn fcntl_rest(cmd: usize) -> isize {
     }
 }
 
+/// fcntl(F_DUPFD_QUERY): 1 when descriptor `arg` names the same open file as
+/// `fd` (an already translated descriptor), 0 when not, EBADF when either is
+/// closed. EINVAL, as from a kernel without the command, when the kernel
+/// keeps no identity for one of the two files.
+fn fcntl_dupfd_query(fd: usize, arg: usize) -> isize {
+    let tgid = sched::current_tgid();
+    let other = fd_handle(arg as u32 as usize);
+    let bad = |f: usize| f >= vfs::FD_NUMBER_CEIL && !is_sock_handle(f) && !is_epoll_handle(f);
+    if bad(fd) || bad(other) { return -9; }
+    let (Some(a), Some(b)) = (fd_open_ofd(tgid, fd), fd_open_ofd(tgid, other)) else { return -9 };
+    if fd == other { return 1; }
+    if is_epoll_handle(fd) || is_epoll_handle(other) {
+        let (x, y) = (epoll_inst_for(fd, tgid), epoll_inst_for(other, tgid));
+        return (x.is_some() && x == y) as isize;
+    }
+    if is_sock_handle(fd) != is_sock_handle(other) { return 0; }
+    // The console a process starts with is one open file behind 0, 1 and 2.
+    let console = |f: usize| f <= 2 && !vfs::fd_redirected(tgid, f);
+    if console(fd) && console(other) { return 1; }
+    if a == 0 || b == 0 { return -22; }
+    (a == b) as isize
+}
+
 /// (F_DUPFD and F_DUPFD_CLOEXEC: [`sys_dupfd`].)
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
     let cmd = cmd as u32 as usize;
     // F_SETFD, F_SETFL, F_SETPIPE_SZ and F_ADD_SEALS take an `int`; the other commands a pointer or a pid.
     let arg = if matches!(cmd, 2 | 4 | 1031 | 1033) { arg as u32 as usize } else { arg };
+    const F_DUPFD_QUERY: usize = 1027;
+    if cmd == F_DUPFD_QUERY { return fcntl_dupfd_query(fd, arg); }
     if is_epoll_handle(fd) { return epoll_fcntl(fd, cmd, arg); }
     if is_sock_handle(fd) {
         const F_GETFD: usize = 1;
@@ -16790,7 +16860,8 @@ pub fn init_exit_teardown() {
     sched::register_group_settled_hook(net_server::drop_holds);
     vfs::set_handle_close_hook(close_displaced);
     sched::register_own_table_hook(close_own_table);
-    sched::register_session_leader_exit_hook(tty_server::pty::session_leader_exited);
+    sched::register_session_leader_exit_hook(tty_server::session_leader_exited);
+    tty_server::register_console_flush(console_flush_input);
 }
 
 /// Close all FDs, sockets, TTY handles and epoll instances owned by `pid`.
@@ -16889,6 +16960,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     let console_proxy = fd > 2 && fd < net_server::SOCK_FD_BASE
         && vfs::fd_is_console_stdio(pid, fd)
         && vfs::fd_vt_number(pid, fd).is_none();
+    // A console descriptor of a login session that was hung up answers no
+    // terminal ioctl any more (Linux hung_up_tty_ioctl).
+    if (console_proxy || fd <= 2) && vfs::fd_console_hung(pid, fd) {
+        return if cmd == 0x5410 { ENOTTY } else { -5 }; // TIOCSPGRP
+    }
     let fd = if console_proxy { 0 } else { fd };
 
     if cmd == FIONREAD && fd == 0 {
@@ -17674,7 +17750,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // under a terminal emulator has its stdio. The fallback is wrong because
     // the TTY server holds no pty state at all; `pty::ioctl` is the only thing
     // that can answer TIOCGPTN, TIOCSPTLCK or a per-pair termios.
-    if let Some(vfs::VnodeKind::Pty { pair, is_master }) = vfs::vfs_get_node_kind(pid, fd) {
+    if let Some(vfs::VnodeKind::Pty { pair, is_master, gen }) = vfs::vfs_get_node_kind(pid, fd) {
         // TIOCGPTPEER returns a *new fd*, so it cannot be answered by the pty
         // pool the way every other command here is — the VFS owns fd tables.
         // Intercepted for the same reason DRM_IOCTL_PRIME_HANDLE_TO_FD is.
@@ -17693,14 +17769,16 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // 0x54xx), so nothing a pty answers is shadowed.
         let vt_n = tty_server::pty::vt_of(pair);
         if vt_n != 0 && !is_master && tty_server::vt::owns_ioctl(cmd) {
+            if tty_server::pty::slave_hung(pair, gen) { return -5; } // EIO
             let len = tty_server::vt::ioctl_arg_len(cmd);
             if arg != 0 && !validate_user_buf(arg, len) { return -14; }
             return unsafe { tty_server::vt::ioctl(vt_n, cmd, arg) };
         }
+        if cmd == TIOCSCTTY && ctty_fd_write_only(pid, fd) { return -1; } // EPERM
         // `pty::ioctl` copies through its argument with the pool lock held,
         // so it is handed a kernel bounce buffer, never the user pointer.
         return tty_ioctl_bounce(cmd, arg, |karg| unsafe {
-            tty_server::pty::ioctl(pair, is_master, cmd, karg)
+            tty_server::pty::ioctl(pair, is_master, gen, cmd, karg)
         });
     }
 
@@ -17743,11 +17821,27 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if !console && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
     if fd <= 2 && !console { return ENOTTY; }
 
+    if cmd == TIOCSCTTY && fd <= 2 && ctty_fd_write_only(pid, fd) { return -1; } // EPERM
     // termios/winsize are copied with CONSOLE_TERMIOS held: bounce them.
-    tty_ioctl_bounce(cmd, arg, |karg| {
+    let r = tty_ioctl_bounce(cmd, arg, |karg| {
         let msg = make_vfs_msg(tty_server::TTY_IOCTL, &[fd as u64, cmd as u64, karg as u64]);
         net_reply_val(&tty_server::handle(&msg, pid))
-    })
+    });
+    if cmd == 0x540E && r == 0 { // TIOCSCTTY
+        if let Some(gen) = tty_server::console_ctty_gen(sched::current_sid()) {
+            vfs::console_ctty_taken(pid, gen);
+        }
+    }
+    r
+}
+
+const TIOCSCTTY: usize = 0x540E;
+
+/// Linux `tiocsctty()`: a descriptor that cannot read takes no controlling
+/// terminal without CAP_SYS_ADMIN.
+fn ctty_fd_write_only(pid: u32, fd: usize) -> bool {
+    vfs::fd_flags(pid, fd).is_some_and(|f| f & 3 == 1)
+        && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)
 }
 
 /// Size of the object a terminal ioctl's `arg` points at, and whether the
@@ -21182,6 +21276,8 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
+    const POLLERR:  u32 = 0x0008;
+    const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
 
     // A pty end on 0/1/2 — a shell's stdio under a terminal emulator is
@@ -21202,6 +21298,8 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     let console0 = fd <= 2 && vfs::fd_is_console_stdio(pid, fd);
     let kind0 = if console0 { vfs::vfs_get_node_kind(pid, fd) } else { None };
     let is_vt0 = matches!(kind0, Some(vfs::VnodeKind::DevVt { vt: 0, .. }));
+    // Of a login session that was hung up: Linux hung_up_tty_poll.
+    if console0 && vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
     if fd == 0 && console0 && !is_vt0 {
         return if console_input_pending()
             || evdev_server::has_key_event(0) || crate::serial_has_data() { POLLIN } else { 0 };
@@ -21216,6 +21314,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // VT-change edge the VFS answers, not console input.
     if fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)
         && !is_vt0 && vfs::fd_vt_number(pid, fd) != Some(0) {
+        if vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
         return if console_input_pending()
             || evdev_server::has_key_event(0) || crate::serial_has_data() {
             POLLIN | POLLOUT
@@ -22253,7 +22352,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         pos = off as u64;
     }
     if out_console {
-        let jc = tty_server::console_write_check();
+        let jc = console_out_gate(pid, out_fd);
         if jc != 0 { return jc; }
     }
 
@@ -22265,6 +22364,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     let mut err: isize = 0;
     const KILL_CHECK: usize = 256 * 1024; // the check takes the run queue lock and looks at every task
     let mut check = KILL_CHECK;
+    let out_gen = if out_console { vfs::fd_console_gen(pid, out_fd) } else { 0 };
 
     while transferred < count {
         // A SIGKILL ends a long copy between chunks: the process cannot end before the two files are let go.
@@ -22290,6 +22390,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
             // Per chunk, not per transfer: the source (a pipe, a socket) may
             // block, and must not do so holding the tty's write lock.
             match if transferred > 0 && tty_interrupted() { Err(ERESTARTSYS) } else { console_write_lock(pid, out_fd) } {
+                Ok(_wl) if tty_server::console_hung(out_gen) => -5, // hung up while the source blocked
                 Ok(_wl) => { console_write_user(&buf[..n as usize]); n }
                 Err(e) => e,
             }
@@ -22339,9 +22440,11 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
 fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
     if (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)) {
-        let jc = tty_server::console_write_check();
+        let jc = console_out_gate(pid, fd);
         if jc != 0 { return jc; }
         let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
+        // The lock may have been waited for.
+        if vfs::fd_console_hung(pid, fd) { return -5; }
         console_write_user(buf);
         return buf.len() as isize;
     }

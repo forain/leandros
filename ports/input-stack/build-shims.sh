@@ -20,7 +20,7 @@ ARCHES="${*:-x86_64 aarch64}"
 if ! "$ROOT_DIR/scripts/toolchain/check.sh" $ARCHES >/dev/null 2>&1; then
   echo "musl toolchain not ready for: $ARCHES (run scripts/toolchain/mk-sysroot.sh <arch>)" >&2
   if [ -n "$LEANDROS_SHIMS_REQUIRED" ]; then
-    echo "input-stack shims are required (LEANDROS_SHIMS_REQUIRED): refusing to ship the stale m4-input-ship blob" >&2
+    echo "input-stack shims are required (LEANDROS_SHIMS_REQUIRED): the image has no other copy of them" >&2
     exit 1
   fi
   echo "skipping input-stack shim build (libseat/libudev)"

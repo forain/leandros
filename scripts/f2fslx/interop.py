@@ -6,7 +6,7 @@ Usage (see scripts/f2fslx/interop.sh, the wrapper):
                                           home (direction B)   orph (Linux orphan CP, S7)   fsync (Linux roll-forward)   all = every variant
   F2FSINTEROP_LOCK=<path>/lock.sh         if set, box work runs under `lock.sh box`
                                           and QEMU boots under `lock.sh qemu`.
-  F2FSINTEROP_BOX=user@host               default forain@172.16.158.150
+  F2FSINTEROP_BOX=user@host               the Linux machine; needed by every variant
   LEANDROS_RUN_ID                         default f2fsinterop-aarch64
 
 Direction A (Linux -> LeandrOS): on the box mkfs.f2fs + populate + MANIFEST md5,
@@ -29,7 +29,7 @@ import fnmatch, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-BOX = os.environ.get("F2FSINTEROP_BOX", "forain@172.16.158.150")
+BOX = os.environ.get("F2FSINTEROP_BOX", "")
 LOCK = os.environ.get("F2FSINTEROP_LOCK", "")
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", BOX]
 # name -> (mkfs options, mount options used while populating[, image size])
@@ -871,6 +871,8 @@ def main(argv):
     bad = [v for v in vs if v not in allv]
     if bad:
         print("unknown variant:", bad, "known:", allv); return 2
+    if not BOX:
+        print("set F2FSINTEROP_BOX=user@host (the Linux machine with f2fs-tools and passwordless sudo)"); return 2
     tmp = tempfile.mkdtemp(prefix="f2fsinterop-")
     try:
         a = [v for v in vs if v in VARIANTS]

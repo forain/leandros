@@ -279,6 +279,16 @@ pub struct KWifiRadioOps {
     pub transition_disable: extern "C" fn(usize) -> u8,
 }
 
+/// Copy a table that a radio registers. It is only readable in full when the module's own `size` covers the kernel's
+/// struct; a shorter (older) table, and a null one, is refused before any other field is read.
+///
+/// # Safety
+/// `ops` is null or points to a table of at least `size` bytes, or to a `size` word that is smaller than this struct.
+pub unsafe fn read_ops(ops: *const KWifiRadioOps) -> Option<KWifiRadioOps> {
+    if ops.is_null() || unsafe { core::ptr::addr_of!((*ops).size).read() } < core::mem::size_of::<KWifiRadioOps>() { return None; }
+    Some(unsafe { *ops })
+}
+
 /// Legacy network (wifi.conf / wifi.ssid=) as the autoconnect profile until netctl publishes the
 /// stored ones. Never logged.
 #[repr(C)]
@@ -362,4 +372,18 @@ pub fn register(r: Box<dyn Radio>, name: &str, prefix: &str, mac: [u8; 6], kick:
         return Err(rc);
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_table_is_refused_without_reading_past_it() {
+        // Buffers that hold only a `size` word: the full copy would read out of bounds.
+        for size in [0, core::mem::size_of::<usize>(), core::mem::size_of::<KWifiRadioOps>() - 1] {
+            let short = [size];
+            assert!(unsafe { read_ops(short.as_ptr() as *const KWifiRadioOps) }.is_none());
+        }
+        assert!(unsafe { read_ops(core::ptr::null()) }.is_none());
+    }
 }

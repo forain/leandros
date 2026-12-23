@@ -124,5 +124,4 @@ To boot a guest-built kernel, swap it into the boot image's FAT partition:
 - **`lstat("/proc/self/exe")` is ENOENT** (in and out of a chroot), while
   `readlink` and `stat` work, so `ls -l /proc/self/exe` fails. Nothing in the
   build depends on it.
-- **`AT_HWCAP` is 0 on aarch64.** Programs that select code paths from it (OpenSSL,
-  memchr-style SIMD dispatch) take their generic paths.
+- `AT_HWCAP` was 0 on aarch64 at the time of these runs; it now carries the CPU's features.

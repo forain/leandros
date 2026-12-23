@@ -1,10 +1,9 @@
 #!/bin/sh
-# Bluetooth/USB HID host (init starts it today)
-# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+# Bluetooth/USB HID host. It also serves USB sources, so it does not wait for /dev/hci0. Opt-out: `bt=0`, `bthid=0`.
+# Supervised by runit; init starts it itself only without runit (`svc=0`) or with a `down` file here.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if [ ! -x /bin/bthid ]; then
-    echo "svc: bthid: /bin/bthid is not installed, staying down"
+if [ ! -x /bin/bthid ] || grep -qwE 'bt=0|bthid=0' /proc/cmdline; then
     sv once .
     exit 0
 fi

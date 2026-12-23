@@ -59,6 +59,11 @@ core::arch::global_asm!(
     ".pushsection .text.msrsafe, \"ax\"",
     ".global __rdmsr_safe",
     ".global __wrmsr_safe",
+    // Named by msr_fixup, which may be compiled into another object file than this block.
+    ".global __rdmsr_safe_insn",
+    ".global __rdmsr_safe_fault",
+    ".global __wrmsr_safe_insn",
+    ".global __wrmsr_safe_fault",
     // edi = msr, rsi = *mut u64  ->  eax = 0 ok, 1 the rdmsr faulted.
     "__rdmsr_safe:",
     "    mov ecx, edi",

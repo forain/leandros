@@ -1,0 +1,229 @@
+//! `listenq.rs` on a real smoltcp interface, against hand-made peers.
+use std::collections::VecDeque;
+
+use crate::listenq::*;
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
+
+const ME: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const PEER: [u8; 6] = [2, 0, 0, 0, 0, 2];
+const PORT: u16 = 22;
+const SYN: u8 = 2;
+const RST: u8 = 4;
+const ACK: u8 = 16;
+
+/// What the interface sends: ARP requests are answered at once, TCP is noted.
+#[derive(Default)]
+struct Wire { rx: VecDeque<Vec<u8>>, tcp: Vec<Seg> }
+#[derive(Clone, Copy, Debug)]
+struct Seg { to: u8, port: u16, flags: u8, seq: u32 }
+
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut Wire);
+impl RxToken for Rx {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, f: F) -> R { f(&mut self.0) }
+}
+impl TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut b = vec![0; len];
+        let r = f(&mut b);
+        if b[12..14] == [8, 6] && b[21] == 1 {
+            let mut a = b[..42].to_vec();
+            a[0..6].copy_from_slice(&ME); a[6..12].copy_from_slice(&PEER);
+            a[21] = 2;
+            a[22..28].copy_from_slice(&PEER); a[28..32].copy_from_slice(&b[38..42]);
+            a[32..38].copy_from_slice(&ME); a[38..42].copy_from_slice(&b[28..32]);
+            self.0.rx.push_back(a);
+        } else if b[12..14] == [8, 0] && b[23] == 6 {
+            self.0.tcp.push(Seg { to: b[33], port: u16::from_be_bytes([b[36], b[37]]), flags: b[47],
+                                  seq: u32::from_be_bytes([b[38], b[39], b[40], b[41]]) });
+        }
+        r
+    }
+}
+impl Device for Wire {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> { let f = self.rx.pop_front()?; Some((Rx(f), Tx(self))) }
+    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> { Some(Tx(self)) }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c.checksum = smoltcp::phy::ChecksumCapabilities::ignored();
+        c
+    }
+}
+
+#[derive(Default)]
+struct H { seq: u64, no_memory: bool }
+impl Host for H {
+    fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> {
+        if self.no_memory { return None; }
+        let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 512]), tcp::SocketBuffer::new(vec![0; 512]));
+        s.listen(l.ep).unwrap();
+        Some(set.add(s))
+    }
+    fn next_seq(&mut self) -> u64 { self.seq += 1; self.seq }
+    fn gone(&mut self, _: &Listen, _: SocketHandle, _: &SocketSet<'static>) {}
+}
+
+struct Srv { i: Interface, w: Wire, set: SocketSet<'static>, l: Listen, h: H, dead: Vec<SocketHandle>, ms: i64 }
+
+impl Srv {
+    fn new(backlog: usize) -> Srv {
+        let mut w = Wire::default();
+        let mut i = Interface::new(Config::new(HardwareAddress::Ethernet(EthernetAddress(ME))), &mut w, Instant::ZERO);
+        i.update_ip_addrs(|a| { a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24)).unwrap(); });
+        let ep = IpListenEndpoint { addr: None, port: PORT };
+        assert!(i.add_listening(ep, None));
+        let l = Listen { lid: 1, ep, fam: None, cap: 0, backlog, arm: None, queue: Vec::new(), seq: 0 };
+        let mut s = Srv { i, w, set: SocketSet::new(vec![]), l, h: H::default(), dead: Vec::new(), ms: 1000 };
+        s.maintain();
+        s
+    }
+    fn maintain(&mut self) -> bool { maintain_one(&mut self.set, &mut self.dead, &mut self.l, self.ms as u64 * 1_000_000, &mut self.h) }
+    /// The daemon's pass: poll and maintain, one frame at a time (`SynGate`).
+    fn pass(&mut self) -> bool {
+        let mut moved = false;
+        for _ in 0..3 {
+            self.i.poll(Instant::from_millis(self.ms), &mut self.w, &mut self.set);
+            moved |= self.maintain();
+        }
+        moved
+    }
+    /// A segment from 10.0.0.`from`:`port`; the segments sent since.
+    fn seg(&mut self, from: u8, port: u16, flags: u8, seq: u32, ack: u32) -> Vec<Seg> {
+        let mut f = vec![0u8; 54];
+        f[0..6].copy_from_slice(&ME); f[6..12].copy_from_slice(&PEER); f[12] = 8;
+        f[14] = 0x45; f[17] = 40; f[22] = 64; f[23] = 6;
+        f[26..30].copy_from_slice(&[10, 0, 0, from]); f[30..34].copy_from_slice(&[10, 0, 0, 1]);
+        f[34..36].copy_from_slice(&port.to_be_bytes()); f[36..38].copy_from_slice(&PORT.to_be_bytes());
+        f[38..42].copy_from_slice(&seq.to_be_bytes()); f[42..46].copy_from_slice(&ack.to_be_bytes());
+        f[46] = 5 << 4; f[47] = flags; f[48] = 16;
+        self.w.tcp.clear();
+        self.w.rx.push_back(f);
+        self.ms += 1;
+        self.pass();
+        self.w.tcp.clone()
+    }
+    /// The SYN's answer, if it is a SYN-ACK.
+    fn syn(&mut self, from: u8, port: u16) -> Option<u32> {
+        let mut out = self.seg(from, port, SYN, 100, 0);
+        // smoltcp asks for one hardware address a second, so the answer to a
+        // new peer may have to wait for the next passes.
+        for _ in 0..3 {
+            if out.iter().any(|s| s.to == from && s.port == port) { break; }
+            self.ms += 1100;
+            self.pass();
+            out = self.w.tcp.clone();
+        }
+        assert!(out.iter().all(|s| s.flags & RST == 0), "{out:?}");
+        out.iter().find(|s| s.to == from && s.port == port && s.flags & (SYN | ACK) == SYN | ACK).map(|s| s.seq)
+    }
+    fn connect(&mut self, from: u8, port: u16) -> bool {
+        let Some(s) = self.syn(from, port) else { return false };
+        let out = self.seg(from, port, ACK, 101, s.wrapping_add(1));
+        out.iter().all(|s| s.flags & RST == 0)
+    }
+    fn count(&self) -> (usize, usize) {
+        let st = |p: &&Pending| self.set.get::<tcp::Socket>(p.h).state();
+        (self.l.queue.iter().filter(|p| st(p) == tcp::State::SynReceived).count(), self.l.queue.iter().filter(|p| ready_state(st(p))).count())
+    }
+    fn accept(&mut self) -> Option<IpAddress> {
+        let i = self.l.queue.iter().position(|p| ready_state(self.set.get::<tcp::Socket>(p.h).state()))?;
+        let h = self.l.queue.remove(i).h;
+        self.maintain();
+        let a = self.set.get::<tcp::Socket>(h).remote_endpoint().unwrap().addr;
+        crate::sockfree::remove(&mut self.set, &mut self.dead, h);
+        Some(a)
+    }
+}
+
+#[test]
+fn backlog_values() {
+    assert_eq!(backlog(0, 4096), 0);
+    assert_eq!(backlog(64, 4096), 64);
+    assert_eq!(backlog(64, 10), 10);
+    assert_eq!(backlog(-1, 128), 128);
+    assert_eq!(backlog(i32::MAX, 1 << 30), ACCEPT_MAX);
+}
+
+#[test]
+fn the_busiest_sender_loses_its_oldest() {
+    assert_eq!(victim(&[]), None);
+    assert_eq!(victim(&[(1, 5), (2, 3), (2, 4), (3, 1)]), Some(1));
+    assert_eq!(victim(&[(1, 5), (2, 3), (3, 1)]), Some(2));
+}
+
+#[test]
+fn unfinished_handshakes_keep_nobody_away() {
+    let mut s = Srv::new(16);
+    for p in 0..200 { assert!(s.syn(66, 1000 + p).is_some(), "SYN {p}"); }
+    assert_eq!(s.count(), (HALF_OPEN, 0));
+    for from in 2..12 { assert!(s.connect(from, 4000), "peer {from}"); }
+    for from in 2..12 { assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, from))); }
+    assert_eq!(s.accept(), None);
+    // Nothing of all that is left over, and no reset ends a late handshake.
+    s.ms += SYN_RECV_TIMEOUT_NS as i64 / 1_000_000;
+    s.w.tcp.clear();
+    s.pass();
+    assert!(s.w.tcp.iter().all(|x| x.flags & RST == 0), "{:?}", s.w.tcp);
+    assert_eq!(s.count(), (0, 0));
+    assert_eq!(s.set.iter().count(), 1);
+}
+
+#[test]
+fn a_handshake_among_many_is_completed() {
+    let mut s = Srv::new(16);
+    let seq = s.syn(2, 4000).unwrap();
+    for p in 0..200 { s.syn(66, 1000 + p); }
+    let out = s.seg(2, 4000, ACK, 101, seq.wrapping_add(1));
+    assert!(out.iter().all(|x| x.flags & RST == 0));
+    assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, 2)));
+}
+
+#[test]
+fn listen_holds_the_backlog_and_drops_the_rest() {
+    let mut s = Srv::new(64);
+    for p in 0..65 { assert!(s.connect(2, 4000 + p), "connection {p}"); }
+    assert_eq!(s.count(), (0, 65));
+    // Full: no answer at all, and room again after one accept().
+    assert_eq!(s.seg(3, 5000, SYN, 100, 0).len(), 0);
+    assert!(s.accept().is_some());
+    assert!(s.connect(3, 5000));
+    assert_eq!(s.count(), (0, 65));
+    // A larger backlog takes effect at once.
+    s.l.backlog = 65;
+    s.maintain();
+    assert!(s.connect(3, 5001));
+}
+
+#[test]
+fn each_connection_is_told_once() {
+    let mut s = Srv::new(4);
+    for p in 0..3 { assert!(s.connect(2, 4000 + p)); }
+    assert_eq!(s.l.seq, 3);
+    assert!(!s.maintain());
+}
+
+#[test]
+fn without_memory_a_syn_is_dropped() {
+    let mut s = Srv::new(4);
+    s.h.no_memory = true;
+    assert!(s.syn(2, 4000).is_some());
+    assert_eq!(s.seg(2, 4001, SYN, 100, 0).len(), 0);
+    s.h.no_memory = false;
+    s.pass();
+    assert!(s.connect(2, 4001));
+    // Nobody listens on another port: that is a reset, as ever.
+    s.i.remove_listening(s.l.ep, None);
+    let a = s.l.arm.take().unwrap();
+    crate::sockfree::remove(&mut s.set, &mut s.dead, a);
+    s.l.backlog = 0;
+    s.h.no_memory = true;
+    assert!(s.seg(2, 4002, SYN, 100, 0).iter().any(|x| x.flags & RST != 0));
+}

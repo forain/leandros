@@ -36,7 +36,7 @@ W3 recursion is in client composite/focus/tiling/popup layout (native Wayland cl
 
 ## ★★★ W3 ROOT CAUSE — NOT cosmic-comp. It is BRUSH (the shell). ★★★
 - VMA dump (run bt2): PID5 sole module = file-backed EXEC at base 0x1000000, .text foff 0x101000 flen 0x48FFBC. No ld-musl, no 0x200000 image => STATIC binary.
-- IDENTIFIED: /Users/forain/code/brush/target/aarch64-unknown-linux-musl/release/brush — ET_EXEC, 6123952 B, base 0x1000000, entry 0x1111070. LOAD segments match VMA EXACTLY. Byte window at file-off 0x506B04 == captured runtime bytes EXACTLY.
+- IDENTIFIED: ~/code/brush/target/aarch64-unknown-linux-musl/release/brush — ET_EXEC, 6123952 B, base 0x1000000, entry 0x1111070. LOAD segments match VMA EXACTLY. Byte window at file-off 0x506B04 == captured runtime bytes EXACTLY.
 - brush is STRIPPED (0 nm symbols) -> addr2line ??. Recursing fn = brush .text vaddr 0x1516B04 (ET_EXEC bias0, runtime=vaddr).
 - The ENTIRE M6/M7 "cosmic-comp draw_solid recursion" was a MIS-SYMBOLIZATION: assumed PID5=cosmic-comp @ base 0x200000 (giving draw_solid). Wrong binary, wrong base. It's brush @ 0x1000000.
 - PID6 IS cosmic-comp (@0x200000, ELR 0x13BFEB4 = rustybuzz find_language_feature) — separate instr-abort, secondary.

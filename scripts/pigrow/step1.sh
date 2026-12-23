@@ -1,8 +1,8 @@
 #!/bin/bash
 # step 1: backups from LeandrOS (p4 unmounted)
 set -e
-D=/data/pi5-linux/pigrow; mkdir -p $D; chmod 700 $D; cd $D; umask 077
-L=/data/mac/code/leandros-slot2/scripts/pigrow/l.sh
+L="$(cd "$(dirname "$0")" && pwd)/l.sh"
+D="${PI_LINUX_DIR:-/data/pi5-linux}/pigrow"; mkdir -p $D; chmod 700 $D; cd $D; umask 077
 $L 'dd if=/dev/mmcblk0 bs=512 count=2048 2>/dev/null' > mbr-1MiB.bin
 $L 'mbrtool print /dev/mmcblk0' > mbr-print-before.txt
 for p in 1 3; do

@@ -4,8 +4,8 @@
 //! regular-file data lives in the shared page cache under `WritePolicy::Memory` (the pages are the
 //! data: dirty forever, never written back, never reclaimed). Requests go through
 //! `fscore::serve::Serve`, so permission, sticky, ACL, xattr-namespace and rename rules are the
-//! generic Linux ones of `serve/mutate.rs`; this file only stores. Selected by the kernel command
-//! line knob `tmpfs.memfs=1` (off by default; the old tmpfs stays). See docs/design/fscore-memfs.md.
+//! generic Linux ones of `serve/mutate.rs`; this file only stores. On by default; `tmpfs.memfs=0` on
+//! the kernel command line goes back to the old tmpfs in the VFS. See docs/design/fscore-memfs.md.
 #![no_std]
 extern crate alloc;
 

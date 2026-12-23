@@ -10,6 +10,10 @@
                                       keeps single packages where they are (name, date, reason).
   alpine-pins.py status               compare the locks with the APKINDEX files only (6 requests): exit 0 every pinned
                                       version is served, 1 some are gone, 3 no answer (offline)
+  alpine-pins.py own [--cached]       do Alpine's current packages still have every library and package our own ones
+                                      (repository `leandros`, also those no lock names) need? Exit 0 yes, 1 a line per gap:
+                                      rebuild that package in forain/leandros-apk, 3 no answer. `status` prints the same lines
+                                      as warnings. --cached: with the indexes of the last download
   alpine-pins.py ensure               what build-all.sh runs: LEANDROS_APK_LOCKED=1 does nothing (the committed locks are
                                       built exactly), offline warns (lock + cache), a vanished pin runs follow
   alpine-pins.py check [--quiet]      ask the package repositories for every pin (HEAD, a few per second) and list those
@@ -148,11 +152,58 @@ def vanished_pins():
     return [p for p in all_pins() if (p["name"], p["ver"]) not in sv[p["arch"]].get(p["repo"], ())]
 
 
+def own_gaps(arch):
+    """What no package of the current indexes provides although one of our own packages (repository leandros) needs it:
+    [(package record, dependency, what comes nearest)]. Alpine rebuilds its packages when a library changes its soname;
+    ours only notice here, or when an image no longer resolves. "held" names come from LeandrOS itself."""
+    idx = lk.load_index(arch, True)
+    held = set(lk.read_list(os.path.join(lk.ADIR, "held")))
+    prov = collections.defaultdict(list)
+    for p in idx.values():
+        for name, _, ver in [(p["name"], "", p["ver"])] + [x.partition("=") for x in p["prov"]]:
+            prov[name].append((ver or None, p))
+    out = []
+    for n, p in sorted(idx.items()):
+        if p["repo"] != "leandros":
+            continue
+        for dep in p["deps"]:
+            neg, name, op, ver = lk.parse_dep(dep)
+            if neg or name in held or any(lk.satisfies(v, op, ver) for v, _ in prov.get(name, ())):
+                continue
+            stem = name.split(".so")[0] + ".so" if name.startswith("so:") else name
+            near = sorted({"%s (%s %s)" % (b if v is None or b.startswith("so:") else b + "=" + v, q["name"], q["ver"])
+                           for b in prov if b == stem or b.startswith(stem + ".") for v, q in prov[b]})
+            out.append((p, dep, ", ".join(near) or "nothing like it"))
+    return out
+
+
+def report_own(prefix="", file=None):
+    n = 0
+    for arch in lk.ARCHS:
+        for p, dep, near in own_gaps(arch):
+            print("%sown package behind: %s %s needs %s, Alpine has %s; rebuild it in forain/leandros-apk (%s)"
+                  % (prefix, p["name"], p["ver"], dep, near, arch), file=file or sys.stdout)
+            n += 1
+    return n
+
+
+def cmd_own(cached):
+    all_pins()   # sets the release of the repository addresses
+    if not cached and not fetch_indexes():
+        print("alpine-pins: WARNING: no complete answer from Alpine; our own packages cannot be compared", file=sys.stderr)
+        return 3
+    n = report_own()
+    if not n:
+        print("alpine-pins: Alpine has everything our own packages need")
+    return 1 if n else 0
+
+
 def cmd_status():
     all_pins()
     if not fetch_indexes():
         print("alpine-pins: WARNING: no complete answer from Alpine; the locks cannot be compared", file=sys.stderr)
         return 3
+    report_own("alpine-pins: WARNING: ", sys.stderr)
     gone = vanished_pins()
     for p in gone:
         print("gone  %-8s %s %s (%s)" % (p["arch"], p["name"], p["ver"], ", ".join(p["locks"])))
@@ -489,6 +540,8 @@ def main(argv):
         return cmd_check("--quiet" in rest)
     if c == "status":
         return cmd_status()
+    if c == "own":
+        return cmd_own("--cached" in rest)
     if c == "ensure":
         return cmd_ensure()
     if c == "follow":

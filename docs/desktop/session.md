@@ -12,11 +12,11 @@ applets, the launcher backend, the desktop portal, and Shut Down / Restart.
 |---|---|---|
 | `start-cosmic-leandros` | [artifacts/m6-session-data/start-cosmic-leandros](../../artifacts/m6-session-data/start-cosmic-leandros) | replaces upstream's bash/systemd `start-cosmic`; sets the environment, starts PipeWire, then `dbus-run-session -- cosmic-session cosmic-comp --no-xwayland` |
 | `dbus-run-session` + `busd` | [ports/dbus/session-pkg](../../ports/dbus/session-pkg/), [ports/busd](../../ports/busd/) | the session bus, with `.service` activation |
-| `cosmic-session` | upstream `epoch-1.3.0`, unmodified ([ports/cosmic-session](../../ports/cosmic-session/README.md)) | launch-pad supervisor of the session |
-| `leandros-sysbus` | [ports/sysbus](../../ports/sysbus/) | login1, locale1, UPower, power-profiles, PolicyKit1, RealtimeKit1 |
+| `cosmic-session` | Alpine's `cosmic-session` package (COSMIC 1.12), unmodified | launch-pad supervisor of the session |
+| `leandros-sysbus` | [ports/sysbus](../../ports/sysbus/) | login1, locale1, timedate1, UPower, power-profiles, PolicyKit1, RealtimeKit1, NetworkManager, BlueZ, PackageKit and more ([below](#system-services-leandros-sysbus)) |
 | xdg-desktop-portal | [ports/portal](../../ports/portal/) | `org.freedesktop.portal.Desktop` with the COSMIC backend |
 | PipeWire | [ports/pipewire](../../ports/pipewire/) | audio graph, the virtio-snd sink, pipewire-pulse, ScreenCast streams |
-| `pop-launcher` | [ports/pop-launcher](../../ports/pop-launcher/README.md) | the search backend behind `cosmic-launcher` |
+| `pop-launcher` | Alpine's `pop-launcher` package | the search backend behind `cosmic-launcher` |
 
 ## How it works
 
@@ -76,7 +76,7 @@ absent its systemd calls reduce to logged warnings
   registers no handler for it, so a child's diagnostics reach the log only through
   cosmic-session's relay — when cosmic-session dies, the session log goes quiet even though
   the desktop keeps running.
-- **Session stderr is kept in a file.** `start-cosmic-leandros` redirects its own stderr (inherited by cosmic-comp, the panel, applets and notifications) to `$XDG_RUNTIME_DIR/cosmic-session.log`, with one previous generation as `.1`, rotated at start. greetd's, the greeter's and its compositor's goes to init's logger, which keeps `/var/log/greetd.log` and three earlier boots. They are plain redirects because there is no `tee` or FIFO to pipe through; before this the output went to pipes nobody read.
+- **Session stderr is kept in a file.** `start-cosmic-leandros` redirects its own stderr (inherited by cosmic-comp, the panel, applets and notifications) to `$XDG_RUNTIME_DIR/cosmic-session.log` (the user's own directory; `/tmp` is shared), with one previous generation as `.1`, rotated at start. greetd's, the greeter's and its compositor's goes to init's logger, which keeps `/var/log/greetd.log` and three earlier boots. They are plain redirects because there is no `tee` or FIFO to pipe through; before this the output went to pipes nobody read.
 - **Login sessions join the session cgroup.** sshd, greetd and the greeter-launch sessions create `/sys/fs/cgroup/user.slice/user-<uid>.slice/session-<id>.scope` (greetd through its session worker, keyed by the session pid), owned by the user, as `/bin/login` does for console logins, so per-session accounting and logind's view of the processes match. The step is best effort: on failure the session stays in the parent's cgroup.
 
 The kernel surfaces this choreography depends on are all ours and all guarded by
@@ -103,8 +103,10 @@ busd is not COSMIC, so it is patched freely; `build.sh` applies the patches in n
 | `missing-destination-is-bus.patch` | a non-signal with no destination is addressed to the bus (D-Bus spec), not dropped: xdg-dbus-proxy answers a filtered call by sending `Peer.Ping` with no destination, so before this a Flatpak app's call to a name outside its policy (gjs: `StartServiceByName org.gtk.vfs.Daemon`) never got its error and timed out after 25 s |
 | `service-unknown-reply.patch` | replies `org.freedesktop.DBus.Error.ServiceUnknown` to a method call addressed to a well-known name nobody owns, instead of dropping it |
 | `start-service-activation.patch` | real `.service`-file activation: `StartServiceByName`, `ListActivatableNames`, `UpdateActivationEnvironment`, and implicit activation of an unowned but activatable name |
-| `unique-activation.patch` | a service is spawned once however many callers ask at the same moment; the activation timeout is dbus-daemon's 25 s instead of 5 s |
+| `unique-activation.patch` | a service is spawned once however many callers ask at the same moment |
+| `wellknown-sender-unowned.patch` | a match rule whose well-known `sender` has no owner matches nothing, as in dbus-daemon, instead of every sender |
 | `wire-stats.patch` | an opt-in traffic census, free when off: with `$XDG_RUNTIME_DIR/busd-stats.on` present, busd writes the messages and deliveries it routed in each 5 s window to `$XDG_RUNTIME_DIR/busd-stats` |
+| `zactivation-child-alive.patch` | a spawned service is waited for as long as its process lives, at most 120 s; a failed activation is reported with dbus-daemon's own error names |
 
 `session.conf` contains only what busd parses: `<type>`, `<auth>EXTERNAL</auth>`, a
 default `<listen>`, and `<servicedir>/usr/share/dbus-1/services</servicedir>`. No
@@ -119,7 +121,7 @@ because `build.sh` applies patches only when it first extracts the crate.
 
 ### The system bus is the session bus
 
-LeandrOS runs no system broker. `start-cosmic-leandros` sets
+The session does not use the real system bus described in the next section. `start-cosmic-leandros` sets
 `DBUS_SYSTEM_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`, so zbus `Connection::system()`
 reaches the session busd, and the "system" services below are activated there, as the
 session user. Without the alias, `Connection::system()` fails at `connect()` and
@@ -141,10 +143,11 @@ busd, so the desktop facades above are unchanged. The `leandros-sysbus` PolicyKi
 `/bin/systembus-test` (runtests suite `sysbus`) checks the round trips, activation as a non-root user and the policy
 denials. Alpine's own `dbus-run-session` and `session.conf` are dropped from the image: the session bus stays busd.
 
-The **greeter** is the opposite case: `/etc/profile` and `greeter-env` *unset*
-`DBUS_SYSTEM_BUS_ADDRESS`. cosmic-greeter calls `user_data_dbus()` against
+In the **greeter**, `/etc/profile` and `greeter-env` *unset*
+`DBUS_SYSTEM_BUS_ADDRESS` for the compositor, and `greeter-launch` points it at the greeter account's
+own bus ([below](#power-off-and-restart-from-the-greeter-and-as-a-user)). cosmic-greeter calls `user_data_dbus()` against
 `com.system76.CosmicGreeter` before it builds any window; that name belongs to
-cosmic-greeter-daemon, which is not shipped. With the variable unset, `Connection::system()`
+cosmic-greeter-daemon, which is not shipped, so the call
 fails fast and the greeter falls back to reading `/etc/passwd`.
 
 ### System services: `leandros-sysbus`
@@ -157,16 +160,18 @@ the service, and busd activates each from a `.service` file in
 |---|---|---|
 | `org.freedesktop.login1` | sessions, seat and user objects; idle and locked hints; inhibitors (`Inhibit` returns a pipe fd, released when the client closes it); `PowerOff`/`Reboot`/`Halt` forwarded to init; `Session.SetBrightness` on `/sys/class/backlight` and `leds` (see [Brightness](#brightness-keys-and-login1-setbrightness)); `Can*` say `"yes"` while init listens | `Suspend`, `Hibernate` and the other sleep states: `NotSupported` (`Can*` → `"na"`) |
 | `org.freedesktop.locale1` | read side; `SetX11Keyboard` takes effect on the bus and is persisted best-effort (it only mirrors cosmic-comp's own xkb config) | `SetLocale` → `AccessDenied` when `/etc/locale.conf` is not writable by the session user |
-| `org.freedesktop.UPower` | fed from `/sys/class/power_supply`: on a laptop `devices/battery_BAT0`, `line_power_AC`, an aggregating DisplayDevice, `OnBattery`, re-read every 10 s with `PropertiesChanged`; on a machine with no power_supply class (QEMU, a desktop PC) what upower reports there: no devices, `OnBattery` false, DisplayDevice `IsPresent` false. `WarningLevel` follows upower's defaults (low 20 %, critical 5 %, action 2 %; only while discharging with no charger; two readings in a row; no 0 % right after boot) from `lib/batpolicy`. The power-off at the action level is done by init, not by this service (see `userland/init` "Critical battery": 20 s grace, cancelled by the charger, then the normal orderly shutdown; the kernel's kacpid is a 60 s backstop). Consumers: cosmic-idle, cosmic-osd, cosmic-settings-daemon, Settings' Power page and the battery applet | no keyboard backlight (maximum 0) |
+| `org.freedesktop.UPower` | fed from `/sys/class/power_supply`: on a laptop `devices/battery_BAT0`, `line_power_AC`, an aggregating DisplayDevice, `OnBattery`, re-read every 10 s with `PropertiesChanged`; on a machine with no power_supply class (QEMU, a desktop PC) what upower reports there: no devices, `OnBattery` false, DisplayDevice `IsPresent` false. `WarningLevel` follows upower's defaults (low 20 %, critical 5 %, action 2 %; only while discharging with no charger; two readings in a row; no 0 % right after boot) from `lib/batpolicy`. The power-off at the action level is done by init, not by this service (see `userland/init` "Critical battery": 20 s grace, cancelled by the charger, then the normal orderly shutdown; the kernel's kacpid is a 60 s backstop). Consumers: cosmic-idle, cosmic-osd, cosmic-settings-daemon, Settings' Power page and the battery applet | `KbdBacklight` exists only where `/sys/class/leds` has a `*kbd_backlight*` LED |
 | power-profiles | claims both `org.freedesktop.UPower.PowerProfiles` and `net.hadess.PowerProfiles`; Settings' Power page shows three modes | a placeholder driver |
-| `org.freedesktop.PolicyKit1` | authentication-agent registry, so cosmic-osd's agent registers | only root is authorised |
+| `org.freedesktop.PolicyKit1` | authentication-agent registry, so cosmic-osd's agent registers; the PackageKit facade uses its password dialog | only root is authorised |
 | `org.freedesktop.RealtimeKit1` | answers, so PipeWire does not warn three times per start | zero limits; `NotSupported` for every request |
 | `org.freedesktop.timedate1` | Timezone, LocalRTC (false), CanNTP/NTP (false), TimeUSec, `ListTimezones`; `SetTimezone` writes `/etc/timezone` and the `/etc/localtime` symlink | `AccessDenied` as a normal user; `SetNTP(true)`, `SetLocalRTC(true)`, `SetTime` are `NotSupported`; zones validate against `/usr/share/zoneinfo` (Alpine `tzdata`, ~1.4 MB); `/etc/localtime` ships as a symlink to `UTC` |
-| `org.freedesktop.PackageKit` | cosmic-store's backend, a PackageKit facade over apk: `CreateTransaction`; Transaction `Resolve`, `GetPackages`, `GetUpdates`, `SearchNames`, `GetDetails` (read-only `apk.static` as the session user), `RefreshCache`, `InstallPackages`, `RemovePackages`, `UpdatePackages` (through the set-user-ID helper `/usr/libexec/leandros-pk-helper`), signals `Package`, `Details`, `ItemProgress`, `ErrorCode`, `Finished`; `pkcon` is a client; appstream data is a build-time snapshot in `/var/lib/swcatalog` | Writes need root or the `wheel` group, else `ErrorCode` not-authorized (no polkit prompt); `InstallFiles` and `GetDetailsLocal` give `ErrorCode` not-supported; no repository operations; Flatpak goes through libflatpak, see [flatpak.md](flatpak.md) |
+| `org.freedesktop.PackageKit` | cosmic-store's backend, a PackageKit facade over apk: `CreateTransaction`; Transaction `Resolve`, `GetPackages`, `GetUpdates`, `SearchNames`, `GetDetails` (read-only `apk.static` as the session user), `RefreshCache`, `InstallPackages`, `RemovePackages`, `UpdatePackages` (through sudo and `/usr/libexec/leandros-pk-helper`), signals `Package`, `Details`, `ItemProgress`, `ErrorCode`, `Finished`; `pkcon` is a client; appstream data is a build-time snapshot in `/var/lib/swcatalog` | Writes need root, or a member of `wheel` and the password dialog, else `ErrorCode` not-authorized (see [flatpak.md](flatpak.md#the-password-for-package-changes)); `InstallFiles` and `GetDetailsLocal` give `ErrorCode` not-supported; no repository operations; Flatpak goes through libflatpak, see [flatpak.md](flatpak.md) |
+| `org.freedesktop.NetworkManager` | the network applet and Settings > Network, over [`/dev/netctl`](../servers/netctl.md) | changes need membership of `netdev` |
+| `org.bluez` | the Bluetooth applet and Settings > Bluetooth, over [btd](../servers/bluetooth.md) | needs membership of `bluetooth` |
 | `net.hadess.SwitcherooControl` | `GPUs` from `/sys/class/drm/card*` (driver name, Default on the first), `NumGPUs`, `HasDualGpu` = false | no PRIME environment: `Environment` is empty |
 | `org.a11y.Bus` | `GetAddress` answers with the session bus address, so GTK/libcosmic stop waiting for the activation timeout; `org.a11y.Status` IsEnabled / ScreenReaderEnabled (false) | no at-spi registry or screen reader exists, so toolkits find no accessibility tree |
 
-> PackageKit bus: LeandrOS has no separate system bus. cosmic-store dials `Connection::system()` (`DBUS_SYSTEM_BUS_ADDRESS`), which the greeter/session launcher aliases to the session busd, so the facade is activated there from `/usr/share/dbus-1/services/org.freedesktop.PackageKit.service` like every other system-name service (NetworkManager, login1, UPower). cosmic-store stays alive in the session (checked by `storesession.py`: alive after 60 s, appstream parsed, apps listed); its log carries only non-fatal Alpine appstream warnings (relative URLs) and portal `/proc/<pid>/root` AccessDenied for the colour scheme.
+> PackageKit bus: cosmic-store dials `Connection::system()` (`DBUS_SYSTEM_BUS_ADDRESS`), which the greeter/session launcher aliases to the session busd, so the facade is activated there from `/usr/share/dbus-1/services/org.freedesktop.PackageKit.service` like every other system-name service (NetworkManager, login1, UPower). cosmic-store stays alive in the session (checked by `storesession.py`: alive after 60 s, appstream parsed, apps listed); its log carries only non-fatal Alpine appstream warnings (relative URLs) and portal `/proc/<pid>/root` AccessDenied for the colour scheme.
 
 Anything that needs root fails with an error and never pretends to succeed.
 `leandros-sysbus probe` exercises the services the way COSMIC components do and prints
@@ -194,7 +199,7 @@ every writable f2fs volume ([kernel/src/power.rs](../../kernel/src/power.rs)).
 Measured on both arches: all processes gone in 54–58 ms after the click, QEMU exiting by
 itself 0.5 s later, and the next boot logging `checkpoint ver N is a clean unmount` with
 markers written just before the shutdown (unsynced) present. The initctl socket lives under
-`/run/user` because sockets can only be bound on tmpfs here, and `/run/user` is root-only, so
+`/run/user` because only root can create entries there, so
 the name cannot be squatted. `/bin/poweroff`, `/bin/reboot` and `/bin/halt` use the same
 socket ([../userland/programs.md](../userland/programs.md)).
 
@@ -208,24 +213,24 @@ cosmic-settings-daemon asks `login1.Session.SetBrightness` to change the backlig
 
 ### The panel and its applets
 
-Five real applets ship — `CosmicPanel{Launcher,App,Workspaces}Button`, `CosmicAppletTiling`
-and `CosmicAppletMinimize` — plus the stand-in clock (replaced by the real time applet where `cosmic-applets-panel` is staged), and, when the PipeWire port is staged,
-`cosmic-applet-audio` (the panel's Sound icon). Eight applet processes run for the first
-six, because `entries` is `["Panel", "Dock"]`: the two spaces resolve their plugin lists
-independently, and two applets appear in both. **A name is not a process**, and reasoning
+The applets are Alpine's `cosmic-applets` and `cosmic-panel` packages, unmodified: the
+`CosmicPanel{Launcher,App,Workspaces}Button` buttons, tiling, minimize, time, audio, battery, network,
+Bluetooth, notifications, status-area, input-sources, a11y, app-list, workspaces and power.
+`entries` is `["Panel", "Dock"]`: the two spaces resolve their plugin lists
+independently, and an applet can appear in both. **A name is not a process**, and reasoning
 about "how many applets" as a count is what made an earlier diagnosis wrong (below).
 
-**Panel config defaults** (lane panellate, 2026-11-18). The epoch-1.3.0 default schema lacks two keys the panel's config struct has, `padding_overlap` and `keep_style_on_maximize`. A missing key makes `CosmicPanelContainerConfig::load()` fail, and the panel then rewrites every key of both entries into `~/.config/cosmic` before it connects to Wayland: 9 to 14 s on x86_64 KVM with virgl, during which the first terminal was mapped before the Panel and Dock layer surfaces, which then took its keyboard focus and swallowed the first typing. `scripts/mkfs-f2fs-populated.py` now stages the code defaults (`0.5` and `false`) for any entry that lacks them. `ffsession --paneltrace` (opt-in) records the panel's Wayland timestamps and sampler period. A lone f2fs `fsync` no longer waits out the group-commit window, which cut a cosmic-config key write from 175 to 23 ms on x86_64 (lane cfgwrite);
+**Panel config defaults** (lane panellate, 2026-11-18). The default schema lacks two keys the panel's config struct has, `padding_overlap` and `keep_style_on_maximize`. A missing key makes `CosmicPanelContainerConfig::load()` fail, and the panel then rewrites every key of both entries into `~/.config/cosmic` before it connects to Wayland: 9 to 14 s on x86_64 KVM with virgl, during which the first terminal was mapped before the Panel and Dock layer surfaces, which then took its keyboard focus and swallowed the first typing. `scripts/mkfs-f2fs-populated.py` now stages the code defaults (`0.5` and `false`) for any entry that lacks them. `ffsession --paneltrace` (opt-in) records the panel's Wayland timestamps and sampler period. A lone f2fs `fsync` no longer waits out the group-commit window, which cut a cosmic-config key write from 175 to 23 ms on x86_64 (lane cfgwrite);
 
-Since lane cosapplets the unmodified upstream applets from cosmic-applets are staged too ([`ports/cosmic-applets-panel`](../../ports/cosmic-applets-panel): `build.sh` plus eight upstream `.desktop` files, and a build-all/mkfs hook that stages each binary together with its `.desktop`, or neither, with a WARNING): time (the real one replaces the stand-in clock's `.desktop`), battery, notifications, status-area, workspaces, input-sources, a11y and cosmic-app-list; lane deskmenu adds `cosmic-applet-power` (started exactly once per session) and the Bluetooth applet comes from lane cosmicbt (below). In an aarch64/virgl session the panel started time, battery, notifications, status-area, input-sources, a11y and app-list and each stayed up with no applet panic. Two honest caveats: the workspaces applet is staged but cosmic-panel's default config does not launch it (it needs a panel config entry), and the battery applet shows data only where UPower has some (above). In the power applet, Lock is a no-op (no locker exists), Suspend returns `NotSupported`, and log-out to the greeter is unverified on hardware.
+The workspaces applet is not in the upstream default list, so the image ships its own `plugins_wings` ([`ports/cosmic-applets-panel/panel_plugins_wings`](../../ports/cosmic-applets-panel/panel_plugins_wings)). The battery applet shows data only where UPower has some (above). In the power applet, Lock is a no-op (no locker exists), Suspend returns `NotSupported`, and log-out to the greeter is unverified on hardware.
 
-**Bluetooth.** The Bluetooth applet and Settings page use the `org.bluez` shim over btd ([../servers/bluetooth.md](../servers/bluetooth.md#c-orgbluez-for-the-desktop-leandros-sysbus-bluez-portssysbussrcbluez)), D-Bus-activated on first use through `org.bluez.service`. `ports/cosmic-applet-bluetooth` builds unmodified upstream (bluer 0.17.4, linked against `libdbus-1.so.3` from `ports/libdbus`). Access is by group: `bluetooth` (gid 112, containing the desktop user) owns `btd.sock` and `/run/bluetooth/bthid.connect` as `root:bluetooth 0660`; `/run` is a tmpfs. Because the shim and the other sysbus services live in one shared binary, `leandros-sysbus` embeds a `leandros-sysbus-services:<subcommands>;` marker and mkfs refuses an image whose staged binary does not list every subcommand a `.service` names (a stale shared artifact otherwise looks like "service unknown").
+**Bluetooth.** The Bluetooth applet and Settings page use the `org.bluez` shim over btd ([../servers/bluetooth.md](../servers/bluetooth.md#c-orgbluez-for-the-desktop-leandros-sysbus-bluez-portssysbussrcbluez)), D-Bus-activated on first use through `org.bluez.service`. The applet is unmodified upstream (bluer 0.17.4 over Alpine's `libdbus-1.so.3`). Access is by group: `bluetooth` (gid 112, containing the desktop user) owns `btd.sock` and `/run/bluetooth/bthid.connect` as `root:bluetooth 0660`; `/run` is a tmpfs. Because the shim and the other sysbus services live in one shared binary, `leandros-sysbus` embeds a `leandros-sysbus-services:<subcommands>;` marker and mkfs refuses an image whose staged binary does not list every subcommand a `.service` names (a stale shared artifact otherwise looks like "service unknown").
 
-**Other applications.** `cosmic-files`, `cosmic-edit`, `cosmic-store`, `cosmic-screenshot` and `cosmic-player` (staged, GStreamer from ports/gstreamer; plays with sound through the patched gst-plugin-pipewire 1.2.7 (see ports.md); the `.desktop` launches it with `env GST_PLUGIN_FEATURE_RANK=pipewiresink:PRIMARY` so `autoaudiosink` picks pipewiresink; aarch64 only) (epoch-1.3.0, gvfs and io-uring dropped; the store is built with `desktop,flatpak,logind,notify,packagekit,single-instance,wayland,wgpu,xdg-portal` against a libflatpak port, with no source patch; its distro backend is the PackageKit facade over apk described below, and its Flatpak backend lists Flathub apps) are staged with `.desktop` files and hicolor icons ([`ports/cosmic-apps`](../../ports/cosmic-apps)); Firefox has a `firefox.desktop` entry and icon, so it appears in the launcher. Launched by hand they need `WAYLAND_DISPLAY=wayland-1` exported (cosmic-panel hands its children a socket, not the variable); with that all three ran 15 s without a panic. The Print key is bound by cosmic-comp to the Screenshot action; the capture path through the portal and screencopy has not been verified.
+**Other applications.** `cosmic-files`, `cosmic-edit`, `cosmic-store`, `cosmic-screenshot` and `cosmic-player` come from the package set of the image lock (files and store as `-leandros` rebuilds that change build features only; the store's distro backend is the PackageKit facade over apk described [above](#system-services-leandros-sysbus), its Flatpak backend lists Flathub apps). The player uses Alpine's GStreamer with the PipeWire plugin of [`ports/gstreamer`](../../ports/gstreamer); Firefox has a `firefox.desktop` entry and icon, so it appears in the launcher. Launched by hand they need `WAYLAND_DISPLAY=wayland-1` exported (cosmic-panel hands its children a socket, not the variable); with that they run. The Print key is bound by cosmic-comp to the Screenshot action, which goes through the portal and screencopy (suite `portalshot`).
 
 **Flatpak** (lanes flatrun to flatstore, 2026-11-19 to 2026-11-23). The image ships the `flatpak` CLI and the real bubblewrap (a stand-in was removed), and the libflatpak port ships `xdg-dbus-proxy` and `flatpak-session-helper` ([`ports/libflatpak`](../../ports/libflatpak): `build.sh` stages the libflatpak closure from Alpine and merges its `-dev` files into the cross sysroot). `flatpak install` runs its triggers inside bwrap and `flatpak run` starts sandboxed apps on both architectures. Getting there took a run of kernel-semantics fixes found one failure at a time: bwrap's mount shapes (propagation changes with extra flags, `rbind` with a trailing slash, mounting from `/oldroot/proc/self/fd/N`, a bind-covered fd naming its mountpoint), `/proc/<pid>/root` of a live process resolving to `/` (as xdg-desktop-portal needs; not the target's own chroot), `EEXIST` rather than `EROFS` for creating an existing name on a read-only mount, `ENODATA` for xattrs of generated `/etc` files, `/proc/sys/kernel/random/boot_id` and `/proc/<pid>/ns`, `/dev/dri` inside the sandbox (so libdrm's `drmGetDevice2` works), and busd treating a destination-less call as addressed to the bus (xdg-dbus-proxy answers a filtered `StartServiceByName` that way; the client used to hang for 25 s). A network-free `flatpaktest` suite in `regress` installs from a local OSTree repo, runs a sandboxed app and uninstalls it. Flatpak GTK apps render on the GPU by default: GSK skips the CPU Vulkan device and uses `GskGLRenderer` on virgl and radeonsi. The in-guest Flathub appstream refresh (curl over HTTP/2, an OSTree pull, GPG verification, extraction) is verified.
 
-**System Monitor, Initial Setup, wallpapers.** `cosmic-monitor` (no nvml) and `cosmic-initial-setup` (epoch-1.3.0) are built by `ports/cosmic-apps` and staged with their `.desktop`; Initial Setup is `NoDisplay` and its Autostart entry is not staged, so it never runs at first login (the image creates accounts itself) and is launched by hand. `ports/cosmic-wallpapers` stages the six other upstream wallpapers, downscaled to 1280x720 (about 1.2 MB), next to the Orion Nebula default in `/usr/share/backgrounds/cosmic/`. `/proc/stat` now reports real per-CPU busy/idle jiffies (idle = time in hlt/wfi), which the monitor's CPU graphs read.
+**System Monitor, Initial Setup, wallpapers.** `cosmic-monitor`, `cosmic-initial-setup` and `cosmic-wallpapers` are Alpine packages. Initial Setup's autostart entry is overridden with a hidden one, so it never runs at first login (the image creates accounts itself) and is launched by hand. `/proc/stat` now reports real per-CPU busy/idle jiffies (idle = time in hlt/wfi), which the monitor's CPU graphs read.
 
 How the panel finds an applet shapes the staging
 ([scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py)):
@@ -241,10 +246,8 @@ How the panel finds an applet shapes the staging
   dock lays out around it, and zero pixels are painted — identical to "the applet never
   started". The staging therefore cross-checks every `Icon=` name against the staged themes
   and warns on a miss.
-- The clock is `leandros-applet`, a ~230-line dependency-free `wl_shm` client staged under
-  `com.system76.CosmicAppletTime.desktop`. It exists because cosmic-panel renders nothing
-  while it has no content (`actual_size <= 20` early-returns), which is what kept the first
-  desktop's bar invisible; the real time applet was not needed to prove the panel.
+- cosmic-panel renders nothing while it has no content (`actual_size <= 20` returns early): a panel whose applets all
+  fail to start is an invisible bar, not an empty one.
 - The panel applets stay on iced's tiny-skia renderer: they are clients of cosmic-panel's
   embedded Wayland server, which only offers `zwp_linux_dmabuf_v1` if its GLES renderer
   already exists when the display is bound at startup.
@@ -260,14 +263,12 @@ placed from the Dock layer surface and input region in the panel's wire trace, a
 
 ### The launcher backend
 
-`cosmic-launcher` talks to [pop-launcher](../../ports/pop-launcher/README.md) over piped JSON
-on stdin/stdout. pop-launcher (`a332a3a`, v1.2.7, the exact revision `cosmic-launcher` pins
-— the wire protocol is a serde enum with no version field) is built unmodified. One multicall
-binary serves the service and every plugin by `argv[0]`; the plugins are **hardlinks**
-rather than upstream's symlinks, so `execve` needs no symlink resolution. Two plugins are
-staged: `desktop_entries` (the launcher's core function) and `cosmic_toplevel` (window
-switching over cosmic-comp's toplevel-info protocol). The others are left out because
-their runtimes are absent (`qalc`, PulseAudio, `xdg-open`, `fd`, …).
+`cosmic-launcher` talks to `pop-launcher` over piped JSON on stdin/stdout. Both are Alpine
+packages of the same release (the wire protocol is a serde enum with no version field, so the
+two must match). One multicall binary serves the service and every plugin by `argv[0]`. The
+plugins that matter are `desktop_entries` (the launcher's core function) and `cosmic_toplevel`
+(window switching over cosmic-comp's toplevel-info protocol); a plugin whose program is not in the
+image (`qalc`, `fd`, …) simply returns nothing.
 
 Before it was staged, the launcher window opened and every query returned an empty list.
 `desktop_entries` also asks the system bus for `net.hadess.SwitcherooControl` before it
@@ -295,7 +296,7 @@ instead of hanging the plugin.
   GDBus's 25 s timeout and, on a miss, never exports Screenshot, camera or location; on aarch64 under TCG the
   backend needs 18-34 s to claim its name (about half of the boots). If the backend is not up after 100 s the
   frontend starts anyway, so the other portals still work.
-- **Not shipped:** `xdg-document-portal`, which needs FUSE; host applications get plain
+- **Not shipped:** `xdg-document-portal` and the FileTransfer portal; host applications get plain
   `file://` URIs.
 
 Bring-up found three bugs, all fixed outside COSMIC: the VFS had no `/proc/<pid>/root`
@@ -345,8 +346,8 @@ login storm, where several applications ask for the portal in the same milliseco
 
 ### Services as the session user, refusing honestly
 
-With no system bus and no setuid helper, login1 and friends run as the session user. The
-alternative — a privileged system broker — was not built; instead each service does what an
+The session's bus has no setuid helper, so login1 and friends run as the session user. They were
+not moved to the privileged system bus; instead each service does what an
 unprivileged process can, and refuses the rest with the D-Bus error a real service would
 give. The one operation that genuinely needs root, powering off, is delegated to init, which
 already is root and already knows which processes belong to a local login.
@@ -384,11 +385,11 @@ the timed-futex wake race, `accept4` flags). Read that section as history.
 
 ## Limitations & open work
 
-- No document portal (needs FUSE): one `unknown destination
+- No document portal: one `unknown destination
   org.freedesktop.portal.Documents` warning per login.
 - Not implemented: `locale -a` (so "Add language" lists nothing); `SetLocale` as a normal user is
   `AccessDenied`.
-- logind "block" inhibitors for shutdown are not enforced; Ctrl-Alt-Del does not reach init;
+- logind "block" inhibitors for shutdown are not enforced; no key generates Ctrl-Alt-Del yet;
   sleep states are unsupported.
 - The screenshot permission is per-user state in `xdg-permission-store`, so the first
   non-interactive screenshot asks once (upstream behaviour).
@@ -421,9 +422,9 @@ See [limitations.md](limitations.md) for the full list.
 
 ## Audio applet and Workspaces applet (cosapplets2, 2026-10-30)
 
-`cosmic-applet-audio` (unmodified, built by `ports/cosmic-applets-panel/build.sh`) does not speak
+`cosmic-applet-audio` (unmodified) does not speak
 PulseAudio: it talks varlink to cosmic-settings-daemon's audio server (native PipeWire), which
-the image already runs. `cosmic-applet-minimize` and `cosmic-applet-tiling` were already staged.
+the image already runs.
 Upstream's default `plugins_wings` names the Workspaces button, not the Workspaces applet, so the
 image stages a system default `/usr/share/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings`
 (`ports/cosmic-applets-panel/panel_plugins_wings`) = upstream's list plus `CosmicAppletWorkspaces`.

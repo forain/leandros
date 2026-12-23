@@ -12,7 +12,7 @@ point is that no compositor, no Wayland and no D-Bus are involved.
 """
 import os, re, subprocess, sys, time
 
-REPO = "/home/forain/Projects/leandros"
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DRIVER = f"{REPO}/.claude/skills/run-leandros/driver.py"
 SCMRUN = f"{REPO}/artifacts/scmrun.py"
 OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/m18-regress"

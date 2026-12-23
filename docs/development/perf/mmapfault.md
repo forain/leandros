@@ -1,5 +1,7 @@
 # mmap_fault_cached: where the ns/page go (lane mmapprof, 2026-12-13, main 5f235e87 + counters)
 
+> **Historical numbers** (2026-12-13). The counters are still there; the numbers are from that day.
+
 Measurement of the cached file-fault path behind perfab `mmap_fault_cached` (design: `mmapshare.md` in the
 orch designs). x86_64, KVM, 2 vCPU, `sched.prof=1`, 64 MiB private file mapping, one byte touched per page.
 Numbers are the median of 3 guest runs per file system (perfab `L` guest, `--no-a`).

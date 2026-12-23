@@ -1002,6 +1002,21 @@ fn pcpbit_test(phys: usize) -> bool {
     pcpbit_word(phys).is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (phys / PAGE_SIZE % 64)) != 0)
 }
 
+/// True if the frame at `phys` is free right now: parked on a per-CPU list or inside a free block.
+/// Unlike a difference of two `free_pages()` readings this is not disturbed by other CPUs, but the
+/// frame may be handed out again at once: only `true` is a fact about an earlier free. For tests.
+pub fn frame_is_free(phys: usize) -> bool {
+    if !covered(phys) { return false; }
+    let _lists = crate::lockprof::lock(&FREE_LISTS, crate::lockprof::FREE_LISTS);
+    if pcpbit_test(phys) { return true; }
+    (0..MAX_ORDER).any(|o| {
+        let base = phys & !((PAGE_SIZE << o) - 1);
+        // SAFETY: `base` is covered (not above `phys`), the lists are locked, and a set head bit means
+        // that `base` is a free block, which holds its node.
+        unsafe { head_bit(base) && node_order(base) >= o }
+    })
+}
+
 const PCP_CPUS: usize = 64;
 const PCP_HIGH: usize = 64;
 const PCP_BATCH: usize = 32;

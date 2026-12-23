@@ -1,7 +1,7 @@
 # lane/wifiht — 2026-10-17
 
 Goal: get the laptop's Intel 8265 off legacy 11b/g association. Before this
-lane we associated without QoS or HT. 'Anvara' (ch 6, -74 dBm, HT AP) sent
+lane we associated without QoS or HT. 'HomeAP' (ch 6, -74 dBm, HT AP) sent
 us `rate 18M:14061 24M:3564` with 27 % retries, and downloads ran at about
 1.6 Mbit/s. Base: local main 73fbe8e1 (Merge lane/udp).
 

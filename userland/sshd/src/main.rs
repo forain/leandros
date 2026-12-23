@@ -17,6 +17,7 @@
 //!   -p  override Port
 //!   -R  (internal) serve the one connection on fd 3; fd 4 is the startup pipe
 
+mod access;
 mod accounts;
 mod cgsession;
 #[path = "../../../lib/utmpx/utmpx.rs"]
@@ -65,9 +66,9 @@ pub struct Config {
     pub password_auth: bool,
     /// `DevPasswordAuthentication no|local|yes` (LeandrOS extension): may a
     /// password equal to the user name (the dev images' root/root and
-    /// leandro/leandro) log in? `local` (the default) allows it only from
-    /// loopback, the socket_vmnet host 192.168.105.1, and QEMU user networking (10.0.2.0/24, where the host's
-    /// hostfwd appears); a LAN peer must use a key or a real password.
+    /// leandro/leandro) log in? `local` (the default) allows it only in an image that was
+    /// built for a virtual machine (`access::VM_IMAGE_ARG`); everywhere else such an
+    /// account needs a key or a real password. The peer's address does not matter.
     pub dev_password_auth: DevPasswords,
     pub pubkey_auth: bool,
     pub authorized_keys_file: String,
@@ -105,6 +106,13 @@ pub struct Config {
     pub set_env: Vec<(String, String)>,
     /// `RevokedKeys file`: plain public-key list or OpenSSH KRL; a listed key (or CA) is refused.
     pub revoked_keys: Option<String>,
+    /// `DisableForwarding yes`: no TCP and no unix-socket forwarding, whatever the other keywords say.
+    pub disable_forwarding: bool,
+    /// `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups`.
+    pub rules: access::Rules,
+    /// Why nobody may log in with this configuration: a line that restricts access in a way this server
+    /// cannot enforce, or that it does not understand. In a Match block it holds for that block alone.
+    pub refuse: Option<String>,
     /// `Match` blocks, in file order; applied per connection once the user is known.
     pub matches: Vec<MatchBlock>,
 }
@@ -119,6 +127,8 @@ pub struct MatchBlock {
     /// (criterion, pattern list), criterion lowercase: user, group, host, address, localaddress, localport, rdomain.
     pub crit: Vec<(String, String)>,
     pub lines: Vec<(String, String)>,
+    /// See `Config::refuse`.
+    pub refuse: Option<String>,
 }
 
 /// Keywords a Match block may set.
@@ -127,6 +137,13 @@ const MATCH_KEYWORDS: &[&str] = &[
     "forcecommand", "permituserenvironment", "authorizedkeysfile", "devpasswordauthentication",
     "authorizedprincipalsfile", "authorizedprincipalscommand", "authorizedprincipalscommanduser",
     "allowstreamlocalforwarding", "streamlocalbindmask", "streamlocalbindunlink",
+    "allowusers", "denyusers", "allowgroups", "denygroups", "disableforwarding", "revokedkeys",
+];
+
+/// Keywords that may appear more than once; of every other one the first value counts, as in
+/// OpenSSH. (OpenSSH takes several Port and HostKey lines; here the last one is used.)
+const REPEATED: &[&str] = &[
+    "port", "listenaddress", "hostkey", "subsystem", "setenv", "allowusers", "denyusers", "allowgroups", "denygroups",
 ];
 
 /// OpenSSH pattern list: comma-separated `*`/`?` globs; a matching `!pattern`
@@ -170,10 +187,20 @@ impl Config {
             if !ok {
                 continue;
             }
+            if eff.refuse.is_none() {
+                eff.refuse = b.refuse.clone();
+            }
             for (k, v) in &b.lines {
-                if seen.insert(k.clone()) {
-                    let _ = apply_kw(&mut eff, k, v);
+                let first = seen.insert(k.clone());
+                if let Some(l) = eff.rules.list(k) {
+                    // The names of all matching blocks together replace the global list.
+                    if first {
+                        l.clear();
+                    }
+                } else if !first {
+                    continue;
                 }
+                let _ = apply_kw(&mut eff, k, v);
             }
         }
         eff
@@ -221,6 +248,9 @@ impl Default for Config {
             streamlocal_bind_unlink: false,
             set_env: Vec::new(),
             revoked_keys: None,
+            disable_forwarding: false,
+            rules: access::Rules::default(),
+            refuse: None,
             matches: Vec::new(),
         }
     }
@@ -236,6 +266,9 @@ fn yes_no(v: &str, key: &str) -> Result<bool, String> {
 
 fn apply_kw(cfg: &mut Config, key: &str, val: &str) -> Result<bool, String> {
     let err = |m: String| m;
+    if let Some(r) = cfg.rules.add(key, val) {
+        return r.map(|()| true);
+    }
     match key {
         "port" => cfg.port = val.parse().map_err(|_| err(format!("bad Port {val}")))?,
         "listenaddress" => cfg.listen.push(val.to_string()),
@@ -289,8 +322,7 @@ fn apply_kw(cfg: &mut Config, key: &str, val: &str) -> Result<bool, String> {
             cfg.max_auth_tries = val.parse().map_err(|_| err(format!("bad MaxAuthTries {val}")))?
         }
         "logingracetime" => {
-            cfg.login_grace_secs =
-                val.trim_end_matches('s').parse().map_err(|_| err(format!("bad LoginGraceTime {val}")))?
+            cfg.login_grace_secs = access::time_secs(val).ok_or_else(|| err(format!("bad LoginGraceTime {val}")))?
         }
         "maxstartups" => {
             let n: Vec<usize> = val.split(':').filter_map(|p| p.parse().ok()).collect();
@@ -331,6 +363,7 @@ fn apply_kw(cfg: &mut Config, key: &str, val: &str) -> Result<bool, String> {
             cfg.streamlocal_bind_mask = u32::from_str_radix(val, 8).ok().filter(|m| *m <= 0o777)
                 .ok_or_else(|| err(format!("bad StreamLocalBindMask {val}")))?
         }
+        "disableforwarding" => cfg.disable_forwarding = yes_no(val, &key).map_err(err)?,
         "streamlocalbindunlink" => cfg.streamlocal_bind_unlink = yes_no(val, &key).map_err(err)?,
         "forcecommand" => {
             cfg.force_command = if val.is_empty() { return Err(err("ForceCommand needs a command".into())) }
@@ -372,18 +405,41 @@ fn parse_match(val: &str) -> Result<MatchBlock, String> {
     Ok(b)
 }
 
+/// Keywords of the global section that have no effect inside a Match block.
+const GLOBAL_KEYWORDS: &[&str] = &[
+    "port", "listenaddress", "hostkey", "subsystem", "setenv", "maxauthtries", "logingracetime", "maxstartups",
+    "permitemptypasswords", "trustedusercakeys",
+];
+
+/// Restrictions whose value may be wrong: that refuses logins, it does not stop the server.
+const REFUSING: &[&str] = &["allowusers", "denyusers", "allowgroups", "denygroups", "disableforwarding"];
+
+/// Limits with a safe default: a value that cannot be read is reported and the default stays. The
+/// server must not end over one, it may be the only way into the machine.
+const KEEP_DEFAULT: &[&str] = &["logingracetime", "maxauthtries", "maxstartups"];
+
+/// Collect the reasons, one after the other.
+fn refuse(to: &mut Option<String>, why: String) {
+    match to {
+        Some(t) => *t = format!("{t}; {why}"),
+        None => *to = Some(why),
+    }
+}
+
 /// The OpenSSH sshd_config subset this server understands. Keywords are
-/// case-insensitive; unknown keywords are reported and ignored.
+/// case-insensitive. A keyword it does not implement is reported and ignored only when
+/// that lets nobody in. One that restricts access, or that is not known at all, does not stop
+/// the server, which may be the only way to correct the file: the logins it could concern are
+/// refused, with the line in the log (`refuse`), until the file is changed.
 fn parse_config(text: &str, cfg: &mut Config) -> Result<(), String> {
     let mut cur: Option<MatchBlock> = None;
+    let mut seen = std::collections::HashSet::new();
     for (n, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut it = line.splitn(2, char::is_whitespace);
-        let key = it.next().unwrap_or("").to_ascii_lowercase();
-        let val = it.next().unwrap_or("").trim();
+        let (key, val) = access::split_keyword(line);
         let err = |m: String| format!("line {}: {m}", n + 1);
         if key == "match" {
             if let Some(b) = cur.take() {
@@ -394,15 +450,32 @@ fn parse_config(text: &str, cfg: &mut Config) -> Result<(), String> {
         }
         if let Some(b) = cur.as_mut() {
             if MATCH_KEYWORDS.contains(&key.as_str()) {
-                apply_kw(&mut cfg.clone(), &key, val).map_err(err)?;
-                b.lines.push((key, val.to_string()));
+                match apply_kw(&mut cfg.clone(), &key, val) {
+                    Ok(_) => b.lines.push((key, val.to_string())),
+                    Err(m) if REFUSING.contains(&key.as_str()) => refuse(&mut b.refuse, err(m)),
+                    Err(m) => return Err(err(m)),
+                }
+            } else if GLOBAL_KEYWORDS.contains(&key.as_str()) {
+                log(&format!("config line {}: ignoring {key} inside Match (it is a global keyword here)", n + 1));
+            } else if let Err(m) = access::unsupported(&key, val) {
+                refuse(&mut b.refuse, err(m));
             } else {
-                log(&format!("config line {}: ignoring {key} inside Match (not a Match keyword here)", n + 1));
+                log(&format!("config line {}: ignoring {key} (not supported)", n + 1));
             }
             continue;
         }
-        if !apply_kw(cfg, &key, val).map_err(err)? {
-            log(&format!("config line {}: ignoring unsupported keyword {key}", n + 1));
+        // A repeated keyword is still checked, but the first value stays.
+        let first = seen.insert(key.clone()) || REPEATED.contains(&key.as_str());
+        match if first { apply_kw(cfg, &key, val) } else { apply_kw(&mut cfg.clone(), &key, val) } {
+            Ok(true) if first => {}
+            Ok(true) => log(&format!("config line {}: {key} is set above, the first value counts", n + 1)),
+            Ok(false) => match access::unsupported(&key, val) {
+                Ok(()) => log(&format!("config line {}: ignoring {key} (not supported)", n + 1)),
+                Err(m) => refuse(&mut cfg.refuse, err(m)),
+            },
+            Err(m) if REFUSING.contains(&key.as_str()) => refuse(&mut cfg.refuse, err(m)),
+            Err(m) if KEEP_DEFAULT.contains(&key.as_str()) => log(&format!("config line {}: {m}, ignored", n + 1)),
+            Err(m) => return Err(err(m)),
         }
     }
     if let Some(b) = cur.take() {
@@ -604,6 +677,24 @@ fn main() {
         }
         Err(e) => {
             eprintln!("sshd: {config_path}: {e}");
+            std::process::exit(1);
+        }
+    }
+    if !child_mode {
+        // To stderr as well: init's console shows it when the server starts.
+        let of_block = |b: &MatchBlock| b.refuse.as_ref().map(|r| (r.clone(), "logins the Match block applies to"));
+        let mut refusals: Vec<_> = cfg.refuse.iter().map(|r| (r.clone(), "ALL logins")).collect();
+        refusals.extend(cfg.matches.iter().filter_map(of_block));
+        for (why, whom) in &refusals {
+            let msg = format!("{config_path}: {why}: {whom} are REFUSED until this is changed (check it with sshd -t)");
+            if !test_only {
+                log(&msg);
+            }
+            if !to_stderr {
+                eprintln!("sshd: {msg}");
+            }
+        }
+        if test_only && !refusals.is_empty() {
             std::process::exit(1);
         }
     }

@@ -4,7 +4,9 @@
 # <port> holds the target's packages, `cross` the tools of a container of another architecture (LEANDROS_PW_PLATFORM).
 pipewire pipewire pipewire-tools pipewire-pulse wireplumber pipewire-dev glib-dev binutils file patchelf build-base
 gstreamer gstreamer gstreamer-tools gst-plugins-base gst-plugins-good gst-libav gst-plugin-pipewire
-gstreamer pipewire-dev gstreamer-dev gst-plugins-base-dev glib-dev util-linux-dev pcre2-dev binutils file patchelf build-base
-libflatpak flatpak ostree xdg-dbus-proxy
-libflatpak flatpak-dev ostree-dev json-glib-dev libxmlb-dev glib-dev util-linux-dev pcre2-dev binutils file patchelf build-base
+gstreamer pipewire-dev gstreamer-dev gst-plugins-base-dev glib-dev binutils file build-base
+libflatpak flatpak flatpak-libs ostree xdg-dbus-proxy
+libflatpak binutils file
+nvk-tests build-base patchelf file
+shaderc shaderc
 cross binutils file patchelf clang lld pkgconf alpine-keys

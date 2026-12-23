@@ -8,7 +8,7 @@
 #                                  report    table: median (IQR), score = L vs A, EC2 score beside it
 #                                  down      stop both guests
 #                                  all       prepare, up, run, report, down (down also on failure)
-#   opts: --reps N (5)  --groups "micro net blk fs" (default: micro net blk; fs = file systems)  --cases "syscall clock lo_tcp ..." (all)
+#   opts: --reps N (5)  --groups "micro net blk fs" (default: micro net blk; fs = file systems, vnet = guest to host)  --cases "syscall clock lo_tcp ..." (all)
 #         --run DIR (reuse a run dir)  --no-l / --no-a (boot only one guest)
 # Env: PERFAB_DIR (/data/perfab: work dir, must be on a real disk, never tmpfs)  PERFAB_VCPUS (2)  PERFAB_MEM (4G)
 #      PERFAB_DISK_GIB (4: size of each NVMe scratch image)  NETSECS DISKSECS MICROSECS (5 5 1)
@@ -40,12 +40,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 CMD="${1:-}"
-# Timing runs need a quiet host: take the farm's `quiet` lock (queue and lane runs yield, running ones drain first).
-# PERFAB_QUIET=<quiet.sh> (default: the merge-queue box copy); PERFAB_QUIET= (empty) turns it off. QUIET_HELD=1 = already held (knobcheck.sh).
-PERFAB_QUIET="${PERFAB_QUIET-$HOME/code/leandros-artifacts/orch/box/quiet.sh}"
+# Timing runs need a quiet host: FleetCI places nothing here meanwhile (fleet-hold.sh), its running tasks finish first.
+# PERFAB_QUIET=0 (or empty) turns that off. QUIET_HELD=1 = already held (knobcheck.sh).
 case "$CMD" in up|run|all)
-    if [[ -z "${QUIET_HELD:-}" && -n "$PERFAB_QUIET" && -x "$PERFAB_QUIET" ]]; then
-        export QUIET_HELD=1; exec "$PERFAB_QUIET" hold perfab "$0" "${ORIG_ARGS[@]}"
+    if [[ -z "${QUIET_HELD:-}" && -n "${PERFAB_QUIET-1}" && "${PERFAB_QUIET-1}" != 0 ]]; then
+        exec "$HERE/fleet-hold.sh" perfab "$0" "${ORIG_ARGS[@]}"
     fi ;;
 esac
 [[ "$W" == /tmp* ]] && die "PERFAB_DIR=$W is on tmpfs; the NVMe scratch images need a real disk"
@@ -90,9 +89,12 @@ do_prepare() {
         mkdir -p "$W/dl/musl"; curl -fsS -o "$W/dl/$mu" "$mirror/$mu" && tar xzf "$W/dl/$mu" -C "$W/dl/musl" 2>/dev/null
         cp "$W/dl/musl/lib/ld-musl-x86_64.so.1" "$W/dl/ld-musl-x86_64.so.1" || die "ld-musl extract failed"
     fi
+    # untar_tar (fs group): a real source archive. Made once and kept, so that two builds are compared with the same one.
+    [[ -s "$W/src.tar" ]] || { git -C "$REPO" archive --format=tar -o "$W/src.tar.new" HEAD kernel servers && mv "$W/src.tar.new" "$W/src.tar"; } || die "cannot make $W/src.tar"
     local r="$W/initramfs" kdir; rm -rf "$r"; mkdir -p "$r/bin" "$r/lib/modules" "$r/proc" "$r/sys" "$r/dev" "$r/tmp"
     kdir="$(echo "$W"/dl/kv/lib/modules/*/)"
     cp "$W/dl/bb/bin/busybox.static" "$r/bin/busybox"; cp "$BIN" "$r/ec2bench"; cp "$BIN-dyn" "$r/ec2bench-dyn"; cp "$BIN-big" "$r/ec2bench-big"; mkdir -p "$r/lib"; cp "$W/dl/ld-musl-x86_64.so.1" "$r/lib/"; cp "$HERE/perfab-guest.sh" "$r/perfab-guest.sh"
+    cp "$W/dl/bb/bin/busybox.static" "$r/pfb-busybox"; cp "$W/src.tar" "$r/pfb-src.tar"
     local i=0 m
     for m in failover net_failover virtio_net nvme-core nvme; do   # load order (modules.dep)
         local f; f="$(find "$kdir" -name "$m.ko.gz" | head -1)"; [[ -n "$f" ]] || die "module $m missing"
@@ -214,6 +216,8 @@ do_up() {
         lssh "cat > /tmp/ec2bench && chmod +x /tmp/ec2bench" < "$BIN" || die "push ec2bench to L failed"
         lssh "cat > /tmp/ec2bench-dyn && chmod +x /tmp/ec2bench-dyn" < "$BIN-dyn" || die "push ec2bench-dyn to L failed"
         lssh "cat > /tmp/ec2bench-big && chmod +x /tmp/ec2bench-big" < "$BIN-big" || die "push ec2bench-big to L failed"
+        lssh "cat > /tmp/pfb-busybox && chmod +x /tmp/pfb-busybox" < "$W/dl/bb/bin/busybox.static" || die "push busybox to L failed"
+        lssh "cat > /tmp/pfb-src.tar" < "$W/src.tar" || die "push src.tar to L failed"
         lssh "cat > /tmp/perfab-guest.sh" < "$HERE/perfab-guest.sh" || die "push guest script to L failed"
     fi
     meta
@@ -235,7 +239,7 @@ l_nvme() {
 one_rep() {  # one_rep <rep> <L|A>
     local rep="$1" who="$2" os cmd out c0 c1 sib
     local cpus; read -ra cpus < "$RUN/cpus.txt"
-    local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES' IDLE_SOCKS=${IDLE_SOCKS:-0} STATS=${STATS:-} FSSECS=${FSSECS:-2} FSROWS='${FSROWS:-}'"
+    local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES' IDLE_SOCKS=${IDLE_SOCKS:-0} STATS=${STATS:-} FSSECS=${FSSECS:-2} FSROWS='${FSROWS:-}' VNETPORT=${VNETPORT:-}"
     if [[ $who == L ]]; then os=leandros; sib="$(cat /sys/devices/system/cpu/cpu${cpus[VCPUS+1]}/topology/thread_siblings_list)"
         cmd="$pre sh /tmp/perfab-guest.sh $os $rep /tmp/ec2bench $(l_nvme) $GROUPS_"
     else os=linux; sib="$(cat /sys/devices/system/cpu/cpu${cpus[0]}/topology/thread_siblings_list)"
@@ -256,13 +260,26 @@ print(*out)" "$sib")"
     grep -v '^{' <<<"$out" >> "$RUN/guest-$who.log"
     say "rep $rep $who: $(grep -c '^{' <<<"$out") results"
 }
+VNET_PIDS=()
+vnet_up() {  # the vnet group's servers on the host, on loopback only: QEMU's user network maps 10.0.2.2 to it
+    [[ " $GROUPS_ " == *" vnet "* ]] || return 0
+    VNETPORT=$((PB + 800)); local c i=0
+    for c in tcpsrv udprr-server tcprr-server; do
+        EC2BENCH_BIND=127.0.0.1 "$BIN" "$c" $((VNETPORT + i)) >/dev/null 2>"$RUN/vnet-$c.log" & VNET_PIDS+=($!); i=$((i + 1))
+    done
+    sleep 0.5
+    for c in "${VNET_PIDS[@]}"; do kill -0 "$c" 2>/dev/null || { vnet_down; die "a vnet server did not start (see $RUN/vnet-*.log)"; }; done
+}
+vnet_down() { (( ${#VNET_PIDS[@]} )) && kill "${VNET_PIDS[@]}" 2>/dev/null; VNET_PIDS=(); }
 do_run() {
     [[ -n "$RUN" && -d "$RUN" ]] || die "no run: call up first"
     local rep
+    vnet_up
     for ((rep = 1; rep <= REPS; rep++)); do
         (( NO_L )) || one_rep "$rep" L
         (( NO_A )) || one_rep "$rep" A
     done
+    vnet_down
 }
 do_report() {
     [[ -f "$RUN/raw.jsonl" ]] || die "no $RUN/raw.jsonl"
@@ -271,6 +288,7 @@ do_report() {
 do_down() {
     local t p
     for t in A L; do p="$(cat "$RUN/$t.pid" 2>/dev/null || true)"; [[ -n "$p" ]] && kill "$p" 2>/dev/null; done
+    vnet_down
     say "guests stopped"
 }
 case "$CMD" in

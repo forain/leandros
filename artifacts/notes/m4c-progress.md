@@ -7,7 +7,7 @@ main @ 5120ff9 at start.
 - git status: only .claude/skills/run-leandros/driver.py modified (+ driver.py.bak untracked).
   driver.py change = _serial_send prompt-sync ("#" wait) + 2-space pad (harness robustness, NOT QMP).
   Keep it, commit as tooling; delete driver.py.bak.
-- Mesa checkout ~/.claude-forain/jobs/afde2e74/tmp/mesa-wave2/src/mesa STILL EXISTS.
+- Mesa checkout ~/.claude/jobs/afde2e74/tmp/mesa-wave2/src/mesa STILL EXISTS.
 
 ## STEP 1 — Mesa patch preservation: MOOT (verified, nothing to preserve)
 - gbm_dri.c == gbm_dri.c.orig (IDENTICAL), 0 [GBM] markers. Source is STOCK.

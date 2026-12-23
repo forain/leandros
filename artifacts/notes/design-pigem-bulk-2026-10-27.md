@@ -187,7 +187,7 @@ Optional, behind `macb.txrecover`: also apply fix 2 in `tx_ready()`, so a netd t
 
 ## 5. Hardware test plan (fast-worker, `scripts/remote.py`, aarch64 rpi5 build)
 
-Use the pi-remote skill flow. The Pi's eth0 is 192.168.2.4 (DHCP; confirm with `remote.py pi-status`). Run diagnostics over **wifi0** so they do not depend on eth0.
+Use the pi-remote skill flow. The Pi's eth0 is 198.51.100.4 (DHCP; confirm with `remote.py pi-status`). Run diagnostics over **wifi0** so they do not depend on eth0.
 
 ### Run A: diagnostic build, no fix
 
@@ -198,10 +198,10 @@ Use the pi-remote skill flow. The Pi's eth0 is 192.168.2.4 (DHCP; confirm with `
    This uploads the kernel to `/boot/pi/trial` and kexecs into it. Use `pi-boot trial --append pcie.rpi5=1` for re-runs.
 2. From the Mac, with the ssh user and key that `remote.py` uses, run with **no ping**:
    ```
-   ssh <user>@192.168.2.4 'dd if=/dev/zero bs=64k count=320 2>/dev/null' | dd of=/dev/null bs=64k
+   ssh <user>@198.51.100.4 'dd if=/dev/zero bs=64k count=320 2>/dev/null' | dd of=/dev/null bs=64k
    ```
    That is 20 MB. Wrap it in `timeout 90` and record the bytes and the time.
-3. Repeat step 2 with `ping -i 1 192.168.2.4` running in parallel.
+3. Repeat step 2 with `ping -i 1 198.51.100.4` running in parallel.
 4. If either run stalls (no progress for 10 s), collect over wifi0 while it is still stalled:
    - `remote.py run 'cat /proc/net/tcp'`
    - the net info dump (the same source as `piethtest-3.txt`)
@@ -224,7 +224,7 @@ Run B uses a single trial boot. Repeat steps 2 and 3 three times each with 100 M
 - All 6 transfers complete in under 60 s each, at 20 MB/s or more. The cipher-bound ceiling on the Pi is about 40-80 MB/s.
 - The dmesg `tx stalled` count is 0 or unchanged. `txwatch` prints nothing, or at most once.
 - The info dump shows `tx_desync` equal to the number of episodes (H1 confirmed and repaired) or `tx_restarts` > 0 (H2 confirmed). `tx_ready_false` may be non-zero, but `stack_tx held` stops climbing between transfers.
-- `ping -c 20 192.168.2.4` during the transfer shows 0% loss.
+- `ping -c 20 198.51.100.4` during the transfer shows 0% loss.
 
 ### Last check
 

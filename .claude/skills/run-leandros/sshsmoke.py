@@ -656,7 +656,7 @@ def forwarding(ssh, user, pw, tmp):
     stop(p2)
     if b"ping-P" not in got:
         _, sl, _ = sudo_sh(ssh, user, pw, "tail -40 /var/log/sshd.log")
-        print(f"DIAG permitlisten -R_rc={p.returncode} -L_rc={p2.returncode} sshd.log: {sl[-3000:]!r}", flush=True)
+        print(f"DIAG permitlisten -R_rc={p.returncode} -L_rc={p2.returncode} -R_err={errtxt(p)[-600:]!r} sshd.log: {sl[-3000:]!r}", flush=True)
     step("fwd_permitlisten_allowed", b"ping-P" in got, f"got={got[:20]!r}")
     srv.close()
     set_keys(ssh, user, pw, pub)
@@ -756,6 +756,12 @@ def sshd2_start(ssh, user, pw, conf, env="", flags=""):
     return rc == 0
 
 
+def with_base(base, extra):
+    """`base` + `extra` without the base lines whose keyword `extra` sets before its first Match: the first value counts."""
+    own = {l.split()[0].lower() for l in re.split(r"(?m)^Match ", extra)[0].splitlines() if l.strip()}
+    return "".join(l + "\n" for l in base.splitlines() if l.split()[0].lower() not in own) + extra
+
+
 def cert_run(ssh2, user, ukey, cert, cmd, extra=()):
     argv = ["ssh", *ssh2.base_opts(), "-o", "PreferredAuthentications=publickey", "-o", "BatchMode=yes",
             "-o", "IdentitiesOnly=yes", "-i", ukey, *(["-o", f"CertificateFile={cert}"] if cert else []), *extra,
@@ -786,7 +792,7 @@ def sshdcfg(ssh, user, pw, tmp):
     base = "HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin no\nPasswordAuthentication yes\nPubkeyAuthentication yes\n"
 
     def conf(extra):
-        ok = sshd2_start(ssh, user, pw, base + extra)
+        ok = sshd2_start(ssh, user, pw, with_base(base, extra))
         if not ok:
             step("cfg_second_sshd_starts", False, extra[:80].replace("\n", "|"))
         return ok
@@ -848,6 +854,61 @@ def sshdcfg(ssh, user, pw, tmp):
         rc, out, err = sudo_sh(ssh, user, pw, f"printf 'Match Bogus x\\\\n' > /tmp/sshdcfg-bad.conf; {SSHD2_BIN} -t -f /tmp/sshdcfg-bad.conf")
         step("cfg_match_bad_criterion_rejected", rc != 0, f"rc={rc} err={err.strip()[-100:]!r}")
 
+    if section_on("access"):
+        # --- AllowUsers, DenyUsers, AllowGroups, DenyGroups, unsupported keywords ----
+        for name, extra, want in (
+                ("allowusers_listed", f"AllowUsers nobody-such {user}\n", True),
+                ("allowusers_pattern", f"AllowUsers {user[:3]}*\n", True),
+                ("allowusers_other", "AllowUsers nobody-such\n", False),
+                ("allowusers_lines_add_up", f"AllowUsers nobody-such\nAllowUsers {user}\n", True),
+                ("allowusers_address", f"AllowUsers {user}@127.0.0.0/8\n", True),
+                ("allowusers_other_address", f"AllowUsers {user}@192.0.2.0/24\n", False),
+                ("denyusers", f"AllowUsers {user}\nDenyUsers {user}\n", False),
+                ("allowgroups", f"AllowGroups {gname}\n", True),
+                ("allowgroups_other", "AllowGroups nobody-such\n", False),
+                ("denygroups", f"DenyGroups {gname}\n", False),
+                ("allowusers_in_match", f"AllowUsers nobody-such\nMatch User {user}\n  AllowUsers {user}\n", True),
+                ("first_value_counts", "PubkeyAuthentication no\nPubkeyAuthentication yes\n", False)):
+            if conf(extra):
+                rc, out, err = login()
+                step(f"cfg_{name}", (rc == 0 and out.strip() == user) if want else rc == 255, f"rc={rc} err={err.strip()[-100:]!r}")
+        if conf("DenyUsers nobody-such\nAllowGroups nobody-such\n"):
+            rc, out, err = login(password=True)
+            step("cfg_rules_apply_to_passwords", rc == 255, f"rc={rc}")
+        for name, line, good in (
+                ("unknown", "AlowUsers x", False), ("authenticationmethods", "AuthenticationMethods publickey,password", False),
+                ("chroot", "ChrootDirectory /srv", False), ("include", "Include /etc/ssh/sshd_conf*", False), ("include_of_nothing", "Include /etc/ssh/no-such-dir/*.conf", True),
+                ("in_match", "Match all\n  PermitTTY no", False), ("grace_time", "LoginGraceTime=2m", True),
+                ("limits_keep_default", "LoginGraceTime soon\nMaxAuthTries many\nMaxStartups x:y", True), ("harmless", "X11Forwarding no\nUsePAM yes", True)):
+            rc, out, err = sudo_sh(ssh, user, pw, write_cmd("/tmp/sshdcfg-kw.conf", line) + f"; {SSHD2_BIN} -t -f /tmp/sshdcfg-kw.conf")
+            step(f"cfg_keyword_{name}", rc == 0 if good else (rc == 1 and "line " in out + err), f"rc={rc} err={(out + err).strip()[-120:]!r}")
+        # A restriction that cannot be enforced refuses logins; the server keeps running and counts a changed file.
+        for name, extra, want in (("restriction", "ChrootDirectory /srv\n", False), ("unknown", "AlowUsers x\n", False),
+                                  ("in_this_match", f"Match User {user}\n  ChrootDirectory /srv\n", False),
+                                  ("in_another_match", "Match User nobody-such\n  ChrootDirectory /srv\n", True),
+                                  ("bad_list", "AllowUsers\n", False), ("global_in_match", "Match all\n  MaxStartups 5\n", True)):
+            if conf(extra):
+                rc, out, err = login()
+                step(f"cfg_refuse_{name}", (rc == 0 and out.strip() == user) if want else rc == 255, f"rc={rc} err={err.strip()[-100:]!r}")
+        # --- development password: accepted here, because this image was built for a VM ----
+        rc, out, err = ssh.run(user, "cat /proc/cmdline", key=True)
+        step("cfg_vm_image_mark", "leandros.vmimage=1" in out.split(), f"cmdline={out.strip()[-160:]!r}")
+        if pw == user and conf("DevPasswordAuthentication no\n"):
+            rc, out, err = login(password=True)
+            step("cfg_dev_password_no", rc == 255, f"rc={rc}")
+        # --- key files: only a regular file of a sane size, a refusal comes at once ----
+        conf("AuthorizedKeysFile .ssh/sshsmoke_keys\n")
+        for name, make, want in (("regular", f"cp .ssh/authorized_keys {{f}}; chmod 600 {{f}}", True),
+                                 ("device", "ln -s /dev/zero {f}", False), ("fifo", "mkfifo {f}; chmod 600 {f}", False),
+                                 ("large", "cp .ssh/authorized_keys {f}; chmod 600 {f}; dd if=/dev/zero of={f} bs=1M seek=2 count=1", False)):
+            f = ".ssh/sshsmoke_keys"
+            ssh.run(user, f"rm -f {f}; " + make.format(f=f), key=True)
+            t0 = time.time()
+            rc, out, err = login()
+            took = time.time() - t0
+            step(f"cfg_keyfile_{name}", (rc == 0) if want else (rc == 255 and took < 60), f"rc={rc} {took:.1f}s err={err.strip()[-100:]!r}")
+        ssh.run(user, "rm -f .ssh/sshsmoke_keys", key=True)
+
     if section_on("forward"):
         # --- AllowTcpForwarding -----------------------------------------------
         srv = socket.socket()
@@ -870,6 +931,7 @@ def sshdcfg(ssh, user, pw, tmp):
         threading.Thread(target=echo, daemon=True).start()
 
         lastl = [""]
+        lastr = [""]  # what the -R client said when it neither forwarded nor was refused
 
         def can_local(pat=L_REFUSED, n=L_TIMES):  # -L to the guest's own port 22 (the target is resolved by the guest); True / False (refused) / None
             lp = free_port()
@@ -888,18 +950,20 @@ def sshdcfg(ssh, user, pw, tmp):
             got = tcp_exchange(lp, payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None)
             ok = b"ping-R" in got
             ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
+            rc = p.poll()  # None = still running when the exchange ended
             stop(p)
             stop(p2)
+            lastr[:] = [f" -R client rc={rc} got={got!r} err={errtxt(p)[-400:]!r}" if not ok and not ref else ""]
             return fwd_outcome(ok, ref)
 
         for mode, want_l, want_r in (("yes", True, True), ("all", True, True), ("local", True, False),
                                      ("remote", False, True), ("no", False, False)):
             conf(f"AllowTcpForwarding {mode}\n")
             l, r = can_local(), can_remote()  # a refused case ends at once on the client's refusal message
-            step(f"cfg_allowtcpforwarding_{mode}", (l, r) == (want_l, want_r), f"local={l} remote={r}")
+            step(f"cfg_allowtcpforwarding_{mode}", (l, r) == (want_l, want_r), f"local={l} remote={r}{lastr[0]}")
         conf(f"AllowTcpForwarding yes\nMatch User {user}\n  AllowTcpForwarding local\n")
         l, r = can_local(), can_remote()
-        step("cfg_allowtcpforwarding_match", (l, r) == (True, False), f"local={l} remote={r}")
+        step("cfg_allowtcpforwarding_match", (l, r) == (True, False), f"local={l} remote={r}{lastr[0]}")
         set_keys(ssh, user, pw, pub)
         conf("AllowTcpForwarding no\n")  # the key allows forwarding, the config does not
         l, r = can_local(), can_remote()
@@ -907,7 +971,7 @@ def sshdcfg(ssh, user, pw, tmp):
         conf("AllowTcpForwarding yes\n")  # the key forbids it, the config allows
         l2 = can_local(STDIO_REFUSED, 1)  # the key blocks the -W hop of the second sshd's client
         set_keys(ssh, user, pw, pub)
-        step("cfg_allowtcpforwarding_most_restrictive", l is False and r is False and l2 is False, f"cfg_no: l={l} r={r} key_no: l={l2} err={lastl[0]!r}")
+        step("cfg_allowtcpforwarding_most_restrictive", l is False and r is False and l2 is False, f"cfg_no: l={l} r={r} key_no: l={l2} err={lastl[0]!r}{lastr[0]}")
         srv.close()
 
     # --- user certificates --------------------------------------------------
@@ -1307,7 +1371,7 @@ def sshdcfg2(ssh, user, pw, tmp):
     base = "HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin no\nPasswordAuthentication yes\nPubkeyAuthentication yes\n"
 
     def conf(extra, flags=""):
-        ok = sshd2_start(ssh, user, pw, base + extra, flags=flags)
+        ok = sshd2_start(ssh, user, pw, with_base(base, extra), flags=flags)
         if not ok:
             step("cfg2_second_sshd_starts", False, extra[:80].replace("\n", "|"))
         return ok
@@ -1441,6 +1505,10 @@ def sshdcfg2(ssh, user, pw, tmp):
 
         diag = []
 
+        def died(msg):  # a client that was started again must show in the log of a passing run too
+            print(f"  note: {msg}", flush=True)
+            diag.append(msg)
+
         def wait_fwd(p, path, limit=60):
             """Until the -R listener's socket exists in the guest, or the client gave up (ExitOnForwardFailure)."""
             t0 = time.time()
@@ -1467,7 +1535,7 @@ def sshdcfg2(ssh, user, pw, tmp):
                 wait_fwd(p, path)
                 if p.poll() is None or refused_by(p, R_REFUSED, grace=3):
                     return p
-                diag.append(f"-R client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
+                died(f"-R client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
             return p
 
         def start_L(cl, spec, *opts, path, payload, want, abort_extra=lambda p: False, tries=4, wait=40):
@@ -1481,7 +1549,7 @@ def sshdcfg2(ssh, user, pw, tmp):
                 got = unix_exchange(path, payload=payload, want=want, wait=wait, abort=lambda: abort_extra(p) or client_gone(p, "-L"))
                 if want in got or p.poll() is None or refused_by(p, L_REFUSED, grace=3):
                     return p, got
-                diag.append(f"-L client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
+                died(f"-L client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
             return p, got
 
         def can_local():  # ssh2 -L host-socket:guest-socket, the guest socket made by -R on the first sshd; True / False (refused) / None

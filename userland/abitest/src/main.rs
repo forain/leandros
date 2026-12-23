@@ -18,6 +18,9 @@ use rt::raw_syscall;
 extern "C" {
     fn printf(f: *const u8, ...) -> i32;
     fn exit(status: i32) -> !;
+    fn _exit(status: i32) -> !;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -26,12 +29,24 @@ mod nr {
     pub const CLOSE: i64 = 3;
     pub const DUP: i64 = 32;
     pub const DUP3: i64 = 292;
+    pub const PIPE2: i64 = 293;
+    pub const SYSINFO: i64 = 99;
     pub const MADVISE: i64 = 28;
     pub const SOCKET: i64 = 41;
     pub const SETSOCKOPT: i64 = 54;
     pub const GETSOCKOPT: i64 = 55;
     pub const PRCTL: i64 = 157;
     pub const FCNTL: i64 = 72;
+    pub const EPOLL_CREATE1: i64 = 291;
+    pub const READ: i64 = 0;
+    pub const BIND: i64 = 49;
+    pub const LISTEN: i64 = 50;
+    pub const CONNECT: i64 = 42;
+    pub const ACCEPT4: i64 = 288;
+    pub const GETSOCKNAME: i64 = 51;
+    pub const SENDTO: i64 = 44;
+    pub const SHUTDOWN: i64 = 48;
+    pub const PPOLL: i64 = 271;
     pub const OPENAT: i64 = 257;
     pub const PRIO_MAX: i64 = 146;
     pub const IOCTL: i64 = 16;
@@ -50,12 +65,24 @@ mod nr {
     pub const CLOSE: i64 = 57;
     pub const DUP: i64 = 23;
     pub const DUP3: i64 = 24;
+    pub const PIPE2: i64 = 59;
+    pub const SYSINFO: i64 = 179;
     pub const MADVISE: i64 = 233;
     pub const SOCKET: i64 = 198;
     pub const SETSOCKOPT: i64 = 208;
     pub const GETSOCKOPT: i64 = 209;
     pub const PRCTL: i64 = 167;
     pub const FCNTL: i64 = 25;
+    pub const EPOLL_CREATE1: i64 = 20;
+    pub const READ: i64 = 63;
+    pub const BIND: i64 = 200;
+    pub const LISTEN: i64 = 201;
+    pub const CONNECT: i64 = 203;
+    pub const ACCEPT4: i64 = 242;
+    pub const GETSOCKNAME: i64 = 204;
+    pub const SENDTO: i64 = 206;
+    pub const SHUTDOWN: i64 = 210;
+    pub const PPOLL: i64 = 73;
     pub const OPENAT: i64 = 56;
     pub const PRIO_MAX: i64 = 125;
     pub const IOCTL: i64 = 29;
@@ -206,6 +233,300 @@ unsafe fn fcntl() {
     check(b"fcntl_get_rw_hint\0", sc(nr::FCNTL, fd, 1035, 8, 0, 0), EINVAL);
     check(b"fcntl_badfd\0", sc(nr::FCNTL, 999, 1024, 0, 0, 0), EBADF);
     sc(nr::CLOSE, fd, 0, 0, 0, 0);
+    same_file();
+}
+
+/// F_DUPFD_QUERY (1027): do two descriptors name one open file?
+unsafe fn same_file() {
+    let null = || sc(nr::OPENAT, -100, b"/dev/null\0".as_ptr() as i64, 2, 0, 0);
+    let tcp = || sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let ep = || sc(nr::EPOLL_CREATE1, 0, 0, 0, 0, 0);
+    let q = |a: i64, b: i64| sc(nr::FCNTL, a, 1027, b, 0, 0);
+    let dup = |a: i64| sc(nr::FCNTL, a, 1030, 0, 0, 0);
+    for (name, a, other) in [(&b"same_file\0"[..], null(), null()), (&b"same_socket\0"[..], tcp(), tcp()), (&b"same_epoll\0"[..], ep(), ep())] {
+        let d = dup(a);
+        check(name, (a < 0 || other < 0 || d < 0) as i64, 0);
+        check(name, q(a, a), 1);
+        check(name, q(a, d), 1);
+        check(name, q(d, a), 1);
+        check(name, q(a, other), 0);
+        sc(nr::CLOSE, d, 0, 0, 0, 0);
+        check(name, q(a, d), EBADF);
+        check(name, q(d, a), EBADF);
+        check(name, q(a, -1), EBADF);
+        sc(nr::CLOSE, a, 0, 0, 0, 0);
+        sc(nr::CLOSE, other, 0, 0, 0, 0);
+    }
+    let (f, s, e) = (null(), tcp(), ep());
+    check(b"same_kinds\0", q(f, s) | q(s, f) | q(f, e) | q(e, s), 0);
+    for x in [f, s, e] { sc(nr::CLOSE, x, 0, 0, 0, 0); }
+}
+
+/// SO_LINGER: stored and read back; on with 0 seconds the last close resets
+/// the connection and frees the port, without it the peer reads the end.
+unsafe fn linger() {
+    const ECONNRESET: i64 = -104;
+    const EAGAIN: i64 = -11;
+    let tcp = || sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let get = |fd: i64| -> i64 {
+        let (mut v, mut len) = ([0xffff_ffffu32; 2], 8i32);
+        let r = sc(nr::GETSOCKOPT, fd, SOL_SOCKET, 13, v.as_mut_ptr() as i64, &mut len as *mut i32 as i64);
+        if r != 0 { r } else if len != 8 { -1 } else { v[0] as i64 * 1000 + v[1] as i64 }
+    };
+    // 127.0.0.1, port chosen by the kernel.
+    let mut a = [0u8; 16];
+    a[0] = 2; a[4] = 127; a[7] = 1;
+    let ap = a.as_mut_ptr() as i64;
+    let l = tcp();
+    let mut n = 16i32;
+    check(b"linger_listen\0", sc(nr::BIND, l, ap, 16, 0, 0) | sc(nr::LISTEN, l, 8, 0, 0, 0) | sc(nr::GETSOCKNAME, l, ap, &mut n as *mut i32 as i64, 0, 0), 0);
+    check(b"linger_default\0", get(l), 0);
+    check(b"linger_short\0", set(l, SOL_SOCKET, 13, &[1], 4), EINVAL);
+    check(b"linger_fault\0", sc(nr::SETSOCKOPT, l, SOL_SOCKET, 13, 8, 8), EFAULT);
+
+    for (name, on) in [(&b"linger_close_end\0"[..], 0u8), (&b"linger_close_reset\0"[..], 1)] {
+        let c = tcp();
+        // The client's own port, to see it free again.
+        let mut me = [0u8; 16];
+        me[0] = 2; me[4] = 127; me[7] = 1;
+        let mp = me.as_mut_ptr() as i64;
+        let mut mn = 16i32;
+        check(name, sc(nr::BIND, c, mp, 16, 0, 0) | sc(nr::GETSOCKNAME, c, mp, &mut mn as *mut i32 as i64, 0, 0), 0);
+        check(name, sc(nr::CONNECT, c, ap, 16, 0, 0), 0);
+        let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+        check(name, (s < 0) as i64, 0);
+        // Off keeps the time and does not reset.
+        check(name, set(c, SOL_SOCKET, 13, &[1, 0, 0, 0, 7], 8), 0);
+        check(name, get(c), 1007);
+        check(name, set(c, SOL_SOCKET, 13, &[0], 8), 0);
+        check(name, get(c), 7);
+        if on == 1 { check(name, set(c, SOL_SOCKET, 13, &[1], 8), 0); check(name, get(c), 1000); }
+        // Not the last descriptor: nothing happens (SO_RCVTIMEO bounds each read).
+        let mut b = [0u8; 4];
+        let rd = |b: &mut [u8; 4]| sc(nr::READ, s, b.as_mut_ptr() as i64, 4, 0, 0);
+        set(s, SOL_SOCKET, 20, &[0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x0d, 0x03], 16); // 200 ms
+        let d = sc(nr::FCNTL, c, 1030, 0, 0, 0);
+        sc(nr::CLOSE, c, 0, 0, 0, 0);
+        check(name, rd(&mut b), EAGAIN);
+        set(s, SOL_SOCKET, 20, &[5], 16); // 5 s
+        sc(nr::CLOSE, d, 0, 0, 0, 0);
+        check(name, rd(&mut b), if on == 1 { ECONNRESET } else { 0 });
+        check(name, rd(&mut b), 0);
+        if on == 1 {
+            let c2 = tcp();
+            check(name, sc(nr::BIND, c2, mp, 16, 0, 0), 0);
+            sc(nr::CLOSE, c2, 0, 0, 0, 0);
+        }
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+    }
+
+    // The end of a process closes its descriptors: the last one resets, also
+    // when there are two of them; one that another process still has does not.
+    let name = b"linger_exit\0";
+    let c = tcp();
+    check(name, sc(nr::CONNECT, c, ap, 16, 0, 0), 0);
+    let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+    set(c, SOL_SOCKET, 13, &[1], 8);
+    let pid = fork();
+    if pid == 0 { sc(nr::FCNTL, c, 1030, 0, 0, 0); _exit(0); }
+    waitpid(pid, core::ptr::null_mut(), 0);
+    let mut b = [0u8; 4];
+    set(s, SOL_SOCKET, 20, &[0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x0d, 0x03], 16); // 200 ms
+    check(name, sc(nr::READ, s, b.as_mut_ptr() as i64, 4, 0, 0), EAGAIN);
+    for fd in [c, s] { sc(nr::CLOSE, fd, 0, 0, 0, 0); }
+    for dup in [false, true] {
+        let name: &[u8] = if dup { b"linger_exit_dup\0" } else { b"linger_exit_last\0" };
+        // The child ends only after its connection is accepted here.
+        let mut go = [0i32; 2];
+        check(name, sc(nr::PIPE2, go.as_mut_ptr() as i64, 0, 0, 0, 0), 0);
+        let pid = fork();
+        if pid == 0 {
+            let c = tcp();
+            let r = sc(nr::CONNECT, c, ap, 16, 0, 0) | set(c, SOL_SOCKET, 13, &[1], 8);
+            if dup { sc(nr::FCNTL, c, 1030, 0, 0, 0); }
+            sc(nr::CLOSE, go[1] as i64, 0, 0, 0, 0);
+            let mut b = [0u8; 4];
+            sc(nr::READ, go[0] as i64, b.as_mut_ptr() as i64, 1, 0, 0);
+            _exit((r != 0) as i32);
+        }
+        set(l, SOL_SOCKET, 20, &[5], 16); // 5 s, if the child could not connect
+        let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+        for fd in go { sc(nr::CLOSE, fd as i64, 0, 0, 0, 0); }
+        let mut st = -1;
+        check(name, (waitpid(pid, &mut st, 0) != pid) as i64 | st as i64, 0);
+        check(name, (s < 0) as i64, 0);
+        set(s, SOL_SOCKET, 20, &[5], 16);
+        check(name, sc(nr::READ, s, b.as_mut_ptr() as i64, 4, 0, 0), ECONNRESET);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+    }
+    sc(nr::CLOSE, l, 0, 0, 0, 0);
+}
+
+/// A thousand connections that end early, one after the other, leave no memory
+/// behind: an attempt that is called off, and an established one that is reset.
+unsafe fn many_ends() {
+    let free = || -> i64 {
+        let mut s = [0u64; 16];
+        sc(nr::SYSINFO, s.as_mut_ptr() as i64, 0, 0, 0, 0);
+        (s[5] >> 20) as i64
+    };
+    let none = [0u8; 16]; // AF_UNSPEC
+    let mut a = [0u8; 16];
+    a[0] = 2; a[4] = 127; a[7] = 1;
+    let mut n = 16i32;
+    let l = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let ap = a.as_mut_ptr() as i64;
+    check(b"many_ends_listen\0", sc(nr::BIND, l, ap, 16, 0, 0) | sc(nr::LISTEN, l, 8, 0, 0, 0) | sc(nr::GETSOCKNAME, l, ap, &mut n as *mut i32 as i64, 0, 0), 0);
+    // 192.0.2.1 (documentation): nobody answers, or there is no route.
+    let mut far = [0u8; 16];
+    far[..8].copy_from_slice(&[2, 0, 0, 9, 192, 0, 2, 1]);
+    for (name, called_off) in [(&b"many_attempts\0"[..], true), (&b"many_resets\0"[..], false)] {
+        let before = free();
+        let mut bad = 0;
+        for _ in 0..1000 {
+            let c = sc(nr::SOCKET, AF_INET, SOCK_STREAM | if called_off { 0o4000 } else { 0 }, 0, 0, 0);
+            if called_off {
+                sc(nr::CONNECT, c, far.as_ptr() as i64, 16, 0, 0);
+                if sc(nr::CONNECT, c, none.as_ptr() as i64, 16, 0, 0) != 0 { bad += 1; }
+            } else {
+                if sc(nr::CONNECT, c, ap, 16, 0, 0) != 0 { bad += 1; }
+                let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+                if sc(nr::CONNECT, c, none.as_ptr() as i64, 16, 0, 0) != 0 { bad += 1; }
+                sc(nr::CLOSE, s, 0, 0, 0, 0);
+            }
+            sc(nr::CLOSE, c, 0, 0, 0, 0);
+        }
+        let used = before - free();
+        printf(b"  MB in use after a thousand: %lld\n\0".as_ptr(), used);
+        check(name, bad, 0);
+        check(name, (used > 64) as i64, 0);
+    }
+
+    // A process that ends with many connections resets each of them.
+    let name = b"many_exit\0";
+    let mut ends = [(0i64, 0i64); 200];
+    for e in ends.iter_mut() {
+        let c = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+        check(name, sc(nr::CONNECT, c, ap, 16, 0, 0) | set(c, SOL_SOCKET, 13, &[1], 8), 0);
+        *e = (c, sc(nr::ACCEPT4, l, 0, 0, 0, 0));
+        set(e.1, SOL_SOCKET, 20, &[5], 16); // SO_RCVTIMEO: 5 s
+    }
+    // The child ends only after the descriptors here are closed.
+    let mut go = [0i32; 2];
+    check(name, sc(nr::PIPE2, go.as_mut_ptr() as i64, 0, 0, 0, 0), 0);
+    let pid = fork();
+    if pid == 0 {
+        sc(nr::CLOSE, go[1] as i64, 0, 0, 0, 0);
+        let mut b = [0u8; 4];
+        sc(nr::READ, go[0] as i64, b.as_mut_ptr() as i64, 1, 0, 0);
+        _exit(0);
+    }
+    for e in &ends { sc(nr::CLOSE, e.0, 0, 0, 0, 0); }
+    for fd in go { sc(nr::CLOSE, fd as i64, 0, 0, 0, 0); }
+    waitpid(pid, core::ptr::null_mut(), 0);
+    let mut silent = 0;
+    for e in &ends {
+        let mut b = [0u8; 4];
+        // After the first one that heard nothing the others get no more time.
+        if silent > 0 { set(e.1, SOL_SOCKET, 20, &[0, 0, 0, 0, 0, 0, 0, 0, 1], 16); }
+        if sc(nr::READ, e.1, b.as_mut_ptr() as i64, 4, 0, 0) != -104 { silent += 1; } // ECONNRESET
+        sc(nr::CLOSE, e.1, 0, 0, 0, 0);
+    }
+    check(name, silent, 0);
+    sc(nr::CLOSE, l, 0, 0, 0, 0);
+}
+
+/// A connection that the peer resets: what had arrived is read first, then the
+/// error is reported once, by whichever of read, send and SO_ERROR asks first.
+unsafe fn resets() {
+    const ECONNRESET: i64 = -104;
+    const EPIPE: i64 = -32;
+    const NOSIGNAL: i64 = 0x4000;
+    // The events of `fd` among `ev` (and POLLERR, POLLHUP), waiting up to 5 s.
+    let poll = |fd: i64, ev: i16| -> i64 {
+        let mut p = [fd as i32, ev as u16 as i32];
+        let ts = [5i64, 0];
+        let r = sc(nr::PPOLL, p.as_mut_ptr() as i64, 1, ts.as_ptr() as i64, 0, 8);
+        if r < 0 { r } else { (p[1] as u32 >> 16) as i64 }
+    };
+    let mut b = [0u8; 8];
+    let bp = b.as_mut_ptr() as i64;
+    let read = |fd: i64| sc(nr::READ, fd, bp, 8, 0, 0);
+    let send = |fd: i64| raw_syscall(nr::SENDTO, [fd, bp, 4, NOSIGNAL, 0, 0]);
+    let so_error = |fd: i64| -> i64 {
+        let (mut v, mut len) = (-1i32, 4i32);
+        let r = sc(nr::GETSOCKOPT, fd, SOL_SOCKET, 4, &mut v as *mut i32 as i64, &mut len as *mut i32 as i64);
+        if r != 0 { r } else { v as i64 }
+    };
+    let reset = |c: i64| { set(c, SOL_SOCKET, 13, &[1], 8); sc(nr::CLOSE, c, 0, 0, 0, 0); };
+
+    let mut a = [0u8; 16];
+    a[0] = 2; a[4] = 127; a[7] = 1;
+    let ap = a.as_mut_ptr() as i64;
+    let mut n = 16i32;
+    let l = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    check(b"reset_listen\0", sc(nr::BIND, l, ap, 16, 0, 0) | sc(nr::LISTEN, l, 8, 0, 0, 0) | sc(nr::GETSOCKNAME, l, ap, &mut n as *mut i32 as i64, 0, 0), 0);
+    // (the end that resets, the end that is reset): the accepted one or the connecting one.
+    let pair = |accepted: bool| -> (i64, i64) {
+        let c = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+        check(b"reset_connect\0", sc(nr::CONNECT, c, ap, 16, 0, 0), 0);
+        let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+        check(b"reset_accept\0", (s < 0) as i64, 0);
+        if accepted { (c, s) } else { (s, c) }
+    };
+    for accepted in [true, false] {
+        // Data, then the reset. POLLERR|POLLHUP are reported unasked.
+        let (c, s) = pair(accepted);
+        check(b"reset_data_send\0", send(c), 4);
+        check(b"reset_data_in\0", poll(s, 1), 1);
+        reset(c);
+        check(b"reset_data_poll\0", poll(s, 0), 0x18);
+        check(b"reset_data_read\0", read(s), 4);
+        check(b"reset_data_error\0", read(s), ECONNRESET);
+        check(b"reset_data_once\0", read(s), 0);
+        check(b"reset_data_after\0", poll(s, 0x2005), 0x2015);
+        check(b"reset_data_so_error\0", so_error(s), 0);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        let (c, s) = pair(accepted);
+        reset(c);
+        check(b"reset_so_poll\0", poll(s, 0), 0x18);
+        check(b"reset_so_error\0", so_error(s), 104);
+        check(b"reset_so_once\0", so_error(s), 0);
+        check(b"reset_so_read\0", read(s), 0);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        let (c, s) = pair(accepted);
+        reset(c);
+        check(b"reset_send_poll\0", poll(s, 0), 0x18);
+        check(b"reset_send_error\0", send(s), ECONNRESET);
+        check(b"reset_send_once\0", send(s), EPIPE);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        // The end of the stream had arrived before: a reader sees that.
+        let (c, s) = pair(accepted);
+        check(b"reset_end_shutdown\0", sc(nr::SHUTDOWN, c, 1, 0, 0, 0), 0);
+        check(b"reset_end_poll\0", poll(s, 0x2000), 0x2000);
+        reset(c);
+        check(b"reset_end_error_poll\0", poll(s, 0), 0x18);
+        check(b"reset_end_read\0", read(s), 0);
+        check(b"reset_end_so_error\0", so_error(s), 32);
+        check(b"reset_end_send\0", send(s), EPIPE);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        // Both ends have shut down and one is closed at once: the other hears
+        // of it, as the end of the stream or as a reset.
+        let (c, s) = pair(accepted);
+        set(s, SOL_SOCKET, 20, &[5], 16); // SO_RCVTIMEO, 5 s
+        check(b"reset_both_first\0", sc(nr::SHUTDOWN, s, 1, 0, 0, 0), 0);
+        check(b"reset_both_poll\0", poll(c, 0x2000), 0x2000);
+        check(b"reset_both_second\0", sc(nr::SHUTDOWN, c, 1, 0, 0, 0), 0);
+        reset(c);
+        let r = read(s);
+        check(b"reset_both_read\0", if r == ECONNRESET { 0 } else { r }, 0);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+    }
+    sc(nr::CLOSE, l, 0, 0, 0, 0);
 }
 
 /// sched_get_priority_max/min by policy, as on Linux.
@@ -346,6 +667,9 @@ unsafe fn socket_namespace() {
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     sockets();
+    linger();
+    many_ends();
+    resets();
     madvise();
     prctl();
     fcntl();

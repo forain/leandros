@@ -3,7 +3,7 @@
 Branch `lane/cowtlb` from `origin/integ-wave-0924` (439106b). Commits:
 `95d4ec5` adds the `[TLBSTAT]` instrumentation, `46a7279` is the fix, `40a651b` gates the print to periods with activity.
 Machines: desktop x86_64 **KVM** with Venus/Zink (`--venus`, text-login plus `start-cosmic-leandros`), desktop x86_64 **TCG** (fix build only), Mac aarch64 **HVF** (`--no-gpu`, serial tests).
-Scratch: desktop `/run/media/forain/samsung970pro512/cowtlb-tmp/` (`cowbench.py`, logs, PPMs). The Mac copy is `/tmp/cowtlb/`.
+Scratch: desktop `/mnt/disk/cowtlb-tmp/` (`cowbench.py`, logs, PPMs). The Mac copy is `/tmp/cowtlb/`.
 
 ## Premise check on KVM (base = 95d4ec5, the instrumentation only)
 The premise holds on KVM, not only on TCG. Figures are for the first 20 s of boot plus session start. The 3 runs were consistent.

@@ -10,6 +10,8 @@ The short version, from the repository root:
 ./scripts/run-qemu.sh x86_64         # boot x86-64
 ```
 
+The first command needs files that are not published yet; [What a public checkout can build](prerequisites.md#what-a-public-checkout-can-build) says which, and what builds without them.
+
 Both architectures boot to a graphical login when the host offers a GPU path, and always offer a serial `login:` prompt on the terminal you launched from. Log in as `root`/`root` or `leandro`/`leandro`.
 
 ## Pages

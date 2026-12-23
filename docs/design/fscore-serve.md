@@ -1,5 +1,7 @@
 # fscore::serve (lane fswalk, 2026-12-09)
 
+> **Record.** Built, used by every mounted filesystem. Current description: [fscore](../servers/fscore.md).
+
 `servers/fscore/src/serve.rs` is the generic request handler of a mount. A filesystem implements the
 `fscore` traits (`SuperOps`, `InodeOps`, `FileOps`, `AddressSpaceOps`) and is wrapped in a `Serve`;
 the port handler of the mount calls `Serve::handle(&vfs_server::FSCORE_HOST, msg, caller)`.

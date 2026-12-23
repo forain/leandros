@@ -37,6 +37,8 @@ enum Read {
     Error,
 }
 
+/// Read a slot by its path, links included: what counts is a valid image (`pf::select`), not where it
+/// lies. The rules about links and owners (docs/servers/netctl.md) are those of the writers in userland.
 fn read_file(path: &str, max: usize) -> Read {
     match request_firmware(path, max) {
         Ok(f) => match f.to_vec() { Some(v) => Read::Data(v), None => Read::Error },

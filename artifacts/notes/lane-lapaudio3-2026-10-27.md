@@ -10,7 +10,7 @@ Branch lane/lapaudio3 (main merged in, NOT merged to main). Fixes from review-la
 - ports/pipewire/leandros-snd-source.c (Audio/Source, opens device only while streaming, exits if ENODEV), built in build-in-alpine.sh, started from 50-leandros.conf.
 
 Evidence: aarch64 virtio vfstag PASS; LEANDROS_SND=hda-micro vfstag PASS, `sndtest record 3` 47.6k fps (rms 0: QEMU gives silence, so the tool prints FAIL as before), tone ok; x86_64 INTEL=1 build ok.
-NOT done: laptop (172.16.149.179 and subnet scan unreachable, laptop off/elsewhere); x86_64 leandros-snd-source binary (docker daemon hung, aarch64 binary built); x86_64 QEMU boot not run; no real-mic/pin/pw-cli checks.
+NOT done: laptop (192.0.2.179 and subnet scan unreachable, laptop off/elsewhere); x86_64 leandros-snd-source binary (docker daemon hung, aarch64 binary built); x86_64 QEMU boot not run; no real-mic/pin/pw-cli checks.
 
 ## Laptop verification 2026-10-28 (trial b0ecf7d2d75c, then back to good)
 - x86_64 source node cross-built with `zig cc -target x86_64-linux-musl` against the staged libpipewire (docker daemon hung and would not restart); image built INTEL=1, 0 errors; x86_64 QEMU vfstag PASS.

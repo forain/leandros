@@ -55,7 +55,8 @@ pub extern "C" fn kapi_cpu_count() -> u32 {
 }
 
 macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-#[used] #[link_section = ".ksymtab"] static MSR_KSYMS: [KSym; 4] = [
+pub(super) const NKSYMS: usize = 4;
+#[used] #[link_section = ".ksymtab"] static MSR_KSYMS: [KSym; NKSYMS] = [
     ks!("kapi_rdmsr_allowed", kapi_rdmsr_allowed),
     ks!("kapi_wrmsr_allowed", kapi_wrmsr_allowed),
     ks!("kapi_cpu_topo", kapi_cpu_topo),

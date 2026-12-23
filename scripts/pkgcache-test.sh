@@ -53,6 +53,8 @@ FAKE_BODY=evil net_fetch_verified http://x/f "$T/o2" "$(printf nope | sha256sum 
 [ "$rc" = 1 ] && [ ! -e "$T/o2" ] && grep -q "sha256 mismatch" "$T/e" && ok "mismatching download refused" || bad "mismatch rc=$rc"
 LEANDROS_OFFLINE=1 net_fetch_verified http://x/f "$T/o3" "$(printf nope | sha256sum | cut -d' ' -f1)" 2>"$T/e"; rc=$?
 [ "$rc" = 1 ] && grep -q "distfile cache" "$T/e" && ok "offline + uncached: clear error" || bad "offline fetch rc=$rc"
+LEANDROS_OFFLINE=1 OPENRM_CACHE="$T/orm" bash "$HERE/../ports/openrm/fetch.sh" firmware >/dev/null 2>"$T/e"; rc=$?
+[ "$rc" = 1 ] && grep -q "LEANDROS_OPTIONAL_PORTS=openrm-firmware" "$T/e" && ok "offline without the GSP firmware: says what to do" || bad "offline firmware rc=$rc"
 # leandros_alpine_stage with a fake leandros_alpine_run
 export ROOT="$T/root"; mkdir -p "$ROOT/ports/alpine" "$ROOT/ports/p1" "$ROOT/scripts/lib"
 cp "$HERE/lib/alpine-release.sh" "$ROOT/scripts/lib/"; printf '# release v3.24\n' > "$ROOT/ports/alpine/toolchain.lock"
@@ -97,4 +99,6 @@ for f in pipewire gstreamer libflatpak; do
   ! grep -v '^ *#' "$HERE/../ports/$f/build-in-alpine.sh" | grep 'apk add\|APK add' | grep -qv -- '--no-network --repositories-file /dev/null' \
     && ok "$f installs locked packages only" || bad "$f installs from a repository"
 done
+! grep -v '^ *#' "$HERE/../ports/nvk-tests/build.sh" | grep 'apk add' | grep -qv -- '--no-network --repositories-file /dev/null' \
+  && ok "nvk-tests installs locked packages only" || bad "nvk-tests installs from a repository"
 exit $fail

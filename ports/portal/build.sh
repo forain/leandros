@@ -44,8 +44,7 @@ stage_alpine() {
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"
   [ -f "$LIBC_DIR/libc.so" ] && MNT="-v $LIBC_DIR:/leandros-libc:ro"
   n=0
-  for d in "$ART/m3-gl-stack/gpu-stage-$ARCH/usr/lib" \
-           "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
+  for d in "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
            "$ART/m4-input-ship/$ARCH/usr/lib" \
            "$ART/m3-gl-stack/sysroot-$ARCH/usr/lib"; do
     [ -d "$d" ] || continue

@@ -103,6 +103,8 @@ struct Fake {
     sent_mgmt: Vec<Vec<u8>>,
     ptk: Option<[u8; 16]>,
     gtks: Vec<(u8, usize)>,
+    ptk_refused: bool,
+    ap_counter: u64,
     igtk: Option<(u16, [u8; 16], u64)>,
     port: bool,
     assoc: Option<AssocInfo>,
@@ -117,7 +119,7 @@ impl Fake {
         Fake {
             air: Air { cfg, sae: None, pmk, sta_rsne: vec![], ptk: None, an, msg4_seen: false, mic_failures: 0 },
             q_mgmt: VecDeque::new(), q_hs: VecDeque::new(), clock: 1000, abort_after_join: false, joined: false,
-            trace: vec![], sent_mgmt: vec![], ptk: None, gtks: vec![], igtk: None, port: false, assoc: None,
+            trace: vec![], sent_mgmt: vec![], ptk: None, gtks: vec![], ptk_refused: false, ap_counter: 0, igtk: None, port: false, assoc: None,
             rnd: Box::new(rng(0x5eed)),
         }
     }
@@ -137,13 +139,14 @@ impl Fake {
         f
     }
     fn send_msg1(&mut self) {
-        let m = wc::build_eapol_key(2, self.akm_version() | key_info::TYPE_PAIRWISE | key_info::ACK, 16, &1u64.to_be_bytes(), &self.air.an, &[]);
+        self.ap_counter += 1;
+        let m = wc::build_eapol_key(2, self.akm_version() | key_info::TYPE_PAIRWISE | key_info::ACK, 16, &self.ap_counter.to_be_bytes(), &self.air.an, &[]);
         let e = self.eth(m);
         self.q_hs.push_back(HsRx::Eapol(e));
     }
     fn on_msg2_or_4(&mut self, pdu: &[u8]) {
         let k = match wc::parse_eapol_key(pdu) { Some(k) => k, None => return };
-        if k.key_info & key_info::SECURE != 0 {
+        if k.nonce == [0; 32] {
             if self.air.ptk.as_ref().map_or(false, |p| wc::eapol_mic_ok(&p.kck, pdu)) { self.air.msg4_seen = true; }
             return;
         }
@@ -165,7 +168,8 @@ impl Fake {
         while kd.len() % 8 != 0 || kd.len() < 16 { kd.push(0); }
         let wrapped = wc::aes_key_wrap(&ptk.kek, &kd);
         let flags = key_info::TYPE_PAIRWISE | key_info::INSTALL | key_info::ACK | key_info::MIC | key_info::SECURE | key_info::ENCRYPTED_KEY_DATA;
-        let mut m3 = wc::build_eapol_key(2, self.akm_version() | flags, 16, &2u64.to_be_bytes(), &self.air.an, &wrapped);
+        self.ap_counter += 1;
+        let mut m3 = wc::build_eapol_key(2, self.akm_version() | flags, 16, &self.ap_counter.to_be_bytes(), &self.air.an, &wrapped);
         wc::eapol_set_mic(&ptk.kck, &mut m3);
         self.air.ptk = Some(ptk);
         let e = self.eth(m3);
@@ -256,7 +260,9 @@ impl StaHw for Fake {
     fn sta_add(&mut self, _b: &wf::Bss) -> Result<(), StaFail> { self.t("sta_add"); Ok(()) }
     fn sta_assoc(&mut self, _b: &wf::Bss, a: &AssocInfo) -> Result<(), StaFail> { self.assoc = Some(a.clone()); self.t("sta_assoc"); Ok(()) }
     fn sta_remove(&mut self) { self.t("sta_remove"); }
-    fn install_ptk(&mut self, tk: [u8; 16]) -> Result<(), StaFail> { self.ptk = Some(tk); self.t("ptk"); Ok(()) }
+    fn install_ptk(&mut self, tk: [u8; 16]) -> Result<(), StaFail> {
+        if self.ptk_refused { return Err(StaFail::new(FailKind::Other, "refused")); }
+        self.ptk = Some(tk); self.t("ptk"); Ok(()) }
     fn install_gtk(&mut self, id: u8, key: &[u8], _rsc: [u8; 8]) -> Result<(), StaFail> { self.gtks.push((id, key.len())); self.t("gtk"); Ok(()) }
     fn install_igtk(&mut self, id: u16, key: [u8; 16], ipn: u64) -> Result<(), StaFail> { self.igtk = Some((id, key, ipn)); self.t("igtk"); Ok(()) }
     fn set_port(&mut self, a: bool) { self.port = a; self.t(if a { "port_open" } else { "port_close" }); }
@@ -626,7 +632,7 @@ fn group_rekey_after_completion_installs_the_new_gtk() {
     let (mut hw, mut sess) = connected(Sec::Psk);
     let m = hw.group_msg1([0x55; 16]);
     hw.gtks.clear();
-    on_eapol(&mut hw, &mut sess, &m);
+    assert!(on_eapol(&mut hw, &mut sess, &m).is_none());
     assert_eq!(hw.gtks, [(2u8, 16usize)]);
     assert!(sess.sup.is_some(), "the supplicant is kept for the next rekey");
 }
@@ -636,4 +642,40 @@ fn beacon_loss_threshold() {
     assert!(on_missed_beacons(10, 29).is_none());
     let f = on_missed_beacons(31, 30).unwrap();
     assert_eq!(f.kind, FailKind::BeaconLoss);
+}
+
+/// The AP starts a new 4-way handshake; what the station does with each message.
+fn ptk_rekey(hw: &mut Fake, sess: &mut Session, an: [u8; 32]) -> Option<StaFail> {
+    hw.air.an = an;
+    hw.air.msg4_seen = false;
+    hw.send_msg1();
+    while let Some(HsRx::Eapol(m)) = hw.q_hs.pop_front() {
+        if let Some(f) = on_eapol(hw, sess, &m) { return Some(f); }
+    }
+    None
+}
+
+#[test]
+fn pairwise_rekey_replaces_the_key_and_keeps_the_link() {
+    for sec in [Sec::Psk, Sec::PskPmf, Sec::Sae] {
+        let (mut hw, mut sess) = connected(sec);
+        for round in 1..4u8 {
+            let old = hw.ptk;
+            (hw.trace, hw.gtks) = (vec![], vec![]);
+            sess.rx_mgmt_pn = 77;
+            assert!(ptk_rekey(&mut hw, &mut sess, [round; 32]).is_none());
+            assert!(hw.air.msg4_seen);
+            assert_ne!(hw.ptk, old);
+            assert_eq!(hw.ptk, hw.air.ptk.as_ref().map(|p| p.tk));
+            assert_eq!(hw.trace, ["ptk"], "no group key again, the port stays as it is");
+            assert_eq!(sess.rx_mgmt_pn, 0);
+        }
+    }
+}
+
+#[test]
+fn a_failed_pairwise_rekey_ends_the_link() {
+    let (mut hw, mut sess) = connected(Sec::Psk);
+    hw.ptk_refused = true;
+    assert!(ptk_rekey(&mut hw, &mut sess, [1; 32]).is_some());
 }

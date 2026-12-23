@@ -188,7 +188,7 @@ suspect, not the note/take restart-bookkeeping this lane spent most of its time 
 checked twice, independently, and is not it).
 
 **Cross-machine data point**: the same 100 iterations under the same load recipe on x86_64/KVM (the
-`forain@172.16.149.179` laptop, post-a19267d) showed only **6/100 EINTR** (94/100 timedout) — much
+`user@192.0.2.179` laptop, post-a19267d) showed only **6/100 EINTR** (94/100 timedout) — much
 closer to the pre-a19267d aarch64/HVF rate than to post-a19267d aarch64/HVF's 61%. So the race's
 severity is also accelerator/arch-sensitive (HVF significantly worse than KVM here), which may be
 a useful clue about what kind of timing window is involved (scheduling granularity, vCPU exit

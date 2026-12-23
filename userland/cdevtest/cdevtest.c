@@ -428,14 +428,24 @@ static void open_cache_cases(void) {
         CHECK(chown("/dev/cdevtest-own", 0, 0) == 0);
         CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
         unlink("/dev/cdevtest-own");
-        /* dev_dyn_chmod: a registered device (evdev: root:input 0660 by default) follows chmod/chown of its node */
+        /* dev_dyn_chmod: a registered device follows chmod/chown of its node */
         struct stat ds;
+        if (stat("/dev/input/hotplug", &ds) == 0) {
+            mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
+            CHECK(chmod("/dev/input/hotplug", 0600) == 0);
+            CHECK(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            CHECK(chmod("/dev/input/hotplug", 0666) == 0);
+            CHECK(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(chown("/dev/input/hotplug", ou, og) == 0 && chmod("/dev/input/hotplug", om) == 0);
+        }
+        /* ... and a keyboard needs the login session on screen on top of the mode */
         if (stat("/dev/input/event0", &ds) == 0) {
             mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
             CHECK(chmod("/dev/input/event0", 0600) == 0);
             CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
             CHECK(chmod("/dev/input/event0", 0666) == 0);
-            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            { int kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK); CHECK(kfd >= 0); if (kfd >= 0) close(kfd); }
             CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
         }
         /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */

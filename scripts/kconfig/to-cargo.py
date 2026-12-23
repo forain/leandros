@@ -46,24 +46,8 @@ def declared_features():
     return feats
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["defconfig", "olddefconfig", "features"])
-    ap.add_argument("--arch", required=True, choices=["x86_64", "aarch64"])
-    ap.add_argument("--defconfig")
-    ap.add_argument("--config")
-    ap.add_argument("--out")
-    ap.add_argument("--kmod-list")
-    a = ap.parse_args()
-    kconf = load(a.arch)
-    if a.cmd == "defconfig":
-        kconf.load_config(a.defconfig)
-        kconf.write_config(a.out)
-        return
-    kconf.load_config(a.config)
-    if a.cmd == "olddefconfig":
-        kconf.write_config(a.out or a.config)
-        return
+def features(kconf):
+    """(cargo features, modules) of the loaded configuration."""
     declared = declared_features()
     feats, mods = [], []
     for sym in kconf.unique_defined_syms:
@@ -85,10 +69,33 @@ def main():
                 sys.exit("to-cargo.py: CONFIG_%s=m but there is no module crate modules/%s/Cargo.toml"
                          % (sym.name, mod))
             mods.append(mod)
+    return feats, mods
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["defconfig", "olddefconfig", "features"])
+    ap.add_argument("--arch", required=True, choices=["x86_64", "aarch64"])
+    ap.add_argument("--defconfig")
+    ap.add_argument("--config")
+    ap.add_argument("--out")
+    ap.add_argument("--kmod-list")
+    a = ap.parse_args()
+    kconf = load(a.arch)
+    if a.cmd == "defconfig":
+        kconf.load_config(a.defconfig)
+        kconf.write_config(a.out)
+        return
+    kconf.load_config(a.config)
+    if a.cmd == "olddefconfig":
+        kconf.write_config(a.out or a.config)
+        return
+    feats, mods = features(kconf)
     if a.kmod_list:
         with open(a.kmod_list, "w") as f:
             f.write("".join(m + "\n" for m in sorted(mods)))
     print(",".join(feats))
 
 
-main()
+if __name__ == "__main__":
+    main()

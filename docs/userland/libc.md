@@ -71,25 +71,15 @@ executable loads at its bias, a `PT_INTERP` interpreter is mapped at `INTERP_BAS
 `AT_ENTRY`. musl has **no** non-PIE dynamic executable — every dynamic program is
 `ET_DYN` + PIE — so biasing ordinary executables was required, not optional.
 
-Building that musl world on macOS had two traps worth recording:
-
-- The dynamic world compiles with clang against the merged sysroot and links with
-  `ld.lld` directly (`scripts/toolchain/dyn/musl-dyn-link.sh`); the retired zig toolchain
-  forced static linking and refused `-Wl,-dynamic-linker`.
-- The retired zig toolchain injected `libcompiler_rt`, whose *weak* `memcpy`/`memset`/libm symbols collide with
-  musl's strong ones; ld.lld then demoted the *winning* strong symbol to local hidden and
-  dropped it from `.dynsym`. The library looked structurally perfect and failed only at
-  run-time symbol resolution. musl is therefore built with a patched compiler-rt copy whose
-  colliding symbols are localised.
+Dynamic programs built here compile with clang against a sysroot of its own (`scripts/toolchain/dyn/sysroot.sh`) and link with
+`ld.lld` directly (`scripts/toolchain/dyn/musl-dyn-link.sh`).
 
 #### Alpine musl as the runtime libc
 
 The image's libc is unmodified Alpine
 `musl` package (the version and sha256 are pinned in `ports/alpine/<arch>.lock`; cached `.apk` under
 `~/.cache/leandros/apk/<arch>/`) and is owned by apk as a real package
-([ports.md](ports.md#live-root-apk)). The previous zig-built musl 1.2.5 libc (and its `LEANDROS_LIBC=zig` mode,
-`relink-libc.sh`, `dynlist-cc.sh`, `rtlib-shim`) was retired in 2026-11; the
-exported dynsym matched it, and `scripts/musl/alpine-parity.sh` (run by `build-all.sh`) fails
+([ports.md](ports.md#live-root-apk)). `scripts/musl/alpine-parity.sh` (run by `build-all.sh`) fails
 the build if the Alpine libc drifts from the golden list (`alpine-parity.<arch>.golden`;
 FUNC sizes are not compared, Alpine builds `-Os`). Layout:
 
@@ -102,16 +92,14 @@ FUNC sizes are not compared, Alpine builds `-Os`). Layout:
   `/usr/sbin/busybox.static cp /lib/ld-musl-<arch>.so.1.recovery /lib/ld-musl-<arch>.so.1`.
 
 `apk del musl` is refused; `musl` is pinned in
-`/etc/apk/world`, so any bump (edge, musl 1.2.6) needs the full test set. The build sysroot,
-the Firefox and git ports still apply the rewrite below (a parallel lane replaces them). Alpine's loader is
+`/etc/apk/world`, so any bump needs the full test set. Alpine's loader is
 stripped; install `musl-dbg` to symbolize it.
 
 Alpine's prebuilt packages link `libc.musl-<arch>.so.1`, which is now a symlink to Alpine's own
-loader, so the repackaged PipeWire, GStreamer, portal frontend and GPU Mesa stage ship their ELFs
+loader, so packages and the repackaged PipeWire and GStreamer ship their ELFs
 unmodified: no soname rewrite and no `libleandros_ssp.so.1` `DT_NEEDED` injection. The loader
 exports `__stack_chk_guard` (aarch64 GCC reads the canary from that global), and each of those
-build scripts fails if the Alpine `ld-musl` it builds against does not export it. The Firefox
-and git ports still rewrite to `libc.so` and add the shim until they move to vanilla apk packages.
+build scripts fails if the Alpine `ld-musl` it builds against does not export it.
 `libleandros_ssp.so.1` stays in the image because older in-tree binaries may `DT_NEEDED` it.
 
 ## Threading (pthreads)
@@ -136,18 +124,15 @@ deadlocked cosmic-comp — `userland/spawnwedge`), `CLONE_CHILD_CLEARTID` wakes 
 `FUTEX_WAIT_BITSET`'s timespec is an **absolute** deadline (Rust std's `park_timeout` uses
 it), and private futexes are keyed per process, not by address alone.
 
-### Thread exit and fork (October 2026 fixes)
+### Affinity and `memset`
 
-- **Exited threads are freed.** the old relibc never unmapped an exited thread's 1 MiB pthread stack or its TCB/TLS mapping, so every thread left two VMAs and about 1 MiB of address space behind (`pthreadtest churn 5000`: VMAs 208 to 10208 and VmSize 113 MB to 5.29 GB; after the fix 8 VMAs and 9544 kB, flat). The kernel was innocent. The review follow-up blocks all signals and disables cancellation before a thread exits (as musl's `pthread_exit` does), makes `pthread_detach` of an already-exited thread push it on the zombie list instead of blocking, and has a fork child forget the parent's zombie list.
-- **`fork()` holds the libc thread-map lock (historical, relibc).** `pthread::create` inserts into `OS_TID_TO_PTHREAD` (a futex mutex) after the clone; a fork from another thread at that moment gave the child a locked mutex and its first `pthread_create` hung forever. `fork` now takes the lock around the fork, and `epolltest churn 20 tfork` is in `regress`.
 - **Affinity.** `sched_getcpu`, `sched_setaffinity`/`getaffinity` and `waitid` exist in the libc, and the scheduler honours the mask (placement, wake CPU choice, EEVDF pick, load balance).
-- **Static musl `memset`** on aarch64: static binaries link Alpine's `libc.a`, whose `mem*` are musl's assembly versions (the retired zig toolchain's compiler_rt `memset` was a byte loop).
+- **Static musl `memset`** on aarch64: static binaries link Alpine's `libc.a`, whose `mem*` are musl's assembly versions.
 
 ## Limitations & open work
 
 - No in-tree crate is a shared library today; `scripts/build-userland.sh` emits static
-  binaries only. A Rust `libpam.so.0` replacing the C lock-screen shim would be a new build
-  shape ([../desktop/limitations.md](../desktop/limitations.md#login-and-privilege)).
+  binaries only.
 
 ## Code & tests
 

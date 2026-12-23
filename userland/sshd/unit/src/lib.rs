@@ -6,6 +6,27 @@ pub mod rpc;
 #[path = "../../src/sandbox.rs"]
 pub mod sandbox;
 
+// These use Linux system calls.
+#[cfg(target_os = "linux")]
+#[path = "../../src/access.rs"]
+pub mod access;
+#[cfg(target_os = "linux")]
+#[path = "../../src/accounts.rs"]
+pub mod accounts;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../../src/cgsession.rs"]
+mod cgsession;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../../../../lib/shadowhash/shadowhash.rs"]
+mod shadowhash;
+
+/// sshd's log (`main.rs`), for the modules above.
+pub fn log(msg: &str) {
+    eprintln!("{msg}");
+}
+
 #[cfg(test)]
 mod extra {
     use crate::userauth::*;

@@ -54,7 +54,7 @@ def main():
         except ValueError:
             continue
         name = r["bench"]
-        if r.get("case", "").startswith(("blk_", "udp_", "lo_", "fs_")):
+        if r.get("case", "").startswith(("blk_", "udp_", "lo_", "vnet_", "fs_")):
             name = r["case"] + "/" + name
         for k, v in r.items():
             if k not in SKIP and isinstance(v, (int, float)):

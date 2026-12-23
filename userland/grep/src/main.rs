@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn stdin_when_no_operand() {
         let p = plan("grep", &s(&["-c", "foo"]), &nodir);
-        assert_eq!(tail(&p), s(&["-c", "-e", "foo", "-"]));
+        assert_eq!(tail(&p), s(&["--include-zero", "-c", "-e", "foo", "-"]));
     }
     #[test]
     fn count_includes_zero() {

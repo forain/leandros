@@ -39,13 +39,11 @@ screen off the screen. `/bin/greeter-fake` drives it.
 `patches/0002-fakegreet-leandros.patch`
 was added during bring-up and is described after them.
 
-**1. `/proc/self/exe` is not executable here.** greetd re-executes itself to
+**1. `/proc/self/exe` was not executable when this patch was made** (it is now, as on Linux). greetd re-executes itself to
 create each session worker (`session/interface.rs`,
 `execv("/proc/self/exe", ["greetd", "--session-worker", <fd>])`). LeandrOS
-synthesises `/proc/self/exe` *inside `readlink(2)` only* — the VFS has no node
-for it (`servers/vfs/src/lib.rs`'s `gen_proc_self_content` has no `exe` branch),
-so `openat` and `execve` on that path both return `ENOENT`, and every session,
-greeter and user alike, would die at creation. The patch resolves the path with
+answered only `readlink(2)` on that path, so every session, greeter and user alike,
+died at creation. The patch resolves the path with
 `std::env::current_exe()` — which *is* that readlink, and returns the absolute
 path the kernel recorded at our own `execve` — before the fork, so a failure is
 a returned error rather than a panic in a child that cannot report one.
@@ -89,8 +87,8 @@ the greeter session runs as root and keeps the greeter account's runtime dir.
 `data/greetd.conf` → `/etc/greetd/greetd.conf`. The load-bearing settings:
 
 - **`vt = "none"`** — the only value that keeps greetd off the terminal path.
-  LeandrOS has no `/dev/tty0` and none of the `VT_*`/`KDSETMODE` ioctls; any
-  other value makes greetd exit during startup, before it binds its socket.
+  Virtual terminals were missing when the port was made, and the configuration has
+  stayed on `none`.
 - **`source_profile = true`** — greetd passes *none* of its own environment to a
   session; the environment is exactly what it pushed through `pam_putenv`. The
   `source_profile` wrapper (`sh -c '. /etc/profile; ... exec <cmd>'`) is the only
@@ -114,9 +112,8 @@ non-interactive `base-session`).
   datagram up to Linux's limit (`sk_sndbuf - 32` = 212960 bytes) goes through,
   and a larger one is `EMSGSIZE`, as on Linux. A multi-iovec `sendmsg`/`recvmsg`
   on a unix datagram socket now moves one datagram (scmtest `unix_dgram_sizes`).
-- **`prctl(PR_SET_PDEATHSIG)` silently does nothing.** The kernel's `sys_prctl`
-  accepts unknown options and returns 0. Sessions therefore do not get `SIGTERM`
-  when greetd dies; they have to be cleaned up some other way.
+- **`prctl(PR_SET_PDEATHSIG)` works** (it used to be ignored): sessions get `SIGTERM`
+  when greetd dies.
 - **Supplementary groups are real (since `fadbeb3b`, 2026-09-18).** `setgroups`
   and `getgroups` work (root only for `setgroups`, NGROUPS_MAX 32), the list is
   copied at fork and survives exec, so `initgroups` in greetd's session worker
@@ -141,8 +138,7 @@ non-interactive `base-session`).
 ## Bring-up on target (aarch64, 2026-08-08)
 
 Both halves reach a rendered COSMIC login screen. `/bin/greeter-fake` (fakegreet)
-and `/bin/greeter-real` (the daemon) produce the same screen; captures are in the
-lane's scratchpad. With the real daemon, typing `leandro`'s password makes the
+and `/bin/greeter-real` (the daemon) produce the same screen; with the real daemon, typing `leandro`'s password makes the
 greeter exit, greetd start the scheduled session, that session fail on the
 unstaged `/usr/bin/env`, and greetd bring a fresh greeter back — which is
 `SIGCHLD` being delivered to greetd's tokio signal stream, the port's largest
@@ -159,8 +155,7 @@ prompt under HVF) → `leandro`'s password typed through the emulated keyboard
 (HMP `sendkey`, one key per ~0.8 s; the field's dots lag the keys by 20 s or
 more, the keys are not lost) → greetd starts the uid-1000 session through
 `source_profile` → busd, cosmic-session, cosmic-comp → **the desktop paints**,
-panel and dock, within two minutes of Enter
-(`artifacts/iced2-lane/run4-aarch64-session-desktop-after-login.png`).
+panel and dock, within two minutes of Enter.
 
 What kept it from working was not the greeter, greetd, PAM or the GPU
 hand-over. The session compositor sat in `zbus::Connection::session()` with

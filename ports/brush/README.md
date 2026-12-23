@@ -81,6 +81,13 @@ from root's 0700 `/root` (where an SSH root login lands) made every command
 fail with EACCES; bash just runs the child in the inherited directory. The
 child now changes directory only when the process is not already there.
 
+`0006-export-assign-and-export-NAME-value-words-…`: `export` also assigns a
+`NAME=value` word that came out of an expansion.
+
+`0007-interp-run-a-pipeline-element-with-a-shell-of-its-ow…`: a compound command
+or function in a pipeline runs in a blocking task of its own, so the next command
+is spawned while it runs; a broken pipe ends it with status 141.
+
 `0007-interactive-a-late-cursor-position-reply-…`: before each prompt the
 line editor asks the terminal for the cursor position and crossterm gives up
 after 10 s. A terminal emulator still starting up on a loaded machine (first

@@ -1,6 +1,6 @@
 # M9 Lane O — live COSMIC validation of `afunix_listen_strict.patch` (TODO 10)
 
-Machine: Linux box `forain@172.16.158.150`, checkout `/home/forain/Projects/leandros`,
+Machine: Linux box `user@192.0.2.150`, checkout `~/Projects/leandros`,
 branch `main` at `a0325c6`. Nothing pushed to `origin`. Both stashes left untouched.
 
 **Verdict: LAND. Landed on the box's `main` as `3532c7b`. Not pushed.**
@@ -16,7 +16,7 @@ branch `main` at `a0325c6`. Nothing pushed to `origin`. Both stashes left untouc
   `f2fs-data1-<arch>.img` (`/tmp/m9o/mkfs-head-<arch>.log`, rc=0 both). This is the
   fresh starting state for the control double-run.
 - The COSMIC ship set is present on the box via the symlink
-  `~/code/leandros-artifacts -> /run/media/forain/samsung970pro512/leandros-siblings/leandros-artifacts`
+  `~/code/leandros-artifacts -> /mnt/disk/leandros-siblings/leandros-artifacts`
   (`m3-gl-stack/out/cosmic-comp-*`, `m6-session-bins/out/cosmic-*`,
   `m6-session-data/{shared,start-cosmic-leandros}`), so `mkfs-f2fs-populated.py`
   stages a complete session.

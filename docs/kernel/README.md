@@ -9,13 +9,13 @@ The LeandrOS kernel is a `no_std` Rust kernel for x86-64 and AArch64 built from 
    musl / musl programs ── Linux syscall numbers ── svc #0 / syscall
  ─────────────────────────────────────────────────────────────────────────
               kernel (EL1 / ring 0), IRQs masked for the whole syscall
-   kernel/src/syscall.rs  dispatcher: Linux personality + private 510..590
+   kernel/src/syscall.rs  dispatcher: Linux personality + private 510..591
         │                      │                         │
    sched (tasks, EEVDF,   ipc (ports, messages,     mm (buddy, slab, VMM,
    SMP, signals, futex,   sys_call reply ports)     demand paging, CoW,
    watchdog, kthreads)          │                   page cache, KVA)
                                 ▼
-   servers/* (vfs, f2fs, net, tty, drm, evdev, pipewire, xattr):
+   servers/* (vfs, fscore, f2fs, net, tty, drm, evdev, pipewire, xattr):
    port handlers called in the caller's context
         │
    drivers/* (virtio, PCI, xHCI/USB, SDHCI, framebuffer, …)
@@ -24,32 +24,32 @@ The LeandrOS kernel is a `no_std` Rust kernel for x86-64 and AArch64 built from 
    boot        (Limine / DTB / multiboot2 / ACPI parsing)
 ```
 
-The original architecture diagram drew the servers as a separate EL0 layer. That is the *design shape* — every server is reached only through a port and owns its state — but not the execution model: `vfs_server`, `f2fs_server`, `net_server`, `tty_server`, `drm_server`, `evdev_server`, `pipewire_server` and `xattr` are dependencies of the `kernel` crate ([kernel/Cargo.toml](../../kernel/Cargo.toml)), started in `init_task_main` under the heading "In-Kernel Servers" ([kernel/src/init.rs](../../kernel/src/init.rs)), and a message sent to a port with a registered handler runs that handler immediately, on the sender's kernel stack ([ipc.md](ipc.md#direct-handlers-servers-run-in-the-callers-context)). The reasons and consequences are in [servers/README.md](../servers/README.md#synchronous-in-caller-dispatch-rather-than-server-threads).
+The original architecture diagram drew the servers as a separate EL0 layer. That is the *design shape* — every server is reached only through a port and owns its state — but not the execution model: `vfs_server`, `f2fs_server`, `net_server`, `tty_server`, `drm_server`, `evdev_server`, `pipewire_server` and `xattr`, and the file systems on `servers/fscore` (`memfs`, `procfs`, `sysfs`, `overlay`, and optionally `xfs`, `fat`, `fuse`), are dependencies of the `kernel` crate ([kernel/Cargo.toml](../../kernel/Cargo.toml)), started in `init_task_main` under the heading "In-Kernel Servers" ([kernel/src/init.rs](../../kernel/src/init.rs)), and a message sent to a port with a registered handler runs that handler immediately, on the sender's kernel stack ([ipc.md](ipc.md#direct-handlers-servers-run-in-the-callers-context)). The reasons and consequences are in [servers/README.md](../servers/README.md#synchronous-in-caller-dispatch-rather-than-server-threads).
 
 ## Crate map
 
 | Crate | Path | Role |
 |---|---|---|
-| `kernel` | [kernel/src](../../kernel/src) | Entry points (`entry_x86_64.s`, `entry_aarch64.s`), `kernel_main`, kernel init task, syscall dispatcher (`syscall.rs`, ~11.8k lines), console, persistent log (`klog.rs`), power-off/reboot (`power.rs`), firmware loading (`firmware.rs`), boot self-tests (`ktest.rs`) |
+| `kernel` | [kernel/src](../../kernel/src) | Entry points (`entry_x86_64.s`, `entry_aarch64.s`), `kernel_main`, kernel init task, syscall dispatcher (`syscall.rs`, ~22k lines), console, persistent log (`klog.rs`), power-off/reboot (`power.rs`), firmware loading (`firmware.rs`), boot self-tests (`ktest.rs`) |
 | `mm` | [mm/src](../../mm/src) | Buddy allocator, slab, per-process `AddressSpace`/VMAs, demand paging, copy-on-write fork, page refcounts, shared page cache, kernel VA window (`ioremap`/`vmap`), IRQ-safe atomic pool |
-| `sched` | [sched/src](../../sched/src) | Tasks and the run queue (EEVDF), SMP dispatch, context switch, signals, futexes, clone/fork, credentials, CSPRNG, watchdog, lock profiling, user-copy fixups, kernel threads, sleeping locks, work queues, hrtimers |
+| `sched` | [sched/src](../../sched/src) | The task table and the per-CPU run queues (EEVDF), SMP dispatch, context switch, signals, futexes, clone/fork, credentials, CSPRNG, watchdog, lock profiling, user-copy fixups, kernel threads, sleeping locks, work queues, hrtimers |
 | `ipc` | [ipc/src](../../ipc/src) | Ports, the `Message` format, `Channel` |
 | `boot` | [boot/src](../../boot/src) | Limine response parsing, flattened device tree, multiboot2, ACPI (MADT, MCFG, FADT) |
 | `elf` | [elf/src](../../elf/src) | ELF64 loader (`load`, `load_lazy`), ET_EXEC and ET_DYN with a load bias, PT_INTERP |
 | `arch-x86_64` | [arch/x86_64/src](../../arch/x86_64/src) | GDT/TSS/IDT, LAPIC/x2APIC/IOAPIC, PAT, SYSCALL entry, TSC calibration, SMP trampoline, TLB shootdown, PS/2 keyboard |
 | `arch-aarch64` | [arch/aarch64/src](../../arch/aarch64/src) | Exception vectors, GICv2/GICv3, generic timer, MMU attributes, PSCI SMP, PL011 UART, PL031 RTC |
-| `kvm` | [kvm/src](../../kvm/src) | KVM ABI constants and capability answers, stage-2 tables, VMID allocator, vGIC/ITS model, dirty-ring logic, Spectre-BHB choice: pure logic with host tests. Linked only with Kconfig `KVM` (AArch64, default off); the glue is `kernel/src/kvm/`. See [kvm.md](kvm.md). |
+| `kvm` | [kvm/src](../../kvm/src) | KVM ABI constants and capability answers, stage-2 tables, VMID allocator, vGIC/ITS model, dirty-ring logic, Spectre-BHB choice: pure logic with host tests. Linked only with Kconfig `KVM` (built in on x86-64 by default, off on AArch64); the glue is `kernel/src/kvm/`. See [kvm.md](kvm.md). |
 | `capability` | [capability/src](../../capability/src) | A per-process capability-token table. **Not linked into the kernel**: it is a workspace member with no dependents. File-backed VMAs use their own `file_cap` tokens in `mm::vmm` instead. |
 
 Workspace-wide layout and the sibling repositories are in [overview/workspace-layout.md](../overview/workspace-layout.md).
 
 ## Pages in this section
 
-Core (this writer's pages):
+Core:
 
 - [Boot](boot.md) — Limine (base revision 6, never lower), direct DTB boot, EL2→EL1, HHDM, the order of `kernel_main`, and the hand-off to userspace `init`.
 - [Memory management](memory.md) — buddy and slab, `AddressSpace`/VMAs, demand paging, lazy copy-on-write fork, the unified page cache, tmpfs/memfd VMOs, W^X, user-copy accessors, and the `ENOMEM` sites.
-- [Scheduler and SMP](scheduler.md) — the global EEVDF run queue, dispatch, preemption, FP/SIMD policy, CPU bring-up and dense CPU indices, the tick watchdog, idle, affinity, the `Stopped` state, kernel threads and sleeping locks.
+- [Scheduler and SMP](scheduler.md) — the per-CPU EEVDF run queues, dispatch, preemption, FP/SIMD policy, CPU bring-up and dense CPU indices, the tick watchdog, idle, affinity, the `Stopped` state, kernel threads and sleeping locks.
 - [IPC](ipc.md) — ports, messages, `sys_call` reply ports, direct handlers, the `LIVE_BUCKETS` story, and auxv service discovery.
 - [System V IPC](sysvipc.md) — shared memory segments, semaphore sets and message queues: identifiers, permissions, namespaces, waiting, undo.
 - [System calls](syscalls.md) — the original native IPC ABI, the Linux personality, per-architecture numbers, the single path resolver, and errno conventions.
@@ -65,12 +65,13 @@ Process model (separate pages):
 - [Time and timers](time.md) — the monotonic clock, the tick grid, POSIX timers, `timerfd`, `nanosleep`.
 - [Namespaces, capabilities and sandboxing](namespaces.md) — user/PID/mount/UTS/IPC/cgroup namespaces, id maps, seccomp, cgroup v2, the ptrace gate, the Firefox sandbox.
 - [Loadable kernel modules](modules.md) — Kconfig Y/M/N, the module window and slots, the kapi export table, autoload, root on a module.
-- [KVM on AArch64](kvm.md) — `/dev/kvm` with the Linux ioctl ABI behind Kconfig `KVM`: the VHE host at EL2, stage 2 and S1PTW faults, the in-kernel vGIC and ITS, dirty logging and the dirty ring, guest MTE, migration, the Pi 5, the `kvmgate` suites.
+- [KVM](kvm.md) — `/dev/kvm` with the Linux ioctl ABI behind Kconfig `KVM`, on AArch64 and AMD SVM: the VHE host at EL2, stage 2 and S1PTW faults, the in-kernel vGIC and ITS, dirty logging and the dirty ring, guest MTE, migration, the Pi 5, the `kvmgate` suites.
+- [I2C and SMBus](i2c.md) — adapters, `/dev/i2c-N`, the Intel SMBus host.
 - [The event loop](event-loop.md) — `poll`/`select`/`epoll`, the poll wait channel, tagged and keyed wakes, the epoll ready list, readiness edges.
 
 ## Execution model in one paragraph
 
-Every CPU runs `scheduler_run_loop` on its own scheduler context and picks from **one shared run queue** ([scheduler.md](scheduler.md)). A task enters the kernel through `svc #0` or `syscall` and stays there **with interrupts masked** until it returns to user mode: kernel code is not preemptible except at explicit points (`yield_now`, a blocking primitive's commit, or an `irq_window()` that briefly unmasks to take a pending tick). Every kernel `spin::Mutex` is therefore an IRQ-off spinlock, which is why a deadlock is silent and why the per-CPU tick watchdog and `lockwatch` exist ([scheduler.md](scheduler.md#per-cpu-tick-watchdog)). Server handlers, page-fault service and filesystem reads all run on the calling task's 128 KiB kernel stack, so its depth is policed at build time and checked on every syscall return ([invariants.md](invariants.md#kernel-stacks-are-128-kib-guarded-and-policed)).
+Every CPU runs `scheduler_run_loop` on its own scheduler context and picks from **its own run queue**, stealing from the others when that is empty ([scheduler.md](scheduler.md)). A task enters the kernel through `svc #0` or `syscall` and stays there **with interrupts masked** until it returns to user mode: kernel code is not preemptible except at explicit points (`yield_now`, a blocking primitive's commit, or an `irq_window()` that briefly unmasks to take a pending tick). Every kernel `spin::Mutex` is therefore an IRQ-off spinlock, which is why a deadlock is silent and why the per-CPU tick watchdog and `lockwatch` exist ([scheduler.md](scheduler.md#per-cpu-tick-watchdog)). Server handlers, page-fault service and filesystem reads all run on the calling task's 128 KiB kernel stack, so its depth is policed at build time and checked on every syscall return ([invariants.md](invariants.md#kernel-stacks-are-128-kib-guarded-and-policed)).
 
 ## Other kernel services
 

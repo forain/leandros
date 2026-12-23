@@ -26,10 +26,15 @@ this page.
 | `loadkmap` | Loads a console keymap (kbd's `loadkeys -b` format) into the kernel with `KDSKBENT`; init runs it for `KEYMAP=` in `/etc/vconsole.conf` ([ports/kbd-keymaps](../../ports/kbd-keymaps/README.md)) |
 | `xattr-util` | Get/set/list/remove extended attributes and POSIX ACLs |
 | `tput` | Terminal capability query |
-| `dbusprobe` | A raw-wire D-Bus client for `ListActivatableNames`, `StartServiceByName`, implicit activation and busd's `ServiceUnknown` fast path — there is no `busctl`/`dbus-send` in the image |
+| `dbusprobe` | A raw-wire D-Bus client for `ListActivatableNames`, `StartServiceByName`, implicit activation and busd's `ServiceUnknown` fast path (for scripts there is `busctl`, below) |
 | `hello` | Minimal "Hello, world!" demonstration of leandros-libc |
 | `leandros-install` | The privileged installer backend; the installer GUI drives it through `sudo` ([installer.md](installer.md)) |
-| `sshd` | The SSH server, `/usr/sbin/sshd`, built on [russh](https://github.com/warp-tech/russh) (std + tokio, static musl). Started by init, listens on `0.0.0.0:22` ([below](#sshd)) |
+| `sshd` | The SSH server, `/usr/sbin/sshd`, built on [russh](https://github.com/warp-tech/russh) (std + tokio, static musl). Started by runit, listens on port 22 ([below](#sshd)) |
+| `dmesg`, `kexec`, `serrx` | the kernel log; loads and starts another kernel through `kexec_file_load`; receives a file over the serial console |
+| `kmod`, `modprobe`, `rmmod`, `insmod`, `lsmod`, `modinfo`, `depmod` | Linux-compatible module tools, one binary; `kmodctl` is the older front end ([../kernel/modules.md](../kernel/modules.md)) |
+| `espctl` | Kernel updates on the EFI system partition with a trial entry that falls back by itself |
+| `wdtd`, `klogpersist` | the `/dev/watchdog` feeder; copies the kernel log to `/var/log/klog.persist` |
+| `wifiscan`, `brcmfctl` | shell scripts for WLAN scans and the Pi's WLAN chip |
 
 Most link `leandros-libc` and are static `ET_EXEC` images ([libc.md](libc.md)).
 
@@ -43,7 +48,7 @@ supervises:
 
 - **the graphical login**: `/bin/sh /bin/greeter-real` (greetd and the COSMIC chain), unless
   `/etc/leandros/text-login` exists or `/bin/greetd` is absent. Its stdout/stderr go through a
-  pipe to a logger child that writes `/var/log/greetd.log` and rotates it at 8 MiB (a
+  pipe to a logger child that writes `/var/log/greetd.log` and rotates it at 4 MiB (a
   `cosmic-panel` once spun on a dead Wayland connection and wrote 8.4 M lines, over a gigabyte,
   before the guest died). Respawns back off 3, 6, 12, 24, then 30 s, drop back to 3 s once a
   chain has stayed up for 60 s, and stop after 20 consecutive short-lived runs. Exit 78 from
@@ -53,10 +58,14 @@ supervises:
   controlling terminal, respawned like agetty, with a quick-failure cap so an unopenable node
   cannot become a fork storm.
 
+When `/bin/login` cannot be started, the getty tries again after a few seconds. `init.shell=1` on the
+kernel command line gives a root shell in that case, to repair an image.
+
 A **memory-pressure guard** samples `MemAvailable` (every 2 s, every 250 ms when close to the
 floor of max(96 MiB, RAM/10) or falling fast) and, when it stays below the floor, `SIGKILL`s
 the process with the largest resident set on the graphical side — never init, the serial
-session or the logger, and the compositor or greetd's worker only as a last resort — as the
+and VT sessions, the logger, sshd or the shell of a remote login (up to 64 MiB; what that shell
+starts is a candidate like any other), and the compositor or greetd's worker only as a last resort — as the
 kernel OOM killer and systemd-oomd would. After three victims in one episode it kills greetd,
 whose exit sweeps the tree and respawns the login under the usual backoff. This contains, rather
 than fixes, an unbounded output queue in cosmic-session's launch-pad.
@@ -79,9 +88,9 @@ the session id, and every publickey/certificate login has its raw signature re-v
 against that session id (`src/userauth.rs`) before the authorized_keys check. SHA-1 `ssh-rsa` publickey signatures are refused (as OpenSSH 8.8+ does by default); use `rsa-sha2-256`/`rsa-sha2-512`. This is the
 reason the monitor can trust the unprivileged child: it cannot vouch for a login the client never signed.
 
-- **Start.** init starts it at boot when `/usr/sbin/sshd` exists, unless
-  `/etc/ssh/sshd_not_to_be_run` exists or the kernel command line has `sshd=0`. It runs in
-  its own session; init restarts it with a 1, 2, 4, 8, 16 s backoff and gives up after five
+- **Start.** runit starts it at boot (`/etc/service/sshd`) when `/usr/sbin/sshd` exists, unless
+  `/etc/ssh/sshd_not_to_be_run` exists or the kernel command line has `sshd=0`. Without runit
+  init starts it itself, restarts it with a 1, 2, 4, 8, 16 s backoff and gives up after five
   exits within 60 s. It logs to `/var/log/sshd.log`.
 - **Per-connection process.** `ps` shows `sshd-preauth` until the client authenticates and
   `sshd-net` after. The listener enforces `MaxStartups` (a connection counts until its
@@ -98,7 +107,7 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
 - **Configuration.** `/etc/ssh/sshd_config` uses an OpenSSH keyword subset: `Port`,
   `ListenAddress`, `HostKey`, `PermitRootLogin`, `PasswordAuthentication`,
   `PubkeyAuthentication`, `PermitEmptyPasswords no`, `AuthorizedKeysFile`, `MaxAuthTries`,
-  `LoginGraceTime`, `PermitUserEnvironment` (default `no`), `MaxStartups` (`start:rate:full`, default `10:30:100`: unauthenticated connections beyond `start` are dropped with rising probability, all beyond `full`), `Subsystem sftp`, `SetEnv NAME=value ...` (variables set in every session; the session environment is built in OpenSSH's order: `AcceptEnv` client variables, then a key's `environment=`, then `~/.ssh/environment` (both only with `PermitUserEnvironment yes`), then `SetEnv` wins over all). `sshd -t` checks the file and the key.
+  `LoginGraceTime` (`90`, `2m`, `1h30m`), `PermitUserEnvironment` (default `no`), `MaxStartups` (`start:rate:full`, default `10:30:100`: unauthenticated connections beyond `start` are dropped with rising probability, all beyond `full`), `Subsystem sftp`, `SetEnv NAME=value ...` (variables set in every session; the session environment is built in OpenSSH's order: `AcceptEnv` client variables, then a key's `environment=`, then `~/.ssh/environment` (both only with `PermitUserEnvironment yes`), then `SetEnv` wins over all). `sshd -t` checks the file and the key. A value of `LoginGraceTime`, `MaxAuthTries` or `MaxStartups` that cannot be read is logged and the default stays.
   Also `AllowTcpForwarding yes|all|no|local|remote` (`local` = `-L`/`-D`, `remote` = `-R`; combined with
   the key's `no-port-forwarding`, the most restrictive wins), `ForceCommand` (wins over a key's
   `command=`; the client's command goes to `SSH_ORIGINAL_COMMAND`; `internal-sftp` allows only the sftp
@@ -106,9 +115,21 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
   `LocalPort`, or `all`; comma pattern lists with `*`/`?` and `!` negation, CIDR for `Address`) are
   evaluated per connection once the login name is known and may set `PasswordAuthentication`,
   `PubkeyAuthentication`, `PermitRootLogin`, `AllowTcpForwarding`, `ForceCommand`,
-  `PermitUserEnvironment`, `AuthorizedKeysFile` and `DevPasswordAuthentication` (other keywords
-  inside a block are logged and ignored; `X11Forwarding`/`Banner` do not exist here). A matching
+  `PermitUserEnvironment`, `AuthorizedKeysFile`, `DevPasswordAuthentication`, `DisableForwarding`, `RevokedKeys` and the four access lists. A matching
   block overrides the global section; among matching blocks the first value of a keyword wins.
+- **Who may log in.** `AllowUsers`, `DenyUsers`, `AllowGroups` and `DenyGroups` work as in OpenSSH (`*`/`?`
+  patterns, `USER@HOST` with an address pattern or CIDR, several lines add up, the lists of a matching `Match`
+  block replace the global ones), and so does `DisableForwarding`. Of any other repeated keyword the first value counts.
+  A keyword this server does not implement is logged and ignored only when that lets nobody in
+  (`X11Forwarding`, `UsePAM`, `Banner`, `Ciphers`, ...). With an unknown keyword, or one that restricts access and is not
+  implemented (`AuthenticationMethods`, `ChrootDirectory`, `PermitTTY no`, an `Include` that names a file, ...), `sshd` runs but
+  refuses every login, or inside a `Match` block those the block applies to, and says the line on the console and in
+  `/var/log/sshd.log`. OpenSSH does not start in that case; here a changed file takes effect with the next connection,
+  without a restart. `sshd -t` prints the lines and exits with 1 (`src/access.rs`).
+- **Development passwords.** A password equal to the user name is accepted only in an image built for a virtual
+  machine (`DevPasswordAuthentication local`, the default). `build-all.sh` marks its QEMU disk image with
+  `leandros.vmimage=1` on the kernel command line; USB, Raspberry Pi and EC2 images and installed systems have no mark,
+  whatever network they are on. There, use a key or set a password.
 - **User certificates.** `ssh-*-cert-v01@openssh.com` user certificates (ed25519, ecdsa, rsa) are accepted
   when signed by a CA listed in `TrustedUserCAKeys` (principal must include the login name) or by
   a `cert-authority` key in the user's `authorized_keys` (the line may carry `principals="a,b*"`,
@@ -122,7 +143,8 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
   `StreamLocalBindUnlink`) follow OpenSSH.
 - **Authentication.** Passwords are checked against `/etc/shadow` in the system's
   sha512-crypt `$6$` format (legacy `$sha256$` fields still verify and are rewritten to `$6$rounds=65536` on the next successful login, atomically via `/etc/shadow.sshd-new` + rename), as `/bin/login` checks them. `keyboard-interactive` is offered with one hidden `Password:` prompt and the same checks as `password` (sshd implements the conversation itself; it does not load `pam-leandros`). Public keys come from
-  `~/.ssh/authorized_keys`, with OpenSSH's StrictModes ownership and mode checks. Key options `from=` (globs, `!`
+  `~/.ssh/authorized_keys`, with OpenSSH's StrictModes ownership and mode checks. Key and principals files are opened with the user's identity
+  and must be regular files of at most 1 MiB. Key options `from=` (globs, `!`
   negation, CIDR), `command=` (forced command; the client's command goes to
   `SSH_ORIGINAL_COMMAND`; sftp is refused), `no-pty`, `no-port-forwarding`, `restrict`, `permitopen="host:port"`, `permitlisten="[host:]port"`, `expiry-time="YYYYMMDD[HHMM[SS]][Z]"` (UTC) and `environment="N=v"` (only with `PermitUserEnvironment yes`) are
   enforced; a line with any other option is skipped, never half-applied. root may log in with a key but not with a password
@@ -150,7 +172,7 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
 | User | Password | uid | Home | Groups |
 |---|---|---|---|---|
 | `root` | `root` | 0 | `/root` | — |
-| `leandro` | `leandro` | 1000 | `/home/leandro` | `audio`, `video`, `input` |
+| `leandro` | `leandro` | 1000 | `/home/leandro` | `wheel`, `audio`, `video`, `input`, `netdev`, `bluetooth` |
 
 plus the system account `cosmic-greeter` (uid 990, shell `/bin/false`, in `video` and
 `input`). The `/etc/shadow` format is sha512-crypt `$6$` (`rounds=65536`), verified by
@@ -158,7 +180,7 @@ plus the system account `cosmic-greeter` (uid 990, shell `/bin/false`, in `video
 [userland/login](../../userland/login/src/main.rs) and sshd, and by Alpine's `pam_unix` for sudo, su and
 greetd; a legacy `$sha256$<salt>$<hex>` field still verifies in `login` and sshd and is rewritten on the
 next successful login (`shadowfix` converts the development ones at boot, since PAM cannot verify
-them, see [security.md](../servers/security.md#etcshadow)). There is no `crypt(3)` and no `passwd(1)` to change
+them, see [security.md](../servers/security.md#etcshadow)). There is no `passwd(1)` to change
 a password.
 
 `login` reads the username and password (without echoing itself on a pty, where the line
@@ -174,7 +196,7 @@ discipline already echoes), sets the account's supplementary groups before dropp
 [brush](https://github.com/reubeno/brush) is the bash-compatible Rust shell and the interactive
 default: `/bin/brush`, hardlinked as `/bin/sh`, the login shell of every account, and the
 interpreter for every launcher script. It has working job control (`^Z`, `fg`, `bg`, `jobs`,
-`kill %n`, `cmd &` with a real `$!`). It is upstream `e46b4ae` plus six LeandrOS patches
+`kill %n`, `cmd &` with a real `$!`). It is upstream `e46b4ae` plus eight LeandrOS patches
 ([ports.md](ports.md#brush)). Two brush behaviours shape every script in the tree: its exec
 search does not fall through `PATH` entries (`/usr/bin` → `/bin`), so scripts name binaries by
 absolute path; and a background job whose first command is a builtin or a loop has no pid, as
@@ -200,10 +222,10 @@ leandros-libc.
 | `btm` / `bottom` | sibling `../bottom-leandros` | system monitor, static musl |
 | `mkfs.fat`, `mkfs.xfs` | Alpine `dosfstools` and `xfsprogs` | vanilla packages for disks-rs ([ports.md](ports.md#disks-rs-mkfsfat-and-mkfsxfs)) |
 | `disktester` | sibling `../disks-rs` | AerynOS's provisioning tester, unmodified |
-| `gpuprobe` | the Mesa GPU stage | reports virtio-gpu capsets and creates a real GBM + EGL context; `/bin/gpu-env` decides the renderer from it |
+| `gpuprobe` | [ports/gputests](../../ports/gputests) | reports virtio-gpu capsets and creates a real GBM + EGL context; `/bin/gpu-env` decides the renderer from it |
 | `git`, `less`, `nano`, `sftp-server` | vanilla Alpine packages ([lock](../../ports/alpine/)) | Alpine's git (https through libcurl/OpenSSL), its pager, an editor (`/etc/gitconfig` sets `core.editor = nano`) and OpenSSH's sftp server. `git`, `git-upload-pack`, `git-receive-pack`, `git-upload-archive`, `less` and `nano` are also in `/bin`, because the console login's `PATH` is `/bin` |
-| `su`, `sudo` | [ports/sudo-rs](../../ports/sudo-rs/README.md) | sudo-rs v0.2.15, set-user-ID root; `/etc/sudoers` lets `root` and `%wheel` run anything ([security](../servers/security.md#su-and-sudo)) |
-| `kmscube` | [ports/gl-stack](../../ports/gl-stack/NOTES.md) | the first dynamic `ET_DYN` + `PT_INTERP` binary; a KMS/GL smoke test |
+| `su`, `sudo` | [ports/sudo-rs](../../ports/sudo-rs/README.md) | sudo-rs, set-user-ID root; `/etc/sudoers` lets `root` and `%wheel` run anything ([security](../servers/security.md#su-and-sudo)) |
+| `kmscube` | vanilla Alpine package | a KMS/GL smoke test |
 
 The image ships ripgrep as `rg` (vanilla Alpine package), and `grep`, `egrep` and `fgrep` are a thin shim over it ([`userland/grep`](../../userland/grep), host-tested); `grep -c` prints `0` (and `file:0` for every file) when nothing matches, like GNU grep, because the front end passes `--include-zero` to rg; regress checks `-c` and `-v -c` counts and the `-q`/`-l`/missing-file exit codes; `pi-sync` refuses to update a Pi root that lacks rg, grep or dmesg. `busctl` (from [ports/sysbus](../../ports/sysbus): `busctl call`, `--user`/`--system`, `-q`, the usual signature characters) is staged at `/usr/bin/busctl` and is how scripts drive login1, PipeWire's volume path and the like. `leandros-sysbus power <PowerOff|Reboot|Halt|Can*>` is the login1 client behind a regular user's `poweroff`. Other additions since the last survey: `netctl metric` and `netctl watch --stamp` ([../servers/netctl.md](../servers/netctl.md)), the netlink and local-UDP regression programs `netlinktest` and `udpselftest` ([../servers/networking.md](../servers/networking.md)), `btd`, `btctl` and `bthid` for Bluetooth ([../servers/bluetooth.md](../servers/bluetooth.md)), and `kmodctl` for loadable kernel modules. Scripts that run in the guest may rely on `grep`, but still not on `awk` or `sed` beyond what uutils provides.
 
@@ -241,10 +263,11 @@ real argv from `/proc/<pid>/cmdline`, or `[comm]` for kernel threads. The simple
 | COSMIC (`cosmic-comp`, `cosmic-session`, `cosmic-panel`, `cosmic-term`, `cosmic-settings`, `cosmic-launcher`, …) | the desktop | [../desktop/README.md](../desktop/README.md) |
 | `greetd`, `fakegreet` | the login daemon and its protocol harness | [../desktop/login.md](../desktop/login.md) |
 | `busd`, `leandros-sysbus`, `pop-launcher`, xdg-desktop-portal, PipeWire | session services | [../desktop/session.md](../desktop/session.md) |
-| `firefox` | Firefox 136 from Alpine, hardware WebRender on virgl | [ports.md](ports.md#firefox) |
+| `firefox` | Firefox from Alpine, hardware WebRender | [ports.md](ports.md#firefox) |
 | `doom` | doomgeneric, as a Wayland client under COSMIC or on KMS/fbdev on a text VT | [ports.md](ports.md#doom) |
 | `mame` | MAME with a LeandrOS OSD | [ports.md](ports.md#mame) |
-| `leandros-applet`, `wl-globals` | the panel's stand-in clock; a `wl_registry` dumper for every Wayland socket (measurement only) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| `wl-globals` | a `wl_registry` dumper for every Wayland socket (measurement only) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| `podman` | containers, root and rootless | [containers.md](containers.md) |
 
 ## Regression tests
 
@@ -256,7 +279,7 @@ architectures: `vfstest`, `f2fstest`, `permtest`, `privtest`, `memtest`, `uptrte
 `evsplit`. The table of what each covers, how to run them, and the rules for trusting a result
 are in [../development/testing.md](../development/testing.md).
 
-`nettest` and `udptest` are single C files built both for the guest (clang static musl) and
+`nettest` (Rust) and `udptest` (C) are built both for the guest (static musl) and
 for a Linux host, so the two runs' result lines can be diffed — Linux is the oracle.
 
 ## Limitations & open work
@@ -273,9 +296,9 @@ for a Linux host, so the two runs' result lines can be diffed — Linux is the o
 | [scripts/build-all.sh](../../scripts/build-all.sh) | sibling and port builds (`build_brush`, `build_coreutils`, `build_bottom`, …) |
 | [scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py) | what is installed where, accounts, hardlinks |
 
-## Service supervision (December 2026)
+## Service supervision
 
-`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd` runs under it, and the farm's daemons are stub services. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
+`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd`, `utmpd`, `bthid` and the Wi-Fi connect stamper (`netctl-watch`) run under it, and the farm's daemons are stub services. `init` starts a daemon itself only when runit does not own it: no runit in the image, `svc=0`, or a `down` file in the service directory. `btd` (started when `/dev/hci0` appears), `klogpersist` and `wdtd` (both exit when there is nothing to do) stay with `init`; removing their `down` file hands them over. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
 
 ## See also
 

@@ -171,6 +171,71 @@ class Firmware(Base):
         self.assertIn("is gone too", str(c.exception))
 
 
+class Upstream(Base):
+    """A file of the linux-firmware tree: git.kernel.org, else the GitLab mirror, else the release archive."""
+    KERNEL, LAB, ARC = "/k/amd/a.bin?h=20261124", "/m/20261124/amd/a.bin", "/a/20261124.tar.xz"
+
+    def setUp(self):
+        super().setUp()
+        self.old = (fw.UPSTREAM, fw.MIRROR, fw.ARCHIVE, fw.LICCACHE, fw.read_lock)
+        fw.UPSTREAM, fw.MIRROR, fw.ARCHIVE = self.url + "/k", self.url + "/m", self.url + "/a/%s.tar.xz"
+        fw.LICCACHE = os.path.join(self.td.name, "up")
+
+        def read_lock():
+            return "edge", {}
+        read_lock.files = {("x86_64", "b.bin"): (SHA, self.url + "/k/b.bin?h=20260101")}
+        read_lock.lics = {("20260101", "LICENCE.x"): SHA}
+        fw.read_lock = read_lock
+
+    def tearDown(self):
+        fw.UPSTREAM, fw.MIRROR, fw.ARCHIVE, fw.LICCACHE, fw.read_lock = self.old
+        super().tearDown()
+
+    def get(self, want=SHA):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return fw.http_get(self.url + self.KERNEL, want)
+
+    @staticmethod
+    def archive(**files):
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w:xz") as t:
+            for n, data in files.items():
+                m = tarfile.TarInfo("linux-firmware-20261124/" + n.replace("__", "/").replace("_bin", ".bin"))
+                m.size = len(data)
+                t.addfile(m, io.BytesIO(data))
+        return b.getvalue()
+
+    def test_first_source(self):
+        Handler.files = {self.KERNEL: GOOD}
+        self.assertEqual(self.get(), GOOD)
+        self.assertEqual(Handler.log, [self.KERNEL])
+
+    def test_refused_takes_the_mirror(self):
+        Handler.files = {self.KERNEL: 403, self.LAB: GOOD}
+        self.assertEqual(self.get(), GOOD)
+
+    def test_another_file_is_never_used(self):
+        """A 200 with something else (a page for browsers) goes on to the next source, and is an error when that was the last."""
+        Handler.files = {self.KERNEL: EVIL, self.LAB: GOOD}
+        self.assertEqual(self.get(), GOOD)
+        Handler.files = {self.KERNEL: EVIL, self.LAB: EVIL}
+        with self.assertRaises(SystemExit) as c:
+            self.get()
+        self.assertIn("wrong file", str(c.exception))
+
+    def test_archive_is_read_once(self):
+        Handler.files = {self.KERNEL: 403, self.LAB: 403, self.ARC: self.archive(amd__a_bin=GOOD, b_bin=EVIL, c_bin=EVIL)}
+        self.assertEqual(self.get(), GOOD)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(fw.from_archive("20261124", "b.bin"), EVIL)       # the lock names it: kept in the same pass
+        self.assertEqual(Handler.log.count(self.ARC), 1)
+        self.assertFalse(os.path.exists(os.path.join(fw.LICCACHE, "20261124", ".archive", "c.bin")))
+
+    def test_not_in_the_tree(self):
+        self.assertIsNone(self.get())
+        self.assertEqual(Handler.log, [self.KERNEL])
+
+
 class Check(Base):
     def check(self, files, want):
         Handler.files = files
@@ -540,6 +605,49 @@ class Generated(Base):
             self.assertIn("rm -f apkpkgs-gen-x86_64-%d" % os.getpid(), f.read())
 
 
+class Records(unittest.TestCase):
+    """Records of /lib/apk/db/installed against what apk 3.0.11 wrote for the same members (shadow-subids, tzdata)."""
+
+    def stanza(self, members, **kw):
+        def gz(entries):
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode="w", format=tarfile.PAX_FORMAT) as t:
+                for name, data, more in entries:
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    for k, v in more.items():
+                        setattr(ti, k, v)
+                    t.addfile(ti, io.BytesIO(data))
+            return gzip.compress(b.getvalue())
+        with tempfile.NamedTemporaryFile(suffix=".apk") as f:
+            f.write(gz([("sig", b"", {})]) + gz([(".PKGINFO", b"pkgname = t\npkgver = 1-r0\narch = x86_64\n", {})]) + gz(members))
+            f.flush()
+            return lk.apkdb.apk_stanza(f.name, **kw).decode().split("\n")
+
+    def test_hard_link_has_the_hash_of_its_target(self):
+        got = self.stanza([("z/Abidjan", b"zone", {}), ("z/Accra", b"", {"type": tarfile.LNKTYPE, "linkname": "z/Abidjan"}),
+                           ("z/Link", b"", {"type": tarfile.SYMTYPE, "linkname": "Accra", "mode": 0o777})])
+        sums = {got[i][2:]: next(x for x in got[i:] if x.startswith("Z:")) for i in range(len(got)) if got[i].startswith("R:")}
+        self.assertEqual(sums["Accra"], sums["Abidjan"])
+        self.assertEqual(sums["Abidjan"], "Z:" + lk.apkdb._b64sha1(b"zone"))
+        self.assertEqual(sums["Link"], "Z:" + lk.apkdb._b64sha1(b"Accra"))
+        self.assertNotIn("f:x", got)
+
+    def test_mode_of_the_image(self):
+        got = self.stanza([("sbin/unix_chkpwd", b"elf", {"mode": 0o2755, "gid": 42}), ("sbin/x", b"elf", {"mode": 0o2755, "gid": 42})],
+                          modes={"/sbin/unix_chkpwd": 0o4755})
+        self.assertEqual(got[got.index("R:unix_chkpwd") + 1], "a:0:0:4755")
+        self.assertEqual(got[got.index("R:x") + 1], "a:0:42:2755")
+
+    def test_capabilities(self):
+        cap = bytes.fromhex("0100000240000000000000000000000000000000").decode("utf-8", "surrogateescape")
+        got = self.stanza([("bin/newgidmap", b"elf", {"mode": 0o755, "pax_headers": {"SCHILY.xattr.security.capability": cap}}),
+                           ("bin/plain", b"elf", {"mode": 0o755})])
+        self.assertIn("a:0:0:755:Q1LAjYo6BkscfVNwuBGd4r6T2QIgM=", got)
+        self.assertIn("a:0:0:755", got)
+        self.assertLess(got.index("f:x"), got.index("F:bin"))      # the image has no attributes: apk audit must know
+
+
 class Versions(unittest.TestCase):
     def test_order(self):
         """Results of `apk version -t`."""
@@ -750,6 +858,24 @@ class Follow(Base):
                      entry("zlib", "2.0", prov="so:libz.so.2=2.0"), entry("viewer", "1.1", "so:libLLVM.so.23.2"),
                      entry("mesa-leandros", "1.0", "so:libLLVM.so.23.1", repo="leandros")])
 
+    def test_own_packages_against_the_index(self):
+        """`own` sees a soname Alpine moved on from, also in one of our packages that no lock names, before any image build."""
+        def index(av):
+            self.alpine([entry("app", "1.0"), entry("libav", av, prov="so:libavutil.so.%s=%s" % (av, av)),
+                         entry("ffmpeg-leandros", "8.0", "so:libavutil.so.60 so:libheld.so.1 app>=1.0", repo="leandros")])
+        self.write("held", "so:libheld.so.1\n")
+        self.lock([("app", "1.0", "main")])
+        index("60")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pins.cmd_own(False), 0)
+        index("61")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pins.cmd_own(False), 1)
+        for a in self.ARCHS:
+            self.assertIn("own package behind: ffmpeg-leandros 8.0 needs so:libavutil.so.60, Alpine has so:libavutil.so.61 (libav 61); "
+                          "rebuild it in forain/leandros-apk (%s)" % a, out.getvalue())
+        self.assertNotIn("libheld", out.getvalue())
+
     def test_own_package_behind_a_soname_bump(self):
         """The provider of the old soname stays, with what it needs itself, and so does the Alpine package that moved on."""
         self.llvm()
@@ -872,6 +998,7 @@ class Follow(Base):
         self.alpine(self.BASE + [entry("gen", "1.1")])
         self.assertEqual(self.ensure()[0], 0)
         self.assertEqual(lk.read_privlock("x86_64")["gen"]["ver"], "1.1")
+
     def test_container_ports_follow_the_image(self):
         """A port's package moves with Alpine, one the image has too stays at the image's version (held back here), and each group
         gets its own closure. Of two equal providers the higher version is taken, a virtual name finds its package."""

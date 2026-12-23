@@ -25,7 +25,7 @@ fn vht_cap_ie_matches_8265() {
 
 #[test]
 fn vht_op_center80() {
-    // 'Anvara 5G': primary 40, 80 MHz centred on 42.
+    // 'HomeAP 5G': primary 40, 80 MHz centred on 42.
     let op = parse_vht_op(&[1, 42, 0, 0xfc, 0xff]).unwrap();
     assert_eq!(op.center80(40), Some(42));
     assert_eq!(op.center80(36), Some(42));

@@ -36,6 +36,9 @@
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
+ *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
+ *                        a new id each time, kept by orphans, changed with
+ *                        CAP_AUDIT_CONTROL only, and by the task itself only
  *   syscall_path_trace   /proc/syscall_trace_pid <tgid> logs [SCTRACE] path lines
  * lifetime:
  *   clone3_exit_signal   clone3 exit_signal SIGUSR1: the parent gets SIGUSR1
@@ -3082,6 +3085,68 @@ static void synth_reap(void) {
     else pass(n);
 }
 
+static long long read_id(const char *path) {
+    char b[32]; int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+    if (n <= 0) return -2;
+    b[n] = 0;
+    return strtoll(b, NULL, 10);
+}
+/* 0, or the errno. */
+static int write_id(const char *path, const char *v) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return errno;
+    int e = write(fd, v, strlen(v)) == (ssize_t)strlen(v) ? 0 : errno;
+    close(fd);
+    return e;
+}
+#define LOGINUID "/proc/self/loginuid"
+#define SESSIONID "/proc/self/sessionid"
+static void login_session(void) {
+    const char *n = "login_session";
+    const long long unset = 4294967295LL;
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int p[2];
+    if (pipe(p)) { fail(n, "pipe"); return; }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        int bad = 0;
+        if (write_id(LOGINUID, "1000") || read_id(LOGINUID) != 1000) bad |= 1;
+        long long a = read_id(SESSIONID);
+        if (write_id(LOGINUID, "1000")) bad |= 2;
+        long long b = read_id(SESSIONID);
+        if (a <= 0 || b <= 0 || a == unset || b == unset || a == b) bad |= 4;
+        if (write_id(LOGINUID, "x") != EINVAL || write_id(LOGINUID, "4294967296") != EINVAL) bad |= 8;
+        char other[64]; snprintf(other, sizeof other, "/proc/%d/loginuid", (int)getppid());
+        if (write_id(other, "1000") != EPERM) bad |= 16;
+        if (open(SESSIONID, O_WRONLY) >= 0) bad |= 32;
+        pid_t c = fork();
+        if (c == 0) {
+            if (fork()) _exit(0);
+            /* an orphan with a session and credentials of its own */
+            setsid();
+            if (setgid(1000) || setuid(1000)) bad |= 64;
+            for (int i = 0; i < 200 && getppid() != 1; i++) usleep(10000);
+            if (read_id(SESSIONID) != b || read_id(LOGINUID) != 1000) bad |= 128;
+            if (write_id(LOGINUID, "1000") != EPERM || write_id(LOGINUID, "4294967295") != EPERM) bad |= 256;
+            if (read_id(SESSIONID) != b) bad |= 512;
+            if (write(p[1], &bad, sizeof bad)) {}
+            _exit(0);
+        }
+        int st; waitpid(c, &st, 0);
+        if (write_id(LOGINUID, "4294967295") || read_id(SESSIONID) != unset || read_id(LOGINUID) != unset) _exit(1);
+        _exit(0);
+    }
+    close(p[1]);
+    int bad = -1, st = wait_for(pid, 20000, 0);
+    if (read(p[0], &bad, sizeof bad) != sizeof bad) bad = -1;
+    close(p[0]);
+    if (bad != 0 || st != 0) fail(n, "checks 0x%x, status 0x%x", bad, st); else pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -3180,6 +3245,7 @@ int main(int argc, char **argv) {
     pid_dir_names();
     synth_reap();
     synth_pid_reuse_fd();
+    login_session();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;

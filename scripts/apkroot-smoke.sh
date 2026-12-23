@@ -94,6 +94,7 @@ run "$APK info -e firefox git ripgrep dosfstools xfsprogs dbus-libs iso-codes kb
 grep -q 'info_rc=0' "$OUT/s8c.log" && ok "lock packages installed" || bad "apk info -e"
 grep -q 'ripgrep' "$OUT/s8c.log" && ok "rg owned by ripgrep" || bad "info -W rg"
 sed -n '/audit_begin/,/audit_end/p' "$OUT/s8c.log" | grep -Eq '^[MD] ' && bad "audit reports package paths" || ok "apk audit clean"
+sed -n '/audit_begin/,/audit_end/p' "$OUT/s8c.log" | grep -Eq '^[A-Za-z] usr/(share/zoneinfo/|bin/new[ug]idmap)' && bad "audit reports hard links or capabilities" || ok "apk audit clean for hard links and capabilities"
 sed -n '/fix_rc/,$p;/^fix/,/fix_rc/p' "$OUT/s8c.log" | grep -Eq '(Installing|Upgrading|Reinstalling|Purging) ' && bad "fix -s changes something" || ok "apk fix -s no-op"
 sed -n '/fix_rc/,/world_rc/p' "$OUT/s8c.log" | grep -Eq '(Installing|Upgrading) ' && bad "add -s world installs" || ok "apk add -s world no-op"
 grep -q 'ripgrep 1' "$OUT/s8c.log" && grep -q 'git version' "$OUT/s8c.log" && ok "rg and git run" || bad "rg/git run"

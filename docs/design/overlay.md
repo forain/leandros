@@ -1,6 +1,8 @@
 # overlayfs on fscore (lanes ovl1: read side, ovl2: write side)
 
-Design reference: orch/designs/design-overlay.md (semantics), fscommon.md rows 20/21. This lane delivers
+> **Record.** Built, read and write side. Current description: [Filesystems](../servers/filesystems.md).
+
+This lane delivers
 read-only overlays; lane ovl2 added the write side (copy-up, whiteouts, opaque dirs, namespace operations) and the
 generic layer adapter (section "Write side" at the end).
 

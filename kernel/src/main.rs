@@ -585,6 +585,18 @@ pub unsafe extern "C" fn arch_serial_putc(c: u8) {
     }
 }
 
+/// `arch_serial_putc` for a whole string: a line in it is not split by other writers (`sched::conline`).
+#[no_mangle]
+pub unsafe extern "C" fn arch_serial_write(s: *const u8, len: usize) {
+    let bytes = core::slice::from_raw_parts(s, len);
+    let Some(&last) = bytes.last() else { return };
+    note_line_route(true, last != b'\n');
+    match stage_cpu() {
+        Some(cpu) => stage_bytes(cpu, bytes, true),
+        None => for &b in bytes { serial_write_byte_direct(b) },
+    }
+}
+
 /// One console byte for `sched::wedge`: the UART data register after a
 /// bounded FIFO wait, with no klog, stage, lock or framebuffer on the way.
 #[no_mangle]

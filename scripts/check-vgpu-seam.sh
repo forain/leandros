@@ -23,7 +23,8 @@ badk=$(grep -nE '(^|[^[:alnum:]_:])(mm|sched|evdev_server|kernel|boot|tty_server
 if [ -n "$badk" ]; then echo "seam: $DRV reaches the kernel outside crate::kenv"; echo "$badk"; rc=1; fi
 bad=$(grep -rnE 'virtio_gpu(::| as )|\bvirtio_gpu\b[;,}]' $FILES | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' || true)
 if [ -n "$bad" ]; then echo "seam: code outside the driver names virtio_gpu"; echo "$bad"; rc=1; fi
-count() { { grep -o "vgpu::$2()" "$1" || true; } | wc -l; }
+# the lock function handed to another one (take_polling) is a site too
+count() { { grep -oE "vgpu::$2\b" "$1" || true; } | wc -l; }
 for f in $FILES; do
   [ -f "$f" ] || continue
   s=$(count "$f" lock_sync); h=$(count "$f" lock_held)

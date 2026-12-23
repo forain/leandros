@@ -1,5 +1,7 @@
 # devtmpfs on memfs + a device-number table (FS plan lane 15)
 
+> **Record.** Built; `/dev` is always a memfs instance now and the `devtmpfs.memfs=` knob is gone. Some names below differ from the code. Current description: [VFS](../servers/vfs.md).
+
 Base: `lane/fusemmap` 1d747fcf. Reference semantics: Linux `drivers/base/devtmpfs.c`, `fs/char_dev.c`
 (`cdev_map`). Goal: /dev becomes an ordinary memfs instance and a device is reached by (type, rdev) from
 ANY filesystem's node. Steps S1..S5; this file records the design parts S1 implements and what S1 did.

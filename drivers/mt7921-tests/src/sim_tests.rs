@@ -713,8 +713,8 @@ fn scan_req(bss: u8, seq_num: u8, chans: &[(u8, u8)]) -> Vec<u8> {
 
 fn two_aps() -> StaticAir {
     StaticAir::new(vec![
-        SimAp { ssid: b"Anvara".to_vec(), bssid: [0x02, 0xaa, 0, 0, 0, 1], band: 1, chan: 6, rssi: -52, sec: Sec::Wpa2Psk, hidden: false },
-        SimAp { ssid: b"Anvara 5G".to_vec(), bssid: [0x02, 0xaa, 0, 0, 0, 2], band: 2, chan: 153, rssi: -61, sec: Sec::Wpa3Transition, hidden: false },
+        SimAp { ssid: b"HomeAP".to_vec(), bssid: [0x02, 0xaa, 0, 0, 0, 1], band: 1, chan: 6, rssi: -52, sec: Sec::Wpa2Psk, hidden: false },
+        SimAp { ssid: b"HomeAP 5G".to_vec(), bssid: [0x02, 0xaa, 0, 0, 0, 2], band: 2, chan: 153, rssi: -61, sec: Sec::Wpa3Transition, hidden: false },
         SimAp { ssid: b"open".to_vec(), bssid: [0x02, 0xaa, 0, 0, 0, 3], band: 1, chan: 6, rssi: -80, sec: Sec::Open, hidden: false },
     ])
 }
@@ -750,7 +750,7 @@ fn scan_delivers_beacons_then_scan_done() {
     assert!(!h.sim.scanning());
     let mut seen: Vec<(Vec<u8>, i32)> = h.frames.iter().map(|f| (frame_ssid(f), frame_rssi(f))).collect();
     seen.sort();
-    assert_eq!(seen, vec![(b"Anvara".to_vec(), -52), (b"Anvara 5G".to_vec(), -61), (b"open".to_vec(), -80)]);
+    assert_eq!(seen, vec![(b"HomeAP".to_vec(), -52), (b"HomeAP 5G".to_vec(), -61), (b"open".to_vec(), -80)]);
     // RXD sanity: normal packet, group 3, length matches
     let f = &h.frames[0];
     assert_eq!(u32::from_le_bytes(f[0..4].try_into().unwrap()) >> 27, 2);

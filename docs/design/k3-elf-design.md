@@ -1,5 +1,7 @@
 # K3 — Dynamic-binary support in the ELF loader (PT_INTERP, ET_DYN bias, auxv)
 
+> **Record.** Built as designed; images are demand-paged since. Current description: [Processes](../kernel/processes.md).
+
 Target: LeandrOS kernel, both x86_64 and aarch64. Read-only design; no code changed.
 All musl claims below are verified against an upstream musl 1.2.5 source tree (not inferred).
 

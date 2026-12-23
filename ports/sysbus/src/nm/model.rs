@@ -1054,20 +1054,20 @@ mod legacy_profile_tests {
         p.meta(1, if legacy { profile_flags::LEGACY } else { 0 })
     }
 
-    /// `wifi.ssid=Anvara` without a passphrase: the kernel's legacy profile has
+    /// `wifi.ssid=HomeAP` without a passphrase: the kernel's legacy profile has
     /// no secret. It must not appear as a saved connection, or the applet
     /// treats the secured network as known and never asks for a password.
     #[test]
     fn secretless_legacy_profile_is_not_a_saved_connection() {
         let mut m = model();
-        m.apply(Event::Profile(profile(b"Anvara", b"", true)), Instant::now());
-        assert!(m.conns.values().all(|c| c.ssid != b"Anvara"), "secret-less legacy profile exported");
+        m.apply(Event::Profile(profile(b"HomeAP", b"", true)), Instant::now());
+        assert!(m.conns.values().all(|c| c.ssid != b"HomeAP"), "secret-less legacy profile exported");
     }
 
     #[test]
     fn legacy_profile_with_passphrase_is_exported() {
         let mut m = model();
-        m.apply(Event::Profile(profile(b"Anvara", b"correct-horse", true)), Instant::now());
-        assert!(m.conns.values().any(|c| c.ssid == b"Anvara"));
+        m.apply(Event::Profile(profile(b"HomeAP", b"correct-horse", true)), Instant::now());
+        assert!(m.conns.values().any(|c| c.ssid == b"HomeAP"));
     }
 }

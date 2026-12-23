@@ -16,7 +16,7 @@ keyboard reaches client. Screenshot-verified BOTH arches, fresh f2fs, release ke
    device/drm/card0 dir skeleton in mkfs. [committed]
 3. anvil rejects software EGL (is_software) + empty DRM udev enumeration. FIX: patched anvil/src/udev.rs
    (allow software + ANVIL_DRM_DEVICE direct device_added when enumeration empty). Rebuilt anvil
-   (isolated build tree ~/.claude-forain/jobs/afde2e74/tmp/m3-gl-stack/src/smithay; incremental 5s/arch;
+   (isolated build tree ~/.claude/jobs/afde2e74/tmp/m3-gl-stack/src/smithay; incremental 5s/arch;
    --no-default-features --features udev). Patch: notes/m4-anvil-udev-patch.md. [anvil binary, not repo]
 4. OBJ_GETPROPERTIES ioctl returned EPERM -> smithay LegacyDrmDevice reset panicked. FIX: kernel stub
    returns count_props=0 (DPMS enum becomes no-op). [drm_device_interface.rs, PENDING commit]

@@ -4,6 +4,9 @@
 `build.sh` builds it static-musl for both arches (see that file for the
 static-PIE landmine and the mandatory `-C relocation-model=static`).
 
+busd runs the session bus of every desktop boot. The sections from here to "Build" are
+the record of an early investigation (July 2026) and do not describe an open problem.
+
 ## Status (M7e, 2026-07-24): W1 is a USERSPACE tokio-runtime WEDGE — kernel EXONERATED
 
 **Corrected verdict.** M6h's "W1 is a kernel poll/wake defect" framing is now
@@ -104,7 +107,7 @@ kernel ring-tracer to pin parked-vs-deadlocked and local-vs-inject at the wedge.
 
 ## Build
 
-`./build.sh` — needs `cargo +nightly` with the musl targets. Produces ET_EXEC
+`./build.sh` — uses the nightly pinned in `rust-toolchain.toml`, with the musl targets. Produces ET_EXEC
 static binaries staged to
 `~/code/leandros-artifacts/m5-session-ship/<arch>/usr/libexec/busd`.
 
@@ -131,15 +134,15 @@ those components made them run, and they then died on a null dereference at
 of `/usr/share/X11/xkb` fails, and that `stat` was failing with errno 12 because
 the IPC port table had run out of buckets. Four more running components was
 exactly the load that took a 64-bucket table over. Fixed by
-`ipc::port::LIVE_BUCKETS` 64 → 512.
+growing the table from 64 to 512 buckets.
 
 Landed on the strength of a control with the busd binary held constant and the
 kernel as the only delta:
 
 | kernel | panel bar + clock | `CR2=0x880` deaths |
 |---|---|---|
-| `LIVE_BUCKETS = 64` | gone | 1, then the session wedged |
-| `LIVE_BUCKETS = 512` | **present, clock ticking, all 9 shots** | **0** |
+| 64 buckets | gone | 1, then the session wedged |
+| 512 buckets | **present, clock ticking, all 9 shots** | **0** |
 
 **After changing anything here, `rm -rf ports/busd/.work`.** `build.sh` applies
 patches only when it first extracts the crate, so an edited or newly added patch

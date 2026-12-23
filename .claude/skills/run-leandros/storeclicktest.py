@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""storeclicktest.py <arch> <outdir>   (lane flatpakgaps: the COSMIC store's own click-to-install path)
+"""storeclicktest.py <arch> <outdir>   (the COSMIC store's own click-to-install path)
 
 virgl boot, greeter login as leandro, flathub remote + appstream refresh (network: dl.flathub.org only), then
-`cosmic-store appstream:com.github.tchx84.Flatseal` as the session user, a real pointer click on the page's
-Install button (QMP absolute pointer; STORE_CLICK=x,y;x,y;... are the clicks after the name search (result card, Install)), and the gate: Flatseal appears in
+`cosmic-store appstream:com.github.tchx84.Flatseal` as the session user. The store opens that app's page by itself once
+its catalog is loaded, which takes minutes on a slow guest; the store's log says when. Then a real pointer click (QMP
+absolute pointer) on the page's Install button, found by its accent colour, and the gate: Flatseal appears in
 `flatpak --user list` (installed by the store's own FlatpakTransaction), then it runs in the sandbox.
-Env: STORE_PROBE=1 only saves screenshots (probe-1.ppm after the page opened, probe-2.ppm after the click).
-Output: <outdir>/store.out. Exit 0 iff installed through the click."""
+Env: STORE_PROBE=1 stops before the click and only saves the screenshot (page-0.ppm); STORE_CLICK=x,y clicks there
+instead of looking for the button. Output: <outdir>/store.out. Exit 0 iff installed through the click."""
 import imgclone
 import os, re, subprocess, sys, time
 os.environ.setdefault("LEANDROS_RUN_ID", "storeclick")
@@ -86,24 +87,64 @@ log("GPU gate:", "GREEN" if gate else "RED (store lacks WGPU_BACKEND=gl/ICED_BAC
 if not gate:
     sh("tail -n 12 /tmp/store.log | cut -c1-200; for p in /proc/[0-9]*; do echo $p $(cat $p/comm 2>&1) $(tr '\\0' ' ' < $p/cmdline 2>&1 | cut -c1-60); done | grep -i 'store\\|timeout\\|store.sh'; date; ls -la --time-style=full-iso /tmp/store.log; cut -c1-90 /tmp/env.txt", 30); ok()
     print("storeclick FAIL: GPU gate"); sys.exit(2)
-# the CLI argument is only a search string; wait for the appstream cache, then search by name through the UI
-ser.pump(30 * scale)
-ppm = g.shot(f"{out}/probe-0.ppm")
-w, h = g.ppm_size(ppm)
-g.click(w * 323 // 1000, h * 163 // 1000, w, h)
-g.key("ctrl-a"); g.typ("Flatseal"); g.key("ret")
-ser.pump(20 * scale)
-g.shot(f"{out}/probe-1.ppm")
-clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "890,232;978,328").split(";") if c]
-for i, (cx, cy) in enumerate(clicks, 2):
-    log("click at", cx, cy, "of", w, h)
-    g.click(cx, cy, w, h)
+def install_button(ppm):
+    """Centre of the page's one filled accent button, or None. Accent also draws the window frame (thin, or longer than a
+    button), the panel's workspace dot (above) and dock icons (below)."""
+    w, h = g.ppm_size(ppm)
+    px = memoryview(open(ppm, "rb").read())[-w * h * 3:]
+    accent = lambda i: px[i] < 150 and px[i + 1] > 170 and px[i + 2] > 180
+    last, rows = None, 0
+    for y in range(h * 6 // 100, h * 90 // 100):
+        run = start = 0
+        for x in range(w + 1):
+            if x < w and accent((y * w + x) * 3):
+                run += 1
+                continue
+            if w // 32 <= run <= w // 4:
+                break
+            run, start = 0, x + 1
+        else:
+            last, rows = None, 0
+            continue
+        rows = rows + 1 if last and abs(start - last[0]) < 12 else 1
+        last = (start, run)
+        if rows == 4:   # four rows of the top edge, above the label: the button is about 32 px high
+            return start + run // 2, y + 12
+    return None
+
+
+def store_log(pat):
+    m = re.search(r"^N=(\d+)", sh(f"echo N=$(grep -cE '{pat}' /tmp/store.log)", 60), re.M)
+    return int(m.group(1)) if m else 0
+
+
+def fail(why):
+    g.shot(f"{out}/fail.ppm")
+    sh("grep -v 'preview fetch' /tmp/store.log | tail -n 40 | cut -c1-220", 60); ok()
+    print("storeclick FAIL:", why); sys.exit(1)
+
+
+# The search for the app id runs again each time a part of the catalog has loaded; one result opens the app's page.
+if not wait_for("app found in the catalog", lambda: store_log("searched for ID .* found [1-9]"), 900):
+    fail("the store did not find the app in its catalog")
+STARTED = "installing flatpak .*" + FA
+forced = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "").split(";") if c]
+for i in range(8):
     ser.pump(15 * scale)
-    g.shot(f"{out}/probe-{i}.ppm")
-if os.environ.get("STORE_PROBE"):
-    sh("tail -n 20 /tmp/store.log | cut -c1-200", 30); ok(); sys.exit(0)
+    ppm = g.shot(f"{out}/page-{i}.ppm")
+    w, h = g.ppm_size(ppm)
+    if os.environ.get("STORE_PROBE"):
+        log("button at", install_button(ppm)); ok(); sys.exit(0)
+    at = forced[0] if forced else install_button(ppm)
+    log("Install button at", at, "of", w, h)
+    if at:
+        g.click(*at, w, h)
+        if wait_for("install started", lambda: store_log(STARTED), 90): break
+else:
+    fail("no click on Install started an installation")
 done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 1500)
-sh("tail -n 25 /tmp/store.log | cut -c1-220", 30)
+if not done:
+    fail("the installation did not finish")
 sh("su leandro -c 'flatpak run --command=sh " + FA + " -c \"echo STORE_APP_RUN_OK; id -u\" 2>&1 | tail -n 3'", 300)
 ok()
 print("storeclick", "PASS" if done else "FAIL"); sys.exit(0 if done else 1)

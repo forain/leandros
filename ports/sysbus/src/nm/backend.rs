@@ -6,7 +6,11 @@
 //! Both real and mock speak the netctl-abi types, so the engine and model are
 //! exercised identically by either.
 
-use std::io;
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use netctl_abi::profiles::{self, Profile, Slot};
@@ -54,69 +58,170 @@ pub struct SlotLock(std::fs::File);
 
 impl Drop for SlotLock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
         // SAFETY: plain syscall on an fd this struct owns.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
 /// Slots as files in a directory. The real one is /etc/leandros/network,
-/// pre-created root:netdev 0660 by mkfs; writers truncate in place, so no
-/// create/rename/chown is needed there. The mock's directory is its own.
+/// root:netdev 0770 from mkfs; the mock's directory is its own. Every access is
+/// relative to the opened directory, and a write puts a new file in place of the
+/// slot (the same protocol as the netctl CLI, userland/netctl/src/common.rs).
 pub struct DirStore {
     pub dir: PathBuf,
-    pub create: bool,
+}
+
+/// The opened directory with its owner and group.
+struct Dir {
+    fd: OwnedFd,
+    uid: u32,
+    gid: u32,
+}
+
+fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
+}
+
+fn denied(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("{what}: unexpected owner or mode"))
+}
+
+impl Dir {
+    fn openat(&self, name: &CStr, flags: libc::c_int, mode: libc::c_uint) -> io::Result<File> {
+        // SAFETY: valid NUL-terminated name; the new fd is owned by the File.
+        unsafe {
+            let fd = cvt(libc::openat(self.fd.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode))?;
+            Ok(File::from_raw_fd(fd))
+        }
+    }
+
+    /// None: no such slot. Some(None): the name is there but is not a plain file of
+    /// its own; an invalid slot, which the next write replaces.
+    fn open_slot(&self, slot: Slot) -> io::Result<Option<Option<File>>> {
+        let f = match self.openat(slot_name(slot), libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(None)),
+            Err(e) => return Err(e),
+        };
+        let md = f.metadata()?;
+        if !md.is_file() || md.nlink() != 1 {
+            return Ok(Some(None));
+        }
+        if (md.uid() != 0 && md.uid() != self.uid && md.gid() != self.gid) || md.mode() & 0o002 != 0 {
+            return Err(denied(slot.path()));
+        }
+        Ok(Some(Some(f)))
+    }
+
+    fn unlink(&self, name: &CStr) -> io::Result<()> {
+        // SAFETY: plain syscall with a valid NUL-terminated name.
+        match cvt(unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) }) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn write_new(&self, slot: Slot, data: &[u8]) -> io::Result<()> {
+        let new = slot_new_name(slot);
+        let mut f = self.openat(new, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        // The shared directory's slots are for the whole group; the mock's stay private.
+        if self.uid == 0 {
+            std::os::unix::fs::fchown(&f, None, Some(self.gid))?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o660))?;
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        let d = self.fd.as_raw_fd();
+        // SAFETY: plain syscalls with valid NUL-terminated names on an fd we own.
+        unsafe {
+            cvt(libc::renameat(d, new.as_ptr(), d, slot_name(slot).as_ptr()))?;
+            // Makes the rename durable; if it is lost, the other slot still rules.
+            libc::fsync(d);
+        }
+        Ok(())
+    }
+}
+
+fn slot_name(slot: Slot) -> &'static CStr {
+    match slot { Slot::A => c"profiles.a", Slot::B => c"profiles.b" }
+}
+
+fn slot_new_name(slot: Slot) -> &'static CStr {
+    match slot { Slot::A => c"profiles.a.new", Slot::B => c"profiles.b.new" }
 }
 
 impl DirStore {
-    fn path(&self, slot: Slot) -> PathBuf {
-        let name = std::path::Path::new(slot.path()).file_name().expect("slot file name").to_owned();
-        self.dir.join(name)
+    fn open(&self) -> io::Result<Dir> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.dir)?;
+        let md = f.metadata()?;
+        // SAFETY: geteuid has no failure mode.
+        if (md.uid() != 0 && md.uid() != unsafe { libc::geteuid() }) || md.mode() & 0o002 != 0 {
+            return Err(denied(&self.dir.display().to_string()));
+        }
+        Ok(Dir { fd: f.into(), uid: md.uid(), gid: md.gid() })
     }
 }
 
 impl ProfileStore for DirStore {
     fn read(&self, slot: Slot) -> io::Result<Option<Vec<u8>>> {
-        match std::fs::read(self.path(slot)) {
-            Ok(mut d) => {
-                d.truncate(profiles::FILE_READ_MAX);
-                Ok(Some(d))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-    fn write(&self, slot: Slot, data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(self.create)
-            .mode(0o600)
-            .open(self.path(slot))?;
-        f.write_all(data)?;
-        f.sync_all()
-    }
-    fn lock(&self) -> io::Result<Option<SlotLock>> {
-        use std::os::fd::AsRawFd;
-        // Read-only open: never creates slot A (an empty slot would no longer
-        // read as "absent").
-        let f = match std::fs::File::open(self.path(Slot::A)) {
-            Ok(f) => f,
+        let d = match self.open() {
+            Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        loop {
-            // SAFETY: plain syscall on an fd we own.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(Some(SlotLock(f)));
+        Ok(match d.open_slot(slot)? {
+            None => None,
+            Some(None) => Some(Vec::new()),
+            Some(Some(f)) => {
+                let mut v = Vec::new();
+                f.take(profiles::FILE_READ_MAX as u64).read_to_end(&mut v)?;
+                Some(v)
             }
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
+        })
+    }
+    fn write(&self, slot: Slot, data: &[u8]) -> io::Result<()> {
+        let d = self.open()?;
+        // Left by a writer that died.
+        d.unlink(slot_new_name(slot))?;
+        let r = d.write_new(slot, data);
+        if r.is_err() {
+            let _ = d.unlink(slot_new_name(slot));
+        }
+        r
+    }
+    fn lock(&self) -> io::Result<Option<SlotLock>> {
+        let d = match self.open() {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        for _ in 0..64 {
+            // Read-only open: never creates slot A (an empty slot would no longer
+            // read as "absent").
+            let Some(Some(f)) = d.open_slot(Slot::A)? else { return Ok(None) };
+            // SAFETY: plain syscall on an fd we own.
+            while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::EINTR) {
+                    return Err(e);
+                }
+            }
+            let locked = f.metadata()?;
+            let l = SlotLock(f);
+            // A writer replaces the file, so the lock counts only while the name
+            // still means the locked file.
+            if let Some(Some(now)) = d.open_slot(Slot::A)? {
+                let now = now.metadata()?;
+                if (now.dev(), now.ino()) == (locked.dev(), locked.ino()) {
+                    return Ok(Some(l));
+                }
             }
         }
+        Err(io::Error::from_raw_os_error(libc::EAGAIN))
     }
 }
 
@@ -226,7 +331,7 @@ pub fn open() -> (Box<dyn Backend>, EventRx) {
     let empty = NcSnapshotInfo { reason: netctl_abi::snapshot_reason::OPEN, abi_version: 1, ..Default::default() };
     let _ = tx.send(Event::SnapshotBegin(empty));
     let _ = tx.send(Event::SnapshotEnd(empty));
-    (Box::new(NullBackend { store: DirStore { dir: netctl_abi::PROFILES_DIR.into(), create: false } }), rx)
+    (Box::new(NullBackend { store: DirStore { dir: netctl_abi::PROFILES_DIR.into() } }), rx)
 }
 
 /// Some(Some(path)) = mock with a scenario file; Some(None) = built-in scenario.
@@ -246,4 +351,46 @@ fn mock_requested() -> Option<Option<PathBuf>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(name: &str) -> DirStore {
+        let dir = std::env::temp_dir().join(format!("nm-slots-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        DirStore { dir }
+    }
+
+    #[test]
+    fn slots_round_trip() {
+        let s = store("rt");
+        assert!(s.read(Slot::A).unwrap().is_none());
+        assert!(s.lock().unwrap().is_none());
+        s.write(Slot::A, b"one").unwrap();
+        s.write(Slot::A, b"two").unwrap();
+        assert_eq!(s.read(Slot::A).unwrap().unwrap(), b"two");
+        assert!(s.lock().unwrap().is_some());
+        assert_eq!(std::fs::read_dir(&s.dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    /// A write puts a new file in place; whatever else the name stood for is left as it was.
+    #[test]
+    fn a_slot_is_a_file_of_its_own() {
+        let s = store("own");
+        let other = s.dir.join("other");
+        std::fs::write(&other, b"text").unwrap();
+        std::os::unix::fs::symlink(&other, s.dir.join("profiles.a")).unwrap();
+        std::fs::hard_link(&other, s.dir.join("profiles.b")).unwrap();
+        for slot in [Slot::A, Slot::B] {
+            assert_eq!(s.read(slot).unwrap().unwrap(), b"");
+            s.write(slot, b"new").unwrap();
+            assert_eq!(s.read(slot).unwrap().unwrap(), b"new");
+        }
+        assert_eq!(std::fs::read(&other).unwrap(), b"text");
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
 }

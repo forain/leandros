@@ -1,9 +1,9 @@
 //! Credential-based permission checks — Linux credentials(7), kill(2),
 //! setpgid(2), setreuid(2), setpriority(2), setrlimit(2), sched_setscheduler(2).
 //!
-//! There are no capability sets: root (euid 0) holds every capability and
-//! everyone else holds none, so "CAP_KILL", "CAP_SYS_NICE", … all read
-//! `euid == 0` here.
+//! "CAP_KILL", "CAP_SYS_NICE", … are the caller's effective capabilities
+//! ([`crate::caps`]): over the target's user namespace (`cap_over`), or in the
+//! initial one (`host_cap`).
 //!
 //! Every check runs under one RUN_QUEUE hold together with the lookup of the
 //! target, so the answer cannot go stale between "may I?" and "do it" for the

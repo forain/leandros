@@ -6,7 +6,7 @@ set -u
 ARCH="${1:-aarch64}"
 RLOG="${2:-debug}"
 SECS="${3:-20}"
-D=/Users/forain/code/leandros/.claude/skills/run-leandros/driver.py
+D=$HOME/code/leandros/.claude/skills/run-leandros/driver.py
 OUT=~/code/leandros-artifacts/notes/m4-screenshots
 mkdir -p "$OUT"
 export LEANDROS_QEMU_EXTRA='-qmp unix:/tmp/leandros-qmp.sock,server,nowait'

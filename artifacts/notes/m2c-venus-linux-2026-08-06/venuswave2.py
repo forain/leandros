@@ -9,7 +9,7 @@ Counts are taken from the serial log, never from a truncated step capture.
 """
 import subprocess, sys, os, time, threading, re, json
 
-REPO = "/home/forain/Projects/leandros"
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
 ARCH = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
 LOG = f"/tmp/venuswave2_{ARCH}_serial.log"
 RESULT = f"/tmp/venuswave2_{ARCH}_results.json"

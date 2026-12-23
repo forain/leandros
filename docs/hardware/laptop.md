@@ -114,6 +114,8 @@ The radio, its rate control and its Block Ack handling are described in [drivers
   The firmware's `MGMT_MCAST_KEY` (IGTK) command must be the 68-byte Linux v1 layout with a key id; the 64-byte form made the 8265 firmware assert. WPA2-PSK is used as the fallback **only
   when the AP never answers SAE**; once SAE has worked for a profile and BSS, or a Transition Disable KDE was seen, WPA2-PSK is refused for that network and the fact is stored in the profile's slot file
   (it survives a reboot; `netctl forget-sae SSID|UUID` clears it, or set the profile's `akm` to `psk`). `iwlwifi.sae=0` forces WPA2.
+- **Key renewal.** The access point can renew the group key and, with a new 4-way handshake, the pairwise key while the link runs. The driver takes the old pairwise
+  key out of the receiver, delivers what arrived under it and only then starts the packet numbers of the new one; if the renewal fails, the link ends and is made again.
 - `iwlwifi.ht40=0`, `iwlwifi.txmimo=0`, `iwlwifi.vht=0` and the rest of the knob table are in [drivers.md](drivers.md#wi-fi-qos-ht-and-block-ack).
 
 ## Smaller things proven on this machine
@@ -122,7 +124,7 @@ The radio, its rate control and its Block Ack handling are described in [drivers
   `psmouse` runs Linux's `trackpoint_detect` (the stick answers `0xFC` to `0xE1`, so it is not a TrackPoint-protocol device) and the nodes appear in the dynamic `/sys/class/input` that libinput reads.
   The keyboard backlight is changed by the firmware itself on its Fn key and is not forwarded; there is no OS-side backlight driver because the DSDT has no named method for it.
 - **Video and WebGL.** Firefox runs WebRender on iris, WebGL on the GPU and decodes H.264 through the iHD VA-API driver (the RDD process uses no CPU ticks, against hundreds without VA-API).
-  `scripts/laptop-ffcheck.sh` is the check.
+  `scripts/laptop-ffcheck.sh` is the check; its last line and exit status say pass or fail.
 - **Time.** The TSC rate comes from CPUID `0x15`/`0x16` and the PIT measurement agrees to about 0.01 %.
 - **Storage.** The f2fs `lxchain` fsync format (`f2fs.lxchain`, default on, `=0` off) costs about 5 % more per fsync on the internal NVMe and is 2.5 times faster on a Linux-formatted volume on the USB stick.
 - **Installer.** The GUI installer window opens maximised on the laptop (the request is re-sent once the toplevel exists).

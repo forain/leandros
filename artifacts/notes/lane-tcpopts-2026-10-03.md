@@ -7,7 +7,7 @@ All runs were on the Mac:
 - x86_64 on TCG.
 - Both under socket_vmnet, with `LEANDROS_RUN_ID=tcpopts LEANDROS_VNC_PORT=5966`.
 
-The desktop (172.16.158.150) timed out on ssh, so nothing ran under KVM.
+The desktop (192.0.2.150) timed out on ssh, so nothing ran under KVM.
 
 ## Commits
 - `0bf6cb5` net: TCP_NODELAY and the keepalive options take effect
@@ -141,7 +141,7 @@ In both regress runs nettest reported 20 passed, 0 failed, 2 skipped (`tcp_http`
   - The first baseline build failed in the x86_64 brush compile with ENOSPC.
   - In a later build, `llvm-strip` hit ENOSPC on the **shared** `.claude/worktrees/mame/mame-aarch64` and left a 2.2 KB file. I re-ran `make -f Makefile.leandros ARCH=aarch64` in that tree and it is back to 372 MB.
   - This lane's aarch64 image still carries the truncated mame. That does not matter for the network tests, but the image should not be reused for mame.
-  - Free space needs attention. `/Users/forain/code/brush/target` alone is 74 GB, including a 3.4 GB host `debug/` dir last touched 2026-08-10. I did not delete anything there.
+  - Free space needs attention. `~/code/brush/target` alone is 74 GB, including a 3.4 GB host `debug/` dir last touched 2026-08-10. I did not delete anything there.
 
 ## Open
 - **Probe spacing.** A faithful version (probe every keepintvl after the first) needs a per-socket "probes outstanding" state that smoltcp does not expose. One way: drive `set_keep_alive` from the daemon's poll loop.
