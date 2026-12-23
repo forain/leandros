@@ -760,7 +760,7 @@ impl Serve {
                 if let Ok(l) = self.lookup_child(host, p.ino, &name, cx) {
                     if l.v.attr.kind() == S_IFLNK {
                         let mut t = Vec::new();
-                        self.fs.readlink(Ino(l.ino), &mut t)?;
+                        self.link_target(l.ino, &mut t)?;
                         if t.first() == Some(&b'/') { host.redirect(&normalize(full), &t); return Err(Wr::Redirect); }
                         let mut nf = full[..full.len() - name.len()].to_vec();
                         nf.extend_from_slice(&t);
