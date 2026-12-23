@@ -592,28 +592,29 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
 /// umount(2) of the FUSE mount at `prefix`. `force`: MNT_FORCE/MNT_DETACH.
 #[cfg(feature = "kernel")]
 pub fn unmount(prefix: &str, force: bool) -> isize {
-    let Some(ci) = ({ let g = CONNS.lock(); g.iter().position(|c| c.as_ref().map_or(false, |c| c.live && c.prefix == prefix)) })
-        else { return -22 };
-    let (alive, busy, p) = {
+    // Of several umounts at once one takes the mount (`live`); for the others there is none any more. The connection's place can be
+    // free or another one's after each time the lock is let go, so it is looked up with its open.
+    let (ci, id, alive, p) = {
         let mut g = CONNS.lock();
-        let cn = conn_mut(&mut g, ci).unwrap();
-        (!cn.dead, cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0), cn.port)
+        let Some((ci, cn)) = g.iter_mut().enumerate().find_map(|(i, c)| c.as_mut().filter(|c| c.live && c.prefix == prefix).map(|c| (i, c))) else { return -22 };
+        let busy = cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0);
+        if busy && !force { return -16; }
+        cn.live = false;
+        (ci, cn.open_id, !cn.dead, cn.port)
     };
-    if busy && !force { return -16; }
     if alive {
         // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
-        let sv = { let mut g = CONNS.lock(); conn_mut(&mut g, ci).and_then(|c| c.serve.clone()) };
+        let sv = { let mut g = CONNS.lock(); conn_g(&mut g, ci, Some(id)).and_then(|c| c.serve.clone()) };
         if let Some(sv) = sv { sv.drop_caches(); }
-        send_destroy_wait(ci, None);
+        send_destroy_wait(ci, Some(id));
     }
     vfs_server::unregister_mount(prefix, p);
     port::close(p);
     let mut g = CONNS.lock();
-    let cn = conn_mut(&mut g, ci).unwrap();
+    let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return 0 };
     if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
     let fsx = cn.fsx.take();
     cn.mounted = false;
-    cn.live = false;
     cn.files.clear();
     let drop_it = cn.dead;
     if drop_it { g[ci] = None; }

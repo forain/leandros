@@ -315,6 +315,34 @@ unsafe fn umount_frees_cache() {
     }
 }
 
+/// Four umounts at once of a mount whose daemon is dead: one does it, for the others there is no mount (EINVAL). The kernel once
+/// stopped when the slower one found the connection gone.
+unsafe fn umount_dead_daemon_race() {
+    let mut ok = true;
+    for _ in 0..40 {
+        let Some(p) = mount4(MB, false, 2) else { ok = false; break };
+        kill_child(p);
+        let at = now_ns() + 20_000_000;
+        let mut kids = [0i32; 4];
+        for k in kids.iter_mut() {
+            *k = fork();
+            if *k == 0 {
+                while now_ns() < at {}
+                let r = umount2(b"/tmp/fusemnt4b\0".as_ptr(), 2);
+                exit(if r == 0 { 0 } else { get_errno() });
+            }
+        }
+        let (mut done, mut none) = (0, 0);
+        for k in kids {
+            let mut st = -1;
+            if k > 0 { wait4(k, &mut st, 0, core::ptr::null_mut()); }
+            match st { 0 => done += 1, 0x1600 => none += 1, _ => { say(b"  umount status "); num(st as i64); say(b"\n"); } }
+        }
+        if (done, none) != (1, 3) { ok = false; umount2(b"/tmp/fusemnt4b\0".as_ptr(), 2); break; }
+    }
+    verdict(b"fuse4_umount_race_dead_daemon", ok);
+}
+
 pub unsafe fn phase4() {
     // The binary the daemon serves for the exec tests (this very program).
     let n = slurp(b"/bin/fusetest\0", &mut *(&raw mut BINBUF));
@@ -589,6 +617,7 @@ pub unsafe fn phase4() {
         umount2(b"/tmp/fusemnt4a\0".as_ptr(), 0);
     } }
     umount_frees_cache();
+    umount_dead_daemon_race();
     perf4();
     let _ = syscall3;
 }
