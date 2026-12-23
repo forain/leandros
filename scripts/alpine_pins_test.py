@@ -1076,7 +1076,9 @@ class Follow(Base):
     def ensure(self, env=None):
         out, err = io.StringIO(), io.StringIO()
         with unittest.mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            os.environ.pop("LEANDROS_APK_LOCKED", None) if not env else None
+            if not env:
+                os.environ.pop("LEANDROS_APK_LOCKED", None)
+                os.environ.pop("FLEET_SHA", None)   # this test may run on the farm
             rc = pins.cmd_ensure()
         return rc, out.getvalue(), err.getvalue()
 
