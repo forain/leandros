@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod lock;
 pub mod opts;
+mod snap;
 mod write;
 
 use alloc::collections::BTreeMap;
@@ -84,14 +85,12 @@ impl Node {
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
-struct Ent { name: Vec<u8>, ino: u64, kind: DirKind }
-
 struct OFile { li: u16, rino: Ino, fh: Fh }
 
 #[derive(Default)]
 pub(crate) struct St {
     pub(crate) nodes: BTreeMap<u64, Arc<Node>>,
-    snaps: BTreeMap<u64, Arc<Vec<Ent>>>,
+    snaps: snap::Snaps,
     files: BTreeMap<u64, OFile>,
     next_fh: u64,
     /// Numbers of the form `OWN` given out so far.
@@ -419,12 +418,24 @@ impl InodeOps for OvlFs {
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let snap = {
-            let cached = if cookie == 0 { None } else { self.st.lock().snaps.get(&dir.0).cloned() };
-            match cached { Some(s) => s, None => { let s = Arc::new(self.build_snapshot(dir.0)?); self.st.lock().snaps.insert(dir.0, s.clone()); s } }
+            let cached = if cookie == 0 { None } else { self.st.lock().snaps.get(dir.0) };
+            match cached {
+                Some(s) => s,
+                None => {
+                    let s = Arc::new(self.build_snapshot(dir.0)?);
+                    let old = self.st.lock().snaps.put(dir.0, s.clone());
+                    drop(old); // without the lock
+                    s
+                }
+            }
         };
-        for (i, e) in snap.iter().enumerate().skip(cookie as usize) {
-            if !sink.push(&e.name, Ino(e.ino), e.kind, i as u64 + 1, None) { break; }
+        let mut at = cookie;
+        for (i, name, ino, kind) in snap.from(cookie) {
+            if !sink.push(name, Ino(ino), kind, i + 1, None) { return Ok(()); }
+            at = i + 1;
         }
+        // The call that finds nothing more. Another one still in the middle gets a new listing.
+        if at == cookie && cookie != 0 { let old = self.st.lock().snaps.done(dir.0, &snap); drop(old); }
         Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
@@ -518,7 +529,7 @@ impl OvlFs {
                 });
                 let old = if reused {
                     st.dents.retain(|k, v| k.0 != ino && *v != ino);
-                    (st.nodes.remove(&ino), st.snaps.remove(&ino))
+                    (st.nodes.remove(&ino), st.snaps.remove(ino))
                 } else { (None, None) };
                 if self.rw || ino >= INO_ALIAS { st.dents.insert(key, ino); }
                 st.nodes.entry(ino).or_insert(new);
@@ -652,41 +663,44 @@ fn not_dots(n: &[u8]) -> R<()> { if n == b"." || n == b".." { Err(EACCES) } else
 
 impl OvlFs {
     /// The merged listing of directory `dir` (overlay ino): `.` `..`, then each layer's names top to bottom.
-    pub(crate) fn build_snapshot(&self, dir: u64) -> R<Vec<Ent>> {
+    fn build_snapshot(&self, dir: u64) -> R<snap::Snap> {
         let n = self.node(dir)?;
-        let (tli, _) = self.top(&n);
-        let _ = tli;
-        let mut out: Vec<Ent> = Vec::new();
         let parent = n.parent.lock().0;
         let dstack: Vec<(u16, Ino)> = n.stack.lock().copies.clone();
-        out.push(Ent { name: b".".to_vec(), ino: dir, kind: DirKind::Dir });
-        out.push(Ent { name: b"..".to_vec(), ino: parent, kind: DirKind::Dir });
-        let mut seen: alloc::collections::BTreeSet<Vec<u8>> = alloc::collections::BTreeSet::new();
-        let mut bytes = 0;
-        for &(li, rino) in &dstack {
+        let mut out = snap::Snap::default();
+        out.add(b".", dir, DirKind::Dir)?;
+        out.add(b"..", parent, DirKind::Dir)?;
+        let mut key = (dir, Vec::new());
+        for (i, &(li, rino)) in dstack.iter().enumerate() {
             let l = &self.layers[li as usize];
             let (c, r) = Listing::read(l, rino);
             r?;
             let xwh = self.dir_xwh(li, rino);
             for (name, ino, mut kind) in c.iter() {
-                if seen.contains(name) { continue; }
-                bytes += name.len();
-                if seen.len() >= MAX_NAMES || bytes > MAX_NAME_BYTES || out.try_reserve(1).is_err() { return Err(ENOMEM); }
-                let name = name.to_vec();
+                if out.above(name) { continue; }
                 // A char device (or an fs that does not know d_type) may be a whiteout: ask the layer. In a directory
                 // marked `x` a regular file may be an xattr whiteout too.
                 if matches!(kind, DirKind::Chr | DirKind::Unknown) || (xwh && kind == DirKind::Reg) {
-                    match l.fs.lookup(rino, &name, &self.cx) {
-                        Ok(e) => { if self.is_wh(li, xwh, &e) { seen.insert(name); continue; } kind = DirKind::from_mode(e.attr.mode); }
+                    match l.fs.lookup(rino, name, &self.cx) {
+                        Ok(e) if self.is_wh(li, xwh, &e) => { out.hide(name)?; continue; }
+                        Ok(e) => kind = DirKind::from_mode(e.attr.mode),
                         Err(e) if e == ENOENT => continue,
                         Err(e) => return Err(e),
                     }
                 }
-                seen.insert(name.clone());
-                let cached = if self.rw { let st = self.st.lock(); st.dents.get(&(dir, name.clone())).map(|i| st.nodes.get(i).map_or(*i, |n| n.shows(*i))) } else { None };
-                out.push(Ent { name, ino: cached.unwrap_or_else(|| self.tag(li, ino)), kind });
+                let cached = if self.rw {
+                    key.1.clear();
+                    key.1.try_reserve(name.len()).map_err(|_| ENOMEM)?;
+                    key.1.extend_from_slice(name);
+                    let st = self.st.lock();
+                    st.dents.get(&key).map(|i| st.nodes.get(i).map_or(*i, |n| n.shows(*i)))
+                } else { None };
+                out.add(name, cached.unwrap_or_else(|| self.tag(li, ino)), kind)?;
             }
+            // What the next layers have under these names does not show.
+            if i + 1 < dstack.len() { out.layer_done()?; }
         }
+        out.finish();
         Ok(out)
     }
 }

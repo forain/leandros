@@ -35,6 +35,9 @@ generic layer adapter (section "Write side" at the end).
   then each lower's new names), whiteouts recorded as seen but not listed, `d_type` of the top copy, cookie = index
   + 1 (stable for telldir/seekdir/lseek); layers that return a bounded batch per call (f2fs 1024) are resumed by
   their own cookie.
+  A directory has at most 1,000,000 names or 64 MiB of them (ENOMEM). A mount keeps the listings that readers are in the middle
+  of, at most 256 of them and 64 MiB (`snap.rs`); one that was dropped is made again. The kernel cannot charge this memory to a
+  user.
 * Data: the overlay mount sets `FsFeatures::PCREAD`; reads (and mmap/exec faults) go through the generic page-cache
   path over `read_run`, which calls the layer's `ReadFn` (the layer `Serve::read_at`): one cached copy, keyed by the
   overlay mount. `Opened::Backing` (the VFS handing the descriptor straight to the layer inode) is NOT used: nothing
@@ -91,8 +94,9 @@ generic layer adapter (section "Write side" at the end).
   leave the stored kernel ids alone. An ACL is copied up as it is, also with ids that the mounter's user namespace does not have
   (Linux too). Tests: `ovltest` (`acl_*`, `ns_user_acl*`), `servers/fscore/tests/acl_ids.rs`.
 * `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
-  synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
-  the lower layer; both show that of the name asked for first (`stat_ino`).
+  made from the real device and inode number and bound to the backing path when it is looked up (moved on rename). A second
+  name of a hard-linked file gets another number; both show the first (`stat_ino`). A listing computes the numbers and binds
+  nothing, so memory grows with what is used and not with what is listed. A number that comes back has a new generation.
 * Hard links of a lower file on a writable overlay, as Linux without the index: a copy-up breaks the link, the name in use gets
   the copy and the other names keep the lower file. So every name of a file with `st_nlink` > 1 is a node of its own, with a
   number the overlay gives out (`OWN`, from `fscore::INO_ALIAS` on). `stat` and readdir show the lower file's inode number for

@@ -1,7 +1,7 @@
 //! `VfsFs`: a generic `fscore::Fs` over the VFS's path-based operations (lane ovl2). It lets an overlay use a
 //! directory of ANY mounted file system as a layer (the legacy f2fs `/home`, the built-in tmpfs roots, ...),
-//! without any file-system-specific hook. Inodes are synthetic numbers bound to backing paths (a rename moves
-//! the binding); every operation is a VFS message run as the per-mount pseudo-pid, i.e. with the mounter's
+//! without any file-system-specific hook. An inode is a number made from the real one and bound to the path it was looked
+//! up by (a rename moves the binding); a listing gives the same numbers and binds none. Every operation is a VFS message run as the per-mount pseudo-pid, i.e. with the mounter's
 //! credentials (`super::register`).
 
 use alloc::collections::BTreeMap;
@@ -20,10 +20,42 @@ const CHUNK: usize = 64 * 1024;
 #[derive(Default)]
 struct T {
     by_path: BTreeMap<Vec<u8>, u64>,
-    by_ino: BTreeMap<u64, Vec<u8>>,
+    /// The path, and the generation: a number comes back when its object is gone, and is bound again as another one.
+    by_ino: BTreeMap<u64, (Vec<u8>, u32)>,
+    gen: u32,
     next: u64,
-    /// (device, inode) of a file -> the inode here of the first of its names seen (`first`).
-    links: BTreeMap<(u64, u64), u64>,
+    /// The devices seen, for `num`.
+    devs: Vec<u64>,
+}
+
+/// Bits of a number that hold the real inode number; those above say which device it is on.
+const INO_BITS: u32 = 48;
+/// From here on: numbers of objects whose own one is bound to another path (a hard link has several).
+const EXTRA: u64 = 1 << 54;
+impl T {
+    /// The number of real object `ino` on device `dev`: below 2^54, as an overlay needs room for its layer. The same for every
+    /// name of it. It may be another object's too (a very big inode number, a server that lies): `bind` tells them apart.
+    fn num(&mut self, dev: u64, ino: u64) -> u64 {
+        const DEVS: usize = 62;
+        let d = match self.devs.iter().position(|&d| d == dev) {
+            Some(i) => i,
+            None if self.devs.len() < DEVS && self.devs.try_reserve(1).is_ok() => { self.devs.push(dev); self.devs.len() - 1 }
+            None => DEVS,
+        };
+        let lost = ino >> INO_BITS;
+        let low = if lost == 0 { ino } else { ino ^ lost.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16 };
+        (d as u64 + 1) << INO_BITS | low & ((1 << INO_BITS) - 1)
+    }
+    /// The number bound to `path`, now to that of real object (`dev`, `ino`) when it had none.
+    fn bind(&mut self, path: &[u8], dev: u64, ino: u64) -> (u64, u32) {
+        if let Some(&i) = self.by_path.get(path) { return (i, self.by_ino.get(&i).map_or(0, |b| b.1)); }
+        let mut i = self.num(dev, ino);
+        if self.by_ino.contains_key(&i) { i = EXTRA | self.next; self.next += 1; }
+        self.by_path.insert(path.to_vec(), i);
+        self.gen = self.gen.checked_add(1).unwrap_or(1); // (0: no generation)
+        self.by_ino.insert(i, (path.to_vec(), self.gen));
+        (i, self.gen)
+    }
 }
 
 pub struct VfsFs {
@@ -55,44 +87,28 @@ fn ns_of(a: &real::RStat) -> (i64, i64, i64) {
     (t(a.atime), t(a.mtime), t(a.ctime))
 }
 
-fn attr_of(s: &real::RStat) -> Attr {
+fn attr_of(s: &real::RStat, gen: u32) -> Attr {
     let (a, m, c) = ns_of(s);
     Attr { mode: s.mode, nlink: s.nlink, uid: s.uid, gid: s.gid, rdev: s.rdev, size: s.size as u64, blocks: s.blocks,
-           blksize: 4096, gen: 0, atime_ns: a, mtime_ns: m, ctime_ns: c, btime_ns: 0, attributes: 0 }
+           blksize: 4096, gen, atime_ns: a, mtime_ns: m, ctime_ns: c, btime_ns: 0, attributes: 0 }
 }
 
 impl VfsFs {
     /// `pid`: the pseudo-pid registered for the mounter (`super::register`). The namespace root is inode 1.
     pub fn new(pid: u32) -> alloc::sync::Arc<VfsFs> {
         let mut t = T::default();
-        t.next = 2;
         t.by_path.insert(b"/".to_vec(), 1);
-        t.by_ino.insert(1, b"/".to_vec());
+        t.by_ino.insert(1, (b"/".to_vec(), 0));
         alloc::sync::Arc::new(VfsFs { pid, statfs_path: Mutex::new(b"/".to_vec()), t: Mutex::new(t) })
     }
 
     pub fn set_statfs_path(&self, p: &[u8]) { *self.statfs_path.lock() = p.to_vec(); }
 
-    /// The inode bound to `path` (allocated on first use).
-    pub fn ino_of(&self, path: &[u8]) -> Ino {
-        let mut t = self.t.lock();
-        if let Some(&i) = t.by_path.get(path) { return Ino(i); }
-        let i = t.next;
-        t.next += 1;
-        t.by_path.insert(path.to_vec(), i);
-        t.by_ino.insert(i, path.to_vec());
-        Ino(i)
-    }
+    /// The inode of the directory at `path`, a layer's root.
+    pub fn ino_of(&self, path: &[u8]) -> R<Ino> { Ok(self.entry(path)?.ino) }
 
-    /// The inode here that stands for real file `id`: that of the first of its names seen, `ino` when there is none yet.
-    fn first(&self, id: (u64, u64), ino: Ino) -> Ino {
-        let mut t = self.t.lock();
-        if let Some(&f) = t.links.get(&id) { if t.by_ino.contains_key(&f) { return Ino(f); } }
-        t.links.insert(id, ino.0);
-        ino
-    }
-
-    fn path(&self, ino: Ino) -> R<Vec<u8>> { self.t.lock().by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
+    fn path(&self, ino: Ino) -> R<Vec<u8>> { self.bound(ino).map(|b| b.0) }
+    fn bound(&self, ino: Ino) -> R<(Vec<u8>, u32)> { self.t.lock().by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
 
     fn forget(&self, path: &[u8]) {
         let mut t = self.t.lock();
@@ -111,7 +127,30 @@ impl VfsFs {
             let mut nk = to.to_vec();
             nk.extend_from_slice(&k[from.len()..]);
             t.by_path.insert(nk.clone(), i);
-            t.by_ino.insert(i, nk);
+            if let Some(b) = t.by_ino.get_mut(&i) { b.0 = nk; }
+        }
+    }
+
+    /// All entries of open directory `fd`: where the name begins in `names`, the kind and the real inode number.
+    fn read_names(&self, fd: usize, names: &mut Vec<u8>, all: &mut Vec<(usize, DirKind, u64)>) -> R<()> {
+        let mut buf = alloc::vec![0u8; 16384];
+        loop {
+            let n = real::getdents(self.pid, fd, &mut buf).map_err(en)?;
+            if n == 0 { return Ok(()); }
+            if sched::signal::fatal_signal_pending() { return Err(Errno(4)); } // EINTR
+            let mut o = 0;
+            while o + 19 <= n {
+                let reclen = u16::from_le_bytes([buf[o + 16], buf[o + 17]]) as usize;
+                if reclen < 20 || o + reclen > n { break; }
+                let nm = &buf[o + 19..o + reclen];
+                let nl = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
+                let kind = match buf[o + 18] { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
+                // The other side may be a FUSE server that never ends, and this is kernel memory.
+                if all.len() >= 1_000_000 || names.len() + nl > 64 << 20 || all.try_reserve(1).is_err() || names.try_reserve(nl).is_err() { return Err(ENOMEM); }
+                all.push((names.len(), kind, u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())));
+                names.extend_from_slice(&nm[..nl]);
+                o += reclen;
+            }
         }
     }
 
@@ -119,8 +158,8 @@ impl VfsFs {
 
     fn entry(&self, path: &[u8]) -> R<Entry> {
         let s = self.st(path)?;
-        let ino = self.ino_of(path);
-        Ok(Entry { ino, gen: Gen(0), attr: attr_of(&s), entry_ttl_ns: 0, attr_ttl_ns: 0 })
+        let (ino, gen) = self.t.lock().bind(path, s.dev, s.ino);
+        Ok(Entry { ino: Ino(ino), gen: Gen(gen), attr: attr_of(&s, gen), entry_ttl_ns: 0, attr_ttl_ns: 0 })
     }
 
     fn read_path(&self, path: &[u8], off: u64, dst: *mut u8, len: usize) -> R<usize> {
@@ -180,11 +219,15 @@ impl SuperOps for VfsFs {
         Ok(StatFs { magic: r(0) as u32, bsize: r(8) as u32, blocks: r(16), bfree: r(24), bavail: r(32), files: r(40), ffree: r(48), ..StatFs::default() })
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
-    fn iget(&self, ino: Ino, _gen: Gen) -> R<Attr> { self.getattr(ino) }
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
+        let a = self.getattr(ino)?;
+        if gen.0 != 0 && a.gen != gen.0 { return Err(ESTALE); }
+        Ok(a)
+    }
     fn trait_mutations(&self) -> bool { true }
-    /// The names of one file have an inode each here; all show that of the first one asked for.
+    /// The names of one file have an inode each here; all show the same.
     fn stat_ino(&self, ino: Ino) -> u64 {
-        match self.path(ino).and_then(|p| self.st(&p)) { Ok(s) if s.nlink > 1 => self.first((s.dev, s.ino), ino).0, _ => ino.0 }
+        match self.path(ino).and_then(|p| self.st(&p)) { Ok(s) if s.nlink > 1 => self.t.lock().num(s.dev, s.ino), _ => ino.0 }
     }
 }
 
@@ -193,7 +236,7 @@ impl InodeOps for VfsFs {
         let d = self.path(dir)?;
         self.entry(&join(&d, name))
     }
-    fn getattr(&self, ino: Ino) -> R<Attr> { Ok(attr_of(&self.st(&self.path(ino)?)?)) }
+    fn getattr(&self, ino: Ino) -> R<Attr> { let (p, gen) = self.bound(ino)?; Ok(attr_of(&self.st(&p)?, gen)) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         let p = self.path(ino)?;
         if sa.mask & sa::MODE != 0 { real::chmod(self.pid, &p, sa.mode & 0o7777).map_err(en)?; }
@@ -220,38 +263,20 @@ impl InodeOps for VfsFs {
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let p = self.path(dir)?;
         let fd = real::open(self.pid, &p, O_DIRECTORY, 0).map_err(en)?;
-        let mut all: Vec<(Vec<u8>, DirKind, u64)> = Vec::new();
-        let dev = self.st(&p)?.dev;
-        let mut buf = alloc::vec![0u8; 16384];
-        let mut bytes = 0;
-        loop {
-            let n = match real::getdents(self.pid, fd, &mut buf) { Ok(n) => n, Err(e) => { let _ = real::close(self.pid, fd); return Err(en(e)); } };
-            if n == 0 { break; }
-            if sched::signal::fatal_signal_pending() { let _ = real::close(self.pid, fd); return Err(Errno(4)); } // EINTR
-            let mut o = 0;
-            while o + 19 <= n {
-                let reclen = u16::from_le_bytes([buf[o + 16], buf[o + 17]]) as usize;
-                if reclen < 20 || o + reclen > n { break; }
-                let ty = buf[o + 18];
-                let nm = &buf[o + 19..o + reclen];
-                let nl = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
-                let kind = match ty { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
-                // The other side may be a FUSE server that never ends, and this is kernel memory.
-                bytes += nl;
-                if all.len() >= 1_000_000 || bytes > 64 << 20 || all.try_reserve(1).is_err() {
-                    let _ = real::close(self.pid, fd);
-                    return Err(ENOMEM);
-                }
-                all.push((nm[..nl].to_vec(), kind, u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())));
-                o += reclen;
-            }
-        }
+        let (mut names, mut all): (Vec<u8>, Vec<(usize, DirKind, u64)>) = (Vec::new(), Vec::new());
+        let r = self.st(&p).and_then(|s| self.read_names(fd, &mut names, &mut all).map(|_| s.dev));
         let _ = real::close(self.pid, fd);
-        for (i, (name, kind, real)) in all.iter().enumerate().skip(cookie as usize) {
-            let mut ino = self.ino_of(&join(&p, name));
-            // As `stat_ino`.
-            if *kind != DirKind::Dir && *real != 0 { ino = self.first((dev, *real), ino); }
-            if !sink.push(name, ino, *kind, i as u64 + 1, None) { break; }
+        let dev = r?;
+        let mut full = join(&p, b"");
+        let dirlen = full.len();
+        for (i, &(at, kind, real)) in all.iter().enumerate().skip(cookie as usize) {
+            let name = &names[at..all.get(i + 1).map_or(names.len(), |n| n.0)];
+            // The number a lookup would give. None is bound: a listing says nothing about who uses what.
+            full.truncate(dirlen);
+            full.try_reserve(name.len()).map_err(|_| ENOMEM)?;
+            full.extend_from_slice(name);
+            let ino = { let mut t = self.t.lock(); match t.by_path.get(&full) { Some(&i) => i, None => t.num(dev, real) } };
+            if !sink.push(name, Ino(ino), kind, i as u64 + 1, None) { break; }
         }
         Ok(())
     }

@@ -454,7 +454,7 @@ impl OvlFs {
         Ok(p)
     }
 
-    fn dir_empty(&self, ino: u64) -> R<bool> { Ok(self.build_snapshot(ino)?.len() <= 2) }
+    fn dir_empty(&self, ino: u64) -> R<bool> { Ok(self.build_snapshot(ino)?.names() <= 2) }
 
     /// What a new object in upper directory `pup` gets (Linux `ovl_create_or_link`: `posix_acl_create` with the parent): its
     /// permission bits, and the ACLs to set on it. `mode` is the caller's (`xattr::pack_create_mode`, with the umask). Asked here

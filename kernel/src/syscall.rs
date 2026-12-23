@@ -11998,7 +11998,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             if crate::boot_cmdline().map_or(false, |c| c.split_whitespace().any(|w| w == "ovl.vfsfs=0")) { return Err(-22); }
             let mut cur = bp.clone();
             loop {
-                let ino = ad.ino_of(&cur);
+                let ino = ad.ino_of(&cur).map_err(|e| e.neg() as isize)?;
                 let a = fscore::InodeOps::getattr(&**ad, ino).map_err(|e| e.neg() as isize)?;
                 if a.kind() == fscore::S_IFLNK {
                     hops += 1;
