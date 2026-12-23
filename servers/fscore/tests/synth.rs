@@ -414,3 +414,21 @@ fn pages_snapshot_and_bin() {
     assert!(rd(&s, i3, f3, 0, 300_000).unwrap() == table);
     assert_eq!(rd(&s, i3, f3, 199_990, 100).unwrap(), &table[199_990..]);
 }
+
+/// A directory has one provider: a second one is refused and the first one's entries stay.
+#[test]
+fn second_provider_is_refused() {
+    struct One(&'static str);
+    impl DirProvider for One {
+        fn lookup(&self, n: &[u8]) -> Option<Spec> { (n == self.0.as_bytes()).then(|| Spec::text("x")) }
+        fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { (i == 0).then(|| (self.0.into(), Spec::text("x"))) }
+    }
+    let s = Synth::new("sysfs");
+    let d = s.add_path("devices/platform", Spec::dir(0o755)).unwrap();
+    s.set_provider(d, Arc::new(One("usb1"))).unwrap();
+    assert_eq!(s.set_provider(d, Arc::new(One("nic.0"))), Err(EEXIST));
+    // The other way to give a directory a provider.
+    assert_eq!(s.add_path("devices/platform", Spec::dir_with(Arc::new(One("nic.0")))), Err(EEXIST));
+    assert!(s.lookup(Ino(d), b"usb1", &Cx::root()).is_ok());
+    assert!(s.lookup(Ino(d), b"nic.0", &Cx::root()).is_err());
+}

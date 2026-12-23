@@ -105,7 +105,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
             let show: Show = Arc::new(move |out: &mut Vec<u8>| match backend_attr(&n) { Some(v) => out.extend_from_slice(&v), None => out.extend_from_slice(&d) });
             let _ = s.add_path(&format!("{devdir}/config"), Spec::attr(show));
         }
-        if let Some(ino) = s.resolve(&devdir) { let _ = s.set_provider(ino, Arc::new(BackendAttrs)); }
+        provide(s, &devdir, Arc::new(BackendAttrs));
         // Firefox's RDD broker policy is built from the files that exist here; Intel iHD reads
         // `driver` (readlink), `irq` and `resource`.
         link(s, &format!("{devdir}/driver"), &format!("{to_sys}/bus/pci/drivers/virtio-pci"));
@@ -155,11 +155,17 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
 
 /// Make directory `rel` a provider directory (replacing the plain one `build` may have made).
 fn attach(s: &Arc<Synth>, rel: &str, abs: &str, skip: &'static [&'static str]) {
-    if let Some(ino) = s.resolve(rel) {
-        // Re-attach: swap the plain directory for one carrying the provider but keep its static children.
-        let _ = s.set_provider(ino, provider(abs, skip));
-    } else {
-        let _ = s.add_path(rel, Spec::dir_with(provider(abs, skip)));
-    }
+    provide(s, rel, provider(abs, skip));
+}
+
+/// Let `p` make the entries of directory `path`; it is created when missing, and fixed entries stay. Every directory has one
+/// provider. Which ones there are is the same at every boot, so a second one for a directory stops the boot instead of hiding
+/// the entries of one of them: let one provider answer for both, as `devtree` does for `devices/platform`.
+pub(crate) fn provide(s: &Arc<Synth>, path: &str, p: Arc<dyn DirProvider>) {
+    let r = match s.resolve(path) {
+        Some(ino) => s.set_provider(ino, p),
+        None => s.add_path(path, Spec::dir_with(p)).map(|_| ()),
+    };
+    if let Err(e) = r { panic!("sysfs: no provider for /sys/{path}: {e:?}"); }
 }
 

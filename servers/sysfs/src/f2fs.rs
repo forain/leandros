@@ -7,6 +7,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use fscore::synth::{DirProvider, Show, Spec, Synth};
+use crate::tree::provide;
 
 const ATTRS: &[&str] = &[
     "cp_version", "features", "free_segments", "main_blkaddr", "read_only", "segment_count_main", "valid_blocks", "valid_nodes",
@@ -66,5 +67,5 @@ impl DirProvider for Vols {
 }
 
 pub fn build(s: &Arc<Synth>) {
-    let _ = s.add_path("fs/f2fs", Spec::dir_with(Arc::new(Vols)));
+    provide(s, "fs/f2fs", Arc::new(Vols));
 }

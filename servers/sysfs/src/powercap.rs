@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use fscore::synth::{DirProvider, Spec, Synth};
+use crate::tree::provide;
 #[cfg(target_arch = "x86_64")]
 use fscore::{synth::{Show, Store}, Errno, EACCES, EINVAL};
 
@@ -123,5 +124,5 @@ impl DirProvider for ClassDir {
 }
 
 pub fn build(s: &Arc<Synth>) {
-    let _ = s.add_path("class/powercap", Spec::dir_with(Arc::new(ClassDir)));
+    provide(s, "class/powercap", Arc::new(ClassDir));
 }

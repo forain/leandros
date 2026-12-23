@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fscore::synth::{DirProvider, Kind, Spec, Store, Synth};
+use crate::tree::provide;
 
 /// One enumerated device.
 pub struct Dev {
@@ -125,5 +126,5 @@ impl DirProvider for Devices {
 
 pub fn build(t: &Arc<Synth>) {
     let _ = t.add_path("bus/usb/drivers", Spec::dir(0o755));
-    let _ = t.add_path("bus/usb/devices", Spec::dir_with(Arc::new(Devices)));
+    provide(t, "bus/usb/devices", Arc::new(Devices));
 }
