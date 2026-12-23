@@ -179,6 +179,7 @@ pub fn real_target(port: u32, file_id: u64, shared: bool) -> Option<Result<Optio
 pub fn fault_page(port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     match find(port) { Some((_, f)) => f.fault_page(port, ino, dst, len, pos), None => EBADF }
 }
+pub fn fault_fill(port: u32, ino: u64, len: usize, pos: u64) -> Option<isize> { find(port)?.1.fault_fill(port, ino, len, pos) }
 pub fn exec_read(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     match find(port) { Some((_, f)) => f.exec_read(port, file_id, dst, len, pos), None => EBADF }
 }
@@ -210,7 +211,7 @@ pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8]) { if let Some((_, f)
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
 pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
 pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
-pub fn page_wnear(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(false, |x| x.1.page_wnear(port, ino, pgoff)) }
+pub fn pages_wnear(port: u32, ino: u64, pgoff: u64, n: usize) -> u64 { find(port).map_or(0, |x| x.1.pages_wnear(port, ino, pgoff, n)) }
 /// The mm gate of a store to a clean shared page: 0 writable, 1 SIGBUS, 2 call `page_mkwrite_sleep` first. One lookup.
 pub fn page_mkwrite_gate(port: u32, ino: u64, pgoff: u64) -> u8 {
     match find(port) {

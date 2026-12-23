@@ -335,6 +335,33 @@ fn fault_and_page_mkwrite() {
 }
 
 #[test]
+fn populate_fills_the_cache_and_copies_nothing() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    let d = pattern(5 * P + 100);
+    let size = d.len() as u64;
+    e.fs.put(INO, d.clone());
+    // The window reaches past the end: only the file's bytes count.
+    assert_eq!(populate(&fm, INO, size, 2 * P as u64, 16 * P), Some(3 * P + 100));
+    let k = key(&fm);
+    let mut one = [0usize; 1];
+    for pg in 2..6u64 {
+        assert_eq!(fm.store.pin_run(k, pg, &mut one), Run::Hit(1), "page {pg}");
+        let page = unsafe { std::slice::from_raw_parts(fm.store.page_ptr(one[0]) as *const u8, P) };
+        let from = pg as usize * P;
+        let n = P.min(d.len() - from);
+        assert_eq!(&page[..n], &d[from..from + n]);
+        assert!(page[n..].iter().all(|&b| b == 0), "the tail past the end is zero");
+        fm.store.unpin(&one);
+    }
+    assert_eq!(e.st.dirty_of(k), 0);
+    // Cached already, past the end, unaligned: nothing to fill; the caller reads (or has its answer).
+    assert_eq!(populate(&fm, INO, size, 2 * P as u64, P), None);
+    assert_eq!(populate(&fm, INO, size, 6 * P as u64, P), Some(0));
+    assert_eq!(populate(&fm, INO, size, 100, P), None);
+}
+
+#[test]
 fn invalidate_range_flushes_dirty_then_drops() {
     let e = env(4096);
     let fm = e.fm(WritePolicy::Back);

@@ -227,5 +227,29 @@ reference that does not live in a BTree, a batched fill for sequential writes, a
   alias/mount-namespace mount of a hidden instance, so `sys_umount2` never reached `memfs_server::unmount` (its busy check) and
   `vfs::alias::remove` / `vfs::mnt::umount` just dropped the mount. Now the last mount of an instance (`sb_refs` equals the mounts
   of it in this namespace) is EBUSY without MNT_DETACH/MNT_FORCE while a file is open, a mapping pins an inode, or a task's cwd is
-  inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). Open: bind mounts / other namespace copies
-  of the instance are never busy-checked (Linux checks per mount).
+  inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). A cwd or root inside is checked for every
+  mount of the instance since the migration step below; open files only for its last mount.
+
+## Migration step (2026-12-23): cheaper shared faults, built-in trees, umount
+
+Not measured yet, so both knobs below stay off by default.
+
+* **Shared faults.** A fault of a shared mapping that missed the page cache read its window twice through buffers (64 KiB zeroed,
+  filled through an 8 KiB bounce, then thrown away: a shared mapping maps the cached frames). It now only fills the cache
+  (`mm::vmm::file_fill` -> `FastFs::fault_fill` -> `filemap::populate`); without memory, or when somebody else fills the page, the
+  old read follows. The fill counts as a fault, so it may exceed the cache cap, as a mapping must.
+* **Write faults.** The neighbours of a write fault are looked up, allowed (`FastFs::pages_wnear`, a bit per page) and dirtied as one
+  run: three lock holds a window, not four a page.
+* **Memfds** (`memfd.memfs=1`): the whole window of a write fault is charged at once. Its pages are in the cache already, so one
+  fault serves 16 pages. `st_blocks` and SEEK_DATA of a memfd then show the window as data, as large folios do on Linux. Files
+  with a name are charged by the page, as before.
+* **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
+  memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
+  instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files (`/tmp/dmabuf:N`,
+  `/tmp/memfd:NAME`, `/proc` snapshots) name the pool directly and are not affected.
+* **umount** of a tmpfs is EBUSY while a task of the same mount namespace has its cwd or root inside, whatever other mounts the
+  instance has; a cwd of another namespace with the same text no longer counts. Open: which mount a file was opened through is
+  not recorded, so open files hold only the last mount.
+* **Still on the pool:** dma-buf exports, `/proc` snapshots, and memfds and the built-in trees by default.
+* **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
+  the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.

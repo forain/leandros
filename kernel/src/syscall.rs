@@ -487,13 +487,22 @@ fn exec_file_mkwrite_sleep(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite_sleep(e.port, e.ino, pgoff) >= 0
 }
 
-/// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
-fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
-    if cap < MMAP_CAP_BASE { return false; }
+/// mm hook: which of the `n` fault-around neighbours from `pgoff` on may be mapped writable now (bit 0: `pgoff`)?
+fn exec_file_wnear(cap: usize, pgoff: u64, n: usize) -> u64 {
+    if cap < MMAP_CAP_BASE { return 0; }
     let i = cap - MMAP_CAP_BASE;
-    if i >= MAX_MMAP_FILES { return false; }
-    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return false };
-    fscore::fast::page_wnear(e.port, e.ino, pgoff)
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::pages_wnear(e.port, e.ino, pgoff, n)
+}
+
+/// mm hook: cache the pages of a shared mapping's fault without copying them out (see `mm::vmm::FileFillFn`).
+fn exec_file_fill(cap: usize, offset: u64, len: usize) -> isize {
+    if cap < MMAP_CAP_BASE { return -1; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return -1; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) if e.hold == 0 => e, _ => return -1 };
+    fscore::fast::fault_fill(e.port, e.ino, len, offset).unwrap_or(-1)
 }
 
 /// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
@@ -616,6 +625,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
+    mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -11772,6 +11782,41 @@ pub(crate) struct MountCall<'a> {
     ex: &'a MountExtra,
 }
 
+/// The built-in tmpfs trees that are memfs instances (`tmpfs.builtin=`): mount point and superblock. Written once, at boot.
+static BUILTIN_TMPFS: spin::Once<Vec<(&'static [u8], u32)>> = spin::Once::new();
+
+/// Is the instance made at boot still what is mounted at `mp`? (After umount and mount it is a tmpfs like any other.)
+fn builtin_tmpfs_at(mp: &[u8]) -> bool {
+    BUILTIN_TMPFS.get().map_or(false, |v| v.iter().any(|&(m, sb)| m == mp && vfs::alias::tmpfs_sb_at(mp).map_or(false, |x| x.0 == sb)))
+}
+
+/// Put a memfs instance on each built-in tmpfs tree `tmpfs.builtin=` names, before any program runs. A tree whose instance
+/// cannot be made stays on the VFS pool. Returns the trees that were replaced.
+pub(crate) fn mount_builtin_tmpfs() -> usize {
+    let want = memfs_server::builtin();
+    if want == 0 { return 0; }
+    let trees: [(u32, &'static [u8], u16, &[(&[u8], u32)]); 3] = [
+        (memfs_server::BUILTIN_TMP, b"/tmp", 0o1777, &[]),
+        (memfs_server::BUILTIN_SHM, b"/dev/shm", 0o1777, &[]),
+        (memfs_server::BUILTIN_RUN, b"/run", 0o755, &[(b"user", 0o755), (b"user/0", 0o700)]),
+    ];
+    let mut done = Vec::new();
+    for (bit, mp, mode, dirs) in trees {
+        if want & bit == 0 { continue; }
+        let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
+        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, false, false, false, false) == 0
+            && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
+        { done.push((mp, sb)); }
+        vfs::mnt::sb_put(sb);
+    }
+    let n = done.len();
+    if n != 0 { vfs::set_tmpfs_replaced(); }
+    BUILTIN_TMPFS.call_once(|| done);
+    n
+}
+
 /// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nosuid/nodev/noexec
 /// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
 pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
@@ -11781,6 +11826,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     // alias holds the reference that keeps it alive; umount frees it.
     let mp = target_path.ns_bytes();
     if mp == b"/" { return -16; } // EBUSY
+    if builtin_tmpfs_at(mp) { vfs::alias::set_flags(mp, (flags & 0x0e) as u8); return 0; }
     match kpath_is_dir(target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
@@ -13026,10 +13072,13 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
-    // The last mount of a memfs instance is busy while one of its files is open or mapped, or a task's cwd is inside.
+    // A tmpfs mount is busy while a task of this namespace has its cwd or root inside, also when it is one of several mounts of
+    // the instance (a bind mount, another namespace's copy); the last one also while a file is open or mapped.
     if flags & (MNT_FORCE | MNT_DETACH) == 0 {
-        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, target.ns_bytes()) {
-            if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
+        let t = target.ns_bytes();
+        if t != b"/" && vfs::mnt::tmpfs_mounted_at(mns, t) && (sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns)) { return -16; }
+        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
+            if local == 1 && memfs_server::sb_busy(sb) { return -16; }
         }
     }
     match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
@@ -13075,11 +13124,12 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
     let target_path = match resolve_user_path(target_ptr) { Ok(p) => p, Err(e) => return e };
-    // A tmpfs (memfs) instance's last mount is busy while a file of it is open or mapped, or a task's cwd is inside
-    // (MNT_DETACH / MNT_FORCE skip the check).
+    // A mount of a tmpfs instance is busy while a task's cwd or root is inside, the last one also while a file of it is open
+    // or mapped: which of several mounts a file was opened through is not recorded (MNT_DETACH / MNT_FORCE skip the check).
     if umount_flags & 3 == 0 {
         if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
-            if refs <= 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target_path.ns_bytes())) { return -16; }
+            let t = target_path.ns_bytes();
+            if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) || (refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
         }
     }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).

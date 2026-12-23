@@ -7925,16 +7925,22 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
+            let inject = pagein_eio_injected(pid);
+            // A shared mapping of a memory-backed file needs its pages in the cache, not a copy of them.
+            let mut filled = if inject { None } else { mm::vmm::file_fill(&p) };
             // No memory for even one page: the OOM policy below decides (it never aborts the kernel).
-            if let Some(mut bounce) = p.bounce() {
+            if let Some(mut bounce) = if filled.is_some() { Some(alloc::vec::Vec::new()) } else { p.bounce() } {
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
             let mut attempt = 0u32;
             let f = loop {
             let io0 = current_block_reads();
-            let got = if p.len == 0 { 0 } else if pagein_eio_injected(pid) {
+            let got = if p.len == 0 { 0 } else if inject {
                 -5 // EIO, injected (mm.pagein_eio=<comm>)
-            } else {
+            } else if let Some(n) = filled.take() { n } else {
+                if bounce.is_empty() {
+                    match p.bounce() { Some(b) => bounce = b, None => break mm::vmm::Fault::Oom }
+                }
                 mm::vmm::file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
             };
             let major = current_block_reads() != io0;

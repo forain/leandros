@@ -769,6 +769,25 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     true
 }
 
+/// [`mark_dirty`] for the pages from `pgoff` on whose bit is set in `may` (`frames[i]`: the frame of page `pgoff + i`), in one
+/// lock hold. Returns the bits of the pages that are dirty now; the others are not the cached frames (any more).
+pub fn mark_dirty_run(key: u64, pgoff: u64, frames: &[usize], may: u64) -> u64 {
+    if may == 0 || frames.is_empty() { return 0; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let n = frames.len().min(64);
+    let (mut done, mut fresh) = (0u64, 0usize);
+    for (&pg, p) in fe.pages.range_mut(pgoff..pgoff.saturating_add(n as u64)) {
+        let i = (pg - pgoff) as usize;
+        if may >> i & 1 == 0 || p.state != ST_UPTODATE || p.phys != frames[i] { continue; }
+        p.seq = p.seq.wrapping_add(1);
+        if p.flags & F_DIRTY == 0 { p.flags |= F_DIRTY; fresh += 1; }
+        done |= 1 << i;
+    }
+    for _ in 0..fresh { fe.note_dirty(); }
+    done
+}
+
 /// What [`mark_dirty_granted`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Granted {

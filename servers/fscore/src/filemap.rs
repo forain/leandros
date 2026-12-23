@@ -450,6 +450,21 @@ pub fn fault(fm: &Fm, ino: Ino, size: u64, pg: u64, dst: *mut u8, len: usize) ->
     read_ex(fm, ino, size, pg * PAGE, dst, len.min(PG), true)
 }
 
+/// First half of a shared mapping's fault that missed the cache: fill from page `pos / PAGE` on, copying nothing (the mapping
+/// takes the cached frames). Returns the bytes of `[pos, pos + len)` that lie inside the file; the pages after the first may be
+/// missing from the cache. None: nothing was filled (no memory, somebody else is filling, an I/O error): read instead.
+pub fn populate(fm: &Fm, ino: Ino, size: u64, pos: u64, len: usize) -> Option<usize> {
+    let st = fm.store;
+    if pos % PAGE != 0 || !st.read_cache_enabled() { return None; }
+    if pos >= size { return Some(0); }
+    let key = fm.key(ino)?;
+    if st.file_size(key).is_none() { st.set_size(key, size); }
+    let n = (size - pos).min(len as u64) as usize;
+    if n == 0 { return None; }
+    fill(fm, ino, key, size, pos / PAGE, (n + PG - 1) / PG, Mode::Read, false, true).ok()?;
+    Some(n)
+}
+
 // ── write ─────────────────────────────────────────────────────────────────────────────────────
 
 const WT_CHUNK: usize = 1 << 20;
