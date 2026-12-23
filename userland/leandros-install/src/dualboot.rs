@@ -210,6 +210,33 @@ fn windows_gate(gate: &mut Gate, v: crate::windows::Verdict) {
     }
 }
 
+/// Would the firmware start `loader`, the boot loader of this system that an installation gets too?
+fn secure_boot_gate(gate: &mut Gate, loader: Result<&[u8], String>) {
+    use crate::secureboot as sb;
+    let (status, msg) = sb::verdict(sb::state(std::path::Path::new(sb::EFIVARS)), loader.and_then(sb::signed));
+    match status {
+        "fail" => gate.fail("SB", "Secure Boot", &msg),
+        "pass" => gate.pass("SB", "Secure Boot", &msg),
+        _ => gate.na("SB", "Secure Boot", &msg),
+    }
+}
+
+/// Gate SB alone, before a whole disk is erased. `esp`: the ESP this system was started from. Only a Secure Boot that is on
+/// refuses; when the boot loader cannot be read the state is not known.
+pub fn check_secure_boot(esp: &Dev, out: &Out) -> Result<(), String> {
+    let name = crate::conf::EFI_NAME;
+    let loader = read_fat_file(esp, &format!("EFI/BOOT/{name}"));
+    let mut gate = Gate { out, failed: Vec::new() };
+    secure_boot_gate(&mut gate, loader.as_deref().map_err(|e| format!("boot ESP: {e}")));
+    if gate.failed.is_empty() { Ok(()) } else { Err("nothing was written: Secure Boot is on".into()) }
+}
+
+/// Free space can be made on `target` in Windows: how, when there is a Windows volume with enough of it.
+pub fn windows_can_shrink(target: &str, need: u64) -> Option<String> {
+    let (mut disk, g) = read_gpt(target).ok()?;
+    crate::windows::shrink_advice(&mut disk, &g, need)
+}
+
 /// Gate W1 alone, for `espctl repair-esp`, which writes to an ESP of the disk `target`. false: it refuses.
 pub fn check_windows(target: &str, out: &Out) -> Result<bool, String> {
     let (mut disk, g) = read_gpt(target)?;
@@ -557,12 +584,12 @@ pub fn install(o: &Opts) -> Result<(), String> {
             gate.pass("G5", "size", &format!("gap {}..{} ({} MiB): boot 512 MiB, root {} MiB, home {} MiB, log 64 MiB", big.unwrap().0, big.unwrap().1, (big.unwrap().1 - big.unwrap().0 + 1) * S >> 20, root_bytes >> 20, l.home.1 * S >> 20));
             Some(l)
         }
-        Some(Err(e)) => {
-            gate.fail("G5", "size", &e);
-            None
-        }
-        None => {
-            gate.fail("G5", "size", "no free space on the disk");
+        r => {
+            let mut m = match r { Some(Err(e)) => e, _ => "no free space on the disk".into() };
+            if let Some(a) = windows_can_shrink(&target, BOOT_BYTES + root_bytes + MIN_HOME_BYTES + LOG_BYTES) {
+                m = format!("{m}. {a}");
+            }
+            gate.fail("G5", "size", &m);
             None
         }
     };
@@ -598,6 +625,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
             }
         }
     }
+    secure_boot_gate(&mut gate, Ok(&limine_bin));
     // G7: backup space on the stick.
     let esp_bytes = esp_ent.as_ref().map_or(0, |e| (e.last - e.first + 1) * S);
     let backup_dir = format!("/home/dualboot-backup/bk-{}", mkhome::now());
@@ -957,6 +985,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
             }
         }
     }
+    secure_boot_gate(&mut gate, Ok(&limine_bin));
     // R7: backup space; R8: power.
     let esp_bytes = len(&set.esp);
     let backup_dir = format!("/home/dualboot-backup/bk-{}", mkhome::now());

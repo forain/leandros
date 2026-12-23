@@ -198,6 +198,35 @@ fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> (String, Result<
     (s.label, r)
 }
 
+/// What a Windows keeps free when it makes room: it needs space for its updates.
+const WINDOWS_KEEPS: u64 = 20 << 30;
+
+/// How to get `need` bytes of unallocated space on this disk in Windows, when a volume that is shut down cleanly has them.
+/// Windows shrinks its own volume best: it moves files out of the way and knows which it cannot move.
+pub fn shrink_advice<F: Read + Seek>(disk: &mut F, g: &Gpt, need: u64) -> Option<String> {
+    let mut best: Option<(u64, usize, String, u64)> = None;
+    for (i, e) in g.used().into_iter().filter(|(_, e)| e.ptype == BASIC_DATA_TYPE) {
+        let (base, len) = (e.first * g.ss, (e.last - e.first + 1) * g.ss);
+        let (label, Ok(Some(_))) = volume(disk, base, len) else { continue };
+        let Ok(free) = ntfs::free(disk, base, len) else { continue };
+        if best.as_ref().is_none_or(|b| free > b.0) {
+            best = Some((free, i + 1, label, len));
+        }
+    }
+    let (free, n, label, len) = best?;
+    let name = if label.is_empty() { format!("p{n}") } else { format!("p{n} \"{label}\"") };
+    let name = format!("{name} ({}, {} free)", size_text(len), size_text(free));
+    if free < need.saturating_add(WINDOWS_KEEPS) {
+        return Some(format!("The Windows volume {name} has too little free space to make room; free up space in Windows first"));
+    }
+    // Disk Management counts in units of 1 MiB; two more for the alignment at both ends.
+    let mib = need.div_ceil(1 << 20) + 2;
+    Some(format!(
+        "Windows can make room: in Windows open Disk Management, right-click the volume {name}, choose \"Shrink Volume\", enter at least {mib} MB, \
+         leave the new space unallocated, then shut down with \"shutdown /s /t 0\""
+    ))
+}
+
 /// How the person gives LeandrOS a place in the firmware's boot menu. The
 /// installer does not write firmware variables; Windows stays the default.
 pub fn boot_help(efi_name: &str) -> String {
@@ -297,6 +326,20 @@ mod tests {
         assert!(refuses(verdict(("sda", &c(0, &[])), Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
         assert!(refuses(verdict(("sda", &c(1, &[])), Ok(true), &other(Err("read error".into()))), "sdb cannot be checked"));
         assert!(refuses(verdict(("sda", &c(0, &[])), Err("bad FAT".into()), &[]), "bad FAT"));
+    }
+
+    #[test]
+    fn room_is_made_in_windows() {
+        let ntfs = |s: Spec| (BASIC_DATA_TYPE, build(&s));
+        let ask = |parts: &[([u8; 16], Vec<u8>)], need| { let (mut d, g) = disk(parts); shrink_advice(&mut d, &g, need) };
+        // The volume of the tests has 620 KiB free: never enough.
+        let m = ask(&[ntfs(Spec::default())], 1 << 30).unwrap();
+        assert!(m.contains("p1 \"Disk C\"") && m.contains("too little"), "{m}");
+        // Nothing is said about volumes that Windows has to look after first, nor about other file systems.
+        assert_eq!(ask(&[ntfs(Spec { vol_flags: 1, ..Default::default() })], 1), None);
+        assert_eq!(ask(&[ntfs(Spec { hiber: header(b"hibr"), ..Default::default() })], 1), None);
+        assert_eq!(ask(&[(BASIC_DATA_TYPE, vec![0; LEN as usize])], 1), None);
+        assert_eq!(ask(&[], 1), None);
     }
 
     #[test]
