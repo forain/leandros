@@ -47,7 +47,7 @@ def main():
         env = dict(os.environ, REPO=REPO, T=t, M6=m6, DYN_S3=os.path.join(t, "none"), TMPDIR=t)
 
         def start(text):
-            return subprocess.Popen(["bash", "-c", BUILD, "build", text], env=env, text=True,
+            return subprocess.Popen(["bash", "-c", BUILD, "build", text], env=env, text=True, errors="replace",
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
         def staged(text):

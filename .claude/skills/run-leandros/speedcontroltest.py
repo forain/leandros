@@ -60,7 +60,7 @@ try:
         ld = f"{tree}/linkers/{arch}.ld"
         shutil.copy(f"{ROOT}/linkers/{arch}.ld", ld)
         original = open(ld).read()
-        r = subprocess.run([sys.executable, TOOL, arch, base, head, tree], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, TOOL, arch, base, head, tree], capture_output=True, text=True, errors="replace")
         check(f"{arch}: the linker script of this tree is understood", r.returncode == 0, r.stderr)
         text = open(ld).read()
         at = {m[2]: int(m[1], 16) for m in re.finditer(r"\. = 0x([0-9a-f]+); \*\(\.\w+\.([\w.]+?)(?: [^)]*)?\)", text)}
@@ -72,12 +72,12 @@ try:
         check(f"{arch}: what has no address is still linked", rest == [1, 1, 1], rest)
         lines = lambda x: {l.strip() for l in x.splitlines()}
         check(f"{arch}: nothing of the original is lost", lines(original) <= lines(text), lines(original) - lines(text))
-        r = subprocess.run([sys.executable, TOOL, arch, base, head, tree], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, TOOL, arch, base, head, tree], capture_output=True, text=True, errors="replace")
         check(f"{arch}: a script that was rewritten already is refused", r.returncode == 1 and open(ld).read() == text, r.stdout)
-    r = subprocess.run([sys.executable, TOOL, "--check", base, head, head], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, TOOL, "--check", base, head, head], capture_output=True, text=True, errors="replace")
     check("--check counts", "base: 1 of 3 " in r.stdout and "control: 4 of 4 " in r.stdout, r.stdout + r.stderr)
     stripped = elf(f"{tmp}/stripped", [])
-    r = subprocess.run([sys.executable, TOOL, "x86_64", stripped, head, f"{tmp}/x86_64"], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, TOOL, "x86_64", stripped, head, f"{tmp}/x86_64"], capture_output=True, text=True, errors="replace")
     check("a stripped kernel is an error, not an empty control", r.returncode == 1 and "stripped" in r.stderr, r.stderr)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
