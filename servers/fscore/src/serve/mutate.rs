@@ -676,8 +676,8 @@ impl Serve {
         path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
         let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx) };
         match self.add_file(f) {
-            Some(slot) => Ok(slot as i64),
-            None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
+            Ok(slot) => Ok(slot as i64),
+            Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
         }
     }
 
@@ -731,8 +731,8 @@ impl Serve {
             };
             let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx) };
             match self.add_file(f) {
-                Some(slot) => Ok(Some(slot as i64)),
-                None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
+                Ok(slot) => Ok(Some(slot as i64)),
+                Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
             }
         })();
         match r {

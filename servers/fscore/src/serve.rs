@@ -205,8 +205,15 @@ const LC_NAME: usize = 31; // 63 grew the per-CPU entry: vp4b perfab stat_hot_t1
 #[derive(Clone, Copy)]
 struct LcEnt { cg: u64, ng: u64, ig: u64, epoch: u64, dir: u64, nlen: u8, name: [u8; LC_NAME], ino: u64, attr: Attr }
 #[repr(align(128))]
-struct LcCpu { busy: core::sync::atomic::AtomicBool, e: core::cell::UnsafeCell<[Option<LcEnt>; LC_N]> }
-unsafe impl Sync for LcCpu {}
+struct LcPart { busy: core::sync::atomic::AtomicBool, e: core::cell::UnsafeCell<[Option<LcEnt>; LC_PN]> }
+unsafe impl Sync for LcPart {}
+/// The entries of a CPU are in `LC_PARTS` blocks of `LC_PN`.
+const LC_PARTS: usize = 2;
+const LC_PN: usize = LC_N / LC_PARTS;
+type LcTab = Split<LcPart, { LC_CPUS * LC_PARTS }, 1>;
+type DTab = Split<Mutex<Bucket<DEnt>>, { DBUCKETS / 64 }, 64>;
+type ITab = Split<Mutex<Bucket<IEnt>>, { IBUCKETS / 64 }, 64>;
+type Gens = Split<AtomicU64, { GSH / 512 }, 512>;
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
 
@@ -217,9 +224,10 @@ struct IEnt {
     ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64,
     parent: u64, name: Box<[u8]>,
 }
-/// `N` values in one block of at most 32 KiB, for which the heap waits a few rounds in fragmented memory. `None` when it has none then.
+/// `N` values in one block of at most a page: for more pages in a row the heap gives up after a few rounds when memory is
+/// fragmented. `None` when it has none.
 fn block<T, const N: usize>(f: &impl Fn() -> T) -> Option<Box<[T; N]>> {
-    const { assert!(N * core::mem::size_of::<T>() <= 32 << 10) };
+    const { assert!(N * core::mem::size_of::<T>() <= crate::room::BLOCK) };
     let mut v = Vec::new();
     v.try_reserve_exact(N).ok()?;
     v.extend((0..N).map(|_| f()));
@@ -256,9 +264,9 @@ impl<T> Bucket<T> {
 /// Regular files that were seen without file capabilities (see `Serve::drop_caps`): per shard a count of the changes, so that an
 /// answer from before one is not kept, and the last few inode numbers. A number that is given to a new file stays right: a new
 /// file has none.
-struct NoCap(Box<[Mutex<(u64, [Option<u64>; 4], usize)>; 64]>);
+struct NoCap(Split<Mutex<(u64, [Option<u64>; 4], usize)>, 2, 32>);
 impl NoCap {
-    fn new() -> Option<NoCap> { Some(NoCap(block(&|| Mutex::new((0, [None; 4], 0)))?)) }
+    fn new() -> Option<NoCap> { Some(NoCap(Split::new(|| Mutex::new((0, [None; 4], 0)))?)) }
     fn sh(&self, ino: u64) -> &Mutex<(u64, [Option<u64>; 4], usize)> { &self.0[fnv(ino, b"") % self.0.len()] }
     fn has(&self, ino: u64) -> bool { self.sh(ino).lock().1.contains(&Some(ino)) }
     fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock().0 }
@@ -310,26 +318,46 @@ pub enum Wr { E(Errno), Redirect }
 impl From<Errno> for Wr { fn from(e: Errno) -> Wr { Wr::E(e) } }
 
 /// `oflags`: the `OpenFlags` the file system answered at open.
-/// The open-file table: slots plus a stack of free ones (open/close are O(1), not a scan of every open file).
+/// The open-file table: slots in blocks of one page, the free ones in a list through the slots (open/close are O(1), not a scan of
+/// every open file, and a close allocates nothing).
 #[derive(Default)]
-struct FileTab { v: Vec<Option<OFile>>, free: Vec<u32> }
-impl core::ops::Deref for FileTab { type Target = Vec<Option<OFile>>; fn deref(&self) -> &Self::Target { &self.v } }
-impl core::ops::DerefMut for FileTab { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.v } }
+struct FileTab { v: Vec<FChunk>, /** first free slot + 1, 0: none */ free: u32 }
+/// Slots of one block.
+const FCHUNK: usize = 32;
+type FChunk = Box<[Slot; FCHUNK]>;
+/// `next`: the free slot after this one + 1, while this one is free.
+struct Slot { f: Option<OFile>, next: u32 }
+/// Slots of one shard (a file id has 16 bits for them).
+const FMAX: usize = 1 << 16;
 impl FileTab {
     /// Slot index of `fid` (the low 16 bits; the bits above name the shard, see `Files`).
-    fn get(&self, fid: usize) -> Option<&Option<OFile>> { self.v.get(fid & 0xffff) }
-    fn get_mut(&mut self, fid: usize) -> Option<&mut Option<OFile>> { self.v.get_mut(fid & 0xffff) }
-    fn insert(&mut self, f: OFile) -> Option<usize> {
-        if let Some(i) = self.free.pop() { self.v[i as usize] = Some(f); return Some(i as usize); }
-        if self.v.len() >= 1 << 16 { return None; }
-        self.v.push(Some(f));
-        Some(self.v.len() - 1)
+    fn get(&self, fid: usize) -> Option<&Option<OFile>> { let i = fid & 0xffff; self.v.get(i / FCHUNK).map(|c| &c[i % FCHUNK].f) }
+    fn get_mut(&mut self, fid: usize) -> Option<&mut Option<OFile>> { let i = fid & 0xffff; self.v.get_mut(i / FCHUNK).map(|c| &mut c[i % FCHUNK].f) }
+    fn iter(&self) -> impl Iterator<Item = &Option<OFile>> { self.v.iter().flat_map(|c| c.iter().map(|s| &s.f)) }
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<OFile>> { self.v.iter_mut().flat_map(|c| c.iter_mut().map(|s| &mut s.f)) }
+    fn len(&self) -> usize { self.v.len() * FCHUNK }
+    /// Put `f` into a free slot; it stays in `f` when there is none.
+    fn insert(&mut self, f: &mut Option<OFile>) -> Option<usize> {
+        let i = self.free.checked_sub(1)? as usize;
+        let s = &mut self.v[i / FCHUNK][i % FCHUNK];
+        s.f = Some(f.take()?);
+        self.free = s.next;
+        Some(i)
+    }
+    /// Another block of free slots. The caller made room for it in `v`.
+    fn add(&mut self, mut c: FChunk) {
+        let first = self.len();
+        for (k, s) in c.iter_mut().enumerate() { s.next = if k + 1 < FCHUNK { (first + k + 2) as u32 } else { self.free }; }
+        self.free = first as u32 + 1;
+        self.v.push(c);
     }
     fn remove(&mut self, fid: u64) -> Option<OFile> {
-        let slot = (fid & 0xffff) as usize;
-        let f = self.v.get_mut(slot)?.take();
-        if f.is_some() { self.free.push(slot as u32); }
-        f
+        let i = (fid & 0xffff) as usize;
+        let s = &mut self.v.get_mut(i / FCHUNK)?[i % FCHUNK];
+        let f = s.f.take()?;
+        s.next = self.free;
+        self.free = i as u32 + 1;
+        Some(f)
     }
 }
 
@@ -338,7 +366,7 @@ impl FileTab {
 const FSHARDS: usize = 8;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
-struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ [AtomicU32; NPATHS]);
+struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>);
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -347,28 +375,47 @@ fn npath(p: &[u8]) -> usize {
     w[..t.len()].copy_from_slice(t);
     ((u64::from_le_bytes(w) ^ p.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
 }
+impl FShard {
+    /// Memory for more slots is taken without the lock, under which the heap could not wait for it.
+    fn insert(&self, f: &mut Option<OFile>) -> Result<usize, Errno> {
+        let (mut chunk, mut spare) = (None, Vec::new());
+        loop {
+            let mut g = self.0.lock();
+            if let Some(i) = g.insert(f) { return Ok(i); }
+            if g.len() >= FMAX { return Err(Errno(24)); }
+            let n = g.v.len() + 1;
+            if chunk.is_some() && crate::room::fits(&mut g.v, &mut spare, 1) {
+                if let Some(c) = chunk.take() { g.add(c); }
+                return g.insert(f).ok_or(ENOMEM);
+            }
+            let full = g.v.capacity() < n;
+            drop(g);
+            if full { spare = crate::room::grown(n).map_err(|_| ENOMEM)?; }
+            if chunk.is_none() { chunk = Some(block(&|| Slot { f: None, next: 0 }).ok_or(ENOMEM)?); }
+        }
+    }
+}
 impl Files {
-    fn new() -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), [const { AtomicU32::new(0) }; NPATHS]) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
         let s = (fid >> 16) as usize;
         self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
     }
-    fn insert(&self, f: OFile) -> Option<usize> {
+    /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full.
+    fn insert(&self, f: OFile) -> Result<usize, Errno> {
         let s0 = crate::registry::rd_cpu() % FSHARDS;
-        let mut f = Some(f);
+        // Counted before it can be found, and until it no longer can.
+        let class = &self.1[npath(&f.path)];
+        class.fetch_add(1, SeqCst);
+        let (mut f, mut err) = (Some(f), Errno(24));
         for k in 0..FSHARDS {
             let s = (s0 + k) % FSHARDS;
-            let mut g = self.0[s].0.lock();
-            // The slot is taken only if there is room, so `f` is never lost to a full shard.
-            if g.free.is_empty() && g.v.len() >= 1 << 16 { continue; }
-            let f = f.take()?;
-            // Counted before it can be found, and until it no longer can.
-            self.1[npath(&f.path)].fetch_add(1, SeqCst);
-            return g.insert(f).map(|i| s << 16 | i);
+            match self.0[s].insert(&mut f) { Ok(i) => return Ok(s << 16 | i), Err(e) => if err != ENOMEM { err = e } }
         }
-        None
+        class.fetch_sub(1, SeqCst);
+        Err(err)
     }
     fn remove(&self, fid: u64) -> Option<OFile> {
         let f = self.lock(fid).remove(fid)?;
@@ -394,7 +441,7 @@ impl Files {
             let mut g = s.0.lock();
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
             g.v.clear();
-            g.free.clear();
+            g.free = 0;
         }
     }
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
@@ -453,22 +500,19 @@ fn unnamed_path(ino: u64, path: &[u8]) -> bool {
         .and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<u64>().ok()) == Some(ino)
 }
 
-/// Cache statistics (`/proc`-style counters for the perf notes).
+/// Cache statistics (`/proc`-style counters for the perf notes): one cache line per CPU. Counters shared by all CPUs were a line
+/// bouncing between them (cross-L3 it cost more than the lookup itself).
 #[derive(Default)]
-pub struct Stats { pub dhit: Ctr, pub dmiss: Ctr, pub dneg: Ctr, pub ihit: Ctr, pub imiss: Ctr }
-
-/// A statistics counter sharded over cache-line padded per-CPU cells: one shared `AtomicU64` bumped on every
-/// lookup was a line bouncing between all CPUs (cross-L3 it cost more than the lookup itself).
-pub struct Ctr([CtrCell; CTR_SHARDS]);
-const CTR_SHARDS: usize = 16;
+pub struct Stats([StatCell; 16]);
 #[repr(align(64))]
 #[derive(Default)]
-struct CtrCell(AtomicU64);
-impl Default for Ctr { fn default() -> Self { Ctr(Default::default()) } }
-impl Ctr {
+struct StatCell([AtomicU64; 5]);
+#[derive(Clone, Copy)]
+pub enum Stat { DHit, DMiss, DNeg, IHit, IMiss }
+impl Stats {
     #[inline]
-    pub fn fetch_add(&self, n: u64, _o: core::sync::atomic::Ordering) { self.0[crate::registry::rd_cpu() % CTR_SHARDS].0.fetch_add(n, Relaxed); }
-    pub fn load(&self, _o: core::sync::atomic::Ordering) -> u64 { self.0.iter().map(|c| c.0.load(Relaxed)).sum() }
+    fn bump(&self, s: Stat) { self.0[crate::registry::rd_cpu() % self.0.len()].0[s as usize].fetch_add(1, Relaxed); }
+    pub fn get(&self, s: Stat) -> u64 { self.0.iter().map(|c| c.0[s as usize].load(Relaxed)).sum() }
 }
 
 pub struct Serve {
@@ -516,20 +560,20 @@ pub struct Serve {
     /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
     cgen: AtomicU64,
     /// Per-CPU lookup caches: the whole result of a hot `lookup_child` without touching the shared bucket locks.
-    lc: Split<LcCpu, 4, { LC_CPUS / 4 }>,
+    lc: LcTab,
     /// Sharded validity of the component entries of `lc` (lane cu4): `ngen[h(dir,name)]` moves when that dentry is
     /// invalidated, `igen[h(ino)]` when that inode's cached attributes are. A create/unlink then kills only its own
     /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
-    ngen: Box<[AtomicU64; GSH]>,
-    igen: Box<[AtomicU64; GSH]>,
+    ngen: Gens,
+    igen: Gens,
     /// `pgen[h(dir,name)]` moves when a name of that shard comes into being (a positive dentry is put): validates the negative
     /// component entries of `lc` together with `ngen`. A create cannot move `ngen` itself, its own seed is guarded by it.
-    pgen: Box<[AtomicU64; GSH]>,
+    pgen: Gens,
     /// Per shard of `ngen`: how many names a create, link or mknod brought to the dentry cache. They leave `ngen` alone.
-    made: Box<[AtomicU64; GSH]>,
+    made: Gens,
     nocap: NoCap,
-    dc: Split<Mutex<Bucket<DEnt>>, 2, { DBUCKETS / 2 }>,
-    ic: Split<Mutex<Bucket<IEnt>>, 1, IBUCKETS>,
+    dc: DTab,
+    ic: ITab,
     files: Files,
     pub stats: Stats,
     /// `FsFeatures::PCREAD`: reads of regular files take the generic page-cache path.
@@ -723,27 +767,31 @@ pub fn is_mutating(tag: u64) -> bool {
 /// The memory of a [`Serve`], its caches included. A mount takes it before it makes anything: later nothing is refused.
 pub struct Room {
     me: Arc<core::mem::MaybeUninit<Serve>>,
-    ngen: Box<[AtomicU64; GSH]>,
-    igen: Box<[AtomicU64; GSH]>,
-    pgen: Box<[AtomicU64; GSH]>,
-    made: Box<[AtomicU64; GSH]>,
+    ngen: Gens,
+    igen: Gens,
+    pgen: Gens,
+    made: Gens,
+    paths: Box<[AtomicU32; NPATHS]>,
     nocap: NoCap,
-    lc: Split<LcCpu, 4, { LC_CPUS / 4 }>,
-    dc: Split<Mutex<Bucket<DEnt>>, 2, { DBUCKETS / 2 }>,
-    ic: Split<Mutex<Bucket<IEnt>>, 1, IBUCKETS>,
+    lc: LcTab,
+    dc: DTab,
+    ic: ITab,
 }
+// Here so that a check without code generation sees it, with every feature. 16: the counts of the Arc.
+const _: () = assert!(core::mem::size_of::<Serve>() + 16 <= crate::room::BLOCK && core::mem::size_of::<[Slot; FCHUNK]>() <= crate::room::BLOCK);
 impl Room {
     /// -ENOMEM when memory is too fragmented (or gone).
     pub fn take() -> Result<Room, i32> { Self::get().ok_or(-12) }
     fn get() -> Option<Room> {
         Some(Room {
             me: Arc::try_new_uninit().ok()?,
-            ngen: block(&|| AtomicU64::new(1))?,
-            igen: block(&|| AtomicU64::new(1))?,
-            pgen: block(&|| AtomicU64::new(1))?,
-            made: block(&|| AtomicU64::new(0))?,
+            ngen: Split::new(|| AtomicU64::new(1))?,
+            igen: Split::new(|| AtomicU64::new(1))?,
+            pgen: Split::new(|| AtomicU64::new(1))?,
+            made: Split::new(|| AtomicU64::new(0))?,
+            paths: block(&|| AtomicU32::new(0))?,
             nocap: NoCap::new()?,
-            lc: Split::new(|| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) })?,
+            lc: Split::new(|| LcPart { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_PN]) })?,
             dc: Split::new(|| Mutex::new(Bucket::new()))?,
             ic: Split::new(|| Mutex::new(Bucket::new()))?,
         })
@@ -757,7 +805,7 @@ impl Serve {
     }
     /// The `Serve` of a mount of `fs` at `prefix`.
     pub fn in_room(room: Room, fs: Arc<dyn Fs>, prefix: &'static str) -> Arc<Serve> {
-        let Room { mut me, ngen, igen, pgen, made, nocap, lc, dc, ic } = room;
+        let Room { mut me, ngen, igen, pgen, made, paths, nocap, lc, dc, ic } = room;
         let info = fs.info();
         let root = fs.root().0;
         let sv = Serve {
@@ -765,7 +813,7 @@ impl Serve {
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
-            files: Files::new(), stats: Stats::default(),
+            files: Files::new(paths), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
@@ -921,19 +969,24 @@ impl Serve {
     fn exp(host: &dyn Host, ttl: u64) -> u64 { if ttl == TTL_FOREVER { TTL_FOREVER } else { host.now_ns().saturating_add(ttl) } }
 
     // ── dcache ──────────────────────────────────────────────────────────────────────────────
+    /// The block of this CPU that has the set of hash `h`, and the first of the set's two entries in it.
+    #[inline]
+    fn lc_set(&self, h: usize) -> (&LcPart, usize) {
+        let i = h % (LC_N / 2) * 2;
+        (&self.lc[crate::registry::rd_cpu() % LC_CPUS * LC_PARTS + i / LC_PN], i % LC_PN)
+    }
     /// This CPU's cached `lookup_child` result for `(dir, name)`, if still valid.
     fn lc_get(&self, dir: u64, name: &[u8]) -> Option<Node> {
-        let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
+        let h = fnv(dir, name);
+        let (c, base) = self.lc_set(h);
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return None; }
         // Compared in place: copying the whole slot (name + Attr, ~200 bytes) out first was a memcpy per component.
         // Two ways per set: a pair of keys that hash alike (a path and one of its own components) no longer evict each other.
         // Whole-path and root entries are valid by `cgen`; component entries by their dentry/inode shard generations.
         let special = dir == PC_KEY || dir == ROOT_KEY;
-        let h = fnv(dir, name);
         let ep = self.epoch();
         let cg = if special { self.cgen.load(core::sync::atomic::Ordering::Acquire) } else { 0 };
         let ng = if special { 0 } else { self.ngen[h % GSH].load(core::sync::atomic::Ordering::Acquire) };
-        let base = h % (LC_N / 2) * 2;
         let tab = unsafe { &*c.e.get() };
         let mut hit = None;
         for w in 0..2 {
@@ -956,11 +1009,10 @@ impl Serve {
     /// whole-path/root entries (`cg`).
     fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64, gens: (u64, u64)) {
         if name.len() > LC_NAME || n.v.acl.is_some() { return; }
-        let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
+        let (c, base) = self.lc_set(fnv(dir, name));
         if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return; }
         let mut nm = [0u8; LC_NAME];
         nm[..name.len()].copy_from_slice(name);
-        let base = fnv(dir, name) % (LC_N / 2) * 2;
         let tab = unsafe { &mut *c.e.get() };
         // Same key, else an empty or stale way, else the older fill.
         let cur = self.cgen.load(core::sync::atomic::Ordering::Relaxed);
@@ -1135,13 +1187,13 @@ impl Serve {
             let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
             if let Some(e) = b.v.iter().find(|e| e.ino == ino) {
                 if e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires) {
-                    self.stats.ihit.fetch_add(1, Relaxed);
+                    self.stats.bump(Stat::IHit);
                     *exp_out = e.expires;
                     return Ok(IView { attr: e.attr, gen: e.attr.gen, acl: e.acl.clone() });
                 }
             }
         }
-        self.stats.imiss.fetch_add(1, Relaxed);
+        self.stats.bump(Stat::IMiss);
         let sh = fillg();
         let seq = if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { self.inval_seq.load(SeqCst) };
         let both = if seed.is_none() && self.info.features.has(FsFeatures::ACL) { self.fs.getattr_acl(Ino(ino)) } else { None };
@@ -1193,8 +1245,8 @@ impl Serve {
     #[inline]
     fn lc_child(&self, dir: u64, name: &[u8]) -> Option<R<Node>> {
         let n = self.lc_get(dir, name)?;
-        if n.ino == PC_NEG { self.stats.dneg.fetch_add(1, Relaxed); return Some(Err(ENOENT)); }
-        self.stats.dhit.fetch_add(1, Relaxed);
+        if n.ino == PC_NEG { self.stats.bump(Stat::DNeg); return Some(Err(ENOENT)); }
+        self.stats.bump(Stat::DHit);
         Some(Ok(n))
     }
     /// Test hook: this CPU keeps `(dir, name)` as missing.
@@ -1216,7 +1268,7 @@ impl Serve {
         let (ng0, pg0) = (self.ngen[h % GSH].load(SeqCst), self.pgen[h % GSH].load(SeqCst));
         if let Some((ino, gen, neg, keep)) = self.dget(host, dir, name) {
             if neg {
-                self.stats.dneg.fetch_add(1, Relaxed);
+                self.stats.bump(Stat::DNeg);
                 // A name asked for again and again although it is missing (a search path, a stat loop) is kept per CPU. Not at the
                 // first hit: the name an unlink left behind is asked for once, by the create that ends it.
                 if keep { self.lc_put(dir, name, &Node { ino: PC_NEG, v: IView { attr: Attr::default(), gen: 0, acl: None } }, 0, ep0, (ng0, pg0)); }
@@ -1229,14 +1281,14 @@ impl Serve {
             let v = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp, None);
             if !matches!(&v, Ok(v) if v.gen == gen) { self.dforget(dir, name, ino, gen); }
             else if let Ok(v) = v {
-                self.stats.dhit.fetch_add(1, Relaxed);
+                self.stats.bump(Stat::DHit);
                 let n = Node { ino, v };
                 // Only entries that can never expire (local filesystems) are kept per CPU.
                 if iexp == TTL_FOREVER && self.dexp_forever(dir, name) { self.lc_put(dir, name, &n, 0, ep0, (ng0, ig0)); }
                 return Ok(n);
             }
         }
-        self.stats.dmiss.fetch_add(1, Relaxed);
+        self.stats.bump(Stat::DMiss);
         let (seq, sh) = (self.seed_tk(dir, name), fillg());
         let ep = self.epoch();
         match self.fs.lookup2(Ino(dir), name, cx) {
@@ -1619,8 +1671,8 @@ impl Serve {
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
         match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx) }) {
-            Some(slot) => Some(slot as u64),
-            None => { self.fs.release(Ino(ino), fh); None }
+            Ok(slot) => Some(slot as u64),
+            Err(_) => { self.fs.release(Ino(ino), fh); None }
         }
     }
     /// Open-by-handle (`open("/proc/self/fd/N")`): a fresh open of the inode behind open file `fid`, even when its last name
@@ -2240,7 +2292,7 @@ impl Serve {
         let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
         let e = b.v.iter().find(|e| e.ino == ino)?;
         if e.epoch != ep || !(e.expires == TTL_FOREVER || host.now_ns() < e.expires) { return None; }
-        self.stats.ihit.fetch_add(1, Relaxed);
+        self.stats.bump(Stat::IHit);
         Some((ino, e.attr))
     }
     /// `fstat(2)` of open file `fid` without the message round trip (`handle(VFS_FSTAT)`); `None` = take the message path.
@@ -2550,13 +2602,13 @@ impl Serve {
        
        
         match self.add_file(f) {
-            Some(slot) => rv(slot as i64),
-            None => { self.fs.release(Ino(node.ino), fh); erv(Errno(24)) }
+            Ok(slot) => rv(slot as i64),
+            Err(e) => { self.fs.release(Ino(node.ino), fh); erv(e) }
         }
     }
 
-    /// Enter `f` into the open-file table (None: table full).
-    fn add_file(&self, f: OFile) -> Option<usize> {
+    /// Enter `f` into the open-file table.
+    fn add_file(&self, f: OFile) -> Result<usize, Errno> {
         self.files.insert(f)
     }
 

@@ -57,3 +57,6 @@ required-features = ["kernel"]
 [[test]]
 name = "metabench"
 required-features = ["kernel"]
+[[test]]
+name = "small_blocks"
+required-features = ["kernel"]

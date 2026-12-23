@@ -381,7 +381,7 @@ fn unrelated_mutations_do_not_cancel_fills() {
     sv.seed_at(&h, root.0, b"k", &e, sv.__test_exp(sq, 1, 0));
     assert_eq!(before, sq, "unrelated names moved this name's shard");
     assert!(matches!(walk("/k"), Ok(i) if i == e.ino.0));
-    assert_eq!(sv.stats.dmiss.load(std::sync::atomic::Ordering::Relaxed), 0, "the seed was lost, the walk had to ask the filesystem");
+    assert_eq!(sv.stats.get(fscore::serve::Stat::DMiss), 0, "the seed was lost, the walk had to ask the filesystem");
 }
 
 /// Negative lookups vs concurrent unlink/create, same and different directories, 4 threads: after every create returns
