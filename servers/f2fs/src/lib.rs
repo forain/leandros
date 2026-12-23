@@ -598,6 +598,11 @@ struct BlockCache {
     /// Bumped on every slot reuse (take_slot): a held slot index is stale once it changes.
     pub(crate) evict_gen: u64,
     evictu_disarm: bool,
+    /// `f2fs.victimfail=K` (tests): the K-th take_slot after a roll-forward fsync, with a dirty slot, has to write that slot
+    /// back and the device refuses the write (`write_victim`'s error path: no slot, EIO, mount read-only).
+    victimfail: u32,
+    victimfail_n: u32,
+    victimfail_now: bool,
     exhausted: u32,
     /// Most slots the cache may grow to when everything is pinned
     /// (`2 * CACHE_MAX_SLOTS`; `f2fs.cachemax=N` lowers it for tests).
@@ -728,6 +733,9 @@ impl BlockCache {
             evictu_n: 0,
             evict_gen: 0,
             evictu_disarm: drivers::nvidia_probe::cmdline_opt("f2fs.evictu_disarm").map_or(false, |v| v != 0),
+            victimfail: drivers::nvidia_probe::cmdline_opt("f2fs.victimfail").unwrap_or(0) as u32,
+            victimfail_n: 0,
+            victimfail_now: false,
             exhausted: 0,
             grow_max: match drivers::nvidia_probe::cmdline_opt("f2fs.cachemax") {
                 Some(n) if n > 0 => (n as usize).clamp(cap, 2 * CACHE_MAX_SLOTS),
@@ -1130,6 +1138,20 @@ impl BlockCache {
                 return self.evict_unsealed(dev, true);
             }
         }
+        if self.victimfail > self.victimfail_n && !self.unsealed.is_empty()
+            && dev == durable::RFDROP_DEV.load(atomic::Ordering::SeqCst) {
+            let dirty = |c: &Self, any: bool| (0..c.meta.len()).find(|&i| c.meta[i].dirty && !c.meta[i].wb && (any || !c.is_unsealed_slot(i)));
+            if dirty(self, true).is_some() { self.victimfail_n += 1; }
+            if self.victimfail_n == self.victimfail {
+                dbg_str("[F2FS] victimfail hit\n");
+                self.probe_abandon();
+                wait_wb_idle();
+                if let Some(i) = dirty(self, false).or_else(|| dirty(self, true)) {
+                    self.victimfail_now = true;
+                    return self.write_victim(dev, i, "victimfail");
+                }
+            }
+        }
         let tail_used = self.tail == NIL || self.meta[self.tail as usize].blk_no != NULL_BLK;
         if tail_used && self.meta.len() < self.cap { let _ = self.grow(); }
         if self.tail == NIL && self.meta.len() < self.grow_max && self.grow() {
@@ -1204,7 +1226,8 @@ impl BlockCache {
         let blk = self.meta[i].blk_no;
         if durable::rf_audit_on() && self.is_unsealed_slot(i) { durable::rf_audit_hit(site, blk); }
         self.icsum_stamp(dev, i);
-        if !io_write_block(dev, blk, self.data(i)) {
+        let refused = core::mem::replace(&mut self.victimfail_now, false);
+        if refused || !io_write_block(dev, blk, self.data(i)) {
             // Keep the block dirty (never mark a failed write clean) and stop the mount.
             io_err_mark_why(dev, "block write-back failed: mount read-only");
             return usize::MAX;
