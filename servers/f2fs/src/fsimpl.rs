@@ -75,12 +75,22 @@ impl F2fsFs {
     /// `wr` for a request that may have to find a directory empty: a large one takes several holds of the lock. The last of
     /// them, which changes something, has seen that no name was added since the first.
     fn wr_seen<T>(&self, pid: u32, mut f: impl FnMut(&mut MountState, &mut Seen) -> R<T>) -> R<T> {
+        // Between two holds of the lock nothing else keeps a killed thread until fscore's guards (pins, `Changing`) are dropped.
+        let _finish = sched::ksync::MustFinish::new();
         let mut seen = Seen::default();
-        loop {
-            match self.wr(pid, |ms| f(ms, &mut seen)) { Err(X_MORE) => {} r => return r }
-            if sched::signal::fatal_signal_pending() { return Err(Errno(4)); }
+        let r = loop {
+            match self.wr(pid, |ms| f(ms, &mut seen)) { Err(X_MORE) => {} r => break r }
+            if sched::signal::fatal_signal_pending() { break Err(Errno(4)); }
             sched::kthread::cond_resched();
+        };
+        if seen.look != 0 {
+            let _ = self.rd(|ms| {
+                let l = &mut ms.dir_looks[seen.at];
+                if l.n == seen.look { l.ino = 0; }
+                Ok(())
+            });
         }
+        r
     }
 }
 
@@ -304,19 +314,32 @@ fn read_names(ms: &mut MountState, d: u32, cookie: u64, room: usize) -> R<Names>
     Ok(o)
 }
 
-/// How far a directory was found empty: its inode, `MountState::dir_adds` then, the next block.
+/// How far a directory was found empty: its inode, the entry of `MountState::dir_looks` with its number, the next block.
 #[derive(Default)]
-struct Seen { ino: u32, adds: u32, next: u64 }
+struct Seen { ino: u32, at: usize, look: u64, next: u64 }
+
+/// An entry nobody continued for so long belongs to nobody (`wr_seen` frees its own).
+const LOOK_LOST_NS: u64 = 10_000_000_000;
 
 /// ENOTEMPTY unless directory `ino` is empty; `X_MORE` after a part of it.
 fn dir_empty(ms: &mut MountState, ino: u32, seen: &mut Seen) -> R<()> {
-    let adds = ms.dir_adds[ino as usize % crate::DIR_ADDS];
-    let from = if seen.ino == ino && seen.adds == adds { seen.next } else { 0 };
-    match dir_scan(ms, ino, from) {
+    let l = ms.dir_looks[seen.at];
+    let goes_on = seen.look != 0 && (l.ino, l.n) == (ino, seen.look) && seen.ino == ino;
+    match dir_scan(ms, ino, if goes_on { seen.next } else { 0 }) {
         DirScan::Name => Err(X_ENOTEMPTY),
         DirScan::Empty => Ok(()),
         DirScan::More(next) => {
-            if !ms.cache.poisoned() { *seen = Seen { ino, adds, next }; }
+            if ms.cache.poisoned() { return Err(X_MORE); }
+            let now = sched::monotonic_ns();
+            if !goes_on {
+                // No free entry: no step forward now, but the looks that have one end some time.
+                let Some(at) = ms.dir_looks.iter().position(|l| l.ino == 0 || now.saturating_sub(l.at_ns) > LOOK_LOST_NS) else { return Err(X_MORE) };
+                ms.dir_look_n += 1;
+                ms.dir_looks[at] = crate::DirLook { ino, n: ms.dir_look_n, at_ns: now };
+                *seen = Seen { ino, at, look: ms.dir_look_n, next };
+            }
+            ms.dir_looks[seen.at].at_ns = now;
+            seen.next = next;
             Err(X_MORE)
         }
     }

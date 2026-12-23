@@ -1221,7 +1221,13 @@ impl BlockCache {
             self.meta[i].uep = 0;
             return i;
         }
-        if self.ro { return usize::MAX; }
+        if self.ro {
+            // What a recovery made dirty has no other place than here: past every limit, as long as there is memory.
+            if !self.grow() { return usize::MAX; }
+            let i = self.tail as usize;
+            self.meta[i].uep = 0;
+            return i;
+        }
         // Backstop: nothing evictable and the cache may not grow. Write one
         // pinned block back in place, under the lock (the pre-f2fsperf
         // eviction). Returns `usize::MAX` (no slot) when it doomed the
@@ -1789,8 +1795,10 @@ struct MountState {
     pub(crate) ro_orphans: alloc::vec::Vec<u32>,
     /// Orphans whose block tree is damaged (`stuck_add`): not freed and not tried again, only listed in every checkpoint.
     pub(crate) stuck: alloc::vec::Vec<u32>,
-    /// Counts the names added, by a hash of the directory: a look at a large directory in steps notices that it has to start again.
-    dir_adds: [u32; DIR_ADDS],
+    /// The looks at large directories that go on (`fsimpl::dir_empty`). An added name ends the looks at its directory (`ino` 0),
+    /// and they start again.
+    dir_looks: [DirLook; 16],
+    dir_look_n: u64,
     /// `monotonic_ns` of the last checkpoint.
     last_cp_ns:   u64,
     /// `monotonic_ns` of the first mutating request since the last
@@ -1912,9 +1920,6 @@ impl MountState {
     }
 }
 
-/// Slots of `MountState::dir_adds`.
-const DIR_ADDS: usize = 64;
-
 /// Slots of `MountState::ino_mod` (32 KiB per mount).
 const INO_MOD_SLOTS: usize = 4096;
 
@@ -1969,6 +1974,10 @@ fn tracked<R>(ms: &mut MountState, f: &mut impl FnMut(&mut MountState) -> R) -> 
 }
 
 const OF_UNDO_MAX: usize = 4;
+
+/// One of `MountState::dir_looks`: the directory (0 = free), the number of the look, when it last went on.
+#[derive(Clone, Copy, Default)]
+struct DirLook { ino: u32, n: u64, at_ns: u64 }
 
 const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
@@ -7677,8 +7686,7 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
 fn dir_add_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32, ftype: u8) -> bool {
     if name.is_empty() || name.len() > NAME_MAX { return false; }
     let ok = dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype);
-    let k = dir_ino as usize % DIR_ADDS;
-    ms.dir_adds[k] = ms.dir_adds[k].wrapping_add(1);
+    for l in &mut ms.dir_looks { if l.ino == dir_ino { l.ino = 0; } }
     if ok { touch_dir_mtime(ms, dir_ino); }
     ok
 }
@@ -9109,6 +9117,9 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_onl
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);
+    // First: the pin, the claim on the device, the place in the table and the state itself must all go or stay together. The
+    // recovery sleeps in device reads without a lock that would keep the thread alive.
+    let _finish = sched::ksync::MustFinish::new();
     vfs_server::pin_mounting(dev);
     let mut shared = None;
     let mut again = false;
@@ -9586,7 +9597,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).orphans).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).ro_orphans).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).stuck).write(alloc::vec::Vec::new());
-        core::ptr::addr_of_mut!((*p).dir_adds).write([0; DIR_ADDS]);
+        core::ptr::addr_of_mut!((*p).dir_looks).write([DirLook::default(); 16]);
+        core::ptr::addr_of_mut!((*p).dir_look_n).write(0);
         core::ptr::addr_of_mut!((*p).last_cp_ns).write(sched::monotonic_ns());
         core::ptr::addr_of_mut!((*p).first_dirty_ns).write(0);
         core::ptr::addr_of_mut!((*p).last_cp_pos).write([u32::MAX; 6]);

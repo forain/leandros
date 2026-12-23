@@ -11970,6 +11970,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 }
 
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
+    // A mount is made whole or not at all, also when the process is killed meanwhile.
+    let _finish = sched::ksync::MustFinish::new();
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
