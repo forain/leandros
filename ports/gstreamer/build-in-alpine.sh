@@ -97,7 +97,7 @@ esac
   # Runtime libc is Alpine musl itself and exports __stack_chk_guard: no soname
   # rewrite and no libleandros_ssp injection. Guard: the libc we build against
   # (same package as the runtime one) must export it.
-  readelf --dyn-syms -W /lib/ld-musl-$ARCH.so.1 | grep -qw __stack_chk_guard || { echo "libc does not export __stack_chk_guard"; exit 5; }
+  readelf --dyn-syms -W "$R/lib/ld-musl-$ARCH.so.1" | grep -qw __stack_chk_guard || { echo "libc does not export __stack_chk_guard"; exit 5; }
 
   # -- unresolved-symbol audit (same method as ports/portal) ------------------------
   img_lib() {
