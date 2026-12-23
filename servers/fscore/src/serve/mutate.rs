@@ -726,7 +726,7 @@ impl Serve {
     /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
     /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let r = self.tmpfile_in(|| self.walk(host, self.rl(full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
+        let r = self.tmpfile_in(|| self.walk(host, self.rl(full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
     /// The same in the directory `dir`, which is called `path`.

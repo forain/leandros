@@ -294,7 +294,7 @@ impl<S: Pages> DmaPool for PagePool<S> {
             }
         }
         let a = self.free[c].pop()?;
-        self.write(a as u64, &alloc::vec![0u8; size]);
+        self.write(a as u64, &alloc::vec![0u8; size]); // bounded: the largest class of the pool
         Some(a)
     }
     fn free(&mut self, addr: u32, len: usize) {

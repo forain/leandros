@@ -191,7 +191,7 @@ pub fn straight(p: &[u8], floor: &[u8], end: bool) -> Option<Vec<u8>> {
     r
 }
 fn straight_of(p: &[u8], floor: &[u8], end: bool) -> Option<Vec<u8>> {
-    let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| todo.extend(p.split(|&c| c == b'/').filter(|c| !c.is_empty()).rev().map(|c| c.to_vec()));
+    let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| todo.extend(p.split(|&c| c == b'/').filter(|c| !c.is_empty()).rev().map(|c| c.to_vec())); // bounded: PATH_MAX
     let (mut todo, mut cur, mut links): (Vec<Vec<u8>>, Vec<u8>, u32) = (Vec::new(), Vec::new(), 0);
     split(p, &mut todo);
     while let Some(c) = todo.pop() {
@@ -258,9 +258,9 @@ pub fn spelled(q: &Pair, exchange: bool) -> Vec<Pair> {
             let Some(at) = ends.map(|i| &s[..i]).find(|p| straight(p, b"/", true).is_some_and(|r| r == *from)) else { continue };
             // The same directory by the same way, if its own name is the one that changes and it stays in its directory.
             let same = dir(from) == dir(to) && from[..dir(from)] == to[..dir(to)] && straight(at, b"/", false).is_some_and(|r| r == *from);
-            let new = if same { [&at[..dir(at)], last(to)].concat() } else { to.to_vec() };
-            let pair = if !back || exchange { Pair { old: at.to_vec(), new } }
-                else if r == from { Pair { old: at.to_vec(), new: at.to_vec() } } else { continue };
+            let new = if same { [&at[..dir(at)], last(to)].concat() } else { to.to_vec() }; // bounded: PATH_MAX
+            let pair = if !back || exchange { Pair { old: at.to_vec(), new } } // bounded: PATH_MAX
+                else if r == from { Pair { old: at.to_vec(), new: at.to_vec() } } else { continue }; // bounded: PATH_MAX
             if !v.iter().any(|x| x.old == pair.old) { v.push(pair); }
         }
     }
@@ -806,13 +806,13 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     let mk4 = || alloc::vec![mk(1, 0, b"/", b"/", 0), mk(2, 1, b"/mvt/a/d/m", b"/srv/1", 0), mk(3, 1, b"/b", b"/mvt/a", 0),
         mk(4, 3, b"/d/m", b"/srv/2", 0), mk(5, 1, b"/s", b"/mvt/a/d/s", 0)];
     NS.edit().insert(ns, MntNs { owner_user: 0, mnts: mk4(), seq: 0 });
-    let pair = |o: &[u8], n: &[u8]| alloc::vec![Pair { old: o.to_vec(), new: n.to_vec() }];
+    let pair = |o: &[u8], n: &[u8]| alloc::vec![Pair { old: o.to_vec(), new: n.to_vec() }]; // bounded: PATH_MAX
     let at = |p: &[u8]| translate(ns, p).map(|x| x.backing).unwrap_or_default();
     let mv = |o: &[u8], n: &[u8], ok: bool| -> bool {
         let Ok(Some(m)) = begin(pair(o, n), false) else { return false };
         // Others wait at both names, here only, and the thread itself does not.
         let me = sched::current_pid();
-        let below = |p: &[u8]| { let mut v = p.to_vec(); v.extend_from_slice(b"/m/f"); v };
+        let below = |p: &[u8]| { let mut v = p.to_vec(); v.extend_from_slice(b"/m/f"); v }; // bounded: PATH_MAX
         let waits = taken(0, ns, &below(o), 0) && taken(0, ns, &below(n), 0) && !taken(me, ns, &below(n), 0)
             && !taken(0, ns, b"/mvt/other", 0) && !taken(0, 0xFFF2, &below(o), 0);
         let nested = matches!(begin(pair(o, n), false), Ok(None));

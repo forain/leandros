@@ -305,7 +305,7 @@ pub fn parse_beacon(f: &[u8], chan: u8, rssi: i8) -> Option<Bss> {
     if f.len() < 36 || !matches!(f[0], 0x80 | 0x50) {
         return None;
     }
-    let ies = f[36..].to_vec();
+    let ies = f[36..].to_vec(); // bounded: a frame
     let chan = find_ie(&ies, 3).and_then(|d| d.first().copied()).unwrap_or(chan);
     Some(Bss {
         bssid: [f[16], f[17], f[18], f[19], f[20], f[21]],

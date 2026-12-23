@@ -1640,7 +1640,7 @@ impl<M: DmaMem> Sim<M> {
                 if c.ext_id as u32 != ext::EFUSE_BUFFER_MODE && c.wa {
                     self.unknown_cmds.push(c.key);
                 }
-                let mut p = p.to_vec();
+                let mut p = p.to_vec(); // bounded: a command
                 if c.ext_id as u32 == ext::EFUSE_ACCESS && p.len() >= 24 {
                     // struct mt7921_mcu_eeprom_info: the same layout both ways
                     p[4] = 1;

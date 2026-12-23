@@ -480,7 +480,7 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
                 v.extend_from_slice(&[0; 8]);
                 v
             } else {
-                f.to_vec()
+                f.to_vec() // bounded: a frame or a command
             };
             match wc::pmf_rx_mgmt(&full, ccm, &mut self.mgmt_pn) {
                 wc::MgmtVerdict::Protected(v) => (v, true),
@@ -494,7 +494,7 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
             self.count.rx_undecrypted += 1;
             return;
         } else {
-            (f.to_vec(), false)
+            (f.to_vec(), false) // bounded: a frame or a command
         };
         if self.mgmt.len() >= MGMT_MAX {
             self.mgmt.pop_front();
@@ -776,7 +776,7 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
         tlvs.push(mcu::sta_rec_ra(two, rate_bits(&self.rates, two, false), &mask));
         let opmode = if assoc { self.chan.bw | (streams - 1) << 4 } else { 0 };
         tlvs.push(mcu::sta_rec_state(if assoc { STATE_ASSOC } else { STATE_NONE }, opmode));
-        let mut w = mcu::wtbl_generic(&self.bssid, STA_VIF.omac_idx, self.qos && assoc, self.aid).to_vec();
+        let mut w = mcu::wtbl_generic(&self.bssid, STA_VIF.omac_idx, self.qos && assoc, self.aid).to_vec(); // bounded: a frame or a command
         w.push(mcu::wtbl_hdr_trans());
         if hc.is_some() {
             w.extend(mcu::wtbl_ht(cap, af, density, vc.map(|v| v.cap)));
@@ -789,7 +789,7 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
 
     /// The table entry of the network's group frames.
     fn send_group_record(&mut self) -> Result<(), StaFail> {
-        let mut w = mcu::wtbl_generic(&self.bssid, MUAR_GROUP, false, 0).to_vec();
+        let mut w = mcu::wtbl_generic(&self.bssid, MUAR_GROUP, false, 0).to_vec(); // bounded: a frame or a command
         w.push(mcu::wtbl_hdr_trans());
         let t = mcu::sta_rec_wtbl(GROUP_WCID, mcu::WTBL_RESET_AND_SET, &w);
         self.uni(uni::STA_REC_UPDATE, &mcu::sta_req(STA_VIF.bss_idx, GROUP_WCID, MUAR_GROUP, &[t]))

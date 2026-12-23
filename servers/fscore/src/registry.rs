@@ -440,7 +440,7 @@ impl Registry {
     pub fn add_door(&self, prefix: &[u8], port: u32) -> bool {
         loop {
             let Some(old) = self.read(|s| s.iter().find(|m| m.port == port && port != 0 && !m.door).cloned()) else { return false };
-            let mut m = Self::clone_with(&old, prefix.to_vec(), old.mnt_flags);
+            let mut m = Self::clone_with(&old, prefix.to_vec(), old.mnt_flags); // bounded: PATH_MAX
             (m.door, m.anon) = (true, false);
             let m = Arc::new(m);
             let (_w, cur, new) = self.begin(1);

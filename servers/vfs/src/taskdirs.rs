@@ -15,7 +15,7 @@ struct Dir { ns: NsId, path: Arc<[u8]>, mount: u32, to: Vec<u8> }
 pub struct Dirs(Vec<Dir>);
 
 /// `p` without the symlinks on the way to its last name.
-fn straight(p: &[u8]) -> Vec<u8> { mnt::moves::straight(p, b"/", false).unwrap_or_else(|| p.to_vec()) }
+fn straight(p: &[u8]) -> Vec<u8> { mnt::moves::straight(p, b"/", false).unwrap_or_else(|| p.to_vec()) } // bounded: PATH_MAX
 
 /// May the renamed `p` be, or lie above, the directory of a task?
 #[inline]
@@ -35,7 +35,7 @@ pub fn before(pairs: &[Pair], exchange: bool) -> Dirs {
             let real: Vec<Pair> = pairs.iter().map(|q| Pair { old: straight(&q.old), new: straight(&q.new) }).collect();
             for (ns, path) in found {
                 let (at, mount) = if ns == 0 {
-                    (alias::translate(&path).unwrap_or_else(|| path.to_vec()), alias::mount_at(&path).map_or(0, |m| m.0))
+                    (alias::translate(&path).unwrap_or_else(|| path.to_vec()), alias::mount_at(&path).map_or(0, |m| m.0)) // bounded: PATH_MAX
                 } else {
                     match mnt::translate(ns, &path) { Some(x) => (x.backing, x.mnt_id), None => continue }
                 };
@@ -65,7 +65,7 @@ impl Dirs {
         while let Some(ns) = names.first().map(|n| n.0) {
             let (mut here, rest): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| n.0 == ns);
             here.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            sched::rebase_fs_paths(ns, &|p| here.binary_search_by(|n| n.1[..].cmp(p)).map_or_else(|_| p.to_vec(), |i| here[i].2.clone()));
+            sched::rebase_fs_paths(ns, &|p| here.binary_search_by(|n| n.1[..].cmp(p)).map_or_else(|_| p.to_vec(), |i| here[i].2.clone())); // bounded: PATH_MAX
             names = rest;
         }
     }

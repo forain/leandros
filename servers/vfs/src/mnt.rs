@@ -325,7 +325,7 @@ pub fn orphan_adopt(old: &[u8], new: &[u8]) {
         for m in n.mnts.iter_mut() { if &*m.root == old { m.root = new.to_vec().into_boxed_slice(); } }
     }
     ORPHAN_EVER.store(true, Ordering::Release);
-    orphan_put(new.to_vec(), 0);
+    orphan_put(new.to_vec(), 0); // bounded: PATH_MAX
 }
 pub fn is_orphan(path: &[u8]) -> bool { ORPHANS.lock().values().any(|o| o.0 == path) }
 pub fn orphans_any() -> bool { !ORPHANS.lock().is_empty() }
@@ -1837,8 +1837,8 @@ fn own_names() -> Result<Vec<Vec<u8>>, i32> {
 
 /// The backing path of the mount point `mp` (that of `t[skip]`), and the aliases its name leads through.
 fn place_of(t: &[(Vec<u8>, Vec<u8>)], skip: Option<usize>, mp: &[u8]) -> (Vec<u8>, Vec<usize>) {
-    if super::moves::is_out(mp) { return (mp[1..].to_vec(), Vec::new()); }
-    let (mut cur, mut hops) = (mp.to_vec(), Vec::new());
+    if super::moves::is_out(mp) { return (mp[1..].to_vec(), Vec::new()); } // bounded: PATH_MAX
+    let (mut cur, mut hops) = (mp.to_vec(), Vec::new()); // bounded: PATH_MAX
     for _ in 0..8 {
         let best = t.iter().enumerate().filter(|(i, a)| Some(*i) != skip && under(&cur, &a.0) && !hops.contains(i))
             .max_by_key(|(_, a)| a.0.len());
@@ -1863,7 +1863,7 @@ fn points() -> Result<Vec<Vec<u8>>, i32> {
 pub fn stand(mp: &[u8]) -> Vec<u8> {
     let cut = mp.iter().rposition(|&c| c == b'/').unwrap_or(0);
     let up = if cut == 0 { &b"/"[..] } else { &mp[..cut] };
-    let mut v = translate(up).unwrap_or_else(|| up.to_vec());
+    let mut v = translate(up).unwrap_or_else(|| up.to_vec()); // bounded: PATH_MAX
     if v == b"/" { v.clear(); }
     v.extend_from_slice(&mp[cut..]);
     v

@@ -4783,7 +4783,7 @@ pub fn open_door(port: u32) -> Option<alloc::string::String> {
     let stem = alloc::format!("{}{}-", mnt::DOORS, port);
     let door = alloc::format!("{}{}", stem, NEXT.fetch_add(1, atomic::Ordering::Relaxed));
     sv.expect_doors(&stem);
-    fscore::room::lock_room(&DOORS_NEW, 1).ok()?.push(door.as_bytes().to_vec());
+    fscore::room::lock_room(&DOORS_NEW, 1).ok()?.push(door.as_bytes().to_vec()); // bounded: PATH_MAX
     if !reg().add_door(door.as_bytes(), port) { door_ready(door.as_bytes()); return None; }
     DOORS_N.fetch_add(1, atomic::Ordering::SeqCst);
     Some(door)
@@ -4903,7 +4903,7 @@ pub fn own_path(path: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
     if !mnt::is_door_path(path) { return Cow::Borrowed(path); }
     let Some((r, p)) = reg().route(path).filter(|r| r.door).and_then(|r| Some((r, mount_prefix_by_port(r.port)?))) else { return Cow::Borrowed(path) };
     let rest = &path[r.plen..];
-    let own = if p != "/" { [p.as_bytes(), rest].concat() } else if rest.is_empty() { b"/".to_vec() } else { rest.to_vec() };
+    let own = if p != "/" { [p.as_bytes(), rest].concat() } else if rest.is_empty() { b"/".to_vec() } else { rest.to_vec() }; // bounded: PATH_MAX
     // Something covers that place, and the name is taken there: one that all doors of the volume share, and that leads nowhere.
     if reg().route(&own).is_none_or(|o| o.port != r.port) { return Cow::Owned([alloc::format!("{}{}-", mnt::DOORS, r.port).as_bytes(), rest].concat()); }
     Cow::Owned(own)
@@ -4911,7 +4911,7 @@ pub fn own_path(path: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
 /// Where user space sees the mount `m`; None for a hidden one.
 fn shown_at(m: &MountEntry) -> Option<Vec<u8>> {
     let p = m.prefix.as_bytes();
-    if mnt::is_door_path(p) { alias::reverse(p, None) } else if mnt::is_sb_path(p) { None } else { Some(p.to_vec()) }
+    if mnt::is_door_path(p) { alias::reverse(p, None) } else if mnt::is_sb_path(p) { None } else { Some(p.to_vec()) } // bounded: PATH_MAX
 }
 
 /// Longest-prefix match: if `path` falls under any registered mount, return its port.
@@ -8549,7 +8549,7 @@ pub fn inotify_fd_event(pid: u32, fd: usize, mask: u32, h: Option<&FileRef>) {
 pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
     let p = tmpfs_path(path).unwrap_or(path);
     if let Some(r) = tmpfs_root_of(p) { return (r.to_vec(), tmpfs_dev_of(p).unwrap_or(VFS_ANON_DEV)); }
-    if mnt::is_door_path(p) { if let Some(r) = reg().route(p) { return (p[..r.plen].to_vec(), r.dev); } }
+    if mnt::is_door_path(p) { if let Some(r) = reg().route(p) { return (p[..r.plen].to_vec(), r.dev); } } // bounded: PATH_MAX
     let m = MOUNTS.lock();
     let mut best: Option<(&[u8], u64)> = None;
     for e in m.iter() {
@@ -19351,7 +19351,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     if DOORS_N.load(atomic::Ordering::SeqCst) != 0 {
         for (a, b) in core::iter::once((o, n)).chain(upper.as_ref().map(|(a, b)| (&a[..], &b[..]))) {
             let Some((ra, rb)) = reg().route(a).zip(reg().route(b)).filter(|(x, y)| x.port == y.port) else { continue };
-            let own = mount_prefix_by_port(ra.port).map(|p| if p == "/" { Vec::new() } else { p.as_bytes().to_vec() });
+            let own = mount_prefix_by_port(ra.port).map(|p| if p == "/" { Vec::new() } else { p.as_bytes().to_vec() }); // bounded: PATH_MAX
             for w in doors_of(ra.port).into_iter().chain(own) {
                 let old = [&w[..], &a[if ra.plen == 1 { 0 } else { ra.plen }..]].concat();
                 let new = [&w[..], &b[if rb.plen == 1 { 0 } else { rb.plen }..]].concat();
@@ -19379,14 +19379,14 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     }
     let exchange = flags & 2 != 0;
     let id = |p: &[u8]| -> Option<(u64, u64)> {
-        let mut z = p.to_vec();
+        let mut z = p.to_vec(); // bounded: PATH_MAX
         z.push(0);
         let mut st = [0u8; STAT_SIZE];
         (reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0).then(|| read_stat_id(st.as_ptr() as usize))
     };
     let pairs = || {
         let mut v = Vec::new();
-        v.push(mnt::moves::Pair { old: o.to_vec(), new: n.to_vec() });
+        v.push(mnt::moves::Pair { old: o.to_vec(), new: n.to_vec() }); // bounded: PATH_MAX
         if let Some((old, new)) = &upper { v.push(mnt::moves::Pair { old: old.clone(), new: new.clone() }); }
         for (old, new) in &ways { v.push(mnt::moves::Pair { old: old.clone(), new: new.clone() }); }
         // Mounts that are recorded by another way to the same directory.
@@ -19447,7 +19447,7 @@ fn rename_can_be(pid: u32, o: &[u8], n: &[u8], flags: usize, old_there: bool, ne
     if new_there && flags & 1 != 0 { return Err(-17); }
     if !new_there && flags & 2 != 0 { return Err(-2); }
     for p in [o, n] {
-        let mut dir = p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)].to_vec();
+        let mut dir = p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)].to_vec(); // bounded: PATH_MAX
         dir.push(0);
         // (Not every place answers: -38.)
         let r = reply_val(&handle_access(pid, dir.as_ptr() as usize, 3, true));

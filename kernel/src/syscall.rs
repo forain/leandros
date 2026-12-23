@@ -12480,7 +12480,7 @@ fn mount_places(find: impl Fn() -> Result<Vec<Vec<u8>>, isize>) -> Result<Option
 }
 /// The directory a mount at `kp` covers. (In namespace 0 the path leads into the mount that is there already.)
 fn covered_place(v: &mut Vec<Vec<u8>>, kp: &KPath) {
-    v.push(kp.bytes().to_vec());
+    v.push(kp.bytes().to_vec()); // bounded: PATH_MAX
     if sched::current_mntns() == 0 { v.push(vfs::alias::stand(kp.ns_bytes())); }
 }
 
@@ -12628,7 +12628,7 @@ fn do_mount(
         match mount_places(|| {
             let mut v = Vec::new();
             covered_place(&mut v, &mount_target_kpath(target_m)?);
-            if flags & 4096 != 0 { if let Ok(s) = mount_target_kpath(source_m) { v.push(s.bytes().to_vec()); } }
+            if flags & 4096 != 0 { if let Ok(s) = mount_target_kpath(source_m) { v.push(s.bytes().to_vec()); } } // bounded: PATH_MAX
             Ok(v)
         }) { Ok(p) => p, Err(e) => return e }
     };
@@ -12838,7 +12838,7 @@ fn do_mount(
         let queues = if fstype == "mqueue" && flags & MS_BIND == 0 {
             match vfs::mqueue::Root::of(current_pid()) { Ok(r) => Some(r), Err(e) => return e as isize }
         } else { None };
-        let src = queues.as_ref().map_or(src, |r| r.path().to_vec());
+        let src = queues.as_ref().map_or(src, |r| r.path().to_vec()); // bounded: PATH_MAX
         // A plain bind mount of a directory shows no other mount, whenever that is made (`vfs.bindid=1`).
         let src = if flags & MS_BIND != 0 && flags & 0x4000 == 0 && tdir && mp != &src[..] { vfs::bind_way(&src).unwrap_or(src) } else { src };
         // MS_BIND copies the source mount's flags (flags in the same call are
@@ -13926,7 +13926,7 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
     let _here = match mount_places(|| {
         let mut v = Vec::new();
         for s in [tree_src(to_dfd, to_ptr, flags & T_EMPTY_PATH != 0)?, tree_src(from_dfd, from_ptr, flags & F_EMPTY_PATH != 0)?] {
-            if let TreeSrc::Path(p) = s { v.push(KPath::from_ns(p)?.bytes().to_vec()); }
+            if let TreeSrc::Path(p) = s { v.push(KPath::from_ns(p)?.bytes().to_vec()); } // bounded: PATH_MAX
         }
         Ok(v)
     }) { Ok(p) => p, Err(e) => return e };
@@ -16578,13 +16578,13 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0u64, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
-    let named = match &raw { Some(r) => resolve_ns(r), None => Ok(path.ns_bytes().to_vec()) };
+    let named = match &raw { Some(r) => resolve_ns(r), None => Ok(path.ns_bytes().to_vec()) }; // bounded: PATH_MAX
     let (ns, held) = match &named { Ok(n) => held_path(n, Some(fd as usize)), Err(_) => held_path(b"/", None) };
     close_opened(fd as usize);
     if let Err(e) = named { return e; }
     // Without the directory itself the path has to lead there.
     if raw.is_some() && (!held || ns.len() <= 1) {
-        let there = KPath::from_ns(ns.to_vec()).and_then(|kp| stat_id(&kp));
+        let there = KPath::from_ns(ns.to_vec()).and_then(|kp| stat_id(&kp)); // bounded: PATH_MAX
         if there.is_err() || there != stat_id(&path) { return -2; }
     }
     sched::set_cwd_arc(ns);
@@ -17781,7 +17781,7 @@ fn outside_below_once(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isi
         let root = root.or_else(|| {
             let of_ns0 = sched::current_mntns() == 0 && at.mnt.map_or(true, |m| m.0 == u16::MAX && vfs::alias::is_live(m.1));
             if !of_ns0 { None } else if let Some(s) = at.mnt.and_then(|m| vfs::alias::source_by_id(m.1)) { Some(s) }
-            else if !vfs::mnt::is_sb_path(&base) { Some(b"/".to_vec()) } else { vfs::door_root(&base).map(|d| d.to_vec()) }
+            else if !vfs::mnt::is_sb_path(&base) { Some(b"/".to_vec()) } else { vfs::door_root(&base).map(|d| d.to_vec()) } // bounded: PATH_MAX
         });
         let root = root.filter(|r| vfs::alias::under(&base, r));
         let is_root = root.is_some();
@@ -18144,7 +18144,7 @@ fn cwd_held() -> Option<(vfs::FileRef, FdPlace)> {
     let dir = vfs::cwdref::of(&cwd)?;
     let count = vfs::cwdref::mounts_count();
     let leads = dir.known(count).unwrap_or_else(|| {
-        let leads = match KPath::from_ns(cwd.to_vec()).and_then(|kp| stat_id(&kp)) {
+        let leads = match KPath::from_ns(cwd.to_vec()).and_then(|kp| stat_id(&kp)) { // bounded: PATH_MAX
             Ok(id) => id == dir.id(),
             // (Not to be asked for: as if there was nothing else.)
             Err(e) => e != -2 && e != -20,
@@ -18177,7 +18177,7 @@ fn umount_path(ptr: usize) -> Result<KPath, isize> {
         let here = raw.first() == Some(&b'.') && raw.split(|&b| b == b'/' || b == 0).all(|c| c.is_empty() || c == b".");
         if let (true, Some((_, at))) = (here, cwd_held()) {
             if at.mnt_gone(sched::current_mntns()) { return Err(-22); }
-            return KPath::from_ns(sched::current_cwd_arc().map_or_else(|| b"/".to_vec(), |c| c.to_vec()));
+            return KPath::from_ns(sched::current_cwd_arc().map_or_else(|| b"/".to_vec(), |c| c.to_vec())); // bounded: PATH_MAX
         }
     }
     resolve_user_path(ptr)
@@ -18283,7 +18283,7 @@ impl FdPlace {
         let Some(host) = self.host.as_deref() else { return false };
         // (Generated trees have mounts of their own, and are never covered by path.)
         if [&b"/proc"[..], b"/sys", b"/dev"].iter().any(|r| vfs::alias::under(host, r)) { return false; }
-        let Some(name) = self.name_in_mount().or_else(|| vfs::alias::reverse(host, None)).or_else(|| (!vfs::mnt::is_sb_path(host)).then(|| host.to_vec())) else { return vfs::is_own_door(host) };
+        let Some(name) = self.name_in_mount().or_else(|| vfs::alias::reverse(host, None)).or_else(|| (!vfs::mnt::is_sb_path(host)).then(|| host.to_vec())) else { return vfs::is_own_door(host) }; // bounded: PATH_MAX
         vfs::alias::translate(&name).as_deref().unwrap_or(&name) != host
     }
 
@@ -18385,7 +18385,7 @@ fn dots_ask(raw: &[u8]) -> bool {
 fn may_leave(ns: &[u8]) -> Result<(), isize> {
     if sched::caps::host_capable(1) || sched::caps::host_capable(2) { return Ok(()); }
     // (A place that has no name any more is for the call to judge.)
-    let Ok(kp) = KPath::from_ns(ns.to_vec()) else { return Ok(()) };
+    let Ok(kp) = KPath::from_ns(ns.to_vec()) else { return Ok(()) }; // bounded: PATH_MAX
     vfs::may_leave(kp.bytes()).map_err(|e| e as isize)
 }
 /// The leading `.` and `..` of `raw`, a path without any after a name, from the directory `base`: each takes the right to search
@@ -18393,7 +18393,7 @@ fn may_leave(ns: &[u8]) -> Result<(), isize> {
 fn dots_may(base: &[u8], raw: &[u8]) -> Result<(), isize> {
     if !dots_ask(raw) { return Ok(()); }
     let root = sched::current_root_arc().filter(|r| r.len() > 1);
-    let mut cur = base.to_vec();
+    let mut cur = base.to_vec(); // bounded: PATH_MAX
     for c in raw.split(|&b| b == b'/' || b == 0) {
         if c.is_empty() { continue; }
         if c != b"." && c != b".." { break; }

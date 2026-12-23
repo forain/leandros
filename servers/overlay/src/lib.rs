@@ -585,7 +585,7 @@ impl OvlFs {
         let (follow, metacopy) = (self.redirect_follow.load(Ordering::Relaxed), self.metacopy.load(Ordering::Relaxed));
         // Where to look: in the copies of the parent, or from the layers' roots on once a redirect said an absolute path.
         let mut dirs: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
-        let mut w = Walk { name: name.to_vec(), redirected: false, dir: false, meta: false, stop: false };
+        let mut w = Walk { name: name.to_vec(), redirected: false, dir: false, meta: false, stop: false }; // bounded: a name
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
         let (mut data, mut any_meta, mut at_roots, mut i) = (None, false, false, 0);

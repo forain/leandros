@@ -874,7 +874,7 @@ const EE_BLOCK: u32 = 16;
 
 /// `mt7921_mcu_read_eeprom` (`EXT_QUERY(EFUSE_ACCESS)`): the 16-byte block holding `offset`.
 pub fn efuse_access(offset: u32) -> Vec<u8> {
-    let mut o = alloc::vec![0u8; 8 + EE_BLOCK as usize];
+    let mut o = alloc::vec![0u8; 8 + EE_BLOCK as usize]; // bounded: EE_BLOCK
     o[0..4].copy_from_slice(&(offset & !(EE_BLOCK - 1)).to_le_bytes());
     o
 }

@@ -902,7 +902,7 @@ impl Serve {
         match self.by_door(full) { Some(r) => &full[..full.len() - r.len()], None => self.pfx().as_bytes() }
     }
     /// The same, to put a name of the volume after it: empty for "/".
-    fn above(&self, full: &[u8]) -> Vec<u8> { match self.prefix_of(full) { b"/" => Vec::new(), p => p.to_vec() } }
+    fn above(&self, full: &[u8]) -> Vec<u8> { match self.prefix_of(full) { b"/" => Vec::new(), p => p.to_vec() } } // bounded: PATH_MAX
     /// The name of `full` in the volume, without a slash in front: equal for equal names, by whichever prefix they came in.
     fn name_in<'a>(&self, full: &'a [u8]) -> &'a [u8] {
         let r = self.rl(full);
@@ -913,7 +913,7 @@ impl Serve {
         let (p, f, t) = (self.name_in(path), self.name_in(from), self.name_in(to));
         let (at, rest) = (path.len() - p.len(), p.strip_prefix(f)?);
         if !rest.is_empty() && rest[0] != b'/' { return None; }
-        let mut v = Vec::with_capacity(at + t.len() + rest.len());
+        let mut v = Vec::with_capacity(at + t.len() + rest.len()); // bounded: PATH_MAX
         v.extend_from_slice(&path[..at]); v.extend_from_slice(t); v.extend_from_slice(rest);
         Some(v)
     }
@@ -934,7 +934,7 @@ impl Serve {
     /// The path `full` of this volume, by `door` instead of the prefix it has.
     pub fn by_way(&self, door: &[u8], full: &[u8]) -> Vec<u8> {
         let n = self.name_in(full);
-        let mut v = door.to_vec();
+        let mut v = door.to_vec(); // bounded: PATH_MAX
         if !n.is_empty() { v.push(b'/'); v.extend_from_slice(n); }
         v
     }
@@ -1671,7 +1671,7 @@ impl Serve {
         let jroot = host.jail_root();
         let jailed = jroot.len() > 1;
         let jrel: Option<Vec<Vec<u8>>> = if jailed {
-            self.by_door(&jroot).or_else(|| jail_in_volume(self.pfx(), &jroot)).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect())
+            self.by_door(&jroot).or_else(|| jail_in_volume(self.pfx(), &jroot)).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect()) // bounded: PATH_MAX
         } else { None };
         let jdepth = jrel.as_ref().map_or(0, |j| j.len());
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
@@ -1709,7 +1709,7 @@ impl Serve {
                 if stack.len() > 1 { stack.pop(); names.pop(); continue; }
                 if let Some(r) = self.by_door(full) {
                     // Where the mount behind the door stands is the VFS's to say.
-                    let mut to = full[..full.len() - r.len()].to_vec();
+                    let mut to = full[..full.len() - r.len()].to_vec(); // bounded: PATH_MAX
                     to.extend_from_slice(b"/..");
                     to.extend_from_slice(&tail(&comps));
                     host.redirect(&normalize(full), &to);
@@ -2850,7 +2850,7 @@ impl Serve {
        
         let opath = if want_canon && !canon_path.is_empty() {
             let pfx = self.prefix_of(full);
-            let mut p = Vec::with_capacity(pfx.len() + canon_path.len());
+            let mut p = Vec::with_capacity(pfx.len() + canon_path.len()); // bounded: PATH_MAX
             if pfx != b"/" { p.extend_from_slice(pfx); }
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p

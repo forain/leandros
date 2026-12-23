@@ -55,17 +55,24 @@ fn read_handles(ptr: u64, count: u32) -> Result<Vec<u32>, DriverError> {
     Ok(v)
 }
 
+/// An empty list with room for `n`, or ENOMEM: a program says how many buffers and fences a job has.
+fn room<T>(n: usize) -> Result<Vec<T>, DriverError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| DriverError::Errno(12))?;
+    Ok(v)
+}
+
 /// In-sync handles -> pending fence ids (empty / no fence yet = satisfied).
 fn deps(hs: &[u32], open_id: u32) -> Result<Vec<u64>, DriverError> {
-    let mut v = Vec::with_capacity(hs.len());
+    let mut v = room(hs.len())?;
     for &h in hs { kenv::syncobj_deps(h, open_id, &mut v)?; }
     Ok(v)
 }
 
 /// References on the BOs of a job, and the sorted keys the queue orders jobs of different clients by.
 fn hold_all(handles: &[u32], open_id: u32) -> Result<(Vec<u32>, Vec<u64>), DriverError> {
-    let mut held = Vec::with_capacity(handles.len());
-    let mut keys = Vec::with_capacity(handles.len());
+    let mut held = room(handles.len())?;
+    let mut keys = room(handles.len())?;
     for &h in handles {
         match kenv::bo_hold(h, open_id) {
             o if o > 0 => { held.push(o as u32); keys.push(o as u64); }
