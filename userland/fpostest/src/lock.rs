@@ -99,7 +99,7 @@ fn closed(o: &mut Out, dir: &str, kind: &str) {
 fn signalled(o: &mut Out, dir: &str, kind: &str, restart: bool) {
     let a = format!("{dir}/lock-a");
     let fd = opn(&a, O_RDWR | O_CREAT);
-    let sa = Sigaction { handler: on_usr1 as usize, mask: [0; 16], flags: if restart { SA_RESTART } else { 0 }, restorer: 0 };
+    let sa = Sigaction { handler: on_usr1 as *const () as usize, mask: [0; 16], flags: if restart { SA_RESTART } else { 0 }, restorer: 0 };
     unsafe { sigaction(SIGUSR1, &sa, std::ptr::null_mut()); }
     SIGNALS.store(0, SeqCst);
     let h = Holder::new(kind, &a);
