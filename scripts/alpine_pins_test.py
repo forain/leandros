@@ -582,6 +582,13 @@ class Follow(Base):
         for a in self.ARCHS:
             self.write(a + ".devlock", "# release edge\n# build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock\n")
             self.write(a + ".genlock", self.genlock())
+            self.write(a + ".portlock", self.portlock())
+        self.write("portworld", "")
+
+    @staticmethod
+    def portlock(*pkgs):
+        return "# release edge\n# packages the container ports install (portworld); scripts/alpine-lock.py portlock\n" + "".join(
+            "pkg %s %s %s main Q1%s-%s.apk %s\n" % (g, n, v, n, v, hashlib.sha256(apkbytes(n, v)).hexdigest()) for g, n, v in pkgs)
 
     @staticmethod
     def genlock(*pkgs):
@@ -851,6 +858,31 @@ class Follow(Base):
         self.alpine(self.BASE)
         self.follow()
         self.assertEqual(self.generated, ["aarch64", "aarch64"])
+
+    def test_container_ports_follow_the_image(self):
+        """A port's package moves with Alpine, one the image has too stays at the image's version (held back here), and each group
+        gets its own closure. Of two equal providers the higher version is taken, a virtual name finds its package."""
+        self.write("portworld", "snd player\nsnd libfoo\ncross cc\n")
+        self.write("holdback", "libfoo 2026-12-01 test\n")
+        self.lock(self.LOCK)
+        for a in self.ARCHS:
+            self.write(a + ".portlock", self.portlock(("snd", "player", "1.0"), ("snd", "libfoo", "1.0")))
+            with open(lk.apk_path(a, {"name": "libfoo", "ver": "1.0", "repo": "main"}), "wb") as f:
+                f.write(apkbytes("libfoo", "1.0"))
+        self.alpine([entry("app", "1.0", "libfoo"), entry("tool", "1.0"), entry("libfoo", "1.1"), entry("player", "2.0", "libfoo"),
+                     entry("cc9", "9.0", "so:libx.so.1", "cc=9.0"), entry("cc10", "10.0", "so:libx.so.1", "cc=10.0"),
+                     entry("x1", "1.0", prov="so:libx.so.1=1.1"), entry("x2", "1.0", prov="so:libx.so.1=1.2")])
+        out = self.follow()
+        pkgs, groups = lk.read_portlock("x86_64")
+        self.assertEqual({n: p["ver"] for n, p in pkgs.items()}, {"player": "2.0", "libfoo": "1.0", "cc10": "10.0", "x2": "1.0"})
+        self.assertEqual(groups, {"snd": ["libfoo", "player"], "cross": ["cc10", "x2"]})
+        self.assertRegex(out, r"player\s+1\.0\s+2\.0\s+both")
+        d = os.path.join(self.td.name, "pkgs")
+        with contextlib.redirect_stdout(io.StringIO()):
+            lk.cmd_portpkgs("x86_64", "snd", d)
+        self.assertEqual(sorted(os.listdir(d)), ["libfoo-1.0.apk", "player-2.0.apk"])
+        with self.assertRaises(SystemExit):
+            lk.cmd_portpkgs("x86_64", "nosuch", d)
 
     def test_generator_tools_follow_alpine(self):
         """A new version of a tool moves the genlock and makes the tar again, though no package of the image changed."""

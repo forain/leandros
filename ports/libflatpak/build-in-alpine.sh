@@ -7,7 +7,7 @@
 # release and method as ports/gstreamer (same musl and GLib): mkfs overlays
 # the closure; the image's own copy of a soname wins.
 # Output: /out/<arch>.alpine/ (the image tree), /out/<arch>.sysroot/ (-dev).
-# Mounts: /src (this dir), /out, /leandros-libc, /imglib/N as in ports/gstreamer.
+# Mounts: /src (this dir), /pkgs (the locked packages), /out, /leandros-libc, /imglib/N as in ports/gstreamer.
 ARCH="$1"
 case "$ARCH" in
   aarch64|x86_64) ;;
@@ -15,20 +15,18 @@ case "$ARCH" in
 esac
 (
   set -e
-  [ -f /netretry/netretry.sh ] && { . /netretry/netretry.sh; net_shim; }
+  # The packages come from /pkgs (ports/alpine/<arch>.portlock, hashes checked on the host); there is no network here.
   [ "${ALPINE_REL:?}" = edge ] || grep -q "^${ALPINE_REL}\." /etc/alpine-release || { echo "want Alpine $ALPINE_REL"; exit 3; }
-  PKGS="flatpak ostree xdg-dbus-proxy"
-  DEVPKGS="flatpak-dev ostree-dev json-glib-dev libxmlb-dev glib-dev util-linux-dev pcre2-dev"
   if [ "$(uname -m)" = "$ARCH" ]; then
     R=""; APK="apk"
-    apk add --no-cache $PKGS $DEVPKGS binutils file patchelf build-base >/dev/null
+    command apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/target/*.apk >/dev/null
     CC="cc"
   else
     R=$(mktemp -d /tmp/fp-root.XXXXXX)
-    apk add --no-cache binutils file patchelf clang lld alpine-keys >/dev/null
-    mkdir -p "$R/etc/apk/keys"; cp /usr/share/apk/keys/$ARCH/* "$R/etc/apk/keys/"; cp /etc/apk/repositories "$R/etc/apk/"
-    APK="apk --root $R --arch $ARCH"
-    $APK add --initdb --no-scripts --no-cache $PKGS $DEVPKGS >/dev/null
+    command apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/cross/*.apk >/dev/null
+    mkdir -p "$R/etc/apk/keys"; cp /usr/share/apk/keys/$ARCH/* "$R/etc/apk/keys/"
+    APK="command apk --root $R --arch $ARCH"
+    $APK add --allow-untrusted --no-network --repositories-file /dev/null --initdb --no-scripts /pkgs/target/*.apk >/dev/null
     CC="clang --target=$ARCH-alpine-linux-musl --sysroot=$R -fuse-ld=lld"
   fi
   FPV=$($APK info -e -v flatpak)
@@ -127,7 +125,7 @@ esac
   done
   [ -e "$D/usr/lib/libintl.so" ] || { [ -e "$D/usr/lib/libintl.so.8" ] && ln -s libintl.so.8 "$D/usr/lib/libintl.so"; } || true
   echo "sysroot dev tree: $(du -sh "$D" | cut -f1)"
-  echo "$FPV alpine-$(cat /etc/alpine-release)" > "$S/LIBFLATPAK-VERSION"
+  echo "$FPV alpine-$ALPINE_REL" > "$S/LIBFLATPAK-VERSION"
   echo "== staged size =="; du -sh "$S"
   rm -rf "/out/$ARCH.alpine" "/out/$ARCH.sysroot"; mkdir -p "/out/$ARCH.alpine" "/out/$ARCH.sysroot"
   cp -a "$S/." "/out/$ARCH.alpine/"; cp -a "$D/." "/out/$ARCH.sysroot/"

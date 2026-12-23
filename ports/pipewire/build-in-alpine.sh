@@ -12,6 +12,7 @@
 #
 # Mounts (driven by ports/pipewire/build.sh):
 #   /src           ports/pipewire (read-only snapshot)
+#   /pkgs          the locked packages: target/, and cross/ for a foreign container
 #   /out           ports/pipewire/out; this writes /out/<arch>.alpine/
 #   /leandros-libc the guest's musl libc.so (optional) for the symbol audit
 #   /imglib/N      the image's own /usr/lib sources (optional)
@@ -26,16 +27,15 @@ case "$ARCH" in
 esac
 (
   set -e
-  [ -f /netretry/netretry.sh ] && { . /netretry/netretry.sh; net_shim; }
+  # The packages come from /pkgs (ports/alpine/<arch>.portlock, hashes checked on the host); there is no network here.
   [ "${ALPINE_REL:?}" = edge ] || grep -q "^${ALPINE_REL}\." /etc/alpine-release || { echo "want Alpine $ALPINE_REL, got $(cat /etc/alpine-release)"; exit 3; }
   # pipewire-pulse: the PulseAudio protocol server (module-protocol-pulse
   # under `pipewire -c pipewire-pulse.conf`). Firefox's cubeb, like most
   # desktop apps, only speaks PulseAudio (libpulse, staged by ports/firefox);
   # without this server it finds no backend and plays every video silently.
-  PKGS="pipewire pipewire-tools pipewire-pulse wireplumber pipewire-dev glib-dev"
   if [ "$(uname -m)" = "$ARCH" ]; then
     R=""
-    apk add --no-cache $PKGS binutils file patchelf build-base >/dev/null
+    command apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/target/*.apk >/dev/null
     CC="cc"
     APK="apk"
   else
@@ -44,12 +44,11 @@ esac
     # two small C programs with clang against that root. Same bytes as a
     # native container would stage; nothing of the target arch executes.
     R=/tmp/root-$ARCH
-    apk add --no-cache binutils file patchelf clang lld pkgconf alpine-keys >/dev/null
+    command apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/cross/*.apk >/dev/null
     mkdir -p "$R/etc/apk/keys"
     cp /usr/share/apk/keys/$ARCH/* "$R/etc/apk/keys/"
-    cp /etc/apk/repositories "$R/etc/apk/"
-    APK="apk --root $R --arch $ARCH"
-    $APK add --initdb --no-scripts --no-cache $PKGS build-base >/dev/null
+    APK="command apk --root $R --arch $ARCH"
+    $APK add --allow-untrusted --no-network --repositories-file /dev/null --initdb --no-scripts /pkgs/target/*.apk >/dev/null
     CC="clang --target=$ARCH-alpine-linux-musl --sysroot=$R -fuse-ld=lld"
     export PKG_CONFIG_SYSROOT_DIR="$R"
     export PKG_CONFIG_LIBDIR="$R/usr/lib/pkgconfig:$R/usr/share/pkgconfig"
@@ -172,7 +171,7 @@ esac
     echo "no /leandros-libc/libc.so mounted; symbol audit skipped" > "$S/SYMCHECK.txt"
   fi
 
-  echo "$PWVER $WPVER alpine-$(cat /etc/alpine-release)" > "$S/PIPEWIRE-VERSION"
+  echo "$PWVER $WPVER alpine-$ALPINE_REL" > "$S/PIPEWIRE-VERSION"
   echo "== staged size =="; du -sh "$S"
   echo "== closure =="; cat "$S/CLOSURE.txt"
 

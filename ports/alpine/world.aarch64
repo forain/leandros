@@ -5,3 +5,5 @@ rpi-ffmpeg9-libs
 rpi-ffmpeg9-tools
 # Mesa v3dv (Raspberry Pi 5 V3D Vulkan)
 mesa-leandros-vulkan-broadcom
+# The base's libdrm.so.2 was a copy each machine had built or received once, with no pin. x86_64 gets this package through radeonsi.
+libdrm

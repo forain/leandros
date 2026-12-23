@@ -94,6 +94,13 @@ leandros_port_srchash() {
   if [ -f "$1/build-in-alpine.sh" ] && [ -f "$1/../alpine/toolchain.lock" ]; then
     _ps_lock=$( { sha256sum "$1/../alpine/toolchain.lock" 2>/dev/null || shasum -a 256 "$1/../alpine/toolchain.lock"; } | cut -d' ' -f1)
   fi
+  # What its container installs: this port's lines of <arch>.portlock (scripts/alpine-lock.py portlock).
+  _ps_pkgs=""
+  if [ -f "$1/build-in-alpine.sh" ]; then
+    _ps_pkgs=$( _g=$(basename "$1"); for _a in aarch64 x86_64; do
+      [ -f "$1/../alpine/$_a.portlock" ] && awk -v g="$_g" -v a="$_a" '$1 == "pkg" { n = split($2, t, ","); for (i = 1; i <= n; i++) if (t[i] == g) print a, $3, $4, $7 }' "$1/../alpine/$_a.portlock"
+    done | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1)
+  fi
   # The installer links the shared crates lib/instsetup and lib/shadowhash: a change
   # there must never reuse a stale installer binary.
   _ps_extra=""
@@ -104,7 +111,7 @@ leandros_port_srchash() {
   esac
   ( cd "$1" && { if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -n "$(git ls-files . | head -n 1)" ]; then
         git ls-files . | grep -v '^out/' | sed 's|^|./|'; else find . -path ./out -prune -o -type f -print; fi; } | LC_ALL=C sort \
-      | { while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done; [ -z "$_ps_lock" ] || printf 'alpine-lock %s\n' "$_ps_lock"; [ -z "$_ps_extra" ] || printf 'shared-libs %s\n' "$_ps_extra"; } \
+      | { while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done; [ -z "$_ps_lock" ] || printf 'alpine-lock %s\n' "$_ps_lock"; [ -z "$_ps_pkgs" ] || printf 'port-packages %s\n' "$_ps_pkgs"; [ -z "$_ps_extra" ] || printf 'shared-libs %s\n' "$_ps_extra"; } \
       | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1 )
 }
 
@@ -316,6 +323,19 @@ leandros_alpine_image() {
       || { echo "leandros_alpine_image: cannot pull $_ai_t" >&2; return 1; }
   fi
   printf '%s\n' "$_ai_t"
+}
+
+# leandros_port_pkgs ROOT GROUP ARCH PLATFORM DIR: put the locked packages of a port (GROUP in ports/alpine/portworld)
+# into DIR/target, and the tools of a container of another architecture (PLATFORM: an arch or linux/arm64|amd64) into
+# DIR/cross. The port's container installs these files and needs no network.
+leandros_port_pkgs() {
+  python3 "$1/scripts/alpine-lock.py" portpkgs "$3" "$2" "$5/target" || return 1
+  case "$4" in
+    aarch64|linux/arm64) _pp_host=aarch64 ;;
+    x86_64|linux/amd64)  _pp_host=x86_64 ;;
+    *) echo "leandros_port_pkgs: unknown platform $4" >&2; return 2 ;;
+  esac
+  [ "$_pp_host" = "$3" ] || python3 "$1/scripts/alpine-lock.py" portpkgs "$_pp_host" cross "$5/cross"
 }
 
 leandros_alpine_run() {
