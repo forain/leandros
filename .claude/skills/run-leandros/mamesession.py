@@ -49,6 +49,9 @@ OUT = os.path.join(os.environ.get("MAMESESSION_OUT", "/tmp/mamesession"), f"run-
 os.makedirs(OUT, exist_ok=True)
 
 
+FOCUS = "[mame] key src=wayland enter focused=1"
+
+
 def check(text):
     """Pure log check (unit-testable): returns the analysis dict."""
     m = re.findall(r"Average speed:\s*([0-9.]+)%", text)
@@ -65,7 +68,9 @@ def check(text):
                             "pass": len(m) == 1 and text.count("[mame] drawing in a Wayland window") == 1},
         # Keys come from the compositor while MAME's window has focus: the
         # session presses "5" (KEY_5 = 6) once MAME runs.
-        "mame-wl-key": {"pass": "[mame] key src=wayland code=6 value=1" in text},
+        # "focus" tells a key that got lost (True) from a window that the
+        # compositor never gave the keyboard to (False).
+        "mame-wl-key": {"pass": "[mame] key src=wayland code=6 value=1" in text, "focus": FOCUS in text},
         "pipewire-route": {"pass": "PipeWire stream via pw-cat" in text},
         "keys": [l for l in text.splitlines() if l.startswith("[mame] key ")][:12],
     }
@@ -95,7 +100,11 @@ def main():
     a0 = ds.wav_mark()
     ds.typ(f"LEANDROS_MAME_KEYLOG=1 {os.environ.get("MAME_ENV", "")} mame {ROM} -rompath / -str {SECS}{' ' + EXTRA if EXTRA else ''} 2>&1 | tee /tmp/mame.log"); ds.key("ret")
     ds.wait_for("mame-start", lambda: ds.count("mame") >= 1, 60 * ds.SCALE)
-    ds.SER.pump(8 * ds.SCALE)
+    # MAME's output is unbuffered, so the log shows wl_keyboard.enter at once. A key sent before it goes to the terminal.
+    focus = ds.wait_for("mame-focus", lambda: FOCUS in ds.sh("cat /tmp/mame.log", 30), min(SECS, 20) * ds.SCALE, every=1)
+    if not focus:
+        ds.shot("mame-no-focus")  # which window is in front?
+    ds.SER.pump(1 * ds.SCALE)
     ds.key("5")
     ds.wait_for("mame-exit", lambda: ds.count("mame") == 0, (SECS + 120) * ds.SCALE, every=10)
     ds.wav_rms("desktop-mame", a0, ds.wav_mark())
