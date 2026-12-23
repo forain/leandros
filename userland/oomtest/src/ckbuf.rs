@@ -49,6 +49,10 @@ fn inotify(kf: i32, queue: bool) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let name = |i: usize| format!("{i:05}{}", "n".repeat(i % 200));
     let paths: Vec<CString> = (0..FILES).map(|i| CString::new(format!("{dir}/{}", name(i))).unwrap()).collect();
+    // Once without a watch and without refusals: tmpfs enlarges its own tables (about 100 KiB) for this many files, and a refusal
+    // there is a failed open, not an event without a place.
+    for p in &paths { let fd = unsafe { open(p.as_ptr(), 0o101, 0o600) }; if fd < 0 { return Err(format!("open: errno {}", err())); } unsafe { close(fd); } }
+    for p in &paths { unsafe { unlink(p.as_ptr()); } }
     let ino = unsafe { inotify_init1(0o4000) };
     if ino < 0 { return Err(format!("inotify_init1: errno {}", err())); }
     let c = CString::new(dir).unwrap();
