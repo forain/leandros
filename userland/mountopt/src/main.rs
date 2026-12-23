@@ -311,6 +311,43 @@ fn nosymfollow(t: &mut T) {
     }
 }
 
+/// MOUNT_ATTR_NOSYMFOLLOW of fsmount, and of mount_setattr on the new mount and by its path, set and taken away. An attribute that
+/// does not exist is EINVAL.
+fn nosymfollow_attr(t: &mut T) {
+    const NOSYM: u64 = 0x200000;
+    let a = d("a");
+    let in_ns = |f: &dyn Fn() -> i32| in_child(|| if en(unsafe { unshare(0x20000) }) != 0 || en(unsafe { mount(std::ptr::null(), cs("/").as_ptr(), std::ptr::null(), 0x44000, std::ptr::null()) }) != 0 { 100 } else { f() });
+    let new = |attr: u64| unsafe {
+        let fs = syscall(430, cs("tmpfs").as_ptr(), 0u64);
+        if fs < 0 || syscall(431, fs, 6u64, 0u64, 0u64, 0u64) != 0 { return -1000; }
+        let m = syscall(432, fs, 0u64, attr);
+        if m < 0 { -(errno_of(std::io::Error::last_os_error()) as i64) } else { m as i64 }
+    };
+    let set = |fd: i64, path: &str, flags: u64, on: u64, off: u64| unsafe {
+        let v = [on, off, 0u64, 0];
+        if syscall(442, fd, cs(path).as_ptr(), flags, v.as_ptr(), 32u64) == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) }
+    };
+    let at = |m: i64| unsafe { syscall(429, m, cs("").as_ptr(), -100i64, cs(&a).as_ptr(), 4u64) == 0 };
+    // 0: links are followed; 40: ELOOP.
+    let link = || { let l = format!("{a}/l"); let _ = std::os::unix::fs::symlink("f", &l); let _ = fs::write(format!("{a}/f"), "x"); fs::read(&l).err().map_or(0, errno_of) };
+    let r = in_ns(&|| { let m = new(NOSYM); if m < 0 { return (-m) as i32; } if !at(m) { return 101; } if link() == 40 && has(&a, &["nosymfollow"], &[]) { 0 } else { 102 } });
+    t.check("mo_attr_fsmount", r == 0, r);
+    let r = in_ns(&|| {
+        let m = new(0);
+        if m < 0 { return (-m) as i32; }
+        let q = set(m, "", 0x1000, NOSYM, 0);
+        if q != 0 { return q; }
+        if !at(m) { return 101; }
+        if link() != 40 { return 102; }
+        if set(-100, &a, 0, 0, NOSYM) != 0 || link() != 0 { return 103; }
+        if set(-100, &a, 0, NOSYM, 0) != 0 || link() != 40 { return 104; }
+        0
+    });
+    t.check("mo_attr_setattr", r == 0, r);
+    let r = in_ns(&|| if new(0x400000) == -22 && set(-100, "/", 0, 0x400000, 0) == 22 { 0 } else { 1 });
+    t.check("mo_attr_unknown", r == 0, r);
+}
+
 /// The longest paths, names of one letter: no link and no ELOOP on a nosymfollow mount, nor behind a link that leads there.
 fn nosymfollow_deep(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1828,6 +1865,7 @@ fn main() {
     busy(&mut t);
     nosymfollow(&mut t);
     nosymfollow_second(&mut t);
+    nosymfollow_attr(&mut t);
     nosymfollow_deep(&mut t);
     noatime_per_mount(&mut t);
     noexec_per_mount(&mut t);

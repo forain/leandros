@@ -13946,7 +13946,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
 fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
     use vfs::fsctx::Phase;
     const FSMOUNT_CLOEXEC: usize = 1;
-    const KNOWN: usize = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80;
+    const KNOWN: usize = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80 | 0x200000;
     let (flags, attr) = (flags as u32 as usize, attr as u32 as usize);
     if flags & !FSMOUNT_CLOEXEC != 0 { return -22; }
     // MOUNT_ATTR_IDMAP (0x100000) needs a user-namespace fd through mount_setattr, which
