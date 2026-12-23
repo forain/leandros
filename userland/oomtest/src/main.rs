@@ -1372,8 +1372,8 @@ fn knob_cmd(c: &str) -> i32 {
     e
 }
 
-/// xfsnofail PATH: setattr and fsync of a file on a read-write XFS mount (lane xfsnofail), with the buddy refusing every order-0 block
-/// to this task while one call runs (`retry 4096`: memory is not short, the blocks are gone). Whatever the call needs from a new
+/// xfsnofail PATH: setattr and fsync of a file on a read-write XFS mount (lane xfsnofail), with the buddy refusing every block, single
+/// pages included, to this task while one call runs (`pages`: memory is not short, the blocks are gone). Whatever the call needs from a new
 /// page inside the transaction mutex comes from the mount's nofail pool; the call ends with 0 or ENOMEM (from outside the mutex),
 /// never EIO (a shut down mount). The mount's holds are counted (`oom_nofail_entered`): at least one per call.
 fn case_xfsnofail(path: &str) -> u32 {
@@ -1385,11 +1385,38 @@ fn case_xfsnofail(path: &str) -> u32 {
     if get(&a, "oom_nofail_entered") < 0 { return fail("xfsnofail", "oom_nofail_entered missing".to_string()); }
     let f = match std::fs::File::open(path) /* read-only: the mount takes no data writes; fchmod and fsync work on it */ { Ok(f) => f, Err(e) => return fail("xfsnofail", format!("open {path}: {e}")) };
     let (mut ok, mut enomem, mut bad) = (0u32, 0u32, 0u32);
+    // Open all the time: an open could fail while the pages are refused, and then nothing would end that.
+    let kf = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2, 0) };
+    let knob = |c: &str| unsafe { pwrite(kf, c.as_ptr(), c.len(), 0) == c.len() as isize };
+    let give_back = || (0..1000).any(|_| knob("0"));
+    let refused = || -> i64 { std::fs::read_to_string(KNOB).ok().and_then(|s| s.split_whitespace().nth(8)?.parse().ok()).unwrap_or(-1) };
+    // The refusal is real: a new page of a memfd is one.
+    {
+        extern "C" { fn memfd_create(n: *const std::ffi::c_char, f: u32) -> i32; }
+        let mfd = unsafe { memfd_create(c"xfsnofail".as_ptr(), 0) };
+        let page = [1u8; 4096];
+        let n0 = refused();
+        let armed = knob("pages");
+        let r = unsafe { write(mfd, page.as_ptr(), page.len()) };
+        let e = errno();
+        let off = give_back();
+        let n = refused() - n0;
+        let again = unsafe { write(mfd, page.as_ptr(), page.len()) };
+        unsafe { close(mfd); }
+        if kf < 0 || !armed || !off || r >= 0 || e != ENOMEM || n < 1 || n0 < 0 || again != 4096 {
+            return fail("xfsnofail", format!("pages are not refused: armed={armed} off={off} write={r} errno={e} refused=+{n} write after={again}"));
+        }
+    }
+    let round = |mode: u32| f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
+    let _ = round(0o640); // the pages of this program that a round touches are there from now on
+    let (refused0, t0, mut armed) = (refused(), Instant::now(), 0u32);
     for i in 0..300u32 {
         let mode = if i % 2 == 0 { 0o600 } else { 0o640 };
-        if knob_cmd("order 0") != 0 { return fail("xfsnofail", "the injection was refused".to_string()); }
-        let r = f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
-        knob_cmd("0");
+        // The mount may wait 2 s for its pool in a call: after two minutes the rest of the rounds has its memory.
+        let arm = t0.elapsed().as_secs() < 120;
+        if arm { armed += 1; if !knob("pages") { return fail("xfsnofail", "the injection was refused".to_string()); } }
+        let r = round(mode);
+        if arm && !give_back() { return fail("xfsnofail", "the injection could not be ended".to_string()); }
         let _ = f.sync_all(); // without the injection: the pool is refilled for the next round
         match r {
             Ok(()) => ok += 1,
@@ -1397,6 +1424,9 @@ fn case_xfsnofail(path: &str) -> u32 {
             Err(e) => { bad += 1; if bad < 4 { println!("xfsnofail: call {i}: {e}"); } }
         }
     }
+    unsafe { close(kf); }
+    println!("xfsnofail: {armed} rounds with every page refused, {} refusals, {} ms", refused() - refused0, t0.elapsed().as_millis());
+    if armed < 20 { bad += 1; println!("xfsnofail.armed(rounds={armed}): FAIL"); }
     // The caches serve those calls' small requests without a page, so the pool was not asked. Now every 4th request made under the mount's
     // lock comes from the pool: the calls succeed and the pages were taken.
     let forced0 = get(&kmem(), "oom_nofail_taken");
