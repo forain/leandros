@@ -8563,7 +8563,9 @@ fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, fl: vfs_server::MountFla
     let src = vfs_server::mount_prefix_by_port(ms.port).unwrap_or(ms.mount_prefix);
     match vfs_server::alias::add(mp, src.as_bytes(), "f2fs", virtio_blk::dev_path(dev_idx).as_bytes()) {
         Ok(()) => {
-            if fl.rdonly { vfs_server::alias::set_flags(mp, vfs_server::mnt::MNT_RDONLY); }
+            use vfs_server::mnt::{MNT_NODEV, MNT_NOEXEC, MNT_RDONLY};
+            let f = fl.rdonly as u8 * MNT_RDONLY | fl.nodev as u8 * MNT_NODEV | fl.noexec as u8 * MNT_NOEXEC;
+            if f != 0 { vfs_server::alias::set_flags(mp, f); }
             if !fl.nosuid { vfs_server::alias::set_suid(mp, true); }
             Some(MountRes::Attached)
         }

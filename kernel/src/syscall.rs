@@ -11605,13 +11605,17 @@ fn do_mount(
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
             core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
         };
-        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
-        if vfs::mount_at_prefix(t).is_none() {
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance, the other
+        // flags to this mount. Asked by the name the caller sees: `t` is where the volume's first mount stands.
+        {
             let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
                 .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
-                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                if r == 0 {
+                    vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                    vfs::alias::set_suid(target_path.ns_bytes(), flags & MS_NOSUID == 0);
+                }
                 return r;
             }
         }

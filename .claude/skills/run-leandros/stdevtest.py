@@ -194,6 +194,24 @@ def main():
         g4 = lambda tag: (re.search(rf"^{tag}=(.*)$", out4, re.M) or [None, ""])[1].strip()
         check("double_mount_covered_by_another_volume", g4("OVER_RC") == "0 B" and g4("OV1_RC") == "0 A A 0" and g4("OV2_RC") == "0 A 0"
               and g4("OV3_RC") == "0 0" and "DONE4" in out4, f"{g4('OVER_RC')!r} {g4('OV1_RC')!r} {g4('OV2_RC')!r} {g4('OV3_RC')!r}")
+        # The second mount of a volume has its own flags, from mount(2) and from a remount; the first one keeps its own.
+        rc, out5 = drv("run", "o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
+                       "t() { /mnt/$2/x 2>/dev/null; e=$?; cat /mnt/$2/n 2>/dev/null; echo $1_$2=$(o /mnt/$2) exec=$e dev=$?; }; "
+                       f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; mknod /mnt/sda/n c 1 3; "
+                       f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; t N sda; t N dup; "
+                       "mount -o remount,rw /mnt/dup; t C sda; t C dup; mount -o remount,noexec /mnt/dup; t X sda; t X dup; "
+                       f"mount -t f2fs /dev/{db} /mnt/sda; mount -o remount,ro /mnt/dup; echo CV=$(o /mnt/sda | grep -cw ro); mount -o remount,rw /mnt/dup; umount /mnt/sda; "
+                       "umount /mnt/dup; rm -f /mnt/sda/x /mnt/sda/n; umount /mnt/sda; echo DONE5", "120", timeout=200)
+        g5 = lambda tag: (re.search(rf"^{tag}=(.*)$", out5, re.M) or [None, ""])[1].strip()
+        def flags2(tag, want, ex, dev):
+            m = re.match(r"(\S+) exec=(\d+) dev=(\d+)$", g5(tag))
+            got = {x for x in m[1].split(",") if x in ("nosuid", "nodev", "noexec")} if m else None
+            check(f"second_mount_flags_{tag}", bool(m) and got == want and (int(m[2]) == 126) == (not ex) and (int(m[3]) == 0) == dev, g5(tag))
+        flags2("N_sda", set(), True, True)
+        flags2("N_dup", {"nosuid", "nodev", "noexec"}, False, False)
+        for tag in ("C_sda", "C_dup", "X_sda"): flags2(tag, set(), True, True)
+        flags2("X_dup", {"noexec"}, False, True)
+        check("second_mount_remount_spares_the_cover", g5("CV") == "0" and "DONE5" in out5, f"{g5('CV')} {out5.strip()[-200:] if 'DONE5' not in out5 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)
