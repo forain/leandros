@@ -1999,6 +1999,11 @@ impl FileRef {
     }
 }
 
+impl FileRef {
+    /// [`PosGuard::is_pipe`] for a call that has its file already.
+    pub fn is_pipe(&self) -> bool { matches!(&self.e, Some(FdEntry { kind: VnodeKind::Pipe { .. }, ofd, .. }) if *ofd != 0) }
+}
+
 /// The open file behind `fd`, for a call that uses it more than once. A closed `fd`: [`FileRef::none`].
 #[inline]
 pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
@@ -2039,13 +2044,17 @@ fn entry_copy(pid: u32, fd: usize, h: Held) -> Option<FdEntry> {
 
 /// What [`fd_pos_lock`] returns: the position lock and the open file it belongs to. The lock goes first: the file keeps
 /// the description's slot, and freeing it may take long.
-pub struct PosGuard { _lock: ofd::PosGuard, append: Option<u32>, file: FileRef }
+pub struct PosGuard { _lock: ofd::PosGuard, append: Option<u32>, file: FileRef, pipe: bool }
 impl PosGuard {
     // Not a constant: that would be copied as a block from read-only memory, for every read and write of a pipe.
     #[inline(always)]
-    pub const fn none() -> PosGuard { PosGuard { _lock: ofd::PosGuard::NONE, append: None, file: FileRef::none() } }
+    pub const fn none() -> PosGuard { PosGuard { _lock: ofd::PosGuard::NONE, append: None, file: FileRef::none(), pipe: false } }
     /// The file to work on under a lock from [`fd_pos_lock_on`]`(.., r)`.
     pub fn on<'a>(&'a self, r: &'a FileRef) -> &'a FileRef { if r.e.is_some() { r } else { &self.file } }
+    /// The call works on a pipe and on nothing else: if the number names another file by the time of the transfer, the
+    /// transfer does not happen ([`entry_of`]). A pipe brings the pages of the caller's buffer in itself, those it uses.
+    #[inline]
+    pub fn is_pipe(&self) -> bool { self.pipe }
     /// For an O_APPEND regular file, what its appends must be serialised against: the tmpfs inode, or the whole mount (a
     /// mount's open-file slot is per open, not per inode). The kernel's writev holds the matching append lock across all
     /// its iovecs so the vector lands as one contiguous append, as POSIX requires.
@@ -2085,7 +2094,9 @@ pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), i
             let e = &t.fds[fd];
             let nb = e.flags & O_NONBLOCK != 0;
             if multi || is_file(&e.kind) { return pos_enter(&mut tbls, sched::tgid_of(pid), fd, dir).map(|g| (g, nb)); }
-            return Ok((PosGuard::none(), nb));
+            let mut g = PosGuard::none();
+            g.pipe = matches!(e.kind, VnodeKind::Pipe { .. });
+            return Ok((g, nb));
         }
     }
     Err(-9)
@@ -2099,6 +2110,7 @@ fn pos_enter(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosG
     let e = &t.fds[fd];
     let mut g = PosGuard::none();
     g.append = append_key_of(e);
+    g.pipe = matches!(e.kind, VnodeKind::Pipe { .. }) && (!multi || e.ofd != 0);
     if !multi && !(dir || ofd::pos_shared(e.ofd)) { return Ok(g); }
     let e = *e;
     if multi { g.file = FileRef::new(e, true); }
