@@ -1073,6 +1073,16 @@ impl Drop for ExeRef {
 static EXE_PINS: spin::Mutex<[Option<(u32, ExeRef)>; 16]> =
     spin::Mutex::new([const { None }; 16]);
 
+/// Is `fd` of `pid` a memfd? Nothing is pinned, so the answer does not depend on free memory or a free slot.
+pub fn fd_is_memfd(pid: u32, fd: usize) -> bool {
+    if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
+        return fscore::fast::memfd_name(port, file_id as u64).is_some();
+    }
+    let Some(idx) = tmpfile_owner_of(pid, fd) else { return false };
+    let _tmp = TMP_FILES.lock();
+    TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd)
+}
+
 /// Pin the memfd behind `fd` of `pid` (None if it is not a memfd).
 pub fn memfd_exe_take(pid: u32, fd: usize) -> Option<ExeRef> {
     // An anonymous file of the memfs instance: the pin is a second open-file slot of the same inode.
