@@ -1,4 +1,4 @@
-//! chmod, chown and the set-id kill of a write act on the inode that the caller's rights were checked with: what happens
+//! chmod, chown, the set-id kill of a write and the set-gid rule of an ACL act on the inode that the caller's rights were checked with: what happens
 //! between the check and the change makes them look again.
 use fscore::proto::*;
 use fscore::serve::{Host, Serve};
@@ -55,15 +55,19 @@ impl InodeOps for Between {
     fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> { self.inner.unlink(d, n, r, cx) }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.inner.rename(od, on, nd, nn, f, cx) }
     fn xattr_get(&self, i: Ino, ns: XattrNs, n: &[u8], out: &mut Vec<u8>) -> R<usize> { self.inner.xattr_get(i, ns, n, out) }
+    fn xattr_set(&self, i: Ino, ns: XattrNs, n: &[u8], v: &[u8], f: u32) -> R<()> { self.inner.xattr_set(i, ns, n, v, f) }
 }
 impl FileOps for Between { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.inner.fsync(i, f, d) } }
 impl AddressSpaceOps for Between {}
 
 /// A file of `uid` with `mode`; `first` is what comes in between; then (result of `op`, owner, group, mode).
 fn race(uid: u32, mode: u32, first: SetAttr, op: impl Fn(&Serve, u64, Ino) -> i64) -> (i64, u32, u32, u32) {
+    race_in(uid, uid, mode, first, op)
+}
+fn race_in(uid: u32, gid: u32, mode: u32, first: SetAttr, op: impl Fn(&Serve, u64, Ino) -> i64) -> (i64, u32, u32, u32) {
     let ram = RamFs::new();
     let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
-    ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid, gid: uid, ..SetAttr::default() }, &Cx::root()).unwrap();
+    ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid, gid, ..SetAttr::default() }, &Cx::root()).unwrap();
     ram.setattr(f, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &Cx::root()).unwrap();
     let fs = Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)) });
     let sv = Serve::new(fs, "/mnt");
@@ -155,4 +159,19 @@ fn a_change_for_another_state_is_refused() {
         send(VFS_LCHMOD, &[f, 0o600], &was)
     });
     assert_eq!(r, (0, 1, 1, 0o600));
+}
+
+/// The set-gid bit goes when the owner, not in the file's group, sets an access ACL.
+#[test]
+fn an_acl_drops_set_gid_from_the_mode_of_that_moment() {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(1u16, 7u16), (4, 5), (0x20, 5)] {
+        acl.extend([tag.to_le_bytes(), perm.to_le_bytes(), [0xff; 2], [0xff; 2]].concat());
+    }
+    let set = |sv: &Serve, f, _| call(sv, 1, VFS_SETXATTR, &[f, c"system.posix_acl_access".as_ptr() as u64, acl.as_ptr() as u64, acl.len() as u64, 0]);
+    let first = SetAttr { mask: sa::MODE, mode: 0o2755, ..SetAttr::default() };
+    assert_eq!(race_in(1, 5, 0o2755, first, set), (0, 1, 5, 0o755)); // nothing in between
+    assert_eq!(race_in(1, 5, 0o2755, mode(0o600), set), (0, 1, 5, 0o600));
+    assert_eq!(race_in(1, 5, 0o2755, mode(0o2700), set), (0, 1, 5, 0o700));
+    assert_eq!(race_in(1, 5, 0o2755, owner(2), set), (-1, 2, 2, 0o2755)); // given away
 }
