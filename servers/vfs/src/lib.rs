@@ -23176,6 +23176,8 @@ fn kind_stat_dev(kind: VnodeKind) -> Option<u64> {
         VnodeKind::SysBlock { dev, .. } if dev == SELF_LINK_DEV => stat_dev_of_path(b"/proc/self"),
         VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => stat_dev_of_path(b"/sys/fs/cgroup/x"),
         VnodeKind::SysBlock { .. } => stat_dev_of_path(b"/sys/x"),
+        // A folder the VFS makes up (`/proc/self/fd`, `/dev/mqueue`): its data is its path.
+        VnodeKind::RamFile { data, is_dir: true, .. } => stat_dev_of_path(data),
         _ => None,
     }
 }

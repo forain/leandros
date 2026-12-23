@@ -4391,11 +4391,14 @@ unsafe fn test_stat_fstat_dev() -> bool {
     let name = b"stat_fstat_dev\0";
     let mut ok = true;
     for p in [&b"/dev/null\0"[..], &b"/dev/zero\0"[..], &b"/proc/self/ns/mnt\0"[..], &b"/proc/self/status\0"[..],
-              &b"/sys/class\0"[..], &b"/proc/self/fd\0"[..], &b"/dev/ptmx\0"[..]] {
+              &b"/sys/class\0"[..], &b"/proc/self/fd\0"[..], &b"/proc/self/fdinfo\0"[..], &b"/dev/mqueue\0"[..], &b"/dev/ptmx\0"[..]] {
         let fd = open(p.as_ptr(), O_RDONLY, 0);
         if fd < 0 { ok = false; continue; }
         let (a, b) = (dev_ino_path(p), dev_ino_fd(fd));
-        if a.is_none() || a.map(|x| x.0) != b.map(|x| x.0) { ok = false; }
+        if a.is_none() || a.map(|x| x.0) != b.map(|x| x.0) {
+            ok = false;
+            let _ = report(p, false); // which one
+        }
         close(fd);
     }
     // A pty slave.
