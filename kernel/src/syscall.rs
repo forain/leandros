@@ -10154,11 +10154,12 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
         // parent's read must block until the child's exec/exit closes the
         // peer); O_NONBLOCK ones (mio/tokio) see EAGAIN immediately.
         f if is_sock_handle(f) => {
+            // read(2) of nothing asks nothing of the socket (Linux sock_read_iter): it does not wait, report an error or
+            // use up a datagram. recv(2) does.
+            if count == 0 { return if net_server::sock_is_open(current_pid(), fd) { 0 } else { -9 }; }
             if !is_kernel {
-                if count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
-                if count != 0 {
-                    prefault_user(buf_ptr, count);
-                }
+                if !validate_user_buf(buf_ptr, count) { return -14; }
+                prefault_user(buf_ptr, count);
             }
             let pid = current_pid();
             let msg = make_vfs_msg(net_server::NET_RECV,
@@ -10401,6 +10402,11 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         // already queued, like one recvmsg over the whole vector.
         f if is_sock_handle(f) => {
             const MSG_DONTWAIT: usize = 0x40;
+            match iov_total(iov_ptr, iovcnt) {
+                None => return -14,
+                Some(0) => return sys_read(fd, 0, 0),
+                Some(_) => {}
+            }
             // One recvmsg over the whole vector: a datagram / SEQPACKET record
             // is scattered over the iovecs and never spills into the next one.
             {
@@ -12393,11 +12399,15 @@ fn close_fd(fd: usize, internal: bool) -> isize {
         // reach the handle by this number any more (`fd_handle_held`) or
         // close it a second time, then the handle (its epoll registrations,
         // keyed by the handle, go with it).
-        let _end = MustFinish::new();
+        let linger = if is_sock_handle(h) && !internal { net_server::linger_start(pid, h) } else { None };
+        let end = MustFinish::new();
         if let Some((h, maybe_held)) = vfs::take_handle(pid, fd) {
             close_handle(pid, h, maybe_held);
+            drop(end);
+            if let Some(l) = linger { linger_wait(&l); }
             return 0;
         }
+        drop(end);
         // Not a socket any more: closed by another thread, or a file that its
         // dup2 put there, which is closed below.
     }
@@ -12411,6 +12421,15 @@ fn close_fd(fd: usize, internal: bool) -> isize {
     }
     // Also closes a socket that a dup2 of another thread put there after the look above.
     vfs::op::close(pid, fd, internal)
+}
+
+/// The wait of close(2) for a TCP socket with SO_LINGER and a time, also with O_NONBLOCK as on Linux: until the peer has taken
+/// everything, the time is over or a signal comes. The descriptor is closed already, so close(2) answers 0 in each case.
+fn linger_wait(l: &net_server::Linger) {
+    let end = sched::monotonic_ns().saturating_add(l.seconds as u64 * 1_000_000_000);
+    // Nobody wakes for a socket that has no descriptor: look every 10 ms.
+    block_until_ready(false, || if net_server::linger_done(l) || sched::monotonic_ns() >= end { 0 } else { -11 },
+        || (sched::PollTag::NONE, end.min(sched::monotonic_ns() + 10_000_000)));
 }
 
 /// Real Linux `struct stat` size: 144 bytes on x86-64, but only 128 on
@@ -19630,7 +19649,9 @@ fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> is
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
-    if addrlen > 128 || !validate_user_buf(addr_ptr, addrlen) { return -14; }
+    if !(0..=128).contains(&(addrlen as i32)) { return -22; } // move_addr_to_kernel
+    let addrlen = addrlen as i32 as usize;
+    if !validate_user_buf(addr_ptr, addrlen) { return -14; }
     net_addr_call(net_server::NET_BIND, sockfd, addr_ptr, addrlen)
 }
 
@@ -19646,16 +19667,29 @@ fn sys_accept(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) 
         &[sockfd as u64, addr_ptr as u64, addrlen_ptr as u64, flags as u64]);
     // A blocking listener waits for a connection (bounded by SO_RCVTIMEO);
     // it used to answer EAGAIN at once, like a non-blocking one.
-    let r = net_block_lazy(pid, sockfd, false, false,
-        || net_reply_val(&net_server::handle(&msg, pid)));
-    if r < 0 { return r; }
-    let r = publish_handle(pid, r as usize, 0);
+    // The descriptor first, as on Linux: without one nothing is taken off the queue. Not kept while the call waits.
+    let r = net_block_lazy(pid, sockfd, false, false, || {
+        let _end = MustFinish::new();
+        // No socket there (any more): EBADF, also with a full table.
+        if net_server::fd_ofd(pid, sockfd).is_none() { return -9; }
+        let fd = vfs::reserve_handle(pid);
+        if fd < 0 { return fd; }
+        let r = net_reply_val(&net_server::handle(&msg, pid));
+        let h = (r >= 0).then_some(r as usize);
+        if !vfs::settle_handle(pid, fd as usize, h) {
+            if let Some(h) = h { close_handle(pid, h, true); }
+            return if r < 0 { r } else { -23 };
+        }
+        if r < 0 { r } else { fd }
+    });
     if r >= 0 { uxtrace("ACC", pid, sockfd, r); }
     r
 }
 
 fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
-    if addrlen > 128 || !validate_user_buf(addr_ptr, addrlen) { return -14; }
+    if !(0..=128).contains(&(addrlen as i32)) { return -22; }
+    let addrlen = addrlen as i32 as usize;
+    if !validate_user_buf(addr_ptr, addrlen) { return -14; }
     let pid = current_pid();
     let r = net_addr_call(net_server::NET_CONNECT, sockfd, addr_ptr, addrlen);
     uxtrace("CON", pid, sockfd, r);
@@ -19689,10 +19723,10 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     }
     let st = net_server::tcp_connect_status(pid, sockfd);
     if st != -11 { return st; }
-    // Linux gives up on an unanswered SYN after ~2 min (6 retries); 75 s is
-    // the classic BSD connect timeout.
+    // The socket gives up on an unanswered SYN itself (tcp_syn_retries, about
+    // 2 min). The deadline is for a link whose stack doesn't run meanwhile.
     let now = sched::monotonic_ns();
-    let deadline = now + 75_000_000_000;
+    let deadline = now.saturating_add(net_server::tcp_connect_limit(pid, sockfd)).saturating_add(10_000_000_000);
     // SO_SNDTIMEO bounds the wait too; when it runs out first the handshake
     // carries on and the answer is EINPROGRESS (Linux's inet_stream_connect).
     let timeo = net_server::sock_timeo(pid, sockfd, true);
@@ -20078,6 +20112,8 @@ fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usiz
 
 fn sys_setsockopt(sockfd: usize, level: usize, optname: usize,
                   optval_ptr: usize, optlen: usize) -> isize {
+    if (optlen as i32) < 0 { return -22; }
+    let optlen = optlen as i32 as usize;
     if optlen > 512 || (optlen != 0 && !validate_user_buf(optval_ptr, optlen)) { return -14; }
     let pid = current_pid();
     let msg = make_vfs_msg(net_server::NET_SETSOCKOPT,

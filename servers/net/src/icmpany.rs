@@ -13,9 +13,10 @@
 
 use super::*;
 
-fn new_socket() -> Option<icmp::Socket<'static>> {
+fn new_socket(ofd: u32) -> Option<icmp::Socket<'static>> {
     let mut s = new_icmp_socket(16, 16384)?;
     s.bind(icmp::Endpoint::Raw).ok()?;
+    icmpconn::apply(ofd, &mut s);
     Some(s)
 }
 
@@ -64,7 +65,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle) {
         if sid == psid { continue; }
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
-        let Some(socket) = new_socket() else { continue };
+        let Some(socket) = new_socket(ofd) else { continue };
         hs[sid as usize] = s.try_add_raw(socket);
     }
     MIRRORS.lock().insert(ofd, hs);
@@ -87,7 +88,7 @@ pub(crate) fn socket_on(ofd: u32, sid: Sid) -> Option<SocketHandle> {
     let h = {
         let mut stack = stack_for(sid);
         let s = stack.as_mut()?;
-        s.try_add_raw(new_socket()?)?
+        s.try_add_raw(new_socket(ofd)?)?
     };
     let kept = match MIRRORS.lock().get_mut(&ofd) {
         Some(hs) if hs[sid as usize].is_none() => { hs[sid as usize] = Some(h); true }

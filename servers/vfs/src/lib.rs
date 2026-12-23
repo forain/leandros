@@ -3028,6 +3028,25 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
     fd as isize
 }
 
+/// Take the lowest free descriptor number of `pid`'s process for a handle that the caller is about to make (Linux
+/// `get_unused_fd_flags`); -EMFILE or -ENOMEM without one. It ends with [`settle_handle`], also when the thread is killed: the
+/// caller holds a `MustFinish` in between.
+pub fn reserve_handle(pid: u32) -> isize {
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(sched::tgid_of(pid), &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd_from(0) { Some(f) => f, None => return tbl.no_fd as isize };
+    tbl.fds.reserve(fd);
+    fd as isize
+}
+
+/// End a [`reserve_handle`]: `fd` names handle `h` now, or is free again. False: there is no table, the caller still owns `h`.
+pub fn settle_handle(pid: u32, fd: usize, h: Option<usize>) -> bool {
+    let mut tbls = TblSlot::new();
+    let Some(tbl) = get_or_create(sched::tgid_of(pid), &mut tbls) else { return false };
+    match h { Some(h) => tbl.fds.fill(fd, handle_entry(h)), None => tbl.fds.unreserve(fd) }
+    true
+}
+
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
 /// onto `fd`). Whatever `fd` named at that moment is closed, as dup2 does.
 /// Returns `fd`, -EBADF when `fd` is at or past the limit, -EBUSY when
@@ -6572,6 +6591,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/net/ipv4/ip_nonlocal_bind", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/ip_default_ttl", data: b"64\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/tcp_syncookies", data: b"1\n" },
+    RamEntry { path: b"/proc/sys/net/ipv4/tcp_syn_retries", data: b"6\n" },
+    RamEntry { path: b"/proc/sys/net/ipv4/tcp_retries2", data: b"15\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/conf/all/forwarding", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/conf/all/route_localnet", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/conf/all/rp_filter", data: b"0\n" },
@@ -19852,6 +19873,21 @@ fn unix_bind_step(pid: u32, path: &[u8], sock_id: u64, on: Option<(u32, u8)>) ->
 /// put there meanwhile stays.
 pub fn unix_unbind_node(path: &[u8], sock_id: u64) {
     mnt::name_gen_bump();
+    // On a mounted filesystem the entry says where the node is: the path that led there may name another place in a mount
+    // namespace, or over a link. The number was made for this bind alone.
+    let bound = {
+        let mut t = MOUNTED_SOCKS.lock();
+        t.iter().position(|e| e.sock_id == sock_id).map(|i| t.swap_remove(i))
+    };
+    if let Some(MountedSock { port, ino, path: mut p, .. }) = bound {
+        if !matches!(mounted_lstat(port, &p), Ok((_, _, _, i)) if i == ino) || p.try_reserve(1).is_err() { return; }
+        p.push(0);
+        let mut m = Message::empty();
+        m.tag = VFS_UNLINK;
+        m.data[0..8].copy_from_slice(&(p.as_ptr() as u64).to_le_bytes());
+        let _ = call_port(port, m);
+        return;
+    }
     let mut cur = path.to_vec();
     for _ in 0..=8 {
         let Ok(r) = tmp_resolve_links(&cur, false) else { return };
@@ -19862,20 +19898,6 @@ pub fn unix_unbind_node(path: &[u8], sock_id: u64) {
             let freed = i.and_then(|i| tmp_drop_name(&mut tmp, i, open_fds));
             drop(tmp);
             dmabuf_release(freed.unwrap_or(0));
-            return;
-        }
-        // By path too: the bind that won may have put this socket on a mounted filesystem as well.
-        let bound = {
-            let mut t = MOUNTED_SOCKS.lock();
-            t.iter().position(|e| e.sock_id == sock_id && e.path == r).map(|i| t.swap_remove(i))
-        };
-        if let Some(MountedSock { port, ino, path: mut p, .. }) = bound {
-            if !matches!(mounted_lstat(port, &p), Ok((_, _, _, i)) if i == ino) || p.try_reserve(1).is_err() { return; }
-            p.push(0);
-            let mut m = Message::empty();
-            m.tag = VFS_UNLINK;
-            m.data[0..8].copy_from_slice(&(p.as_ptr() as u64).to_le_bytes());
-            let _ = call_port(port, m);
             return;
         }
         match link_redirect_next(&r) { Some(n) => cur = n, None => return }
@@ -20080,14 +20102,19 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64, on: Option<(u32, u8)>) -> i32 {
     m.data[24..32].copy_from_slice(&0u64.to_le_bytes());
     let r = call_port_on(port, m, &pb, on);
     if r < 0 { return r as i32; } // -17 EEXIST, -2 ENOENT, -13 EACCES, -28 ENOSPC...
-    let ino = match mounted_lstat_n(port, rpath, on) { Ok((_, _, _, i, _)) => i, Err(e) => return e };
-    if mounted_sock_enter(payer, MountedSock { port, ino, sock_id, path, payer: payer.uid }) { return 0; }
-    // Others took the last places meanwhile: the node must not stay without its listener.
+    let r = match mounted_lstat_n(port, rpath, on) {
+        Ok((_, _, _, ino, _)) => {
+            if mounted_sock_enter(payer, MountedSock { port, ino, sock_id, path, payer: payer.uid }) { return 0; }
+            -28
+        }
+        Err(e) => e,
+    };
+    // Others took the last places meanwhile, or no memory to look: the node must not stay without its listener.
     let mut m = Message::empty();
     m.tag = VFS_UNLINK;
     m.data[0..8].copy_from_slice(&(pb.as_ptr() as u64).to_le_bytes());
     let _ = call_port_on(port, m, &pb, on);
-    -28
+    r
 }
 
 fn mounted_sock_resolve(pid: u32, rpath: &[u8], on: Option<(u32, u8)>) -> i64 {

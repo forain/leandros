@@ -58,7 +58,9 @@ fn parse_fam(ptr: usize, len: usize) -> Result<(usize, SockAddr), i32> {
 /// connect: Linux EAFNOSUPPORT for a sockaddr of the other family).
 pub fn parse_for(domain: usize, ptr: usize, len: usize) -> Result<SockAddr, i32> {
     let (fam, a) = parse_fam(ptr, len)?;
-    if fam != domain { return Err(-97); }
+    // Too short for the socket's own address: EINVAL, whatever the family.
+    let e = wrong_family(domain as u8, len);
+    if fam != domain || e == -22 { return Err(e); }
     Ok(a)
 }
 

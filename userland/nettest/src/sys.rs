@@ -47,6 +47,8 @@ impl Sock {
         let fd = unsafe { libc::socket(domain, ty, proto) };
         if fd < 0 { Err(errno()) } else { Ok(Sock(unsafe { OwnedFd::from_raw_fd(fd) })) }
     }
+    /// The socket `fd`, which nobody else closes.
+    pub fn from_raw(fd: c_int) -> Sock { Sock(unsafe { OwnedFd::from_raw_fd(fd) }) }
     pub fn tcp() -> Result<Sock, i32> { Sock::new(libc::AF_INET, libc::SOCK_STREAM, 0) }
     pub fn udp() -> Result<Sock, i32> { Sock::new(libc::AF_INET, libc::SOCK_DGRAM, 0) }
     pub fn fd(&self) -> c_int { self.0.as_raw_fd() }
@@ -69,12 +71,19 @@ impl Sock {
         let r = unsafe { libc::poll(&mut p, 1, ms) };
         (r, p.revents)
     }
-    pub fn local_port(&self) -> u16 {
+    /// getsockname; None if it fails.
+    pub fn local(&self) -> Option<sockaddr_in> {
         let mut a: sockaddr_in = unsafe { std::mem::zeroed() };
         let mut l = SIN;
-        if unsafe { libc::getsockname(self.fd(), (&mut a as *mut sockaddr_in).cast(), &mut l) } < 0 { return 0; }
-        u16::from_be(a.sin_port)
+        (unsafe { libc::getsockname(self.fd(), (&mut a as *mut sockaddr_in).cast(), &mut l) } == 0).then_some(a)
     }
+    /// getpeername; None if it fails.
+    pub fn peer(&self) -> Option<sockaddr_in> {
+        let mut a: sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut l = SIN;
+        (unsafe { libc::getpeername(self.fd(), (&mut a as *mut sockaddr_in).cast(), &mut l) } == 0).then_some(a)
+    }
+    pub fn local_port(&self) -> u16 { self.local().map_or(0, |a| u16::from_be(a.sin_port)) }
     /// getsockopt of an int: (result, value); the result is -2 if the kernel did not report optlen 4.
     pub fn geti(&self, lvl: c_int, opt: c_int) -> (c_int, c_int) {
         let (mut v, mut l) = (-1i32, 4 as socklen_t);

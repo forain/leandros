@@ -344,12 +344,15 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
     let on4 = sched::ns::forwarding(0, &name[..n]);
     let on6 = sched::ns::forwarding6(0, &name[..n]);
     if !on4 && !on6 { return rx; }
-    let mut keep = VecDeque::with_capacity(rx.len());
+    // No memory for the two lists: the stack takes the frames and drops those that are not its own.
+    let mut keep = VecDeque::new();
+    let mut work: VecDeque<(Sid, Vec<u8>, bool)> = VecDeque::new();
+    if keep.try_reserve_exact(rx.len()).is_err() || work.try_reserve_exact(rx.len()).is_err() { return rx; }
     let aligned = rxsrc.len() == rx.len();
     let nft = nfnl::has_tables(0);
     // With each frame: whether it waited for a neighbour, so the rules have seen it.
-    let mut work: VecDeque<(Sid, Vec<u8>, bool)> = rx.into_iter().enumerate()
-        .map(|(i, f)| (if aligned { rxsrc[i] } else { crate::vifsel::NO_PEER }, f, false)).collect();
+    work.extend(rx.into_iter().enumerate()
+        .map(|(i, f)| (if aligned { rxsrc[i] } else { crate::vifsel::NO_PEER }, f, false)));
     {
         let mut st = FWD.lock();
         if !st.replay.is_empty() || !st.park.is_empty() {

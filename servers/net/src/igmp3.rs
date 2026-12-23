@@ -30,7 +30,7 @@ pub(crate) const UNSOLICITED_NS: u64 = 1_000_000_000;
 /// Keep a report under the Ethernet MTU: 14 + 24 + 8 + records.
 const MAX_REPORT: usize = 1400;
 /// Sources of one group a reply remembers: they fit one report.
-const MAX_SRCS: usize = 320;
+pub(crate) const MAX_SRCS: usize = 320;
 
 #[derive(Clone)]
 pub(crate) struct Rec<A = A4> { pub group: A, pub ty: u8, pub srcs: Vec<A> }
@@ -149,13 +149,15 @@ pub(crate) fn query_hook(dst: A4, p: &[u8]) -> bool {
     let general = group == [0; 4];
     if general { if dst != [224, 0, 0, 1] { return true; } }
     else if dst != group || group[0] & 0xf0 != 0xe0 { return true; }
-    let mut srcs: Vec<A4> = (0..n).map(|i| { let o = 12 + 4 * i; [p[o], p[o + 1], p[o + 2], p[o + 3]] }).collect();
-    if srcs.len() > MAX_SRCS { srcs.clear(); } // more than one report holds: the whole group
+    let mut srcs: Vec<A4> = Vec::new();
+    // More than one report holds, or no memory for the list: the whole group.
+    if n <= MAX_SRCS && srcs.try_reserve_exact(n).is_ok() { srcs.extend((0..n).map(|i| { let o = 12 + 4 * i; [p[o], p[o + 1], p[o + 2], p[o + 3]] })); }
     let max_ns = max_resp_tenths(p[1]) * 100_000_000;
     let due = sched::monotonic_ns() + rnd(max_ns);
     let sid = poll_sid();
     let mut v = V3.lock();
     let st = v.entry(sid).or_default();
+    // A group nobody joined gets no answer, so it takes no place in the list either (Linux walks its own groups).
     // A reply to an earlier general query that is due sooner covers this one.
     let earlier_general = st.replies.iter().any(|r| r.group.is_none() && r.due <= due);
     if general {
@@ -163,7 +165,7 @@ pub(crate) fn query_hook(dst: A4, p: &[u8]) -> bool {
             st.replies.retain(|r| r.group.is_some());
             st.replies.push(Reply { due, group: None, srcs: Vec::new() });
         }
-    } else if !earlier_general {
+    } else if !earlier_general && st.cur.contains_key(&group) {
         match st.replies.iter_mut().find(|r| r.group == Some(group)) {
             Some(r) => {
                 r.due = r.due.min(due);
@@ -225,7 +227,7 @@ fn frame(src_mac: [u8; 6], src_ip: A4, recs: &[Rec], id: u16) -> Vec<u8> {
     let total = (ip.len() + m.len()) as u16;
     ip[2..4].copy_from_slice(&total.to_be_bytes());
     let c = csum(&ip); ip[10..12].copy_from_slice(&c.to_be_bytes());
-    let mut f = Vec::with_capacity(14 + total as usize);
+    let mut f = Vec::with_capacity(14 + total as usize); // bounded: MAX_REPORT
     f.extend_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0x16]);
     f.extend_from_slice(&src_mac);
     f.extend_from_slice(&[0x08, 0x00]);

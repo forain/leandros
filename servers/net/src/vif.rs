@@ -48,6 +48,11 @@ pub(crate) fn sid_by_index(ns: u16, index: u32) -> Option<Sid> {
 /// The interface index of a dynamic sid in its namespace.
 pub(crate) fn index_of(sid: Sid) -> Option<u32> { VIFS.lock().get(sid as usize)?.as_ref().map(|x| x.ifindex) }
 
+/// The interface index of any stack in its namespace; 0 when a dynamic one is gone. Takes VIFS for a dynamic one.
+pub(crate) fn ifindex(sid: Sid) -> u32 {
+    if (FIRST_DYN as usize..crate::iface::SHARD_BASE).contains(&(sid as usize)) { index_of(sid).unwrap_or(0) } else { crate::iface::ifindex(sid) }
+}
+
 /// Every live dynamic sid, any namespace (for lookups by listener id, /proc).
 pub(crate) fn all_dyn_sids() -> Vec<Sid> {
     let v = VIFS.lock();
@@ -237,6 +242,30 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     for (ns, name) in gone { forget_ifctl(ns, &name); }
 }
 
+/// Addresses of 127.0.0.0/8 that `lo` got besides 127.0.0.1/8, by namespace. Its stack takes the whole network anyway: this is
+/// what netlink lists. A leaf lock.
+static LO_MORE: Mutex<Vec<(u16, [u8; 4], u8)>> = Mutex::new(Vec::new());
+/// Most of them in one namespace.
+const LO_MORE_MAX: usize = 64;
+
+pub(crate) fn lo_more(ns: u16) -> Vec<([u8; 4], u8)> { LO_MORE.lock().iter().filter(|x| x.0 == ns).map(|x| (x.1, x.2)).collect() }
+
+/// Give `ns`'s lo one more address. 0 or a positive errno.
+pub(crate) fn lo_add(ns: u16, addr: [u8; 4], prefix: u8, excl: bool) -> i32 {
+    if addr[0] != 127 { return 95; }
+    if (addr, prefix) == ([127, 0, 0, 1], 8) { return if excl { 17 } else { 0 }; }
+    let mut t = LO_MORE.lock();
+    if t.iter().any(|&x| x == (ns, addr, prefix)) { return if excl { 17 } else { 0 }; }
+    if t.iter().filter(|x| x.0 == ns).count() >= LO_MORE_MAX || t.try_reserve(1).is_err() { return 105; } // ENOBUFS
+    t.push((ns, addr, prefix));
+    0
+}
+
+pub(crate) fn lo_del(ns: u16, addr: [u8; 4], prefix: u8) -> i32 {
+    let mut t = LO_MORE.lock();
+    match t.iter().position(|&x| x == (ns, addr, prefix)) { Some(i) => { t.remove(i); 0 } None => 99 } // EADDRNOTAVAIL
+}
+
 /// Drop the per-interface sysctl state of a deleted link (no table lock may be held: IFCTL takes VIFS).
 pub(crate) fn forget_ifctl(ns: u16, name: &[u8; 16]) {
     let n = name.iter().position(|&c| c == 0).unwrap_or(16);
@@ -250,11 +279,13 @@ fn reap(ns: u16) -> bool {
     let _r = REAP.lock();
     if GONE[ns as usize / 64].fetch_and(!bit, Ordering::AcqRel) & bit == 0 { return false; }
     crate::nfnl::forget(ns);
+    LO_MORE.lock().retain(|x| x.0 != ns);
     let Some(st) = NETNS.lock().remove(&ns) else { return false };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();
+    let mut names: Vec<[u8; 16]> = Vec::new();
     {
-        let v = VIFS.lock();
+        let mut v = VIFS.lock();
         for &sid in st.sids.iter() {
             if let Some(x) = v[sid as usize].as_ref() {
                 if x.kind == VifKind::Veth && x.peer != NO_PEER {
@@ -264,6 +295,14 @@ fn reap(ns: u16) -> bool {
                 }
             }
         }
+        // The links leave the id at once: its next owner must not find them in its lists.
+        for &sid in st.sids.iter() {
+            if let Some(x) = v[sid as usize].as_mut() { names.push(x.name); x.netns = sched::ns::NETNS_DEAD; }
+        }
+    }
+    for name in names { forget_ifctl(ns, &name); }
+    if let Some(l) = st.lo {
+        if let Some(d) = crate::STACKS[l as usize].lock().as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.set_ns(sched::ns::NETNS_DEAD); }
     }
     // Nothing is kept under the namespace id any more (its NETNS entry is
     // gone); its stacks and those of the veth peers it takes along live on
@@ -394,11 +433,10 @@ fn finish_dying(force: bool) {
         for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
         for &sid in x.sids.iter() { crate::mcast::forget_sid(sid, false); }
         // Release the sids only now (see free_vifs): a reused sid must not lose its new stack.
-        let mut gone: Vec<(u16, [u8; 16])> = Vec::new();
-        {
+        let gone: Vec<Option<Vif>> = {
             let mut v = VIFS.lock();
-            for &sid in x.sids.iter() { if let Some(g) = v[sid as usize].take() { gone.push((g.netns, g.name)); } }
-        }
-        for (gns, name) in gone { forget_ifctl(gns, &name); }
+            x.sids.iter().map(|&sid| v[sid as usize].take()).collect()
+        };
+        drop(gone); // with the table unlocked
     }
 }

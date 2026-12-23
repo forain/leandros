@@ -131,6 +131,25 @@ unsafe fn late(ty: usize) -> bool {
     ok
 }
 
+/// The same for datagrams to a bound name.
+unsafe fn late_dgram() -> bool {
+    const UNKNOWN: [u32; 3] = [0, 65534, 65534];
+    let me = [getpid() as u32, geteuid(), getegid()];
+    let set = |s: isize, on: i32| syscall6(SYS_SETSOCKOPT, s as usize, SOL, 16, &on as *const i32 as usize, 4, 0) == 0;
+    let say = |s: isize, n: usize| write(s as i32, b"0123456789".as_ptr(), n) == n as isize;
+    let (r, c) = (sock(1, 2), sock(1, 2));
+    let mut ok = call(SYS_BIND, r, getpid(), 62) == 0 && call(SYS_CONNECT, c, getpid(), 62) == 0;
+    // Neither side asked; the receiver did; no longer; the sender did.
+    ok &= say(c, 3) && set(r, 1) && say(c, 4) && set(r, 0) && say(c, 5) && set(c, 1) && say(c, 6) && set(r, 1);
+    ok &= take(r) == (3, Some(UNKNOWN)) && take(r) == (4, Some(me)) && take(r) == (5, Some(UNKNOWN)) && take(r) == (6, Some(me));
+    // Asked before the bind.
+    let (r2, c2) = (sock(1, 2), sock(1, 2));
+    ok &= set(r2, 1) && call(SYS_BIND, r2, getpid(), 63) == 0 && call(SYS_CONNECT, c2, getpid(), 63) == 0 && say(c2, 7);
+    ok &= take(r2) == (7, Some(me));
+    for s in [r, c, r2, c2] { close(s as i32); }
+    ok
+}
+
 /// Messages read in parts: every part names the sender, and a descriptor comes with the first part only.
 unsafe fn parts(with_fd: bool) -> bool {
     let mut p = [0i32; 2];
@@ -207,7 +226,7 @@ pub unsafe fn run() -> i32 {
     let mut check = |name: &[u8], ok: bool| { report(name, ok); if !ok { fails += 1; } };
     check(b"peer of a connector is who listens, stream\0", listener(1));
     check(b"peer of a connector is who listens, seqpacket\0", listener(5));
-    check(b"credentials of data sent before they were asked for\0", late(1) && late(5));
+    check(b"credentials of data sent before they were asked for\0", late(1) && late(5) && late_dgram());
     check(b"a message read in parts keeps its credentials\0", parts(false) && parts(true));
     check(b"no peer: pid 0, ids -1\0", no_peer());
     check(b"getsockopt lengths\0", lengths());

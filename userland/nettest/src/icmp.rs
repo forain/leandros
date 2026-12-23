@@ -286,3 +286,49 @@ fn read_both(c: &mut std::process::Child) -> (String, String) {
     let [o, e] = text.map(|t| String::from_utf8_lossy(&t).into_owned());
     (o, e)
 }
+
+/// connect() on ping and raw sockets: a send without an address, both names, AF_UNSPEC, and a raw socket that hears its
+/// peer only.
+pub fn connected() {
+    fn one(ty: i32) -> Result<(), String> {
+        let s = Sock::new(AF_INET, ty, IPPROTO_ICMP).map_err(|e| format!("socket: {}", strerror(e)))?;
+        let echo = |seq: u16| {
+            let mut p = [0x5au8; 16];
+            p[..8].copy_from_slice(&[8, 0, 0, 0, 0x33, ty as u8, 0, seq as u8]);
+            let c = csum(&p);
+            p[2..4].copy_from_slice(&c.to_be_bytes());
+            p
+        };
+        let unsent = |what: &str, want: i32| match s.send(&echo(0), libc::MSG_NOSIGNAL) {
+            -1 if errno() == want => Ok(()),
+            n => Err(format!("{what}: send returned {n} ({}), want {}", last(), strerror(want))),
+        };
+        unsent("no peer", libc::EDESTADDRREQ)?;
+        if s.peer().is_some() { return Err("a peer before connect".into()); }
+        if s.connect(&sin4("127.0.0.1", 7)) != 0 { return Err(format!("connect: {}", last())); }
+        match s.peer() {
+            Some(p) if ip_str(&p) == "127.0.0.1" && u16::from_be(p.sin_port) == 7 => {}
+            p => return Err(format!("getpeername: {:?}", p.map(|p| ip_str(&p)))),
+        }
+        match s.local() { Some(l) if ip_str(&l) == "127.0.0.1" => {} l => return Err(format!("getsockname: {:?}", l.map(|l| ip_str(&l)))) }
+        if s.send(&echo(1), 0) != 16 { return Err(format!("send: {}", last())); }
+        if wait_reply(&s, 1, 2000).is_none() { return Err("no reply from the peer".into()); }
+        if ty == SOCK_RAW {
+            if s.connect(&sin4("127.0.0.2", 7)) != 0 { return Err(format!("connect to another peer: {}", last())); }
+            if s.sendto(&echo(2), &sin4("127.0.0.1", 0)) != 16 { return Err(format!("sendto past the peer: {}", last())); }
+            if wait_reply(&s, 2, 300).is_some() { return Err("heard another address than the peer".into()); }
+        }
+        let mut un: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        un.sin_family = libc::AF_UNSPEC as _;
+        if s.connect(&un) != 0 || s.peer().is_some() { return Err(format!("AF_UNSPEC: {}", last())); }
+        unsent("after AF_UNSPEC", libc::EDESTADDRREQ)?;
+        // A raw socket of Linux hears nothing any more from here on: not looked at.
+        if ty == SOCK_DGRAM && (s.sendto(&echo(3), &sin4("127.0.0.1", 0)) != 16 || wait_reply(&s, 3, 2000).is_none()) { return Err("no reply after AF_UNSPEC".into()); }
+        if s.connect(&sin4("127.255.255.255", 7)) == 0 || errno() != libc::EACCES { return Err(format!("broadcast peer: {}", last())); }
+        if s.connect(&sin4("127.0.0.1", 7)) != 0 || s.shutdown(libc::SHUT_WR) != 0 { return Err(format!("shutdown: {}", last())); }
+        if ty == SOCK_DGRAM { unsent("after shutdown", libc::EPIPE)?; }
+        Ok(())
+    }
+    verdict("icmp_connect_dgram", one(SOCK_DGRAM));
+    if euid() == 0 { verdict("icmp_connect_raw", one(SOCK_RAW)); } else { skip("icmp_connect_raw", "(not root)"); }
+}

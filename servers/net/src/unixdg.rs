@@ -23,7 +23,8 @@ pub(super) struct DgMsg {
     pub data: Vec<u8>,
     /// The sender's bound name as getsockname reports it; empty = unnamed.
     pub from: Vec<u8>,
-    pub cred: Ucred,
+    /// The sender, or none: nobody asked for it when this was sent.
+    pub cred: Option<Ucred>,
     pub fds: FdBatch,
 }
 
@@ -35,6 +36,8 @@ struct Inbox {
     /// allowed to reach it (Linux `unix_may_send`).
     peer: u64,
     shut_rd: bool,
+    /// SO_PASSCRED of this socket: what is sent to it names its sender.
+    passcred: bool,
 }
 
 static UNIX_INBOX: Mutex<BTreeMap<u64, Inbox>> = Mutex::new(BTreeMap::new());
@@ -93,7 +96,7 @@ pub(super) fn sid_of(bound_idx: usize) -> u64 {
 fn bound_name(bp: &BoundPath) -> Vec<u8> {
     let len = if bp.is_abstract { bp.path_len }
               else { bp.path[..bp.path_len].iter().position(|&b| b == 0).unwrap_or(bp.path_len) };
-    bp.path[..len].to_vec()
+    bp.path[..len].to_vec() // bounded: PATH_MAX of a socket address
 }
 
 /// `(sock_id, name)` of this socket's own address; `(0, empty)` when unbound.
@@ -112,7 +115,12 @@ fn name_of_sid(sid: u64) -> Option<Vec<u8>> {
 }
 
 pub(super) fn create(sid: u64, peer: u64) {
-    UNIX_INBOX.lock().insert(sid, Inbox { q: VecDeque::new(), charge: 0, seq: 0, peer, shut_rd: false });
+    UNIX_INBOX.lock().insert(sid, Inbox { q: VecDeque::new(), charge: 0, seq: 0, peer, shut_rd: false, passcred: false });
+}
+
+/// SO_PASSCRED of the bound socket `sid` is `on`.
+pub(super) fn set_passcred(sid: u64, on: bool) {
+    if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) { ib.passcred = on; }
 }
 
 /// The last reference to the address went away: drop the queue (and the fds
@@ -141,7 +149,9 @@ fn is_full(ib: &Inbox, n: usize) -> bool {
 
 /// Queue `msg` for `dst`. Errors hand the message back (the caller drops
 /// its fds with no lock held).
-fn push(my_sid: u64, dst: u64, mut msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
+/// Queue `msg` for `dst`. Unless `named`, the sender's credentials stay with it only if the receiver asks for them now
+/// (Linux maybe_add_creds).
+fn push(my_sid: u64, dst: u64, mut msg: DgMsg, named: bool) -> Result<usize, (i32, DgMsg)> {
     let n = msg.data.len();
     let sender = msg.sender;
     let limit = unix_sndbuf(sender); // takes the options lock: before UNIX_INBOX
@@ -154,6 +164,7 @@ fn push(my_sid: u64, dst: u64, mut msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
     // the inbox lock so a failed push never leaves a charge: the two locks
     // are leaves, DG_WMEM is only ever the inner one here.
     if !wmem_charge(sender, n + DGRAM_OVERHEAD, limit) { return Err((-11, msg)); }
+    if !named && !ib.passcred { msg.cred = None; }
     ib.charge += n + DGRAM_OVERHEAD;
     ib.seq = ib.seq.wrapping_add(1);
     msg.fds = msg.fds.queued();
@@ -401,12 +412,13 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
     }
     let me = sock_entry(pid, fd).unwrap_or_else(|| e.clone());
     let (my_sid, from) = my_name(&me);
+    let with_cred = explicit.is_some() || opts.passcred;
     let cred = explicit.unwrap_or(Ucred { pid, uid: sched::ruid_of(pid), gid: sched::rgid_of(pid) });
     let fds = match FdBatch::new(pid, fds) {
         Ok(b) => b,
         Err((er, fds)) => { drop_fds(fds); return err_reply(er); }
     };
-    match push(my_sid, dst, DgMsg { sender: ofd, data, from, cred, fds }) {
+    match push(my_sid, dst, DgMsg { sender: ofd, data, from, cred: Some(cred), fds }, with_cred) {
         Ok(n) => val_reply(n as u64),
         Err((er, m)) => {
             fds_release(m.fds);
@@ -527,7 +539,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
             else { put_sockaddr_un(name_ptr, msghdr_ptr + 8, &m.from); }
         }
     }
-    let cred = if sock_opts(e.ofd).passcred { Some(m.cred) } else { None };
+    let cred = if sock_opts(e.ofd).passcred { Some(m.cred.unwrap_or(Ucred::NOBODY)) } else { None };
     let fds = if m.fds.is_empty() { None } else { Some(m.fds.into_vec()) };
     let (ctrl_written, ctrunc) = deliver_scm(pid, fds, cred, ctrl_ptr, ctrl_cap, flags);
     let truncated = full > off;

@@ -176,7 +176,7 @@ pub fn lo_slash8() {
 // ── TCP options ──────────────────────────────────────────────────────────────
 
 /// Blocking connect of `c` to listener `l`, then accept.
-fn lo_connect_accept(l: &Sock, c: &Sock) -> Option<Sock> {
+pub fn lo_connect_accept(l: &Sock, c: &Sock) -> Option<Sock> {
     if c.connect(&sin4("127.0.0.1", l.local_port())) < 0 || l.poll(POLLIN, 3000).0 <= 0 { return None; }
     l.accept().ok()
 }

@@ -382,7 +382,7 @@ pub(crate) fn note_dhcp_restart(netif: u8) {
 pub(crate) fn note_dhcp_lease(netif: u8, addr: [u8; 4], prefix: u8, router: Option<[u8; 4]>, dns: &[[u8; 4]]) {
     let mut d = DHCP[netif as usize].lock();
     d.leases += 1;
-    d.lease = Some((addr, prefix, router, dns.to_vec(), sched::ticks()));
+    d.lease = Some((addr, prefix, router, dns.to_vec(), sched::ticks())); // bounded: the servers of one lease
 }
 
 /// smoltcp also reports Deconfigured when it (re)starts without a lease;
@@ -460,7 +460,7 @@ pub fn snapshot() -> alloc::vec::Vec<IfSnapshot> {
             speed,
             addr: r.cfg.map(|c| (c.addr, c.prefix)),
             gateway: r.cfg.and_then(|c| c.gateway),
-            dns: r.dns[..r.ndns as usize].to_vec(),
+            dns: r.dns[..r.ndns as usize].to_vec(), // bounded: the array
             metric: r.metric,
             default_route: def == Some(nif.id),
             leased: DHCP[nif.id as usize].lock().lease.is_some(),
