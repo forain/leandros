@@ -463,6 +463,12 @@ fn close_say(o: &mut Out, what: String, n: usize, hit: usize, bad: &[(usize, &st
           format!("{n} rounds, {hit} with the call running at the close{}: {}", if few { " (TOO FEW)" } else { "" }, v.join(", ")));
 }
 
+/// The time one read or write of `len` bytes of 'A' takes.
+fn call_ns(fd: i32, wr: bool, len: usize) -> u64 {
+    let mut b = vec![b'A'; len];
+    dup::cost(|| { unsafe { if wr { pwrite(fd, b.as_ptr(), len, 0) } else { pread(fd, b.as_mut_ptr(), len, 0) }; } 0 })
+}
+
 /// One thread reads (or writes) with a descriptor while another closes it and opens a second file, which may get the
 /// same descriptor number and the same places in the kernel's tables. With `plug` something else takes the number, so
 /// the late call can never rightly touch the new file.
@@ -473,6 +479,7 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
     std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
     std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
     let keep = opn(&pa, O_RDWR); // to see and undo what a write did to the old file
+    let ns = call_ns(keep, wr, LEN); // the closes come at any time during the call, however slow the machine is
     let (turn, done, shared_fd, wrong) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
     let (mut moved, mut hit) = (0, 0);
     let late = AtomicU32::new(0); // did the call work on the old file
@@ -496,7 +503,7 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
             let fd = opn(&pa, O_RDWR);
             shared_fd.store(fd as u32, SeqCst);
             turn.store(i, SeqCst);
-            for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
+            dup::spin(i % 97 * ns / 97);
             unsafe { close(fd); }
             let running = done.load(SeqCst) < i;
             let hold = if plug { opn("/dev/null", O_RDWR) } else { -1 };
@@ -552,6 +559,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
     std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
     std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
     std::fs::write(&ps, vec![b'a'; LEN]).unwrap(); // sendfile's other end
+    let ns = { let f = opn(&pa, O_RDWR); let v = call_ns(f, wr, LEN); unsafe { close(f); } v };
     let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut split, mut short, mut moved) = (0, 0, 0, 0);
     let mut buf = vec![b'a'; LEN];
@@ -584,7 +592,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
             let fd = opn(&pa, O_RDWR);
             fdn.store(fd as u32, SeqCst);
             t.start(i);
-            for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
+            dup::spin(i % 97 * ns / 97);
             unsafe { close(fd); }
             let nfd = opn(&pb, O_RDWR);
             let running = t.running(i);

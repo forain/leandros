@@ -4,6 +4,7 @@ use super::dup::cost;
 use super::*;
 
 extern "C" {
+    fn ftruncate(fd: i32, len: i64) -> i32;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn mount(src: *const std::ffi::c_char, dir: *const std::ffi::c_char, fs: *const std::ffi::c_char, fl: u64, data: *const u8) -> i32;
     fn umount2(dir: *const std::ffi::c_char, fl: i32) -> i32;
@@ -268,10 +269,11 @@ fn map_all(fd: i32, pages: usize, fl: i32) -> *mut u8 {
     p
 }
 
-/// Punch pages 1.5 to 6 out of 8 (or zero them) under a shared and a private mapping.
+/// Punch pages 1.5 to 6 out of 8 (or zero them, or cut the file at 1.5 and make it long again) under a shared and a
+/// private mapping.
 pub fn punch(o: &mut Out, dir: &str) {
     let p = format!("{dir}/fpos-a");
-    for (mode, name) in [(3, "punch"), (0x11, "zero")] {
+    for (mode, name) in [(3, "punch"), (0x11, "zero"), (-1, "truncate")] {
         let what = format!("{dir} punchmap {name}");
         let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
         write_all(fd, &vec![b'A'; 8 * PG]);
@@ -280,13 +282,17 @@ pub fn punch(o: &mut Out, dir: &str) {
         // A small private mapping of a tmpfs file may be a copy made at mmap (POSIX leaves it open): then it stays as it was.
         let follows = unsafe { c.add(4 * PG).read_volatile() == b'S' };
         unsafe { c.add(3 * PG).write_volatile(b'P'); c.add(7 * PG).write_volatile(b'P'); }
-        if unsafe { fallocate(fd, mode, PG as i64 * 3 / 2, PG as i64 * 9 / 2) } != 0 {
+        let cut = mode < 0;
+        let r = unsafe { if cut { ftruncate(fd, PG as i64 * 3 / 2) | ftruncate(fd, 8 * PG as i64) } else { fallocate(fd, mode, PG as i64 * 3 / 2, PG as i64 * 9 / 2) } };
+        if r != 0 {
             println!("{what}: INFO not here, errno {}", errno());
         } else {
             let (stale, zero) = differ(fd, s, 8);
-            let own = unsafe { c.add(3 * PG).read_volatile() == b'P' && c.add(3 * PG + 1).read_volatile() == b'A' && c.add(7 * PG).read_volatile() == b'P' };
+            let want = if cut { 6 } else { 4 };
+            // truncating also takes the private pages behind the end, written or not
+            let own = unsafe { if cut && follows { c.add(3 * PG).read_volatile() == 0 && c.add(7 * PG).read_volatile() == 0 } else { c.add(3 * PG).read_volatile() == b'P' && c.add(3 * PG + 1).read_volatile() == b'A' && c.add(7 * PG).read_volatile() == b'P' } };
             let clean = unsafe { c.add(4 * PG).read_volatile() == if follows { 0 } else { b'A' } };
-            o.say(stale == 0 && zero == 4 && own && clean, &what, "threads", format!("{stale} stale pages in the shared mapping, {zero} of 4 pages zero, a written private page {}, an unwritten one ({}) {}", if own { "kept" } else { "LOST" }, if follows { "of the file" } else { "a copy" }, if clean { "right" } else { "STALE" }));
+            o.say(stale == 0 && zero == want && own && clean, &what, "threads", format!("{stale} stale pages in the shared mapping, {zero} of {want} pages zero, written private pages {}, an unwritten one ({}) {}", if own { "right" } else { "WRONG" }, if follows { "of the file" } else { "a copy" }, if clean { "right" } else { "STALE" }));
         }
         unsafe { munmap(s, 8 * PG); munmap(c, 8 * PG); close(fd); }
     }
