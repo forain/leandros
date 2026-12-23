@@ -204,6 +204,21 @@ unsafe fn t_other() {
         if rm(own) != 0 { return 7; }
         0
     }), 0);
+    // Whoever waits is asked again when the mode changes.
+    send(id, 1, 1, 8192, 0);
+    send(id, 1, 1, 8191, 0);
+    let s = child(|| if become_user(65534) { -(send(id, 1, 1, 100, 0) as i32) } else { 1 });
+    asleep(s);
+    let mut b = stat(id);
+    b[20..24].copy_from_slice(&0o600u32.to_ne_bytes());
+    check("IPC_SET takes the write permission away", ctl(id, IPC_SET, b.as_mut_ptr()), 0);
+    // Linux looks at the permission of a waiting sender when there is room for its message.
+    receive(id, 0, 8192, 0);
+    receive(id, 0, 8192, 0);
+    check("from a waiting sender too", status(s), -EACCES);
+    receive(id, 0, 8192, 0);
+    check("its message did not come in", count(id), 0);
+    send(id, 1, 1, 1, 0);
     check("a new namespace", in_child(|| {
         if !new_ipc_namespace() { return 1; }
         if get(k, 0o600) != ENOENT || send(id, 1, 1, 1, 0) != EINVAL { return 2; }
@@ -220,9 +235,57 @@ unsafe fn t_other() {
     rm(id);
 }
 
+/// Processes are killed while the kernel copies a large message, into the queue or out of it: none of the memory may stay counted.
+/// They run as another user, who cannot have as many such messages as there are kills.
+unsafe fn t_killed() {
+    if geteuid() != 0 { skip("kills while a message is copied"); return; }
+    const LEN: i64 = 1 << 20;
+    check("150 kills while messages are copied", in_child(|| {
+        if !new_ipc_namespace() { return 1; }
+        if write_file(b"/proc/sys/kernel/msgmax\0", b"1048576\n") != 8 || write_file(b"/proc/sys/kernel/msgmnb\0", b"1048576\n") != 8 { return 2; }
+        if !become_user(65534) { return 3; }
+        let whole = |id: i64, flags: i64| {
+            let p = fresh(LEN + 4096);
+            if p < 0 { return p; }
+            *(p as *mut i64) = 1;
+            let r = sc(nr::MSGSND, [id, p, LEN, flags, 0, 0]);
+            sc(nr::MUNMAP, [p, LEN + 4096, 0, 0, 0, 0]);
+            r
+        };
+        let full = get(0, 0o600);
+        if whole(full, 0) != 0 { return 4; }
+        for i in 0..150 {
+            let there = Gate::new();
+            let p = child(|| {
+                there.open();
+                loop {
+                    // The copy comes before the look at the queue. Memory that nobody has touched: a fault for every page.
+                    if i % 3 != 0 { if whole(full, NOWAIT) != EAGAIN { return 1; } continue; }
+                    let p = fresh(LEN + 4096);
+                    if p < 0 || sc(nr::MSGRCV, [full, p, LEN, 0, COPY | NOWAIT, 0]) != LEN { return 2; }
+                    sc(nr::MUNMAP, [p, LEN + 4096, 0, 0, 0, 0]);
+                }
+            });
+            there.pass();
+            usleep(500 + i % 7 * 300);
+            kill(p, 9);
+            let st = status(p);
+            there.close();
+            if st != -9 { return 5; }
+        }
+        // As many messages as before still find memory.
+        let mut q = [0i64; 8];
+        for q in &mut q { *q = get(0, 0o600); if whole(*q, NOWAIT) != 0 { return 6; } }
+        for q in q { rm(q); }
+        rm(full);
+        0
+    }), 0);
+}
+
 pub unsafe fn run() {
     t_basic();
     t_wait();
     t_many();
     t_other();
+    t_killed();
 }

@@ -2,7 +2,7 @@
 //! are in `vfs_server::sysvipc`.
 
 use super::*;
-use vfs::sysvipc::{self as ipc, ctl, msg, sem, shm, Caller, NewPerm, Perm, EINVAL, ENOMEM};
+use vfs::sysvipc::{self as ipc, ctl, msg, sem, shm, Caller, Charge, NewPerm, Perm, EINVAL, ENOMEM};
 
 const E2BIG: isize = -7;
 const EFAULT: isize = -14;
@@ -196,9 +196,11 @@ fn do_semtimedop(id: i32, ops: usize, n: usize, timeout: usize) -> Result<(), is
     let c = Caller::current()?;
     if n > ctl::limits(c.ns).sem[2] as usize { return Err(E2BIG); }
     if n == 0 || id < 0 { return Err(EINVAL); }
+    let _mem;
     let mut few = [sem::Op::default(); FEW];
     let mut many = Vec::new();
     let list = if n <= FEW { &mut few[..n] } else {
+        _mem = Charge::take(&c, n * core::mem::size_of::<sem::Op>())?;
         many.try_reserve_exact(n).map_err(|_| ENOMEM)?;
         many.resize(n, sem::Op::default());
         &mut many[..]
@@ -299,7 +301,7 @@ fn do_msgsnd(id: i32, from: usize, len: usize, flags: u32) -> Result<(), isize> 
     let mtype = ua::read_user::<i64>(from).ok_or(EFAULT)?;
     let c = Caller::current()?;
     if len > ctl::limits(c.ns).msgmax as usize || id < 0 || mtype < 1 { return Err(EINVAL); }
-    let mut m = msg::Msg::new(mtype, len)?;
+    let mut m = msg::Msg::new(&c, mtype, len)?;
     // SAFETY: the message has `len` bytes.
     if unsafe { ua::copy_from_user(m.data.as_mut_ptr(), from + 8, len) } != 0 { return Err(EFAULT); }
     restart(msg::send(&c, id, m, flags & IPC_NOWAIT != 0))

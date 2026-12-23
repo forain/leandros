@@ -6,6 +6,9 @@ use super::*;
 const SHMMAX: u64 = u64::MAX - (1 << 24);
 const SHMMNI: u32 = 4096;
 const SEM: [u32; 4] = [32000, 1_024_000_000, 500, 32000];
+/// The largest values that can be written. The first and the third are no more than memory on Linux; here both bound the work
+/// under the lock of all semaphores (and an operation has 16 bits for the number of its semaphore).
+const SEM_MAX: [u32; 4] = [65536, i32::MAX as u32, 32000, IPCMNI as u32];
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -90,8 +93,8 @@ pub fn store(ns: NsId, file: usize, data: &[u8]) -> Result<(), i32> {
         "msgmni" => l.msgmni = number(first, IPCMNI as u64)? as u32,
         _ => {
             // As many of the four as are given.
-            l.sem[0] = number(first, i32::MAX as u64)? as u32;
-            for i in 1..4 { if let Some(t) = it.next() { l.sem[i] = number(t, if i == 3 { IPCMNI as u64 } else { i32::MAX as u64 })? as u32; } }
+            l.sem[0] = number(first, SEM_MAX[0] as u64)? as u32;
+            for i in 1..4 { if let Some(t) = it.next() { l.sem[i] = number(t, SEM_MAX[i] as u64)? as u32; } }
         }
     }
     if it.next().is_some() { return Err(-22); }

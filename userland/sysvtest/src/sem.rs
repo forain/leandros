@@ -209,6 +209,41 @@ unsafe fn t_undo() {
     rm(id);
 }
 
+static mut EXEC_ID: i64 = 0;
+/// A thread with a list of its own runs another program; the first thread has used the list of the process.
+extern "C" fn exec_thread(_: usize) -> usize {
+    unsafe {
+        let id = EXEC_ID;
+        if sc(nr::UNSHARE, [CLONE_SYSVSEM, 0, 0, 0, 0, 0]) != 0 || op(id, &[[0, -1, UNDO]]) != 0 { _exit(3); }
+        let mut a = [0u8; 24];
+        num(id, &mut a);
+        let me = b"/proc/self/exe\0";
+        execv(me.as_ptr(), [me.as_ptr(), b"sem-after-exec\0".as_ptr(), a.as_ptr(), core::ptr::null()].as_ptr());
+        _exit(4)
+    }
+}
+/// The new program: what the thread took is still taken, what the first thread took is given back.
+pub unsafe fn after_exec(id: i64) -> i32 {
+    if val(id, 0) != 4 { return 5; }
+    if val(id, 1) != 5 { return 6; }
+    if op(id, &[[0, -1, UNDO]]) != 0 { return 7; }
+    0
+}
+unsafe fn t_exec() {
+    let id = get(0, 2, 0o600);
+    ctl(id, 0, SETALL, [5u16, 5].as_ptr() as i64);
+    check("a thread with adjustments of its own runs another program", in_child(|| {
+        EXEC_ID = id;
+        op(id, &[[1, -1, UNDO]]);
+        let mut t = 0;
+        if pthread_create(&mut t, core::ptr::null(), exec_thread, 0) != 0 { return 1; }
+        loop { nap(); }
+    }), 0);
+    check("its adjustments are applied when that one ends", val(id, 0), 5);
+    check("those of the first thread were not lost", val(id, 1), 5);
+    rm(id);
+}
+
 /// Processes in a ring pass a token on: a semaphore each, and a count that only the holder touches.
 unsafe fn t_ring() {
     const N: i64 = 8;
@@ -263,6 +298,23 @@ unsafe fn t_other() {
         op(own, &[[0, 1, UNDO]]);
         0
     }), 0);
+    check("the largest number of operations", in_child(|| {
+        static mut OPS: [Op; 32001] = [[0, 0, 0]; 32001];
+        let ops = &*core::ptr::addr_of!(OPS);
+        if !new_ipc_namespace() { return 1; }
+        let own = get(0, 1, 0o600);
+        if own < 0 || op(own, &ops[..501]) != E2BIG { return 2; }
+        if write_file(b"/proc/sys/kernel/sem\0", b"32000 1000000 32000 100\n") != 24 { return 3; }
+        if op(own, &ops[..32000]) != 0 || op(own, ops) != E2BIG { return 4; }
+        // Linux has no limit for the limit; here one call may not keep all the others waiting.
+        if leandros() {
+            for t in [&b"32000 1000000 32001 100\n"[..], b"32000 1000000 2147483647 100\n", b"65537 1000000 500 100\n"] {
+                if write_file(b"/proc/sys/kernel/sem\0", t) != EINVAL { return 5; }
+            }
+            if op(own, &ops[..32000]) != 0 || op(own, ops) != E2BIG { return 6; }
+        }
+        0
+    }), 0);
     check("leaving the namespace applied the adjustments", val(id, 0), 0);
     rm(id);
 }
@@ -271,6 +323,7 @@ pub unsafe fn run() {
     t_values();
     t_wait();
     t_undo();
+    t_exec();
     t_ring();
     t_other();
 }

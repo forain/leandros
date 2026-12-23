@@ -43,7 +43,8 @@ pub const CAP_IPC_LOCK: u32 = 14;
 const CAP_IPC_OWNER: u32 = 15;
 const CAP_SYS_ADMIN: u32 = 21;
 
-/// Who asks, and the namespace the call is about.
+/// Who asks, and the namespace the call is about. Every system call here holds one from its first allocation to its last user
+/// copy: the thread cannot be taken away meanwhile, which would drop nothing ([`Stay`]).
 pub struct Caller {
     pub ns: NsId,
     /// The user namespace that owns `ns`.
@@ -51,21 +52,33 @@ pub struct Caller {
     pub tgid: u32,
     egid: u32,
     cred: sched::CredSnap,
+    _stay: Stay,
 }
 
 impl Caller {
     pub fn current() -> Result<Caller, isize> {
+        let _stay = Stay::new();
         let pid = sched::current_pid();
         let ns = sched::ns::ipcns_of(pid);
         settle(ns);
         Ok(Caller { ns, owner: sched::ns::owner_userns(3, ns), tgid: sched::current_tgid(), egid: sched::egid_of(pid),
-                    cred: sched::cred_snap_of(pid).ok_or(EPERM)? })
+                    cred: sched::cred_snap_of(pid).ok_or(EPERM)?, _stay })
     }
     /// The user namespace ids are shown and read in.
     pub fn userns(&self) -> NsId { self.cred.userns }
     /// `cap` over the owner of the IPC namespace.
     fn capable(&self, cap: u32) -> bool {
         sched::caps::capable_snap(self.cred.userns, self.cred.euid, self.cred.caps[0], self.owner, cap)
+    }
+    /// Whose share of the kernel memory the call uses. Inside a user namespace it is that of the user who made the outermost
+    /// one, whichever user the caller is there; a namespace the superuser made has a share of its own. None: the superuser.
+    fn payer(&self) -> Option<u64> {
+        let mut ns = self.cred.userns;
+        if ns == 0 { return Some(self.cred.euid as u64).filter(|&u| u != 0); }
+        loop {
+            match sched::ns::owner_userns(0, ns) { 0 => break, up => ns = up }
+        }
+        Some(match sched::ns::owner(ns).0 { 0 => 1 << 32 | ns as u64, uid => uid as u64 })
     }
     fn in_group(&self, gid: u32) -> bool {
         self.cred.fsgid == gid || self.cred.groups[..(self.cred.ngroups as usize).min(self.cred.groups.len())].contains(&gid)
@@ -209,28 +222,50 @@ fn snapshot<R>(count: impl Fn() -> usize, fill: impl Fn(&mut Vec<R>)) -> Result<
 
 // ── Kernel memory ────────────────────────────────────────────────────────────
 
-/// Bytes of kernel memory in semaphore sets, undo lists and messages, of all namespaces. There is no memory cgroup to charge, and none
-/// of it goes away with the process that made it, so all together get a sixteenth of the memory.
-static USED: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of kernel memory in semaphore sets, undo lists, lists of operations and messages, of all namespaces: the sum, and by
+/// payer ([`Caller::payer`]) the part of everybody but the superuser. There is no memory cgroup to charge, and hardly any of it goes
+/// away with the process that made it, so all together get a sixteenth of the memory, and one payer a quarter of that.
+static USED: Mutex<(usize, Vec<(u64, usize)>)> = Mutex::new((0, Vec::new()));
 
 /// A part of [`USED`], given back when dropped.
-struct Charge(usize);
+pub struct Charge { n: usize, payer: Option<u64> }
 impl Charge {
-    fn take(n: usize) -> Result<Charge, isize> {
+    pub fn take(c: &Caller, n: usize) -> Result<Charge, isize> {
         let max = mm::buddy::total_pages() / 16 * mm::buddy::PAGE_SIZE;
-        USED.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| u.checked_add(n).filter(|&u| u <= max)).map_err(|_| ENOMEM)?;
-        Ok(Charge(n))
+        let payer = c.payer();
+        let (all, by) = &mut *USED.lock();
+        let sum = all.checked_add(n).filter(|&s| s <= max).ok_or(ENOMEM)?;
+        if let Some(p) = payer {
+            let i = by.binary_search_by_key(&p, |e| e.0);
+            let own = i.map_or(0, |i| by[i].1) + n;
+            if own > max / 4 { return Err(ENOMEM); }
+            match i {
+                Ok(i) => by[i].1 = own,
+                Err(i) => { by.try_reserve(1).map_err(|_| ENOMEM)?; by.insert(i, (p, own)); }
+            }
+        }
+        *all = sum;
+        Ok(Charge { n, payer })
     }
 }
-impl Drop for Charge { fn drop(&mut self) { USED.fetch_sub(self.0, Ordering::AcqRel); } }
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let (all, by) = &mut *USED.lock();
+        *all -= self.n;
+        let Some(i) = self.payer.and_then(|p| by.binary_search_by_key(&p, |e| e.0).ok()) else { return };
+        by[i].1 -= self.n;
+        if by[i].1 == 0 { by.remove(i); }
+    }
+}
 
 // ── Waiting threads ──────────────────────────────────────────────────────────
 
 /// The result of a waiter that has none yet; results are 0 or a negative errno.
 const PENDING: i32 = 1;
 
-/// The calling thread cannot be taken away by the end of its process while this lives: others use its stack, and it has to
-/// leave their queue itself. A signal, a stop or an end of the process still ends the wait at once.
+/// The calling thread cannot be taken away by the end of its process while this lives. A thread that is taken away drops
+/// nothing: its memory would stay charged, and others use the stack of one that waits. A signal, a stop or an end of the
+/// process still ends a wait at once.
 struct Stay;
 impl Stay { fn new() -> Stay { sched::ksync::must_finish_begin(); Stay } }
 impl Drop for Stay { fn drop(&mut self) { sched::ksync::must_finish_end(); } }
@@ -241,7 +276,7 @@ struct Links<N> { prev: *mut N, next: *mut N }
 impl<N> Links<N> { const fn new() -> Links<N> { Links { prev: core::ptr::null_mut(), next: core::ptr::null_mut() } } }
 
 /// Waiting threads, first come first. Every use is under the lock of the kind; an entry stays valid as long as it is linked,
-/// because its thread stays in the kernel ([`Stay`]) and takes it out before it leaves.
+/// because its thread stays in the kernel ([`Caller`]) and takes it out before it leaves.
 struct Queue<N> { head: *mut N, tail: *mut N }
 impl<N: Entry> Queue<N> {
     const fn new() -> Queue<N> { Queue { head: core::ptr::null_mut(), tail: core::ptr::null_mut() } }
@@ -252,6 +287,12 @@ impl<N: Entry> Queue<N> {
             if self.tail.is_null() { self.head = n } else { (*self.tail).links().next = n }
         }
         self.tail = n;
+    }
+    fn len(&self) -> usize {
+        let (mut n, mut p) = (0, self.head);
+        // SAFETY: linked, so valid.
+        while !p.is_null() { n += 1; p = unsafe { (*p).links().next }; }
+        n
     }
     fn unlink(&mut self, n: *mut N) {
         // SAFETY: `n` is linked, so it and its neighbours are valid.
@@ -356,9 +397,13 @@ impl core::fmt::Write for W<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result { self.0.push_str(s); Ok(()) }
 }
 
-/// `/proc/sysvipc/<name>` as `pid` sees it: its IPC namespace, its user and pid numbers.
-pub fn proc_show(name: &str, pid: u32, out: &mut fscore::text::Text) -> Result<(), isize> {
-    let ns = sched::ns::ipcns_of(pid);
+/// An open of a file of /proc/sysvipc by `pid`: the token of the namespace it will show, whoever reads it.
+pub fn proc_open(pid: u32) -> u64 { sched::ns::token(sched::ns::ipcns_of(pid)) }
+
+/// `/proc/sysvipc/<name>` of the namespace `tok` ([`proc_open`]), with the user and pid numbers of `pid`.
+pub fn proc_show(name: &str, pid: u32, tok: u64, out: &mut fscore::text::Text) -> Result<(), isize> {
+    let held = sched::ns::by_token(3, tok).ok_or(ENOENT)?;
+    let ns = held.id();
     settle(ns);
     let v = sched::ns::view_of(pid);
     let pns = sched::pidns::pidns_of(pid);

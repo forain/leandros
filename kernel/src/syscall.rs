@@ -8418,7 +8418,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // still mapped (Linux: exec_mm_release).
     sched::robust::release_current();
     sched::prof::stamp(56);
+    let old_tid = current_pid();
+    vfs::sysvipc::sem::exec_begin();
     sched::dethread_current_group();
+    vfs::sysvipc::sem::exec_end(old_tid);
     // A table of the caller's own is named by its tid, which may be a new one now.
     let my_tid = current_pid();
     sched::prof::stamp(41);
@@ -22356,7 +22359,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         let mut threaded = 0u32;
         let mut undo_of = 0u32;
         let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, |child_pid| {
-            if let Some(p) = undo.as_mut() {
+            if let Some(mut p) = undo.take() {
                 undo_of = child_pid;
                 p.give(child_pid, if flags & CLONE_THREAD != 0 { parent_pid } else { child_pid });
             }
@@ -22421,7 +22424,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         let mut child = 0u32;
         let ret = sched::fork_current_with(frame_ptr, opts, |child_pid| {
             child = child_pid;
-            if let Some(p) = undo.as_mut() { p.give(child_pid, child_pid); }
+            if let Some(mut p) = undo.take() { p.give(child_pid, child_pid); }
             if flags & CLONE_FILES != 0 && fd_share_with(parent_pid, child_pid) {
                 vfs::fd_table_shared(parent_pid);
                 stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);

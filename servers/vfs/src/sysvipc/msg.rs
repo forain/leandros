@@ -20,8 +20,8 @@ pub struct Msg { next: *mut Msg, pub mtype: i64, pub data: Vec<u8>, _mem: Charge
 
 impl Msg {
     /// `len` zero bytes, to be filled.
-    pub fn new(mtype: i64, len: usize) -> Result<Box<Msg>, isize> {
-        let mem = Charge::take(len + core::mem::size_of::<Msg>())?;
+    pub fn new(c: &Caller, mtype: i64, len: usize) -> Result<Box<Msg>, isize> {
+        let mem = Charge::take(c, len + core::mem::size_of::<Msg>())?;
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(|_| ENOMEM)?;
         data.resize(len, 0);
@@ -239,7 +239,7 @@ pub fn get(c: &Caller, key: i32, flags: u32) -> Result<i32, isize> {
     let l = ctl::limits(c.ns);
     let q = MsgQueue { head: ptr::null_mut(), tail: ptr::null_mut(), fresh: ptr::null_mut(), count: 0, bytes: 0, max: l.msgmnb as u64,
                        senders: Queue::new(), receivers: Queue::new(), dead: false, stime: 0, rtime: 0, ctime: now(), lspid: 0, lrpid: 0,
-                       _mem: Charge::take(core::mem::size_of::<Obj<MsgQueue>>())? };
+                       _mem: Charge::take(c, core::mem::size_of::<Obj<MsgQueue>>())? };
     let o = fscore::synth::try_box(Obj { perm: Perm::new(c, key, flags), t: q }).ok_or(ENOMEM)?;
     let mut g = QUEUES.lock();
     let r = (|| {
@@ -279,8 +279,7 @@ pub fn send(c: &Caller, id: i32, msg: Box<Msg>, nowait: bool) -> Result<(), isiz
         if nowait { return Err(EAGAIN); }
         let mut s = Sender { links: Links::new(), msg: msg.0, len, tid, tgid: c.tgid, result: AtomicI32::new(PENDING) };
         let s: *mut Sender = &mut s;
-        // From here until it is out of the queue the thread cannot be taken away: others use its stack.
-        let _stay = Stay::new();
+        // Others use this thread's stack until it is out of the queue; `c` keeps it here.
         o.t.senders.push(s);
         drop(g);
         // SAFETY: the entry is this call's own; others only write its result while it is waiting.
@@ -323,7 +322,7 @@ pub fn receive(c: &Caller, id: i32, want: Want, max: usize, cut: bool, nowait: b
                         unsafe { to.mtype = (*m).mtype; to.data.copy_from_slice(&(*m).data); }
                         return Ok(to);
                     }
-                    _ => { drop(g); gone = EINVAL; copy = Some(Msg::new(0, len)?); continue; }
+                    _ => { drop(g); gone = EINVAL; copy = Some(Msg::new(c, 0, len)?); continue; }
                 }
             }
             o.t.take(prev, m, c.tgid);
@@ -338,7 +337,6 @@ pub fn receive(c: &Caller, id: i32, want: Want, max: usize, cut: bool, nowait: b
                                result: AtomicI32::new(PENDING) };
         let r: *mut Receiver = &mut r;
         // As in `send`.
-        let _stay = Stay::new();
         o.t.receivers.push(r);
         drop(g);
         // SAFETY: as in `send`.
@@ -377,19 +375,19 @@ pub fn stat(c: &Caller, id: i32, index: bool, any: bool) -> Result<Stat, isize> 
     Ok(stat_of(id, o))
 }
 
-/// Tell the first `n` waiters, receivers before senders, `result`, or all with `n` None. They are told in rounds, because the wakes need the lock released.
-fn tell(ns: NsId, id: i32, result: i32, mut n: Option<usize>) {
+/// Tell the first waiting receivers and senders, as many as `n` says of each, `result`. They are told in rounds, because the
+/// wakes need the lock released.
+fn tell(ns: NsId, id: i32, result: i32, mut n: [usize; 2]) {
     loop {
         let mut wakes = Wakes::new();
         let mut g = QUEUES.lock();
         let Some(o) = g.find(ns).and_then(|t| t.get(id)) else { return };
         let more = loop {
-            if n == Some(0) { break false; }
             if wakes.full() { break true; }
-            if !o.t.receivers.head.is_null() { let r = o.t.receivers.head; o.t.answer(r, ptr::null_mut(), result, &mut wakes); }
-            else if !o.t.senders.head.is_null() { let s = o.t.senders.head; o.t.dismiss(s, result, &mut wakes); }
+            let (r, s) = (o.t.receivers.head, o.t.senders.head);
+            if n[0] != 0 && !r.is_null() { n[0] -= 1; o.t.answer(r, ptr::null_mut(), result, &mut wakes); }
+            else if n[1] != 0 && !s.is_null() { n[1] -= 1; o.t.dismiss(s, result, &mut wakes); }
             else { break false; }
-            if let Some(n) = n.as_mut() { *n -= 1; }
         };
         drop(g);
         wakes.send();
@@ -397,8 +395,8 @@ fn tell(ns: NsId, id: i32, result: i32, mut n: Option<usize>) {
     }
 }
 
-/// IPC_SET, with a new limit for the bytes in the queue. Waiting receivers look again whether they still may read it, and
-/// waiting senders go on if there is room now.
+/// IPC_SET, with a new limit for the bytes in the queue. Whoever waits looks again whether it still may read or write it, and
+/// senders whether there is room now. (Linux asks a sender about the permission only once there is room; it gets the same answer.)
 pub fn set(c: &Caller, id: i32, n: &NewPerm, max: u64) -> Result<(), isize> {
     let raise = max > ctl::limits(c.ns).msgmnb as u64 && !sched::caps::capable_snap(c.cred.userns, c.cred.euid, c.cred.caps[0], 0, CAP_SYS_RESOURCE);
     let waiting = {
@@ -408,18 +406,9 @@ pub fn set(c: &Caller, id: i32, n: &NewPerm, max: u64) -> Result<(), isize> {
         o.perm.set(n);
         o.t.max = max;
         o.t.ctime = now();
-        let (mut n, mut r) = (0, o.t.receivers.head);
-        // SAFETY: linked, so valid, under the lock.
-        while !r.is_null() { n += 1; r = unsafe { (*r).links.next }; }
-        n
+        [o.t.receivers.len(), o.t.senders.len()]
     };
-    tell(c.ns, id, AGAIN, Some(waiting));
-    let mut g = QUEUES.lock();
-    if let Some(o) = live(&mut g, c.ns, id) {
-        let mut wakes = Wakes::new();
-        o.t.update(&mut wakes);
-        settle_queue(g, c.ns, id, wakes);
-    }
+    tell(c.ns, id, AGAIN, waiting);
     Ok(())
 }
 
@@ -433,7 +422,7 @@ pub fn remove(c: &Caller, id: i32) -> Result<(), isize> {
         o.perm.key = IPC_PRIVATE;
     }
     // Nobody can start to wait any more.
-    tell(c.ns, id, EIDRM as i32, None);
+    tell(c.ns, id, EIDRM as i32, [usize::MAX; 2]);
     let gone = QUEUES.lock().find(c.ns).and_then(|t| t.remove(id));
     drop(gone);
     Ok(())

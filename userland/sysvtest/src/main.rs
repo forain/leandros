@@ -25,12 +25,13 @@ extern "C" {
     pub fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
     pub fn usleep(us: u32) -> i32;
     pub fn execv(path: *const u8, argv: *const *const u8) -> i32;
+    pub fn pthread_create(thread: *mut usize, attr: *const u8, start: extern "C" fn(usize) -> usize, arg: usize) -> i32;
 }
 
 #[cfg(target_arch = "x86_64")]
 pub mod nr {
     pub const READ: i64 = 0; pub const WRITE: i64 = 1; pub const CLOSE: i64 = 3; pub const OPENAT: i64 = 257;
-    pub const MPROTECT: i64 = 10; pub const MUNMAP: i64 = 11; pub const MREMAP: i64 = 25;
+    pub const MPROTECT: i64 = 10; pub const MMAP: i64 = 9; pub const UNAME: i64 = 63; pub const MUNMAP: i64 = 11; pub const MREMAP: i64 = 25;
     pub const UNSHARE: i64 = 272; pub const SETGROUPS: i64 = 116; pub const SETRESGID: i64 = 119; pub const SETRESUID: i64 = 117;
     pub const CLOCK_GETTIME: i64 = 228; pub const CLONE: i64 = 56;
     pub const MSGGET: i64 = 68; pub const MSGSND: i64 = 69; pub const MSGRCV: i64 = 70; pub const MSGCTL: i64 = 71;
@@ -40,7 +41,7 @@ pub mod nr {
 #[cfg(target_arch = "aarch64")]
 pub mod nr {
     pub const READ: i64 = 63; pub const WRITE: i64 = 64; pub const CLOSE: i64 = 57; pub const OPENAT: i64 = 56;
-    pub const MPROTECT: i64 = 226; pub const MUNMAP: i64 = 215; pub const MREMAP: i64 = 216;
+    pub const MPROTECT: i64 = 226; pub const MMAP: i64 = 222; pub const UNAME: i64 = 160; pub const MUNMAP: i64 = 215; pub const MREMAP: i64 = 216;
     pub const UNSHARE: i64 = 97; pub const SETGROUPS: i64 = 159; pub const SETRESGID: i64 = 149; pub const SETRESUID: i64 = 147;
     pub const CLOCK_GETTIME: i64 = 113; pub const CLONE: i64 = 220;
     pub const MSGGET: i64 = 186; pub const MSGSND: i64 = 189; pub const MSGRCV: i64 = 188; pub const MSGCTL: i64 = 187;
@@ -118,6 +119,10 @@ impl Gate {
 pub unsafe fn become_user(uid: i64) -> bool {
     sc(nr::SETGROUPS, [0; 6]) == 0 && sc(nr::SETRESGID, [uid, uid, uid, 0, 0, 0]) == 0 && sc(nr::SETRESUID, [uid, uid, uid, 0, 0, 0]) == 0
 }
+/// Is this LeandrOS? For the few limits that Linux does not have.
+pub unsafe fn leandros() -> bool { let mut b = [0u8; 390]; sc(nr::UNAME, [b.as_mut_ptr() as i64, 0, 0, 0, 0, 0]); b.starts_with(b"Leandros") }
+/// `len` bytes of memory nobody has touched yet.
+pub unsafe fn fresh(len: i64) -> i64 { sc(nr::MMAP, [0, len, 3, 0x22, -1, 0]) }
 pub unsafe fn new_ipc_namespace() -> bool { sc(nr::UNSHARE, [0x0800_0000, 0, 0, 0, 0, 0]) == 0 }
 
 /// The start of the file `path` (ends with a zero byte) in `buf`: bytes read or an error.
@@ -171,6 +176,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     alarm(LIMIT);
     let part: &[u8] = if argc > 1 { arg(argv, 1) } else { b"" };
     if part == b"after-exec" { return shm::after_exec(parse(arg(argv, 2)), parse(arg(argv, 3))); }
+    if part == b"sem-after-exec" { return sem::after_exec(parse(arg(argv, 2)) as i64); }
     if part.is_empty() || part == b"shm" { shm::run(); }
     if part.is_empty() || part == b"sem" { sem::run(); }
     if part.is_empty() || part == b"msg" { msg::run(); }

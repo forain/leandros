@@ -2,8 +2,8 @@
 //!
 //! A `semop` that cannot go on queues a [`Waiter`] that lives on its kernel stack. Whoever changes a semaphore performs the
 //! waiting operations that have become possible, in the order of the queue, and then wakes their threads: a woken thread
-//! finds its result and never has to try again, so nobody can overtake it. The queue only holds threads inside a
-//! `must_finish` section, so a killed one still takes itself out.
+//! finds its result and never has to try again, so nobody can overtake it. The queue only holds threads that cannot be taken
+//! away ([`Caller`]), so a killed one still takes itself out.
 //!
 //! What SEM_UNDO has to give back is kept in the set, per undo list. A list belongs to a process (its threads share it,
 //! as pthread_create asks for with CLONE_SYSVSEM); a thread that was made without that flag or left with unshare(2) has
@@ -20,6 +20,9 @@ const ERANGE: isize = -34;
 const SEMVMX: i32 = 32767;
 const IPC_NOWAIT: u16 = 0o4000;
 const SEM_UNDO: u16 = 0x1000;
+
+/// Operations tried in one hold of the lock before others get it.
+const ROUND: usize = 1 << 16;
 
 /// `struct sembuf`.
 #[derive(Clone, Copy, Default)]
@@ -106,16 +109,19 @@ impl Set {
         unsafe { wakes.add((*w).tid); (*w).result.store(result, Ordering::Release); }
     }
 
-    /// After a change: perform what waiting threads can go on with now, first come, first served. Stops when `wakes` is
-    /// full; the caller sends them and comes back.
-    fn update(&mut self, wakes: &mut Wakes) {
+    /// After a change: perform what waiting threads can go on with now, first come, first served. True: `wakes` is full or the
+    /// lock was held long enough; the caller sends them and comes back ([`settle_set`]). Who was looked at is not tried again
+    /// then, unless the value it waits for has changed.
+    fn update(&mut self, wakes: &mut Wakes) -> bool {
         let mut p = self.waiters.head;
+        let mut tried = 0;
         while !p.is_null() {
-            if wakes.full() { return; }
+            if wakes.full() || tried >= ROUND { return true; }
             // SAFETY: linked, so valid, and only used under the lock; its operations are in its thread's `op` call.
             let (w, ops) = unsafe { let w = &mut *p; (w, core::slice::from_raw_parts((*p).ops, (*p).nops)) };
             let next = w.links.next;
             if self.sems[ops[w.at].num as usize].val == w.seen { p = next; continue; }
+            tried += ops.len();
             let i = if w.list == 0 { None } else { self.undo_of(w.list) };
             let adj = i.map(|i| &mut self.undo[i].adj);
             let (mut result, mut again) = (0, false);
@@ -137,6 +143,7 @@ impl Set {
             self.complete(p, result, wakes);
             p = if again { self.waiters.head } else { next };
         }
+        false
     }
 }
 
@@ -163,15 +170,16 @@ static OWNERS: AtomicUsize = AtomicUsize::new(0);
 
 fn live(ns: &mut PerNs<Sets>, of: NsId, id: i32) -> Option<&mut Obj<Set>> { ns.find(of)?.t.get(id).filter(|o| !o.t.dead) }
 
-/// Release the lock, wake, and go on with the set's queue until no thread is left that can go on.
-fn settle_set(mut g: MutexGuard<'static, World>, ns: NsId, id: i32, mut wakes: Wakes) {
+/// Release the lock, wake, and go on with the set's queue until no thread is left that can go on. `more`: what `update` said.
+fn settle_set(mut g: MutexGuard<'static, World>, ns: NsId, id: i32, mut wakes: Wakes, mut more: bool) {
+    let _stay = Stay::new();
     loop {
-        let more = wakes.full();
         drop(g);
         wakes.send();
         if !more { return; }
+        sched::irq_window();
         g = SEMS.lock();
-        match live(&mut g.ns, ns, id) { Some(o) => o.t.update(&mut wakes), None => return }
+        match live(&mut g.ns, ns, id) { Some(o) => more = o.t.update(&mut wakes), None => return }
     }
 }
 
@@ -197,7 +205,7 @@ pub fn get(c: &Caller, key: i32, nsems: i32, flags: u32) -> Result<i32, isize> {
     if n == 0 { return Err(EINVAL); }
     let full = |s: &Sets| s.sems + n > l.sem[1] as usize;
     if SEMS.lock().ns.find(c.ns).map_or(n > l.sem[1] as usize, |s| full(s)) { return Err(ENOSPC); }
-    let mem = Charge::take(n * core::mem::size_of::<Sem>() + core::mem::size_of::<Obj<Set>>())?;
+    let mem = Charge::take(c, n * core::mem::size_of::<Sem>() + core::mem::size_of::<Obj<Set>>())?;
     let mut sems = Vec::new();
     sems.try_reserve_exact(n).map_err(|_| ENOMEM)?;
     sems.resize(n, Sem { val: 0, pid: 0 });
@@ -289,7 +297,7 @@ pub fn op(c: &Caller, id: i32, ops: &[Op], deadline: u64) -> Result<(), isize> {
             if !have {
                 let Some(mut u) = room.take() else {
                     drop(g);
-                    let mem = Charge::take(2 * n + core::mem::size_of::<Undo>())?;
+                    let mem = Charge::take(c, 2 * n + core::mem::size_of::<Undo>())?;
                     let mut adj = Vec::new();
                     adj.try_reserve_exact(n).map_err(|_| ENOMEM)?;
                     adj.resize(n, 0i16);
@@ -308,8 +316,8 @@ pub fn op(c: &Caller, id: i32, ops: &[Op], deadline: u64) -> Result<(), isize> {
         Tried::Done => {
             set.otime = now();
             let mut wakes = Wakes::new();
-            if alter { set.update(&mut wakes); }
-            settle_set(g, c.ns, id, wakes);
+            let more = alter && set.update(&mut wakes);
+            settle_set(g, c.ns, id, wakes, more);
             return Ok(());
         }
         Tried::Range => return Err(ERANGE),
@@ -319,8 +327,7 @@ pub fn op(c: &Caller, id: i32, ops: &[Op], deadline: u64) -> Result<(), isize> {
     let mut w = Waiter { links: Links::new(), ops: ops.as_ptr(), nops: ops.len(), at: stuck,
                          seen: set.sems[ops[stuck].num as usize].val, tid, tgid: c.tgid, list: if undo { list } else { 0 }, result: AtomicI32::new(PENDING) };
     let w: *mut Waiter = &mut w;
-    // From here until it is out of the queue the thread cannot be taken away: others use its stack.
-    let _stay = Stay::new();
+    // Others use this thread's stack until it is out of the queue; `c` keeps it here.
     set.waiters.push(w);
     drop(g);
     // SAFETY: the node is this call's own; others only write its result while it is waiting.
@@ -443,8 +450,8 @@ pub fn set_values(c: &Caller, id: i32, num: Option<i32>, vals: &[u16]) -> Result
     for u in &mut o.t.undo { u.adj[from..to].fill(0); }
     o.t.ctime = now();
     let mut wakes = Wakes::new();
-    o.t.update(&mut wakes);
-    settle_set(g, c.ns, id, wakes);
+    let more = o.t.update(&mut wakes);
+    settle_set(g, c.ns, id, wakes, more);
     Ok(())
 }
 
@@ -472,6 +479,7 @@ pub(super) fn proc_show(ns: NsId, u: &sched::ns::IdView, w: &mut W) -> Result<()
 /// An owner has gone: with the last one the adjustments are applied, as process `tgid`.
 fn release_list(list: u64, tgid: u32) {
     if list == 0 { return; }
+    let _stay = Stay::new();
     let mut l = {
         let mut g = SEMS.lock();
         let Ok(i) = g.lists.binary_search_by_key(&list, |l| l.id) else { return };
@@ -488,8 +496,8 @@ fn release_list(list: u64, tgid: u32) {
             if a != 0 { *s = Sem { val: (s.val as i32 + a as i32).clamp(0, SEMVMX) as u16, pid: tgid }; }
         }
         let mut wakes = Wakes::new();
-        o.t.update(&mut wakes);
-        settle_set(g, ns, id, wakes);
+        let more = o.t.update(&mut wakes);
+        settle_set(g, ns, id, wakes, more);
         drop(u);
     }
 }
@@ -510,12 +518,54 @@ pub fn exit(pid: u32) {
     }
 }
 
-/// A place for an owner entry that is made later, where nothing may fail.
+/// Set in the key of a thread that is about to end the other threads of its process: no thread's number is that large, so
+/// the exit of that number, which `execve` gives to the old leader, does not take the entry.
+const EXEC: u64 = 1 << 40;
+
+/// Before `execve` ends the other threads of the caller's process: a list of the caller's own stays the caller's when it takes over the
+/// number of the leader. If the process ends instead, [`exit`] finds the entry by the process.
+pub fn exec_begin() {
+    if OWNERS.load(Ordering::Acquire) == 0 { return; }
+    let key = (sched::current_pid() as u64) << 1 | 1;
+    rekey(key, EXEC | key);
+}
+/// After it: the caller, which was thread `tid`, is alone and may have another number now. Its list is that of the process, and
+/// those of the threads that are gone are applied.
+pub fn exec_end(tid: u32) {
+    if OWNERS.load(Ordering::Acquire) == 0 { return; }
+    let _stay = Stay::new();
+    let tgid = sched::current_tgid();
+    let (own, process) = (EXEC | (tid as u64) << 1 | 1, (tgid as u64) << 1);
+    loop {
+        let o = {
+            let mut g = SEMS.lock();
+            let keep = if g.owners.binary_search_by_key(&own, |o| o.key).is_ok() { own } else { process };
+            let Some(i) = g.owners.iter().position(|o| o.tgid == tgid && o.key != keep) else { break };
+            let o = g.owners.remove(i);
+            OWNERS.store(g.owners.len(), Ordering::Release);
+            o
+        };
+        release_list(o.list, tgid);
+    }
+    rekey(own, process);
+}
+/// Give the entry `from`, if there is one, the key `to`, which no entry has.
+fn rekey(from: u64, to: u64) {
+    let mut g = SEMS.lock();
+    let Ok(i) = g.owners.binary_search_by_key(&from, |o| o.key) else { return };
+    let o = g.owners.remove(i);
+    let (Ok(i) | Err(i)) = g.owners.binary_search_by_key(&to, |o| o.key);
+    g.owners.insert(i, Owner { key: to, ..o });
+}
+
+/// A place for an owner entry that is made later, where nothing may fail. It lives in one system call of one thread, which
+/// is not taken away meanwhile.
 pub struct Place {
     /// The list it will have, with a reference that is this value's; 0: a new one of its own.
     list: u64,
     thread: bool,
     open: bool,
+    _stay: Stay,
 }
 
 /// For a clone: the entry the child will need. None: it needs none (a process with its own list, or a thread that shares its
@@ -525,6 +575,7 @@ pub fn clone_place(thread: bool, share: bool) -> Result<Option<Place>, isize> {
     // The usual case, a thread that shares: only a creator with an entry of its own makes a difference.
     if thread && share && OWNERS.load(Ordering::Acquire) == 0 { return Ok(None); }
     let (tid, tgid) = (sched::current_pid(), sched::current_tgid());
+    let _stay = Stay::new();
     let mut g = SEMS.lock();
     if thread && share && g.owners.binary_search_by_key(&((tid as u64) << 1 | 1), |o| o.key).is_err() { return Ok(None); }
     let n = g.promised + 1;
@@ -532,7 +583,7 @@ pub fn clone_place(thread: bool, share: bool) -> Result<Option<Place>, isize> {
     let list = if share { g.list_for(tid, tgid)? } else { 0 };
     if let Some(l) = g.list(list) { l.owners += 1; }
     g.promised += 1;
-    Ok(Some(Place { list, thread, open: true }))
+    Ok(Some(Place { list, thread, open: true, _stay }))
 }
 
 impl Place {
@@ -557,11 +608,12 @@ impl Drop for Place {
 
 /// For unshare(CLONE_SYSVSEM) and a change of the IPC namespace, before anything is changed: `Ok` can be passed to [`leave`].
 pub fn leave_place() -> Result<Place, isize> {
+    let _stay = Stay::new();
     let mut g = SEMS.lock();
     let n = g.promised + 1;
     g.owners.try_reserve(n).map_err(|_| ENOMEM)?;
     g.promised += 1;
-    Ok(Place { list: 0, thread: true, open: true })
+    Ok(Place { list: 0, thread: true, open: true, _stay })
 }
 /// The calling thread gives up its undo list. `alone`: it is the only one of its process.
 pub fn leave(mut p: Place, alone: bool) {
