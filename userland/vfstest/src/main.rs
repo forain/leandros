@@ -1196,6 +1196,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_socket_sigpipe(b"socket_sigpipe\0") { failures += 1; }
     if !test_fifo_f2fs() { failures += 1; }
     if !test_dup2_last_ref_mounted(b"dup2_last_ref_mounted\0") { failures += 1; }
+    if !test_fd_int_args(b"fd_int_args\0") { failures += 1; }
     if !test_export_vs_sibling_close(b"export_vs_sibling_close\0") { failures += 1; }
     if !test_kobjcount(b"kobjcount_release\0") { failures += 1; }
     if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_block\0", 0) { failures += 1; }
@@ -6210,4 +6211,64 @@ unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
     }
     if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     report(name, ok)
+}
+
+#[cfg(target_arch = "x86_64")]  mod nrfd { pub const READ: usize = 0; pub const CLOSE: usize = 3; pub const FCNTL: usize = 72; pub const DUP3: usize = 292; pub const PIPE2: usize = 293; pub const PPOLL: usize = 271; pub const O_DIRECT: usize = 0o40000; }
+#[cfg(target_arch = "aarch64")] mod nrfd { pub const READ: usize = 63; pub const CLOSE: usize = 57; pub const FCNTL: usize = 25; pub const DUP3: usize = 24; pub const PIPE2: usize = 59; pub const PPOLL: usize = 73; pub const O_DIRECT: usize = 0o200000; }
+
+/// Descriptors, dup3/pipe2 flags and the F_DUPFD minimum are C ints: the upper half of the register does not count, and a
+/// negative number is an error, never "any free descriptor". The same for a pipe end and a socket.
+unsafe fn test_fd_int_args(name: &[u8]) -> bool {
+    use nrfd::*;
+    const UP: usize = 1 << 32;
+    const NEG: usize = usize::MAX;       // -1 as a 64-bit value
+    const NEG32: usize = 0xffff_ffff;    // -1 in the low half only
+    const CLOEXEC: usize = 0x80000;
+    let mut bad = 0;
+    let mut want = |what: &[u8], got: isize, w: isize| {
+        if got == w { return; }
+        bad += 1;
+        write(1, b"  fd_int_args: ".as_ptr(), 15); write(1, what.as_ptr(), what.len()); write(1, b" differs\n".as_ptr(), 9);
+    };
+    let (mut p, mut sv) = ([0i32; 2], [0i32; 2]);
+    if pipe(p.as_mut_ptr()) != 0 || syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { return report(name, false); }
+    let free = dup(p[0]);
+    close(free);
+    for fd in [p[0] as usize, sv[0] as usize] {
+        for neg in [NEG, NEG32, UP | NEG32 - 1] {
+            want(b"dup3 onto a negative number", syscall3(DUP3, fd, neg, 0), -9);
+            want(b"dup3 of a negative number", syscall3(DUP3, neg, 200, 0), -9);
+            want(b"F_DUPFD from a negative number", syscall3(FCNTL, fd, 0, neg), -22);
+            want(b"close of a negative number", syscall1(CLOSE, neg), -9);
+            #[cfg(target_arch = "x86_64")]
+            {
+                want(b"dup2 onto a negative number", syscall2(33, fd, neg), -9);
+                want(b"dup2 of a negative number onto itself", syscall2(33, neg, neg), -9);
+            }
+        }
+        want(b"dup3 onto itself", syscall3(DUP3, fd, fd, 0), -22);
+        want(b"dup3 with an unknown flag", syscall3(DUP3, fd, 200, 1), -22);
+        #[cfg(target_arch = "x86_64")]
+        want(b"dup2 onto itself", syscall2(33, UP | fd, fd), fd as isize);
+        want(b"dup3 with upper halves", syscall3(DUP3, UP | fd, UP | 200, UP | CLOEXEC), 200);
+        want(b"F_GETFD", syscall3(FCNTL, UP | 200, UP | 1, 0), 1);
+        want(b"F_DUPFD with upper halves", syscall3(FCNTL, UP | 200, UP, UP | 300), 300);
+        want(b"close with an upper half", syscall1(CLOSE, UP | 200), 0);
+        want(b"close with an upper half (2)", syscall1(CLOSE, UP | 300), 0);
+        want(b"F_DUPFD of a closed descriptor", syscall3(FCNTL, 200, 0, NEG), -9);
+    }
+    let mut q = [0i32; 2];
+    want(b"pipe2 with an unknown flag", syscall2(PIPE2, q.as_mut_ptr() as usize, 1), -22);
+    want(b"pipe2", syscall2(PIPE2, q.as_mut_ptr() as usize, UP | CLOEXEC | 0o4000 | O_DIRECT), 0);
+    want(b"pipe2's read end", syscall3(READ, UP | q[0] as usize, q.as_mut_ptr() as usize, 1), -11);
+    close(q[0]); close(q[1]);
+    // struct pollfd: a negative fd is passed over, its revents are cleared
+    let mut pf = [-1i32, -1, i32::MIN, -1];
+    let ts = [0i64; 2];
+    want(b"ppoll of negative numbers", syscall5(PPOLL, pf.as_mut_ptr() as usize, UP | 2, ts.as_ptr() as usize, 0, 0), 0);
+    want(b"revents of a negative number", (pf[1] >> 16 | pf[3] >> 16) as isize, 0);
+    // nothing above left a descriptor behind
+    want(b"lowest free descriptor", dup(p[0]) as isize, free as isize);
+    for f in [free, p[0], p[1], sv[0], sv[1]] { close(f); }
+    report(name, bad == 0)
 }
