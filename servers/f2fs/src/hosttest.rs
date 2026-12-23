@@ -112,6 +112,7 @@ fn on_the_host() {
     kernel_like();
     rename_exchange();
     full_volume();
+    full_reservation();
     torn_linux_checkpoint();
     overlay_replaces_a_whiteout_in_one_step();
 }
@@ -200,6 +201,8 @@ fn full_volume() {
     let n = write(big, hb, at, buf.len()).unwrap();
     assert!((8..=9).contains(&(n / BLOCK_SIZE)) && n % BLOCK_SIZE == 0, "{n}");
     at = fill(big, hb, at + n as u64);
+    let left = f.statfs().unwrap().bfree;
+    assert!(left < 64, "statfs promises {left} blocks on a full volume");
 
     let before = f.getattr(small).unwrap();
     let far = 8u64 << 20; // needs a node block, too
@@ -215,7 +218,7 @@ fn full_volume() {
     assert_eq!((write(small, hs, 0, 0), write(old, ho, 0, BLOCK_SIZE)), (Ok(0), Ok(BLOCK_SIZE))); // needs no block
     assert_eq!(f.getattr(big).unwrap().size, at);
 
-    // A reservation that does not fit whole, and a write into it that finds no block.
+    // A reservation that does not fit, and a write to its place.
     assert_eq!(f.fallocate_fh(rest, hr, 0, 0, far, &cx()), Err(ENOSPC));
     let held = f.getattr(rest).unwrap().size;
     assert_eq!(write(rest, hr, 0, BLOCK_SIZE), Err(ENOSPC));
@@ -227,6 +230,42 @@ fn full_volume() {
     for n in names { f.unlink(r, n.as_bytes(), false, &cx()).unwrap(); }
     assert_eq!(free(), all, "blocks are missing");
     tmp.fsck(&disk.image(), "an emptied volume");
+}
+
+/// fallocate takes what statfs shows, and every block it reserved can be written: also when the free blocks between old inodes are
+/// no use to data, and new files take all the node blocks they can get in between.
+fn full_reservation() {
+    let tmp = Tmp::new();
+    let (disk, f, _) = mount_image(tmp.mkfs());
+    let r = f.root();
+    let big = mk(&f, r, "big", false);
+    let h = f.open(big, 1, &cx()).unwrap().0;
+    let all = f.statfs().unwrap().bfree;
+    let reserve = || {
+        assert_eq!(f.fallocate_fh(big, h, 0, 0, 64 << 20, &cx()), Err(ENOSPC));
+        f.getattr(big).unwrap().size / BLOCK_SIZE as u64
+    };
+    let (end, left) = (reserve(), f.statfs().unwrap().bfree);
+    assert!(end + 64 > all && left < 64, "{end} of {all} reserved, {left} left");
+    f.setattr(big, &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, &cx()).unwrap();
+
+    // Inodes in three segments, all but the first few gone again; the directory keeps the room for their names.
+    for i in 0..1200 { mk(&f, r, &format!("n{i}"), false); }
+    for i in 0..1200 { f.unlink(r, format!("n{i}").as_bytes(), false, &cx()).unwrap(); }
+    f.sync_fs(true).unwrap();
+    let end = reserve();
+    let mut n = 0;
+    while n < 1200 {
+        match f.create(r, format!("n{n}").as_bytes(), NewNode::Reg, 0o644, &cx()) { Ok(_) => n += 1, Err(e) => { assert_eq!(e, ENOSPC); break } }
+    }
+    assert!(n > 100 && n < 1200, "{n} files beside the reservation");
+    let buf = vec![0xA5u8; BLOCK_SIZE];
+    for i in 0..end {
+        assert_eq!(f.write_file(big, h, i * BLOCK_SIZE as u64, buf.as_ptr(), BLOCK_SIZE, &cx()), Ok(BLOCK_SIZE), "block {i} of {end}");
+    }
+    f.sync_fs(true).unwrap();
+    tmp.fsck(&disk.image(), "a written reservation");
+    f.release(big, h);
 }
 
 /// Linux writes the commit block of its checkpoint first and the pack's last block last. A pack whose blocks do not both

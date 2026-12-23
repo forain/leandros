@@ -1941,6 +1941,8 @@ struct MountState {
     /// The part of `valid_blocks` in segments whose SIT type is a node type
     /// (Linux's valid_node_count must equal it, lane f2fscrc).
     valid_nodes: u64,
+    /// Segments of a node type with a valid block: the free blocks in them are for nodes only (`data_room`).
+    node_segs: u64,
     /// Open-file slots; `file_id` indexes it. Grows (never shrinks) in
     /// `OF_CHUNK` steps, each backed by a `SLOT_FAST` chunk.
     open_files:   alloc::vec::Vec<OpenFile>,
@@ -2612,6 +2614,7 @@ struct ProbeSnap {
     valid_blocks: u64,
     reserved_blocks: u64,
     valid_nodes: u64,
+    node_segs: u64,
     walk_err: i32,
 }
 
@@ -2623,7 +2626,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
     ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
-        valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, walk_err: ms.walk_err,
+        valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, node_segs: ms.node_segs, walk_err: ms.walk_err,
     }
 }
 
@@ -2675,6 +2678,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
         ms.valid_blocks = snap.valid_blocks;
         ms.reserved_blocks = snap.reserved_blocks;
         ms.valid_nodes = snap.valid_nodes;
+        ms.node_segs = snap.node_segs;
         ms.walk_err = snap.walk_err;
     }
     ms.of_undo_n = 0;
@@ -4373,7 +4377,7 @@ fn sit_find_free_seg(ms: &mut MountState, after: u32, heads: bool) -> Option<u32
 }
 
 /// lx: set segment `seg`'s SIT type (0..2 data, 3..5 node logs), keeping
-/// `valid_nodes` equal to the sum over node-typed segments.
+/// `valid_nodes` equal to the sum over node-typed segments, and `node_segs`.
 pub(crate) fn sit_set_type(ms: &mut MountState, seg: u32, t: u16) {
     if seg >= ms.sb.seg_cnt_main { return; }
     ssa_set_kind(ms, seg, (3..=5).contains(&t));
@@ -4384,8 +4388,9 @@ pub(crate) fn sit_set_type(ms: &mut MountState, seg: u32, t: u16) {
     let (was, now) = (sit_is_node(v), (3..=5).contains(&t));
     let blk = ms.cache.get_mut(ms.dev, blkno);
     w16(blk, off, (v & SIT_VBLOCKS_MASK) | (t << 10));
-    if was && !now { ms.valid_nodes = ms.valid_nodes.wrapping_sub(cnt); }
-    if now && !was { ms.valid_nodes = ms.valid_nodes.wrapping_add(cnt); }
+    let used = (cnt != 0) as u64;
+    if was && !now { ms.valid_nodes = ms.valid_nodes.wrapping_sub(cnt); ms.node_segs = ms.node_segs.wrapping_sub(used); }
+    if now && !was { ms.valid_nodes = ms.valid_nodes.wrapping_add(cnt); ms.node_segs = ms.node_segs.wrapping_add(used); }
 }
 
 fn sit_mark_block_used(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
@@ -4417,6 +4422,7 @@ fn sit_mark_block_used(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
         .wrapping_sub(old_cnt as u64);
     if sit_is_node(v) {
         ms.valid_nodes = (ms.valid_nodes + (new_v & SIT_VBLOCKS_MASK) as u64).wrapping_sub(old_cnt as u64);
+        if old_cnt == 0 { ms.node_segs += 1; }
     }
     // NOTE: the checkpoint's free_seg_cnt is not maintained (statfs uses
     // `valid_blocks`). The "vblocks lower than the segment holds" seen on
@@ -4462,7 +4468,10 @@ fn sit_mark_block_free(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
     let cnt = old_cnt.saturating_sub(1);
     w16(blk, entry_off, (v & !SIT_VBLOCKS_MASK) | cnt);
     ms.valid_blocks = (ms.valid_blocks + cnt as u64).wrapping_sub(old_cnt as u64);
-    if sit_is_node(v) { ms.valid_nodes = (ms.valid_nodes + cnt as u64).wrapping_sub(old_cnt as u64); }
+    if sit_is_node(v) {
+        ms.valid_nodes = (ms.valid_nodes + cnt as u64).wrapping_sub(old_cnt as u64);
+        if old_cnt == 1 { ms.node_segs = ms.node_segs.wrapping_sub(1); }
+    }
     // The newest durable checkpoint may still reference this block: keep it
     // out of the allocator until a checkpoint records the free (lane f2fsgc).
     prot_note_free(ms, seg, blk_in_seg);
@@ -4746,6 +4755,8 @@ fn alloc_data_owned(ms: &mut MountState, nid: u32, ofs: usize) -> Option<u32> {
 /// Empty segments an lx volume keeps out of the general allocator: the four
 /// filler heads plus one spare for each of our two own heads.
 const LX_RESERVE_SEGS: u32 = 6;
+/// The filler heads themselves (`lx_reserved`): `lx_empty_segs` does not count them, so they come on top of `LX_RESERVE_SEGS`.
+const LX_HEAD_SEGS: u32 = 4;
 
 /// The checkpoint's overprovision (`linux_cp_fields`).
 fn lx_ovp_segs(ms: &MountState) -> u32 {
@@ -4793,7 +4804,9 @@ fn log_alloc(ms: &mut MountState, node: bool) -> Option<u32> {
             let cap = (ms.sb.seg_cnt_main.saturating_sub(lx_ovp_segs(ms)) as u64) * bps as u64;
             if ms.valid_blocks >= cap { None }
             else {
-                let spare = lx_empty_segs(ms, LX_RESERVE_SEGS + 1) > LX_RESERVE_SEGS;
+                // (a new segment for nodes must leave the reservations of fallocate theirs)
+                let held = node && ms.reserved_blocks != 0 && !ms.resv_replay && data_room(ms) < bps as u64;
+                let spare = !held && lx_empty_segs(ms, LX_RESERVE_SEGS + 1) > LX_RESERVE_SEGS;
                 match if spare { sit_find_free_seg(ms, seg, false) } else { None } {
                     Some(n) => Some(n),
                     None if ssr_enabled() => ssr_pick(ms, node, false),
@@ -5369,6 +5382,7 @@ fn sit_is_node(v: u16) -> bool { (3..=5).contains(&(v >> 10)) }
 fn sit_repair(ms: &mut MountState) -> (u64, bool) {
     let mut valid = 0u64;
     let mut nodes = 0u64;
+    let mut node_segs = 0u64;
     let mut fixed = 0u32;
     for seg in 0..ms.sb.seg_cnt_main {
         let (blkno, off) = sit_entry_loc(ms, seg);
@@ -5378,7 +5392,7 @@ fn sit_repair(ms: &mut MountState) -> (u64, bool) {
             (r16(blk, off), pop as u16)
         };
         valid += pop as u64;
-        if sit_is_node(v) { nodes += pop as u64; }
+        if sit_is_node(v) { nodes += pop as u64; node_segs += (pop != 0) as u64; }
         if v & SIT_VBLOCKS_MASK != pop {
             fixed += 1;
             if !ms.read_only {
@@ -5393,6 +5407,7 @@ fn sit_repair(ms: &mut MountState) -> (u64, bool) {
         dbg_str(" segment valid counts did not match their valid maps; repaired from the maps\n");
     }
     ms.valid_nodes = nodes;
+    ms.node_segs = node_segs;
     (valid, fixed > 0)
 }
 
@@ -6839,10 +6854,25 @@ const EUCLEAN: i32 = -117;
 #[inline]
 fn data_addr(a: u32) -> u32 { if a >= COMPRESS_ADDR { 0 } else { a } }
 
-/// What the allocator can fill: the overprovision and the lx reserve never hold user data.
-fn user_block_cap(ms: &MountState) -> u64 {
-    ((ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
-        * ms.sb.blocks_per_seg as u64).saturating_sub(ms.trim_lost_n)
+/// Blocks of the main area without `log_alloc`'s reserve and `more` segments. (It keeps the overprovision free, too, but as part
+/// of the same segments: only the larger of the two counts.)
+fn blocks_without(ms: &MountState, more: u64) -> u64 {
+    let kept = (lx_ovp_segs(ms) as u64).max((LX_RESERVE_SEGS + LX_HEAD_SEGS) as u64 + more);
+    ((ms.sb.seg_cnt_main as u64).saturating_sub(kept) * ms.sb.blocks_per_seg as u64).saturating_sub(ms.trim_lost_n)
+}
+
+/// What the allocator can fill. The rest of the node log's segment takes no data; it counts as one whole segment, so that
+/// the number does not jump when the log goes on to the next one.
+fn user_block_cap(ms: &MountState) -> u64 { blocks_without(ms, 1) }
+
+/// Data blocks the allocator can still hand out besides the reserved ones: `ssr_pick` never puts data into a segment that has
+/// nodes, so all the free blocks there are out of reach.
+fn data_room(ms: &mut MountState) -> u64 {
+    // The node log's own segment, while there is nothing in it yet.
+    let (blkno, off) = sit_entry_loc(ms, ms.cp.cur_node_segno.min(ms.sb.seg_cnt_main.saturating_sub(1)));
+    let v = r16(ms.cache.read(ms.dev, blkno), off);
+    let fresh = (v & SIT_VBLOCKS_MASK == 0 || !sit_is_node(v)) as u64;
+    blocks_without(ms, ms.node_segs + fresh).saturating_sub(ms.valid_blocks.saturating_sub(ms.valid_nodes) + ms.reserved_blocks)
 }
 
 /// Release `n` reservations. Releasing more than are counted proves the count wrong (`resv_bad`).
@@ -6856,9 +6886,10 @@ fn resv_release(ms: &mut MountState, n: u64) {
     ms.reserved_blocks = ms.reserved_blocks.saturating_sub(n);
 }
 
-/// One more block (written or reserved) fits: real plus reserved blocks stay under the cap.
-fn space_for_block(ms: &MountState) -> bool {
-    ms.valid_blocks + ms.reserved_blocks < user_block_cap(ms)
+/// One more data block (written or reserved) fits: real plus reserved blocks stay under the cap, and every reserved one can
+/// still be written.
+fn space_for_block(ms: &mut MountState) -> bool {
+    ms.valid_blocks + ms.reserved_blocks < user_block_cap(ms) && data_room(ms) > 0
 }
 
 #[inline]
@@ -9960,6 +9991,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
+        core::ptr::addr_of_mut!((*p).node_segs).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
         core::ptr::addr_of_mut!((*p).walk_err).write(0);
         core::ptr::addr_of_mut!((*p).read_only).write(read_only);
