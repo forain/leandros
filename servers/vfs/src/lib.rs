@@ -1555,33 +1555,6 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     Some((out, id))
 }
 
-/// `vmo_acquire_frames` by VMO identity (`mremap` growing a tmpfs/memfd
-/// mapping, which has no descriptor at hand): the frames of pages
-/// `[off, off+len)` of the object `id`, one `pageref` reference each.
-/// None if the object is gone, is a dmabuf export that does not cover the
-/// range, or tmpfs is full.
-pub fn vmo_acquire_frames_by_id(id: u64, off: usize, len: usize) -> Option<alloc::vec::Vec<usize>> {
-    if id == 0 || len == 0 || off % 4096 != 0 { return None; }
-    let idx = vmo_id_slot(id);
-    let first = off / 4096;
-    let n = (len + 4095) / 4096;
-    let need_pages = first.checked_add(n)?;
-    let mut vmos = TMP_VMOS.lock();
-    let vmo = vmos.get_mut(idx)?.as_mut().filter(|v| v.id == id)?;
-    if vmo.borrowed && need_pages > vmo.pages.len() { return None; }
-    for p in first..need_pages {
-        if vmo.ensure_page(p, true).is_err() { return None; }
-    }
-    let mut out = alloc::vec::Vec::new();
-    if out.try_reserve_exact(n).is_err() { return None; }
-    for p in first..need_pages {
-        let phys = vmo.pages[p];
-        mm::pageref::inc(phys);
-        out.push(phys);
-    }
-    Some(out)
-}
-
 /// The page fault of a MAP_SHARED tmpfs/memfd mapping whose page a truncate
 /// or hole punch took away, or that was never touched (`mm::vmm::VmoPageFn`):
 /// the frames of object `id` holding bytes `off ..` into `out` (one page

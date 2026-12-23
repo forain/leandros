@@ -87,6 +87,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_private_alias_grow() { f += 1; }
             if !test_sealed_memfd_grow() { f += 1; }
             if !test_shared_grow_reaches_file() { f += 1; }
+            if !test_grow_past_eof() { f += 1; }
             return f;
         }
         // `memtest mremap`: only the truncate / mremap / maps checks.
@@ -208,6 +209,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_private_alias_grow() { failures += 1; }
     if !test_sealed_memfd_grow() { failures += 1; }
     if !test_shared_grow_reaches_file() { failures += 1; }
+    if !test_grow_past_eof() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
@@ -3730,6 +3732,31 @@ unsafe fn test_shared_grow_reaches_file() -> bool {
         }
     }
     munmap(area, 8 * PAGE);
+    close(fd);
+    report(name, ok)
+}
+
+/// A mapping grown past the end of its memfd: the new pages are SIGBUS and the file gets no memory for them; when the file
+/// grows they are its pages.
+unsafe fn test_grow_past_eof() -> bool {
+    let name = b"grow_past_eof\0";
+    const NEW: usize = 4096; // pages
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-eof\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || !fd_fill_page(fd, 0, 0x51) { say(b"  setup failed\0"); return report(name, false); }
+    let p = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if p as isize == -1 || *p != 0x51 { say(b"  map failed\0"); close(fd); return report(name, false); }
+    let mut ok = true;
+    let free0 = free_ram();
+    let q = syscall5(nr::MREMAP, p as usize, PAGE, (1 + NEW) * PAGE, MREMAP_MAYMOVE, 0);
+    if q <= 0 { say(b"  mremap failed\0"); munmap(p, PAGE); close(fd); return report(name, false); }
+    let q = q as usize as *mut u8;
+    let used = free0.saturating_sub(free_ram());
+    if used > NEW * PAGE / 2 { say_kb(b"  the growth took kib=", used >> 10); write(STDOUT_FILENO, b"\n".as_ptr(), 1); ok = false; }
+    if *q != 0x51 || file_size(fd) != PAGE { say(b"  the old page or the size changed\0"); ok = false; }
+    if child_signal(|| core::ptr::write_volatile(q.add(3 * PAGE), 1)) != 7 { say(b"  a store past the end is not SIGBUS\0"); ok = false; }
+    if !fd_fill_page(fd, 3, 0x54) || *q.add(3 * PAGE) != 0x54 || *q.add(PAGE) != 0 { say(b"  the file grew, the mapping does not show it\0"); ok = false; }
+    munmap(q, (1 + NEW) * PAGE);
     close(fd);
     report(name, ok)
 }
