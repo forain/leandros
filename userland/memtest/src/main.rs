@@ -1612,9 +1612,20 @@ unsafe fn test_el0_cache_maintenance() -> bool { true }
 /// Code the kernel put into a private mapping of a file (read(2) or a page copy, never this process's own
 /// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
 /// here, as on Linux. Each round uses other code, so an instruction cache that still holds the frames' old contents
-/// answers with an old number. Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
+/// answers with an old number. Three ways to the executable page: `mprotect`; a mapping that is executable from the start,
+/// of file pages that were already cached and then written over; a store into a writable and executable private mapping,
+/// which gives the process its own copy of the page. Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
 unsafe fn test_mprotect_exec_fresh_code() -> bool {
-    let name = b"mprotect_exec_fresh_code\0";
+    let mut ok = true;
+    for (how, name) in [&b"mprotect_exec_fresh_code\0"[..], &b"mmap_exec_fresh_code\0"[..], &b"cow_exec_fresh_code\0"[..]].iter().enumerate() {
+        ok &= exec_fresh_code(how, name);
+    }
+    ok
+}
+
+unsafe fn exec_fresh_code(how: usize, name: &[u8]) -> bool {
+    const MPROTECT: usize = 0;
+    const COPY: usize = 2;
     const PROT_EXEC: i32 = 4;
     const PAGES: usize = 16;
     const ROUNDS: usize = 200;
@@ -1626,6 +1637,13 @@ unsafe fn test_mprotect_exec_fresh_code() -> bool {
         for round in 0..ROUNDS {
             let fd = open(path.as_ptr(), 0o1102, 0o600); // O_RDWR | O_CREAT | O_TRUNC
             if fd < 0 { ok = false; puts(b"  cannot create the file\0".as_ptr()); break 'all; }
+            // Old code first, read back so that it is cached; the write below goes over it in place.
+            if how != MPROTECT {
+                write(fd, buf, PAGES * PAGE);
+                lseek(fd, 0, 0);
+                read(fd, buf, PAGES * PAGE);
+                lseek(fd, 0, 0);
+            }
             for pg in 0..PAGES {
                 let want = (round * PAGES + pg) as u32 & 0x7fff;
                 let c = buf.add(pg * PAGE);
@@ -1645,12 +1663,14 @@ unsafe fn test_mprotect_exec_fresh_code() -> bool {
                 if n <= 0 { break; }
                 done += n as usize;
             }
-            let p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+            let prot = match how { MPROTECT => PROT_READ, COPY => PROT_READ | PROT_WRITE | PROT_EXEC, _ => PROT_READ | PROT_EXEC };
+            let p = mmap(core::ptr::null_mut(), PAGES * PAGE, prot, MAP_PRIVATE, fd, 0);
             close(fd);
             unlink(path.as_ptr());
             if done != PAGES * PAGE || p as isize == -1 { ok = false; puts(b"  cannot write or map the file\0".as_ptr()); break 'all; }
-            for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); } // resident before the mprotect
-            if mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
+            if how != 1 { for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); } } // resident before the mprotect or the store
+            if how == COPY { for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE + PAGE / 2), 1); } }
+            if how == MPROTECT && mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
                 ok = false; puts(b"  mprotect refused\0".as_ptr()); munmap(p, PAGES * PAGE); break 'all;
             }
             for pg in 0..PAGES {

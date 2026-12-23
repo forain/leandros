@@ -347,6 +347,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                         }
                     };
                     if let Some(cp) = pinned_copy {
+                        if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(cp, 0, PAGE_SIZE); }
                         dst_lazy_pages[i] = cp;
                         dst_lazy_count += 1;
                         c.copied_pinned += 1;
@@ -454,6 +455,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                         Err(()) => return Err(CloneErr::Oom),
                     };
                     if let Some(cp) = pinned_copy {
+                        if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(cp, 0, PAGE_SIZE); }
                         dst_region.lazy_pages[i] = cp;
                         dst_region.lazy_count += 1;
                         dst_region.set_written(i, true);

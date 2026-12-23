@@ -1668,20 +1668,17 @@ impl AddressSpace {
             release_all(0);
             return Fault::Oom;
         }
+        if region.flags.contains(PageFlags::EXECUTE) {
+            // An executable page (a tmpfs exec image) holds bytes written through the data side.
+            for (i, &phys) in frames.iter().enumerate() {
+                if region.lazy_pages[base_idx + i] == 0 { crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE); }
+            }
+            crate::pagecache::invalidate_icache();
+        }
         for (i, &phys) in frames.iter().enumerate() {
             let idx = base_idx + i;
             if region.lazy_pages[idx] != 0 { crate::pageref::unref_or_free(phys, 0); continue; }
             let va = p.win_va + i * PAGE_SIZE;
-            // AArch64: an executable page (a tmpfs exec image) holds bytes written through the data side.
-            #[cfg(target_arch = "aarch64")]
-            if region.flags.contains(PageFlags::EXECUTE) {
-                unsafe {
-                    let mut line = crate::phys_to_virt(phys) & !63;
-                    let end_a = crate::phys_to_virt(phys) + PAGE_SIZE;
-                    while line < end_a { core::arch::asm!("dc cvac, {}", in(reg) line); line += 64; }
-                    core::arch::asm!("dsb ish");
-                }
-            }
             if !unsafe { map_page(page_table_root, va, phys, install) } {
                 crate::pageref::unref_or_free(phys, 0);
                 if i == first { release_all(i + 1); return Fault::Oom; }
@@ -1690,10 +1687,6 @@ impl AddressSpace {
             }
             region.lazy_pages[idx] = phys;
             region.lazy_count += 1;
-        }
-        #[cfg(target_arch = "aarch64")]
-        if region.flags.contains(PageFlags::EXECUTE) {
-            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
         }
         Fault::Handled
     }
@@ -1860,6 +1853,9 @@ impl AddressSpace {
                 buddy_free(new_phys, 0);
                 return FaultPlan::Done(Fault::Oom);
             }
+            // A new frame with old code in it: a store next to instructions must not send a sibling thread into whatever
+            // the instruction caches still hold of the frame.
+            if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
             unsafe { unmap_page(page_table_root, page_va); }
             tlb_flush_range(page_table_root, page_va, 1);
             if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
@@ -1917,8 +1913,6 @@ impl AddressSpace {
                                     crate::pageref::unref_or_free(phys, 0);
                                     return FaultPlan::Done(Fault::Oom);
                                 }
-                                #[cfg(target_arch = "aarch64")]
-                                if exec { unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); } }
                                 return FaultPlan::Mkwrite(p);
                             }
                         }
@@ -2000,10 +1994,6 @@ impl AddressSpace {
                         }
                         i += 1;
                     }
-                    #[cfg(target_arch = "aarch64")]
-                    if region.flags.contains(PageFlags::EXECUTE) {
-                        unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
-                    }
                     crate::lockprof::done(crate::lockprof::S_FAULT, t_fault, 1);
                     return FaultPlan::Done(Fault::Handled);
                 }
@@ -2058,6 +2048,8 @@ impl AddressSpace {
         if is_write && region.prot & PROT_WRITE == 0 && !region.flags.contains(PageFlags::WRITABLE) {
             return FaultPlan::Done(Fault::Segv);
         }
+        // An executable page must not show what the instruction caches still hold of its frame (Linux syncs it too).
+        let exec = region.flags.contains(PageFlags::EXECUTE);
         // Shared anonymous memory: the page is the object's, whichever
         // mapping (in whichever process) touched it first.
         if let Some(obj) = region.shm.as_ref() {
@@ -2069,6 +2061,7 @@ impl AddressSpace {
                 crate::pageref::unref_or_free(phys, 0);
                 return FaultPlan::Done(Fault::Oom);
             }
+            if exec { crate::pagecache::sync_icache(phys, 0, PAGE_SIZE); }
             if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
                 crate::pageref::unref_or_free(phys, 0);
                 return FaultPlan::Done(Fault::Segv);
@@ -2097,6 +2090,7 @@ impl AddressSpace {
                 if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
                     let n = 1usize << order;
                     unsafe { (crate::phys_to_virt(blk) as *mut u8).write_bytes(0, n * PAGE_SIZE); }
+                    if exec { crate::pagecache::sync_icache(blk, 0, n * PAGE_SIZE); }
                     let mut done = 0usize;
                     while done < n {
                         if !unsafe { map_page(page_table_root, page_va + done * PAGE_SIZE,
@@ -2125,6 +2119,7 @@ impl AddressSpace {
             buddy_free(phys, 0);
             return FaultPlan::Done(Fault::Oom);
         }
+        if exec { crate::pagecache::sync_icache(phys, 0, PAGE_SIZE); }
         if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
             buddy_free(phys, 0);
             return FaultPlan::Done(Fault::Oom);
@@ -2252,22 +2247,8 @@ impl AddressSpace {
                     core::ptr::copy_nonoverlapping(data.as_ptr().add(copy_start), dst, n);
                 }
             }
-            // AArch64: clean the D-cache for executable pages so the I-cache
-            // invalidate below refetches the freshly written bytes.
-            // A shared frame may later be mapped executable by another
-            // process, so every page entering the cache is cleaned too.
-            #[cfg(target_arch = "aarch64")]
-            if region.flags.contains(PageFlags::EXECUTE) || pgoff.is_some() {
-                unsafe {
-                    let mut line = dst as usize & !63;
-                    let end_a = dst as usize + PAGE_SIZE;
-                    while line < end_a {
-                        core::arch::asm!("dc cvac, {}", in(reg) line);
-                        line += 64;
-                    }
-                    core::arch::asm!("dsb ish");
-                }
-            }
+            // This process's own page (the cached ones are synced by the lookup).
+            if exec { crate::pagecache::sync_icache(phys, 0, PAGE_SIZE); }
             region.set_written(idx, false);
             let install = region.install_flags(idx, region.flags);
             let mapped = unsafe {
@@ -2279,12 +2260,6 @@ impl AddressSpace {
             }
             region.lazy_pages[idx] = phys;
             region.lazy_count += 1;
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        if region.flags.contains(PageFlags::EXECUTE) {
-            // Every CPU: a sibling thread, or this one after a migration, runs the page too.
-            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
         }
 
         Fault::Handled
@@ -3291,10 +3266,6 @@ impl AddressSpace {
         }
         r.end = new_end;
         r.extend_tail(pt, old_pages, tail);
-        #[cfg(target_arch = "aarch64")]
-        if r.flags.contains(PageFlags::EXECUTE) {
-            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
-        }
         let (flags, prot) = (r.flags, r.prot);
         self.regions[idx] = Some(r);
         if dontunmap && self.map_lazy(addr, old_len, flags, false) {
@@ -4195,6 +4166,10 @@ impl VmaRegion {
             return;
         }
         let access = self.prot & PROT_ACCESS != 0;
+        if access && self.flags.contains(PageFlags::EXECUTE) {
+            for &phys in tail { crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE); }
+            crate::pagecache::invalidate_icache();
+        }
         for (k, &phys) in tail.iter().enumerate() {
             let idx = old_pages + k;
             if access && !unsafe { map_page(root, self.start + idx * PAGE_SIZE, phys, self.flags) } {
