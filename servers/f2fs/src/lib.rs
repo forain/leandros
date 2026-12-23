@@ -4528,6 +4528,13 @@ fn cp_merge_footer(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE])
     Ok(true)
 }
 
+/// Where in its pack the summary block with the NAT journal of a Linux checkpoint is (`linux_import` has the layout).
+fn linux_nat_sum(cp: &[u8; BLOCK_SIZE]) -> Option<u64> {
+    let flags = r32(cp, CP_CKPT_FLAGS);
+    if flags & CP_COMPACT_SUM != 0 { return Some(r32(cp, CP_START_SUM) as u64); }
+    (r32(cp, CP_PACK_TOTAL) as u64).checked_sub(if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 })
+}
+
 fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, lost: &mut bool) -> Result<usize, durable::JErr> {
     // ro: the patched SIT/NAT blocks go to the RO_OVERLAY (read back by every
     // cache fill, never written); the device is not written at all.
@@ -4600,16 +4607,17 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     const JSZ: usize = 507;           // SUM_JOURNAL_SIZE
     const SUM_JOFF: usize = 3584;     // ENTRIES_IN_SUM * SUMMARY_SIZE
     let total = r32(cp, CP_PACK_TOTAL) as u64;
+    // (the mount read the NAT journal before, see `linux_nat_sum`: without it nothing tells which files it moved)
     let mut nat_j = [0u8; JSZ];
     let mut sit_j = [0u8; JSZ];
     if flags & CP_COMPACT_SUM != 0 {
-        if !mount_read(dev, cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { miss!("compact-read"); blk.fill(0); }
+        if !mount_read(dev, cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { io!("compact-read"); }
         nat_j.copy_from_slice(&blk[..JSZ]);
         sit_j.copy_from_slice(&blk[JSZ..2 * JSZ]);
     } else {
         let base = if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 };
         if total < base { bail!("short-pack"); } // umount pack: cp + 6 sums + cp copy = 8; sums start at total - 7
-        if !mount_read(dev, cp_addr + total - base, &mut blk) { miss!("hot-sum-read"); blk.fill(0); }
+        if !mount_read(dev, cp_addr + total - base, &mut blk) { io!("hot-sum-read"); }
         nat_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
         if !mount_read(dev, cp_addr + total - base + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
         sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
@@ -4621,7 +4629,7 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         if nid as u64 >= nat_half * NAT_ENTRY_PER_BLK as u64 { bail!("nat-nid-range"); }
         let a = sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as u64;
         let o = (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE;
-        if !rd(a, &mut blk) { miss!("nat-read"); continue; }
+        if !rd(a, &mut blk) { miss!("nat-read"); blk.fill(0); }
         blk[o..o + NAT_ENTRY_SIZE].copy_from_slice(&nat_j[e + 4..e + 4 + NAT_ENTRY_SIZE]);
         if !wr(a, &blk) { io!("nat-write"); }
         n += 1;
@@ -8877,8 +8885,10 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let (rd0, rd1) = (pack(sb.cp_blkaddr as u64, &mut cp_buf0), pack((sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1));
     // The pack that cannot be read may be the newest. Linux takes the other one then, also to write. Here the newest
     // checkpoint's journal may already be home in part, which the older one does not fit: good enough to look at the files.
+    let whole = [&cp_buf0, &cp_buf1].map(|b| r64(b, CP_VER) != 0 && durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF));
     if rd0.is_err() || rd1.is_err() {
-        if rd0 != Ok(true) && rd1 != Ok(true) {
+        // (mkfs writes the second pack as version 0, only a commit block without anything behind it)
+        if (rd0 != Ok(true) || r64(&cp_buf0, CP_VER) == 0) && (rd1 != Ok(true) || r64(&cp_buf1, CP_VER) == 0) {
             mount_lost(dev_idx, "a checkpoint pack, and there is no other", ": not mounting\n");
             *shared_out = Some(MountRes::Failed(-5));
             return None;
@@ -8933,6 +8943,27 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             ver1 > ver0
         }
     };
+    // The newest addresses of up to 38 inodes and nodes are in the NAT journal only. The tables have older ones, whose blocks may
+    // hold other files' data by now, and nothing tells which they are. So without it the other pack counts, read-only.
+    for last in [false, true] {
+        let (b, base) = if pick1 { (&cp_buf1, sb.cp_blkaddr + pack_blks) } else { (&cp_buf0, sb.cp_blkaddr) };
+        let at = if if pick1 { foreign1 } else { foreign0 } { linux_nat_sum(b).filter(|&o| o < pack_blks as u64) } else { None };
+        let mut sum = [0u8; BLOCK_SIZE];
+        if at.map_or(true, |o| mount_read(dev_idx, base as u64 + o, &mut sum)) { break; }
+        if !read_only {
+            mount_lost(dev_idx, "the newest entries of Linux's file table", LOST_RO);
+            *again = true;
+            return None;
+        }
+        if last || !(if pick1 { ok0 && whole[0] } else { ok1 && whole[1] }) {
+            mount_lost(dev_idx, "the newest entries of Linux's file table, and there is no other checkpoint", ": not mounting\n");
+            *shared_out = Some(MountRes::Failed(-5));
+            return None;
+        }
+        mount_lost(dev_idx, "the newest entries of Linux's file table", ": read-only with the checkpoint before it. Save the data, check the disk\n");
+        lost = true;
+        pick1 = !pick1;
+    }
     // Its journal must read back whole, else the other pack.
     let mut jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                         if pick1 { &cp_buf1 } else { &cp_buf0 });
@@ -9003,7 +9034,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // A large NAT bitmap lives outside the commit block's private area: this
     // server cannot read or write that layout, and such a checkpoint is never
     // "foreign" (its checksum_offset is the legacy one), so refuse rw here.
-    if cpflags::cp_large_nat_bitmap(cp.flags) && !read_only {
+    // Also with -o ro, or a later remount could write it.
+    if cpflags::cp_large_nat_bitmap(cp.flags) {
         dbg_str("[F2FS] checkpoint uses a large NAT bitmap; mounting read-only\n");
         read_only = true;
         lost = true;

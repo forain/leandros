@@ -297,6 +297,21 @@ pub unsafe fn check(dir: &[u8]) -> i32 {
     (bad != 0) as i32
 }
 
+/// What can be read of the file is its own: a file may be gone, short or unreadable, never have other bytes.
+unsafe fn not_wrong(p: &P, i: usize) -> bool {
+    let fd = open(p.c(), O_RDONLY, 0);
+    if fd < 0 { return true; }
+    let mut d = [0u8; 512];
+    let mut ok = true;
+    loop {
+        let r = read(fd, d.as_mut_ptr(), d.len());
+        if r <= 0 { break; }
+        ok &= d[..r as usize].iter().all(|&b| b == byte(i));
+    }
+    close(fd);
+    ok
+}
+
 /// One mount with the `n`-th `site` failing. Some((a failure hit it, it is writable)); it is unmounted again.
 unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, linux: bool, content: unsafe fn(&[u8], bool) -> bool) -> Option<(bool, bool)> {
     let (mut d, mut v) = ([0u8; 256], [0u8; 64]);
@@ -324,6 +339,7 @@ unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, linux: 
         else if (!ro || linux) && mnt(32) != 30 { why = b"remount,rw is not EROFS"; } // MS_REMOUNT
         // The failure was a single one: the mount that shows what is left finds everything.
         if why.is_empty() && !ro && !content(dir, rw) { why = b"wrong files"; }
+        if why.is_empty() && ro && !(0..RECS).all(|i| not_wrong(&P::new(dir, b'g', i), i + 1) && not_wrong(&P::new(dir, b'h', i), i + 2)) { why = b"other data in a file"; }
         if umount2(d.as_ptr(), 0) != 0 { why = b"umount"; }
     }
     if why.is_empty() { return Some((hit, rw)); }
@@ -355,10 +371,15 @@ pub unsafe fn mounts(dir: &[u8], dev: &[u8], site: &[u8], how: &[u8]) -> i32 {
             hits += hit as u64; still += (hit && rw) as u64;
         }
     } else {
-        for n in 1..=999 {
+        // The first read is the superblock, which has a second copy: that mount is writable, and its checkpoint takes Linux's place.
+        for n in (if linux { 2 } else { 1 })..=999 {
             let Some((hit, rw)) = round(dir, dev, site, n, false, linux, content) else { return 1 };
             if !hit { break; }
             hits += 1; still += rw as u64;
+        }
+        if linux {
+            let Some((hit, rw)) = round(dir, dev, site, 1, false, linux, content) else { return 1 };
+            hits += hit as u64; still += (hit && rw) as u64;
         }
     }
     // A failed write of the replay is never writable; a failed read of a node that is only counted always is.
