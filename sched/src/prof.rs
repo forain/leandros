@@ -17,7 +17,6 @@
 //! the TLB shootdown counters and the scheduler's steal counters it prints next
 //! to them are always on.
 
-use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
@@ -133,7 +132,7 @@ pub static NET: [AtomicU64; NN] = [const { AtomicU64::new(0) }; NN];
 #[inline(always)]
 pub fn nadd(i: usize, v: u64) { if on() { NET[i].fetch_add(v, Relaxed); } }
 
-pub fn fmt_stamps(s: &mut alloc::string::String) {
+pub fn fmt_stamps(s: &mut impl core::fmt::Write) {
     for i in 0..16 { let v = CTR[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_ctr {} {}", i, v); } }
     if on() {
         for i in 0..NN { let _ = writeln!(s, "prof_net {} {}", NET_NAMES[i], NET[i].load(Relaxed)); }
@@ -155,7 +154,7 @@ pub static AS_T0: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
 #[inline] pub fn asc(i: usize, v: u64) { ASC[i].fetch_add(v, Relaxed); }
 
 /// Append the profile lines to `s` (empty when never enabled).
-pub fn fmt(s: &mut alloc::string::String) {
+pub fn fmt(s: &mut impl core::fmt::Write) {
     if mm::pageref::REFAUDIT.load(Relaxed) { refaudit(s); }
     let _ = writeln!(s, "prof_fagrow {}", mm::vmm::FA_GROWN.load(Relaxed));
     for i in 0..16 { let v = ASC[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_asc {} {}", i, v); } }
@@ -204,7 +203,7 @@ pub fn fmt(s: &mut alloc::string::String) {
 /// and compare with `pageref`. `under` = frames whose count is below their PTE count (a use-after-free
 /// hazard, a bug); `over` = count above PTE count + 1 cache/owner reference + pins (leak or a kernel
 /// holder: informational). A mismatch must persist over two passes (transient installs race the walk).
-pub fn refaudit(s: &mut alloc::string::String) {
+pub fn refaudit(s: &mut impl core::fmt::Write) {
     use alloc::collections::BTreeMap;
     // frame -> (ptes, owned_by_object)
     let pass = || -> BTreeMap<usize, (u32, u32, u32)> {

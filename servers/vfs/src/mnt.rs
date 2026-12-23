@@ -21,6 +21,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use fscore::text::Text;
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 use sched::ns::NsId;
@@ -977,25 +978,24 @@ pub fn set_propagation(ns: NsId, path: &[u8], flags: usize) -> i32 {
     }).unwrap_or(-22)
 }
 
-fn push_u32(v: &mut Vec<u8>, mut n: u32) {
-    let mut d = [0u8; 10]; let mut i = 0;
-    loop { d[i] = b'0' + (n % 10) as u8; i += 1; n /= 10; if n == 0 { break; } }
-    while i > 0 { i -= 1; v.push(d[i]); }
+fn push_u32(v: &mut Text, mut n: u32) {
+    let mut d = [0u8; 10]; let mut i = d.len();
+    loop { i -= 1; d[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
+    v.extend_from_slice(&d[i..]);
 }
 
 /// Per-mount option list: `rw|ro` then the nosuid/nodev/... flags.
-fn flag_opts(flags: u8) -> Vec<u8> {
-    let mut v: Vec<u8> = (if flags & MNT_RDONLY != 0 { &b"ro"[..] } else { &b"rw"[..] }).to_vec();
+fn push_flag_opts(v: &mut Text, flags: u8) {
+    v.extend_from_slice(if flags & MNT_RDONLY != 0 { b"ro" } else { b"rw" });
     for (bit, name) in [(MNT_NOSUID, &b",nosuid"[..]), (MNT_NODEV, b",nodev"), (MNT_NOEXEC, b",noexec"),
                         (MNT_NOATIME, b",noatime"), (MNT_NODIRATIME, b",nodiratime")] {
         if flags & bit != 0 { v.extend_from_slice(name); }
     }
     if flags & MNT_STRICTATIME == 0 && flags & MNT_NOATIME == 0 { v.extend_from_slice(b",relatime"); }
-    v
 }
 
 /// Linux escapes space, tab, newline and backslash as octal in path fields.
-fn push_esc(v: &mut Vec<u8>, s: &[u8]) {
+fn push_esc(v: &mut Text, s: &[u8]) {
     for &c in s {
         if matches!(c, b' ' | b'\t' | b'\n' | b'\\') {
             v.extend_from_slice(&[b'\\', b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]);
@@ -1003,8 +1003,21 @@ fn push_esc(v: &mut Vec<u8>, s: &[u8]) {
     }
 }
 
+/// [`ns_mountpoint`] of mount `i`, escaped, without memory of its own (the namespace lock is held).
+fn push_mountpoint(v: &mut Text, t: &[Mnt], mut i: usize) {
+    let (mut chain, mut n) = ([0u32; 256], 0);
+    for _ in 0..chain.len() { // a limit on the steps, not only on the names: a `/` mount adds none
+        let m = &t[i];
+        if m.parent == 0 { break; }
+        if &*m.mp != b"/" { chain[n] = i as u32; n += 1; }
+        match t.iter().position(|x| x.id == m.parent) { Some(p) => i = p, None => break }
+    }
+    if n == 0 { v.push(b'/'); }
+    for &k in chain[..n].iter().rev() { push_esc(v, &t[k as usize].mp); }
+}
+
 /// `/proc/<pid>/mountinfo` (`info`) or `/proc/<pid>/mounts` for a namespace
-/// that has a tree; None when `ns` has none (the caller renders ns 0 itself).
+/// that has a tree; false when `ns` has none (the caller renders ns 0 itself).
 /// Mount id (mountinfo's first field) of the first mount in `ns` whose `st_dev` is `dev`, the
 /// same dev `render_tree` prints.
 pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
@@ -1013,58 +1026,56 @@ pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
     t.iter().find(|m| sb_dev(m.sb).unwrap_or(m.id as u64) == dev).map(|m| m.id)
 }
 
-pub fn render_tree(ns: NsId, info: bool) -> Option<Vec<u8>> {
+pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
     let g = NS.lock();
-    let t = &g.get(&ns)?.mnts;
-    let mut out = Vec::new();
+    let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return false };
     for (i, m) in t.iter().enumerate() {
-        let mp = ns_mountpoint(t, i);
         let dev = sb_dev(m.sb).unwrap_or(m.id as u64);
         let (dmaj, dmin) = crate::dev_major_minor(dev);
         // Never print the hidden pool: the source of a pool-backed mount is its
         // fstype, and its root is relative to the instance directory.
         let src: &[u8] = if m.device.is_empty() { b"none" }
             else if is_sb_path(&m.device) { m.fstype.as_bytes() } else { &m.device };
-        let shown_root: Vec<u8> = if is_sb_path(&m.root) {
+        let shown_root: &[u8] = if is_sb_path(&m.root) {
             let mut cnt = 0usize;
             let mut at = m.root.len();
             for (i, &c) in m.root.iter().enumerate() {
                 if c == b'/' { cnt += 1; if cnt == 4 { at = i; break; } }
             }
-            if at >= m.root.len() { b"/".to_vec() } else { m.root[at..].to_vec() }
-        } else { m.root.to_vec() };
+            if at >= m.root.len() { b"/" } else { &m.root[at..] }
+        } else { &m.root };
         if info {
-            push_u32(&mut out, m.id);
+            push_u32(out, m.id);
             out.push(b' ');
-            push_u32(&mut out, if m.parent == 0 { m.id } else { m.parent });
+            push_u32(out, if m.parent == 0 { m.id } else { m.parent });
             out.push(b' ');
-            push_u32(&mut out, dmaj); out.push(b':'); push_u32(&mut out, dmin);
+            push_u32(out, dmaj); out.push(b':'); push_u32(out, dmin);
             out.push(b' ');
-            push_esc(&mut out, &shown_root);
+            push_esc(out, shown_root);
             out.push(b' ');
-            push_esc(&mut out, &mp);
+            push_mountpoint(out, t, i);
             out.push(b' ');
-            out.extend_from_slice(&flag_opts(m.flags));
-            if m.group != 0 { out.extend_from_slice(b" shared:"); push_u32(&mut out, m.group); }
-            if m.master != 0 { out.extend_from_slice(b" master:"); push_u32(&mut out, m.master); }
+            push_flag_opts(out, m.flags);
+            if m.group != 0 { out.extend_from_slice(b" shared:"); push_u32(out, m.group); }
+            if m.master != 0 { out.extend_from_slice(b" master:"); push_u32(out, m.master); }
             if m.unbindable { out.extend_from_slice(b" unbindable"); }
             out.extend_from_slice(b" - ");
             out.extend_from_slice(m.fstype.as_bytes());
             out.push(b' ');
-            push_esc(&mut out, src);
+            push_esc(out, src);
             out.extend_from_slice(if m.flags & MNT_RDONLY != 0 { b" ro\n" } else { b" rw\n" });
         } else {
-            push_esc(&mut out, src);
+            push_esc(out, src);
             out.push(b' ');
-            push_esc(&mut out, &mp);
+            push_mountpoint(out, t, i);
             out.push(b' ');
             out.extend_from_slice(m.fstype.as_bytes());
             out.push(b' ');
-            out.extend_from_slice(&flag_opts(m.flags));
+            push_flag_opts(out, m.flags);
             out.extend_from_slice(b" 0 0\n");
         }
     }
-    Some(out)
+    true
 }
 
 // ── Superblock registry ──────────────────────────────────────────────────────
@@ -1707,11 +1718,50 @@ pub fn entries() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>)> {
     ALIASES.lock().iter().map(|a| (a.mountpoint.clone(), a.source.clone(), a.fstype, a.device.clone())).collect()
 }
 
-/// Snapshot `(device, mountpoint, fstype)` of every alias, for /proc/mounts.
-pub fn list() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>)> {
-    let mut v: Vec<_> = ALIASES.lock().iter().map(|a| (a.device.clone(), a.mountpoint.clone(), a.fstype, tmpfs_inst_of(&a.source))).collect();
-    for m in SELF_BINDS.lock().iter() { v.push((b"none".to_vec(), m.0.clone(), "none", None)); }
-    v
+/// One alias or self-bind mount, for /proc/mounts.
+pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'static str, pub sb: Option<u32> }
+
+/// `f` for every alias, then every self-bind, that is mounted now and still is when its turn comes. No lock is held in `f`, and
+/// memory is only taken while no lock is held: the ids first, then one mount at a time. False: no memory.
+pub fn each(f: &mut dyn FnMut(&Row)) -> bool {
+    let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None };
+    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source)), &mut row, f)
+        && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None), &mut row, f)
+}
+fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>),
+              row: &mut Row, f: &mut dyn FnMut(&Row)) -> bool {
+    let mut ids: Vec<u32> = Vec::new();
+    loop {
+        let n = tab.lock().len();
+        if ids.try_reserve_exact(n).is_err() { return false; }
+        let t = tab.lock();
+        if t.len() <= ids.capacity() { ids.extend(t.iter().map(id)); break; }
+    }
+    // Room for usual names, so that most are copied with one look.
+    if !ids.is_empty() && (row.device.try_reserve(64).is_err() || row.mountpoint.try_reserve(64).is_err()) { return false; }
+    for (i, &want) in ids.iter().enumerate() {
+        loop {
+            let (nd, nm);
+            {
+                let t = tab.lock();
+                // Entries only move towards the front (removals): look from where it was.
+                let Some(e) = t.iter().take(i + 1).rev().find(|e| id(e) == want) else { break };
+                let (d, m, fs, sb) = get(e);
+                if d.len() <= row.device.capacity() && m.len() <= row.mountpoint.capacity() {
+                    row.device.clear(); row.device.extend_from_slice(d);
+                    row.mountpoint.clear(); row.mountpoint.extend_from_slice(m);
+                    (row.fstype, row.sb) = (fs, sb);
+                    drop(t);
+                    f(row);
+                    break;
+                }
+                (nd, nm) = (d.len(), m.len());
+            }
+            row.device.clear(); row.mountpoint.clear();
+            if row.device.try_reserve(nd).is_err() || row.mountpoint.try_reserve(nm).is_err() { return false; }
+        }
+    }
+    true
 }
 
 }
