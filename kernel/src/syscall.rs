@@ -13487,10 +13487,6 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     // A mount is made whole or not at all, also when the process is killed meanwhile.
     let _finish = sched::ksync::MustFinish::new();
     let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
-    if !crate::loopdisk::f2fs_ok(dev_idx) {
-        crate::serial_print_str("[F2FS] mount: the file of this loop device is on f2fs, overlay or FUSE itself, or its place is not known; not supported\n");
-        return -95; // EOPNOTSUPP
-    }
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
     if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
