@@ -43,3 +43,25 @@ fn each_volume_flushes_once_for_its_own_blocks() {
     assert_eq!((a.fsync(11), b.fsync(21)), (vec![], vec![]));
     assert_eq!((a.flushes, b.flushes), (3, 3), "a note is good for one flush");
 }
+
+/// All of a file's blocks were evicted: its fsync finds nothing dirty, but the blocks are only in the disk's cache.
+#[test]
+fn an_fsync_with_nothing_dirty_waits_for_evicted_blocks() {
+    let mut v = Volume::new();
+    // `p1_clean` and the checkpoint it asks for, which fails the first time
+    let checkpoint = |v: &mut Volume, ok: bool| {
+        let evicted = v.flag.take();
+        if ok { v.flush(); } else if evicted { v.flag.note(); }
+        ok
+    };
+    let clean_fsync = |v: &mut Volume, disk_ok: bool| !v.flag.due() || checkpoint(v, disk_ok);
+    assert!(clean_fsync(&mut v, true));
+    assert_eq!(v.flushes, 0, "nothing was evicted: no flush");
+    v.evict(7);
+    assert!(!clean_fsync(&mut v, false));
+    assert!(v.flag.due(), "a failed checkpoint leaves the flush due");
+    assert!(clean_fsync(&mut v, true));
+    assert_eq!((&v.medium[..], v.flushes), (&[7][..], 1));
+    assert!(clean_fsync(&mut v, true));
+    assert_eq!(v.flushes, 1, "one flush is enough");
+}

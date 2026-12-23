@@ -315,6 +315,9 @@ fn p1_settle_used(ms: &mut MountState) {
 /// Phase 1 leaves without a record: account a consumed seal and re-arm.
 fn p1_bail(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); None }
 fn p1_ok(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); Some(Ok(())) }
+/// Nothing of the file is dirty. That is not "on the medium" when an eviction wrote blocks in place since the last flush
+/// (they may be this file's): then a checkpoint, which flushes.
+fn p1_clean(ms: &mut MountState) -> Option<Result<(), ()>> { if ms.cache.evicted.due() { p1_bail(ms) } else { p1_ok(ms) } }
 
 /// Arm the emergency seal for the last record (needs its tail image and room for 2 more blocks).
 fn eseal_arm(ms: &mut MountState) {
@@ -1066,6 +1069,8 @@ pub(crate) struct CpJob {
     /// Room for the journal index blocks, reserved with the snapshot; `cp_write` fills it.
     pub ixs: Vec<u8>,
     pub reg_blocks: [u32; REGS],
+    /// Blocks were written in place before this commit, whose first flush covers them (`EvictFlag`).
+    pub evicted: bool,
 }
 
 /// The committed branch of `settle`: open (or keep closed) the Linux chain era
@@ -1335,6 +1340,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
         pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail, ixs,
+        evicted: ms.cache.evicted.take(),
     })
 }
 
@@ -1510,6 +1516,7 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
     // The zeros of a failed commit may not be on the medium: write them again next time.
     if !io.ok && job.zero_tail { ms.dur.tail_dirty = [true; 2]; }
     if !io.ok { ms.dirty_writes = ms.dirty_writes.max(1); }
+    if !io.ok && job.evicted { ms.cache.evicted.note(); }
     if io.commit_sent && !io.ok { ms.dur.commit_unknown = true; ms.dur.rf_end = 0; ms.cache.eseal.armed = false; }
     settle(ms);
     if !io.ok || !io.home_ok { ms.dur.lx_open = false; }
@@ -1783,7 +1790,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 if na as u64 == m.blk_no { node_idx.push((i, nid)); }
             }
         }
-        if node_idx.is_empty() && data_idx.is_empty() && !dentry { return p1_ok(ms); }
+        if node_idx.is_empty() && data_idx.is_empty() && !dentry { return p1_clean(ms); }
         if dentry && node_idx.is_empty() { return p1_bail(ms); }
         if node_idx.len() > RF_MAX_NODES { return p1_bail(ms); }
         // lxchain: the chain for the non-indirect nodes; any refusal means a checkpoint.
@@ -1913,7 +1920,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             // The same nodes as this file's last record, no new data: on
             // the medium already.
             let body = crc32_upd(0, &rec[RF_HDR..]);
-            if data_idx.is_empty() && ms.dur.rf_last.get(&ino) == Some(&body) { return p1_ok(ms); }
+            if data_idx.is_empty() && ms.dur.rf_last.get(&ino) == Some(&body) { return p1_clean(ms); }
             ms.dur.rf_last.insert(ino, body);
         }
         data_idx.sort_unstable_by_key(|&i| ms.cache.meta[i].blk_no);
@@ -2029,6 +2036,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 }
             }
         }
+        if !ok && p1.evicted { ms.cache.evicted.note(); }
         if !ok && ms.dur.durable_ver == p1.era {
             // A torn record may lie at `pos`: no more records this era.
             ms.dur.rf_end = 0;

@@ -5304,7 +5304,7 @@ fn flush_checkpoint(ms: &mut MountState) -> bool {
     // the periodic tick): the volume is already committed, and on the PC's
     // stick the checkpoint block alone is a ~0.5 s write (lane fsio).
     if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos
-        && ms.cache.ndirty == 0 { return true; }
+        && ms.cache.ndirty == 0 && !ms.cache.evicted.due() { return true; }
     let ok = write_checkpoint(ms, false);
     if ok { CP_COUNT.fetch_add(1, atomic::Ordering::Relaxed); }
     ok
@@ -5851,7 +5851,7 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
         if ms.read_only { return if io_err(ms.dev) { Err(()) } else { Ok(()) }; }
         if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
-        if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 {
+        if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 && !ms.cache.evicted.due() {
             // Nothing new since the last checkpoint: committed already.
             cp_seq_done(port, seq);
             return Ok(());
