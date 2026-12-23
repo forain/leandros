@@ -2512,21 +2512,18 @@ pub fn resolve_user_fd(pid: u32, fd: usize) -> usize {
     resolve_fd(pid, fd)
 }
 
-/// Whether [`resolve_held`]'s caller holds the socket now (and must let go of it), or there was no memory to note that.
-#[derive(Clone, Copy, PartialEq)]
-pub enum SockHeld { No, Yes, NoMem }
-
 /// [`resolve_user_fd`] for a call that uses the descriptor more than once. A socket handle of a table that several threads
 /// use (or of any table, with `always`) is given to `hold` with the table's key while the table is still locked, so no
-/// close can come in between: that removes the entry first ([`take_handle`]). `hold` says it is not open: `BAD_FD`.
+/// close can come in between: that removes the entry first ([`take_handle`]). Returns what `hold` returned too, 0 without.
 #[inline]
-pub fn resolve_held(pid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> Option<SockHeld>) -> (usize, SockHeld) {
-    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(pid, fd), SockHeld::No); }
+pub fn resolve_held(pid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> usize) -> (usize, usize) {
+    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(pid, fd), 0); }
     with_tbl(sched::tgid_of(pid), |t| {
         let h = handle_of(&t.fds.get(fd)?.kind)?;
-        if h >= EPOLL_HANDLE_BASE || !(t.multi || always) { return Some((h, SockHeld::No)); }
-        Some(hold(t.pid, h).map_or((BAD_FD, SockHeld::No), |r| (h, r)))
-    }).flatten().unwrap_or((fd, SockHeld::No))
+        if h >= EPOLL_HANDLE_BASE || !(t.multi || always) { return Some((h, 0)); }
+        t.held = true;
+        Some((h, hold(t.pid, h)))
+    }).flatten().unwrap_or((fd, 0))
 }
 
 /// A socket handle that no socket ever has: what a descriptor names whose socket is being replaced.
@@ -2534,13 +2531,13 @@ const NO_HANDLE: usize = EPOLL_HANDLE_BASE - 1;
 
 /// close(2) of a socket or epoll descriptor: free the number and return the handle, which is the caller's to close. Of two
 /// threads that close one descriptor only one gets it. With `keep` the number stays taken and names nothing (dup2, which
-/// puts something else there next).
-pub fn take_handle(pid: u32, fd: usize, keep: bool) -> Option<usize> {
+/// puts something else there next). The bool: a running call may hold the socket ([`resolve_held`]).
+pub fn take_handle(pid: u32, fd: usize, keep: bool) -> Option<(usize, bool)> {
     with_tbl(sched::tgid_of(pid), |t| {
         let h = handle_of(&t.fds.get(fd)?.kind)?;
         if h == NO_HANDLE { return None; }
         if keep { t.fds.set(fd, handle_entry(NO_HANDLE)); } else { t.fds.clear(fd); }
-        Some(h)
+        Some((h, t.held))
     }).flatten()
 }
 
@@ -5194,11 +5191,13 @@ struct ProcFdTable {
     /// More than one task uses this table, or did (threads, CLONE_FILES). Set before the second one can run and never
     /// cleared: any descriptor may be in use by another task (`fd_pos_lock`).
     multi: bool,
+    /// Some call has held a socket of this table ([`resolve_held`]).
+    held: bool,
 }
 
 impl ProcFdTable {
     fn new(pid: u32) -> Self {
-        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false }
+        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false, held: false }
     }
 
     /// The exclusive upper bound for new descriptor numbers.
@@ -13876,7 +13875,7 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
     {
         let mut tbls = TblSlot::new();
         let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
-        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false };
+        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false, held: false };
         // The copy holds a second fd on every inherited pipe endpoint, so its
         // reader/writer refcount must go up: otherwise the parent closing its copy
         // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice

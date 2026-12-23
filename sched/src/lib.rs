@@ -34,6 +34,7 @@ pub mod playstat;
 pub mod context;
 pub mod caps;
 pub mod fsctx;
+pub mod held;
 pub mod ns;
 pub mod cgroup;
 pub mod pidns;
@@ -8737,6 +8738,7 @@ const TASKTAB_HEADROOM: usize = 64;
 pub fn tasktab_init() -> bool {
     slot::SCHED.register();
     fsctx::tasktab_register();
+    held::tasktab_register();
     SLOT_PPID.register();
     signal::tasktab_register();
     cpuq::LAST_PULL.register();
@@ -9623,6 +9625,7 @@ fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid) -> GroupExitCl
 /// acknowledgement — a bare IRQ-off spin here would deadlock the pair.
 fn run_group_kill(code: i32) {
     let tgid = tgid_of(current_pid());
+    let mut any = false;
     let mut deferred = DeferWait::new();
     loop {
         match kill_next_group_member(code) {
@@ -9631,8 +9634,9 @@ fn run_group_kill(code: i32) {
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
+        any = true;
     }
-    run_group_settled(tgid);
+    if any { run_group_settled(tgid); }
 }
 
 /// Pacing for a group kill (or exec) that is waiting for a sibling to leave
