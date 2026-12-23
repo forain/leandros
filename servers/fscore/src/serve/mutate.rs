@@ -508,7 +508,7 @@ impl Serve {
                         }
                         xattr::acl_validate(&val).map_err(|e| Wr::E(Errno(e.abs())))?;
                         let mut kb = [0u8; xattr::ACL_INHERIT_MAX];
-                        let k = xattr::acl_to_kernel(&c.view, &val, &mut kb).map_err(|e| Wr::E(Errno(e.abs())))?;
+                        let k = xattr::acl_to_kernel(c.acl_view(), &val, &mut kb).map_err(|e| Wr::E(Errno(e.abs())))?;
                         val = kb[..k].to_vec();
                     }
                     let _pin = self.pin(&n)?;

@@ -48,8 +48,6 @@ fn ns_prefix(ns: XattrNs) -> &'static [u8] {
     match ns { XattrNs::User => b"user.", XattrNs::Trusted => b"trusted.", XattrNs::Security => b"security.", XattrNs::System => b"system." }
 }
 
-fn is_acl(ns: XattrNs, name: &[u8]) -> bool { ns == XattrNs::System && (name == b"posix_acl_access" || name == b"posix_acl_default") }
-
 fn xname(ns: XattrNs, name: &[u8]) -> Vec<u8> { let mut v = ns_prefix(ns).to_vec(); v.extend_from_slice(name); v }
 
 fn ns_of(a: &real::RStat) -> (i64, i64, i64) {
@@ -331,26 +329,10 @@ impl InodeOps for VfsFs {
         let mut b = alloc::vec![0u8; n];
         let n = real::lgetxattr(self.pid, &p, &full, &mut b).map_err(en)?;
         b.truncate(n);
-        // The answer is for the mounter's user namespace; between file systems an ACL has kernel ids.
-        if is_acl(ns, name) {
-            if let Some(c) = super::cred_override(self.pid).filter(|c| c.view.ns != 0) {
-                let mut k = [0u8; xattr::ACL_INHERIT_MAX];
-                let n = xattr::acl_reread(&c.view, &b, &mut k).map_err(|e| en(e.abs()))?;
-                b = k[..n].to_vec();
-            }
-        }
         out.extend_from_slice(&b);
         Ok(b.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
-        let mut k = [0u8; xattr::ACL_INHERIT_MAX];
-        let mut v = v;
-        if is_acl(ns, name) && !v.is_empty() {
-            if let Some(c) = super::cred_override(self.pid).filter(|c| c.view.ns != 0) {
-                let n = xattr::acl_for_caller(&c.view, v, &mut k).map_err(|e| en(e.abs()))?;
-                v = &k[..n];
-            }
-        }
         real::lsetxattr(self.pid, &self.path(ino)?, &xname(ns, name), v, flags).map_err(en)
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {

@@ -19311,7 +19311,7 @@ fn tmp_setxattr_local(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred,
         let val = unsafe { core::slice::from_raw_parts(val_ptr as *const u8, size) };
         let mut kbuf = [0u8; xattr::ACL_INHERIT_MAX];
         let val = match xattr::acl_validate(val) {
-            Ok(_) => match xattr::acl_to_kernel(&cred.view, val, &mut kbuf) {
+            Ok(_) => match xattr::acl_to_kernel(cred.acl_view(), val, &mut kbuf) {
                 Ok(n) => &kbuf[..n],
                 Err(er) => return err_reply(-er),
             },
@@ -19365,8 +19365,8 @@ fn tmp_getxattr_local(tmp: &TmpPool, owner: usize, cred: &xattr::Cred,
     };
     let mut kbuf = [0u8; xattr::ACL_INHERIT_MAX];
     let value: &[u8] = if (idx == xattr::IDX_ACL_ACCESS || idx == xattr::IDX_ACL_DEFAULT)
-        && cred.view.ns != 0 {
-        match xattr::acl_from_kernel(&cred.view, value, &mut kbuf) {
+        && cred.acl_view().ns != 0 {
+        match xattr::acl_from_kernel(cred.acl_view(), value, &mut kbuf) {
             Ok(n) => &kbuf[..n],
             Err(er) => return err_reply(-er),
         }

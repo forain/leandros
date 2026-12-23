@@ -2216,7 +2216,7 @@ impl Serve {
                 }
                 if matches!(idx, xattr::IDX_ACL_ACCESS | xattr::IDX_ACL_DEFAULT) && v.len() <= xattr::ACL_INHERIT_MAX {
                     let mut o = [0u8; xattr::ACL_INHERIT_MAX];
-                    if let Ok(n) = xattr::acl_from_kernel(&c.view, &v, &mut o) { v = o[..n].to_vec(); }
+                    if let Ok(n) = xattr::acl_from_kernel(c.acl_view(), &v, &mut o) { v = o[..n].to_vec(); }
                 }
                 if size == 0 { return reply(v.len() as i64); }
                 if v.len() > size { return er(ERANGE); }

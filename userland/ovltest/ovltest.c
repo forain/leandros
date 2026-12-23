@@ -685,6 +685,30 @@ static void group_N(const char *tag)
             T("acl_remove", removexattr(f[i], "system.posix_acl_access") == 0 && chmod(f[i], 0644) == 0 && chown(f[i], 0, 0) == 0);
         }
         P(p, sizeof p, "M/aclf"); T("acl_unlink", unlink(p) == 0);
+        /* a lower file that has one already: it counts before the copy-up, and the copy has the same */
+        um(); mkf("L1/aclo", "acl"); P(q, sizeof q, "L1/aclo");
+        T("acl_on_lower", chown(q, 0, 1001) == 0 && setxattr(q, "system.posix_acl_access", &acl, sizeof acl, 0) == 0 && rw_mount(0) == 0);
+        P(p, sizeof p, "M/aclo");
+        for (int i = 0; i < 2; i++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (setgroups(0, NULL) || setgid(1002) || setuid(1002)) _exit(10);
+                int fd = open(p, O_RDONLY); if (fd >= 0 || errno != EACCES) _exit(1);
+                _exit(0);
+            }
+            int st = 0; waitpid(pid, &st, 0); T("acl_of_lower_other", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            pid = fork();
+            if (pid == 0) {
+                if (setgroups(0, NULL) || setgid(1000) || setuid(1000)) _exit(10);
+                int fd = open(p, O_WRONLY | O_APPEND); /* the first time this copies the file up */
+                _exit(fd >= 0 ? 0 : 1);
+            }
+            waitpid(pid, &st, 0); T("acl_of_lower_named_user", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        char got[64]; P(q, sizeof q, "U/aclo");
+        T("acl_copied_up", getxattr(q, "system.posix_acl_access", got, sizeof got) == (ssize_t)sizeof acl && !memcmp(got, &acl, sizeof acl)
+            && lstat(q, &sb) == 0 && (sb.st_mode & 07777) == 0660 && sb.st_gid == 1001);
+        T("acl_lower_removed", unlink(p) == 0 && absent("M/aclo"));
     }
     um();
     T("remount_persisted", rw_mount(0) == 0 && absent("M/gone") == 0 && content_is("M/gone", "new") && absent("M/mv") && content_is("M/mv2", "mv-data"));
@@ -1479,6 +1503,55 @@ static int ns_child(uid_t uid)
     if (mount("overlay", MPT, "overlay", 0, o) || !content_is("M/f", "lower-file+")) return 19;
     return 0;
 }
+/* An ACL on a lower file, in an overlay that root of a user namespace mounted. Its ids 0, 1 and 65534 are 1000, 2000 and 3000 outside;
+ * 7 is an id it does not have. The mounter sees its own numbers, and the copy has the stored ones. */
+#define ACL_EA "system.posix_acl_access"
+struct acl8 { unsigned v; struct { unsigned short tag, perm; unsigned id; } e[8]; };
+static int acl_ns_child(int go)
+{
+    char p[256], o[1200], l1[256], u[256], w[256], c; struct acl8 a; struct stat sb;
+    static const unsigned seen[4] = { 65534, 0, 1, 65534 };
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    raise(SIGSTOP); /* the parent writes the id maps */
+    if (read(go, &c, 1) != 1 || getuid() != 0) return 3;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 4;
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s,userxattr", l1, u, w);
+    if (mount("overlay", MPT, "overlay", 0, o)) return 5;
+    P(p, sizeof p, "M/nsacl");
+    if (getxattr(p, ACL_EA, &a, sizeof a) != (ssize_t)sizeof a) return 6;
+    for (int i = 0; i < 4; i++) if (a.e[1 + i].id != seen[i]) return 7;
+    struct timespec ts[2] = { { 5, 0 }, { 6, 0 } };
+    if (utimensat(AT_FDCWD, p, ts, 0)) return 8; /* copies it up */
+    if (stat(p, &sb) || sb.st_mtime != 6 || sb.st_uid != 0) return 9;
+    if (getxattr(p, ACL_EA, &a, sizeof a) != (ssize_t)sizeof a) return 10;
+    for (int i = 0; i < 4; i++) if (a.e[1 + i].id != seen[i]) return 11;
+    return umount(MPT) ? 12 : 0;
+}
+static int acl_ns(void)
+{
+    static const struct acl8 want = { 2, { {1, 6, ~0u}, {2, 4, 7}, {2, 6, 1000}, {2, 4, 2000}, {2, 0, 3000}, {4, 4, ~0u}, {0x10, 6, ~0u}, {0x20, 4, ~0u} } };
+    char p[256], q[64]; struct acl8 a; int go[2], st, r = 0;
+    mkf("L1/nsacl", "x"); P(p, sizeof p, "L1/nsacl");
+    if (lchown(p, 1000, 1000) || setxattr(p, ACL_EA, &want, sizeof want, 0) || pipe(go)) return 20;
+    pid_t pid = fork();
+    if (pid == 0) { close(go[1]); _exit(acl_ns_child(go[0])); }
+    if (pid < 0 || waitpid(pid, &st, WUNTRACED) != pid) return 21;
+    if (WIFSTOPPED(st)) {
+        const char *map = "0 1000 1\n1 2000 1\n65534 3000 1\n";
+        snprintf(q, sizeof q, "/proc/%d/uid_map", pid); if (wr_str(q, map)) r = 22;
+        snprintf(q, sizeof q, "/proc/%d/gid_map", pid); if (wr_str(q, map)) r = 23;
+        kill(pid, SIGCONT);
+        if (r == 0 && write(go[1], "g", 1) != 1) r = 24;
+        close(go[1]); close(go[0]);
+        if (waitpid(pid, &st, 0) != pid) return 25;
+    }
+    if (r) return r;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) return WIFEXITED(st) ? WEXITSTATUS(st) : 26;
+    P(p, sizeof p, "U/nsacl");
+    return getxattr(p, ACL_EA, &a, sizeof a) == (ssize_t)sizeof a && !memcmp(&a, &want, sizeof a) ? 0 : 27;
+}
 /* The mounts the layers lie on, in a namespace of its own; with `uid` as that user in a user namespace, whose copies of the
  * mounts made here first are locked. */
 static int layer_mount(const char *lo, const char *up, const char *wk, int ux)
@@ -1635,6 +1708,9 @@ static void group_Z(const char *tag)
       for (int i = 0; i < 6; i++) { P(p, sizeof p, own[i]); lchown(p, 1000, 1000); } }
     { int r; pid_t pid = fork(); if (pid == 0) _exit(ns_child(1000)); r = k_status(pid); if (r) printf("# ns_user: step %d\n", r); T("ns_user", r == 0); }
     P(p, sizeof p, "U/nf"); T("ns_user_owner", lstat(p, &sb) == 0 && sb.st_uid == 1000);
+    build_rw_tree();
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    { int r = acl_ns(); if (r) printf("# ns_user_acl: step %d\n", r); T("ns_user_acl", r == 0); }
     build_rw_tree();
     mkd("S"); mkd("S/in"); mkf("S/in/x", "s"); P(p, sizeof p, "S"); chmod(p, 0700);
     mkd("RW"); mkf("L1/secret", "s"); P(p, sizeof p, "L1/secret"); chmod(p, 0600);

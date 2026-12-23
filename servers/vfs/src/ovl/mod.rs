@@ -40,8 +40,9 @@ pub fn register(mnt_id: u32, cred: xattr::Cred) -> u32 {
     pid
 }
 
-fn record(mnt_id: u32, cred: xattr::Cred) -> u32 {
+fn record(mnt_id: u32, mut cred: xattr::Cred) -> u32 {
     let pid = pseudo_pid(mnt_id);
+    cred.acl_raw = true;
     let cred = Arc::new(cred);
     CREDS.lock().insert(pid, cred);
     pid

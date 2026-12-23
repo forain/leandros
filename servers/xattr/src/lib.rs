@@ -166,6 +166,9 @@ pub struct Cred {
     /// through the per-capability evaluation instead. Mount roots stay gated
     /// on it (stricter than before, never looser).
     pub host_root: bool,
+    /// Kernel code that moves ACLs between file systems (an overlay's access to its layers): getxattr and setxattr carry the
+    /// kernel ids as they are stored, not those of `view`. Rights are still judged by `view`.
+    pub acl_raw: bool,
     /// Effective capabilities of the caller (every namespace). `Cred::new`
     /// gives a fsuid-0 kernel-private caller all of them.
     pub caps: u64,
@@ -184,9 +187,11 @@ pub fn chmod_filter_mode_c(cred: &Cred, meta: &FileMeta, mode: u32) -> u32 {
 impl Cred {
     pub const fn new(euid: u32, egid: u32) -> Self {
         Cred { euid, egid, ngroups: 0, groups: [0; NGROUPS_MAX],
-               host_root: euid == 0, caps: if euid == 0 { u64::MAX } else { 0 }, view: IdView::HOST }
+               host_root: euid == 0, acl_raw: false, caps: if euid == 0 { u64::MAX } else { 0 }, view: IdView::HOST }
     }
     pub const ROOT: Cred = Cred::new(0, 0);
+    /// The view that ids in an ACL are translated with for this caller.
+    pub fn acl_view(&self) -> &IdView { if self.acl_raw { &IdView::HOST } else { &self.view } }
     /// Attach the caller's namespace view and effective caps. A fsuid-0 task
     /// outside the initial user namespace is NOT host root.
     pub fn with_ns(mut self, view: IdView, caps: u64) -> Self {
@@ -931,18 +936,6 @@ pub fn acl_to_kernel(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX]) -
 /// namespace; unmapped ids read as the overflow id 65534.
 pub fn acl_from_kernel(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX]) -> Result<usize, i32> {
     acl_map_ids(v, out, &|k, id| Some(view.from_k(k, id).unwrap_or(65534)))
-}
-
-/// Kernel code that calls getxattr with the credential of `view` (an overlay's mounter): the ACL it got back to kernel ids.
-/// 65534 is also what an id outside the namespace reads as, so it stays 65534 and names nobody of the namespace.
-pub fn acl_reread(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX]) -> Result<usize, i32> {
-    acl_map_ids(v, out, &|k, id| Some(if id == 65534 { id } else { view.to_k(k, id).unwrap_or(65534) }))
-}
-
-/// The same for setxattr: an ACL with kernel ids as `view` must pass it. EINVAL when an id is not in the namespace: the ACL
-/// cannot be stored as it is.
-pub fn acl_for_caller(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX]) -> Result<usize, i32> {
-    acl_map_ids(v, out, &|k, id| view.from_k(k, id))
 }
 
 /// What a new inode gets at creation.
