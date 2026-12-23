@@ -8754,10 +8754,11 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
                 // path above.
                 None => (mm::vmm::Fault::Handled, false),
             };
-            // A shared page the read left out of the page cache: re-read a few times, then SIGBUS.
+            // A shared page that is not in the page cache after the read: read it again, and SIGBUS after so many times that nobody
+            // who only drops clean pages (drop_caches in a loop) can be the reason: the file system bypasses the cache.
             if !miss { break f; }
             attempt += 1;
-            if attempt >= 8 { break mm::vmm::Fault::Bus; }
+            if attempt >= 200 { break mm::vmm::Fault::Bus; }
             yield_now("nocache_retry");
             };
             drop(bounce);
