@@ -136,10 +136,16 @@ static int body(int newproc)
     if (syscall(SYS_pivot_root, g_root, RO) < 0) { perror("pivot_root"); nfail++; }
     else {
         chdir("/");
+        OA(fd, rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        T("rootfd_proc_sys_old_tree", fd >= 0); if (fd >= 0) close(fd);
         umount2("/old", MNT_DETACH);
         T("after_pivot_open_proc_sys", (fd = open("/proc/sys", O_PATH | O_DIRECTORY)) >= 0); if (fd >= 0) close(fd);
         OA(fd, rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
-        T("rootfd_proc_sys_after_pivot", fd >= 0); if (fd >= 0) close(fd);
+        /* With the bind mount rootfd is on the mount below it, which has gone with the old tree, and the proc mounted on it
+         * too: the directory is empty there (Linux 7.3: the same). Without it rootfd is on the root. */
+        T("rootfd_proc_sys_after_pivot", dofd ? fd < 0 && errno == ENOENT : fd >= 0); if (fd >= 0) close(fd);
+        OA(fd, rootfd, "proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        T("rootfd_proc_dir_after_pivot", fd >= 0); if (fd >= 0) close(fd);
         int r2 = open("/", O_PATH | O_DIRECTORY);
         char l[64], b[256]; snprintf(l, sizeof l, "/proc/self/fd/%d", r2);
         ssize_t k = readlink(l, b, sizeof b - 1); b[k > 0 ? k : 0] = 0; printf("  r2 -> %s\n", b);
