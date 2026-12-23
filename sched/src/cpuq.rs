@@ -641,8 +641,9 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
 
 /// CPU `a` carries `diff` more weight than `b`: swap a waiting task of each so that the difference gets as small as
 /// possible (`cgweight`). The number of tasks stays, so the count balance does not undo it. False if no swap helps or a
-/// queue is busy.
+/// queue is busy, or a CPU cannot switch (`is_held`): what came there would wait for the tick that takes it away again.
 pub(crate) fn swap_weight(a: usize, b: usize, diff: u64) -> bool {
+    if is_held(a) || is_held(b) { return false; }
     let mut qa = lock(a);
     let Some(mut qb) = try_lock(b) else { TRY_FAIL.fetch_add(1, Ordering::Relaxed); return false };
     let tk = crate::ticks();

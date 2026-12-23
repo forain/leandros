@@ -7163,8 +7163,7 @@ pub fn process_clock(tgid: Pid, user: bool) -> Option<u64> {
         return Some(if user { user_of(group_cpu_sys(&rq, tgid)) } else { group_cpu_now(&rq, tgid) });
     }
     drop(rq);
-    let mut hit = None;
-    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed { hit = Some(e.own_cpu); true } else { false } });
+    let hit = EXIT_LOG.lock().pending_of(tgid).map(|e| e.own_cpu);
     hit.map(|t| if user { user_of(t) } else { t.0 })
 }
 

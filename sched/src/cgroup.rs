@@ -550,7 +550,7 @@ pub fn kill_subtree(cg: CgId) {
         for &t in &ids[..n] {
             // The process that was listed, not one that got its number since.
             let ok = |rq: &crate::runqueue::RunQueue| {
-                let hit = rq.live_slots().any(|i| rq.get(i).is_some_and(|x| x.tgid == t && killed(x)));
+                let hit = rq.thread_slots(t).any(|i| rq.get(i).is_some_and(|x| x.tgid == t && killed(x)));
                 if hit { 0 } else { -3 }
             };
             let _ = crate::deliver_process_when(t, 9, crate::task::SigInfo::KERNEL, ok);

@@ -692,7 +692,7 @@ impl RunQueue {
         let home = g.cpu();
         let aff = s.aff.load(Ordering::Relaxed);
         let target = match prefer {
-            Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) => c,
+            Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) && !crate::cpuq::is_held(c) => c,
             _ => Self::select_cpu(home, aff),
         };
         let src_ref = g.wake_ref(idx);
