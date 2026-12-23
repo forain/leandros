@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross] -- the machine goes down although a stopped CPU holds locks.
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross,resetlog] -- the machine goes down although a stopped CPU holds locks.
 
 Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
 virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
@@ -20,6 +20,7 @@ right before the stop. Own boots, each on a clone of the images:
          fault part has the opposite: one of its boots runs with panic=0 and must stay.)
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
+  resetlog  ramlog=<free RAM>:      after `reboot` the next boot prints the device hooks' lines as `[prevreset]`, once only
 
 Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
 """
@@ -292,8 +293,26 @@ def restart(name, arch, what, secs, hold="", broken=False):
         verdict(f"{name} restarts after the report", ok, "" if ok else tail(log()))
 
 
+RAMLOG = {"x86_64": "0x0b000000", "aarch64": "0x4b000000"}
+
+
+def resetlog(name, arch):
+    """What the kernel says after its last flush to the disk reaches the next boot (kexec/prevlog.rs, on by itself on the Pi)."""
+    with Vm(arch, f"ramlog={RAMLOG[arch]}") as vm:
+        scale = driver.wait_scale(arch, "uefi")
+        if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        verdict(f"{name} cold boot shows none", "[prevreset]" not in log())
+        m = size()
+        send("reboot", arch, scale)
+        wait_for(lambda: re.search(r"\[prevreset\] end[\s\S]*login:", log(m)), 150 * scale)
+        t = log(m)
+        ok = re.search(r"\[prevreset\] [^\r\n]*device-shutdown: ", t) and re.search(r"\[prevreset\] end", t)
+        verdict(f"{name} hooks in the next boot", bool(ok), "" if ok else tail(t))
+
+
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog"]
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
@@ -324,6 +343,8 @@ def main(argv):
             restart("restart broken", arch, "fault", -1, broken=True)
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
+    if "resetlog" in only:
+        resetlog("resetlog", arch)
     ok = bool(RES) and all(v for _, v in RES)
     print(f"stoplocktest {arch}: {'PASS' if ok else 'FAIL ' + ', '.join(n for n, v in RES if not v)}")
     return 0 if ok else 1

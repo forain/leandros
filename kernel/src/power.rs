@@ -226,6 +226,7 @@ fn shutdown_prepare(state: u8) {
     if SYSTEM_STATE.compare_exchange(SYSTEM_RUNNING, state, Ordering::AcqRel, Ordering::Acquire).is_err() {
         loop { core::hint::spin_loop(); }
     }
+    if state != SYSTEM_KEXEC { crate::kexec::prevlog::start_reset(); }
     phase(PH_PREPARE);
     crate::stoptest::hang("sync");
     // Shutdown notifiers: none are registered in this kernel.
