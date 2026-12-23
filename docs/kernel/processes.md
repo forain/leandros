@@ -41,6 +41,8 @@ Before the child is enqueued (the `before_enqueue` hook), the per-process kernel
 
 `CLONE_VFORK` parks the parent on `VFORK_WAIT_CHANNEL` (three-phase, so a release that lands between the check and the park is not lost) until `vfork_complete` runs at the child's successful `execve` or exit. Signals do not interrupt this wait, as on Linux. Before 2026-09-16 the parent yield-spun, burning one CPU for every spawn's exec window.
 
+`CLONE_PARENT` makes the new process a sibling: it gets the parent and the exit signal of the caller's process (the signal in the flags is not looked at), read in the `RUN_QUEUE` hold that enqueues it, so a parent that ends meanwhile hands both to the same new one. An init, of a PID namespace or the first process, gets `EINVAL`: nobody would collect its siblings.
+
 `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID` and `CLONE_SETTLS` are honoured; the tid words are written through the VMA tables before the child becomes runnable (no user-memory access under `RUN_QUEUE`, see [invariants.md](invariants.md)), after `sys_clone_or_fork` has prefaulted them with no lock held. The `CLONE_PARENT_SETTID` story is in [threads-and-futex.md](threads-and-futex.md#clone_parent_settid-and-the-musl-thread-list-lock).
 
 Parentage: a child's `ppid` is the *thread* that forked it. Everything that cares about the parent *process* goes through the tgid: `getppid` reports the leader's parent as a tgid, `wait_scan` matches children forked from any thread of the caller, and the `EXIT_LOG` record stores `parent_tgid` resolved at exit time (the forking thread may itself die first).
@@ -104,6 +106,24 @@ When a non-leader thread calls `execve`, `dethread_current_group` → `take_over
 
 On the way out, `release_exiting_address_space` drops the last thread's address space *before* the task is marked Zombie (after the `clear_child_tid` write): it detaches TTBR0/CR3 under `RUN_QUEUE`, sets `page_table = 0`, then drops the space once `busy` clears. This matches Linux, where `exit_mm` runs before `exit_notify`, and it closed a measurement window in which `sysinfo` read straight after `wait4` still counted the dead child's 8–15 MiB.
 
+### Threads killed inside a system call
+
+The killer frees a sleeping sibling's kernel stack in place, so no destructor on that stack runs: buffers, references, counters and flags of the call it slept in are lost. Only siblings that hold or wait for a sleeping lock, or are in a `ksync::must_finish_begin` section, are let out first.
+
+`sched.killunwind=1` (off by default, [sched/src/killunwind.rs](../../sched/src/killunwind.rs)) works as Linux does: sending SIGKILL or another signal whose default action ends the process (not one that dumps core on Linux), or the first thread to call `exit_group`, sets the leader's `group_dying` and wakes every thread, also the one noted as owner, which need not be the one that has the signal (`sig_work_locked`); a wait returns an error, the stack unwinds, and at the return to user mode each thread runs its own `exit()` with the exit code and signal of the group (`group_exit_code`, `term_signal`). Nobody waits for the others, and the last thread does the process's part. A stop or a cgroup freeze does not hold a dying process, and it cannot clone. A thread inside `exit()` has no signals any more (`killunwind::past_signals`), so its closes are not cut short: a FUSE file is flushed. If all threads are there when SIGKILL comes, the process keeps its exit status. Only `execve` still waits: it wakes its siblings, they park at their return to user mode, and its loop takes them there; a kill during that wait ends the `execve`. A page fault from user mode counts in the same way while it reads a file, waits for the file system or fetches shared pages (`killunwind::FaultMark`). Rules for a wait in a system call:
+
+- It ends on `has_deliverable_signal()` (interruptible) or `signal::fatal_signal_pending()` (killable), and it looks **after** the `prepare` step: the kill is published before the sleepers are woken, so a later look sees it and an earlier sleeper is woken. A wait that looks too early is saved: until the thread has been told of the kill, its sleeps return at once, at most 16 times (`RunQueue::end_wait_if_dying`; not the sleeping locks).
+- It never retries in the kernel after an interruption without asking `fatal_signal_pending()`.
+- Only a wait whose end is certain (a device command, another thread's critical section) may ignore a kill.
+
+With the option nothing is reaped inside a system call: a wait that ignores the kill keeps its process, as on Linux. `dying` lines in `/proc/leandros_killunwind` name such threads, their system call and the time since the kill, and an `execve` that waits for one logs it every 5 s. `/proc/leandros_killunwind` counts the threads reaped in place in either mode (`in_place_blocked`, `in_place_ready`, `in_place_stopped`, `in_place_fault`), lists the last of them, and takes `on` and `off` from root. `pthreadtest killunwind` checks that objects leak with the mode off and none do with it on.
+
+Memory: a killed thread needs some to get out. It has the reserve like every task being killed (`killunwind::dying`), also inside `exit()`, and a copy to or from user memory fails instead of waiting for a page. The OOM killer keeps its victim while threads of it end or free memory grows, and chooses another process after 2 s without either.
+
+An `execve` that loses against another thread ending the process returns from `sys_execve` first (`EXEC_LOST`), so the new image and the argument buffers are given back; `exec_lost` then ends the thread.
+
+What goes when the option becomes the only way: the in-place reap in `kill_next_group_member` for everything but an `execve`, and `must_finish` sections whose only purpose is that reap. A `must_finish` section that keeps a *signal* from cutting a sequence short stays.
+
 ### Reaping: wait4, waitid and the exit log
 
 `wait4`/`waitid` select by pid, any child, or process group (`WaitSel`), and by what changed (`WaitWhat`: exited, stopped, continued — `WUNTRACED`/`WCONTINUED`, `WEXITED`/`WSTOPPED`). They block on the poll wait-channel tagged `poll_class::WAIT` + the caller's tgid, rather than spinning; `log_exit` requests that wake on every exit.
@@ -112,7 +132,7 @@ The scheduler reaps a zombie's run-queue slot as soon as it can (only the owning
 
 `EXIT_LOG` has two parts. Unconsumed process records go to a pool of `MAX_PROCESSES` slots that is never overwritten; a record leaves it only when a waiter consumes it. Thread exits and records that are already consumed go to a 256-entry ring, which only `get_exit_code` reads. Until 2026-10-12 everything shared that one ring, and a burst of more than 256 exits before the parent's `wait4` overwrote unconsumed records. A parallel build does this easily, because each rustc exits with a dozen threads. The parent's `wait4` then returned `ECHILD` for a child that had exited normally, and cargo reported "could not execute process". Unwaited records count toward the process limit, so a parent that never waits gets `EAGAIN` from `fork` before the pool can fill. A parent whose `SIGCHLD` is `SIG_IGN` or has `SA_NOCLDWAIT` gets its children reaped at exit, as on Linux, so its records are born consumed. When a parent dies, `reparent_children` hands its unwaited records to init, together with its live children. `procmax`'s `burst` case covers this path: 400 children that each start two threads all exit before any `wait4`. A zombie whose slot is already recycled is still a zombie to userspace while its record sits in the pool: `pidfd_open`/`pidfd_send_signal` and pidfd readiness (`process_exit_state`) look its pid up there, and `setpgid` into a group whose only member is such a zombie finds the group through the record's `pgid` (`exit_logged_pgid`). Both lookups walk the pool's occupancy bitmap (`ExitLog::any_pending`), so they cost the number of unwaited zombies.
 
-Wait status encoding (`ExitStatus::wait_status`): a normal exit is `(code & 0xff) << 8`; a signal death puts `signo` in the low seven bits. `WCOREDUMP`'s 0x80 bit is deliberately never set — there is no core-dump path, and reporting a dump that was not written sends shells ("(core dumped)") and CI harnesses looking for a file that does not exist. `waitid`'s `si_code`/`si_status` are derived from the same `ExitStatus`, never by hand; they used to disagree (`si_code` was hardcoded to `CLD_EXITED`).
+Wait status encoding (`ExitStatus::wait_status`): a normal exit is `(code & 0xff) << 8`; a signal death puts `signo` in the low seven bits. `WCOREDUMP`'s 0x80 bit is set when a [core file](signals.md#core-files) was written (`si_code` is then `CLD_DUMPED`). `waitid`'s `si_code`/`si_status` are derived from the same `ExitStatus`, never by hand; they used to disagree (`si_code` was hardcoded to `CLD_EXITED`).
 
 ### pidfds
 
@@ -221,13 +241,13 @@ Several races between a non-leader `execve` (which de-threads the group), a fata
 - **The claim is made in the deciding hold.** `claim_fatal_signal_locked` runs in the `RUN_QUEUE` hold that dequeues a default-kill signal (`check_and_deliver_signals`) and in the hold in which `fault_signal` decides a user fault gets no handler. Either that thread owns the group exit and a racing exec loses its claim and dies, or a non-leader exec already owns it and the signal becomes the exec's `forced_exit`.
 - **A `tgkill` at a sibling the de-thread already marked `group_killed`** with a default-kill signal goes to the exec's owner instead of being lost.
 - **`clone`/`fork` checks for a group exit in the hold that enqueues the child**, like Linux's `copy_process` returning `-ERESTARTNOINTR` on a pending fatal signal. Without it a second `clone` in flight while another thread exec'd joined the group after the sibling kill loop had looked past it, and the exec finished with a thread of the old image still running.
-- Guards: `killmt proclife` (`exec_kill`, `exec_exit`, `exec_sibterm`, `exec_sibfault`) in the regress suite.
+- **What an exec holds outside the process is in its `Task`**: the private descriptor table with the file and the pin of a memory file (`sched::exec_kept_swap`), as the address space being filled (`exec_image_swap`). The reaper cannot sleep, so it queues them for `drain_map_holds` (every 100 ms, and at every umount).
+- Guards: `killmt proclife` (`exec_kill`, `exec_exit`, `exec_sibterm`, `exec_sibfault`, `exec_umount`) in the regress suite.
 
 ## Limitations and open work
 
 - **At most 64 threads in the system can have a descriptor table of their own** (`unshare(CLONE_FILES)`, `CLOSE_RANGE_UNSHARE`, `CLONE_FILES` without `CLONE_THREAD`; `sched::fdkey`); the next `unshare` gets ENOMEM. The table goes with its last user: a thread that a group kill removes while it runs on a CPU cannot close it, so the killer does (`drop_tables_left`), and an `execve` by such a thread keeps it for the new image. A table that others share is copied while the caller still names it (`fd_copy_own`, `FD_RENAME`), so it cannot be closed or change its key during the copy.
 - The non-leader `execve` takeover window is closed for fatal signals (above); what remains open is only the ordinary race that a group exit begun elsewhere in the same instant fails the exec with the signal, which is Linux's behaviour too.
-- No core dumps.
 
 ## Code and tests
 

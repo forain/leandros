@@ -3323,7 +3323,8 @@ pub struct NetStack {
     /// down (FIN not yet out, or not yet acknowledged), each with the
     /// tick after which it is dropped regardless. `reap_orphans` removes
     /// them once smoltcp reaches Closed or TimeWait.
-    pub orphans: alloc::vec::Vec<(SocketHandle, u64)>,
+    /// The last one: the user whose it was (`resetq`).
+    pub orphans: alloc::vec::Vec<(SocketHandle, u64, u32)>,
     /// Aborted TCP sockets without an owner whose RST has not left yet.
     resets: resetq::ResetQ,
     /// Sockets freed by their owner while pinned by a ring reservation:
@@ -3438,7 +3439,7 @@ impl NetStack {
     /// next sends.
     pub fn orphan(&mut self, h: SocketHandle) {
         if self.orphans.try_reserve(1).is_ok() {
-            self.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+            self.orphans.push((h, sched::ticks() + ORPHAN_TICKS, sched::ns::charged_uid()));
         } else {
             self.icmp_peeked.remove(&h);
             self.remove_socket(h);
@@ -3452,9 +3453,12 @@ impl NetStack {
 
     /// End the connection of a TCP socket that nobody owns any more with a
     /// reset. The socket goes at once when there is none to send, else after it.
-    fn reset_socket(&mut self, h: SocketHandle) {
+    /// It counts for the caller's user.
+    fn reset_socket(&mut self, h: SocketHandle) { self.reset_socket_of(h, sched::ns::charged_uid()) }
+
+    fn reset_socket_of(&mut self, h: SocketHandle, uid: u32) {
         let sends = self.socket_set.try_get_mut::<tcp::Socket>(h).is_some_and(resetq::abort);
-        if !sends || !self.resets.push(h, sched::ticks()) { self.remove_socket(h); }
+        if !sends || !self.resets.push(h, sched::ticks(), uid) { self.remove_socket(h); }
     }
 }
 
@@ -3848,16 +3852,16 @@ fn reap_orphans(s: &mut NetStack) {
     // a peer that will never read.
     let mut i = 0;
     while i < s.orphans.len() {
-        let h = s.orphans[i].0;
+        let (h, _, uid) = s.orphans[i];
         let unread = s.socket_set.try_get::<tcp::Socket>(h).is_some_and(|t|
             matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0);
-        if unread { s.orphans.swap_remove(i); s.reset_socket(h); } else { i += 1; }
+        if unread { s.orphans.swap_remove(i); s.reset_socket_of(h, uid); } else { i += 1; }
     }
     let set = &mut s.socket_set;
     let dead = &mut s.pinned_dead;
     let tap = &mut s.lo_tap;
     let is_lo = s.loopback_dev.is_some();
-    s.orphans.retain(|&(h, deadline)| {
+    s.orphans.retain(|&(h, deadline, _)| {
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
                 Some(t) => matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait),

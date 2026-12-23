@@ -36,6 +36,8 @@ pub mod context;
 pub mod caps;
 pub mod fsctx;
 pub mod held;
+pub mod killunwind;
+pub mod coredump;
 pub mod ns;
 pub mod cgcpu;
 pub mod cgweight;
@@ -52,6 +54,7 @@ pub mod wakestat;
 pub mod pcsample;
 pub mod sysacct;
 pub mod runqueue;
+pub mod rt;
 pub mod ring;
 pub mod signal;
 pub mod random;
@@ -86,11 +89,11 @@ pub mod slot;
 pub mod cpuq;
 pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 
-pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread};
+pub use clone::{fork_current, fork_current_with, ForkOpts, ChildStart, clone_thread, parent_of_caller};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
 pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
-pub use futex::{futex_has_waiters, futex_pi_queued, futex_pi_leave, futex_pi_taken, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_has_waiters, futex_pi_queued, futex_pi_leave, futex_pi_taken, futex_pi_owner_gone, owner_execs as futex_owner_execs, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -198,33 +201,29 @@ impl ExitStatus {
     /// `WIFEXITED(s)` is `(s & 0x7f) == 0` and `WIFSIGNALED(s)` is
     /// `((s & 0x7f) + 1) >> 1 > 0`.
     ///
-    /// `WCOREDUMP`'s 0x80 bit is deliberately **never** set: it means "a core
-    /// file was produced", and this kernel has no core-dump path at all. A
-    /// process that reports a dump it did not write sends every consumer
-    /// (shells printing "(core dumped)", CI harnesses collecting artifacts)
-    /// looking for a file that does not exist. Revisit only if core dumping
-    /// is ever implemented.
+    /// `WCOREDUMP`'s 0x80 bit means "a core file was produced"; it is bit 7
+    /// of `term_signal` too (`coredump::DUMPED`), set once the file is there.
     pub fn wait_status(&self) -> i32 {
         if self.term_signal != 0 {
-            (self.term_signal & 0x7f) as i32
+            self.term_signal as i32
         } else {
             (self.code & 0xff) << 8
         }
     }
 
-    /// `siginfo_t.si_code` for the SIGCHLD report: `CLD_EXITED` (1) or
-    /// `CLD_KILLED` (2). A `waitid` caller that switches on `si_code` instead
+    /// `siginfo_t.si_code` for the SIGCHLD report: `CLD_EXITED` (1),
+    /// `CLD_KILLED` (2) or `CLD_DUMPED` (3). A `waitid` caller that switches on `si_code` instead
     /// of decoding the packed status must reach the same verdict as
     /// `wait_status()` — the two used to disagree, `si_code` being hardcoded
     /// to CLD_EXITED.
     pub fn si_code(&self) -> i32 {
-        if self.term_signal != 0 { 2 } else { 1 }
+        if self.term_signal & coredump::DUMPED != 0 { 3 } else if self.term_signal != 0 { 2 } else { 1 }
     }
 
     /// `siginfo_t.si_status`: the exit code for a normal exit (matching
     /// `WEXITSTATUS`), the signal number for a kill (matching `WTERMSIG`).
     pub fn si_status(&self) -> i32 {
-        if self.term_signal != 0 { self.term_signal as i32 } else { self.code & 0xff }
+        if self.term_signal != 0 { (self.term_signal & !coredump::DUMPED) as i32 } else { self.code & 0xff }
     }
 }
 
@@ -2047,6 +2046,38 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
     }
 }
 
+/// The calling thread `me` of `tgid` has claimed the group for its execve: the children of all other threads become its own, and
+/// each that asked for PR_SET_PDEATHSIG gets its signal, as when those threads exit one by one (Linux `de_thread`). None of
+/// them can fork any more (`group_exiting_locked`). Done before the kill: a member that is removed has no say in it.
+fn exec_takes_children(me: Pid, tgid: Pid) {
+    const BATCH: usize = 32;
+    loop {
+        // The children of one thread at a time: the signal comes from that one.
+        let (mut kids, mut nk, mut from) = ([0 as Pid; BATCH], 0usize, 0 as Pid);
+        let mut pdeath = [(0 as Pid, 0u64, 0u8, 0 as ns::NsId); BATCH];
+        let mut npd = 0usize;
+        let sender;
+        {
+            let mut rq = RUN_QUEUE.lock();
+            for i in rq.child_slots(tgid) {
+                let Some(t) = rq.get_mut(i) else { continue };
+                if t.ppid == me || t.tgid == tgid || (from != 0 && t.ppid != from) { continue; }
+                if nk == BATCH { break; }
+                from = t.ppid;
+                t.ppid = me;
+                kids[nk] = t.pid; nk += 1;
+                rq.note_ppid(i);
+            }
+            if nk == 0 { return; }
+            sender = cred::Dying::of(&rq, from);
+            collect_pdeath(&rq, sender.as_ref(), &kids[..nk], &mut pdeath, &mut npd);
+        }
+        for &(child, start, sig, tn) in &pdeath[..npd] {
+            if let Some(s) = &sender { let _ = deliver_signal_to(child, start, sig as u32, s.info(tn)); }
+        }
+    }
+}
+
 /// Every live thread of the processes in `kids` that set PR_SET_PDEATHSIG
 /// contributes `(tgid, its start time, sig, its pid namespace)`; Linux sends one
 /// process-directed signal per such thread, if the dying parent may send it.
@@ -2838,22 +2869,48 @@ fn same_thread(rq: &RunQueue, tgid: Pid, tid: Pid, start_ns: u64) -> bool {
 /// `deliver_signal`, if `ok` answers 0 in the same hold of RUN_QUEUE; else its errno. A number that was looked up in an earlier hold may
 /// belong to somebody else by now.
 pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
+    let killed;
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let e = ok(&rq);
         if e != 0 { return e; }
         let r = post_signal_thread(&mut rq, pid, signo, info);
         if r.1 { sync_flush(&mut rq); }
+        killed = r.0 == 0 && begin_fatal(&mut rq, pid, signo, true);
         r
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
+    if killed { wake_group(tgid_of(pid), Wake::Sender); }
     // A signalfd registered in this tgid may be parked in epoll_wait, and a
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
     // readiness edge for them (RUN_QUEUE is released above). Tagged, not a
     // broadcast — see `signal_wake_tag`.
     wake_poll_key(signal_wake_key(tgid_of(pid)));
     ret
+}
+
+/// `signo` has been queued for thread `pid` (`directed`) or for its process. If its action ends the process, that happens now
+/// (Linux `complete_signal`), not once some thread gets to its return to user mode; it may be waiting for a disk. A signal that
+/// Linux dumps core for is left to the thread that takes it. False: nothing to do; for instance, every thread is in `exit()`
+/// already and the process ends with the status it has. The caller wakes the threads (`wake_group`) after the hold. Under
+/// RUN_QUEUE.
+fn begin_fatal(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, directed: bool) -> bool {
+    if !killunwind::on() || !signal::default_terminates(signo) { return false; }
+    let kill = signo == signal::SIGKILL;
+    let bit = 1u64 << (signo - 1);
+    let Some(tgid) = rq.find_pid(pid).filter(|t| !t.kthread).map(|t| t.tgid) else { return false };
+    let Some(l) = rq.find_pid(tgid) else { return false };
+    if tgid == 1 || l.group_dying != 0 { return false; }
+    if !kill && (signal::SIG_COREDUMP & bit != 0 || l.signal_actions[(signo - 1) as usize].handler != 0 || pidns::is_ns_init(l)) {
+        return false;
+    }
+    let takes = |t: &Task| can_take_signal(t) && (kill || t.signal_mask & bit == 0);
+    // SIGKILL ends the process wherever it was sent.
+    let taker = if directed && !kill { rq.find_pid(pid).filter(|t| takes(t)).map(|t| t.pid) }
+        else { rq.thread_slots(tgid).find_map(|i| rq.get(i).filter(|t| takes(t)).map(|t| t.pid)) };
+    let Some(taker) = taker else { return false };
+    matches!(claim_group_exit_locked(rq, taker, Some((128 + signo as i32, signo))), GroupExitClaim::Owner { .. })
 }
 
 /// What a signal posted to thread group `tgid` wakes on the poll channel: the
@@ -3012,7 +3069,7 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
 /// terminate/core, unblocked) aimed at a thread the owner has *already*
 /// marked dead (`group_killed`) is redirected the same way. That thread never
 /// returns to user space, and the de-thread's hand-on
-/// (`kill_next_group_member_except`) read its pending set when it marked it,
+/// (`kill_next_group_member`) read its pending set when it marked it,
 /// so the signal was dropped while tgkill() reported success. Linux's
 /// complete_signal group-exits on it at send time.
 fn sigkill_target(rq: &runqueue::RunQueue, pid: Pid, signo: u32) -> Pid {
@@ -3204,6 +3261,7 @@ pub fn freeze_group(tgid: Pid) {
     let mut kick: [Option<usize>; MAX_CPUS] = [None; MAX_CPUS];
     {
         let mut rq = RUN_QUEUE.lock();
+        if rq.group_dying(tgid) { return; }
         let mut n = 0;
         for i in rq.thread_slots(tgid) {
             let park = match rq.get_mut(i) {
@@ -3324,16 +3382,19 @@ impl ProcRef {
 /// See [`deliver_thread_when`].
 pub(crate) fn deliver_process_when(tgid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     if signo == 0 || signo > 64 { return -22; }
+    let killed;
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let e = ok(&rq);
         if e != 0 { return e; }
         let r = post_signal_process(&mut rq, tgid, signo, info);
         if r.1 { sync_flush(&mut rq); }
+        killed = r.0 == 0 && begin_fatal(&mut rq, tgid, signo, false);
         r
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
+    if killed { wake_group(tgid, Wake::Sender); }
     // Wake any signalfd poller / sigwaiter in the target tgid (RUN_QUEUE
     // released above). Tagged, see `signal_wake_tag`.
     wake_poll_key(signal_wake_key(tgid));
@@ -4193,7 +4254,6 @@ pub fn get_nice_for(target: NiceTarget) -> Option<i8> {
 /// so renicing cannot be abused to mint a fresh lag credit.
 pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
     let nice = nice.clamp(-20, 19);
-    let weight = task::nice_to_weight(nice);
     let mut rq = RUN_QUEUE.lock();
     let mut found = false;
     for i in rq.live_slots() {
@@ -4201,7 +4261,7 @@ pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
         if !is_match { continue; }
         if let Some(t) = rq.get_mut(i) {
             t.priority = nice;
-            t.weight   = weight;
+            t.weight   = t.sched.weight(nice);
             found = true;
         }
         rq.place_home(i);
@@ -4896,6 +4956,8 @@ pub mod poll_class {
     pub const CHRDEV: u32 = 33;
     /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
     pub const SYSVIPC: u32 = 34;
+    /// The killer of a thread group, indexed by its tgid: a member has left its system call (`killunwind`).
+    pub const GROUP_EXIT: u32 = 35;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -6171,10 +6233,10 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
             };
             // Trap frame: the syscall entry stub switches to the kernel stack
             // top and pushes [ss, rsp, rflags, cs, rip] then the GPRs, so the
-            // UserFrame sits at top - SIZE. Only meaningful for a parked task.
+            // UserFrame sits at top - ON_STACK. Only meaningful for a parked task.
             if matches!(t.state, task::TaskState::Blocked) && t.on_cpu().is_none() && t.kernel_stack != 0 {
                 let top = t.kernel_stack + KERNEL_STACK_SIZE;
-                let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+                let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
                 #[cfg(target_arch = "x86_64")]
                 { out[n].urip = f.rip; out[n].ursp = f.rsp; }
                 #[cfg(target_arch = "aarch64")]
@@ -6212,7 +6274,7 @@ pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
         let t = match rq.get(i) { Some(t) => t, None => continue };
         if t.tgid != tgid || !matches!(t.state, task::TaskState::Blocked) || t.on_cpu().is_some() || t.kernel_stack == 0 { continue; }
         let top = t.kernel_stack + KERNEL_STACK_SIZE;
-        let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+        let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
         #[cfg(target_arch = "x86_64")]
         let (rip, sp) = (f.rip as usize, f.rsp as usize);
         #[cfg(target_arch = "aarch64")]
@@ -6297,6 +6359,17 @@ pub fn exec_image_swap(mut image: ExecImage) -> ExecImage {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { core::mem::swap(&mut t.exec_image, &mut image); }
     image
+}
+
+/// [`exec_kept_swap`]: the private descriptor table with the file the exec loads.
+pub const EXEC_TABLE: usize = 0;
+/// [`exec_kept_swap`]: the memory file that is to be the program.
+pub const EXEC_PIN: usize = 1;
+/// Keep `k` in the calling thread's `Task` during its exec, as [`exec_text_set`]; what was there comes back.
+pub fn exec_kept_swap(which: usize, mut k: Option<TaskKept>) -> Option<TaskKept> {
+    let pid = current_pid();
+    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { core::mem::swap(&mut t.exec_kept[which], &mut k); }
+    k
 }
 
 struct ExePaths {
@@ -7087,8 +7160,7 @@ pub fn process_clock(tgid: Pid, user: bool) -> Option<u64> {
         return Some(if user { user_of(group_cpu_sys(&rq, tgid)) } else { group_cpu_now(&rq, tgid) });
     }
     drop(rq);
-    let mut hit = None;
-    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed { hit = Some(e.own_cpu); true } else { false } });
+    let hit = EXIT_LOG.lock().pending_of(tgid).map(|e| e.own_cpu);
     hit.map(|t| if user { user_of(t) } else { t.0 })
 }
 
@@ -7256,7 +7328,7 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
                 && t.blocked_futex != 0 && t.kernel_stack != 0 {
                 fut = t.blocked_futex;
                 let top = t.kernel_stack + KERNEL_STACK_SIZE;
-                let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+                let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
                 #[cfg(target_arch = "x86_64")]
                 { urip = f.rip; ursp = f.rsp; }
                 #[cfg(target_arch = "aarch64")]
@@ -7415,7 +7487,7 @@ pub fn irq_window() {
 /// `sched_yield(2)`: mark the running task's dispatch as ending in a yield (the tick
 /// balance then treats it as light, `slot::SchedSlot::yl`) and give up the CPU.
 pub fn sched_yield_hint() {
-    if let Some(i) = current_slot_idx() { slot::slot(i).yl.store(2, Ordering::Relaxed); }
+    if let Some(i) = current_slot_idx() { slot::slot(i).yl.store(2, Ordering::Relaxed); rt::to_end(i); }
     yield_now("syscall_yield");
 }
 
@@ -7451,12 +7523,12 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
     may_dip: kalloc_may_dip,
-    dying: signal::fatal_signal_pending,
+    dying: killunwind::dying,
 };
 
 static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
     current: cgroup::current,
-    dying: signal::fatal_signal_pending,
+    dying: killunwind::dying,
     refused: |cg| { let _ = with_current_slot(|s| s.mem_refused.store(cg as u32, Ordering::Relaxed)); },
 };
 /// `memcg=1`: memory accounting and limits per cgroup.
@@ -7465,7 +7537,7 @@ pub fn memcg_init() -> bool { mm::memcg::init(&MEMCG_HOOKS) }
 /// May the running task take the last part of the memory reserve without waiting? Kernel threads: writing back and freeing
 /// what others wait for is their work. Tasks being killed: they give their memory back when they reach their end.
 fn kalloc_may_dip() -> bool {
-    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread) || signal::fatal_signal_pending()
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread) || killunwind::dying()
 }
 
 pub fn yield_now(reason: &str) {
@@ -8657,6 +8729,8 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
     let pid = current_pid();
     FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(false, Ordering::Relaxed);
     if pid == 0 { return false; }
+    // This fault's own, read before anything sleeps.
+    let fault_pc = FAULT_PC[unsafe { cpu_id() } % MAX_CPUS].load(Ordering::Relaxed);
 
     // Service the fault under the per-address-space lock, not RUN_QUEUE:
     // the fault path allocates and may copy a full page, easily tens of
@@ -8692,6 +8766,8 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
     // after relocking, so a concurrent munmap/MAP_FIXED/mprotect costs at
     // most a retried access.
     let plan = unsafe { (*as_ptr).plan_user_page_fault(addr, is_write) };
+    // A kill lets the thread finish the read or the wait below, as it does inside a system call.
+    let _mark = (!matches!(plan, mm::vmm::FaultPlan::Done(_))).then(killunwind::FaultMark::new);
     let outcome = match plan {
         mm::vmm::FaultPlan::Done(f) => {
             // minflt: counted under `busy`, so the address space is ours.
@@ -8849,8 +8925,11 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             // the same fault would come back forever. Bound that: the same task at
             // the same page failing again with frames available is retried a few
             // times, then fails like an OOM with nothing to kill.
-            // A page the limit of the task's cgroup refused: that cgroup's own OOM killer.
             let over = if mm::memcg::on() { with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0) } else { 0 };
+            // A killed thread that copies to or from user memory in the kernel gives the copy up (EFAULT) rather than wait for
+            // the memory its own end sets free.
+            if killunwind::on() && (quiet || uaccess::fixup(fault_pc).is_some()) && killunwind::leaving() { return false; }
+            // A page the limit refused: that cgroup's own OOM killer.
             if over != 0 {
                 if oom::on_memcg_oom(over as u16) { return true; }
             } else if !mm::buddy::below_reserve(64) {
@@ -9168,13 +9247,13 @@ pub fn dump_tasks() {
         // syscall, a fault or the tick — so a task spinning in a fault or
         // syscall loop shows that loop (printed as `last=`, since the task
         // may since have moved on). aarch64 only.
-        // x86_64: the same frame lives at top - UserFrame::SIZE (see task_rows).
+        // x86_64: the same frame lives at top - UserFrame::ON_STACK (see task_rows).
         // For a Running task it is its most recent kernel entry (syscall or
         // IRQ) — enough to place a userland busy loop.
         #[cfg(target_arch = "x86_64")]
         if t.kernel_stack != 0 && t.state != TaskState::Zombie && rq.find_pid(t.tgid).map_or(false, |l| l.address_space.is_some()) {
             let top = t.kernel_stack + KERNEL_STACK_SIZE;
-            let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+            let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
             print_str(if t.state == TaskState::Blocked { " pc=" } else { " last pc=" }); ph(f.rip as usize);
             print_str(" sp="); ph(f.rsp as usize);
             print_str(" rax="); ph(f.rax as usize);
@@ -9205,7 +9284,7 @@ pub fn dump_tasks() {
         }
         #[cfg(target_arch = "aarch64")]
         if t.kernel_stack != 0 && t.state != TaskState::Zombie && rq.find_pid(t.tgid).map_or(false, |l| l.address_space.is_some()) {
-            let frame = t.kernel_stack + KERNEL_STACK_SIZE - 288;
+            let frame = t.kernel_stack + KERNEL_STACK_SIZE - context::UserFrame::ON_STACK;
             let f = unsafe { &*(frame as *const crate::context::UserFrame) };
             print_str(if t.state == TaskState::Blocked { " pc=" } else { " last pc=" }); ph(f.elr_el1 as usize);
             print_str(" lr="); ph(f.x[30] as usize);
@@ -9505,7 +9584,7 @@ pub fn task_census() -> (usize, usize) {
 /// The process and task limits are checked again under the enqueue hold
 /// (`admit_locked`), which is what makes them exact; this early pass only
 /// spares a doomed fork its stack and address-space copy.
-pub fn fork_admission(new_process: bool) -> isize {
+pub fn fork_admission(new_process: bool, into: Option<cgroup::StartIn>) -> isize {
     // Memory first: a fork/thread that cannot be paid for from outside the
     // reserve is ENOMEM, not a panic in a later kernel allocation. Room for the
     // kernel stack, page tables and the first heap objects of a few forks racing.
@@ -9516,7 +9595,7 @@ pub fn fork_admission(new_process: bool) -> isize {
     let rq = lock_rq_room(TASKTAB_HEADROOM);
     if admit_locked(&rq, new_process) != 0 { return -11; }
     let Some(me) = rq.find_pid(pid) else { return 0 };
-    if cgroup::fork_check(me.cgroup) != 0 { return -11; }
+    if cgroup::fork_check(into.map_or(me.cgroup, |s| s.dst.slot())) != 0 { return -11; }
     if me.userns.id() == 0 && (me.caps[0] >> 21 & 1 != 0 || me.caps[0] >> 24 & 1 != 0) { return 0; }
     let uid = me.uid;
     let limit = rq.find_pid(me.tgid).map_or(task::RLIM_INFINITY, |l| l.rlimits[task::RLIMIT_NPROC][0]);
@@ -10037,9 +10116,15 @@ fn scheduler_run_loop() -> ! {
                         // for whatever wait it parked in); it parks for good
                         // at its return to user space and the killer's next
                         // round reaps it (`GroupKillStep::Deferred`).
-                        if t.state == TaskState::Zombie && t.group_killed && pinned {
-                            t.set_state(TaskState::Ready);
-                            percpu::pexit_bump();
+                        // The same for one that entered a system call after
+                        // the killer looked, when it is to leave it by itself.
+                        if t.state == TaskState::Zombie && t.group_killed {
+                            if pinned || killunwind::must_unwind_switched(t) {
+                                t.set_state(TaskState::Ready);
+                                percpu::pexit_bump();
+                            } else {
+                                killunwind::note_reaped(t, TaskState::Ready);
+                            }
                         }
                         if t.state == TaskState::Zombie && t.group_killed { killcheck::note_reap(t); }
                         if !t.stop_pending && !t.group_killed {
@@ -10370,18 +10455,24 @@ pub fn exit_group(code: i32) -> ! {
 fn exit_group_as(code: i32, signo: u32) -> ! {
     let pid = current_pid();
     errtrace_exit(pid, code, signo, "group");
-    let tgid = match claim_group_exit(pid) {
+    let tgid = match claim_group_exit(pid, Some((code, signo))) {
         GroupExitClaim::Owner { tgid } => tgid,
         GroupExitClaim::AlreadyDying => {
             forward_exit_to_owner(pid, code, signo);
             exit_dying_thread(code)
         }
     };
+    if RUN_QUEUE.lock().group_dying(tgid) {
+        // Linux: the threads are woken, each runs its own exit, and nobody waits. The last one does the process's part.
+        reparent_children(tgid);
+        wake_group(tgid, Wake::Exit);
+        exit(code)
+    }
     if signo != 0 && signo <= 64 {
         let mut rq = RUN_QUEUE.lock();
         for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
-                if t.tgid == tgid { t.term_signal = signo as u8; }
+                if t.tgid == tgid { t.term_signal = signo as u8 | t.term_signal & coredump::DUMPED; }
             }
         }
     }
@@ -10409,7 +10500,7 @@ fn forward_exit_to_owner(pid: Pid, code: i32, signo: u32) {
 fn forward_exit_to_owner_locked(rq: &mut runqueue::RunQueue, pid: Pid, code: i32, signo: u32) {
     let tgid = match rq.find_pid(pid) { Some(t) => t.tgid, None => return };
     let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(0);
-    if owner == 0 || owner == pid { return; }
+    if owner == 0 || owner == pid || rq.group_dying(tgid) { return; }
     if let Some(o) = rq.find_pid_mut(owner) {
         if o.forced_exit == 0 {
             o.forced_exit = (1u32 << 31) | ((signo & 0xff) << 8) | (code as u32 & 0xff);
@@ -10437,9 +10528,11 @@ enum GroupExitClaim {
 /// it. Each CPU takes no timer tick from then on; that is the `[WDOG]` wedge
 /// behind `kill -9` of a multithreaded process. The second thread must
 /// instead just stop, and let the owner's loop find it gone.
-fn claim_group_exit(pid: Pid) -> GroupExitClaim {
+///
+/// `end`: exit code and signal if the process ends, None for an `execve`.
+fn claim_group_exit(pid: Pid, end: Option<(i32, u32)>) -> GroupExitClaim {
     let mut rq = RUN_QUEUE.lock();
-    claim_group_exit_locked(&mut rq, pid)
+    claim_group_exit_locked(&mut rq, pid, end)
 }
 
 /// Lane killexec2: called by `check_and_deliver_signals` in the same RUN_QUEUE
@@ -10453,7 +10546,7 @@ fn claim_group_exit(pid: Pid) -> GroupExitClaim {
 /// the group exit (an exec racing it loses its claim and dies), or the owner
 /// is a non-leader exec and the kill is recorded on it before the lock drops.
 pub(crate) fn claim_fatal_signal_locked(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32) {
-    if let GroupExitClaim::AlreadyDying = claim_group_exit_locked(rq, pid) {
+    if let GroupExitClaim::AlreadyDying = claim_group_exit_locked(rq, pid, Some((128 + signo as i32, signo))) {
         forward_exit_to_owner_locked(rq, pid, 128 + signo as i32, signo);
     }
 }
@@ -10472,18 +10565,34 @@ pub(crate) fn claim_fatal_signal_locked(rq: &mut runqueue::RunQueue, pid: Pid, s
 /// signal, which de_thread's zap sends every other thread.
 pub(crate) fn group_exiting_locked(rq: &runqueue::RunQueue, pid: Pid) -> bool {
     let me = match rq.find_pid(pid) { Some(t) => t, None => return true };
-    if me.group_killed { return true; }
+    if me.group_killed || rq.group_dying(me.tgid) { return true; }
     let owner = rq.find_pid(me.tgid).map_or(0, |l| l.group_exit_owner);
     owner != 0 && owner != pid
 }
 
-fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid) -> GroupExitClaim {
+fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid, end: Option<(i32, u32)>) -> GroupExitClaim {
     let tgid = match rq.find_pid(pid) { Some(t) => t.tgid, None => return GroupExitClaim::AlreadyDying };
     let leader = match rq.find_pid_mut(tgid) { Some(l) => l, None => return GroupExitClaim::AlreadyDying };
-    if leader.group_exit_owner != 0 && leader.group_exit_owner != pid {
-        return GroupExitClaim::AlreadyDying;
+    let mark = end.filter(|_| killunwind::on() && leader.group_dying == 0);
+    let other = leader.group_exit_owner != 0 && leader.group_exit_owner != pid;
+    // With the option on, a kill or an exit wins against an `execve` that waits for its siblings: its loop sees the mark.
+    if other && mark.is_none() { return GroupExitClaim::AlreadyDying; }
+    // An `execve` in a process that was killed already.
+    if end.is_none() && leader.group_dying != 0 { return GroupExitClaim::AlreadyDying; }
+    if !other { leader.group_exit_owner = pid; }
+    if let Some((code, signo)) = mark {
+        // From here every thread that returns to user mode ends itself (`signal::deliver_pending_signals`); published in the
+        // hold that makes the claim, or a sibling could park for an owner that waits for nobody.
+        leader.group_dying = monotonic_ns().max(1);
+        leader.group_exit_code = code;
+        // Also for a leader that has ended before its threads.
+        leader.exit_code = code;
+        if (1..=64).contains(&signo) {
+            for i in rq.thread_slots(tgid) {
+                if let Some(t) = rq.get_mut(i) { t.term_signal = signo as u8; }
+            }
+        }
     }
-    leader.group_exit_owner = pid;
     // Every other thread must now see the owner on its way back to user
     // space (and park for the kill loop): wake its signal check.
     rq.sig_kick_group(tgid);
@@ -10499,10 +10608,21 @@ fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid) -> GroupExitCl
 /// acknowledgement — a bare IRQ-off spin here would deadlock the pair.
 fn run_group_kill(code: i32) {
     let tgid = tgid_of(current_pid());
-    let mut any = false;
     let mut deferred = DeferWait::new();
+    let any = run_group_kill_except(code, 0, &mut deferred);
+    deferred.done();
+    // An `execve` that lost: the others end themselves (`killunwind`) and still use what they have.
+    if RUN_QUEUE.lock().group_dying(tgid) { return; }
+    if any { run_group_settled(tgid); }
+    // After the holds: a socket that a dead thread still held would stay open.
+    drop_tables_left(tgid);
+}
+
+/// The loop of [`run_group_kill`]; it leaves the member `skip` alone (0 = none). Was there any other member?
+fn run_group_kill_except(code: i32, skip: Pid, deferred: &mut DeferWait) -> bool {
+    let mut any = false;
     loop {
-        match kill_next_group_member(code) {
+        match kill_next_group_member(code, skip) {
             GroupKillStep::Done        => break,
             GroupKillStep::Reaped(pid) => { run_exit_teardown(pid); irq_window(); }
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
@@ -10510,9 +10630,7 @@ fn run_group_kill(code: i32) {
         }
         any = true;
     }
-    if any { run_group_settled(tgid); }
-    // After the holds: a socket that a dead thread still held would stay open.
-    drop_tables_left(tgid);
+    any
 }
 
 /// The caller ended all other threads of group `tgid`. One that was running
@@ -10543,29 +10661,47 @@ fn run_own_table_hook(tid: Pid) {
 /// queue of filesystem requests — up to seconds on a slow USB stick — to get
 /// out, so the caller sleeps 1 ms per round instead of spinning, and says
 /// once every 5 s whom it is waiting for.
-struct DeferWait { since: u64, last_report: u64 }
+///
+/// With `killunwind` every member inside a system call is waited for, and they are woken again now and then: a wait that
+/// looks for the kill only before it goes to sleep misses the first time.
+struct DeferWait { start: u64, since: u64, last_report: u64, next_wake: u64, wake_gap: u64 }
 
 impl DeferWait {
-    fn new() -> Self { DeferWait { since: 0, last_report: 0 } }
+    fn new() -> Self { DeferWait { start: monotonic_ns(), since: 0, last_report: 0, next_wake: 0, wake_gap: 1_000_000 } }
+
+    /// The group kill is over.
+    fn done(&self) { killunwind::note_kill(monotonic_ns().saturating_sub(self.start), self.since != 0); }
 
     fn wait(&mut self, target: Pid) {
         let now = monotonic_ns();
         if self.since == 0 { self.since = now; self.last_report = now; wake_deferred_siblings(); }
+        if killunwind::on() && now >= self.next_wake {
+            wake_group(current_tgid(), Wake::Exec);
+            self.next_wake = now.saturating_add(self.wake_gap);
+            self.wake_gap = (self.wake_gap * 2).min(128_000_000);
+        }
         if now.saturating_sub(self.last_report) >= 5_000_000_000 {
             self.last_report = now;
             irqctx::raw_log("[EXIT] pid "); irqctx::raw_dec(current_pid() as u64);
             irqctx::raw_log(": waiting "); irqctx::raw_dec(now.saturating_sub(self.since) / 1_000_000);
             irqctx::raw_log(" ms for thread "); irqctx::raw_dec(target as u64);
             irqctx::raw_log(" to leave the kernel (");
-            let (locks, node) = RUN_QUEUE.lock().find_pid(target).map_or((0, false), |t| (ksync::klocks_held(t), ksync::wait_node_linked(t)));
+            let (locks, node, call) = RUN_QUEUE.lock().find_pid(target)
+                .map_or((0, false, None), |t| (ksync::klocks_held(t), ksync::wait_node_linked(t), killunwind::syscall_of(t)));
             irqctx::raw_dec(locks as u64);
             irqctx::raw_log(" sleeping lock(s) held/queued");
             if node { irqctx::raw_log(", asleep on a semaphore or wait queue"); }
+            if let Some(nr) = call { irqctx::raw_log(", system call "); irqctx::raw_dec(nr as u64); }
             irqctx::raw_log(")\n");
         }
         let deadline = now.saturating_add(1_000_000);
         if irqctx::can_sleep() {
-            block_on_poll_prepare_masked(deadline, POLL_MASK_TIMED_ONLY);
+            // A member that has left its system call says so (`park_for_group_exit`).
+            if killunwind::on() {
+                block_on_poll_prepare_tag(deadline, &PollTag::keyed(&[poll_key(poll_class::GROUP_EXIT, current_tgid())], 0));
+            } else {
+                block_on_poll_prepare_masked(deadline, POLL_MASK_TIMED_ONLY);
+            }
             if monotonic_ns() >= deadline { block_on_poll_cancel(); } else { block_on_poll_commit(); }
         } else {
             while monotonic_ns() < deadline { irq_window(); core::hint::spin_loop(); }
@@ -10595,13 +10731,82 @@ fn wake_deferred_siblings() {
     if woke { wake_up_an_idle_cpu(); }
 }
 
+/// Members [`wake_group`] looks at in one RUN_QUEUE hold.
+const WAKE_SLICE: usize = 256;
+
+/// Who calls [`wake_group`].
+#[derive(Clone, Copy, PartialEq)]
+enum Wake {
+    /// The sender of a fatal signal. It may hold a spinlock that an interrupt handler takes: no interrupt windows.
+    Sender,
+    /// The thread that ends the process.
+    Exit,
+    /// An `execve` that waits: only those inside the kernel, its loop takes the others where they are. Comes back until all are
+    /// out, so that one missed here is woken the next time.
+    Exec,
+}
+
+/// Make the other threads of `tgid` run, so that they leave their system calls (`killunwind`): a sleeping or stopped one is made
+/// ready, the CPU of a running one is kicked (it may be in user mode or in a KVM guest). `WAKE_SLICE` of them in one hold.
+fn wake_group(tgid: Pid, who: Wake) {
+    let me = current_pid();
+    // Where the next slice starts: a thread not looked at yet. It is still asleep as a rule, so the list is walked once.
+    let mut from: Option<(usize, Pid)> = None;
+    loop {
+        let (mut seen, mut woken) = (0usize, 0usize);
+        let mut more = false;
+        let mut kick = [false; MAX_CPUS];
+        {
+            let mut rq = RUN_QUEUE.lock();
+            let resume = from.take().map(|(i, pid)| (i, rq.get(i).map_or(false, |t| t.pid == pid && t.tgid == tgid)));
+            let walk = match resume {
+                Some((i, true)) => rq.thread_slots_from(i),
+                // It has left. An `execve` comes back anyway; the others start again, and the marks skip those done.
+                Some((_, false)) if who == Wake::Exec => return,
+                _ => rq.thread_slots(tgid),
+            };
+            for i in walk {
+                let Some(t) = rq.get_mut(i) else { continue };
+                if seen == WAKE_SLICE { more = true; from = Some((i, t.pid)); break; }
+                if t.pid == me || t.state == TaskState::Zombie { continue; }
+                if who == Wake::Exec {
+                    seen += 1;
+                    if !killunwind::must_unwind(t) { continue; }
+                } else {
+                    // Once for each thread of a dying process, whoever calls and however often.
+                    if t.exiting || slot::slot(i).kill_woken.swap(true, Ordering::Relaxed) { continue; }
+                    seen += 1;
+                }
+                // A stop or a freeze does not hold a dying thread (Linux: SIGKILL wakes both).
+                t.stop_pending = false;
+                t.frozen = false;
+                match t.state {
+                    TaskState::Stopped => { t.set_state(TaskState::Ready); signal::clear_block_fields(t); woken += 1; }
+                    TaskState::Blocked => { t.set_state(TaskState::Ready); woken += 1; }
+                    _ => if let Some(c) = t.on_cpu() { if c < MAX_CPUS { kick[c] = true; } }
+                }
+            }
+        }
+        if woken > 0 { killunwind::note_woken(woken); wake_up_an_idle_cpu(); }
+        for (c, &k) in kick.iter().enumerate() { if k { trigger_preempt(c); } }
+        if !more { return; }
+        if who == Wake::Sender { mm::paging::tlb_service_pending(); } else { irq_window(); }
+    }
+}
+
 /// Terminate the calling thread because its group is already being torn
 /// down by another thread (see [`claim_group_exit`]). Parks the thread off
 /// the CPU; the owner's loop reaps it (or takes over its pid). No fd teardown, no
 /// `clear_child_tid`, no SIGCHLD: those are process-level and the owner
 /// does them exactly once.
 fn exit_dying_thread(code: i32) -> ! {
-    let _ = code;
+    let tgid = current_tgid();
+    if RUN_QUEUE.lock().group_dying(tgid) {
+        // Whoever marked the group may not have woken the others: a fatal signal is marked where it is dequeued, and if an
+        // `execve` owned the group by then, the caller's own claim comes here. Threads woken before are not woken again.
+        wake_group(tgid, Wake::Exit);
+        exit(code)
+    }
     {
         let mut rq = RUN_QUEUE.lock();
         if let Some(t) = rq.find_pid_mut(current_pid()) {
@@ -10634,8 +10839,13 @@ fn exit_dying_thread(code: i32) -> ! {
 /// is immutable, so a signal recorded afterwards would be lost for exactly
 /// the members that died first.
 pub fn exit_group_signal(signo: u32) -> ! {
+    coredump::before_exit(signo);
     exit_group_as(128 + signo as i32, signo)
 }
+
+/// [`exit_group_signal`] without a core file: in the middle of kernel code that cannot go on (it may hold sleeping locks), or
+/// after an exception entry that saved no `UserFrame`.
+pub fn exit_group_signal_in_kernel(signo: u32) -> ! { exit_group_as(128 + signo as i32, signo) }
 
 /// POSIX `execve` thread-group teardown ("de-thread"): terminate **every other
 /// thread** in the calling thread's group, then make the caller the sole
@@ -10673,14 +10883,20 @@ pub fn exit_group_signal(signo: u32) -> ! {
 /// side table and this CPU's cached tgid still said "old leader" until the
 /// next dispatch, and once they caught up the new image found an empty fd
 /// table under its new key. See [`take_over_leader`] for the exchange.
-pub fn dethread_current_group() {
+///
+/// False: the process is dying instead, by a sibling that was faster. The
+/// caller gives back what it holds and returns from its system call; the
+/// thread ends there ([`exec_lost`]).
+#[must_use]
+pub fn dethread_current_group() -> bool {
     let pid = current_pid();
     // An execve racing a fatal signal on a sibling: the process is dying,
     // so the exec never happens — this thread dies with the rest.
-    let tgid = match claim_group_exit(pid) {
+    let tgid = match claim_group_exit(pid, None) {
         GroupExitClaim::Owner { tgid } => tgid,
-        GroupExitClaim::AlreadyDying => exit_dying_thread(0),
+        GroupExitClaim::AlreadyDying => return false,
     };
+    if thread_count(tgid) > 1 { exec_takes_children(pid, tgid); }
     prof::stamp(51);
     if pid == tgid {
         run_group_kill(0);
@@ -10688,25 +10904,19 @@ pub fn dethread_current_group() {
         {
             let mut rq = RUN_QUEUE.lock();
             if let Some(t) = rq.find_pid_mut(pid) {
+                // Killed while it waited (`killunwind`).
+                if t.group_dying != 0 { return false; }
                 // The caller lives on as a single-thread group and is not exiting.
                 t.group_exit_owner = 0;
             }
         }
-        exit_if_forced();
-        return;
+        return !forced_exit_pending();
     }
     // Non-leader: every *other* sibling first, the leader last — its Task
     // carries the process-level state the caller inherits in the exchange,
     // and it must still be there when that happens.
     let mut deferred = DeferWait::new();
-    loop {
-        match kill_next_group_member_except(0, tgid) {
-            GroupKillStep::Done        => break,
-            GroupKillStep::Reaped(p)   => { run_exit_teardown(p); irq_window(); }
-            GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
-            GroupKillStep::Deferred(t) => deferred.wait(t),
-        }
-    }
+    run_group_kill_except(0, tgid, &mut deferred);
     loop {
         match take_over_leader(pid, tgid) {
             GroupKillStep::Done        => break,
@@ -10715,16 +10925,30 @@ pub fn dethread_current_group() {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    deferred.done();
+    // Killed while it waited (`killunwind`), or right after: threads that end themselves still use what they have.
+    if RUN_QUEUE.lock().group_dying(current_tgid()) { return false; }
     run_group_settled(tgid);
     drop_tables_left(tgid);
-    exit_if_forced();
+    !forced_exit_pending()
 }
 
-/// End of a de-thread: if a sibling ended the process while this thread
-/// owned the group for its exec (`forward_exit_to_owner`), the process dies
-/// now, with that sibling's status, instead of the exec completing — Linux's
-/// `de_thread` failing on `signal_group_exit`. The caller is the group's only
-/// thread and its leader here, and still on the old image.
+/// Did a sibling end the process while this thread owned the group for its exec (`forward_exit_to_owner`)?
+fn forced_exit_pending() -> bool {
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.forced_exit != 0)
+}
+
+/// End of an exec that [`dethread_current_group`] refused, once the exec has
+/// let go of everything: the process dies now, with the status of the sibling
+/// that ended it, instead of the exec completing — Linux's `de_thread` failing
+/// on `signal_group_exit`. The caller is the group's only thread and its
+/// leader here, and still on the old image; or its group is another thread's
+/// to end, and it parks for that one.
+pub fn exec_lost() -> ! {
+    exit_if_forced();
+    exit_dying_thread(0)
+}
+
 fn exit_if_forced() {
     let f = {
         let mut rq = RUN_QUEUE.lock();
@@ -10770,6 +10994,8 @@ fn exit_if_forced() {
 fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     let cpu = unsafe { cpu_id() };
     let mut rq = RUN_QUEUE.lock();
+    // The process was killed: the `execve` is off (`dethread_current_group` looks again).
+    if rq.group_dying(tgid) { return GroupKillStep::Done; }
     let me_idx = match rq.find_pid_idx(pid) { Some(i) => i, None => return GroupKillStep::Done };
     let lidx = match rq.find_pid_idx(tgid) {
         Some(i) => i,
@@ -10810,6 +11036,8 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // sleeping lock is not taken over in place (see `GroupKillStep::Deferred`).
     if let Some(l) = rq.get(lidx) {
         if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
+        // Nor one inside a system call that it is to leave by itself.
+        if killunwind::must_unwind(l) { return GroupKillStep::Deferred(l.pid); }
     }
     let was = rq.get(lidx).map_or(TaskState::Zombie, |l| l.state);
     let had_vfork = {
@@ -10836,11 +11064,12 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             return GroupKillStep::Kicking;
         }
         // As in `kill_next_group_member`: it may have run since the look above.
-        if was != TaskState::Zombie && ksync::pinned(leader) {
+        if was != TaskState::Zombie && (ksync::pinned(leader) || killunwind::must_unwind(leader)) {
             leader.set_state(TaskState::Ready);
             return GroupKillStep::Deferred(tgid);
         }
         killcheck::note_reap(leader);
+        killunwind::note_reaped(leader, was);
         leader.exit_code = 0;
         core::mem::replace(&mut leader.vfork_pending, false)
     };
@@ -11004,11 +11233,13 @@ pub fn exit(code: i32) -> ! {
     // and parks for its loop. Turning itself into a Zombie here made a
     // leader's exit during an exec takeover a *process* exit: the parent was
     // told the process died, and the exec'd image lost its pid.
-    let (tgid, last, woke, resumed) = {
+    let (tgid, last, code, dying_ns, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let tgid = rq.find_pid(pid).map(|t| t.tgid).unwrap_or(pid);
+        // The process ends as a whole and nobody loops over its threads: go on, with its exit code.
+        let (dying, code) = rq.find_pid(tgid).filter(|l| l.group_dying != 0).map_or((0, code), |l| (l.group_dying, l.group_exit_code));
         let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(0);
-        if owner != 0 && owner != pid {
+        if owner != 0 && owner != pid && dying == 0 {
             drop(rq);
             signal::park_for_group_exit();
         }
@@ -11023,10 +11254,11 @@ pub fn exit(code: i32) -> ! {
             }
         }
         // From here on nobody picks this thread for a signal; what it was
-        // already picked for goes to a thread that stays.
-        let (woke, resumed) = if last { (false, None) } else { hand_on_signals(&mut rq, pid, tgid) };
+        // already picked for goes to a thread that stays. In a dying group every
+        // thread has been told already.
+        let (woke, resumed) = if last || dying != 0 { (false, None) } else { hand_on_signals(&mut rq, pid, tgid) };
         if woke { sync_flush(&mut rq); }
-        (tgid, last, woke, resumed)
+        (tgid, last, code, dying, woke, resumed)
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
@@ -11077,6 +11309,8 @@ pub fn exit(code: i32) -> ! {
 
     let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
+        // The process can have been ended as a whole since the look above.
+        let code = if killunwind::ever_on() { rq.find_pid(tgid).filter(|l| l.group_dying != 0).map_or(code, |l| l.group_exit_code) } else { code };
         let (uid, had_vfork) = match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.set_state(TaskState::Zombie);
@@ -11135,6 +11369,7 @@ pub fn exit(code: i32) -> ! {
     }
     // Release the /proc/self/exe side-table slot when the process leader dies.
     if last { clear_exe_path(tgid); sysacct::free_tgid(tgid); }
+    if last && dying_ns != 0 { killunwind::note_kill(monotonic_ns().saturating_sub(dying_ns), false); }
     clear_comm(pid);
     // Hand this process's children to init. `exit_group` already did this
     // with the whole group live; a second pass finds nothing and is harmless.
@@ -11168,13 +11403,14 @@ pub fn exit(code: i32) -> ! {
     // that rarer case is paid by the next tick. `log_exit` backs both.
     let pidfd_key = poll_key(poll_class::PIDFD, tgid);
     if pid == tgid { wake_poll_key(pidfd_key); } else { request_poll_wake_key(pidfd_key); }
-    // A leader that leaves before its threads isn't reaped for long.
-    futex::owner_died(pid);
     // A sleeping lock above may have parked this task Blocked and woken it
     // Ready: re-assert Zombie so the dispatch loop reaps it at this switch-out.
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         if t.state != TaskState::Zombie { t.set_state(TaskState::Zombie); }
     }
+    // A leader that leaves before its threads isn't reaped for long. As a zombie for good: a waiter that is woken here and still
+    // sees a live owner goes back to sleep, and nobody would tell it again.
+    futex::owner_died(pid);
     if asfree::any_armed() { asfree::leader_delay(pid, tgid); }
     yield_now("exit");
     loop { core::hint::spin_loop(); }
@@ -11431,20 +11667,21 @@ pub enum GroupKillStep {
 /// / [`exit_group`]), in a loop until it returns `Done`, *then* `exit` for
 /// the caller — that ordering guarantees every sibling has actually stopped
 /// running (not merely been asked to) before the last reference drops.
-pub fn kill_next_group_member(exit_code: i32) -> GroupKillStep {
-    kill_next_group_member_except(exit_code, 0)
-}
-
-/// [`kill_next_group_member`] that leaves the member `skip` alone (0 = none).
-/// A non-leader `execve` uses it to reap every sibling *except* the leader,
-/// whose slot it takes over afterwards (see [`take_over_leader`]).
-fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
+///
+/// The member `skip` is left alone (0 = none): a non-leader `execve` reaps
+/// every sibling *except* the leader, whose slot it takes over afterwards
+/// (see [`take_over_leader`]). With `sched.killunwind=1` only an `execve`
+/// comes here, and a member inside a system call is not reaped but waited for
+/// (`Deferred`) until it has left it.
+fn kill_next_group_member(exit_code: i32, skip: Pid) -> GroupKillStep {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     let tgid = match rq.find_pid(pid) {
         Some(t) => t.tgid,
         None => return GroupKillStep::Done,
     };
+    // Every member ends itself (`killunwind`); an `execve` that waits here has lost.
+    if rq.group_dying(tgid) { return GroupKillStep::Done; }
 
     // Lane loginhang: a member holding (or queued for) a sleeping kernel lock
     // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. A Ready member
@@ -11475,6 +11712,10 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
                     if deferred == 0 { deferred = t.pid; }
                     continue;
                 }
+                if killunwind::must_unwind(t) {
+                    if deferred == 0 { deferred = t.pid; }
+                    continue;
+                }
                 if t.pid == tgid { leader = Some(i); continue; }
                 target = Some(i);
                 break;
@@ -11495,13 +11736,14 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
         let was = t.state;
         t.set_state(TaskState::Zombie);
         if t.on_cpu().is_none() {
-            // Nobody can pick it any more. It may have run since the look above, taken a lock and been switched out.
-            // One that was a Zombie has ended and must not run again (its count can be another pid's).
-            if was != TaskState::Zombie && ksync::pinned(t) {
+            // Nobody can pick it any more. It may have run since the look above, taken a lock or entered a system call, and
+            // been switched out. One that was a Zombie has ended and must not run again.
+            if was != TaskState::Zombie && (ksync::pinned(t) || killunwind::must_unwind(t)) {
                 t.set_state(TaskState::Ready);
                 return GroupKillStep::Deferred(t.pid);
             }
             killcheck::note_reap(t);
+            killunwind::note_reaped(t, was);
         }
         t.group_killed = true;
         t.exit_code = exit_code;

@@ -458,7 +458,7 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
         for sid in 0..MAX_STACKS as Sid {
             let mut handles: Vec<SocketHandle> = Vec::new();
             match stack_for(sid).as_ref() {
-                Some(s) if handles.try_reserve_exact(s.orphans.len()).is_ok() => handles.extend(s.orphans.iter().map(|&(h, _)| h)),
+                Some(s) if handles.try_reserve_exact(s.orphans.len()).is_ok() => handles.extend(s.orphans.iter().map(|&(h, ..)| h)),
                 Some(_) => { w.0.set_oom(); return; }
                 None => continue,
             }

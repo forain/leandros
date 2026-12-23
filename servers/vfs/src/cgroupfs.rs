@@ -357,6 +357,21 @@ fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
     Some((q, p))
 }
 
+/// May the calling thread start a child in the cgroup `k`? The rights are those of a write of its number to `cgroup.procs`
+/// there (Linux `cgroup_css_set_fork`). ENODEV, EACCES, ENOENT (outside of its cgroup namespace), EBUSY.
+pub fn start_in(k: CgKey) -> Result<cgroup::StartIn, isize> {
+    let pid = sched::current_pid();
+    let Some(held) = k.hold() else { return Err(-19) };
+    let (src, dst) = (cgroup::current(), held.id());
+    let by = crate::cred_of(pid);
+    let may = |cg| may_write(&by, file_owner(cg, F::Procs));
+    if !may(dst) || !may(cgroup::common_ancestor(src, dst)) { return Err(-13); }
+    let root = view_root(pid);
+    if !cgroup::in_subtree(src, root) || !cgroup::in_subtree(dst, root) { return Err(-2); }
+    if dst != 0 && cgroup::subtree_control(dst) != 0 { return Err(-16); }
+    Ok(cgroup::StartIn { src, dst: k })
+}
+
 /// A write of `data` by `pid` to the control file `c` was opened as; 0 or -errno. `by` opened it: every right asked here is
 /// that process's as it was then, whoever writes (Linux `of->file->f_cred`). `pid` only says what the numbers in `data` mean.
 pub fn write(pid: u32, by: &xattr::Cred, c: Ctl, data: &[u8]) -> isize {

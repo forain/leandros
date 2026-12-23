@@ -92,7 +92,7 @@ pub(crate) enum SnapSet {
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
     Cgroup(crate::cgroupfs::Ctl),
-    Hvs, DrmHold, Timer, AsFree, CallTrace,
+    Hvs, DrmHold, Timer, AsFree, KillUnwind, CallTrace,
 }
 
 type XattrArena = [u8; xattr::TMP_XATTR_ARENA];

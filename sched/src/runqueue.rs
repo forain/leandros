@@ -372,6 +372,11 @@ impl RunQueue {
     #[inline]
     pub fn thread_slots(&self, tgid: Pid) -> RingWalk { self.walk(RingKind::Thread, tgid) }
 
+    /// The rest of a [`Self::thread_slots`] walk, from slot `i` on, which must
+    /// hold a thread of the group.
+    #[inline]
+    pub fn thread_slots_from(&self, i: usize) -> RingWalk { RingWalk { kind: RingKind::Thread, at: Some(i) } }
+
     /// Slots of the child processes of `tgid`, oldest first, whichever of its
     /// threads forked them.
     #[inline]
@@ -687,9 +692,11 @@ impl RunQueue {
         let home = g.cpu();
         let aff = s.aff.load(Ordering::Relaxed);
         let target = match prefer {
-            Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) => c,
+            Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) && !crate::cpuq::is_held(c) => c,
             _ => Self::select_cpu(home, aff),
         };
+        let prio = s.rt.load(Ordering::Relaxed);
+        let target = if prio == 0 { target } else { crate::rt::to_end(idx); crate::rt::cpu_for(target, aff, prio) };
         let src_ref = g.wake_ref(idx);
         if target != home {
             drop(g);
@@ -711,6 +718,8 @@ impl RunQueue {
         crate::prof::ctr(if prefer.is_some() { if target == unsafe { crate::cpu_id() } { 0 } else { 1 } } else { 2 });
         if target != unsafe { crate::cpu_id() } && crate::cpu_is_idle(target) {
             crate::prof::ctr(4);
+            *kicks |= 1u64 << target;
+        } else if prio != 0 && crate::rt::runs_below(target, prio) {
             *kicks |= 1u64 << target;
         }
     }
@@ -789,6 +798,31 @@ impl RunQueue {
         s.w_base.store(w.max(1), Ordering::Relaxed);
         s.weight.store(crate::cgweight::effective(w, s.m_cg.load(Ordering::Relaxed)), Ordering::Relaxed);
         crate::slot::place(idx, g.place_floor());
+    }
+
+    /// Task `idx` has another policy (`Task::sched`, TASKS held): its queue learns of it, and its CPU picks again.
+    pub fn repolicy(&mut self, idx: usize) {
+        let Some((p, w)) = self.tasks[idx].as_deref().map(|t| (t.sched, t.weight)) else { return };
+        let s = &crate::slot::SCHED[idx];
+        let mut g = crate::cpuq::lock_slot(idx);
+        let was = s.rt.load(Ordering::Relaxed);
+        let (rt, rr) = p.slot();
+        // Nothing that the queue knows of has changed: the task keeps its place, or the call would be a way to a better one.
+        if rt == was && (rr != 0) == (s.rr.load(Ordering::Relaxed) != 0) && w.max(1) == s.w_base.load(Ordering::Relaxed) { return; }
+        let queued = g.remove(idx);
+        s.rt.store(rt, Ordering::Relaxed);
+        s.rr.store(rr, Ordering::Relaxed);
+        s.rt_seq.store(0, Ordering::Relaxed);
+        s.w_base.store(w.max(1), Ordering::Relaxed);
+        s.weight.store(crate::cgweight::effective(w, s.m_cg.load(Ordering::Relaxed)), Ordering::Relaxed);
+        // Back in the fair class: the time it had before the others is not held against it.
+        if was != 0 && rt == 0 { s.vr.store(g.place_floor(), Ordering::Relaxed); }
+        crate::slot::place(idx, g.place_floor());
+        if queued { g.insert(idx); }
+        let (c, runs) = (g.cpu(), s.on_cpu.load(Ordering::Acquire));
+        drop(g);
+        if runs != 0 { if was > rt { crate::trigger_preempt(runs as usize - 1); } }
+        else if queued && rt != 0 && crate::rt::runs_below(c, rt) { crate::trigger_preempt(c); }
     }
 
     /// Rule R4 for a caller that must know the outcome: under TASKS and the
@@ -922,6 +956,28 @@ impl RunQueue {
         }
     }
 
+    /// Is thread group `tgid` ending with every thread running its own exit (`killunwind`)?
+    #[inline]
+    pub fn group_dying(&self, tgid: Pid) -> bool { self.find_pid(tgid).map_or(false, |l| l.group_dying != 0) }
+
+    /// The task in `idx` has just been marked Blocked on `port` by itself. If its process was killed after the wait looked for a
+    /// kill, the wake of the kill came too early: this sleep returns at once, as `schedule()` does on Linux for a sleeper with a
+    /// signal. Until the task has been told of the kill (`killunwind::note_looked`), and at most `KILL_WAKES` times, or a wait
+    /// that never looks would spin. The sleeping locks are left out: they look after their prepare step, or not at all.
+    fn end_wait_if_dying(&mut self, idx: usize, port: u32) {
+        const KILL_WAKES: u8 = 16;
+        if !crate::killunwind::ever_on() || port == crate::KWAIT_CHANNEL { return; }
+        let Some(t) = self.get(idx) else { return };
+        if t.exiting || t.sig_hint.load(Ordering::Relaxed) == 0 || !self.group_dying(t.tgid) { return; }
+        // Writing the core file: only a SIGKILL ends its waits (`coredump`).
+        if self.find_pid(t.tgid).is_some_and(|l| crate::coredump::is_dumper(l, t.pid)) { return; }
+        let seen = &crate::slot::SCHED[idx].kill_seen;
+        let n = seen.load(Ordering::Relaxed);
+        if n >= KILL_WAKES { return; }
+        seen.store(n + 1, Ordering::Relaxed);
+        if let Some(t) = self.get_mut(idx) { t.set_state(TaskState::Ready); }
+    }
+
     /// Block the task with `pid`, recording the port it is waiting on.
     pub fn block_on_port(&mut self, pid: Pid, port: u32) {
         // IPC/generic waiters are woken by an untagged `unblock_port`; register
@@ -955,6 +1011,7 @@ impl RunQueue {
             task.poll_nfp      = 0;
             task.poll_nx       = 0;
         }
+        self.end_wait_if_dying(idx, port);
     }
 
     /// `block_on_port_until` with the exact-key refinement of `mask` (see
@@ -998,6 +1055,7 @@ impl RunQueue {
             self.pk_kb[idx] = 0;
         }
         self.wx_sync(idx);
+        self.end_wait_if_dying(idx, port);
     }
 
     /// Start listening (see `crate::poll_listen_begin`); returns the new id.
@@ -1177,6 +1235,7 @@ impl RunQueue {
             t.poll_nx       = t.listen.nx;
             t.listen.parked = true;
         }
+        self.end_wait_if_dying(idx, port);
         crate::ListenPark::Parked
     }
 

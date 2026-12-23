@@ -196,6 +196,8 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
+| `sched.killunwind=` | `0` | `1`: a thread killed inside a system call leaves it by itself and gives back what the call held, instead of being freed where it sleeps | [processes](processes.md#threads-killed-inside-a-system-call) |
+| `sched.rt=` | `0` | `1`: SCHED_FIFO, SCHED_RR and SCHED_IDLE have an effect; they are kept and reported either way | [scheduler](scheduler.md#scheduling-policies) |
 | `sched.prof=` | `0` | `1` enables per-path profiling counters | [scheduler](scheduler.md) |
 | `tlb.ipicast=` | `1` | `0` sends one shootdown IPI per CPU instead of one per x2APIC cluster | [arch-x86_64](arch-x86_64.md) |
 | `tlb.off=N` | `0` | TLB-shootdown experiment selector (test aid) | [memory](memory.md) |

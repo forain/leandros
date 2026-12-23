@@ -61,6 +61,17 @@
  *                        the signal per parent *thread* exit (leader too),
  *                        from any thread of the child, exactly once on the
  *                        last thread's raw exit (real-time signal, counted)
+ *   pdeathsig_exec / _exec_thread
+ *                        execve ends the thread that forked the child: once
+ *   core_dump            a crash with RLIMIT_CORE set leaves an ELF core file
+ *                        with every thread's registers and the memory; none
+ *                        with limit 0, for a process that is not dumpable and
+ *                        for SIGTERM; WCOREDUMP and CLD_DUMPED say which
+ *   core_pattern         %p, %s, %e and %% in the name            [root]
+ *   sched_policy         policy, priority and reset-on-fork are kept, inherited
+ *                        and reported; sched_setattr / sched_getattr  [root]
+ *   sched_rt             a FIFO thread runs before a fair one on its CPU, and
+ *                        leaves it a part (boot option sched.rt=1)    [root]
  *   stop_leaderless      SIGSTOP/SIGCONT of a child whose leader pthread_exited:
  *                        WUNTRACED/WCONTINUED + SIGCHLD CLD_STOPPED/CONTINUED
  *   stop_thread_sigchld  a worker thread takes SIGTSTP: the parent (not the
@@ -74,6 +85,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -1499,6 +1511,317 @@ static void pdeathsig_once(void) {
     if (nr < 4) { fail(n, "only %d reports", nr); return; }
     if (r[3].got != 1) { fail(n, "got %d (want exactly 1)", r[3].got); return; }
     pass(n);
+}
+
+/* exec: an execve ends the other threads. The child of such a thread gets the signal, once; the child of the thread that
+ * execs does not. With `from_thread` a thread execs and the main thread's child is the one to be told. */
+static volatile int pd_e_kids;
+static void pd_e_fork(int wfd) {
+    fflush(stdout);
+    if (fork() == 0) pd_child(wfd, SIGRTMIN + 4, 1, 6, 100);
+    __atomic_add_fetch(&pd_e_kids, 1, __ATOMIC_SEQ_CST);
+}
+static void pd_e_exec(void) {
+    while (__atomic_load_n(&pd_e_kids, __ATOMIC_SEQ_CST) != 2) usleep(1000);
+    usleep(100000); /* the children arm first */
+    execl("/proc/self/exe", "proctest", "--sleep", (char *)NULL);
+    _exit(1);
+}
+static int pd_e_fd[2];
+static int pd_e_thread_execs;
+static void *pd_e_worker(void *a) {
+    (void)a;
+    pd_e_fork(pd_e_fd[pd_e_thread_execs ? 0 : 1]);
+    if (pd_e_thread_execs) pd_e_exec();
+    for (;;) pause();
+}
+static void pdeathsig_exec(int from_thread) {
+    const char *n = from_thread ? "pdeathsig_exec_thread" : "pdeathsig_exec";
+    int own[2], other[2];
+    if (pipe2(own, O_CLOEXEC) || pipe2(other, O_CLOEXEC)) { fail(n, "pipe"); return; }
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        close(own[0]); close(other[0]);
+        pd_e_kids = 0;
+        pd_e_thread_execs = from_thread;
+        pd_e_fd[0] = own[1]; pd_e_fd[1] = other[1];
+        pthread_t t;
+        pthread_create(&t, NULL, pd_e_worker, NULL);
+        pd_e_fork(pd_e_fd[from_thread ? 1 : 0]);
+        if (!from_thread) pd_e_exec();
+        for (;;) pause();
+    }
+    close(own[1]); close(other[1]);
+    struct pdrec a[6], b[6];
+    int na = pd_read(own[0], a, 6), nb = pd_read(other[0], b, 6);
+    close(own[0]); close(other[0]);
+    kill(p, SIGKILL);
+    wait_for(p, 10000, 0);
+    if (na < 6 || nb < 6) { fail(n, "only %d and %d reports", na, nb); return; }
+    if (b[5].got != 1) { fail(n, "the ended thread's child got %d (want 1)", b[5].got); return; }
+    if (a[5].got != 0) { fail(n, "the exec'ing thread's child got %d (want 0)", a[5].got); return; }
+    if (a[5].ppid != p || b[5].ppid != p) { fail(n, "parents %d and %d, not %d", a[5].ppid, b[5].ppid, (int)p); return; }
+    pass(n);
+}
+
+/* ---- core files */
+#define CORE_MAGIC 0x636f7265c0de5a5aull
+static volatile uint64_t core_word = 0;
+static void *core_idle(void *a) { (void)a; for (;;) pause(); }
+static void *core_spin(void *a) { volatile unsigned long *n = a; for (;;) ++*n; }
+
+/* A child in `dir` that ends by `sig` (0: a bad store) with RLIMIT_CORE `lim`; its wait status, or -1. `secret`: where it
+ * put a page with MADV_DONTDUMP. */
+static int core_child(const char *dir, int sig, rlim_t lim, int dumpable, uintptr_t *secret, siginfo_t *si, pid_t *who) {
+    int fd[2];
+    if (pipe2(fd, O_CLOEXEC)) return -1;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        struct rlimit r;
+        if (chdir(dir) || getrlimit(RLIMIT_CORE, &r)) _exit(90);
+        r.rlim_cur = lim;
+        if (setrlimit(RLIMIT_CORE, &r)) _exit(91);
+        prctl(PR_SET_DUMPABLE, dumpable);
+        core_word = CORE_MAGIC;
+        uint64_t *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (s == MAP_FAILED || madvise(s, 4096, MADV_DONTDUMP)) _exit(92);
+        s[0] = ~CORE_MAGIC;
+        /* Much address space that nobody touches: it costs nothing in the file. */
+        if (mmap(NULL, 1ul << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) == MAP_FAILED) _exit(93);
+        uintptr_t at = (uintptr_t)s;
+        if (write(fd[1], &at, sizeof at) != sizeof at) _exit(94);
+        static unsigned long spun;
+        pthread_t t;
+        pthread_create(&t, NULL, core_idle, NULL);
+        pthread_create(&t, NULL, core_spin, &spun);
+        while (!*(volatile unsigned long *)&spun) usleep(1000);
+        signal(sig ? sig : SIGSEGV, SIG_DFL);
+        if (sig) raise(sig); else *(volatile int *)8 = 1;
+        _exit(95);
+    }
+    close(fd[1]);
+    uintptr_t at = 0;
+    if (read(fd[0], &at, sizeof at) != sizeof at) at = 0;
+    close(fd[0]);
+    if (secret) *secret = at;
+    if (who) *who = p;
+    int ms = 0, st;
+    memset(si, 0, sizeof *si);
+    while (ms < 60000 && waitid(P_PID, p, si, WEXITED | WNOWAIT | WNOHANG) == 0 && si->si_pid == 0) { usleep(10000); ms += 10; }
+    if (si->si_pid == 0) kill(p, SIGKILL);
+    return waitpid(p, &st, 0) == p && si->si_pid ? st : -1;
+}
+
+/* The word at `va` in the core file, or 0: not in it. */
+static uint64_t core_at(int fd, const Elf64_Ehdr *e, uintptr_t va) {
+    for (int i = 0; i < e->e_phnum; i++) {
+        Elf64_Phdr h;
+        uint64_t w = 0;
+        if (pread(fd, &h, sizeof h, e->e_phoff + (off_t)i * sizeof h) != sizeof h) return 0;
+        if (h.p_type != PT_LOAD || va < h.p_vaddr || va + 8 > h.p_vaddr + h.p_filesz) continue;
+        return pread(fd, &w, 8, h.p_offset + (va - h.p_vaddr)) == 8 ? w : 0;
+    }
+    return 0;
+}
+
+static void core_dump(void) {
+    const char *n = "core_dump";
+    char dir[] = "/tmp/coreXXXXXX", path[64];
+    char pat[8] = "";
+    int f = open("/proc/sys/kernel/core_pattern", O_RDONLY);
+    if (f < 0 || read(f, pat, 7) < 4) { if (f >= 0) close(f); skip(n, "no core_pattern"); return; }
+    close(f);
+    if (strcmp(pat, "core\n")) { skip(n, "core_pattern is not \"core\""); return; }
+    if (!mkdtemp(dir)) { fail(n, "mkdtemp: %s", strerror(errno)); return; }
+    snprintf(path, sizeof path, "%s/core", dir);
+    siginfo_t si;
+    char why[160] = "";
+    static const struct { int sig; rlim_t lim; int dumpable; } none[] = {
+        { SIGABRT, 0, 1 }, { SIGABRT, RLIM_INFINITY, 0 }, { SIGTERM, RLIM_INFINITY, 1 } };
+    for (int i = 0; i < 3 && !*why; i++) {
+        int st = core_child(dir, none[i].sig, none[i].lim, none[i].dumpable, NULL, &si, NULL);
+        if (st != none[i].sig || si.si_code != CLD_KILLED) snprintf(why, sizeof why, "case %d: status %#x code %d", i, st, si.si_code);
+        else if (access(path, F_OK) == 0) snprintf(why, sizeof why, "case %d left a file", i);
+    }
+    static char notes[1 << 20];
+    static const int sigs[] = { 0, SIGABRT };
+    for (int i = 0; i < 2 && !*why; i++) {
+        int want = sigs[i] ? sigs[i] : SIGSEGV, fd = -1;
+        uintptr_t secret = 0;
+        int st = core_child(dir, sigs[i], RLIM_INFINITY, 1, &secret, &si, NULL);
+        struct stat s;
+        Elf64_Ehdr e;
+        Elf64_Phdr h;
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != want || !WCOREDUMP(st) || si.si_code != CLD_DUMPED || si.si_status != want)
+            snprintf(why, sizeof why, "signal %d: status %#x code %d status %d", want, st, si.si_code, si.si_status);
+        else if ((fd = open(path, O_RDONLY)) < 0 || fstat(fd, &s)) snprintf(why, sizeof why, "no file: %s", strerror(errno));
+        else if ((s.st_mode & 07777) != 0600 || s.st_uid != geteuid()) snprintf(why, sizeof why, "mode %o uid %d", s.st_mode, (int)s.st_uid);
+        else if (pread(fd, &e, sizeof e, 0) != sizeof e || memcmp(e.e_ident, ELFMAG, 4) || e.e_type != ET_CORE || e.e_phnum < 3
+                 || pread(fd, &h, sizeof h, e.e_phoff) != sizeof h || h.p_type != PT_NOTE || h.p_filesz > sizeof notes
+                 || pread(fd, notes, h.p_filesz, h.p_offset) != (ssize_t)h.p_filesz) snprintf(why, sizeof why, "not a core file");
+        else {
+            int regs = 0, fp = 0, info = 0, aux = 0, files = 0, sig0 = 0;
+            for (size_t o = 0; o + 12 <= h.p_filesz;) {
+                Elf64_Nhdr *x = (void *)(notes + o);
+                char *d = notes + o + 12 + ((x->n_namesz + 3) & ~3u);
+                if (x->n_type == NT_PRSTATUS) { if (!regs++) memcpy(&sig0, d, 4); }
+                else if (x->n_type == NT_PRFPREG) fp++;
+                else if (x->n_type == NT_AUXV) aux++;
+                else if (x->n_type == 0x53494749) memcpy(&info, d, 4);
+                else if (x->n_type == 0x46494c45) files++;
+                o += 12 + ((x->n_namesz + 3) & ~3u) + ((x->n_descsz + 3) & ~3u);
+            }
+            if (regs != 3 || fp != 3 || sig0 != want || info != want || aux != 1 || files != 1)
+                snprintf(why, sizeof why, "notes: regs %d fp %d signals %d %d auxv %d files %d", regs, fp, sig0, info, aux, files);
+            else if (core_at(fd, &e, (uintptr_t)&core_word) != CORE_MAGIC) snprintf(why, sizeof why, "the memory is not in it");
+            else if (!secret || core_at(fd, &e, secret)) snprintf(why, sizeof why, "MADV_DONTDUMP memory is in it");
+            else if (s.st_blocks > (64 << 20) / 512) snprintf(why, sizeof why, "%lld blocks", (long long)s.st_blocks);
+        }
+        if (fd >= 0) close(fd);
+        /* The second file takes the place of the first. */
+    }
+    unlink(path);
+    if (rmdir(dir) && !*why) snprintf(why, sizeof why, "rmdir: %s", strerror(errno));
+    if (*why) fail(n, "%s", why); else pass(n);
+}
+
+static void core_pattern(void) {
+    const char *n = "core_pattern", *f = "/proc/sys/kernel/core_pattern";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    char old[160] = "", dir[] = "/tmp/corepXXXXXX", name[200], want[200];
+    int fd = open(f, O_RDWR);
+    ssize_t l = fd < 0 ? -1 : read(fd, old, sizeof old - 1);
+    if (l <= 0) { if (fd >= 0) close(fd); skip(n, "no core_pattern"); return; }
+    if (!mkdtemp(dir)) { close(fd); fail(n, "mkdtemp: %s", strerror(errno)); return; }
+    int w = snprintf(name, sizeof name, "%s/%%e.%%s.%%p%%%%", dir);
+    siginfo_t si;
+    pid_t p = 0;
+    int ok = pwrite(fd, name, w, 0) == w, st = ok ? core_child("/", SIGQUIT, RLIM_INFINITY, 1, NULL, &si, &p) : -1;
+    if (pwrite(fd, old, l, 0) != l) fail(n, "the old pattern could not be set again");
+    close(fd);
+    snprintf(want, sizeof want, "%s/proctest.%d.%d%%", dir, SIGQUIT, (int)p);
+    int there = unlink(want) == 0;
+    if (rmdir(dir) || !ok || !there || !WCOREDUMP(st)) fail(n, "set %d, status %#x, file %s: %s", ok, st, want, there ? "there" : "missing");
+    else pass(n);
+}
+
+/* ---- scheduling policies. Raw calls: musl's wrappers only return ENOSYS. */
+struct sattr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t dl[3]; uint32_t util[2]; uint64_t more; };
+
+static int set_policy(int policy, int prio) { return syscall(SYS_sched_setscheduler, 0, policy, &prio); }
+
+/* Fields 18 (priority), 19 (nice), 40 (rt_priority), 41 (policy) of our stat. */
+static int stat_sched(int v[4]) {
+    char b[1024], *p;
+    int fd = open("/proc/self/stat", O_RDONLY);
+    ssize_t l = fd < 0 ? -1 : read(fd, b, sizeof b - 1);
+    if (fd >= 0) close(fd);
+    if (l <= 0) return -1;
+    b[l] = 0;
+    if (!(p = strrchr(b, ')'))) return -1;
+    p++;
+    for (int f = 3, k = 0; f <= 41; f++) {
+        if (!(p = strchr(p, ' '))) return -1;
+        p++;
+        if (f == 18 || f == 19 || f == 40 || f == 41) v[k++] = atoi(p);
+    }
+    return 0;
+}
+
+static int sched_policy_child(void) {
+    int prio = -1, v[4], st;
+    struct sattr a;
+    struct timespec ts;
+    if (syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER) return 1;
+    if (set_policy(SCHED_FIFO, 0) != -1 || errno != EINVAL) return 2;
+    if (set_policy(SCHED_OTHER, 1) != -1 || errno != EINVAL) return 3;
+    if (set_policy(SCHED_RR | 0x40000000, 7)) return 4;
+    if (syscall(SYS_sched_getscheduler, 0) != (SCHED_RR | 0x40000000)) return 5;
+    if (syscall(SYS_sched_getparam, 0, &prio) || prio != 7) return 6;
+    if (syscall(SYS_sched_rr_get_interval, 0, &ts) || ts.tv_sec || ts.tv_nsec != 100000000) return 7;
+    if (stat_sched(v) || v[0] != -8 || v[1] != 0 || v[2] != 7 || v[3] != SCHED_RR) return 8;
+    /* Reset on fork: the child is an ordinary one. */
+    pid_t p = fork();
+    if (p == 0) _exit(syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER);
+    if (p < 0 || waitpid(p, &st, 0) != p || st) return 9;
+    /* sched_setparam changes the priority alone. */
+    prio = 9;
+    if (syscall(SYS_sched_setparam, 0, &prio) || syscall(SYS_sched_getscheduler, 0) != (SCHED_RR | 0x40000000)) return 10;
+    if (set_policy(SCHED_FIFO, 3)) return 11;
+    p = fork();
+    if (p == 0) _exit(syscall(SYS_sched_getscheduler, 0) != SCHED_FIFO || syscall(SYS_sched_getparam, 0, &prio) || prio != 3);
+    if (p < 0 || waitpid(p, &st, 0) != p || st) return 12;
+    memset(&a, 0xff, sizeof a);
+    if (syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) || a.size != 56 || a.policy != SCHED_FIFO || a.flags || a.prio != 3 || a.nice) return 13;
+    a = (struct sattr){ .size = 48, .policy = SCHED_BATCH, .nice = 5 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0)) return 14;
+    if (stat_sched(v) || v[0] != 25 || v[1] != 5 || v[2] || v[3] != SCHED_BATCH) return 15;
+    /* 8: keep the policy. */
+    a = (struct sattr){ .size = 48, .policy = SCHED_FIFO, .flags = 8, .nice = 6 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0) || syscall(SYS_sched_getscheduler, 0) != SCHED_BATCH) return 16;
+    if (syscall(SYS_sched_getattr, 0, &a, 48, 0) || a.size != 48 || a.nice != 6) return 17;
+    a = (struct sattr){ .size = sizeof a, .more = 1 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0) != -1 || errno != E2BIG || a.size < 48) return 18;
+    if (syscall(SYS_sched_getattr, 0, &a, 40, 0) != -1 || errno != EINVAL) return 19;
+    /* Without rights: a real-time policy may be left, not taken. */
+    struct rlimit none = { 0, 0 };
+    if (set_policy(SCHED_FIFO, 2) || setrlimit(RLIMIT_RTPRIO, &none) || setresuid(65534, 65534, 65534)) return 20;
+    if (set_policy(SCHED_FIFO, 1)) return 21;
+    if (set_policy(SCHED_FIFO, 2) != -1 || errno != EPERM) return 22;
+    if (set_policy(SCHED_OTHER, 0)) return 23;
+    if (set_policy(SCHED_RR, 1) != -1 || errno != EPERM) return 24;
+    return 0;
+}
+
+static void sched_policy(void) {
+    const char *n = "sched_policy";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int st = -1;
+    pid_t p = fork();
+    if (p == 0) _exit(sched_policy_child());
+    if (p < 0 || waitpid(p, &st, 0) != p) fail(n, "fork: %s", strerror(errno));
+    else if (st) fail(n, "status %#x, step %d", st, WEXITSTATUS(st));
+    else pass(n);
+}
+
+static void sched_rt(void) {
+    const char *n = "sched_rt";
+    static char b[1 << 16];
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    size_t l = 0;
+    int fd = open("/proc/rqhold", O_RDONLY);
+    for (ssize_t r; fd >= 0 && l < sizeof b - 1 && (r = read(fd, b + l, sizeof b - 1 - l)) > 0;) l += r;
+    if (fd >= 0) close(fd);
+    b[l] = 0;
+    if (!strstr(b, " rt 1 ")) { skip(n, "sched.rt is off"); return; }
+    cpu_set_t was, one;
+    if (sched_getaffinity(0, sizeof was, &was)) { fail(n, "sched_getaffinity: %s", strerror(errno)); return; }
+    int cpu = CPU_SETSIZE - 1;
+    while (cpu > 0 && !CPU_ISSET(cpu, &was)) cpu--;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    /* Two spinners on one CPU for 3 s: 0 fair, 1 FIFO. */
+    volatile unsigned long *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (c == MAP_FAILED) { fail(n, "mmap: %s", strerror(errno)); return; }
+    pid_t p[2];
+    for (int i = 0; i < 2; i++) {
+        p[i] = fork();
+        if (p[i]) continue;
+        if (sched_setaffinity(0, sizeof one, &one) || (i && set_policy(SCHED_FIFO, 10))) _exit(1);
+        struct timespec t;
+        for (;;) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); c[i * 8] = t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+    }
+    sleep(1);
+    unsigned long a0 = c[0], a1 = c[8];
+    sleep(3);
+    unsigned long d0 = c[0] - a0, d1 = c[8] - a1;
+    for (int i = 0; i < 2; i++) if (p[i] > 0) { kill(p[i], SIGKILL); waitpid(p[i], NULL, 0); }
+    munmap((void *)c, 4096);
+    /* 95 to 5, with room for a busy host. */
+    if (d1 < 4 * d0 || d0 == 0) fail(n, "in 3 s the fair one ran %lu ms, the FIFO one %lu ms", d0, d1);
+    else pass(n);
 }
 
 /* ---- stop/continue reports of a child whose leader pthread_exited (L5.12a) */
@@ -3216,6 +3539,12 @@ int main(int argc, char **argv) {
     pdeathsig_chain();
     pdeathsig_child_thread();
     pdeathsig_once();
+    pdeathsig_exec(0);
+    pdeathsig_exec(1);
+    core_dump();
+    core_pattern();
+    sched_policy();
+    sched_rt();
     stop_leaderless();
     stop_thread_sigchld();
     clone_fs_threads(dirs[0]);

@@ -1210,6 +1210,8 @@ pub fn mark_memfd(pid: u32, fd: usize, name: &[u8], made: &[u8], seals: u32) {
 pub struct ExeRef { idx: usize, served: Option<(u32, u64)>, name: [u8; 32], nlen: usize, live: bool }
 
 impl ExeRef {
+    /// What names the pin for [`exe_unpin`]: (mount port or `u32::MAX`, open-file slot or tmpfs slot).
+    pub fn raw(&self) -> (u32, u64) { self.served.unwrap_or((u32::MAX, self.idx as u64)) }
     /// The exe path string, "/memfd:<name> (deleted)".
     pub fn path(&self) -> alloc::vec::Vec<u8> {
         let mut v = alloc::vec::Vec::from(&b"/memfd:"[..]);
@@ -1221,12 +1223,17 @@ impl ExeRef {
 impl Drop for ExeRef {
     fn drop(&mut self) {
         if self.live {
-            if let Some((port, fid)) = self.served { fscore::fast::close_file(port, fid); return; }
-            TMP_FDREFS[self.idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
-                |n| Some(n.saturating_sub(1))).ok();
-            tmp_release_ephemeral(self.idx);
+            let (port, id) = self.raw();
+            exe_unpin(port, id);
         }
     }
+}
+/// Give back the pin that [`ExeRef::raw`] named.
+pub fn exe_unpin(port: u32, id: u64) {
+    if port != u32::MAX { fscore::fast::close_file(port, id); return; }
+    TMP_FDREFS[id as usize].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
+        |n| Some(n.saturating_sub(1))).ok();
+    tmp_release_ephemeral(id as usize);
 }
 
 static EXE_PINS: spin::Mutex<[Option<(u32, ExeRef)>; 16]> =
@@ -4272,7 +4279,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 /// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
 /// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
+enum SysK { PidMax, CorePattern, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
     fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
@@ -4291,6 +4298,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         // Test-only (mm/src/kfail.rs): exists only when booted with kmem.failinj=1.
         b"/proc/sys/vm/kfail" if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::KFail),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
+        b"/proc/sys/kernel/core_pattern" => return Some(SysK::CorePattern),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -4316,6 +4324,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
+    v.push(alloc::string::String::from("sys/kernel/core_pattern"));
     for f in sysvipc::ctl::FILES { v.push(alloc::format!("sys/kernel/{}", f)); }
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
@@ -4396,6 +4405,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(ns, c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Prot(i) => { let l = oom_text(xattr::PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::CorePattern => { let (p, n) = sched::coredump::pattern(); out.extend_from_slice(&p[..n]); out.push(b'\n'); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
         SysK::Ipc(k) => sysvipc::ctl::show(ns, k, out),
@@ -4503,6 +4513,10 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
             mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count)
         }
         SysK::Ipc(k) => sysvipc::ctl::store(ns, k, &data[..count.min(127)]).map(|_| count),
+        SysK::CorePattern => {
+            let r = sched::coredump::set_pattern(&data[..count.min(sched::coredump::PATTERN_MAX)]);
+            if r < 0 { Err(r as i32) } else { Ok(count) }
+        }
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
         }
@@ -11027,6 +11041,14 @@ fn gen_asfree(pid: u32, write: bool) -> Option<VnodeKind> {
     snap_writable(pid, b"/tmp/.proc_asfree", SnapSet::AsFree, s.as_bytes())
 }
 
+/// `/proc/leandros_killunwind` (`sched::killunwind`); writing needs CAP_SYS_ADMIN in the initial user namespace.
+fn gen_killunwind(pid: u32, write: bool) -> Option<VnodeKind> {
+    let mut s = Text::new();
+    sched::killunwind::render(&mut s);
+    if !write { return proc_snapshot(b"/tmp/.proc_killunwind", s.at(0), false); }
+    snap_writable(pid, b"/tmp/.proc_killunwind", SnapSet::KillUnwind, s.at(0))
+}
+
 /// `/proc/syscall_trace_pid`: reads the
 /// traced thread group (0 = off), a write of a tgid starts `[SCTRACE]` logging
 /// of that group's path-taking syscalls, 0 stops it (CAP_SYS_ADMIN, initial ns).
@@ -11945,7 +11967,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
         SnapSet::Oom(t, _) | SnapSet::LoginUid(t) => who.capable(0, CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(who.target(), who.fsuid(), t),
         SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
-        SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
+        SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::KillUnwind | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
     }
 }
 
@@ -12028,6 +12050,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             -22
         }
         SnapSet::AsFree => core::str::from_utf8(data).map_or(-22, |t| sched::asfree::control(t) as isize),
+        SnapSet::KillUnwind => core::str::from_utf8(data).map_or(-22, |t| sched::killunwind::control(t) as isize),
         SnapSet::CallTrace => match snap_num(s) {
             None => -22,
             Some(v) if v != 0 && sched::proc_stat_of(v).is_none() => -3, // ESRCH
@@ -12517,7 +12540,7 @@ fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// and what a `/proc/<pid>` directory lists. `/proc/<pid>/fd` is served too
 /// (`proc_pid_fd_dir`); the rest of `/proc/<pid>/` is still `/proc/self/`-only.
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
-const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
+const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
@@ -12905,7 +12928,14 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_u64(buf, p, ch.cpu_ns.saturating_sub(ch.sys_ns) / 10_000_000);
         p = write_lit(buf, p, b" ");
         p = write_u64(buf, p, ch.sys_ns / 10_000_000);
-        p = write_lit(buf, p, b" 20 0 ");
+        let (pol, nice) = sched::cred::sched_get(pid).unwrap_or((sched::rt::Policy::NORMAL, 0));
+        // 18 priority: 20 + nice, or -1 - the real-time priority; 19 nice.
+        let prio = if pol.is_rt() { -1 - pol.prio as i32 } else { 20 + nice as i32 };
+        for v in [prio, nice as i32] {
+            p = write_lit(buf, p, if v < 0 { b" -" } else { b" " });
+            p = write_u32(buf, p, v.unsigned_abs());
+        }
+        p = write_lit(buf, p, b" ");
         p = write_u32(buf, p, threads); // 20
         p = write_lit(buf, p, b" 0 "); // 21 itrealvalue
         // 22 starttime: when the task named was created, in clock ticks
@@ -12924,8 +12954,12 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_u64(buf, p, mc.size as u64 * 4096); // 23 vsize, bytes
         p = write_lit(buf, p, b" ");
         p = write_u64(buf, p, mc.rss() as u64); // 24 rss, pages
-        // 25 rsslim, 26..52
-        p = write_lit(buf, p, b" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        // 25 rsslim, 26..39, 40 rt_priority, 41 policy, 42..52
+        p = write_lit(buf, p, b" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ");
+        p = write_u32(buf, p, pol.prio as u32);
+        p = write_lit(buf, p, b" ");
+        p = write_u32(buf, p, pol.policy as u32);
+        p = write_lit(buf, p, b" 0 0 0 0 0 0 0 0 0 0 0\n");
         return Some(p);
     }
 
@@ -13553,6 +13587,12 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             // dropped is refused); an unknown pid is refused too.
             if !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
             match gen_asfree(pid, flags & 0o3 != 0) {
+                Some(v) => v,
+                None    => return err_reply(-23),
+            }
+        } else if lookup_path == b"/proc/leandros_killunwind" {
+            if flags & 0o3 != 0 && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+            match gen_killunwind(pid, flags & 0o3 != 0) {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
@@ -15505,6 +15545,8 @@ fn handle_exec_cloexec(pid: u32) -> Message {
 }
 
 fn handle_close_all(pid: u32) -> Message {
+    // As in handle_close: once the table is out of the map only this call knows its files.
+    let _f = sched::ksync::MustFinish::new();
     let gone = FD_TABLES.lock().map.remove(&pid);
     if let Some(t) = gone {
         // Out of the map; a caller that looked the table up before this and
@@ -17159,6 +17201,16 @@ pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::Held, i32> {
     let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
     match kind {
         VnodeKind::SysBlock { dev, gen, .. } if cgroupfs::is_dev(dev) => cgroupfs::dev_key(dev, gen).hold().ok_or(-9),
+        _ => Err(-9),
+    }
+}
+
+/// clone3's CLONE_INTO_CGROUP: the caller's descriptor `fd` names the directory of the cgroup its child is to start in.
+/// EBADF for anything else, else as `cgroupfs::start_in`.
+pub fn clone_into_cgroup(fd: usize) -> Result<sched::cgroup::StartIn, isize> {
+    if fd >= FD_NUMBER_CEIL { return Err(-9); }
+    match with_tbl(sched::current_tgid(), |t| t.fds.get(fd).map(|e| e.kind)).flatten() {
+        Some(VnodeKind::SysBlock { dev, gen, .. }) if cgroupfs::is_dev(dev) => cgroupfs::start_in(cgroupfs::dev_key(dev, gen)),
         _ => Err(-9),
     }
 }
@@ -20767,23 +20819,26 @@ pub fn root_cred_guard() -> ovl::Guard { ovl::enter_root() }
 ///
 /// The descriptor goes into the private table `key` (`sched::fdkey::alloc_key`), never into the process's own,
 /// whose numbers the other threads share.
-pub struct ExecOpenGuard;
+///
+/// A kill waits for its end: the window is counted, and the open puts what it gets into the table as its last step.
+pub struct ExecOpenGuard { left: bool, _run: sched::ksync::MustFinish }
 pub fn exec_open_guard(key: u32) -> ExecOpenGuard {
+    let _run = sched::ksync::must_finish();
     sched::exec_open_enter(key);
-    ExecOpenGuard
+    ExecOpenGuard { left: false, _run }
 }
 impl ExecOpenGuard {
     /// End the window; true when a filesystem applied exec semantics (its refusal is final).
     pub fn finish(self) -> bool { self.finish_ex().0 }
     /// End the window: (a filesystem applied exec semantics, it found the file unreadable for the caller).
-    pub fn finish_ex(self) -> (bool, bool) {
+    pub fn finish_ex(mut self) -> (bool, bool) {
         let st = sched::exec_open_leave();
-        core::mem::forget(self);
+        self.left = true;
         (st & 2 != 0, st & 4 != 0)
     }
 }
 impl Drop for ExecOpenGuard {
-    fn drop(&mut self) { let _ = sched::exec_open_leave(); }
+    fn drop(&mut self) { if !self.left { let _ = sched::exec_open_leave(); } }
 }
 /// The filesystem applying an exec open found the file unreadable for the caller (the image will not be dumpable).
 #[inline]

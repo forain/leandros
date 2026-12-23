@@ -430,6 +430,8 @@ pub fn set_file_backing_hooks(read: FileReadFn, retain: FileRefFn, release: File
 /// user-visible mmap flag): `clone_as` skips such a region, so the child has
 /// nothing there and the parent's guest-RAM frames never become CoW-shared.
 pub const MAP_DONTFORK: u32 = 1 << 31;
+/// `MADV_DONTDUMP` marker, likewise: the range stays out of core files.
+pub const MAP_DONTDUMP: u32 = 1 << 26;
 
 /// Range-invalidate hook (KVM stage 2): `fn(as_id, va, len)`, `as_id` being the
 /// address space's page-table root. Called with the address space's `busy`
@@ -947,6 +949,8 @@ pub struct AddressSpace {
     rss: usize,
     /// Virtual address where the heap begins (set by ELF loader; 0 = no heap).
     pub heap_start: usize,
+    /// Where `execve` put the auxiliary vector on the stack (0: nowhere).
+    pub auxv: usize,
     /// Current heap break (end of heap VMA).
     pub heap_end: usize,
     /// Exclusive-access flag, held (CAS true → work → store false) around
@@ -1237,6 +1241,7 @@ impl AddressSpace {
             free_slots: Vec::new(),
             rss: 0,
             heap_start: 0,
+            auxv: 0,
             heap_end: 0,
             busy: core::sync::atomic::AtomicBool::new(false),
             closed: core::sync::atomic::AtomicBool::new(false),
@@ -4529,7 +4534,10 @@ impl AddressSpace {
     /// negative errno: -ENOMEM if part of the range is unmapped (the mapped parts are still
     /// updated, as Linux) or the region table is full, -EINVAL if the range cuts a device
     /// mapping (never split) or wraps.
-    pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> isize {
+    pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> isize { self.set_mark(addr, len, MAP_DONTFORK, on) }
+
+    /// The same for one of the `MAP_DONT*` markers.
+    pub fn set_mark(&mut self, addr: usize, len: usize, mark: u32, on: bool) -> isize {
         let addr = addr & !(PAGE_SIZE - 1);
         let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
             Some(e) => e, None => return -12 };
@@ -4544,7 +4552,7 @@ impl AddressSpace {
             let Some(r) = self.regions[e.slot as usize].as_mut() else { continue };
             if r.start >= addr && r.end <= end {
                 covered += r.end - r.start;
-                if on { r.map_flags |= MAP_DONTFORK } else { r.map_flags &= !MAP_DONTFORK }
+                if on { r.map_flags |= mark } else { r.map_flags &= !mark }
             } else if r.file_cap == usize::MAX {
                 err = -22;
             } else if err == 0 {
@@ -4553,6 +4561,24 @@ impl AddressSpace {
         }
         if err != 0 { return err; }
         if covered != end - addr { -12 } else { 0 }
+    }
+
+    /// The next run of resident pages in `[at, end)`, inside one VMA: (address, bytes), `max` bytes at most.
+    pub fn next_resident(&self, at: usize, end: usize, max: usize) -> Option<(usize, usize)> {
+        let r = self.find(at)?;
+        let end = end.min(r.end);
+        if !r.lazy { return Some((at, max.min(end - at))).filter(|x| x.1 != 0); }
+        let mut run: Option<(usize, usize)> = None;
+        for (pi, _) in r.lazy_pages.present_from((at - r.start) / PAGE_SIZE) {
+            let va = r.start + pi * PAGE_SIZE;
+            if va >= end { break; }
+            match &mut run {
+                None => run = Some((va, PAGE_SIZE)),
+                Some((s, n)) if *s + *n == va && *n < max => *n += PAGE_SIZE,
+                Some(_) => break,
+            }
+        }
+        run
     }
 
     /// `madvise(MADV_NORMAL/RANDOM/SEQUENTIAL)` over `[addr, addr+len)`: sets the fault-around
@@ -4836,6 +4862,8 @@ pub struct VmaStat {
     pub vmo: u64,
     /// A device aperture.
     pub device: bool,
+    /// MADV_DONTDUMP.
+    pub nodump: bool,
     /// A System V segment: its key and identifier.
     pub sysv: Option<(i32, i32)>,
 }
@@ -5251,6 +5279,7 @@ impl AddressSpace {
                     file_cap: if is_file_backed(r.file_cap) { r.file_cap } else { 0 },
                     vmo: r.vmo,
                     device: r.file_cap == usize::MAX,
+                    nodump: r.map_flags & MAP_DONTDUMP != 0,
                     sysv: r.shm.as_ref().and_then(|m| m.sysv()).map(|s| (s.key, s.id.load(Ordering::Relaxed))),
                     ..VmaStat::default()
                 }, true),

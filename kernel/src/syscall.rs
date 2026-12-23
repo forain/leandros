@@ -37,6 +37,8 @@ use mm::paging::PageFlags;
 use elf;
 use vfs_server as vfs;
 /// Sync-file / dma-buf fence ioctls (fd-minting, so answered here like PRIME).
+#[path = "coredump.rs"]
+mod coredump;
 #[path = "syncfile_ioctl.rs"]
 mod syncfile_ioctl;
 #[path = "sysvipc.rs"]
@@ -232,7 +234,7 @@ fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize>
         let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
         let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
         // Closing one more handle waits for the daemon, and the exec cannot be killed here.
-        if !mmap_file_adopt(cap, port, file_id as u64) { MAP_HOLD_DROP.lock().push((port, file_id as u64)); }
+        if !mmap_file_adopt(cap, port, file_id as u64) { drop_later(port, file_id as u64); }
         return Some(cap);
     }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
@@ -432,13 +434,29 @@ pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64, via: Map
 
 /// Open-file slots of REMOTE mounts whose mapping registry entry went away, to be closed from a sleepable context.
 static MAP_HOLD_DROP: spin::Mutex<alloc::vec::Vec<(u32, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// In place of a port in there: the private descriptor table of an exec that was killed.
+const DROP_TABLE: u32 = u32::MAX;
+/// The same: the pin of a tmpfs file by such an exec.
+const DROP_PIN: u32 = u32::MAX - 1;
+/// Close `id` later, where that may sleep. Without memory for the note it stays open: that is better than a panic where a dead
+/// task is freed.
+fn drop_later(port: u32, id: u64) {
+    let mut l = MAP_HOLD_DROP.lock();
+    if l.try_reserve(1).is_ok() { l.push((port, id)); }
+}
 
 /// Close the handles unmapped REMOTE files kept (each close flushes the file's dirty pages, then RELEASEs).
 /// Sleeps for the daemon: only from a task that may (the remote flusher, umount).
 pub(crate) fn drain_map_holds() {
     loop {
+        // What is taken out here is known to nobody else: a kill waits.
+        let _run = sched::ksync::must_finish();
         let (port, fid) = match MAP_HOLD_DROP.lock().pop() { Some(x) => x, None => return };
-        fscore::fast::close_file(port, fid);
+        match port {
+            DROP_TABLE => { let _ = vfs::handle(&make_vfs_msg(vfs::VFS_CLOSE_ALL, &[fid]), fid as u32); }
+            DROP_PIN => vfs::exe_unpin(u32::MAX, fid),
+            _ => fscore::fast::close_file(port, fid),
+        }
     }
 }
 
@@ -461,10 +479,10 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
             Some(Some(e)) if !(e.hold != 0 && (e.hold_w || !want_w)) => {
                 let o = e.hold; e.hold = fid + 1; e.hold_w = acc & 3 == 2 || acc & 3 == 1; o
             }
-            _ => { drop(tbl); MAP_HOLD_DROP.lock().push((port, fid)); return true; }
+            _ => { drop(tbl); drop_later(port, fid); return true; }
         }
     };
-    if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
+    if old != 0 { drop_later(port, old - 1); }
     true
 }
 
@@ -603,6 +621,15 @@ pub(crate) fn mapped_in_ns(first: u32, n: u32) -> bool {
     let is = |ns: u16, id: u32| ns != 0 && ns != u16::MAX && id.wrapping_sub(first) < n;
     MMAP_FILES.lock().v.iter().flatten().any(|e| is(e.via.mnt.0, e.via.mnt.1)) || sched::mapped_via_any(&|v| is((v >> 32) as u16, v as u32))
 }
+/// The mount in [`MapVia`] and [`via_word`] for a file whose open recorded `rec`: the one way for mmap(2) and for exec.
+/// (0, 0): none, or a record without a mount of its own, which is the file system's first one, as `ofd::writer_on_first` takes
+/// it. A mount that is gone stays as recorded and matches none.
+fn mapped_mnt(rec: Option<(u16, u32)>) -> (u16, u32) {
+    match rec {
+        Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
+        m => m.unwrap_or((0, 0)),
+    }
+}
 /// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
 fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
 
@@ -627,7 +654,7 @@ pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
                 fscore::fast::unpin(port, ino);
                 drop(tbl);
                 // Releasing the held handle sleeps for the daemon: queue it for the flusher (see `drain_map_holds`).
-                if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
+                if hold != 0 { drop_later(port, hold - 1); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
                 crate::fsdetach::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
@@ -723,6 +750,7 @@ fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
 /// Called once from kernel init, before userspace starts.
 pub fn init_exec_file_backing() {
     sysvipc::init();
+    sched::coredump::set_hook(coredump::write);
     mm::vmm::set_file_backing_hooks(exec_file_read, exec_file_retain, exec_file_release);
     mm::vmm::set_device_vma_hooks(drivers::drm_device_interface::hostvis_vma_retain,
                                   drivers::drm_device_interface::hostvis_vma_release);
@@ -1149,6 +1177,9 @@ mod nr {
     pub const SCHED_GETAFFINITY:   usize = 123;
     pub const SCHED_GET_PRIORITY_MAX: usize = 125;
     pub const SCHED_GET_PRIORITY_MIN: usize = 126;
+    pub const SCHED_RR_GET_INTERVAL: usize = 127;
+    pub const SCHED_SETATTR:       usize = 274;
+    pub const SCHED_GETATTR:       usize = 275;
     // Note the AArch64/asm-generic ordering is the reverse of x86-64's.
     pub const SETPRIORITY:         usize = 140;
     pub const GETPRIORITY:         usize = 141;
@@ -1453,6 +1484,9 @@ mod nr {
     pub const SCHED_GETAFFINITY:   usize = 204;
     pub const SCHED_GET_PRIORITY_MAX: usize = 146;
     pub const SCHED_GET_PRIORITY_MIN: usize = 147;
+    pub const SCHED_RR_GET_INTERVAL: usize = 148;
+    pub const SCHED_SETATTR:       usize = 314;
+    pub const SCHED_GETATTR:       usize = 315;
     // Reversed relative to AArch64 — see the note there. There is no `nice`
     // syscall on x86-64 (34 is `pause`); it is i386-only, and musl implements
     // nice(3) on top of get/setpriority.
@@ -2590,7 +2624,7 @@ fn dispatch_inner(
 
         // ── exec / fork ───────────────────────────────────────────────────────
         EXECVE  => {
-            let res = sys_execve(a0, a1, a2);
+            let res = execve_ended(sys_execve(a0, a1, a2));
             // ENOENT is a routine PATH-search probe (every Rust/libc PATH
             // lookup tries /usr/bin before /bin) — the caller reports it.
             // Linux prints nothing for a failed execve; only surface the
@@ -2602,7 +2636,7 @@ fn dispatch_inner(
             }
             res
         }
-        EXECVEAT => sys_execveat(a0, a1, a2, a3, a4),
+        EXECVEAT => execve_ended(sys_execveat(a0, a1, a2, a3, a4)),
         CLONE   => sys_clone_or_fork(a0, a1, a2, a3, a4, frame_ptr),
         CLONE3  => sys_clone3(a0, a1, frame_ptr),
         #[cfg(not(target_arch = "aarch64"))]
@@ -2923,7 +2957,13 @@ fn dispatch_inner(
         // ── Scheduling policy/affinity ────────────────────────────────────────
         SCHED_SETSCHEDULER => sys_sched_setscheduler(a0, Some(a1), a2),
         SCHED_SETPARAM     => sys_sched_setscheduler(a0, None, a1),
-        SCHED_GETSCHEDULER => 0, // SCHED_OTHER = 0
+        SCHED_GETSCHEDULER => match sched_of(a0) {
+            Ok((p, _)) => (p.policy as u32 | if p.reset { SCHED_RESET_ON_FORK } else { 0 }) as isize,
+            Err(e) => e,
+        },
+        SCHED_SETATTR      => sys_sched_setattr(a0, a1, a2),
+        SCHED_GETATTR      => sys_sched_getattr(a0, a1, a2, a3),
+        SCHED_RR_GET_INTERVAL => sys_sched_rr_get_interval(a0, a1),
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
@@ -3372,7 +3412,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let write = shared && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
         && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind())));
     let via = match file.kind() {
-        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, via_word),
+        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, |m| via_word(mapped_mnt(Some(m)))),
         _ => 0,
     };
     let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
@@ -4021,11 +4061,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some(Err(e)) => return e,
                 None => {}
             }
-            let mnt = match file.mnt().or_else(|| vfs::fd_mnt(pid, fd)) {
-                // A record without a mount of its own: the file system's first one, as `ofd::writer_on_first` takes it.
-                Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
-                m => m.unwrap_or((0, 0)),
-            };
+            let mnt = mapped_mnt(file.mnt().or_else(|| vfs::fd_mnt(pid, fd)));
             let via = MapVia { mnt, port };
             let (port, cap_src) = match tgt {
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
@@ -7015,8 +7051,9 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     };
     // Take the word. Those who stay queued (FUTEX_WAITERS) wait for us then,
     // which must be on record before a kill can end us.
-    let take = |old: u32, new: u32| -> Result<bool, isize> {
-        if new & FUTEX_WAITERS == 0 { return cas(old, new); }
+    // `all`: also with nobody asleep; those who were woken and have not looked yet are told that the lock has an owner again.
+    let take = |old: u32, new: u32, all: bool| -> Result<bool, isize> {
+        if new & FUTEX_WAITERS == 0 && !all { return cas(old, new); }
         let _end = sched::ksync::MustFinish::new();
         let r = cas(old, new);
         if r == Ok(true) { sched::futex_pi_taken(uaddr, private); }
@@ -7041,13 +7078,14 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             // queued, so our unlock comes through the kernel and wakes them.
             let mut new = tid | (w & FUTEX_OWNER_DIED);
             if sched::futex_has_waiters(uaddr, private, ktid) { new |= FUTEX_WAITERS; }
-            match take(w, new) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
+            match take(w, new, false) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
             continue;
         }
         if owner == tid { return -35; } // EDEADLK
         if try_only { return -11; }     // EWOULDBLOCK
         let owner_k = match sched::pidns::from_cur(owner) { Ok(k) => k, Err(e) => return e };
-        if !sched::futex_owner_alive(owner_k) {
+        // An owner that has exec'ed since gave the lock up to those who waited.
+        if !sched::futex_owner_alive(owner_k) || (queued && sched::futex_pi_owner_gone(uaddr, private, owner_k)) {
             // The word was loaded before the lookup: the owner may have
             // unlocked and exited in between. ESRCH only if the word still
             // names the dead owner, and with FUTEX_WAITERS set in it (Linux);
@@ -7068,7 +7106,7 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
                 }
             }
             let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
-            match take(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
+            match take(marked, tid | FUTEX_OWNER_DIED | waiters, true) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
         // Held: make the owner's unlock come to the kernel, then park
         // expecting exactly that word. FUTEX_WAITERS goes in BEFORE any
@@ -7099,16 +7137,23 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
 
 /// Make the owner of the PI lock word at `uaddr` unlock through the kernel.
 /// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task, EAGAIN if
-/// the word kept changing.
-fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
+/// the word kept changing. `heirs` (is the futex private?): a dead owner whose lock
+/// somebody waits for is no error, for one of those takes the lock.
+fn futex_pi_mark(uaddr: usize, heirs: Option<bool>) -> Result<bool, isize> {
     for _ in 0..128 {
         let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 { return Ok(false); }
         if !sched::futex_owner_alive(sched::pidns::from_cur(owner)?) {
             // As in futex_lock_pi: only if the word still names it, and marked.
-            if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Err(-3); }
-            continue;
+            let marked = w | FUTEX_WAITERS;
+            if ua::cmpxchg_user_u32(uaddr, w, marked).ok_or(-14isize)? != w { continue; }
+            if let Some(private) = heirs {
+                if sched::futex_pi_queued(uaddr, private, 0) { return Ok(true); }
+                // The last of them may have got the lock since the exchange, and left the queue after that.
+                if ua::load_user_u32(uaddr).ok_or(-14isize)? != marked { continue; }
+            }
+            return Err(-3);
         }
         if w & FUTEX_WAITERS != 0 { return Ok(true); }
         if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Ok(true); }
@@ -7133,12 +7178,13 @@ fn futex_cmp_requeue_pi(uaddr: usize, uaddr2: usize, nr_requeue: u32, cmp: u32, 
     }
     if !sched::futex_has_waiters(uaddr, private, 0) { return 0; }
     // Errors of the lock word are reported before anybody is moved.
-    if let Err(e) = futex_pi_mark(uaddr2) { return e; }
+    if let Err(e) = futex_pi_mark(uaddr2, Some(private)) { return e; }
     // A kill between the move and the wake would leave the others asleep.
     sched::ksync::must_finish_begin();
     let (moved, err) = sched::futex_requeue_pi(uaddr, uaddr2, nr_requeue.saturating_add(1), private);
     if moved > 0 {
-        let wake = match futex_pi_mark(uaddr2) {
+        // Those that were moved are in the queue now: with a dead owner they have to be told.
+        let wake = match futex_pi_mark(uaddr2, None) {
             Ok(true)  => 0,
             Ok(false) => 1,
             // Each of them gets the error from its own attempt to lock.
@@ -7263,8 +7309,10 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    const MADV_DONTDUMP: usize = 16;
+    const MADV_DODUMP: usize = 17;
     // Linux looks at the advice before the range.
-    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK | MADV_DONTDUMP | MADV_DODUMP) {
         let r = abi_noop::madvise(advice);
         return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
     }
@@ -7275,6 +7323,10 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             Some(e) => e,
             None    => -22,
         };
+    }
+    // What stays out of a core file.
+    if (advice == MADV_DONTDUMP || advice == MADV_DODUMP) && len != 0 {
+        return with_current_address_space_mut(|as_| as_.set_mark(addr, len, mm::vmm::MAP_DONTDUMP, advice == MADV_DONTDUMP)).unwrap_or(-22);
     }
     // Fault-around hints: MADV_NORMAL 0, RANDOM 1, SEQUENTIAL 2.
     if advice <= 2 && len != 0 {
@@ -7648,6 +7700,8 @@ impl ExecProbe {
         // The descriptor only ever exists in this private table, which `p` closes: no other thread can put another
         // file in its place, and a full descriptor table does not stop an exec.
         let key = sched::fdkey::alloc_key();
+        // An exec has one such table at a time.
+        drop(sched::exec_kept_swap(sched::EXEC_TABLE, Some(sched::TaskKept::new(|key, _| drop_later(DROP_TABLE, key), key as u64, 0))));
         let mut p = ExecProbe { pid, key, fd: 0, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured: false, unreadable: false };
         let mut fallback_ident: Option<(u64, u64, u32, u32, u32)> = None;
         // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
@@ -7721,8 +7775,32 @@ impl Drop for ExecProbe {
     fn drop(&mut self) {
         let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[self.key as u64]);
         let _ = vfs::handle(&m, self.pid);
+        if let Some(k) = sched::exec_kept_swap(sched::EXEC_TABLE, None) { k.forget(); }
     }
 }
+
+/// The memory file an exec was called for, pinned. The thread's `Task` gives the pin back if the thread is killed.
+struct ExecPin(Option<vfs::ExeRef>);
+impl ExecPin {
+    fn take(pid: u32, fd: usize) -> ExecPin {
+        let _run = sched::ksync::must_finish();
+        let r = vfs::memfd_exe_take(pid, fd);
+        if let Some((port, id)) = r.as_ref().map(|r| r.raw()) {
+            let port = if port == u32::MAX { DROP_PIN } else { port };
+            drop(sched::exec_kept_swap(sched::EXEC_PIN, Some(sched::TaskKept::new(|port, id| drop_later(port as u32, id), port as u64, id))));
+        }
+        ExecPin(r)
+    }
+    /// The pin leaves the exec: `f` puts it where it stays.
+    fn commit(&mut self, f: impl FnOnce(vfs::ExeRef)) -> bool {
+        let _run = sched::ksync::must_finish();
+        let Some(r) = self.0.take() else { return false };
+        if let Some(k) = sched::exec_kept_swap(sched::EXEC_PIN, None) { k.forget(); }
+        f(r);
+        true
+    }
+}
+impl Drop for ExecPin { fn drop(&mut self) { self.commit(drop); } }
 
 /// Keeps a file the calling thread's exec loads from being opened for writing (ETXTBSY), until this is dropped or, for the
 /// program, until the process that runs it takes over (`sched::set_exe_path_of`). The hold itself is in the thread's
@@ -7819,7 +7897,7 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
 }
 /// The mount of a program image for [`MapVia`]: what the open of `fd` of table `key` recorded, else what the path `kp` says.
 fn exec_mnt(key: u32, fd: usize, kp: &KPath) -> (u16, u32) {
-    if let Some(m) = vfs::fd_mnt_rec(key, fd) { return if m.1 == vfs::MNT_GONE.1 { (0, 0) } else { (m.0, m.1) }; }
+    if let Some(m) = vfs::fd_mnt_rec(key, fd) { return mapped_mnt(Some((m.0, m.1))); }
     match kp.mnt0 {
         Some((id, _)) if vfs::alias::is_gen(id) && open_host_path(key, fd).map_or(false, |h| vfs::alias::holds_landed(id, kp.bytes(), &h)) => (u16::MAX, id),
         None if kp.mnt_id != 0 => (sched::current_mntns(), kp.mnt_id),
@@ -8107,6 +8185,16 @@ fn jail_relative(p: &[u8]) -> alloc::vec::Vec<u8> {
     p.to_vec()
 }
 
+/// `sys_execve_kp`: the process was ended by another thread before the point of no return. Not an errno.
+const EXEC_LOST: isize = isize::MIN;
+
+/// The end of an exec: with [`EXEC_LOST`] the process dies here, where the new image and the arguments are given back.
+#[inline]
+fn execve_ended(res: isize) -> isize {
+    if res == EXEC_LOST { sched::exec_lost(); }
+    res
+}
+
 fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // Resolve against the cwd through the shared helper, so `./prog` and
     // `prog` name the same file execve sees as every other path syscall.
@@ -8243,8 +8331,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
     // sweep: pin it now (dropped again on any early return).
     let mut memfd_ref = match proc_own_fd(kpath.bytes()) {
-        Some((fd, below)) if below.is_empty() => vfs::memfd_exe_take(pid, fd),
-        _ => None,
+        Some((fd, below)) if below.is_empty() => ExecPin::take(pid, fd),
+        _ => ExecPin(None),
     };
 
     // MS_NOEXEC (Linux `path_noexec`): the file named, script or binary.
@@ -8399,8 +8487,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 }
                 None => {
                     // Registry full — close the stolen mount file, fall back.
-                    stay = None;
+                    // The close may sleep, and until it is done only this frame knows the handle.
                     fscore::fast::close(port, file_id as u64);
+                    stay = None;
                     stolen_lost = true; // the held handle is gone: the eager read opens the path again
                 }
             },
@@ -8435,6 +8524,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let mut eager_ok = false;
     if !lazy_hdr {
         if stolen_lost {
+            drop(probe.take()); // one table at a time
             // Opened anew, this may be another file: checked like the first one, and run without set-id.
             let mut p = match ExecProbe::open(if own { &link } else { path }, pid) { Ok(p) => p, Err(e) => return if e == 0 { -2 } else { e } };
             // By the descriptor only if it still has that file.
@@ -8884,6 +8974,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         (33, vdso_base as u64),
         (0,  0),                                    // AT_NULL
     ];
+    new_as.auxv = user_sp + w * W; // for a core file
     for &(k, v) in auxv {
         write64(w * W, k); w += 1;
         write64(w * W, v); w += 1;
@@ -8943,7 +9034,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     sched::prof::stamp(56);
     let old_tid = current_pid();
     vfs::sysvipc::sem::exec_begin();
-    sched::dethread_current_group();
+    // False: the process is dying. `execve_ended` ends it once this frame is gone, and its end finds the semaphores' entry.
+    if !sched::dethread_current_group() { return EXEC_LOST; }
     vfs::sysvipc::sem::exec_end(old_tid);
     // A table of the caller's own is named by its tid, which may be a new one now.
     let my_tid = current_pid();
@@ -8992,6 +9084,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     }
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
+    sched::futex_owner_execs(sched::current_pid());
     let pid = current_pid();
     // The descriptors of the old image go while the process still has its old ids and dumpable flag, as on Linux: nobody gets the
     // rights of the new image and finds them. Closing may wait (a FUSE daemon that is told), so it is not in the part below.
@@ -9039,10 +9132,10 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // Record the executable path for /proc/self/exe (tgid-keyed side table);
     // kpath is the resolved absolute path. Must precede replace_address_space,
     // which never returns.
-    if let Some(r) = memfd_ref.take() {
-        let p = r.path();
-        vfs::exe_pin_commit(fd_owner, r);
-        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None);
+    let mut memfd_path = alloc::vec::Vec::new();
+    if memfd_ref.commit(|r| { memfd_path = r.path(); vfs::exe_pin_commit(fd_owner, r); }) {
+        sched::set_exe_path_of(fd_owner, &memfd_path, exe_mnt, None);
+        drop(memfd_path); // this frame never returns
     } else {
         sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id);
     }
@@ -10561,13 +10654,91 @@ fn sys_getpriority(which: usize, who: usize) -> isize {
     }
 }
 
-/// sys_sched_getparam(pid, param_ptr) — fill sched_param with priority 0.
+const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+
+/// Policy and nice value of the thread that a sched_*(2) call names (0 = the caller), or the error.
+fn sched_of(pid: usize) -> Result<(sched::rt::Policy, i8), isize> {
+    if (pid as i32) < 0 { return Err(-22); }
+    sched::cred::sched_get(sched::pidns::arg(pid as u32)?).ok_or(-3)
+}
+
+/// sched_getparam(2): `struct sched_param { int sched_priority; }`.
 fn sys_sched_getparam(pid: usize, param_ptr: usize) -> isize {
-    if let Err(e) = sched::pidns::arg(pid as u32) { return e; }
-    // struct sched_param { int sched_priority; } = 4 bytes
-    if param_ptr != 0 && validate_user_buf(param_ptr, 4) {
-        let _ = sched::uaccess::write_user::<i32>(param_ptr, 0);
+    if param_ptr == 0 { return -22; }
+    let (p, _) = match sched_of(pid) { Ok(p) => p, Err(e) => return e };
+    if !validate_user_buf(param_ptr, 4) || !ua::write_user::<i32>(param_ptr, p.prio as i32) { return -14; }
+    0
+}
+
+/// sched_rr_get_interval(2): the turn of an RR thread, 0 for FIFO, the slice of a fair one.
+fn sys_sched_rr_get_interval(pid: usize, ts: usize) -> isize {
+    let (p, _) = match sched_of(pid) { Ok(p) => p, Err(e) => return e };
+    let ns = match p.policy {
+        sched::rt::SCHED_FIFO => 0,
+        sched::rt::SCHED_RR => sched::rt::RR_SLICE_NS,
+        _ => sched::rt::FAIR_SLICE_NS,
+    };
+    if !validate_user_buf(ts, 16) || !ua::write_user::<[u64; 2]>(ts, [ns / 1_000_000_000, ns % 1_000_000_000]) { return -14; }
+    0
+}
+
+/// `struct sched_attr`: as first published, and with the utilisation hints.
+const SCHED_ATTR_VER0: usize = 48;
+const SCHED_ATTR_SIZE: usize = 56;
+const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
+
+/// sched_setattr(2). SCHED_DEADLINE (EINVAL) and utilisation hints (EOPNOTSUPP) are not there.
+fn sys_sched_setattr(pid: usize, uattr: usize, flags: usize) -> isize {
+    const KEEP_POLICY: u64 = 0x08;
+    const KEEP_PARAMS: u64 = 0x10;
+    const UTIL_CLAMP: u64 = 0x60;
+    const ALL: u64 = 0x7f;
+    if uattr == 0 || (pid as i32) < 0 || flags as u32 != 0 { return -22; }
+    if !validate_user_buf(uattr, SCHED_ATTR_VER0) { return -14; }
+    let Some(size) = ua::read_user::<u32>(uattr) else { return -14 };
+    let size = if size == 0 { SCHED_ATTR_VER0 } else { size as usize };
+    // E2BIG tells the size that is known here.
+    let too_big = || if ua::write_user::<u32>(uattr, SCHED_ATTR_SIZE as u32) { -7 } else { -14 };
+    if !(SCHED_ATTR_VER0..=4096).contains(&size) { return too_big(); }
+    if !validate_user_buf(uattr, size) { return -14; }
+    let mut raw = [0u8; SCHED_ATTR_SIZE];
+    if unsafe { ua::copy_from_user(raw.as_mut_ptr(), uattr, size.min(SCHED_ATTR_SIZE)) } != 0 { return -14; }
+    let mut off = SCHED_ATTR_SIZE;
+    while off < size {
+        let mut rest = [0u8; 256];
+        let n = (size - off).min(rest.len());
+        if unsafe { ua::copy_from_user(rest.as_mut_ptr(), uattr + off, n) } != 0 { return -14; }
+        if rest.iter().any(|&b| b != 0) { return too_big(); }
+        off += n;
     }
+    let u32_at = |o: usize| u32::from_ne_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+    let (policy, nice, prio) = (u32_at(4), u32_at(16) as i32, u32_at(20));
+    let fl = u32_at(8) as u64 | (u32_at(12) as u64) << 32;
+    if (policy as i32) < 0 || fl & !ALL != 0 { return -22; }
+    if fl & UTIL_CLAMP != 0 { return if size < SCHED_ATTR_SIZE { -22 } else { -95 }; }
+    let keep = fl & KEEP_PARAMS != 0;
+    let req = sched::cred::SchedReq {
+        policy: if fl & KEEP_POLICY != 0 { None } else { Some(policy) },
+        prio: if keep { None } else { Some(i32::try_from(prio).unwrap_or(-1)) },
+        nice: if keep { None } else { Some(nice.clamp(-20, 19) as i8) },
+        reset: if fl & KEEP_POLICY != 0 { None } else { Some(fl & SCHED_FLAG_RESET_ON_FORK != 0) },
+    };
+    match sched::pidns::arg(pid as u32) { Ok(p) => sched::cred::sched_set(p, req), Err(e) => e }
+}
+
+/// sched_getattr(2).
+fn sys_sched_getattr(pid: usize, uattr: usize, size: usize, flags: usize) -> isize {
+    let size = size as u32 as usize;
+    if uattr == 0 || !(SCHED_ATTR_VER0..=4096).contains(&size) || flags as u32 != 0 { return -22; }
+    let (p, nice) = match sched_of(pid) { Ok(p) => p, Err(e) => return e };
+    let n = size.min(SCHED_ATTR_SIZE);
+    let mut raw = [0u8; SCHED_ATTR_SIZE];
+    raw[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+    raw[4..8].copy_from_slice(&(p.policy as u32).to_ne_bytes());
+    raw[8..16].copy_from_slice(&(if p.reset { SCHED_FLAG_RESET_ON_FORK } else { 0 }).to_ne_bytes());
+    if p.is_rt() { raw[20..24].copy_from_slice(&(p.prio as u32).to_ne_bytes()); }
+    else { raw[16..20].copy_from_slice(&(nice as i32).to_ne_bytes()); }
+    if !validate_user_buf(uattr, n) || unsafe { ua::copy_to_user(uattr, raw.as_ptr(), n) } != 0 { return -14; }
     0
 }
 
@@ -11278,16 +11449,19 @@ fn sys_prlimit64(
 }
 
 /// sched_setscheduler(pid, policy, param) and sched_setparam(pid, param)
-/// (`policy == None`). Admission only — see `sched::cred::sched_policy_check`.
+/// (`policy == None`). Who may ask for what: `sched::cred::sched_set`.
 fn sys_sched_setscheduler(pid: usize, policy: Option<usize>, param_ptr: usize) -> isize {
-    let pid = match sched::pidns::arg(pid as u32) { Ok(k) => k as usize, Err(e) => return e };
-    const SCHED_RESET_ON_FORK: usize = 0x4000_0000;
     if (pid as i32) < 0 || param_ptr == 0 { return -22; } // EINVAL
+    if policy.is_some_and(|p| (p as i32) < 0) { return -22; }
+    let pid = match sched::pidns::arg(pid as u32) { Ok(k) => k, Err(e) => return e };
     if !validate_user_buf(param_ptr, 4) { return -14; }
     let prio = match ua::read_user::<i32>(param_ptr) { Some(v) => v, None => return -14 };
-    let policy = policy.map(|p| ((p as u32 as i32) as usize & !SCHED_RESET_ON_FORK) as u32);
-    if let Some(p) = policy { if (p as i32) < 0 { return -22; } }
-    sched::cred::sched_policy_check(pid as u32, policy, prio)
+    sched::cred::sched_set(pid, sched::cred::SchedReq {
+        policy: policy.map(|p| p as u32 & !SCHED_RESET_ON_FORK),
+        prio: Some(prio),
+        nice: None,
+        reset: policy.map(|p| p as u32 & SCHED_RESET_ON_FORK != 0),
+    })
 }
 
 // ── VFS syscall implementations ───────────────────────────────────────────────
@@ -14560,8 +14734,9 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
             if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(Some(-16)); }
-            // Open files record the further mount they were opened through; the rest came through this one. Program
-            // images record none: not counted. The further mounts first: a close in between then only hides a file.
+            // Open files and mappings, program images among them, record the further mount they were opened through; the
+            // rest came through this one. Only an image in EXEC_FILES (no registry entry was to be had) knows its volume
+            // alone: not counted. The further mounts first: a close in between then only hides a file.
             let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
             if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(Some(-16)); }
@@ -24169,6 +24344,9 @@ struct CloneReq {
     pidfd: usize,
     /// clone3 `set_tid`: the pid the child must get.
     set_tid: Option<u32>,
+    /// clone3 CLONE_INTO_CGROUP: the descriptor of the cgroup's directory.
+    cgroup: Option<usize>,
+    start: sched::ChildStart,
 }
 
 const CLONE_VM:             usize = 0x0000_0100;
@@ -24231,7 +24409,7 @@ fn sys_clone_or_fork(
         return -22;
     }
     let pidfd = if flags & CLONE_PIDFD != 0 { ptid } else { 0 };
-    do_clone(CloneReq { flags, stack, ptid, ctid, tls, pidfd, set_tid: None, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
+    do_clone(CloneReq { flags, stack, ptid, ctid, tls, pidfd, set_tid: None, cgroup: None, start: Default::default(), userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
 }
 
 /// vfork(2): `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` — the child runs on
@@ -24241,7 +24419,7 @@ fn sys_clone_or_fork(
 fn sys_vfork(frame_ptr: usize) -> isize {
     const SIGCHLD: usize = 17;
     do_clone(CloneReq { flags: CLONE_VM | CLONE_VFORK | SIGCHLD, stack: 0, ptid: 0, ctid: 0,
-                        tls: 0, pidfd: 0, set_tid: None, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
+                        tls: 0, pidfd: 0, set_tid: None, cgroup: None, start: Default::default(), userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
 }
 
 /// clone3(uargs, size): `struct clone_args` translated onto the clone path.
@@ -24251,7 +24429,7 @@ fn sys_vfork(frame_ptr: usize) -> isize {
 /// not know (past VER2, 88 bytes) must be zero (E2BIG otherwise).
 /// `set_tid` picks the child's pid (one pid namespace level here, root
 /// only: EINVAL for more levels or an out-of-range pid, EPERM unprivileged,
-/// EEXIST when taken). `CLONE_INTO_CGROUP` is not supported (EINVAL).
+/// EEXIST when taken).
 fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
     const VER0: usize = 64;
     const VER2: usize = 88;
@@ -24309,8 +24487,8 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
             _ => return -14,
         }
     };
-    // Not supported here: placing the child in a cgroup.
-    if flags & CLONE_INTO_CGROUP != 0 { return -22; }
+    let cgroup = if flags & CLONE_INTO_CGROUP != 0 { Some(cgroup as usize) } else { None };
+    let start = sched::ChildStart { into: None, clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0 };
     // set_tid: one entry per pid-namespace level, and there is one level.
     let set_tid_pid = if set_tid_size != 0 {
         if set_tid_size > 1 { return -22; }
@@ -24323,18 +24501,14 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
         if !(sched::caps::host_capable(sched::caps::CAP_CHECKPOINT_RESTORE) || sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)) { return -1; }
         Some(want as u32)
     } else { None };
-    // Default handlers in the child: what the child of a fork that is about
-    // to exec wants. Dispositions are copied at fork; not modelled yet, so
-    // refuse rather than silently keep handlers the caller asked to drop.
-    if flags & CLONE_CLEAR_SIGHAND != 0 { return -22; }
 
-    let flags = (flags as usize) | exit_signal as usize;
+    let flags = (flags & LEGACY) as usize | exit_signal as usize;
     let pidfd_ptr = if flags & CLONE_PIDFD != 0 { pidfd as usize } else { 0 };
     if let Some(p) = set_tid_pid {
         if let Err(e) = sched::reserve_pid(p) { return e; }
     }
     let r = do_clone(CloneReq { flags, stack: sp, ptid: parent_tid as usize, ctid: child_tid as usize,
-                                tls: tls as usize, pidfd: pidfd_ptr, set_tid: set_tid_pid, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr);
+                                tls: tls as usize, pidfd: pidfd_ptr, set_tid: set_tid_pid, cgroup, start, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr);
     if let Some(p) = set_tid_pid { sched::release_reserved_pid(p); }
     r
 }
@@ -24374,7 +24548,8 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
         if req.set_tid.is_some() { return -22; }
     }
     if flags & (CLONE_THREAD | CLONE_PARENT) != 0 && cur_pidns_child != cur_pidns { return -22; }
-    if flags & CLONE_PARENT != 0 && cur_pidns != 0 && sched::pidns::self_v(sched::current_tgid()) == 1 { return -22; }
+    // An init, the first process included: nobody would collect its siblings.
+    if flags & CLONE_PARENT != 0 && (sched::pidns::self_v(sched::current_tgid()) == 1 || sched::parent_of_caller() == 0) { return -22; }
     if req.set_tid.is_some() && cur_pidns_child != 0 { return -22; }
     // The SEM_UNDO list names semaphores of the parent's namespace.
     if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM != 0 { return -22; }
@@ -24444,7 +24619,20 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
         None
     };
 
-    let ret = clone_or_fork_inner(&req, pidfd, frame_ptr);
+    let ret = loop {
+        if let Some(fd) = req.cgroup {
+            match vfs::clone_into_cgroup(fd) {
+                // A thread stays in the cgroup of its process.
+                Ok(s) if flags & CLONE_THREAD != 0 && s.src != s.dst.slot() => break -95, // EOPNOTSUPP
+                Ok(s) => req.start.into = if flags & CLONE_THREAD != 0 { None } else { Some(s) },
+                Err(e) => break e,
+            }
+        }
+        let r = clone_or_fork_inner(&req, pidfd, frame_ptr);
+        // Somebody moved the caller to another cgroup since the check.
+        if r != sched::cgroup::MOVED { break r; }
+        if sched::signal::fatal_signal_pending() { break -4; }
+    };
     if let Some(fd) = pidfd {
         if ret > 0 {
             vfs::pidfd_retarget(current_pid(), fd, ret as u32);
@@ -24488,7 +24676,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         // A vfork-style child gets its own fd table (below): EAGAIN up front
         // when the vfs pool has none left, as for fork.
         if flags & CLONE_THREAD == 0 && !vfs::fd_table_slot_free() { return -11; }
-        let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, |child_pid| {
+        let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, req.start, |child_pid| {
             if let Some(mut p) = undo.take() {
                 p.give(child_pid, if flags & CLONE_THREAD != 0 { parent_pid } else { child_pid });
             }
@@ -24532,6 +24720,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         let parent_pid = sched::tgid_of(current_pid());
         if !vfs::fd_table_slot_free() { return -11; } // EAGAIN, as for FORK
         let opts = sched::ForkOpts {
+            start: req.start,
             mntns: req.mntns,
             vfork: flags & CLONE_VFORK != 0,
             child_stack,
@@ -24539,6 +24728,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             exit_signal: (flags & CSIGNAL) as u8,
             set_tid: req.set_tid,
             share_fs: flags & CLONE_FS != 0,
+            sibling: flags & CLONE_PARENT != 0,
             userns: req.userns,
             pidns: req.pidns,
             netns: req.netns,

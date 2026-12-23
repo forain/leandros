@@ -72,6 +72,9 @@ pub struct CpuQueue {
     /// Queued slots that were light when queued (`SchedSlot::yl == 1`), and their count.
     light: [u64; OCC_WORDS],
     pub nlight: u32,
+    /// Queued slots with a real-time priority (`SchedSlot::rt`), and their count.
+    rt: [u64; OCC_WORDS],
+    pub nrt: u32,
     pub nr: u32,
     pub min_vr: u64,
     pub curr: u32,
@@ -81,7 +84,7 @@ pub struct CpuQueue {
 }
 
 impl CpuQueue {
-    const fn new() -> Self { Self { queued: [0; OCC_WORDS], summary: [0; SUM_WORDS], light: [0; OCC_WORDS], nlight: 0, nr: 0, min_vr: 0, curr: 0, last_pick_cands: 0 } }
+    const fn new() -> Self { Self { queued: [0; OCC_WORDS], summary: [0; SUM_WORDS], light: [0; OCC_WORDS], nlight: 0, rt: [0; OCC_WORDS], nrt: 0, nr: 0, min_vr: 0, curr: 0, last_pick_cands: 0 } }
 
     #[inline]
     pub fn is_queued(&self, idx: usize) -> bool { self.queued[idx / 64] & (1u64 << (idx % 64)) != 0 }
@@ -98,6 +101,20 @@ impl CpuQueue {
                     f(w * 64 + bits.trailing_zeros() as usize);
                     bits &= bits - 1;
                 }
+            }
+        }
+    }
+
+    /// `f` for every waiting slot with a real-time priority.
+    pub(crate) fn waiting_rt(&self, mut f: impl FnMut(usize)) {
+        let mut left = self.nrt;
+        for w in 0..OCC_WORDS {
+            if left == 0 { break; }
+            let mut bits = self.rt[w];
+            while bits != 0 {
+                f(w * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+                left = left.saturating_sub(1);
             }
         }
     }
@@ -312,6 +329,9 @@ fn pickable(i: usize) -> bool {
         && s.q_gen.load(Ordering::Relaxed) == s.gen.load(Ordering::Relaxed)
 }
 
+/// May CPU `c` run the queued slot `i` now?
+pub(crate) fn may_run(i: usize, c: usize) -> bool { pickable(i) && !filtered(i) && slot::allowed(i, c) }
+
 /// Slot `i` has been Ready for longer than `j`.
 #[inline]
 fn waits_longer(i: usize, j: usize) -> bool {
@@ -354,6 +374,11 @@ impl RqGuard {
             q.nlight += 1;
             NR_LIGHT[c].store(q.nlight, Ordering::Relaxed);
         }
+        if s.rt.load(Ordering::Relaxed) != 0 {
+            q.rt[idx / 64] |= 1u64 << (idx % 64);
+            q.nrt += 1;
+            crate::rt::joins(idx);
+        }
         s.cpu.store(c as u32, Ordering::Release);
         s.q_gen.store(s.gen.load(Ordering::Relaxed), Ordering::Relaxed);
         s.on_rq.store(c as u32 + 1, Ordering::Relaxed);
@@ -378,6 +403,7 @@ impl RqGuard {
                 q.nlight -= 1;
                 NR_LIGHT[c].store(q.nlight, Ordering::Relaxed);
             }
+            if q.nrt != 0 && q.rt[idx / 64] & b != 0 { q.rt[idx / 64] &= !b; q.nrt -= 1; }
         } else {
             slot::RQ_BAD.fetch_add(1, Ordering::Relaxed);
         }
@@ -641,8 +667,9 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
 
 /// CPU `a` carries `diff` more weight than `b`: swap a waiting task of each so that the difference gets as small as
 /// possible (`cgweight`). The number of tasks stays, so the count balance does not undo it. False if no swap helps or a
-/// queue is busy.
+/// queue is busy, or a CPU cannot switch (`is_held`): what came there would wait for the tick that takes it away again.
 pub(crate) fn swap_weight(a: usize, b: usize, diff: u64) -> bool {
+    if is_held(a) || is_held(b) { return false; }
     let mut qa = lock(a);
     let Some(mut qb) = try_lock(b) else { TRY_FAIL.fetch_add(1, Ordering::Relaxed); return false };
     let tk = crate::ticks();
@@ -817,7 +844,7 @@ fn newidle_steal(g: &mut RqGuard, me: usize) -> bool {
 }
 
 /// Pick the next task for CPU `me` and take it off the queue (the caller
-/// claims it). Order: the tick balance if a tick passed and then a task that has
+/// claims it). Order: the tick balance if a tick passed, a real-time task (`rt`), a task that has
 /// waited too long (`overdue`), EEVDF over our
 /// queue, else a new-idle steal.
 pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
@@ -833,8 +860,10 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
         tick_balance(g, me);
         overdue = g.overdue();
     }
-    let (mut pick, n) = g.eevdf();
-    if overdue.is_some() { pick = overdue; OVERDUE.fetch_add(1, Ordering::Relaxed); }
+    let rt = if g.nrt != 0 { crate::rt::pick(g, me) } else { None };
+    let (pick0, n) = if rt.is_some() { (rt, g.nr) } else { g.eevdf() };
+    let mut pick = pick0;
+    if overdue.is_some() && rt.is_none() { pick = overdue; OVERDUE.fetch_add(1, Ordering::Relaxed); }
     g.last_pick_cands = n;
     if pick.is_none() && newidle_steal(g, me) {
         pick = g.eevdf().0;
@@ -889,6 +918,7 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
     }
     if requeue {
         SCHED[idx].ready_since.store(now_ns, Ordering::Relaxed);
+        if SCHED[idx].rt.load(Ordering::Relaxed) != 0 { crate::rt::preempted(idx, BALANCE_DUE[me].load(Ordering::Relaxed)); }
         if !slot::allowed(idx, me) {
             switch_back_foreign(g, me, idx);
             return;
@@ -920,6 +950,7 @@ pub fn stealable_work(me: usize) -> bool {
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
     write!(f, " weight_swaps {}", l(&WEIGHT_SWAPS))?;
+    crate::rt::fmt_stats(f)?;
     write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {} held_pulls {} overdue {}",
         l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8, l(&HELD_PULLS), l(&OVERDUE))?;
     write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
