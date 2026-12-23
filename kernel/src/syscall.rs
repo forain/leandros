@@ -533,9 +533,12 @@ pub(crate) fn mmap_files_on_port(port: u32) -> bool {
 }
 
 /// Is a file mapped that was opened through mount `mnt` of namespace `ns` (`vfs::ofd::mnt_of`), its descriptor closed or not?
-fn mmap_files_through(ns: u16, mnt: u32) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt))
+/// Takes address spaces: no filesystem lock held.
+fn mapped_through(ns: u16, mnt: u32) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
 }
+/// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
+fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
 
 /// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
 fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
@@ -3144,11 +3147,12 @@ fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usiz
     false
 }
 
-/// What mprotect may never give a new mapping, because of the file and how it was opened.
+/// What mprotect may never give a new mapping, because of the file and how it was opened; and the mount it was opened through.
 #[derive(Clone, Copy)]
-struct MmapBars { exec: bool, write: bool }
+struct MmapBars { exec: bool, write: bool, via: u64 }
 impl MmapBars {
     fn set(self, as_: &mut mm::vmm::AddressSpace, at: usize, len: usize) -> bool {
+        if self.via != 0 { as_.set_via(at, self.via); }
         (!self.exec || as_.mark_noexec_mount(at, len)) && (!self.write || as_.mark_nomaywrite(at, len))
     }
 }
@@ -3242,6 +3246,10 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
         exec: noexec_file,
         write: flags & 0x01 != 0 && !file.is_none()
             && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
+        via: match file.kind() {
+            Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, via_word),
+            _ => 0,
+        },
     };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
@@ -12707,7 +12715,7 @@ fn mount_to_ro(writers: &dyn Fn() -> bool, set: &dyn Fn(bool)) -> bool {
 /// Is a file open for writing, or mapped shared and writable, that was opened through mount `id` of namespace `ns` (u16::MAX: a
 /// bind or alias mount of the first one)?
 fn mnt_has_writers(ns: u16, id: u32) -> bool {
-    vfs::ofd::writer_through(ns, id) || mapped_for_write(|m| m.via.mnt == (ns, id))
+    vfs::ofd::writer_through(ns, id) || mapped_for_write(|m| m.via.mnt == (ns, id)) || sched::mapped_via(via_word((ns, id)), true)
 }
 
 /// Change the flags and the propagation of a mount of namespace `ns`, named by its path or its id (`rec`: and of those below).
@@ -12945,7 +12953,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_DETACH == 0 {
         let t = target.ns_bytes();
         if let Some(id) = vfs::mnt::umountable_at(mns, t) {
-            if vfs::ofd::opened_through(mns, id) || mmap_files_through(mns, id) || cwd_or_root_in(t, mns) { return -16; }
+            if vfs::ofd::opened_through(mns, id) || mapped_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id)) { return -16; }
         }
         if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
             if local == 1 && memfs_server::sb_busy(sb) { return -16; }
@@ -12989,11 +12997,11 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     r
 }
 
-/// Has a task of namespace `mns` its cwd or root at or below the mount point `at`? (Both are paths: one left below a mount point
-/// that is gone would name another directory.) Not asked for "/", which every task is below.
-pub(crate) fn cwd_or_root_in(at: &[u8], mns: sched::ns::NsId) -> bool {
+/// Has a task of namespace `mns` its cwd or root in the mount at `at`, `made` as in `sched::cwd_or_root_in`? Not asked for "/", which
+/// every task is below.
+pub(crate) fn cwd_or_root_in(at: &[u8], mns: sched::ns::NsId, made: u64) -> bool {
     let at = at.strip_suffix(b"/").unwrap_or(at);
-    !at.is_empty() && (sched::any_cwd_under_ns(at, mns) || sched::any_root_under_ns(at, mns))
+    !at.is_empty() && sched::cwd_or_root_in(at, mns, made)
 }
 
 /// MNT_FORCE, before any check whether the mount is busy: the file system of the mount at `target` ends the calls that wait for
@@ -13019,7 +13027,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // and while a task's cwd or root is inside.
     if !lazy {
         if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
-            if vfs::alias::open_refs(id) != 0 || mmap_files_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns) { return -16; }
+            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return -16; }
         }
     }
     if !lazy && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
@@ -13052,6 +13060,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
     let t = target_str.trim_end_matches('/');
     if !memfs_server::is_mounted(t) { return None; }
+    if umount_flags & 2 == 0 && vfs::mount_at_prefix(t).is_some_and(|e| cwd_or_root_in(t.as_bytes(), sched::current_mntns(), e.made)) { return Some(-16); }
     let r = memfs_server::unmount(t, umount_flags & 2 != 0);
     if r == 0 {
         vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
@@ -13083,10 +13092,10 @@ impl fscore::detach::Detached for FuseDetached {
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
-    if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
+    let Some(e) = vfs::mount_at_prefix(target_str).filter(|e| e.fstype.starts_with("fuse")) else { return None };
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 2 == 0 {
-        if cwd_or_root_in(target_str.as_bytes(), sched::current_mntns()) { return Some(-16); }
+        if cwd_or_root_in(target_str.as_bytes(), sched::current_mntns(), e.made) { return Some(-16); }
         drain_map_holds();
     }
     // MNT_FORCE ended the connection already (`fuse_server::umount_begin`); it does not take away a mount in use.
@@ -13122,7 +13131,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
-            if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
+            if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
             // Open files record the further mount they were opened through; the rest came through this one. Program
             // images record none: not counted. The further mounts first: a close in between then only hides a file.
             let further = vfs::alias::f2fs_ids_of(target_str.as_bytes());
@@ -13139,7 +13148,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
         let mns = sched::current_mntns();
         fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
-            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+            || sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port))
     };
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until

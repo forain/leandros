@@ -2210,6 +2210,12 @@ pub fn shared_may_write_all(caps: &[usize]) -> usize {
     aswalk::for_each(aswalk::Kind::Protect, |a| a.shared_may_write(caps))
 }
 
+/// Does a process map a built-in memory file that was opened through mount `via` ([`mm::vmm::AddressSpace::mapped_via`])? Same
+/// locking rules as [`shared_may_write_all`].
+pub fn mapped_via(via: u64, write: bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via(via, write)) > 0
+}
+
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
@@ -3408,35 +3414,22 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
     Some(cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])))
 }
 
-/// True when any task's cwd is `prefix` or below it (umount busy check).
-/// An exited task waiting to be reaped holds no cwd or root (Linux drops its `fs_struct` in `do_exit`).
-pub fn any_cwd_under(prefix: &[u8]) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
+/// Ids of mounts, of the first mount namespace and of the others: counted up, so an id also tells which mounts are older.
+static MOUNT_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1000);
+/// `n` new mount ids; the first one.
+pub fn mount_ids(n: usize) -> u64 { MOUNT_IDS.fetch_add(n as u64, Ordering::SeqCst) }
+/// The id the next mount gets.
+fn mount_ids_next() -> u64 { MOUNT_IDS.load(Ordering::SeqCst) }
 
-/// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
-pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+/// Has a task of mount namespace `mntns` its cwd or its root (a chroot keeps a mount alive like a cwd does) in the mount at `prefix`?
+/// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's id plus one,
+/// or 0 when that is not known (then the path alone counts). An exited task waiting to be reaped holds no cwd or root (Linux drops
+/// its `fs_struct` in `do_exit`).
+pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool {
+    let within = |p: &Option<alloc::sync::Arc<[u8]>>, at: u64| at >= made
+        && p.as_ref().map_or(false, |c| c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'));
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
-
-/// True when any task of mount namespace `mntns` is chrooted to `prefix` or below it (umount busy check; a chroot
-/// whose root lies inside the mount keeps it alive like a cwd does).
-pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && (within(&t.cwd, t.fs_at.0) || within(&t.root, t.fs_at.1)));
     r
 }
 
@@ -3674,7 +3667,8 @@ pub fn set_root(path: &[u8]) -> bool {
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
@@ -3756,7 +3750,8 @@ pub fn set_cwd(path: &[u8]) -> bool {
         let mut rq = RUN_QUEUE.lock();
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok

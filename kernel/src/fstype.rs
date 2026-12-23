@@ -688,7 +688,7 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
     let used = || sv.open_files() > 0 || crate::syscall::mmap_files_on_port(port);
     let remote = is_remote(&sv);
     // MNT_FORCE ended the calls that wait for a server (`umount_begin`); a mount in use is EBUSY with it too, as on Linux.
-    if !detach && (used() || crate::syscall::cwd_or_root_in(target.as_bytes(), sched::current_mntns())) { return Some(-16); }
+    if !detach && (used() || crate::syscall::cwd_or_root_in(target.as_bytes(), sched::current_mntns(), vfs::mount_made(target, port))) { return Some(-16); }
     // Lazy: until the last file or mapping goes, or the daemon has what was written.
     if detach && (used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN)) {
         let range;

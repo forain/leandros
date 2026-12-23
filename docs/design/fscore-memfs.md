@@ -249,8 +249,9 @@ Not measured yet, so both knobs below stay off by default.
   instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files (`/tmp/dmabuf:N`,
   `/tmp/memfd:NAME`, `/proc` snapshots) name the pool directly and are not affected.
 * **umount** of a tmpfs is EBUSY while a task of the same mount namespace has its cwd or root inside, whatever other mounts the
-  instance has; a cwd of another namespace with the same text no longer counts. Open: which mount a file was opened through is
-  not recorded, so open files hold only the last mount.
+  instance has; a cwd of another namespace with the same text no longer counts. A cwd or root set before
+  the mount was made lies below it and does not count either (`sched::cwd_or_root_in`). Open files and mappings, those of the
+  pool too (`VmaRegion::via`), hold the mount they were opened through.
 * **Still on the pool:** dma-buf exports, `/proc` snapshots, and memfds and the built-in trees by default.
 * **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
   the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.

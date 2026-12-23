@@ -85,9 +85,14 @@ pub struct VmaRegion {
     /// mapping (`mremap`), and to name it in `/proc/<pid>/maps`. An absent
     /// page of such a VMA (zapped by truncation) raises SIGBUS.
     pub vmo:       u64,
+    /// The mount a built-in memory file was opened through, for as long as it is mapped (0: none; see `AddressSpace::set_via`).
+    pub via:       u64,
     /// Adaptive fault-around state (page-cache hit path only), see [`FaState`].
     pub fa:        FaState,
 }
+
+/// Did any mapping ever get a mount ([`AddressSpace::set_via`])? Else there is nothing to look for.
+pub static ANY_VIA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Per-VMA fault-around history, mutated under the address-space lock the fault holds.
 #[derive(Clone, Copy, Default)]
@@ -1162,6 +1167,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         Ok(())
@@ -1245,6 +1251,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         Ok(())
@@ -1308,6 +1315,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
 
@@ -1367,6 +1375,7 @@ impl AddressSpace {
             shm:       if is_shared { Some(crate::shmem::ShmObj::new()) } else { None },
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         true
@@ -1475,6 +1484,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         true
@@ -1597,6 +1607,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         true
@@ -2589,7 +2600,7 @@ impl AddressSpace {
         let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
         let (r_end, tail_pages, flags, prot, map_flags,
              file_cap, right_off, right_len, cow, tail_written,
-             tail_shm, tail_shm_pgoff, tail_vmo) = {
+             tail_shm, tail_shm_pgoff, (tail_vmo, tail_via)) = {
             let r = self.regions[idx].as_mut().unwrap();
             if !r.try_make_lazy() { return Err(()); }
 
@@ -2636,7 +2647,7 @@ impl AddressSpace {
 
             (r_end, tail, r.flags, r.prot, r.map_flags,
              r.file_cap, right_off, right_len, r.cow, tail_w,
-             r.shm.clone(), r.shm_pgoff + split_idx, r.vmo)
+             r.shm.clone(), r.shm_pgoff + split_idx, (r.vmo, r.via))
         };
 
         // Each surviving VMA holds its own reference on the backing file.
@@ -2662,6 +2673,7 @@ impl AddressSpace {
             shm: tail_shm,
             shm_pgoff: tail_shm_pgoff,
             vmo: tail_vmo,
+            via: tail_via,
             fa: FaState { adv: head_adv, ..Default::default() },
         };
 
@@ -3065,7 +3077,7 @@ impl AddressSpace {
     pub fn merge_anon_prev(&mut self, virt: usize) -> bool {
         fn plain(r: &VmaRegion) -> bool {
             r.lazy && r.phys == 0 && r.file_cap == 0 && r.file_off == 0 && r.file_len == 0
-                && !r.cow && r.shm.is_none() && r.vmo == 0 && r.written.is_empty()
+                && !r.cow && r.shm.is_none() && r.vmo == 0 && r.via == 0 && r.written.is_empty()
                 && r.map_flags & MAP_SHARED == 0
         }
         let virt = virt & !(PAGE_SIZE - 1);
@@ -3107,6 +3119,18 @@ impl AddressSpace {
             vmo_retain(vmo);
             vmo_release(old);
         }
+    }
+
+    /// The new mapping at `virt` is of a file opened through mount `via`.
+    pub fn set_via(&mut self, virt: usize, via: u64) {
+        ANY_VIA.store(true, Ordering::SeqCst);
+        if let Some(r) = self.regions.iter_mut().flatten().find(|r| r.start == virt) { r.via = via; }
+    }
+
+    /// Mappings of files opened through mount `via`; with `write` those that are shared and are or can become writable.
+    pub fn mapped_via(&self, via: u64, write: bool) -> usize {
+        self.regions.iter().flatten().filter(|r| r.via == via && r.start < r.end
+            && (!write || r.map_flags & MAP_SHARED != 0 && r.map_flags & MAP_NOMAYWRITE == 0)).count()
     }
 
     /// Lazy `MAP_SHARED` mapping of a tmpfs/memfd object: the VMA only names

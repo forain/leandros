@@ -1191,13 +1191,13 @@ pub fn covers(path: &[u8]) -> bool {
 /// True when a memfs mount is at `prefix`.
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
-/// umount(2) of the memfs at `prefix`. Busy = an open file, a mapping or a task's cwd inside: EBUSY.
+/// umount(2) of the memfs at `prefix`. Busy = an open file or a mapping: EBUSY (the caller looks for a task's cwd inside).
 /// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
 pub fn unmount(prefix: &str, detach: bool) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let held = !idle(&m);
-    if !detach && (held || sched::any_cwd_under(prefix.as_bytes())) { return -16; }
+    if !detach && held { return -16; }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };

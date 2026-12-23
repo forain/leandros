@@ -99,11 +99,12 @@ pub struct MntNs {
     pub owner_user: NsId,
     pub mnts: Vec<Mnt>,
     pub seq: u64,
+    /// Mounts with a lower id were copied from another namespace: older than their id.
+    pub copied: u32,
 }
 
 /// Leaf lock: never held across sched or port calls.
 static NS: Mutex<BTreeMap<NsId, MntNs>> = Mutex::new(BTreeMap::new());
-static NEXT_ID: AtomicU32 = AtomicU32::new(1000);
 
 /// Lock the trees with room for `n` more mounts in the one of `ns`: ENOSPC at its limit, ENOMEM when the room cannot be had. The memory
 /// is taken without the lock.
@@ -133,8 +134,10 @@ fn lock_order(ns: NsId) -> Option<(MutexGuard<'static, BTreeMap<NsId, MntNs>>, V
 }
 
 /// `n` consecutive new mount ids: the first.
-pub fn alloc_mnt_ids(n: usize) -> u32 { NEXT_ID.fetch_add(n as u32, Ordering::Relaxed) }
-pub fn alloc_mnt_id() -> u32 { NEXT_ID.fetch_add(1, Ordering::Relaxed) }
+/// What `sched::cwd_or_root_in` wants to know of the mount `id` of `ns`.
+pub fn made(ns: NsId, id: u32) -> u64 { NS.lock().get(&ns).map_or(0, |s| if id < s.copied { 0 } else { id as u64 + 1 }) }
+pub fn alloc_mnt_ids(n: usize) -> u32 { sched::mount_ids(n) as u32 }
+pub fn alloc_mnt_id() -> u32 { sched::mount_ids(1) as u32 }
 
 /// Result of a tree walk.
 pub struct Xlat {
@@ -492,7 +495,8 @@ pub fn copy(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Resul
             if m.group != 0 { m.master = m.group; m.group = 0; }
         }
     }
-    NS.lock().insert(dst, MntNs { owner_user: dst_owner, mnts, seq });
+    let copied = base + mnts.len() as u32;
+    NS.lock().insert(dst, MntNs { owner_user: dst_owner, mnts, seq, copied });
     Ok(())
 }
 
@@ -677,7 +681,7 @@ pub fn open_tree_clone(ns: NsId, src: &[u8], rec: bool, anon: NsId, anon_owner: 
     lock_room(&ANON, 1)?.push((anon, is_dir));
     for m in add.iter() { sb_get(m.sb); }
     ATTACHED.lock().retain(|a| a.0 != anon); // namespace ids are recycled
-    NS.lock().insert(anon, MntNs { owner_user: anon_owner, mnts: add, seq: 0 });
+    NS.lock().insert(anon, MntNs { owner_user: anon_owner, mnts: add, seq: 0, copied: 0 });
     Ok(())
 }
 
@@ -1373,7 +1377,7 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
         mk(3, 2, b"/f", b"/etc/hosts", 0),
         mk(4, 2, b"/d/n", b"/srv/n", 0),
     ];
-    NS.lock().insert(ns, MntNs { owner_user: 0, mnts: t, seq: 0 });
+    NS.lock().insert(ns, MntNs { owner_user: 0, mnts: t, seq: 0, copied: 0 });
     let chk = |p: &[u8], want: &[u8]| translate(ns, p).map(|x| x.backing == want).unwrap_or(false);
     out.push(("walk_root", chk(b"/x/y", b"/x/y")));
     out.push(("walk_mount", chk(b"/a/q", &join(&r1, b"/q"))));
@@ -1490,8 +1494,6 @@ static ALIASES: Mutex<Vec<Alias>> = Mutex::new(Vec::new());
 static SELF_BINDS: Mutex<Vec<(Vec<u8>, u8, u32, u32)>> = Mutex::new(Vec::new());
 /// `SELF_BINDS.len()`, kept next to every push/remove so lookups skip the lock while it is empty.
 static SELF_N: AtomicUsize = AtomicUsize::new(0);
-/// Generation counter for ns-0 mounts; never reused.
-static MNT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 /// Mounts some open file description was opened under: id -> `(refs, flags)`.
 /// `flags` is None while the mount is live and holds its flags once it was
 /// removed/replaced, so an fd opened under it keeps them (Linux keeps the
@@ -1499,7 +1501,9 @@ static MNT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 /// exactly while `refs > 0`: the last `mnt_unref` frees it.
 static MREFS: Mutex<Table<(u32, Option<u8>)>> = Mutex::new(Table::new());
 
-fn next_id() -> u32 { (MNT_GEN.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) | 0x8000_0000 }
+fn next_id() -> u32 { (sched::mount_ids(1) as u32 & 0x7fff_ffff) | 0x8000_0000 }
+/// What `sched::cwd_or_root_in` wants to know of the mount `id`.
+pub fn made(id: u32) -> u64 { (id & 0x7fff_ffff) as u64 + 1 }
 /// Is `id` an ns-0 mount generation id?
 pub fn is_gen(id: u32) -> bool { id & 0x8000_0000 != 0 }
 /// An open file description now holds a reference on ns-0 mount `id`.
