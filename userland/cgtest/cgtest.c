@@ -869,16 +869,19 @@ static int t_cg_dirfd_open(void)
     CHECK(r >= 0);
     CHECK(read((int)r, b, sizeof b) > 0 && b[0] == '9');
     close((int)r);
+    struct stat was, st;
+    CHECK(fstat(d, &was) == 0 && was.st_nlink > 0);
     CHECK(rmdir(CGR "/cgt_df") == 0);
+    CHECK(fstat(d, &st) == 0 && st.st_ino == was.st_ino);
     /* the descriptor stays that directory's, also when other cgroups are made */
-    struct stat st;
     char n[64];
     for (int i = 0; i < 8; i++) { snprintf(n, sizeof n, CGR "/cgt_df%d", i); CHECK(mkdir(n, 0755) == 0); }
     CHECK(openat(d, "pids.max", O_RDONLY) < 0 && errno == ENOENT);
+    CHECK(fstat(d, &st) == 0 && st.st_ino == was.st_ino);
     if (geteuid() == 0) (void)!fchown(d, 1000, 1000);
     for (int i = 0; i < 8; i++) {
         snprintf(n, sizeof n, CGR "/cgt_df%d", i);
-        CHECK(stat(n, &st) == 0 && st.st_uid == geteuid());
+        CHECK(stat(n, &st) == 0 && st.st_uid == geteuid() && st.st_ino != was.st_ino);
         CHECK(rmdir(n) == 0);
     }
     close(d);

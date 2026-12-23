@@ -20639,7 +20639,7 @@ fn handle_fstat_inner(kind: VnodeKind, stat_ptr: usize, dev_out: &mut Option<u64
         let there = cgroupfs::dir_there(cg, gen);
         let (u, g) = if there { sched::cgroup::dir_owner(cg) } else { (0, 0) };
         let links = if there { 2 + sched::cgroup::nr_children(cg) as u64 } else { 0 };
-        write_stat_full(stat_ptr, S_IFDIR | 0o755, links, 0, cgroupfs::dir_ino(cg), u, g);
+        write_stat_full(stat_ptr, S_IFDIR | 0o755, links, 0, cgroupfs::dir_ino_of(cg, gen), u, g);
         return ok_reply();
     }
     if let VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. } = kind {

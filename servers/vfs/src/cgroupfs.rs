@@ -420,9 +420,9 @@ pub fn write(pid: u32, by: &xattr::Cred, c: Ctl, data: &[u8]) -> isize {
 /// id (st_ino == handle id, as on Linux kernfs); the handle generation is the
 /// slot generation.
 pub const INO_BASE: u64 = 0x6000_0000;
-pub fn dir_ino(cg: CgId) -> u64 {
-    INO_BASE + ((((cgroup::generation(cg) as u64) << 10) | (cg as u64 & 0x3FF)) * 64)
-}
+pub fn dir_ino(cg: CgId) -> u64 { dir_ino_of(cg, cgroup::generation(cg)) }
+/// The number of the directory opened as `cg` with generation `gen`, also after its removal.
+pub fn dir_ino_of(cg: CgId, gen: u32) -> u64 { INO_BASE + ((((gen as u64) << 10) | (cg as u64 & 0x3FF)) * 64) }
 
 /// Handle generation carried by the id `ino` (None when it is not a cgroup id).
 pub fn ino_gen(ino: u64) -> Option<u32> {
