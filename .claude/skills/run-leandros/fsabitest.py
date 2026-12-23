@@ -189,8 +189,8 @@ def main():
         check("unknown / unaliased / path-like type names are refused", all(re.search(k + r"=[1-9]", o) for k in ("NX_RC", "JFS_RC", "PATH_RC", "CHR_RC")), o.strip()[-300:])
         check("no module loaded by the refused names", re.search(r"CHR_RC=\d+\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-200:])
         # A mount namespace of its own loads the module too; the type itself can only be mounted in the initial one (EINVAL).
-        o = run("grep -c '^hellofs ' /proc/modules; unshare -m mount -t hellofs -o ro none /mnt/nx; echo NS_RC=$?; grep -c '^hellofs ' /proc/modules; "
-                "unshare -m mount -t nosuchfs none /mnt/nx 2>&1 | tail -n 1; kmodctl rmmod hellofs; echo NSRM_RC=$?; echo NS_END")
+        o = run("grep -c '^hellofs ' /proc/modules; /bin/busybox.static unshare -m mount -t hellofs -o ro none /mnt/nx; echo NS_RC=$?; grep -c '^hellofs ' /proc/modules; "
+                "/bin/busybox.static unshare -m mount -t nosuchfs none /mnt/nx 2>&1 | tail -n 1; kmodctl rmmod hellofs; echo NSRM_RC=$?; echo NS_END")
         check("mount in a mount namespace loads the type's module", re.search(r"\n1\s*\n", o.split("NS_RC=")[-1].replace("\r", "")) is not None and "NSRM_RC=0" in o, o.strip()[-300:])
         check("unknown type in a mount namespace is ENODEV", re.search(r"No such device", o, re.I) is not None, o.strip()[-300:])
         o = run("mknod /tmp/fsal c 10 230; cat /tmp/fsal 2>&1 | head -c 20; echo; grep -c '^hellofs ' /proc/modules; grep -c hellofs /proc/filesystems; echo CH_END")

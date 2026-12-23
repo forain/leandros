@@ -203,11 +203,12 @@ def main():
         check("covered_volume_gets_no_second_mount", g4("ONE") == "0 B" and re.match(r"[1-9]\d* 0$", g4("SECOND")) is not None and g4("BACK") == "0 A"
               and g4("LAST") == "0 0" and "DONE4" in out4, f"{g4('ONE')!r} {g4('SECOND')!r} {g4('BACK')!r} {g4('LAST')!r}")
         # The second mount of a volume has its own flags, from mount(2) and from a remount; the first one keeps its own.
+        # mount(8) adds a remount's options to the present ones.
         rc, out5 = drv("run", "o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
                        "t() { /mnt/$2/x 2>/dev/null; e=$?; cat /mnt/$2/n 2>/dev/null; n=$?; echo $1_$2=$(o /mnt/$2) exec=$e dev=$n; }; "
                        f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; mknod /mnt/sda/n c 1 3; "
                        f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; t N sda; t N dup; "
-                       "mount -o remount,rw /mnt/dup; t C sda; t C dup; mount -o remount,noexec /mnt/dup; t X sda; t X dup; "
+                       "mount -o remount,rw,suid,dev,exec /mnt/dup; t C sda; t C dup; mount -o remount,noexec /mnt/dup; t X sda; t X dup; "
                        "umount /mnt/dup; rm -f /mnt/sda/x /mnt/sda/n; umount /mnt/sda; echo DONE5", "120", timeout=200)
         g5 = lambda tag: (re.search(rf"^{tag}=(.*)$", out5, re.M) or [None, ""])[1].strip()
         def flags2(tag, want, ex, dev):

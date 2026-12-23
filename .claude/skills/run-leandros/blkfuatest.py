@@ -40,8 +40,10 @@ def main():
     run_id_img = f"{run_id}-{dev}"
     img = os.path.join(REPO, f"blkfua-{run_id_img}.img")
     img2 = os.path.join(REPO, f"blkfua-{run_id_img}-2.img")
+    # Sizes no other disk of the guest has: the scratch disks are found by them, /home may have a name between theirs.
+    size = {img: 264 << 20, img2: 260 << 20}
     for p in (img, img2):
-        with open(p, "wb") as f: f.truncate(256 * 1024 * 1024)
+        with open(p, "wb") as f: f.truncate(size[p])
     # An f2fs volume that is not the root, on a disk with discard: nobody may discard it while it is mounted.
     img3 = os.path.join(REPO, f"blkfua-{run_id_img}-3.img")
     subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img3, "--size", "256M"], check=True, stdout=subprocess.DEVNULL)
@@ -82,8 +84,9 @@ def main():
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
         ok = "[KTEST] blkfua PASS" in log and "[KTEST] blkreuse PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
         rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
+        of_size = lambda p: f"$(grep -lx {size[p] >> 9} /sys/block/vd*/size | cut -d/ -f4)"
         runs = [f"/bin/vfstest discard {node} {can}" for node, can in
-                ([("/dev/nvme1n1", "yes")] if dev == "nvme" else [("/dev/vda", "yes"), ("/dev/vdb", "no")])]
+                ([("/dev/nvme1n1", "yes")] if dev == "nvme" else [("/dev/" + of_size(img), "yes"), ("/dev/" + of_size(img2), "no")])]
         runs.append("mkdir -p /home/trim && /bin/fpostest -t /home/trim")
         if dev != "nvme":
             m = "/mnt/blkfuamnt"
