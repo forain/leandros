@@ -209,9 +209,10 @@ fn adopt(bus: u8, e: xhci::Enumerated, hot: bool) -> Option<XhciBulk> {
     }
     let is_bt = i.class == 0xE0;
     let (vid, pid) = (i.vendor, i.product);
-    uevent("add", &i);
-    DEVICES.lock().push(i);
+    // The event comes last: who gets it looks the device up in /sys.
+    DEVICES.lock().push(i.clone());
     devices_changed();
+    uevent("add", &i);
     let audio = match audio {
         Some(f) if is_bt && !cfg!(feature = "bt-module") => {
             usb_log!("[USB] bus {} slot {}: Bluetooth HCI function\n", bus, f.slot);
