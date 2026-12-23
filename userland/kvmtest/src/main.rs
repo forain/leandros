@@ -47,6 +47,8 @@ unsafe fn coherent(p: *const u8) {
 extern "C" {
     fn open(path: *const u8, flags: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn fsync(fd: c_int) -> c_int;
+    fn unlink(path: *const u8) -> c_int;
     fn ioctl(fd: c_int, req: usize, ...) -> c_int;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
@@ -2545,9 +2547,99 @@ unsafe fn ph_excmte() -> bool {
     pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin and a host CoW break after fork; file-backed slot EINVAL; no-cap VM hides MTE; REG_LIST lists GCR/RGSR/TFSR/TFSRE0 and they round-trip; KVM_ARM_MTE_COPY_TAGS validates, round-trips and copies partially")
 }
 
+// ---- a memslot goes away while a vCPU waits for one of its pages (both architectures) -----------
+static PS_STOP: AtomicU64 = AtomicU64::new(0);
+static PS_BAD: AtomicU64 = AtomicU64::new(0);
+/// Run the vCPU until told to stop. Without a slot the guest's access is an MMIO exit: just run on.
+extern "C" fn pinslot_thread(_a: *mut c_void) -> *mut c_void {
+    unsafe {
+        while PS_STOP.load(SeqCst) == 0 {
+            let (rc, e) = vrun(RUN_VCPU.load(SeqCst) as c_int);
+            let ex = rd32(RUN_PTR.load(SeqCst) as *mut u8, 8 /* exit_reason */);
+            if !(rc == 0 && ex == 6 /* KVM_EXIT_MMIO */ || rc < 0 && e == EINTR) { PS_BAD.store(1 << 32 | (e as u64) << 16 | ex as u64, SeqCst); break; }
+        }
+        RUN_DONE.store(1, SeqCst);
+    }
+    null_mut()
+}
+unsafe fn ps_read(p: *const u8) -> u32 { coherent(p); (p as *const u32).read_volatile() }
+
+/// Every round gives the guest a page of a file that is not in memory, at guest address `gpa` in slot 1, and after 0 to 390 us
+/// another page instead. The guest stores to `gpa` all the time, so its vCPU often is asleep until the file page has been
+/// read. When the new slot is there, the stores must go to the new page, and none may reach the old one any more.
+unsafe fn pin_slot(n: &[u8], vm: c_int, vcpu: c_int, run: *mut u8, gpa: u64) -> bool {
+    const PASSES: usize = 5;
+    const SPOTS: usize = 8;
+    const STRIDE: usize = 64 * 4096; // further than the read-ahead
+    let fd = open(b"/root/kvmtest.pin\0".as_ptr(), 0x242 /* O_RDWR|O_CREAT|O_TRUNC */, 0o600 as c_int);
+    if fd < 0 { return skip(n, b"no file in /root"); }
+    unlink(b"/root/kvmtest.pin\0".as_ptr());
+    let zero = [0u8; 4096];
+    for _ in 0..SPOTS * STRIDE / 4096 { if write(fd, zero.as_ptr(), 4096) != 4096 { close(fd); return skip(n, b"no room for a file of 2 MiB in /root"); } }
+    let slot = |hva: *mut c_void, size: u64| ioctl(vm, KVM_SET_USER_MEMORY_REGION, &MemRegion { slot: 1, flags: 0, gpa, size, hva: hva as u64 } as *const MemRegion);
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    RUN_VCPU.store(vcpu as u64, SeqCst); RUN_PTR.store(run as u64, SeqCst);
+    RUN_DONE.store(0, SeqCst); PS_STOP.store(0, SeqCst); PS_BAD.store(0, SeqCst);
+    let mut th = 0usize;
+    if pthread_create(&mut th, null(), pinslot_thread, null_mut()) != 0 { return fail(n, b"pthread_create", 0); }
+    let mut why: Option<(&[u8], u64)> = None;
+    let mut early = 0u64;
+    'all: for pass in 0..PASSES {
+        // Clean page cache out: the file's pages come from the disk again.
+        fsync(fd);
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), 1);
+        if d >= 0 { write(d, b"1".as_ptr(), 1); close(d); }
+        for spot in 0..SPOTS {
+            let old = mmap(null_mut(), 4096, 3, 2 /* MAP_PRIVATE */, fd, (spot * STRIDE) as i64);
+            let new = mmap(null_mut(), 4096, 3, 0x22, -1, 0);
+            if old as isize == -1 || new as isize == -1 { why = Some((b"mmap errno", errno() as u64)); break 'all; }
+            if slot(old, 4096) != 0 { why = Some((b"slot on the file page, errno", errno() as u64)); break 'all; }
+            let end = now_ns() + (pass * SPOTS + spot) as u64 * 10_000;
+            while now_ns() < end { core::hint::spin_loop(); }
+            if slot(old, 0) != 0 || slot(new, 4096) != 0 { why = Some((b"slot change errno", errno() as u64)); break 'all; }
+            // The guest arrives at the new page and goes on storing there.
+            let first = ps_read(new as *const u8);
+            let t0 = now_ns();
+            while ps_read(new as *const u8) == first && PS_BAD.load(SeqCst) == 0 && now_ns() - t0 < 5_000_000_000 { usleep(100); }
+            if PS_BAD.load(SeqCst) != 0 { why = Some((b"KVM_RUN, errno << 16 | exit reason", PS_BAD.load(SeqCst) & 0xffff_ffff)); break 'all; }
+            if ps_read(new as *const u8) == first { why = Some((b"the guest does not store to the new page, round", (pass * SPOTS + spot) as u64)); break 'all; }
+            let a = ps_read(old as *const u8);
+            if a == 0 { early += 1; }
+            usleep(2000);
+            if ps_read(old as *const u8) != a { why = Some((b"the guest still stores to the page of the old slot, round", (pass * SPOTS + spot) as u64)); break 'all; }
+            if slot(new, 0) != 0 { why = Some((b"slot delete errno", errno() as u64)); break 'all; }
+            munmap(old, 4096); munmap(new, 4096);
+        }
+    }
+    PS_STOP.store(1, SeqCst);
+    let mut t = 0;
+    while RUN_DONE.load(SeqCst) == 0 && t < 3000 { pthread_kill(th, SIGUSR1); usleep(1000); t += 1; }
+    if RUN_DONE.load(SeqCst) == 0 { return fail(n, b"KVM_RUN does not come back", 0); }
+    pthread_join(th, null_mut());
+    close(fd);
+    if let Some((w, v)) = why { return fail(n, w, v); }
+    // The change after 0 us is always the first: at least that one.
+    if early == 0 { return fail(n, b"the guest had the file page before every change: nothing was tested", 0); }
+    Line::new().s(b"KVMTEST ").s(n).s(b" PASS 40 slot changes while a vCPU faults, in ").d(early).s(b" of them the old page had not come yet").flush(); PASS += 1;
+    true
+}
+
+unsafe fn ph_pinslot() -> bool {
+    let n = b"pinslot";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::COUNTER) else { return false; };
+    // Slot 0 ends before the page the guest counts in: that one is slot 1's.
+    for size in [0, 0x1000] {
+        let rg = MemRegion { slot: 0, flags: 0, gpa: RAM_GPA, size, hva: c.ram as u64 };
+        if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"slot 0 errno", errno() as u64); }
+    }
+    pin_slot(n, c.vm, c.vcpu, c.run, RAM_GPA + 0x1000)
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 42] = [
-    (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
+const PHASES: [(&[u8], unsafe fn() -> bool); 43] = [
+    (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),

@@ -108,7 +108,7 @@ A vCPU's state is behind a sleeping lock that KVM_RUN holds (`RunLock`), so the 
 - An ioctl of another thread on the same vCPU sleeps until KVM_RUN returns. Only the death of the process ends that wait (`EINTR`); a second KVM_RUN returns `EINTR` for any signal. A waiter that gets another signal (`SIGSTOP`, say) makes the running KVM_RUN return `EINTR`, takes its turn and then handles the signal. The lock is not fair: a thread that calls KVM_RUN in a loop can keep the others waiting, so kick it out first.
 - Every ioctl on a VM, vCPU or device is a `must_finish` section: a kill of the process waits until the thread has let go of its references. A group stop waits as well, so the run loop returns `EINTR` for both, and a halted vCPU wakes at least every 100 ms to look.
 
-Guest tests: `kvmtest hostregs`, `hostinsn`, `drswitch`, `xsetbvcpl`, `repdev`, `vcpushare`, `flushshare` (memory changes from a thread on the CPU of a spinning guest), `vmkill` (kill -9 and exit_group leave no VM, no KVM object and no pinned page behind, counted by `/proc/kobjcount`), `vmstop` (SIGSTOP and SIGCONT with a spinning and a halted guest, and with a thread that waits for the vCPU).
+Guest tests: `kvmtest pinslot` (a memslot is replaced while the vCPU waits for one of its pages: both architectures), `hostregs`, `hostinsn`, `drswitch`, `xsetbvcpl`, `repdev`, `vcpushare`, `flushshare` (memory changes from a thread on the CPU of a spinning guest), `vmkill` (kill -9 and exit_group leave no VM, no KVM object and no pinned page behind, counted by `/proc/kobjcount`), `vmstop` (SIGSTOP and SIGCONT with a spinning and a halted guest, and with a thread that waits for the vCPU).
 
 ### Trust model
 
