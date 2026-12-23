@@ -80,8 +80,8 @@ fn pick() -> Option<Pick> {
             let (c, threads) = match crate::proc_mem_of(pid) { Some(x) => x, None => continue };
             let kstack = threads as i64 * (crate::KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE) as i64;
             // What the kernel holds for the mappings, as Linux's oom_badness() adds mm_pgtables_bytes().
-            let tables = c.lists + crate::proc_page_tables(pid);
-            let score = (c.rss_anon + c.rss_file + c.rss_shmem + tables) as i64 + kstack + adj as i64 * total / 1000;
+            let tables = crate::proc_page_tables(pid);
+            let score = (c.rss_anon + c.rss_file + c.rss_shmem + c.lists + tables) as i64 + kstack + adj as i64 * total / 1000;
             if best.as_ref().map_or(true, |b| score > b.score) {
                 best = Some(Pick { pid, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, tables, adj, vm: c.size });
             }

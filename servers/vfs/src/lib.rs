@@ -10983,8 +10983,7 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             (b"VmData:\t", kb(mc.data)),
             (b"VmStk:\t", kb(mc.stk)),
             (b"VmExe:\t", kb(mc.exe)),
-            // Page tables, and the other memory the kernel holds for the mappings.
-            (b"VmPTE:\t", kb(mc.lists + sched::proc_page_tables(pid))),
+            (b"VmPTE:\t", kb(sched::proc_page_tables(pid))),
             (b"VmSwap:\t", 0),
         ];
         for (k, v) in rows.iter() {
