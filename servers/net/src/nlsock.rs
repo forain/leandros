@@ -22,6 +22,8 @@ struct NlSock {
     pid: u32,
     /// Network namespace the socket was created in.
     ns: sched::ns::NsRef,
+    /// Whoever opened the socket had CAP_NET_ADMIN over that namespace.
+    opener_admin: bool,
     groups: u32,
     /// Netlink protocol (NETLINK_ROUTE or NETLINK_NETFILTER).
     proto: usize,
@@ -57,15 +59,19 @@ static V6_SUBS: AtomicU32 = AtomicU32::new(0);
 static NL: Mutex<BTreeMap<u32, NlSock>> = Mutex::new(BTreeMap::new());
 static NL_EVER: AtomicU32 = AtomicU32::new(0);
 
-/// A new netlink description `ofd` owned by process `tgid`.
+/// Does the calling task have CAP_NET_ADMIN over network namespace `ns`?
+fn task_admin(ns: u16) -> bool { sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) }
+
+/// A new netlink description `ofd` owned by process `tgid`, the caller.
 pub fn create(ofd: u32, tgid: u32, netns: u16, proto: usize) {
+    let opener_admin = task_admin(netns);
     let mut m = NL.lock();
     m.retain(|&k, _| vfs::ofd::live(k));
     // Linux autobind: nl_portid is the pid as the creator sees it (task_tgid_vnr).
     // bwrap checks nlmsg_pid == getpid() inside its new pid namespace.
     let vn = sched::pidns::pidns_of(tgid);
     let portid = if vn != 0 { sched::pidns::to_v(vn, tgid) } else { tgid };
-    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), passcred: false, gen: 0, overrun: false });
+    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), opener_admin, groups: 0, proto, peer: None, q: VecDeque::new(), passcred: false, gen: 0, overrun: false });
     NL_EVER.store(1, Ordering::Release);
 }
 
@@ -211,12 +217,29 @@ fn trace_rep(replies: &[Vec<u8>], ns: u16) {
     }
 }
 
+/// Does a send name its destination? As in Linux netlink_sendmsg an address is
+/// a whole `sockaddr_nl` or EINVAL. Everything goes to the kernel here, so
+/// what it says besides does not matter.
+fn named(addr_ptr: usize, addrlen: usize) -> Result<bool, i32> {
+    if addr_ptr == 0 || addrlen == 0 { return Ok(false); }
+    if addrlen < 12 { return Err(-22); }
+    match sched::uaccess::read_user::<u16>(addr_ptr) {
+        Some(16) => Ok(true), // AF_NETLINK
+        Some(_) => Err(-22),
+        None => Err(-14),
+    }
+}
+
 /// A request arrived: queue the replies and wake pollers. Returns the length.
-pub fn send(ofd: u32, data: &[u8]) -> Message {
-    let (pid, ns, proto) = match NL.lock().get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto), None => return err_reply(-9) };
+/// `named`: the send gave a destination address.
+pub fn send(ofd: u32, named: bool, data: &[u8]) -> Message {
+    let (pid, ns, proto, opener_admin) = match NL.lock().get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto, s.opener_admin), None => return err_reply(-9) };
     if proto == NETLINK_KOBJECT_UEVENT { return val_reply(data.len() as u64); } // receive-only
+    // A change needs the rights of the sender and, unless the send names its
+    // destination, of the opener of the socket, which may have been handed on
+    // (Linux __netlink_ns_capable, NETLINK_SKB_DST).
+    let admin = (named || opener_admin) && task_admin(ns);
     if proto == crate::nfnl::NETLINK_NETFILTER {
-        let admin = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12);
         let replies = crate::nfnl::handle(ns, pid, admin, data);
         if nltrace() {
             use alloc::format;
@@ -244,7 +267,7 @@ pub fn send(ofd: u32, data: &[u8]) -> Message {
     routes6.extend(crate::tunbe::routes6(ns));
     let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set,
         apply: &|op| crate::tunbe::rtnl_apply(ns, op),
-        admin: sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) };
+        admin };
     let tr = nltrace();
     if tr { trace_req(data, ns, pid); }
     let replies = rt::handle_request_env(data, pid, &env);
@@ -264,14 +287,17 @@ pub fn send(ofd: u32, data: &[u8]) -> Message {
     val_reply(data.len() as u64)
 }
 
-pub fn send_buf(ofd: u32, buf_ptr: usize, len: usize) -> Message {
+pub fn send_buf(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
+    let named = match named(addr_ptr, addrlen) { Ok(n) => n, Err(e) => return err_reply(e) };
     if len > MAX_REQ { return err_reply(-90); }
     let Some(mut data) = crate::try_zeroed_vec(len) else { return err_reply(-12) };
     if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
-    send(ofd, &data)
+    send(ofd, named, &data)
 }
 
 pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
+    let (Ok(name), Some(nlen)) = (rd_usize(msghdr_ptr), sched::uaccess::read_user::<u32>(msghdr_ptr + 8)) else { return err_reply(-14) };
+    let named = match named(name, nlen as usize) { Ok(n) => n, Err(e) => return err_reply(e) };
     let iov_ptr = match rd_usize(msghdr_ptr + 16) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let iovcnt = match rd_usize(msghdr_ptr + 24) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let mut data = Vec::new();
@@ -283,7 +309,7 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
         data.resize(at + l, 0);
         if !ucopy_in(&mut data[at..], b) { return err_reply(-14); }
     }
-    send(ofd, &data)
+    send(ofd, named, &data)
 }
 
 /// The next datagram (a copy; `peek` leaves it queued), or -EAGAIN.
