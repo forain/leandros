@@ -223,9 +223,10 @@ pub fn writev(open_id: u32, iov_ptr: usize, iovcnt: usize) -> Message {
     for i in 0..iovcnt.min(1024) {
         let (Some(b), Some(l)) = (rd::<usize>(iov_ptr + i * 16), rd::<usize>(iov_ptr + i * 16 + 8)) else { return err(14) };
         if l == 0 { continue; }
-        if data.len() + l > 65535 { return err(22); }
         let at = data.len();
-        data.resize(at + l, 0);
+        let Some(tot) = crate::msgvec::grow(at, l, |t| t <= 65535) else { return err(22) };
+        if data.try_reserve(l).is_err() { return err(12); }
+        data.resize(tot, 0);
         if b == 0 || !sched::with_current_address_space(|a| a.read_user_buf(b, &mut data[at..])).unwrap_or(false) {
             return err(14);
         }

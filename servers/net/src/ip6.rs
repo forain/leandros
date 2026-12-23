@@ -255,10 +255,11 @@ fn dad_ns_packet(addr: &[u8; 16]) -> Vec<u8> {
 
 /// Does `ip` (a whole IPv6 packet) claim a target for DAD purposes: a NA, or a NS from `::`?
 fn dad_claim(ip: &[u8]) -> Option<[u8; 16]> {
-    if ip.len() < 40 + 24 || ip[0] >> 4 != 6 || ip[6] != 58 { return None; }
+    if ip.len() < 40 + 24 || !matches!(ip[40], 135 | 136) { return None; }
+    let m = crate::rxcheck::nd_message(ip)?;
     let unspec = ip[8..24].iter().all(|&b| b == 0);
-    if !(ip[40] == 136 || (ip[40] == 135 && unspec)) { return None; }
-    let mut t = [0u8; 16]; t.copy_from_slice(&ip[48..64]);
+    if m.len() < 24 || !(m[0] == 136 || unspec) { return None; }
+    let mut t = [0u8; 16]; t.copy_from_slice(&m[8..24]);
     Some(t)
 }
 
@@ -363,27 +364,14 @@ fn parse_rdnss(o: &[u8]) -> Option<(u32, Vec<[u8; 16]>)> {
     Some((life, o[8..].chunks_exact(16).map(|c| c.try_into().unwrap()).collect()))
 }
 
-/// Parse a DNSSL option: (lifetime, dotted domains). Compression is not allowed in DNSSL, a
-/// malformed name ends the list.
+/// Parse a DNSSL option: (lifetime, dotted domains), see `rxcheck::domain_list`.
 fn parse_dnssl(o: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
     if o.len() < 16 { return None; }
-    let life = u32::from_be_bytes(o[4..8].try_into().unwrap());
-    let mut out = Vec::new();
-    let mut p = 8;
-    while p < o.len() && o[p] != 0 {
-        let mut name = Vec::new();
-        loop {
-            let l = *o.get(p)? as usize;
-            if l == 0 { p += 1; break; }
-            if l > 63 || p + 1 + l > o.len() { return Some((life, out)); }
-            if !name.is_empty() { name.push(b'.'); }
-            name.extend_from_slice(&o[p + 1..p + 1 + l]);
-            p += 1 + l;
-        }
-        if !name.is_empty() { out.push(name); }
-    }
-    Some((life, out))
+    Some((u32::from_be_bytes(o[4..8].try_into().unwrap()), crate::rxcheck::domain_list(&o[8..], DNS_MAX)))
 }
+
+/// Name servers, and search domains, kept per netif and source (RA, DHCPv6).
+pub(crate) const DNS_MAX: usize = 8;
 
 /// Install/refresh (lifetime 0 deletes) RDNSS addresses of `id`; true if the set changed.
 fn rdnss_update(id: usize, life: u32, addrs: &[[u8; 16]], now: u64) -> bool {
@@ -396,6 +384,7 @@ fn rdnss_update(id: usize, life: u32, addrs: &[[u8; 16]], now: u64) -> bool {
             (Some(i), 0) => { t.remove(i); ch = true; }
             (Some(i), _) => t[i].2 = life_of(life, now),
             (None, 0) => {}
+            (None, _) if t.iter().filter(|e| e.0 == id).count() >= DNS_MAX => {}
             (None, _) => { t.push((id, *a, life_of(life, now))); ch = true; }
         }
     }
@@ -410,6 +399,7 @@ fn dnssl_update(id: usize, life: u32, doms: &[Vec<u8>], now: u64) -> bool {
             (Some(i), 0) => { t.remove(i); ch = true; }
             (Some(i), _) => t[i].2 = life_of(life, now),
             (None, 0) => {}
+            (None, _) if t.iter().filter(|e| e.0 == id).count() >= DNS_MAX => {}
             (None, _) => { t.push((id, d.clone(), life_of(life, now))); ch = true; }
         }
     }
@@ -525,10 +515,9 @@ fn withdraw(id: usize, s: &mut crate::NetStack) {
 
 /// Apply one router advertisement (`ip` is the whole IPv6 packet) to netif `id`.
 fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: bool) {
-    if ip.len() < 40 + 16 || ip[0] >> 4 != 6 || ip[6] != 58 || ip[7] != 255 { return; }
+    let Some(icmp) = crate::rxcheck::nd_message(ip) else { return };
     let mut src = [0u8; 16]; src.copy_from_slice(&ip[8..24]);
-    let icmp = &ip[40..];
-    if icmp[0] != 134 || icmp[1] != 0 || !is_link_local(&src) { return; }
+    if icmp.len() < 16 || icmp[0] != 134 || !is_link_local(&src) { return; }
     RA_SEEN.lock()[id] = true;
     crate::dhcp6::ra_flags(id, icmp[5], now);
     let sid = iface::sid_of(id as u8);
@@ -557,7 +546,8 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
         if o[0] == 3 && l == 32 && o[2] == 64 {
             let (flags, valid, pref) = (o[3], u32::from_be_bytes(o[4..8].try_into().unwrap()), u32::from_be_bytes(o[8..12].try_into().unwrap()));
             let mut pfx = [0u8; 16]; pfx.copy_from_slice(&o[16..32]);
-            if !is_link_local(&pfx) && pref <= valid {
+            // A multicast prefix gives no address (Linux addrconf_prefix_rcv).
+            if !is_link_local(&pfx) && pfx[0] != 0xff && pref <= valid {
                 if flags & 0x80 != 0 {
                     let mut t = SLAAC.lock();
                     let have = t[id].pfx.iter().position(|x| x.map_or(false, |x| x.0 == pfx));
