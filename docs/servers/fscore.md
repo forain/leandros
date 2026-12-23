@@ -74,7 +74,7 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
 | `procfs.piddirs=` | `1` | `/proc/<pid>` and task directories on the synth path; `0` restores the legacy route |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
-| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat routing memo and negative-lookup shortcuts |
+| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat and open routing memos and negative-lookup shortcuts |
 
 ## Limitations and open work
 
