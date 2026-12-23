@@ -1240,6 +1240,14 @@ impl Serve {
         }
     }
     pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock(fid).get_mut(fid as usize) { f.pos = pos; } }
+    /// The end of the path inode `ino` was opened by (any of its open files), into `out`: its length, 0 when none is open.
+    pub fn open_path_tail(&self, ino: u64, out: &mut [u8]) -> usize {
+        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().find(|f| f.ino == ino && !f.path.is_empty()).map(|f| {
+            let n = f.path.len().min(out.len());
+            out[..n].copy_from_slice(&f.path[f.path.len() - n..]);
+            n
+        })).unwrap_or(0)
+    }
     /// Number of open files of this mount.
     /// Open regular-file descriptors with write access (remount-ro refuses while any exist).
     pub fn open_writers(&self) -> usize {
