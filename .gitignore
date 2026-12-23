@@ -50,6 +50,9 @@ artifacts/remote-logs/
 /.config
 # GStreamer port output (ports/gstreamer/build.sh)
 ports/gstreamer/out/
+# this tree's copy of m5-session-ship (scripts/m5-ship-dir.sh)
+/.m5-ship/
+/.m5-ship.new*/
 *_vars.bootdisk.fd
 /build/
 # Alpine appstream snapshot (ports/appstream-alpine/build.sh).

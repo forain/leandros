@@ -18,7 +18,7 @@ CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows
 
 
 # Not here: stepcache_test.py and test-build-guards.sh (fastbuildtest.py runs them); the *-test.sh that boot or build images.
-SCRIPTS = ("alpine_dev_test.py", "alpine_pins_test.py", "imgmanifest_test.py", "netretry-test.sh", "pi_card_test.py", "pi_sync_test.py",
+SCRIPTS = ("alpine_dev_test.py", "alpine_pins_test.py", "imgmanifest_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "pi_card_test.py", "pi_sync_test.py",
            "pkgcache-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "sparseimg_gpt_test.py", "stale_check_test.py",
            "test_pi_sync_gate.py")
 
