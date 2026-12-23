@@ -1,5 +1,13 @@
 /*
- * libseat.c — LeandrOS libseat ABI shim ("builtin, always-root" backend).
+ * libseat.c — LeandrOS libseat ABI shim.
+ *
+ * Two backends. With SEATD_SOCK in the environment, which greetd's session
+ * worker and /bin/login set, everything goes through the login's
+ * /usr/libexec/leandros-seat (ports/sysbus/src/bin/leandros-seat.rs) in seatd's
+ * protocol: it opens the devices, follows the VT and holds KD_GRAPHICS. See "the
+ * login's seat process" below. An error there is final: the seat is never opened
+ * the other way instead. Without SEATD_SOCK the process opens the devices itself
+ * ("builtin" backend), and the rest of this comment is about that.
  *
  * Implements the full libseat.h ABI (soname libseat.so.1) for a system that
  * runs the compositor as root with a single fixed seat and no VT switching.
@@ -83,6 +91,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +100,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <linux/vt.h> /* VT_GETSTATE, VT_ACTIVATE, struct vt_stat, MAX_NR_CONSOLES */
 #include <linux/kd.h> /* KDSETMODE, KDGETMODE, KD_TEXT, KD_GRAPHICS */
@@ -107,7 +118,11 @@
 struct libseat {
 	const struct libseat_seat_listener *listener;
 	void *userdata;
-	int conn_fd;   /* eventfd; pollable, never signalled (no-VT fallback) */
+	int conn_fd;   /* eventfd; pollable, never signalled (no-VT fallback); with
+	                * `broker` the connection to the login's seat process */
+	int broker;    /* the seat process opens the devices */
+	int events[4]; /* its events that came while an answer was awaited: 1 enable, 0 disable */
+	int n_events;
 	int vt_fd;     /* readable when the active VT changes: VT0_PATH, or an epoll fd
 	                * on active_fd; -1 without VT support */
 	int active_fd; /* VT_ACTIVE_PATH when VT0_PATH may not be opened, else -1 */
@@ -539,6 +554,253 @@ static void seat_release_vt(struct libseat *seat) {
 	seat->tty_fd = -1;
 }
 
+/* ===================================================================== */
+/* The login's seat process (SEATD_SOCK)                                  */
+/*                                                                        */
+/* seatd's protocol: a header of opcode and size, 16 bits each, then the  */
+/* body. Every request but PING is answered at once by one message;       */
+/* SEAT_ENABLE and SEAT_DISABLE come at any time.                         */
+/* ===================================================================== */
+
+enum {
+	REQ_OPEN_SEAT = 1,
+	REQ_OPEN_DEVICE = 3,
+	REQ_CLOSE_DEVICE = 4,
+	REQ_DISABLE_SEAT = 5,
+	REQ_SWITCH_SESSION = 6,
+	REQ_PING = 7,
+	/* The answer to request n is ANSWER + n. */
+	ANSWER = 0x8000,
+	EV_DISABLE_SEAT = 0x8005,
+	EV_ENABLE_SEAT = 0x8006,
+	RES_PONG = 0x8007,
+	RES_SESSION_SWITCHED = 0x8008,
+	RES_SEAT_DISABLED = 0x8009,
+	RES_ERROR = 0xffff,
+	MAX_BODY = 256 + 2,
+};
+
+struct message {
+	uint16_t op;
+	uint16_t size;
+	char body[MAX_BODY];
+	int fd; /* a descriptor that came with it, or -1 */
+};
+
+/* Exactly `len` bytes, waiting for them, and a descriptor that comes with them.
+ * 0, or -1 with errno set (EPIPE: the seat process is gone). */
+static int broker_read(int sock, void *buf, size_t len, int *fd) {
+	size_t got = 0;
+	while (got < len) {
+		union {
+			struct cmsghdr align;
+			char space[CMSG_SPACE(sizeof(int))];
+		} ctl;
+		struct iovec iov = {.iov_base = (char *)buf + got, .iov_len = len - got};
+		struct msghdr h = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof(ctl)};
+		ssize_t n = recvmsg(sock, &h, MSG_CMSG_CLOEXEC);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			if (n == 0) {
+				errno = EPIPE;
+			}
+			return -1;
+		}
+		struct cmsghdr *c = CMSG_FIRSTHDR(&h); /* there is room for one */
+		if (c != NULL && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+		    c->cmsg_len == CMSG_LEN(sizeof(int))) {
+			if (*fd >= 0) {
+				close(*fd);
+			}
+			memcpy(fd, CMSG_DATA(c), sizeof(int));
+		}
+		got += (size_t)n;
+	}
+	return 0;
+}
+
+/* The next message. 0, or -1 with errno set: the connection is of no more use. */
+static int broker_message(struct libseat *seat, struct message *m) {
+	m->fd = -1;
+	if (broker_read(seat->conn_fd, &m->op, 4, &m->fd) != 0 ||
+	    (m->size > MAX_BODY && (errno = EPROTO)) ||
+	    broker_read(seat->conn_fd, m->body, m->size, &m->fd) != 0) {
+		int e = errno;
+		if (m->fd >= 0) {
+			close(m->fd);
+		}
+		trc("broker: connection lost, errno=%d", e);
+		errno = e;
+		return -1;
+	}
+	return 0;
+}
+
+static int broker_send(struct libseat *seat, uint16_t op, const void *body, uint16_t size) {
+	char m[4 + MAX_BODY];
+	if (size > MAX_BODY) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	memcpy(m, &op, 2);
+	memcpy(m + 2, &size, 2);
+	if (size > 0) {
+		memcpy(m + 4, body, size);
+	}
+	size_t len = 4 + (size_t)size, done = 0;
+	while (done < len) {
+		ssize_t n = send(seat->conn_fd, m + done, len - done, MSG_NOSIGNAL);
+		if (n < 0 && errno != EINTR) {
+			return -1;
+		}
+		done += n > 0 ? (size_t)n : 0;
+	}
+	return 0;
+}
+
+/* Keeps an event for libseat_dispatch(). 1 if the message was one, 0 if not, -1 on error. */
+static int broker_event(struct libseat *seat, const struct message *m) {
+	if (m->op != EV_ENABLE_SEAT && m->op != EV_DISABLE_SEAT) {
+		return 0;
+	}
+	if (seat->n_events == (int)(sizeof(seat->events) / sizeof(seat->events[0]))) {
+		errno = EPROTO; /* it waits for our answer after each one */
+		return -1;
+	}
+	seat->events[seat->n_events++] = m->op == EV_ENABLE_SEAT;
+	return 1;
+}
+
+/* One request and its answer, which must be `want`. 0, or -1 with errno set. */
+static int broker_request(struct libseat *seat, uint16_t op, const void *body, uint16_t size, uint16_t want,
+                          struct message *m) {
+	if (broker_send(seat, op, body, size) != 0) {
+		return -1;
+	}
+	int events = seat->n_events;
+	for (;;) {
+		if (broker_message(seat, m) != 0) {
+			return -1;
+		}
+		int ev = broker_event(seat, m);
+		if (ev < 0) {
+			return -1;
+		}
+		if (ev == 0 && m->op != RES_PONG) {
+			break;
+		}
+	}
+	/* The caller waits for the connection to be readable, and the event has been
+	 * read from it: the answer to a ping makes it readable again. */
+	if (seat->n_events > events && broker_send(seat, REQ_PING, NULL, 0) != 0) {
+		return -1;
+	}
+	if (m->op == want) {
+		return 0;
+	}
+	if (m->fd >= 0) {
+		close(m->fd);
+		m->fd = -1;
+	}
+	int e = EPROTO;
+	if (m->op == RES_ERROR && m->size == sizeof(int)) {
+		memcpy(&e, m->body, sizeof(e));
+	}
+	errno = e;
+	return -1;
+}
+
+/* Hands the kept events to the listener; the number of them. */
+static int broker_deliver(struct libseat *seat) {
+	int n = 0;
+	while (seat->n_events > 0) {
+		int enable = seat->events[0];
+		seat->n_events--;
+		memmove(seat->events, seat->events + 1, (size_t)seat->n_events * sizeof(seat->events[0]));
+		seat->active = enable;
+		trc("broker: %s", enable ? "enable_seat" : "disable_seat");
+		if (enable) {
+			seat->listener->enable_seat(seat, seat->userdata);
+		} else {
+			seat->listener->disable_seat(seat, seat->userdata);
+		}
+		n++;
+	}
+	return n;
+}
+
+static int broker_dispatch(struct libseat *seat, int timeout) {
+	/* Everything that is there, then its events. */
+	int wait = seat->n_events > 0 ? 0 : timeout;
+	for (;;) {
+		struct pollfd p = {.fd = seat->conn_fd, .events = POLLIN};
+		int r = poll(&p, 1, wait);
+		if (r < 0 && errno == EINTR) {
+			break;
+		}
+		if (r < 0) {
+			return -1;
+		}
+		if (r == 0) {
+			break;
+		}
+		struct message m;
+		if (broker_message(seat, &m) != 0 || broker_event(seat, &m) < 0) {
+			return -1;
+		}
+		if (m.fd >= 0) {
+			close(m.fd);
+		}
+		wait = 0;
+	}
+	return broker_deliver(seat);
+}
+
+/* The seat of the login's seat process at `path`, enabled. NULL with errno set. */
+static struct libseat *broker_open_seat(const char *path, const struct libseat_seat_listener *listener,
+                                        void *userdata) {
+	struct sockaddr_un a = {.sun_family = AF_UNIX};
+	if (strlen(path) >= sizeof(a.sun_path)) {
+		errno = ENAMETOOLONG;
+		return NULL;
+	}
+	strcpy(a.sun_path, path);
+	struct libseat *seat = calloc(1, sizeof(*seat));
+	if (seat == NULL) {
+		return NULL;
+	}
+	seat->listener = listener;
+	seat->userdata = userdata;
+	seat->broker = 1;
+	seat->vt_fd = -1;
+	seat->active_fd = -1;
+	seat->own_vtnr = -1;
+	seat->tty_fd = -1;
+	struct message m;
+	seat->conn_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (seat->conn_fd < 0 || connect(seat->conn_fd, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+	    broker_request(seat, REQ_OPEN_SEAT, NULL, 0, ANSWER + REQ_OPEN_SEAT, &m) != 0) {
+		goto fail;
+	}
+	/* Not before the VT is on screen, for the reason given in libseat_open_seat(). */
+	while (!seat->active) {
+		if (broker_dispatch(seat, -1) < 0) {
+			goto fail;
+		}
+	}
+	return seat;
+fail:;
+	int e = errno;
+	if (seat->conn_fd >= 0) {
+		close(seat->conn_fd);
+	}
+	free(seat);
+	errno = e;
+	return NULL;
+}
+
 /* -------- seat lifecycle -------- */
 
 struct libseat *libseat_open_seat(const struct libseat_seat_listener *listener, void *userdata) {
@@ -546,6 +808,19 @@ struct libseat *libseat_open_seat(const struct libseat_seat_listener *listener, 
 		errno = EINVAL;
 		trc("open_seat listener=%p -> seat=(nil) fd=-1", (const void *)listener);
 		return NULL;
+	}
+
+	const char *sock = getenv("SEATD_SOCK");
+	if (sock != NULL && sock[0] != '\0') {
+		struct libseat *s = broker_open_seat(sock, listener, userdata);
+		int e = errno;
+		if (s == NULL) {
+			/* Always said: the compositor ends here. */
+			fprintf(stderr, "libseat: %s: %s\n", sock, strerror(e));
+		}
+		trc("open_seat %s -> seat=%p", sock, (void *)s);
+		errno = e;
+		return s;
 	}
 
 	struct libseat *seat = calloc(1, sizeof(*seat));
@@ -649,6 +924,12 @@ int libseat_disable_seat(struct libseat *seat) {
 		errno = EINVAL;
 		return -1;
 	}
+	if (seat->broker) {
+		struct message m;
+		if (broker_request(seat, REQ_DISABLE_SEAT, NULL, 0, RES_SEAT_DISABLED, &m) != 0) {
+			return -1;
+		}
+	}
 	seat->active = 0;
 	return 0;
 }
@@ -672,6 +953,36 @@ int libseat_open_device(struct libseat *seat, const char *path, int *fd) {
 		    (void *)seat, path ? path : "(null)", EINVAL);
 		return -1;
 	}
+	if (seat->broker) {
+		/* The descriptor is the caller's to close, here as with every libseat. */
+		char body[MAX_BODY];
+		size_t len = strlen(path) + 1;
+		struct message m;
+		int id = -1;
+		if (len > MAX_BODY - 2) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		uint16_t len16 = (uint16_t)len;
+		memcpy(body, &len16, 2);
+		memcpy(body + 2, path, len);
+		int r = broker_request(seat, REQ_OPEN_DEVICE, body, (uint16_t)(2 + len), ANSWER + REQ_OPEN_DEVICE, &m);
+		if (r == 0 && (m.fd < 0 || m.size != sizeof(id))) {
+			if (m.fd >= 0) {
+				close(m.fd);
+			}
+			errno = EPROTO;
+			r = -1;
+		}
+		if (r == 0) {
+			memcpy(&id, m.body, sizeof(id));
+			*fd = m.fd;
+		}
+		int e = errno;
+		trc("open_device seat=%p path=%s -> id=%d errno=%d", (void *)seat, path, id, r == 0 ? 0 : e);
+		errno = e;
+		return id;
+	}
 	/* Running as root with direct access: just open the node. The returned
 	 * device id is the fd itself (close_device takes the id back). */
 	int f = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -691,6 +1002,11 @@ int libseat_close_device(struct libseat *seat, int device_id) {
 		errno = EINVAL;
 		trc("close_device seat=%p id=%d rc=-1", (void *)seat, device_id);
 		return -1;
+	}
+	if (seat->broker) {
+		struct message m;
+		return broker_request(seat, REQ_CLOSE_DEVICE, &device_id, sizeof(device_id),
+		                      ANSWER + REQ_CLOSE_DEVICE, &m);
 	}
 	if (close(device_id) < 0) {
 		int saved_errno = errno; /* close() set errno; trace must not clobber it */
@@ -714,6 +1030,10 @@ int libseat_switch_session(struct libseat *seat, int session) {
 	if (seat == NULL) {
 		errno = EINVAL;
 		return -1;
+	}
+	if (seat->broker) {
+		struct message m;
+		return broker_request(seat, REQ_SWITCH_SESSION, &session, sizeof(session), RES_SESSION_SWITCHED, &m);
 	}
 	if (seat->vt_fd < 0) {
 		return 0;
@@ -761,6 +1081,10 @@ int libseat_dispatch(struct libseat *seat, int timeout) {
 		return -1;
 	}
 	trc("dispatch seat=%p timeout=%d", (void *)seat, timeout);
+
+	if (seat->broker) {
+		return broker_dispatch(seat, timeout);
+	}
 
 	if (seat->vt_fd < 0) {
 		/* No backend messages ever arrive (no seatd/logind connection), so

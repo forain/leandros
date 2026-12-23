@@ -115,7 +115,7 @@ Two fixes in lane powerctl (2026-10-27) make this work from the places users loo
 
 As it stands:
 
-- **The greeter's compositor runs as root.** `libseat` is a shim with no seatd behind it, and greetd's `default_session.user` applies to the whole greeter command, which is why the boundary is a separate binary (`greeter-launch`) rather than a configuration line. The greeter client itself is uid 990.
+- **The greeter's compositor runs as root.** With `seat=1` its devices come from `leandros-seat` ([tty-and-vt.md](tty-and-vt.md)), so it could do without, but greetd's `default_session.user` applies to the whole greeter command, which is why the boundary is a separate binary (`greeter-launch`) rather than a configuration line. The greeter client itself is uid 990.
 - **The user's session runs entirely as the user**, including its own `cosmic-comp`, inside `/run/user/<uid>`; it reaches the DRM and input nodes through `video`/`input` group membership.
 - Permission enforcement on traversal, creation, removal and AF_UNIX `connect` is in place, so the greeter can no longer reach root's runtime directory or root-owned sockets.
 

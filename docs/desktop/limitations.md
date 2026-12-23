@@ -54,8 +54,8 @@ this page is the explanation.
   and `su`. greetd sessions are recorded in utmpx by `pam_open_session`/`pam_close_session`
   (line `greetd`); the greeter's own session is not recorded.
 - **The greeter's compositor runs as root.** In the user session every COSMIC process,
-  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root,
-  because `libseat` is a shim with no seatd behind it to broker revocable device fds; only the
+  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root
+  (with `seat=1` `leandros-seat` opens its devices, but `greeter-launch` starts as root); only the
   greeter client drops to uid 990. That is a recorded gap, not a design.
 - **The privilege model is Linux's, with gaps.** Since the `perms` and `privcheck`
   work (2026-09-16, `e1ee68a`) path resolution, `AF_UNIX` connect, signals, mounts,

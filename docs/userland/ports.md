@@ -208,11 +208,11 @@ Known gaps:
   systemd/logind.
 - **input-stack**'s two shims are the reason COSMIC needs no seatd or udev daemon. The
   **libseat shim** implements the `libseat-sys` imports over plain `open`/`close` of device
-  nodes for a single `seat0`, puts the seat's VT into `KD_GRAPHICS`, and follows VT switches;
+  nodes for a single `seat0`, puts the seat's VT into `KD_GRAPHICS`, and follows VT switches; in a login
+  that has a `leandros-seat` it asks that instead ([tty-and-vt.md](../servers/tty-and-vt.md));
   the **libudev shim** serves a small, data-driven static device model of the QEMU device set
   (`card0`, `renderD128`, the evdev nodes) in place of udevd and netlink uevents. Both are C
-  shared objects, because their consumers bind a C ABI, and need only `libc.so`. Their limits — no seatd broker, so the
-  greeter's compositor must stay root — are recorded in
+  shared objects, because their consumers bind a C ABI, and need only `libc.so`. Their limits are recorded in
   [../desktop/limitations.md](../desktop/limitations.md#login-and-privilege).
 - **mesa**: Mesa comes from the packages `mesa-leandros-*` of the LeandrOS APK repository
   ([source](https://github.com/forain/leandros-apk/tree/main/leandros/mesa-leandros)). Its patch `0001` makes EGL report a missing

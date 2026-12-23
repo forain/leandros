@@ -57,7 +57,8 @@ a returned error rather than a panic in a child that cannot report one.
 `pam_unix` checks `/etc/shadow` through `unix_chkpwd` (setuid, 4755), which
 needs nine-field shadow records; `shadowfix` pads older records at boot. The
 patch only adds utmpx/wtmp/lastlog and session-cgroup bookkeeping around
-`pam_open_session` (`session/worker.rs`).
+`pam_open_session` (`session/worker.rs`), and starts the session's
+`leandros-seat`, whose socket goes into the PAM environment as `SEATD_SOCK`.
 
 **3. `std::fs::canonicalize` is avoided in `fakegreet`**
 (`patches/0002-fakegreet-leandros.patch`). It is musl's `realpath(3)`, which
@@ -95,7 +96,7 @@ the greeter session runs as root and keeps the greeter account's runtime dir.
   hook that can put the COSMIC render environment in front of a session command
   greetd did not choose. `data/profile` → `/etc/profile` carries it.
 - **`user = "root"`** — the compositor *is* the greeter session, and it must stay
-  root (shim libseat, no seatd, unverified `/dev/dri` and `/dev/input` modes).
+  root as long as its kiosk child `greeter-launch` starts as root.
   Only the greeter client drops privileges, inside a launcher that replaces the
   greeter half of `default_session.command` when it lands.
 
@@ -191,9 +192,9 @@ it, reads its uid back to prove the drop happened, and `execve`s
 would otherwise offer the greeter's account as a login choice; the `/bin/false`
 shell excludes it a second, independent way.
 
-**What still runs as root, and why:** cosmic-comp. libseat is a shim with no
-seatd behind it, there is no VT layer, and the `/dev/dri` and `/dev/input` node
-modes are unverified, so the compositor cannot yet be unprivileged. greetd's
+**What still runs as root, and why:** cosmic-comp. `leandros-seat` opens its
+devices, but its child `greeter-launch` needs root to become the greeter's
+account. greetd's
 `default_session.user` cannot express this — it applies to the whole session
 command — which is why the boundary is a separate binary rather than a config
 line.

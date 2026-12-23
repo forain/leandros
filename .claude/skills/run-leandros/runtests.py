@@ -695,7 +695,8 @@ SUITES = {
     "job": ["/bin/jobtest"],
     # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
     # Before vttest, whose graphical sessions end the state the first two are about.
-    "vt": ["host:oldgreetdtest.py", "/bin/vttest early", "/bin/vttest", "/bin/ptytest", "host:ttyhanguptest.py"],
+    "vt": ["host:oldgreetdtest.py", "/bin/vttest early", "/bin/vttest", "/usr/libexec/leandros-sysbus seat-test", "/bin/ptytest",
+           "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
     "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
     "membarrier": ["/bin/membartest"],  # membarrier(2): query, registration, store-buffer test
