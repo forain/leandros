@@ -34,7 +34,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
 use core::ops::Bound;
-use core::sync::atomic::{AtomicBool, Ordering as AtOrd};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtOrd};
 use xfs_core::crc::{cksum, cksum_parts, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
 use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
@@ -146,7 +146,25 @@ struct Buf {
     /// recreates them at recovery), the buffer only has to go home. Its AIL position stays at the
     /// first checkpoint until then, so the tail cannot pass the ICREATE item.
     ordered: bool,
+    /// Tick of the last use (`XLog::touch`).
+    used: AtomicU32,
 }
+
+/// An inode in core: its disk-form bytes.
+struct CInode {
+    raw: Vec<u8>,
+    /// Tick of the last use (`XLog::touch`).
+    used: AtomicU32,
+}
+impl core::ops::Deref for CInode {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.raw
+    }
+}
+
+/// Age classes `evict_clean` tells apart.
+const AGES: usize = 64;
 
 struct CilEntry {
     /// Formatted regions, the item's format region first.
@@ -367,7 +385,11 @@ pub struct XLog<D: LogDev> {
     /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
     pub fault_trans_alloc: Option<u32>,
     bufs: BTreeMap<u64, Buf>,
-    inodes: BTreeMap<u64, Vec<u8>>,
+    inodes: BTreeMap<u64, CInode>,
+    /// The clock of the cache: goes on as entries come in (`new_entry`).
+    tick: u32,
+    /// Entries that came in since the last tick.
+    fresh: usize,
     rng: u64,
     /// Cached buffers and inodes above which clean ones are evicted (0 = never).
     pub cache_max: usize,
@@ -434,6 +456,8 @@ pub const WR_BREAK_NORESV: u32 = 2048;
 pub const WR_BREAK_NOFLOOR: u32 = 4096;
 /// `wr_break`: blocks read from the device are not verified (the old behaviour: damage is written back valid).
 pub const WR_BREAK_NOREADVERIFY: u32 = 8192;
+/// `wr_break`: the cache does not note when an entry is used (clean entries go in address order).
+pub const WR_BREAK_EVICTADDR: u32 = 16384;
 
 /// Default `cache_max`: buffers plus inodes kept in core (about 64 MiB of 8 KiB clusters).
 pub const DEFAULT_CACHE_MAX: usize = 8192;
@@ -584,6 +608,8 @@ impl<D: LogDev> XLog<D> {
             afork_dirty: BTreeSet::new(),
             bufs: BTreeMap::new(),
             inodes: BTreeMap::new(),
+            tick: 0,
+            fresh: 0,
             rng: 0x9e37_79b9_7f4a_7c15 ^ u64::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7]]),
             unmounted: false,
             stats: WStats::default(),
@@ -668,13 +694,13 @@ impl<D: LogDev> XLog<D> {
         }
         for (ino, old) in o.snaps {
             match self.inodes.get_mut(&ino) {
-                Some(cur) if *cur != old => {
+                Some(cur) if cur.raw != old => {
                     if self.held.contains_key(&Key::Inode(ino)) {
                         // another open transaction works on the same inode: whose change it is
                         // cannot be told
                         self.sh.shut.store(true, AtOrd::Release);
                     } else {
-                        *cur = old;
+                        cur.raw = old;
                     }
                 }
                 _ => {}
@@ -913,45 +939,88 @@ impl<D: LogDev> XLog<D> {
     /// device again afterwards; the device is current for exactly these entries because the AIL
     /// push writes home and FLUSHes before it drops an item. Entries a later transaction needs
     /// are loaded again on use.
+    /// The entries used longest ago go first, down to `keep` entries.
     pub fn evict_clean(&mut self, keep: usize) -> usize {
         self.reclaim();
+        let mut need = self.cache_len().saturating_sub(keep);
+        if need == 0 {
+            return 0;
+        }
+        // entries that can go, by age in ticks (the last class: that old or older)
+        let mut ages = [0usize; AGES];
+        for (ino, i) in &self.inodes {
+            if self.idle_inode(*ino) {
+                ages[self.age(&i.used)] += 1;
+            }
+        }
+        for (d, b) in &self.bufs {
+            if self.idle_buf(*d, b) {
+                ages[self.age(&b.used)] += 1;
+            }
+        }
+        // every class older than `edge` goes, and `need` entries of `edge` itself
+        let mut edge = AGES - 1;
+        while edge > 0 && ages[edge] < need {
+            need -= ages[edge];
+            edge -= 1;
+        }
         let mut gone = 0;
         // cursors over the maps, no list of all the keys (it grew with the cache: 64 KiB at the default limit)
         let mut cur: Option<u64> = None;
-        while let Some(ino) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+        while let Some((ino, age)) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, i)| (*k, self.age(&i.used))) {
             cur = Some(ino);
-            if self.cache_len() <= keep {
-                return gone;
-            }
-            let k = Key::Inode(ino);
-            if self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k) {
+            if age < edge || (age == edge && need == 0) || !self.idle_inode(ino) {
                 continue;
             }
-            if self.fork_dirty.contains(&ino) || self.afork_dirty.contains(&ino) {
-                continue;
-            }
+            need -= (age == edge) as usize;
             self.inodes.remove(&ino);
             gone += 1;
         }
         let mut cur: Option<u64> = None;
-        while let Some(d) = self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+        while let Some((d, age, idle)) =
+            self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, b)| (*k, self.age(&b.used), self.idle_buf(*k, b)))
+        {
             cur = Some(d);
-            if self.cache_len() <= keep {
-                return gone;
-            }
-            let k = Key::Buf(d);
-            if self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k) {
+            if age < edge || (age == edge && need == 0) || !idle {
                 continue;
             }
-            match self.bufs.get(&d) {
-                Some(b) if b.ordered || b.map.iter().any(|w| *w != 0) => continue,
-                None => continue,
-                _ => {}
-            }
+            need -= (age == edge) as usize;
             self.bufs.remove(&d);
             gone += 1;
         }
         gone
+    }
+
+    fn idle_inode(&self, ino: u64) -> bool {
+        let k = Key::Inode(ino);
+        !(self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k) || self.fork_dirty.contains(&ino) || self.afork_dirty.contains(&ino))
+    }
+    fn idle_buf(&self, d: u64, b: &Buf) -> bool {
+        let k = Key::Buf(d);
+        !(b.ordered || b.map.iter().any(|w| *w != 0) || self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k))
+    }
+    /// Age class of an entry last used at tick `used`.
+    fn age(&self, used: &AtomicU32) -> usize {
+        (self.tick.wrapping_sub(used.load(AtOrd::Relaxed)) as usize).min(AGES - 1)
+    }
+    /// Note a use of a cached entry. Many readers do this at once: the shared line is written once per tick only.
+    fn touch(&self, used: &AtomicU32) {
+        if used.load(AtOrd::Relaxed) != self.tick && self.wr_break & WR_BREAK_EVICTADDR == 0 {
+            used.store(self.tick, AtOrd::Relaxed);
+        }
+    }
+    /// An entry comes into the cache. The clock goes on after every 32nd part of the cache's limit, so that the ages tell
+    /// apart what was used within the last two fillings of the cache.
+    fn new_entry(&mut self) -> AtomicU32 {
+        self.fresh += 1;
+        if self.fresh > self.cache_max / 32 {
+            self.fresh = 0;
+            self.tick = self.tick.wrapping_add(1);
+        }
+        AtomicU32::new(self.now())
+    }
+    fn now(&self) -> u32 {
+        if self.wr_break & WR_BREAK_EVICTADDR == 0 { self.tick } else { 0 }
     }
 
     /// Keep the cache bounded: above `cache_max` entries evict clean ones down to three quarters.
@@ -1007,9 +1076,12 @@ impl<D: LogDev> XLog<D> {
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
             let map = try_words(words)?;
-            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map, cancelled: false, ordered: false });
+            let used = self.new_entry();
+            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map, cancelled: false, ordered: false, used });
         }
+        let now = self.now();
         let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
+        *b.used.get_mut() = now;
         if b.len_bb != len_bb {
             return Err(LogError::Corrupt("buffer length mismatch"));
         }
@@ -1144,6 +1216,7 @@ impl<D: LogDev> XLog<D> {
             if !b.cancelled && o < b.data.len() {
                 if let Some(s) = b.data.get(o..o + buf.len()) {
                     buf.copy_from_slice(s);
+                    self.touch(&b.used);
                     return Ok(());
                 }
             }
@@ -1220,10 +1293,14 @@ impl<D: LogDev> XLog<D> {
             };
             check_dinode_home(&raw, ino, &self.sb.block_uuid())?;
             self.sweep_cache();
-            self.inodes.insert(ino, raw);
+            let used = self.new_entry();
+            self.inodes.insert(ino, CInode { raw, used });
         }
         self.hold(tp, Key::Inode(ino))?;
-        Ok(&mut self.inodes.get_mut(&ino).ok_or(LogError::Corrupt("inode cache"))?[..])
+        let now = self.now();
+        let i = self.inodes.get_mut(&ino).ok_or(LogError::Corrupt("inode cache"))?;
+        *i.used.get_mut() = now;
+        Ok(&mut i.raw[..])
     }
 
     /// The inode as the cache sees it now (a copy of its disk-form bytes), without holding it.
@@ -1235,6 +1312,7 @@ impl<D: LogDev> XLog<D> {
             }
         }
         if let Some(i) = self.inodes.get(&ino) {
+            self.touch(&i.used);
             return try_bytes(i);
         }
         let (daddr, len, off) = self.inode_cluster(ino);
@@ -1310,7 +1388,8 @@ impl<D: LogDev> XLog<D> {
         self.sweep_cache();
         let words = (data.len() / BLF_CHUNK + 31) / 32;
         let map = try_words(words)?;
-        self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map, cancelled: false, ordered: true });
+        let used = self.new_entry();
+        self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map, cancelled: false, ordered: true, used });
         self.hold(tp, Key::Buf(daddr))?;
         tp.bufs.remove(&daddr);
         tp.invals.remove(&daddr);

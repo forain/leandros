@@ -188,6 +188,51 @@ fn clean_entries_are_evicted_and_the_cache_is_bounded() {
     assert!(ok, "values read after eviction are right");
 }
 
+/// A buffer used all the time (the AGF of AG 0, the lowest address there is) stays while a stream of others passes through a
+/// small cache: the device cannot deliver its sector any more, so reading it again would fail.
+fn hot_buffer_case(brk: u32) -> Result<()> {
+    let (dev, sb) = setup().unwrap();
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    xl.wr_break = brk;
+    xl.cache_max = 0;
+    fn one(xl: &mut XLog<SimDev>, daddr: u64, len: u32, tag: u16) -> Result<()> {
+        let mut tp = xl.trans_alloc(512)?;
+        let r = xl.buf_get(&mut tp, daddr, len, tag).map(|_| ());
+        xl.trans_cancel(tp)?;
+        r
+    }
+    // the inode clusters behind the root's
+    let (cl, n, _) = xl.inode_cluster(sb.rootino);
+    let mut good = Vec::new();
+    for k in 0..2000u64 {
+        if one(&mut xl, cl + k * n as u64, n, BLFT_DINO).is_ok() {
+            good.push(cl + k * n as u64);
+        }
+    }
+    assert!(good.len() >= 12, "image has too few inode clusters: {}", good.len());
+    xl.evict_clean(0);
+    xl.cache_max = good.len() / 2;
+    let agf = sb.agb_daddr(0, 0) + 1;
+    one(&mut xl, agf, 1, BLFT_AGF)?;
+    xl.dev.fail_read = Some(agf);
+    for _ in 0..4 {
+        for &d in &good {
+            one(&mut xl, d, n, BLFT_DINO)?;
+            one(&mut xl, agf, 1, BLFT_AGF)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_buffer_in_use_is_not_evicted() {
+    if setup().is_none() {
+        return;
+    }
+    hot_buffer_case(0).unwrap();
+    assert_eq!(hot_buffer_case(WR_BREAK_EVICTADDR), Err(LogError::Io), "address order evicts the AGF first");
+}
+
 #[test]
 fn negative_control_without_eviction_the_cache_grows() {
     if setup().is_none() {
