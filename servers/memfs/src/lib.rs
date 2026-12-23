@@ -1271,11 +1271,14 @@ impl fscore::fast::FastFs for MemFast {
     fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
     }
-    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8]) {
-        let Some(m) = mnt_by_port(port) else { return };
+    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8], seals: u32) {
+        let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
         let mut g = m.fs.st.lock();
-        if let Some(n) = g.nodes.get_mut(&ino) { n.mname = name[..name.len().min(32)].to_vec(); }
+        if let Some(n) = g.nodes.get_mut(&ino).filter(|n| n.seals == 0 && n.attr.size == 0) {
+            n.mname = name[..name.len().min(32)].to_vec();
+            n.seals = seals;
+        }
     }
     fn pin(&self, port: u32, ino: u64) {
         if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock().nodes.get_mut(&ino) { n.pins += 1; } }

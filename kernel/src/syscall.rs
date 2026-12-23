@@ -20393,11 +20393,8 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
     // MFD_NOEXEC_SEAL: not executable, and sealed so that it stays that way.
     let noexec = flags & MFD_NOEXEC_SEAL != 0;
     let mode = if noexec { 0o666u64 } else { 0o777 };
-    let sealed = |fd: isize| {
-        const F_ADD_SEALS: usize = 1033;
-        const F_SEAL_EXEC: usize = 0x20;
-        if noexec { let _ = sys_fcntl(fd_handle(fd as usize), F_ADD_SEALS, F_SEAL_EXEC); }
-    };
+    const F_SEAL_EXEC: u32 = 0x20;
+    let seals = if noexec { F_SEAL_EXEC } else { 0 };
     vfs::exe_pin_gc(0); // release memfd-exe pins of tasks that moved on
     // A memfd must be a DISTINCT anonymous inode every call, even when two calls
     // pass identical names (Linux semantics — the name is only a debug label).
@@ -20436,8 +20433,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, mode]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd >= 0 {
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
-            sealed(fd);
+            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], b"", seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             return fd;
         }
@@ -20460,7 +20456,6 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             while v > 0 && d < 20 { digits[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; }
             for i in (0..d).rev() { if plen < 79 { path[plen] = digits[i]; plen += 1; } }
         }
-        let _ = plen;
         let msg = make_vfs_msg(vfs::VFS_OPEN, &[
             path.as_ptr() as u64,
             O_RDWR | O_CREAT | O_EXCL, // fresh inode; O_EXCL guarantees empty, so
@@ -20477,8 +20472,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         if fd >= 0 {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
-            sealed(fd);
+            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], &path[b"/tmp/".len()..plen], seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also
