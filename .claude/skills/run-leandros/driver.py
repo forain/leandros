@@ -125,6 +125,8 @@ SERIAL_LOG   = f"/tmp/leandros{_TAG}-serial.log"
 SERIAL_FULL_LOG = f"/tmp/leandros{_TAG}-serial-full.log"
 QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"
+START_ERROR = f"/tmp/leandros{_TAG}-start-error.log"   # why the last `start` failed, for the caller's second try
+SHARED_VM_NOTE = "LEANDROS_SHARED_VM_NOTE"   # set by runtests for a test that must not start a VM (see cmd_start)
 
 # Progress must be visible when the output is piped or captured: line-buffer
 # stdout/stderr regardless of how python was started (no `python3 -u` needed).
@@ -1567,11 +1569,25 @@ def _emit(data: bytes):
 
 
 def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
+    note = os.environ.get(SHARED_VM_NOTE)
+    if note:
+        with open(note, "w") as f:
+            f.write(f"{sys.argv}\n")
+        sys.exit("ERROR: this test starts its own VM while the shared VM of runtests is up. Put SELF_BOOTS = True into the test script.")
     if _qemu_pid() is not None:
         print("QEMU already running. Run 'stop' first.")
+        try:   # a start that failed can leave its VM running; a caller that tries again shows only this second error
+            with open(START_ERROR, encoding="utf-8", errors="replace") as f:
+                print("The start of this VM had failed:\n" + f.read())
+        except OSError:
+            pass
         sys.exit(1)
 
     _cleanup_socks()
+    try:
+        os.unlink(START_ERROR)
+    except FileNotFoundError:
+        pass
     _pick_vnc_port()
     open(SERIAL_LOG, "wb").close()
 
@@ -1669,6 +1685,8 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
             tail = "(no log)"
         print("WARNING: shell prompt not seen. Serial tail:", file=sys.stderr)
         print(tail, file=sys.stderr)
+        with open(START_ERROR, "w", encoding="utf-8") as f:
+            f.write("shell prompt not seen. Serial tail:\n" + tail[-500:])
         # proc.poll() reaps a dead child; _qemu_pid()'s kill(pid, 0) succeeds
         # on an unreaped zombie and would hide the exit.
         rc = proc.poll()
