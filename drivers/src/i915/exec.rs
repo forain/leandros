@@ -48,7 +48,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 
 use super::gt::{self, alloc_bo, enable_execlists, free_bo, Bo, KStore};
 use super::hw::{self, ctx, reg, EngineClass, EngineDesc, HangCheck, HangVerdict, Ppgtt};
-use super::{rps, wa};
+use super::{ctxslots, rps, wa};
 use super::{delay_us, forcewake_get, forcewake_put, ilog, log, now_ns, opt, Device, Gsm, Mmio};
 
 /// Engines driven here, in the UAPI's engine order: rcs0, bcs0, then vcs0.
@@ -129,6 +129,15 @@ struct Core {
 }
 
 static CORE: spin::Mutex<Option<Core>> = spin::Mutex::new(None);
+/// Whose the context slots are. A leaf lock, taken inside `CORE`.
+static LEDGER: spin::Mutex<ctxslots::Ledger> = spin::Mutex::new(ctxslots::Ledger::new());
+
+/// May context `key` of user `uid` run on engine `eng`? ENOSPC when its open or
+/// its user has as many contexts there as they may have (Linux: no room in the
+/// global GTT). Asked before the request gets its seqno.
+pub(super) fn admit(eng: usize, key: Key, uid: u32) -> Result<(), i32> {
+    if LEDGER.lock().admit(eng, key, uid, NSLOTS - NENG) { Ok(()) } else { Err(28) }
+}
 static READY: AtomicBool = AtomicBool::new(false);
 /// Kernel VA of each engine's status-page seqno dword (0: not ready), for
 /// the lock-free completion check `hw_done`.
@@ -273,6 +282,7 @@ impl Core {
             if busy(&self.eng[e], k) { i += 1; continue; }
             self.eng[e].dead.swap_remove(i);
             self.free_lrc(e, k);
+            LEDGER.lock().put(e, k);
         }
     }
 
@@ -439,9 +449,16 @@ pub(super) fn submit(eng: usize, key: Key, seq: u64, batch: u64, pml4: u64, ring
 /// A context is gone: free its LRCs once their requests are done.
 pub(super) fn release(pred: impl Fn(Key) -> bool) {
     let mut g = CORE.lock();
-    let Some(c) = g.as_mut() else { return };
+    let Some(c) = g.as_mut() else {
+        // Soft engine: nothing is queued or in flight.
+        let mut l = LEDGER.lock();
+        for e in 0..NENG { for k in l.select(e, &pred) { l.put(e, k); } }
+        return;
+    };
     for e in 0..NENG {
-        let keys: Vec<Key> = c.eng[e].lrcs.keys().copied().filter(|&k| k != KERNEL && pred(k)).collect();
+        // Every context that was admitted, also one whose first request still
+        // waits and that has no LRC yet.
+        let keys = LEDGER.lock().select(e, &pred);
         for k in keys { if !c.eng[e].dead.contains(&k) { c.eng[e].dead.push(k); } }
         c.reap(e);
     }

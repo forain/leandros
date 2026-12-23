@@ -2088,6 +2088,9 @@ const MAX_HOSTVIS_SPANS: usize = 256;
 static HOSTVIS_SPANS: Mutex<crate::hostvis_core::SpanTable> =
     Mutex::new(crate::hostvis_core::SpanTable::new(HOSTVIS_GRAIN, MAX_HOSTVIS_SPANS));
 
+/// Held for the first MAP of a host blob. Taken before every other lock of this file.
+static FIRST_MAP: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// The window's guest-physical base and length, published by the first
 /// `hostvis_map_blob` (before any span exists, so before any mapping of one).
 /// The VMA hooks translate a mapped physical address to a window offset with it.
@@ -3031,6 +3034,10 @@ fn v3d_framebuffer(
     }
     let mut fb = DrmFramebuffer::new(width, height, DrmFormat::Xrgb8888, handle, pitch);
     fb.physical_addresses[0] = b.phys as u64;
+    // The object stays until its host resource is recorded: its last reference
+    // is what takes that resource away again.
+    let _finish = MustFinish::new();
+    if !bo_acquire_obj(b.obj) { return Some(Err(DriverError::NotFound)); }
     let existing = V3D_SCANOUT_RES.lock().get(&b.obj).copied();
     if let Some(gpu) = &mut crate::vgpu::lock_sync() {
         let res = match existing {
@@ -3045,6 +3052,7 @@ fn v3d_framebuffer(
         };
         fb.handles[0] = res;
     }
+    bo_release_exported(b.obj);
     Some(Ok(fb))
 }
 
@@ -5113,6 +5121,16 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
     r
 }
 
+/// While it lives the calling thread is one that must finish: a group kill waits
+/// for it. For a thread that may wait while it holds references, which nobody
+/// would give back if the kill reaped it (`Drop` does not run then).
+struct MustFinish;
+
+impl MustFinish {
+    fn new() -> MustFinish { sched::ksync::must_finish_begin(); MustFinish }
+}
+impl Drop for MustFinish { fn drop(&mut self) { sched::ksync::must_finish_end(); } }
+
 /// The caller holds something it must give back itself (`ksync::must_finish_begin`)
 /// and its process is ending or being stopped, which waits for it.
 fn must_leave() -> bool {
@@ -5764,7 +5782,8 @@ const V3D_CPU_WAIT_NS: u64 = 10_000_000_000;
 
 /// One v3d BO a CPU job reads or writes through the kernel's linear map. Holds an object
 /// reference (`v3d_bo_hold`) until dropped, so GEM_CLOSE in another thread cannot free the pages.
-struct V3dCpuBo { obj: u32, kva: usize, len: usize, handle: u32 }
+/// The ioctl that has one runs as `MustFinish`.
+struct V3dCpuBo { obj: u32, kva: usize, len: usize }
 
 impl V3dCpuBo {
     fn hold(handle: u32, open_id: u32) -> Result<V3dCpuBo, DriverError> {
@@ -5777,7 +5796,7 @@ impl V3dCpuBo {
             objs.get(&obj).filter(|o| o.v3d_va != 0 && o.phys != 0).map(|o| (o.phys, o.size))
         };
         match view {
-            Some((phys, size)) => Ok(V3dCpuBo { obj, kva: mm::phys_to_virt(phys) as usize, len: size as usize, handle }),
+            Some((phys, size)) => Ok(V3dCpuBo { obj, kva: mm::phys_to_virt(phys) as usize, len: size as usize }),
             None => { v3d_bo_unref(obj); Err(DriverError::InvalidParameter) }
         }
     }
@@ -5832,7 +5851,9 @@ fn v3d_cpu_wait(ins: &[u32], bos: &[&V3dCpuBo], open_id: u32) -> Result<(), Driv
         }
     }
     for b in bos {
-        if let Some(f) = bo_fence(b.handle, open_id) { if f != 0 { ids.push(f); } }
+        // Of the object, which is held, not of the handle, which may be closed by now.
+        let f = BLOB_OBJS.lock().get(&b.obj).map_or(0, |o| o.last_fence);
+        if f != 0 { ids.push(f); }
     }
     let deadline = sched::monotonic_ns().saturating_add(V3D_CPU_WAIT_NS);
     wait_fences(&ids, deadline)
@@ -5843,14 +5864,14 @@ fn v3d_cpu_user_read(p: u64, buf: &mut [u8]) -> bool {
 }
 
 /// Park the submitter for up to 1 ms of queue room (`kapi_v3d_queue_wait`); true when a signal is
-/// pending and the submit must give up.
+/// pending, or the process is stopped or ends, and the submit must give up.
 pub fn v3d_queue_wait(deadline: u64) -> bool {
-    if sched::has_deliverable_signal() { return true; }
+    if sched::has_deliverable_signal() || must_leave() { return true; }
     SYNCOBJ_WAITERS.fetch_add(1, Ordering::Relaxed);
     syncobj_park(deadline);
     sched::block_on_poll_commit();
     SYNCOBJ_WAITERS.fetch_sub(1, Ordering::Relaxed);
-    sched::has_deliverable_signal()
+    sched::has_deliverable_signal() || must_leave()
 }
 
 /// Copy the fixed ioctl struct in (`copy_raw`: `arg` is the bounced kernel-side address) and hand
@@ -5862,6 +5883,8 @@ fn v3d_submit_copied(v: &crate::v3d_class::KV3dOps, nr: u32, arg: usize, open_id
     if unsafe { sched::uaccess::copy_raw(buf.as_mut_ptr(), arg as *const u8, n) } != 0 {
         return Err(DriverError::InvalidParameter);
     }
+    // The driver holds the job's BOs and page table while it waits for queue room.
+    let _finish = MustFinish::new();
     crate::v3d_class::submit_result((v.submit)(nr, buf.as_ptr() as usize, open_id))
 }
 
@@ -11172,7 +11195,16 @@ impl DrmDeviceInterface {
                 if b.map_phys != 0 {
                     (b.map_phys, b.size) // already mapped — idempotent
                 } else {
-                    (self.hostvis_map_blob(b)?, b.size)
+                    // One first MAP at a time: the host places a resource once, and
+                    // another thread may have placed this one meanwhile. The held
+                    // sleeping lock also makes a kill wait for the end, and the
+                    // reference keeps the object until its placement is recorded.
+                    let _one = FIRST_MAP.lock();
+                    if !bo_acquire_obj(b.obj) { return Err(DriverError::InvalidParameter); }
+                    let placed = BLOB_OBJS.lock().get(&b.obj).map_or(0, |o| o.map_phys);
+                    let r = if placed != 0 { Ok(placed) } else { self.hostvis_map_blob(b) };
+                    bo_release_exported(b.obj);
+                    (r?, b.size)
                 }
             }
             // ── Guest-backed blob ────────────────────────────────────────────
@@ -11992,6 +12024,7 @@ impl DrmDeviceInterface {
         let raw: [u8; crate::v3d_cpu::SUBMIT_CPU_SIZE] = uread(arg)?;
         let a = crate::v3d_cpu::SubmitCpuArgs::parse(&raw);
         let parsed = crate::v3d_cpu::parse(&a, &mut v3d_cpu_user_read).map_err(v3d_cpu_err)?;
+        let _finish = MustFinish::new();
         Self::v3d_cpu_run(v, &a, parsed, open_id)
     }
 
