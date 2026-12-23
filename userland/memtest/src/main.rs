@@ -88,6 +88,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_sealed_memfd_grow() { f += 1; }
             if !test_shared_grow_reaches_file() { f += 1; }
             if !test_grow_past_eof() { f += 1; }
+            if !test_shared_map_past_eof() { f += 1; }
             return f;
         }
         // `memtest mremap`: only the truncate / mremap / maps checks.
@@ -210,6 +211,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_sealed_memfd_grow() { failures += 1; }
     if !test_shared_grow_reaches_file() { failures += 1; }
     if !test_grow_past_eof() { failures += 1; }
+    if !test_shared_map_past_eof() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
@@ -3758,6 +3760,37 @@ unsafe fn test_grow_past_eof() -> bool {
     if !fd_fill_page(fd, 3, 0x54) || *q.add(3 * PAGE) != 0x54 || *q.add(PAGE) != 0 { say(b"  the file grew, the mapping does not show it\0"); ok = false; }
     munmap(q, (1 + NEW) * PAGE);
     close(fd);
+    report(name, ok)
+}
+
+/// A shared mapping made longer than its tmpfs file or memfd: pages wholly past the end are SIGBUS for reads and writes, the
+/// file gets no memory for them, the rest of its last page is zeros, and what the file grows by shows up in the mapping.
+unsafe fn test_shared_map_past_eof() -> bool {
+    let name = b"shared_map_past_eof\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let mut ok = true;
+    for memfd in [true, false] {
+        let fd = if memfd { syscall2(SYS_MEMFD_CREATE_NR, b"memtest-past\0".as_ptr() as usize, 0) as i32 }
+                 else { open(b"/tmp/memtest-past\0".as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600) };
+        if fd < 0 || write(fd, b"0123456789".as_ptr(), 10) != 10 { say(b"  setup failed\0"); return report(name, false); }
+        let p = mmap(core::ptr::null_mut(), 8 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        let far = mmap(core::ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, fd, (16 * PAGE) as _);
+        if p as isize == -1 || far as isize == -1 { say(b"  map failed\0"); close(fd); return report(name, false); }
+        if *p != b'0' || *p.add(10) != 0 || *p.add(PAGE - 1) != 0 { say(b"  the last page is wrong\0"); ok = false; }
+        if child_signal(|| { core::ptr::read_volatile(p.add(PAGE)); }) != 7 { say(b"  a read past the end is not SIGBUS\0"); ok = false; }
+        if child_signal(|| core::ptr::write_volatile(p.add(7 * PAGE), 1)) != 7 { say(b"  a store past the end is not SIGBUS\0"); ok = false; }
+        if child_signal(|| { core::ptr::read_volatile(far); }) != 7 { say(b"  a map that starts past the end is not SIGBUS\0"); ok = false; }
+        if file_size(fd) != 10 { say(b"  the size changed\0"); ok = false; }
+        if syscall2(SYS_FTRUNCATE_NR, fd as usize, 3 * PAGE) != 0 || *p.add(2 * PAGE) != 0 { say(b"  the grown file is not in the mapping\0"); ok = false; }
+        *p.add(PAGE) = 0x77;
+        let mut b = [0u8; 1];
+        if lseek(fd, PAGE as _, SEEK_SET) < 0 || read(fd, b.as_mut_ptr(), 1) != 1 || b[0] != 0x77 { say(b"  a store did not reach the file\0"); ok = false; }
+        if child_signal(|| { core::ptr::read_volatile(p.add(3 * PAGE)); }) != 7 { say(b"  the page after the new end is not SIGBUS\0"); ok = false; }
+        munmap(p, 8 * PAGE);
+        munmap(far, PAGE);
+        close(fd);
+        if !memfd { unlink(b"/tmp/memtest-past\0".as_ptr()); }
+    }
     report(name, ok)
 }
 

@@ -3622,7 +3622,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // Lazy MAP_SHARED (lane mmapB): the VMA only names the object;
             // pages are found on first touch outside the tmpfs locks, so a
             // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs.
-            // Dmabuf/borrowed objects and ranges past EOF keep the eager path.
+            // A page past EOF is SIGBUS at the access and costs the file nothing. Dmabuf/borrowed objects keep the eager path.
             if flags & MAP_SHARED != 0 {
                 if let Some(vmo_id) = vfs::tmp_lazy_prepare(idx, off, len) {
                     if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }

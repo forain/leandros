@@ -909,16 +909,16 @@ pub fn vmo_release(id: u64) {
 /// Prepare a lazy `MAP_SHARED` mapping of `[off, off+len)` of the tmpfs/memfd
 /// behind `fd`: promote the file to a VMO if it has none and return the
 /// object id, WITHOUT allocating, zeroing or pinning any frame. The pages
-/// are found at fault time (`vmo_fault_frame`). None (caller maps eagerly)
-/// for a dmabuf/borrowed object, or a range reaching past EOF (a fault
-/// there would be SIGBUS, which the eager path never raised).
+/// are found at fault time (`vmo_fault_frames`), against the size the file has
+/// then: the range may reach past EOF, where an access is SIGBUS until the
+/// file has grown. None (caller maps eagerly) for a dmabuf/borrowed object.
 pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u64> {
     tmp_lazy_prepare(tmpfile_owner_of(pid, fd)?, off, len)
 }
 /// [`vmo_lazy_prepare`] for the tmpfs file `idx`, which the caller holds ([`FileRef`]).
 pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
-    let end = off.checked_add(len)?.checked_add(4095)? & !4095;
+    off.checked_add(len)?.checked_add(4095)?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
     if vmos[idx].is_none() {
@@ -927,7 +927,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
         vmos[idx] = Some(v);
     }
     let vmo = vmos[idx].as_mut().unwrap();
-    if vmo.borrowed || ((vmo.len + 4095) & !4095) < end { return None; }
+    if vmo.borrowed { return None; }
     Some(vmo_assign_id(vmo, idx))
 }
 
