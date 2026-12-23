@@ -106,22 +106,24 @@ impl<D: BlockDevMut> RwFs<D> {
             let n = v.last_mut().ok_or(BAD)?;
             n.at = n.e.partition_point(|x| x.l as u64 <= l).saturating_sub(1);
             let blk = n.e.get(n.at).ok_or(BAD)?.p;
-            self.zone_check(blk)?;
-            let b = self.fs.block(blk)?;
-            if self.csum() {
-                let t = 12 + le16(&b, 4)? as usize * 12;
-                if crc32c(seed, sub(&b, 0, t)?) != le32(&b, t)? {
-                    return Err(Error::BadCrc("extent block"));
-                }
-            }
-            let (d, e) = parse(&b, false)?;
-            if d != depth - 1 {
-                return Err(BAD);
-            }
-            depth = d;
+            depth -= 1;
+            let e = self.read_node(seed, blk, depth)?;
             push(&mut v, Node { blk: Some(blk), depth, e, at: 0 })?;
         }
         Ok(v)
+    }
+    /// The entries of the node in block `blk`, which must have this depth.
+    fn read_node(&self, seed: u32, blk: u64, depth: u16) -> Result<Vec<Ent>> {
+        self.zone_check(blk)?;
+        let b = self.fs.block(blk)?;
+        if self.csum() {
+            let t = 12 + le16(&b, 4)? as usize * 12;
+            if crc32c(seed, sub(&b, 0, t)?) != le32(&b, t)? {
+                return Err(Error::BadCrc("extent block"));
+            }
+        }
+        let (d, e) = parse(&b, false)?;
+        if d == depth { Ok(e) } else { Err(BAD) }
     }
     fn zone_check(&self, blk: u64) -> Result<()> {
         let i = self.zones.partition_point(|z| z.1 <= blk);
@@ -202,9 +204,9 @@ impl<D: BlockDevMut> RwFs<D> {
         // a tree that shrank to one small node fits the inode again
         while root.depth > 0 && root.e.len() == 1 {
             let blk = root.e.first().ok_or(BAD)?.p;
-            self.zone_check(blk)?;
-            let (depth, e) = parse(&self.fs.block(blk)?, false)?;
-            if e.len() > 4 || depth + 1 != root.depth {
+            let depth = root.depth - 1;
+            let e = self.read_node(seed, blk, depth)?;
+            if e.len() > 4 {
                 break;
             }
             self.free_blocks(blk, 1, true)?;

@@ -788,3 +788,198 @@ fn a_resting_volume_is_clean_and_wakes_up() {
     v.close().unwrap();
     clean(&d, &disk.image(), "closed");
 }
+
+/// A number that has a new owner is not the file somebody looked up before, and a file that is held keeps its number.
+#[test]
+fn a_number_with_a_new_owner_is_stale() {
+    if !tools() { return; }
+    let d = dir("w-gen");
+    let disk = Disk::new(mkfs(&d, "16M", SETS[0].2));
+    let mut v = open(&disk);
+    let f = v.create(ROOT_INO, b"f", &reg(0o100600)).unwrap();
+    let old = v.stat(f).unwrap().generation;
+    v.unlink(ROOT_INO, b"f", false).unwrap();
+    assert_eq!(v.get_same(f, old), Err(Error::Stale));
+    v.commit().unwrap();
+    let g = v.create(ROOT_INO, b"g", &reg(0o100600)).unwrap();
+    assert_eq!(f, g, "the number is not used again: this test proves nothing");
+    let new = v.stat(g).unwrap().generation;
+    assert_ne!(old, new);
+    assert_eq!(v.get_same(g, old), Err(Error::Stale));
+    // refused: no user was added, the last put is not missing
+    v.get_same(g, new).unwrap();
+    v.unlink(ROOT_INO, b"g", false).unwrap();
+    v.commit().unwrap();
+    assert_eq!(v.is_unlinked(g), Ok(true));
+    let h = v.create(ROOT_INO, b"h", &reg(0o100600)).unwrap();
+    assert_ne!(g, h, "a held number was given away");
+    v.put_user(g).unwrap();
+    assert_eq!(v.is_unlinked(h), Ok(false));
+    v.close().unwrap();
+    clean(&d, &disk.image(), "generations");
+}
+
+/// The last transaction of the log was committed and its commit block is damaged now: older copies of its blocks must not go over the homes.
+#[test]
+fn a_damaged_last_commit_is_not_replayed() {
+    if !tools() { return; }
+    let d = dir("w-commit");
+    let disk = Disk::new(mkfs(&d, "16M", SETS[0].2));
+    let mut v = open(&disk);
+    let bs = v.fs().sb.block_size();
+    let mut img = Vec::new();
+    // (offset of the block, its kind) of the log blocks of the last transaction; 1 descriptor, 2 commit
+    let mut log = Vec::new();
+    for i in 0..4 {
+        v.create(ROOT_INO, format!("f{i}").as_bytes(), &reg(0o100600)).unwrap();
+        disk.0.log.borrow_mut().clear();
+        disk.0.record.set(true);
+        v.commit().unwrap();
+        disk.0.record.set(false);
+        img = disk.image();
+        log.clear();
+        for io in disk.0.log.borrow().iter() {
+            let Io::Write(off, b) = io else { continue };
+            for (j, c) in b.chunks(bs).enumerate() {
+                if c.len() >= 12 && c[..4] == [0xC0, 0x3B, 0x39, 0x98] && c[4..7] == [0; 3] && (c[7] == 1 || c[7] == 2) { log.push((*off as usize + j * bs, c[7])); }
+            }
+        }
+    }
+    drop(v);
+    let (desc, commit) = (log.iter().find(|l| l.1 == 1).unwrap().0, log.iter().rfind(|l| l.1 == 2).unwrap().0);
+    let all = open(&Disk::new(img.clone())).recovered();
+    assert!(all >= 4);
+    let hurt = |at: &[(usize, u8)]| {
+        let mut b = img.clone();
+        for (o, x) in at { b[*o] ^= x; }
+        let k = Disk::new(b.clone());
+        k.0.record.set(true);
+        let r = RwFs::open(k.clone(), T0).map(|v| v.recovered());
+        if r.is_err() { assert!(k.0.log.borrow().is_empty() && k.image() == b, "a refused volume was written"); }
+        (r, b)
+    };
+    // the commit block, in its header; with a damaged descriptor as well
+    for at in [&[(commit + 40, 1)][..], &[(commit + 40, 1), (desc + bs - 1, 1)]] {
+        let (r, b) = hurt(at);
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+        // reading is possible, without that transaction
+        let r = reader(b);
+        assert!(r.replay_cut());
+    }
+    assert!(matches!(hurt(&[(desc + bs - 1, 1)]).0, Err(Error::BadCrc(_))));
+    // Behind the header: a commit block of which only the first sector was written. It counts.
+    assert_eq!(hurt(&[(commit + bs - 1, 1)]).0, Ok(all));
+    // an older time: a block of an older round, where the log ended (big endian seconds at 0x30)
+    let (r, _) = hurt(&[(commit + 0x34, img[commit + 0x34]), (commit + 0x35, img[commit + 0x35])]);
+    assert_eq!(r, Ok(all - 1));
+}
+
+/// Leaves of a hashed directory with nothing but unused entries, each too short for the new name.
+#[test]
+fn a_hashed_leaf_of_short_unused_entries() {
+    if !tools() { return; }
+    let d = dir("w-short");
+    let disk = Disk::new(mkfs(&d, "16M", SETS[3].2));
+    let mut v = open(&disk);
+    let bs = v.fs().sb.block_size();
+    let x = v.create(ROOT_INO, b"dir", &reg(0o040700)).unwrap();
+    let nm = |i: u32| format!("{i}-{}", "y".repeat(200)).into_bytes();
+    for i in 0..40 { v.create(x, &nm(i), &reg(0o100600)).unwrap(); }
+    for i in 0..40 { v.unlink(x, &nm(i), false).unwrap(); }
+    let ip = v.stat(x).unwrap();
+    let leaves: Vec<u64> = (1..ip.size / bs as u64).map(|l| match v.fs().map(&ip, l, 1).unwrap().kind { ext4_core::map::Kind::Data(b) => b, _ => panic!() }).collect();
+    assert!(leaves.len() > 4);
+    v.close().unwrap();
+    drop(v);
+    let mut img = disk.image();
+    for b in leaves {
+        let leaf = &mut img[b as usize * bs..(b as usize + 1) * bs];
+        leaf.fill(0);
+        let mut o = 0;
+        while o < bs {
+            let n = if bs - o < 32 { bs - o } else { 16 };
+            leaf[o + 4..o + 6].copy_from_slice(&(n as u16).to_le_bytes());
+            o += n;
+        }
+    }
+    let disk = Disk::new(img);
+    let mut v = open(&disk);
+    for i in 100..160 { v.create(x, &nm(i), &reg(0o100600)).unwrap(); }
+    let ip = v.stat(x).unwrap();
+    for i in 100..160 { v.fs().lookup(&ip, &nm(i)).unwrap(); }
+    v.close().unwrap();
+    clean(&d, &disk.image(), "short entries");
+}
+
+/// Damaged metadata is an error and no panic. (Without checksums: with them nothing damaged gets this far.)
+#[test]
+fn damaged_metadata_does_not_panic() {
+    if !tools() { return; }
+    let d = dir("w-fuzz");
+    let disk = Disk::new(mkfs(&d, "16M", SETS[3].2));
+    let mut v = open(&disk);
+    let bs = v.fs().sb.block_size();
+    let nm = |i: u32| format!("{i}-{}", "z".repeat(150)).into_bytes();
+    let x = v.create(ROOT_INO, b"dir", &reg(0o040700)).unwrap();
+    for i in 0..60 { v.create(x, &nm(i), &reg(0o100600)).unwrap(); }
+    // a file of many extents: every second block
+    let f = v.create(ROOT_INO, b"f", &reg(0o100600)).unwrap();
+    v.get(f).unwrap();
+    for i in 0..120 { write(&mut v, &disk, f, i * 2 * bs as u64, &vec![1; bs]).unwrap(); }
+    v.put_user(f).unwrap();
+    v.set_xattr(f, xattr::USER, b"a", Some(&[b'v'; 500]), false, false).unwrap();
+    v.commit().unwrap();
+    // what to damage: every block a commit writes, which is metadata
+    disk.0.record.set(true);
+    for i in 0..60 { v.set_attr(x + 1 + i, &Set { mode: Some(0o600), ..Set::default() }).unwrap(); }
+    v.unlink(x, &nm(0), false).unwrap();
+    v.close().unwrap();
+    drop(v);
+    disk.0.record.set(false);
+    let img = disk.image();
+    let mut spots: Vec<usize> = disk.0.log.borrow().iter().filter_map(|i| if let Io::Write(o, _) = i { Some(*o as usize) } else { None }).collect();
+    let r = reader(img.clone());
+    for i in [x, f] {
+        let ip = r.inode(i).unwrap();
+        for l in 0..ip.size / bs as u64 { if let ext4_core::map::Kind::Data(b) = r.map(&ip, l, 1).unwrap().kind { if i == x { spots.push(b as usize * bs); } } }
+        let e = u32::from_le_bytes(ip.block[16..20].try_into().unwrap()) as usize; // the first child, when the root is an index
+        if i == f { assert!(ip.block[6] > 0, "the tree has no index"); spots.push(e * bs); }
+    }
+    spots.sort_unstable();
+    spots.dedup();
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let mut errors = 0;
+    for round in 0..400 {
+        let mut b = img.clone();
+        for _ in 0..1 + rng.below(6) {
+            // half of them near the start, where the headers are
+            let span = bs as u64 / if rng.below(2) == 0 { 16 } else { 1 };
+            let o = spots[rng.below(spots.len() as u64) as usize] + rng.below(span) as usize;
+            b[o] = [0, 0xFF, 1, rng.next() as u8][rng.below(4) as usize];
+        }
+        let k = Disk::new(b.clone());
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> u32 {
+            let mut v = match RwFs::open(k.clone(), T0) { Ok(v) => v, Err(_) => return 1 };
+            let mut n = 0;
+            for i in 60..75 { n += v.create(x, &nm(i), &reg(0o100600)).is_err() as u32; }
+            for i in 1..40 { n += v.unlink(x, &nm(i), false).is_err() as u32; }
+            n += v.set_xattr(f, xattr::USER, b"b", Some(&[b'w'; 90]), false, false).is_err() as u32;
+            n += v.set_xattr(f, xattr::USER, b"a", None, false, false).is_err() as u32;
+            if v.get(f).is_ok() {
+                for i in 0..20 {
+                    let mut seg = [Seg::default(); 4];
+                    let at = (i * 14 + 1) * bs as u64;
+                    n += v.begin_write(f, at, bs as u64).and_then(|_| v.map(f, at, bs as u64, true, &mut seg)).is_err() as u32;
+                }
+                n += v.truncate(f, 30 * bs as u64).is_err() as u32;
+                n += v.put_user(f).is_err() as u32;
+            }
+            n += v.rename(ROOT_INO, b"f", x, b"g", false, false).is_err() as u32;
+            n += v.unlink(x, b"g", false).is_err() as u32;
+            n + v.close().is_err() as u32
+        }));
+        let Ok(n) = ok else { std::fs::write(d.join("bad"), &b).unwrap(); panic!("round {round}: a panic, image in {}", d.join("bad").display()) };
+        errors += (n > 0) as u32;
+    }
+    assert!(errors > 50, "only {errors} rounds met the damage");
+}

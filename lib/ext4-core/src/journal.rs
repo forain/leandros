@@ -41,7 +41,8 @@ pub struct Replay {
     /// (volume block, log block on the volume | ESCAPED), sorted by the first.
     map: Vec<(u64, u64)>,
     pub transactions: u32,
-    /// The last transaction had a wrong checksum and was left out.
+    /// The last transaction has a commit block, but its checksums are wrong, and it was left out. Its blocks may be home already, and
+    /// older copies of them may be in `map`: good enough to read the volume, never to write it.
     pub cut: bool,
 }
 
@@ -106,8 +107,17 @@ impl<D: BlockDev> Log<'_, D> {
 
     fn commit_ok(&self, b: &[u8], sum: u32) -> Result<bool> {
         if self.v23() {
+            let stored = be32(b, 16)?;
             let c = crc32c(crc32c(crc32c(self.seed, sub(b, 0, 16)?), &[0; 4]), b.get(20..).unwrap_or(&[]));
-            return Ok(c == be32(b, 16)?);
+            if c == stored {
+                return Ok(true);
+            }
+            // A power cut may leave only the first sector of the block. Behind the header are zeros, so that is all of it (as Linux).
+            let mut c = crc32c(crc32c(crc32c(self.seed, sub(b, 0, 16)?), &[0; 4]), sub(b, 20, 40)?);
+            for _ in 60..b.len() {
+                c = crc32c(c, &[0]);
+            }
+            return Ok(c == stored);
         }
         if self.compat & COMPAT_CHECKSUM == 0 {
             return Ok(true);
@@ -300,12 +310,13 @@ fn walk<D: BlockDev>(log: &Log<'_, D>, seq0: u32, start: u64) -> Result<Replay> 
             COMMIT => {
                 let time = (be32(&b, 0x30)? as u64) << 32 | be32(&b, 0x34)? as u64;
                 let ok = log.commit_ok(&b, sum)?;
-                if damaged && ok && time >= last_time {
-                    // not the rest of an older round of the ring: the transaction was committed and cannot be read
+                // An older time: the rest of an older round of the ring, and the log ended before it (as Linux decides it).
+                let old = time < last_time;
+                if damaged && ok && !old {
                     return Err(Error::BadCrc("log descriptor of a committed transaction"));
                 }
                 if damaged || !ok {
-                    cut = !damaged;
+                    cut = !old;
                     break;
                 }
                 if all[keep..].iter().any(|e| e.home >= max_home) {

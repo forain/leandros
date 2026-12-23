@@ -167,6 +167,10 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         let zones = alloc_::zones(&fs)?;
         let (ring, was_dirty) = log::Ring::open(&fs)?;
+        // Linux: j_failed_commit, the mount fails. The commit block was written, so later copies of blocks in the log may be home.
+        if fs.replay.cut {
+            return Err(Error::Unsupported("the last transaction of the log is damaged (run e2fsck)"));
+        }
         let recovered = fs.replay.transactions;
         let mut v = RwFs {
             log: ring, zones, freed: Vec::new(), revoke: Vec::new(), free_blocks: 0, free_inodes: 0, orphans: Vec::new(), orphans_before: None,
@@ -214,7 +218,8 @@ impl<D: BlockDevMut> RwFs<D> {
     /// The end of the mount: delete what only its users kept, commit, mark the log as empty. No changes afterwards.
     pub fn close(&mut self) -> Result<()> {
         while let Some((ino, _)) = self.live.pop_first() {
-            if !self.dead && self.is_unlinked(ino) {
+            // (one that cannot be read stays on the orphan list for the next mount)
+            if !self.dead && self.is_unlinked(ino).unwrap_or(false) {
                 self.delete(ino)?;
             }
         }
@@ -442,5 +447,15 @@ impl<D: BlockDevMut> RwFs<D> {
         Ok(ip)
     }
     pub fn size(&self, ino: u32) -> Result<u64> { self.live.get(&ino).map_or_else(|| self.stat(ino).map(|i| i.size), |l| Ok(l.size)) }
-    pub fn is_unlinked(&self, ino: u32) -> bool { ino != ROOT_INO && Inode::parse_any(&self.fs.sb, ino, &self.fs.inode_bytes(ino).unwrap_or_default()).map_or(true, |i| i.nlink == 0) }
+    /// Has `ino` lost its last name (or is it free)? An error says nothing about that.
+    pub fn is_unlinked(&self, ino: u32) -> Result<bool> {
+        if ino == ROOT_INO {
+            return Ok(false);
+        }
+        match Inode::parse_any(&self.fs.sb, ino, &self.fs.inode_bytes(ino)?) {
+            Ok(i) => Ok(i.nlink == 0),
+            Err(Error::Stale) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
 }

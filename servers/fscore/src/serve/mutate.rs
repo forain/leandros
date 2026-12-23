@@ -25,7 +25,18 @@ impl Host for ClockHost {
 
 fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
 
+/// An inode the filesystem keeps for the change that runs (see [`Serve::pin`]).
+struct Pin<'a>(Option<(&'a dyn Fs, Ino)>);
+impl Drop for Pin<'_> { fn drop(&mut self) { if let Some((fs, ino)) = self.0 { fs.unpin_inode(ino); } } }
+
 impl Serve {
+    /// Hold `n` while a change that names it by number runs: its number may have been freed and given to another file since the
+    /// walk that found it (ESTALE). Taken right before the filesystem call, after everything that can fault or wait for the user.
+    fn pin(&self, n: &Node) -> R<Pin<'_>> {
+        let ino = Ino(n.ino);
+        Ok(Pin(self.fs.pin_inode(ino, Gen(n.v.attr.gen))?.then(|| (&*self.fs, ino))))
+    }
+
     fn fin(&self, host: &dyn Host, r: Result<i64, Wr>) -> Message {
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
@@ -131,10 +142,26 @@ impl Serve {
     }
     fn setattr_node_fh(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
         let _ = host;
+        // (an open descriptor holds its inode)
+        let pin = match fh { Some(_) => Pin(None), None => self.pin(n)? };
         let r = match fh { Some(h) => self.fs.setattr_fh(Ino(n.ino), h, sa, cx), None => self.fs.setattr(Ino(n.ino), sa, cx) };
+        drop(pin);
         self.drop_inode(n.ino);
         r?;
         Ok(0)
+    }
+
+    /// After an access ACL was set by `c`: set-gid goes unless the caller is in the file's group or has CAP_FSETID over it (Linux
+    /// `posix_acl_update_mode`; whether the group may execute does not matter). The mode is read again: the ACL just changed it.
+    /// A remote filesystem's server decides that itself.
+    fn acl_drop_sgid(&self, n: &Node, c: &xattr::Cred, cx: &Cx) -> R<()> {
+        if self.info.features.has(FsFeatures::REMOTE) || self.noperm { return Ok(()); }
+        let at = self.fs.getattr(Ino(n.ino))?;
+        let cur = at.mode & 0o7777;
+        let mode = xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur);
+        if mode == cur { return Ok(()); }
+        // (as the caller: who may set the ACL may change the mode, and `CX_KILLPRIV` keeps set-gid without group execute)
+        self.fs.setattr(Ino(n.ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx).map(|_| ())
     }
 
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
@@ -183,7 +210,9 @@ impl Serve {
                 self.create_gate(host, c, cx, &p, &name)?;
                 let (sq, iq, ep) = self.seed_pre(p.ino, &name);
                 let g0 = self.ig_now(p.ino);
+                let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
+                drop(pin);
                 self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
@@ -206,7 +235,9 @@ impl Serve {
                 if matches!(nn, NewNode::Chr(_) | NewNode::Blk(_)) && !self.noperm && c.caps >> 27 & 1 == 0 { return Err(Wr::E(EPERM)); }
                 let (sq, iq, ep) = self.seed_pre(p.ino, &name);
                 let g0 = self.ig_now(p.ino);
+                let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, nn, a(1) as u32, cx);
+                drop(pin);
                 self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
@@ -221,7 +252,9 @@ impl Serve {
                 self.create_gate(host, c, cx, &p, &name)?;
                 let (sq, iq, ep) = self.seed_pre(p.ino, &name);
                 let g0 = self.ig_now(p.ino);
+                let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
+                drop(pin);
                 self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
@@ -244,7 +277,9 @@ impl Serve {
                 if xattr::hardlink_denied_c(&fm(&src.v), c, rw) { return Err(Wr::E(EPERM)); }
                 let (sq, _, ep) = self.seed_pre(p.ino, &name);
                 let (g0, gs) = (self.ig_now(p.ino), self.ig_now(src.ino));
+                let pin = (self.pin(&src)?, self.pin(&p)?);
                 let e = self.fs.link_x(Ino(src.ino), Ino(p.ino), &name, cx);
+                drop(pin);
                 self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
                 self.post_inode(host, src.ino, gs, e.as_ref().ok().filter(|r| r.1.dir.is_some()).map(|r| r.0.attr));
                 let e = e?.0;
@@ -272,7 +307,9 @@ impl Serve {
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
                 let (seq0, ep) = (self.seed_tk(p.ino, &name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
+                let pin = self.pin(&p)?;
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
+                drop(pin);
                 self.inval_entry(p.ino, &name);
                 self.post_inode(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
                 // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
@@ -343,7 +380,9 @@ impl Serve {
                     if ex { if let Some(d) = &dst { if d.v.attr.is_dir() && !self.mayf(c, &d.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); } } }
                 }
                 let (go, gn) = (self.ig_now(op.ino), self.ig_now(np.ino));
+                let pin = (self.pin(op)?, self.pin(np)?);
                 let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
+                drop(pin);
                 self.inval_entry(op.ino, on);
                 self.inval_entry(np.ino, nn);
                 let pa = r.as_ref().ok().copied().unwrap_or(crate::PostAttrs::NONE);
@@ -429,7 +468,9 @@ impl Serve {
                     let mut val = if size == 0 { Vec::new() } else { host.get_errno(a(2), size).map_err(Wr::E)? };
                     if acl {
                         if val.is_empty() { // an empty ACL value removes it
+                            let pin = self.pin(&n)?;
                             let r = self.fs.xattr_remove(Ino(n.ino), ns, name);
+                            drop(pin);
                             self.drop_inode(n.ino);
                             return match r { Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(0), r => r.map(|_| 0).map_err(Wr::from) };
                         }
@@ -438,8 +479,13 @@ impl Serve {
                         let k = xattr::acl_to_kernel(&c.view, &val, &mut kb).map_err(|e| Wr::E(Errno(e.abs())))?;
                         val = kb[..k].to_vec();
                     }
-                    self.fs.xattr_set(Ino(n.ino), ns, name, &val, a(4) as u32)
-                } else { self.fs.xattr_remove(Ino(n.ino), ns, name) };
+                    let _pin = self.pin(&n)?;
+                    let r = self.fs.xattr_set(Ino(n.ino), ns, name, &val, a(4) as u32);
+                    if r.is_ok() && idx == xattr::IDX_ACL_ACCESS { self.acl_drop_sgid(&n, c, cx) } else { r }
+                } else {
+                    let _pin = self.pin(&n)?;
+                    self.fs.xattr_remove(Ino(n.ino), ns, name)
+                };
                 self.drop_inode(n.ino);
                 r?;
                 Ok(0)
@@ -540,7 +586,9 @@ impl Serve {
             self.dir_wx(c, &p)?;
             let (sq, iq, ep) = self.seed_pre(p.ino, &name);
             let g0 = self.ig_now(p.ino);
+            let pin = self.pin(&p)?;
             let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
+            drop(pin);
             self.post_inode(host, p.ino, g0, res.as_ref().ok().and_then(|r| r.2.dir));
             let (e, h) = match res.map(|(e, h, _)| (e, h)) {
                 Err(er) if er == EEXIST => {

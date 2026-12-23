@@ -273,6 +273,11 @@ impl<D: BlockDevMut> RwFs<D> {
                 push(&mut all, (hash(n)?, i, t, n))?;
             }
         }
+        if all.is_empty() {
+            // nothing but unused entries, each too short: they become one
+            let mut b = self.blank()?;
+            return if self.place(&mut b, name, ino, ft)? { self.put_dir(r, leaf, b, None) } else { Err(BAD) };
+        }
         push(&mut all, (h, ino, ft, name))?;
         all.sort_unstable_by_key(|x| (x.0, x.3));
         let total: usize = all.iter().map(|x| need(x.3.len())).sum();
@@ -281,9 +286,9 @@ impl<D: BlockDevMut> RwFs<D> {
             sum += need(all[half].3.len());
             half += 1;
         }
-        let split = all[half].0;
+        let split = all.get(half).ok_or(BAD)?.0;
         // bit 0 says that names of this hash are in the leaf before as well
-        let mark = split | (all[half - 1].0 == split) as u32;
+        let mark = split | half.checked_sub(1).and_then(|i| all.get(i)).is_some_and(|x| x.0 == split) as u32;
         let mut parts = [self.blank()?, self.blank()?];
         for (i, (_, ino, t, n)) in all.iter().enumerate() {
             if !self.place(&mut parts[(i >= half) as usize], n, *ino, *t)? {

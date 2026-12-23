@@ -69,6 +69,13 @@ impl<D: BlockDevMut> RwFs<D> {
         self.live.insert(ino, Live { users: 1, size });
         Ok(())
     }
+    /// `get`, if `ino` still is the inode with generation `gen`; `Stale` when it is gone or its number has a new owner.
+    pub fn get_same(&mut self, ino: u32, gen: u32) -> Result<()> {
+        if self.stat(ino)?.generation != gen {
+            return Err(Error::Stale);
+        }
+        self.get(ino)
+    }
     /// Give a `get` back. The last one of an inode without a name deletes it.
     pub fn put_user(&mut self, ino: u32) -> Result<()> {
         let Some(l) = self.live.get_mut(&ino) else { return Ok(()) };
@@ -78,8 +85,8 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         let gone = self.is_unlinked(ino);
         self.live.remove(&ino);
-        // a volume that stopped writing leaves the rest to the orphan list
-        if gone && !self.dead { self.delete(ino) } else { Ok(()) }
+        // A volume that stopped writing leaves the rest to the orphan list, and so does an inode that cannot be read.
+        if !self.dead && gone? { self.delete(ino) } else { Ok(()) }
     }
 
     // ---- deletion and truncation ----

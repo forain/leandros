@@ -261,7 +261,7 @@ impl ExtRw {
         while let Some(ino) = st.held.range(from..).next().copied() {
             from = ino + 1;
             let stay = only.is_some_and(|o| o != ino)
-                || self.key(ino).is_some_and(|k| kenv::is_mapped(k) || (!st.fs.is_unlinked(ino) && kenv::dirty_pages(k) != 0));
+                || self.key(ino).is_some_and(|k| kenv::is_mapped(k) || (!st.fs.is_unlinked(ino).unwrap_or(false) && kenv::dirty_pages(k) != 0));
             if !stay {
                 st.held.remove(&ino);
                 // what fails here stays on the orphan list for the next mount
@@ -345,7 +345,7 @@ impl ExtRw {
         while done < full {
             let mut seg = [Seg::default(); 16];
             let r = self.with(false, |st| {
-                if st.fs.is_unlinked(ino) && st.fs.size(ino).is_err() {
+                if st.fs.size(ino).is_err() && st.fs.is_unlinked(ino)? {
                     return Ok(None); // the file is gone, its pages too
                 }
                 let (at, left) = (off + done as u64, (full - done) as u64);
@@ -466,6 +466,14 @@ impl fscore::InodeOps for ExtRw {
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
         self.stat(num(ino)?)
+    }
+    /// A pin is an open without a handle: the inode keeps a user.
+    fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
+        let ino = num(ino)?;
+        self.run(|st| st.fs.get_same(ino, gen.0)).map(|_| true)
+    }
+    fn unpin_inode(&self, ino: Ino) {
+        fscore::FileOps::release(self, ino, Fh::default());
     }
     fn setattr(&self, ino: Ino, a: &SetAttr, _cx: &Cx) -> R<Attr> {
         let ino = num(ino)?;
@@ -657,15 +665,21 @@ impl fscore::InodeOps for ExtRw {
 }
 
 impl fscore::FileOps for ExtRw {
-    fn open(&self, ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
+        self.open_gen(ino, flags, None, cx)
+    }
+    fn open_gen(&self, ino: Ino, _flags: u32, gen: Option<u32>, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let ino = num(ino)?;
-        self.with(true, |st| st.fs.get(ino))?.map_err(|e| errno(&e))?;
+        self.run(|st| match gen {
+            Some(g) => st.fs.get_same(ino, g),
+            None => st.fs.get(ino),
+        })?;
         Ok(Default::default())
     }
     fn release(&self, ino: Ino, _fh: Fh) {
         let Ok(ino) = num(ino) else { return };
         let dead = self.with(false, |st| {
-            let dead = st.fs.is_unlinked(ino);
+            let dead = st.fs.is_unlinked(ino).unwrap_or(false);
             let needed = self.key(ino).is_some_and(|k| kenv::is_mapped(k) || kenv::dirty_pages(k) != 0);
             // one user is kept for all
             if !(dead || needed) || !st.held.insert(ino) {
