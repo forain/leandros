@@ -6312,47 +6312,48 @@ fn wait_scan_inner(rq: &mut RunQueue, sel: WaitSel, caller_tgid: Pid, consume: b
     // exit-log read and the queue read appeared in neither, and a blocking
     // wait4 spuriously returned ECHILD for a child that just exited.
     let mut found_live = false;
-    if what.exited {
-        // Phase 1: already-recycled children in the exit log. First, because it
-        // is where nearly every exit is by the time the parent looks, and it costs
-        // the exited children only, not the running ones.
-        {
-            let mut log = EXIT_LOG.lock();
-            let mut hit = None;
-            for i in log.zombies_of(caller_tgid, match sel { WaitSel::Pid(p) => Some(p), _ => None }) {
-                if let Some(e) = &log.zombies[i] {
-                    if e.parent_tgid == caller_tgid && matches(e.pid, e.pgid) && what.eligible(e.exit_signal) {
-                        // Leader recycled, a thread still on its way out.
-                        if e.hold || !group_settled(rq, e.pid) { found_live = true; continue; }
-                        hit = Some((i, e.pid, e.status, e.acct));
-                        break;
-                    }
+    // Phase 1: already-recycled children in the exit log. First, because it
+    // is where nearly every exit is by the time the parent looks, and it costs
+    // the exited children only, not the running ones. A wait without WEXITED
+    // looks for those of them that still have a running thread.
+    {
+        let mut log = EXIT_LOG.lock();
+        let mut hit = None;
+        for i in log.zombies_of(caller_tgid, match sel { WaitSel::Pid(p) => Some(p), _ => None }) {
+            if let Some(e) = &log.zombies[i] {
+                if e.parent_tgid == caller_tgid && matches(e.pid, e.pgid) && what.eligible(e.exit_signal) {
+                    // Leader recycled, a thread still on its way out.
+                    if e.hold || !group_settled(rq, e.pid) { found_live = true; continue; }
+                    if !what.exited { continue; }
+                    hit = Some((i, e.pid, e.status, e.acct));
+                    break;
                 }
             }
-            if let Some((i, pid, status, acct)) = hit {
-                if consume {
-                    log.consume_zombie(i);
-                    drop(log);
-                    credit_child(rq, caller_tgid, acct);
-                }
-                return WaitTry::Reaped(pid, status, acct);
+        }
+        if let Some((i, pid, status, acct)) = hit {
+            if consume {
+                log.consume_zombie(i);
+                drop(log);
+                credit_child(rq, caller_tgid, acct);
             }
-            if log.spilled {
-                for entry in log.recent.iter_mut().filter_map(|e| e.as_mut()) {
-                    if entry.consumed || !entry.is_process { continue; }
-                    if entry.parent_tgid != caller_tgid || !what.eligible(entry.exit_signal) { continue; }
-                    if matches(entry.pid, entry.pgid) {
-                        if entry.hold || !group_settled(rq, entry.pid) { found_live = true; continue; }
-                        let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
-                        if consume {
-                            entry.consumed = true;
-                            runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
-                            percpu::pexit_bump();
-                            drop(log);
-                            credit_child(rq, caller_tgid, acct);
-                        }
-                        return WaitTry::Reaped(pid, status, acct);
+            return WaitTry::Reaped(pid, status, acct);
+        }
+        if log.spilled {
+            for entry in log.recent.iter_mut().filter_map(|e| e.as_mut()) {
+                if entry.consumed || !entry.is_process { continue; }
+                if entry.parent_tgid != caller_tgid || !what.eligible(entry.exit_signal) { continue; }
+                if matches(entry.pid, entry.pgid) {
+                    if entry.hold || !group_settled(rq, entry.pid) { found_live = true; continue; }
+                    if !what.exited { continue; }
+                    let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
+                    if consume {
+                        entry.consumed = true;
+                        runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+                        percpu::pexit_bump();
+                        drop(log);
+                        credit_child(rq, caller_tgid, acct);
                     }
+                    return WaitTry::Reaped(pid, status, acct);
                 }
             }
         }
@@ -6425,11 +6426,10 @@ fn wait_scan_inner(rq: &mut RunQueue, sel: WaitSel, caller_tgid: Pid, consume: b
             }
             return WaitTry::Reaped(pid, status, a);
         }
-    } else if zombie.is_some() {
-        // A terminated child the caller did not ask about (waitid without
-        // WEXITED) still counts as an existing child.
-        found_live = true;
     }
+    // Without WEXITED an exited child does not count, wherever its record is: it
+    // can neither stop nor continue any more. With no other child that is ECHILD
+    // (Linux `wait_task_zombie`).
     if let Some((i, pid, sig)) = stopped {
         if consume {
             if let Some(t) = rq.get_mut(i) { t.stop_reported = true; }
