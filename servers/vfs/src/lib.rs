@@ -2698,6 +2698,34 @@ pub fn fd_is_console_stdio(pid: u32, fd: usize) -> bool {
     }
 }
 
+/// What ioctl(2) asks of a descriptor first, from one look at the table.
+#[derive(Default)]
+pub struct IoctlLook {
+    /// Opened with O_PATH: it names a place, and calls that need an open file answer EBADF.
+    pub path_only: bool,
+    /// [`fd_is_console_stdio`], but no virtual console ([`fd_vt_number`]).
+    pub console: bool,
+    /// [`fd_console_gen`]
+    pub gen: u32,
+}
+pub fn fd_ioctl_look(pid: u32, fd: usize) -> IoctlLook {
+    let mut l = IoctlLook::default();
+    if fd >= FD_NUMBER_CEIL { return l; }
+    let mut tbls = TblSlot::new();
+    let Some(t) = find_tbl(sched::tgid_of(pid), &mut tbls) else { return l };
+    if !t.fds.used(fd) {
+        l.console = t.fds.implicit_console(fd);
+        if l.console { l.gen = t.fds.con_gen; }
+        return l;
+    }
+    l.path_only = t.fds[fd].flags & O_PATH != 0;
+    if let VnodeKind::DevStdio { target_fd, gen } = t.fds[fd].kind {
+        l.console = target_fd != TTY_NODE_FD;
+        l.gen = gen;
+    }
+    l
+}
+
 /// True when `fd` is a console descriptor of a login session that was hung up
 /// (`tty_server::console_hung`): reads are EOF, everything else is EIO.
 pub fn fd_console_hung(pid: u32, fd: usize) -> bool {
@@ -2954,6 +2982,14 @@ pub fn fd_ofd(pid: u32, fd: usize) -> Option<u32> {
     let mut tbls = TblSlot::new();
     let tbl = find_tbl(pid, &mut tbls)?;
     if tbl.fds[fd].in_use { Some(tbl.fds[fd].ofd) } else { None }
+}
+
+/// [`fd_ofd`] for a call that needs an open file: `None` also for an O_PATH descriptor (EBADF).
+pub fn fd_ofd_open(pid: u32, fd: usize) -> Option<u32> {
+    if fd >= FD_NUMBER_CEIL { return None; }
+    let mut tbls = TblSlot::new();
+    let e = &find_tbl(sched::tgid_of(pid), &mut tbls)?.fds[fd];
+    if e.in_use && e.flags & O_PATH == 0 { Some(e.ofd) } else { None }
 }
 
 /// Would Linux refuse `epoll_ctl` on `fd` with EPERM? It does for an object
@@ -18310,6 +18346,7 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Message {
 /// the kernel routes itself or reports specially: a closed number, the
 /// console (an untracked fd 0-2, a `DevStdio` or `DevVt` proxy), a socket or
 /// epoll alias, a description other than `want_ofd` (when non-zero).
+/// A descriptor opened with O_PATH has no open file to ask: POLLNVAL.
 /// Otherwise (masked-by-nothing revents, edge seq, tag) exactly as
 /// `handle_poll`'s reply reads. `events`: what the caller waits for (0: not known), see `poll_vnode_k`.
 pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Option<(u32, u64, sched::PollTag)> {
@@ -18319,6 +18356,7 @@ pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Option
     let tbl = find_tbl(pid, &mut tbls)?;
     if !tbl.fds.used(fd) { return None; }
     if want_ofd != 0 && tbl.fds[fd].ofd != want_ofd { return None; }
+    if tbl.fds[fd].flags & O_PATH != 0 { return Some((0x20, 0, sched::PollTag::ALL)); } // POLLNVAL
     let kind = tbl.fds[fd].kind;
     drop(tbls);
     if handle_of(&kind).is_some() || matches!(kind, VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. }) {

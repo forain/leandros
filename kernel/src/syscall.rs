@@ -18119,12 +18119,12 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // console, so the fd<=2 "redirected stdio is not a tty" guard below must
     // not then judge it by what fd 0 happens to be now (with stdin a pipe, a
     // /dev/tty fd answered ENOTTY to isatty -- lane procfix).
-    let console_proxy = fd > 2 && fd < net_server::SOCK_FD_BASE
-        && vfs::fd_is_console_stdio(pid, fd)
-        && vfs::fd_vt_number(pid, fd).is_none();
+    let look = if fd < net_server::SOCK_FD_BASE { vfs::fd_ioctl_look(pid, fd) } else { vfs::IoctlLook::default() };
+    if look.path_only { return -9; } // EBADF
+    let console_proxy = fd > 2 && look.console;
     // A console descriptor of a login session that was hung up answers no
     // terminal ioctl any more (Linux hung_up_tty_ioctl).
-    if (console_proxy || fd <= 2) && vfs::fd_console_hung(pid, fd) {
+    if (console_proxy || fd <= 2) && tty_server::console_hung(look.gen) {
         return if cmd == 0x5410 { ENOTTY } else { -5 }; // TIOCSPGRP
     }
     let fd = if console_proxy { 0 } else { fd };
@@ -20613,13 +20613,13 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // that cannot be polled, EINVAL for an epfd that is not an epoll fd or a
     // target that is the instance itself, then the op's own EEXIST/ENOENT.
     let ep_slot = epoll_inst_for(epfd, tgid);
-    if ep_slot.is_none() && (epoll_fd_index(epfd).is_some() || fd_open_ofd(tgid, epfd).is_none()) {
+    if ep_slot.is_none() && (epoll_fd_index(epfd).is_some() || fd_ctl_ofd(tgid, epfd).is_none()) {
         return -9; // EBADF
     }
     // The description `fd` names now: half of the item's key (see
     // `EpollInterest::ofd`). Resolved before EPOLL_INSTANCES (it takes the
     // fd-table locks).
-    let ofd = match fd_open_ofd(tgid, fd) { Some(o) => o, None => return epoll_ctl_err(tgid, op, fd, -9) };
+    let ofd = match fd_ctl_ofd(tgid, fd) { Some(o) => o, None => return epoll_ctl_err(tgid, op, fd, -9) };
     // Regular files, directories and block devices have no poll on Linux
     // (`file_can_poll`), so epoll refuses them — callers (mio's SourceFd
     // users, tokio) take EPERM as "use blocking I/O". Checked up front for
@@ -21823,6 +21823,10 @@ fn fd_open_ofd(tgid: u32, fd: usize) -> Option<u32> {
     else if epoll_fd_index(fd).is_some() { epoll_inst_for(fd, tgid).map(|_| 0) }
     else { Some(0) }
 }
+/// [`fd_open_ofd`] for epoll_ctl: a descriptor opened with O_PATH is not open (EBADF).
+fn fd_ctl_ofd(tgid: u32, fd: usize) -> Option<u32> {
+    if fd < net_server::SOCK_FD_BASE && (fd > 2 || vfs::fd_redirected(tgid, fd)) { vfs::fd_ofd_open(tgid, fd) } else { fd_open_ofd(tgid, fd) }
+}
 
 /// `vfs::ofd` release hook: the last reference to description `id` is gone,
 /// so every epoll item on it goes (Linux `eventpoll_release`). Runs with no
@@ -22438,7 +22442,7 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
         if !want_r && !want_w && !want_e { continue; }
         let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
         let ev = probe_fd_events(pid, fd, requested);
-        if (want_r && ev & POLLIN != 0) || (want_w && ev & POLLOUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
+        if ev & POLLNVAL_EP != 0 || (want_r && ev & POLLIN != 0) || (want_w && ev & POLLOUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
     }
     false
 }
@@ -23206,8 +23210,9 @@ fn sys_timerfd_gettime(fd: usize, cur_ptr: usize) -> isize {
 /// `struct timeval` elapses (NULL = block indefinitely). `exceptfds`, if
 /// given, is always cleared: no fd type in this kernel produces an
 /// "exceptional condition" distinct from POLLERR/POLLHUP. Bad fds (bits set
-/// past `nfds`'s real descriptor table) are simply never marked ready rather
-/// than failing the call with EBADF, unlike real Linux `select(2)`.
+/// past `nfds`'s real descriptor table) are marked ready, so that the call does
+/// not wait for them, rather than failing it with EBADF as Linux `select(2)`
+/// does for a number that is closed from the start.
 ///
 /// `timespec` says which timeout struct `tv_ptr` points at: `select(2)` passes
 /// a `struct timeval` (µs), `pselect6(2)` — the only form on AArch64 — a
@@ -23300,6 +23305,8 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
             if !want_r && !want_w && !want_e { continue; }
             let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
             let ev = probe_fd_events(pid, fd, requested);
+            // No open file (O_PATH, or closed since): in every set it was asked for, as on Linux.
+            let ev = if ev & POLLNVAL_EP != 0 { requested } else { ev };
             if want_r && ev & POLLIN  != 0 { out_r[fd / 8] |= 1 << (fd % 8); nready += 1; }
             if want_w && ev & POLLOUT != 0 { out_w[fd / 8] |= 1 << (fd % 8); nready += 1; }
             if want_e && ev & POLLPRI != 0 { out_e[fd / 8] |= 1 << (fd % 8); nready += 1; }
