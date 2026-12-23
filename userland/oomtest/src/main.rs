@@ -32,6 +32,7 @@
 //!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap,
 //!                a process with over 4096 descriptors, /proc/self/maps with many mappings, epoll over many fds)
 //!                must answer with data or ENOMEM, never panic
+//!   memcg     -- opt-in (runtests `memcg`, boot memcg=1): memory.max, memory.current, memory.events of cgroups (memcg.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -42,6 +43,7 @@
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
+mod memcg;
 mod procseq;
 
 use std::collections::HashMap;
@@ -2341,6 +2343,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
+    if std::env::args().nth(1).as_deref() == Some("memcg") {
+        let f = memcg::run();
         println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
         std::process::exit(f as i32);
     }

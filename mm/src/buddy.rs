@@ -1136,6 +1136,7 @@ pub fn free(addr: usize, order: usize) {
         }
         // The block is ours (untagging needs no lock) until it is parked.
         untag_block(addr, 0);
+        crate::memcg::release(addr, 0);
         if pcp_free(addr) { return; }
     } else if CHECKS && block_has_pcp_frame(addr, order) {
         report_bad_free(addr, order, b"double free", loc); return;
@@ -1150,7 +1151,7 @@ pub fn free(addr: usize, order: usize) {
     // a racing double free has just been refused above (order 0: by the pcp
     // bit claimed in this call, which stays set until the frame is listed;
     // order > 0: by the head bit).
-    if order != 0 { untag_block(addr, order); }
+    if order != 0 { untag_block(addr, order); crate::memcg::release(addr, order); }
     free_locked(&mut lists, addr, order);
     if order == 0 { pcpbit_set(addr, false); }
 }

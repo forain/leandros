@@ -170,6 +170,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=` | `16`, forward, `0` | fault-around window in pages, window alignment, adaptive growth | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
+| `memcg=` | `0` | `1` counts the memory of each cgroup and enforces `memory.max` | [memory](memory.md) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
 | `kalloc.kill=` | `0` | `1`: a kernel allocation that must not fail and finds no memory ends the program that asked, where its site is known to allow that, instead of stopping the machine | [memory](memory.md) |

@@ -19,6 +19,7 @@ use fscore::text::Text;
 use core::sync::atomic::{AtomicBool, Ordering};
 use sched::cgroup::{self, CgId, C_ALL, C_CPU, C_IO, C_MEMORY, C_PIDS, CTRL_NAMES, UNLIMITED};
 use alloc::collections::BTreeMap;
+use mm::memcg;
 use spin::Mutex;
 
 pub const ROOT: &[u8] = b"/sys/fs/cgroup";
@@ -63,13 +64,13 @@ pub enum F {
     Procs, Threads, Controllers, SubtreeControl, MaxDepth, MaxDescendants, Stat,
     Type, Events, PidsCurrent, PidsMax, PidsPeak, PidsEvents,
     MemCurrent, MemMax, MemHigh, MemLow, MemMin, MemSwapMax, MemSwapCurrent, MemEvents, MemStat,
-    MemOomGroup, CpuMax, CpuWeight, CpuStat, IoMax, IoWeight, IoStat, Freeze, Kill,
+    MemOomGroup, CpuMax, CpuWeight, CpuStat, IoMax, IoWeight, IoStat, Freeze, Kill, MemPeak,
 }
-const ALL: [F; 31] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F::MaxDepth,
+const ALL: [F; 32] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F::MaxDepth,
     F::MaxDescendants, F::Stat, F::Type, F::Events, F::PidsCurrent, F::PidsMax, F::PidsPeak,
     F::PidsEvents, F::MemCurrent, F::MemMax, F::MemHigh, F::MemLow, F::MemMin, F::MemSwapMax,
     F::MemSwapCurrent, F::MemEvents, F::MemStat, F::MemOomGroup, F::CpuMax, F::CpuWeight,
-    F::CpuStat, F::IoMax, F::IoWeight, F::IoStat, F::Freeze, F::Kill];
+    F::CpuStat, F::IoMax, F::IoWeight, F::IoStat, F::Freeze, F::Kill, F::MemPeak];
 
 /// Stored (not enforced) controller knobs, keyed by (cgroup, file index).
 static KNOBS: Mutex<BTreeMap<(CgId, u8), String>> = Mutex::new(BTreeMap::new());
@@ -81,7 +82,7 @@ fn ctrl_of(f: F) -> u8 {
         F::CpuMax | F::CpuWeight | F::CpuStat => C_CPU,
         F::IoMax | F::IoWeight | F::IoStat => C_IO,
         F::MemCurrent | F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax
-        | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::MemOomGroup => C_MEMORY,
+        | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::MemOomGroup | F::MemPeak => C_MEMORY,
         _ => 0,
     }
 }
@@ -92,9 +93,7 @@ fn stored(f: F) -> bool {
 fn knob_default(f: F) -> &'static str {
     match f {
         F::MemMax | F::MemHigh | F::MemSwapMax => "max\n",
-        F::MemLow | F::MemMin | F::MemOomGroup | F::MemCurrent | F::MemSwapCurrent => "0\n",
-        F::MemEvents => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
-        F::MemStat => "anon 0\nfile 0\n",
+        F::MemLow | F::MemMin | F::MemOomGroup | F::MemSwapCurrent => "0\n",
         F::CpuMax => "max 100000\n",
         F::CpuWeight => "100\n",
         F::Freeze => "0\n",
@@ -118,13 +117,14 @@ fn fname(f: F) -> &'static str {
         F::MemStat => "memory.stat", F::MemOomGroup => "memory.oom.group",
         F::CpuMax => "cpu.max", F::CpuWeight => "cpu.weight", F::CpuStat => "cpu.stat",
         F::IoMax => "io.max", F::IoWeight => "io.weight", F::IoStat => "io.stat",
-        F::Freeze => "cgroup.freeze", F::Kill => "cgroup.kill",
+        F::Freeze => "cgroup.freeze", F::Kill => "cgroup.kill", F::MemPeak => "memory.peak",
     }
 }
 
 fn has_file(cg: CgId, f: F) -> bool {
     match f {
         F::Type | F::Events | F::Freeze | F::Kill => cg != 0,
+        F::MemPeak if !memcg::on() => false,
         _ if ctrl_of(f) != 0 => cg != 0 && cgroup::controllers(cg) & ctrl_of(f) != 0,
         _ => true,
     }
@@ -132,7 +132,7 @@ fn has_file(cg: CgId, f: F) -> bool {
 
 fn read_only(f: F) -> bool {
     matches!(f, F::Controllers | F::Stat | F::Events | F::PidsCurrent | F::PidsPeak | F::PidsEvents
-        | F::MemCurrent | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::CpuStat | F::IoStat)
+        | F::MemCurrent | F::MemPeak | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::CpuStat | F::IoStat)
 }
 
 fn file_by_name(cg: CgId, name: &[u8]) -> Option<F> {
@@ -219,6 +219,19 @@ pub fn read(cg: CgId, f: F) -> Text {
         F::PidsMax => limit_text(cgroup::pids_max(cg), &mut s),
         F::PidsPeak => { push_u(&mut s, cgroup::pids_peak(cg) as u64); s.push('\n'); }
         F::PidsEvents => { s.push_str("max "); push_u(&mut s, cgroup::pids_events_max(cg) as u64); s.push('\n'); }
+        F::MemCurrent | F::MemPeak => {
+            let p = if f == F::MemPeak { memcg::peak(cg) } else { memcg::used(cg) };
+            push_u(&mut s, p as u64 * PAGE); s.push('\n');
+        }
+        F::MemMax if memcg::on() => match memcg::max(cg) {
+            usize::MAX => s.push_str("max\n"),
+            p => { push_u(&mut s, p as u64 * PAGE); s.push('\n'); }
+        },
+        F::MemStat => { s.push_str("anon "); push_u(&mut s, memcg::used(cg) as u64 * PAGE); s.push_str("\nfile 0\n"); }
+        F::MemEvents => { for (name, v) in [("low ", 0), ("\nhigh ", 0), ("\nmax ", memcg::event(cg, memcg::EV_MAX)),
+                                          ("\noom ", memcg::event(cg, memcg::EV_OOM)), ("\noom_kill ", memcg::event(cg, memcg::EV_OOM_KILL))] {
+            s.push_str(name); push_u(&mut s, v as u64);
+        } s.push('\n'); }
         _ => match KNOBS.lock().get(&(cg, f as u8)) {
             Some(v) => s = v.clone(),
             None => s.push_str(knob_default(f)),
@@ -245,6 +258,36 @@ fn apply_freeze(cg: CgId, on: bool) {
 
 fn freeze_requested(cg: CgId) -> bool {
     KNOBS.lock().get(&(cg, F::Freeze as u8)).map(|v| v.starts_with('1')).unwrap_or(false)
+}
+
+const PAGE: u64 = 4096;
+
+/// A size as Linux's `page_counter_memparse` takes it: "max" or a number with an optional K, M, G or T. `u64::MAX`: no limit.
+fn parse_bytes(d: &[u8]) -> Result<u64, isize> {
+    let t = core::str::from_utf8(d).map_err(|_| -22isize)?.trim();
+    if t == "max" { return Ok(u64::MAX); }
+    let (num, shift) = match t.as_bytes().last() {
+        Some(b'K' | b'k') => (&t[..t.len() - 1], 10),
+        Some(b'M' | b'm') => (&t[..t.len() - 1], 20),
+        Some(b'G' | b'g') => (&t[..t.len() - 1], 30),
+        Some(b'T' | b't') => (&t[..t.len() - 1], 40),
+        _ => (t, 0),
+    };
+    if !num.as_bytes().first().map_or(false, |c| c.is_ascii_digit()) { return Err(-22); }
+    let v = num.parse::<u64>().map_err(|_| -22isize)?;
+    Ok(v.checked_mul(1 << shift).unwrap_or(u64::MAX))
+}
+
+/// `memory.max`: the new limit counts at once. A cgroup above it loses processes until it fits, or none is left to end
+/// (Linux does the same after trying reclaim; nothing that is charged here can be reclaimed).
+fn set_mem_max(cg: CgId, bytes: u64) -> isize {
+    let pages = if bytes == u64::MAX { usize::MAX } else { (bytes / PAGE) as usize };
+    memcg::set_max(cg, pages);
+    for _ in 0..1000 {
+        if memcg::used(cg) <= pages || !sched::oom::memcg_step(cg) || sched::signal::fatal_signal_pending() { break; }
+        sched::kthread::sleep_ns(5_000_000);
+    }
+    0
 }
 
 fn parse_limit(d: &[u8]) -> Result<u32, isize> {
@@ -301,6 +344,7 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
         F::MaxDepth => match parse_limit(data) { Ok(v) => { cgroup::set_max_depth(cg, v); 0 } Err(e) => e },
         F::MaxDescendants => match parse_limit(data) { Ok(v) => { cgroup::set_max_descendants(cg, v); 0 } Err(e) => e },
         F::PidsMax => match parse_limit(data) { Ok(v) => { cgroup::set_pids_max(cg, v); 0 } Err(e) => e },
+        F::MemMax if memcg::on() => match parse_bytes(data) { Ok(v) => set_mem_max(cg, v), Err(e) => e },
         _ if stored(f) => {
             let Ok(t) = core::str::from_utf8(data) else { return -22 };
             let t = t.trim();
@@ -309,13 +353,14 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
                 F::CpuWeight => t.parse::<u32>().map(|v| (1..=10000).contains(&v)).unwrap_or(false),
                 F::MemOomGroup | F::Freeze => t == "0" || t == "1",
                 F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax =>
-                    t == "max" || t.parse::<u64>().is_ok(),
+                    parse_bytes(data).is_ok(),
                 _ => true,
             };
             if !ok { return -22; }
             let mut v = String::from(t); v.push('\n');
             KNOBS.lock().insert((cg, f as u8), v);
             if f == F::Freeze { apply_freeze(cg, t == "1"); }
+            if f == F::MemOomGroup { cgroup::set_oom_group(cg, t == "1"); }
             0
         }
         F::Kill => {
