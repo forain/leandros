@@ -637,7 +637,8 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             let w = i.watches.remove(p);
             track(w.mask, 0);
             let ifan = i.fan;
-            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { wd, mask: IN_DELETE_SELF | if isdir { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
+            // As with IN_MOVE_SELF only fanotify hears that it was a directory (Linux `inotify_handle_inode_event`).
+            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
             push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
             let ch = i.charge.clone();

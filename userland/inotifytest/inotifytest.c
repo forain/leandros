@@ -671,7 +671,7 @@ static void t_rmdir_self(void)
     int wd = watch(ifd, "rs", IN_DELETE_SELF);
     char p[128]; path(p, "rs"); rmdir(p);
     struct got g[4]; int n = drain(ifd, g, 4);
-    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == (IN_DELETE_SELF | IN_ISDIR) && g[0].wd == wd && g[1].mask == IN_IGNORED);
+    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == IN_DELETE_SELF && g[0].wd == wd && g[1].mask == IN_IGNORED);
     close(ifd);
 }
 
