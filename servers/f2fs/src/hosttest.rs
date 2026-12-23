@@ -109,6 +109,7 @@ fn on_the_host() {
     kernel_like();
     rename_exchange();
     full_volume();
+    torn_linux_checkpoint();
     overlay_replaces_a_whiteout_in_one_step();
 }
 
@@ -223,6 +224,82 @@ fn full_volume() {
     for n in names { f.unlink(r, n.as_bytes(), false, &cx()).unwrap(); }
     assert_eq!(free(), all, "blocks are missing");
     tmp.fsck(&disk.image(), "an emptied volume");
+}
+
+/// Linux writes the commit block of its checkpoint first and the pack's last block last. A pack whose blocks do not both
+/// have their CRC and the same version is not finished: the older one counts, and the volume can be written on it.
+fn torn_linux_checkpoint() {
+    const B: usize = BLOCK_SIZE;
+    fn put(img: &mut [u8], at: usize, b: &[u8; B]) { img[at * B..][..B].copy_from_slice(b); }
+    fn get(img: &[u8], at: usize) -> [u8; B] { img[at * B..][..B].try_into().unwrap() }
+    fn version(img: &[u8]) -> i32 {
+        after_crash_on(img, |port| lock_mounts().iter().flatten().find(|m| m.port == port).unwrap().cp.ver as i32)
+    }
+    fn mounts(img: &[u8]) -> bool {
+        match unsafe { fork() } {
+            0 => {
+                let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img.to_vec()), log: Lock::new(None) }));
+                let r = std::panic::catch_unwind(|| crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).is_some() as i32);
+                unsafe { _exit(r.unwrap_or(99)) }
+            }
+            pid => { let mut st = 0; unsafe { assert_eq!(waitpid(pid, &mut st, 0), pid) }; assert_eq!(st & 0x7F, 0); assert!(st >> 8 < 2); st >> 8 == 1 }
+        }
+    }
+    let tmp = Tmp::new();
+    let new = tmp.mkfs();
+    let sb = SbInfo::parse(&get(&new, 0)).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    // A checkpoint as Linux writes it over one of ours: the next version, everything else as it was, our copy of the version too.
+    let linux = |img: &[u8], from: usize, to: usize, ver: u64| {
+        let mut img = img.to_vec();
+        img.copy_within(from * B..(from + len) * B, to * B);
+        let mut c = get(&img, from);
+        w64(&mut c, CP_VER, ver);
+        durable::cp_seal(&mut c);
+        put(&mut img, to, &c);
+        put(&mut img, to + r32(&c, CP_PACK_TOTAL) as usize - 1, &c);
+        img
+    };
+    let p1 = p0 + len;
+    let two = linux(&new, p0, p1, 2);
+    let three = linux(&two, p1, p0, 3);
+    let last = |img: &[u8], at: usize| at + r32(&get(img, at), CP_PACK_TOTAL) as usize - 1;
+    // (the import of a checkpoint of Linux is a checkpoint itself)
+    assert_eq!((version(&new), version(&two), version(&three)), (1, 3, 4));
+
+    for (whole, before, at, old) in [(&two, &new, p1, 1), (&three, &two, p0, 3)] {
+        // The power went before the last block: it is the one of the checkpoint this pack had before, or of none.
+        let (mut torn, z) = (whole.clone(), last(whole, at));
+        put(&mut torn, z, &get(before, z));
+        assert_eq!(version(&torn), old, "old last block");
+        put(&mut torn, z, &[0; B]);
+        assert_eq!(version(&torn), old, "no last block");
+        // One of the two is damaged, or the length leads out of the pack.
+        for x in [at, z] {
+            let mut bad = whole.clone();
+            bad[x * B + 300] ^= 1;
+            assert_eq!(version(&bad), old, "wrong CRC in block {x}");
+        }
+        for total in [0, 2, sb.blocks_per_seg + 1, u32::MAX] {
+            let mut bad = whole.clone();
+            let mut c = get(&bad, at);
+            w32(&mut c, CP_PACK_TOTAL, total);
+            durable::cp_seal(&mut c);
+            put(&mut bad, at, &c);
+            assert_eq!(version(&bad), old, "a pack of {total} blocks");
+        }
+        // Written on, from the older one.
+        let (disk, f, _) = mount_image(torn);
+        mk(&f, f.root(), "after", false);
+        f.sync_fs(true).unwrap();
+        let img = disk.image();
+        tmp.fsck(&img, "after a torn checkpoint");
+        assert_eq!(after_crash(&img, |f| lk(f, f.root(), "after").is_some() as i32), 1);
+    }
+    // No finished checkpoint at all.
+    let mut none = two.clone();
+    for at in [p0, p1] { none[at * B + 300] ^= 1; }
+    assert!(mounts(&two) && !mounts(&none));
 }
 
 fn rename_exchange() {

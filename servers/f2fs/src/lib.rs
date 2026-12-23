@@ -4929,20 +4929,31 @@ fn ro_overlay_read(dev: usize, blk: u64, b: &mut [u8; BLOCK_SIZE]) -> bool {
     mount_read(dev, blk, b)
 }
 
-/// `b`, the commit block of the pack at `base` on a `big_cp` volume: check its
-/// CRC, then take the private area from the pack's footer (same version, valid
-/// CRC), and reseal. A Linux-written pack's footer is a copy of its commit
-/// block, so nothing changes there. False: the pack is torn or absent.
-fn cp_merge_footer(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Result<bool, ()> {
-    if durable::linux_crc(&b[..durable::CP_CRC_OFF]) != r32(b, durable::CP_CRC_OFF) { return Ok(false); }
+/// Is the pack at `base` with the commit block `b` a finished checkpoint? False: torn, or none at all.
+///
+/// Linux writes the commit block first, then the pack's other blocks, and after a flush the pack's last block, a copy of the
+/// commit block. So the version in the commit block says nothing before the last block has it too: as Linux's
+/// `validate_checkpoint`, both must have their CRC and the same version. This kernel writes the commit block last, after a
+/// flush, so its CRC is enough. `big_cp` volumes: the version bitmaps fill the commit block's private area, so both writers'
+/// packs are checked by the last block, which also has our fields; they are taken from there.
+/// A pack without the CRC format (an old mkfs, a pre-f2fsync kernel, e.g. a fallback boot entry that mounted this volume
+/// after us) is taken as it is: a newer one must win, or everything that kernel wrote would be dropped.
+#[inline(never)]
+fn cp_check(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Result<bool, ()> {
+    let big = sb.big_cp();
+    if !big && durable::cp_is_legacy(b) { return Ok(!durable::cp_block_has_journal(b) || durable::cp_block_valid(b)); }
+    let crc_ok = |b: &[u8; BLOCK_SIZE]| durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF);
+    if !crc_ok(b) { return Ok(false); }
+    if !big && !cp_is_foreign(sb, b) { return Ok(true); }
     let total = r32(b, CP_PACK_TOTAL) as u64;
     if total < 3 || total > sb.blocks_per_seg as u64 { return Ok(false); }
     let mut f = [0u8; BLOCK_SIZE];
     if !mount_read(dev, base + total - 1, &mut f) { return Err(()); }
-    if durable::linux_crc(&f[..durable::CP_CRC_OFF]) != r32(&f, durable::CP_CRC_OFF)
-        || r64(&f, CP_VER) != r64(b, CP_VER) { return Ok(false); }
-    b[CP_OWN_VER..durable::CP_CRC_OFF].copy_from_slice(&f[CP_OWN_VER..durable::CP_CRC_OFF]);
-    durable::cp_seal(b);
+    if !crc_ok(&f) || r64(&f, CP_VER) != r64(b, CP_VER) { return Ok(false); }
+    if big {
+        b[CP_OWN_VER..durable::CP_CRC_OFF].copy_from_slice(&f[CP_OWN_VER..durable::CP_CRC_OFF]);
+        durable::cp_seal(b);
+    }
     Ok(true)
 }
 
@@ -9621,16 +9632,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         }
     }
 
-    // Read both checkpoint packs; select the one with higher version
+    // Read both checkpoint packs; of the finished ones the one with the higher version counts
     let pack_blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
     let mut cp_buf0 = [0u8; BLOCK_SIZE];
     let mut cp_buf1 = [0u8; BLOCK_SIZE];
-    // Big volumes: the version bitmaps fill the commit block's private area,
-    // so our fields come from the pack's footer (durable::commit_pack). A
-    // footer that was read and does not fit is a torn pack.
     let pack = |at: u64, b: &mut [u8; BLOCK_SIZE]| -> Result<bool, ()> {
         if !mount_read(dev_idx, at, b) { return Err(()); }
-        if sb.big_cp() { cp_merge_footer(dev_idx, &sb, at, b) } else { Ok(true) }
+        cp_check(dev_idx, &sb, at, b)
     };
     let (rd0, rd1) = (pack(sb.cp_blkaddr as u64, &mut cp_buf0), pack((sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1));
     // The pack that cannot be read may be the newest. Linux takes the other one then, also to write. Here the newest
@@ -9647,11 +9655,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         if !read_only { *again = true; return None; }
         lost = true;
     }
+    if rd0 == Ok(false) || rd1 == Ok(false) { dbg_str("[F2FS] a checkpoint pack fails its checks\n"); }
     let (rd0, rd1) = (rd0 == Ok(true), rd1 == Ok(true));
     if !rd0 { cp_buf0 = [0u8; BLOCK_SIZE]; }
     if !rd1 { cp_buf1 = [0u8; BLOCK_SIZE]; }
-    if !rd0 && !rd1 {
-        dbg_str("[F2FS] both checkpoint packs are torn; not mounting\n");
+    // (the pack mkfs wrote as version 0 is no checkpoint to go back to)
+    if (!rd0 || r64(&cp_buf0, CP_VER) == 0) && (!rd1 || r64(&cp_buf1, CP_VER) == 0) {
+        dbg_str("[F2FS] both checkpoint packs fail their checks; not mounting\n");
         return None;
     }
 
@@ -9675,24 +9685,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let (ver1, mut cp1) = CpInfo::parse_pack(&cp_buf1);
     cp0.active_pack = 0;
     cp1.active_pack = 1;
-    // Lane f2fsync: a pack written by the journaled commit carries a CRC; a
-    // torn or half-written commit block fails it and the other pack is
-    // used. A pack without the format (mkfs, or a pre-f2fsync kernel, e.g.
-    // the laptop's fallback boot entry, that mounted this volume after us)
-    // is taken by version as before: a newer one must win, or everything
-    // that kernel wrote would be dropped.
-    let (j0, j1) = (durable::cp_block_has_journal(&cp_buf0), durable::cp_block_has_journal(&cp_buf1));
-    let ok0 = rd0 && (!j0 || durable::cp_block_valid(&cp_buf0));
-    let ok1 = rd1 && (!j1 || durable::cp_block_valid(&cp_buf1));
-    let mut pick1 = match (ok0, ok1) {
-        (true, true) => ver1 > ver0,
-        (true, false) => false,
-        (false, true) => true,
-        (false, false) => {
-            dbg_str("[F2FS] both checkpoint packs fail their checks; using the newer one\n");
-            ver1 > ver0
-        }
-    };
+    let (ok0, ok1) = (rd0, rd1);
+    let mut pick1 = ok1 && (!ok0 || ver1 > ver0);
     // The newest addresses of up to 38 inodes and nodes are in the NAT journal only. The tables have older ones, whose blocks may
     // hold other files' data by now, and nothing tells which they are. So without it the other pack counts, read-only.
     let mut nat_sum: Option<(u64, alloc::vec::Vec<u8>)> = None;

@@ -5,7 +5,7 @@ servers/f2fs/src/lib.rs writes; upstream fsck.f2fs rejects these images: a
 one-segment SSA, a single NAT/SIT copy, our own checkpoint journal).
 
 Picks the checkpoint the server mounts (lane f2fsync: the newest pack whose
-commit block passes its CRC, journal replayed on top of the home blocks, as
+commit block passes its CRC, and in a pack Linux wrote also the last block, journal replayed on top of the home blocks, as
 servers/f2fs/src/durable.rs does; roll-forward fsync records are not applied,
 so this checks the committed checkpoint), walks the namespace from the root
 inode through its NAT and checks, for every inode, dnode,
@@ -77,6 +77,14 @@ def cp_legacy(b):
     return r32(b, 164) != 4092
 
 
+def cp_by_linux(b):
+    """Linux or its tools wrote this commit block over one of ours."""
+    if cp_legacy(b):
+        return False
+    sig = r32(b, 2056)
+    return r64(b, 2048) != r64(b, 0) or (sig != 0 and sig != linux_crc(b[132:140] + b[0:8]))
+
+
 F2FS_MAGIC = 0xF2F52010
 LINUX_TAIL = 7      # 6 curseg summaries + the cp footer at the end of the pack
 LINUX_TAIL_V1 = 6   # lane f2fscrc packs with cp_pack_total_block_count 1
@@ -138,6 +146,7 @@ class Vol:
         self.bps = 1 << r32(sb, 20)
         self.block_count = r64(sb, 36)
         self.seg_cnt_ckpt = r32(sb, 52)
+        self.seg_cnt_sit = r32(sb, 56)
         self.seg_cnt_nat = r32(sb, 60)
         self.seg_cnt_main = r32(sb, 68)
         self.cp_blk = r32(sb, 76)
@@ -149,9 +158,7 @@ class Vol:
         pack = (self.seg_cnt_ckpt // 2) * self.bps
         self.pack = pack
         c0, c1 = self.blk(self.cp_blk), self.blk(self.cp_blk + pack)
-        j0, j1 = r32(c0, CPJ_MAGIC_OFF) == CPJ_MAGIC, r32(c1, CPJ_MAGIC_OFF) == CPJ_MAGIC
-        ok0 = cp_crc_ok(c0) if j0 else True
-        ok1 = cp_crc_ok(c1) if j1 else True
+        ok0, ok1 = self.cp_ok(c0, self.cp_blk), self.cp_ok(c1, self.cp_blk + pack)
         if ok0 and ok1:
             pick1 = r64(c1, 0) > r64(c0, 0)
         elif ok0 or ok1:
@@ -241,16 +248,29 @@ class Vol:
     def nat_ino(self, nid):
         return r32(self.blk(self.nat_home(nid)), (nid % NAT_PER_BLK) * NAT_ENTRY + 1)
 
+    def cp_ok(self, c, at):
+        """Is the pack at `at` with the commit block `c` a finished checkpoint (kernel `cp_check`)? Linux writes the
+        commit block first, so in its packs the last block must have the same version."""
+        big = 192 + r32(c, 156) + r32(c, 160) > 2048    # the version bitmaps reach into the private area
+        if cp_legacy(c) and not big:
+            return r32(c, CPJ_MAGIC_OFF) != CPJ_MAGIC or cp_crc_ok(c)
+        if linux_crc(c[:4092]) != r32(c, 4092):
+            return False
+        if not big and (self.seg_cnt_sit < 2 or not cp_by_linux(c)):
+            return True
+        total = r32(c, 136)
+        if not 3 <= total <= self.bps:
+            return False
+        f = self.blk(at + total - 1)
+        return linux_crc(f[:4092]) == r32(f, 4092) and r64(f, 0) == r64(c, 0)
+
     def foreign(self):
         """The checkpoint was written by Linux or its tools (kernel `cp_is_foreign`): NAT blocks may then live in copy 1
         and entries in the checkpoint's NAT journal, which this script does not read."""
         cp = self.cp_raw
         if bytes(self.sb_raw[f2fslx.SB_INIT_VERSION_OFF:]).startswith(b"Linux version"):
             return True
-        if cp_legacy(cp):
-            return False
-        sig = r32(cp, 2056)
-        return r64(cp, 2048) != r64(cp, 0) or (sig != 0 and sig != linux_crc(cp[132:140] + cp[0:8]))
+        return cp_by_linux(cp)
 
     def sit_raw(self, seg):
         b = self.blk(self.sit_blk + seg // SIT_PER_BLK)
