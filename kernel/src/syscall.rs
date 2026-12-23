@@ -22718,7 +22718,7 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
         let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
         // Namespace 0 has no mount tree for `ns_follow_links_ex` to walk: its links are followed name by name here. Not below
         // /proc, whose links can name a file directly.
-        let plain = sched::current_mntns() == 0 && kp.tree() == 0 && !kp.outside && !vfs::alias::under(kp.bytes(), b"/proc");
+        let plain = sched::current_mntns() == 0 && kp.tree().0 == 0 && !kp.outside && !vfs::alias::under(kp.bytes(), b"/proc");
         let kp = if plain {
             match resolve_scoped(dirfd, None, &raw, 0, follow || path_needs_walk(&raw).1).and_then(KPath::from_ns) { Ok(p) => p, Err(e) => return e }
         } else {
