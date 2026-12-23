@@ -9525,12 +9525,18 @@ fn gen_thermal() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.thermal", &out, false)
 }
 
-/// `/proc/modules`: loaded kernel modules (`kernel::kmod::sys`).
-fn gen_modules() -> Option<VnodeKind> {
+/// `/proc/modules`: loaded kernel modules (`kernel::kmod::sys`). Without `addrs` the load address, the last field, reads 0.
+fn gen_modules(addrs: bool) -> Option<VnodeKind> {
     let mut out = alloc::vec![0u8; 4096];
     extern "C" { fn arch_kmod_report(buf: *mut u8, cap: usize) -> usize; }
     let n = unsafe { arch_kmod_report(out.as_mut_ptr(), out.len()) };
     out.truncate(n);
+    if !addrs {
+        // `0x` and digits to the end of each line; a line cut off by the buffer included.
+        for l in out.split_mut(|&b| b == b'\n') {
+            if let Some(at) = l.windows(3).rposition(|w| w == b" 0x") { for b in &mut l[at + 3..] { *b = b'0'; } }
+        }
+    }
     proc_snapshot(b"/tmp/.modules", &out, false)
 }
 
@@ -10700,6 +10706,14 @@ const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+/// Files of ours that Linux has in debugfs or not at all: what every process does, kernel addresses, the contents of a screen,
+/// self-tests. Mode 0400, and an open needs CAP_SYS_ADMIN in the initial user namespace (a container's root has not).
+const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
+                                    b"/proc/rqhold", b"/proc/pcsample", b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/vtstat", b"/proc/vtgrid",
+                                    b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_shrink", b"/proc/leandros_hvs", b"/proc/syscall_trace_pid",
+                                    b"/proc/i915", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
+                                    b"/proc/v3d_headless", b"/proc/v3d_headless_fb", b"/proc/mntselftest", b"/proc/sys/fs/ovl_selftest"];
+
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -11259,6 +11273,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
     } else if let Some(lookup_path) = if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) } {
+        if PROC_ROOT_FILES.contains(&lookup_path) && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -11841,7 +11856,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                 None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/modules" {
-            match gen_modules() {
+            // Load addresses: Linux shows 0 without CAP_SYSLOG (kptr_restrict).
+            match gen_modules(sched::caps::pid_capable_in(pid, 0, 34) || sched::caps::pid_capable_in(pid, 0, 21)) {
                 Some(v) => v,
                 None    => return err_reply(-12),
             }
@@ -20467,13 +20483,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
         && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
+        write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
     // The generated system files (`gen_proc_system`) exist for stat too:
     // mount(2) of a bind onto one (OCI masked paths, lxcfs) stats its target.
     if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path)) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
+        write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
 
