@@ -49,8 +49,8 @@ fn render() -> String {
         dirty_limit, drop_file, wait, copy_raw, flush, critical, oom_stall, fatal, wb_epoch, take_dirty_from);
     fields!(o, KChrOps: size, flags, open, read, write, poll, close, ioctl);
     fields!(o, KChrFd: open_id, _pad, ctx);
-    fields!(o, KLayer: size, port, ops, sb, fs_id, root, ctx, read, notify, release, real);
-    fields!(o, KOvlStage: size, nlayers, has_upper, has_work, userxattr, want_ro, cx);
+    fields!(o, KLayer: size, port, ops, sb, fs_id, root, ctx, read, notify, release, real, run_as, run_always);
+    fields!(o, KOvlStage: size, nlayers, has_upper, has_work, userxattr, want_ro, cx, redir, flags);
     fields!(o, KPostAttrs: size, valid, victim_ino, dir, dir2, victim);
     o
 }

@@ -31,6 +31,9 @@ required-features = ["kernel"]
 name = "filemap"
 required-features = ["kernel"]
 [[test]]
+name = "open_rights"
+required-features = ["kernel"]
+[[test]]
 name = "serve_walk"
 required-features = ["kernel"]
 [[test]]

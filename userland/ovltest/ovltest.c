@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,13 @@
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #include <dirent.h>
+#include <grp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/statfs.h>
 #include <sys/types.h>
@@ -32,7 +39,8 @@
 #include <sys/uio.h>
 #include <sys/inotify.h>
 #include <time.h>
-#include <sys/wait.h>
+#include <sys/file.h>
+#include <poll.h>
 #include <sys/wait.h>
 
 /* Recursive removal with plain path syscalls (the `rm -rf` of this image fails on files below a subdirectory of a
@@ -243,8 +251,14 @@ static void group_M(const char *tag)
     T("upper_without_work_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,bogus=1", l1);
     T("unknown_opt_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=bogus", l1);
+    T("metacopy_bogus_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=on,userxattr", l1);
+    T("metacopy_userxattr_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=on,redirect_dir=off", l1);
+    T("metacopy_no_redirect_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,metacopy=on", l1);
-    T("metacopy_on_einval", mnt(o) == -1 && errno == EINVAL);
+    T("metacopy_on", mnt(o) == 0); um();
     snprintf(o, sizeof o, "lowerdir=%s,redirect_dir=bogus", l1);
     T("redirect_dir_bogus_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,index=on", l1);
@@ -504,6 +518,22 @@ static void fastw_cases(const char *p, const char *tag)
 #undef T
 }
 
+/* File capabilities: `cap_net_bind_service=ep` as setcap writes it. */
+static const unsigned FCAP[5] = { 0x02000001, 1 << 10, 0, 0, 0 };
+static int set_fcap(const char *rel) { char p[256]; P(p, sizeof p, rel); return setxattr(p, "security.capability", FCAP, sizeof FCAP, 0) == 0; }
+/* `rel` belongs to 123:456, has mode 04755 and the capabilities above. */
+static int has_fcap(const char *rel)
+{
+    char p[256], v[64]; struct stat sb; P(p, sizeof p, rel);
+    return lstat(p, &sb) == 0 && sb.st_uid == 123 && sb.st_gid == 456 && (sb.st_mode & 07777) == 04755
+        && getxattr(p, "security.capability", v, sizeof v) == (ssize_t)sizeof FCAP && !memcmp(v, FCAP, sizeof FCAP);
+}
+static int mk_fcap(const char *rel)
+{
+    char p[256]; P(p, sizeof p, rel); mkf(rel, "prog");
+    return lchown(p, 123, 456) == 0 && chmod(p, 04755) == 0 && set_fcap(rel) && has_fcap(rel);
+}
+
 static void group_C(const char *tag)
 {
     char c[NAME_N], p[256], q[256]; struct stat sb, sl;
@@ -511,7 +541,16 @@ static void group_C(const char *tag)
     build_rw_tree();
     const char *t = UX ? "ux" : "tx";
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_C%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    T("fcap_lower", mk_fcap("L1/fc1") && mk_fcap("L1/fc2") && mk_fcap("L1/fc3"));
     T("mount", rw_mount(0) == 0);
+    /* capabilities, set-id bits and owner are copied up, by a change of the metadata and by an open for writing; a chown takes the
+     * first two, as on any file system */
+    { struct timespec ts[2] = {{5, 0}, {6, 0}}; P(p, sizeof p, "M/fc1");
+      T("fcap_metadata", utimensat(AT_FDCWD, p, ts, 0) == 0 && has_fcap("M/fc1") && has_fcap("U/fc1") && has_fcap("L1/fc1")); }
+    { P(p, sizeof p, "M/fc2"); int fd = open(p, O_WRONLY | O_APPEND);
+      T("fcap_write_open", fd >= 0 && has_fcap("M/fc2") && has_fcap("U/fc2") && content_is("U/fc2", "prog")); if (fd >= 0) close(fd); }
+    P(p, sizeof p, "M/fc3"); T("fcap_chown", chown(p, 0, 0) == 0 && lstat(p, &sb) == 0 && (sb.st_mode & 07777) == 0755
+        && getxattr(p, "security.capability", c, 0) == -1 && errno == ENODATA && has_fcap("L1/fc3"));
     T("read_lower", content_is("M/f", "lower-file"));
     { P(p, sizeof p, "M/f"); int fd = open(p, O_WRONLY | O_APPEND); T("open_wronly", fd >= 0);
       if (fd >= 0) { T("append_write", write(fd, "+x", 2) == 2); close(fd); } }
@@ -646,6 +685,55 @@ static void group_N(const char *tag)
         if (pid == 0) { if (setgid(1000) || setuid(1000)) _exit(10); int fd = open(p, O_WRONLY); _exit(fd < 0 && errno == EACCES ? 0 : 1); }
         int st = 0; waitpid(pid, &st, 0);
         T("user_eacces", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    {   /* access ACLs decide, not the mode bits: with an ACL the group bits of the mode are its mask */
+        struct { unsigned v; struct { unsigned short tag, perm; unsigned id; } e[5]; } acl =
+            { 2, { {1, 6, ~0u}, {2, 6, 1000}, {4, 0, ~0u}, {0x10, 6, ~0u}, {0x20, 0, ~0u} } };
+        P(p, sizeof p, "M/aclf"); int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0600); if (fd >= 0) close(fd);
+        P(q, sizeof q, "M/f"); /* and one that is copied up with the call or was before */
+        const char *f[2] = { p, q };
+        for (int i = 0; i < 2; i++) {
+            T("acl_set", chown(f[i], 0, 1001) == 0 && setxattr(f[i], "system.posix_acl_access", &acl, sizeof acl, 0) == 0);
+            T("acl_mode_is_mask", stat(f[i], &sb) == 0 && (sb.st_mode & 07777) == 0660);
+            /* the named user may; the owning group (its entry is empty) and others may not */
+            static const struct { int uid, gid, ok; } who[3] = { {1000, 1000, 1}, {1002, 1001, 0}, {1003, 1003, 0} };
+            for (int k = 0; k < 3; k++) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    if (setgroups(0, NULL) || setgid(who[k].gid) || setuid(who[k].uid)) _exit(10);
+                    int fd = open(f[i], O_RDWR);
+                    _exit(who[k].ok ? (fd >= 0 ? 0 : 1) : (fd < 0 && errno == EACCES ? 0 : 2));
+                }
+                int st = 0; waitpid(pid, &st, 0);
+                T(k == 0 ? "acl_named_user" : k == 1 ? "acl_owning_group" : "acl_other", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            }
+            T("acl_remove", removexattr(f[i], "system.posix_acl_access") == 0 && chmod(f[i], 0644) == 0 && chown(f[i], 0, 0) == 0);
+        }
+        P(p, sizeof p, "M/aclf"); T("acl_unlink", unlink(p) == 0);
+        /* a lower file that has one already: it counts before the copy-up, and the copy has the same */
+        um(); mkf("L1/aclo", "acl"); P(q, sizeof q, "L1/aclo");
+        T("acl_on_lower", chown(q, 0, 1001) == 0 && setxattr(q, "system.posix_acl_access", &acl, sizeof acl, 0) == 0 && rw_mount(0) == 0);
+        P(p, sizeof p, "M/aclo");
+        for (int i = 0; i < 2; i++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (setgroups(0, NULL) || setgid(1002) || setuid(1002)) _exit(10);
+                int fd = open(p, O_RDONLY); if (fd >= 0 || errno != EACCES) _exit(1);
+                _exit(0);
+            }
+            int st = 0; waitpid(pid, &st, 0); T("acl_of_lower_other", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            pid = fork();
+            if (pid == 0) {
+                if (setgroups(0, NULL) || setgid(1000) || setuid(1000)) _exit(10);
+                int fd = open(p, O_WRONLY | O_APPEND); /* the first time this copies the file up */
+                _exit(fd >= 0 ? 0 : 1);
+            }
+            waitpid(pid, &st, 0); T("acl_of_lower_named_user", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        char got[64]; P(q, sizeof q, "U/aclo");
+        T("acl_copied_up", getxattr(q, "system.posix_acl_access", got, sizeof got) == (ssize_t)sizeof acl && !memcmp(got, &acl, sizeof acl)
+            && lstat(q, &sb) == 0 && (sb.st_mode & 07777) == 0660 && sb.st_gid == 1001);
+        T("acl_lower_removed", unlink(p) == 0 && absent("M/aclo"));
     }
     um();
     T("remount_persisted", rw_mount(0) == 0 && absent("M/gone") == 0 && content_is("M/gone", "new") && absent("M/mv") && content_is("M/mv2", "mv-data"));
@@ -804,6 +892,25 @@ static void group_D(const char *tag)
     T("mount_off", rw_mount(0) == 0);
     P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a1"); T("off_exdev", rename(p, q) == -1 && errno == EXDEV);
     um();
+    /* a redirect is a path below the lower layers: EACCES when it goes through `.` or `..`. With userxattr none is followed, and a
+     * directory that has one is refused, EPERM. An opaque directory's redirect does not matter. (All as Linux.) */
+    mkd("U/bad"); mkd("U/good"); mkd("U/opq"); P(p, sizeof p, "U/bad"); P(q, sizeof q, "U/good");
+    T("set_redirects", setxattr(p, RX, "/../L1/a", 8, 0) == 0 && setxattr(q, RX, "/a", 2, 0) == 0
+        && (P(p, sizeof p, "U/opq"), setxattr(p, RX, "/a", 2, 0)) == 0 && setxattr(p, OPQ, "y", 1, 0) == 0);
+    RDIR = "";
+    T("mount_default", rw_mount(0) == 0);
+    { struct stat sb; P(p, sizeof p, "M/bad"); int r = lstat(p, &sb);
+      T("bad_redirect", r == -1 && errno == (UX ? EPERM : EACCES)); }
+    { struct stat sb; P(p, sizeof p, "M/good"); T("good_redirect", UX ? lstat(p, &sb) == -1 && errno == EPERM : content_is("M/good/f", "af")); }
+    T("opaque_redirect", exists("M/opq") && absent("M/opq/f"));
+    um();
+    P(p, sizeof p, "U/bad"); rmdir(p); P(p, sizeof p, "U/good"); rmdir(p); P(p, sizeof p, "U/opq"); rmdir(p);
+    if (UX) {
+        RDIR = ",redirect_dir=on"; T("ux_on_einval", rw_mount(0) != 0 && errno == EINVAL);
+        RDIR = ",redirect_dir=follow"; T("ux_follow_einval", rw_mount(0) != 0 && errno == EINVAL);
+        RDIR = "";
+        return;
+    }
     RDIR = ",redirect_dir=on";
     T("mount", rw_mount(0) == 0);
     P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a2");
@@ -850,12 +957,823 @@ static void group_D(const char *tag)
     T("follow_reads_redirect", content_is("M/a/f", "af+") && content_is("M/inner_out/k", "tk"));
     P(p, sizeof p, "M/b"); P(q, sizeof q, "M/b1"); T("follow_no_create", rename(p, q) == -1 && errno == EXDEV);
     um();
-    /* nofollow: the redirected dir shows only its own (upper) content */
+    /* nofollow: the redirected dir is refused */
     RDIR = ",redirect_dir=nofollow";
     T("nofollow_mount", rw_mount(0) == 0);
-    T("nofollow_not_followed", absent("M/inner_out/k") && exists("M/inner_out"));
+    { struct stat sb; P(p, sizeof p, "M/inner_out"); T("nofollow_not_followed", lstat(p, &sb) == -1 && errno == EPERM); }
     um();
     RDIR = "";
+#undef T
+}
+
+/* ---- the layers are accessed with the credential the mounter had at mount time (Linux override_creds), not with whatever
+ * the mounter's pid means later: nobody, or an unprivileged process that got the number ---- */
+static int k_status(pid_t pid) { int st = 0; if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1; return WEXITSTATUS(st); }
+static int k_owner(const char *rel, uid_t uid) { char p[256]; struct stat sb; P(p, sizeof p, rel); return lstat(p, &sb) == 0 && sb.st_uid == uid; }
+static int k_become(uid_t uid) { return setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid); }
+/* fork() whose child gets pid `want`. */
+static pid_t k_fork_pid(pid_t want)
+{
+    struct { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; } a = { 0 };
+    a.exit_signal = SIGCHLD; a.set_tid = (uintptr_t)&want; a.set_tid_size = 1;
+    for (int i = 0; ; i++) {
+        long r = syscall(SYS_clone3, &a, sizeof a);
+        if (r >= 0 || errno != EEXIST || i == 500) return r;
+        usleep(10000);
+    }
+}
+/* What uid may and may not do in M; the exit status names the first wrong answer. */
+static int k_user(uid_t uid)
+{
+    char p[256], b[16];
+    if (k_become(uid)) return 1;
+    P(p, sizeof p, "M/priv"); if (open(p, O_RDONLY) != -1 || errno != EACCES) return 2;
+    P(p, sizeof p, "M/f"); if (open(p, O_WRONLY) != -1 || errno != EACCES) return 3;
+    if (chmod(p, 0777) != -1 || errno != EPERM) return 4;
+    if (chown(p, uid, uid) != -1 || errno != EPERM) return 5;
+    if (unlink(p) != -1 || errno != EACCES) return 6;
+    P(p, sizeof p, "M/mine"); if (open(p, O_WRONLY | O_CREAT, 0644) != -1 || errno != EACCES) return 7;
+    if (!content_is("M/f", "lower-file")) return 8;
+    P(p, sizeof p, "M/f"); { int fd = open(p, O_RDONLY); char *m = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED || memcmp(m, "lower-file", 10)) return 9;
+        munmap(m, 4096); close(fd); }
+    { int n = 0; if (has_name("M", "priv", &n) != 1) return 10; }
+    snprintf(b, sizeof b, "M/pub/u%u", uid); P(p, sizeof p, b);
+    { int fd = open(p, O_RDWR | O_CREAT | O_EXCL, 0644); if (fd < 0 || write(fd, "u", 1) != 1) return 11; close(fd); }
+    if (!k_owner(b, uid)) return 12;
+    b[6] = 'd'; P(p, sizeof p, b); if (mkdir(p, 0755) || !k_owner(b, uid)) return 13;
+    b[6] = 's'; P(p, sizeof p, b); if (symlink("x", p) || !k_owner(b, uid)) return 14;
+    return 0;
+}
+/* Root's own work in M: everything it makes or copies up stays root's, in the merged view and in the upper layer. */
+static void k_root(const char *tag, const char *when)
+{
+    char c[NAME_N], p[256], q[256]; struct stat sb;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_K_%s_%s", tag, when, what); errno = 0; check(c, (expr)); } while (0)
+    P(p, sizeof p, "M/newf"); { int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644); T("root_create", fd >= 0 && write(fd, "n", 1) == 1); if (fd >= 0) close(fd); }
+    T("root_create_owner", k_owner("M/newf", 0) && k_owner("U/newf", 0));
+    P(p, sizeof p, "M/newd"); T("root_mkdir_owner", mkdir(p, 0755) == 0 && k_owner("M/newd", 0) && k_owner("U/newd", 0));
+    P(p, sizeof p, "M/suid"); T("root_copyup_chmod", chmod(p, 04711) == 0);
+    T("root_copyup_owner", k_owner("M/suid", 0) && k_owner("U/suid", 0) && stat(p, &sb) == 0 && (sb.st_mode & 07777) == 04711);
+    P(p, sizeof p, "M/t"); { int fd = open(p, O_WRONLY | O_APPEND); T("root_copyup_write", fd >= 0 && write(fd, "+", 1) == 1); if (fd >= 0) close(fd); }
+    T("root_write_owner", k_owner("U/t", 0) && content_is("U/t", "ttt+"));
+    P(p, sizeof p, "M/of1000"); T("copyup_keeps_owner", chmod(p, 0640) == 0 && k_owner("M/of1000", 1000) && k_owner("U/of1000", 1000));
+    P(p, sizeof p, "M/x"); T("root_xattr", setxattr(p, "user.k", "v", 1, 0) == 0 && xattr_is("U/x", "user.k", "v") && k_owner("U/x", 0));
+    P(p, sizeof p, "M/gone"); T("root_whiteout", unlink(p) == 0 && absent("M/gone") && is_whiteout_raw("U/gone") && k_owner("U/gone", 0));
+    P(p, sizeof p, "M/mv"); P(q, sizeof q, "M/mv2"); T("root_rename", rename(p, q) == 0 && k_owner("U/mv2", 0) && is_whiteout_raw("U/mv"));
+#undef T
+}
+static void k_tree(void)
+{
+    char p[256];
+    build_rw_tree();
+    mkf("L1/priv", "secret"); P(p, sizeof p, "L1/priv"); chmod(p, 0600);
+    mkf("L1/suid", "s"); P(p, sizeof p, "L1/suid"); chmod(p, 04755);
+    mkf("L1/of1000", "o"); P(p, sizeof p, "L1/of1000"); lchown(p, 1000, 1000);
+    mkd("L1/pub"); P(p, sizeof p, "L1/pub"); chmod(p, 0777);
+}
+/* The mounter's own processes may change the workdir while others create files. Whatever they put there, a file of the mounter
+ * stays the mounter's. */
+#define SWAPS 200
+static void k_swap(const char *tag)
+{
+    char c[NAME_N], p[256], q[256], w[256]; int bad = 0;
+    for (int i = 0; i < SWAPS; i++) {
+        char a[32], b[32]; snprintf(a, sizeof a, "own/f%d", i); snprintf(b, sizeof b, "own/keep%d", i);
+        mkf(a, "o"); P(p, sizeof p, a); P(q, sizeof q, b); lchown(p, 1000, 1000); link(p, q);
+    }
+    P(w, sizeof w, "W/work");
+    pid_t s = fork();
+    if (s == 0) {
+        if (k_become(1000)) _exit(1);
+        chmod(w, 0700);
+        for (int i = 0; i < SWAPS; ) {
+            DIR *d = opendir(w); struct dirent *e; if (!d) _exit(2);
+            while (i < SWAPS && (e = readdir(d))) {
+                if (e->d_name[0] != '#') continue;
+                char a[32]; snprintf(a, sizeof a, "own/f%d", i); P(p, sizeof p, a);
+                snprintf(q, sizeof q, "%.200s/%.40s", w, e->d_name);
+                if (rename(p, q) == 0) i++;
+            }
+            closedir(d);
+        }
+        _exit(0);
+    }
+    for (int i = 0; i < 1500; i++) {
+        char a[32]; snprintf(a, sizeof a, "M/open/s%d", i); P(p, sizeof p, a);
+        int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644); if (fd >= 0) close(fd);     /* may fail when its file is gone */
+        unlink(p);
+    }
+    kill(s, SIGKILL); waitpid(s, NULL, 0);
+    for (int i = 0; i < SWAPS; i++) { char b[32]; snprintf(b, sizeof b, "own/keep%d", i); if (!k_owner(b, 1000)) bad++; }
+    if (bad) printf("# %d files of the mounter changed owner\n", bad);
+    snprintf(c, sizeof c, "%s_K_mounter_files_keep_owner", tag); check(c, bad == 0);
+}
+static void group_K(const char *tag)
+{
+    char c[NAME_N], p[256], b; int up[2], down[2], r;
+    UX = 0; OPQ = "trusted.overlay.opaque"; RDIR = "";
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_K_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    /* 1: the mounter is gone and an unprivileged process has its pid */
+    k_tree();
+    pid_t m = fork();
+    if (m == 0) _exit(rw_mount(0) == 0 ? 0 : 1);
+    T("mount_and_exit", k_status(m) == 0);
+    if (pipe(up) || pipe(down)) { T("pipe", 0); um(); return; }
+    pid_t im = k_fork_pid(m);
+    if (im == 0) {
+        close(up[0]); close(down[1]);
+        b = k_user(1000);
+        write(up[1], &b, 1);
+        read(down[0], &b, 1);   /* EOF: the parent is done */
+        _exit(0);
+    }
+    close(up[1]); close(down[0]);
+    T("pid_reused", im == m);
+    if (im > 0) {
+        b = -1;
+        if (read(up[0], &b, 1) != 1) b = -1;
+        if (b) printf("# holder of the pid: step %d\n", b);
+        T("reused_holder_no_rights", b == 0);
+        pid_t u = fork();
+        if (u == 0) _exit(k_user(1001));
+        r = k_status(u);
+        if (r) printf("# other user: step %d\n", r);
+        T("reused_other_user", r == 0);
+        k_root(tag, "reused");
+    }
+    close(down[1]); close(up[0]);
+    if (im > 0) T("holder_exit", k_status(im) == 0);
+    um();
+    /* 2: the pid is nobody's. Only a control: a pid nobody has once counted as root, which is what this mounter was; case 3 has
+     * the mounter that shows the difference. */
+    k_tree();
+    m = fork();
+    if (m == 0) _exit(rw_mount(0) == 0 ? 0 : 1);
+    T("control_mount_dead", k_status(m) == 0);
+    { pid_t u = fork(); if (u == 0) _exit(k_user(1001)); r = k_status(u); if (r) printf("# user, dead mounter: step %d\n", r); T("control_dead_user", r == 0); }
+    k_root(tag, "control_dead");
+    um();
+    /* 3: a mounter with uid 1000, CAP_SYS_ADMIN and CAP_DAC_OVERRIDE (Linux needs it for the workdir), no CAP_CHOWN: its mount
+     * does not turn into root's when it exits */
+    k_tree();
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000);
+    P(p, sizeof p, "W"); lchown(p, 1000, 60); chmod(p, 02755);      /* its group and setgid bit are not for new files */
+    mkd("U/sg"); P(p, sizeof p, "U/sg"); lchown(p, 0, 50); chmod(p, 02777);
+    mkd("own"); P(p, sizeof p, "own"); lchown(p, 1000, 1000);
+    m = fork();
+    if (m == 0) {
+        struct { uint32_t version; int pid; } h = { 0x20080522, 0 };
+        struct { uint32_t eff, prm, inh; } d[2] = { { 1u << 21 | 2, 1u << 21 | 2, 0 }, { 0, 0, 0 } };
+        if (prctl(PR_SET_KEEPCAPS, 1) || k_become(1000) || syscall(SYS_capset, &h, d)) _exit(2);
+        _exit(rw_mount(0) == 0 ? 0 : 1);
+    }
+    T("capmounter_mount", k_status(m) == 0);
+    /* Creating needs no CAP_CHOWN of the mounter: the object is the caller's from the start. */
+    mode_t um0 = umask(0); P(p, sizeof p, "M/open"); r = mkdir(p, 0777); umask(um0);
+    T("capmounter_root_mkdir", r == 0 && k_owner("M/open", 0) && k_owner("U/open", 0));
+    for (uid_t id = 1000; id < 1002; id++) {
+        char rel[32], up_[32]; snprintf(rel, sizeof rel, "M/open/o%u", id); snprintf(up_, sizeof up_, "U/open/o%u", id);
+        pid_t u = fork();
+        if (u == 0) { if (k_become(id)) _exit(1); P(p, sizeof p, rel); _exit(open(p, O_WRONLY | O_CREAT | O_EXCL, 0644) >= 0 ? 0 : 2); }
+        T(id == 1000 ? "capmounter_create_own" : "capmounter_create_other", k_status(u) == 0 && k_owner(rel, id) && k_owner(up_, id));
+        struct stat sb; P(p, sizeof p, up_);
+        T(id == 1000 ? "setgid_workdir_group_own" : "setgid_workdir_group_other", stat(p, &sb) == 0 && sb.st_gid == id);
+    }
+    /* A setgid directory gives its group, and a new directory the bit (Linux inode_init_owner). */
+    {
+        struct stat sf, sd; char q[256];
+        pid_t u = fork();
+        if (u == 0) { if (k_become(1001)) _exit(1); P(p, sizeof p, "M/sg/f"); P(q, sizeof q, "M/sg/d");
+            _exit(open(p, O_WRONLY | O_CREAT | O_EXCL, 0644) < 0 ? 2 : mkdir(q, 0755) ? 3 : 0); }
+        r = k_status(u); if (r) printf("# setgid parent: step %d\n", r);
+        P(p, sizeof p, "M/sg/f"); P(q, sizeof q, "M/sg/d");
+        T("setgid_parent", r == 0 && stat(p, &sf) == 0 && stat(q, &sd) == 0 && sf.st_uid == 1001 && sf.st_gid == 50 && !(sf.st_mode & 02000)
+          && sd.st_uid == 1001 && sd.st_gid == 50 && (sd.st_mode & 02000));
+    }
+    k_swap(tag);
+    /* It may not give files away: root's file cannot be copied up. A mounter that had become root when it exited could. */
+    P(p, sizeof p, "M/suid"); T("capmounter_copyup_eperm", chmod(p, 04711) == -1 && errno == EPERM);
+    T("capmounter_copyup_left_nothing", k_owner("M/suid", 0) && absent("U/suid"));
+    /* Its own file it can. */
+    P(p, sizeof p, "M/of1000"); T("capmounter_copyup_own", chmod(p, 0640) == 0 && k_owner("U/of1000", 1000));
+    um();
+#undef T
+}
+
+/* ---- a FUSE lower layer: the daemon sees the mounter's ids and the caller's pid in every request, and a thread killed while
+ * it waits for the daemon leaves none of the mounter's rights to the next owner of its tid ---- */
+#define FD_SZ 32
+/* f_sh[0]: "slow" files may be read. f_sh[1]: reads of them that came so far. */
+static volatile int *f_sh;
+static const char *const f_names[] = { "who", "hang", "slow", "slow2", "other" };     /* nodes 2.. */
+/* Root: "who" (a read answers "<uid> <pid> <requests so far with a uid other than 0>"; LOOKUPs do not
+ * count, Linux revalidates a name as the caller), "hang" (reads are never answered), "slow" and "slow2" (reads are answered
+ * when f_sh[0] is set; other requests meanwhile) and "other". */
+static void f_daemon(int fd)
+{
+    static uint8_t rq[1 << 17]; unsigned bad = 0; uint64_t held[16]; int nheld = 0;
+    struct in { uint32_t len, op; uint64_t unique, node; uint32_t uid, gid, pid, pad; } *h = (void *)rq;
+#define P4(o, v) do { uint32_t v_ = (v); memcpy(b + (o), &v_, 4); } while (0)
+#define P8(o, v) do { uint64_t v_ = (v); memcpy(b + (o), &v_, 8); } while (0)
+#define AT(o, n) do { P8(o, n); P8((o) + 8, (n) == 1 ? 0 : FD_SZ); P4((o) + 60, (n) == 1 ? 040755 : 0100644); P4((o) + 64, 1); P4((o) + 80, 4096); } while (0)
+    for (;;) {
+        if (f_sh && nheld) {
+            struct pollfd pf = { fd, POLLIN, 0 };
+            int any = poll(&pf, 1, 10);
+            if (f_sh[0]) while (nheld > 0) {
+                uint8_t o[16 + FD_SZ]; uint32_t l = sizeof o; memset(o, 0, 16); memset(o + 16, 'd', FD_SZ);
+                memcpy(o, &l, 4); memcpy(o + 8, &held[--nheld], 8); write(fd, o, l);     /* ENOENT: the reader is gone */
+            }
+            if (any <= 0) continue;
+        }
+        ssize_t n = read(fd, rq, sizeof rq - 1);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EPERM)) { usleep(1000); continue; }  /* EPERM: not mounted yet */
+        if (n < (ssize_t)sizeof *h) _exit(0);
+        rq[n] = 0;
+        uint8_t out[16 + 256] = { 0 }, *b = out + 16; int err = 0; size_t len = 0;
+        if (h->uid && (h->op == 3 || h->op == 14 || h->op == 15 || h->op == 27 || h->op == 28)) bad++;
+        switch (h->op) {
+        case 26: P4(0, 7); P4(4, 31); P4(8, 65536); P4(20, 65536); P4(24, 1); len = 64; break;  /* INIT */
+        case 1: { uint64_t i = 0; for (unsigned k = 0; k < 5; k++) if (!strcmp((char *)(h + 1), f_names[k])) i = k + 2;   /* LOOKUP */
+            if (h->node != 1 || !i) { err = -ENOENT; break; }
+            P8(0, i); AT(40, i); len = 128; break; }
+        case 3: AT(16, h->node); len = 104; break;                    /* GETATTR */
+        case 14: P4(8, 1); len = 16; break;                           /* OPEN: FOPEN_DIRECT_IO */
+        case 27: len = 16; break;                                     /* OPENDIR */
+        case 15: { uint64_t off; memcpy(&off, (uint8_t *)(h + 1) + 8, 8);     /* READ */
+            if (h->node == 3) continue;
+            if ((h->node == 4 || h->node == 5) && f_sh) __atomic_add_fetch(&f_sh[1], 1, __ATOMIC_SEQ_CST);
+            if ((h->node == 4 || h->node == 5) && f_sh && !f_sh[0] && nheld < 16) { held[nheld++] = h->unique; continue; }
+            if (h->node > 3) { if (off < FD_SZ) { memset(b, 'd', FD_SZ); len = FD_SZ; } break; }
+            if (off < FD_SZ) { snprintf((char *)b, FD_SZ, "%u %u %u", h->uid, h->pid, bad); len = FD_SZ; }
+            break; }
+        case 28: { uint64_t off; memcpy(&off, (uint8_t *)(h + 1) + 8, 8);     /* READDIR */
+            if (off) break;
+            P8(0, 2); P8(8, 1); P4(16, 3); P4(20, 8); memcpy(b + 24, "who", 3); len = 32; break; }
+        case 17: P4(40, 4096); P4(44, 255); P4(48, 4096); len = 80; break;    /* STATFS */
+        case 18: case 29: case 25: break;                             /* RELEASE RELEASEDIR FLUSH */
+        case 2: case 42: case 36: continue;                           /* FORGET BATCH_FORGET INTERRUPT */
+        default: err = -ENOSYS;
+        }
+        uint32_t l = 16 + len; memcpy(out, &l, 4); memcpy(out + 4, &err, 4); memcpy(out + 8, &h->unique, 8);
+        write(fd, out, l);
+    }
+#undef AT
+#undef P4
+#undef P8
+}
+static int f_user(uid_t uid)
+{
+    char p[256], b[FD_SZ + 1] = { 0 }; unsigned u, pid, bad; int n = 0; struct stat sb;
+    if (k_become(uid)) return 1;
+    if (has_name("M", "who", &n) != 1) return 2;
+    P(p, sizeof p, "M/who"); if (stat(p, &sb) || sb.st_size != FD_SZ) return 3;
+    int fd = open(p, O_RDONLY); if (fd < 0) return 4;
+    if (read(fd, b, FD_SZ) != FD_SZ || sscanf(b, "%u %u %u", &u, &pid, &bad) != 3) return 5;
+    printf("# FUSE layer: uid=%u pid=%u (mine %d) foreign uids=%u\n", u, pid, getpid(), bad); fflush(stdout);
+    return u != 0 ? 6 : pid != (unsigned)getpid() ? 7 : bad ? 8 : 0;
+}
+static volatile int *f_tid;
+static void *f_reader(void *a)
+{
+    char p[256], b[8]; (void)a;
+    P(p, sizeof p, "M/hang"); int fd = open(p, O_RDONLY);
+    *f_tid = fd < 0 ? -1 : (int)syscall(SYS_gettid);
+    read(fd, b, sizeof b);
+    *f_tid = -2;    /* the read must not come back */
+    return NULL;
+}
+static void group_F(const char *tag)
+{
+    char c[NAME_N], p[256], f[256], u[256], w[256], o[900];
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_F_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    k_tree(); mkd("F"); mkf("sec", "secret"); P(p, sizeof p, "sec"); chmod(p, 0600); mkd("pub"); P(p, sizeof p, "pub"); chmod(p, 0777);
+    P(f, sizeof f, "F"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    mknod("/dev/fuse", S_IFCHR | 0666, makedev(10, 229));   /* FUSE_FS=m: the first open loads it */
+    int fd = open("/dev/fuse", O_RDWR); T("open_dev_fuse", fd >= 0); if (fd < 0) return;
+    pid_t dp = fork(); if (dp == 0) f_daemon(fd);
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    T("mount_fuse", mount("ovlf", f, "fuse.ovlf", 0, o) == 0);
+    close(fd);
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", f, u, w);
+    pid_t m = fork(); if (m == 0) _exit(mnt(o) == 0 ? 0 : 1);
+    T("mount", k_status(m) == 0);
+    pid_t x = fork(); if (x == 0) _exit(f_user(1001));
+    int r = k_status(x); if (r) printf("# user on the FUSE layer: step %d\n", r);
+    T("requests_carry_mounter_ids", r == 0);
+    f_tid = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (f_tid == MAP_FAILED) { T("mmap", 0); goto out; }
+    x = fork();
+    if (x == 0) {
+        pthread_t t;
+        if (k_become(1000) || pthread_create(&t, NULL, f_reader, NULL)) _exit(1);
+        for (int i = 0; i < 500 && *f_tid == 0; i++) usleep(10000);
+        usleep(300000);     /* the reader is waiting for the daemon now */
+        _exit(*f_tid > 0 ? 0 : 2);
+    }
+    /* Linux: a request the daemon has taken is waited for even by a killed thread, until the daemon dies. */
+    int st = -1, got = 0;
+    for (int i = 0; i < 300 && !got; i++) { if (waitpid(x, &st, WNOHANG) == x) got = 1; else usleep(10000); }
+    if (!got) { kill(dp, SIGKILL); waitpid(dp, NULL, 0); dp = -1; waitpid(x, &st, 0); }
+    int tid = *f_tid;
+    T("thread_killed_in_the_read", WIFEXITED(st) && WEXITSTATUS(st) == 0 && tid > 0);
+    if (tid > 0) {
+        x = k_fork_pid(tid);
+        if (x == 0) {
+            struct stat sb;
+            if (k_become(1001)) _exit(1);
+            P(p, sizeof p, "sec"); if (open(p, O_RDONLY) != -1 || errno != EACCES) _exit(2);
+            if (chmod(p, 0666) != -1 || errno != EPERM) _exit(3);
+            P(p, sizeof p, "pub/n"); if (open(p, O_WRONLY | O_CREAT | O_EXCL, 0644) < 0 || stat(p, &sb) || sb.st_uid != 1001) _exit(4);
+            _exit(0);
+        }
+        T("tid_reused", x == tid);
+        r = k_status(x); if (r) printf("# next owner of the tid: step %d\n", r);
+        T("next_owner_of_tid_has_no_rights", r == 0);
+    }
+    munmap((void *)f_tid, 4096);
+out:
+    um();
+    if (dp > 0) { kill(dp, SIGKILL); waitpid(dp, NULL, 0); }
+    if (umount(f)) umount2(f, MNT_DETACH);
+#undef T
+}
+
+/* ---- copy-up from a FUSE layer whose daemon does not answer: other files of the overlay are not affected, a waiter and the
+ * copier can be killed, and the next one copies ---- */
+/* waitpid for at most `ms`; -1: still running. */
+static int w_end(pid_t pid, int *st, int ms) { for (; ms > 0; ms -= 10) { if (waitpid(pid, st, WNOHANG) == pid) return 0; usleep(10000); } return -1; }
+static void w_reads(int n) { for (int i = 0; i < 500 && f_sh[1] < n; i++) usleep(10000); }
+static int w_open(const char *rel) { char p[256]; P(p, sizeof p, rel); int fd = open(p, O_WRONLY | O_APPEND); if (fd < 0) return 1; return write(fd, "+", 1) == 1 ? 0 : 2; }
+static void *w_thread(void *a) { w_open(a); return NULL; }
+static int w_other(void)
+{
+    char p[256], q[256];
+    if (w_open("M/other")) return 1;
+    if (w_open("M/f")) return 2;
+    P(p, sizeof p, "M/new"); if (open(p, O_WRONLY | O_CREAT | O_EXCL, 0644) < 0) return 3;
+    P(q, sizeof q, "M/new2"); if (rename(p, q)) return 4;
+    if (mkdir(p, 0755) || rmdir(p)) return 5;
+    P(p, sizeof p, "M/hang"); if (unlink(p) || !absent("M/hang")) return 6;
+    struct stat sb; P(p, sizeof p, "M/slow"); if (stat(p, &sb) || sb.st_size != FD_SZ) return 7;
+    return 0;
+}
+/* What copies left in the workdir (Linux keeps a whiteout there for later use). */
+static int w_scrap(void)
+{
+    char p[256], q[600]; int n = 0; struct dirent *e; struct stat sb;
+    P(p, sizeof p, "W/work"); DIR *d = opendir(p); if (!d) return -1;
+    while ((e = readdir(d))) { snprintf(q, sizeof q, "%s/%s", p, e->d_name); if (e->d_name[0] != '.' && lstat(q, &sb) == 0 && !S_ISCHR(sb.st_mode)) n++; }
+    closedir(d);
+    return n;
+}
+static void group_W(const char *tag)
+{
+    char c[NAME_N], f[256], l[256], u[256], w[256], o[1200], want[FD_SZ + 3]; int st = -1, r;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_W_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    k_tree(); mkd("F"); P(f, sizeof f, "F"); P(l, sizeof l, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    memset(want, 'd', FD_SZ); strcpy(want + FD_SZ, "+");
+    mknod("/dev/fuse", S_IFCHR | 0666, makedev(10, 229));
+    int fd = open("/dev/fuse", O_RDWR); T("open_dev_fuse", fd >= 0); if (fd < 0) return;
+    f_sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (f_sh == MAP_FAILED) { T("mmap", 0); close(fd); f_sh = NULL; return; }
+    pid_t dp = fork(); if (dp == 0) f_daemon(fd);
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    T("mount_fuse", mount("ovlf", f, "fuse.ovlf", 0, o) == 0);
+    close(fd);
+    snprintf(o, sizeof o, "lowerdir=%s:%s,upperdir=%s,workdir=%s", f, l, u, w);
+    T("mount", mnt(o) == 0);
+    T("workdir_empty", w_scrap() == 0);
+    pid_t a = fork(); if (a == 0) _exit(w_open("M/slow"));
+    w_reads(1);
+    T("copier_waits_for_the_daemon", f_sh[1] == 1 && w_end(a, &st, 100) == -1);
+    pid_t b = fork(); if (b == 0) _exit(w_other());
+    r = w_end(b, &st, 5000); if (r == 0 && st) printf("# other files: step %d\n", WEXITSTATUS(st));
+    T("other_files_go_on", r == 0 && st == 0);
+    if (r) {    /* They may spin on a lock that the copier holds: let it finish, and kill nobody before. */
+        f_sh[0] = 1; w_end(a, &st, 5000);
+        if (w_end(b, &st, 5000)) kill(b, SIGKILL);
+        goto out;
+    }
+    pid_t x = fork(); if (x == 0) _exit(w_open("M/slow"));
+    T("second_opener_waits", w_end(x, &st, 300) == -1 && f_sh[1] == 1);
+    kill(x, SIGKILL);
+    T("waiter_killed", w_end(x, &st, 3000) == 0 && WIFSIGNALED(st));
+    x = fork(); if (x == 0) { signal(SIGINT, SIG_DFL); _exit(w_open("M/slow")); }
+    r = w_end(x, &st, 300); kill(x, SIGINT);
+    r = r == -1 && w_end(x, &st, 3000) == 0;
+    T("waiter_interrupted", r && WIFSIGNALED(st) && WTERMSIG(st) == SIGINT);
+    if (!r) kill(x, SIGKILL);
+    T("copier_still_waits", w_end(a, &st, 50) == -1);
+    kill(a, SIGKILL);
+    /* Linux: a request the daemon has taken is waited for even by a killed task; the copy may then be complete. */
+    r = w_end(a, &st, 3000);
+    if (r) { printf("# the killed copier waits for the daemon\n"); f_sh[0] = 1; r = w_end(a, &st, 5000); f_sh[0] = 0; T("copier_killed", r == 0); }
+    else { T("copier_killed", WIFSIGNALED(st)); T("copier_left_nothing", absent("U/slow") && w_scrap() == 0); }
+    /* The same for a thread whose process exits. */
+    int before = f_sh[1];
+    a = fork();
+    if (a == 0) { pthread_t t; if (pthread_create(&t, NULL, w_thread, "M/slow2")) _exit(1); w_reads(before + 1); usleep(50000); _exit(0); }
+    r = w_end(a, &st, 8000);
+    if (r) { f_sh[0] = 1; r = w_end(a, &st, 5000); }
+    T("process_of_the_copier_exits", r == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && f_sh[1] == before + 1);
+    f_sh[0] = 1;
+    for (int i = 0; i < 2; i++) {
+        const char *n = i ? "M/slow2" : "M/slow";
+        x = fork(); if (x == 0) _exit(w_open(n));
+        r = w_end(x, &st, 5000); if (r) kill(x, SIGKILL);
+        T(i ? "next_open_works_after_exit" : "next_open_works_after_kill", r == 0 && st == 0);
+        T(i ? "copied_after_exit" : "copied_after_kill", r == 0 && content_is(n, want) && content_is(i ? "U/slow2" : "U/slow", want));
+    }
+    T("no_scrap", w_scrap() == 0);
+out:
+    um();
+    kill(dp, SIGKILL); waitpid(dp, NULL, 0);
+    if (umount(f)) umount2(f, MNT_DETACH);
+    munmap((void *)f_sh, 4096); f_sh = NULL;
+#undef T
+}
+
+static int h_modified(int in) { char b[512]; ssize_t n = read(in, b, sizeof b); return n >= (ssize_t)sizeof(struct inotify_event) && (((struct inotify_event *)b)->mask & IN_MODIFY); }
+/* The listing of M has the number that stat shows. */
+static int h_dino(const char *name)
+{
+    char p[256]; struct stat sb; struct dirent *e; int ok = 0;
+    P(p, sizeof p, "M"); DIR *d = opendir(p); if (!d) return 0;
+    snprintf(p + strlen(p), sizeof p - strlen(p), "/%s", name);
+    while ((e = readdir(d))) if (!strcmp(e->d_name, name)) ok = lstat(p, &sb) == 0 && sb.st_ino == e->d_ino;
+    closedir(d);
+    return ok;
+}
+/* Names that go and come back: two hard links of a lower file, a directory made over a whiteout. */
+static void group_H(const char *tag)
+{
+    char c[NAME_N], p[256], q[256]; int st = -1, r, bad = 0;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_H_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    k_tree();
+    P(p, sizeof p, "L1/ln"); P(q, sizeof q, "L1/ln2"); T("link_lower", link(p, q) == 0);
+    P(q, sizeof q, "L1/ln4"); link(p, q); P(q, sizeof q, "L1/ln5"); link(p, q);
+    T("mount", rw_mount(0) == 0);
+    /* Without the index a copy-up breaks the link: the name in use gets the copy, the others keep the lower file. */
+    struct stat s1, s2; char b[32] = { 0 };
+    P(p, sizeof p, "M/ln"); P(q, sizeof q, "M/ln2");
+    T("one_file", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 4 && s2.st_nlink == 4);
+    /* Locks, watches and handles belong to the file, whatever stat shows after the copy-up. */
+    int r1 = open(p, O_RDONLY), r2 = open(q, O_RDONLY), in = inotify_init1(IN_NONBLOCK);
+    union { struct file_handle h; char room[sizeof(struct file_handle) + MAX_HANDLE_SZ]; } fh; int mid;
+    fh.h.handle_bytes = MAX_HANDLE_SZ;
+    int have = name_to_handle_at(AT_FDCWD, q, &fh.h, &mid, 0) == 0;    /* Linux: only with nfs_export */
+    struct flock lk = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_len = 1 };
+    T("lock_reader", flock(r2, LOCK_SH) == 0 && fcntl(r2, F_OFD_SETLK, &lk) == 0);
+    T("watch_second", in >= 0 && inotify_add_watch(in, q, IN_MODIFY) >= 0);
+    int fd = open(q, O_WRONLY | O_APPEND);
+    T("locks_conflict", flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK
+      && (lk.l_type = F_WRLCK, lk.l_pid = 0, fcntl(fd, F_OFD_SETLK, &lk) == -1) && (errno == EAGAIN || errno == EACCES));
+    T("write_second", fd >= 0 && write(fd, "+", 1) == 1);
+    T("watch_first_write", h_modified(in));
+    int f2 = open(q, O_WRONLY);
+    T("watch_next_write", pwrite(f2, "+", 1, 9) == 1 && h_modified(in));
+    close(f2);
+    T("reader_seek_data", lseek(r2, 9, SEEK_DATA) == 9 && lseek(r2, 0, SEEK_SET) == 0);
+    if (have) {
+        int m = open(MPT, O_RDONLY | O_DIRECTORY), o = open_by_handle_at(m, &fh.h, O_RDONLY);
+        T("handle", (o >= 0 && read(o, b, sizeof b - 1) == 10 && !strcmp(b, "link-data+")) || errno == EPERM);
+        if (o >= 0) close(o);
+        close(m); memset(b, 0, sizeof b);
+    }
+    T("first_unchanged", content_is("M/ln", "link-data") && content_is("M/ln4", "link-data") && content_is("M/ln2", "link-data+"));
+    T("reader_of_second", read(r2, b, sizeof b - 1) == 10 && !strcmp(b, "link-data+"));
+    memset(b, 0, sizeof b);
+    T("reader_of_first", read(r1, b, sizeof b - 1) == 9 && !strcmp(b, "link-data"));
+    T("two_files", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino != s2.st_ino && s1.st_nlink == 4 && s2.st_nlink == 1);
+    T("reader_stat", fstat(r2, &s1) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 1);
+    T("readdir_ino", h_dino("ln") && h_dino("ln2") && h_dino("ln4"));
+    close(r2);
+    lk.l_type = F_WRLCK; lk.l_pid = 0;
+    T("locks_released", flock(fd, LOCK_EX | LOCK_NB) == 0 && fcntl(fd, F_OFD_SETLK, &lk) == 0);
+    close(in); if (fd >= 0) close(fd);
+    /* The first is removed, one of the others changed, one renamed; the removed one, still open, belongs to nobody. */
+    T("unlink_first", unlink(p) == 0);
+    fchmod(r1, 0600);    /* Linux: EEXIST, the copy-up meets the whiteout; whatever it says, no other name may change */
+    close(r1);
+    P(p, sizeof p, "M/ln4"); P(q, sizeof q, "M/mvd4");
+    T("rename_other", rename(p, q) == 0 && content_is("M/mvd4", "link-data") && absent("M/ln4"));
+    P(p, sizeof p, "M/ln5"); fd = open(p, O_WRONLY | O_APPEND);
+    T("write_other", fd >= 0 && write(fd, "5", 1) == 1); if (fd >= 0) close(fd);
+    P(q, sizeof q, "M/ln3"); T("link_other", link(p, q) == 0);
+    T("link_other_stat", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 2 && (s1.st_mode & 0777) == 0644);
+    for (int i = 0; i < 2; i++) {
+        T(i ? "again_contents" : "contents", absent("M/ln") && absent("M/ln4") && content_is("M/ln2", "link-data+") && content_is("M/mvd4", "link-data")
+          && content_is("M/ln5", "link-data5") && content_is("M/ln3", "link-data5") && content_is("L1/ln", "link-data"));
+        if (!i) { um(); T("mount_again", rw_mount(0) == 0); }
+    }
+    /* Lookups while a directory takes the place of a whiteout never find the removed lower directory. */
+    P(p, sizeof p, "M/e/y"); r = unlink(p);
+    P(q, sizeof q, "M/e"); T("rmdir_lower", r == 0 && rmdir(q) == 0);
+    volatile int *stop = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (stop == MAP_FAILED) { T("mmap", 0); um(); return; }
+    pid_t l = fork();
+    if (l == 0) { struct stat sb; while (!*stop) if (stat(p, &sb) == 0) _exit(1); _exit(0); }
+    P(p, sizeof p, "M/n");
+    time_t end = time(NULL) + 3;
+    for (int i = 0; i < 2000 && time(NULL) < end && !bad; i++)
+        bad = mkdir(q, 0755) || rmdir(q) || mkdir(p, 0755) || rename(p, q) || rmdir(q);
+    T("mkdir_over_whiteout", !bad);
+    *stop = 1;
+    r = w_end(l, &st, 5000); if (r) kill(l, SIGKILL);
+    T("old_directory_not_seen", r == 0 && st == 0);
+    munmap((void *)stop, 4096);
+    um();
+#undef T
+}
+
+/* ---- option string longer than 256 bytes, volatile, metacopy, mount namespaces (podman's native overlay) ---- */
+static int wr_str(const char *p, const char *s)
+{
+    int fd = open(p, O_WRONLY); if (fd < 0) return -1;
+    ssize_t n = write(fd, s, strlen(s)); close(fd); return n == (ssize_t)strlen(s) ? 0 : -1;
+}
+/* What podman's storage library does before it picks the native driver: mount, delete a merged directory. In a child, in
+ * its own mount namespace, as root of a user namespace when `uid` is not 0. The exit status names the failing step. */
+static int ns_child(uid_t uid)
+{
+    char p[256], o[1200], l1[256], u[256], w[256]; struct stat sb;
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    if (uid) {
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+        snprintf(p, sizeof p, "0 %u 1\n", uid);
+        if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    } else if (unshare(CLONE_NEWNS)) return 2;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 4;
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s%s", l1, u, w, uid ? ",userxattr" : "");
+    if (mount("overlay", MPT, "overlay", 0, o)) { printf("# namespace mount: errno=%d\n", errno); return 5; }
+    if (!content_is("M/f", "lower-file") || !content_is("M/d/x", "dx")) return 6;
+    { char mi[16384]; int fd = open("/proc/self/mountinfo", O_RDONLY); ssize_t n = fd >= 0 ? read(fd, mi, sizeof mi - 1) : -1;
+      if (fd >= 0) close(fd);
+      if (n <= 0) return 7;
+      mi[n] = 0;
+      if (!strstr(mi, " - overlay ") || strstr(mi, ".leandros-sb")) return 7; }
+    { struct statfs sf; if (statfs(MPT, &sf) || sf.f_type != 0x794c7630) return 8; }
+    P(p, sizeof p, "M/f"); { int fd = open(p, O_WRONLY | O_APPEND); if (fd < 0 || write(fd, "+", 1) != 1) return 9; close(fd); }
+    if (!content_is("M/f", "lower-file+") || !content_is("L1/f", "lower-file") || !content_is("U/f", "lower-file+")) return 10;
+    P(p, sizeof p, "M/d/x"); if (unlink(p)) return 11;
+    P(p, sizeof p, "M/d"); if (rmdir(p) || !is_whiteout_raw("U/d") || !absent("M/d")) return 12;
+    if (mkdir(p, 0755) || !absent("M/d/x")) return 13;
+    P(p, sizeof p, "M/nf"); { int fd = open(p, O_WRONLY | O_CREAT, 0644); if (fd < 0) return 14;
+      if (umount(MPT) == 0 || errno != EBUSY) return 15;
+      close(fd); }
+    P(p, sizeof p, "U/nf"); if (stat(p, &sb) || sb.st_uid != geteuid()) return 16;
+    if (umount(MPT)) return 17;
+    if (!absent("M/f")) return 18;
+    /* Mounted when the namespace goes away: nothing may keep it. */
+    if (mount("overlay", MPT, "overlay", 0, o) || !content_is("M/f", "lower-file+")) return 19;
+    return 0;
+}
+/* An ACL on a lower file, in an overlay that root of a user namespace mounted. Its ids 0, 1 and 65534 are 1000, 2000 and 3000 outside;
+ * 7 is an id it does not have. The mounter sees its own numbers, and the copy has the stored ones. */
+#define ACL_EA "system.posix_acl_access"
+struct acl8 { unsigned v; struct { unsigned short tag, perm; unsigned id; } e[8]; };
+static int acl_ns_child(int go)
+{
+    char p[256], o[1200], l1[256], u[256], w[256], c; struct acl8 a; struct stat sb;
+    static const unsigned seen[4] = { 65534, 0, 1, 65534 };
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    raise(SIGSTOP); /* the parent writes the id maps */
+    if (read(go, &c, 1) != 1 || getuid() != 0) return 3;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 4;
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s,userxattr", l1, u, w);
+    if (mount("overlay", MPT, "overlay", 0, o)) return 5;
+    P(p, sizeof p, "M/nsacl");
+    if (getxattr(p, ACL_EA, &a, sizeof a) != (ssize_t)sizeof a) return 6;
+    for (int i = 0; i < 4; i++) if (a.e[1 + i].id != seen[i]) return 7;
+    struct timespec ts[2] = { { 5, 0 }, { 6, 0 } };
+    if (utimensat(AT_FDCWD, p, ts, 0)) return 8; /* copies it up */
+    if (stat(p, &sb) || sb.st_mtime != 6 || sb.st_uid != 0) return 9;
+    if (getxattr(p, ACL_EA, &a, sizeof a) != (ssize_t)sizeof a) return 10;
+    for (int i = 0; i < 4; i++) if (a.e[1 + i].id != seen[i]) return 11;
+    return umount(MPT) ? 12 : 0;
+}
+static int acl_ns(void)
+{
+    static const struct acl8 want = { 2, { {1, 6, ~0u}, {2, 4, 7}, {2, 6, 1000}, {2, 4, 2000}, {2, 0, 3000}, {4, 4, ~0u}, {0x10, 6, ~0u}, {0x20, 4, ~0u} } };
+    char p[256], q[64]; struct acl8 a; int go[2], st, r = 0;
+    mkf("L1/nsacl", "x"); P(p, sizeof p, "L1/nsacl");
+    if (lchown(p, 1000, 1000) || setxattr(p, ACL_EA, &want, sizeof want, 0) || pipe(go)) return 20;
+    pid_t pid = fork();
+    if (pid == 0) { close(go[1]); _exit(acl_ns_child(go[0])); }
+    if (pid < 0 || waitpid(pid, &st, WUNTRACED) != pid) return 21;
+    if (WIFSTOPPED(st)) {
+        const char *map = "0 1000 1\n1 2000 1\n65534 3000 1\n";
+        snprintf(q, sizeof q, "/proc/%d/uid_map", pid); if (wr_str(q, map)) r = 22;
+        snprintf(q, sizeof q, "/proc/%d/gid_map", pid); if (wr_str(q, map)) r = 23;
+        kill(pid, SIGCONT);
+        if (r == 0 && write(go[1], "g", 1) != 1) r = 24;
+        close(go[1]); close(go[0]);
+        if (waitpid(pid, &st, 0) != pid) return 25;
+    }
+    if (r) return r;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) return WIFEXITED(st) ? WEXITSTATUS(st) : 26;
+    P(p, sizeof p, "U/nsacl");
+    return getxattr(p, ACL_EA, &a, sizeof a) == (ssize_t)sizeof a && !memcmp(&a, &want, sizeof a) ? 0 : 27;
+}
+/* The mounts the layers lie on, in a namespace of its own; with `uid` as that user in a user namespace, whose copies of the
+ * mounts made here first are locked. */
+static int layer_mount(const char *lo, const char *up, const char *wk, int ux)
+{
+    char o[1200];
+    snprintf(o, sizeof o, "lowerdir=%s/%s,upperdir=%s/%s,workdir=%s/%s%s", B, lo, B, up, B, wk, ux ? ",userxattr" : "");
+    errno = 0;
+    return mount("overlay", MPT, "overlay", 0, o);
+}
+static int layer_child(uid_t uid)
+{
+    char p[256], q[256]; int ux = uid != 0;
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    P(p, sizeof p, "L1/d"); if (mount("tmpfs", p, "tmpfs", 0, "mode=755")) return 2;
+    mkf("L1/d/cover", "c");
+    P(p, sizeof p, "R"); if (mount(p, p, NULL, MS_BIND, NULL) || mount(NULL, p, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)) return 3;
+    P(q, sizeof q, "W"); P(p, sizeof p, "W2"); if (mount(q, p, NULL, MS_BIND, NULL)) return 4;
+    if (uid) {
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 5;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 6;
+        snprintf(p, sizeof p, "0 %u 1\n", uid);
+        if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 7;
+    }
+    /* a mount below the lower directory: no layer when it is locked */
+    int r = layer_mount("L1", "U", "W", ux), e = errno;
+    if (uid ? r != -1 || e != EINVAL : r != 0) { printf("# locked child: %d errno=%d\n", r, e); return 8; }
+    if (!r && umount(MPT)) return 9;
+    /* that mount itself, and a directory beside it */
+    if (layer_mount("L1/d", "U", "W", ux) || !content_is("M/cover", "c") || umount(MPT)) return 10;
+    if (layer_mount("L1/e", "U", "W", ux) || umount(MPT)) return 11;
+    /* read-only: a lower layer, but no upper layer and no workdir */
+    if (layer_mount("R/l", "U", "W", ux) || !content_is("M/x", "rx") || umount(MPT)) return 12;
+    if (layer_mount("L1/e", "R/u", "R/w", ux) != -1 || errno != EINVAL) return 13;
+    P(p, sizeof p, "R/w/work"); if (access(p, F_OK) == 0) return 14;
+    /* upper layer and workdir on two mounts of one file system */
+    if (layer_mount("L1/e", "U", "W2", ux) != -1 || errno != EINVAL) return 15;
+    P(p, sizeof p, "R"); r = mount(NULL, p, NULL, MS_REMOUNT | MS_BIND, NULL); e = errno;
+    if (uid) return r == -1 && e == EPERM ? 0 : 16;
+    if (r || layer_mount("L1/e", "R/u", "R/w", ux) || umount(MPT)) return 17;
+    return 0;
+}
+/* Overlays on overlays, in a namespace of its own; `uid` as in ns_child. */
+static int stack_mount(const char *at, const char *lo, const char *up, const char *wk, int ux)
+{
+    char o[1200], p[256]; P(p, sizeof p, at);
+    snprintf(o, sizeof o, "lowerdir=%s/%s,upperdir=%s/%s,workdir=%s/%s%s", B, lo, B, up, B, wk, ux ? ",userxattr" : "");
+    errno = 0;
+    return mount("overlay", p, "overlay", 0, o);
+}
+static int stack_child(uid_t uid)
+{
+    char p[256]; int ux = uid != 0;
+    if (uid) {
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+        snprintf(p, sizeof p, "0 %u 1\n", uid);
+        if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    } else if (unshare(CLONE_NEWNS)) return 2;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 4;
+    if (stack_mount("N1", "L1", "U", "W", ux)) return 5;
+    mkd("N1/u"); mkd("N1/w"); mkf("N1/one", "1");
+    /* the upper layer and the workdir cannot be on an overlay */
+    if (stack_mount("N2", "L1", "N1/u", "N1/w", ux) != -1 || errno != EINVAL) return 6;
+    if (stack_mount("N2", "L1", "U2", "N1/w", ux) != -1 || errno != EINVAL) return 7;
+    if (stack_mount("N2", "L1", "N1/u", "W2", ux) != -1 || errno != EINVAL) return 8;
+    /* a lower layer can, once */
+    if (stack_mount("N2", "N1", "U2", "W2", ux)) return 9;
+    if (!content_is("N2/f", "lower-file") || !content_is("N2/one", "1") || !content_is("N2/d/x", "dx")) return 10;
+    P(p, sizeof p, "N2/f"); { int fd = open(p, O_WRONLY | O_APPEND); if (fd < 0 || write(fd, "+", 1) != 1) return 11; close(fd); }
+    if (!content_is("N2/f", "lower-file+") || !content_is("N1/f", "lower-file") || !content_is("U2/f", "lower-file+")) return 12;
+    P(p, sizeof p, "N2/one"); if (unlink(p) || !absent("N2/one") || !content_is("N1/one", "1")) return 13;
+    P(p, sizeof p, "N2/d/x"); { int fd = open(p, O_RDONLY); char *m = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+      if (m == MAP_FAILED || memcmp(m, "dx", 2)) return 14;
+      munmap(m, 4096); close(fd); }
+    if (stack_mount("N3", "N2", "U3", "W3", ux) != -1 || errno != EINVAL) return 15;
+    if (stack_mount("N3", "N2/d", "U3", "W3", ux) != -1 || errno != EINVAL) return 16;
+    P(p, sizeof p, "N2"); if (umount(p)) return 17;
+    P(p, sizeof p, "N1"); return umount(p) ? 18 : 0;
+}
+/* A user's own overlay gives no access the user does not have: a layer below a directory they cannot search, somebody
+ * else's directory as upper or work, a root-only device node of the lower layer copied up by a rename. */
+static int esc_child(uid_t uid)
+{
+    char p[256], q[256], o[1200], b[8]; struct stat sb;
+    if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    snprintf(p, sizeof p, "0 %u 1\n", uid);
+    if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    snprintf(o, sizeof o, "lowerdir=%s/S/in,userxattr", B);
+    if (mount("overlay", MPT, "overlay", 0, o) == 0 || errno != EACCES) return 4;
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/U,workdir=%s/RW,userxattr", B, B, B);
+    if (mount("overlay", MPT, "overlay", 0, o) == 0) return 5;
+    P(p, sizeof p, "RW/work"); if (lstat(p, &sb) == 0) return 6;
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/U,workdir=%s/W,userxattr", B, B, B);
+    if (mount("overlay", MPT, "overlay", 0, o)) return 7;
+    P(p, sizeof p, "M/secret"); { int fd = open(p, O_RDONLY); if (fd >= 0) { read(fd, b, 1); return 8; } }
+    P(p, sizeof p, "M/dev"); P(q, sizeof q, "M/dev2");
+    if (rename(p, q) == 0) return 9;
+    P(q, sizeof q, "U/dev2"); if (lstat(q, &sb) == 0) return 10;
+    P(q, sizeof q, "U/dev"); if (lstat(q, &sb) == 0) return 11;
+    return 0;
+}
+static void group_Z(const char *tag)
+{
+    char c[NAME_N], p[256], o[2400], l1[256], u[256], w[256]; struct stat sb;
+    UX = 0; OPQ = "trusted.overlay.opaque";
+    build_rw_tree();
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_Z_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    /* 12 x the same lower layer: far beyond 256 bytes, below a page */
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    { size_t n = snprintf(o, sizeof o, "lowerdir=");
+      for (int i = 0; i < 12; i++) n += snprintf(o + n, sizeof o - n, "%s%s/../L1", i ? ":" : "", l1);
+      snprintf(o + n, sizeof o - n, ",upperdir=%s,workdir=%s", u, w);
+      T("long_options", strlen(o) > 256 && mnt(o) == 0 && content_is("M/f", "lower-file")); um(); }
+    /* volatile */
+    RDIR = ",volatile";
+    T("volatile_mount", rw_mount(0) == 0);
+    P(p, sizeof p, "M/v"); { int fd = open(p, O_RDWR | O_CREAT | O_SYNC, 0644);
+      T("volatile_fsync", fd >= 0 && write(fd, "v", 1) == 1 && fsync(fd) == 0 && syncfs(fd) == 0 && content_is("U/v", "v")); if (fd >= 0) close(fd); }
+    um();
+    T("volatile_mark", exists("W/work/incompat/volatile/dirty"));
+    T("volatile_remount_einval", rw_mount(0) == -1 && errno == EINVAL);
+    RDIR = "";
+    T("volatile_plain_remount_einval", rw_mount(0) == -1 && errno == EINVAL);
+    P(p, sizeof p, "W/work/incompat"); rmtree(p);
+    T("volatile_mark_removed", rw_mount(0) == 0 && content_is("M/v", "v")); um();
+    /* metacopy */
+    build_rw_tree();
+    RDIR = ",metacopy=on";
+    T("meta_fcap_lower", mk_fcap("L1/fcm"));
+    T("meta_mount", rw_mount(0) == 0);
+    { struct timespec ts[2] = {{5, 0}, {6, 0}}; P(p, sizeof p, "M/fcm");
+      T("meta_fcap", utimensat(AT_FDCWD, p, ts, 0) == 0 && xattr_is("U/fcm", "trusted.overlay.metacopy", "") && has_fcap("U/fcm"));
+      int fd = open(p, O_WRONLY | O_APPEND);
+      T("meta_fcap_data", fd >= 0 && !xattr_is("U/fcm", "trusted.overlay.metacopy", "") && has_fcap("U/fcm") && content_is("U/fcm", "prog")); if (fd >= 0) close(fd); }
+    P(p, sizeof p, "M/f"); T("meta_chmod", chmod(p, 0600) == 0 && stat(p, &sb) == 0 && (sb.st_mode & 07777) == 0600 && sb.st_size == 10);
+    T("meta_xattr", xattr_is("U/f", "trusted.overlay.metacopy", ""));
+    T("meta_no_data_in_upper", !content_is("U/f", "lower-file"));
+    T("meta_read", content_is("M/f", "lower-file"));
+    { int fd = open(p, O_RDONLY); char *m = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+      T("meta_mmap", m != MAP_FAILED && !memcmp(m, "lower-file", 10)); if (m != MAP_FAILED) munmap(m, 4096); if (fd >= 0) close(fd); }
+    um();
+    T("meta_remount", rw_mount(0) == 0 && content_is("M/f", "lower-file"));
+    { int fd = open(p, O_WRONLY | O_APPEND); T("meta_append", fd >= 0 && write(fd, "+", 1) == 1); if (fd >= 0) close(fd); }
+    T("meta_completed", content_is("M/f", "lower-file+") && content_is("U/f", "lower-file+") && !xattr_is("U/f", "trusted.overlay.metacopy", ""));
+    { char q[256]; P(p, sizeof p, "M/mv"); P(q, sizeof q, "M/mv2");
+      T("meta_rename", chmod(p, 0600) == 0 && rename(p, q) == 0 && content_is("M/mv2", "mv-data") && content_is("U/mv2", "mv-data")); }
+    P(p, sizeof p, "M/t"); T("meta_before_off", chmod(p, 0600) == 0);
+    um(); RDIR = "";
+    { int fd; T("meta_off_refused", rw_mount(0) == 0 && (P(p, sizeof p, "M/t"), fd = open(p, O_RDONLY)) == -1 && errno == EPERM); }
+    um();
+    /* mount namespaces: as root, then as an unprivileged user in a user namespace */
+    build_rw_tree();
+    { int r; pid_t pid = fork(); if (pid == 0) _exit(ns_child(0)); r = k_status(pid); if (r) printf("# ns_root: step %d\n", r); T("ns_root", r == 0); }
+    T("ns_root_not_visible_outside", absent("M/f") && content_is("U/f", "lower-file+"));
+    /* The test directory's parents must let the user through (/home and tmpfs roots do). */
+    build_rw_tree();
+    { const char *own[] = { "U", "W", "L1", "L1/d", "L1/d/x", "L1/f" };
+      for (int i = 0; i < 6; i++) { P(p, sizeof p, own[i]); lchown(p, 1000, 1000); } }
+    { int r; pid_t pid = fork(); if (pid == 0) _exit(ns_child(1000)); r = k_status(pid); if (r) printf("# ns_user: step %d\n", r); T("ns_user", r == 0); }
+    P(p, sizeof p, "U/nf"); T("ns_user_owner", lstat(p, &sb) == 0 && sb.st_uid == 1000);
+    build_rw_tree();
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    { int r = acl_ns(); if (r) printf("# ns_user_acl: step %d\n", r); T("ns_user_acl", r == 0); }
+    build_rw_tree();
+    mkd("S"); mkd("S/in"); mkf("S/in/x", "s"); P(p, sizeof p, "S"); chmod(p, 0700);
+    mkd("RW"); mkf("L1/secret", "s"); P(p, sizeof p, "L1/secret"); chmod(p, 0600);
+    P(p, sizeof p, "L1/dev"); mknod(p, S_IFCHR | 0600, makedev(1, 3));
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    { int r; pid_t pid = fork(); if (pid == 0) _exit(esc_child(1000)); r = k_status(pid); if (r) printf("# ns_escape: step %d\n", r); T("ns_user_no_escape", r == 0); }
+    for (int i = 0; i < 2; i++) {
+        uid_t uid = i ? 1000 : 0;
+        build_rw_tree();
+        mkd("L1/e"); mkd("W2"); mkd("R"); mkd("R/l"); mkd("R/u"); mkd("R/w"); mkf("R/l/x", "rx");
+        const char *own[] = { "U", "W", "R/u", "R/w" };
+        for (int k = 0; k < 4; k++) { P(p, sizeof p, own[k]); lchown(p, uid, uid); }
+        int r; pid_t pid = fork(); if (pid == 0) _exit(layer_child(uid)); r = k_status(pid);
+        if (r) printf("# layer mounts, uid %u: step %d\n", uid, r);
+        T(i ? "ns_user_layer_mounts" : "ns_root_layer_mounts", r == 0);
+        build_rw_tree();
+        const char *dirs[] = { "N1", "N2", "N3", "U2", "W2", "U3", "W3", "U", "W", "L1", "L1/d", "L1/d/x", "L1/f" };
+        for (int k = 0; k < 13; k++) { if (k < 7) mkd(dirs[k]); P(p, sizeof p, dirs[k]); lchown(p, uid, uid); }
+        pid = fork(); if (pid == 0) _exit(stack_child(uid)); r = k_status(pid);
+        if (r) printf("# overlay on overlay, uid %u: step %d\n", uid, r);
+        T(i ? "ns_user_stacked" : "ns_root_stacked", r == 0);
+    }
+    /* mounted inside its own lower directory: a path through the mount point again and again comes to an end */
+    build_rw_tree();
+    mkd("L1/m");
+    { char t[512]; P(t, sizeof t, "L1/m"); snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, w);
+      int ok = mount("overlay", t, "overlay", 0, o) == 0;
+      int k = strlen(t); for (int i = 0; i < 60; i++) { strcpy(t + k, "/m"); k += 2; }
+      T("inside_own_lower", ok && lstat(t, &sb) == -1 && (errno == ENOENT || errno == ELOOP));
+      P(t, sizeof t, "L1/m"); if (ok && umount(t)) umount2(t, MNT_DETACH); }
 #undef T
 }
 
@@ -863,6 +1781,11 @@ static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
     for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); }
+    group_K(tag);
+    group_F(tag);
+    group_W(tag);
+    group_H(tag);
+    group_Z(tag);
     rmtree(B);
 }
 

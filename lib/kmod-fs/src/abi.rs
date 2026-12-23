@@ -311,6 +311,8 @@ kfs_ops! {
     page_mkwrite: fn(usize, u64, u64) -> i32;
     /// (sb): `SuperOps::umount_begin`, umount(2) with MNT_FORCE. Empty: nothing can hang.
     umount_begin: fn(usize);
+    /// (sb, ino) -> st_ino: `SuperOps::stat_ino`, for numbers from `INO_ALIAS` on (memory only). Empty: the number itself.
+    stat_ino: fn(usize, u64) -> u64;
 }
 
 /// `gate` access kinds.
@@ -505,6 +507,13 @@ pub struct KLayer {
     // ---- ABI v5 (size handshake: the kernel writes only `min(size the module set, its own size)` bytes) ----
     /// (ctx, ino, fh, out) -> 0 (`out` set) or 1 (no redirect target for this layer file).
     pub real: Option<extern "C" fn(usize, u64, u64, *mut KRealTarget) -> i32>,
+    // ---- appended (same size handshake) ----
+    /// (ctx, f, arg): run `f(arg)` on this thread with the mounter's credential (`fscore::stack::RunAs`); None = not needed.
+    pub run_as: Option<extern "C" fn(usize, extern "C" fn(usize), usize)>,
+    /// `RunAs::always`.
+    pub run_always: u32,
+    /// `Layer::by_path`; 0 from a kernel that does not know the field.
+    pub by_path: u32,
 }
 
 /// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.
@@ -522,13 +531,20 @@ pub struct KOvlStage {
     /// Layout: bit 0 = redirect_dir=on (create), bit 1 = follow redirects, bit 3 = the field is valid. Bits 2 and 4..31 are
     /// reserved: a module ignores them; with bit 3 clear the whole field is ignored (default: follow, never create).
     pub redir: u32,
+    /// Appended field after `redir` (same handshake: 0 from an older kernel, never read by an older module): `OVL_F_*`.
+    pub flags: u64,
 }
+/// `KOvlStage::flags`: `volatile` (syncs are skipped, the workdir is marked).
+pub const OVL_F_VOLATILE: u64 = 1;
+/// `KOvlStage::flags`: `metacopy=on`.
+pub const OVL_F_METACOPY: u64 = 2;
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
 pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;
 pub type PollWakeFn = unsafe extern "C" fn();
 pub type PollPrepareFn = unsafe extern "C" fn(u64);
 pub type HasSignalFn = unsafe extern "C" fn() -> u32;
+pub type FsWaitFn = unsafe extern "C" fn(Option<extern "C" fn(usize) -> u32>, usize) -> u32;
 pub type CredOfFn = unsafe extern "C" fn(u32, *mut xattr::Cred, usize) -> i32;
 pub type ChrdevRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, u32, u32, *const u8, usize, *const KChrOps, usize) -> i64;
 pub type ChrdevUnregisterFn = unsafe extern "C" fn(i64) -> i32;
@@ -555,6 +571,14 @@ pub mod sys_fsk {
         pub fn kapi_poll_cancel();
         /// Bit 0: the current task has a deliverable signal; bit 1: one that ends its process.
         pub fn kapi_has_signal() -> u32;
+        /// Sleep until `cond(ctx)` is not 0 (1) or a signal the thread will die of is pending (0): the wait of a module's sleeping
+        /// lock. `cond` runs with interrupts off and must not sleep. The caller has entered `KStoreOps::critical`: a thread killed in
+        /// this wait must come back out of it.
+        pub fn kapi_fs_wait_killable(cond: Option<extern "C" fn(usize) -> u32>, ctx: usize) -> u32;
+        /// Every `kapi_fs_wait_killable` looks at its condition again. Any context.
+        pub fn kapi_fs_wait_wake();
+        /// 1 when a signal the current thread will die of is pending (killed, or a default action that ends the process).
+        pub fn kapi_fs_dying() -> u32;
         /// Credentials of `pid` (`vfs_server::cred_of`). `size` = `size_of::<xattr::Cred>()` of the
         /// caller's build; -22 on a mismatch.
         pub fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32;

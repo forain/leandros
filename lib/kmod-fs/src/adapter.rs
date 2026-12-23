@@ -252,6 +252,7 @@ impl SuperOps for ModFs {
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
     fn umount_begin(&self) { if let Some(f) = self.ops.umount_begin { f(self.sb) } }
     fn finish(&self) -> R<()> { match self.ops.finish { None => Ok(()), Some(f) => match f(self.sb) { 0 => Ok(()), r => Err(e(r)) } } }
+    fn stat_ino(&self, ino: Ino) -> u64 { self.ops.stat_ino.map_or(ino.0, |f| f(self.sb, ino.0)) }
     fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
         let mut g = BOUND.lock();
         g.retain(|b| b.0 != self.sb);

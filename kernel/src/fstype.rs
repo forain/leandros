@@ -471,7 +471,8 @@ fn serve_mount_pinned(
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
     let m = Arc::new(ServeMnt { port, dev, fenced, serve: sv, _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
-    vfs_server::register_mount(slot, mp, port, devstr, ty.name(), vfs_server::MountFlags { rdonly: ro, ..fl });
+    // A mount on a hidden superblock root (an overlay of a mount namespace) has the device number its mount nodes print.
+    vfs_server::register_mount_dev(slot, mp, port, devstr, ty.name(), vfs_server::mnt::sb_dev_of_path(mp.as_bytes()), vfs_server::MountFlags { rdonly: ro, ..fl });
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
     // Last, because from here on an umount finds it: one that came before `register_mount` would leave a dead mount registered for good.
     { let mut t = MOUNTS.lock(); t.push(m); drop(place); } // in the room `place` stands for; given back under the same lock
@@ -626,6 +627,13 @@ pub fn serve_port_live(port: u32) -> bool {
 
 /// Run the rest of a lazy unmount, which may have to wait for a daemon, in a thread of its own. False: there is none.
 pub(crate) fn spawn_unmount(f: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn("fs-umount", move || masked(f)).is_some() }
+
+/// Does the Serve mount served on `port` have an open file or a mapping?
+pub fn serve_busy(port: u32) -> bool {
+    crate::syscall::drain_map_holds();
+    let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned();
+    m.map_or(false, |m| m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port))
+}
 
 /// Unmount the Serve mount at `mp` served on `port`; false when another umount was faster.
 fn serve_unmount(mp: &str, port: u32) -> bool {

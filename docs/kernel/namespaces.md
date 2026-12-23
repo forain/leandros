@@ -161,7 +161,7 @@ A mount namespace confines root-run workloads: backing paths are resolved in nam
 ## Limitations and open work
 
 - `NPROC` and inotify limits are charged per kuid, not up the user-namespace tree.
-- `fsopen/fsconfig/fsmount/fspick` are `ENOSYS`; overlayfs is not mountable (only the real-layer helper and pseudo-pid credential layer in `servers/vfs/src/ovl` exist), so containers use the `vfs` storage driver.
+- overlayfs can be mounted in any mount namespace, also by an unprivileged user in a user namespace ([overlay](../design/overlay.md)); podman still uses the `vfs` storage driver by default.
 - `keyctl` is `ENOSYS`; raising a hard `rlimit` is still euid-0 based.
 - `CLONE_NEWTIME` is unsupported.
 

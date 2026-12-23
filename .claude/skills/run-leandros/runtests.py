@@ -123,6 +123,7 @@ Options:
                              kparks   host:kparkstest.py alone
                              podpasta host:podpastatest.py alone (rootless podman on pasta: echo, host wget, -p port-forward, dns, churn, no leaks)
                              podsmoke host:podsmoketest.py alone (root podman run --rm alpine echo hi; skips without the alpine image)
+                             podovl   host:podovltest.py alone (podman --storage-driver overlay, root and rootless: native mount, writes, commit, no leaks)
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke + /bin/gpuprobe gl (needs --gpu virgl|venus)
@@ -571,11 +572,11 @@ OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i
             "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
             "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
 # New objects on an overlay have the modes and ACLs they have on the plain file system, below a directory with a default ACL with
-# a named entry (a), without one (b), and with none.
+# a named entry (a), without one (b), and with none. /home: layers are f2fs itself; /tmp: layers go through the VFS (`VfsFs`).
 # The image has find and diff only in busybox. Each listing has at least 100 lines (4 umasks, 4 directories, 6 objects), so two empty
 # ones do not pass for equal. (The shell has one umask for all of its subshells.)
 OVLMODE = ("find() { /bin/busybox.static find \"$@\"; }; diff() { /bin/busybox.static diff \"$@\"; }; "
-           "bad=0; for B in /home/.ovlmode; do umount $B/M 2>/dev/null; rm -rf $B; mkdir -p $B/L/low $B/U $B/W $B/M $B/P/low; "
+           "bad=0; for B in /home/.ovlmode /tmp/.ovlmode; do umount $B/M 2>/dev/null; rm -rf $B; mkdir -p $B/L/low $B/U $B/W $B/M $B/P/low; "
            "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || bad=99; "
            "for d in $B/P $B/M; do umask 022; mkdir $d/a $d/b; D=system.posix_acl_default; F=ffffffff; "
            "/bin/xattr -W $D 0200000001000700${F}020007000700000004000500${F}10000700${F}20000000$F $d/a || bad=$((bad+1)); "
@@ -600,7 +601,7 @@ SUITES = {
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],
-    "priv": ["/bin/privtest"],
+    "priv": ["/bin/privtest", "/bin/permtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
@@ -662,6 +663,8 @@ SUITES = {
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Privilege checks (credentials, set-id strip, fsuid, rlimits, mounts); was in no suite until lane privfix.
                 "/bin/privtest",
+                # Permission rules on f2fs /home and tmpfs: open, names, times, ACLs, pipes and FIFOs; was in no suite.
+                "/bin/permtest",
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
                 "/bin/epolltest cost",
@@ -890,6 +893,8 @@ SUITES = {
     "kparks": ["host:kparkstest.py"],
     # Root `podman run --rm alpine echo hi` (skips without the LEANDROS_IMAGE_ARCHIVE image).
     "podsmoke": ["host:podsmoketest.py"],
+    # podman on the native overlay driver, root and rootless (needs LEANDROS_IMAGE_ARCHIVE image).
+    "podovl": ["host:podovltest.py"],
     "memfd": ["/bin/memfdtest"],
     "memfdbench": ["/bin/memfdbench"],
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).

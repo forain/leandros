@@ -64,6 +64,8 @@ fn call(pid: u32, tag: u64, a: &[u64]) -> Result<i64, i32> {
     for (i, v) in a.iter().enumerate() {
         m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     }
+    // The depth is checked when an overlay is mounted, but a path can lead from a layer into a mount made below it later.
+    let _nested = sched::fsctx::Nested::enter(super::MAX_DEPTH).ok_or(40)?; // ELOOP
     let _g = super::enter(pid);
     let r = reply_val(&crate::handle_as(&m, pid));
     if r < 0 { Err((-r) as i32) } else { Ok(r) }
@@ -197,6 +199,9 @@ pub fn lchown(pid: u32, path: &[u8], uid: u32, gid: u32) -> Result<(), i32> {
     call(pid, VFS_LCHOWN, &[p(&c), uid as u64, gid as u64]).map(|_| ())
 }
 
+/// The file ids `pid` creates with.
+pub fn ids(pid: u32) -> (u32, u32) { let c = crate::cred_of(pid); (c.euid, c.egid) }
+
 /// Set atime/mtime (sec, nsec each) without following a final symlink.
 pub fn utimens(pid: u32, path: &[u8], at: (i64, i64), mt: (i64, i64)) -> Result<(), i32> {
     let c = cz(path);
@@ -259,8 +264,8 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 // Selftest mount ids: far from anything a real overlay mount will use.
-const ST_ROOT: u32 = 0xFFF0;
-const ST_USER: u32 = 0xFFF1;
+const ST_ROOT: u32 = 0x0FFF_FFF0;
+const ST_USER: u32 = 0x0FFF_FFF1;
 
 fn run_base(out: &mut Vec<u8>, base: &[u8], tag: &str) {
     let rp = super::pseudo_pid(ST_ROOT);

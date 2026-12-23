@@ -617,6 +617,8 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
                 if !is_self { if full != b"/" { full.push(b'/'); } full.extend_from_slice(name); }
                 Ev { wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
             } else {
+                // Only fanotify says that what moved is a directory (Linux `inotify_handle_inode_event`).
+                let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask };
                 Ev { wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
             };
             let changed = push(i, ev);
@@ -659,7 +661,8 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             let w = i.watches.remove(p);
             track(w.mask, 0);
             let ifan = i.fan;
-            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { wd, mask: IN_DELETE_SELF | if isdir { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
+            // As with IN_MOVE_SELF only fanotify hears that it was a directory (Linux `inotify_handle_inode_event`).
+            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
             push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
             let ch = i.charge.clone();
@@ -672,20 +675,27 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     wake(&keys);
 }
 
+/// Where `p` is after `old` was renamed to `new` (`exchange`: and `new` to `old`); None when it did not move.
+fn moved_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8>> {
+    let to = |from: &[u8], to: &[u8]| {
+        let rest = p.strip_prefix(from)?;
+        (rest.is_empty() || rest[0] == b'/').then(|| [to, rest].concat())
+    };
+    to(old, new).or_else(|| if exchange { to(new, old) } else { None })
+}
+
 /// `old` (a file or directory) was renamed to `new`: every watch on it or
 /// below it keeps following (design §2.2), and so do the open-file notes.
-pub fn renamed(old: &[u8], new: &[u8]) {
-    notes_renamed(old, new);
+/// `exchange`: `new` became `old` in the same step.
+pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
+    notes_renamed(old, new, exchange);
     if !armed() { return; }
     let mut st = STATE.lock();
     let st = &mut *st;
     let mut moves: Vec<(u32, i32, Wk, Wk)> = Vec::new();
     for (&inst, i) in st.insts.iter_mut() {
         for w in i.watches.iter_mut() {
-            let hit = w.path == old || (w.path.len() > old.len() && w.path.starts_with(old) && w.path[old.len()] == b'/');
-            if !hit { continue; }
-            let mut np = new.to_vec();
-            np.extend_from_slice(&w.path[old.len()..]);
+            let Some(np) = moved_path(&w.path, old, new, exchange) else { continue };
             let nh = fnv(&np);
             let ok = w.k();
             w.path = np;
@@ -799,13 +809,10 @@ pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
     any
 }
 
-fn notes_renamed(old: &[u8], new: &[u8]) {
+fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
     let mut ns = NOTES.lock();
     for n in ns.values_mut() {
-        let hit = n.path == old || (n.path.len() > old.len() && n.path.starts_with(old) && n.path[old.len()] == b'/');
-        if !hit { continue; }
-        let mut np = new.to_vec();
-        np.extend_from_slice(&n.path[old.len()..]);
+        let Some(np) = moved_path(&n.path, old, new, exchange) else { continue };
         n.hash = fnv(&np);
         n.phash = split(&np).map_or(0, |(p, _)| fnv(p));
         n.path = np;

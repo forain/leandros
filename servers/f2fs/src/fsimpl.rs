@@ -69,6 +69,12 @@ impl F2fsFs {
     }
 }
 
+/// A stacking mount creates with its caller's fsuid and fsgid and the mounter's other rights: there `Cx` has the ids and the
+/// pid names the rights (Linux `ovl_setup_cred_for_create`).
+fn create_ids(ms: &mut MountState, cx: &Cx) {
+    if cx.pid >= fscore::types::CX_STACK_PID { ms.cred.euid = cx.fsuid; ms.cred.egid = cx.fsgid; }
+}
+
 fn i32_of(i: Ino) -> R<u32> { if i.0 == 0 || i.0 > u32::MAX as u64 { Err(X_ESTALE) } else { Ok(i.0 as u32) } }
 /// An old-style negative errno.
 fn eneg(e: i32) -> E { Errno(-e) }
@@ -257,6 +263,21 @@ fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<
     Ok(())
 }
 
+/// Record in inode `ino` the name it now has (`i_pino`, `i_name`).
+fn note_name(ms: &mut MountState, ino: u32, dir: u32, name: &[u8]) {
+    let a = nat_lookup(ms, ino);
+    if a == 0 { return; }
+    let b = ms.cache.get_mut(ms.dev, a as u64);
+    let nl = name.len().min(255);
+    w32(b, 84, dir);
+    w32(b, INO_NAMELEN, nl as u32);
+    b[INO_NAME..INO_NAME + 255].fill(0);
+    b[INO_NAME..INO_NAME + nl].copy_from_slice(&name[..nl]);
+}
+
+/// The renameat2 flags this file system has: NOREPLACE or EXCHANGE.
+fn flags_ok(f: RenameFlags) -> bool { matches!(f.0, 0 | RenameFlags::NOREPLACE | RenameFlags::EXCHANGE) }
+
 fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R<()> {
     if nn.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
     let ino = dir_lookup(ms, op, on);
@@ -298,17 +319,7 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
     let ftype = { let m = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_mode(b) }; dt_of_mode(m) };
     if !dir_add_entry(ms, np, nn, ino, ftype) { return Err(X_ENOSPC); }
     dir_remove_entry(ms, op, on);
-    {
-        let a = nat_lookup(ms, ino);
-        if a != 0 {
-            let b = ms.cache.get_mut(ms.dev, a as u64);
-            let nl = nn.len().min(255);
-            w32(b, 84, np);
-            w32(b, INO_NAMELEN, nl as u32);
-            b[INO_NAME..INO_NAME + 255].fill(0);
-            b[INO_NAME..INO_NAME + nl].copy_from_slice(&nn[..nl]);
-        }
-    }
+    note_name(ms, ino, np, nn);
     if is_dir && np != op {
         dir_remove_entry(ms, ino, b"..");
         dir_add_entry(ms, ino, b"..", np, DT_DIR);
@@ -318,6 +329,66 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
     durable::ns_note(ms, ino, false);
     namespace_changed(ms);
     Ok(())
+}
+
+/// Is directory `dir` the directory `top`, or somewhere below it? (`..` up to the root.)
+fn is_under(ms: &mut MountState, dir: u32, top: u32) -> R<bool> {
+    let mut d = dir;
+    for _ in 0..PATH_DEPTH_MAX {
+        if d == top { return Ok(true); }
+        if d == ms.sb.root_ino { return Ok(false); }
+        d = dir_lookup(ms, d, b"..");
+        if d == 0 { break; }
+    }
+    Err(X_EIO) // no way up to the root: a damaged tree
+}
+/// More components than a path of any use has; a loop in a damaged tree ends here.
+const PATH_DEPTH_MAX: usize = 1 << 16;
+
+/// RENAME_EXCHANGE (Linux `f2fs_cross_rename`): `op/on` and `np/nn` name each other's inode afterwards. All of it is done
+/// under the mount lock and so is in one checkpoint: after a crash either both names have changed or none. The entries are
+/// changed where they are, which takes no block and works on a full volume.
+fn exchange_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R<()> {
+    let (a, b) = (dir_lookup(ms, op, on), dir_lookup(ms, np, nn));
+    if a == 0 || b == 0 { return Err(X_ENOENT); }
+    if a == b { return Ok(()); } // two names of one file
+    if (iflags_of(ms, op) | iflags_of(ms, np)) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { return Err(X_EPERM); }
+    check_not_frozen(ms, a).map_err(eneg)?;
+    check_not_frozen(ms, b).map_err(eneg)?;
+    let (adt, bdt) = (dt_of_ino(ms, a)?, dt_of_ino(ms, b)?);
+    let (adir, bdir) = (adt == DT_DIR, bdt == DT_DIR);
+    let across = op != np;
+    // What can fail comes first: nothing is undone below.
+    if across {
+        if adir && is_under(ms, np, a)? || bdir && is_under(ms, op, b)? { return Err(X_EINVAL); }
+        if adir && dir_lookup(ms, a, b"..") == 0 || bdir && dir_lookup(ms, b, b"..") == 0 { return Err(X_EIO); }
+    }
+    if !dir_set_entry(ms, op, on, b, bdt) { return Err(X_EIO); }
+    if !dir_set_entry(ms, np, nn, a, adt) {
+        dir_set_entry(ms, op, on, a, adt);
+        return Err(X_EIO);
+    }
+    note_name(ms, a, np, nn);
+    note_name(ms, b, op, on);
+    if across {
+        if adir { dir_set_entry(ms, a, b"..", np, DT_DIR); }
+        if bdir { dir_set_entry(ms, b, b"..", op, DT_DIR); }
+        // A directory for a directory leaves both counts as they are.
+        if adir != bdir {
+            let (less, more) = if adir { (op, np) } else { (np, op) };
+            dir_links_adj(ms, less, -1);
+            dir_links_adj(ms, more, 1);
+        }
+    }
+    durable::ns_note(ms, a, false);
+    durable::ns_note(ms, b, false);
+    namespace_changed(ms);
+    Ok(())
+}
+fn dt_of_ino(ms: &mut MountState, ino: u32) -> R<u8> {
+    let a = nat_lookup(ms, ino);
+    if a == 0 { return Err(X_EIO); }
+    Ok(dt_of_mode(inode_mode(ms.cache.read(ms.dev, a as u64))))
 }
 
 /// ftruncate/O_TRUNC/truncate(2) core by inode (the descriptor checks are `Serve`'s).
@@ -555,6 +626,7 @@ impl fscore::InodeOps for F2fsFs {
     fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
         let d = i32_of(dir)?;
         self.wr(cx.pid, |ms| {
+            create_ids(ms, cx);
             let ino = mk_node(ms, d, name, &n, mode)?;
             let e = entry_of(ms, ino)?;
             Ok((e, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
@@ -569,6 +641,7 @@ impl fscore::InodeOps for F2fsFs {
         let fl = (flags & !(O_CREAT as u32 | O_EXCL as u32)) as u64;
         let pid = cx.pid;
         let (e, slot, pa) = self.wr(pid, |ms| {
+            create_ids(ms, cx);
             let ino = mk_node(ms, d, name, &NewNode::Reg, mode)?;
             let e = entry_of(ms, ino)?;
             let slot = open_slot(ms, ino, fl, None, false)?;
@@ -617,19 +690,19 @@ impl fscore::InodeOps for F2fsFs {
         })
     }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
-        if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
+        if !flags_ok(f) { return Err(X_EINVAL); }
         let (o, n) = (i32_of(od)?, i32_of(nd)?);
         self.wr(cx.pid, |ms| {
             if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
-            rename_core(ms, o, on, n, nn)
+            if f.has(RenameFlags::EXCHANGE) { exchange_core(ms, o, on, n, nn) } else { rename_core(ms, o, on, n, nn) }
         })
     }
     fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
-        if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
+        if !flags_ok(f) { return Err(X_EINVAL); }
         let (o, n) = (i32_of(od)?, i32_of(nd)?);
         self.wr(cx.pid, |ms| {
             if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
-            rename_core(ms, o, on, n, nn)?;
+            if f.has(RenameFlags::EXCHANGE) { exchange_core(ms, o, on, n, nn)?; } else { rename_core(ms, o, on, n, nn)?; }
             Ok(PostAttrs { dir: attr_of(ms, o).ok(), dir2: if n != o { attr_of(ms, n).ok() } else { None }, victim: None })
         })
     }

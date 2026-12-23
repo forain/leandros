@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ino(pub u64);
+/// From here on a number may be a node's name inside the kernel only: what `stat` shows is `SuperOps::stat_ino`.
+pub const INO_ALIAS: u64 = 0xff << 56;
 /// Inode generation: a handle with a stale generation is ESTALE.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -316,6 +318,9 @@ impl Default for Cx {
 /// `file_remove_privs` -> `notify_change` as the kernel): a `setattr` carrying it applies the mode without
 /// the caller's chmod permission checks (the writer is not the owner, and need not be).
 pub const CX_KILLPRIV: u32 = 1;
+/// A `Cx::pid` from here on is no task but a stacking mount: it names the credential registered for that mount
+/// (`vfs::ovl`). Scheduler pids stay below 4194304.
+pub const CX_STACK_PID: u32 = 0x7000_0000;
 const _: () = assert!(core::mem::size_of::<Cx>() == 160 && core::mem::align_of::<Cx>() == 8);
 impl Cx {
     pub fn root() -> Cx { Cx { caps: u64::MAX, ..Cx::default() } }

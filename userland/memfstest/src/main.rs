@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
 }
 use nr::*;
 
@@ -419,6 +419,90 @@ unsafe fn tmpfile_link() {
     unlinkp(b"/tmp/memfsmnt/linked\0");
 }
 
+/// "<pre><n>\0".
+fn numbered(pre: &[u8], n: u64) -> [u8; 96] {
+    let mut p = [0u8; 96];
+    p[..pre.len()].copy_from_slice(pre);
+    let (mut t, mut i, mut v) = ([0u8; 20], 20, n);
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    p[pre.len()..pre.len() + 20 - i].copy_from_slice(&t[i..]);
+    p
+}
+
+/// An unnamed file is reached through its descriptor only: what the descriptor reports as path opens and links nothing.
+/// "/proc/<pid>/fd/<fd>\0".
+fn far_fd(pid: u64, fd: u64) -> [u8; 96] {
+    let mut p = numbered(b"/proc/", pid);
+    let n = p.iter().position(|&c| c == 0).unwrap();
+    p[n..n + 4].copy_from_slice(b"/fd/");
+    numbered(&{ let mut q = [0u8; 96]; q[..n + 4].copy_from_slice(&p[..n + 4]); q }[..n + 4], fd)
+}
+
+unsafe fn tmpfile_no_name() {
+    const D: &[u8] = b"/tmp/memfsmnt/open\0"; const P: &[u8] = b"/tmp/memfsmnt/priv\0";
+    mkdir(D, 0o777); syscall4(FCHMODAT, AT_FDCWD, D.as_ptr() as usize, 0o1777, 0);
+    mkdir(P, 0o700);
+    for (dir, pre, refused, linked) in [(D, &b"/tmp/memfsmnt/open/#tmpfile:"[..], &b"o_tmpfile_not_found_by_path"[..], &b"o_tmpfile_link_is_the_own_file"[..]),
+                                        (P, &b"/tmp/memfsmnt/priv/#tmpfile:"[..], &b"o_tmpfile_not_found_by_path_private"[..], &b""[..])] {
+        let fd = syscall4(OPENAT, AT_FDCWD, dir.as_ptr() as usize, O_TMPFILE | O_RDWR, 0o666);
+        if fd < 0 { skip(refused); continue; }
+        pwr(fd, b"unnamed", 0);
+        let link = numbered(b"/proc/self/fd/", fd as u64);
+        syscall4(FCHMODAT, AT_FDCWD, link.as_ptr() as usize, 0o666, 0);
+        let mut st = [0u8; 256];
+        syscall4(NEWFSTATAT, fd as usize, b"\0".as_ptr() as usize, st.as_mut_ptr() as usize, 0x1000);
+        let name = numbered(pre, u64::from_le_bytes(st[8..16].try_into().unwrap()));
+        let pid = fork();
+        if pid == 0 {
+            syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+            let no = |r: isize| r == -2 || r == -13;
+            if !no(openp(&name, O_RDWR, 0)) { exit(1); }
+            let to = b"/tmp/memfsmnt/open/taken\0";
+            if !no(syscall5(LINKAT, AT_FDCWD, name.as_ptr() as usize, AT_FDCWD, to.as_ptr() as usize, 0)) { exit(2); }
+            if stat(to).is_some() { exit(3); }
+            if linked.is_empty() { exit(0); }
+            // A file of our own that is called the same: its descriptor links that file, not the unnamed one.
+            let own = openp(&name, O_CREAT | O_RDWR, 0o600);
+            if own < 0 || pwr(own, b"mine", 0) != 4 { exit(4); }
+            if syscall5(LINKAT, own as usize, b"\0".as_ptr() as usize, AT_FDCWD, to.as_ptr() as usize, 0x1000) != 0 { exit(5); }
+            let g = openp(to, O_RDONLY, 0);
+            let mut b = [0u8; 8];
+            if g < 0 || prd(g, &mut b, 0) != 4 || &b[..4] != b"mine" { exit(6); }
+            exit(0);
+        }
+        let st = waitst(pid);
+        let code = (st >> 8) & 0xff;
+        if code != 0 { note(b"tmpfile_no_name_step", code as i64); }
+        verdict(refused, sig_of(st) == 0 && (code == 0 || code > 3));
+        if !linked.is_empty() { verdict(linked, st == 0); }
+        // Another process of the same user links it through /proc/<pid>/fd; a user who may not look there does not.
+        if !linked.is_empty() {
+            let far = far_fd(syscall3(GETPID, 0, 0, 0) as u64, fd as u64);
+            for (uid, want, to, name) in [(1000usize, -13isize, &b"/tmp/memfsmnt/open/far1\0"[..], &b"o_tmpfile_link_of_a_foreign_process_refused"[..]),
+                                          (0, 0, b"/tmp/memfsmnt/open/far0\0", b"o_tmpfile_link_through_another_process")] {
+                let pid = fork();
+                if pid == 0 {
+                    closef(fd);
+                    if uid != 0 { syscall3(SETGID, uid, 0, 0); syscall3(SETUID, uid, 0, 0); }
+                    let r = syscall5(LINKAT, AT_FDCWD, far.as_ptr() as usize, AT_FDCWD, to.as_ptr() as usize, 0x400);
+                    exit(if r == want && stat(to).is_some() == (want == 0) { 0 } else { 1 });
+                }
+                verdict(name, waitst(pid) == 0);
+                unlinkp(to);
+            }
+        }
+        // The owner opens it again through the descriptor.
+        let g = openp(&link, O_RDONLY, 0);
+        let mut b = [0u8; 8];
+        verdict(b"o_tmpfile_reopen_by_descriptor", g >= 0 && prd(g, &mut b, 0) == 7 && &b[..7] == b"unnamed");
+        if g >= 0 { closef(g); }
+        closef(fd);
+        unlinkp(&name); unlinkp(b"/tmp/memfsmnt/open/taken\0");
+    }
+    syscall3(UNLINKAT, AT_FDCWD, D.as_ptr() as usize, 0x200);
+    syscall3(UNLINKAT, AT_FDCWD, P.as_ptr() as usize, 0x200);
+}
+
 unsafe fn punch_frees() {
     mkdir(M2, 0o755);
     if mnt(b"tmpfs\0", M2, b"size=4m\0") != 0 { verdict(b"punch_mount", false); return; }
@@ -627,6 +711,69 @@ unsafe fn setgid_strip() {
     umnt(M2);
 }
 
+/// After a chown the file has no set-id bit, whatever its owner sets while the call runs: once root owns it, that user's
+/// chmod is refused, so nothing can bring a bit back before the look at the mode.
+unsafe fn chown_vs_chmod() {
+    if !fresh(b"\0") { verdict(b"chown_chmod_mount", false); return; }
+    let p = b"/tmp/memfsmnt2/c\0";
+    let own = |u: usize| syscall5(FCHOWNAT, AT_FDCWD, p.as_ptr() as usize, u, u, 0);
+    closef(openp(p, O_CREAT | O_RDWR, 0o755));
+    verdict(b"chown_drops_filecap", setx(p, b"security.capability\0", &[1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0) == 0
+            && own(1000) == 0 && getx(p, b"security.capability\0", &mut [0u8; 32]) == -61);
+    let pid = fork();
+    if pid == 0 {
+        syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+        loop { syscall4(FCHMODAT, AT_FDCWD, p.as_ptr() as usize, 0o6755, 0); }
+    }
+    let (mut set, mut bad) = (0i64, 0i64);
+    for _ in 0..20000 {
+        if stat(p).is_some_and(|s| s.0 & 0o6000 != 0) { set += 1; }
+        if own(0) != 0 || stat(p).map_or(true, |s| s.0 & 0o6000 != 0) { bad += 1; }
+        if own(1000) != 0 { bad += 1; }
+    }
+    if pid > 0 { syscall3(KILL, pid as usize, 9, 0); }
+    waitst(pid);
+    note(b"rounds with the bits set before the chown", set);
+    if bad != 0 { note(b"bits left after it", bad); }
+    verdict(b"chown_vs_chmod_drops_setid", pid > 0 && set > 0 && bad == 0);
+    umnt(M2);
+}
+
+/// An overlay with its upper layer on tmpfs: a copy-up keeps owner, set-id bits and file capabilities, and a user's new file
+/// has the set-id bit that was asked for.
+unsafe fn overlay_upper() {
+    if !fresh(b"\0") { verdict(b"overlay_upper_mount", false); return; }
+    for d in [&b"/tmp/memfsmnt2/l\0"[..], b"/tmp/memfsmnt2/u\0", b"/tmp/memfsmnt2/w\0", b"/tmp/memfsmnt2/m\0"] { mkdir(d, 0o755); }
+    syscall4(FCHMODAT, AT_FDCWD, b"/tmp/memfsmnt2/u\0".as_ptr() as usize, 0o777, 0);
+    let (lf, mf) = (b"/tmp/memfsmnt2/l/f\0", b"/tmp/memfsmnt2/m/f\0");
+    let cap = [1u8, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    closef(openp(lf, O_CREAT | O_RDWR, 0o755));
+    syscall5(FCHOWNAT, AT_FDCWD, lf.as_ptr() as usize, 1000, 1000, 0);
+    syscall4(FCHMODAT, AT_FDCWD, lf.as_ptr() as usize, 0o4755, 0);
+    let set = setx(lf, b"security.capability\0", &cap, 0) == 0;
+    let r = syscall5(MOUNT, b"overlay\0".as_ptr() as usize, b"/tmp/memfsmnt2/m\0".as_ptr() as usize, b"overlay\0".as_ptr() as usize, 0,
+                     b"lowerdir=/tmp/memfsmnt2/l,upperdir=/tmp/memfsmnt2/u,workdir=/tmp/memfsmnt2/w\0".as_ptr() as usize);
+    verdict(b"overlay_upper_mount", r == 0 && set);
+    if r == 0 {
+        // A new user attribute copies the file up and changes nothing else.
+        let up = setx(mf, b"user.x\0", b"y", 0) == 0;
+        let mut v = [0u8; 32];
+        let kept = getx(b"/tmp/memfsmnt2/u/f\0", b"security.capability\0", &mut v) == 20 && v[..20] == cap;
+        verdict(b"overlay_copy_up_keeps_filecap", up && kept);
+        verdict(b"overlay_copy_up_keeps_setid", stat(b"/tmp/memfsmnt2/u/f\0").is_some_and(|s| s.0 & 0o7777 == 0o4755));
+        let pid = fork();
+        if pid == 0 {
+            syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+            let n = b"/tmp/memfsmnt2/m/n\0";
+            if openp(n, O_CREAT | O_EXCL | O_RDWR, 0o4711) < 0 { exit(2); }
+            exit(if stat(n).is_some_and(|s| s.0 & 0o7777 == 0o4711) { 0 } else { 1 });
+        }
+        verdict(b"overlay_user_creates_setid", waitst(pid) == 0);
+        umnt(b"/tmp/memfsmnt2/m\0");
+    }
+    umnt(M2);
+}
+
 unsafe fn xattr_budget() {
     if !fresh(b"nr_inodes=4\0") { verdict(b"xattr_budget_mount", false); return; }
     let fd = openp(b"/tmp/memfsmnt2/x\0", O_CREAT | O_RDWR, 0o644);
@@ -794,11 +941,12 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
     rename_flags();
     mmap_coherence();
     tmpfile_link();
+    tmpfile_no_name();
     if MEMFS {
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_vs_chmod(); overlay_upper(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }

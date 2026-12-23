@@ -109,3 +109,81 @@ fn the_work_directory_has_no_acl() {
     OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
     assert_eq!((get_acl(&*up, work, "default"), get_acl(&*up, work, "access")), (None, None));
 }
+
+/// A RamFs that answers `err` when the attribute `name` is set (`get`: when it is read).
+struct Refusing { ram: Arc<RamFs>, name: &'static [u8], get: bool, err: Errno }
+impl SuperOps for Refusing {
+    fn info(&self) -> FsInfo { self.ram.info() }
+    fn root(&self) -> Ino { self.ram.root() }
+    fn statfs(&self) -> R<StatFs> { self.ram.statfs() }
+    fn sync_fs(&self, w: bool) -> R<()> { self.ram.sync_fs(w) }
+    fn iget(&self, i: Ino, g: Gen) -> R<Attr> { self.ram.iget(i, g) }
+}
+impl InodeOps for Refusing {
+    fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.ram.lookup(d, n, cx) }
+    fn getattr(&self, i: Ino) -> R<Attr> { self.ram.getattr(i) }
+    fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.ram.setattr(i, s, cx) }
+    fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.ram.readdir(d, c, p, s) }
+    fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.ram.readlink(i, o) }
+    fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.ram.create(d, n, k, m, cx) }
+    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.ram.link(i, d, n, cx) }
+    fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> { self.ram.unlink(d, n, r, cx) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.ram.rename(od, on, nd, nn, f, cx) }
+    fn xattr_get(&self, i: Ino, ns: XattrNs, n: &[u8], o: &mut Vec<u8>) -> R<usize> {
+        if self.get && n == self.name { return Err(self.err); }
+        self.ram.xattr_get(i, ns, n, o)
+    }
+    fn xattr_set(&self, i: Ino, ns: XattrNs, n: &[u8], v: &[u8], f: u32) -> R<()> {
+        if !self.get && n == self.name { return Err(self.err); }
+        self.ram.xattr_set(i, ns, n, v, f)
+    }
+    fn xattr_list(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.ram.xattr_list(i, o) }
+    fn xattr_remove(&self, i: Ino, ns: XattrNs, n: &[u8]) -> R<()> { self.ram.xattr_remove(i, ns, n) }
+}
+impl FileOps for Refusing { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.ram.fsync(i, f, d) } }
+impl AddressSpaceOps for Refusing {}
+
+/// chmod through the overlay of a lower file with `ns`.`name`, where the lower (`get`) or the upper layer refuses the attribute.
+/// The result, and whether the file is in the upper layer afterwards.
+fn copy_up_with(ns: XattrNs, name: &'static [u8], get: bool, err: Errno) -> (R<()>, bool) {
+    let (up, lo) = (RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let f = mk(&lo, lo.root(), "f", NewNode::Reg);
+    lo.xattr_set(f, ns, name, b"value", 0).unwrap();
+    let wrap = |ram: &Arc<RamFs>, on: bool| Arc::new(Refusing { ram: ram.clone(), name: if on { name } else { b"-" }, get, err });
+    let (u, l) = (wrap(&up, !get), wrap(&lo, get));
+    let o = OvlFs::new_rw(vec![Layer::new(u.clone(), up.root()), Layer::new(l, lo.root())], false, cx(), Layer::new(u, w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+    let e = lk(&o, o.root(), "f").unwrap();
+    let r = o.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).map(|_| ());
+    let copied = up.lookup(up.root(), b"f", &cx()).is_ok();
+    let now = o.getattr(e.ino).unwrap().mode & 0o7777;
+    assert_eq!(now, if copied { 0o600 } else { 0o644 });
+    assert_eq!(copied, r.is_ok());
+    // nothing is left in the workdir
+    let work = up.lookup(w, b"work", &cx()).unwrap().ino;
+    let mut n = Count(0);
+    up.readdir(work, 0, false, &mut n).unwrap();
+    assert_eq!(n.0, 0);
+    (r, copied)
+}
+struct Count(u32);
+impl DirSink for Count {
+    fn push(&mut self, name: &[u8], _i: Ino, _k: DirKind, _n: u64, _p: Option<Entry>) -> bool { if name != b"." && name != b".." { self.0 += 1; } true }
+}
+
+#[test]
+fn copy_up_keeps_what_guards_a_file_or_fails() {
+    for get in [false, true] {
+        for err in [EOPNOTSUPP, EPERM, EIO, ENOSPC] {
+            for (ns, n) in [(XattrNs::System, &b"posix_acl_access"[..]), (XattrNs::System, b"posix_acl_default"), (XattrNs::Security, b"capability")] {
+                // (a mounter in a user namespace may read file capabilities and not write them: the copy has none)
+                let want = if ns == XattrNs::Security && !get && err == EPERM { (Ok(()), true) } else { (Err(err), false) };
+                assert_eq!(copy_up_with(ns, n, get, err), want);
+            }
+        }
+        for err in [EOPNOTSUPP, EPERM] { assert_eq!(copy_up_with(XattrNs::User, b"note", get, err), (Ok(()), true)); }
+        for err in [EIO, ENOSPC] { assert_eq!(copy_up_with(XattrNs::User, b"note", get, err), (Err(err), false)); }
+    }
+    // gone between the list and the read
+    assert_eq!(copy_up_with(XattrNs::System, b"posix_acl_access", true, ENODATA), (Ok(()), true));
+}
