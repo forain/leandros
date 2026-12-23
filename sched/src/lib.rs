@@ -9445,9 +9445,17 @@ const NAPPING: u64 = 1 << 63;
 
 /// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat), a nap that is not over included.
 pub fn cpu_idle_ns(cpu: usize) -> u64 {
-    let v = CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed);
-    if v & NAPPING == 0 { return v; }
-    let now = monotonic_ns();
+    let acc = &CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)];
+    let mut v = acc.load(Ordering::Acquire);
+    let now = loop {
+        if v & NAPPING == 0 { return v; }
+        let now = monotonic_ns();
+        // The nap must still be on after the clock was read, or time after its end would count.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let w = acc.load(Ordering::Acquire);
+        if w == v { break now; }
+        v = w;
+    };
     let sum = v.wrapping_add(now) & !NAPPING;
     // More than there was time for: the first nap began after `now` by the clock of that CPU.
     if sum > now { 0 } else { sum }
