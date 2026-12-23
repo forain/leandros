@@ -12,6 +12,7 @@ const MAX_INDEX_BLOCKS: usize = 4096;
 const MFT_VOLUME: u64 = 3;
 const MFT_ROOT: u64 = 5;
 const AT_ATTRIBUTE_LIST: u32 = 0x20;
+const AT_VOLUME_NAME: u32 = 0x60;
 const AT_VOLUME_INFORMATION: u32 = 0x70;
 const AT_DATA: u32 = 0x80;
 const AT_INDEX_ROOT: u32 = 0x90;
@@ -46,8 +47,10 @@ pub enum Hibernation {
     OtherVolume,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct State {
+    /// The volume's name, empty when it has none.
+    pub label: String,
     pub dirty: bool,
     pub hibernation: Hibernation,
     /// A Windows is installed on the volume: the root directory has the two directories its setup makes.
@@ -272,6 +275,14 @@ impl<'a, F: Read + Seek> Vol<'a, F> {
         Ok(u16_at(a.value()?, 10)? & (VOLUME_IS_DIRTY | VOLUME_CHKDSK_UNDERWAY) != 0)
     }
 
+    fn label(&mut self) -> Result<String, String> {
+        let rec = self.mft_record(MFT_VOLUME)?;
+        let list = attrs(&rec)?;
+        let Some(a) = list.iter().find(|a| a.kind == AT_VOLUME_NAME && !a.non_resident()) else { return Ok(String::new()) };
+        let units: Vec<u16> = a.value()?.chunks_exact(2).take(128).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Ok(String::from_utf16_lossy(&units).chars().filter(|c| !c.is_control() && *c != '"').collect())
+    }
+
     /// File number of `name` in the root directory. Walks the whole index tree, so the volume's
     /// own collation table is not needed.
     fn find_in_root(&mut self, name: &str) -> Result<Option<u64>, String> {
@@ -362,7 +373,8 @@ fn scan_node(b: &[u8], hdr: usize, name: &str, todo: &mut Vec<u64>) -> Result<Op
 pub fn state<F: Read + Seek>(f: &mut F, base: u64, len: u64) -> Result<State, String> {
     let mut v = Vol::open(f, base, len)?;
     let windows = v.find_in_root("Windows")?.is_some() && v.find_in_root("Program Files")?.is_some();
-    Ok(State { dirty: v.dirty()?, hibernation: v.hibernation()?, windows })
+    let label = v.label().unwrap_or_default(); // only for the person to read
+    Ok(State { label, dirty: v.dirty()?, hibernation: v.hibernation()?, windows })
 }
 
 #[cfg(test)]
@@ -492,7 +504,8 @@ pub(crate) mod testimg {
         vi[8] = 3;
         vi[9] = 1;
         vi[10..12].copy_from_slice(&s.vol_flags.to_le_bytes());
-        put(3, record(&[attr(0x70, "", Some(&vi), None)]));
+        let name: Vec<u8> = "Disk C".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        put(3, record(&[attr(0x60, "", Some(&name), None), attr(0x70, "", Some(&vi), None)]));
         let hib = |c| entry(6, "hiberfil.sys", c);
         let mut top = vec![entry(4, "Windows", None)];
         if !s.data {
@@ -564,7 +577,7 @@ mod tests {
     #[test]
     fn clean_and_dirty() {
         let s = st(&Spec::default()).unwrap();
-        assert!(!s.dirty && s.hibernation == Hibernation::No && s.windows);
+        assert!(!s.dirty && s.hibernation == Hibernation::No && s.windows && s.label == "Disk C");
         assert!(!st(&Spec { data: true, ..Default::default() }).unwrap().windows);
         assert!(st(&Spec { vol_flags: 1, ..Default::default() }).unwrap().dirty);
         assert!(st(&Spec { vol_flags: 0x4000, ..Default::default() }).unwrap().dirty);

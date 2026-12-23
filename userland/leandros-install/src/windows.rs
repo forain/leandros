@@ -20,15 +20,17 @@ const SPACES_TYPE: [u8; 16] = gpt::guid_le(0xE75CAF8F, 0xF680, 0x4CEE, [0xAF, 0x
 pub const BOOTMGR: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
 
 /// Result of looking at every Windows partition of a disk.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Check {
     /// NTFS volumes that are clean and not hibernated.
     pub clean: usize,
-    /// How many of them have an installed Windows.
-    pub systems: usize,
+    /// Those of them that have an installed Windows, for the person to recognise.
+    pub systems: Vec<String>,
     /// Reasons not to install, one sentence each.
     pub problems: Vec<String>,
 }
+
+fn size_text(b: u64) -> String { if b >= 1 << 30 { format!("{} GiB", b >> 30) } else { format!("{} MiB", b >> 20) } }
 
 pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
     let mut c = Check::default();
@@ -40,8 +42,13 @@ pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
             c.problems.push(format!("{p} belongs to Windows Storage Spaces (not supported)"));
         } else if e.ptype == BASIC_DATA_TYPE {
             let (base, len) = (e.first * g.ss, (e.last - e.first + 1) * g.ss);
-            match volume(disk, base, len) {
-                Ok(Some(windows)) => { c.clean += 1; c.systems += windows as usize }
+            let (label, r) = volume(disk, base, len);
+            let p = if label.is_empty() { format!("{p} ({})", size_text(len)) } else { format!("{p} \"{label}\" ({})", size_text(len)) };
+            match r {
+                Ok(Some(windows)) => {
+                    c.clean += 1;
+                    if windows { c.systems.push(p) }
+                }
                 Ok(None) => {}
                 Err(m) => c.problems.push(format!("{p}: {m}")),
             }
@@ -54,11 +61,13 @@ pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
 #[derive(Debug, PartialEq)]
 pub enum Verdict { NotApplicable(String), Pass(String), Refuse(String) }
 
-/// `target`: the disk to install on. `esp`: does an ESP of it hold Windows' boot manager? That Windows may live on another
-/// disk, so then `others` counts too: every other disk by name, or why it could not be looked at.
-pub fn verdict(target: &Check, esp: Result<bool, String>, others: &[(String, Result<Check, String>)]) -> Verdict {
-    let mut problems = target.problems.clone();
-    let (mut clean, mut systems) = (target.clean, target.systems);
+/// `target`: the disk to install on, by name. `esp`: does an ESP of it hold Windows' boot manager? That Windows may live on
+/// another disk, so then `others` counts too: every other disk by name, or why it could not be looked at.
+pub fn verdict(target: (&str, &Check), esp: Result<bool, String>, others: &[(String, Result<Check, String>)]) -> Verdict {
+    let on = |disk: &str, l: &[String]| l.iter().map(|v| format!("{disk} {v}")).collect::<Vec<_>>();
+    let mut problems = on(target.0, &target.1.problems);
+    let mut systems = on(target.0, &target.1.systems);
+    let mut clean = target.1.clean;
     let boots = match esp {
         Ok(b) => b,
         Err(e) => { problems.push(format!("cannot tell whether Windows starts from this disk ({e})")); false }
@@ -68,24 +77,59 @@ pub fn verdict(target: &Check, esp: Result<bool, String>, others: &[(String, Res
             match r {
                 Ok(c) => {
                     clean += c.clean;
-                    systems += c.systems;
-                    problems.extend(c.problems.iter().map(|p| format!("{name} {p}")));
+                    systems.extend(on(name, &c.systems));
+                    problems.extend(on(name, &c.problems));
                 }
                 Err(e) => problems.push(format!("{name} cannot be checked for Windows ({e})")),
             }
         }
-        if systems == 0 && problems.is_empty() {
+        if systems.is_empty() && problems.is_empty() {
             problems.push("the ESP holds Windows' boot manager, but no disk has a volume with Windows on it, so it is unknown whether that Windows is \
                            hibernated; connect its disk, or remove EFI/Microsoft from the ESP if that Windows is gone".into());
         }
     }
     if !problems.is_empty() {
         Verdict::Refuse(problems.join("; "))
+    } else if !systems.is_empty() {
+        let which = if boots { "; if the Windows you use is another one, connect its disk and check again" } else { "" };
+        Verdict::Pass(format!("the Windows on {} is shut down and not encrypted ({clean} clean NTFS volume(s) in all){which}", systems.join(" and on ")))
     } else if clean > 0 {
-        Verdict::Pass(format!("{clean} NTFS volume(s), clean, not hibernated, not encrypted"))
+        Verdict::Pass(format!("{clean} NTFS volume(s), clean, not hibernated, not encrypted, none with an installed Windows"))
     } else {
         Verdict::NotApplicable("no Windows volume on this disk".into())
     }
+}
+
+/// Another disk, for [`lost_by_erasing`].
+pub struct OtherDisk {
+    pub name: String,
+    /// It has an ESP with Windows' boot manager of its own.
+    pub starts_itself: bool,
+    pub check: Result<Check, String>,
+}
+
+/// Which Windows on another disk will not start any more when the disk `target` is erased, because the ESP that starts it is
+/// there? `esp` as for [`verdict`]. None: none. A Windows on the erased disk itself goes with it, which the person knows.
+pub fn lost_by_erasing(target: &Check, esp: Result<bool, String>, others: &[OtherDisk]) -> Option<String> {
+    if esp == Ok(false) { return None; }
+    let mut on = Vec::new();
+    for o in others.iter().filter(|o| !o.starts_itself) {
+        match &o.check {
+            Ok(c) if !c.systems.is_empty() => on.push(format!("{} {}", o.name, c.systems.join(", "))),
+            // Encrypted, hibernated or damaged: it may well be a Windows.
+            Ok(c) if !c.problems.is_empty() => on.push(format!("{} (not certain: {})", o.name, c.problems.join(", "))),
+            Ok(_) => {}
+            Err(e) => on.push(format!("{} (not certain: it cannot be read, {e})", o.name)),
+        }
+    }
+    let after = "will not start any more once this disk is erased; its files stay, but its start has to be repaired with a Windows setup medium";
+    if !on.is_empty() {
+        let may = if esp.is_ok() { "holds Windows' boot manager" } else { "cannot be read and may hold Windows' boot manager" };
+        return Some(format!("the EFI partition of this disk {may}: a Windows on {} {after}", on.join(" and on ")));
+    }
+    let known = !target.systems.is_empty() || !target.problems.is_empty()
+        || others.iter().any(|o| o.check.as_ref().is_ok_and(|c| !c.systems.is_empty()));
+    (esp == Ok(true) && !known).then(|| format!("the EFI partition of this disk holds Windows' boot manager, but no connected disk has its Windows: a Windows on a disk that is not connected {after}"))
 }
 
 /// [`check`] for a disk that may have no GPT: a Windows started by UEFI is never on one of those.
@@ -100,22 +144,25 @@ pub fn check_other<F: Read + Seek>(disk: &mut F, ss: u64, size: u64) -> Result<C
     }
 }
 
-/// Ok(Some): NTFS, clean, Windows is shut down; true when a Windows is installed on it. Ok(None): some other file system.
-fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> Result<Option<bool>, String> {
+/// The volume's name and: Ok(Some): NTFS, clean, Windows is shut down; true when a Windows is installed on it. Ok(None): some
+/// other file system.
+fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> (String, Result<Option<bool>, String>) {
     let mut bs = [0u8; 512];
-    disk.seek(SeekFrom::Start(base)).and_then(|_| disk.read_exact(&mut bs)).map_err(|e| format!("cannot be read: {e}"))?;
+    let no = |r| (String::new(), r);
+    if let Err(e) = disk.seek(SeekFrom::Start(base)).and_then(|_| disk.read_exact(&mut bs)) { return no(Err(format!("cannot be read: {e}"))); }
     match ntfs::kind(&bs) {
-        Kind::Other => return Ok(None),
-        Kind::BitLocker => return Err("encrypted with BitLocker; note the recovery key and turn BitLocker off in Windows first".into()),
+        Kind::Other => return no(Ok(None)),
+        Kind::BitLocker => return no(Err("encrypted with BitLocker; note the recovery key and turn BitLocker off in Windows first".into())),
         Kind::Ntfs => {}
     }
-    let s = ntfs::state(disk, base, len).map_err(|e| format!("cannot check this Windows volume ({e})"))?;
-    match s.hibernation {
+    let s = match ntfs::state(disk, base, len) { Ok(s) => s, Err(e) => return no(Err(format!("cannot check this Windows volume ({e})"))) };
+    let r = match s.hibernation {
         Hibernation::Yes => Err("Windows is hibernated (Fast Startup counts too); in Windows run \"shutdown /s /t 0\" and start again".into()),
         Hibernation::OtherVolume => Err("in use by a hibernated Windows on another volume; shut that Windows down with \"shutdown /s /t 0\"".into()),
         Hibernation::No if s.dirty => Err("this Windows volume needs a check; run \"chkdsk /f\" on it in Windows".into()),
         Hibernation::No => Ok(Some(s.windows)),
-    }
+    };
+    (s.label, r)
 }
 
 /// How the person gives LeandrOS a place in the firmware's boot menu. The
@@ -169,9 +216,10 @@ mod tests {
     #[test]
     fn a_shut_down_windows_passes() {
         let c = run(&[(gpt::ESP_TYPE, vec![]), (BASIC_DATA_TYPE, build(&Spec { hiber: header(b"wake"), ..Default::default() })), (BASIC_DATA_TYPE, vec![0; 512])]);
-        assert_eq!((c.clean, c.systems, c.problems.len()), (1, 1, 0), "{c:?}");
+        assert_eq!((c.clean, c.problems.len()), (1, 0), "{c:?}");
+        assert_eq!(c.systems, ["p2 \"Disk C\" (1 MiB)"]);
         let c = run(&[(BASIC_DATA_TYPE, build(&Spec { data: true, ..Default::default() }))]);
-        assert_eq!((c.clean, c.systems, c.problems.len()), (1, 0, 0), "{c:?}");
+        assert_eq!((c.clean, c.systems.len(), c.problems.len()), (1, 0, 0), "{c:?}");
     }
 
     #[test]
@@ -192,29 +240,56 @@ mod tests {
         ]);
         assert_eq!(c.clean, 0);
         for (i, want) in ["hibernated", "chkdsk", "another volume", "BitLocker", "cannot check", "dynamic", "dynamic", "Storage Spaces"].iter().enumerate() {
+            assert!(i >= 3 || c.problems[i].contains("\"Disk C\" (1 MiB)"), "{i}: {}", c.problems[i]);
             assert!(c.problems[i].starts_with(&format!("p{}", i + 1)) && c.problems[i].contains(want), "{i}: {}", c.problems[i]);
         }
     }
 
     #[test]
     fn windows_on_another_disk_counts() {
-        let c = |clean, p: &[&str]| Check { clean, systems: clean, problems: p.iter().map(|s| s.to_string()).collect() };
+        let c = |clean, p: &[&str]| Check { clean, systems: (0..clean).map(|i| format!("p{}", i + 3)).collect(), problems: p.iter().map(|s| s.to_string()).collect() };
         let other = |r| [("sdb".to_string(), r)];
         let refuses = |v: Verdict, want: &str| matches!(&v, Verdict::Refuse(m) if m.contains(want)) || panic!("{v:?}");
         // Only an ESP that starts Windows makes the other disks count.
-        assert!(matches!(verdict(&c(0, &[]), Ok(false), &other(Ok(c(0, &["p2: hibernated"])))), Verdict::NotApplicable(_)));
-        assert!(refuses(verdict(&c(0, &[]), Ok(true), &other(Ok(c(0, &["p2: hibernated"])))), "sdb p2: hibernated"));
-        assert!(refuses(verdict(&c(1, &[]), Ok(true), &other(Ok(c(1, &["p2: hibernated"])))), "sdb p2: hibernated"));
-        assert!(matches!(verdict(&c(0, &[]), Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
+        assert!(matches!(verdict(("sda", &c(0, &[])), Ok(false), &other(Ok(c(0, &["p2: hibernated"])))), Verdict::NotApplicable(_)));
+        assert!(refuses(verdict(("sda", &c(0, &[])), Ok(true), &other(Ok(c(0, &["p2: hibernated"])))), "sdb p2: hibernated"));
+        assert!(refuses(verdict(("sda", &c(1, &[])), Ok(true), &other(Ok(c(1, &["p2: hibernated"])))), "sdb p2: hibernated"));
+        assert!(matches!(verdict(("sda", &c(0, &[])), Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
         // A volume without Windows says nothing about the Windows that starts from here.
         let data = Check { clean: 2, ..Default::default() };
-        assert!(refuses(verdict(&data, Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
-        assert!(matches!(verdict(&data, Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
-        assert!(matches!(verdict(&data, Ok(false), &[]), Verdict::Pass(_)));
+        assert!(refuses(verdict(("sda", &data), Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
+        assert!(matches!(verdict(("sda", &data), Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
+        assert!(matches!(verdict(("sda", &data), Ok(false), &[]), Verdict::Pass(_)));
         // Undecided is a refusal.
-        assert!(refuses(verdict(&c(0, &[]), Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
-        assert!(refuses(verdict(&c(1, &[]), Ok(true), &other(Err("read error".into()))), "sdb cannot be checked"));
-        assert!(refuses(verdict(&c(0, &[]), Err("bad FAT".into()), &[]), "bad FAT"));
+        assert!(refuses(verdict(("sda", &c(0, &[])), Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
+        assert!(refuses(verdict(("sda", &c(1, &[])), Ok(true), &other(Err("read error".into()))), "sdb cannot be checked"));
+        assert!(refuses(verdict(("sda", &c(0, &[])), Err("bad FAT".into()), &[]), "bad FAT"));
+    }
+
+    #[test]
+    fn says_which_windows_was_checked() {
+        let c = |s: &str| Check { clean: 1, systems: vec![s.into()], problems: vec![] };
+        let v = verdict(("sda", &c("p3 \"OS\" (90 GiB)")), Ok(true), &[("sdb".into(), Ok(c("p2 \"Old\" (40 GiB)")))]);
+        assert!(matches!(&v, Verdict::Pass(m) if m.contains("sda p3 \"OS\" (90 GiB) and on sdb p2 \"Old\"") && m.contains("another one")), "{v:?}");
+    }
+
+    #[test]
+    fn erasing_the_disk_that_starts_another_ones_windows() {
+        let c = |s: &[&str], p: &[&str]| Check { clean: s.len(), systems: s.iter().map(|v| v.to_string()).collect(), problems: p.iter().map(|v| v.to_string()).collect() };
+        let other = |starts_itself, check| [OtherDisk { name: "sdb".into(), starts_itself, check }];
+        let (none, win) = (c(&[], &[]), c(&["p2 \"OS\""], &[]));
+        assert!(lost_by_erasing(&none, Ok(true), &other(false, Ok(win.clone()))).unwrap().contains("sdb p2 \"OS\""));
+        assert!(lost_by_erasing(&win, Ok(true), &other(false, Ok(win.clone()))).is_some());
+        assert!(lost_by_erasing(&none, Ok(true), &other(false, Ok(c(&[], &["p2: encrypted"])))).unwrap().contains("encrypted"));
+        assert!(lost_by_erasing(&none, Ok(true), &other(false, Err("read error".into()))).unwrap().contains("read error"));
+        assert!(lost_by_erasing(&none, Err("bad FAT".into()), &other(false, Ok(win.clone()))).unwrap().contains("may hold"));
+        // Its disk is not connected.
+        assert!(lost_by_erasing(&none, Ok(true), &other(false, Ok(none.clone()))).unwrap().contains("not connected"));
+        // The other disk starts by itself; the only Windows is on the erased disk; no Windows starts from here.
+        assert_eq!(lost_by_erasing(&none, Ok(true), &other(true, Ok(win.clone()))), None);
+        assert_eq!(lost_by_erasing(&win, Ok(true), &other(false, Ok(none.clone()))), None);
+        assert_eq!(lost_by_erasing(&none, Ok(false), &other(false, Ok(win))), None);
+        assert_eq!(lost_by_erasing(&none, Err("bad FAT".into()), &other(false, Ok(none.clone()))), None);
     }
 
     #[test]

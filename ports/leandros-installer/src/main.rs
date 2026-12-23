@@ -289,14 +289,21 @@ impl App {
         if self.windows && matches!(self.mode, Mode::Free | Mode::Finish) {
             a.push("--windows".into());
         }
+        if self.windows && self.mode == Mode::Erase {
+            a.push("--erase-windows-boot".into());
+        }
         a
     }
 
-    /// The dry run refused only because nothing but Windows boots from this disk: G6 names the flag that accepts it.
+    /// The dry run refused only because of what the person may accept, and the gate names the flag for it: G6, nothing but
+    /// Windows boots from this disk; W2, erasing it takes the start of a Windows on another disk.
     fn needs_windows(&self) -> bool {
         let mut failed = self.gates.iter().filter(|g| g.2 == "fail");
-        matches!(self.mode, Mode::Free | Mode::Finish)
-            && failed.next().is_some_and(|g| g.0 == "G6" && g.3.contains("--windows"))
+        failed.next().is_some_and(|g| match self.mode {
+            Mode::Free | Mode::Finish => g.0 == "G6" && g.3.contains("--windows"),
+            Mode::Erase => g.0 == "W2" && g.3.contains("--erase-windows-boot"),
+            _ => false,
+        })
             && failed.next().is_none()
     }
 
@@ -382,7 +389,7 @@ impl App {
 
     fn confirm_reason(&self) -> Option<String> {
         let d = self.disk().unwrap_or_default();
-        if matches!(self.mode, Mode::Free | Mode::Finish | Mode::Reinstall) && !self.dry_ok {
+        if self.mode != Mode::Shrink && !self.dry_ok {
             return Some(if self.error.is_empty() { "Waiting for the safety checks".into() } else { "A safety check failed".into() });
         }
         if self.typed.trim() != d.dev {
@@ -453,7 +460,7 @@ impl App {
                     self.error = format!("Could not prepare the password: {e}");
                     return Task::none();
                 }
-                if matches!(self.mode, Mode::Free | Mode::Finish | Mode::Reinstall) {
+                if self.mode != Mode::Shrink {
                     if let Some(d) = self.disk() {
                         let a = self.install_cmd(&d.dev, true);
                         return self.begin(Op::Dry, a);
@@ -735,6 +742,20 @@ impl Application for App {
                 match self.mode {
                     Mode::Erase => {
                         col = col.push(widget::text::title3(format!("ALL DATA ON {} WILL BE ERASED", d.dev)));
+                        if self.windows || self.needs_windows() {
+                            if let Some(g) = self.gates.iter().find(|g| g.0 == "W2") {
+                                col = col.push(widget::text::body(g.3.replace(" (--erase-windows-boot accepts that)", "")));
+                            }
+                            let mut c = widget::checkbox(self.windows).label("Erase it all the same: that Windows will not start any more");
+                            if self.dry_ok || !self.error.is_empty() {
+                                c = c.on_toggle(Message::Windows);
+                            }
+                            col = col.push(c);
+                        } else if !self.error.is_empty() {
+                            col = col.push(widget::text::title3(self.error.clone())).push(self.gates_view());
+                        } else if !self.dry_ok {
+                            col = col.push(widget::text::body("Checking (dry run)..."));
+                        }
                     }
                     Mode::Shrink => {
                         col = col.push(widget::text::body(format!(
@@ -821,7 +842,7 @@ impl Application for App {
                     .push(widget::checkbox(self.ack).label("I understand this cannot be undone").on_toggle(Message::Ack));
                 let mut ok = self.ack && self.backed_up && self.typed.trim() == d.dev;
                 ok &= match self.mode {
-                    Mode::Erase => self.typed_erase.trim() == "ERASE",
+                    Mode::Erase => self.dry_ok && self.typed_erase.trim() == "ERASE",
                     Mode::Free | Mode::Finish | Mode::Reinstall => self.dry_ok,
                     Mode::Shrink => true,
                 };
@@ -907,7 +928,12 @@ impl App {
             Message::TypedErase(t) => self.typed_erase = t,
             Message::Backup(a) => self.backed_up = a,
             Message::Ack(a) => self.ack = a,
-            Message::SetMode(m) => self.mode = m,
+            Message::SetMode(m) => {
+                if m != self.mode {
+                    self.windows = false; // it accepts another thing in each mode
+                }
+                self.mode = m;
+            }
             Message::Windows(on) => {
                 self.windows = on;
                 if let Some(d) = self.disk() {
@@ -1073,7 +1099,8 @@ impl App {
                 Event::Done { root_partuuid, dry_run, .. } => {
                     log(&format!("done {root_partuuid} dry={dry_run}"));
                     if dry_run {
-                        self.dry_ok = self.plan.is_some() && !self.gates.iter().any(|g| g.2 == "fail");
+                        // The plan of an erased disk has no partition list to show.
+                        self.dry_ok = (self.plan.is_some() || self.mode == Mode::Erase) && !self.gates.iter().any(|g| g.2 == "fail");
                     } else {
                         self.finished = true;
                     }
@@ -1612,6 +1639,20 @@ fn self_test_setup() -> i32 {
     let same = app.selected.unwrap_or(0);
     send(&mut app, Message::Select(same));
     check!(!app.windows, "another disk asks again");
+    println!("== Erase a disk that starts a Windows elsewhere");
+    send(&mut app, Message::SetMode(Mode::Erase));
+    send(&mut app, Message::Change(Page::Account));
+    send(&mut app, Message::Next);
+    let _ = argv();
+    send(&mut app, Message::Windows(false));
+    check!(!app.dry_ok && app.needs_windows(), "refused, and the choice is offered (gates {:?})", app.gates);
+    check!(app.confirm_reason().is_some(), "Erase disabled: {:?}", app.confirm_reason());
+    check!(argv().iter().all(|l| !l.contains("--erase-windows-boot")), "--erase-windows-boot is not passed unasked");
+    send(&mut app, Message::Windows(true));
+    check!(app.dry_ok, "accepted: dry run passes ({:?})", app.error);
+    check!(argv().iter().any(|l| l.ends_with("--yes|--json|--dry-run|--erase-windows-boot")), "--erase-windows-boot in the dry run");
+    send(&mut app, Message::SetMode(Mode::Free));
+    check!(!app.windows, "another mode asks again");
     unsafe { std::env::remove_var("FAKE_WINDOWS") };
 
     println!("== Shrink session A");

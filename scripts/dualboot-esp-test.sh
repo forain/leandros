@@ -159,23 +159,33 @@ ST=$(r 'espctl status'); echo "$ST" | grep -q '^booted_slot=good' && ok "next bo
 echo "== repair-esp"
 # Make the three files stale on the host (still bootable), then recreate them from the guest.
 stop_vm
+make_stale() {
 printf 'timeout: 1\nserial: yes\n\n/LeandrOS\n\tprotocol: efi\n\tpath: guid(%s):/EFI/BOOT/%s\n' "$P4U" "$EFI" > "$WORK/esp.stale"
 mcopy -o -i "$ESP" "$WORK/esp.stale" ::/EFI/leandros/limine.conf
 printf 'title LeandrOS stale\nefi /EFI/leandros/%s\nsort-key aa\n' "$EFI" > "$WORK/entry.stale"
 mcopy -o -i "$ESP" "$WORK/entry.stale" ::/loader/entries/leandros.conf
 mdel -i "$ESP" ::/EFI/leandros/.leandros-owned
-# A Windows boot manager whose Windows is on no disk: the repair refuses until it is told to go on.
-MS=""
-if ! mdir -i "$ESP" ::/EFI/Microsoft >/dev/null 2>&1; then
-    MS=1; mmd -i "$ESP" ::/EFI/Microsoft ::/EFI/Microsoft/Boot; mcopy -i "$ESP" "$WORK/entry.stale" ::/EFI/Microsoft/Boot/bootmgfw.efi
-fi
+}
+make_stale
 boot_vm boot4
+# No Windows: it repairs without being asked twice, and saves the ESP as it was.
 O=$(r 'leandros-install repair-esp 2>&1; echo rc=$?')
-echo "$O" | grep -q '^rc=1' && echo "$O" | grep -q 'nothing was written' && ok "repair-esp refuses while Windows' state is unknown" || fail "repair-esp did not refuse: $O"
-r 'leandros-install repair-esp --ignore-windows 2>&1' | tail -1
+echo "$O" | grep -q '^rc=0' && echo "$O" | grep -q '^repaired ' && ok "repair-esp works on a disk without Windows" || fail "repair-esp: $O"
+SAVED=$(echo "$O" | sed -n 's/^backup: \([^ ]*\) .*/\1/p')
+[ -n "$SAVED" ] && r "grep -a -c 'title LeandrOS stale' '$SAVED'; blockdev --getsize64 ${DEV}${PS}1; stat -c %s '$SAVED'" > "$WORK/saved.txt"
+[ "$(sed -n 1p "$WORK/saved.txt")" = 1 ] && [ "$(sed -n 2p "$WORK/saved.txt")" = "$(sed -n 3p "$WORK/saved.txt")" ] && ok "repair-esp saved the ESP to $SAVED" || fail "no copy of the ESP: $O"
+stop_vm
+# A Windows boot manager whose Windows is on no disk: the repair refuses until it is told to go on.
+make_stale
+mmd -i "$ESP" ::/EFI/Microsoft ::/EFI/Microsoft/Boot; mcopy -i "$ESP" "$WORK/entry.stale" ::/EFI/Microsoft/Boot/bootmgfw.efi
+boot_vm boot5
+O=$(r 'leandros-install repair-esp 2>&1; echo rc=$?')
+echo "$O" | grep -q '^rc=1' && echo "$O" | grep -q 'unknown whether that Windows is' && ! echo "$O" | grep -q '^backup' && ok "repair-esp refuses while Windows' state is unknown" || fail "repair-esp did not refuse for Windows: $O"
+O=$(r 'leandros-install repair-esp --ignore-windows 2>&1; echo rc=$?')
+echo "$O" | grep -q '^rc=0' && ok "repair-esp --ignore-windows" || fail "repair-esp --ignore-windows: $O"
 r "espctl --dev ${DEV}${PS}1 status 2>&1; true" | grep -qi 'shared ESP' && ok "marker restored (espctl refuses the ESP again)" || fail "marker not restored"
 stop_vm
-[ -z "$MS" ] || mdeltree -i "$ESP" ::/EFI/Microsoft
+mdeltree -i "$ESP" ::/EFI/Microsoft
 mcopy -o -i "$ESP" "$WORK/loader.conf.orig" ::/loader/loader.conf
 mtype -i "$ESP" ::/EFI/leandros/limine.conf | cmp - "$WORK/esp.conf" && ok "repair-esp: chain conf recreated" || fail "chain conf differs"
 mtype -i "$ESP" ::/loader/entries/leandros.conf | cmp - "$WORK/entry.conf" && ok "repair-esp: BLS entry recreated" || fail "BLS entry differs"

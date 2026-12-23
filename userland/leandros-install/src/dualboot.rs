@@ -120,26 +120,73 @@ impl<'a> Gate<'a> {
     }
 }
 
-/// W1: refuse while a Windows on the disk, or one on another disk that starts from this disk's ESP, is not cleanly shut down.
-fn windows_state(disk: &mut File, g: &Gpt, target: &str) -> crate::windows::Verdict {
-    use crate::windows;
+/// Does an ESP of the disk `dev` hold Windows' boot manager?
+fn starts_windows(dev: &str, g: &Gpt) -> Result<bool, String> {
     let mut boots = Ok(false);
     for (_, e) in g.used().into_iter().filter(|(_, e)| e.ptype == gpt::ESP_TYPE) {
-        match Dev::open_window(target, e.first * g.ss, (e.last - e.first + 1) * g.ss, false).and_then(|d| esp::probe_shared(&d)) {
+        match Dev::open_window(dev, e.first * g.ss, (e.last - e.first + 1) * g.ss, false).and_then(|d| esp::probe_shared(&d)) {
             Ok(p) => if p.has_windows && boots.is_ok() { boots = Ok(true) },
             Err(er) => boots = Err(format!("the ESP cannot be read: {er}")),
         }
     }
-    let mut others = Vec::new();
-    if boots == Ok(true) {
-        for n in crate::disks::whole_disks() {
-            let (dev, size) = (format!("/dev/{n}"), plan::disk_size(&n));
-            if dev == target || size == 0 { continue; } // 0: a card reader without a card
-            let r = File::open(&dev).map_err(|e| e.to_string()).and_then(|mut f| { let ss = lbs(&f); windows::check_other(&mut f, ss, size) });
-            others.push((n, r));
-        }
+    boots
+}
+
+/// Name and size of every disk but `target`.
+fn other_disks(target: &str) -> Vec<(String, u64)> {
+    // 0: a card reader without a card
+    crate::disks::whole_disks().into_iter().map(|n| { let s = plan::disk_size(&n); (n, s) }).filter(|(n, s)| crate::disks::node(n) != target && *s != 0).collect()
+}
+
+fn check_disk(name: &str, size: u64) -> Result<crate::windows::Check, String> {
+    let mut f = File::open(crate::disks::node(name)).map_err(|e| e.to_string())?;
+    let ss = lbs(&f);
+    crate::windows::check_other(&mut f, ss, size)
+}
+
+fn read_gpt(dev: &str) -> Result<(File, Gpt), String> {
+    let mut disk = File::open(dev).map_err(|e| format!("{dev}: {e}"))?;
+    let ss = lbs(&disk);
+    let len = disk.seek(SeekFrom::End(0)).map_err(|e| format!("{dev}: {e}"))?;
+    let g = Gpt::read(&mut disk, ss, len / ss)?;
+    Ok((disk, g))
+}
+
+/// W1: refuse while a Windows on the disk, or one on another disk that starts from this disk's ESP, is not cleanly shut down.
+fn windows_state(disk: &mut File, g: &Gpt, target: &str) -> crate::windows::Verdict {
+    let boots = starts_windows(target, g);
+    let others: Vec<_> = if boots == Ok(true) { other_disks(target).into_iter().map(|(n, s)| { let r = check_disk(&n, s); (n, r) }).collect() } else { Vec::new() };
+    crate::windows::verdict((target.trim_start_matches("/dev/"), &crate::windows::check(disk, g)), boots, &others)
+}
+
+/// W2, before the whole disk `target` is erased: does its EFI partition start a Windows that is on another disk? Then the
+/// person has to agree, with `--erase-windows-boot` or at the terminal.
+pub fn erase_gate(o: &Opts, target: &str, out: &Out) -> Result<(), String> {
+    use crate::windows::{self, OtherDisk};
+    let mut gate = Gate { out, failed: Vec::new() };
+    // Without a valid partition table no firmware starts anything from this disk.
+    let lost = read_gpt(target).ok().and_then(|(mut disk, g)| {
+        let boots = starts_windows(target, &g);
+        if boots == Ok(false) { return None; }
+        let others: Vec<OtherDisk> = other_disks(target).into_iter().map(|(name, size)| {
+            let starts_itself = read_gpt(&crate::disks::node(&name)).is_ok_and(|(_, g)| starts_windows(&crate::disks::node(&name), &g) == Ok(true));
+            OtherDisk { check: check_disk(&name, size), name, starts_itself }
+        }).collect();
+        windows::lost_by_erasing(&windows::check(&mut disk, &g), boots, &others)
+    });
+    let Some(m) = lost else { gate.na("W2", "Windows", "no Windows on another disk starts from this one"); return Ok(()) };
+    if o.erase_windows_boot {
+        gate.pass("W2", "Windows", &format!("accepted: {m}"));
+        return Ok(());
     }
-    windows::verdict(&windows::check(disk, g), boots, &others)
+    gate.fail("W2", "Windows", &format!("{m} (--erase-windows-boot accepts that)"));
+    use std::io::IsTerminal;
+    if !o.json && !o.dry_run && std::io::stdin().is_terminal() {
+        eprint!("Erase {target} all the same? Type yes: ");
+        let mut l = String::new();
+        if std::io::stdin().read_line(&mut l).is_ok() && l.trim() == "yes" { return Ok(()); }
+    }
+    Err("nothing was written: a Windows on another disk starts from this disk".into())
 }
 
 fn windows_gate(gate: &mut Gate, v: crate::windows::Verdict) {
@@ -153,10 +200,7 @@ fn windows_gate(gate: &mut Gate, v: crate::windows::Verdict) {
 
 /// Gate W1 alone, for `espctl repair-esp`, which writes to an ESP of the disk `target`. false: it refuses.
 pub fn check_windows(target: &str, out: &Out) -> Result<bool, String> {
-    let mut disk = File::open(target).map_err(|e| format!("{target}: {e}"))?;
-    let ss = lbs(&disk);
-    let len = disk.seek(std::io::SeekFrom::End(0)).map_err(|e| format!("{target}: {e}"))?;
-    let g = Gpt::read(&mut disk, ss, len / ss)?;
+    let (mut disk, g) = read_gpt(target)?;
     let mut gate = Gate { out, failed: Vec::new() };
     windows_gate(&mut gate, windows_state(&mut disk, &g, target));
     Ok(gate.failed.is_empty())

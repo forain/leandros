@@ -25,6 +25,8 @@ pub struct Opts {
     pub use_free: bool,
     /// The person agreed to an ESP that only Windows boots from (no menu entry is added).
     pub windows: bool,
+    /// The person agreed to erase the EFI partition that starts a Windows on another disk.
+    pub erase_windows_boot: bool,
     pub after_shrink: bool,
     pub backup_root: Option<String>,
     pub reinstall: bool,
@@ -172,6 +174,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     if !info.eligible {
         return Err(format!("refusing {}: {}", target, info.reason));
     }
+    crate::dualboot::erase_gate(o, &disks::node(&tname), &out)?;
     let layout = Layout::compute(info.size, root_bytes)?;
     let nvme = info.bus == "nvme";
     let mut guids = [[0u8; 16]; 4];

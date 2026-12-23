@@ -75,6 +75,14 @@ another disk: all disks are then checked the same way, and the gate also refuses
 installed Windows (`Windows` and `Program Files` in its root directory; a clean data volume does not count).
 `repair-esp` runs the same gate (`check-windows`) for the disk of the ESP before it writes; `--ignore-windows` skips it,
 for a Windows that is gone or whose disk is not connected. Shut that Windows down with `shutdown /s /t 0` first.
+Before it writes it saves the whole ESP to `/var/backups/esp/<partition>-<time>.img` and prints the path; without that copy
+nothing is written. Old copies are not removed.
+The gate names every Windows it looked at (disk, partition, volume name, size), and every volume that stops it with the
+reason. An old Windows can satisfy it while the disk of the one in use is not connected: compare the names.
+
+Gate `W2` runs before a whole disk is erased. When its ESP starts a Windows that is on another disk (or on one that is not
+connected), that Windows would not start any more: the gate names it and fails. `--erase-windows-boot` accepts that; at a
+terminal the installer asks, and the GUI, which does a dry run in this mode too, shows a check box.
 `shrink` has no such gate: it changes only a Linux ext4 file system and not the partition table.
 
 An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot

@@ -16,7 +16,8 @@ fn die(msg: &str) -> ! {
 const USAGE: &str = "usage:
   leandros-install list [--json] [--allow-removable]
   leandros-install install --target /dev/X --yes [--root-gib N] [--allow-removable]
-                           [--no-verify] [--zero-fill] [--json] [--dry-run]
+                           [--no-verify] [--zero-fill] [--erase-windows-boot] [--json] [--dry-run]
+                           (--erase-windows-boot also erases an EFI partition that starts a Windows on another disk)
   leandros-install install --mode dualboot --target /dev/X --use-free --yes [--root-gib N]
                            [--windows] [--json] [--dry-run]   (installs only into unallocated space; --windows
                            accepts a disk only Windows boots from, LeandrOS then needs a firmware boot entry)
@@ -123,6 +124,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--wipe-home" => { o.wipe_home = true; i += 1; }
             "--use-free" => { o.use_free = true; i += 1; }
             "--windows" => { o.windows = true; i += 1; }
+            "--erase-windows-boot" => { o.erase_windows_boot = true; i += 1; }
             "--after-shrink" => { o.after_shrink = true; o.use_free = true; i += 1; }
             "--backup-root" => { o.backup_root = Some(args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"))); i += 2; }
             "--user" => { o.setup_args.user = Some(val(i)); i += 2; }
@@ -212,7 +214,7 @@ fn run_main() {
                 Ok(false) => bye(1),
                 Err(e) => {
                     out.error(&e);
-                    bye(1);
+                    bye(2); // not a refusal
                 }
             }
         }

@@ -94,8 +94,17 @@ install)
     echo '{"ev":"done","target":"/dev/nvme0n1","root_partuuid":"00000000-1111-2222-3333-444444444444","disk_guid":"aaaa","root_sha256":"bbbb","boot_partuuid":"cc","backup_dir":"/home/dualboot-backup/bk-1"}'
     ;;
   *)
+    case " $* " in
+    *" --erase-windows-boot "*) gate W2 Windows pass "accepted: a Windows on sdb p2 will not start any more" ;;
+    *) if [ -n "$FAKE_WINDOWS" ]; then
+         gate W2 Windows fail "a Windows on sdb p2 will not start any more (--erase-windows-boot accepts that)"
+         echo '{"ev":"error","msg":"nothing was written: a Windows on another disk starts from this disk"}'; exit 1
+       fi
+       gate W2 Windows na "no Windows on another disk starts from this one" ;;
+    esac
     echo '{"ev":"plan","target":"/dev/vda","bus":"virtio","size":21474836480,"root_partuuid":"00000000-1111-2222-3333-444444444444","nvme_rw":false}'
     setup_ev
+    case " $* " in *" --dry-run "*) echo '{"ev":"done","dry_run":true}'; exit 0;; esac
     steps gpt esp log home root verify
     [ -n "$HAS_SETUP" ] && steps personalize
     echo '{"ev":"done","target":"/dev/vda","root_partuuid":"00000000-1111-2222-3333-444444444444","disk_guid":"aaaa","root_sha256":"bbbb"}'
