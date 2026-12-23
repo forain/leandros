@@ -18598,8 +18598,8 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
                 let om = tmp_meta(&tmp[owner]);
                 if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
                 let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
+                if let Err(e) = tmp_acl_chmod_sync(&mut tmp, owner, mode) { return err_reply(e); }
                 tmp[owner].mode = mode & 0o7777;
-                tmp_acl_chmod_sync(&mut tmp, owner, mode);
                 tmp_touch_ctime(&mut tmp[owner]);
                 ok_reply()
             }
@@ -18683,8 +18683,8 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             let om = tmp_meta(&tmp[owner]);
             if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
             let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
+            if let Err(e) = tmp_acl_chmod_sync(&mut tmp, owner, mode) { return err_reply(e); }
             tmp[owner].mode = mode & 0o7777;
-            tmp_acl_chmod_sync(&mut tmp, owner, mode);
             tmp_touch_ctime(&mut tmp[owner]);
             ok_reply()
         }
@@ -19091,20 +19091,22 @@ fn tmp_init_created(tmp: &mut TmpPool, idx: usize, path: &[u8], mode: u16, umask
     tmp_stamp_new(&mut tmp[idx]);
 }
 
-/// posix_acl_chmod: after a mode change, rewrite any stored *access* ACL so its
+/// posix_acl_chmod: before a mode change, rewrite any stored *access* ACL so its
 /// USER_OBJ / mask-or-GROUP_OBJ / OTHER entries track the new owner/group/other
-/// bits. Absent (or trivial, hence unstored) ACLs make this a no-op.
-fn tmp_acl_chmod_sync(tmp: &mut TmpPool, owner: usize, new_mode: u32) {
+/// bits. Absent (or trivial, hence unstored) ACLs make this a no-op. The check
+/// goes by the ACL, so when it cannot be rewritten the mode must not change.
+fn tmp_acl_chmod_sync(tmp: &mut TmpPool, owner: usize, new_mode: u32) -> Result<(), i32> {
     // Read through the shared view first: a slot with no arena (no ACL) must
     // not get one allocated by a plain chmod.
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; xattr::ACL_INHERIT_MAX];
     let len = match xattr::find(&tmp.xattr(owner)[..], xattr::IDX_ACL_ACCESS, b"") {
         Some(v) if v.len() <= buf.len() => { buf[..v.len()].copy_from_slice(v); v.len() }
-        _ => return,
+        Some(_) => return Err(-22), // longer than setxattr takes
+        None => return Ok(()),
     };
     let xa = tmp.xattr_mut(owner);
     xattr::acl_chmod_rewrite(&mut buf[..len], new_mode as u16);
-    let _ = xattr::set(&mut xa[..], xattr::IDX_ACL_ACCESS, b"", &buf[..len], 0);
+    xattr::set(&mut xa[..], xattr::IDX_ACL_ACCESS, b"", &buf[..len], 0).map(|_| ()).map_err(|e| -e.abs())
 }
 
 /// Build a proxy message forwarding an xattr op to a mount server verbatim.

@@ -932,6 +932,61 @@ unsafe fn case_noatime(root: &[u8]) -> bool {
     ok
 }
 
+/// Set an access ACL of `n` entries on `path`: rwx for its owner and for uid 1000, 1001, ..., mask rwx, nothing for others.
+unsafe fn set_acl_of(path: *const u8, n: usize) -> bool {
+    let mut v = [0u8; 4 + 32 * 8];
+    v[..4].copy_from_slice(&2u32.to_le_bytes());
+    for i in 0..n {
+        let (tag, perm, id) = if i == 0 { (0x01u16, 7u16, u32::MAX) }
+            else if i == n - 1 { (0x20, 0, u32::MAX) }
+            else if i == n - 2 { (0x10, 7, u32::MAX) }
+            else if i == n - 3 { (0x04, 0, u32::MAX) }
+            else { (0x02, 7, UID_USER + i as u32 - 1) };
+        let o = 4 + i * 8;
+        v[o..o + 2].copy_from_slice(&tag.to_le_bytes());
+        v[o + 2..o + 4].copy_from_slice(&perm.to_le_bytes());
+        v[o + 4..o + 8].copy_from_slice(&id.to_le_bytes());
+    }
+    raw_setxattr(path, b"system.posix_acl_access\0".as_ptr(), v.as_ptr(), 4 + n * 8) == 0
+}
+/// The mask entry of the access ACL of `path`.
+unsafe fn acl_mask(path: *const u8) -> Option<u16> {
+    let mut v = [0u8; 4 + 32 * 8];
+    let n = raw_getxattr(path, b"system.posix_acl_access\0".as_ptr(), v.as_mut_ptr(), v.len());
+    if n < 4 { return None; }
+    v[4..n as usize].chunks_exact(8).find(|e| e[..2] == [0x10, 0]).map(|e| u16::from_le_bytes([e[2], e[3]]))
+}
+unsafe fn acl_file_opens(root: &[u8]) -> bool {
+    let f = open(p!(root, b"/open777/acl\0").as_ptr(), O_RDONLY, 0);
+    f >= 0
+}
+unsafe fn acl_file_refused(root: &[u8]) -> bool {
+    fails_with(open(p!(root, b"/open777/acl\0").as_ptr(), O_RDONLY, 0) as isize, EACCES)
+}
+/// As root: chmod and fchmod to 0600 take the rights of everybody that the ACL names, however long it is.
+unsafe fn case_acl_chmod(root: &[u8]) -> bool {
+    let mut ok = true;
+    let f = p!(root, b"/open777/acl\0");
+    for n in [5usize, 31, 32] {
+        for by_fd in [false, true] {
+            ok &= step(create(f.as_ptr(), 0o600), b"create the file");
+            ok &= step(set_acl_of(f.as_ptr(), n), b"set the ACL");
+            ok &= step(run_as(UID_USER, UID_USER, acl_file_opens, root), b"the named user opens it");
+            let r = if by_fd {
+                let fd = open(f.as_ptr(), O_RDONLY, 0);
+                let r = fchmod(fd, 0o600);
+                close(fd);
+                r
+            } else { chmod(f.as_ptr(), 0o600) };
+            ok &= step(r == 0, b"chmod 0600");
+            ok &= step(acl_mask(f.as_ptr()) == Some(0), b"the mask is empty after it");
+            ok &= step(run_as(UID_USER, UID_USER, acl_file_refused, root), b"the named user is refused");
+            unlink(f.as_ptr());
+        }
+    }
+    ok
+}
+
 /// Root may set explicit times on anything.
 unsafe fn case_utimens_root(root: &[u8]) -> bool {
     let times: [i64; 4] = [10_000_000, 1, 11_000_000, 2];
@@ -1125,6 +1180,7 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
 
     case!(b"utimens_rules", UID_USER, case_utimens);
     case!(b"noatime_is_the_owners", UID_USER, case_noatime);
+    case!(b"acl_follows_chmod", 0, case_acl_chmod);
     case!(b"utimens_root", 0, case_utimens_root);
 
     case!(b"default_acl_inherit", UID_USER, case_default_acl_inherit);
