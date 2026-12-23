@@ -49,6 +49,10 @@ pub const PAIR_WINDOW_MS: u64 = 55_000;
 const UNSECURED_MS: u64 = 10_000;
 /// HCI "Authentication Failure", the reason given when we end an insecure link.
 const REASON_AUTH: u8 = 0x05;
+/// Remembered devices; beyond that the oldest one that is neither paired nor connected goes.
+pub const MAX_DEVICES: usize = 256;
+/// L2CAP channels one device may have at a time.
+pub const MAX_CHANS_PER_DEVICE: usize = 16;
 const SCAN_OFF: u8 = 0;
 /// Page scan without inquiry scan: connectable, not discoverable.
 const SCAN_PAGE: u8 = 2;
@@ -754,17 +758,22 @@ impl Host {
         let (i, mut changed) = match self.devices.iter().position(|d| d.addr == a) {
             Some(i) => (i, false),
             None => {
-                self.devices.push(Device { addr: a, ..Default::default() });
+                if self.devices.len() >= MAX_DEVICES {
+                    let old = self.devices.iter().position(|d| !self.bonded(d.addr) && !self.links.iter().any(|l| l.addr == d.addr));
+                    if let Some(k) = old { self.devices.remove(k); }
+                }
+                self.devices.push(Device { addr: a, le, ..Default::default() });
                 (self.devices.len() - 1, true)
             }
         };
         let d = &mut self.devices[i];
-        d.le = le;
+        // A dual-mode device also advertises: it stays a BR/EDR device.
+        d.le &= le;
         d.random = random;
         if !le { d.psrm = psrm; d.class = class; d.clock = clock; }
         if rssi != -127 { d.rssi = rssi; }
         if let Some(n) = name {
-            let n = String::from_utf8_lossy(n).into_owned();
+            let n: String = String::from_utf8_lossy(n).chars().filter(|c| !c.is_control()).collect();
             if !n.is_empty() && n != d.name { d.name = n; changed = true; }
         }
         let name = d.name.clone();
@@ -1088,6 +1097,7 @@ impl Host {
             self.acl_avail = (self.acl_avail + l.outstanding).min(self.info.acl_pkts);
         }
         if l.state == LinkState::Up { self.acl_txq.retain(|q| q.0 != l.handle); }
+        if l.le { return; } // channels and pairings belong to BR/EDR links
         let mut evs = Vec::new();
         for c in self.chans.iter().filter(|c| c.addr == a) {
             match (c.state, c.req) {
@@ -1101,7 +1111,7 @@ impl Host {
         self.pairs.retain(|p| p.1 != a);
         for o in done { evs.push((o, Msg::Result { op: aop::PAIR, status: st })); }
         for (o, m) in evs { self.emit(o, m); }
-        if !l.le && l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
+        if l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
     }
 
     // ── ACL ────────────────────────────────────────────────────────────────
@@ -1302,6 +1312,12 @@ impl Host {
                     let mut r = vec![0, 0];
                     r.extend_from_slice(&scid.to_le_bytes());
                     r.extend_from_slice(&[3, 0, 0, 0]); // security block
+                    return self.sig_raw(h, 0x03, id, &r);
+                }
+                if self.chans.iter().filter(|c| c.addr == a).count() >= MAX_CHANS_PER_DEVICE {
+                    let mut r = vec![0, 0];
+                    r.extend_from_slice(&scid.to_le_bytes());
+                    r.extend_from_slice(&[4, 0, 0, 0]); // no resources
                     return self.sig_raw(h, 0x03, id, &r);
                 }
                 let cid = self.alloc_cid();

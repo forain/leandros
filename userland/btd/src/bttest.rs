@@ -247,6 +247,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             Err(_) => 1,
         });
         check("sock_group_member_allowed", member == 0, "uid 1000 in group bluetooth could not use btd.sock");
+        let listen = as_user(1000, 1000, &[1000, sys::GID_BLUETOOTH], || match Bt::open_at(SOCK) {
+            Ok(mut b) => if b.listen(0x0011) == Err(btd::client::Error::Status(btd::status::REFUSED)) { 0 } else { 2 },
+            Err(_) => 1,
+        });
+        check("sock_listen_needs_root", listen == 0, "uid 1000 could take over the input PSM");
         let outsider = as_user(1001, 1001, &[1001], || if Bt::open_at(SOCK).is_ok() { 1 } else { 0 });
         check("sock_outsider_refused", outsider == 0, "uid 1001 outside group bluetooth could connect to btd.sock");
     }

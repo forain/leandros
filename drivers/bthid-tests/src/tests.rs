@@ -285,3 +285,40 @@ fn sdp_pnp_ids_and_request() {
     assert_eq!(&r[5..10], &[0x35, 0x03, 0x19, 0x12, 0x00]);
     assert_eq!(sdp_hid_request(7, &[]), sdp_request(7, 0x1124, &[]));
 }
+
+#[test]
+fn sdp_answers_are_bounded() {
+    use crate::report::*;
+    let pdu = |n: usize, cont: &[u8]| {
+        let mut p = vec![7, 0, 1, 0, 0];
+        p.extend_from_slice(&(n as u16).to_be_bytes());
+        p.resize(7 + n, 0);
+        p.push(cont.len() as u8);
+        p.extend_from_slice(cont);
+        p
+    };
+    let mut acc = Vec::new();
+    assert_eq!(sdp_response(&pdu(10, &[1, 2]), &mut acc), Some(vec![1, 2]));
+    assert_eq!(sdp_response(&pdu(0, &[]), &mut acc), Some(vec![]));
+    assert_eq!(sdp_response(&pdu(0, &[1]), &mut acc), None, "no progress");
+    assert_eq!(sdp_response(&pdu(4, &[1; 17]), &mut acc), None);
+    let mut rounds = 0;
+    while sdp_response(&pdu(600, &[1]), &mut acc).is_some() { rounds += 1; assert!(rounds < 1000); }
+    assert!(acc.len() <= MAX_SDP_LISTS);
+}
+
+#[test]
+fn extreme_logical_ranges_do_not_overflow() {
+    // Array and hat fields with a logical range of the whole i32.
+    for usage in [&[0x05u8, 0x07, 0x19, 0, 0x29, 255][..], &[0x05, 0x01, 0x09, 0x39]] {
+        for app in [0x06u8, 0x05] {
+            for flags in [0u8, 2] {
+                let mut d = vec![0x05, 0x01, 0x09, app, 0xA1, 0x01];
+                d.extend_from_slice(usage);
+                d.extend_from_slice(&[0x17, 0, 0, 0, 0x80, 0x27, 0xFF, 0xFF, 0xFF, 0x7F, 0x75, 0x20, 0x95, 0x02, 0x81, flags, 0xC0]);
+                let mut h = HidDevice::new(1, 2, &d);
+                let _ = h.input(&[0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0x80]);
+            }
+        }
+    }
+}

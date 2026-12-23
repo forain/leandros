@@ -86,10 +86,27 @@ pub mod sys {
         #[cfg(target_arch = "x86_64")]  const SYS_FCHOWNAT: usize = 260;
         res(unsafe { syscall5(SYS_FCHOWNAT, AT_FDCWD, path.as_ptr() as usize, uid as usize, gid as usize, 0) }).map(|_| ())
     }
-    pub fn fsync(fd: i32) {
+    /// umask(2); returns the previous mask.
+    pub fn umask(mask: u32) -> u32 {
+        #[cfg(target_arch = "aarch64")] const SYS_UMASK: usize = 166;
+        #[cfg(target_arch = "x86_64")]  const SYS_UMASK: usize = 95;
+        unsafe { syscall3(SYS_UMASK, mask as usize, 0, 0) as u32 }
+    }
+    /// The uid at the other end of a connected AF_UNIX socket.
+    pub fn peer_uid(fd: i32) -> Option<u32> {
+        #[cfg(target_arch = "aarch64")] const SYS_GETSOCKOPT: usize = 209;
+        #[cfg(target_arch = "x86_64")]  const SYS_GETSOCKOPT: usize = 55;
+        const SOL_SOCKET: usize = 1;
+        const SO_PEERCRED: usize = 17;
+        let mut cred = [u32::MAX; 3]; // pid, uid, gid
+        let mut len = 12u32;
+        res(unsafe { syscall5(SYS_GETSOCKOPT, fd as usize, SOL_SOCKET, SO_PEERCRED, cred.as_mut_ptr() as usize, &mut len as *mut _ as usize) }).ok()?;
+        if len == 12 { Some(cred[1]) } else { None }
+    }
+    pub fn fsync(fd: i32) -> Result<(), i32> {
         #[cfg(target_arch = "aarch64")] const SYS_FSYNC: usize = 82;
         #[cfg(target_arch = "x86_64")]  const SYS_FSYNC: usize = 74;
-        unsafe { syscall3(SYS_FSYNC, fd as usize, 0, 0); }
+        res(unsafe { syscall3(SYS_FSYNC, fd as usize, 0, 0) }).map(|_| ())
     }
 
     #[repr(C)]

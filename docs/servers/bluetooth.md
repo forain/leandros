@@ -107,7 +107,8 @@ Semantics:
   just-works; numeric comparison auto-accepted), else legacy PIN `0000`. For a device that is already
   paired it checks the stored key and replaces it only if the device no longer accepts it.
 - Channels belong to the client socket that opened/accepted them; when it disconnects btd closes
-  them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy).
+  them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy), and PSMs below
+  0x1001 only by root (status 4), as on Linux. A device may have 16 channels at a time.
 - Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
   only when the channel is open. Unlistened PSMs get "PSM not supported".
 - SEND payload <= peer_mtu (larger SDUs are dropped with a log line). btd fragments into ACL.
@@ -115,7 +116,8 @@ Semantics:
 - An ACL link with no channels and no pending op is disconnected after 5 s (`--idle-ms`); the rule does not
   fire on security traffic, and an incoming link from a bonded device gets a 20 s grace (`--grace-ms`).
 - Link keys: `/var/lib/bluetooth/linkkeys`, one line per device:
-  `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename).
+  `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename; after a failed write the old
+  file stays). File 0600, directory 0700, both root's.
 - LE: scan only (advertising reports -> DEVICE with flag 4). Incoming LE links get ATT (MTU 23,
   everything else "request not supported") and SMP ("pairing not supported") stubs. HOGP later.
 
@@ -196,8 +198,8 @@ with a synthetic interface, because QEMU has no USB Bluetooth controller.
 
 `userland/bthid` is the HID host (`lane/bthid`). It is a btd client that listens on PSMs 0x11 and 0x13, runs its
 own SDP client on PSM 1 (PnP record for vendor/product, HID descriptor list with continuation), opens HIDP
-control and interrupt channels for outgoing connects and accepts incoming reconnects. It caches descriptors in
-`/var/lib/bluetooth/hid-<ADDR>` and keeps `/var/lib/bluetooth/hid-devices`. A report-descriptor parser
+control and interrupt channels for outgoing connects and accepts incoming reconnects. It caches descriptors (at most
+4096 bytes) in `/var/lib/bluetooth/hid-<ADDR>` once the device's HID channels are open, and keeps `/var/lib/bluetooth/hid-devices`. A report-descriptor parser
 maps devices to a gamepad, keyboard or mouse role, one evdev node each; gamepads are normalised like Linux
 (`-32768..32767` sticks, `0..255` triggers, hat, positional `BTN_SOUTH..`). Quirk paths exist for DS4,
 DualSense, Switch Pro and 8BitDo in Switch mode (`057e:2009`) and a generic path for 8BitDo D-input and Xbox One S

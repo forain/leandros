@@ -288,6 +288,9 @@ struct Dev {
     vid: u16,
     pid: u16,
     desc: Option<Vec<u8>>,
+    /// `desc` came over this connection and is not cached yet: that waits until
+    /// the HID channels are open, which only a paired, authenticated device gets.
+    fresh: bool,
     hid: Option<HidDevice>,
     nodes: [i32; 3],
     /// We started this connection (and connect 0x11/0x13 after SDP).
@@ -305,7 +308,7 @@ impl Dev {
     fn new(addr: [u8; 6]) -> Dev {
         let (vid, pid, desc) = match load_cache(&addr) { Some((v, p, d)) => (v, p, Some(d)), None => (0, 0, None) };
         Dev { addr, ctrl: None, intr: None, sdp: None, stage: Sdp::Idle, acc: Vec::new(), vid, pid, desc,
-              hid: None, nodes: [-1; 3], outgoing: false, busy: false,
+              fresh: false, hid: None, nodes: [-1; 3], outgoing: false, busy: false,
               retries: 0, retry_at: 0, wait_until: 0 }
     }
 }
@@ -390,8 +393,8 @@ impl Host {
                 d.stage = Sdp::Idle;
                 if let Some(desc) = report::sdp_hid_descriptor(&acc) {
                     sayln!("bthid: {}: {:04x}:{:04x}, {}-byte report descriptor", A(d.addr), d.vid, d.pid, desc.len());
-                    save_cache(&d.addr, d.vid, d.pid, &desc);
                     d.desc = Some(desc);
+                    d.fresh = true;
                 } else if d.desc.is_none() {
                     // Not cached: the next connection asks SDP again. Quirk
                     // devices (DS4, DualSense, Switch Pro / 8BitDo Switch
@@ -423,6 +426,10 @@ impl Host {
         }
         let name = self.name(&self.devs[i].addr);
         let d = &mut self.devs[i];
+        if d.fresh {
+            d.fresh = false;
+            if let Some(desc) = &d.desc { save_cache(&d.addr, d.vid, d.pid, desc); }
+        }
         let hid = HidDevice::new(d.vid, d.pid, d.desc.as_deref().unwrap_or(&[]));
         let mut kinds = String::new();
         for r in report::ROLES {
@@ -461,7 +468,7 @@ impl Host {
         d.nodes = [-1; 3];
         d.hid = None;
         // An SDP failure is retried on the next connection.
-        if d.desc.as_ref().map_or(false, |v| v.is_empty()) { d.desc = None; }
+        if d.fresh || d.desc.as_ref().map_or(false, |v| v.is_empty()) { d.desc = None; d.fresh = false; }
         for c in [d.ctrl.take(), d.intr.take(), d.sdp.take()].into_iter().flatten() { self.bt.close(c); }
         let d = &mut self.devs[i];
         d.stage = Sdp::Idle; d.outgoing = false; d.busy = false; d.acc.clear();
@@ -478,6 +485,7 @@ impl Host {
                 self.devs[i].busy = false;
                 if status != 0 {
                     eprintln!("bthid: {}: connect PSM 0x{:02x} failed (status {})", A(a), psm, status);
+                    if status == 3 { eprintln!("bthid: {}: not paired, or it has lost its pairing: remove it and pair it again", A(a)); }
                     let d = &mut self.devs[i];
                     if d.ctrl.is_some() || d.intr.is_some() {
                         sayln!("bthid: {}: outgoing PSM 0x{:02x} failed (status {}); keeping the device's channels", A(a), psm, status);
@@ -599,10 +607,10 @@ impl Host {
                 }
                 self.teardown(i, "link closed");
             }
-            EV_DEVICE if p.len() >= 12 => {
+            EV_DEVICE if p.len() >= 11 => {
                 let mut a = [0u8; 6];
                 a.copy_from_slice(&p[0..6]);
-                let name = String::from_utf8_lossy(&p[12..]).into_owned();
+                let name = String::from_utf8_lossy(&p[11..]).into_owned();
                 let name = String::from(name.trim_end_matches('\0'));
                 if name.is_empty() { return; }
                 match self.names.iter_mut().find(|n| n.0 == a) { Some(n) => n.1 = name, None => self.names.push((a, name)) }

@@ -17,13 +17,13 @@ extern crate alloc;
 extern crate btd;
 
 use alloc::vec::Vec;
-use bt_host::api::FrameBuf;
+use bt_host::api::{op, status, FrameBuf, Msg};
 use bt_host::hci;
 use bt_host::host::{Host, Owner, State};
 use bt_host::keys::KeyStore;
 use btd::sys::{self, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT};
 
-struct Client { fd: i32, id: Owner, fb: FrameBuf, dead: bool }
+struct Client { fd: i32, id: Owner, fb: FrameBuf, dead: bool, root: bool }
 
 unsafe fn arg(argv: *const *const u8, i: isize) -> &'static [u8] {
     let p = *argv.offset(i);
@@ -48,8 +48,13 @@ fn save_keys(path: &[u8], tmp: &[u8], text: &str) {
     };
     let mut b = text.as_bytes();
     while !b.is_empty() { match sys::write(fd, b) { Ok(n) if n > 0 => b = &b[n..], _ => break } }
-    sys::fsync(fd);
+    let whole = b.is_empty() && sys::fsync(fd).is_ok();
     sys::close(fd);
+    if !whole {
+        // The file in place still holds the previous set of keys.
+        sys::unlink(tmp);
+        return eprintln!("[btd] cannot write link keys: disk full or I/O error, keeping the old file");
+    }
     if let Err(e) = sys::rename(tmp, path) { eprintln!("[btd] cannot store link keys: errno {}", e); }
 }
 
@@ -144,8 +149,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     let _ = sys::mkdir(b"/var\0", 0o755);
     let _ = sys::mkdir(b"/var/lib\0", 0o755);
     let _ = sys::mkdir(b"/var/lib/bluetooth\0", 0o700);
+    // Link keys are for root only, also in a directory or file made by others.
+    if keys == btd::KEYS_PATH {
+        sys::chmod(b"/var/lib/bluetooth\0", 0o700);
+        sys::chmod(keys, 0o600);
+    }
     sys::unlink(sock);
-    let lfd = match sys::unix_listen(sock) {
+    // Root only from the start; the group is added below.
+    let mask = sys::umask(0o177);
+    let listening = sys::unix_listen(sock);
+    sys::umask(mask);
+    let lfd = match listening {
         Ok(fd) => fd,
         Err(e) => { eprintln!("[btd] cannot listen on /run/bluetooth/btd.sock: errno {}", e); return 1; }
     };
@@ -189,7 +203,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if host.state == State::Dead { eprintln!("[btd] controller dead, exiting"); return 1; }
         let mut gone = Vec::new();
         clients.retain(|c| if c.dead { sys::close(c.fd); gone.push(c.id); false } else { true });
-        for id in gone { host.drop_owner(id); }
+        if !gone.is_empty() {
+            for id in gone { host.drop_owner(id); }
+            continue; // send what that queued before sleeping
+        }
 
         let mut fds: Vec<PollFd> = Vec::with_capacity(2 + clients.len());
         fds.push(PollFd { fd: dev, events: POLLIN, revents: 0 });
@@ -220,7 +237,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         }
         if fds[1].revents & POLLIN != 0 {
             if let Ok(fd) = sys::accept(lfd) {
-                clients.push(Client { fd, id: next_id, fb: FrameBuf::default(), dead: false });
+                let root = sys::peer_uid(fd) == Some(0);
+                clients.push(Client { fd, id: next_id, fb: FrameBuf::default(), dead: false, root });
                 next_id = next_id.wrapping_add(1).max(1);
             }
         }
@@ -231,7 +249,16 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
                 Ok(n) if n > 0 => {
                     c.fb.push(&buf[..n]);
                     while let Some(m) = c.fb.next() {
-                        if let Some(m) = m { host.request(c.id, m); }
+                        match m {
+                            // Services on the well-known PSMs are root's (Linux: CAP_NET_BIND_SERVICE below 0x1001).
+                            Some(Msg::Listen { psm }) if psm < 0x1001 && !c.root => {
+                                let mut b = Vec::new();
+                                Msg::Result { op: op::LISTEN, status: status::REFUSED }.encode(&mut b);
+                                if sys::send_all(c.fd, &b).is_err() { c.dead = true; }
+                            }
+                            Some(m) => host.request(c.id, m),
+                            None => {}
+                        }
                     }
                 }
                 Err(sys::EINTR) | Err(sys::EAGAIN) => {}

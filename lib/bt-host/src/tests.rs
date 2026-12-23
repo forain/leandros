@@ -1005,3 +1005,66 @@ fn pair_request_ends_after_its_window() {
     h.on_packet(&key_notify(4));
     assert!(h.keys.keys.is_empty());
 }
+
+#[test]
+fn device_list_is_bounded_and_keeps_paired_devices() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, bonded());
+    for i in 0..2000u32 {
+        // LE advertising report, random address, name with control characters.
+        let b = i.to_le_bytes();
+        let ad = [6, 0x09, b'a', 0x1b, b'\n', b'b', 0];
+        let mut p = vec![0x02, 1, 0, 1, b[0], b[1], b[2], 0, 0, 0xc0, ad.len() as u8];
+        p.extend(ad);
+        p.push(0xce);
+        h.on_packet(&hci::event(ev::LE_META, &p));
+    }
+    assert_eq!(h.devices.len(), crate::host::MAX_DEVICES);
+    assert!(h.devices.iter().any(|d| d.addr == PAD));
+    assert_eq!(h.devices.last().unwrap().name, "ab");
+    // The paired pad's address in an advertisement does not turn it into an LE device.
+    let mut p = vec![0x02, 1, 0, 0];
+    p.extend(PAD.0);
+    p.extend([0, 0xce]);
+    h.on_packet(&hci::event(ev::LE_META, &p));
+    h.request(1, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN]);
+}
+
+#[test]
+fn channels_per_device_are_bounded() {
+    let mut h = secured();
+    for i in 0..200u8 {
+        feed(&mut h, &format!("02 0b 20 0c 00 08 00 01 00 02 {:02x} 04 00 13 00 {:02x} 01", i.max(1), i));
+    }
+    assert_eq!(h.channel_count(), crate::host::MAX_CHANS_PER_DEVICE);
+}
+
+/// Truncated and random packets on a secure link must not panic.
+#[test]
+fn malformed_packets_do_not_panic() {
+    let mut x = 0x2545_f491u32;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    for round in 0..200 {
+        let mut h = secured();
+        feed(&mut h, OPEN_INTR);
+        for _ in 0..100 {
+            let n = (rnd() % 40) as usize;
+            let body: Vec<u8> = (0..n).map(|_| { let r = rnd(); if r & 0x100 != 0 { r as u8 } else { (r % 6) as u8 } }).collect();
+            if rnd() % 3 == 0 {
+                h.on_packet(&hci::event((rnd() % 0x40) as u8, &body));
+            } else {
+                // A signalling PDU with a plausible header, whole or cut short.
+                let mut l2 = (n as u16 + 4).to_le_bytes().to_vec();
+                l2.extend([if rnd() % 4 == 0 { 0x40 } else { 1 }, 0, (rnd() % 12) as u8, 1]);
+                l2.extend((rnd() as u16 % (n as u16 + 3)).to_le_bytes());
+                l2.extend(&body);
+                h.on_packet(&hci::acl(0x0b, if rnd() % 5 == 0 { 1 } else { 2 }, &l2));
+            }
+            outs(&mut h);
+            evs(&mut h);
+            while h.take_log().is_some() {}
+        }
+        h.tick(round * 1000);
+    }
+}
