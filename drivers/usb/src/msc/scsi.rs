@@ -164,7 +164,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
     /// `delay_ms` blocks the caller for at least the given milliseconds.
     pub fn new(transport: T, delay_ms: fn(u32)) -> Self {
         ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, sync_cache_unsupported: false, dpofua: false,
-                   write_cache: false, skip_mode_sense: false, assume_write_cache: false, no_fua: false,
+                   // Until the device was asked a flush is sent.
+                   write_cache: true, skip_mode_sense: false, assume_write_cache: false, no_fua: false,
                    ready_timeout_ms: READY_TIMEOUT_MS, fault_not_ready_until_ns: 0 }
     }
 
