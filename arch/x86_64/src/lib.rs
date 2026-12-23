@@ -17,6 +17,7 @@ pub mod apic;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 pub mod cpuidle;
+mod teo;
 #[cfg(target_arch = "x86_64")]
 pub mod msr;
 #[cfg(target_arch = "x86_64")]

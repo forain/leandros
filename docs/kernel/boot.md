@@ -186,6 +186,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `kvm.srso=` | `ibpb_exit` | `off`: no IBPB per VM exit (trusted guests only) | [kvm](kvm.md) |
 | `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
+| `idle=hlt\|mwait\|poll`, `cpuidle.max=N\|NAME`, `idle.max_latency_us=N`, `cpuidle.governor=ladder\|teo` | `hlt`, all, no limit, `ladder` | x86_64 idle states (MWAIT: Skylake and Kaby Lake on bare metal); `/proc/cpuidle` shows use and package residency | [arch-x86_64](arch-x86_64.md) |
 | `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
