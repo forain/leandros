@@ -777,6 +777,8 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 continue;
             }
             if action.handler == 0 && (SIGDFL_IGNORE | SIGDFL_STOP) & b == 0 {
+                // For the core file: a tracer may have changed it.
+                if let Some(t) = rq.find_pid_mut(pid) { t.signal_info[(sig - 1) as usize] = info; }
                 super::claim_fatal_signal_locked(&mut *rq, pid, sig);
             }
         }
