@@ -51,7 +51,9 @@ use rt::syscall;
 
 use core::ffi::c_void;
 
+mod outdir;
 mod privexec;
+mod interp;
 
 type c_int = i32;
 type c_long = i64;
@@ -152,6 +154,18 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         puts(if f == 0 { b"EXECTEST PRIVEXEC: PASS\0".as_ptr() } else { b"EXECTEST PRIVEXEC: FAIL\0".as_ptr() });
         return f;
     }
+    // `exectest interp [dir]`: only the ELF interpreter cases.
+    if argc > 1 && cstr_is(*argv.add(1), b"interp\0") {
+        let dir = if argc > 2 { Some(core::ffi::CStr::from_ptr(*argv.add(2) as *const _).to_bytes_with_nul()) } else { None };
+        let f = interp::run_all(dir);
+        puts(if f == 0 { b"EXECTEST INTERP: PASS\0".as_ptr() } else { b"EXECTEST INTERP: FAIL\0".as_ptr() });
+        return f;
+    }
+    // `exectest outdir [dir]`: paths below a directory outside the caller's mount tree.
+    if argc > 1 && cstr_is(*argv.add(1), b"outdir\0") {
+        let only = if argc > 2 { Some(core::ffi::CStr::from_ptr(*argv.add(2) as *const _).to_bytes()) } else { None };
+        return outdir::run_all(only);
+    }
     if argc > 1 { redir_stage(*argv.add(1)); }
     // `exectest bgfd`: only the background-child fd survival cases (L5.6).
     if argc > 1 && cstr_is(*argv.add(1), b"bgfd\0") {
@@ -187,6 +201,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !test_acl_exec(p, b"acl_r_eacces\0", i as i32, 4, false) { failures += 1; }
     }
     failures += privexec::run_all();
+    failures += interp::run_all(None);
     if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true, 0o4755) { failures += 1; }
     for base in [b"/tmp/.exectest-redir\0".as_slice(), b"/home/.exectest-redir\0".as_slice()] {
         for (i, c) in REDIR_CASES.iter().enumerate() {

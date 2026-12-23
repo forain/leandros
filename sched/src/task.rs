@@ -612,6 +612,8 @@ pub struct Task {
     /// Kernel exec open in progress on this task: 0 none, else 1 (active) | 2 (a filesystem consulted it) | 4 (that
     /// filesystem found the file unreadable for the caller: the image must not be dumpable, Linux `would_dump`).
     pub exec_open: u8,
+    /// The private descriptor table that open installs its descriptor in.
+    pub exec_open_key: u32,
     /// File-creation mask (POSIX umask).
     pub umask:   u32,
 
@@ -997,6 +999,7 @@ impl Task {
             root: None, // not chrooted
             strict_links: false,
             exec_open: 0,
+            exec_open_key: 0,
             umask: 0o022,
             altstack_sp: 0,
             altstack_size: 0,
@@ -1457,6 +1460,7 @@ impl Task {
             root: None, // not chrooted
             strict_links: false,
             exec_open: 0,
+            exec_open_key: 0,
             umask: 0o022,
             altstack_sp: 0,
             altstack_size: 0,
