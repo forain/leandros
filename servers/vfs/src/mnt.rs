@@ -133,14 +133,18 @@ pub fn trees_gen() -> u64 { NS.gen() }
 pub mod moves;
 
 /// Lock the trees with room for `n` more mounts in the one of `ns`: ENOSPC at its limit, ENOMEM when the room cannot be had. The memory
-/// is taken without the lock.
+/// is taken without the lock. EBUSY: see [`moves::outdated`].
 fn lock_tree(ns: NsId, n: usize) -> Result<Edit, i32> {
     let mut spare = Vec::new();
     loop {
         let mut g = NS.edit_pins();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         if t.len() + n > MNT_MAX { return Err(-28); }
-        if fits(t, &mut spare, n) { NS.touch(); return Ok(g); }
+        if fits(t, &mut spare, n) {
+            NS.touch();
+            if moves::outdated() { return Err(-16); }
+            return Ok(g);
+        }
         let want = t.len() + n;
         drop(g);
         spare = grown(want)?;
