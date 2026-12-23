@@ -50,7 +50,6 @@ impl Mem {
 
     /// Never free these pages: a device may still write to them. Takes a reference nobody gives back.
     pub fn pin_forever(&self) {
-        if self.handle != 0 { let _ = drivers::drm_device_interface::prime_export_acquire(self.handle, 0); }
         if self.obj != 0 { let _ = drivers::drm_device_interface::bo_acquire_obj(self.obj); }
     }
 
