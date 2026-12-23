@@ -766,9 +766,13 @@ static void proc_self_link(void) {
     /* The same for a link in a file system. */
     if (symlink("/proc", "/tmp/proctest_lnk") != 0 && errno != EEXIST) { fail(n, "symlink: %s", strerror(errno)); return; }
     int lf = open("/tmp/proctest_lnk", O_PATH | O_NOFOLLOW);
+    struct stat ls, lt;
+    int same = lf >= 0 && fstat(lf, &ls) == 0 && lstat("/tmp/proctest_lnk", &lt) == 0 && S_ISLNK(ls.st_mode)
+        && ls.st_mode == lt.st_mode && ls.st_size == lt.st_size && ls.st_ino == lt.st_ino;
     int le = lf < 0 ? -errno : openat(lf, "uptime", O_RDONLY) >= 0 ? 0 : errno;
     if (lf >= 0) close(lf);
     unlink("/tmp/proctest_lnk");
+    if (!same) { fail(n, "fstat of the O_PATH fd of a symlink differs from lstat"); return; }
     if (le != ENOTDIR) { fail(n, "openat below the O_PATH fd of a symlink: %d, want ENOTDIR", le); return; }
     if (open("/proc/self", O_RDONLY | O_NOFOLLOW) >= 0 || errno != ELOOP) { fail(n, "open O_NOFOLLOW on link: %s (want ELOOP)", strerror(errno)); return; }
     struct stat st1, st2;

@@ -20427,6 +20427,8 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
             let e = &t[idx];
             let ino = t[tmp_owner(&t, idx)].ino;
             if e.is_dir       { (S_IFDIR | (e.mode & 0o7777), 0, ino) }
+            // The descriptor of the link itself (O_PATH | O_NOFOLLOW), with what lstat reports.
+            else if e.is_link { (0o120000 | if e.mode != 0 { e.mode & 0o7777 } else { 0o777 }, e.len as u64, ino) }
             else if e.is_sock { (S_IFSOCK | (e.mode & 0o7777), 0, ino) }
             else if e.is_fifo { (S_IFIFO | (e.mode & 0o7777), 0, ino) }
             else if e.devtype != 0 { ((if e.devtype == 1 { 0o020000 } else { 0o060000 }) | (e.mode & 0o7777), 0, ino) }
