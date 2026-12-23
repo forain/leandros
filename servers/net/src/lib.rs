@@ -8011,7 +8011,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     // On the loopback stack a bulk read (16 KiB or more queued) polls, so the window update (and the ACK
                     // of a segment that is still waiting out its delay) leaves with the read, not on
                     // a later daemon pass: a sender parked on a full window resumes at once.
-                    let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
+                    let pressure = !peek && (socket.read_opens_window() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
                     // MSG_PEEK copies without dequeuing. It used to be ignored,
                     // so a peek consumed the bytes it reported.
                     let r = if peek { socket.peek_slice(&mut data) } else { socket.recv_slice(&mut data) };
@@ -8301,7 +8301,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, iovs: &[(usize,
             }
             return err_reply(-11);
         }
-        let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
+        let pressure = !peek && (socket.read_opens_window() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
         match socket.recv_reserve(len.min(socket.recv_queue())) {
             Ok(r) => break (r, pressure),
             Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("rx-resv"); }

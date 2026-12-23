@@ -1170,6 +1170,12 @@ impl<'a> Socket<'a> {
         self.rx_limit = limit.map(|l| l.max(1));
     }
 
+    /// LEANDROS: at least half of what may be queued is: the read that takes it opens the window, which the peer
+    /// should hear of now.
+    pub fn read_opens_window(&self) -> bool {
+        self.rx_buffer.len() * 2 >= self.rx_limit.map_or(self.rx_buffer.capacity(), |l| l.min(self.rx_buffer.capacity()))
+    }
+
     /// LEANDROS: the current autotuning window limit, if autotuning is on.
     pub fn rx_autotune_clamp(&self) -> Option<usize> {
         self.rx_autotune.as_ref().map(|a| a.clamp)
@@ -9104,7 +9110,15 @@ mod test {
         assert_eq!(s.rx_edge, None);
         rxwin_deliver(&mut s, 200, &seg);
         assert_eq!(s.rx_window(), 7 * 1024);
+        // Half of the limit is full, not half of the ring.
+        assert!(!s.read_opens_window());
+        for i in 201..204 { rxwin_deliver(&mut s, i, &seg); }
+        assert!(s.read_opens_window());
+        rxwin_read_all(&mut s);
+        assert!(!s.read_opens_window());
+        rxwin_deliver(&mut s, 204, &seg);
         s.set_rx_limit(None);
+        assert!(!s.read_opens_window());
         assert_eq!(s.rx_window(), 63 * 1024);
     }
 
