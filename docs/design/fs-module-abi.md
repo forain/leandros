@@ -267,6 +267,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots.
 
+**Compared attribute changes (appended after `page_mkwrite`).** `xattr_change(sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 | -errno` is `InodeOps::xattr_change`: an `xattr_set`, or with `KXA_REMOVE` in the flags an `xattr_remove`, that is made only while the inode has the owner, group and mode in `seen` (else -EAGAIN). A table with this slot also has to honour `sa::IF_SAME` in `setattr` and `setattr_fh`; for a table without it the kernel compares just before the call and clears the flag. A table with fewer slots than the kernel knows is logged at registration.
+
 ## ABI v6 (lane fsabi6)
 
 Design: orch/designs/fsmodabi.md. Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.

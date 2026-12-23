@@ -322,8 +322,7 @@ impl InodeOps for OvlFs {
         self.layers[li].fs.xattr_get(r, ns, name, out)
     }
     fn xattr_set(&self, i: Ino, ns: XattrNs, name: &[u8], v: &[u8], f: u32) -> R<()> {
-        if Self::private(ns, name) { return Err(EOPNOTSUPP); }
-        self.w_xattr(i, |fs, up| fs.xattr_set(up, ns, name, v, f))
+        self.xattr_change(i, ns, name, Some(v), f, &SetAttr::default())
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let n = self.node(ino.0)?;
@@ -338,8 +337,11 @@ impl InodeOps for OvlFs {
         Ok(())
     }
     fn xattr_remove(&self, i: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        self.xattr_change(i, ns, name, None, 0, &SetAttr::default())
+    }
+    fn xattr_change(&self, i: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, f: u32, seen: &SetAttr) -> R<()> {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
-        self.w_xattr(i, |fs, up| fs.xattr_remove(up, ns, name))
+        self.w_xattr(i, |fs, up| fs.xattr_change(up, ns, name, v, f, seen))
     }
 }
 

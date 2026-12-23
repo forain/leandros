@@ -215,3 +215,19 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
   `Mapping` entries are dropped at the last release only when they never saw an error.
   `fsx`-style coverage: `f2fstest fsx DIR [OPS [SEED]]` (random write/read/truncate/mmap read/mmap write+msync/fsync/reopen
   against a shadow buffer, 10 000 ops).
+
+## Changes of attributes and the caller's rights
+
+chmod, chown, utimens, setxattr, removexattr and the set-id kill of a write look at the owner, group and mode of the inode, check
+the caller's rights with them, and then send the change together with what they looked at (`SetAttr::if_same`,
+`InodeOps::xattr_change`). The filesystem compares it (`SetAttr::same`) in the hold that makes the change and answers EAGAIN when it
+differs; `Serve` then looks and checks again, up to 1000 times and not after a fatal signal. A change by path that the kernel itself
+sends for a caller it checked (an overlay whose upper layer is a VFS path) carries the comparison in the message (`serve::put_seen`);
+the receiver compares and answers EAGAIN, the sender looks again.
+
+Where the comparison is not in the same hold as the change:
+
+* FUSE: the server gets the plain change. An overlay whose upper layer is a FUSE mount is the same.
+* A module built before the `xattr_change` slot: the kernel compares just before the call; loading it is logged.
+* The entries of the access ACL are not compared, only owner, group and mode: who loses write access through an ACL entry alone may
+  still finish a `user.*` attribute change that was already under way.
