@@ -64,6 +64,22 @@ impl Ids {
     }
 }
 
+/// Mount ids that go round: counted up, and from the second round on only those that nothing knows any more.
+pub struct Round { next: core::sync::atomic::AtomicU64, span: u32 }
+impl Round {
+    /// Gives out `1..=span`.
+    pub const fn new(span: u32) -> Self { Round { next: core::sync::atomic::AtomicU64::new(0), span } }
+    /// The next id for which `known` is false. It is asked in later rounds only, and must become true once the id is used; at most
+    /// `span` - 1 ids can be known. Any number of callers at once, each gets an id of its own.
+    pub fn take(&self, known: impl Fn(u32) -> bool) -> u32 {
+        loop {
+            let n = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let id = (n % self.span as u64) as u32 + 1;
+            if n < self.span as u64 || !known(id) { return id; }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +112,12 @@ mod tests {
         ids.refill(&b);
         assert!(!ids.ready());
         assert_eq!(ids.next().first(), WIN);
+    }
+
+    #[test]
+    fn mount_ids_go_round_and_skip_what_is_known() {
+        let r = Round::new(5);
+        assert_eq!([0; 5].map(|_| r.take(|_| panic!("asked in the first round"))), [1, 2, 3, 4, 5]);
+        assert_eq!([0; 4].map(|_| r.take(|id| id == 2 || id == 5)), [1, 3, 4, 1]);
     }
 }

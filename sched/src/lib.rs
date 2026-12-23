@@ -3414,7 +3414,7 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
     Some(cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])))
 }
 
-/// Ids of mounts, of the first mount namespace and of the others: counted up, so an id also tells which mounts are older.
+/// Counts every mount made: the ids of the mounts in mount namespaces, and for all when they were made, against cwds and roots.
 static MOUNT_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1000);
 /// `n` new mount ids; the first one.
 pub fn mount_ids(n: usize) -> u64 { MOUNT_IDS.fetch_add(n as u64, Ordering::SeqCst) }
@@ -3422,7 +3422,7 @@ pub fn mount_ids(n: usize) -> u64 { MOUNT_IDS.fetch_add(n as u64, Ordering::SeqC
 fn mount_ids_next() -> u64 { MOUNT_IDS.load(Ordering::SeqCst) }
 
 /// Has a task of mount namespace `mntns` its cwd or its root (a chroot keeps a mount alive like a cwd does) in the mount at `prefix`?
-/// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's id plus one,
+/// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's count plus one,
 /// or 0 when that is not known (then the path alone counts). An exited task waiting to be reaped holds no cwd or root (Linux drops
 /// its `fs_struct` in `do_exit`).
 pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool {

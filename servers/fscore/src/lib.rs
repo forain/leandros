@@ -27,7 +27,7 @@ pub mod range;
 pub mod registry;
 pub mod room;
 #[cfg(feature = "kernel")]
-mod sbid;
+pub mod sbid;
 pub mod vfast;
 #[cfg(feature = "kstore")]
 pub mod kstore;

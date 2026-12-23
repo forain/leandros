@@ -534,7 +534,7 @@ pub(crate) fn mmap_files_on_port(port: u32) -> bool {
 
 /// Is a file mapped that was opened through mount `mnt` of namespace `ns` (`vfs::ofd::mnt_of`), its descriptor closed or not?
 /// Takes address spaces: no filesystem lock held.
-fn mapped_through(ns: u16, mnt: u32) -> bool {
+pub(crate) fn mapped_through(ns: u16, mnt: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
 }
 /// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.

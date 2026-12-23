@@ -328,6 +328,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         },
     };
     vfs_server::block::init(&DISK_OPS);
+    vfs_server::alias::MAPPED.call_once(|| |id| crate::syscall::mapped_through(u16::MAX, id));
 
     // ── USB ───────────────────────────────────────────────────────────────────
     usb::xhci::isoch::set_cmdline(crate::boot_cmdline().unwrap_or(""));

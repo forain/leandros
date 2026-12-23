@@ -1473,8 +1473,10 @@ pub struct Alias {
     pub device: Vec<u8>,
     /// Per-mount `MNT_RDONLY | MNT_NODEV | MNT_NOEXEC` (enforced like a non-zero namespace's mount).
     pub flags: u8,
-    /// Unique, monotonically increasing mount generation (what fds record).
+    /// The mount's id (`next_id`), what fds record.
     pub gen: u32,
+    /// See [`made`].
+    pub made: u64,
     /// Set-ID bits are honoured below this mount (a further mount of an f2fs volume made without nosuid). Every other
     /// alias mount is nosuid.
     pub suid: bool,
@@ -1490,8 +1492,8 @@ pub const ENFORCED: u8 = super::MNT_RDONLY | super::MNT_NODEV | super::MNT_NOEXE
 const CARRIED: u8 = ENFORCED | super::MNT_NOATIME | super::MNT_NOSYMFOLLOW;
 
 static ALIASES: Mutex<Vec<Alias>> = Mutex::new(Vec::new());
-/// Mount points created by binding a path onto itself: `(path, flags, id, below)`, the last two as in [`Alias`].
-static SELF_BINDS: Mutex<Vec<(Vec<u8>, u8, u32, u32)>> = Mutex::new(Vec::new());
+/// Mount points created by binding a path onto itself: `(path, flags, id, below, made)`, the last three as in [`Alias`].
+static SELF_BINDS: Mutex<Vec<(Vec<u8>, u8, u32, u32, u64)>> = Mutex::new(Vec::new());
 /// `SELF_BINDS.len()`, kept next to every push/remove so lookups skip the lock while it is empty.
 static SELF_N: AtomicUsize = AtomicUsize::new(0);
 /// Mounts some open file description was opened under: id -> `(refs, flags)`.
@@ -1501,9 +1503,28 @@ static SELF_N: AtomicUsize = AtomicUsize::new(0);
 /// exactly while `refs > 0`: the last `mnt_unref` frees it.
 static MREFS: Mutex<Table<(u32, Option<u8>)>> = Mutex::new(Table::new());
 
-fn next_id() -> u32 { (sched::mount_ids(1) as u32 & 0x7fff_ffff) | 0x8000_0000 }
-/// What `sched::cwd_or_root_in` wants to know of the mount `id`.
-pub fn made(id: u32) -> u64 { (id & 0x7fff_ffff) as u64 + 1 }
+/// Is a file mapped that was opened through mount `id`? Set by the kernel, which keeps the mappings.
+pub static MAPPED: spin::Once<fn(u32) -> bool> = spin::Once::new();
+/// The id of a new mount: a counter of its own (mount namespaces have theirs), without the highest values, and never one that a
+/// mount, an open file or a mapping still has. Call it without the tables' locks.
+fn next_id() -> u32 {
+    static IDS: fscore::sbid::Round = fscore::sbid::Round::new(0x7fff_fff0);
+    0x8000_0000 | IDS.take(|n| {
+        let id = 0x8000_0000 | n;
+        // One lock after the other: the last question takes address spaces.
+        let mount = ALIASES.lock().iter().any(|a| a.gen == id);
+        let mount = mount || { let t = SELF_BINDS.lock(); t.iter().any(|m| m.2 == id) };
+        let file = mount || { let t = MREFS.lock(); t.get(id).is_some() };
+        file || MAPPED.get().map_or(false, |f| f(id))
+    })
+}
+/// When a mount is made, for [`made`]: one more than the shared count, so that every cwd and root set before is older.
+fn made_now() -> u64 { sched::mount_ids(1) + 1 }
+/// What `sched::cwd_or_root_in` wants to know of the mount `id`: 0 when there is none.
+pub fn made(id: u32) -> u64 {
+    if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id) { return a.made; }
+    SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(0, |m| m.4)
+}
 /// Is `id` an ns-0 mount generation id?
 pub fn is_gen(id: u32) -> bool { id & 0x8000_0000 != 0 }
 /// An open file description now holds a reference on ns-0 mount `id`.
@@ -1735,7 +1756,7 @@ fn rebase(p: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
 /// alias whose source lies under its own mount point (a loop); ENOSPC when
 /// the table is full; ENOMEM when it cannot grow. On an error nothing changed.
 pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]) -> Result<(), i32> {
-    let below = crate::next_mount_id();
+    let (below, id) = (crate::next_mount_id(), next_id());
     if mountpoint == source {
         // A self-bind (`mount --bind /run/netns /run/netns`): the path stays
         // as it is, but becomes a mount point so its propagation can change.
@@ -1743,7 +1764,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         let mut sb = lock_room(&SELF_BINDS, 1)?;
         if !sb.iter().any(|m| m.0.as_slice() == mountpoint) {
             if sb.len() >= MAX_ALIASES { return Err(-28); }
-            sb.push((mp, 0, next_id(), below));
+            sb.push((mp, 0, id, below, made_now()));
             SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump();
         }
         return Ok(());
@@ -1759,7 +1780,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         a.fstype = fstype;
         core::mem::swap(&mut a.device, &mut dev);
         detach(a.gen, a.flags);
-        a.gen = next_id();
+        (a.gen, a.made) = (id, made_now());
         a.flags = 0;
         a.suid = false;
         a.below = below;
@@ -1772,7 +1793,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         return Ok(());
     }
     if t.len() >= MAX_ALIASES { return Err(-28); }
-    t.push(Alias { mountpoint: mp, source: src, fstype, device: dev, flags: 0, gen: next_id(), suid: false, below });
+    t.push(Alias { mountpoint: mp, source: src, fstype, device: dev, flags: 0, gen: id, made: made_now(), suid: false, below });
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     // A mount holds a reference on the tmpfs instance it exposes.
     if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
