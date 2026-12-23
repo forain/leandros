@@ -28,7 +28,7 @@ const HOLD_LEASE_S: u64 = 300;
 
 pub fn note_armed() { ARMED.store(true, Ordering::Release); }
 
-/// Called by every plain restart: in a trial boot, clear the one-shot flag.
+/// Called by every plain restart and by kexec: in a trial boot, clear the one-shot flag.
 pub fn before_plain_reset() {
     if ACTIVE.load(Ordering::Acquire) && !ARMED.load(Ordering::Acquire) {
         crate::power::clear_reboot_flag();

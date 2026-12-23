@@ -831,6 +831,9 @@ pub fn emergency_restart(why: &str) -> ! {
 /// one, resets the PCI functions (kexec::devreset) and jumps.
 fn kernel_kexec() -> isize {
     if let Err(e) = crate::kexec::exec_prepare() { return e; }
+    // The next kernel is not told that it follows a trial, so it would not clear
+    // the firmware's flag before its own plain reset.
+    crate::tryboot::before_plain_reset();
     shutdown_prepare(SYSTEM_KEXEC);
     nvidia_kexec_unload();
     let mut cfg = RebootCfg::from_cmdline();
