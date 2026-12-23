@@ -126,6 +126,8 @@ mod imp {
     /// Dirty pages of the file.
     pub fn dirty_pages(key: u64) -> usize { ModKStore::from_kernel().dirty_in(key, key) }
     pub fn drop_file(key: u64) { ModKStore::from_kernel().drop_file(key) }
+    /// The calling process is being killed.
+    pub fn killed() -> bool { kmod_kapi::nv::fatal_signal_pending() }
 
     /// Memory of a read-write mount while its lock is held: a pool of the kernel (`mm::slab::nofail`). This crate's allocator ends
     /// in the kernel's, on the same task, so the scope covers it.
