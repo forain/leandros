@@ -106,8 +106,8 @@ The graphics side of this (Venus, virgl, Zink, Mesa, KMS) is documented in
 
 - **init** supervises the graphical login next to the serial getty and the VT 2..6
   logins ([../userland/programs.md](../userland/programs.md#init)). greetd's whole
-  chain writes to `/var/log/greetd.log` through a rotating logger (two 8 MiB
-  generations), not to the framebuffer console the compositor is about to draw over.
+  chain writes to `/var/log/greetd.log` through a rotating logger (four
+  boots kept, 4 MiB each), not to the framebuffer console the compositor is about to draw over.
 - **greetd** runs the greeter session (cosmic-comp in kiosk mode with
   `greeter-launch` as its child) and, after a successful login, the user's session
   ([login.md](login.md)).
@@ -127,7 +127,7 @@ staging. A COSMIC symptom is treated as evidence about LeandrOS until proved oth
 and that has been right far more often than not.
 
 The patches that remain (three in cosmic-comp, one in cosmic-idle) live in the
-`forain/leandros-apk` recipes. Two others once existed and both are retired:
+`forain/leandros-apk` recipes; the other `-leandros` rebuilds only change build features. Two others once existed and both are retired:
 
 - **cosmic-greeter** carried `0001-locker-idle-without-logind.patch`. It went by a
   staging decision instead: the binary is staged as `/bin/cosmic-greeter-login`, so
@@ -165,7 +165,7 @@ the only place to fix them (`artifacts/notes/lane-blankplay-2026-10-18.md`):
 
 Patches to software that is *not* COSMIC are a different matter and are made freely when
 they are the right fix: busd (ours to ship, [session.md](session.md#busd)), greetd
-([login.md](login.md#the-greetd-deltas)), brush, sudo-rs, and two Mesa patches.
+([login.md](login.md#the-greetd-deltas)), brush, sudo-rs, the portal frontend and Mesa.
 
 ### GPU rendering only
 
@@ -223,9 +223,9 @@ four a component is in.
 
 Summarised here; the full list with causes is [limitations.md](limitations.md).
 
-- greetd uses no PAM stack and records no utmpx; the greeter's own compositor runs as root.
-- No document portal (no FUSE), no ScreenCast through the portal.
-- Not everything behind the new applets is real yet: the workspaces applet is not in the default panel config, Lock and Suspend in the power applet do nothing, and cosmic-screenshot's capture path is unverified. Power off and restart now work from the greeter and as a regular user, and the Bluetooth applet runs over the `org.bluez` shim ([../servers/bluetooth.md](../servers/bluetooth.md#c-orgbluez-for-the-desktop-leandros-sysbus-bluez-portssysbussrcbluez)).
+- The greeter's own compositor runs as root, and its session is not recorded in utmpx.
+- No document portal.
+- Not everything behind the applets is real yet: Lock and Suspend in the power applet do nothing. Power off and restart work from the greeter and as a regular user, and the Bluetooth applet runs over the `org.bluez` shim ([../servers/bluetooth.md](../servers/bluetooth.md#c-orgbluez-for-the-desktop-leandros-sysbus-bluez-portssysbussrcbluez)).
 - A use-after-free in iced's SCTK thread can crash `cosmic-term` on exit (upstream; Linux
   has it too).
 
@@ -237,7 +237,7 @@ Summarised here; the full list with causes is [limitations.md](limitations.md).
 | [userland/greeter-launch/](../../userland/greeter-launch/) | the greeter's privilege drop |
 | [artifacts/m6-session-data/start-cosmic-leandros](../../artifacts/m6-session-data/start-cosmic-leandros) | the session launcher (POSIX sh, brush-safe) |
 | [ports/busd/](../../ports/busd/), [ports/dbus/session-pkg/](../../ports/dbus/session-pkg/) | the broker, its patches, `session.conf`, the `.service` files |
-| [ports/sysbus/](../../ports/sysbus/) | login1, locale1, UPower, power-profiles, PolicyKit1, RealtimeKit1 |
+| [ports/sysbus/](../../ports/sysbus/) | login1, locale1, timedate1, UPower, power-profiles, PolicyKit1, RealtimeKit1, PackageKit, NetworkManager, BlueZ, SwitcherooControl, the a11y bus |
 | [ports/portal/](../../ports/portal/) | xdg-desktop-portal + the COSMIC backend |
 | [ports/cosmic-comp/](../../ports/cosmic-comp/), [ports/cosmic-session/](../../ports/cosmic-session/), [ports/cosmic-greeter/](../../ports/cosmic-greeter/), [ports/cosmic-wgpu/](../../ports/cosmic-wgpu/), [ports/pop-launcher/](../../ports/pop-launcher/) | COSMIC build recipes |
 | [scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py) | what lands in the image, and the long comments on why |

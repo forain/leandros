@@ -5,7 +5,7 @@ The default boot ends at a COSMIC login screen: upstream
 unprivileged as its own system account (uid 990), authenticates against `/etc/shadow`,
 and hands off to a COSMIC session running as the account that logged in. This page
 explains the chain, the three kernel-shaped constraints that dictate its form, and the
-pieces LeandrOS supplies in place of PAM, logind and seatd.
+pieces LeandrOS supplies in place of logind and seatd.
 
 For the user-facing side — accounts, passwords, the text-login opt-out — see
 [../getting-started/logging-in.md](../getting-started/logging-in.md).
@@ -49,7 +49,7 @@ init
          │    sh -c '. /etc/profile; exec cosmic-comp /bin/greeter-launch --no-xwayland'
          │      └─ cosmic-comp (kiosk)  binds wayland-N in /run/user/990
          │           └─ greeter-launch  chown sockets → setgroups/setresgid/setresuid(990)
-         │                              → getuid() == 990? → execve
+         │                              → getuid() == 990? → dbus-run-session
          │                └─ /bin/cosmic-greeter-login   greeter::main(), uid 990
          └─ on success, user session (uid of the account):
               sh -c '. /etc/profile; exec <cosmic.desktop Exec>'   XDG_RUNTIME_DIR=/run/user/<uid>
@@ -67,7 +67,8 @@ init
    looks the `cosmic-greeter` account up by name, `chown`s the compositor's
    `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` and greetd's `$GREETD_SOCK` to it while still root,
    sets the account's supplementary groups (`video`, `input`), `setresgid`/`setresuid`s,
-   **reads `getuid()` back**, and `execve`s `/bin/cosmic-greeter-login`.
+   **reads `getuid()` back**, and `execve`s `dbus-run-session -- /bin/cosmic-greeter-login`
+   (a link to `/usr/libexec/cosmic-greeter-login` of the `cosmic-greeter-leandros` package).
 4. **cosmic-greeter** authenticates over greetd's IPC (it makes no PAM calls of its own in
    the login role). greetd's session worker authenticates through PAM, then
    starts the session selected in `/usr/share/wayland-sessions/cosmic.desktop` as the user,
@@ -134,7 +135,7 @@ Without it the libseat shim binds the seat to "the VT on screen when the composi
 started", which is VT 2 if someone happens to be looking at VT 2 — and the compositor then
 puts VT 2 into `KD_GRAPHICS` and believes it owns it.
 
-### greetd's control socket cannot live in `/run`
+### Where greetd's control socket lives
 
 `/run` is a tmpfs (VFS `TMPFS_ROOTS`, as on Linux), so greetd binds upstream's
 `/run/greetd-<pid>.sock` unpatched.
@@ -179,13 +180,15 @@ stacks. Two LeandrOS-side pieces keep it working:
 
 ### The greetd deltas
 
-greetd is pinned at `d6733e9` (0.10.3-22) and carries three patches
+greetd is pinned at `d6733e9` (0.10.3-22) and carries four patches
 ([ports/greetd/README.md](../../ports/greetd/README.md)):
 
 | Patch | Why |
 |---|---|
-| `0001-leandros.patch` | greetd re-executes itself via `/proc/self/exe` for each session worker; the VFS synthesises that path inside `readlink(2)` only, so `execve` on it is `ENOENT`. The patch resolves it with `current_exe()` before the fork. It also adds utmpx/wtmp/lastlog and session-cgroup bookkeeping around the PAM session. |
+| `0001-leandros.patch` | greetd re-executes itself for each session worker; the patch resolves the path with `current_exe()` before the fork, so a failure is an error in the parent and not a lost child. It also adds utmpx/wtmp/lastlog and session-cgroup bookkeeping around the PAM session. |
 | `0002-fakegreet-leandros.patch` | avoids `std::fs::canonicalize` (musl's `realpath` via `open(O_PATH)` + `/proc/self/fd`), which fakegreet `.unwrap()`ed |
+| `0004-trace-leandros.patch` | the trace lines described [below](#login-diagnostics-and-the-greetd-build-cache) |
+| `0005-session-leandros.patch` | moves the utmpx and session-cgroup records into the `session-leandros` crate |
 
 Of the five workspace crates, `agreety` is not built (`/bin/login` has that role);
 `fakegreet` is.
@@ -209,7 +212,7 @@ greetd is staged by a hash of its source inputs: `greetd-lane/<arch>/<srchash>/{
   utmpx/wtmp/lastlog records (line `greetd`) for the user's login only.
 - **Landmines recorded in the port** ([ports/greetd/README.md](../../ports/greetd/README.md#landmines)):
   greetd's parent-to-worker channel is a `UnixDatagram` socketpair (a message up to
-  212960 bytes goes through, a larger one is `EMSGSIZE`, as on Linux); `prctl(PR_SET_PDEATHSIG)` is accepted and does nothing; cosmic-comp's
+  212960 bytes goes through, a larger one is `EMSGSIZE`, as on Linux); cosmic-comp's
   argument order is load-bearing (the kiosk child is the *first* argument, so
   `cosmic-comp --no-xwayland <exec>` tries to spawn `--no-xwayland`).
 - **`--no-xwayland` is not optional.** The session does not use Xwayland, and smithay's

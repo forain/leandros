@@ -6,7 +6,7 @@ Sound leaves a LeandrOS machine through one playback stream, driven by a kernel 
 
 ```
  Firefox (libpulse) ─► pipewire-pulse ─┐
- cosmic-settings-daemon (libpipewire) ─┼─► PipeWire 1.2.7 graph ─► leandros-snd-sink ─┐
+ cosmic-settings-daemon (libpipewire) ─┼─► PipeWire graph       ─► leandros-snd-sink ─┐
  pw-play / pw-cat / DOOM ──────────────┘   (WirePlumber policy)     (graph driver)     │ write(/dev/pipewire)
                                                                                         ▼
  aplay / MAME / DOOM on the console ── legacy IPC (auxv port) ──► kernel audio server (servers/pipewire)
@@ -86,11 +86,11 @@ A 64 KiB **spool** sits between producers and the hardware ring. Clients never b
 
 ## PipeWire sessions
 
-A graphical session runs Alpine's **PipeWire, WirePlumber 0.5 and pipewire-pulse** (PipeWire 1.2.7 until the tree moved to Alpine edge on 2026-11-27, 1.6 since) (plus `pw-cli`, `pw-cat`, `pw-play`, `wpctl`), staged by [`ports/pipewire/build.sh`](../ports/pipewire/build.sh) and started once per runtime directory by the session launcher; PipeWire's `context.exec` then starts WirePlumber, the sink and pipewire-pulse. There is **no ALSA ABI** (no `/dev/snd`, no `hw_params`, no mmap status page), so the only output is a PipeWire client:
+A graphical session runs Alpine's **PipeWire, WirePlumber 0.5 and pipewire-pulse** (1.6) (plus `pw-cli`, `pw-cat`, `pw-play`, `wpctl`), staged by [`ports/pipewire/build.sh`](../ports/pipewire/build.sh) and started once per runtime directory by the session launcher; PipeWire's `context.exec` then starts WirePlumber, the sink and pipewire-pulse. There is **no ALSA ABI** (no `/dev/snd`, no `hw_params`, no mmap status page), so the only output is a PipeWire client (`leandros-snd-source` is its counterpart for the microphone, [above](#capture-jack-sense-and-the-display-codec)):
 
 **`leandros-snd-sink`** is an `Audio/Sink` node that drives the graph, timed like spa-alsa's timer-scheduled mode: a timer per quantum, `GET_DELAY` to read the device's queue depth, and a DLL steering the rate to keep 4096 frames queued. Two simpler designs were rejected: blocking writes would keep the 64 KiB spool full (adding a second of latency) and spin a CPU in the back-pressure loop, and a writer paced by PipeWire's dummy driver would let the tick pump's silence interleave with real samples. The graph runs at 48 kHz with a 1024-frame quantum. WirePlumber's profile disables the ALSA, Bluetooth, video, logind and reserve-device monitors that cannot work here; the standard policy (default node, linking, volume restore) treats the sink like any virtual sink.
 
-**What COSMIC needs.** COSMIC's audio applet, OSD and Settings → Sound page are varlink clients of `cosmic-settings-daemon`; only the daemon speaks PipeWire (via `libpipewire-0.3`), reading the default sink from WirePlumber's metadata and setting volume through node properties. Before real PipeWire shipped, the daemon was linked against an inert stub `libpipewire` exporting the 63 `pw_*` functions it imports, every constructor returning NULL — safe because the daemon's PipeWire thread treats creation failure as "retry later" and never dereferences anything. The real 1.2.7 library has the same ABI, so the stub was swapped out with no rebuild of the daemon or the portal.
+**What COSMIC needs.** COSMIC's audio applet, OSD and Settings → Sound page are varlink clients of `cosmic-settings-daemon`; only the daemon speaks PipeWire (via `libpipewire-0.3`), reading the default sink from WirePlumber's metadata and setting volume through node properties.
 
 **Firefox** reaches sound through **pipewire-pulse**. Its cubeb backend tries PulseAudio first, by `dlopen`ing `libpulse.so.0` — which the dependency walk never saw, so it was staged explicitly. Two kernel bugs then hid behind each other: musl's `PTHREAD_PRIO_INHERIT` mutex probe needed **PI futexes** (`FUTEX_LOCK_PI` was `ENOSYS`, and libpulse asserts), and libpulse's mainloop wake-up `send()`s on a pipe and falls back to `write()` only on **`ENOTSOCK`**, which the kernel answered as `EBADF`. Both are implemented now; see [Threads and futex](kernel/threads-and-futex.md) and [Networking](servers/networking.md).
 

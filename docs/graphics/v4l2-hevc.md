@@ -20,7 +20,7 @@ An open of a node is a context with an OUTPUT queue (coded data in) and a CAPTUR
 
 **Stateful decoders** follow the kernel's dev-decoder rules: the first parsed header raises `SOURCE_CHANGE`, the client sets up CAPTURE, a `DECODER_CMD` stop drains (the last CAPTURE buffer carries `V4L2_BUF_FLAG_LAST`, then `DQBUF` fails with `EPIPE` and an EOS event arrives), a `STREAMOFF`/`STREAMON` of OUTPUT is a seek, and a resolution change raises `SOURCE_CHANGE` again. **Stateless decoders** take one OUTPUT buffer plus the request's controls per job, only through the request API: the client allocates a request from the media node, binds controls and buffers with `request_fd`, queues the request and waits for `POLLPRI`.
 
-The framework is checked with `v4l2-compliance` (Alpine's `v4l-utils` are in the image) against the test codec, `v4l2-compliance -d /dev/video13` (suite `v4l2comp`): all but a few items pass on both architectures. `vdectest` checks every path and the Linux UAPI struct sizes, offsets and ioctl numbers (suite `vdec`). sysfs: `/sys/class/video4linux`, `/sys/class/media` and `/sys/dev/char/<major>:<minor>` are staged for every registered node, and the libudev shim lists the HEVC video and media nodes.
+The framework is checked with `v4l2-compliance` (Alpine's `v4l-utils` are in the image) against the test codec, `v4l2-compliance -d /dev/video13` (suite `v4l2comp`): all but a few items pass on both architectures. `vdectest` checks every path and the Linux UAPI struct sizes, offsets and ioctl numbers (suite `vdec`). sysfs: `/sys/class/video4linux`, `/sys/class/media` and `/sys/dev/char/<major>:<minor>` exist for every registered node, and the libudev shim lists the HEVC video and media nodes.
 
 ## The Pi 5 HEVC decoder
 
@@ -41,7 +41,7 @@ Correctness was measured against software decoding with `framecrc`: the full cli
 ## Userland
 
 - **FFmpeg on aarch64** is the `rpi-ffmpeg9` APK from the public LeandrOS APK repository (`forain/leandros-apk`, repository `leandros`, signed index pinned by `ports/apk/keys`): FFmpeg 9.1 plus the Raspberry Pi patch set (DRM_PRIME `hevc_v4l2m2m`, the V4L2 Request HEVC hwaccel, SAND and `NV12_COL128`, the `unsand` filter). `ports/alpine/world.aarch64` lists `rpi-ffmpeg9-libs` (it provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`) and `rpi-ffmpeg9-tools` (`/usr/bin/ffmpeg`, `ffprobe`). x86_64 keeps Alpine's stock FFmpeg. Try `ffmpeg -hwaccel drm -i clip.hevc -f null -` (stateless) or `ffmpeg -c:v hevc_v4l2m2m -i clip.hevc -f null -` (stateful).
-- **Firefox** dlopens `libavcodec.so.62` or older for system FFmpeg, so Alpine's `ffmpeg8-libavcodec` (`.62`) is installed beside `.63` on both architectures; on x86_64 and the laptop that gives H.264 and VA-API decode. On the Pi, Firefox 161 loads the fork's `.63` and plays HEVC through `hevc_v4l2m2m` on `/dev/video20` with its RDD process at about 2 % CPU (63 % in software).
+- **Firefox** dlopens `libavcodec.so.62` or older for system FFmpeg, so Alpine's `ffmpeg8-libavcodec` (`.62`) is installed beside `.63` on both architectures; on x86_64 and the laptop that gives H.264 and VA-API decode. On the Pi, Firefox loads the fork's `.63` and plays HEVC through `hevc_v4l2m2m` on `/dev/video20` with its RDD process at about 2 % CPU (63 % in software).
 
 ## Limitations
 

@@ -14,7 +14,7 @@ Implementation lanes:
 | Lane | Part |
 |---|---|
 | L1 | The interface registry (`drivers/src/netdev.rs`) and one IP stack per interface (`servers/net`) |
-| L2 | The device itself (`servers/net/src/netctl.rs`) |
+| L2 | The device itself (`servers/net/src/netctl/`) |
 | L3 | The Wi-Fi backends behind [`drivers/src/wifi_api.rs`](../../drivers/src/wifi_api.rs) |
 | L4 | The NM shim |
 
@@ -23,7 +23,7 @@ Implementation lanes:
 | Piece | Summary |
 |---|---|
 | Node | `/dev/netctl`, char **10:242**, `root:netdev 0664`. `netdev` is gid **108** |
-| Commands | ioctls, type `'N'`. Seven read ioctls (any open) and five mutating ioctls (write-capable open only) |
+| Commands | ioctls, type `'N'`. Seven read ioctls (any open) and seven mutating ioctls (write-capable open only) |
 | State | `read(2)` of fixed **64-byte** event records. Every open starts with a full snapshot, then deltas. `poll`/`epoll` give `POLLIN` |
 | Overflow | Lossless. The queue is dropped, then `RESYNC` and a fresh snapshot follow |
 | Profiles | `/etc/leandros/network/profiles.{a,b}`, A/B slots, `seq` + CRC-32, newest valid wins. Userland writes them, the kernel reads them |
@@ -37,7 +37,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 - **`O_RDONLY`**: anyone. A read-only open can read events, use every `NETCTL_GET_*` ioctl and `NETCTL_REQUEST_SNAPSHOT`.
 - **`O_WRONLY` / `O_RDWR`**: needs euid 0, or gid 108 as the egid or among the supplementary groups. Otherwise open fails with **`EACCES`**. This is the ordinary VFS mode check on the node's `root:netdev 0664` metadata (`dyn_dev_meta`).
 - The device server records at `VFS_OPEN` whether the open is write-capable (access mode ≠ `O_RDONLY`).
-  - A **mutating ioctl** (nr ≥ `0x20`: `SCAN`, `CONNECT`, `DISCONNECT`, `SET_RADIO`, `RELOAD_PROFILES`, `SET_METRIC`) on a read-only open answers **`EPERM`**.
+  - A **mutating ioctl** (nr ≥ `0x20`: `SCAN`, `CONNECT`, `DISCONNECT`, `SET_RADIO`, `RELOAD_PROFILES`, `SET_METRIC`, `NETWATCH_DISARM`) on a read-only open answers **`EPERM`**.
   - This is enforced in the device server itself. It does not rely on the VFS refusing anything.
 - Nothing is re-checked per call. A descriptor passed with `SCM_RIGHTS` or inherited by `fork` keeps the capability of its open. Removing a user from `netdev` takes effect at their next login.
 - There is no broker. The NM shim runs as the session user and opens the node with that user's credentials, so it cannot launder authority. A `netdev` member who bypasses the shim and talks to the node directly is doing exactly what membership allows.

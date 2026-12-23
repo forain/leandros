@@ -47,7 +47,7 @@ Venus requires a **Linux host**. Upstream virglrenderer's Venus renderer depends
 
 ### The guest Vulkan stack
 
-Mesa's Venus ICD is built in the same tree as the Zink megadriver, so the two are ABI-consistent ([mesa.md](mesa.md)). The original `vktest` deliberately had no Khronos loader — it `dlopen`ed the ICD and called `vk_icdGetInstanceProcAddr` directly, which removed a whole port from the path. Zink, however, `dlopen`s `libvulkan.so.1` and has no other way to find an ICD, so the Khronos loader now ships, with one ICD manifest per image (`virtio_icd.<arch>.json`).
+Mesa's Venus ICD comes from the same `mesa-leandros` build as the Zink megadriver, so the two are ABI-consistent ([mesa.md](mesa.md)). The original `vktest` deliberately had no Khronos loader — it `dlopen`ed the ICD and called `vk_icdGetInstanceProcAddr` directly, which removed a whole port from the path. Zink, however, `dlopen`s `libvulkan.so.1` and has no other way to find an ICD, so the Khronos loader now ships, with one ICD manifest per image (`virtio_icd.<arch>.json`).
 
 ### Presenting
 
@@ -67,7 +67,7 @@ A further trap affects every pixel check of a GL scanout: once GL scanout engage
 
 ### Test binaries
 
-`vktest` and `vkrender` are C probes built against the Mesa port and staged into images; they are not version-controlled. `vkwl` is: `ports/vkwl-test/` (dynamic musl, `build.sh`), run by `host:vkwltest.py` (suite `vkwl`, x86_64 `--venus` only; it counts the compositor's frame callbacks). They delivered their findings; capabilities worth guarding permanently are rewritten as Rust tests under `userland/`. The in-tree guard is `venustest`.
+`vktest` and `vkrender` were C probes and are no longer in the tree; `vkprobe` and `vkquery` ([`ports/gputests`](../../ports/gputests)) list the Vulkan devices and their properties today. `vkwl` is in `ports/vkwl-test/` (dynamic musl, `build.sh`), run by `host:vkwltest.py` (suite `vkwl`, x86_64 `--venus` only; it counts the compositor's frame callbacks). Capabilities worth guarding permanently are rewritten as Rust tests under `userland/`. The in-tree guard is `venustest`.
 
 ## Design decisions
 
