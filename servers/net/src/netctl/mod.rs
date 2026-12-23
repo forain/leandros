@@ -994,7 +994,9 @@ fn query(nr: u8, ptr: usize) -> Result<i64, i32> {
         _ => NcProfileMeta::SIZE,
     };
     let stride = if q.elem_size == 0 { own } else { q.elem_size as usize };
-    if stride < own { return Err(errno::EINVAL); }
+    // Room for later versions of the structures, which stay far below a page.
+    const MAX_STRIDE: usize = 4096;
+    if stride < own || stride > MAX_STRIDE { return Err(errno::EINVAL); }
     let ix = q.ifindex;
     // Collect under the lock, copy out without it.
     let mut elems: Vec<u8> = Vec::new();
