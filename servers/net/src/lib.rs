@@ -6878,8 +6878,10 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
     }
     // A plain send()/write() with SO_PASSCRED on either end carries the sender's
     // credentials, as sendmsg does (Linux scm_send/maybe_add_creds).
-    if PASSCRED_USED.load(Ordering::Relaxed) && addr_ptr == 0 && len > 0 {
-        let end = unix_stream_end(pid, fd)
+    // An empty datagram is a message too (udevd's workers report with one, and
+    // only the credentials say whose it is); an empty stream send is nothing.
+    if PASSCRED_USED.load(Ordering::Relaxed) && addr_ptr == 0 {
+        let end = if len > 0 { unix_stream_end(pid, fd) } else { None }
             .or_else(|| if unix_dgram_connected(pid, fd) { unix_conn_end(pid, fd) } else { None });
         if let Some((ci, _)) = end {
             if send_cred(pid, ci, None).is_some() {

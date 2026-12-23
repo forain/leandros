@@ -35,6 +35,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -2690,6 +2691,35 @@ static int t_scm_cred_plain_send(void)
     return 0;
 }
 
+/* An empty datagram is a message: poll says so, and recvmsg gives 0 and the sender. */
+static int t_scm_cred_empty(void)
+{
+    int sp[2], types[2] = { SOCK_DGRAM, SOCK_SEQPACKET };
+    for (int i = 0; i < 2; i++) {
+        CHECK(socketpair(AF_UNIX, types[i], 0, sp) == 0 && set_passcred(sp[0]) == 0);
+        for (int k = 0; k < 2; k++) {
+            pid_t c = fork();
+            CHECK(c >= 0);
+            if (c == 0) _exit((k ? send(sp[1], "", 0, 0) : write(sp[1], "", 0)) == 0 ? 0 : 2);
+            CHECK(child_ok(c) == 0);
+            struct pollfd p = { .fd = sp[0], .events = POLLIN };
+            CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+            char d, cb[CMSG_SPACE(sizeof(struct ucred))];
+            struct iovec iov = { &d, 0 };
+            struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb };
+            struct ucred u = { 0 };
+            CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == 0);
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            CHECK(h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS);
+            memcpy(&u, CMSG_DATA(h), sizeof u);
+            CHECK(u.pid == c && u.uid == getuid());
+            errno = 0; CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        }
+        close(sp[0]); close(sp[1]);
+    }
+    return 0;
+}
+
 /* Data queued before SO_PASSCRED is switched on names nobody: pid 0 and the overflow ids (seen on Linux 7.3). */
 static int t_scm_cred_late_enable(void)
 {
@@ -3938,7 +3968,7 @@ static int run_userns_cases(void)
         { "setns_ioctl", t_setns_ioctl }, { "setns_pidfd", t_setns_pidfd }, { "setns_pidfd_gate", t_setns_pidfd_gate }, { "setns_fd_holds", t_setns_fd_holds }, { "setns_uts", t_setns_uts },
         { "scm_cred_into_pidns", t_scm_cred_into_pidns }, { "scm_cred_from_pidns", t_scm_cred_from_pidns },
         { "scm_cred_self_in_pidns", t_scm_cred_self_in_pidns }, { "scm_cred_unmapped", t_scm_cred_unmapped },
-        { "scm_cred_forge", t_scm_cred_forge }, { "scm_cred_accept_inherit", t_scm_cred_accept_inherit },
+        { "scm_cred_forge", t_scm_cred_forge }, { "scm_cred_empty", t_scm_cred_empty }, { "scm_cred_accept_inherit", t_scm_cred_accept_inherit },
         { "scm_cred_plain_send", t_scm_cred_plain_send }, { "scm_cred_late_enable", t_scm_cred_late_enable }, { "unix_dgram_sendto", t_unix_dgram_sendto }, { "unix_dgram_connect", t_unix_dgram_connect }, { "unix_dgram_filter", t_unix_dgram_filter }, { "unix_dgram_peer_gone", t_unix_dgram_peer_gone }, { "unix_dgram_trunc_peek", t_unix_dgram_trunc_peek }, { "unix_dgram_poll_block", t_unix_dgram_poll_block }, { "unix_dgram_rights", t_unix_dgram_rights }, { "unix_dgram_gc_cycle", t_unix_dgram_gc_cycle }, { "unix_dgram_gc_live", t_unix_dgram_gc_live }, { "unix_dgram_wmem", t_unix_dgram_wmem }, { "unix_dgram_types", t_unix_dgram_types }, { "unix_dgram_autobind", t_unix_dgram_autobind }, { "unix_dgram_syslog", t_unix_dgram_syslog }, { "sigsys_in_pidns", t_sigsys_in_pidns }, { "timer_sig_in_pidns", t_timer_sig_in_pidns },
         { "uts_unpriv", t_uts_unpriv }, { "uts_copy_inherit", t_uts_copy_inherit }, { "uts_host_userns_eperm", t_uts_in_host_userns },
         { "prio_user_scoped", t_prio_user_scoped }, { "timer_thread_id", t_timer_thread_id }, { "tty_pgrp_view", t_tty_pgrp_view },
