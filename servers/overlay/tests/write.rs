@@ -3,6 +3,7 @@ use fscore::stack::Layer;
 use fscore::testfs::RamFs;
 use fscore::*;
 use overlay_server::OvlFs;
+use std::sync::atomic::Ordering;
 
 fn cx() -> Cx { Cx::root() }
 fn mk(fs: &Arc<RamFs>, dir: Ino, name: &str, n: NewNode<'_>) -> Ino {
@@ -403,4 +404,63 @@ fn volatile_marks_the_workdir() {
     up.unlink(i, b"volatile", true, &cx()).unwrap();
     // an empty `incompat` is no objection
     assert!(again(&up, &lo).is_ok());
+}
+
+/// A mark that cannot be made in full is taken back: the next mount is not refused for a mount that never was.
+#[test]
+fn volatile_failure_leaves_no_mark() {
+    for n in 1..=3 {
+        let (up, lo, o) = setup();
+        up.probe.create_full.store(n, Ordering::Relaxed);
+        assert_eq!(o.set_volatile(), Err(ENOSPC));
+        drop(o);
+        assert!(again(&up, &lo).is_ok(), "create {n}");
+    }
+}
+
+/// Only "no such xattr" and "no xattrs here" say that a file is complete.
+#[test]
+fn metacopy_xattr_errors_are_reported() {
+    let (up, lo, o) = meta_setup();
+    chmod(&o, lk(&o, o.root(), "f").unwrap().ino, 0o600);
+    drop(o);
+    for (err, want) in [(EIO, Some(EIO)), (Errno(4), Some(Errno(4))), (EACCES, Some(EACCES)), (EOPNOTSUPP, None), (ENODATA, None)] {
+        let o = again(&up, &lo).unwrap();
+        o.set_metacopy(true);
+        up.probe.xattr_err.store(err.0, Ordering::Relaxed);
+        assert_eq!(lk(&o, o.root(), "f").err(), want);
+        up.probe.xattr_err.store(0, Ordering::Relaxed);
+    }
+    let o = again(&up, &lo).unwrap();
+    o.set_metacopy(true);
+    assert_eq!(get(&*o, lk(&o, o.root(), "f").unwrap().ino), b"lower-data");
+}
+
+/// A reader finds the data while a file whose top copy is a lower metadata-only one gets a full copy.
+#[test]
+fn metacopy_read_during_a_full_copy() {
+    let (up, mid, lo) = (RamFs::new(), RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let o = {
+        for i in 0..400 {
+            let n = format!("f{i}");
+            put(&lo, mk(&lo, lo.root(), &n, NewNode::Reg), b"lower-data");
+            let s = mk(&mid, mid.root(), &n, NewNode::Reg);
+            mid.setattr(s, &SetAttr { mask: sa::SIZE, size: 10, ..SetAttr::default() }, &cx()).unwrap();
+            mid.xattr_set(s, XattrNs::Trusted, b"overlay.metacopy", b"", 0).unwrap();
+        }
+        OvlFs::new_rw(vec![layer(&up), layer(&mid), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap()
+    };
+    o.set_metacopy(true);
+    for i in 0..400 {
+        let f = lk(&o, o.root(), &format!("f{i}")).unwrap().ino;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| { while !done.load(Ordering::Acquire) { assert_eq!(get(&*o, f), b"lower-data"); } });
+            let (fh, _) = o.open(f, 1, &cx()).unwrap();
+            o.release(f, fh);
+            done.store(true, Ordering::Release);
+        });
+        assert_eq!(get(&*o, f), b"lower-data");
+    }
 }

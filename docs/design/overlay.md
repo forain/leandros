@@ -165,11 +165,12 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   `nodev` and implies `userxattr`; device nodes of a lower layer are not copied up (EPERM), and a copy-up that cannot keep the
   owner fails instead of giving the file to the mounter.
 * `volatile`: `fsync`, `O_SYNC` and `syncfs` on the overlay do nothing. `work/incompat/volatile/dirty` is created and any later
-  mount with that workdir is EINVAL until the directory is removed.
+  mount with that workdir is EINVAL until the directory is removed. The mark is the last step of the mount that can fail.
 * `metacopy=on` (implies `redirect_dir=on`): chmod, chown, utimes and xattr changes copy only the metadata up. The upper file has
-  the full size, no data and an empty `trusted.overlay.metacopy`; `Node.data` names the layer that has the data and reads, maps
+  the full size, no data and an empty `trusted.overlay.metacopy`; `Stack::data` (one lock with the layer list) names the layer that has the data and reads, maps
   and execs go there. A write open, a truncate to a non-zero size, a rename or a link copies the data first, syncs it, and
-  removes the xattr last. Such a file is EPERM on a mount without `metacopy=on` and EIO when its data is gone. Difference from
+  removes the xattr last. Such a file is EPERM on a mount without `metacopy=on` and EIO when its data is gone; an
+  error in reading the xattr fails the lookup. Difference from
   Linux: a rename completes the data instead of writing a redirect on the file; file redirects written by Linux are followed.
 * ovltest group `_Z_`, host tests `metacopy_*` and `volatile_marks_the_workdir`; podman on it: suite `podovl`.
 

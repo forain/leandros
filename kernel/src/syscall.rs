@@ -11849,14 +11849,17 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
         fs.set_redirect(o.redirect_on, o.redirect_follow);
         fs.set_waits(alloc::sync::Arc::new(OvlWaits));
         fs.set_metacopy(o.metacopy);
-        if volatile_ { if let Err(e) = fs.set_volatile() { return fail(e.neg() as isize); } }
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
         (ty, fs)
     };
     #[cfg(feature = "drv-overlay-fs")]
     let fs2 = built.clone();
     #[cfg(feature = "drv-overlay-fs")]
-    let make = |_port: u32| Ok(built as alloc::sync::Arc<dyn fscore::Fs>);
+    let make = |_port: u32| {
+        // The last thing that can fail: a mount that is refused leaves no mark.
+        if volatile_ { built.set_volatile().map_err(|e| e.neg() as i32)?; }
+        Ok(built as alloc::sync::Arc<dyn fscore::Fs>)
+    };
     // CONFIG_OVERLAY_FS=m: the layers are staged for the module's get_tree (`kapi_ovl_stage_*`); the module builds the OvlFs.
     #[cfg(feature = "mod-overlay-fs")]
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };

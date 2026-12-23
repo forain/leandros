@@ -32,12 +32,17 @@ pub const OVL_MAGIC: u32 = 0x794c_7630;
 /// what `stat` shows.
 const OWN: u64 = INO_ALIAS | 1 << 55;
 
-pub(crate) struct Node {
-    /// Layers the directory/file exists in and is merged over, top first: (layer index, real ino). Copy-up
-    /// rewrites it (the overlay inode number stays).
-    pub(crate) stack: Mutex<Vec<(u16, Ino)>>,
+/// Where a node's object is in the layers.
+pub(crate) struct Stack {
+    /// Layers the directory/file exists in and is merged over, top first, never empty: (layer index, real ino).
+    pub(crate) copies: Vec<(u16, Ino)>,
     /// The top copy of this regular file is metadata only (`overlay.metacopy`): (layer, real ino) that holds the data.
-    pub(crate) data: Mutex<Option<(u16, Ino)>>,
+    pub(crate) data: Option<(u16, Ino)>,
+}
+
+pub(crate) struct Node {
+    /// Copy-up rewrites it (the overlay inode number stays).
+    pub(crate) stack: Mutex<Stack>,
     /// `st_ino` when it is not the node's number, else 0.
     pub(crate) shown: AtomicU64,
     /// (parent overlay ino, name). A file of a lower layer has just this one: its other hard links are nodes of their own.
@@ -55,7 +60,7 @@ pub(crate) struct Node {
 }
 impl Node {
     fn new(stack: Vec<(u16, Ino)>, data: Option<(u16, Ino)>, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
-        Arc::new(Node { stack: Mutex::new(stack), data: Mutex::new(data), shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
+        Arc::new(Node { stack: Mutex::new(Stack { copies: stack, data }), shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
             dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
     }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
@@ -128,9 +133,16 @@ impl OvlFs {
     pub fn set_metacopy(&self, on: bool) { self.metacopy.store(on && !self.userxattr, Ordering::Relaxed); }
 
     /// Mount option `volatile`: fsync and syncfs do nothing from now on. `work/incompat/volatile/dirty` is left in the
-    /// workdir, which refuses every later mount until somebody has thrown the upper layer or that mark away (Linux).
+    /// workdir, which refuses every later mount until somebody has thrown the upper layer or that mark away (Linux). To be
+    /// called when nothing can refuse the mount any more; an error here leaves no mark.
     pub fn set_volatile(&self) -> R<()> {
         if !self.rw { return Ok(()); }
+        self.mark_volatile().inspect_err(|_| self.rm_rf(self.workd, b"incompat"))?;
+        self.volatile_.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn mark_volatile(&self) -> R<()> {
         let fs = &self.layers[0].fs;
         let mut d = self.workd;
         for (name, node) in [(&b"incompat"[..], NewNode::Dir), (&b"volatile"[..], NewNode::Dir), (&b"dirty"[..], NewNode::Reg)] {
@@ -139,7 +151,6 @@ impl OvlFs {
             self.ne(d, name); self.nt(d); self.nt(e.ino);
             d = e.ino;
         }
-        self.volatile_.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -256,11 +267,23 @@ impl OvlFs {
         out
     }
 
-    /// Is regular file `ino` of layer `li` a metadata-only copy? (An empty one holds all the data there is.)
-    fn is_metacopy(&self, li: u16, ino: Ino, a: &Attr) -> bool {
-        if a.kind() != S_IFREG || a.size == 0 { return false; }
+    /// Xattr `name` of `ino` in layer `li`; None when it has none. Any other error is the caller's: a file whose data is
+    /// elsewhere must not pass for one that is complete.
+    fn marked(&self, li: u16, ino: Ino, name: &[u8]) -> R<Option<Vec<u8>>> {
         let mut v = Vec::new();
-        self.layers[li as usize].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), b"overlay.metacopy", &mut v)).is_ok()
+        match self.layers[li as usize].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), name, &mut v)) {
+            Ok(_) => Ok(Some(v)),
+            Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(None),
+            // `user.` xattrs of a file the mounter may not read, nor then its data (Linux `ovl_check_metacopy_xattr`).
+            Err(e) if e == EACCES && self.userxattr => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Is regular file `ino` of layer `li` a metadata-only copy? (An empty one holds all the data there is.)
+    fn is_metacopy(&self, li: u16, ino: Ino, a: &Attr) -> R<bool> {
+        if a.kind() != S_IFREG || a.size == 0 { return Ok(false); }
+        Ok(self.marked(li, ino, b"overlay.metacopy")?.is_some())
     }
 
     /// The data of the metadata-only copy `ino` (layer `li`) called `name` in the directory stack `dstack`: the next file
@@ -273,8 +296,8 @@ impl OvlFs {
         let (mut li, mut ino) = (li, ino);
         // `li` grows with every round.
         loop {
-            let mut rd = Vec::new();
-            if self.layers[li as usize].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), b"overlay.redirect", &mut rd)).is_ok() && !rd.is_empty() {
+            let rd = self.marked(li, ino, b"overlay.redirect")?.unwrap_or_default();
+            if !rd.is_empty() {
                 match rd.iter().rposition(|&c| c == b'/') {
                     Some(i) if rd[0] == b'/' => { dirs = self.resolve_redirect(if i == 0 { b"/" } else { &rd[..i] }, &dirs, &name); name = rd[i + 1..].to_vec(); }
                     Some(_) => return Err(EIO),
@@ -291,30 +314,29 @@ impl OvlFs {
                 }
             }
             let (l, e) = next.ok_or(EIO)?;
-            if !self.is_metacopy(l, e.ino, &e.attr) { return Ok((l, e.ino)); }
+            if !self.is_metacopy(l, e.ino, &e.attr)? { return Ok((l, e.ino)); }
             li = l; ino = e.ino;
         }
     }
 
     /// Where the data of `n` is: its top copy, or the layer below a metadata-only one.
     pub(crate) fn data_src(&self, n: &Node) -> (usize, Ino) {
-        // `data` is set before a metadata-only copy becomes the top and cleared once the top has the data.
-        let top = self.top(n);
-        match *n.data.lock() { Some((l, i)) => (l as usize, i), None => top }
+        let s = n.stack.lock();
+        let (l, i) = s.data.unwrap_or(s.copies[0]);
+        (l as usize, i)
     }
 
     /// Attributes of `n`: the top copy's, with the blocks of a metadata-only copy counted where the data is.
     fn attrs(&self, n: &Node) -> R<Attr> {
-        let (li, r) = self.top(n);
-        let mut a = self.layers[li].reading(|fs| fs.getattr(r))?;
-        let d = *n.data.lock();
+        let ((li, r), d) = { let s = n.stack.lock(); (s.copies[0], s.data) };
+        let mut a = self.layers[li as usize].reading(|fs| fs.getattr(r))?;
         if let Some((l, i)) = d { if let Ok(b) = self.layers[l as usize].reading(|fs| fs.getattr(i)) { a.blocks = b.blocks; } }
         Ok(a)
     }
 
     pub(crate) fn dir_xwh(&self, li: u16, ino: Ino) -> bool { self.opaque_val(li, ino) == Some(b'x') }
 
-    pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock(); (s[0].0 as usize, s[0].1) }
+    pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock(); (s.copies[0].0 as usize, s.copies[0].1) }
 
     pub(crate) fn private(ns: XattrNs, name: &[u8]) -> bool { matches!(ns, XattrNs::User | XattrNs::Trusted) && name.starts_with(b"overlay.") }
 }
@@ -474,7 +496,7 @@ impl OvlFs {
     /// What the layers hold as `name` in directory `dn`: the copies to merge (top first), where the data of a metadata-only file is, the
     /// layer and entry of the top one.
     fn lookup_layers(&self, dn: &Node, name: &[u8]) -> R<(Vec<(u16, Ino)>, Option<(u16, Ino)>, u16, Entry)> {
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
+        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
         for &(li, rino) in &dstack {
@@ -509,7 +531,7 @@ impl OvlFs {
             }
         }
         let (li, mut e) = top.ok_or(ENOENT)?;
-        let data = if self.is_metacopy(li, e.ino, &e.attr) {
+        let data = if self.is_metacopy(li, e.ino, &e.attr)? {
             let d = self.find_data(&dstack, name, li, e.ino)?;
             if let Ok(b) = self.layers[d.0 as usize].reading(|fs| fs.getattr(d.1)) { e.attr.blocks = b.blocks; }
             Some(d)
@@ -535,7 +557,7 @@ impl OvlFs {
         let _ = tli;
         let mut out: Vec<Ent> = Vec::new();
         let parent = n.parent.lock().0;
-        let dstack: Vec<(u16, Ino)> = n.stack.lock().clone();
+        let dstack: Vec<(u16, Ino)> = n.stack.lock().copies.clone();
         out.push(Ent { name: b".".to_vec(), ino: dir, kind: DirKind::Dir });
         out.push(Ent { name: b"..".to_vec(), ino: parent, kind: DirKind::Dir });
         let mut seen: alloc::collections::BTreeSet<Vec<u8>> = alloc::collections::BTreeSet::new();

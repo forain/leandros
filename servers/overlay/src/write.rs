@@ -128,7 +128,7 @@ impl OvlFs {
     }
 
     /// Delete `parent/name` of the upper fs, recursively (workdir scrap and emptied directories).
-    fn rm_rf(&self, parent: Ino, name: &[u8]) {
+    pub(crate) fn rm_rf(&self, parent: Ino, name: &[u8]) {
         let fs = self.ufs();
         let Ok(e) = fs.lookup(parent, name, &self.cx) else { return };
         if e.attr.is_dir() {
@@ -299,7 +299,7 @@ impl OvlFs {
     /// Upper file `up` of node `n` is a metadata-only copy: give it the data `need` asks for. The xattr goes last, so after
     /// a crash, an error or a kill the file is still read from below. The caller holds `Node::cpl`.
     fn finish_data(&self, n: &Node, up: Ino, need: Need) -> R<()> {
-        let src = *n.data.lock();
+        let src = n.stack.lock().data;
         let Some((dl, di)) = src else { return Ok(()) };
         if need == Need::Meta { return Ok(()); }
         let fs = self.ufs();
@@ -318,7 +318,7 @@ impl OvlFs {
             let _ = fs.setattr(up, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
         }
         self.layers[0].changing(|fs| fs.xattr_remove(up, self.opaque_ns(), b"overlay.metacopy"))?;
-        *n.data.lock() = None;
+        n.stack.lock().data = None;
         self.nt(up);
         Ok(())
     }
@@ -332,7 +332,7 @@ impl OvlFs {
         loop {
             let (li, rino) = self.top(&n);
             if li == 0 {
-                if need != Need::Meta && n.data.lock().is_some() {
+                if need != Need::Meta && n.stack.lock().data.is_some() {
                     let _copying = self.hold_copy(&n)?;
                     self.finish_data(&n, rino, need)?;
                 }
@@ -364,12 +364,13 @@ impl OvlFs {
         let src = self.data_src(n);
         let t = self.tmpname();
         let (new, meta_only) = self.copy_object(li, rino, &a, &t, named.then_some((pup, &name[..])), src, need)?;
-        // A reader that finds the new top must already find where its data is.
-        if meta_only { *n.data.lock() = Some((src.0 as u16, src.1)); }
-        let mut st = n.stack.lock();
-        if a.is_dir() { st.insert(0, (0, new)); } else { *st = alloc::vec![(0u16, new)]; }
-        drop(st);
-        if !meta_only { *n.data.lock() = None; }
+        let file = if a.is_dir() { Vec::new() } else { alloc::vec![(0u16, new)] };
+        {
+            // Both at once: who finds the new top finds where its data is.
+            let mut st = n.stack.lock();
+            if a.is_dir() { st.copies.insert(0, (0, new)); } else { st.copies = file; }
+            st.data = meta_only.then_some((src.0 as u16, src.1));
+        }
         // The other names keep the lower file: this one is another file now, and shows so.
         if n.shown.load(Ordering::Relaxed) != 0 { n.shown.store(self.tag(0, new), Ordering::Relaxed); }
         Ok(())
@@ -422,7 +423,7 @@ impl OvlFs {
         if dn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
         match self.lookup_nolock(dir, name, cx) { Ok(_) => return Err(EEXIST), Err(e) if e == ENOENT => {} Err(e) => return Err(e) }
         let pup = self.copy_up(dir.0, Need::Meta)?;
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
+        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
         let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
@@ -511,7 +512,7 @@ impl OvlFs {
         } else if isdir { return Err(EISDIR); }
         let pup = self.copy_up(dir.0, Need::Meta)?;
         let _no_copy = self.hold_copy(&vn)?; // a copy-up under way would publish the name again
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
+        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
         let lower = self.lower_has(&dstack, name)?;
         let fs = self.ufs();
         let up = fs.lookup(pup, name, &self.cx);
@@ -604,7 +605,7 @@ impl OvlFs {
         if isdir {
             // Without redirect_dir=on only a directory that exists in the upper layer alone can move; a merged or lower
             // one moves with an `overlay.redirect` naming where its lower layers hold it.
-            let upper_only = { let st = sn.stack.lock(); st.len() == 1 && st[0].0 == 0 };
+            let upper_only = { let st = sn.stack.lock(); st.copies.len() == 1 && st.copies[0].0 == 0 };
             if !upper_only {
                 if !self.redirect_on.load(Ordering::Relaxed) { return Err(EXDEV); }
                 redirect = Some(self.lower_path(se.ino.0)?);
@@ -615,8 +616,8 @@ impl OvlFs {
         let up = if isdir { if redirect.is_some() { self.copy_up(se.ino.0, Need::Meta)? } else { self.top(&sn).1 } } else { self.copy_up(se.ino.0, Need::Data)? };
         // From here on nobody copies the object up whose name is taken over: it would publish that name again.
         let _no_copy = match &tn { Some(t) => Some(self.hold_copy(t)?), None => None };
-        let sdstack: Vec<(u16, Ino)> = odn.stack.lock().clone();
-        let ddstack: Vec<(u16, Ino)> = ndn.stack.lock().clone();
+        let sdstack: Vec<(u16, Ino)> = odn.stack.lock().copies.clone();
+        let ddstack: Vec<(u16, Ino)> = ndn.stack.lock().copies.clone();
         let src_lower = self.lower_has(&sdstack, on)?;
         let dst_lower = self.lower_has(&ddstack, nn)?;
         let fs = self.ufs();

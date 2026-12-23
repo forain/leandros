@@ -34,7 +34,7 @@ pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this ino
 /// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
 /// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
 #[derive(Default)]
-pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** n: the n-th rename from now on fails with ENOSPC */ pub rename_full: core::sync::atomic::AtomicU32, /** n: the n-th `create` from now on fails with ENOSPC */ pub create_full: core::sync::atomic::AtomicU32, /** not 0: `getattr` fails with this errno */ pub getattr_err: core::sync::atomic::AtomicI32, /** RENAME_EXCHANGE is not supported */ pub no_exchange: core::sync::atomic::AtomicBool, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs in `lookup` with the name, after the answer was found and before it is given */ pub on_lookup: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
+pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** n: the n-th rename from now on fails with ENOSPC */ pub rename_full: core::sync::atomic::AtomicU32, /** n: the n-th `create` from now on fails with ENOSPC */ pub create_full: core::sync::atomic::AtomicU32, /** not 0: `getattr` fails with this errno */ pub getattr_err: core::sync::atomic::AtomicI32, /** not 0: `xattr_get` fails with this errno */ pub xattr_err: core::sync::atomic::AtomicI32, /** RENAME_EXCHANGE is not supported */ pub no_exchange: core::sync::atomic::AtomicBool, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs in `lookup` with the name, after the answer was found and before it is given */ pub on_lookup: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -344,6 +344,7 @@ impl InodeOps for RamFs {
         Ok(())
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
+        match self.probe.xattr_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => {} e => return Err(Errno(e)) }
         let i = self.inner.lock();
         let n = i.nodes.get(&ino.0).ok_or(ESTALE)?;
         let v = n.xattrs.get(&(ns_idx(ns), name.to_vec())).ok_or(ENODATA)?;
