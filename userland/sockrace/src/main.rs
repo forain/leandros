@@ -617,11 +617,11 @@ fn build(shape: &str, w: i32) -> Vec<i32> {
     match shape {
         "600 tcp sockets" => for _ in 0..600 { v.push(unsafe { socket(INET, STREAM, 0) }); },
         "600 socket pairs" => for _ in 0..600 { v.extend(pair(STREAM)); },
-        "3000 queued descriptors" => {
+        "3000 queued descriptors" => for _ in 0..3 { // LeandrOS queues at most 1024 on a socket
             let s = pair(STREAM);
-            for _ in 0..12 { pass(s[0], &[w; 250]); }
+            for _ in 0..4 { pass(s[0], &[w; 250]); }
             v.extend(s);
-        }
+        },
         "sockets queued on themselves" => for _ in 0..100 { let s = pair(STREAM); pass(s[0], &[s[1], w]); v.extend(s); },
         "a ring of sockets" => {
             let s: Vec<_> = (0..100).map(|_| pair(STREAM)).collect();
