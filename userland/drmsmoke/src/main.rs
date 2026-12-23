@@ -1511,6 +1511,33 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
     }
     check(b"DUMB_NEW_BUFFER_READS_ZERO", clean);
 
+    // Property blobs belong to the open that created them.
+    let mk = |f: c_int| -> u32 {
+        let d = [7u8; 64];
+        let mut c = [0u32; 4]; // u64 data, u32 length, u32 blob_id
+        let p = d.as_ptr() as u64;
+        c[0] = p as u32; c[1] = (p >> 32) as u32; c[2] = 64;
+        if ioctl(f, DRM_IOCTL_MODE_CREATEPROPBLOB_C2, c.as_mut_ptr()) == 0 { c[3] } else { 0 }
+    };
+    let rm = |f: c_int, mut id: u32| if ioctl(f, 0xC00464BE, &mut id as *mut u32) != 0 { errno() } else { 0 };
+    let has = |id: u32| {
+        let mut g = [id, 0, 0, 0]; // u32 blob_id, u32 length, u64 data
+        ioctl(fd, 0xC01064AC, g.as_mut_ptr()) == 0 && g[1] == 64
+    };
+    let id = mk(b);
+    check(b"PROP_BLOB_DESTROY_OTHER_OPEN_EPERM", id != 0 && rm(fd, id) == 1 && has(id));
+    check(b"PROP_BLOB_DESTROY_OWNER", rm(b, id) == 0 && !has(id) && rm(b, id) == 2);
+    let c2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let id = if c2 >= 0 { mk(c2) } else { 0 };
+    let there = id != 0 && has(id);
+    if c2 >= 0 { close(c2); }
+    check(b"PROP_BLOB_ENDS_WITH_ITS_OPEN", there && !has(id));
+    let mut n = 0;
+    let c2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    while c2 >= 0 && n < 70_000 && mk(c2) != 0 { n += 1; }
+    if c2 >= 0 { close(c2); }
+    check(b"PROP_BLOB_LIMIT_PER_OPEN", n >= 1024 && n < 70_000);
+
     // PRIME calls on something that is no DRM node: ENOTTY.
     let prime = |f: c_int| {
         let mut e = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
