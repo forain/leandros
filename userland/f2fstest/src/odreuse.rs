@@ -3,10 +3,11 @@
 //! reads slowly; `f2fsdiotest.py` provides both, and remounts after `prep` so that no block is cached.
 //!
 //! The data log moves forward, so on a large volume a freed block is not used again for a long time and no test can
-//! fail. `prep` therefore writes DIR/ody (24 MiB of 0x11) and fills the rest of the volume but for about 4 MiB. The
+//! fail. `prep` therefore writes DIR/ody (24 MiB of 0x11) and fills the rest of the volume but for about 4 MiB (of what
+//! statfs shows: the file system keeps some 12 MiB more to itself, which odz can get as well). The
 //! run reads ody with one direct pread into shared memory, frees its blocks once the first ones have arrived, writes
 //! DIR/odz (0x77), which has to take the freed blocks, and watches the buffer until the read ends. FIEMAP tells
-//! whether odz really got blocks the read had still to fetch. If not, the run is `NO VERDICT`, exit code 2.
+//! whether odz really got blocks that had not arrived when they were freed. If not, the run is `NO VERDICT`, exit code 2.
 //!
 //! `renamedir`: a directory that is replaced by rename while it is open gives its blocks back at the last close.
 
@@ -24,7 +25,8 @@ const O_DIRECT: i32 = 0o200000;
 const O_DIRECT: i32 = 0o40000;
 
 const BLK: usize = 4096;
-/// Size of ody, of odz, and what `prep` leaves free: odz does not fit without blocks of ody's second half.
+/// Size of ody, of odz, and what `prep` leaves free at most: with the file system's own reserve that is up to 16 MiB outside ody, so
+/// at least 6 MiB of odz come out of ody.
 const YS: usize = 24 << 20;
 const ZS: usize = 22 << 20;
 const LEFT: u64 = 4 << 20;
@@ -55,6 +57,15 @@ pub unsafe fn extents(fd: i32, from: u64) -> Option<Extents> {
     }
     munmap(m, LEN);
     if rc == 0 { Some(r) } else { None }
+}
+
+/// Leave out the first `n` blocks of a file without holes.
+pub fn skip_blocks(x: &mut Extents, mut n: u64) {
+    for e in &mut x.e[..x.n] {
+        let k = n.min(e.1);
+        *e = (e.0 + k, e.1 - k);
+        n -= k;
+    }
 }
 
 /// Blocks that are in both lists.
@@ -116,7 +127,7 @@ unsafe fn race(dir: &[u8], op: &[u8]) -> i32 {
     let (yp, zp) = (path(&mut yb, dir, b"ody", None), path(&mut zb, dir, b"odz", None));
     let f = open(yp, O_RDWR, 0);
     if f < 0 { return fail(b"open ody (run prep first)"); }
-    let Some(before) = extents(f, YS as u64 / 2) else { return fail(b"FIEMAP of ody") };
+    let Some(mut before) = extents(f, 0) else { return fail(b"FIEMAP of ody") };
     // The buffer, then one page: read ended, its result.
     let sh = shared_map(YS + BLK);
     if sh.is_null() { return fail(b"shared buffer"); }
@@ -134,12 +145,15 @@ unsafe fn race(dir: &[u8], op: &[u8]) -> i32 {
     let running = || core::ptr::read_volatile(ended) == 0;
     while running() && core::ptr::read_volatile(sh) == 0 { usleep(1000); }
     let racing = running();
+    // Only a block that has not arrived can bring foreign data.
+    let arrived = (0..YS / BLK).rev().find(|&i| core::ptr::read_volatile(sh.add(i * BLK)) != 0).map_or(0, |i| i as u64 + 1);
+    skip_blocks(&mut before, arrived);
     let e = match op {
         b"punch" => syscall4(nr::FALLOCATE, f as usize, 3, 0, YS),    // PUNCH_HOLE | KEEP_SIZE
         b"zero" => syscall4(nr::FALLOCATE, f as usize, 0x10, 0, YS),  // ZERO_RANGE
         _ => syscall3(nr::FTRUNC, f as usize, 0, 0),
     };
-    put(zp, 0x77, ZS);
+    let wrote = put(zp, 0x77, ZS);
     let z = open(zp, O_RDONLY, 0);
     let after = extents(z, 0);
     let foreign = || { let mut i = 0; while i < YS { if core::ptr::read_volatile(sh.add(i)) == 0x77 { return true; } i += BLK; } false };
@@ -150,7 +164,8 @@ unsafe fn race(dir: &[u8], op: &[u8]) -> i32 {
     let left = foreign();
     let reused = after.map_or(0, |a| shared_blocks(&before, &a));
     let n = core::ptr::read_volatile(result);
-    out(b"odreuse "); out(op); out(b": "); out_dec(reused); out(b" blocks reused\n");
+    out(b"odreuse "); out(op); out(b": "); out_dec(reused); out(b" blocks reused after the first "); out_dec(arrived);
+    out(b", "); out_dec(wrote as u64); out(b" bytes written\n");
     close(z); close(f); unlink(zp); unlink(yp);
     munmap(sh, YS + BLK);
     if e != 0 { return fail(b"the operation failed during the direct read"); }
