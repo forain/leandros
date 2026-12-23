@@ -155,6 +155,7 @@ fn srso_knob() {
     }
 }
 pub(super) fn install_backends() {
+    time::knob();
     apic::knob();
     srso_knob();
     set_run_fn(run::run);
@@ -190,7 +191,7 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         | KVM_CAP_USER_NMI | KVM_CAP_X86_ROBUST_SINGLESTEP => 1,
         KVM_CAP_MCE => ::kvm::x86::msr::MsrFile::mce_cap_supported() as i32,
         KVM_CAP_VM_TYPES => 1,
-        KVM_CAP_TSC_CONTROL => 0,
+        KVM_CAP_TSC_CONTROL => time::scaling() as i32,
         // LeandrOS private, read-only: 1 = IBPB on every exit (kvm.srso=ibpb_exit), 0 = off; and the exit-IBPB count (low 31 bits).
         CAP_LEANDROS_SRSO => kenv::x86::ibpb_exit() as i32,
         CAP_LEANDROS_IBPB_EXITS => (kenv::x86::ibpb_exit_count() & 0x7fff_ffff) as i32,

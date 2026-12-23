@@ -185,12 +185,12 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             }
             Err(e) => e,
         },
-        KVM_GET_LAPIC => match apic::get_lapic(&v.vm, v.id as usize, st.vmcb().control.tsc_offset) { Some(b) => wr(arg, &b), None => -6 },
+        KVM_GET_LAPIC => match apic::get_lapic(&v.vm, v.id as usize, st.now()) { Some(b) => wr(arg, &b), None => -6 },
         KVM_SET_LAPIC => {
             let mut b = [0u8; ::kvm::x86::lapic::STATE_SIZE];
             if !apic::on(&v.vm) { return Some(-6); }
             if unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, b.len()) } != 0 { return Some(-EFAULT); }
-            apic::set_lapic(&v.vm, v.id as usize, st.vmcb().control.tsc_offset, &mut b);
+            apic::set_lapic(&v.vm, v.id as usize, st.now(), &mut b);
             0
         }
         KVM_GET_FPU => wr(arg, &fpu_get(st)),
@@ -321,9 +321,7 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         }
         KVM_SET_TSC_KHZ => {
             let want = arg as u32;
-            // No TSC scaling (TscRate is off under nesting): the host rate within 250 ppm, else EINVAL. The guest TSC keeps
-            // running at the host rate; kvmclock is computed from the host rate, so it stays exact.
-            if ::kvm::x86::pvclock::tsc_khz_ok(want, host_tsc_khz()) { st.tsc_khz = want; 0 } else { -EINVAL }
+            time::set_khz(&v.vm, st, want)
         }
         KVM_KVMCLOCK_CTRL => time::kvmclock_ctrl(st),
         KVM_SET_SIGNAL_MASK => 0,

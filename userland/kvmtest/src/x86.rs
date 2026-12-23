@@ -1536,7 +1536,7 @@ unsafe fn ph_kvmclock() -> bool {
     for (c, name) in [(KVM_CAP_ADJUST_CLOCK, &b"ADJUST_CLOCK"[..]), (KVM_CAP_GET_TSC_KHZ, b"GET_TSC_KHZ"), (KVM_CAP_KVMCLOCK_CTRL, b"KVMCLOCK_CTRL")] {
         if ioctl(kvm, KVM_CHECK_EXTENSION, c) <= 0 { return fail(n, name, 0); }
     }
-    if ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) != 0 { return fail(n, b"TSC_CONTROL must be 0 (no scaling)", 0); }
+    if !cmdline_has(b"kvm.tsc_scaling=on") && ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) != 0 { return fail(n, b"TSC_CONTROL must be 0 without kvm.tsc_scaling=on", 0); }
     let Some(x) = setup_x(n, kvm, code!(g_pv_s, g_pv_e)) else { return false };
     if ioctl(x.vcpu, KVM_KVMCLOCK_CTRL_, 0usize) != -1 || errno() != EINVAL_ { return fail(n, b"KVMCLOCK_CTRL before the guest enabled kvmclock (want EINVAL)", errno() as u64); }
     if !expect_io(n, &x, b"guest enables kvmclock + wall clock", 0x80, true, 1) { return false; }
@@ -1610,9 +1610,14 @@ unsafe fn ph_tsc() -> bool {
     let host = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize);
     if ioctl(x.vcpu, KVM_SET_TSC_KHZ, host as usize + (host as usize) / 5000) != 0 { return fail(n, b"SET_TSC_KHZ +200 ppm errno", errno() as u64); }
     if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != host + host / 5000 { return fail(n, b"GET_TSC_KHZ after SET", 0); }
-    for (bad, name) in [(host as usize + (host as usize) / 2000, &b"+500 ppm"[..]), (host as usize - (host as usize) / 2000, b"-500 ppm"), (host as usize / 2, b"half"), (0usize, b"zero")] {
+    let scaling = ioctl(kvm, KVM_CHECK_EXTENSION, 60usize /* KVM_CAP_TSC_CONTROL */) == 1;
+    for (bad, name) in [(host as usize + (host as usize) / 2000, &b"+500 ppm"[..]), (host as usize - (host as usize) / 2000, b"-500 ppm"), (host as usize / 2, b"half")] {
+        if scaling { continue; } // see tscscale
         if ioctl(x.vcpu, KVM_SET_TSC_KHZ, bad) != -1 || errno() != EINVAL_ { return fail(n, name, errno() as u64); }
     }
+    // 0 is the host's rate, as on Linux.
+    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, 0usize) != 0 { return fail(n, b"SET_TSC_KHZ 0 errno", errno() as u64); }
+    if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != host { return fail(n, b"GET_TSC_KHZ after SET_TSC_KHZ 0 (want the host's rate)", 0); }
     // Offset sync across vCPUs: both start at guest TSC 0 at VM creation, one clock.
     let Some((v1, _)) = new_vcpu(n, x.vm, kvm, 1) else { return false };
     let (a, b) = (get_msr(x.vcpu, MSR_TSC_), get_msr(v1, MSR_TSC_));
@@ -1629,7 +1634,43 @@ unsafe fn ph_tsc() -> bool {
     if !set_msr(x.vcpu, MSR_TSC_, v + 7_000_000_000_000) { return fail(n, b"SET TSC far errno", errno() as u64); }
     let (a, b) = (get_msr(x.vcpu, MSR_TSC_).unwrap_or(0), get_msr(v1, MSR_TSC_).unwrap_or(0));
     if a < b || a - b < 6_000_000_000_000 { return fail(n, b"unsynchronised vCPU TSCs should differ", a.wrapping_sub(b)); }
-    pass(n, b"guest RDTSC follows SET TSC, SET_TSC_KHZ window +-250 ppm (EINVAL outside), vCPUs start synchronised and matched writes share an offset")
+    pass(n, b"guest RDTSC follows SET TSC, SET_TSC_KHZ window +-250 ppm (EINVAL outside), 0 = host rate, vCPUs start synchronised and matched writes share an offset")
+}
+
+/// KVM_CAP_TSC_CONTROL: a guest whose TSC runs at half the host's rate and at one and a half times it.
+unsafe fn ph_tscscale() -> bool {
+    let n = b"tscscale";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let cpuid = |l: u32| core::arch::x86_64::__cpuid(l);
+    // CPUID TscRateMsr, and whether a hypervisor is under us, which may refuse the MSR all the same.
+    let has = cpuid(0x8000_0000).eax >= 0x8000_000a && cpuid(0x8000_000a).edx & (1 << 4) != 0;
+    let nested = cpuid(1).ecx >> 31 != 0;
+    let (on, cap) = (cmdline_has(b"kvm.tsc_scaling=on"), ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL));
+    if cap != (on && has) as c_int && !(cap == 0 && nested) { return fail(n, b"KVM_CAP_TSC_CONTROL against CPUID TscRateMsr and kvm.tsc_scaling=", cap as u64); }
+    // Never a pass without a scaled guest.
+    if !on { return skip(n, b"NOT TESTED: needs kvm.tsc_scaling=on on the kernel command line"); }
+    if !has { return skip(n, b"NOT TESTED: the CPU has no TscRateMsr"); }
+    if cap == 0 { return skip(n, b"NOT TESTED: the outer hypervisor refuses TSC_RATIO"); }
+    for (mul, div) in [(1u64, 2u64), (3, 2)] {
+        let Some(x) = setup_x(n, kvm, code!(g_tsc_s, g_tsc_e)) else { return false };
+        let host = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) as u64;
+        let khz = host * mul / div;
+        if ioctl(x.vcpu, KVM_SET_TSC_KHZ, khz as usize) != 0 { return fail(n, b"SET_TSC_KHZ errno", errno() as u64); }
+        if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) as u64 != khz { return fail(n, b"GET_TSC_KHZ after SET", khz); }
+        if !set_msr(x.vcpu, MSR_TSC_, 1_000_000_000) { return fail(n, b"SET_MSRS TSC errno", errno() as u64); }
+        if !expect_io(n, &x, b"first rdtsc", 0x80, true, 1) { return false; }
+        let (g1, t1) = (mem64(&x, 0x2000), now_ns());
+        if g1 < 1_000_000_000 || g1 > 1_000_000_000 + khz * 20 { return fail(n, b"guest RDTSC after SET TSC", g1); }
+        usleep(200_000);
+        if !expect(n, &x, b"hlt", X_HLT) { return false; }
+        let (g2, t2) = (mem64(&x, 0x2008), now_ns());
+        let want = (t2 - t1) * khz / 1_000_000;
+        if absdiff(g2 - g1, want) > want / 20 { return fail(n, b"guest ticks in 200 ms (want within 5 percent), got", g2 - g1); }
+        let Some(m) = get_msr(x.vcpu, MSR_TSC_) else { return fail(n, b"GET_MSRS TSC", 0) };
+        if m < g2 || m - g2 > khz * 20 { return fail(n, b"KVM_GET_MSRS and RDTSC disagree by ticks", m.wrapping_sub(g2)); }
+    }
+    pass(n, b"guest TSC at 1/2 and 3/2 of the host rate: RDTSC, KVM_GET_MSRS and the time agree")
 }
 
 unsafe fn ph_tscadj() -> bool {
@@ -2699,11 +2740,11 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 46] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 47] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
-    (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
+    (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"tscscale", ph_tscscale), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
     (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms), (b"pic", ph_pic), (b"ioapic", ph_ioapic),

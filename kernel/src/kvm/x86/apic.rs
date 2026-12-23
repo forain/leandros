@@ -101,14 +101,12 @@ pub fn with<R>(vm: &Vm, id: usize, f: impl FnOnce(&mut Lapic) -> R) -> Option<R>
     Some(f(l))
 }
 
-pub fn now(tsc_offset: u64) -> Now { Now { ns: kenv::monotonic_ns(), tsc: state::rdtsc().wrapping_add(tsc_offset) } }
-
-/// Absolute monotonic ns of a LAPIC timer deadline (TSC-deadline values converted at the host rate).
-pub fn deadline_ns(d: la::TimerDeadline, n: Now) -> u64 {
+/// Absolute monotonic ns of a LAPIC timer deadline. `khz` is the rate of the guest's TSC.
+pub fn deadline_ns(d: la::TimerDeadline, n: Now, khz: u32) -> u64 {
     match d {
         la::TimerDeadline::Ns(ns) => ns,
         la::TimerDeadline::Tsc(t) => {
-            let khz = ioctl::host_tsc_khz().max(1) as u128;
+            let khz = khz.max(1) as u128;
             let dt = t.wrapping_sub(n.tsc);
             if dt > u64::MAX / 2 { n.ns } else { n.ns.saturating_add((dt as u128 * 1_000_000 / khz).min(u64::MAX as u128 / 4) as u64) }
         }
@@ -499,10 +497,10 @@ pub fn eoi(vm: &Vm, vector: u8) -> bool {
 }
 
 /// KVM_GET_LAPIC: with X2APIC_API 32-bit IDs off, the x2APIC-mode ID dword is in xAPIC format (id << 24) like Linux's.
-pub fn get_lapic(vm: &Vm, id: usize, tsc_offset: u64) -> Option<[u8; la::STATE_SIZE]> {
+pub fn get_lapic(vm: &Vm, id: usize, now: Now) -> Option<[u8; la::STATE_SIZE]> {
     let flags = vm.arch.apic.x2api.load(Ordering::Relaxed);
     with(vm, id, |l| {
-        let mut b = l.get_state(now(tsc_offset));
+        let mut b = l.get_state(now);
         if l.mode() == la::ApicMode::X2Apic && flags & X2APIC_API_USE_32BIT_IDS == 0 {
             let v = l.id() << 24;
             b[0x20..0x24].copy_from_slice(&v.to_le_bytes());
@@ -510,13 +508,13 @@ pub fn get_lapic(vm: &Vm, id: usize, tsc_offset: u64) -> Option<[u8; la::STATE_S
         b
     })
 }
-pub fn set_lapic(vm: &Vm, id: usize, tsc_offset: u64, st: &mut [u8; la::STATE_SIZE]) -> bool {
+pub fn set_lapic(vm: &Vm, id: usize, now: Now, st: &mut [u8; la::STATE_SIZE]) -> bool {
     let flags = vm.arch.apic.x2api.load(Ordering::Relaxed);
     with(vm, id, |l| {
         if l.mode() == la::ApicMode::X2Apic && flags & X2APIC_API_USE_32BIT_IDS == 0 {
             let v = u32::from_le_bytes(st[0x20..0x24].try_into().unwrap()) >> 24;
             st[0x20..0x24].copy_from_slice(&v.to_le_bytes());
         }
-        l.set_state(st, now(tsc_offset));
+        l.set_state(st, now);
     }).is_some()
 }

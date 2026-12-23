@@ -111,6 +111,8 @@ The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{sv
 
 The kvmclock record and `KVM_GET_CLOCK` carry the TSC-stable flag only when the host's TSCs are one clock (invariant, or aligned through the host's own pvclock). Otherwise the time comes from the host's monotonic clock and a vCPU gets a new record whenever it moves to another CPU.
 
+`KVM_SET_TSC_KHZ` takes the host's rate within 250 ppm. 0 is the host's rate. With `kvm.tsc_scaling=on` (kernel command line, **default off**) and a CPU with TSC_RATIO `KVM_CAP_TSC_CONTROL` is 1 and it takes any other rate as well: RDTSC, the TSC MSR, the TSC-deadline timer and kvmclock then follow the scaled TSC. While the vCPUs of a VM have different rates their clock records are not marked as one clock.
+
 Values of the guest and the VMM that the host loads into registers are checked first: an FP image (`KVM_SET_XSAVE`, `KVM_SET_FPU`) must have an MXCSR and an XSTATE_BV this CPU can load; the `SPEC_CTRL` and `PRED_CMD` bits are those the host CPU has, whatever `KVM_SET_CPUID2` says; `TSC_AUX` keeps 32 bits. XCR0 (`XSETBV` and `KVM_SET_XCRS`) may hold only components the host itself has enabled, and `XSETBV` works at CPL 0 only.
 
 DR0-3, which VMRUN does not switch, are intercepted: the first access opens them for one entry, and they are loaded for every entry while DR7 has a breakpoint enabled. `RDPMC` is `#GP` (the PMU is the host's) and `INVLPGA` is `#UD`.

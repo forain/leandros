@@ -199,7 +199,7 @@ fn apic_mmio(vm: &Vm, st: &XState, addr: u64) -> bool {
 fn apic_mmio_access(vm: &Vm, st: &mut XState, req: &emul::IoReq) -> u64 {
     let off = (req.addr & 0xfff) as u32;
     let id = st.id as usize;
-    let n = apic::now(st.vmcb().control.tsc_offset);
+    let n = st.now();
     if req.write {
         if req.size == 4 {
             if let Some(Ok(e)) = apic::with(vm, id, |l| l.mmio_write(off, req.data as u32, n)) { st.apic_effect(vm, e); }
@@ -375,7 +375,7 @@ enum Prep { Go(Option<u64>), Block(u64) }
 /// In-kernel LAPIC bookkeeping before each entry: timer expiry, INIT/SIPI, NMI, and the HLT/wait-for-SIPI blocking decision.
 fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
     let id = v.id as usize;
-    let n = apic::now(st.vmcb().control.tsc_offset);
+    let n = st.now();
     let tick = apic::pit_poll(vm, id, n.ns);
     let (init, sipi, nmis, dl) = apic::with(vm, id, |l| {
         l.poll_timer(n);
@@ -403,7 +403,7 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
     }
     st.nmi_pending = (st.nmi_pending + nmis).min(2);
     if matches!(st.mp_state, KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED) { return Prep::Block(tick.unwrap_or(u64::MAX)); }
-    let dl_ns = dl.map(|d| apic::deadline_ns(d, n)).into_iter().chain(tick).min();
+    let dl_ns = dl.map(|d| apic::deadline_ns(d, n, st.rate_khz())).into_iter().chain(tick).min();
     if st.halted {
         let (rflags, shadow) = { let s = &st.vmcb().save; (s.rflags, st.vmcb().control.int_state & 1 != 0) };
         let can_irq = rflags & (1 << 9) != 0 && !shadow;

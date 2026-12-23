@@ -12,7 +12,7 @@ pub struct HostCaps {
     pub flush_by_asid: bool,
     pub decode_assists: bool,
     pub pause_filter: bool,
-    /// TSC_RATIO MSR present AND accepts a write: false under nesting (L1 #GPs), so TscRate is off.
+    /// TSC_RATIO MSR present AND accepts a write (an outer hypervisor may refuse it).
     pub tsc_rate: bool,
     /// Hardware swaps SPEC_CTRL through the VMCB save area (V_SPEC_CTRL); else it is swapped by MSR.
     pub v_spec_ctrl: bool,
@@ -55,11 +55,13 @@ pub struct HwVcpu {
     pub dr: [u64; 4],
     pub dr_load: bool,
     pub dr_save: bool,
+    /// TSC_RATIO for this vCPU, 0 = 1.0. Only with `HostCaps::tsc_rate`, and below 1 << 40.
+    pub tsc_ratio: u64,
 }
 impl HwVcpu {
     pub fn new(vmcb: *mut u8, vmcb_pa: u64, vm_id: u64) -> HwVcpu {
         HwVcpu { vmcb, vmcb_pa, vm_id, gpr: [0; 14], xcr0: 0, switch_tsc_aux: false, tsc_aux: 0, spec_ctrl: 0, spec_pass: false, virt_ssbd: false, flush: false,
-                 asid: AsidSlot::default(), dr: [0; 4], dr_load: false, dr_save: false }
+                 asid: AsidSlot::default(), dr: [0; 4], dr_load: false, dr_save: false, tsc_ratio: 0 }
     }
 }
 

@@ -121,9 +121,12 @@ impl Master {
     pub fn set(&mut self, ns: u64, host_tsc: u64) { self.ns0 = ns; self.tsc0 = host_tsc; }
     /// The record a vCPU publishes at host TSC `host_tsc`, whose guest TSC is host + `tsc_off`.
     pub fn record(&self, host_tsc: u64, tsc_off: u64, flags: u8, version: u32) -> Option<PvClockTimeInfo> {
-        let (mul, shift) = scale_for_khz(self.khz)?;
-        Some(PvClockTimeInfo { version, tsc_timestamp: host_tsc.wrapping_add(tsc_off), system_time: self.ns_at(host_tsc),
-                               tsc_to_system_mul: mul, tsc_shift: shift, flags })
+        self.record_scaled(host_tsc, host_tsc.wrapping_add(tsc_off), self.khz, flags, version)
+    }
+    /// The same for a vCPU whose TSC reads `guest_tsc` now and runs at `khz`.
+    pub fn record_scaled(&self, host_tsc: u64, guest_tsc: u64, khz: u32, flags: u8, version: u32) -> Option<PvClockTimeInfo> {
+        let (mul, shift) = scale_for_khz(khz)?;
+        Some(PvClockTimeInfo { version, tsc_timestamp: guest_tsc, system_time: self.ns_at(host_tsc), tsc_to_system_mul: mul, tsc_shift: shift, flags })
     }
 }
 
@@ -131,15 +134,16 @@ impl Master {
 /// that agree on the guest TSC value (within a second of ticks, allowing for the elapsed time) share one offset,
 /// so every vCPU reads the same guest TSC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TscSync { pub last_ns: u64, pub last_val: u64, pub last_off: u64, pub valid: bool }
+pub struct TscSync { pub last_ns: u64, pub last_val: u64, pub last_off: u64, pub last_khz: u32, pub valid: bool }
 
 pub const SYNC_WINDOW_NS: u64 = 1_000_000_000;
 
 impl TscSync {
-    /// A write of guest TSC `val` at host monotonic time `now_ns` and host TSC `host_tsc`. Returns the TSC offset to use
+    /// A write of guest TSC `val` at host monotonic time `now_ns` and host TSC `host_tsc`, in ticks of the guest, whose TSC
+    /// runs at `khz`; only vCPUs of one rate share an offset. Returns the TSC offset to use
     /// and whether it was matched to the previous write.
     pub fn write(&mut self, val: u64, now_ns: u64, host_tsc: u64, khz: u32) -> (u64, bool) {
-        if self.valid {
+        if self.valid && self.last_khz == khz {
             let el = now_ns.wrapping_sub(self.last_ns);
             if el < SYNC_WINDOW_NS {
                 let expect = self.last_val.wrapping_add(el * khz as u64 / 1_000_000);
@@ -148,10 +152,20 @@ impl TscSync {
             }
         }
         let off = val.wrapping_sub(host_tsc);
-        *self = TscSync { last_ns: now_ns, last_val: val, last_off: off, valid: true };
+        *self = TscSync { last_ns: now_ns, last_val: val, last_off: off, last_khz: khz, valid: true };
         (off, false)
     }
 }
+
+/// The ratio 1.0 of the TSC_RATIO MSR: 8 bits before and 32 after the binary point.
+pub const RATIO_ONE: u64 = 1 << 32;
+/// TSC_RATIO that makes a guest TSC of `want` kHz on a host of `host` kHz. None: not possible.
+pub fn tsc_ratio(want: u32, host: u32) -> Option<u64> {
+    if host == 0 { return None; }
+    Some(((want as u64) << 32) / host as u64).filter(|r| *r != 0 && r >> 40 == 0)
+}
+/// `tsc` through a TSC_RATIO, as the CPU does it before it adds the offset.
+pub fn scale_tsc(tsc: u64, ratio: u64) -> u64 { ((tsc as u128 * ratio as u128) >> 32) as u64 }
 
 /// KVM_SET_TSC_KHZ without scaling: the host rate within 250 ppm.
 pub fn tsc_khz_ok(want: u32, host: u32) -> bool {

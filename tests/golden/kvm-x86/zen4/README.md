@@ -57,7 +57,7 @@ the `-netdev dgram` / blkdebug cases were not traced (no new KVM ioctl classes e
    PauseFilterThreshold, vGIF, vNMI, SpecCtrl. **Not present in L1: DecodeAssists (bit 7), AVIC (13), SVML (2),
    VMSAVEvirt (15)** (host raw has DecodeAssists + AVIC: `edx=1ebfbcff`). So NRIPS is available but the instruction fetch
    walker (D4) is mandatory on the nested test path. In L1, `EFER=0x200d01` (SVME clear, SVM_DIS in VM_CR clear:
-   `VM_CR=0`), `TSC_RATIO` (C0010104) and `SVM_KEY` (C0010118) read `#GP`, `VM_HSAVE_PA=0`, `HWCR=0`, `DE_CFG=0`,
+   `VM_CR=0`), C0010104 (the probe took it for `TSC_RATIO`, which is C0000104 and was not read) and `SVM_KEY` (C0010118) read `#GP`, `VM_HSAVE_PA=0`, `HWCR=0`, `DE_CFG=0`,
    `VIRT_SPEC_CTRL` readable, `OSVW_ID_LENGTH=4`, microcode `0xa60120a`. 0x80000008 `EBX=0x1302d205`, 0x8000001F is all zero (no SEV in L1), 0x80000021 `EAX=0x18000167`.
 6. **Emulated-instruction demand** (D4 data): `exitmix-*.txt` `kvm_emulate_insn` lists the exact opcode bytes the guest
    needed Linux's emulator for; in the default run they are all `(prot64)` and the top entries are xAPIC register

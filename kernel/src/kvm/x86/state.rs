@@ -242,6 +242,15 @@ impl XState {
         self.pending = Pending::None;
     }
 
+    // ---- the guest's TSC -----------------------------------------------------------------------
+    /// Host TSC `host` in ticks of the guest, before the offset.
+    pub fn scaled_tsc(&self, host: u64) -> u64 { match self.hw.0.tsc_ratio { 0 => host, r => ::kvm::x86::pvclock::scale_tsc(host, r) } }
+    /// What the guest reads at host TSC `host`.
+    pub fn guest_tsc(&self, host: u64) -> u64 { self.scaled_tsc(host).wrapping_add(self.vmcb().control.tsc_offset) }
+    /// The rate the guest's TSC really runs at.
+    pub fn rate_khz(&self) -> u32 { if self.hw.0.tsc_ratio != 0 { self.tsc_khz } else { ioctl::host_tsc_khz() } }
+    pub fn now(&self) -> ::kvm::x86::lapic::Now { ::kvm::x86::lapic::Now { ns: kenv::monotonic_ns(), tsc: self.guest_tsc(rdtsc()) } }
+
     // ---- registers --------------------------------------------------------------------------
     pub fn gpr(&self, i: usize) -> u64 {
         let v = self.vmcb();
@@ -357,7 +366,7 @@ impl XState {
     pub fn msr_read(&mut self, vm: &Vm, idx: u32, host: bool) -> Result<u64, ()> {
         use ::kvm::x86::msr::{MsrErr, Route};
         if Self::apic_msr(idx) && apic::on(vm) {
-            let n = apic::now(self.vmcb().control.tsc_offset);
+            let n = self.now();
             return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
         }
         match if host { self.msrs.read_host(idx, &self.mf) } else { self.msrs.read(idx, &self.mf) } {
@@ -372,7 +381,7 @@ impl XState {
             Some(Route::Efer) => self.efer,
             Some(Route::Pat) => s.g_pat,
             Some(Route::ApicBase) => self.apic_base,
-            Some(Route::Tsc) => rdtsc().wrapping_add(self.vmcb().control.tsc_offset),
+            Some(Route::Tsc) => self.guest_tsc(rdtsc()),
             Some(Route::TscAdjust) => self.tsc_adjust,
             Some(Route::PvClock) => match idx { msr::MSR_KVM_WALL_CLOCK | msr::MSR_KVM_WALL_CLOCK_NEW => self.wall_gpa, _ => self.pv_time },
             Some(Route::Vmcb) => match idx {
@@ -391,7 +400,7 @@ impl XState {
     pub fn msr_write(&mut self, vm: &Vm, idx: u32, val: u64, host: bool) -> Result<(), ()> {
         use ::kvm::x86::msr::{Effect, MsrErr, Route};
         if Self::apic_msr(idx) && apic::on(vm) {
-            let n = apic::now(self.vmcb().control.tsc_offset);
+            let n = self.now();
             let id = self.id as usize;
             let r = if host && idx == ::kvm::x86::lapic::MSR_APIC_BASE {
                 apic::with(vm, id, |l| { l.set_base_host(val); Ok(la_effect_none()) }).unwrap()
