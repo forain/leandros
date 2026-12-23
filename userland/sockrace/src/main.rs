@@ -667,6 +667,46 @@ fn number(o: &mut Out) {
     shut(file);
 }
 
+/// Two threads bind one socket to two paths at once: one of them does, and the other leaves no file behind.
+fn twonames(o: &mut Out) {
+    let n = 2000;
+    let path = |i: usize| format!("/tmp/sockrace-{}-{i}", std::process::id());
+    let at = move |fd: i32, i: usize| {
+        let mut a = vec![1u8, 0];
+        a.extend(path(i).bytes());
+        a.push(0);
+        res(unsafe { bind(fd, a.as_ptr(), a.len() as u32) } as isize)
+    };
+    // The socket and the round, for the second thread; its answer.
+    let go = Arc::new([AtomicI32::new(-1), AtomicI32::new(0)]);
+    let g = go.clone();
+    let h = std::thread::spawn(move || loop {
+        let fd = g[0].load(SeqCst);
+        if fd == -2 { return; }
+        if fd < 0 { std::hint::spin_loop(); continue; }
+        g[0].store(-1, SeqCst);
+        let r = at(fd, 1);
+        g[1].store(match r { Ok(_) => 1, Err(22) => 2, _ => 3 }, SeqCst);
+    });
+    let (mut wins, mut left, mut other) = ([0, 0], 0, 0);
+    for _ in 0..n {
+        let s = unsafe { socket(1, 1, 0) };
+        go[1].store(0, SeqCst);
+        go[0].store(s, SeqCst);
+        while go[0].load(SeqCst) == s { std::hint::spin_loop(); }
+        let me = at(s, 0);
+        let him = loop { let v = go[1].load(SeqCst); if v != 0 { break v; } std::hint::spin_loop(); };
+        let won = match (me, him) { (Ok(_), 2) => 0, (Err(22), 1) => 1, _ => { other += 1; 2 } };
+        if won < 2 { wins[won] += 1; }
+        for i in 0..2 { if std::fs::remove_file(path(i)).is_ok() != (i == won) { left += 1; } }
+        shut(s);
+    }
+    go[0].store(-2, SeqCst);
+    let _ = h.join();
+    o.say(left + other == 0, "two threads bind one socket to two paths",
+          &format!("{n} rounds: won {} and {}, {left} files wrong, {other} other answers", wins[0], wins[1]));
+}
+
 // ── no memory ───────────────────────────────────────────────────────────────
 
 const KNOB: &str = "/proc/sys/vm/kfail";
@@ -869,7 +909,7 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|number|nomem [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
@@ -883,6 +923,7 @@ fn main() {
     if on("ends") { ends(&mut o); }
     if on("twice") { twice(&mut o); }
     if on("number") { number(&mut o); }
+    if on("names") { twonames(&mut o); }
     if only == "nomem" { nomem(&mut o, a.get(2).map_or(true, |s| s != "off")); }
     println!("sockrace: {}", if o.bad == 0 { "all PASS".to_string() } else { format!("{} FAILED", o.bad) });
     std::process::exit((o.bad != 0) as i32);

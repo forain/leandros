@@ -35,6 +35,8 @@ struct NlSock {
     cap: usize,
     /// Network namespace the socket was created in.
     ns: sched::ns::NsRef,
+    /// Whoever opened the socket had CAP_NET_ADMIN over that namespace.
+    opener_admin: bool,
     groups: u32,
     /// Netlink protocol (NETLINK_ROUTE or NETLINK_NETFILTER).
     proto: usize,
@@ -72,15 +74,19 @@ static V6_SUBS: AtomicU32 = AtomicU32::new(0);
 static NL: Mutex<BTreeMap<u32, NlSock>> = Mutex::new(BTreeMap::new());
 static NL_EVER: AtomicU32 = AtomicU32::new(0);
 
-/// A new netlink description `ofd` owned by process `tgid`.
+/// Does the calling task have CAP_NET_ADMIN over network namespace `ns`?
+fn task_admin(ns: u16) -> bool { sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) }
+
+/// A new netlink description `ofd` owned by process `tgid`, the caller.
 pub fn create(ofd: u32, tgid: u32, netns: u16, proto: usize) {
+    let opener_admin = task_admin(netns);
     let mut m = NL.lock();
     m.retain(|&k, _| vfs::ofd::live(k));
     // Linux autobind: nl_portid is the pid as the creator sees it (task_tgid_vnr).
     // bwrap checks nlmsg_pid == getpid() inside its new pid namespace.
     let vn = sched::pidns::pidns_of(tgid);
     let portid = if vn != 0 { sched::pidns::to_v(vn, tgid) } else { tgid };
-    m.insert(ofd, NlSock { pid: portid, bound: false, cap: MAX_QUEUED, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), qbytes: 0, passcred: false, gen: 0, overrun: false });
+    m.insert(ofd, NlSock { pid: portid, bound: false, cap: MAX_QUEUED, ns: sched::ns::NsRef::get(netns), opener_admin, groups: 0, proto, peer: None, q: VecDeque::new(), qbytes: 0, passcred: false, gen: 0, overrun: false });
     NL_EVER.store(1, Ordering::Release);
 }
 
@@ -293,14 +299,15 @@ fn uevent_send(ofd: u32, ns: u16, data: Vec<u8>, (port, groups): (u32, u32)) -> 
     if rc != 0 { err_reply(rc) } else { val_reply(n) }
 }
 
-/// The destination in a sockaddr_nl at `ptr` (none: the connected one, else the kernel).
-fn dest(ofd: u32, ptr: usize, len: usize) -> Result<(u32, u32), i32> {
-    if ptr == 0 || len == 0 { return Ok(NL.lock().get(&ofd).and_then(|s| s.peer).unwrap_or((0, 0))); }
+/// Where a send goes, as (port, groups), and whether the send itself says so. As in Linux netlink_sendmsg an address is a
+/// whole `sockaddr_nl` or EINVAL; without one it is the connected destination, else the kernel.
+fn dest(ofd: u32, ptr: usize, len: usize) -> Result<((u32, u32), bool), i32> {
+    if ptr == 0 || len == 0 { return Ok((NL.lock().get(&ofd).and_then(|s| s.peer).unwrap_or((0, 0)), false)); }
     if len < 12 { return Err(-22); }
     let mut sa = [0u8; 12];
     if !ucopy_in(&mut sa, ptr) { return Err(-14); }
     if u16::from_ne_bytes([sa[0], sa[1]]) as usize != rt::AF_NETLINK { return Err(-22); }
-    Ok((u32::from_ne_bytes([sa[4], sa[5], sa[6], sa[7]]), u32::from_ne_bytes([sa[8], sa[9], sa[10], sa[11]])))
+    Ok(((u32::from_ne_bytes([sa[4], sa[5], sa[6], sa[7]]), u32::from_ne_bytes([sa[8], sa[9], sa[10], sa[11]])), true))
 }
 
 /// SO_RCVBUF / SO_RCVBUFFORCE (`force`) on a netlink socket: how many uevents may wait. A small one counts 768 bytes, as on Linux.
@@ -314,16 +321,20 @@ pub fn set_rcvbuf(ofd: u32, bytes: u32, force: bool) -> Message {
 }
 
 /// A request arrived: queue the replies and wake pollers. Returns the length.
-fn send(ofd: u32, data: Vec<u8>, to: (u32, u32)) -> Message {
-    let (pid, ns, proto) = {
+/// `named`: the send gave the destination `to` itself.
+fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
+    let (pid, ns, proto, opener_admin) = {
         let mut m = NL.lock();
         autobind(&mut m, ofd);
-        match m.get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto), None => return err_reply(-9) }
+        match m.get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto, s.opener_admin), None => return err_reply(-9) }
     };
     if proto == NETLINK_KOBJECT_UEVENT { return uevent_send(ofd, ns, data, to); }
     let data = &data[..];
+    // A change needs the rights of the sender and, unless the send names its
+    // destination, of the opener of the socket, which may have been handed on
+    // (Linux __netlink_ns_capable, NETLINK_SKB_DST).
+    let admin = (named || opener_admin) && task_admin(ns);
     if proto == crate::nfnl::NETLINK_NETFILTER {
-        let admin = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12);
         let replies = crate::nfnl::handle(ns, pid, admin, data);
         if nltrace() {
             use alloc::format;
@@ -352,7 +363,7 @@ fn send(ofd: u32, data: Vec<u8>, to: (u32, u32)) -> Message {
     routes6.extend(crate::tunbe::routes6(ns));
     let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set,
         apply: &|op| crate::tunbe::rtnl_apply(ns, op),
-        admin: sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) };
+        admin };
     let tr = nltrace();
     if tr { trace_req(data, ns, pid); }
     let replies = rt::handle_request_env(data, pid, &env);

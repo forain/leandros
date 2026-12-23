@@ -164,16 +164,15 @@ fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
         crate::nlsock::poll_notify();
         return;
     }
-    let mut gone_name = None;
     {
+        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        if let Some(x) = v[sid as usize].take() { gone_name = Some(x.name); }
-        if let Some(st) = nss.get_mut(&ns) { st.sids.retain(|&s| s != sid); }
+        let Some(st) = nss.get_mut(&ns).filter(|st| st.sids.contains(&sid)) else { return };
+        st.sids.retain(|&s| s != sid);
+        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; }
     }
-    if let Some(name) = gone_name { crate::vif::forget_ifctl(ns, &name); }
-    // Neither table is held: the stack lock is taken alone.
-    *stack_for(sid) = None;
+    crate::vif::free_vifs(&[(ns, sid)]);
     crate::nlsock::poll_notify(); // DELLINK for the vanished tap
 }
 
@@ -1082,6 +1081,7 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
     }
     if let Some(s) = stack_for(sid).as_mut() { s.interface.set_net_ns(tns); }
     sync_addrs(sid, &[]);
+    crate::mcast::forget_sid(sid, true);
     0
 }
 
@@ -1161,6 +1161,7 @@ fn enslave(ns: u16, sid: Sid, br_index: u32) -> i32 {
     crate::l2::forget(sid);
     // No table lock is held: the stack lock is taken alone.
     *stack_for(sid) = None;
+    crate::mcast::forget_sid(sid, false);
     drivers::netdev::kick();
     0
 }

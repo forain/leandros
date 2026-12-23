@@ -280,7 +280,7 @@ pub(super) fn autobind(pid: u32, fd: usize) -> Result<(), i32> {
         }
         let Some(idx) = bound.iter().position(|b| !b.in_use) else { return Err(-12) };
         bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, shut: 0, is_abstract: true,
-                                 sock_type: SOCK_DGRAM as u8, netns: nsid, refs: 1,
+                                 sock_type: SOCK_DGRAM as u8, listening: false, cred: Ucred::NONE, netns: nsid, refs: 1,
                                  _owner_pid: pid, _owner_sock: slot };
         idx
     };
@@ -454,6 +454,7 @@ pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn:
     }
     let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(er) => return err_reply(er) };
     let mut batch: Vec<XferFd> = Vec::new();
+    if batch.try_reserve_exact(nfd).is_err() { return err_reply(-12); }
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
             Some(tf) => batch.push(tf),
