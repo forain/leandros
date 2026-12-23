@@ -772,7 +772,10 @@ fn note_failed() {
 pub fn alloc(order: usize) -> Option<usize> {
     if crate::kfail::fail_order(order) { return None; }
     let loc = core::panic::Location::caller();
-    let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) }) {
+    let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) })
+        // Kernel stacks behind a flush that is complete by now: no wait, no heap, try-locks only.
+        .or_else(|| { if crate::kstack::try_drain() { alloc_untracked(order) } else { None } })
+    {
         Some(a) => a,
         None => {
             // Out of blocks of this order: give back page-cache frames no one
