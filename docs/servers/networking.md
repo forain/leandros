@@ -94,6 +94,7 @@ A Wi-Fi netif whose MAC is known late (Pi 5 `wifi0`, after the brcmf firmware re
 - `recv` supports `MSG_PEEK` and `MSG_TRUNC`. An empty blocking `recv` returns `EAGAIN` (clients send first).
 - The socket ioctls `SIOCGIFNAME/CONF/FLAGS/ADDR/BRDADDR/NETMASK/MTU/HWADDR/INDEX` work on any socket fd ([`syscall.rs`](../../kernel/src/syscall.rs)); `SIOCETHTOOL` and `SIOCGIWRATE` are `EOPNOTSUPP`, an unknown name `ENODEV`.
 - Ifindexes: `lo` is 1 (synthesised), netifs are id + 2. `wifi0` has an address only when configured.
+- A change (and every nfnetlink request) needs `CAP_NET_ADMIN` over the socket's network namespace from the task that sends and, when the send names no destination address, also from the one that opened the socket, else `EPERM` (Linux `netlink_net_capable`). An address that is no whole `sockaddr_nl` is `EINVAL`.
 - `userland/netlinktest` (in `regress`) covers `getifaddrs`, `if_nameindex` and `SIOCGIFCONF`.
 
 ### Readiness edges

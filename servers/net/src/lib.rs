@@ -6384,7 +6384,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize) -> Message {
 }
 
 fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
-    if let Some(o) = nlsock::of(pid, fd) { return nlsock::send_buf(o, buf_ptr, len); }
+    if let Some(o) = nlsock::of(pid, fd) { return nlsock::send_buf(o, buf_ptr, len, addr_ptr, addrlen); }
     // A UDP socket with UDP_SEGMENT set splits a long send (see `udp_send_gso`).
     if GSO_USED.load(Ordering::Relaxed) {
         let seg = fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize;
