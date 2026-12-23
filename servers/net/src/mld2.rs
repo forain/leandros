@@ -24,6 +24,8 @@ pub(crate) type A6 = [u8; 16];
 
 /// Keep a report under the Ethernet MTU: 14 + 40 + 8 + 8 + records.
 const MAX_REPORT: usize = 1300;
+/// Sources of one group a reply remembers: they fit one report.
+const MAX_SRCS: usize = 75;
 /// RFC 3810 9.12 older-version-querier-present timeout (robustness 2,
 /// query interval 125 s, response interval 10 s).
 const COMPAT_NS: u64 = 260_000_000_000;
@@ -144,7 +146,8 @@ pub(crate) fn query_hook(src: A6, dst: A6, hop: u8, p: &[u8]) -> bool {
     else if dst != group || group[0] != 0xff { return true; }
     let n = if v2 { u16::from_be_bytes([p[26], p[27]]) as usize } else { 0 };
     if p.len() < 28 + 16 * n && v2 { return true; }
-    let srcs: Vec<A6> = (0..n).map(|i| { let mut a = [0u8; 16]; a.copy_from_slice(&p[28 + 16 * i..44 + 16 * i]); a }).collect();
+    let mut srcs: Vec<A6> = (0..n).map(|i| { let mut a = [0u8; 16]; a.copy_from_slice(&p[28 + 16 * i..44 + 16 * i]); a }).collect();
+    if srcs.len() > MAX_SRCS { srcs.clear(); } // more than one report holds: the whole group
     let now = sched::monotonic_ns();
     let due = now + igmp3::rnd(max_resp_ns(u16::from_be_bytes([p[4], p[5]]), v2));
     let sid = igmp3::poll_sid();
@@ -163,7 +166,10 @@ pub(crate) fn query_hook(src: A6, dst: A6, hop: u8, p: &[u8]) -> bool {
             Some(r) => {
                 r.due = r.due.min(due);
                 if r.srcs.is_empty() || srcs.is_empty() { r.srcs.clear(); }
-                else { for s in srcs { if !r.srcs.contains(&s) { r.srcs.push(s); } } }
+                else {
+                    for s in srcs { if !r.srcs.contains(&s) { r.srcs.push(s); } }
+                    if r.srcs.len() > MAX_SRCS { r.srcs.clear(); }
+                }
             }
             None => st.replies.push(Reply { due, group: Some(group), srcs }),
         }
