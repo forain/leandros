@@ -1361,3 +1361,67 @@ fn power_off_does_not_wait_for_ever() {
     assert!(seen.contains(&op::RESET));
     assert_eq!(h.state, State::Off);
 }
+
+const PEER: Addr = Addr([9, 9, 9, 9, 9, 9]);
+fn acl_out(h: &mut Host, handle: u16) -> Vec<Vec<u8>> {
+    outs(h).into_iter().filter(|p| p[0] == hci::H4_ACL && le16(p, 1) & 0xfff == handle).collect()
+}
+/// `secured()` plus a second device on handle 0x0c (not paired: signalling only).
+fn two_links() -> Host {
+    let mut h = secured();
+    h.request(7, Msg::Connect { req: 1, addr: PEER, psm: 0x01 });
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    let mut p = vec![0, 0x0c, 0];
+    p.extend(PEER.0);
+    p.extend([1, 0]);
+    h.on_packet(&hci::event(ev::CONN_COMPLETE, &p));
+    outs(&mut h);
+    evs(&mut h);
+    h
+}
+fn echo_req(handle: u16, id: u8, n: usize) -> Vec<u8> {
+    let mut l2 = ((n + 4) as u16).to_le_bytes().to_vec();
+    l2.extend([1, 0, 0x08, id]);
+    l2.extend((n as u16).to_le_bytes());
+    l2.resize(8 + n, 0x55);
+    hci::acl(handle, 2, &l2)
+}
+fn completed(handle: u16, n: u16) -> Vec<u8> {
+    let (h, n) = (handle.to_le_bytes(), n.to_le_bytes());
+    hci::event(ev::NUM_COMPLETED, &[1, h[0], h[1], n[0], n[1]])
+}
+
+#[test]
+fn the_send_queue_of_a_link_is_bounded() {
+    let mut h = two_links();
+    let mut sent = 0;
+    for i in 0..2000u32 {
+        h.on_packet(&echo_req(0x0b, i as u8 | 1, 600));
+        sent += acl_out(&mut h, 0x0b).len();
+        assert!(h.test_tx_bytes() <= crate::host::MAX_TXQ);
+    }
+    assert!((1..8).contains(&sent), "{} of 8 buffers", sent);
+    // The other device is served all the same.
+    h.on_packet(&echo_req(0x0c, 1, 10));
+    assert_eq!(acl_out(&mut h, 0x0c).len(), 1);
+    // Afterwards the queue drains and everything works again.
+    for _ in 0..500 { h.on_packet(&completed(0x0b, 1)); }
+    assert_eq!(h.test_tx_bytes(), 0);
+    outs(&mut h);
+    h.on_packet(&completed(0x0b, 8));
+    feed(&mut h, "02 0b 20 0a 00 06 00 01 00 0a 07 02 00 02 00");
+    assert_eq!(acl_out(&mut h, 0x0b)[0][9], 0x0b, "information response");
+}
+
+#[test]
+fn links_take_turns() {
+    let mut h = two_links();
+    h.test_set_acl_avail(0);
+    for i in 1..5 { h.on_packet(&echo_req(0x0b, i, 4)); }
+    for i in 1..5 { h.on_packet(&echo_req(0x0c, i, 4)); }
+    h.test_set_acl_avail(4);
+    h.on_packet(&completed(0x0b, 0));
+    let order: Vec<u16> = outs(&mut h).iter().filter(|p| p[0] == hci::H4_ACL).map(|p| le16(p, 1) & 0xfff).collect();
+    assert_eq!(order.len(), 4);
+    assert!(order.windows(2).all(|w| w[0] != w[1]), "{:x?}", order);
+}

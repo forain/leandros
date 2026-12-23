@@ -68,6 +68,8 @@ const LEAVE_MS: u64 = 10_000;
 pub const MAX_DEVICES: usize = 256;
 /// L2CAP channels one device may have at a time.
 pub const MAX_CHANS_PER_DEVICE: usize = 16;
+/// L2CAP bytes that may wait for one device. More is dropped, echo answers first.
+pub const MAX_TXQ: usize = 64 * 1024;
 const SCAN_OFF: u8 = 0;
 /// Page scan without inquiry scan: connectable, not discoverable.
 const SCAN_PAGE: u8 = 2;
@@ -116,7 +118,17 @@ pub struct Device {
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum LinkState { Connecting, Up }
 
+/// One outgoing L2CAP PDU, cut into ACL packets.
+struct TxPdu {
+    frags: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Its first packet is on the way: the rest has to follow.
+    started: bool,
+    echo: bool,
+}
+
 struct Link {
+    txq: VecDeque<TxPdu>,
     addr: Addr,
     handle: u16,
     le: bool,
@@ -219,7 +231,8 @@ pub struct Host {
     scan_mode: u8,
     next_cid: u16,
     next_ident: u8,
-    acl_txq: VecDeque<(u16, bool, Vec<u8>)>,
+    /// The link served last, for taking turns.
+    tx_turn: u16,
     acl_avail: u16,
     le_avail: u16,
     /// Idle limit (ms) for a BR/EDR link nobody uses.
@@ -251,7 +264,7 @@ impl Host {
             now, init_step: 0, cmdq: VecDeque::new(), inflight: None, credits: 1, out: VecDeque::new(),
             events: VecDeque::new(), logs: VecDeque::new(), links: Vec::new(), chans: Vec::new(),
             listens: Vec::new(), keys_dirty: false, scan: None, pairs: Vec::new(), scan_mode: SCAN_OFF, next_cid: FIRST_DYN_CID,
-            next_ident: 1, acl_txq: VecDeque::new(), acl_avail: 0, le_avail: 0,
+            next_ident: 1, tx_turn: 0, acl_avail: 0, le_avail: 0,
             idle_ms: IDLE_DISCONNECT_MS, incoming_grace_ms: INCOMING_GRACE_MS,
             trace: false, accept_central: true, tx_blocked_logged: false,
         };
@@ -268,6 +281,8 @@ impl Host {
     pub fn take_event(&mut self) -> Option<(Owner, Msg)> { self.events.pop_front() }
     #[cfg(test)]
     pub(crate) fn test_set_acl_avail(&mut self, n: u16) { self.acl_avail = n; }
+    #[cfg(test)]
+    pub(crate) fn test_tx_bytes(&self) -> usize { self.links.iter().flat_map(|l| &l.txq).map(|p| p.bytes).sum() }
     #[cfg(test)]
     pub(crate) fn test_new_connecting(&mut self, a: Addr) { self.new_link(a, false, LinkState::Connecting); }
     pub fn take_log(&mut self) -> Option<String> { self.logs.pop_front() }
@@ -938,6 +953,7 @@ impl Host {
     // ── links and security ─────────────────────────────────────────────────
     fn new_link(&mut self, a: Addr, le: bool, state: LinkState) -> usize {
         self.links.push(Link {
+            txq: VecDeque::new(),
             addr: a, handle: 0xffff, le, state, since: self.now, authenticated: false, encrypted: false,
             key_ok: false, auth_pending: false, enc_pending: false, size_pending: false, size_again: false, auth_retried: false,
             repair: false, refused: false, leaving_at: 0, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
@@ -1152,7 +1168,6 @@ impl Host {
                 while !self.links.is_empty() { self.link_down(0, status::NOT_READY); }
                 self.off_by = 0;
                 self.cmdq.clear();
-                self.acl_txq.clear();
                 // A reset controller is in standby: no scan, no links, no advertising.
                 self.state = State::Off;
                 self.scan_mode = SCAN_OFF;
@@ -1266,7 +1281,6 @@ impl Host {
         } else {
             self.acl_avail = (self.acl_avail + l.outstanding).min(self.info.acl_pkts);
         }
-        if l.state == LinkState::Up { self.acl_txq.retain(|q| q.0 != l.handle); }
         if l.le { return; } // channels and pairings belong to BR/EDR links
         // Requests that came after we had ended this link get a new one.
         let again = l.leaving_at != 0 && self.wanted(a) && self.on();
@@ -1277,40 +1291,82 @@ impl Host {
 
     // ── ACL ────────────────────────────────────────────────────────────────
     fn send_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8]) {
-        let mut pdu = Vec::with_capacity(4 + payload.len());
+        self.queue_l2cap(handle, le, cid, payload, false);
+    }
+
+    /// PDUs waiting on all links.
+    fn tx_waiting(&self) -> usize { self.links.iter().map(|l| l.txq.len()).sum() }
+
+    fn queue_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8], echo: bool) {
+        let mtu = if le && self.info.le_mtu > 0 { self.info.le_mtu } else { self.info.acl_mtu };
+        let mtu = if mtu == 0 { 27 } else { mtu as usize };
+        let Some(i) = self.link_by_handle(handle) else { return };
+        let bytes = 4 + payload.len();
+        let l = &mut self.links[i];
+        let mut waiting: usize = l.txq.iter().map(|p| p.bytes).sum();
+        if waiting + bytes > MAX_TXQ && !l.txq.is_empty() {
+            // The device does not take what it asks for.
+            l.txq.retain(|p| !p.echo || p.started);
+            waiting = l.txq.iter().map(|p| p.bytes).sum();
+            if echo || (waiting + bytes > MAX_TXQ && !l.txq.is_empty()) {
+                let a = l.addr;
+                if self.trace { self.log(format!("{}: {} bytes waiting, dropping {}", a, waiting, bytes)); }
+                return;
+            }
+        }
+        let mut pdu = Vec::with_capacity(bytes);
         pdu.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         pdu.extend_from_slice(&cid.to_le_bytes());
         pdu.extend_from_slice(payload);
-        let mtu = if le && self.info.le_mtu > 0 { self.info.le_mtu } else { self.info.acl_mtu };
-        let mtu = if mtu == 0 { 27 } else { mtu as usize };
-        for (n, chunk) in pdu.chunks(mtu).enumerate() {
-            let pb = if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 };
-            self.acl_txq.push_back((handle, le, hci::acl(handle, pb, chunk)));
-        }
+        let frags = pdu.chunks(mtu).enumerate().map(|(n, chunk)| {
+            hci::acl(handle, if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 }, chunk)
+        }).collect();
+        self.links[i].txq.push_back(TxPdu { frags, bytes, started: false, echo });
         self.pump_acl();
     }
 
+    /// Packets one link may have in the controller at a time. One always stays
+    /// free, so that a device that takes nothing does not stop the others.
+    fn tx_share(&self, le_pool: bool) -> u16 {
+        let total = if le_pool { self.info.le_pkts } else { self.info.acl_pkts };
+        let n = self.links.iter().filter(|l| l.state == LinkState::Up && (l.le && self.info.le_pkts > 0) == le_pool).count();
+        (total.saturating_sub(1) / (n as u16).max(1)).max(1)
+    }
+
+    /// Sends what the controller has room for, one packet from each link in turn.
     fn pump_acl(&mut self) {
-        while let Some((h, le, _)) = self.acl_txq.front() {
-            let (h, le) = (*h, *le);
-            let pool = if le && self.info.le_pkts > 0 { &mut self.le_avail } else { &mut self.acl_avail };
-            if *pool == 0 {
-                if !self.tx_blocked_logged {
-                    self.tx_blocked_logged = true;
-                    let (q, n) = (self.acl_txq.len(), self.info.acl_pkts);
-                    self.log(format!("acl tx blocked: 0/{} credits, q={}", n, q));
-                }
-                break;
-            }
+        let shares = [self.tx_share(false), self.tx_share(true)];
+        let split = self.info.le_pkts > 0;
+        let le_pool = |l: &Link| l.le && split;
+        loop {
+            let (acl, le) = (self.acl_avail, self.le_avail);
+            let ready = |l: &Link| l.state == LinkState::Up && !l.txq.is_empty()
+                && l.outstanding < shares[le_pool(l) as usize] && if le_pool(l) { le > 0 } else { acl > 0 };
+            // The next handle after the one served last, else the lowest.
+            let turn = self.tx_turn;
+            let next = (0..self.links.len()).filter(|&i| ready(&self.links[i]))
+                .min_by_key(|&i| (self.links[i].handle <= turn, self.links[i].handle));
+            let Some(i) = next else { break };
+            let pool = if le_pool(&self.links[i]) { &mut self.le_avail } else { &mut self.acl_avail };
             *pool -= 1;
+            let av = *pool;
             self.tx_blocked_logged = false;
-            let (_, _, pkt) = self.acl_txq.pop_front().unwrap();
-            if self.trace {
-                let av = if le && self.info.le_pkts > 0 { self.le_avail } else { self.acl_avail };
-                self.logs.push_back(format!("acl> h=0x{:03x} avail={} {}", h, av, hex(&pkt)));
-            }
-            if let Some(l) = self.links.iter_mut().find(|l| l.handle == h && l.state == LinkState::Up) { l.outstanding += 1; }
+            let l = &mut self.links[i];
+            let h = l.handle;
+            let Some(p) = l.txq.front_mut() else { break };
+            p.started = true;
+            let pkt = p.frags.pop_front();
+            if p.frags.is_empty() { l.txq.pop_front(); }
+            l.outstanding += 1;
+            self.tx_turn = h;
+            let Some(pkt) = pkt else { break };
+            if self.trace { self.logs.push_back(format!("acl> h=0x{:03x} avail={} {}", h, av, hex(&pkt))); }
             self.out.push_back(pkt);
+        }
+        if self.acl_avail == 0 && !self.tx_blocked_logged && self.tx_waiting() > 0 {
+            self.tx_blocked_logged = true;
+            let (q, n) = (self.tx_waiting(), self.info.acl_pkts);
+            self.log(format!("acl tx blocked: 0/{} credits, q={}", n, q));
         }
     }
 
@@ -1394,7 +1450,7 @@ impl Host {
         let mut p = vec![code, ident];
         p.extend_from_slice(&(d.len() as u16).to_le_bytes());
         p.extend_from_slice(d);
-        self.send_l2cap(h, false, CID_SIG, &p);
+        self.queue_l2cap(h, false, CID_SIG, &p, code == 0x09);
     }
 
     fn sig(&mut self, h: u16, code: u8, d: &[u8]) -> u8 {
@@ -1822,7 +1878,7 @@ impl Host {
         while ci < self.chans.len() {
             if now >= self.chans[ci].deadline {
                 let (up, out, q) = (self.links.iter().filter(|l| l.state == LinkState::Up).count(),
-                    self.links.iter().map(|l| l.outstanding as u32).sum::<u32>(), self.acl_txq.len());
+                    self.links.iter().map(|l| l.outstanding as u32).sum::<u32>(), self.tx_waiting());
                 let (hh, av, tot) = (self.links.iter().find(|l| l.addr == self.chans[ci].addr).map_or(0, |l| l.handle), self.acl_avail, self.info.acl_pkts);
                 self.log(format!("cid 0x{:04x}: timeout in {:?} h=0x{:03x} avail={}/{} outstanding={} txq={} links_up={}",
                     self.chans[ci].cid, self.chans[ci].state, hh, av, tot, out, q, up));

@@ -116,6 +116,8 @@ Semantics:
   64 clients that are not root's are connected at a time.
 - Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
   only when the channel is open. Unlistened PSMs get "PSM not supported".
+- Each link has its own send queue of at most 64 KiB; what does not fit is dropped, echo answers first. Links take turns, and
+  none may hold all of the controller's buffers.
 - SEND payload <= peer_mtu (larger SDUs are dropped with a log line). btd fragments into ACL.
   SEND on an unknown/foreign cid answers CLOSED(cid, 8).
 - An ACL link with no channels and no pending op is disconnected after 5 s (`--idle-ms`); the rule does not
