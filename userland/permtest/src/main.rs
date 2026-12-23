@@ -956,6 +956,16 @@ unsafe fn case_noatime(root: &[u8]) -> bool {
     ok &= step(fails_with(raw_fcntl(f, 4, O_NOATIME), EPERM), b"F_SETFL O_NOATIME on another's file is EPERM");
     ok &= step(raw_fcntl(f, 4, O_NONBLOCK) == 0, b"F_SETFL O_NONBLOCK is allowed");
     if f >= 0 { close(f); }
+    for (path, tag) in [(&b"/proc/version\0"[..], &b"O_NOATIME on a file of /proc is EPERM"[..]), (b"/sys/kernel/uevent_seqnum\0", b"O_NOATIME on a file of /sys is EPERM"),
+        (b"/dev/null\0", b"O_NOATIME on /dev/null is EPERM")] {
+        let f = open(path.as_ptr(), O_RDONLY, 0);
+        ok &= step(f >= 0, b"plain open of the same file");
+        if f >= 0 { close(f); }
+        ok &= step(fails_with(open(path.as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), tag);
+    }
+    let f = open(b"/proc/self/status\0".as_ptr(), O_RDONLY | O_NOATIME, 0);
+    ok &= step(f >= 0, b"O_NOATIME on the own /proc file");
+    if f >= 0 { close(f); }
     let f = open(own.as_ptr(), O_RDONLY, 0);
     ok &= step(raw_fcntl(f, 4, O_NOATIME) == 0 && raw_fcntl(f, 3, 0) & O_NOATIME as isize != 0, b"F_SETFL O_NOATIME on the own file");
     if f >= 0 { close(f); }

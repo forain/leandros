@@ -5071,6 +5071,29 @@ fn noatime_ok(cred: &xattr::Cred, m: &xattr::FileMeta) -> bool {
     cred.euid == m.uid || cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid)
 }
 
+/// `r`, the answer to the open of `path_ptr` with `flags`, or EPERM and nothing open: O_NOATIME asks for the owner of the files that
+/// the VFS serves itself (/proc, /sys, /dev, pipes), too. An open on tmpfs or on a mounted file system has asked already.
+fn noatime_opened(pid: u32, owner: u32, path_ptr: usize, flags: u32, r: Message) -> Message {
+    let fd = reply_val(&r);
+    if fd < 0 || flags & (O_NOATIME | O_PATH) != O_NOATIME { return r; }
+    let kind = match vfs_get_node_kind(owner, fd as usize) {
+        None | Some(VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. }) => return r,
+        Some(k) => k,
+    };
+    let (uid, gid) = match kind {
+        VnodeKind::Pipe { ring, .. } => match ring_ident(ring) { (0, _, (_, u, g)) => (u, g), _ => return r },
+        _ => {
+            let mut st = [0u64; 18];
+            let at = st.as_mut_ptr() as usize;
+            // Of the path, which has the owner of every device node.
+            if reply_val(&handle_stat(path_ptr, at)) < 0 { (0, 0) } else { read_stat_owner(at) }
+        }
+    };
+    if noatime_ok(&cred_of(pid), &xattr::FileMeta { mode: 0, uid, gid }) { return r; }
+    handle_close(owner, fd as usize);
+    err_reply(-1) // EPERM
+}
+
 #[derive(Clone, Copy)]
 struct FdEntry {
     kind:   VnodeKind,
@@ -7326,6 +7349,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             let mut rm: ReopenMnt = None;
             let owner = open_table(caller_pid);
             let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut rm);
+            let r = noatime_opened(caller_pid, owner, arg(msg,0) as usize, arg(msg,1) as u32, r);
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
