@@ -43,6 +43,20 @@ Correctness was measured against software decoding with `framecrc`: the full cli
 - **FFmpeg on aarch64** is the `rpi-ffmpeg9` APK from the public LeandrOS APK repository (`forain/leandros-apk`, repository `leandros`, signed index pinned by `ports/apk/keys`): FFmpeg 9.1 plus the Raspberry Pi patch set (DRM_PRIME `hevc_v4l2m2m`, the V4L2 Request HEVC hwaccel, SAND and `NV12_COL128`, the `unsand` filter). `ports/alpine/world.aarch64` lists `rpi-ffmpeg9-libs` (it provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`) and `rpi-ffmpeg9-tools` (`/usr/bin/ffmpeg`, `ffprobe`). x86_64 keeps Alpine's stock FFmpeg. Try `ffmpeg -hwaccel drm -i clip.hevc -f null -` (stateless) or `ffmpeg -c:v hevc_v4l2m2m -i clip.hevc -f null -` (stateful).
 - **Firefox** dlopens `libavcodec.so.62` or older for system FFmpeg, so Alpine's `ffmpeg8-libavcodec` (`.62`) is installed beside `.63` on both architectures; on x86_64 and the laptop that gives H.264 and VA-API decode. On the Pi, Firefox 161 loads the fork's `.63` and plays HEVC through `hevc_v4l2m2m` on `/dev/video20` with its RDD process at about 2 % CPU (63 % in software).
 
+### What the Pi 5 decodes in hardware
+
+The BCM2712 has one video decoder, and it does HEVC only (the H.264 block of the Pi 4 is gone). LeandrOS drives it for 8-bit 4:2:0.
+
+| Video | Decoded by | Where one meets it |
+|---|---|---|
+| HEVC Main (8-bit 4:2:0), up to 4096x4096 | hardware, `/dev/video19` or `/dev/video20` | MP4 (`hvc1`/`hev1`), MKV, MPEG-TS |
+| HEVC Main10 and other profiles | CPU | HDR films, some phone cameras |
+| H.264, VP8, VP9, AV1 | CPU | most web video; YouTube serves VP9, AV1 and H.264, never HEVC |
+
+So Firefox shows hardware decode only for a site or file that offers HEVC in MP4 or MKV; a YouTube video always runs on the CPU, on every operating system. `about:support` → *Media* lists the codecs, and `about:processes` shows the load of the RDD process. A headless Firefox reports `Hw codec disabled by gfxVars` and decodes in software: check in a desktop session.
+
+MP4 and MKV files give each packet a timestamp in display order while the packets come in decode order. The stateful node returns the OUTPUT buffer's timestamp with the frame it belongs to, in display order. An `ffmpeg` that dropped about half the frames of a clip with B-frames (149 of 295) had its own fault, in the fork's packet tracking; `rpi-ffmpeg9` has carried the fix (`leandros-v4l2-pts-reorder.patch`) since its release 2. To check: `ffmpeg -c:v hevc_v4l2m2m -i clip.mp4 -f framecrc -` must print as many frames as `ffmpeg -i clip.mp4 -f framecrc -`.
+
 ## Limitations
 
 - Only 8-bit 4:2:0 HEVC is decoded in hardware; Main10 falls back to software.
