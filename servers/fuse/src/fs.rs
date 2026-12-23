@@ -46,10 +46,22 @@ struct St {
     handles: BTreeMap<(u64, u64), Vec<Hd>>,
     /// Lookup counter: `Node::tick` of a node answered last (least recently used goes first).
     clock: u64,
+    /// How many requests hold a node other than the root (the sum of `Node::busy`).
+    held: usize,
     no_access: bool,
     no_create: bool,
     no_open: bool,
     no_opendir: bool,
+}
+
+impl St {
+    /// A request holds node `id`, or (false) does no longer. None: the node is not known.
+    fn hold(&mut self, id: u64, on: bool) -> Option<&mut Node> {
+        let n = self.nodes.get_mut(&id)?;
+        if on { n.busy += 1 } else { n.busy -= 1 }
+        if id != 1 { if on { self.held += 1 } else { self.held -= 1 } }
+        Some(n)
+    }
 }
 
 #[derive(Default)]
@@ -74,8 +86,7 @@ impl Drop for Pin<'_> {
     fn drop(&mut self) {
         let v = {
             let mut s = self.fs.st.lock();
-            let Some(n) = s.nodes.get_mut(&self.id) else { return };
-            n.busy -= 1;
+            let Some(n) = s.hold(self.id, false) else { return };
             if n.busy != 0 || !n.gone || s.handles.range((self.id, 0)..=(self.id, u64::MAX)).next().is_some() { return; }
             s.nodes.remove(&self.id).map(|n| (self.id, n.nlookup))
         };
@@ -116,7 +127,7 @@ impl FuseFs {
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
             no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), no_flush: AtomicBool::new(false), no_getxattr: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
-            st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
+            st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, held: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
     #[cfg(feature = "kernel")]
@@ -138,8 +149,7 @@ impl FuseFs {
     fn pin(&self, id: u64) -> R<Pin<'_>> {
         let mut s = self.st.lock();
         let tick = s.clock;
-        let n = s.nodes.get_mut(&id).ok_or(ESTALE)?;
-        n.busy += 1;
+        let n = s.hold(id, true).ok_or(ESTALE)?;
         n.tick = tick;
         Ok(Pin { fs: self, id })
     }
@@ -185,8 +195,7 @@ impl FuseFs {
             let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id));
             let v = {
                 let mut s = self.st.lock();
-                let Some(n) = s.nodes.get_mut(&id) else { continue };
-                n.busy -= 1;
+                let Some(n) = s.hold(id, false) else { continue };
                 if n.busy != 0 || !n.gone { continue; }
                 if key.map_or(false, |k| kenv::KSTORE.dirty_in(k, k) != 0) { n.gone = false; continue; }
                 if s.handles.range((id, 0)..=(id, u64::MAX)).next().is_some() { continue; }
@@ -218,7 +227,7 @@ impl FuseFs {
                     let tick = s.clock;
                     let n = s.nodes.entry(id).or_insert(Node { nlookup: 0, kind: S_IFREG, gen: u64_at(r, 8), tick, busy: 0, gone: true });
                     n.nlookup += 1;
-                    n.busy += 1;
+                    s.hold(id, true);
                 }
                 self.ctr.lookups.fetch_add(1, Relaxed);
                 release(Some(Pin { fs: self, id }), RELEASE, id, u64_at(r, ENTRY_SZ));
@@ -444,7 +453,7 @@ impl FuseFs {
     /// last close), because a node named by an open request is not forgotten. A daemon that does not answer holds up nothing.
     pub(crate) fn settle(&self) {
         let end = kenv::monotonic_ns() + 300_000_000;
-        while self.st.lock().nodes.iter().any(|(id, n)| *id != 1 && n.busy != 0) {
+        while self.st.lock().held != 0 {
             if self.tr.dead() || kenv::fatal() || kenv::monotonic_ns() > end { return; }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
             kenv::poll_commit();

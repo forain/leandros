@@ -762,13 +762,16 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
         m.ending();
         g.remove(i);
     }
+    // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone. One with a block
+    // device stays there until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    if m.dev.is_none() && is_remote(&m.serve) { vfs_server::unregister_mount_keep_fast(mp, m.port); }
     fscore::serve::unregister(m.port);
     let synced = sync_before_shutdown(&m.serve);
     if synced {
         m.serve.shutdown();
         if let Some((lo, hi)) = later.1 { mm::pagecache::drop_range(lo, hi); }
     }
-    vfs_server::unregister_mount(mp, m.port);
+    vfs_server::unregister_mount(mp, m.port); // (of the former only the fast path is left)
     if !synced { later.hand_over(); return Ok(true); }
     ipc::port::close(m.port);
     if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }

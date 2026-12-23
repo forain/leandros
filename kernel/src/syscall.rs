@@ -13385,7 +13385,7 @@ fn new_mount_extras(port: u32, flags: usize) {
 }
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
-/// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
+/// type wants one (for any other `source` is only a name), build the superblock through the type's `get_tree`
 /// (under the module gate) and serve it through the generic Serve mount.
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
@@ -13445,7 +13445,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
+    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) {
         match blk_mount_args(c, any_dev) { Ok((d, ro, mp, c)) => (Some(d), ro, mp, Some(c)), Err(e) => return e }
     } else {
         (None, c.flags & 1 != 0, mount_point_static(c.target_str), None)
