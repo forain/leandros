@@ -376,6 +376,11 @@ pub(crate) fn klocks_held(t: &crate::task::Task) -> u32 {
     crate::slot::SCHED[t.slot as usize].klocks.load(Ordering::Relaxed)
 }
 
+/// [`klocks_held`] of the running task.
+pub fn current_klocks() -> u32 {
+    crate::with_current_slot(|s| s.klocks.load(Ordering::Relaxed)).unwrap_or(0)
+}
+
 /// Must `t` leave the kernel by itself before it is reaped, stopped or frozen?
 #[inline]
 pub(crate) fn pinned(t: &crate::task::Task) -> bool {
