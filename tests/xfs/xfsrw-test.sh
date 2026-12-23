@@ -23,7 +23,7 @@ for i in "$W"/faults/*.img; do
   xfs_guard_image "$i" 2>/dev/null || { echo "FAIL: not an image file: $i"; bad=1; break; }
   if sudo -n mount -t xfs -o loop,nouuid "$i" "$W/mnt"; then
     ls -la "$W/mnt" >/dev/null || bad=$((bad + 1)); sudo -n umount "$W/mnt" || { echo "FAIL: umount $i"; bad=$((bad + 1)); break; }
-    xfs_repair -n "$i" >/dev/null 2>&1 || { echo "FAIL: xfs_repair -n $i"; bad=$((bad + 1)); }
+    xfs_repair_n "$i" >/dev/null 2>&1 || { echo "FAIL: xfs_repair -n $i"; bad=$((bad + 1)); }
   else echo "FAIL: Linux does not mount $i"; bad=$((bad + 1)); fi
   n=$((n + 1)); rm -f "$i"
 done

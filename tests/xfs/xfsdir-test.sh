@@ -43,8 +43,7 @@ linux_replay() {
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
   xfs_note_mount "$m" "$(basename "$img")"
   sudo find "$m" -printf '/%P %i %y %n\n' 2>/dev/null | sed 's/ f / 1 /; s/ d / 2 /; s/ l / 7 /; s/ p / 5 /; s/ c / 3 /; s/ b / 4 /; s/ s / 6 /' | LC_ALL=C sort > "$img.find"
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
 }
 # find_eq IMG: what Linux listed on the live mount equals our reader's tree of the same image afterwards
@@ -75,7 +74,7 @@ runcase() { # seed vt k mode tag
   ours="$("$T/xfsdir" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
   if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
-  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  rep="$(xfs_repair_n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfsdir" state "$lx" "$man" 2>&1 | tail -1)"
   st=PASS
   [ $rrc = 0 ] || st=FAIL-repair
@@ -104,7 +103,7 @@ cleanone() {
   ce="$(counts_eq "$f")" || st=FAIL-counts-before
   linux_replay "$f" || st=FAIL-mount
   xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
-  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  xfs_repair_n "$f" >/dev/null 2>&1 || st=FAIL-repair
   lin="$("$T/xfsdir" state "$f" "$f.manifest" 2>&1 | tail -1)"
   case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
   fe="$(find_eq "$f")" || st=FAIL-find

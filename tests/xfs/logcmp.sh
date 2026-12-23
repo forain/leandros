@@ -21,8 +21,7 @@ if ! sudo mount -o loop,nouuid "$w/ref.img" "$m" 2>/dev/null; then
   if r="$("$X" refuses "$img")"; then echo "REFUSED-BOTH linux=mount-failed ours=$r"; exit 0; fi
   echo "LINUX-REFUSED-WE-ACCEPT"; exit 1
 fi
-for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-mountpoint -q "$m" && xfs_die "could not unmount replay copy $m"
+xfs_umount "$m"
 rmdir "$m"
 "$X" cmp "$img" "$w/ref.img" ${LOGCMP_V:+-v} ${LOGCMP_X:+-x}; rc=$?
 [ "$(sha256sum "$img" | cut -c1-64)" = "$before" ] || { echo "IMAGE MODIFIED"; rc=3; }

@@ -10,6 +10,9 @@ own images only; never a device, never the real /data). Linux and xfsprogs are o
   reflinks, specials, bigtime extremes), clean unmount.
 - `dirty.sh IMG [seed] [ops]` concurrent random workload then `shutdown -f`: dirty log.
 - `oracle.sh version|repair|logstate|dump|log|tree|replay|all IMG [OUTDIR]`
+- The crash suites unmount through `xfs_umount` (`lib.sh`: waits until the image's loop device is released) and check through
+  `xfs_repair_n`; when repair finds something, `IMAGE.evidence.txt` holds the loop devices, the mounts, the kernel's messages of
+  that mount, a second run and whether the image changed between the two.
 - `factory.sh [NDIRTY]` end to end (XFS_XL=1 adds xl).
 
 Images go to `$XFS_IMG_DIR` (default `$XFSIMG`, the variable of the run-leandros suites, else `~/xfsimg`), never into the repo. Not done here:

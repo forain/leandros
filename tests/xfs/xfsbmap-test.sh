@@ -47,8 +47,7 @@ linux_replay() { # IMG [MANIFEST DIR]: mount (replays), compare file contents wi
       if [ -z "$p" ] || ! sudo cmp -s "$p" "$dd/$ino"; then echo "linux read of inode $ino differs from the image content" >> "$W/cmp.$(basename "$img").txt"; rc=2; fi
     done
   fi
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"; return $rc
 }
 freesp_eq() { # IMG: our per-AG free-space view equals xfs_db (AGFL blocks count as free extents there)
@@ -77,7 +76,7 @@ runcase() { # SCEN seed k mode
   st=PASS
   # the content a reader of the recovered image sees, from our reader of the image after Linux's replay
   if ! linux_replay "$lx"; then echo "FAIL $tag linux-refused ours: $ours" >> "$OUT"; return; fi
-  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  rep="$(xfs_repair_n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfsbmap" state "$lx" "$man" 2>&1 | tail -1)"
   [ $rrc = 0 ] || st=FAIL-repair
   case "$lin" in STATE*OK) ;; *) st=FAIL-linux;; esac
@@ -105,7 +104,7 @@ cleancase() { # SCEN seed: clean unmount: Linux mounts without replay, repair cl
   mkdir -p "$dd"; "$T/xfsbmap" dump "$f" "$f.manifest" "$dd" >/dev/null 2>&1 || st=FAIL-dump
   linux_replay "$f" "$f.manifest" "$dd" || st=FAIL-mount
   xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
-  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  xfs_repair_n "$f" >/dev/null 2>&1 || st=FAIL-repair
   lin="$("$T/xfsbmap" state "$f" "$f.manifest" 2>&1 | tail -1)"; case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
   fe="$(freesp_eq "$f")" || st=FAIL-freesp
   echo "$st $tag ${fe:+| $fe}" >> "$OUT"
