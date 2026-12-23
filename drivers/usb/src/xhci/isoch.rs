@@ -540,21 +540,8 @@ impl IsochPipe {
 
 /// Drop endpoint `dci` (Configure Endpoint with its drop flag) and free it.
 fn drop_endpoint(hc: &Arc<Hc>, slot: u8, dci: usize) -> Result<(), &'static str> {
-    let (ep, in_phys) = {
-        let mut x = hc.lock();
-        let ep = x.slot_mut(slot).and_then(|s| s.eps.get_mut(dci)).and_then(|e| e.take());
-        let p = x.build_configure_input(slot, 1 << dci, 0);
-        (ep, p)
-    };
-    let r = match in_phys {
-        Some(p) if hc.lock().port_connected(slot) =>
-            run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, p, 0, (slot as u32) << 24)).map(|_| ()).map_err(|_| "timeout"),
-        _ => Ok(()),
-    };
-    // The controller no longer owns the ring / buffers once the drop
-    // completed. If it timed out, leak them rather than free live DMA memory.
-    if r.is_err() { core::mem::forget(ep); } else { drop(ep); }
-    r
+    if dci < 2 { return Err("bad endpoint address"); }
+    drop_eps(hc, slot, 1 << dci)
 }
 
 // ── registry and self-test ──────────────────────────────────────────────────

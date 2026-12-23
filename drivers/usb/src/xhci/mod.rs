@@ -145,6 +145,9 @@ struct Slot {
     /// device after a release, this number never comes back: a handle that
     /// outlived its device is told apart by it.
     serial: u32,
+    /// `InputCtx`: who fills in `in_ctx` (0 = nobody), and the last ticket.
+    ctx_owner: u32,
+    ctx_ticket: u32,
     /// The device left (hot-plug scan): transfers fail with `Disconnected`
     /// at once, even when the root port still reports a connection (a
     /// device behind a hub, or a re-plug between two scans).
@@ -610,7 +613,8 @@ impl Xhci {
         inp.set_add(add | 1);
         let mut entries = 1u32;
         for (dci, e) in s.eps.iter().enumerate() {
-            if e.is_some() && dci > entries as usize { entries = dci as u32; }
+            let stays = drop & !add & (1 << dci) == 0;
+            if e.is_some() && stays && dci > entries as usize { entries = dci as u32; }
         }
         let dw0 = out.slot(0);
         inp.set_slot(0, (dw0 & !(0x1F << 27)) | (entries << 27));
@@ -766,10 +770,68 @@ fn wait_td(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32) -> Result<us
     }
 }
 
+/// The right to fill in a slot's input context and run the command that
+/// reads it: there is one context for each slot, and two tasks may configure
+/// different endpoints of a device. An owner that never comes back (its
+/// thread was killed while it waited) loses the right after the longest time
+/// a command can take.
+struct InputCtx<'a> { hc: &'a Hc, slot: u8, serial: u32, ticket: u32 }
+
+impl<'a> InputCtx<'a> {
+    fn claim(hc: &'a Hc, slot: u8) -> Result<Self, &'static str> {
+        let serial = hc.lock().serial(slot);
+        let d = Deadline::after_ms(CMD_TIMEOUT_MS + 6000);
+        loop {
+            {
+                let mut x = hc.lock();
+                let s = x.slot_mut(slot).filter(|s| s.serial == serial).ok_or("slot vanished")?;
+                if s.ctx_owner == 0 || d.expired() {
+                    s.ctx_ticket = s.ctx_ticket.wrapping_add(1).max(1);
+                    s.ctx_owner = s.ctx_ticket;
+                    return Ok(InputCtx { hc, slot, serial, ticket: s.ctx_ticket });
+                }
+            }
+            platform::relax();
+        }
+    }
+}
+
+impl Drop for InputCtx<'_> {
+    fn drop(&mut self) {
+        let mut x = self.hc.lock();
+        let Some(s) = x.slot_mut(self.slot).filter(|s| s.serial == self.serial) else { return };
+        if s.ctx_owner == self.ticket { s.ctx_owner = 0; }
+    }
+}
+
+/// Drop the endpoints of `mask`. They leave the slot, and their memory is
+/// freed, only after the controller confirmed that it let go of them. In
+/// every other case they stay: with a device that left, or a controller that
+/// failed, until the slot is released.
+fn drop_eps(hc: &Hc, slot: u8, mask: u32) -> Result<(), &'static str> {
+    let _ctx = InputCtx::claim(hc, slot)?;
+    let (serial, in_phys) = {
+        let mut x = hc.lock();
+        if x.dead || !x.port_connected(slot) { return Ok(()); }
+        (x.serial(slot), x.build_configure_input(slot, mask, 0).ok_or("slot vanished")?)
+    };
+    let r = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24));
+    if !matches!(r, Ok((CC_SUCCESS, _))) {
+        usb_log!("[XHCI] slot {}: endpoints {:#x} not dropped ({:?})\n", slot, mask, r);
+        return Err("Configure Endpoint failed");
+    }
+    let _old = {
+        let mut x = hc.lock();
+        if x.serial(slot) == serial { take_eps(&mut x, slot, mask) } else { Vec::new() }
+    };
+    Ok(())
+}
+
 /// Add endpoints to a slot and tell the controller (Configure Endpoint). A
 /// refusal takes them out again; after a timeout they stay, because the
 /// controller may still have accepted them.
 fn configure_eps(hc: &Hc, slot: u8, eps: Vec<(usize, Endpoint)>) -> Result<(), &'static str> {
+    let _ctx = InputCtx::claim(hc, slot)?;
     let (mask, in_phys) = {
         let mut x = hc.lock();
         let mask = x.add_eps(slot, eps)?;
@@ -806,30 +868,7 @@ pub fn release_eps(hc: &Hc, slot: u8, config_value: u8) {
     for dci in (2..32usize).filter(|d| mask & (1 << d) != 0) {
         let _ = run_cmd(hc, ep_cmd(TRB_STOP_EP, slot, dci)); // an error means it does not run
     }
-    // The input context takes the number of entries from the endpoints that
-    // are left, so they leave the slot first and come back on a failure.
-    let old: Vec<(usize, Endpoint)> = {
-        let mut x = hc.lock();
-        let Some(s) = x.slot_mut(slot) else { return };
-        (2..32usize).filter(|d| mask & (1 << d) != 0).filter_map(|d| Some((d, s.eps.get_mut(d)?.take()?))).collect()
-    };
-    let in_phys = hc.lock().build_configure_input(slot, mask, 0);
-    let r = match in_phys {
-        Some(p) => run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, p, 0, (slot as u32) << 24)),
-        None => Err(UsbErr::Disconnected),
-    };
-    if !matches!(r, Ok((CC_SUCCESS, _))) {
-        usb_log!("[XHCI] slot {}: endpoints not released ({:?})\n", slot, r);
-        if let Some(s) = hc.lock().slot_mut(slot) {
-            for (d, e) in old {
-                if s.eps[d].is_none() { s.eps[d] = Some(e); } else { core::mem::forget(e); }
-            }
-        } else {
-            core::mem::forget(old); // the controller may still use them
-        }
-        return;
-    }
-    drop(old);
+    if drop_eps(hc, slot, mask).is_err() { return; }
     let _ = control(hc, slot, 0x00, 9, config_value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
 }
 
@@ -921,6 +960,7 @@ fn reset_ep_toggle(hc: &Hc, slot: u8, dci: usize) -> Result<(), UsbErr> {
         if cc != CC_SUCCESS && cc != CC_CONTEXT_STATE { return Err(UsbErr::Other(cc)); }
     }
     let bit = 1u32 << dci;
+    let _ctx = InputCtx::claim(hc, slot).map_err(|_| UsbErr::Disconnected)?;
     let inp = hc.lock().build_configure_input(slot, bit, bit).ok_or(UsbErr::Disconnected)?;
     let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, inp, 0, (slot as u32) << 24))?;
     let mut x = hc.lock();
@@ -1315,7 +1355,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
         x.dcbaa.write64(slot as usize * 8, out_ctx.phys());
         let serial = x.next_serial;
         x.next_serial = serial.wrapping_add(1).max(1); // 0 = no device
-        x.slots[slot as usize] = Some(Box::new(Slot { port, serial, gone: false, out_ctx, in_ctx, ctrl_buf, eps, persist: pm::Persist::default() }));
+        x.slots[slot as usize] = Some(Box::new(Slot { port, serial, ctx_owner: 0, ctx_ticket: 0, gone: false, out_ctx, in_ctx, ctrl_buf, eps, persist: pm::Persist::default() }));
         in_phys
     };
 
