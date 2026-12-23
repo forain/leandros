@@ -239,7 +239,8 @@ Several races between a non-leader `execve` (which de-threads the group), a fata
 - **The claim is made in the deciding hold.** `claim_fatal_signal_locked` runs in the `RUN_QUEUE` hold that dequeues a default-kill signal (`check_and_deliver_signals`) and in the hold in which `fault_signal` decides a user fault gets no handler. Either that thread owns the group exit and a racing exec loses its claim and dies, or a non-leader exec already owns it and the signal becomes the exec's `forced_exit`.
 - **A `tgkill` at a sibling the de-thread already marked `group_killed`** with a default-kill signal goes to the exec's owner instead of being lost.
 - **`clone`/`fork` checks for a group exit in the hold that enqueues the child**, like Linux's `copy_process` returning `-ERESTARTNOINTR` on a pending fatal signal. Without it a second `clone` in flight while another thread exec'd joined the group after the sibling kill loop had looked past it, and the exec finished with a thread of the old image still running.
-- Guards: `killmt proclife` (`exec_kill`, `exec_exit`, `exec_sibterm`, `exec_sibfault`) in the regress suite.
+- **What an exec holds outside the process is in its `Task`**: the private descriptor table with the file and the pin of a memory file (`sched::exec_kept_swap`), as the address space being filled (`exec_image_swap`). The reaper cannot sleep, so it queues them for `drain_map_holds` (every 100 ms, and at every umount).
+- Guards: `killmt proclife` (`exec_kill`, `exec_exit`, `exec_sibterm`, `exec_sibfault`, `exec_umount`) in the regress suite.
 
 ## Limitations and open work
 

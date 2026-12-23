@@ -232,7 +232,7 @@ fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize>
         let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
         let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
         // Closing one more handle waits for the daemon, and the exec cannot be killed here.
-        if !mmap_file_adopt(cap, port, file_id as u64) { MAP_HOLD_DROP.lock().push((port, file_id as u64)); }
+        if !mmap_file_adopt(cap, port, file_id as u64) { drop_later(port, file_id as u64); }
         return Some(cap);
     }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
@@ -432,13 +432,29 @@ pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64, via: Map
 
 /// Open-file slots of REMOTE mounts whose mapping registry entry went away, to be closed from a sleepable context.
 static MAP_HOLD_DROP: spin::Mutex<alloc::vec::Vec<(u32, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// In place of a port in there: the private descriptor table of an exec that was killed.
+const DROP_TABLE: u32 = u32::MAX;
+/// The same: the pin of a tmpfs file by such an exec.
+const DROP_PIN: u32 = u32::MAX - 1;
+/// Close `id` later, where that may sleep. Without memory for the note it stays open: that is better than a panic where a dead
+/// task is freed.
+fn drop_later(port: u32, id: u64) {
+    let mut l = MAP_HOLD_DROP.lock();
+    if l.try_reserve(1).is_ok() { l.push((port, id)); }
+}
 
 /// Close the handles unmapped REMOTE files kept (each close flushes the file's dirty pages, then RELEASEs).
 /// Sleeps for the daemon: only from a task that may (the remote flusher, umount).
 pub(crate) fn drain_map_holds() {
     loop {
+        // What is taken out here is known to nobody else: a kill waits.
+        let _run = sched::ksync::must_finish();
         let (port, fid) = match MAP_HOLD_DROP.lock().pop() { Some(x) => x, None => return };
-        fscore::fast::close_file(port, fid);
+        match port {
+            DROP_TABLE => { let _ = vfs::handle(&make_vfs_msg(vfs::VFS_CLOSE_ALL, &[fid]), fid as u32); }
+            DROP_PIN => vfs::exe_unpin(u32::MAX, fid),
+            _ => fscore::fast::close_file(port, fid),
+        }
     }
 }
 
@@ -461,10 +477,10 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
             Some(Some(e)) if !(e.hold != 0 && (e.hold_w || !want_w)) => {
                 let o = e.hold; e.hold = fid + 1; e.hold_w = acc & 3 == 2 || acc & 3 == 1; o
             }
-            _ => { drop(tbl); MAP_HOLD_DROP.lock().push((port, fid)); return true; }
+            _ => { drop(tbl); drop_later(port, fid); return true; }
         }
     };
-    if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
+    if old != 0 { drop_later(port, old - 1); }
     true
 }
 
@@ -624,7 +640,7 @@ pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
                 fscore::fast::unpin(port, ino);
                 drop(tbl);
                 // Releasing the held handle sleeps for the daemon: queue it for the flusher (see `drain_map_holds`).
-                if hold != 0 { MAP_HOLD_DROP.lock().push((port, hold - 1)); }
+                if hold != 0 { drop_later(port, hold - 1); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
                 crate::fsdetach::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
@@ -7645,6 +7661,8 @@ impl ExecProbe {
         // The descriptor only ever exists in this private table, which `p` closes: no other thread can put another
         // file in its place, and a full descriptor table does not stop an exec.
         let key = sched::fdkey::alloc_key();
+        // An exec has one such table at a time.
+        drop(sched::exec_kept_swap(sched::EXEC_TABLE, Some(sched::TaskKept::new(|key, _| drop_later(DROP_TABLE, key), key as u64, 0))));
         let mut p = ExecProbe { pid, key, fd: 0, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured: false, unreadable: false };
         let mut fallback_ident: Option<(u64, u64, u32, u32, u32)> = None;
         // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
@@ -7718,8 +7736,32 @@ impl Drop for ExecProbe {
     fn drop(&mut self) {
         let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[self.key as u64]);
         let _ = vfs::handle(&m, self.pid);
+        if let Some(k) = sched::exec_kept_swap(sched::EXEC_TABLE, None) { k.forget(); }
     }
 }
+
+/// The memory file an exec was called for, pinned. The thread's `Task` gives the pin back if the thread is killed.
+struct ExecPin(Option<vfs::ExeRef>);
+impl ExecPin {
+    fn take(pid: u32, fd: usize) -> ExecPin {
+        let _run = sched::ksync::must_finish();
+        let r = vfs::memfd_exe_take(pid, fd);
+        if let Some((port, id)) = r.as_ref().map(|r| r.raw()) {
+            let port = if port == u32::MAX { DROP_PIN } else { port };
+            drop(sched::exec_kept_swap(sched::EXEC_PIN, Some(sched::TaskKept::new(|port, id| drop_later(port as u32, id), port as u64, id))));
+        }
+        ExecPin(r)
+    }
+    /// The pin leaves the exec: `f` puts it where it stays.
+    fn commit(&mut self, f: impl FnOnce(vfs::ExeRef)) -> bool {
+        let _run = sched::ksync::must_finish();
+        let Some(r) = self.0.take() else { return false };
+        if let Some(k) = sched::exec_kept_swap(sched::EXEC_PIN, None) { k.forget(); }
+        f(r);
+        true
+    }
+}
+impl Drop for ExecPin { fn drop(&mut self) { self.commit(drop); } }
 
 /// Keeps a file the calling thread's exec loads from being opened for writing (ETXTBSY), until this is dropped or, for the
 /// program, until the process that runs it takes over (`sched::set_exe_path_of`). The hold itself is in the thread's
@@ -8250,8 +8292,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
     // sweep: pin it now (dropped again on any early return).
     let mut memfd_ref = match proc_own_fd(kpath.bytes()) {
-        Some((fd, below)) if below.is_empty() => vfs::memfd_exe_take(pid, fd),
-        _ => None,
+        Some((fd, below)) if below.is_empty() => ExecPin::take(pid, fd),
+        _ => ExecPin(None),
     };
 
     // MS_NOEXEC (Linux `path_noexec`): the file named, script or binary.
@@ -8406,8 +8448,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 }
                 None => {
                     // Registry full — close the stolen mount file, fall back.
-                    stay = None;
+                    // The close may sleep, and until it is done only this frame knows the handle.
                     fscore::fast::close(port, file_id as u64);
+                    stay = None;
                     stolen_lost = true; // the held handle is gone: the eager read opens the path again
                 }
             },
@@ -8442,6 +8485,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let mut eager_ok = false;
     if !lazy_hdr {
         if stolen_lost {
+            drop(probe.take()); // one table at a time
             // Opened anew, this may be another file: checked like the first one, and run without set-id.
             let mut p = match ExecProbe::open(if own { &link } else { path }, pid) { Ok(p) => p, Err(e) => return if e == 0 { -2 } else { e } };
             // By the descriptor only if it still has that file.
@@ -9047,10 +9091,10 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // Record the executable path for /proc/self/exe (tgid-keyed side table);
     // kpath is the resolved absolute path. Must precede replace_address_space,
     // which never returns.
-    if let Some(r) = memfd_ref.take() {
-        let p = r.path();
-        vfs::exe_pin_commit(fd_owner, r);
-        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None);
+    let mut memfd_path = alloc::vec::Vec::new();
+    if memfd_ref.commit(|r| { memfd_path = r.path(); vfs::exe_pin_commit(fd_owner, r); }) {
+        sched::set_exe_path_of(fd_owner, &memfd_path, exe_mnt, None);
+        drop(memfd_path); // this frame never returns
     } else {
         sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id);
     }

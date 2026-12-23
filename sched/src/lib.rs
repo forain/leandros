@@ -6332,6 +6332,17 @@ pub fn exec_image_swap(mut image: ExecImage) -> ExecImage {
     image
 }
 
+/// [`exec_kept_swap`]: the private descriptor table with the file the exec loads.
+pub const EXEC_TABLE: usize = 0;
+/// [`exec_kept_swap`]: the memory file that is to be the program.
+pub const EXEC_PIN: usize = 1;
+/// Keep `k` in the calling thread's `Task` during its exec, as [`exec_text_set`]; what was there comes back.
+pub fn exec_kept_swap(which: usize, mut k: Option<TaskKept>) -> Option<TaskKept> {
+    let pid = current_pid();
+    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { core::mem::swap(&mut t.exec_kept[which], &mut k); }
+    k
+}
+
 struct ExePaths {
     /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
     /// and the hold on the file.

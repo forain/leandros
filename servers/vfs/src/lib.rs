@@ -1210,6 +1210,8 @@ pub fn mark_memfd(pid: u32, fd: usize, name: &[u8], made: &[u8], seals: u32) {
 pub struct ExeRef { idx: usize, served: Option<(u32, u64)>, name: [u8; 32], nlen: usize, live: bool }
 
 impl ExeRef {
+    /// What names the pin for [`exe_unpin`]: (mount port or `u32::MAX`, open-file slot or tmpfs slot).
+    pub fn raw(&self) -> (u32, u64) { self.served.unwrap_or((u32::MAX, self.idx as u64)) }
     /// The exe path string, "/memfd:<name> (deleted)".
     pub fn path(&self) -> alloc::vec::Vec<u8> {
         let mut v = alloc::vec::Vec::from(&b"/memfd:"[..]);
@@ -1221,12 +1223,17 @@ impl ExeRef {
 impl Drop for ExeRef {
     fn drop(&mut self) {
         if self.live {
-            if let Some((port, fid)) = self.served { fscore::fast::close_file(port, fid); return; }
-            TMP_FDREFS[self.idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
-                |n| Some(n.saturating_sub(1))).ok();
-            tmp_release_ephemeral(self.idx);
+            let (port, id) = self.raw();
+            exe_unpin(port, id);
         }
     }
+}
+/// Give back the pin that [`ExeRef::raw`] named.
+pub fn exe_unpin(port: u32, id: u64) {
+    if port != u32::MAX { fscore::fast::close_file(port, id); return; }
+    TMP_FDREFS[id as usize].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
+        |n| Some(n.saturating_sub(1))).ok();
+    tmp_release_ephemeral(id as usize);
 }
 
 static EXE_PINS: spin::Mutex<[Option<(u32, ExeRef)>; 16]> =
@@ -15520,6 +15527,8 @@ fn handle_exec_cloexec(pid: u32) -> Message {
 }
 
 fn handle_close_all(pid: u32) -> Message {
+    // As in handle_close: once the table is out of the map only this call knows its files.
+    let _f = sched::ksync::MustFinish::new();
     let gone = FD_TABLES.lock().map.remove(&pid);
     if let Some(t) = gone {
         // Out of the map; a caller that looked the table up before this and
@@ -20782,23 +20791,26 @@ pub fn root_cred_guard() -> ovl::Guard { ovl::enter_root() }
 ///
 /// The descriptor goes into the private table `key` (`sched::fdkey::alloc_key`), never into the process's own,
 /// whose numbers the other threads share.
-pub struct ExecOpenGuard;
+///
+/// A kill waits for its end: the window is counted, and the open puts what it gets into the table as its last step.
+pub struct ExecOpenGuard { left: bool, _run: sched::ksync::MustFinish }
 pub fn exec_open_guard(key: u32) -> ExecOpenGuard {
+    let _run = sched::ksync::must_finish();
     sched::exec_open_enter(key);
-    ExecOpenGuard
+    ExecOpenGuard { left: false, _run }
 }
 impl ExecOpenGuard {
     /// End the window; true when a filesystem applied exec semantics (its refusal is final).
     pub fn finish(self) -> bool { self.finish_ex().0 }
     /// End the window: (a filesystem applied exec semantics, it found the file unreadable for the caller).
-    pub fn finish_ex(self) -> (bool, bool) {
+    pub fn finish_ex(mut self) -> (bool, bool) {
         let st = sched::exec_open_leave();
-        core::mem::forget(self);
+        self.left = true;
         (st & 2 != 0, st & 4 != 0)
     }
 }
 impl Drop for ExecOpenGuard {
-    fn drop(&mut self) { let _ = sched::exec_open_leave(); }
+    fn drop(&mut self) { if !self.left { let _ = sched::exec_open_leave(); } }
 }
 /// The filesystem applying an exec open found the file unreadable for the caller (the image will not be dumpable).
 #[inline]
