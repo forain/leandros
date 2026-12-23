@@ -767,6 +767,8 @@ pub struct AddressSpace {
     /// attached to a Task). Set where the space gets its Task (fork, exec,
     /// clone); read only by the teardown ring (`/proc/leandros_asfree`).
     pub owner_tgid: AtomicUsize,
+    /// membarrier(2) registrations (`MEMBARRIER_CMD_REGISTER_*` bits): copied by fork, empty after execve.
+    pub membarrier: core::sync::atomic::AtomicU32,
 }
 
 /// First `shape` of the next address space.
@@ -987,6 +989,7 @@ impl AddressSpace {
             maj_flt: core::sync::atomic::AtomicU64::new(0),
             find_hint: AtomicUsize::new(0),
             owner_tgid: AtomicUsize::new(0),
+            membarrier: core::sync::atomic::AtomicU32::new(0),
         }
     }
 

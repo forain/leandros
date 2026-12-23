@@ -2816,7 +2816,7 @@ fn dispatch_inner(
         CAPSET => sys_capset(a0, a1),
 
         // ── Modern Linux (stubs) ──────────────────────────────────────────────
-        MEMBARRIER  => 0,
+        MEMBARRIER  => sched::membarrier::sys_membarrier(a0 as u32, a1 as u32),
         // NUMA memory policy on a single-node machine (node 0 only).
         GET_MEMPOLICY => sys_get_mempolicy(a0, a1, a2, a3, a4),
         SET_MEMPOLICY => sys_set_mempolicy(a0, a1, a2),
@@ -4736,6 +4736,44 @@ const CLOCK_MONOTONIC_RAW:      usize = 4;
 const CLOCK_REALTIME_COARSE:    usize = 5;
 const CLOCK_MONOTONIC_COARSE:   usize = 6;
 const CLOCK_BOOTTIME:           usize = 7;
+const CLOCK_REALTIME_ALARM:     usize = 8;
+const CLOCK_BOOTTIME_ALARM:     usize = 9;
+const CLOCK_TAI:                usize = 11;
+
+/// The CPU time clock behind a negative clock id: what it counts (`tty_server::CK_*`), of which thread or process, and
+/// its reading.
+struct CpuClock { kind: u8, id: u32, ns: u64 }
+
+/// Resolve a clock id of pthread_getcpuclockid(3)/clock_getcpuclockid(3): `!pid << 3`, bit 2 for one thread instead of
+/// a process, bits 0-1 what is counted (0 user + system, 1 user, 2 run time). Pid 0 is the caller. As on Linux
+/// (`pid_for_clock`) the time of any process the caller can see is readable, that of a thread only from its own
+/// process; everything else names no clock. `gettime`: clock_gettime alone also takes the caller's own tid for its
+/// process.
+fn cpu_clock(clkid: i32, gettime: bool) -> Option<CpuClock> {
+    if clkid >= 0 || clkid & 3 == 3 { return None; }
+    let (thread, user) = (clkid & 4 != 0, clkid & 3 == 1);
+    let (me, group) = (current_pid(), sched::current_tgid());
+    let id = match !(clkid >> 3) as u32 {
+        0 => if thread { me } else { group },
+        v => match sched::pidns::from_cur(v).ok()? {
+            p if !thread && gettime && p == me => group,
+            p => p,
+        },
+    };
+    let ns = if thread {
+        sched::thread_clock(id, group, user)?
+    } else {
+        let (cpu, sys) = sched::process_clock(id)?;
+        if user { cpu.saturating_sub(sys) } else { cpu }
+    };
+    let kind = match (thread, user) {
+        (false, false) => tty_server::CK_PROF,
+        (false, true)  => tty_server::CK_VIRT,
+        (true, false)  => tty_server::CK_THREAD,
+        (true, true)   => tty_server::CK_THREAD_VIRT,
+    };
+    Some(CpuClock { kind, id, ns })
+}
 
 /// Read a user `struct timespec { tv_sec: i64, tv_nsec: i64 }` as nanoseconds.
 /// `Err(-EFAULT)` for a bad pointer, `Err(-EINVAL)` for a negative field or
@@ -4772,15 +4810,18 @@ pub fn clock_ns_for_sched() -> u64 { realtime_ns() }
 /// CLOCK_REALTIME (and _COARSE) is the wall clock; the CPU-time clocks are
 /// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE and
 /// BOOTTIME are all `monotonic_ns` (nothing here suspends, and the raw clock
-/// is not slewed). Unknown ids are EINVAL, as on Linux.
+/// is not slewed). TAI is the wall clock (nothing sets an offset; Linux's is 0
+/// as well until an NTP daemon does). Negative ids are CPU-time clocks of
+/// other threads and processes (`cpu_clock`). Unknown ids are EINVAL, as on Linux.
 fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
+    let clkid = clkid as i32 as usize; // clockid_t is an int
     if !validate_user_ptr_aligned(tp_ptr, 16, 8) { return -14; }
     let ns = match clkid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => realtime_ns(),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM | CLOCK_TAI => realtime_ns(),
         CLOCK_PROCESS_CPUTIME_ID => sched::process_cpu_ns(sched::current_tgid()),
         CLOCK_THREAD_CPUTIME_ID  => sched::thread_cpu_ns(current_pid()),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => monotonic_ns(),
-        _ => return -22, // EINVAL
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => monotonic_ns(),
+        _ => match cpu_clock(clkid as i32, true) { Some(c) => c.ns, None => return -22 }, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }
     0
@@ -4795,9 +4836,11 @@ fn pidfd_reaped_wake(pid: u32) {
 }
 
 /// sys_clock_settime(clkid, tp_ptr) — step the wall clock (root only). Only
-/// CLOCK_REALTIME is settable; the monotonic and CPU clocks are EINVAL.
+/// CLOCK_REALTIME is settable; the other clocks are EINVAL, a CPU-time clock
+/// named by pid EPERM.
 fn sys_clock_settime(clkid: usize, tp_ptr: usize) -> isize {
-    if clkid != CLOCK_REALTIME { return -22; }
+    let clkid = clkid as i32 as usize;
+    if clkid != CLOCK_REALTIME { return if cpu_clock(clkid as i32, false).is_some() { -1 } else { -22 }; }
     let ns = match read_user_timespec(tp_ptr) { Ok(n) => n, Err(e) => return e };
     // Linux settime_ns/do_sys_settimeofday64: CAP_SYS_TIME in the initial userns.
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
@@ -5037,7 +5080,15 @@ pub(crate) fn clock_resolution_ns() -> u64 {
 /// timestamps closer together than 10 ms are indistinguishable, which is
 /// exactly the false belief that stalled Mesa's ring notification.
 /// Always under a second, so the seconds field is zero by construction.
-fn sys_clock_getres(_clkid: usize, res_ptr: usize) -> isize {
+/// All clocks here come from the one counter, so they share its resolution
+/// (Linux reports its tick for the COARSE clocks). An id without a clock is
+/// EINVAL, also with a NULL `res`: that is how clock_getcpuclockid(3) asks
+/// whether a process exists.
+fn sys_clock_getres(clkid: usize, res_ptr: usize) -> isize {
+    match clkid as i32 {
+        0..=9 | 11 => {}
+        id => if cpu_clock(id, false).is_none() { return -22; } // EINVAL
+    }
     if res_ptr != 0 {
         if !validate_user_buf(res_ptr, 16) { return -14; }
         if !ua::write_user::<[i64; 2]>(res_ptr, [0i64, clock_resolution_ns() as i64]) { return -14; }
@@ -17239,16 +17290,23 @@ fn tty_ioctl_bounce(cmd: usize, arg: usize, f: impl FnOnce(usize) -> isize) -> i
 /// TAI variants) count real time — a REALTIME timer's TIMER_ABSTIME values are
 /// wall-clock instants that follow clock steps — and
 /// CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID count the process's /
-/// calling thread's CPU time. The clocks Linux cannot arm a timer on
-/// (MONOTONIC_RAW, the _COARSE ones) are EOPNOTSUPP; unknown ids, and the
-/// dynamic per-pid CPU clocks (negative ids, unsupported here), EINVAL.
+/// calling thread's CPU time; negative ids that of another thread or process
+/// (`cpu_clock`). The clocks Linux cannot arm a timer on (MONOTONIC_RAW, the
+/// _COARSE ones, clocks behind a descriptor) are EOPNOTSUPP; unknown ids EINVAL.
 fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> isize {
-    match clockid as i32 {
-        0 | 1 | 2 | 3 | 7 | 11 => {}
-        8 | 9 => if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    // What the timer counts, and of which thread or process.
+    let (clock, clock_of) = match clockid as i32 {
+        0 | 1 | 7 | 11 => (tty_server::CK_MONO, 0),
+        2 => (tty_server::CK_PROF, sched::current_tgid()),
+        3 => (tty_server::CK_THREAD, current_pid()),
+        8 | 9 => {
+            if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+            (tty_server::CK_MONO, 0)
+        }
         4 | 5 | 6 => return -95, // EOPNOTSUPP
-        _ => return -22,
-    }
+        id if id < 0 && id & 7 == 3 => return -95,
+        id => match cpu_clock(id, false) { Some(c) => (c.kind, c.id), None => return -22 },
+    };
     // struct sigevent: sigev_value(8) + sigev_signo(4) + sigev_notify(4) +
     // sigev_notify_thread_id(4) + ... . We read the first 20 bytes: value,
     // signo, notify, and (for SIGEV_THREAD_ID) the target tid.
@@ -17294,7 +17352,7 @@ fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> 
     let pid = current_pid();
     let msg = make_vfs_msg(tty_server::TIMER_CREATE,
         &[signo as u64, timerid_ptr as u64, sigev_value, target_tid as u64,
-          clockid as u64, pid as u64]);
+          clockid as u32 as u64, clock_of as u64, clock as u64]);
     let reply = tty_server::handle(&msg, pid);
     net_reply_val(&reply)
 }

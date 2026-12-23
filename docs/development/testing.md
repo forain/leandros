@@ -15,6 +15,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `permtest` | Permission enforcement beyond `open(2)`: traversal, creation, removal, AF_UNIX `connect`, shared between tmpfs and F2FS |
 | `f2fstest` | Direct, indirect and double-indirect block pointers, directories |
 | `pthreadtest` | `pthread_create`/`join`, mutex, condvar, TSD, cleanup handlers |
+| `clocktest` | clock ids: CPU time of other threads and processes, `CLOCK_TAI`, `clock_getres`, timers on CPU time |
 | `timertest` | POSIX timers, `alarm`/`setitimer`, real `SIGALRM` delivery, timerfd `TFD_TIMER_ABSTIME`, sub-tick `clock_gettime`/timerfd intervals |
 | `sigtest` | `sigaction` struct layout, delivery and return, `sigprocmask`/`sigpending`, `SIG_IGN`, `raise()`, timed futex waits under signals, the lock-free signal hint (`sigtest sigfast [N]`: `RUN_QUEUE` holds per syscall from `/proc/rqhold`, cross-CPU posts that must not be lost) |
 | `sigtest2` | Mask and disposition inheritance across `fork`/`pthread_create`, fault-handler `siginfo`, default-action kills, stop/continue/kill-while-stopped |
@@ -43,6 +44,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `nettest` | IPv4 basics through the net server with Linux's results: ICMP raw and ping sockets, non-blocking and `EINTR` cases, `MSG_PEEK`, UDP, TCP half-close and socket options, DNS over UDP and TCP |
 | `abitest` | `setsockopt`, `madvise`, `prctl` and `fcntl` with an option this kernel does not have: the errno Linux gives, so that a program takes its fallback |
 | `scmtest ping` | What a ping socket accepts, through `sendto` and `sendmsg` over 127.0.0.1 and ::1: an echo request of at least 8 bytes with code 0, else `EINVAL`; and an echo is still answered afterwards. As root also short messages on raw ICMP sockets |
+| `membartest` | `membarrier(2)`: the query, registration across fork and execve, the store-buffer test with and without the call, eight callers at once; `membartest rate` measures calls per second |
 | `syscalltest` | `splice`/`tee`/`vmsplice` (short counts, offsets, blocking and `SPLICE_F_NONBLOCK`, the uutils `cat` broker-pipe shape on tmpfs and on f2fs), `rseq` (registration rules, `cpu_id`, abort on a signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime) and the pidfd family (poll/epoll readiness at exit, `waitid(P_PIDFD)`, `pidfd_send_signal`, `CLONE_PIDFD`, `pidfd_getfd`, of an inet socket and listener too), inet sockets shared across fork (`inet_fork_shared`) and `fstat`/`readlink` of sockets and epoll fds (`fstat_sock_epoll`), with Linux's results |
 
 Not suites but test tools the lanes added:
@@ -83,7 +85,7 @@ It boots, logs in as root on the serial console and runs each command through th
 
 | Suite | Commands |
 |---|---|
-| `regress` (default) | `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `abitest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
+| `regress` (default) | `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `abitest`, `membartest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
 | `net-e2e` | `netctltest`, `nmtest` (mock, full and `--ro`), host `nmrealtest.py` and host `netroamtest.py` (each in its own boot) |
 | `net`, `udp`, `procps`, `netctl` | `nettest`, `udptest`, `pstest`, `netctltest` alone |
 | `wifisim`, `netroam` | `wifisimtest.py`, `netroamtest.py` alone |

@@ -94,10 +94,11 @@ fn timer_irq() {
 
 /// Reschedule IPI from another CPU.
 ///
-/// Deliberately empty: the sender already set this CPU's `PREEMPT_NEEDED`
-/// flag, and the `preempt_check` at the end of `handle_irq` acts on it. An idle
-/// CPU parked in `wfi` is woken by the interrupt's arrival alone.
-fn resched_ipi() {}
+/// Nothing to do for a reschedule: the sender already set this CPU's
+/// `PREEMPT_NEEDED` flag, and the `preempt_check` at the end of `handle_irq`
+/// acts on it. An idle CPU parked in `wfi` is woken by the interrupt's arrival
+/// alone. membarrier(2) uses the same interrupt and wants an answer.
+fn resched_ipi() { sched::membarrier::service(); }
 
 /// PL011 UART receive.
 ///

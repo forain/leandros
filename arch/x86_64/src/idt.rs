@@ -735,6 +735,8 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
                 sched::pcsample::sample(f.rip, f.cs & 3 != 0);
             }
             super::timer::on_tick();
+        } else {
+            sched::membarrier::service();
         }
         sched::irqctx::irq_exit();
         sched::preempt_check();

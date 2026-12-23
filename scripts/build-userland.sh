@@ -38,7 +38,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest abitest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest)
+MUSL_LINKED=(polltest abitest membartest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -274,6 +274,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/idmaptest" userland/idmaptest/idmaptest.c
     echo "[userland] Building cgtest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/cgtest" userland/cgtest/cgtest.c
+    echo "[userland] Building clocktest (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/clocktest" userland/clocktest/clocktest.c
     echo "[userland] Building serrx (clang $ZT)..."
     "$CCT" -Os -s -Wall -o "${OUT}/serrx" userland/serrx/serrx.c
 else
