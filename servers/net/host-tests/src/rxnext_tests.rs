@@ -1,4 +1,4 @@
-//! `rxpolicy::rx_next`: a NIC's receive run passes over frames that go elsewhere.
+//! `rxpolicy::rx_next`: a NIC's receive run passes over frames that go elsewhere or were dropped.
 use crate::rxpolicy::{rx_next, Rx};
 use std::collections::VecDeque;
 
@@ -58,9 +58,18 @@ fn a_flood_ends_the_run_at_the_limit_and_the_rest_waits() {
 }
 
 #[test]
-fn a_dropped_frame_ends_the_run_and_counts() {
-    let mut b = 3;
+fn dropped_frames_are_passed_over_and_count() {
+    // 40 dropped frames, then a good one: the same run finds it.
     let mut n = 0;
+    let mut b = 3;
+    assert_eq!(rx_next(&mut b, MAX, || { n += 1; if n <= 40 { Rx::Dropped } else { Rx::Frame(n) } }), Some(41));
+    assert_eq!(b, 44);
+}
+
+#[test]
+fn a_flood_of_dropped_frames_ends_the_run_at_the_limit() {
+    let mut n = 0;
+    let mut b = 0;
     assert_eq!(rx_next::<u32>(&mut b, MAX, || { n += 1; Rx::Dropped }), None);
-    assert_eq!((n, b), (1, 4));
+    assert_eq!((n, b), (MAX, 0));
 }
