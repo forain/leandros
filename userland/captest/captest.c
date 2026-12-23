@@ -542,7 +542,8 @@ static int name(void)                                                    \
     return 0;                                                            \
 }
 NEEDS_CAP(t_acct_needs_cap, 20, syscall(SYS_acct, NULL))
-NEEDS_CAP(t_vhangup_needs_cap, 26, syscall(SYS_vhangup))
+/* In a session of its own: vhangup ends the session of the terminal, and that is the one this test runs in. */
+NEEDS_CAP(t_vhangup_needs_cap, 26, (setsid(), syscall(SYS_vhangup)))
 NEEDS_CAP(t_swapoff_needs_cap, 21, syscall(SYS_swapoff, "/nonexistent"))
 NEEDS_CAP(t_mount_needs_cap, 21, mount("none", "/tmp", "tmpfs", MS_REMOUNT | MS_BIND, ""))
 
