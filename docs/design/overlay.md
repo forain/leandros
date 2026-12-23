@@ -113,7 +113,7 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   whose name is gone (`Node::gone`) is still copied up when a descriptor changes it, but the copy gets no name: it stays in the
   workdir and is removed at the next mount. No other name shows the change.
 * A directory takes the place of a whiteout or an empty directory with RENAME_EXCHANGE, in one step as on Linux. Where the upper
-  file system has none (`VfsFs`) what is replaced waits in the workdir until the change is done, and is put back when it
+  file system refuses it (f2fs so far, and path-based layers, `VfsFs`) what is replaced waits in the workdir until the change is done, and is put back when it
   fails; a crash between the two steps shows the lower directory again.
 * Wherever a layer's file system asks who is calling, it gets the mounter's
   credential as it was at mount time (Linux `ovl_override_creds`). It is registered under a pseudo-pid

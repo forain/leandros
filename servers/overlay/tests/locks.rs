@@ -440,3 +440,47 @@ fn a_slow_first_lookup_does_not_undo_a_copy_up() {
         assert_eq!(lk(&s.again(), r, name).map(|e| (e.attr.mtime_ns, e.attr.mode & 0o777)), Ok((5, 0o600)));
     }
 }
+
+/// The rename is done, what is left for the old name fails: the error is reported, and lookups see what the layers hold now.
+#[test]
+fn a_rename_that_fails_late_leaves_no_stale_names() {
+    // The n-th rename in the upper layer: 1 is the exchange, 2 takes the replaced directory away, 3 puts the whiteout.
+    for nth in [2, 3] {
+        let s = setup();
+        let r = s.o.root();
+        // `e` hides a lower directory and is an upper one; so is `d`, and both are empty.
+        for n in ["d", "e"] {
+            s.o.unlink(lk(&s.o, r, n).unwrap().ino, b"x", false, &cx()).unwrap();
+            s.o.unlink(r, n.as_bytes(), true, &cx()).unwrap();
+            s.o.create(r, n.as_bytes(), NewNode::Dir, 0o755, &cx()).unwrap();
+        }
+        let d = lk(&s.o, r, "d").unwrap().ino;
+        s.o.create(d, b"new", NewNode::Reg, 0o644, &cx()).unwrap();
+        s.up.probe.rename_full.store(nth, SeqCst);
+        assert_eq!(s.o.rename(r, b"d", r, b"e", RenameFlags(0), &cx()), Err(ENOSPC));
+        assert!(lk(&s.o, lk(&s.o, r, "e").unwrap().ino, "new").is_ok());
+        assert_eq!(lk(&s.o, r, "e").unwrap().ino, d);
+        assert_ne!(lk(&s.o, r, "d").ok().map(|e| e.ino), Some(d));
+        assert_eq!(s.scrap(), 0);
+        assert_eq!(s.k.critical.load(SeqCst), 0);
+    }
+    // No space for the whiteout: nothing has moved.
+    let s = setup();
+    let r = s.o.root();
+    s.up.probe.create_full.store(2, SeqCst); // the copy-up of `g`, then the whiteout
+    assert_eq!(s.o.rename(r, b"g", r, b"q", RenameFlags(0), &cx()), Err(ENOSPC));
+    assert!(lk(&s.o, r, "g").is_ok() && lk(&s.o, r, "q").is_err() && s.scrap() == 0);
+}
+
+/// An error of the layer that says nothing about the file is passed on; the name keeps its node.
+#[test]
+fn an_io_error_does_not_replace_the_node() {
+    let s = setup();
+    let r = s.o.root();
+    let i = lk(&s.o, r, "f").unwrap().ino;
+    s.o.setattr(i, &MTIME, &cx()).unwrap();
+    s.up.probe.getattr_err.store(5, SeqCst);
+    assert_eq!(lk(&s.o, r, "f").err(), Some(EIO));
+    s.up.probe.getattr_err.store(0, SeqCst);
+    assert_eq!(lk(&s.o, r, "f").map(|e| (e.ino, e.attr.mtime_ns)), Ok((i, 5)));
+}

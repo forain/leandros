@@ -157,12 +157,21 @@ impl OvlFs {
 
     /// Publish a whiteout at `pup/name` (atomic: built in the workdir, renamed over what is there).
     fn place_whiteout(&self, pup: Ino, name: &[u8]) -> R<()> {
-        let fs = self.ufs();
+        let t = self.make_whiteout()?;
+        self.put_whiteout(&t, pup, name)
+    }
+    /// A whiteout in the workdir: the part of it that needs space.
+    fn make_whiteout(&self) -> R<Vec<u8>> {
         let t = self.tmpname();
-        fs.create(self.workd, &t, NewNode::Chr(0), 0, &self.cx)?;
-        let r = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx);
-        if r.is_err() { let _ = fs.unlink(self.workd, &t, false, &self.cx); }
-        self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup);
+        self.ufs().create(self.workd, &t, NewNode::Chr(0), 0, &self.cx)?;
+        self.ne(self.workd, &t);
+        Ok(t)
+    }
+    fn put_whiteout(&self, t: &[u8], pup: Ino, name: &[u8]) -> R<()> {
+        let fs = self.ufs();
+        let r = fs.rename(self.workd, t, pup, name, RenameFlags(0), &self.cx);
+        if r.is_err() { let _ = fs.unlink(self.workd, t, false, &self.cx); }
+        self.ne(self.workd, t); self.ne(pup, name); self.nt(pup);
         r
     }
 
@@ -620,25 +629,38 @@ impl OvlFs {
         };
         if let Some(r) = &redirect { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0))?; }
         else if isdir && dst_lower { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0))?; }
-        let swapped = over.is_some() && self.swap(spup, on, dpup, nn)?;
+        // Made before anything moves: this is what fails on a full disk.
+        let mut wh = if src_lower { Some(self.make_whiteout()?) } else { None };
         let mut parked = None;
-        if !swapped {
-            if over.is_some() { parked = Some(self.park(dpup, nn)?); }
-            if let Err(x) = fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx) {
+        let r = (|| -> R<bool> {
+            if over.is_some() {
+                if self.swap(spup, on, dpup, nn)? { return Ok(true); }
+                parked = Some(self.park(dpup, nn)?);
+            }
+            fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)?;
+            Ok(false)
+        })();
+        let swapped = match r {
+            Ok(s) => s,
+            Err(x) => {
                 if let Some(p) = parked { self.unpark(&p, dpup, nn); }
+                if let Some(w) = wh { self.rm_rf(self.workd, &w); }
                 return Err(x);
             }
-        }
+        };
         self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);
-        // After the exchange the whiteout is where one is needed.
-        let stays = swapped && src_lower && over == Some(true);
-        if swapped && !stays { parked = self.park(spup, on).ok(); }
-        if src_lower && !stays { self.place_whiteout(spup, on)?; }
+        // It has moved. If what is left to do for the old name fails that is reported, but the names are known as they are now.
+        let r = (|| -> R<()> {
+            // After the exchange a whiteout is where one is needed, or does no harm.
+            if swapped && over == Some(true) && src_lower { return Ok(()); }
+            if swapped { match self.park(spup, on) { Ok(p) => parked = Some(p), Err(x) => return if over == Some(true) { Ok(()) } else { Err(x) } } }
+            match wh.take() { Some(w) => self.put_whiteout(&w, spup, on), None => Ok(()) }
+        })();
         let mut to = (nd.0, nn.to_vec());
         core::mem::swap(&mut *sn.parent.lock(), &mut to);
         self.changed(od.0, on, None, None);
         self.changed(nd.0, nn, Some(se.ino.0), tn.as_deref());
-        if let Some(p) = parked { self.rm_rf(self.workd, &p); }
-        Ok(())
+        for t in [parked, wh].into_iter().flatten() { self.rm_rf(self.workd, &t); }
+        r
     }
 }

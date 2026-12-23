@@ -34,7 +34,7 @@ pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this ino
 /// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
 /// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
 #[derive(Default)]
-pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** n: the n-th rename from now on fails with ENOSPC */ pub rename_full: core::sync::atomic::AtomicU32, /** RENAME_EXCHANGE is not supported */ pub no_exchange: core::sync::atomic::AtomicBool, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs in `lookup` with the name, after the answer was found and before it is given */ pub on_lookup: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
+pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** n: the n-th rename from now on fails with ENOSPC */ pub rename_full: core::sync::atomic::AtomicU32, /** n: the n-th `create` from now on fails with ENOSPC */ pub create_full: core::sync::atomic::AtomicU32, /** not 0: `getattr` fails with this errno */ pub getattr_err: core::sync::atomic::AtomicI32, /** RENAME_EXCHANGE is not supported */ pub no_exchange: core::sync::atomic::AtomicBool, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs in `lookup` with the name, after the answer was found and before it is given */ pub on_lookup: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -161,6 +161,7 @@ impl InodeOps for RamFs {
         r
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
+        match self.probe.getattr_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => {} e => return Err(Errno(e)) }
         self.inner.lock().nodes.get(&ino.0).map(|n| n.attr).ok_or(ESTALE)
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
@@ -204,6 +205,8 @@ impl InodeOps for RamFs {
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         check_name(name)?;
+        let full = &self.probe.create_full;
+        if full.load(core::sync::atomic::Ordering::Relaxed) != 0 && full.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1 { return Err(ENOSPC); }
         let mut i = self.inner.lock();
         if i.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
         let perm = mode & 0o7777;

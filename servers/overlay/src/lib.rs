@@ -428,7 +428,8 @@ impl OvlFs {
             if let Some(i) = cached {
                 match self.known(i) {
                     Ok(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Ok(e)),
-                    Err(_) => dead = Some(i),
+                    Err(e) if e == ENOENT || e == ESTALE => dead = Some(i),
+                    Err(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Err(e)),
                 }
             }
         }
