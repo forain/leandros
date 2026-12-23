@@ -43,8 +43,8 @@ config XFS_FS
 	help
 	  Mount XFS V5 volumes (mount -t xfs -o ro /dev/vdX /mnt). Read-only by default: the block
 	  device is fenced against every writer while mounted. xfs.rw=1 with xfs.rw_uuid=<uuid> allows
-	  a read-write mount of the named volumes (built-in server only; so far it changes mode, owner
-	  and times, see docs/servers/filesystems.md). Other knobs on the kernel command line:
+	  a read-write mount of the named volumes (built-in server only; names and attributes, file
+	  data only with xfs.rw_data=1, see docs/servers/filesystems.md). Other knobs on the kernel command line:
 	  xfs.mountro=1 (downgrade a rw mount instead of EROFS), xfs.dirty=norecovery (read a volume
 	  with a dirty log as it lies), xfs.cache_mb=N (metadata cache, default 8). =m builds xfs.ko (needs
 	  MODULES=y): mount -t xfs autoloads it; the xfs.* kernel command line knobs do not apply to the

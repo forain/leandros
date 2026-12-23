@@ -224,6 +224,25 @@ impl DataIo {
         Ok(())
     }
 
+    /// `nblocks` of the blocks accepted by `set_aside` are converted now (a caller with a page cache of its own, which
+    /// writes a file back in parts). A block accepted twice counts twice: too much stays set aside, never too little.
+    pub fn aside_converted<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, nblocks: u64) -> Result<()> {
+        let Some(&(n, _)) = self.aside.get(&ino) else { return Ok(()) };
+        if n <= nblocks {
+            return self.aside_drop(xl, ino);
+        }
+        let need = crate::resv::convert_aside(xl, ino, n - nblocks)?;
+        self.aside.insert(ino, (n - nblocks, need));
+        let sum: u64 = self.aside.values().map(|a| a.1).sum();
+        xl.set_aside = sum + crate::resv::convert_step_min(xl)?;
+        Ok(())
+    }
+
+    /// Nothing accepted for `ino` waits for its conversion any more.
+    pub fn aside_drop<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64) -> Result<()> {
+        self.aside_done(xl, ino)
+    }
+
     fn drop_pages(&mut self, ino: u64, from: u64, to: u64) {
         if from >= to {
             return;

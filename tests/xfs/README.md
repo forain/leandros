@@ -453,7 +453,12 @@ fork are written too.
   directory, a change beside a sync, unlinked open files; each test ends with `xfs_repair -n` and a second mount of the result. The old order of
   noting a change, an open that ignores the generation, a lookup that does not start over and a listing that stops when the
   directory shrinks are each caught.
-- `xfsrecover-test.sh [--linux] [SEEDS]`: recovery on the disk (`lib/xfs-log/src/recover.rs`), cut anywhere and
+- `xfsdatasrv-test.sh [SEEDS] [CUTS]` (no root): file data of the kernel's XFS server (`xfs.rw_data=1`) over a page cache on the heap
+  (`servers/xfs/tests/data.rs`): a byte model, many threads, a full disk, unnamed files, holes under a mapping, a file that grows during syncs, and a power loss at random requests of a run,
+  recovered on the disk. After it a synced file is as it was synced, and no file shows a byte that is not its own (every file writes
+  its own values; the free space is filled with others beforehand). Data made visible too early and a block whose rest is not zeroed
+  are each caught.
+- `xfsrecover-test.sh [--linux] [SEEDS]`: recovery on the disk (`lib/xfs-log/src/recover.rs`, `xfs.rw_recover=1`), cut anywhere and
   repeated. `--linux` (root) also lets the running kernel recover volumes on which ours was cut.
 - `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000
   names of one hash, a node-form directory made by mkfs.xfs, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`

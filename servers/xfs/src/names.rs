@@ -57,7 +57,12 @@ struct Life {
     orphans: alloc::collections::BTreeSet<u64>,
     /// Being freed right now: an open must not find it.
     freeing: alloc::collections::BTreeSet<u64>,
+    /// Among the orphans: made without a name (O_TMPFILE), so they may still get one. The number counts the rounds of the flusher
+    /// until the inode may be freed: between its creation and its open nothing holds it.
+    unnamed: BTreeMap<u64, u8>,
 }
+/// Rounds of the flusher (5 s each) an unnamed file waits for its first open.
+const UNNAMED_ROUNDS: u8 = 3;
 
 pub(crate) struct Names {
     gen: AtomicU64,
@@ -87,6 +92,7 @@ impl Names {
     }
     /// No unlinked inode waits to be freed or is being freed.
     pub(crate) fn none_unlinked(&self) -> bool { let l = self.life.lock(); l.orphans.is_empty() && l.freeing.is_empty() }
+    pub(crate) fn is_open(&self, ino: u64) -> bool { self.life.lock().opens.contains_key(&ino) }
     /// Something was changed that is not in the log yet.
     pub(crate) fn note_change(&self) { let _ = self.age.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed); }
     fn dir_get(&self, dir: u64) -> Option<Loaded> { self.dirs.lock().iter().find(|e| e.0 == dir).map(|e| e.1.clone()) }
@@ -262,6 +268,7 @@ pub(crate) fn open(m: &XMount, rw: &rw::Rw, ino: u64, gen: Option<u32>) -> R<Arc
         let mut l = rw.names.life.lock();
         if l.freeing.contains(&ino) { return Err(fscore::ESTALE); }
         *l.opens.entry(ino).or_insert(0) += 1;
+        if let Some(n) = l.unnamed.get_mut(&ino) { *n = 0; }
     }
     let r = m.iget(ino).map_err(e).and_then(|ip| {
         let bad = gen.map_or(false, |g| g != ip.d.gen) || (ip.d.nlink == 0 && !rw.names.life.lock().orphans.contains(&ino));
@@ -283,7 +290,10 @@ pub(crate) fn close(m: &XMount, rw: &rw::Rw, ino: u64) {
     let old: Vec<Listing> = g.extract_if(.., |x| x.dir == ino).collect();
     drop(g);
     drop(old);
-    if gone { reap(m, rw, ino, false); }
+    if gone { reap(m, rw, ino, false); } else if kenv::can_noscope() || kenv::in_noscope() {
+        // (what fails here is tried again by the flusher)
+        if let Ok(f) = data::File::new(m, ino) { let _ = f.finish(); }
+    }
 }
 
 /// Free `ino` if it has no links and nothing holds it (`end`: the mount ends, nothing can hold it). True: there was no memory.
@@ -295,7 +305,8 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) -> bool {
     let _whole = kenv::Finish::new();
     {
         let mut l = n.life.lock();
-        if (!end && l.opens.contains_key(&ino)) || !l.orphans.remove(&ino) { return false; }
+        if !end && (l.opens.contains_key(&ino) || l.unnamed.get(&ino).is_some_and(|n| *n != 0)) { return false; }
+        if !l.orphans.remove(&ino) { return false; }
         l.freeing.insert(ino);
     }
     // Asked after the inode is closed to new opens: a mapping needs an open file.
@@ -306,13 +317,14 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) -> bool {
         return false;
     }
     let mut ran = false;
-    let r = rw.with(|xl| {
+    let mut free = || rw.with(|xl| {
         ran = true;
         // the end of the mount took it over and freed it
         if !n.life.lock().freeing.contains(&ino) { return Ok(()); }
         n.gen.fetch_add(1, Ordering::AcqRel);
         m.cache_forget(ino);
         n.dir_forget(ino);
+        if let Some(d) = &rw.data { d.forget(xl, ino); }
         let r = ops_ns::release(xl, &CFG, ino);
         // before the mutex goes: the next create may get this number
         n.pages.forget(ino);
@@ -321,9 +333,10 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) -> bool {
         let mut l = n.life.lock();
         l.freeing.remove(&ino);
         // nothing was changed, or a part of the blocks is free and the inode still on the unlinked list: the tick goes on
-        if r.is_err() { l.orphans.insert(ino); }
+        if r.is_err() { l.orphans.insert(ino); } else { l.unnamed.remove(&ino); }
         r
     });
+    let r = match &rw.data { Some(d) => d.blocks_go(free), None => free() };
     let Err(err) = r else { return false };
     if !ran {
         let mut l = n.life.lock();
@@ -357,11 +370,13 @@ fn reap_some(m: &XMount, rw: &rw::Rw, end: bool, tries: u32) -> bool {
 
 /// The periodic flusher's round.
 pub(crate) fn tick(m: &XMount, rw: &rw::Rw) -> R<()> {
+    for n in rw.names.life.lock().unnamed.values_mut() { *n = n.saturating_sub(1); }
     reap_all(m, rw, false);
+    let r = data::settle_all(m, rw, false);
     let a = rw.names.age.load(Ordering::Relaxed);
-    if a == 0 { return Ok(()); }
-    if a <= FORCE_TICKS { let _ = rw.names.age.compare_exchange(a, a + 1, Ordering::Relaxed, Ordering::Relaxed); return Ok(()); }
-    force(rw)
+    if a == 0 { return r; }
+    if a <= FORCE_TICKS { let _ = rw.names.age.compare_exchange(a, a + 1, Ordering::Relaxed, Ordering::Relaxed); return r; }
+    r.and(force(rw))
 }
 
 /// Everything changed so far goes to the log, durably.
@@ -393,10 +408,15 @@ fn change<T>(m: &XMount, rw: &rw::Rw, dirs: &[u64], ino: Option<u64>, f: impl Fn
     }).map_err(e)
 }
 
+/// The time of the last write of `ino` goes into the inode before a change with a later one.
+pub(crate) fn log_stamp(m: &XMount, rw: &rw::Rw, xl: &mut XLog<rw::KDev>, ino: u64) -> core::result::Result<(), LogError> {
+    match &rw.data { Some(d) => d.log_stamp(m, xl, ino), None => Ok(()) }
+}
+
 /// The inode `name` has now, with its snapshot dropped because the change is about it.
-fn victim(m: &XMount, rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64, name: &[u8]) -> core::result::Result<Option<u64>, LogError> {
+fn victim(m: &XMount, rw: &rw::Rw, xl: &mut XLog<rw::KDev>, dir: u64, name: &[u8]) -> core::result::Result<Option<u64>, LogError> {
     let i = find_now(rw, xl, dir, name)?;
-    if let Some(i) = i { m.cache_forget(i); rw.names.dir_forget(i); }
+    if let Some(i) = i { log_stamp(m, rw, xl, i)?; m.cache_forget(i); rw.names.dir_forget(i); }
     Ok(i)
 }
 
@@ -424,6 +444,7 @@ pub(crate) fn create(m: &XMount, rw: &rw::Rw, dir: u64, name: &[u8], node: NewNo
         _ => Vec::new(),
     };
     let now = kenv::realtime();
+    let n = &rw.names;
     change(m, rw, &[dir], None, |xl| {
         let dip = xl.inode_view(dir)?;
         let (dmode, dgid) = (be16(&dip, 2) as u32, be32(&dip, 12));
@@ -435,7 +456,13 @@ pub(crate) fn create(m: &XMount, rw: &rw::Rw, dir: u64, name: &[u8], node: NewNo
             NewNode::Reg => ops_ns::create_file(xl, &CFG, dir, name, strip(fscore::S_IFREG), &cr, None, now)?,
             NewNode::Dir => ops_ns::mkdir(xl, &CFG, dir, name, perm & 0o1777, &cr, None, now)?,
             NewNode::Symlink(_) => ops_ns::symlink(xl, &CFG, dir, name, &target, &cr, now)?,
-            NewNode::Tmpfile => return Err(LogError::Invalid("EOPNOTSUPP")),
+            NewNode::Tmpfile => {
+                let ino = ops_ns::tmpfile(xl, &CFG, dir, strip(fscore::S_IFREG), &cr, now)?;
+                let mut l = n.life.lock();
+                l.orphans.insert(ino);
+                l.unnamed.insert(ino, UNNAMED_ROUNDS);
+                ino
+            }
             NewNode::Chr(d) => { let (md, dv) = dev(fscore::S_IFCHR, d); ops_ns::mknod(xl, &CFG, dir, name, md, dv, &cr, now)? }
             NewNode::Whiteout => { let (md, dv) = dev(fscore::S_IFCHR, 0); ops_ns::mknod(xl, &CFG, dir, name, md, dv, &cr, now)? }
             NewNode::Blk(d) => { let (md, dv) = dev(fscore::S_IFBLK, d); ops_ns::mknod(xl, &CFG, dir, name, md, dv, &cr, now)? }
@@ -450,7 +477,14 @@ pub(crate) fn create(m: &XMount, rw: &rw::Rw, dir: u64, name: &[u8], node: NewNo
 pub(crate) fn link(m: &XMount, rw: &rw::Rw, ino: u64, dir: u64, name: &[u8]) -> R<(Entry, PostAttrs)> {
     let now = kenv::realtime();
     change(m, rw, &[dir], Some(ino), |xl| {
-        ops_ns::link(xl, &CFG, dir, name, ino, now)?;
+        log_stamp(m, rw, xl, ino)?;
+        // (the generic layer refuses it for a file opened with O_EXCL)
+        if rw.names.life.lock().unnamed.contains_key(&ino) {
+            ops_ns::link_tmpfile(xl, &CFG, dir, name, ino, now)?;
+            let mut l = rw.names.life.lock();
+            l.unnamed.remove(&ino);
+            l.orphans.remove(&ino);
+        } else { ops_ns::link(xl, &CFG, dir, name, ino, now)?; }
         let ip = view(m, xl, ino)?;
         Ok((fsimpl::entry_of(m, &ip), PostAttrs { dir: attr(m, xl, dir), ..PostAttrs::NONE }))
     })
@@ -495,6 +529,7 @@ pub(crate) fn xattr(m: &XMount, rw: &rw::Rw, ino: u64, ns: XattrNs, name: &[u8],
     change(m, rw, &[], Some(ino), |xl| {
         live(xl, ino)?;
         as_seen(xl, ino, seen)?;
+        log_stamp(m, rw, xl, ino)?;
         match v {
             Some((val, flags)) => ops_ns::xattr_set(xl, &CFG, ino, &full, val, flags, now),
             None => ops_ns::xattr_remove(xl, &CFG, ino, &full, now),

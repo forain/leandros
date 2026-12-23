@@ -1,0 +1,547 @@
+//! File data of a read-write mount (`xfs.rw_data=1`), through the calls the kernel makes, over fscore's heap page cache:
+//! a byte model, many threads at once, a full disk, unnamed files, and a power loss at any request of a run.
+//!
+//! Needs an image that passes the read-write gate, as tests/names.rs does. It is only read. Run by tests/xfs/xfsdatasrv-test.sh.
+use fscore::{sa, Cx, Entry, Fh, Fs, Ino, NewNode, SetAttr};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use xfs_server::{get_tree_ex, holes_met, host, set_data_break, Knobs, DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO, DATA_BREAK_SIZE_PAST_DIRTY};
+
+const KEEP: u32 = 1;
+const PUNCH: u32 = 2;
+const ZERO: u32 = 16;
+
+/// The faults are for the whole process: one test at a time.
+static ONE: Mutex<()> = Mutex::new(());
+fn alone() -> MutexGuard<'static, ()> { ONE.lock().unwrap_or_else(PoisonError::into_inner) }
+
+fn image() -> Option<PathBuf> {
+    let p = std::env::var("XFS_NAMES_IMG").map(PathBuf::from).or_else(|_| std::env::var("XFS_RWGATE_DIR").map(|d| PathBuf::from(d).join("ok.img")));
+    if p.is_err() { eprintln!("SKIP: neither XFS_NAMES_IMG nor XFS_RWGATE_DIR set"); }
+    p.ok()
+}
+fn env(name: &str, or: usize) -> usize { std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or) }
+
+struct Mnt { fs: Arc<dyn Fs>, cache: Arc<host::Cache>, dev: usize, img: PathBuf }
+
+fn mount_dev(dev: usize, img: PathBuf) -> Result<Mnt, i32> {
+    let mut k = Knobs { rw: true, n_rw_uuid: 1, rw_data: true, rw_recover: true, ..Knobs::DEFAULT };
+    File::open(&img).unwrap().read_exact_at(&mut k.rw_uuid[0], 32).unwrap();
+    let m = get_tree_ex(dev, false, k)?;
+    assert!(!m.ro);
+    let cache = host::Cache::attach(&m.fs, 16384);
+    Ok(Mnt { fs: m.fs, cache, dev, img })
+}
+fn mount() -> Option<Mnt> {
+    let img = image()?;
+    let dev = host::add_disk(File::open(&img).unwrap());
+    Some(mount_dev(dev, img).unwrap_or_else(|e| panic!("mount: {e}")))
+}
+
+impl Mnt {
+    fn create(&self, name: &str) -> Ino { let e = self.fs.create(self.fs.root(), name.as_bytes(), NewNode::Reg, 0o644, &Cx::root()).unwrap(); self.open(&e); e.ino }
+    fn open(&self, e: &Entry) { self.fs.open_gen(e.ino, 2, Some(e.gen.0), &Cx::root()).unwrap(); }
+    fn close(&self, i: Ino) { self.fs.release(i, Fh(0)); }
+    fn size(&self, i: Ino) -> u64 { self.fs.getattr(i).unwrap().size }
+    fn write(&self, i: Ino, off: u64, d: &[u8]) -> Result<usize, i32> { self.fs.write_file(i, Fh(0), off, d.as_ptr(), d.len(), &Cx::root()).map_err(|e| e.0) }
+    fn truncate(&self, i: Ino, size: u64) -> Result<(), i32> { self.fs.setattr(i, &SetAttr { mask: sa::SIZE, size, ..SetAttr::default() }, &Cx::root()).map(|_| ()).map_err(|e| e.0) }
+    fn fallocate(&self, i: Ino, mode: u32, off: u64, len: u64) -> Result<(), i32> { self.fs.fallocate(i, mode, off, len).map_err(|e| e.0) }
+    fn read(&self, i: Ino) -> Vec<u8> {
+        let size = self.size(i);
+        let mut b = vec![0xa5u8; size as usize];
+        let n = self.cache.read(i.0, size, 0, &mut b);
+        assert!(n >= 0, "read: {n}");
+        b.truncate(n as usize);
+        b
+    }
+    fn fsync(&self, i: Ino) -> Result<(), i32> {
+        let d = self.cache.write_back(Some(i.0));
+        let m = self.fs.fsync(i, Fh(0), false);
+        d.and(m).map_err(|e| e.0)
+    }
+    fn sync(&self) { self.cache.write_back(None).unwrap(); self.fs.sync_fs(true).unwrap(); }
+
+    /// End the mount. The disk passes xfs_repair, and a new mount shows `want`.
+    fn end(self, want: &BTreeMap<String, Vec<u8>>) {
+        self.cache.write_back(None).unwrap();
+        self.fs.shutdown();
+        assert_eq!(host::sections(), 0);
+        let (dev, img) = (self.dev, self.img.clone());
+        drop(self);
+        repair(dev, &img).unwrap();
+        let m = mount_dev(dev, img).unwrap_or_else(|e| panic!("second mount: {e}"));
+        for (n, w) in want {
+            let e = m.fs.lookup(m.fs.root(), n.as_bytes(), &Cx::root()).unwrap_or_else(|e| panic!("{n}: {}", e.0));
+            same(n, &m.read(e.ino), w);
+        }
+        m.fs.shutdown();
+        drop(m);
+        host::forget(dev);
+    }
+}
+
+fn repair(dev: usize, img: &PathBuf) -> Result<(), String> {
+    let out = std::env::temp_dir().join(format!("xfsdata-{}-{dev}.img", std::process::id()));
+    assert!(std::process::Command::new("cp").args(["--sparse=always", "--no-preserve=mode"]).arg(img).arg(&out).status().unwrap().success());
+    host::save(dev, &File::options().write(true).open(&out).unwrap()).unwrap();
+    let r = match std::process::Command::new("xfs_repair").arg("-n").arg(&out).output() {
+        Ok(r) if !r.status.success() => Err(format!("xfs_repair -n:\n{}", String::from_utf8_lossy(&r.stderr))),
+        Ok(_) => Ok(()),
+        Err(_) => { eprintln!("SKIP: no xfs_repair"); Ok(()) }
+    };
+    std::fs::remove_file(out).unwrap();
+    r
+}
+
+fn same(what: &str, got: &[u8], want: &[u8]) {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) { panic!("{what}: byte {i} (block {}) is {:#x}, not {:#x}", i / 4096, got[i], want[i]); }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+}
+
+/// One random change of file `i` and of its model; what it was. `val`: the bytes written.
+fn change(m: &Mnt, i: Ino, model: &mut Vec<u8>, r: &mut Rng, val: u8, max: u64) -> String {
+    let size = model.len() as u64;
+    let put = |model: &mut Vec<u8>, off: u64, n: u64| {
+        if model.len() < (off + n) as usize { model.resize((off + n) as usize, 0); }
+        model[off as usize..(off + n) as usize].fill(val);
+    };
+    match r.below(10) {
+        0..=3 => {
+            let off = r.below(max);
+            let n = 1 + if r.below(3) == 0 { r.below(300_000) } else { r.below(9000) };
+            assert_eq!(m.write(i, off, &vec![val; n as usize]), Ok(n as usize));
+            put(model, off, n);
+            format!("write {off}+{n}")
+        }
+        4 => {
+            let n = 1 + r.below(20_000);
+            assert_eq!(m.fs.write_append(i, Fh(0), vec![val; n as usize].as_ptr(), n as usize, &Cx::root()).map_err(|e| e.0), Ok((n as usize, size)));
+            put(model, size, n);
+            format!("append {n}")
+        }
+        5 | 6 => {
+            let to = if r.below(2) == 0 { r.below(size + 1) } else { r.below(max) };
+            m.truncate(i, to).unwrap();
+            model.resize(to as usize, 0);
+            format!("truncate {to}")
+        }
+        k => {
+            let (off, n) = (r.below(max), 1 + r.below(120_000));
+            let (mode, name) = [(PUNCH | KEEP, "punch"), (ZERO, "zero"), (0, "allocate")][k as usize - 7];
+            m.fallocate(i, mode, off, n).unwrap();
+            let end = off + n;
+            if mode & KEEP == 0 && end > size { model.resize(end as usize, 0); }
+            if mode != 0 { let e = end.min(model.len() as u64); if off < e { model[off as usize..e as usize].fill(0); } }
+            format!("{name} {off}+{n}")
+        }
+    }
+}
+
+#[test]
+fn random_changes_agree_with_a_model() {
+    let _g = alone();
+    for seed in 1..=env("XFS_DATA_SEEDS", 6) as u64 {
+        let Some(m) = mount() else { return };
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut files: Vec<(String, Ino, Vec<u8>)> = (0..4).map(|k| (format!("f{k}"), m.create(&format!("f{k}")), Vec::new())).collect();
+        for step in 0..env("XFS_DATA_STEPS", 400) {
+            let f = &mut files[r.below(4) as usize];
+            let what = change(&m, f.1, &mut f.2, &mut r, 1 + (step % 250) as u8, 2 << 20);
+            match r.below(8) {
+                0 => m.fsync(f.1).unwrap(),
+                1 => { m.cache.write_back(Some(f.1 .0)).unwrap(); m.cache.drop_clean(f.1 .0); }
+                2 => m.fs.drop_block_caches(),
+                3 => m.fs.sync_fs(false).unwrap(),
+                4 => { m.close(f.1); let e = m.fs.lookup(m.fs.root(), f.0.as_bytes(), &Cx::root()).unwrap(); m.open(&e); }
+                _ => {}
+            }
+            same(&format!("seed {seed} step {step} {} {what}", f.0), &m.read(f.1), &f.2);
+        }
+        for f in &files { m.close(f.1); }
+        m.end(&files.into_iter().map(|f| (f.0, f.2)).collect());
+    }
+}
+
+/// Writers, truncates, holes, readers, write-back and sync at once. Every file has bytes of its own, so what a reader sees is right or not.
+#[test]
+fn many_at_once() {
+    let _g = alone();
+    let Some(m) = mount() else { return };
+    const FILES: usize = 6;
+    let files: Vec<Ino> = (0..FILES).map(|k| m.create(&format!("t{k}"))).collect();
+    let stop = AtomicBool::new(false);
+    let mut models = vec![Vec::new(); FILES];
+    std::thread::scope(|s| {
+        let (m, files, stop) = (&m, &files, &stop);
+        let w: Vec<_> = models.iter_mut().enumerate().map(|(k, model)| s.spawn(move || {
+            let mut r = Rng(0x1234_5678_9abc ^ (k as u64 + 1) << 20 | 1);
+            for step in 0..env("XFS_DATA_STEPS", 400) {
+                change(m, files[k], model, &mut r, (k * 32 + 1 + step % 31) as u8, 1 << 20);
+                if r.below(16) == 0 { m.fsync(files[k]).unwrap(); }
+                if r.below(8) == 0 { same(&format!("t{k} step {step}"), &m.read(files[k]), model); }
+            }
+        })).collect();
+        for t in 0..2u64 {
+            s.spawn(move || {
+                let mut r = Rng(0xfeed_0001 + t * 2);
+                while !stop.load(Ordering::Relaxed) {
+                    let k = r.below(FILES as u64) as usize;
+                    let mut b = vec![0u8; 65536];
+                    let (size, off) = (m.size(files[k]), r.below(1 << 20));
+                    let n = m.cache.read(files[k].0, size, off, &mut b);
+                    assert!(n >= 0, "read: {n}");
+                    if let Some(x) = b[..n as usize].iter().find(|x| **x != 0 && (**x as usize) / 32 != k) { panic!("t{k} shows {x:#x}, a byte of another file"); }
+                }
+            });
+        }
+        s.spawn(move || while !stop.load(Ordering::Relaxed) {
+            m.cache.write_back(None).unwrap();
+            for f in files { m.cache.drop_clean(f.0); }
+            m.fs.sync_fs(false).unwrap();
+            m.fs.drop_block_caches();
+        });
+        let bad = w.into_iter().map(|h| h.join()).filter(|r| r.is_err()).count();
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(bad, 0, "writers failed");
+    });
+    assert_eq!(holes_met(), 0, "a dirty page had no block");
+    for f in &files { m.close(*f); }
+    m.end(&models.into_iter().enumerate().map(|(k, v)| (format!("t{k}"), v)).collect());
+}
+
+/// What was accepted on a full disk is written; the rest is refused at once, not at write-back.
+#[test]
+fn a_full_disk() {
+    let _g = alone();
+    let Some(m) = mount() else { return };
+    // a filler takes most of the volume without data; about 40 MiB stay
+    let f = m.create("filler");
+    let mut held = 0u64;
+    while m.fallocate(f, 0, held, 8 << 20).is_ok() { held += 8 << 20; }
+    m.truncate(f, held - (40 << 20)).unwrap();
+    let (a, b) = (m.create("a"), m.create("b"));
+    let block = vec![0x11u8; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        match m.write(a, len, &block) { Ok(n) => len += n as u64, Err(e) => { assert_eq!(e, 28); break } }
+    }
+    assert!(len > 1 << 20, "only {len} bytes fit");
+    // small pieces with holes between them: every one needs space for its conversion
+    let mut small = Vec::new();
+    for k in 0..2000u64 {
+        match m.write(b, k * 8192, &[0x22; 4096]) {
+            Ok(n) => { small.resize((k * 8192) as usize, 0); small.extend(vec![0x22u8; n]); }
+            Err(e) => { assert_eq!(e, 28); break }
+        }
+    }
+    m.sync();
+    let big = vec![0x11u8; len as usize];
+    same("a", &m.read(a), &big);
+    same("b", &m.read(b), &small);
+    // space comes back
+    m.truncate(a, 0).unwrap();
+    m.sync();
+    assert_eq!(m.write(b, 0, &block), Ok(block.len()));
+    if small.len() < block.len() { small.resize(block.len(), 0); }
+    small[..block.len()].copy_from_slice(&block);
+    m.close(a);
+    m.close(b);
+    m.close(f);
+    m.end(&[("a".to_string(), Vec::new()), ("b".to_string(), small)].into());
+}
+
+/// O_TMPFILE: written, linked, and one that never gets a name.
+#[test]
+fn unnamed_files() {
+    let _g = alone();
+    let Some(m) = mount() else { return };
+    let tmp = || { let e = m.fs.create(m.fs.root(), b"", NewNode::Tmpfile, 0o600, &Cx::root()).unwrap(); assert_eq!(e.attr.nlink, 0); e };
+    let e = tmp();
+    // (the flusher may come between the creation and the open)
+    m.fs.sync_fs(false).unwrap();
+    m.open(&e);
+    let f = tmp();
+    m.open(&f);
+    assert_eq!(m.write(e.ino, 0, b"named later"), Ok(11));
+    assert_eq!(m.write(f.ino, 0, b"never"), Ok(5));
+    m.fs.link(e.ino, m.fs.root(), b"named", &Cx::root()).unwrap();
+    assert_eq!(m.fs.getattr(e.ino).unwrap().nlink, 1);
+    m.close(e.ino);
+    m.close(f.ino);
+    assert!(m.fs.open_gen(f.ino, 2, Some(f.gen.0), &Cx::root()).is_err());
+    m.end(&[("named".to_string(), b"named later".to_vec())].into());
+}
+
+/// The times: a write shows at once, a later utimes wins, and both are on the disk after a sync.
+#[test]
+fn times_of_writes() {
+    let _g = alone();
+    let Some(m) = mount() else { return };
+    let f = m.create("f");
+    let a0 = m.fs.getattr(f).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    m.write(f, 0, b"x").unwrap();
+    let a1 = m.fs.getattr(f).unwrap();
+    assert!(a1.mtime_ns > a0.mtime_ns && a1.ctime_ns > a0.ctime_ns);
+    m.fs.setattr(f, &SetAttr { mask: sa::MTIME, mtime_ns: 5_000_000_000, ..SetAttr::default() }, &Cx::root()).unwrap();
+    m.sync();
+    let a2 = m.fs.getattr(f).unwrap();
+    assert_eq!(a2.mtime_ns, 5_000_000_000);
+    assert!(a2.ctime_ns >= a1.ctime_ns);
+    m.close(f);
+    m.end(&[("f".to_string(), b"x".to_vec())].into());
+}
+
+/// What a file may look like after a power loss: `synced`, the content at the last fsync that was done, unless it changed since.
+#[derive(Clone)]
+struct Point { at: usize, content: Vec<u8> }
+
+/// One run with a journal, then a power loss at many places of it. Err: what was wrong.
+fn power_losses(m: Mnt, seed: u64, cuts: usize) -> Result<(), String> {
+    const FILES: usize = 4;
+    let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    // the free space holds old bytes that are nobody's now: seeing one is a fault
+    let old = m.create("old");
+    for k in 0..24u64 { m.write(old, k << 20, &vec![0xeeu8; 1 << 20]).unwrap(); }
+    m.sync();
+    m.truncate(old, 0).unwrap();
+    m.sync();
+    let files: Vec<Ino> = (0..FILES).map(|k| m.create(&format!("c{k}"))).collect();
+    m.sync();
+    let from = host::record(m.dev);
+    // per file: states known durable, and when the file changed (from the start of the call)
+    let mut points = vec![vec![Point { at: 0, content: Vec::new() }]; FILES];
+    let mut changes = vec![Vec::new(); FILES];
+    let mut models = vec![Vec::new(); FILES];
+    for step in 0..80 {
+        let k = r.below(FILES as u64) as usize;
+        changes[k].push(host::events(m.dev));
+        change(&m, files[k], &mut models[k], &mut r, (k * 32 + 1 + step % 31) as u8, 600_000);
+        match r.below(5) {
+            0 | 1 => { m.fsync(files[k]).unwrap(); points[k].push(Point { at: host::events(m.dev), content: models[k].clone() }); }
+            2 => { m.sync(); for k in 0..FILES { points[k].push(Point { at: host::events(m.dev), content: models[k].clone() }); } }
+            3 => { let _ = m.cache.write_back(None); }
+            _ => {}
+        }
+    }
+    let (n, dev, img) = (host::events(m.dev), m.dev, m.img.clone());
+    for c in 0..cuts {
+        let cut = if c == 0 { n } else { r.below(n as u64 + 1) as usize };
+        let kind = r.below(3);
+        let mut luck = Rng(r.below(1 << 40) | 1);
+        let d = host::power_loss(dev, from, cut, || match kind { 0 => true, 1 => false, _ => luck.below(2) == 0 });
+        let at = |e: String| format!("seed {seed}, power loss after request {cut} of {n} (kind {kind}): {e}");
+        let m2 = mount_dev(d, img.clone()).map_err(|e| at(format!("mount: {e}")))?;
+        for k in 0..FILES {
+            let e = m2.fs.lookup(m2.fs.root(), format!("c{k}").as_bytes(), &Cx::root()).map_err(|e| at(format!("c{k}: {}", e.0)))?;
+            let got = m2.read(e.ino);
+            if let Some(i) = got.iter().position(|x| *x != 0 && *x as usize / 32 != k) { return Err(at(format!("c{k} byte {i} is {:#x}: not its own", got[i]))); }
+            let p = points[k].iter().rev().find(|p| p.at <= cut).unwrap();
+            // (the request at the cut may have landed: it can be the first one of a change)
+            if !changes[k].iter().any(|c| *c >= p.at && *c <= cut) && got != p.content {
+                let i = got.iter().zip(&p.content).position(|(a, b)| a != b);
+                return Err(at(format!("c{k} is not what was synced: {} bytes, not {}, first difference {i:?}", got.len(), p.content.len())));
+            }
+        }
+        m2.fs.shutdown();
+        if c % 8 == 0 { repair(d, &img).map_err(at)?; }
+        drop(m2);
+        host::forget(d);
+    }
+    m.fs.shutdown();
+    host::forget(from);
+    host::forget(dev);
+    Ok(())
+}
+
+#[test]
+fn power_loss_at_any_request() {
+    let _g = alone();
+    set_data_break(0);
+    for seed in 1..=env("XFS_DATA_SEEDS", 6) as u64 {
+        let Some(m) = mount() else { return };
+        if let Err(e) = power_losses(m, seed, env("XFS_DATA_CUTS", 60)) { panic!("{e}"); }
+    }
+}
+
+/// A power loss at `cuts` places of a run that only made file `log` longer, never with zeros. `points`: what was synced (events so far,
+/// length). The file ends in data, and what was synced is all there.
+fn growing_file(m: &Mnt, from: usize, points: &[(usize, u64)], cuts: usize) -> Result<(), String> {
+    let n = host::events(m.dev);
+    let mut r = Rng(0x5eed_0001);
+    for c in 0..cuts {
+        let cut = if c == 0 { n } else { r.below(n as u64 + 1) as usize };
+        let mut luck = Rng(r.below(1 << 40) | 1);
+        let d = host::power_loss(m.dev, from, cut, || c % 3 == 0 || (c % 3 == 2 && luck.below(2) == 0));
+        let at = |e: String| format!("power loss after request {cut} of {n}: {e}");
+        let m2 = mount_dev(d, m.img.clone()).map_err(|e| at(format!("mount: {e}")))?;
+        let e = m2.fs.lookup(m2.fs.root(), b"log", &Cx::root()).map_err(|e| at(format!("log: {}", e.0)))?;
+        let got = m2.read(e.ino);
+        let want = points.iter().filter(|p| p.0 <= cut).map(|p| p.1).max().unwrap_or(0);
+        if got.last() == Some(&0) { return Err(at(format!("the file ends in zeros ({} bytes)", got.len()))); }
+        if (got.len() as u64) < want { return Err(at(format!("{} bytes, but {want} were synced", got.len()))); }
+        if let Some(i) = got[..want as usize].iter().position(|x| *x != 0x5a) { return Err(at(format!("synced byte {i} is {:#x}", got[i]))); }
+        if got.iter().any(|x| *x != 0 && *x != 0x5a) { return Err(at("bytes of another file".into())); }
+        m2.fs.shutdown();
+        drop(m2);
+        host::forget(d);
+    }
+    host::forget(from);
+    Ok(())
+}
+
+/// Appends that come after the write-back of a sync and before it logs the size, one after the other.
+fn appends_before_the_size() -> Option<Result<(), String>> {
+    let m = mount()?;
+    let i = m.create("log");
+    m.sync();
+    let from = host::record(m.dev);
+    let (mut r, mut len, mut points) = (Rng(0xabcd_0123), 0u64, Vec::new());
+    for step in 0..60 {
+        let n = 1 + r.below(if step % 7 == 0 { 300_000 } else { 9000 });
+        if step % 2 == 0 { m.cache.write_back(Some(i.0)).unwrap(); }
+        assert_eq!(m.fs.write_append(i, Fh(0), vec![0x5a; n as usize].as_ptr(), n as usize, &Cx::root()).map_err(|e| e.0), Ok((n as usize, len)));
+        let before = len;
+        len += n;
+        match step % 5 {
+            0 => { m.fsync(i).unwrap(); points.push((host::events(m.dev), len)); }
+            1 | 2 => m.fs.fsync(i, Fh(0), step % 5 == 2).unwrap(),
+            _ => m.fs.sync_fs(true).unwrap(),
+        }
+        if step % 2 == 0 { points.push((host::events(m.dev), before)); }
+    }
+    let res = growing_file(&m, from, &points, env("XFS_DATA_CUTS", 60) * 2);
+    m.close(i);
+    m.sync();
+    m.fs.shutdown();
+    Some(res)
+}
+
+#[test]
+fn a_growing_file_never_ends_in_zeros() {
+    let _g = alone();
+    set_data_break(0);
+    if let Some(Err(e)) = appends_before_the_size() { panic!("{e}"); }
+    set_data_break(DATA_BREAK_SIZE_PAST_DIRTY);
+    let r = appends_before_the_size();
+    set_data_break(0);
+    if let Some(r) = r { assert!(r.is_err(), "a size ahead of its data was not noticed"); }
+}
+
+/// One thread appends, others sync, write back and drop pages all the time. Then a power loss.
+#[test]
+fn an_appender_during_syncs() {
+    let _g = alone();
+    set_data_break(0);
+    for seed in 1..=env("XFS_DATA_SEEDS", 6) as u64 {
+        let Some(m) = mount() else { return };
+        let i = m.create("log");
+        m.sync();
+        let from = host::record(m.dev);
+        let stop = AtomicBool::new(false);
+        let points = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let (m, stop, points) = (&m, &stop, &points);
+            let w = s.spawn(move || {
+                let mut r = Rng(seed << 32 | 0x77);
+                for _ in 0..150 {
+                    let most = if r.below(4) == 0 { 200_000 } else { 9000 };
+                    let n = 1 + r.below(most) as usize;
+                    assert_eq!(m.fs.write_append(i, Fh(0), vec![0x5a; n].as_ptr(), n, &Cx::root()).map(|w| w.0).map_err(|e| e.0), Ok(n));
+                }
+            });
+            s.spawn(move || while !stop.load(Ordering::Relaxed) {
+                let len = m.size(i);
+                m.fsync(i).unwrap();
+                points.lock().unwrap().push((host::events(m.dev), len));
+            });
+            s.spawn(move || while !stop.load(Ordering::Relaxed) {
+                m.cache.write_back(None).unwrap();
+                m.cache.drop_clean(i.0);
+                m.fs.sync_fs(true).unwrap();
+            });
+            let r = w.join();
+            stop.store(true, Ordering::Relaxed);
+            assert!(r.is_ok(), "the appender failed");
+        });
+        let points = points.into_inner().unwrap();
+        if let Err(e) = growing_file(&m, from, &points, env("XFS_DATA_CUTS", 60)) { panic!("seed {seed}: {e}"); }
+        let len = m.size(i);
+        m.close(i);
+        m.end(&[("log".to_string(), vec![0x5a; len as usize])].into());
+    }
+}
+
+/// Holes are punched while a mapping stores to the same pages and write-back runs: a dirty page always has its block.
+#[test]
+fn holes_under_a_mapping() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount() else { return };
+    let i = m.create("map");
+    const PAGES: u64 = 16;
+    m.write(i, 0, &vec![0x11u8; PAGES as usize * 4096]).unwrap();
+    let stop = AtomicBool::new(false);
+    let stored = std::sync::atomic::AtomicU64::new(0);
+    let met = holes_met();
+    std::thread::scope(|s| {
+        let (m, stop, stored) = (&m, &stop, &stored);
+        for t in 0..2u64 {
+            s.spawn(move || {
+                let mut r = Rng(0x3001 + 2 * t);
+                while !stop.load(Ordering::Relaxed) {
+                    if m.cache.store_mapped(i.0, PAGES * 4096, r.below(PAGES), 0x22) { stored.fetch_add(1, Ordering::Relaxed); }
+                }
+            });
+        }
+        s.spawn(move || while !stop.load(Ordering::Relaxed) { m.cache.write_back(Some(i.0)).unwrap(); });
+        let p = s.spawn(move || {
+            let mut r = Rng(0x4003);
+            for step in 0.. {
+                if step >= 2000 && (stored.load(Ordering::Relaxed) > 2000 || step > 100_000) { break; }
+                // (the host's locks are not fair: without a pause the stores wait until their page is punched away)
+                if step % 4 == 0 { std::thread::sleep(std::time::Duration::from_micros(30)); }
+                let b = r.below(PAGES);
+                let n = 1 + r.below((PAGES - b).min(4));
+                m.fallocate(i, if r.below(4) == 0 { ZERO | KEEP } else { PUNCH | KEEP }, b * 4096, n * 4096).unwrap();
+            }
+        }).join();
+        stop.store(true, Ordering::Relaxed);
+        assert!(p.is_ok(), "punching failed");
+    });
+    assert!(stored.load(Ordering::Relaxed) > 100, "hardly a store went through");
+    assert_eq!(holes_met(), met, "write-back found a dirty page without a block");
+    let want = m.read(i);
+    assert!(want.iter().enumerate().all(|(k, x)| *x == 0 || *x == 0x11 || (*x == 0x22 && k % 4096 == 0)));
+    m.close(i);
+    m.end(&[("map".to_string(), want)].into());
+}
+
+/// `power_losses` finds data that is made visible before it is written.
+#[test]
+fn a_wrong_order_is_noticed() {
+    let _g = alone();
+    for brk in [DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO] {
+        let mut caught = false;
+        for seed in 1..=8 {
+            let Some(m) = mount() else { return };
+            set_data_break(brk);
+            caught = power_losses(m, seed, 200).is_err();
+            set_data_break(0);
+            if caught { break; }
+        }
+        assert!(caught, "fault {brk} was not noticed");
+    }
+}

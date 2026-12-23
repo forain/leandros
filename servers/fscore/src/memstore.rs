@@ -55,6 +55,10 @@ impl MemStore {
             fail_copy_from: Default::default(), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
+    /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
+    pub fn first_dirty(&self, key: u64, from: u64) -> Option<u64> {
+        self.inner.lock().files.get(&key)?.pages.range(from..).find(|(_, p)| p.dirty).map(|(pg, _)| *pg)
+    }
     fn unref(&self, g: &mut Inner, phys: usize) {
         let c = g.refs.get_mut(&phys).expect("unref of a free frame");
         *c -= 1;

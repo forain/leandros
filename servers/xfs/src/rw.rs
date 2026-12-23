@@ -21,11 +21,11 @@ use xfs_log::{LogDev, LogError, LogState, XLog};
 pub(crate) struct KDev {
     blk: SharedBlk,
     dev: usize,
-    owner: kenv::FenceOwner,
+    owner: Arc<kenv::FenceOwner>,
 }
 
 impl KDev {
-    pub(crate) fn new(blk: SharedBlk, dev: usize, owner: kenv::FenceOwner) -> KDev { KDev { blk, dev, owner } }
+    pub(crate) fn new(blk: SharedBlk, dev: usize, owner: Arc<kenv::FenceOwner>) -> KDev { KDev { blk, dev, owner } }
 }
 
 impl xfs_log::BlockDev for KDev {
@@ -73,6 +73,13 @@ pub(crate) struct Rw {
     refills: AtomicUsize,
     /// Names: directory snapshots, open and unlinked inodes (`names.rs`).
     pub names: names::Names,
+    /// File data (`xfs.rw_data=1`, `data.rs`). None: files are read only.
+    pub data: Option<data::Data>,
+    /// Data goes to the device beside the transaction mutex. The fence comes down with the log writer: later writes are refused.
+    dev: usize,
+    owner: Arc<kenv::FenceOwner>,
+    /// Log forces begun and the last begun one that ended well: who waited while a later one ran needs none of its own.
+    forced: (AtomicU64, AtomicU64),
 }
 
 /// The pool of a read-write mount: 32 blocks of 32 KiB (1 MiB, 256 pages).
@@ -87,7 +94,7 @@ const ENTER_WAIT_NS: u64 = 2_000_000_000;
 const ENTER_PAUSE_MAX_MS: u64 = 64;
 
 impl Rw {
-    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool, names: names::Names) -> Rw {
+    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool, names: names::Names, data: Option<data::Data>) -> Rw {
         let state = xl.state();
         let rw = Rw {
             tx: kenv::TxMutex::new(None),
@@ -100,6 +107,10 @@ impl Rw {
             max_hold: AtomicUsize::new(0),
             refills: AtomicUsize::new(0),
             names,
+            data,
+            dev: xl.dev.dev,
+            owner: xl.dev.owner.clone(),
+            forced: (AtomicU64::new(0), AtomicU64::new(0)),
         };
         rw.publish(&xl);
         *rw.tx.lock() = Some(xl);
@@ -175,7 +186,11 @@ impl Rw {
     /// Run `f` on the log writer's state without changing it: what the readers use on a snapshot miss. It works after a
     /// shutdown (reads go on); EIO after umount.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
-        self.locked(true, |g| match g.as_ref() {
+        self.read_mode(true, f)
+    }
+    /// `read`; not `strict` for write-back, which makes memory clean and must get on without any.
+    pub(crate) fn read_mode<R>(&self, strict: bool, f: impl FnOnce(&XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.locked(strict, |g| match g.as_ref() {
             Some(xl) => f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e)),
             None => Err(EIO),
         })?
@@ -184,7 +199,18 @@ impl Rw {
     /// Run `f` as the one transaction user. EIO after a shutdown (checked before the mutex is taken) and after umount.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
         // Noted in the same hold, after the change: a log force either finds the note, or runs after this hold and logs the change.
-        self.with_mode(true, |xl| { let r = f(xl); self.names.note_change(); r })
+        self.with_data(true, f)
+    }
+    /// `with`; not `strict` for write-back.
+    pub(crate) fn with_data<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.with_mode(strict, |xl| { let r = f(xl); self.names.note_change(); r })
+    }
+
+    /// File data to the device, without a transaction or the mutex. The metadata cache may keep an old copy of these blocks: what
+    /// becomes metadata again is written through [`KDev`], which drops it, and file data is never read through the cache.
+    pub(crate) fn write_data(&self, byte: u64, buf: &[u8]) -> core::result::Result<(), i32> {
+        if self.state.is_shutdown() || !kenv::blk_write(self.dev, byte, buf, 0, &self.owner) { return Err(EIO); }
+        Ok(())
     }
 
     fn with_mode<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
@@ -204,10 +230,20 @@ impl Rw {
     pub(crate) fn wait_for_memory(&self, ms: u64) { kenv::nopool_coalesce(&self.pool, ms); }
 
     /// Force the log and flush the device: everything committed so far is durable when this returns Ok.
+    /// One force serves everybody who asked before it began: many tasks that sync at once share the flushes.
     pub(crate) fn force(&self) -> core::result::Result<(), i32> {
+        // (all that must become durable was committed, or written, before this)
+        let before = self.forced.0.load(Ordering::SeqCst);
         self.with_mode(false, |xl| {
+            if self.forced.1.load(Ordering::SeqCst) > before { return Ok(()); }
+            let mine = self.forced.0.fetch_add(1, Ordering::SeqCst) + 1;
             xl.log_force()?;
-            xl.dev.flush()
+            if xl.dev.flush().is_err() {
+                // what the cache lost is unknown, and the pages are clean already: no later sync may say that all is well
+                return Err(if self.data.is_some() { xl.shutdown("a cache flush failed") } else { LogError::Io });
+            }
+            self.forced.1.store(mine, Ordering::SeqCst);
+            Ok(())
         })
     }
 }

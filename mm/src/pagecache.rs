@@ -1065,6 +1065,13 @@ pub fn still_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
         .map_or(false, |p| p.state == ST_UPTODATE && p.phys == phys && p.flags & F_DIRTY != 0)
 }
 
+/// The first dirty page of `key` from page `from` on. A page whose write-back has not finished counts.
+pub fn first_dirty(key: u64, from: u64) -> Option<u64> {
+    let c = cache_lock();
+    let f = c.files.get(&key).filter(|f| f.ndirty != 0)?;
+    f.pages.range(from..).find(|(_, p)| p.flags & F_DIRTY != 0).map(|(pg, _)| *pg)
+}
+
 /// Write-back of `d` finished (`ok`: the filesystem took the data). The
 /// page is clean again unless a store was noticed since it was taken: every
 /// mapping's PTE was write-protected before the copy (Linux's

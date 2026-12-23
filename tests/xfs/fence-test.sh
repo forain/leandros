@@ -25,7 +25,7 @@ checks() {
   local R="$1" bad=0 f leak
   pf() { if [[ $2 == ok ]]; then echo "PASS $1"; else echo "FAIL $1"; bad=$((bad + 1)); fi; }
   # 1
-  if grep -HnE 'write_block|write_blocks|raw_write|write_sectors|try_write|raw_flush|blkdev::flush|discard|set_rw|BLKWRWIN|fence_ro|unfence' "$R"/servers/xfs/src/lib.rs "$R"/servers/xfs/src/fsimpl.rs "$R"/servers/xfs/src/rw.rs \
+  if grep -HnE 'write_block|write_blocks|raw_write|write_sectors|try_write|raw_flush|blkdev::flush|discard|set_rw|BLKWRWIN|fence_ro|unfence' "$R"/servers/xfs/src/lib.rs "$R"/servers/xfs/src/fsimpl.rs "$R"/servers/xfs/src/rw.rs "$R"/servers/xfs/src/names.rs "$R"/servers/xfs/src/data.rs \
        | grep -vE '^\S+:[0-9]+:\s*(//|///|//!)'; then
     pf "servers/xfs (but kenv.rs) names no block write path" bad
   else pf "servers/xfs (but kenv.rs) names no block write path" ok; fi
