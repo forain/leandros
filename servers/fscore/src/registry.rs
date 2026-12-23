@@ -8,7 +8,7 @@
 //!   of two epoch counters, writers (mount/umount, rare) build a fresh immutable snapshot,
 //!   swap the pointer, then wait for the readers of the old epoch to drain before freeing.
 //!   A mount/umount therefore costs a copy of the table; a path lookup costs two atomic RMWs. The memory for the copy is taken
-//!   before the writer lock and in pieces of 32 KiB at most, so an umount does not depend on a large block.
+//!   before the writer lock and in pieces of one page at most, so an umount does not depend on a large block.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -97,8 +97,8 @@ pub struct Snapshot {
     more: Vec<Vec<Arc<Mount>>>,
 }
 
-/// Mounts per piece of a [`Snapshot`]: 32 KiB, the largest block the heap waits for.
-const PIECE: usize = (32 << 10) / core::mem::size_of::<Arc<Mount>>();
+/// Mounts per piece of a [`Snapshot`].
+const PIECE: usize = crate::room::BLOCK / core::mem::size_of::<Arc<Mount>>();
 
 impl Snapshot {
     /// Empty, with room for `n` mounts.
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!((first, more, r.by_port(1).unwrap().port), (PIECE, 0, 1));
     }
 
-    /// No piece is above 32 KiB, and the pieces are one list.
+    /// No piece is above one page, and the pieces are one list.
     #[test]
     fn long_tables_are_in_pieces() {
         let r = Registry::new();

@@ -1,4 +1,4 @@
-//! `oomtest mntgrow user|ns|host|perm|mid|race` (lane mountgrow): the tables behind mounts and fanotify permission events grow while the kernel
+//! `oomtest mntgrow user|ns|host|perm|mid|race|names|f2fs` (lane mountgrow): the tables behind mounts and fanotify permission events grow while the kernel
 //! refuses every heap block above 32 KiB (boot knob `kmem.failinj=1`, `size 32769`), as it does when memory is fragmented. A mount
 //! then succeeds or is ENOMEM and leaves nothing behind; an umount always succeeds.
 //!
@@ -8,6 +8,8 @@
 //! * `perm`: 700 openers wait for the answer of a fanotify group; one whose event has no place is refused at once (EPERM, as on Linux)
 //! * `mid`:  memory runs out in the middle of a namespace copy, a recursive bind and an open_tree, at every place one after the other
 //! * `race`: processes mount and unmount at once, some of them each other's mounts: no mount loses its place in the table to another one
+//! * `names`: two processes mount on one name while two unmount it: every mount can be unmounted in the end
+//! * `f2fs [MNT]`: the same race for the f2fs volume mounted at MNT (/home), which is mounted again afterwards
 
 use std::ffi::{c_char, c_long, c_void, CString};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -263,34 +265,60 @@ fn racer(i: usize) -> Result<usize, String> {
     Ok(n)
 }
 
-/// Two of these per directory, one mounts and the other unmounts: a mount may be gone before the call that made it returns. Overlays,
-/// because a tmpfs gets its name only when the call is nearly done.
-fn churn(i: usize) -> ! {
-    let (t, t0) = (c(&format!("{DIR}/race{}", 4 + i / 2)), Instant::now());
-    let (ovl, opt) = (c("overlay"), c(&format!("lowerdir={DIR}/src:{DIR}/low")));
-    while t0.elapsed() < Duration::from_secs(6) {
-        unsafe { if i % 2 == 0 { mount(ovl.as_ptr(), t.as_ptr(), ovl.as_ptr(), 0, opt.as_ptr() as *const c_void); } else { umount2(t.as_ptr(), 0); } }
+/// What the racers mount beside each other: source, type and options.
+struct What { src: CString, fs: CString, opt: CString }
+impl What {
+    /// Not a tmpfs: that one gets its name only when the call is nearly done.
+    fn overlay() -> What {
+        for d in ["src", "low"] { let _ = std::fs::create_dir_all(format!("{DIR}/{d}")); }
+        What { src: c("overlay"), fs: c("overlay"), opt: c(&format!("lowerdir={DIR}/src:{DIR}/low")) }
     }
-    unsafe { _exit(0) }
+    fn mount(&self, t: &CString) -> i32 { sys(unsafe { mount(self.src.as_ptr(), t.as_ptr(), self.fs.as_ptr(), 0, self.opt.as_ptr() as *const c_void) }) }
 }
 
-fn race() -> Result<String, String> {
-    for d in ["race4", "race5", "low"] { let _ = std::fs::create_dir_all(format!("{DIR}/{d}")); }
-    let (t, ovl, opt) = (c(&format!("{DIR}/race4")), c("overlay"), c(&format!("lowerdir={DIR}/src:{DIR}/low")));
-    if unsafe { mount(ovl.as_ptr(), t.as_ptr(), ovl.as_ptr(), 0, opt.as_ptr() as *const c_void) } != 0 { return Err(format!("overlay: errno {}", err())); }
-    let pids: Vec<i32> = (0..8).map(|i| {
+/// For 6 s: 4 `racer`s, and for every name in `mounters` and `umounters` a process that only mounts there or only unmounts: a mount
+/// may be gone before the call that made it returns. In the end nothing may be left.
+fn race(w: &What, mounters: &[usize], umounters: &[usize]) -> Result<String, String> {
+    let at = |i: usize| c(&format!("{DIR}/race{i}"));
+    for i in 4..6 { let _ = std::fs::create_dir_all(format!("{DIR}/race{i}")); }
+    let e = w.mount(&at(4));
+    if e != 0 { return Err(format!("{}: errno {e}", w.fs.to_str().unwrap())); }
+    let churn = |t: CString, on: bool| -> ! {
+        let (t0, mut n, mut done) = (Instant::now(), 0, 0);
+        while t0.elapsed() < Duration::from_secs(6) { n += 1; if (if on { w.mount(&t) } else { sys(unsafe { umount2(t.as_ptr(), 0) }) }) == 0 { done += 1; } }
+        println!("  {} {done} of {n} times", if on { "mounted" } else { "unmounted" });
+        unsafe { _exit(0) }
+    };
+    let k = 4 + mounters.len();
+    let pids: Vec<i32> = (0..k + umounters.len()).map(|i| {
         let pid = unsafe { fork() };
-        if pid == 0 && i >= 4 { churn(i - 4); }
+        if pid == 0 && i >= k { churn(at(umounters[i - k]), false); }
+        if pid == 0 && i >= 4 { churn(at(mounters[i - 4]), true); }
         if pid == 0 { let code = match racer(i) { Ok(n) => { println!("  {n} rounds"); 0 } Err(e) => { println!("  racer {i}: {e}"); 1 } }; unsafe { _exit(code) } }
         pid
     }).collect();
     let mut bad = 0;
     for p in pids { let mut st = 0; unsafe { waitpid(p, &mut st, 0); } if st != 0 { bad += 1; } }
     // What the mounters left, one over the other.
-    for i in 4..6 { let t = c(&format!("{DIR}/race{i}")); while unsafe { umount2(t.as_ptr(), 0) } == 0 {} }
+    for i in 4..6 { let t = at(i); while unsafe { umount2(t.as_ptr(), 0) } == 0 {} }
     if bad != 0 { return Err(format!("{bad} of 4 processes failed")); }
     if listed() != 0 { return Err(format!("{} mounts are left", listed())); }
-    Ok("4 processes beside 4 that mount and unmount each other's".into())
+    Ok(format!("4 processes beside {} that mount and unmount each other's", mounters.len() + umounters.len()))
+}
+
+/// The race with the volume at `at`: it is unmounted for the test.
+fn f2fs(at: &str) -> Result<String, String> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let line = info.lines().find(|l| l.split(' ').nth(4) == Some(at) && l.contains(" - f2fs ")).ok_or(format!("no f2fs volume is mounted at {at}"))?;
+    let dev = line.split(" - f2fs ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
+    let (w, home) = (What { src: c(dev), fs: c("f2fs"), opt: c("") }, c(at));
+    if unsafe { umount2(home.as_ptr(), 0) } != 0 { return Err(format!("umount {at}: errno {}", err())); }
+    let r = race(&w, &[4], &[4]);
+    let e = w.mount(&home);
+    if e != 0 { return Err(format!("mounting {dev} at {at} again: errno {e} (the race: {r:?})")); }
+    let f = format!("{at}/.mntgrow");
+    if std::fs::write(&f, b"x").is_err() || std::fs::read(&f).ok().as_deref() != Some(b"x") || std::fs::remove_file(&f).is_err() { return Err(format!("{at} does not work after the race ({r:?})")); }
+    r
 }
 
 const OPENERS: usize = 700;
@@ -383,8 +411,10 @@ pub fn run(what: &str) -> i32 {
         }
         "host" => host(k, &targets),
         "perm" => perm(k),
-        "race" => race(),
-        _ => Err("user, ns, host, perm, mid or race".into()),
+        "race" => race(&What::overlay(), &[4, 5], &[4, 5]),
+        "names" => race(&What::overlay(), &[4, 4], &[4, 4]),
+        "f2fs" => f2fs(&std::env::args().nth(3).unwrap_or("/home".into())),
+        _ => Err("user, ns, host, perm, mid, race, names or f2fs".into()),
     };
     k.off();
     let _ = std::fs::remove_dir_all(DIR);

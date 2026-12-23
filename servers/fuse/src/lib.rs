@@ -49,6 +49,8 @@ pub(crate) struct OFile {
 pub(crate) struct Conn {
     pub open_id: u32,
     pub mounted: bool,
+    /// Registered with the VFS: an umount finds the mount from here on.
+    pub live: bool,
     pub port: u32,
     pub prefix: &'static str,
     pub dead: bool,
@@ -324,7 +326,7 @@ pub fn dev_open(open_id: u32) {
     let mut g = CONNS.lock();
     if conn_by_open(&g, open_id).is_some() { return; }
     let cn = Conn {
-        open_id, mounted: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
+        open_id, mounted: false, live: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
         allow_other: false, rdonly: false, next_unique: 1, pending: VecDeque::new(),
         inflight: Vec::new(), replies: Vec::new(), wbuf: Vec::new(), init_done: false,
         max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0,
@@ -582,6 +584,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
     vfs_server::register_mount(slot, prefix, p, source, fstype);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
+    if let Some(cn) = conn_mut(&mut CONNS.lock(), ci) { cn.live = true; }
     kenv::wake_poll();
     0
 }
@@ -589,7 +592,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
 /// umount(2) of the FUSE mount at `prefix`. `force`: MNT_FORCE/MNT_DETACH.
 #[cfg(feature = "kernel")]
 pub fn unmount(prefix: &str, force: bool) -> isize {
-    let Some(ci) = ({ let g = CONNS.lock(); g.iter().position(|c| c.as_ref().map_or(false, |c| c.mounted && c.prefix == prefix)) })
+    let Some(ci) = ({ let g = CONNS.lock(); g.iter().position(|c| c.as_ref().map_or(false, |c| c.live && c.prefix == prefix)) })
         else { return -22 };
     let (alive, busy, p) = {
         let mut g = CONNS.lock();
@@ -610,6 +613,7 @@ pub fn unmount(prefix: &str, force: bool) -> isize {
     if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
     let fsx = cn.fsx.take();
     cn.mounted = false;
+    cn.live = false;
     cn.files.clear();
     let drop_it = cn.dead;
     if drop_it { g[ci] = None; }

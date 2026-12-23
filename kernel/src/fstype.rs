@@ -534,14 +534,14 @@ fn live_serves() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {
 /// whole period (or too many of them), then its server forces its log (`sync_fs(false)`). Read-only, REMOTE (FUSE, above)
 /// and non-`Back` mounts are skipped; nothing here takes a lock across a server call.
 fn flush_local_back(st: &mut Vec<(u32, fscore::syncer::FlushState)>, now: u64) {
-    let mounts: fscore::room::Long<Arc<fscore::serve::Serve>> = live_serves()
-        .filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
-    st.retain(|(p, _)| mounts.iter().any(|sv| sv.port() == *p));
-    for sv in mounts {
+    let mut seen = fscore::room::Long::with_room(0);
+    for sv in live_serves().filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE)) {
         let p = sv.port();
+        seen.push(p);
         let i = match st.iter().position(|e| e.0 == p) { Some(i) => i, None => { st.push((p, fscore::syncer::FlushState::new(now))); st.len() - 1 } };
         sv.flush_tick(&mut st[i].1, now);
     }
+    st.retain(|(p, _)| seen.iter().any(|s| s == p));
 }
 
 /// Mounts the reboot path finishes: generic `Serve` mounts that are writable now, lazily unmounted ones too. FUSE (its daemon),
@@ -600,11 +600,11 @@ pub fn serve_port_live(port: u32) -> bool {
     MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::has(port)
 }
 
-/// Unmount the Serve mount at `mp`; false when none is mounted there.
-pub fn serve_unmount(mp: &str) -> bool {
+/// Unmount the Serve mount at `mp` served on `port`; false when another umount was faster.
+fn serve_unmount(mp: &str, port: u32) -> bool {
     let m = {
         let mut g = MOUNTS.lock();
-        match g.iter().position(|m| m.mp == mp) {
+        match g.iter().position(|m| m.port == port) {
             Some(i) => { let m = g.remove(i); fscore::detach::finalizing_begin(m.dev); m }
             None => return false,
         }
@@ -624,24 +624,29 @@ pub fn serve_unmount(mp: &str) -> bool {
 /// xfs; overlay keeps its own rule) unless MNT_FORCE/MNT_DETACH; MNT_DETACH removes the mount from the path tree now and
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
+    // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
+    let port = MOUNTS.lock().iter().rev().find(|m| m.mp == target).map(|m| m.port)?;
+    umount_serve_port(target, port, flags)
+}
+/// [`umount_serve`] of the mount served on `port`.
+pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
     let (force, detach) = (flags & 1 != 0, flags & 2 != 0);
     let check = !force && !detach;
     let mut held = false;
     if check || detach {
         crate::syscall::drain_map_holds();
-        let found = MOUNTS.lock().iter().find(|m| m.mp == target).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
+        let found = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
         if let Some((name, open)) = found {
             held = open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
             if check && name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
         }
     }
     if detach && !force && held {
-        let (range, port);
+        let range;
         {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
-            let m = match g.iter().position(|m| m.mp == target) { Some(i) => g.remove(i), None => return None };
-            port = m.port;
+            let m = match g.iter().position(|m| m.port == port) { Some(i) => g.remove(i), None => return None };
             range = fscore::fast::key_range_of_port(port);
             fscore::detach::register(Arc::new(ServeDetached(m, range)));
         }
@@ -654,7 +659,7 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
         kmod_fs::adapter::reap_deferred();
         return Some(0);
     }
-    if serve_unmount(target) {
+    if serve_unmount(target, port) {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
         kmod_fs::adapter::reap_deferred(); // a module callback may have held the last reference (U7)

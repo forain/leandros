@@ -1803,6 +1803,8 @@ struct MountState {
     mag_want:     bool,
     /// `unmount_ex` is tearing this volume down (lane f2fsdblmnt2): a further mount of the device is EBUSY meanwhile.
     unmounting:   bool,
+    /// The mount is in this table, but not registered with the VFS yet: an umount now would leave a dead registration, so it is EBUSY.
+    mounting:     bool,
 }
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
@@ -8845,6 +8847,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
         core::ptr::addr_of_mut!((*p).mag_want).write(false);
         core::ptr::addr_of_mut!((*p).unmounting).write(false);
+        core::ptr::addr_of_mut!((*p).mounting).write(true);
         let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
@@ -8963,6 +8966,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
+    if let Some(ms) = lock_mounts().iter_mut().flatten().find(|m| m.port == port) { ms.mounting = false; }
 
     Some(port)
 }
@@ -9144,7 +9148,7 @@ pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
     let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
     // attached to its mount point (the caller leaves the shared instance instead).
-    if ms.unmounting || vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) { return None; }
+    if ms.unmounting || ms.mounting || vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) { return None; }
     // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
@@ -9170,6 +9174,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
     let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point))?;
     let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).into_iter().peekable();
     if others.peek().is_none() { return None; }
+    if mounts[slot_idx].as_ref().map_or(false, |m| m.mounting) { return Some(-16); }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
         || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
@@ -9192,7 +9197,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
 }
 
 /// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
-/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first).
+/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first), or the mount is still being made.
 pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
     // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
@@ -9205,7 +9210,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             let mut g = lock_mounts();
             match g.iter_mut().flatten().find(|m| m.mount_prefix == mount_point) {
                 Some(m) => {
-                    if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { return Some(-16); }
+                    if m.mounting || vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { return Some(-16); }
                     m.unmounting = true;
                     Some(m.port)
                 }

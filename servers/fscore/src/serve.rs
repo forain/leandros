@@ -179,7 +179,7 @@ struct IEnt {
     ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64,
     parent: u64, name: Box<[u8]>,
 }
-/// A table of `P * N` entries in `P` blocks of at most 32 KiB, which the heap gives in fragmented memory too: every mount makes these.
+/// A table of `P * N` entries in `P` blocks of at most 32 KiB, for which the heap waits a few rounds in fragmented memory: every mount makes these.
 struct Split<T, const P: usize, const N: usize>([Box<[T; N]>; P]);
 impl<T, const P: usize, const N: usize> Split<T, P, N> {
     fn new(f: impl Fn() -> T) -> Self {

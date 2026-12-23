@@ -37,20 +37,28 @@ pub fn lock_room<T>(m: &Mutex<Vec<T>>, n: usize) -> Result<MutexGuard<'_, Vec<T>
     }
 }
 
-/// A list of any length in blocks of at most 32 KiB, which the heap waits for and always gives.
+/// Largest block of the tables that have to grow whatever happens: one page. For more pages in a row the heap gives up after a few
+/// rounds when memory is fragmented, also where it may wait.
+pub const BLOCK: usize = 4096;
+
+/// A list of any length in blocks of at most `BLOCK` bytes.
 pub struct Long<T>(Vec<Vec<T>>);
 impl<T> Long<T> {
-    const PIECE: usize = { let n = (32 << 10) / core::mem::size_of::<T>(); if n == 0 { 1 } else { n } };
+    const PIECE: usize = { let n = BLOCK / core::mem::size_of::<T>(); if n == 0 { 1 } else { n } };
     /// Empty, with room for `n` entries.
     pub fn with_room(n: usize) -> Self {
         Long((0..n.div_ceil(Self::PIECE)).map(|i| Vec::with_capacity((n - i * Self::PIECE).min(Self::PIECE))).collect())
     }
     pub fn room(&self) -> usize { self.0.iter().map(|p| p.capacity()).sum() }
-    /// Allocates nothing while there is room.
+    /// Allocates nothing while there is room, and else a block twice as long as the last one.
     pub fn push(&mut self, x: T) {
         match self.0.iter_mut().find(|p| p.len() < p.capacity()) {
             Some(p) => p.push(x),
-            None => { let mut p = Vec::with_capacity(Self::PIECE); p.push(x); self.0.push(p); }
+            None => {
+                let mut p = Vec::with_capacity(self.0.last().map_or(4, |p| p.capacity() * 2).min(Self::PIECE));
+                p.push(x);
+                self.0.push(p);
+            }
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flatten() }
@@ -202,7 +210,7 @@ mod tests {
 
     #[test]
     fn long_lists_are_in_blocks() {
-        const P: usize = (32 << 10) / 8;
+        const P: usize = BLOCK / 8;
         for (n, blocks) in [(0, 0), (1, 1), (P, 1), (P + 1, 2), (2 * P, 2), (2 * P + 1, 3)] {
             let mut l = Long::<u64>::with_room(n);
             assert_eq!((l.0.len(), l.room()), (blocks, n));
@@ -212,6 +220,10 @@ mod tests {
             assert!(l.0.iter().all(|p| p.capacity() <= P) && l.iter().copied().eq(0..=n as u64));
             assert!(l.into_iter().eq(0..=n as u64));
         }
+        // Without room it starts small and doubles.
+        let l: Long<u64> = (0..2 * P as u64).collect();
+        assert_eq!(l.0.iter().map(|p| p.capacity()).take(9).collect::<Vec<_>>(), [4, 8, 16, 32, 64, 128, 256, 512, 512]);
+        assert!(l.into_iter().eq(0..2 * P as u64));
     }
 
     /// The table may grow between the count and the lock: `gather` starts again.
