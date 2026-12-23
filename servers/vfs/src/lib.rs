@@ -7104,8 +7104,14 @@ fn link_out(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32>
         if todo.is_empty() && !follow { break; }
         let p = path_join(&cur, &c);
         match backing_link(&p) {
-            Ok(t) => {
+            Ok(mut t) => {
                 if is_tmp_path(&cur) && !may_search(&cur) { return Err(-13); }
+                if todo.is_empty() {
+                    link_follow_check(&cur, &p)?;
+                    // Read again: who may put another link there now was checked too.
+                    match backing_link(&p) { Ok(n) => t = n, Err(-13) => return Err(-13), Err(_) => return Ok(None) }
+                }
+                if alias::flags_by_id(mid).map_or_else(|| path_on_nosymfollow_mount(&p), |f| f & mnt::MNT_NOSYMFOLLOW != 0) { return Err(-40); }
                 links += 1;
                 pass.link();
                 walks::spent(1, 0)?;

@@ -1070,6 +1070,22 @@ fn links_lead(t: &mut T) {
         fs::OpenOptions::new().write(true).open(format!("{b}/shut/out")).err().map_or(0, errno_of)
     });
     if e == 200 { println!("mo_lead_ro_search: SKIP (no other user)"); } else { t.check("mo_lead_ro_search", e == 13, e); }
+    // Another user's link in a sticky directory for everybody is not followed, on none of the mounts.
+    let ok = ln(&format!("{c}/file"), "theirs") && fs::set_permissions(&a, fs::Permissions::from_mode(0o1777)).is_ok();
+    if std::os::unix::fs::lchown(format!("{a}/theirs"), Some(1000), Some(1000)).is_err() { println!("mo_lead_sticky: SKIP (no other user)"); }
+    else {
+        let old = fs::read_to_string(format!("{c}/file")).unwrap_or_default();
+        let w = [no(fs::write(format!("{a}/theirs"), "2")), no(fs::write(format!("{b}/theirs"), "2")), no(fs::read(format!("{a}/theirs")).map(|_| ())), no(fs::read(format!("{b}/theirs")).map(|_| ())),
+            no(fs::set_permissions(format!("{b}/theirs"), fs::Permissions::from_mode(0o600)))];
+        let kept = fs::read_to_string(format!("{c}/file")).is_ok_and(|s| s == old);
+        let own = no(fs::write(format!("{b}/file"), "3"));
+        t.check("mo_lead_sticky", ok && w == [Some(13); 5] && kept && own.is_none(), (ok, w, kept, own));
+    }
+    let _ = fs::set_permissions(&a, fs::Permissions::from_mode(0o755));
+    let q = remount_bind(&b, 256 | 1);
+    let w = [no(fs::write(format!("{b}/file"), "4")), no(fs::write(format!("{a}/file"), "4"))];
+    t.check("mo_lead_ro_nosymfollow", q == 0 && w == [Some(40), None], (q, w));
+    let _ = remount_bind(&b, 1);
     let e = fs::OpenOptions::new().write(true).create_new(true).open(format!("{b}/file")).err().map(errno_of);
     t.check("mo_lead_excl", e == Some(17), e);
     // A socket: connect follows the link, bind does not.
