@@ -406,3 +406,67 @@ pub fn bench(p: &str, name: &str, line: &mut String) {
     unsafe { close(fd); close(spare); }
     for (w, b) in ["dup", "close", "dup2", "openclose", "fork"].iter().zip(best) { *line += &format!(" {name}_{w}={b:.1}"); }
 }
+
+/// splice and tee wait on a pipe (`what`: it is empty, or full) while another thread closes both its ends and makes a
+/// new pipe, which may get the place the old one had. The call ends, and nothing is taken from or put into the new pipe.
+pub fn splice_wait(o: &mut Out, dir: &str, what: &str) {
+    const N: u64 = 200;
+    extern "C" { fn tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> isize; }
+    let pa = format!("{dir}/fpos-a");
+    std::fs::write(&pa, vec![b'a'; 4096]).unwrap();
+    let file = opn(&pa, O_RDWR);
+    let mut side = [0i32; 2]; // the other pipe of `pipe to pipe` and `tee`
+    assert!(unsafe { pipe(side.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+    unsafe { fcntl(side[0], F_SETFL, O_NONBLOCK); }
+    let (t, r, w, ret) = (Turn::new(), AtomicU32::new(0), AtomicU32::new(0), AtomicU64::new(0));
+    let (mut hit, mut took, mut gave, mut odd) = (0, 0, 0, 0);
+    let mut rnd = Rounds::new(N);
+    std::thread::scope(|s| {
+        s.spawn(|| t.serve(N, || {
+            let (pr, pw) = (r.load(SeqCst) as i32, w.load(SeqCst) as i32);
+            let none = std::ptr::null_mut();
+            let n = unsafe {
+                match what {
+                    "out of" => splice(pr, none, file, none, 4096, 0),
+                    "into" => { lseek(file, 0, 0); splice(file, none, pw, none, 4096, 0) }
+                    "pipe to pipe" => splice(pr, none, side[1], none, 4096, 0),
+                    _ => tee(pr, side[1], 4096, 0),
+                }
+            };
+            ret.store(if n < 0 { -errno() as i64 } else { n as i64 } as u64, SeqCst);
+        }));
+        while t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
+        for i in &mut rnd {
+            let (mut old, mut new) = ([0i32; 2], [0i32; 2]);
+            assert!(unsafe { pipe(old.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            if what == "into" {
+                unsafe { fcntl(old[1], F_SETFL, O_NONBLOCK); while write(old[1], [b'o'; 4096].as_ptr(), 4096) > 0 {} fcntl(old[1], F_SETFL, 0); }
+            }
+            r.store(old[0] as u32, SeqCst);
+            w.store(old[1] as u32, SeqCst);
+            unsafe { lseek(file, 0, 0); }
+            t.start(i);
+            let mut slept = false;
+            while !slept && t.running(i) { slept = t.asleep(); }
+            let e = i as usize % 2; // each end is the last one in turn
+            let made = unsafe { close(old[e]); close(old[1 - e]); let m = pipe(new.as_mut_ptr()); write(new[1], b"new!".as_ptr(), 4); m };
+            assert!(made == 0, "pipe: errno {}", errno());
+            t.wait(i);
+            let mut b = [0u8; 4097];
+            unsafe { fcntl(new[0], F_SETFL, O_NONBLOCK); }
+            let n = unsafe { read(new[0], b.as_mut_ptr(), b.len()) };
+            if slept { hit += 1; }
+            if n < 4 || &b[..4] != b"new!" { took += 1; } else if n > 4 { gave += 1; }
+            if unsafe { read(side[0], b.as_mut_ptr(), b.len()) } > 0 { took += 1; }
+            // 0: the old pipe is at its end; EPIPE, EBADF: it is gone.
+            if !matches!(ret.load(SeqCst) as i64, 0 | -32 | -9) { odd += 1; }
+            unsafe { close(new[0]); close(new[1]); }
+        }
+        t.finish();
+    });
+    let same = slurp(&pa).iter().all(|&c| c == b'a');
+    o.say(took == 0 && gave == 0 && odd == 0 && same && hit > 0, &format!("{dir} splicewait {what}"), "threads",
+          format!("{} rounds, {hit} waited: {took} took bytes of the new pipe, {gave} put some in, {odd} ended with another result{}", rnd.i, if same { "" } else { "; the file changed" }));
+    unsafe { close(file); close(side[0]); close(side[1]); }
+    let _ = std::fs::remove_file(&pa);
+}
