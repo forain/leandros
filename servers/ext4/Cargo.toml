@@ -1,6 +1,6 @@
-# ext4, ext3 and ext2 file system server, read-only. It links the read-only `ext4-core` parsers, reads the disk through
-# `drivers::blkdev::raw_read` only, and the mount fences the device against every writer (`RDONLY_ONLY`). A log that needs
-# recovery is replayed in memory; nothing is ever written to the device.
+# ext4, ext3 and ext2 file system server. A read-only mount (the default) reads the disk through `drivers::blkdev::raw_read` only, the
+# kernel fences the device against every writer, and a log that needs recovery is replayed in memory. A read-write mount (kernel
+# build, `ext4.rw=1`) owns that fence and writes through src/kenv.rs.
 [package]
 name = "ext4-server"
 version.workspace = true
@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 [features]
 default = ["kernel"]
 # Built into the kernel: kenv.rs calls the block layer and mm directly.
-kernel = ["dep:mm", "dep:drivers"]
+kernel = ["dep:mm", "dep:drivers", "dep:sched", "dep:xattr", "fscore/kernel", "fscore/kstore"]
 # Built as the loadable module modules/ext4: kenv.rs calls the kapi_* file-system group (kmod-fs).
 module = ["dep:kmod-fs", "dep:kmod-rt"]
 
@@ -20,6 +20,8 @@ module = ["dep:kmod-fs", "dep:kmod-rt"]
 # kernel crates: named by src/kenv.rs only (the module seam)
 mm         = { path = "../../mm", optional = true }
 drivers    = { path = "../../drivers", optional = true }
+sched      = { path = "../../sched", optional = true }
+xattr      = { path = "../xattr", optional = true }
 spin       = "0.9"
 kmod-fs    = { path = "../../lib/kmod-fs", optional = true }
 kmod-rt    = { path = "../../lib/kmod-rt", optional = true }

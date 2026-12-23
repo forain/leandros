@@ -6,8 +6,8 @@ use crate::inode::{Inode, FL_EXTENTS};
 use crate::util::*;
 use crate::BlockDev;
 
-const EXT_MAGIC: u16 = 0xF30A;
-const MAX_DEPTH: u16 = 5;
+pub(crate) const EXT_MAGIC: u16 = 0xF30A;
+pub(crate) const MAX_DEPTH: u16 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

@@ -18,17 +18,17 @@ pub mod ftype {
 }
 
 const BAD: Error = Error::Corrupt("directory entry");
-const BAD_TREE: Error = Error::Corrupt("directory hash tree");
+pub(crate) const BAD_TREE: Error = Error::Corrupt("directory hash tree");
 /// Virtual positions of an inline directory: "." and ".." take 12 bytes each, then the stored entries follow.
 const INLINE_BASE: u64 = 24;
 
 /// (end position of the entry, inode, type, name)
-type Ent<'a> = (usize, u32, u8, &'a [u8]);
+pub(crate) type Ent<'a> = (usize, u32, u8, &'a [u8]);
 
 /// Iterates the entries of one directory block (or inline region), unused ones included.
-struct Ents<'a> {
+pub(crate) struct Ents<'a> {
     b: &'a [u8],
-    pos: usize,
+    pub(crate) pos: usize,
     has_type: bool,
     max_ino: u32,
 }
@@ -111,7 +111,7 @@ impl Frame {
 }
 
 impl<D: BlockDev> Fs<D> {
-    fn dir_ok(&self, dir: &Inode) -> Result<()> {
+    pub(crate) fn dir_ok(&self, dir: &Inode) -> Result<()> {
         if !dir.is_dir() {
             return Err(Error::NotDir);
         }
@@ -126,7 +126,7 @@ impl<D: BlockDev> Fs<D> {
     }
 
     /// Directory block `lblk`, checksum verified. The flag says whether it is an index block of a hashed tree.
-    fn dir_block(&self, dir: &Inode, lblk: u64) -> Result<(Vec<u8>, bool)> {
+    pub(crate) fn dir_block(&self, dir: &Inode, lblk: u64) -> Result<(Vec<u8>, bool)> {
         if lblk >= dir.size >> self.sb.block_bits {
             return Err(Error::Corrupt("directory block past the end"));
         }
@@ -158,7 +158,7 @@ impl<D: BlockDev> Fs<D> {
         if c != le32(b, t + 4)? { Err(Error::BadCrc("directory index")) } else { Ok(()) }
     }
 
-    fn ents<'a>(&self, b: &'a [u8]) -> Ents<'a> {
+    pub(crate) fn ents<'a>(&self, b: &'a [u8]) -> Ents<'a> {
         Ents { b, pos: 0, has_type: self.sb.has_incompat(INCOMPAT_FILETYPE), max_ino: self.sb.inodes_count }
     }
 
@@ -225,22 +225,25 @@ impl<D: BlockDev> Fs<D> {
     }
 
     /// The inode number `name` has in `dir`.
-    pub fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<u32> {
+    pub fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<u32> { self.locate(dir, name).map(|r| r.0) }
+
+    /// The inode number `name` has in `dir`, and the directory block with the entry (no meaning for "." and inline directories).
+    pub(crate) fn locate(&self, dir: &Inode, name: &[u8]) -> Result<(u32, u64)> {
         self.dir_ok(dir)?;
         if name.is_empty() || name.len() > 255 {
             return Err(Error::NotFound);
         }
         if name == b"." {
-            return Ok(dir.ino);
+            return Ok((dir.ino, 0));
         }
         if dir.has(FL_INLINE_DATA) {
             let (parent, a, b) = self.inline_dir(dir)?;
             if name == b".." {
-                return Ok(parent);
+                return Ok((parent, 0));
             }
             return match self.find(a, name)? {
-                Some(i) => Ok(i),
-                None => self.find(&b, name)?.ok_or(Error::NotFound),
+                Some(i) => Ok((i, 0)),
+                None => self.find(&b, name)?.map(|i| (i, 0)).ok_or(Error::NotFound),
             };
         }
         // ".." is in the first block and in no hash bucket
@@ -257,13 +260,13 @@ impl<D: BlockDev> Fs<D> {
                 continue;
             }
             if let Some(i) = self.find(&b, name)? {
-                return Ok(i);
+                return Ok((i, l));
             }
         }
         Err(Error::NotFound)
     }
 
-    fn lookup_hashed(&self, dir: &Inode, name: &[u8]) -> Result<Option<u32>> {
+    fn lookup_hashed(&self, dir: &Inode, name: &[u8]) -> Result<Option<(u32, u64)>> {
         let tail = if self.sb.metadata_csum() { 8 } else { 0 };
         let (b, _) = self.dir_block(dir, 0)?;
         let (off, mut version, levels) = index_root(&b)?;
@@ -291,11 +294,12 @@ impl<D: BlockDev> Fs<D> {
             }
             let blk = path.last().ok_or(BAD_TREE)?.child()?;
             let (b, index) = self.dir_block(dir, blk)?;
-            if index {
+            // without checksums a leaf that lost all its names looks like an index block
+            if index && self.sb.metadata_csum() {
                 return Err(BAD_TREE);
             }
             if let Some(i) = self.find(&b, name)? {
-                return Ok(Some(i));
+                return Ok(Some((i, blk)));
             }
             // Names of one hash value can go on in the next leaf; its lowest hash then equals ours (bit 0 marks it).
             loop {
@@ -315,7 +319,7 @@ impl<D: BlockDev> Fs<D> {
 }
 
 /// (offset of the index entries, hash version, levels below the root) of the first block of a hashed directory.
-fn index_root(b: &[u8]) -> Result<(usize, u8, u8)> {
+pub(crate) fn index_root(b: &[u8]) -> Result<(usize, u8, u8)> {
     // "." (12 bytes) and ".." (the rest of the block) hide the header behind them
     let info = 24;
     let len = u8_at(b, info + 5)? as usize;

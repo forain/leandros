@@ -9,10 +9,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ext4_core::fs::{Counts, Options, ROOT_INO};
 use ext4_core::inode::{Inode, Time, FL_APPEND, FL_IMMUTABLE, FL_INLINE_DATA};
 use ext4_core::sb::Kind;
-use ext4_core::{xattr, Error};
+use ext4_core::{xattr, BlockDev, Error};
 use fscore::{
     Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags, RenameFlags, SetAttr, StatFs,
-    WritePolicy, XattrNs, EINVAL, EIO, ENODATA, ENOENT, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EROFS, ESTALE, R, S_IFBLK, S_IFCHR,
+    WritePolicy, XattrNs, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOSPC, ENOTEMPTY, EPERM, ENODATA, ENOENT, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EROFS, ESTALE, R, S_IFBLK, S_IFCHR,
     TTL_FOREVER,
 };
 use spin::Mutex;
@@ -22,11 +22,11 @@ use crate::kenv;
 use crate::opts::Opts;
 use crate::{kind_name, EUCLEAN};
 
-const MAGIC: u32 = 0xEF53;
+pub(crate) const MAGIC: u32 = 0xEF53;
 /// Inodes kept per mount (about 300 bytes each). A full map is emptied as a whole.
 const ICACHE_MAX: usize = 8192;
 /// No key for encrypted content.
-const ENOKEY: Errno = Errno(126);
+pub(crate) const ENOKEY: Errno = Errno(126);
 
 pub(crate) struct ExtFs {
     fs: ext4_core::fs::Fs<BlkRef>,
@@ -38,7 +38,7 @@ pub(crate) struct ExtFs {
     warned: AtomicBool,
 }
 
-fn ns(t: Time) -> i64 {
+pub(crate) fn ns(t: Time) -> i64 {
     t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec as i64)
 }
 
@@ -48,7 +48,7 @@ fn makedev((major, minor): (u32, u32)) -> u64 {
     ((ma & 0xfff) << 8) | (mi & 0xff) | ((mi & !0xff) << 12)
 }
 
-fn dir_kind(stored: u8) -> DirKind {
+pub(crate) fn dir_kind(stored: u8) -> DirKind {
     match stored {
         1 => DirKind::Reg,
         2 => DirKind::Dir,
@@ -59,6 +59,93 @@ fn dir_kind(stored: u8) -> DirKind {
         7 => DirKind::Lnk,
         _ => DirKind::Unknown,
     }
+}
+
+pub(crate) fn errno(e: &Error) -> Errno {
+    match e {
+        Error::Io => EIO,
+        Error::NoMem => ENOMEM,
+        Error::NotFound => ENOENT,
+        Error::NotDir => ENOTDIR,
+        Error::Stale => ESTALE,
+        Error::NoKey => ENOKEY,
+        Error::Invalid => EINVAL,
+        Error::Unsupported(_) => EOPNOTSUPP,
+        Error::IsDir => EISDIR,
+        Error::Exists => EEXIST,
+        Error::NotEmpty => ENOTEMPTY,
+        Error::NoSpace | Error::TxFull => ENOSPC,
+        Error::NameTooLong => ENAMETOOLONG,
+        Error::FileTooBig => EFBIG,
+        Error::TooManyLinks => Errno(31),
+        Error::Perm => EPERM,
+        Error::NoData => ENODATA,
+        Error::ReadOnly => EROFS,
+        Error::Corrupt(_) | Error::BadCrc(_) | Error::NotExt | Error::Incompat(_) => EUCLEAN,
+    }
+}
+
+pub(crate) fn attr_of<D: BlockDev>(fs: &ext4_core::fs::Fs<D>, ip: &Inode) -> Attr {
+    let mut attributes = 0;
+    if fs.no_xattrs(ip) {
+        attributes |= fscore::ATTR_NO_ACL;
+    }
+    if ip.has(FL_IMMUTABLE) {
+        attributes |= fscore::ATTR_IMMUTABLE;
+    }
+    if ip.has(FL_APPEND) {
+        attributes |= fscore::ATTR_APPEND;
+    }
+    // inline content takes no block; Linux reports the sectors it would need, so that no tool takes the file for a hole
+    let inline = if ip.has(FL_INLINE_DATA) && ip.is_reg() { ip.size.div_ceil(512) } else { 0 };
+    let mode = ip.mode as u32;
+    Attr {
+        mode,
+        nlink: ip.nlink as u32,
+        uid: ip.uid,
+        gid: ip.gid,
+        rdev: if matches!(ip.kind() as u32, S_IFCHR | S_IFBLK) { makedev(ip.rdev()) } else { 0 },
+        size: ip.size,
+        blocks: ip.blocks.saturating_add(inline),
+        blksize: fs.sb.block_size() as u32,
+        gen: ip.generation,
+        atime_ns: ns(ip.atime),
+        mtime_ns: ns(ip.mtime),
+        ctime_ns: ns(ip.ctime),
+        btime_ns: ns(ip.crtime),
+        attributes,
+    }
+}
+
+/// The stored (index, name) of an attribute; None: this mount does not show the name space.
+pub(crate) fn stored<'a>(o: &Opts, space: XattrNs, name: &'a [u8]) -> Option<(u8, &'a [u8])> {
+    match space {
+        XattrNs::User if o.user_xattr => Some((xattr::USER, name)),
+        XattrNs::Trusted => Some((xattr::TRUSTED, name)),
+        XattrNs::Security => Some((xattr::SECURITY, name)),
+        XattrNs::System if o.acl && name == b"posix_acl_access" => Some((xattr::ACL_ACCESS, b"")),
+        XattrNs::System if o.acl && name == b"posix_acl_default" => Some((xattr::ACL_DEFAULT, b"")),
+        _ => None,
+    }
+}
+
+/// Append the names a mount with options `o` shows of `all`.
+pub(crate) fn list_xattrs(o: &Opts, all: &[xattr::Xattr], out: &mut Vec<u8>) -> R<()> {
+    for x in all {
+        let (prefix, name): (&[u8], &[u8]) = match x.index {
+            xattr::USER if o.user_xattr => (b"user.", &x.name),
+            xattr::TRUSTED => (b"trusted.", &x.name),
+            xattr::SECURITY => (b"security.", &x.name),
+            xattr::ACL_ACCESS if o.acl => (b"system.posix_acl_access", b""),
+            xattr::ACL_DEFAULT if o.acl => (b"system.posix_acl_default", b""),
+            _ => continue, // inline data and the encryption context are the file system's own
+        };
+        out.try_reserve(prefix.len() + name.len() + 1).map_err(|_| ENOMEM)?;
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(name);
+        out.push(0);
+    }
+    Ok(())
 }
 
 impl ExtFs {
@@ -86,22 +173,11 @@ impl ExtFs {
 
     /// The errno of a library error; the first damage found on this mount is logged.
     fn err(&self, e: Error) -> Errno {
-        match e {
-            Error::Io => EIO,
-            Error::NoMem => ENOMEM,
-            Error::NotFound => ENOENT,
-            Error::NotDir => ENOTDIR,
-            Error::Stale => ESTALE,
-            Error::NoKey => ENOKEY,
-            Error::Invalid => EINVAL,
-            Error::Unsupported(_) => EOPNOTSUPP,
-            Error::Corrupt(_) | Error::BadCrc(_) | Error::NotExt | Error::Incompat(_) => {
-                if !self.warned.swap(true, Ordering::Relaxed) {
-                    kenv::log(&alloc::format!("[EXT4] {}: {}\n", self.name, e));
-                }
-                EUCLEAN
-            }
+        let r = errno(&e);
+        if r == EUCLEAN && !self.warned.swap(true, Ordering::Relaxed) {
+            kenv::log(&alloc::format!("[EXT4] {}: {}\n", self.name, e));
         }
+        r
     }
 
     fn inode(&self, ino: Ino) -> R<Arc<Inode>> {
@@ -119,52 +195,12 @@ impl ExtFs {
     }
 
     fn attr(&self, ip: &Inode) -> Attr {
-        let mut attributes = 0;
-        if self.fs.no_xattrs(ip) {
-            attributes |= fscore::ATTR_NO_ACL;
-        }
-        if ip.has(FL_IMMUTABLE) {
-            attributes |= fscore::ATTR_IMMUTABLE;
-        }
-        if ip.has(FL_APPEND) {
-            attributes |= fscore::ATTR_APPEND;
-        }
-        // inline content takes no block; Linux reports the sectors it would need, so that no tool takes the file for a hole
-        let inline = if ip.has(FL_INLINE_DATA) && ip.is_reg() { ip.size.div_ceil(512) } else { 0 };
-        let mode = ip.mode as u32;
-        Attr {
-            mode,
-            nlink: ip.nlink as u32,
-            uid: ip.uid,
-            gid: ip.gid,
-            rdev: if matches!(ip.kind() as u32, S_IFCHR | S_IFBLK) { makedev(ip.rdev()) } else { 0 },
-            size: ip.size,
-            blocks: ip.blocks.saturating_add(inline),
-            blksize: self.fs.sb.block_size() as u32,
-            gen: ip.generation,
-            atime_ns: ns(ip.atime),
-            mtime_ns: ns(ip.mtime),
-            ctime_ns: ns(ip.ctime),
-            btime_ns: ns(ip.crtime),
-            attributes,
-        }
+        attr_of(&self.fs, ip)
     }
 
     fn entry(&self, ip: &Inode) -> Entry {
         let attr = self.attr(ip);
         Entry { ino: Ino(ip.ino as u64), gen: Gen(attr.gen), attr, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }
-    }
-
-    /// The stored (index, name) of an attribute; None: this mount does not show the name space.
-    fn stored<'a>(&self, space: XattrNs, name: &'a [u8]) -> Option<(u8, &'a [u8])> {
-        match space {
-            XattrNs::User if self.o.user_xattr => Some((xattr::USER, name)),
-            XattrNs::Trusted => Some((xattr::TRUSTED, name)),
-            XattrNs::Security => Some((xattr::SECURITY, name)),
-            XattrNs::System if self.o.acl && name == b"posix_acl_access" => Some((xattr::ACL_ACCESS, b"")),
-            XattrNs::System if self.o.acl && name == b"posix_acl_default" => Some((xattr::ACL_DEFAULT, b"")),
-            _ => None,
-        }
     }
 }
 
@@ -277,7 +313,7 @@ impl fscore::InodeOps for ExtFs {
     }
     fn xattr_get(&self, ino: Ino, space: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         let ip = self.inode(ino)?;
-        let (index, name) = self.stored(space, name).ok_or(EOPNOTSUPP)?;
+        let (index, name) = stored(&self.o, space, name).ok_or(EOPNOTSUPP)?;
         if self.fs.no_xattrs(&ip) {
             return Err(ENODATA);
         }
@@ -289,21 +325,7 @@ impl fscore::InodeOps for ExtFs {
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let ip = self.inode(ino)?;
-        for x in self.fs.xattrs(&ip).map_err(|e| self.err(e))? {
-            let (prefix, name): (&[u8], &[u8]) = match x.index {
-                xattr::USER if self.o.user_xattr => (b"user.", &x.name),
-                xattr::TRUSTED => (b"trusted.", &x.name),
-                xattr::SECURITY => (b"security.", &x.name),
-                xattr::ACL_ACCESS if self.o.acl => (b"system.posix_acl_access", b""),
-                xattr::ACL_DEFAULT if self.o.acl => (b"system.posix_acl_default", b""),
-                _ => continue, // inline data and the encryption context are the file system's own
-            };
-            out.try_reserve(prefix.len() + name.len() + 1).map_err(|_| ENOMEM)?;
-            out.extend_from_slice(prefix);
-            out.extend_from_slice(name);
-            out.push(0);
-        }
-        Ok(())
+        list_xattrs(&self.o, &self.fs.xattrs(&ip).map_err(|e| self.err(e))?, out)
     }
     fn xattr_set(&self, _: Ino, _: XattrNs, _: &[u8], _: &[u8], _: u32) -> R<()> {
         Err(EROFS)

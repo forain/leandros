@@ -14,23 +14,23 @@ use crate::BlockDev;
 
 pub const MAGIC: u32 = 0xC03B_3998;
 
-const DESCRIPTOR: u32 = 1;
-const COMMIT: u32 = 2;
+pub(crate) const DESCRIPTOR: u32 = 1;
+pub(crate) const COMMIT: u32 = 2;
 const SUPER_V1: u32 = 3;
-const SUPER_V2: u32 = 4;
-const REVOKE: u32 = 5;
+pub(crate) const SUPER_V2: u32 = 4;
+pub(crate) const REVOKE: u32 = 5;
 
 const COMPAT_CHECKSUM: u32 = 1;
-const INC_REVOKE: u32 = 1;
-const INC_64BIT: u32 = 2;
+pub(crate) const INC_REVOKE: u32 = 1;
+pub(crate) const INC_64BIT: u32 = 2;
 const INC_ASYNC: u32 = 4;
 const INC_CSUM_V2: u32 = 8;
-const INC_CSUM_V3: u32 = 0x10;
+pub(crate) const INC_CSUM_V3: u32 = 0x10;
 const INC_FAST_COMMIT: u32 = 0x20;
 
-const TAG_ESCAPE: u32 = 1;
-const TAG_SAME_UUID: u32 = 2;
-const TAG_LAST: u32 = 8;
+pub(crate) const TAG_ESCAPE: u32 = 1;
+pub(crate) const TAG_SAME_UUID: u32 = 2;
+pub(crate) const TAG_LAST: u32 = 8;
 
 const ESCAPED: u64 = 1 << 63;
 /// Most revoke records kept (16 MiB); each one stands for a freed metadata block.
@@ -47,6 +47,8 @@ pub struct Replay {
 
 impl Replay {
     pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    /// The logged volume blocks, ascending.
+    pub(crate) fn homes(&self) -> impl Iterator<Item = u64> + '_ { self.map.iter().map(|e| e.0) }
     pub fn len(&self) -> usize { self.map.len() }
     /// Where the content of `blk` is, if the log has it (block, first four bytes escaped), and the next logged block from `blk` on.
     pub fn find(&self, blk: u64) -> (Option<(u64, bool)>, u64) {
@@ -68,10 +70,10 @@ struct Logged {
     tx: u32,
 }
 
-struct Log<'a, D> {
+pub(crate) struct Log<'a, D> {
     fs: &'a Fs<D>,
     /// (first log block, length, volume block)
-    runs: Vec<(u64, u64, u64)>,
+    pub(crate) runs: Vec<(u64, u64, u64)>,
     first: u64,
     /// One past the last block of the ring.
     last: u64,
@@ -139,8 +141,23 @@ impl<D: BlockDev> Log<'_, D> {
     }
 }
 
-/// Build the replay map of a volume whose superblock says that the log must be recovered.
-pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<Replay> {
+/// The journal as its superblock describes it.
+pub(crate) struct Head<'a, D> {
+    pub(crate) log: Log<'a, D>,
+    /// The block with the journal superblock.
+    pub(crate) sb: Vec<u8>,
+    /// Sequence number of the first transaction in the log (or of the next one, when the log is empty).
+    pub(crate) seq: u32,
+    /// Its first block; 0: the log is empty.
+    start: u64,
+    /// Blocks at the end that are kept for fast commits.
+    fc: u64,
+    max: u64,
+    first: u64,
+}
+
+/// Read and check the superblock and the block map of the internal journal.
+pub(crate) fn head<D: BlockDev>(fs: &Fs<D>) -> Result<Head<'_, D>> {
     let bs = fs.sb.block_size();
     if fs.sb.journal_inum == 0 {
         return Err(Error::Unsupported("the external journal needs a recovery"));
@@ -196,6 +213,12 @@ pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<Replay> {
     if max > blocks || first == 0 || first + fc + 2 > max {
         return Err(Error::Corrupt("journal superblock: geometry"));
     }
+    Ok(Head { log, sb: b, seq: seq0, start, fc, max, first })
+}
+
+/// Build the replay map of a volume whose superblock says that the log must be recovered.
+pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<Replay> {
+    let Head { mut log, sb: mut b, seq: seq0, start, fc, max, first } = head(fs)?;
     if start == 0 {
         return Ok(Replay::default()); // the log is empty
     }

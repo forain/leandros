@@ -1,11 +1,13 @@
-//! ext4, ext3 and ext2 file system server, read-only.
+//! ext4, ext3 and ext2 file system server.
 //!
-//! The on-disk parsing and the in-memory log replay are `ext4-core`. This crate adds the `fscore` traits ([`fsimpl`]), a
+//! The on-disk formats and the log are `ext4-core`. This crate adds the `fscore` traits ([`fsimpl`] for a read-only mount), a
 //! sector cache for metadata ([`blk`]), the Linux mount options ([`opts`]) and the three file system types ([`ExtType`]).
-//! The kernel owns the mount, the page cache, the dcache and the fast path; the types are `RDONLY_ONLY`, so a read-write
-//! mount request is refused with EROFS (mount(8) then falls back to read-only) and the block layer fences the device against
-//! every writer while it is mounted. There is no write, flush or discard call in this crate (`kenv.rs` has none): a log that
-//! needs recovery stays on the disk as it is, for the next Linux mount.
+//! The kernel owns the mount, the page cache, the dcache and the fast path.
+//!
+//! A read-only mount never writes the device, and the block layer fences it against every writer; a log that needs recovery is
+//! replayed in memory and stays on the disk as it is. A read-write mount of an `ext4` volume ([`get_tree_rw`], `rwfs.rs`) exists in the
+//! kernel build only and is off unless the kernel command line says `ext4.rw=1`; else the request gets EROFS, on which mount(8)
+//! falls back to read-only. `modules/ext4` is read-only.
 //!
 //! Disks are untrusted: every error is a value (EUCLEAN for damage), no allocation is sized by an on-disk field without a
 //! cap, and the library never panics on any image.
@@ -17,6 +19,10 @@ mod blk;
 mod fsimpl;
 mod kenv;
 mod opts;
+#[cfg(feature = "kernel")]
+mod rwfs;
+#[cfg(feature = "kernel")]
+pub use rwfs::get_tree_rw;
 
 use alloc::sync::Arc;
 use ext4_core::sb::Kind;

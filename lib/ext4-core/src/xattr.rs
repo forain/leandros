@@ -9,7 +9,7 @@ use crate::sb::INCOMPAT_EA_INODE;
 use crate::util::*;
 use crate::BlockDev;
 
-const MAGIC: u32 = 0xEA02_0000;
+pub(crate) const MAGIC: u32 = 0xEA02_0000;
 const BAD: Error = Error::Corrupt("extended attributes");
 /// Linux never returns a longer value.
 const VALUE_MAX: u32 = 65536;
@@ -22,7 +22,7 @@ pub const SECURITY: u8 = 6;
 pub const SYSTEM: u8 = 7;
 
 #[derive(Clone, Copy, Debug)]
-enum Place {
+pub(crate) enum Place {
     /// Byte offset in `Inode::body` / in the attribute block.
     Body(usize),
     Block(usize),
@@ -35,7 +35,7 @@ pub struct Xattr {
     pub index: u8,
     pub name: Vec<u8>,
     pub len: u32,
-    place: Place,
+    pub(crate) place: Place,
 }
 
 /// Parse the entry list at `at` of `b`; value offsets count from `base`.
@@ -59,7 +59,7 @@ fn list(b: &[u8], at: usize, base: usize, block: bool, out: &mut Vec<Xattr>) -> 
 }
 
 impl<D: BlockDev> Fs<D> {
-    fn acl_block(&self, ip: &Inode) -> Result<Vec<u8>> {
+    pub(crate) fn acl_block(&self, ip: &Inode) -> Result<Vec<u8>> {
         let b = self.block(ip.file_acl)?;
         if le32(&b, 0)? != MAGIC || le32(&b, 8)? != 1 {
             return Err(BAD);

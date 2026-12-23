@@ -225,7 +225,7 @@ impl Super {
         if self.incompat & !inc != 0 { Err(Error::Unsupported(name)) } else { Ok(()) }
     }
 
-    fn descs_per_block(&self) -> u32 { self.block_size() as u32 / self.desc_size }
+    pub(crate) fn descs_per_block(&self) -> u32 { self.block_size() as u32 / self.desc_size }
     pub fn group_first_block(&self, g: u32) -> u64 { self.first_data_block as u64 + g as u64 * self.blocks_per_group as u64 }
 
     /// Does group `g` hold a copy of the superblock?

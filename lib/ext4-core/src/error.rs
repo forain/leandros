@@ -23,6 +23,22 @@ pub enum Error {
     NoKey,
     NotDir,
     Invalid,
+    // only from the write side
+    IsDir,
+    Exists,
+    NotEmpty,
+    NoSpace,
+    NameTooLong,
+    FileTooBig,
+    TooManyLinks,
+    /// Immutable or append-only.
+    Perm,
+    /// No such attribute.
+    NoData,
+    /// The volume takes no changes (any more).
+    ReadOnly,
+    /// Inside the writer: the transaction must be committed before this operation fits.
+    TxFull,
 }
 
 impl fmt::Display for Error {
@@ -40,6 +56,17 @@ impl fmt::Display for Error {
             Error::NoKey => f.write_str("encrypted, no key"),
             Error::NotDir => f.write_str("not a directory"),
             Error::Invalid => f.write_str("invalid argument"),
+            Error::IsDir => f.write_str("is a directory"),
+            Error::Exists => f.write_str("name exists"),
+            Error::NotEmpty => f.write_str("directory not empty"),
+            Error::NoSpace => f.write_str("no space left"),
+            Error::NameTooLong => f.write_str("name too long"),
+            Error::FileTooBig => f.write_str("file too large"),
+            Error::TooManyLinks => f.write_str("too many links"),
+            Error::Perm => f.write_str("not permitted"),
+            Error::NoData => f.write_str("no such attribute"),
+            Error::ReadOnly => f.write_str("the volume takes no changes"),
+            Error::TxFull => f.write_str("transaction full"),
         }
     }
 }

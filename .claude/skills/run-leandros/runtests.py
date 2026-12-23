@@ -35,6 +35,7 @@ Options:
                              fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
                              ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
+                             ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
                              ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
@@ -532,6 +533,7 @@ ALONENEW = [
                 "host:fatrwtest.py",
                 "host:fatmodtest.py",
                 "host:ext4rotest.py",
+                "host:ext4rwtest.py",
                 "host:ext4modtest.py",
                 "host:v6injecttest.py",
 ]
@@ -967,6 +969,8 @@ SUITES = {
     "fatmod": ["host:fatmodtest.py"],
     # read-only ext4, ext3 and ext2 on volumes the guest makes itself (mke2fs, debugfs, e2fsck): content, log replay, refusals, fence, 200x mount.
     "ext4ro": ["host:ext4rotest.py"],
+    # ext4 mounted read-write (ext4.rw=1): file operations, big directories, ACLs, full volume, remount, power cut; e2fsck is the judge.
+    "ext4rw": ["host:ext4rwtest.py"],
     # the same types as the loadable module ext4.ko (private EXT4_FS=m variant), then ext4ro under =m.
     "ext4mod": ["host:ext4modtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
@@ -1296,6 +1300,7 @@ HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
 HOST_TIMEOUTS["ext4rotest.py"] = 3600
+HOST_TIMEOUTS["ext4rwtest.py"] = 3600
 HOST_TIMEOUTS["ext4modtest.py"] = 7200
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 

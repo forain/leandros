@@ -3,8 +3,8 @@
 //! Metadata (descriptors, inodes, directory, extent and attribute blocks) goes through a bounded cache of 4 KiB chunks
 //! (direct mapped, allocated once at mount with `try_reserve`, dropped by `drop_caches`). Reads of 8 KiB and more bypass it:
 //! the unaligned head and tail go through the cache, the aligned middle goes to the device. File data arrives as one buffer
-//! per extent, sized by the shared file map's read-ahead window; there is no read-ahead here. Nothing here writes: the
-//! block layer's write calls are not named in this crate.
+//! per extent, sized by the shared file map's read-ahead window; there is no read-ahead here. A read-write mount
+//! (kernel build only) writes through [`Blk::write`], which drops the cached copies of what it wrote.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -19,12 +19,16 @@ pub const CH: usize = 4096;
 const DIRECT_MAX: usize = 1 << 20;
 
 struct Chunks {
+    /// Moves with every write: a read that began before must not fill the cache.
+    gen: u64,
     tags: Vec<u64>,
     data: Vec<u8>,
 }
 
 pub struct Blk {
     dev: usize,
+    #[cfg(feature = "kernel")]
+    ss: u64,
     len: u64,
     chunks: Mutex<Chunks>,
     pub hits: AtomicU64,
@@ -53,8 +57,10 @@ impl Blk {
                 data.resize(slots * CH, 0);
                 return Ok(Blk {
                     dev,
+                    #[cfg(feature = "kernel")]
+                    ss,
                     len: bytes / ss * ss,
-                    chunks: Mutex::new(Chunks { tags, data }),
+                    chunks: Mutex::new(Chunks { tags, data, gen: 0 }),
                     hits: AtomicU64::new(0),
                     misses: AtomicU64::new(0),
                 });
@@ -79,7 +85,7 @@ impl Blk {
     }
 
     fn chunk(&self, ci: u64, inoff: usize, out: &mut [u8]) -> Result<()> {
-        {
+        let gen = {
             let c = self.chunks.lock();
             let s = slot(ci, c.tags.len());
             if c.tags.get(s) == Some(&ci) {
@@ -88,7 +94,8 @@ impl Blk {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-        }
+            c.gen
+        };
         let base = ci * CH as u64;
         let l = self.len.checked_sub(base).ok_or(Error::Io)?.min(CH as u64) as usize;
         let mut tmp: Vec<u8> = Vec::new();
@@ -100,12 +107,42 @@ impl Blk {
         self.misses.fetch_add(1, Ordering::Relaxed);
         out.copy_from_slice(tmp.get(inoff..inoff + out.len()).ok_or(Error::Io)?);
         let mut c = self.chunks.lock();
+        if c.gen != gen {
+            return Ok(());
+        }
         let s = slot(ci, c.tags.len());
         if let Some(d) = c.data.get_mut(s * CH..(s + 1) * CH) {
             d.copy_from_slice(&tmp);
             c.tags[s] = ci;
         }
         Ok(())
+    }
+
+    /// Write whole sectors as the owner of the device's write fence.
+    #[cfg(feature = "kernel")]
+    pub fn write(&self, off: u64, buf: &[u8], owner: &kenv::FenceOwner) -> Result<()> {
+        let end = off.checked_add(buf.len() as u64).filter(|e| *e <= self.len).ok_or(Error::Io)?;
+        if off % self.ss != 0 || end % self.ss != 0 {
+            return Err(Error::Io);
+        }
+        let mut ok = true;
+        for (i, part) in buf.chunks(DIRECT_MAX).enumerate() {
+            ok = ok && kenv::blk_write(self.dev, off + (i * DIRECT_MAX) as u64, part, owner);
+        }
+        // whatever the outcome, the cached copies can no longer be trusted
+        let mut c = self.chunks.lock();
+        c.gen = c.gen.wrapping_add(1);
+        let n = c.tags.len();
+        for ci in off / CH as u64..end.div_ceil(CH as u64) {
+            if let Some(t) = c.tags.get_mut(slot(ci, n)).filter(|t| **t == ci) {
+                *t = u64::MAX;
+            }
+        }
+        if ok { Ok(()) } else { Err(Error::Io) }
+    }
+    #[cfg(feature = "kernel")]
+    pub fn flush(&self) -> Result<()> {
+        if kenv::blk_flush(self.dev) { Ok(()) } else { Err(Error::Io) }
     }
 
     fn read_small(&self, mut off: u64, mut buf: &mut [u8]) -> Result<()> {

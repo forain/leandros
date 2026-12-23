@@ -191,7 +191,9 @@ dependencies = [
  "kmod-fs",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
+ "xattr",
 ]
 
 [[package]]
@@ -223,6 +225,7 @@ dependencies = [
  "kmod-fs",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
 ]
 

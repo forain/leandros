@@ -58,6 +58,12 @@ pub struct Inode {
 impl Inode {
     /// Parse the `inode_size` bytes `b` of inode `ino`.
     pub fn parse(sb: &Super, ino: u32, b: &[u8]) -> Result<Inode> {
+        let ip = Inode::parse_any(sb, ino, b)?;
+        if ip.nlink == 0 { Err(Error::Stale) } else { Ok(ip) }
+    }
+
+    /// `parse` that also takes an inode without links (an unlinked file that is still open).
+    pub(crate) fn parse_any(sb: &Super, ino: u32, b: &[u8]) -> Result<Inode> {
         let large = b.len() > 128;
         let extra = if large { le16(b, 0x80)? as usize } else { 0 };
         let mode = le16(b, 0)?;
@@ -88,7 +94,7 @@ impl Inode {
                 return Err(Error::BadCrc("inode"));
             }
         }
-        if nlink == 0 || mode == 0 {
+        if mode == 0 {
             return Err(Error::Stale);
         }
         let flags = le32(b, 0x20)?;

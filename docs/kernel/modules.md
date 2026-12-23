@@ -194,7 +194,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 ## ext4 as ext4.kmod
 
-`EXT4_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_EXT4_FS=m` builds `modules/ext4` (slots 524-531) from the same `servers/ext4` crate as the built-in server, with the same small `kenv.rs` seam as FAT. One module registers `ext4`, `ext3` and `ext2` (aliases `fs ext4`, `fs ext3`, `fs ext2`), all `RDONLY_ONLY`; `rmmod ext4` is EBUSY while a volume is mounted. Test: `runtests --suite ext4mod`.
+`EXT4_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_EXT4_FS=m` builds `modules/ext4` (slots 524-531) from the same `servers/ext4` crate as the built-in server, with the same small `kenv.rs` seam as FAT. One module registers `ext4`, `ext3` and `ext2` (aliases `fs ext4`, `fs ext3`, `fs ext2`), all `RDONLY_ONLY` (`ext4.rw=1` needs the built-in server); `rmmod ext4` is EBUSY while a volume is mounted. Test: `runtests --suite ext4mod`.
 
 ## Unloading modules
 

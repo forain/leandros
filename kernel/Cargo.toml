@@ -102,7 +102,7 @@ mod-xfs-fs = []
 # FAT12/16/32 (vfat) and exFAT; read-write with fat.rw=1. CONFIG_FAT_FS=y; =m builds modules/fat instead (mod-fat-fs).
 drv-fat-fs = ["dep:fat-server"]
 mod-fat-fs = []
-# ext4, ext3 and ext2, read-only. CONFIG_EXT4_FS=y; =m builds modules/ext4 instead (mod-ext4-fs).
+# ext4, ext3 and ext2, read-only unless ext4.rw=1 is on the command line. CONFIG_EXT4_FS=y; =m builds modules/ext4 instead (mod-ext4-fs).
 drv-ext4-fs = ["dep:ext4-server"]
 mod-ext4-fs = []
 # FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.

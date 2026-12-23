@@ -9,7 +9,7 @@ LeandrOS stores its root and data volumes on a real, read-write **F2FS** impleme
 | `f2fs` | `/`, `/home` | a block device (virtio-blk, USB mass storage, or SD on the Raspberry Pi) — real persistent storage | `servers/f2fs`, one instance per volume, answered through [fscore](fscore.md) by default |
 | `xfs` | any mount point (`mount -t xfs`) | a block device; read-only (log replayed in memory); read-write only with `xfs.rw=1` on a volume that passes the gate ([below](#xfs)), setattr only so far | `servers/xfs` on fscore; optional module ([below](#xfs)) |
 | `vfat`, `exfat` | any mount point (`mount -t vfat`, `mount -t exfat`) | a block device; read-only (the device is never written, not even the dirty flag); read-write only with `fat.rw=1` ([below](#fat)) | `servers/fat` on fscore (FAT12/16/32 and exFAT, one `fat.ko`); built in by default (`CONFIG_FAT_FS=y`), loadable with `=m` |
-| `ext4`, `ext3`, `ext2` | any mount point (`mount -t ext4`, `-t ext3`, `-t ext2`) | a block device; **read-only only**, a log that needs recovery is replayed in memory, the device is never written ([below](#ext4-ext3-ext2)) | `servers/ext4` on fscore (one `ext4.ko` for the three types); built in by default (`CONFIG_EXT4_FS=y`), loadable with `=m` |
+| `ext4`, `ext3`, `ext2` | any mount point (`mount -t ext4`, `-t ext3`, `-t ext2`) | a block device; read-only (a log that needs recovery is replayed in memory, the device is never written); `ext4` read-write only with `ext4.rw=1` ([below](#ext4-ext3-ext2)) | `servers/ext4` on fscore (one `ext4.ko` for the three types); built in by default (`CONFIG_EXT4_FS=y`), loadable with `=m` |
 | `overlay` | any mount point | stacked mounts (`lowerdir`, `upperdir`, `workdir`) | `servers/overlay` on fscore; optional module ([below](#overlayfs)) |
 | FUSE | any mount point | a userspace daemon on `/dev/fuse` | `servers/fuse` on fscore; optional module |
 | `tmpfs` | `/tmp`, `/dev/shm`, `/run/user` (and `/run/user/<uid>`) | anonymous memory, page-shared across processes | `servers/memfs` on fscore, one hidden superblock per mount ([vfs.md](vfs.md#tmpfs)) |
@@ -142,6 +142,7 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served tmpfs, `/proc` arms |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=`, `xfs.rw=`, `xfs.rw_uuid=` | `0`, `recover`, `8`, `0`, none | see [xfs](#xfs) |
 | `fat.rw=` | `0` | `1`: `vfat` and `exfat` may be mounted read-write, see [FAT](#fat) |
+| `ext4.rw=` | `0` | `1`: `ext4` may be mounted read-write, see [ext4](#writing-to-ext4) |
 | `pcache=0` | on | no page cache for `read(2)`; mappings cache only for their lifetime. See [memory.md](../kernel/memory.md#the-unified-page-cache) |
 | `pcache.max_mb=N` | half of RAM | page-cache cap |
 | `usbms.wryield=0` | on | one FIFO disk queue instead of reads-first ([pc.md](../hardware/pc.md#reads-before-writes-and-the-slow-stick-emulation)) |
@@ -193,7 +194,7 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 
 ## ext4, ext3, ext2
 
-`servers/ext4` reads Linux volumes on fscore, on top of `lib/ext4-core`, and mounts them **read-only** only, in the way of [FAT](#fat): the types carry `RDONLY_ONLY` (a read-write request answers `EROFS` and `mount` retries read-only), the device is fenced against every writer while mounted, and the server has no write call. The three types share one module, `ext4.ko` (`CONFIG_EXT4_FS`, default `y`). `ext4` mounts all three formats; `ext3` and `ext2` refuse volumes with incompatible features those formats do not have, as on Linux.
+`servers/ext4` reads Linux volumes on fscore, on top of `lib/ext4-core`, and mounts them **read-only** by default, in the way of [FAT](#fat): the types carry `RDONLY_ONLY` (a read-write request answers `EROFS` and `mount` retries read-only), and the device is fenced against every writer while mounted; writing is [below](#writing-to-ext4). The three types share one module, `ext4.ko` (`CONFIG_EXT4_FS`, default `y`). `ext4` mounts all three formats; `ext3` and `ext2` refuse volumes with incompatible features those formats do not have, as on Linux.
 
 - **Format**: extent trees and ext2/3 block maps, linear, hashed (half MD4, TEA, legacy; signed and unsigned) and inline directories, inline files, short and long symbolic links, 64-bit layout, `meta_bg`, `flex_bg`, `bigalloc`, `large_dir`, block sizes 1 to 64 KiB, inodes from 128 bytes, times to 2446 with nanoseconds. Unwritten extents read as zeros; `SEEK_DATA`/`SEEK_HOLE` follow the map.
 - **Refused**: compression, `dirdata`, case-insensitive volumes (`casefold`: their lookups need the Unicode tables), external journal devices, every unknown incompatible feature bit, and a file system larger than its device. Unknown read-only-compatible bits are logged and do not stop a read-only mount (that is their definition). On volumes with `encrypt`, encrypted files and directories show their attributes and answer `ENOKEY` for content, names and link targets. fs-verity files are read without checking their hash tree.
@@ -202,7 +203,17 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 - **Attributes**: `user.`, `trusted.`, `security.` and POSIX ACLs, from the inode, the attribute block and value inodes (`ea_inode`). The immutable and append-only flags reach the generic layer.
 - **Mount options**: `noload`, `norecovery`, `noacl`, `nouser_xattr`, `minixdf`; the other Linux options are checked and have no effect on a read-only mount. Unknown ones are `EINVAL`.
 - **Tests**: `cargo test -p ext4-core --target x86_64-unknown-linux-gnu` (images the tests write themselves, random damage, and with e2fsprogs installed a matrix of mke2fs feature sets, hashed directories of 20 000 names and logs written by debugfs against e2fsck's recovery); suites `ext4ro` and `ext4mod`.
-- **Not there yet**: any write.
+
+### Writing to ext4
+
+`ext4.rw=1` on the kernel command line allows read-write mounts with `-t ext4` in the built-in server (`ext4.ko` has no block writes). The writer is `ext4_core::rw`, `servers/ext4/src/rwfs.rs` connects it to fscore; the mount owns the device's write fence.
+
+- **Which volumes.** An allow list of features: an internal journal of at least 1024 blocks, extents, `filetype`, `large_file`, blocks of 1 to 4 KiB; also `64bit`, `flex_bg`, `meta_bg`, `metadata_csum`, `metadata_csum_seed`, `uninit_bg`, `dir_index`, `dir_nlink`, `extra_isize`, `huge_file`, `resize_inode`, `sparse_super2`, `orphan_file`. Any other bit, a volume marked as damaged, unfinished entries in the orphan *file*, or `noload` answers `EROFS` before anything is written. What `mkfs.ext4` makes by default is accepted.
+- **Journal.** Every change of metadata goes through a jbd2 transaction in Linux's format (checksums version 3 with `metadata_csum`), committed by the flusher every few seconds, on `fsync`, `sync`, unmount and when it is a quarter of the journal. A log that needs recovery is replayed home before the first other write, then the orphan list is worked off. A crash leaves the state of some moment after the last commit, and Linux or `e2fsck` can recover it as well.
+- **Data** does not go through the journal. A write gets blocks marked as unwritten (`ENOSPC` comes from `write`), the write-back fills them and only then marks them as data and moves the size on disk, so no crash shows old contents of the disk. There is no delayed allocation. Freed blocks are used again only after the commit that freed them.
+- **Damage** (a bad checksum, a bitmap that does not fit its counter, a block of the volume's own structures in a file) or a failed write stops all writing: further changes get `EROFS`, and the journal notes the error, so that the next mount asks for `e2fsck`.
+- **Not there yet**: new blocks in files with an ext2/3 block map (`EOPNOTSUPP`; overwriting, truncating and removing them works), volumes without a journal, `bigalloc`, `inline_data`, `ea_inode`, `large_dir`, `quota`, `project`, `encrypt`, `verity`, `casefold`, `mmp`, `fast_commit`, `O_TMPFILE`, `RENAME_WHITEOUT`, hole punching, `discard`, and changing file flags (`chattr`). `atime` follows the generic rules of the mount.
+- **Tests**: `cargo test -p ext4-core --test write` (random operations against a model, power cuts at every point with loss of what was not flushed, full volume, failing device; `e2fsck -fn` judges every image, and its recovery must equal ours) and suite `ext4rw`.
 
 ## xfs
 

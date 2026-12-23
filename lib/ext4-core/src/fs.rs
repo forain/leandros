@@ -116,8 +116,8 @@ impl<D: BlockDev> Fs<D> {
         self.sb.parse_desc(g, d)
     }
 
-    /// Any inode, reserved ones included.
-    pub(crate) fn inode_any(&self, ino: u32) -> Result<Inode> {
+    /// (block, offset in it) of an inode whose slot is in use.
+    pub(crate) fn inode_pos(&self, ino: u32) -> Result<(u64, usize)> {
         if ino == 0 || ino > self.sb.inodes_count {
             return Err(Error::Stale);
         }
@@ -126,10 +126,20 @@ impl<D: BlockDev> Fs<D> {
         if gd.flags & BG_INODE_UNINIT != 0 || i >= self.sb.inodes_per_group.saturating_sub(gd.itable_unused) {
             return Err(Error::Stale);
         }
-        let mut b = zeroed(self.sb.inode_size as usize)?;
-        self.read_bytes((gd.inode_table << self.sb.block_bits) + i as u64 * self.sb.inode_size as u64, &mut b)?;
-        Inode::parse(&self.sb, ino, &b)
+        let at = i as u64 * self.sb.inode_size as u64;
+        Ok((gd.inode_table + (at >> self.sb.block_bits), at as usize & (self.sb.block_size() - 1)))
     }
+
+    /// The stored bytes of an inode.
+    pub(crate) fn inode_bytes(&self, ino: u32) -> Result<Vec<u8>> {
+        let (blk, off) = self.inode_pos(ino)?;
+        let mut b = zeroed(self.sb.inode_size as usize)?;
+        self.read_bytes((blk << self.sb.block_bits) + off as u64, &mut b)?;
+        Ok(b)
+    }
+
+    /// Any inode, reserved ones included.
+    pub(crate) fn inode_any(&self, ino: u32) -> Result<Inode> { Inode::parse(&self.sb, ino, &self.inode_bytes(ino)?) }
 
     /// An inode a directory may name: the root or a user inode.
     pub fn inode(&self, ino: u32) -> Result<Inode> {
@@ -271,7 +281,7 @@ impl<D: BlockDev> Fs<D> {
     pub fn dev(&self) -> &D { &self.dev }
 }
 
-fn read_sb(read: impl FnOnce(u64, &mut [u8]) -> Result<()>, dev_bytes: u64) -> Result<Super> {
+pub(crate) fn read_sb(read: impl FnOnce(u64, &mut [u8]) -> Result<()>, dev_bytes: u64) -> Result<Super> {
     if dev_bytes < SB_OFFSET + SB_SIZE as u64 {
         return Err(Error::NotExt);
     }

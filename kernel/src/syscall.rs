@@ -11944,16 +11944,17 @@ pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
 #[cfg(feature = "drv-fat-fs")]
 fn fat_rw() -> bool { boot_flag("fat.rw=1") }
 /// Is `word` on the kernel command line?
-#[cfg(feature = "drv-fat-fs")]
+#[cfg(any(feature = "drv-fat-fs", feature = "drv-ext4-fs"))]
 fn boot_flag(word: &str) -> bool { crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == word) }
 
-/// `ext4` / `ext3` / `ext2` built into the kernel (CONFIG_EXT4_FS=y), mounted like the FAT types above.
+/// `ext4` / `ext3` / `ext2` built into the kernel (CONFIG_EXT4_FS=y), mounted like the FAT types above. With `ext4.rw=1` on the kernel command
+/// line an `ext4` read-write request is served too.
 #[cfg(feature = "drv-ext4-fs")]
 pub(crate) fn mount_ext(c: &MountCall<'_>) -> isize {
     use ext4_server::ExtType;
     let fst = match c.fstype { "ext4" => &ExtType::EXT4, "ext3" => &ExtType::EXT3, "ext2" => &ExtType::EXT2, _ => return -19 };
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, fst, None)
+    mount_fstype(c, &ty, fst, (c.fstype == "ext4" && boot_flag("ext4.rw=1")).then_some(&ext4_server::get_tree_rw))
 }
 
 /// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
