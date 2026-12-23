@@ -8,11 +8,12 @@
 //!   unmounted and mounted again, and then it must work.
 //! `rerrdata DIR`: a file with an unreadable data block: EIO for that read and that write, the volume stays writable.
 //! `rerrrecs DIR`: files in a checkpoint, then files that only an fsync made durable. The host kills the machine.
-//! `rerrmount DIR DEV f2fsmeta|f2fshome all|home|count`: mount(2) with exactly the N-th read (or write of the journal replay)
+//! `rerrmount DIR DEV f2fsmeta|f2fshome all|home|count|linux`: mount(2) with exactly the N-th read (or write of the journal replay)
 //!   failing. It must succeed, read-write or, when it lost a block it needs, read-only; then a change is EROFS and so is
 //!   `remount,rw`. The volume keeps everything: `all` (first with `-o ro`, which may write nothing, then read-write from the last
 //!   read to the first) and `home` find every file of `rerrrecs` at the end, `count` (a volume Linux made: the mount counts
-//!   reservations in all its nodes) those of `rerrops`.
+//!   reservations in all its nodes) those of `rerrops`. `linux`: the volume Linux left after a crash. Read-only mounts show the files
+//!   of its last checkpoint and cannot be remounted read-write; the first writable mount has the fsynced files as well.
 //! `rerrcheck DIR`: the files of `rerrrecs` are there.
 
 use leandros_libc::*;
@@ -297,7 +298,7 @@ pub unsafe fn check(dir: &[u8]) -> i32 {
 }
 
 /// One mount with the `n`-th `site` failing. Some((a failure hit it, it is writable)); it is unmounted again.
-unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, content: unsafe fn(&[u8]) -> bool) -> Option<(bool, bool)> {
+unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, linux: bool, content: unsafe fn(&[u8], bool) -> bool) -> Option<(bool, bool)> {
     let (mut d, mut v) = ([0u8; 256], [0u8; 64]);
     d[..dir.len()].copy_from_slice(dir);
     v[..dev.len()].copy_from_slice(dev);
@@ -320,9 +321,9 @@ unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, content
             if ro { why = b"a read-only mount takes a file"; }
         } else if get_errno() != 30 { why = b"create is not EROFS"; }
         else if !ro && !hit { why = b"read-only without a failure"; }
-        else if !ro && mnt(32) != 30 { why = b"remount,rw is not EROFS"; } // MS_REMOUNT
+        else if (!ro || linux) && mnt(32) != 30 { why = b"remount,rw is not EROFS"; } // MS_REMOUNT
         // The failure was a single one: the mount that shows what is left finds everything.
-        if why.is_empty() && !ro && !content(dir) { why = b"wrong files"; }
+        if why.is_empty() && !ro && !content(dir, rw) { why = b"wrong files"; }
         if umount2(d.as_ptr(), 0) != 0 { why = b"umount"; }
     }
     if why.is_empty() { return Some((hit, rw)); }
@@ -331,27 +332,31 @@ unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, content
     None
 }
 
-unsafe fn recs_there(dir: &[u8]) -> bool { (0..RECS).all(|i| same(&P::new(dir, b'g', i), i + 1) && same(&P::new(dir, b'h', i), i + 2)) }
-unsafe fn ops_there(dir: &[u8]) -> bool { (0..OPS).all(|i| same(&P::new(dir, b'k', i), 20 + i)) }
+unsafe fn recs_there(dir: &[u8], _rw: bool) -> bool { (0..RECS).all(|i| same(&P::new(dir, b'g', i), i + 1) && same(&P::new(dir, b'h', i), i + 2)) }
+unsafe fn linux_there(dir: &[u8], rw: bool) -> bool { (0..RECS).all(|i| same(&P::new(dir, b'g', i), i + 1) && (!rw || same(&P::new(dir, b'h', i), i + 2))) }
+unsafe fn ops_there(dir: &[u8], _rw: bool) -> bool { (0..OPS).all(|i| same(&P::new(dir, b'k', i), 20 + i)) }
 
 pub unsafe fn mounts(dir: &[u8], dev: &[u8], site: &[u8], how: &[u8]) -> i32 {
     if dir.len() > 200 || dev.len() > 60 || site.len() > 30 { return 2; }
-    let content: unsafe fn(&[u8]) -> bool = if how == b"count" { ops_there } else { recs_there };
+    let linux = how == b"linux";
+    let content: unsafe fn(&[u8], bool) -> bool = match how { b"count" => ops_there, b"linux" => linux_there, _ => recs_there };
     let (mut hits, mut still, mut top) = (0u64, 0u64, 0usize); // mounts with a failure, those of them that were writable
-    if how == b"all" {
+    if how == b"all" || linux {
         for n in 1..=999 {
-            let Some((hit, _)) = round(dir, dev, site, n, true, content) else { return 1 };
+            let Some((hit, _)) = round(dir, dev, site, n, true, linux, content) else { return 1 };
             if !hit { break; }
             top = n;
         }
+    }
+    if how == b"all" {
         // The late reads first: a mount that is writable uses up what there is to recover.
         for n in (1..=top).rev() {
-            let Some((hit, rw)) = round(dir, dev, site, n, false, content) else { return 1 };
+            let Some((hit, rw)) = round(dir, dev, site, n, false, linux, content) else { return 1 };
             hits += hit as u64; still += (hit && rw) as u64;
         }
     } else {
         for n in 1..=999 {
-            let Some((hit, rw)) = round(dir, dev, site, n, false, content) else { return 1 };
+            let Some((hit, rw)) = round(dir, dev, site, n, false, linux, content) else { return 1 };
             if !hit { break; }
             hits += 1; still += rw as u64;
         }
@@ -360,7 +365,7 @@ pub unsafe fn mounts(dir: &[u8], dev: &[u8], site: &[u8], how: &[u8]) -> i32 {
     let ok = hits != 0 && match how { b"home" => still == 0, b"count" => still != 0 && still != hits, _ => still != hits };
     say(&[b"RERR mount ", if ok { b"PASS " } else { b"FAIL not the failures expected " }, site, b" (mounts with a failure "]);
     out_dec(hits); out(b", writable "); out_dec(still); out(b", -o ro "); out_dec(top as u64); out(b")\n");
-    let Some((_, rw)) = round(dir, dev, site, 0, false, content) else { return 1 };
+    let Some((_, rw)) = round(dir, dev, site, 0, false, linux, content) else { return 1 };
     say(&[b"RERR check ", if ok && rw { b"PASS\n" } else { b"FAIL\n" }]);
     !(ok && rw) as i32
 }

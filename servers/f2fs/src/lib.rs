@@ -1786,7 +1786,8 @@ struct MountState {
     /// More reservations were released than `reserved_blocks` held: the count (so its seed, the
     /// checkpoint's) was too low. The mount and the remount rw walk the NAT then.
     resv_bad: bool,
-    /// Read-only because a block the mount needs is lost (`mount_with_pinned`): no remount rw.
+    /// Read-only for good: a block the mount needs is lost, or a checkpoint of ours would drop something of Linux's or of a newer
+    /// kernel's (`mount_with_pinned`). No remount rw.
     salvage: bool,
     /// Mount-time roll-forward: restoring a fsynced file's name may take a block although the
     /// resurrected reservations fill the volume (the checkpoint's files plus the replayed ones).
@@ -4428,8 +4429,8 @@ fn cp_sig_foreign(b: &[u8; BLOCK_SIZE]) -> bool {
 /// carries an FSYNC or DENT mark; its nodes up to the last marked one are
 /// replayed. Returns those nodes in chain order, or None when the chain holds
 /// something this mount cannot replay (nodes below the first indirect level,
-/// a corrupt footer, I/O error): the volume then stays read-only.
-fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32) -> Option<alloc::vec::Vec<durable::LxChain>> {
+/// a corrupt footer, I/O error (`lost`)): the volume then stays read-only.
+fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32, lost: &mut bool) -> Option<alloc::vec::Vec<durable::LxChain>> {
     let seg = r32(cp, CP_CUR_NODE_SEGNO + 4) as u64;
     let off = r16(cp, CP_CUR_NODE_BLKOFF + 2) as u64;
     let bps = sb.blocks_per_seg as u64;
@@ -4449,7 +4450,7 @@ fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32) -> Op
     let mut b = [0u8; BLOCK_SIZE];
     while addr >= main && addr < end {
         if all.len() > 100_000 { return None; }
-        if !mount_read(dev, addr, &mut b) { return None; }
+        if !mount_read(dev, addr, &mut b) { *lost = true; return None; }
         if !cpflags::chain_matches(want, r64(&b, ft + 12), flags) { break; }
         let (nid, ino, fl) = (r32(&b, ft), r32(&b, ft + 4), r32(&b, ft + 8));
         let ofs = fl >> 3;
@@ -4479,7 +4480,10 @@ fn ofs_bad(e: &durable::LxChain) -> bool {
 /// then commits with zero bitmaps. Idempotent: a crash before that commit
 /// leaves the Linux checkpoint newest and this runs again on the same input.
 /// Returns the number of blocks copied plus journal entries applied.
-macro_rules! bail { ($s:literal) => {{ dbg_str(concat!("[F2FS] linux_import gave up at ", $s, "\n")); return None; }} }
+/// `Bad`: a layout it does not know. `Io`: a block could not be read or written; what was written may stay, the next try writes it
+/// again. Read-only it goes on without the block and sets `lost`.
+macro_rules! bail { ($s:literal) => {{ dbg_str(concat!("[F2FS] linux_import gave up at ", $s, "\n")); return Err(durable::JErr::Bad); }} }
+macro_rules! io { ($s:literal) => {{ dbg_str(concat!("[F2FS] linux_import gave up at ", $s, "\n")); return Err(durable::JErr::Io); }} }
 /// Read-only import of a Linux checkpoint (design f2fslxrw S6): the SIT/NAT
 /// blocks `linux_import` patches live here, never on the device. Every cache
 /// fill goes through `ro_overlay_patch`, so an evicted block comes back
@@ -4503,9 +4507,8 @@ fn ro_overlay_patch(dev: usize, blk: u64, buf: &mut [u8]) {
 }
 
 fn ro_overlay_read(dev: usize, blk: u64, b: &mut [u8; BLOCK_SIZE]) -> bool {
-    if !virtio_blk::read_block(dev, blk, b) { return false; }
-    ro_overlay_patch(dev, blk, b);
-    true
+    if let Some(p) = RO_OVERLAY.lock().get(&(dev, blk)) { b.copy_from_slice(&p[..]); return true; }
+    mount_read(dev, blk, b)
 }
 
 /// `b`, the commit block of the pack at `base` on a `big_cp` volume: check its
@@ -4525,11 +4528,13 @@ fn cp_merge_footer(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE])
     Ok(true)
 }
 
-fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool) -> Option<usize> {
+fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, lost: &mut bool) -> Result<usize, durable::JErr> {
     // ro: the patched SIT/NAT blocks go to the RO_OVERLAY (read back by every
     // cache fill, never written); the device is not written at all.
     if ro { ro_overlay_clear(dev); }
-    let rd = |a: u64, b: &mut [u8; BLOCK_SIZE]| if ro { ro_overlay_read(dev, a, b) } else { virtio_blk::read_block(dev, a, b) };
+    // A block that cannot be read: a read-only mount goes on without what it holds, the caller tells and stays read-only.
+    macro_rules! miss { ($s:literal) => {{ if !ro { io!($s); } dbg_str(concat!("[F2FS] linux_import: lost ", $s, "\n")); *lost = true; }} }
+    let rd = |a: u64, b: &mut [u8; BLOCK_SIZE]| if ro { ro_overlay_read(dev, a, b) } else { mount_read(dev, a, b) };
     let wr = |a: u64, b: &[u8; BLOCK_SIZE]| if ro { ro_overlay_put(dev, a, b); true } else { virtio_blk::write_block(dev, a, b) };
     let bps = sb.blocks_per_seg as u64;
     let flags = r32(cp, CP_CKPT_FLAGS);
@@ -4542,12 +4547,14 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     if payload > 0 {
         if CP_VER_BITMAP + nat_sz > durable::CP_CRC_OFF || sit_sz > payload * BLOCK_SIZE { bail!("bitmap-layout"); }
     } else if CP_VER_BITMAP + sit_sz + nat_sz > durable::CP_CRC_OFF { bail!("bitmap-layout"); }
-    let mut sit_bm = alloc::vec![0u8; sit_sz];
+    // All the memory before the first write: the bitmap, the payload it comes from, the summary of one segment.
+    let (Some(mut sit_bm), Some(mut pb), Some(mut ents)) = (zeroed::<u8>(sit_sz), zeroed::<u8>(payload * BLOCK_SIZE), zeroed::<u8>(bps as usize * SSA_ENTRY)) else {
+        return Err(durable::JErr::NoMem);
+    };
     if payload > 0 {
-        let mut pb = alloc::vec![0u8; payload * BLOCK_SIZE];
         for k in 0..payload {
             let mut one = [0u8; BLOCK_SIZE];
-            if !virtio_blk::read_block(dev, cp_addr + 1 + k as u64, &mut one) { bail!("payload-read"); }
+            if !mount_read(dev, cp_addr + 1 + k as u64, &mut one) { miss!("payload-read"); one.fill(0); }
             pb[k * BLOCK_SIZE..(k + 1) * BLOCK_SIZE].copy_from_slice(&one);
         }
         sit_bm.copy_from_slice(&pb[..sit_sz]);
@@ -4571,14 +4578,19 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     for i in 0..(sit_sz * 8).min(sit_half as usize) {
         if !sbit(i) { continue; }
         let a = sb.sit_addr(i as u32) as u64;
-        if !copy(a + sit_half, a, &mut blk) { bail!("sit-copy"); }
+        if !copy(a + sit_half, a, &mut blk) { miss!("sit-copy"); continue; }
         n += 1;
     }
     let nat_half = (sb.seg_cnt_nat / 2) as u64 * bps;
     for i in 0..(nat_sz * 8).min(nat_half as usize) {
         if !bit(nat_off, i) { continue; }
         let a = sb.nat_addr(i as u32) as u64;
-        if !copy(a + bps, a, &mut blk) { bail!("nat-copy"); }
+        if !copy(a + bps, a, &mut blk) {
+            // Read-only: the other copy is older, and its addresses may hold other files' blocks by now. These files are not found.
+            miss!("nat-copy");
+            ro_overlay_put(dev, a, &[0; BLOCK_SIZE]);
+            continue;
+        }
         n += 1;
     }
     // Journals: compacted (NAT journal, SIT journal, data entries, from
@@ -4591,15 +4603,15 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     let mut nat_j = [0u8; JSZ];
     let mut sit_j = [0u8; JSZ];
     if flags & CP_COMPACT_SUM != 0 {
-        if !virtio_blk::read_block(dev, cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { bail!("compact-read"); }
+        if !mount_read(dev, cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { miss!("compact-read"); blk.fill(0); }
         nat_j.copy_from_slice(&blk[..JSZ]);
         sit_j.copy_from_slice(&blk[JSZ..2 * JSZ]);
     } else {
         let base = if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 };
         if total < base { bail!("short-pack"); } // umount pack: cp + 6 sums + cp copy = 8; sums start at total - 7
-        if !virtio_blk::read_block(dev, cp_addr + total - base, &mut blk) { bail!("hot-sum-read"); }
+        if !mount_read(dev, cp_addr + total - base, &mut blk) { miss!("hot-sum-read"); blk.fill(0); }
         nat_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
-        if !virtio_blk::read_block(dev, cp_addr + total - base + 2, &mut blk) { bail!("cold-sum-read"); }
+        if !mount_read(dev, cp_addr + total - base + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
         sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
     }
     let n_nats = (r16(&nat_j, 0) as usize).min((JSZ - 2) / 13);
@@ -4609,9 +4621,9 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         if nid as u64 >= nat_half * NAT_ENTRY_PER_BLK as u64 { bail!("nat-nid-range"); }
         let a = sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as u64;
         let o = (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE;
-        if !rd(a, &mut blk) { bail!("nat-read"); }
+        if !rd(a, &mut blk) { miss!("nat-read"); continue; }
         blk[o..o + NAT_ENTRY_SIZE].copy_from_slice(&nat_j[e + 4..e + 4 + NAT_ENTRY_SIZE]);
-        if !wr(a, &blk) { bail!("nat-write"); }
+        if !wr(a, &blk) { io!("nat-write"); }
         n += 1;
     }
     let n_sits = (r16(&sit_j, 0) as usize).min((JSZ - 2) / (4 + SIT_ENTRY_SIZE));
@@ -4621,9 +4633,9 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         if seg >= sb.seg_cnt_main { bail!("sit-seg-range"); }
         let a = sb.sit_addr(seg / SIT_PER_BLK as u32) as u64;
         let o = (seg % SIT_PER_BLK as u32) as usize * SIT_ENTRY_SIZE;
-        if !rd(a, &mut blk) { bail!("sit-read"); }
+        if !rd(a, &mut blk) { miss!("sit-read"); continue; }
         blk[o..o + SIT_ENTRY_SIZE].copy_from_slice(&sit_j[e + 4..e + 4 + SIT_ENTRY_SIZE]);
-        if !wr(a, &blk) { bail!("sit-write"); }
+        if !wr(a, &blk) { io!("sit-write"); }
         n += 1;
     }
     // Linux keeps the summaries of its six open segments only in the
@@ -4648,30 +4660,30 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         if flags & CP_COMPACT_SUM != 0 {
             let mut blkn = cp_addr + r32(cp, CP_START_SUM) as u64;
             let mut off = 2 * JSZ;
-            if !virtio_blk::read_block(dev, blkn, &mut blk) { bail!("compact-read"); }
+            if !mount_read(dev, blkn, &mut blk) { io!("compact-read"); }
             for t in 0..3 {
                 let (_, cnt) = sums(t);
                 let cnt = cnt.min(bps as usize);
-                let mut ents = alloc::vec![0u8; cnt * SSA_ENTRY];
+                ents.fill(0);
                 for j in 0..cnt {
                     ents[j * SSA_ENTRY..(j + 1) * SSA_ENTRY].copy_from_slice(&blk[off..off + SSA_ENTRY]);
                     off += SSA_ENTRY;
                     if off + SSA_ENTRY > SSA_FOOTER {
                         blkn += 1; off = 0;
                         if j + 1 < cnt || t < 2 {
-                            if !virtio_blk::read_block(dev, blkn, &mut blk) { bail!("compact-read"); }
+                            if !mount_read(dev, blkn, &mut blk) { io!("compact-read"); }
                         }
                     }
                 }
-                if !put(t, &ents, cnt) { bail!("ssa-write"); }
+                if !put(t, &ents, cnt) { io!("ssa-write"); }
             }
         } else if total >= if umount { 7 } else { 4 } {
             // A sync checkpoint (no umount flag) holds the three data summaries only.
             let sbase = if umount { 7 } else { 4 };
             for t in 0..3 {
-                if !virtio_blk::read_block(dev, cp_addr + total - sbase + t as u64, &mut blk) { bail!("data-sum-read"); }
+                if !mount_read(dev, cp_addr + total - sbase + t as u64, &mut blk) { io!("data-sum-read"); }
                 let cnt = sums(t).1.min(bps as usize);
-                if !put(t, &blk[..cnt * SSA_ENTRY], cnt) { bail!("ssa-write"); }
+                if !put(t, &blk[..cnt * SSA_ENTRY], cnt) { io!("ssa-write"); }
             }
         }
         if !umount {
@@ -4681,25 +4693,25 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
                 let (seg, cnt) = sums(t);
                 let cnt = cnt.min(bps as usize);
                 if seg >= sb.seg_cnt_main || cnt == 0 { continue; }
-                let mut ents = alloc::vec![0u8; cnt * SSA_ENTRY];
+                ents.fill(0);
                 for j in 0..cnt {
-                    if !rd(sb.main_blkaddr as u64 + seg as u64 * bps + j as u64, &mut blk) { bail!("node-scan"); }
+                    if !rd(sb.main_blkaddr as u64 + seg as u64 * bps + j as u64, &mut blk) { io!("node-scan"); }
                     let nid = footer_nid(&blk);
                     ents[j * SSA_ENTRY..j * SSA_ENTRY + 4].copy_from_slice(&nid.to_le_bytes());
                 }
-                if !put(t, &ents, cnt) { bail!("ssa-write"); }
+                if !put(t, &ents, cnt) { io!("ssa-write"); }
             }
         }
         if umount && total >= 4 {
             for t in 3..6 {
-                if !virtio_blk::read_block(dev, cp_addr + total - 4 + (t - 3) as u64, &mut blk) { bail!("node-sum-read"); }
+                if !mount_read(dev, cp_addr + total - 4 + (t - 3) as u64, &mut blk) { io!("node-sum-read"); }
                 let cnt = sums(t).1.min(bps as usize);
-                if !put(t, &blk[..cnt * SSA_ENTRY], cnt) { bail!("ssa-write"); }
+                if !put(t, &blk[..cnt * SSA_ENTRY], cnt) { io!("ssa-write"); }
             }
         }
     }
-    if !ro && !virtio_blk::flush(dev) { bail!("flush"); }
-    Some(n)
+    if !ro && !virtio_blk::flush(dev) { io!("flush"); }
+    Ok(n)
 }
 
 /// `blk` lies in a node-log segment (SIT type). `last` caches the previous
@@ -8808,7 +8820,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         *shared_out = Some(MountRes::Failed(-5));
         return None;
     }
-    // A block was lost: this mount is read-only and stays so.
+    // A block was lost, or writing would drop something: this mount is read-only and stays so.
     let mut lost = salvage;
     let sb = SbInfo::parse(&block0)?;
     // The legacy LeandrOS-private node layout (volumes made before lane
@@ -8944,6 +8956,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // of them. Their inodes join the reaper list, and the first checkpoint
     // (which never sets CP_ORPHAN_PRESENT) clears the flag as Linux would.
     let mut orphan_unread = false;
+    let mut unread = false; // a block of the orphan list or of Linux's fsync records
     if (if pick1 { foreign1 } else { foreign0 }) && cp.flags & CP_ORPHAN_PRESENT != 0 {
         let pb = if pick1 { &cp_buf1 } else { &cp_buf0 };
         let base = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64 + 1 + sb.cp_payload as u64;
@@ -8951,7 +8964,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         if nblk == 0 || nblk > 512 { orphan_unread = true; }
         let mut ob = [0u8; BLOCK_SIZE];
         for k in 0..nblk.min(512) {
-            if !mount_read(dev_idx, base + k, &mut ob) { orphan_unread = true; break; }
+            if !mount_read(dev_idx, base + k, &mut ob) { orphan_unread = true; unread = true; break; }
             let ec = r32(&ob, 4088) as usize;
             if ec > 1020 { orphan_unread = true; break; }
             for q in 0..ec { cp_orphans.push(r32(&ob, 4 * q)); }
@@ -8985,6 +8998,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     if cpflags::cp_large_nat_bitmap(cp.flags) && !read_only {
         dbg_str("[F2FS] checkpoint uses a large NAT bitmap; mounting read-only\n");
         read_only = true;
+        lost = true;
     }
     if foreign || sb.native {
         let fl = cp.flags;
@@ -8993,7 +9007,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         } else if foreign && fl & CP_UMOUNT_FLAG == 0 && !{
             // Unclean Linux shutdown: fine when the fsync chain (if any) can
             // be rolled forward here, and an orphan checkpoint needs no chain.
-            match linux_chain(dev_idx, &sb, pbuf, fl) {
+            match linux_chain(dev_idx, &sb, pbuf, fl, &mut unread) {
                 Some(c) if !c.is_empty() => { lx_chain = c; true }
                 Some(_) => fl & CP_ORPHAN_PRESENT != 0 && !orphan_unread,
                 None => false,
@@ -9011,7 +9025,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         } else { None };
         if let Some(w) = why {
             dbg_str("[F2FS] Linux volume ("); dbg_str(w); dbg_str("); mounting read-only\n");
+            if unread { mount_lost(dev_idx, "Linux's orphan list or fsync records", LOST_RO); }
             read_only = true;
+            lost = true;
         }
     }
     if sb.native && !NATIVE_IMPORT_SAFE && !read_only {
@@ -9029,19 +9045,31 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             return None;
         }
         let cp_addr = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64;
-        match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only) {
-            Some(n) => { dbg_str("[F2FS] imported a Linux checkpoint: "); dbg_dec(n); dbg_str(" SIT/NAT block(s)/entries"); dbg_str(if read_only { " (read-only, in memory)\n" } else { "\n" }); }
-            None => {
+        let mut miss = false;
+        match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only, &mut miss) {
+            Ok(n) => { dbg_str("[F2FS] imported a Linux checkpoint: "); dbg_dec(n); dbg_str(" SIT/NAT block(s)/entries"); dbg_str(if read_only { " (read-only, in memory)\n" } else { "\n" }); }
+            Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
+            Err(durable::JErr::Io) if !read_only => {
+                mount_lost(dev_idx, "a block of Linux's checkpoint", LOST_RO);
+                *again = true;
+                return None;
+            }
+            Err(_) => {
                 dbg_str("[F2FS] cannot import the Linux checkpoint; not mounting\n");
                 *shared_out = Some(MountRes::Failed(-5));
                 return None;
             }
         }
+        if miss { mount_lost(dev_idx, "a block of Linux's checkpoint", LOST_RO); }
+        // Read-only the import is in memory only (`RO_OVERLAY`), and Linux's fsync records are not applied: a checkpoint of ours on
+        // top would drop both. A new mount imports it on the disk.
+        lost |= read_only;
     }
     let read_only = if unknown != 0 {
         dbg_str("[F2FS] volume uses unknown features (mask ");
         dbg_dec(unknown as usize);
         dbg_str("); mounting read-only\n");
+        lost = true;
         true
     } else { read_only };
     // Linux's f2fs tells a clean volume from one that needs roll-forward
@@ -9618,7 +9646,8 @@ const RO_QUIET_MS: u32 = 10;
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
 /// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
 /// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
-/// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
+/// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`), or -30 (to
+/// read-write: a block could not be read, or only a new mount can write the volume, see `salvage`).
 /// Linux refuses whenever a file is open for writing or mapped shared and writable. We do not: a store that comes
 /// later than [`RO_QUIET_MS`] through such a mapping cannot be written, its fsync/msync reports EIO.
 pub fn remount_by_port(port: u32, ro: bool) -> isize {
@@ -9656,8 +9685,8 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     }
                 } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
                     // Linux-made volume: stays read-only (design f2fslxrw).
-                } else if !ro && ms.read_only && ms.salvage {
-                    dbg_str("[F2FS] remount rw refused: the mount found an unreadable block\n");
+                } else if !ro && ms.read_only && (ms.salvage || io_err(ms.dev)) {
+                    dbg_str("[F2FS] remount rw refused: a block could not be read, or the volume needs a new mount to be writable (see the mount's messages)\n");
                     rc = -30;
                 } else if !ro && ms.read_only {
                     ms.read_only = false;
@@ -9686,6 +9715,11 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                         dbg_str("\n");
                     }
                     if !list.is_empty() { write_checkpoint(ms, false); }
+                    if io_err(ms.dev) {
+                        // A block was lost meanwhile: nothing can be written, so it is not a read-write mount.
+                        ms.read_only = true;
+                        rc = -30;
+                    }
                 }
                 found = true;
                 break;

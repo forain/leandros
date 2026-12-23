@@ -14,6 +14,8 @@ Boot 2:
   home    the same for the writes of the journal replay and its flush: read-only, with all files
   csum    the same for a volume Linux made, whose mount counts the reservations in all nodes: a node it cannot read there
           leaves the mount writable
+  lx      the same for a volume Linux left after a crash, with an orphan and fsync records: read-only mounts cannot be
+          remounted read-write (that would drop them), and the first writable mount has everything
 Then Linux checks every volume: fsck.f2fs clean, and the files are there.
 """
 import hashlib
@@ -35,7 +37,7 @@ import imgclone  # noqa: E402
 import linuxtool  # noqa: E402
 linuxtool.install_infra_hook()
 
-VOLS = ["csum", "meta", "data", "recs", "home"]
+VOLS = ["csum", "meta", "data", "recs", "home", "lx"]
 OPS, RECS, LEN = 14, 12, 3 * 4096 + 2000   # userland/f2fstest/src/rerr.rs
 
 
@@ -48,6 +50,8 @@ def md5(i):
 
 
 def make(vol, img):
+    if vol == "lx":
+        return make_crashed(img)
     if vol != "csum":
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
                        check=True, stdout=subprocess.DEVNULL)
@@ -67,6 +71,37 @@ def make(vol, img):
     m = linuxtool.mount_run(img, "f2fs", script, writable=True)
     if m.rc != 0:
         sys.exit("cannot fill the checksum volume: " + (m.stdout + m.stderr)[-200:])
+
+
+def make_crashed(img):
+    """What a power cut leaves of a volume Linux has mounted: g* and an unlinked open file in the checkpoint, h* only fsynced."""
+    live = img + ".live"
+    for p in (live, img):
+        with open(p, "wb") as f:
+            f.truncate(128 << 20)
+    r = linuxtool.run(["mkfs.f2fs", "-q", "-f", "-l", "rerrlx", live], [live], writable=True)
+    if r.rc != 0:
+        sys.exit("mkfs.f2fs failed: " + (r.stdout + r.stderr)[-200:])
+    one = lambda name, i, how="": f"head -c {LEN} /dev/zero | tr '\\000' '\\{byte(i):03o}' | dd of={name} bs={LEN} iflag=fullblock {how} 2>/dev/null"
+    script = " && ".join(["mkdir -p /mnt/t", "mount -t f2fs /dev/lt0 /mnt/t", "cd /mnt/t"] + [one(f"g{i:02}", i + 1) for i in range(RECS)]
+                         + [one("gone", 9), "exec 5<gone", "rm gone", "sync"] + [one(f"h{i:02}", i + 2, "conv=fsync") for i in range(RECS)]
+                         + ["dd if=/dev/lt0 of=/dev/lt1 bs=1048576 2>/dev/null", "exec 5<&-", "cd /", "umount /mnt/t", "sync"])
+    with linuxtool.Session([live, img], True) as s:
+        rc, _, err = s.sh(script)
+    if rc != 0:
+        sys.exit("cannot make the crashed volume: " + err.decode(errors="replace")[-200:])
+    os.unlink(live)
+    with open(img, "rb") as f:
+        def blk(a):
+            f.seek(a * 4096)
+            return f.read(4096)
+        sb = blk(0)[1024:]
+        cp = struct.unpack_from("<I", sb, 76)[0]
+        pack = struct.unpack_from("<I", sb, 52)[0] // 2 * 512
+        head = max((blk(cp), blk(cp + pack)), key=lambda b: struct.unpack_from("<Q", b, 0)[0])
+        flags = struct.unpack_from("<I", head, 132)[0]
+    if flags & 3 != 2:   # CP_UMOUNT_FLAG, CP_ORPHAN_PRESENT_FLAG
+        sys.exit(f"the crashed volume has checkpoint flags {flags:#x}, not an orphan list without a clean unmount")
 
 
 def wipe_homes(img):
@@ -109,7 +144,7 @@ def linux_check(vol, img):
     want = {"data": {"z00": md5(5), "z01": md5(4)}}.get(vol)
     if vol in ("csum", "meta"):
         want = {f"k{i:02}": md5(20 + i) for i in range(OPS)}
-    elif vol in ("recs", "home"):
+    elif vol in ("recs", "home", "lx"):
         want = {f"g{i:02}": md5(i + 1) for i in range(RECS)} | {f"h{i:02}": md5(i + 2) for i in range(RECS)}
     wrong = sorted(n for n in want if got.get(n) != want[n])
     if wrong:
@@ -162,7 +197,8 @@ def main():
 
     boot()
     for v in VOLS:
-        o = driver.serial_run(f"mkdir -p /mnt/{v} && mount -t f2fs LABEL=rerr{v} /mnt/{v} && grep ' /mnt/{v} ' /proc/mounts", timeout=60 * scale, arch=arch)["output"]
+        # (`lx` stays as Linux left it)
+        o = driver.serial_run(f"mkdir -p /mnt/{v} && mount -t f2fs {'-o ro ' if v == 'lx' else ''}LABEL=rerr{v} /mnt/{v} && grep ' /mnt/{v} ' /proc/mounts", timeout=60 * scale, arch=arch)["output"]
         m = re.search(r"^(/dev/\S+) /mnt/" + v, o, re.M)
         if not m:
             result(v, ["cannot mount: " + o[-200:]])
@@ -173,6 +209,8 @@ def main():
             bad = guest(v, run % "rerrops" + " f2fsicsum", "RERR ops")
         elif v == "meta":
             bad = guest(v, run % "rerrfill" + " && " + run % "rerrops" + " f2fsmeta", "RERR ops")
+        elif v == "lx":
+            bad = []
         elif v == "data":
             bad = guest(v, run % "rerrdata", "RERR data")
         else:
@@ -188,7 +226,7 @@ def main():
     n = wipe_homes(imgs["home"])
     result("wiped homes", [] if n else ["the checkpoint has no journal in its pack"])
     boot()
-    for v, how in (("recs", "f2fsmeta all"), ("home", "f2fshome home"), ("csum", "f2fsmeta count")):
+    for v, how in (("recs", "f2fsmeta all"), ("home", "f2fshome home"), ("csum", "f2fsmeta count"), ("lx", "f2fsmeta linux")):
         if v in dev:
             bad = guest(v, f"mkdir -p /mnt/{v} && /bin/f2fstest rerrmount /mnt/{v} {dev[v]} {how}", "RERR check")
             result(v + " (boot 2)", bad)
