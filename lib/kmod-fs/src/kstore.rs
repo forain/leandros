@@ -18,6 +18,8 @@ impl ModKStore {
     fn has_shrink(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, note_grown_if) + 8 }
     /// The kernel's table has `wb_epoch` and `take_dirty_from`.
     fn has_scan(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, take_dirty_from) + 8 }
+    /// The kernel's table has `copy_raw_nofault`.
+    fn has_nofault(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, copy_raw_nofault) + 8 }
     /// The file is mapped somewhere (true when the kernel cannot say).
     pub fn is_mapped(&self, key: u64) -> bool {
         (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, users) + 8 || (self.ops.users)(key) != 0
@@ -134,6 +136,14 @@ impl PageStore for ModKStore {
     fn now_ns(&self) -> u64 { unsafe { kmod_abi::sys::kapi_monotonic_ns() }.max(1) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }
+    // An older kernel has no such copy: writes and reads go through a buffer then.
+    fn write_pinned(&self) -> bool { self.has_nofault() }
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        if self.has_nofault() { (self.ops.copy_raw_nofault)(dst, src, len) } else { self.copy_from(dst, src, len) }
+    }
+    fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        if self.has_nofault() { (self.ops.copy_raw_nofault)(dst, src, len) } else { len }
+    }
     fn flush(&self, ptr: *mut u8, len: usize) { (self.ops.flush)(ptr, len) }
     fn critical(&self, enter: bool) { (self.ops.critical)(enter as u32) }
 }

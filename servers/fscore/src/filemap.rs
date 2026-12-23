@@ -168,9 +168,12 @@ pub trait PageStore: Sync {
         (0..n).take_while(|&i| self.dirty_at(key, pg + i as u64) == Some(true)).count()
     }
     /// [`copy_to`](Self::copy_to) that never brings a page in, for a caller that holds pins: a thread that sleeps in the fault
-    /// can be removed there with its process, and the pins stay for good. It ends short instead and may report some bytes
-    /// more as not copied than there are.
-    fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { self.copy_to(dst, src, len) }
+    /// can be removed there with its process, and the pins stay for good. It ends short instead (a store that cannot do this
+    /// copies nothing) and may report some bytes more as not copied than there are.
+    fn copy_to_nofault(&self, _dst: *mut u8, _src: *const u8, len: usize) -> usize { len }
+    /// A write to a cached page copies straight into it, pinned, with [`copy_from_nofault`](Self::copy_from_nofault). False:
+    /// it goes through a buffer, for a store with [`write_copy`](Self::write_copy) or one whose copy may sleep.
+    fn write_pinned(&self) -> bool { true }
 }
 
 // ── errseq ────────────────────────────────────────────────────────────────────────────────────
@@ -442,6 +445,8 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut cur = pos;
     let mut frames = [0usize; PIN_RUN];
     let mut pinrun = readpin(fm.policy) && st.pins_cheap();
+    // A page of the reader was absent: from there on nothing is copied to it while pins are held.
+    let mut buffered = false;
     let lim = if pinrun { PIN_RUN } else { 16 };
     let mut retries = 0u32;
     let tail = |cur: u64| (cur - pos) as isize;
@@ -463,7 +468,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
             }
         }
         // Pin no more frames than this read touches (a 4 KiB pread pins one, not 64).
-        let need = (((end - pg * PAGE + PAGE - 1) / PAGE) as usize).min(lim);
+        let need = (((end - pg * PAGE + PAGE - 1) / PAGE) as usize).min(if buffered { BOUNCE / PG + 1 } else { lim });
         match st.pin_run(key, pg, &mut frames[..need]) {
             Run::Hit(n) => {
                 retries = 0;
@@ -476,6 +481,24 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                         end = end.min(size);
                         cur = cur.min(end.max(pos));
                     }
+                }
+                if buffered {
+                    // The same for a store without `read_copy`: into the buffer, the pins go, and then to the reader.
+                    let mut got = 0usize;
+                    for (i, &phys) in frames[..n].iter().enumerate() {
+                        let at = cur + got as u64;
+                        let pend = (pg + i as u64 + 1) * PAGE;
+                        if at >= end || got == buf.len() { break; }
+                        let m = ((end.min(pend) - at) as usize).min(buf.len() - got);
+                        // SAFETY: the frame is pinned; `at` lies in it and `m` ends in it and in `buf`.
+                        unsafe { core::ptr::copy_nonoverlapping(st.page_ptr(phys).add((at % PAGE) as usize) as *const u8, buf[got..].as_mut_ptr(), m); }
+                        got += m;
+                    }
+                    st.unpin(&frames[..n]);
+                    let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, buf.as_ptr(), got);
+                    cur += (got - left) as u64;
+                    if left != 0 { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                    continue;
                 }
                 let mut short = false;
                 let mut i = 0;
@@ -495,12 +518,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                     if left != 0 { short = true; break; }
                 }
                 st.unpin(&frames[..n]);
-                if short {
-                    // A page of the reader is absent: the rest goes through the bounce buffer, where no pin is held.
-                    // (A store without one has tried all it can.)
-                    if st.read_copy(key, cur, &mut []).is_none() { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
-                    pinrun = false;
-                }
+                if short { pinrun = false; buffered = true; }
             }
             Run::Busy => {
                 // Somebody else's fill, for as long as the filesystem likes.
@@ -616,10 +634,11 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
     done as isize
 }
 
-/// A writer's bytes. Memory-backed files are written under the inode's spin lock: no page may be read in there.
+/// A writer's bytes; returns how many of the `n` were not copied. Memory-backed files are written under the inode's spin lock:
+/// no page may be read in there. For the others this may sleep: never with a page pinned (see `copy_to_nofault`).
 #[inline]
 fn user_in(fm: &Fm, dst: *mut u8, src: *const u8, n: usize) -> usize {
-    if fm.policy == WritePolicy::Memory { fm.store.copy_from_nofault(dst, src, n) } else { fm.store.copy_from(dst, src, n) }
+    if fm.policy == WritePolicy::Memory { fm.store.copy_from_nofault(dst, src, n) } else { fm.store.copy_from(dst, src, n) }.min(n)
 }
 
 /// Fill page `pg` for a write: the user bytes land in the frame BEFORE it is published, so a lock-free
@@ -720,16 +739,24 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
     let mem = fm.policy == WritePolicy::Memory;
     // A write inside one page that is cached, of a file that does not grow: one lock hold. (A page is only up to date when the
     // cache knows the size, so that needs no look of its own.)
+    let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
+    let bp = bounce.as_mut_ptr() as *mut u8;
+    // How many of the bytes for the page at `cur` are there, in `bounce` from `landed` on (fewer than wanted: the source ends
+    // there). None: not looked yet.
+    let mut have: Option<usize> = None;
     let at = (pos % PAGE) as usize;
-    let mut tried = len <= PG - at && pos + len as u64 <= old_size;
-    if tried {
-        let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
-        let bp = bounce.as_mut_ptr() as *mut u8;
-        if user_in(fm, bp, src, len) == 0 {
+    // The first bytes of that part that are in the cached page `held` already, which is dirty since.
+    let mut landed = 0usize;
+    let mut held = 0usize;
+    let direct = !mem && st.write_pinned();
+    if !direct && len <= PG - at && pos + len as u64 <= old_size {
+        let got = len - user_in(fm, bp, src, len);
+        if got == len {
             // SAFETY: `len` bytes were written just now.
             let b = unsafe { core::slice::from_raw_parts(bp as *const u8, len) };
             if st.write_copy(key, pos / PAGE, at, b) == Some(true) { return len as isize; }
         }
+        have = Some(got);
     }
     if st.file_size(key).is_none() { st.set_size(key, old_size); }
     if pos > old_size { st.extend(key, old_size, pos); }
@@ -754,13 +781,14 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let mode = if mem || (poff == 0 && n == PG) || pg * PAGE >= old_size { Mode::Zero } else { Mode::Read };
         // A cached page: bounce the user bytes, then copy + dirty under one lock hold (no pin).
         // Pages wholly past the old end are new: they go straight to the fill.
-        if !core::mem::take(&mut tried) && !(poff == 0 && pg * PAGE >= old_size) {
-            let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
-            let bp = bounce.as_mut_ptr() as *mut u8;
-            if user_in(fm, bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
+        if !direct && have.is_none() && !(poff == 0 && pg * PAGE >= old_size) {
+            let got = n - user_in(fm, bp, unsafe { src.add((cur - pos) as usize) }, n);
+            if got == n {
+                // SAFETY: `n` bytes were written just now.
                 let b = unsafe { core::slice::from_raw_parts(bp as *const u8, n) };
                 if st.write_copy(key, pg, poff, b) == Some(true) { cur += n as u64; continue; }
             }
+            have = Some(got);
         }
         let mut attempts = 0u32;
         let mut stalls = 0u32;
@@ -775,6 +803,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                 // Someone reads the page in, which takes as long as the device needs.
                 Run::Busy => { attempts -= 1; if st.fatal() { break Err(EINTR); } st.wait(); continue; }
                 Run::Miss => {
+                    if landed != 0 { (have, landed) = (None, 0); } // the page went with what was in it: all of the part again
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
                         Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached
                         Ok(c) if c == n && st.dirty_at(key, pg) == Some(true) => break Ok(c),
@@ -806,18 +835,43 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                         Err(FillErr::Io(e)) => break Err(e),
                     }
                 }
+                // One copy, straight into the page. A page of the source that is absent ends it: bringing it in sleeps, which is
+                // not done with a page pinned. What landed is the writer's and stays (dirty before the pin goes), and the rest
+                // goes through `bounce`. Readers see old and new bytes in between, as in any write. Another page there by then
+                // starts the part again.
+                Run::Hit(_) if !mem && prefilled.is_none() && (have.is_none() || (landed != 0 && one[0] != held)) => {
+                    let from = unsafe { src.add((cur - pos) as usize) };
+                    let c = if direct { n - st.copy_from_nofault(unsafe { st.page_ptr(one[0]).add(poff) }, from, n).min(n) } else { 0 };
+                    // Dirty at a count of 0 too: a few bytes more than counted may be there.
+                    let ok = !direct || st.mark_dirty(key, pg, one[0]);
+                    st.unpin(&one);
+                    if !ok { continue; } // the page left the cache under us: redo it
+                    if c == n { break Ok(c); }
+                    (landed, held) = (c, one[0]);
+                    // SAFETY: `landed < n <= PG`.
+                    have = Some(n - user_in(fm, unsafe { bp.add(landed) }, unsafe { from.add(landed) }, n - landed));
+                    attempts -= 1;
+                    continue;
+                }
                 Run::Hit(_) => {}
             }
             let frame = one[0];
             let c = match prefilled.take() {
                 Some(c) => c, // the bytes are already in the frame
-                None => n - user_in(fm, unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
+                None if mem => n - user_in(fm, unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
+                None => {
+                    let got = have.unwrap_or(landed);
+                    // SAFETY: the bytes `landed..got` of `bounce` are written, `got <= n`; the frame is pinned and `poff + n` lies in it.
+                    unsafe { core::ptr::copy_nonoverlapping(bp.add(landed) as *const u8, st.page_ptr(frame).add(poff + landed), got - landed); }
+                    got
+                }
             };
             let ok = c == 0 || st.mark_dirty(key, pg, frame);
             st.unpin(&one);
             if !ok { continue; } // the page left the cache under us: redo it
             break Ok(c);
         };
+        (have, landed) = (None, 0); // the next page has other bytes
         match copied {
             Ok(c) if c == n => cur += n as u64,
             Ok(c) => { // faulting source: roll the cache's size back to what really landed
