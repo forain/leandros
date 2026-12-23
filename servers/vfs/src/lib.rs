@@ -6194,8 +6194,8 @@ fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
 /// tree. Namespace-0 tasks never come here.
 ///
 /// `ns` may be another namespace than the caller's (a path below one of its directories). As on Linux an absolute link
-/// leads to the caller's own root from there, so the namespace the path ends in is returned too, first; `None` also when
-/// that is namespace 0.
+/// leads to the caller's own root from there, so the namespace the path ends in is returned too, first. When that is
+/// namespace 0 the rest of the path is not resolved: its file systems follow links by themselves.
 pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
@@ -6233,7 +6233,13 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
             cur.truncate(save);
             if t.first() == Some(&b'/') {
                 if ns != own {
-                    if own == 0 { return Ok(None); }
+                    if own == 0 {
+                        let mut p = root.to_vec();
+                        p.extend_from_slice(&t);
+                        for c in todo.iter().rev() { p.push(b'/'); p.extend_from_slice(c); }
+                        let (p, b, mid) = ns0_place(&p);
+                        return Ok(Some((0, p, b, mid)));
+                    }
                     (ns, floor) = (own, root);
                 }
                 cur.clear();
@@ -6246,6 +6252,15 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
     bindpin_verify(ns, x.mnt_id)?;
     Ok(Some((ns, cur, x.backing, x.mnt_id)))
+}
+
+/// `p`, an absolute path of namespace 0 with the caller's root in front: normalised, its backing path, and its mount.
+fn ns0_place(p: &[u8]) -> (Vec<u8>, Vec<u8>, u32) {
+    let root = sched::current_root_arc().map_or(1, |r| r.len().max(1));
+    let p = normalize_abs_floor(p, root);
+    let b = alias::translate(&p).unwrap_or_else(|| p.clone());
+    let mid = alias::mount_at(&p).map_or(0, |m| m.0);
+    (p, b, mid)
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -6335,6 +6350,185 @@ fn via_check(msg: &Message, path: &[u8], via: Option<MntRec>) -> Result<(), i32>
     if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, fl) } else { Ok(()) }
 }
 
+/// True when the raw procfs path `p` crosses a `/proc/<pid|self|thread-self>` magic link: `root`/`cwd` at all,
+/// `exe`/`fd/N/..`/`map_files/..`/`ns/<x>/..` with anything below the link, also under `task/<tid>/`.
+pub fn proc_magic_hop(p: &[u8]) -> bool {
+    let rest = match p.strip_prefix(b"/proc/") { Some(r) => r, None => return false };
+    let mut it = rest.split(|&b| b == b'/').filter(|c| !c.is_empty());
+    let who = match it.next() { Some(w) => w, None => return false };
+    if !(who == b"self" || who == b"thread-self" || who.iter().all(|b| b.is_ascii_digit())) { return false; }
+    let mut name = match it.next() { Some(n) => n, None => return false };
+    if name == b"task" {
+        if it.next().is_none() { return false; }
+        name = match it.next() { Some(n) => n, None => return false };
+    }
+    let below = it.count();
+    match name {
+        b"root" | b"cwd" => true,
+        b"exe" | b"map_files" => below >= 1,
+        b"fd" | b"ns" => below >= 2,
+        _ => false,
+    }
+}
+
+/// Where [`outside_walk`] ended.
+pub enum OutPath {
+    /// Still outside the caller's tree: a backing path without symlinks, except for a last one that was not to be followed.
+    Below(Vec<u8>),
+    /// An absolute symlink led to the caller's own root: this path in its mount namespace, not resolved further.
+    Own(Vec<u8>),
+}
+
+/// Resolve `rel` below the backing directory `start` (itself without symlinks), component by component. The file systems
+/// never follow a link of such a path by themselves: they know neither its mount nor the caller's root.
+pub fn outside_walk(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool) -> Result<OutPath, i32> {
+    walk_links(start, rel, o, follow, false)
+}
+/// `host`: absolute links lead to the root of the backing tree instead (paths recorded in namespace 0, see
+/// [`outside_object`]).
+fn walk_links(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, host: bool) -> Result<OutPath, i32> {
+    let was = sched::set_strict_links(true);
+    let r = walk_links_strict(start, rel, o, follow, host);
+    sched::set_strict_links(was);
+    r
+}
+fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, host: bool) -> Result<OutPath, i32> {
+    let split = |p: &[u8]| -> Vec<Vec<u8>> { p.split(|&c| c == b'/').filter(|c| !c.is_empty()).rev().map(|c| c.to_vec()).collect() };
+    let floor: &[u8] = o.floor.strip_suffix(b"/").unwrap_or(&o.floor); // "" is "/"
+    let mut cur: Vec<u8> = start.strip_suffix(b"/").unwrap_or(start).to_vec();
+    if !(cur == floor || floor.is_empty() || alias::under(&cur, floor)) { return Err(-2); }
+    let in_pool = mnt::is_sb_path(floor);
+    let mut todo = split(rel);
+    let mut hops = 0u32;
+    while let Some(c) = todo.pop() {
+        if c == b"." { continue; }
+        if c == b".." {
+            if cur.len() <= floor.len() { if o.is_root { continue; } else { return Err(-18); } }
+            let i = cur.iter().rposition(|&b| b == b'/').unwrap_or(0);
+            cur.truncate(i);
+            continue;
+        }
+        if c.len() > 255 { return Err(-36); }
+        let save = cur.len();
+        cur.push(b'/');
+        cur.extend_from_slice(&c);
+        if cur.len() >= HOST_PATH_MAX { return Err(-36); }
+        // The hidden pool of superblock roots is reached only from inside.
+        if !in_pool && mnt::is_sb_path(&cur) { return Err(-2); }
+        // A raw procfs path never follows a magic link: those lead to that task's own root or directory, which only the
+        // walk through a mount tree can translate.
+        if proc_magic_hop(&cur) { return Err(-40); }
+        if todo.is_empty() && !follow { break; }
+        if let Some(t) = backing_readlink(&cur) {
+            hops += 1;
+            if hops > SYMLINK_MAX_HOPS { return Err(-40); }
+            cur.truncate(save);
+            if t.first() == Some(&b'/') {
+                if !host {
+                    let mut p = match sched::current_root_arc() { Some(r) if r.len() > 1 => r.to_vec(), _ => Vec::new() };
+                    p.extend_from_slice(&t);
+                    for c in todo.iter().rev() { p.push(b'/'); p.extend_from_slice(c); }
+                    return Ok(OutPath::Own(p));
+                }
+                cur.clear();
+            }
+            todo.extend(split(&t));
+        }
+    }
+    if cur.is_empty() { cur.push(b'/'); }
+    Ok(OutPath::Below(cur))
+}
+
+/// The path without symlinks of the object that was opened or run as backing path `p`, for a task in a mount namespace.
+/// `id`: its (st_dev, st_ino). A name that leads to anything else by now is ENOENT: a directory on the way may have been
+/// replaced since. Names recorded in namespace 0 may hold symlinks (/bin/sh).
+pub fn outside_object(p: &[u8], id: Option<(u64, u64)>) -> Result<Vec<u8>, i32> {
+    // Generated trees: nobody replaces their directories, and not every one has an identity.
+    if [&b"/proc"[..], b"/sys", b"/dev"].iter().any(|r| alias::under(p, r)) { return Ok(p.to_vec()); }
+    // An unnamed file (O_TMPFILE): its inode number is in the name, and only open and link know it.
+    if p.rsplit(|&b| b == b'/').next().map_or(false, |n| n.starts_with(b"#tmpfile:")) { return Ok(p.to_vec()); }
+    let was = sched::set_strict_links(true);
+    let is_it = |p: &[u8]| {
+        let mut z = p.to_vec();
+        z.push(0);
+        let mut st = [0u8; STAT_SIZE];
+        reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0 && id.map_or(true, |i| i == read_stat_id(st.as_ptr() as usize))
+    };
+    let r = if is_it(p) { Ok(p.to_vec()) } else if id.is_none() { Err(-2) } else {
+        match walk_links_strict(b"/", p, &mnt::Outside { floor: b"/".to_vec(), is_root: true }, false, true) {
+            Ok(OutPath::Below(q)) if is_it(&q) => Ok(q),
+            _ => Err(-2),
+        }
+    };
+    sched::set_strict_links(was);
+    r
+}
+
+/// The checks of a path resolved in the caller's mount namespace `ns`, before it replaces argument `idx`.
+fn ns_mnt_check(msg: &Message, ns: sched::ns::NsId, nsp: &[u8], backing: &[u8], mid: u32) -> Result<(), i32> {
+    // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
+    // backing source must never be modified through the mount point.
+    if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(ns, nsp) { return Err(-16); }
+    let fl = mnt::flags_of(ns, mid);
+    if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, backing, fl)?; }
+    Ok(())
+}
+
+/// Argument `idx` of `msg` is the path `p` now, kept in `buf`, with the context `cx`.
+fn rewrite_to(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, p: Vec<u8>, mut cx: mnt::CallCtx) {
+    *buf = p;
+    buf.push(0);
+    cx.ptr = buf.as_ptr() as usize;
+    msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(cx.ptr as u64).to_le_bytes());
+    mnt::callctx_set(sched::current_pid(), cx);
+}
+
+/// [`rewrite_one`] for a path outside the caller's mount tree (`cx.out`).
+fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx: mnt::CallCtx, o: &mnt::Outside, buf: &mut Vec<u8>, mid_out: &mut Option<u32>)
+    -> Result<(), i32>
+{
+    sched::set_strict_links(true);
+    let end = match path.iter().rposition(|&b| b == b'/') {
+        Some(i) if path != &o.floor[..] => outside_walk(&path[..i.max(1)], &path[i + 1..], o, follow)?,
+        _ => OutPath::Below(path.to_vec()),
+    };
+    match end {
+        OutPath::Below(p) => {
+            if cx.ns.is_some() { *mid_out = Some(cx.mnt_id); }
+            // The descriptor keeps its mount (Linux: its vfsmount), with that one's flags.
+            let hf = cx.hidden_flags.unwrap_or(0);
+            if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &p, hf)?; }
+            if is_tmp_path(&p) { tmp_resolve_links(&p, follow)?; }
+            if p != path { rewrite_to(msg, idx, buf, p, cx); }
+        }
+        OutPath::Own(np) => {
+            let ns = sched::current_mntns();
+            let via = cx.via.and_then(mnt_rec_left);
+            if ns == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow, via, ns0_place(&np)); }
+            let (_, nsp, backing, mid) = ns_resolve_links(ns, &np, follow)?.ok_or(-2)?;
+            *mid_out = Some(mid);
+            ns_mnt_check(msg, ns, &nsp, &backing, mid)?;
+            rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None, via, out: None });
+        }
+    }
+    Ok(())
+}
+
+/// A path of the caller's namespace 0 that an absolute symlink outside it led to, as the kernel hands one over
+/// (`KPath::from_ns`). `via`: what is left of the mount the path began on.
+fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut Option<u32>, follow: bool, via: Option<MntRec>, (_, mut b, mid): (Vec<u8>, Vec<u8>, u32))
+    -> Result<(), i32>
+{
+    sched::set_strict_links(false);
+    if is_tmp_path(&b) { b = tmp_resolve_links(&b, follow)?; }
+    let fl = alias::flags_by_id(mid).unwrap_or(0);
+    if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &b, fl)?; }
+    if mid != 0 { *mid_out = Some(mid); }
+    rewrite_to(msg, idx, buf, b, mnt::CallCtx { ptr: 0, ns_path: Vec::new(), mnt_id: mid, hidden_flags: Some(fl), ns: None, via, out: None });
+    if mid == 0 && via.is_none() { mnt::callctx_clear(sched::current_pid(), buf.as_ptr() as usize); }
+    Ok(())
+}
+
 fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>, mid_out: &mut Option<u32>)
     -> Result<(), i32>
 {
@@ -6345,7 +6539,8 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     // Mount-namespace tasks: symlinks resolve in namespace space (an absolute
     // target is anchored at the pivoted root, not at the backing volume root).
     let pid = sched::current_pid();
-    if let Some(cx) = mnt::callctx_get(pid, ptr) {
+    if let Some(mut cx) = mnt::callctx_get(pid, ptr) {
+        if let Some(o) = cx.out.take() { return rewrite_outside(msg, idx, path, follow, mnt::CallCtx { out: Some(o.clone()), ..cx }, &o, buf, mid_out); }
         if let Some(hf) = cx.hidden_flags {
             // dirfd with no name in this namespace: the flags of the mount it
             // was opened on still apply (Linux: the fd keeps its vfsmount).
@@ -6356,27 +6551,17 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         // The tree the path is in: that of another namespace below one of its directories.
         let foreign = cx.ns.filter(|&n| n != sched::current_mntns());
         let ns = foreign.unwrap_or_else(sched::current_mntns);
-        if sched::current_mntns() != 0 { sched::set_strict_links(true); }
+        if sched::current_mntns() != 0 || foreign.is_some() { sched::set_strict_links(true); }
         let rr = ns_resolve_links(ns, &cx.ns_path, follow);
         if let Some((end, nsp, backing, mid)) = rr? {
-            sched::set_strict_links(true);
+            if end == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow, cx.via.and_then(mnt_rec_left), (nsp, backing, mid)); }
             *mid_out = Some(mid);
-            // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
-            // backing source must never be modified through the mount point.
-            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(end, &nsp) {
-                return Err(-16);
-            }
-            let fl = mnt::flags_of(end, mid);
-            if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &backing, fl)?; }
+            ns_mnt_check(msg, end, &nsp, &backing, mid)?;
             // The mount a /proc link led to counts until a symlink leaves it.
             let via = cx.via.and_then(|m| if end == ns && mid == cx.mnt_id { Some(m) } else { mnt_rec_left(m) });
             via_check(msg, &backing, via)?;
             if nsp != cx.ns_path || end != ns {
-                *buf = backing;
-                buf.push(0);
-                let nptr = buf.as_ptr() as usize;
-                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns), via });
-                msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(nptr as u64).to_le_bytes());
+                rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns), via, out: None });
                 return Ok(());
             }
         }
@@ -6442,6 +6627,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         // mntiso-strict: a filesystem that meets a link in a ns-resolved call
         // answers VFS_ELINKRACE; redo the resolution at most twice, then ELOOP.
         let was_strict = sched::strict_links();
+        // In namespace 0 the file systems follow links themselves, except when every path of the call was resolved here.
+        let ns0 = !was_strict && sched::current_mntns() == 0;
         let mut attempt = 0;
         let mut redirects = 0u32;
         // A filesystem answered LINK_REDIRECT_ERR: a path argument continues at
@@ -6458,15 +6645,21 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                 }
             }
             let (mut i0, mut i1): (Option<u32>, Option<u32>) = (None, None);
+            if ns0 && sched::strict_links() { sched::set_strict_links(false); }
             let mut r = match rewrite_one(&mut m, p0, &mut b0, &mut i0) {
                 Err(e) => err_reply(e),
-                Ok(()) => match rewrite_one(&mut m, p1, &mut b1, &mut i1) {
+                Ok(()) => {
+                    let first = ns0 && (p0.is_none() || sched::strict_links());
+                    if first && p1.is_some() { sched::set_strict_links(false); }
+                    match rewrite_one(&mut m, p1, &mut b1, &mut i1) {
                     Err(e) => err_reply(e),
                     Ok(()) => {
+                        if ns0 && !first && p1.is_some() && sched::strict_links() { sched::set_strict_links(false); }
                         // rename/link across mounts is EXDEV even when both sit on one volume.
                         let xdev = matches!(m.tag, VFS_RENAME | VFS_LINK)
                             && matches!((i0, i1), (Some(a), Some(b)) if a != b);
                         if xdev { err_reply(-18) } else { dispatch(&m, caller_pid) }
+                    }
                     }
                 },
             };
@@ -6498,6 +6691,11 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     }
                 }
                 if moved { redirects += 1; continue; }
+            }
+            // The links were resolved here already: one that a filesystem would follow on its own appeared meanwhile.
+            if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 && sched::strict_links() {
+                let _ = sched::link_redirect_take();
+                r = err_reply(VFS_ELINKRACE);
             }
             if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 {
                 let taken = sched::link_redirect_take();
@@ -6876,6 +7074,8 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                             cx.hidden_flags.unwrap_or_else(|| mnt::flags_of(cx.ns.unwrap_or_else(sched::current_mntns), cx.mnt_id)) };
                         fd_note_mnt(owner, fd as usize, m.0, m.1, mnt_rec_flags(m) | end);
                     } else { match cx.hidden_flags {
+                        // Outside the caller's tree: still the mount of the descriptor it was reached by.
+                        Some(hf) if cx.out.is_some() => if let Some(n) = cx.ns { fd_note_mnt(owner, fd as usize, n, cx.mnt_id, hf) },
                         // Inherit the originating mount's flags (ns MAX: no live table).
                         Some(hf) => fd_note_mnt(owner, fd as usize, u16::MAX, cx.mnt_id.max(1), hf),
                         None => { let n = cx.ns.unwrap_or_else(sched::current_mntns);
@@ -7963,7 +8163,7 @@ const SYMLINK_MAX_HOPS: u32 = 40;
 /// jail's root when confining a jailed tmpfs symlink, so that an absolute link
 /// target cannot use `..` to escape the jail. For `floor == 1` this is
 /// byte-for-byte the old `normalize_abs`.
-fn normalize_abs_floor(src: &[u8], floor: usize) -> Vec<u8> {
+pub fn normalize_abs_floor(src: &[u8], floor: usize) -> Vec<u8> {
     let floor = floor.max(1);
     let mut out: Vec<u8> = Vec::with_capacity(src.len() + 1);
     out.push(b'/');
@@ -18106,7 +18306,16 @@ fn link_redirect_next(cur: &[u8]) -> Option<Vec<u8>> {
 /// path is on no mount server). Sockets on mounted filesystems (f2fs) are a
 /// real S_IFSOCK inode plus an in-memory (path, inode) -> listener table
 /// (`mounted_sock_bind`).
-pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { unix_bind_node_d(pid, path, sock_id, 0) }
+///
+/// For a task in a mount namespace the kernel has resolved the links of `path` (as for [`unix_resolve_node`]).
+pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { links_done(|| unix_bind_node_d(pid, path, sock_id, 0) as i64) as i32 }
+fn links_done(f: impl FnOnce() -> i64) -> i64 {
+    if sched::current_mntns() == 0 { return f(); }
+    let was = sched::set_strict_links(true);
+    let r = f();
+    sched::set_strict_links(was);
+    if r == VFS_ELINKRACE as i64 { -40 } else { r }
+}
 fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
     let resolved = match tmp_resolve_links(path, false) {
         Ok(v)  => v,
@@ -18292,7 +18501,7 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
 /// there (e.g. zbus probing /run/dbus/system_bus_socket on a system with no
 /// system bus). EOPNOTSUPP stays reserved for bind, where it correctly says
 /// "this filesystem cannot host a socket node".
-pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { unix_resolve_node_d(pid, path, 0) }
+pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { links_done(|| unix_resolve_node_d(pid, path, 0)) }
 fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32) -> i64 {
     let resolved = match tmp_resolve_links(path, true) {
         Ok(v)  => v,
@@ -21075,7 +21284,11 @@ impl fscore::serve::Host for FscoreHost {
     fn strict_links(&self) -> bool { sched::strict_links() }
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
-    fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
+    /// A path of the backing tree; the root of a task in a mount namespace is one of that namespace.
+    fn jail_root(&self) -> Vec<u8> {
+        let Some(r) = sched::current_root_arc() else { return Vec::new() };
+        match sched::current_mntns() { 0 => r.to_vec(), n if r.len() > 1 => mnt::translate(n, &r).map(|x| x.backing).unwrap_or_default(), _ => Vec::new() }
+    }
     fn jailed(&self) -> bool { sched::current_rooted() }
     fn exec_open(&self) -> bool { exec_open_active() }
     fn exec_unreadable(&self) { exec_open_unreadable() }

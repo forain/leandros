@@ -3463,11 +3463,11 @@ pub fn current_mntns() -> ns::NsId {
     ns::mntns_of(current_pid())
 }
 
-/// True while the calling task is in a non-initial mount namespace AND the VFS
-/// marked the current call as ns-resolved: filesystems must never follow a
+/// True while the VFS marked the current call of the calling task as resolved (every path of a task in a non-initial mount
+/// namespace; in the initial one only paths below a directory of another namespace): filesystems must never follow a
 /// symlink on their own (D1, mntiso-strict).
 pub fn strict_links() -> bool {
-    if current_mntns() == 0 { return false; }
+    if current_mntns() == 0 && STRICT_NS0.load(Ordering::Acquire) == 0 { return false; }
     RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
 }
 
@@ -3530,6 +3530,9 @@ pub fn exec_open_unreadable() {
 /// Sticky: set by the first `set_strict_links(true)`, never cleared.
 static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Tasks of mount namespace 0 with the flag set: keeps [`strict_links`] free of a lock for all the others.
+static STRICT_NS0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Set the strict flag of the calling task; returns the previous value.
 pub fn set_strict_links(v: bool) -> bool {
     // No task ever had the flag set: clearing is a no-op and the previous value is false (no hold).
@@ -3537,7 +3540,11 @@ pub fn set_strict_links(v: bool) -> bool {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
-        Some(t) => core::mem::replace(&mut t.strict_links, v),
+        Some(t) => {
+            let old = core::mem::replace(&mut t.strict_links, v);
+            if old != v && t.mntns.id() == 0 { if v { STRICT_NS0.fetch_add(1, Ordering::AcqRel); } else { STRICT_NS0.fetch_sub(1, Ordering::AcqRel); } }
+            old
+        }
         None => false,
     }
 }
@@ -5738,8 +5745,8 @@ const EXE_PATH_MAX: usize = 4096;
 /// `vfs::MntRec`.
 pub type ExeMnt = (u16, u32, u8);
 struct ExePaths {
-    /// The path, and the mount it was run from (the VFS's `MntRec`).
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>)>,
+    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it.
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>)>,
 }
 impl ExePaths {
     #[inline]
@@ -5755,27 +5762,27 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_mnt(tgid, bytes, None) }
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_of(tgid, bytes, None, None) }
 
-/// [`set_exe_path`] of a program run from the mount `mnt`.
-pub fn set_exe_path_mnt(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>) {
+/// [`set_exe_path`] of a program run from the mount `mnt`, which is the file `id` (st_dev, st_ino).
+pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt));
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id));
     drop(old);
 }
 
-/// [`exe_path`], and the mount the program was run from: `/proc/<pid>/exe` names it on that mount. Both are of the same
-/// program, whatever the process executes meanwhile.
-pub fn exe_path_mnt(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>)> {
+/// [`exe_path`], the mount the program was run from, and its (st_dev, st_ino): `/proc/<pid>/exe` names it on
+/// that mount. All are of the same program, whatever the process executes meanwhile.
+pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
     let t = EXE_PATHS.lock();
-    let (p, m) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let (p, m, id) = t.map.get(&tgid).filter(|_| tgid != 0)?;
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
-    Some((n, *m))
+    Some((n, *m, *id))
 }
 
 /// Copy `tgid`'s executable path into `out`; returns its length, or None if

@@ -249,6 +249,25 @@ pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
     NS.lock().get(&ns)?.mnts.iter().find(|m| m.id == id).map(|m| m.root.to_vec())
 }
 
+/// Roots of the mounts that went last (mount id, backing root): descriptors opened through them may still be in use. When an
+/// entry has been pushed out, `..` below such a descriptor ends at its directory.
+static GONE_ROOTS: Mutex<alloc::collections::VecDeque<(u32, Box<[u8]>)>> = Mutex::new(alloc::collections::VecDeque::new());
+const GONE_ROOTS_MAX: usize = 512;
+fn note_gone(gone: Vec<(u32, Box<[u8]>)>) {
+    let mut old = Vec::new();
+    let mut g = GONE_ROOTS.lock();
+    for e in gone {
+        if g.len() >= GONE_ROOTS_MAX { old.extend(g.pop_front()); }
+        if g.try_reserve(1).is_ok() { g.push_back(e); }
+    }
+    drop(g);
+}
+
+/// Backing root of mount `id` of `ns`, also when the mount is gone (mount ids are not reused).
+pub fn root_of_any(ns: NsId, id: u32) -> Option<Vec<u8>> {
+    root_of(ns, id).or_else(|| GONE_ROOTS.lock().iter().rev().find(|e| e.0 == id).map(|e| e.1.to_vec()))
+}
+
 /// Flags of mount `id` in `ns`, None when that mount no longer exists.
 pub fn flags_opt(ns: NsId, id: u32) -> Option<u8> {
     NS.lock().get(&ns).and_then(|n| n.mnts.iter().find(|m| m.id == id)).map(|m| m.flags)
@@ -789,7 +808,7 @@ pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
 }
 
 pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
-    let dead_sbs: Vec<SbId> = {
+    let (dead_sbs, roots): (Vec<SbId>, Vec<(u32, Box<[u8]>)>) = {
         let mut g = NS.lock();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         let (i, off) = walk_idx(t, target).ok_or(-22)?;
@@ -803,9 +822,11 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
         let mut gone: Vec<u32> = kids.iter().map(|&k| t[k].id).collect();
         gone.push(m.id);
         let sbs: Vec<SbId> = t.iter().filter(|x| gone.contains(&x.id)).map(|x| x.sb).collect();
+        let roots = t.iter().filter(|x| gone.contains(&x.id)).map(|x| (x.id, x.root.clone())).collect();
         t.retain(|x| !gone.contains(&x.id));
-        sbs
+        (sbs, roots)
     };
+    note_gone(roots);
     for sb in dead_sbs { sb_put(sb); }
     orphan_mark_dirty();
     Ok(())
@@ -895,7 +916,10 @@ pub fn mount_count(ns: NsId) -> usize { NS.lock().get(&ns).map_or(0, |n| n.mnts.
 pub fn release(ns: NsId) {
     ANON.lock().retain(|a| a.0 != ns);
     let t = NS.lock().remove(&ns);
-    if let Some(t) = t { for m in t.mnts.iter() { sb_put(m.sb); } }
+    if let Some(t) = t {
+        for m in t.mnts.iter() { sb_put(m.sb); }
+        note_gone(t.mnts.into_iter().map(|m| (m.id, m.root)).collect());
+    }
     orphan_mark_dirty();
 }
 
@@ -1182,7 +1206,15 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
     pub ns: Option<u16>,
     /// The mount of the descriptor or program that a /proc link on the way named: its flags apply too, and the new
     /// descriptor belongs to it.
-    pub via: Option<crate::MntRec> }
+    pub via: Option<crate::MntRec>,
+    /// The path is outside the caller's mount tree: how far up `..` leads there.
+    pub out: Option<Outside> }
+
+/// Bounds of a path that no name in the caller's mount tree leads to (below a descriptor from before a chroot or
+/// pivot_root). Up to the root of its mount when that is known (`..` stays there), else to the descriptor's directory, and
+/// `..` above that is EXDEV. A path equal to `floor` is one object, already resolved.
+#[derive(Clone)]
+pub struct Outside { pub floor: Vec<u8>, pub is_root: bool }
 
 /// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
 #[repr(align(128))]
@@ -1194,7 +1226,8 @@ pub fn callctx_set(pid: u32, c: CallCtx) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     let mut g = sh.m.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
-    if v.len() >= 4 { v.remove(0); } // two paths of a call, and what they are being resolved to
+    // Two paths of a call, their resolved forms, and the lookups made meanwhile.
+    if v.len() >= 8 { v.remove(0); }
     v.push(c);
     sh.n.store(g.len(), Ordering::Release);
 }
@@ -1205,7 +1238,7 @@ pub fn callctx_via(pid: u32, ptr: usize, m: crate::MntRec) {
         let mut g = CALLCTX[pid as usize % CC_SHARDS].m.lock();
         if let Some(c) = g.get_mut(&pid).and_then(|v| v.iter_mut().find(|c| c.ptr == ptr)) { c.via = Some(m); return; }
     }
-    callctx_set(pid, CallCtx { ptr, ns_path: Vec::new(), mnt_id: 0, hidden_flags: Some(0), ns: None, via: Some(m) });
+    callctx_set(pid, CallCtx { ptr, ns_path: Vec::new(), mnt_id: 0, hidden_flags: Some(0), ns: None, via: Some(m), out: None });
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
@@ -1290,7 +1323,7 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
         && linkscan(b"/.mnttest-ls/x", b"/", true).map(|r| r.0 == 1).unwrap_or(false)));
     LINKSCANNERS.lock().retain(|e| !e.0.starts_with(b"/.mnttest-ls"));
     // callctx keyed by pid
-    callctx_set(7777, CallCtx { ptr: 5, ns_path: b"/x".to_vec(), mnt_id: 9, hidden_flags: None, ns: None, via: None });
+    callctx_set(7777, CallCtx { ptr: 5, ns_path: b"/x".to_vec(), mnt_id: 9, hidden_flags: None, ns: None, via: None, out: None });
     let g = callctx_get(7777, 5).map(|c| c.mnt_id == 9).unwrap_or(false) && callctx_get(7778, 5).is_none();
     callctx_clear(7777, 5);
     out.push(("callctx", g && callctx_get(7777, 5).is_none()));

@@ -51,6 +51,7 @@ use rt::syscall;
 
 use core::ffi::c_void;
 
+mod outdir;
 mod privexec;
 mod interp;
 
@@ -159,6 +160,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let f = interp::run_all(dir);
         puts(if f == 0 { b"EXECTEST INTERP: PASS\0".as_ptr() } else { b"EXECTEST INTERP: FAIL\0".as_ptr() });
         return f;
+    }
+    // `exectest outdir [dir]`: paths below a directory outside the caller's mount tree.
+    if argc > 1 && cstr_is(*argv.add(1), b"outdir\0") {
+        let only = if argc > 2 { Some(core::ffi::CStr::from_ptr(*argv.add(2) as *const _).to_bytes()) } else { None };
+        return outdir::run_all(only);
     }
     if argc > 1 { redir_stage(*argv.add(1)); }
     // `exectest bgfd`: only the background-child fd survival cases (L5.6).
