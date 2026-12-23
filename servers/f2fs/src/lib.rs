@@ -8570,8 +8570,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let mounts = lock_mounts();
         if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
     }
-    // A place in the mount table before the volume is touched.
-    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
+    // A place in the mount table and the memory for the caches before the volume is touched.
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     if !virtio_blk::read_block(dev_idx, 0, &mut block0) { return None; }
@@ -8960,7 +8960,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     start_pcache_thread();
     // The block registry's `/dev/<name>` (vdb, sda2, …), for /proc/mounts.
     let device_str = virtio_blk::dev_path(dev_idx);
-    fsimpl::attach(port, mount_point, read_only);
+    fsimpl::attach(room, port, mount_point, read_only);
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
     vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);

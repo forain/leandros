@@ -1074,7 +1074,7 @@ pub fn sb_destroy(sb_root: &[u8]) {
 
 fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>, fstype: &'static str) -> isize {
     // What can fail comes first, before anything can reach the mount.
-    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
     // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
@@ -1086,7 +1086,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
             Err(e) => { port::close(p); return e as isize; }
         },
     };
-    let sv = fscore::serve::Serve::new(fs.clone(), prefix);
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), prefix);
     fs.set_port(p);
     fs.ro.store(rdonly, Ordering::Relaxed);
     sv.nodev.store(nodev, Ordering::Relaxed);

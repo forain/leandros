@@ -179,12 +179,22 @@ struct IEnt {
     ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64,
     parent: u64, name: Box<[u8]>,
 }
-/// A table of `P * N` entries in `P` blocks of at most 32 KiB, for which the heap waits a few rounds in fragmented memory: every mount makes these.
+/// `N` values in one block of at most 32 KiB, for which the heap waits a few rounds in fragmented memory. `None` when it has none then.
+fn block<T, const N: usize>(f: &impl Fn() -> T) -> Option<Box<[T; N]>> {
+    const { assert!(N * core::mem::size_of::<T>() <= 32 << 10) };
+    let mut v = Vec::new();
+    v.try_reserve_exact(N).ok()?;
+    v.extend((0..N).map(|_| f()));
+    v.into_boxed_slice().try_into().ok()
+}
+/// A table of `P * N` entries in `P` blocks: every mount makes these.
 struct Split<T, const P: usize, const N: usize>([Box<[T; N]>; P]);
 impl<T, const P: usize, const N: usize> Split<T, P, N> {
-    fn new(f: impl Fn() -> T) -> Self {
-        const { assert!(N * core::mem::size_of::<T>() <= 32 << 10) };
-        Split(core::array::from_fn(|_| match (0..N).map(|_| f()).collect::<Box<[T]>>().try_into() { Ok(b) => b, Err(_) => unreachable!() }))
+    fn new(f: impl Fn() -> T) -> Option<Self> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(P).ok()?;
+        for _ in 0..P { v.push(block(&f)?); }
+        v.try_into().ok().map(Split)
     }
     fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flat_map(|b| b.iter()) }
 }
@@ -345,8 +355,8 @@ pub struct Serve {
     /// Sharded validity of the component entries of `lc` (lane cu4): `ngen[h(dir,name)]` moves when that dentry is
     /// invalidated, `igen[h(ino)]` when that inode's cached attributes are. A create/unlink then kills only its own
     /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
-    ngen: Box<[AtomicU64]>,
-    igen: Box<[AtomicU64]>,
+    ngen: Box<[AtomicU64; GSH]>,
+    igen: Box<[AtomicU64; GSH]>,
     dc: Split<Mutex<Bucket<DEnt>>, 2, { DBUCKETS / 2 }>,
     ic: Split<Mutex<Bucket<IEnt>>, 1, IBUCKETS>,
     files: Files,
@@ -520,24 +530,55 @@ pub fn is_mutating(tag: u64) -> bool {
         | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS | VFS_COPY_RANGE)
 }
 
+/// The memory of a [`Serve`], its caches included. A mount takes it before it makes anything: later nothing is refused.
+pub struct Room {
+    me: Arc<core::mem::MaybeUninit<Serve>>,
+    ngen: Box<[AtomicU64; GSH]>,
+    igen: Box<[AtomicU64; GSH]>,
+    lc: Split<LcCpu, 4, { LC_CPUS / 4 }>,
+    dc: Split<Mutex<Bucket<DEnt>>, 2, { DBUCKETS / 2 }>,
+    ic: Split<Mutex<Bucket<IEnt>>, 1, IBUCKETS>,
+}
+impl Room {
+    /// -ENOMEM when memory is too fragmented (or gone).
+    pub fn take() -> Result<Room, i32> { Self::get().ok_or(-12) }
+    fn get() -> Option<Room> {
+        Some(Room {
+            me: Arc::try_new_uninit().ok()?,
+            ngen: block(&|| AtomicU64::new(1))?,
+            igen: block(&|| AtomicU64::new(1))?,
+            lc: Split::new(|| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) })?,
+            dc: Split::new(|| Mutex::new(Bucket::new()))?,
+            ic: Split::new(|| Mutex::new(Bucket::new()))?,
+        })
+    }
+}
+
 impl Serve {
+    /// [`Serve::in_room`] for the tests, where memory does not run out.
     pub fn new(fs: Arc<dyn Fs>, prefix: &'static str) -> Arc<Serve> {
+        match Room::take() { Ok(r) => Self::in_room(r, fs, prefix), Err(_) => panic!("no memory for a Serve") }
+    }
+    /// The `Serve` of a mount of `fs` at `prefix`.
+    pub fn in_room(room: Room, fs: Arc<dyn Fs>, prefix: &'static str) -> Arc<Serve> {
+        let Room { mut me, ngen, igen, lc, dc, ic } = room;
         let info = fs.info();
         let root = fs.root().0;
-        Arc::new(Serve {
+        let sv = Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
-            ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
-            igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
-            lc: Split::new(|| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }),
-            dc: Split::new(|| Mutex::new(Bucket::new())), ic: Split::new(|| Mutex::new(Bucket::new())),
+            ngen, igen, lc, dc, ic,
             files: Files::new(), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
             maps: crate::filemap::Mappings::new(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: core::sync::atomic::AtomicU32::new(0),
-        })
+        };
+        let Some(p) = Arc::get_mut(&mut me) else { unreachable!() }; // nobody else has it yet
+        p.write(sv);
+        // SAFETY: written just now.
+        unsafe { me.assume_init() }
     }
 
     #[inline] pub fn is_ro(&self) -> bool { self.ro.load(Relaxed) }

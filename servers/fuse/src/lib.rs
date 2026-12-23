@@ -568,13 +568,16 @@ pub fn mod_reset() { let mut g = CONNS.lock(); g.clear(); g.shrink_to_fit(); }
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
              o: &MountOpts, rdonly: bool) -> isize {
     let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let room = if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
+        match fscore::serve::Room::take() { Ok(r) => Some(r), Err(e) => return e as isize }
+    } else { None };
     let Some(p) = port::create(0) else { return -12 };
     let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => { port::close(p); return e as isize; } };
     port::register_kernel_handler(p, ops::dispatch);
-    if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
+    if let Some(room) = room {
         let cfg = fs::FuseCfg { default_perms: o.default_permissions, rdonly, readdirplus: true, owner: None };
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
-        let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
+        let sv = fscore::serve::Serve::in_room(room, fsx.clone(), prefix);
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);
         fscore::serve::register(p, sv.clone());

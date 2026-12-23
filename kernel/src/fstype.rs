@@ -428,6 +428,7 @@ fn serve_mount_pinned(
     // Places in both tables first: once the volume is open, nothing here is refused.
     let slot = vfs_server::mount_slot()?;
     let place = Place::take()?;
+    let room = fscore::serve::Room::take()?;
     let port = ipc::port::create(0).ok_or(-12)?; // ENOMEM
     let built = match build(port) {
         Ok(f) => f,
@@ -440,7 +441,7 @@ fn serve_mount_pinned(
     // Not an overlay: it has no medium of its own to finish, and a call that sleeps for a FUSE layer must not hold its umount.
     let local_rw = !remote && !ro && !fs_rdonly && ty.name() != "overlay" && fs.info().wpolicy != fscore::WritePolicy::Memory;
     let fs_for_bind = fs.clone();
-    let sv = fscore::serve::Serve::new(fs, mp);
+    let sv = fscore::serve::Serve::in_room(room, fs, mp);
     if local_rw { sv.set_local_rw(); }
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
     // xfs: the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob `xfs.direct=0` = old path).
