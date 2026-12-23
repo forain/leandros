@@ -11925,7 +11925,16 @@ const MS_NOSUID_BIT: usize = 2;
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst, None)
+    // A type that can write is asked to when this mount wants it and the administrator allowed it; get_tree sees `ctx.rdonly`.
+    let rw = fst.flags().has(fscore::FsTypeFlags::RW) && fs_rw_allowed(c.fstype);
+    let tree: RwTree<'_> = &|_, x| fst.get_tree(x);
+    mount_fstype(c, &ty, &*fst, rw.then_some(tree))
+}
+
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+fn fs_rw_allowed(fstype: &str) -> bool {
+    let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
+    crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
@@ -11934,16 +11943,13 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fat_rw().then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fs_rw_allowed("vfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fat_rw().then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fs_rw_allowed("exfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
-#[cfg(feature = "drv-fat-fs")]
-fn fat_rw() -> bool { crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "fat.rw=1") }
-
 /// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
 type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
 

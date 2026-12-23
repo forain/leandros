@@ -604,6 +604,8 @@ pub mod sys {
         pub fn kapi_dma_sync(va: usize, len: usize, dir: u32);
         pub fn kapi_dma_coherent() -> bool;
         pub fn kapi_mutex_new(name: *const u8, len: usize) -> usize;
+        /// Nobody holds the mutex or waits for it.
+        pub fn kapi_mutex_free(h: usize);
         pub fn kapi_mutex_lock(h: usize);
         pub fn kapi_mutex_unlock(h: usize);
         pub fn kapi_mutex_trylock(h: usize) -> bool;

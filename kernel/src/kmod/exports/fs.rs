@@ -145,7 +145,8 @@ pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: 
         // overlay stacks other mounts: the kernel resolves and stages its layers (`syscall::mount_overlay`), the module builds the OvlFs.
         mount: Some(if name == "overlay" { crate::syscall::mount_overlay } else { crate::syscall::mount_module }),
         umount: Some(if name == "overlay" { crate::syscall::umount_overlay } else { crate::fstype::umount_serve }),
-        remount: None, reconf: None,
+        // A type that can write must be able to stop: `mount -o remount,ro` writes back and lets the file system finish.
+        remount: if flags & KFST_RW != 0 { Some(crate::fstype::remount_serve) } else { None }, reconf: None,
         module: Some(mt),
     };
     if let Err(e) = crate::fstype::register(def) { return e as i64; }
@@ -211,3 +212,78 @@ pub extern "C" fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32 {
 /// Free physical memory in bytes.
 #[no_mangle]
 pub extern "C" fn kapi_free_bytes() -> u64 { (mm::buddy::free_pages() as u64).saturating_mul(4096) }
+
+// ── writing: the owned fence of a mount, and memory for the time its lock is held ──
+
+/// Fences that modules own: (id, owner). The id is the block layer's own, which never comes back.
+static FENCES: spin::Mutex<Vec<(i64, Arc<drivers::blkdev::FenceOwner>)>> = spin::Mutex::new(Vec::new());
+static FENCE_NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// Raise the write fence of `dev` for a module; see `kmod_fs::abi::sys_fs`.
+#[no_mangle]
+pub extern "C" fn kapi_blk_fence_own(dev: u64) -> i64 {
+    let dev = dev as usize;
+    if drivers::blkdev::raw_geometry(dev).is_none() { return -6; }
+    if drivers::blkdev::read_only(dev) { return -30; }
+    let o = Arc::new(drivers::blkdev::fence_owned(dev));
+    let id = FENCE_NEXT.fetch_add(1, Ordering::Relaxed) as i64;
+    let mut g = FENCES.lock();
+    if g.try_reserve(1).is_err() {
+        drop(g);
+        drivers::blkdev::fence_release(&o);
+        return -12;
+    }
+    g.push((id, o));
+    id
+}
+
+/// Lift it; returns when the writes admitted before are complete.
+#[no_mangle]
+pub extern "C" fn kapi_blk_fence_release(id: i64) -> i32 {
+    let o = { let mut g = FENCES.lock(); g.iter().position(|f| f.0 == id).map(|i| g.swap_remove(i).1) };
+    match o { Some(o) => { drivers::blkdev::fence_release(&o); 0 } None => -2 }
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_write(dev: u64, off: u64, buf: *const u8, len: usize, id: i64) -> i32 {
+    use drivers::blkdev::RawWriteErr;
+    if buf.is_null() || len == 0 { return -22; }
+    let Some(o) = FENCES.lock().iter().find(|f| f.0 == id).map(|f| f.1.clone()) else { return -30 };
+    match drivers::blkdev::raw_write_flags(dev as usize, off, unsafe { core::slice::from_raw_parts(buf, len) }, 0, Some(&o)) {
+        Ok(()) => 0,
+        Err(RawWriteErr::Fenced | RawWriteErr::ReadOnly) => -30,
+        Err(RawWriteErr::Unaligned) => -22,
+        Err(_) => -5,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_flush(dev: u64) -> i32 { if drivers::blkdev::flush(dev as usize) { 0 } else { -5 } }
+
+use mm::slab::nofail;
+
+#[no_mangle]
+pub extern "C" fn kapi_nofail_new(blocks: usize) -> usize {
+    if blocks == 0 || blocks > 1024 { return 0; }
+    nofail::Pool::new(blocks).map_or(0, |p| Box::into_raw(Box::new(p)) as usize)
+}
+#[no_mangle]
+pub extern "C" fn kapi_nofail_free(pool: usize) { if pool != 0 { drop(unsafe { Box::from_raw(pool as *mut nofail::Pool) }) } }
+#[no_mangle]
+pub extern "C" fn kapi_nofail_refill(pool: usize) -> i32 {
+    if pool == 0 { return -22; }
+    if unsafe { &*(pool as *const nofail::Pool) }.refill().is_ok() { 0 } else { -12 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_nofail_coalesce(pool: usize, ms: u64) -> u64 { if pool == 0 { 0 } else { unsafe { &*(pool as *const nofail::Pool) }.coalesce(ms) } }
+#[no_mangle]
+pub extern "C" fn kapi_nofail_state() -> u32 {
+    (if nofail::in_scope() { KNF_IN } else { 0 }) | (if nofail::can_scope() { KNF_CAN } else { 0 })
+}
+#[no_mangle]
+pub extern "C" fn kapi_nofail_enter(pool: usize, min: usize, min_hi: usize) -> usize {
+    if pool == 0 || kapi_nofail_state() != KNF_CAN { return 0; }
+    nofail::scope_hi(unsafe { &*(pool as *const nofail::Pool) }, min, min_hi).map_or(0, |s| s.into_raw())
+}
+#[no_mangle]
+pub extern "C" fn kapi_nofail_exit(token: usize) { nofail::exit_raw(token); }

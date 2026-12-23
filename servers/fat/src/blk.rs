@@ -5,7 +5,7 @@
 //! `try_reserve`, dropped by `drop_caches`). Reads of 8 KiB and more bypass it: the unaligned head and tail go through
 //! the cache, the aligned middle goes to the device. File data arrives here as one buffer per run of adjacent
 //! clusters (`fat-core` merges them), sized by the shared file map's read-ahead window; there is no read-ahead here.
-//! A read-write mount (kernel build only) writes through [`Blk::write`], which drops the cached copies of what it wrote.
+//! A read-write mount writes through [`Blk::write`], which drops the cached copies of what it wrote.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -122,7 +122,6 @@ impl Blk {
     }
 
     /// Write whole sectors as the owner of the device's write fence.
-    #[cfg(feature = "kernel")]
     pub fn write(&self, off: u64, buf: &[u8], owner: &kenv::FenceOwner) -> Result<()> {
         let end = off.checked_add(buf.len() as u64).filter(|e| *e <= self.len).ok_or(Error::Io)?;
         if off % self.ss != 0 || end % self.ss != 0 {
@@ -143,7 +142,6 @@ impl Blk {
         }
         if ok { Ok(()) } else { Err(Error::Io) }
     }
-    #[cfg(feature = "kernel")]
     pub fn flush(&self) -> Result<()> {
         if kenv::blk_flush(self.dev) { Ok(()) } else { Err(Error::Io) }
     }

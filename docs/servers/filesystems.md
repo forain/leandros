@@ -178,7 +178,7 @@ Since December 2026 f2fs requests are answered by the generic [fscore](fscore.md
 
 ### Writing to FAT
 
-`fat.rw=1` on the kernel command line allows read-write mounts of the built-in server (`fat.ko` has no block writes). The writer is `fat_core::rw` for both formats, `servers/fat/src/rwfs.rs` connects it to fscore; the mount owns the device's write fence.
+`fat.rw=1` on the kernel command line allows read-write mounts, with the built-in server and with `fat.ko`. The writer is `fat_core::rw` for both formats, `servers/fat/src/rwfs.rs` connects it to fscore; the mount owns the device's write fence.
 
 - **Order of writes.** There is no journal. Changes of names, sizes, the FAT and the bitmap collect in memory and are written every 5 s, on `fsync`, `sync`, unmount, and when an operation needs something the device still has to forget. One such commit writes, with a cache flush between the steps that are not empty: dirty flag and new clusters, links to them, directory entries, removed names and shortened chains, freed clusters and FSInfo. File data goes out before the entry that shows it. Freed clusters are not used again before the commit is through.
 - **Pulling the stick** therefore leaves lost clusters, a chain longer than its file, or, for a move between two directory sectors, both names (as Linux); never a file that contains another one's data. `fsck.fat -a` or `fsck.exfat -y` repairs it.

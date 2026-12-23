@@ -1,4 +1,4 @@
-//! `FatRw`: a FAT12/16/32 or exFAT volume mounted read-write (kernel build only, `fat.rw=1`; design
+//! `FatRw`: a FAT12/16/32 or exFAT volume mounted read-write (`fat.rw=1`, built in or as the module; design
 //! orch/designs/fat-exfat-write.md). The file system itself, its order of writes included, is `fat_core::rw::RwFs`; this file
 //! gives it the block device, the locks and the `fscore` traits. The mount's policy is `Back`: a write allocates its clusters
 //! at once and leaves the data in the page cache, `writepages` brings it to the device.
@@ -14,14 +14,12 @@
 //! An inode that is open has a user in `RwFs`. After the last close it keeps one as long as a mapping or dirty pages need it
 //! (`St::held`, looked at by every flusher period), because an inode without users can be forgotten.
 use alloc::collections::BTreeSet;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat_core::entry::ATTR_RO;
 use fat_core::rw::{Config, Event, RwFs, Seg, Show, Stat, ROOT};
 use fat_core::{BlockDev, BlockDevMut, Error};
-use fscore::serve::Serve;
 use fscore::{
     sa, Attr, Cx, DirKind, DirSink, DirtyPage, Entry, Errno, Fh, FsContext, FsFeatures, FsInfo, Gen, Ino, Lookup, NewNode, OpenFlags, RenameFlags,
     SetAttr, StatFs, WritePolicy, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY, ENXIO,
@@ -90,7 +88,7 @@ pub(crate) struct FatRw {
     gen: AtomicU64,
     /// Writing has stopped (logged).
     dead: AtomicBool,
-    serve: spin::Once<Weak<Serve>>,
+    serve: spin::Once<kenv::ServeLink>,
 }
 
 /// The reserve for allocations under `tx`: 16 blocks of 32 KiB; a hold starts with half of it, a quarter in larger chunks.
@@ -137,7 +135,7 @@ pub fn get_tree_rw(dev: usize, ctx: &FsContext, exfat: bool) -> Result<Arc<dyn f
     bounce.try_reserve_exact(BOUNCE).map_err(|_| ENOMEM)?;
     bounce.resize(BOUNCE, 0);
     let blk = Arc::new(Blk::new(dev, ss, bytes, crate::CACHE_BYTES)?);
-    let rd = RwDev(Arc::new(RwDevIn { blk, owner: kenv::fence_owned(dev) }));
+    let rd = RwDev(Arc::new(RwDevIn { blk, owner: kenv::fence_owned(dev)? }));
     let cfg = Config {
         time_offset: o.time_offset,
         show: match o.shortname {
@@ -168,9 +166,9 @@ pub fn get_tree_rw(dev: usize, ctx: &FsContext, exfat: bool) -> Result<Arc<dyn f
         ncl: fs.cluster_count() as u64,
         ss: ss as usize,
         dev: rd,
-        io: core::array::from_fn(|_| kenv::KMutex::new(())),
-        wb: kenv::KMutex::new(bounce),
-        tx: kenv::KMutex::new(Some(St { fs, held: BTreeSet::new() })),
+        io: core::array::from_fn(|_| kenv::kmutex(())),
+        wb: kenv::kmutex(bounce),
+        tx: kenv::kmutex(Some(St { fs, held: BTreeSet::new() })),
         pool,
         gen: AtomicU64::new(0),
         dead: AtomicBool::new(false),
@@ -252,8 +250,8 @@ impl FatRw {
         }
     }
 
-    fn serve(&self) -> Option<Arc<Serve>> {
-        self.serve.get()?.upgrade()
+    fn serve(&self) -> Option<kenv::ServeRef> {
+        kenv::serve_up(self.serve.get()?)
     }
     fn key(&self, ino: u64) -> Option<u64> {
         fscore::fast::key_of(fscore::SbId(self.serve()?.sb_id()?), ino)
@@ -553,8 +551,13 @@ impl fscore::SuperOps for FatRw {
         }
         self.stat(ino.0)
     }
-    fn bind_serve(&self, serve: Weak<dyn Any + Send + Sync>) {
-        if let Some(sv) = serve.upgrade().and_then(|a| a.downcast::<Serve>().ok()) {
+    #[cfg(not(feature = "kernel"))]
+    fn bind_kernel_serve(&self, sb: usize) {
+        self.serve.call_once(|| sb);
+    }
+    #[cfg(feature = "kernel")]
+    fn bind_serve(&self, serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {
+        if let Some(sv) = serve.upgrade().and_then(|a| a.downcast::<fscore::serve::Serve>().ok()) {
             self.serve.call_once(|| Arc::downgrade(&sv));
         }
     }

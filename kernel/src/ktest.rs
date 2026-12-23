@@ -1709,6 +1709,20 @@ fn t_kmodkapi() -> T {
         let r = crate::kmod::exports::kapi_blk_register(KmodId(0), core::ptr::null::<KBlkDesc>(), core::ptr::null::<KBlkOps>(), 0);
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
         t.check(crate::kmod::exports::kapi_blk_remove(-1) == -22, "kapi_blk_remove(-1) -> -22");
+    {
+        // What a file-system module that writes uses: a stale fence id reaches no device, and a scope ends with its token.
+        use crate::kmod::exports as x;
+        t.check(x::kapi_blk_write(0, 0, [0u8; 512].as_ptr(), 512, 0) == -30 && x::kapi_blk_fence_release(0) == -2, "a write without a fence is EROFS");
+        let pool = x::kapi_nofail_new(2);
+        t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
+        let tok = x::kapi_nofail_enter(pool, 1, 0);
+        let (inside, again) = (x::kapi_nofail_state(), x::kapi_nofail_enter(pool, 0, 0));
+        x::kapi_nofail_exit(tok);
+        x::kapi_nofail_exit(tok);
+        let after = x::kapi_nofail_state();
+        x::kapi_nofail_free(pool);
+        t.check(tok != 0 && inside & 1 != 0 && again == 0 && after & 1 == 0, &format!("no-fail scope: token {} inside {} nested {} after {}", tok, inside, again, after));
+    }
     }
     kmodplat_checks(&mut t);
     let find = sym!("kapi_pci_find", sys::PciFindFn);
