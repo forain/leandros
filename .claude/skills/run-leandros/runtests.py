@@ -878,6 +878,7 @@ SUITES = {
     "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
+    "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
@@ -1016,7 +1017,7 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
-    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite"],  # lane bufwait: fast
+    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite", "/bin/oomtest tmpfs_wait_ops"],  # lane bufwait: fast
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkfrag": ["/bin/oomtest kfrag"],  # lane kpanic78k: fragmented memory + kernel heap pressure: socket table growth, big /proc reads, poll, exec, mmap answer data or ENOMEM, no panic  # NAMED ONLY (not in the default oomtest set): the worker still often dies of SIGSEGV when its map passes 340 MiB (87040 pages): the PageVec chunk table then needs more than one contiguous page = card oomaudit-l3-l7 (L6)
@@ -2098,6 +2099,7 @@ SMALL_RAM = {
     "oomtest": "1G",
     "oomfloor": "1G",
     "oomkheap": "1G",
+    "fuseoom": "1G",
     "oomkfrag": "1G",
     "oomkslow": "1G",
 }

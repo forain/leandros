@@ -584,14 +584,19 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                             // writer leaves at once: its memory may be what everyone waits for.
                             if mem || st.fatal() { break Err(ENOMEM); }
                             attempts -= 1;
-                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; continue; }
-                            st.wait();
-                            stalls += 1;
-                            if stalls > 8 {
-                                let now = st.now_ns();
-                                if stall_end == 0 { stall_end = now + 5_000_000_000; }
-                                if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
+                            // Until this page is in, the file ends where the data landed so far does: a write-back now would
+                            // write the old last page to its full length, zero bytes that stay in the file if this write fails.
+                            st.set_size(key, if cur == pos { old_size } else { old_size.max(cur) });
+                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; } else {
+                                st.wait();
+                                stalls += 1;
+                                if stalls > 8 {
+                                    let now = st.now_ns();
+                                    if stall_end == 0 { stall_end = now + 5_000_000_000; }
+                                    if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
+                                }
                             }
+                            st.set_size(key, size);
                             continue;
                         }
                         Err(FillErr::Io(e)) => break Err(e),
@@ -765,8 +770,12 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass)
                 Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); r.deferred += 1; }
                 Err(e) if was_live => {
                     r.err.get_or_insert(*e);
-                    fm.maps.get(ino).err.set(*e);
-                    fm.maps.sb.set(*e);
+                    // Two passes (msync and the flusher) may have written the same page. The one that finished first has
+                    // recorded the error and made the page clean: a second record would report one failure twice.
+                    if st.still_dirty(d.key, d.pgoff, d.phys) {
+                        fm.maps.get(ino).err.set(*e);
+                        fm.maps.sb.set(*e);
+                    }
                     st.writeback_done(d, true);
                     r.failed += 1;
                 }

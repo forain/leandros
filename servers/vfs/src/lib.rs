@@ -722,17 +722,19 @@ fn tmp_read_kernel(tmp: &TmpPool, owner: usize, off: usize, out: &mut [u8]) -> u
 }
 
 /// Kernel-buffer write into a tmpfs file at `off`, extending EOF (loop
-/// devices). Caller holds TMP_FILES. Returns false on EFBIG/ENOSPC/ENOMEM or
-/// a short write.
-fn tmp_write_kernel(tmp: &mut TmpPool, owner: usize, off: usize, data: &[u8]) -> bool {
-    let end = match off.checked_add(data.len()) { Some(e) if e <= MAX_TMP_FILE_SIZE => e, _ => return false };
+/// devices). Caller holds TMP_FILES. Err: EFBIG, ENOSPC, or ENOMEM (nothing
+/// moved the end of the file, the same write can be made again).
+fn tmp_write_kernel(tmp: &mut TmpPool, owner: usize, off: usize, data: &[u8]) -> Result<(), i64> {
+    let end = match off.checked_add(data.len()) { Some(e) if e <= MAX_TMP_FILE_SIZE => e, _ => return Err(-27) };
     let mut vmos = TMP_VMOS.lock();
     let len = tmp[owner].len;
     let vmo = vmos[owner].get_or_insert_with(|| TmpVmo::new_owned(false));
     if off > len { vmo_zero_range(vmo, len, off); }
-    let ok = unsafe { vmo_copy_in(vmo, off, data.as_ptr(), data.len(), true) } == Ok(data.len());
-    if ok && end > len { vmo.len = end; tmp[owner].len = end; }
-    ok
+    let mut done = 0;
+    // A short count is followed by the error that ended it.
+    while done < data.len() { done += unsafe { vmo_copy_in(vmo, off + done, data.as_ptr().add(done), data.len() - done, true) }?; }
+    if end > len { vmo.len = end; tmp[owner].len = end; }
+    Ok(())
 }
 
 // ── The DRM dmabuf release hook ───────────────────────────────────────────────
@@ -1473,16 +1475,33 @@ fn tmpfs_pool_full() {
 /// Lock order: FD_TABLES → TMP_FILES → TMP_VMOS, all leaf `spin::Mutex`es,
 /// never nested under AS-`busy` or RUN_QUEUE. The caller maps the returned
 /// frames *after* this returns (AS-`busy` taken second).
+///
+/// Without memory it waits for the OOM killer with none of the locks held.
 pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     -> Option<(alloc::vec::Vec<usize>, u64)>
 {
-    if len == 0 || off % 4096 != 0 { return None; }
+    let mut w = fscore::kstore::OomWait::new();
+    let mut id = 0;
+    loop {
+        match vmo_acquire_once(idx, off, len, &mut id) {
+            Err(-12) if w.again() => {}
+            r => return r.ok(),
+        }
+    }
+}
+
+/// [`vmo_acquire_frames`] without the wait: Err(-12) without memory. Frames filled so far stay in the file. `same`: the
+/// object's identity, set by the first call; while the caller waited, the file may have gone and `idx` be another one's.
+fn vmo_acquire_once(idx: usize, off: usize, len: usize, same: &mut u64) -> Result<(alloc::vec::Vec<usize>, u64), i64> {
+    const REFUSED: i64 = -22; // the caller makes its own errno of it
+    if len == 0 || off % 4096 != 0 { return Err(REFUSED); }
     let first = off / 4096;
     let n = (len + 4095) / 4096;
-    let need_pages = first.checked_add(n)?;
+    let need_pages = first.checked_add(n).ok_or(REFUSED)?;
 
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
+    if *same != 0 && vmos[idx].as_ref().map_or(0, |v| v.id) != *same { return Err(REFUSED); }
 
     // Every regular file's bytes already live in its VMO; one that has never
     // been written simply has none yet.
@@ -1495,6 +1514,7 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
 
     let vmo = vmos[idx].as_mut().unwrap();
     let id = vmo_assign_id(vmo, idx);
+    *same = id;
     // A borrowed (dmabuf) VMO's page list is IMMUTABLE. Two reasons, and the
     // first one is a pre-existing leak this closes:
     //   * its frames belong to the DRM layer, and `vmo_free_slot` returns early
@@ -1505,19 +1525,17 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     //     resource, which is a coherence bug that presents as a Vulkan bug.
     // Refuse instead: sys_mmap turns None into ENOMEM, which is what "this fd
     // is a shareable token, not a mapping" looks like from userspace.
-    if vmo.borrowed && need_pages > vmo.pages.len() { return None; }
+    if vmo.borrowed && need_pages > vmo.pages.len() { return Err(REFUSED); }
     // Fill every hole in the mapped range — sparse pages, and pages past EOF
     // for a mapping larger than the file. This does NOT move EOF (`vmo.len`):
     // those frames are zero-filled. Partial growth is harmless (the VMO owns
     // and accounts every frame it got). The mapping aliases these frames, so
     // they must exist now; a full tmpfs refuses the mmap (ENOMEM).
-    for p in first..need_pages {
-        if vmo.ensure_page(p, true).is_err() { return None; }
-    }
+    for p in first..need_pages { vmo.ensure_page(p, true)?; }
 
     // Pin and collect the mapped range's frames (inc under the lock).
     let mut out = alloc::vec::Vec::new();
-    if out.try_reserve_exact(n).is_err() { return None; }
+    if out.try_reserve_exact(n).is_err() { return Err(-12); }
     for p in first..need_pages {
         let phys = vmo.pages[p];
         mm::pageref::inc(phys);
@@ -1553,34 +1571,43 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     if mm::gap2::ON && g2_memfd && g2_vlen == 0x28000 {
         mm::gap2::set_watch(idx);
     }
-    Some((out, id))
+    Ok((out, id))
 }
 
 /// `vmo_acquire_frames` by VMO identity (`mremap` growing a tmpfs/memfd
 /// mapping, which has no descriptor at hand): the frames of pages
 /// `[off, off+len)` of the object `id`, one `pageref` reference each.
 /// None if the object is gone, is a dmabuf export that does not cover the
-/// range, or tmpfs is full.
+/// range, or tmpfs is full. Waits for memory like `vmo_acquire_frames`.
 pub fn vmo_acquire_frames_by_id(id: u64, off: usize, len: usize) -> Option<alloc::vec::Vec<usize>> {
-    if id == 0 || len == 0 || off % 4096 != 0 { return None; }
+    let mut w = fscore::kstore::OomWait::new();
+    loop {
+        match vmo_acquire_id_once(id, off, len) {
+            Err(-12) if w.again() => {}
+            r => return r.ok(),
+        }
+    }
+}
+
+fn vmo_acquire_id_once(id: u64, off: usize, len: usize) -> Result<alloc::vec::Vec<usize>, i64> {
+    const REFUSED: i64 = -22;
+    if id == 0 || len == 0 || off % 4096 != 0 { return Err(REFUSED); }
     let idx = vmo_id_slot(id);
     let first = off / 4096;
     let n = (len + 4095) / 4096;
-    let need_pages = first.checked_add(n)?;
+    let need_pages = first.checked_add(n).ok_or(REFUSED)?;
     let mut vmos = TMP_VMOS.lock();
-    let vmo = vmos.get_mut(idx)?.as_mut().filter(|v| v.id == id)?;
-    if vmo.borrowed && need_pages > vmo.pages.len() { return None; }
-    for p in first..need_pages {
-        if vmo.ensure_page(p, true).is_err() { return None; }
-    }
+    let vmo = vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id).ok_or(REFUSED)?;
+    if vmo.borrowed && need_pages > vmo.pages.len() { return Err(REFUSED); }
+    for p in first..need_pages { vmo.ensure_page(p, true)?; }
     let mut out = alloc::vec::Vec::new();
-    if out.try_reserve_exact(n).is_err() { return None; }
+    if out.try_reserve_exact(n).is_err() { return Err(-12); }
     for p in first..need_pages {
         let phys = vmo.pages[p];
         mm::pageref::inc(phys);
         out.push(phys);
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The page fault of a MAP_SHARED tmpfs/memfd mapping whose page a truncate
@@ -6912,7 +6939,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_MKDIR        => handle_mkdir(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_MKNOD        => handle_mknod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2)),
         VFS_FTRUNCATE    => handle_ftruncate(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, h),
-        VFS_FALLOCATE    => handle_fallocate(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32,
+        VFS_FALLOCATE    => handle_fallocate_wait(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32,
                                              arg(msg,2) as i64, arg(msg,3) as i64, h),
         VFS_FSYNC        => handle_fsync(caller_pid, arg(msg,0) as usize, arg(msg,1), h),
         VFS_SYNC         => handle_sync(),
@@ -12676,6 +12703,18 @@ fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64,
     let mut w = fscore::kstore::OomWait::new();
     loop {
         let r = handle_write(pid, fd, buf_ptr, count, ap, at, h);
+        if reply_val(&r) != -12 { return r; }
+        let tmpf = entry_of(pid, fd, h, &mut TblSlot::new(), &mut None).map_or(false, |e| matches!(e.kind, VnodeKind::TmpFile { .. }));
+        if !tmpf || !w.again() { return r; }
+    }
+}
+
+/// `handle_fallocate`, waiting for memory like [`handle_write_wait`]. The pages the refused call got stay, so making it again
+/// goes on where it stopped.
+fn handle_fallocate_wait(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: Held) -> Message {
+    let mut w = fscore::kstore::OomWait::new();
+    loop {
+        let r = handle_fallocate(pid, fd, mode, offset, len, h);
         if reply_val(&r) != -12 { return r; }
         let tmpf = entry_of(pid, fd, h, &mut TblSlot::new(), &mut None).map_or(false, |e| matches!(e.kind, VnodeKind::TmpFile { .. }));
         if !tmpf || !w.again() { return r; }
