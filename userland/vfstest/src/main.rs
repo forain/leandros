@@ -573,6 +573,35 @@ unsafe fn test_symlink_read(root: &[u8], rel_name: &[u8], abs_name: &[u8]) -> bo
     a && b
 }
 
+/// A hard link of a symlink is the same symlink: it reads through to the same file. And a descriptor opened with O_PATH
+/// has no contents, so its file's size cannot be changed through it (EBADF).
+unsafe fn test_symlink_hard_link(root: &[u8], name: &[u8], trunc_name: &[u8]) -> bool {
+    let (mut tb, mut lb, mut hb, mut rb) = ([0u8; 96], [0u8; 96], [0u8; 96], [0u8; 96]);
+    let (target, l, h) = (mkpath(&mut tb, root, b"_htgt"), mkpath(&mut lb, root, b"_hsym"), mkpath(&mut hb, root, b"_hlnk"));
+    let body = rel_basename(&mut rb, root, b"_htgt");
+    unlink(h); unlink(l); unlink(target);
+    let want = b"hard-link-ok\n";
+    let fd = open(target, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    let mut ok = fd >= 0 && write(fd, want.as_ptr(), want.len()) == want.len() as isize;
+    if fd >= 0 { close(fd); }
+    ok = ok && symlink_reads_back(body, l, want) && link(l, h) == 0;
+    // The first name goes: the second one still knows the target.
+    for gone in [false, true] {
+        if gone { ok = unlink(l) == 0 && ok; }
+        let fd = open(h, O_RDONLY, 0);
+        let mut buf = [0u8; 64];
+        let n = if fd < 0 { -1 } else { let n = read(fd, buf.as_mut_ptr(), buf.len()); close(fd); n };
+        ok = ok && n == want.len() as isize && &buf[..want.len()] == want;
+    }
+    let a = report(name, ok);
+    let fd = open(target, O_PATH_X, 0);
+    let t = fd >= 0 && raw_ftruncate(fd, 4096) == -1 && get_errno() == EBADF;
+    if fd >= 0 { close(fd); }
+    unlink(h); unlink(l); unlink(target);
+    let b = report(trunc_name, t);
+    a && b
+}
+
 /// A tmpfs symlink whose absolute body names a path on another mount (f2fs at
 /// /home) resolves across the boundary — the VFS re-dispatches the resolved
 /// path. The reverse (an f2fs link out of the volume) is covered by
@@ -1343,6 +1372,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // cross-mount body.
     if !test_symlink_read(b"/tmp/xa", b"symlink_read_relative_tmpfs\0", b"symlink_read_absolute_tmpfs\0") { failures += 1; }
     if !test_symlink_read(b"/home/.vfstest/xa", b"symlink_read_relative_f2fs\0", b"symlink_read_absolute_f2fs\0") { failures += 1; }
+    if !test_symlink_hard_link(b"/tmp/xa", b"symlink_hard_link_tmpfs\0", b"ftruncate_o_path_tmpfs\0") { failures += 1; }
+    if !test_symlink_hard_link(b"/home/.vfstest/xa", b"symlink_hard_link_f2fs\0", b"ftruncate_o_path_f2fs\0") { failures += 1; }
     if !test_symlink_cross_mount(b"symlink_cross_mount_tmpfs_to_f2fs\0") { failures += 1; }
 
     if !test_fd_layout() { failures += 1; }
