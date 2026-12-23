@@ -484,6 +484,8 @@ ALONENEW = [
                 "/bin/tcpstream 4",
                 "/bin/vdectest",
                 "host:blkbatchtest.py",
+                "host:blkfuatest.py --dev nvme",
+                "host:blkfuatest.py --dev virtio",
                 "host:blkmanytest.py",
                 "host:blkpgregtest.py",
                 "host:blkslowtest.py",
@@ -524,7 +526,9 @@ ALONENEW = [
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
                 "host:udppeertest.py",
+                "host:xfsnofailtest.py",
                 "host:xfsrotest.py",
+                "host:xfsrwmnt.py",
                 "host:fatrotest.py",
                 "host:fatmodtest.py",
                 "host:v6injecttest.py",
@@ -2135,7 +2139,22 @@ def run_small_split(arch, tag, rest, others, small, cmds):
     return 0 if ok else 1
 
 
+def not_in_full_run():
+    """{command: [suites]}: what no `regress` and no nightly run contains, so only somebody who names the suite runs it."""
+    full = set(SUITES["regress"]) | set(ALONENIGHT)
+    out = {}
+    for name, cmds in SUITES.items():
+        for c in cmds:
+            if c not in full:
+                out.setdefault(c, []).append(name)
+    return out
+
+
 def main(argv, _claimed=False):
+    if argv[:1] == ["--not-in-full-run"]:
+        for c, names in sorted(not_in_full_run().items(), key=lambda x: x[1]):
+            print(f"{','.join(names)}\t{c[:160]}")
+        return 0
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
