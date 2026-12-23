@@ -6,21 +6,34 @@
 use super::*;
 use leandros_libc::syscall::{syscall3, syscall5};
 
-#[cfg(target_arch = "x86_64")] mod nr10 { pub const FALLOCATE: usize = 285; pub const LISTXATTR: usize = 194; pub const IOCTL: usize = 16; pub const PPOLL: usize = 271; pub const CLONE: usize = 56; }
-#[cfg(target_arch = "aarch64")] mod nr10 { pub const FALLOCATE: usize = 47; pub const LISTXATTR: usize = 11; pub const IOCTL: usize = 29; pub const PPOLL: usize = 73; pub const CLONE: usize = 220; }
+#[cfg(target_arch = "x86_64")] mod nr10 { pub const FALLOCATE: usize = 285; pub const LISTXATTR: usize = 194; pub const IOCTL: usize = 16; pub const PPOLL: usize = 271; pub const CLONE: usize = 56; pub const WRITEV: usize = 20; }
+#[cfg(target_arch = "aarch64")] mod nr10 { pub const FALLOCATE: usize = 47; pub const LISTXATTR: usize = 11; pub const IOCTL: usize = 29; pub const PPOLL: usize = 73; pub const CLONE: usize = 220; pub const WRITEV: usize = 66; }
 
 const M10: &[u8] = b"/tmp/fusemnt10\0";
 const M10B: &[u8] = b"/tmp/fusemnt10b\0";
 // Nodes: 2 "f", 4 "ctl", 5 "d" (its entry "self" is node 5 again; the LOOKUP of "d/wait" waits for a write to "ctl").
 const F10: u64 = 2; const CTL10: u64 = 4; const D10: u64 = 5;
 /// Shared with the daemons: 0 = LOOKUPs of "d/wait", 1 = FORGETs of "d" while one waited, 2 = FALLOCATEs, 3 = RENAME2s,
-/// 4 = the events of the last POLL.
+/// 4 = the events of the last POLL, 5 = what the device said to wrong writes (bits, see `wrong_writes`), 6 = FORGETs of "d"
+/// while no LOOKUP waited.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn add(i: usize) { SH.add(i).write_volatile(sh(i) + 1); }
 
 fn attr10(b: &mut [u8], n: u64) {
     p64(b, 0, n); p64(b, 8, 1); p32(b, 60, if n == 1 || n == D10 { 0o040755 } else { 0o100666 }); p32(b, 64, 1); p32(b, 80, 4096);
+}
+
+/// The reply `m[..len]` in wrong ways, each EINVAL, then whole with one writev: bit 0 = only the header, 1 = only the rest,
+/// 2 = one byte too many, 3 = less than a header, 4 = the writev took it all.
+unsafe fn wrong_writes(fd: i32, m: &[u8], len: usize) -> u32 {
+    let mut got = 0;
+    for (bit, (from, n)) in [(0, 16), (16, len - 16), (0, len + 1), (0, 8)].into_iter().enumerate() {
+        if write(fd, m[from..].as_ptr(), n) == -1 && get_errno() == 22 { got |= 1 << bit; }
+    }
+    let iov = [m.as_ptr() as usize, 16, m[16..].as_ptr() as usize, len - 16];
+    if syscall3(nr10::WRITEV, fd as usize, iov.as_ptr() as usize, 2) == len as isize { got |= 16; }
+    got
 }
 
 /// `tag`: the one byte every file holds.
@@ -40,15 +53,15 @@ unsafe fn daemon10(fd: i32, tag: u8) -> ! {
         let mut release = false;
         match op {
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
-            2 => { if node == D10 && parked != 0 { add(1); } continue }
+            2 => { if node == D10 { add(if parked != 0 { 1 } else { 6 }); } continue }
             42 => {
-                for i in 0..u32at(body, 0) as usize { if u64at(body, 8 + 16 * i) == D10 && parked != 0 { add(1); } }
+                for i in 0..u32at(body, 0) as usize { if u64at(body, 8 + 16 * i) == D10 { add(if parked != 0 { 1 } else { 6 }); } }
                 continue
             }
             36 => continue,
             1 if body == b"wait\0" => { parked = uniq; add(0); continue }
             1 => {
-                let id = match &body[..body.len() - 1] { b"f" => F10, b"ctl" => CTL10, b"d" => D10, b"root" => 1, b"self" => D10, _ => 0 };
+                let id = match &body[..body.len() - 1] { b"f" | b"split" => F10, b"ctl" => CTL10, b"d" => D10, b"root" => 1, b"self" => D10, _ => 0 };
                 if id == 0 { err = -2; } else {
                     p64(&mut out[16..], 0, id); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000);
                     attr10(&mut out[56..], id); blen = 128;
@@ -71,6 +84,7 @@ unsafe fn daemon10(fd: i32, tag: u8) -> ! {
             _ => err = -38,
         }
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        if op == 1 && body == b"split\0" { SH.add(5).write_volatile(wrong_writes(fd, out, 16 + blen)); continue; }
         write(fd, out.as_ptr(), 16 + blen);
         if release && parked != 0 {
             p32(out, 0, 16); p32(out, 4, -2i32 as u32); p64(out, 8, parked);
@@ -130,6 +144,34 @@ pub unsafe fn phase10() {
     if ended == -1 { kill_child(st); }
     say(b"  lookup waits="); num(waits as i64); say(b" forgotten meanwhile="); num(early as i64); say(b" open="); num(ended as i64); say(b"\n");
     verdict(b"fuse10_no_forget_of_node_in_use", waits && w == 1 && early == 0 && ended == 0);
+
+    // the same with a LOOKUP whose caller was killed: the daemon still works on it, so the directory stays known until the answer
+    let st = fork();
+    if st == 0 { stat_err(b"/tmp/fusemnt10/d/wait\0"); exit(0); }
+    for _ in 0..300 { if sh(0) != 1 { break; } usleep(10_000); }
+    let waits = sh(0) == 2;
+    kill_child(st);
+    let drop_nodes = || {
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+        write(d, b"3".as_ptr(), 1);
+        close(d);
+        usleep(300_000);
+    };
+    drop_nodes();
+    let (early, before) = (sh(1), sh(6));
+    let c = open(b"/tmp/fusemnt10/ctl\0".as_ptr(), O_WRONLY, 0);
+    write(c, b"g".as_ptr(), 1);
+    close(c);
+    usleep(300_000);
+    drop_nodes();
+    let after = sh(6);
+    say(b"  killed lookup waits="); num(waits as i64); say(b" forgotten meanwhile="); num(early as i64); say(b" forgotten after="); num(after as i64 - before as i64); say(b"\n");
+    verdict(b"fuse10_no_forget_before_late_reply", waits && early == 0);
+    verdict(b"fuse10_forget_after_late_reply", waits && after > before);
+
+    let s = stat_err(b"/tmp/fusemnt10/split\0");
+    say(b"  wrong writes="); num(sh(5) as i64); say(b" open="); num(s as i64); say(b"\n");
+    verdict(b"fuse10_device_takes_whole_messages_only", s == 0 && sh(5) == 31);
 
     let e = [stat_err(b"/tmp/fusemnt10/root\0"), stat_err(b"/tmp/fusemnt10/d/self\0"), stat_err(b"/tmp/fusemnt10/f\0")];
     verdict(b"fuse10_reply_names_root_eio", e[0] == 5);

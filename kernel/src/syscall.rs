@@ -9112,6 +9112,35 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
 }
 
+/// `(major, minor)` of /dev/fuse, and the largest message a daemon can write to it.
+const FUSE_DEV: (u32, u32) = (10, 229);
+const FUSE_MSG_MAX: usize = 4 << 20;
+
+/// Sum of the lengths of an iovec array; None: EFAULT.
+fn iov_total(iov_ptr: usize, iovcnt: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..iovcnt { total = total.saturating_add(ua::read_user::<[usize; 2]>(iov_ptr + i * 16)?[1]); }
+    Some(total)
+}
+
+/// The `total` bytes an iovec array names (`iov_total`), in one kernel buffer.
+fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, isize> {
+    let mut kbuf = try_zeroed(total).ok_or(-12isize)?;
+    let mut off = 0usize;
+    for i in 0..iovcnt {
+        let [base, len] = ua::read_user::<[usize; 2]>(iov_ptr + i * 16).ok_or(-14isize)?;
+        if len == 0 { continue; }
+        // The array changed since it was added up.
+        if len > total - off { return Err(-14); }
+        if !validate_user_buf(base, len) { return Err(-14); }
+        prefault_user(base, len);
+        let to = &mut kbuf[off..off + len];
+        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        off += len;
+    }
+    Ok(kbuf)
+}
+
 /// [`sys_writev`] on the open file `r` when the call has it already.
 fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
@@ -9147,10 +9176,17 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
-        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            if port == tp {
+    if !r.is_held() {
+        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, dev_id }) = vfs::vfs_get_node_kind(pid, fd) {
+            if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
+            }
+            // A reply of a FUSE daemon: header and data in one message.
+            if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > FUSE_MSG_MAX { return -22; }
+                let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
+                return vfs_write(pid, fd, r, 0, true, kbuf.as_ptr() as usize, total);
             }
         }
     }
@@ -9175,30 +9211,9 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
     if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
-        let mut total = 0usize;
-        let mut ok = iovcnt <= 1024;
-        if ok {
-            for i in 0..iovcnt {
-                match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                    Some([_, len]) => total = total.saturating_add(len),
-                    None => return -14,
-                }
-            }
-            ok = total > 0 && total <= vfs::PIPE_BUF;
-        }
-        if ok {
-            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
-            let mut off = 0usize;
-            for i in 0..iovcnt {
-                let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
-                if !validate_user_buf(base, len) { return -14; }
-                prefault_user(base, len);
-                let o = off;
-                let good = with_current_address_space(|as_| as_.read_user_buf(base, &mut kbuf[o..o + len])).unwrap_or(false);
-                if !good { return -14; }
-                off += len;
-            }
+        let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+        if total > 0 && total <= vfs::PIPE_BUF {
+            let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
             let now;
             let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };

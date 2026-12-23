@@ -219,7 +219,8 @@ impl FuseFs {
                     p32(&mut b, 0, SETATTR_MTIME_CTIME);
                     let (s, n) = (l.mtime_ns.div_euclid(1_000_000_000) as u64, l.mtime_ns.rem_euclid(1_000_000_000) as u32);
                     p64(&mut b, 40, s); p32(&mut b, 60, n); p64(&mut b, 48, s); p32(&mut b, 64, n);
-                    let _ = self.call(SETATTR, ino.0, &cr, &[&b]);
+                    // As a last close: it reaches the daemon also when the caller is being killed.
+                    let _ = self.request(SETATTR, ino.0, None, &cr, &[&b], &Wait { keep: true, ..Wait::default() });
                 }
                 self.sv.drop_inode(ino.0);
             }
@@ -253,7 +254,7 @@ impl FuseFs {
     }
     /// Forget what is kept about a file that is not open and has no dirty page. An open adds its handle under the
     /// lock held here, and only a handle can write or map: no store can come between the checks and the drop.
-    fn pc_forget_idle(&self, ino: Ino, key: u64) {
+    pub(super) fn pc_forget_idle(&self, ino: Ino, key: u64) {
         let s = self.st.lock();
         if s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some() || KSTORE.dirty_in(key, key) != 0 { return; }
         if self.pc.keys.lock().remove(&key) { KSTORE.drop_file(key); }

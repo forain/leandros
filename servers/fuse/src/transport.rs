@@ -17,17 +17,30 @@ pub struct InitInfo {
     pub time_gran: u32,
 }
 
+/// How to wait for an answer. Default: to its end or a signal.
+#[derive(Clone, Copy, Default)]
+pub struct Wait {
+    /// Monotonic ns, 0 = none: ETIMEDOUT when the server stays silent.
+    pub deadline: u64,
+    /// No signal interrupts it (writeback WRITEs): only the deadline or a dead connection ends it.
+    pub nosig: bool,
+    /// The server gets the request in any case (RELEASE), also when the caller stops waiting before the server read it.
+    pub keep: bool,
+}
+
+/// A request that failed with `err` (`-errno`). `left`: the caller went away, but the server has the request and works on it;
+/// the nodes held for it now belong to the transport, which gives them back with `FuseFs::answered`.
+#[derive(Clone, Copy)]
+pub struct Fail { pub err: i32, pub left: bool }
+impl From<i32> for Fail { fn from(err: i32) -> Fail { Fail { err, left: false } } }
+
 pub trait FuseTransport: Send + Sync {
-    /// Queue a request that wants a reply; returns its unique id.
-    fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32>;
-    /// Park until the reply to `unique` arrived: the body, or `-errno`.
-    fn wait(&self, unique: u64, c: &Cr) -> Result<Vec<u8>, i32>;
+    /// Queue a request that wants a reply; returns its unique id. `held`: nodes the caller holds for it (0: none), see [`Fail`].
+    fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2]) -> Result<u64, i32>;
+    /// Park until the reply to `unique` arrived: the body, or why there is none.
+    fn wait(&self, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail>;
     /// Queue a request that gets no reply (FORGET, BATCH_FORGET).
     fn post(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]);
-    /// `wait` with a deadline (monotonic ns, 0 = none): ETIMEDOUT when the server stays silent.
-    fn wait_until(&self, unique: u64, c: &Cr, deadline_ns: u64) -> Result<Vec<u8>, i32> { let _ = deadline_ns; self.wait(unique, c) }
-    /// `wait_until` that no signal interrupts (writeback WRITEs): only the deadline or a dead connection ends it.
-    fn wait_uninterruptible(&self, unique: u64, c: &Cr, deadline_ns: u64) -> Result<Vec<u8>, i32> { self.wait_until(unique, c, deadline_ns) }
     /// Replies received so far (the daemon is alive and answering while this moves).
     fn replies(&self) -> u64 { 0 }
     /// Answer a notify RETRIEVE: a `NOTIFY_REPLY` request carrying the server's `notify_unique`.
@@ -43,11 +56,9 @@ pub trait FuseTransport: Send + Sync {
 pub struct DevTransport { pub ci: usize, pub open_id: u32 }
 
 impl FuseTransport for DevTransport {
-    fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> { crate::push_g(self.ci, Some(self.open_id), op, nodeid, c, parts) }
-    fn wait(&self, unique: u64, c: &Cr) -> Result<Vec<u8>, i32> { crate::wait_g(self.ci, Some(self.open_id), unique, c) }
+    fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2]) -> Result<u64, i32> { crate::push_g(self.ci, Some(self.open_id), op, nodeid, c, parts, held) }
+    fn wait(&self, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> { crate::wait_g(self.ci, Some(self.open_id), unique, c, how) }
     fn post(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) { crate::post_g(self.ci, Some(self.open_id), op, nodeid, c, parts) }
-    fn wait_until(&self, unique: u64, c: &Cr, deadline_ns: u64) -> Result<Vec<u8>, i32> { crate::wait_dl(self.ci, Some(self.open_id), unique, c, deadline_ns, false) }
-    fn wait_uninterruptible(&self, unique: u64, c: &Cr, deadline_ns: u64) -> Result<Vec<u8>, i32> { crate::wait_dl(self.ci, Some(self.open_id), unique, c, deadline_ns, true) }
     fn replies(&self) -> u64 {
         let mut g = crate::CONNS.lock();
         crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(0, |c| c.nreplies)

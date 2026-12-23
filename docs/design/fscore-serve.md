@@ -43,9 +43,14 @@ implementing the fscore traits. The old path walker (`ops.rs::run`) stays select
 `fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
 mount option `fscore=0|1` per mount.
 
-* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
-  `init()`, `dead()`. The node a request names (`FuseFs::call`; a second one is held with `pin`) is not FORGOTten before
-  the answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
+* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held) -> unique`, `wait(unique, how)`, `post` (no
+  reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
+  answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. That also holds when the caller
+  goes away on a signal or a deadline: a request the daemon has not read is taken back, for one it has read the transport
+  keeps the nodes and returns them with `FuseFs::answered` at the late answer or the end of the connection. After 1024
+  such requests signals no longer end a wait.
+* **Writes to `/dev/fuse`** are one whole message each, else EINVAL (header length = byte count, a reply at most 1 MiB of
+  data, a notification 4 MiB); nothing is kept between writes. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
   implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
   no `Cx` in the trait, use the calling task).
 * **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
