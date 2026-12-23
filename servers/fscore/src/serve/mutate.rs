@@ -57,9 +57,13 @@ impl Serve {
     }
 
     /// Parent directory of `full` and its final name. `creating`: a bad final name is EEXIST, else
-    /// EINVAL. `chain` is the inode chain root..parent; `trailing`: `full` ended in `/` (the final name
+    /// EINVAL. `chain` is the inode chain root..parent (empty unless asked for); `trailing`: `full` ended in `/` (the final name
     /// must then be a directory).
     fn parent_walk(&self, host: &dyn Host, full: &[u8], c: &xattr::Cred, cx: &Cx, creating: bool) -> Result<Pw, Wr> {
+        self.parent_walk_x(host, full, c, cx, creating, false)
+    }
+    /// `want_chain`: with the inode chain, which only a rename needs; that is the walk that keeps every directory it passed.
+    fn parent_walk_x(&self, host: &dyn Host, full: &[u8], c: &xattr::Cred, cx: &Cx, creating: bool, want_chain: bool) -> Result<Pw, Wr> {
         let mut t = full;
         while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
         let trailing = t.len() != full.len();
@@ -72,7 +76,7 @@ impl Serve {
         if name.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
-        let p = self.walk_ch(host, rel(self.pfx(), pf), pf, true, c, cx, Some(&mut chain))?;
+        let p = self.walk_ch(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain))?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
         Ok(Pw { p, name: name.to_vec(), chain, trailing })
     }
@@ -352,8 +356,8 @@ impl Serve {
                 let (nore, ex) = (flags & RenameFlags::NOREPLACE != 0, flags & RenameFlags::EXCHANGE != 0);
                 if flags & !(RenameFlags::NOREPLACE | RenameFlags::EXCHANGE | RenameFlags::WHITEOUT) != 0 || (nore && ex) || (flags & RenameFlags::WHITEOUT != 0 && ex) { return Err(Wr::E(EINVAL)); }
                 // RENAME_WHITEOUT needs no CAP_MKNOD (Linux >= 5.8 exempts the 0:0 whiteout).
-                let ow = self.parent_walk(host, of, c, cx, false)?;
-                let nw = self.parent_walk(host, nf, c, cx, false)?;
+                let ow = self.parent_walk_x(host, of, c, cx, false, true)?;
+                let nw = self.parent_walk_x(host, nf, c, cx, false, true)?;
                 let (op, on, np, nn) = (&ow.p, &ow.name, &nw.p, &nw.name);
                 if !self.mayf(c, &op.v, xattr::MAY_EXEC) || !self.mayf(c, &np.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
                 let src = self.lookup_child(host, op.ino, on, cx)?;
@@ -410,7 +414,7 @@ impl Serve {
                 if let Some(d) = &dst { self.drop_inode(d.ino); }
                 r?;
                 if !ex && dst.is_some() { self.files_deleted(nf); }
-                self.files_renamed(of, nf, ex);
+                self.files_renamed(of, nf, ex, sdir || (ex && dst.as_ref().map_or(false, |d| d.v.attr.is_dir())));
                 Ok(0)
             })(),
             VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => (|| {
@@ -611,10 +615,27 @@ impl Serve {
     pub(super) fn open_create(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
         let a = |n| arg(msg, n);
         let flags = a(1);
+        // O_CREAT through a dangling symlink creates its target; O_CREAT|O_EXCL and O_NOFOLLOW never follow one.
+        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+        let mut target: Option<Vec<u8>> = None;
         let r: Result<Option<i64>, Wr> = (|| {
             let _ch = self.changing().ok_or(Wr::E(EROFS))?;
             let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
             if trailing { return Err(Wr::E(EISDIR)); }
+            // (The walk that came here has left the name in the cache as missing, unless it is a link.)
+            if follow && budget > 0 && !self.known_missing(host, p.ino, &name) {
+                if let Ok(l) = self.lookup_child(host, p.ino, &name, cx) {
+                    if l.v.attr.kind() == S_IFLNK {
+                        let mut t = Vec::new();
+                        self.fs.readlink(Ino(l.ino), &mut t)?;
+                        if t.first() == Some(&b'/') { host.redirect(&normalize(full), &t); return Err(Wr::Redirect); }
+                        let mut nf = full[..full.len() - name.len()].to_vec();
+                        nf.extend_from_slice(&t);
+                        target = Some(nf);
+                        return Ok(None);
+                    }
+                }
+            }
             self.dir_wx(c, &p)?;
             let (sq, iq, ep) = self.seed_pre(p.ino, &name);
             let g0 = self.ig_now(p.ino);
@@ -647,13 +668,15 @@ impl Serve {
         })();
         match r {
             Ok(Some(v)) => reply(v),
-            Ok(None) => self.open_x(host, msg, full, c, cx, budget - 1),
+            Ok(None) => self.open_x(host, msg, target.as_deref().unwrap_or(full), c, cx, budget - 1),
             Err(w) => self.wr(host, w),
         }
     }
 
     /// Open files name the path they were opened by: a rename moves `old` and everything below it.
-    fn files_renamed(&self, old: &[u8], new: &[u8], exchange: bool) {
+    /// `below`: a directory moved, so files opened below it are looked for too.
+    fn files_renamed(&self, old: &[u8], new: &[u8], exchange: bool, below: bool) {
+        if !below && !self.files.named(old) && !(exchange && self.files.named(new)) { return; }
         let moved = |p: &[u8], from: &[u8], to: &[u8]| -> Option<Vec<u8>> {
             if p == from { Some(to.to_vec()) }
             else if p.len() > from.len() && p.starts_with(from) && p[from.len()] == b'/' {
@@ -668,6 +691,7 @@ impl Serve {
 
     /// `path` was removed: descriptors opened by it read as `<path> (deleted)`.
     fn files_deleted(&self, path: &[u8]) {
+        if !self.files.named(path) { return; }
         self.files.each_mut(|f| {
             if f.path == path && !f.path.ends_with(b" (deleted)") { f.path.extend_from_slice(b" (deleted)"); }
         });

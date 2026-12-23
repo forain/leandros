@@ -32,3 +32,10 @@ required-features = ["kernel"]
 [[test]]
 name = "fscgen"
 required-features = ["kernel"]
+[[test]]
+name = "openfiles"
+required-features = ["kernel"]
+# A benchmark, run by hand (see the file).
+[[test]]
+name = "metabench"
+required-features = ["kernel"]

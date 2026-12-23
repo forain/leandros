@@ -27,7 +27,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use ipc::Message;
 use spin::Mutex;
 
@@ -206,8 +206,16 @@ impl<T> Bucket<T> {
 
 fn fnv(parent: u64, name: &[u8]) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ parent.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for &b in name { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01B3); }
-    (h ^ (h >> 29)) as usize
+    // Eight bytes at a time: every name on a path is hashed at least once per call. The length goes in, so that a name and the
+    // same name with zero bytes behind it differ.
+    let mut it = name.chunks_exact(8);
+    let mut mix = |w: u64| { h = (h ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd); h ^= h >> 32; };
+    for c in &mut it { mix(u64::from_le_bytes(c.try_into().unwrap())); }
+    let r = it.remainder();
+    let mut w = [0u8; 8];
+    w[..r.len()].copy_from_slice(r);
+    mix(u64::from_le_bytes(w) ^ (name.len() as u64) << 56);
+    h as usize
 }
 
 /// What the icache hands out.
@@ -257,9 +265,17 @@ impl FileTab {
 const FSHARDS: usize = 8;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
-struct Files([FShard; FSHARDS + 1]);
+struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ [AtomicU32; NPATHS]);
+const NPATHS: usize = 256;
+/// The class of an open file's path: its length and its last eight bytes.
+fn npath(p: &[u8]) -> usize {
+    let t = &p[p.len().saturating_sub(8)..];
+    let mut w = [0u8; 8];
+    w[..t.len()].copy_from_slice(t);
+    ((u64::from_le_bytes(w) ^ p.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+}
 impl Files {
-    fn new() -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default())))) }
+    fn new() -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), [const { AtomicU32::new(0) }; NPATHS]) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
@@ -274,13 +290,40 @@ impl Files {
             let mut g = self.0[s].0.lock();
             // The slot is taken only if there is room, so `f` is never lost to a full shard.
             if g.free.is_empty() && g.v.len() >= 1 << 16 { continue; }
-            return g.insert(f.take()?).map(|i| s << 16 | i);
+            let f = f.take()?;
+            // Counted before it can be found, and until it no longer can.
+            self.1[npath(&f.path)].fetch_add(1, SeqCst);
+            return g.insert(f).map(|i| s << 16 | i);
         }
         None
     }
-    fn each_mut(&self, mut f: impl FnMut(&mut OFile)) { for s in &self.0[..FSHARDS] { for o in s.0.lock().iter_mut().flatten() { f(o); } } }
+    fn remove(&self, fid: u64) -> Option<OFile> {
+        let f = self.lock(fid).remove(fid)?;
+        self.1[npath(&f.path)].fetch_sub(1, SeqCst);
+        Some(f)
+    }
+    /// May a file be open by exactly this path?
+    fn named(&self, p: &[u8]) -> bool { self.1[npath(p)].load(SeqCst) != 0 }
+    /// `f` may change the path.
+    fn each_mut(&self, mut f: impl FnMut(&mut OFile)) {
+        for s in &self.0[..FSHARDS] {
+            for o in s.0.lock().iter_mut().flatten() {
+                let was = npath(&o.path);
+                f(o);
+                let is = npath(&o.path);
+                if is != was { self.1[is].fetch_add(1, SeqCst); self.1[was].fetch_sub(1, SeqCst); }
+            }
+        }
+    }
     fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
-    fn clear(&self) { for s in &self.0[..FSHARDS] { let mut g = s.0.lock(); g.v.clear(); g.free.clear(); } }
+    fn clear(&self) {
+        for s in &self.0[..FSHARDS] {
+            let mut g = s.0.lock();
+            for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
+            g.v.clear();
+            g.free.clear();
+        }
+    }
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
@@ -754,6 +797,12 @@ impl Serve {
         let keep = e.neg && e.seen && e.expires == TTL_FOREVER;
         e.seen = true;
         Some((e.ino, e.gen, e.neg, keep))
+    }
+    /// Is `(parent, name)` cached as missing? Does not count as a lookup of the name (`seen`).
+    fn known_missing(&self, host: &dyn Host, parent: u64, name: &[u8]) -> bool {
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        b.v.iter().find(|e| e.parent == parent && &*e.name == name)
+            .map_or(false, |e| e.neg && e.epoch == self.epoch() && (e.expires == TTL_FOREVER || host.now_ns() < e.expires))
     }
     /// Drop the dentry `(parent, name)` if it still is the one of this inode.
     fn dforget(&self, parent: u64, name: &[u8], ino: u64, gen: u32) {
@@ -1516,13 +1565,13 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
     }
     pub fn close(&self, fid: u64) {
-        let f = self.files.lock(fid).remove(fid);
+        let f = self.files.remove(fid);
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
         release_hook();
     }
     /// close(2): flush (its error is the close's), then release.
     pub fn close_flush(&self, fid: u64) -> R<()> {
-        let f = self.files.lock(fid).remove(fid);
+        let f = self.files.remove(fid);
         let Some(f) = f else { return Ok(()) };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
@@ -1911,7 +1960,7 @@ impl Serve {
     /// `close(2)` of open file `fid` (no credentials needed).
     pub fn close_direct(&self, fid: u64) -> i64 {
         // `close_flush` with its existence test in the same lock round (an unknown slot is EBADF here, Ok there).
-        let Some(f) = self.files.lock(fid).remove(fid) else { return EBADF.neg() };
+        let Some(f) = self.files.remove(fid) else { return EBADF.neg() };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.fs.release(Ino(f.ino), f.fh);
         release_hook();
@@ -1959,6 +2008,9 @@ impl Serve {
         let node = match walked {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
+                // A missing intermediate directory is ENOENT whatever the mount; only a missing
+                // final name on a read-only volume is EROFS.
+                if !ro && self.fs.trait_mutations() { return self.open_create(host, msg, full, c, cx, budget); }
                 // O_CREAT through a dangling symlink creates its target.
                 if follow && budget > 0 {
                     if let Ok(l) = self.walk(host, self.rl(full), full, false, c, cx) {
@@ -1976,9 +2028,6 @@ impl Serve {
                         }
                     }
                 }
-                // A missing intermediate directory is ENOENT whatever the mount; only a missing
-                // final name on a read-only volume is EROFS.
-                if !ro && self.fs.trait_mutations() { return self.open_create(host, msg, full, c, cx, budget); }
                 if ro {
                     let t: &[u8] = { let mut t = full; while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; } t };
                     let parent = match t.iter().rposition(|&x| x == b'/') { Some(0) | None => &t[..t.len().min(1)], Some(i) => &t[..i] };
@@ -2068,7 +2117,9 @@ impl Serve {
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
         let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();
-        let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
+        let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else {
+            match self.fs.open_plain(Ino(node.ino), flags as u32, node.v.attr.gen) { Some(Ok(x)) => Some(x), Some(Err(e)) => return erv(e), None => None }
+        };
         let (fh, ofl) = match fast {
             Some(x) => x,
             None => match self.fs.open_gen(Ino(node.ino), flags as u32, Some(node.v.attr.gen), lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
