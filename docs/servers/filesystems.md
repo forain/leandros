@@ -117,7 +117,7 @@ Diagnostics every 5 s (kernel log only; `fsync.console=1` also prints them on th
 
 ### Kernel command-line knobs
 
-All are read once, from the kernel command line (`/proc/cmdline`, the stick's `limine.conf`); a key given twice takes the last value. `LEANDROS_USB_EXTRA_CMDLINE` and `nvidia-test-stick.sh --cmdline` append to the stick's.
+All are read once, from the kernel command line (`/proc/cmdline`, the stick's `limine.conf`); a key given twice takes the last value. `f2fs.mra` and `f2fs.fsync_delay_ms` can also be changed while the system runs, through `/sys/module/f2fs/parameters/`. `LEANDROS_USB_EXTRA_CMDLINE` and `nvidia-test-stick.sh --cmdline` append to the stick's.
 
 | Knob | Default | Meaning |
 |---|---|---|

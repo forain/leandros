@@ -13,6 +13,7 @@ pub mod f2fs;
 pub mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod params;
 pub mod powercap;
 pub mod thermal;
 pub mod tree;
