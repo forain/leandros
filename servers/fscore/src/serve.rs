@@ -1876,6 +1876,8 @@ impl Serve {
                     if let Ok(l) = self.walk(host, self.rl(full), full, false, c, cx) {
                         if l.v.attr.kind() == S_IFLNK {
                             let mut t = Vec::new();
+                            // It appeared after the caller's links were resolved.
+                            if host.strict_links() { return er(Errno(4100)); }
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
                                 host.redirect(&normalize(full), &t);
@@ -2388,5 +2390,38 @@ mod fifo_ids_tests {
         let reused = f.id(&env, 0, 7779, 1).unwrap();
         assert!(reused == id || f.free.contains(&id));
         assert!(!f.map.contains_key(&(1, 1)));
+    }
+    /// Creating FIFOs for ever does not use the range up: `next` is the most that were alive at once, and only a FIFO
+    /// that nobody uses gives its id to another. (2^32 creations would take a guest days; the numbers are what counts.)
+    #[test] fn churn_stays_in_the_first_ids() {
+        let env = Env::new(); let mut f = FifoIds::default();
+        env.tid.set(1);
+        for i in 0..200_000u64 {
+            let id = f.id(&env, 0, (1 << 32) - 100_000 + i, i).unwrap(); // the inode numbers pass 2^32 on the way
+            assert!(id >= FIFO_ID_BASE);
+            f.ack(&env, id);
+        }
+        assert!(f.next as usize <= FIFO_SWEEP_MIN + 1, "{}", f.next);
+        assert_eq!(f.map.len() + f.free.len(), f.next as usize);
+    }
+    /// The last ids of the range, reached directly: they are handed out, the open after them fails instead of wrapping to
+    /// an inode number below the range, and an id that comes free is used again.
+    #[test] fn range_end_fails_and_recovers() {
+        let env = Env::new(); let mut f = FifoIds::default();
+        f.next = u32::MAX - FIFO_ID_BASE - 1;
+        env.tid.set(1); env.busy.set(true);
+        assert_eq!(f.id(&env, 0, 1, 1), Some(u32::MAX - 1));
+        assert_eq!(f.id(&env, 0, 2, 1), Some(u32::MAX));
+        for i in 0..FIFO_SWEEP_MIN as u64 { assert_eq!(f.id(&env, 0, 100 + i, 1), None); }
+        assert_eq!(f.map.len(), 2);
+        // An open that found no id leaves nothing behind; the live FIFOs keep theirs.
+        assert_eq!(f.id(&env, 0, 1, 1), Some(u32::MAX - 1));
+        // Fillers from below the end let the sweep run; ino 2 goes idle and its id is the one to be had.
+        f.free.extend(FIFO_ID_BASE..FIFO_ID_BASE + FIFO_SWEEP_MIN as u32);
+        for i in 0..FIFO_SWEEP_MIN as u64 { assert!(f.id(&env, 0, 200 + i, 1).is_some()); }
+        assert_eq!(f.id(&env, 0, 300, 1), None);
+        f.ack(&env, u32::MAX);
+        env.busy.set(false);
+        assert_eq!(f.id(&env, 0, 300, 1), Some(u32::MAX));
     }
 }

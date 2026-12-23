@@ -924,6 +924,19 @@ static void port_reuse(void)
     char o[256]; snprintf(o, sizeof o, "lowerdir=%s/l,upperdir=%s/u,workdir=%s/w", B, U, U);
     char mp[128]; snprintf(mp, sizeof mp, "%s/m", B);
     check("portreuse_mount", mount("overlay", mp, "overlay", 0, o) == 0);
+    {   /* no nfs_export: no handles, except the identity-only kind (AT_HANDLE_FID), which cannot be opened */
+        struct { unsigned bytes; int type; unsigned char h[128]; } h; int mid;
+        h.bytes = 128; errno = 0;
+        long r = syscall(SYS_name_to_handle_at, AT_FDCWD, mp, &h, &mid, 0);
+        check("handle_eopnotsupp", r == -1 && errno == EOPNOTSUPP);
+        h.bytes = 128;
+        check("handle_fid_only", syscall(SYS_name_to_handle_at, AT_FDCWD, mp, &h, &mid, 0x200) == 0);
+        int md = open(mp, O_RDONLY | O_DIRECTORY); errno = 0;
+        r = syscall(SYS_open_by_handle_at, md, &h, O_RDONLY);
+        check("handle_open_refused", r == -1 && errno == EOPNOTSUPP);
+        if (r >= 0) close((int)r);
+        if (md >= 0) close(md);
+    }
     snprintf(p, sizeof p, "%s/m/f", B); int fd = open(p, O_RDWR); check("portreuse_open", fd >= 0);
     char *m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     check("portreuse_mmap", m != MAP_FAILED);

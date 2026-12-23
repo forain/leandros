@@ -192,6 +192,7 @@ const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_FUTURE_WRITE: u32 = 0x10;
+const SEAL_EXEC: u32 = 0x20;
 const SEAL_KNOWN: u32 = 0x3f;
 
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
@@ -606,6 +607,7 @@ impl InodeOps for MemFs {
             }
             let old = n.attr.size;
             if sa.mask & sa::SIZE != 0 && n.seals != 0 && ((sa.size < old && n.seals & SEAL_SHRINK != 0) || (sa.size > old && n.seals & SEAL_GROW != 0) || (sa.size != old && n.seals & SEAL_WRITE != 0)) { return Err(EPERM); }
+            if sa.mask & sa::MODE != 0 && n.seals & SEAL_EXEC != 0 && (n.attr.mode ^ sa.mode) & 0o111 != 0 { return Err(EPERM); }
             let first_gone = (sa.size + PG - 1) / PG;
             if sa.mask & sa::SIZE != 0 && sa.size < old {
                 let nn = s.nodes.get_mut(&ino.0).unwrap();
@@ -1052,6 +1054,11 @@ pub fn anon_prefix() -> Option<&'static str> {
     Some(ANON_PREFIX)
 }
 
+/// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
+pub fn anon_live() -> usize {
+    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock().nodes.len().saturating_sub(1), None => 0 }
+}
+
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
@@ -1242,7 +1249,9 @@ impl fscore::fast::FastFs for MemFast {
         let mut s = m.fs.st.lock();
         let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
         if n.seals & SEAL_SEAL != 0 { return -1; }
-        n.seals |= bits;
+        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+        let implied = if bits & SEAL_EXEC != 0 && n.attr.mode & 0o111 != 0 { SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE } else { 0 };
+        n.seals |= bits | implied;
         0
     }
     fn deny_map(&self, port: u32, file_id: u64, shared_write: bool) -> bool {
@@ -1267,11 +1276,14 @@ impl fscore::fast::FastFs for MemFast {
     fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
     }
-    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8]) {
-        let Some(m) = mnt_by_port(port) else { return };
+    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8], seals: u32) {
+        let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
         let mut g = m.fs.st.lock();
-        if let Some(n) = g.nodes.get_mut(&ino) { n.mname = name[..name.len().min(32)].to_vec(); }
+        if let Some(n) = g.nodes.get_mut(&ino).filter(|n| n.seals == 0 && n.attr.size == 0) {
+            n.mname = name[..name.len().min(32)].to_vec();
+            n.seals = seals;
+        }
     }
     fn pin(&self, port: u32, ino: u64) {
         if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock().nodes.get_mut(&ino) { n.pins += 1; } }

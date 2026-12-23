@@ -1,0 +1,14 @@
+# Host unit tests for servers/vfs/src/plock.rs (the table of file locks: ranges, splits, owners).
+# Own workspace so it builds for the host:
+#
+#   cd servers/vfs-tests && cargo test --target aarch64-apple-darwin
+[package]
+name = "vfs-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

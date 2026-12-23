@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 use spin::Mutex;
-use crate::{VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd};
+use crate::{VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd, exec_regular_only};
 
 pub const MQ_DIR: &[u8] = b"/dev/mqueue";
 const NAME_MAX: usize = 255;
@@ -51,6 +51,9 @@ struct Mq {
 static MQS: Mutex<Vec<Option<Mq>>> = Mutex::new(Vec::new());
 
 pub fn key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::MQ, slot as u32) }
+
+/// Live queues, unlinked ones that are still open included (for /proc/kobjcount).
+pub fn live_count() -> usize { MQS.lock().iter().flatten().count() }
 
 fn clean_name(name: &[u8]) -> Result<&[u8], isize> {
     let n = name.strip_prefix(b"/").unwrap_or(name);
@@ -123,6 +126,7 @@ fn install_fd(pid: u32, slot: usize, oflag: u32) -> isize {
 pub fn open_path(pid: u32, name: &[u8], oflag: u32) -> isize {
     let ns = sched::ns::ipcns_of(pid) as u32;
     let slot = match find(&MQS.lock(), ns, name) { Some(s) => s, None => return -2 };
+    if exec_regular_only() { return -13; } // kernel exec open: never a program, and nothing goes into the process's table
     install_fd(pid, slot, oflag)
 }
 

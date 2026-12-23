@@ -121,10 +121,11 @@ Before the resolver existed only `open`, `chdir`, `execve` and `pivot_root` reso
 `name_to_handle_at`/`open_by_handle_at` encode a handle the way the owning filesystem does, as Linux does (lanes fhandle, fhgeneric, fhlink, kernfsfh):
 
 - **f2fs and tmpfs** by inode number. A handle decodes through the filesystem (f2fs `i_pino`/`i_name` and a real `i_generation`, kept to 31 bits so it cannot depend on the clock; the tmpfs pool), so a renamed file reopens, a deleted one gives `ESTALE`, a generation mismatch gives `ESTALE`, and a handle to a hard link survives unlinking the name it recorded. `AT_HANDLE_FID` returns identity only.
-- **procfs, devpts, mqueue, fuse**: `name_to_handle_at` answers `EOPNOTSUPP`.
-- **sysfs and cgroup2** keep a table; cgroup2 ids are never reused ([namespaces.md](namespaces.md#cgroup-v2)).
+- **xfs, sysfs, FAT and fuse**, like every mount served by `fscore`, by inode number and generation through the volume itself (`Serve::ino_path`). A fuse handle holds only while the kernel knows the node.
+- **procfs, devpts, mqueue, overlayfs** (Linux: without `nfs_export`): `name_to_handle_at` answers `EOPNOTSUPP`.
+- **cgroup2** by its registered ids, which are never reused ([namespaces.md](namespaces.md#cgroup-v2)).
 
-The path table remains only as the fallback.
+The path table remains only as the fallback. The FID records of `fanotify` carry the same handle, generation included; an inode mark records the generation, so the event of a deleted inode has it too.
 
 ### Probed syscalls that answer ENOSYS on purpose, and statx mount ids
 

@@ -241,7 +241,6 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     e.mnt = 0; e.mns = 0;
     t.live -= 1;
     drop(t);
-    crate::ofd_locks_dropped(id);
     if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
     (true, w)
 }
@@ -249,6 +248,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 /// Run the release hook for `id`, whose last reference `put_deferred` dropped
 /// with `watched` set.
 pub fn release(id: u32) {
+    crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
@@ -289,7 +289,7 @@ pub fn live(id: u32) -> bool {
     }
 }
 
-/// Epoll registered `id`: its last `put` must call the release hook. Returns
+/// Epoll registered `id`, or it got a file lock: its last `put` must call the release hook. Returns
 /// `live(id)` as of the marking (see the kernel's epoll_ctl for the race this
 /// closes).
 pub fn mark_watched(id: u32) -> bool {
@@ -334,6 +334,29 @@ pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
     let (i, g) = split(id)?;
     let t = OFDS.lock();
     t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt))
+}
+
+/// All that `set_mnt` recorded.
+pub fn mnt_rec(id: u32) -> Option<crate::MntRec> {
+    let (i, g) = split(id)?;
+    let t = OFDS.lock();
+    t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt, e.mfl))
+}
+
+/// The ids of the mounts of namespaces that open files belong to, sorted. None: no memory.
+pub fn mounts_used() -> Option<alloc::vec::Vec<u32>> {
+    let mut v = alloc::vec::Vec::new();
+    loop {
+        let t = OFDS.lock();
+        let used = || t.s.iter().filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX).map(|e| e.mnt);
+        let n = used().count();
+        if n <= v.capacity() { v.extend(used()); break; }
+        drop(t);
+        if v.try_reserve_exact(n + 64).is_err() { return None; }
+    }
+    v.sort_unstable();
+    v.dedup();
+    Some(v)
 }
 
 /// The mount flags recorded by `set_mnt` at open time.

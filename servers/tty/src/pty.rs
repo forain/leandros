@@ -442,6 +442,9 @@ pub fn find(inst: u32, num: usize) -> Option<usize> {
                              && p.inst == inst && p.num as usize == num)
 }
 
+/// Live pairs, those with only a slave left included, without the consoles' (for /proc/kobjcount).
+pub fn live_count() -> usize { PTYS.lock().iter().filter(|p| p.in_use && p.vt == 0).count() }
+
 /// Call `f(num)` for each live pty of instance `inst`.
 pub fn each_in(inst: u32, mut f: impl FnMut(usize)) {
     let ptys = PTYS.lock();
