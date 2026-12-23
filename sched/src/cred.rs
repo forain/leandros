@@ -62,6 +62,20 @@ fn may_signal(c: &Caller, t: &Task, sig: u32) -> bool {
     sig == SIGCONT && t.sid == c.sid
 }
 
+/// Who pays for a place in a table of all users ([`crate::share`]) that the calling task takes: its real user, or for a task in a
+/// user namespace the creator of the outermost one, so that a range of subordinate ids gives no more shares. Takes no lock of
+/// the scheduler. Before the first task, and with the credential snapshots switched off, the kernel pays.
+pub fn payer() -> crate::share::Payer {
+    const LIFTS: u64 = 1 << crate::caps::CAP_SYS_ADMIN | 1 << crate::caps::CAP_SYS_RESOURCE;
+    let (uid, mut ns, caps) = crate::fsctx::with_current(|d| (d.cred.ruid, d.cred.userns, d.cred.caps[0])).unwrap_or((0, 0, LIFTS));
+    if ns == 0 { return crate::share::Payer { uid, privileged: caps & LIFTS != 0 }; }
+    loop {
+        let up = crate::ns::parent(ns);
+        if up == 0 { return crate::share::Payer { uid: crate::ns::owner(ns).0, privileged: false }; }
+        ns = up;
+    }
+}
+
 /// Permission and existence check for a process-directed signal (`kill(pid)`,
 /// `rt_sigqueueinfo`). 0 = allowed, else -ESRCH / -EPERM. `sig == 0` (the
 /// existence probe) is checked like any other signal, as on Linux.

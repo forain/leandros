@@ -26,8 +26,9 @@ pub enum LockKey {
 /// Who holds or asks for a lock on `key`. `ofd` != 0: an open file description (flock, OFD locks), else the descriptor
 /// table `files`, which is a process's own unless it was made with CLONE_FILES (Linux: `current->files`).
 /// `flock`: the lock is of flock(2), which has no conflict with the fcntl ones. `pid` is only what F_GETLK reports.
+/// `payer`: the user that new records count for.
 #[derive(Clone, Copy, Debug)]
-pub struct Owner { pub key: LockKey, pub flock: bool, pub pid: u32, pub files: u64, pub ofd: u32 }
+pub struct Owner { pub key: LockKey, pub flock: bool, pub pid: u32, pub files: u64, pub ofd: u32, pub payer: u32 }
 
 /// `[start, end)`; an `end` of `u64::MAX` is the end of the file, however long it gets.
 #[derive(Clone, Copy, Debug)]
@@ -87,14 +88,36 @@ impl Table {
     }
 
     /// Make `[start, end)` of `o`'s locks exclusive, shared or (None) unlocked. The caller has looked for conflicts.
+    /// `room(user, mine, used)`: may `user`, who has `mine` of `used` records, have one more? It is asked about what there will
+    /// be, and only when that is more than now. The two halves of a split record count for the user the record counted for.
     /// True: somebody may get a lock now that he did not get before. Err: no room, and nothing has changed.
-    pub fn set(&mut self, o: &Owner, start: u64, end: u64, exclusive: Option<bool>) -> Result<bool, ()> {
-        let mut need = exclusive.is_some() as usize;
-        for l in self.v.iter().filter(|l| l.of(o)) {
-            if Some(l.exclusive) == exclusive { if l.start <= start && end <= l.end { return Ok(false); } }
-            else if l.start < start && end < l.end { need += 1; } // at most one is that long
+    pub fn set(&mut self, o: &Owner, start: u64, end: u64, exclusive: Option<bool>, room: impl Fn(u32, usize, usize) -> bool) -> Result<bool, ()> {
+        let (mut after, mut had, mut has, mut split) = (0, 0, 0, None);
+        for l in &self.v {
+            let mut stays = true;
+            if l.of(o) {
+                if Some(l.exclusive) == exclusive {
+                    if l.start <= start && end <= l.end { return Ok(false); }
+                    stays = end < l.start || l.end < start; // else it becomes part of the new one
+                } else if l.start < start && end < l.end { split = Some(l.by.payer); } // at most one is that long
+                else { stays = l.start < start || end < l.end; }
+            }
+            let mine = l.by.payer == o.payer;
+            after += stays as usize;
+            had += mine as usize;
+            has += (mine && stays) as usize;
         }
-        if need > 0 && (self.v.len() + need > MAX_LOCKS || self.v.try_reserve(need).is_err()) { return Err(()); }
+        let new = exclusive.is_some();
+        let own = new as usize + (split == Some(o.payer)) as usize;
+        has += own;
+        after += new as usize + split.is_some() as usize;
+        let more = after.saturating_sub(self.v.len());
+        if more > 0 && after > MAX_LOCKS { return Err(()); }
+        if own > 0 && (more > 0 || has > had) && !room(o.payer, has - 1, after - 1) { return Err(()); }
+        if let Some(p) = split.filter(|p| *p != o.payer) {
+            if !room(p, self.v.iter().filter(|l| l.by.payer == p).count(), after - 1) { return Err(()); }
+        }
+        if more > 0 && self.v.try_reserve(more).is_err() { return Err(()); }
         let (mut from, mut to, mut tail, mut freed) = (start, end, None, false);
         let mut i = 0;
         while i < self.v.len() {
