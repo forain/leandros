@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """s3guesttest.py [arch] [tag]: suspend to RAM and back in a guest (x86_64).
 
-SELF_BOOTS: runs `runtests.py --suite s3guest` in a VM of its own with `pm.s3=1 nosmp`. The guest part is
+Runs `runtests.py --suite s3guest` in a VM of its own with `pm.s3=1 nosmp`. The guest part is
 `/bin/suspendtest --s3`: it arms the RTC alarm, sleeps, and checks clocks, timers, steal time and disks after the wake, twice. This script
 then reads the kernel's log of the sleeps: real resumes, every virtio device set up again, and on KVM the clock record of the boot CPU registered
 again. The boot is time-bounded: a guest that does not wake up is a FAIL. Exit 0 iff everything passed.
@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SELF_BOOTS = True  # runtests.py below does
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 tag = sys.argv[2] if len(sys.argv) > 2 else f"s3guest-{arch}"
 BOOT_TIMEOUT = int(os.environ.get("S3GUEST_BOOT_TIMEOUT", "600"))
