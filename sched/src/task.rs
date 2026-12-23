@@ -583,8 +583,9 @@ pub struct Task {
     /// AArch64: TPIDR_EL0, saved/restored on switch.
     pub tls_base: u64,
     /// x86-64: the user GS.base (arch_prctl ARCH_SET_GS). Loaded into the
-    /// GS_BASE MSR on every return to user mode on the CPU running the task
-    /// (see `arch_set_user_gs`). Unused on AArch64.
+    /// GS_BASE at the first return to user mode after a dispatch (see
+    /// `arch_set_user_gs`); a base the task loads itself (`wrgsbase`) is
+    /// stored here when it is switched out. Unused on AArch64.
     pub user_gs_base: u64,
 
     // ââ Filesystem state ââââââââââââââââââââââââââââââââââââââââââââââââââââââ

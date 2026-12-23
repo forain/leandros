@@ -220,6 +220,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_group_kill_exiting_sibling_effects() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_arch_gs_base() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_user_wrgsbase() { failures += 1; }
 
     puts(b"--- pthreadtest done ---\n\0".as_ptr());
     failures
@@ -323,6 +325,79 @@ extern "C" fn gs_worker(_arg: *mut c_void) -> *mut c_void {
         GS_WORKER_SAW = [r as u64, gs_read_u64()];
     }
     core::ptr::null_mut()
+}
+
+// ── 1e. A GS base loaded with `wrgsbase` survives the kernel ────────────────
+//
+// CR4.FSGSBASE lets user code load GS.base without a system call. Every kernel
+// exit used to put back the last ARCH_SET_GS value. Check: the base holds over
+// a system call, timer ticks and sleeps, ARCH_GET_GS reports it, a second
+// thread keeps its own, a forked child inherits it, ARCH_SET_GS still wins.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn wrgsbase(v: u64) { core::arch::asm!("wrgsbase {}", in(reg) v, options(nostack)); }
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn wrgs_worker(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        wrgsbase(core::ptr::addr_of!(GS_CELL_WORKER) as u64);
+        for _ in 0..5 { usleep(3_000); }
+        GS_WORKER_SAW = [0, gs_read_u64()];
+    }
+    core::ptr::null_mut()
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_user_wrgsbase() -> bool {
+    let name = b"user_wrgsbase\0";
+    if core::arch::x86_64::__cpuid(0).eax < 7 || core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0 {
+        let msg = b"[user_wrgsbase] CPU without FSGSBASE, skipped\n";
+        write(1, msg.as_ptr(), msg.len());
+        return report(name, true);
+    }
+    let cell = core::ptr::addr_of!(GS_CELL_MAIN) as u64;
+    // Known to the kernel: 0. Everything below must come from the register.
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+    wrgsbase(cell);
+    syscall(39);  // getpid
+    syscall(110); // getppid
+    let mut bad: u32 = 0;
+    // Compare the base itself first: a lost one (0) would fault on the load.
+    let base = || { let v: u64; core::arch::asm!("rdgsbase {}", out(reg) v, options(nomem, nostack)); v };
+    if base() != cell { bad |= 1; }
+    let mut got: u64 = 0;
+    if syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut got as *mut u64) != 0 || got != cell { bad |= 2; }
+    // Timer ticks: about 50 ms and more in user mode.
+    for i in 0..50_000_000u64 { core::hint::black_box(i); }
+    if base() != cell { bad |= 4; }
+    let mut thread: pthread_t = core::ptr::null_mut();
+    GS_WORKER_SAW = [1, 0];
+    if pthread_create(&mut thread, core::ptr::null(), wrgs_worker, core::ptr::null_mut()) != 0 {
+        return report(name, false);
+    }
+    for _ in 0..10 {
+        usleep(2_000);
+        if base() != cell { bad |= 8; }
+    }
+    let mut rv: *mut c_void = core::ptr::null_mut();
+    pthread_join(thread, &mut rv);
+    if GS_WORKER_SAW != [0, GS_CELL_WORKER] { bad |= 16; }
+    let child = fork();
+    if child == 0 {
+        usleep(3_000);
+        exit(if base() == cell { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    waitpid(child, &mut st, 0);
+    if st != 0 { bad |= 32; }
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+    if base() != 0 { bad |= 64; }
+    if bad != 0 {
+        let mut msg = *b"[user_wrgsbase] failed checks (bit mask): 000\n";
+        msg[42] += (bad / 100) as u8; msg[43] += (bad / 10 % 10) as u8; msg[44] += (bad % 10) as u8;
+        write(1, msg.as_ptr(), msg.len());
+    }
+    report(name, bad == 0)
 }
 
 #[cfg(target_arch = "x86_64")]

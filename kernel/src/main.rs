@@ -1911,6 +1911,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     {
         extern "C" { fn arch_set_sysret(on: bool); }
         unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
+        // `x86.gslive=0`: a `wrgsbase` of user code does not survive the next kernel exit.
+        extern "C" { fn arch_set_gslive(on: bool); }
+        unsafe { arch_set_gslive(cmdline_knob("x86.gslive").map_or(true, |v| v != "0")); }
     }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
     // `mm.prefarr=0` (default 1): fall back to the PAGE_REFS tree instead of dense per-frame reference counts (mm/src/pageref.rs).

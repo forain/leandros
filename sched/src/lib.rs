@@ -1201,6 +1201,10 @@ extern "C" {
     /// x86-64: the user GS.base the next return to user mode on this CPU
     /// loads. AArch64: no-op.
     fn arch_set_user_gs(base: u64);
+    /// x86-64: the GS.base of the task that runs, or ran last, on this CPU, with what it loaded
+    /// itself (`wrgsbase`). Interrupts masked.
+    #[cfg(target_arch = "x86_64")]
+    fn arch_user_gs() -> u64;
     #[cfg(not(target_arch = "x86_64"))]
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
@@ -9059,6 +9063,14 @@ fn scheduler_run_loop() -> ! {
                 CURRENT_SLOT[id].store(usize::MAX, Ordering::Relaxed);
                 rseq::cid_release(id);
 
+                // User code may load its GS base itself (`wrgsbase`): the task takes the new one
+                // along, before its run guard goes and another CPU can dispatch it.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let gs = arch_user_gs();
+                    if gs != slot::slot(idx).m_gs.load(Ordering::Relaxed) { store_user_gs_base(pid, gs); }
+                }
+
                 // Detach from the task's page table before it can be freed:
                 // if this task exits (reaped below) or exits later on another
                 // CPU, its tables are released and reused — a CPU still
@@ -10655,17 +10667,28 @@ pub fn set_fs_base(addr: u64) {
 /// arch_prctl(ARCH_SET_GS): record the calling thread's user GS base and make
 /// this CPU's next return to user mode load it.
 pub fn set_user_gs_base(addr: u64) {
-    let pid = current_pid();
+    store_user_gs_base(current_pid(), addr);
+    unsafe { arch_set_user_gs(addr); }
+}
+
+fn store_user_gs_base(pid: u32, addr: u64) {
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         t.user_gs_base = addr;
         slot::publish(t);
     }
-    unsafe { arch_set_user_gs(addr); }
 }
 
+/// The calling thread's user GS base, also when it loaded it itself (`wrgsbase`).
 pub fn get_user_gs_base() -> u64 {
-    let pid = current_pid();
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.user_gs_base).unwrap_or(0)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let flags = ksync::irq_save();
+        let gs = unsafe { arch_user_gs() };
+        ksync::irq_restore(flags);
+        gs
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
 }
 
 pub fn get_fs_base() -> u64 {

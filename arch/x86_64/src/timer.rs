@@ -808,8 +808,7 @@ pub fn arm_deadline(deadline_ns: u64) {
     if TSC_PER_TICK.load(Ordering::Relaxed) == 0 || TICKS_PER_IRQ.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let flags: u64;
-    unsafe { core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem)); }
+    let flags = crate::arch_interrupt_save();
     let cpu = unsafe { super::smp::arch_cpu_id() }.min(TIMER_MAX_CPUS - 1);
     let t = ns_to_tsc(deadline_ns);
     let mut os = ONESHOT_TSC[cpu].load(Ordering::Relaxed);
@@ -829,7 +828,7 @@ pub fn arm_deadline(deadline_ns: u64) {
                 unsafe { tscdl_arm(t); }
                 LAPIC_STATE[cpu].store(ST_DEADLINE, Ordering::Relaxed);
             }
-            if flags & (1 << 9) != 0 { unsafe { core::arch::asm!("sti", options(nomem, nostack)); } }
+            crate::arch_interrupt_restore(flags);
             return;
         }
         let want = tsc_delta_to_count(t.saturating_sub(rdtsc()));
@@ -842,7 +841,7 @@ pub fn arm_deadline(deadline_ns: u64) {
             LAPIC_STATE[cpu].store(ST_DEADLINE, Ordering::Relaxed);
         }
     }
-    if flags & (1 << 9) != 0 { unsafe { core::arch::asm!("sti", options(nomem, nostack)); } }
+    crate::arch_interrupt_restore(flags);
 }
 
 /// Service a due one-shot deadline and reprogram the countdown for whichever
@@ -911,8 +910,7 @@ pub fn check_alive() -> bool {
     // TSC-deadline mode has no periodic hardware: every tick is a one-shot
     // that a lost write or interrupt can kill, so ST_PERIODIC is checked too.
     if st == ST_PERIODIC && !tscdl() && DBG_FIXMASK.load(Ordering::Relaxed) & 2 == 0 { return false; }
-    let flags: u64;
-    unsafe { core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem)); }
+    let flags = crate::arch_interrupt_save();
     // Re-check with IRQs off: the tick may have landed meanwhile.
     let last = LAST_IRQ_TSC[cpu].load(Ordering::Relaxed);
     let mut rearmed = false;
@@ -931,7 +929,7 @@ pub fn check_alive() -> bool {
         LAST_IRQ_TSC[cpu].store(rdtsc(), Ordering::Relaxed);
         rearmed = true;
     }
-    if flags & (1 << 9) != 0 { unsafe { core::arch::asm!("sti", options(nomem, nostack)); } }
+    crate::arch_interrupt_restore(flags);
     rearmed
 }
 

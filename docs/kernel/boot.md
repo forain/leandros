@@ -178,6 +178,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `sched.prof=` | `0` | `1` enables per-path profiling counters | [scheduler](scheduler.md) |
 | `tlb.off=N` | `0` | TLB-shootdown experiment selector (test aid) | [memory](memory.md) |
 | `x86.sysret=` | `1` | `0` exits system calls with `iretq` | [arch-x86_64](arch-x86_64.md) |
+| `x86.gslive=` | `1` | `0` reloads the user GS base the kernel knows at every exit, dropping a `wrgsbase` of user code | [arch-x86_64](arch-x86_64.md) |
 | `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
 | `amdvi.off=` | `0` | `1` skips AMD-Vi detection | [arch-x86_64](arch-x86_64.md) |
 | `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
