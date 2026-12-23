@@ -473,37 +473,44 @@ pub fn init() {
     }
     VDSO_PHYS.store(im, Ordering::Release);
     VVAR_PHYS.store(vv, Ordering::Release);
-    sched::register_clock_publish(publish);
+    sched::register_clock_publish(publish_with);
     publish();
 }
 
 /// Refresh the data page from the timekeeping state (seqlock writer).
-pub fn publish() {
-    let Some(v) = vvar() else { return };
-    let mut p = [0u64; 3];
-    let st = unsafe { arch_clock_params(p.as_mut_ptr()) };
-    let trusted = match crate::cmdline_knob("vdso.tsc") {
-        Some("0") => false,
-        Some("1") => true,
-        _ => st & 2 != 0,
-    };
-    let enabled = st & 1 != 0 && trusted;
+pub fn publish() { publish_with(&mut || {}) }
+
+/// The same, with `change` made while user mode waits: a clock that gets another
+/// rate gets it here and in the kernel at one time.
+fn publish_with(change: &mut dyn FnMut()) {
+    let Some(v) = vvar() else { return change() };
+    let forced = match crate::cmdline_knob("vdso.tsc") { Some("0") => Some(false), Some("1") => Some(true), _ => None };
+    // Every reader waits for the writer: no interrupt in between.
+    let irq = sched::ksync::irq_save();
     while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+    // Under the lock, so that the last writer has the latest state; before the
+    // readers wait, because it asks the CPU for its features.
+    let st = unsafe { arch_clock_params([0u64; 3].as_mut_ptr()) };
+    let enabled = st & 1 != 0 && forced.unwrap_or(st & 2 != 0);
     unsafe {
         let seq = &*(v as *const core::sync::atomic::AtomicU32);
         let s = seq.load(Ordering::Relaxed);
         seq.store(s.wrapping_add(1), Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::SeqCst);
+        change();
         (v.add(4) as *mut u32).write_volatile(enabled as u32);
-        (v.add(8) as *mut u64).write_volatile(p[0]);
-        (v.add(16) as *mut u64).write_volatile(p[1]);
-        (v.add(24) as *mut u32).write_volatile(p[2] as u32);
+        if let Some(p) = sched::clock::CLOCK.params() {
+            (v.add(8) as *mut u64).write_volatile(p.epoch);
+            (v.add(16) as *mut u64).write_volatile(p.mult);
+            (v.add(24) as *mut u32).write_volatile(p.shift);
+        }
         (v.add(32) as *mut i64).write_volatile(sched::realtime_offset_ns());
         (v.add(40) as *mut u64).write_volatile(crate::syscall::clock_resolution_ns());
         core::sync::atomic::fence(Ordering::SeqCst);
         seq.store(s.wrapping_add(2), Ordering::Release);
     }
     WRITER.store(false, Ordering::Release);
+    sched::ksync::irq_restore(irq);
 }
 
 /// Map the data page and the image into a fresh address space; returns the

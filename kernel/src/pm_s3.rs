@@ -165,7 +165,7 @@ fn suspend_inner(core_only: bool) -> i32 {
     }
 
     unsafe { asm!("cli", options(nomem, nostack)); }
-    let mono = timer::monotonic_ns();
+    let (mono, raw) = (timer::monotonic_ns(), sched::monotonic_raw_ns());
     let rtc0 = rtc::epoch_secs();
     let io = unsafe { ioapic::pm_save() };
     unsafe { s3::save_ctx(); }
@@ -193,7 +193,7 @@ fn suspend_inner(core_only: bool) -> i32 {
     if state_lost {
         unsafe {
             if let Some(io) = io.as_ref() { s3::resume_irq_hw(io); } else { arch_x86_64::apic::init(); }
-            delta = s3::rebase_clock(mono);
+            delta = s3::rebase_clock(mono, raw);
             s3::restart_timer();
         }
         if let Some(n) = rtc::epoch_secs() { sched::set_realtime_ns(n * 1_000_000_000); }

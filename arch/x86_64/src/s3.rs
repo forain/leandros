@@ -354,9 +354,10 @@ pub unsafe fn resume_irq_hw(io: &ioapic::PmState) {
     ioapic::pm_restore(io);
 }
 
-/// Re-seed the monotonic clock (TSC epoch and every raw-TSC variable) so that
-/// CLOCK_MONOTONIC continues from `mono_ns`; returns the TSC delta applied.
-pub unsafe fn rebase_clock(mono_ns: u64) -> u64 { timer::pm_rebase(mono_ns) }
+/// Re-seed the clocks (TSC epochs and every raw-TSC variable) so that
+/// CLOCK_MONOTONIC continues from `mono_ns` and CLOCK_MONOTONIC_RAW from
+/// `raw_ns`; returns the TSC delta applied.
+pub unsafe fn rebase_clock(mono_ns: u64, raw_ns: u64) -> u64 { timer::pm_rebase(mono_ns, raw_ns) }
 
 /// Then restart this CPU's local timer (after the rebase, IRQs still off).
 pub unsafe fn restart_timer() { timer::init_local_timer(); apic::eoi(); }

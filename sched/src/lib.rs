@@ -67,6 +67,7 @@ pub mod ksync;
 pub mod kthread;
 pub mod workqueue;
 pub mod hrtimer;
+pub mod clock;
 /// Sleeping FIFO mutex with hold/wait accounting for locks held across device I/O (F2FS_MOUNTS).
 pub mod iolock;
 pub mod percpu;
@@ -1216,6 +1217,8 @@ extern "C" {
     fn arch_timer_arm_deadline(deadline_ns: u64);
     /// Monotonic nanoseconds since boot (sub-tick), for CPU-time accounting.
     fn arch_monotonic_ns() -> u64;
+    /// The free-running counter behind it, read in program order.
+    fn arch_clock_count() -> u64;
     /// Cumulative hypervisor steal ns of a CPU (x86 KVM; 0 elsewhere); the
     /// `_self` form is called by the CPU itself and registers it on first use.
     fn arch_steal_ns_self(cpu: usize) -> u64;
@@ -2459,7 +2462,8 @@ pub fn ticks() -> u64 {
 }
 
 /// CLOCK_MONOTONIC in nanoseconds: the architecture's free-running counter
-/// (CNTVCT_EL0 / TSC) against the boot epoch, sub-tick, never decreasing.
+/// (CNTVCT_EL0 / TSC) against the boot epoch at the rate adjtimex gave the
+/// clock (`clock.rs`), sub-tick, never decreasing.
 ///
 /// This is THE monotonic source for every timed wait in the kernel. Every
 /// `poll_deadline`, `NEXT_POLL_DEADLINE`, timerfd deadline and futex timeout
@@ -2476,30 +2480,40 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
-/// `(mult, shift)` turning counter cycles into nanoseconds as
-/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
-/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
-/// nanosecond deadline up converts back to at least that deadline. The shift
-/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
-/// `monotonic_ns` and the vDSO use this same pair, so both read identical
-/// values from one counter reading.
-pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
-    let f = freq_hz.max(1) as u128;
-    let mut s = 63u32;
-    loop {
-        let m = (((1_000_000_000u128) << s) + f - 1) / f;
-        if m < (1u128 << 64) { return (m as u64, s); }
-        s -= 1;
-    }
+pub use clock::clock_mult_shift;
+fn clock_cpu() -> u32 { unsafe { cpu_id() as u32 } }
+
+/// CLOCK_MONOTONIC_RAW: the counter against the boot epoch at its own rate,
+/// whatever rate `set_clock_rate` gave the other clocks.
+pub fn monotonic_raw_ns() -> u64 {
+    clock::CLOCK.raw_now(|| unsafe { arch_clock_count() }).unwrap_or_else(monotonic_ns)
 }
 
-/// Publication hook: the kernel's vDSO data page refreshes itself when the
-/// wall-clock offset steps.
+/// Publication hook of the kernel's vDSO data page. It runs the change it is
+/// given while its readers wait and shows the state after it, so that no reading
+/// through one way is behind an earlier one through the other.
+type ClockPublish = fn(&mut dyn FnMut());
 static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
-pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
-fn clock_publish() {
+pub fn register_clock_publish(f: ClockPublish) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish_with(change: &mut dyn FnMut()) {
     let f = CLOCK_PUBLISH.load(Ordering::Acquire);
-    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+    if f != 0 { let f: ClockPublish = unsafe { core::mem::transmute(f) }; f(change); } else { change(); }
+}
+fn clock_publish() { clock_publish_with(&mut || {}) }
+
+/// Let every clock but CLOCK_MONOTONIC_RAW gain `rate` (ns << 32 per second;
+/// lose, below 0) against the counter from now on. Deadlines stay as they are:
+/// a CPU whose one-shot timer was armed for the old rate arms it again when it
+/// fires early, and its 100 Hz tick bounds how late it can be.
+pub fn set_clock_rate(rate: i64) {
+    static WRITER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    clock_publish_with(&mut || {
+        let irq = ksync::irq_save();
+        while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+        clock::CLOCK.set_rate(|| unsafe { arch_clock_count() }, rate);
+        WRITER.store(false, Ordering::Release);
+        ksync::irq_restore(irq);
+    });
 }
 
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the

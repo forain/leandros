@@ -18,6 +18,12 @@ The kernel has exactly one monotonic clock — the architecture's free-running c
 
 ## How it works
 
+### The clock state
+
+[sched/src/clock.rs](../../sched/src/clock.rs) holds how a counter reading becomes nanoseconds: `((counter - epoch) * mult) >> shift`, in one cache line under a sequence count. `sched::set_clock_rate(rate)` makes the clocks gain or lose against the counter: it takes a new `mult` and an epoch that gives the same time at that counter value, so nothing jumps. Deadlines are kept in monotonic nanoseconds and stay right; a CPU's one-shot armed for the old rate is armed again if it fires early, and the tick bounds how late it can be. The writer makes the count odd before it reads the counter, and readers wait while it is odd: a reading of the old rate can therefore not come after one of the new, even if a host stops the writer's vCPU in between, for then the readers wait. The writer has interrupts masked; an NMI or a fault on its CPU, which cannot wait for it, uses the old numbers, kept for that. `sched::monotonic_raw_ns()` is the same counter with the epoch and `mult` of the boot. The 100 Hz grid, the calibration of a KVM guest's TSC and the pvclock have the rate of the counter, not of the clock.
+
+`sched/clock-tests` runs the file on the host: `cd sched/clock-tests && cargo test --target x86_64-unknown-linux-gnu`.
+
 ### The tick and one-shot deadlines
 
 **The 100 Hz tick** drives scheduling, the per-CPU watchdog and tick hooks. It is programmed as an **absolute grid**: on AArch64 deadline *k* is `EPOCH + k × interval` in CNTVCT units written to `CNTV_CVAL_EL0`; on x86-64 the LAPIC runs periodic against a TSC grid. When the handler finds more than one grid point has passed (a long IRQ-masked section, a stalled vCPU, a lost timer edge later repaired by the alive check) it does *not* fire the missed ticks back to back: it skips to the next future grid point and credits the elapsed count to `TIMER_TICKS`, so `sched::ticks()` stays a faithful 10 ms count without an interrupt storm. See [arch-aarch64.md](arch-aarch64.md) and [arch-x86_64.md](arch-x86_64.md) for the per-arch timer hardware.
@@ -170,6 +176,7 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 | What | Where |
 |---|---|
 | `monotonic_ns`, `realtime_ns`, offset, `NEXT_POLL_DEADLINE`, `register_poll_deadline`, `timer_deadline_irq`, `service_poll_deadlines` | [sched/src/lib.rs](../../sched/src/lib.rs) |
+| Clock state: epoch, rate, raw clock | [sched/src/clock.rs](../../sched/src/clock.rs), host tests in `sched/clock-tests` |
 | Kernel hrtimers | [sched/src/hrtimer.rs](../../sched/src/hrtimer.rs) |
 | Arch timers, grid, one-shot state machines | [arch/aarch64/src/timer.rs](../../arch/aarch64/src/timer.rs), [arch/x86_64/src/timer.rs](../../arch/x86_64/src/timer.rs) |
 | RTCs | [arch/aarch64/src/rtc.rs](../../arch/aarch64/src/rtc.rs), [arch/x86_64/src/rtc.rs](../../arch/x86_64/src/rtc.rs) |
