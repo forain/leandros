@@ -40,6 +40,7 @@ pub const CTRL_NAMES: [&str; 4] = ["cpu", "io", "memory", "pids"];
 const E_NOENT: isize = -2;
 const E_SRCH: isize = -3;
 const E_AGAIN: isize = -11;
+const E_NOMEM: isize = -12;
 const E_BUSY: isize = -16;
 const E_EXIST: isize = -17;
 const E_NODEV: isize = -19;
@@ -208,10 +209,14 @@ pub fn set_dir_owner(cg: CgId, uid: u32, gid: u32) {
 }
 
 /// mkdir: a new child of `parent_cg`. Errors: ENOENT parent gone, EEXIST,
-/// EINVAL bad name, EAGAIN depth/descendant limit, ENOSPC table full.
+/// EINVAL bad name, EAGAIN depth/descendant limit, ENOSPC table full, ENOMEM.
 /// `forget`: drop what others keep about the number, before the cgroup can be found.
 pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId)) -> Result<CgId, isize> {
     if !valid_name(name) { return Err(E_INVAL); }
+    // Copied before the spin lock: memory may be short.
+    let mut own = String::new();
+    if own.try_reserve_exact(name.len()).is_err() { return Err(E_NOMEM); }
+    own.push_str(name);
     let mut t = TREE.lock();
     init_tree(&mut t);
     if !alive(parent_cg) { return Err(E_NOENT); }
@@ -250,7 +255,7 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId))
             STAT_SYS_NS[i].store(0, Release);
             crate::cgcpu::reset(i as CgId);
             GEN[i].fetch_add(1, AcqRel);
-            t.names[i] = String::from(name);
+            t.names[i] = own;
             t.owner[i] = (uid, gid);
             t.creator[i] = (uid, gid);
             KILLED_AT[i].store(0, Release);

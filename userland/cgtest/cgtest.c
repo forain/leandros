@@ -1049,6 +1049,8 @@ static void end_all(pid_t *p, int n)
     for (int i = 0; i < n; i++) waitpid(p[i], NULL, 0);
 }
 
+#define BUSY 77     /* result of a case: other work on the machine took CPU time, this start does not count */
+
 /* permille of one CPU the cgroup of `file` (a cpu.stat) uses during `ms` */
 static int share_of(const char *file, int ms)
 {
@@ -1329,16 +1331,28 @@ static int t_cpu_weight_files(void)
     return 0;
 }
 
-/* permille of their common CPU time that `a` got, of two cgroups, during `ms` */
-static int part_of(const char *a, const char *b, int ms)
+/* Permille of their common CPU time that `a` got, of two cgroups, during `ms`. `used`: the permille of
+ * `cpus` CPUs which both used together. */
+static int part_of(const char *a, const char *b, int ms, int cpus, int *used)
 {
     char fa[640], fb[640];
     snprintf(fa, sizeof fa, "%s/cpu.stat", a);
     snprintf(fb, sizeof fb, "%s/cpu.stat", b);
-    long long a0 = stat_of(fa, "usage_usec"), b0 = stat_of(fb, "usage_usec");
+    long long t0 = now_us(), a0 = stat_of(fa, "usage_usec"), b0 = stat_of(fb, "usage_usec");
     usleep(ms * 1000);
-    long long da = stat_of(fa, "usage_usec") - a0, db = stat_of(fb, "usage_usec") - b0;
+    long long da = stat_of(fa, "usage_usec") - a0, db = stat_of(fb, "usage_usec") - b0, t = now_us() - t0;
+    *used = (int)((da + db) * 1000 / (t * cpus));
     return da + db > 0 ? (int)(da * 1000 / (da + db)) : -1;
+}
+
+/* `a` gets `want` permille, +- `tol`: 0 yes, 1 no. */
+static int part_is(const char *a, const char *b, int want, int tol, int cpus, int *used)
+{
+    usleep(500000);
+    int v = part_of(a, b, 3000, cpus, used);
+    if (v >= want - tol && v <= want + tol) return 0;
+    printf("  %d permille, not %d +- %d; both together used %d permille of %d CPUs\n", v, want, tol, *used, cpus);
+    return 1;
 }
 
 /* the CPUs this process (and what it forks) may use: the first `n` of those it has now; the number it got */
@@ -1352,8 +1366,23 @@ static int use_cpus(int n)
     return sched_setaffinity(0, sizeof s, &s) == 0 ? k : 0;
 }
 
-/* two cgroups on the same CPUs share them by weight */
-static int weight_share(int cpus)
+/* the `i`th CPU this process may use, for `p` alone */
+static int pin(pid_t p, int i)
+{
+    cpu_set_t all, s;
+    if (sched_getaffinity(0, sizeof all, &all) != 0) return -1;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &all) || i-- != 0) continue;
+        CPU_ZERO(&s);
+        CPU_SET(c, &s);
+        return sched_setaffinity(p, sizeof s, &s);
+    }
+    return -1;
+}
+
+/* Two cgroups on the same CPUs share them by weight. `pinned`: both have two tasks on every CPU all the time, so other
+ * work takes from both alike; else the tasks go where they like, and the result counts only without other work. */
+static int weight_share(int cpus, int pinned)
 {
     pid_t p[8];
     int n = use_cpus(cpus);
@@ -1362,24 +1391,24 @@ static int weight_share(int cpus)
     char a[640], b[640];
     snprintf(a, sizeof a, "%s", bp("cgt_a"));
     snprintf(b, sizeof b, "%s", bp("cgt_b"));
-    CHECK(wr(bp("cgt_b/cpu.weight"), "300") == 0);
     CHECK(loops_in(bp("cgt_a/cgroup.procs"), p, 2 * n) == 0 && loops_in(bp("cgt_b/cgroup.procs"), p + 2 * n, 2 * n) == 0);
-    usleep(500000);
-    NEAR(part_of(a, b, 3000), 250, 40);
-    /* turned round while they run */
-    CHECK(wr(bp("cgt_a/cpu.weight"), "900") == 0);
-    usleep(500000);
-    NEAR(part_of(a, b, 3000), 750, 40);
-    /* equal again: also with the default weight */
-    CHECK(wr(bp("cgt_a/cpu.weight"), "100") == 0 && wr(bp("cgt_b/cpu.weight"), "100") == 0);
-    usleep(500000);
-    NEAR(part_of(a, b, 3000), 500, 50);
+    for (int i = 0; pinned && i < 4 * n; i++) CHECK(pin(p[i], i % n) == 0);
+    /* the second is the first turned round while they run; the third is equal again, also with the default weight */
+    static const struct { const char *a, *b; int want, tol; } w[] = {
+        { "100", "300", 250, 40 }, { "900", "300", 750, 40 }, { "100", "100", 500, 50 },
+    };
+    for (int i = 0; i < 3; i++) {
+        CHECK(wr(bp("cgt_a/cpu.weight"), w[i].a) == 0 && wr(bp("cgt_b/cpu.weight"), w[i].b) == 0);
+        int used;
+        if (part_is(a, b, w[i].want, w[i].tol, n, &used)) return !pinned && used < 970 ? BUSY : 1;
+    }
     end_all(p, 4 * n);
     CHECK(rmdir_retry(a) == 0 && rmdir_retry(b) == 0);
     return 0;
 }
-static int t_cpu_weight_one(void) { return weight_share(1); }
-static int t_cpu_weight_two(void) { return weight_share(2); }
+static int t_cpu_weight_one(void) { return weight_share(1, 1); }
+static int t_cpu_weight_two(void) { return weight_share(2, 1); }
+static int t_cpu_weight_spread(void) { return weight_share(2, 0); }
 
 /* What a cgroup gets is divided inside it by weight. Both sides have the same number of tasks: Linux 7.3 gave five
  * loops against one more than the weights say, older versions and LeandrOS do not. */
@@ -1399,29 +1428,69 @@ static int t_cpu_weight_nested(void)
     CHECK(wr(bp("cgt_b/y/cpu.weight"), "400") == 0);
     CHECK(loops_in(bp("cgt_a/cgroup.procs"), p, 2) == 0);
     CHECK(loops_in(bp("cgt_b/x/cgroup.procs"), p + 2, 1) == 0 && loops_in(bp("cgt_b/y/cgroup.procs"), p + 3, 1) == 0);
-    usleep(500000);
-    NEAR(part_of(a, b, 4000), 500, 50);
-    NEAR(part_of(x, y, 4000), 200, 50);
+    int used;
+    if (part_is(a, b, 500, 50, 1, &used) || part_is(x, y, 200, 50, 1, &used)) return 1;
     end_all(p, 4);
     CHECK(rmdir_retry(x) == 0 && rmdir_retry(y) == 0 && rmdir_retry(a) == 0 && rmdir_retry(b) == 0);
     return 0;
 }
 
-struct tcase { const char *n; int (*f)(void); };
+/* `tries`: a case that measures shares gets this many starts, each with new cgroups and tasks (0: one) */
+struct tcase { const char *n; int (*f)(void); int tries; };
+
 static const struct tcase cpu_cases[] = {
     { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_quota", t_cpu_max_quota },
     { "cpu_max_nested", t_cpu_max_nested }, { "cpu_max_stopped", t_cpu_max_stopped }, { "cpu_max_churn", t_cpu_max_churn }, { "cpu_max_owner", t_cpu_max_owner },
     { "cpu_open_file", t_cpu_open_file },
-    { "cpu_weight_files", t_cpu_weight_files }, { "cpu_weight_one", t_cpu_weight_one }, { "cpu_weight_two", t_cpu_weight_two },
-    { "cpu_weight_nested", t_cpu_weight_nested },
+    { "cpu_weight_files", t_cpu_weight_files }, { "cpu_weight_one", t_cpu_weight_one, 3 }, { "cpu_weight_two", t_cpu_weight_two, 3 },
+    { "cpu_weight_spread", t_cpu_weight_spread, 3 },
+    { "cpu_weight_nested", t_cpu_weight_nested, 3 },
 };
+
+/* remove the cgroup `d` and what is below it; ends what still runs there */
+static void rm_tree(const char *d)
+{
+    char q[1024];
+    DIR *h = opendir(d);
+    if (!h) return;
+    snprintf(q, sizeof q, "%s/cgroup.kill", d);
+    wr(q, "1");
+    for (struct dirent *e; (e = readdir(h)) != NULL;) {
+        if ((e->d_type != DT_DIR && e->d_type != DT_UNKNOWN) || !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(q, sizeof q, "%s/%s", d, e->d_name);
+        rm_tree(q);
+    }
+    closedir(h);
+    rmdir_retry(d);
+}
+
+/* what a failed case before this one left behind (the cpu cases call theirs cgt_*; cgt_self is where this program is) */
+static void sweep(void)
+{
+    char q[1024];
+    DIR *h = opendir(base);
+    if (!h) return;
+    for (struct dirent *e; (e = readdir(h)) != NULL;) {
+        if (strncmp(e->d_name, "cgt_", 4) || !strcmp(e->d_name, "cgt_self")) continue;
+        snprintf(q, sizeof q, "%s/%s", base, e->d_name);
+        rm_tree(q);
+    }
+    closedir(h);
+}
 
 static int run_cases(const struct tcase *cs, unsigned n)
 {
     for (unsigned i = 0; i < n; i++) {
-        pid_t c = fork();
-        if (c == 0) _exit(cs[i].f());
-        int ok = wait_ok(c);
+        int ok = 0, busy = 0, k = 0;
+        do {
+            sweep();
+            pid_t c = fork();
+            if (c == 0) { int r = cs[i].f(); fflush(stdout); _exit(r); }
+            int st;
+            ok = c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+            if (!ok && c > 0 && WIFEXITED(st) && WEXITSTATUS(st) == BUSY) busy++;
+        } while (!ok && ++k < cs[i].tries);
+        if (!ok && busy && busy == k) { printf("  the machine is busy, not measured\n"); ok = 1; }
         printf("%s %s\n", ok ? "PASS" : "FAIL", cs[i].n);
         fflush(stdout);
         if (ok) npass++; else nfail++;

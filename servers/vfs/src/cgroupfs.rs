@@ -97,7 +97,7 @@ fn file_owner(cg: CgId, f: F) -> (u32, u32) {
     if delegatable(f) { cgroup::dir_owner(cg) } else { cgroup::dir_creator(cg) }
 }
 
-/// One write to a control file or removal of a cgroup at a time (Linux `cgroup_mutex`).
+/// One write to a control file, mkdir, rmdir or chown at a time (Linux `cgroup_mutex`).
 static CHANGE: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 fn ctrl_of(f: F) -> u8 {
@@ -515,6 +515,7 @@ fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
 /// mkdir(path) by `pid`; 0 or -errno.
 pub fn mkdir(pid: u32, path: &[u8]) -> isize {
     let Some((pp, name)) = split_parent(path) else { return -2 };
+    let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     if lookup(pid, path).is_some() || name.is_empty() { return -17; }
     let cg = match lookup(pid, pp) {
         Some(Node::Dir(c)) => c,
@@ -531,6 +532,7 @@ pub fn mkdir(pid: u32, path: &[u8]) -> isize {
 
 /// rmdir(path) by `pid`; 0 or -errno.
 pub fn rmdir(pid: u32, path: &[u8]) -> isize {
+    let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     match lookup(pid, path) {
         None => -2,
         Some(Node::File(..)) | Some(Node::Static(_)) => -20,
@@ -538,7 +540,6 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
             if cg == view_root(pid) { return -16; }
             let p = cgroup::parent(cg);
             if !may_write(pid, cgroup::dir_owner(p).0) { return -13; }
-            let _one = CHANGE.lock();
             cgroup::remove(cg, forget_knobs)
         }
     }
@@ -546,6 +547,7 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
 
 /// chown(path, uid, gid) by `pid` (u32::MAX = unchanged); 0 or -errno.
 pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
+    let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     let cg = match lookup(pid, path) {
         None => return -2,
         Some(Node::File(c, f)) => {
