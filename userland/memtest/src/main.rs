@@ -3625,7 +3625,7 @@ unsafe fn grow_child(path: *const u8, envp: *const *const u8) -> i32 {
         let seen = core::ptr::read_volatile(p.add(77)) == byte && memcmp(p.add(78), orig.add(pg * PAGE + 78), PAGE - 78) == 0;
         let same = pread_all(fd, 0, now, N * PAGE) && memcmp(now, orig, N * PAGE) == 0;
         if !seen { bad += 1; puts(what.as_ptr()); say(b"    wrong bytes in the mapping\0"); }
-        if !same { bad += 1; puts(what.as_ptr()); say(b"    THE STORE CHANGED THE FILE\0"); }
+        if !same { bad += 1; puts(what.as_ptr()); say(b"    file content differs\0"); }
     };
     // Every byte stored differs from the file's.
     let other = |pg: usize| !*orig.add(pg * PAGE + 77);
@@ -3688,8 +3688,8 @@ unsafe fn test_sealed_memfd_grow() -> bool {
         core::ptr::write_volatile(q.add(PAGE), 0xEE);
         core::ptr::write_volatile(q, 0xED);
         let mut b = [0u8; 1];
-        if !pread_all(fd, len, b.as_mut_ptr(), 1) || b[0] != 0x32 { say(b"  a store into the new page changed the sealed memfd\0"); ok = false; }
-        if !pread_all(fd, len - PAGE, b.as_mut_ptr(), 1) || b[0] != 0x31 { say(b"  a store into the old page changed the sealed memfd\0"); ok = false; }
+        if !pread_all(fd, len, b.as_mut_ptr(), 1) || b[0] != 0x32 { say(b"  new page: memfd content differs\0"); ok = false; }
+        if !pread_all(fd, len - PAGE, b.as_mut_ptr(), 1) || b[0] != 0x31 { say(b"  old page: memfd content differs\0"); ok = false; }
         munmap(q as _, 2 * PAGE);
     }
     close(fd);
