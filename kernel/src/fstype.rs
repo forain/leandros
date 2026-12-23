@@ -687,13 +687,24 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
     let (force, detach) = (flags & 1 != 0, flags & 2 != 0);
     let check = !force && !detach;
+    // The type's name and whether a file is open or mapped.
+    let in_use = || {
+        crate::syscall::drain_map_holds();
+        MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)))
+    };
+    let busy = |(name, open): (&str, bool)| name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns())));
+    if check && in_use().is_some_and(busy) { return Some(-16); }
+    // What takes long is written while the mount is still there: a caller who is killed meanwhile leaves it as it was.
+    let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone());
+    if let Some(sv) = sv.filter(|sv| !sv.info.features.has(fscore::FsFeatures::REMOTE)) {
+        if sv.sync_before_umount().is_err() { return Some(-4); }
+    }
+    // Asked after that: a file opened meanwhile makes the mount busy, or keeps it after MNT_DETACH.
     let mut held = false;
     if check || detach {
-        crate::syscall::drain_map_holds();
-        let found = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
-        if let Some((name, open)) = found {
+        if let Some((name, open)) = in_use() {
             held = open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
-            if check && name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
+            if check && busy((name, open)) { return Some(-16); }
         }
     }
     if detach && !force && held {
@@ -738,16 +749,6 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         } else {
             if sv.fs.sync_fs(true) == Err(fscore::Errno(4)) { return Some(-4); }
             if sv.open_files() > 0 { return Some(-16); } // opened while this waited
-        }
-    } else {
-        // What takes long is written while the mount is still there: a caller who is killed meanwhile leaves it as it was.
-        let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone());
-        if let Some(sv) = sv {
-            if sv.sync_before_umount().is_err() { return Some(-4); }
-            if check && sv.info.name != "overlay" {
-                crate::syscall::drain_map_holds();
-                if sv.open_files() > 0 || crate::syscall::mmap_files_on_port(sv.port()) || sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()) { return Some(-16); }
-            }
         }
     }
     if serve_unmount(target, port) {

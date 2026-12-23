@@ -231,7 +231,7 @@ extern "C" fn detach(handle: u64, _ctx: usize) {
     for o in d.opens.lock().iter() {
         let mut st = o.st.lock();
         for u in core::mem::take(&mut st.pending) {
-            u.cancelled.store(true, Ordering::Release);
+            u.stop.store(ENODEV as i32, Ordering::Release);
             complete(&mut st, u, ENODEV as i32, 0);
         }
     }
