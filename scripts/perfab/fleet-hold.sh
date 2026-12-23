@@ -36,7 +36,9 @@ exec 9>"$RUN/leandros-fleet-hold.$(id -u).lock"
 flock -n 9 || { say "waiting for another timing run"; flock -w "$MAX" 9 || exit 75; }
 
 MARK=$(mktemp "$RUN/leandros-fleet-hold.XXXXXX") || exit 2     # holds the benchmark's process group while it runs
-ID=hold-${MARK##*.}
+# `hold-<this user on this machine>-<this hold>`
+OWN=hold-$(printf %s "$(uname -n) $(id -u)" | cksum | cut -d' ' -f1)-
+ID=$OWN${MARK##*.}
 
 # Take our drain back: 0 = the machine does not have it (any more), 1 = the server did not answer.
 release_once() {
@@ -83,8 +85,15 @@ while :; do
     L=$(look) || { say "cannot ask FleetCI about $M"; rm -f "$MARK"; exit 2; }
     read -r state _ _ reason <<<"$L"
     [[ $state != online && $reason == *"timing run: "*hold-* ]] || break
-    # another user's hold, or one whose undrain is still to come: it ends by itself, and would end under us
     (( $(date +%s) - T0 > MAX )) && { say "$M is held by '$reason'"; rm -f "$MARK"; exit 75; }
+    if [[ $reason == "timing run: $OWN"* ]]; then
+        # A hold of ours, and we have the lock that its background process keeps until the drain is taken back: that process
+        # is gone without having done it (the machine was restarted, or somebody killed it).
+        say "taking back the drain of an earlier run that ended without it: $reason"
+        timeout 60 fleet undrain "$M" >/dev/null || { say "cannot undrain $M"; rm -f "$MARK"; exit 2; }
+        sleep 1; continue
+    fi
+    # another user's hold: it ends by itself, and would end under us
     sleep "$POLL"
 done
 OURS=
