@@ -2121,6 +2121,9 @@ fn session_pair(idx: usize) -> Option<PairId> {
     PairId::from_bits(VT_PAIR[idx].load(Ordering::Acquire))
 }
 
+/// Is `pair` the pair of VT `n` (2..=6)?
+pub(crate) fn is_session(n: usize, pair: PairId) -> bool { VT_PAIR[n - 1].load(Ordering::Acquire) == pair.to_bits() }
+
 /// True while some process holds VT `idx`'s session open.
 fn session_busy(idx: usize) -> bool {
     session_pair(idx).map_or(false, |p| crate::pty::slave_refs(p) != 0)

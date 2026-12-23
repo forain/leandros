@@ -832,7 +832,9 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
             // (Linux `dev_change_net_namespace`: leaves its bridge, goes down,
             // loses its addresses, gets a new ifindex there).
             if !matches!(nsel, rtnetlink::PeerNs::Same) {
-                let tns = match resolve_peer_ns(&nsel, ns) { Ok(n) => n, Err(e) => return e };
+                let _f = sched::ksync::MustFinish::new();
+                let tref = match resolve_peer_ns(&nsel, ns) { Ok(n) => n, Err(e) => return e };
+                let tns = tref.id();
                 if tns != ns {
                     let e = move_link(ns, sid, tns);
                     if e != 0 { return e; }
@@ -955,18 +957,19 @@ pub(crate) fn routes(ns: u16) -> Vec<rtnetlink::RouteEnt> {
 
 // ── veth pairs ───────────────────────────────────────────────────────────────
 
-/// The network namespace a peer end goes to (`IFLA_NET_NS_FD` / `IFLA_NET_NS_PID`).
-fn resolve_peer_ns(sel: &rtnetlink::PeerNs, cur: u16) -> Result<u16, i32> {
+/// The network namespace a peer end goes to (`IFLA_NET_NS_FD` / `IFLA_NET_NS_PID`), with a reference: hold a
+/// `MustFinish` meanwhile. `cur` is the caller's own.
+fn resolve_peer_ns(sel: &rtnetlink::PeerNs, cur: u16) -> Result<sched::ns::NsRef, i32> {
     match *sel {
-        rtnetlink::PeerNs::Same => Ok(cur),
+        rtnetlink::PeerNs::Same => Ok(sched::ns::NsRef::get(cur)),
         rtnetlink::PeerNs::Fd(fd) => match vfs::nsfd_target(sched::current_pid(), fd as usize) {
-            Ok((2, id)) => Ok(id),
+            Ok(t) if t.kind == 2 => Ok(sched::ns::NsRef::get(t.id())),
             Ok(_) => Err(22),
             Err(e) => Err(if e < 0 { -e } else { 9 }),
         },
         rtnetlink::PeerNs::Pid(p) => {
             let k = sched::pidns::from_cur(p).map_err(|_| 3)?;
-            Ok(sched::ns::netns_of(k))
+            sched::ns::grab_ref(k, 2).ok_or(3)
         }
     }
 }
@@ -1023,7 +1026,9 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
 
 fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool,
                master: Option<u32>, peer: rtnetlink::VethPeer) -> i32 {
-    let pns = match resolve_peer_ns(&peer.ns, ns) { Ok(n) => n, Err(e) => return e };
+    let _f = sched::ksync::MustFinish::new();
+    let pref = match resolve_peer_ns(&peer.ns, ns) { Ok(n) => n, Err(e) => return e };
+    let pns = pref.id();
     if pns != ns && !sched::caps::ns_capable_in(sched::ns::owner_userns(1, pns), CAP_NET_ADMIN) { return 1; }
     for m in [mtu, peer.mtu].into_iter().flatten() { if !(68..=65535).contains(&m) { return 22; } }
     crate::vif::claim(ns);

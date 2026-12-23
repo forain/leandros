@@ -1734,8 +1734,8 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
         // The low bits of the generation above the 17 of the index.
         Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ((ring.to_bits() >> 32) as u32 & 0x7f) << 17 | ring.index() as u32,
         Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair.slot() as u32,
-        Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
-        Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
+        Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot.index() as u32,
+        Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot.index() as u32,
         Some(vfs::VnodeKind::DynamicDevice { dev_id, .. }) => (5 << 24) | dev_id,
         Some(vfs::VnodeKind::SignalFd { .. }) => 6 << 24,
         Some(vfs::VnodeKind::Inotify { .. }) => 7 << 24,
@@ -11509,14 +11509,15 @@ fn resolve_mount_target(target_m: MStr) -> Result<Vec<u8>, isize> {
 fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
     // A detached tree (open_tree clone) that move_mount has attached: the
     // descriptor names the moved mount at its new place.
-    if let Ok((4, id)) = vfs::nsfd_target(current_pid(), fd) {
-        if let Some((ns, p)) = vfs::mnt::attached_at(id as sched::ns::NsId) {
+    let nsfd = vfs::nsfd_target(current_pid(), fd);
+    if let Some(t) = nsfd.as_ref().ok().filter(|t| t.kind == 4) {
+        if let Some((ns, p)) = vfs::mnt::attached_at(t.id()) {
             if ns == sched::current_mntns() { return Ok(p); }
         }
     }
     // A descriptor opened on a bound nsfs file (bwrap's /run/.userns) is an
     // anon_inode with no backing path: it names the mount it was opened through.
-    if vfs::nsfd_target(current_pid(), fd).is_ok() {
+    if nsfd.is_ok() {
         let mns = sched::current_mntns();
         if let Some((n, m)) = vfs::fd_mnt(current_pid(), fd) {
             if mns != 0 && n as sched::ns::NsId == mns {
@@ -12381,7 +12382,7 @@ fn mnt_may_mount(mns: sched::ns::NsId) -> bool {
 
 /// What an open_tree/move_mount/mount_setattr operand names: a path in the
 /// caller's mount namespace, or a detached tree (an open_tree clone fd).
-enum TreeSrc { Path(Vec<u8>), Anon(sched::ns::NsId) }
+enum TreeSrc { Path(Vec<u8>), Anon(vfs::NsHold) }
 
 fn tree_src(dfd: usize, path_ptr: usize, empty_ok: bool) -> Result<TreeSrc, isize> {
     let raw = copy_user_path(path_ptr)?;
@@ -12390,8 +12391,8 @@ fn tree_src(dfd: usize, path_ptr: usize, empty_ok: bool) -> Result<TreeSrc, isiz
         if !empty_ok { return Err(-2); }
         if dfd_i as isize as usize == AT_FDCWD { return Ok(TreeSrc::Path(resolve_ns(b".")?)); }
         if dfd_i < 0 { return Err(-9); }
-        if let Ok((4, id)) = vfs::nsfd_target(current_pid(), dfd_i as usize) {
-            if vfs::mnt::is_anon(id as sched::ns::NsId) && vfs::mnt::attached_at(id as sched::ns::NsId).is_none() { return Ok(TreeSrc::Anon(id as sched::ns::NsId)); }
+        if let Ok(t) = vfs::nsfd_target(current_pid(), dfd_i as usize) {
+            if t.kind == 4 && vfs::mnt::is_anon(t.id()) && vfs::mnt::attached_at(t.id()).is_none() { return Ok(TreeSrc::Anon(t)); }
         }
         return Ok(TreeSrc::Path(fd_mount_ns_path(dfd_i as usize)?));
     }
@@ -12472,12 +12473,13 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
     let tdir = match kpath_is_dir(&tk) { Ok(d) => d, Err(e) => return e };
     // A detached tree is consumed by its first move_mount.
     if flags & F_EMPTY_PATH != 0 && (from_dfd as u32 as i32) >= 0 {
-        if let Ok((4, id)) = vfs::nsfd_target(current_pid(), from_dfd as u32 as usize) {
-            if vfs::mnt::attached_at(id as sched::ns::NsId).is_some() { return -22; }
+        if let Ok(t) = vfs::nsfd_target(current_pid(), from_dfd as u32 as usize) {
+            if t.kind == 4 && vfs::mnt::attached_at(t.id()).is_some() { return -22; }
         }
     }
     match tree_src(from_dfd, from_ptr, flags & F_EMPTY_PATH != 0) {
-        Ok(TreeSrc::Anon(id)) => {
+        Ok(TreeSrc::Anon(t)) => {
+            let id = t.id();
             if vfs::mnt::anon_is_dir(id) != tdir { return if tdir { -20 } else { -21 }; }
             match vfs::mnt::move_attach(mns, id, &to) { Ok(()) => 0, Err(e) => e as isize }
         }
@@ -12888,9 +12890,10 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
     let mns = sched::current_mntns();
     if mns == 0 { return newmnt_ns0(); }
     vfs::mnt::reap();
+    let _tree; // held until the end
     let (ns, path) = match tree_src(dfd, path_ptr, flags & AT_EMPTY_PATH != 0) {
         Ok(TreeSrc::Path(p)) => { if !may_mount() { return -1; } (mns, p) }
-        Ok(TreeSrc::Anon(id)) => { if !mnt_may_mount(id) { return -1; } (id, b"/".to_vec()) }
+        Ok(TreeSrc::Anon(t)) => { let id = t.id(); if !mnt_may_mount(id) { return -1; } _tree = t; (id, b"/".to_vec()) }
         Err(e) => return e,
     };
     if vfs::mnt::is_sb_path(&path) { return -2; }
@@ -13841,8 +13844,10 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     r
 }
 
-fn sys_fchmod(fd: usize, mode: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]);
+fn sys_fchmod(fd: usize, mode: usize) -> isize { fchmod_at(fd, mode, false) }
+/// `at`: an O_PATH descriptor is good too.
+fn fchmod_at(fd: usize, mode: usize, at: bool) -> isize {
+    let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64, at as u64]);
     on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
@@ -13856,7 +13861,7 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
     if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let empty = path_ptr == 0
             || (copy_user_path(path_ptr).map_or(false, |p| p.is_empty()));
-        if empty { return sys_fchmod(dirfd, mode); }
+        if empty { return fchmod_at(dirfd, mode, true); }
     }
     sys_fchmodat(dirfd, path_ptr, mode, flags & AT_SYMLINK_NOFOLLOW)
 }
@@ -14053,12 +14058,12 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
 
 fn sys_fchown(fd: usize, uid: usize, gid: usize) -> isize {
     let (uid, gid) = match chown_kids(uid, gid) { Some(v) => v, None => return -22 }; // EINVAL: unmapped in the caller's userns
-    fchown_kids(fd, uid, gid)
+    fchown_kids(fd, uid, gid, false)
 }
 
-/// fchown with ids already translated by `chown_kids`.
-fn fchown_kids(fd: usize, uid: usize, gid: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]);
+/// fchown with ids already translated by `chown_kids`. `at`: an O_PATH descriptor is good too.
+fn fchown_kids(fd: usize, uid: usize, gid: usize, at: bool) -> isize {
+    let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64, at as u64]);
     on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
@@ -14080,12 +14085,12 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, uid: usize, gid: usize, flags: us
     if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let empty = path_ptr == 0
             || (copy_user_path(path_ptr).map_or(false, |p| p.is_empty()));
-        if empty { return fchown_kids(dirfd, uid, gid); }
+        if empty { return fchown_kids(dirfd, uid, gid, true); }
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
         if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
-            return fchown_kids(h, uid, gid);
+            return fchown_kids(h, uid, gid, true);
         }
     }
     let pid = current_pid();
@@ -16779,6 +16784,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fence, user_backtrace(frame_ptr));
         if let Some(vfs::VnodeKind::EventFd { slot }) = vfs::vfs_get_node_kind(pid, efd as usize) {
+            let slot = slot.to_bits() as usize;
             if fence != 0 {
                 vfs::eventfd_slot_ref(slot);
                 if !drivers::drm_device_interface::out_fence_register(fence, slot as u64) {
@@ -17678,7 +17684,7 @@ struct EpollInterest {
     data:   u64,
     in_use: bool,
     /// Edge-trigger bookkeeping: the VFS object event-seq (see PipeRing::seq /
-    /// EVENTFD_SEQ) last delivered for this interest. An EPOLLET fd re-fires
+    /// eventfd counter) last delivered for this interest. An EPOLLET fd re-fires
     /// only when its seq advances past this, so a permanently-level-ready fd
     /// (pipe at EOF, mio's never-drained eventfd waker) can't pin tokio's
     /// reactor in a 0-timeout epoll spin, yet no genuine edge is ever dropped.
@@ -17741,6 +17747,9 @@ struct EpollInstance {
     /// instance (mio/tokio clone their registry handle this way); the
     /// instance is only torn down when the last alias closes.
     refs:      u32,
+    /// Sleeping `epoll_wait` calls ([`EpHold`]). Like Linux's `struct file` under such a call, the instance outlives its last
+    /// number until they return.
+    waits:     u32,
     /// High-water mark: one past the highest interest slot ever used by this
     /// instance, so the probe loops can stop there instead of walking all
     /// `MAX_EPOLL_INTERESTS`.
@@ -17766,7 +17775,7 @@ impl EpollInstance {
     const fn empty() -> Self {
         Self { owner_pid: 0, owner_tgid: 0,
                interests: alloc::vec::Vec::new(),
-               in_use: false, refs: 0, hi: 0, id: 0 }
+               in_use: false, refs: 0, waits: 0, hi: 0, id: 0 }
     }
 }
 
@@ -17781,6 +17790,35 @@ fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
 /// Instance `id`, unless it is gone.
 fn ep_at(ep: &[EpollInstance], id: u64) -> Option<&EpollInstance> { ep.get(ep_index(id)).filter(|e| e.in_use && e.id == id) }
 fn ep_at_mut(ep: &mut [EpollInstance], id: u64) -> Option<&mut EpollInstance> { ep.get_mut(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+/// An `epoll_wait` that sleeps keeps its instance. The thread may be killed in its sleep and never return: then the undo in
+/// its scheduler slot ([`sched::TaskKept`]) gives the instance back, so slot and count change together under the lock.
+struct EpHold(u64);
+impl EpHold {
+    /// None: the instance is gone.
+    fn new(id: u64) -> Option<EpHold> {
+        let mut ep = EPOLL_INSTANCES.lock();
+        ep_at_mut(&mut ep, id)?.waits += 1;
+        if let Some(old) = sched::task_kept_swap(Some(sched::TaskKept::new(ep_hold_undo, id, 0))) { old.forget(); }
+        Some(EpHold(id))
+    }
+}
+impl Drop for EpHold {
+    fn drop(&mut self) {
+        let mut ep = EPOLL_INSTANCES.lock();
+        if let Some(k) = sched::task_kept_swap(None) { k.forget(); }
+        ep_wait_over(&mut ep, self.0);
+    }
+}
+fn ep_hold_undo(id: u64, _: u64) { ep_wait_over(&mut EPOLL_INSTANCES.lock(), id); }
+fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
+    let Some(e) = ep_at_mut(ep, id) else { return };
+    e.waits = e.waits.saturating_sub(1);
+    if e.refs == 0 && e.waits == 0 { ep_free(e); }
+}
+fn ep_free(e: &mut EpollInstance) {
+    *e = EpollInstance::empty();
+    sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
+}
 /// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
 fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
     let ep = EPOLL_INSTANCES.lock();
@@ -18206,7 +18244,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
         }
         Some(slot) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
-            if ep[slot].refs == 0 { ep[slot] = EpollInstance::empty(); }
+            if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             epoll_renest(&mut ep[..], &t, EPOLL_FD_BASE + i, slot);
             0
@@ -18402,6 +18440,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
         Some(fd_idx) => {
             ep[i] = EpollInstance::empty();
             ep[i].in_use    = true;
+            sched::wakestat::EP_LIVE.fetch_add(1, Ordering::Relaxed);
             ep[i].owner_pid  = pid;
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
@@ -18716,6 +18755,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         return epoll_wait_ready(pid, epfd, inst, events_ptr, maxevents, infinite, deadline);
     }
     let mut gd_woke = 0u64;
+    let mut hold: Option<EpHold> = None;
     loop {
         let gen0 = poll_gen();
         // ---- PROBE ---- per-interest snapshot: hold EPOLL_INSTANCES only to
@@ -18787,6 +18827,8 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // NOT park narrow — poll_mask 0 is immune even to a broadcast wake, a
         // hang. Fall back to broadcast.
         // (`block_on_poll_prepare_set` parks an empty set broadcast.)
+        if hold.is_none() { hold = EpHold::new(inst); }
+        if hold.is_none() { return -9; } // closed before the sleep
         if gd_stats() && (set.mask() == 0 || set.mask() == sched::POLL_TAG_ALL) { gd_inc(K_PARKALL); }
         sched::block_on_poll_prepare_set(if infinite { u64::MAX } else { deadline }, &set);
         if poll_gen() != gen0
@@ -19276,6 +19318,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
     let mut woke_ring; // that wake named registrations (else: an unattributed full re-probe)
     let mut last_ring = sched::WakeRing::EMPTY; // that wake's ring (EP_NAMELESS)
     let st = ws::ep_stat(c.inst, sched::current_tgid(), epfd as u32);
+    let mut hold: Option<EpHold> = None;
     loop {
         let gen0 = EPOLL_CTL_GEN.load(Ordering::Acquire);
         let mut dirty = false;
@@ -19491,6 +19534,11 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                 }
             }
             continue;
+        }
+        if hold.is_none() { hold = EpHold::new(inst); }
+        if hold.is_none() { // closed before the sleep: EBADF
+            sched::poll_listen_store(Some(c));
+            return -9;
         }
         // ---- BLOCK ---- unless a wake is already waiting (one RUN_QUEUE
         // hold, so none falls between the look and the sleep).
@@ -21560,12 +21608,12 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             }
         }
         (Some((rin, _)), None) => {
-            // pipe -> file/socket/console: peek, write, then consume what the
+            // pipe -> file/socket/console: take, write, then tell what the
             // destination took, so a short or failed write loses nothing.
             let nonblock = pipe_nonblock(fd_in);
             let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
-                let n = match vfs::pipe_peek(rin, kbuf.as_mut_ptr(), len) {
+                let n = match vfs::pipe_take(rin, kbuf.as_mut_ptr(), len) {
                     Ok(0) => break 0,
                     Ok(n) => n,
                     Err(-11) if !nonblock => {
@@ -21579,8 +21627,8 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                     Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0),
                     None => splice_write_out(pid, fd_out, &kbuf[..n]),
                 };
+                vfs::pipe_taken(rin, w.max(0) as usize);
                 if w < 0 { break if w == -11 { SPLICE_OTHER_EAGAIN } else { w }; }
-                vfs::pipe_consume(rin, w as usize);
                 if let Some(o) = oout.as_mut() { *o += w as u64; }
                 break w;
             }
@@ -21621,15 +21669,48 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
 }
 
 /// vmsplice(fd, iov, nr_segs, flags): user memory into a pipe's write end,
-/// or out of its read end. No page gifting here — it is a writev/readv on
-/// the pipe, with SPLICE_F_NONBLOCK answered up front.
+/// or out of its read end. No page gifting here: the bytes are copied. As on
+/// Linux it waits only until it can move something, and moves what fits (or
+/// what is there).
 fn sys_vmsplice(fd: usize, iov: usize, nr_segs: usize, flags: usize) -> isize {
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
-    let (ring, is_write) = match vfs::pipe_end_of(pid, fd) { Some(p) => p, None => return -9 };
-    if nr_segs == 0 { return 0; }
-    if flags & SPLICE_F_NONBLOCK != 0 && !vfs::pipe_ready(ring, is_write) { return -11; }
-    if is_write { sys_writev(fd, iov, nr_segs) } else { sys_readv(fd, iov, nr_segs) }
+    let (ring, is_write, nonblock) = {
+        let f = vfs::fd_ref(pid, fd); // the number is looked up once
+        match f.kind() {
+            Some(vfs::VnodeKind::Pipe { ring, is_write, .. }) => (ring, is_write, (flags & SPLICE_F_NONBLOCK | f.open_flags() as usize & 0o4000) != 0),
+            _ => return -9,
+        }
+    };
+    let e = check_iov(iov, nr_segs);
+    if e != 0 { return e; }
+    let class = if is_write { sched::poll_class::PIPE_WR } else { sched::poll_class::PIPE };
+    let mut done = 0usize;
+    let r = 'segs: {
+        for i in 0..nr_segs {
+            let (base, len) = iov_at(iov, i);
+            let (mut at, len) = (0, iov_budget(len, done));
+            if len != 0 && !validate_user_buf(base, len) { break 'segs -14; }
+            while at < len {
+                let r = if is_write {
+                    vfs::pipe_space(ring).and_then(|n| if n == 0 { Err(-11) } else { vfs::pipe_write(ring, base + at, n.min(len - at)) })
+                } else { vfs::pipe_read(ring, base + at, len - at) };
+                match r {
+                    Ok(0) => break 'segs 0,
+                    Ok(n) => { at += n; done += n; }
+                    Err(-11) if done == 0 && !nonblock => {
+                        let e = splice_park(sched::poll_tag(class, ring.index() as u32), || vfs::pipe_ready(ring, is_write));
+                        if e != 0 { break 'segs e; }
+                    }
+                    Err(e) => break 'segs e as isize,
+                }
+            }
+        }
+        0
+    };
+    if done > 0 { return done as isize; }
+    if r == -32 { let _ = sched::deliver_signal(pid, 13, sched::task::SigInfo::KERNEL); } // SIGPIPE
+    r
 }
 
 // ── pidfd ─────────────────────────────────────────────────────────────────────
@@ -21663,7 +21744,7 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
     let alone = sched::thread_count(sched::current_tgid()) <= 1;
     let chrooted = sched::current_root_arc().is_some();
     match vfs::nsfd_target(me, fd) {
-        Ok((kind, id)) => return sched::ns::setns_fd(kind as usize, id, nstype, alone, chrooted),
+        Ok(t) => return sched::ns::setns_fd(t.kind as usize, t.id(), nstype, alone, chrooted),
         Err(-9) => return -9,
         Err(_) => {}
     }
@@ -22270,36 +22351,32 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
 
 const MQ_NONBLOCK: u32 = 0o4000;
 
+/// The end of an mq call's wait. Read first, as on Linux; the calls copy user memory with the queue paused or let go:
+/// the task could not be killed otherwise while a page comes.
+fn mq_deadline(ts_ptr: usize) -> Result<u64, isize> {
+    if ts_ptr == 0 { return Ok(u64::MAX); }
+    read_user_timespec(ts_ptr).map(sched::realtime_to_monotonic_ns)
+}
+
 /// Retry `op` until it stops answering EAGAIN: fail at once for an O_NONBLOCK
 /// mqd, else park until the queue changes, a signal arrives (EINTR) or the
 /// absolute CLOCK_REALTIME timeout `ts_ptr` (0 = none) passes (ETIMEDOUT).
-fn mq_blocking<T>(slot: usize, fdflags: u32, ts_ptr: usize, recv: bool,
-                  mut op: impl FnMut() -> Result<T, isize>) -> Result<T, isize> {
-    let mut deadline = u64::MAX;
-    let mut parsed = false;
+fn mq_blocking<T>(q: &mut vfs::mqueue::MqRef, deadline: u64, recv: bool,
+                  mut op: impl FnMut(vfs::SlotId) -> Result<T, isize>) -> Result<T, isize> {
     loop {
-        match op() { Err(-11) => {} other => return other }
-        if fdflags & MQ_NONBLOCK != 0 { return Err(-11); }
-        if !parsed {
-            parsed = true;
-            if ts_ptr != 0 {
-                match read_user_timespec(ts_ptr) {
-                    Ok(ns) => deadline = sched::realtime_to_monotonic_ns(ns),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        match op(q.id()) { Err(-11) => {} other => return other }
+        if q.flags() & MQ_NONBLOCK != 0 { return Err(-11); }
         if monotonic_ns() >= deadline { return Err(-110); } // ETIMEDOUT
         if interrupted() { return Err(-4); }
-        if recv { vfs::mqueue::recv_waiter(slot, true); }
+        q.pause(recv);
         sched::block_on_poll_prepare_until(deadline);
-        let (r, w, _) = vfs::mqueue::readiness(slot);
+        let (r, w, _) = vfs::mqueue::readiness(q.id());
         if (if recv { r } else { w }) || monotonic_ns() >= deadline || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
         }
-        if recv { vfs::mqueue::recv_waiter(slot, false); }
+        q.resume();
     }
 }
 
@@ -22320,28 +22397,36 @@ fn sys_mq_unlink(name_ptr: usize) -> isize {
 }
 
 fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: usize) -> isize {
-    // Linux do_mq_timedsend order: EINVAL for the priority, EBADF for the fd
+    // Linux order: the timeout, EINVAL for the priority, EBADF for the fd
     // and for a queue not open for writing, then EMSGSIZE, then the copy.
+    let deadline = match mq_deadline(ts_ptr) { Ok(d) => d, Err(e) => return e };
     if prio >= 32768 { return -22; } // MQ_PRIO_MAX
-    let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
-    if fl & 3 == 0 { return -9; } // O_RDONLY
+    let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
+    let fl = q.flags();
+    if !matches!(fl & 3, 1 | 2) { return -9; } // not open for writing
     if len > (1 << 20) { return -90; }
     // EMSGSIZE against the queue's mq_msgsize before the copy buffer exists.
-    if vfs::mqueue::msgsize_of(slot).map_or(false, |m| len as i64 > m) { return -90; }
+    if vfs::mqueue::msgsize_of(q.id()).map_or(false, |m| len as i64 > m) { return -90; }
+    q.pause(false);
     let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
         if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), msg_ptr as *const u8, len) } != 0 { return -14; }
     }
-    match mq_blocking(slot, fl, ts_ptr, false, || vfs::mqueue::try_send(slot, fl, &data, prio as u32)) {
+    q.resume();
+    match mq_blocking(&mut q, deadline, false, |id| vfs::mqueue::try_send(id, fl, &mut data, prio as u32)) {
         Ok(()) => 0,
         Err(e) => e,
     }
 }
 
 fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, ts_ptr: usize) -> isize {
-    let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
-    match mq_blocking(slot, fl, ts_ptr, true, || vfs::mqueue::try_recv(slot, fl, len)) {
+    let deadline = match mq_deadline(ts_ptr) { Ok(d) => d, Err(e) => return e };
+    let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
+    let fl = q.flags();
+    let r = mq_blocking(&mut q, deadline, true, |id| vfs::mqueue::try_recv(id, fl, len));
+    drop(q);
+    match r {
         Ok((data, prio)) => {
             if !data.is_empty() {
                 if !validate_user_buf(buf_ptr, data.len()) { return -14; }
@@ -22356,30 +22441,34 @@ fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, t
 
 fn sys_mq_notify(fd: usize, sev_ptr: usize) -> isize {
     let pid = current_pid();
-    let (slot, _) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
-    if sev_ptr == 0 { return vfs::mqueue::notify(pid, slot, None); }
+    let of_fd = || vfs::mqueue::MqRef::of_fd(pid, fd);
+    if sev_ptr == 0 { return match of_fd() { Ok(q) => vfs::mqueue::notify(pid, q.id(), None), Err(e) => e }; }
     // struct sigevent { sigev_value (8), sigev_signo (4), sigev_notify (4), ... }
     let w = match ua::read_user::<[u64; 2]>(sev_ptr) { Some(v) => v, None => return -14 };
     let (value, signo, notify) = (w[0], (w[1] & 0xffff_ffff) as u32, (w[1] >> 32) as u32);
-    match notify {
-        0 => { if signo == 0 || signo > 64 { return -22; } vfs::mqueue::notify(pid, slot, Some((signo, value))) }
-        1 => vfs::mqueue::notify(pid, slot, Some((0, 0))), // SIGEV_NONE
-        _ => -22, // SIGEV_THREAD is a libc helper thread; not served here
-    }
+    let how = match notify {
+        0 if signo != 0 && signo <= 64 => (signo, value),
+        1 => (0, 0), // SIGEV_NONE
+        _ => return -22, // SIGEV_THREAD is a libc helper thread; not served here
+    };
+    match of_fd() { Ok(q) => vfs::mqueue::notify(pid, q.id(), Some(how)), Err(e) => e }
 }
 
 fn sys_mq_getsetattr(fd: usize, new_ptr: usize, old_ptr: usize) -> isize {
     let pid = current_pid();
-    let (slot, fl) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
-    if new_ptr != 0 && !validate_user_buf(new_ptr, 64) { return -14; }
-    if old_ptr != 0 {
-        let (maxmsg, msgsize, cur) = vfs::mqueue::attr(slot);
-        let a: [i64; 8] = [(fl & MQ_NONBLOCK) as i64, maxmsg, msgsize, cur, 0, 0, 0, 0];
-        if !ua::write_user::<[i64; 8]>(old_ptr, a) { return -14; }
-    }
+    let mut new = None;
     if new_ptr != 0 {
-        let n = match ua::read_user::<[i64; 8]>(new_ptr) { Some(v) => v, None => return -14 };
-        vfs::mqueue::set_nonblock(pid, fd, n[0] as u32 & MQ_NONBLOCK != 0);
+        if !validate_user_buf(new_ptr, 64) { return -14; }
+        let Some(n) = ua::read_user::<[i64; 8]>(new_ptr) else { return -14 };
+        if n[0] as u32 & !MQ_NONBLOCK != 0 { return -22; }
+        new = Some(n[0] as u32 & MQ_NONBLOCK != 0);
     }
+    let old = {
+        let q = match vfs::mqueue::MqRef::of_fd(pid, fd) { Ok(q) => q, Err(e) => return e };
+        let (maxmsg, msgsize, cur) = vfs::mqueue::attr(q.id());
+        if let Some(on) = new { vfs::mqueue::set_nonblock(pid, fd, on); }
+        [(q.flags() & MQ_NONBLOCK) as i64, maxmsg, msgsize, cur, 0, 0, 0, 0]
+    };
+    if old_ptr != 0 && !ua::write_user::<[i64; 8]>(old_ptr, old) { return -14; }
     0
 }

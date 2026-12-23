@@ -185,6 +185,12 @@ A new `static mut` must fit one of those categories and say which in a comment; 
 
 **Why.** A host stall between the two writes of the one-shot to periodic flip left KVM's expired one-shot pending and the CPU's tick dead ([time.md](time.md#a-stalled-one-shot-to-periodic-flip-must-not-kill-the-tick-x86-64)). The aarch64 "lost console line" was a diagnostic written byte by byte to the PL011, spliced into a user `write(2)`; no byte was lost ([arch-aarch64.md](arch-aarch64.md)).
 
+## What a descriptor names keeps its name for ever
+
+**Rule.** An object in a pool whose slots are used again (pipe rings, ptys, message queues, eventfds, timerfds, epoll instances, device opens) is named by an id that no later object gets: `SlotId`, `RingId`, `EpollInstance::id`. Whoever keeps the id beyond one hold of the pool's lock looks it up again and accepts that the object is gone. An id without that property (a namespace, a mounted file) is only used with a reference taken under the descriptor table's lock (`NsHold`, `FileRef`). From taking an entry out of a table until its references are dropped a task is not ended (`ksync::MustFinish`).
+
+**Why.** Threads share a table, so any descriptor can be closed while a call works with it.
+
 ## A named `root=` never falls back to a guess
 
 **Rule.** If the command line names a root, the kernel resolves that device or reports an error; unknown forms and duplicate PARTUUIDs are refused. Details: [boot.md](boot.md#choosing-the-root-root-is-strict).

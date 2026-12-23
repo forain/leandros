@@ -171,6 +171,9 @@ pub fn for_each(mut f: impl FnMut(Site)) {
 
 pub fn overflow() -> u64 { OVERFLOW.load(Relaxed) }
 
+/// Epoll instances there are now (`/proc/epollstat`, second line).
+pub static EP_LIVE: AtomicU64 = AtomicU64::new(0);
+
 /// Per epoll instance attribution (lane epattr), read through `/proc/epollstat`.
 /// A fixed table keyed by `EpollInstance::id & 255` (stamped with the id; a
 /// colliding newer instance resets the row). Updated with relaxed atomics only:
