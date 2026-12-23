@@ -314,6 +314,42 @@ fn write_with_a_tiny_cache_does_not_deadlock() {
     assert_eq!(e.fs.data(INO)[..size as usize], d[..size as usize]);
 }
 
+/// A write far past the end that finds no frame writes back the old last page: to its old length, not with zeros up to the page end.
+#[test]
+fn sparse_write_without_room_does_not_lengthen_the_file() {
+    let e = env(1);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(100);
+    assert_eq!(wr(&fm, 0, 0, &d), 100);
+    let _ = wr(&fm, 100, 5 * P as u64 + 10, b"far away");
+    assert_eq!(e.fs.data(INO), d, "only the 100 bytes reached the file");
+}
+
+/// Two passes write the same failing page at once (the flusher and an msync): the error is reported once.
+#[test]
+fn one_failed_page_in_two_passes_is_one_error() {
+    struct Twice<'a> { e: &'a Env, first: AtomicBool, since: Mutex<u32> }
+    impl AddressSpaceOps for Twice<'_> {
+        fn writepages(&self, _: Ino, _: &[DirtyPage]) -> R<()> {
+            if self.first.swap(false, Relaxed) {
+                let fm = Fm { aops: self, ..self.e.fm(WritePolicy::Back) };
+                let k = key(&fm);
+                assert_eq!(writeback_pass(&fm, k, k, 100, true).failed, 1);
+                assert_eq!(self.e.maps.get(INO).err.check(&mut self.since.lock().unwrap()), Err(EIO));
+            }
+            Err(EIO)
+        }
+    }
+    let e = env(16);
+    assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, b"x"), 1);
+    let since = e.maps.get(INO).err.sample();
+    let t = Twice { e: &e, first: AtomicBool::new(true), since: Mutex::new(since) };
+    let fm = Fm { aops: &t, ..e.fm(WritePolicy::Back) };
+    let k = key(&fm);
+    writeback_pass(&fm, k, k, 100, true);
+    assert_eq!(e.maps.get(INO).err.check(&mut t.since.lock().unwrap()), Ok(()), "seen already");
+}
+
 #[test]
 fn fault_and_page_mkwrite() {
     let e = env(4096);

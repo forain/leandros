@@ -886,6 +886,78 @@ fn case_tmpfs_wait() -> u32 {
     f
 }
 
+/// The same shortage for the other ways to fill a file of the built-in /dev/shm: fallocate, a shared mapping longer than the file
+/// (its pages are made by mmap itself), and a write to a loop device on such a file. Each needs 64 MiB while a process holds
+/// all but 10 MiB, and each has to succeed after that one was stopped; they gave ENOMEM (the loop device EIO) at once.
+fn case_tmpfs_wait_ops() -> u32 {
+    extern "C" { fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32; fn ioctl(fd: i32, req: u64, ...) -> i32; fn pread(fd: i32, b: *mut u8, n: usize, off: i64) -> isize; fn fsync(fd: i32) -> i32; }
+    const LEN: usize = 64 << 20;
+    const P: &str = "/dev/shm/oomwaitops";
+    let cp = std::ffi::CString::new(P).unwrap();
+    let mut f = 0;
+    for name in ["tmpfs_wait_fallocate", "tmpfs_wait_mmap", "tmpfs_wait_loop"] {
+        let _ = std::fs::remove_file(P);
+        let fd = unsafe { open(cp.as_ptr(), 0o102, 0o600) };
+        if fd < 0 { return f + fail(name, format!("open: errno {}", errno())); }
+        // The loop device is set up while there is memory.
+        let mut lp = -1;
+        if name == "tmpfs_wait_loop" {
+            unsafe { ftruncate(fd, LEN as i64); }
+            for n in 0..8 {
+                let dev = std::ffi::CString::new(format!("/dev/loop{n}")).unwrap();
+                let l = unsafe { open(dev.as_ptr(), 2, 0) };
+                if l < 0 { continue; }
+                if unsafe { ioctl(l, 0x4C00, fd) } == 0 { lp = l; break; } // LOOP_SET_FD; EBUSY: the next one
+                unsafe { close(l); }
+            }
+            if lp < 0 { unsafe { close(fd); } f += fail(name, format!("no loop device: errno {}", errno())); continue; }
+        }
+        drop_clean_cache();
+        let k = kmem();
+        let kills0 = k.ctr.get("oom_kills").copied().unwrap_or(0);
+        let (hog, rfd) = spawn_pinner_adj(k.reserve + 12 * 256 - 2 * 256, "1000");
+        let buf = vec![0x5Au8; 1 << 20];
+        let (st, cnt, er, secs) = supervised(|| {
+            let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+            match name {
+                "tmpfs_wait_fallocate" => if unsafe { fallocate(fd, 0, 0, LEN as i64) } == 0 { (LEN >> 20, 0) } else { (0, errno()) },
+                "tmpfs_wait_mmap" => {
+                    let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 1, fd, 0) };
+                    if p as isize == -1 { (0, errno()) } else { (LEN >> 20, 0) }
+                }
+                _ => {
+                    for i in 0..LEN >> 20 {
+                        let mut o = 0;
+                        while o < buf.len() {
+                            let w = unsafe { write(lp, buf[o..].as_ptr(), buf.len() - o) };
+                            if w <= 0 { return (i, if w == 0 { -1 } else { errno() }); }
+                            o += w as usize;
+                        }
+                    }
+                    if unsafe { fsync(lp) } != 0 { return (LEN >> 20, errno()); }
+                    (LEN >> 20, 0)
+                }
+            }
+        });
+        let kills = kmem().ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+        unsafe { kill(hog, SIGKILL); }
+        let _ = reap(hog);
+        unsafe { close(rfd); }
+        let mut good = true;
+        if lp >= 0 {
+            // What was written has to be in the file behind the device.
+            let mut b = [0u8; 4096];
+            for o in (0..LEN).step_by(1 << 20) { good &= unsafe { pread(fd, b.as_mut_ptr(), 4096, o as i64) } == 4096 && b.iter().all(|&x| x == 0x5A); }
+            unsafe { ioctl(lp, 0x4C01, 0); close(lp); } // LOOP_CLR_FD
+        }
+        unsafe { close(fd); }
+        let _ = std::fs::remove_file(P);
+        let m = format!("{cnt}/{} MiB errno={er} status={st:#x} oom_kills+={kills} content={good} {secs:.1}s", LEN >> 20);
+        f += if st == 0 && er == 0 && cnt == LEN >> 20 && kills >= 1 && good { pass(name, m) } else { fail(name, m) };
+    }
+    f
+}
+
 /// (b) cache-cap: tmpfs mounted size=3/4 RAM (above the RAM/2 cache cap, pagecache.rs:200, so ENOSPC cannot be
 /// the cause), memory plentiful; write RAM/2 + 13 MiB. At cached + 1 > cap make_room(1,false) refuses
 /// (pagecache.rs:1021) although nothing is short.
@@ -2371,6 +2443,7 @@ fn main() {
     if want.as_deref() == Some("wrbench") { f += case_wrbench(); }
     if want.as_deref() == Some("tmpfs_floor_a") { f += case_tmpfs_floor_a(); }
     if want.as_deref() == Some("tmpfs_wait") { f += case_tmpfs_wait(); }
+    if want.as_deref() == Some("tmpfs_wait_ops") { f += case_tmpfs_wait_ops(); }
     if want.as_deref() == Some("tmpfs_pwrite") { f += case_tmpfs_pwrite(); }
     if want.as_deref() == Some("tmpfs_floor_b") { f += case_tmpfs_floor_b(); }
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
