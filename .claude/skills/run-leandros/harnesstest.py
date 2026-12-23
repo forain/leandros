@@ -164,6 +164,16 @@ for name, code, want in (("that_powered_off", "", "exit code 0"), ("that_crashed
 check("hard_kill_reports_that_none_was_started", "no QEMU to kill" in str(driver.hard_kill()))
 shutil.rmtree(tmp)
 
+# LEANDROS_DISK_CACHE: only the virtio disks get the mode, and one that names its own keeps it.
+_disks = ["-drive", "if=pflash,unit=0,format=raw,file=/fw", "-drive", "if=none,id=d0,format=raw,file=/a", "-drive", "if=none,id=d1,cache=none,file=/b"]
+_env = {k: os.environ.pop(k, None) for k in ("LEANDROS_DISK_CACHE", "LEANDROS_USB_STICK")}
+_plain = driver._disk_args(list(_disks))
+os.environ["LEANDROS_DISK_CACHE"] = "unsafe"
+_cached = driver._disk_args(list(_disks))
+del os.environ["LEANDROS_DISK_CACHE"]
+os.environ.update({k: v for k, v in _env.items() if v is not None})
+check("disk_cache_mode_of_the_virtio_disks", len(_plain) == len(_cached) and "cache=unsafe" not in " ".join(_plain)
+      and [b for a, b in zip(_plain, _cached) if a != b] == ["if=none,id=d0,format=raw,file=/a,cache=unsafe"])
 # Which host tests start their own VM: declared, or found through imports. A test that starts one while the shared VM is
 # up fails, and a second try to start shows why the first one failed.
 check("own_vm_found_through_an_import", runtests.self_boots("host:kvalowtest.py aarch64"))
