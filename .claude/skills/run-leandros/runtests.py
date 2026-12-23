@@ -289,6 +289,10 @@ SVC_CHECK = (
     "if [ -n \"$new\" ] && [ \"$new\" != \"$old\" ] && [ -d /proc/$new ]; then __r=1; break; fi; done; "
     "t sshd_restart_within_6s 'test $__r = 1'; echo \"svc: sshd restarted after ${__i}s (pid $old -> $new)\"; "
     "t sshd_listening 'wup sshd 5'; "
+    # Daemons that init hands over to runit: up, and started once (not by init as well).
+    "t utmpd_up 'wup utmpd 10'; t utmpd_once 'test $(grep -lx utmpd /proc/[0-9]*/comm | wc -l) = 1'; "
+    "t bthid_up 'grep -qwE \"bt=0|bthid=0\" /proc/cmdline || wup bthid 10'; "
+    "t netctl_watch_up 'test ! -e /dev/netctl || wup netctl-watch 10'; "
     "rm -rf $D/svctest-flap; rm -f $D/svctest-flap/starts; mkdir -p $D/svctest-flap; "
     "printf '#!/bin/sh\\necho x >> /etc/service/svctest-flap/starts\\nexit 1\\n' > $D/svctest-flap/run; chmod 755 $D/svctest-flap/run; "
     "__i=0; while [ $__i -lt 12 ] && [ ! -s $D/svctest-flap/starts ]; do sleep 1; __i=$((__i+1)); done; "

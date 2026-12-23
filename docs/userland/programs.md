@@ -274,7 +274,7 @@ for a Linux host, so the two runs' result lines can be diffed — Linux is the o
 
 ## Service supervision (December 2026)
 
-`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd` runs under it, and the farm's daemons are stub services. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
+`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd`, `utmpd`, `bthid` and the Wi-Fi connect stamper (`netctl-watch`) run under it, and the farm's daemons are stub services. `init` starts a daemon itself only when runit does not own it: no runit in the image, `svc=0`, or a `down` file in the service directory. `btd` (started when `/dev/hci0` appears), `klogpersist` and `wdtd` (both exit when there is nothing to do) stay with `init`; removing their `down` file hands them over. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
 
 ## See also
 
