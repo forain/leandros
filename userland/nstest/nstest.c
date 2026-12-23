@@ -1836,6 +1836,7 @@ static int tr_child(void)
 }
 static int t_id_translate(void)
 {
+    unlink(NSF); /* of an earlier run */
     int fd = open(NSF, O_WRONLY | O_CREAT | O_TRUNC, 0666); CHECK(fd >= 0); close(fd);
     CHECK(chown(NSF, 1000, 1000) == 0 && chmod(NSF, 0666) == 0);
     CHECK(drop_to(1000) == 0);

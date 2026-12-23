@@ -10,7 +10,7 @@ const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o4
 const ELOOP: i32 = 40;
 const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
 
-extern "C" { fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
+extern "C" { fn unshare(flags: i32) -> i32; fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
 
 struct Dir { d: Buf<96>, tag: Buf<48> }
 impl Dir { fn f(&self, n: &str) -> Buf<128> { bf!(128, "{}/{}", self.d.s(), n) } }
@@ -79,6 +79,28 @@ unsafe fn guarded_user(a: *mut c_void) {
     want(&ds[0], "sysctl_read_user_eacces", try_open(k.p(), O_RDONLY), EACCES);
 }
 
+/// A file mounted alone: the directory of its mount point counts, not the one it is in.
+struct Bound<'a> { d: &'a Dir, top: &'a Buf<80>, private: bool }
+unsafe fn bound(a: *mut c_void) {
+    const CLONE_NEWNS: i32 = 0x20000;
+    const MS_BIND: u64 = 4096;
+    const MS_REC_PRIVATE: u64 = 0x4000 | 1 << 18;
+    let Bound { d, top, private } = &*(a as *const Bound);
+    let tag = if *private { "bind_ns" } else { "bind" };
+    if *private && (unshare(CLONE_NEWNS) != 0 || mount(b"none\0".as_ptr(), b"/\0".as_ptr(), core::ptr::null(), MS_REC_PRIVATE, core::ptr::null()) != 0) {
+        skip(bf!(96, "sticky_{}_{}", d.tag.s(), tag).s(), "no mount namespace");
+        return;
+    }
+    let (theirs, here) = (bf!(128, "{}/theirs", top.s()), bf!(128, "{}/here", top.s()));
+    for (what, src, at, w) in [("into_sticky_eacces", &theirs, &d.f("rf"), EACCES), ("out_of_sticky_ok", &d.f("of"), &here, 0)] {
+        let r = mount(src.p(), at.p(), core::ptr::null(), MS_BIND, core::ptr::null());
+        want(d, bf!(96, "{}_{}_mount", tag, what).s(), r as i64, 0);
+        if r != 0 { continue; }
+        want(d, bf!(96, "{}_{}", tag, what).s(), try_open(at.p(), O_RDWR | O_CREAT), w);
+        umount(at.p());
+    }
+}
+
 /// The value of a sysctl, or 0.
 unsafe fn knob(i: usize) -> u8 {
     let fd = open(bf!(64, "/proc/sys/fs/protected_{}", NAMES[i].0).p(), O_RDONLY);
@@ -124,6 +146,14 @@ unsafe fn cases_in(base: &str, fs: &str) {
     want(s, "root_open_other_ok", try_open(s.f("of").p(), O_RDWR), 0);
     let new = bf!(128, "{}/new", top.s());
     want(s, "nothing_created", access(new.p(), 0) as i64, ENOENT);
+    put("theirs");
+    put("here");
+    let theirs = bf!(128, "{}/theirs", top.s());
+    chown(theirs.p(), OTHER, OTHER);
+    for private in [false, true] {
+        let mut b = Bound { d: s, top: &top, private };
+        add_fail(in_child(bound, &mut b as *mut _ as *mut c_void));
+    }
     // Switched off, each rule is gone.
     for (i, f, fl) in [(0, "ol", O_RDONLY), (2, "of", O_RDWR | O_CREAT), (3, "op", O_RDWR | O_NONBLOCK | O_CREAT)] {
         let old = knob(i);
@@ -136,6 +166,7 @@ unsafe fn cases_in(base: &str, fs: &str) {
         for w in ["r", "u", "o"] { for k in ["l", "d", "n", "f", "p"] { unlink(d.f(bf!(16, "{}{}", w, k).s()).p()); } }
         rmdir(d.d.p());
     }
+    unlink(theirs.p()); unlink(bf!(128, "{}/here", top.s()).p());
     unlink(new.p()); unlink(bf!(128, "{}/target", top.s()).p()); unlink(bf!(128, "{}/file", inside.s()).p());
     rmdir(inside.p()); rmdir(top.p());
 }

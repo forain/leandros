@@ -76,6 +76,9 @@ pub trait Host: Sync {
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
     fn jailed(&self) -> bool { self.jail_root().len() > 1 }
+    /// The directory the way to the file `path` led through when the file is a mount of its own (a bind of one file): the
+    /// one that holds the mount point. None: the one the file is in.
+    fn file_mount_dir(&self, _path: &[u8]) -> Option<xattr::FileMeta> { None }
     /// The calling thread is inside the kernel's own exec open (Linux `open_exec`/FMODE_EXEC): the open of a regular
     /// file needs MAY_EXEC on the inode, not read. Set only by the kernel, never by an open flag.
     fn exec_open(&self) -> bool { false }
@@ -1009,6 +1012,8 @@ impl Serve {
                     if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(cp); }
                     return Some(Ok(node));
                 }
+                // `link/.`: the way leads through the link, it isn't the last component. (The general walk tells them apart.)
+                if next.is_none() && rel.ends_with(b"/.") { return None; }
                 if next.is_none() && Self::follow_denied(&cur.v, &node.v, || lc.cred()) { return Some(Err(Wr::E(EACCES))); }
                 if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
@@ -1114,7 +1119,7 @@ impl Serve {
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
-                if last && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
+                if comps.iter().all(|x| x.is_empty()) && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
@@ -1176,8 +1181,8 @@ impl Serve {
         let mut chain = Vec::new();
         let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
         if chain.len() >= 2 {
-            let d = self.iview(host, chain[chain.len() - 2], None, None)?;
-            if xattr::create_open_denied(&Self::meta(&d), &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
+            let d = match host.file_mount_dir(full) { Some(d) => d, None => Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?) };
+            if xattr::create_open_denied(&d, &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
         }
         Ok(n)
     }
@@ -1212,7 +1217,9 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
-        if flags & (O_TRUNC | O_PATH) == O_TRUNC && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
+        // (A gate that decides write opens itself does that in `open_finish_v`.)
+        let gated = v.attr.attributes & ATTR_GATE_WR != 0;
+        if flags & (O_TRUNC | O_PATH) == O_TRUNC && !gated && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }

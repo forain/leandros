@@ -1207,6 +1207,18 @@ pub fn callctx_clear(pid: u32, ptr: usize) {
     sh.n.store(g.len(), Ordering::Release);
 }
 
+/// May thread `pid` have noted anything? False: certainly not.
+#[inline]
+pub fn callctx_any(pid: u32) -> bool { CALLCTX[pid as usize % CC_SHARDS].n.load(Ordering::Acquire) != 0 }
+/// What thread `pid` noted for a buffer that holds the path `p`, for a server that was handed the path and not the buffer.
+pub fn callctx_of_path(pid: u32, p: &[u8]) -> Option<CallCtx> {
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    if sh.n.load(Ordering::Acquire) == 0 { return None; }
+    // A noted buffer is NUL-terminated and lives as long as its note, both of this thread.
+    let is = |ptr: usize| ptr >= 4096 && p.iter().chain(&[0]).enumerate().all(|(i, &b)| unsafe { *((ptr + i) as *const u8) } == b);
+    sh.m.lock().get(&pid).and_then(|v| v.iter().rev().find(|c| is(c.ptr)).cloned())
+}
+
 pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     // Entries are set by the VFS on this pid's own thread before the walk, so a zero count is exact.
@@ -1434,6 +1446,12 @@ pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
 /// fspick in namespace 0: `(fstype, flags)` of the alias/bind mount at exactly `path`.
 pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
     ALIASES.lock().iter().find(|a| a.mountpoint == path).map(|a| (a.fstype, a.flags & ENFORCED))
+}
+
+/// The mount point of the ns-0 mount with identity `id` when it shows just `source`.
+pub fn mountpoint_of(id: u32, source: &[u8]) -> Option<Vec<u8>> {
+    if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id && a.source == source) { return Some(a.mountpoint.clone()); }
+    SELF_BINDS.lock().iter().find(|m| m.2 == id && m.0 == source).map(|m| m.0.clone())
 }
 
 /// Live flags of the ns-0 mount with identity `id`; None once it is gone.

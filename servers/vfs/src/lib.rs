@@ -6253,6 +6253,9 @@ fn sys_readlink(path: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The most of a link's target that [`backing_readlink`] reads.
+const LINK_READ_MAX: usize = 512;
+
 /// Readlink of one backing path on any filesystem; `None` when it is not a link.
 fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
     // /sys is NOT skipped: its DRM tree is staged on disk with relative
@@ -6261,9 +6264,13 @@ fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
     // namespace walk left unresolved, so every such path was ELOOP in a
     // mount namespace (flatpak's Mesa: drmGetDeviceFromDevId found no device).
     if backing.starts_with(b"/proc") || backing.starts_with(b"/dev") { return None; }
+    readlink_at(backing)
+}
+/// The target of the link at a backing path; None when there is no link.
+fn readlink_at(backing: &[u8]) -> Option<Vec<u8>> {
     let mut p = backing.to_vec();
     p.push(0);
-    let mut out = alloc::vec![0u8; 512];
+    let mut out = alloc::vec![0u8; LINK_READ_MAX];
     let r = handle_readlink(p.as_ptr() as usize, out.as_mut_ptr() as usize, out.len());
     let n = reply_val(&r);
     if n <= 0 { return None; }
@@ -6307,7 +6314,7 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
         if let Some(t) = backing_readlink(&x.backing) {
             if last {
                 let dir = if save == 0 { &b"/"[..] } else { &cur[..save] };
-                if let Some(d) = mnt::translate(ns, dir) { link_follow_check(&d.backing, &x.backing)?; }
+                if let Some(d) = mnt::translate(ns, dir) { link_follow_check(&d.backing, &x.backing, &t)?; }
             }
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
@@ -6322,22 +6329,44 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
     Ok(Some((cur, x.backing, x.mnt_id)))
 }
 
-/// fs.protected_symlinks for the link `link`, last component of a path, in directory `dir` (backing paths): EACCES (negative)
-/// when the calling task may not follow it.
-pub fn link_follow_check(dir: &[u8], link: &[u8]) -> Result<(), i32> {
-    let meta = |p: &[u8]| {
-        let mut p = p.to_vec();
-        p.push(0);
-        let mut b = [0u8; 256];
-        if reply_val(&stat_common(p.as_ptr() as usize, b.as_mut_ptr() as usize, false)) < 0 { return None; }
-        let a = b.as_ptr() as usize;
-        let (uid, gid) = read_stat_owner(a);
-        Some(xattr::FileMeta { mode: read_stat_mode(a) as u16, uid, gid })
+/// Mode, owner and identity of the object at backing path `p` itself.
+fn meta_at(p: &[u8]) -> Option<(xattr::FileMeta, (u64, u64))> {
+    let mut p = p.to_vec();
+    p.push(0);
+    let mut b = [0u8; 256];
+    if reply_val(&stat_common(p.as_ptr() as usize, b.as_mut_ptr() as usize, false)) < 0 { return None; }
+    let a = b.as_ptr() as usize;
+    let (uid, gid) = read_stat_owner(a);
+    Some((xattr::FileMeta { mode: read_stat_mode(a) as u16, uid, gid }, read_stat_id(a)))
+}
+
+/// fs.protected_symlinks for the link `link`, last component of a path, in directory `dir` (backing paths), that `target` was
+/// read from: EACCES (negative) when the calling task may not follow it. The owner that counts is that of the link with this
+/// target: when another one took its place meanwhile, or none did, nobody can say whose it was, and it is refused too.
+pub fn link_follow_check(dir: &[u8], link: &[u8], target: &[u8]) -> Result<(), i32> {
+    let Some((d, _)) = meta_at(dir).filter(|d| xattr::follow_guarded(d.0.mode)) else { return Ok(()) };
+    let Some((l, id)) = meta_at(link) else { return Err(-13) };
+    if xattr::follow_denied(&d, l.uid, &cred_of(sched::current_pid())) { return Err(-13); }
+    let same = readlink_at(link).map_or(false, |t| t[..] == target[..target.len().min(LINK_READ_MAX)])
+        && meta_at(link).map_or(false, |(m, i)| i == id && m.uid == l.uid);
+    if same { Ok(()) } else { Err(-13) }
+}
+
+/// The directory that holds the mount point of `path` (a backing path of the calling thread's), when that is a file with a
+/// mount of its own (a bind of one file): on Linux the way there leads through that directory, not through the one the file
+/// is in. None: no such mount.
+fn file_mount_dir(path: &[u8]) -> Option<xattr::FileMeta> {
+    let cx = mnt::callctx_of_path(sched::current_pid(), path)?;
+    let up = |p: &[u8]| p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)].to_vec();
+    let dir = if cx.ns_path.is_empty() {
+        let dir = up(&alias::mountpoint_of(cx.mnt_id, path)?);
+        alias::translate(&dir).unwrap_or(dir)
+    } else {
+        let ns = cx.ns.unwrap_or_else(sched::current_mntns);
+        if !mnt::is_mount_root(ns, &cx.ns_path) { return None; }
+        mnt::translate(ns, &up(&cx.ns_path))?.backing
     };
-    let Some(d) = meta(dir).filter(|d| xattr::follow_guarded(d.mode)) else { return Ok(()) };
-    // Gone since it was read: refused as well, nobody can say whose it was.
-    let Some(l) = meta(link) else { return Err(-13) };
-    if xattr::follow_denied(&d, l.uid, &cred_of(sched::current_pid())) { Err(-13) } else { Ok(()) }
+    meta_at(&dir).map(|d| d.0)
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -11530,6 +11559,12 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // Access mode 3 needs both permissions, and allows neither read nor write.
             let want_write = accmode != 0 || trunc;
             let cred = cred_of(pid);
+            // Whose directory counts for fs.protected_regular below. Only for a file of somebody else: this looks at paths.
+            let foreign = create && !excl && mnt::callctx_any(sched::current_pid()) && {
+                let tmp = TMP_FILES.lock();
+                tmp_find(&tmp, path).map_or(false, |i| tmp[tmp_owner(&tmp, i)].uid != cred.euid)
+            };
+            let mount_dir = if foreign { file_mount_dir(path) } else { None };
 
             let mut tmp = TMP_FILES.lock();
             // A mkdir'd tmpfs directory opens as a directory vnode — the
@@ -11563,7 +11598,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     // reports "already there" rather than leaking EACCES.
                     if excl { return err_reply(-17); } // EEXIST
                     // fs.protected_regular, fs.protected_fifos.
-                    if create && tmp_parent(path).and_then(|p| tmp_dir_meta(&tmp, p))
+                    if create && mount_dir.or_else(|| tmp_parent(path).and_then(|p| tmp_dir_meta(&tmp, p)))
                         .map_or(false, |d| xattr::create_open_denied(&d, &tmp_meta(&tmp[idx]), &cred)) { return err_reply(-13); }
                     {
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
@@ -20945,6 +20980,7 @@ impl fscore::serve::Host for FscoreHost {
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
+    fn file_mount_dir(&self, path: &[u8]) -> Option<xattr::FileMeta> { file_mount_dir(path) }
     fn exec_open(&self) -> bool { exec_open_active() }
     fn exec_unreadable(&self) { exec_open_unreadable() }
     fn log(&self, s: &str) { dbg_str(s); }
