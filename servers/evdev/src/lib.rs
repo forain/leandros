@@ -1530,7 +1530,8 @@ fn settle_vts() {
 /// Moves whenever a graphical session begins or ends on some VT.
 static SESSION_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The graphical session of VT `vt` begins (`starts`) or ends: revoke, as
+/// The graphical session of VT `vt` begins (`starts`) or ends, or a text login
+/// on it ends (`owner` 0): revoke, as
 /// logind does with `EVIOCREVOKE`, the devices opened on that VT, so that no
 /// process of an earlier session reads what the next user types. Those of the
 /// session's process `owner` (0: it is dead) stay, those of its descendants too

@@ -1709,6 +1709,20 @@ fn set_active_text_now(idx: usize) {
     repaint(idx);
 }
 
+/// Session `sid` is about to lose its terminal: if that is a virtual one (the
+/// console is VT 1's), the input devices opened on it end with the login, as
+/// with a graphical session's. Not while a graphical session has that VT: they
+/// are its own then. Task context, no lock held.
+pub(crate) fn text_session_ends(sid: u32) {
+    let n = match crate::pty::ctty_of_sid(sid) {
+        Some((_, vt, _)) => vt as usize,
+        None if crate::console_is_ctty_of(sid) => 1,
+        None => return,
+    };
+    if n == 0 || n > VT_COUNT || MODES.lock()[n - 1].session != 0 { return; }
+    unsafe { evdev_vt_session(n as u32, 0, false) }
+}
+
 /// A process exited — release any VT it held in `VT_PROCESS`.
 ///
 /// Without this, a compositor that crashes mid-session leaves its VT waiting

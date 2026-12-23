@@ -2759,9 +2759,49 @@ unsafe fn t_evdev_session_end(tty0: c_int) -> bool {
     report(b"evdev_session_end", got == [[1, 1, 0]; 2] && own == 0)
 }
 
+/// The end of a text login on a VT does the same.
+unsafe fn t_evdev_text_logout(tty0: c_int) -> bool {
+    const TIOCSCTTY: c_ulong = 0x540E;
+    let (of_user, of_root) = (kbd(), kbd());
+    let mut go = [-1 as c_int; 2];
+    let mut up = [-1 as c_int; 2];
+    if of_user < 0 || of_root < 0 || pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 {
+        return report(b"evdev_text_logout", false);
+    }
+    let mut b = 0u8;
+    let bp = &mut b as *mut u8 as *mut c_void;
+    let leader = fork();
+    if leader == 0 {
+        close(go[1]);
+        setsid();
+        let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t3 < 0 || ioctl(t3, TIOCSCTTY, core::ptr::null_mut()) != 0 { exit(8); }
+        write(up[1], b"r".as_ptr() as *const c_void, 1);
+        read(go[0], bp, 1);
+        exit(0);
+    }
+    close(up[1]);
+    let ready = read(up[0], bp, 1) == 1 && switch_to(tty0, 3);
+    let c = fork();
+    if c == 0 { setuid(1000); poll_in(of_user, 0); exit(0); }
+    waitpid(c, core::ptr::null_mut(), 0);
+    poll_in(of_root, 0);
+    let before = revoked(of_user) | revoked(of_root);
+    close(go[0]);
+    close(go[1]);
+    waitpid(leader, core::ptr::null_mut(), 0);
+    sleep_ms(200); // the hangup may finish after the wait
+    let (user, root) = (revoked(of_user), revoked(of_root));
+    switch_to(tty0, 1);
+    for fd in [of_user, of_root, up[0]] { close(fd); }
+    out(b"  ready="); out_int(ready as c_int); out(b" before="); out_int(before);
+    out(b" user="); out_int(user); out(b" root="); out_int(root); out(b"\n");
+    report(b"evdev_text_logout", ready && before == 0 && user == 1 && root == 0)
+}
+
 /// A grab taken on a VT that is not on screen does not keep the one on screen
 /// from its own.
-unsafe fn t_background_grab(tty0: c_int) -> bool {
+unsafe fn t_background_grab() -> bool {
     let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
     let front = kbd();
     let mut p = [-1 as c_int; 2];
@@ -2836,7 +2876,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 62usize;
+    let total = 63usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2899,7 +2939,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_sysfs_active(tty0) { passed += 1; }
     if t_evdev_session_vt(tty0) { passed += 1; }
     if t_evdev_session_end(tty0) { passed += 1; }
-    if t_background_grab(tty0) { passed += 1; }
+    if t_evdev_text_logout(tty0) { passed += 1; }
+    if t_background_grab() { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS
