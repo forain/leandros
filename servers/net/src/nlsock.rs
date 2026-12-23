@@ -400,6 +400,9 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
     let to = match dest(ofd, name.0, name.1) { Ok(t) => t, Err(e) => return err_reply(e) };
     let iov_ptr = match rd_usize(msghdr_ptr + 16) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let iovcnt = match rd_usize(msghdr_ptr + 24) { Ok(v) => v, Err(_) => return err_reply(-14) };
+    // Nothing in them is used, but they must be readable (Linux ____sys_sendmsg).
+    let (Ok(cp), Ok(cl)) = (rd_usize(msghdr_ptr + 32), rd_usize(msghdr_ptr + 40)) else { return err_reply(-14) };
+    if let Err(e) = crate::read_control(cp, cl) { return err_reply(e); }
     let max = max_req(ofd);
     match gather_iovs(iov_ptr, iovcnt, None, |t| t <= max) {
         Ok(data) => send(ofd, data, to),

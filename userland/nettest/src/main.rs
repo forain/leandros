@@ -46,6 +46,7 @@
 //!                           than without one
 //!   socket_errnos           error numbers of the socket calls for arguments and sockets that don't fit, as on Linux
 //!   accept_no_descriptor    accept() without a free descriptor is EMFILE and the connection waits for the next one
+//!   socket_bad_addresses    pointers to nowhere for the calls on netlink and ICMPv6 sockets are EFAULT
 //!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
 //!   pktinfo_index           IP_PKTINFO names lo and tun links of a new network namespace by their numbers there
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
@@ -129,6 +130,7 @@ fn main() {
     if want("tcp_keepalive") { tcp::keepalive(); }
     if want("socket_errnos") { opts::errnos(); }
     if want("accept_no_descriptor") { opts::accept_no_descriptor(); }
+    if want("socket_bad_addresses") { small::bad_addresses(); }
     if want("empty_read") { small::empty_read(); }
     if want("pktinfo_index") { small::pktinfo_index(); }
     if want("new_netns_empty") { small::new_netns_empty(); }

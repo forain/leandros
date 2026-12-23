@@ -38,6 +38,86 @@ pub fn empty_read() {
     })());
 }
 
+/// Addresses that are none, given to netlink and ICMPv6 sockets: EFAULT, as measured on Linux 7.3.
+pub fn bad_addresses() {
+    use libc::{c_int, EFAULT};
+    let mut bad = Vec::new();
+    let far = usize::MAX & !0xfff;
+    // The C library reads the header itself before it asks the kernel.
+    let sendmsg = |fd: c_int, m: *const libc::msghdr, fl: c_int| unsafe { libc::syscall(libc::SYS_sendmsg, fd, m, fl) as isize };
+    let recvmsg = |fd: c_int, m: *mut libc::msghdr, fl: c_int| unsafe { libc::syscall(libc::SYS_recvmsg, fd, m, fl) as isize };
+    for (name, dom, ty, proto, alen) in [
+        ("netlink", libc::AF_NETLINK, libc::SOCK_RAW, 0, 12u32),
+        ("icmp6", libc::AF_INET6, libc::SOCK_DGRAM, 58, 28),
+        ("raw icmp6", libc::AF_INET6, libc::SOCK_RAW, 58, 28),
+    ] {
+        let s = match Sock::new(dom, ty | libc::SOCK_NONBLOCK, proto) {
+            Ok(s) => s,
+            Err(libc::EPERM | libc::EACCES) => continue,
+            Err(e) => { bad.push(format!("{name}: socket: {}", strerror(e))); continue; }
+        };
+        let fd = s.fd();
+        // A dump of the links, or an echo request to ::1.
+        let mut req = [0u8; 24];
+        if dom == libc::AF_NETLINK { req[..8].copy_from_slice(&[20, 0, 0, 0, 18, 0, 1, 3]); } else {
+            req[0] = 128;
+            let mut to: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            to.sin6_family = libc::AF_INET6 as _;
+            to.sin6_addr.s6_addr[15] = 1;
+            if unsafe { libc::connect(fd, (&to as *const libc::sockaddr_in6).cast(), 28) } < 0 { bad.push(format!("{name}: connect: {}", last())); continue; }
+        }
+        let mut want = |what: &str, r: isize| {
+            let e = if r < 0 { errno() } else { 0 };
+            if e != EFAULT { bad.push(format!("{name} {what}: {r}, {}", strerror(e))); }
+        };
+        let (p, mut room) = (req.as_ptr(), [0u8; 256]);
+        unsafe {
+            want("send", libc::send(fd, far as *const _, 24, 0));
+            want("sendto address", libc::sendto(fd, p.cast(), 24, 0, far as *const _, alen));
+            want("recv", libc::recv(fd, far as *mut _, 24, 0));
+            let mut good = libc::iovec { iov_base: room.as_mut_ptr().cast(), iov_len: 24 };
+            std::ptr::copy_nonoverlapping(p, room.as_mut_ptr(), 24);
+            let mut none = libc::iovec { iov_base: far as *mut _, iov_len: 24 };
+            let msg = |name: usize, iov: *mut libc::iovec, control: usize| {
+                let mut h: libc::msghdr = std::mem::zeroed();
+                (h.msg_name, h.msg_namelen) = (name as *mut _, if name != 0 { alen } else { 0 });
+                (h.msg_iov, h.msg_iovlen) = (iov, 1);
+                (h.msg_control, h.msg_controllen) = (control as *mut _, if control != 0 { 64 } else { 0 });
+                h
+            };
+            want("sendmsg", sendmsg(fd, far as *const _, 0));
+            want("sendmsg vector", sendmsg(fd, &msg(0, far as *mut _, 0), 0));
+            want("sendmsg data", sendmsg(fd, &msg(0, &mut none, 0), 0));
+            want("sendmsg name", sendmsg(fd, &msg(far, &mut good, 0), 0));
+            want("sendmsg control", sendmsg(fd, &msg(0, &mut good, far), 0));
+            want("recvmsg", recvmsg(fd, far as *mut _, 0));
+            want("recvmsg vector", recvmsg(fd, &mut msg(0, far as *mut _, 0), 0));
+            want("recvmsg data", recvmsg(fd, &mut msg(0, &mut none, 0), 0));
+            // With something to take: the data, then the sender's address.
+            for what in ["recv of a queued one", "recvfrom address"] {
+                if libc::send(fd, p.cast(), 24, 0) != 24 || s.poll(libc::POLLIN, 3000).0 != 1 { want(&format!("{what}: nothing came"), 0); break; }
+                let mut l: libc::socklen_t = 28;
+                if what == "recvfrom address" { want(what, libc::recvfrom(fd, room.as_mut_ptr().cast(), 256, 0, far as *mut _, &mut l)); }
+                else { want(what, libc::recv(fd, far as *mut _, 24, 0)); }
+            }
+            let mut l: libc::socklen_t = 4;
+            // What to set and what to read: NETLINK_ADD_MEMBERSHIP and SO_TYPE, IPV6_RECVPKTINFO, ICMP6_FILTER.
+            let opts: &[(c_int, c_int, u32, c_int, c_int)] = match name {
+                "netlink" => &[(270, 1, 4, 1, 3)],
+                "icmp6" => &[(41, 49, 4, 41, 49)],
+                _ => &[(41, 49, 4, 41, 49), (58, 1, 32, 58, 1)],
+            };
+            for &(lvl, opt, n, glvl, gopt) in opts {
+                want(&format!("setsockopt {lvl}/{opt}"), libc::setsockopt(fd, lvl, opt, far as *const _, n) as isize);
+                let (lvl, opt) = (glvl, gopt);
+                want(&format!("getsockopt {lvl}/{opt}"), libc::getsockopt(fd, lvl, opt, far as *mut _, &mut l) as isize);
+                want(&format!("getsockopt {lvl}/{opt} length"), libc::getsockopt(fd, lvl, opt, room.as_mut_ptr().cast(), far as *mut _) as isize);
+            }
+        }
+    }
+    verdict("socket_bad_addresses", if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) });
+}
+
 /// ioctl with an ifreq for `name`; `put` goes behind the name.
 pub fn ifreq(fd: i32, cmd: u32, name: &str, put: &[u8]) -> Result<(), String> {
     let mut r = [0u8; 40];
