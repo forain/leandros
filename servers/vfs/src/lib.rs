@@ -10297,6 +10297,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nkstack_parked "); w.i(mm::kstack::parked() as isize);
     w.s("\nkva_parked "); w.i(mm::kva::parked() as isize);
+    w.s("\ntlb_lost_pages "); w.i((mm::vmm::lost_pages() + mm::kva::lost_frames()) as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);

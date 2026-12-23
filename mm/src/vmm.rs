@@ -17,7 +17,7 @@
 extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use crate::paging::{PageFlags, map_page, map_run, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_as, tlb_flush_local_page};
+use crate::paging::{PageFlags, map_page, map_run, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_local_page};
 use crate::vmaindex::{Entry, VmaIndex};
 use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, free as buddy_free};
 
@@ -195,6 +195,19 @@ static DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
 pub static DEFERRED_FREES: AtomicUsize = AtomicUsize::new(0);
 /// Waits that timed out (entry kept, nothing freed).
 pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+/// Pages given up for good because a CPU never acknowledged the flush that protects them. A page that others share counts for each
+/// reference kept.
+static LOST_PAGES: AtomicUsize = AtomicUsize::new(0);
+pub fn lost_pages() -> usize { LOST_PAGES.load(Ordering::Relaxed) }
+#[cold]
+fn lost(pages: usize) { LOST_PAGES.fetch_add(pages, Ordering::Relaxed); }
+
+/// No CPU's answer and no memory to wait for it any longer: `d` is kept for good.
+#[cold]
+fn give_up(d: Deferred) {
+    lost(d.frames.len() + d.more.iter().map(|v| v.len()).sum::<usize>() + d.blocks.iter().map(|b| 1usize << b.1).sum::<usize>() + d.tables.count());
+    core::mem::forget(d);
+}
 
 fn release_deferred(d: Deferred) {
     let mut shared = false;
@@ -224,7 +237,6 @@ struct Span { root: usize, va: usize, pages: usize }
 
 impl Span {
     /// Flush and wait; see [`wait_flushed`].
-    #[cold]
     fn flush_now(self) -> bool { wait_flushed(&mut tlb_flush_range_start(self.root, self.va, self.pages)) }
 }
 
@@ -279,7 +291,7 @@ impl Gone {
             let mut shared = false;
             for &phys in &self.small[..self.nsmall] { shared |= !crate::pageref::unref_or_free(phys, 0); }
             if shared { crate::pageref::released(); }
-        }
+        } else { lost(self.nsmall); }
         self.nsmall = 0;
     }
 
@@ -297,7 +309,7 @@ fn free_after_flush(mut d: Deferred) {
     // SAFETY: a layout of non-zero size.
     let p = if crate::failinj::fail(crate::failinj::DEFER) { core::ptr::null_mut() } else { unsafe { alloc::alloc::alloc(l) as *mut Deferred } };
     if p.is_null() {
-        if wait_flushed(&mut d.ticket) { release_deferred(d); } else { core::mem::forget(d); }
+        if wait_flushed(&mut d.ticket) { release_deferred(d); } else { give_up(d); }
         return;
     }
     // SAFETY: a fresh block of the global allocator with the layout of `Deferred`, written before it becomes a Box.
@@ -1188,6 +1200,10 @@ impl AddressSpace {
         let mut freed = 0usize;
         let mut pt_freed = 0usize;
         let mut shared = false;
+        // No CPU has a dying address space loaded, but one may still cache translations of it: they go before any page does. Without
+        // an answer neither the pages nor the tables are returned.
+        let root = self.page_table_root;
+        let flushed = root == 0 || (Span { root, va: 0, pages: usize::MAX }).flush_now();
         // Free all VMA backing pages.
         self.index.clear();
         self.free_slots = Vec::new(); // the table stays empty from here on
@@ -1200,7 +1216,10 @@ impl AddressSpace {
                     batch = 0;
                     teardown_resched();
                 }
-                if region.lazy {
+                if !flushed {
+                    if region.lazy { lost(region.lazy_pages.present().count()); }
+                    else if region.file_cap != usize::MAX && region.phys != 0 { lost(1 << pages_to_order((region.end - region.start) / PAGE_SIZE)); }
+                } else if region.lazy {
                     for (_, phys) in region.lazy_pages.present() {
                         if crate::pageref::unref_or_free(phys, 0) { freed += 1; } else { shared = true; }
                         batch += 1;
@@ -1235,13 +1254,19 @@ impl AddressSpace {
         // boot — ~50 pages per `brush -c true`, ~1000 per greeter chain.
         // The leaves were unmapped or discarded above, so the walk frees
         // nodes only (see `arch_free_user_page_tables`).
-        if self.page_table_root != 0 {
-            // Flush stale TLB entries on any CPU that may still cache this
-            // root before its table pages are returned (normally none: a
-            // dying address space is loaded nowhere).
-            tlb_flush_as(self.page_table_root);
-            pt_freed = unsafe { crate::paging::free_user_page_tables(self.page_table_root) };
-            buddy_free(self.page_table_root, 0);
+        if root != 0 {
+            if flushed {
+                pt_freed = unsafe { crate::paging::free_user_page_tables(root) };
+                buddy_free(root, 0);
+            } else {
+                let mut at = 0;
+                while at != usize::MAX {
+                    // SAFETY: the tables are this address space's own and stay.
+                    let (n, next) = unsafe { crate::paging::count_user_page_tables(root, at, 128) };
+                    lost(n);
+                    at = next;
+                }
+            }
             self.page_table_root = 0;
         }
         asfree_record(self.owner_tgid.load(Ordering::Relaxed), freed, pt_freed);
@@ -2140,8 +2165,8 @@ impl AddressSpace {
                             region.lazy_pages[page_idx] = 0;
                             region.lazy_count = region.lazy_count.saturating_sub(1);
                             unsafe { unmap_page(page_table_root, page_va); }
-                            tlb_flush_range(page_table_root, page_va, 1);
-                            crate::pageref::unref_or_free(lazy_phys, 0);
+                            // Not acknowledged: the reference stays, see `free_after_flush`.
+                            if (Span { root: page_table_root, va: page_va, pages: 1 }).flush_now() { crate::pageref::unref_or_free(lazy_phys, 0); } else { lost(1); }
                             return FaultPlan::Done(Fault::Handled);
                         }
                     }
@@ -2189,7 +2214,7 @@ impl AddressSpace {
             // against promotions in the sibling address space — see
             // cow::COW_LOCK's doc comment.
             let t_promo = crate::paging::tlbstat::now_ns();
-            let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
+            let cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
             let refcount = crate::pageref::sharers(lazy_phys);
             if refcount <= 1 {
                 // Sole remaining owner: same frame, read-only → writable. A
@@ -2239,7 +2264,9 @@ impl AddressSpace {
             // the instruction caches still hold of the frame.
             if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
             unsafe { unmap_page(page_table_root, page_va); }
-            tlb_flush_range(page_table_root, page_va, 1);
+            // One bounded wait: every fork and every other copy waits for this lock.
+            let mut ticket = tlb_flush_range_start(page_table_root, page_va, 1);
+            let flushed = crate::paging::flush_wait(&mut ticket);
             // The frame changes: see `RangeInvalidateFn`.
             notify_range_invalidate(page_table_root, page_va, PAGE_SIZE);
             if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
@@ -2253,7 +2280,16 @@ impl AddressSpace {
             // reuse it in place (and write it) as soon as it is sole owner.
             // `unref_or_free`, not `dec`: if the other owner already dropped its reference
             // (exit/unmap) the entry is gone and we are the last owner, and `dec` leaked the frame.
-            crate::pageref::unref_or_free(lazy_phys, 0);
+            // Without the acknowledgement of every CPU the reference stays until it is in: then the other owner copies as well.
+            if flushed { crate::pageref::unref_or_free(lazy_phys, 0); }
+            else {
+                drop(cow_guard);
+                DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                let mut d = Deferred::new(page_table_root, ticket);
+                if d.frames.try_reserve_exact(1).is_ok() { d.frames.push(lazy_phys); free_after_flush(d); }
+                else if wait_flushed(&mut d.ticket) { crate::pageref::unref_or_free(lazy_phys, 0); }
+                else { lost(1); }
+            }
             {
                 use crate::paging::tlbstat as ts;
                 ts::COW_COPY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -3287,6 +3323,7 @@ impl AddressSpace {
                 if region.phys != 0 {
                     if released_blocks.try_reserve(1).is_ok() { released_blocks.push((region.phys, pages_to_order(n_pages))); }
                     else if span.flush_now() { buddy_free(region.phys, pages_to_order(n_pages)); }
+                    else { lost(1 << pages_to_order(n_pages)); }
                 }
                 did_unmap = true;
             }
@@ -3902,9 +3939,11 @@ impl AddressSpace {
         if !dontunmap {
             unsafe { crate::paging::prune_user_page_tables(pt, addr, old_end, &mut tables); }
         }
-        if had_pte || !tables.is_empty() { tlb_flush_range(pt, addr, old_pages); }
-        if !tables.is_empty() {
-            PT_PAGES_PRUNED.fetch_add(tables.free(), Ordering::Relaxed);
+        if had_pte || !tables.is_empty() {
+            let mut t = tlb_flush_range_start(pt, addr, old_pages);
+            // The pages show up at the new place below: no CPU should still write to them at the old one.
+            if had_pte { wait_flushed(&mut t); }
+            if !tables.is_empty() { free_after_flush(Deferred { tables, ..Deferred::new(pt, t) }); }
         }
 
         r.start = dest;
@@ -4033,8 +4072,8 @@ impl AddressSpace {
                     let ticket = tlb_flush_range_start(pt, va, pages);
                     free_after_flush(Deferred { frames: big, ..Deferred::new(pt, ticket) });
                 } else {
-                    tlb_flush_range(pt, va, pages);
-                    for &phys in &small[..n] { crate::pageref::unref_or_free(phys, 0); }
+                    if (Span { root: pt, va, pages }).flush_now() { for &phys in &small[..n] { crate::pageref::unref_or_free(phys, 0); } }
+                    else { lost(n); }
                 }
             }
         }

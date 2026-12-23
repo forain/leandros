@@ -712,7 +712,9 @@ unsafe fn flush_remote_wait(t: &mut mm::paging::FlushTicket) -> bool {
 unsafe fn flush_remote(root: usize) {
     let mut t = mm::paging::FlushTicket::EMPTY;
     flush_remote_start(root, &mut t);
-    flush_remote_wait(&mut t);
+    // Nobody hears of a CPU that did not answer in time, so this waits longer than a caller with a ticket of its own. What a
+    // flush protects from being used again must still go by a ticket.
+    for _ in 0..8 { if flush_remote_wait(&mut t) { return; } }
 }
 
 unsafe fn flush_local(root: usize, va: usize, pages: usize) {
