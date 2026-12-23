@@ -5,12 +5,14 @@
 //!   1. the dirty flag; chains and bitmap bits of new clusters. Nothing points at them yet. File data was written before.
 //!   2. the link from the old last cluster of a grown file to the new ones; the source name of a rename that replaces a file.
 //!   3. directory entries: new names, sizes, start clusters.
-//!   4. removed names; the new end of a chain that was cut.
+//!   4. removed names; after them the new end of a chain that was cut.
 //!   5. freed clusters, FSInfo.
 //! A cut leaves lost clusters, or a chain longer than its file, never a file that uses another one's clusters. The one exception
 //! is a plain move to a name in another sector: the new name is written first, as Linux does, so for a moment both exist.
+//! (FAT12 only: one entry in 341 lies in two sectors. They go out in one request, but a device that tears it leaves a wrong link.)
 //! What a commit frees (clusters, directory slots, names) is not used again before it is through: an operation that needs it is
-//! undone, the batch is committed, and it runs again (`NeedCommit`).
+//! undone, the batch is committed, and it runs again (`NeedCommit`). Only file clusters that never were on the device are free
+//! at once: no staged sector lies in them.
 //!
 //! DATA goes from the caller straight to the device (`map` tells where); only sizes and chains pass through here. `valid` is the
 //! length up to which the device holds the file's own bytes; what lies between it and the size reads as zeros. exFAT stores
@@ -207,7 +209,7 @@ pub struct RwFs<D: BlockDevMut> {
 
     // the batch
     dirty: BTreeSet<u64>,
-    /// Clusters freed on the device by the next commit (start, len) and their number.
+    /// Clusters freed on the device by the next commit (start, len) and their number; a removed directory's may be free there already.
     frees: Vec<(u32, u32)>,
     freed: u64,
     /// Clusters allocated in memory only.
@@ -217,8 +219,11 @@ pub struct RwFs<D: BlockDevMut> {
     /// Slots (device offset) and names (folded, with their directory) whose removal is not on the device.
     del_slots: BTreeSet<u64>,
     del_names: BTreeSet<(u64, Vec<u16>)>,
-    /// Slots to give to the directory maps after the commit.
+    /// Slots to give to the directory maps after the commit. Like `del_names` by inode number, so without those of removed
+    /// directories: the number may be another directory's before the commit.
     give: Vec<(u64, u32, u32)>,
+    /// The batch moves a directory to another parent.
+    dir_moved: bool,
     /// Something was written since the last flush.
     unflushed: bool,
 
@@ -321,6 +326,7 @@ impl<D: BlockDevMut> RwFs<D> {
             del_slots: BTreeSet::new(),
             del_names: BTreeSet::new(),
             give: Vec::new(),
+            dir_moved: false,
             unflushed: false,
             op_alloc: Vec::new(),
             op_grow: Vec::new(),
@@ -895,7 +901,9 @@ impl<D: BlockDevMut> RwFs<D> {
         if (have as u64) < n.size.min(n.valid).div_ceil(self.cs) {
             return Err(Error::ChainShort); // a damaged file: its chain ends before its data does
         }
-        if n.cut {
+        if n.cut && !n.dead {
+            // the link to the new clusters and the new end of the chain are written in different phases; no commit writes a chain of a
+            // file without a name
             return Err(Error::NeedCommit);
         }
         let free = self.map.as_ref().map_or(0, |m| m.free());
@@ -920,25 +928,27 @@ impl<D: BlockDevMut> RwFs<D> {
     /// Cut inode `ino` to `keep` clusters and free the rest.
     fn shrink(&mut self, ino: u64, keep: u32) {
         let Some(n) = self.nodes.get_mut(&ino) else { return };
-        let (dc, Some(x)) = (n.dc, n.ext.as_mut()) else { return };
+        let (dc, is_dir, Some(x)) = (n.dc, n.is_dir, n.ext.as_mut()) else { return };
         if x.total() > keep {
             self.free_gen += 1;
         }
         let (frees, freed, map, mem_only, was_dirty) = (&mut self.frees, &mut self.freed, &mut self.map, &mut self.mem_only, &mut self.was_dirty);
         x.truncate(keep, |fc, start, len| {
-            // the part that is on the device is freed there first, the rest was never seen
+            // The part that is on the device is freed there first, the rest was never seen. A directory keeps that too until
+            // the batch is through: changed sectors of it may be staged, and the commit writes them.
             let on = dc.saturating_sub(fc).min(len);
-            if on > 0 {
+            let hold = if is_dir { len } else { on };
+            if hold > 0 {
                 if frees.try_reserve(1).is_ok() {
-                    frees.push((start, on));
-                    *freed += on as u64;
+                    frees.push((start, hold));
+                    *freed += hold as u64;
                 } else {
                     *was_dirty = true; // lost clusters: fsck must look
                 }
             }
             if on < len {
-                if let Some(m) = map {
-                    m.release(start + on, len - on);
+                if let Some(m) = map.as_mut().filter(|_| hold < len) {
+                    m.release(start + hold, len - hold);
                 }
                 *mem_only = mem_only.saturating_sub((len - on) as u64);
             }
@@ -1270,6 +1280,8 @@ impl<D: BlockDevMut> RwFs<D> {
         self.dirty.remove(&ino);
         self.gaps.remove(&ino);
         self.dirs.remove(&ino);
+        self.give.retain(|g| g.0 != ino);
+        self.del_names.retain(|d| d.0 != ino);
         if users == 0 {
             self.drop_node(ino);
         } else {
@@ -1439,6 +1451,11 @@ impl<D: BlockDevMut> RwFs<D> {
                 }
                 p = self.node(p)?.parent;
             }
+            if od != nd && self.dir_moved {
+                // Between the new names and the removal of the old ones the device has both. With one move that is a directory under
+                // two names, with two it can be a loop: b moved out of a, then a into b.
+                return Err(Error::NeedCommit);
+            }
         }
         let dst = self.find_slot(nd, nn);
         match dst {
@@ -1484,6 +1501,7 @@ impl<D: BlockDevMut> RwFs<D> {
                 self.moved_to(ino, nd, p);
             }
         }
+        self.dir_moved |= is_dir && od != nd;
         self.touch(od, now);
         self.touch(nd, now);
         Ok(())
@@ -1961,10 +1979,14 @@ impl<D: BlockDevMut> RwFs<D> {
             self.st().write_phase(P_ENTRY, io)?;
             self.unflushed = true;
         }
-        // 4. removed names, cut chains
-        if plans.iter().any(|p| p.cut) || !self.st().phase_empty(P_DEL) {
+        // 4. removed names, then cut chains: a file that moved and was cut would else be longer than its chain under the old name
+        if !self.st().phase_empty(P_DEL) {
             self.barrier()?;
             self.st().write_phase(P_DEL, io)?;
+            self.unflushed = true;
+        }
+        if plans.iter().any(|p| p.cut) {
+            self.barrier()?;
             let mut w = Window::new(self.dev(), self.ss, self.fat, io.get_mut(..4096).ok_or(Error::OutOfRange)?);
             for p in plans.iter().filter(|p| p.cut) {
                 let (c, _) = self.node(p.ino)?.ext.as_ref().and_then(|x| x.get(p.nc - 1)).ok_or(Error::Io)?;
@@ -2060,6 +2082,7 @@ impl<D: BlockDevMut> RwFs<D> {
         self.fresh.clear();
         self.del_slots.clear();
         self.del_names.clear();
+        self.dir_moved = false;
         for (d, s, n) in core::mem::take(&mut self.give) {
             if let Some(f) = self.dirs.get_mut(&d).and_then(|m| m.free.as_mut()) {
                 f.give(s, n);

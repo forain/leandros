@@ -736,13 +736,13 @@ fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, buf: &mut [WbP
             scan.end = fm.store.file_size(last.key).map_or(u64::MAX, |s| s.div_ceil(PAGE)).max(last.pgoff + 1);
         }
         (scan.key, scan.pgoff) = (last.key, last.pgoff + 1);
-        write_batch(fm, &buf[..n], pages, &mut r);
+        write_batch(fm, &buf[..n], pages, killable, &mut r);
     }
     r
 }
 
 /// Write the pages of one batch (sorted by key and page) and release their pins.
-fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass) {
+fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: bool, r: &mut Pass) {
     let st = fm.store;
     st.mkclean(batch);
     let mut i = 0usize;
@@ -762,7 +762,11 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass)
             np += 1;
             live |= 1 << k;
         }
-        let res = if np == 0 { Ok(()) } else { fm.aops.writepages(ino, &pages[..np]) };
+        let res = match np {
+            0 => Ok(()),
+            _ if killable => fm.aops.writepages_killable(ino, &pages[..np], &|| st.fatal()),
+            _ => fm.aops.writepages(ino, &pages[..np]),
+        };
         for (k, d) in batch[i..j].iter().enumerate() {
             let was_live = live & (1 << k) != 0;
             match &res {
