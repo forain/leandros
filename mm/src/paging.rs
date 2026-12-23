@@ -80,6 +80,8 @@ extern "C" {
     /// or 0 when any level is absent. A block/huge leaf is returned as is.
     fn arch_leaf_pte(root: usize, va: usize) -> u64;
     fn arch_unmap_guard_page(root: usize, va: usize) -> bool;
+    /// Arch-provided: map a physically contiguous run of pages; see [`map_run`].
+    fn arch_map_run(root: usize, va: usize, phys: usize, pages: usize, flags: u64) -> usize;
     fn arch_tlb_shootdown_kernel();
     /// Arch-provided: free every intermediate page-table node below the user
     /// root `page_table_root` (not the root itself, never the kernel's shared
@@ -137,6 +139,12 @@ pub unsafe fn map_page(
     flags: PageFlags,
 ) -> bool {
     arch_map_page(page_table_root, virt, phys, flags.bits())
+}
+
+/// [`map_page`] for `pages` consecutive pages that have no entry yet, mapped to a contiguous physical run: one walk per
+/// leaf table and one barrier. Returns how many were mapped (fewer: no memory for a table).
+pub unsafe fn map_run(page_table_root: usize, virt: usize, phys: usize, pages: usize, flags: PageFlags) -> usize {
+    arch_map_run(page_table_root, virt, phys, pages, flags.bits())
 }
 
 /// Unmap a virtual page and flush the TLB entry on the current CPU.

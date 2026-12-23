@@ -2119,17 +2119,14 @@ impl AddressSpace {
                 run += 1;
             }
             let mut order = (usize::BITS - 1 - run.leading_zeros()) as usize;
+            // The frame table first: without memory for it, one page below (which reports it).
+            if order > 0 && !region.lazy_pages.try_prepare(page_idx, page_idx + (1 << order)) { order = 0; }
             while order > 0 {
                 if crate::buddy::below_reserve(1usize << order) { order -= 1; continue; }
                 if let Some(blk) = crate::memcg::alloc(order, || crate::buddy::try_alloc_nodrain(order)) {
                     let n = 1usize << order;
                     unsafe { (crate::phys_to_virt(blk) as *mut u8).write_bytes(0, n * PAGE_SIZE); }
-                    let mut done = 0usize;
-                    while done < n {
-                        if !unsafe { map_page(page_table_root, page_va + done * PAGE_SIZE,
-                                              blk + done * PAGE_SIZE, region.flags) } { break; }
-                        done += 1;
-                    }
+                    let done = unsafe { crate::paging::map_run(page_table_root, page_va, blk, n, region.flags) };
                     for k in done..n { buddy_free(blk + k * PAGE_SIZE, 0); }
                     if done == 0 { return FaultPlan::Done(Fault::Oom); }
                     region.lazy_pages.set_run(page_idx, blk, done);
