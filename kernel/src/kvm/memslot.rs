@@ -102,7 +102,7 @@ impl Vm {
             let mut c = PinCtx { vm: self, page, write, exec };
             let done = kenv::pin_user_page_with(hva as usize, write, self.mte(), pin_map_cb, &mut c as *mut PinCtx as *mut u8);
             match done {
-                Some(r) => { let r = if r == kenv::PIN_OK { Ok(()) } else { Err(FaultErr::Bad) }; if r.is_ok() && exec { archm::sync_icache(); } return r; }
+                Some(r) => return if r == kenv::PIN_OK { Ok(()) } else { Err(FaultErr::Bad) },
                 _ => {}
             }
             // Absent page (file-backed): fault it in with the AS unlocked, then retry once.
@@ -115,6 +115,10 @@ impl Vm {
 struct PinCtx<'a> { vm: &'a Vm, page: u64, write: bool, exec: bool }
 
 /// Runs under the address-space lock with the page pinned (`kenv::pin_user_page_with`): map it into stage 2.
+///
+/// The frame is cleaned and the instruction caches of all CPUs are invalidated before the entry that lets the guest execute it
+/// is written, never after (Arm ARM, "Synchronization and coherency issues between data and instruction accesses"; Linux
+/// `invalidate_icache_guest_page` before `kvm_pgtable_stage2_map`): another vCPU may use the entry at once.
 unsafe fn pin_map_cb(ctx: *mut u8, pa: usize) -> u8 {
     let c = unsafe { &*(ctx as *const PinCtx) };
     let (this, page, write, exec) = (c.vm, c.page, c.write, c.exec);
@@ -129,6 +133,7 @@ unsafe fn pin_map_cb(ctx: *mut u8, pa: usize) -> u8 {
         kenv::unpin_user_page(pa);
         if old == pa as u64 {
             let np = Perm { read: true, write: operm.write || write, exec: operm.exec || exec };
+            if np.exec && !operm.exec { archm::sync_icache(); }
             if np != operm && s2.protect(page, np) {
                 this.tlb_ipa(page);
             }
@@ -136,6 +141,7 @@ unsafe fn pin_map_cb(ctx: *mut u8, pa: usize) -> u8 {
         return kenv::PIN_OK;
     }
     archm::clean_to_poc(pa);
+    if exec { archm::sync_icache(); }
     match s2.map(page, pa as u64, Perm { read: true, write, exec }, Attr::Normal) {
         Ok(()) => kenv::PIN_OK,
         Err(S2Err::Exists) => { kenv::unpin_user_page(pa); kenv::PIN_OK }
