@@ -58,9 +58,15 @@ scripts/perfab/perfab.sh down
 
 ## Quiet host
 
-`up`, `run` and `all` (and `knobcheck.sh`) take the merge farm's `quiet` lock (`quiet.sh hold`): the merge queue and lane farm runs start nothing new
-while a timing run waits for or holds the host, and running farm runs finish first (up to 60 min, then perfab exits 75). `PERFAB_QUIET=<path>` picks
-another `quiet.sh`; `PERFAB_QUIET=` (empty) disables the lock (a timing run on a busy host is not a measurement).
+`run` and `all` (and `up` and `knobcheck.sh`) ask FleetCI for the machine through
+[`scripts/perfab/fleet-hold.sh`](../../scripts/perfab/fleet-hold.sh): it drains the machine, so nothing new is placed on it, waits for the
+running tasks (up to `PERFAB_DRAIN_MAX`, 3600 s, then exit 75), runs the benchmark and puts the machine back to work. If the script itself is
+killed, a background process stops the benchmark and does that. The drain's reason carries an id of the hold, so a drain made by a person stays. The machine's name comes from the worker's configuration; `PERFAB_MACHINE=<name>` overrides it. On a machine that is no FleetCI worker
+nothing is held. `PERFAB_QUIET=0` turns it off (a timing run on a busy host is not a measurement). The hold ends with each command: use `all`, or
+`fleet-hold.sh <who> <command>` around `up`, `run` and `down`.
+
+To ask only whether a commit is slower than its base, `fleet perf --arch <arch> <base> <commit> -- <guest command>` does everything itself; perfab is
+for the comparison with Linux.
 
 ## File-system group (`--groups fs`, lane fsperf)
 

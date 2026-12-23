@@ -40,12 +40,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 CMD="${1:-}"
-# Timing runs need a quiet host: take the farm's `quiet` lock (queue and lane runs yield, running ones drain first).
-# PERFAB_QUIET=<quiet.sh> (default: the merge-queue box copy); PERFAB_QUIET= (empty) turns it off. QUIET_HELD=1 = already held (knobcheck.sh).
-PERFAB_QUIET="${PERFAB_QUIET-$HOME/code/leandros-artifacts/orch/box/quiet.sh}"
+# Timing runs need a quiet host: FleetCI places nothing here meanwhile (fleet-hold.sh), its running tasks finish first.
+# PERFAB_QUIET=0 (or empty) turns that off. QUIET_HELD=1 = already held (knobcheck.sh).
 case "$CMD" in up|run|all)
-    if [[ -z "${QUIET_HELD:-}" && -n "$PERFAB_QUIET" && -x "$PERFAB_QUIET" ]]; then
-        export QUIET_HELD=1; exec "$PERFAB_QUIET" hold perfab "$0" "${ORIG_ARGS[@]}"
+    if [[ -z "${QUIET_HELD:-}" && -n "${PERFAB_QUIET-1}" && "${PERFAB_QUIET-1}" != 0 ]]; then
+        exec "$HERE/fleet-hold.sh" perfab "$0" "${ORIG_ARGS[@]}"
     fi ;;
 esac
 [[ "$W" == /tmp* ]] && die "PERFAB_DIR=$W is on tmpfs; the NVMe scratch images need a real disk"
