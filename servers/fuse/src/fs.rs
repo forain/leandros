@@ -63,7 +63,7 @@ pub struct FuseFs {
     pub ctr: Counters,
     pc: Pc,
     /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE / FALLOCATE / RENAME2 are not asked again.
-    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool, no_falloc: AtomicBool, no_rename2: AtomicBool,
+    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool, no_falloc: AtomicBool, no_rename2: AtomicBool, no_flush: AtomicBool,
     /// Bumped by FUSE_NOTIFY_POLL (the poll edge counter).
     poll_gen: AtomicU64,
 }
@@ -115,7 +115,7 @@ impl FuseFs {
         nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0, busy: 0, gone: false });
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
-            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
+            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), no_flush: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -170,7 +170,9 @@ impl FuseFs {
     /// The daemon answered a request whose caller was gone, or never will: `nodes` are no longer held for it.
     /// Runs in the daemon's own write, so nothing here may wait for the daemon: a node with pages that still have to go to
     /// it stays, until the next `drop_caches` or umount.
-    pub(crate) fn answered(&self, nodes: [u64; 2]) {
+    /// `res`: see `Got::Left`.
+    pub(crate) fn answered(&self, nodes: [u64; 2], unique: u64, res: Result<u32, i32>) {
+        self.late_done(unique, res);
         for id in nodes {
             if id == 0 { continue; }
             let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id));
@@ -186,6 +188,15 @@ impl FuseFs {
             if let Some(k) = key { self.pc_forget_idle(Ino(id), k); }
             if let Some(x) = v { self.forget(alloc::vec![x]); }
         }
+        self.finish_closing();
+    }
+
+    /// [`call`](Self::call) that nobody waits for.
+    pub(super) fn send(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<()> {
+        let p = self.pin(nodeid).ok();
+        self.tr.push(op, nodeid, cr, parts, [p.as_ref().map_or(0, |p| p.id), 0], &Wait { nowait: true, ..Wait::default() }).map_err(eno)?;
+        core::mem::forget(p); // until `answered`
+        Ok(())
     }
 
     fn known(&self, ino: Ino) -> R<()> {
@@ -344,6 +355,8 @@ impl FuseFs {
     }
 
     pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr) -> R<Vec<u8>> {
+        // Pages that were dropped from the cache while the daemon still has their WRITE.
+        self.late_wait(ino, off, off.saturating_add(n as u64), &kenv::has_signal)?;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh.0); p64(&mut ri, 8, off); p32(&mut ri, 16, n as u32);
         let r = self.call(READ, ino.0, cr, &[&ri])?;
@@ -351,11 +364,12 @@ impl FuseFs {
         Ok(r)
     }
     pub(crate) fn max_io(&self) -> usize { (self.init().max_write as usize).clamp(4096, 1 << 20) }
-    /// One WRITE request (`write_flags`: FUSE_WRITE_CACHE for writeback; `deadline` monotonic ns or 0).
-    pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], wflags: u32, cr: &Cr, deadline: u64) -> R<usize> {
+    /// One WRITE request of a write(2).
+    pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr) -> R<usize> {
+        self.late_wait(ino, off, off.saturating_add(data.len() as u64), &kenv::has_signal)?;
         let mut wi = [0u8; 40];
-        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, wflags);
-        let r = self.request(WRITE, ino.0, None, cr, &[&wi, data], &Wait { deadline, nosig: wflags & cache::WRITE_CACHE != 0, keep: false })?;
+        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32);
+        let r = self.call(WRITE, ino.0, cr, &[&wi, data])?;
         let w = u32_at(&r, 0) as usize;
         if r.len() < 8 || w > data.len() { return Err(EIO); }
         Ok(w)
@@ -380,7 +394,10 @@ impl SuperOps for FuseFs {
             frsize: u32_at(&r, 40).max(512), flags: 0,
         })
     }
-    fn sync_fs(&self, _wait: bool) -> R<()> { self.flush_all(); Ok(()) }
+    /// `wait`: until the daemon has everything; the first error, EINTR when the caller is killed. Else only send what it has
+    /// room for: EAGAIN while something is left or not answered.
+    fn sync_fs(&self, wait: bool) -> R<()> { self.flush_all(wait) }
+    fn umount_begin(&self) { self.tr.abort() }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.known(ino)?;
         let a = self.getattr(ino)?;
@@ -409,12 +426,15 @@ impl SuperOps for FuseFs {
     }
     /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
     #[cfg(feature = "module")]
-    fn shutdown(&self) { self.drop_caches(2); self.tr.destroy(); }
+    fn shutdown(&self) { let _ = self.flush_all(true); self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();
-            if ino.0 == 1 || s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some() { return; }
-            if let Some(n) = s.nodes.get_mut(&ino.0) { if n.busy != 0 { n.gone = true; return; } }
+            if ino.0 == 1 { return; }
+            let open = s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some();
+            // Only written pages keep it open: it goes with the answer of its RELEASE.
+            if open && !self.is_closing(ino) { return; }
+            if let Some(n) = s.nodes.get_mut(&ino.0) { if n.busy != 0 || open { n.gone = true; return; } }
             s.nodes.remove(&ino.0).map(|n| (ino.0, n.nlookup))
         };
         if let Some(x) = v { self.pc_forget(ino); self.forget(alloc::vec![x]); }
@@ -646,7 +666,7 @@ impl FuseFs {
         self.known(ino)?;
         let isdir = dir || self.is_dir(ino);
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
-        if !isdir && flags & O_TRUNC != 0 { let _ = self.flush_inode(ino, None); }
+        if !isdir && flags & O_TRUNC != 0 { self.flush_first(ino)?; }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };
@@ -673,10 +693,19 @@ impl FuseFs {
     }
 
     fn do_release(&self, ino: Ino, fh: Fh, _cx: &Cx) {
-        // The node outlives the handle until RELEASE is answered.
-        let _node = self.pin(ino.0).ok();
-        // Dirty pages go to the daemon while a writable handle (their credentials) still exists.
-        if let Some(h) = self.hd_of(ino, fh) { if !h.dir && !h.noop { let _ = self.flush_inode(ino, Some(fh)); } }
+        // Written pages go to the daemon with a writable handle and its credentials. close(2) waited for them; what is left
+        // (the process was killed, or this was a mapping's handle) keeps the handle until the daemon has it.
+        if let Some(h) = self.hd_of(ino, fh) {
+            if h.wr && !h.dir && !h.noop {
+                let _ = self.flush_inode_all(ino, None, false);
+                if self.close_later(ino, fh) { return; }
+            }
+        }
+        self.release_now(ino, fh);
+    }
+
+    /// The handle goes. Nobody waits for the answer, as on Linux.
+    pub(super) fn release_now(&self, ino: Ino, fh: Fh) {
         let hd = {
             let mut s = self.st.lock();
             let k = (ino.0, fh.0);
@@ -690,8 +719,7 @@ impl FuseFs {
         let cr = Cr { uid: h.uid, gid: h.gid, pid: h.pid };
         let mut b = [0u8; 24];
         p64(&mut b, 0, fh.0);
-        if !h.dir { let _ = self.call(FLUSH, ino.0, &cr, &[&b]); }
-        let _ = self.call(if h.dir { RELEASEDIR } else { RELEASE }, ino.0, &cr, &[&b]);
+        let _ = self.send(if h.dir { RELEASEDIR } else { RELEASE }, ino.0, &cr, &[&b]);
     }
 
     fn readdir_at(&self, dir: Ino, fh: u64, cookie: u64, cr: &Cr, sink: &mut dyn DirSink) -> R<()> {
@@ -749,9 +777,21 @@ fn open_flags(fl: u32, dio_mmap: bool) -> OpenFlags {
 impl FileOps for FuseFs {
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.do_open(ino, flags, cx, false) }
     fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
-        match self.hd_of(ino, fh) { Some(h) if !h.dir && !h.noop => self.flush_inode(ino, Some(fh)), _ => Ok(()) }
+        let Some(h) = self.hd_of(ino, fh).filter(|h| !h.dir && !h.noop) else { return Ok(()) };
+        self.flush_inode(ino, Some(fh))?;
+        if self.no_flush.load(Relaxed) { return Ok(()); }
+        let cr = Cr { uid: h.uid, gid: h.gid, pid: h.pid };
+        let mut b = [0u8; 24];
+        p64(&mut b, 0, fh.0);
+        // Nobody reads the result of a close at the end of a process, and the daemon may be that process.
+        if kenv::store().fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
+        match self.call(FLUSH, ino.0, &cr, &[&b]) {
+            Err(e) if e == ENOSYS => { self.no_flush.store(true, Relaxed); Ok(()) }
+            r => r.map(|_| ()),
+        }
     }
-    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode(ino, None); }
+    /// msync(MS_ASYNC): it only starts.
+    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode_all(ino, None, false); }
     fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh, &Self::cx_now()) }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         self.known(ino)?;
@@ -779,7 +819,7 @@ impl FileOps for FuseFs {
         if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 || self.no_falloc.load(Relaxed) { return Err(EOPNOTSUPP); }
         let mut b = [0u8; 32];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p64(&mut b, 16, len); p32(&mut b, 24, mode);
-        let _ = self.flush_inode(ino, None);
+        self.flush_first(ino)?;
         if let Err(e) = self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b]) {
             if e != ENOSYS { return Err(e); }
             self.no_falloc.store(true, Relaxed);
@@ -839,8 +879,8 @@ impl FileOps for FuseFs {
         if self.no_copy.load(Relaxed) { return Err(EOPNOTSUPP); }
         self.known(s)?; self.known(d)?;
         if self.cfg.rdonly { return Err(EROFS); }
-        let _ = self.flush_inode(s, None);
-        let _ = self.flush_inode(d, None);
+        self.flush_first(s)?;
+        self.flush_first(d)?;
         let len = len.min(u32::MAX as u64 & !0xfff);
         let mut b = [0u8; 56];
         p64(&mut b, 0, sfh.0); p64(&mut b, 8, so); p64(&mut b, 16, d.0); p64(&mut b, 24, dfh.0); p64(&mut b, 32, doff); p64(&mut b, 40, len);
@@ -898,7 +938,7 @@ impl FileOps for FuseFs {
 impl FuseFs {
     fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         self.known(ino)?;
-        let _ = self.flush_inode(ino, None);
+        self.flush_first(ino)?;
         let mut b = [0u8; 88];
         let mut v = 0u32;
         if let Some(h) = fh { v |= 64; p64(&mut b, 8, h.0); }
@@ -923,7 +963,7 @@ impl FuseFs {
     /// else straight to the daemon (DIRECT_IO; the cached range is dropped).
     fn write_at(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx, size: u64) -> R<usize> {
         if let Some(r) = self.cached_write(ino, fh, off, src, len, cx, size) { return r; }
-        let _ = self.flush_inode(ino, None);
+        self.flush_first(ino)?;
         let cr = Self::cr(cx);
         let start = off;
         let mut done = 0usize;
@@ -934,7 +974,7 @@ impl FuseFs {
                 if done > 0 { break; }
                 return Err(EFAULT);
             }
-            let w = match self.wr(ino, fh, off, &data, 0, &cr, 0) { Ok(w) => w, Err(e) => { if done > 0 { break; } return Err(e); } };
+            let w = match self.wr(ino, fh, off, &data, &cr) { Ok(w) => w, Err(e) => { if done > 0 { break; } return Err(e); } };
             done += w; off += w as u64;
             if w < n { break; }
         }

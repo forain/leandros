@@ -456,7 +456,8 @@ fn serve_mount_pinned(
 
 /// Write-back of REMOTE file systems (FUSE): the dirty pages of shared mappings and of writeback-cache files go to
 /// the daemon every few seconds (Linux's periodic flusher), and the open handles that unmapped files kept alive
-/// are released here (munmap cannot sleep for the daemon). Runs with interrupts masked like a syscall.
+/// are released here (munmap cannot sleep for the daemon). It never waits for a daemon: one that does not answer must not
+/// keep the others from their data. Runs with interrupts masked like a syscall.
 fn remote_flusher() -> ! {
     extern "C" {
         fn arch_interrupt_save() -> usize;
@@ -464,10 +465,14 @@ fn remote_flusher() -> ! {
     }
     let mut next_sync = sched::monotonic_ns() + 5_000_000_000;
     let mut was_dirty = false;
+    // Mounts whose daemon had no room for all of it: the rest goes out as it answers.
+    let mut more: Vec<u32> = Vec::new();
     loop {
         sched::kthread::msleep(100);
         let f = unsafe { arch_interrupt_save() };
         crate::syscall::drain_map_holds();
+        let again = |sv: &fscore::serve::Serve| sv.fs.sync_fs(false) == Err(fscore::EAGAIN);
+        more.retain(|p| fscore::serve::get(*p).map_or(false, |sv| again(&sv)));
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
         if sched::monotonic_ns() >= next_sync {
@@ -476,7 +481,7 @@ fn remote_flusher() -> ! {
             if dirty && was_dirty {
                 let mounts: Vec<Arc<fscore::serve::Serve>> = fscore::serve::all().into_iter()
                     .filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
-                for sv in mounts { let _ = sv.fs.sync_fs(false); }
+                for sv in mounts { if again(&sv) && !more.contains(&sv.port()) { more.push(sv.port()); } }
             }
             was_dirty = dirty;
         }
@@ -592,6 +597,9 @@ pub fn serve_port_live(port: u32) -> bool {
     MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::ports().contains(&port)
 }
 
+/// Run the rest of a lazy unmount, which may have to wait for a daemon, in a thread of its own. False: there is none.
+pub(crate) fn spawn_unmount(f: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn("fs-umount", move || masked(f)).is_some() }
+
 /// Unmount the Serve mount at `mp`; false when none is mounted there.
 pub fn serve_unmount(mp: &str) -> bool {
     let m = {
@@ -601,15 +609,22 @@ pub fn serve_unmount(mp: &str) -> bool {
             None => return false,
         }
     };
+    serve_unmount_rest(&m, Some(mp));
+    true
+}
+
+/// `mp`: it is still in the path tree.
+fn serve_unmount_rest(m: &ServeMnt, mp: Option<&str>) {
+    // Before the path goes: the fast table names the range.
+    let range = fscore::fast::key_range_of_port(m.port);
     fscore::serve::unregister(m.port);
     sync_before_shutdown(&m.serve);
     m.serve.shutdown();
-    if let Some((lo, hi)) = fscore::fast::key_range_of_port(m.port) { mm::pagecache::drop_range(lo, hi); }
-    vfs_server::unregister_mount(mp);
+    if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
+    match mp { Some(mp) => { vfs_server::unregister_mount(mp); } None => fscore::fast::detach(m.port) }
     ipc::port::close(m.port);
     if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }
     fscore::detach::finalizing_end(m.dev);
-    true
 }
 
 /// `UmountFn` of every Serve-based type. A mount with an open file, a mapping or a task's cwd inside is EBUSY (FUSE and
@@ -644,6 +659,34 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
         reap_detached(); // the last file may have closed in the meantime
         kmod_fs::adapter::reap_deferred();
         return Some(0);
+    }
+    // A file system with a daemon: see `fuse_server::unmount`, which the built-in one uses.
+    let remote = MOUNTS.lock().iter().find(|m| m.mp == target).map(|m| m.serve.clone()).filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE));
+    if let Some(sv) = remote {
+        if force { sv.fs.umount_begin(); }
+        else if detach {
+            if sv.fs.sync_fs(false) == Err(fscore::EAGAIN) {
+                let m = {
+                    let mut g = MOUNTS.lock();
+                    let Some(i) = g.iter().position(|m| m.port == sv.port()) else { return None };
+                    let m = g.remove(i);
+                    fscore::detach::finalizing_begin(m.dev);
+                    m
+                };
+                vfs_server::unregister_mount_keep_fast(target);
+                vfs::set_mount_noexec(target.trim_end_matches('/'), false);
+                if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
+                let m2 = m.clone();
+                let rest = move || { serve_unmount_rest(&m2, None); drop(m2); kmod_fs::adapter::reap_deferred(); };
+                if !spawn_unmount(alloc::boxed::Box::new(rest)) { serve_unmount_rest(&m, None); }
+                drop(m); // the last one lets the type go
+                kmod_fs::adapter::reap_deferred();
+                return Some(0);
+            }
+        } else {
+            if sv.fs.sync_fs(true) == Err(fscore::Errno(4)) { return Some(-4); }
+            if sv.open_files() > 0 { return Some(-16); } // opened while this waited
+        }
     }
     if serve_unmount(target) {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);

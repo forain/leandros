@@ -4,22 +4,31 @@
 //!
 //! Hostile-server rules: cache keys exist only for node ids below 2^40 (`fast::key_of`), a read never
 //! hands out bytes past the size the attributes name, STORE fills whole pages only (a partial page
-//! only patches an already cached one), a writeback WRITE has a deadline and a dead connection fails
-//! it, so the flush of one inode can never wedge for good.
+//! only patches an already cached one).
+//!
+//! Written pages wait for the daemon without a limit, as on Linux; an error answer or the end of the connection fails them.
+//! Only who needs the result waits: fsync, close, a throttled writer, umount. Everybody else (the flusher, sync(2), msync
+//! MS_ASYNC, the handle of an unmapped file) sends the WRITE with a copy of the pages and goes on; [`Late`] tracks it until
+//! the answer. The process that waits can be killed: its WRITE stays in `Late`, its handle in `closing`.
 use super::*;
 use alloc::collections::BTreeSet;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use spin::Once;
 use fscore::filemap::{self, Fm, Mappings, PageStore, Run, PG};
 use crate::kenv::{self, KSTORE};
 use crate::proto::{F_AUTO_INVAL_DATA, F_WRITEBACK_CACHE, LSEEK, SETATTR_MTIME_CTIME};
 
 pub(super) const WRITE_CACHE: u32 = 1; // FUSE_WRITE_CACHE in write_flags
-/// A writeback WRITE the daemon does not answer within this long fails (EIO) and the page is dropped.
-const WB_DEADLINE_NS: u64 = 30_000_000_000;
+/// Writeback WRITEs at work before those who do not wait send no more (Linux: `max_background`), counted as full batches
+/// of pages: scattered pages make more requests, not more data.
+const MAX_BACKGROUND: usize = 12;
 const STORE_MAX_PAGES: u64 = 256;
 
 pub struct Local { pub size: u64, pub mtime_ns: i64 }
+
+/// A writeback WRITE without its answer: bytes `off..end` of `ino`, through handle `fh`. Another WRITE or READ of the range
+/// waits for it.
+pub struct Late { ino: u64, fh: u64, off: u64, end: u64 }
 
 pub struct Pc {
     pub maps: Mappings,
@@ -33,21 +42,25 @@ pub struct Pc {
     pub selfw: Mutex<BTreeSet<u64>>,
     /// O_APPEND gate (inodes with an append in flight).
     pub busy: Mutex<BTreeSet<u64>>,
-    pub no_lseek: core::sync::atomic::AtomicBool,
-    /// A writeback WRITE timed out when the connection had taken this many replies (`u64::MAX` = no stall):
-    /// later writeback fails at once until the daemon answers something.
-    pub wb_stall: AtomicU64,
+    pub no_lseek: AtomicBool,
+    /// By request id. Taken before `CONNS`.
+    late: Mutex<BTreeMap<u64, Late>>,
+    nlate: AtomicUsize,
+    /// Closed handles that written pages still need ([`FuseFs::close_later`]).
+    closing: Mutex<Vec<(Ino, Fh)>>,
 }
 impl Pc {
     pub fn new() -> Pc {
         Pc { maps: Mappings::new(), sb: Once::new(), keys: Mutex::new(BTreeSet::new()),
              local: Mutex::new(BTreeMap::new()), seen: Mutex::new(BTreeMap::new()), selfw: Mutex::new(BTreeSet::new()),
-             busy: Mutex::new(BTreeSet::new()), no_lseek: core::sync::atomic::AtomicBool::new(false), wb_stall: AtomicU64::new(u64::MAX) }
+             busy: Mutex::new(BTreeSet::new()), no_lseek: AtomicBool::new(false),
+             late: Mutex::new(BTreeMap::new()), nlate: AtomicUsize::new(0), closing: Mutex::new(Vec::new()) }
     }
 }
 
 /// `AddressSpaceOps` of one connection for the duration of a cached call: fills READ through `fh`.
-pub struct FuseAs<'a> { pub fs: &'a FuseFs, pub fh: Fh, pub cr: Cr }
+/// `wait`: `writepages` returns with the daemon's answer, else when the WRITEs are sent.
+pub struct FuseAs<'a> { pub fs: &'a FuseFs, pub fh: Fh, pub cr: Cr, pub wait: bool, gave_up: AtomicBool }
 
 impl AddressSpaceOps for FuseAs<'_> {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
@@ -65,7 +78,7 @@ impl AddressSpaceOps for FuseAs<'_> {
         let mut done = 0usize;
         while done < src.len() {
             let n = (src.len() - done).min(self.fs.max_io());
-            let w = match self.fs.wr(ino, self.fh, off + done as u64, &src[done..done + n], 0, &self.cr, 0) { Ok(w) => w, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
+            let w = match self.fs.wr(ino, self.fh, off + done as u64, &src[done..done + n], &self.cr) { Ok(w) => w, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
             done += w;
             if w < n { break; }
         }
@@ -73,12 +86,9 @@ impl AddressSpaceOps for FuseAs<'_> {
     }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         let (fh, cr) = self.fs.writer_of(ino).ok_or(EIO)?;
-        let rn = self.fs.tr.replies();
-        let stall = self.fs.pc.wb_stall.load(Relaxed);
-        if stall != u64::MAX {
-            if stall == rn { return Err(EIO); }
-            self.fs.pc.wb_stall.store(u64::MAX, Relaxed);
-        }
+        // EAGAIN: the pages stay dirty and are tried again later.
+        if self.gave_up.load(Relaxed) { return Err(EAGAIN); }
+        if !self.wait && pages.iter().any(|p| self.fs.late_busy(ino, p.pgoff * PG as u64, (p.pgoff + 1) * PG as u64)) { return Err(EAGAIN); }
         let mut i = 0usize;
         while i < pages.len() {
             let mut data: Vec<u8> = Vec::new();
@@ -97,13 +107,10 @@ impl AddressSpaceOps for FuseAs<'_> {
                 // SAFETY: as above.
                 unsafe { core::slice::from_raw_parts(pages[i].frame_va as *const u8, (pages[i].len as usize).min(PG)) }
             };
-            let w = match self.fs.wr(ino, fh, start * PG as u64, data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
-                Ok(w) => w,
-                // A signal never loses data: the pages stay dirty and the flush is retried.
-                Err(e) if e == Errno(4) => return Err(EAGAIN),
-                Err(e) => { if e == Errno(110) { self.fs.pc.wb_stall.store(rn, Relaxed); } return Err(e); }
-            };
-            if w != data.len() { return Err(EIO); }
+            if !self.fs.wr_cached(ino, fh, start * PG as u64, data, &cr, self.wait)? && self.wait {
+                self.gave_up.store(true, Relaxed);
+                if j < pages.len() { return Err(EAGAIN); }
+            }
             i = j;
         }
         Ok(())
@@ -120,7 +127,123 @@ impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remov
 #[cfg(feature = "kernel")]
 impl Drop for FuseFs { fn drop(&mut self) { self.pc_shutdown(); } }
 
+/// What a writeback error is for fsync: "again" and "interrupted" are the kernel's own words here.
+fn wb_errno(e: i32) -> Errno { match eno(e) { Errno(4) | EAGAIN => EIO, e => e } }
+
 impl FuseFs {
+    /// One writeback WRITE. True: the daemon has written it all. False: it is on its way, `late_done` gets the answer
+    /// (`wait`: the caller is ending). EAGAIN: not sent.
+    fn wr_cached(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr, wait: bool) -> R<bool> {
+        let end = off + data.len() as u64;
+        let mut wi = [0u8; 40];
+        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
+        let how = Wait { nosig: wait, nowait: !wait, keep: false };
+        // (the node may be forgotten already, the handle holds it)
+        let pin = self.pin(ino.0).ok();
+        let u = loop {
+            {
+                // Entered before the answer can come: `late_done` waits for this lock.
+                let mut l = self.pc.late.lock();
+                if !l.values().any(|x| x.ino == ino.0 && x.off < end && off < x.end) {
+                    let u = self.tr.push(WRITE, ino.0, cr, &[&wi, data], [pin.as_ref().map_or(0, |p| p.id), 0], &how).map_err(|e| wb_errno(e))?;
+                    l.insert(u, Late { ino: ino.0, fh: fh.0, off, end });
+                    self.pc.nlate.store(l.len(), Relaxed);
+                    break u;
+                }
+            }
+            if !wait { return Err(EAGAIN); }
+            self.late_wait(ino, off, end, &|| kenv::store().fatal()).map_err(|_| EAGAIN)?;
+        };
+        if !wait { core::mem::forget(pin); return Ok(false); }
+        let r = self.tr.wait(u, cr, &how);
+        if matches!(&r, Err(f) if f.left) { core::mem::forget(pin); return Ok(false); }
+        self.late_take(u);
+        match r {
+            Ok(r) if r.len() >= 8 && u32_at(&r, 0) as usize == data.len() => Ok(true),
+            Ok(_) => Err(EIO),
+            // Taken back before the daemon read it. (An answer -4 is an error: the caller is not ending then.)
+            Err(f) if f.err == -4 && kenv::store().fatal() => Err(EAGAIN),
+            Err(f) => Err(wb_errno(f.err)),
+        }
+    }
+    fn late_take(&self, unique: u64) -> Option<Late> {
+        let mut l = self.pc.late.lock();
+        let r = l.remove(&unique);
+        self.pc.nlate.store(l.len(), Relaxed);
+        r
+    }
+    /// The answer of a request nobody waits for: a failed WRITE is an error for fsync and close.
+    pub(super) fn late_done(&self, unique: u64, res: Result<u32, i32>) {
+        let Some(l) = self.late_take(unique) else { return };
+        let e = match res {
+            Ok(n) if n as u64 == l.end - l.off => return,
+            Ok(_) => EIO,
+            Err(e) => wb_errno(e),
+        };
+        self.pc.maps.get(Ino(l.ino)).err.set(e);
+        self.pc.maps.sb.set(e);
+    }
+    fn late_busy(&self, ino: Ino, off: u64, end: u64) -> bool {
+        self.pc.nlate.load(Relaxed) != 0 && self.pc.late.lock().values().any(|x| x.ino == ino.0 && x.off < end && off < x.end)
+    }
+    /// Wait until no writeback WRITE touches `off..end`; EINTR when `stop` says so.
+    pub(super) fn late_wait(&self, ino: Ino, off: u64, end: u64, stop: &dyn Fn() -> bool) -> R<()> {
+        while self.late_busy(ino, off, end) {
+            if stop() { return Err(Errno(4)); }
+            kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
+            kenv::poll_commit();
+        }
+        Ok(())
+    }
+    /// Do written pages still need the handle `fh` of `ino`? Its own WRITEs do, and dirty pages when it is the last writable one.
+    fn handle_needed(&self, ino: Ino, fh: Fh) -> bool {
+        if self.tr.dead() { return false; }
+        if self.pc.nlate.load(Relaxed) != 0 && self.pc.late.lock().values().any(|x| x.ino == ino.0 && x.fh == fh.0) { return true; }
+        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return false };
+        if KSTORE.dirty_in(key, key) == 0 { return false; }
+        let writers: usize = self.st.lock().handles.range((ino.0, 0)..=(ino.0, u64::MAX)).map(|(_, v)| v.iter().filter(|h| h.wr && !h.dir).count()).sum();
+        writers <= 1 + self.pc.closing.lock().iter().filter(|c| c.0 == ino && c.1 != fh).count()
+    }
+    pub(super) fn is_closing(&self, ino: Ino) -> bool { self.pc.closing.lock().iter().any(|c| c.0 == ino) }
+    /// Keep the closed handle `fh` for the pages that need it: [`finish_closing`](Self::finish_closing) closes it. False: none do.
+    pub(super) fn close_later(&self, ino: Ino, fh: Fh) -> bool {
+        if !self.handle_needed(ino, fh) { return false; }
+        self.pc.closing.lock().push((ino, fh));
+        // The last answer may have come before the push.
+        self.finish_closing();
+        true
+    }
+    /// Close the handles in `closing` that no page needs any more. Never waits (it also runs in the daemon's own write).
+    pub(super) fn finish_closing(&self) {
+        loop {
+            let c = self.pc.closing.lock().clone();
+            let Some(&(ino, fh)) = c.iter().find(|c| !self.handle_needed(c.0, c.1)) else { return };
+            {
+                let mut g = self.pc.closing.lock();
+                let Some(i) = g.iter().position(|c| *c == (ino, fh)) else { continue };
+                g.swap_remove(i);
+            }
+            if !self.tr.dead() { self.push_times(ino, false); }
+            self.release_now(ino, fh);
+        }
+    }
+    /// The daemon has every page of `ino`: tell it the kernel's mtime/ctime and drop the overlay.
+    fn push_times(&self, ino: Ino, wait: bool) {
+        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return };
+        if KSTORE.dirty_in(key, key) != 0 || self.late_busy(ino, 0, u64::MAX) { return; }
+        let Some(l) = self.pc.local.lock().remove(&ino.0) else { return };
+        if let Some((_, cr)) = self.writer_of(ino) {
+            let mut b = [0u8; 88];
+            p32(&mut b, 0, SETATTR_MTIME_CTIME);
+            let (s, n) = (l.mtime_ns.div_euclid(1_000_000_000) as u64, l.mtime_ns.rem_euclid(1_000_000_000) as u32);
+            p64(&mut b, 40, s); p32(&mut b, 60, n); p64(&mut b, 48, s); p32(&mut b, 64, n);
+            // As a last close: it reaches the daemon also when the caller is being killed.
+            if wait { let _ = self.request(SETATTR, ino.0, None, &cr, &[&b], &Wait { keep: true, ..Wait::default() }); }
+            else { let _ = self.send(SETATTR, ino.0, &cr, &[&b]); }
+        }
+        self.sv.drop_inode(ino.0);
+    }
+
     #[cfg(feature = "kernel")]
     pub fn set_port(&self, p: u32) { self.sv.set_port(p); }
     pub(super) fn pc_sb(&self) -> Option<SbId> {
@@ -141,9 +264,12 @@ impl FuseFs {
     pub(super) fn wb_on(&self) -> bool { self.init().flags & F_WRITEBACK_CACHE != 0 }
 
     fn with_fm<T>(&self, ino: Ino, fh: Fh, cr: Cr, policy: WritePolicy, f: impl FnOnce(&Fm, u64) -> T) -> Option<T> {
+        self.with_fm_w(ino, fh, cr, policy, true, f)
+    }
+    fn with_fm_w<T>(&self, ino: Ino, fh: Fh, cr: Cr, policy: WritePolicy, wait: bool, f: impl FnOnce(&Fm, u64) -> T) -> Option<T> {
         let sb = self.pc_sb()?;
         let key = fscore::fast::key_of(sb, ino.0)?;
-        let aops = FuseAs { fs: self, fh, cr };
+        let aops = FuseAs { fs: self, fh, cr, wait, gave_up: AtomicBool::new(false) };
         let fm = Fm { store: kenv::store(), aops: &aops, maps: &self.pc.maps, sb, policy };
         Some(f(&fm, key))
     }
@@ -193,17 +319,34 @@ impl FuseFs {
 
     /// Write the dirty pages of `ino` back (WRITE with FUSE_WRITE_CACHE), report the errors recorded
     /// since handle `fh` last looked, then tell the daemon the kernel's mtime/ctime.
-    pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> { self.flush_inode_all(ino, fh).0 }
-    /// [`flush_inode`](Self::flush_inode), and whether every page that was dirty at the call was dealt with (false:
-    /// the daemon's connection deferred some). Pages a writer dirtied since do not count.
-    fn flush_inode_all(&self, ino: Ino, fh: Option<Fh>) -> (R<()>, bool) {
+    pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> { self.flush_inode_all(ino, fh, true).0 }
+    /// [`flush_inode`](Self::flush_inode) before a request that must come after the pages: EINTR when the caller is ending
+    /// and the daemon does not have them all.
+    pub(super) fn flush_first(&self, ino: Ino) -> R<()> { if self.flush_inode_all(ino, None, true).1 || !kenv::store().fatal() { Ok(()) } else { Err(Errno(4)) } }
+    /// [`flush_inode`](Self::flush_inode), and whether the daemon has every page that was dirty at the call (false: the caller
+    /// is ending). Pages a writer dirtied since do not count. Not `wait`: send what there is room for; true: nothing is
+    /// left, no answer either.
+    pub(super) fn flush_inode_all(&self, ino: Ino, fh: Option<Fh>, wait: bool) -> (R<()>, bool) {
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return (Ok(()), true) };
         let mut all = true;
         let overlay = self.pc.local.lock().contains_key(&ino.0);
-        let idle = KSTORE.dirty_in(key, key) == 0 && !overlay;
+        let idle = KSTORE.dirty_in(key, key) == 0 && !overlay && !self.late_busy(ino, 0, u64::MAX);
+        if !wait {
+            if idle { return (Ok(()), true); }
+            let room = MAX_BACKGROUND.saturating_sub(self.pc.nlate.load(Relaxed)) * filemap::WB_BATCH;
+            if room != 0 {
+                self.with_fm_w(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, false, |fm, k| { filemap::writeback_pass(fm, k, k, room, true); });
+            }
+            let done = KSTORE.dirty_in(key, key) == 0 && !self.late_busy(ino, 0, u64::MAX);
+            if done { self.push_times(ino, false); }
+            return (Ok(()), done);
+        }
         // A failed write-back (an earlier msync(MS_ASYNC) or flusher round) leaves clean pages and a recorded error:
         // the handle still has to see it, so an idle inode only skips the write-back.
-        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { all = filemap::writeback_all(fm, k, k); }); }
+        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { all = filemap::writeback_all(fm, k, k); });
+            // Those that others sent, before the errors are looked at.
+            if self.late_wait(ino, 0, u64::MAX, &|| kenv::store().fatal()).is_err() { all = false; }
+        }
         let mut res = Ok(());
         if let Some(fh) = fh {
             if let Some(m) = self.pc.maps.peek(ino) {
@@ -211,40 +354,40 @@ impl FuseFs {
                 if let Some(h) = s.handles.get_mut(&(ino.0, fh.0)).and_then(|v| v.first_mut()) { res = m.err.check(&mut h.since); }
             }
         }
-        if KSTORE.dirty_in(key, key) == 0 {
-            let l = self.pc.local.lock().remove(&ino.0);
-            if let Some(l) = l {
-                if let Some((_, cr)) = self.writer_of(ino) {
-                    let mut b = [0u8; 88];
-                    p32(&mut b, 0, SETATTR_MTIME_CTIME);
-                    let (s, n) = (l.mtime_ns.div_euclid(1_000_000_000) as u64, l.mtime_ns.rem_euclid(1_000_000_000) as u32);
-                    p64(&mut b, 40, s); p32(&mut b, 60, n); p64(&mut b, 48, s); p32(&mut b, 64, n);
-                    // As a last close: it reaches the daemon also when the caller is being killed.
-                    let _ = self.request(SETATTR, ino.0, None, &cr, &[&b], &Wait { keep: true, ..Wait::default() });
-                }
-                self.sv.drop_inode(ino.0);
-            }
-        }
+        self.push_times(ino, true);
+        self.finish_closing();
         (res, all)
     }
     /// [`flush_inode`](Self::flush_inode) for fsync: pages that could not be written after a few rounds are EIO, never Ok.
     pub(super) fn fsync_pages(&self, ino: Ino, fh: Fh) -> R<()> {
-        let (r, all) = self.flush_inode_all(ino, Some(fh));
+        let (r, all) = self.flush_inode_all(ino, Some(fh), true);
         r?;
         if all { Ok(()) } else { Err(EIO) }
     }
-    pub(super) fn flush_all(&self) {
+    /// Every file ([`SuperOps::sync_fs`]).
+    pub(super) fn flush_all(&self, wait: bool) -> R<()> {
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
+        let mut since = self.pc.maps.sb.sample();
+        let mut left = false;
         for k in keys {
-            // Deferred pages (EAGAIN) stay dirty: again, a bounded number of times, before the caller drops them.
-            for _ in 0..4 { if self.flush_inode_all(Ino(k & filemap::INO_MASK), None).1 { break; } }
+            // Pages that another write-back holds just now are deferred: again, a bounded number of times.
+            let mut done = false;
+            for _ in 0..if wait { 4 } else { 1 } {
+                done = self.flush_inode_all(Ino(k & filemap::INO_MASK), None, wait).1;
+                if done { break; }
+                if wait && kenv::store().fatal() { return Err(Errno(4)); }
+            }
+            left |= !done;
         }
+        self.finish_closing();
+        if wait { return self.pc.maps.sb.check(&mut since); }
+        if left || !self.pc.closing.lock().is_empty() { Err(EAGAIN) } else { Ok(()) }
     }
-    /// drop_caches: write everything back, then drop the clean pages: what a writer dirtied meanwhile stays, also in a
+    /// drop_caches: start to write everything back, then drop the clean pages: what a writer dirtied meanwhile stays, also in a
     /// file that was opened just now. A file that is open (or mapped: a mapping holds a handle) also keeps its size and
     /// its error sequence.
     pub(super) fn pc_drop_caches(&self) {
-        if !self.tr.dead() { self.flush_all(); }
+        if !self.tr.dead() { let _ = self.flush_all(false); }
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
         for k in keys {
             let ino = Ino(k & filemap::INO_MASK);
@@ -395,7 +538,7 @@ impl FuseFs {
         self.known(ino)?;
         if off >= size { return Err(ENXIO); }
         if !self.pc.no_lseek.load(Relaxed) {
-            let _ = self.flush_inode(ino, None);
+            self.flush_first(ino)?;
             let mut b = [0u8; 24];
             p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p32(&mut b, 16, whence);
             match self.call(LSEEK, ino.0, &Self::cr(cx), &[&b]) {
