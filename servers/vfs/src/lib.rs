@@ -721,6 +721,7 @@ fn tmp_write_kernel(tmp: &mut TmpPool, owner: usize, off: usize, data: &[u8]) ->
     let mut vmos = TMP_VMOS.lock();
     let len = tmp[owner].len;
     let vmo = vmos[owner].get_or_insert_with(|| TmpVmo::new_owned(false));
+    if vmo.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 || (vmo.seals & F_SEAL_GROW != 0 && end > len) { return false; }
     if off > len { vmo_zero_range(vmo, len, off); }
     let ok = unsafe { vmo_copy_in(vmo, off, data.as_ptr(), data.len(), true) } == Ok(data.len());
     if ok && end > len { vmo.len = end; tmp[owner].len = end; }
@@ -1792,7 +1793,7 @@ pub enum VnodeKind {
     /// `cmd 2>&1 >FILE` send stderr into FILE once fd 1 was redirected, and
     /// `/dev/console` write into whatever file stdin had been redirected from.
     DevStdio { target_fd: usize },
-    /// /dev/fb0 — linear framebuffer.
+    /// /dev/fb0 — linear framebuffer. `pos`: see `BlockDev`.
     DevFb { pos: usize },
     /// Dynamically registered device proxy.
     ///
@@ -1841,12 +1842,13 @@ pub enum VnodeKind {
     /// A block device node: `/dev/vda`, a partition of one, `/dev/loopN`, or
     /// the `/dev/loop-control` character node (`dev == block::LOOP_CONTROL`).
     ///
-    /// `pos` is the fd's byte offset, kept here rather than in the block
-    /// registry because it is a property of the *descriptor*: two opens of
+    /// The byte offset belongs to the open file description (`desc_pos`; `pos` is used
+    /// only without one): copies of a descriptor share it, two opens of
     /// `/dev/loop0` seek independently, and the `gpt` crate sizes a device by
     /// `lseek(fd, 0, SEEK_END)` on its own handle while the partitioner holds
     /// another.
-    BlockDev { dev: u16, pos: u64 },
+    /// `seq`: the node that was in slot `dev` at the open (`block::same_node`).
+    BlockDev { dev: u16, seq: u32, pos: u64 },
     /// A directory in the synthesized `/sys/class/block` tree, named by the
     /// registry slot it describes plus which level of the tree it is (see
     /// `block::LVL_*`). Container directories (`/sys`, `/sys/class`,
@@ -1994,19 +1996,108 @@ impl FileRef {
     fn release(&mut self) {
         let Some(e) = self.e.take() else { return };
         // As `release_vnode`, without the POSIX locks: those went with the close, which also reported a write-back error.
-        match e.kind {
-            VnodeKind::MountedFile { port, file_id } => if !mount_fdref_dec(port, file_id) {
-                let mut m = Message::empty();
-                m.tag = VFS_CLOSE;
-                m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                let _ = call_port(port, m);
-            },
-            VnodeKind::TmpFile { idx, ofd, .. } => { tmp_fdref_dec(&e.kind); tmp_ofd_put(ofd); tmp_release_ephemeral(idx); }
-            _ => {}
-        }
+        put_file(&e.kind);
         if self.desc { ofd::put(e.ofd); }
         if let Some(p) = self.pin.take() { ofd::pos_unpin(p); }
         sched::ksync::must_finish_end();
+    }
+}
+
+/// Drop a reference to an open file that is not (or no longer) in a table.
+fn put_file(kind: &VnodeKind) {
+    match *kind {
+        VnodeKind::MountedFile { port, file_id } => if !mount_fdref_dec(port, file_id) {
+            let mut m = Message::empty();
+            m.tag = VFS_CLOSE;
+            m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+            let _ = call_port(port, m);
+        },
+        VnodeKind::TmpFile { idx, ofd, .. } => { tmp_fdref_dec(kind); tmp_ofd_put(ofd); tmp_release_ephemeral(idx); }
+        _ => {}
+    }
+}
+
+use sched::ksync::MustFinish;
+
+/// A reference to an open file for a kernel user that keeps it past the call (a loop device). For positional I/O only:
+/// the offset stays the descriptor's. A killed task gives it back first.
+struct HeldFile { kind: VnodeKind, /** the descriptor may write */ writable: bool, run: Option<MustFinish> }
+
+impl HeldFile {
+    fn of_fd(pid: u32, fd: usize) -> Result<HeldFile, isize> {
+        let mut tbls = TblSlot::new();
+        let e = find_tbl(pid, &mut tbls).and_then(|t| t.fds.get(fd).copied()).ok_or(-9isize)?;
+        if e.flags & 0o10000000 != 0 { return Err(-9); } // O_PATH
+        let writable = e.flags & 3 != 0;
+        let kind = match e.kind {
+            VnodeKind::MountedFile { .. } => e.kind,
+            VnodeKind::TmpFile { idx, .. } => VnodeKind::TmpFile { idx, pos: 0, writable, ofd: 0 },
+            _ => return Err(-22),
+        };
+        let mut h = HeldFile::again(kind); // while the table lock still pins the entry
+        h.writable = writable;
+        Ok(h)
+    }
+    /// One more reference to a file the caller knows to be open.
+    fn again(kind: VnodeKind) -> HeldFile {
+        let run = Some(MustFinish::new());
+        tmp_fdref_inc(&kind);
+        HeldFile { kind, writable: false, run }
+    }
+    /// The reference that somebody kept ([`HeldFile::keep`]) and gives up.
+    fn taken(kind: VnodeKind) -> HeldFile { HeldFile { kind, writable: false, run: Some(MustFinish::new()) } }
+    /// The caller's data owns the reference from now on.
+    fn keep(mut self) -> VnodeKind {
+        let kind = self.kind;
+        self.kind = VnodeKind::None; // nothing for the drop
+        kind
+    }
+    /// It is the open file `k`.
+    fn is(&self, k: &VnodeKind) -> bool {
+        match (&self.kind, k) {
+            (VnodeKind::MountedFile { port, file_id }, VnodeKind::MountedFile { port: p, file_id: f }) => port == p && file_id == f,
+            (VnodeKind::TmpFile { idx, .. }, VnodeKind::TmpFile { idx: i, .. }) => idx == i,
+            _ => false,
+        }
+    }
+    /// fsync: 0 or a negative errno. The built-in tmpfs has nothing to write.
+    fn sync(&self) -> isize {
+        let VnodeKind::MountedFile { port, file_id } = self.kind else { return 0 };
+        let mut m = Message::empty();
+        m.tag = VFS_FSYNC;
+        m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+        m.data[8..16].copy_from_slice(&FSYNC_KIND_FILE.to_le_bytes());
+        reply_val(&call_port(port, m)).min(0) as isize
+    }
+    /// Length of a regular file (EINVAL for others). Asks the file system: with FUSE it may wait until a signal comes.
+    fn len(&self) -> Result<u64, isize> {
+        const MODE_AT: usize = if cfg!(target_arch = "x86_64") { 24 } else { 16 };
+        match self.kind {
+            VnodeKind::TmpFile { idx, .. } => {
+                let t = TMP_FILES.lock();
+                let e = &t[tmp_owner(&t[..], idx)];
+                if e.is_dir || e.is_link || e.is_fifo || e.is_sock || e.devtype != 0 { Err(-22) } else { Ok(e.len as u64) }
+            }
+            VnodeKind::MountedFile { port, file_id } => {
+                let mut st = [0u8; 160];
+                let mut m = Message::empty();
+                m.tag = VFS_FSTAT;
+                m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                m.data[8..16].copy_from_slice(&(st.as_mut_ptr() as u64).to_le_bytes());
+                let r = reply_val(&call_port(port, m));
+                if r != 0 { return Err(r as isize); }
+                let mode = u32::from_le_bytes(st[MODE_AT..MODE_AT + 4].try_into().unwrap());
+                if mode & 0o170000 != 0o100000 { return Err(-22); }
+                Ok(u64::from_le_bytes(st[48..56].try_into().unwrap()))
+            }
+            _ => Err(-22),
+        }
+    }
+}
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        put_file(&self.kind);
+        self.run = None;
     }
 }
 
@@ -4107,7 +4198,6 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
     if fam.iter().any(|(d, _)| BLK_FDREFS.get(*d as usize).map_or(false, |c| c.load(atomic::Ordering::Acquire) != 0)) {
         return Some("block device open");
     }
-    if block::loop_bound_on(&fam) { return Some("loop device bound"); }
     None
 }
 
@@ -5858,12 +5948,13 @@ pub(crate) fn pin_dec(k: &VnodeKind) {
     if let VnodeKind::DynamicDevice { port, dev_id, open_id } = k { device_close(*port, *dev_id, *open_id); }
 }
 
-/// Move the position of the /dev/fb0 description `id` behind `fd`, unless the
-/// number names something else by now.
+/// Move the position of the /dev/fb0 description `id` behind `fd`; without a
+/// description the one in the vnode, unless the number names something else by now.
 fn fb_set_pos(pid: u32, fd: usize, id: u32, to: usize) {
+    if id != 0 { return ofd::set_pos(id, to as u64); }
     let mut tbls = TblSlot::new();
     if let Some(t) = find_tbl(pid, &mut tbls) {
-        if t.fds.used(fd) && t.fds[fd].ofd == id {
+        if t.fds.used(fd) && t.fds[fd].ofd == 0 {
             if let VnodeKind::DevFb { pos } = &mut t.fds[fd].kind { *pos = to; }
         }
     }
@@ -8378,6 +8469,9 @@ static TMP_FDREFS: [atomic::AtomicU32; MAX_TMP_FILES] =
 /// block-device registry slot. Same discipline as `TMP_FDREFS`.
 static BLK_FDREFS: [atomic::AtomicU32; block::MAX_BDEV] =
     [const { atomic::AtomicU32::new(0) }; block::MAX_BDEV];
+/// A descriptor of a block device went since `block::closed` looked last. Whoever dropped it may have been killed before
+/// it called that, so every exit of a process looks here too.
+static BLK_RELEASED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 /// Open references to each mounted-file open, keyed (port, file_id): every
 /// fd-table entry and every queued SCM_RIGHTS copy. Leaf lock. Replaces the
@@ -8460,8 +8554,10 @@ fn tmp_fdref_dec(kind: &VnodeKind) {
         VnodeKind::MountedFile { port, file_id } => mount_fdref_add(port, file_id, false),
         VnodeKind::BlockDev { dev, .. } => {
             if let Some(c) = BLK_FDREFS.get(dev as usize) {
+                let _run = MustFinish::new(); // the count and the note belong together
                 let _ = c.fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
                                        |n| Some(n.saturating_sub(1)));
+                BLK_RELEASED.store(true, atomic::Ordering::Release);
             }
         }
         // The last descriptor on /dev/watchdog (close, exit, dup2 over it): release the device.
@@ -9187,7 +9283,7 @@ fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
 
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
-/// its `put` shows up as a count that does not return to baseline.
+/// its `put` shows up as a count that does not return to baseline. `KOBJ_EXTRA` adds what drivers hold.
 fn gen_kobjcount() -> Option<VnodeKind> {
     let pipes = PIPE_RINGS.lock().iter().filter(|r| r.readers > 0 || r.writers > 0).count();
     let evfd = EVENTFD_REFS.lock().iter().filter(|&&r| r > 0).count();
@@ -9197,7 +9293,7 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
     // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
-    struct Sb { b: [u8; 192], n: usize }
+    struct Sb { b: [u8; 512], n: usize }
     impl core::fmt::Write for Sb {
         fn write_str(&mut self, t: &str) -> core::fmt::Result {
             let k = t.len().min(self.b.len() - self.n);
@@ -9206,10 +9302,12 @@ fn gen_kobjcount() -> Option<VnodeKind> {
             Ok(())
         }
     }
-    let mut sb = Sb { b: [0; 192], n: 0 };
+    let mut sb = Sb { b: [0; 512], n: 0 };
     let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
         pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
         fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+    let extra = *KOBJ_EXTRA.lock();
+    if let Some(f) = extra { f(&mut sb); }
     proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
@@ -10413,6 +10511,8 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     put("fsync_delayed", F2FS_FSYNC_DELAYED.load(Relaxed));
     put("fsync_undelayed", F2FS_FSYNC_UNDELAYED.load(Relaxed));
     put("cp_ewma_us", F2FS_CP_EWMA_US.load(Relaxed));
+    // Per-inode write-back error records alive, all fscore mounts.
+    put("filemaps", fscore::filemap::live_mappings() as u64);
     proc_snapshot(b"/tmp/.f2fsstat", &out, false)
 }
 
@@ -12018,7 +12118,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if !xattr::may_access(&blockdev_meta(dev), &cred_of(pid), None, open_mask(flags)) {
                 return err_reply(-13); // EACCES
             }
-            cdev::block_open(dev, flags)
+            match cdev::block_open(dev, flags, || block::lookup_dev_node(lookup_path)) { Ok(k) => k, Err(e) => return err_reply(e) }
         } else if let Some(inst) = ptmx_inst(lookup_path) {
             // Every open of the multiplexor is a *new* pair; a devpts instance's ptmx
             // allocates in that instance's number space.
@@ -12733,8 +12833,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     Some(fd) => {
                         // A second descriptor on fd N's object: the reference dup takes, before anybody can close either.
                         if aliased { pipe_ref_inc(&kind); }
-                        tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() });
-                        Ok(fd)
+                        let ofd = ofd::alloc();
+                        // (after an error nobody has seen the description)
+                        install_opened(tbl, fd, kind, flags, ofd).inspect_err(|_| { let _ = ofd::put_deferred(ofd); })
                     }
                 }
             }
@@ -12748,6 +12849,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // The open identity claimed above has no fd to own it; release it
             // (and tell the server) rather than leaking the slot.
             match kind {
+                VnodeKind::BlockDev { .. } => block::closed(), // it counted for a moment (`install_opened`)
                 VnodeKind::DynamicDevice { port, dev_id, open_id } => {
                     device_close(port, dev_id, open_id);
                 }
@@ -12848,9 +12950,10 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             }
             val_reply(n as u64)
         }
-        VnodeKind::DevMem { pos } => {
-            let r = devmem_xfer(*pos, buf as usize, count, false);
-            if r > 0 { *pos += r as u64; }
+        VnodeKind::DevMem { .. } => {
+            let pos = desc_pos(ent) as u64;
+            let r = devmem_xfer(pos, buf as usize, count, false);
+            if r > 0 { set_dir_pos(ent, pos as usize + r as usize); }
             if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
         }
         VnodeKind::DevWatchdog => err_reply(-22), // Linux watchdog_dev has no read(2)
@@ -12910,14 +13013,14 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             if !target_ok { return err_reply(-9); }
             handle_read(pid, 0, buf_ptr, count, None, None)
         }
-        VnodeKind::DevFb { pos } => {
+        VnodeKind::DevFb { .. } => {
             let base = FB_BASE.load(atomic::Ordering::SeqCst);
             if base == 0 { return err_reply(-19); } // ENODEV
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst) as usize;
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst) as usize;
             let total_size = height * pitch;
 
-            let cur = *pos;
+            let cur = desc_pos(ent);
             if cur >= total_size { return val_reply(0); }
             let n = count.min(total_size - cur);
 
@@ -12939,19 +13042,14 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
         // a loop device's read re-enters the VFS (`call_port` to the mount
         // holding its backing file), and the user buffer is touched with
         // nothing held so a demand-paging fault there resolves normally.
-        VnodeKind::BlockDev { dev, pos } => {
-            let (d, p, id) = (*dev, *pos, ent.ofd);
+        VnodeKind::BlockDev { dev, seq, .. } => {
+            let (d, sq) = (*dev, *seq);
+            let (p, id) = (desc_pos(ent) as u64, ent.ofd);
             drop(tbls);
             if block::dev_is_char(d) { return val_reply(0); } // /dev/loop-control
             let n = block::read_at(d, p, buf_ptr, count);
             if n < 0 { return make_reply(n as i64); }
-            let mut tbls2 = TblSlot::new();
-            if let Some(t) = find_tbl(pid, &mut tbls2) {
-                // The number may name something else by now.
-                if t.fds.used(fd) && t.fds[fd].ofd == id {
-                    if let VnodeKind::BlockDev { pos, .. } = &mut t.fds[fd].kind { *pos = p + n as u64; }
-                }
-            }
+            block_moved(pid, fd, id, sq, p + n as u64);
             val_reply(n as u64)
         }
         VnodeKind::DynamicDevice { port, dev_id, open_id } => {
@@ -13242,6 +13340,7 @@ fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
     if !mode_allows(&ent.kind, ent.flags, write) { return err_reply(-9); }
+    let flags = ent.flags;
     let d = match ent.kind {
         VnodeKind::BlockDev { dev, .. } => dev,
         // The write may sleep for memory: a seek, write, seek back would let another thread move the offset meanwhile.
@@ -13259,9 +13358,9 @@ fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write
     drop(tbls);
     if count == 0 { return val_reply(0); }
     if block::dev_is_char(d) { return if write { err_reply(-9) } else { val_reply(0) }; }
-    let n = if write { block::write_at(d, off, buf_ptr, count) } else { block::read_at(d, off, buf_ptr, count) };
+    let (n, synced) = if write { block::write_at(d, off, buf_ptr, count, flags & 0o10000 != 0) } else { (block::read_at(d, off, buf_ptr, count), 0) };
     if n < 0 { return make_reply(n as i64); }
-    val_reply(n as u64)
+    make_reply(if synced < 0 { synced } else { n } as i64)
 }
 
 /// `handle_write`, except that a write to a built-in tmpfs file (/tmp, /dev/shm, /run, a memfd) that finds no memory
@@ -13288,9 +13387,10 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
     let buf = buf_ptr as *const u8;
     match &mut ent.kind {
         VnodeKind::DevFull => err_reply(-28), // ENOSPC
-        VnodeKind::DevMem { pos } => {
-            let r = devmem_xfer(*pos, buf as usize, count, true);
-            if r > 0 { *pos += r as u64; }
+        VnodeKind::DevMem { .. } => {
+            let pos = desc_pos(ent) as u64;
+            let r = devmem_xfer(pos, buf as usize, count, true);
+            if r > 0 { set_dir_pos(ent, pos as usize + r as usize); }
             if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
         }
         VnodeKind::DevUrandom | VnodeKind::DevNull | VnodeKind::DevZero =>
@@ -13328,20 +13428,15 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
         }
         // See the read arm: locks dropped before I/O and before the user
         // buffer is read.
-        VnodeKind::BlockDev { dev, pos } => {
-            let (d, p, id) = (*dev, *pos, ent.ofd);
+        VnodeKind::BlockDev { dev, seq, .. } => {
+            let (d, sq, fl) = (*dev, *seq, ent.flags);
+            let (p, id) = (desc_pos(ent) as u64, ent.ofd);
             drop(tbls);
             if block::dev_is_char(d) { return err_reply(-9); } // EBADF on loop-control
-            let n = block::write_at(d, p, buf_ptr, count);
+            let (n, synced) = block::write_at(d, p, buf_ptr, count, fl & 0o10000 != 0);
             if n < 0 { return make_reply(n as i64); }
-            let mut tbls2 = TblSlot::new();
-            if let Some(t) = find_tbl(pid, &mut tbls2) {
-                // The number may name something else by now.
-                if t.fds.used(fd) && t.fds[fd].ofd == id {
-                    if let VnodeKind::BlockDev { pos, .. } = &mut t.fds[fd].kind { *pos = p + n as u64; }
-                }
-            }
-            val_reply(n as u64)
+            block_moved(pid, fd, id, sq, p + n as u64);
+            make_reply(if synced < 0 { synced } else { n } as i64) // written, but maybe not durable
         }
         VnodeKind::Pty { pair, is_master } => {
             let (p, m) = (*pair as usize, *is_master);
@@ -13581,14 +13676,14 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             if !target_ok { return err_reply(-9); }
             handle_write(pid, 0, buf_ptr, count, 0, None, None)
         }
-        VnodeKind::DevFb { pos } => {
+        VnodeKind::DevFb { .. } => {
             let base = FB_BASE.load(atomic::Ordering::SeqCst);
             if base == 0 { return err_reply(-19); } // ENODEV
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst) as usize;
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst) as usize;
             let total_size = height * pitch;
 
-            let cur = *pos;
+            let cur = desc_pos(ent);
             if cur >= total_size { return val_reply(0); }
             let n = count.min(total_size - cur);
 
@@ -13741,6 +13836,7 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             tty_server::pty::drop_ref(pair as usize, is_master);
         }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(slot, pid); }
+        VnodeKind::BlockDev { .. } => block::closed(),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
@@ -13805,7 +13901,7 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
     const SEEK_HOLE: u32 = 4;
     let mut own = None;
     let Some(ent) = entry_of(pid, fd, h, tbls, &mut own) else { return err_reply(-9) };
-    // A directory's cursor and a static file's offset are the description's
+    // A directory's cursor and the offset of a static file or a device are the description's
     // (`desc_pos`), so the seek moves every dup/fork copy along with it.
     let dpos = desc_pos(&*ent) as i64;
     match &mut ent.kind {
@@ -13823,28 +13919,28 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
             set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
-        VnodeKind::DevMem { pos } => {
+        VnodeKind::DevMem { .. } => {
             let new_pos = match whence {
                 SEEK_SET => offset,
-                SEEK_CUR => (*pos as i64).wrapping_add(offset),
+                SEEK_CUR => dpos.wrapping_add(offset),
                 _        => return err_reply(-22),
             };
             if new_pos < 0 { return err_reply(-22); }
-            *pos = new_pos as u64;
+            set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
-        VnodeKind::DevFb { pos } => {
+        VnodeKind::DevFb { .. } => {
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst) as usize;
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst) as usize;
             let len = (height * pitch) as i64;
             let new_pos = match whence {
                 SEEK_SET => offset,
-                SEEK_CUR => (*pos as i64).wrapping_add(offset),
+                SEEK_CUR => dpos.wrapping_add(offset),
                 SEEK_END => len.wrapping_add(offset),
                 _        => return err_reply(-22),
             };
             if new_pos < 0 { return err_reply(-22); }
-            *pos = new_pos as usize;
+            set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
         VnodeKind::TmpFile { idx, ofd: tofd, .. } => {
@@ -13895,17 +13991,17 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
         // capacity: the `gpt` crate finds the backup GPT header with
         // `seek(SeekFrom::End(0))` (gpt-4.1.0 header/mod.rs:384) and gives up
         // with "too small for backup" if that answers 0.
-        VnodeKind::BlockDev { dev, pos } => {
+        VnodeKind::BlockDev { dev, .. } => {
             let d = *dev;
             let len = block::dev_size(d) as i64;
             let new_pos = match whence {
                 SEEK_SET => offset,
-                SEEK_CUR => (*pos as i64).wrapping_add(offset),
+                SEEK_CUR => dpos.wrapping_add(offset),
                 SEEK_END => len.wrapping_add(offset),
                 _        => return err_reply(-22),
             };
             if new_pos < 0 { return err_reply(-22); }
-            *pos = new_pos as u64;
+            set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
         // A sysfs directory's `pos` is the getdents cursor, so
@@ -14335,6 +14431,7 @@ fn retire_replaced_fd(d: Displaced, pid: u32) {
                 let _ = call_port(port, proxy);
             }
         }
+        VnodeKind::BlockDev { .. } => block::closed(),
         _ => pipe_ref_dec(&old),
     }
 }
@@ -14355,6 +14452,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
             tty_server::pty::drop_ref(pair as usize, is_master);
         }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(slot, pid); }
+        VnodeKind::BlockDev { .. } => block::closed(),
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
@@ -14447,6 +14545,7 @@ fn handle_close_all(pid: u32) -> Message {
         }
         drop(t);
     }
+    block::closed();
     ok_reply()
 }
 
@@ -15214,19 +15313,35 @@ fn set_dir_pos(e: &mut FdEntry, new_pos: usize) {
         VnodeKind::RamFile { pos, .. } => *pos = new_pos,
         VnodeKind::TmpFile { pos, .. }  => *pos = new_pos,
         VnodeKind::SysBlock { pos, .. } => *pos = new_pos as u32,
+        VnodeKind::BlockDev { pos, .. } | VnodeKind::DevMem { pos } => *pos = new_pos as u64,
+        VnodeKind::DevFb { pos } => *pos = new_pos,
         _ => return,
     }
     ofd::set_pos(e.ofd, new_pos as u64);
 }
 
-/// The description offset of a directory fd (`set_dir_pos`), or of a static
-/// RamFS file: the open file description's when the fd has one, else the
+/// A transfer on the block device description `id` ended at `end`. The I/O ran without the table lock, so the number `fd`
+/// may name something else by now. No lock on the position: Linux takes one for regular files and directories only.
+fn block_moved(pid: u32, fd: usize, id: u32, dev_seq: u32, end: u64) {
+    if id != 0 { return ofd::set_pos(id, end); }
+    let mut tbls = TblSlot::new();
+    if let Some(t) = find_tbl(pid, &mut tbls) {
+        if t.fds.used(fd) && t.fds[fd].ofd == 0 {
+            if let VnodeKind::BlockDev { pos, seq, .. } = &mut t.fds[fd].kind { if *seq == dev_seq { *pos = end; } }
+        }
+    }
+}
+
+/// The description offset of a directory fd (`set_dir_pos`), of a static RamFS file, a block device, /dev/mem
+/// or the framebuffer: the open file description's when the fd has one, else the
 /// copy in the vnode.
 fn desc_pos(e: &FdEntry) -> usize {
     let local = match e.kind {
         VnodeKind::RamFile { pos, .. } => pos,
         VnodeKind::TmpFile { pos, .. } => pos,
         VnodeKind::SysBlock { pos, .. } => pos as usize,
+        VnodeKind::BlockDev { pos, .. } | VnodeKind::DevMem { pos } => pos as usize,
+        VnodeKind::DevFb { pos } => pos,
         _ => return 0,
     };
     if e.ofd == 0 { return local; }
@@ -15991,6 +16106,10 @@ pub fn install_bpf_prog(pid: u32, id: u32) -> isize {
 /// KVM object reference hooks (set once by the kernel's kvm module; unset = no-ops).
 static KVM_OBJ_GET: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 static KVM_OBJ_PUT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+/// More `name count` lines for /proc/kobjcount, from what this crate cannot see (USB pipes, GPU objects). No allocation.
+static KOBJ_EXTRA: spin::Mutex<Option<fn(&mut dyn core::fmt::Write)>> = spin::Mutex::new(None);
+pub fn set_kobj_extra(f: fn(&mut dyn core::fmt::Write)) { *KOBJ_EXTRA.lock() = Some(f); }
+
 static KVM_OBJ_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
 pub fn set_kvm_hooks(get: fn(u32), put: fn(u32), count: fn() -> usize) {
@@ -16461,8 +16580,6 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
 /// How a filesystem encodes and decodes file handles (Linux exportfs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FhFs {
-    /// f2fs: ino + i_generation; decoded by inode number (survives rename/remount).
-    F2fs,
     /// tmpfs: ino; decoded by the pool slot owning the inode.
     Tmpfs,
     /// sysfs / cgroup2 (Linux kernfs): cgroup2 and the synthesized block sysfs
@@ -16473,7 +16590,7 @@ pub enum FhFs {
     /// FUSE_EXPORT_SUPPORT): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
     /// still yields an identity-only handle that open_by_handle_at refuses.
     NoExport,
-    /// A mount served by `fscore::serve` (xfs): handle = (ino, di_gen), decoded by the volume
+    /// A mount served by `fscore::serve` (f2fs, xfs, ...): handle = (ino, generation), decoded by the volume
     /// itself (`Serve::ino_path`), independent of renames and remounts.
     Fscore,
     /// Anything else: table-backed like Kernfs.
@@ -16495,7 +16612,6 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
         if fscore::serve::get(port).is_some() { return FhFs::Fscore; }
         let m = MOUNTS.lock();
         if let Some(e) = m.iter().find(|e| e.in_use && e.port == port) {
-            if e.fstype == "f2fs" { return FhFs::F2fs; }
             if e.fstype.starts_with("fuse") { return FhFs::NoExport; }
         }
     }
@@ -16532,34 +16648,6 @@ pub fn fh_ident_flags(path: &[u8], fid: bool) -> Option<(u64, u64)> {
 
 pub fn fh_ident(path: &[u8]) -> Option<(u64, u64)> { fh_ident_flags(path, false) }
 
-/// f2fs-only VFS tag: inode number -> mount-relative path + i_generation.
-const VFS_INO_PATH_F2FS: u64 = VFS_INO_PATH;
-
-/// Ask the f2fs mount holding `host` for inode `ino`: (mount prefix, relative
-/// path, i_generation), `Err(true)` = the inode is gone (ESTALE), `Err(false)`
-/// = no answer (other filesystem, or no live name is reachable).
-fn f2fs_ino_path(host: &[u8], ino: u64) -> Result<(&'static str, Vec<u8>, u32), bool> {
-    let port = find_mount_port(host).ok_or(false)?;
-    let prefix = {
-        let m = MOUNTS.lock();
-        match m.iter().find(|e| e.in_use && e.port == port && e.fstype == "f2fs") { Some(e) => e.prefix, None => return Err(false) }
-    };
-    let mut buf = alloc::vec![0u8; 4096];
-    let mut msg = Message::empty();
-    msg.tag = VFS_INO_PATH_F2FS;
-    msg.data[0..8].copy_from_slice(&ino.to_le_bytes());
-    msg.data[8..16].copy_from_slice(&(buf.as_mut_ptr() as u64).to_le_bytes());
-    msg.data[16..24].copy_from_slice(&(buf.len() as u64).to_le_bytes());
-    let r = call_port(port, msg);
-    let v = i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0xff; 8]));
-    if v == -116 { return Err(true); }
-    if v < 0 { return Err(false); }
-    let n = (v as u64 & 0xffff_ffff) as usize;
-    let g = ((v as u64) >> 32) as u32;
-    buf.truncate(n.min(4096));
-    Ok((prefix, buf, g))
-}
-
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
 pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
     if cgroupfs::is_path(host) { return cgroupfs::ino_gen(id.1).unwrap_or(0); }
@@ -16569,13 +16657,12 @@ pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
             None => 0,
         };
     }
-    if fh_fs(host) != FhFs::F2fs { return 0; }
-    f2fs_ino_path(host, id.1).map(|r| r.2).unwrap_or(0)
+    0
 }
 
 /// Path of the file a handle (`ino`, `gen`) names on the filesystem `mp` lies
-/// on: asked of the owning filesystem by inode number (f2fs: rebuilt from
-/// i_pino/i_name; tmpfs: the pool slot owning the inode), so renames follow
+/// on: asked of the owning filesystem by inode number (f2fs, xfs: `Serve::ino_path`;
+/// tmpfs: the pool slot owning the inode), so renames follow
 /// and handles survive remounts and reboots. Anything else (and an f2fs hard
 /// link whose recorded name is gone) falls back to the issued-handle table.
 /// `None` = ESTALE.
@@ -16594,20 +16681,6 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
             if let Some(p) = found {
                 if fh_ident(&p).map_or(false, |i| i.1 == ino && dev.map_or(true, |d| d == i.0)) { return Some(p); }
             }
-        }
-        FhFs::F2fs => {
-            return match f2fs_ino_path(mp, ino) {
-                Ok((prefix, rel, g)) => {
-                    if gen != 0 && g != gen { return None; }
-                    let mut p = prefix.as_bytes().to_vec();
-                    while p.len() > 1 && p.last() == Some(&b'/') { p.pop(); }
-                    if p == b"/" { p.clear(); }
-                    p.extend_from_slice(&rel);
-                    if p.is_empty() { p.push(b'/'); }
-                    Some(p)
-                }
-                Err(_) => None,
-            };
         }
         FhFs::Fscore => {
             let port = find_mount_port(mp)?;
@@ -16999,21 +17072,25 @@ fn handle_timerfd_gettime(pid: u32, fd: usize, out_ptr: usize) -> Message {
 const FIONREAD: usize = 0x541B;
 const FBIOGET_VSCREENINFO: usize = 0x4600;
 
-/// `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FIEMAP` and the reflink family (`FICLONE`,
+/// `FITRIM`, `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FIEMAP` and the reflink family (`FICLONE`,
 /// `FICLONERANGE`, `FIDEDUPERANGE`) on a file. `None`: not one of these commands.
 fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Option<Message> {
     const GETFLAGS: usize = 0x8008_6601;
     const SETFLAGS: usize = 0x4008_6602;
     const FIEMAP: usize = 0xc020_660b;
+    const FITRIM: usize = 0xc018_5879;
     const FICLONE: usize = 0x4004_9409;
     const FICLONERANGE: usize = 0x4020_940d;
     const FIDEDUPERANGE: usize = 0xc018_9436;
-    if !matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP | FICLONE | FICLONERANGE | FIDEDUPERANGE) { return None; }
+    if !matches!(cmd, FITRIM | GETFLAGS | SETFLAGS | FIEMAP | FICLONE | FICLONERANGE | FIDEDUPERANGE) { return None; }
     let Some(FdEntry { kind, flags, .. }) = entry_copy(pid, fd, h) else { return Some(err_reply(-9)) };
     // An O_PATH descriptor takes no ioctl: EBADF, as Linux.
     if flags & 0o10000000 != 0 { return Some(err_reply(-9)); }
-    if matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP) {
+    if matches!(cmd, FITRIM | GETFLAGS | SETFLAGS | FIEMAP) {
         return match kind {
+            // Only f2fs has it; nothing is passed to a FUSE server.
+            VnodeKind::MountedFile { port, .. } if cmd == FITRIM && fuse_port(port) => Some(err_reply(-25)),
+            VnodeKind::TmpFile { .. } if cmd == FITRIM => Some(err_reply(-25)),
             VnodeKind::MountedFile { port, .. } if fuse_port(port) && !fuse_ioctl_arg_ok(cmd, arg) => Some(err_reply(-14)),
             VnodeKind::MountedFile { port, file_id } => {
                 let mut proxy = Message::empty();
@@ -17070,9 +17147,9 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
         return make_reply(ns_ioctl(pid, kind, id, cmd, arg) as i64);
     }
     if let VnodeKind::BlockDev { dev, .. } = ent.kind {
-        let ofd_id = ent.ofd;
+        let (ofd_id, wr) = (ent.ofd, ent.flags & 3 != 0);
         drop(tbls);
-        return make_reply(block::ioctl(pid, ofd_id, dev, cmd, arg) as i64);
+        return make_reply(block::ioctl(pid, ofd_id, wr, dev, cmd, arg) as i64);
     }
 
     if let VnodeKind::DynamicDevice { port, dev_id, open_id } = &ent.kind {
@@ -17550,6 +17627,81 @@ fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {
     }
 }
 
+/// Punch `[offset, end)` out of a tmpfs file: zero what the range covers in existing frames, then drop the pages it
+/// covers whole, `[first, last)` (returned: mappings must lose them too). Bounded by the page list, so punching far
+/// past the data costs nothing.
+fn vmo_punch(vmo: &mut TmpVmo, offset: usize, end: usize) -> (usize, usize) {
+    vmo_zero_range(vmo, offset, end);
+    let first = offset.div_ceil(4096);
+    let last = (end / 4096).min(vmo.pages.len()); // exclusive
+    for i in first..last.max(first) {
+        let phys = core::mem::replace(&mut vmo.pages[i], 0);
+        tmp_page_put(phys);
+    }
+    while vmo.pages.last() == Some(0) { vmo.pages.pop(); }
+    (first, last)
+}
+
+/// fallocate of `[at, end)` on a mounted file, in chunks of 8 MiB: the volume holds its lock for one chunk at a time. A
+/// failure after the first chunk keeps what was done, as Linux does.
+fn mounted_fallocate(port: u32, file_id: u32, mode: u32, mut at: usize, end: usize) -> i64 {
+    const CHUNK: usize = 8 << 20;
+    let offset = at;
+    while at < end {
+        // The caller holds the file, so a SIGKILL waits for this call: it ends between two chunks.
+        if at != offset && sched::signal::fatal_signal_pending() { return -4; }
+        // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
+        let n = (((at + CHUNK) & !4095).min(end)) - at;
+        let mut proxy = Message::empty();
+        proxy.tag = VFS_FALLOCATE;
+        proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+        proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
+        proxy.data[16..24].copy_from_slice(&(at as u64).to_le_bytes());
+        proxy.data[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+        let r = reply_val(&call_port(port, proxy));
+        if r < 0 { return r as i64; }
+        at += n;
+    }
+    0
+}
+
+/// Punch a hole into the backing file of a loop device (a discard): 0 or a negative errno, -95 where the file cannot.
+pub(crate) fn backing_punch(kind: VnodeKind, off: u64, len: u64) -> i64 {
+    let Some(end) = off.checked_add(len).and_then(|e| usize::try_from(e).ok()) else { return -22 };
+    let off = off as usize;
+    match kind {
+        VnodeKind::MountedFile { port, file_id } => mounted_fallocate(port, file_id, 3 /* KEEP_SIZE | PUNCH_HOLE */, off, end),
+        VnodeKind::TmpFile { writable: false, .. } => -9,
+        VnodeKind::TmpFile { idx, .. } => {
+            let mut tmp = TMP_FILES.lock();
+            let idx = tmp_owner(&tmp[..], idx);
+            if !tmp[idx].in_use() || tmp[idx].is_dir { return -5; }
+            let mut vmos = TMP_VMOS.lock();
+            tmp_touch_mtime(&mut tmp[idx]);
+            // No pages at all: nothing to free.
+            let Some(vmo) = vmos[idx].as_mut() else { return 0 };
+            if vmo.borrowed { return -95; }
+            if vmo.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return -1; } // EPERM
+            let (first, last) = vmo_punch(vmo, off, end);
+            let id = vmo.id;
+            drop(vmos);
+            drop(tmp);
+            if id != 0 && last > first { sched::zap_backing_all(0, id, (first * 4096) as u64, (last * 4096) as u64); }
+            0
+        }
+        _ => -95,
+    }
+}
+
+/// Can the backing file of a loop device be punched (what sysfs says about its discard)?
+pub(crate) fn backing_punchable(kind: VnodeKind) -> bool {
+    match kind {
+        VnodeKind::TmpFile { .. } => true,
+        VnodeKind::MountedFile { port, .. } => MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && e.fstype == "f2fs"),
+        _ => false,
+    }
+}
+
 /// fallocate(fd, mode, offset, len).
 ///
 /// Validation is `fscore::range::falloc_validate` (Linux `vfs_fallocate` order: EBADF, EPERM on an
@@ -17601,17 +17753,7 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
             // A dmabuf export's frames belong to the DRM layer.
             if vmo.borrowed { return err_reply(-19); } // ENODEV
             if punch {
-                // Zero what the range covers in existing frames, then drop the
-                // pages it covers whole. Bounded by the page list, so punching
-                // far past the data costs nothing.
-                vmo_zero_range(vmo, offset, end);
-                let first = (offset + 4095) / 4096;
-                let last = (end / 4096).min(vmo.pages.len()); // exclusive
-                for i in first..last.max(first) {
-                    let phys = core::mem::replace(&mut vmo.pages[i], 0);
-                    tmp_page_put(phys);
-                }
-                while vmo.pages.last() == Some(0) { vmo.pages.pop(); }
+                let (first, last) = vmo_punch(vmo, offset, end);
                 // Mappings lose the punched pages too (see handle_ftruncate).
                 let id = vmo.id;
                 if id != 0 && last > first {
@@ -17635,25 +17777,8 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
             ok_reply()
         }
         VnodeKind::MountedFile { port, file_id } => {
-            // Chunks of 8 MiB: the volume holds its lock for one chunk at a time. A failure
-            // after the first chunk keeps what was done, as Linux does.
-            const CHUNK: usize = 8 << 20;
-            let mut at = offset;
-            while at < end {
-                // The caller holds the file, so a SIGKILL waits for this call: it ends between two chunks.
-                if at != offset && sched::signal::fatal_signal_pending() { return err_reply(-4); }
-                // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
-                let n = (((at + CHUNK) & !4095).min(end)) - at;
-                let mut proxy = Message::empty();
-                proxy.tag = VFS_FALLOCATE;
-                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
-                proxy.data[16..24].copy_from_slice(&(at as u64).to_le_bytes());
-                proxy.data[24..32].copy_from_slice(&(n as u64).to_le_bytes());
-                let r = call_port(port, proxy);
-                if reply_val(&r) < 0 { return r; }
-                at += n;
-            }
+            let r = mounted_fallocate(port, file_id, mode, offset, end);
+            if r < 0 { return make_reply(r); }
             ok_reply()
         }
         VnodeKind::Pipe { .. } => err_reply(-29), // ESPIPE
@@ -17689,7 +17814,7 @@ fn handle_fsync(pid: u32, fd: usize, kind: u64, h: Held) -> Message {
         // succeed and actually commit the device's write cache.
         VnodeKind::BlockDev { dev, .. } => {
             drop(tbls);
-            make_reply(block::flush_dev(dev) as i64)
+            make_reply(block::flush_dev(dev, 0) as i64)
         }
         _ => ok_reply(),
     }
@@ -18374,6 +18499,20 @@ fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, from: Option<(u32
     install_dev_fd(pid, kind, flags, id)
 }
 
+/// Put a new open into the free entry `fd` of the locked table. ENXIO for a block device whose node went away since the
+/// lookup: the entry counts it first and the check comes second, so it cannot go away after that, either.
+/// `ofd`: its open file description; after an error it is still the caller's.
+fn install_opened(tbl: &mut ProcFdTable, fd: usize, kind: VnodeKind, flags: u32, ofd: u32) -> Result<usize, i32> {
+    tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd });
+    if let VnodeKind::BlockDev { dev, seq, .. } = kind {
+        if !block::same_node(dev, seq) {
+            tbl.fds.clear(fd);
+            return Err(-6);
+        }
+    }
+    Ok(fd)
+}
+
 /// Install a freshly opened device in the caller's fd table (the tail of `handle_open` for
 /// a node that reached its driver through `devnode_open`).
 fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, ofd_id: u32) -> Message {
@@ -18383,7 +18522,7 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, ofd_id: u32) -> Message
             None => Err(-23),
             Some(tbl) => match tbl.alloc_fd() {
                 None => Err(-24),
-                Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd_id }); Ok(fd) }
+                Some(fd) => install_opened(tbl, fd, kind, flags, ofd_id),
             },
         }
     };
@@ -18392,6 +18531,7 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, ofd_id: u32) -> Message
         Err(e) => {
             ofd::put(ofd_id);
             match kind {
+                VnodeKind::BlockDev { .. } => block::closed(),
                 VnodeKind::DynamicDevice { port, dev_id, open_id } => device_close(port, dev_id, open_id),
                 VnodeKind::Pty { pair, is_master } => tty_server::pty::drop_ref(pair as usize, is_master),
                 _ => {}

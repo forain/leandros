@@ -65,9 +65,10 @@ pub trait BlockDevice: Send + Sync {
     /// through `read_sectors`/`write_sectors` instead). `Some(Err)` is a real failure; the pages
     /// may still be a DMA target then, so the caller must not release them.
     fn rw_pages(&self, _write: bool, _lba: u64, _pages: &[u64]) -> Option<Result<(), BlkErr>> { None }
-    /// Count of resets that confirmed the controller stopped (CC.EN = 0, RDY clear). A zero-copy
-    /// request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the value read
-    /// before it was submitted. Devices without such a reset never advance it (pages stay pinned).
+    /// Count of confirmed stops of the controller's DMA (a reset that took effect, bus mastering turned
+    /// off). A zero-copy request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the
+    /// value read after the failure: a stop before that was before the command's last submission and says
+    /// nothing about it. Devices without such a count never advance it (pages stay pinned).
     fn dma_epoch(&self) -> u64 { 0 }
     /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
     /// without data). **Contract:** when this returns `Ok`, every write that
@@ -101,6 +102,15 @@ pub trait BlockDevice: Send + Sync {
         if flags & WRITE_FUA != 0 && volatile && !self.supports_fua() { self.flush()?; }
         Ok(())
     }
+    /// Tell the device that `nsect` sectors from `lba` hold nothing of value (Linux `REQ_OP_DISCARD`: NVMe
+    /// Deallocate). What they read as afterwards is the device's choice. `Unsupported`: it cannot, nothing happened.
+    fn discard(&self, _lba: u64, _nsect: u32) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
+    /// What the device announces about [`Self::discard`]; `None`: it has none, or does not say enough to use it. The
+    /// block layer calls `discard` only with whole granules and at most `max` sectors.
+    fn discard_limits(&self) -> Option<DiscardLimits> { None }
+    /// Its requests end as requests of other entries (a loop device). Those pass the suspend gate and are flushed themselves; a
+    /// request that waited there while it is counted here would never let the count fall.
+    fn stacked(&self) -> bool { false }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass
@@ -119,6 +129,45 @@ pub trait BlockDevice: Send + Sync {
     fn sys_parent(&self) -> &str { "" }
     /// Vendor and model as the device names itself; empty when unknown.
     fn product(&self) -> (&str, &str) { ("", "") }
+}
+
+/// How the registry holds a device: one that stays until the machine stops, or one that can be unplugged and is freed
+/// when its entry is retired and the last request on it has returned.
+pub enum DevRef<'a> { Fixed(&'a dyn BlockDevice), Plugged(alloc::sync::Arc<dyn BlockDevice>) }
+
+impl Clone for DevRef<'_> {
+    fn clone(&self) -> Self {
+        match self { DevRef::Fixed(d) => DevRef::Fixed(*d), DevRef::Plugged(d) => DevRef::Plugged(d.clone()) }
+    }
+}
+impl<'a> core::ops::Deref for DevRef<'a> {
+    type Target = dyn BlockDevice + 'a;
+    fn deref(&self) -> &Self::Target { match self { DevRef::Fixed(d) => *d, DevRef::Plugged(d) => &**d } }
+}
+impl<'a, D: BlockDevice + 'a> From<&'a D> for DevRef<'a> { fn from(d: &'a D) -> Self { DevRef::Fixed(d) } }
+
+/// What a retired entry has in place of its device.
+pub struct NoDisk;
+impl BlockDevice for NoDisk {
+    fn sector_size(&self) -> u32 { 512 }
+    fn capacity_sectors(&self) -> u64 { 0 }
+    fn read_sectors(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn flush(&self) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn removable(&self) -> bool { true }
+    fn name_class(&self) -> &'static str { "" }
+    fn read_only(&self) -> bool { true }
+}
+
+/// Discard geometry of a device, in its logical sectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscardLimits {
+    /// Smallest unit the device can discard; at least 1.
+    pub granularity: u32,
+    /// First sector of the first whole unit.
+    pub alignment: u32,
+    /// Most sectors in one command.
+    pub max: u32,
 }
 
 /// `write_sectors_flags`: this write's own data is durable on completion.

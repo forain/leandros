@@ -150,7 +150,6 @@ def main():
             return [x for x in re.findall(r"^P (\S+) (\S+) (\S+)$", o, re.M) if x[1:] != (("600", "0:0") if "/bus/" in x[0] else ("660", "0:6"))]
         o = sh(perms)
         check("the nodes keep the kernel's owner and mode", "P /dev/" in o and not odd(o), str(odd(o)) or o)
-        builtin = sh("cat /proc/mounts")
 
         part = plug(1)
         if not check("udevd makes the label link of the stick", part is not None, sh("ls -l /dev/disk/*; dmesg | tail -n 5")):

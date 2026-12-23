@@ -41,6 +41,18 @@ pub type KBlkWaitNs = extern "C" fn(ctx: usize, pid: u32) -> u64;
 /// the caller bounces).
 pub type KBlkPages = extern "C" fn(ctx: usize, write: u32, lba: u64, pages: *const u64, npages: u32) -> i32;
 pub const KBLK_NOZC: i32 = -95;
+/// Count of confirmed stops of the controller's DMA: the pages of a zero-copy transfer that ended with
+/// -110 (no completion) are given back once it has grown.
+pub type KBlkDmaEpoch = extern "C" fn(ctx: usize) -> u64;
+/// Discard `nblk` sectors at `lba`: 0 or -errno, -95 = the device cannot.
+pub type KBlkDiscard = extern "C" fn(ctx: usize, lba: u64, nblk: u32) -> i32;
+/// Discard geometry in logical sectors: smallest unit (at least 1), first sector of the first whole unit, most sectors
+/// in one command.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KBlkDiscardLimits { pub granularity: u32, pub alignment: u32, pub max: u32 }
+/// Fill `out`: 0, or -95 = no discard.
+pub type KBlkDiscardInfo = extern "C" fn(ctx: usize, out: *mut KBlkDiscardLimits) -> i32;
 /// `KBlkOps::size` up to and including `wait_ns` (modules built before `rw_pages` existed).
 pub const KBLK_OPS_V0_SIZE: usize = core::mem::offset_of!(KBlkOps, rw_pages);
 
@@ -57,6 +69,12 @@ pub struct KBlkOps {
     pub wait_ns: Option<KBlkWaitNs>,
     /// Added after `wait_ns`: present only when `size` covers it.
     pub rw_pages: Option<KBlkPages>,
+    /// Added after `rw_pages`. None: such pages stay pinned.
+    pub dma_epoch: Option<KBlkDmaEpoch>,
+    /// Added after `rw_pages`, same rule.
+    pub discard: Option<KBlkDiscard>,
+    /// Added after `discard`; without it nothing is discarded.
+    pub discard_limits: Option<KBlkDiscardInfo>,
 }
 
 pub mod sys_blk {

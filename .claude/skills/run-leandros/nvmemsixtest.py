@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""NVMe over MSI-X (EC2 lane L8), tested on QEMU x86_64 `-device nvme`.
+"""NVMe over MSI-X (EC2 lane L8), tested on QEMU `-device nvme` (x86_64, and
+aarch64 with a GICv3 ITS).
 
 Two boots with the root file system on NVMe (LEANDROS_ROOTFS_BUS=nvme) and the
 Amazon quirks forced (`nvme.quirks=amzn`, so the root is writable):
@@ -12,10 +13,10 @@ Amazon quirks forced (`nvme.quirks=amzn`, so the root is writable):
     (polled mode is the fallback and must keep working).
 
 Also prints the guest CPU ticks (/proc/stat) of the same read workload in both
-modes (informational, not gated). x86_64 only: aarch64 has no MSI-X until the
-ITS lane lands.
+modes (informational, not gated). An aarch64 guest without an ITS has no MSI-X:
+skipped.
 
-Usage: LEANDROS_RUN_ID=<lane> python3 nvmemsixtest.py
+Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64] python3 nvmemsixtest.py
 """
 import imgclone
 import hashlib, os, re, subprocess, sys, time
@@ -25,6 +26,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 MIB = 1024 * 1024
 BLOCKS = 2048
+SCALE = 1.0  # guest-paced waits: 3 when the guest is emulated (driver.wait_scale)
 # NVMEMSIX_IOPS=<n>: throttle the disk to n IOPS (EBS-like latency) for the CPU comparison.
 THROTTLE = f",throttling.iops-total={os.environ['NVMEMSIX_IOPS']}" if os.environ.get("NVMEMSIX_IOPS") else ""
 WORKLOAD = f"dd if=/dev/nvme1n1 bs=4k count={BLOCKS} 2>/dev/null | sha256sum"
@@ -50,6 +52,18 @@ def cpu_ticks(text):
     return sum(v) - v[3] - (v[4] if len(v) > 4 else 0)   # all but idle / iowait
 
 
+def no_its(arch, run_id):
+    """aarch64: does the machine have no GICv3 ITS (a GICv2 KVM host, HVF)? Then there is no MSI-X. The kernel says nothing
+    about an ITS then; one that is there but did not start is a failure, not a reason to skip."""
+    return arch == "aarch64" and "[ITS] " not in serial_log(run_id)
+
+
+def its_down(arch, run_id):
+    """aarch64: the ITS of the machine is not in use."""
+    log = serial_log(run_id)
+    return arch == "aarch64" and ("[ITS] ready" not in log or "ITS not used" in log)
+
+
 def one_mode(arch, run_id, mode, img, want_hash, base, check):
     boot_img = os.path.join(REPO, f"nvmemsix-{run_id}-{mode}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
@@ -65,27 +79,33 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
     cpu = None
     try:
         drv("stop", timeout=60)
-        rc, out = drv("start", arch, timeout=300, env=env)
+        rc, out = drv("start", arch, timeout=900, env=env)
         if rc != 0:
             check(False, f"msix={mode}: boot", out); return None
-        rc, out = drv("login", "root", "root", "180", timeout=400, env=env)
+        rc, out = drv("login", "root", "root", str(int(180 * SCALE)), timeout=900, env=env)
         if rc != 0:
             check(False, f"msix={mode}: login", out); return None
+        if mode == "1" and no_its(arch, run_id): return "skip"
+        if mode == "1" and its_down(arch, run_id):
+            check(False, f"{mode}: the ITS of this machine did not start", "\n".join(l for l in serial_log(run_id).splitlines() if "[ITS]" in l)); return None
         log = serial_log(run_id)
         if mode == "1":
-            check(re.search(r"\[NVME\] nvme\d+: MSI-X vector 0 -> IDT vector", log), "msix=1: probe names the vector")
+            check(re.search(r"\[NVME\] nvme\d+: MSI-X vector 0 -> (IDT vector|LPI)", log), "msix=1: probe names the vector")
             check("MSI-X) in" in log, "msix=1: I/O queue created in MSI-X mode")
         else:
             check("MSI-X vector 0" not in log and ", polled) in" in log, "msix=0: polled")
         t0 = drv("run", "head -1 /proc/stat", "30", timeout=90)[1]
-        out = drv("run", WORKLOAD, "120", timeout=200)[1]
+        out = drv("run", WORKLOAD, str(int(120 * SCALE)), timeout=200 * SCALE)[1]
         check(want_hash in out, f"msix={mode}: data through the controller is correct", out)
         t1 = drv("run", "head -1 /proc/stat", "30", timeout=90)[1]
         a, b = cpu_ticks(t0), cpu_ticks(t1)
         if a is not None and b is not None: cpu = b - a
         drv("run", "poweroff", "10", timeout=60)
-        time.sleep(8)
-        log = serial_log(run_id)
+        t_off = time.time()
+        while True:  # the statistics line comes at power-off; with msix=0 there is none to wait for
+            time.sleep(8)
+            log = serial_log(run_id)
+            if mode != "1" or "MSI-X interrupts since boot:" in log or time.time() - t_off > 30 * SCALE: break
         m = re.findall(r"nvme\d+: MSI-X interrupts since boot: (\d+)", log)
         if mode == "1":
             check(m and max(int(x) for x in m) >= BLOCKS // 64, "msix=1: interrupt counter rose", str(m))
@@ -101,10 +121,11 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
 
 
 def main():
-    arch = "x86_64"
-    if os.environ.get("LEANDROS_TEST_ARCH") == "aarch64":
-        print("SKIP nvmemsix: x86_64-only test (own QEMU x86_64 guest); aarch64 has no MSI-X yet")
-        return 0
+    global SCALE
+    arch = os.environ.get("LEANDROS_TEST_ARCH") or "x86_64"
+    sys.path.insert(0, HERE)
+    import driver  # noqa: E402
+    SCALE = driver.wait_scale(arch)
     run_id = os.environ.get("LEANDROS_RUN_ID", "x")
     img = os.path.join(REPO, f"nvmemsix-{run_id}.img")
     data = os.urandom(8 * MIB)
@@ -120,6 +141,9 @@ def main():
 
     try:
         c1 = one_mode(arch, run_id, "1", img, want, base, check)
+        if c1 == "skip":
+            print("SKIP nvmemsix: this aarch64 guest has no GICv3 ITS, so no MSI-X (GICv2 host or HVF)")
+            return 0
         c0 = one_mode(arch, run_id, "0", img, want, base, check)
         print(f"info: workload CPU ticks msix=1 {c1} vs polled {c0}")
     finally:

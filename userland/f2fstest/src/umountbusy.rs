@@ -127,8 +127,10 @@ pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
     if st != 0 { out(b"FAIL umountbusy: child chdir\n"); return 1; }
     if r != 0 {
         out(b"FAIL umountbusy: clean umount errno="); out_dec(e);
+        out(b" (the kernel log line `[UMOUNT] ... is busy:` names the holder)\n");
+        holders(mnt); // at once: a passing holder is gone after the second try
         if umount2(mp.as_ptr(), 0) == 0 { out(b" (an exited, unreaped child held the mount, or a transient holder)\n"); mount(dev.as_ptr(), mp.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()); }
-        else { out(b" (another process holds the mount?)\n"); holders(mnt); }
+        else { out(b" (another process still holds the mount)\n"); holders(mnt); }
         return 1;
     }
     if mount(dev.as_ptr(), mp.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()) != 0 {

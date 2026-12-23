@@ -112,6 +112,9 @@ struct Dev {
     desc: Vec<u8>,
     cfg: Vec<u8>,
     gone: AtomicBool,
+    /// Set after `gone`, once every URB pending at the unplug has completed: poll says HUP and reaping ENODEV only then.
+    /// A program that sees the HUP finds its URBs, as on Linux.
+    flushed: AtomicBool,
     opens: Mutex<Vec<Arc<Open>>>,
     /// Endpoints with a transfer in flight (bit = number | 16 for IN): one transfer per endpoint.
     ep_busy: Mutex<u32>,
@@ -199,7 +202,7 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
     let devnum = if info.devnum != 0 { info.devnum } else { info.slot };
     let info = KUsbDevInfo { devnum, ..info };
     let dev = Arc::new(Dev {
-        handle: h, chr: AtomicI64::new(0), info, desc, cfg, gone: AtomicBool::new(false),
+        handle: h, chr: AtomicI64::new(0), info, desc, cfg, gone: AtomicBool::new(false), flushed: AtomicBool::new(false),
         opens: Mutex::new(Vec::new()), ep_busy: Mutex::new(0), epq: Mutex::new(Vec::new()),
     });
     let name = format!("bus/usb/{:03}/{:03}", info.bus, devnum);
@@ -221,7 +224,15 @@ extern "C" fn detach(handle: u64, _ctx: usize) {
     let Some(d) = DEVS.lock().iter().find(|d| d.handle == handle).cloned() else { return };
     d.gone.store(true, Ordering::Release);
     let chr = d.chr.load(Ordering::Acquire);
-    cancel_all(&d);
+    // The workers may take a while to notice (a pending IN sleeps up to 40 ms between two tries): complete their URBs here.
+    for o in d.opens.lock().iter() {
+        let mut st = o.st.lock();
+        for u in core::mem::take(&mut st.pending) {
+            u.cancelled.store(true, Ordering::Release);
+            complete(&mut st, u, ENODEV as i32, 0);
+        }
+    }
+    d.flushed.store(true, Ordering::Release);
     for o in d.opens.lock().iter() { wake(o); }
     if chr > 0 {
         unsafe { sys_fsk::kapi_chrdev_hide(chr); }
@@ -310,13 +321,15 @@ extern "C" fn c_read(ctx: usize, id: u32, buf: *mut u8, count: usize) -> i64 {
 
 extern "C" fn c_poll(ctx: usize, id: u32, seq: *mut u64) -> u32 {
     let d = dev_of(ctx);
+    // Before the list: with the HUP, everything that was pending is in it.
+    let hup = d.flushed.load(Ordering::Acquire);
     let mut ev = 0;
     if let Some(o) = open_of(d, id) {
         let st = o.st.lock();
         if !st.completed.is_empty() { ev |= POLLOUT | POLLWRNORM; }
-        unsafe { *seq = (st.completed.len() as u64) << 1 | d.gone.load(Ordering::Acquire) as u64; }
+        unsafe { *seq = (st.completed.len() as u64) << 1 | hup as u64; }
     }
-    if d.gone.load(Ordering::Acquire) { ev |= POLLERR | POLLHUP; }
+    if hup { ev |= POLLERR | POLLHUP; }
     ev
 }
 
@@ -550,6 +563,8 @@ fn submit(d: &Dev, o: &Arc<Open>, arg: usize) -> i64 {
     let Some(dd) = find_dev(d) else { return ENODEV };
     {
         let mut st = o.st.lock();
+        // Under the lock: `detach` has not gone through this list yet, or the device counts as gone here.
+        if d.gone.load(Ordering::Acquire) { return ENODEV; }
         if st.pending.iter().any(|p| p.uptr == arg) || st.completed.iter().any(|p| p.uptr == arg) { return EINVAL; }
         if st.mem + cost > MEM_CAP { return ENOMEM; }
         st.mem += cost;
@@ -574,7 +589,9 @@ fn submit(d: &Dev, o: &Arc<Open>, arg: usize) -> i64 {
             q.running.store(false, Ordering::Release);
             q.q.lock().retain(|(_, x)| !Arc::ptr_eq(x, &u));
             let mut st = o.st.lock();
-            st.pending.retain(|p| !Arc::ptr_eq(p, &u));
+            // Not there any more: an unplug completed it.
+            let Some(i) = st.pending.iter().position(|p| Arc::ptr_eq(p, &u)) else { return 0 };
+            st.pending.remove(i);
             st.mem -= cost;
             return ENOMEM;
         }
@@ -605,17 +622,23 @@ fn worker(d: Arc<Dev>, q: Arc<EpQ>) {
 
 fn finish(d: &Arc<Dev>, o: &Arc<Open>, u: &Arc<Urb>) {
     let (status, actual) = run_urb(d, u);
-    u.status.store(status, Ordering::Release);
-    u.actual.store(actual, Ordering::Release);
-    u.done.store(true, Ordering::Release);
     {
         let mut st = o.st.lock();
+        // Not there any more: an unplug completed it, or the description is closed.
         if let Some(i) = st.pending.iter().position(|p| Arc::ptr_eq(p, u)) {
             let p = st.pending.remove(i);
-            st.completed.push_back(p);
+            complete(&mut st, p, status, actual);
         }
     }
     wake(o);
+}
+
+/// `u`, already off the pending list, can be reaped.
+fn complete(st: &mut OpenState, u: Arc<Urb>, status: i32, actual: usize) {
+    u.status.store(status, Ordering::Release);
+    u.actual.store(actual, Ordering::Release);
+    u.done.store(true, Ordering::Release);
+    st.completed.push_back(u);
 }
 
 fn run_urb(d: &Dev, u: &Urb) -> (i32, usize) {
@@ -649,6 +672,7 @@ fn run_urb(d: &Dev, u: &Urb) -> (i32, usize) {
 
 fn reap(d: &Dev, o: &Arc<Open>, arg: usize, block: bool) -> i64 {
     loop {
+        let flushed = d.flushed.load(Ordering::Acquire); // before the list, as in `c_poll`
         let u = o.st.lock().completed.pop_front();
         if let Some(u) = u {
             { let mut st = o.st.lock(); st.mem = st.mem.saturating_sub(u.cost); }
@@ -671,8 +695,8 @@ fn reap(d: &Dev, o: &Arc<Open>, arg: usize, block: bool) -> i64 {
             if r1 != 0 || r2 != 0 { return -14; }
             return put(arg, &(u.uptr as u64).to_le_bytes());
         }
-        if !block { return if d.gone.load(Ordering::Acquire) { ENODEV } else { EAGAIN }; }
-        if d.gone.load(Ordering::Acquire) { return ENODEV; }
+        if flushed { return ENODEV; }
+        if !block { return EAGAIN; }
         if unsafe { sys_fsk::kapi_has_signal() } != 0 { return -4; }
         kthread::msleep(2);
     }

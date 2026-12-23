@@ -1,6 +1,6 @@
 # FAT12/16/32 (vfat) and exFAT file system server. A read-only mount (the default) reads the disk through
-# `drivers::blkdev::raw_read` only and the kernel fences the device against every writer. A read-write mount (kernel build,
-# `fat.rw=1`) owns that fence and writes through src/kenv.rs.
+# `drivers::blkdev::raw_read` only and the kernel fences the device against every writer. A read-write mount
+# (`fat.rw=1`) owns that fence and writes through src/kenv.rs.
 [package]
 name = "fat-server"
 version.workspace = true
@@ -14,7 +14,7 @@ default = ["kernel"]
 # Built into the kernel: kenv.rs calls the block layer and mm directly.
 kernel = ["dep:mm", "dep:drivers", "dep:sched", "fscore/kernel", "fscore/kstore"]
 # Built as the loadable module modules/fat: kenv.rs calls the kapi_* file-system group (kmod-fs).
-module = ["dep:kmod-fs", "dep:kmod-rt"]
+module = ["dep:kmod-fs", "dep:kmod-rt", "dep:kmod-kapi"]
 
 [dependencies]
 # kernel crates: named by src/kenv.rs only (the module seam)
@@ -24,6 +24,7 @@ sched      = { path = "../../sched", optional = true }
 spin       = "0.9"
 kmod-fs    = { path = "../../lib/kmod-fs", optional = true }
 kmod-rt    = { path = "../../lib/kmod-rt", optional = true }
+kmod-kapi  = { path = "../../lib/kmod-kapi", optional = true }
 # module-facing subset only: no fast table, serve, filemap or kstore (the kernel owns those)
 fscore     = { path = "../fscore", default-features = false }
 fat-core   = { path = "../../lib/fat-core" }

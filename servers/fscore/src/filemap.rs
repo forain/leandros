@@ -22,7 +22,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::errno::*;
@@ -149,6 +149,11 @@ pub trait PageStore: Sync {
     fn flush(&self, _ptr: *mut u8, _len: usize) {}
     /// Bracket a fill's I/O (the kernel keeps the thread from being cancelled midway).
     fn critical(&self, _enter: bool) {}
+    /// Dirty the `n` cached pages from `pg` on, whatever their frames (they were just filled). Returns how many, up to the
+    /// first that is not cached. (Last in the trait: modules are built against its order.)
+    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
+        (0..n).take_while(|&i| self.dirty_at(key, pg + i as u64) == Some(true)).count()
+    }
 }
 
 // ── errseq ────────────────────────────────────────────────────────────────────────────────────
@@ -203,6 +208,10 @@ pub struct Mapping { pub err: ErrSeq }
 /// At most this many mappings per mount hold an unreported error (enforced by the sweeper, never by `get`).
 pub const MAP_CAP: usize = 4096;
 
+/// Live mappings of all mounts (`/proc/f2fsstat` `filemaps`): what a drop forgets shows up here.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+pub fn live_mappings() -> usize { LIVE.load(Ordering::Relaxed) }
+
 /// The inodes of one mount that have a [`Mapping`].
 pub struct Mappings {
     m: Mutex<BTreeMap<u64, Arc<Mapping>>>,
@@ -218,10 +227,18 @@ impl Mappings {
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
         let mut g = self.m.lock();
         let base = self.gen.load(Ordering::Acquire);
-        g.entry(ino.0).or_insert_with(|| Arc::new(Mapping { err: ErrSeq::with_base(base) })).clone()
+        g.entry(ino.0).or_insert_with(|| {
+            LIVE.fetch_add(1, Ordering::Relaxed);
+            Arc::new(Mapping { err: ErrSeq::with_base(base) })
+        }).clone()
     }
     pub fn peek(&self, ino: Ino) -> Option<Arc<Mapping>> { self.m.lock().get(&ino.0).cloned() }
-    fn dropped(&self, m: &Mapping) { self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
+    /// Forget every mapping (the mount is gone).
+    pub fn clear(&self) {
+        let old = core::mem::take(&mut *self.m.lock());
+        for m in old.values() { self.dropped(m); }
+    }
+    fn dropped(&self, m: &Mapping) { LIVE.fetch_sub(1, Ordering::Relaxed); self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
     pub fn forget(&self, ino: Ino) {
         if let Some(m) = self.m.lock().remove(&ino.0) { self.dropped(&m); }
     }
@@ -242,6 +259,10 @@ impl Mappings {
         if v.try_reserve_exact(g.len()).is_ok() { v.extend(g.keys().copied()); }
         v
     }
+}
+
+impl Drop for Mappings {
+    fn drop(&mut self) { self.clear(); }
 }
 
 // ── context ───────────────────────────────────────────────────────────────────────────────────
@@ -526,6 +547,47 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     Ok(n - left)
 }
 
+/// New whole pages written as one run by a memory-backed file.
+const WRITE_RUN: usize = 16;
+
+/// Whole new pages (`Memory`, all past the old end) filled from the caller's bytes as one run: one reservation, one publication
+/// and one dirty pass for up to `WRITE_RUN` pages. Returns the pages that are cached AND dirty; 0 or fewer than asked for: the
+/// caller goes on page by page, which also handles every error (no memory, a faulting source, a page someone else made).
+fn write_run(fm: &Fm, key: u64, pg: u64, src: *const u8, want: usize) -> usize {
+    let st = fm.store;
+    // The source is touched before any page is reserved. A source that maps this very range of the file finds its pages made here
+    // (or no file there yet) instead of waiting for a fill of our own.
+    for i in 0..want {
+        let mut b = 0u8;
+        if st.copy_from(&mut b, unsafe { src.add(i * PG) }, 1) != 0 { return 0; }
+    }
+    if !st.make_room(want, true) { return 0; }
+    let Some((token, n)) = st.begin_fill(key, pg, want) else { return 0 };
+    let (base, got) = st.alloc_run(n);
+    if got < n { st.abort_fill(key, token, pg + got as u64, n - got); }
+    if got == 0 { return 0; }
+    st.critical(true);
+    let ptr = st.page_ptr(base);
+    // SAFETY: `got` contiguous frames that are ours until published or freed.
+    let left = st.copy_from(ptr, src, got * PG);
+    let whole = (got * PG - left.min(got * PG)) / PG;
+    if whole < got {
+        // Only whole pages are published: the rest of a frame holds whatever was there before.
+        st.abort_fill(key, token, pg + whole as u64, got - whole);
+        st.free_run(base + whole * PG, got - whole);
+    }
+    let mut done = 0;
+    if whole != 0 {
+        st.flush(ptr, whole * PG);
+        let mut frames = [0usize; WRITE_RUN];
+        for (i, f) in frames[..whole].iter_mut().enumerate() { *f = base + i * PG; }
+        st.end_fill(key, token, pg, &frames[..whole], whole * PG);
+        done = st.dirty_run(key, pg, whole);
+    }
+    st.critical(false);
+    done
+}
+
 fn write_cached(fm: &Fm, ino: Ino, key: u64, cx: &Cx, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
     let st = fm.store;
     let mem = fm.policy == WritePolicy::Memory;
@@ -548,8 +610,16 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
     let mut cur = pos;
     let mut size = old_size;
     while cur < end {
-        let pg = cur / PAGE;
         let poff = (cur % PAGE) as usize;
+        let run = ((end - cur) as usize / PG).min(WRITE_RUN);
+        if mem && poff == 0 && run > 1 && cur >= old_size {
+            let upto = size.max(cur + (run * PG) as u64);
+            if upto > size { st.set_size(key, upto); size = upto; }
+            let done = write_run(fm, key, cur / PAGE, unsafe { src.add((cur - pos) as usize) }, run);
+            cur += (done * PG) as u64;
+            if done == run { continue; }
+        }
+        let pg = cur / PAGE;
         let n = (PG - poff).min((end - cur) as usize);
         // The cache must know the file is long enough before a page past the old end is filled.
         let upto = size.max(cur + n as u64);

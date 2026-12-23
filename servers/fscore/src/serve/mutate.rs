@@ -302,7 +302,8 @@ impl Serve {
                 Ok(0)
             })(),
             VFS_SYMLINK => (|| {
-                let target = host.cstr(a(0));
+                // A copy: these bytes are the caller's, and the filesystem reads them while the directory is pinned.
+                let target = host.cstr(a(0)).to_vec();
                 let full = host.cstr(a(1));
                 if target.is_empty() { return Err(Wr::E(ENOENT)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
@@ -311,7 +312,7 @@ impl Serve {
                 let (sq, iq, ep) = self.seed_pre(p.ino, &name);
                 let g0 = self.ig_now(p.ino);
                 let pin = self.pin(&p)?;
-                let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
+                let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(&target), 0o777, cx);
                 drop(pin);
                 self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
@@ -368,18 +369,19 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
                 drop(pin);
-                self.inval_entry(p.ino, &name);
-                self.post_inode(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
-                // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
-                // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
-                let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
-                self.post_inode(host, child.ino, gc, vic);
-                // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
-                // filesystem call), unless any other invalidation or a create ran meanwhile (our three moved the counter by 3).
-                // The check is made under the bucket lock (dput_x), so a create of the name that seeded between
-                // our check and our insert cannot be overwritten by the negative.
-                let r = r.map(|_| ());
-                if r.is_ok() { self.dput_gone(host, p.ino, &name, was, Self::exp(host, self.neg_ttl()), ep); }
+                self.names_change(|| {
+                    self.inval_entry_in(p.ino, &name);
+                    self.post_inode_nc(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
+                    // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
+                    // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
+                    let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
+                    self.post_inode_nc(host, child.ino, gc, vic);
+                    // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
+                    // filesystem call), unless any other invalidation or a create ran meanwhile (our three moved the counter by
+                    // 3). The check is made under the bucket lock (dput_locked), so a create of the name that seeded between
+                    // our check and our insert cannot be overwritten by the negative.
+                    if r.is_ok() { self.dput_gone(host, p.ino, &name, was, Self::exp(host, self.neg_ttl()), ep); }
+                });
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -529,7 +531,8 @@ impl Serve {
                 let n = self.target(host, msg, c, cx, !fform, follow)?;
                 let want = host.cstr(a(1));
                 if want.len() > xattr::XATTR_NAME_MAX { return Err(Wr::E(ERANGE)); }
-                let (idx, suf) = xattr::split_name(want).ok_or(Wr::E(EOPNOTSUPP))?;
+                let want = want.to_vec(); // (read again while the inode is pinned)
+                let (idx, suf) = xattr::split_name(&want).ok_or(Wr::E(EOPNOTSUPP))?;
                 if let Err(e) = xattr::may_write_xattr(idx, &fm(&n.v), c, n.v.acl.as_ref().map(|x| &x[..])) { return Err(Wr::E(Errno(e.abs()))); }
                 let (ns, name): (XattrNs, &[u8]) = match idx {
                     xattr::IDX_USER => (XattrNs::User, suf),

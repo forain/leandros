@@ -55,8 +55,8 @@ const SHARDS: usize = 8;
 const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 
 /// `pos` is the description's own offset for the objects whose offset lives
-/// in neither the object nor its server: a directory's getdents cursor and a
-/// static RamFS file's read position (see the VFS's `desc_pos`). A tmpfs
+/// in neither the object nor its server: a directory's getdents cursor, the position of a
+/// static RamFS file, a block device, /dev/mem and the framebuffer (see the VFS's `desc_pos`). A tmpfs
 /// file has its own description table (`TMP_OFDS`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
 /// `dev`: of a device, the node it was opened through; `name`: that node's path where the kind of the device does not tell it
@@ -425,6 +425,12 @@ pub fn release(id: u32) {
 /// state must reach the other holders' copies of it.
 pub fn shared(id: u32) -> bool {
     with_slot(id, |e| e.refs > 1).unwrap_or(false)
+}
+
+/// How many fds and in-flight copies name `id`; 0 for id 0 or a dead id.
+pub fn refs(id: u32) -> u32 {
+    let Some((i, g)) = split(id) else { return 0 };
+    OFDS.lock().s.get(i).map_or(0, |e| if e.gen == g { e.refs as u32 } else { 0 })
 }
 
 /// The description's offset (see `Slot::pos`); None for id 0 or a dead id.

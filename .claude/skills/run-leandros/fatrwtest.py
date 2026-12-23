@@ -7,6 +7,8 @@ there. After a remount the guest compares, after the shutdown the host does: eve
 the tools exist, pass fsck.fat -n / fsck.exfat -n. One volume is not unmounted: the guest is killed after an fsync, the synced file must
 be complete and fsck may find lost clusters only. Without fat.rw=1 nothing changes: suite `fatro`.
 
+FATRW_MODULE=1 (set by fatmodtest.py): the kernel has the driver as a module.
+
 Usage: LEANDROS_RUN_ID=<id> fatrwtest.py [x86_64|aarch64]
 """
 import base64
@@ -159,6 +161,9 @@ def main():
             check(f"{n}: same files after a new mount ({len(h1)})", len(h1) > 270 and hashes(a) == h1)
             errs = re.findall(r"^ERR .*$", o, re.M)
             check(f"{n}: full volume, then the same files again", not errs and hashes(b) == h1 and "RO=0" in o and "UM=0" in o, "; ".join(errs) or o[-300:])
+        if os.environ.get("FATRW_MODULE"):  # fatmodtest.py: the writer was fat.ko, and it can go after the last mount
+            o = run("grep '^fat ' /proc/modules | cut -d' ' -f1,5; kmodctl rmmod fat; echo RM=$?")
+            check("fat.ko served the mounts and unloads", "fat Live" in o and "RM=0" in o, o[-200:])
         run("mkdir -p /mnt/a /mnt/b; mount -t vfat -o rw %s /mnt/a; mount -t exfat -o rw %s /mnt/b" % (dev["cut32"], dev["cutx"]))
         o = run("for m in /mnt/a /mnt/b; do head -c 500000 /dev/urandom > $m/synced.bin; sync; sha256sum $m/synced.bin; "
                 "for i in 1 2 3 4 5 6 7 8 9; do head -c 60000 /dev/urandom > $m/unsynced$i; done; rm $m/HELLO.TXT; done; echo CUT", 300)

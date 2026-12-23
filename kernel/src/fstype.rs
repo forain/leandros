@@ -246,7 +246,7 @@ fn serve_finalize(m: &ServeMnt, range: Option<(u64, u64)>) {
 }
 
 /// Finish the detached mounts nothing holds any more (every filesystem). Sleepable callers only.
-pub(crate) fn reap_detached() { fscore::detach::reap(); }
+pub(crate) fn reap_detached() { fscore::detach::reap(); crate::loopdisk::reap(); }
 
 fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
     let r = match fscore::serve::get(port) {
@@ -518,7 +518,7 @@ fn remote_flusher() -> ! {
 }
 
 /// Run `f` with interrupts masked, as a syscall runs (file-system code expects it; a kernel thread starts with them on).
-fn masked<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn masked<R>(f: impl FnOnce() -> R) -> R {
     extern "C" {
         fn arch_interrupt_save() -> usize;
         fn arch_interrupt_restore(flags: usize);
@@ -576,6 +576,11 @@ fn finalizable() -> Vec<Arc<fscore::serve::Serve>> {
         .collect()
 }
 
+/// The block device the mount on `port` is on.
+fn dev_of_port(port: u32) -> Option<usize> {
+    MOUNTS.lock().iter().find(|m| m.port == port).map_or_else(|| fscore::detach::dev_of(port), |m| m.dev)
+}
+
 struct FinMount(Arc<fscore::serve::Serve>);
 impl fscore::syncer::FinalJob for FinMount {
     fn name(&self) -> alloc::string::String { alloc::format!("{}@{}", self.0.info.name, self.0.pfx()) }
@@ -590,13 +595,26 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
     let t0 = sched::monotonic_ns();
     let left = || fscore::syncer::FINALIZE_LIMIT_NS.saturating_sub(sched::monotonic_ns().saturating_sub(t0));
     while fscore::detach::finalizing() && left() > fscore::syncer::FINALIZE_LIMIT_NS / 2 { sched::kthread::msleep(5); }
-    let jobs: Vec<Arc<dyn fscore::syncer::FinalJob>> = finalizable().into_iter().map(|sv| Arc::new(FinMount(sv)) as Arc<dyn fscore::syncer::FinalJob>).collect();
+    // What is mounted from loop devices first, one after the other from the newest on: its last writes go to files of the others.
+    let mut out = Vec::new();
+    let loops = crate::loopdisk::newest_first();
+    let on = |sv: &fscore::serve::Serve| dev_of_port(sv.port()).filter(|d| loops.contains(d));
+    for &d in &loops {
+        if f2fs_server::dev_mounted(d) { f2fs_server::shutdown_on(Some(d)); }
+        out.extend(finalize_now(finalizable().into_iter().filter(|sv| on(sv) == Some(d)).collect(), left()));
+    }
+    out.extend(finalize_now(finalizable().into_iter().filter(|sv| on(sv).is_none()).collect(), left()));
+    out
+}
+
+fn finalize_now(mounts: Vec<Arc<fscore::serve::Serve>>, limit: u64) -> Vec<(alloc::string::String, fscore::syncer::Outcome)> {
+    let jobs: Vec<Arc<dyn fscore::syncer::FinalJob>> = mounts.into_iter().map(|sv| Arc::new(FinMount(sv)) as Arc<dyn fscore::syncer::FinalJob>).collect();
     if jobs.is_empty() { return Vec::new(); }
     fscore::syncer::finalize_all(
         jobs,
         &|body| sched::kthread::spawn("fs-final", body).map(|t| alloc::boxed::Box::new(move |ns| t.join_timeout(ns)) as fscore::syncer::Waiter),
         &|| sched::monotonic_ns(),
-        left(),
+        limit,
     )
 }
 

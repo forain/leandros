@@ -23,6 +23,7 @@ fn task_exit_cleanup(pid: u32) {
     ipc::port::release_by_owner(pid);
     evdev_server::release_pid(pid);
     vfs_server::mnt::callctx_exit(pid);
+    crate::loopdisk::task_gone(pid);
 }
 
 /// The main entry point for the kernel's init task.
@@ -266,7 +267,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
-        describe: |i| drivers::blkdev::describe(i).map(|d| vfs_server::block::DiskInfo {
+        // (Not a mounted loop device: that has its node.)
+        describe: |i| drivers::blkdev::describe(i).filter(|d| d.class != "loop").map(|d| vfs_server::block::DiskInfo {
             name: d.name,
             nlen: d.nlen,
             parent: d.parent,
@@ -296,6 +298,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
             (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
+        mounted_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
+            drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
+                && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+        }),
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
             Ok(b) => drivers::blkdev::write_block(i, blk, b),
@@ -311,6 +317,20 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
         io_merges: |i| drivers::blkdev::io_write_merges(i),
+        io_discards: |i| drivers::blkdev::io_discards(i),
+        discard_info: |i| drivers::blkdev::discard_info(i),
+        discard: |i, off, len, allowed| {
+            use drivers::blockdev::{BlkErr, RawWriteErr as E};
+            match drivers::blkdev::raw_discard(i, off, len, allowed) {
+                Ok(()) => 0,
+                Err(E::Io(BlkErr::Unsupported)) => -95,
+                Err(E::ReadOnly | E::Io(BlkErr::ReadOnly)) => -1,
+                Err(E::Fenced) => -16,
+                Err(E::Unaligned | E::OutOfRange) => -22,
+                Err(E::NoDevice | E::Io(BlkErr::NoDevice)) => -6,
+                Err(_) => -5,
+            }
+        },
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
@@ -375,6 +395,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
+        let _ = write!(w, "usb_dev {}\n", usb::device_count());
+        crate::kmod::exports::usb_counts(w);
+        let (ctxs, objs, handles) = drivers::drm_device_interface::obj_counts();
+        let _ = write!(w, "gpu_ctx {}\ngpu_bo {}\ngpu_handle {}\n", ctxs, objs, handles);
+    });
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd

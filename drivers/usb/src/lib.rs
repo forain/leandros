@@ -409,6 +409,8 @@ pub fn controller_ports(index: usize) -> Option<(u8, bool)> {
     Some(xhci::root_hub_shape(&hc))
 }
 
+pub fn device_count() -> usize { DEVICES.lock().len() }
+
 pub fn devices() -> Vec<UsbDeviceInfo> {
     DEVICES.lock().clone()
 }

@@ -36,9 +36,18 @@ pub const F2FS_WB: usize = 13;
 pub const BLK_BATCH: usize = 14;
 /// A copy from user memory with a lock held (`sched::uaccess::copy_raw_nofault`) meets an absent page.
 pub const UACCESS: usize = 15;
-pub const NSITES: usize = 16;
+/// f2fs: a read of a metadata block fails (an I/O error), on the volume mounted last under /mnt/.
+pub const F2FS_META: usize = 16;
+/// f2fs: a read of a file's data block fails (an I/O error), same volume.
+pub const F2FS_DATA: usize = 17;
+/// f2fs journal replay at mount: a write home, or the flush after them, fails (an I/O error), same volume.
+pub const F2FS_HOME: usize = 18;
+/// f2fs: the checksum of an inode read from the disk does not match, same volume.
+pub const F2FS_ICSUM: usize = 19;
+pub const NSITES: usize = 20;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"uaccess"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"uaccess",
+                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 
