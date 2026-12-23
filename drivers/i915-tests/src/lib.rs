@@ -83,6 +83,11 @@ mod hpdpipe_tests;
 #[cfg(test)]
 mod dp_irq_tests;
 
+#[path = "../../src/i915/ctxslots.rs"]
+pub mod ctxslots;
+#[cfg(test)]
+mod ctxslots_tests;
+
 #[cfg(test)]
 mod g3_tests {
     use super::softcs::*;

@@ -142,14 +142,17 @@ pub fn host_capable(cap: u32) -> bool { kmod_kapi::nv::host_capable(cap) }
 pub mod sched {
     pub use kmod_kapi::sched::monotonic_ns;
     pub fn current_pid() -> u32 { kmod_kapi::sys_common::current_pid() }
+    pub fn current_euid() -> u32 { kmod_kapi::nv::current_euid() }
     pub mod kthread {
         pub use kmod_kapi::sched::kthread::{msleep, spawn};
         pub fn sleep_ns(ns: u64) { kmod_kapi::sys_common::sleep_until(super::monotonic_ns().saturating_add(ns)) }
         /// The module is permanent: its threads never stop.
         pub fn should_stop() -> bool { false }
     }
+    pub mod signal { pub use kmod_kapi::nv::fatal_signal_pending; }
     pub mod ksync {
         pub use kmod_kapi::ksync::{KSemaphore, KSpinLock};
+        pub use kmod_kapi::nv::{must_finish_begin, must_finish_end};
         pub struct KMutex<T>(kmod_kapi::ksync::KMutex<T>);
         impl<T> KMutex<T> {
             pub const fn new(v: T) -> Self { Self(kmod_kapi::ksync::KMutex::new("gpu", v)) }

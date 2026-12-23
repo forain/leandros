@@ -58,6 +58,26 @@ fn rgb_fb(g: &BTreeMap<u32, Fb>, token: u32) -> Result<&Fb, DriverError> {
 }
 
 static FBS: Mutex<BTreeMap<u32, Fb>> = Mutex::new(BTreeMap::new());
+
+/// A reference on a framebuffer's BO for a caller that waits for the BO or
+/// copies it after it let go of `FBS`. A kill of the process waits for it.
+struct Held(u32);
+
+impl Held {
+    /// None: the BO is gone (object ids are never reused).
+    fn get(obj: u32) -> Option<Held> {
+        sched::ksync::must_finish_begin();
+        if dri::v3d_scanout_ref_obj(obj) { return Some(Held(obj)); }
+        sched::ksync::must_finish_end();
+        None
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        dri::v3d_scanout_unref(self.0);
+        sched::ksync::must_finish_end();
+    }
+}
 static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
 static SINK: AtomicPtr<Sink> = AtomicPtr::new(core::ptr::null_mut());
 static WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
@@ -145,6 +165,7 @@ fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErro
         (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
     };
     if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
+    let _held = Held::get(obj).ok_or(DriverError::NotFound)?;
     let (t0, v0) = (sched::monotonic_ns(), crate::hvs_plane::ksync_now());
     let waited = dri::v3d_scanout_wait(obj, 200_000_000);
     crate::hvs_plane::stats::record_fence_wait(sched::monotonic_ns().wrapping_sub(t0));
@@ -249,24 +270,25 @@ fn pk_ov_zpos(crtc: usize, idx: usize) -> u32 { if crtc == 0 { crate::pi_kms::ov
 static PIKMS_OVL: gpu_kms::KmsOverlay = gpu_kms::KmsOverlay { count: pk_ov_count, set: pk_ov_set, check: pk_ov_check, zpos: pk_ov_zpos };
 static PIKMS_OVL_STAGE: gpu_kms::KmsOverlayStage = gpu_kms::KmsOverlayStage { stage: pk_ov_stage, show: pk_ov_show, drop: pk_ov_drop };
 
-/// (phys, pitch, width, height) of a cursor image source; the GPU's last job on its BO retires first.
-fn pk_cur_img(src: &gpu_kms::KmsCursorSrc) -> Option<(u64, u32, u32, u32)> {
+/// (phys, pitch, width, height) of a cursor image source, and what keeps it until it is copied; the GPU's last job on its BO retires first.
+fn pk_cur_img(src: &gpu_kms::KmsCursorSrc) -> Option<(u64, u32, u32, u32, Option<Held>)> {
     if src.token != 0 {
         let (obj, phys, pitch, w, h) = {
             let g = FBS.lock();
             let fb = rgb_fb(&g, src.token).ok()?;
             (fb.obj, fb.phys, fb.pitch, fb.w, fb.h)
         };
+        let held = Held::get(obj)?;
         if !dri::v3d_scanout_wait(obj, 50_000_000) { return None; }
-        Some((phys, pitch, w, h))
-    } else { Some((src.phys, src.pitch, src.width, src.height)) }
+        Some((phys, pitch, w, h, Some(held)))
+    } else { Some((src.phys, src.pitch, src.width, src.height, None)) }
 }
 fn pk_cur_set(src: &gpu_kms::KmsCursorSrc, x: i32, y: i32) -> bool {
-    let Some((phys, pitch, w, h)) = pk_cur_img(src) else { return false };
+    let Some((phys, pitch, w, h, _held)) = pk_cur_img(src) else { return false };
     w == h && crate::pi_kms::cursor_set(phys, pitch, w, x, y)
 }
 fn pkb_cur_set(src: &gpu_kms::KmsCursorSrc, x: i32, y: i32) -> bool {
-    let Some((phys, pitch, w, h)) = pk_cur_img(src) else { return false };
+    let Some((phys, pitch, w, h, _held)) = pk_cur_img(src) else { return false };
     w == h && crate::pi_kms::crtcb::cursor_set(phys, pitch, w, x, y)
 }
 fn pkb_cur_move(x: i32, y: i32) { crate::pi_kms::crtcb::cursor_move(x, y) }
@@ -477,6 +499,7 @@ fn present(token: u32, src_x: u32, src_y: u32, _rects: Option<&[(i32, i32, i32, 
     };
     let sink = sink().ok_or(DriverError::NotFound)?;
     if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
+    let _held = Held::get(obj).ok_or(DriverError::NotFound)?;
     // The GPU writes the BO behind the CPU's back: copy only once its last job retired.
     let (t0, v0) = (sched::monotonic_ns(), crate::hvs_plane::ksync_now());
     let waited = dri::v3d_scanout_wait(obj, 200_000_000);

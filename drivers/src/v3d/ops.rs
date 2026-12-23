@@ -103,10 +103,12 @@ fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) ->
         }
         reap();
         let now = kenv::sched::monotonic_ns();
-        if now - t0 > 2_000_000_000 || kenv::queue_wait(now + 1_000_000) {
+        let late = now - t0 > 2_000_000_000;
+        if late || kenv::queue_wait(now + 1_000_000) {
             for &o in job.bos.iter() { kenv::bo_unref(o); }
             mmu::ctx_release(job.ctx);
-            return Err(DriverError::Busy);
+            // Given up early: EINTR, and libdrm submits again.
+            return Err(if late { DriverError::Busy } else { DriverError::Errno(4) });
         }
     };
     for &h in out { kenv::syncobj_install(h, open_id, fence); }
