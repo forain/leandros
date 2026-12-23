@@ -20,6 +20,7 @@ unsafe fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] {
 
 
 mod common;
+pub(crate) fn virt_to_phys_for_test(va: usize) -> u64 { common::kapi_virt_to_phys(va) }
 mod core_;
 mod pci;
 mod irq;
@@ -123,6 +124,7 @@ const _: sys::SndRegisterFn = kapi_snd_register;
 const _: sys::NetdevKickFn = kapi_netdev_kick_from_irq;
 const _: sys::PmRegisterFn = kapi_pm_register;
 const _: sys::PmRegister2Fn = kapi_pm_register2;
+const _: sys::CanSleepFn = kapi_fatal_signal_pending;
 const _: sys::VirtToPhysFn = kapi_virt_to_phys;
 const _: sys::CanSleepFn = kapi_can_sleep;
 const _: sys::YieldFn = kapi_must_finish_begin;
@@ -430,6 +432,7 @@ ksymtab! {
     sym!("kapi_msi_set_masked", kapi_msi_set_masked),
     sym!("kapi_current_tgid", kapi_current_tgid),
     sym!("kapi_current_euid", kapi_current_euid),
+    sym!("kapi_fatal_signal_pending", kapi_fatal_signal_pending),
     sym!("kapi_host_capable", kapi_host_capable),
     sym!("kapi_exe_path", kapi_exe_path),
     sym!("kapi_must_finish_begin", kapi_must_finish_begin),

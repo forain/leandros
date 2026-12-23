@@ -80,6 +80,7 @@ pub(crate) fn default_terminates(sig: u32) -> bool {
 }
 
 // Signal numbers used for default-terminate calculation.
+const SIGBUS:  u32 = 7;
 const SIGSEGV: u32 = 11;
 const SIGCHLD: u32 = 17;
 
@@ -196,10 +197,11 @@ pub fn stop_or_exit_pending() -> bool {
 pub(crate) fn sig_work_locked(rq: &super::runqueue::RunQueue, pid: super::task::Pid) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
     if t.stop_pending || t.saved_sigmask.is_some() { return true; }
-    if t.signal_pending & !t.signal_mask != 0 { return true; }
+    let blocked = t.blocked_signals();
+    if t.signal_pending & !blocked != 0 { return true; }
     match rq.find_pid(t.tgid) {
         Some(l) => {
-            (l.shared_signal_pending & !t.signal_mask) != 0
+            (l.shared_signal_pending & !blocked) != 0
                 || (l.group_exit_owner != 0 && l.group_exit_owner != pid)
         }
         None => false,
@@ -284,7 +286,7 @@ pub(crate) fn has_deliverable_signal_locked(
     // return to user space — so it is genuinely deliverable and must not be
     // slept through.
     let shared = rq.find_pid(t.tgid).map(|l| l.shared_signal_pending).unwrap_or(0);
-    let mut unmasked = (t.signal_pending | shared) & !t.signal_mask;
+    let mut unmasked = (t.signal_pending | shared) & !t.blocked_signals();
     if unmasked == 0 { return false; }
     let leader = rq.find_pid(t.tgid);
     while unmasked != 0 {
@@ -472,7 +474,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
     // all-signals-block window reaches the reactor thread once it re-unblocks.
     {
         let mut rq = super::RUN_QUEUE.lock();
-        let (tgid, mask) = match rq.find_pid(pid) { Some(t) => (t.tgid, t.signal_mask), None => return };
+        let (tgid, mask) = match rq.find_pid(pid) { Some(t) => (t.tgid, t.blocked_signals()), None => return };
         // Lane loginhang: another thread is tearing this group down (exit_group
         // or a non-leader exec) and deferred this one while it was inside the
         // kernel holding a sleeping lock (`GroupKillStep::Deferred`). It has
@@ -572,14 +574,14 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 // the temporary mask it goes straight back.
                 let saved = rq.get(idx).and_then(|t| t.saved_sigmask);
                 let unmasked = match rq.get(idx) {
-                    Some(t) => t.signal_pending & !t.signal_mask,
+                    Some(t) => t.signal_pending & !t.blocked_signals(),
                     None => return,
                 };
                 if unmasked == 0 {
                     if let Some(m) = saved {
                         // The restored mask may unblock something: keep the
                         // hint set, the next return re-evaluates.
-                        if let Some(t) = rq.get_mut(idx) { t.signal_mask = m; t.saved_sigmask = None; t.sig_kick(); }
+                        if let Some(t) = rq.get_mut(idx) { t.set_signal_mask(m); t.saved_sigmask = None; t.sig_kick(); }
                     } else if !sig_work_locked(&rq, pid) {
                         // Nothing left, in this very hold: where a syscall
                         // return clears the hint (see "Signal fast path").
@@ -735,7 +737,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                     if action.get_flags() & SA_NODEFER == 0 {
                         if let Some(idx) = rq.find_pid_idx(pid) {
                             if let Some(t) = rq.get_mut(idx) {
-                                t.signal_mask |= (1u64 << (sig - 1)) | action.mask;
+                                t.set_signal_mask(t.signal_mask | (1u64 << (sig - 1)) | action.mask);
                             }
                         }
                     }
@@ -1146,6 +1148,21 @@ pub fn fatal_signal_pending() -> bool {
     false
 }
 
+/// The calling process ends as soon as this thread is back in user space: [`fatal_signal_pending`], or a signal it can take now
+/// whose action is the default one and ends the process (Linux's `complete_signal` makes a SIGKILL of that at once, so its
+/// `fatal_signal_pending` is true for a Ctrl-C too), or another thread runs execve.
+pub fn ending_signal_pending() -> bool {
+    if !has_deliverable_signal() { return fatal_signal_pending(); }
+    if fatal_signal_pending() { return true; }
+    let pid = super::current_pid();
+    let rq = super::RUN_QUEUE.lock();
+    if super::group_exiting_locked(&rq, pid) { return true; }
+    let Some(t) = rq.find_pid(pid) else { return true };
+    let Some(l) = rq.find_pid(t.tgid) else { return true };
+    let set = (t.signal_pending | l.shared_signal_pending) & !t.signal_mask;
+    (1..=64u32).any(|s| set & (1u64 << (s - 1)) != 0 && l.signal_actions[s as usize - 1].handler == 0 && default_terminates(s))
+}
+
 /// SIGCHLD to the parent of process `tgid` for a stop/continue, honouring
 /// the parent's SA_NOCLDSTOP. Runs with no locks held.
 pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::task::Pid,
@@ -1191,10 +1208,14 @@ pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::ta
 /// The payload overwrites any earlier pending instance of the same signal:
 /// a fault's `si_addr` is what the handler is about to inspect, and a stale
 /// `kill(2)` payload for the same number would misdirect it.
+///
+/// A SIGBUS of a process that is about to end is dropped: the read of the page may have failed only because the signal that ends
+/// the process stopped the wait for it, and that signal is the one to report (Linux's `fault_signal_pending`).
 pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
     if sig == 0 || sig > 64 { return false; }
     let pid = super::current_pid();
     if pid == 0 { return false; }
+    if sig == SIGBUS && ending_signal_pending() { return true; }
     let bit = 1u64 << (sig - 1);
     let mut rq = super::RUN_QUEUE.lock();
     let (tgid, mask) = match rq.find_pid(pid) {
@@ -1314,7 +1335,8 @@ pub fn sys_sigaction(signum: u32, act_ptr: usize, oldact_ptr: usize) -> isize {
             // action is legal, only changing it is not.
             if is_unblockable {
                 ret = -22;
-            } else if let Some(new) = new {
+            } else if let Some(mut new) = new {
+                new.mask &= !UNBLOCKABLE; // as Linux: reported back without them
                 leader.signal_actions[idx] = new;
             }
         }
@@ -1408,14 +1430,13 @@ pub fn sys_sigprocmask(how: usize, set_ptr: usize, oldset_ptr: usize) -> isize {
         };
         old_mask = t.signal_mask;
         if let Some(set) = set {
-            // Silently drop SIGKILL/SIGSTOP from anything that would *add* to
-            // the blocked set, exactly as Linux's `sigprocmask` does — the call
-            // still succeeds, those two bits just never take. Unblocking needs
-            // no filtering: clearing a bit that can never be set is a no-op.
+            // `set_signal_mask` silently drops SIGKILL/SIGSTOP, exactly as
+            // Linux's `sigprocmask` does — the call still succeeds, those two
+            // bits just never take.
             match how {
-                SIG_BLOCK   => t.signal_mask |= set & !UNBLOCKABLE,
-                SIG_UNBLOCK => t.signal_mask &= !set,
-                SIG_SETMASK => t.signal_mask = set & !UNBLOCKABLE,
+                SIG_BLOCK   => t.set_signal_mask(old_mask | set),
+                SIG_UNBLOCK => t.set_signal_mask(old_mask & !set),
+                SIG_SETMASK => t.set_signal_mask(set),
                 _           => ret = -22, // EINVAL — mask left unchanged
             }
             // An unblock can make a pending (or leader-parked) signal
@@ -1849,7 +1870,7 @@ mod aarch64 {
             let mut rq = super::super::RUN_QUEUE.lock();
             if let Some(idx) = rq.find_pid_idx(pid) {
                 if let Some(t) = rq.get_mut(idx) {
-                    t.signal_mask = saved_mask;
+                    t.set_signal_mask(saved_mask);
                     t.sig_kick();
                 }
             }
@@ -2174,7 +2195,7 @@ mod x86_64 {
             let mut rq = super::super::RUN_QUEUE.lock();
             if let Some(idx) = rq.find_pid_idx(pid) {
                 if let Some(t) = rq.get_mut(idx) {
-                    t.signal_mask = saved_mask;
+                    t.set_signal_mask(saved_mask);
                     t.sig_kick();
                 }
             }

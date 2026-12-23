@@ -808,6 +808,7 @@ pub mod sys {
         pub fn kapi_msi_set_masked(owner: KmodId, key: u64, masked: u32) -> i32;
         pub fn kapi_current_tgid() -> u32;
         pub fn kapi_current_euid() -> u32;
+        pub fn kapi_fatal_signal_pending() -> bool;
         pub fn kapi_host_capable(cap: u32) -> bool;
         pub fn kapi_exe_path(buf: *mut u8, cap: usize) -> isize;
         pub fn kapi_must_finish_begin();

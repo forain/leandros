@@ -408,7 +408,7 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
             .map_or(false, |x| is_tun_kind(x.kind) && x.name[..name_len(&x.name)] == nm[..n]))?
     };
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), CAP_NET_ADMIN) { return Some(-1); }
-    let mut new_addr: Option<([u8; 4], u8)> = None;
+    let mut new_addr: Option<Vec<([u8; 4], u8)>> = None;
     {
         let mut v = VIFS.lock();
         let x = v[sid as usize].as_mut()?;
@@ -422,10 +422,13 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
                 let a = [ifr[20], ifr[21], ifr[22], ifr[23]];
                 if cmd == 0x8916 && u16::from_ne_bytes([ifr[16], ifr[17]]) != 2 { return Some(-97); }
                 let cur = x.addrs.first().copied().unwrap_or(([0; 4], 24));
-                let new = if cmd == 0x8916 { (a, cur.1) } else { (cur.0, u32::from_be_bytes(a).leading_ones() as u8) };
+                let new = if cmd == 0x8916 { crate::addrcheck::v4_addr(a).map(|a| (a, cur.1)) }
+                          else { crate::addrcheck::v4_mask(a).map(|p| (cur.0, p)) };
+                let new = match new { Ok(n) => n, Err(e) => return Some(-e) };
                 x.addrs.clear();
-                x.addrs.push(new);
-                new_addr = Some(new);
+                // 0.0.0.0 takes the address away (Linux inet_insert_ifa).
+                if cmd != 0x8916 || a != [0; 4] { x.addrs.push(new); }
+                new_addr = Some(x.addrs.clone());
             }
             0x8922 => { // SIFMTU
                 let m = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
@@ -435,15 +438,8 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
             _ => return Some(-95),
         }
     }
-    if let Some((a, p)) = new_addr {
-        // VIFS released: stack lock alone.
-        if let Some(s) = stack_for(sid).as_mut() {
-            s.interface.update_ip_addrs(|v| {
-                v.clear();
-                let _ = v.push(IpCidr::new(IpAddress::v4(a[0], a[1], a[2], a[3]), p));
-            });
-        }
-    }
+    // VIFS released: stack lock alone.
+    if let Some(a) = new_addr { sync_addrs(sid, &a); }
     drivers::netdev::kick();
     crate::nlsock::poll_notify(); // NEWLINK / NEWADDR / DELADDR before the ioctl returns
     Some(0)
@@ -870,7 +866,7 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
             }
             if let Some(m) = mac {
                 if let Some(s) = stack_for(sid).as_mut() {
-                    s.interface.set_hardware_addr(HardwareAddress::Ethernet(EthernetAddress(m)));
+                    let _ = s.interface.set_hardware_addr(HardwareAddress::Ethernet(EthernetAddress(m)));
                 }
             }
             if let Some(m) = master {
@@ -894,6 +890,8 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
         RtOp::NewVeth { name, mtu, mac, up, master, peer } => veth_create(ns, name, mtu, mac, up, master, peer),
         RtOp::NewBridge { name, mtu, mac, up, opts } => bridge_create(ns, name, mtu, mac, up, opts),
         RtOp::DelLink { index } => veth_delete(ns, index),
+        // Linux takes an address of 0.0.0.0 and keeps nothing (__inet_insert_ifa).
+        RtOp::AddAddr { index, addr: [0, 0, 0, 0], .. } => if sid_by_ifindex(ns, index).is_some() { 0 } else { 19 },
         RtOp::AddAddr { index, addr, prefix, excl } => {
             let (sid, addrs);
             {

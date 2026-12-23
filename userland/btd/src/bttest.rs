@@ -66,6 +66,8 @@ fn respond(pkt: &[u8]) -> Vec<Vec<u8>> {
         }
         op::CREATE_CONN => alloc::vec![cs(o), with_pad(ev::CONN_COMPLETE, &[0, h[0], h[1]], &[1, 0])],
         op::AUTH_REQUESTED => alloc::vec![cs(o), with_pad(ev::LINK_KEY_REQUEST, &[], &[])],
+        op::LINK_KEY_REPLY => alloc::vec![cc(o, &[0]), hci::event(ev::AUTH_COMPLETE, &[0, h[0], h[1]])],
+        op::READ_ENC_KEY_SIZE => alloc::vec![cc(o, &[0, h[0], h[1], 16])],
         op::LINK_KEY_NEG_REPLY => alloc::vec![cc(o, &[0]), with_pad(ev::IO_CAP_REQUEST, &[], &[])],
         op::IO_CAP_REPLY => alloc::vec![cc(o, &[0]), with_pad(ev::IO_CAP_RESPONSE, &[], &[3, 0, 4]),
                                         with_pad(ev::USER_CONFIRM_REQUEST, &[], &[0x40, 0xe2, 1, 0])],
@@ -256,6 +258,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         let mut seen = false;
         let r = bt.devices(Msg::Scan { secs: 1 }, aop::SCAN, |d| seen |= d.addr == pad && d.name == "LeandrOS Test Pad");
         check("scan_finds_pad", r.is_ok() && seen, "");
+        // Only a PAIR request pairs: an input channel to an unpaired device is refused.
+        let r = bt.connect(pad, 0x0011);
+        check("unpaired_connect_refused", r == Err(btd::client::Error::Status(btd::status::AUTH_FAILED)) && read_file(KEYS).is_empty(), "");
         let r = bt.pair(pad);
         let file = read_file(KEYS);
         check("pair_ssp_stores_key", r.is_ok() && contains(&file, b"06:05:04:03:02:01 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5 4 LeandrOS Test Pad"), "");

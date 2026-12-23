@@ -37,6 +37,8 @@ pub fn realtime_ns() -> u64 { unsafe { sys::kapi_realtime_ns() } }
 pub fn tsc_khz() -> u64 { unsafe { sys::kapi_tsc_khz() } }
 pub fn current_tgid() -> u32 { unsafe { sys::kapi_current_tgid() } }
 pub fn current_euid() -> u32 { unsafe { sys::kapi_current_euid() } }
+/// A SIGKILL is pending or the process is ending: a long loop in the kernel gives up.
+pub fn fatal_signal_pending() -> bool { unsafe { sys::kapi_fatal_signal_pending() } }
 pub fn host_capable(cap: u32) -> bool { unsafe { sys::kapi_host_capable(cap) } }
 pub fn exe_path() -> Option<String> {
     let mut b = [0u8; 256];

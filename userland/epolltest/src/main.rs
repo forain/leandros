@@ -129,6 +129,9 @@ extern "C" {
     pub fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     pub fn close(fd: i32) -> i32;
     pub fn exit(status: i32) -> !;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
+    fn _exit(code: c_int) -> !;
 
     pub fn pipe2(fildes: *mut c_int, flags: c_int) -> c_int;
     pub fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
@@ -262,13 +265,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_oneshot_rearm_warm() { failures += 1; }
     if !test_foreign_add_does_not_widen() { failures += 1; }
     if !test_eventfd_semaphore() { failures += 1; }
+    if !test_epoll_closed_under_calls() { failures += 1; }
     if !test_unix_listener_close_resets_pending() { failures += 1; }
     if !test_nested_inner_add_while_away() { failures += 1; }
     if !test_alternating_instances_cached() { failures += 1; }
 
     failures += share::share_main();
 
-    write_summary(27 + share::SHARE_CHECKS, failures);
+    write_summary(28 + share::SHARE_CHECKS, failures);
     puts(b"--- epolltest done ---\n\0".as_ptr());
     failures
 }
@@ -1489,6 +1493,68 @@ unsafe fn test_eventfd_semaphore() -> bool {
     close(sem); close(plain); close(ep);
     report(name, ok)
 }
+
+/// Threads wait on and change an epoll instance while it is closed and made again. Another process has instances of its own
+/// all the time: they report its registrations and nothing else.
+unsafe fn test_epoll_closed_under_calls() -> bool {
+    let name = b"epoll_closed_under_calls\0";
+    let other = fork();
+    if other == 0 {
+        for k in 0..20_000u64 {
+            let ep = epoll_create1(0);
+            let mut fds = [0 as c_int; 6];
+            let mut out: [epoll_event; 8] = core::mem::zeroed();
+            if ep < 0 || epoll_wait(ep, out.as_mut_ptr(), 8, 0) != 0 { _exit(2); }
+            for (i, f) in fds.iter_mut().enumerate() {
+                *f = syscall(nr::EVENTFD2, 1i64, 0i64) as c_int;
+                let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { u64: 0x7000 + k * 8 + i as u64 } };
+                if *f < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, *f, &mut ev) != 0 { _exit(3); }
+            }
+            let n = epoll_wait(ep, out.as_mut_ptr(), 8, 0);
+            if n != 6 { _exit(4); }
+            for e in &out[..6] { let d = e.data; if d.u64 < 0x7000 + k * 8 || d.u64 >= 0x7006 + k * 8 { _exit(5); } }
+            for f in fds { close(f); }
+            close(ep);
+        }
+        _exit(0);
+    }
+    UNDER_STOP.store(false, SeqCst);
+    let e = syscall(nr::EVENTFD2, 1i64, 0i64) as c_int;
+    UNDER_FDS[1].store(e, SeqCst);
+    let mut th = [core::ptr::null_mut() as pthread_t; 3];
+    for t in th.iter_mut() { if pthread_create(t, core::ptr::null(), use_closed_epoll, core::ptr::null_mut()) != 0 { return report(name, false); } }
+    let mut st = 0;
+    while waitpid(other, &mut st, 1 /* WNOHANG */) == 0 {
+        for _ in 0..200 {
+            let ep = epoll_create1(0);
+            UNDER_FDS[0].store(ep, SeqCst);
+            close(ep);
+        }
+    }
+    UNDER_STOP.store(true, SeqCst);
+    let mut bad = 0;
+    for t in th { let mut r = core::ptr::null_mut(); pthread_join(t, &mut r); bad += r as usize; }
+    close(e);
+    report(name, st == 0 && bad == 0)
+}
+extern "C" fn use_closed_epoll(_: *mut c_void) -> *mut c_void {
+    let mut bad = 0usize;
+    while !UNDER_STOP.load(SeqCst) {
+        let (ep, e) = (UNDER_FDS[0].load(SeqCst), UNDER_FDS[1].load(SeqCst));
+        unsafe {
+            let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { u64: 0x55 } };
+            epoll_ctl(ep, EPOLL_CTL_ADD, e, &mut ev);
+            let mut out: [epoll_event; 8] = core::mem::zeroed();
+            let n = epoll_wait(ep, out.as_mut_ptr(), 8, 0);
+            for x in &out[..n.max(0) as usize] { let d = x.data; if d.u64 != 0x55 { bad += 1; } }
+        }
+    }
+    bad as *mut c_void
+}
+
+use core::sync::atomic::Ordering::SeqCst;
+static UNDER_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static UNDER_FDS: [core::sync::atomic::AtomicI32; 2] = [const { core::sync::atomic::AtomicI32::new(-1) }; 2];
 
 unsafe fn test_foreign_add_does_not_widen() -> bool {
     let name = b"foreign_add_does_not_widen\0";

@@ -2,7 +2,7 @@
 //! (design: instsetup-design.md section 2.2), the in-process password hash and the live-session
 //! keyboard apply. Pure logic where possible so `--self-test-setup` can drive it.
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 #[allow(dead_code)]
@@ -50,11 +50,15 @@ impl SetupArgs {
     }
 }
 
-/// `$XDG_RUNTIME_DIR/leandros-installer` (0700), fallback `/tmp/leandros-installer-<uid>`.
+/// `$XDG_RUNTIME_DIR/leandros-installer` (0700); without it `/run/leandros-installer` for root, `/tmp/leandros-installer-<uid>`
+/// for a user.
 pub fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) if !d.is_empty() => PathBuf::from(d).join("leandros-installer"),
-        _ => PathBuf::from(format!("/tmp/leandros-installer-{}", unsafe { libc::geteuid() })),
+        _ => match unsafe { libc::geteuid() } {
+            0 => PathBuf::from("/run/leandros-installer"),
+            uid => PathBuf::from(format!("/tmp/leandros-installer-{uid}")),
+        },
     }
 }
 
@@ -77,6 +81,11 @@ pub fn write_hash_file(hash: &str) -> Result<PathBuf, String> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    // It may have been there: a real directory of ours that nobody else can enter, or nothing is written.
+    let m = std::fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(format!("{}: not a private directory", dir.display()));
+    }
     let p = hash_file_path();
     let _ = std::fs::remove_file(&p);
     let mut f = std::fs::OpenOptions::new()

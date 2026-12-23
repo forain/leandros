@@ -9,6 +9,9 @@ extern crate alloc;
 
 #[path = "../../src/vifsel.rs"]
 mod vifsel;
+#[path = "../../src/addrcheck.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub mod addrcheck;
 #[path = "../../src/rxpolicy.rs"]
 pub mod rxpolicy;
 #[path = "../../src/dhcp6time.rs"]
@@ -41,6 +44,8 @@ mod tests;
 mod rxcheck_tests;
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod addrcheck_tests;
 #[cfg(test)]
 mod latestack_tests;
 #[cfg(test)]

@@ -220,6 +220,7 @@ fn reap(ns: u16) -> bool {
     let _r = REAP.lock();
     if GONE[ns as usize / 64].fetch_and(!bit, Ordering::AcqRel) & bit == 0 { return false; }
     crate::nfnl::forget(ns);
+    crate::tundev::ns_gone(ns);
     let Some(st) = NETNS.lock().remove(&ns) else { return false };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();

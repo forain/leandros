@@ -11,6 +11,7 @@ mod procnet;
 pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;
+mod addrcheck;
 mod nlsock;
 pub mod packet;
 mod pktring;
@@ -209,6 +210,12 @@ pub const SOCK_SEQPACKET: usize = 5;
 /// cannot accept, and it checks the type *before* the address, so even a bound
 /// AF_UNIX SOCK_DGRAM socket gets EOPNOTSUPP.
 const EOPNOTSUPP: i32 = 95;
+
+const TCP_ULP: usize = 31;
+const SO_BINDTODEVICE: usize = 25;
+const SO_ATTACH_FILTER: usize = 26;
+const SO_MARK: usize = 36;
+const SO_BINDTOIFINDEX: usize = 62;
 
 pub const IPPROTO_ICMP: usize = 1;
 pub const IPPROTO_ICMPV6: usize = 58;
@@ -4552,7 +4559,7 @@ pub fn net_daemon() -> ! {
                             // (Wi-Fi learns its own from the firmware).
                             if let Some(mac) = nif.mac() {
                                 let hw = HardwareAddress::Ethernet(EthernetAddress(mac));
-                                if s.interface.hardware_addr() != hw { s.interface.set_hardware_addr(hw); }
+                                if s.interface.hardware_addr() != hw { let _ = s.interface.set_hardware_addr(hw); }
                             }
                             dhcp_socket.reset();
                             iface::note_dhcp_restart(nif.id);
@@ -6876,7 +6883,6 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         }
         SockState::IcmpUnbound => {
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
-            if len < 8 { return err_reply(-22); }
             let dest_ip = match icmp_dest(sock_domain, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             // Bind smoltcp's filter to whatever ident the caller already put in its
             // own ICMP header (bytes 4..6), rather than picking one ourselves and
@@ -6891,6 +6897,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     d
                 }
             };
+            if !icmp_sendable(sock_domain, sock_is_raw, &data) { return err_reply(-22); }
             let ident = u16::from_be_bytes([data[4], data[5]]);
             drop(tbls);
 
@@ -6954,7 +6961,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         SockState::IcmpBound { socket_handle, sid } => {
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
             let dest_ip = match icmp_dest(sock_domain, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
-            let data = match kdata {
+            let mut data = match kdata {
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
@@ -6963,6 +6970,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     d
                 }
             };
+            if !icmp_sendable(sock_domain, sock_is_raw, &data) { return err_reply(-22); }
             drop(tbls);
 
             // A raw ICMPv6 socket was bound on the default route's stack at socket(); a destination on another
@@ -7028,6 +7036,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let socket = s.socket_set.get_mut::<icmp::Socket>(socket_handle);
             let ttl = sock_opts(ofd).ttl;
             socket.set_hop_limit(if ttl != 0 { Some(ttl) } else { None });
+            // A ping socket's requests carry its own identifier (Linux
+            // ping_v4_push_pending_frames), the one its answers are found by.
+            if let icmp::Endpoint::Ident(id) = socket.endpoint() { data[4..6].copy_from_slice(&id.to_be_bytes()); }
             let r = socket.send_slice(&data, dest_ip);
             drop(stack);
             drivers::netdev::kick();
@@ -8191,6 +8202,13 @@ fn udp_dgram_limit(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize) -> usiz
 }
 /// Largest ICMP message, header included, a ping or raw ICMP socket sends:
 /// the IPv4 total length less its header, or IPV6_MAXPLEN.
+/// May this ICMP message leave through a socket of `domain`? A whole header;
+/// and from a ping socket an echo request (Linux ping_common_sendmsg,
+/// ping_supported; extended echo is not implemented). Any type from a raw one.
+fn icmp_sendable(domain: usize, raw: bool, d: &[u8]) -> bool {
+    d.len() >= 8 && (raw || (d[0] == if domain == AF_INET6 { 128 } else { 8 } && d[1] == 0))
+}
+
 fn icmp_max_len(domain: usize) -> usize { if domain == AF_INET6 { 65535 } else { 65515 } }
 const MSG_TRUNC: i32 = 0x20;
 
@@ -9024,22 +9042,19 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
     ok_reply()
 }
 
-/// setsockopt was a bare `ok_reply()` for every option, and stays that way for
-/// every option but these: SO_KEEPALIVE and TCP_NODELAY/KEEPIDLE/KEEPINTVL/
+/// setsockopt. Implemented: SO_KEEPALIVE and TCP_NODELAY/KEEPIDLE/KEEPINTVL/
 /// KEEPCNT are stored per description and applied to the smoltcp socket
 /// (`SockOpts`), and SO_REUSEADDR is recorded, because bind()
 /// consults it to decide whether a port still in TIME_WAIT may be taken.
 /// Without that, adding TIME_WAIT would *break* the very restart it models —
 /// Linux lets a server with SO_REUSEADDR rebind its port immediately.
 ///
-/// Everything else keeps answering success. Unlike getsockopt (where a bogus
-/// success makes the caller read an unwritten buffer — the zbus SO_PEERPIDFD
-/// trap), a setsockopt that quietly ignores an option it does not implement
-/// only loses a tuning knob, and turning those into ENOPROTOOPT would be an
-/// unrelated behaviour change.
+/// Every other option gets its answer from the table in `abi_noop`
+/// (`not_implemented`): a hint is accepted without effect, an option whose
+/// caller relies on the effect is refused as by a Linux without the feature.
 fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                      optval_ptr: usize, optlen: usize) -> Message {
-    // Netlink: group membership is honoured, buffer sizes and the like are accepted and ignored.
+    // Netlink: group membership is honoured, the rest has its answer in `abi_noop`.
     if let Some(o) = nlsock::of(pid, fd) {
         if level == 270 && (optname == 1 || optname == 2) && optlen >= 4 {
             if let Some(g) = sched::uaccess::read_user::<u32>(optval_ptr) { return nlsock::membership(o, optname, g); }
@@ -9047,8 +9062,11 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         }
         if level == SOL_SOCKET as usize && optname == SO_PASSCRED && optlen >= 4 {
             if let Some(v) = sched::uaccess::read_user::<u32>(optval_ptr) { nlsock::set_passcred(o, v != 0); }
+            return ok_reply();
         }
-        return ok_reply();
+        // The programs that filter uevents in the socket (libudev) filter what they read again.
+        if level == SOL_SOCKET as usize && optname == SO_ATTACH_FILTER { return ok_reply(); }
+        return match abi_noop::sockopt(level, optname) { 0 => ok_reply(), e => err_reply(e) };
     }
     if let Some(o) = packet::of(pid, fd) {
         if let Some(r) = packet::setsockopt(o, pid, level, optname, optval_ptr, optlen) { return r; }
@@ -9198,8 +9216,8 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                     _ => return err_reply(-22),
                 }
             }
-            // Any other TCP option on a TCP socket stays an accepted no-op.
-            _ => return ok_reply(),
+            TCP_ULP if optlen < 1 => return err_reply(-22),
+            _ => return not_implemented(&e, level, optname),
         }
         set_sock_opts(e.ofd, o);
         // A connected TCP socket takes the change now. SOCK_TABLES is held
@@ -9222,7 +9240,45 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         }
         return ok_reply();
     }
-    ok_reply()
+    let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+    if level == SOL_SOCKET as usize {
+        match optname {
+            // As Linux: marking needs CAP_NET_ADMIN or CAP_NET_RAW over the network namespace.
+            SO_MARK => {
+                let owner = sched::ns::owner_userns(1, sched::ns::netns_of(pid));
+                if !sched::caps::ns_capable_in_of(pid, owner, sched::caps::CAP_NET_RAW)
+                    && !sched::caps::ns_capable_in_of(pid, owner, 12 /* CAP_NET_ADMIN */) { return err_reply(-1); }
+            }
+            // An empty name (or index 0) unbinds, which is how every socket is.
+            SO_BINDTODEVICE | SO_BINDTOIFINDEX => {
+                if optlen == 0 { return if optname == SO_BINDTODEVICE { ok_reply() } else { err_reply(-22) }; }
+                let first = if optname == SO_BINDTODEVICE { sched::uaccess::read_user::<u8>(optval_ptr).map(|b| b as u32) }
+                    else if optlen < 4 { return err_reply(-22) }
+                    else { sched::uaccess::read_user::<u32>(optval_ptr) };
+                match first { None => return err_reply(-14), Some(0) => return ok_reply(), Some(_) => {} }
+            }
+            _ => {}
+        }
+    }
+    not_implemented(&e, level, optname)
+}
+
+/// The answer to an option that no arm of setsockopt implements for this
+/// socket (`abi_noop`). A level the socket does not have is EOPNOTSUPP on
+/// AF_UNIX, which has no protocol setsockopt, and ENOPROTOOPT elsewhere.
+fn not_implemented(e: &SockEntry, level: usize, optname: usize) -> Message {
+    let unix = e.domain as usize == AF_UNIX;
+    let has_level = level == SOL_SOCKET as usize
+        || (is_inet(e.domain) && level == IPPROTO_IP)
+        || (e.domain as usize == AF_INET6 && level == IPPROTO_IPV6)
+        || (is_tcp_entry(e) && level == IPPROTO_TCP)
+        || (is_udp_entry(e) && level == SOL_UDP)
+        || (is_inet(e.domain) && e.sock_type as usize == SOCK_RAW && level == abi_noop::SOL_RAW);
+    match if has_level { abi_noop::sockopt(level, optname) }
+          else { abi_noop::sockopt_level(level, optname, if unix { -EOPNOTSUPP } else { -ENOPROTOOPT }) } {
+        0 => ok_reply(),
+        e => err_reply(e),
+    }
 }
 
 /// SO_SNDTIMEO (`send`) or SO_RCVTIMEO of socket `fd` in nanoseconds, 0 for
@@ -9242,14 +9298,15 @@ fn sock_entry(pid: u32, fd: usize) -> Option<SockEntry> {
 }
 
 /// setsockopt(IPPROTO_IP, ...): Linux's do_ip_setsockopt for the options a
-/// UDP program uses. Values are read before any lock is taken. Unknown IP
-/// options (and any on an AF_UNIX socket) stay accepted no-ops, as before.
+/// UDP program uses. Values are read before any lock is taken.
 /// setsockopt(IPPROTO_IPV6, ...): V6ONLY and the options the ICMPv6 and UDP
 /// paths honour. IPV6_UNICAST_HOPS and IPV6_TCLASS share the `ttl` / `tos`
 /// fields with their IPv4 twins: an AF_INET6 socket uses one set.
 fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen: usize) -> Message {
     let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
-    if e.domain as usize != AF_INET6 { return if optname == IPV6_V6ONLY { err_reply(-ENOPROTOOPT) } else { ok_reply() }; }
+    if e.domain as usize != AF_INET6 {
+        return if optname == IPV6_V6ONLY { err_reply(-ENOPROTOOPT) } else { not_implemented(&e, IPPROTO_IPV6, optname) };
+    }
     match optname {
         MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | MCAST_JOIN_SOURCE_GROUP | MCAST_LEAVE_SOURCE_GROUP
         | MCAST_BLOCK_SOURCE | MCAST_UNBLOCK_SOURCE => return mcast_group_req(&e, true, optname, optval_ptr, optlen),
@@ -9318,7 +9375,7 @@ fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optle
         },
         // Sticky pktinfo (source address / interface choice) is accepted, not used.
         IPV6_PKTINFO => if optlen < 20 { return err_reply(-22) },
-        _ => return ok_reply(),
+        _ => return not_implemented(&e, IPPROTO_IPV6, optname),
     }
     set_sock_opts(e.ofd, o);
     ok_reply()
@@ -9344,7 +9401,7 @@ fn icmp6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optl
 
 fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen: usize) -> Message {
     let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
-    if e.domain as usize != AF_INET { return ok_reply(); }
+    if e.domain as usize != AF_INET { return not_implemented(&e, IPPROTO_IP, optname); }
     // Most IP options take an int, or a single byte (Linux: optlen 1..3).
     let int_val = || -> Result<i32, i32> {
         if optlen >= 4 { sched::uaccess::read_user::<i32>(optval_ptr).ok_or(-14) }
@@ -9471,7 +9528,7 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
             return match mcast::msfilter_set(e.ofd, mcast::m4(group), addr, 0, fmode == 1, &srcs) {
                 Ok(()) => ok_reply(), Err(x) => err_reply(x) };
         }
-        _ => return ok_reply(),
+        _ => return not_implemented(&e, IPPROTO_IP, optname),
     }
     set_sock_opts(e.ofd, o);
     ok_reply()
@@ -9843,6 +9900,12 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             if optval_ptr != 0 && !wr_user(optval_ptr, a) { return err_reply(-14); }
             if optlen_ptr != 0 && !wr_user(optlen_ptr, 4u32) { return err_reply(-14); }
             return ok_reply();
+        }
+        // TCP_ULP with no protocol attached: an empty name, as Linux.
+        if level == IPPROTO_TCP && optname == TCP_ULP && is_tcp_entry(&e) {
+            let Some(len) = sched::uaccess::read_user::<i32>(optlen_ptr) else { return err_reply(-14) };
+            if len < 0 { return err_reply(-22); }
+            return if wr_user(optlen_ptr, 0u32) { ok_reply() } else { err_reply(-14) };
         }
         // TCP_INFO: Linux's `struct tcp_info` prefix (104 bytes: through
         // total_retrans). Only the state and a few plausible constants are

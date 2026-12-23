@@ -12,7 +12,7 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FILES="drivers/src/drm_device_interface.rs drivers/src/drm/device.rs drivers/src/framebuffer.rs drivers/src/kms.rs kernel/src/iostat.rs kernel/src/ktest.rs kernel/src/main.rs servers/drm/src"
 # lock calls (not lines) per file at VG1b
 # (case lookups, not associative arrays: build-all runs under bash 3.2 on macOS)
-exp_sync() { case "$1" in drivers/src/drm_device_interface.rs) echo 22;; *) echo 0;; esac; }
+exp_sync() { case "$1" in drivers/src/drm_device_interface.rs) echo 20;; *) echo 0;; esac; }
 exp_held() { case "$1" in
   drivers/src/drm_device_interface.rs) echo 10;; drivers/src/drm/device.rs) echo 2;;
   drivers/src/framebuffer.rs) echo 2;; kernel/src/ktest.rs) echo 1;; *) echo 0;; esac; }

@@ -28,6 +28,7 @@ mod sys;
 mod root;
 mod rlimits;
 mod hardening;
+mod sticky;
 
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;

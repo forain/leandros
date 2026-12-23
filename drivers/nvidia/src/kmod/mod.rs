@@ -117,8 +117,7 @@ pub mod drivers {
 }
 
 pub mod mm {
-    pub use kmod_kapi::mm::{phys_to_virt, pageref};
-    pub fn virt_to_phys(v: usize) -> usize { kmod_kapi::mm::virt_to_phys(v) }
+    pub use kmod_kapi::mm::{phys_to_virt, virt_to_phys_range, pageref};
     pub mod kva {
         pub use kmod_kapi::mm::kva::{ioremap, CacheMode};
         fn code(m: CacheMode) -> u32 { match m { CacheMode::Uncached => 0, CacheMode::WriteCombining => 1, CacheMode::WriteBack => 2 } }
