@@ -9,6 +9,7 @@
 //!
 //! Symlinks below it work as on Linux: an absolute one leads to the caller's root, `..` stays in the caller's namespace, and the
 //! flags of the mount a path ends on count. Files that exist in only one of the trees tell where a call went.
+//! A link of another user in a sticky directory is not followed as the last component (on Linux with fs.protected_symlinks=1).
 //! `exectest outdir [dir]`; needs root (or a user namespace) and /proc.
 
 use super::*;
@@ -50,6 +51,8 @@ mod nr {
 
 static mut FAILS: c_int = 0;
 static mut DIR: [u8; 64] = [0; 64];
+/// There are links of another user (no such user in a namespace with one).
+static mut STICKY: bool = false;
 
 /// The concatenation of `parts` (each up to a NUL), NUL-terminated.
 struct P([u8; 1024]);
@@ -132,6 +135,16 @@ unsafe fn test_links(case: &[u8], own: u8, proc: bool, up: Option<u8>) {
     // A mount that is gone has nothing above it. One that is still there has, on Linux.
     let r = first(&below(proc, b"u/who"), false);
     check(&[case, how, b"_dotdot_link_stays_inside"], up.map_or(r != b'H' as i64, |c| r == c as i64), r);
+    if STICKY {
+        for how2 in [false, true] {
+            let r = first(&below(proc, b"st/l"), how2);
+            check(&[case, how, b"_sticky_link_of_another_user", if how2 { b"_openat2" } else { b"" }], r == -13, r);
+        }
+        let r = first(&below(proc, b"st/own"), false);
+        check(&[case, how, b"_sticky_link_of_dir_owner"], r == b'M' as i64, r);
+        let r = first(&below(proc, b"st/up/f"), false);
+        check(&[case, how, b"_sticky_link_on_the_way"], r == b'M' as i64, r);
+    }
     if own == b'H' { return; }
     let r = first(&below(proc, b"a/h"), false);
     check(&[case, how, b"_first_root_not_seen"], r == -(ENOENT as i64), r);
@@ -433,6 +446,16 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
         for (t, l) in [(&mark(b"", b""), b"a".as_slice()), (&mark(b"", b"/who"), b"w"), (&mark(b"", b"/new"), b"n"), (&up, b"u"), (&P::new(&[b"../x"]), b"e"), (&P::new(&[b"cov/f"]), b"lc"), (&P::new(&[b"/proc/self/fd/9/lo"]), b"lo")] {
             ok &= symlink(t.p(), P::new(&[d, b"/s/d/", l]).p()) == 0;
         }
+        let st = P::new(&[d, b"/s/d/st"]);
+        ok &= mkdir(st.p(), 0o755) == 0 && syscall(nr::FCHMODAT, AT_FDCWD, st.p(), 0o1777i64) == 0;
+        STICKY = true;
+        for (t, l) in [(b"../f\0".as_slice(), b"/l".as_slice()), (b"../f\0", b"/own"), (b"..\0", b"/up")] {
+            let l = P::new(&[&st.0, l]);
+            ok &= symlink(t.as_ptr(), l.p()) == 0;
+            if t.len() == 3 || l.0.iter().take_while(|&&c| c != 0).last() == Some(&b'l') {
+                STICKY &= syscall(nr::FCHOWNAT, AT_FDCWD, l.p(), 1000i64, 1000i64, 0x100i64) == 0;
+            }
+        }
         check(&[b"outdir_files"], ok, 0);
         if ok {
             other_ns();
@@ -449,7 +472,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
             check(&[b"outdir_first_root_untouched"], left == 0, left);
         }
         f += FAILS;
-        for l in [b"a".as_slice(), b"w", b"n", b"u", b"e", b"f", b"g", b"lc", b"lo", b"sc", b"cov/f", b"ro/f"] { unlink(P::new(&[d, b"/s/d/", l]).p()); }
+        for l in [b"a".as_slice(), b"w", b"n", b"u", b"e", b"f", b"g", b"lc", b"lo", b"sc", b"cov/f", b"ro/f", b"st/l", b"st/own", b"st/up"] { unlink(P::new(&[d, b"/s/d/", l]).p()); }
         unlink(P::new(&[d, b"/s/x"]).p());
         for r in roots.iter().rev() {
             for n in [b"/who".as_slice(), b"/c", b"/h"] { unlink(mark(&r.0, n).p()); }
@@ -461,7 +484,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
                 for c in q.0[k..i].iter_mut() { *c = 0; }
             }
         }
-        for x in [b"/s/d/cov".as_slice(), b"/s/d/ro", b"/r/pd", b"/r/j/proc", b"/r/j", b"/r/proc", b"/r/out", b"/r/old", b"/r", b"/m", b"/s/d", b"/s", b""] { rmdir(P::new(&[d, x]).p()); }
+        for x in [b"/s/d/st".as_slice(), b"/s/d/cov", b"/s/d/ro", b"/r/pd", b"/r/j/proc", b"/r/j", b"/r/proc", b"/r/out", b"/r/old", b"/r", b"/m", b"/s/d", b"/s", b""] { rmdir(P::new(&[d, x]).p()); }
         if only.is_some() { break; }
     }
     puts(if f == 0 { b"EXECTEST OUTDIR: PASS\0".as_ptr() } else { b"EXECTEST OUTDIR: FAIL\0".as_ptr() });
