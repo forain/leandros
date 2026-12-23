@@ -5857,13 +5857,14 @@ pub(crate) fn sync_all() {
 
 /// sys_ftruncate(fd, length) — set tmpfs file size.
 fn sys_ftruncate(fd: usize, length: usize) -> isize {
+    if (length as isize) < 0 { return -22; } // EINVAL, before the descriptor is looked at (Linux)
     on_file(fd, |pid, file| ftruncate_on(pid, fd, file, length))
 }
 
 fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isize {
     // RLIMIT_FSIZE: growing a file past it is SIGXFSZ + EFBIG (Linux
     // inode_newsize_ok). Only regular files have a size to limit.
-    if (length as isize) >= 0 && file.regular_flags().is_some() && file.allows(true) {
+    if file.regular_flags().is_some() && file.allows(true) {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && length as u64 > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -24042,12 +24043,13 @@ fn renameat_once(olddirfd: usize, old_path_ptr: usize,
 
 /// sys_truncate(path_ptr, length) — set a file's size by path.
 fn sys_truncate(path_ptr: usize, length: usize) -> isize {
+    if (length as isize) < 0 { return -22; } // EINVAL, before the path is looked at (Linux)
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
     let pid = current_pid();
     let own = proc_own_file_fd(path.ns_bytes());
     let path = if own.is_some() { match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e } } else { path };
     // A file of a daemon or a network server is not opened for it: the server is asked for the new size alone.
-    if own.is_none() && (length as isize) >= 0 {
+    if own.is_none() {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         let limit = if lim == sched::task::RLIM_INFINITY { u64::MAX } else { lim };
         let rep = vfs::handle(&make_vfs_msg(vfs::VFS_TRUNCATE, &[path.ptr() as u64, length as u64, limit]), pid);
