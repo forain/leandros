@@ -17190,7 +17190,7 @@ fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {
 /// Validation is `fscore::range::falloc_validate` (Linux `vfs_fallocate` order: EBADF, EPERM on an
 /// immutable/append-only inode, EOPNOTSUPP/EINVAL on the mode bits, EINVAL on the range, EISDIR,
 /// EFBIG). tmpfs implements `0`, `KEEP_SIZE` and `PUNCH_HOLE|KEEP_SIZE` (everything else is
-/// EOPNOTSUPP, as Linux tmpfs answers); a mounted volume is asked in chunks of 8 MiB and decides
+/// EOPNOTSUPP, as Linux tmpfs answers); a mounted volume is asked in chunks of 8 MiB (`falloc_step`) and decides
 /// the rest itself (f2fs: reservation, punch, zero).
 ///
 /// tmpfs really allocates: every page of the range becomes a charged frame
@@ -17271,15 +17271,13 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
             ok_reply()
         }
         VnodeKind::MountedFile { port, file_id } => {
-            // Chunks of 8 MiB: the volume holds its lock for one chunk at a time. A failure
+            // In chunks: the volume holds its lock for one chunk at a time. A failure
             // after the first chunk keeps what was done, as Linux does.
-            const CHUNK: usize = 8 << 20;
             let mut at = offset;
             while at < end {
                 // The caller holds the file, so a SIGKILL waits for this call: it ends between two chunks.
                 if at != offset && sched::signal::fatal_signal_pending() { return err_reply(-4); }
-                // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
-                let n = (((at + CHUNK) & !4095).min(end)) - at;
+                let n = rg::falloc_step(mode, at as u64, end as u64) as usize;
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_FALLOCATE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());

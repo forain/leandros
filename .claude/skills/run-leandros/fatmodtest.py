@@ -162,6 +162,8 @@ def main():
         check("both types listed while loaded", "vfat" in o.split("Live", 1)[-1] and "exfat" in o.split("Live", 1)[-1], "")
         o = run("kmodctl rmmod fat; echo BUSY_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; echo B_END")
         check("rmmod is EBUSY while mounted, module stays Live", re.search(r"BUSY_RC=[1-9]", o) is not None and "fat Live" in o, o.strip()[-160:])
+        o = run("mount -o remount,ro /mnt/x; echo RO_RC=$?; mount -o remount,rw /mnt/x; echo RW_RC=$?; cat /mnt/x/Long\\ Name.bin > /dev/null; echo RD_RC=$?")
+        check("remount of a module's mount: ro works, rw is refused, the files stay readable", "RO_RC=0" in o and re.search(r"RW_RC=[1-9]", o) is not None and "RD_RC=0" in o, o.strip()[-200:])
         run("umount /mnt/x")
         o = run(f"mount -t vfat -o ro {fdev} /mnt/x; echo M_RC=$?; /bin/fsmodhold fd /mnt/x/Long\\ Name.bin > /tmp/hold-fd 2>&1 & HK=$!; sleep 2; cat /tmp/hold-fd; "
                 "kmodctl rmmod fat; echo EB_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; umount /mnt/x; echo UM_RC=$?; /bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; "
