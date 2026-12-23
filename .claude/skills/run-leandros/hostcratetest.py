@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""hostcratetest - `cargo test` on the host of the crates that are also part of the system (lib/*, servers/*, userland/*).
+
+hostunittest.py has the stand-alone test crates (*-tests); these here are built for the system by every build, but their
+tests by none. A crate with a #[test] that is in none of the lists below fails, so a new one cannot be forgotten.
+Host only, no boot, x86_64 runs only (HOST_ARCH_ONLY in runtests.py). Needs dosfstools, exfatprogs, mtools and xfsprogs.
+Warnings are errors, as in every build.
+Usage: hostcratetest.py [arch] [crate directory ...]   (arch ignored; default: all but SLOW, which are commands of their
+       own in the default run; HOSTUNIT_TARGET_DIR for the build output, default target/host-crates)
+"""
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
+CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows a denied warning as an error
+
+# crate directory: more arguments for cargo test
+CRATES = {d: [] for d in (
+    "boot", "kvm", "lib/bt-host", "lib/ebpf-cgdev", "lib/fat-core", "lib/fscrc", "lib/hevcparse", "lib/instsetup", "lib/kmod-abi",
+    "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/netctl-abi", "lib/seccomp-bpf", "mm", "ports/sysbus", "servers/fscore",
+    "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
+    "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
+CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
+SLOW = {"lib/xfs-core": [], "lib/xfs-log": []}
+# Not run here, and why.
+NOT_HERE = {
+    "drivers": "does not link on the host; the crates drivers/*-tests include its files and run their tests",
+    "sched": "does not link on the host; sched/wedge-tests runs the tests of wedge.rs",
+    "userland/init": "built without std; userland/init/rootspec-tests runs the tests of rootspec.rs",
+    "servers/net": "does not link on the host; servers/net/host-tests includes its files",
+    "lib": "batpolicy.rs and shadowhash.rs: ports/sysbus and userland/shadowfix include them and run their tests",
+    "servers/net/vendor/smoltcp": "vendored", "userland/espctl/vendor/fatfs": "vendored",
+    "userland/sshd/vendor/russh": "vendored", "vendor/spin": "vendored",
+}
+
+
+def with_tests():
+    """Every crate directory with a #[test] in it, but for those of hostunittest.py."""
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=REPO, capture_output=True, text=True, errors="replace").stdout.split("\n")
+    dirs = {os.path.dirname(p) for p in git("ls-files", "*Cargo.toml") if p}
+    found = set()
+    for f in git("grep", "-lF", "#[test]", "--", "*.rs"):
+        d = os.path.dirname(f)
+        while d and d not in dirs:
+            d = os.path.dirname(d)
+        if d and not d.endswith("-tests") and d != "kernel/memtest":
+            found.add(d)
+    return found
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
+    bad = 0
+
+    def result(name, ok, n, text=""):
+        nonlocal bad
+        print(f"{'PASS' if ok else 'FAIL'} hostcrate_{name} ({n} passed)", flush=True)
+        if not ok:
+            bad += 1
+            print(text)
+
+    if not args:
+        known = {**CRATES, **SLOW, **NOT_HERE}
+        have = with_tests()
+        result("list", have and have <= set(known), len(have),
+               f"in no list of hostcratetest.py: {sorted(have - set(known)) or 'no crate found, not a git checkout?'}")
+    host = re.search(r"^host: (\S+)", subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True, errors="replace").stdout, re.M)[1]
+    target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-crates"))
+    # optimised, with the overflow and debug checks of a debug build: the XFS tests take minutes otherwise
+    env = {"CARGO_BUILD_WARNINGS": "deny", "CARGO_PROFILE_DEV_OPT_LEVEL": "2", **os.environ, "CARGO_UNSTABLE_WARNINGS": "true"}
+    for c in args or CRATES:
+        r = subprocess.run([CARGO, "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host, "--target-dir", target,
+                            *{**CRATES, **SLOW}.get(c, [])], cwd=REPO, env=env, capture_output=True, text=True, errors="replace")
+        n = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", r.stdout, re.M))
+        result(c.replace("/", "_"), r.returncode == 0 and n > 0, n, r.stdout[-2500:] + r.stderr[-3000:])
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

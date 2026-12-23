@@ -1,0 +1,13 @@
+# Host tests of how init reads root= from the command line (userland/init/src/rootspec.rs). Own workspace:
+#
+#   cd userland/init/rootspec-tests && cargo test
+[package]
+name = "rootspec-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
