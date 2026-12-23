@@ -575,6 +575,7 @@ SUITES = {
     "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
+    "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,

@@ -83,7 +83,11 @@ pub unsafe fn map_range(pgd_phys: *mut u64, virt: usize, phys: usize, size: usiz
 ///
 /// # Safety
 /// `pgd_phys` must point to a valid Level-0 page table.
+///
+/// False also for a user page outside the user half: the table indexes below
+/// keep only 48 bits of the address.
 pub unsafe fn map_4k(pgd_phys: *mut u64, virt: usize, phys: usize, flags: PageDescFlags) -> bool {
+    if virt >= mm::vmm::USER_VA_END && flags.contains(PageDescFlags::USER) { return false; }
     let pgd = mm::phys_to_virt(pgd_phys as usize) as *mut u64;
     let l0 = (virt >> 39) & 0x1FF;
     let l1 = (virt >> 30) & 0x1FF;
