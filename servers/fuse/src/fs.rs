@@ -31,7 +31,7 @@ const O_APPEND: u32 = 0o2000;
 
 #[derive(Clone, Copy)]
 pub struct FuseCfg {
-    pub default_perms: bool, pub rdonly: bool, pub readdirplus: bool,
+    pub default_perms: bool, pub readdirplus: bool,
     /// Module build: only this (uid, gid) reaches the mount (no `allow_other`); the kernel enforces it at the Serve.
     pub owner: Option<(u32, u32)>,
 }
@@ -440,7 +440,6 @@ impl SuperOps for FuseFs {
     fn info(&self) -> FsInfo {
         let mut f = FsFeatures::REMOTE | FsFeatures::XATTR;
         if !self.cfg.default_perms { f |= FsFeatures::NOPERM; }
-        if self.cfg.rdonly { f |= FsFeatures::RDONLY; }
         FsInfo { magic: FUSE_MAGIC, name: "fuse", features: FsFeatures(f), wpolicy: WritePolicy::Through, blksize: 4096,
                  max_file: i64::MAX as u64, time_gran_ns: 1, name_max: NAME_MAX as u32 }
     }
@@ -952,7 +951,6 @@ impl FileOps for FuseFs {
     fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, cx: &Cx) -> R<u64> {
         if self.no_copy.load(Relaxed) { return Err(EOPNOTSUPP); }
         self.known(s)?; self.known(d)?;
-        if self.cfg.rdonly { return Err(EROFS); }
         self.flush_first(s)?;
         self.flush_first(d)?;
         let len = len.min(u32::MAX as u64 & !0xfff);
@@ -985,7 +983,6 @@ impl FileOps for FuseFs {
     }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
-        if self.cfg.rdonly { return Err(EROFS); }
         // Extending writers of a writeback-cache file serialise like i_rwsem (size read + write are one step).
         let _g = if self.wb_on() { Some(self.gate(ino)?) } else { None };
         let size = self.cur_size(ino)?;

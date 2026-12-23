@@ -219,6 +219,52 @@ def main():
         for tag in ("C_sda", "C_dup", "X_sda"): flags2(tag, set(), True, True)
         flags2("X_dup", {"noexec"}, False, True)
         check("second_mount_flags_done", "DONE5" in out5, out5.strip()[-200:] if "DONE5" not in out5 else "")
+        # Each mount is a mount of its own (card f2fs-double-mount-leftovers): the volume's device number in mountinfo, own
+        # flags, `ro` of the volume shown at both, files opened through one keep that one busy and not the other, and the
+        # flags of the one that stays survive the umount of the first.
+        rc, out4 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs -o nosuid,noexec /dev/{da} /mnt/dup; "
+                       "echo MIDEV $(grep -E ' /mnt/(sda|dup) ' /proc/self/mountinfo | cut -d' ' -f3 | sort -u | wc -l); "
+                       "opt() { grep \" $1 \" /proc/mounts | cut -d' ' -f4 | cut -d, -f1; }; "
+                       "mount -o remount,ro /mnt/sda; echo RO1 $(opt /mnt/sda) $(opt /mnt/dup); "
+                       "mount -o remount,rw /mnt/sda; echo RW1 $(opt /mnt/sda) $(opt /mnt/dup); echo z > /mnt/dup/own; echo RW1_WRITE=$?; "
+                       "exec 7< /mnt/dup/own; umount /mnt/dup; echo OPEN_DUP=$?; exec 7<&-; "
+                       "exec 7< /mnt/sda/own; umount /mnt/sda; echo OPEN_SDA=$?; exec 7<&-; "
+                       "printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/t; chmod 755 /mnt/sda/t; umount /mnt/sda; echo U4_RC=$?; "
+                       "/mnt/dup/t 2>/dev/null; echo NOEXEC_RC=$?; echo KEPT $(grep ' /mnt/dup ' /proc/mounts | grep -c nosuid); "
+                       f"umount /mnt/dup; echo U5_RC=$?; mount -t f2fs /dev/{da} /mnt/dup; /mnt/dup/t; echo EXEC_RC=$?; "
+                       "rm -f /mnt/dup/t /mnt/dup/own; umount /mnt/dup; echo DONE4", "120", timeout=200)
+        g4 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out4, re.M) or [None, ""])[1].strip()
+        check("double_mount_mountinfo_dev", g4("MIDEV") == "1", g4("MIDEV"))
+        check("double_mount_ro_shown_at_both", g4("RO1") == "ro ro" and g4("RW1") == "rw rw" and g4("RW1_WRITE") == "0",
+              f"{g4('RO1')!r} {g4('RW1')!r} {g4('RW1_WRITE')}")
+        check("double_mount_open_file_ebusy", g4("OPEN_DUP") not in ("", "0") and g4("OPEN_SDA") not in ("", "0") and g4("U4_RC") == "0",
+              f"{g4('OPEN_DUP')} {g4('OPEN_SDA')} {g4('U4_RC')}")
+        check("double_mount_flags_survive_promotion", g4("NOEXEC_RC") == "126" and g4("KEPT") == "1", f"{g4('NOEXEC_RC')} {g4('KEPT')}")
+        check("double_mount_flags_end_with_mount", g4("U5_RC") == "0" and g4("EXEC_RC") == "0" and "DONE4" in out4,
+              f"{g4('U5_RC')} {g4('EXEC_RC')} {out4.strip()[-200:] if 'DONE4' not in out4 else ''}")
+        # remount,ro is EBUSY while somebody can write, through either mount (Linux sb_prepare_remount_readonly): a file open for
+        # writing, a shared writable mapping, a deleted file in use; not for a reader. `f2fs_ro=force` goes read-only anyway.
+        rc, out5 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs /dev/{da} /mnt/dup; echo r > /mnt/sda/rd; "
+                       "opt() { grep \" $1 \" /proc/mounts | cut -d' ' -f4 | cut -d, -f1; }; R='mount -o remount,ro'; W='mount -o remount,rw'; "
+                       "exec 7>> /mnt/dup/wr; $R /mnt/sda; echo WR_A=$?; $R /mnt/dup; echo WR_B=$?; echo WR_STATE $(opt /mnt/sda); "
+                       "echo x >&7; echo WR_STILL=$?; $R,f2fs_ro=force /mnt/sda; echo FORCE=$?; echo FORCE_STATE $(opt /mnt/sda) $(opt /mnt/dup); "
+                       "echo y >&7; echo FORCE_WRITE=$?; exec 7>&-; $W /mnt/sda; "
+                       "$R,f2fs_ro=bogus /mnt/sda; echo BOGUS=$?; "
+                       "exec 7< /mnt/sda/rd; $R /mnt/sda; echo RD=$?; exec 7<&-; $W /mnt/sda; "
+                       "echo d > /mnt/sda/del; exec 7< /mnt/sda/del; rm /mnt/sda/del; $R /mnt/sda; echo DEL=$?; exec 7<&-; $R /mnt/sda; echo DEL_CLOSED=$?; $W /mnt/sda; "
+                       "/bin/pcachetest mmaphold /mnt/sda/mm MM 5 > /tmp/mm.out 2>&1 & sleep 2; $R /mnt/sda; echo MAP=$?; wait; $R /mnt/sda; echo MAP_GONE=$?; $W /mnt/sda; "
+                       "echo WRFILE $(cat /mnt/sda/wr); rm -f /mnt/sda/wr /mnt/sda/rd /mnt/sda/mm; umount /mnt/dup; umount /mnt/sda; echo DONE5", "120", timeout=200)
+        g5 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out5, re.M) or [None, ""])[1].strip()
+        bad = ("", "0")
+        check("remount_ro_open_writer_ebusy", g5("WR_A") not in bad and g5("WR_B") not in bad and g5("WR_STATE") == "rw" and g5("WR_STILL") == "0",
+              f"{g5('WR_A')} {g5('WR_B')} {g5('WR_STATE')} {g5('WR_STILL')}")
+        check("remount_ro_forced", g5("FORCE") == "0" and g5("FORCE_STATE") == "ro ro" and g5("FORCE_WRITE") not in bad and g5("WRFILE") == "x",
+              f"{g5('FORCE')} {g5('FORCE_STATE')!r} {g5('FORCE_WRITE')} {g5('WRFILE')!r}")
+        check("remount_ro_bad_option", g5("BOGUS") not in bad, g5("BOGUS"))
+        check("remount_ro_reader_ok", g5("RD") == "0", g5("RD"))
+        check("remount_ro_deleted_file_ebusy", g5("DEL") not in bad and g5("DEL_CLOSED") == "0", f"{g5('DEL')} {g5('DEL_CLOSED')}")
+        check("remount_ro_shared_mapping_ebusy", g5("MAP") not in bad and g5("MAP_GONE") == "0" and "DONE5" in out5,
+              f"{g5('MAP')} {g5('MAP_GONE')} {out5.strip()[-200:] if 'DONE5' not in out5 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)

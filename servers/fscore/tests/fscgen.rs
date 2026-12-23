@@ -7,9 +7,9 @@ use fscore::*;
 use ipc::Message;
 use std::sync::{Arc, Mutex};
 
-struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>> }
+struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>>, mounts: Mutex<Vec<&'static str>> }
 impl H {
-    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None) } }
+    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None), mounts: Mutex::new(vec![]) } }
     fn p(&self, s: &str) -> u64 { let mut v = self.paths.lock().unwrap(); v.push(s.as_bytes().to_vec()); v.len() as u64 }
 }
 impl Host for H {
@@ -21,6 +21,7 @@ impl Host for H {
     fn now_ns(&self) -> u64 { 0 }
     fn strict_links(&self) -> bool { false }
     fn redirect(&self, _: &[u8], _: &[u8]) {}
+    fn mounted_on(&self, p: &[u8]) -> bool { self.mounts.lock().unwrap().iter().any(|m| m.as_bytes() == p) }
 }
 
 struct T { sv: Arc<Serve>, fs: Arc<RamFs>, h: H }
@@ -174,4 +175,25 @@ fn a_missing_name_is_not_kept_at_its_first_hit() {
     }
     assert_eq!(t.stat("/c").err(), Some(-2));
     assert!(!t.sv.__test_lc_neg(root, b"c"));
+}
+
+/// A name with a mount on it stays, by the path the walk ends on; the checks Linux makes before have their own answers.
+#[test]
+fn a_mounted_on_name_is_busy() {
+    let t = T::new();
+    for d in ["/d", "/d/m", "/d/n"] { assert_eq!(t.op(VFS_MKDIR, &[d], &[0o755]), 0); }
+    assert_eq!(t.op(VFS_MKNOD, &["/d/f"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    assert_eq!(t.op(VFS_SYMLINK, &["d", "/l"], &[]), 0);
+    *t.h.mounts.lock().unwrap() = vec!["/d/m", "/d/f"];
+    for m in ["/d/m", "/l/m", "/d/n/../m"] {
+        assert_eq!(t.op(VFS_RMDIR, &[m], &[]), -16, "{m}");
+        assert_eq!(t.op(VFS_UNLINK, &[m], &[]), -21, "{m}");
+        assert_eq!(t.op(VFS_RENAME, &[m, "/d/x"], &[0]), -16, "{m}");
+        assert_eq!(t.op(VFS_RENAME, &["/d/n", m], &[0]), -16, "{m}");
+    }
+    assert_eq!(t.op(VFS_UNLINK, &["/l/f"], &[]), -16);
+    assert_eq!(t.op(VFS_RMDIR, &["/l/f"], &[]), -20);
+    t.h.mounts.lock().unwrap().clear();
+    assert_eq!(t.op(VFS_RENAME, &["/l/m", "/l/x"], &[0]), 0);
+    assert_eq!(t.op(VFS_UNLINK, &["/l/f"], &[]), 0);
 }

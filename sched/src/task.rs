@@ -606,6 +606,8 @@ pub struct Task {
     /// explicit `chroot(2)`. Storing it host-absolute lets the non-chrooted
     /// path skip every root-related step and behave exactly as before.
     pub root:     Option<alloc::sync::Arc<[u8]>>,
+    /// `crate::mount_ids_next` when `cwd` and when `root` was set: they cannot lie in a mount made later, whatever their path says.
+    pub fs_at:    (u64, u64),
     /// Set by the VFS around a dispatch whose paths were resolved in mount-namespace
     /// space: filesystems must not follow symlinks themselves (they fail closed).
     pub strict_links: bool,
@@ -997,6 +999,7 @@ impl Task {
             user_gs_base: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
+            fs_at: (0, 0),
             strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
@@ -1458,6 +1461,7 @@ impl Task {
             user_gs_base: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
+            fs_at: (0, 0),
             strict_links: false,
             exec_open: 0,
             exec_open_key: 0,

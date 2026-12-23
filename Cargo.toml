@@ -40,6 +40,7 @@ members = [
     "lib/ext4-core",
     "lib/nfs4",
     "lib/instsetup",
+    "lib/mntopts",
     "lib/kmod-abi",
     "lib/kmod-fs",
     "lib/seccomp-bpf",

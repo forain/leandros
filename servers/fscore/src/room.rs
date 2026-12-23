@@ -151,6 +151,7 @@ impl<V> Table<V> {
         }
     }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.flat.iter().map(|e| &e.1).chain(self.more.values()) }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> { self.flat.iter_mut().map(|e| &mut e.1).chain(self.more.values_mut()) }
     pub fn len(&self) -> usize { self.flat.len() + self.more.len() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 }

@@ -62,9 +62,9 @@ const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 /// `dev`: of a device, the node it was opened through; `name`: that node's path where the kind of the device does not tell it
 /// (a node made by mknod; boxed twice to keep the slot small).
 #[derive(Clone)]
-struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>> }
+struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>>, /** [`alloc_file`] */ wport: u32 }
 
-const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None };
+const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None, wport: 0 };
 
 /// The inode `ino` (generation `gen`) of the mount served at `port`. `ino` 0: none.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,7 +212,7 @@ fn split(id: u32) -> Option<(usize, u16)> {
 }
 
 /// A new description with one reference, or 0 when the table is full.
-pub fn alloc() -> u32 { alloc_with(0, 0, DevAt::NONE, None) }
+pub fn alloc() -> u32 { alloc_with(0, 0, DevAt::NONE, None, 0) }
 
 /// [`alloc`] for a device opened through the node `dev`, whose path is `name` if that is not the device's usual one. Without
 /// memory for the name neither is recorded: a node is never reported under another one's name.
@@ -227,7 +227,7 @@ pub fn alloc_dev(dev: DevAt, name: Option<&[u8]>) -> u32 {
         }
     };
     PORTS.fetch_or(1 << (dev.port % 64), Release);
-    alloc_with(0, 0, dev, name)
+    alloc_with(0, 0, dev, name, 0)
 }
 
 /// Ports (mod 64) of mounts through whose nodes a device was ever opened.
@@ -303,18 +303,32 @@ pub fn name_of(id: u32, out: &mut [u8]) -> usize {
     with_slot(id, |e| e.name.as_ref().map_or(0, |n| { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); n.len() })).unwrap_or(0)
 }
 
-/// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
-pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
-    let id = alloc_with(mnt, mfl, DevAt::NONE, None);
+/// The `wport` of a file no mount port serves (the built-in tmpfs).
+pub const WPORT_VFS: u32 = u32::MAX;
+
+/// [`alloc`] for an opened file. `wport`: 0, or for a file that is open for writing the port of its mount: remounting that one
+/// mount read-only asks for them.
+pub fn alloc_file(wport: u32) -> u32 { alloc_with(0, 0, DevAt::NONE, None, wport) }
+
+/// [`alloc_file`] and [`set_mnt`] of `m`, for a descriptor that gets its number afterwards.
+pub fn alloc_rec(m: Option<crate::MntRec>, wport: u32) -> u32 {
+    let id = alloc_file(wport);
+    if let Some((ns, mnt, mfl)) = m { set_mnt(id, ns, mnt, mfl); }
+    id
+}
+
+/// [`alloc_file`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
+pub fn alloc_mnt(mnt: u32, mfl: u8, wport: u32) -> u32 {
+    let id = alloc_with(mnt, mfl, DevAt::NONE, None, wport);
     if id != 0 { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
     id
 }
 
-fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>) -> u32 {
+fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>, wport: u32) -> u32 {
     let home = unsafe { sched::cpu_id() } % SHARDS;
     // The other shards only when this one is at its limit or cannot grow.
     for k in 0..SHARDS {
-        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl, dev, &mut name) { return id; }
+        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl, dev, &mut name, wport) { return id; }
     }
     static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -324,7 +338,7 @@ fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>) -
 }
 
 /// A slot of shard `sh`. None: all are busy and there is no more memory, or the shard is at its limit.
-fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<[u8]>>>) -> Option<u32> {
+fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<[u8]>>>, wport: u32) -> Option<u32> {
     loop {
         let have = {
             let mut t = OFDS[sh].0.lock();
@@ -335,7 +349,7 @@ fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<
                     let next = if l + 1 >= n { 0 } else { l + 1 };
                     let i = global(sh, l);
                     if let Some(e) = t.at(l).filter(|e| e.refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0)) {
-                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take() };
+                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take(), wport };
                         let id = (e.gen as u32) << IDX_BITS | i as u32;
                         pos_refs(i, 1);
                         t.cursor = next;
@@ -545,6 +559,23 @@ impl Drop for MountsUsed {
         t.n = 0;
         t.over = false;
     }
+}
+
+/// Is a description opened through mount `mnt` of namespace `ns` still open? (umount asks; ns-0 mounts count theirs in
+/// `mnt::ns0`.)
+pub fn opened_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.mnt == mnt && e.mns == ns) }
+
+/// Is a file open for writing that was opened through mount `mnt` of namespace `ns` (u16::MAX: a bind or alias mount of ns-0)?
+pub fn writer_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.wport != 0 && e.mnt == mnt && e.mns == ns) }
+
+/// The same for the mount of ns-0 that the file system on `port` was mounted at: a file opened through it records no mount.
+pub fn writer_on_first(port: u32) -> bool {
+    any_open(|e| e.wport == port && (e.mnt == 0 || (e.mns == u16::MAX && !crate::mnt::ns0::is_gen(e.mnt) && e.mnt != crate::MNT_GONE.1)))
+}
+
+/// Does `f` hold for an open description? The table can hold a million slots, so one block of slots is locked at a time.
+fn any_open(f: impl Fn(&Slot) -> bool) -> bool {
+    OFDS.iter().any(|s| (0..SHARD_BLOCKS).any(|b| s.0.lock().b[b].as_ref().map_or(false, |v| v.iter().any(|e| e.refs != 0 && f(e)))))
 }
 
 /// The mount flags recorded by `set_mnt` at open time.

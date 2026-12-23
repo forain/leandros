@@ -1,138 +1,49 @@
 //! The kernel's global fast-path table (feature `kernel`): port -> (superblock, backend), lock-free reads.
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-
-use super::{key_of, FastFs, EBADF};
+use super::{key_of, slots::Slots, FastFs, EBADF};
 use crate::types::SbId;
 
-/// Mounts that can ever be bound in one boot. Slots are append-only and immutable once published
-/// (never reused), so a lock-free reader that found a port in slot `i` sees that slot's own
-/// superblock and backend for good: a detach + attach on the same port makes a NEW slot.
-const CH: usize = 512;
-const NCH: usize = 4096; // 2M slots; chunks are allocated on demand and never freed
-const HB: usize = 1024;
+/// 1024 port buckets; 4096 blocks of 64 slots = 262144 mounts at a time; the superblocks of the last 1024 mounts that went away
+/// can still be named (while their pages are torn down).
+static SLOTS: Slots<1024, 4096, 1024> = Slots::new();
 
-struct Slot {
-    port:  u32,
-    sb:    u32,
-    /// Previous slot of the same port bucket (index + 1, 0 = none); written before the slot is published.
-    prev:  u32,
-    ops:   spin::Once<&'static dyn FastFs>,
-    alive: AtomicBool,
+/// The backend as the two words a slot holds, and back.
+fn words(ops: &'static dyn FastFs) -> [usize; 2] {
+    // SAFETY: a reference to a trait object is two words, and the first one is an address, never 0.
+    unsafe { core::mem::transmute::<&'static dyn FastFs, [usize; 2]>(ops) }
 }
-
-type Chunk = [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; CH];
-
-struct Table {
-    /// Chunks of slots, put in place under WLOCK (`lock_slot`); a slot is written only under WLOCK, before `len` publishes it.
-    chunks: [AtomicPtr<Chunk>; NCH],
-    /// Newest slot (index + 1) of each port bucket.
-    head:  [AtomicU32; HB],
-    len:   AtomicUsize,
-}
-// SAFETY: a slot is written once before `len` (Release) covers it and is read-only afterwards.
-unsafe impl Sync for Table {}
-
-static TABLE: Table = Table {
-    chunks: [const { AtomicPtr::new(core::ptr::null_mut()) }; NCH],
-    head:  [const { AtomicU32::new(0) }; HB],
-    len:   AtomicUsize::new(0),
-};
-
-/// Serialises bind/attach/detach only; lookups never take it.
-static WLOCK: spin::Mutex<()> = spin::Mutex::new(());
-
-/// Take `WLOCK` with a chunk for the next slot in place. Its memory is taken without the lock.
-fn lock_slot() -> spin::MutexGuard<'static, ()> {
-    let mut spare: Option<alloc::boxed::Box<Chunk>> = None;
-    loop {
-        let g = WLOCK.lock();
-        let n = TABLE.len.load(Ordering::Relaxed);
-        if n >= CH * NCH || !TABLE.chunks[n / CH].load(Ordering::Relaxed).is_null() { return g; }
-        if let Some(c) = spare { TABLE.chunks[n / CH].store(alloc::boxed::Box::into_raw(c), Ordering::Release); return g; }
-        drop(g);
-        spare = Some(alloc::boxed::Box::new([const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; CH]));
-    }
-}
-
 #[inline]
-fn slot_at(i: usize) -> &'static Slot {
-    let c = TABLE.chunks[i / CH].load(Ordering::Acquire);
-    // SAFETY: i < len, so the chunk exists and the slot was fully written before it was published.
-    unsafe { (*(*c)[i % CH].get()).assume_init_ref() }
+fn backend(w: [usize; 2]) -> Option<&'static dyn FastFs> {
+    if w[0] == 0 { return None; }
+    // SAFETY: `Slots` hands back the two words of one `set`, which came from `words`.
+    Some(unsafe { core::mem::transmute::<[usize; 2], &'static dyn FastFs>(w) })
 }
 
-/// Newest slot of `port` (a re-bound port's older slots are dead and shadowed): walks the port's bucket chain.
-#[inline]
-fn latest(port: u32) -> Option<&'static Slot> {
-    if port == 0 { return None; }
-    let mut i = TABLE.head[port as usize % HB].load(Ordering::Acquire) as usize;
-    while i != 0 {
-        let s = slot_at(i - 1);
-        if s.port == port { return Some(s); }
-        i = s.prev as usize;
-    }
-    None
-}
+/// Make sure that the next `bind` finds a slot, also when some other mounts are made meanwhile. False: no memory, or too many mounts.
+pub fn reserve() -> bool { SLOTS.reserve() }
 
-/// Called when the VFS registers a mount: ties `port` to its superblock for good (even after the
-/// mount is gone, so a page-cache key can still be named while its pages are torn down).
-pub fn bind(port: u32, sb: SbId) {
-    if port == 0 { return; }
-    let _g = lock_slot();
-    if let Some(s) = latest(port) {
-        if s.sb == sb.0 && s.alive.load(Ordering::Relaxed) { return; }
-        s.alive.store(false, Ordering::Release);
-    }
-    push_locked(port, sb, None);
-}
-
-/// The caller holds `lock_slot`, so the chunk is there.
-fn push_locked(port: u32, sb: SbId, ops: Option<&'static dyn FastFs>) -> bool {
-    let n = TABLE.len.load(Ordering::Relaxed);
-    if n >= CH * NCH { return false; }
-    let hb = port as usize % HB;
-    let prev = TABLE.head[hb].load(Ordering::Relaxed);
-    let slot = Slot { port, sb: sb.0, prev, ops: spin::Once::new(), alive: AtomicBool::new(true) };
-    if let Some(o) = ops { slot.ops.call_once(|| o); }
-    // SAFETY: slot n is unpublished and WLOCK serialises writers.
-    unsafe { (*(*TABLE.chunks[n / CH].load(Ordering::Relaxed))[n % CH].get()).write(slot); }
-    TABLE.len.store(n + 1, Ordering::Release);
-    TABLE.head[hb].store(n as u32 + 1, Ordering::Release);
-    true
-}
+/// Called when the VFS registers a mount: ties `port` to its superblock (also for a while after the mount is gone, so a page-cache
+/// key can still be named while its pages are torn down).
+pub fn bind(port: u32, sb: SbId) { SLOTS.set(port, sb.0, [0, 0]); }
 
 /// Make `ops` the direct-call backend of the mount served on `port` (superblock `sb`).
-pub fn attach(port: u32, sb: SbId, ops: &'static dyn FastFs) {
-    if port == 0 { return; }
-    let _g = lock_slot();
-    if let Some(s) = latest(port) {
-        if s.sb == sb.0 && s.alive.load(Ordering::Relaxed) && s.ops.get().is_none() {
-            s.ops.call_once(|| ops);
-            return;
-        }
-        s.alive.store(false, Ordering::Release);
-    }
-    push_locked(port, sb, Some(ops));
-}
+pub fn attach(port: u32, sb: SbId, ops: &'static dyn FastFs) { SLOTS.set(port, sb.0, words(ops)); }
 
-/// The mount on `port` is gone (its slot stays, dead, so the superblock id is never reassigned).
-pub fn detach(port: u32) {
-    if port == 0 { return; }
-    let _g = WLOCK.lock();
-    if let Some(s) = latest(port) { s.alive.store(false, Ordering::Release); }
-}
+/// The mount on `port` is gone.
+pub fn detach(port: u32) { SLOTS.detach(port); }
 
 #[inline]
 fn find(port: u32) -> Option<(SbId, &'static dyn FastFs)> {
-    let s = latest(port)?;
-    if !s.alive.load(Ordering::Acquire) { return None; }
-    Some((SbId(s.sb), *s.ops.get()?))
+    let h = SLOTS.get(port)?;
+    if !h.alive { return None; }
+    Some((SbId(h.sb), backend(h.ops)?))
 }
 
 /// Superblock id of the mount on `port` once a backend is attached.
 pub fn sb_of(port: u32) -> Option<SbId> { find(port).map(|x| x.0) }
-/// Superblock id `port` was last bound to, alive or not.
-pub fn sb_bound(port: u32) -> Option<SbId> { latest(port).map(|s| SbId(s.sb)) }
+/// Superblock id `port` was last bound to, alive or not (`None` also for a mount that is gone for long).
+pub fn sb_bound(port: u32) -> Option<SbId> { SLOTS.get(port).map(|h| SbId(h.sb)) }
+/// Every superblock id some slot knows, of mounts and of those that went away last.
+pub fn each_sb(f: impl FnMut(u32)) { SLOTS.each_sb(f) }
 /// True when `port`'s filesystem has a backend attached.
 pub fn attached(port: u32) -> bool { find(port).is_some() }
 
@@ -142,14 +53,7 @@ pub fn key_of_port(port: u32, ino: u64) -> Option<u64> { key_of(sb_bound(port)?,
 pub fn port_ino_of_key(key: u64) -> (u32, u64) {
     let sb = (key >> 40).wrapping_sub(1) as u32;
     let ino = key & ((1u64 << 40) - 1);
-    let n = TABLE.len.load(Ordering::Acquire);
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        let s = slot_at(i);
-        if s.sb == sb { return (s.port, ino); }
-    }
-    (0, ino)
+    (SLOTS.port_of_sb(sb), ino)
 }
 /// Inclusive key range of every inode of the mount at `port`.
 pub fn key_range_of_port(port: u32) -> Option<(u64, u64)> {
@@ -189,6 +93,7 @@ pub fn real_target(port: u32, file_id: u64, shared: bool) -> Option<Result<Optio
 pub fn fault_page(port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     match find(port) { Some((_, f)) => f.fault_page(port, ino, dst, len, pos), None => EBADF }
 }
+pub fn fault_fill(port: u32, ino: u64, len: usize, pos: u64) -> Option<isize> { find(port)?.1.fault_fill(port, ino, len, pos) }
 pub fn exec_read(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     match find(port) { Some((_, f)) => f.exec_read(port, file_id, dst, len, pos), None => EBADF }
 }
@@ -201,6 +106,7 @@ pub fn hold_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
 pub fn open_flags(port: u32, file_id: u64) -> u32 { find(port).map_or(0, |x| x.1.open_flags(port, file_id)) }
 pub fn fsync_file(port: u32, file_id: u64, datasync: bool) -> isize { find(port).map_or(-9, |x| x.1.fsync_file(port, file_id, datasync)) }
 pub fn flush_file(port: u32, file_id: u64) -> isize { find(port).map_or(-9, |x| x.1.flush_file(port, file_id)) }
+pub fn set_noatime(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.set_noatime(port, file_id); } }
 pub fn close(port: u32, file_id: u64) {
     if let Some((_, f)) = find(port) { f.close(port, file_id); }
 }
@@ -220,7 +126,7 @@ pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8], seals: u32) { if let
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
 pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
 pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
-pub fn page_wnear(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(false, |x| x.1.page_wnear(port, ino, pgoff)) }
+pub fn pages_wnear(port: u32, ino: u64, pgoff: u64, n: usize) -> u64 { find(port).map_or(0, |x| x.1.pages_wnear(port, ino, pgoff, n)) }
 /// The mm gate of a store to a clean shared page: 0 writable, 1 SIGBUS, 2 call `page_mkwrite_sleep` first. One lookup.
 pub fn page_mkwrite_gate(port: u32, ino: u64, pgoff: u64) -> u8 {
     match find(port) {

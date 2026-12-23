@@ -2259,6 +2259,25 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
+/// [`zap_backing_all`] for every file mapping of page-cache key `key`, whichever cap it has (a file mapped by way of several mounts).
+pub fn zap_backing_key_all(key: u64, from: u64, to: u64) -> usize {
+    mm::vmm::backing_shrink_begin();
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing_key(key, from, to))
+}
+
+/// Shared mappings of the files `caps` (sorted) in any process that are or can become writable
+/// ([`mm::vmm::AddressSpace::shared_may_write`]). Same locking rules as [`zap_backing_all`].
+pub fn shared_may_write_all(caps: &[usize]) -> usize {
+    if caps.is_empty() { return 0; }
+    aswalk::for_each(aswalk::Kind::Protect, |a| a.shared_may_write(caps))
+}
+
+/// Does a process map a built-in memory file that was opened through mount `via` ([`mm::vmm::AddressSpace::mapped_via`])? Same
+/// locking rules as [`shared_may_write_all`].
+pub fn mapped_via(via: u64, write: bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via(via, write)) > 0
+}
+
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
@@ -3504,35 +3523,22 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
     Some(cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])))
 }
 
-/// True when any task's cwd is `prefix` or below it (umount busy check).
-/// An exited task waiting to be reaped holds no cwd or root (Linux drops its `fs_struct` in `do_exit`).
-pub fn any_cwd_under(prefix: &[u8]) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
+/// Counts every mount made: the ids of the mounts in mount namespaces, and for all when they were made, against cwds and roots.
+static MOUNT_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1000);
+/// `n` new mount ids; the first one.
+pub fn mount_ids(n: usize) -> u64 { MOUNT_IDS.fetch_add(n as u64, Ordering::SeqCst) }
+/// The id the next mount gets.
+fn mount_ids_next() -> u64 { MOUNT_IDS.load(Ordering::SeqCst) }
 
-/// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
-pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+/// Has a task of mount namespace `mntns` its cwd or its root (a chroot keeps a mount alive like a cwd does) in the mount at `prefix`?
+/// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's count plus one,
+/// or 0 when that is not known (then the path alone counts). An exited task waiting to be reaped holds no cwd or root (Linux drops
+/// its `fs_struct` in `do_exit`).
+pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool {
+    let within = |p: &Option<alloc::sync::Arc<[u8]>>, at: u64| at >= made
+        && p.as_ref().map_or(false, |c| c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'));
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
-
-/// True when any task of mount namespace `mntns` is chrooted to `prefix` or below it (umount busy check; a chroot
-/// whose root lies inside the mount keeps it alive like a cwd does).
-pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
+    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && (within(&t.cwd, t.fs_at.0) || within(&t.root, t.fs_at.1)));
     r
 }
 
@@ -3788,7 +3794,8 @@ pub fn set_root(path: &[u8]) -> bool {
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
@@ -3870,10 +3877,25 @@ pub fn set_cwd(path: &[u8]) -> bool {
         let mut rq = RUN_QUEUE.lock();
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
+}
+
+/// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
+pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
+    let new = if to.len() <= 1 { None } else { Some(to.clone()) };
+    let pid = current_pid();
+    let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    {
+        let mut rq = RUN_QUEUE.lock();
+        if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
+        }
+    }
+    drop(old); // free outside RUN_QUEUE
 }
 
 /// Returns the current thread's configured alternate signal stack as
@@ -6218,11 +6240,48 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
 /// Per-process-group generation: a fresh value at fork (new group) and at every execve. `/proc/<pid>/{environ,maps,..}` handles
 /// keep it with their open-time permission decision, so a read after the target exec'd (its mm was replaced) sees nothing.
 /// Heap map keyed by tgid like `EXE_PATHS`; never read under another lock.
-static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// The flag: an execve is changing what the process is, see [`exec_change_begin`].
+static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, (u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 static EXEC_CTR: AtomicU32 = AtomicU32::new(0);
-pub fn bump_exec_seq(tgid: Pid) { let v = EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1); EXEC_SEQ.lock().insert(tgid, v); }
+/// Those who wait in [`exec_seq_settled`].
+static EXEC_WQ: ksync::KWaitQueue = ksync::KWaitQueue::new();
+fn next_exec_seq() -> u32 { EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1) }
+pub fn bump_exec_seq(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().entry(tgid).or_insert((v, false)).0 = v; }
+/// From here to the switch to the new address space the parts of `tgid` belong to two images: its ids and the dumpable flag are
+/// the new ones, its program and memory not yet. A question for the rights to look into it waits (Linux holds exec_update_lock).
+/// Nothing in between may fail, or wait for another process.
+pub fn exec_change_begin(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().insert(tgid, (v, true)); }
+fn exec_change_end(tgid: Pid) {
+    let v = next_exec_seq();
+    EXEC_SEQ.lock().insert(tgid, (v, false));
+    EXEC_WQ.wake_all();
+}
 /// The exec generation of group `tgid` (0 = none recorded).
-pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).copied().unwrap_or(0) }
+pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).map_or(0, |e| e.0) }
+/// The generation to take before a check of the rights to look into `tgid`: never one of the middle of an execve, whose end is
+/// waited for. None when the caller is being killed, or after two seconds.
+pub fn exec_seq_settled(tgid: Pid) -> Option<u32> {
+    let look = || match EXEC_SEQ.lock().get(&tgid) { Some(&(_, true)) => None, Some(&(v, false)) => Some(v), None => Some(0) };
+    let mut r = look();
+    if r.is_none() {
+        EXEC_WQ.wait_event_killable_deadline(|| { r = look(); r.is_some() }, monotonic_ns().saturating_add(2_000_000_000));
+    }
+    r
+}
+
+/// What `read` finds out about thread `tid` after `check` (0 or an errno) allowed it, both of one image of its process: an execve
+/// in between, and both are done again. Err: the errno of `check`, or EINTR for a caller that is being killed.
+pub fn of_one_image<T>(tid: Pid, check: impl Fn() -> isize, mut read: impl FnMut() -> T) -> Result<T, isize> {
+    let tgid = tgid_of(tid);
+    loop {
+        let seq = exec_seq_settled(tgid).ok_or(-4isize)?;
+        let r = check();
+        if r != 0 { return Err(r); }
+        let v = read();
+        if exec_seq(tgid) == seq { return Ok(v); }
+        if signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
 
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
@@ -8124,16 +8183,22 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
+            let inject = pagein_eio_injected(pid);
+            // A shared mapping of a memory-backed file needs its pages in the cache, not a copy of them.
+            let mut filled = if inject { None } else { mm::vmm::file_fill(&p) };
             // No memory for even one page: the OOM policy below decides (it never aborts the kernel).
-            if let Some(mut bounce) = p.bounce() {
+            if let Some(mut bounce) = if filled.is_some() { Some(alloc::vec::Vec::new()) } else { p.bounce() } {
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
             let mut attempt = 0u32;
             let f = loop {
             let io0 = current_block_reads();
-            let got = if p.len == 0 { 0 } else if pagein_eio_injected(pid) {
+            let got = if p.len == 0 { 0 } else if inject {
                 -5 // EIO, injected (mm.pagein_eio=<comm>)
-            } else {
+            } else if let Some(n) = filled.take() { n } else {
+                if bounce.is_empty() {
+                    match p.bounce() { Some(b) => bounce = b, None => break mm::vmm::Fault::Oom }
+                }
                 mm::vmm::file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
             };
             let major = current_block_reads() != io0;
@@ -11106,6 +11171,8 @@ pub fn replace_address_space(
         };
         (displaced, sole)
     };
+    // The process is the new image in all its parts.
+    exec_change_end(current_tgid());
 
     extern "C" {
         fn arch_execve_return(entry: usize, user_sp: usize) -> !;
@@ -11416,24 +11483,25 @@ pub(crate) fn klog_line(args: core::fmt::Arguments) {
 /// absolute path here (keyed by the calling task); the VFS then re-dispatches
 /// the operation on that path (Linux: `/var/run -> /run`).
 pub const LINK_REDIRECT_ERR: i32 = -4101;
-static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>> =
+static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)>> =
     spin::Mutex::new(alloc::vec::Vec::new());
 
 /// `walked` is the path the server was resolving (a create's parent, say),
 /// `to` where its symlink resolution led; the caller appends whatever tail of
-/// its own path `walked` did not cover.
-pub fn link_redirect_set(walked: &[u8], to: &[u8]) {
+/// its own path `walked` did not cover. `links`: how many the whole walk has
+/// followed up to there.
+pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec()));
+    t.push((me, walked.to_vec(), to.to_vec(), links));
 }
 
-/// (walked, to) of this task's pending redirect.
-pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+/// (walked, to, links) of this task's pending redirect.
+pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)> {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     let i = t.iter().position(|e| e.0 == me)?;
     let e = t.swap_remove(i);
-    Some((e.1, e.2))
+    Some((e.1, e.2, e.3))
 }

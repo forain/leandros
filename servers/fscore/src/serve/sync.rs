@@ -146,13 +146,17 @@ impl Serve {
 
     /// Remount read-only: EBUSY with a file open for writing, else written back and finished like
     /// [`finalize_with`](Self::finalize_with). Mutations stop before the write-back (nothing may follow the server's `finish`);
-    /// on an error the mount is read-write again.
+    /// on an error the mount is read-write again. A REMOTE mount goes read-only also when its server took not every page
+    /// (Linux ignores that too; fsync reports it to the writer).
     pub fn prepare_ro_with(&self, store: &dyn PageStore) -> R<()> {
         let Some(_g) = self.sync_enter() else { return Err(EBUSY) };
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
         // Writers are counted after the drain: an open for writing that passed the read-only check is in the table by then.
-        let r = self.drain(store, true).and_then(|_| if self.open_writers() != 0 { Err(EBUSY) } else { self.sync_all_with(store, true, true) }).and_then(|_| self.fs.finish());
+        let r = self.drain(store, true).and_then(|_| if self.open_writers() != 0 { Err(EBUSY) } else {
+            let r = self.sync_all_with(store, true, true);
+            if self.info.features.has(FsFeatures::REMOTE) { Ok(()) } else { r }
+        }).and_then(|_| self.fs.finish());
         if r.is_err() { self.set_ro(false); }
         r
     }

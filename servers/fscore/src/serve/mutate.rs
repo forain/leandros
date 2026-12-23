@@ -8,7 +8,7 @@ const NOW: i64 = (1 << 30) - 1;
 const OMIT: i64 = (1 << 30) - 2;
 
 /// A parent directory resolved for a name operation.
-struct Pw { p: Node, name: Vec<u8>, chain: Vec<u64>, trailing: bool }
+struct Pw { p: Node, name: Vec<u8>, chain: Vec<u64>, trailing: bool, dir: Vec<u8> }
 
 /// A [`Host`] that only knows the clock: for attribute-cache lookups outside a VFS request.
 struct ClockHost(u64);
@@ -23,7 +23,7 @@ impl Host for ClockHost {
     fn redirect(&self, _walked: &[u8], _to: &[u8]) {}
 }
 
-fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
+pub(super) fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
 
 /// An inode the filesystem keeps for the change that runs (see [`Serve::pin`]).
 struct Pin<'a>(Option<(&'a dyn Fs, Ino)>);
@@ -58,7 +58,7 @@ impl Serve {
 
     /// Parent directory of `full` and its final name. `creating`: a bad final name is EEXIST, else
     /// EINVAL. `chain` is the inode chain root..parent (empty unless asked for); `trailing`: `full` ended in `/` (the final name
-    /// must then be a directory).
+    /// must then be a directory). `dir`, unless `creating`, is the parent's path in the volume without links.
     fn parent_walk(&self, host: &dyn Host, full: &[u8], c: &xattr::Cred, cx: &Cx, creating: bool) -> Result<Pw, Wr> {
         self.parent_walk_x(host, full, c, cx, creating, false)
     }
@@ -76,9 +76,19 @@ impl Serve {
         if name.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
-        let p = self.walk_ch(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain))?;
+        let mut dir = Vec::new();
+        let p = self.walk_inner(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-        Ok(Pw { p, name: name.to_vec(), chain, trailing })
+        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir })
+    }
+
+    /// EBUSY when something is mounted on the name (Linux `is_local_mountpoint`).
+    fn not_mounted_on(&self, host: &dyn Host, w: &Pw) -> Result<(), Wr> {
+        let mut at = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+        if w.dir != b"/" { at.extend_from_slice(&w.dir); }
+        at.push(b'/');
+        at.extend_from_slice(&w.name);
+        if host.mounted_on(&at) { Err(Wr::E(EBUSY)) } else { Ok(()) }
     }
 
     /// Strip the set-id bits a write/truncate/fallocate by `c` must drop (Linux `file_remove_privs`),
@@ -306,9 +316,26 @@ impl Serve {
             })(),
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
-                let tmpf = self.tmpfile_src(of);
-                let src = match &tmpf {
-                    Some((ino, _)) => { let ino = *ino; Node { ino, v: self.iview(host, ino, None, None)? } }
+                // a(2): the open file (+ 1) that is linked, whatever `of` leads to by now. a(3): named by the number alone
+                // (AT_EMPTY_PATH), which is for who opened it, or with CAP_DAC_READ_SEARCH in the opener's user namespace.
+                let held = match a(2) {
+                    0 => None,
+                    f => {
+                        let (ino, p, by) = self.files.lock(f - 1).get(f as usize - 1).and_then(|f| f.as_ref()).map(|f| (f.ino, f.path.clone(), (f.by.uid, f.by.gid, f.by.ns))).ok_or(Wr::E(EBADF))?;
+                        if a(3) != 0 && by != (cx.fsuid, cx.fsgid, cx.userns) && !host.capable_in(cx.pid, by.2, xattr::CAP_DAC_READ_SEARCH) { return Err(Wr::E(ENOENT)); }
+                        Some((ino, p))
+                    }
+                };
+                // An unnamed file is reached in this way only: whoever knows what its descriptor reports as path has no right to it by that.
+                let tmpf = held.clone().filter(|(ino, p)| unnamed_path(*ino, p));
+                let src = match &held {
+                    Some((ino, _)) => {
+                        let ino = *ino;
+                        let n = Node { ino, v: self.iview(host, ino, None, None)? };
+                        // Its last name is gone.
+                        if tmpf.is_none() && n.v.attr.nlink == 0 { return Err(Wr::E(ENOENT)); }
+                        n
+                    }
                     None => self.walk(host, rel(self.pfx(), of), of, false, c, cx)?,
                 };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
@@ -338,24 +365,27 @@ impl Serve {
             VFS_UNLINK | VFS_RMDIR => (|| {
                 let rmdir = msg.tag == VFS_RMDIR;
                 let full = host.cstr(a(0));
-                let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, false)?;
+                let w = self.parent_walk(host, full, c, cx, false)?;
+                let Pw { p, name, trailing, .. } = &w;
+                let _names = self.hold_names(p, p)?;
                 // Look the name up (needs search permission on the parent) before the write check:
                 // a missing name is ENOENT even in a directory the caller cannot modify.
                 if !self.mayf(c, &p.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
-                let child = self.lookup_child(host, p.ino, &name, cx)?;
-                self.dir_wx(c, &p)?;
+                let child = self.lookup_child(host, p.ino, name, cx)?;
+                self.dir_wx(c, p)?;
                 let isdir = child.v.attr.is_dir();
                 if rmdir && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
-                if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
+                if *trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
-                let (seq0, ep) = (self.seed_tk(p.ino, &name), self.epoch());
+                self.not_mounted_on(host, &w)?;
+                let (seq0, ep) = (self.seed_tk(p.ino, name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
-                let pin = self.pin(&p)?;
-                let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
+                let pin = self.pin(p)?;
+                let r = self.fs.unlink_x(Ino(p.ino), name, rmdir, cx);
                 drop(pin);
                 self.names_change(|| {
-                    self.inval_entry_in(p.ino, &name);
+                    self.inval_entry_in(p.ino, name);
                     self.post_inode_nc(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
                     // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
                     // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
@@ -365,7 +395,7 @@ impl Serve {
                     // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
                     // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
                     // our check and our insert cannot be overwritten by the negative.
-                    if r.is_ok() { self.dput_in(p.ino, &name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                    if r.is_ok() { self.dput_in(p.ino, name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
                 });
                 r?;
                 self.files_deleted(full);
@@ -380,6 +410,7 @@ impl Serve {
                 let ow = self.parent_walk_x(host, of, c, cx, false, true)?;
                 let nw = self.parent_walk_x(host, nf, c, cx, false, true)?;
                 let (op, on, np, nn) = (&ow.p, &ow.name, &nw.p, &nw.name);
+                let _names = self.hold_names(op, np)?;
                 if !self.mayf(c, &op.v, xattr::MAY_EXEC) || !self.mayf(c, &np.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
                 let src = self.lookup_child(host, op.ino, on, cx)?;
                 let dst = match self.lookup_child(host, np.ino, nn, cx) {
@@ -424,6 +455,8 @@ impl Serve {
                     if sdir && !self.mayf(c, &src.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
                     if ex { if let Some(d) = &dst { if d.v.attr.is_dir() && !self.mayf(c, &d.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); } } }
                 }
+                self.not_mounted_on(host, &ow)?;
+                self.not_mounted_on(host, &nw)?;
                 let (go, gn) = (self.ig_now(op.ino), self.ig_now(np.ino));
                 let pin = (self.pin(op)?, self.pin(np)?);
                 let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
@@ -499,11 +532,12 @@ impl Serve {
                     if bad(an) || bad(mn) { return Err(Wr::E(EINVAL)); }
                 }
                 let mut s = SetAttr::default();
-                let mut set_explicit = false;
+                // Only "both now" goes by write permission; every other pair needs the owner (Linux `vfs_utimes`).
+                let set_explicit = explicit && (an, mn) != (NOW, NOW);
                 if !explicit || an == NOW { s.mask |= sa::ATIME | sa::ATIME_NOW; }
-                else if an != OMIT { s.mask |= sa::ATIME; s.atime_ns = as_.saturating_mul(1_000_000_000).saturating_add(an); set_explicit = true; }
+                else if an != OMIT { s.mask |= sa::ATIME; s.atime_ns = as_.saturating_mul(1_000_000_000).saturating_add(an); }
                 if !explicit || mn == NOW { s.mask |= sa::MTIME | sa::MTIME_NOW; }
-                else if mn != OMIT { s.mask |= sa::MTIME; s.mtime_ns = ms.saturating_mul(1_000_000_000).saturating_add(mn); set_explicit = true; }
+                else if mn != OMIT { s.mask |= sa::MTIME; s.mtime_ns = ms.saturating_mul(1_000_000_000).saturating_add(mn); }
                 if s.mask == 0 { return Ok(0); }
                 if set_explicit { self.owner_or_root(c, &n)?; }
                 else if !self.noperm && c.euid != n.v.attr.uid && !c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) && !Self::may(c, &n.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
@@ -593,61 +627,35 @@ impl Serve {
     /// `open(O_CREAT)` of a missing name on a filesystem with trait mutations. `Ok(None)` from the
     /// creation (EEXIST without O_EXCL: the name appeared behind our back) re-runs the open.
     /// `open(dir, O_TMPFILE | O_RDWR/O_WRONLY)`: an unnamed inode (nlink 0) opened for writing. It reads in
-    /// the open-file table as `<dir>/#tmpfile:<ino>`; `linkat` of that descriptor (AT_EMPTY_PATH or
-    /// /proc/self/fd/N) names it (`VFS_LINK` below).
+    /// the open-file table as `<dir>/#tmpfile:<ino>`, which is no name: the file is reached through the descriptor only.
+    /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above).
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let flags = arg(msg, 1);
-        let r: Result<i64, Wr> = (|| {
-            // Mode 3 passes, as on Linux: it asks for write permission.
-            if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
-            let Some(_ch) = self.changing() else { return Err(Wr::E(EROFS)) };
-            if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
-            let d = self.walk(host, rel(self.pfx(), full), full, true, c, cx)?;
-            if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-            self.dir_wx(c, &d)?;
-            let pin = self.pin(&d)?;
-            let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, arg(msg, 2) as u32, cx);
-            drop(pin);
-            let e = e?;
-            let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
-            let (fh, ofl) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
-            let mut path = full.to_vec();
-            while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
-            if path.last() != Some(&b'/') { path.push(b'/'); }
-            path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0 };
-            match self.add_file(f) {
-                Some(slot) => Ok(slot as i64),
-                None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
-            }
-        })();
+        let r = self.tmpfile_in(|| self.walk(host, rel(self.pfx(), full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
-
-    /// A fresh open of the unnamed inode `ino` (named by its descriptor's `<dir>/#tmpfile:<ino>` path).
-    pub(super) fn reopen_tmpfile(&self, host: &dyn Host, ino: u64, path: Vec<u8>, flags: u64, c: &xattr::Cred, cx: &Cx) -> Message {
-        let r: Result<i64, Wr> = (|| {
-            let v = self.iview(host, ino, None, None)?;
-            let acc = flags & O_ACCMODE_;
-            if (acc != 1 && !Self::may(c, &v, xattr::MAY_READ)) || (acc != 0 && !Self::may(c, &v, xattr::MAY_WRITE)) { return Err(Wr::E(EACCES)); }
-            let _ch = if acc != 0 { Some(self.changing().ok_or(Wr::E(EROFS))?) } else { None };
-            let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
-            let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
-            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino) }) {
-                Some(slot) => Ok(slot as i64),
-                None => { self.fs.release(Ino(ino), fh); Err(Wr::E(Errno(24))) }
-            }
-        })();
-        match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
-    }
-
-    /// The inode of the open O_TMPFILE descriptor that `p` (`<dir>/#tmpfile:<ino>`) names.
-    pub(super) fn tmpfile_src(&self, p: &[u8]) -> Option<(u64, Vec<u8>)> {
-        // An unlinked descriptor reads as `<path> (deleted)` (VFS_FD_PATH).
-        let p = p.strip_suffix(b" (deleted)".as_slice()).unwrap_or(p);
-        let i = p.iter().rposition(|&x| x == b'/')?;
-        let ino: u64 = core::str::from_utf8(p[i + 1..].strip_prefix(b"#tmpfile:")?).ok()?.parse().ok()?;
-        self.files.any(|f| f.ino == ino && f.path == p).then(|| (ino, p.to_vec()))
+    /// The same in the directory `dir`, which is called `path`.
+    pub(super) fn tmpfile_in(&self, dir: impl FnOnce() -> Result<Node, Wr>, mut path: Vec<u8>, flags: u64, mode: u32, c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
+        // Mode 3 passes, as on Linux: it asks for write permission.
+        if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
+        let Some(_ch) = self.changing() else { return Err(Wr::E(EROFS)) };
+        if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
+        let d = dir()?;
+        if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
+        self.dir_wx(c, &d)?;
+        let pin = self.pin(&d)?;
+        let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, mode, cx);
+        drop(pin);
+        let e = e?;
+        let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
+        let (fh, ofl) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
+        while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
+        if path.last() != Some(&b'/') { path.push(b'/'); }
+        path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
+        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx) };
+        match self.add_file(f) {
+            Some(slot) => Ok(slot as i64),
+            None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
+        }
     }
 
     pub(super) fn open_create(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
@@ -698,7 +706,7 @@ impl Serve {
                     r => r?,
                 },
             };
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0) };
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx) };
             match self.add_file(f) {
                 Some(slot) => Ok(Some(slot as i64)),
                 None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }

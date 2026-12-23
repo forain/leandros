@@ -608,15 +608,29 @@ fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
 
 /// Abort the connection of device open `open_id` (daemon closed or died).
 fn abort(open_id: u32) {
-    let mut g = CONNS.lock();
+    let g = CONNS.lock();
     let Some(ci) = conn_by_open(&g, open_id) else { return };
-    let cn = conn_mut(&mut g, ci).unwrap();
+    drop(g);
+    abort_g(ci, open_id);
+}
+
+/// [`abort`] of the connection `ci` (generation `open_id`), whose daemon may be alive: it reads ENODEV from now on.
+pub(crate) fn abort_g(ci: usize, open_id: u32) {
+    let mut g = CONNS.lock();
+    let Some(cn) = conn_g(&mut g, ci, Some(open_id)) else { return };
     let reqs = cn.end();
     let fsx = cn.fsx.clone();
     if !cn.mounted { g[ci] = None; }
     drop(g);
     give_back(fsx, reqs);
     kenv::wake_poll();
+}
+
+/// umount(2) with MNT_FORCE of the FUSE mount on `port`, before it is known whether it is busy (Linux `fuse_umount_begin`).
+#[cfg(feature = "kernel")]
+pub fn umount_begin(port: u32) {
+    let c = CONNS.lock().iter().enumerate().find_map(|(i, c)| c.as_ref().filter(|c| c.live && c.port == port).map(|c| (i, c.open_id)));
+    if let Some((ci, id)) = c { abort_g(ci, id); }
 }
 
 /// `reqs` of a connection that is over: what was held for the requests nobody waits for goes back.
@@ -720,7 +734,7 @@ pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
 pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::FuseFs>, i32> {
     let ci = attach(open_id, "", 0, o, rdonly)?;
     let cfg = fs::FuseCfg {
-        default_perms: o.default_permissions, rdonly, readdirplus: true,
+        default_perms: o.default_permissions, readdirplus: true,
         owner: if o.allow_other { None } else { Some((o.user_id, o.group_id)) },
     };
     let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
@@ -741,9 +755,12 @@ pub fn dev_mounted(dev: usize) -> bool { CONNS.lock().iter().flatten().any(|c| c
 /// EBUSY when another FUSE mount has it).
 #[cfg(feature = "kernel")]
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
-             o: &MountOpts, fl: vfs_server::MountFlags, dev: Option<usize>) -> isize {
+             o: &MountOpts, fl: vfs_server::MountFlags, dev: Option<usize>, made: &dyn Fn(u32)) -> isize {
     let rdonly = fl.rdonly;
     let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let room = if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
+        match fscore::serve::Room::take() { Ok(r) => Some(r), Err(e) => return e as isize }
+    } else { None };
     let Some(p) = port::create(0) else { return -12 };
     if dev.is_some() {
         let mut g = CONNS.lock();
@@ -759,10 +776,11 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         return e as isize;
     } };
     port::register_kernel_handler(p, ops::dispatch);
-    if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
-        let cfg = fs::FuseCfg { default_perms: o.default_permissions, rdonly, readdirplus: true, owner: None };
+    if let Some(room) = room {
+        let cfg = fs::FuseCfg { default_perms: o.default_permissions, readdirplus: true, owner: None };
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
-        let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
+        let sv = fscore::serve::Serve::in_room(room, fsx.clone(), prefix);
+        if rdonly { sv.set_ro(true); } // a state of the mount, not of the file system: a remount can end it
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);
         fscore::serve::register(p, sv.clone());
@@ -770,84 +788,115 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         if let Some(cn) = conn_mut(&mut g, ci) { cn.serve = Some(sv); cn.fsx = Some(fsx); }
     }
     vfs_server::register_mount(slot, prefix, p, source, fstype, fl);
+    made(p);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
     if let Some(cn) = conn_mut(&mut CONNS.lock(), ci) { cn.live = true; }
     kenv::wake_poll();
     0
 }
 
-/// umount(2) of the FUSE mount at `prefix`. Written pages the daemon does not have yet: plain, wait for it (SIGKILL: EINTR and
-/// the mount stays); `force` (MNT_FORCE), abort the connection as Linux does, they are lost; `detach` (MNT_DETACH), the mount
-/// leaves the tree now and `spawn` runs the rest in a thread that waits (false: it could not, the caller waits itself).
-/// Several mounts may stand on `prefix`: the one on top when this begins is the one that goes, or none.
+/// remount of the FUSE mount on `port` as read-only or read-write (Linux: the daemon isn't told, the kernel stops sending changes).
+/// Read-only: EBUSY with a file open for writing or a change the daemon doesn't answer; what is dirty goes to the daemon first.
 #[cfg(feature = "kernel")]
-pub fn unmount(prefix: &str, force: bool, detach: bool, spawn: &dyn Fn(alloc::boxed::Box<dyn FnOnce() + Send>) -> bool) -> isize {
-    let Some(port) = vfs_server::top_mount_at(prefix).map(|e| e.port) else { return -22 };
-    let find = |g: &mut Vec<Option<Conn>>| g.iter().position(|c| c.as_ref().map_or(false, |c| c.live && c.port == port && c.prefix == prefix));
-    let look = || {
+pub fn remount(port: u32, ro: bool) -> isize {
+    let sv = {
         let mut g = CONNS.lock();
-        let ci = find(&mut g)?;
-        let cn = conn_mut(&mut g, ci).unwrap();
-        let busy = cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0);
-        Some((ci, cn.open_id, busy, cn.dead, cn.dev.is_some(), cn.fsx.clone()))
-    };
-    let Some((_, open_id, busy, dead, blk, fsx)) = look() else { return -22 };
-    if busy && !force && !detach { return -16; }
-    let mut later = false;
-    if force { abort(open_id); }
-    else if let Some(f) = fsx.filter(|_| !dead) {
-        use fscore::SuperOps;
-        if detach { later = f.sync_fs(false) == Err(fscore::EAGAIN) || blk; }
-        else {
-            if f.sync_fs(true) == Err(fscore::Errno(4)) { return -4; }
-            // Opened, or gone, while this waited.
-            match look() { Some((_, o, b, ..)) if o == open_id => if b { return -16; }, _ => return -22 }
+        let Some(cn) = g.iter_mut().flatten().find(|c| c.live && c.port == port) else { return -22 };
+        match &cn.serve {
+            Some(sv) => sv.clone(),
+            None => { // the old request path (`fscore=0`) doesn't record how a file was opened: any open one counts
+                if ro && !cn.rdonly && cn.files.iter().flatten().any(|f| !f.dir) { return -16; }
+                cn.rdonly = ro;
+                drop(g);
+                vfs_server::set_mount_rdonly_by_port(port, ro);
+                return 0;
+            }
         }
-    }
-    let _stay = kenv::MustFinish::new();
-    let ci = {
-        let mut g = CONNS.lock();
-        // Still the mount that was looked at (a port number can be used again).
-        let Some(ci) = find(&mut g).filter(|&ci| g[ci].as_ref().map_or(false, |c| c.open_id == open_id)) else { return -22 };
-        // Nobody finds it by its path any more.
-        conn_mut(&mut g, ci).unwrap().prefix = "";
-        ci
     };
-    // Files that are still open keep working until the rest is done.
-    vfs_server::unregister_mount_keep_fast(prefix, port);
-    if !(later && spawn(alloc::boxed::Box::new(move || unmount_rest(ci)))) { unmount_rest(ci); }
+    if ro { if let Err(e) = sv.prepare_ro() { return e.neg() as isize; } } else { sv.set_ro(false); }
+    vfs_server::set_mount_rdonly_by_port(port, ro);
     0
 }
 
-/// The mount on connection `ci` has left the tree (a mounted connection keeps its slot): write back what is left, tell the
-/// daemon, free everything. An abort of the connection ends every wait here.
+/// A mount that has left the tree. Its connection keeps its place until [`Gone::finish`], and open files go on working.
 #[cfg(feature = "kernel")]
-fn unmount_rest(ci: usize) {
+#[derive(Clone, Copy)]
+pub struct Gone { ci: usize, open_id: u32, pub port: u32 }
+
+/// While it is there, a killed caller runs on: the mount has left the tree, the rest must follow.
+#[cfg(feature = "kernel")]
+pub struct Stay(#[allow(dead_code)] kenv::MustFinish);
+
+/// umount(2) of the FUSE mount at `prefix`: takes it out of the tree. The caller runs [`Gone::finish`], for a lazy umount when no
+/// file is open or mapped any more; true: that has to wait for the daemon, so not in the calling task.
+/// Written pages the daemon does not have yet: plain, wait for it (SIGKILL: EINTR and the mount stays); `lazy` (MNT_DETACH), the only
+/// thing that takes a mount in use away, `finish` waits for it. MNT_FORCE has aborted the connection before (`umount_begin`).
+#[cfg(feature = "kernel")]
+pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
     use fscore::SuperOps;
-    let (alive, p, fsx) = {
-        let mut g = CONNS.lock();
-        let Some(cn) = conn_mut(&mut g, ci) else { return };
-        (!cn.dead, cn.port, cn.fsx.clone())
+    fn used(cn: &Conn) -> bool { cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0) }
+    // Several mounts may stand on `prefix`: the one on top when this begins is the one that goes, or none.
+    let Some(port) = vfs_server::top_mount_at(prefix).map(|e| e.port) else { return Err(-22) };
+    // Of several umounts at once one takes the mount (`live`); for the others there is none any more. The connection's place can be
+    // free or another one's after each time the lock is let go, so it is looked up with its open.
+    let (gone, fsx, blk) = {
+        let g = CONNS.lock();
+        let Some((ci, cn)) = g.iter().enumerate().find_map(|(i, c)| c.as_ref().filter(|c| c.live && c.port == port && c.prefix == prefix).map(|c| (i, c))) else { return Err(-22) };
+        if !lazy && used(cn) { return Err(-16); }
+        (Gone { ci, open_id: cn.open_id, port: cn.port }, cn.fsx.clone().filter(|_| !cn.dead), cn.dev.is_some())
     };
-    if alive {
-        if let Some(f) = fsx { let _ = f.sync_fs(true); }
-        // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
-        let sv = { let mut g = CONNS.lock(); conn_mut(&mut g, ci).and_then(|c| c.serve.clone()) };
-        if let Some(sv) = sv { sv.drop_caches(); }
-        send_destroy_wait(ci, None);
+    let mut later = false;
+    if let Some(f) = fsx {
+        if lazy { later = f.sync_fs(false) == Err(fscore::EAGAIN) || blk; }
+        else if f.sync_fs(true) == Err(fscore::Errno(4)) { return Err(-4); }
     }
-    fscore::fast::detach(p);
-    port::close(p);
-    let mut g = CONNS.lock();
-    let Some(cn) = conn_mut(&mut g, ci) else { return };
-    if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
-    let fsx = cn.fsx.take();
-    cn.mounted = false;
-    cn.live = false;
-    cn.dev = None;
-    cn.files.clear();
-    let drop_it = cn.dead;
-    if drop_it { g[ci] = None; }
-    drop(g);
-    if let Some(x) = fsx { x.pc_shutdown(); }
+    let stay = Stay(kenv::MustFinish::new());
+    {
+        let mut g = CONNS.lock();
+        let Some(cn) = conn_g(&mut g, gone.ci, Some(gone.open_id)).filter(|c| c.live) else { return Err(-22) };
+        if !lazy && used(cn) { return Err(-16); } // opened while this waited
+        cn.live = false;
+    }
+    vfs_server::unregister_mount_keep_fast(prefix, gone.port);
+    Ok((gone, later, stay))
+}
+
+#[cfg(feature = "kernel")]
+impl Gone {
+    /// Is a file open?
+    pub fn used(&self) -> bool {
+        let mut g = CONNS.lock();
+        conn_g(&mut g, self.ci, Some(self.open_id)).map_or(false, |cn| cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0))
+    }
+    /// Write back what is left, tell the daemon, free everything. An abort of the connection ends every wait here.
+    pub fn finish(self) {
+        use fscore::SuperOps;
+        let _stay = kenv::MustFinish::new();
+        let (ci, id, p) = (self.ci, self.open_id, self.port);
+        let (alive, fsx) = {
+            let mut g = CONNS.lock();
+            let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return };
+            (!cn.dead, cn.fsx.clone())
+        };
+        if alive {
+            if let Some(f) = fsx { let _ = f.sync_fs(true); }
+            // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
+            let sv = { let mut g = CONNS.lock(); conn_g(&mut g, ci, Some(id)).and_then(|c| c.serve.clone()) };
+            if let Some(sv) = sv { sv.drop_caches(); }
+            send_destroy_wait(ci, Some(id));
+        }
+        fscore::fast::detach(p);
+        port::close(p);
+        let mut g = CONNS.lock();
+        let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return };
+        if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
+        let fsx = cn.fsx.take();
+        cn.mounted = false;
+        cn.dev = None;
+        cn.files.clear();
+        let drop_it = cn.dead;
+        if drop_it { g[ci] = None; }
+        drop(g);
+        if let Some(x) = fsx { x.pc_shutdown(); }
+    }
 }

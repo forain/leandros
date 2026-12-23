@@ -135,7 +135,7 @@ The project's broader list of desktop limitations lives in [../desktop/limitatio
 | `mknod(S_IFSOCK)` | `EPERM` for everyone; Linux allows it unprivileged. |
 | Password hashing | A single salted SHA-256 pass, not a slow password-hashing scheme; no `passwd(1)` to change passwords. |
 | Keyboard ioctls | VT keymap writes are root-only; Linux also lets the VT's controlling user write them. |
-| No `ptrace` | `ENOSYS`, so there is no hole there. (The `ptrace` *access rule* is still modelled for `/proc/<pid>/{ns,environ}`; see namespaces.md.) |
+| No `ptrace` | `ENOSYS`, so there is no hole there. (The `ptrace` *access rule* guards `/proc/<pid>` and `pidfd_getfd`; see namespaces.md.) |
 
 ## Code and tests
 

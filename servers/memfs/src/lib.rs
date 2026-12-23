@@ -5,7 +5,7 @@
 //! data: dirty forever, never written back, never reclaimed). Requests go through
 //! `fscore::serve::Serve`, so permission, sticky, ACL, xattr-namespace and rename rules are the
 //! generic Linux ones of `serve/mutate.rs`; this file only stores. Selected by the kernel command
-//! line knob `tmpfs.memfs=1` (off by default; the old tmpfs stays). See docs/design/fscore-memfs.md.
+//! line knob `tmpfs.memfs=1` (the default; `0` restores the old tmpfs). See docs/design/fscore-memfs.md.
 #![no_std]
 extern crate alloc;
 
@@ -41,11 +41,29 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// `memfd.memfs=1`: memfd_create on the anonymous-file instance. Default OFF: measured slower than the VMO pool
 /// (docs/design/fscore-memfs.md, lane memfs2c) until the page-cache fault path catches up.
 static MEMFD_ON: AtomicBool = AtomicBool::new(false);
+/// `tmpfs.builtin=`: which of the tmpfs trees that exist from boot are memfs instances ([`BUILTIN_TMP`] and so on). Default
+/// none: they stay on the VFS pool until this has been through the full test run.
+static BUILTIN: AtomicU32 = AtomicU32::new(0);
+pub const BUILTIN_TMP: u32 = 1;
+pub const BUILTIN_SHM: u32 = 2;
+pub const BUILTIN_RUN: u32 = 4;
 
-/// Read the `tmpfs.memfs=` knob from the kernel command line.
+/// The value of `tmpfs.builtin=`: a comma list of `tmp`, `shm` and `run`, or `all`; anything else is ignored.
+fn parse_builtin(v: &str) -> u32 {
+    v.split(',').fold(0, |m, w| m | match w {
+        "tmp" => BUILTIN_TMP, "shm" => BUILTIN_SHM, "run" => BUILTIN_RUN,
+        "1" | "all" => BUILTIN_TMP | BUILTIN_SHM | BUILTIN_RUN,
+        _ => 0,
+    })
+}
+/// The built-in trees that are to be memfs instances (0 while memfs is off).
+pub fn builtin() -> u32 { if enabled() { BUILTIN.load(Ordering::Relaxed) } else { 0 } }
+
+/// Read the `tmpfs.memfs=`, `memfd.memfs=` and `tmpfs.builtin=` knobs from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("memfd.memfs=") { MEMFD_ON.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
+        if let Some(v) = t.strip_prefix("tmpfs.builtin=") { BUILTIN.store(parse_builtin(v), Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("tmpfs.memfs=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -345,6 +363,9 @@ impl St {
     }
 }
 
+/// Bits `a..=b` (both below 64).
+fn bits(a: u64, b: u64) -> u64 { (u64::MAX >> (63 - (b - a))) << a }
+
 fn check_name(name: &[u8]) -> R<()> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') { return Err(EINVAL); }
     if name.len() > NAME_MAX { return Err(ENAMETOOLONG); }
@@ -481,14 +502,28 @@ impl MemFs {
         match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
         s.charge_all(ino, pg, pg).is_ok()
     }
-    /// Is page `pg` of `ino` already charged and writable by mapping (no new charge needed)?
-    fn page_charged(&self, ino: u64, pg: u64) -> bool {
-        if self.ro.load(Ordering::Relaxed) { return false; }
-        let s = self.st.lock();
-        match s.nodes.get(&ino) {
-            Some(n) => n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size && n.ext.hole_from(pg, pg).is_none(),
-            None => false,
+    /// Which of the `n` pages from `pg` on may a write fault next to them map writable (bit 0: `pg`)? Those already charged.
+    /// A memfd's whole window is charged at once, as far as the limit allows: its pages are in the cache already, nobody
+    /// looks for holes in it by name, and one fault then serves the window (Linux does the same with large folios).
+    /// The second value: something was charged.
+    fn pages_wnear(&self, ino: u64, pg: u64, n: usize) -> (u64, bool) {
+        if self.ro.load(Ordering::Relaxed) || n == 0 { return (0, false); }
+        let mut s = self.st.lock();
+        let Some(nd) = s.nodes.get(&ino) else { return (0, false) };
+        if nd.seals & SEAL_WRITE != 0 || pg.saturating_mul(PG) >= nd.attr.size { return (0, false); }
+        let last = (pg + n.min(64) as u64 - 1).min((nd.attr.size - 1) / PG);
+        let before = s.used;
+        if self.anon.load(Ordering::Relaxed) { let _ = s.charge_all(ino, pg, last); } // ENOSPC charges nothing
+        let ext = &s.nodes[&ino].ext;
+        let mut may = 0u64;
+        let mut p = pg;
+        while p <= last {
+            match ext.hole_from(p, last) {
+                None => { may |= bits(p - pg, last - pg); break; }
+                Some((a, b)) => { if a > p { may |= bits(p - pg, a - 1 - pg); } p = b + 1; }
+            }
         }
+        (may, s.used != before)
     }
     /// Pages in use (statfs, tests).
     pub fn used_pages(&self) -> u64 { self.st.lock().used }
@@ -1077,16 +1112,29 @@ pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, 
     mount_inner(prefix, o, uid, gid, fl, Some(sb), "tmpfs")
 }
 
+/// Make root-owned directories in the fresh instance of superblock `sb`, parents first: `(path from its root, mode)`.
+pub fn seed_dirs(sb: u32, dirs: &[(&[u8], u32)]) -> R<()> {
+    let m = MOUNTS.lock().iter().find(|m| m.outer == sb).cloned().ok_or(ENOENT)?;
+    for (path, mode) in dirs {
+        let comps = dev_comps(path);
+        let Some((last, parents)) = comps.split_last() else { continue };
+        let dir = { let s = m.fs.st.lock(); dev_walk(&s, parents).ok_or(ENOENT)?.1 };
+        m.fs.create_x(Ino(dir), last, NewNode::Dir, *mode, &Cx::root())?;
+    }
+    m.serve.bump_ns_gen();
+    Ok(())
+}
+
 /// Superblock destroy hook of a hidden memfs: the last mount node went. Open handles and mappings keep the
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
-    unmount(s, false, true);
+    unmount(s, true);
 }
 
 fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags, outer: Option<u32>, fstype: &'static str) -> isize {
     // What can fail comes first, before anything can reach the mount.
-    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
     // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
@@ -1098,7 +1146,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_
             Err(e) => { port::close(p); return e as isize; }
         },
     };
-    let sv = fscore::serve::Serve::new(fs.clone(), prefix);
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), prefix);
     fs.set_port(p);
     fs.ro.store(fl.rdonly, Ordering::Relaxed);
     sv.set_direct(true);
@@ -1115,13 +1163,14 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_
 }
 
 /// Does the memfs instance of superblock `sb` have an open file or a mapping (umount(2) without
-/// MNT_DETACH/MNT_FORCE of its last mount is EBUSY then)? False for a superblock that is not memfs.
+/// MNT_DETACH of its last mount is EBUSY then)? False for a superblock that is not memfs.
 pub fn sb_busy(sb: u32) -> bool {
     let m = { let g = MOUNTS.lock(); g.iter().find(|m| m.sb == sb || m.outer == sb).cloned() };
     m.map_or(false, |m| !idle(&m))
 }
 
-fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().find(|m| m.prefix == prefix).cloned() }
+/// The memfs on top at `prefix`: other mounts may stand under it.
+fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().rev().find(|m| m.prefix == prefix).cloned() }
 
 /// `MS_REMOUNT` of the memfs at `prefix`: `ro`/`nodev` and the `size=`/`nr_inodes=` of `data`.
 /// 0 or -errno: EBUSY going read-only with writers open, EINVAL for a limit below current use.
@@ -1155,20 +1204,20 @@ pub fn serves(port: u32) -> bool { MOUNTS.lock().iter().any(|m| m.port == port) 
 /// True when a memfs mount is at `prefix`.
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
-/// umount(2) of the memfs at `prefix`. Busy = an open file, a mapping or a task's cwd inside: EBUSY.
-/// `force` (MNT_FORCE) tears it down regardless; `detach` (MNT_DETACH) removes the path now and
+/// umount(2) of the memfs at `prefix`. Busy = an open file or a mapping: EBUSY (the caller looks for a task's cwd inside).
+/// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
-pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
+pub fn unmount(prefix: &str, detach: bool) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let held = !idle(&m);
-    if !force && !detach && (held || sched::any_cwd_under(prefix.as_bytes())) { return -16; }
+    if !detach && held { return -16; }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };
         g.remove(i);
     }
     vfs_server::unregister_mount(prefix, m.port);
-    if detach && !force && held {
+    if detach && held {
         let mut g = DETACHED.lock();
         g.insert(m.port, m.clone());
         DETACHED_N.store(g.len(), Ordering::Relaxed);
@@ -1224,6 +1273,12 @@ impl fscore::fast::FastFs for MemFast {
         let Some(m) = mnt_by_port(port) else { return -9 };
         match m.fs.read_ino(Ino(ino), pos, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
+    fn fault_fill(&self, port: u32, ino: u64, len: usize, pos: u64) -> Option<isize> {
+        let m = mnt_by_port(port)?;
+        let (size, reg) = m.fs.size_and_reg(Ino(ino)).ok()?;
+        if !reg { return None; }
+        filemap::populate(&m.fs.fm()?, Ino(ino), size, pos, len).map(|n| n as isize)
+    }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         self.pread(port, file_id, dst, len, pos, 0).unwrap_or(-9)
     }
@@ -1238,9 +1293,11 @@ impl fscore::fast::FastFs for MemFast {
         ok
     }
     fn wfault_around(&self, _port: u32) -> bool { true }
-    fn page_wnear(&self, port: u32, ino: u64, pgoff: u64) -> bool {
-        let Some(m) = mnt_by_port(port) else { return false };
-        m.fs.page_charged(ino, pgoff)
+    fn pages_wnear(&self, port: u32, ino: u64, pgoff: u64, n: usize) -> u64 {
+        let Some(m) = mnt_by_port(port) else { return 0 };
+        let (may, charged) = m.fs.pages_wnear(ino, pgoff, n);
+        if charged { m.serve.drop_inode(ino); } // st_blocks changed
+        may
     }
     fn seals(&self, port: u32, file_id: u64) -> Option<u32> {
         let m = mnt_by_port(port)?;

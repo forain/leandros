@@ -1248,6 +1248,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_chdir\0", 1) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_opath\0", 2) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_deleted\0", 7) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_deleted\0", 7) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_cpu\0", 3) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_cpu\0", 3) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_hup\0", 4) { failures += 1; }
@@ -1311,6 +1313,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_flock_conflict() { failures += 1; }
     if !test_fcntl_byte_range_conflict() { failures += 1; }
     if !test_mount_fd_share_stress() { failures += 1; }
+    if !test_reopen_while_renamed(b"reopen_renamed_file\0", false) { failures += 1; }
+    if !test_reopen_while_renamed(b"reopen_renamed_dir\0", true) { failures += 1; }
     if !test_ofd_locks(b"/tmp/vt_ofd_lock\0", b"ofd_locks_tmpfs\0") { failures += 1; }
     if !test_ofd_locks(b"/home/.vfstest/vt_ofd_lock\0", b"ofd_locks_f2fs\0") { failures += 1; }
     if !test_permission_enforced() { failures += 1; }
@@ -2159,6 +2163,48 @@ unsafe fn test_mount_fd_share_stress() -> bool {
         if !good || st != 0 { ok = false; }
         if !ok { break; }
     }
+    report(name, ok)
+}
+
+/// open("/proc/self/fd/N") opens the file the descriptor has while another process keeps giving its name to another file.
+unsafe fn test_reopen_while_renamed(name: &[u8], dir: bool) -> bool {
+    let (a, b, c) = (b"/home/.vfstest/rn_a\0".as_ptr(), b"/home/.vfstest/rn_b\0".as_ptr(), b"/home/.vfstest/rn_c\0".as_ptr());
+    let clear = || for p in [a, b, c] { unlink(p); rmdir(p); };
+    clear();
+    let mut ok = true;
+    for p in [a, b] {
+        if dir { ok &= mkdir(p, 0o755) == 0; }
+        else { let f = open(p, O_CREAT | O_WRONLY, 0o644); ok &= f >= 0; close(f); }
+    }
+    let fd = open(a, O_RDONLY, 0);
+    let want = dev_ino_fd(fd);
+    ok &= fd >= 0;
+    let pid = if ok { fork() } else { -1 };
+    if pid == 0 { loop { rename(a, c); rename(b, a); rename(c, b); } }
+    if pid > 0 {
+        let mut p = [0u8; 40];
+        fmt_fd_path(&mut p, fd);
+        for _ in 0..2000 {
+            let n = open(p.as_ptr(), O_RDONLY, 0);
+            ok &= n >= 0 && dev_ino_fd(n) == want;
+            if n >= 0 { close(n); }
+            if !ok { break; }
+        }
+        syscall2(SYS_KILL_, pid as usize, 9);
+        wait4(pid, core::ptr::null_mut(), 0, core::ptr::null_mut());
+        ok &= open(p.as_ptr(), O_RDONLY | O_NOFOLLOW_X, 0) == -1 && get_errno() == 40;
+        // A directory is not made or emptied by an open.
+        if dir { ok &= open(p.as_ptr(), O_RDONLY | O_CREAT, 0o644) == -1 && get_errno() == 21; }
+        else {
+            // Without any name too.
+            clear();
+            let n = open(p.as_ptr(), O_RDONLY, 0);
+            ok &= n >= 0 && dev_ino_fd(n) == want;
+            if n >= 0 { close(n); }
+        }
+    } else { ok = false; }
+    if fd >= 0 { close(fd); }
+    clear();
     report(name, ok)
 }
 
@@ -3123,7 +3169,7 @@ const EINVAL_X: i32 = 22;
 /// Reviewer-found FIFO gaps (lane fsspecial2), on the filesystem rooted at `root`.
 /// `which`: 0 per-descriptor write right, 1 chdir/truncate never open a FIFO, 2 O_PATH is a path handle,
 /// 3 a blocked open burns no CPU, 4 POLLHUP is per open, 5 O_RDWR releases its writer on close and polls
-/// POLLOUT, 6 non-blocking read before any writer is EOF.
+/// POLLOUT, 6 non-blocking read before any writer is EOF, 7 a deleted FIFO or device opens through its O_PATH descriptor.
 unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
     let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fx_a");
     unlink(a);
@@ -3215,6 +3261,37 @@ unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
             close(rw); // the writer reference leaves with the descriptor, not with the last reader
             chk!(poll1_(r, 1) & 0x10 != 0);
             close(r);
+        }
+        7 => {
+            // An O_PATH descriptor still opens the FIFO or device it names when the name is gone.
+            let mut fb = [0u8; 40];
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && unlink(a) == 0);
+            fmt_fd_path(&mut fb, p);
+            chk!(open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            // Another O_PATH descriptor of it waits for nobody and is no reader.
+            let q = open(fb.as_ptr(), O_PATH_X, 0);
+            chk!(q >= 0 && open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            close(q);
+            let r = open(fb.as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+            let w = open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0);
+            chk!(r > p && w > p);
+            chk!(write(w, b"z".as_ptr(), 1) == 1 && read(r, buf.as_mut_ptr(), 8) == 1 && buf[0] == b'z');
+            close(w); close(r); close(p);
+            // The numbers of /dev/null; a nodev mount refuses it by either name.
+            chk!(syscall4(SYS_MKNODAT_, AT_FDCWD as usize, a as usize, 0o020666, (1 << 8) | 3) == 0);
+            let d = open(a, O_RDWR, 0);
+            let refused = d == -1 && get_errno() == EACCES;
+            chk!(d >= 0 || refused);
+            if d >= 0 { close(d); }
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && unlink(a) == 0);
+            fmt_fd_path(&mut fb, p);
+            let d = open(fb.as_ptr(), O_RDWR, 0);
+            if refused { chk!(d == -1 && get_errno() == EACCES); }
+            else { chk!(d > p && write(d, b"z".as_ptr(), 1) == 1 && read(d, buf.as_mut_ptr(), 8) == 0); }
+            if d >= 0 { close(d); }
+            close(p);
         }
         _ => {
             chk!(read(open(a, O_RDONLY | O_NONBLOCK, 0), buf.as_mut_ptr(), 8) == 0);

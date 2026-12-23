@@ -50,7 +50,7 @@ pub trait FuseTransport: Send + Sync {
     fn reply_notify(&self, _unique: u64, _nodeid: u64, _parts: &[&[u8]]) {}
     fn init(&self) -> InitInfo;
     fn dead(&self) -> bool;
-    /// End the connection: every request fails (umount -f).
+    /// End the connection now (umount with MNT_FORCE): every waiting call and every later one fails, the daemon reads ENODEV.
     fn abort(&self) {}
     /// The mount is going away: DESTROY (bounded wait) and release the connection.
     fn destroy(&self) {}
@@ -69,7 +69,7 @@ impl FuseTransport for DevTransport {
         let mut g = crate::CONNS.lock();
         crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(InitInfo::default(), |c| c.init)
     }
-    fn abort(&self) { crate::abort(self.open_id) }
+    fn abort(&self) { crate::abort_g(self.ci, self.open_id) }
     #[cfg(feature = "module")]
     fn destroy(&self) { crate::conn_destroy(self.ci, self.open_id) }
     fn dead(&self) -> bool {

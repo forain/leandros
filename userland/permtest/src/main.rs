@@ -88,6 +88,11 @@ use leandros_libc::syscall::{syscall2, syscall3, syscall4, syscall5};
 #[cfg(target_arch = "aarch64")] const SYS_FCHOWNAT:   usize = 54;
 #[cfg(target_arch = "x86_64")]  const SYS_FCHOWNAT:   usize = 260;
 
+#[cfg(target_arch = "aarch64")] const SYS_FCHOWN:     usize = 55;
+#[cfg(target_arch = "x86_64")]  const SYS_FCHOWN:     usize = 93;
+#[cfg(target_arch = "aarch64")] const SYS_FCNTL:      usize = 25;
+#[cfg(target_arch = "x86_64")]  const SYS_FCNTL:      usize = 72;
+
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const UTIME_NOW:  i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
@@ -160,6 +165,12 @@ unsafe fn raw_getgroups(out: &mut [u32; 32]) -> isize {
 }
 unsafe fn raw_lchown(path: *const u8, uid: u32, gid: u32) -> isize {
     xret(syscall5(SYS_FCHOWNAT, AT_FDCWD as usize, path as usize, uid as usize, gid as usize, AT_SYMLINK_NOFOLLOW))
+}
+unsafe fn raw_fchown(fd: i32, uid: u32, gid: u32) -> isize {
+    xret(syscall3(SYS_FCHOWN, fd as usize, uid as usize, gid as usize) as isize)
+}
+unsafe fn raw_fcntl(fd: i32, cmd: usize, arg: i32) -> isize {
+    xret(syscall3(SYS_FCNTL, fd as usize, cmd, arg as usize) as isize)
 }
 unsafe fn raw_lstat(path: *const u8, buf: *mut u8) -> isize {
     xret(syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, path as usize, buf as usize, AT_SYMLINK_NOFOLLOW))
@@ -392,7 +403,7 @@ unsafe fn teardown(root: &[u8]) {
               b"/sticky/rootfile\0", b"/sticky/otherfile\0", b"/sticky/mine\0", b"/sticky/mine2\0",
               b"/sticky/renamed\0", b"/home/f\0", b"/home/l\0", b"/home/g\0", b"/home/s\0",
               b"/open777/f\0", b"/open777/g\0", b"/open777/l\0", b"/open777/sock\0",
-              b"/open777/sock600\0", b"/rootfile\0", b"/ownfile\0",
+              b"/open777/sock600\0", b"/open777/ff\0", b"/rootfile\0", b"/ownfile\0",
               b"/grpdir/f\0", b"/grpfile\0", b"/rw666\0", b"/ownlink\0",
               b"/exe644\0", b"/exe755\0", b"/exe700\0",
               b"/dacl/sub/subsub/f\0", b"/dacl/sub/f\0", b"/dacl/f\0"] {
@@ -857,9 +868,184 @@ unsafe fn case_utimens(root: &[u8]) -> bool {
     let now_both: [i64; 4] = [0, UTIME_NOW, 0, UTIME_NOW];
     ok &= step(raw_utimensat(rw.as_ptr(), now_both.as_ptr(), 0) == 0, b"UTIME_NOW pair on writable foreign file is allowed");
     ok &= step(fails_with(raw_utimensat(rw.as_ptr(), times.as_ptr(), 0), EPERM), b"explicit times on writable foreign file is still EPERM");
+    let before = stat_times(rw.as_ptr(), true);
+    for one in [[0, UTIME_NOW, 0, UTIME_OMIT], [0, UTIME_OMIT, 0, UTIME_NOW]] {
+        ok &= step(fails_with(raw_utimensat(rw.as_ptr(), one.as_ptr(), 0), EPERM), b"one now and one omitted on writable foreign file is EPERM");
+    }
+    ok &= step(before.is_some() && stat_times(rw.as_ptr(), true) == before, b"refused times changed nothing");
     // Bad nanoseconds.
     let bad: [i64; 4] = [0, 1_000_000_000, 0, 0];
     ok &= step(fails_with(raw_utimensat(own.as_ptr(), bad.as_ptr(), 0), EINVAL), b"nsec out of range is EINVAL");
+    ok
+}
+
+/// "/proc/self/fd/<n>\0".
+fn fd_link(n: i32) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    p[..14].copy_from_slice(b"/proc/self/fd/");
+    let (mut t, mut i, mut v) = ([0u8; 10], 10, n as u32);
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    p[14..14 + 10 - i].copy_from_slice(&t[i..]);
+    p
+}
+
+/// As uid 1000: the read end of root's pipe and of root's 0644 FIFO opens again for reading only (the pipe not at all, it is
+/// 0600); the pipe that root gave to uid 1000 opens both ways. The descriptors are inherited, see `PIPES`.
+static mut PIPES: [i32; 3] = [-1; 3];
+unsafe fn case_pipe_reopen(_root: &[u8]) -> bool {
+    let [theirs, fifo, given] = PIPES;
+    let mut ok = true;
+    let mut again = |fd: i32, how: i32, tag: &[u8], want: i32| {
+        let f = open(fd_link(fd).as_ptr(), how | O_NONBLOCK, 0);
+        let good = if want == 0 { f >= 0 } else { fails_with(f as isize, want) };
+        ok &= step(good, tag);
+        if f >= 0 { close(f); }
+    };
+    again(theirs, O_WRONLY, b"write end of another's pipe is EACCES", EACCES);
+    again(theirs, O_RDWR, b"both ends of another's pipe is EACCES", EACCES);
+    again(theirs, O_RDONLY, b"read end of another's pipe is EACCES", EACCES);
+    again(fifo, O_WRONLY, b"write end of a 0644 FIFO is EACCES", EACCES);
+    again(fifo, O_RDONLY, b"read end of a 0644 FIFO", 0);
+    again(given, O_WRONLY, b"write end of a pipe given to the user", 0);
+    again(given, O_RDONLY, b"read end of a pipe given to the user", 0);
+    ok
+}
+
+/// O_NOATIME is for the owner, at open and at F_SETFL, also for a file that anybody may read and write.
+unsafe fn case_noatime(root: &[u8]) -> bool {
+    const O_NOATIME: i32 = 0o1000000;
+    let mut ok = true;
+    let (own, theirs) = (p!(root, b"/ownfile\0"), p!(root, b"/rw666\0"));
+    let f = open(own.as_ptr(), O_RDONLY | O_NOATIME, 0);
+    ok &= step(f >= 0, b"O_NOATIME on the own file");
+    if f >= 0 { close(f); }
+    ok &= step(fails_with(open(theirs.as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), b"O_NOATIME on another's file is EPERM");
+    let f = open(theirs.as_ptr(), O_RDONLY, 0);
+    ok &= step(f >= 0, b"plain open of another's file");
+    ok &= step(fails_with(open(fd_link(f).as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), b"O_NOATIME through /proc/self/fd is EPERM");
+    ok &= step(fails_with(raw_fcntl(f, 4, O_NOATIME), EPERM), b"F_SETFL O_NOATIME on another's file is EPERM");
+    ok &= step(raw_fcntl(f, 4, O_NONBLOCK) == 0, b"F_SETFL O_NONBLOCK is allowed");
+    if f >= 0 { close(f); }
+    let f = open(own.as_ptr(), O_RDONLY, 0);
+    ok &= step(raw_fcntl(f, 4, O_NOATIME) == 0 && raw_fcntl(f, 3, 0) & O_NOATIME as isize != 0, b"F_SETFL O_NOATIME on the own file");
+    if f >= 0 { close(f); }
+    ok
+}
+
+/// Set an access ACL of `n` entries on `path`: rwx for its owner and for uid 1000, 1001, ..., mask rwx, nothing for others.
+unsafe fn set_acl_of(path: *const u8, n: usize) -> bool {
+    let mut v = [0u8; 4 + 32 * 8];
+    v[..4].copy_from_slice(&2u32.to_le_bytes());
+    for i in 0..n {
+        let (tag, perm, id) = if i == 0 { (0x01u16, 7u16, u32::MAX) }
+            else if i == n - 1 { (0x20, 0, u32::MAX) }
+            else if i == n - 2 { (0x10, 7, u32::MAX) }
+            else if i == n - 3 { (0x04, 0, u32::MAX) }
+            else { (0x02, 7, UID_USER + i as u32 - 1) };
+        let o = 4 + i * 8;
+        v[o..o + 2].copy_from_slice(&tag.to_le_bytes());
+        v[o + 2..o + 4].copy_from_slice(&perm.to_le_bytes());
+        v[o + 4..o + 8].copy_from_slice(&id.to_le_bytes());
+    }
+    raw_setxattr(path, b"system.posix_acl_access\0".as_ptr(), v.as_ptr(), 4 + n * 8) == 0
+}
+/// The mask entry of the access ACL of `path`.
+unsafe fn acl_mask(path: *const u8) -> Option<u16> {
+    let mut v = [0u8; 4 + 32 * 8];
+    let n = raw_getxattr(path, b"system.posix_acl_access\0".as_ptr(), v.as_mut_ptr(), v.len());
+    if n < 4 { return None; }
+    v[4..n as usize].chunks_exact(8).find(|e| e[..2] == [0x10, 0]).map(|e| u16::from_le_bytes([e[2], e[3]]))
+}
+unsafe fn acl_file_opens(root: &[u8]) -> bool {
+    let f = open(p!(root, b"/open777/acl\0").as_ptr(), O_RDONLY, 0);
+    f >= 0
+}
+unsafe fn acl_file_refused(root: &[u8]) -> bool {
+    fails_with(open(p!(root, b"/open777/acl\0").as_ptr(), O_RDONLY, 0) as isize, EACCES)
+}
+/// As root: chmod and fchmod to 0600 take the rights of everybody that the ACL names, however long it is.
+unsafe fn case_acl_chmod(root: &[u8]) -> bool {
+    let mut ok = true;
+    let f = p!(root, b"/open777/acl\0");
+    for n in [5usize, 31, 32] {
+        for by_fd in [false, true] {
+            ok &= step(create(f.as_ptr(), 0o600), b"create the file");
+            ok &= step(set_acl_of(f.as_ptr(), n), b"set the ACL");
+            ok &= step(run_as(UID_USER, UID_USER, acl_file_opens, root), b"the named user opens it");
+            let r = if by_fd {
+                let fd = open(f.as_ptr(), O_RDONLY, 0);
+                let r = fchmod(fd, 0o600);
+                close(fd);
+                r
+            } else { chmod(f.as_ptr(), 0o600) };
+            ok &= step(r == 0, b"chmod 0600");
+            ok &= step(acl_mask(f.as_ptr()) == Some(0), b"the mask is empty after it");
+            ok &= step(run_as(UID_USER, UID_USER, acl_file_refused, root), b"the named user is refused");
+            unlink(f.as_ptr());
+        }
+    }
+    ok
+}
+
+/// Made in a set-group-ID directory: everything gets the directory's group, a directory the bit too.
+/// As uid 1000, a member of `video` (the group of <root>/open777/sg) and not of the group of <root>/open777/sn.
+unsafe fn case_setgid_dir(root: &[u8]) -> bool {
+    let mut ok = true;
+    let (f, q, d, l) = (p!(root, b"/open777/sg/f\0"), p!(root, b"/open777/sg/q\0"), p!(root, b"/open777/sg/d\0"), p!(root, b"/open777/sg/l\0"));
+    ok &= step(create(f.as_ptr(), 0o2755) && stat_gid(f.as_ptr()) == GID_VIDEO, b"a file has the directory's group");
+    ok &= step(stat_mode(f.as_ptr()) & 0o7777 == 0o2755, b"a member of the group may make a set-group-ID file");
+    ok &= step(raw_mknod(q.as_ptr(), S_IFIFO | 0o644) == 0 && stat_gid(q.as_ptr()) == GID_VIDEO, b"a FIFO has the directory's group");
+    ok &= step(mkdir(d.as_ptr(), 0o755) == 0 && stat_gid(d.as_ptr()) == GID_VIDEO, b"a directory has the directory's group");
+    ok &= step(stat_mode(d.as_ptr()) & 0o7777 == 0o2755, b"a directory gets the bit");
+    let mut st = [0u8; STAT_SIZE];
+    ok &= step(raw_symlink(b"x\0".as_ptr(), l.as_ptr()) == 0 && raw_lstat(l.as_ptr(), st.as_mut_ptr()) == 0
+               && st[STAT_GID_OFF..STAT_GID_OFF + 4] == GID_VIDEO.to_le_bytes(), b"a symlink has the directory's group");
+    let n = p!(root, b"/open777/sn/f\0");
+    ok &= step(create(n.as_ptr(), 0o2755) && stat_gid(n.as_ptr()) == GID_NONE, b"a file of a non-member has the group");
+    ok &= step(stat_mode(n.as_ptr()) & 0o7777 == 0o755, b"a non-member gets no set-group-ID file");
+    let c = p!(root, b"/open777/c\0");
+    ok &= step(create(c.as_ptr(), 0o644) && stat_gid(c.as_ptr()) == UID_USER, b"a plain directory leaves the creator's group");
+    for x in [f, q, l, n, c] { unlink(x.as_ptr()); }
+    rmdir(d.as_ptr());
+    ok
+}
+
+/// rename: two names of one file both stay, and a rename that fails leaves its target.
+unsafe fn case_rename_keeps(root: &[u8]) -> bool {
+    let mut ok = true;
+    let (a, b) = (p!(root, b"/open777/ra\0"), p!(root, b"/open777/rb\0"));
+    ok &= step(create(a.as_ptr(), 0o644) && raw_link(a.as_ptr(), b.as_ptr()) == 0, b"one file with two names");
+    ok &= step(rename(a.as_ptr(), b.as_ptr()) == 0, b"rename between them succeeds");
+    ok &= step(raw_access(a.as_ptr(), F_OK) == 0 && raw_access(b.as_ptr(), F_OK) == 0, b"both names stay");
+    unlink(a.as_ptr()); unlink(b.as_ptr());
+    // Twenty directories deep, the last path fits in PATH_MAX below `rd` and not below a target with a long name: tmpfs, which
+    // keeps whole paths, refuses that rename. Elsewhere it may succeed.
+    let (src, up) = (p!(root, b"/open777/rd\0"), root.len() + 9);
+    let mut dst = [0u8; 128 + 256];
+    dst[..up].copy_from_slice(&src[..up]);
+    dst[up..up + 250].fill(b't');
+    let mut deep = [0u8; 4096];
+    let top = up + 2;
+    deep[..top].copy_from_slice(&src[..top]);
+    let mut made = mkdir(src.as_ptr(), 0o755) == 0 && mkdir(dst.as_ptr(), 0o755) == 0;
+    for i in 0..20 {
+        let at = top + i * 201;
+        deep[at] = b'/';
+        deep[at + 1..at + 201].fill(b'c');
+        made &= mkdir(deep.as_ptr(), 0o755) == 0;
+    }
+    ok &= step(made, b"make the deep directories");
+    if made {
+        let r = rename(src.as_ptr(), dst.as_ptr());
+        ok &= step(raw_access(dst.as_ptr(), F_OK) == 0, b"the target is there after the rename");
+        if r == 0 { ok &= step(rename(dst.as_ptr(), src.as_ptr()) == 0, b"and back"); }
+        ok &= step(raw_access(deep.as_ptr(), F_OK) == 0, b"the tree is whole");
+    }
+    for i in (0..20).rev() {
+        rmdir(deep.as_ptr());
+        deep[top + i * 201] = 0;
+    }
+    rmdir(src.as_ptr()); rmdir(dst.as_ptr());
     ok
 }
 
@@ -1037,7 +1223,37 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
         }
     }
 
+    {
+        let (mut a, mut b) = ([-1i32; 2], [-1i32; 2]);
+        let path = p!(root, b"/open777/ff\0");
+        let made = pipe(a.as_mut_ptr()) == 0 && pipe(b.as_mut_ptr()) == 0 && raw_mknod(path.as_ptr(), S_IFIFO | 0o644) == 0;
+        let rd = open(path.as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+        let mut st = [0u8; STAT_SIZE];
+        let given = raw_fchown(b[0], UID_USER, UID_USER) == 0
+            && raw_stat(fd_link(b[1]).as_ptr(), st.as_mut_ptr()) == 0
+            && st[STAT_UID_OFF..STAT_UID_OFF + 4] == UID_USER.to_le_bytes();
+        if !report(core::slice::from_raw_parts(named(b"pipe_fchown"), 11 + tag.len()), given) { failures += 1; }
+        PIPES = [a[0], rd, b[0]];
+        if made && rd >= 0 { case!(b"pipe_reopen_asks_mode", UID_USER, case_pipe_reopen); }
+        else if !report(core::slice::from_raw_parts(named(b"pipe_reopen_asks_mode"), 21 + tag.len()), false) { failures += 1; }
+        for f in [a[0], a[1], b[0], b[1], rd] { if f >= 0 { close(f); } }
+        unlink(path.as_ptr());
+    }
+
     case!(b"utimens_rules", UID_USER, case_utimens);
+    case!(b"noatime_is_the_owners", UID_USER, case_noatime);
+    case!(b"acl_follows_chmod", 0, case_acl_chmod);
+    {
+        let mut made = true;
+        for (d, g) in [(p!(root, b"/open777/sg\0"), GID_VIDEO), (p!(root, b"/open777/sn\0"), GID_NONE)] {
+            made &= mkdir(d.as_ptr(), 0o777) == 0 && chown(d.as_ptr(), 0, g) == 0 && chmod(d.as_ptr(), 0o2777) == 0;
+        }
+        let ok = made && run_as_groups(UID_USER, UID_USER, &[GID_VIDEO], case_setgid_dir, root);
+        if !report(core::slice::from_raw_parts(named(b"setgid_dir_gives_group"), 22 + tag.len()), ok) { failures += 1; }
+        rmdir(p!(root, b"/open777/sg\0").as_ptr());
+        rmdir(p!(root, b"/open777/sn\0").as_ptr());
+    }
+    case!(b"rename_keeps_names", UID_USER, case_rename_keeps);
     case!(b"utimens_root", 0, case_utimens_root);
 
     case!(b"default_acl_inherit", UID_USER, case_default_acl_inherit);

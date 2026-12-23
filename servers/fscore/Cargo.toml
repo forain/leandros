@@ -29,10 +29,22 @@ sched  = { path = "../../sched", optional = true }
 name = "filemap"
 required-features = ["kernel"]
 [[test]]
+name = "open_rights"
+required-features = ["kernel"]
+[[test]]
 name = "serve_walk"
 required-features = ["kernel"]
 [[test]]
 name = "fscgen"
+required-features = ["kernel"]
+[[test]]
+name = "syncer"
+required-features = ["kernel"]
+[[test]]
+name = "pattr"
+required-features = ["kernel"]
+[[test]]
+name = "perm_all"
 required-features = ["kernel"]
 [[test]]
 name = "openfiles"

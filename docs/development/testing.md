@@ -30,6 +30,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `ptytest` | `/dev/ptmx` + `/dev/pts/N`: the rings, termios line discipline, ioctl routing (also run as a non-root user) |
 | `vttest` | The virtual consoles: VT/KD ioctls, switching, per-VT state |
 | `killmt` | `kill -9` of a multithreaded process across several modes, including siblings spinning on other CPUs at the moment of the kill |
+| `mountopt` | `mount`, `mount -a` with a table of its own, helpers, exit codes; the per-mount flags in `/proc/self/mountinfo` and whether they are in force, also for a mount inside another, for two mounts of one volume, for `/proc` with the usual flags, and for one mount of a volume alone (`remount,bind,ro`, `noatime`, `nosymfollow`; the last two also in another mount namespace) |
 | `spawnwedge` | The musl thread/fork lock hand-off regression (`CLONE_PARENT_SETTID`): repeated `fork`/`posix_spawn` from a multithreaded process under allocator pressure. Run it at 200 spawns — the default 20 hid a second bug (an O(n) buddy `free`). |
 | `idletest` | The system genuinely idles rather than busy-polling |
 | `drmsmoke` | Raw-ioctl DRM smoke test against `/dev/dri/card0`: a real atomic commit, the console/scanout hand-off it must cause, page-flip timestamp classification, framebuffer and buffer-object lifetimes; `--hold` paints a checkable frame and leaves it on the scanout for capture |
@@ -115,7 +116,7 @@ Suites added since 2026-10-18 (all in `SUITES` of `runtests.py`, or commands in 
 | `listentag`, `nettag2`, `vfstag`, `kparks`, `pollnarrow` | Narrow parking: a TCP listener's pollers, blocked VFS waiters, console poll/epoll and `VT_WAITACTIVE` park on their own key and wake on their event |
 | `trialwatchtest.py`, `psklogtest.py`, `straysweep`, `serialkbd`, `serialxfer`, `powerctltest.py` | The netwatch trial watch; no PSK in logs or `/proc/cmdline`; init's stray sweep not killing sshd threads; serial-console bytes never appearing as keyboard events; serial file push; power off from the greeter and a user session |
 | `rpi5check` | The rpi5 kernel compile-checks inside `runtests` |
-| `permtest` (not in regress) | Includes the backlight group cases; run it explicitly |
+| `permtest` (suites `priv` and `regress`) | Includes the backlight group cases |
 | `bttest`, `kmodctltest`, `netlinktest`, `proctest`, `strtest`, `floattest` | Bluetooth host core, module control, netlink, `/proc`, musl string conformance, hard-float C ABI |
 
 Added in the 2026-11-11 to 11-17 wave:

@@ -50,7 +50,9 @@ pub(crate) fn start_reaper() {
 /// device and a remount at the same path cannot collide) and is fully live: writes through open fds and mappings,
 /// background writeback and checkpoints continue. Finalize flushes every dirty page (mapped ones included) and then
 /// runs the ordinary unmount (umount checkpoint).
-pub(crate) struct F2fsDetached { pub port: u32, pub key: &'static str, pub range: Option<(u64, u64)> }
+///
+/// `force` (MNT_FORCE with MNT_DETACH): pages that cannot be written any more, the disk is gone, do not keep the volume.
+pub(crate) struct F2fsDetached { pub port: u32, pub key: &'static str, pub range: Option<(u64, u64)>, pub force: bool }
 impl fscore::detach::Detached for F2fsDetached {
     fn port(&self) -> u32 { self.port }
     fn busy(&self) -> bool {
@@ -58,26 +60,27 @@ impl fscore::detach::Detached for F2fsDetached {
         fscore::serve::get(self.port).map_or(false, |s| s.open_files() > 0) || crate::syscall::mmap_files_on_port(self.port)
     }
     fn finalize(&self) {
-        // Pages that could not be written back keep the volume: a later reap retries.
-        if f2fs_server::flush_all(self.port) && f2fs_server::unmount(self.key, self.port) {
+        // Pages that could not be written back keep the volume: a later reap retries. Not after a forced umount.
+        let clean = f2fs_server::flush_all(self.port);
+        if (clean || self.force) && f2fs_server::unmount(self.key, self.port) {
             fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
             if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
         } else {
             // Teardown refused (an alias or nested mount appeared): never drop the entry, the device fence and the
             // checkpoint still belong to it. Re-register so a later reap retries.
             crate::serial_print_str("[FSDETACH] f2fs finalize failed; keeping the detached entry: "); crate::serial_print_str(self.key); crate::serial_print_str("\n");
-            fscore::detach::register(Arc::new(F2fsDetached { port: self.port, key: self.key, range: self.range }));
+            fscore::detach::register(Arc::new(F2fsDetached { port: self.port, key: self.key, range: self.range, force: self.force }));
         }
     }
 }
 
 /// MNT_DETACH of the f2fs volume at `target` whose holders (open files, mappings) keep it alive. True when the mount
 /// went into the detach registry (the path is free from here on).
-pub(crate) fn detach_f2fs(target: &str, port: u32) -> bool {
+pub(crate) fn detach_f2fs(target: &str, port: u32, force: bool) -> bool {
     let range = fscore::fast::key_range_of_port(port);
     let Some(key) = f2fs_server::detach_rekey(target, port) else { return false };
     vfs_server::unregister_mount_keep_fast(target, port);
-    fscore::detach::register(Arc::new(F2fsDetached { port, key, range }));
+    fscore::detach::register(Arc::new(F2fsDetached { port, key, range, force }));
     start_reaper();
     true
 }
