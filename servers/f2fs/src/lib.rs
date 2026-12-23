@@ -9335,11 +9335,15 @@ const RO_QUIET_MS: u32 = 10;
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
 /// Returns 0, -22 (no f2fs volume behind `port`), -16 (a file is mapped shared and writable and `force` is not set, or a writer
 /// keeps dirtying pages; the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
-/// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
+/// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`), or -4 (the
+/// caller is being killed; the mount stays read-write).
 /// `force`: the mappings stay. Before the write-back `Serve` is told that the mount is read-only: from then on no clean page
 /// becomes writable (`ServeFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is
 /// a SIGBUS. The same holds for a mapping made after the check.
 /// Linux refuses also while a file is only open for writing. We do not (card f2fs-double-mount-leftovers).
+///
+/// From the moment `Serve` is told until it agrees with the volume again the caller must not be reaped (`must_finish`): nobody
+/// else would put it right. That part ends by itself: rounds of write-back, no new one after a fatal signal, and one checkpoint.
 pub fn remount_by_port(port: u32, ro: bool, force: bool) -> isize {
     let was_ro = match lock_mounts().iter().flatten().find(|m| m.port == port) { Some(m) => m.read_only, None => return -22 };
     if ro && !was_ro {
@@ -9347,14 +9351,16 @@ pub fn remount_by_port(port: u32, ro: bool, force: bool) -> isize {
         // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
         // disturbed nobody. What gets dirty until the switch is left for the rounds below.
         if !fsimpl::flush_all(port) { return -5; }
-        fsimpl::remounted(port, true);
     }
+    sched::ksync::must_finish_begin();
+    if ro && !was_ro { fsimpl::remounted(port, true); }
     let r = remount_locked(port, ro);
     // Refused or failed: `Serve` follows what the volume is now.
     if r != 0 {
         let now = lock_mounts().iter().flatten().find(|m| m.port == port).map(|m| m.read_only);
         if let Some(now) = now { fsimpl::remounted(port, now); }
     }
+    sched::ksync::must_finish_end();
     r
 }
 
@@ -9373,6 +9379,7 @@ fn remount_locked(port: u32, ro: bool) -> isize {
         // A store between the write-back and now: again, a few times (a busy writer cannot hold the caller).
         tries += 1;
         if tries >= 16 { return -16; }
+        if sched::signal::fatal_signal_pending() { return -4; }
     };
     let mut found = false;
     let mut rc: isize = 0;
