@@ -721,6 +721,7 @@ pub unsafe fn root_main(c: &mut Ctx) -> i32 {
     root_pidfd_getfd_cases();
     root_fsuid_cases(c);
     crate::hardening::root_hardening_cases();
+    crate::sticky::root_sticky_cases();
     add_fail(in_child(crate::rlimits::root_fsize_cwd, core::ptr::null_mut()));
     fails += in_child(drop_and_run, c as *mut Ctx as *mut c_void);
     let mut pa = PgArg { pg: c.victim_pg, root_member: c.victim_pg };

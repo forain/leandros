@@ -346,7 +346,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let walks = crate::aswalk::ForkMark::take();
+        let walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -653,6 +653,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -11; // EAGAIN
         }
         drop(rq);
+        drop(walks); // the child is where a walk finds it; the wait below may last for ever
         super::wake_up_an_idle_cpu();
         crate::prof::stamp(50);
 
@@ -834,7 +835,7 @@ pub fn clone_thread(
         let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
         let (page_table, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, heap_start, heap_end,
-             ctid_phys, ptid_phys, cwd, leader_as, nice, umask, root, signal_mask, groups,
+             cwd, leader_as, nice, umask, root, signal_mask, groups,
              no_new_privs) = {
             let rq = super::RUN_QUEUE.lock();
             match rq.find_pid(parent_pid) {
@@ -842,21 +843,6 @@ pub fn clone_thread(
                     let leader = rq.find_pid(t.tgid).unwrap_or(t);
                     rlimits = leader.rlimits;
                     affinity = t.affinity;
-                    let cp = if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-                        leader.address_space.as_ref()
-                            .and_then(|a| a.virt_to_phys(ctid))
-                    } else {
-                        None
-                    };
-                    // Resolved through the VMA tables like `cp`: no user
-                    // access under RUN_QUEUE. The caller prefaults the word,
-                    // so a None here means a bad pointer, not a lazy page.
-                    let pp = if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-                        leader.address_space.as_ref()
-                            .and_then(|a| a.virt_to_phys(ptid))
-                    } else {
-                        None
-                    };
                     let (hs, he) = leader.address_space.as_ref()
                         .map(|a| (a.heap_start, a.heap_end))
                         .unwrap_or((0, 0));
@@ -864,7 +850,7 @@ pub fn clone_thread(
                     // child below, CLONE_THREAD siblings included (see the
                     // note at the assignment).
                     (t.page_table, t.tgid, t.pgid, t.sid,
-                     t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, hs, he, cp, pp, t.cwd.clone(),
+                     t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, hs, he, t.cwd.clone(),
                      leader.address_space.clone(), t.priority, t.umask, t.root.clone(),
                      t.signal_mask, (t.ngroups, t.groups),
                      (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
@@ -881,16 +867,15 @@ pub fn clone_thread(
         // (CLONE_PARENT_SETTID). Both land before the child is enqueued, so
         // neither side can observe a stale word: under CLONE_VM the parent's
         // store is the child's view too.
-        if let Some(phys) = ctid_phys {
-            let virt = mm::phys_to_virt(phys);
+        // The caller prefaults the words. A bad pointer is ignored, as on Linux.
+        let put = |va: usize, v: u32| {
+            let _ = super::with_current_address_space_mut(|a| a.write_user_buf(va, &v.to_ne_bytes()));
+        };
+        if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
             // The child's own view: 1 when it is about to become a namespace init.
-            let ctid_val = if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid };
-            unsafe { core::ptr::write_volatile(virt as *mut u32, ctid_val); }
+            put(ctid, if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid });
         }
-        if let Some(phys) = ptid_phys {
-            let virt = mm::phys_to_virt(phys);
-            unsafe { core::ptr::write_volatile(virt as *mut u32, child_pid); }
-        }
+        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 { put(ptid, child_pid); }
 
         // ── Build and enqueue child task ──────────────────────────────────────
         let mut child = task::Task::new_kernel(

@@ -263,6 +263,8 @@ fn build_sys(fs: &Synth) {
             _ => Ok(0),
         });
         sp = sp.gated(gate).gate_decides_write();
+        // Linux lets only root read these.
+        if path.starts_with("sys/fs/protected_") { sp.mode = 0o600; }
         let _ = fs.add_path(&path, sp);
     }
 }
