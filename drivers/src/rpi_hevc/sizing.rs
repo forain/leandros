@@ -67,6 +67,15 @@ pub fn colmv_picsize(w: u32, h: u32) -> usize { colmv_stride(w) * (align_up(h as
 /// Guard length for a block of `block` bytes holding `len` usable bytes.
 pub fn guard_len(block: usize, len: usize) -> usize { block.saturating_sub(len).min(GUARD_MAX) }
 
+/// Guard bytes behind a frame of `frame` bytes that the hardware writes straight into a buffer of `cap` bytes
+/// at `phys`; `None`: it must not (out of the decoder's reach below `limit`, not page aligned, or no room for a
+/// guard, so an overrun would leave the buffer).
+pub fn direct_guard(phys: usize, cap: usize, frame: usize, limit: usize) -> Option<usize> {
+    if phys == 0 || phys & 4095 != 0 || frame == 0 || phys.checked_add(cap)? > limit { return None; }
+    let slack = cap.checked_sub(frame)?;
+    if slack < GUARD_MIN { None } else { Some(slack.min(GUARD_MAX)) }
+}
+
 /// Guard byte `i` (a rolling pattern so neither a zero fill nor a constant fill passes).
 pub const fn guard_byte(i: usize) -> u8 { (i as u8).wrapping_mul(31) ^ 0xA5 }
 

@@ -24,9 +24,11 @@ impl Mem {
 
     /// `len` bytes of zeroed contiguous memory (rounded up to a page; the
     /// buddy block behind it is a power of two pages).
-    pub fn alloc(len: usize) -> Result<Mem, isize> {
+    /// The memory lies below the physical address `limit` (a device that cannot reach all of it;
+    /// `usize::MAX` = anywhere).
+    pub fn alloc_below(len: usize, limit: usize) -> Result<Mem, isize> {
         let pages = len.div_ceil(4096).max(1);
-        let d = drivers::drm_device_interface::DrmDumbBuffer::create(4096, pages as u32, 8, 0).map_err(|_| ENOMEM)?;
+        let d = drivers::drm_device_interface::DrmDumbBuffer::create_below(4096, pages as u32, 8, 0, limit).map_err(|_| ENOMEM)?;
         match drivers::drm_device_interface::dumb_buffer_phys_order(d.handle) {
             Some((phys, order)) => Ok(Mem { handle: d.handle, phys, order, cap: 4096usize << order, obj: 0 }),
             None => { drivers::drm_device_interface::dumb_free_handle(d.handle); Err(ENOMEM) }
@@ -46,6 +48,12 @@ impl Mem {
     }
 
     pub fn capacity(&self) -> usize { self.cap }
+
+    /// Never free these pages: a device may still write to them. Takes a reference nobody gives back.
+    pub fn pin_forever(&self) {
+        if self.handle != 0 { let _ = drivers::drm_device_interface::prime_export_acquire(self.handle, 0); }
+        if self.obj != 0 { let _ = drivers::drm_device_interface::bo_acquire_obj(self.obj); }
+    }
 
     pub fn bytes(&self, n: usize) -> &mut [u8] {
         let n = n.min(self.cap);

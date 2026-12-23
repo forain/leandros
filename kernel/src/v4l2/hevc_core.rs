@@ -3,7 +3,7 @@
 //! `RPI_HEVC=y`: direct calls into `drivers::rpi_hevc` (inlined forwards, the same code as before).
 //! `RPI_HEVC=m`: the calls go through the `KHevcOps` table the `rpi_hevc` module registers with
 //! `kapi_hevc_register`; until it is loaded `stateless_init` / `bring_up` answer "no hardware".
-pub use drivers::rpi_hevc::api::{upload_cmds, Core, DmaBuf, FrameIn, Out, PicBufs, RunError};
+pub use drivers::rpi_hevc::api::{upload_cmds, CapBuf, Core, DmaBuf, FrameIn, Out, PicBufs, RunError};
 pub use drivers::rpi_hevc::api::{DECODE_SIZE, PPS_SIZE, SCALING_SIZE, SLICE_SIZE, SPS_SIZE};
 pub use drivers::rpi_hevc::job::Plan;
 pub use imp::*;

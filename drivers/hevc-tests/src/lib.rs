@@ -21,6 +21,25 @@ mod tests {
     use super::sizing::{pu_coeff_sizes, round_up_size};
     use super::regs::*;
 
+    #[test]
+    fn direct_capture_needs_reach_alignment_and_a_guard() {
+        use super::sizing::{direct_guard, sand_frame_bytes, GUARD_MAX, GUARD_MIN};
+        const LIM: usize = 1 << 32;
+        let fb = sand_frame_bytes(1920, 1080);
+        // 1080p in a 4 MiB block: room for the largest guard
+        assert_eq!(direct_guard(0x4000_0000, 4 << 20, fb, LIM), Some(GUARD_MAX));
+        assert_eq!(direct_guard(0x4000_0000, fb + GUARD_MIN, fb, LIM), Some(GUARD_MIN));
+        assert_eq!(direct_guard(0x4000_0000, fb + GUARD_MIN - 1, fb, LIM), None);
+        assert_eq!(direct_guard(0x4000_0000, fb - 1, fb, LIM), None);
+        // the last block below 4 GiB, then the first one the core cannot reach
+        assert_eq!(direct_guard(LIM - (4 << 20), 4 << 20, fb, LIM), Some(GUARD_MAX));
+        assert_eq!(direct_guard(LIM, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(LIM - 4096, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(0, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(0x4000_0040, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(usize::MAX & !4095, 4 << 20, fb, LIM), None);
+    }
+
     fn sps(w: u32, h: u32) -> Sps {
         Sps { chroma_format_idc: 1, width: w, height: h, log2_min_cb_minus3: 0, log2_diff_max_min_cb: 3,
               log2_min_tb_minus2: 0, log2_diff_max_min_tb: 3, max_th_depth_inter: 2, max_th_depth_intra: 2,
