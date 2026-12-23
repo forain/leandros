@@ -49,8 +49,8 @@ pub const MAX_BDEV: usize = 512;
 /// the contract `LOOP_CTL_GET_FREE` + `open("/dev/loopN")` relies on.
 pub const BOOT_LOOPS: usize = 8;
 /// Highest loop device count (indices 0..MAX_LOOPS). Beyond the boot set
-/// nodes are created on demand by `LOOP_CTL_ADD` / `LOOP_CTL_GET_FREE` and
-/// removed by `LOOP_CTL_REMOVE`, as Linux's loop-control does (lane taskmax).
+/// nodes are created on demand by `LOOP_CTL_ADD` / `LOOP_CTL_GET_FREE`; any
+/// is removed by `LOOP_CTL_REMOVE`, as Linux's loop-control does (lane taskmax).
 pub const MAX_LOOPS: usize = 256;
 /// Longest device name we store inline (`loop0p15` is 8).
 pub const NAME_MAX: usize = 16;
@@ -341,14 +341,20 @@ fn add_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> bool {
     true
 }
 
-/// Drop the node of an unbound loop device and its partition nodes.
-fn remove_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) {
-    let Some(slot) = b.iter().position(|e| e.in_use && matches!(e.backing, Backing::Loop(n) if n as usize == l)) else { return };
+/// Drop the node of loop device `l` and its partition nodes: 0, ENODEV when there is none, EBUSY while it is bound to a
+/// file or anybody has it or a partition of it open. Binding needs an open descriptor of the node, so nobody can bind
+/// it between the check and the removal; an open that looked the node up before finds it gone (ENXIO).
+fn remove_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> isize {
+    let Some(slot) = b.iter().position(|e| e.in_use && matches!(e.backing, Backing::Loop(n) if n as usize == l)) else { return -19 };
+    let open = |i: usize| crate::blk_open_count(i as u16) != 0;
+    if open(slot) || LOOPS.lock()[l].bound || b.iter().enumerate().any(|(i, e)| e.in_use
+        && matches!(e.backing, Backing::Part { parent, .. } if parent as usize == slot) && open(i)) { return -16; }
     for e in b.iter_mut() {
         if e.in_use && matches!(e.backing, Backing::Part { parent, .. } if parent as usize == slot) { e.in_use = false; }
     }
     b[slot].in_use = false;
     crate::devtmpfs::mark_dirty();
+    0
 }
 
 /// Mirror backend entries registered since the last call (boot disks on the
@@ -1755,8 +1761,7 @@ fn loop_control_ioctl(cmd: usize, arg: usize) -> isize {
             }
             -24 // EMFILE
         }
-        // Linux: ADD with an index that exists is EEXIST; REMOVE of a bound
-        // device is EBUSY. Existing boot nodes are reported as before (success
+        // Linux: ADD with an index that exists is EEXIST. Existing nodes are reported as before (success
         // for ADD of an unbound node) so old callers keep working.
         LOOP_CTL_ADD => {
             let n = arg as i64;
@@ -1767,11 +1772,9 @@ fn loop_control_ioctl(cmd: usize, arg: usize) -> isize {
         LOOP_CTL_REMOVE => {
             let n = arg as i64;
             if n < 0 || n as usize >= MAX_LOOPS { return -22; }
-            if LOOPS.lock()[n as usize].bound { return -16; }
-            // The boot set stays (Linux max_loop devices cannot be removed
-            // while open; keeping them is the safe reading).
-            if (n as usize) >= BOOT_LOOPS { remove_loop_node(&mut BDEVS.lock(), n as usize); }
-            n as isize
+            let r = remove_loop_node(&mut BDEVS.lock(), n as usize);
+            if r == 0 { crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK); }
+            r
         }
         _ => ENOTTY,
     }
