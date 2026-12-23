@@ -285,18 +285,18 @@ const PHYS_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 /// Returns `true` on success, `false` if an intermediate page-table node
 /// could not be allocated (OOM).
 pub unsafe fn map_4k(pml4_phys: usize, virt: usize, phys: usize, flags: PageTableFlags) -> bool {
-    let pml4_idx = (virt >> 39) & 0x1FF;
-    let pdpt_idx = (virt >> 30) & 0x1FF;
-    let pd_idx   = (virt >> 21) & 0x1FF;
-    let pt_idx   = (virt >> 12) & 0x1FF;
-
-    let pml4 = mm::phys_to_virt(pml4_phys) as *mut u64;
-    let pdpt = match ensure_table(pml4, pml4_idx, flags) { Some(p) => p, None => return false };
-    let pd   = match ensure_table(pdpt, pdpt_idx, flags) { Some(p) => p, None => return false };
-    let pt   = match ensure_table(pd,   pd_idx,   flags) { Some(p) => p, None => return false };
-
-    pt.add(pt_idx).write((phys as u64 & PHYS_ADDR_MASK) | flags.bits());
+    let pt = match leaf_table(pml4_phys, virt, flags) { Some(p) => p, None => return false };
+    pt.add((virt >> 12) & 0x1FF).write((phys as u64 & PHYS_ADDR_MASK) | flags.bits());
     true
+}
+
+/// The page table that holds the 4 KiB entry of `virt`, made if absent. None: out of memory.
+#[inline(always)]
+unsafe fn leaf_table(pml4_phys: usize, virt: usize, flags: PageTableFlags) -> Option<*mut u64> {
+    let pml4 = mm::phys_to_virt(pml4_phys) as *mut u64;
+    let pdpt = ensure_table(pml4, (virt >> 39) & 0x1FF, flags)?;
+    let pd = ensure_table(pdpt, (virt >> 30) & 0x1FF, flags)?;
+    ensure_table(pd, (virt >> 21) & 0x1FF, flags)
 }
 
 /// Unmap a single 4 KiB page and flush the TLB entry.
@@ -1149,6 +1149,25 @@ pub unsafe extern "C" fn arch_map_page(
     let mut f = translate_flags(flags);
     f |= PageTableFlags::PRESENT; // Always set present bit for valid mappings
     map_4k(page_table_root, virt, phys, f)
+}
+
+/// `arch_map_page` for `n` consecutive pages from `virt` with the frames `frames[..n]`: one walk per page table. Returns
+/// how many were mapped (fewer: no memory for a table).
+#[no_mangle]
+pub unsafe extern "C" fn arch_map_run(page_table_root: usize, virt: usize, frames: *const usize, n: usize, flags: u64) -> usize {
+    let f = translate_flags(flags) | PageTableFlags::PRESENT;
+    let mut done = 0usize;
+    while done < n {
+        let va = virt + (done << 12);
+        let first = (va >> 12) & 0x1FF;
+        let take = (512 - first).min(n - done);
+        let pt = match leaf_table(page_table_root, va, f) { Some(p) => p, None => break };
+        for i in 0..take {
+            pt.add(first + i).write_volatile((*frames.add(done + i) as u64 & PHYS_ADDR_MASK) | f.bits());
+        }
+        done += take;
+    }
+    done
 }
 
 #[no_mangle]

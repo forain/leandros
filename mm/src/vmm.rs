@@ -13,7 +13,7 @@
 
 extern crate alloc;
 use alloc::vec::Vec;
-use crate::paging::{PageFlags, map_page, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_as, tlb_flush_local_page};
+use crate::paging::{PageFlags, map_page, map_run, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_as, tlb_flush_local_page};
 use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, alloc_user as buddy_alloc_user, free as buddy_free};
 
 // ── POSIX mmap/mprotect protection flags ─────────────────────────────────────
@@ -109,6 +109,10 @@ pub static FA_GROWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 /// `mm.faadapt=1` enables auto-growth of the window on sequential faults (default off);
 /// madvise RANDOM/SEQUENTIAL/NORMAL hints are always honoured.
 pub fn set_fault_adapt(on: bool) { FAADAPT.store(on, core::sync::atomic::Ordering::Relaxed); }
+
+static FARUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// `mm.farun=1`: the cached neighbours of a file fault are mapped as one run (default off: page by page).
+pub fn set_fault_run(on: bool) { FARUN.store(on, core::sync::atomic::Ordering::Relaxed); }
 
 // ── File-backed VMA hooks ─────────────────────────────────────────────────────
 //
@@ -1956,11 +1960,7 @@ impl AddressSpace {
                         { b -= 1; }
                         if b < page_idx {
                             let got = crate::pagecache::lookup_run(key, pg0 - (page_idx - b) as u64, exec, &mut run[..page_idx - b]);
-                            let mut k = 0usize;
-                            while k < got {
-                                if !region.install_cached(page_table_root, b + k, run[k], false) { break; }
-                                k += 1;
-                            }
+                            let k = region.install_cached_run(page_table_root, b, &run[..got]);
                             for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
                         }
                         // Forward part.
@@ -1970,11 +1970,7 @@ impl AddressSpace {
                             && region.cache_pgoff(page_idx + m + 1) == Some(pg0 + m as u64 + 1)
                         { m += 1; }
                         let got = if m != 0 { crate::pagecache::lookup_run(key, pg0 + 1, exec, &mut run[..m]) } else { 0 };
-                        let mut k = 0usize;
-                        while k < got {
-                            if !region.install_cached(page_table_root, page_idx + 1 + k, run[k], false) { break; }
-                            k += 1;
-                        }
+                        let k = region.install_cached_run(page_table_root, page_idx + 1, &run[..got]);
                         for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
                         region.fa.next = (page_idx + 1 + k) as u32;
                         if grown { FA_GROWN.fetch_add(1, Ordering::Relaxed); }
@@ -4305,6 +4301,25 @@ impl VmaRegion {
         self.lazy_count += 1;
         crate::lockprof::done(crate::lockprof::S_INSTALL, t_ins, 1);
         true
+    }
+
+    /// [`install_cached`](Self::install_cached) of clean pages at the absent pages from `idx` on; returns how many were
+    /// mapped. With `mm.farun=1` the page tables, the frame table and the written bits are each touched once for the run.
+    fn install_cached_run(&mut self, root: usize, idx: usize, frames: &[usize]) -> usize {
+        if !FARUN.load(Ordering::Relaxed) {
+            let mut k = 0usize;
+            while k < frames.len() && self.install_cached(root, idx + k, frames[k], false) { k += 1; }
+            return k;
+        }
+        let n = frames.len();
+        if n == 0 || !self.lazy_pages.try_prepare(idx, idx + n) { return 0; }
+        let t_ins = crate::lockprof::t0();
+        if self.written.len() > idx / 64 { for i in idx..idx + n { self.set_written(i, false); } }
+        let k = unsafe { map_run(root, self.start + idx * PAGE_SIZE, frames, self.flags & !PageFlags::WRITABLE) };
+        self.lazy_pages.set_frames(idx, &frames[..k]);
+        self.lazy_count += k;
+        crate::lockprof::done(crate::lockprof::S_INSTALL, t_ins, k);
+        k
     }
 
     /// PTE flags for resident page `idx`: `flags` without WRITABLE while it
