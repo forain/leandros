@@ -8225,7 +8225,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let pid = current_pid();
     // The file of a descriptor is opened at once, by handle; its name is only what /proc/<pid>/exe shows.
     let mut by_fd: Option<ExecProbe> = None;
-    let link = match proc_own_mounted_fd(kpath.bytes()) {
+    let link = match proc_own_exec_fd(kpath.bytes()) {
         Some(fd) => alloc::format!("/proc/self/fd/{}", fd),
         None => alloc::string::String::new(),
     };
@@ -11634,6 +11634,16 @@ fn proc_own_mounted_fd(ns_path: &[u8]) -> Option<usize> {
     match vfs::vfs_get_node_kind(current_pid(), fd) {
         Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none() => Some(fd),
         _ => None,
+    }
+}
+
+/// The same for exec, which also takes a file of the built-in tmpfs so: its name may be gone.
+fn proc_own_exec_fd(ns_path: &[u8]) -> Option<usize> {
+    let (fd, below) = proc_own_fd(ns_path)?;
+    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    match vfs::vfs_get_node_kind(current_pid(), fd) {
+        Some(vfs::VnodeKind::TmpFile { .. }) if !vfs::fd_is_memfd(current_pid(), fd) => Some(fd),
+        _ => proc_own_mounted_fd(ns_path),
     }
 }
 
