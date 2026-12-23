@@ -52,7 +52,12 @@ impl Net {
         self.ms += 1;
         self.iface.poll(Instant::from_millis(self.ms), &mut self.card, &mut self.set);
         let now = self.tick();
-        while let Some(h) = self.resets.next_done(&self.set, now) { sockfree::remove(&mut self.set, &mut self.dead, h); }
+        let (set, dead) = (&mut self.set, &mut self.dead);
+        self.resets.polled(now, |h, give_up| {
+            let end = give_up || resetq::sent(set, h);
+            if end { sockfree::remove(set, dead, h); }
+            end
+        });
     }
     fn sock(&mut self) -> SocketHandle {
         self.set.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0; CAP]), tcp::SocketBuffer::new(vec![0; CAP])))
@@ -76,8 +81,7 @@ impl Net {
     fn reset(&mut self, h: SocketHandle) {
         let sends = self.set.try_get_mut::<tcp::Socket>(h).is_some_and(resetq::abort);
         let now = self.tick();
-        let gone = if sends { self.resets.push(h, now) } else { Some(h) };
-        if let Some(g) = gone { sockfree::remove(&mut self.set, &mut self.dead, g); }
+        if !sends || !self.resets.push(h, now) { sockfree::remove(&mut self.set, &mut self.dead, h); }
     }
     /// Bytes in the rings of all sockets, and how many sockets there are.
     fn cost(&self) -> (usize, usize) {
@@ -126,8 +130,36 @@ fn no_answer_no_reset() {
     }
 }
 
-/// A thousand resets that cannot leave: a fixed number of sockets without
-/// buffers, and none after the time is over.
+/// Many at once, before any poll: every peer hears of it, and nothing stays.
+#[test]
+fn a_thousand_at_once() {
+    let mut n = Net::new();
+    let ends: Vec<_> = (0..1000).map(|i| n.pair(1000 + i)).collect();
+    for &(c, _) in &ends { n.reset(c); }
+    assert_eq!(n.resets.len(), 1000);
+    for _ in 0..3 { n.poll(); }
+    assert_eq!((n.resets.len(), n.cost().1), (0, 1000));
+    for &(_, s) in &ends {
+        assert_eq!((n.state(s), n.set.get::<tcp::Socket>(s).error()), (tcp::State::Closed, 104));
+    }
+}
+
+/// A card that is full for a moment loses none of them.
+#[test]
+fn a_thousand_and_a_busy_card() {
+    let mut n = Net::new();
+    let ends: Vec<_> = (0..1000).map(|i| n.pair(1000 + i)).collect();
+    n.card.full = true;
+    for &(c, _) in &ends { n.reset(c); }
+    for _ in 0..400 { n.poll(); }
+    n.card.full = false;
+    for _ in 0..3 { n.poll(); }
+    assert_eq!(n.resets.len(), 0);
+    for &(_, s) in &ends { assert_eq!(n.set.get::<tcp::Socket>(s).error(), 104); }
+}
+
+/// A thousand resets that cannot leave: sockets without buffers, a fixed
+/// number of them after a moment, and none after the time is over.
 #[test]
 fn a_thousand_waiting() {
     let mut n = Net::new();
@@ -137,10 +169,13 @@ fn a_thousand_waiting() {
     n.card.full = true;
     for (i, &(c, _)) in ends.iter().enumerate() {
         n.reset(c);
-        assert_eq!(n.cost(), (all - (i + 1) * 2 * CAP, 2000 - (i + 1) + n.resets.len()));
-        assert!(n.resets.len() <= resetq::MAX);
+        assert_eq!(n.cost(), (all - (i + 1) * 2 * CAP, 2000));
     }
-    assert_eq!(n.resets.len(), resetq::MAX);
+    n.poll();
+    assert_eq!(n.resets.len(), 1000);
+    n.ms += 600;
+    n.poll();
+    assert_eq!((n.resets.len(), n.cost().1), (resetq::MAX, 1000 + resetq::MAX));
     n.ms += 3_000;
     n.poll();
     assert_eq!((n.resets.len(), n.cost().1), (0, 1000));

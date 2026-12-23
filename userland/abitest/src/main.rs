@@ -381,6 +381,38 @@ unsafe fn many_ends() {
         check(name, bad, 0);
         check(name, (used > 64) as i64, 0);
     }
+
+    // A process that ends with many connections resets each of them.
+    let name = b"many_exit\0";
+    let mut ends = [(0i64, 0i64); 200];
+    for e in ends.iter_mut() {
+        let c = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+        check(name, sc(nr::CONNECT, c, ap, 16, 0, 0) | set(c, SOL_SOCKET, 13, &[1], 8), 0);
+        *e = (c, sc(nr::ACCEPT4, l, 0, 0, 0, 0));
+        set(e.1, SOL_SOCKET, 20, &[5], 16); // SO_RCVTIMEO: 5 s
+    }
+    // The child ends only after the descriptors here are closed.
+    let mut go = [0i32; 2];
+    check(name, sc(nr::PIPE2, go.as_mut_ptr() as i64, 0, 0, 0, 0), 0);
+    let pid = fork();
+    if pid == 0 {
+        sc(nr::CLOSE, go[1] as i64, 0, 0, 0, 0);
+        let mut b = [0u8; 4];
+        sc(nr::READ, go[0] as i64, b.as_mut_ptr() as i64, 1, 0, 0);
+        _exit(0);
+    }
+    for e in &ends { sc(nr::CLOSE, e.0, 0, 0, 0, 0); }
+    for fd in go { sc(nr::CLOSE, fd as i64, 0, 0, 0, 0); }
+    waitpid(pid, core::ptr::null_mut(), 0);
+    let mut silent = 0;
+    for e in &ends {
+        let mut b = [0u8; 4];
+        // After the first one that heard nothing the others get no more time.
+        if silent > 0 { set(e.1, SOL_SOCKET, 20, &[0, 0, 0, 0, 0, 0, 0, 0, 1], 16); }
+        if sc(nr::READ, e.1, b.as_mut_ptr() as i64, 4, 0, 0) != -104 { silent += 1; } // ECONNRESET
+        sc(nr::CLOSE, e.1, 0, 0, 0, 0);
+    }
+    check(name, silent, 0);
     sc(nr::CLOSE, l, 0, 0, 0, 0);
 }
 

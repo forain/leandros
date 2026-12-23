@@ -3076,8 +3076,7 @@ impl NetStack {
     /// reset. The socket goes at once when there is none to send, else after it.
     fn reset_socket(&mut self, h: SocketHandle) {
         let sends = self.socket_set.try_get_mut::<tcp::Socket>(h).is_some_and(resetq::abort);
-        let gone = if sends { self.resets.push(h, sched::ticks()) } else { Some(h) };
-        if let Some(g) = gone { self.remove_socket(g); }
+        if !sends || !self.resets.push(h, sched::ticks()) { self.remove_socket(h); }
     }
 }
 
@@ -3396,7 +3395,15 @@ fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
     sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
     let now = sched::ticks();
-    while let Some(h) = s.resets.next_done(&s.socket_set, now) { s.remove_socket(h); }
+    // Out of the stack meanwhile, which the closure needs whole.
+    let mut resets = core::mem::replace(&mut s.resets, resetq::ResetQ::new());
+    resets.polled(now, |h, give_up| {
+        let end = give_up || resetq::sent(&s.socket_set, h);
+        if end { s.remove_socket(h); }
+        end
+    });
+    resets.reserve(s.socket_set.slot_count());
+    s.resets = resets;
     if s.orphans.is_empty() { return; }
     // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
     // is answered with an RST, as on Linux: the writer must not stay parked on
