@@ -40,6 +40,7 @@ mod netwatch;
 mod tryboot;
 mod fstype;
 mod fsdetach;
+mod loopdisk;
 mod syscall;
 mod vdso;
 mod bpf;

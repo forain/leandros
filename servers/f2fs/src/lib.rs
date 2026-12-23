@@ -9651,12 +9651,15 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
 /// nothing that still runs can dirty it again before the machine stops. A
 /// volume already read-only (init remounted it) is left as it is. Returns how
 /// many volumes this call checkpointed.
-pub fn shutdown_all() -> usize {
+pub fn shutdown_all() -> usize { shutdown_on(None) }
+/// [`shutdown_all`] for the volume on block device `dev` only.
+pub fn shutdown_on(dev: Option<usize>) -> usize {
+    let on = |m: &MountState| !m.read_only && dev.map_or(true, |d| m.dev == d);
     // Pages stored through shared mappings reach the volume first.
     if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
         let mut ports = [0u32; MAX_MOUNTS];
         let mut n = 0usize;
-        for m in lock_mounts().iter().flatten() { if !m.read_only { ports[n] = m.port; n += 1; } }
+        for m in lock_mounts().iter().flatten() { if on(m) { ports[n] = m.port; n += 1; } }
         for &p in &ports[..n] {
             if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
         }
@@ -9665,7 +9668,7 @@ pub fn shutdown_all() -> usize {
     let mut n = 0;
     for slot in mounts.iter_mut() {
         if let Some(ref mut ms) = slot {
-            if !ms.read_only {
+            if on(ms) {
                 for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(ms, ino, true); }
                 orphan_rebuild(ms);
                 // A failed commit writes no clean-unmount mark: say so, and do not count the volume as committed.

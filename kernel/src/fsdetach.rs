@@ -29,7 +29,7 @@ fn reaper() -> ! {
         REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire));
         if REAP_PENDING.swap(false, Ordering::AcqRel) {
             let f = unsafe { arch_interrupt_save() };
-            fscore::detach::reap();
+            crate::fstype::reap_detached();
             unsafe { arch_interrupt_restore(f) };
             kmod_fs::adapter::reap_deferred();
         }

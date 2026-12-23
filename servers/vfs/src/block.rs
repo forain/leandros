@@ -42,6 +42,7 @@
 //! file, a change of the binding exclusively. It sleeps; user memory is never touched with it held.
 
 use super::*;
+use core::sync::atomic::{AtomicU32, Ordering};
 use sched::ksync::KRwLock;
 
 /// Registry capacity: up to 32 virtio disks + 8 loop devices + partitions
@@ -872,6 +873,105 @@ fn loop_rq(n: u8, dev: u16, base: u64, off: u64, len: usize, bind: &mut u32, io:
 
 /// The binding loop `n` has now (0: none), for `loop_rq`.
 fn loop_gen(n: u8) -> u32 { LOOPS.lock()[n as usize].gen }
+
+// ── Mounted loop devices (kernel/src/loopdisk.rs) ───────────────────────────
+
+/// A bound loop device, or a partition of one, that a mount uses. It counts like an open descriptor of the node: LOOP_CLR_FD
+/// then waits for the last close, LOOP_CTL_REMOVE and a new partition table are EBUSY.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LoopRef { dev: u16, seq: u32, n: u8, bind: u32, start: u64, pub size: u64, pub lbs: u32, pub ro: bool }
+
+/// Take the loop device node `name` for a mount. None: no loop device; EINVAL: no file is bound to it, or an empty one.
+pub fn loop_take(name: &[u8]) -> Option<Result<LoopRef, isize>> {
+    let b = synced();
+    let dev = find_name(&b, name)?;
+    let e = &b[dev as usize];
+    let n = match e.backing {
+        Backing::Loop(n) => n,
+        Backing::Part { parent, .. } => match b[parent as usize].backing { Backing::Loop(n) => n, _ => return None },
+        Backing::Disk(_) => return None,
+    };
+    let mut r = LoopRef { dev, seq: e.seq, n, bind: 0, start: e.start, size: e.size, lbs: e.lbs, ro: e.ro };
+    // Counted under BDEVS, like an open: from here on the node stays. Should the file go in this moment all the same, `bind`
+    // makes every request fail.
+    crate::tmp_fdref_inc(&VnodeKind::BlockDev { dev, seq: e.seq, pos: 0 });
+    drop(b);
+    MOUNTED[n as usize].fetch_add(1, Ordering::SeqCst);
+    let l = LOOPS.lock()[n as usize];
+    if !l.bound || r.size < r.lbs as u64 { loop_put(r); return Some(Err(-22)); }
+    r.bind = l.gen;
+    Some(Ok(r))
+}
+/// How many [`LoopRef`]s there are of each loop device.
+static MOUNTED: [AtomicU32; MAX_LOOPS] = [const { AtomicU32::new(0) }; MAX_LOOPS];
+/// The binding under which an f2fs volume was mounted from the device (`loop_f2fs_ok`).
+static F2FS_ON: [AtomicU32; MAX_LOOPS] = [const { AtomicU32::new(0) }; MAX_LOOPS];
+/// A new file for a mounted device against a new f2fs mount: one of them sees the other.
+static CHAIN: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// The mount is done with it. Sleeps: a device marked for that is released here.
+pub fn loop_put(r: LoopRef) {
+    MOUNTED[r.n as usize].fetch_sub(1, Ordering::SeqCst);
+    crate::tmp_fdref_dec(&VnodeKind::BlockDev { dev: r.dev, seq: r.seq, pos: 0 });
+    closed();
+}
+
+/// Read into a kernel buffer; what the file does not have is zeros.
+pub fn loop_read(r: &LoopRef, off: u64, buf: &mut [u8]) -> bool {
+    buf.fill(0);
+    loop_rq(r.n, r.dev, r.start, off, buf.len(), &mut { r.bind }, |k, at| backing_read(k, at, buf)) == 0
+}
+pub fn loop_write(r: &LoopRef, off: u64, buf: &[u8]) -> bool {
+    loop_rq(r.n, r.dev, r.start, off, buf.len(), &mut { r.bind }, |k, at| backing_write(k, at, buf)) == 0
+}
+pub fn loop_flush(r: &LoopRef) -> bool { flush_dev(r.dev, r.bind) == 0 }
+
+/// Go down from the open file `kind`: `f(file system, loop device it is on)` for each file system, until it says true. False:
+/// it never did, and the last one is on a disk or in memory. None: where one of them is cannot be told (a mount that has been
+/// taken out of the tree).
+fn below(mut kind: VnodeKind, f: &mut dyn FnMut(&fscore::serve::Serve, Option<u8>) -> bool) -> Option<bool> {
+    for _ in 0..=MAX_LOOPS {
+        let VnodeKind::MountedFile { port, .. } = kind else { return Some(false) }; // the built-in tmpfs
+        let sv = fscore::serve::get(port)?;
+        let dev = crate::mounts().find(|e| e.port == port).map(|e| e.device);
+        let on = dev.and_then(|d| d.strip_prefix("/dev/")).and_then(|name| {
+            let b = BDEVS.lock();
+            let mut e = b[find_name(&b, name.as_bytes())? as usize];
+            if let Backing::Part { parent, .. } = e.backing { e = b[parent as usize]; }
+            if let Backing::Loop(n) = e.backing { Some(n) } else { None }
+        });
+        if f(&sv, on) { return Some(true); }
+        let Some(n) = on else {
+            return if dev.is_some() || sv.info.wpolicy == fscore::WritePolicy::Memory { Some(false) } else { None };
+        };
+        kind = match LOOP_FILES[n as usize].read().as_ref() { Some(l) => l.kind, None => return Some(false) };
+    }
+    None
+}
+
+/// File systems whose files are somewhere else than on a device of their own.
+fn elsewhere(sv: &fscore::serve::Serve) -> bool { sv.info.name == "overlay" || sv.info.features.has(fscore::FsFeatures::REMOTE) }
+fn f2fs_free(kind: VnodeKind) -> bool { below(kind, &mut |sv, _| sv.info.name == "f2fs" || elsewhere(sv)) == Some(false) }
+
+/// May the mounted loop device `n` have the file `kind` from now on? Under `CHAIN`. 0 or a negative errno.
+fn new_file_ok(n: u8, kind: VnodeKind) -> isize {
+    // A file on a volume that is mounted from this very device would be read through itself.
+    if below(kind, &mut |sv, on| on == Some(n) || elsewhere(sv)) != Some(false) { return -22; }
+    let l = LOOPS.lock();
+    let f2fs = F2FS_ON.iter().zip(l.iter()).any(|(g, l)| l.bound && g.load(Ordering::SeqCst) == l.gen);
+    drop(l);
+    if f2fs && !f2fs_free(kind) { -95 } else { 0 }
+}
+
+/// Can the f2fs server mount the volume on `r`? It has one lock for all volumes and holds it while it mounts, unmounts and shuts
+/// down, so no request of the device may end in f2fs again: not directly, and not through a file system that has its files elsewhere.
+pub fn loop_f2fs_ok(r: &LoopRef) -> bool {
+    let _g = CHAIN.lock();
+    let Some(kind) = LOOP_FILES[r.n as usize].read().as_ref().map(|l| l.kind) else { return false };
+    let ok = f2fs_free(kind);
+    if ok { F2FS_ON[r.n as usize].store(r.bind, Ordering::SeqCst); }
+    ok
+}
 
 // ── Public byte I/O ──────────────────────────────────────────────────────────
 
@@ -2071,6 +2171,8 @@ pub(crate) fn closed() {
 }
 
 fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
+    // As Linux (`lo_ioctl`): with a read-only descriptor only the administrator changes a bound device.
+    if matches!(cmd, LOOP_SET_STATUS64 | LOOP_SET_CAPACITY) && !wr && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return -1; }
     match cmd {
         LOOP_SET_FD => loop_bind(pid, wr, n, dev, arg, LoopCfg::default()),
         // struct loop_config { u32 fd; u32 block_size; struct loop_info64 info; u64 reserved[8]; }
@@ -2096,6 +2198,8 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
             let punch = super::backing_punchable(file.kind);
             let len = match file.len() { Ok(v) => v, Err(e) => return e };
             let (old, scan) = {
+                let _g = if MOUNTED[n as usize].load(Ordering::SeqCst) != 0 { Some(CHAIN.lock()) } else { None };
+                if _g.is_some() { let r = new_file_ok(n, file.kind); if r != 0 { return r; } }
                 let mut f = LOOP_FILES[n as usize].write();
                 let flags = LOOPS.lock()[n as usize].flags;
                 match f.as_mut() {

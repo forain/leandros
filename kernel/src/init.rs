@@ -266,7 +266,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
-        describe: |i| drivers::blkdev::describe(i).map(|d| vfs_server::block::DiskInfo {
+        // (Not a mounted loop device: that has its node.)
+        describe: |i| drivers::blkdev::describe(i).filter(|d| d.class != "loop").map(|d| vfs_server::block::DiskInfo {
             name: d.name,
             nlen: d.nlen,
             parent: d.parent,

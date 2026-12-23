@@ -49,6 +49,7 @@
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
 //!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on a loop device (root)
 //!        fpostest -L <dir>...       that file taken away, changed or cut short while the loop device is in use (root)
+//!        fpostest -M <dir>...       file systems mounted from loop devices, one in a file on the other (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
@@ -58,6 +59,7 @@
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
 mod dup;
+mod loopmnt;
 mod loops;
 mod map;
 mod trim;
@@ -985,7 +987,7 @@ fn main() {
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-M" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1009,13 +1011,14 @@ fn main() {
         return;
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -M dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
         if mode == "-t" { trim::fitrim(&mut o, d); trim::loop_discard(&mut o, d); continue; }
         if mode == "-L" { loops::all(&mut o, d); continue; }
+        if mode == "-M" { loopmnt::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),

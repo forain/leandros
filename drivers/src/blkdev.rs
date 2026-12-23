@@ -78,12 +78,16 @@ struct Entry {
     /// The index callers know this entry by: `blockdev::entry_id(slot, generation)`. An index
     /// whose slot was given to another entry since no longer matches and finds nothing.
     id: u32,
+    /// `BlockDevice::stacked`.
+    stacked: bool,
     /// `REG_GEN` when it was retired: the slot retired longest ago is reused first.
     retired: usize,
 }
 
 impl Entry {
     fn name(&self) -> &[u8] { &self.name[..self.nlen as usize] }
+    /// The guard for a request on this entry: a stacked one is not counted, the requests it makes below are.
+    fn gate(&self, io: IoGuard) -> Option<IoGuard> { if self.stacked { None } else { Some(io) } }
 }
 
 struct Registry {
@@ -174,9 +178,9 @@ pub fn id_at(slot: usize) -> Option<usize> {
     REG.lock().e[slot].as_ref().filter(|e| !e.gone).map(|e| e.id as usize)
 }
 
-/// Indices of every live entry, in slot order.
+/// Indices of every live entry of a real disk, in slot order: where a file system is looked for by its label.
 fn live_ids() -> alloc::vec::Vec<usize> {
-    (0..device_count()).filter_map(id_at).collect()
+    (0..device_count()).filter_map(id_at).filter(|&i| get(i).map_or(false, |e| !e.stacked)).collect()
 }
 
 /// Bumped whenever an entry appears or goes away: the VFS mirror rescans when it changes.
@@ -187,6 +191,7 @@ pub fn registry_generation() -> usize { REG_GEN.load(Ordering::Acquire) }
 /// Tell the desktop (NETLINK_KOBJECT_UEVENT, subsystem `block`) that `e` appeared, changed or went
 /// away. DEVPATH is where the entry is in /sys (`vfs_server::block::sys_devpath`). Callers hold `REGISTER` (it keeps the order), not `REG`.
 fn uevent(action: &str, e: &Entry) {
+    if e.stacked { return; } // the VFS announces its nodes itself
     let name = core::str::from_utf8(e.name()).unwrap_or("?");
     // The numbers the VFS gives the node (`vfs_server::block`): 16 minors per disk.
     let major = match e.class { "nvme" => 259, "sd" => 8, "mmcblk" => 179, _ => 254 };
@@ -395,6 +400,7 @@ fn add_disk(dev: DevRef<'static>) -> Result<usize, BlkErr> {
         class: dev.name_class(),
         ordinal: 0,
         removable: dev.removable(),
+        stacked: dev.stacked(),
         gone: false, id: 0, retired: 0,
     })?;
     if let Some(e) = get(idx) {
@@ -456,6 +462,7 @@ fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
         class: e.class,
         ordinal: 0,
         removable: e.removable,
+        stacked: e.stacked,
         gone: false, id: 0, retired: 0,
     });
     match r {
@@ -511,7 +518,7 @@ pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<u
     let i = push(Entry {
         dev: e.dev.clone(), sys_parent: e.sys_parent, product: e.product, name: [0; NAME_MAX], nlen: 0, path: "", parent: Some(disk as u32), pno,
         start, nsectors: n, ss: e.ss, aligned, ptype: None, partuuid: None, disk_id: None,
-        class: e.class, ordinal: 0, removable: e.removable, gone: false, id: 0, retired: 0,
+        class: e.class, ordinal: 0, removable: e.removable, stacked: e.stacked, gone: false, id: 0, retired: 0,
     })?;
     if let Some(e) = get(i) { uevent("add", &e); }
     Ok(i)
@@ -580,6 +587,12 @@ pub fn register(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> { regist
 /// [`register`] for a device that can be unplugged: the registry shares it until [`remove_disk`].
 pub fn register_plugged(dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { register_ref(DevRef::Plugged(dev)) }
 
+/// [`register_plugged`] for a [`BlockDevice::stacked`] device: one entry, no partitions (its driver has nodes for them) and no event.
+pub fn register_stacked(dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> {
+    let _g = REGISTER.lock();
+    add_disk(DevRef::Plugged(dev))
+}
+
 fn register_ref(dev: DevRef<'static>) -> Result<usize, BlkErr> {
     let _g = REGISTER.lock();
     let idx = add_disk(dev)?;
@@ -633,8 +646,9 @@ pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; BLOCK]) -> bool {
 /// `buf.len()` must be a non-zero multiple of 4096.
 pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
-    let _io = io_enter();
+    let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
+    let _io = e.gate(io);
     // Per-thread device-read count: tells a major page fault from a
     // page-cache hit (sched::page_fault).
     sched::note_block_read();
@@ -836,8 +850,9 @@ pub fn read_only(dev_idx: usize) -> bool {
 
 /// Write one 4096-byte block to device `dev_idx` at logical block `blk`.
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
-    let _io = io_enter();
+    let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
+    let _io = e.gate(io);
     if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), BLOCK) { return false; }
     match locate(&e, blk, BLOCK) {
         Some(lba) => {
@@ -854,8 +869,9 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
 /// of one per block — on a USB stick each small write is expensive.
 pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
-    let _io = io_enter();
+    let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
+    let _io = e.gate(io);
     if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
@@ -913,8 +929,9 @@ pub fn dma_epoch(dev_idx: usize) -> u64 { get(dev_idx).map_or(0, |e| e.dev.dma_e
 /// emulates them with flush.
 pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
     if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
-    let _io = io_enter();
+    let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
+    let _io = e.gate(io);
     if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
@@ -946,7 +963,7 @@ pub struct Batch<'a> {
     accounted: crate::batch::Counts,
     t0: u64,
     done: bool,
-    _io: IoGuard,
+    _io: Option<IoGuard>,
 }
 
 impl<'a> Batch<'a> {
@@ -955,6 +972,7 @@ impl<'a> Batch<'a> {
     pub fn with_limit(dev_idx: usize, limit_bytes: usize) -> Option<Batch<'a>> {
         let io = io_enter();
         let e = get(dev_idx)?;
+        let io = e.gate(io);
         let mut core = crate::batch::Core::new(e.dev.clone(), limit_bytes);
         core.set_nomem(|| mm::failinj::fail(mm::failinj::BLK_BATCH));
         Some(Batch { idx: dev_idx, e, core, refused: 0,
@@ -1021,9 +1039,9 @@ impl Drop for Batch<'_> {
 /// Commit `dev_idx`'s (or its disk's) volatile write cache: every write that
 /// completed before this call is durable when it returns true.
 pub fn flush(dev_idx: usize) -> bool {
-    let _io = io_enter();
+    let io = io_enter();
     match get(dev_idx) {
-        Some(e) => IO_STATS.timed(st(dev_idx), crate::iostats::Kind::Flush, 0, || e.dev.flush().is_ok()),
+        Some(e) => { let _io = e.gate(io); IO_STATS.timed(st(dev_idx), crate::iostats::Kind::Flush, 0, || e.dev.flush().is_ok()) }
         None => false,
     }
 }
@@ -1171,8 +1189,9 @@ fn raw_locate(e: &Entry, byte_off: u64, len: usize) -> Option<u64> {
 /// Read `buf.len()` bytes at `byte_off` within entry `idx`; both must be
 /// multiples of the sector size.
 pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
-    let _io = io_enter();
+    let io = io_enter();
     let e = match get(idx) { Some(e) => e, None => return false };
+    let _io = e.gate(io);
     sched::note_block_read();
     match raw_locate(&e, byte_off, buf.len()) {
         Some(lba) => {
@@ -1186,8 +1205,9 @@ pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
 /// Read several `(byte_off, buf)` ranges of entry `idx` with all of them in flight at once on
 /// a device that supports it (NVMe); true when every range was read.
 pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
-    let _io = io_enter();
+    let io = io_enter();
     let e = match get(idx) { Some(e) => e, None => return false };
+    let _io = e.gate(io);
     let mut b: alloc::vec::Vec<BlkReq<'_>> = alloc::vec::Vec::with_capacity(reqs.len());
     for (off, buf) in reqs.iter_mut() {
         match raw_locate(&e, *off, buf.len()) {
@@ -1220,7 +1240,7 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     } else {
         match get(idx) { Some(e) => e, None => return false }
     };
-    let _io = if panic_path { None } else { Some(io_enter()) };
+    let _io = if panic_path { None } else { e.gate(io_enter()) };
     if e.dev.read_only() || (!panic_path && e.parent.is_some() && policy_ro(idx)) { return false; }
     if !panic_path && fence_hits(idx, byte_off, buf.len()) { return false; }
     match raw_locate(&e, byte_off, buf.len()) {
@@ -1262,8 +1282,9 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
 {
     use crate::blockdev::{WRITE_FUA, WRITE_PREFLUSH};
     if flags & !(WRITE_FUA | WRITE_PREFLUSH) != 0 { return Err(RawWriteErr::BadFlags); }
-    let _io = io_enter();
+    let io = io_enter();
     let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
+    let _io = e.gate(io);
     if e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) { return Err(RawWriteErr::ReadOnly); }
     // Admit the owner: its fence must still be up, and it counts this write in flight so a concurrent
     // `unfence` / `fence_release` waits for it. Counted under the FENCED lock, so no write is admitted
@@ -1357,7 +1378,7 @@ pub fn flush_all_disks_tally() -> crate::flush_logic::FlushTally {
     let mut t = FlushTally::default();
     for i in (0..device_count()).filter_map(id_at) {
         let e = match get(i) { Some(e) => e, None => continue };
-        if e.parent.is_some() || e.dev.read_only() { continue; }
+        if e.parent.is_some() || e.stacked || e.dev.read_only() { continue; }
         t.add(match e.dev.flush() {
             Ok(()) => FlushResult::Ok,
             Err(BlkErr::Unsupported) => FlushResult::Unsupported,
