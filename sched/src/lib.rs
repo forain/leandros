@@ -644,6 +644,7 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// releases the reply port owned by `tgid`, free the kernel stack, drop the
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
+    strict_gone(&t);
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -3532,6 +3533,9 @@ static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 
 /// Tasks of mount namespace 0 with the flag set: keeps [`strict_links`] free of a lock for all the others.
 static STRICT_NS0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The reaped task `t` may have been killed while it slept in a call with the flag set.
+fn strict_gone(t: &Task) { if t.strict_links && t.mntns.id() == 0 { STRICT_NS0.fetch_sub(1, Ordering::AcqRel); } }
 
 /// Set the strict flag of the calling task; returns the previous value.
 pub fn set_strict_links(v: bool) -> bool {
@@ -9343,6 +9347,7 @@ fn scheduler_run_loop() -> ! {
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
                 // kernel stack.  Dropping the Box releases the address space.
+                strict_gone(&t);
                 let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
                 if !hook_ptr.is_null() {
                     let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -10050,6 +10055,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     futex::remove_waiter(tgid);
 
     if let Some(t) = reaped {
+        strict_gone(&t);
         let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
         if !hook_ptr.is_null() {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -10650,6 +10656,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     futex::remove_waiter(tpid);
 
     if let Some(t) = reaped {
+        strict_gone(&t);
         let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
         if !hook_ptr.is_null() {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };

@@ -52,10 +52,10 @@ static mut FAILS: c_int = 0;
 static mut DIR: [u8; 64] = [0; 64];
 
 /// The concatenation of `parts` (each up to a NUL), NUL-terminated.
-struct P([u8; 256]);
+struct P([u8; 1024]);
 impl P {
     fn new(parts: &[&[u8]]) -> P {
-        let mut p = P([0; 256]);
+        let mut p = P([0; 1024]);
         let mut n = 0;
         for s in parts { for &c in s.iter().take_while(|&&c| c != 0) { p.0[n] = c; n += 1; } }
         p
@@ -88,8 +88,8 @@ unsafe fn put(p: &P, data: &[u8]) -> bool {
 }
 /// Directory `p` with the ones above it.
 unsafe fn mkdirs(p: &P) {
-    let mut q = P([0; 256]);
-    for i in 0..256 {
+    let mut q = P([0; 1024]);
+    for i in 0..1024 {
         if (p.0[i] == b'/' || p.0[i] == 0) && i > 0 { mkdir(q.p(), 0o755); }
         if p.0[i] == 0 { break; }
         q.0[i] = p.0[i];
@@ -135,6 +135,17 @@ unsafe fn test_links(case: &[u8], own: u8, proc: bool, up: Option<u8>) {
     if own == b'H' { return; }
     let r = first(&below(proc, b"a/h"), false);
     check(&[case, how, b"_first_root_not_seen"], r == -(ENOENT as i64), r);
+}
+
+/// A name that leads through the descriptor, one of /proc, again and again: each time counts like a symlink.
+unsafe fn test_chain(case: &[u8]) {
+    for (rounds, name) in [(3, b"_short_chain".as_slice()), (60, b"_long_chain_eloop")] {
+        let mut b = below(false, b"");
+        for i in 0..rounds { b.p.0[i * 10..i * 10 + 10].copy_from_slice(b"self/fd/9/"); }
+        b.p.0[rounds * 10..rounds * 10 + 9].copy_from_slice(b"self/stat");
+        let r = first(&b, false);
+        check(&[case, name], if rounds == 3 { r > b'0' as i64 && r <= b'9' as i64 } else { r == -(ELOOP as i64) }, r);
+    }
 }
 
 /// The mounts over `cov` and `ro` in directory `d`.
@@ -275,6 +286,8 @@ unsafe fn inner() -> c_int {
     for proc in [false, true] {
         test_links(b"detached", b'C', proc, Some(b'M'));
         test_calls(b"detached", proc);
+        let r = first(&below(proc, b"lo/x"), false);
+        check(&[b"detached", if proc { b"_proc" } else { b"" }, b"_link_to_itself_eloop"], r == -(ELOOP as i64), r);
         // A mount that was not locked went with the one below it.
         let r = first(&below(proc, b"cov/f"), false);
         check(&[b"detached", if proc { b"_proc" } else { b"" }, b"_mount_below_gone"], r == b'M' as i64, r);
@@ -313,6 +326,7 @@ unsafe fn inner() -> c_int {
     test_covers(b"dead_ns_locked", true);
     in_child(CLONE_NEWNS, || true); // (another namespace is made)
     test_covers(b"dead_ns_locked_later", true);
+    let before = FAILS;
     let st = in_child(CLONE_NEWUSER | CLONE_NEWNS, || {
         let j = P::new(&[b"/j"]);
         let ok = mount(core::ptr::null(), b"/\0".as_ptr(), core::ptr::null(), MS_REC | MS_PRIVATE, core::ptr::null()) == 0
@@ -320,10 +334,15 @@ unsafe fn inner() -> c_int {
             && syscall(nr::PIVOT_ROOT, j.p(), b"/j/proc\0".as_ptr()) == 0 && syscall(nr::CHDIR, b"/\0".as_ptr()) == 0
             && syscall(nr::UMOUNT2, b"/proc\0".as_ptr(), 2i64) == 0;
         if ok { test_covers(b"detached_locked", true); }
-        ok && FAILS == 0
+        ok && FAILS == before
     });
     check(&[b"detached_locked_stage"], st == 0, st as i64);
 
+    let before = FAILS;
+    let st = in_child(0, || {
+        if open_nine(&P::new(&[b"/pd"])) && syscall(nr::CHROOT, b"/j\0".as_ptr()) == 0 { test_chain(b"chroot"); FAILS == before } else { false }
+    });
+    check(&[b"chroot_chain_stage"], st == 0, st as i64);
     let ok = open_nine(&P::new(&[b"/out/d"])) && syscall(nr::CHROOT, b"/j\0".as_ptr()) == 0 && syscall(nr::CHDIR, b"/\0".as_ptr()) == 0;
     check(&[b"chroot_stage"], ok, 0);
     if !ok { return FAILS; }
@@ -375,6 +394,7 @@ unsafe fn other_ns() {
         waitpid(pid, &mut st, 0);
         check(&[b"other_ns_script"], wifexited(st) && wexitstatus(st) == 7, st as i64);
     }
+    if ok && open_nine(&P::new(&[b"/proc/", &n[i..], b"/root/proc"])) { test_chain(b"other_ns"); }
     close(FD as c_int);
     for fd in [end[1], up[0], end[0]] { close(fd); }
     waitpid(pid, core::ptr::null_mut(), 0);
@@ -402,7 +422,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
         let sc = P::new(&[d, b"/s/d/sc"]);
         ok &= put(&sc, b"#!/bin/sh\nexit 7\n") && syscall(nr::FCHMODAT, AT_FDCWD, sc.p(), 0o755i64) == 0;
         let up = P::new(&[b"../../../../../../../../../../..", d, b"/mark"]);
-        for (t, l) in [(&mark(b"", b""), b"a".as_slice()), (&mark(b"", b"/who"), b"w"), (&mark(b"", b"/new"), b"n"), (&up, b"u"), (&P::new(&[b"../x"]), b"e"), (&P::new(&[b"cov/f"]), b"lc")] {
+        for (t, l) in [(&mark(b"", b""), b"a".as_slice()), (&mark(b"", b"/who"), b"w"), (&mark(b"", b"/new"), b"n"), (&up, b"u"), (&P::new(&[b"../x"]), b"e"), (&P::new(&[b"cov/f"]), b"lc"), (&P::new(&[b"/proc/self/fd/9/lo"]), b"lo")] {
             ok &= symlink(t.p(), P::new(&[d, b"/s/d/", l]).p()) == 0;
         }
         check(&[b"outdir_files"], ok, 0);
@@ -421,7 +441,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
             check(&[b"outdir_first_root_untouched"], left == 0, left);
         }
         f += FAILS;
-        for l in [b"a".as_slice(), b"w", b"n", b"u", b"e", b"f", b"g", b"lc", b"sc", b"cov/f", b"ro/f"] { unlink(P::new(&[d, b"/s/d/", l]).p()); }
+        for l in [b"a".as_slice(), b"w", b"n", b"u", b"e", b"f", b"g", b"lc", b"lo", b"sc", b"cov/f", b"ro/f"] { unlink(P::new(&[d, b"/s/d/", l]).p()); }
         unlink(P::new(&[d, b"/s/x"]).p());
         for r in roots.iter().rev() {
             for n in [b"/who".as_slice(), b"/c", b"/h"] { unlink(mark(&r.0, n).p()); }

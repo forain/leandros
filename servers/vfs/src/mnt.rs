@@ -1284,6 +1284,14 @@ pub fn callctx_via(pid: u32, ptr: usize, m: crate::MntRec) {
     callctx_set(pid, CallCtx { ptr, ns_path: Vec::new(), mnt_id: 0, hidden_flags: Some(0), ns: None, via: Some(m), out: None });
 }
 
+/// Thread `pid` is gone: one killed while it sleeps in a call never gets to clear what it noted.
+pub fn callctx_exit(pid: u32) {
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    if sh.n.load(Ordering::Acquire) == 0 { return; }
+    let old = { let mut g = sh.m.lock(); let old = g.remove(&pid); sh.n.store(g.len(), Ordering::Release); old };
+    drop(old);
+}
+
 pub fn callctx_clear(pid: u32, ptr: usize) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     if sh.n.load(Ordering::Acquire) == 0 { return; } // nothing registered (see `callctx_get`)

@@ -7357,13 +7357,13 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
         let Some(o) = cx.out.clone() else { return Err(-2) };
         let i = match kp.bytes().iter().rposition(|&b| b == b'/') { Some(i) if kp.bytes() != &o.floor[..] => i, _ => return Ok(kp) };
         let end = vfs::outside_walk(&kp.bytes()[..i.max(1)], &kp.bytes()[i + 1..], &o, follow).map_err(|e| e as isize)?;
-        return outside_kpath(end, follow, kp.via, |k| {
+        return KPath::from_next(outside_next(end, follow, kp.via, |k| {
             let pid = current_pid();
             // Its last component is resolved now too.
             let out = if follow { vfs::mnt::Outside::object(k.bytes()) } else { o.clone() };
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: k.ptr(), out: Some(out), ..cx.clone() });
             (k.ctx_pid, k.outside, k.via) = (pid, true, kp.via);
-        });
+        })?);
     }
     if mns == 0 { return Ok(kp); }
     let nsb = match kp.ns.as_ref() { Some(n) => n.clone(), None => return Ok(kp) };
@@ -14770,16 +14770,43 @@ impl KPath {
     /// A namespace path (host-absolute, normalised), translated through the
     /// alias mounts and the `/proc/<pid>/{root,cwd}` magic links.
     fn from_ns(ns: Vec<u8>) -> Result<KPath, isize> {
-        let mns = sched::current_mntns();
-        if mns != 0 { return KPath::from_ns_mnt(ns, mns); }
+        KPath::from_next(Next::At(ns, sched::current_mntns(), None))
+    }
+
+    /// Where the steps of a path that leads through descriptors and links outside the caller's tree end: a loop, since each
+    /// step may lead to the next descriptor. ELOOP after as many as a path may have symlinks.
+    fn from_next(mut next: Next) -> Result<KPath, isize> {
+        let mut via = None;
+        let mut dir: Option<(FdPlace, Option<u32>)> = None;
+        for _ in 0..=PATH_HOPS_MAX {
+            let (ns, mns) = match next {
+                Next::At(ns, mns, v) => { via = v.or(via); (ns, mns) }
+                Next::Is(kp) => return Ok(kp.on_mnt(via)),
+            };
+            match fd_step(&ns, mns)? {
+                Some((n, d)) => (next, dir) = (n, d),
+                None => {
+                    let kp = if mns == 0 { KPath::from_ns0(ns)? } else { KPath::from_tree(ns, mns)? };
+                    let below = dir.and_then(|(at, base)| at.via_below(mns, base, kp.mnt_id));
+                    return Ok(kp.on_mnt(below.or(via)));
+                }
+            }
+        }
+        Err(-40)
+    }
+    /// With the mount `m` it was reached through, if nothing nearer is known.
+    fn on_mnt(mut self, m: Option<vfs::MntRec>) -> KPath {
+        if self.via.is_none() { self.set_via(m); }
+        self
+    }
+
+    /// The last step of [`KPath::from_ns`] in namespace 0.
+    fn from_ns0(ns: Vec<u8>) -> Result<KPath, isize> {
         // Below /proc/self/fd/N: the namespace path is where that directory
         // really is, not the magic link, so chdir does not record a path
         // that depends on fd N staying open.
         let xl = vfs::alias::translate(&ns);
         let p = xl.as_deref().unwrap_or(&ns);
-        if let Some((fd, below)) = proc_own_fd(p) {
-            if !below.is_empty() { if let Some(r) = tree_below(below, &FdPlace::of(fd)) { return r; } }
-        }
         if let Some((b, via)) = proc_fd_below(p) {
             if b.len() >= HOST_PATH_MAX { return Err(-36); }
             let root = sched::current_root_arc();
@@ -14831,24 +14858,10 @@ impl KPath {
     /// namespace path goes through that namespace's mount tree, and the
     /// (pointer -> ns path, mount id) pair is published to the VFS chokepoint
     /// keyed by thread pid.
-    fn from_ns_mnt(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> {
-        // /proc/self/fd/N/<below>: the directory the fd names lives in the
-        // mount the fd was opened through, not in /proc. Resolve it as the
-        // namespace path it really is, so links, ro/nodev and masking apply.
-        if let Some((fd, below)) = proc_own_fd(&ns) {
-            if !below.is_empty() {
-                let at = FdPlace::of(fd);
-                if let Some(r) = tree_below(below, &at) { return r; }
-                if let Some(p) = fd_ns_path(mns, &at, below) {
-                    let mut kp = KPath::from_ns_mnt(p, mns)?;
-                    let base = fd_ns_path(mns, &at, b"").and_then(|b| vfs::mnt::translate(mns, &b)).map(|x| x.mnt_id);
-                    let m = at.via_below(mns, base, kp.mnt_id);
-                    kp.set_via(m);
-                    return Ok(kp);
-                }
-                if let Some(h) = fd_hidden_host(mns, &at) { return hidden_below(h, below, &at); }
-            }
-        }
+    fn from_ns_mnt(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> { KPath::from_next(Next::At(ns, mns, None)) }
+
+    /// The last step of [`KPath::from_ns_mnt`].
+    fn from_tree(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> {
         let (mut denied, mut crossed) = (false, false);
         let (mut mid, mut plen) = (0u32, 0usize);
         let backing = backing_walk_m(&ns, &mut crossed, &mut denied, mns, &mut mid, &mut plen);
@@ -15184,7 +15197,7 @@ fn fd_object(at: &FdPlace) -> Result<Vec<u8>, isize> {
 /// The way to the last component is resolved here, the last one by whoever uses the path (`vfs` for every message, else
 /// [`ns_follow_links_ex`]). `..` ends at the root of the descriptor's mount, or with EXDEV at its directory when that is
 /// not known; an absolute symlink leads to the caller's own root. A path that enters another mount is refused.
-fn outside_below(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<KPath, isize> {
+fn outside_below(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     // (A mount being made by fsmount has the filesystem's own root, and no path.)
     let (base, o) = if vfs::fsctx_target(current_pid(), at.fd).is_ok() { (host.to_vec(), vfs::mnt::Outside::object(host)) } else {
         let base = fd_object(at)?;
@@ -15194,26 +15207,21 @@ fn outside_below(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<KPath, isize> 
         let floor = root.unwrap_or_else(|| base.clone());
         (base, vfs::mnt::Outside { floor, is_root, covers })
     };
-    outside_kpath(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
+    outside_next(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
 }
 /// The path for where a walk that began on the mount `via` ended; `mark` notes one that is still outside.
-fn outside_kpath(end: vfs::OutPath, follow: bool, via: Option<vfs::MntRec>, mark: impl FnOnce(&mut KPath)) -> Result<KPath, isize> {
+fn outside_next(end: vfs::OutPath, follow: bool, via: Option<vfs::MntRec>, mark: impl FnOnce(&mut KPath)) -> Result<Next, isize> {
     match end {
-        vfs::OutPath::Below(p) => { let mut kp = KPath::raw(&p); mark(&mut kp); Ok(kp) }
+        vfs::OutPath::Below(p) => { let mut kp = KPath::raw(&p); mark(&mut kp); Ok(Next::Is(kp)) }
         vfs::OutPath::Own(np) => {
             let mns = sched::current_mntns();
+            let left = via.and_then(vfs::mnt_rec_left);
             if mns == 0 {
                 let floor = sched::current_root_arc().map_or(1, |r| r.len().max(1));
-                let mut kp = KPath::from_ns(vfs::normalize_abs_floor(&np, floor))?;
-                kp.set_via(via.and_then(vfs::mnt_rec_left));
-                return Ok(kp);
+                return Ok(Next::At(vfs::normalize_abs_floor(&np, floor), 0, left));
             }
             match vfs::ns_resolve_links(mns, &np, follow) {
-                Ok(Some((_, nsp, _, _))) => {
-                    let mut kp = KPath::from_ns_mnt(nsp, mns)?;
-                    kp.set_via(via.and_then(vfs::mnt_rec_left));
-                    Ok(kp)
-                }
+                Ok(Some((_, nsp, _, _))) => Ok(Next::At(nsp, mns, left)),
                 Ok(None) => Err(-2),
                 Err(e) => Err(e as isize),
             }
@@ -15221,11 +15229,41 @@ fn outside_kpath(end: vfs::OutPath, follow: bool, via: Option<vfs::MntRec>, mark
     }
 }
 
+/// A step on the way from a name to a [`KPath`].
+enum Next {
+    /// This path in the tree of that mount namespace, reached through that mount if any.
+    At(Vec<u8>, sched::ns::NsId, Option<vfs::MntRec>),
+    Is(KPath),
+}
+/// Steps of one path, as many as symlinks (Linux MAXSYMLINKS).
+const PATH_HOPS_MAX: u32 = 40;
+
+/// `/proc/self/fd/N/<below>`: the directory the fd names lives in the
+/// mount the fd was opened through, not in /proc. Resolve it as the
+/// namespace path it really is, so links, ro/nodev and masking apply.
+/// With the directory and the mount its name leads through, when its flags may count. None: `ns` is no such path.
+fn fd_step(ns: &[u8], mns: sched::ns::NsId) -> Result<Option<(Next, Option<(FdPlace, Option<u32>)>)>, isize> {
+    // The procfs may be mounted elsewhere (in a chroot).
+    let xl = if proc_own_fd(ns).is_some() || !ns.windows(4).any(|w| w == b"/fd/") { None }
+        else if mns == 0 { vfs::alias::translate(ns) } else { vfs::mnt::translate(mns, ns).map(|x| x.backing) };
+    let Some((fd, below)) = proc_own_fd(xl.as_deref().unwrap_or(ns)) else { return Ok(None) };
+    if below.is_empty() { return Ok(None); }
+    let at = FdPlace::of(fd);
+    if let Some(n) = tree_below(below, &at) { return Ok(Some((n?, None))); }
+    if mns == 0 { return Ok(None); }
+    if let Some(p) = fd_ns_path(mns, &at, below) {
+        let base = fd_ns_path(mns, &at, b"").and_then(|b| vfs::mnt::translate(mns, &b)).map(|x| x.mnt_id);
+        return Ok(Some((Next::At(p, mns, None), Some((at, base)))));
+    }
+    if let Some(h) = fd_hidden_host(mns, &at) { return Ok(Some((hidden_below(h, below, &at)?, None))); }
+    Ok(None)
+}
+
 /// Below a directory descriptor whose mount exists, but not where the caller's paths lead: in ANOTHER mount namespace's tree
 /// (open of /proc/<pid>/root of a sandboxed task: the portal then
 /// openat()s `.flatpak-info` below it), or in the caller's own outside its chroot. Walk below it in that tree, with the
 /// mounts there. None: `at` is no such one.
-fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<KPath, isize>> {
+fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
     let (n, m, _) = at.mnt?;
     let cur = sched::current_mntns();
     if n == u16::MAX || n == 0 { return None; }
@@ -15250,14 +15288,14 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<KPath, isize>> {
         out.push(b'/'); out.extend_from_slice(c);
     }
     if out.is_empty() { out.push(b'/'); }
-    Some(KPath::from_ns_mnt(out, n))
+    Some(Ok(Next::At(out, n, None)))
 }
 
 /// `host`/`rel` as a verbatim backing path. Lexical `..` may not climb above
 /// the descriptor's directory (EXDEV: that parent is outside the caller's
 /// tree), so a hidden fd never reaches beyond its own subtree.
 /// (A task and a descriptor of namespace 0; else [`outside_below`].)
-fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<KPath, isize> {
+fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
     if sched::current_mntns() != 0 || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
@@ -15293,7 +15331,7 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<KPath, is
             kp.ctx_pid = pid;
         }
     }
-    Ok(kp)
+    Ok(Next::Is(kp))
 }
 
 /// `/proc/<own pid>/fd/N[/rest]` → (N, rest without its leading '/'), for
@@ -15641,10 +15679,10 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
                 (vfs::fsctx::Phase::Mount, b"sysfs") => Some(&b"/sys"[..]),
                 _ => None,
             }).flatten();
-            if let Some(b) = base { return hidden_below(b.to_vec(), &raw, at); }
+            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), &raw, at)?); }
         }
-        if let Some(r) = tree_below(&raw, at) { return r; }
-        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return hidden_below(h, &raw, at); }
+        if let Some(n) = tree_below(&raw, at) { return KPath::from_next(n?); }
+        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, &raw, at)?); }
     }
     let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, &raw, mode, dir.as_ref())?)?;
     if let Some(at) = &dir {
