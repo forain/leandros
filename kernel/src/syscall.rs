@@ -10965,10 +10965,10 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
-            let target = ns_readlink(&next)?;
+            let mut target = ns_readlink(&next)?;
             if is_last {
                 let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
-                vfs::link_follow_check(d.bytes(), l.bytes(), &target).map_err(|e| e as isize)?;
+                vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)?;
             }
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
@@ -11619,7 +11619,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                     let cut = cur.iter().rposition(|&c| c == b'/').unwrap_or(0).max(1);
                     let mut t = Vec::new();
                     fscore::InodeOps::readlink(&**ad, ino, &mut t).map_err(|e| e.neg() as isize)?;
-                    vfs::link_follow_check(&cur[..cut], &cur, &t).map_err(|e| e as isize)?;
+                    vfs::link_follow_check(&cur[..cut], &cur, &mut t).map_err(|e| e as isize)?;
                     let mut n = if t.first() == Some(&b'/') { t } else {
                         let mut d = cur.clone();
                         while d.last().map_or(false, |&c| c != b'/') { d.pop(); }

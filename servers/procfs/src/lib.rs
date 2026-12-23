@@ -145,7 +145,7 @@ impl fscore::synth::DirProvider for PidProv {
             if let Some(tn) = t {
                 // Thread comm: same-thread-group callers bypass DAC (Linux `proc_tid_comm_permission`); the gate decides write opens.
                 let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-                    fscore::types::Access::Open(fl) if fl & 3 != 0 => vfs_server::proc_comm_open_gate(v.s(), tn.s(), cx.pid).map(|_| 0).map_err(errno),
+                    fscore::types::Access::Open(fl) if changes(fl) => vfs_server::proc_comm_open_gate(v.s(), tn.s(), cx.pid).map(|_| 0).map_err(errno),
                     _ => Ok(0),
                 });
                 sp = sp.gated(gate).gate_decides_write();
@@ -245,6 +245,9 @@ impl fscore::synth::DirProvider for RootProv {
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
 
+/// Does an open with these flags need the right to write? O_TRUNC does in every mode.
+fn changes(flags: u32) -> bool { flags & (3 | 0o1000) != 0 }
+
 /// `/proc/sys/**` files: show and store see the caller, so values are per network / user namespace.
 fn build_sys(fs: &Synth) {
     for path in vfs_server::proc_sys_files() {
@@ -259,7 +262,7 @@ fn build_sys(fs: &Synth) {
         // express: the open gate applies the same rule as the store (`proc_sys_may_write`); the mode stays Linux's 0644.
         let rem3 = rem2g.clone();
         let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-            fscore::types::Access::Open(fl) if fl & 3 != 0 && !vfs_server::proc_sys_may_write(&rem3, cx.pid) => Err(errno(-13)),
+            fscore::types::Access::Open(fl) if changes(fl) && !vfs_server::proc_sys_may_write(&rem3, cx.pid) => Err(errno(-13)),
             _ => Ok(0),
         });
         sp = sp.gated(gate).gate_decides_write();

@@ -64,6 +64,56 @@ unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
         t(bf!(48, "fifo_creat_{}_ok", w).s(), try_open(n(o, "p").p(), O_RDWR | O_NONBLOCK | O_CREAT), 0);
     }
 }
+/// The user's own link gives way to another one of the user's again and again: nothing is refused.
+unsafe fn swapped(d: &Dir) {
+    let (l, t) = (d.f("ux"), d.f("uy"));
+    symlink(b"../target\0".as_ptr(), l.p());
+    let p = fork();
+    if p == 0 {
+        for i in 0..2000 {
+            symlink(if i % 2 == 0 { b"../inside/file\0".as_ptr() } else { b"../target\0".as_ptr() }, t.p());
+            rename(t.p(), l.p());
+        }
+        _exit(0);
+    }
+    let (mut st, mut bad) = (0, 0);
+    while waitpid(p, &mut st, 1) == 0 { if try_open(l.p(), O_RDONLY) != 0 { bad = errno(); } }
+    set_errno(bad);
+    want(d, "swapped_own_link_ok", if bad == 0 { 0 } else { -1 }, 0);
+    unlink(l.p());
+    unlink(t.p());
+}
+
+/// Opens of a sysctl that need the right to write, by its path and by an open descriptor, without it and with it.
+unsafe fn sysctls(d: &Dir) {
+    const FILE: &[u8] = b"/proc/sys/net/ipv4/ip_forward\0";
+    const O_TRUNC: i32 = 0o1000;
+    let again = |fl: i32| {
+        let fd = open(FILE.as_ptr(), O_RDONLY);
+        if fd < 0 { return -1; }
+        let r = try_open(bf!(48, "/proc/self/fd/{}", fd).p(), fl);
+        let e = errno(); close(fd); set_errno(e);
+        r
+    };
+    want(d, "sysctl_read_ok", try_open(FILE.as_ptr(), O_RDONLY), 0);
+    want(d, "sysctl_write_eacces", try_open(FILE.as_ptr(), O_WRONLY), EACCES);
+    want(d, "sysctl_trunc_eacces", try_open(FILE.as_ptr(), O_RDONLY | O_TRUNC), EACCES);
+    want(d, "sysctl_reopen_eacces", again(O_WRONLY), EACCES);
+    want(d, "sysctl_reopen_trunc_eacces", again(O_RDONLY | O_TRUNC), EACCES);
+    // Of a network namespace of one's own.
+    let p = fork();
+    if p == 0 {
+        if unshare(0x1000_0000 | 0x4000_0000) != 0 { _exit(100); }
+        let bad = (try_open(FILE.as_ptr(), O_WRONLY) != 0) as i32 | ((again(O_WRONLY) != 0) as i32) << 1 | ((again(O_RDONLY | O_TRUNC) != 0) as i32) << 2;
+        _exit(bad);
+    }
+    let mut st = 0;
+    waitpid(p, &mut st, 0);
+    if wexitstatus(st) == 100 { skip(bf!(96, "sticky_{}_sysctl_own", d.tag.s()).s(), "no user namespace"); return; }
+    if st != 0 { out!("  own sysctl: status {:#x}\n", st); }
+    set_errno(0);
+    want(d, "sysctl_own_ok", if st == 0 { 0 } else { -1 }, 0);
+}
 unsafe fn guarded_user(a: *mut c_void) {
     if drop_to(u(), g()) < 0 { out!("sticky: FAIL (drop)\n"); add_fail(1); return; }
     let ds = &*(a as *const [Dir; 3]);
@@ -75,6 +125,14 @@ unsafe fn guarded_user(a: *mut c_void) {
         want(d, if sticky { "creat_other_eacces" } else { "creat_other_ok" }, try_open(d.f("of").p(), O_RDWR | O_CREAT), if sticky { EACCES } else { 0 });
         want(d, "fifo_creat_other_ok", try_open(d.f("op").p(), O_RDWR | O_NONBLOCK | O_CREAT), 0);
     }
+    // A link of the user's own that leads through somebody else's: only the first one ends the path.
+    let s = &ds[0];
+    let z = s.f("uz");
+    symlink(b"od/.\0".as_ptr(), z.p());
+    want(s, "through_other_in_own_link_ok", try_open(z.p(), O_RDONLY), 0);
+    unlink(z.p());
+    swapped(s);
+    sysctls(s);
     let k = bf!(64, "/proc/sys/fs/protected_{}", NAMES[0].0);
     want(&ds[0], "sysctl_read_user_eacces", try_open(k.p(), O_RDONLY), EACCES);
 }

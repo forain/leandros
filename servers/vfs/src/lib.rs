@@ -6264,13 +6264,13 @@ fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
     // namespace walk left unresolved, so every such path was ELOOP in a
     // mount namespace (flatpak's Mesa: drmGetDeviceFromDevId found no device).
     if backing.starts_with(b"/proc") || backing.starts_with(b"/dev") { return None; }
-    readlink_at(backing)
+    readlink_at(backing, LINK_READ_MAX)
 }
-/// The target of the link at a backing path; None when there is no link.
-fn readlink_at(backing: &[u8]) -> Option<Vec<u8>> {
+/// The target of the link at a backing path, up to `max` bytes; None when there is no link.
+fn readlink_at(backing: &[u8], max: usize) -> Option<Vec<u8>> {
     let mut p = backing.to_vec();
     p.push(0);
-    let mut out = alloc::vec![0u8; LINK_READ_MAX];
+    let mut out = alloc::vec![0u8; max];
     let r = handle_readlink(p.as_ptr() as usize, out.as_mut_ptr() as usize, out.len());
     let n = reply_val(&r);
     if n <= 0 { return None; }
@@ -6311,10 +6311,10 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
         let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
-        if let Some(t) = backing_readlink(&x.backing) {
+        if let Some(mut t) = backing_readlink(&x.backing) {
             if last {
                 let dir = if save == 0 { &b"/"[..] } else { &cur[..save] };
-                if let Some(d) = mnt::translate(ns, dir) { link_follow_check(&d.backing, &x.backing, &t)?; }
+                if let Some(d) = mnt::translate(ns, dir) { link_follow_check(&d.backing, &x.backing, &mut t)?; }
             }
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
@@ -6340,33 +6340,43 @@ fn meta_at(p: &[u8]) -> Option<(xattr::FileMeta, (u64, u64))> {
     Some((xattr::FileMeta { mode: read_stat_mode(a) as u16, uid, gid }, read_stat_id(a)))
 }
 
-/// fs.protected_symlinks for the link `link`, last component of a path, in directory `dir` (backing paths), that `target` was
-/// read from: EACCES (negative) when the calling task may not follow it. The owner that counts is that of the link with this
-/// target: when another one took its place meanwhile, or none did, nobody can say whose it was, and it is refused too.
-pub fn link_follow_check(dir: &[u8], link: &[u8], target: &[u8]) -> Result<(), i32> {
+/// fs.protected_symlinks for the link `link`, last component of a path, in directory `dir` (backing paths): EACCES (negative)
+/// when the calling task may not follow it. `target` becomes that of the link whose owner was judged: another link may have
+/// taken the place of the one it was read from.
+pub fn link_follow_check(dir: &[u8], link: &[u8], target: &mut Vec<u8>) -> Result<(), i32> {
     let Some((d, _)) = meta_at(dir).filter(|d| xattr::follow_guarded(d.0.mode)) else { return Ok(()) };
-    let Some((l, id)) = meta_at(link) else { return Err(-13) };
-    if xattr::follow_denied(&d, l.uid, &cred_of(sched::current_pid())) { return Err(-13); }
-    let same = readlink_at(link).map_or(false, |t| t[..] == target[..target.len().min(LINK_READ_MAX)])
-        && meta_at(link).map_or(false, |(m, i)| i == id && m.uid == l.uid);
-    if same { Ok(()) } else { Err(-13) }
+    let c = cred_of(sched::current_pid());
+    for _ in 0..40 {
+        let Some((l, id)) = meta_at(link) else { return Err(-2) };
+        if xattr::follow_denied(&d, l.uid, &c) { return Err(-13); }
+        let now = readlink_at(link, 4096);
+        if !meta_at(link).map_or(false, |(m, i)| i == id && m.uid == l.uid) { continue; }
+        if let Some(t) = now { *target = t; return Ok(()); }
+    }
+    Err(-13)
 }
 
 /// The directory that holds the mount point of `path` (a backing path of the calling thread's), when that is a file with a
-/// mount of its own (a bind of one file): on Linux the way there leads through that directory, not through the one the file
-/// is in. None: no such mount.
+/// mount of its own (a bind of one file, a file system whose root is a file): on Linux the way there leads through that
+/// directory, not through the one the file is in. None: no such mount.
 fn file_mount_dir(path: &[u8]) -> Option<xattr::FileMeta> {
-    let cx = mnt::callctx_of_path(sched::current_pid(), path)?;
     let up = |p: &[u8]| p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)].to_vec();
-    let dir = if cx.ns_path.is_empty() {
-        let dir = up(&alias::mountpoint_of(cx.mnt_id, path)?);
-        alias::translate(&dir).unwrap_or(dir)
-    } else {
-        let ns = cx.ns.unwrap_or_else(sched::current_mntns);
-        if !mnt::is_mount_root(ns, &cx.ns_path) { return None; }
-        mnt::translate(ns, &up(&cx.ns_path))?.backing
+    let point = match mnt::callctx_of_path(sched::current_pid(), path) {
+        Some(cx) if !cx.ns_path.is_empty() => {
+            let ns = cx.ns.unwrap_or_else(sched::current_mntns);
+            if !mnt::is_mount_root(ns, &cx.ns_path) { return None; }
+            return meta_at(&mnt::translate(ns, &up(&cx.ns_path))?.backing).map(|d| d.0);
+        }
+        Some(cx) => alias::mountpoint_of(cx.mnt_id, path),
+        None => None,
     };
-    meta_at(&dir).map(|d| d.0)
+    let point = match point {
+        Some(p) => p,
+        None if MOUNTS.lock().iter().any(|e| e.in_use && e.prefix.as_bytes() == path) => path.to_vec(),
+        None => return None,
+    };
+    let dir = up(&point);
+    meta_at(&alias::translate(&dir).unwrap_or(dir)).map(|d| d.0)
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.

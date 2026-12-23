@@ -1180,8 +1180,11 @@ impl Serve {
         if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
         let mut chain = Vec::new();
         let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
-        if chain.len() >= 2 {
-            let d = match host.file_mount_dir(full) { Some(d) => d, None => Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?) };
+        let d = match host.file_mount_dir(full) {
+            None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?)),
+            d => d,
+        };
+        if let Some(d) = d {
             if xattr::create_open_denied(&d, &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
         }
         Ok(n)
@@ -1217,10 +1220,10 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
-        // (A gate that decides write opens itself does that in `open_finish_v`.)
+        // (A gate that decides write opens itself does that in `open_finish_v`, and has to see the flag.)
         let gated = v.attr.attributes & ATTR_GATE_WR != 0;
         if flags & (O_TRUNC | O_PATH) == O_TRUNC && !gated && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
-        let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+        let flags = flags & !(O_CREAT | O_EXCL | if gated { 0 } else { O_TRUNC });
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
