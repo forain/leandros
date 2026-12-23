@@ -14418,6 +14418,11 @@ fn write_refused(ty: &str, source: Option<&str>) -> bool {
         "vfat" | "exfat" => (fscore::FsType::flags(&fat_server::FatType::VFAT), true),
         #[cfg(feature = "drv-ext4-fs")]
         "ext4" | "ext3" | "ext2" => (fscore::FsType::flags(&ext4_server::ExtType::EXT4), ty == "ext4"),
+        // (with `xfs.mountro=1` such a request is served read-only)
+        #[cfg(feature = "drv-xfs-fs")]
+        "xfs" if xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or("")).mountro => return false,
+        #[cfg(feature = "drv-xfs-fs")]
+        "xfs" => (FsTypeFlags(FsTypeFlags::RDONLY_ONLY), true),
         _ => {
             let Some(t) = crate::fstype::get(ty) else { return false };
             match t.def().module.clone() {
