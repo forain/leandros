@@ -465,7 +465,26 @@ pub async fn poll(sh: &Sh) {
 
 // ---------------------------------------------------------------- engine
 
+/// A paired device called and did not accept its key: only the user can put
+/// that right, so tell them. `name` was chosen by the device.
+fn notify_key_rejected(conn: &zbus::Connection, name: String) {
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        let name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let body = format!("{name} did not accept its stored pairing. If you have reset it or paired it with another computer, remove it in Settings > Bluetooth and pair it again.");
+        let hints: HashMap<&str, Value<'_>> = HashMap::new();
+        let args = ("Bluetooth", 0u32, "bluetooth", "Bluetooth device was not connected", body.as_str(), Vec::<&str>::new(), hints, -1i32);
+        let call = conn.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"), "Notify", &args);
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), call).await {
+            log(format_args!("notification: {e}"));
+        }
+    });
+}
+
 struct Engine {
+    /// Devices whose rejected key was reported, and when.
+    told: HashMap<[u8; 6], Instant>,
     conn: zbus::Connection,
     sh: Sh,
     exported: HashSet<String>,
@@ -479,6 +498,14 @@ impl Engine {
             let m = self.sh.lock();
             (m.ready, if m.ready { m.devs.values().map(|d| d.addr).collect() } else { Vec::new() })
         };
+        let rejected: Vec<([u8; 6], String)> =
+            self.sh.lock().devs.values().filter(|d| d.key_rejected).map(|d| (d.addr.0, d.alias())).collect();
+        self.told.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        for (a, name) in rejected {
+            if self.told.insert(a, Instant::now()).is_none() {
+                notify_key_rejected(&self.conn, name);
+            }
+        }
         let server = self.conn.object_server();
         let want: HashSet<String> = devs.iter().map(dev_path).collect();
         let gone: Vec<String> = self.exported.difference(&want).cloned().collect();
@@ -566,7 +593,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
         .serve_at(ROOT_PATH, dbus::ProfileManager)?
         .build()
         .await?;
-    let mut eng = Engine { conn: conn.clone(), sh: sh.clone(), exported: HashSet::new(), adapter: false, last: HashMap::new() };
+    let mut eng = Engine { told: HashMap::new(), conn: conn.clone(), sh: sh.clone(), exported: HashSet::new(), adapter: false, last: HashMap::new() };
     eng.sync().await;
     // The name last: whoever got us activated sees a complete object tree.
     conn.request_name(NAME).await?;

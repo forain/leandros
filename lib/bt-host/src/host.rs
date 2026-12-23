@@ -49,6 +49,14 @@ pub const PAIR_WINDOW_MS: u64 = 55_000;
 const UNSECURED_MS: u64 = 10_000;
 /// HCI "Authentication Failure", the reason given when we end an insecure link.
 const REASON_AUTH: u8 = 0x05;
+/// HCI "Remote User Terminated Connection", for links ended on request or idle.
+const REASON_USER: u8 = 0x13;
+/// When the controller is busy with the peer's own security procedure: retry ours
+/// after this long, at most this often.
+const SEC_RETRY_MS: u64 = 500;
+const SEC_RETRIES: u8 = 10;
+/// How long a link we end may take to go down.
+const LEAVE_MS: u64 = 10_000;
 /// Remembered devices; beyond that the oldest one that is neither paired nor connected goes.
 pub const MAX_DEVICES: usize = 256;
 /// L2CAP channels one device may have at a time.
@@ -116,6 +124,10 @@ struct Link {
     repair: bool,
     /// We are ending this link: it never counts as secure again.
     refused: bool,
+    leaving_at: u64,
+    /// Security step to repeat at this time (0: none), and how often it was repeated.
+    sec_retry_at: u64,
+    sec_tries: u8,
     /// When a secure link stopped being secure (0: it did not).
     unsecured_at: u64,
     rx: Vec<u8>,
@@ -242,7 +254,7 @@ impl Host {
     /// True while timers matter (btd polls with a short timeout only then).
     pub fn busy(&self) -> bool {
         self.inflight.is_some() || self.scan.is_some() || !self.pairs.is_empty()
-            || self.links.iter().any(|l| l.unsecured_at != 0)
+            || self.links.iter().any(|l| l.unsecured_at != 0 || l.sec_retry_at != 0 || l.refused)
             || self.chans.iter().any(|c| c.state != ChanState::Open)
             || self.links.iter().any(|l| l.state == LinkState::Connecting
                 || (!l.le && !self.chans.iter().any(|c| c.addr == l.addr)))
@@ -366,6 +378,19 @@ impl Host {
                 }
             }
             op::AUTH_REQUESTED | op::SET_CONN_ENCRYPT if st != 0 && params.len() >= 2 => {
+                if st == 0x0c {
+                    // Command disallowed: the peer's own procedure is still running.
+                    if let Some(i) = self.acl_by_handle(le16(&params, 0)) {
+                        let at = self.now + SEC_RETRY_MS;
+                        let l = &mut self.links[i];
+                        if l.sec_tries < SEC_RETRIES {
+                            l.sec_tries += 1;
+                            l.sec_retry_at = at;
+                            if o == op::AUTH_REQUESTED { l.auth_pending = false; } else { l.enc_pending = false; }
+                            return;
+                        }
+                    }
+                }
                 self.security_failed(le16(&params, 0), st);
             }
             op::READ_ENC_KEY_SIZE if params.len() >= 2 => {
@@ -376,6 +401,12 @@ impl Host {
                     _ => None,
                 };
                 self.key_size(le16(&params, 0), size);
+            }
+            op::DISCONNECT if st != 0 && params.len() >= 2 => {
+                // No such connection any more.
+                if let Some(i) = self.link_by_handle(le16(&params, 0)) {
+                    if self.links[i].refused { self.link_down(i, status::LINK_LOST); }
+                }
             }
             op::INQUIRY if st != 0 => {
                 if let Some(s) = self.scan.as_mut() { s.inquiry = false; }
@@ -531,7 +562,7 @@ impl Host {
                 self.link_event(a, true, incoming);
                 self.advance(a);
                 if let Some(i) = self.up_link(a) {
-                    if self.links[i].refused { self.drop_link(i); }
+                    if self.links[i].refused { self.drop_link(i, REASON_AUTH, status::AUTH_FAILED); }
                     else if incoming && self.bonded(a) { self.start_security(i); }
                 }
             }
@@ -602,7 +633,9 @@ impl Host {
                 let h = le16(p, 1) & 0x0fff;
                 let Some(i) = self.acl_by_handle(h) else { return };
                 if p[0] != 0 { return self.security_failed(h, p[0]); }
-                // A new encryption key: check its size again.
+                // A new encryption key: the link is secure again once its size is known.
+                if self.secure(i) { self.links[i].unsecured_at = self.now.max(1); }
+                self.links[i].key_ok = false;
                 if self.links[i].size_pending { self.links[i].size_again = true; } else if self.links[i].encrypted { self.read_key_size(i); }
             }
             ev::NUM_COMPLETED => {
@@ -665,7 +698,7 @@ impl Host {
                         if self.links[i].state == LinkState::Up {
                             let h = self.links[i].handle;
                             self.security_failed(h, REASON_AUTH);
-                            if !self.bonded(a) { if let Some(i) = self.up_link(a) { self.drop_link(i); } }
+                            if !self.bonded(a) { if let Some(i) = self.up_link(a) { self.drop_link(i, REASON_AUTH, status::AUTH_FAILED); } }
                         }
                     }
                     return;
@@ -871,7 +904,7 @@ impl Host {
         self.links.push(Link {
             addr: a, handle: 0xffff, le, state, since: self.now, authenticated: false, encrypted: false,
             key_ok: false, auth_pending: false, enc_pending: false, size_pending: false, size_again: false, auth_retried: false,
-            repair: false, refused: false, unsecured_at: 0, rx: Vec::new(),
+            repair: false, refused: false, leaving_at: 0, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
             last_activity: self.now, outstanding: 0, paging: false, accepting: false, incoming: false,
             used: false, up_at: self.now, expect_until: 0,
         });
@@ -932,6 +965,7 @@ impl Host {
 
     /// Finds or pages the BR/EDR link to `a`.
     fn ensure_link(&mut self, a: Addr) -> Option<usize> {
+        // On a link we are ending the caller waits: link_down pages again for it.
         if let Some(i) = self.links.iter().position(|l| l.addr == a && !l.le) { return Some(i); }
         // A new attempt: what the last one said about the key no longer counts.
         if let Some(d) = self.devices.iter_mut().find(|d| d.addr == a) { d.key_rejected = false; }
@@ -953,6 +987,7 @@ impl Host {
     fn start_security(&mut self, i: usize) {
         let l = &mut self.links[i];
         if l.refused || l.auth_pending || l.enc_pending || l.size_pending { return; }
+        l.sec_retry_at = 0;
         let h = l.handle.to_le_bytes();
         if !l.authenticated {
             l.auth_pending = true;
@@ -995,16 +1030,45 @@ impl Host {
         self.advance(a);
     }
 
-    /// Ends a link that failed our security rules.
-    fn drop_link(&mut self, i: usize) {
+    /// Ends an Up link. Its users hear `st` now; whoever asks for the device
+    /// from here on waits for the next link.
+    fn drop_link(&mut self, i: usize, reason: u8, st: u8) {
+        if self.links[i].leaving_at != 0 { return; }
         self.links[i].refused = true;
-        let h = self.links[i].handle.to_le_bytes();
-        self.send_cmd(op::DISCONNECT, &[h[0], h[1], REASON_AUTH]);
+        self.links[i].leaving_at = self.now.max(1);
+        let (a, h) = (self.links[i].addr, self.links[i].handle.to_le_bytes());
+        if !self.links[i].le { self.fail_users(a, st); }
+        self.send_cmd(op::DISCONNECT, &[h[0], h[1], reason]);
     }
+
+    /// Closes every channel and pairing on `a` with `st`.
+    fn fail_users(&mut self, a: Addr, st: u8) {
+        let mut evs = Vec::new();
+        for c in self.chans.iter().filter(|c| c.addr == a) {
+            match (c.state, c.req) {
+                (ChanState::Open, _) => evs.push((c.owner, Msg::Closed { cid: c.cid, reason: st })),
+                (ChanState::Closing, _) | (_, None) => {}
+                (_, Some(r)) => evs.push((c.owner, Msg::ConnectResult { req: r, status: st, cid: 0, peer_mtu: 0 })),
+            }
+        }
+        self.chans.retain(|c| c.addr != a);
+        for (o, m) in evs { self.emit(o, m); }
+        self.end_pairing(a, st);
+    }
+
+    fn end_pairing(&mut self, a: Addr, st: u8) {
+        let done: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == a).map(|p| p.0).collect();
+        self.pairs.retain(|p| p.1 != a);
+        for o in done { self.result(o, aop::PAIR, st); }
+    }
+
+    /// Somebody still wants the link to `a`.
+    fn wanted(&self, a: Addr) -> bool { self.pairing(a) || self.chans.iter().any(|c| c.addr == a) }
 
     /// Moves channels and pairings on `a` forward once the link allows it.
     fn advance(&mut self, a: Addr) {
         let Some(li) = self.up_link(a) else { return };
+        if self.links[li].refused { return; }
         let enc = self.secure(li);
         let bonded = self.bonded(a);
         let handle = self.links[li].handle;
@@ -1075,16 +1139,14 @@ impl Host {
             self.sig_raw(handle, 0x03, ident, &r);
         }
         for (o, r, _) in failed { self.emit(o, Msg::ConnectResult { req: r, status: st, cid: 0, peer_mtu: 0 }); }
-        let done: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == a).map(|p| p.0).collect();
-        self.pairs.retain(|p| p.1 != a);
-        for o in done { self.result(o, aop::PAIR, st); }
+        self.end_pairing(a, st);
         if bonded {
             // Not (provably) the bonded device: keep its key, end the link, tell the user.
             if matches!(hci_st, 0x05 | 0x06) {
                 self.log(format!("{}: the stored key was not accepted; if the device was reset, remove it and pair it again", a));
                 if let Some(d) = self.devices.iter_mut().find(|d| d.addr == a) { d.key_rejected = true; }
             }
-            if let Some(i) = self.acl_by_handle(h) { self.drop_link(i); }
+            if let Some(i) = self.acl_by_handle(h) { self.drop_link(i, REASON_AUTH, st); }
         }
     }
 
@@ -1098,20 +1160,11 @@ impl Host {
         }
         if l.state == LinkState::Up { self.acl_txq.retain(|q| q.0 != l.handle); }
         if l.le { return; } // channels and pairings belong to BR/EDR links
-        let mut evs = Vec::new();
-        for c in self.chans.iter().filter(|c| c.addr == a) {
-            match (c.state, c.req) {
-                (ChanState::Open, _) => evs.push((c.owner, Msg::Closed { cid: c.cid, reason: st })),
-                (ChanState::Closing, _) | (_, None) => {}
-                (_, Some(r)) => evs.push((c.owner, Msg::ConnectResult { req: r, status: st, cid: 0, peer_mtu: 0 })),
-            }
-        }
-        self.chans.retain(|c| c.addr != a);
-        let done: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == a).map(|p| p.0).collect();
-        self.pairs.retain(|p| p.1 != a);
-        for o in done { evs.push((o, Msg::Result { op: aop::PAIR, status: st })); }
-        for (o, m) in evs { self.emit(o, m); }
+        // Requests that came after we had ended this link get a new one.
+        let again = l.leaving_at != 0 && self.wanted(a);
+        if !again { self.fail_users(a, st); }
         if l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
+        if again && self.ensure_link(a).is_none() { self.fail_users(a, st); }
     }
 
     // ── ACL ────────────────────────────────────────────────────────────────
@@ -1553,26 +1606,29 @@ impl Host {
             Msg::Remove { addr } => {
                 let had = self.keys.remove(addr);
                 if had { self.keys_dirty = true; }
-                let open: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == addr).map(|p| p.0).collect();
-                self.pairs.retain(|p| p.1 != addr);
-                for o in open { self.result(o, aop::PAIR, status::LOCAL_CLOSE); }
-                if let Some(i) = self.up_link(addr) {
-                    let h = self.links[i].handle.to_le_bytes();
-                    self.send_cmd(op::DISCONNECT, &[h[0], h[1], 0x13]);
-                }
+                self.end_pairing(addr, status::LOCAL_CLOSE);
+                if let Some(i) = self.up_link(addr) { self.drop_link(i, REASON_USER, status::LINK_LOST); }
                 self.devices.retain(|d| d.addr != addr);
                 self.result(owner, aop::REMOVE, if had { status::OK } else { status::BAD_REQUEST });
             }
             Msg::Disconnect { addr } => {
                 let st = match self.up_link(addr) {
-                    Some(i) => {
-                        let h = self.links[i].handle.to_le_bytes();
-                        self.send_cmd(op::DISCONNECT, &[h[0], h[1], 0x13]);
-                        status::OK
-                    }
+                    Some(i) => { self.drop_link(i, REASON_USER, status::LINK_LOST); status::OK }
                     None => status::BAD_REQUEST,
                 };
                 self.result(owner, aop::DISCONNECT, st);
+            }
+            Msg::CancelPair { addr } => {
+                let open = self.pairing(addr);
+                self.end_pairing(addr, status::LOCAL_CLOSE);
+                if open && !self.wanted(addr) {
+                    if let Some(i) = self.up_link(addr) {
+                        if !self.secure(i) { self.drop_link(i, REASON_USER, status::LOCAL_CLOSE); }
+                    } else if self.links.iter().any(|l| l.addr == addr && !l.le && l.paging) {
+                        self.send_cmd(op::CREATE_CONN_CANCEL, &addr.0);
+                    }
+                }
+                self.result(owner, aop::CANCEL_PAIR, if open { status::OK } else { status::BAD_REQUEST });
             }
             Msg::Info => {
                 let i = &self.info;
@@ -1658,20 +1714,25 @@ impl Host {
             if l.unsecured_at != 0 && now.saturating_sub(l.unsecured_at) > UNSECURED_MS {
                 self.links[li].unsecured_at = 0;
                 self.log(format!("{}: the link did not become secure again, disconnecting", a));
-                self.drop_link(li);
+                self.drop_link(li, REASON_AUTH, status::AUTH_FAILED);
                 li += 1;
                 continue;
             }
+            if l.leaving_at != 0 && now.saturating_sub(l.leaving_at) > LEAVE_MS {
+                self.log(format!("{}: no answer to our disconnect", a));
+                self.link_down(li, status::LINK_LOST);
+                continue;
+            }
+            if l.sec_retry_at != 0 && now >= l.sec_retry_at { self.start_security(li); }
+            let l = &self.links[li];
             let grace = l.incoming && !l.used && self.keys.get(a).is_some();
             let limit = if grace { self.incoming_grace_ms } else { self.idle_ms };
-            let idle = l.state == LinkState::Up && !l.le && !l.auth_pending && !l.enc_pending && !l.size_pending
+            let idle = l.state == LinkState::Up && !l.le && !l.refused && !l.auth_pending && !l.enc_pending && !l.size_pending
                 && now.saturating_sub(l.last_activity.max(if grace { l.up_at } else { 0 })) > limit
                 && !self.chans.iter().any(|c| c.addr == a) && !self.pairs.iter().any(|p| p.1 == a);
             if idle {
-                let h = self.links[li].handle.to_le_bytes();
-                self.links[li].last_activity = now;
                 self.log(format!("{}: idle {} ms, disconnecting", a, limit));
-                self.send_cmd(op::DISCONNECT, &[h[0], h[1], 0x13]);
+                self.drop_link(li, REASON_USER, status::LINK_LOST);
             }
             li += 1;
         }

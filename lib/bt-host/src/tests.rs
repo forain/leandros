@@ -454,7 +454,7 @@ fn api_frames_roundtrip_through_a_split_stream() {
     let msgs = vec![
         Msg::Connect { req: 1, addr: PAD, psm: 0x11 }, Msg::Listen { psm: 0x13 }, Msg::Send { cid: 0x40, data: vec![1, 2, 3] },
         Msg::Close { cid: 0x41 }, Msg::Scan { secs: 10 }, Msg::Devices, Msg::Pair { addr: PAD }, Msg::Remove { addr: PAD },
-        Msg::Info, Msg::Disconnect { addr: PAD }, Msg::ConnectResult { req: 1, status: 0, cid: 0x40, peer_mtu: 185 },
+        Msg::Info, Msg::Disconnect { addr: PAD }, Msg::CancelPair { addr: PAD }, Msg::ConnectResult { req: 1, status: 0, cid: 0x40, peer_mtu: 185 },
         Msg::Recv { cid: 0x40, data: vec![9; 300] }, Msg::Closed { cid: 0x40, reason: 10 },
         Msg::Incoming { cid: 0x42, addr: PAD, psm: 0x11, peer_mtu: 672 },
         Msg::Device(DeviceInfo { addr: PAD, flags: 3, rssi: -40, class: 0x2508, name: "Pad".into() }),
@@ -1067,4 +1067,114 @@ fn malformed_packets_do_not_panic() {
         }
         h.tick(round * 1000);
     }
+}
+
+#[test]
+fn input_waits_for_the_key_size_after_a_refresh() {
+    let mut h = secured();
+    feed(&mut h, "04 30 03 00 0b 00");
+    assert_eq!(device_flags(&mut h) & 2, 0);
+    feed(&mut h, "04 0e 07 01 08 14 00 0b 00 10");
+    assert_eq!(device_flags(&mut h) & 2, 2);
+}
+
+#[test]
+fn pair_right_after_remove_uses_a_new_link() {
+    let mut vc = Vc::new();
+    let mut h = secured();
+    h.request(3, Msg::Remove { addr: PAD });
+    h.request(4, Msg::Pair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![(3, Msg::Result { op: aop::REMOVE, status: 0 })]);
+    vc.run(&mut h);
+    let e = evs(&mut h);
+    assert!(e.contains(&(4, Msg::Result { op: aop::PAIR, status: 0 })), "{:?}", e);
+    assert!(vc.commands.contains(&op::CREATE_CONN));
+    // The same for a connect that meets a disconnect.
+    h.request(3, Msg::Disconnect { addr: PAD });
+    h.request(4, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    assert!(has_connect_ok(&evs(&mut h)));
+}
+
+#[test]
+fn a_disconnect_without_an_answer_ends() {
+    let mut h = secured();
+    h.request(3, Msg::Disconnect { addr: PAD });
+    h.request(4, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    outs(&mut h);
+    h.on_packet(&Vc::cs(op::DISCONNECT));
+    assert!(h.busy());
+    h.tick(10_500);
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN]);
+}
+
+#[test]
+fn unusable_stored_keys_are_not_loaded() {
+    let line = |t: u8| format!("06:05:04:03:02:01 00112233445566778899aabbccddeeff {} Pad\n", t);
+    for t in [3, 9, 255] { assert!(KeyStore::parse(&line(t)).keys.is_empty(), "type {}", t); }
+    for t in [0, 1, 2, 4, 5, 7, 8] { assert_eq!(KeyStore::parse(&line(t)).keys[0].ktype, t); }
+    assert_eq!(KeyStore::parse(&line(6)).keys[0].ktype, 0);
+}
+
+#[test]
+fn cancelled_pairing_closes_the_window_at_once() {
+    // While paging.
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, KeyStore::default());
+    h.request(1, Msg::Pair { addr: PAD });
+    outs(&mut h);
+    h.request(2, Msg::CancelPair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![(1, Msg::Result { op: aop::PAIR, status: status::LOCAL_CLOSE }), (2, Msg::Result { op: aop::CANCEL_PAIR, status: 0 })]);
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    // The scan mode change was queued before it.
+    assert_eq!(ops(&mut h), vec![op::WRITE_SCAN_ENABLE]);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    assert_eq!(outs(&mut h), vec![hx("01 08 04 06 01 02 03 04 05 06")]);
+    h.request(2, Msg::CancelPair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![(2, Msg::Result { op: aop::CANCEL_PAIR, status: status::BAD_REQUEST })]);
+    // On the link.
+    let mut h = ready(&mut vc, KeyStore::default());
+    h.request(1, Msg::Pair { addr: PAD });
+    outs(&mut h);
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    feed(&mut h, CONN_OK_PLAIN);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    outs(&mut h);
+    h.on_packet(&Vc::cs(op::AUTH_REQUESTED));
+    h.request(2, Msg::CancelPair { addr: PAD });
+    assert_eq!(ops(&mut h), vec![op::DISCONNECT]);
+    h.on_packet(&Vc::cs(op::DISCONNECT));
+    assert_eq!(ops(&mut h), vec![op::WRITE_SCAN_ENABLE]);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    h.on_packet(&addr_ev(ev::IO_CAP_REQUEST, &[]));
+    assert_eq!(ops(&mut h), vec![op::IO_CAP_NEG_REPLY]);
+    h.on_packet(&key_notify(4));
+    assert!(h.keys.keys.is_empty());
+}
+
+#[test]
+fn a_busy_controller_gets_the_security_command_again() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, bonded());
+    feed(&mut h, CONN_REQ);
+    h.on_packet(&Vc::cs(op::ACCEPT_CONN));
+    feed(&mut h, CONN_OK_PLAIN);
+    outs(&mut h);
+    h.on_packet(&cs_status(op::AUTH_REQUESTED, 0x0c));
+    assert!(outs(&mut h).is_empty() && h.busy());
+    h.tick(600);
+    assert_eq!(ops(&mut h), vec![op::AUTH_REQUESTED]);
+    h.on_packet(&Vc::cs(op::AUTH_REQUESTED));
+    feed(&mut h, "04 06 03 00 0b 00");
+    assert_eq!(ops(&mut h), vec![op::SET_CONN_ENCRYPT]);
+    // Not for ever.
+    let mut n = 0;
+    for t in 2..60 {
+        h.on_packet(&cs_status(op::SET_CONN_ENCRYPT, 0x0c));
+        h.tick(t * 600);
+        let o = ops(&mut h);
+        if o.contains(&op::DISCONNECT) { break; }
+        n += 1;
+    }
+    assert!(n < 12, "{}", n);
 }

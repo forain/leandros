@@ -12,6 +12,7 @@ pub mod op {
     pub const INQUIRY_CANCEL: u16 = 0x0402;
     pub const CREATE_CONN: u16 = 0x0405;
     pub const DISCONNECT: u16 = 0x0406;
+    pub const CREATE_CONN_CANCEL: u16 = 0x0408;
     pub const ACCEPT_CONN: u16 = 0x0409;
     pub const REJECT_CONN: u16 = 0x040a;
     pub const LINK_KEY_REPLY: u16 = 0x040b;

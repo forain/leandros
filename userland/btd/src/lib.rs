@@ -287,6 +287,7 @@ pub mod client {
         pub fn send(&mut self, cid: u16, data: &[u8]) -> Result<(), Error> { self.send_msg(&Msg::Send { cid, data: data.to_vec() }) }
         pub fn close(&mut self, cid: u16) -> Result<(), Error> { self.send_msg(&Msg::Close { cid }) }
         pub fn pair(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Pair { addr }, op::PAIR) }
+        pub fn cancel_pair(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::CancelPair { addr }, op::CANCEL_PAIR) }
         pub fn remove(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Remove { addr }, op::REMOVE) }
         pub fn disconnect(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Disconnect { addr }, op::DISCONNECT) }
         /// Collects DEVICE replies until the RESULT for `o` (SCAN or DEVICES); `each` sees them as they arrive.

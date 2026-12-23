@@ -38,6 +38,7 @@ pub mod op {
     pub const REMOVE: u8 = 0x13;
     pub const INFO: u8 = 0x14;
     pub const DISCONNECT: u8 = 0x15;
+    pub const CANCEL_PAIR: u8 = 0x16;
     pub const CONNECT_RESULT: u8 = 0x81;
     pub const RECV: u8 = 0x83;
     pub const CLOSED: u8 = 0x84;
@@ -79,6 +80,8 @@ pub enum Msg {
     Remove { addr: Addr },
     Info,
     Disconnect { addr: Addr },
+    /// Closes the open PAIR requests for `addr`.
+    CancelPair { addr: Addr },
     // btd -> client
     ConnectResult { req: u16, status: u8, cid: u16, peer_mtu: u16 },
     Recv { cid: u16, data: Vec<u8> },
@@ -108,6 +111,7 @@ impl Msg {
             Msg::Remove { addr } => { out.push(op::REMOVE); out.extend_from_slice(&addr.0); }
             Msg::Info => out.push(op::INFO),
             Msg::Disconnect { addr } => { out.push(op::DISCONNECT); out.extend_from_slice(&addr.0); }
+            Msg::CancelPair { addr } => { out.push(op::CANCEL_PAIR); out.extend_from_slice(&addr.0); }
             Msg::ConnectResult { req, status, cid, peer_mtu } => {
                 out.push(op::CONNECT_RESULT); w16(out, *req); out.push(*status); w16(out, *cid); w16(out, *peer_mtu);
             }
@@ -150,6 +154,7 @@ impl Msg {
             op::REMOVE => { need(6)?; Msg::Remove { addr: addr(0) } }
             op::INFO => Msg::Info,
             op::DISCONNECT => { need(6)?; Msg::Disconnect { addr: addr(0) } }
+            op::CANCEL_PAIR => { need(6)?; Msg::CancelPair { addr: addr(0) } }
             op::CONNECT_RESULT => { need(7)?; Msg::ConnectResult { req: le16(p, 0), status: p[2], cid: le16(p, 3), peer_mtu: le16(p, 5) } }
             op::RECV => { need(2)?; Msg::Recv { cid: le16(p, 0), data: p[2..].to_vec() } }
             op::CLOSED => { need(3)?; Msg::Closed { cid: le16(p, 0), reason: p[2] } }

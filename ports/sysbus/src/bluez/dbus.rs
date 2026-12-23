@@ -22,6 +22,7 @@ pub enum BzError {
     NotSupported(String),
     AuthenticationFailed(String),
     AuthenticationTimeout(String),
+    AuthenticationCanceled(String),
     AuthenticationRejected(String),
     ConnectionAttemptFailed(String),
 }
@@ -34,6 +35,7 @@ fn status_err(s: u8) -> BzError {
         status::AUTH_FAILED => BzError::AuthenticationFailed(n),
         status::SECURITY_BLOCK => BzError::AuthenticationRejected(n),
         status::BUSY => BzError::InProgress(n),
+        status::LOCAL_CLOSE => BzError::AuthenticationCanceled("Authentication Canceled".into()),
         status::TIMEOUT => BzError::AuthenticationTimeout(n),
         _ => BzError::Failed(n),
     }
@@ -227,7 +229,13 @@ impl Device {
         self.sh.kick();
         Ok(())
     }
-    fn cancel_pairing(&self) {}
+    async fn cancel_pairing(&self) -> Result<(), BzError> {
+        log(format_args!("cancel pairing {}", self.addr));
+        match super::btd_op(Msg::CancelPair { addr: self.addr }, op::CANCEL_PAIR, 5).await.map_err(io_err)? {
+            status::OK => Ok(()),
+            _ => Err(BzError::DoesNotExist("Does Not Exist".into())),
+        }
+    }
     async fn connect(&self) -> Result<(), BzError> {
         let a = self.addr;
         super::poll(&self.sh).await;

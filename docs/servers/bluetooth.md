@@ -80,6 +80,7 @@ Requests (client -> btd):
 | 0x13 | REMOVE  | bdaddr[6]                     | RESULT(op=0x13) |
 | 0x14 | INFO    | -                             | INFO |
 | 0x15 | DISCONNECT | bdaddr[6]                  | RESULT(op=0x15) |
+| 0x16 | CANCEL_PAIR | bdaddr[6]                 | RESULT(op=0x16); each open PAIR gets status 11 |
 
 Replies / events (btd -> client):
 
@@ -134,7 +135,8 @@ Connect on an input-class device (major class 5) pairs it first if it is not pai
 devices get an SDP channel held open until Disconnect. Connected/Paired come from btd DEVICES,
 polled every 1.5 s. Powered is a soft switch (btd keeps the controller up). Agents are accepted
 and never called (btd pairs just-works). When a paired device does not accept its key, Connect fails with
-`br-connection-key-missing` (as BlueZ); the user removes the device and pairs it again. Test: `dbus-run-session -- leandros-sysbus bluez-test`
+`br-connection-key-missing` (as BlueZ), and when the device called by itself the shim shows a desktop notification (at most
+one in 10 minutes for a device); the user removes the device and pairs it again. CancelPairing = CANCEL_PAIR. Test: `dbus-run-session -- leandros-sysbus bluez-test`
 (regress), which runs `bttest serve SOCK KEYS` (btd on the scripted controller).
 
 ## D. Pi 5 transport: UART HCI bring-up (`drivers/src/bt/`)
@@ -245,11 +247,11 @@ auto-reconnected (user-confirmed). Incoming connection under role `0x00` showed 
 - **Pairing needs the user.** Every kind of pairing (legacy PIN, SSP; SMP is always refused) is answered positively only
   while a PAIR request for that address is open. Connections, those of `bthid` included, never count as one.
 - **Keys stay.** A stored link key is replaced only inside a PAIR request, never by a weaker kind of key (legacy PIN <
-  unauthenticated P-192 < unauthenticated P-256 < authenticated P-192 < authenticated P-256; debug keys are never taken),
+  unauthenticated P-192 < unauthenticated P-256 < authenticated P-192 < authenticated P-256; debug keys are never taken or loaded),
   and it stays stored until the new one has arrived. Only REMOVE deletes it.
 - **Secure link.** btd authenticated the device itself with the stored key (in whichever role; encryption or
   authentication started by the device is no substitute), encryption is on, and the encryption key has 7 to 16 bytes
-  (`Read_Encryption_Key_Size`, read again after every key refresh). A key made with Secure Connections needs AES-CCM.
+  (`Read_Encryption_Key_Size`, read again after every key refresh, before any further data). A key made with Secure Connections needs AES-CCM.
   Channels open and carry data only on a secure link; the one exception is SDP to a device that is not paired. When
   encryption goes off, data stops until the device has been authenticated again, for at most 10 s.
 - **Failure.** A paired device that fails any of this is disconnected (reason 0x05). Its key is kept, clients get status 3,
