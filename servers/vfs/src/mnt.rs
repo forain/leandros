@@ -128,6 +128,8 @@ impl Table {
     fn touch(&self) { self.gen.fetch_add(1, Ordering::SeqCst); }
     fn gen(&self) -> u64 { self.gen.load(Ordering::SeqCst) }
 }
+/// Counts the changes to the trees of the mount namespaces.
+pub fn trees_gen() -> u64 { NS.gen() }
 pub mod moves;
 
 /// Lock the trees with room for `n` more mounts in the one of `ns`: ENOSPC at its limit, ENOMEM when the room cannot be had. The memory

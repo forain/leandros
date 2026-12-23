@@ -1297,6 +1297,57 @@ fn bind_identity(t: &mut T) {
     let _ = fs::remove_dir_all(src);
 }
 
+/// A task stays in its working directory when something is mounted over it or its mount is unmounted lazily, and keeps the mount busy
+/// until it leaves or ends (`vfs.cwdref=1`).
+fn cwd_held(t: &mut T) {
+    if !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.cwdref=1") { println!("mo_cwdref: SKIP (vfs.cwdref=1 is off)"); return; }
+    let a = d("a");
+    let s = format!("{a}/s");
+    let go = |p: &str| std::env::set_current_dir(p).is_ok();
+    let text = |p: &str| fs::read_to_string(p).unwrap_or_default();
+    let ready = mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok() && fs::write(format!("{s}/f"), "below").is_ok() && fs::write(format!("{a}/up"), "up").is_ok();
+    t.check("mo_cwdref_ready", ready, ready);
+    let r = in_child(|| {
+        if !go(&s) || mnt(&["-t", "tmpfs", "none", &s]).0 != 0 { return 1; }
+        if text("f") != "below" || fs::metadata(format!("{s}/f")).is_ok() { return 2; }
+        if fs::write("g", "x").is_err() || fs::metadata(format!("{s}/g")).is_ok() { return 3; }
+        // A child is in the same directory, and `..` leads to the one above.
+        if in_child(|| if text("f") == "below" && text("../up") == "up" { 0 } else { 1 }) != 0 { return 4; }
+        // `.` is what is on top for umount.
+        if !um(".") || text(&format!("{s}/g")) != "x" { return 5; }
+        if !go("..") || text("up") != "up" { return 6; }
+        0
+    });
+    t.check("mo_cwdref_covered", r == 0, r);
+    let r = in_child(|| {
+        if !go(&s) { return 1; }
+        // Busy for its user.
+        let e = unsafe { umount2(cs(&a).as_ptr(), 0) };
+        if e == 0 || errno_of(std::io::Error::last_os_error()) != 16 { return 2; }
+        if unsafe { umount2(cs(&a).as_ptr(), 2) } != 0 || fs::metadata(&s).is_ok() { return 3; }
+        if text("f") != "below" || fs::write("h", "y").is_err() || text("h") != "y" { return 4; }
+        if in_child(|| if text("h") == "y" { 0 } else { 1 }) != 0 { return 5; }
+        if !go("/") || fs::metadata("h").is_ok() { return 6; }
+        0
+    });
+    t.check("mo_cwdref_detached", r == 0, r);
+    // Nobody is left in it: neither a task that ended, nor one that went elsewhere.
+    let ready = mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok();
+    let r = in_child(|| if go(&s) && in_child(|| 0) == 0 && go("/") && go(&s) { 0 } else { 1 });
+    let free = um(&a);
+    t.check("mo_cwdref_free", ready && r == 0 && free, (ready, r, free));
+    // The directory is renamed: names below it and the way up go with it.
+    let ready = mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok() && fs::write(format!("{s}/f"), "below").is_ok();
+    let r = in_child(|| {
+        let n = format!("{a}/n");
+        if !go(&s) || fs::rename(&s, &n).is_err() || text("f") != "below" { return 1; }
+        if mnt(&["-t", "tmpfs", "none", &n]).0 != 0 || text("f") != "below" { return 2; }
+        if um(&n) && text("f") == "below" { 0 } else { 3 }
+    });
+    let free = um(&a);
+    t.check("mo_cwdref_renamed", ready && r == 0 && free, (ready, r, free));
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1889,6 +1940,7 @@ fn main() {
     over_bind(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
+    cwd_held(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

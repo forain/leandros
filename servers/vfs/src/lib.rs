@@ -86,6 +86,7 @@ mod plock;
 mod tmpofd;
 mod walks;
 mod procmem;
+pub mod cwdref;
 mod taskdirs;
 pub use fscore::text::Text;
 use procmem::MapsKind;

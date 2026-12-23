@@ -4126,21 +4126,71 @@ pub fn rebase_fs_paths(mntns: ns::NsId, map: &dyn Fn(&[u8]) -> alloc::vec::Vec<u
             }
         }
     }
+    if let Some(hook) = FS_MOVED.get() {
+        for ((_, r0, c0), (rn, cn)) in snap.iter().zip(news.iter()) {
+            for (o, n) in [(r0, rn), (c0, cn)] {
+                if let (Some(o), Some(n)) = (o, n) { if !alloc::sync::Arc::ptr_eq(o, n) { hook(o, n); } }
+            }
+        }
+    }
     drop(old);
+}
+
+/// Told by [`rebase_fs_paths`] which stored path took the place of which, while both are still referenced.
+static FS_MOVED: spin::Once<fn(&alloc::sync::Arc<[u8]>, &alloc::sync::Arc<[u8]>)> = spin::Once::new();
+/// Set where the paths have a directory each that is held open (`vfs.cwdref=1`); only then the functions below have anything to do.
+pub fn set_fs_moved_hook(f: fn(&alloc::sync::Arc<[u8]>, &alloc::sync::Arc<[u8]>)) { let _ = void_root(); FS_MOVED.call_once(|| f); }
+/// The root of a task that is over: an empty directory.
+fn void_root() -> alloc::sync::Arc<[u8]> {
+    static VOID: spin::Once<alloc::sync::Arc<[u8]>> = spin::Once::new();
+    VOID.call_once(|| alloc::sync::Arc::from(&b"/.leandros-void"[..])).clone()
+}
+/// Path objects of its own for a task that moves into another mount namespace: what is held for the old ones is on a mount there.
+pub(crate) fn own_fs_path(p: Option<alloc::sync::Arc<[u8]>>) -> Option<alloc::sync::Arc<[u8]>> {
+    if FS_MOVED.get().is_none() { return p; }
+    p.map(|p| alloc::sync::Arc::from(&p[..]))
+}
+type FsPaths = (Option<alloc::sync::Arc<[u8]>>, Option<alloc::sync::Arc<[u8]>>);
+fn take_fs_paths(t: &mut task::Task, void: &alloc::sync::Arc<[u8]>) -> FsPaths {
+    // It stays below a root, should anything still look one up for it.
+    let root = if t.root.is_some() { t.root.replace(void.clone()) } else { None };
+    let old = (t.cwd.take(), root);
+    fsctx::publish(t);
+    old
+}
+/// Task `pid` is over: it is in no directory any more.
+pub fn fs_paths_leave(pid: Pid) {
+    let void = void_root();
+    let old = RUN_QUEUE.lock().find_pid_mut(pid).map(|t| take_fs_paths(t, &void));
+    drop(old); // free outside RUN_QUEUE
+}
+/// The same for every task that has exited and was not waited for yet.
+pub fn fs_paths_drop_zombies() {
+    let void = void_root();
+    loop {
+        let old = {
+            let mut rq = RUN_QUEUE.lock();
+            let at = rq.live_slots().into_iter().find(|&i| rq.get(i).is_some_and(|t| t.state == TaskState::Zombie
+                && (t.cwd.is_some() || t.root.as_ref().is_some_and(|r| !alloc::sync::Arc::ptr_eq(r, &void)))));
+            at.and_then(|i| rq.get_mut(i)).map(|t| take_fs_paths(t, &void))
+        };
+        if old.is_none() { return; }
+    }
 }
 
 /// Establish `path` (host-absolute) as the calling task's chroot root. A root
 /// of "/" (or empty) is the same as not being chrooted.
-pub fn set_root(path: &[u8]) -> bool {
-    let new: Option<alloc::sync::Arc<[u8]>> =
-        if path.len() <= 1 { None } else { Some(alloc::sync::Arc::from(path)) };
+pub fn set_root(path: &[u8]) -> bool { set_root_arc(alloc::sync::Arc::from(path)) }
+/// [`set_root`] with the very path object that is to be stored.
+pub fn set_root_arc(path: alloc::sync::Arc<[u8]>) -> bool {
+    let new = if path.len() <= 1 { None } else { Some(path) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
         let at = mount_ids_next();
-        fs_name_note(path);
+        if let Some(p) = &new { fs_name_note(p); }
         for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
@@ -4214,9 +4264,10 @@ pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
 }
 
 /// Make `path` (host-absolute, normalised) the calling task's cwd.
-pub fn set_cwd(path: &[u8]) -> bool {
-    let new: Option<alloc::sync::Arc<[u8]>> =
-        if path == b"/" || path.is_empty() { None } else { Some(alloc::sync::Arc::from(path)) };
+pub fn set_cwd(path: &[u8]) -> bool { set_cwd_arc(alloc::sync::Arc::from(path)) }
+/// [`set_cwd`] with the very path object that is to be stored.
+pub fn set_cwd_arc(path: alloc::sync::Arc<[u8]>) -> bool {
+    let new = if path.len() <= 1 { None } else { Some(path) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
     let ok = {
@@ -4224,7 +4275,7 @@ pub fn set_cwd(path: &[u8]) -> bool {
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
         let at = mount_ids_next();
-        fs_name_note(path);
+        if let Some(p) = &new { fs_name_note(p); }
         for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
