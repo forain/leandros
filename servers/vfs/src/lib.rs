@@ -8623,7 +8623,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
-    for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
+    for (n, v) in ["entered", "retries", "recovered", "null", "nowait", "dips"].iter().zip(mm::slab::slow_stats()) {
         w.s("\noom_kslow_"); w.s(n); w.s(" "); w.i(v as isize);
     }
     for (n, v) in ["taken", "lowest", "waits", "scopes", "fragwaits", "fragrefills", "entered"].iter().zip(mm::slab::nofail::stats()) {

@@ -6671,7 +6671,22 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     // Counted like a sleeping lock: a task whose group is killed meanwhile still finishes the allocation.
     hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
+    may_dip: kalloc_may_dip,
 };
+
+static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
+    current: cgroup::current,
+    dying: signal::fatal_signal_pending,
+    refused: |cg| { let _ = with_current_slot(|s| s.mem_refused.store(cg as u32, Ordering::Relaxed)); },
+};
+/// `memcg=1`: memory accounting and limits per cgroup.
+pub fn memcg_init() -> bool { mm::memcg::init(&MEMCG_HOOKS) }
+
+/// May the running task take the last part of the memory reserve without waiting? Kernel threads: writing back and freeing
+/// what others wait for is their work.
+fn kalloc_may_dip() -> bool {
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread)
+}
 
 pub fn yield_now(reason: &str) {
     let id = unsafe { cpu_id() };
@@ -8014,7 +8029,11 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // the same fault would come back forever. Bound that: the same task at
             // the same page failing again with frames available is retried a few
             // times, then fails like an OOM with nothing to kill.
-            if !mm::buddy::below_reserve(64) {
+            // A page the limit of the task's cgroup refused: that cgroup's own OOM killer.
+            let over = if mm::memcg::on() { with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0) } else { 0 };
+            if over != 0 {
+                if oom::on_memcg_oom(over as u16) { return true; }
+            } else if !mm::buddy::below_reserve(64) {
                 if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
             } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }

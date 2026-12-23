@@ -14,7 +14,15 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use crate::paging::{PageFlags, map_page, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_as, tlb_flush_local_page};
-use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, alloc_user as buddy_alloc_user, free as buddy_free};
+use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, free as buddy_free};
+
+/// A page or block for a user mapping, charged to the task's cgroup (`memcg`).
+#[inline]
+#[track_caller]
+fn buddy_alloc_user(order: usize) -> Option<usize> {
+    if !crate::memcg::on() { return crate::buddy::alloc_user(order); }
+    crate::memcg::alloc(order, || crate::buddy::alloc_user(order))
+}
 
 // ── POSIX mmap/mprotect protection flags ─────────────────────────────────────
 pub const PROT_NONE:  u32 = 0;
@@ -1004,7 +1012,7 @@ impl AddressSpace {
         if size == 0 { return None; }
         let order = pages_to_order(size.div_ceil(PAGE_SIZE));
         if order < crate::buddy::MAX_ORDER && !crate::buddy::below_reserve(1usize << order) {
-            if let Some(phys) = crate::buddy::try_alloc(order) {
+            if let Some(phys) = crate::memcg::alloc(order, || crate::buddy::try_alloc(order)) {
                 return Some(Prefill::Block { phys, pages: size.div_ceil(PAGE_SIZE) });
             }
         }
@@ -1067,7 +1075,7 @@ impl AddressSpace {
             let mut got = None;
             while order > 0 {
                 if !crate::buddy::below_reserve(1usize << order) {
-                    got = crate::buddy::try_alloc_nodrain(order);
+                    got = crate::memcg::alloc(order, || crate::buddy::try_alloc_nodrain(order));
                     if got.is_some() { break; }
                 }
                 order -= 1;
@@ -2088,7 +2096,7 @@ impl AddressSpace {
             let mut order = (usize::BITS - 1 - run.leading_zeros()) as usize;
             while order > 0 {
                 if crate::buddy::below_reserve(1usize << order) { order -= 1; continue; }
-                if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
+                if let Some(blk) = crate::memcg::alloc(order, || crate::buddy::try_alloc_nodrain(order)) {
                     let n = 1usize << order;
                     unsafe { (crate::phys_to_virt(blk) as *mut u8).write_bytes(0, n * PAGE_SIZE); }
                     let mut done = 0usize;

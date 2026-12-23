@@ -180,6 +180,17 @@ pub fn below_reserve(extra: usize) -> bool {
     free_pages() < reserve_pages() + extra
 }
 
+/// Has free memory reached the part of the reserve kept for allocations that cannot wait (its last quarter, about 1/128 of
+/// RAM, like Linux's distance from the low to the min watermark)? The kernel heap takes no page for a caller that may sleep
+/// from here on: it reclaims, waits for a victim of the OOM killer, and gets a page of this part only when that did not
+/// help (`slab::slow_path`). Interrupts, code under a spin lock, kernel threads and nofail scopes take it at once.
+#[inline]
+pub fn kernel_low() -> bool {
+    let min = reserve_pages() / 4;
+    // The per-CPU lists are counted only when it matters.
+    FREE_PAGES.load(Ordering::Relaxed) < min && free_pages() < min
+}
+
 static ADMIT_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many fork/clone/thread creations were refused for lack of memory.
 pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
@@ -1125,6 +1136,7 @@ pub fn free(addr: usize, order: usize) {
         }
         // The block is ours (untagging needs no lock) until it is parked.
         untag_block(addr, 0);
+        crate::memcg::release(addr, 0);
         if pcp_free(addr) { return; }
     } else if CHECKS && block_has_pcp_frame(addr, order) {
         report_bad_free(addr, order, b"double free", loc); return;
@@ -1139,7 +1151,7 @@ pub fn free(addr: usize, order: usize) {
     // a racing double free has just been refused above (order 0: by the pcp
     // bit claimed in this call, which stays set until the frame is listed;
     // order > 0: by the head bit).
-    if order != 0 { untag_block(addr, order); }
+    if order != 0 { untag_block(addr, order); crate::memcg::release(addr, order); }
     free_locked(&mut lists, addr, order);
     if order == 0 { pcpbit_set(addr, false); }
 }

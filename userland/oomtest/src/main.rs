@@ -33,6 +33,7 @@
 //!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap,
 //!                a process with over 4096 descriptors, /proc/self/maps with many mappings, epoll over many fds)
 //!                must answer with data or ENOMEM, never panic
+//!   memcg     -- opt-in (runtests `memcg`, boot memcg=1): memory.max, memory.current, memory.events of cgroups (memcg.rs)
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -43,6 +44,7 @@
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
+mod memcg;
 mod procseq;
 mod ckbuf;
 
@@ -982,8 +984,8 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
     loop { thread::sleep(Duration::from_secs(1)); }
 }
 
-/// Grow kernel-held memory until free memory is really gone (below a quarter of the reserve), then keep going for
-/// a while so a kill and the recovery are exercised. Per iteration: a loopback TCP connection (both socket rings
+/// Grow kernel-held memory until free memory is really gone (below a quarter of the reserve, or the OOM killer has acted:
+/// the kernel heap stops at that quarter for a caller that can wait), then keep going for a while so a kill and the recovery are exercised. Per iteration: a loopback TCP connection (both socket rings
 /// are allocated for it), a pipe with a 1 MiB ring written non-blocking, and an epoll item. A clean refusal
 /// (ENOMEM/ENOBUFS) of the kernel ends it too. Returns (iterations, errno, 0 = ran its course).
 fn grow_kernel(reserve: i64) -> (usize, i32) {
@@ -997,6 +999,8 @@ fn grow_kernel(reserve: i64) -> (usize, i32) {
     unsafe { bind(ls, (&raw const sa).cast(), 16); listen(ls, 4096); }
     let buf = vec![0xa5u8; 1 << 20];
     let t0 = Instant::now();
+    let kills = |k: &Kmem| k.ctr.get("oom_kills").copied().unwrap_or(0);
+    let kills0 = kills(&kmem());
     let (mut n, mut after) = (0usize, 0usize);
     loop {
         if t0.elapsed().as_secs() > 60 || n >= 200_000 || after >= 400 { return (n, 0); }
@@ -1012,7 +1016,7 @@ fn grow_kernel(reserve: i64) -> (usize, i32) {
         n += 1;
         if n % 8 == 0 {
             let k = kmem();
-            if k.ok && (k.free < reserve / 4 || after > 0) { after += 8; }
+            if k.ok && (k.free < reserve / 4 || kills(&k) > kills0 || after > 0) { after += 8; }
         }
     }
 }
@@ -1078,7 +1082,10 @@ fn case_kheap_pressure() -> u32 {
     let slack = k.total / 50 + 4096;
     if base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
     let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
-    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
+    let grown = |c: &str| k.ctr.get(c).copied().unwrap_or(0) - base.ctr.get(c).copied().unwrap_or(0);
+    // `null`: allocations that could wait and got nothing, not even from the last part of the reserve.
+    let (dips, nulls) = (grown("oom_kslow_dips"), grown("oom_kslow_null"));
+    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations errno={ger} oom_kills=+{kills} dips=+{dips} null=+{nulls} free_pages {} -> {} -> {} {secs:.1}s {}",
         base.free, start.free, k.free, bad.join("; "));
     if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
 }
@@ -2339,6 +2346,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
+    if std::env::args().nth(1).as_deref() == Some("memcg") {
+        let f = memcg::run();
         println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
         std::process::exit(f as i32);
     }

@@ -58,8 +58,11 @@ pub fn scoped_group_is_skipped() -> (bool, bool) {
     (g[..n].contains(&me), pick().map_or(true, |p| p.pid != me))
 }
 
-fn pick() -> Option<Pick> {
-    let total = mm::buddy::total_pages() as i64;
+fn pick() -> Option<Pick> { pick_in(None) }
+
+/// `within`: only processes of this cgroup and those below it, against its limit instead of all memory.
+fn pick_in(within: Option<crate::cgroup::CgId>) -> Option<Pick> {
+    let total = match within { Some(cg) => mm::memcg::max(cg).min(mm::buddy::total_pages()), None => mm::buddy::total_pages() } as i64;
     let mut best: Option<Pick> = None;
     let (held, nheld) = held_groups();
     let mut from: Pid = 2; // pid 1 is never a candidate
@@ -72,7 +75,8 @@ fn pick() -> Option<Pick> {
             let adj = {
                 let rq = crate::RUN_QUEUE.lock();
                 match rq.find_pid(pid) {
-                    Some(t) if !t.kthread && t.state != crate::task::TaskState::Zombie => t.oom_score_adj,
+                    Some(t) if !t.kthread && t.state != crate::task::TaskState::Zombie
+                        && within.map_or(true, |cg| crate::cgroup::in_subtree(t.cgroup, cg)) => t.oom_score_adj,
                     _ => continue,
                 }
             };
@@ -97,10 +101,10 @@ fn putn(mut v: u64) {
     put(&d[i..]);
 }
 
-fn kill(v: &Pick) {
+fn log_kill(what: &[u8], v: &Pick) {
     let mut name = [0u8; 32];
     let nl = crate::exe_basename(v.pid, &mut name).unwrap_or(0).min(name.len());
-    put(b"Out of memory: Killed process "); putn(v.pid as u64);
+    put(what); put(b": Killed process "); putn(v.pid as u64);
     put(b" ("); put(&name[..nl]);
     put(b") total-vm:"); putn((v.vm * 4) as u64);
     put(b"kB, anon-rss:"); putn((v.anon * 4) as u64);
@@ -110,6 +114,10 @@ fn kill(v: &Pick) {
     if v.adj < 0 { put(b"-"); }
     putn(v.adj.unsigned_abs() as u64);
     put(b"\n");
+}
+
+fn kill(v: &Pick) {
+    log_kill(b"Out of memory", v);
     let slot = NEXT.fetch_add(1, Ordering::Relaxed) % RECENT;
     VICTIMS[slot].store(v.pid as u32, Ordering::Relaxed);
     KILLS.fetch_add(1, Ordering::Relaxed);
@@ -211,6 +219,66 @@ pub fn on_fault_oom() -> bool {
     crate::yield_now("oom: waiting for the victim");
     true
 }
+
+/// The last victim in a cgroup at its memory limit, and when it was chosen.
+static CG_VICTIM: [AtomicU32; crate::cgroup::CG_MAX] = [const { AtomicU32::new(0) }; crate::cgroup::CG_MAX];
+static CG_VICTIM_NS: [AtomicU64; crate::cgroup::CG_MAX] = [const { AtomicU64::new(0) }; crate::cgroup::CG_MAX];
+
+/// The limit of cgroup `cg` refused the running task a page: end a process of that cgroup, or wait for the one chosen before.
+/// Returns true when the access should be retried, false when nothing in it can be killed.
+pub fn on_memcg_oom(cg: crate::cgroup::CgId) -> bool {
+    let r = memcg_step(cg);
+    if r { crate::yield_now("memcg: waiting for the victim"); }
+    r
+}
+
+/// One step towards `cg` being below its limit: true when it is, or when a victim is on its way out or was just chosen.
+pub fn memcg_step(cg: crate::cgroup::CgId) -> bool {
+    let i = cg as usize % crate::cgroup::CG_MAX;
+    // A task on its way out may pass the limit (`memcg::Hooks::dying`), so a victim that waits here itself does not wait long.
+    if !mm::memcg::full(cg) || crate::signal::fatal_signal_pending() { return true; }
+    let now = unsafe { crate::arch_monotonic_ns() };
+    let v = CG_VICTIM[i].load(Ordering::Relaxed);
+    if v != 0 {
+        let age = now.saturating_sub(CG_VICTIM_NS[i].load(Ordering::Relaxed));
+        // Its pages come back a little after its address space is gone.
+        if age < if crate::proc_mem_of(v as Pid).is_some() { GRACE_NS } else { SETTLE_NS } { return true; }
+    }
+    if PICKING.swap(true, Ordering::Acquire) { return true; }
+    crate::ksync::must_finish_begin();
+    mm::memcg::count(cg, mm::memcg::EV_OOM);
+    let r = match pick_in(Some(cg)) {
+        Some(v) => {
+            log_kill(b"Memory cgroup out of memory", &v);
+            CG_VICTIM[i].store(v.pid as u32, Ordering::Relaxed);
+            CG_VICTIM_NS[i].store(now, Ordering::Relaxed);
+            let own = crate::cgroup::cg_of(v.pid as u32);
+            let mut n = 0u32;
+            if let Some(g) = crate::cgroup::oom_group_of(own, cg) {
+                let (mut ids, mut after) = ([0u32; 64], 0);
+                loop {
+                    let k = crate::cgroup::next_tgids_below(g, after, &mut ids);
+                    if k == 0 { break; }
+                    for &t in &ids[..k] {
+                        if t == v.pid as u32 || adj_of(t as Pid) <= -1000 { continue; }
+                        crate::deliver_signal_process(t as Pid, 9, crate::task::SigInfo::KERNEL);
+                        n += 1;
+                    }
+                    after = ids[k - 1];
+                }
+            }
+            crate::deliver_signal_process(v.pid, 9, crate::task::SigInfo::KERNEL);
+            for _ in 0..=n { mm::memcg::count(own, mm::memcg::EV_OOM_KILL); }
+            true
+        }
+        None => false,
+    };
+    PICKING.store(false, Ordering::Release);
+    crate::ksync::must_finish_end();
+    r
+}
+
+fn adj_of(pid: Pid) -> i32 { crate::RUN_QUEUE.lock().find_pid(pid).map_or(0, |t| t.oom_score_adj) }
 
 /// `kalloc.kill=1`: see [`kill_current_for_kalloc`].
 static KALLOC_KILL: AtomicBool = AtomicBool::new(false);
