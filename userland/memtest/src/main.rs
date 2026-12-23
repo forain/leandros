@@ -47,6 +47,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == 0 { lazy_child(false); }
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
+        // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
+        if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' { return if test_fault_run_edges() { 0 } else { 1 }; }
         // `memtest leak`: only the per-death residual check.
         if *a == b'l' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'k' {
             if argc >= 3 { ALT_TRUE = *argv.add(2); }
@@ -1959,6 +1961,54 @@ unsafe fn test_pagecache_shared_across_processes() -> bool {
     unlink(path.as_ptr());
     write(STDOUT_FILENO, b"  child_status=".as_ptr(), 15); print_dec(status as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, ok)
+}
+
+/// Fault-around runs at their edges: a run across a page-table boundary (2 MiB), up to the end of the mapping, into pages
+/// already present and past pages with private copies; then a store after mprotect must copy, not write the page cache.
+unsafe fn test_fault_run_edges() -> bool {
+    let name = b"fault_run_edges\0";
+    const PAGES: usize = 96;
+    const HUGE: usize = 2 << 20;
+    const MAP_FIXED: i32 = 0x10;
+    const SEED: usize = 21;
+    let path = b"/root/.memtest-farun\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    // Every page into the page cache.
+    let w = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let area = mmap(core::ptr::null_mut(), 3 * HUGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if area as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let edge = (area as usize + HUGE + HUGE - 1) & !(HUGE - 1);
+    // `before` pages of the mapping lie below the 2 MiB boundary; the first touch is `first`.
+    for before in [1usize, 5, 15, 16, 17, 40] {
+        for first in [0usize, 1, 3] {
+            let at = (edge - before * PAGE) as *mut u8;
+            let p = mmap(at, PAGES * PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+            if p != at { chk(false, b"  fixed map failed\0"); continue; }
+            // A page in the middle of the first window is present already; the run must stop there and go on after it.
+            let _ = core::ptr::read_volatile(p.add((first + 7) * PAGE));
+            let _ = core::ptr::read_volatile(p.add(first * PAGE));
+            chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data across the boundary\0");
+            // Clean pages stay copy-on-write after mprotect.
+            chk(mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_WRITE) == 0, b"  mprotect failed\0");
+            for pg in [0usize, before - 1, before, before + 1, PAGES - 1] { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+            chk((0..PAGES).all(|pg| pc_page_ok(w, SEED, pg)), b"  a private store reached the page cache\0");
+            // Around private copies: drop everything but nothing of the copies' neighbours may be stale.
+            chk(madvise_raw(p, before * PAGE, MADV_DONTNEED) == 0, b"  madvise failed\0");
+            chk((0..before).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data after MADV_DONTNEED\0");
+            chk(core::ptr::read_volatile(p.add(before * PAGE)) == 0xEE, b"  a run replaced a private copy\0");
+            munmap(p, PAGES * PAGE);
+        }
+    }
+    munmap(area, 3 * HUGE);
+    munmap(w, PAGES * PAGE);
+    close(fd);
+    unlink(path.as_ptr());
     report(name, ok)
 }
 

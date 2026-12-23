@@ -576,6 +576,7 @@ SUITES = {
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
+    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 (set below): file fault-around installed as one run
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
@@ -2307,6 +2308,8 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
     if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
+    if "farun" in suites and "mm.farun" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1") if x)
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same

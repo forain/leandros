@@ -49,6 +49,7 @@ extern "C" {
     /// if an intermediate page-table node could not be allocated (OOM).
     /// Implemented by each arch crate and resolved at link time.
     fn arch_map_page(page_table_root: usize, virt: usize, phys: usize, flags: u64) -> bool;
+    fn arch_map_run(page_table_root: usize, virt: usize, frames: *const usize, n: usize, flags: u64) -> usize;
     /// Arch-provided: remove the mapping for `virt` and flush the TLB entry.
     fn arch_unmap_page(page_table_root: usize, virt: usize);
     fn arch_unmap_range(page_table_root: usize, virt: usize, pages: usize);
@@ -137,6 +138,12 @@ pub unsafe fn map_page(
     flags: PageFlags,
 ) -> bool {
     arch_map_page(page_table_root, virt, phys, flags.bits())
+}
+
+/// [`map_page`] for `frames.len()` consecutive absent pages from `virt`, walking down once per page table. Returns how many
+/// of them, from the first on, are mapped; fewer than asked: no memory for a page table.
+pub unsafe fn map_run(page_table_root: usize, virt: usize, frames: &[usize], flags: PageFlags) -> usize {
+    arch_map_run(page_table_root, virt, frames.as_ptr(), frames.len(), flags.bits())
 }
 
 /// Unmap a virtual page and flush the TLB entry on the current CPU.
