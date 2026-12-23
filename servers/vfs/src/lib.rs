@@ -10972,7 +10972,7 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             p = write_lit(buf, p, b"\n");
         }
         let kb = |pages: usize| pages as u64 * KB_PER_PAGE;
-        let rows: [(&[u8], u64); 11] = [
+        let rows: [(&[u8], u64); 12] = [
             (b"VmPeak:\t", kb(mc.peak)),
             (b"VmSize:\t", kb(mc.size)),
             (b"VmHWM:\t", kb(mc.hwm)),
@@ -10983,6 +10983,8 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             (b"VmData:\t", kb(mc.data)),
             (b"VmStk:\t", kb(mc.stk)),
             (b"VmExe:\t", kb(mc.exe)),
+            // Page tables, and the other memory the kernel holds for the mappings.
+            (b"VmPTE:\t", kb(mc.lists + sched::proc_page_tables(pid))),
             (b"VmSwap:\t", 0),
         ];
         for (k, v) in rows.iter() {

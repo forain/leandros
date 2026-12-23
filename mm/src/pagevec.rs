@@ -26,19 +26,34 @@ const CHUNK: usize = 512;
 
 static ZERO: usize = 0;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct PageVec {
     len: usize,
     /// `chunks[c][j]` is slot `c * CHUNK + j`; slots past a chunk's length
     /// (including every slot of an empty chunk) read as 0.
     chunks: Vec<Vec<usize>>,
+    /// Slots the chunks have memory for, all together.
+    room: usize,
+}
+
+impl Clone for PageVec {
+    fn clone(&self) -> Self {
+        let chunks = self.chunks.clone();
+        let room = chunks.iter().map(|c| c.capacity()).sum();
+        PageVec { len: self.len, chunks, room }
+    }
 }
 
 impl PageVec {
-    pub const fn new() -> Self { PageVec { len: 0, chunks: Vec::new() } }
+    pub const fn new() -> Self { PageVec { len: 0, chunks: Vec::new(), room: 0 } }
 
     #[inline]
     pub fn len(&self) -> usize { self.len }
+
+    /// Kernel memory this table takes, in bytes: the directory, which grows with the span, and the chunks.
+    pub fn bytes(&self) -> usize {
+        self.chunks.capacity() * core::mem::size_of::<Vec<usize>>() + self.room * core::mem::size_of::<usize>()
+    }
 
     #[inline]
     pub fn is_empty(&self) -> bool { self.len == 0 }
@@ -62,7 +77,9 @@ impl PageVec {
                 c.truncate(n % CHUNK);
             }
         }
-        self.chunks.resize_with((n + CHUNK - 1) / CHUNK, Vec::new);
+        let want = (n + CHUNK - 1) / CHUNK;
+        if want < self.chunks.len() { self.room -= self.chunks[want..].iter().map(|c| c.capacity()).sum::<usize>(); }
+        self.chunks.resize_with(want, Vec::new);
         self.len = n;
     }
 
@@ -80,7 +97,11 @@ impl PageVec {
             let j = i % CHUNK;
             let take = (CHUNK - j).min(end - i);
             let c = &mut self.chunks[ci];
-            if c.len() < j + take { c.resize(j + take, 0); }
+            if c.len() < j + take {
+                let had = c.capacity();
+                c.resize(j + take, 0);
+                self.room += c.capacity() - had;
+            }
             for k in 0..take { c[j + k] = base + (i + k - start) * 4096; }
             i += take;
         }
@@ -140,7 +161,9 @@ impl PageVec {
             if c.len() < need {
                 if c.capacity() < need {
                     let want = need.next_power_of_two().min(CHUNK);
+                    let had = c.capacity();
                     if crate::failinj::fail(crate::failinj::PAGEVEC) || c.try_reserve_exact(want - c.len()).is_err() { return false; }
+                    self.room += c.capacity() - had;
                 }
                 c.resize(need, 0);
             }
@@ -165,7 +188,8 @@ impl PageVec {
         if !tail.try_resize(self.len - at) { return None; }
         if at % CHUNK == 0 {
             let first = at / CHUNK;
-            for (k, c) in self.chunks.drain(first..).enumerate() { tail.chunks[k] = c; }
+            for (k, c) in self.chunks.drain(first..).enumerate() { tail.room += c.capacity(); tail.chunks[k] = c; }
+            self.room -= tail.room;
         } else {
             let mut need: Vec<(usize, usize)> = Vec::new();
             for (i, _) in self.present_from(at) {
@@ -193,7 +217,8 @@ impl PageVec {
         if at % CHUNK == 0 {
             // Chunk-aligned: move whole chunks, no copying.
             let moved = self.chunks.split_off(at / CHUNK);
-            for (k, c) in moved.into_iter().enumerate() { tail.chunks[k] = c; }
+            for (k, c) in moved.into_iter().enumerate() { tail.room += c.capacity(); tail.chunks[k] = c; }
+            self.room -= tail.room;
         } else {
             let moving: Vec<(usize, usize)> = self.present().filter(|&(i, _)| i >= at).collect();
             for (i, p) in moving { tail[i - at] = p; }
@@ -235,7 +260,9 @@ impl IndexMut<usize> for PageVec {
         if c.len() <= j {
             if c.capacity() <= j {
                 let want = (j + 1).next_power_of_two().min(CHUNK);
+                let had = c.capacity();
                 c.reserve_exact(want - c.len());
+                self.room += c.capacity() - had;
             }
             c.resize(j + 1, 0);
         }

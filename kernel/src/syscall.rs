@@ -3047,7 +3047,8 @@ const MAP_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 /// cost nothing until touched: the VMA is one record, page tables and frames
 /// appear per faulted page, and the per-VMA frame table (`mm::pagevec`) is
 /// chunked, so an untouched span allocates nothing and a touched one pays
-/// 8 bytes per 2 MiB of span for the chunk directory. The limits only bound
+/// 24 bytes per 2 MiB of span up to the highest touched page for the chunk
+/// directory, which counts for the process (`VmPTE`, the OOM score). The limits only bound
 /// virtual-address consumption: SpiderMonkey reserves ~2 GiB of JIT code
 /// space and up to ~8 GiB per wasm memory with MAP_NORESERVE, and musl's
 /// ld.so maps a library's whole span from its file before overlaying the

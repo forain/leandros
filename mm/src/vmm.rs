@@ -4108,6 +4108,9 @@ pub struct MemCounters {
     /// Page faults: minor (no I/O) and major (file read).
     pub minflt: u64,
     pub majflt: u64,
+    /// Kernel memory that describes the mappings (the VMA table, the frame tables, the bitmaps of written pages); the page tables
+    /// themselves are counted by [`AddressSpace::page_table_pages`].
+    pub lists: usize,
 }
 
 impl MemCounters {
@@ -4420,9 +4423,11 @@ impl AddressSpace {
     /// Process memory totals for `/proc/<pid>/status` and `statm`.
     pub fn mem_counters(&self) -> MemCounters {
         let mut c = MemCounters::default();
+        let mut lists = self.regions.capacity() * core::mem::size_of::<Option<VmaRegion>>();
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
             let span = r.pages();
             c.size += span;
+            lists += r.lazy_pages.bytes() + r.written.capacity() * 8;
             let stack = self.is_stack_vma(r);
             if stack { c.stk += span; }
             else if r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0
@@ -4442,11 +4447,18 @@ impl AddressSpace {
                 }
             }
         }
+        c.lists = lists.div_ceil(PAGE_SIZE);
         c.hwm = self.hiwater_rss.max(c.rss());
         c.peak = self.hiwater_vm.max(c.size);
         c.minflt = self.min_flt.load(core::sync::atomic::Ordering::Relaxed);
         c.majflt = self.maj_flt.load(core::sync::atomic::Ordering::Relaxed);
         c
+    }
+
+    /// Page-table pages from address `from` on, a bounded part in each call: `(pages, where to go on)`, `usize::MAX` at the end.
+    pub fn page_table_pages(&self, from: usize) -> (usize, usize) {
+        if self.contents_released { return (0, usize::MAX); }
+        unsafe { crate::paging::count_user_page_tables(self.page_table_root, from, 128) }
     }
 
     /// The table changed its shape (see `shape`).

@@ -2164,6 +2164,18 @@ pub fn proc_mem_of(pid: Pid) -> Option<(mm::vmm::MemCounters, u32)> {
     with_process_as(pid, |a| a.mem_counters())
 }
 
+/// Page-table pages of process `pid`, counted with interrupts let in between the parts (0: no address space).
+pub fn proc_page_tables(pid: Pid) -> usize {
+    let (mut n, mut at) = (0, 0);
+    while at != usize::MAX {
+        let Some(((some, next), _)) = with_process_as_n(pid, false, |a| a.page_table_pages(at)) else { break };
+        n += some;
+        at = next;
+        if at != usize::MAX { irq_window(); }
+    }
+    n
+}
+
 /// `/proc/<pid>/maps`, `smaps`, `smaps_rollup`: one `emit` per VMA from `cur` on, in address order.
 ///
 /// Chunked: the target's AS lock is dropped (and an IRQ window opened) every
