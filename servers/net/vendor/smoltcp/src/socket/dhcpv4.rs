@@ -17,6 +17,10 @@ use super::WakerRegistration;
 use super::PollAt;
 
 const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(120);
+/// LEANDROS: a shorter lease is taken as this long (as dhcpcd does).
+const MIN_LEASE_DURATION: Duration = Duration::from_secs(20);
+/// LEANDROS: a renewal comes no earlier than this after the lease.
+const MIN_RENEW_DURATION: Duration = Duration::from_secs(10);
 
 const DEFAULT_PARAMETER_REQUEST_LIST: &[u8] = &[
     dhcpv4_field::OPT_SUBNET_MASK,
@@ -365,6 +369,11 @@ impl<'a> Socket<'a> {
 
         match (&mut self.state, dhcp_repr.message_type) {
             (ClientState::Discovering(_state), DhcpMessageType::Offer) => {
+                // LEANDROS: renewals go to this address.
+                if !src_ip.is_unicast() {
+                    net_debug!("DHCP ignoring OFFER because its source is not unicast");
+                    return;
+                }
                 if !dhcp_repr.your_ip.is_unicast() {
                     net_debug!("DHCP ignoring OFFER because your_ip is not unicast");
                     return;
@@ -469,7 +478,8 @@ impl<'a> Socket<'a> {
         let mut lease_duration = dhcp_repr
             .lease_duration
             .map(|d| Duration::from_secs(d as _))
-            .unwrap_or(DEFAULT_LEASE_DURATION);
+            .unwrap_or(DEFAULT_LEASE_DURATION)
+            .max(MIN_LEASE_DURATION);
         if let Some(max_lease_duration) = max_lease_duration {
             lease_duration = lease_duration.min(max_lease_duration);
         }
@@ -492,7 +502,8 @@ impl<'a> Socket<'a> {
         let config = Config {
             server,
             address: Ipv4Cidr::new(dhcp_repr.your_ip, prefix_len),
-            router: dhcp_repr.router,
+            // LEANDROS: only a host can be a router.
+            router: dhcp_repr.router.filter(|r| r.is_unicast()),
             dns_servers,
             packet: None,
         };
@@ -501,13 +512,16 @@ impl<'a> Socket<'a> {
         // Times T1 and T2 are configurable by the server through
         // options. T1 defaults to (0.5 * duration_of_lease). T2
         // defaults to (0.875 * duration_of_lease).
+        //
+        // LEANDROS: a time that does not lie within the lease counts as not
+        // given, and there is a shortest time between two renewals.
+        let within = |secs: Option<u32>| {
+            secs.map(|d| Duration::from_secs(d as u64))
+                .filter(|d| *d != Duration::ZERO && *d < lease_duration)
+        };
         let (renew_duration, rebind_duration) = match (
-            dhcp_repr
-                .renew_duration
-                .map(|d| Duration::from_secs(d as u64)),
-            dhcp_repr
-                .rebind_duration
-                .map(|d| Duration::from_secs(d as u64)),
+            within(dhcp_repr.renew_duration),
+            within(dhcp_repr.rebind_duration),
         ) {
             (Some(renew_duration), Some(rebind_duration)) => (renew_duration, rebind_duration),
             (None, None) => (lease_duration / 2, lease_duration * 7 / 8),
@@ -530,6 +544,8 @@ impl<'a> Socket<'a> {
                 ((lease_duration / 2).min(rebind_duration), rebind_duration)
             }
         };
+        let renew_duration = renew_duration.max(MIN_RENEW_DURATION).min(lease_duration);
+        let rebind_duration = rebind_duration.max(renew_duration);
         let renew_at = now + renew_duration;
         let rebind_at = now + rebind_duration;
         let expires_at = now + lease_duration;

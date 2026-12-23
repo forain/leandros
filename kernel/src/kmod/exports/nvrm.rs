@@ -121,6 +121,9 @@ pub extern "C" fn kapi_realtime_ns() -> u64 { sched::realtime_ns() }
 pub extern "C" fn kapi_current_tgid() -> u32 { sched::current_tgid() as u32 }
 #[no_mangle]
 pub extern "C" fn kapi_current_euid() -> u32 { sched::current_euid() as u32 }
+/// A SIGKILL is pending on the caller's process, or the process is ending.
+#[no_mangle]
+pub extern "C" fn kapi_fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending() }
 /// Does the caller hold Linux capability `cap` (host namespace)?
 #[no_mangle]
 pub extern "C" fn kapi_host_capable(cap: u32) -> bool { sched::caps::host_capable(cap) }
@@ -131,6 +134,14 @@ pub extern "C" fn kapi_exe_path(buf: *mut u8, cap: usize) -> isize {
     let s = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
     match sched::exe_path(sched::current_tgid(), s) { Some(n) => n as isize, None => -2 }
 }
+
+// ── kills ───────────────────────────────────────────────────────────────────
+
+/// The current task holds something others wait for: a group kill reaps it after the matching end. Task context.
+#[no_mangle]
+pub extern "C" fn kapi_must_finish_begin() { sched::ksync::must_finish_begin() }
+#[no_mangle]
+pub extern "C" fn kapi_must_finish_end() { sched::ksync::must_finish_end() }
 
 // ── IRQ context (read-only) ──────────────────────────────────────────────────
 

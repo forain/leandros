@@ -197,7 +197,7 @@ impl Serve {
             VFS_FTRUNCATE => (|| {
                 let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 if dir { return Err(Wr::E(EISDIR)); }
-                if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
+                if !can_write(flags) { return Err(Wr::E(EINVAL)); }
                 let n = Node { ino, v: self.iview(host, ino, None, None)? };
                 self.kill_priv_g(host, ino, c, cx, ModGate::Resize)?;
                 self.setattr_node_fh(host, &n, Some(fh), &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
@@ -205,7 +205,7 @@ impl Serve {
             VFS_FALLOCATE => (|| {
                 let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 if dir { return Err(Wr::E(EISDIR)); }
-                if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EBADF)); }
+                if !can_write(flags) { return Err(Wr::E(EBADF)); }
                 let g = if a(1) & !1 != 0 { ModGate::Resize } else { ModGate::Extend };
                 self.kill_priv_g(host, ino, c, cx, g)?;
                 let r = self.fs.fallocate_fh(Ino(ino), fh, a(1) as u32, a(2), a(3), cx);
@@ -217,7 +217,7 @@ impl Serve {
                 let (ino_i, dir_i, fh_i, _, fl_i) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 let (ino_o, dir_o, fh_o, _, fl_o) = self.file_info(a(2)).ok_or(Wr::E(EBADF))?;
                 if dir_i || dir_o { return Err(Wr::E(EISDIR)); }
-                if fl_i & 3 == 1 || fl_o & O_ACCMODE_ == 0 || fl_o & 0o2000 != 0 { return Err(Wr::E(EBADF)); }
+                if fl_i & 1 != 0 || !can_write(fl_o) || fl_o & 0o2000 != 0 { return Err(Wr::E(EBADF)); }
                 self.kill_priv_g(host, ino_o, c, cx, ModGate::Write { append: false, pos: a(3) })?;
                 let r = self.fs.copy_file_range(Ino(ino_i), fh_i, a(1), Ino(ino_o), fh_o, a(3), a(4), cx);
                 self.drop_inode(ino_o);
@@ -324,7 +324,7 @@ impl Serve {
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
                 if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
-                let (seq0, ep) = (self.seed_tk(p.ino, &name), self.epoch());
+                let (was, ep) = (self.gone_tk(p.ino, &name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
                 let pin = self.pin(&p)?;
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
@@ -336,11 +336,11 @@ impl Serve {
                 let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
                 self.post_inode(host, child.ino, gc, vic);
                 // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
-                // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
-                // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
+                // filesystem call), unless any other invalidation or a create ran meanwhile (our three moved the counter by 3).
+                // The check is made under the bucket lock (dput_x), so a create of the name that seeded between
                 // our check and our insert cannot be overwritten by the negative.
                 let r = r.map(|_| ());
-                if r.is_ok() { self.dput_if(p.ino, &name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                if r.is_ok() { self.dput_gone(host, p.ino, &name, was, Self::exp(host, self.neg_ttl()), ep); }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -520,7 +520,7 @@ impl Serve {
         let a = |n| arg(msg, n);
         let Some((ino, dir, fh, pos, flags)) = self.file_info(a(0)) else { return er(EBADF) };
         if dir { return er(EISDIR); }
-        if flags & O_ACCMODE_ == 0 { return er(EBADF); }
+        if !can_write(flags) { return er(EBADF); }
         let at = (msg.tag == VFS_PWRITE).then(|| a(3));
         let (pos, append) = (at.unwrap_or(pos), a(if at.is_some() { 4 } else { 3 }) != 0);
         let count = (a(2) as usize).min(1 << 24);
@@ -548,6 +548,7 @@ impl Serve {
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
         let flags = arg(msg, 1);
         let r: Result<i64, Wr> = (|| {
+            // Mode 3 passes, as on Linux: it asks for write permission.
             if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
             let Some(_ch) = self.changing() else { return Err(Wr::E(EROFS)) };
             if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }

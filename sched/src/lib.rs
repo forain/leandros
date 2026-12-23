@@ -644,6 +644,7 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// releases the reply port owned by `tgid`, free the kernel stack, drop the
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
+    strict_gone(&t);
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -1670,6 +1671,21 @@ pub fn thread_count(tgid: Pid) -> usize {
 pub fn unshare_fs() {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.fs_id = 0; }
+}
+
+/// Does a live task other than `pid` share its filesystem context (Linux
+/// `fs->users`)? With `outside`, only tasks of other thread groups count: the
+/// threads of one process always share it.
+pub(crate) fn fs_shared_locked(rq: &runqueue::RunQueue, pid: Pid, outside: bool) -> bool {
+    let (fid, tgid) = match rq.find_pid(pid) { Some(t) => (t.fs_id, t.tgid), None => return false };
+    fid != 0 && rq.live_slots().filter_map(|i| rq.get(i))
+        .any(|o| o.fs_id == fid && o.pid != pid && o.state != TaskState::Zombie && !(outside && o.tgid == tgid))
+}
+
+/// Does a process other than the caller's share its cwd, root and umask
+/// (CLONE_FS)? Exec grants no set-ID ids then (Linux LSM_UNSAFE_SHARE).
+pub fn fs_shared_outside_group() -> bool {
+    fs_shared_locked(&RUN_QUEUE.lock(), current_pid(), true)
 }
 
 /// The tasks that see a cwd/root/umask change made by `pid`: itself and,
@@ -3228,7 +3244,11 @@ pub fn pending_signals() -> u64 {
 /// signalfd case — was reported again on every read, forever, because the
 /// shared half was never cleared. Two functions answering "consume this
 /// signal" is how that happened; there is now one.
+///
+/// Never SIGKILL or SIGSTOP: nothing but their default action may consume them
+/// (callers drop both from the set they wait for, see [`acceptable_signals`]).
 pub fn accept_pending_signal(signo: u32) -> task::SigInfo {
+    if signo != 0 && signo <= 64 && acceptable_signals(1u64 << (signo - 1)) == 0 { return task::SigInfo::NONE; }
     finish_dequeued(accept_pending_signal_locked(signo))
 }
 
@@ -3337,11 +3357,15 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     if let Some(t) = rq.find_pid(pid) { t.sig_kick(); }
 }
 
+/// The signals of `set` that sigtimedwait(2) or a signalfd may take: all but SIGKILL and SIGSTOP.
+pub fn acceptable_signals(set: u64) -> u64 { set & !signal::UNBLOCKABLE }
+
+/// Install `new_mask` as the running thread's signal mask (see `Task::set_signal_mask`); returns the old one.
 pub fn replace_signal_mask(new_mask: u64) -> u64 {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         let old = t.signal_mask;
-        t.signal_mask = new_mask;
+        t.set_signal_mask(new_mask);
         t.sig_kick(); // an unblock can make a pending signal deliverable
         old
     } else { 0 }
@@ -3463,11 +3487,11 @@ pub fn current_mntns() -> ns::NsId {
     ns::mntns_of(current_pid())
 }
 
-/// True while the calling task is in a non-initial mount namespace AND the VFS
-/// marked the current call as ns-resolved: filesystems must never follow a
+/// True while the VFS marked the current call of the calling task as resolved (every path of a task in a non-initial mount
+/// namespace; in the initial one only paths below a directory of another namespace): filesystems must never follow a
 /// symlink on their own (D1, mntiso-strict).
 pub fn strict_links() -> bool {
-    if current_mntns() == 0 { return false; }
+    if current_mntns() == 0 && STRICT_NS0.load(Ordering::Acquire) == 0 { return false; }
     RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
 }
 
@@ -3475,14 +3499,22 @@ pub fn strict_links() -> bool {
 /// Tasks inside the kernel's own exec open (a cheap "anyone at all" gate for the per-task flag).
 pub static EXEC_OPEN_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Mark the calling task as inside a kernel exec open (state 1).
-pub fn exec_open_enter() {
+/// Mark the calling task as inside a kernel exec open (state 1) whose descriptor goes into the private table `key`.
+pub fn exec_open_enter(key: u32) {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid_mut(pid) {
         if t.exec_open == 0 { EXEC_OPEN_N.fetch_add(1, Ordering::Release); }
         t.exec_open = 1;
+        t.exec_open_key = key;
     }
+}
+/// The private descriptor table of the calling task's exec open; None outside one.
+pub fn exec_open_key() -> Option<u32> {
+    if EXEC_OPEN_N.load(Ordering::Acquire) == 0 { return None; }
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    rq.find_pid_mut(pid).filter(|t| t.exec_open != 0).map(|t| t.exec_open_key)
 }
 /// Leave the exec open; the state bits (2: a filesystem consulted the flag, so its answer, a refusal included, is
 /// final; 4: it found the file unreadable for the caller), 0 when no exec open was active.
@@ -3522,6 +3554,12 @@ pub fn exec_open_unreadable() {
 /// Sticky: set by the first `set_strict_links(true)`, never cleared.
 static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Tasks of mount namespace 0 with the flag set: keeps [`strict_links`] free of a lock for all the others.
+static STRICT_NS0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The reaped task `t` may have been killed while it slept in a call with the flag set.
+fn strict_gone(t: &Task) { if t.strict_links && t.mntns.id() == 0 { STRICT_NS0.fetch_sub(1, Ordering::AcqRel); } }
+
 /// Set the strict flag of the calling task; returns the previous value.
 pub fn set_strict_links(v: bool) -> bool {
     // No task ever had the flag set: clearing is a no-op and the previous value is false (no hold).
@@ -3529,7 +3567,11 @@ pub fn set_strict_links(v: bool) -> bool {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
-        Some(t) => core::mem::replace(&mut t.strict_links, v),
+        Some(t) => {
+            let old = core::mem::replace(&mut t.strict_links, v);
+            if old != v && t.mntns.id() == 0 { if v { STRICT_NS0.fetch_add(1, Ordering::AcqRel); } else { STRICT_NS0.fetch_sub(1, Ordering::AcqRel); } }
+            old
+        }
         None => false,
     }
 }
@@ -4561,11 +4603,11 @@ pub struct PollTag {
     pub bits: u64,
     pub n:    u8,
     pub keys: [u64; 3],
-    /// `slot + 1` when this answer is a nested epoll instance's (its `bits`
+    /// The instance (the kernel's `EpollInstance::id`) when this answer is a nested epoll instance's (its `bits`
     /// then OR its interests' bits, keyless): the park collector expands it
     /// into the inner interests' own tags instead (see the kernel's
     /// `epoll_collect`). 0 = not an epoll fd.
-    pub nested: u32,
+    pub nested: u64,
     /// The object's readiness is never published by a keyed wake
     /// (`wake_poll_key`): only bit-only wakes (`wake_poll_tagged`, the
     /// timerfd/deadline tick, broadcasts) reach it. Its bits then need no
@@ -5727,14 +5769,17 @@ pub static SC_FOCUS2_TGID: AtomicU32 = AtomicU32::new(0);
 // PATH_MAX, as the kernel's path layer allows since lane chrootgaps: a deeper
 // executable must not read back from /proc/self/exe cut short.
 const EXE_PATH_MAX: usize = 4096;
+/// `vfs::MntRec`.
+pub type ExeMnt = (u16, u32, u8);
 struct ExePaths {
-    map: alloc::collections::BTreeMap<Pid, alloc::boxed::Box<[u8]>>,
+    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it.
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>)>,
 }
 impl ExePaths {
     #[inline]
     fn get(&self, tgid: Pid) -> Option<&[u8]> {
         if tgid == 0 { return None; }
-        self.map.get(&tgid).map(|b| &b[..])
+        self.map.get(&tgid).map(|b| &b.0[..])
     }
 }
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
@@ -5744,14 +5789,27 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) {
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_of(tgid, bytes, None, None) }
+
+/// [`set_exe_path`] of a program run from the mount `mnt`, which is the file `id` (st_dev, st_ino).
+pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, path);
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id));
     drop(old);
+}
+
+/// [`exe_path`], the mount the program was run from, and its (st_dev, st_ino): `/proc/<pid>/exe` names it on
+/// that mount. All are of the same program, whatever the process executes meanwhile.
+pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
+    let t = EXE_PATHS.lock();
+    let (p, m, id) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let n = p.len().min(out.len());
+    out[..n].copy_from_slice(&p[..n]);
+    Some((n, *m, *id))
 }
 
 /// Copy `tgid`'s executable path into `out`; returns its length, or None if
@@ -6092,7 +6150,7 @@ pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
     let a = ARG_AREAS.lock().get(&parent_tgid).copied();
     if let Some(a) = a { ARG_AREAS.lock().insert(child_tgid, a); }
     // Copied on the heap: a PATH_MAX buffer is too much for a kernel stack.
-    let path = EXE_PATHS.lock().get(parent_tgid).map(alloc::boxed::Box::<[u8]>::from);
+    let path = EXE_PATHS.lock().map.get(&parent_tgid).cloned();
     if let Some(path) = path {
         let old = EXE_PATHS.lock().map.insert(child_tgid, path);
         drop(old);
@@ -9312,6 +9370,7 @@ fn scheduler_run_loop() -> ! {
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
                 // kernel stack.  Dropping the Box releases the address space.
+                strict_gone(&t);
                 let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
                 if !hook_ptr.is_null() {
                     let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -10019,6 +10078,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     futex::remove_waiter(tgid);
 
     if let Some(t) = reaped {
+        strict_gone(&t);
         let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
         if !hook_ptr.is_null() {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -10547,7 +10607,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
 
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
-        let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
+        let unmasked_pending = t.signal_pending & !t.blocked_signals();
         t.set_state(TaskState::Zombie);
         t.group_killed = true;
         t.exit_code = exit_code;
@@ -10619,6 +10679,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     futex::remove_waiter(tpid);
 
     if let Some(t) = reaped {
+        strict_gone(&t);
         let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
         if !hook_ptr.is_null() {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };

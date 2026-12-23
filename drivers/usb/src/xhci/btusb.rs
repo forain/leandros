@@ -89,7 +89,6 @@ pub fn take() -> Option<UsbFunction> {
 
 struct InPipe {
     dci: usize,
-    chunk: usize,
     pending: Vec<(u64, u8)>,
     failed: Option<u8>,
     recoveries: u32,
@@ -100,13 +99,12 @@ struct InPipe {
 impl InPipe {
     fn prime(&mut self, x: &mut Xhci, slot: u8) {
         let Some(ep) = x.ep_mut(slot, self.dci) else { return };
-        let Some(buf) = ep.bounce.as_ref() else { return };
-        let base = buf.phys();
+        let Some(base) = ep.bounce.as_ref().map(|b| b.phys()) else { return };
         let mut queued = false;
         for idx in 0..NTDS as u8 {
             if self.pending.iter().any(|p| p.1 == idx) { continue; }
-            let t = Trb::new(TRB_NORMAL, base + (idx as usize * self.chunk) as u64,
-                             self.chunk as u32, TRB_ISP | TRB_IOC);
+            let Some((off, len)) = ep.buf_at(idx as usize) else { break };
+            let t = Trb::new(TRB_NORMAL, base + off as u64, len as u32, TRB_ISP | TRB_IOC);
             let mut p = [0u64; 1];
             ep.ring.enqueue_td(&[t], &mut p);
             self.pending.push((p[0], idx));
@@ -117,21 +115,20 @@ impl InPipe {
 
     /// Completed TDs, in completion order, appended to `out` as (is_bulk, bytes).
     fn harvest(&mut self, x: &mut Xhci, slot: u8, bulk: bool, out: &mut Vec<(bool, Vec<u8>)>) {
-        let chunk = self.chunk;
         let Some(ep) = x.ep_mut(slot, self.dci) else { self.failed = Some(0xFF); return };
         if ep.events.is_empty() { return; }
-        let Endpoint { events, bounce, .. } = ep;
-        let Some(buf) = bounce.as_ref() else { self.failed = Some(0xFF); return };
+        let Some(buf) = ep.bounce.as_ref() else { self.failed = Some(0xFF); return };
         buf.sync_for_cpu();
-        for ev in events.iter() {
+        for ev in ep.events.iter() {
             let Some(k) = self.pending.iter().position(|p| p.0 == ev.ptr) else { continue };
             let (_, idx) = self.pending.remove(k);
             match ev.cc {
                 CC_SUCCESS | CC_SHORT => {
+                    let Some((off, chunk)) = ep.buf_at(idx as usize) else { continue };
                     let len = chunk.saturating_sub(ev.residual as usize);
                     if len > 0 {
                         let mut v = alloc::vec![0u8; len];
-                        buf.copy_out(idx as usize * chunk, &mut v);
+                        buf.copy_out(off, &mut v);
                         out.push((bulk, v));
                         self.good = true;
                     }
@@ -139,7 +136,7 @@ impl InPipe {
                 cc => { if self.failed.is_none() { self.failed = Some(cc); } }
             }
         }
-        events.clear();
+        ep.events.clear();
     }
 }
 
@@ -178,38 +175,20 @@ impl BtUsb {
         let e = scan_bt(&f.cfg).ok_or("no Bluetooth HCI interface")?;
         let (hc, slot, speed) = (&f.hc, f.slot, f.speed);
         let (di, dbi, dbo) = (dci_of(e.intr_in), dci_of(e.bulk_in), dci_of(e.bulk_out));
-        let ichunk = (e.intr_mps as usize).clamp(8, 1024);
-        let bchunk = (e.bulk_in_mps as usize).clamp(8, 1024);
-        let in_phys = {
-            let mut x = hc.lock();
-            let dma32 = x.dma32;
-            let s = x.slot_mut(slot).ok_or("slot vanished")?;
-            if s.gone { return Err("device gone"); }
-            let mut ep = Endpoint::new(ProducerRing::new(dma32).ok_or("oom: ring")?, EP_TYPE_INTR_IN,
-                                       e.intr_mps, 0, interval_field(speed, false, e.intr_ival), e.intr_mps.max(8));
-            ep.esit = e.intr_mps as u32;
-            ep.bounce = Some(DmaBuf::new((NTDS * ichunk).next_power_of_two().max(4096), dma32).ok_or("oom: buffers")?);
-            s.eps[di] = Some(ep);
-            let mut ep = Endpoint::new(ProducerRing::new(dma32).ok_or("oom: ring")?, EP_TYPE_BULK_IN,
-                                       e.bulk_in_mps, 0, 0, 3072);
-            ep.bounce = Some(DmaBuf::new((NTDS * bchunk).next_power_of_two().max(4096), dma32).ok_or("oom: buffers")?);
-            s.eps[dbi] = Some(ep);
-            s.eps[dbo] = Some(Endpoint::new(ProducerRing::new(dma32).ok_or("oom: ring")?, EP_TYPE_BULK_OUT,
-                                            e.bulk_out_mps, 0, 0, 3072));
-            x.build_configure_input(slot, 0, (1 << di) | (1 << dbi) | (1 << dbo)).ok_or("slot vanished")?
-        };
-        match run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24)) {
-            Ok((CC_SUCCESS, _)) => {}
-            Ok((cc, _)) => {
-                usb_log!("[USB-BT] slot {}: Configure Endpoint cc={}\n", slot, cc);
-                return Err("Configure Endpoint failed");
-            }
-            Err(_) => return Err("Configure Endpoint timed out"),
-        }
+        let dma32 = hc.lock().dma32;
+        let ring = || ProducerRing::new(dma32).ok_or("oom: ring");
+        let mut ev = Endpoint::new(ring()?, EP_TYPE_INTR_IN, e.intr_mps, 0,
+                                   interval_field(speed, false, e.intr_ival), e.intr_mps.max(8))
+            .with_bufs(NTDS, (e.intr_mps as usize).clamp(8, 1024), dma32).ok_or("oom: buffers")?;
+        ev.esit = e.intr_mps as u32;
+        let acl = Endpoint::new(ring()?, EP_TYPE_BULK_IN, e.bulk_in_mps, 0, 0, 3072)
+            .with_bufs(NTDS, (e.bulk_in_mps as usize).clamp(8, 1024), dma32).ok_or("oom: buffers")?;
+        let tx = Endpoint::new(ring()?, EP_TYPE_BULK_OUT, e.bulk_out_mps, 0, 0, 3072);
+        configure_eps(hc, slot, alloc::vec![(di, ev), (dbi, acl), (dbo, tx)])?;
         let mut d = BtUsb {
             hc: hc.clone(), slot, eps: e, dci_out: dbo,
-            ev: InPipe { dci: di, chunk: ichunk, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
-            acl: InPipe { dci: dbi, chunk: bchunk, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
+            ev: InPipe { dci: di, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
+            acl: InPipe { dci: dbi, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
             dead: false,
             reset: (false, false),
         };

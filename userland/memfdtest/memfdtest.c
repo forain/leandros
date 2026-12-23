@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,8 +60,71 @@ static int forkchild(void)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
+/* The image for `image_rights`: writes 'y' to fd `out` when its own exe opens for reading and not for writing, then waits. */
+static int waitchild(int out)
+{
+    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    int good = fd >= 0;
+    errno = 0;
+    int w = open("/proc/self/exe", O_RDWR | O_CLOEXEC);
+    good = good && w < 0 && errno == ETXTBSY;
+    errno = 0;
+    w = open("/proc/self/exe", O_WRONLY | O_CLOEXEC);
+    good = good && w < 0 && errno == ETXTBSY;
+    if (write(out, good ? "y" : "n", 1) != 1) return 1;
+    for (;;) pause();
+}
+
+/* 0 when no name of the image of process p opens, for reading or writing. */
+static int no_name_opens(pid_t p)
+{
+    static const char *const names[] = {"/proc/%d/exe", "/proc/.memfd-exe/%d"};
+    static const int modes[] = {O_RDONLY, O_WRONLY, O_RDWR};
+    for (int i = 0; i < 2; i++) for (int k = 0; k < 3; k++) {
+        char path[64];
+        snprintf(path, sizeof path, names[i], (int)p);
+        errno = 0;
+        if (open(path, modes[k] | O_CLOEXEC) >= 0 || (errno != EACCES && errno != ENOENT)) return 1 + i * 3 + k;
+    }
+    return 0;
+}
+
+/* The memfd image of a running process: its exe link has the rights of the process, and nobody writes to it. */
+static void image_rights(int m, char **envp)
+{
+    int pp[2];
+    if (pipe(pp) != 0) { ok("image_rights_pipe", 0); return; }
+    pid_t p = fork();
+    if (p == 0) {
+        char num[16];
+        snprintf(num, sizeof num, "%d", pp[1]);
+        char *av[] = {"memfdtest", "waitchild", num, NULL};
+        syscall(SYS_execveat, m, "", av, envp, AT_EMPTY_PATH);
+        _exit(111);
+    }
+    close(pp[1]);
+    char c = 0;
+    ssize_t n = read(pp[0], &c, 1);
+    close(pp[0]);
+    ok("image_opens_for_reading_only", n == 1 && c == 'y');
+    if (n == 1 && geteuid() == 0) {
+        pid_t q = fork();
+        if (q == 0) {
+            if (setresgid(1000, 1000, 1000) != 0 || setresuid(1000, 1000, 1000) != 0) _exit(99);
+            _exit(no_name_opens(p));
+        }
+        int st = 0;
+        waitpid(q, &st, 0);
+        errno = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        ok("image_of_other_user_refused", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+}
+
 int main(int argc, char **argv, char **envp)
 {
+    if (argc > 2 && !strcmp(argv[1], "waitchild")) return waitchild(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
     if (argc > 1 && !strcmp(argv[1], "forkchild")) return forkchild();
 
@@ -132,6 +196,9 @@ int main(int argc, char **argv, char **envp)
     waitpid(p, &stt, 0);
     errno = WIFEXITED(stt) ? WEXITSTATUS(stt) : -1;
     ok("memfd_exe_pin_inherited_by_fork", WIFEXITED(stt) && WEXITSTATUS(stt) == 0);
+
+    // 5c: who may open the image, and how
+    image_rights(m, envp);
 
     // 6: exec via /proc/self/fd/N
     char path[64];
@@ -208,6 +275,10 @@ int main(int argc, char **argv, char **envp)
         ok("seal_mmap_second_reads", q != MAP_FAILED && !memcmp(q, "abcdwxyz", 8));
         if (p != MAP_FAILED) { p[10] = 'Q'; ok("seal_mapping_coherent", q != MAP_FAILED && q[10] == 'Q'); }
         if (p != MAP_FAILED) munmap(p, 8192);
+        // q cannot be written, but m can: mprotect may still make q writable.
+        errno = 0;
+        ok("seal_add_write_mapped_EBUSY", fcntl(m, F_ADD_SEALS, SEAL_WRITE) < 0 && errno == EBUSY);
+        if (q != MAP_FAILED) munmap(q, 8192);
         ok("seal_add_write", fcntl(m, F_ADD_SEALS, SEAL_WRITE) == 0);
         errno = 0; r = pwrite(m, "z", 1, 0);
         ok("seal_write_EPERM", r < 0 && errno == EPERM);
