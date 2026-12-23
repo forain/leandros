@@ -6,6 +6,7 @@
 //! devices/platform/usb<bus>/<port>/<port>:1.<n>/       its mass-storage interface
 //! .../<port>:1.<n>/block/sda/sda1                      the disk on it and a partition
 //! devices/platform/disks/block/<name>                  every other disk
+//! devices/platform/<driver>.<slot>/                    a network card (`net.rs`)
 //! devices/virtual/block/loop<n>                        loop devices
 //! ```
 //!
@@ -21,7 +22,7 @@ use fscore::synth::{uevent_action, DirProvider, Show, Spec, Store, Synth};
 use fscore::{Cx, EINVAL};
 use vfs_server::block;
 
-use crate::{legacy, usb};
+use crate::{legacy, net, usb};
 
 /// Refreshed when a disk or a USB device comes or goes.
 pub const ROOTS: [&str; 2] = ["devices/platform", "devices/virtual/block"];
@@ -130,19 +131,27 @@ impl DirProvider for Class {
 /// Place of USB device `d` from /sys (`drivers/usb` sends its uevents with the same path).
 pub fn usb_path(d: &usb::Dev) -> String { format!("devices/platform/usb{}/{}", d.bus, usb::name(d)) }
 
-/// `devices/platform`: one directory per USB controller.
-struct Buses;
+/// `devices/platform`: one directory per USB controller, then those of the network cards ([`net::Platform`]). A directory has one
+/// provider, so this one asks for both.
+struct Platform;
 
-impl DirProvider for Buses {
-    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+impl Platform {
+    fn bus(name: &[u8]) -> Option<Spec> {
         let bus: u8 = s(name)?.strip_prefix("usb")?.parse().ok()?;
         (format!("usb{bus}").as_bytes() == name && usb::devices().iter().any(|d| d.bus == bus)).then(|| Spec::dir_with(Arc::new(Bus(bus))))
     }
+}
+
+impl DirProvider for Platform {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { Platform::bus(name).or_else(|| net::Platform::Devices.lookup(name)) }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
         let mut b: Vec<u8> = usb::devices().iter().map(|d| d.bus).collect();
         b.sort_unstable();
         b.dedup();
-        b.get(idx).map(|&n| (format!("usb{n}").into_bytes(), Spec::dir_with(Arc::new(Bus(n)))))
+        match b.get(idx) {
+            Some(&n) => Some((format!("usb{n}").into_bytes(), Spec::dir_with(Arc::new(Bus(n))))),
+            None => net::Platform::Devices.entry(idx - b.len()),
+        }
     }
 }
 
@@ -223,5 +232,5 @@ pub fn build(t: &Arc<Synth>) {
         let _ = t.add_path(dir, Spec::dir(0o755));
         let _ = t.add_path(&format!("{dir}/block"), Spec::dir_with(Arc::new(Disks { dir: dir.into() })));
     }
-    if let Some(ino) = t.resolve("devices/platform") { let _ = t.set_provider(ino, Arc::new(Buses)); }
+    if let Some(ino) = t.resolve("devices/platform") { let _ = t.set_provider(ino, Arc::new(Platform)); }
 }
