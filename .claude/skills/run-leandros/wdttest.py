@@ -154,7 +154,8 @@ def main(argv):
         verdict("hostlogic", r.returncode == 0, "" if r.returncode == 0 else (r.stdout[-1500:] + r.stderr[-800:]))
 
         r = subprocess.run([sys.executable, os.path.join(REPO, "userland/wdtd/test_wdtd.py")], capture_output=True, text=True, errors="replace")
-        verdict("hostwdtd", r.returncode == 0, "" if r.returncode == 0 else r.stdout[-400:] + r.stderr[-1200:])
+        skipped = re.search(r"^OK \(skipped=\d+\)", r.stderr, re.M)
+        verdict("hostwdtd", r.returncode == 0, (skipped.group(0) if skipped else "") if r.returncode == 0 else r.stdout[-400:] + r.stderr[-1200:])
 
         if driver._qemu_pid() is not None:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
@@ -194,18 +195,36 @@ def main(argv):
 
         fill = ("dd if=/dev/zero of=/mnt/wf/fill$N bs=64k 2>/dev/null; dd if=/dev/zero of=/mnt/wf/fill$N bs=4k oflag=append conv=notrunc 2>/dev/null; "
                 "sync; dd if=/dev/zero of=/mnt/wf/fill$N bs=4k count=1 oflag=append conv=notrunc 2>/dev/null; echo FULLRC=$?")
+        def why(ok, out, mark):
+            """The detail of a failed disk case. wdtd that sent no ping has reset the machine: say so and log in again, or
+            the cases after it type at a login prompt."""
+            if ok:
+                return ""
+            t1, text = time.time(), log_since(mark)
+            dog = "softdog: userspace did not feed"
+            while dog in text and "login:" not in text.split(dog, 1)[1] and time.time() - t1 < 120 * scale:
+                time.sleep(2)
+                text = log_since(mark)
+            said = [ln.strip()[-200:] for ln in text.splitlines() if "storage check" in ln or dog in ln][-4:]
+            again = f"; RESET, next login {'ok' if login() else 'failed'}" if dog in text else ""
+            return " | ".join(said + [out[-300:].replace("\n", " | ")]) + again
+
+        mark = log_size()
         out = sh("mkdir -p /mnt/wf && mount -t f2fs LABEL=wdtfull /mnt/wf && /bin/wdttest wdtd-ok /mnt/wf/alive")
         ok = "wdttest: PASS" in out
         for n, prep in ((1, ""), (2, "rm -f /mnt/wf/alive; ")):
+            if not ok:
+                break  # the first failure is the one to report
             full = re.search(r"FULLRC=[1-9]", sh(f"N={n}; {prep}{fill}", 180))
             out = sh("/bin/wdttest wdtd-ok /mnt/wf/alive")
-            ok = ok and bool(full) and "wdttest: PASS" in out and "not pinging" not in out
+            ok = bool(full) and "wdttest: PASS" in out and "not pinging" not in out
             if n == 2:  # the file is missing: nothing can be written, so this must be the full-disk branch
                 ok = ok and "still pinging" in out
-        verdict("wdtd-disk-full", ok, "" if ok else out[-300:].replace("\n", " | "))
-        out = sh("mount -o remount,ro /mnt/wf && /bin/wdttest wdtd-ok /mnt/wf/alive; umount /mnt/wf")
+        verdict("wdtd-disk-full", ok, why(ok, out, mark))
+        mark = log_size()
+        out = sh("mkdir -p /mnt/wf; grep -q ' /mnt/wf ' /proc/mounts || mount -t f2fs LABEL=wdtfull /mnt/wf; mount -o remount,ro /mnt/wf && /bin/wdttest wdtd-ok /mnt/wf/alive; umount /mnt/wf")
         ok = "wdttest: PASS" in out and "still pinging" in out
-        verdict("wdtd-disk-ro", ok, "" if ok else out[-300:].replace("\n", " | "))
+        verdict("wdtd-disk-ro", ok, why(ok, out, mark))
 
         if reset_case("starve", "starve", pid1) and reset_case("unclean", "unclean", pid1):
             # wdtd with a failing storage check withholds its pings: the softdog resets

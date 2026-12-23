@@ -112,7 +112,7 @@ static int file_check(unsigned long counter)
     while (off < sizeof b && !e) {
         ssize_t r = pwrite(fd, b + off, sizeof b - off, (off_t)off);
         if (r > 0) off += (size_t)r;
-        else e = r < 0 ? errno : EIO;
+        else e = r < 0 ? errno : ENOSPC; /* nothing placed and no error: no room; `device_check` then asks the disk itself */
     }
     if (!e && fsync(fd) != 0) e = errno;
     if (!e && (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof b)) e = EIO;

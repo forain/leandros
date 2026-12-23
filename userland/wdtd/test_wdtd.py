@@ -2,7 +2,8 @@
 """Host tests of wdtd's storage check: builds the shipped wdtd.c as a library (its functions exported) and calls them.
 
 The full, read-only and healthy disks are small tmpfs mounts in a private user namespace; hosts without one skip those
-three and still test the errno decision and the I/O error."""
+three and still test the errno decision, the empty write and the I/O error. wdtd is a Linux program (O_DIRECT, the watchdog
+ioctls) and is not built on another host: there every test is skipped."""
 import ctypes
 import errno
 import os
@@ -17,20 +18,22 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wdtd.c")
 
 FSYNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, use_errno=True)
 PREAD = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_long, use_errno=True)
+PWRITE = PREAD
 
 
-def hook(lib, fsync=None, pread=None):
-    """The errno that every fsync / pread of the library fails with; None = the real call."""
+def hook(lib, fsync=None, pread=None, pwrite=None):
+    """The errno that every fsync / pread / pwrite of the library fails with; None = the real call, 0 = it returns 0."""
     libc = ctypes.CDLL(None)
 
     def failing(proto, e):
         def f(*_):
             ctypes.set_errno(e)
-            return -1
+            return -1 if e else 0
         return proto(f)
     lib.hooks = []  # keeps the callbacks alive
-    for var, proto, real, e in (("t_fsync", FSYNC, "fsync", fsync), ("t_pread", PREAD, "pread", pread)):
-        f = failing(proto, e) if e else getattr(libc, real)
+    for var, proto, real, e in (("t_fsync", FSYNC, "fsync", fsync), ("t_pread", PREAD, "pread", pread),
+                                ("t_pwrite", PWRITE, "pwrite", pwrite)):
+        f = failing(proto, e) if e is not None else getattr(libc, real)
         lib.hooks.append(f)
         ctypes.c_void_p.in_dll(lib, var).value = ctypes.cast(f, ctypes.c_void_p).value
 
@@ -52,6 +55,7 @@ def load(so):
     return lib, check
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "wdtd is built on Linux hosts only")
 class Storage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -59,12 +63,13 @@ class Storage(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
         cls.so = os.path.join(cls.tmp, "wdtd.so")
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang")
-        # fsync and pread go through two pointers that hook() sets, so a test can let them fail
+        # fsync, pread and pwrite go through pointers that hook() sets, so a test can let them fail
         ptrs = os.path.join(cls.tmp, "ptrs.s")
         with open(ptrs, "w") as f:
-            f.write(".globl t_fsync\n.globl t_pread\n.data\n.balign 8\nt_fsync: .quad 0\nt_pread: .quad 0\n"
+            f.write(".data\n.balign 8\n" + "".join(f".globl {v}\n{v}: .quad 0\n" for v in ("t_fsync", "t_pread", "t_pwrite")) +
                     '.section .note.GNU-stack,"",%progbits\n')
-        subprocess.run([cc, "-shared", "-fPIC", "-Dstatic=", "-Dfsync=(*t_fsync)", "-Dpread=(*t_pread)", "-o", cls.so, SRC, ptrs], check=True)
+        subprocess.run([cc, "-shared", "-fPIC", "-Dstatic=", "-Dfsync=(*t_fsync)", "-Dpread=(*t_pread)",
+                        "-Dpwrite=(*t_pwrite)", "-o", cls.so, SRC, ptrs], check=True)
         cls.lib, cls.check = load(cls.so)[0], staticmethod(load(cls.so)[1])
 
     def test_which_errors_are_an_answer(self):
@@ -94,6 +99,14 @@ class Storage(unittest.TestCase):
     def test_missing_directory_is_a_failure(self):
         e = self.check(os.path.join(self.tmp, "no", "alive"))
         self.assertNotEqual(e, 0)
+
+    def test_a_write_that_places_nothing_is_a_full_disk(self):
+        alive = os.path.join(self.tmp, "empty-write")
+        self.addCleanup(hook, self.lib)
+        hook(self.lib, pwrite=0)
+        self.assertEqual(self.check(alive), errno.ENOSPC)
+        hook(self.lib, pwrite=0, fsync=errno.EIO)  # but the disk must still answer
+        self.assertEqual(self.check(alive), errno.EIO)
 
     @unittest.skipUnless(os.path.exists("/proc/self/mem"), "needs Linux")
     def test_io_error_is_a_failure(self):
