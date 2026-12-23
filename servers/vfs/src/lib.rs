@@ -18255,7 +18255,7 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32, alarm: bool) -> Mes
     val_reply(r as u64)
 }
 
-/// The timerfd behind `fd`: EBADF, EINVAL for another kind of file.
+/// The timerfd behind `fd` of process `pid`: EBADF, EINVAL for another kind of file.
 fn timerfd_slot(pid: u32, fd: usize) -> Result<SlotId, i32> {
     let mut tbls = TblSlot::new();
     let tbl = find_tbl(pid, &mut tbls).ok_or(-9)?;

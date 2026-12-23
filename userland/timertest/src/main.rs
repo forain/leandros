@@ -270,6 +270,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !posixtime::test_timer_create_clockids() { failures += 1; }
     if !posixtime::test_timerfd_alarm_settime() { failures += 1; }
     if !posixtime::test_timerfd_settime_thread() { failures += 1; }
+    if !posixtime::test_timerfd_settime_thread_fires() { failures += 1; }
     if !posixtime::test_timer_settime_abstime() { failures += 1; }
     if !posixtime::test_cpu_time_timers() { failures += 1; }
     if !posixtime::test_sigev_thread_notify_thread() { failures += 1; }
