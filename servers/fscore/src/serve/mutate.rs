@@ -140,7 +140,7 @@ impl Serve {
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
         let a = |n| arg(msg, n);
         let r: Result<i64, Wr> = match msg.tag {
-            VFS_WRITE => return Some(self.m_write(host, msg, c, cx)),
+            VFS_WRITE | VFS_PWRITE => return Some(self.m_write(host, msg, c, cx)),
             // sync(2) (kind 0, no arguments) and syncfs(2): the whole mount, not the file with id 0. A REMOTE mount (FUSE) keeps its own
             // sync handlers and the old message semantics.
             VFS_FSYNC if (a(1) == FSYNC_KIND_SYNC || a(1) == FSYNC_KIND_SYNCFS) && !self.info.features.has(FsFeatures::REMOTE) => (|| { self.sync_msg(msg)?; Ok(0) })(),
@@ -447,24 +447,27 @@ impl Serve {
         Some(self.fin(host, r))
     }
 
+    /// `VFS_WRITE [fid, buf, count, append]`, or `VFS_PWRITE [fid, buf, count, offset, append]`, which leaves the position.
     fn m_write(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
         let a = |n| arg(msg, n);
         let Some((ino, dir, fh, pos, flags)) = self.file_info(a(0)) else { return er(EBADF) };
         if dir { return er(EISDIR); }
         if flags & O_ACCMODE_ == 0 { return er(EBADF); }
+        let at = (msg.tag == VFS_PWRITE).then(|| a(3));
+        let (pos, append) = (at.unwrap_or(pos), a(if at.is_some() { 4 } else { 3 }) != 0);
         let count = (a(2) as usize).min(1 << 24);
         if count > 0 {
-            let g = ModGate::Write { append: a(3) != 0 || flags & 0o2000 != 0, pos };
+            let g = ModGate::Write { append: append || flags & 0o2000 != 0, pos };
             if let Err(e) = self.kill_priv_g(host, ino, c, cx, g) { return er(e); }
         }
-        let r = if a(3) != 0 {
+        let r = if append {
             self.append_write(ino, fh, a(1) as *const u8, count, cx)
         } else {
             self.fs.write_file(Ino(ino), fh, pos, a(1) as *const u8, count, cx).map(|n| (n, pos))
         };
         self.drop_inode(ino);
         match r {
-            Ok((n, at)) => { self.set_pos(a(0), at + n as u64); reply(n as i64) }
+            Ok((n, end)) => { if at.is_none() { self.set_pos(a(0), end + n as u64); } reply(n as i64) }
             Err(e) => er(e),
         }
     }

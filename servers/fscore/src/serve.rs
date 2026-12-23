@@ -504,7 +504,7 @@ fn er(e: Errno) -> Message { reply(e.neg()) }
 /// Requests that change the namespace or data of a filesystem.
 pub fn is_mutating(tag: u64) -> bool {
     matches!(tag,
-        VFS_WRITE | VFS_MKDIR | VFS_MKNOD | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
+        VFS_WRITE | VFS_PWRITE | VFS_MKDIR | VFS_MKNOD | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
         | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
         | VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR
         | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR
@@ -1685,6 +1685,18 @@ impl Serve {
         let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
         self.drop_inode(ino);
         Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
+    }
+
+    /// SEEK_SET (`cur` false) or SEEK_CUR of open file `fid`: the new position. `None` = take the message path (an unknown
+    /// slot, an owner-gated mount, a negative result).
+    pub fn seek_fid(&self, fid: u64, off: u64, cur: bool) -> Option<u64> {
+        if self.owner_gate.load(Relaxed) != 0 { return None; }
+        let mut g = self.files.lock(fid);
+        let f = g.get_mut(fid as usize)?.as_mut()?;
+        let np = if cur { f.pos.wrapping_add(off) } else { off };
+        if (np as i64) < 0 { return None; }
+        f.pos = np;
+        Some(np)
     }
 
     /// Inode and attributes of open file `fid` when the inode view cache has them (what `iview` would answer); memory only.

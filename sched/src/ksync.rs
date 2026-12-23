@@ -526,8 +526,17 @@ fn relax() {
 /// which a spinning arrival may steal the grant (see `KRawMutex::lock_class`).
 fn park_until_granted(lock: &RawSpinLock, list: *mut WaitList, node: *mut WaitNode, deadline: u64,
                       handoff: *mut *mut WaitNode) -> bool {
+    park_until_granted_or(lock, list, node, deadline, handoff, false)
+}
+
+/// [`park_until_granted`]; with `killable` a SIGKILL (or the exit of the thread group) ends the wait like the deadline.
+#[inline(always)]
+fn park_until_granted_or(lock: &RawSpinLock, list: *mut WaitList, node: *mut WaitNode, deadline: u64,
+                         handoff: *mut *mut WaitNode, killable: bool) -> bool {
     loop {
         crate::kwait_prepare(deadline);
+        // After the prepare: a kill from here on makes the task runnable again. Takes RUN_QUEUE, so before `lock`.
+        let deadline = if killable && crate::signal::fatal_signal_pending() { 0 } else { deadline };
         lock.lock_raw();
         let g = unsafe { (*node).granted };
         if g {
@@ -712,7 +721,14 @@ impl KRawMutex {
 
     /// Lock, giving up at the absolute deadline. Returns false on timeout.
     #[track_caller]
-    pub fn lock_deadline(&self, deadline: u64) -> bool {
+    pub fn lock_deadline(&self, deadline: u64) -> bool { self.lock_wait(deadline, false) }
+
+    /// Lock, giving up when the caller has been killed (false: not locked; the caller leaves the kernel).
+    #[track_caller]
+    pub fn lock_killable(&self) -> bool { self.lock_wait(u64::MAX, true) }
+
+    #[track_caller]
+    fn lock_wait(&self, deadline: u64, killable: bool) -> bool {
         if self.try_lock() { return true; }
         if self.is_owned_by_me() && !RELOCK_WARNED.swap(true, Ordering::Relaxed) {
             let loc = core::panic::Location::caller();
@@ -742,7 +758,7 @@ impl KRawMutex {
         klock_inc(node.pid);
         unsafe { (*self.waiters.get()).push_back(np); }
         let pf = self.lock.unlock_for_park(f);
-        let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, self.handoff.get());
+        let ok = park_until_granted_or(&self.lock, self.waiters.get(), np, deadline, self.handoff.get(), killable);
         if !ok { klock_dec(node.pid); }
         irq_reattach(pf);
         ok

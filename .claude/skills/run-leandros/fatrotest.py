@@ -311,6 +311,11 @@ echo ==END==
         for n in ("f12", "f16", "f32", "f32k", "x512", "x4k"):
             compare(n)
 
+        # ---- one open file, one open directory, shared by threads and by processes: everything exactly once
+        for n in ("f32k", "x4k"):
+            o = run(f"mount -t {specs[n][1]} -o ro {dev[n]} /mnt/x; fpostest -r /mnt/x/frag1.bin; echo FPR_RC=$?; fpostest -d /mnt/x/many; echo FPD_RC=$?; umount /mnt/x", 300)
+            check(f"{n}: shared file position", "FPR_RC=0" in o and "FPD_RC=0" in o, o.strip()[-400:])
+
         # ---- options on f32
         compare("f32k", "uid=1000,gid=100,umask=027", mask=(0o027, 0o027), uid=1000, gid=100, label="f32k uid,gid,umask")
         compare("f32k", "fmask=133,dmask=022,showexec", mask=(0o133, 0o022), label="f32k fmask,dmask,showexec")

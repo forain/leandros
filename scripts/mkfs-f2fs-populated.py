@@ -1848,6 +1848,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("oomtest", p, 0o100755))
 
+    # fpostest: the position of one open file used by several threads and processes at once.
+    p = f"userland/fpostest/target/{_musl_triple}/release/fpostest"
+    if os.path.exists(p):
+        bin_files.append(("fpostest", p, 0o100755))
+
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its
     # first one) without the compositor turning the output back on.

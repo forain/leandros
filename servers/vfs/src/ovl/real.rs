@@ -95,15 +95,33 @@ pub fn close(pid: u32, fd: usize) -> Result<(), i32> {
     call(pid, VFS_CLOSE, &[fd as u64]).map(|_| ())
 }
 
-/// Positioned read: VFS_PREAD only serves block devices, so seek + read. The
-/// fd belongs to the (private) pseudo-pid table, so there is no shared offset.
+fn len(r: isize) -> Result<usize, i32> { if r < 0 { Err(-r as i32) } else { Ok(r as usize) } }
+
+/// Positioned read. The fd is the real file behind an overlay open: every task that uses that open comes here with
+/// it, so its own position must not be used where there is another way.
 pub fn pread(pid: u32, fd: usize, buf: &mut [u8], off: u64) -> Result<usize, i32> {
+    if let Some((port, id, _)) = crate::mounted_file_raw(pid, fd) {
+        let _g = super::enter(pid);
+        if let Some(r) = fscore::fast::pread(port, id as u64, buf.as_mut_ptr(), buf.len(), off, pid) { return len(r); }
+    }
+    match call(pid, VFS_PREAD, &[fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, off]) {
+        Err(e) if e as i64 == -crate::ERR_NOT_POSITIONAL => {}
+        r => return r.map(|v| v as usize),
+    }
     call(pid, VFS_LSEEK, &[fd as u64, off, 0])?;
     call(pid, VFS_READ, &[fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64])
         .map(|v| v as usize)
 }
 
 pub fn pwrite(pid: u32, fd: usize, buf: &[u8], off: u64) -> Result<usize, i32> {
+    if let Some((port, id, flags)) = crate::mounted_file_raw(pid, fd) {
+        let _g = super::enter(pid);
+        if let Some(r) = fscore::fast::pwrite(port, id as u64, buf.as_ptr(), buf.len(), off, flags & crate::O_APPEND != 0, pid) { return len(r); }
+    }
+    match call(pid, VFS_PWRITE, &[fd as u64, buf.as_ptr() as u64, buf.len() as u64, off, 0]) {
+        Err(e) if e as i64 == -crate::ERR_NOT_POSITIONAL => {}
+        r => return r.map(|v| v as usize),
+    }
     call(pid, VFS_LSEEK, &[fd as u64, off, 0])?;
     call(pid, VFS_WRITE, &[fd as u64, buf.as_ptr() as u64, buf.len() as u64, 0])
         .map(|v| v as usize)

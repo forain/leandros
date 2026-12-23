@@ -60,7 +60,7 @@ Each `mount()` spawns an independent server instance with its own IPC port, regi
 - a 256-entry open-file table, each entry remembering the absolute path it was opened by (for `/proc/self/fd/N` and dirfd resolution);
 - the checkpoint, NAT and SIT state in memory.
 
-Regular-file data does not go through the block cache on the read side: it lives in the unified [page cache](../kernel/memory.md#the-unified-page-cache), which `read(2)`, `pread` and every mapping fault share. The open file's offset lives in `SLOT_FAST` behind a per-slot sleeping lock (`f_pos_lock`), so a read that hits the page cache needs no filesystem lock.
+Regular-file data does not go through the block cache on the read side: it lives in the unified [page cache](../kernel/memory.md#the-unified-page-cache), which `read(2)`, `pread` and every mapping fault share. The open file's offset lives in the generic open-file slot (`fscore::serve`); the kernel serialises calls that use the offset of a description more than one task can reach ([VFS](vfs.md)), so a read that hits the page cache needs no filesystem lock.
 
 The path walk (`resolve_path_ex`) runs in volume-relative coordinates, checks search permission on each directory before looking into it, follows symlinks (relative targets against the link's own directory, absolute targets re-rooted at the jail root for a chrooted caller, at most 40 hops before `ELOOP`), and preserves the walk's errno (`resolve_path_r`) instead of collapsing everything to `ENOENT`.
 
