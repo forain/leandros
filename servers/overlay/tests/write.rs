@@ -464,3 +464,80 @@ fn metacopy_read_during_a_full_copy() {
         assert_eq!(get(&*o, f), b"lower-data");
     }
 }
+
+/// Removes `old` of `fs`'s root directly and makes `new` with its inode number and other data.
+fn reuse(fs: &Arc<RamFs>, old: &str, new: &str) {
+    let real = fs.lookup(fs.root(), old.as_bytes(), &cx()).unwrap().ino;
+    fs.unlink(fs.root(), old.as_bytes(), false, &cx()).unwrap();
+    let next = fs.set_next_ino(real.0);
+    assert_eq!(mk(fs, fs.root(), new, NewNode::Reg), real);
+    fs.set_next_ino(next);
+    put(fs, real, b"other-data");
+}
+
+/// After a remount the top copy and its data below are two objects with a generation each: open, map and write go on.
+#[test]
+fn metacopy_remount_open_write() {
+    let (up, lo, o) = meta_setup();
+    chmod(&o, lk(&o, o.root(), "f").unwrap().ino, 0o600);
+    drop(o);
+    let gen = |fs: &Arc<RamFs>| fs.lookup(fs.root(), b"f", &cx()).unwrap().attr.gen;
+    assert_ne!(gen(&up), gen(&lo));
+    let o = again(&up, &lo).unwrap();
+    o.set_metacopy(true);
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    assert_eq!(lk(&o, o.root(), "f").unwrap().ino, f);
+    let (r, _) = o.open(f, 0, &cx()).unwrap();
+    let (w, _) = o.open(f, 1, &cx()).unwrap();
+    assert!(!is_meta(&up, up.root(), "f"));
+    o.write_file(f, w, 0, b"UPPER".as_ptr(), 5, &cx()).unwrap();
+    let mut b = [0u8; 10];
+    assert_eq!(o.read_file(f, r, 0, b.as_mut_ptr(), 10, &cx()).unwrap(), 10);
+    assert_eq!(&b, b"UPPER-data");
+    o.release(f, r);
+    o.release(f, w);
+}
+
+/// The data below a metadata-only copy is another file's by now: neither read nor copied, and a new lookup looks again.
+#[test]
+fn metacopy_data_with_a_reused_number() {
+    let (up, lo, o) = meta_setup();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    chmod(&o, f, 0o600);
+    assert_eq!(get(&*o, f), b"lower-data");
+    reuse(&lo, "f", "other");
+    assert_eq!(o.open(f, 0, &cx()).err(), Some(ESTALE));
+    assert_eq!(o.open(f, 1, &cx()).err(), Some(ESTALE));
+    assert_eq!(o.link(f, o.root(), b"l", &cx()).err(), Some(ESTALE));
+    assert!(is_meta(&up, up.root(), "f"));
+    assert_eq!(lk(&o, o.root(), "f").err(), Some(EIO));
+    lo.rename(lo.root(), b"other", lo.root(), b"f", RenameFlags(0), &cx()).unwrap();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    assert_eq!(get(&*o, f), b"other-data");
+    let (fh, _) = o.open(f, 1, &cx()).unwrap();
+    o.release(f, fh);
+    assert!(!is_meta(&up, up.root(), "f"));
+    assert_eq!(get(&*o, f), b"other-data");
+}
+
+/// A lower metadata-only file and its data are both checked when the file is copied up.
+#[test]
+fn metacopy_checks_both_lower_objects() {
+    for what in ["none", "data", "stub"] {
+        let (up, mid, lo) = (RamFs::new(), RamFs::new(), RamFs::new());
+        let w = mk(&up, up.root(), "w", NewNode::Dir);
+        for n in ["x", "y", "z"] { mk(&lo, lo.root(), n, NewNode::Reg); }
+        put(&lo, mk(&lo, lo.root(), "f", NewNode::Reg), b"lower-data");
+        let s = mk(&mid, mid.root(), "f", NewNode::Reg);
+        mid.setattr(s, &SetAttr { mask: sa::SIZE, size: 10, ..SetAttr::default() }, &cx()).unwrap();
+        mid.xattr_set(s, XattrNs::Trusted, b"overlay.metacopy", b"", 0).unwrap();
+        let o = OvlFs::new_rw(vec![layer(&up), layer(&mid), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap();
+        o.set_metacopy(true);
+        let f = lk(&o, o.root(), "f").unwrap().ino;
+        match what { "data" => reuse(&lo, "f", "other"), "stub" => reuse(&mid, "f", "other"), _ => {} }
+        let want = if what == "none" { None } else { Some(ESTALE) };
+        assert_eq!(o.open(f, 1, &cx()).map(|(h, _)| o.release(f, h)).err(), want, "{what}");
+        assert_eq!(up.lookup(up.root(), b"f", &cx()).is_ok(), what == "none");
+        if what == "none" { assert_eq!(get(&*o, f), b"lower-data"); }
+    }
+}

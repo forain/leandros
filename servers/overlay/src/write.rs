@@ -13,7 +13,7 @@ use core::sync::atomic::Ordering;
 use fscore::*;
 
 use crate::lock::{Held, EINTR};
-use crate::{Node, OvlFs};
+use crate::{Data, Node, OvlFs};
 
 const CHUNK: usize = 128 * 1024;
 
@@ -43,6 +43,10 @@ fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
     }
     None
 }
+
+/// A file of a layer that is open for a copy.
+struct Opened<'a> { l: &'a fscore::stack::Layer, li: usize, ino: Ino, fh: Fh }
+impl Drop for Opened<'_> { fn drop(&mut self) { self.l.reading(|fs| fs.release(self.ino, self.fh)); } }
 
 /// See `OvlFs::changing`.
 struct Changing<'a>(&'a Node);
@@ -175,13 +179,19 @@ impl OvlFs {
         r
     }
 
-    fn copy_data(&self, li: usize, src: Ino, dst: Ino, size: u64) -> R<()> {
+    /// Copy the data of `src` to the upper file `dst`. The source is open meanwhile and as long as the answer is kept, and is
+    /// the object that was looked up, or this is ESTALE.
+    fn copy_data(&self, src: Data, dst: Ino, size: u64) -> R<Opened<'_>> {
+        let (li, l) = (src.li as usize, &self.layers[src.li as usize]);
+        let held = Opened { l, li, ino: src.ino, fh: l.fs.open(src.ino, 0, &self.cx)?.0 };
+        src.check(&l.reading(|fs| fs.getattr(src.ino))?)?;
+        let src = src.ino;
         let fs = self.ufs();
         // Reflink first where the upper fs supports it (same fs object, remap ops).
-        if Arc::ptr_eq(&self.layers[li].fs, fs) {
+        if Arc::ptr_eq(&l.fs, fs) {
             if let Some(r) = fs.remap() {
                 if self.layers[0].changing(|_| r.remap_range(src, 0, dst, 0, size, RemapFlags(RemapFlags::CLONE))).is_ok() {
-                    if self.layers[0].reading(|fs| fs.getattr(dst)).map_or(false, |a| a.size == size) { return Ok(()); }
+                    if self.layers[0].reading(|fs| fs.getattr(dst)).map_or(false, |a| a.size == size) { return Ok(held); }
                 }
             }
         }
@@ -192,7 +202,7 @@ impl OvlFs {
             while off < size {
                 if self.waits.killed() { return Err(EINTR); }
                 let want = ((size - off) as usize).min(CHUNK);
-                let n = self.layers[li].read_at(src, off, buf.as_mut_ptr(), want)?;
+                let n = l.read_at(src, off, buf.as_mut_ptr(), want)?;
                 if n == 0 { break; }
                 // Holes stay holes: all-zero chunks are skipped (the size is set at the end).
                 if buf[..n].iter().any(|&b| b != 0) {
@@ -212,7 +222,7 @@ impl OvlFs {
         if self.layers[0].reading(|fs| fs.getattr(dst))?.size != size {
             fs.setattr(dst, &SetAttr { mask: sa::SIZE, size, ..SetAttr::default() }, &self.cx)?;
         }
-        Ok(())
+        Ok(held)
     }
 
     fn copy_xattrs(&self, li: usize, src: Ino, dst: Ino) -> R<()> {
@@ -250,10 +260,10 @@ impl OvlFs {
         Ok(true)
     }
 
-    /// Build a copy of lower object (`li`, `rino`; data in `src`) in the workdir and publish it at `to` = (upper directory, name);
-    /// returns its upper ino and whether it is a metadata-only copy. Without `to` (the object has no name any more) it stays in
-    /// the workdir until the next mount.
-    fn copy_object(&self, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, src: (usize, Ino), need: Need) -> R<(Ino, bool)> {
+    /// Build a copy of lower object (`li`, `rino`; data in `src`) of node `n` in the workdir and publish it at `to` = (upper
+    /// directory, name); returns its upper ino and whether it is a metadata-only copy. Without `to` (the object has no name any
+    /// more) it stays in the workdir until the next mount.
+    fn copy_object(&self, n: &Node, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, src: Data, need: Need) -> R<(Ino, bool)> {
         let fs = self.ufs();
         let mut meta_only = false;
         let mut link = Vec::new();
@@ -273,13 +283,15 @@ impl OvlFs {
         };
         self.forget_previous(e.ino);
         let r = (|| -> R<()> {
+            // A file removed directly from the lower layer keeps its number until this is dropped.
+            let mut held = None;
             if kind == S_IFREG && a.size > 0 && need != Need::Nothing {
                 if need == Need::Meta && self.metacopy.load(Ordering::Relaxed) {
                     // An upper file system without the xattr gets a full copy.
                     meta_only = self.layers[0].changing(|fs| fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.metacopy", b"", 0)).is_ok();
                 }
                 if meta_only { fs.setattr(e.ino, &SetAttr { mask: sa::SIZE, size: a.size, ..SetAttr::default() }, &self.cx)?; }
-                else { self.copy_data(src.0, src.1, e.ino, a.size)?; }
+                else { held = Some(self.copy_data(src, e.ino, a.size)?); }
             }
             self.copy_xattrs(li, rino, e.ino)?;
             // The mode while the copy is still the mounter's (afterwards it takes CAP_FOWNER), then the owner, as Linux
@@ -288,6 +300,9 @@ impl OvlFs {
             if kind != S_IFLNK { fs.setattr(e.ino, &mode, &self.cx)?; }
             if self.give(&e, a.uid, a.gid)? && kind != S_IFLNK && a.mode & 0o6000 != 0 { fs.setattr(e.ino, &mode, &self.cx)?; }
             let _ = fs.setattr(e.ino, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
+            // Nothing held an object that was not open (the metadata of a file whose data is further down among them): what was
+            // read may be another one's.
+            if !held.as_ref().is_some_and(|h| h.li == li && h.ino == rino) { Self::same(n, li, &self.layers[li].reading(|fs| fs.getattr(rino))?)?; }
             match to { Some((pup, name)) => fs.rename(self.workd, t, pup, name, RenameFlags(0), &self.cx), None => Ok(()) }
         })();
         if let Err(x) = r { self.rm_rf(self.workd, t); self.ne(self.workd, t); return Err(x); }
@@ -300,14 +315,14 @@ impl OvlFs {
     /// a crash, an error or a kill the file is still read from below. The caller holds `Node::cpl`.
     fn finish_data(&self, n: &Node, up: Ino, need: Need) -> R<()> {
         let src = n.stack.lock().data;
-        let Some((dl, di)) = src else { return Ok(()) };
+        let Some(src) = src else { return Ok(()) };
         if need == Need::Meta { return Ok(()); }
         let fs = self.ufs();
         let a = self.layers[0].reading(|fs| fs.getattr(up))?;
         if need == Need::Nothing {
             fs.setattr(up, &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, &self.cx)?;
         } else {
-            self.copy_data(dl as usize, di, up, a.size)?;
+            self.copy_data(src, up, a.size)?;
             if !self.is_volatile() {
                 let (fh, _) = fs.open(up, 1, &self.cx)?;
                 let r = self.layers[0].reading(|fs| fs.fsync(up, fh, true));
@@ -361,15 +376,16 @@ impl OvlFs {
         let (pli, pup) = self.top(&*self.node(pino)?);
         if named && pli != 0 { return Ok(()); } // moved to another directory meanwhile: look again
         let a = self.layers[li].reading(|fs| fs.getattr(rino))?;
-        let src = self.data_src(n);
+        Self::same(n, li, &a)?;
+        let src = self.data_of(n);
         let t = self.tmpname();
-        let (new, meta_only) = self.copy_object(li, rino, &a, &t, named.then_some((pup, &name[..])), src, need)?;
+        let (new, meta_only) = self.copy_object(n, li, rino, &a, &t, named.then_some((pup, &name[..])), src, need)?;
         let file = if a.is_dir() { Vec::new() } else { alloc::vec![(0u16, new)] };
         {
             // Both at once: who finds the new top finds where its data is.
             let mut st = n.stack.lock();
             if a.is_dir() { st.copies.insert(0, (0, new)); } else { st.copies = file; }
-            st.data = meta_only.then_some((src.0 as u16, src.1));
+            st.data = meta_only.then_some(src);
         }
         // The other names keep the lower file: this one is another file now, and shows so.
         if n.shown.load(Ordering::Relaxed) != 0 { n.shown.store(self.tag(0, new), Ordering::Relaxed); }
