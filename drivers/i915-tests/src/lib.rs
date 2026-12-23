@@ -1651,6 +1651,32 @@ mod ytiled_tests {
         }
     }
 
+    /// Gen9 memory bandwidth workaround for X-tiled planes: 15 us on top of every level's latency,
+    /// numbers from the Linux formulas (method 1 below one line time, else the smaller method).
+    #[test]
+    fn x_tiled_wm_has_the_latency_workaround() {
+        let w = crate::ddb::skl_plane_wm_x(&LAT, EDP.0, EDP.1, EDP.2, 446);
+        // 17 us: ceil(2 lines) * 15 = 30 blocks, method 1 gives ceil(19.72) = 20; + 1
+        assert_eq!(w[0], 1 << 31 | 2 << 14 | 21);
+        // 19 us at level 1: ceil(22.04) = 23, + 1, + 1 (Display WA #1126)
+        assert_eq!(w[1], 1 << 31 | 2 << 14 | 25);
+        for &(clk, htot, width) in &[EDP, HDMI] {
+            for ddb in [300u32, 446, 578, 892] {
+                let m = skl_plane_wm_scanout(&LAT, clk, htot, width, ddb);
+                let x = crate::ddb::skl_plane_wm_x(&LAT, clk, htot, width, ddb);
+                if crate::ddb::skl_plane_wm_y_rc(&LAT, clk, htot, width, ddb, true)[0] >> 31 == 0 { continue; }
+                for i in 0..8 {
+                    if m[i] >> 31 == 0 { break; }
+                    assert!(x[i] >> 31 != 0 && m[i] & 0x3FF >= x[i] & 0x3FF && m[i] >> 14 & 0x1F >= x[i] >> 14 & 0x1F);
+                }
+            }
+        }
+        // a level the pcode calls unusable stays unusable
+        let mut lat = LAT;
+        lat[3] = 0;
+        assert!(crate::ddb::skl_plane_wm_x(&lat, EDP.0, EDP.1, EDP.2, 892)[3..].iter().all(|&v| v == 0));
+    }
+
     #[test]
     fn scanout_wm_covers_linear_and_y() {
         for &(clk, htot, width) in &[EDP, HDMI] {
