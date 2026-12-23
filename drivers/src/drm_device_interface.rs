@@ -2830,6 +2830,7 @@ fn fb_detach_scanout(device: &mut DrmDevice, fb: &DrmFramebuffer, why: &str) {
         if p.fb_id == Some(id) { p.fb_id = None; }
     }
     let _ = LAST_PRIMARY_FB.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    for f in SHOWN_FB.lock().iter_mut() { if f.0 == id.0 { f.0 = 0; } }
     let _ = LAST_CURSOR_FB.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed);
     let res = if fb.blob_res != 0 { fb.blob_res } else { fb.handles[0] };
     // Resource 1 is the console's own surface, never a client framebuffer's.
@@ -3313,6 +3314,7 @@ fn ext_present(
     match &r {
         Ok(()) => {
             EXT_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            SHOWN_FB.lock()[0] = (fb_id, src.0, src.1);
             let d = get_drm_device();
             let mut g = d.lock();
             if let Some(plane) = g.planes.first_mut() {
@@ -3515,6 +3517,7 @@ fn ext_present_async(fb_id: u32, open_id: u32, src: (u32, u32), ev: u32, asyn: b
     match &r {
         Ok(()) => {
             EXT_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            SHOWN_FB.lock()[0] = (fb_id, src.0, src.1);
             let d = get_drm_device();
             let mut g = d.lock();
             if let Some(plane) = g.planes.first_mut() {
@@ -4157,6 +4160,9 @@ static BLOBS_CREATED: AtomicU64 = AtomicU64::new(0);
 /// Blob id 0 means "no clip list", which is not a fingerprint — never skip on
 /// it.
 static LAST_PRIMARY_FB: AtomicU32 = AtomicU32::new(0);
+/// The framebuffer the last successful flip of each CRTC showed and its source offset: (fb id, x, y), 0 = none.
+/// What a modeset that fails half way puts back on screen.
+static SHOWN_FB: Mutex<[(u32, u32, u32); 3]> = Mutex::new([(0, 0, 0); 3]);
 static LAST_PRIMARY_DAMAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Past this many clips the per-rect bookkeeping and the widening union cost
@@ -4190,6 +4196,7 @@ fn ext_extras_off() {
     for o in OV_CRTC.iter() { o.store(0, Ordering::Relaxed); }
     *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
     EXT_OWNER.store(0, Ordering::Relaxed);
+    for f in SHOWN_FB.lock().iter_mut().skip(1) { f.0 = 0; }
     for c in CRTC_ACTIVE.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_MODE_BLOB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in EXT_CONN_CRTC.iter() { c.store(0, Ordering::Relaxed); }
@@ -8326,7 +8333,7 @@ impl DrmDeviceInterface {
             } else { 0 };
             let r = (p2.queue)(ext_fb_token(flip.fb_id), 0, 0, ev);
             match r {
-                Ok(()) => { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
+                Ok(()) => { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); SHOWN_FB.lock()[xi] = (flip.fb_id, 0, 0); }
                 Err(_) => if ev != 0 { ext_event_cancel(ev); },
             }
             return Some(r.map(|_| 0));
@@ -9461,6 +9468,7 @@ impl DrmDeviceInterface {
                     if a_timing.is_some() {
                         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), blob_timing(cur_mode as u32)) { let _ = (m.modeset)(&t); }
                     }
+                    Self::reshow(&old_cfg, a_timing.is_some(), open_id);
                     return Err(e);
                 }
             }
@@ -9487,6 +9495,7 @@ impl DrmDeviceInterface {
             if !touch_x[xi] { continue; }
             CRTC_ACTIVE[xi].store(xs[xi].act as u32, Ordering::Relaxed);
             CRTC_MODE_BLOB[xi].store(xs[xi].mode as u32, Ordering::Relaxed);
+            if primary_x[xi].fb_id == Some(0) { SHOWN_FB.lock()[xi].0 = 0; }
             if let Some(c) = primary_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][0].store(c, Ordering::Relaxed); }
             if let Some(c) = cursor_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][1].store(c, Ordering::Relaxed); }
         }
@@ -9546,7 +9555,11 @@ impl DrmDeviceInterface {
                     _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
                 };
                 match r {
-                    Ok(()) => { applied = true; FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
+                    Ok(()) => {
+                        applied = true;
+                        FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                        SHOWN_FB.lock()[xi] = (primary_x[xi].fb_id.unwrap_or(0), sx, sy);
+                    }
                     Err(e) if applied => { commit_late_fail("extra pipe flip", xi, &e); if ev_x != 0 { (px.event)(ev_x); } }
                     Err(e) => { if ev_x != 0 { ext_event_cancel(ev_x); } return Err(e); }
                 }
@@ -9717,6 +9730,32 @@ impl DrmDeviceInterface {
             }
         }
         Ok(0)
+    }
+
+    /// The old configuration was brought back after a modeset that failed: a pipe that was lit again scans out
+    /// its driver's black buffer, so the picture each pipe had (primary and overlays) is flipped back. The
+    /// client learns from the error that its commit was not applied and draws nothing by itself.
+    fn reshow(old_cfg: &crate::gpu_kms::KmsPipeCfg, pipe_a: bool, open_id: u32) {
+        let shown = *SHOWN_FB.lock();
+        for (ci, &(fb, x, y)) in shown.iter().enumerate() {
+            let lit = if ci == 0 { pipe_a } else { old_cfg.get(ci - 1).map_or(false, |c| c.is_some()) };
+            if !lit || fb == 0 { continue; }
+            let r = if ci == 0 {
+                match crate::gpu_kms::flip() {
+                    Some(_) => ext_present_async(fb, open_id, (x, y), 0, false, &[]).unwrap_or(Ok(())),
+                    None => ext_present(fb, open_id, (x, y), None).unwrap_or(Ok(())),
+                }
+            } else if let Some(px) = crate::gpu_kms::pipe_x(ci) {
+                let _ = (px.wait_idle)(EXT_BLOCKING_WAIT_NS);
+                (px.queue)(ext_fb_token(fb), x, y, 0)
+            } else { Ok(()) };
+            if let Err(e) = r { commit_late_fail("picture after a failed modeset", ci, &e); }
+            let Some(o) = crate::gpu_kms::overlay() else { continue };
+            let ovs = *OV_STATE.lock();
+            for (oi, q) in ovs.iter().enumerate().filter(|(oi, q)| ov_crtc_index(*oi) == ci && q.token != 0) {
+                if let Err(e) = (o.set)(ci, oi % crate::gpu_kms::OVERLAY_MAX, q) { commit_late_fail("overlay after a failed modeset", ci, &e); }
+            }
+        }
     }
 
     /// Apply the cursor plane's share of an atomic commit to the virtio-gpu
