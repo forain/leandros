@@ -17,6 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fscore::text::Text;
 use core::sync::atomic::{AtomicBool, Ordering};
+use sched::{cgcpu, cgweight};
 use sched::cgroup::{self, CgId, C_ALL, C_CPU, C_IO, C_MEMORY, C_PIDS, CTRL_NAMES, UNLIMITED};
 use alloc::collections::BTreeMap;
 use spin::Mutex;
@@ -40,8 +41,8 @@ pub fn is_path(path: &[u8]) -> bool {
 }
 
 /// Read-only description files of the cgroup2 interface (Linux serves them
-/// under /sys/kernel/cgroup; `delegate` lists the files chowned along with a
-/// delegated directory, which here is every file: ownership is the directory's).
+/// under /sys/kernel/cgroup; `delegate` lists the files that go with a delegated
+/// directory, see [`delegatable`]).
 const STATIC_FILES: [(&[u8], &[u8]); 2] = [
     (b"/sys/kernel/cgroup/delegate",
      b"cgroup.procs\ncgroup.threads\ncgroup.subtree_control\ncgroup.freeze\ncgroup.kill\nmemory.oom.group\n"),
@@ -61,21 +62,45 @@ pub enum F {
     Type, Events, PidsCurrent, PidsMax, PidsPeak, PidsEvents,
     MemCurrent, MemMax, MemHigh, MemLow, MemMin, MemSwapMax, MemSwapCurrent, MemEvents, MemStat,
     MemOomGroup, CpuMax, CpuWeight, CpuStat, IoMax, IoWeight, IoStat, Freeze, Kill,
+    // New files at the end: the position is part of the inode number.
+    CpuMaxBurst, CpuWeightNice,
 }
-const ALL: [F; 31] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F::MaxDepth,
+const ALL: [F; 33] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F::MaxDepth,
     F::MaxDescendants, F::Stat, F::Type, F::Events, F::PidsCurrent, F::PidsMax, F::PidsPeak,
     F::PidsEvents, F::MemCurrent, F::MemMax, F::MemHigh, F::MemLow, F::MemMin, F::MemSwapMax,
     F::MemSwapCurrent, F::MemEvents, F::MemStat, F::MemOomGroup, F::CpuMax, F::CpuWeight,
-    F::CpuStat, F::IoMax, F::IoWeight, F::IoStat, F::Freeze, F::Kill];
+    F::CpuStat, F::IoMax, F::IoWeight, F::IoStat, F::Freeze, F::Kill, F::CpuMaxBurst,
+    F::CpuWeightNice];
 
 /// Stored (not enforced) controller knobs, keyed by (cgroup, file index).
 static KNOBS: Mutex<BTreeMap<(CgId, u8), String>> = Mutex::new(BTreeMap::new());
-pub fn forget_knobs(cg: CgId) { KNOBS.lock().retain(|k, _| k.0 != cg); }
+/// Called under the lock of the tree: nothing here may ask `cgroup` while it holds one of the two maps.
+fn forget_knobs(cg: CgId) {
+    KNOBS.lock().retain(|k, _| k.0 != cg);
+    FILE_OWNERS.lock().retain(|k, _| k.0 != cg);
+}
+
+/// Files with a chown of their own.
+static FILE_OWNERS: Mutex<BTreeMap<(CgId, u8), (u32, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The files that a chown of the directory hands over with it (`/sys/kernel/cgroup/delegate`): what is needed to manage the
+/// processes below. The limits are not among them: who gets a cgroup keeps within the limits it was given.
+fn delegatable(f: F) -> bool {
+    matches!(f, F::Procs | F::Threads | F::SubtreeControl | F::Freeze | F::Kill | F::MemOomGroup)
+}
+
+fn file_owner(cg: CgId, f: F) -> (u32, u32) {
+    if let Some(&o) = FILE_OWNERS.lock().get(&(cg, f as u8)) { return o; }
+    if delegatable(f) { cgroup::dir_owner(cg) } else { cgroup::dir_creator(cg) }
+}
+
+/// One write to a control file, mkdir, rmdir or chown at a time (Linux `cgroup_mutex`).
+static CHANGE: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 fn ctrl_of(f: F) -> u8 {
     match f {
         F::PidsCurrent | F::PidsMax | F::PidsPeak | F::PidsEvents => C_PIDS,
-        F::CpuMax | F::CpuWeight | F::CpuStat => C_CPU,
+        F::CpuMax | F::CpuMaxBurst | F::CpuWeight | F::CpuWeightNice => C_CPU,
         F::IoMax | F::IoWeight | F::IoStat => C_IO,
         F::MemCurrent | F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax
         | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::MemOomGroup => C_MEMORY,
@@ -84,7 +109,7 @@ fn ctrl_of(f: F) -> u8 {
 }
 fn stored(f: F) -> bool {
     matches!(f, F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax | F::MemOomGroup
-        | F::CpuMax | F::CpuWeight | F::IoMax | F::IoWeight | F::Freeze)
+        | F::IoMax | F::IoWeight | F::Freeze)
 }
 fn knob_default(f: F) -> &'static str {
     match f {
@@ -92,10 +117,7 @@ fn knob_default(f: F) -> &'static str {
         F::MemLow | F::MemMin | F::MemOomGroup | F::MemCurrent | F::MemSwapCurrent => "0\n",
         F::MemEvents => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
         F::MemStat => "anon 0\nfile 0\n",
-        F::CpuMax => "max 100000\n",
-        F::CpuWeight => "100\n",
         F::Freeze => "0\n",
-        F::CpuStat => "usage_usec 0\nuser_usec 0\nsystem_usec 0\n",
         F::IoWeight => "default 100\n",
         _ => "",
     }
@@ -113,7 +135,7 @@ fn fname(f: F) -> &'static str {
         F::MemLow => "memory.low", F::MemMin => "memory.min", F::MemSwapMax => "memory.swap.max",
         F::MemSwapCurrent => "memory.swap.current", F::MemEvents => "memory.events",
         F::MemStat => "memory.stat", F::MemOomGroup => "memory.oom.group",
-        F::CpuMax => "cpu.max", F::CpuWeight => "cpu.weight", F::CpuStat => "cpu.stat",
+        F::CpuMax => "cpu.max", F::CpuMaxBurst => "cpu.max.burst", F::CpuWeight => "cpu.weight", F::CpuWeightNice => "cpu.weight.nice", F::CpuStat => "cpu.stat",
         F::IoMax => "io.max", F::IoWeight => "io.weight", F::IoStat => "io.stat",
         F::Freeze => "cgroup.freeze", F::Kill => "cgroup.kill",
     }
@@ -215,6 +237,27 @@ pub fn read(cg: CgId, f: F) -> Text {
         F::PidsCurrent => { push_u(&mut s, cgroup::subtree_tasks(cg) as u64); s.push('\n'); }
         F::PidsMax => limit_text(cgroup::pids_max(cg), &mut s),
         F::PidsPeak => { push_u(&mut s, cgroup::pids_peak(cg) as u64); s.push('\n'); }
+        // In every cgroup, the root included, with or without the cpu controller.
+        F::CpuStat => {
+            let (u, k) = cgroup::cpu_usage_ns(cg);
+            s.push_str("usage_usec "); push_u(&mut s, u / 1000 + k / 1000);
+            s.push_str("\nuser_usec "); push_u(&mut s, u / 1000);
+            s.push_str("\nsystem_usec "); push_u(&mut s, k / 1000);
+            s.push('\n');
+            if cg == 0 || cgroup::controllers(cg) & C_CPU != 0 {
+                let names = ["nr_periods", "nr_throttled", "throttled_usec", "nr_bursts", "burst_usec"];
+                for (n, v) in names.iter().zip(cgcpu::stat(cg)) { s.push_str(n); s.push(' '); push_u(&mut s, v); s.push('\n'); }
+            }
+        }
+        F::CpuMax => {
+            let (q, p, _) = cgcpu::limit(cg);
+            if q == cgcpu::NO_QUOTA { s.push_str("max") } else { push_u(&mut s, q) }
+            s.push(' '); push_u(&mut s, p); s.push('\n');
+        }
+        F::CpuWeight => { push_u(&mut s, cgweight::weight(cg) as u64); s.push('\n'); }
+        F::CpuWeightNice => { use core::fmt::Write; let _ = writeln!(s, "{}", cgweight::nice(cg)); }
+        F::CpuMaxBurst => { push_u(&mut s, cgcpu::limit(cg).2); s.push('\n');
+        }
         F::PidsEvents => { s.push_str("max "); push_u(&mut s, cgroup::pids_events_max(cg) as u64); s.push('\n'); }
         _ => match KNOBS.lock().get(&(cg, f as u8)) {
             Some(v) => s = v.clone(),
@@ -250,12 +293,33 @@ fn parse_limit(d: &[u8]) -> Result<u32, isize> {
     match t.parse::<u32>() { Ok(v) if v != UNLIMITED => Ok(v), _ => Err(-22) }
 }
 
-/// A write of `data` to file `f` of `cg` by `pid`; `Ok(())` or -errno.
-pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
-    if !cgroup::alive(cg) { return -19; } // ENODEV
+/// "QUOTA [PERIOD]" or "max [PERIOD]", us. As with Linux's sscanf the period is kept if no number follows.
+fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
+    let mut it = core::str::from_utf8(d).ok()?.split_whitespace();
+    let q = match it.next()? {
+        "max" => cgcpu::NO_QUOTA,
+        t => t.parse::<u64>().ok().filter(|&v| v != cgcpu::NO_QUOTA)?,
+    };
+    let p = it.next().and_then(|t| {
+        let n = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if n == 0 { None } else { Some(t[..n].parse::<u64>().unwrap_or(u64::MAX)) }
+    });
+    Some((q, p))
+}
+
+/// A write of `data` by `pid` to the control file `c` was opened as; 0 or -errno.
+pub fn write(pid: u32, c: Ctl, data: &[u8]) -> isize {
+    let Ctl { cg, f, gen, root } = c;
+    let _one = CHANGE.lock(); // the cgroup stays the one that was opened until the write is done
+    if !cgroup::alive(cg) || cgroup::generation(cg) != gen { return -19; } // ENODEV
     if read_only(f) { return -13; }
     let fsuid = sched::fsuid_of(pid);
-    if !may_write(pid, cgroup::dir_owner(cg).0) { return -13; }
+    if !may_write(pid, file_owner(cg, f).0) { return -13; }
+    // The limits of the cgroup a namespace starts at come from outside (Linux: nsdelegate).
+    // What counts is the namespace the file was opened in, not the one of the writer.
+    if cg != 0 && !delegatable(f) && cg == root { return -1; } // EPERM
+    // Opened before the controller was taken away: the file is gone.
+    if ctrl_of(f) & !cgroup::controllers(cg) != 0 { return -19; } // ENODEV
     match f {
         F::Procs | F::Threads => {
             let t = match core::str::from_utf8(data).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
@@ -268,9 +332,9 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
             // ancestor (Linux cgroup_procs_write_permission) and a writer
             // that owns the target process (or is host root).
             let anc = cgroup::common_ancestor(src, cg);
-            if !may_write(pid, cgroup::dir_owner(anc).0) { return -13; }
+            if !may_write(pid, file_owner(anc, F::Procs).0) { return -13; }
             if !sched::host_root_of(pid) && fsuid != sched::euid_of(tgid) && fsuid != sched::ruid_of(tgid) { return -13; }
-            let r = cgroup::migrate_tgid(tgid, cg, view_root(pid));
+            let r = cgroup::migrate_tgid(tgid, cg, root);
             // The mover adopts the destination's freezer state (Linux
             // cgroup_freezer_migrate_task): into a frozen cgroup it stops, out
             // of one into a thawed cgroup it resumes.
@@ -297,13 +361,25 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
         }
         F::MaxDepth => match parse_limit(data) { Ok(v) => { cgroup::set_max_depth(cg, v); 0 } Err(e) => e },
         F::MaxDescendants => match parse_limit(data) { Ok(v) => { cgroup::set_max_descendants(cg, v); 0 } Err(e) => e },
+        F::CpuMax => match parse_cpu_max(data) { Some((q, p)) => cgcpu::set_limit(cg, Some(q), p, None), None => -22 },
+        F::CpuWeight => match core::str::from_utf8(data).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+            Some(v) => cgweight::set_weight(cg, v),
+            None => -22,
+        },
+        F::CpuWeightNice => match core::str::from_utf8(data).ok().and_then(|t| t.trim().parse::<i64>().ok()) {
+            Some(v) => cgweight::set_nice(cg, v),
+            None => -22,
+        },
+        F::CpuMaxBurst => match core::str::from_utf8(data).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+            Some(b) => cgcpu::set_limit(cg, None, None, Some(b)),
+            None => -22,
+        },
         F::PidsMax => match parse_limit(data) { Ok(v) => { cgroup::set_pids_max(cg, v); 0 } Err(e) => e },
         _ if stored(f) => {
             let Ok(t) = core::str::from_utf8(data) else { return -22 };
             let t = t.trim();
             if t.is_empty() && f != F::IoMax { return -22; }
             let ok = match f {
-                F::CpuWeight => t.parse::<u32>().map(|v| (1..=10000).contains(&v)).unwrap_or(false),
                 F::MemOomGroup | F::Freeze => t == "0" || t == "1",
                 F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax =>
                     t == "max" || t.parse::<u64>().is_ok(),
@@ -318,9 +394,7 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
         F::Kill => {
             // Write-only; only "1" is valid. SIGKILL every process of the subtree.
             if core::str::from_utf8(data).map(|s| s.trim() != "1").unwrap_or(true) { return -22; }
-            for t in cgroup::subtree_tgids(cg) {
-                let _ = sched::deliver_signal_process(t, 9, sched::task::SigInfo::KERNEL);
-            }
+            cgroup::kill_subtree(cg);
             0
         }
         F::Type => if core::str::from_utf8(data).map(|s| s.trim() == "domain").unwrap_or(false) { 0 } else { -22 },
@@ -376,15 +450,25 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
         }
         Node::Static(d) => Some((0o100444, 1, 0x6000_0000 - 1, 0, 0)).map(|x| { let _ = d; x }),
         Node::File(cg, f) => {
-            let (u, g) = cgroup::dir_owner(cg);
+            let (u, g) = file_owner(cg, f);
             Some((if f == F::Kill { 0o100200 } else if read_only(f) { 0o100444 } else { 0o100644 }, 1,
                   dir_ino(cg) + 1 + f as u64, u, g))
         }
     }
 }
 
+/// A control file opened for writing: file `f` of generation `gen` of `cg`, opened in a cgroup namespace that starts
+/// at `root` (Linux: `cgroup_file_ctx.ns`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ctl { cg: CgId, f: F, gen: u32, root: CgId }
+
+impl Ctl {
+    /// The user the file belongs to.
+    pub fn owner(self) -> u32 { file_owner(self.cg, self.f).0 }
+}
+
 /// What an `open` resolves to.
-pub enum Open { Dir(CgId), Read(Text), Write(CgId, F, Text), Err(i32) }
+pub enum Open { Dir(CgId), Read(Text), Write(Ctl, Text), Err(i32) }
 
 pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     const O_ACC: u32 = 3;
@@ -401,10 +485,10 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
                 if f == F::Kill { return Open::Err(-22); }
                 return Open::Read(read(cg, f));
             }
-            if read_only(f) || !may_write(pid, cgroup::dir_owner(cg).0) {
+            if read_only(f) || !may_write(pid, file_owner(cg, f).0) {
                 return Open::Err(-13);
             }
-            Open::Write(cg, f, read(cg, f))
+            Open::Write(Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) }, read(cg, f))
         }
     }
 }
@@ -417,6 +501,7 @@ fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
 /// mkdir(path) by `pid`; 0 or -errno.
 pub fn mkdir(pid: u32, path: &[u8]) -> isize {
     let Some((pp, name)) = split_parent(path) else { return -2 };
+    let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     if lookup(pid, path).is_some() || name.is_empty() { return -17; }
     let cg = match lookup(pid, pp) {
         Some(Node::Dir(c)) => c,
@@ -428,11 +513,12 @@ pub fn mkdir(pid: u32, path: &[u8]) -> isize {
     let Ok(n) = core::str::from_utf8(name) else { return -22 };
     // A name that collides with a control file of the parent is EEXIST.
     if file_by_name(cg, name).is_some() { return -17; }
-    match cgroup::create(cg, n, fsuid, sched::fsgid_of(pid)) { Ok(c) => { forget_knobs(c); 0 } Err(e) => e }
+    match cgroup::create(cg, n, fsuid, sched::fsgid_of(pid), forget_knobs) { Ok(_) => 0, Err(e) => e }
 }
 
 /// rmdir(path) by `pid`; 0 or -errno.
 pub fn rmdir(pid: u32, path: &[u8]) -> isize {
+    let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     match lookup(pid, path) {
         None => -2,
         Some(Node::File(..)) | Some(Node::Static(_)) => -20,
@@ -440,21 +526,23 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
             if cg == view_root(pid) { return -16; }
             let p = cgroup::parent(cg);
             if !may_write(pid, cgroup::dir_owner(p).0) { return -13; }
-            let r = cgroup::remove(cg);
-            if r == 0 { forget_knobs(cg); }
-            r
+            cgroup::remove(cg, forget_knobs)
         }
     }
 }
 
 /// chown(path, uid, gid) by `pid` (u32::MAX = unchanged); 0 or -errno.
 pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
+    let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     let cg = match lookup(pid, path) {
         None => return -2,
-        Some(Node::File(c, _)) => {
-            let (u, g) = cgroup::dir_owner(c);
+        Some(Node::File(c, f)) => {
+            let (u, g) = file_owner(c, f);
             let same = (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g);
-            return if same || sched::caps::host_capable_of(pid, sched::caps::CAP_CHOWN) { 0 } else { -1 };
+            if same { return 0; }
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_CHOWN) { return -1; }
+            FILE_OWNERS.lock().insert((c, f as u8), (if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid }));
+            return 0;
         }
         Some(Node::Static(_)) => return -1,
         Some(Node::Dir(c)) => c,

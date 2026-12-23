@@ -70,7 +70,7 @@ pub(crate) enum SnapSet {
     Comm(u32), Oom(u32),
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
-    Cgroup(sched::cgroup::CgId, crate::cgroupfs::F),
+    Cgroup(crate::cgroupfs::Ctl),
     NetCtl(usize), NsLimit(usize), Inotify(usize),
     Hvs, Duid, DrmHold, Timer, AsFree, DropCaches, CallTrace,
 }

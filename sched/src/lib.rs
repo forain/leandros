@@ -35,6 +35,8 @@ pub mod context;
 pub mod caps;
 pub mod fsctx;
 pub mod ns;
+pub mod cgcpu;
+pub mod cgweight;
 pub mod cgroup;
 pub mod pidns;
 pub mod cred;
@@ -5684,7 +5686,7 @@ pub fn timer_deadline_irq() -> u64 {
     let now = monotonic_ns();
     // High-resolution timers share the per-CPU one-shot: service them first,
     // then fold their next expiry into what the arch re-arms for.
-    let next_hr = hrtimer::service(now);
+    let next_hr = hrtimer::service(now).min(cgcpu::deadline_irq(unsafe { cpu_id() }, now));
     let hook = DEADLINE_HOOK.load(Ordering::Acquire);
     if hook == 0 { return next_hr; }
     let f: fn(u64) -> u64 = unsafe { core::mem::transmute(hook) };
@@ -7747,6 +7749,13 @@ pub fn preempt_check() {
     }
 }
 
+/// `preempt_check` for a vCPU thread about to enter its guest: that is its way out of the kernel, so a cgroup that has
+/// used up its `cpu.max` stops it here.
+pub fn preempt_check_vcpu() {
+    preempt_check();
+    cgcpu::throttle_resume();
+}
+
 /// Acquire exclusive access to the address space of `pid`'s thread-group
 /// leader and return a raw pointer to it, with the run-queue lock
 /// RELEASED.  Pair with `unlock_address_space`.
@@ -9054,6 +9063,7 @@ pub fn set_percpu_check_ticks(n: u64) { PERCPU_CHECK_TICKS.store(n, Ordering::Re
 /// waits at most that long), `sched.check=N` on the kernel cmdline sets N
 /// (1 = every tick, as before), `sched.check=0` turns it off.
 fn percpu_check() {
+    cgweight::tick();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let period = PERCPU_CHECK_TICKS.load(Ordering::Relaxed);
     if period == 0 { return; }
@@ -9146,7 +9156,8 @@ fn scheduler_run_loop() -> ! {
             let page_table = d.pt;
             let as_ptr = d.as_ptr as *mut mm::vmm::AddressSpace;
             unsafe { arch_set_user_gs(d.gs); }
-            rseq::on_dispatch(id, &rseq::RseqReg { addr: d.rseq_addr, len: 0, sig: d.rseq_sig });
+            let limited = cgcpu::limited(d.cg);
+            rseq::on_dispatch(id, &rseq::RseqReg { addr: d.rseq_addr, len: 0, sig: d.rseq_sig }, limited);
             if d.rseq_addr != 0 { rseq::cid_acquire(id, tgid); }
             CURRENT_SIGHINT[id].store(d.sighint as *mut AtomicU32, Ordering::Relaxed);
             CURRENT_SECCOMP[id].store(d.seccomp as *mut seccomp::SeccompSlot, Ordering::Relaxed);
@@ -9156,6 +9167,7 @@ fn scheduler_run_loop() -> ! {
             DISPATCH_NS[id].store(dispatched_ns, Ordering::Relaxed);
             let steal0 = unsafe { arch_steal_ns_self(id) };
             slot::mark_dispatch(idx, dispatched_ns, steal0, id);
+            if limited { cgcpu::on_dispatch(d.cg, id, dispatched_ns); }
             // Reopen the syscall the task was switched out in (if any): the
             // per-CPU syscall number follows the task, so the watchdog, the
             // PC sampler and the syscall-time census name the right one.
@@ -9236,6 +9248,8 @@ fn scheduler_run_loop() -> ! {
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
             slot::account(idx, run_ns, sys, nr, acc, t0);
+            // Charged to the cgroup the task was in when it was dispatched.
+            if limited { cgcpu::charge(d.cg, id, run_ns, out_ns); }
             {
                 // ru_nvcsw / ru_nivcsw (Linux: a switch-out still runnable,
                 // sched_yield included, is involuntary).

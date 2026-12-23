@@ -9,7 +9,7 @@ use super::*;
 #[inline(always)] pub fn tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
 #[inline(always)] pub fn monotonic_ns() -> u64 { sched::monotonic_ns() }
 #[inline(always)] pub fn realtime_ns() -> u64 { sched::realtime_ns() }
-#[inline(always)] pub fn preempt_check() { sched::preempt_check() }
+#[inline(always)] pub fn preempt_check() { sched::preempt_check_vcpu() }
 #[inline(always)] pub fn has_deliverable_signal() -> bool { sched::signal::has_deliverable_signal() }
 #[inline(always)] pub unsafe fn cpu_id() -> usize { unsafe { sched::cpu_id() } }
 #[inline(always)] pub fn set_vcpu_in_guest(in_guest: bool) {

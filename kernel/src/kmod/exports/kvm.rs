@@ -84,7 +84,7 @@ mod imp {
 
     // ---- sched ----
     #[no_mangle] pub extern "C" fn kapi_kvm_tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
-    #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check() }
+    #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check_vcpu() }
     #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() }
     #[no_mangle] pub extern "C" fn kapi_kvm_cpu_id() -> usize { unsafe { sched::cpu_id() } }
     #[no_mangle] pub extern "C" fn kapi_kvm_set_vcpu_mode(in_guest: bool) {

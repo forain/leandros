@@ -360,7 +360,12 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
     // rseq(2): refresh cpu_id / abort an interrupted critical section if this
     // thread was off the CPU. One relaxed load unless it was (see rseq.rs).
     // First, so a SIGSEGV it raises is delivered by the loop just below.
-    super::rseq::notify_resume(frame_ptr);
+    // A cgroup that has used up its cpu.max stops the thread before that: it
+    // may go on on another CPU.
+    if super::rseq::resume_pending() {
+        super::cgcpu::throttle_resume();
+        super::rseq::notify_resume(frame_ptr);
+    }
     // CPU-time timers come due only while this group runs: fire them here,
     // ahead of the delivery loop that will hand their signal over.
     super::cpu_timer_check();
@@ -1153,6 +1158,7 @@ pub fn ending_signal_pending() -> bool {
     if super::group_exiting_locked(&rq, pid) { return true; }
     let Some(t) = rq.find_pid(pid) else { return true };
     let Some(l) = rq.find_pid(t.tgid) else { return true };
+    if super::pidns::is_ns_init(t) { return false; } // a default action doesn't end it
     let set = (t.signal_pending | l.shared_signal_pending) & !t.signal_mask;
     (1..=64u32).any(|s| set & (1u64 << (s - 1)) != 0 && l.signal_actions[s as usize - 1].handler == 0 && default_terminates(s))
 }

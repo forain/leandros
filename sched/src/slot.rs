@@ -22,8 +22,9 @@
 //! - `cpu`, `on_rq`, `q_gen`, `vr`, `vd`: under `RQ[cpu]` (`cpu` of an
 //!   unqueued, off-CPU task is also changed by wake placement, which holds
 //!   TASKS and the target queue).
-//! - `weight`: copy of `Task::weight` for the queues; written under TASKS +
-//!   `RQ[cpu]` (renice) or before the task is inserted.
+//! - `weight`: `Task::weight` for the queues, scaled by the cgroup's share
+//!   (`cgweight`; usually not at all); written under `RQ[cpu]` or before the
+//!   task is inserted. `w_base` is the unscaled one.
 //! - `sb_slow`: "the switch-back must take TASKS" (stop_pending,
 //!   group_killed, or a non-owner moved the task out of Ready while it ran);
 //!   set under TASKS, cleared by the slow switch-back under TASKS.
@@ -41,7 +42,7 @@
 //!
 //! All counters are printed by `fmt_stats` into `/proc/rqhold`.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::runqueue::MAX_TASKS;
 use crate::task::{Task, TaskState};
 
@@ -107,6 +108,15 @@ pub struct SchedSlot {
     /// `monotonic_ns()` at that syscall's entry (lane procfix `sc_saved_t0`).
     pub sc_t0: AtomicU64,
     pub sc_nr: AtomicU32,
+    /// `Task::cgroup`. The one mirrored field that also changes while the task runs (a move, under TASKS): the
+    /// dispatch in flight stays charged to the cgroup it began in.
+    pub m_cg: AtomicU16,
+    /// The task waits for the next period of its cgroup's `cpu.max` (`cgcpu::throttle`; written by the task).
+    pub thr: AtomicU8,
+    /// `cpu_ns` and `sys_ns` when the task joined its cgroup: that part was charged to the cgroup it left
+    /// (`cg_time`). Written under TASKS.
+    pub cg_cpu0: AtomicU64,
+    pub cg_sys0: AtomicU64,
     /// Dispatch-in-flight state, on its own cache line (see `RunAcct`).
     pub run: RunAcct,
     // ── line 4: per-thread rusage (lane procfs) ──
@@ -122,6 +132,9 @@ pub struct SchedSlot {
     /// The task runs on another process's address space (vfork child before
     /// exec): its faults are its own, not the lender's `min_flt`/`maj_flt`.
     pub mm_borrowed: core::sync::atomic::AtomicBool,
+    /// `Task::weight`; `weight` is this one scaled by the task's cgroup (`cgweight`), usually the same. Written under
+    /// `RQ[cpu]`.
+    pub w_base: AtomicU32,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
@@ -359,6 +372,18 @@ pub(crate) fn place(idx: usize, min_vr: u64) {
     s.vd.store(v + Task::slice_vt(weight(idx)), Ordering::Relaxed);
 }
 
+/// Give slot `idx` the queue weight `w`: what is left of its slice stays the same in real time.
+/// The caller holds `RQ[cpu]`.
+pub(crate) fn reweigh(idx: usize, w: u32) {
+    let s = &SCHED[idx];
+    let old = weight(idx);
+    if old == w { return; }
+    let v = s.vr.load(Ordering::Relaxed);
+    let left = s.vd.load(Ordering::Relaxed).saturating_sub(v);
+    s.vd.store(v.saturating_add((left as u128 * old as u128 / w.max(1) as u128) as u64), Ordering::Relaxed);
+    s.weight.store(w.max(1), Ordering::Relaxed);
+}
+
 /// Charge a dispatch that ran `run_ns`. A minimum of one unit (~10 µs) per
 /// dispatch (see `VT_PER_TICK`). Charged in ns, not ticks (lane percpu):
 /// with per-CPU queues the virtual time is compared ACROSS CPUs by the tick
@@ -403,6 +428,19 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
     s.yl.store((s.yl.load(Ordering::Relaxed) >= 2 && run_ns < YL_MAX_RUN_NS) as u8, Ordering::Relaxed);
 }
 
+/// `(user_ns, sys_ns)` slot `idx` has used in its present cgroup, from its totals `cpu` and `sys`. `leave`: it moves to
+/// another one now, which starts at zero. The caller holds TASKS.
+pub(crate) fn cg_time(idx: usize, cpu: u64, sys: u64, leave: bool) -> (u64, u64) {
+    let s = &SCHED[idx];
+    let c = cpu.saturating_sub(s.cg_cpu0.load(Ordering::Relaxed));
+    let y = sys.saturating_sub(s.cg_sys0.load(Ordering::Relaxed)).min(c);
+    if leave {
+        s.cg_cpu0.store(cpu, Ordering::Relaxed);
+        s.cg_sys0.store(sys, Ordering::Relaxed);
+    }
+    (c - y, y)
+}
+
 // ── Dispatch mirror ─────────────────────────────────────────────────────────
 
 /// The dispatch values derived from `t`, in mirror order.
@@ -420,7 +458,7 @@ fn values(t: &Task) -> [u64; 10] {
         t.user_gs_base,
         t.reply_port as u64,
         t.pid as u64,
-        t.tgid as u64,
+        t.tgid as u64 | (t.cgroup as u64) << 32,
     ]
 }
 
@@ -437,7 +475,7 @@ fn mirror(idx: usize) -> [u64; 10] {
         s.m_gs.load(Ordering::Relaxed),
         s.m_reply.load(Ordering::Relaxed) as u64,
         s.m_pid.load(Ordering::Relaxed) as u64,
-        s.m_tgid.load(Ordering::Relaxed) as u64,
+        s.m_tgid.load(Ordering::Relaxed) as u64 | (s.m_cg.load(Ordering::Relaxed) as u64) << 32,
     ]
 }
 
@@ -461,6 +499,7 @@ pub fn publish(t: &Task) {
     s.m_pid.store(t.pid, Ordering::Relaxed);
     s.mm_borrowed.store(t.mm_borrowed, Ordering::Relaxed);
     s.m_pidns.store(t.pidns.id() as u32, Ordering::Relaxed);
+    s.m_cg.store(t.cgroup, Ordering::Relaxed);
     s.m_tgid.store(t.tgid, Ordering::Release);
 }
 
@@ -493,6 +532,7 @@ pub(crate) struct Dispatch {
     pub pid: u32,
     pub tgid: u32,
     pub pidns: u32,
+    pub cg: u16,
 }
 
 #[inline]
@@ -505,7 +545,7 @@ pub(crate) fn dispatch_values(idx: usize) -> Dispatch {
         sighint: s.m_sighint.load(Ordering::Relaxed), seccomp: s.m_seccomp.load(Ordering::Relaxed), gs: s.m_gs.load(Ordering::Relaxed),
         rseq_addr: s.m_rseq_addr.load(Ordering::Relaxed), rseq_sig: s.m_rseq_sig.load(Ordering::Relaxed),
         reply: s.m_reply.load(Ordering::Relaxed), pid: s.m_pid.load(Ordering::Relaxed), tgid,
-        pidns: s.m_pidns.load(Ordering::Relaxed),
+        pidns: s.m_pidns.load(Ordering::Relaxed), cg: s.m_cg.load(Ordering::Relaxed),
     }
 }
 
@@ -528,7 +568,8 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     crate::cpuq::LAST_PULL[idx].store(0, Ordering::Relaxed);
     s.sb_slow.store(0, Ordering::Relaxed);
     s.yl.store(0, Ordering::Relaxed);
-    s.weight.store(t.weight.max(1), Ordering::Relaxed);
+    s.w_base.store(t.weight.max(1), Ordering::Relaxed);
+    s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);
@@ -538,6 +579,9 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.sc_ns.store(0, Ordering::Relaxed);
     s.sc_t0.store(0, Ordering::Relaxed);
     s.sc_nr.store(crate::NO_SYSCALL, Ordering::Relaxed);
+    s.thr.store(0, Ordering::Relaxed);
+    s.cg_cpu0.store(0, Ordering::Relaxed);
+    s.cg_sys0.store(0, Ordering::Relaxed);
     for c in [&s.nvcsw, &s.nivcsw, &s.minflt, &s.majflt, &s.io_rd] { c.store(0, Ordering::Relaxed); }
     s.lm_full.store(0, Ordering::Relaxed);
     s.state.store(state_code(t.state), Ordering::Release);

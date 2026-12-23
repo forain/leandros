@@ -9872,9 +9872,9 @@ fn gen_pcache() -> Option<VnodeKind> {
 }
 
 /// A cgroupfs control file opened for writing: handle_write hands the bytes to cgroupfs.
-fn gen_cgroup_writable(pid: u32, cg: sched::cgroup::CgId, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
+fn gen_cgroup_writable(pid: u32, c: cgroupfs::Ctl, data: &Text) -> Option<VnodeKind> {
     let op = sched::ns::opener(pid)?;
-    let kind = snap_of(b"/tmp/.cgw", data, Snap::Set(SnapSet::Cgroup(cg, f)))?;
+    let kind = snap_of(b"/tmp/.cgw", data, Snap::Set(SnapSet::Cgroup(c)))?;
     let VnodeKind::TmpFile { idx, pos, ofd, .. } = kind else { return None };
     SNAP_OPENERS.lock()[idx] = Some(op);
     Some(VnodeKind::TmpFile { idx, pos, writable: true, ofd })
@@ -10294,7 +10294,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener, file: &sched::ns::Opener) -> 
     const SYS_RESOURCE: u32 = 24;
     match w {
         SnapSet::Comm(t) | SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
-        SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.fsuid() == sched::cgroup::dir_owner(cg).0,
+        SnapSet::Cgroup(c) => who.capable(0, CAP_DAC_OVERRIDE) || who.fsuid() == c.owner(),
         SnapSet::NetCtl(_) => who.capable(sched::ns::owner_userns(2, file.netns()), NET_ADMIN),
         SnapSet::NsLimit(_) => match file.userns() {
             0 => who.capable(0, SYS_ADMIN),
@@ -10349,7 +10349,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
-        SnapSet::Cgroup(cg, f) => cgroupfs::write(pid, cg, f, data),
+        SnapSet::Cgroup(c) => cgroupfs::write(pid, c, data),
         SnapSet::NetCtl(k) => sched::ns::netctl_set(netns, k, data),
         SnapSet::NsLimit(c) => match snap_num(s) { Some(v) => sched::ns::limit_set_in(userns, c, v), None => -22 },
         SnapSet::Inotify(k) => match snap_num(s) { Some(v) => inotify::limit_set(k, v as usize).map_or_else(|e| e as isize, |_| 0), None => -22 },
@@ -11520,7 +11520,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     Some(v) => v,
                     None => return err_reply(-12),
                 },
-                cgroupfs::Open::Write(cg, f, d) => match gen_cgroup_writable(pid, cg, f, &d) {
+                cgroupfs::Open::Write(c, d) => match gen_cgroup_writable(pid, c, &d) {
                     Some(v) => v,
                     None => return err_reply(if d.oom() { -12 } else { -23 }),
                 },
