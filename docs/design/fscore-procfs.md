@@ -42,7 +42,7 @@ that a synth port must keep green. The synth port has since landed in steps (see
   the intercepts are bypassed when the mount exists: the `handle_open` `gen_proc_system` arm, the `PROC_SYSTEM_FILES` stat answer
   and the RAMFS `version`/`cpuinfo` entries for open/stat/access (`proc_synth_owned`). `/proc/cmdline` (root-dependent redaction)
   and `mounts` / `self` / `sys/*` / `nvrm_state` stay on the intercepts.
-* **Knob**: `procfs.synth=0` (or `off`) on the kernel command line mounts nothing: the old path answers everything. Default 1.
+* **Knob**: `procfs.synth=0` (or `off`) on the kernel command line mounted nothing: the old path answered everything. Removed, see the last section.
   st_size of the moved files is 0 as on Linux (sysfs attributes report 4096).
 * **Measured** (x86_64 KVM, 1000 iterations of a shell loop, ms synth=1 / synth=0): `read < /proc/meminfo` 67 / 61, `[ -e
   /proc/meminfo ]` 36 / 35, `read < /proc/self/stat` 137 / 138, `[ -e /proc/self/stat ]` 41 / 40 (self/stat is not moved).
@@ -375,3 +375,11 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 * Still on the intercepts: `<pid>/{cmdline,fd,fdinfo,exe,cwd,root,ns,uid_map,gid_map,setgroups,oom_score_adj}`, `/proc/net`, the LeandrOS
   diagnostic files (`PROC_DIAG_FILES`).
 * Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns` (both also pass on Linux).
+
+## The old path is gone (card procfs-synth0-tests-fail)
+* `procfs.synth=0` and `procfs.piddirs=0` are removed with the code only they reached. The old path had not been run since the default
+  changed and failed proctest and pstest: it knew neither the newer files nor the open-time checks. Options that are still given are ignored.
+* Deleted: the arms of `handle_open` for `/proc/sys/**`, `<pid>`, `environ`, `maps`, `smaps*`, `mounts`, `mountinfo`, `cgroup`, `wchan`,
+  `syscall` and for writing `comm`, their snapshot makers, the per-process part of the `/proc` listing, and the six tests for their
+  snapshots that every `write(2)` to a tmpfs file went through.
+* The rows "legacy" of the tables above can no longer be measured: compare two commits (`proctest bench`).
