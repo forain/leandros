@@ -22,6 +22,7 @@ extern "C" {
 fn task_exit_cleanup(pid: u32) {
     ipc::port::release_by_owner(pid);
     evdev_server::release_pid(pid);
+    vfs_server::mnt::callctx_exit(pid);
 }
 
 /// The main entry point for the kernel's init task.

@@ -475,8 +475,9 @@ impl fscore::InodeOps for ExtRw {
     fn unpin_inode(&self, ino: Ino) {
         fscore::FileOps::release(self, ino, Fh::default());
     }
-    fn setattr(&self, ino: Ino, a: &SetAttr, cx: &Cx) -> R<Attr> {
+    fn setattr(&self, ino: Ino, checked: &SetAttr, cx: &Cx) -> R<Attr> {
         let ino = num(ino)?;
+        let a = SetAttr { mask: checked.mask & !sa::IF_SAME, ..*checked };
         if a.mask & sa::SIZE != 0 {
             self.resize(ino, a.size)?;
         }
@@ -497,6 +498,11 @@ impl fscore::InodeOps for ExtRw {
             kill_caps: chown,
         };
         self.run(|st| {
+            // Never together with a size: `resize` above did nothing then.
+            if checked.mask & sa::IF_SAME != 0 {
+                let now = attr_of(st.fs.fs(), &st.fs.stat(ino)?);
+                if !checked.same(now.uid, now.gid, now.mode) { return Err(Error::Again); }
+            }
             if a.mask & !sa::SIZE != 0 {
                 let mut acl = None;
                 if let Some(m) = s.mode {

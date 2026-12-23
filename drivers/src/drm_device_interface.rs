@@ -7203,9 +7203,11 @@ impl DrmDeviceInterface {
             Some(n) => (3, n),
             None => ((cmd >> 30) & 3, ((cmd >> 16) & 0x3fff) as usize),
         };
-        if dir == 0 || size == 0 || arg == 0 || backend_takes_user_arg(cmd) {
+        if dir == 0 || size == 0 || backend_takes_user_arg(cmd) {
             return self.handle_ioctl_inner(cmd, arg, open_id);
         }
+        // Every command that gets here has an argument struct: no handler below sees a pointer that is not `kbuf`.
+        if arg == 0 { return Err(DriverError::Errno(14)); } // EFAULT
         // Linux drm_ioctl(): dispatch on the NR, copy min(user, kernel) bytes
         // in (rest zero-filled) and min(user, kernel) back out, so a struct
         // that grew in newer userspace (virtgpu RESOURCE_CREATE_BLOB 48 -> 56

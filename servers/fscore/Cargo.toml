@@ -24,6 +24,10 @@ sched  = { path = "../../sched", optional = true }
 
 # Host tests of the stateful parts need the kernel feature (the default).
 [[test]]
+name = "attr_race"
+required-features = ["kernel"]
+
+[[test]]
 name = "filemap"
 required-features = ["kernel"]
 [[test]]

@@ -162,6 +162,7 @@ impl InodeOps for RamFs {
         let mut i = self.inner.lock();
         let t = i.tick();
         let n = i.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !sa.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         if sa.mask & sa::SIZE != 0 {
             match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
             n.attr.size = sa.size;

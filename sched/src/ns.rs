@@ -338,7 +338,12 @@ pub fn owner_user(id: NsId) -> NsId { if id == 0 { 0 } else { OWNER_USER[id as u
 /// Create a mount namespace id owned by user namespace `owner_user`.
 pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
     if !quota_owner_ok(owner_user, 2) || !charge(2) { return Err(-28); }
-    for id in 1..NS_MAX {
+    // Ids go round: one that became free is used again as late as possible, so that a lookup that still has it finds no other
+    // namespace in its place.
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let start = NEXT.fetch_add(1, Relaxed);
+    for i in 0..NS_MAX - 1 {
+        let id = 1 + start.wrapping_add(i) % (NS_MAX - 1);
         if REFS[id].compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
             SLOT_KIND[id].store(2, Release);
             PARENT[id].store(0, Release);
@@ -413,6 +418,9 @@ pub fn reap(mut free: impl FnMut(NsId)) {
 
 /// True when a dead mount namespace awaits `reap`.
 pub fn has_zombies() -> bool { ZOMBIES.iter().any(|z| z.load(Relaxed) != 0) }
+
+/// Has the last reference to namespace `id` gone? Its data may stay until `reap`.
+pub fn is_dying(id: NsId) -> bool { REFS.get(id as usize).map_or(true, |r| r.load(Acquire) == DYING) }
 
 /// Number of parked (DYING) mount namespaces.
 pub fn dying_count() -> usize { (1..NS_MAX).filter(|&i| REFS[i].load(Relaxed) == DYING).count() }

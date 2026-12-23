@@ -445,9 +445,14 @@ impl fscore::InodeOps for F2fsFs {
     fn unpin_inode(&self, ino: Ino) { crate::unpin_inode(self.port, ino.0 as u32); }
     fn setattr(&self, ino: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> {
         let i = i32_of(ino)?;
-        let s = *s;
+        let mut s = *s;
         self.wr(cx.pid, |ms| {
             if nat_lookup(ms, i) == 0 { return Err(X_ESTALE); }
+            if s.mask & sa::IF_SAME != 0 {
+                let a = attr_of(ms, i)?;
+                if !s.same(a.uid, a.gid, a.mode) { return Err(fscore::EAGAIN); }
+                s.mask &= !sa::IF_SAME;
+            }
             // The set-id kill of a write (`CX_KILLPRIV`, only `Serve::kill_priv_g` sets it) is the kernel's own
             // change: no owner check, and only S_ISUID/S_ISGID of the live mode are ever cleared.
             if cx._rsvd & fscore::types::CX_KILLPRIV != 0 && s.mask == sa::MODE {
