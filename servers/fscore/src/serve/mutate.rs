@@ -94,12 +94,32 @@ impl Serve {
                 || at & ATTR_APPEND != 0 && match gate { ModGate::Write { append, pos } => !append && pos != v.attr.size, ModGate::Resize => true, _ => false };
             if bad { return Err(EPERM); }
         }
+        // The file capabilities go whoever writes (Linux `security_inode_killpriv`), the set-id bits unless with CAP_FSETID.
+        if v.attr.kind() == S_IFREG { self.drop_caps(ino)?; }
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }
         let kcx = Cx { _rsvd: cx._rsvd | crate::types::CX_KILLPRIV, ..*cx };
         let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, &kcx);
         self.drop_inode(ino);
         r.map(|_| ())
+    }
+    /// Remove the file capabilities of `ino`, which the caller holds (an open file, or `pin`): the one rule for a write, a
+    /// truncate and a change of owner on every filesystem with trait mutations. An inode seen without any is remembered, so
+    /// that the next write does not ask the filesystem (Linux S_NOSEC); not on a remote one, whose server changes them unseen.
+    fn drop_caps(&self, ino: u64) -> R<()> {
+        if self.nocap.has(ino) { return Ok(()); }
+        let g = self.nocap.gen(ino);
+        match self.fs.xattr_get(Ino(ino), XattrNs::Security, b"capability", &mut Vec::new()) {
+            Ok(_) => {
+                let r = self.fs.xattr_remove(Ino(ino), XattrNs::Security, b"capability");
+                self.drop_inode(ino);
+                match r { Err(e) if e != ENODATA => Err(e), _ => Ok(()) }
+            }
+            Err(e) => {
+                if (e == ENODATA || e == EOPNOTSUPP) && !self.info.features.has(FsFeatures::REMOTE) { self.nocap.put(ino, g); }
+                Ok(())
+            }
+        }
     }
     /// [`kill_priv`](Self::kill_priv) for callers without a `Host` (the direct data path); `now_ns`
     /// is the monotonic clock for the attribute cache.
@@ -426,28 +446,36 @@ impl Serve {
                 let mut m = 0;
                 if u != u32::MAX { m |= sa::UID; }
                 if g != u32::MAX { m |= sa::GID; }
-                if m == 0 { return Ok(0); }
-                if !self.noperm && !c.cap_inode(xattr::CAP_CHOWN, n.v.attr.uid, n.v.attr.gid) {
+                if m != 0 && !self.noperm && !c.cap_inode(xattr::CAP_CHOWN, n.v.attr.uid, n.v.attr.gid) {
                     let uid_ok = u == u32::MAX || u == n.v.attr.uid;
                     let gid_ok = g == u32::MAX || c.in_group(g) || g == n.v.attr.gid;
                     if !(c.euid == n.v.attr.uid && uid_ok && gid_ok) { return Err(Wr::E(EPERM)); }
                 }
-                // chown drops S_ISUID, and S_ISGID when group-executable (Linux chown_common), on non-directories.
+                // chown drops S_ISUID, and S_ISGID when group-executable (Linux chown_common), on non-directories. One that names
+                // no owner and no group too, for those who may change the mode; anyone else gets EPERM when there are such bits.
                 let mut mode = 0;
+                let mut kcx = *cx;
                 if !n.v.attr.is_dir() {
                     let cur = n.v.attr.mode & 0o7777;
                     let mut k = cur & 0o4000;
                     if cur & 0o2010 == 0o2010 { k |= 0o2000; }
+                    if m == 0 {
+                        let r = self.owner_or_root(c, &n);
+                        if r.is_err() { return if k != 0 { r.map(|_| 0) } else { Ok(0) }; }
+                        if n.v.attr.attributes & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 { return if k != 0 { Err(Wr::E(EPERM)) } else { Ok(0) }; }
+                        // (only the bits, from the mode the file has by then)
+                        kcx._rsvd |= crate::types::CX_KILLPRIV;
+                    }
                     if k != 0 { m |= sa::MODE; mode = cur & !k; }
                     // The file capabilities go too, and first: a failure in between leaves the old owner without them, never
                     // the new one with them (Linux `notify_change`).
-                    if self.fs.xattr_get(Ino(n.ino), XattrNs::Security, b"capability", &mut Vec::new()).is_ok() {
-                        let r = self.fs.xattr_remove(Ino(n.ino), XattrNs::Security, b"capability");
-                        self.drop_inode(n.ino);
-                        match r { Err(e) if e != ENODATA => return Err(Wr::E(e)), _ => {} }
+                    if !self.nocap.has(n.ino) {
+                        let _pin = self.pin(&n)?;
+                        self.drop_caps(n.ino)?;
                     }
                 }
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, cx)
+                if m == 0 { return Ok(0); }
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &kcx)
             })(),
             VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => (|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
@@ -504,7 +532,9 @@ impl Serve {
                         val = kb[..k].to_vec();
                     }
                     let _pin = self.pin(&n)?;
+                    if ns == XattrNs::Security { self.nocap.forget(n.ino); }
                     let r = self.fs.xattr_set(Ino(n.ino), ns, name, &val, a(4) as u32);
+                    if ns == XattrNs::Security { self.nocap.forget(n.ino); }
                     if r.is_ok() && idx == xattr::IDX_ACL_ACCESS { self.acl_drop_sgid(&n, c, cx) } else { r }
                 } else {
                     let _pin = self.pin(&n)?;

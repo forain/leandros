@@ -163,7 +163,7 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
-    fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, _cx: &fscore::Cx) -> R<Attr> {
+    fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, cx: &fscore::Cx) -> R<Attr> {
         // The caller's rights (ownership, CAP_FOWNER/CAP_CHOWN, the set-gid rule of chmod, write access for UTIME_NOW) are checked
         // by the generic serve layer before this call; the library applies the change and the set-id kill of a chown.
         use fscore::sa;
@@ -174,13 +174,15 @@ impl fscore::InodeOps for XfsFs {
         let now = kenv::realtime();
         let at = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32);
         let chown = sa.mask & (sa::UID | sa::GID) != 0;
+        // The bits that a call drops come from the file's present mode, not from the one the caller saw.
+        let drops = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && sa.mask == sa::MODE;
         let a = xfs_log::ops_ns::SetAttr {
-            mode: (sa.mask & sa::MODE != 0).then_some((sa.mode & 0o7777) as u16),
+            mode: (sa.mask & sa::MODE != 0 && !drops && !chown).then_some((sa.mode & 0o7777) as u16),
             uid: (sa.mask & sa::UID != 0).then_some(sa.uid),
             gid: (sa.mask & sa::GID != 0).then_some(sa.gid),
             atime: if sa.mask & sa::ATIME_NOW != 0 { Some(now) } else if sa.mask & sa::ATIME != 0 { Some(at(sa.atime_ns)) } else { None },
             mtime: if sa.mask & sa::MTIME_NOW != 0 { Some(now) } else if sa.mask & sa::MTIME != 0 { Some(at(sa.mtime_ns)) } else { None },
-            kill_suid: chown,
+            kill_suid: chown || drops,
             ..Default::default()
         };
         let cfg = xfs_log::ops_ns::NsCfg { read_only: false };
@@ -269,7 +271,18 @@ impl fscore::InodeOps for XfsFs {
         Ok(())
     }
     fn xattr_set(&self, _: Ino, _: XattrNs, _: &[u8], _: &[u8], _: u32) -> R<()> { Err(fscore::EROFS) }
-    fn xattr_remove(&self, _: Ino, _: XattrNs, _: &[u8]) -> R<()> { Err(fscore::EROFS) }
+    /// Only the file capabilities, for a change of the file by someone else; the rest is not part of this step.
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        let m = self.mount()?;
+        let Some(rw) = m.rw.as_ref().filter(|_| ns == XattrNs::Security && name == b"capability") else { return Err(fscore::EROFS) };
+        let cfg = xfs_log::ops_ns::NsCfg { read_only: false };
+        let now = kenv::realtime();
+        rw.with(|xl| {
+            let r = xfs_log::ops_ns::xattr_remove(xl, &cfg, ino.0, b"security.capability", now);
+            m.cache_forget(ino.0); // after an error too: a step before it may be committed
+            r
+        }).map_err(|e| Errno(-e))
+    }
     fn acl_codec(&self) -> fscore::AclCodec { fscore::AclCodec::SgiAcl }
 }
 

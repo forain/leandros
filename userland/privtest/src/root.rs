@@ -392,7 +392,7 @@ unsafe fn chown_as(how: usize, p: *const u8, uid: u32, gid: u32) -> i32 {
         _ => fchownat(-100, p, uid, gid, 0),
     }
 }
-unsafe fn setid_chown_cases_in(dir: &str, fs: &str, write_kills_cap: bool) {
+unsafe fn setid_chown_cases_in(dir: &str, fs: &str) {
     let f = bf!(128, "{}/privtest-ch.{}", dir, getpid());
     let fd = open(f.p(), O_CREAT | O_WRONLY | O_TRUNC, 0o600u32);
     if fd < 0 { skip(bf!(96, "setid_chown_{}", fs).s(), "cannot create the file"); return; }
@@ -416,22 +416,27 @@ unsafe fn setid_chown_cases_in(dir: &str, fs: &str, write_kills_cap: bool) {
     let n = bf!(96, "chown_keeps_content_{}", fs);
     check(n.s(), wrote && fd >= 0 && read(fd, b.as_mut_ptr() as *mut c_void, 8) == 4 && b[..4] == *b"body", "the content changed");
     if fd >= 0 { close(fd); }
-    if write_kills_cap {
-        // Whoever writes, root too.
-        let how = ["write", "ftruncate", "otrunc", "fallocate"];
-        for h in 0..4 {
-            let n = bf!(96, "{}_drops_filecap_{}", how[h], fs);
-            if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); continue; }
-            let fd = open(f.p(), O_WRONLY | if h == 2 { O_TRUNC } else { 0 });
-            let ok = fd >= 0 && match h {
-                0 => write(fd, b"x".as_ptr() as *const c_void, 1) == 1,
-                1 => ftruncate(fd, 0) == 0,
-                3 => fallocate(fd, 0, 0, 4096) == 0,
-                _ => true,
-            };
-            if fd >= 0 { close(fd); }
-            check(n.s(), ok && !has_filecap(f.p()), "the file capabilities survived");
-        }
+    // One that names no owner and no group drops them too.
+    let ok = chown(f.p(), 0, 0) == 0 && chmod(f.p(), 0o6755) == 0 && mode_of(f.p()) == 0o6755;
+    let n = bf!(96, "chown_of_nothing_drops_setid_{}", fs);
+    check(n.s(), ok && chown(f.p(), u32::MAX, u32::MAX) == 0 && mode_of(f.p()) == 0o755, "mode not 0755 after chown(-1, -1)");
+    let n = bf!(96, "chown_of_nothing_drops_filecap_{}", fs);
+    if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); }
+    else { check(n.s(), chown(f.p(), u32::MAX, u32::MAX) == 0 && !has_filecap(f.p()), "the file capabilities survived"); }
+    // Whoever writes, root too.
+    let how = ["write", "ftruncate", "otrunc", "fallocate"];
+    for h in 0..4 {
+        let n = bf!(96, "{}_drops_filecap_{}", how[h], fs);
+        if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); continue; }
+        let fd = open(f.p(), O_WRONLY | if h == 2 { O_TRUNC } else { 0 });
+        let ok = fd >= 0 && match h {
+            0 => write(fd, b"x".as_ptr() as *const c_void, 1) == 1,
+            1 => ftruncate(fd, 0) == 0,
+            3 => fallocate(fd, 0, 0, 4096) == 0,
+            _ => true,
+        };
+        if fd >= 0 { close(fd); }
+        check(n.s(), ok && !has_filecap(f.p()), "the file capabilities survived");
     }
     unlink(f.p());
     let d = bf!(128, "{}/privtest-chd.{}", dir, getpid());
@@ -442,8 +447,8 @@ unsafe fn setid_chown_cases_in(dir: &str, fs: &str, write_kills_cap: bool) {
 }
 unsafe fn root_setid_chown_cases() {
     if mkdir(b"/var/tmp\0".as_ptr(), 0o1777) == 0 { chmod(b"/var/tmp\0".as_ptr(), 0o1777); }
-    setid_chown_cases_in("/var/tmp", "disk", false);
-    setid_chown_cases_in("/tmp", "tmpfs", true);
+    setid_chown_cases_in("/var/tmp", "disk");
+    setid_chown_cases_in("/tmp", "tmpfs");
 }
 
 // ── chmod by a non-member of the file's group drops S_ISGID ─────────────────
