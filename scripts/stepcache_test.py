@@ -45,13 +45,17 @@ class Tree:
         self.write(ext + "/tools/clang", "#!/bin/sh\n", 0o755)
         self.write(ext + "/tools/ld.lld", "#!/bin/sh\necho lld 1\n", 0o755)
         self.write(ext + "/include/stdarg.h", "1\n")
-        self.write("app/Cargo.toml", '[package]\nname = "app"\n[dependencies]\ndep = { path = "../lib/dep" }\n')
+        self.write("app/Cargo.toml", '[package]\nname = "app"\n[dependencies]\ndep = { path = "../lib/dep" }\nlinked = { path = "crates/linked" }\n')
         self.write("app/Cargo.lock", "lock 1\n")
         self.write("app/src/main.rs", "fn main() {}\n")
         self.write("app/src/inc.h", "#define A 1\n")
         self.write("app/own/Cargo.toml", '[package]\nname = "own"\n')
         self.write("lib/dep/Cargo.toml", '[package]\nname = "dep"\n')
         self.write("lib/dep/src/lib.rs", "// dep\n")
+        self.write("lib/linked/Cargo.toml", '[package]\nname = "linked"\n')
+        self.write("lib/linked/src/lib.rs", "// linked\n")
+        os.makedirs(self.path("app/crates"))
+        os.symlink("../../lib/linked", self.path("app/crates/linked"))
         self.write("data/golden.txt", "golden\n")      # known only through the dep-info file
         self.write("extra/build.sh", "# extra\n")
         self.write("other/unrelated.txt", "x\n")
@@ -155,8 +159,9 @@ def rules(top):
         "source_same_size_and_time": older("app/src/main.rs"),
         "header": edit("app/src/inc.h"),
         "lock_file": edit("app/Cargo.lock"),
-        "manifest": edit("app/Cargo.toml", '[package]\nname = "app"\nversion = "2"\n[dependencies]\ndep = { path = "../lib/dep" }\n'),
+        "manifest": edit("app/Cargo.toml", '[package]\nname = "app"\nversion = "2"\n[dependencies]\ndep = { path = "../lib/dep" }\nlinked = { path = "crates/linked" }\n'),
         "path_dependency": edit("lib/dep/src/lib.rs"),
+        "path_dependency_behind_a_link": edit("lib/linked/src/lib.rs"),
         "new_source_file": edit("app/src/new.rs"),
         "removed_source_file": lambda: os.unlink(t.path("app/src/new.rs")),
         "mode_of_a_source": lambda: os.chmod(t.path("extra/build.sh"), 0o755),
