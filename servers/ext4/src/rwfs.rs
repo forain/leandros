@@ -379,6 +379,8 @@ impl ExtRw {
             let mut st = g.take()?;
             st.fs.set_caller(time(kenv::now_ns()), true);
             let r = st.fs.close();
+            // A closed writer takes no more changes either; that is only worth the message in `after` when something failed.
+            if r.is_ok() { self.dead.store(true, Ordering::Release); }
             self.after(&mut st);
             Some(r)
         });
