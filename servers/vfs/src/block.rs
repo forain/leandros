@@ -978,6 +978,17 @@ pub fn loop_take(name: &[u8]) -> Option<Result<LoopRef, isize>> {
     r.bind = l.gen;
     Some(Ok(r))
 }
+/// Would a mount of the loop device node `name` find a read-only device? None: it is no loop device with a file.
+pub fn loop_read_only(name: &[u8]) -> Option<bool> {
+    let b = synced();
+    let e = &b[find_name(&b, name)? as usize];
+    let n = match e.backing {
+        Backing::Loop(n) => n,
+        Backing::Part { parent, .. } => match b[parent as usize].backing { Backing::Loop(n) => n, _ => return None },
+        Backing::Disk(_) => return None,
+    };
+    LOOPS.lock()[n as usize].bound.then_some(e.ro)
+}
 /// How many [`LoopRef`]s there are of each loop device.
 static MOUNTED: [AtomicU32; MAX_LOOPS] = [const { AtomicU32::new(0) }; MAX_LOOPS];
 /// The binding under which an f2fs volume was mounted from the device (`loop_f2fs_ok`).

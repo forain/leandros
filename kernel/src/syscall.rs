@@ -13756,8 +13756,7 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
 
 /// Does a read-write mount of `source` as file system `ty` end with EROFS, because the type (without its `.rw=1`) or the
 /// device is only read? The volume is opened when the mount is attached, but a caller that wants to try again read-only
-/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards. (A read-only loop device is
-/// still found out about at the attach.)
+/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards.
 fn write_refused(ty: &str, source: Option<&str>) -> bool {
     use fscore::{FsType, FsTypeFlags};
     let (flags, can_rw) = match ty {
@@ -13775,7 +13774,9 @@ fn write_refused(ty: &str, source: Option<&str>) -> bool {
         }
     };
     if flags.has(FsTypeFlags::RDONLY_ONLY) && !(can_rw && fs_rw_allowed(ty)) { return true; }
-    source.and_then(|s| s.strip_prefix("/dev/")).and_then(drivers::blkdev::lookup_name).is_some_and(drivers::blkdev::read_only)
+    let Some(name) = source.and_then(|s| s.strip_prefix("/dev/")) else { return false };
+    // A loop device is a disk of the block layer only while it is mounted, so its node is asked.
+    vfs::block::loop_read_only(name.as_bytes()).unwrap_or_else(|| drivers::blkdev::lookup_name(name).is_some_and(drivers::blkdev::read_only))
 }
 
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
