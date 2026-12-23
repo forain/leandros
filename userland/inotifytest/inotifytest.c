@@ -1590,15 +1590,16 @@ static void t_fhandle_event(void)
             fd = (int)syscall(FH_OPEN, md, &h, O_RDONLY);
         }
     }
-    int e = errno;
+    int e = errno, opened = fd >= 0;
+    /* the file is gone with its last descriptor */
+    if (fd >= 0) close(fd);
     unlink(p);
     int na = m ? fid_drain(a, ga, 4) : 0;
     int gone = na == 2 && ga[0].r[0].gen == hf.gen && ga[1].mask == FAN_DELETE_SELF && ga[1].r[0].ino == hf.ino && ga[1].r[0].gen == hf.gen;
-    if (!(nh && m && dir && obj && fd >= 0 && gone))
+    if (!(nh && m && dir && obj && opened && gone))
         printf("  fhandle_event: nh=%d m=%d nb=%d dir=%d obj=%d fd=%d e=%d na=%d gen %u/%u\n", nh, m, nb, dir, obj, fd, e, na, hf.gen, na > 0 ? ga[na - 1].r[0].gen : 0);
     report("t_fhandle_event_generation", nh && m && dir && obj && gone);
-    report("t_fhandle_event_opens", fd >= 0);
-    if (fd >= 0) close(fd);
+    report("t_fhandle_event_opens", opened);
     if (md >= 0) close(md);
     if (a >= 0) close(a);
     if (b >= 0) close(b);
