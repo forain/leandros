@@ -4112,7 +4112,8 @@ pub fn ms_set_clear(ms: usize) -> (u8, u8) {
 }
 
 /// Which flags that only one mount of a volume has are in use in namespace 0. Bit 0 and 1: `MountEntry::mnt_ro` and
-/// `nosymfollow` of a mounted file system; bit 2: nosymfollow of a bind or alias mount. Every path lookup asks.
+/// `nosymfollow` of a mounted file system; bit 2: nosymfollow of a bind or alias mount. Every path lookup of the
+/// general path asks; the typed `op::open` and `op::stat` ask only at a link (`Host::links_checked`).
 static OWN_FLAGS: atomic::AtomicU8 = atomic::AtomicU8::new(0);
 #[inline]
 pub fn own_flags() -> u8 { OWN_FLAGS.load(atomic::Ordering::Relaxed) }
@@ -21877,6 +21878,7 @@ impl fscore::serve::Host for FscoreHost {
     fn strict_links(&self) -> bool { sched::strict_links() }
     // (Another namespace resolves the links before the file system sees the path.)
     fn links_may_cross(&self) -> bool { mnt::ns0::any() && sched::current_mntns() == 0 }
+    fn links_checked(&self) -> bool { own_flags() & 6 != 0 }
     fn link_leads(&self, full: &[u8], dir: &[u8], rest: &[u8]) -> Option<Vec<u8>> {
         let me = sched::current_pid();
         // The name of `dir` that the caller used, when it lies in an alias mount.
