@@ -67,6 +67,24 @@ impl SysRegTrap {
     }
 }
 
+/// What a stage-2 abort's fault status code (DFSC/IFSC) asks for (Linux `kvm_handle_guest_abort`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultClass {
+    /// Translation, access flag or permission fault: stage 2 (or MMIO emulation) resolves it.
+    Stage2,
+    /// External abort (also on a table walk) or address size fault: the guest gets an external abort.
+    External,
+    /// Anything else (TLB conflict, ...): the VM cannot go on.
+    Unsupported,
+}
+pub const fn fault_class(fsc: u8) -> FaultClass {
+    match fsc & 0x3f {
+        0x04..=0x0f => FaultClass::Stage2,
+        0x00..=0x03 | 0x10 | 0x12..=0x17 | 0x18 | 0x1b..=0x1f => FaultClass::External,
+        _ => FaultClass::Unsupported,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// WFI (`is_wfe` false) or WFE.

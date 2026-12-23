@@ -15,7 +15,10 @@ use kmod_abi::sys;
 #[inline(always)] pub fn monotonic_ns() -> u64 { unsafe { sys::kapi_monotonic_ns() } }
 #[inline(always)] pub fn realtime_ns() -> u64 { unsafe { sys::kapi_realtime_ns() } }
 #[inline(always)] pub fn preempt_check() { unsafe { sys::kapi_kvm_preempt_check() } }
-#[inline(always)] pub fn has_deliverable_signal() -> bool { unsafe { sys::kapi_kvm_has_signal() } }
+#[inline(always)] pub fn signal_pending() -> bool { unsafe { sys::kapi_kvm_has_signal() } }
+#[inline(always)] pub fn fatal_signal_pending() -> bool { unsafe { sys::kapi_kvm_fatal_signal() } }
+#[inline(always)] pub fn host_admin() -> bool { unsafe { sys::kapi_host_capable(21) } }
+#[inline(always)] pub fn must_finish(on: bool) { unsafe { sys::kapi_kvm_must_finish(on) } }
 #[inline(always)] pub unsafe fn cpu_id() -> usize { unsafe { sys::kapi_kvm_cpu_id() } }
 #[inline(always)] pub fn set_vcpu_in_guest(in_guest: bool) { unsafe { sys::kapi_kvm_set_vcpu_mode(in_guest) } }
 #[inline(always)] pub fn block_on_poll_prepare_masked(deadline_ns: u64, tag: u64) { unsafe { sys::kapi_kvm_block_prepare(deadline_ns, tag) } }
@@ -23,7 +26,7 @@ use kmod_abi::sys;
 #[inline(always)] pub fn block_on_poll_cancel() { unsafe { sys::kapi_kvm_block_cancel() } }
 #[inline(always)] pub fn wake_poll_tagged(tag: u64) { unsafe { sys::kapi_kvm_wake_tagged(tag) } }
 #[inline(always)] pub fn yield_now(reason: &str) { unsafe { sys::kapi_kvm_yield_now(reason.as_ptr(), reason.len()) } }
-#[inline(always)] pub fn prefault_user_page(hva: usize) { unsafe { sys::kapi_kvm_prefault(hva) } }
+#[inline(always)] pub fn prefault_user_page(hva: usize, write: bool) -> bool { unsafe { sys::kapi_kvm_prefault(hva, write) } }
 /// The kernel installs the kick hook (and, on aarch64, the GIC SGI/PPI handlers) itself: `f` is what it runs.
 #[inline(always)] pub fn set_kick_hook(_f: fn(usize)) { unsafe { sys::kapi_kvm_hook(owner(), 4, true) }; }
 #[inline(always)] pub fn irq_save() -> usize { unsafe { sys::kapi_kvm_irq_save() } }
@@ -122,6 +125,7 @@ pub mod x86 {
     pub fn ibpb_exit_count() -> u64 { unsafe { sys::kapi_kvm_x86_ibpb(owner(), 2, 0) } }
     pub fn kick(cpu: usize) { unsafe { sys::kapi_kvm_x86_kick(cpu) } }
     pub fn arm_deadline(ns: u64) { unsafe { sys::kapi_kvm_x86_arm_deadline(ns) } }
+    pub fn tsc_coherent() -> bool { unsafe { sys::kapi_kvm_x86_tsc_coherent() } }
     extern "C" fn abort_tramp(ctx: *mut u8) -> bool { let f = unsafe { &*(ctx as *const &dyn Fn() -> bool) }; f() }
     pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>) -> Result<RunOut, RunErr> {
         let mut o = MaybeUninit::<Result<RunOut, RunErr>>::uninit();
@@ -191,6 +195,7 @@ pub mod a64 {
     pub unsafe fn tlbi_ipa(vttbr: u64, ipa: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 1, vttbr, ipa, 0) } }
     pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 2, vttbr, ipa, len) } }
     pub unsafe fn tlbi_vmid(vttbr: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 3, vttbr, 0, 0) } }
+    pub unsafe fn tlbi_local_vcpu(vttbr: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 4, vttbr, 0, 0) } }
     pub fn bhb_init() -> ::kvm::bhb::Mitigation {
         let mut o = MaybeUninit::<::kvm::bhb::Mitigation>::uninit();
         unsafe { sys::kapi_kvm_a64_bhb_init(owner(), o.as_mut_ptr() as *mut u8); o.assume_init() }

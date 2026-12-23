@@ -81,6 +81,11 @@ one lookup. Config space is reached through:
   Every MCFG record is kept (segment, start and end bus) and a function's page is found per bus range with start-bus-relative offsets. `PciFunction` carries a **segment**:
   `scan()` returns segment 0 only, and `scan_extra_segments()` enumerates the other MCFG segments separately (no driver binds them yet), because the legacy-addressed free
   functions cannot reach another segment.
+- **Scan on x86_64**: every bus from 0 to 255. In a virtual machine whose ACPI tables have no `_BBN` object (bus 0 is
+  the only root bus) the scan and the early USB handoff visit only bus 0 and the buses the numbered bridges lead to: each
+  probe of an empty slot is two VM exits, about 16000 for the flat scan. The boot log then has `[PCI] one root bus: scanned
+  N of 256 buses`. A second root bus without `_BBN`, or with one only in a table that AML loads later, is not found that
+  way: `pci.scan=flat` probes every bus.
 - **aarch64**: the ECAM base from the device tree or ACPI; a config access to a bus beyond the ECAM window reads as absent instead of faulting. On `rpi5` it is zero (no ECAM): the
   BCM2712 root complex is brought up and link-trained by `brcmstb_pcie.rs` and RP1 sits behind it ([raspberry-pi-5.md](raspberry-pi-5.md#pcie-and-rp1)); scanning it
   as ECAM, as the very first bring-up did, produced asynchronous aborts that surfaced much later as an SError blamed on init

@@ -901,12 +901,8 @@ fn kernel_halt() -> ! {
 /// next to the decode. Needs mm::kva (ETR3 mapping).
 #[cfg(target_arch = "x86_64")]
 pub fn log_reset_cause() {
-    unsafe fn outl(p: u16, v: u32) { core::arch::asm!("out dx, eax", in("dx") p, in("eax") v, options(nomem, nostack)); }
-    unsafe fn inl(p: u16) -> u32 { let v: u32; core::arch::asm!("in eax, dx", in("dx") p, out("eax") v, options(nomem, nostack)); v }
     unsafe fn inw(p: u16) -> u16 { let v: u16; core::arch::asm!("in ax, dx", in("dx") p, out("ax") v, options(nomem, nostack)); v }
-    let rd = |reg: u32| -> u32 {
-        unsafe { outl(0xCF8, 0x8000_0000 | (0x1f << 11) | (2 << 8) | (reg & 0xFC)); inl(0xCFC) }
-    };
+    let rd = |reg: u8| unsafe { drivers::pci::pci_read_config_32(0, 0x1f, 2, reg) };
     let id = rd(0);
     if id & 0xFFFF != 0x8086 || id == 0xFFFF_FFFF {
         serial_print_str(&alloc::format!("[PMC] reset cause: no Intel PMC at 00:1f.2 (id {:#x})\n", id));

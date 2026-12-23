@@ -13,6 +13,7 @@ pub mod lr;
 pub mod redist;
 pub mod v2dist;
 
+pub use its::{ItsOps, VgicCell};
 use lr::{LrCodec, LrEntry, VgicHw, HCR_EN, HCR_UIE, MISR_EOI, MISR_U};
 
 pub const NR_SGI: u32 = 16;
@@ -172,7 +173,7 @@ impl Vgic {
         g
     }
 
-    /// Shrink to the number of vCPUs the VM really created (KVM_CREATE_DEVICE runs
+    /// Shrink to `n` vCPUs, the highest vCPU id the VM created plus one (KVM_CREATE_DEVICE runs
     /// before any vCPU exists, so the device starts at the maximum). Call before
     /// GRP_CTRL INIT; a no-op once `ready` or when `n` is not smaller.
     pub fn set_nr_vcpus(&mut self, n: usize) {
@@ -254,6 +255,9 @@ impl Vgic {
 
     /// Debug dump of one interrupt: (enabled, latch, line, active, edge).
     pub fn dbg_irq(&self, vcpu: usize, intid: u32) -> (bool, bool, bool, bool, bool) {
+        if vcpu >= self.nr_vcpus {
+            return (false, false, false, false, false);
+        }
         let i = self.irq(vcpu, intid);
         (i.enabled, i.latch, i.line, i.active, i.edge)
     }
@@ -338,6 +342,9 @@ impl Vgic {
 
     /// v3: ICC_SGI1R_EL1 value; v2: GICD_SGIR value.
     pub fn inject_sgi(&mut self, from: usize, val: u64) -> KickMask {
+        if from >= self.nr_vcpus {
+            return 0;
+        }
         let mut targets: u64 = 0;
         let sgi;
         match self.version {
@@ -383,6 +390,11 @@ impl Vgic {
 
     /// Load pending interrupts into `lrs` (one slot per hardware LR). Returns the ICH_HCR/GICH_HCR value.
     pub fn flush(&mut self, vcpu: usize, lrs: &mut [u64], codec: &dyn LrCodec) -> u64 {
+        // A vCPU the vGIC does not know (created after INIT sized it) has no interrupts.
+        if vcpu >= self.nr_vcpus {
+            lrs.fill(0);
+            return 0;
+        }
         let nr_lr = lrs.len();
         self.cpus[vcpu].lr_owner.resize(nr_lr, None);
         struct Cand {
@@ -465,6 +477,9 @@ impl Vgic {
 
     /// Read back the LRs after a guest run: un-list everything and write the guest's progress to the irq state.
     pub fn fold(&mut self, vcpu: usize, lrs: &[u64], elrsr: u64, codec: &dyn LrCodec) {
+        if vcpu >= self.nr_vcpus {
+            return;
+        }
         let n = lrs.len().min(self.cpus[vcpu].lr_owner.len());
         for slot in 0..n {
             let Some(o) = self.cpus[vcpu].lr_owner[slot].take() else { continue };

@@ -210,3 +210,13 @@ fn mcfg_two_extra_segments_enumerate_and_address_per_segment() {
     assert_eq!(function_key(1, 0x10, 0x08), 0x0001_1008);
     assert_eq!(function_key(0, 0x10, 0x08), 0x1008);
 }
+
+/// The x86 PCI scan looks for `_BBN` (an ACPI root bus other than bus 0) in the raw AML.
+#[test]
+fn aml_name_search() {
+    use boot::acpi::aml_names;
+    // Device (PC80) { Name (_BBN, 0x80) } as QEMU's expander bridge has it
+    assert!(aml_names(b"\x5b\x82\x0cPC80\x08_BBN\x0a\x80", b"_BBN"));
+    assert!(!aml_names(b"\x5b\x82\x0cPCI0\x08_UID\x00", b"_BBN"));
+    assert!(!aml_names(b"_BB", b"_BBN"));
+}

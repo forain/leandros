@@ -1169,6 +1169,10 @@ pub fn ending_signal_pending() -> bool {
     (1..=64u32).any(|s| set & (1u64 << (s - 1)) != 0 && l.signal_actions[s as usize - 1].handler == 0 && default_terminates(s))
 }
 
+/// [`fatal_signal_pending`] for loops that ask often: without any signal work it takes no lock. A SIGKILL sent to
+/// another thread alone (tkill) shows once that thread has acted on it.
+pub fn fatal_signal_pending_fast() -> bool { !super::current_sig_quiet() && fatal_signal_pending() }
+
 /// SIGCHLD to the parent of process `tgid` for a stop/continue, honouring
 /// the parent's SA_NOCLDSTOP. Runs with no locks held.
 pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::task::Pid,

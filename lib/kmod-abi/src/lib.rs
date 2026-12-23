@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub const KMOD_MAGIC: [u8; 8] = *b"LKMOD\0\0\x01";
-pub const KMOD_ABI_VERSION: u32 = 2;
+pub const KMOD_ABI_VERSION: u32 = 3;
 
 pub const EM_X86_64: u32 = 62;
 pub const EM_AARCH64: u32 = 183;
@@ -701,6 +701,8 @@ pub mod sys {
         pub fn kapi_kvm_tgid_of(pid: u32) -> u32;
         pub fn kapi_kvm_preempt_check();
         pub fn kapi_kvm_has_signal() -> bool;
+        pub fn kapi_kvm_fatal_signal() -> bool;
+        pub fn kapi_kvm_must_finish(on: bool);
         pub fn kapi_kvm_cpu_id() -> usize;
         pub fn kapi_kvm_set_vcpu_mode(in_guest: bool);
         pub fn kapi_kvm_block_prepare(deadline_ns: u64, tag: u64);
@@ -708,7 +710,7 @@ pub mod sys {
         pub fn kapi_kvm_block_cancel();
         pub fn kapi_kvm_wake_tagged(tag: u64);
         pub fn kapi_kvm_yield_now(reason: *const u8, len: usize);
-        pub fn kapi_kvm_prefault(hva: usize);
+        pub fn kapi_kvm_prefault(hva: usize, write: bool) -> bool;
         pub fn kapi_kvm_irq_save() -> usize;
         pub fn kapi_kvm_irq_restore(flags: usize);
         pub fn kapi_kvm_as_root(root: *mut usize) -> bool;
@@ -740,6 +742,8 @@ pub mod sys {
         pub fn kapi_kvm_x86_ibpb(owner: super::KmodId, op: u32, arg: u64) -> u64;
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_arm_deadline(ns: u64);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_tsc_coherent() -> bool;
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_kick(cpu: usize);
         #[cfg(target_arch = "x86_64")]

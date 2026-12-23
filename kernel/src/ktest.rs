@@ -2634,6 +2634,29 @@ fn t_pci() -> T {
         if f.read32(0) != legacy || f.vendor_id() != d.vendor_id || f.device_id() != d.device_id { ok_id = false; }
     }
     t.check(ok_id, "PciFunction::read32/16 agree with the legacy accessors on every function");
+    // Readers on all CPUs at once, through both interfaces: a pair of address and data accesses must not be torn (needs
+    // two CPUs to say anything).
+    {
+        let ids: Arc<Vec<(u8, u8, u8, u32)>> = Arc::new(devs.iter().filter(|d| d.segment == 0)
+            .map(|d| (d.bus, d.dev, d.func, d.vendor_id as u32 | (d.device_id as u32) << 16)).collect());
+        let (bad, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut ths = Vec::new();
+        for i in 0..4usize {
+            let (ids, bad, done) = (ids.clone(), bad.clone(), done.clone());
+            ths.extend(kthread::spawn("ktest-pci", move || {
+                for n in 0..4000usize {
+                    let (b, d, f, id) = ids[(i + n) % ids.len()];
+                    let v = if (i + n) % 2 == 0 { unsafe { pci::pci_read_config_32(b, d, f, 0) } } else { PciFunction::new(b, d, f).read32(0) };
+                    if v != id { bad.fetch_add(1, Ordering::AcqRel); }
+                    if n % 64 == 0 { kthread::cond_resched(); }
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        for th in &ths { th.join_timeout(30_000_000_000); }
+        t.check(ths.len() == 4 && done.load(Ordering::Acquire) == 4 && bad.load(Ordering::Acquire) == 0,
+            &format!("4 threads read config space at once: {} of 16000 reads wrong", bad.load(Ordering::Acquire)));
+    }
     // Capabilities of the first virtio device.
     if let Some(d) = devs.iter().find(|d| d.vendor_id == 0x1af4) {
         let f = d.function();
@@ -3659,9 +3682,11 @@ fn t_mkwrite() -> T {
     t.check(r.map_or(false, |r| a.install_file_fault(&r, &data, P as isize) == Fault::Handled) && !a.nocache_miss
         && a.virt_to_phys(va).is_some() && pc::dirty_in(key, key) == 0, "the read maps it read-only, clean");
     t.check(a.prefault_range(va, 8) == Some(va) && a.prefault_range_ro(va, 8).is_none(), "prefault for a kernel store hands it to the unlocked path");
+    t.check(a.page_ready(va, false) && !a.page_ready(va, true), "a clean file page is ready to read, not to write");
     t.check(!a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 0, "a locked kernel store is refused, not lost");
     let p = plan(&mut a, va);
     t.check(p.map_or(false, |p| a.finish_mkwrite(va, &p) == Fault::Handled) && a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 1, "after the call it goes through, page dirty");
+    t.check(a.page_ready(va, true), "and is ready to write");
 
     clean();
 
@@ -3762,6 +3787,39 @@ fn t_kvmmem() -> T {
     t.check(pe != 0 && mm::pageref::is_pinned(pe) && mm::pageref::get(pe) == 1, "pinned frame of an eager VMA survives unmap (only the pin holds it)");
     mm::vmm::unpin_user_page(pe);
     t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
+
+    // A write pin of a copy-on-write page without memory for the copy: refused. `pinmem` boots with kmem.failinj=1.
+    let ro = 0x7000_0000usize;
+    match mm::buddy::alloc(0) {
+        Some(f) if mm::kfail::ENABLED.load(Ordering::Relaxed) => {
+            let tg = sched::current_tgid() as u32;
+            mm::pageref::inc(f); // ours, as the file's; the first one goes to the mapping
+            t.check(as_.map_private_vmo_frames(ro, &[f], flags), "map a shared frame privately");
+            // Nothing but the pins until page allocations work again: a report may allocate.
+            let armed = mm::kfail::command(tg, b"pages").is_ok();
+            let w = as_.pin_user_page(ro, true);
+            let d = as_.pin_user_page_dma(ro, true);
+            let _ = mm::kfail::command(tg, b"0");
+            t.check(as_.page_ready(ro, false) && !as_.page_ready(ro, true), "the page is ready to read, not to write");
+            let r = as_.pin_user_page(ro, false);
+            t.check(armed, "page allocations failed meanwhile");
+            t.check(w.is_none() && d.is_none(), "write pin without memory for the copy is refused");
+            t.check(r == Some(f), "read pin takes the shared frame");
+            for p in [w, d, r].into_iter().flatten() { mm::vmm::unpin_user_page(p); }
+            let w = as_.pin_user_page(ro, true);
+            t.check(as_.page_ready(ro, true), "after the copy it is ready to write");
+            t.check(w.map_or(false, |p| p != f), "with memory the write pin gets a private copy");
+            t.check(mm::pageref::get(f) == 1, "the shared frame has only its owner left");
+            if let Some(p) = w {
+                t.check(as_.pin_user_page(ro, true) == Some(p), "a second write pin takes the same copy");
+                mm::vmm::unpin_user_page(p); mm::vmm::unpin_user_page(p);
+            }
+            as_.unmap_range(ro, 4096);
+            mm::pageref::unref_or_free(f, 0);
+        }
+        Some(f) => { mm::buddy::free(f, 0); say!("kvmmem: kmem.failinj=1 not set, the failed copy is not tested"); }
+        None => t.check(false, "a frame for the failed copy"),
+    }
 
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");

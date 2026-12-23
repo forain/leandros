@@ -1543,57 +1543,31 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     Some((out, id))
 }
 
-/// `vmo_acquire_frames` by VMO identity (`mremap` growing a tmpfs/memfd
-/// mapping, which has no descriptor at hand): the frames of pages
-/// `[off, off+len)` of the object `id`, one `pageref` reference each.
-/// None if the object is gone, is a dmabuf export that does not cover the
-/// range, or tmpfs is full.
-pub fn vmo_acquire_frames_by_id(id: u64, off: usize, len: usize) -> Option<alloc::vec::Vec<usize>> {
-    if id == 0 || len == 0 || off % 4096 != 0 { return None; }
-    let idx = vmo_id_slot(id);
-    let first = off / 4096;
-    let n = (len + 4095) / 4096;
-    let need_pages = first.checked_add(n)?;
-    let mut vmos = TMP_VMOS.lock();
-    let vmo = vmos.get_mut(idx)?.as_mut().filter(|v| v.id == id)?;
-    if vmo.borrowed && need_pages > vmo.pages.len() { return None; }
-    for p in first..need_pages {
-        if vmo.ensure_page(p, true).is_err() { return None; }
-    }
-    let mut out = alloc::vec::Vec::new();
-    if out.try_reserve_exact(n).is_err() { return None; }
-    for p in first..need_pages {
-        let phys = vmo.pages[p];
-        mm::pageref::inc(phys);
-        out.push(phys);
-    }
-    Some(out)
-}
-
 /// The page fault of a MAP_SHARED tmpfs/memfd mapping whose page a truncate
 /// or hole punch took away, or that was never touched (`mm::vmm::VmoPageFn`):
 /// the frames of object `id` holding bytes `off ..` into `out` (one page
 /// each, one `pageref` reference each, holes allocated zeroed), all under one
 /// lock round trip. Returns how many consecutive pages were acquired; the
-/// first one failing (past the object's current end: SIGBUS; gone; out of
-/// memory) gives 0, a later one just ends the batch (fault-around is best
-/// effort). So a file that grows back is seen again by its old mappings, as
+/// first one failing (past the object's current end: SIGBUS; gone; tmpfs
+/// full; out of memory) gives 0, a later one just ends the batch
+/// (fault-around is best effort). The flag tells a shortage of memory from
+/// the other reasons. So a file that grows back is seen again by its old mappings, as
 /// on Linux. Called with the address space unlocked.
-pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> usize {
-    if id == 0 { return 0; }
+pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
+    if id == 0 { return (0, false); }
     let idx = vmo_id_slot(id);
     let p0 = (off / 4096) as usize;
-    fn fill(vmo: &mut TmpVmo, p0: usize, off: u64, out: &mut [usize]) -> usize {
+    fn fill(vmo: &mut TmpVmo, p0: usize, off: u64, out: &mut [usize]) -> (usize, bool) {
         let end = ((vmo.len as u64) + 4095) & !4095;
         let mut n = 0;
         while n < out.len() {
             if off + (n as u64) * 4096 >= end { break; }
             match vmo.ensure_page(p0 + n, true) {
                 Ok(phys) => { mm::pageref::inc(phys); out[n] = phys; n += 1; }
-                Err(_) => break,
+                Err(e) => return (n, e == -12),
             }
         }
-        n
+        (n, false)
     }
     {
         let mut vmos = TMP_VMOS.lock();
@@ -1604,8 +1578,16 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> usize {
     let mut z = TMP_ZOMBIES.lock();
     match z.iter_mut().find(|v| v.id == id) {
         Some(vmo) => fill(vmo, p0, off, out),
-        None => 0,
+        None => (0, false),
     }
+}
+
+/// May a mapping of object `id` be grown to end at byte `end` of it (`mremap`)? Not past the last frame of a dma-buf:
+/// that never gets more. Every other object may grow later, its pages are found on first touch.
+pub fn vmo_may_map_to(id: u64, end: usize) -> bool {
+    let ok = |v: &TmpVmo| !v.borrowed || end.div_ceil(4096) <= v.pages.len();
+    if let Some(v) = TMP_VMOS.lock().get(vmo_id_slot(id)).and_then(|v| v.as_ref()).filter(|v| v.id == id) { return ok(v); }
+    TMP_ZOMBIES.lock().iter().find(|v| v.id == id).map_or(true, ok)
 }
 
 /// `/proc/<pid>/maps` name of the VMO `id` into `out` (its tmpfs path; a
@@ -9291,9 +9273,9 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         }
     }
     let mut sb = Sb { b: [0; 192], n: 0 };
-    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
+    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\npins {}\n",
         pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
-        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed), mm::pageref::pinned_total()));
     proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 

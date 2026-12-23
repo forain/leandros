@@ -57,3 +57,17 @@ fn rejects_bad_headers() {
     x.region[528 / 4] = 1; // reserved header byte
     assert_eq!(unpack(&x).unwrap_err(), XsaveErr::BadHeader);
 }
+
+#[test]
+fn images_the_host_cannot_load() {
+    use kvm::x86::cpuid::xcr0_valid;
+    assert!(loadable(0x1f80, 7, 0xffff, 7));
+    assert!(loadable(0x1fc0, 3, 0xffff, 0)); // DAZ
+    assert!(!loadable(0x1fc0, 3, 0, 0)); // a CPU without DAZ
+    assert!(!loadable(0x1_0000, 3, 0xffff, 7));
+    assert!(!loadable(0x1f80, 7, 0xffff, 3)); // AVX state, host without AVX
+    assert!(!loadable(0x1f80, 7, 0xffff, 0));
+    for (v, host, ok) in [(1u64, 7u64, true), (3, 7, true), (7, 7, true), (7, 3, false), (5, 7, false), (2, 7, false), (0, 7, false), (0xe7, 0xe7, false)] {
+        assert_eq!(xcr0_valid(v, host), ok, "{v:#x} on {host:#x}");
+    }
+}

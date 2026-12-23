@@ -4,7 +4,8 @@ use super::*;
 pub struct Device {
     pub vm: Arc<Vm>,
     pub ty: u32,
-    pub ops: Mutex<Box<dyn DeviceOps>>,
+    /// No lock around the calls: they copy from and to user memory. The device locks its own state.
+    pub ops: Box<dyn DeviceOps>,
 }
 
 pub(super) fn create(vm: &Arc<Vm>, pid: u32, arg: usize) -> isize {
@@ -17,7 +18,7 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, arg: usize) -> isize {
     if vm.has_vgic() != its { return if its { -19 } else { -17 }; } // EEXIST: one irqchip per VM; an ITS needs the GICv3 first
     let ops = match b.create(vm, cd.type_) { Ok(o) => o, Err(e) => return -(e as isize) };
     let id = next_serial();
-    let fd = install(pid, K_DEV, id, Obj::Dev(Arc::new(Device { vm: vm.clone(), ty: cd.type_, ops: Mutex::new(ops) })));
+    let fd = install(pid, K_DEV, id, Obj::Dev(Arc::new(Device { vm: vm.clone(), ty: cd.type_, ops })));
     if fd < 0 { return fd; }
     if !its { vm.vgic_dev.store(obj_id(K_DEV, id), Ordering::Release); }
     cd.fd = fd as u32;
@@ -34,6 +35,6 @@ pub(super) fn ioctl(d: &Arc<Device>, pid: u32, cmd: usize, arg: usize) -> isize 
         _ => return -25,
     };
     let mut a = match rd::<KvmDeviceAttr>(arg) { Ok(a) => a, Err(e) => return e };
-    if let Err(e) = d.ops.lock().attr(op, &mut a) { return -(e as isize); }
+    if let Err(e) = d.ops.attr(op, &mut a) { return -(e as isize); }
     0
 }
