@@ -212,9 +212,10 @@ greetd is staged by a hash of its source inputs: `greetd-lane/<arch>/<srchash>/{
 
 ## Limitations & open work
 
-- **cosmic-comp still runs as root in the greeter session.** With `seat=1` `leandros-seat` opens its
-  devices as it does for a user's session, so it does not need root for them any more, but
-  `greeter-launch` still expects to start as root.
+- **cosmic-comp runs as root in the greeter session by default.** With `seat=1 greeter=user` on the
+  kernel command line it does not: `leandros-seat` opens its devices as for a user's session, and
+  `/etc/profile` starts it through `greeter-launch --compositor`, which becomes the greeter's account
+  first. Without `seat=1`, or when the seat process did not start, `greeter=user` changes nothing.
 - **The greeter's own session is not recorded.** greetd's PAM session writes the
   utmpx/wtmp/lastlog records (line `greetd`) for the user's login only.
 - **Landmines recorded in the port** ([ports/greetd/README.md](../../ports/greetd/README.md#landmines)):

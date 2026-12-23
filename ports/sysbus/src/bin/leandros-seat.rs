@@ -12,7 +12,8 @@
 //! background.
 //!
 //! The protocol is seatd's (protocol.h of seatd 0.9), so Alpine's libseat works with it as ours does.
-//! Only processes of the same login with its user's rights, or root's, are served, one of them at a time. A device is an event node or a
+//! Only processes of the same login with its user's rights, or root's, are served, one of them at a time;
+//! in the greeter's login also those of the greeter's account. A device is an event node or a
 //! `card` node, and is opened only while the login's terminal is on screen. Input devices are revoked
 //! when another terminal comes on screen and when their client goes.
 //!
@@ -455,13 +456,25 @@ fn audit(pid: &str, what: &str) -> Option<u32> {
 struct Login {
     session: u32,
     uid: u32,
+    /// The greeter's account, where the login may be the greeter's: greetd starts that one as root, and
+    /// `greeter-launch --compositor` gives up root for this account.
+    greeter: Option<u32>,
+}
+
+/// The account of the login screen.
+const GREETER: &str = "cosmic-greeter";
+
+/// The uid of account `name` in the text of a passwd file. Not root's: that is no exception.
+fn uid_of(passwd: &str, name: &str) -> Option<u32> {
+    let line = passwd.lines().find(|l| l.split(':').next() == Some(name))?;
+    line.split(':').nth(2)?.parse().ok().filter(|&u| u != 0)
 }
 
 impl Login {
     /// Is a process of login `session` with the rights of `uid` served? One that became somebody else, by su for
     /// instance, is in the login still, but not its user's.
     fn serves(&self, session: Option<u32>, uid: u32) -> bool {
-        session == Some(self.session) && (uid == self.uid || uid == 0)
+        session == Some(self.session) && (uid == self.uid || uid == 0 || Some(uid) == self.greeter)
     }
 }
 
@@ -574,7 +587,10 @@ fn run(l: UnixListener, screen: std::fs::File, login: &Login, seat: &mut Seat<Li
 /// Everything that can fail before the login goes on.
 fn prepare(text: bool, vt: u32) -> io::Result<(UnixListener, std::fs::File, Login, String, Seat<Linux>)> {
     let own = |what| audit("self", what).ok_or_else(|| io::Error::other("no login session"));
-    let login = Login { session: own("sessionid")?, uid: own("loginuid")? };
+    let mut login = Login { session: own("sessionid")?, uid: own("loginuid")?, greeter: None };
+    if !text && login.uid == 0 {
+        login.greeter = uid_of(&std::fs::read_to_string("/etc/passwd")?, GREETER);
+    }
     if ended(LEADER) {
         return Err(io::Error::other("standard input names no living process"));
     }
@@ -889,13 +905,23 @@ mod tests {
 
     #[test]
     fn who_is_served() {
-        let user = Login { session: 7, uid: 1000 };
+        let user = Login { session: 7, uid: 1000, greeter: None };
         assert!(user.serves(Some(7), 1000) && user.serves(Some(7), 0));
         // Another user in the same login; the nobody of a uid without a place in this user namespace.
         for uid in [1, 990, 1001, 65534, u32::MAX] {
             assert!(!user.serves(Some(7), uid), "{uid}");
         }
         assert!(!user.serves(Some(8), 1000) && !user.serves(Some(8), 0) && !user.serves(None, 1000));
+        let greeter = Login { session: 7, uid: 0, greeter: Some(990) };
+        assert!(greeter.serves(Some(7), 0) && greeter.serves(Some(7), 990));
+        assert!(!greeter.serves(Some(7), 1000) && !greeter.serves(Some(8), 990));
+    }
+
+    #[test]
+    fn the_greeters_account() {
+        let f = "root:x:0:0::/root:/bin/sh\nxcosmic-greeter:x:5:5::/:/bin/sh\ncosmic-greeter:x:990:990::/home/g:/bin/false\n";
+        assert_eq!(uid_of(f, GREETER), Some(990));
+        assert_eq!((uid_of(f, "root"), uid_of(f, "nobody"), uid_of("cosmic-greeter:x\n", GREETER)), (None, None, None));
     }
 
     #[test]

@@ -53,10 +53,10 @@ this page is the explanation.
 - **PAM is Alpine's real Linux-PAM** ([login.md](login.md#real-linux-pam)) for greetd, `sudo`
   and `su`. greetd sessions are recorded in utmpx by `pam_open_session`/`pam_close_session`
   (line `greetd`); the greeter's own session is not recorded.
-- **The greeter's compositor runs as root.** In the user session every COSMIC process,
-  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root
-  (with `seat=1` `leandros-seat` opens its devices, but `greeter-launch` starts as root); only the
-  greeter client drops to uid 990. That is a recorded gap, not a design.
+- **The greeter's compositor runs as root by default.** In the user session every COSMIC process,
+  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root and only the
+  greeter client drops to uid 990, unless the kernel command line has `seat=1 greeter=user`
+  ([login.md](login.md#limitations--open-work)). That is a recorded gap, not a design.
 - **The privilege model is Linux's, with gaps.** Since the `perms` and `privcheck`
   work (2026-09-16, `e1ee68a`) path resolution, `AF_UNIX` connect, signals, mounts,
   credentials, scheduling, rlimits and device nodes follow Linux's rules (checked by

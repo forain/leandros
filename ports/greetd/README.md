@@ -95,8 +95,8 @@ the greeter session runs as root and keeps the greeter account's runtime dir.
   `source_profile` wrapper (`sh -c '. /etc/profile; ... exec <cmd>'`) is the only
   hook that can put the COSMIC render environment in front of a session command
   greetd did not choose. `data/profile` → `/etc/profile` carries it.
-- **`user = "root"`** — the compositor *is* the greeter session, and it must stay
-  root as long as its kiosk child `greeter-launch` starts as root.
+- **`user = "root"`** — the compositor *is* the greeter session, and it opens
+  its own devices unless the session has a seat process.
   Only the greeter client drops privileges, inside a launcher that replaces the
   greeter half of `default_session.command` when it lands.
 
@@ -192,9 +192,10 @@ it, reads its uid back to prove the drop happened, and `execve`s
 would otherwise offer the greeter's account as a login choice; the `/bin/false`
 shell excludes it a second, independent way.
 
-**What still runs as root, and why:** cosmic-comp. `leandros-seat` opens its
-devices, but its child `greeter-launch` needs root to become the greeter's
-account. greetd's
+**What still runs as root, and why:** cosmic-comp, because it opens its own
+devices. With `seat=1 greeter=user` on the kernel command line `leandros-seat`
+opens them, and `/etc/profile` execs `greeter-launch --compositor cosmic-comp ...`,
+which gives up root before the compositor starts. greetd's
 `default_session.user` cannot express this — it applies to the whole session
 command — which is why the boundary is a separate binary rather than a config
 line.
