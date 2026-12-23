@@ -207,6 +207,19 @@ pub const SOCK_SEQPACKET: usize = 5;
 /// AF_UNIX SOCK_DGRAM socket gets EOPNOTSUPP.
 const EOPNOTSUPP: i32 = 95;
 
+/// TCP options that are refused: attaching an upper layer protocol, and per-segment authentication.
+const TCP_MD5SIG: usize = 14;
+const TCP_ULP: usize = 31;
+const TCP_MD5SIG_EXT: usize = 32;
+const TCP_AO_ADD_KEY: usize = 38;
+const TCP_AO_DEL_KEY: usize = 39;
+const TCP_AO_INFO: usize = 40;
+const SOL_TLS: usize = 282;
+const IP_IPSEC_POLICY: usize = 16;
+const IP_XFRM_POLICY: usize = 17;
+const IPV6_IPSEC_POLICY: usize = 34;
+const IPV6_XFRM_POLICY: usize = 35;
+
 pub const IPPROTO_ICMP: usize = 1;
 pub const IPPROTO_ICMPV6: usize = 58;
 /// Level 58 (SOL_ICMPV6) option: the 256-bit block mask of a raw ICMPv6 socket.
@@ -8759,8 +8772,9 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
 /// Everything else keeps answering success. Unlike getsockopt (where a bogus
 /// success makes the caller read an unwritten buffer — the zbus SO_PEERPIDFD
 /// trap), a setsockopt that quietly ignores an option it does not implement
-/// only loses a tuning knob, and turning those into ENOPROTOOPT would be an
-/// unrelated behaviour change.
+/// only loses a tuning knob. The exceptions are options whose caller relies on
+/// the effect (TCP_ULP and the TLS level, segment authentication, IPsec
+/// policies): they answer as a Linux built without the feature.
 fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                      optval_ptr: usize, optlen: usize) -> Message {
     // Netlink: group membership is honoured, buffer sizes and the like are accepted and ignored.
@@ -8919,6 +8933,10 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                     _ => return err_reply(-22),
                 }
             }
+            // No upper layer protocol is registered: as Linux, ENOENT for any name.
+            TCP_ULP => return err_reply(if optlen < 1 { -22 } else { -2 }),
+            // Per-segment authentication is not built in (Linux without TCP_MD5SIG / TCP_AO).
+            TCP_MD5SIG | TCP_MD5SIG_EXT | TCP_AO_ADD_KEY | TCP_AO_DEL_KEY | TCP_AO_INFO => return err_reply(-ENOPROTOOPT),
             // Any other TCP option on a TCP socket stays an accepted no-op.
             _ => return ok_reply(),
         }
@@ -8943,7 +8961,18 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         }
         return ok_reply();
     }
+    // The TLS level exists only once a socket has the "tls" protocol attached, which none can have here.
+    if level == SOL_TLS {
+        let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+        return no_proto_opt(&e);
+    }
     ok_reply()
+}
+
+/// The answer to a protocol option (any level but SOL_SOCKET) nobody knows: an
+/// AF_UNIX socket has no protocol setsockopt at all.
+fn no_proto_opt(e: &SockEntry) -> Message {
+    err_reply(if e.domain as usize == AF_UNIX { -EOPNOTSUPP } else { -ENOPROTOOPT })
 }
 
 /// SO_SNDTIMEO (`send`) or SO_RCVTIMEO of socket `fd` in nanoseconds, 0 for
@@ -8970,6 +8999,7 @@ fn sock_entry(pid: u32, fd: usize) -> Option<SockEntry> {
 /// fields with their IPv4 twins: an AF_INET6 socket uses one set.
 fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen: usize) -> Message {
     let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+    if matches!(optname, IPV6_IPSEC_POLICY | IPV6_XFRM_POLICY) { return no_proto_opt(&e); } // no IPsec (Linux without XFRM)
     if e.domain as usize != AF_INET6 { return if optname == IPV6_V6ONLY { err_reply(-ENOPROTOOPT) } else { ok_reply() }; }
     match optname {
         MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | MCAST_JOIN_SOURCE_GROUP | MCAST_LEAVE_SOURCE_GROUP
@@ -9065,6 +9095,7 @@ fn icmp6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optl
 
 fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen: usize) -> Message {
     let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+    if matches!(optname, IP_IPSEC_POLICY | IP_XFRM_POLICY) { return no_proto_opt(&e); } // no IPsec (Linux without XFRM)
     if e.domain as usize != AF_INET { return ok_reply(); }
     // Most IP options take an int, or a single byte (Linux: optlen 1..3).
     let int_val = || -> Result<i32, i32> {
@@ -9561,6 +9592,12 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             if optval_ptr != 0 && !wr_user(optval_ptr, a) { return err_reply(-14); }
             if optlen_ptr != 0 && !wr_user(optlen_ptr, 4u32) { return err_reply(-14); }
             return ok_reply();
+        }
+        // TCP_ULP with no protocol attached: an empty name, as Linux.
+        if level == IPPROTO_TCP && optname == TCP_ULP && is_tcp_entry(&e) {
+            let Some(len) = sched::uaccess::read_user::<i32>(optlen_ptr) else { return err_reply(-14) };
+            if len < 0 { return err_reply(-22); }
+            return if wr_user(optlen_ptr, 0u32) { ok_reply() } else { err_reply(-14) };
         }
         // TCP_INFO: Linux's `struct tcp_info` prefix (104 bytes: through
         // total_retrans). Only the state and a few plausible constants are

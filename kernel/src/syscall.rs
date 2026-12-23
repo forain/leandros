@@ -4846,6 +4846,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
     const PR_CAP_AMBIENT: usize = 47;
+    const PR_SET_SYSCALL_USER_DISPATCH: usize = 59;
     match option {
         PR_GET_KEEPCAPS => sched::caps::keepcaps(),
         PR_SET_KEEPCAPS => sched::caps::set_keepcaps(arg2),
@@ -4915,6 +4916,8 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         // real one, so its page_size() was 0 and bottom showed every
         // process's memory as 0 B. On EINVAL it reads /proc/self/auxv.
         PR_GET_AUXV => -22,
+        // Not implemented: EINVAL, as Linux on an architecture without it.
+        PR_SET_SYSCALL_USER_DISPATCH => -22,
         // Accepted silently before set-ID exec existed; now that execve can
         // grant privileges it has to be honoured (exec_setid). Linux: only
         // the value 1 with the remaining arguments zero, and never unset.
@@ -6531,6 +6534,9 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    // Advice with an effect the caller relies on, which this kernel does not have: EINVAL, as a
+    // Linux that does not know it. REMOVE, WIPEONFORK/KEEPONFORK, POPULATE_READ/WRITE, GUARD_INSTALL/REMOVE.
+    if matches!(advice, 9 | 18 | 19 | 22 | 23 | 102 | 103) { return -22; }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
