@@ -1116,14 +1116,17 @@ impl Serve {
     /// A conditional (fill) insert also never overwrites a live entry for the key: whatever is there was put
     /// by a mutator (create, unlink, invalidation + seed) or a newer fill, and is at least as fresh as ours.
     fn dput_if(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
+        self.dput_x(parent, name, (ino, gen), neg, expires, epoch, seq, None)
+    }
+    /// `made`: nothing is inserted when that count of the name's shard has moved, checked under the bucket lock too.
+    fn dput_x(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>, made: Option<u64>) {
         self.cgen.fetch_add(1, SeqCst);
-        self.dput_in(parent, name, (ino, gen), neg, expires, epoch, seq, None);
+        self.dput_in(parent, name, (ino, gen), neg, expires, epoch, seq, made);
         // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
         // dentry (e.g. a negative one a create just replaced) and must not survive it.
         self.cgen.fetch_add(1, SeqCst);
     }
-    /// `dput_if` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`). `made`: nothing is inserted when that count
-    /// of the name's shard has moved, checked under the bucket lock too.
+    /// `dput_x` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
     fn dput_in(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>, made: Option<u64>) {
         // The name exists: negative per-CPU entries end, before and after for the same reason as `cgen`.
         let pg = if neg { None } else { Some(&self.pgen[fnv(parent, name) % GSH]) };
