@@ -127,6 +127,12 @@ pub fn prune() {
     drop(dead); // the references drop with no netlink lock held
 }
 
+/// The last holder of description `ofd`, a netlink socket's, closed it. No net lock held.
+pub fn closed(ofd: u32) {
+    let gone = NL.lock().remove(&ofd);
+    drop(gone); // as in `prune`
+}
+
 /// The description of `fd` when it is a netlink socket.
 pub fn of(pid: u32, fd: usize) -> Option<u32> {
     if NL_EVER.load(Ordering::Acquire) == 0 { return None; }

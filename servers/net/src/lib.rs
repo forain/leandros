@@ -1652,73 +1652,31 @@ impl SockOpts {
                                  recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
 }
 
-/// Rows for live descriptions with a non-default `SockOpts`. Leaf lock: taken
-/// under SOCK_TABLES and a stack lock, takes only `vfs::ofd`'s leaf lock.
-static SOCK_OPTS: Mutex<alloc::collections::BTreeMap<u32, SockOpts>> =
-    Mutex::new(alloc::collections::BTreeMap::new());
-
-/// Lock-free front of `SOCK_OPTS`: 1024 buckets keyed by a hash of the description id.
-/// `cnt` is the number of rows in the bucket (0 = default options, no lock), and
-/// `slot` is a seqlock copy of the row inserted last (valid while `key` matches).
-/// Writers hold the `SOCK_OPTS` mutex, so there is one writer at a time; readers
-/// retry when `seq` changed or is odd. Anything not served here falls back to the map.
-struct OptSlot {
-    seq: core::sync::atomic::AtomicU32,
-    key: core::sync::atomic::AtomicU32,
-    cnt: core::sync::atomic::AtomicU32,
-    val: core::cell::UnsafeCell<SockOpts>,
-}
-unsafe impl Sync for OptSlot {}
-const OPT_BUCKETS: usize = 1024;
-#[allow(clippy::declare_interior_mutable_const)]
-const OPT_SLOT_INIT: OptSlot = OptSlot {
-    seq: core::sync::atomic::AtomicU32::new(0), key: core::sync::atomic::AtomicU32::new(0),
-    cnt: core::sync::atomic::AtomicU32::new(0), val: core::cell::UnsafeCell::new(SockOpts::DEFAULT),
-};
-static OPT_SLOTS: [OptSlot; OPT_BUCKETS] = [OPT_SLOT_INIT; OPT_BUCKETS];
+/// The rows of descriptions with a non-default `SockOpts`.
+static SOCK_OPTS: optrows::Rows<SockOpts> = optrows::Rows::new(SockOpts::DEFAULT);
 
 #[inline]
-fn opt_bucket(ofd: u32) -> usize { (ofd.wrapping_mul(0x9E37_79B1) >> 22) as usize & (OPT_BUCKETS - 1) }
+fn sock_opts(ofd: u32) -> SockOpts { SOCK_OPTS.get(ofd) }
 
-/// Under the `SOCK_OPTS` lock: row for `ofd` removed (`None`) or stored.
-fn opt_slot_update(ofd: u32, row: Option<SockOpts>, removed_rows: u32, inserted_new: bool) {
-    use core::sync::atomic::Ordering::*;
-    let b = &OPT_SLOTS[opt_bucket(ofd)];
-    match row {
-        Some(o) => {
-            if inserted_new { b.cnt.fetch_add(1, Release); }
-            let q = b.seq.load(Relaxed);
-            b.seq.store(q.wrapping_add(1), Release);
-            core::sync::atomic::fence(Release);
-            b.key.store(ofd, Relaxed);
-            unsafe { core::ptr::write_volatile(b.val.get(), o); }
-            b.seq.store(q.wrapping_add(2), Release);
-        }
-        None => {
-            if removed_rows != 0 { b.cnt.fetch_sub(removed_rows, Release); }
-            if b.key.load(Relaxed) == ofd {
-                let q = b.seq.load(Relaxed);
-                b.seq.store(q.wrapping_add(2), Release);
-                b.key.store(0, Release);
-            }
-        }
-    }
+/// The description of a new socket, with the default options.
+fn new_ofd() -> u32 {
+    let id = vfs::ofd::alloc();
+    SOCK_OPTS.forget(id);
+    id
 }
 
-fn sock_opts(ofd: u32) -> SockOpts {
-    use core::sync::atomic::Ordering::*;
-    if ofd == 0 { return SockOpts::DEFAULT; }
-    let b = &OPT_SLOTS[opt_bucket(ofd)];
-    if b.cnt.load(Acquire) == 0 { return SockOpts::DEFAULT; }
-    for _ in 0..4 {
-        let q = b.seq.load(Acquire);
-        if q & 1 != 0 { break; }
-        if b.key.load(Relaxed) != ofd { break; }
-        let v = unsafe { core::ptr::read_volatile(b.val.get()) };
-        core::sync::atomic::fence(Acquire);
-        if b.seq.load(Relaxed) == q && b.key.load(Relaxed) == ofd { return v; }
-    }
-    SOCK_OPTS.lock().get(&ofd).copied().unwrap_or(SockOpts::DEFAULT)
+/// A holder's reference to description `ofd` of a socket of `domain`, which is not an inet one, goes. No net lock held.
+fn ofd_put(ofd: u32, domain: u8) {
+    let (last, hook) = vfs::ofd::put_deferred(ofd);
+    if last { ofd_gone(ofd, domain); }
+    if hook { vfs::ofd::release(ofd); }
+    packet::closed(ofd);
+}
+
+/// Description `ofd` is gone, and with it what is kept by its id. No net lock held.
+fn ofd_gone(ofd: u32, domain: u8) {
+    SOCK_OPTS.forget(ofd);
+    if domain as usize == AF_NETLINK { nlsock::closed(ofd); }
 }
 
 /// The SO_SNDBUF an AF_UNIX datagram sender on `ofd` is bounded by.
@@ -1727,43 +1685,13 @@ fn unix_sndbuf(ofd: u32) -> usize {
 }
 
 /// Record `o` for description `ofd` (0 = no description: nothing to key by,
-/// so the options are applied but not remembered). A new row first drops the
-/// rows of descriptions that have died, which bounds the map by the live
-/// sockets that set an option; ids carry a generation, so a dead row can
-/// never be mistaken for a new socket's. The shutdown bits stay as they are
-/// (`set_shut`): the caller read its copy before, and a shutdown() since then
-/// must not be undone.
-fn set_sock_opts(ofd: u32, o: SockOpts) {
-    if ofd == 0 { return; }
-    let mut m = SOCK_OPTS.lock();
-    let shut = m.get(&ofd).map_or(0, |r| r.shut);
-    put_sock_opts(&mut m, ofd, SockOpts { shut, ..o });
-}
+/// so the options are applied but not remembered). The shutdown bits stay as
+/// they are (`set_shut`): the caller read its copy before, and a shutdown()
+/// since then must not be undone.
+fn set_sock_opts(ofd: u32, o: SockOpts) { SOCK_OPTS.update(ofd, |old| SockOpts { shut: old.shut, ..o }); }
 
 /// Change the shutdown bits of description `ofd`: `f` of the old ones.
-fn set_shut(ofd: u32, f: impl FnOnce(u8) -> u8) {
-    if ofd == 0 { return; }
-    let mut m = SOCK_OPTS.lock();
-    let o = m.get(&ofd).copied().unwrap_or(SockOpts::DEFAULT);
-    let shut = f(o.shut);
-    if shut != o.shut { put_sock_opts(&mut m, ofd, SockOpts { shut, ..o }); }
-}
-
-fn put_sock_opts(m: &mut alloc::collections::BTreeMap<u32, SockOpts>, ofd: u32, o: SockOpts) {
-    if o == SockOpts::DEFAULT {
-        if m.remove(&ofd).is_some() { opt_slot_update(ofd, None, 1, false); }
-        return;
-    }
-    // Only when the map has doubled since the last time, or each new row would
-    // look at all others.
-    static SWEEP_AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(64);
-    if m.len() >= SWEEP_AT.load(Ordering::Relaxed) && !m.contains_key(&ofd) {
-        m.retain(|&k, _| { let live = vfs::ofd::live(k); if !live { opt_slot_update(k, None, 1, false); } live });
-        SWEEP_AT.store((m.len() * 2).max(64), Ordering::Relaxed);
-    }
-    let new_row = m.insert(ofd, o).is_none();
-    opt_slot_update(ofd, Some(o), 0, new_row);
-}
+fn set_shut(ofd: u32, f: impl FnOnce(u8) -> u8) { SOCK_OPTS.update(ofd, |o| SockOpts { shut: f(o.shut), ..o }); }
 
 /// Push `o` into a TCP socket. Keepalive is Linux's (the vendored smoltcp's
 /// `set_keep_alive_probes`, see servers/net/vendor/smoltcp/LEANDROS-PATCH.md):
@@ -2097,7 +2025,7 @@ fn inet_refresh(tbls: &SockTables, e: &mut SockEntry) {
 /// released: the state to tear down if it was the last holder, and whether
 /// the description's release hook must run.
 #[must_use]
-struct InetPut { ofd: u32, release: Option<(SockState, u8)>, hook: bool, last: bool, reset: bool }
+struct InetPut { ofd: u32, domain: u8, release: Option<(SockState, u8)>, hook: bool, last: bool, reset: bool }
 
 /// Drop one holder's reference to the inet socket `e` names (its table entry
 /// or in-flight copy is already gone). Called with SOCK_TABLES held, which is
@@ -2112,7 +2040,7 @@ fn inet_put(tbls: &mut SockTables, e: &SockEntry) -> InetPut {
         if let Some(sh) = tbls.inet.remove(&e.ofd) { sh.apply(&mut cur); }
         if is_inet_state(&cur.state) { release = Some((cur.state, cur.sock_type)); }
     }
-    InetPut { ofd: e.ofd, release, hook, last, reset: o.linger && o.linger_s == 0 }
+    InetPut { ofd: e.ofd, domain: e.domain, release, hook, last, reset: o.linger && o.linger_s == 0 }
 }
 
 /// The rest of `inet_put`, with no net lock held. `park`: see
@@ -2120,7 +2048,10 @@ fn inet_put(tbls: &mut SockTables, e: &SockEntry) -> InetPut {
 fn inet_put_finish(p: InetPut, park: bool) {
     // Its multicast groups are left (Linux ip_mc_drop_socket), also for a
     // socket that joined before it was ever bound.
-    if p.last { mcast::release(p.ofd); }
+    if p.last {
+        mcast::release(p.ofd);
+        ofd_gone(p.ofd, p.domain);
+    }
     if let Some((state, ty)) = p.release {
         // A wildcard UDP server's mirrors go with it (`udpany`).
         if let (SockState::InetConnected { sid, .. }, true) = (state, ty == SOCK_DGRAM as u8) {
@@ -3071,7 +3002,7 @@ fn xfer_release(x: XferFd) {
                 // `xfer_export` admits no other reference-holding state.
                 _ => {}
             }
-            vfs::ofd::put(entry.ofd);
+            ofd_put(entry.ofd, entry.domain);
         }
     }
 }
@@ -4464,6 +4395,7 @@ mod listen;
 mod sockfree;
 mod resetq;
 mod tcplimit;
+mod optrows;
 mod unixdg;
 mod rxcheck;
 pub mod rxpolicy;
@@ -5634,7 +5566,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
         cloexec:    sock_type & 0x80000 != 0, // SOCK_CLOEXEC
         nonblock:   sock_type & 0x800 != 0,    // SOCK_NONBLOCK
         reuseaddr:  false,                     // set by setsockopt, before bind
-        ofd:        vfs::ofd::alloc(),
+        ofd:        new_ofd(),
         hidden:     false,
         closing:    false,
         connecting: false,
@@ -6156,7 +6088,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     // An accepted socket is never bind()ed, so the flag has no
                     // consumer on it.
                     reuseaddr: false,
-                    ofd: vfs::ofd::alloc(),
+                    ofd: new_ofd(),
                     hidden: false,
                     closing: false,
                     connecting: false,
@@ -6258,7 +6190,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         cloexec:    acc_cloexec,
                         nonblock:   acc_nonblock,
                         reuseaddr:  false,
-                        ofd:        vfs::ofd::alloc(),
+                        ofd:        new_ofd(),
                         hidden:     false,
                         closing:    false,
                         ns:         sched::ns::NsRef::get(lnetns),
@@ -7025,9 +6957,9 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize, protocol: usize)
     tbl.socks[slot_b] = SockEntry {
         state: SockState::UnixConnected { conn_idx, is_a: false },
         in_use: true, bound_port: 0, domain: AF_UNIX as u8, sock_type: sock_type as u8,
-        cloexec, nonblock, reuseaddr: false, ofd: vfs::ofd::alloc(), hidden: false, closing: false, connecting: false, ns: sched::ns::NsRef::get(sched::ns::netns_of(pid)),
+        cloexec, nonblock, reuseaddr: false, ofd: new_ofd(), hidden: false, closing: false, connecting: false, ns: sched::ns::NsRef::get(sched::ns::netns_of(pid)),
     };
-    tbl.socks[slot_a].ofd = vfs::ofd::alloc();
+    tbl.socks[slot_a].ofd = new_ofd();
     drop(tbls);
     val_reply((slot_a + SOCK_FD_BASE) as u64 | ((slot_b + SOCK_FD_BASE) as u64) << 32)
 }
@@ -11314,7 +11246,7 @@ fn close_key(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> Message {
     match removed {
         // A reference just went away, so a cycle of in-flight sockets may now
         // be unreachable.
-        Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::closed(ofd); unix_gc(); }
+        Some(Closed::Plain(ofd, domain)) => { ofd_put(ofd, domain); unix_gc(); }
         Some(Closed::Inet(p)) => inet_put_finish(p, true),
         None => {}
     }
@@ -11324,7 +11256,7 @@ fn close_key(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> Message {
 /// What `close_entry` leaves its caller: the description reference of an
 /// ordinary entry to put, or an inet socket's put, already counted under
 /// SOCK_TABLES, to finish.
-enum Closed { Plain(u32), Inet(InetPut) }
+enum Closed { Plain(u32, u8), Inet(InetPut) }
 
 /// Remove `sockfd` from table `key()` and drop this holder's reference on
 /// the object (None: EBADF, or a running call still holds it and will do it).
@@ -11438,7 +11370,7 @@ fn close_entry(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> (Message
         }
         _ => { tbl.socks[slot] = SockEntry::empty(); }
     }
-    (ok_reply(), Some(Closed::Plain(entry.ofd)))
+    (ok_reply(), Some(Closed::Plain(entry.ofd, entry.domain)))
 }
 
 /// Exact key of "end `is_a` of `conn` became readable" (`poll_class::UNIX_RD`).
@@ -11750,7 +11682,7 @@ fn handle_close_all(pid: u32) -> bool {
         }
         any = true;
         match close_entry(|| pid, slot + SOCK_FD_BASE, Close::Exit).1 {
-            Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::closed(ofd); }
+            Some(Closed::Plain(ofd, domain)) => ofd_put(ofd, domain),
             // Process exit parks no TIME_WAIT port.
             Some(Closed::Inet(p)) => { had_inet = true; inet_put_finish(p, false); }
             None => {}

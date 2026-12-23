@@ -6,10 +6,11 @@
 //!
 //! `foreign`: threads of one process call with a buffer whose pages have to be faulted in while a sibling closes both
 //! ends; other processes keep making connections and look for bytes they never sent, or miss some of theirs.
+//! `fresh`: a new socket begins with the default options, however many were made before it.
 //! The other cases need no luck: the call is blocked when the descriptor is closed.
 //!
 //!   sockrace                all cases
-//!   sockrace -c CASE [SECS] one case (`foreign` for SECS per call kind, default 4)
+//!   sockrace -c CASE [SECS] one case (`foreign` for SECS per call kind, default 4; `fresh` for at least 15)
 //!   sockrace -c nomem [off] sockets closed while the kernel heap gives the process nothing of 1 KiB or more (boot with
 //!                           kmem.failinj=1; `off`: without that, on any system)
 //!   sockrace -b             speed: ns per send+recv
@@ -31,6 +32,10 @@ extern "C" {
     fn accept(fd: i32, a: *mut u8, l: *mut u32) -> i32;
     fn getsockname(fd: i32, a: *mut u8, l: *mut u32) -> i32;
     fn shutdown(fd: i32, how: i32) -> i32;
+    fn setsockopt(fd: i32, l: i32, o: i32, v: *const u8, n: u32) -> i32;
+    fn getsockopt(fd: i32, l: i32, o: i32, v: *mut u8, n: *mut u32) -> i32;
+    fn sched_setaffinity(p: i32, n: usize, m: *const u64) -> i32;
+    fn sched_getaffinity(p: i32, n: usize, m: *mut u64) -> i32;
     fn send(fd: i32, b: *const u8, n: usize, f: i32) -> isize;
     fn recv(fd: i32, b: *mut u8, n: usize, f: i32) -> isize;
     fn sendto(fd: i32, b: *const u8, n: usize, f: i32, a: *const u8, l: u32) -> isize;
@@ -65,6 +70,10 @@ const SEQ: i32 = 5;
 const DONTWAIT: i32 = 0x40;
 const NOSIG: i32 = 0x4000;
 const EAGAIN: i32 = 11;
+/// Level SOL_SOCKET and the types SCM_RIGHTS and SCM_CREDENTIALS, as they lie in a control message.
+const RIGHTS: u64 = 1 | 1 << 32;
+const CREDS: u64 = 1 | 2 << 32;
+const PASSCRED: i32 = 16;
 const EINTR: i32 = 4;
 const EBADF: i32 = 9;
 #[cfg(target_arch = "x86_64")] const SYS_TKILL: i64 = 200;
@@ -102,7 +111,46 @@ fn shared<T>() -> &'static T {
 
 const BIG: usize = 212992;
 #[derive(Default)]
-struct Count { stop: AtomicU32, pairs: AtomicU64, foreign: AtomicU64, lost: AtomicU64, fds: AtomicU64 }
+struct Count {
+    stop: AtomicU32, pairs: AtomicU64, foreign: AtomicU64, lost: AtomicU64,
+    /// Control messages nobody sent: descriptors, credentials, others; and the first of them that is no descriptor
+    /// (level and type, length, then pid, uid and gid of credentials).
+    fds: AtomicU64, creds: AtomicU64, other: AtomicU64, first: [AtomicU64; 4],
+}
+
+impl Count {
+    /// The control messages in `ctl`, of which recvmsg says that `len` bytes are filled.
+    fn control(&self, ctl: &[u64; 8], len: usize) {
+        let mut at = 0;
+        while at + 16 <= len.min(64) {
+            let (n, what) = (ctl[at / 8] as usize, ctl[at / 8 + 1]);
+            let body = |i: usize| ctl.get(at / 8 + 2 + i).copied().unwrap_or(0);
+            match what {
+                RIGHTS => {
+                    for i in 0..n.saturating_sub(16).min(48 - at.min(48)) / 4 { unsafe { close((body(i / 2) >> (i % 2 * 32)) as i32); } }
+                    self.fds.fetch_add(1, SeqCst);
+                }
+                _ => {
+                    if what == CREDS { &self.creds } else { &self.other }.fetch_add(1, SeqCst);
+                    if self.first[1].compare_exchange(0, n.max(1) as u64, SeqCst, SeqCst).is_ok() {
+                        for (to, v) in [(0, what), (2, body(0)), (3, body(1))] { self.first[to].store(v, SeqCst); }
+                    }
+                }
+            }
+            if n < 16 { break; }
+            at += (n + 7) & !7;
+        }
+    }
+
+    fn said(&self) -> String {
+        let f = |i: usize| self.first[i].load(SeqCst);
+        if f(1) == 0 { return String::new(); }
+        let mut s = format!(", the first: level {} type {} length {}", f(0) as u32, f(0) >> 32, f(1));
+        if f(0) == CREDS { s += &format!(" (SCM_CREDENTIALS: pid {} uid {} gid {})", f(2) as u32, f(2) >> 32, f(3) as u32); }
+        s
+    }
+}
+
 
 /// A buffer full of 'X' whose pages are present in the file but not in the address space after `cold`.
 struct Cold(*mut u8);
@@ -142,7 +190,6 @@ fn call(op: &str, fd: i32, b: &Cold, extra: i32) -> Result<usize, i32> {
 /// The process that must not notice anything: makes connections, looks for foreign bytes in them, and for its own.
 fn victim(ty: i32, c: &Count) -> ! {
     let mut b = vec![0u8; BIG];
-    let mut ctl = [0u64; 8];
     while c.stop.load(SeqCst) == 0 {
         let s = pair(ty);
         let mine = [b'v'; 64];
@@ -152,11 +199,12 @@ fn victim(ty: i32, c: &Count) -> ! {
         for fd in s {
             let (mut own, mut foreign) = (0, 0);
             loop {
+                let mut ctl = [0u64; 8];
                 let mut iov = Iov { base: b.as_mut_ptr(), len: b.len() };
                 let mut m = Msg { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: ctl.as_mut_ptr() as *mut u8, ctllen: 64, flags: 0 };
                 let n = unsafe { recvmsg(fd, &mut m, DONTWAIT) };
                 if n <= 0 { break; }
-                if m.ctllen >= 20 { c.fds.fetch_add(1, SeqCst); unsafe { close(ctl[2] as i32); } }
+                c.control(&ctl, m.ctllen);
                 own += b[..n as usize].iter().filter(|&&x| x == b'v').count();
                 foreign += b[..n as usize].iter().filter(|&&x| x != b'v').count();
             }
@@ -223,9 +271,47 @@ fn foreign(o: &mut Out, op: &'static str, secs: u64) {
     let mut dead = 0;
     for k in kids { let mut st = 0; unsafe { waitpid(k, &mut st, 0); } if st != 0 { dead += 1; } }
     let (f, l, d, g) = (c.foreign.load(SeqCst), c.lost.load(SeqCst), c.fds.load(SeqCst), got.load(SeqCst));
+    let (cr, ot) = (c.creds.load(SeqCst), c.other.load(SeqCst));
+    o.say(cr + ot == 0, &format!("foreign {op}, control messages"), &format!("{cr} of credentials (SCM_CREDENTIALS), {ot} of another type{}", c.said()));
     o.say(f + l + d + g + dead == 0, &format!("foreign {op}"), &format!(
-        "{rounds} rounds, {} connections of others: {f} got foreign bytes, {d} a foreign descriptor, {l} lost bytes; {g} stolen reads, {dead} dead",
+        "{rounds} rounds, {} connections of others: {f} got foreign bytes, {d} a foreign descriptor (SCM_RIGHTS), {l} lost bytes; {g} stolen reads, {dead} dead",
         c.pairs.load(SeqCst)));
+}
+
+/// Sockets that changed their options are closed; all that are made afterwards must have the default ones.
+fn fresh(o: &mut Out, secs: u64) {
+    let get = |fd: i32, opt: i32, v: &mut [u64; 2]| {
+        let mut l = 16u32;
+        *v = [0; 2];
+        assert!(unsafe { getsockopt(fd, 1, opt, v.as_mut_ptr() as *mut u8, &mut l) } == 0, "getsockopt {opt}: errno {}", errno());
+        *v != [0; 2]
+    };
+    let (mut all, one) = ([0u64; 16], [1u64]);
+    let pinned = unsafe { sched_getaffinity(0, 128, all.as_mut_ptr()) >= 0 && sched_setaffinity(0, 8, one.as_ptr()) == 0 };
+    for i in 0..40 {
+        let fd = unsafe { socket(UNIX, STREAM, 0) };
+        let (on, wait) = (1i32, [1u64, 0]);
+        assert!(fd >= 0 && unsafe { setsockopt(fd, 1, PASSCRED, &on as *const i32 as *const u8, 4) } == 0, "SO_PASSCRED {i}: errno {}", errno());
+        assert!(unsafe { setsockopt(fd, 1, 20, wait.as_ptr() as *const u8, 16) } == 0, "SO_RCVTIMEO {i}: errno {}", errno());
+        shut(fd);
+    }
+    let (t, mut n, mut old) = (Instant::now(), 0u64, None);
+    let mut v = [0u64; 2];
+    while old.is_none() && t.elapsed() < Duration::from_secs(secs) {
+        for _ in 0..1000 {
+            let fd = unsafe { socket(UNIX, STREAM, 0) };
+            assert!(fd >= 0, "socket: errno {}", errno());
+            n += 1;
+            let (cred, wait) = (get(fd, PASSCRED, &mut v), get(fd, 20, &mut v));
+            shut(fd);
+            if cred || wait { old = Some((n, cred, wait)); break; }
+        }
+    }
+    if pinned { unsafe { sched_setaffinity(0, 128, all.as_ptr()); } }
+    o.say(old.is_none(), "fresh", &match old {
+        None => format!("{n} new sockets{} had the default options", if pinned { " on one processor" } else { "" }),
+        Some((n, c, w)) => format!("new socket number {n} had the options of a closed one (SO_PASSCRED {c}, SO_RCVTIMEO {w})"),
+    });
 }
 
 // ── a blocked call ──────────────────────────────────────────────────────────
@@ -909,12 +995,13 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|fresh|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
     let on = |c: &str| only.is_empty() || only == c;
     if on("foreign") { for op in ["send", "send seqpacket", "sendmsg", "sendmsg seqpacket", "recv", "recv seqpacket", "recvmsg"] { foreign(&mut o, op, secs); } }
+    if on("fresh") { fresh(&mut o, if only.is_empty() { 15 } else { secs.max(15) }); }
     if on("redirect") { redirect(&mut o); }
     if on("accept") { redirect_accept(&mut o); }
     if on("send") { redirect_send(&mut o); }
