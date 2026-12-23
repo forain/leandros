@@ -145,7 +145,9 @@ Design: `~/code/leandros-artifacts/orch/designs/procsyn7.md` (procsyn7..9). Base
   one descriptor cut one snapshot instead of regenerating the text per 4 KiB.
 * **`proc_ptrace_gate(caller, target) -> Result<token, errno>`** (vfs): `ptrace_read_check` (READ_FSCREDS incl. dumpable) and the
   token `tgid << 32 | sched::exec_seq(tgid)`. `exec_seq` is a per-group generation bumped at fork and at execve (before the
-  close-on-exec sweep, so "cloexec fd closed" implies the new generation). A show whose token no longer matches yields an empty
+  close-on-exec sweep, so "cloexec fd closed" implies the new generation). From the
+  change of the ids to the switch of the address space the generation is marked as unsettled, and a gate waits for the end
+  (`sched::exec_change_begin`, `exec_seq_settled`). A show whose token no longer matches yields an empty
   file (Linux: the mm captured at open is gone). `proc_environ_allowed` and the kernel's exe/cwd/root `proc_link_allowed` are now
   this helper (the host-capability shortcut and the euid-equality rule are gone). `/proc/<pid>/ns/*` lstat/readlink keep the old
   same-euid rule (`proc_ns_link_allowed`): nstest `setns_userns_owner` reads the ns links of a child that dropped ids from root

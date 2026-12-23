@@ -39,9 +39,8 @@ current picture; `Fs::legacy` is the per-message fallthrough).
 ## FUSE on fscore::serve (lane fuse1, 2026-12-09)
 
 `servers/fuse` serves mounts through `Serve` over `FuseFs` (`servers/fuse/src/fs.rs`), a FUSE connection
-implementing the fscore traits. The old path walker (`ops.rs::run`) stays selectable: kernel command line
-`fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
-mount option `fscore=0|1` per mount.
+implementing the fscore traits. It is the only path: the old path walker was deleted in December 2026, `fscore.fs=` and the mount
+option `fscore=0|1` are ignored for FUSE.
 
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held, how) -> unique`, `wait(unique, how)`, `post` (no
   reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
@@ -150,7 +149,9 @@ mount option `fscore=0|1` per mount.
   (writes what stayed dirty for a 5 s round, at most `MAX_BACKGROUND` batches per connection at a time), sync(2) (so
   also suspend and shutdown; it waits for room to send, at most a second without progress), msync(MS_ASYNC),
   `drop_caches`, RELEASE. Memory reclaim never writes FUSE pages. `umount -f` aborts the connection and loses what was not
-  written, `umount -l` leaves the rest to a thread that waits for the daemon or its end. READs and WRITEs of a range wait
+  written, but a mount in use stays (EBUSY) as with a plain umount;
+  `umount -l` takes the mount out of the tree, open files and mappings go on working, and when the last one is gone a thread
+  writes the rest, waits for the daemon or its end, and ends the connection. READs and WRITEs of a range wait
   for a `late` WRITE of it. A mount may have 1 % of the dirty limit, at least 4 MiB, in dirty pages
   (`filemap::remote_dirty_max`): write(2) and the first store to a page of a mapping send pages and wait above that.
   Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
@@ -194,7 +195,7 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
 
 * **Gate**: none. `f2fs_dispatch` is `fsimpl::route(..)` or EIO. The kernel command line `fscore.fs=none|-f2fs` and the
   mount option `fscore=0|1` are accepted and ignored with one log line each (`f2fs_server::set_cmdline`,
-  `mount_with_opts`); the token is shared with xfs/fuse, where it still selects their legacy paths.
+  `mount_with_opts`); the token is shared with xfs, where it still selects its legacy path.
 * **Traits**: `SuperOps` (statfs, iget by (ino, i_generation), `sync_fs`, `trait_mutations() = true`), `InodeOps`
   (lookup, getattr, setattr = chown/chmod/truncate/utimens through the existing inode-level cores, readdir with the
   dentry-slot position as cookie, readlink, create/mkdir/mknod/symlink in one `mk_node`, link, unlink/rmdir, rename
@@ -206,7 +207,7 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
   `write_at`/`dio_*` (O_DIRECT latch, `VFS_SETDIRECT` updates the slot), `fsync_port`, `handle_close` (orphan reclaim),
   `handle_fallocate`, NEW_ADDR handling and the lock model (`with_mount`/`run_mutating`, write-back policy after each
   mutation) are the existing code, keyed by slot. `write_append` returns the offset written at. FIFOs and device nodes are
-  answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies, nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
+  answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies; the VFS checks nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
 * **Legacy shim** (`SuperOps::legacy`): VFS_IOCTL (FS_IOC_GETFLAGS/SETFLAGS/FIEMAP, descriptor id translated to the
   slot), VFS_INO_PATH and anything `Serve` does not route go to `dispatch_locked`. `sync(2)`/`syncfs(2)` (FSYNC kind 0/3,
   no descriptor) are never offered to `Serve`: the volume-wide commit stays as it was.

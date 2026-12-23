@@ -23,6 +23,7 @@ fn task_exit_cleanup(pid: u32) {
     ipc::port::release_by_owner(pid);
     evdev_server::release_pid(pid);
     vfs_server::mnt::callctx_exit(pid);
+    vfs_server::lock_waiter_gone(pid);
 }
 
 /// The main entry point for the kernel's init task.
@@ -101,8 +102,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     crate::fstype::init();
-    #[cfg(feature = "drv-fuse-fs")]
-    fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // /dev is a memfs instance (docs/design/devtmpfs.md).
@@ -112,6 +111,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         if r != 0 { panic!("devtmpfs: mounting /dev on memfs failed (rc={}); refusing to boot with a degraded /dev", r); }
         serial_print_str("[INIT] devtmpfs on memfs\n");
     }
+    // tmpfs.builtin=: /tmp, /dev/shm and /run on memfs instances (docs/design/fscore-memfs.md).
+    if crate::syscall::mount_builtin_tmpfs() != 0 { serial_print_str("[INIT] built-in tmpfs trees on memfs\n"); }
     #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
         serial_print_str("[INIT] fuse server port: ");
@@ -329,6 +330,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         },
     };
     vfs_server::block::init(&DISK_OPS);
+    vfs_server::alias::MAPPED.call_once(|| |id| crate::syscall::mapped_through(u16::MAX, id));
+    vfs_server::mnt::MAPPED.call_once(|| crate::syscall::mapped_in_ns);
 
     // ── USB ───────────────────────────────────────────────────────────────────
     usb::xhci::isoch::set_cmdline(crate::boot_cmdline().unwrap_or(""));
@@ -375,6 +378,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    vfs_server::set_kernel_obj_count(|| (crate::syscall::epoll_live(), memfs_server::anon_live())); // /proc/kobjcount
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd

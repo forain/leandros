@@ -1,7 +1,9 @@
 //! Host tests for `serve::Serve::walk`: chroot jail floor and fail-closed ACL loading.
 use fscore::serve::{Host, Serve, Wr};
 use fscore::testfs::RamFs;
+use fscore::proto::VFS_LINK;
 use fscore::*;
+use ipc::Message;
 use std::sync::{Arc, Mutex};
 
 struct FakeHost { jail: Vec<u8>, redirects: Mutex<Vec<(Vec<u8>, Vec<u8>)>> }
@@ -379,7 +381,7 @@ fn unrelated_mutations_do_not_cancel_fills() {
     sv.seed_at(&h, root.0, b"k", &e, sv.__test_exp(sq, 1, 0));
     assert_eq!(before, sq, "unrelated names moved this name's shard");
     assert!(matches!(walk("/k"), Ok(i) if i == e.ino.0));
-    assert_eq!(sv.stats.dmiss.load(std::sync::atomic::Ordering::Relaxed), 0, "the seed was lost, the walk had to ask the filesystem");
+    assert_eq!(sv.stats.get(fscore::serve::Stat::DMiss), 0, "the seed was lost, the walk had to ask the filesystem");
 }
 
 /// Negative lookups vs concurrent unlink/create, same and different directories, 4 threads: after every create returns
@@ -428,6 +430,213 @@ fn negative_lookup_vs_unlink_create_threads() {
         }));
     }
     for t in th { t.join().unwrap(); }
+}
+
+/// The device node and the path it really has come from one walk; anything else is no answer.
+#[test]
+fn device_at_tells_where_the_node_is() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let mk = |d: Ino, n: &[u8], k: NewNode| fs.create(d, n, k, 0o666, &cx).unwrap().ino;
+    let s = mk(root, b"s", NewNode::Dir);
+    mk(s, b"in", NewNode::Chr(0x103));
+    mk(root, b"out", NewNode::Chr(0x105));
+    mk(s, b"file", NewNode::Reg);
+    mk(s, b"up", NewNode::Symlink(b"../out"));
+    mk(s, b"stay", NewNode::Symlink(b"in"));
+    mk(s, b"abs", NewNode::Symlink(b"/s/in"));
+    for prefix in ["/", "/mnt"] {
+        let sv = Serve::new(fs.clone(), prefix);
+        let h = FakeHost::new("");
+        let p = if prefix == "/" { "" } else { prefix };
+        let at = |n: &str, fl: u64| sv.device_at(&h, format!("{p}/s/{n}").as_bytes(), fl, 1).map(|(c, l, _)| ((-c - (1 << 40)) as u32, String::from_utf8(l).unwrap()));
+        assert_eq!(at("in", 0), Some((0x103, format!("{p}/s/in"))));
+        assert_eq!(at("stay", 0), Some((0x103, format!("{p}/s/in"))));
+        assert_eq!(at("up", 0), Some((0x105, format!("{p}/out"))));
+        for (n, fl) in [("file", 0), ("none", 0), ("abs", 0), ("up", 0o400000), ("in", 0o10000000)] { assert_eq!(at(n, fl), None, "{n}"); }
+    }
+}
+
+/// Behind a link or `..` the walk asks at every step whether something is mounted there, goes on there with the rest of the path as it
+/// is, and has checked the directories up to it.
+#[test]
+fn links_over_mount_points_redirect() {
+    struct H { base: FakeHost, asked: Mutex<Vec<(String, String)>>, user: bool }
+    impl Host for H {
+        fn cred(&self, _: u32) -> xattr::Cred { if self.user { xattr::Cred::new(1000, 1000) } else { xattr::Cred::ROOT } }
+        fn cstr<'a>(&self, _: u64) -> &'a [u8] { b"" }
+        fn put(&self, _: u64, _: &[u8]) -> bool { true }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, _: u64, _: &StatFs) {}
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        // Mounted: /mnt/d/m, and /mnt/d/plain has a file system `z`. The name of `up` is another one than the parent's.
+        fn may_lead(&self, name: &[u8]) -> bool { name == b"m" || name == b"z" }
+        fn step_leads(&self, _: &[u8], dir: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+            let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+            self.asked.lock().unwrap().push((s(dir), s(name)));
+            let p = [dir, b"/", name].concat();
+            if p == b"/mnt/d/m" || p == b"/mnt/d/plain/z" { Some(p) } else { None }
+        }
+    }
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let mk = |d: Ino, n: &[u8], k: NewNode, m: u32| fs.create(d, n, k, m, &cx).unwrap().ino;
+    let d = mk(root, b"d", NewNode::Dir, 0o755);
+    for n in [&b"m"[..], b"plain"] { let x = mk(d, n, NewNode::Dir, 0o755); mk(x, b"f", NewNode::Reg, 0o644); mk(x, b"z", NewNode::Dir, 0o755); }
+    let deep = mk(d, b"deep", NewNode::Dir, 0o755);
+    let low = mk(deep, b"low", NewNode::Dir, 0o755);
+    mk(deep, b"f", NewNode::Reg, 0o644);
+    mk(low, b"m", NewNode::Dir, 0o755);
+    let shut = mk(d, b"shut", NewNode::Dir, 0o700);
+    mk(shut, b"in", NewNode::Dir, 0o755);
+    for (n, to) in [(&b"over"[..], &b"m"[..]), (b"beside", b"plain"), (b"cur", b"deep/low"), (b"back", b"cur/../f"), (b"far", b"cur/../../m/a/../b"), (b"trap", b"shut/in/../../m")] { mk(d, n, NewNode::Symlink(to), 0o777); }
+    let sv = Serve::new(fs, "/mnt");
+    let run = |r: &str, user: bool| {
+        let h = H { base: FakeHost::new(""), asked: Mutex::new(vec![]), user };
+        let e = match sv.walk(&h, r.as_bytes(), format!("/mnt{r}").as_bytes(), true, &h.cred(1), &if user { Cx::default() } else { Cx::root() }) {
+            Ok(n) => format!("{}", n.ino),
+            Err(Wr::Redirect) => { let v = h.base.redirects.lock().unwrap(); assert_eq!(v.len(), 1); format!("{} -> {}", String::from_utf8_lossy(&v[0].0), String::from_utf8_lossy(&v[0].1)) }
+            Err(Wr::E(e)) => format!("errno {}", e.0),
+        };
+        (e, h.asked.into_inner().unwrap().len())
+    };
+    let ino = |r: &str| run(r, false).0;
+    // Without a link the path is what it says, and nothing is asked.
+    assert!(run("/d/m/f", false).1 == 0 && ino("/d/m/f").parse::<u64>().is_ok());
+    assert_eq!(run("/d/beside/f", false), (ino("/d/plain/f"), 0));
+    assert_eq!(ino("/d/over/f"), "/mnt/d/over/f -> /mnt/d/m/f");
+    // A mount below the place where the link leads.
+    assert_eq!(ino("/d/beside/z/f"), "/mnt/d/beside/z/f -> /mnt/d/plain/z/f");
+    // `..` is taken from where the link before it leads, and what follows the mount point stays as it is.
+    assert_eq!(ino("/d/back"), ino("/d/deep/f"));
+    assert_eq!(ino("/d/cur/m"), ino("/d/deep/low/m"));
+    assert_eq!(ino("/d/far"), "/mnt/d/far -> /mnt/d/m/a/../b");
+    // The directories on the way count.
+    assert_eq!(run("/d/trap", true).0, "errno 13");
+    assert_eq!(ino("/d/trap"), "/mnt/d/trap -> /mnt/d/m");
+    // The directory a path leads to, for a `..` behind it.
+    let h = H { base: FakeHost::new(""), asked: Mutex::new(vec![]), user: true };
+    let dir = |r: &str| sv.resolve_dir(&h, format!("/mnt{r}").as_bytes(), 1).map(|p| String::from_utf8(p.0).unwrap()).map_err(|e| e.map(|e| e.0));
+    assert_eq!(dir("/d/cur"), Ok("/mnt/d/deep/low".into()));
+    assert_eq!(dir("/d/shut"), Err(Some(13)));
+    assert_eq!(dir("/d/back"), Err(Some(20)));
+    assert_eq!(dir("/d/none"), Err(Some(2)));
+    assert_eq!(dir("/d/over"), Err(None));
+    let links = |r: &str| sv.resolve_dir(&h, format!("/mnt{r}").as_bytes(), 1).map(|p| p.1).ok();
+    assert_eq!((links("/d/cur"), links("/d/deep/low")), (Some(1), Some(0)));
+}
+
+/// A walk that goes on after a redirect goes on with its count of links.
+#[test]
+fn links_count_over_redirects() {
+    struct H { base: FakeHost, used: u32, after: Mutex<Vec<u32>> }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { self.base.cstr(p) }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn redirect_after(&self, _: &[u8], _: &[u8], n: u32) { self.after.lock().unwrap().push(n); }
+        fn links_used(&self, _: &[u8]) -> u32 { self.used }
+    }
+    let fs = RamFs::new();
+    let (root, cx) = (fs.root(), Cx::root());
+    fs.create(root, b"dir", NewNode::Dir, 0o755, &cx).unwrap();
+    for (n, t) in [(&b"l1"[..], &b"dir"[..]), (b"l2", b"./l1"), (b"out", b"/else")] { fs.create(root, n, NewNode::Symlink(t), 0o777, &cx).unwrap(); }
+    let sv = Serve::new(fs, "/mnt");
+    let run = |used, p: &str| { let h = H { base: FakeHost::new(""), used, after: Mutex::new(vec![]) }; let r = sv.resolve_dir(&h, p.as_bytes(), 1).map(|r| r.1).map_err(|e| e.map(|e| e.0)); (r, h.after.into_inner().unwrap()) };
+    assert_eq!(run(0, "/mnt/l2"), (Ok(2), vec![]));
+    assert_eq!(run(38, "/mnt/l2"), (Ok(40), vec![]));
+    assert_eq!(run(39, "/mnt/l2"), (Err(Some(40)), vec![]));
+    assert_eq!(run(5, "/mnt/out"), (Err(None), vec![6]));
+}
+
+/// Each path of a call with two starts with its own count: the walk hands the path on as it got it.
+#[test]
+fn two_paths_have_two_counts() {
+    struct H { base: FakeHost, used: Mutex<Vec<(usize, u32)>> }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { core::ffi::CStr::from_ptr(p as *const _).to_bytes() } }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn links_used(&self, full: &[u8]) -> u32 { self.used.lock().unwrap().iter().find(|u| u.0 == full.as_ptr() as usize).map_or(99, |u| u.1) }
+    }
+    let fs = RamFs::new();
+    let (root, cx) = (fs.root(), Cx::root());
+    let dir = fs.create(root, b"dir", NewNode::Dir, 0o755, &cx).unwrap().ino;
+    fs.create(dir, b"f", NewNode::Reg, 0o644, &cx).unwrap();
+    for (n, t) in [(&b"l1"[..], &b"dir"[..]), (b"l2", b"l1"), (b"l3", b"l2")] { fs.create(root, n, NewNode::Symlink(t), 0o777, &cx).unwrap(); }
+    let sv = Serve::new(fs, "/mnt");
+    let (from, to) = (c"/mnt/l1/f", c"/mnt/l3/g");
+    let run = |a: u32, b: u32| {
+        let h = H { base: FakeHost::new(""), used: Mutex::new(vec![(from.as_ptr() as usize, a), (to.as_ptr() as usize, b)]) };
+        let mut m = Message::empty();
+        m.tag = VFS_LINK;
+        m.data[..8].copy_from_slice(&(from.as_ptr() as u64).to_le_bytes());
+        m.data[8..16].copy_from_slice(&(to.as_ptr() as u64).to_le_bytes());
+        i64::from_le_bytes(sv.handle(&h, &m, 1).data[..8].try_into().unwrap())
+    };
+    assert_eq!((run(40, 0), run(0, 38)), (-40, -40));
+    assert_eq!(run(39, 37), 0);
+}
+
+/// With a nosymfollow mount somewhere the typed calls answer paths without a link and leave every link to the general path.
+#[test]
+fn typed_calls_leave_links_to_the_vfs_while_some_mount_refuses_them() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    struct H { base: FakeHost, on: AtomicBool }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { self.base.cstr(p) }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn links_checked(&self) -> bool { self.on.load(Relaxed) }
+    }
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let mk = |d: Ino, n: &[u8], k: NewNode| fs.create(d, n, k, 0o755, &cx).unwrap().ino;
+    let d = mk(fs.root(), b"d", NewNode::Dir);
+    let x = mk(d, b"x", NewNode::Dir);
+    mk(x, b"f", NewNode::Reg);
+    mk(d, b"l", NewNode::Symlink(b"x"));
+    mk(x, b"lf", NewNode::Symlink(b"f"));
+    for canon in [false, true] {
+        let sv = Serve::new(fs.clone(), "/mnt");
+        if canon { sv.canon.store(true, Relaxed); sv.walk_memo_ns.store(1 << 40, Relaxed); sv.set_direct_open(true); }
+        let h = H { base: FakeHost::new(""), on: AtomicBool::new(false) };
+        let full = |n: &str| format!("/mnt/d/{n}").into_bytes();
+        // The general path's walks: a canonical-path mount remembers them, and opens only those directly.
+        // (A walk that fills a cache is not remembered yet, and forgets the others: hence the rounds.)
+        let warm = || if canon { for _ in 0..3 { for n in ["x/f", "l/f", "x/lf"] {
+            let p = full(n);
+            sv.walk_inner(&h, &p[4..], &p, true, &xattr::Cred::ROOT, &Cx { pid: 1, ..Cx::root() }, None, Some(&mut Vec::new())).ok().unwrap();
+        } } };
+        let open = |n: &str, fl: u64| sv.open_direct(&h, &full(n), fl, 1).map(|v| { assert!(v >= 0, "{n}: {v}"); sv.close_direct(v as u64) });
+        let stat = |n: &str, follow: bool| sv.stat_direct(&h, &full(n), follow, 1, 0);
+        for on in [false, true, false] {
+            h.on.store(on, Relaxed);
+            warm();
+            let link = if on { None } else { Some(0) };
+            assert_eq!((open("x/f", 0), open("l/f", 0), open("x/lf", 0)), (Some(0), link, link), "canon {canon} on {on}");
+            assert_eq!((stat("x/f", true), stat("l/f", true), stat("x/lf", true), stat("x/lf", false)), (Some(0), link, link, Some(0)), "canon {canon} on {on}");
+        }
+    }
 }
 
 /// fs.protected_symlinks, protected_regular and protected_fifos in a sticky directory everyone may write to.

@@ -436,17 +436,22 @@ pub fn drop_range(lo: u64, hi: u64) {
     for k in keys { drop_file(k); }
 }
 
+/// The first key from `from` on that the cache or a mapping knows.
+pub fn next_key(from: u64) -> Option<u64> { cache_lock().files.range(from..).next().map(|(k, _)| *k) }
+
 /// Forget the file: every cached page goes (frames a mapping still holds
 /// stay with it, detached), dirty data included — the file is gone or its
 /// identity is about to be reused. In-flight fills find no placeholder and
-/// discard what they read.
+/// discard what they read. While the file is mapped its key stays known (`next_key`), with an entry that says nothing else.
 pub fn drop_file(key: u64) {
     if key == 0 { return; }
     // No allocation proportional to the file size here: the owned page map is taken under the
     // lock and walked after it is released.
     let pages = {
         let mut c = cache_lock();
-        match c.files.remove(&key) {
+        let users = c.files.get(&key).map_or(0, |fe| fe.users);
+        let old = if users == 0 { c.files.remove(&key) } else { c.files.insert(key, FileEnt { users, ..FileEnt::new() }) };
+        match old {
             Some(mut fe) => {
                 let pages = core::mem::take(&mut fe.pages);
                 for (_, p) in pages.iter() { note_gone(p, &mut fe); }
@@ -480,7 +485,13 @@ pub fn key_put(key: u64) {
     let last = {
         let mut c = cache_lock();
         match c.files.get_mut(&key) {
-            Some(fe) => { fe.users = fe.users.saturating_sub(1); fe.users == 0 }
+            Some(fe) => {
+                fe.users = fe.users.saturating_sub(1);
+                let last = fe.users == 0;
+                // What `drop_file` left.
+                if last && !fe.size_known && fe.pages.is_empty() && !fe.orphan { c.files.remove(&key); }
+                last
+            }
             None => false,
         }
     };
@@ -769,6 +780,25 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     true
 }
 
+/// [`mark_dirty`] for the pages from `pgoff` on whose bit is set in `may` (`frames[i]`: the frame of page `pgoff + i`), in one
+/// lock hold. Returns the bits of the pages that are dirty now; the others are not the cached frames (any more).
+pub fn mark_dirty_run(key: u64, pgoff: u64, frames: &[usize], may: u64) -> u64 {
+    if may == 0 || frames.is_empty() { return 0; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let n = frames.len().min(64);
+    let (mut done, mut fresh) = (0u64, 0usize);
+    for (&pg, p) in fe.pages.range_mut(pgoff..pgoff.saturating_add(n as u64)) {
+        let i = (pg - pgoff) as usize;
+        if may >> i & 1 == 0 || p.state != ST_UPTODATE || p.phys != frames[i] { continue; }
+        p.seq = p.seq.wrapping_add(1);
+        if p.flags & F_DIRTY == 0 { p.flags |= F_DIRTY; fresh += 1; }
+        done |= 1 << i;
+    }
+    for _ in 0..fresh { fe.note_dirty(); }
+    done
+}
+
 /// What [`mark_dirty_granted`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Granted {
@@ -838,6 +868,21 @@ pub fn dirty_at(key: u64, pgoff: u64) -> bool {
         fe.note_dirty();
     }
     true
+}
+
+/// [`dirty_at`] of `n` pages from `pgoff` on in one lock hold. Returns the pages dirtied, up to the first that is not cached.
+pub fn dirty_run(key: u64, pgoff: u64, n: usize) -> usize {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    for i in 0..n {
+        let p = match fe.pages.get_mut(&(pgoff + i as u64)) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return i };
+        p.seq = p.seq.wrapping_add(1);
+        if p.flags & F_DIRTY == 0 {
+            p.flags |= F_DIRTY;
+            fe.note_dirty();
+        }
+    }
+    n
 }
 
 /// PTEs write-protected by write-back before it copied a mapped page

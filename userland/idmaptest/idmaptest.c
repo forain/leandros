@@ -1395,7 +1395,7 @@ static int c_prlimit_child(void *a)
     struct rlimit rl;
     int go; pid_t t = fork_subuid_child(&go);
     CHECK(t > 0);
-    CHECK(prlimit(t, RLIMIT_NOFILE, NULL, &rl) == 0);       /* CAP_SYS_PTRACE in the target's userns */
+    CHECK(prlimit(t, RLIMIT_NOFILE, NULL, &rl) == 0);       /* CAP_SYS_RESOURCE in the target's userns */
     CHECK(setpriority(PRIO_PROCESS, t, 5) == 0);            /* CAP_SYS_NICE likewise */
     close(go); kill(t, SIGKILL); waitpid(t, NULL, 0);
     CHECK(prlimit(h, RLIMIT_NOFILE, NULL, &rl) == -1 && errno == EPERM);   /* host root: no */

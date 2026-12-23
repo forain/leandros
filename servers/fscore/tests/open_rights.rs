@@ -52,7 +52,7 @@ fn unnamed_file_has_no_name() {
     for dir in ["/mnt/priv", "/mnt/pub"] {
         let d = p(dir);
         let fd = call(&sv, 1, VFS_OPEN, &[d.as_ptr() as u64, O_TMPFILE | O_RDWR, 0o666]);
-        assert!(fd >= 0);
+        assert!(fd >= 0, "{fd}");
         assert!(sv.is_unnamed(fd as u64));
         let ino = sv.file_info(fd as u64).unwrap().0;
         for tail in ["", " (deleted)"] {

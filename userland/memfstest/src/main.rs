@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const SETGROUPS: usize = 159; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144; pub const UTIMENSAT: usize = 88;
+    pub const MEMFD_CREATE: usize = 279; pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const SETGROUPS: usize = 159; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144; pub const UTIMENSAT: usize = 88;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const SETGROUPS: usize = 116; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106; pub const UTIMENSAT: usize = 280;
+    pub const MEMFD_CREATE: usize = 319; pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const SETGROUPS: usize = 116; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106; pub const UTIMENSAT: usize = 280;
 }
 use nr::*;
 
@@ -902,6 +902,9 @@ unsafe fn umount_pins() {
     if !fresh(b"\0") { verdict(b"umount_pins_mount", false); return; }
     let fd = openp(b"/tmp/memfsmnt2/p\0", O_CREAT | O_RDWR, 0o644);
     pwr(fd, &[1u8; 8192], 0);
+    let forced = syscall3(nr::UMOUNT2, M2.as_ptr() as usize, 1, 0);
+    if forced != EBUSY { note(b"umount_forced_rc", forced as i64); }
+    verdict(b"umount_forced_ebusy_with_open_file", forced == EBUSY);
     let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
     closef(fd);
     let r0 = umnt(M2);
@@ -915,6 +918,159 @@ unsafe fn umount_pins() {
     let r2 = umnt(M2);
     if r2 != 0 { note(b"umount_after_rc", r2 as i64); }
     verdict(b"umount_after_unmap", r2 == 0);
+}
+
+/// A task's cwd keeps the mount it is in busy, also when the instance has another mount; the other mount can go.
+unsafe fn umount_bind_cwd() {
+    const B: &[u8] = b"/tmp/memfsbind\0";
+    if !fresh(b"\0") { verdict(b"umount_bind_mount", false); return; }
+    mkdir(B, 0o755);
+    let f = openp(b"/tmp/memfsmnt2/kept\0", O_CREAT | O_RDWR, 0o644);
+    if f >= 0 { closef(f); }
+    let rb = syscall5(MOUNT, M2.as_ptr() as usize, B.as_ptr() as usize, 0, 4096 /* MS_BIND */, 0);
+    let rc = syscall3(CHDIR, B.as_ptr() as usize, 0, 0);
+    verdict(b"umount_bind_setup", rb == 0 && rc == 0 && stat(b"/tmp/memfsbind/kept\0").is_some());
+    let busy = umnt(B);
+    if busy != EBUSY { note(b"umount_bind_cwd_rc", busy as i64); }
+    verdict(b"umount_bind_ebusy_with_cwd", busy == EBUSY);
+    verdict(b"umount_other_mount_not_busy", umnt(M2) == 0);
+    verdict(b"umount_bind_keeps_files", stat(b"/tmp/memfsbind/kept\0").is_some());
+    syscall3(CHDIR, b"/\0".as_ptr() as usize, 0, 0);
+    verdict(b"umount_bind_after_chdir", umnt(B) == 0);
+    syscall3(UNLINKAT, AT_FDCWD, B.as_ptr() as usize, 0x200);
+}
+
+/// A file keeps the mount busy that it was opened through, and no other mount of the instance: in the first mount namespace
+/// and (in a child) in one of its own.
+unsafe fn umount_bind_open(own_ns: bool) {
+    const B: &[u8] = b"/tmp/memfsbind\0";
+    const UNSHARE: usize = if cfg!(target_arch = "aarch64") { 97 } else { 272 };
+    let name = |a: &'static [u8], b: &'static [u8]| if own_ns { b } else { a };
+    if own_ns && syscall3(UNSHARE, 0x20000 /* CLONE_NEWNS */, 0, 0) != 0 { verdict(b"ns_unshare", false); return; }
+    if !fresh(b"\0") { verdict(name(b"umount_open_mount", b"ns_umount_open_mount"), false); return; }
+    mkdir(B, 0o755);
+    let f = openp(b"/tmp/memfsmnt2/kept\0", O_CREAT | O_RDWR, 0o644);
+    if f >= 0 { closef(f); }
+    let rb = syscall5(MOUNT, M2.as_ptr() as usize, B.as_ptr() as usize, 0, 4096 /* MS_BIND */, 0);
+    let fd = openp(b"/tmp/memfsbind/kept\0", O_RDWR, 0);
+    verdict(name(b"umount_open_setup", b"ns_umount_open_setup"), rb == 0 && fd >= 0);
+    let busy = umnt(B);
+    if busy != EBUSY { note(b"umount_bind_open_rc", busy as i64); }
+    verdict(name(b"umount_bind_ebusy_with_open_file", b"ns_umount_bind_ebusy_with_open_file"), busy == EBUSY);
+    let other = umnt(M2);
+    if other != 0 { note(b"umount_other_rc", other as i64); }
+    verdict(name(b"umount_other_with_open_file", b"ns_umount_other_with_open_file"), other == 0);
+    // Mapped by way of both mounts: the mapping alone holds the mount its file was opened through, and a truncate reaches both.
+    let again = syscall5(MOUNT, B.as_ptr() as usize, M2.as_ptr() as usize, 0, 4096 /* MS_BIND */, 0);
+    let fd2 = openp(b"/tmp/memfsmnt2/kept\0", O_RDWR, 0);
+    pwr(fd, &[7u8; 8192], 0);
+    let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
+    let q = syscall6(MMAP, 0, 8192, 3, 1, fd2 as usize, 0);
+    let set = again == 0 && fd2 >= 0 && p > 0 && q > 0;
+    let mut same = false;
+    if set {
+        core::ptr::write_volatile(p as *mut u8, 9);
+        core::ptr::write_volatile((q as *mut u8).add(4096), 8);
+        same = core::ptr::read_volatile(q as *const u8) == 9 && core::ptr::read_volatile((p as *const u8).add(4096)) == 8;
+        syscall3(FTRUNCATE, fd as usize, 4096, 0);
+        for m in [p, q] {
+            let kid = fork();
+            if kid == 0 { core::ptr::read_volatile((m as *const u8).add(4096)); exit(0); }
+            same &= sig_of(waitst(kid)) == 7; // SIGBUS
+        }
+        closef(fd2);
+    }
+    if fd >= 0 { closef(fd); }
+    verdict(name(b"umount_mapped_setup", b"ns_umount_mapped_setup"), set);
+    verdict(name(b"umount_two_mounts_one_file", b"ns_umount_two_mounts_one_file"), same);
+    let mapped = (umnt(B), umnt(M2));
+    if mapped != (EBUSY, EBUSY) { note(b"umount_mapped_bind_rc", mapped.0 as i64); note(b"umount_mapped_other_rc", mapped.1 as i64); }
+    verdict(name(b"umount_bind_ebusy_with_mapping", b"ns_umount_bind_ebusy_with_mapping"), mapped == (EBUSY, EBUSY));
+    if q > 0 { syscall3(nr::MUNMAP, q as usize, 8192, 0); }
+    // A cwd holds the mount it is in, and that one only.
+    let in_b = syscall3(CHDIR, B.as_ptr() as usize, 0, 0);
+    verdict(name(b"umount_other_with_mapping", b"ns_umount_other_with_mapping"), umnt(M2) == 0);
+    if p > 0 { syscall3(nr::MUNMAP, p as usize, 8192, 0); }
+    let only_cwd = umnt(B);
+    verdict(name(b"umount_bind_ebusy_cwd_only", b"ns_umount_bind_ebusy_cwd_only"), in_b == 0 && only_cwd == EBUSY);
+    syscall3(CHDIR, b"/\0".as_ptr() as usize, 0, 0);
+    verdict(name(b"umount_bind_after_close", b"ns_umount_bind_after_close"), umnt(B) == 0);
+    syscall3(UNLINKAT, AT_FDCWD, B.as_ptr() as usize, 0x200);
+}
+
+unsafe fn umount_bind_open_ns() {
+    let pid = fork();
+    if pid == 0 { FAILS = 0; umount_bind_open(true); exit(FAILS as i32); }
+    let st = waitst(pid);
+    verdict(b"ns_umount_open_child", (st >> 8) & 0xff == 0 && sig_of(st) == 0);
+}
+
+/// Shared mapping of a sparse file, faulted by reads first and then stored to page by page: every page reads zeros, then its own
+/// value, by the mapping, by a second mapping and by pread; a page past a new end is SIGBUS. `fd` is empty and closed here.
+unsafe fn window_faults(fd: isize, tag: &[u8]) {
+    const N: usize = 100;
+    let mut nm = [0u8; 64];
+    let mut say_v = |sfx: &[u8], ok: bool| {
+        nm[..tag.len()].copy_from_slice(tag);
+        nm[tag.len()..tag.len() + sfx.len()].copy_from_slice(sfx);
+        verdict(&nm[..tag.len() + sfx.len()], ok);
+    };
+    let set = fd >= 0 && syscall3(FTRUNCATE, fd as usize, N * 4096 - 100, 0) == 0;
+    let p = syscall6(MMAP, 0, N * 4096, 3, 1, fd as usize, 0);
+    let q = syscall6(MMAP, 0, N * 4096, 1, 1, fd as usize, 0);
+    if !set || p < 0 || q < 0 { say_v(b"_setup", false); return; }
+    let (p, q) = (p as *mut u8, q as *const u8);
+    let mut zero = true;
+    for i in 0..N / 2 { zero &= core::ptr::read_volatile(p.add(i * 4096 + 9)) == 0; }
+    say_v(b"_holes_read_zero", zero);
+    // Every third page first, then all: neighbours that were mapped early must take stores too.
+    for i in (0..N).step_by(3) { core::ptr::write_volatile(p.add(i * 4096 + 17), i as u8 + 1); }
+    for i in 0..N { core::ptr::write_volatile(p.add(i * 4096 + 18), i as u8 + 2); }
+    let (mut maps, mut file) = (true, true);
+    for i in 0..N {
+        let want = if i % 3 == 0 { i as u8 + 1 } else { 0 };
+        maps &= core::ptr::read_volatile(q.add(i * 4096 + 17)) == want && core::ptr::read_volatile(q.add(i * 4096 + 18)) == i as u8 + 2;
+        let mut b = [9u8; 2];
+        file &= prd(fd, &mut b, (i * 4096 + 17) as u64) == 2 && b == [want, i as u8 + 2];
+    }
+    say_v(b"_other_mapping_sees_stores", maps);
+    say_v(b"_pread_sees_stores", file);
+    syscall3(FTRUNCATE, fd as usize, 10 * 4096, 0);
+    let pid = fork();
+    if pid == 0 { core::ptr::write_volatile(p.add(12 * 4096), 1); exit(0); }
+    say_v(b"_past_new_end_sigbus", sig_of(waitst(pid)) == 7);
+    syscall3(FTRUNCATE, fd as usize, N * 4096, 0);
+    say_v(b"_grown_again_zero", core::ptr::read_volatile(q.add(12 * 4096 + 18)) == 0 && core::ptr::read_volatile(p.add(9 * 4096 + 18)) == 11);
+    syscall3(nr::MUNMAP, p as usize, N * 4096, 0);
+    syscall3(nr::MUNMAP, q as usize, N * 4096, 0);
+    closef(fd);
+}
+
+/// `tmpfs.builtin=all`: the trees that exist from boot are memfs instances, shown once, with their usual modes.
+unsafe fn builtin_trees() {
+    if !cmdline_has(b"tmpfs.builtin=all") { skip(b"builtin_trees"); return; }
+    let mode = |p: &[u8]| stat(p).map_or(0, |s| s.0 & 0o7777);
+    verdict(b"builtin_modes", mode(b"/tmp\0") == 0o1777 && mode(b"/dev/shm\0") == 0o1777 && mode(b"/run\0") == 0o755
+        && mode(b"/run/user\0") == 0o755 && mode(b"/run/user/0\0") == 0o700);
+    // Only memfs takes user xattrs of this size on tmpfs and counts them; the pool has a 2 KiB arena.
+    let f = openp(b"/dev/shm/memfstest\0", O_CREAT | O_RDWR, 0o600);
+    let v = [7u8; 4096];
+    verdict(b"builtin_is_memfs", f >= 0 && setx(b"/dev/shm/memfstest\0", b"user.big\0", &v, 0) == 0);
+    // mount(2) on the tree itself changes flags, the files stay.
+    verdict(b"builtin_mount_keeps_files", mnt(b"tmpfs\0", b"/dev/shm\0", b"\0") == 0 && stat(b"/dev/shm/memfstest\0").is_some());
+    if f >= 0 { closef(f); }
+    unlinkp(b"/dev/shm/memfstest\0");
+    let fd = openp(b"/proc/self/mounts\0", O_RDONLY, 0);
+    let mut b = [0u8; 16384];
+    let mut n = 0usize;
+    while fd >= 0 && n < b.len() {
+        let r = syscall3(READ, fd as usize, b.as_mut_ptr().add(n) as usize, b.len() - n);
+        if r <= 0 { break; }
+        n += r as usize;
+    }
+    if fd >= 0 { closef(fd); }
+    let count = |w: &[u8]| b[..n].windows(w.len()).filter(|x| *x == w).count();
+    verdict(b"builtin_listed_once", count(b" /tmp tmpfs ") == 1 && count(b" /dev/shm tmpfs ") == 1 && count(b" /run tmpfs ") == 1);
 }
 
 unsafe fn umount_lazy() {
@@ -1059,6 +1215,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     specials();
     rename_flags();
     mmap_coherence();
+    window_faults(openp(b"/tmp/memfsmnt/win\0", O_CREAT | O_EXCL | O_RDWR, 0o600), b"window_named");
+    unlinkp(b"/tmp/memfsmnt/win\0");
+    window_faults(syscall3(MEMFD_CREATE, b"win\0".as_ptr() as usize, 0, 0), b"window_memfd");
     tmpfile_link();
     tmpfile_no_name();
     if MEMFS {
@@ -1066,7 +1225,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         big_file(); xattrs(); acl_mode(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
         symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_drops_setid(); overlay_upper(); xattr_budget();
-        umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
+        umount_pins(); umount_bind_cwd(); umount_bind_open(false); umount_bind_open_ns(); umount_lazy(); builtin_trees(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
     }

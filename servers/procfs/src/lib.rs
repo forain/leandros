@@ -128,7 +128,7 @@ impl fscore::synth::DirProvider for PidProv {
             if let Some(tn) = t {
                 // Thread comm: same-thread-group callers bypass DAC (Linux `proc_tid_comm_permission`); the gate decides write opens.
                 let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-                    fscore::types::Access::Open(fl) if fl & 3 != 0 => vfs_server::proc_comm_open_gate(v.s(), tn.s(), cx.pid).map(|_| 0).map_err(errno),
+                    fscore::types::Access::Open(fl) if changes(fl) => vfs_server::proc_comm_open_gate(v.s(), tn.s(), cx.pid).map(|_| 0).map_err(errno),
                     _ => Ok(0),
                 });
                 sp = sp.gated(gate).gate_decides_write();
@@ -230,6 +230,9 @@ impl fscore::synth::DirProvider for RootProv {
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
 
+/// Does an open with these flags need the right to write? O_TRUNC does in every mode.
+fn changes(flags: u32) -> bool { flags & (3 | 0o1000) != 0 }
+
 /// The file `/proc<rem>` (`rem` = `/sys/...`). The values of a writable one belong to the network or user namespace of whoever
 /// opened it (`at`: to that network namespace); the open file keeps it, for whichever task reads or writes.
 fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
@@ -248,7 +251,7 @@ fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
     // Writers depend on the caller's namespaces (netns owner, own userns owner), which the generic owner/mode check cannot
     // express: the open gate applies the same rule as the store. The mode is Linux's: 0644, and 0600 for `fs/protected_*`.
     let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-        fscore::types::Access::Open(fl) => vfs_server::proc_sys_open(&rem, cx.pid, fl & 3 != 0, at).map_err(errno),
+        fscore::types::Access::Open(fl) => vfs_server::proc_sys_open(&rem, cx.pid, changes(fl), at).map_err(errno),
         _ => Ok(0),
     });
     let mode = if root_only { 0o600 } else { 0o644 };
@@ -416,6 +419,7 @@ pub fn mounts_changed(ns: sched::ns::NsId) {
 pub fn mount() -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
+    let room = match fscore::serve::Room::take() { Ok(r) => r, Err(e) => return e as isize };
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
     fs.set_caller_pid(caller_pid_cx);
@@ -428,7 +432,7 @@ pub fn mount() -> isize {
     fs.set_memo_key(memo_key);
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
-    let mut sv = fscore::serve::Serve::new(fs.clone(), "/proc");
+    let mut sv = fscore::serve::Serve::in_room(room, fs.clone(), "/proc");
     // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
     // after fork or when passed to another one.
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);

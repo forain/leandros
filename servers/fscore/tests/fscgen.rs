@@ -7,9 +7,9 @@ use fscore::*;
 use ipc::Message;
 use std::sync::{Arc, Mutex};
 
-struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>> }
+struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>>, mounts: Mutex<Vec<&'static str>> }
 impl H {
-    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None) } }
+    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None), mounts: Mutex::new(vec![]) } }
     fn p(&self, s: &str) -> u64 { let mut v = self.paths.lock().unwrap(); v.push(s.as_bytes().to_vec()); v.len() as u64 }
 }
 impl Host for H {
@@ -21,6 +21,7 @@ impl Host for H {
     fn now_ns(&self) -> u64 { 0 }
     fn strict_links(&self) -> bool { false }
     fn redirect(&self, _: &[u8], _: &[u8]) {}
+    fn mounted_on(&self, p: &[u8]) -> bool { self.mounts.lock().unwrap().iter().any(|m| m.as_bytes() == p) }
 }
 
 struct T { sv: Arc<Serve>, fs: Arc<RamFs>, h: H }
@@ -129,4 +130,70 @@ fn inval_inode_nocb_drops_generic_caches() {
     t.fs.setattr(ino, &sa, &Cx::root()).unwrap();
     t.sv.inval_inode_nocb(ino.0, 0, 0);
     assert_eq!(t.stat("/n").unwrap().size, 4096);
+}
+
+/// A missing name asked for twice is kept per CPU; every way a name can come into being ends that entry, and an unlink makes the
+/// name missing again.
+#[test]
+fn a_kept_missing_name_ends_with_every_kind_of_create() {
+    let t = T::new();
+    let root = t.fs.root().0;
+    let reg = (S_IFREG >> 12) as u64;
+    assert_eq!(t.op(VFS_MKNOD, &["/src"], &[0o644, reg, 0]), 0);
+    let make: [(&str, &dyn Fn(&str) -> i64); 6] = [
+        ("mknod", &|p| t.op(VFS_MKNOD, &[p], &[0o644, reg, 0])),
+        ("mkdir", &|p| t.op(VFS_MKDIR, &[p], &[0o755])),
+        ("symlink", &|p| t.op(VFS_SYMLINK, &["src", p], &[])),
+        ("link", &|p| t.op(VFS_LINK, &["/src", p], &[])),
+        ("rename", &|p| { assert_eq!(t.op(VFS_MKNOD, &["/tmpname"], &[0o644, reg, 0]), 0); t.op(VFS_RENAME, &["/tmpname", p], &[0]) }),
+        ("open", &|p| t.op(VFS_OPEN, &[p], &[0o102, 0o644]).min(0)),
+    ];
+    for (what, f) in make {
+        let path = format!("/n-{what}");
+        let name = &path.as_bytes()[1..];
+        for _ in 0..4 { assert_eq!(t.stat(&path).err(), Some(-2), "{what}: missing"); }
+        assert!(t.sv.__test_lc_neg(root, name), "{what}: kept per CPU");
+        assert_eq!(f(&path), 0, "{what}");
+        assert!(!t.sv.__test_lc_neg(root, name), "{what}: ended by the create");
+        assert!(t.stat(&path).is_ok(), "{what}: found");
+        let rm = if what == "mkdir" { VFS_RMDIR } else { VFS_UNLINK };
+        assert_eq!(t.op(rm, &[&path], &[]), 0, "{what}: removed");
+        for _ in 0..4 { assert_eq!(t.stat(&path).err(), Some(-2), "{what}: missing again"); }
+    }
+}
+
+/// The name an unlink leaves behind is asked for once by the create that follows: no per-CPU entry is made for that.
+#[test]
+fn a_missing_name_is_not_kept_at_its_first_hit() {
+    let t = T::new();
+    let root = t.fs.root().0;
+    let reg = (S_IFREG >> 12) as u64;
+    for _ in 0..3 {
+        assert_eq!(t.op(VFS_MKNOD, &["/c"], &[0o644, reg, 0]), 0);
+        assert_eq!(t.op(VFS_UNLINK, &["/c"], &[]), 0);
+        assert!(!t.sv.__test_lc_neg(root, b"c"));
+    }
+    assert_eq!(t.stat("/c").err(), Some(-2));
+    assert!(!t.sv.__test_lc_neg(root, b"c"));
+}
+
+/// A name with a mount on it stays, by the path the walk ends on; the checks Linux makes before have their own answers.
+#[test]
+fn a_mounted_on_name_is_busy() {
+    let t = T::new();
+    for d in ["/d", "/d/m", "/d/n"] { assert_eq!(t.op(VFS_MKDIR, &[d], &[0o755]), 0); }
+    assert_eq!(t.op(VFS_MKNOD, &["/d/f"], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+    assert_eq!(t.op(VFS_SYMLINK, &["d", "/l"], &[]), 0);
+    *t.h.mounts.lock().unwrap() = vec!["/d/m", "/d/f"];
+    for m in ["/d/m", "/l/m", "/d/n/../m"] {
+        assert_eq!(t.op(VFS_RMDIR, &[m], &[]), -16, "{m}");
+        assert_eq!(t.op(VFS_UNLINK, &[m], &[]), -21, "{m}");
+        assert_eq!(t.op(VFS_RENAME, &[m, "/d/x"], &[0]), -16, "{m}");
+        assert_eq!(t.op(VFS_RENAME, &["/d/n", m], &[0]), -16, "{m}");
+    }
+    assert_eq!(t.op(VFS_UNLINK, &["/l/f"], &[]), -16);
+    assert_eq!(t.op(VFS_RMDIR, &["/l/f"], &[]), -20);
+    t.h.mounts.lock().unwrap().clear();
+    assert_eq!(t.op(VFS_RENAME, &["/l/m", "/l/x"], &[0]), 0);
+    assert_eq!(t.op(VFS_UNLINK, &["/l/f"], &[]), 0);
 }

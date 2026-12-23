@@ -9,6 +9,7 @@
 | xfs | [`servers/xfs`](../../servers/xfs) | first user | read-write with log recovery; optional module |
 | vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), read-write in the built-in server with `fat.rw=1` (`trait_mutations`, policy `Back`, `CASEFOLD`); FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
 | ext4, ext3, ext2 | [`servers/ext4`](../../servers/ext4) | December 2026 | read-only (`RDONLY_ONLY`), log replayed in memory; `ext4` read-write in the built-in server with `ext4.rw=1` (`trait_mutations`, policy `Back`); one module `ext4.ko`, built in by default; see [filesystems.md](filesystems.md#ext4-ext3-ext2) |
+| nfs, nfs4 | [`servers/nfs`](../../servers/nfs) | December 2026 | NFS 4.2 client, `REMOTE` and `NOPERM` like FUSE; off by default; see [nfs.md](nfs.md) |
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |
@@ -39,6 +40,8 @@ Design records with the measurements behind each row are under [`docs/design/`](
 
 `fscore::filemap` is the shared page cache: filesystems implement `AddressSpaceOps` and get `read`, `write`, `mmap` faults, writeback, `fsync`/`msync` errseq reporting and `SEEK_DATA`/`SEEK_HOLE`. A filesystem that sets `FsFeatures::PCREAD` implements no `read_user`; the generic page-cache read serves it (xfs, overlay, FUSE). Writable `MAP_SHARED` mappings of a page-cache file are real shared mappings (a mapping that cannot be shared fails instead of degrading to a private copy), including FUSE. `O_DIRECT` follows Linux's alignment rule on every path. Range operations (`fallocate`, `copy_file_range`, `FICLONE`, `FIEMAP`, `chattr +i/+a`) are implemented once, with per-filesystem hooks.
 
+A page-cache key is 24 bits of superblock id over 40 bits of inode number (`fast::key_of`). Ids are used again after about 16.7 million mounts: a new mount never gets the id of a mount that is still there (also a lazily unmounted one), of one of the last 1024 that went away, or of a file that is still cached or mapped. The registry looks for that once in 4096 mounts (`fscore::sbid`), opening a file costs nothing for it.
+
 ### Mount API
 
 `fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount` of an fsmount fd, `mount_setattr` and `mount(2)` share one configuration and mount path. Filesystem types live in a registry (`fstype`): a type has a parameter table, flags (`REQUIRES_DEV`, `USERNS_MOUNT`) and a `get_tree`. An unknown type is `ENODEV`. A device or path given with `fsconfig` is resolved and pinned at that moment. The crun pattern (a private procfs or sysfs opened below an fsmount fd, an fsmount moved from another mount namespace) works.
@@ -65,9 +68,11 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `fscore.fs=` | all on | comma list; `none` or `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs ignores the knob and `fscore=0\|1`: its old path was deleted) |
+| `fscore.fs=` | all on | comma list; `none` or `-xfs` keeps xfs on its old server path (f2fs and FUSE ignore the knob and `fscore=0\|1`: their old paths were deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
+| `memfd.memfs=` | `0` | `1`: `memfd_create` on memfs |
+| `tmpfs.builtin=` | none | `all`, or a list of `tmp`, `shm`, `run`: the trees that exist from boot are memfs instances too |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |

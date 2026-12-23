@@ -1,4 +1,4 @@
-//! `oomtest mntgrow user|ns|host|perm|mid|race|names|f2fs` (lane mountgrow): the tables behind mounts and fanotify permission events grow while the kernel
+//! `oomtest mntgrow user|ns|host|perm|mid|caches|race|names|f2fs` (lane mountgrow): the tables behind mounts and fanotify permission events grow while the kernel
 //! refuses every heap block above 32 KiB (boot knob `kmem.failinj=1`, `size 32769`), as it does when memory is fragmented. A mount
 //! then succeeds or is ENOMEM and leaves nothing behind; an umount always succeeds.
 //!
@@ -7,9 +7,10 @@
 //! * `host`: the initial namespace: tmpfs, devpts and self binds, and a namespace copied from it
 //! * `perm`: 700 openers wait for the answer of a fanotify group; one whose event has no place is refused at once (EPERM, as on Linux)
 //! * `mid`:  memory runs out in the middle of a namespace copy, a recursive bind and an open_tree, at every place one after the other
+//! * `caches`: memory runs out at every block of the caches of a new overlay and tmpfs mount, one after the other
 //! * `race`: processes mount and unmount at once, some of them each other's mounts: no mount loses its place in the table to another one
 //! * `names`: two processes mount on one name while two unmount it: every mount can be unmounted in the end
-//! * `f2fs [MNT]`: the same race for the f2fs volume mounted at MNT (/home), which is mounted again afterwards
+//! * `f2fs [MNT]`: the same as `caches` and the same race for the f2fs volume mounted at MNT (/home), which is mounted again afterwards
 
 use std::ffi::{c_char, c_long, c_void, CString};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -246,6 +247,39 @@ fn mid(k: Knob) -> Result<String, String> {
     Ok(format!("refused at every place: {}", said.join(", ")))
 }
 
+/// A mount of its own kind for `what`: blocks from 6000 bytes on (the caches of a mount) are refused after the first `n`, for n = 0, 1,
+/// ... until it works. Each refusal is ENOMEM and leaves nothing behind.
+fn caches(k: Knob) -> Result<String, String> {
+    let t = c(&format!("{DIR}/caches"));
+    std::fs::create_dir_all(t.to_str().unwrap()).map_err(|e| e.to_string())?;
+    let mut said = Vec::new();
+    for w in [What::overlay(), What { src: c("none"), fs: c("tmpfs"), opt: c("") }] {
+        said.push(refused_each(k, &w, &t, 5)?);
+    }
+    Ok(format!("refused at every place: {}", said.join(", ")))
+}
+
+/// Mount `w` at `t` with memory for no block of 6000 bytes or more, for one, for two ...: ENOMEM that leaves nothing behind, until
+/// it is mounted; then it is unmounted. At least `least` places must have refused it.
+fn refused_each(k: Knob, w: &What, t: &CString, least: usize) -> Result<String, String> {
+    let what = w.fs.to_str().unwrap();
+    let before = (listed(), superblocks());
+    let mut n = 0;
+    loop {
+        k.cmd(&format!("size 6000 {n}\n"));
+        let e = w.mount(t);
+        k.off();
+        if e == 0 { break; }
+        if e != ENOMEM || n == 100 { return Err(format!("{what} with {n} blocks: errno {e}")); }
+        let now = (listed(), superblocks());
+        if now != before { return Err(format!("{what} refused after {n} blocks leaves (mounts, superblocks) {now:?}, not {before:?}")); }
+        n += 1;
+    }
+    if unsafe { umount2(t.as_ptr(), 0) } != 0 { return Err(format!("umount of {what}: errno {}", err())); }
+    if n < least { return Err(format!("{what} was refused at {n} places only")); }
+    Ok(format!("{what} {n}"))
+}
+
 /// One process: mount, look for the mount in the kernel's table, unmount, again for 6 s. The rounds.
 fn racer(i: usize) -> Result<usize, String> {
     let dir = format!("{DIR}/race{i}");
@@ -307,7 +341,7 @@ fn race(w: &What, mounters: &[usize], umounters: &[usize]) -> Result<String, Str
 }
 
 /// The race with the volume at `at`: it is unmounted for the test, and mounted again with the options it had.
-fn f2fs(at: &str) -> Result<String, String> {
+fn f2fs(k: Knob, at: &str) -> Result<String, String> {
     let line = || std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines().find(|l| l.split(' ').nth(4) == Some(at) && l.contains(" - f2fs ")).map(str::to_string);
     let options = |l: &str| l.split(' ').nth(5).unwrap_or("").to_string();
     let first = line().ok_or(format!("no f2fs volume is mounted at {at}"))?;
@@ -321,7 +355,8 @@ fn f2fs(at: &str) -> Result<String, String> {
         if err() != 16 || t0.elapsed() > Duration::from_secs(20) { return Err(format!("umount {at}: errno {}", err())); }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let r = race(&w, &[4], &[4]);
+    // The caches of the volume are 8 blocks more than those every mount has.
+    let r = refused_each(k, &w, &home, 12).and_then(|a| race(&w, &[4], &[4]).map(|b| format!("refused at every place: {a}; {b}")));
     let e = mnt(&w.src, &home, "f2fs", flags);
     if e != 0 { return Err(format!("mounting {dev} at {at} again: errno {e} (the race: {r:?})")); }
     let has = line().map(|l| options(&l)).unwrap_or_default();
@@ -426,10 +461,11 @@ pub fn run(what: &str) -> i32 {
         }
         "host" => host(k, &targets),
         "perm" => perm(k),
+        "caches" => caches(k),
         "race" => race(&What::overlay(), &[4, 5], &[4, 5]),
         "names" => race(&What::overlay(), &[4, 4], &[4, 4]),
-        "f2fs" => f2fs(&std::env::args().nth(3).unwrap_or("/home".into())),
-        _ => Err("user, ns, host, perm, mid, race, names or f2fs".into()),
+        "f2fs" => f2fs(k, &std::env::args().nth(3).unwrap_or("/home".into())),
+        _ => Err("user, ns, host, perm, mid, caches, race, names or f2fs".into()),
     };
     k.off();
     let _ = std::fs::remove_dir_all(DIR);

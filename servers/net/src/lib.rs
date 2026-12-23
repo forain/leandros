@@ -2769,11 +2769,18 @@ fn xfer_drop(x: XferFd) {
 /// `dst`'s table, close-on-exec — an SCM_RIGHTS transfer without the socket,
 /// so sockets and VFS descriptors alike keep sharing their open description.
 /// EBADF for a descriptor that cannot be transferred.
-pub fn dup_fd_across(src: u32, fd: usize, dst: u32) -> isize {
-    let Some(x) = xfer_export(src, fd) else { return -9 };
+///
+/// `still` is asked when the reference is taken and before `dst` gets it. None: it said no, and nothing was done.
+pub fn dup_fd_across(src: u32, fd: usize, dst: u32, still: impl Fn() -> bool) -> Option<isize> {
+    let x = xfer_export(src, fd);
+    if !still() {
+        if let Some(x) = x { xfer_drop(x); }
+        return None;
+    }
+    let Some(x) = x else { return Some(-9) };
     let r = xfer_import(dst, x.clone(), true);
     if r < 0 { xfer_drop(x); }
-    r
+    Some(r)
 }
 
 /// A second in-flight reference to what `x` names, for a MSG_PEEK that
@@ -4026,6 +4033,7 @@ mod syngate;
 mod sysnet;
 mod lotap;
 mod sa;
+pub mod ksock;
 mod msgvec;
 
 pub fn init() {
@@ -5217,7 +5225,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             let explicit_port = port != 0;
             // Ports below 1024 need CAP_NET_BIND_SERVICE (root): Linux's
             // net.ipv4.ip_unprivileged_port_start default, EACCES.
-            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) { return err_reply(-13); }
+            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) && !ksock::owns(pid) { return err_reply(-13); }
             let ip = parsed.ip;
             // A V6ONLY socket cannot take a v4-mapped address (Linux inet6_bind: EINVAL).
             if sdom == AF_INET6 && matches!(ip, IpAddress::Ipv4(_)) {
@@ -10391,15 +10399,16 @@ pub fn open_sock_fds(pid: u32) -> alloc::vec::Vec<usize> {
     }
 }
 
-/// Whether `fd` is a datagram socket (SOCK_DGRAM or SOCK_RAW): an EPIPE from
-/// one never raises SIGPIPE, as on Linux (stream and seqpacket only).
-pub fn sock_is_dgram(pid: u32, fd: usize) -> bool {
+/// Whether `fd` is a stream socket: only there does an EPIPE raise SIGPIPE. On
+/// Linux it is the protocol's send function that raises it; those of AF_UNIX
+/// SOCK_SEQPACKET and SOCK_DGRAM, which work by message, only return the error.
+pub fn sock_is_stream(pid: u32, fd: usize) -> bool {
     let pid = sched::tgid_of(pid);
     let Some(slot) = fd_to_slot(fd) else { return false };
     let tbls = SOCK_TABLES.read();
     tbls.of(pid)
         .map_or(false, |t| slot < t.socks.len() && t.socks[slot].in_use
-            && matches!(t.socks[slot].sock_type & 0xf, x if x == SOCK_DGRAM as u8 || x == 3))
+            && t.socks[slot].sock_type & 0xf == SOCK_STREAM as u8)
 }
 
 pub fn sock_is_open(pid: u32, fd: usize) -> bool {

@@ -249,9 +249,12 @@ pub fn ptmx_open(pid: u32, inst: u32, flags: u32) -> Result<VnodeKind, i32> {
         return Err(-13); // EACCES
     }
     match tty_server::pty::alloc_in(inst) {
-        Some(pair) => { pts_meta_init(pair, pid); Ok(VnodeKind::Pty { pair: pair as u16, is_master: true }) }
+        Ok(pair) => { pts_meta_init(pair, pid); Ok(VnodeKind::Pty { pair: pair as u16, is_master: true }) }
         // ENOSPC, as Linux's devpts answers at its pty limit.
-        None => { report_pool_full("pty", tty_server::pty::MAX_PTYS); Err(-28) }
+        Err(e) => {
+            if e == sched::share::Refused::Full { report_pool_full("pty", tty_server::pty::MAX_PTYS); }
+            Err(-28)
+        }
     }
 }
 

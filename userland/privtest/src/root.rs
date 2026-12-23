@@ -3,7 +3,7 @@
 //! cases in a child that drops to PRIVTEST_UID.
 
 use crate::sys::*;
-use crate::{drop_and_run, Ctx};
+use crate::{drop_and_run, CapData, CapHdr, Ctx};
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 
@@ -177,9 +177,6 @@ unsafe fn root_audio_cases() {
     expect("root_audio_reopen_after_close_ok", b as i64, 0);
     if b >= 0 { close(b); }
 }
-
-#[repr(C)]
-struct CapHdr { version: u32, pid: i32 }
 
 unsafe fn root_cases(c: &Ctx) {
     out!("-- root cases (pid {})\n", getpid());
@@ -656,6 +653,8 @@ unsafe fn root_nosuid_cases() {
 // of the target's real/effective/saved ids, and the target dumpable. Same
 // real uid alone (a set-user-ID program the user started) is not enough.
 const TARGET_FD: i32 = 40;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
 unsafe fn spawn_target(mode: i32) -> pid_t {
     let (uu, gg) = (u(), g());
     let mut fds = [0i32; 2];
@@ -712,6 +711,192 @@ unsafe fn root_pidfd_getfd_cases() {
     if ok { add_fail(in_child(getfd_as_user, &mut t as *mut [pid_t; 5] as *mut c_void)); }
     else { skip("pidfd_getfd", "target setup failed"); }
     for m in 1..=4 { if t[m] > 0 { reap(t[m]); } }
+}
+
+// ── One rule for looking into another process ────────────────────────────────
+// ptrace_may_access, over all ways in: files and links of /proc/<pid>, pidfd_getfd, get_robust_list. Equal ids are not
+// enough: the target must be dumpable, and have no capability and no user namespace that the caller doesn't.
+const CAP_DAC_OVERRIDE: u32 = 1;
+const CAP_NET_RAW: u32 = 13;
+const CAP_SYS_PTRACE: u32 = 19;
+const CAP_SYS_RESOURCE: u32 = 24;
+const CLONE_NEWUSER: i64 = 0x1000_0000;
+const PR_SET_KEEPCAPS: i32 = 8;
+/// Exactly the capabilities `mask` (permitted and effective).
+unsafe fn only_caps(mask: u32) -> bool {
+    let mut hdr = CapHdr { version: 0x20080522, pid: 0 };
+    let mut data = [CapData { eff: 0, perm: 0, inh: 0 }; 2];
+    data[0].eff = mask; data[0].perm = mask;
+    sc!(SYS_CAPSET, &mut hdr as *mut CapHdr, data.as_mut_ptr()) == 0
+}
+/// A process of the test user with TARGET_FD open. 0: an ordinary one; 1: not dumpable; 2: with CAP_NET_RAW; 3: in a user
+/// namespace of its own.
+unsafe fn spawn_access_target(kind: i32) -> pid_t {
+    let mut fds = [0i32; 2];
+    let mut ch = 0u8;
+    if pipe(fds.as_mut_ptr()) < 0 { return -1; }
+    let p = fork();
+    if p == 0 {
+        close(fds[0]);
+        let mut ok = true;
+        if kind == 2 { ok = prctl(PR_SET_KEEPCAPS, 1usize, 0usize, 0usize, 0usize) == 0; }
+        ok = ok && drop_to(u(), g()) == 0;
+        if kind == 2 { ok = ok && only_caps(1 << CAP_NET_RAW); }
+        ok = ok && prctl(PR_SET_DUMPABLE, (kind != 1) as usize, 0usize, 0usize, 0usize) == 0;
+        if kind == 3 { ok = ok && sc!(SYS_UNSHARE, CLONE_NEWUSER) == 0; }
+        let mut pp = [0i32; 2];
+        ok = ok && pipe(pp.as_mut_ptr()) == 0 && dup2(pp[0], TARGET_FD) == TARGET_FD;
+        write(fds[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+        close(fds[1]);
+        loop { pause(); }
+    }
+    close(fds[1]);
+    if p > 0 { read(fds[0], &mut ch as *mut u8 as *mut c_void, 1); }
+    close(fds[0]);
+    if ch != b'y' { if p > 0 { reap(p); } return -1; }
+    p
+}
+/// Every way into `t`: all of them work, or all are refused, /proc with EACCES and the system calls with EPERM.
+unsafe fn ways_in(what: &str, t: pid_t, allowed: bool) {
+    let (file, call) = if allowed { (0, 0) } else { (EACCES, EPERM) };
+    let mut link = [0u8; 64];
+    let env = open(bf!(64, "/proc/{}/environ", t).p(), O_RDONLY);
+    expect(bf!(64, "access_{}_environ", what).s(), env as i64, file);
+    if env >= 0 { close(env); }
+    let maps = open(bf!(64, "/proc/{}/maps", t).p(), O_RDONLY);
+    expect(bf!(64, "access_{}_maps", what).s(), maps as i64, file);
+    if maps >= 0 { close(maps); }
+    for name in ["exe", "ns/net", "ns/user"] {
+        let r = readlink(bf!(64, "/proc/{}/{}", t, name).p(), link.as_mut_ptr(), link.len());
+        expect(bf!(64, "access_{}_link_{}", what, name).s(), r as i64, file);
+    }
+    let r = readlink(bf!(64, "/proc/{}/fd/{}", t, TARGET_FD).p(), link.as_mut_ptr(), link.len());
+    expect(bf!(64, "access_{}_link_fd", what).s(), r as i64, file);
+    let (mut head, mut len) = (0usize, 0usize);
+    expect(bf!(64, "access_{}_robust_list", what).s(),
+           sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize), call);
+    expect(bf!(64, "access_{}_getfd", what).s(), getfd_of(t), call);
+}
+/// The list of descriptors has mode 0500 and no other rule: 0, or the errno of the open.
+unsafe fn open_fd_list(t: pid_t) -> i64 {
+    let fd = open(bf!(64, "/proc/{}/fd", t).p(), O_RDONLY);
+    let e = errno();
+    if fd >= 0 { close(fd); }
+    set_errno(e);
+    fd as i64
+}
+unsafe fn open_oom_adj(t: pid_t) -> i64 {
+    let fd = open(bf!(64, "/proc/{}/oom_score_adj", t).p(), O_WRONLY);
+    let e = errno();
+    if fd >= 0 { close(fd); }
+    set_errno(e);
+    fd as i64
+}
+unsafe fn access_as_user(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
+    ways_in("same_user", t[0], true);
+    ways_in("undumpable", t[1], false);
+    ways_in("more_caps", t[2], false);
+    // The user who made the namespace has every capability in it.
+    ways_in("own_userns", t[3], true);
+    expect("fd_list_same_user_ok", open_fd_list(t[0]), 0);
+    expect("fd_list_undumpable_eacces", open_fd_list(t[1]), EACCES);
+    expect("fd_list_more_caps_ok", open_fd_list(t[2]), 0);
+    expect("oom_adj_same_user_ok", open_oom_adj(t[0]), 0);
+    expect("oom_adj_undumpable_eacces", open_oom_adj(t[1]), EACCES);
+}
+unsafe fn access_from_userns(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    if drop_to(u(), g()) != 0 || sc!(SYS_UNSHARE, CLONE_NEWUSER) != 0 { check("access_userns", false, "setup failed"); return; }
+    ways_in("from_userns", t[0], false);
+}
+unsafe fn access_with_ptrace_cap(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    // The second one for the file rights of root without capabilities on another user's files.
+    if !only_caps(1 << CAP_SYS_PTRACE | 1 << CAP_DAC_OVERRIDE) { check("access_capset", false, "capset failed"); return; }
+    ways_in("cap_undumpable", t[1], true);
+    ways_in("cap_more_caps", t[2], true);
+    let mut old = Rlimit { cur: 0, max: 0 };
+    expect("prlimit_other_ptrace_cap_eperm", prlimit(t[0], RLIMIT_NOFILE, core::ptr::null(), &mut old) as i64, EPERM);
+}
+unsafe fn prlimit_with_resource_cap(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    if !only_caps(1 << CAP_SYS_RESOURCE) { check("access_capset", false, "capset failed"); return; }
+    let mut old = Rlimit { cur: 0, max: 0 };
+    expect("prlimit_other_resource_cap_ok", prlimit(t[0], RLIMIT_NOFILE, core::ptr::null(), &mut old) as i64, 0);
+}
+/// `privtest --exec-hidden N`: not dumpable, then with a close-on-exec TARGET_FD, then N-1 of itself. Nobody else may ever get
+/// TARGET_FD: the image that has it is not dumpable, and the next one is, but does not have it.
+pub unsafe fn exec_hidden(left: *const u8) -> i32 {
+    if prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) != 0 { return 2; }
+    let mut n = 0u32;
+    let mut i = 0;
+    while (*left.add(i)).is_ascii_digit() { n = n * 10 + (*left.add(i) - b'0') as u32; i += 1; }
+    if n == 0 { return 0; }
+    let mut pp = [0i32; 2];
+    if pipe(pp.as_mut_ptr()) != 0 || dup2(pp[0], TARGET_FD) != TARGET_FD { return 3; }
+    for fd in [pp[0], pp[1], TARGET_FD] { if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 { return 4; } }
+    // An empty list, whose address the next image doesn't have either: its own is null.
+    static mut LIST: [usize; 3] = [0; 3];
+    let list = &raw mut LIST;
+    (*list)[0] = list as usize;
+    if sc!(SYS_SET_ROBUST_LIST, list as usize, core::mem::size_of::<[usize; 3]>()) != 0 { return 6; }
+    let mut me = [0u8; 256];
+    crate::self_path(&mut me);
+    let next = bf!(16, "{}", n - 1);
+    let av = [b"privtest\0".as_ptr(), b"--exec-hidden\0".as_ptr(), next.p(), core::ptr::null()];
+    execv(me.as_ptr(), av.as_ptr());
+    5
+}
+unsafe fn look_during_exec(a: *mut c_void) {
+    let t = *(a as *const pid_t);
+    if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
+    let (mut refused, mut got, mut links, mut lists, mut ended) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut link = [0u8; 64];
+    let path = bf!(64, "/proc/{}/fd/{}", t, TARGET_FD);
+    loop {
+        let r = getfd_of(t);
+        let e = errno();
+        if r >= 0 { got += 1; }
+        if r < 0 && e == EPERM { refused += 1; ended = 0; } else { ended += 1; }
+        // The end: no process, or (a zombie on some kernels) never again one that refuses.
+        if r < 0 && e == ESRCH || ended > 50_000 { break; }
+        if readlink(path.p(), link.as_mut_ptr(), link.len()) >= 0 { links += 1; }
+        let (mut head, mut len) = (0usize, 0usize);
+        if sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize) == 0 && head != 0 { lists += 1; }
+    }
+    out!("   refused {}, descriptors {}, links {}, robust lists {}\n", refused, got, links, lists);
+    check("exec_race_looked", refused > 0, "the target was never seen while not dumpable");
+    check("exec_race_no_descriptor", got == 0, "a descriptor of the image that is not dumpable came out");
+    check("exec_race_no_robust_list", lists == 0, "the robust list of the image that is not dumpable was read");
+    check("exec_race_no_link", links == 0, "a link of the image that is not dumpable was read");
+}
+unsafe fn root_exec_race_case() {
+    let mut t = fork();
+    if t == 0 {
+        if drop_to(u(), g()) != 0 { _exit(6); }
+        _exit(exec_hidden(b"300\0".as_ptr()));
+    }
+    if t < 0 { skip("exec_race", "fork failed"); return; }
+    add_fail(in_child(look_during_exec, &mut t as *mut pid_t as *mut c_void));
+    let mut st = 0;
+    waitpid(t, &mut st, 0);
+    check("exec_race_target_done", wifexited(st) && wexitstatus(st) == 0, "the chain of execs did not come to its end");
+}
+unsafe fn root_access_cases() {
+    let mut t = [0 as pid_t; 4];
+    for (k, p) in t.iter_mut().enumerate() { *p = spawn_access_target(k as i32); }
+    let ok = t.iter().all(|&p| p > 0);
+    check("access_targets", ok, "a target could not be set up");
+    if ok {
+        let a = &mut t as *mut [pid_t; 4] as *mut c_void;
+        for f in [access_as_user as unsafe fn(*mut c_void), access_from_userns, access_with_ptrace_cap, prlimit_with_resource_cap] {
+            add_fail(in_child(f, a));
+        }
+    }
+    for p in t { if p > 0 { reap(p); } }
+    root_exec_race_case();
 }
 
 // ── fsuid / fsgid ────────────────────────────────────────────────────────────
@@ -805,6 +990,7 @@ pub unsafe fn root_main(c: &mut Ctx) -> i32 {
     root_sgid_chmod_cases();
     root_tmpfs_flag_cases();
     root_pidfd_getfd_cases();
+    root_access_cases();
     root_fsuid_cases(c);
     crate::hardening::root_hardening_cases();
     crate::sticky::root_sticky_cases();

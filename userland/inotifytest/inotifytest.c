@@ -1329,7 +1329,7 @@ static void t_fan_hardlink(void)
 #endif
 #define FANX_ERRNO(e) (FAN_DENY | ((unsigned)(e) << 24))
 
-struct fidrec { int type; unsigned dev_lo, dev_hi, hb; int ht; unsigned long long ino; char name[64]; };
+struct fidrec { int type; unsigned dev_lo, dev_hi, hb; int ht; unsigned long long ino; unsigned gen; char name[64]; };
 struct fidev { unsigned long long mask; int fd, pid, nr; struct fidrec r[3]; };
 
 /* Parse like fsnotifywait: walk events by event_len, info records by hdr.len. */
@@ -1353,6 +1353,7 @@ static int fid_drain(int ffd, struct fidev *g, int max)
                 memcpy(&r->dev_lo, h + 4, 4); memcpy(&r->dev_hi, h + 8, 4);
                 memcpy(&r->hb, h + 12, 4); memcpy(&r->ht, h + 16, 4);
                 if (r->hb >= 8 && 20 + r->hb <= len) memcpy(&r->ino, h + 20, 8);
+                if (r->hb >= 12 && 20 + r->hb <= len) memcpy(&r->gen, h + 28, 4);
                 if ((h[0] == 2 || h[0] == 10 || h[0] == 12) && 20 + r->hb < len) snprintf(r->name, sizeof r->name, "%s", (char *)h + 20 + r->hb);
                 g[k].nr++;
             }
@@ -1517,6 +1518,48 @@ static void t_fhandle(void)
     if (pfd >= 0) close(pfd);
     if (mfd >= 0) close(mfd);
     if (ffd >= 0) close(ffd);
+}
+
+/* The handle in a FID record is the one name_to_handle_at gives, generation included, and opens the file: for the
+ * object, for its directory, and in the event of its deletion. On the root filesystem, whose generations are not 0. */
+static void t_fhandle_event(void)
+{
+    const char *d = "/root/fhevent", *p = "/root/fhevent/f";
+    mkdir(d, 0755); unlink(p);
+    int f = open(p, O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
+    struct fh20 hf, hd; int mid; memset(&hf, 0, sizeof hf); hf.hb = 20; memset(&hd, 0, sizeof hd); hd.hb = 20;
+    int nh = syscall(FH_N2H, AT_FDCWD, p, &hf, &mid, 0) == 0 && syscall(FH_N2H, AT_FDCWD, d, &hd, &mid, 0) == 0;
+    int a = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    int b = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_DFID_NAME | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    int m = a >= 0 && b >= 0 && fanotify_mark(a, FAN_MARK_ADD, FAN_ATTRIB | FAN_DELETE_SELF, AT_FDCWD, p) == 0
+         && fanotify_mark(b, FAN_MARK_ADD, FAN_ATTRIB | FAN_EVENT_ON_CHILD, AT_FDCWD, d) == 0;
+    chmod(p, 0600);
+    struct fidev ga[4], gb[4]; int nb = m ? fid_drain(b, gb, 4) : 0;
+    /* the record's own bytes open the file */
+    struct fh20 h; memset(&h, 0, sizeof h); int fd = -1, md = open(d, O_RDONLY | O_DIRECTORY);
+    int dir = 0, obj = 0;
+    for (int i = 0; nb >= 1 && i < gb[0].nr; i++) {
+        struct fidrec *r = &gb[0].r[i];
+        if (r->type == 2) dir = r->ino == hd.ino && r->gen == hd.gen;
+        if (r->type == 1) {
+            obj = r->ino == hf.ino && r->gen == hf.gen;
+            h.hb = r->hb; h.ht = r->ht; h.ino = r->ino; h.gen = r->gen;
+            fd = (int)syscall(FH_OPEN, md, &h, O_RDONLY);
+        }
+    }
+    int e = errno;
+    unlink(p);
+    int na = m ? fid_drain(a, ga, 4) : 0;
+    int gone = na == 2 && ga[0].r[0].gen == hf.gen && ga[1].mask == FAN_DELETE_SELF && ga[1].r[0].ino == hf.ino && ga[1].r[0].gen == hf.gen;
+    if (!(nh && m && dir && obj && fd >= 0 && gone))
+        printf("  fhandle_event: nh=%d m=%d nb=%d dir=%d obj=%d fd=%d e=%d na=%d gen %u/%u\n", nh, m, nb, dir, obj, fd, e, na, hf.gen, na > 0 ? ga[na - 1].r[0].gen : 0);
+    report("t_fhandle_event_generation", nh && m && dir && obj && gone);
+    report("t_fhandle_event_opens", fd >= 0);
+    if (fd >= 0) close(fd);
+    if (md >= 0) close(md);
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    rmdir(d);
 }
 
 /* Handle follows the inode: rename, hard link, delete, on directory `dir`. */
@@ -2079,7 +2122,7 @@ static void t_hl_cases(void)
     t_fan_basic(); t_fan_mount(); t_fan_child(); t_fan_remove_flush(); t_fan_einval(); t_fan_eperm();
     t_fanperm_deny(); t_fanperm_allow(); t_fanperm_access(); t_fanperm_close_allows(); t_fanperm_self(); t_fanperm_einval(); t_fan_ignore();
     t_fan_hardlink();
-    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
+    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
 }
 

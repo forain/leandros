@@ -91,6 +91,10 @@ pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), i32> {
     Ok(())
 }
 
+/// `Arc::new(x)`, or ENOMEM.
+#[cfg(feature = "kernel")]
+pub fn arc<T>(x: T) -> Result<alloc::sync::Arc<T>, i32> { alloc::sync::Arc::try_new(x).map_err(|_| ENOMEM) }
+
 /// A copy of `s`, or ENOMEM.
 pub fn copy(s: &[u8]) -> Result<Vec<u8>, i32> {
     let mut v = Vec::new();
@@ -151,6 +155,7 @@ impl<V> Table<V> {
         }
     }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.flat.iter().map(|e| &e.1).chain(self.more.values()) }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> { self.flat.iter_mut().map(|e| &mut e.1).chain(self.more.values_mut()) }
     pub fn len(&self) -> usize { self.flat.len() + self.more.len() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 }

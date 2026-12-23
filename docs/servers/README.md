@@ -121,6 +121,7 @@ Server-side handles are released on **every** path out of a task, not only a cle
 - [vfs.md](vfs.md) — fd tables, path resolution, mounts, tmpfs, shared memory, pipes, `/proc`, synthetic `/sys`, open-file pools, permission enforcement in resolution.
 - [fscore.md](fscore.md) — the shared file-system layer: `Serve`, dcache and per-CPU path cache, page cache, mount API, synthetic trees, shrinkers, filesystem modules and the knobs.
 - [filesystems.md](filesystems.md) — the f2fs server (on fscore), xfs, overlayfs, `/dev` on memfs, the xattr/ACL contract crate, the block-device layer (loop, GPT, BLKPG), `/dev/root` and USB root.
+- [nfs.md](nfs.md) — the NFS 4.2 client: consistency, recovery, options, what is missing.
 - [networking.md](networking.md) — smoltcp TCP/IP and IPv6 with DHCP, ICMP and congestion control, path MTU, an nftables rule engine, rtnetlink and `SIOCGIF*`, and AF_UNIX in full.
 - [netctl.md](netctl.md) — the `/dev/netctl` network control protocol (interfaces, route metrics, Wi-Fi radio class, profiles), ABI 1 (additions such as `SET_METRIC` are new ioctls, not layout changes).
 - [tty-and-vt.md](tty-and-vt.md) — the tty server, line discipline, job control, PTYs, virtual terminals and VT switching.

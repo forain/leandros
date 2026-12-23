@@ -809,6 +809,8 @@ impl Opener {
     /// Effective capabilities, in its own user namespace.
     pub fn caps(&self) -> u64 { self.cr.3 }
     pub fn fsuid(&self) -> u32 { self.fsuid }
+    /// The process the file is about: for [`opener`], who opened it.
+    pub fn target(&self) -> u32 { self.tgid }
     pub fn userns(&self) -> NsId { self.cr.0 }
     /// `caps::pid_capable_in` with what the task had then.
     pub fn capable(&self, target: NsId, cap: u32) -> bool { crate::caps::capable_snap(self.cr.0, self.cr.1, self.cr.3, target, cap) }
@@ -1285,7 +1287,7 @@ pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize 
     if flags == 0 || flags & !KNOWN != 0 { return -22; }
     // Linux validate_nsset: the right to look into the process, as for its
     // /proc/<pid>/ns files.
-    let r = crate::cred::ptrace_attach_check(tgid);
+    let r = crate::cred::ptrace_read_real_check(tgid);
     if r < 0 { return r; }
     let mut items = alloc::vec::Vec::new();
     {

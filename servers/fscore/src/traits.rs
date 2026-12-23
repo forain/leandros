@@ -46,13 +46,13 @@ pub trait SuperOps {
     /// `drop_block_caches` and reports nothing.
     fn drop_block_caches_counted(&self) -> (usize, usize) { self.drop_block_caches(); (0, 0) }
     fn shutdown(&self) {}
+    /// umount(2) with MNT_FORCE (Linux `umount_begin`), before it is known whether the mount is busy: a file system that waits for a
+    /// server ends the waiting calls and starts no new ones. Must not wait. Default: nothing, a local one has nobody to wait for.
+    fn umount_begin(&self) {}
     /// Finish the volume for reboot, poweroff, kexec and remount read-only: everything dirty is already written back
     /// (the generic layer did `writepages`), now commit it and leave the medium clean (unmount record, log covered).
     /// The mount stays usable read-only afterwards. May sleep. Default: nothing to finish.
     fn finish(&self) -> R<()> { Ok(()) }
-    /// umount(2) with MNT_FORCE, before anything else: end every wait for a server that may never answer. What is not written
-    /// is lost. May not sleep for the server.
-    fn umount_begin(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.
@@ -190,6 +190,8 @@ pub trait FileOps {
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
+    /// The same for another inode: an open that looks at nothing of the caller. `gen` as in `open_gen`.
+    fn open_plain(&self, _ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { None }
     /// close(2) of a descriptor (Linux `->flush`): write back and report the error to the closer.
     /// Dirty pages stay dirty when it fails. Default: nothing to flush.
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }

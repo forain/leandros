@@ -219,6 +219,9 @@ impl FsFeatures {
     /// Regular-file reads go through the open handle (`FileOps::read_file` with the reader's `Cx`), not `read_user`: a
     /// decision taken at open (a gate token) reaches every read of that handle. Synth trees.
     pub const HANDLE_READ: u32 = 1 << 14;
+    /// sync(2), syncfs(2) and the last write-back before a reboot are `SuperOps::sync_fs(true)` alone: the filesystem keeps track of its
+    /// dirty pages itself (NFS). For a `REMOTE` one without this they do nothing to the whole mount (FUSE).
+    pub const OWN_SYNC: u32 = 1 << 15;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
@@ -268,6 +271,8 @@ impl FsTypeFlags {
     pub const USERNS_MOUNT: u32 = 2;
     /// Module file systems: only read-only mounts, behind the block-layer write fence.
     pub const RDONLY_ONLY: u32 = 1 << 8;
+    /// The source is a server's directory (`server:/path`), listed as given in /proc/mounts.
+    pub const NET: u32 = 1 << 9;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 

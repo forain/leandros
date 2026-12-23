@@ -1,6 +1,6 @@
 //! interp — the ELF interpreter (PT_INTERP) of an exec is the file that was checked:
 //!
-//!  a. it needs execute permission, a mount that is not noexec, and must be a regular file; its absence is ENOENT.
+//!  a. it needs execute permission, a mount that is not noexec, and must be a regular file; its absence is ENOENT, a damaged one ELIBBAD.
 //!  b. an execute-only one works, and makes the image not dumpable (Linux `would_dump`).
 //!  c. the loader that runs is the one that was checked, also while another thread reuses descriptor numbers: for a
 //!     plain program, a set-uid one and a set-uid `#!` interpreter.
@@ -121,6 +121,7 @@ impl Path {
 unsafe fn nothing() {}
 
 unsafe fn test_rules(dir: &[u8], root: bool) -> c_int {
+    extern "C" { fn setresuid(r: u32, e: u32, s: u32) -> c_int; }
     let mut f = 0;
     let ld = Path::new(dir, b"/.interp-ld\0");
     let prog = Path::new(dir, b"/.interp-prog\0");
@@ -129,6 +130,9 @@ unsafe fn test_rules(dir: &[u8], root: bool) -> c_int {
     }
     let mut check = |name: &[u8], want: c_int| if !expect(name, run_as_user(prog.s(), b"x\0", nothing), want) { f += 1; };
     check(b"interp_runs\0", GOOD as c_int);
+    let w = open(ld.s().as_ptr(), O_WRONLY);
+    check(b"interp_open_for_write_etxtbsy\0", 26);
+    close(w);
     chmod(ld.s().as_ptr(), 0o644);
     check(b"interp_no_x_eacces\0", EACCES);
     unlink(ld.s().as_ptr());
@@ -139,6 +143,13 @@ unsafe fn test_rules(dir: &[u8], root: bool) -> c_int {
     mkfifo(ld.s().as_ptr(), 0o755);
     check(b"interp_fifo_eacces\0", EACCES);
     unlink(ld.s().as_ptr());
+    symlink(ld.s().as_ptr(), ld.s().as_ptr());
+    check(b"interp_symlink_loop_eloop\0", 40);
+    write_file(ld.s(), &[b'x'; 200], 0o755);
+    check(b"interp_no_elf_elibbad\0", 80);
+    write_file(ld.s(), &[b'x'; 20], 0o755);
+    check(b"interp_short_eio\0", 5);
+    unlink(ld.s().as_ptr());
     if root {
         // The set-uid program is refused for its loader too, and runs as the owner with a good one.
         chmod(prog.s().as_ptr(), 0o4755);
@@ -146,6 +157,21 @@ unsafe fn test_rules(dir: &[u8], root: bool) -> c_int {
         check(b"setuid_interp_no_x_eacces\0", EACCES);
         chmod(ld.s().as_ptr(), 0o755);
         check(b"setuid_interp_runs\0", GOOD as c_int + 1);
+        // The effective ids decide, not the real ones.
+        chmod(prog.s().as_ptr(), 0o700);
+        let mut bad = 0;
+        for (ruid, euid, name, want) in [(1000, 0, b"exec_real_uid_1000_runs\0".as_slice(), GOOD as c_int + 1), (0, 1000, b"exec_effective_uid_1000_eacces\0", EACCES)] {
+            let c = fork();
+            if c == 0 {
+                if setresuid(ruid, euid, 0) != 0 { _exit(250); }
+                let argv: [*const u8; 2] = [prog.s().as_ptr(), core::ptr::null()];
+                execve(prog.s().as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+                _exit(*__errno_location());
+            }
+            let mut st = 0;
+            let got = if waitpid(c, &mut st, 0) == c && wifexited(st) { Some(wexitstatus(st)) } else { None };
+            if !expect(name, got, want) { bad += 1; }
+        }
         chmod(prog.s().as_ptr(), 0o755);
         if !write_elf(ld.s(), 0o755, DUMP, true, None) { return f + 1; }
         check(b"interp_readable_dumpable\0", DUMP as c_int + 1);
@@ -154,6 +180,7 @@ unsafe fn test_rules(dir: &[u8], root: bool) -> c_int {
         let got = run_as_user(prog.s(), b"x\0", nothing);
         let want = if got == Some(DUMP as c_int + 2) { DUMP as c_int + 2 } else { DUMP as c_int };
         if !expect(b"interp_execonly_nondumpable\0", got, want) { f += 1; }
+        f += bad;
     }
     unlink(ld.s().as_ptr()); unlink(prog.s().as_ptr());
     f

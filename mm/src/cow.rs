@@ -278,7 +278,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 prot: region.prot, map_flags: region.map_flags,
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: false, written: Vec::new(),
-                shm: None, shm_pgoff: 0, vmo: region.vmo, fa: region.fa,
+                shm: None, shm_pgoff: 0, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             spent += n_pages;
             c.region += 1; c.page = 0;
@@ -379,7 +379,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             if crate::vmm::is_file_backed(region.file_cap) {
                 crate::vmm::file_retain(region.file_cap);
             }
-            crate::vmm::vmo_retain(region.vmo);
+            crate::vmm::vmo_retain(region.vmo, region.map_flags);
             *dst_slot = Some(VmaRegion {
                 start: region.start, end: region.end, phys: 0, flags: region.flags,
                 lazy: true, lazy_pages: dst_lazy_pages, lazy_count: dst_lazy_count,
@@ -387,7 +387,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: !is_shared,
                 written: dst_written,
-                shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, fa: region.fa,
+                shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             if c.copied_pinned != pinned_before {
                 // A DMA-pinned page's child copy is no longer the backing object's frame.
@@ -411,7 +411,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 if crate::vmm::is_file_backed(region.file_cap) {
                     crate::vmm::file_retain(region.file_cap);
                 }
-                crate::vmm::vmo_retain(region.vmo);
+                crate::vmm::vmo_retain(region.vmo, region.map_flags);
                 if !is_shared { region.cow = true; }
                 *dst_slot = Some(VmaRegion {
                     start:      region.start,
@@ -434,6 +434,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     shm:        region.shm.clone(),
                     shm_pgoff:  region.shm_pgoff,
                     vmo:        region.vmo,
+                    via:        region.via,
                     fa:         region.fa,
                 });
                 c.started = true;

@@ -1777,10 +1777,49 @@ static void group_Z(const char *tag)
 #undef T
 }
 
+/* remount,ro and back: refused while a file is open for writing, then nothing on the mount can be changed, then everything again */
+static void group_O(const char *tag)
+{
+    char c[128];
+    const char *t = UX ? "u" : "";
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_O%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    build_rw_tree();
+    if (rw_mount(0)) { T("mount", 0); return; }
+    int fd = open(MPT "/f", O_WRONLY | O_APPEND);
+    T("ro_busy_with_writer", mount("none", MPT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY && write(fd, "+", 1) == 1);
+    close(fd);
+    T("ro", mount("none", MPT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0);
+    fd = open(MPT "/new", O_CREAT | O_WRONLY, 0644);
+    T("ro_create_erofs", fd < 0 && errno == EROFS);
+    if (fd >= 0) close(fd);
+    T("ro_unlink_erofs", unlink(MPT "/f") == -1 && errno == EROFS);
+    struct statfs sf;
+    T("ro_statfs", statfs(MPT, &sf) == 0 && (sf.f_flags & 1));
+    T("rw", mount("none", MPT, NULL, MS_REMOUNT, NULL) == 0);
+    fd = open(MPT "/new", O_CREAT | O_WRONLY, 0644);
+    T("rw_create", fd >= 0 && write(fd, "n", 1) == 1);
+    if (fd >= 0) close(fd);
+    um();
+    T("ro_mount", rw_mount(MS_RDONLY) == 0);
+    fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);
+    T("ro_mount_create_erofs", fd < 0 && errno == EROFS);
+    if (fd >= 0) close(fd);
+    T("ro_mount_rw", mount("none", MPT, NULL, MS_REMOUNT, NULL) == 0);
+    fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);
+    T("ro_mount_rw_create", fd >= 0 && write(fd, "n", 1) == 1);
+    /* in use by an open file, then by a cwd: EBUSY, also with MNT_FORCE (an overlay waits for no server) */
+    T("umount_open_ebusy", umount(MPT) == -1 && errno == EBUSY && umount2(MPT, MNT_FORCE) == -1 && errno == EBUSY && write(fd, "n", 1) == 1);
+    if (fd >= 0) close(fd);
+    T("umount_cwd_ebusy", chdir(MPT) == 0 && umount(MPT) == -1 && errno == EBUSY);
+    if (chdir("/")) printf("# chdir / failed\n");
+    T("umount_idle", umount(MPT) == 0);
+#undef T
+}
+
 static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
-    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); }
+    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); group_O(tag); }
     group_K(tag);
     group_F(tag);
     group_W(tag);
@@ -1847,6 +1886,19 @@ static void port_reuse(void)
     char o[256]; snprintf(o, sizeof o, "lowerdir=%s/l,upperdir=%s/u,workdir=%s/w", B, U, U);
     char mp[128]; snprintf(mp, sizeof mp, "%s/m", B);
     check("portreuse_mount", mount("overlay", mp, "overlay", 0, o) == 0);
+    {   /* no nfs_export: no handles, except the identity-only kind (AT_HANDLE_FID), which cannot be opened */
+        struct { unsigned bytes; int type; unsigned char h[128]; } h; int mid;
+        h.bytes = 128; errno = 0;
+        long r = syscall(SYS_name_to_handle_at, AT_FDCWD, mp, &h, &mid, 0);
+        check("handle_eopnotsupp", r == -1 && errno == EOPNOTSUPP);
+        h.bytes = 128;
+        check("handle_fid_only", syscall(SYS_name_to_handle_at, AT_FDCWD, mp, &h, &mid, 0x200) == 0);
+        int md = open(mp, O_RDONLY | O_DIRECTORY); errno = 0;
+        r = syscall(SYS_open_by_handle_at, md, &h, O_RDONLY);
+        check("handle_open_refused", r == -1 && errno == EOPNOTSUPP);
+        if (r >= 0) close((int)r);
+        if (md >= 0) close(md);
+    }
     snprintf(p, sizeof p, "%s/m/f", B); int fd = open(p, O_RDWR); check("portreuse_open", fd >= 0);
     char *m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     check("portreuse_mmap", m != MAP_FAILED);

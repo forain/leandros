@@ -148,7 +148,7 @@ pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: 
         // overlay stacks other mounts: the kernel resolves and stages its layers (`syscall::mount_overlay`), the module builds the OvlFs.
         mount: Some(if name == "overlay" { crate::syscall::mount_overlay } else { crate::syscall::mount_module }),
         umount: Some(if name == "overlay" { crate::syscall::umount_overlay } else { crate::fstype::umount_serve }),
-        remount: None, reconf: None,
+        remount: Some(crate::fstype::remount_serve), reconf: None,
         module: Some(mt),
     };
     if let Err(e) = crate::fstype::register(def) { return e as i64; }

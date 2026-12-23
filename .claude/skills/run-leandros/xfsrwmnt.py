@@ -12,7 +12,8 @@ Boots the guest twice with private copies of the boot image and extra virtio dis
         Linux loop mount of the image FILE sees them, the changes are exactly the setattr (tree equal otherwise).
     B   volume UUID not listed: a rw mount is refused (EROFS), the image is byte-identical afterwards, `-o ro` works.
     D   parent pointers (gate rule): rw refused, image identical, `-o ro` works.
-    C   chmod + fsync of the file, then the VM is killed (no umount): a Linux loop mount of a COPY replays the log and shows the new
+    C   `killmt 200 fsmark`: processes killed during changes, syncs and unmounts; remount read-only and umount work afterwards. Then
+        chmod + fsync of the file, then the VM is killed (no umount): a Linux loop mount of a COPY replays the log and shows the new
         mode, so the acknowledged fsync reached the log.
     RS  control for the fence: an unmounted volume takes a raw write (the same dd that A refused), so the refusal proves the fence.
   boot 2, default command line (xfs.rw=0): A and B mounted rw are refused (EROFS), `-o ro` works, every image is byte-identical.
@@ -264,6 +265,12 @@ def main():
         check("A statfs answers", "A_DF=" in out and val(out, "A_UMNT") == "0", out)
         check("B (uuid not listed): rw refused, ro works", val(out, "B_RW") not in (None, "0") and val(out, "B_RO") == "0" and val(out, "B_LS") == "4", out)
         check("D (parent pointers): rw refused, ro works", val(out, "D_RW") not in (None, "0") and val(out, "D_RO") == "0", out)
+        # processes killed in the middle of changes and syncs leave a mount that can go read-only and be unmounted
+        out = guest("C=$(findl rwc); mkdir -p /mnt/c; mount -t xfs $C /mnt/c; echo M_MNT=$?; /bin/killmt 200 fsmark /mnt/c; echo M_RC=$?; "
+                    "grep -c ' /mnt/c ' /proc/mounts; mount -t xfs $C /mnt/c && chmod 644 /mnt/c/f1 /mnt/c/f2; echo M_AGAIN=$?; umount /mnt/c; echo M_UMNT=$?; echo END_M", timeout=400)
+        print(out.strip()[-800:])
+        check("kills during changes, syncs and unmounts leave the mount usable", val(out, "M_MNT") == "0" and val(out, "M_RC") == "0"
+              and val(out, "M_AGAIN") == "0" and val(out, "M_UMNT") == "0", out)
         # C: setattr + fsync, then the VM dies without an umount
         out = guest(
             "C=$(findl rwc); mkdir -p /mnt/c; mount -t xfs $C /mnt/c; echo C_MNT=$?; chmod 751 /mnt/c/f1; echo C_CHMOD=$?; "
@@ -322,7 +329,9 @@ def main():
             "mount -t xfs -o rw $A /mnt/a 2>/dev/null; echo K_A_RW=$?; mount -t xfs -o rw $B /mnt/b 2>/dev/null; echo K_B_RW=$?; "
             "mount -t xfs -o ro,nosuid $A /mnt/a; echo K_A_RO=$?;echo K_READ=\"$(cat /mnt/a/f1)\"; chmod 600 /mnt/a/f1 2>/dev/null; echo K_CHMOD=$?; "
             "mount -o remount,rw /mnt/a 2>/dev/null; echo K_RRW=$?; echo K_ROFLAG=\"$(grep ' /mnt/a ' /proc/mounts | grep -c ' ro,nosuid[ ,]')\"; "
-            "mount -o remount,ro /mnt/a; echo K_RRO=$?; echo K_SUID=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; umount /mnt/a; "
+            "mount -o remount,ro /mnt/a; echo K_RRO=$?; echo K_SUID=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; "
+            "mount -o remount,ro,suid /mnt/a; echo K_RSUID=$?; echo K_SUID2=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; umount /mnt/a; "
+            "/bin/mountopt fresh $A /mnt/a xfs sl; echo K_FRESH=$?; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write)')\"; echo END_BOOT2", timeout=240)
         print(out.strip()[-1500:])
         try:
@@ -332,7 +341,10 @@ def main():
         check("xfs.rw=0: rw mounts are refused, ro works, chmod refused", val(out, "K_A_RW") not in (None, "0") and val(out, "K_B_RW") not in (None, "0")
               and val(out, "K_A_RO") == "0" and val(out, "K_READ") == "one" and val(out, "K_CHMOD") not in (None, "0") and "READ-WRITE" not in out, out)
         check("xfs.rw=0: remount,rw of a ro mount is refused and changes nothing (still ro,nosuid)", val(out, "K_RRW") not in (None, "0") and val(out, "K_ROFLAG") == "1", out)
-        check("control: a remount that succeeds replaces nosuid", val(out, "K_RRO") == "0" and val(out, "K_SUID") == "0", out)
+        # mount(8) adds the options the mount has now to those it is given (util-linux); only `suid` takes nosuid away.
+        check("control: mount -o remount,ro keeps nosuid", val(out, "K_RRO") == "0" and val(out, "K_SUID") == "1", out)
+        check("control: a remount that succeeds replaces nosuid", val(out, "K_RSUID") == "0" and val(out, "K_SUID2") == "0", out)
+        check("a mount made with noatime and nosymfollow shows both and follows no link", val(out, "K_FRESH") == "0", out)
         check("xfs.rw=0: the images are bit-identical afterwards", same(fresh_a + ".pre", fresh_a) and same(fresh_b + ".pre", fresh_b), "")
         ok = all(CHECKS)
     finally:

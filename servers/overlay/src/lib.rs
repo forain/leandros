@@ -193,6 +193,17 @@ impl OvlFs {
         Self::build(layers, true, userxattr, mounter, Some(work))
     }
 
+    /// The mount as asked for. A read-only one with an upper layer is made able to write as well (the mount refuses the changes,
+    /// and a remount can end that), unless its work directory cannot be prepared: then it stays read-only for good.
+    pub fn new_for(layers: Vec<Layer>, has_upper: bool, userxattr: bool, mounter: Cx, work: Option<Layer>, ro: bool) -> R<Arc<OvlFs>> {
+        let Some(w) = work else { return Self::new(layers, has_upper, userxattr, mounter) };
+        if !ro { return Self::new_rw(layers, userxattr, mounter, w); }
+        match Self::new_rw(layers.clone(), userxattr, mounter, w) {
+            Ok(fs) => Ok(fs),
+            Err(_) => Self::new(layers, has_upper, userxattr, mounter),
+        }
+    }
+
     fn build(layers: Vec<Layer>, has_upper: bool, userxattr: bool, mounter: Cx, work: Option<Layer>) -> R<Arc<OvlFs>> {
         if layers.is_empty() { return Err(EINVAL); }
         let samefs = layers.iter().all(|l| Arc::ptr_eq(&l.fs, &layers[0].fs));

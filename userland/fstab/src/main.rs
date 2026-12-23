@@ -45,11 +45,11 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     out(b"OPTIONS\n");
 
     for line in content.lines() {
-        if let Some(e) = fstab::parse_line(line) {
-            out_padded(e.device(), 14);
-            out_padded(e.mountpoint(), 14);
-            out_padded(e.fstype(), 10);
-            out(e.options().as_bytes());
+        if let fstab::Line::Entry(e) = fstab::parse_line(line) {
+            out_padded(e.device.as_str(), 14);
+            out_padded(e.mountpoint.as_str(), 14);
+            out_padded(e.fstype.as_str(), 10);
+            out(e.options.bytes());
             out(b"\n");
         }
     }

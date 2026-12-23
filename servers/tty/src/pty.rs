@@ -63,6 +63,9 @@ use crate::Termios;
 /// multiterm), so the cost is the pairs in use. `/dev/pts` names are decimal
 /// numbers of any width.
 pub const MAX_PTYS: usize = 4096;
+/// One user holds a quarter of the pairs. The last quarter is for privileged tasks, so that a login always gets a terminal
+/// (Linux keeps `kernel.pty.reserve`, 1024 too, for the initial devpts instance).
+const LIMITS: sched::share::Limits = sched::share::Limits { max: MAX_PTYS, reserve: 1024, share: 1024 };
 
 const IN_BUF: usize = 4096;
 const OUT_BUF: usize = 16384;
@@ -163,6 +166,8 @@ impl<const N: usize> Ring<N> {
 
 struct Pty {
     in_use: bool,
+    /// The user the pair counts for while it is in use.
+    payer: u32,
     /// devpts instance this pair belongs to (0 = the default /dev/pts) and its
     /// number inside that instance: the `TIOCGPTN` answer and the `N` in
     /// `<mount>/N`. Set by `alloc`; the pool index is only the storage slot.
@@ -214,6 +219,7 @@ impl Pty {
     const fn new() -> Self {
         Self {
             in_use: false,
+            payer: 0,
             inst: 0,
             num: 0,
             locked: false,
@@ -313,6 +319,7 @@ pub fn alloc_vt(n: u8, rows: u16, cols: u16) -> Option<usize> {
     let idx = ptys.free_idx()?;
     let p = &mut ptys[idx];
     p.in_use = true;
+    p.payer = 0;
     p.reset();
     p.locked = false;
     p.vt = n;
@@ -410,22 +417,30 @@ pub fn session_leader_exited(sid: u32) {
 
 /// Allocate a pair for a fresh `open("/dev/ptmx")`. Returns the pty number,
 /// which is both the `TIOCGPTN` answer and the `N` in `/dev/pts/N`.
-pub fn alloc() -> Option<usize> {
+pub fn alloc() -> Result<usize, sched::share::Refused> {
     alloc_in(0)
 }
 
 /// `alloc` inside devpts instance `inst`: the lowest free number of that
 /// instance's own index space. The pool slot is shared by all instances.
-pub fn alloc_in(inst: u32) -> Option<usize> {
+pub fn alloc_in(inst: u32) -> Result<usize, sched::share::Refused> {
+    let payer = sched::cred::payer();
     let mut ptys = PTYS.lock();
-    let idx = ptys.free_idx()?;
+    let (mut mine, mut used) = (0, 0);
+    for p in ptys.iter().filter(|p| p.in_use) {
+        used += 1;
+        if p.vt == 0 && p.payer == payer.uid { mine += 1; }
+    }
+    LIMITS.check(payer, mine, used)?;
+    let idx = ptys.free_idx().ok_or(sched::share::Refused::Full)?;
     let mut num = 0u16;
     while ptys.iter().any(|p| p.in_use && p.inst == inst && p.num == num) { num += 1; }
     ptys[idx].in_use = true;
+    ptys[idx].payer = payer.uid;
     ptys[idx].reset();
     ptys[idx].inst = inst;
     ptys[idx].num = num;
-    Some(idx)
+    Ok(idx)
 }
 
 /// Instance number and in-instance number of pool slot `pair`.
@@ -441,6 +456,9 @@ pub fn find(inst: u32, num: usize) -> Option<usize> {
     ptys.iter().position(|p| p.in_use && p.master_refs > 0 && p.vt == 0
                              && p.inst == inst && p.num as usize == num)
 }
+
+/// Live pairs, those with only a slave left included, without the consoles' (for /proc/kobjcount).
+pub fn live_count() -> usize { PTYS.lock().iter().filter(|p| p.in_use && p.vt == 0).count() }
 
 /// Call `f(num)` for each live pty of instance `inst`.
 pub fn each_in(inst: u32, mut f: impl FnMut(usize)) {
