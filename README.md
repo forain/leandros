@@ -14,6 +14,8 @@ The core provides scheduling, IPC, and memory management; drivers, filesystems, 
 
 Log in as `root`/`root` or `leandro`/`leandro`. See [Getting started](docs/getting-started/README.md) for prerequisites and options.
 
+The full image also needs a few files that are not published yet; without them only the kernel, the in-tree programs and the boot image build. [What a public checkout can build](docs/getting-started/prerequisites.md#what-a-public-checkout-can-build) lists them.
+
 ## Documentation
 
 Everything else — architecture, the design decisions behind each part of the kernel and the OS, hardware support, and the development workflow — is in the **[LeandrOS Handbook](docs/README.md)**.
