@@ -163,10 +163,13 @@ try:
     # ---- 2 enable autologin for a renamed account
     d = f"{OUT}/acct"; os.makedirs(d, exist_ok=True)
     tgt = f"{OUT}/acct-target"
-    r = subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-linux-gnu"],
+    # for this machine: the helper runs here, and .cargo/config.toml would build for the kernel's target
+    r = subprocess.run(["rustc", "-vV"], cwd=R, capture_output=True, text=True, errors="replace")
+    host = re.search(r"^host: (\S+)", r.stdout, re.M)[1]
+    r = subprocess.run(["cargo", "build", "--release", "--target", host],
                        cwd=f"{R}/ports/greetd/test/autologin-acct", env=dict(os.environ, CARGO_TARGET_DIR=tgt),
                        capture_output=True, text=True, errors="replace")
-    tool = f"{tgt}/x86_64-unknown-linux-gnu/release/autologin-acct"
+    tool = f"{tgt}/{host}/release/autologin-acct"
     check("2 acct tool builds", r.returncode == 0 and os.path.exists(tool), r.stderr[-200:])
     for n in ETC:
         open(f"{d}/{n}", "wb").write(guest_file(f"/etc/{n}"))

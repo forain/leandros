@@ -16,10 +16,13 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/nvk-spv.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 cp "$HERE"/shaders/add.comp "$HERE"/shaders/triangle.vert "$HERE"/shaders/triangle.frag "$TMP/"
 
-leandros_alpine_run --image "${GPU_BUILD_IMAGE:-$ALPINE_IMAGE}" -v "$TMP:/w" -- sh -c '
+# the locked packages, hashes checked here; the container has no network (ports/alpine/portworld, group shaderc)
+case "$(uname -m)" in arm64|aarch64) ARCH=aarch64 ;; *) ARCH=x86_64 ;; esac
+leandros_port_pkgs "$HERE/../.." shaderc "$ARCH" "$ARCH" "$TMP/pkgs"
+LEANDROS_CT_ARGS="--network=none ${LEANDROS_CT_ARGS:-}" \
+leandros_alpine_run --image "${GPU_BUILD_IMAGE:-$ALPINE_IMAGE}" -v "$TMP:/w" -v "$TMP/pkgs:/pkgs:ro" -- sh -c '
   set -e
-  [ -f /netretry/netretry.sh ] && { . /netretry/netretry.sh; net_shim; }
-  apk add --no-cache shaderc >/dev/null
+  apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/target/*.apk >/dev/null
   cd /w
   glslc --target-env=vulkan1.0 -O -fshader-stage=compute  -mfmt=c -o add.inc  add.comp
   glslc --target-env=vulkan1.0 -O -fshader-stage=vertex   -mfmt=c -o vert.inc triangle.vert

@@ -1,13 +1,13 @@
 #!/bin/bash
 # device-update.sh <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only]
-#                  [--append ARGS] [--persist ARGS]
+#                  [--append ARGS] [--persist ARGS] [--sync-root]
 #
 # Deploy the kernel built in THIS tree to the laptop or the Pi, boot it once,
 # verify it, and promote it, all inside ONE lock3.sh hold (the wrong-promote
 # rule: verify the trial id + uname and promote in the same hold).
 #
 #   laptop: remote.py deploy-kernel --reboot [--via-linux ...]  (needs LEANDROS_REMOTE; on the
-#           dual-boot laptop ALWAYS pass --via-linux forain@<ip>: its firmware default is Linux)
+#           dual-boot laptop ALWAYS pass --via-linux USER@<ip>: its firmware default is Linux)
 #           build: ./scripts/build-all.sh --arch x86_64
 #   pi:     remote.py pi-deploy (kexec)   (LEANDROS_REMOTE=pi:<ip>, or =pi with LEANDROS_PI_HOST)
 #           build: ./scripts/build-all.sh --arch aarch64 --rpi5   (never RPI5_USBROOT)
@@ -22,17 +22,24 @@
 #   --persist ARGS (laptop): like --append, but promote keeps ARGS on the good entry. Promote
 #           otherwise leaves the good entry's args as they were (trial knobs never become
 #           defaults); `remote.py espctl cmdline good ...` changes defaults explicitly.
+#   --sync-root: once the trial passed every check, bring the root file system up to date
+#           from the same build (dev-sync / pi-sync, refusing output older than HEAD) and only
+#           then promote, so the good kernel never points at a root that is still behind. A failed
+#           sync leaves the previous good kernel in place; run it again to finish the root.
+#           Not together with --trial-only, which must leave the device as it was.
 #   LEANDROS_REMOTE=qemu uses the qemu lock kind and no netwatch wait (QEMU test).
+#   LOCK3=PATH: the lock script; default orch/box/lock3.sh in LEANDROS_ARTIFACTS (~/code/leandros-artifacts).
 #   DEVUPDATE_NETWATCH_WAIT=S overrides the netwatch observation window (laptop).
 set -u
-usage() { echo "usage: $0 <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only] [--append ARGS] [--persist ARGS]" >&2; exit 2; }
+usage() { echo "usage: $0 <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only] [--append ARGS] [--persist ARGS] [--sync-root]" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 DEV=$1; TAG=$2; shift 2
-VIA=""; TRIAL_ONLY=""; APPEND=""; PERSIST=""
+VIA=""; TRIAL_ONLY=""; APPEND=""; PERSIST=""; SYNC_ROOT=""
 while [ $# -gt 0 ]; do
   case $1 in
     --via-linux) [ $# -ge 2 ] || usage; VIA=$2; shift 2;;
     --trial-only) TRIAL_ONLY=1; shift;;
+    --sync-root) SYNC_ROOT=1; shift;;
     --append) [ $# -ge 2 ] || usage; APPEND=$2; shift 2;;
     --persist) [ $# -ge 2 ] || usage; PERSIST=$2; shift 2;;
     *) usage;;
@@ -41,9 +48,10 @@ done
 case $DEV in laptop|pi) ;; *) usage;; esac
 [ -n "$TAG" ] || usage
 [ "$DEV" = laptop ] || [ -z "$PERSIST" ] || usage
+[ -z "$TRIAL_ONLY" ] || [ -z "$SYNC_ROOT" ] || usage
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=/home/forain/code/leandros-artifacts/orch/box/lock3.sh
+LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
 RM="python3 $REPO/scripts/remote.py"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/device-update.XXXXXX")
 fail() { echo "DEVICE-UPDATE FAILED ($DEV): $*" >&2; echo "NOT promoted; the previous good kernel stays." >&2; exit 1; }
@@ -71,7 +79,7 @@ if [ -z "${DEVUPDATE_LOCKED:-}" ]; then
   kind=$DEV
   case ${LEANDROS_REMOTE:-} in qemu*) kind=qemu;; esac
   export DEVUPDATE_LOCKED=1
-  exec "$LOCK" "$kind" "$0" "$DEV" "$TAG" ${VIA:+--via-linux "$VIA"} ${TRIAL_ONLY:+--trial-only} ${APPEND:+--append "$APPEND"} ${PERSIST:+--persist "$PERSIST"}
+  exec "$LOCK" "$kind" "$0" "$DEV" "$TAG" ${VIA:+--via-linux "$VIA"} ${TRIAL_ONLY:+--trial-only} ${APPEND:+--append "$APPEND"} ${PERSIST:+--persist "$PERSIST"} ${SYNC_ROOT:+--sync-root}
 fi
 
 ok() { echo "ok: $*"; }
@@ -89,6 +97,16 @@ uname_check() {
   local u
   u=$($RM run 'uname -v' 2>/dev/null) || fail "ssh failed (uname -v)"
   case $u in *"$TAG"*) ok "uname -v contains tag '$TAG'";; *) fail "uname -v '$u' lacks expected tag '$TAG'";; esac
+}
+# --sync-root: the root of this build, while the verified trial runs and before it is promoted
+sync_root() {
+  local verb=dev-sync
+  [ "$DEV" = laptop ] || verb=pi-sync
+  $RM "$verb" --guard > "$OUT/sync.txt" 2>&1 || { tail -n 15 "$OUT/sync.txt" >&2; 
+    fail "$verb failed. The trial kernel passed, but it is promoted only after a complete sync. The root may be partly updated: run the same command again."; }
+  tail -n 3 "$OUT/sync.txt"
+  $RM run 'sync; test -x /bin/sh' >/dev/null 2>&1 || fail "ssh failed after $verb"
+  ok "root synced ($verb), ssh still works"
 }
 st() { $RM espctl status 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 
@@ -131,6 +149,7 @@ if [ "$DEV" = laptop ]; then
     echo "TRIAL OK (not promoted): trial $KID booted and verified (uname -v tag '$TAG'); good stays ${OLD_GOOD:-?}"
     rm -rf "$OUT"; exit 0
   fi
+  [ -z "$SYNC_ROOT" ] || sync_root
   # promote, same hold
   $RM promote > "$OUT/promote.txt" 2>&1 || fail "promote failed"
   NEW_GOOD=$(st good)
@@ -159,6 +178,7 @@ else
     echo "TRIAL OK (not promoted): trial $EXP booted and verified (uname -v tag '$TAG'); good stays ${OLD_GOOD:-none}"
     rm -rf "$OUT"; exit 0
   fi
+  [ -z "$SYNC_ROOT" ] || sync_root
   $RM pi-promote > "$OUT/promote.txt" 2>&1 || fail "pi-promote failed"
   NEW_GOOD=$($RM run 'cat /boot/pi/good/info' 2>/dev/null | head -1)
   case $NEW_GOOD in "$EXP "*) ;; *) fail "after promote good='$NEW_GOOD', expected $EXP";; esac

@@ -252,9 +252,8 @@ for t in mkfs.fat mmd mcopy python3 dd; do
     command -v "$t" >/dev/null || die "'$t' not found (macOS: brew install dosfstools mtools; Linux: apt install dosfstools mtools)"
 done
 
-# The binary release ships limine.c, not a host binary. build-all.sh calls
-# "$LIMINE_DIR/limine" with `|| true`, so on a host without one its images
-# silently lack the BIOS stage — here BIOS boot is a goal, so build it.
+# The binary release ships limine.c, not a host binary. build-all.sh's image is
+# UEFI only and needs none; here BIOS boot is a goal, so build it.
 LIMINE_TOOL="$LIMINE_DIR/limine"
 if [[ "$ARCH" == x86_64 && ! -x "$LIMINE_TOOL" ]]; then
     echo "🔧 Building the limine host tool..."

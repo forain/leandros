@@ -18,6 +18,7 @@ mod pktring;
 mod nfnl;
 mod iface;
 mod ip6;
+mod raopt;
 mod dhcp6;
 mod dhcp6time;
 mod vifsel;
@@ -132,16 +133,14 @@ fn tx_held_episode(id: usize, now_ms: i64, held: u64) {
     let since = TX_HELD_SINCE.load(Ordering::Relaxed);
     if since == 0 { TX_HELD_SINCE.store(now_ms as u64 + 1, Ordering::Relaxed); TX_HELD_LOGGED.store(false, Ordering::Relaxed); return; }
     if now_ms as u64 + 1 - since >= 2000 && !TX_HELD_LOGGED.swap(true, Ordering::Relaxed) {
-        extern "C" { fn arch_serial_putc(c: u8); }
         let _ = (id, held);
-        for &b in b"netd: tx held >2 s (see tx_held in /proc/net)\n" { unsafe { arch_serial_putc(b); } }
+        sched::conline::puts("netd: tx held >2 s (see tx_held in /proc/net)\n");
     }
 }
 
 fn dbg(msg: &str) {
     if !NET_DEBUG { return; }
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in msg.as_bytes() { unsafe { arch_serial_putc(b); } }
+    sched::conline::puts(msg);
 }
 
 /// Unsigned decimal, for pids / fds / table indices. Kept decimal rather than
@@ -330,10 +329,7 @@ const MAX_CONNS:   usize = 8192;
 fn report_conns_full() {
     static REPORTED: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
     if REPORTED.swap(true, ::core::sync::atomic::Ordering::Relaxed) { return; }
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in b"\n[NET] unix connection pool FULL (net::MAX_CONNS) -- global, not this process's fd limit\n" {
-        unsafe { arch_serial_putc(b); }
-    }
+    sched::conline::puts("\n[NET] unix connection pool FULL (net::MAX_CONNS) -- global, not this process's fd limit\n");
 }
 /// Bound-address pool (abstract + pathname listeners). Raised 16→512.
 const MAX_BOUND:   usize = 512;
@@ -1618,10 +1614,7 @@ fn apply_tcp_opts(t: &mut tcp::Socket, o: SockOpts, _established: bool) {
 fn report_sock_tables_full() {
     static REPORTED: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
     if REPORTED.swap(true, ::core::sync::atomic::Ordering::Relaxed) { return; }
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in b"\n[NET] socket-table pool FULL (ENFILE) -- heap, not this process's fd limit\n" {
-        unsafe { arch_serial_putc(b); }
-    }
+    sched::conline::puts("\n[NET] socket-table pool FULL (ENFILE) -- heap, not this process's fd limit\n");
 }
 
 // ── Table helpers ─────────────────────────────────────────────────────────────
@@ -3113,8 +3106,7 @@ fn read_net_knobs() {
         Some("none") => t::CC_MODE.store(0, Ordering::Relaxed),
         None => {} // default: CUBIC (smoltcp CC_MODE)
         Some(_) => {
-            extern "C" { fn arch_serial_putc(c: u8); }
-            for &b in b"netd: unknown tcp.cc= value (want none|reno|cubic), using cubic\n" { unsafe { arch_serial_putc(b); } }
+            sched::conline::puts("netd: unknown tcp.cc= value (want none|reno|cubic), using cubic\n");
         }
     }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sack") { t::SACK_MODE.store(v.min(2) as u8, Ordering::Relaxed); }
@@ -4121,9 +4113,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
 /// to work on a guest with no network device at all.
 fn init_loopback() {
     { let mut st = make_loopback_stack(); st.interface.set_pmtu_scope(LO as u16); bump_stack_gen(); *stack_for(LO) = Some(st); bump_stack_gen(); }
-    extern "C" { fn arch_serial_putc(b: u8); }
-    let msg = b"[NET] Loopback interface 127.0.0.1/8 up\r\n";
-    for &b in msg { unsafe { arch_serial_putc(b); } }
+    sched::conline::puts("[NET] Loopback interface 127.0.0.1/8 up\r\n");
 }
 
 /// A fresh loopback stack: 127.0.0.1/8 on a `LoopDev`. netns 0's `LO` and
@@ -4200,19 +4190,15 @@ fn apply_lease(nif: drivers::netdev::Netif, addr: smoltcp::wire::Ipv4Cidr,
     if !merged.is_empty() { vfs::set_dhcp_dns(&merged); }
     iface::note_dhcp_lease(nif.id, addr.address().0, addr.prefix_len(), router.map(|g| g.0), servers);
 
-    extern "C" { fn arch_serial_putc(b: u8); }
-    let msg = b"[NET] DHCP configured, address: ";
-    for &b in msg { unsafe { arch_serial_putc(b); } }
-    let octets = addr.address().0;
-    for (i, &o) in octets.iter().enumerate() {
-        if i > 0 { unsafe { arch_serial_putc(b'.'); } }
-        if o >= 100 { unsafe { arch_serial_putc(b'0' + o / 100); } }
-        if o >= 10  { unsafe { arch_serial_putc(b'0' + (o / 10) % 10); } }
-        unsafe { arch_serial_putc(b'0' + o % 10); }
+    use sched::conline::{dec, puts};
+    puts("[NET] DHCP configured, address: ");
+    for (i, &o) in addr.address().0.iter().enumerate() {
+        if i > 0 { puts("."); }
+        dec(o as u64);
     }
-    for &b in b" (" { unsafe { arch_serial_putc(b); } }
-    for &b in nif.name().as_bytes() { unsafe { arch_serial_putc(b); } }
-    for &b in b")\r\n" { unsafe { arch_serial_putc(b); } }
+    puts(" (");
+    puts(nif.name());
+    puts(")\r\n");
     iface::notify(nif.id);
 }
 
@@ -9846,9 +9832,10 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             (l, SO_PASSCRED) if l == SOL_SOCKET as usize && e.domain as usize == AF_UNIX => Some(sock_opts(e.ofd).passcred as u32),
             (l, SO_KEEPALIVE) if l == SOL_SOCKET as usize => Some(sock_opts(e.ofd).keepalive as u32),
             (l, SO_REUSEADDR) if l == SOL_SOCKET as usize => Some(e.reuseaddr as u32),
-            // As setsockopt: the TCP level exists only on a TCP socket.
+            // The TCP level exists only on a TCP socket. Unlike setsockopt, Linux's ip_getsockopt answers EOPNOTSUPP to
+            // a level it does not know; its IPv6 counterpart and netlink say ENOPROTOOPT.
             (IPPROTO_TCP, _) if !is_tcp_entry(&e) =>
-                return err_reply(if e.domain as usize == AF_UNIX { -EOPNOTSUPP } else { -ENOPROTOOPT }),
+                return err_reply(if matches!(e.domain as usize, AF_UNIX | AF_INET) { -EOPNOTSUPP } else { -ENOPROTOOPT }),
             (IPPROTO_TCP, TCP_NODELAY)   => Some(sock_opts(e.ofd).nodelay as u32),
             (IPPROTO_TCP, TCP_KEEPIDLE)  => Some(sock_opts(e.ofd).keepidle as u32),
             (IPPROTO_TCP, TCP_KEEPINTVL) => Some(sock_opts(e.ofd).keepintvl as u32),

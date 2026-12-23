@@ -36,26 +36,20 @@ stage_alpine() {
   PLAT="${LEANDROS_PW_PLATFORM:-$PLAT}"
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/pipewire-port-src.XXXXXX")
   cp "$HERE/build-in-alpine.sh" "$HERE"/*.c "$HERE"/*.h "$ROOT/ports/mesa/ssp_guard.c" "$SNAP/"
-  # sonames the image packs itself (keep in sync with ports/firefox/build.sh)
-  # ports/firefox/build.sh is gone (vanilla Alpine firefox); without it, pack everything
-  { sed -n '/^cat > "\$SNAP\/image-sonames.txt"/,/^EOF/p' "$ROOT/ports/firefox/build.sh" 2>/dev/null || true; } \
-    | sed '1d;$d' > "$SNAP/image-sonames.txt"
-  MNT=""
+  # the locked packages: the container installs these files, without network (ports/alpine/portworld)
+  # what a killed build left; a younger folder may belong to a build that runs beside this one
+  find "$OUT" -maxdepth 1 -name ".pkgs-$ARCH.*" -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+  PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
+  leandros_port_pkgs "$ROOT" pipewire "$ARCH" "$PLAT" "$PKGS" || { rm -rf "$SNAP" "$PKGS"; return 1; }
+  MNT="-v $PKGS:/pkgs:ro"
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"
-  [ -f "$LIBC_DIR/libc.so" ] && MNT="-v $LIBC_DIR:/leandros-libc:ro"
-  n=0
-  for d in "$ART/m3-gl-stack/gpu-stage-$ARCH/usr/lib" \
-           "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
-           "$ART/m4-input-ship/$ARCH/usr/lib" \
-           "$ART/m3-gl-stack/sysroot-$ARCH/usr/lib"; do
-    [ -d "$d" ] || continue
-    MNT="$MNT -v $d:/imglib/$n:ro"; n=$((n + 1))
-  done
+  [ -f "$LIBC_DIR/libc.so" ] && MNT="$MNT -v $LIBC_DIR:/leandros-libc:ro"
   # shellcheck disable=SC2086
   _rc=0
+  LEANDROS_CT_ARGS="--network=none ${LEANDROS_CT_ARGS:-}" \
   leandros_alpine_stage "$OUT/$ARCH.alpine.log" --arch "$PLAT" $MNT -v "$SNAP:/src:ro" -v "$OUT:/out" \
       -- sh /src/build-in-alpine.sh "$ARCH" || _rc=1
-  rm -rf "$SNAP"
+  rm -rf "$SNAP" "$PKGS"
   return $_rc
 }
 
@@ -79,11 +73,12 @@ EOF
 rc=0
 for ARCH in $ARCHS; do
   LOG="$OUT/$ARCH.log"
+  set +e      # not `( ) || true`: the shell ignores `set -e` in there
   (
     set -e
     echo "== $ARCH: Alpine pipewire + wireplumber + leandros-snd-sink =="
     stage_alpine "$ARCH" || { echo "Alpine staging failed (see $OUT/$ARCH.alpine.log)"; exit 1; }
-    grep -E '^(package|unresolved strong|sonames where)' "$OUT/$ARCH.alpine.log" || true
+    grep -E '^(package|unresolved strong)' "$OUT/$ARCH.alpine.log" || true
     T="$OUT/$ARCH"
     rm -rf "$T.new"
     cp -a "$OUT/$ARCH.alpine" "$T.new"
@@ -115,7 +110,8 @@ for ARCH in $ARCHS; do
     rm -rf "$T"; mv "$T.new" "$T"
     touch "$T/.stamp"
     echo "staged $T ($(du -sh "$T" | cut -f1))"
-  ) > "$LOG" 2>&1 || true
+  ) > "$LOG" 2>&1
+  set -e
   tail -4 "$LOG"
   if tail -1 "$LOG" | grep -q '^staged '; then
     echo "=== rc=0 arch=$ARCH ===" | tee -a "$LOG"

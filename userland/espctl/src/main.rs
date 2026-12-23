@@ -966,7 +966,7 @@ fn cmd_boot(o: &Opts) -> io::Result<()> {
 /// Recreate what a dual-boot install put on the shared ESP, and nothing else:
 ///   /EFI/leandros/BOOT<ARCH>.EFI   Limine, copied as-is from the boot partition
 ///   /EFI/leandros/limine.conf      one entry that chain-loads the boot partition's Limine
-///   /loader/entries/leandros.conf  systemd-boot entry, sorted after Linux
+///   /loader/entries/leandros.conf  systemd-boot entry, sorted after Linux (not on an ESP only Windows boots from)
 ///   /EFI/leandros/.leandros-owned  marker
 /// Nothing else on the ESP is read for content, changed or deleted.
 /// `BLKWRWIN` over [start, start+len) (512-byte units) of the whole-disk node;
@@ -975,8 +975,7 @@ fn wrwin_open(disk: &str, start: u64, len: u64) -> Option<std::fs::File> {
     #[repr(C)]
     struct WrWin { count: u32, flags: u32, r: [[u64; 2]; 16] }
     const BLKWRWIN: libc::c_ulong = 0x4108_12F0;
-    let path = if disk.starts_with("/dev/") { disk.to_string() } else { format!("/dev/{}", disk) };
-    let f = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(disks::node(disk)).ok()?;
     let mut w = WrWin { count: 1, flags: 0, r: [[0; 2]; 16] };
     w.r[0] = [start, len];
     use std::os::unix::io::AsRawFd;
@@ -985,9 +984,65 @@ fn wrwin_open(disk: &str, start: u64, len: u64) -> Option<std::fs::File> {
     ok.then_some(f)
 }
 
+/// The installer's gate W1 for the disk of the ESP: a hibernated Windows has the ESP in its saved state too.
+fn check_windows(disk: Option<&str>) -> Result<(), String> {
+    let disk = disks::node(disk.ok_or("the disk of this ESP is not known, so it cannot be checked for Windows")?);
+    match std::process::Command::new("leandros-install").args(["check-windows", "--target", &disk]).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) if s.code() == Some(1) => Err(format!("{} is not safe to write to because of Windows (the gate W1 above says why)", disk)),
+        Ok(_) => Err(format!("{} could not be checked for Windows", disk)),
+        Err(e) => Err(format!("cannot check {} for Windows (leandros-install: {})", disk, e)),
+    }
+}
+
+/// Copy the volume `dev` to a new file in `dir`, zeros as holes, and compare. Returns the file.
+fn save_volume(dev: &str, dir: &str) -> io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = format!("{}/{}-{}.img", dir, dev.rsplit('/').next().unwrap_or(dev), time);
+    let copy = || -> io::Result<()> {
+        let mut src = std::fs::File::open(dev)?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let (mut len, mut sum) = (0u64, Sha256::new());
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 { break; }
+            sum.update(&buf[..n]);
+            if buf[..n].iter().any(|&b| b != 0) {
+                dst.seek(SeekFrom::Start(len))?;
+                dst.write_all(&buf[..n])?;
+            }
+            len += n as u64;
+        }
+        dst.set_len(len)?;
+        dst.sync_all()?;
+        std::fs::File::open(dir)?.sync_all()?;
+        unsafe { libc::sync() }; // f2fs.fsync=lazy
+        let (mut back, mut sum2) = (std::fs::File::open(&path)?, Sha256::new());
+        loop {
+            let n = back.read(&mut buf)?;
+            if n == 0 { break; }
+            sum2.update(&buf[..n]);
+        }
+        if sum.finalize() != sum2.finalize() { return err("the copy differs from the volume"); }
+        Ok(())
+    };
+    copy().map_err(|e| {
+        if e.kind() != io::ErrorKind::AlreadyExists { let _ = std::fs::remove_file(&path); }
+        io::Error::new(e.kind(), format!("cannot save {} to {}: {}", dev, path, e))
+    })?;
+    Ok(path)
+}
+
+const ESP_BACKUP_DIR: &str = "/var/backups/esp";
+
 fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
     let boot_arg = take_opt(&mut o.args, "--boot").or_else(|| o.dev.clone());
     let esp_arg = take_opt(&mut o.args, "--esp");
+    let ignore_windows = take_flag(&mut o.args, "--ignore-windows");
     let parts = disks::scan_all();
     let boots: Vec<&disks::Part> = parts.iter().filter(|p| p.kind == disks::Kind::Boot).collect();
     let boot = match &boot_arg {
@@ -1019,6 +1074,12 @@ fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
         bin_src
     );
     let entry = format!("title LeandrOS\nefi /{}/{}\nsort-key zz-leandros\n", ESP_APP_DIR, conf::EFI_NAME);
+    if !ignore_windows {
+        let disk = parts.iter().find(|p| p.dev == esp_dev).map(|p| p.disk.as_str());
+        check_windows(disk).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{}; nothing was written (--ignore-windows writes all the same)", e)))?;
+    }
+    let saved = save_volume(&esp_dev, ESP_BACKUP_DIR).map_err(|e| io::Error::new(e.kind(), format!("{}; nothing was written", e)))?;
+    println!("backup: {} (put it back with: dd if={} of={} bs=1M)", saved, saved, esp_dev);
     // An NVMe disk is read-only unless blk.rw= lists the partition, and the ESP
     // never is: open a BLKWRWIN window over just the ESP, held until we return.
     let _win = parts.iter().find(|p| p.dev == esp_dev).and_then(|p| wrwin_open(&p.disk, p.start / 512, p.size / 512));
@@ -1026,14 +1087,18 @@ fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
     // A foreign ESP is expected here: only the volume type matters.
     let bin_path = format!("{}/{}", ESP_APP_DIR, conf::EFI_NAME);
     let conf_path = format!("{}/limine.conf", ESP_APP_DIR);
+    // The menu entry only where systemd-boot is: an ESP that only Windows boots from has no menu.
+    let menu = e.read(|fs| Ok(fs.root_dir().open_dir("loader/entries").is_ok() || fs.root_dir().open_file("EFI/Microsoft/Boot/bootmgfw.efi").is_err()))?;
     e.step(|fs| {
         write_file(fs, &bin_path, &bin)?;
         write_file(fs, &conf_path, conf_text.as_bytes())?;
-        write_file(fs, ESP_ENTRY, entry.as_bytes())?;
+        if menu {
+            write_file(fs, ESP_ENTRY, entry.as_bytes())?;
+        }
         write_file(fs, ESP_MARKER, format!("{}\n", boot.partuuid()).as_bytes())
     })?;
     e.dev.invalidate()?;
-    let ok = e.read(|fs| Ok(sha256(&read_file(fs, &bin_path)?) == sha256(&bin) && read_file(fs, &conf_path)? == conf_text.as_bytes() && read_file(fs, ESP_ENTRY)? == entry.as_bytes()))?;
+    let ok = e.read(|fs| Ok(sha256(&read_file(fs, &bin_path)?) == sha256(&bin) && read_file(fs, &conf_path)? == conf_text.as_bytes() && (!menu || read_file(fs, ESP_ENTRY)? == entry.as_bytes())))?;
     if !ok {
         return err("read-back mismatch on the shared ESP");
     }
@@ -1247,7 +1312,9 @@ const USAGE: &str = "usage: espctl [--dev /dev/<esp>] <command>
   scrub-psk              remove wifi.psk= tokens from limine.conf and factory.conf
   boot                   init's per-boot hook (one-shot disarm, key import)
   import-keys            ESP /leandros/authorized_keys -> /root/.ssh/authorized_keys
-  repair-esp [--boot DEV] [--esp DEV]  recreate the three LeandrOS files on the shared ESP
+  repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]  recreate the three LeandrOS files on the shared ESP;
+                         refuses while a Windows that starts from it is not shut down cleanly;
+                         saves the ESP to /var/backups/esp first
   parts                  partitions of every disk (esp, log, home, ...)
   klog [--all|--list|--boot N]  console log partition: this boot (dmesg), or all 4
   ls [dir] | cat <f> | get <f> <local> | put <local> <f> | rm <f>";
@@ -1358,5 +1425,34 @@ fn main() {
     if let Err(e) = r {
         eprintln!("espctl {}: {}", cmd, e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disks_have_a_node() {
+        assert_eq!(disks::node("nvme0n1"), "/dev/nvme0n1");
+        assert_eq!(disks::node("/dev/sda"), "/dev/sda");
+    }
+
+    #[test]
+    fn saved_volume_is_equal() {
+        let dir = std::env::temp_dir().join(format!("espctl-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Data, a hole, a last piece shorter than a buffer.
+        let mut v = vec![0u8; (3 << 20) + 1536];
+        v[..4].copy_from_slice(b"FAT!");
+        *v.last_mut().unwrap() = 7;
+        let src = dir.join("vol");
+        std::fs::write(&src, &v).unwrap();
+        let out = dir.join("backups");
+        let p = save_volume(src.to_str().unwrap(), out.to_str().unwrap()).unwrap();
+        assert!(std::fs::read(&p).unwrap() == v);
+        assert!(save_volume(dir.join("none").to_str().unwrap(), out.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "nothing is left of a copy that failed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

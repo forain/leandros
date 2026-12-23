@@ -291,12 +291,13 @@ macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as
 macro_rules! ksymtab {
     (@unit $e:expr) => { () };
     ($($e:expr),* $(,)?) => {
-        /// Number of exports, counted from the table below at compile time.
-        pub const NEXPORTS: usize = <[()]>::len(&[$(ksymtab!(@unit $e)),*]);
+        const NCORE: usize = <[()]>::len(&[$(ksymtab!(@unit $e)),*]);
+        /// Number of exports in the linked section: the table below and those of the files that append their own.
+        pub const NEXPORTS: usize = NCORE + msr::NKSYMS + kvm::NKSYMS;
 
         #[used]
         #[link_section = ".ksymtab"]
-        static KSYMTAB: [KSym; NEXPORTS] = [$($e),*];
+        static KSYMTAB: [KSym; NCORE] = [$($e),*];
     };
 }
 

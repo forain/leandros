@@ -283,8 +283,7 @@ pub(crate) mod diag {
     }
     pub(crate) fn out(m: &str) {
         if !enabled() { return; }
-        extern "C" { fn arch_serial_putc(c: u8); }
-        for &b in m.as_bytes() { unsafe { arch_serial_putc(b); } }
+        sched::conline::puts(m);
     }
     /// IPv4 TCP segments to or from port 22: SYNs are remembered, RSTs printed.
     pub(crate) fn rx(f: &[u8], held: bool) {

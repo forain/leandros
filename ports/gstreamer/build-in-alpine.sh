@@ -1,13 +1,11 @@
 #!/bin/sh
 # build-in-alpine.sh <x86_64|aarch64> -- stage Alpine 3.24's prebuilt GStreamer
 # (core, plugins-base/good, gst-libav + the PipeWire plugin
-# matching ports/pipewire) for LeandrOS, plus the -dev files (headers,
-# .pc, linkable .so) for the cross sysroot, so cosmic-player's gstreamer-rs
-# crates link and run. Same Alpine release as ports/pipewire and ports/firefox
+# matching ports/pipewire) for LeandrOS. Same Alpine release as ports/pipewire and ports/firefox
 # (same musl and GLib), so the shared libs are byte-compatible with the
 # ones those ports already stage; mkfs overlays them onto the same paths.
-# Output: /out/<arch>.alpine/ (the image tree), /out/<arch>.sysroot/ (-dev).
-# Mounts: /src (this dir), /out, /leandros-libc, /imglib/N as in ports/pipewire.
+# Output: /out/<arch>.alpine/ (the image tree).
+# Mounts: /src (this dir), /pkgs (the locked packages), /out, /leandros-libc.
 ARCH="$1"
 case "$ARCH" in
   aarch64|x86_64) ;;
@@ -15,20 +13,18 @@ case "$ARCH" in
 esac
 (
   set -e
-  [ -f /netretry/netretry.sh ] && { . /netretry/netretry.sh; net_shim; }
+  # The packages come from /pkgs (ports/alpine/<arch>.portlock, hashes checked on the host); there is no network here.
   [ "${ALPINE_REL:?}" = edge ] || grep -q "^${ALPINE_REL}\." /etc/alpine-release || { echo "want Alpine $ALPINE_REL"; exit 3; }
-  PKGS="gstreamer gstreamer-tools gst-plugins-base gst-plugins-good gst-libav gst-plugin-pipewire"
-  DEVPKGS="pipewire-dev gstreamer-dev gst-plugins-base-dev glib-dev util-linux-dev pcre2-dev"
   if [ "$(uname -m)" = "$ARCH" ]; then
     R=""; APK="apk"
-    apk add --no-cache $PKGS $DEVPKGS binutils file patchelf build-base >/dev/null
+    command apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/target/*.apk >/dev/null
     CC="cc"
   else
     R=/tmp/root-$ARCH
-    apk add --no-cache binutils file patchelf clang lld alpine-keys >/dev/null
-    mkdir -p "$R/etc/apk/keys"; cp /usr/share/apk/keys/$ARCH/* "$R/etc/apk/keys/"; cp /etc/apk/repositories "$R/etc/apk/"
-    APK="apk --root $R --arch $ARCH"
-    $APK add --initdb --no-scripts --no-cache $PKGS $DEVPKGS >/dev/null
+    command apk add --allow-untrusted --no-network --repositories-file /dev/null /pkgs/cross/*.apk >/dev/null
+    mkdir -p "$R/etc/apk/keys"; cp /usr/share/apk/keys/$ARCH/* "$R/etc/apk/keys/"
+    APK="command apk --root $R --arch $ARCH"
+    $APK add --allow-untrusted --no-network --repositories-file /dev/null --initdb --no-scripts /pkgs/target/*.apk >/dev/null
     CC="clang --target=$ARCH-alpine-linux-musl --sysroot=$R -fuse-ld=lld"
   fi
   GSTVER=$($APK info -e -v gstreamer); PWV=$($APK info -e -v gst-plugin-pipewire)
@@ -99,27 +95,11 @@ esac
   # Runtime libc is Alpine musl itself and exports __stack_chk_guard: no soname
   # rewrite and no libleandros_ssp injection. Guard: the libc we build against
   # (same package as the runtime one) must export it.
-  readelf --dyn-syms -W /lib/ld-musl-$ARCH.so.1 | grep -qw __stack_chk_guard || { echo "libc does not export __stack_chk_guard"; exit 5; }
+  readelf --dyn-syms -W "$R/lib/ld-musl-$ARCH.so.1" | grep -qw __stack_chk_guard || { echo "libc does not export __stack_chk_guard"; exit 5; }
 
   # -- unresolved-symbol audit (same method as ports/portal) ------------------------
-  img_lib() {
-    grep -qx "$1" /src/image-sonames.txt 2>/dev/null || return 1
-    for d in /imglib/*; do
-      [ -e "$d/$1" ] && { readlink -f "$d/$1"; return 0; }
-    done
-    return 1
-  }
   if [ -f /leandros-libc/libc.so ]; then
-    : > "$S/COLLISIONS.txt"
-    echo /leandros-libc/libc.so > /tmp/deflibs
-    for f in $(cat /tmp/all-elves); do
-      b=$(basename "$f")
-      if [ "$f" = "$S/usr/lib/$b" ] && [ "$b" != libgstreamer-1.0.so.0 ] && il=$(img_lib "$b"); then
-        echo "$b  image=$il" >> "$S/COLLISIONS.txt"; echo "$il" >> /tmp/deflibs
-      else
-        echo "$f" >> /tmp/deflibs
-      fi
-    done
+    { echo /leandros-libc/libc.so; cat /tmp/all-elves; } > /tmp/deflibs
     for f in $(cat /tmp/deflibs); do
       readelf --dyn-syms -W "$f" | awk '$7!="UND" && $8!="" {sub(/@.*/,"",$8); print $8}'
     done | sort -u > /tmp/defined
@@ -127,7 +107,6 @@ esac
       readelf --dyn-syms -W "$f" | awk '$7=="UND" && $5!="WEAK" && $8!="" {sub(/@.*/,"",$8); print $8}' | sort -u \
         | comm -23 - /tmp/defined | sed "s|^|${f#$S}: |"
     done > "$S/SYMCHECK.txt"
-    echo "sonames where the image's copy wins: $(wc -l < "$S/COLLISIONS.txt")"; cat "$S/COLLISIONS.txt"
     echo "unresolved strong symbols: $(wc -l < "$S/SYMCHECK.txt")"; head -60 "$S/SYMCHECK.txt"
   else
     echo "no /leandros-libc/libc.so mounted; symbol audit skipped" > "$S/SYMCHECK.txt"
@@ -141,26 +120,9 @@ esac
       audiotestsrc num-buffers=1500 freq=440 samplesperbuffer=960 ! audio/x-raw,rate=48000,channels=2 ! audioconvert ! vorbisenc ! m. \
       && ls -l "$S/usr/share/sounds/leandros/clip-mpeg4-vorbis.mkv"
   fi
-  # -- dev tree for the cross sysroot: headers, .pc, linkable libs (ELF-fixed) ----
-  D=/tmp/gst-sysroot-$ARCH; rm -rf "$D"; mkdir -p "$D/usr/lib/pkgconfig" "$D/usr/include"
-  for d in gstreamer-1.0 glib-2.0 orc-0.4; do [ -d "$R/usr/include/$d" ] && cp -a "$R/usr/include/$d" "$D/usr/include/"; done
-  cp -a "$R/usr/lib/glib-2.0" "$D/usr/lib/" 2>/dev/null || true
-  for pc in $(ls "$R/usr/lib/pkgconfig" | grep -E '^(gstreamer|gst|glib|gobject|gio|gmodule|gthread|libpcre2|orc|mount|blkid|libmount|uuid)'); do cp -L "$R/usr/lib/pkgconfig/$pc" "$D/usr/lib/pkgconfig/"; done
-  for so in $(cat /tmp/seen); do
-    s=$(find_lib "$so" 2>/dev/null) || continue
-    case "$so" in libc.*) continue ;; esac
-    cp -L "$s" "$D/usr/lib/$so"
-  done
-  for so in $(cd "$R/usr/lib" && ls | grep -E '^lib(gst[a-z0-9.-]*|glib-2.0|gobject-2.0|gio-2.0|gmodule-2.0|gthread-2.0|orc-0.4|mount|blkid|pcre2-8|uuid)\.so$'); do
-    cp -L "$R/usr/lib/$so" "$D/usr/lib/$so"
-  done
-  # libintl: musl-libintl ships only the versioned lib in the runtime package
-  [ -e "$D/usr/lib/libintl.so" ] || { [ -e "$D/usr/lib/libintl.so.8" ] && ln -s libintl.so.8 "$D/usr/lib/libintl.so"; }
-  cp "$S/usr/lib/libleandros_ssp.so.1" "$D/usr/lib/"
-  echo "sysroot dev tree: $(du -sh "$D" | cut -f1)"
-  echo "$GSTVER $PWV alpine-$(cat /etc/alpine-release)" > "$S/GSTREAMER-VERSION"
+  echo "$GSTVER $PWV alpine-$ALPINE_REL" > "$S/GSTREAMER-VERSION"
   echo "== staged size =="; du -sh "$S"
-  rm -rf "/out/$ARCH.alpine" "/out/$ARCH.sysroot"; mkdir -p "/out/$ARCH.alpine" "/out/$ARCH.sysroot"
-  cp -a "$S/." "/out/$ARCH.alpine/"; cp -a "$D/." "/out/$ARCH.sysroot/"
+  rm -rf "/out/$ARCH.alpine"; mkdir -p "/out/$ARCH.alpine"
+  cp -a "$S/." "/out/$ARCH.alpine/"
 )
 echo "=== rc=$? arch=$ARCH ==="

@@ -1,0 +1,16 @@
+# Host tests of the temperature logic that uses nothing of the kernel. Own workspace:
+#
+#   cd drivers/thermal-tests && cargo test
+[package]
+name = "thermal-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+kmod-abi = { path = "../../lib/kmod-abi" }

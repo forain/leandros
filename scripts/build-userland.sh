@@ -38,7 +38,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest abitest membartest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest)
+MUSL_LINKED=(polltest abitest membartest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest nettest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -104,9 +104,6 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -fno-builtin -s -o "${OUT}/memcpybench-musl" userland/memcpybench-c/memcpybench.c
     # sysbench: null-syscall (getppid) ns/call, median of 5 (lane a64ret).
     "$CCT" -O2 -s -o "${OUT}/sysbench" userland/sysbench-c/sysbench.c
-    # nettest: same idea (ICMP/UDP/TCP basics, checked against a host kernel).
-    echo "[userland] Building nettest (clang $ZT)..."
-    "$CCT" -O2 -s -Wall -o "${OUT}/nettest" userland/nettest/nettest.c
     # tcpresv: large TCP send/recv via ring reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "$CCT" -O2 -s -Wall -o "${OUT}/tcpresv" userland/tcpresv/tcpresv.c -lpthread
     # tcpstream: loopback shard checks (lane loshardB); needs /proc/sys/net/core/loshard.
@@ -279,7 +276,7 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building serrx (clang $ZT)..."
     "$CCT" -Os -s -Wall -o "${OUT}/serrx" userland/serrx/serrx.c
 else
-    echo "[userland] WARNING: clang/musl toolchain unavailable — nettest/udptest/netcheck/sndtest/syscalltest/chroottest/kexectest/kexec not built"
+    echo "[userland] WARNING: clang/musl toolchain unavailable — udptest/netcheck/sndtest/syscalltest/chroottest/kexectest/kexec not built"
 fi
 
 echo ""

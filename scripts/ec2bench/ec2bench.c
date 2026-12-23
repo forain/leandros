@@ -9,11 +9,14 @@
 //   udpsink P secs | udpblast H P size secs
 //   blk PATH randread|randwrite|seqread|seqwrite BS THREADS SECS [direct=1] [size_mib]
 //   fsmkdata DIR | fs CASE DIR [secs]   (file-system rows, lane fsperf; see perfab-guest.sh group fs)
+//     case untar_tar: EC2BENCH_BUSYBOX (static busybox) extracts EC2BENCH_TAR (a real archive), then rm -r
+//   the servers listen on every interface, or on EC2BENCH_BIND only
 //   (write modes need EC2BENCH_ALLOW_WRITE=1: they destroy the target's contents)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -458,7 +461,8 @@ static int listen_sock(int type, int port) {
     int s = socket(AF_INET, type, 0), one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a;
-    mk_addr(&a, "0.0.0.0", port);
+    const char *on = getenv("EC2BENCH_BIND");   // default: every interface
+    if (mk_addr(&a, on && *on ? on : "0.0.0.0", port)) { fprintf(stderr, "EC2BENCH_BIND: bad address\n"); exit(1); }
     if (bind(s, (void *)&a, sizeof a) || (type == SOCK_STREAM && listen(s, 64))) { perror("bind"); exit(1); }
     return s;
 }
@@ -1081,6 +1085,30 @@ static void fs_untar(void) {
     int n = fs_nfiles; fs_nfiles = 0; t0 = now_ns(); fs_tree(r, 0); double e2 = (double)(now_ns() - t0);
     emit("untar_sim", "\"files\":%d,\"us_per_file\":%.0f,\"us_per_file_rm\":%.0f,\"errno\":%d", n, n ? e1 / 1e3 / n : 0.0, fs_nfiles ? e2 / 1e3 / fs_nfiles : 0.0, n == 2000 ? 0 : EIO);
 }
+// The real thing beside untar_sim: the same static busybox extracts the same archive on both systems, then removes the tree.
+static int fs_count1(const char *p, const struct stat *st, int t, struct FTW *w) { (void)p; (void)st; (void)w; fs_nfiles += t == FTW_F || t == FTW_SL; return 0; }
+static int fs_run(const char *bb, const char *a1, const char *a2, const char *a3, const char *a4, const char *a5) {
+    int st = 0; pid_t c = fork();
+    if (c < 0) return errno;
+    if (c == 0) { execl(bb, "busybox", a1, a2, a3, a4, a5, (char *)0); _exit(127); }
+    if (waitpid(c, &st, 0) != c) return errno;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : WIFEXITED(st) && WEXITSTATUS(st) == 127 ? ENOEXEC : EIO;
+}
+static void fs_untar_tar(void) {
+    static char buf[131072];
+    const char *bb = getenv("EC2BENCH_BUSYBOX"), *tar = getenv("EC2BENCH_TAR");
+    if (!bb || !tar) { fprintf(stderr, "untar_tar: set EC2BENCH_BUSYBOX and EC2BENCH_TAR\n"); return; }
+    int fd = open(tar, O_RDONLY);
+    if (fd < 0) { emit("untar_tar", "\"errno\":%d", errno); return; }
+    while (read(fd, buf, sizeof buf) > 0) { }   // the archive itself comes from the page cache
+    close(fd);
+    char r[600]; fs_path(r, sizeof r, "work/untar_tar");
+    if (mkdir(r, 0755)) { emit("untar_tar", "\"errno\":%d", errno); return; }
+    uint64_t t0 = now_ns(); int err = fs_run(bb, "tar", "xf", tar, "-C", r); double e1 = (double)(now_ns() - t0);
+    fs_nfiles = 0; nftw(r, fs_count1, 16, FTW_PHYS); int n = fs_nfiles;
+    t0 = now_ns(); int err2 = fs_run(bb, "rm", "-r", r, 0, 0); double e2 = (double)(now_ns() - t0);
+    emit("untar_tar", "\"files\":%d,\"us_per_file\":%.0f,\"us_per_file_rm\":%.0f,\"errno\":%d", n, n ? e1 / 1e3 / n : 0.0, n ? e2 / 1e3 / n : 0.0, err ? err : err2);
+}
 static void fs_copy(const char *name, int cfr) {
     static char buf[131072];
     char sp[512], dp[512]; fs_path(sp, sizeof sp, "mid"); fs_path(dp, sizeof dp, "work/copy");
@@ -1159,6 +1187,7 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("mmap_sparse1m")) fs_mmap_sparse("mmap_sparse1m", 1u << 20);
     else if (FC("exec")) fs_exec(secs);
     else if (FC("untar")) fs_untar();
+    else if (FC("untar_tar")) fs_untar_tar();
     else if (FC("copy")) fs_copy("copy_rw", 0);
     else if (FC("copy_cfr")) fs_copy("copy_file_range", 1);
     else fprintf(stderr, "fs: unknown case %s\n", c);

@@ -604,9 +604,6 @@ extern "C" {
     /// Monotonic nanoseconds since boot, sub-tick resolution, never decreasing —
     /// the same clock `clock_gettime(CLOCK_MONOTONIC)` reports to userspace.
     fn arch_monotonic_ns() -> u64;
-    /// Raw UART byte, the same seam `mm::gap2` writes through. Used only by
-    /// `log_registration`, which runs in task context.
-    fn arch_serial_putc(c: u8);
 }
 
 /// Total events ever handed to `push_event`, across every device. A guest-side
@@ -1875,9 +1872,7 @@ fn report_clients_full() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if REPORTED.swap(true, Ordering::Relaxed) { return; }
-    for &b in b"\n[EVDEV] client pool full (MAX_CLIENTS) -- new open refused, no live queue evicted\n" {
-        unsafe { arch_serial_putc(b); }
-    }
+    sched::conline::puts("\n[EVDEV] client pool full (MAX_CLIENTS) -- new open refused, no live queue evicted\n");
 }
 
 /// Retire the pid-keyed queues of task `pid` (it has exited). Such a queue
@@ -2264,18 +2259,7 @@ pub fn cleanup_pid(pid: u32) {
 /// diagnostic const the way `[EVSTAT]` is: a diagnostic you have to rebuild to
 /// enable is not there when the report arrives.
 fn log_registration(dev: u32, open_id: u32, pid: u32, vt: u32) {
-    fn s(m: &str) { for &b in m.as_bytes() { unsafe { arch_serial_putc(b) } } }
-    fn d(mut v: u64) {
-        let mut buf = [0u8; 20];
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 { break; }
-        }
-        for &b in &buf[i..] { unsafe { arch_serial_putc(b) } }
-    }
+    use sched::conline::{dec as d, puts as s};
     s("[EVDEV] register dev="); d(dev as u64);
     s(" open=");
     if open_id == CONSOLE_OPEN_ID { s("console"); } else { d(open_id as u64); }
@@ -2641,12 +2625,9 @@ fn hp_release_pid(pid: u32) {
 pub fn hotplug_events() -> u64 { HP_EVENTS.load(core::sync::atomic::Ordering::Relaxed) }
 
 fn crate_log(what: &[u8], path: &str, name: &str) {
-    for &b in what { unsafe { arch_serial_putc(b) }; }
-    for &b in path.as_bytes() { unsafe { arch_serial_putc(b) }; }
-    if !name.is_empty() {
-        for &b in b" (" { unsafe { arch_serial_putc(b) }; }
-        for &b in name.as_bytes() { unsafe { arch_serial_putc(b) }; }
-        unsafe { arch_serial_putc(b')') };
-    }
-    unsafe { arch_serial_putc(b'\n') };
+    use sched::conline::{piece, puts};
+    piece(what);
+    puts(path);
+    if !name.is_empty() { puts(" ("); puts(name); puts(")"); }
+    puts("\n");
 }

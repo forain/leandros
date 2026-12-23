@@ -31,7 +31,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-# SELF_BOOTS: one fresh VM per sample, under our own run id (as reboottest.py).
+SELF_BOOTS = True  # one fresh VM per sample, under our own run id (as reboottest.py).
 os.environ["LEANDROS_RUN_ID"] = f"{os.environ.get('LEANDROS_RUN_ID', 'x')}-uartgap"
 os.environ.pop("LEANDROS_NO_REBOOT", None)
 import driver  # noqa: E402

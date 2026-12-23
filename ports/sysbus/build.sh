@@ -13,6 +13,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/darwin-sdk.sh"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Images are staged in a tree of their own: scripts/m5-ship-dir.sh. Only a run by hand writes into the shared one.
 SHIP="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}"
 
 case "${1:-both}" in
@@ -32,7 +33,7 @@ for arch in "${ARCHES[@]}"; do
   ( cd "$HERE" && \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    RUSTFLAGS="-C relocation-model=static" \
+    RUSTFLAGS="-C relocation-model=static --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
     cargo "+$PIN" build --release --locked --target "$target" )
   install -d "$SHIP/$arch/usr/libexec"
   install -m 0755 "$HERE/target/$target/release/leandros-sysbus" \

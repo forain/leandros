@@ -61,7 +61,7 @@ Not suites but test tools the lanes added:
 
 Programs link against **static musl** (the `MUSL_LINKED` list in `scripts/build-userland.sh`) for full POSIX behaviour (real `pthread`/`errno`/`sigaction`/`epoll`), against the lighter `leandros-libc` shim for `no_std` Rust programs, or against **musl** for ported software. `spawnwedge` and `killmt` are std/musl crates with their own `build.sh`, because they must exercise musl's own `pthread_create`/`fork` protocol.
 
-`nettest`, `udptest` and `syscalltest` are deliberately C: the same source builds for a Linux host (`cc nettest.c`) and for LeandrOS (`scripts/toolchain/<arch>-linux-musl-cc -static`), so every expectation is checked against a real Linux kernel first. They are the only C tests in the tree (`privtest` is Rust, a no_std crate on static musl like `exectest`); new tests are Rust ([conventions](conventions.md#rust-only)).
+`nettest`, `udptest` and `syscalltest` also run on a Linux host, so every expectation is checked against a real Linux kernel first. `nettest` is Rust (std on static musl; on the host: `cargo run -p nettest` in `userland/`); `udptest` and `syscalltest` are still C (`cc udptest.c` on the host, `scripts/toolchain/<arch>-linux-musl-cc -static` for LeandrOS) and wait for their port (`privtest` is a no_std crate on static musl like `exectest`); new tests are Rust ([conventions](conventions.md#rust-only)).
 
 Some suites need particular conditions:
 
@@ -86,6 +86,8 @@ It boots, logs in as root on the serial console and runs each command through th
 | Suite | Commands |
 |---|---|
 | `regress` (default) | `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `abitest`, `membartest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
+| `regress2` | The second run beside `regress`: suites that need a kernel command line, RAM or devices of their own, each in its own VM (`host:suitetest.py <suite>`), the timing suites, and `ptytest`, `permtest`, `uptrtest`, `idletest`, `racetest` |
+| `gpuq`, `venustest` | `gpuqtest` (with `--virgl` or `--venus`) and `venustest` (with `--venus`); host GPU needed |
 | `net-e2e` | `netctltest`, `nmtest` (mock, full and `--ro`), host `nmrealtest.py` and host `netroamtest.py` (each in its own boot) |
 | `net`, `udp`, `procps`, `netctl` | `nettest`, `udptest`, `pstest`, `netctltest` alone |
 | `wifisim`, `netroam` | `wifisimtest.py`, `netroamtest.py` alone |
@@ -106,7 +108,7 @@ Suites added since 2026-10-18 (all in `SUITES` of `runtests.py`, or commands in 
 | `schedstress short`, `futextest` | Scheduler stress; futex lost-wake guard |
 | `kexec -l … && kexec -u` (regress); `kexectest`; suites `kexecfdt`, `kexecblk` | Load/unload smoke; chained kexec generations (`kexecfdt` leaves the VM kexec'd gen0..gen4 and checks the FDT block is returned); kexec with the root on a block module |
 | `f2fscptest`, `f2fscrashtest` (`--linux`: knob `f2fs.lxchain=1`, crashed image recovered by Linux on the box + `fsck.f2fs`; suite `f2fscrashlx`, opt-in), `f2fsfulltest`, `f2fsorphantest`, `f2fsgctest` (`.py`) | f2fs checkpoint, power-cut, near-full, orphan and GC behaviour; `F2FS_TEST_LEGACY=1` selects the old-format fixture where one remains |
-| `blkslow`, `blkmany`, `blkfault`, `nvmefault`, `nvmeebs`, `rootpick`, `stdev`, `pcibridge` | Block layer: slow media, many devices, injected faults, NVMe reset after a timeout, Amazon EBS quirks (`nvmeebs`: by-id links, auto-writable root disk, 300 s stall cap), the root not depending on virtio probe order, two disks cloned from one image (`stdev`: distinct device identity), PCI-PCI bridge chains on AArch64 |
+| `blkslow`, `heldcpu`, `blkmany`, `blkfault`, `nvmefault`, `nvmeebs`, `rootpick`, `stdev`, `pcibridge` | Block layer: slow media, other tasks keep running while a request is slow (`heldcpu`), many devices, injected faults, NVMe reset after a timeout, Amazon EBS quirks (`nvmeebs`: by-id links, auto-writable root disk, 300 s stall cap), the root not depending on virtio probe order, two disks cloned from one image (`stdev`: distinct device identity), PCI-PCI bridge chains on AArch64 |
 | `nitrox86` | x86_64 on an EC2 Nitro-like platform: no PIT, HPET, i8042 or display device (serial only); `/bin/timertest` plus a check that the TSC frequency came from CPUID/kvmclock and the PIT was seen absent |
 | `nitrolevel` | as `nitrox86` with KVM CPUID level capped at 0xd (no leaves 0x15/0x16): the TSC rate must come from kvmclock and the guest clock must agree with the host within 0.1 % (skips without KVM) |
 | `usbisoch`, `usbstalltest`, `usbunplugtest`, `udevhottest` | xHCI isochronous pipes, stalls, mass-storage unplug/re-plug, hot-plugged HID reaching the compositor |
@@ -166,7 +168,7 @@ Added in the 2026-11-28 to 12-06 wave (suite names as in `SUITES`; "opt-in" suit
 | `ccterm`, `bttest`, `autologin` | A coding CLI under `cosmic-term` on both arches; `btm` with all six widgets in `cosmic-term` (needs `/proc/diskstats`); greetd `initial_session` autologin from `lib/instsetup` with a renamed user |
 | `instsetup`, `guiwalk`, `rawwrite`, `dbreinstall` | Opt-in installer suites ([../userland/installer.md](../userland/installer.md)): a personalized wipe-mode install on NVMe (about 25 minutes per arch), the installer GUI's setup pages in a live GPU session against a fake backend, raw block-write MB/s floors on virtio-blk and NVMe, and the keep-home dual-boot reinstall (skips without the fixture) |
 | `f2fscrashlxext`, `f2fscrashlxbig`, `f2fscrashlxh1` (group `f2fscrashlxv`) | `f2fscrashtest.py --linux` with the volume made by Linux `mkfs.f2fs` (extra attributes, 2 GiB, directory-heavy): the default-on `f2fs.lxchain` recovers and Linux `fsck.f2fs` agrees |
-| `nvmod`, `kmodkapi`, `sleepstress`, `ksyncsleep` | Opt-in: the NVIDIA module (builds, refuses without a display function, `EBUSY` once DRM is registered); the module API self test in the kernel (`ktest=kmodkapi`); six kernel threads looping `msleep` under a busy-waiting watcher; IRQ-completion waits under a `spin::Mutex` sleep instead of spinning |
+| `nvmod`, `kmodkapi`, `sleepstress`, `ksyncsleep` | The NVIDIA module (opt-in; builds, refuses without a display function, `EBUSY` once DRM is registered); the module API self test in the kernel (`ktest=kmodkapi`, in the default run); six kernel threads looping `msleep` under a busy-waiting watcher; IRQ-completion waits under a `spin::Mutex` sleep instead of spinning |
 | `vrr`, `i915multi`, `i915hotplug`, `i915infence`, `hdmiaud` | DRM: a simulated VRR sink (`drm.vrrsim=1`); three CRTCs on the stub pipes B and C with per-CRTC events, vblank and fences; fake external sinks through `DRM_DEBUG_FAKE_HPD`; NONBLOCK atomic commits with a pending `IN_FENCE_FD` (the fake engine holds fences for `i915.fake_exec_ms`) and PREAD/PWRITE of a busy object whose handle is closed or whose caller is stopped or killed; the Pi 5 HDMI audio logic (host only) |
 
 Test boots run with `ksync.atomic_sleep=strict` (Linux's `CONFIG_DEBUG_ATOMIC_SLEEP`): a sleep in atomic context panics with its call site instead of logging one line; `LEANDROS_ATOMIC_SLEEP=warn` opts out. Harness forwarding ports come from 20000-31999 with a per-tree offset and a bind check, and a QEMU "Could not set up host forwarding rule" exit retries with new ports, so concurrent farm runs do not collide; the session harnesses delete their `/tmp` image copies on every exit path.
@@ -209,6 +211,7 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py -
 | `fsabi`, `fsmod`, `fusemod`, `ovlmod` | the filesystem-module ABI (`hellofs`), xfs as a module, FUSE as a module (autoload, `EBUSY`, daemon, reload, blacklist), overlay as a module (including mount/`rmmod` races) |
 | `fuse`, `odirect`, `f2fsstress` | FUSE data path and shared mappings, `O_DIRECT`, an eight-process f2fs stress with a watchdog |
 | `xfsro`, `xfsrecov` | xfs read-only and recovery on crafted images (13 dirty images, two boots per image; long host timeouts); crash matrices are checked against Linux |
+| `hostunit`, `hostcrate` | host only: `cargo test` of the stand-alone test crates (`*-tests`) and the harness (`hostunittest.py`), and of the crates of the system themselves (`hostcratetest.py`, x86_64 runs; a crate with a `#[test]` that is in none of its lists fails). A file that needs the kernel around it but whose tests do not gets a `*-tests` crate that includes it |
 | `droptest` | `drop_caches` makes reads cold: asserts sectors read after level 3, f2fs on the root, xfs on a read-only fixture |
 | `blkzc`, `blkflush`, `nvmeq`, `pinmem` | block-layer zero-copy, flush ordering, NVMe multi-queue, DMA-pinned page semantics |
 | `tun`, `tcpresv`, `tcpstream`, `tcpstream0`, `loshardtest` | `tun`, TCP reserve/commit copies, loopback TCP streams (with and without placement), loopback shards |
@@ -216,7 +219,8 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py -
 | `memtest5`, `memtest25`, `timertest5` | repeat suites for flaky-by-race cases |
 | `x86exit`, `x86exitnull`, `vdsotest`, `kvmx86`, `kvmqemux86` | non-canonical-RIP exits, the vDSO clock, the x86 KVM backend and an unmodified QEMU guest on it |
 | `svc` | runit supervision of `/etc/service` (sshd under runit) |
-| `taskmax`, `oomtest` | task-table limits, out-of-memory census |
+| `taskmax`, `oomtest` | task-table limits, out-of-memory census. `taskmax` boots a 16 GB guest, so nothing runs it by itself: run it after a change to the task tables. Its cases that fit in every guest (`limits`, `loops`, `mounts`, `ptys`, `devpts`) are in `regress` |
+| `alonenight` | crash, recovery and roaming tests of 100 to 950 s each, about 50 minutes together. Not in `regress`; the farm has to start it by itself once a night on `main` |
 | `wdt`, `zen4boot` | `/dev/watchdog` (host logic test and boots), the 32-CPU AMD boot test |
 | `amdfake`, `drmfmts`, `mt7921sim` | the fake AMD UAPI backend, DRM format and framebuffer checks, the MT7921 simulator |
 

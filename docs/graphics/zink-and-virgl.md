@@ -81,7 +81,7 @@ guest Mesa virgl → virtio-gpu-gl → virglrenderer 1.3.0 → libepoxy (EGL on 
 
 The `--angle-vulkan` variant is the one the runner prefers (`~/.local/qemu-gpu-gles31` before `~/.local/qemu-gpu`), because wgpu — and so every libcosmic client — needs GLES 3.1 with storage buffers. ANGLE's Metal backend stops at ES 3.0 upstream; ANGLE on MoltenVK was capped at ES 2.0 by a single missing extension, `VK_EXT_provoking_vertex` (Metal has no last-vertex convention), and lifting that cap on Apple gives ES 3.1 with 19 vertex and 23 fragment SSBOs on an M4 Max, at the cost of flat varyings taking the first vertex. Apple's desktop GL 4.1 was a dead end (no SSBOs, no compute). The display is `egl-headless` with the pixels over VNC; the runner opens a Screen Sharing viewer.
 
-Patches carried for this host (in [`scripts/mac-qemu-gpu/patches`](../../scripts/mac-qemu-gpu/patches) and [`ports/mesa/patches`](../../ports/mesa/patches)):
+Patches carried for this host (in [`scripts/mac-qemu-gpu/patches`](../../scripts/mac-qemu-gpu/patches) and [`mesa-leandros`](https://github.com/forain/leandros-apk/tree/main/leandros/mesa-leandros)):
 
 | Patch | Problem it fixes |
 |---|---|
@@ -120,7 +120,7 @@ Frame rates come from [`scripts/zinkbench.py`](../../scripts/zinkbench.py) (80 s
 
 ## Code and tests
 
-- [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env), [`ports/mesa/gpuprobe.c`](../../ports/mesa/gpuprobe.c) — renderer selection and verification.
+- [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env), [`ports/gputests/gpuprobe.c`](../../ports/gputests/gpuprobe.c) — renderer selection and verification.
 - [`scripts/run-qemu.sh`](../../scripts/run-qemu.sh) — device selection, host workarounds; [`scripts/mac-qemu-gpu/`](../../scripts/mac-qemu-gpu) — the Mac GPU QEMU.
 - [`scripts/zinkbench.py`](../../scripts/zinkbench.py), [`scripts/gpuirqbench.py`](../../scripts/gpuirqbench.py) — benchmarks.
 - [`userland/drmsmoke`](../../userland/drmsmoke/src/main.rs), [`userland/venustest`](../../userland/venustest).

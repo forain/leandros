@@ -244,7 +244,7 @@ real argv from `/proc/<pid>/cmdline`, or `[comm]` for kernel threads. The simple
 | `firefox` | Firefox 136 from Alpine, hardware WebRender on virgl | [ports.md](ports.md#firefox) |
 | `doom` | doomgeneric, as a Wayland client under COSMIC or on KMS/fbdev on a text VT | [ports.md](ports.md#doom) |
 | `mame` | MAME with a LeandrOS OSD | [ports.md](ports.md#mame) |
-| `leandros-applet`, `wl-globals` | the panel's stand-in clock; a `wl_registry` dumper for every Wayland socket (measurement only) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| `wl-globals` | a `wl_registry` dumper for every Wayland socket (measurement only) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
 
 ## Regression tests
 
@@ -256,7 +256,7 @@ architectures: `vfstest`, `f2fstest`, `permtest`, `privtest`, `memtest`, `uptrte
 `evsplit`. The table of what each covers, how to run them, and the rules for trusting a result
 are in [../development/testing.md](../development/testing.md).
 
-`nettest` and `udptest` are single C files built both for the guest (clang static musl) and
+`nettest` (Rust) and `udptest` (C) are built both for the guest (static musl) and
 for a Linux host, so the two runs' result lines can be diffed — Linux is the oracle.
 
 ## Limitations & open work
@@ -275,7 +275,7 @@ for a Linux host, so the two runs' result lines can be diffed — Linux is the o
 
 ## Service supervision (December 2026)
 
-`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd` runs under it, and the farm's daemons are stub services. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
+`init` starts runit (Alpine's `runsvdir`) on `/etc/service`; `sshd`, `utmpd`, `bthid` and the Wi-Fi connect stamper (`netctl-watch`) run under it, and the farm's daemons are stub services. `init` starts a daemon itself only when runit does not own it: no runit in the image, `svc=0`, or a `down` file in the service directory. `btd` (started when `/dev/hci0` appears), `klogpersist` and `wdtd` (both exit when there is nothing to do) stay with `init`; removing their `down` file hands them over. runit detects a new service directory by the directory's `mtime`, which the filesystem now updates on every entry creation or removal (see [../servers/filesystems.md](../servers/filesystems.md#f2fs-on-fscore)). Suite `svc`.
 
 ## See also
 

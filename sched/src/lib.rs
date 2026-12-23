@@ -63,6 +63,7 @@ pub mod uaccess;
 // Kernel facilities for in-kernel drivers (lane kfacil, 2026-10-07): IRQ
 // context queries, sleeping locks, kernel threads with arguments, a work
 // queue and high-resolution timers. See artifacts/notes/lane-kfacil-2026-10-07.md.
+pub mod conline;
 pub mod irqctx;
 pub mod spinheld;
 pub mod lockdep;
@@ -7652,7 +7653,8 @@ pub fn timer_tick_irq(elapsed: u64) {
     // bounds the deferral even for a waker that neither blocks nor returns.
     percpu::flush_sync_kick();
     // Lane percpu: this CPU's next pick runs the tick balance.
-    cpuq::BALANCE_DUE[id.min(MAX_CPUS - 1)].store(true, Ordering::Relaxed);
+    // Still due from the last tick: no pick happened here in between.
+    if cpuq::BALANCE_DUE[id.min(MAX_CPUS - 1)].swap(true, Ordering::Relaxed) { cpuq::tick_without_pick(id.min(MAX_CPUS - 1)); }
     // ksync wakes an IRQ could not deliver, and hrtimers whose one-shot
     // interrupt was armed on a CPU that has not taken it yet (fallback: at
     // most one tick late). Each is one relaxed load when idle.

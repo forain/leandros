@@ -30,16 +30,18 @@ Three more subcommands serve the GUI: `validate-setup` (no root needed), `inspec
 
 ## Dual boot
 
-An install can sit next to another OS. The disk needs a valid GPT, one ESP in the systemd-boot layout and 19 GiB of room.
+An install can sit next to another OS. The disk needs a valid GPT, one ESP in the systemd-boot layout and 19 GiB of room. An ESP that only Windows boots from is accepted with `--windows` (a check box in the GUI), and a Windows on the disk must be shut down cleanly and not encrypted; see [Next to Windows](../../userland/leandros-install/README.md#next-to-windows).
 
 | Mode | What it does |
 |---|---|
 | `--mode dualboot --use-free` | adds partitions only in unallocated space; the only existing data written is a backup and three marker-owned files on the shared ESP |
 | `shrink` then `--after-shrink` | session A shrinks an ext4 partition (filesystem only, with e2undo files and a rehearsal on a sparse clone), Linux boots once to check it, then session B cuts the GPT entry and installs into the freed gap. `shrink-status` reports `none`, `interrupted`, `boot_linux` or `ready_b` |
 | `--reinstall [--keep-home\|--wipe-home]` | rewrites the existing LeandrOS partition set in place; the GPT is untouched and home is kept by default. `--keep-home` refuses a `--user` that differs from the existing account |
-| `repair-esp` | recreates the three LeandrOS files on the shared ESP |
+| `repair-esp` | recreates the three LeandrOS files on the shared ESP. Shut Windows down with `shutdown /s /t 0` first: a hibernated Windows (Fast Startup counts) has the ESP in its saved state. The command checks this and refuses; `--ignore-windows` writes all the same. It first saves the ESP to `/var/backups/esp` and prints the path |
 
 Every dual-boot run evaluates gates first (`gate` events: boot stick, disk, size, ESP, backup space, AC power, shrink state) and aborts before any write on a failure. Before the first write it backs up the first and last MiB of the disk, the GPT and the whole ESP to the stick, and reads the backup back.
+
+Erasing a whole disk (the default mode) checks one thing about other disks: an ESP that starts a Windows on another disk. The installer names that Windows and stops until it is told `--erase-windows-boot`, at the terminal or with a check box in the GUI.
 
 ## Tests
 

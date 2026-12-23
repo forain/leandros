@@ -9,10 +9,9 @@ cosmic-store installs software from two sources, and each reaches the system a d
 [`ports/libflatpak`](../../ports/libflatpak/) supplies the library. `build.sh` runs `build-in-alpine.sh` in an Alpine container and collects:
 
 - `libflatpak.so.0` and its full `DT_NEEDED` closure (ostree, json-glib, libxmlb, libcurl, libarchive, gpgme, polkit client libraries and so on), found by walking the ELF dependencies;
-- the `flatpak` and `ostree` command-line tools, the real bubblewrap (`bwrap`), `xdg-dbus-proxy` and `flatpak-session-helper`;
-- the `-dev` files (headers, `.pc`), merged into the cross sysroot without clobbering, so the store's `libflatpak` crate links.
+- the `flatpak` and `ostree` command-line tools, the real bubblewrap (`bwrap`), `xdg-dbus-proxy` and `flatpak-session-helper`.
 
-`scripts/mkfs-f2fs-populated.py` overlays the result on the image. The image's own copy of a soname wins over the closure's, and the build audits the closure for symbols the LeandrOS libc does not export. `scripts/build-all.sh` stages it through `build_libflatpak`; `LEANDROS_SKIP_LIBFLATPAK=1` skips it, in which case the store's `flatpak` feature has to be removed.
+`scripts/mkfs-f2fs-populated.py` overlays the result on the image. Files that the image's Alpine packages have too must be equal to the closure's (else the image build stops or takes the package's), and the build audits the closure for symbols the LeandrOS libc does not export. `scripts/build-all.sh` stages it through `build_libflatpak`; `LEANDROS_SKIP_LIBFLATPAK=1` skips it, in which case the store's `flatpak` feature has to be removed.
 
 Why Alpine's build: Flatpak is a large C and GLib stack. Alpine already builds it against musl, the same libc the image uses, so rebuilding it would add nothing and the closure stays in step with the rest of the Alpine set. The CLI and bubblewrap ship with it so the package the image claims to provide is a working one, and so `flatpak install` and `flatpak run` work from a terminal as well as from the store.
 
@@ -24,7 +23,7 @@ A real Flathub application installs and runs sandboxed: `flatpak install` pulls 
 
 - `flatpak run` binds the host's `/sys/dev` and `/sys/devices` into the sandbox (besides `/dev/dri`), so libdrm and Mesa can enumerate the GPU; GTK apps render on the GPU with dmabuf (iris on the laptop, virgl in QEMU).
 - The xdg-dbus-proxy Wayland socket is visible inside the sandbox.
-- The click path is tested too: the opt-in suite `storeclick` drives the COSMIC Store UI (search by name, open the card, Install, wait for the runtime download) and then runs the app sandboxed. It also checks that the Store process really has its GPU environment (`WGPU_BACKEND`, `ICED_BACKEND`, read from its `/proc/<pid>/environ`) and logs no CPU-renderer lines. That environment reaches the Store through the launcher shell: brush's `export NAME=value` and `NAME+=value` words that come from expansion (`export $(cat file)`) are assigned and exported, which they once were not, so the Store ran without its GPU variables.
+- The click path is tested too: the opt-in suite `storeclick` drives the COSMIC Store UI (open the app by its `appstream:` address, wait until the catalog has loaded, click Install, wait for the runtime download) and then runs the app sandboxed. It also checks that the Store process really has its GPU environment (`WGPU_BACKEND`, `ICED_BACKEND`, read from its `/proc/<pid>/environ`) and logs no CPU-renderer lines. That environment reaches the Store through the launcher shell: brush's `export NAME=value` and `NAME+=value` words that come from expansion (`export $(cat file)`) are assigned and exported, which they once were not, so the Store ran without its GPU variables.
 
 The portal frontend is the patched `xdg-desktop-portal-leandros` package; see [session.md](session.md#the-desktop-portal).
 

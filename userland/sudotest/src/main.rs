@@ -418,9 +418,11 @@ fn main() {
 
     pam_checks(&mut t);
     fprint_slot_checks(&mut t);
+    fprint_login_checks(&mut t);
     shadow_migration_checks(&mut t);
     shadow_repair_checks(&mut t);
     chkpwd_checks(&mut t);
+    limits_checks(&mut t);
     login_checks(&mut t);
     devtty_checks(&mut t);
     su_background(&mut t);
@@ -953,6 +955,81 @@ fn shadow_repair_checks(t: &mut T) {
     let _ = put(&orig);
 }
 
+/// (soft, hard) of a `/proc/<pid>/limits` row, as printed.
+fn limit_row(text: &str, name: &str) -> Option<(String, String)> {
+    let mut f = text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace();
+    Some((f.next()?.to_string(), f.next()?.to_string()))
+}
+
+/// pam_limits is `required` in Alpine's session stack, so an error of its
+/// getrlimit/setrlimit calls would refuse every su and sudo session. A limits.d
+/// file sets limits for leandro only; the session must open with exactly those,
+/// raise a hard limit the (unprivileged) caller had lowered, and leave root
+/// alone. The file is removed at the end, also when this program is killed.
+fn limits_checks(t: &mut T) {
+    const F: &str = "/etc/security/limits.d/zz-sudotest.conf";
+    const SHOW: &str = "cat /proc/self/limits";
+    let nofile = |o: &Out| limit_row(&o.stdout, "Max open files");
+    let pair = |s: &str, h: &str| Some((s.to_string(), h.to_string()));
+    let none = Out { code: 0, stdout: String::new(), stderr: String::new() };
+
+    // The modules of three sources (linux-pam, pam_rundir, a later fprintd) share
+    // one directory; each name must be there exactly once.
+    let mut mods: Vec<String> = std::fs::read_dir("/usr/lib/security")
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    mods.sort();
+    let n = mods.len();
+    mods.dedup();
+    let has = |m: &str| mods.iter().any(|x| x == m);
+    t.check(
+        "limits: /usr/lib/security has pam_unix, pam_limits and pam_rundir, no name twice",
+        n == mods.len() && has("pam_unix.so") && has("pam_limits.so") && has("pam_rundir.so"),
+        &none,
+    );
+
+    let before = nofile(&run(As::Root, &[SU, "leandro", "-c", SHOW], &[], ""));
+    let conf = "leandro soft nofile 1234\nleandro hard nofile 4321\nleandro - core 0\n";
+    let _ = std::fs::create_dir_all("/etc/security/limits.d");
+    // Waits for the end of its input, which comes when this process ends, however it ends. In a group of its own, so a
+    // kill of the test's group does not take it along.
+    use std::os::unix::process::CommandExt;
+    let guard = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("read -r x; rm -f {F}")])
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn();
+    t.check("limits: a helper removes the file if the test is killed", guard.is_ok(), &none);
+    let Ok(mut guard) = guard else { return };
+    let wrote = std::fs::write(F, conf).is_ok();
+    t.check("limits: limits.d is writable", wrote, &none);
+    if !wrote {
+        let _ = guard.wait(); // closes its input first
+        return;
+    }
+    let ok = |o: &Out| {
+        o.code == 0 && nofile(o) == pair("1234", "4321") && limit_row(&o.stdout, "Max core file size") == pair("0", "0")
+    };
+    let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
+    t.check("limits: su applies limits.d to the target user", ok(&o), &o);
+    let o = run(As::Root, &[SUDO, "-n", "-u", "leandro", "cat", "/proc/self/limits"], &[], "");
+    t.check("limits: sudo -u applies limits.d to the target user", ok(&o), &o);
+    let o = run(As::Root, &[SU, "root", "-c", SHOW], &[], "");
+    t.check("limits: another account's limits stay", o.code == 0 && nofile(&o).is_some() && nofile(&o) != pair("1234", "4321"), &o);
+    // The caller has a lower hard limit and no right to raise it; su has.
+    let o = run(GREETER, &["/bin/sh", "-c", "ulimit -n 256 && exec /bin/su leandro -c 'cat /proc/self/limits'"], &[], "leandro\n");
+    t.check("limits: setuid su raises the hard limit its caller had lowered", ok(&o), &o);
+    // Past nr_open: pam_limits asks for nr_open instead, the session still opens.
+    let nr = std::fs::read_to_string("/proc/sys/fs/nr_open").unwrap_or_default().trim().to_string();
+    let _ = std::fs::write(F, "leandro - nofile unlimited\n");
+    let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
+    t.check("limits: `nofile unlimited` becomes nr_open", o.code == 0 && nofile(&o) == pair(&nr, &nr), &o);
+    let gone = std::fs::remove_file(F).is_ok();
+    let _ = guard.wait();
+    let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
+    t.check("limits: without the file the old limits are back", gone && before.is_some() && nofile(&o) == before, &o);
+}
+
 /// /bin/login (console/VT sessions; no PAM): a failed attempt stalls ~1 s like
 /// pam-leandros, then a second, correct attempt on the same prompt loop works.
 fn login_checks(t: &mut T) {
@@ -966,6 +1043,57 @@ fn login_checks(t: &mut T) {
     let ms = t1.elapsed().as_millis();
     t.check("login: wrong then right password logs in", ok.all().contains("Login incorrect") && ok.stdout.lines().any(|l| l.trim() == "leandro"), &ok);
     t.check(&format!("login: delay applied before the retry, took {ms} ms"), ms >= 900, &ok);
+}
+
+/// /usr/sbin/fprint-login switches the slot's line. Without the packages it must
+/// refuse and change nothing. With them (the real pam_fprintd, when it is
+/// installed, else pam_deny under its name) the right password still works in
+/// bounded time with no reader or no enrolled finger, a wrong one is refused,
+/// and `disable` gives the shipped file back. Everything is restored at the end.
+fn fprint_login_checks(t: &mut T) {
+    const TOOL: &str = "/usr/sbin/fprint-login";
+    const SLOT: &str = "/etc/pam.d/leandros-fprint";
+    const MODULE: &str = "/usr/lib/security/pam_fprintd.so";
+    const SERVICE: &str = "/usr/share/dbus-1/system-services/net.reactivated.Fprint.service";
+    let none = Out { code: 0, stdout: String::new(), stderr: String::new() };
+    let slot = || std::fs::read_to_string(SLOT).unwrap_or_default();
+    let orig = slot();
+    let there = |p: &str| std::fs::symlink_metadata(p).is_ok();
+    let (had_module, had_service) = (there(MODULE), there(SERVICE));
+    if !had_module {
+        let o = run(As::Root, &[TOOL, "enable"], &[], "");
+        t.check("fprint-login: enable refused without the module", o.code == 1 && slot() == orig, &o);
+        t.check("fprint-login: stand-in module", std::os::unix::fs::symlink("pam_deny.so", MODULE).is_ok(), &none);
+    }
+    if !had_service {
+        let o = run(As::Root, &[TOOL, "enable"], &[], "");
+        t.check("fprint-login: enable refused without the service", o.code == 1 && slot() == orig, &o);
+        let _ = std::fs::write(SERVICE, "");
+    }
+    let o = run(LEANDRO, &[TOOL, "enable"], &[], "");
+    t.check("fprint-login: only root may enable", o.code == 1 && slot() == orig, &o);
+    let o = run(As::Root, &[TOOL, "enable"], &[], "");
+    let on = slot().lines().filter(|l| l.starts_with("-auth") && l.contains("sufficient") && l.contains("pam_fprintd.so")).count();
+    t.check("fprint-login: enable turns on one `sufficient` line", o.code == 0 && on == 1, &o);
+    let o = run(LEANDRO, &[TOOL, "status"], &[], "");
+    t.check("fprint-login: status says on", o.code == 0 && o.stdout.contains(": on") && !o.stdout.contains("missing"), &o);
+    let t0 = Instant::now();
+    let o = run(LEANDRO, &[SUDO, "-k", "-S", "id"], &[], "leandro\n");
+    let s = t0.elapsed().as_secs();
+    t.check(&format!("fprint-login: right password still works ({s} s)"), o.code == 0 && o.stdout.contains("uid=0(root)") && s < 45, &o);
+    let o = run(LEANDRO, &[SUDO, "-k", "-S", "id"], &[], "wrong\n");
+    t.check("fprint-login: wrong password still refused", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    let (rc, _) = pam_try("greetd", "leandro", "leandro");
+    t.check("fprint-login: greetd still takes the password", rc == 0, &none);
+    let o = run(As::Root, &[TOOL, "disable"], &[], "");
+    t.check("fprint-login: disable gives the shipped file back", o.code == 0 && slot() == orig, &o);
+    let _ = std::fs::write(SLOT, &orig);
+    if !had_module {
+        let _ = std::fs::remove_file(MODULE);
+    }
+    if !had_service {
+        let _ = std::fs::remove_file(SERVICE);
+    }
 }
 
 /// The pluggable fingerprint slot, `/etc/pam.d/leandros-fprint`, included at the

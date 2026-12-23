@@ -8,8 +8,9 @@ leandros-install list [--json] [--allow-removable]
 leandros-install install --target /dev/X --yes [--root-gib N] [--allow-removable]
                          [--no-verify] [--zero-fill] [--json] [--dry-run]
 leandros-install install --mode dualboot --target /dev/X --use-free --yes [--root-gib N]
-                         [--json] [--dry-run]
-leandros-install repair-esp [--boot DEV] [--esp DEV]
+                         [--windows] [--json] [--dry-run]
+leandros-install repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]
+leandros-install check-windows --target /dev/X [--json]
 leandros-install mkhome --out FILE --size SIZE [--uuid HEX] [--time EPOCH] [--full]
 ```
 
@@ -60,6 +61,38 @@ the whole run: the GPT areas and the gap, then only the ESP for the last step):
    (`protocol: efi`, `path: guid(<boot>):/EFI/BOOT/BOOT<ARCH>.EFI`),
    `/loader/entries/leandros.conf` (`sort-key zz-leandros`: Linux stays the
    default) and `/EFI/leandros/.leandros-owned`, read back from the medium.
+
+### Next to Windows
+
+Make the free space in Windows (Disk Management, "Shrink Volume"), then install into it with `--use-free`.
+LeandrOS never writes an NTFS volume, a file of Windows or a firmware variable.
+
+Gate `W1` runs in every dual-boot mode, also next to a Linux that shares the disk with Windows, and refuses when a
+Windows partition is hibernated (Fast Startup, the default "Shut down", counts), marked dirty, encrypted with
+BitLocker, part of a dynamic disk or of Storage Spaces, or cannot be read (`src/ntfs.rs` reads the volume, read only).
+It is `na` on a disk without Windows volumes. When the disk's ESP holds Windows' boot manager, that Windows may be on
+another disk: all disks are then checked the same way, and the gate also refuses when one cannot be read or none has a volume with an
+installed Windows (`Windows` and `Program Files` in its root directory; a clean data volume does not count).
+`repair-esp` runs the same gate (`check-windows`) for the disk of the ESP before it writes; `--ignore-windows` skips it,
+for a Windows that is gone or whose disk is not connected. Shut that Windows down with `shutdown /s /t 0` first.
+Before it writes it saves the whole ESP to `/var/backups/esp/<partition>-<time>.img` and prints the path; without that copy
+nothing is written. Old copies are not removed.
+The gate names every Windows it looked at (disk, partition, volume name, size), and every volume that stops it with the
+reason. An old Windows can satisfy it while the disk of the one in use is not connected: compare the names.
+
+Before a whole disk is erased one line says what is on it: the kind of table, the partitions, their file systems and sizes.
+Gate `W2` follows. When the ESP of the disk starts a Windows that is on another disk (or on one that is not connected),
+that Windows would not start any more: the gate names it and fails. It also fails when it cannot tell: the disk has an MBR
+(a Windows that starts through the BIOS keeps its boot partition there), NTFS or BitLocker without a partition table, or it
+cannot be read. `--erase-windows-boot` accepts that; at a terminal the installer asks, and the GUI, which does a dry run in
+this mode too, shows a check box.
+`shrink` has no such gate: it changes only a Linux ext4 file system and not the partition table.
+
+An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
+menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run
+ends with an `info` event that says how to add a firmware entry from Windows (`bcdedit`). Secure Boot must be off
+(not checked, the kernel does not show firmware variables). The GUI offers `--windows` when G6 is
+the only gate that failed and its message names the flag, and shows the last `info` line (the `bcdedit` commands). Not run on a real Windows disk yet: do `--dry-run` first.
 
 `--dry-run` evaluates all gates and prints the `plan` (`old_gpt`, `new_gpt`,
 `esp_files`, `cmdline_rw`, `backup_dir`) and the rewritten `limine.conf`; it

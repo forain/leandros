@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build pam_rundir.so (dynamic musl PAM module) for both arches -> out/<arch>/usr/lib/security/pam_rundir.so (an overlay tree).
-# Needs the dynamic sysroot (m3-gl-stack) for libc/headers; the PAM headers are
+# Needs the dynamic sysroot (scripts/toolchain/dyn/sysroot.sh) for libc/headers; the PAM headers are
 # API-identical to Linux-PAM's.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

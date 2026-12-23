@@ -185,9 +185,8 @@ fn nltrace() -> bool {
 }
 
 fn trace_out(line: &str) {
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in line.as_bytes() { unsafe { arch_serial_putc(b); } }
-    unsafe { arch_serial_putc(b'\n'); }
+    sched::conline::puts(line);
+    sched::conline::puts("\n");
 }
 
 /// Attribute types at one level of `b` (nested ones as `t{..}` one level deep).

@@ -41,7 +41,7 @@ nftables
 tzdata
 # Desktop input/GL userland that used to be cross-built (ports/input-stack, ports/gl-stack/build-kmscube.sh):
 # libinput's libevdev/mtdev/pixman/libxkbcommon/libdisplay-info (+ XKB data, libinput quirks) and kmscube.
-# libdrm is held (ours); libudev/libseat are the LeandrOS shims. Mesa comes from the mesa-leandros APKs below.
+# libdrm.so.2 is held (nothing pulls the package by itself): world.aarch64 names it, x86_64 gets it from radeonsi. libudev/libseat are the LeandrOS shims. Mesa comes from the mesa-leandros APKs below.
 libxkbcommon
 xkeyboard-config
 libinput-libs

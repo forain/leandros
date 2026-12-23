@@ -134,7 +134,10 @@ def reboot(name, arch, hold, scale):
     # The next cycle writes over the log: say here which line is missing.
     why = tail(t) if not ok else "; lines: " + " | ".join(l.strip() for l in t.splitlines() if "[STOPTEST]" in l or "[POWER]" in l)[-600:]
     good = bool(ok and held(t, hold) and stopped(t))
-    return verdict(f"{name} reboot", good, "" if good else why) and login(scale)
+    if not verdict(f"{name} reboot", good, "" if good else why):
+        return False
+    # The caller goes on with the power-off only when this is true: a skipped case has to show.
+    return login(scale) or verdict(f"{name} login after the reboot", False, "power-off not tried")
 
 
 def poweroff(name, arch, hold, scale):

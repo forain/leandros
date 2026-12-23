@@ -359,11 +359,19 @@ mod imp {
 
 /// The exports, appended to the kernel's `.ksymtab` input section (the linker concatenates it with the core table).
 #[cfg(feature = "mod-kvm")]
+pub(super) use syms::NKSYMS;
+#[cfg(not(feature = "mod-kvm"))]
+pub(super) const NKSYMS: usize = 0;
+#[cfg(feature = "mod-kvm")]
 mod syms {
     use super::imp::*;
     use kmod_abi::KSym;
     macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 30] = [
+    const NANY: usize = 30;
+    #[cfg(target_arch = "aarch64")] const NARCH: usize = 23;
+    #[cfg(target_arch = "x86_64")] const NARCH: usize = 7;
+    pub(in super::super) const NKSYMS: usize = NANY + NARCH;
+    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; NANY] = [
         ks!("kapi_kvm_register", kapi_kvm_register),
         ks!("kapi_kvm_hook", kapi_kvm_hook),
         ks!("kapi_kvm_tgid_of", kapi_kvm_tgid_of),
@@ -395,7 +403,7 @@ mod syms {
         ks!("kapi_kvm_obj_of_fd", kapi_kvm_obj_of_fd),
         ks!("kapi_kvm_eventfd", kapi_kvm_eventfd),
     ];
-    #[cfg(target_arch = "aarch64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_AARCH64: [KSym; 23] = [
+    #[cfg(target_arch = "aarch64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_AARCH64: [KSym; NARCH] = [
         ks!("kapi_kvm_pin_user_page", kapi_kvm_pin_user_page),
         ks!("kapi_kvm_vma_range_mte", kapi_kvm_vma_range_mte),
         ks!("kapi_kvm_a64_gic_info", kapi_kvm_a64_gic_info),
@@ -420,7 +428,7 @@ mod syms {
         ks!("kapi_kvm_a64_mtetag_set_tagged", kapi_kvm_a64_mtetag_set_tagged),
         ks!("kapi_kvm_a64_mtetag_prepare", kapi_kvm_a64_mtetag_prepare),
     ];
-    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 7] = [
+    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; NARCH] = [
         ks!("kapi_kvm_x86_raw", kapi_kvm_x86_raw),
         ks!("kapi_kvm_x86_selftest_counts", kapi_kvm_x86_selftest_counts),
         ks!("kapi_kvm_x86_caps", kapi_kvm_x86_caps),

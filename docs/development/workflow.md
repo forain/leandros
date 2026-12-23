@@ -56,7 +56,7 @@ Since the move off the Mac (2026-11-22) the Linux desktop is the development mac
 - *Check the diff before queueing a lane.* Look at `git diff --stat` against the base and at the project board for an existing item on the same topic: one lane's merge once reverted the move to Alpine edge, and a file-based tracker once collected duplicate entries that had to be cleaned out.
 - *Checking out in a primary checkout is forbidden.* A lane gets its own worktree slot; with no free slot it stops instead of using the main checkout.
 - *A lane worktree is about 4 GiB* (images are dense), and a full disk failed lanes twice. The ports' target cache grew to 236 GB once; check it first when the disk fills. The COSMIC cargo cache is pruned by deleting unit directories older than a few hours under `release/build/<crate>/`.
-- *Shared build outputs.* `build-all.sh` in a worktree (not the main checkout) uses a private, APFS-cloned `../leandros-artifacts/m5-session-ship-<worktree>` tree (sysbus/busd/fonts; override with `LEANDROS_M5_SHIP`); delete it with the worktree. The 19 GB m6 cargo targets stay shared: `m6-session-bins/build-rust.sh` takes a per-target-dir lock (`.buildlock-*`, stale-pid aware), and `LEANDROS_M6_TARGET=<dir>` opts into a private target.
+- *Shared build outputs.* `build-all.sh` in a worktree (not the main checkout) uses a copy of its own of `../leandros-artifacts/m5-session-ship`, `.m5-ship` in the worktree (sysbus/busd/fonts; override with `LEANDROS_M5_SHIP`), which goes away with the worktree. Until 2026-12-23 the copies lay beside the shared one and stayed: `scripts/m5-ship-clean.py` lists those of module test variants whose tree is gone, `--remove` removes them. The 19 GB m6 cargo targets stay shared: `m6-session-bins/build-rust.sh` takes a per-target-dir lock (`.buildlock-*`, stale-pid aware), and `LEANDROS_M6_TARGET=<dir>` opts into a private target.
 - *Never `git stash`* (the stash is shared by every worktree; a pop once applied another lane's work in progress) and never switch the branch of the main checkout: commit work in progress on the lane branch and merge `main` into it.
 - *Pushes are deliberate.* Before any push, scan the commit messages of the new range for tool-attribution trailers; one once reached the remote and had to be force-fixed.
 - Every tool call in a lane carries the lane name as a prefix in its description, so a log of many concurrent lanes can be read.
@@ -119,6 +119,7 @@ Waits scale with the accelerator: ×3 on TCG, ×1 on HVF/KVM (`LEANDROS_WAIT_SCA
 | `LEANDROS_AUDIO_WAV=<file>` | Record everything the guest plays through virtio-sound into a WAV (44.1 kHz stereo S16; the header is finalised when QEMU exits) |
 | `LEANDROS_QEMU_MEM`, `LEANDROS_SMP` | Guest RAM; CPU topology (`LEANDROS_SMP=1` rules out SMP races) |
 | `LEANDROS_TCG_THREAD=single\|multi`, `LEANDROS_X86_CPU` | TCG threading; the x86-64 TCG CPU model |
+| `LEANDROS_DISK_CACHE=<mode>` | QEMU cache mode of the virtio disks. `runtests.py` sets `unsafe`, so that a guest's fsync does not wait for the host's disk; the data survives a killed QEMU, not a host crash |
 | `LEANDROS_USB_STICK=<img>[,…]`, `LEANDROS_USB_INPUT` | Boot from USB sticks; USB HID input |
 | `LEANDROS_GPU`, `LEANDROS_QEMU_PREFIX`, `LEANDROS_NET`, `LEANDROS_MAC` | As for `run-qemu.sh` |
 

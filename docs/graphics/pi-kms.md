@@ -30,7 +30,7 @@ At level 2 the sink's EDID is read over the native DDC (brcmstb-i2c, E-DDC) and 
 
 Mode limits:
 
-- A mode larger than the boot mode is allowed, but only while no dimension exceeds **7680**, the largest framebuffer the wgpu clients can be given on V3D 7.1 (`bpolicy::CLIENT_MAX_DIM`; Mesa patch 0004 raises the V3D limit to 7680 and `gpu-env` exports `V3D_WEBGPU_OVERRIDE=1` on v3d). Larger modes are refused and not listed; **`pi.kms.big=1`** lifts the refusal.
+- A mode larger than the boot mode is allowed, but only while no dimension exceeds **7680**, the largest framebuffer the wgpu clients can be given on V3D 7.1 (`bpolicy::CLIENT_MAX_DIM`; Mesa 26.3 and newer has the V3D limit of 7680 and `gpu-env` exports `V3D_WEBGPU_OVERRIDE=1` on v3d). Larger modes are refused and not listed; **`pi.kms.big=1`** lifts the refusal.
 - **`pi.kms.mode=WxH[@Hz]`** makes that EDID mode the preferred one (first in the list, `PREFERRED`), so a compositor with no saved output configuration picks it instead of the EDID's own choice. A value that is not in the list is logged and ignored.
 - `pi.kms.notify=0` skips the firmware's display-done notification before the first modeset.
 - `pi.kms.modetest=WxH,...` (with `.delay`, `.hold`, `.keep=1`) walks a mode sequence from a kernel thread; a trial tool, not a user knob.

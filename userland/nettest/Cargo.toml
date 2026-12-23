@@ -1,0 +1,12 @@
+[package]
+name = "nettest"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nettest"
+path = "src/main.rs"
+
+[dependencies]
+# std + static musl in the guest; the same program runs on a Linux host.
+libc = "0.2"

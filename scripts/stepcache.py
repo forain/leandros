@@ -232,7 +232,10 @@ def crate_dirs(top, without=(), named=True):
                 continue
             with open(f) as fh:   # any `path = "..."`: a file of the package itself or a comment does no harm
                 for p in re.findall(r'\bpath\s*=\s*"([^"]+)"', fh.read()):
-                    todo.append(os.path.normpath(os.path.join(os.path.dirname(f), p)))
+                    q = os.path.normpath(os.path.join(os.path.dirname(f), p))
+                    while os.path.islink(q):   # a link inside the package (ports/sysbus/crates): what it leads to counts
+                        q = os.path.normpath(os.path.join(os.path.dirname(q), os.readlink(q)))
+                    todo.append(q)
     # A workspace member takes profile, patches and lock file from the manifests above it.
     above = []
     for s in seen:

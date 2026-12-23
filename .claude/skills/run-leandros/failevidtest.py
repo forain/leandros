@@ -15,6 +15,12 @@ os.environ["FFSESSION_OUT"] = tmp
 os.environ["RUNTESTS_RETRY_FAILED"] = "1"  # explicit: a failing command is retried once, final attempt leaves ONE dir
 os.environ["RUNTESTS_FLAKE_LEDGER"] = os.path.join(tmp, "flake.tsv")
 import driver, runtests
+# Nothing boots here: main() only copies the image and writes the command line into the copy, so a small file does and no
+# build is needed. An image given from outside is left alone.
+if "LEANDROS_DISK_IMAGE" not in os.environ:
+    os.environ["LEANDROS_DISK_IMAGE"] = os.path.join(tmp, "no-image.img")
+    open(os.environ["LEANDROS_DISK_IMAGE"], "wb").write(bytes(4096))
+    runtests.set_cmdline = lambda img, cmdline: None
 
 fails = 0
 def check(name, ok):

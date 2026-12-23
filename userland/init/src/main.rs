@@ -1132,11 +1132,11 @@ unsafe fn esp_boot_hook() {
 /// Run `/usr/sbin/shadowfix` (rewrites only short shadow lines, atomically,
 /// idempotent) and wait for it, killing it after 10 s (non-blocking waits only). Missing = nothing to do.
 unsafe fn shadow_fix() {
-    // An `apk upgrade linux-pam` on the live root reinstalls unix_chkpwd as
-    // Alpine ships it (2755 root:shadow); our shadow is 0600 root:root, so a
-    // non-root caller could no longer verify its own password. Restore the
-    // image arrangement (setuid root, 4755) every boot; chown first, it
-    // clears the setuid bit.
+    // Alpine's linux-pam installs unix_chkpwd 2755 root:shadow, on an `apk
+    // upgrade` of the live root too (linux-pam-leandros has the right mode).
+    // Our shadow is 0600 root:root, so a non-root caller could no longer
+    // verify its own password. Restore the image arrangement (setuid root,
+    // 4755) every boot; chown first, it clears the setuid bit.
     const CHK: &[u8] = b"/usr/sbin/unix_chkpwd\0";
     if exists(CHK) {
         chown(CHK.as_ptr(), 0, 0);
@@ -1212,8 +1212,9 @@ unsafe fn bt_services() {
     if BT_STARTED || !exists(b"/dev/hci0\0") { return; }
     BT_STARTED = true;
     if !exists(BTD_PATH) || cmdline_has(b"bt=0") { return; }
-    write_str("starting btd and bthid (/dev/hci0 is up)\n");
-    daemon_start(0);
+    write_str("Bluetooth: /dev/hci0 is up\n");
+    // Not when runit owns it.
+    if daemon_wanted(0) && DAEMONS[0].pid <= 0 { daemon_start(0); }
     // bthid may already be running (started without /dev/hci0, see
     // `start_bthid_early`).
     if daemon_wanted(1) && DAEMONS[1].pid <= 0 { daemon_start(1); }
@@ -1239,6 +1240,7 @@ const DAEMON_NAMES: [&str; NDAEMONS] = ["btd", "bthid", "netctl watch", "utmpd",
 static mut DAEMONS: [Daemon; NDAEMONS] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; NDAEMONS];
 
 unsafe fn daemon_wanted(k: usize) -> bool {
+    if svc_owns_daemon(k) { return false; }
     match k {
         0 => exists(BTD_PATH) && exists(b"/dev/hci0\0") && !cmdline_has(b"bt=0"),
         1 => exists(BTHID_PATH) && !cmdline_has(b"bt=0") && !cmdline_has(b"bthid=0"),
@@ -1254,10 +1256,27 @@ unsafe fn daemon_wanted(k: usize) -> bool {
 
 const RUNSVDIR_PATH: &[u8] = b"/usr/sbin/runsvdir\0";
 
-/// Does runit own sshd this boot? True when runsvdir is wanted and /etc/service/sshd has a run script and
-/// no `down` file; init then does not start sshd itself (an image without runit keeps the built-in path).
+/// Does runit own a service this boot? True when runsvdir is wanted and the service has a run script and no
+/// `down` file; init then does not start the daemon itself (an image without runit keeps the built-in path).
+unsafe fn svc_owns(run: &[u8], down: &[u8]) -> bool {
+    daemon_wanted(6) && exists(run) && !exists(down)
+}
+
 unsafe fn svc_owns_sshd() -> bool {
-    daemon_wanted(6) && exists(b"/etc/service/sshd/run\0") && !exists(b"/etc/service/sshd/down\0")
+    svc_owns(b"/etc/service/sshd/run\0", b"/etc/service/sshd/down\0")
+}
+
+/// The same for the daemons of `DAEMONS` (never for runsvdir itself).
+unsafe fn svc_owns_daemon(k: usize) -> bool {
+    match k {
+        0 => svc_owns(b"/etc/service/btd/run\0", b"/etc/service/btd/down\0"),
+        1 => svc_owns(b"/etc/service/bthid/run\0", b"/etc/service/bthid/down\0"),
+        2 => svc_owns(b"/etc/service/netctl-watch/run\0", b"/etc/service/netctl-watch/down\0"),
+        3 => svc_owns(b"/etc/service/utmpd/run\0", b"/etc/service/utmpd/down\0"),
+        4 => svc_owns(b"/etc/service/klogpersist/run\0", b"/etc/service/klogpersist/down\0"),
+        5 => svc_owns(b"/etc/service/wdtd/run\0", b"/etc/service/wdtd/down\0"),
+        _ => false,
+    }
 }
 
 unsafe fn daemon_start(k: usize) {

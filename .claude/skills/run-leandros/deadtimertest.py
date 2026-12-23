@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """deadtimertest.py <arch> [tag] [boot...]: x86_64 dead local LAPIC tick, one boot per fix combination.
 
-SELF_BOOTS: each boot runs `runtests.py --suite deadtimer` under its own kernel command line
+Each boot runs `runtests.py --suite deadtimer` under its own kernel command line
 (timer.dead_delay=<cpu> timer.fixmask=<m>; fixmask bit0 = fix 1 count reload after the mode flip,
 bit1 = fix 2 check_alive recovers a periodic CPU, bit2 = fix 3 stale one-shot deadline ignored).
 Default boots (~1 min each):
@@ -20,6 +20,7 @@ import subprocess
 import sys
 import hashlib
 
+SELF_BOOTS = True  # through runtests.py
 HERE = os.path.dirname(os.path.abspath(__file__))
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 tag = sys.argv[2] if len(sys.argv) > 2 else f"deadtimer-{arch}"

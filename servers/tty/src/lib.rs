@@ -87,10 +87,7 @@ static CONSOLE_HWM: AtomicUsize = AtomicUsize::new(0);
 fn report_tty_table_full(bit: u32, what: &str) {
     static REPORTED: AtomicU32 = AtomicU32::new(0);
     if REPORTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 { return; }
-    extern "C" { fn arch_serial_putc(c: u8); }
-    let msg: &[&[u8]] = &[b"\n[TTY] per-process ", what.as_bytes(),
-                          b" table FULL -- tty::MAX_PROCS, not RAM\n"];
-    for part in msg { for &b in *part { unsafe { arch_serial_putc(b); } } }
+    for part in ["\n[TTY] per-process ", what, " table FULL -- tty::MAX_PROCS, not RAM\n"] { sched::conline::puts(part); }
 }
 const MAX_TIMERS: usize = 8;   // per process POSIX timers (timer_create)
 /// The interval timers (`setitimer`/`alarm`) have reserved slots of their own

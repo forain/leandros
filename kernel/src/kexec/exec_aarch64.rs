@@ -344,6 +344,7 @@ fn park_hook() {
 /// `kexec.test_straggler=<cpu>` guard: CPU `<cpu>` is the CPU a stuck lock
 /// would hold. Its first IRQ-divert sends it into a masked `uart::getc` loop
 /// while the RX lock is held forever (the Pi 5 failure); it must still park.
+/// If the kexec itself runs on that CPU, another one takes the part.
 static STRAGGLER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static STRAGGLER_IN: AtomicBool = AtomicBool::new(false);
 
@@ -446,7 +447,17 @@ fn test_straggler() -> Option<usize> {
 pub fn stop_and_jump() -> ! {
     unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)); }
     ARMED.store(true, Ordering::Release);
-    let strag = test_straggler().filter(|&c| c != 0 && c < arch_aarch64::smp::assigned());
+    let me = unsafe { arch_aarch64::smp::arch_cpu_id() };
+    let n = arch_aarch64::smp::assigned();
+    // Not this CPU: it parks below without a look at the divert, and the test would not happen.
+    let strag = test_straggler().filter(|&c| c != 0 && c < n)
+        .and_then(|c| if c != me { Some(c) } else { (1..n).rev().find(|&i| i != me) });
+    // Before the divert is armed: from then on the straggler prints too, and nothing keeps two CPUs' bytes apart.
+    log("[KEXEC] stopping ");
+    dec((n - 1) as u64);
+    log(" other CPU(s) from cpu");
+    dec(me as u64);
+    log("\n");
     if let Some(c) = strag {
         STRAGGLER.store(c, Ordering::Release);
         if !straggler_sleep_mode() && !straggler_mode("lock") && !straggler_mode("rq") && !straggler_mode("busy") { arch_aarch64::uart::test_leak_rx_lock(); }
@@ -454,13 +465,6 @@ pub fn stop_and_jump() -> ! {
     let divert: fn() -> ! = if strag.is_some() { straggler_entry } else { on_ipi };
     arch_aarch64::exception::IRQ_DIVERT.store(divert as usize, Ordering::Release);
     unsafe { core::arch::asm!("dsb ish", options(nostack)); }
-    let me = unsafe { arch_aarch64::smp::arch_cpu_id() };
-    let n = arch_aarch64::smp::assigned();
-    log("[KEXEC] stopping ");
-    dec((n - 1) as u64);
-    log(" other CPU(s) from cpu");
-    dec(me as u64);
-    log("\n");
     for i in 0..n {
         if i != me { arch_aarch64::gic::send_sgi(i, arch_aarch64::gic::SGI_RESCHED); }
     }

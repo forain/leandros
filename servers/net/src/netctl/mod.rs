@@ -627,11 +627,10 @@ fn worker() {
 }
 
 fn log_load(r: &NcReload) {
-    extern "C" { fn arch_serial_putc(b: u8); }
     let mut s = alloc::string::String::new();
     use core::fmt::Write;
     let _ = write!(s, "[netctl] profiles gen {}: {} loaded (source {}, status {})\r\n", r.gen, r.count, r.source, r.status);
-    for &b in s.as_bytes() { unsafe { arch_serial_putc(b); } }
+    sched::conline::puts(&s);
 }
 
 // ── Entry ───────────────────────────────────────────────────────────────────
