@@ -313,7 +313,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, proc_id, stat_start_time, subject_uid, user_volume, Subject};
+    use super::*;
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
