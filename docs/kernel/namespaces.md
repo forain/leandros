@@ -110,6 +110,8 @@ Only namespaces with a mount at the names are concerned, and only calls at the n
 
 A call that makes a mount notes its places first (`placing`), and every rename notes its names (`renaming`): one of the two sees the other and waits, 5 s at most, then translates again. So a mount is always made on the directory that its name means, also in namespace 0 and on a served file system.
 
+A bind mount in the first namespace is an alias of its source's path, so a file system mounted over the source later shows in it. With `vfs.bindid=1` on the kernel command line (off by default) a bind mount of a directory without `MS_REC` goes by the volume's own door instead and shows that directory only.
+
 The working and root directories of tasks are paths as well, and follow a rename of a directory at or above them in the same step (`taskdirs`). A mount made over such a directory later still covers it for the task: Linux keeps the task in the covered directory.
 
 Paths of namespace 0 can have symlinks in them: the names of a rename, and those that a mount was made by. They are compared without them (`straight`). A mount that is recorded by a path with a link gets a new name along the same link where it can, or else the plain one (`spelled`). What a FUSE server has below its mount point is not looked up for that: it need not answer.

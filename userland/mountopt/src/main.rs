@@ -1211,6 +1211,25 @@ fn covered_dirs(t: &mut T) {
     }
 }
 
+/// A bind mount names the directory it was made of: what is mounted over its source later does not show in it.
+fn bind_identity(t: &mut T) {
+    if !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.bindid=1") { println!("mo_bindid: SKIP (vfs.bindid=1 is off)"); return; }
+    let (src, b) = ("/home/mo-bindid", d("b"));
+    let ok = fs::create_dir_all(src).is_ok() && fs::write(format!("{src}/f"), "below").is_ok() && mnt(&["-o", "bind", src, &b]).0 == 0;
+    let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={},upperdir={},workdir={}", d("l"), d("u"), d("w")), "overlay", src]);
+    if r.0 != 0 { println!("mo_bindid: SKIP ({})", r.1.trim()); } else {
+        let _ = fs::write(format!("{src}/f"), "above");
+        let got = [&format!("{b}/f"), &format!("{src}/f")].map(|p| fs::read_to_string(p).unwrap_or_default());
+        t.check("mo_bindid", ok && got == ["below", "above"], got);
+        let made = fs::write(format!("{b}/new"), "").is_ok() && fs::metadata(format!("{src}/new")).is_err();
+        let _ = fs::remove_file(format!("{src}/f"));
+        um(src);
+        t.check("mo_bindid_same_dir", made && fs::metadata(format!("{src}/new")).is_ok(), made);
+    }
+    um(&b);
+    let _ = fs::remove_dir_all(src);
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1801,6 +1820,7 @@ fn main() {
     links_in_ns(&mut t);
     over_bind(&mut t);
     covered_dirs(&mut t);
+    bind_identity(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

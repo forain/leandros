@@ -4742,6 +4742,17 @@ fn own_door(port: u32) -> Option<Vec<u8>> {
     DOORS_N.fetch_add(1, atomic::Ordering::SeqCst);
     Some(door)
 }
+/// `vfs.bindid=1`: a bind mount without MS_REC names its volume instead of a path (off by default, see [`bind_way`]).
+static BINDID: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub(crate) fn set_bindid(on: bool) { BINDID.store(on, atomic::Ordering::Relaxed); }
+/// The backing path that a bind mount of `src` in namespace 0 is to show: by the volume's own door, where nothing that is mounted at or
+/// below `src`, now or later, can be seen. None: `src` itself (the option is off, no served volume, or already a further mount).
+pub fn bind_way(src: &[u8]) -> Option<Vec<u8>> {
+    if !BINDID.load(atomic::Ordering::Relaxed) || mnt::is_sb_path(src) { return None; }
+    let r = reg().route(src).filter(|r| r.port != 0 && !r.door)?;
+    let sv = fscore::serve::get(r.port)?;
+    Some(sv.by_way(&own_door(r.port)?, src))
+}
 /// Is `p` a path by an [`own_door`]?
 pub fn is_own_door(p: &[u8]) -> bool {
     p.strip_prefix(mnt::DOORS.as_bytes()).is_some_and(|r| r.split(|&c| c == b'/').next().is_some_and(|n| n.ends_with(b"-0")))

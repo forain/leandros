@@ -12639,6 +12639,8 @@ fn do_mount(
             match vfs::mqueue::Root::of(current_pid()) { Ok(r) => Some(r), Err(e) => return e as isize }
         } else { None };
         let src = queues.as_ref().map_or(src, |r| r.path().to_vec());
+        // A plain bind mount of a directory shows no other mount, whenever that is made (`vfs.bindid=1`).
+        let src = if flags & MS_BIND != 0 && flags & 0x4000 == 0 && tdir && mp != &src[..] { vfs::bind_way(&src).unwrap_or(src) } else { src };
         // MS_BIND copies the source mount's flags (flags in the same call are
         // ignored, as on Linux); a fresh mount takes the ones asked for.
         let new_fl = if flags & MS_BIND != 0 { bind_fl } else { ns0_mnt_flags(flags) };
