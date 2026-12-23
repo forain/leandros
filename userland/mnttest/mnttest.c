@@ -2010,8 +2010,42 @@ static int nsfs_ns0_copied(int m) {
     int r = nn_join_check(file);
     return r ? 10 + r : 0;
 }
+/* ".." behind a link of /proc goes up from the directory the link leads to; what is no directory has none. 1: in a new mount
+ * namespace, with the directory on a tmpfs of that namespace. */
+static int fdp_dotdot(int newns) {
+    char d[64], p[128], b[8] = {0}; struct stat a, c;
+    snprintf(d, sizeof d, "/tmp/fdp.up%d", (int)getpid());
+    if (newns && (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | (1UL << 18), NULL) < 0)) return 1;
+    if (mkdir(d, 0755) < 0) return 2;
+    int r = 0, fd = -1, pp[2] = {-1, -1};
+    if (newns && mount("tmpfs", d, "tmpfs", 0, NULL) < 0) { rmdir(d); return 3; }
+    snprintf(p, sizeof p, "%s/in", d); if (mkdir(p, 0755) < 0) r = 4;
+    if (!r && ((fd = open(p, O_RDONLY | O_DIRECTORY)) < 0 || chdir(p) < 0 || pipe(pp) < 0)) r = 5;
+    snprintf(p, sizeof p, "%s/who", d);
+    int w = open(p, O_CREAT | O_WRONLY, 0644); if (!r && (w < 0 || write(w, "up", 2) != 2)) r = 6;
+    if (w >= 0) close(w);
+    snprintf(p, sizeof p, "/proc/self/fd/%d/../who", fd);
+    if (!r && (slurp(p, b, sizeof b) != 2 || strcmp(b, "up"))) r = 7;
+    snprintf(p, sizeof p, "/proc/%d/fd/%d/../in/../who", (int)getpid(), fd);
+    if (!r && (slurp(p, b, sizeof b) != 2 || strcmp(b, "up"))) r = 8;
+    if (!r && (slurp("/proc/self/cwd/../who", b, sizeof b) != 2 || strcmp(b, "up"))) r = 9;
+    if (!r && (stat("/proc/self/root/..", &a) < 0 || stat("/", &c) < 0 || a.st_ino != c.st_ino || a.st_dev != c.st_dev)) r = 10;
+    snprintf(p, sizeof p, "/proc/self/fd/%d/../who", pp[0]);
+    if (!r && (stat(p, &a) == 0 || errno != ENOTDIR)) r = 11;
+    if (!r && (stat("/proc/self/exe/../who", &a) == 0 || errno != ENOTDIR)) r = 12;
+    if (r) printf("  fdp_dotdot step %d errno=%d\n", r, errno);
+    if (chdir("/") < 0 && !r) r = 13;
+    if (fd >= 0) close(fd);
+    snprintf(p, sizeof p, "%s/who", d); unlink(p); snprintf(p, sizeof p, "%s/in", d); rmdir(p);
+    if (newns) umount2(d, 0);
+    rmdir(d);
+    return r;
+}
+
 static void fdpath_suite(void) {
     nsfd_close_leak();
+    report("proc_link_dotdot", nn_in_child(fdp_dotdot, 0));
+    report("proc_link_dotdot_newns", nn_in_child(fdp_dotdot, 1));
     report("mount_private_via_fd_link_root", nn_in_child(fdp_direct, 0));
     report("crun_make_private_walk_root", nn_in_child(fdp_walk, 0));
     report("crun_make_private_walk_mntns", nn_in_child(fdp_root_mntns, 0));
