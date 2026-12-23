@@ -25,6 +25,7 @@ Options:
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk)
+                             heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
@@ -503,6 +504,7 @@ ALONENEW = [
                 "host:ec2inittest.py",
                 "host:irqctxtest.py",
                 "host:irqpanictest.py",
+                "host:heldcputest.py",
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
@@ -991,6 +993,7 @@ SUITES = {
     "el2boot": ["/bin/true", "/bin/sh -c 'dmesg | grep -q \"running at EL1\"'"],
     "usbisoch": ["host:usbisochtest.py"],
     "blkslow": ["host:blkslowtest.py"],
+    "heldcpu": ["host:heldcputest.py"],
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],

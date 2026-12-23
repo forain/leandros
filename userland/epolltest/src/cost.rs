@@ -617,7 +617,9 @@ pub unsafe fn cost_main() -> i32 {
     // A stray wake on one inner registration re-probes that one, not the
     // whole inner instance (~4 x 37 before).
     let name = b"cost_nested_stray\0";
-    let ok = match stray_bench(500) { Some(r) => r.inner_x10 <= 40, None => false };
+    // The kernel's probe counters are those of all processes, so others that wake meanwhile only
+    // add to them: the lowest of three rounds is this one's cost.
+    let ok = (0..3).any(|_| matches!(stray_bench(500), Some(r) if r.inner_x10 <= 40));
     if !report(name, ok) { failures += 1; }
     write_summary(8, failures);
     puts(b"--- epolltest cost done ---\n\0".as_ptr());

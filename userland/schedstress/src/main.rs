@@ -847,6 +847,44 @@ fn case_pullchurn(c: &Ctx) -> bool {
     true
 }
 
+/// Tasks queued on a CPU that cannot switch must not wait for it: the holder of the disk lock keeps
+/// its CPU, with preemption off, until the device answers. Two hogs per CPU spin while one thread
+/// writes and syncs; no hog may stand still for a second. Runs only when named: it needs a disk
+/// with slow requests (heldcputest.py boots with `virtio_blk.inject_every`).
+fn case_heldcpu(c: &Ctx) -> bool {
+    use std::io::Write;
+    if c.ncpu < 2 { println!("  heldcpu: skipped (1 CPU)"); return true; }
+    let n = 2 * c.ncpu;
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr = counters(n);
+    let gap = counters(n);
+    let hs: Vec<_> = (0..n).map(|k| spawn_hog(k, None, 0, &stop, &ctr, &gap)).collect();
+    sleep_ms(500);
+    for g in gap.iter() { g.store(0, Ordering::Relaxed); }
+    let path = "/root/.heldcpu";
+    let (mut slow, mut writes) = (0u64, 0u64);
+    let mut err = None;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(if c.short { 20 } else { 60 }) {
+        let w0 = Instant::now();
+        let r = std::fs::File::create(path).and_then(|mut f| { f.write_all(&[7u8; 65536])?; f.sync_all() });
+        if let Err(e) = r { err = Some(e); break; }
+        slow = slow.max(w0.elapsed().as_millis() as u64);
+        writes += 1;
+    }
+    // A hog that stands still right now has not recorded its gap yet: give it time to.
+    sleep_ms(200);
+    stop.store(true, Ordering::Release);
+    for h in hs { let _ = h.join(); }
+    let _ = std::fs::remove_file(path);
+    let gaps: Vec<u64> = gap.iter().map(|g| g.load(Ordering::Relaxed)).collect();
+    let worst = gaps.iter().copied().max().unwrap_or(0);
+    println!("  heldcpu: {} writes, slowest {} ms; {} hogs on {} CPUs, longest gaps {:?} ms", writes, slow, n, c.ncpu, gaps);
+    if let Some(e) = err { println!("heldcpu: FAIL write {}: {}", path, e); return false; }
+    if worst >= 1000 { println!("heldcpu: FAIL a hog stood still for {} ms (>= 1000) while a disk request took {} ms", worst, slow); return false; }
+    true
+}
+
 /// Pin the calling thread to the CPUs in `mask`.
 fn pin_mask(mask: u64) -> bool {
     let mut m = [0u64; 16];
@@ -1091,17 +1129,17 @@ fn main() {
     let c = Ctx { short, ncpu };
     unsafe { alarm(if short { 600 } else { 3000 }); }
     println!("schedstress: {} mode, {} CPUs, pid {}", if short { "short" } else { "full" }, ncpu, unsafe { getpid() });
-    let cases: [(&str, fn(&Ctx) -> bool); 15] = [
+    let cases: [(&str, fn(&Ctx) -> bool); 16] = [
         ("pingpong", case_pingpong), ("signals", case_signals), ("stopcont", case_stopcont),
         ("exitgroup", case_exitgroup), ("forkmt", case_forkmt), ("execmt", case_execmt),
         ("fair", case_fair), ("reap", case_reap),
         ("pinstarve", case_pinstarve), ("nicemig", case_nicemig), ("pullchurn", case_pullchurn),
         ("pullchurn2", case_pullchurn2), ("twowake", case_twowake), ("heavylone", case_heavylone),
-        ("cputime", case_cputime),
+        ("cputime", case_cputime), ("heldcpu", case_heldcpu),
     ];
     let mut failures = 0;
     for (name, f) in cases {
-        if let Some(o) = &only { if o != name { continue; } }
+        if only.as_deref().map_or(name == "heldcpu", |o| o != name) { continue; }
         let t0 = Instant::now();
         let ok = f(&c);
         if ok { println!("{}: PASS ({} ms)", name, t0.elapsed().as_millis()); } else { failures += 1; }
