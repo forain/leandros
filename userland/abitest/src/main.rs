@@ -18,12 +18,16 @@ use rt::raw_syscall;
 extern "C" {
     fn printf(f: *const u8, ...) -> i32;
     fn exit(status: i32) -> !;
+    fn _exit(status: i32) -> !;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
 #[cfg(target_arch = "x86_64")]
 mod nr {
     pub const MMAP: i64 = 9;
     pub const CLOSE: i64 = 3;
+    pub const PIPE2: i64 = 293;
     pub const MADVISE: i64 = 28;
     pub const SOCKET: i64 = 41;
     pub const SETSOCKOPT: i64 = 54;
@@ -48,6 +52,7 @@ mod nr {
 mod nr {
     pub const MMAP: i64 = 222;
     pub const CLOSE: i64 = 57;
+    pub const PIPE2: i64 = 59;
     pub const MADVISE: i64 = 233;
     pub const SOCKET: i64 = 198;
     pub const SETSOCKOPT: i64 = 208;
@@ -290,6 +295,46 @@ unsafe fn linger() {
             check(name, sc(nr::BIND, c2, mp, 16, 0, 0), 0);
             sc(nr::CLOSE, c2, 0, 0, 0, 0);
         }
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+    }
+
+    // The end of a process closes its descriptors: the last one resets, also
+    // when there are two of them; one that another process still has does not.
+    let name = b"linger_exit\0";
+    let c = tcp();
+    check(name, sc(nr::CONNECT, c, ap, 16, 0, 0), 0);
+    let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+    set(c, SOL_SOCKET, 13, &[1], 8);
+    let pid = fork();
+    if pid == 0 { sc(nr::FCNTL, c, 1030, 0, 0, 0); _exit(0); }
+    waitpid(pid, core::ptr::null_mut(), 0);
+    let mut b = [0u8; 4];
+    set(s, SOL_SOCKET, 20, &[0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x0d, 0x03], 16); // 200 ms
+    check(name, sc(nr::READ, s, b.as_mut_ptr() as i64, 4, 0, 0), EAGAIN);
+    for fd in [c, s] { sc(nr::CLOSE, fd, 0, 0, 0, 0); }
+    for dup in [false, true] {
+        let name: &[u8] = if dup { b"linger_exit_dup\0" } else { b"linger_exit_last\0" };
+        // The child ends only after its connection is accepted here.
+        let mut go = [0i32; 2];
+        check(name, sc(nr::PIPE2, go.as_mut_ptr() as i64, 0, 0, 0, 0), 0);
+        let pid = fork();
+        if pid == 0 {
+            let c = tcp();
+            let r = sc(nr::CONNECT, c, ap, 16, 0, 0) | set(c, SOL_SOCKET, 13, &[1], 8);
+            if dup { sc(nr::FCNTL, c, 1030, 0, 0, 0); }
+            sc(nr::CLOSE, go[1] as i64, 0, 0, 0, 0);
+            let mut b = [0u8; 4];
+            sc(nr::READ, go[0] as i64, b.as_mut_ptr() as i64, 1, 0, 0);
+            _exit((r != 0) as i32);
+        }
+        set(l, SOL_SOCKET, 20, &[5], 16); // 5 s, if the child could not connect
+        let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+        for fd in go { sc(nr::CLOSE, fd as i64, 0, 0, 0, 0); }
+        let mut st = -1;
+        check(name, (waitpid(pid, &mut st, 0) != pid) as i64 | st as i64, 0);
+        check(name, (s < 0) as i64, 0);
+        set(s, SOL_SOCKET, 20, &[5], 16);
+        check(name, sc(nr::READ, s, b.as_mut_ptr() as i64, 4, 0, 0), ECONNRESET);
         sc(nr::CLOSE, s, 0, 0, 0, 0);
     }
     sc(nr::CLOSE, l, 0, 0, 0, 0);

@@ -1893,7 +1893,7 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool, reset: bool) 
                 | tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing | tcp::State::LastAck) {
                 sk.abort();
                 // The socket stays until the RST is out (`reap_orphans`).
-                s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+                s.orphans.push((h, sched::ticks() + RESET_TICKS));
                 continue;
             }
         }
@@ -3229,6 +3229,9 @@ fn inet_key(sid: Sid, handle: SocketHandle) -> u64 {
 /// How long a closed TCP connection may take to finish its shutdown before
 /// its socket is dropped anyway (ticks are 10 ms).
 const ORPHAN_TICKS: u64 = 60 * 100;
+/// The same for a connection that ends with a reset: it goes out at once unless
+/// the card's queue is full or the neighbour is unknown.
+const RESET_TICKS: u64 = 3 * 100;
 
 /// Release the smoltcp socket behind a closed fd. A TCP connection ends the
 /// way close(2) ends it on Linux: a FIN after whatever was still queued to
@@ -3381,7 +3384,8 @@ fn icmp_readable(s: &mut NetStack, h: SocketHandle) -> bool {
 
 /// Drop the orphaned TCP sockets whose shutdown has finished (or timed out),
 /// and the closed UDP sockets whose last datagrams left. Runs after each
-/// daemon poll, so an abort's RST has already been sent.
+/// daemon poll, which sends an abort's RST; when it could not (queue full,
+/// neighbour not resolved yet) the socket stays for the next one.
 fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
     sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
@@ -3406,7 +3410,8 @@ fn reap_orphans(s: &mut NetStack) {
         }
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
-                Some(t) => matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait),
+                // A closed one that still knows its peer has an RST to send.
+                Some(t) => t.state() == tcp::State::TimeWait || t.state() == tcp::State::Closed && t.remote_endpoint().is_none(),
                 None => if let Some(u) = udp::Socket::downcast(sk) { !u.send_pending() }
                     else if let Some(i) = icmp::Socket::downcast(sk) { !i.send_pending() }
                     else if let Some(r) = raw::Socket::downcast(sk) { !r.send_pending() }
