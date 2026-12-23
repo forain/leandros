@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 24] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "vmatable"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -78,6 +78,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "irqctx" => t_irqctx(),
             "kstackguard" => t_kstackguard(),
             "kstackrace" => t_kstackrace(),
+            "vmatable" => t_vmatable(),
             "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -175,6 +176,112 @@ fn t_kstackrace() -> T {
     t.check(bad.load(Ordering::Relaxed) == 0, &format!("{} bad stacks of {}", bad.load(Ordering::Relaxed), got.load(Ordering::Relaxed)));
     t.check(got.load(Ordering::Relaxed) > (NT * STEPS / 2) as u64, "most allocations succeeded");
     say!("kstackrace: {} stacks allocated concurrently", got.load(Ordering::Relaxed));
+    t
+}
+
+// ── vmatable ─────────────────────────────────────────────────────────────────
+/// `ktest=vmatable`: random mmap, munmap, mprotect, mremap, store and fork on a scratch address space, compared with a
+/// plain model of its pages: which are mapped, how, what they hold, where the first free range is; and the index, the
+/// free slots and the resident count agree with the table after every step.
+fn t_vmatable() -> T {
+    use mm::vmm::{AddressSpace, MMAP_BASE};
+    const PG: usize = 4096;
+    const N: usize = 384; // pages of the window
+    let mut t = T::new("vmatable");
+    let root = unsafe { sched::arch_alloc_page_table_root() };
+    if root == 0 { t.check(false, "page table root"); return t; }
+    let Some(mut a) = AddressSpace::try_new(root) else { t.check(false, "address space"); return t; };
+    // (protection, value of the first word) per page
+    let mut m: Vec<Option<(u32, u64)>> = alloc::vec![None; N];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as usize % n };
+    let flags = |p: u32| {
+        use mm::paging::PageFlags as F;
+        let mut f = F::PRESENT | F::USER;
+        if p & 2 != 0 { f |= F::WRITABLE; }
+        f
+    };
+    let (mut bad, mut most, mut forks, mut moves) = (0usize, 0usize, 0usize, 0usize);
+    for step in 0..6000u64 {
+        let at = rnd(N);
+        let n = 1 + rnd(24.min(N - at));
+        let va = MMAP_BASE + at * PG;
+        let hole = m[at..at + n].iter().all(|p| p.is_none());
+        let full = m[at..at + n].iter().all(|p| p.is_some());
+        let prot = [1u32, 3, 3, 0][rnd(4)];
+        match rnd(9) {
+            0 | 1 | 2 => {
+                let ok = a.map_lazy(va, n * PG, flags(prot), false);
+                if ok != hole { bad += 1; }
+                if ok { a.set_prot(va, prot); a.merge_anon(va, va + n * PG); for p in &mut m[at..at + n] { *p = Some((prot, 0)); } }
+            }
+            3 => {
+                if !a.unmap_range(va, n * PG) { bad += 1; }
+                for p in &mut m[at..at + n] { *p = None; }
+            }
+            4 | 5 => {
+                // Says whether there was anything to change.
+                if a.mprotect(va, n * PG, prot) != m[at..at + n].iter().any(|p| p.is_some()) { bad += 1; }
+                a.merge_anon(va, va + n * PG);
+                for p in m[at..at + n].iter_mut().flatten() { p.0 = prot; }
+            }
+            6 | 7 => for i in at..at + n {
+                if let Some((3, v)) = &mut m[i] {
+                    *v = step + 1;
+                    if !a.write_user_buf(MMAP_BASE + i * PG, &(step + 1).to_le_bytes()) { bad += 1; }
+                }
+            },
+            _ => {
+                // Move a range that lies in one mapping to a hole.
+                let to = rnd(N - n + 1);
+                if full && a.find(va).is_some_and(|r| r.end >= va + n * PG) && m[to..to + n].iter().all(|p| p.is_none()) {
+                    let d = MMAP_BASE + to * PG;
+                    if a.mremap_move(va, n * PG, d, n * PG, &[], false) != d as isize { bad += 1; }
+                    else { for i in 0..n { m[to + i] = m[at + i].take(); } moves += 1; }
+                }
+            }
+        }
+        if step % 500 == 499 {
+            let r = unsafe { sched::arch_alloc_page_table_root() };
+            match if r != 0 { mm::cow::clone_as(&mut a, r) } else { None } {
+                Some(c) => {
+                    forks += 1;
+                    if !c.table_consistent() || c.regions.iter().flatten().count() != a.regions.iter().flatten().count() { bad += 1; }
+                    if step % 1000 == 999 { drop(core::mem::replace(&mut a, c)); } // go on with the child
+                }
+                None => t.check(false, "fork of the scratch space"),
+            }
+        }
+        if !a.table_consistent() { bad += 1; }
+        most = most.max(a.regions.iter().flatten().count());
+        if step % 16 == 0 {
+            for (i, p) in m.iter().enumerate() {
+                let r = a.find(MMAP_BASE + i * PG);
+                if r.map(|r| r.prot) != p.map(|p| p.0) { bad += 1; }
+                // Pages nobody wrote have no frame; the others hold their value.
+                if let Some((q, v)) = p { if *v != 0 && *q != 0 {
+                    let mut b = [0u8; 8];
+                    if !a.read_user_buf(MMAP_BASE + i * PG, &mut b) || u64::from_le_bytes(b) != *v { bad += 1; }
+                } }
+            }
+            let run = (0..N).find(|&i| (0..n).all(|k| i + k >= N || m[i + k].is_none())).unwrap_or(N);
+            if a.find_free_range(n * PG) != Some(MMAP_BASE + run * PG) { bad += 1; }
+        }
+        if bad != 0 { say!("vmatable: first difference at step {}", step); break; }
+    }
+    t.check(bad == 0, &format!("table, index and model agree ({} differences)", bad));
+    t.check(most > 20 && forks == 12 && moves > 20, &format!("the run was not trivial ({} mappings at most, {} forks, {} moves)", most, forks, moves));
+    // Pieces that become equal again are one mapping again.
+    a.unmap_range(MMAP_BASE, N * PG);
+    t.check(a.regions.iter().flatten().count() == 0 && a.table_consistent(), "all unmapped");
+    let ok = a.map_lazy(MMAP_BASE, 64 * PG, flags(3), false);
+    for i in 0..64 { a.write_user_buf(MMAP_BASE + i * PG, &(i as u64 + 1).to_le_bytes()); }
+    for i in (0..64).step_by(2) { a.mprotect(MMAP_BASE + i * PG, PG, 1); }
+    let cut = a.regions.iter().flatten().count();
+    for i in (0..64).step_by(2) { let v = MMAP_BASE + i * PG; a.mprotect(v, PG, 3); a.merge_anon(v, v + PG); }
+    let left = a.regions.iter().flatten().count();
+    let same = (0..64).all(|i| { let mut b = [0u8; 8]; a.read_user_buf(MMAP_BASE + i * PG, &mut b) && u64::from_le_bytes(b) == i as u64 + 1 });
+    t.check(ok && cut == 64 && left == 1 && same && a.table_consistent(), &format!("mprotect: {} pieces, {} after they are equal again, data kept: {}", cut, left, same));
     t
 }
 

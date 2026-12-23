@@ -176,19 +176,14 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
     // across this: the clone holds the address-space lock, siblings are
     // quiesced, and `find_hint` re-checks what it names.
     if c.steps == 0 && c.region == 0 && c.page == 0 {
-        let mut w = 0;
-        for r in 0..src.regions.len() {
-            if src.regions[r].is_some() { if w != r { src.regions.swap(w, r); } w += 1; }
-        }
-        src.regions.truncate(w);
-        src.note_shape(); // slots moved
+        src.compact_slots();
+        let w = src.regions.len();
         // (no shrink_to_fit: a shrinking realloc can allocate and must not panic)
         c.dst.regions.truncate(w);
         c.dst.regions.resize(w, None);
     }
     if src.regions.len() != c.dst.regions.len() { return Err(CloneErr::Shape); }
     c.steps += 1;
-    c.dst.note_shape(); // this step fills slots of the child
     let src_root = src.root();
     let new_page_table_root = c.new_root;
     let mut spent = 0usize;
@@ -488,6 +483,8 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         c.region += 1; c.page = 0; c.started = false;
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }
     }
+    // The steps filled the child's slots only; from here on it is a whole address space.
+    if !c.dst.index_like(src) { return Err(CloneErr::Oom); }
     Ok(true)
 }
 

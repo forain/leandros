@@ -29,6 +29,7 @@ pub mod memcg;
 pub mod shrink;
 pub mod paging;
 pub mod slab;
+pub mod vmaindex;
 pub mod vmm;
 
 use core::sync::atomic::{AtomicUsize, Ordering};

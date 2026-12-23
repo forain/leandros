@@ -38,7 +38,7 @@ In hard-IRQ context the global allocator tries the [atomic pool](../../mm/src/at
 
 ### Address spaces and VMAs
 
-An `AddressSpace` ([mm/src/vmm.rs](../../mm/src/vmm.rs)) is a page-table root, a `Vec<Option<VmaRegion>>` (128 slots to start, grows), `heap_start`/`heap_end`, `stack_top`, RSS high-water marks, and `busy` — the per-address-space exclusive-access flag held around every mutation (fault service, `mmap`/`munmap`/`mprotect`/`brk`, fork's clone) **instead of** the scheduler lock. Threads of a process share one `Arc<AddressSpace>`; the running task's own pointer is published per CPU (`CURRENT_AS`) so its own faults and mm syscalls take only `busy`, not `RUN_QUEUE` ([scheduler.md](scheduler.md#lock-free-per-cpu-identity)).
+An `AddressSpace` ([mm/src/vmm.rs](../../mm/src/vmm.rs)) is a page-table root, a table of VMAs (`Vec<Option<VmaRegion>>`, 24 slots to start, grows) with a sorted index over it ([mm/src/vmaindex.rs](../../mm/src/vmaindex.rs): the VMA of an address, the VMAs of a range and the first free gap in O(log n); neighbouring private anonymous VMAs that are equal are joined after `mmap` and `mprotect`), `heap_start`/`heap_end`, `stack_top`, RSS high-water marks, and `busy` — the per-address-space exclusive-access flag held around every mutation (fault service, `mmap`/`munmap`/`mprotect`/`brk`, fork's clone) **instead of** the scheduler lock. Threads of a process share one `Arc<AddressSpace>`; the running task's own pointer is published per CPU (`CURRENT_AS`) so its own faults and mm syscalls take only `busy`, not `RUN_QUEUE` ([scheduler.md](scheduler.md#lock-free-per-cpu-identity)).
 
 A `VmaRegion` records `start..end`, arch-neutral `PageFlags`, POSIX `prot` and `map_flags`, and its backing:
 
