@@ -3244,7 +3244,11 @@ pub fn pending_signals() -> u64 {
 /// signalfd case — was reported again on every read, forever, because the
 /// shared half was never cleared. Two functions answering "consume this
 /// signal" is how that happened; there is now one.
+///
+/// Never SIGKILL or SIGSTOP: nothing but their default action may consume them
+/// (callers drop both from the set they wait for, see [`acceptable_signals`]).
 pub fn accept_pending_signal(signo: u32) -> task::SigInfo {
+    if signo != 0 && signo <= 64 && acceptable_signals(1u64 << (signo - 1)) == 0 { return task::SigInfo::NONE; }
     finish_dequeued(accept_pending_signal_locked(signo))
 }
 
@@ -3353,11 +3357,15 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     if let Some(t) = rq.find_pid(pid) { t.sig_kick(); }
 }
 
+/// The signals of `set` that sigtimedwait(2) or a signalfd may take: all but SIGKILL and SIGSTOP.
+pub fn acceptable_signals(set: u64) -> u64 { set & !signal::UNBLOCKABLE }
+
+/// Install `new_mask` as the running thread's signal mask (see `Task::set_signal_mask`); returns the old one.
 pub fn replace_signal_mask(new_mask: u64) -> u64 {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         let old = t.signal_mask;
-        t.signal_mask = new_mask;
+        t.set_signal_mask(new_mask);
         t.sig_kick(); // an unblock can make a pending signal deliverable
         old
     } else { 0 }
@@ -10599,7 +10607,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
 
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
-        let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
+        let unmasked_pending = t.signal_pending & !t.blocked_signals();
         t.set_state(TaskState::Zombie);
         t.group_killed = true;
         t.exit_code = exit_code;
