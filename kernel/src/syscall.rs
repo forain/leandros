@@ -8097,27 +8097,24 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
-    let mut exec_copied = false;
-    let mut exec_src = exec_tgid;
     if sched::fdkey::any() {
         match sched::fdkey::override_of(pre_tid) {
             None => {
                 if let Some(n) = fd_detach_sharers(exec_tgid) {
-                    exec_copied = vfs::copy_fd_table(n, exec_tgid, exec_tgid);
-                    if exec_copied { exec_src = n; }
+                    if vfs::copy_fd_table(n, exec_tgid, exec_tgid) { fd_redup_handles(exec_tgid, n, exec_tgid); }
                 }
             }
             Some(k) => {
+                let _g = FD_RENAME.lock();
+                let k = sched::fdkey::override_of(pre_tid).unwrap_or(k); // its owner may have left it meanwhile
                 let shared = if k & sched::fdkey::FD_KEY_PRIVATE != 0 { sched::fdkey::users(k, exec_tgid) > 1 }
                              else { k != exec_tgid };
                 if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
-                    exec_src = k;
                     let _ = sched::fdkey::drop(pre_tid);
-                    exec_copied = true;
+                    fd_redup_handles(exec_tgid, k, exec_tgid);
                 }
             }
         }
-        if exec_copied { fd_redup_handles(exec_tgid, exec_src, exec_tgid); }
     }
     if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
         let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[tgid as u64]);
@@ -10015,11 +10012,16 @@ fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
     }
 }
 
+/// Held while a table that others name changes its key, and while a sharer copies the table to leave it: the key read for
+/// the copy stays that table's until the end of it.
+static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// The owner of the plain process table `tgid` stops owning it while CLONE_FILES
 /// children still share it: the table moves to a private key those children
 /// now name (and the last of them frees). Returns that key.
 fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
+    let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
     vfs::rekey_table(tgid, n);
     net_server::rekey_table(tgid, n);
@@ -10030,8 +10032,7 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
 fn fd_share_with(parent_pid: u32, child_pid: u32) -> bool {
-    let key = vfs::tbl_key(parent_pid);
-    sched::fdkey::share(child_pid, key)
+    sched::fdkey::share_from(current_pid(), parent_pid, child_pid)
 }
 
 fn fd_unshare_current() -> isize {
@@ -10046,6 +10047,8 @@ fn fd_unshare_current() -> isize {
             return 0;
         }
     }
+    let _g = FD_RENAME.lock();
+    let old = vfs::tbl_key(tgid); // the owner may have left the table meanwhile
     let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
     if sched::fdkey::users(old, owner) <= 1 { return 0; }
     let new = sched::fdkey::alloc_key();
