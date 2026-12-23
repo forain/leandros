@@ -784,6 +784,11 @@ pub fn task_exists(pid: u32) -> bool {
     RUN_QUEUE.lock().find_pid(pid).is_some()
 }
 
+/// Does the task (thread) `pid` still run code of its own? A killed one that nobody has waited for exists, but does not.
+pub fn task_runs(pid: u32) -> bool {
+    RUN_QUEUE.lock().find_pid(pid).is_some_and(|t| t.state != TaskState::Zombie)
+}
+
 /// Drop any pending wait registration for `pid` without waking it.
 ///
 /// Used when a thread is force-killed while `Blocked` in `futex_wait` (e.g.

@@ -86,7 +86,8 @@ pub trait Host: Sync {
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
     fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
-    /// The calling task (thread) and whether a task still exists: pending FIFO ids of an exited opener are dropped.
+    /// The calling task (thread), and whether a task still runs (a zombie does not): what an exited one left is dropped, a pending
+    /// FIFO id or a hold on the names of a sticky directory.
     fn cur_tid(&self) -> u32 { 0 }
     fn task_alive(&self, _tid: u32) -> bool { true }
     /// Copy `n` bytes of user memory at `src`.
@@ -294,9 +295,26 @@ impl NameLock {
     fn lock(&self) -> bool { while self.l.swap(true, SeqCst) { core::hint::spin_loop(); } true }
     fn unlock(&self) { self.l.store(false, SeqCst) }
 }
+/// On a REMOTE mount: (directory, thread) pairs. A thread that waits for its server can be killed at any time and gives nothing
+/// back then, so an entry counts only while its thread exists.
+type FarNames = Mutex<Vec<(u64, u32)>>;
+/// Wait a moment for another thread; false: the caller was killed.
+#[cfg(feature = "kstore")]
+fn moment() -> bool {
+    if sched::signal::fatal_signal_pending() { return false; }
+    sched::kthread::msleep(1);
+    true
+}
+#[cfg(not(feature = "kstore"))]
+fn moment() -> bool { core::hint::spin_loop(); true }
 /// The locks of up to two directories, see [`Serve::hold_names`].
-struct NameHold<'a>([Option<&'a NameLock>; 2]);
-impl Drop for NameHold<'_> { fn drop(&mut self) { for l in self.0.iter().rev().flatten() { l.unlock(); } } }
+struct NameHold<'a> { near: [Option<&'a NameLock>; 2], far: Option<(&'a FarNames, u32)> }
+impl Drop for NameHold<'_> {
+    fn drop(&mut self) {
+        for l in self.near.iter().rev().flatten() { l.unlock(); }
+        if let Some((t, me)) = self.far { t.lock().retain(|e| e.1 != me); }
+    }
+}
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
 
@@ -358,6 +376,7 @@ pub struct Serve {
     walk_memo: Mutex<Vec<WMemo>>,
     /// See [`Serve::hold_names`].
     names: [NameLock; NAME_LOCKS],
+    far_names: FarNames,
     ns_gen: AtomicU64,
     /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
     /// outside state (/proc owners follow task credentials) drops its cached entries when that state moves.
@@ -572,7 +591,7 @@ impl Serve {
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
@@ -836,17 +855,41 @@ impl Serve {
     /// Keep the names in the sticky ones of directories `a` and `b` on their inodes until the guard goes, from the lookup that
     /// the sticky rule is asked for to the removal, which goes by name. A name gets another inode only after it was removed or
     /// replaced, so unlink, rmdir and rename take this and a create need not. Two locks are taken in the order of the array.
-    /// Not on a REMOTE mount: the holder of a lock cannot be killed, and the wait for its server may never end.
-    fn hold_names(&self, a: &Node, b: &Node) -> Result<NameHold<'_>, Wr> {
-        let mut h = NameHold([None, None]);
-        if self.info.features.has(FsFeatures::REMOTE) { return Ok(h); }
+    /// On a REMOTE mount the wait for the server may never end, and the holder of a sleeping lock cannot be killed: there the
+    /// thread is put down in `far_names`, both directories at once.
+    fn hold_names(&self, host: &dyn Host, a: &Node, b: &Node) -> Result<NameHold<'_>, Wr> {
+        let mut h = NameHold { near: [None, None], far: None };
+        if self.info.features.has(FsFeatures::REMOTE) {
+            let sticky = |n: &Node| (n.v.attr.mode & 0o1000 != 0).then_some(n.ino);
+            let (x, y) = (sticky(a), sticky(b).filter(|i| sticky(a) != Some(*i)));
+            if x.is_none() && y.is_none() { return Ok(h); }
+            let me = host.cur_tid();
+            loop {
+                let other = {
+                    let mut t = self.far_names.lock();
+                    let other = t.iter().find(|e| Some(e.0) == x || Some(e.0) == y).map(|e| e.1);
+                    if other.is_none() {
+                        t.try_reserve(2).map_err(|_| Wr::E(ENOMEM))?;
+                        t.extend(x.into_iter().chain(y).map(|i| (i, me)));
+                        h.far = Some((&self.far_names, me));
+                        return Ok(h);
+                    }
+                    other
+                };
+                // Asked without the lock: it takes the scheduler's.
+                match other {
+                    Some(o) if !host.task_alive(o) => self.far_names.lock().retain(|e| e.1 != o),
+                    _ => if !moment() { return Err(Wr::E(Errno(4))); }, // EINTR
+                }
+            }
+        }
         let at = |n: &Node| (n.v.attr.mode & 0o1000 != 0).then_some(n.ino as usize % NAME_LOCKS);
         let (x, y) = (at(a), at(b));
         let (first, second) = if x <= y { (x, y) } else { (y, x) };
         for (i, k) in [first, second.filter(|_| x != y)].into_iter().enumerate() {
             let Some(k) = k else { continue };
             if !self.names[k].lock() { return Err(Wr::E(Errno(4))); } // EINTR; `h` gives back the first
-            h.0[i] = Some(&self.names[k]);
+            h.near[i] = Some(&self.names[k]);
         }
         Ok(h)
     }
