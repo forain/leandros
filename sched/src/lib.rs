@@ -2048,6 +2048,38 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
     }
 }
 
+/// The calling thread `me` of `tgid` has claimed the group for its execve: the children of all other threads become its own, and
+/// each that asked for PR_SET_PDEATHSIG gets its signal, as when those threads exit one by one (Linux `de_thread`). None of
+/// them can fork any more (`group_exiting_locked`). Done before the kill: a member that is removed has no say in it.
+fn exec_takes_children(me: Pid, tgid: Pid) {
+    const BATCH: usize = 32;
+    loop {
+        // The children of one thread at a time: the signal comes from that one.
+        let (mut kids, mut nk, mut from) = ([0 as Pid; BATCH], 0usize, 0 as Pid);
+        let mut pdeath = [(0 as Pid, 0u64, 0u8, 0 as ns::NsId); BATCH];
+        let mut npd = 0usize;
+        let sender;
+        {
+            let mut rq = RUN_QUEUE.lock();
+            for i in rq.child_slots(tgid) {
+                let Some(t) = rq.get_mut(i) else { continue };
+                if t.ppid == me || t.tgid == tgid || (from != 0 && t.ppid != from) { continue; }
+                if nk == BATCH { break; }
+                from = t.ppid;
+                t.ppid = me;
+                kids[nk] = t.pid; nk += 1;
+                rq.note_ppid(i);
+            }
+            if nk == 0 { return; }
+            sender = cred::Dying::of(&rq, from);
+            collect_pdeath(&rq, sender.as_ref(), &kids[..nk], &mut pdeath, &mut npd);
+        }
+        for &(child, start, sig, tn) in &pdeath[..npd] {
+            if let Some(s) = &sender { let _ = deliver_signal_to(child, start, sig as u32, s.info(tn)); }
+        }
+    }
+}
+
 /// Every live thread of the processes in `kids` that set PR_SET_PDEATHSIG
 /// contributes `(tgid, its start time, sig, its pid namespace)`; Linux sends one
 /// process-directed signal per such thread, if the dying parent may send it.
@@ -10863,6 +10895,7 @@ pub fn dethread_current_group() -> bool {
         GroupExitClaim::Owner { tgid } => tgid,
         GroupExitClaim::AlreadyDying => return false,
     };
+    if thread_count(tgid) > 1 { exec_takes_children(pid, tgid); }
     prof::stamp(51);
     if pid == tgid {
         run_group_kill(0);

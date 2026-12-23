@@ -61,6 +61,8 @@
  *                        the signal per parent *thread* exit (leader too),
  *                        from any thread of the child, exactly once on the
  *                        last thread's raw exit (real-time signal, counted)
+ *   pdeathsig_exec / _exec_thread
+ *                        execve ends the thread that forked the child: once
  *   stop_leaderless      SIGSTOP/SIGCONT of a child whose leader pthread_exited:
  *                        WUNTRACED/WCONTINUED + SIGCHLD CLD_STOPPED/CONTINUED
  *   stop_thread_sigchld  a worker thread takes SIGTSTP: the parent (not the
@@ -1498,6 +1500,58 @@ static void pdeathsig_once(void) {
     wait_for(p, 10000, 0);
     if (nr < 4) { fail(n, "only %d reports", nr); return; }
     if (r[3].got != 1) { fail(n, "got %d (want exactly 1)", r[3].got); return; }
+    pass(n);
+}
+
+/* exec: an execve ends the other threads. The child of such a thread gets the signal, once; the child of the thread that
+ * execs does not. With `from_thread` a thread execs and the main thread's child is the one to be told. */
+static volatile int pd_e_kids;
+static void pd_e_fork(int wfd) {
+    fflush(stdout);
+    if (fork() == 0) pd_child(wfd, SIGRTMIN + 4, 1, 6, 100);
+    __atomic_add_fetch(&pd_e_kids, 1, __ATOMIC_SEQ_CST);
+}
+static void pd_e_exec(void) {
+    while (__atomic_load_n(&pd_e_kids, __ATOMIC_SEQ_CST) != 2) usleep(1000);
+    usleep(100000); /* the children arm first */
+    execl("/proc/self/exe", "proctest", "--sleep", (char *)NULL);
+    _exit(1);
+}
+static int pd_e_fd[2];
+static int pd_e_thread_execs;
+static void *pd_e_worker(void *a) {
+    (void)a;
+    pd_e_fork(pd_e_fd[pd_e_thread_execs ? 0 : 1]);
+    if (pd_e_thread_execs) pd_e_exec();
+    for (;;) pause();
+}
+static void pdeathsig_exec(int from_thread) {
+    const char *n = from_thread ? "pdeathsig_exec_thread" : "pdeathsig_exec";
+    int own[2], other[2];
+    if (pipe2(own, O_CLOEXEC) || pipe2(other, O_CLOEXEC)) { fail(n, "pipe"); return; }
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        close(own[0]); close(other[0]);
+        pd_e_kids = 0;
+        pd_e_thread_execs = from_thread;
+        pd_e_fd[0] = own[1]; pd_e_fd[1] = other[1];
+        pthread_t t;
+        pthread_create(&t, NULL, pd_e_worker, NULL);
+        pd_e_fork(pd_e_fd[from_thread ? 1 : 0]);
+        if (!from_thread) pd_e_exec();
+        for (;;) pause();
+    }
+    close(own[1]); close(other[1]);
+    struct pdrec a[6], b[6];
+    int na = pd_read(own[0], a, 6), nb = pd_read(other[0], b, 6);
+    close(own[0]); close(other[0]);
+    kill(p, SIGKILL);
+    wait_for(p, 10000, 0);
+    if (na < 6 || nb < 6) { fail(n, "only %d and %d reports", na, nb); return; }
+    if (b[5].got != 1) { fail(n, "the ended thread's child got %d (want 1)", b[5].got); return; }
+    if (a[5].got != 0) { fail(n, "the exec'ing thread's child got %d (want 0)", a[5].got); return; }
+    if (a[5].ppid != p || b[5].ppid != p) { fail(n, "parents %d and %d, not %d", a[5].ppid, b[5].ppid, (int)p); return; }
     pass(n);
 }
 
@@ -3216,6 +3270,8 @@ int main(int argc, char **argv) {
     pdeathsig_chain();
     pdeathsig_child_thread();
     pdeathsig_once();
+    pdeathsig_exec(0);
+    pdeathsig_exec(1);
     stop_leaderless();
     stop_thread_sigchld();
     clone_fs_threads(dirs[0]);
