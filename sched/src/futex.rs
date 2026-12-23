@@ -159,16 +159,27 @@ pub const MATCH_ANY: u32 = u32::MAX;
 /// What a waiter in an `EXT_WAITERS` slot has in addition.
 #[derive(Clone, Copy)]
 struct WaitAux {
-    /// FUTEX_WAIT_BITSET's mask: FUTEX_WAKE_BITSET skips the waiter if it has
-    /// no bit in common with its own.
-    mask:   u32,
+    /// FUTEX_WAIT_BITSET's mask, inverted: FUTEX_WAKE_BITSET skips the waiter if
+    /// its own mask has only bits of these.
+    unmask: u32,
     /// The user that the slot is counted for.
     uid:    u32,
     /// FUTEX_WAIT_REQUEUE_PI: the lock word it may be requeued to.
     target: FutexKey,
 }
 
-const AUX_NONE: WaitAux = WaitAux { mask: MATCH_ANY, uid: 0, target: FutexKey { kind: KEY_KERNEL, a: 0, b: 0 } };
+const AUX_NONE: WaitAux = WaitAux { unmask: !MATCH_ANY, uid: 0, target: FutexKey { kind: 0, a: 0, b: 0 } };
+
+/// What belongs to the `EXT_WAITERS` slots only. All of it starts as zeros, and
+/// apart from [`FutexTable`], which doesn't, it takes no room in the kernel image.
+struct ExtTable {
+    /// Of slot `MAX_FUTEX_WAITERS + i`.
+    aux: [WaitAux; EXT_WAITERS],
+    /// Slots in use, by `uid % EXT_USERS`.
+    by_user: [u16; EXT_USERS],
+}
+/// Taken with `FUTEX_TABLE` held, for one access.
+static EXT_TABLE: Mutex<ExtTable> = Mutex::new(ExtTable { aux: [AUX_NONE; EXT_WAITERS], by_user: [0; EXT_USERS] });
 
 /// Hash buckets, keyed by the futex key.
 const FUTEX_BUCKETS: usize = 256;
@@ -191,10 +202,6 @@ struct FutexTable {
     tail: [u16; FUTEX_BUCKETS],
     /// Bit `i` set ⇔ `slot[i].is_some()`.
     used: [u64; ALL_WAITERS / 64],
-    /// Of slot `MAX_FUTEX_WAITERS + i`.
-    aux: [WaitAux; EXT_WAITERS],
-    /// Slots with a [`WaitAux`] in use, by `uid % EXT_USERS`.
-    by_user: [u16; EXT_USERS],
 }
 
 #[inline]
@@ -212,8 +219,6 @@ impl FutexTable {
             head: [NIL; FUTEX_BUCKETS],
             tail: [NIL; FUTEX_BUCKETS],
             used: [0; ALL_WAITERS / 64],
-            aux: [AUX_NONE; EXT_WAITERS],
-            by_user: [0; EXT_USERS],
         }
     }
 
@@ -252,11 +257,13 @@ impl FutexTable {
     /// if the user has [`EXT_PER_USER`] already.
     fn insert_ext(&mut self, w: FutexWaiter, aux: WaitAux) -> Option<usize> {
         let user = aux.uid as usize % EXT_USERS;
-        if aux.uid != 0 && self.by_user[user] >= EXT_PER_USER { return None; }
+        let mut ext = EXT_TABLE.lock();
+        if aux.uid != 0 && ext.by_user[user] >= EXT_PER_USER { return None; }
         let k = (MAX_FUTEX_WAITERS / 64..ALL_WAITERS / 64).find(|&k| self.used[k] != u64::MAX)?;
         let i = k * 64 + (!self.used[k]).trailing_zeros() as usize;
-        self.aux[i - MAX_FUTEX_WAITERS] = aux;
-        self.by_user[user] += 1;
+        ext.aux[i - MAX_FUTEX_WAITERS] = aux;
+        ext.by_user[user] += 1;
+        drop(ext);
         self.used[i / 64] |= 1u64 << (i % 64);
         self.slot[i] = Some(w);
         self.link_tail(i);
@@ -264,7 +271,7 @@ impl FutexTable {
     }
 
     fn aux_of(&self, i: usize) -> WaitAux {
-        if i < MAX_FUTEX_WAITERS { AUX_NONE } else { self.aux[i - MAX_FUTEX_WAITERS] }
+        if i < MAX_FUTEX_WAITERS { AUX_NONE } else { EXT_TABLE.lock().aux[i - MAX_FUTEX_WAITERS] }
     }
 
     /// Free slot `i` (no-op if already free).
@@ -274,7 +281,9 @@ impl FutexTable {
         self.slot[i] = None;
         self.used[i / 64] &= !(1u64 << (i % 64));
         if i >= MAX_FUTEX_WAITERS {
-            self.by_user[self.aux[i - MAX_FUTEX_WAITERS].uid as usize % EXT_USERS] -= 1;
+            let mut ext = EXT_TABLE.lock();
+            let user = ext.aux[i - MAX_FUTEX_WAITERS].uid as usize % EXT_USERS;
+            ext.by_user[user] -= 1;
         }
     }
 
@@ -364,7 +373,7 @@ pub fn futex_wait_bitset(uaddr: usize, expected: u32, deadline: Option<u64>, rt:
                          mask: u32) -> isize {
     let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
     if mask == MATCH_ANY { return wait_key(key, uaddr, expected, deadline, rt, PI_NO, None); }
-    wait_key(key, uaddr, expected, deadline, rt, PI_NO, Some(&WaitAux { mask, uid: super::current_uid(), ..AUX_NONE }))
+    wait_key(key, uaddr, expected, deadline, rt, PI_NO, Some(&WaitAux { unmask: !mask, uid: super::current_uid(), ..AUX_NONE }))
 }
 
 /// [`futex_wait_requeue_pi`]'s "you were moved to the lock word, and nobody
@@ -383,7 +392,7 @@ pub fn futex_wait_requeue_pi(uaddr: usize, expected: u32, deadline: Option<u64>,
     let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
     let target = match futex_key(uaddr2, private) { Ok(k) => k, Err(e) => return e };
     if key == target { return -22; }
-    wait_key(key, uaddr, expected, deadline, rt, PI_WAIT_RQ, Some(&WaitAux { mask: MATCH_ANY, uid: super::current_uid(), target }))
+    wait_key(key, uaddr, expected, deadline, rt, PI_WAIT_RQ, Some(&WaitAux { unmask: !MATCH_ANY, uid: super::current_uid(), target }))
 }
 
 /// [`futex_wait_intr`]'s result for a FUTEX_LOCK_PI waiter that
@@ -698,8 +707,11 @@ pub fn futex_wait_multiple(ents: &mut [WaitvEntry], mono_deadline: Option<u64>, 
         }
     }
     if err != 0 {
-        waitv_clear(&mut FUTEX_TABLE.lock(), ents, pid);
-        return err;
+        let mut tbl = FUTEX_TABLE.lock();
+        // A wake that claimed an earlier entry meanwhile goes first here too.
+        let r = waitv_woken(&tbl, ents, pid).unwrap_or(err);
+        waitv_clear(&mut tbl, ents, pid);
+        return r;
     }
     let deadline_now = || match rt {
         Some(r) => Some(super::realtime_to_monotonic_ns(r).max(1)),
@@ -861,7 +873,7 @@ fn wake_key<const MASKED: bool>(key: FutexKey, n: u32, mask: u32) -> u32 {
                 let cur = i as usize;
                 i = tbl.next[cur];
                 if let Some(w) = tbl.slot[cur] {
-                    if MASKED && tbl.aux_of(cur).mask & mask == 0 { continue; }
+                    if MASKED && !tbl.aux_of(cur).unmask & mask == 0 { continue; }
                     if !w.woken && w.key == key { cand[nc] = cur as u16; nc += 1; }
                 }
             }

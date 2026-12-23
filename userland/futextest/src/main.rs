@@ -1709,6 +1709,38 @@ fn waitv() -> bool {
     c.report("waitv")
 }
 
+/// A futex_waitv that fails at its last entry, while the word of the first one is
+/// being woken: each wake that found a waiter is a result of the call.
+fn waitv_error() -> bool {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let base = map(8192, MAP_SHARED | MAP_ANON, -1);
+    unsafe { munmap(base.add(4096), 4096); }
+    let mut v: Vec<Waitv> = (0..127).map(|i| Waitv { val: 0, uaddr: base as u64 + i * 4, flags: U32_SHARED, reserved: 0 }).collect();
+    v.push(Waitv { val: 0, uaddr: base as u64 + 4096, flags: U32_SHARED, reserved: 0 });
+    let first = base as usize;
+    let waker = thread::spawn(move || {
+        let mut n = 0;
+        while STOP.load(SeqCst) == 0 { n += futex(word(first as *mut u8), FUTEX_WAKE, 1, core::ptr::null(), 0); }
+        n
+    });
+    let (mut woken, mut calls) = (0, 0);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1000) {
+        match waitv_call(&v, 0, Some(mono_plus(1000)), 1) {
+            0 => woken += 1,
+            r => c.eq("result", r, -EFAULT),
+        }
+        calls += 1;
+        if c.0.len() > 3 { break; }
+    }
+    STOP.store(1, SeqCst);
+    c.eq("wakes that found a waiter", waker.join().unwrap_or(-1), woken);
+    c.ok("no calls", calls > 0);
+    unsafe { munmap(base, 4096); }
+    c.report("waitv_error")
+}
+
 /// 40 processes with two threads in futex_waitv on 128 shared words each are
 /// killed, then 200 with eight threads that are just on their way into the call.
 /// No waiter may be left on the words, and the kernel must still have room for a
@@ -1803,6 +1835,7 @@ fn main() {
         ("busy_word", busy_word),
         ("requeue_pi", requeue_pi),
         ("waitv", waitv),
+        ("waitv_error", waitv_error),
         ("waitv_killed", waitv_killed),
         ("realtime_restart", realtime_restart),
         ("shm_lock_contend", || shm_lock_contend("shm_lock_contend", false)),

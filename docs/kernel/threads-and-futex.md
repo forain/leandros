@@ -73,7 +73,7 @@ The key is `FutexKey` (`futex_key`, like Linux's `get_futex_key`). A `FUTEX_PRIV
 
 An unaligned word is `EINVAL` and one outside user space `EFAULT`, also for the wakes, which don't read it. As on Linux a wake count of 0 or less releases one waiter. The kernel exchanges a lock word (`FUTEX_UNLOCK_PI`, `FUTEX_CMP_REQUEUE_PI`) or the word of `FUTEX_WAKE_OP` with a bounded number of attempts, with chances for others to run in between; a word that never holds still gives `EAGAIN`.
 
-`futex_waitv(2)` (number 449) waits on up to 128 32-bit futexes, private or shared, with an absolute timeout on `CLOCK_MONOTONIC` or `CLOCK_REALTIME`, and returns the index of one that was woken (the last one if there are several, as on Linux). All its slots are registered before the values are read. Its entries are on the caller's kernel stack and in the futex table only, so `remove_waiter` is all the cleanup for a task killed in it.
+`futex_waitv(2)` (number 449) waits on up to 128 32-bit futexes, private or shared, with an absolute timeout on `CLOCK_MONOTONIC` or `CLOCK_REALTIME`, and returns the index of one that was woken (the last one if there are several, as on Linux). All its slots are registered before the values are read; a wake that reaches one of them goes before an error found at a later entry. Its entries are on the caller's kernel stack and in the futex table only, so `remove_waiter` is all the cleanup for a task killed in it.
 
 ### Timeouts
 
@@ -189,7 +189,7 @@ Two October 2026 hangs and a leak were not kernel bugs, and are recorded here be
 | rseq registration, cpu_id updates, critical-section abort | [sched/src/rseq.rs](../../sched/src/rseq.rs) |
 | Restart block, `CLEARTID` wake on exit | [sched/src/lib.rs](../../sched/src/lib.rs) |
 
-Regression suites: `futextest` (keying, robust lists, PI hand-off, `wake_bitset`, `wake_op`, `busy_word`, `requeue_pi`, `waitv`, `waitv_killed`); `pthreadtest` (create/join, contended mutex, condvar, TSD destructors, cleanup handlers); `smpwaketest` (lost-wake probes under SMP load); `spawnwedge` (`CLONE_PARENT_SETTID` and fork/`posix_spawn` from threads); `sigtest` futex cases (`futex_wait_restart_stress`, `futex_timed_signal_stress`, `futex_wait_bitset_signal`, wake-race; `sigtest futex N` and `sigtest futexab N` run them in loops); `sigtest stoprem` (timed waits resume the original deadline after stop/continue); `wakepolltest` (`FUTEX_WAIT_BITSET` absolute and past-deadline); `timertest futex_wait_relative_3ms`; `syscalltest` rseq cases (registration rules, `cpu_id`, abort on signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime).
+Regression suites: `futextest` (keying, robust lists, PI hand-off, `wake_bitset`, `wake_op`, `busy_word`, `requeue_pi`, `waitv`, `waitv_error`, `waitv_killed`); `pthreadtest` (create/join, contended mutex, condvar, TSD destructors, cleanup handlers); `smpwaketest` (lost-wake probes under SMP load); `spawnwedge` (`CLONE_PARENT_SETTID` and fork/`posix_spawn` from threads); `sigtest` futex cases (`futex_wait_restart_stress`, `futex_timed_signal_stress`, `futex_wait_bitset_signal`, wake-race; `sigtest futex N` and `sigtest futexab N` run them in loops); `sigtest stoprem` (timed waits resume the original deadline after stop/continue); `wakepolltest` (`FUTEX_WAIT_BITSET` absolute and past-deadline); `timertest futex_wait_relative_3ms`; `syscalltest` rseq cases (registration rules, `cpu_id`, abort on signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime).
 
 ## See also
 
