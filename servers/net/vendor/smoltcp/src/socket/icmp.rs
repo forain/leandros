@@ -14,7 +14,7 @@ use crate::wire::{Icmpv4Packet, Icmpv4Repr, Ipv4Repr};
 #[cfg(feature = "proto-ipv6")]
 use crate::wire::{Icmpv6Packet, Icmpv6Repr, Ipv6Repr};
 use crate::wire::{IpAddress, IpListenEndpoint, IpProtocol, IpRepr};
-use crate::wire::{UdpPacket, UdpRepr};
+use crate::wire::{UdpPacket, UDP_HEADER_LEN};
 
 /// Error returned by [`Socket::bind`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -421,7 +421,7 @@ impl<'a> Socket<'a> {
 
     /// Filter determining which packets received by the interface are appended to
     /// the given sockets received buffer.
-    pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, icmp_repr: &IcmpRepr) -> bool {
+    pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, icmp_repr: &IcmpRepr) -> bool {
         match (&self.endpoint, icmp_repr) {
             // If we are bound to ICMP errors associated to a UDP port, only
             // accept Destination Unreachable or Time Exceeded messages with
@@ -431,39 +431,27 @@ impl<'a> Socket<'a> {
             (
                 &Endpoint::Udp(endpoint),
                 &IcmpRepr::Ipv4(
-                    Icmpv4Repr::DstUnreachable { data, header, .. }
-                    | Icmpv4Repr::TimeExceeded { data, header, .. },
+                    Icmpv4Repr::DstUnreachable { data, .. }
+                    | Icmpv4Repr::TimeExceeded { data, .. },
                 ),
             ) if endpoint.addr.is_none() || endpoint.addr == Some(ip_repr.dst_addr()) => {
-                let packet = UdpPacket::new_unchecked(data);
-                match UdpRepr::parse(
-                    &packet,
-                    &header.src_addr.into(),
-                    &header.dst_addr.into(),
-                    &cx.checksum_caps(),
-                ) {
-                    Ok(repr) => endpoint.port == repr.src_port,
-                    Err(_) => false,
-                }
+                // LEANDROS: an error quotes as little as 8 bytes of the
+                // datagram, so its length and checksum say nothing here.
+                data.len() >= UDP_HEADER_LEN
+                    && UdpPacket::new_unchecked(data).src_port() == endpoint.port
             }
             #[cfg(feature = "proto-ipv6")]
             (
                 &Endpoint::Udp(endpoint),
                 &IcmpRepr::Ipv6(
-                    Icmpv6Repr::DstUnreachable { data, header, .. }
-                    | Icmpv6Repr::TimeExceeded { data, header, .. },
+                    Icmpv6Repr::DstUnreachable { data, .. }
+                    | Icmpv6Repr::TimeExceeded { data, .. },
                 ),
             ) if endpoint.addr.is_none() || endpoint.addr == Some(ip_repr.dst_addr()) => {
-                let packet = UdpPacket::new_unchecked(data);
-                match UdpRepr::parse(
-                    &packet,
-                    &header.src_addr.into(),
-                    &header.dst_addr.into(),
-                    &cx.checksum_caps(),
-                ) {
-                    Ok(repr) => endpoint.port == repr.src_port,
-                    Err(_) => false,
-                }
+                // LEANDROS: an error quotes as little as 8 bytes of the
+                // datagram, so its length and checksum say nothing here.
+                data.len() >= UDP_HEADER_LEN
+                    && UdpPacket::new_unchecked(data).src_port() == endpoint.port
             }
             // If we are bound to a specific ICMP identifier value, only accept an
             // Echo Request/Reply with the identifier field matching the endpoint
@@ -661,7 +649,7 @@ impl<'a> Socket<'a> {
 #[cfg(test)]
 mod tests_common {
     pub use super::*;
-    pub use crate::wire::IpAddress;
+    pub use crate::wire::{IpAddress, UdpRepr};
 
     pub fn buffer(packets: usize) -> PacketBuffer<'static> {
         PacketBuffer::new(vec![PacketMetadata::EMPTY; packets], vec![0; 66 * packets])

@@ -15,26 +15,13 @@ pub fn parse_rdnss(o: &[u8]) -> Option<(u32, Vec<[u8; 16]>)> {
     Some((life, o[8..].chunks_exact(16).map(|c| c.try_into().unwrap()).collect()))
 }
 
-/// Parse a DNSSL option: (lifetime, dotted domains). Compression is not allowed in DNSSL, a
-/// malformed name ends the list.
+/// Name servers, and search domains, kept per netif and source.
+pub const DNS_MAX: usize = 8;
+
+/// Parse a DNSSL option: (lifetime, dotted domains), see `rxcheck::domain_list`.
 pub fn parse_dnssl(o: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
     if o.len() < 16 { return None; }
-    let life = u32::from_be_bytes(o[4..8].try_into().unwrap());
-    let mut out = Vec::new();
-    let mut p = 8;
-    while p < o.len() && o[p] != 0 {
-        let mut name = Vec::new();
-        loop {
-            let l = *o.get(p)? as usize;
-            if l == 0 { p += 1; break; }
-            if l > 63 || p + 1 + l > o.len() { return Some((life, out)); }
-            if !name.is_empty() { name.push(b'.'); }
-            name.extend_from_slice(&o[p + 1..p + 1 + l]);
-            p += 1 + l;
-        }
-        if !name.is_empty() { out.push(name); }
-    }
-    Some((life, out))
+    Some((u32::from_be_bytes(o[4..8].try_into().unwrap()), crate::rxcheck::domain_list(&o[8..], DNS_MAX)))
 }
 
 #[cfg(test)]

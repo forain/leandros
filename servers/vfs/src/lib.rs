@@ -403,16 +403,6 @@ struct TmpVmo {
     /// GEM_CLOSE/DESTROY_DUMB. Freeing them here would double-free and corrupt
     /// the buddy allocator (order-0 frees of an order-N block).
     borrowed: bool,
-    /// For a dmabuf export: the GEM handle this VMO aliases, so PRIME_FD_TO_HANDLE
-    /// resolves fd -> handle without a separate registry (auto-cleans on close).
-    /// 0 = not a dmabuf.
-    ///
-    /// This is a *round-trip convenience only* and emphatically **not** what
-    /// keeps the buffer alive — see `dmabuf_obj`. It will be replaced the day
-    /// PRIME_FD_TO_HANDLE mints a handle for the *importing* open instead of
-    /// echoing the exporter's, at which point a gem handle stops being
-    /// meaningful across an fd at all.
-    dmabuf_handle: u32,
     /// For a dmabuf export: the **BO object id** this VMO holds a reference on,
     /// as returned by `drivers::drm_device_interface::prime_export_acquire`.
     /// 0 = not a dmabuf export.
@@ -540,7 +530,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
-                 borrowed: false, dmabuf_handle: 0, dmabuf_obj: 0, id: 0, maps: 0 }
+                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0 }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -932,7 +922,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
 /// `Failed to create memory pool.: Create(Os { code: 12, kind: OutOfMemory })`
 /// that kills the `smithay-clipboard` thread in every COSMIC session: a spawned
 /// thread's `MultiPool::new` reaches `MmapMut::map_mut` on a memfd it created
-/// itself. `install_dmabuf_vmo` and `dmabuf_handle_of` already pass a TGID
+/// itself. `install_dmabuf_vmo` and `dmabuf_obj_of` already pass a TGID
 /// explicitly (the same lesson, learnt once in 36f62d0); `tgid_of` is
 /// idempotent, so they are unaffected.
 fn tmpfile_owner_of(pid: u32, fd: usize) -> Option<usize> {
@@ -1188,7 +1178,7 @@ fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32) -> Result<VnodeKind, i32> {
 /// still owns it** and must release it with `bo_release_exported`, or the
 /// buffer leaks for the rest of the boot.
 pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len: usize,
-                          obj: u32, handle: u32) -> bool {
+                          obj: u32) -> bool {
     // `n_pages` contiguous frames from `phys` (a buddy block's 2^order, or a
     // GPU backend's exact page count); `phys == 0` is a token-only export.
     let pages = if phys == 0 {
@@ -1198,14 +1188,14 @@ pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len:
         for i in 0..n_pages { v.push(phys + i * 4096); }
         v
     };
-    install_dmabuf_vmo_pages(pid, fd, pages, len, obj, handle)
+    install_dmabuf_vmo_pages(pid, fd, pages, len, obj)
 }
 
 /// [`install_dmabuf_vmo`] over an explicit page list, for a buffer whose
 /// backing is not one contiguous range (a scattered virgl resource, L1.10).
 /// Same ownership rules: the pages stay the exporter's (`borrowed`).
 pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usize>, len: usize,
-                                obj: u32, handle: u32) -> bool {
+                                obj: u32) -> bool {
     let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return false };
     let pages = match PageIdx::from_vec(pages) { Some(p) => p, None => return false };
     // Lock order FD_TABLES -> TMP_FILES -> TMP_VMOS (FD_TABLES already released
@@ -1225,20 +1215,9 @@ pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usiz
     tmp[idx].len = len;
     vmos[idx] = Some(TmpVmo {
         pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-        borrowed: true, dmabuf_handle: handle, dmabuf_obj: obj, id: 0, maps: 0,
+        borrowed: true, dmabuf_obj: obj, id: 0, maps: 0,
     });
     true
-}
-
-/// Resolve a dmabuf fd back to the GEM handle it was exported from
-/// (PRIME_FD_TO_HANDLE). `None` if the fd is not a borrowed dmabuf VMO.
-pub fn dmabuf_handle_of(pid: u32, fd: usize) -> Option<u32> {
-    let idx = tmpfile_owner_of(pid, fd)?;
-    let vmos = TMP_VMOS.lock();
-    match vmos[idx].as_ref() {
-        Some(vmo) if vmo.borrowed && vmo.dmabuf_handle != 0 => Some(vmo.dmabuf_handle),
-        _ => None,
-    }
 }
 
 /// The BO **object** id a dmabuf fd holds its reference on — the lifetime
@@ -1257,14 +1236,14 @@ pub fn dmabuf_obj(idx: usize) -> Option<u32> {
     }
 }
 
-/// The frames and byte length behind a dma-buf fd (a borrowed dma-buf VMO), for
-/// in-kernel importers (V4L2 DMABUF memory). `None` if the fd is not one or has
-/// no guest pages (a host-only blob).
-pub fn dmabuf_backing_of(pid: u32, fd: usize) -> Option<(alloc::vec::Vec<usize>, usize)> {
+/// The frames, byte length and BO object behind a dma-buf fd (a borrowed
+/// dma-buf VMO), all of the same file, for in-kernel importers (V4L2 DMABUF
+/// memory). `None` if the fd is not one or has no guest pages (a host-only blob).
+pub fn dmabuf_backing_of(pid: u32, fd: usize) -> Option<(alloc::vec::Vec<usize>, usize, u32)> {
     let idx = tmpfile_owner_of(pid, fd)?;
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() {
-        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.to_vec(), vmo.len)),
+        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.to_vec(), vmo.len, vmo.dmabuf_obj)),
         _ => None,
     }
 }
@@ -5326,38 +5305,49 @@ impl TblSlot {
 
 /// Lock `pid`'s table into `slot` (reusing it if it already holds that
 /// table). None: the process has no table (or it exited).
-fn find_tbl<'a>(pid: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
-    let pid = tbl_key(pid);
-    if !slot.holds(pid) {
-        let t = table_ref(pid)?;
-        slot.lock(t);
-        if !slot.holds(pid) {
-            // A dead table: from a stale cache entry, or the process exited
-            // after the lookup. Ask the map once more.
-            slot.release();
-            let t = table_ref_uncached(pid)?;
-            slot.lock(t);
-            if !slot.holds(pid) { slot.release(); return None; }
-        }
+fn find_tbl<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
+    loop {
+        let pid = tbl_key(who);
+        let found = lock_tbl(pid, slot);
+        // The owner of a shared table may have left it to the others since the key was read, and have a new one under it.
+        if tbl_key(who) == pid { return if found { Some(slot.get()) } else { None }; }
+        slot.release();
     }
-    Some(slot.get())
+}
+
+/// Lock the table with the key `pid` into `slot`. false: there is none.
+fn lock_tbl(pid: u32, slot: &mut TblSlot) -> bool {
+    if slot.holds(pid) { return true; }
+    let Some(t) = table_ref(pid) else { return false };
+    slot.lock(t);
+    if slot.holds(pid) { return true; }
+    // A dead table: from a stale cache entry, or the process exited after the
+    // lookup. Ask the map once more.
+    slot.release();
+    let Some(t) = table_ref_uncached(pid) else { return false };
+    slot.lock(t);
+    if !slot.holds(pid) { slot.release(); return false; }
+    true
 }
 
 /// `find_tbl`, creating an empty table for a process that has none. A table
 /// whose process exited while this waited for its lock is dead; the retry
 /// then finds no table in the map and creates one, as the old global lock
 /// would have.
-fn get_or_create<'a>(pid: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
-    let pid = tbl_key(pid);
-    if find_tbl(pid, slot).is_some() { return Some(slot.get()); }
-    for _ in 0..4 {
-        if slot.holds(pid) { break; }
-        let t = table_ref_or_create(pid);
-        slot.lock(t);
-        if slot.holds(pid) { break; }
+fn get_or_create<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
+    loop {
+        let pid = tbl_key(who);
+        let mut found = lock_tbl(pid, slot);
+        for _ in 0..4 {
+            if found { break; }
+            let t = table_ref_or_create(pid);
+            slot.lock(t);
+            found = slot.holds(pid);
+            if !found { slot.release(); }
+        }
+        if tbl_key(who) == pid { return if found { Some(slot.get()) } else { None }; } // as in `find_tbl`
         slot.release();
     }
-    if slot.holds(pid) { Some(slot.get()) } else { None }
 }
 
 /// [`with_tbl`] for an exact table id, with no thread translation.
@@ -5479,6 +5469,52 @@ pub(crate) fn pin_inc(k: &VnodeKind) {
 }
 pub(crate) fn pin_dec(k: &VnodeKind) {
     if let VnodeKind::DynamicDevice { port, dev_id, open_id } = k { device_close(*port, *dev_id, *open_id); }
+}
+
+/// Move the position of the /dev/fb0 description `id` behind `fd`, unless the
+/// number names something else by now.
+fn fb_set_pos(pid: u32, fd: usize, id: u32, to: usize) {
+    let mut tbls = TblSlot::new();
+    if let Some(t) = find_tbl(pid, &mut tbls) {
+        if t.fds.used(fd) && t.fds[fd].ofd == id {
+            if let VnodeKind::DevFb { pos } = &mut t.fds[fd].kind { *pos = to; }
+        }
+    }
+}
+
+/// One call's reference on an open of a character device: the open does not end
+/// before it is dropped, whatever happens to the descriptor meanwhile.
+pub struct DeviceRef { kind: VnodeKind, open_id: u32 }
+
+impl DeviceRef {
+    /// The per-open cookie, never 0.
+    pub fn open_id(&self) -> u32 { self.open_id }
+}
+
+impl Drop for DeviceRef {
+    fn drop(&mut self) {
+        pin_dec(&self.kind);
+        sched::ksync::must_finish_end();
+    }
+}
+
+/// The device open behind `fd` when its device has major number `major`.
+/// EBADF for a closed descriptor, ENOTTY for any other file.
+pub fn device_ref(pid: u32, fd: usize, major: u32) -> Result<DeviceRef, isize> {
+    sched::ksync::must_finish_begin();
+    // The reference is taken with the table locked, so the open is alive.
+    let r = with_tbl(sched::tgid_of(pid), |t| {
+        let kind = t.fds.get(fd).map(|e| e.kind).ok_or(-9isize)?;
+        match kind {
+            VnodeKind::DynamicDevice { port, dev_id, open_id } if open_id != 0 && dynamic_device_major(port, dev_id) == Some(major) => {
+                pin_inc(&kind);
+                Ok(DeviceRef { kind, open_id })
+            }
+            _ => Err(-25),
+        }
+    }).unwrap_or(Err(-9));
+    if r.is_err() { sched::ksync::must_finish_end(); }
+    r
 }
 
 /// Drop one fd's reference to a dynamic-device open. The server is told
@@ -12261,10 +12297,13 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             } else {
                 mm::phys_to_virt(base as usize + cur)
             };
+            // The table lock is released before user memory is touched.
+            let id = ent.ofd;
+            drop(tbls);
             if unsafe { sched::uaccess::copy_raw(buf, fb_virt as *const u8, n) } != 0 {
                 return err_reply(-14);
             }
-            *pos = cur + n;
+            fb_set_pos(pid, fd, id, cur + n);
             val_reply(n as u64)
         }
         // A block device. The FD table lock is released before any I/O:
@@ -13172,6 +13211,9 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 mm::phys_to_virt(base as usize + cur)
             } as *mut u8;
 
+            // The table lock is released before user memory is touched.
+            let id = ent.ofd;
+            drop(tbls);
             let ok = sched::with_current_address_space(|as_| {
                 unsafe {
                     as_.read_user_buf(buf_ptr, core::slice::from_raw_parts_mut(fb_virt, n))
@@ -13180,7 +13222,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
 
             if !ok { return err_reply(-14); } // EFAULT
 
-            *pos += n;
+            fb_set_pos(pid, fd, id, cur + n);
 
             // Flush any console text still pending, then put the rows this
             // write touched on screen. `fb_flush` alone transfers only the
@@ -14839,7 +14881,11 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         drop(tbls);
         let mine = if !lless && thread_view { find_tbl(pid, &mut TblSlot::new()).map_or(0, |t| collect(t)) } else { 0 };
         let nfds = if !lless && !thread_view {
-            with_tbl_raw(leader_key(tgt), &mut collect).unwrap_or(0)
+            loop {
+                let key = leader_key(tgt);
+                let n = with_tbl_raw(key, &mut collect).unwrap_or(0);
+                if leader_key(tgt) == key { break n; } // as in `find_tbl`
+            }
         } else { mine };
         let fds = &fdbuf[..nfds];
         let (mut tbls2, mut own2) = (TblSlot::new(), None);
@@ -15654,9 +15700,7 @@ fn ns_ioctl(pid: u32, kind: u8, id: u16, cmd: usize, arg: usize) -> isize {
         0xb704 => { // NS_GET_OWNER_UID
             if k != 0 { return -22; }
             let uid = sched::ns::view_id(0, sched::ns::owner(id).0);
-            if arg == 0 { return -14; }
-            unsafe { sched::uaccess::copy_raw(arg as *mut u8, &uid as *const u32 as *const u8, 4); }
-            0
+            if sched::uaccess::write_user(arg, uid) { 0 } else { -14 }
         }
         _ => -25,
     }

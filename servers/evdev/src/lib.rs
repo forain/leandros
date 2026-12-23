@@ -249,6 +249,10 @@ struct EvClient {
     /// manager takes the keyboard away from a session it switched away from
     /// without trusting that session to give it back.
     revoked: bool,
+    /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
+    /// means CLOCK_MONOTONIC. Events are stamped monotonic at push time and
+    /// converted by `restamp` when read.
+    clk: u32,
 }
 
 impl EvClient {
@@ -267,6 +271,7 @@ impl EvClient {
             dropped: 0,
             touched: 0,
             revoked: false,
+            clk: 0,
         }
     }
 
@@ -327,12 +332,6 @@ impl EvClient {
 
 struct EvdevDevice {
     in_use: bool,
-    /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
-    /// means CLOCK_MONOTONIC. Stored offset like that so the whole `STATE`
-    /// static stays zero-initialised and lands in .bss. Events are stamped
-    /// monotonic at push time and converted by `restamp` when read. Per device
-    /// node, not per open (Linux: per open).
-    clockid_override: u32,
     /// The open holding `EVIOCGRAB` on this node, keyed exactly the way
     /// [`EvdevState::find`] keys a client: by `open_id` when there is one, by
     /// `pid` when there is not. Both zero means no grab, which keeps the whole
@@ -366,7 +365,7 @@ const KEY_BITMAP_BYTES: usize = 96; // KEY_MAX 0x2ff
 
 impl EvdevDevice {
     const fn empty() -> Self {
-        Self { in_use: false, clockid_override: 0, grab_open: 0, grab_pid: 0, grab_vt: 0,
+        Self { in_use: false, grab_open: 0, grab_pid: 0, grab_vt: 0,
                keys: [0; KEY_BITMAP_BYTES], kind: KIND_VIRT_KEYBOARD, bus: 0, vendor: 0,
                product: 0, name: [0; NAME_MAX], name_len: 0 }
     }
@@ -442,6 +441,7 @@ impl EvdevState {
         c.dropped = 0;
         c.touched = tick;
         c.revoked = false;
+        c.clk = 0;
         log_registration(dev, open_id, pid, vt);
         Some(slot)
     }
@@ -1532,7 +1532,7 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                         }
                     }
                     st.clients[slot].deliv += n as u64;
-                    let clk = st.devs[dev_id].clockid_override;
+                    let clk = st.clients[slot].clk;
                     drop(st);
                     restamp(&mut chunk[..n], clk);
                     unsafe { arch_interrupt_restore(f); }
@@ -1735,13 +1735,18 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                     uinput::eviocff(dev_id, nr, open_id, pid, arg_ptr),
                 0x84 => { let _ = copy_out(pid, arg_ptr, &0i32.to_ne_bytes()); val_reply(0) }
                 0x80 | 0x81 => err_reply(-38),
-                0xa0 => { // EVIOCSCLOCKID(int) — stored as id+1, applied in `restamp` at read time
+                0xa0 => { // EVIOCSCLOCKID(int), for this open: stored as id+1, applied in `restamp` at read time
                     let mut clk = [0u8; 4];
                     if copy_in(pid, arg_ptr, &mut clk).is_none() { return err_reply(-14); }
+                    let clk = u32::from_ne_bytes(clk);
+                    if !matches!(clk, 0 | 1 | 7) { return err_reply(-22); } // REALTIME, MONOTONIC, BOOTTIME
                     let f = unsafe { arch_interrupt_save() };
-                    STATE.lock().devs[dev_id].clockid_override = u32::from_ne_bytes(clk).saturating_add(1);
+                    let mut st = STATE.lock();
+                    let slot = st.find_or_register(dev_id as u32, open_id, pid);
+                    if let Some(i) = slot { st.clients[i].clk = clk + 1; }
+                    drop(st);
                     unsafe { arch_interrupt_restore(f); }
-                    val_reply(0)
+                    if slot.is_some() { val_reply(0) } else { err_reply(-12) }
                 }
                 0x90 => { // EVIOCGRAB — ENFORCED (former work-tracker item 20)
                     // `_IOW('E', 0x90, int)`, but the int is passed BY VALUE:
@@ -1958,7 +1963,7 @@ pub fn has_key_event(dev_id: u32) -> bool {
 }
 
 /// Re-express stamps taken from the monotonic clock in the clock selected with
-/// EVIOCSCLOCKID. `clk` is `clockid_override`: the requested id plus one, 0 for
+/// EVIOCSCLOCKID. `clk` is the open's (`EvClient::clk`): the requested id plus one, 0 for
 /// never set (monotonic, the historical default here; Linux defaults to
 /// REALTIME but every libinput client sets its clock explicitly). Only
 /// CLOCK_REALTIME needs shifting; nothing here suspends, so BOOTTIME is

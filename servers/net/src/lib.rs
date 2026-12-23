@@ -180,8 +180,7 @@ const MSG_CTRUNC:       i32   = 0x08;
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 /// Linux SCM_MAX_FD: at most this many fds may ride one message.
 const SCM_MAX_FD:       usize = 253;
-/// `sizeof(struct cmsghdr)` on 64-bit: size_t len(8) + int level(4) + int type(4).
-const CMSG_HDR_LEN:     usize = 16;
+use msgvec::CMSG_HDR_LEN;
 /// Bound on how much of a user control buffer we parse/emit (fits SCM_MAX_FD
 /// fds plus the header, rounded up).
 const MAX_CONTROL:      usize = CMSG_HDR_LEN + SCM_MAX_FD * 4 + 8;
@@ -3436,14 +3435,8 @@ impl<'a> smoltcp::phy::Device for NicDevice {
                         let proto = buf[23];
                         let src_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[26..30]));
                         let dst_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[30..34]));
-                        let mut src_port = None;
-                        let mut dst_port = None;
-                        if proto == 6 || proto == 17 {
-                            if len >= 38 {
-                                src_port = Some(u16::from_be_bytes([buf[34], buf[35]]));
-                                dst_port = Some(u16::from_be_bytes([buf[36], buf[37]]));
-                            }
-                        }
+                        let ports = rxcheck::l4_ports(&buf[..len]);
+                        let (src_port, dst_port) = (ports.map(|p| p.0), ports.map(|p| p.1));
 
                         let mut engine = NFTABLES.lock();
                         let verdict = engine.evaluate(
@@ -3542,12 +3535,8 @@ impl smoltcp::phy::TxToken for TxToken {
                 let proto = buf[23];
                 let src_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[26..30]));
                 let dst_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[30..34]));
-                let mut src_port = None;
-                let mut dst_port = None;
-                if proto == 6 || proto == 17 {
-                    src_port = Some(u16::from_be_bytes([buf[34], buf[35]]));
-                    dst_port = Some(u16::from_be_bytes([buf[36], buf[37]]));
-                }
+                let ports = rxcheck::l4_ports(&buf);
+                let (src_port, dst_port) = (ports.map(|p| p.0), ports.map(|p| p.1));
 
                 let mut engine = NFTABLES.lock();
                 let verdict = engine.evaluate(
@@ -3797,6 +3786,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
 mod listen;
 mod sockfree;
 mod unixdg;
+mod rxcheck;
 pub mod rxpolicy;
 pub mod latestack;
 mod mcast;
@@ -3807,6 +3797,7 @@ mod icmpany;
 mod syngate;
 mod lotap;
 mod sa;
+mod msgvec;
 
 pub fn init() {
     fn pb() -> u64 { if sched::prof::on() { sched::prof::cyc() } else { 0 } }
@@ -3959,7 +3950,7 @@ fn apply_lease(nif: drivers::netdev::Netif, addr: smoltcp::wire::Ipv4Cidr,
         if let Some(ref mut s) = *stack {
             ip6::replace_v4(&mut s.interface, Some(IpCidr::new(IpAddress::Ipv4(addr.address()), addr.prefix_len())));
             if let Some(gateway) = router {
-                s.interface.routes_mut().add_default_ipv4_route(gateway).unwrap();
+                let _ = s.interface.routes_mut().add_default_ipv4_route(gateway);
             }
         }
     }
@@ -5125,7 +5116,9 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
                 let name_end = pbytes[..path_len].iter().position(|&b| b == 0).unwrap_or(path_len);
                 let name = &pbytes[..name_end];
                 if name.is_empty() { return err_reply(-22); }
-                match vfs::unix_bind_node(pid, host.unwrap_or(name), sock_id) {
+                // The system call resolves every pathname (see `unixdg::resolve`).
+                let Some(host) = host else { return err_reply(-14) };
+                match vfs::unix_bind_node(pid, host, sock_id) {
                     0   => {}
                     -17 => return err_reply(-98), // node exists → EADDRINUSE
                     e   => return make_reply(e as i64), // ENOENT/EACCES/EOPNOTSUPP/ENOSPC
@@ -6198,7 +6191,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         if seg != 0 && len > seg && inet_dgram(pid, fd) {
             if len > UDP_MAX_PAYLOAD && len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
             let Some(mut data) = try_zeroed_vec(len) else { return err_reply(-12) };
-            if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
+            if !dcopy_in(&mut data, buf_ptr) { return err_reply(-14); }
             return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
         }
     }
@@ -6252,21 +6245,14 @@ fn udp_send_gso(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, data: allo
 /// The UDP_SEGMENT size a sendmsg control buffer carries (cmsg SOL_UDP /
 /// UDP_SEGMENT, a u16), if any. Other control messages (IP_TOS, IP_PKTINFO)
 /// are ignored, as before.
-fn cmsg_udp_segment(ctrl_ptr: usize, ctrl_len: usize) -> Option<usize> {
+fn cmsg_udp_segment(ctrl: &[u8]) -> Option<usize> {
     const SOL_UDP: i32 = 17;
     const UDP_SEGMENT: i32 = 103;
-    let mut pos = 0usize;
-    while pos + CMSG_HDR_LEN <= ctrl_len {
-        let clen  = rd_usize(ctrl_ptr + pos).ok()?;
-        let level = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 8)?;
-        let ty    = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 12)?;
-        if clen < CMSG_HDR_LEN || pos + clen > ctrl_len { return None; }
-        if level == SOL_UDP && ty == UDP_SEGMENT && clen >= CMSG_HDR_LEN + 2 {
-            return sched::uaccess::read_user::<u16>(ctrl_ptr + pos + CMSG_HDR_LEN).map(|v| v as usize);
+    for m in msgvec::cmsgs(ctrl) {
+        let (level, ty, data) = m.ok()?;
+        if level == SOL_UDP && ty == UDP_SEGMENT && data.len() >= 2 {
+            return Some(u16::from_ne_bytes([data[0], data[1]]) as usize);
         }
-        let step = cmsg_align(clen);
-        if step == 0 { break; }
-        pos += step;
     }
     None
 }
@@ -6449,7 +6435,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                         else if len > udp_max_payload(sock_domain) { return err_reply(-90) } else { len };
                     // Not zeroed: ucopy_in fills every byte or the call fails.
                     let mut d = uninit_vec(len);
-                    if len > 0 && !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+                    if len > 0 && !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     kvec = d; &kvec[..]
                 }
             };
@@ -6638,7 +6624,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
                     let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
-                    if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+                    if !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
             };
@@ -6710,7 +6696,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
                     let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
-                    if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+                    if !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
             };
@@ -7006,7 +6992,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         // destination as the source address, no cmsgs (Linux ip_recv_error).
         let e = match udp_recv_err(pid, fd, !peek) { Ok(e) => e, Err(x) => return err_reply(x) };
         let n = e.payload.len().min(len);
-        if n > 0 && !ucopy_out(buf_ptr, &e.payload[..n]) { return err_reply(-14); }
+        if n > 0 && !dcopy_out(buf_ptr, &e.payload[..n]) { return err_reply(-14); }
         if addr_ptr != 0 && addrlen_ptr != 0 { sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, e.dst); }
         return val_reply((if flags & MSG_TRUNC as usize != 0 { e.payload.len() } else { n }) as u64);
     }
@@ -7044,7 +7030,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                 None => match udp_recv_k(pid, fd, len, peek, false) {
                     Ok((data, full, m)) => {
                         let n = data.len();
-                        if !ucopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
+                        if !dcopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
                         Ok((n, full, m.from))
                     }
                     Err(e) => Err(e),
@@ -7195,7 +7181,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                             // Out to the caller with the stack lock released.
                             drop(stack);
                             if pressure && n > 0 { lo_inline_finish_or_kick(inl); }
-                            if !ucopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
+                            if !dcopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
                             val_reply(n as u64)
                         }
                         Err(_) => err_reply(-104),
@@ -7215,7 +7201,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                 Ok((data, _, from_addr, _)) => {
                     let n = data.len();
                     // Out to the caller with NET_STACK released.
-                    if !ucopy_out(buf_ptr, &data) { return err_reply(-14); }
+                    if !dcopy_out(buf_ptr, &data) { return err_reply(-14); }
                     if addr_ptr != 0 && addrlen_ptr != 0 {
                         // ICMP has no port.
                         let (sa, n) = sa::encode(sock_domain, from_addr, 0, 0);
@@ -7296,8 +7282,6 @@ macro_rules! rd_or_efault {
 /// produced; a bad pointer here leaves the caller's field unwritten).
 fn wr_user<T: Copy>(p: usize, v: T) -> bool { sched::uaccess::write_user(p, v) }
 
-/// Fault-tolerant copy of a caller buffer (user, or a kernel buffer from an
-/// in-kernel caller) into `dst`; false if it could not all be read.
 /// A zero-filled buffer of `n` bytes, or None when memory cannot be had (callers answer ENOMEM).
 pub(crate) fn try_zeroed_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut v = alloc::vec::Vec::new();
@@ -7477,13 +7461,76 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     val_reply(done as u64)
 }
 
+/// Fault-tolerant copy from the caller's memory; false on a fault or when
+/// the range is not all user memory.
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {
+    sched::uaccess::user_range_ok(src, dst.len()) && dcopy_in(dst, src)
+}
+
+/// Fault-tolerant copy of `src` out to the caller's memory; false on a fault
+/// or when the range is not all user memory.
+fn ucopy_out(dst: usize, src: &[u8]) -> bool {
+    sched::uaccess::user_range_ok(dst, src.len()) && dcopy_out(dst, src)
+}
+
+/// `ucopy_in` for the data buffer of NET_SEND, which is a kernel buffer when
+/// splice/sendfile calls. The system call checked a user one. Never for a
+/// pointer read out of user memory or an address argument.
+fn dcopy_in(dst: &mut [u8], src: usize) -> bool {
     unsafe { sched::uaccess::copy_raw(dst.as_mut_ptr(), src as *const u8, dst.len()) == 0 }
 }
 
-/// Fault-tolerant copy of `src` out to a caller buffer; false on a fault.
-fn ucopy_out(dst: usize, src: &[u8]) -> bool {
+/// `dcopy_in`, the other way: the data buffer of NET_RECV.
+fn dcopy_out(dst: usize, src: &[u8]) -> bool {
     unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
+}
+
+/// Entry `i` of an iovec array, read once; EFAULT unless all of it is user memory.
+fn read_iov(iov_ptr: usize, i: usize) -> Result<(usize, usize), i32> {
+    let [b, l] = sched::uaccess::read_user::<[usize; 2]>(iov_ptr.wrapping_add(i * 16)).ok_or(-14)?;
+    if l > 0 && !sched::uaccess::user_range_ok(b, l) { return Err(-14); }
+    Ok((b, l))
+}
+
+/// A whole iovec array, read once (Linux import_iovec; more than UIO_MAXIOV
+/// entries are EMSGSIZE).
+fn read_iovs(iov_ptr: usize, iovcnt: usize) -> Result<alloc::vec::Vec<(usize, usize)>, i32> {
+    if iovcnt > UIO_MAXIOV { return Err(-90); }
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(iovcnt).map_err(|_| -12)?;
+    for i in 0..iovcnt { v.push(read_iov(iov_ptr, i)?); }
+    Ok(v)
+}
+
+/// The bytes of an iovec array (or of the single buffer `one`) as one record.
+/// EMSGSIZE as soon as the length so far is refused by `fits`, before memory
+/// is taken for it; ENOBUFS when there is none.
+fn gather_iovs(iov_ptr: usize, iovcnt: usize, one: Option<(usize, usize)>,
+               fits: impl Fn(usize) -> bool) -> Result<alloc::vec::Vec<u8>, i32> {
+    if iovcnt > UIO_MAXIOV { return Err(-90); }
+    let mut data = alloc::vec::Vec::new();
+    for i in 0..iovcnt {
+        let (base, len) = match one {
+            Some((b, l)) if l == 0 || sched::uaccess::user_range_ok(b, l) => (b, l),
+            Some(_) => return Err(-14),
+            None => read_iov(iov_ptr, i)?,
+        };
+        let at = data.len();
+        let tot = msgvec::grow(at, len, &fits).ok_or(-90)?;
+        data.try_reserve(len).map_err(|_| -105)?;
+        data.resize(tot, 0);
+        if len > 0 && !ucopy_in(&mut data[at..], base) { return Err(-14); }
+    }
+    Ok(data)
+}
+
+/// The control buffer of a sendmsg, copied in once: every parser below looks
+/// at the same bytes. Empty when there is none.
+fn read_control(ctrl_ptr: usize, ctrl_len: usize) -> Result<alloc::vec::Vec<u8>, i32> {
+    if ctrl_ptr == 0 || ctrl_len < CMSG_HDR_LEN { return Ok(alloc::vec::Vec::new()); }
+    let mut c = try_zeroed_vec(ctrl_len.min(MAX_CONTROL)).ok_or(-105)?;
+    if !ucopy_in(&mut c, ctrl_ptr) { return Err(-14); }
+    Ok(c)
 }
 
 /// Store an unnamed address (family only, addrlen 2). Fault-tolerant.
@@ -7491,30 +7538,19 @@ fn put_sockaddr_unnamed(addr_ptr: usize, addrlen_ptr: usize, family: u16) -> boo
     (addr_ptr == 0 || wr_user(addr_ptr, family)) && (addrlen_ptr == 0 || wr_user(addrlen_ptr, 2u32))
 }
 
-/// Parse SCM_RIGHTS control messages out of a user control buffer into
-/// `out` (int fds). Returns the fd count, or Err(errno) on a malformed cmsg
-/// (EINVAL). Non-SCM_RIGHTS cmsgs are skipped. Reads user memory directly
-/// (caller's address space is active) — no lock is held here.
-unsafe fn parse_scm_rights(ctrl_ptr: usize, ctrl_len: usize, out: &mut [i32; SCM_MAX_FD]) -> Result<usize, i32> {
-    let mut pos = 0usize;
+/// Parse the SCM_RIGHTS messages of a control buffer (`read_control`) into
+/// `out` (int fds). Returns the fd count, or Err(EINVAL) for a malformed cmsg
+/// or too many fds. Other cmsgs are skipped.
+fn parse_scm_rights(ctrl: &[u8], out: &mut [i32; SCM_MAX_FD]) -> Result<usize, i32> {
     let mut nfd = 0usize;
-    while pos + CMSG_HDR_LEN <= ctrl_len {
-        let cmsg_len   = rd_usize(ctrl_ptr + pos)?;
-        let cmsg_level = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 8).ok_or(-14)?;
-        let cmsg_type  = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 12).ok_or(-14)?;
-        if cmsg_len < CMSG_HDR_LEN || pos + cmsg_len > ctrl_len { return Err(-22); } // EINVAL
-        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
-            let data_len = cmsg_len - CMSG_HDR_LEN;
-            let count = data_len / 4;
-            for i in 0..count {
-                if nfd >= SCM_MAX_FD { return Err(-22); } // > SCM_MAX_FD → EINVAL
-                out[nfd] = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + CMSG_HDR_LEN + i * 4).ok_or(-14)?;
-                nfd += 1;
-            }
+    for m in msgvec::cmsgs(ctrl) {
+        let (level, ty, data) = m.map_err(|_| -22)?;
+        if level != SOL_SOCKET || ty != SCM_RIGHTS { continue; }
+        for f in data.chunks_exact(4) {
+            if nfd >= SCM_MAX_FD { return Err(-22); } // > SCM_MAX_FD → EINVAL
+            out[nfd] = i32::from_ne_bytes([f[0], f[1], f[2], f[3]]);
+            nfd += 1;
         }
-        let step = cmsg_align(cmsg_len);
-        if step == 0 { break; }
-        pos += step;
     }
     Ok(nfd)
 }
@@ -7524,22 +7560,16 @@ unsafe fn parse_scm_rights(ctrl_ptr: usize, ctrl_len: usize, out: &mut [i32; SCM
 /// malformed one (EINVAL), an unmapped id (EINVAL) or one the sender may not
 /// claim (EPERM): its own pid / ruid,euid,suid / rgid,egid,sgid, unless it
 /// holds CAP_SYS_ADMIN / CAP_SETUID / CAP_SETGID in its own namespace.
-fn parse_scm_creds(pid: u32, ctrl_ptr: usize, ctrl_len: usize) -> Result<Option<Ucred>, i32> {
+fn parse_scm_creds(pid: u32, ctrl: &[u8]) -> Result<Option<Ucred>, i32> {
     const CAP_SETGID: u32 = 6;
     const CAP_SETUID: u32 = 7;
     const CAP_SYS_ADMIN: u32 = 21;
-    let mut pos = 0usize;
-    while pos + CMSG_HDR_LEN <= ctrl_len {
-        let cmsg_len   = rd_usize(ctrl_ptr + pos)?;
-        let cmsg_level = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 8).ok_or(-14)?;
-        let cmsg_type  = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 12).ok_or(-14)?;
-        if cmsg_len < CMSG_HDR_LEN || pos + cmsg_len > ctrl_len { return Err(-22); }
-        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_CREDENTIALS {
-            if cmsg_len < CMSG_HDR_LEN + 12 { return Err(-22); }
-            let b = ctrl_ptr + pos + CMSG_HDR_LEN;
-            let vpid = sched::uaccess::read_user::<u32>(b).ok_or(-14)?;
-            let vuid = sched::uaccess::read_user::<u32>(b + 4).ok_or(-14)?;
-            let vgid = sched::uaccess::read_user::<u32>(b + 8).ok_or(-14)?;
+    for m in msgvec::cmsgs(ctrl) {
+        let (level, ty, d) = m.map_err(|_| -22)?;
+        if level == SOL_SOCKET && ty == SCM_CREDENTIALS {
+            if d.len() < 12 { return Err(-22); }
+            let word = |o: usize| u32::from_ne_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+            let (vpid, vuid, vgid) = (word(0), word(4), word(8));
             // Ids are in the sender's user namespace: translate to kernel ids
             // (kuids) before any permission check; an unmapped one is invalid.
             let (Some(uid), Some(gid)) = (sched::ns::to_k(0, sched::ns::current_userns(), vuid), sched::ns::to_k(1, sched::ns::current_userns(), vgid))
@@ -7558,9 +7588,6 @@ fn parse_scm_creds(pid: u32, ctrl_ptr: usize, ctrl_len: usize) -> Result<Option<
                 && !sched::caps::ns_capable(CAP_SETGID) { return Err(-1); }
             return Ok(Some(Ucred { pid: kpid, uid, gid }));
         }
-        let step = cmsg_align(cmsg_len);
-        if step == 0 { break; }
-        pos += step;
     }
     Ok(None)
 }
@@ -7637,8 +7664,10 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     };
     if ctrl_ptr != 0 && ctrl_len > 0 && !sched::uaccess::user_range_ok(ctrl_ptr, ctrl_len) { return err_reply(-14); }
 
+    let ctrl = match read_control(ctrl_ptr, ctrl_len) { Ok(c) => c, Err(e) => return err_reply(e) };
+
     if let Some(e) = unixdg::dg_entry(pid, fd) {
-        return unixdg::sendmsg(pid, fd, e, msghdr_ptr, syn.is_some(), one, iov_ptr, iovcnt, ctrl_ptr, ctrl_len, None);
+        return unixdg::sendmsg(pid, fd, e, msghdr_ptr, syn.is_some(), one, iov_ptr, iovcnt, &ctrl, None);
     }
 
     let unix_end = unix_stream_end(pid, fd);
@@ -7651,8 +7680,8 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // rides with its record (`unix_dgram_send_fds`). They used to be dropped
     // without a word.
     let dgram_end = if unix_end.is_none() && unix_dgram_connected(pid, fd) { unix_conn_end(pid, fd) } else { None };
-    if (unix_end.is_some() || dgram_end.is_some()) && ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-        match unsafe { parse_scm_rights(ctrl_ptr, ctrl_len.min(MAX_CONTROL), &mut fd_nums) } {
+    if (unix_end.is_some() || dgram_end.is_some()) && !ctrl.is_empty() {
+        match parse_scm_rights(&ctrl, &mut fd_nums) {
             Ok(n)  => nfd = n,
             Err(e) => return err_reply(e),
         }
@@ -7662,9 +7691,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // when the peer end has SO_PASSCRED.
     let mut cred: Option<Ucred> = None;
     if let Some(&(ci, ia)) = unix_end.as_ref().or(dgram_end.as_ref()) {
-        let explicit = if ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-            match parse_scm_creds(pid, ctrl_ptr, ctrl_len.min(MAX_CONTROL)) { Ok(c) => c, Err(e) => return err_reply(e) }
-        } else { None };
+        let explicit = match parse_scm_creds(pid, &ctrl) { Ok(c) => c, Err(e) => return err_reply(e) };
         cred = send_cred(pid, ci, ia, explicit);
     }
 
@@ -7677,24 +7704,13 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         let name_len = if syn.is_some() { 0 } else { match sched::uaccess::read_user::<u32>(msghdr_ptr + 8) {
             Some(v) => v as usize, None => return err_reply(-14),
         } };
-        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov  = iov_ptr + i * 16;
-            let base = rd_or_efault!(iov);
-            let len  = rd_or_efault!(iov + 8);
-            if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
-            let tot = data.len() + len;
-            if tot > UDP_MAX_PAYLOAD && tot > udp_dgram_limit(pid, fd, name_ptr, name_len) { return err_reply(-90); } // EMSGSIZE
-            let at = data.len();
-            data.resize(at + len, 0);
-            if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
-        }
+        let data = match gather_iovs(iov_ptr, iovcnt, None,
+            |t| t <= UDP_MAX_PAYLOAD || t <= udp_dgram_limit(pid, fd, name_ptr, name_len)) {
+            Ok(d) => d, Err(e) => return err_reply(e),
+        };
         let (a, l) = if name_ptr != 0 { (name_ptr, name_len) } else { (0, 0) };
         // UDP_SEGMENT: the cmsg, else the socket option.
-        let seg = if ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-            cmsg_udp_segment(ctrl_ptr, ctrl_len.min(MAX_CONTROL))
-        } else { None };
-        let seg = match seg {
+        let seg = match cmsg_udp_segment(&ctrl) {
             Some(s) => s,
             None if GSO_USED.load(Ordering::Relaxed) => fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize,
             None => 0,
@@ -7706,17 +7722,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // above. Sent one iovec at a time, a two-iovec message reached the peer
     // as two datagrams.
     if dgram_end.is_some() || (nfd == 0 && cred.is_none() && unix_dgram_connected(pid, fd)) {
-        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov  = iov_ptr + i * 16;
-            let (base, len) = match one { Some(o) => o, None => (rd_or_efault!(iov), rd_or_efault!(iov + 8)) };
-            if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
-            if data.len() + len > UNIX_DGRAM_MAX { return err_reply(-90); } // EMSGSIZE
-            let at = data.len();
-            if data.try_reserve(len).is_err() { return err_reply(-105); } // ENOBUFS
-            data.resize(at + len, 0);
-            if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
-        }
+        let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(e) => return err_reply(e) };
         if nfd == 0 && cred.is_none() { return handle_send_k(pid, fd, 0, 0, 0, 0, Some(data)); }
         let (conn_idx, is_a) = dgram_end.unwrap();
         return unix_dgram_send_fds(pid, fd, conn_idx, is_a, &data, &fd_nums[..nfd], cred);
@@ -7726,10 +7732,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     if nfd == 0 && cred.is_none() {
         let mut total = 0isize;
         for i in 0..iovcnt.min(16) {
-            let iov  = iov_ptr + i * 16;
-            let base = rd_or_efault!(iov);
-            let len  = rd_or_efault!(iov + 8);
-            if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
+            let (base, len) = match read_iov(iov_ptr, i) { Ok(v) => v, Err(e) => return err_reply(e) };
             let n = net_val(&handle_send(pid, fd, base, len, 0, 0));
             if n < 0 { return if total > 0 { val_reply(total as u64) } else { make_reply(n as i64) }; }
             total += n;
@@ -8213,15 +8216,8 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
     // in msg_name, MSG_TRUNC when it did not fit.
     if unix_end.is_none() && inet_dgram(pid, fd) {
         let name_ptr = if syn.is_some() { 0 } else { rd_or_efault!(msghdr_ptr) };
-        let mut iovs: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let mut cap = 0usize;
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov = iov_ptr + i * 16;
-            let (b, l) = (rd_or_efault!(iov), rd_or_efault!(iov + 8));
-            if l > 0 && !sched::uaccess::user_range_ok(b, l) { return err_reply(-14); } // EFAULT: kernel iov_base
-            iovs.push((b, l));
-            cap += l;
-        }
+        let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+        let cap = iovs.iter().fold(0usize, |c, v| c.saturating_add(v.1));
         let (recv, recv6) = fd_ofd(pid, fd).map_or((0, 0), |o| { let so = sock_opts(o); (so.recv, so.recv6) });
         if flags & MSG_ERRQUEUE != 0 {
             // The socket error queue (Linux ip_recv_error / ipv6_recv_error):
@@ -8317,15 +8313,8 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
     // Read one iovec at a time, a record that exactly filled the first iovec
     // was followed by the NEXT record in the second.
     if unix_end.is_none() && unix_dgram_connected(pid, fd) {
-        let mut iovs: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let mut cap = 0usize;
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov = iov_ptr + i * 16;
-            let (b, l) = (rd_or_efault!(iov), rd_or_efault!(iov + 8));
-            if l > 0 && !sched::uaccess::user_range_ok(b, l) { return err_reply(-14); } // EFAULT: kernel iov_base
-            iovs.push((b, l));
-            cap = cap.saturating_add(l);
-        }
+        let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+        let cap = iovs.iter().fold(0usize, |c, v| c.saturating_add(v.1));
         let cap = cap.min(UNIX_DGRAM_MAX);
         let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if kbuf.try_reserve_exact(cap).is_err() { return err_reply(-105); } // ENOBUFS
@@ -8383,10 +8372,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
         None => {
             let mut total = 0isize;
             for i in 0..iovcnt.min(16) {
-                let iov  = iov_ptr + i * 16;
-                let base = rd_or_efault!(iov);
-                let len  = rd_or_efault!(iov + 8);
-                if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
+                let (base, len) = match read_iov(iov_ptr, i) { Ok(v) => v, Err(e) => return err_reply(e) };
                 let n = net_val(&handle_recv(pid, fd, base, len, 0, 0, flags));
                 if n < 0 { return if total > 0 { val_reply(total as u64) } else { make_reply(n as i64) }; }
                 total += n;
