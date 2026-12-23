@@ -22,6 +22,8 @@ struct T {
     by_path: BTreeMap<Vec<u8>, u64>,
     by_ino: BTreeMap<u64, Vec<u8>>,
     next: u64,
+    /// (device, inode) of a file -> the inode here of the first of its names seen (`first`).
+    links: BTreeMap<(u64, u64), u64>,
 }
 
 pub struct VfsFs {
@@ -80,6 +82,14 @@ impl VfsFs {
         t.by_path.insert(path.to_vec(), i);
         t.by_ino.insert(i, path.to_vec());
         Ino(i)
+    }
+
+    /// The inode here that stands for real file `id`: that of the first of its names seen, `ino` when there is none yet.
+    fn first(&self, id: (u64, u64), ino: Ino) -> Ino {
+        let mut t = self.t.lock();
+        if let Some(&f) = t.links.get(&id) { if t.by_ino.contains_key(&f) { return Ino(f); } }
+        t.links.insert(id, ino.0);
+        ino
     }
 
     fn path(&self, ino: Ino) -> R<Vec<u8>> { self.t.lock().by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
@@ -172,6 +182,10 @@ impl SuperOps for VfsFs {
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
     fn iget(&self, ino: Ino, _gen: Gen) -> R<Attr> { self.getattr(ino) }
     fn trait_mutations(&self) -> bool { true }
+    /// The names of one file have an inode each here; all show that of the first one asked for.
+    fn stat_ino(&self, ino: Ino) -> u64 {
+        match self.path(ino).and_then(|p| self.st(&p)) { Ok(s) if s.nlink > 1 => self.first((s.dev, s.ino), ino).0, _ => ino.0 }
+    }
 }
 
 impl InodeOps for VfsFs {
@@ -206,26 +220,37 @@ impl InodeOps for VfsFs {
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let p = self.path(dir)?;
         let fd = real::open(self.pid, &p, O_DIRECTORY, 0).map_err(en)?;
-        let mut all: Vec<(Vec<u8>, DirKind)> = Vec::new();
+        let mut all: Vec<(Vec<u8>, DirKind, u64)> = Vec::new();
+        let dev = self.st(&p)?.dev;
         let mut buf = alloc::vec![0u8; 16384];
+        let mut bytes = 0;
         loop {
             let n = match real::getdents(self.pid, fd, &mut buf) { Ok(n) => n, Err(e) => { let _ = real::close(self.pid, fd); return Err(en(e)); } };
             if n == 0 { break; }
+            if sched::signal::fatal_signal_pending() { let _ = real::close(self.pid, fd); return Err(Errno(4)); } // EINTR
             let mut o = 0;
             while o + 19 <= n {
                 let reclen = u16::from_le_bytes([buf[o + 16], buf[o + 17]]) as usize;
-                if reclen == 0 || o + reclen > n { break; }
+                if reclen < 20 || o + reclen > n { break; }
                 let ty = buf[o + 18];
                 let nm = &buf[o + 19..o + reclen];
                 let nl = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
                 let kind = match ty { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
-                all.push((nm[..nl].to_vec(), kind));
+                // The other side may be a FUSE server that never ends, and this is kernel memory.
+                bytes += nl;
+                if all.len() >= 1_000_000 || bytes > 64 << 20 || all.try_reserve(1).is_err() {
+                    let _ = real::close(self.pid, fd);
+                    return Err(ENOMEM);
+                }
+                all.push((nm[..nl].to_vec(), kind, u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())));
                 o += reclen;
             }
         }
         let _ = real::close(self.pid, fd);
-        for (i, (name, kind)) in all.iter().enumerate().skip(cookie as usize) {
-            let ino = self.ino_of(&join(&p, name));
+        for (i, (name, kind, real)) in all.iter().enumerate().skip(cookie as usize) {
+            let mut ino = self.ino_of(&join(&p, name));
+            // As `stat_ino`.
+            if *kind != DirKind::Dir && *real != 0 { ino = self.first((dev, *real), ino); }
             if !sink.push(name, ino, *kind, i as u64 + 1, None) { break; }
         }
         Ok(())
@@ -235,22 +260,44 @@ impl InodeOps for VfsFs {
         out.extend_from_slice(&t);
         Ok(())
     }
-    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, _cx: &Cx) -> R<Entry> {
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         let p = join(&self.path(dir)?, name);
-        let perm = mode & 0o7777;
+        // The overlay has settled the mode (umask, default ACL); a request's umask is only here when somebody else asks.
+        let (m, umask) = xattr::unpack_create_mode(mode as u64);
+        let perm = (m & !umask) as u32;
+        let fixed = matches!(n, NewNode::Symlink(_) | NewNode::Whiteout);
+        // The mknod(2) check lives in the system call, which a copy-up does not pass: without this a user's own overlay
+        // would copy a root-only device node of a lower layer into a node the user owns.
+        if matches!(n, NewNode::Chr(d) if d != 0) || matches!(n, NewNode::Blk(_)) {
+            if !super::may_mknod(self.pid) { return Err(EPERM); }
+        }
+        // The object is the caller's from the start, so the mounter needs no CAP_CHOWN, and no owner is given afterwards to
+        // whatever has the name by then.
+        let own = real::ids(self.pid) == (cx.fsuid, cx.fsgid);
+        let creator = if own { None } else { Some(super::Creator::new(self.pid, cx.fsuid, cx.fsgid).map_err(en)?) };
+        let pid = creator.as_ref().map_or(self.pid, |c| c.pid());
         match n {
             NewNode::Reg => {
-                let fd = real::open(self.pid, &p, O_ACCMODE & 1 | O_CREAT | O_EXCL, perm).map_err(en)?;
-                let _ = real::close(self.pid, fd);
+                let fd = real::open(pid, &p, O_ACCMODE & 1 | O_CREAT | O_EXCL, perm).map_err(en)?;
+                let _ = real::close(pid, fd);
             }
-            NewNode::Dir => real::mkdir(self.pid, &p, perm).map_err(en)?,
-            NewNode::Symlink(t) => real::symlink(self.pid, t, &p).map_err(en)?,
-            NewNode::Chr(d) => real::mknod_dev(self.pid, &p, S_IFCHR | perm, d).map_err(en)?,
-            NewNode::Whiteout => real::mknod_dev(self.pid, &p, S_IFCHR, 0).map_err(en)?,
-            NewNode::Blk(d) => real::mknod_dev(self.pid, &p, S_IFBLK | perm, d).map_err(en)?,
-            NewNode::Fifo => real::mknod_dev(self.pid, &p, S_IFIFO | perm, 0).map_err(en)?,
-            NewNode::Sock => real::mknod_dev(self.pid, &p, S_IFSOCK | perm, 0).map_err(en)?,
+            NewNode::Dir => real::mkdir(pid, &p, perm).map_err(en)?,
+            NewNode::Symlink(t) => real::symlink(pid, t, &p).map_err(en)?,
+            NewNode::Chr(d) => real::mknod_dev(pid, &p, S_IFCHR | perm, d).map_err(en)?,
+            NewNode::Whiteout => real::mknod_dev(pid, &p, S_IFCHR, 0).map_err(en)?,
+            NewNode::Blk(d) => real::mknod_dev(pid, &p, S_IFBLK | perm, d).map_err(en)?,
+            NewNode::Fifo => real::mknod_dev(pid, &p, S_IFIFO | perm, 0).map_err(en)?,
+            NewNode::Sock => real::mknod_dev(pid, &p, S_IFSOCK | perm, 0).map_err(en)?,
             NewNode::Tmpfile => return Err(EOPNOTSUPP),
+        }
+        let e = self.entry(&p)?;
+        if fixed || e.attr.mode & 0o7777 == perm { return Ok(e); }
+        // The VFS takes the calling thread's umask off for a device, FIFO or socket (Linux: the mode is the overlay's to say).
+        // As its owner: the mounter may have no right to change the mode of somebody else's object.
+        if let Err(x) = real::chmod(pid, &p, perm) {
+            let _ = if e.attr.is_dir() { real::rmdir(self.pid, &p) } else { real::unlink(self.pid, &p) };
+            self.forget(&p);
+            return Err(en(x));
         }
         self.entry(&p)
     }

@@ -20,3 +20,6 @@ vfs-server = { path = "../vfs" }
 fscore = { path = "../fscore", features = ["kernel", "kstore"] }
 xattr   = { path = "../xattr" }
 fscrc = { path = "../../lib/fscrc", features = ["kernel"] }
+
+[dev-dependencies]
+overlay-server = { path = "../overlay" }

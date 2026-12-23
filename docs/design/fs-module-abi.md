@@ -177,6 +177,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 |---|---|
 | `kapi_kstore_ops()` | `KStoreOps`, a size-prefixed table over `fscore::kstore::KSTORE` (the page cache: pin/fill/dirty/writeback/invalidate/truncate). `kmod_fs::kstore::ModKStore` is a `fscore::filemap::PageStore` over it, so `filemap::Fm` runs unchanged in a module. `fscore::filemap` now builds without the `kernel` feature (it never needed `ipc`) |
 | `kapi_copy_raw` | `sched::uaccess::copy_raw` (bytes NOT copied; user or kernel pointers) |
+| `kapi_fs_wait_killable(cond, ctx)`, `kapi_fs_wait_wake`, `kapi_fs_dying` | sleep until `cond` holds or a signal is pending that the thread will die of, for sleeping locks inside a module (the caller is in `KStoreOps::critical`); the overlay's `Waits` |
 | `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns` |
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
@@ -237,12 +238,16 @@ the one overlay-server symbol the kernel always links), resolves every layer pat
 adapter, and pins the layer ports. For `=m` it then **stages** the resolved layers (`OVL_STAGE`, token = the `ovl.stage=N` parameter of the
 `FsContext`) and calls the module type's `get_tree` through `ModType`. Three kapis carry the stage:
 
-* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro and the mounter `Cx`.
+* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro, the mounter `Cx`, and appended `redir` and `flags`
+  (`OVL_F_VOLATILE`, `OVL_F_METACOPY`).
 * `kapi_ovl_stage_layer(token, idx, &KLayer)`: takes layer `idx` once (`idx >= nlayers` = the workdir layer). A `KLayer` is the **reverse** of
   a module superblock: the kernel's `Arc<dyn Fs>` of the layer is boxed behind the same `kmod_fs::shim::OPS` table a module would export, so the
   module wraps it in the existing `ModFs` adapter and gets an `Arc<dyn Fs>` back. `fs_id` identifies the underlying object (`sb` = 0 repeats an
   earlier layer's file system), which keeps `Arc::ptr_eq` (samefs, work-on-upper check) true. The layer's page-cache `read` and dentry `notify`
   closures cross as `extern "C"` callbacks plus a `release(ctx)`.
+  `by_path` (the former padding, 0 before) says that an open file of the layer is read by its handle (`Layer::read_open`).
+  `run_as(ctx, f, arg)` and `run_always` are appended to `KLayer`: the kernel runs `f(arg)` with the mounter's credential
+  (`fscore::stack::RunAs`). An older module does not see them and leaves only its calls without a `Cx` with the caller's credential.
 * `kapi_serve_pc_inval(sb, ino, off, len)`: the overlay's own page-cache invalidation (`OvlFs::set_inval_sb`, armed in `bind_kernel_serve`).
 
 `umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EBUSY while any overlay is mounted (the module's
@@ -267,6 +272,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 **msync(MS_ASYNC) write-back (lane fusemsync, appended after the v6 slots).** `flush_pages(sb, ino)` is appended after `writeback` (slot 62) and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.
 
 **Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots.
+
+**Shown inode number (appended after `page_mkwrite`).** `stat_ino(sb, ino) -> st_ino` is `SuperOps::stat_ino`: a filesystem whose nodes share an inode number (the names of a lower hard link in an overlay) gives them numbers from `INO_ALIAS` (0xff << 56) on, and `Serve` asks for the number to show, for those only. It answers from memory; an empty slot shows the number itself.
 
 ## ABI v6 (lane fsabi6)
 

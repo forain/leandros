@@ -24,7 +24,9 @@ as an extra disk (run id `<caller>-f2fscr`). Every iteration:
             as long as its last fsync and all pattern; every rewritten block
             a gen that was written there and not older than the last fsynced
             one; every fsynced new file present (unless unlinked later) and
-            whole; every r<k> a whole version; then umount and fsck again
+            whole; every r<k> a whole version; the directory and the file that
+            are exchanged (RENAME_EXCHANGE) each at one of the two names, as after
+            an exchange not older than the last fsynced one; then umount and fsck again
             with --strict-leaks.
 Exit 0 iff every iteration passes.
 
@@ -154,6 +156,15 @@ def selftest():
     c.parse("\n".join(f"N {i} 8" for i in range(0, 100) if i != 58))
     c.finish()
     assert c.lost_n == [58] and 26 in c.unlinked and 66 in c.unlinked and 67 not in c.unlinked, (c.lost_n, sorted(c.unlinked))
+    # exchanges: 3 made, 2 fsynced: after 2 (directory at p0) or 3 (file at p0), never half of one
+    c = Claims()
+    c.parse("SETUP\nY 1\nY 2\nX 2\nY 3\n")
+    assert not c.check("SX 1 2\n") and not c.check("SX 2 1\n") and c.check("SX 2 2\n") and c.check("SX 0 1\n")
+    c.parse("X 3\nA 0 8\n")
+    assert c.check("SA 0 8\nSX 1 2\n") and not c.check("SA 0 8\nSX 2 1\n")
+    c = Claims()
+    c.parse("SETUP\nY 1\nX 1\n")  # the line of a second exchange may have been lost with the kill
+    assert not c.check("SX 1 2\n")
     print("selftest: PASS")
 
 
@@ -173,6 +184,9 @@ class Claims:
         self.setup = False
         self.lost_n = []       # ids between the first and last N line whose N line never arrived
         self.inferred_u = 0    # fsynced new files taken as unlinked: their U line was lost
+        self.x_made = 0        # newest exchange announced
+        self.x_sync = 0        # newest exchange fsynced
+        self.x_last = False    # its line is the last one that arrived
 
     def finish(self):
         """Claim lines can be lost on the console (lane f2fsmiss: "N 58" and "U 26" absent from the raw
@@ -191,7 +205,7 @@ class Claims:
 
     def parse(self, text):
         for raw in text.splitlines():
-            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
+            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|X|Y|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
             if not m:
                 continue
             tag, rest = m.group(1), m.group(2).split()
@@ -199,8 +213,13 @@ class Claims:
                 v = [int(x) for x in rest]
             except ValueError:
                 continue
+            self.x_last = tag == "X"
             if tag == "SETUP":
                 self.setup = True
+            elif tag in ("X", "Y") and len(v) == 1:
+                self.x_made = max(self.x_made, v[0])
+                if tag == "X":
+                    self.x_sync = max(self.x_sync, v[0])
             elif tag == "A" and len(v) == 2:
                 self.a[v[0]] = max(self.a.get(v[0], 0), v[1])
             elif tag in ("W", "Z") and len(v) == 4:
@@ -275,6 +294,13 @@ class Claims:
                     errs.append(f"n{i}: content wrong (size {size})")
                 elif i in self.n and size != self.n[i]:
                     errs.append(f"n{i}: size {size} != fsynced {self.n[i]}")
+            elif tag == "SX" and (self.setup or self.x_made):
+                newest = self.x_made + self.x_last  # the line of one more may have been lost with the kill
+                state = {(1, 2): 0, (2, 1): 1}.get(tuple(v))
+                if state is None:
+                    errs.append(f"exchanged pair: not one directory and one file ({v})")
+                elif not any(n % 2 == state for n in range(self.x_sync, newest + 1)):
+                    errs.append(f"exchanged pair: {v}, but exchange {self.x_sync} was fsynced and {newest} is the newest")
             elif tag in ("SR", "SR_BAD"):
                 k, size, g = v
                 if tag == "SR_BAD" or self.t.get((k, g)) != size:

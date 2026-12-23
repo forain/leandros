@@ -364,9 +364,10 @@ impl Serve {
                 self.dir_wx(c, op)?;
                 self.dir_wx(c, np)?;
                 let sdir = src.v.attr.is_dir();
-                if (ow.trailing || nw.trailing) && !sdir { return Err(Wr::E(ENOTDIR)); }
+                if !sdir && (ow.trailing || (nw.trailing && !ex)) { return Err(Wr::E(ENOTDIR)); }
                 match &dst {
                     None if ex => return Err(Wr::E(ENOENT)),
+                    Some(d) if ex && nw.trailing && !d.v.attr.is_dir() => return Err(Wr::E(ENOTDIR)),
                     Some(_) if nore => return Err(Wr::E(EEXIST)),
                     Some(d) if !ex => {
                         let ddir = d.v.attr.is_dir();
@@ -385,11 +386,10 @@ impl Serve {
                         if ow.chain.contains(&d.ino) { return Err(Wr::E(if ex { EINVAL } else { ENOTEMPTY })); }
                     }
                 }
+                // Each file against the directory it leaves, not the one it moves into (Linux `may_delete`).
                 if xattr::sticky_denies_c(&fm(&op.v), &fm(&src.v), c) { return Err(Wr::E(EPERM)); }
                 if let Some(d) = &dst {
                     if xattr::sticky_denies_c(&fm(&np.v), &fm(&d.v), c) { return Err(Wr::E(EPERM)); }
-                    if ex && xattr::sticky_denies_c(&fm(&np.v), &fm(&src.v), c) { return Err(Wr::E(EPERM)); }
-                    if ex && xattr::sticky_denies_c(&fm(&op.v), &fm(&d.v), c) { return Err(Wr::E(EPERM)); }
                 }
                 // Moving a directory to another parent rewrites its `..`: it needs write permission itself.
                 if op.ino != np.ino {

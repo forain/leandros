@@ -4019,6 +4019,15 @@ pub fn path_on_nosuid_mount(path: &[u8]) -> bool {
     best.map_or(false, |(_, n)| n)
 }
 
+/// Is the file system backing path `path` lives on mounted read-only? (The flags of the mount of a namespace the path was
+/// reached through are the caller's to ask for.)
+pub fn path_on_rdonly_mount(path: &[u8]) -> bool {
+    if tmpfs_path(path).is_some() { return false; }
+    let m = MOUNTS.lock();
+    m.iter().filter(|e| e.in_use && (e.prefix == "/" || path.strip_prefix(e.prefix.as_bytes()).map_or(false, |r| r.is_empty() || r[0] == b'/')))
+        .max_by_key(|e| e.prefix.len()).map_or(false, |e| e.rdonly)
+}
+
 // Mount flags of the built-in tmpfs roots (TMPFS_ROOTS order), as the
 // mount(2) MS_* bits. The roots exist from boot, so `mount -t tmpfs -o ...`
 // onto one, or a remount of it, only sets these (the contents stay).
@@ -6351,13 +6360,15 @@ pub fn link_follow_check(dir: &[u8], link: &[u8]) -> Result<(), i32> {
     if xattr::follow_denied(&d, l.uid, &cred_of(sched::current_pid())) { Err(-13) } else { Ok(()) }
 }
 
-/// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
+/// Identity (`st_dev`, `node_ino`) of backing path `root`, `None` when it cannot be stat'ed.
 fn stat_id_of(root: &[u8]) -> Option<(u64, u64)> {
     let mut p = root.to_vec();
     p.push(0);
     let mut buf = [0u8; 256];
     let r = handle_stat(p.as_ptr() as usize, buf.as_mut_ptr() as usize);
-    if reply_val(&r) < 0 { None } else { Some(read_stat_id(buf.as_ptr() as usize)) }
+    if reply_val(&r) < 0 { return None; }
+    let (dev, ino) = read_stat_id(buf.as_ptr() as usize);
+    Some((dev, node_ino(root, ino)))
 }
 
 /// mntiso-bindpin (D5): a pinned bind root must still be the object that was
@@ -6651,7 +6662,13 @@ fn inotify_arg(msg: &Message, n: usize) -> Option<Vec<u8>> {
     Some(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)).to_vec())
 }
 
-/// Inode identity of an existing path: `(st_dev, st_ino)`, link count, kind.
+/// The number that identifies the object at `path` (last link not followed) whose `st_ino` is `ino`: the same but for a file whose
+/// `st_ino` changes while it lives (a lower hard link of an overlay, at copy-up).
+fn node_ino(path: &[u8], ino: u64) -> u64 {
+    find_mount_port(path).and_then(fscore::serve::get).map_or(ino, |sv| sv.node_of_path(&FSCORE_HOST, path, ino))
+}
+
+/// Inode identity of an existing path: `(st_dev, st_ino)` (see `node_ino`), link count, kind.
 struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool }
 
 #[cfg(target_arch = "x86_64")]
@@ -6681,7 +6698,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
     let nlink = rd64(ST_NLINK_OFF);
     #[cfg(target_arch = "aarch64")]
     let nlink = unsafe { ((st.as_ptr() as usize + ST_NLINK_OFF) as *const u32).read_unaligned() } as u64;
-    Some(InoIdent { id: (rd64(0), rd64(8)), nlink, isdir: mode & 0o170000 == 0o040000 })
+    Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000 })
 }
 
 fn inotify_kind(path: &[u8]) -> Option<bool> { inotify_ident(path).map(|i| i.isdir) }
@@ -6879,7 +6896,25 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let dst = if looked { new.as_deref().and_then(inotify_ident) } else { None };
             let r = dispatch_inner(msg, pid, h);
             if let (Some(o), Some(n)) = (old, new) {
-                if o != n && reply_val(&r) >= 0 {
+                let ex = arg(msg, 2) as usize & RENAME_EXCHANGE != 0;
+                if ex {
+                    // Linux tells of two moves; nothing is replaced. Two names of one file: nothing happened.
+                    let same = matches!((&src, &dst), (Some(a), Some(b)) if a.id == b.id);
+                    if o != n && reply_val(&r) >= 0 && !same {
+                        for (from, to, it) in [(&o, &n, &src), (&n, &o, &dst)] {
+                            let Some(it) = it else { continue };
+                            let dir = if it.isdir { IN_ISDIR } else { 0 };
+                            let cookie = new_cookie();
+                            if let (Some((fp, fname)), Some((tp, tname))) = (inotify_split(from), inotify_split(to)) {
+                                dirent(fp, fname, IN_MOVED_FROM | dir, cookie);
+                                dirent(tp, tname, IN_MOVED_TO | dir, cookie);
+                                fan_rename(from, to, it.isdir);
+                            }
+                            dirent_id(from, b"", IN_MOVE_SELF | dir, 0, Some(it.id));
+                        }
+                        renamed(&o, &n, true);
+                    }
+                } else if o != n && reply_val(&r) >= 0 {
                     if let Some(si) = src {
                         let isdir = si.isdir;
                         let cookie = new_cookie();
@@ -6894,7 +6929,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         }
                         dirent_id(&o, b"", IN_MOVE_SELF | dir, 0, Some(si.id));
                     }
-                    renamed(&o, &n);
+                    renamed(&o, &n, false);
                 }
             }
             r
@@ -14094,7 +14129,8 @@ fn mounted_stat(port: u32, file_id: u32) -> Option<(u64, u64)> {
     let r = call_port(port, proxy);
     if reply_val(&r) != 0 { return None; }
     // st_ino at 8 and st_size at 48 on both ABIs.
-    Some((u64::from_le_bytes(st[8..16].try_into().unwrap()), u64::from_le_bytes(st[48..56].try_into().unwrap())))
+    let node = fscore::serve::get(port).and_then(|sv| sv.node_of_file(file_id as u64));
+    Some((node.unwrap_or(u64::from_le_bytes(st[8..16].try_into().unwrap())), u64::from_le_bytes(st[48..56].try_into().unwrap())))
 }
 
 /// What `copy_file_range(2)` needs to know about an open descriptor (see `fscore::range`).
@@ -14148,6 +14184,7 @@ fn mounted_iflags(port: u32, file_id: u32) -> u32 {
 }
 
 fn mounted_ino(port: u32, file_id: u32) -> Option<u64> {
+    if let Some(sv) = fscore::serve::get(port) { return sv.node_of_file(file_id as u64); }
     let mut st = [0u8; 160];
     let mut proxy = Message::empty();
     proxy.tag = VFS_FSTAT;
@@ -17396,6 +17433,9 @@ pub fn sync_port(port: u32) -> i64 {
     reply_val(&call_port(port, m))
 }
 
+/// renameat2(2): the two names change places.
+const RENAME_EXCHANGE: usize = 2;
+
 // NOTE — every handler below asks `tmpfs_path()` *before* `find_mount_port()`.
 // See the comment on `tmpfs_path` for why the reverse order silently routed
 // all of /tmp's mutating operations at the pivoted-root F2FS mount.
@@ -17421,7 +17461,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
                     proxy.data[8..16].copy_from_slice(&(new_ptr as u64).to_le_bytes());
                     proxy.data[16..24].copy_from_slice(&(flags as u64).to_le_bytes());
                     // A socket node this rename replaces loses its last name: its listener binding goes with it.
-                    let doomed = mounted_sock_last_link(op, &nbuf[..nlen]);
+                    let doomed = if flags & RENAME_EXCHANGE != 0 { None } else { mounted_sock_last_link(op, &nbuf[..nlen]) };
                     let r = call_port(op, proxy);
                     if let (true, Some(ino)) = (reply_val(&r) >= 0, doomed) { mounted_sock_forget(op, ino); }
                     r
@@ -18925,7 +18965,7 @@ fn tmp_kill_setid(tmp: &mut TmpPool, idx: usize, cred: &xattr::Cred) {
 
 /// Window in which the calling thread's VFS calls run as host root: the kernel's own open of an exec target
 /// (Linux `open_exec` needs only execute permission). Callers have already checked the path and the inode.
-pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
+pub fn root_cred_guard() -> ovl::Guard { ovl::enter_root() }
 
 /// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
 /// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an

@@ -240,8 +240,8 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
   There is no FICLONE/copy_file_range on f2fs (never was; ENOTTY/handled by the kernel as read+write).
 * **Lane-18 leftovers fixed**: `Serve::set_ro` (remount ro->rw clears the cached RDONLY, ns_gen bumped; `remount_by_port`
   calls `fsimpl::remounted`); mmap writeback (`writepages`) drops `Serve`'s attribute cache for the inode.
-* **Not done / open**: `open_paths`/`FD_PATH` text now comes from `Serve`; `RENAME_EXCHANGE`
-  and `RENAME_WHITEOUT` are EINVAL (as the old handler); the old handlers (`resolve_path_ex`, `handle_*`, `pc_*`) are
+* **Not done / open**: `open_paths`/`FD_PATH` text now comes from `Serve`; `RENAME_WHITEOUT`
+  is EINVAL (`RENAME_EXCHANGE` is there since December 2026); the old handlers (`resolve_path_ex`, `handle_*`, `pc_*`) are
   deleted only when the knob is the default; the background flusher and `sync(2)` still use `pc_flush_dirty` (no errseq);
   `Mapping` entries are dropped at the last release only when they never saw an error.
   `fsx`-style coverage: `f2fstest fsx DIR [OPS [SEED]]` (random write/read/truncate/mmap read/mmap write+msync/fsync/reopen

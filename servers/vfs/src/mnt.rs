@@ -480,6 +480,34 @@ pub fn bind(ns: NsId, src: &[u8], dst: &[u8], rec: bool) -> Result<u32, i32> {
     Ok(top_id)
 }
 
+/// The mount namespace path `src` lies on and the rest of the path below that
+/// mount's root, when it may be cloned (all below it as well when `rec`): an
+/// unbindable mount, and one with locked children below `src` when they would
+/// stay behind, is EINVAL.
+fn clone_source<'a>(t: &[Mnt], src: &'a [u8], rec: bool) -> Result<(usize, &'a [u8]), i32> {
+    let (si, soff) = walk_idx(t, src).ok_or(-2)?;
+    // A source spelled with a trailing slash (`/oldroot/`, bwrap's `--ro-bind / /`)
+    // names the mount root itself: the children keep their mountpoints.
+    let mut sub: &[u8] = &src[soff..];
+    while sub.last() == Some(&b'/') { sub = &sub[..sub.len() - 1]; }
+    if t[si].unbindable { return Err(-22); }
+    let sid = t[si].id;
+    let in_sub = |mp: &[u8]| sub.is_empty() || (mp != b"/" && under(mp, sub));
+    if !rec && t.iter().any(|c| c.parent == sid && c.locked & LOCK_MNT != 0 && in_sub(&c.mp)) { return Err(-22); }
+    Ok((si, sub))
+}
+
+/// Linux `clone_private_mount`, for a stacking file system's layer directory
+/// at namespace path `src`: (id and flags of the mount it lies on, its backing
+/// path). EINVAL when that mount may not be cloned alone.
+pub fn private_clone(ns: NsId, src: &[u8]) -> Result<(u32, u8, Vec<u8>), i32> {
+    let g = NS.lock();
+    let t = &g.get(&ns).ok_or(-22)?.mnts;
+    let (si, sub) = clone_source(t, src, false)?;
+    let m = &t[si];
+    Ok((m.id, m.flags, join(&m.root, sub)))
+}
+
 /// Copy the mount tree rooted at namespace path `src` (all of it when `rec`,
 /// only the top mount otherwise). The returned vector starts with the new top
 /// mount, detached (`parent == 0`, `mp == "/"`, not locked); the caller
@@ -487,16 +515,9 @@ pub fn bind(ns: NsId, src: &[u8], dst: &[u8], rec: bool) -> Result<u32, i32> {
 /// tree with locked children is EINVAL (it would expose what the locks
 /// cover); an unbindable source is EINVAL.
 fn clone_subtree(t: &[Mnt], src: &[u8], rec: bool) -> Result<Vec<Mnt>, i32> {
-    let (si, soff) = walk_idx(t, src).ok_or(-2)?;
-    // A source spelled with a trailing slash (`/oldroot/`, bwrap's `--ro-bind / /`)
-    // names the mount root itself: the children keep their mountpoints.
-    let mut sub: &[u8] = &src[soff..];
-    while sub.last() == Some(&b'/') { sub = &sub[..sub.len() - 1]; }
+    let (si, sub) = clone_source(t, src, rec)?;
     let sm = &t[si];
-    if sm.unbindable { return Err(-22); }
     let sid = sm.id;
-    let in_sub = |mp: &[u8]| sub.is_empty() || (mp != b"/" && under(mp, sub));
-    if !rec && t.iter().any(|c| c.parent == sid && c.locked & LOCK_MNT != 0 && in_sub(&c.mp)) { return Err(-22); }
     let mut top = sm.clone();
     top.id = alloc_mnt_id();
     top.parent = 0;
@@ -1142,6 +1163,15 @@ pub fn sb_devs() -> Vec<u64> { SB.lock().iter().map(|e| e.dev).collect() }
 pub fn sb_dev_of_path(p: &[u8]) -> Option<u64> {
     SB.lock().iter().find(|e| p.starts_with(&e.root) && (p.len() == e.root.len() || p[e.root.len()] == b'/')).map(|e| e.dev)
 }
+/// Take a reference on the hidden superblock whose backing tree contains `p`; the caller gives it back with [`sb_put`].
+/// None: `p` is not in the hidden space, or that superblock is already gone.
+pub fn sb_get_of_path(p: &[u8]) -> Option<SbId> {
+    if !is_sb_path(p) { return None; }
+    let mut t = SB.lock();
+    let e = t.iter_mut().find(|e| p.starts_with(&e.root) && (p.len() == e.root.len() || p[e.root.len()] == b'/'))?;
+    e.refs += 1;
+    Some(e.id)
+}
 /// Does backing path `p` lie in the hidden superblock space?
 pub fn is_sb_path(p: &[u8]) -> bool { under(p, SB_ROOT) }
 
@@ -1262,6 +1292,8 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
     out.push(("copy_shape", ok && same && chk(b"/a/x", b"/over2/x")));
     out.push(("copy_sb_ref", sb_refs(sb1) == before.map(|b| b + 1)));
     out.push(("copy_locked", with_ns(dst, |n| n.mnts.iter().all(|m| m.locked & LOCK_MNT != 0)).unwrap_or(false)));
+    out.push(("private_clone", private_clone(ns, b"/x").map_or(false, |x| x.0 == 1 && x.2 == b"/x") && private_clone(ns, b"/").is_ok()));
+    out.push(("private_clone_locked", private_clone(dst, b"/") == Err(-22) && private_clone(dst, b"/x").is_ok()));
     release(dst);
     out.push(("release_sb_ref", sb_refs(sb1) == before));
     // registry

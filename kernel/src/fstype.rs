@@ -447,7 +447,8 @@ fn serve_mount_pinned(
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
     MOUNTS.lock().push(Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, _ty: ty.clone() }));
     ipc::port::register_kernel_handler(port, serve_dispatch);
-    vfs_server::register_mount(mp, port, devstr, ty.name());
+    // A mount on a hidden superblock root (an overlay of a mount namespace) has the device number its mount nodes print.
+    vfs_server::register_mount_dev(mp, port, devstr, ty.name(), vfs_server::mnt::sb_dev_of_path(mp.as_bytes()));
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
     if remote { start_remote_flusher(); }
@@ -602,6 +603,13 @@ pub fn serve_port_live(port: u32) -> bool {
 
 /// Run the rest of a lazy unmount, which may have to wait for a daemon, in a thread of its own. False: there is none.
 pub(crate) fn spawn_unmount(f: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn("fs-umount", move || masked(f)).is_some() }
+
+/// Does the Serve mount at `mp` have an open file or a mapping?
+pub fn serve_busy(mp: &str) -> bool {
+    crate::syscall::drain_map_holds();
+    let m = MOUNTS.lock().iter().find(|m| m.mp == mp).cloned();
+    m.map_or(false, |m| m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port))
+}
 
 /// Unmount the Serve mount at `mp`; false when none is mounted there.
 pub fn serve_unmount(mp: &str) -> bool {

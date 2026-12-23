@@ -9,13 +9,31 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget};
+use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget, RunAs};
 use fscore::*;
-use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO};
+use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO, OVL_F_METACOPY, OVL_F_VOLATILE};
+use kmod_fs::kstore::ModKStore;
 use kmod_fs::{shim, ModFs};
 use kmod_rt::{kerr, kinfo};
 
 kmod_rt::module! { name: "overlay", init: init, exit: exit, alias: ["fs overlay"] }
+
+/// The kernel's sleep and wake-up for the overlay's locks.
+struct KernelWaits(ModKStore);
+impl overlay_server::Waits for KernelWaits {
+    fn critical(&self, on: bool) { filemap::PageStore::critical(&self.0, on) }
+    fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool {
+        extern "C" fn ask(c: usize) -> u32 {
+            // SAFETY: `c` is the reference below, alive and used by this thread alone until the kernel returns.
+            let cond = unsafe { &mut *(c as *mut &mut dyn FnMut() -> bool) };
+            cond() as u32
+        }
+        let mut cond = cond;
+        unsafe { sys_fsk::kapi_fs_wait_killable(Some(ask), &mut cond as *mut &mut dyn FnMut() -> bool as usize) != 0 }
+    }
+    fn killed(&self) -> bool { unsafe { sys_fsk::kapi_fs_dying() != 0 } }
+    fn wake(&self) { unsafe { sys_fsk::kapi_fs_wait_wake() } }
+}
 
 struct OvlType;
 static TYPE: OvlType = OvlType;
@@ -45,6 +63,7 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
         if r < 0 { Err(Errno(-r as i32)) } else { Ok(r as usize) }
     });
     let c3 = ctx.clone();
+    let c4 = ctx.clone();
     let c2 = ctx;
     let notify: NotifyFn = Arc::new(move |i, n| match n {
         Some(n) => nt(c2.0, i, n.as_ptr(), n.len(), 1),
@@ -59,7 +78,14 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
         })),
         _ => None,
     };
-    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real })
+    // Likewise `run_as`. The closure crosses as a thin pointer to its fat one; the kernel calls it before `ra` returns.
+    extern "C" fn tramp(p: usize) { let f = unsafe { &mut *(p as *mut &mut dyn FnMut()) }; f() }
+    let has_run = k.size as usize >= core::mem::offset_of!(KLayer, by_path) + core::mem::size_of::<u32>();
+    let run_as = match k.run_as {
+        Some(ra) if has_run => Some(RunAs { run: Arc::new(move |mut f: &mut dyn FnMut()| ra(c4.0, tramp, &mut f as *mut &mut dyn FnMut() as usize)), always: k.run_always != 0 }),
+        _ => None,
+    };
+    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real, run_as, by_path: has_run && k.by_path != 0 })
 }
 
 impl FsType for OvlType {
@@ -82,6 +108,9 @@ impl FsType for OvlType {
         }?;
         // `st.redir` is 0 from an older kernel (its shorter struct never writes it): default follow, never create. See KOvlStage.
         if st.redir & 8 != 0 { built.set_redirect(st.redir & 1 != 0, st.redir & 2 != 0); }
+        built.set_waits(Arc::new(KernelWaits(ModKStore::from_kernel())));
+        if st.flags & OVL_F_METACOPY != 0 { built.set_metacopy(true); }
+        if st.flags & OVL_F_VOLATILE != 0 { built.set_volatile()?; }
         built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
         Ok(built)
     }

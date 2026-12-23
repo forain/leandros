@@ -71,7 +71,8 @@ slot 62 flush_pages fn(usize, u64) offset 504
 slot 63 finish fn(usize) -> i32 offset 512
 slot 64 page_mkwrite fn(usize, u64, u64) -> i32 offset 520
 slot 65 umount_begin fn(usize) offset 528
-KFsOps size 536
+slot 66 stat_ino fn(usize, u64) -> u64 offset 536
+KFsOps size 544
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120
@@ -225,7 +226,7 @@ KChrFd size 16
 KChrFd.open_id 0
 KChrFd._pad 4
 KChrFd.ctx 8
-KLayer size 80
+KLayer size 96
 KLayer.size 0
 KLayer.port 4
 KLayer.ops 8
@@ -237,7 +238,9 @@ KLayer.read 48
 KLayer.notify 56
 KLayer.release 64
 KLayer.real 72
-KOvlStage size 192
+KLayer.run_as 80
+KLayer.run_always 88
+KOvlStage size 200
 KOvlStage.size 0
 KOvlStage.nlayers 4
 KOvlStage.has_upper 8
@@ -245,6 +248,8 @@ KOvlStage.has_work 12
 KOvlStage.userxattr 16
 KOvlStage.want_ro 20
 KOvlStage.cx 24
+KOvlStage.redir 184
+KOvlStage.flags 192
 KPostAttrs size 280
 KPostAttrs.size 0
 KPostAttrs.valid 4

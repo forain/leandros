@@ -5364,7 +5364,7 @@ fn sys_fsync(fd: usize, kind: u64) -> isize {
         // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
         if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
             if let Some((port, _)) = file.mounted() {
-                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.port == port && !m.volatile_).map_or(Vec::new(), |m| m.layers.clone());
                 ports.sort_unstable();
                 ports.dedup();
                 for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
@@ -11895,9 +11895,31 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
 
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
 
-/// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
-/// registered for the generic (VFS path) layer adapter.
-static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, u32, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+/// A mounted overlay.
+struct OvlMnt {
+    /// Mount point (backing path; a hidden superblock root for a mount made in a mount namespace).
+    mp: &'static str,
+    port: u32,
+    /// Ports of the layer mounts it pins.
+    layers: Vec<u32>,
+    /// Mount id of the credential registered for the layer accesses (`vfs::ovl::register`).
+    mid: u32,
+    /// Hidden superblocks (a namespace's tmpfs) its layers live on, one reference each.
+    sbs: Vec<vfs::mnt::SbId>,
+    /// `volatile`: syncfs does not reach the layers.
+    volatile_: bool,
+    /// 1 + that of the deepest layer (Linux `s_stack_depth`; `vfs::ovl::MAX_DEPTH`).
+    depth: u8,
+}
+impl OvlMnt {
+    /// The overlay is gone: give back what it held. Not under the `OVL_MOUNTS` lock.
+    fn release(self) {
+        for p in self.layers { fscore::stack::unpin_port(p); }
+        vfs::ovl::unregister(self.mid);
+        for sb in self.sbs { vfs::mnt::sb_put(sb); }
+    }
+}
+static OVL_MOUNTS: spin::Mutex<Vec<OvlMnt>> = spin::Mutex::new(Vec::new());
 static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
@@ -11912,10 +11934,49 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     o
 }
 
+/// How many overlays the mount served on `port` is made of: 0 when it is none. As on Linux a FUSE mount counts as 0, whatever
+/// its daemon reads from: the daemon's calls run in its own threads.
+fn ovl_depth(port: u32) -> u8 {
+    if !fscore::serve::get(port).is_some_and(|s| s.info.name == "overlay") { return 0; }
+    OVL_MOUNTS.lock().iter().find(|m| m.port == port).map_or(vfs::ovl::MAX_DEPTH, |m| m.depth)
+}
+
+/// The mount a layer directory `kp` lies on.
+struct OvlLayerMnt {
+    /// Its id, to compare two layers by.
+    id: u32,
+    rdonly: bool,
+}
+
+/// Linux `clone_private_mount` of a layer directory: EINVAL when the mount it lies on is unbindable, is not one of the
+/// caller's namespace, or has locked children below the directory. Its nosuid, nodev and noexec are, as on Linux, not
+/// those of the overlay: that has the flags of its own mount, and `nodev` always when a user namespace mounted it.
+fn ovl_layer_mnt(kp: &KPath) -> Result<OvlLayerMnt, isize> {
+    let fs_ro = vfs::path_on_rdonly_mount(kp.bytes());
+    let mns = sched::current_mntns();
+    let (id, flags) = if mns == 0 {
+        vfs::alias::mount_at(kp.ns_bytes()).unwrap_or((0, 0))
+    } else {
+        let mut m = vfs::mnt::private_clone(mns, kp.ns_bytes()).map_err(|e| e as isize)?;
+        if m.2 != kp.bytes() {
+            // Reached through a link of /proc: the mount is the one the directory has a name on in this namespace.
+            let p = vfs::mnt::reverse(mns, kp.bytes(), 0).ok_or(-22isize)?;
+            m = vfs::mnt::private_clone(mns, &p).map_err(|e| e as isize)?;
+            if m.2 != kp.bytes() { return Err(-22); }
+        }
+        (m.0, m.1)
+    };
+    Ok(OvlLayerMnt { id, rdonly: fs_ro || flags & vfs::mnt::MNT_RDONLY != 0 })
+}
+
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
-/// goes through the generic `VfsFs` adapter over the VFS path operations. Err = errno.
-fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
+/// goes through the generic `VfsFs` adapter over the VFS path operations, and so does every layer unless `direct`:
+/// the trait calls of a layer check no permissions, so only a mounter that passes every check anyway may use them. A layer
+/// on an overlay always goes through the adapter, whose numbers and calls are independent of the overlay below.
+/// Err = errno.
+fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>, run: &fscore::stack::RunAsFn, direct: bool) -> Result<(fscore::stack::Layer, Vec<u8>, OvlLayerMnt), isize> {
+    let in_ns = sched::current_mntns() != 0;
     let mut abs: Vec<u8> = Vec::new();
     if !path.starts_with('/') {
         match sched::current_cwd_arc() { Some(c) => abs.extend_from_slice(&c), None => abs.push(b'/') }
@@ -11924,10 +11985,13 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
     abs.extend_from_slice(path.as_bytes());
     let mut hops = 0;
     loop {
-        let kp = KPath::from_ns(ovl_normalize(&abs))?;
+        // In a mount namespace links are followed in its own path space first (what the link says there is not a backing
+        // path); the walk below then meets none.
+        let kp = ns_follow_links(KPath::from_ns(ovl_normalize(&abs))?)?;
+        let mut mnt = ovl_layer_mnt(&kp)?;
         let bp = kp.bytes().to_vec();
         let (port, plen) = vfs::route_port_of(&bp).unwrap_or((0, 0));
-        let Some(sv) = fscore::serve::get(port) else {
+        let Some(sv) = fscore::serve::get(port).filter(|s| direct && s.info.name != "overlay") else {
             // Not an fscore mount: the generic VFS-path adapter, with the same symlink following (`ovl.vfsfs=0` on the
             // kernel command line refuses it, as before lane ovl2).
             if crate::boot_cmdline().map_or(false, |c| c.split_whitespace().any(|w| w == "ovl.vfsfs=0")) { return Err(-22); }
@@ -11937,7 +12001,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                 let a = fscore::InodeOps::getattr(&**ad, ino).map_err(|e| e.neg() as isize)?;
                 if a.kind() == fscore::S_IFLNK {
                     hops += 1;
-                    if hops > 40 { return Err(-40); }
+                    if hops > 40 || in_ns { return Err(-40); } // in_ns: a link put there since the resolution above
                     let cut = cur.iter().rposition(|&c| c == b'/').unwrap_or(0).max(1);
                     vfs::link_follow_check(&cur[..cut], &cur).map_err(|e| e as isize)?;
                     let mut t = Vec::new();
@@ -11949,7 +12013,9 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                         d
                     };
                     n = ovl_normalize(&n);
-                    cur = KPath::from_ns(n)?.bytes().to_vec();
+                    let kp = KPath::from_ns(n)?;
+                    mnt = ovl_layer_mnt(&kp)?;
+                    cur = kp.bytes().to_vec();
                     continue;
                 }
                 if !a.is_dir() { return Err(-20); }
@@ -11967,8 +12033,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                         _ => None,
                     }
                 });
-                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real) };
-                return Ok((layer, cur));
+                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real), run_as: None, by_path: true };
+                return Ok((layer, cur, mnt));
             }
         };
         // Walk the components below the mount, following symlinks inside it (an absolute target restarts the resolution).
@@ -11982,7 +12048,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             let e = sv.fs.lookup(cur, &comp, cx).map_err(|e| e.neg() as isize)?;
             if e.attr.kind() == fscore::S_IFLNK {
                 hops += 1;
-                if hops > 40 { return Err(-40); }
+                if hops > 40 || in_ns { return Err(-40); }
                 if pending.is_empty() {
                     let d = sv.fs.getattr(cur).map_err(|e| e.neg() as isize)?;
                     let d = xattr::FileMeta { mode: d.mode as u16, uid: d.uid, gid: d.gid };
@@ -12017,48 +12083,126 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             let sv4 = sv.clone();
             Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real }, bp));
+        let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: fscore::fast::remote(port) });
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: false }, bp, mnt));
     }
 }
 
-/// mount -t overlay. With `upperdir`/`workdir` the overlay is writable (copy-up, whiteouts, dirops); layers may be on
-/// any mounted file system. Without an upper layer, or with `ro`, it is read-only.
+/// A killable wait on `q`: until `cond()` (true), or a signal the thread will die of is pending (false).
+pub(crate) fn ovl_wait(q: &sched::ksync::KWaitQueue, mut cond: impl FnMut() -> bool) -> bool {
+    let mut ok = false;
+    q.wait_event_killable_deadline(|| { ok = cond(); ok || sched::signal::ending_signal_pending() }, u64::MAX);
+    ok
+}
+
+/// Sleeping and waking for the overlay's own locks (=m: `kapi_fs_wait_killable`, `kapi_fs_wait_wake`).
+#[cfg(feature = "drv-overlay-fs")]
+struct OvlWaits;
+#[cfg(feature = "drv-overlay-fs")]
+static OVL_WAITQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+#[cfg(feature = "drv-overlay-fs")]
+impl overlay_server::Waits for OvlWaits {
+    fn critical(&self, on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
+    fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool { ovl_wait(&OVL_WAITQ, cond) }
+    fn killed(&self) -> bool { sched::signal::ending_signal_pending() }
+    fn wake(&self) { OVL_WAITQ.wake_all(); }
+}
+
+/// mount -t overlay in the initial mount namespace.
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
-    let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let Ok(ds) = core::str::from_utf8(&data) else { return -22 };
-    let o = match overlay_server::parse_opts(ds) { Ok(o) => o, Err(e) => { return e.neg() as isize } };
+    match ovl_mount_at(c.data, c.flags, c.target_str, false) {
+        Ok((mp, _)) => { vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Err(e) => e,
+    }
+}
+
+/// mount -t overlay in mount namespace `mns` at its path `tns`: the overlay is made on a hidden superblock root and
+/// attached to that namespace's tree only; it lives until its last mount node goes.
+fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usize, data_m: MStr, mflags: u8) -> isize {
+    let device = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
+    let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
+    fn destroy(root: &[u8]) { if let Ok(r) = core::str::from_utf8(root) { let _ = umount_overlay(r, 2); } } // MNT_DETACH
+    let (sb, root) = vfs::mnt::sb_create("overlay", Some(destroy));
+    let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true), Err(_) => Err(-22) };
+    let r = r.and_then(|(_, marked)| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| {
+        // The mounter's credential is still registered here: the overlay goes with its superblock, below.
+        if let Some((work, cx)) = marked { overlay_server::unmark_volatile(&work, &cx); }
+        e as isize
+    }));
+    // Without a mount node the superblock has no reference: putting it takes the overlay down again.
+    match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e } }
+}
+
+/// Is the overlay on hidden superblock `sb` in use (open file, mapping)? False for any other superblock.
+fn ovl_sb_busy(sb: vfs::mnt::SbId) -> bool {
+    let Some(root) = vfs::mnt::sb_root(sb) else { return false };
+    let Ok(root) = core::str::from_utf8(&root) else { return false };
+    if !OVL_MOUNTS.lock().iter().any(|m| m.mp == root) { return false; }
+    crate::fstype::serve_busy(root)
+}
+
+/// Build and serve an overlay at backing path `target`. With `upperdir`/`workdir` it is writable (copy-up, whiteouts,
+/// dirops); layers may be on any mounted file system. Without an upper layer, or with `ro`, it is read-only.
+/// `hidden`: `target` is a hidden superblock root (a mount namespace's overlay).
+/// Returns its mount point and, when it marked the workdir (`volatile`), what `overlay_server::unmark_volatile` takes.
+fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
+    // Linux takes one page of options; containers/storage's four absolute paths are already past 256 bytes.
+    let data = if data_m.is_null() { Vec::new() } else { data_m.copy(4096)? };
+    let Ok(ds) = core::str::from_utf8(&data) else { return Err(-22) };
+    let o = match overlay_server::parse_opts(ds) { Ok(o) => o, Err(e) => { return Err(e.neg() as isize) } };
     let cred = vfs::cred_of(current_pid());
-    let mut cx = fscore::Cx { pid: current_pid(), fsuid: cred.euid, fsgid: cred.egid, ..fscore::Cx::default() };
-    if cred.euid == 0 { cx.caps = u64::MAX; }
-    // The mounter's credential for the adapter's path operations.
+    // The mounter's credential, for as long as the mount lives: layers are accessed as the pseudo-pid it is registered
+    // for (Linux: `ofs->creator_cred`). The mounter's own pid would not do: mount(8) exits, and its number is then
+    // nobody's, which `cred_of` takes for root, or some other user's process.
     let mid = OVL_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    vfs::ovl::register(mid, cred);
-    let ad = vfs::ovl::vfsfs::VfsFs::new(vfs::ovl::pseudo_pid(mid));
-    let fail = |e: isize| -> isize { vfs::ovl::unregister(mid); e };
+    let pseudo = vfs::ovl::register(mid, cred);
+    let mut cx = fscore::Cx { pid: pseudo, fsuid: cred.euid, fsgid: cred.egid, caps: cred.caps, userns: cred.view.ns as u32, ..fscore::Cx::default() };
+    cx.set_groups(cred.groups());
+    let direct = cred.host_root;
+    let run: fscore::stack::RunAsFn = alloc::sync::Arc::new(move |f| { let _as_mounter = vfs::ovl::enter(pseudo); f() });
+    let ad = vfs::ovl::vfsfs::VfsFs::new(pseudo);
+    // Superblocks of a namespace's tmpfs that hold a layer: they live as long as the overlay does.
+    let sbs: core::cell::RefCell<Vec<vfs::mnt::SbId>> = core::cell::RefCell::new(Vec::new());
+    let hold = |bp: &[u8]| if hidden { if let Some(sb) = vfs::mnt::sb_get_of_path(bp) { sbs.borrow_mut().push(sb); } };
+    let fail = |e: isize| -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
+        vfs::ovl::unregister(mid);
+        for sb in sbs.take() { vfs::mnt::sb_put(sb); }
+        Err(e)
+    };
     let mut layers: Vec<fscore::stack::Layer> = Vec::new();
     let mut work: Option<fscore::stack::Layer> = None;
     if let Some(u) = &o.upper {
         let w = o.work.as_deref().unwrap_or("");
-        let (ul, ub) = match ovl_layer(u, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
-        let (wl, wb) = match ovl_layer(w, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (ul, ub, um) = match ovl_layer(u, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (wl, wb, wm) = match ovl_layer(w, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
         let under = |a: &[u8], b: &[u8]| a == b || (a.starts_with(b) && (b == b"/" || a.get(b.len()) == Some(&b'/')));
+        // Linux `ovl_mount_dir_check`, `ovl_get_workdir`: EINVAL for a read-only mount and for two different ones.
+        if um.rdonly || wm.rdonly || um.id != wm.id { return fail(-22); }
+        // Nor can an overlay be the upper layer.
+        if ovl_depth(ul.port) != 0 || ovl_depth(wl.port) != 0 { return fail(-22); }
         if ul.port != wl.port || under(&ub, &wb) || under(&wb, &ub) { return fail(-22); }
+        hold(&ub);
         ad.set_statfs_path(&ub);
         layers.push(ul);
         work = Some(wl);
     }
+    let mut depth = 1u8;
     for l in &o.lower {
-        let (ll, _lb) = match ovl_layer(l, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
-        // No overlay on overlay (design sec. 3.2 step 2).
-        if fscore::serve::get(ll.port).map_or(false, |s| s.info.name == "overlay") { return fail(-22); }
+        let (ll, lb, _) = match ovl_layer(l, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        hold(&lb);
+        depth = depth.max(ovl_depth(ll.port) + 1);
+        if depth > vfs::ovl::MAX_DEPTH { return fail(-22); }
         layers.push(ll);
     }
     let has_upper = o.upper.is_some();
     let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
-    let userxattr = o.userxattr || (has_upper && cred.euid != 0);
-    let want_ro = c.flags & 1 != 0;
-    let mp = mount_point_static(c.target_str);
-    let ro = !has_upper || c.flags & 1 != 0;
+    // trusted.* belongs to CAP_SYS_ADMIN in the initial user namespace.
+    let userxattr = o.userxattr || (has_upper && !cred.host_sysadmin());
+    if o.metacopy && userxattr { return fail(-22); }
+    let want_ro = flags & 1 != 0;
+    let ro = !has_upper || want_ro;
+    let volatile_ = o.volatile_ && !ro;
+    let marked = if volatile_ { work.clone().map(|w| (w, cx)) } else { None };
     #[cfg(feature = "drv-overlay-fs")]
     let (ty, built) = {
         let built = match work {
@@ -12067,18 +12211,25 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         };
         let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
         fs.set_redirect(o.redirect_on, o.redirect_follow);
+        fs.set_waits(alloc::sync::Arc::new(OvlWaits));
+        fs.set_metacopy(o.metacopy);
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
         (ty, fs)
     };
     #[cfg(feature = "drv-overlay-fs")]
     let fs2 = built.clone();
     #[cfg(feature = "drv-overlay-fs")]
-    let make = |_port: u32| Ok(built as alloc::sync::Arc<dyn fscore::Fs>);
+    let make = |_port: u32| {
+        // The last thing that can fail: a mount that is refused leaves no mark.
+        if volatile_ { built.set_volatile().map_err(|e| e.neg() as i32)?; }
+        Ok(built as alloc::sync::Arc<dyn fscore::Fs>)
+    };
     // CONFIG_OVERLAY_FS=m: the layers are staged for the module's get_tree (`kapi_ovl_stage_*`); the module builds the OvlFs.
     #[cfg(feature = "mod-overlay-fs")]
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     #[cfg(feature = "mod-overlay-fs")]
-    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
+    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1),
+        (if volatile_ { kmod_fs::abi::OVL_F_VOLATILE } else { 0 }) | (if o.metacopy { kmod_fs::abi::OVL_F_METACOPY } else { 0 }));
     #[cfg(feature = "mod-overlay-fs")]
     let make = |_port: u32| {
         let Some(fst) = ty.def().module.clone() else { return Err(-22) };
@@ -12088,8 +12239,13 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         ovl_stage_drop(token);
         r
     };
+    let mp = mount_point_static(target);
     match crate::fstype::serve_mount(&ty, None, mp, ro, false, make) {
         Ok(port) => {
+            // Linux SB_I_NODEV: device nodes on a file system mounted from a user namespace do not open.
+            if cred.view.ns != 0 {
+                if let Some(sv) = fscore::serve::get(port) { sv.nodev.store(true, core::sync::atomic::Ordering::Relaxed); }
+            }
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
             // (=m: the module installs the same hook through `kapi_serve_pc_inval` once the mount is bound.)
             #[cfg(feature = "drv-overlay-fs")]
@@ -12099,26 +12255,26 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
                 }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
-            OVL_MOUNTS.lock().push((mp, port, ports, mid));
-            vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
-            0
+            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth };
+            OVL_MOUNTS.lock().push(m);
+            Ok((mp, marked))
         }
-        Err(e) => { vfs::ovl::unregister(mid); e as isize }
+        Err(e) => fail(e as isize),
     }
 }
 
 /// A staged `mount -t overlay` for the module: the layers (top first), the workdir layer and the mounter's context.
 #[cfg(feature = "mod-overlay-fs")]
-struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize>, redir: u32 }
+struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize>, redir: u32, flags: u64 }
 #[cfg(feature = "mod-overlay-fs")]
 static OVL_STAGE: spin::Mutex<Vec<(u64, OvlStage)>> = spin::Mutex::new(Vec::new());
 #[cfg(feature = "mod-overlay-fs")]
 static OVL_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 #[cfg(feature = "mod-overlay-fs")]
-fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, redir: u32) -> u64 {
+fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, redir: u32, flags: u64) -> u64 {
     let t = OVL_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new(), redir }));
+    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new(), redir, flags }));
     t
 }
 #[cfg(feature = "mod-overlay-fs")]
@@ -12129,7 +12285,7 @@ pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
     let g = OVL_STAGE.lock();
     let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
     let full = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
-        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx, redir: st.redir };
+        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx, redir: st.redir, flags: st.flags };
     // Size handshake: write only what the module's struct holds (`size` 0 = the v4 layout, which is the whole struct today).
     let n = (out.size as usize).min(core::mem::size_of::<kmod_fs::abi::KOvlStage>());
     let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KOvlStage>() } else { n };
@@ -12153,6 +12309,8 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
     } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
     let root = l.root.0;
     let port = l.port;
+    let by_path = l.by_path as u32;
+    let (has_ra, always) = l.run_as.as_ref().map_or((false, 0), |r| (true, r.always as u32));
     let l_real = l.real.is_some();
     let ctx = Box::into_raw(Box::new(l)) as usize;
     extern "C" fn rd(ctx: usize, ino: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
@@ -12181,9 +12339,14 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
             None => 1,
         }
     }
+    extern "C" fn ra(ctx: usize, f: extern "C" fn(usize), arg: usize) {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        match &l.run_as { Some(r) => (r.run)(&mut || f(arg)), None => f(arg) }
+    }
     let real = l_real.then_some(rl as extern "C" fn(usize, u64, u64, *mut kmod_fs::abi::KRealTarget) -> i32);
     let full = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
-        read: Some(rd), notify: Some(nt), release: Some(rel), real };
+        read: Some(rd), notify: Some(nt), release: Some(rel), real,
+        run_as: has_ra.then_some(ra as extern "C" fn(usize, extern "C" fn(usize), usize)), run_always: always, by_path };
     // Size handshake: the kernel never writes more than the module's declared size (`size` 0 = the v4 length, up to `real`).
     let v4 = core::mem::offset_of!(kmod_fs::abi::KLayer, real);
     let n = match out.size as usize { 0 => v4, s => s.min(core::mem::size_of::<kmod_fs::abi::KLayer>()) };
@@ -12195,22 +12358,21 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
 
 /// `rp` is a pinned layer port of the overlay mount served on `ovl_port`.
 fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
-    OVL_MOUNTS.lock().iter().any(|m| m.1 == ovl_port && m.2.contains(&rp))
+    OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.contains(&rp))
 }
 
 /// Drop overlay records whose mount is gone without passing through `umount_overlay` (torn down under a covering
 /// umount, a namespace exit, ...): their layer pins would keep the lower filesystems EBUSY forever (umountbusy after
 /// ovltest). The mount list is read per entry, never under the OVL_MOUNTS lock.
 pub(crate) fn ovl_prune_stale() {
-    let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.1).collect();
+    let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.port).collect();
     for p in ports {
         if crate::fstype::serve_port_live(p) { continue; }
         let mut g = OVL_MOUNTS.lock();
-        if let Some(i) = g.iter().position(|m| m.1 == p) {
-            let (_, _, lp, mid) = g.remove(i);
+        if let Some(i) = g.iter().position(|m| m.port == p) {
+            let m = g.remove(i);
             drop(g);
-            for q in lp { fscore::stack::unpin_port(q); }
-            vfs::ovl::unregister(mid);
+            m.release();
         }
     }
 }
@@ -12219,23 +12381,20 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     ovl_prune_stale();
     let t = target.trim_end_matches('/');
     // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
-    let port = OVL_MOUNTS.lock().iter().find(|m| m.0 == t).map(|m| m.1)?;
+    let port = OVL_MOUNTS.lock().iter().find(|m| m.mp == t).map(|m| m.port)?;
     let r = crate::fstype::umount_serve(target, flags)?;
     if r == 0 {
         // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
         // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
         // it once the server is gone.
         if crate::fstype::serve_port_live(port) {
-            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == port) {
-                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", port).into_boxed_str());
+            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.port == port) {
+                e.mp = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", port).into_boxed_str());
             }
             return Some(0);
         }
-        let e = { let mut g = OVL_MOUNTS.lock(); g.iter().position(|m| m.1 == port).map(|i| g.remove(i)) };
-        if let Some((_, _, ports, mid)) = e { // None: `ovl_prune_stale` of another umount was faster
-            for p in ports { fscore::stack::unpin_port(p); }
-            vfs::ovl::unregister(mid);
-        }
+        let e = { let mut g = OVL_MOUNTS.lock(); g.iter().position(|m| m.port == port).map(|i| g.remove(i)) };
+        if let Some(m) = e { m.release(); } // None: `ovl_prune_stale` of another umount was faster
     }
     Some(r)
 }
@@ -12552,9 +12711,9 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
     let mut set_pin_key = false;
     let res = vfs::fsctx::with(id, |c| {
         if c.phase != Phase::Config && c.phase != Phase::Reconfig { return -16; } // EBUSY
-        // What attach will accept: source and fuse data go through a 256-byte copy, other
-        // option strings through 1024.
-        let cap = if c.ty.name.starts_with("fuse") { 256 } else { 1024 };
+        // What attach will accept: source and fuse data go through a 256-byte copy, overlay's
+        // options through a page, other option strings through 1024.
+        let cap = if c.ty.name.starts_with("fuse") { 256 } else if c.ty.name == "overlay" { 4096 } else { 1024 };
         if key == "source" && val.len() >= 256 { return -36; }
         if cmd != SET_FLAG && c.cx.data_string().len() + key.len() + val.len() + 2 >= cap { return -36; }
         let t = c.ty.params;
@@ -13003,6 +13162,10 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                 Err(e) => { vfs::devpts::discard(id); e as isize }
             };
         }
+        b"overlay" => {
+            if crate::fstype::get_or_load("overlay").is_none() { return -19; } // ENODEV
+            return mount_overlay_ns(mns, &tns, source_m, flags, data_m, mflags0);
+        }
         _ => return -22, // EINVAL
     }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
@@ -13029,7 +13192,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     // The last mount of a memfs instance is busy while one of its files is open or mapped, or a task's cwd is inside.
     if flags & (MNT_FORCE | MNT_DETACH) == 0 {
         if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, target.ns_bytes()) {
-            if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
+            if local == 1 && (memfs_server::sb_busy(sb) || ovl_sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
         }
     }
     match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
@@ -21074,27 +21237,25 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
 /// what cosmic-config/atomicwrites does for every state write; ignoring the
 /// dirfds resolved those names against the cwd and answered ENOENT).
 ///
-/// RENAMEAT2 flag support: RENAME_NOREPLACE passes through to the filesystem;
-/// RENAME_EXCHANGE / RENAME_WHITEOUT answer EINVAL, which is exactly what
-/// Linux reports for a filesystem without support — callers (rustix,
-/// atomicwrites) treat that as "fall back to plain rename".
+/// The filesystem decides which of the renameat2 flags it has (EXCHANGE: memfs, f2fs, fuse; WHITEOUT: memfs, fuse) and
+/// answers EINVAL to the others, like Linux: callers (rustix, atomicwrites) treat that as "fall back to plain rename".
 fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
                 newdirfd: usize, new_path_ptr: usize, flags: usize) -> isize {
-    const RENAME_NOREPLACE: usize = 1;
+    // NOREPLACE (1) | EXCHANGE (2) | WHITEOUT (4); EXCHANGE goes with neither of the others.
+    if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) { return -22; } // EINVAL
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
-    // A destination spelled with a trailing slash names a directory: a source that is not one (a symlink included,
-    // it is not followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path).
-    if let Ok(nraw) = copy_user_path(new_path_ptr) {
-        if nraw.len() > 1 && nraw.last() == Some(&b'/') {
-            if let Ok((m, _)) = ns_lstat(old.ns_bytes()) {
+    // A name spelled with a trailing slash is that of a directory: a file that is not one (a symlink included, it is not
+    // followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path). It is the file that has
+    // the name, or, for the new name of a plain rename, the one that gets it.
+    for (ptr, file) in [(old_path_ptr, &old), (new_path_ptr, if flags & 2 != 0 { &new } else { &old })] {
+        let Ok(raw) = copy_user_path(ptr) else { continue };
+        if raw.len() > 1 && raw.last() == Some(&b'/') {
+            if let Ok((m, _)) = ns_lstat(file.ns_bytes()) {
                 if m & 0o170000 != 0o040000 { return -20; }
             }
         }
     }
-    // EXCHANGE (2) / WHITEOUT (4) only where the filesystem implements them (memfs); EINVAL elsewhere.
-    let extra_ok = flags & !(RENAME_NOREPLACE | 6) == 0 && memfs_server::covers(old.bytes()) && memfs_server::covers(new.bytes());
-    if flags & !RENAME_NOREPLACE != 0 && !extra_ok { return -22; } // EINVAL
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_RENAME,
                            &[old.ptr() as u64, new.ptr() as u64, flags as u64]);

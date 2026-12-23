@@ -104,6 +104,7 @@ Suites added since 2026-10-18 (all in `SUITES` of `runtests.py`, or commands in 
 | `schedstress short`, `futextest` | Scheduler stress; futex lost-wake guard |
 | `kexec -l … && kexec -u` (regress); `kexectest`; suites `kexecfdt`, `kexecblk` | Load/unload smoke; chained kexec generations (`kexecfdt` leaves the VM kexec'd gen0..gen4 and checks the FDT block is returned); kexec with the root on a block module |
 | `f2fscptest`, `f2fscrashtest` (`--linux`: knob `f2fs.lxchain=1`, crashed image recovered by Linux on the box + `fsck.f2fs`; suite `f2fscrashlx`, opt-in), `f2fsfulltest`, `f2fsorphantest`, `f2fsgctest` (`.py`) | f2fs checkpoint, power-cut, near-full, orphan and GC behaviour; `F2FS_TEST_LEGACY=1` selects the old-format fixture where one remains |
+| `cargo test -p f2fs-server --target x86_64-unknown-linux-gnu` | the f2fs server on the host (x86_64 Linux, needs python3): a volume on a RAM disk, `fsck-f2fs.py`, a power cut after every block written: `RENAME_EXCHANGE`, and an overlay on top that replaces whiteouts |
 | `blkslow`, `blkmany`, `blkfault`, `nvmefault`, `nvmeebs`, `rootpick`, `stdev`, `pcibridge` | Block layer: slow media, many devices, injected faults, NVMe reset after a timeout, Amazon EBS quirks (`nvmeebs`: by-id links, auto-writable root disk, 300 s stall cap), the root not depending on virtio probe order, two disks cloned from one image (`stdev`: distinct device identity), PCI-PCI bridge chains on AArch64 |
 | `nitrox86` | x86_64 on an EC2 Nitro-like platform: no PIT, HPET, i8042 or display device (serial only); `/bin/timertest` plus a check that the TSC frequency came from CPUID/kvmclock and the PIT was seen absent |
 | `nitrolevel` | as `nitrox86` with KVM CPUID level capped at 0xd (no leaves 0x15/0x16): the TSC rate must come from kvmclock and the guest clock must agree with the host within 0.1 % (skips without KVM) |
@@ -129,7 +130,7 @@ Added in the 2026-11-11 to 11-17 wave:
 | `longline` and `rawline` | The serial input path: an 85-step command of about 4 KB must run, and (`rawline`) typed as one unpaced burst it must arrive above a minimum end-to-end rate. They exist because of the COM1 receive-FIFO trigger (set to 14 bytes on x86-64 so console input is no longer starved) |
 | `execdev` (regress) | an `ET_EXEC` image whose segments sit at the QEMU virt GIC and UART addresses must run: every aarch64 user page-table root used to carry kernel-only identity pages there, which shadowed the user mapping and made MAME (linked at lld's default base) fault forever. Fixed in `arch/aarch64/src/paging.rs` |
 | `harness` | `harnesstest.py`: the harness itself (line-buffered output, automatic `-D` when host tracing is on, quoted commands surviving the ssh hop) |
-| `podsmoke`, `podbridge`, `podpasta`, `podpause` | Root and rootless `podman run`, the default bridge, pasta port forwarding, pause/unpause |
+| `podsmoke`, `podbridge`, `podpasta`, `podpause`, `podovl` | Root and rootless `podman run`, the default bridge, pasta port forwarding, pause/unpause, the native overlay storage driver |
 
 Added in the 2026-11-17 to 11-28 wave (suite names as in `SUITES`; `host:` scripts boot their own VM):
 

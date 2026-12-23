@@ -735,6 +735,9 @@ pub struct Task {
     /// The epoll syscall layer's per-thread interest snapshot (opaque here;
     /// `kernel/src/syscall.rs` `EpCache`). Dropped with the task.
     pub ep_cache: Option<alloc::boxed::Box<dyn core::any::Any + Send>>,
+    /// What a task killed inside a file-system call had borrowed (`fsctx::borrow_cred`), put here when it leaves its slot so
+    /// that the reaper drops it outside every lock. Nothing reads it.
+    pub borrowed_cred: Option<alloc::sync::Arc<xattr::Cred>>,
 
     // ââ lane percpu ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Slot index in the run-queue table (`crate::slot::NO_SLOT` until
@@ -1015,6 +1018,7 @@ impl Task {
             seccomp: crate::seccomp::SeccompSlot::new(),
             listen: crate::PollListen::OFF,
             ep_cache: None,
+            borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };
@@ -1336,6 +1340,7 @@ impl Task {
         let ep_cache_ptr = (dest as usize + core::mem::offset_of!(Task, ep_cache))
             as *mut Option<alloc::boxed::Box<dyn core::any::Any + Send>>;
         core::ptr::write(ep_cache_ptr, None);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, borrowed_cred)) as *mut Option<alloc::sync::Arc<xattr::Cred>>, None);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
         for &b in msg2 { arch_serial_putc(b); }
@@ -1474,6 +1479,7 @@ impl Task {
             seccomp: crate::seccomp::SeccompSlot::new(),
             listen: crate::PollListen::OFF,
             ep_cache: None,
+            borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };

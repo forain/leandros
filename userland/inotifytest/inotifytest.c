@@ -19,6 +19,7 @@
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -670,7 +671,7 @@ static void t_rmdir_self(void)
     int wd = watch(ifd, "rs", IN_DELETE_SELF);
     char p[128]; path(p, "rs"); rmdir(p);
     struct got g[4]; int n = drain(ifd, g, 4);
-    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == (IN_DELETE_SELF | IN_ISDIR) && g[0].wd == wd && g[1].mask == IN_IGNORED);
+    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == IN_DELETE_SELF && g[0].wd == wd && g[1].mask == IN_IGNORED);
     close(ifd);
 }
 
@@ -682,8 +683,38 @@ static void t_move_self(void)
     ren("ms1", "ms2"); ren("msd", "mse");
     struct got g[4]; int n = drain(ifd, g, 4);
     report("t_move_self", w1 > 0 && w2 > 0 && n == 2 && g[0].mask == IN_MOVE_SELF && g[0].wd == w1
-           && g[1].mask == (IN_MOVE_SELF | IN_ISDIR) && g[1].wd == w2);
+           && g[1].mask == IN_MOVE_SELF && g[1].wd == w2);   /* Linux: no IN_ISDIR in it */
     close(ifd);
+}
+
+/* RENAME_EXCHANGE: two moves, nothing deleted; each watch follows its file, and what is in the directory with it. */
+static void t_exchange(void)
+{
+    mkd("exd"); touch("y/exf");
+    int ifd = inotify_init1(IN_NONBLOCK);
+    int wx = watch(ifd, ".", IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE), wy = watch(ifd, "y", IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE);
+    int wd = watch(ifd, "exd", IN_MOVE_SELF | IN_DELETE_SELF | IN_CREATE), wf = watch(ifd, "y/exf", IN_MOVE_SELF | IN_DELETE_SELF | IN_MODIFY);
+    char pa[128], pb[128]; path(pa, "exd"); path(pb, "y/exf");
+    if (syscall(SYS_renameat2, AT_FDCWD, pa, AT_FDCWD, pb, 2) != 0) {
+        /* The tmpfs pool has no exchange. */
+        if (errno == EINVAL && strcmp(tg, "@f2fs")) printf("t_exchange%s: SKIP (no RENAME_EXCHANGE here)\n", tg);
+        else report("t_exchange", 0);
+        close(ifd); rmdir(pa); unlink(pb);
+        return;
+    }
+    struct got g[8]; int n = drain(ifd, g, 8);
+    int ok = wx > 0 && wy > 0 && wd > 0 && wf > 0 && n == 6
+        && g[0].mask == (IN_MOVED_FROM | IN_ISDIR) && g[0].wd == wx && !strcmp(g[0].name, "exd")
+        && g[1].mask == (IN_MOVED_TO | IN_ISDIR) && g[1].wd == wy && !strcmp(g[1].name, "exf")
+        && g[2].mask == IN_MOVE_SELF && g[2].wd == wd
+        && g[3].mask == IN_MOVED_FROM && g[3].wd == wy && !strcmp(g[3].name, "exf")
+        && g[4].mask == IN_MOVED_TO && g[4].wd == wx && !strcmp(g[4].name, "exd")
+        && g[5].mask == IN_MOVE_SELF && g[5].wd == wf;
+    touch("y/exf/in"); wr("exd", "x");
+    n = drain(ifd, g, 8);
+    ok = ok && n == 2 && g[0].mask == IN_CREATE && g[0].wd == wd && !strcmp(g[0].name, "in") && g[1].mask == IN_MODIFY && g[1].wd == wf;
+    report("t_exchange", ok);
+    close(ifd); unlink(pa); rm("y/exf/in"); rmdir(pb);
 }
 
 static void t_dir_rename_then_create(void)
@@ -1429,7 +1460,6 @@ static void t_fanfid_self(void)
     if (ffd >= 0) close(ffd);
 }
 
-#include <sys/syscall.h>
 #if defined(__x86_64__)
 #define FH_N2H 303
 #define FH_OPEN 304
@@ -2057,7 +2087,7 @@ static void l2_l3_cases(void)
 {
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
     t_dir_events(); t_dir_follow();
-    t_rmdir_self(); t_move_self(); t_dir_rename_then_create(); t_symlink_link_mknod();
+    t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
     t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
