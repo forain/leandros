@@ -87,3 +87,23 @@ fn file_called_like_an_unnamed_one_is_itself() {
     assert_eq!(call(&sv, 2, VFS_LINK, &[name.as_ptr() as u64, to.as_ptr() as u64, own as u64 + 1]), 0);
     assert_eq!(ino_of(&fs, &[b"pub", b"l"]), Some(Ino(sv.file_info(own as u64).unwrap().0)));
 }
+
+#[test]
+fn one_time_now_needs_the_owner() {
+    const NOW: u64 = (1 << 30) - 1;
+    const OMIT: u64 = (1 << 30) - 2;
+    let (fs, sv) = mount();
+    let f = fs.create(fs.root(), b"f", NewNode::Reg, 0o666, &Cx::root()).unwrap().ino;
+    let old = SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: 1_000_000_007, mtime_ns: 2_000_000_009, ..SetAttr::default() };
+    fs.setattr(f, &old, &Cx::root()).unwrap();
+    let name = p("/mnt/f");
+    let set = |pid, an, mn| call(&sv, pid, VFS_UTIMENS, &[name.as_ptr() as u64, 0, an, 0, mn, UTIMENS_EXPLICIT]);
+    let times = || { let a = fs.getattr(f).unwrap(); (a.atime_ns, a.mtime_ns) };
+    let was = times();
+    for (an, mn) in [(NOW, OMIT), (OMIT, NOW), (5, NOW), (OMIT, 5)] { assert_eq!(set(1, an, mn), -1, "{an} {mn}"); }
+    assert_eq!(times(), was);
+    assert_eq!(set(1, OMIT, OMIT), 0);
+    assert_eq!(times(), was);
+    assert_eq!(set(1, NOW, NOW), 0);
+    assert_eq!(set(0, NOW, OMIT), 0);
+}

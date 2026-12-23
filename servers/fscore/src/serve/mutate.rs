@@ -398,11 +398,12 @@ impl Serve {
                     if bad(an) || bad(mn) { return Err(Wr::E(EINVAL)); }
                 }
                 let mut s = SetAttr::default();
-                let mut set_explicit = false;
+                // Only "both now" goes by write permission; every other pair needs the owner (Linux `vfs_utimes`).
+                let set_explicit = explicit && (an, mn) != (NOW, NOW);
                 if !explicit || an == NOW { s.mask |= sa::ATIME | sa::ATIME_NOW; }
-                else if an != OMIT { s.mask |= sa::ATIME; s.atime_ns = as_.saturating_mul(1_000_000_000).saturating_add(an); set_explicit = true; }
+                else if an != OMIT { s.mask |= sa::ATIME; s.atime_ns = as_.saturating_mul(1_000_000_000).saturating_add(an); }
                 if !explicit || mn == NOW { s.mask |= sa::MTIME | sa::MTIME_NOW; }
-                else if mn != OMIT { s.mask |= sa::MTIME; s.mtime_ns = ms.saturating_mul(1_000_000_000).saturating_add(mn); set_explicit = true; }
+                else if mn != OMIT { s.mask |= sa::MTIME; s.mtime_ns = ms.saturating_mul(1_000_000_000).saturating_add(mn); }
                 if s.mask == 0 { return Ok(0); }
                 if set_explicit { self.owner_or_root(c, &n)?; }
                 else if !self.noperm && c.euid != n.v.attr.uid && !c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) && !Self::may(c, &n.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }

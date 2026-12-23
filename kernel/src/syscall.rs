@@ -13789,7 +13789,8 @@ fn utimens_resolve(sec: i64, nsec: i64, now: (i64, i64)) -> Result<(i64, i64, bo
 /// Send a resolved `VFS_UTIMENS`/`VFS_LUTIMENS`/`VFS_FUTIMENS`.
 fn utimens_send(tag: u64, target: u64, at: (i64, i64, bool), mt: (i64, i64, bool)) -> isize {
     let mut flags = 0u64;
-    if at.2 || mt.2 { flags |= vfs::UTIMENS_EXPLICIT; }
+    // Write permission is enough for "both now" only: one time left alone counts as chosen (Linux ATTR_TIMES_SET).
+    if at.2 || mt.2 || at.1 == vfs::UTIME_OMIT || mt.1 == vfs::UTIME_OMIT { flags |= vfs::UTIMENS_EXPLICIT; }
     let pid = current_pid();
     let msg = make_vfs_msg(tag, &[target, at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64, flags]);
     if tag == vfs::VFS_FUTIMENS { return on_file(target as usize, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }

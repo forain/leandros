@@ -863,6 +863,11 @@ unsafe fn case_utimens(root: &[u8]) -> bool {
     let now_both: [i64; 4] = [0, UTIME_NOW, 0, UTIME_NOW];
     ok &= step(raw_utimensat(rw.as_ptr(), now_both.as_ptr(), 0) == 0, b"UTIME_NOW pair on writable foreign file is allowed");
     ok &= step(fails_with(raw_utimensat(rw.as_ptr(), times.as_ptr(), 0), EPERM), b"explicit times on writable foreign file is still EPERM");
+    let before = stat_times(rw.as_ptr(), true);
+    for one in [[0, UTIME_NOW, 0, UTIME_OMIT], [0, UTIME_OMIT, 0, UTIME_NOW]] {
+        ok &= step(fails_with(raw_utimensat(rw.as_ptr(), one.as_ptr(), 0), EPERM), b"one now and one omitted on writable foreign file is EPERM");
+    }
+    ok &= step(before.is_some() && stat_times(rw.as_ptr(), true) == before, b"refused times changed nothing");
     // Bad nanoseconds.
     let bad: [i64; 4] = [0, 1_000_000_000, 0, 0];
     ok &= step(fails_with(raw_utimensat(own.as_ptr(), bad.as_ptr(), 0), EINVAL), b"nsec out of range is EINVAL");
