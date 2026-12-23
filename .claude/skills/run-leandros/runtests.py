@@ -1036,6 +1036,9 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
+    # Discovery, not a gate: every allocation of the corpus fails once, with no list of known sites; a site without an error path ends
+    # its process (KFAIL-KILLED), one under a spin lock still stops the kernel. Alone in its boot (knobs set below).
+    "oomkfailkill": ["/bin/oomtest kfail"],
     "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
@@ -2266,6 +2269,7 @@ def main(argv, _claimed=False):
     if cmdline is None:
         cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
+    if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
