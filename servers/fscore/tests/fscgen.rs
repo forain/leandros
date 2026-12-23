@@ -130,3 +130,48 @@ fn inval_inode_nocb_drops_generic_caches() {
     t.sv.inval_inode_nocb(ino.0, 0, 0);
     assert_eq!(t.stat("/n").unwrap().size, 4096);
 }
+
+/// A missing name asked for twice is kept per CPU; every way a name can come into being ends that entry, and an unlink makes the
+/// name missing again.
+#[test]
+fn a_kept_missing_name_ends_with_every_kind_of_create() {
+    let t = T::new();
+    let root = t.fs.root().0;
+    let reg = (S_IFREG >> 12) as u64;
+    assert_eq!(t.op(VFS_MKNOD, &["/src"], &[0o644, reg, 0]), 0);
+    let make: [(&str, &dyn Fn(&str) -> i64); 6] = [
+        ("mknod", &|p| t.op(VFS_MKNOD, &[p], &[0o644, reg, 0])),
+        ("mkdir", &|p| t.op(VFS_MKDIR, &[p], &[0o755])),
+        ("symlink", &|p| t.op(VFS_SYMLINK, &["src", p], &[])),
+        ("link", &|p| t.op(VFS_LINK, &["/src", p], &[])),
+        ("rename", &|p| { assert_eq!(t.op(VFS_MKNOD, &["/tmpname"], &[0o644, reg, 0]), 0); t.op(VFS_RENAME, &["/tmpname", p], &[0]) }),
+        ("open", &|p| t.op(VFS_OPEN, &[p], &[0o102, 0o644]).min(0)),
+    ];
+    for (what, f) in make {
+        let path = format!("/n-{what}");
+        let name = &path.as_bytes()[1..];
+        for _ in 0..4 { assert_eq!(t.stat(&path).err(), Some(-2), "{what}: missing"); }
+        assert!(t.sv.__test_lc_neg(root, name), "{what}: kept per CPU");
+        assert_eq!(f(&path), 0, "{what}");
+        assert!(!t.sv.__test_lc_neg(root, name), "{what}: ended by the create");
+        assert!(t.stat(&path).is_ok(), "{what}: found");
+        let rm = if what == "mkdir" { VFS_RMDIR } else { VFS_UNLINK };
+        assert_eq!(t.op(rm, &[&path], &[]), 0, "{what}: removed");
+        for _ in 0..4 { assert_eq!(t.stat(&path).err(), Some(-2), "{what}: missing again"); }
+    }
+}
+
+/// The name an unlink leaves behind is asked for once by the create that follows: no per-CPU entry is made for that.
+#[test]
+fn a_missing_name_is_not_kept_at_its_first_hit() {
+    let t = T::new();
+    let root = t.fs.root().0;
+    let reg = (S_IFREG >> 12) as u64;
+    for _ in 0..3 {
+        assert_eq!(t.op(VFS_MKNOD, &["/c"], &[0o644, reg, 0]), 0);
+        assert_eq!(t.op(VFS_UNLINK, &["/c"], &[]), 0);
+        assert!(!t.sv.__test_lc_neg(root, b"c"));
+    }
+    assert_eq!(t.stat("/c").err(), Some(-2));
+    assert!(!t.sv.__test_lc_neg(root, b"c"));
+}

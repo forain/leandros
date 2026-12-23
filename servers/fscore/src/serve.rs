@@ -174,7 +174,8 @@ unsafe impl Sync for LcCpu {}
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
 
-struct DEnt { parent: u64, name: Box<[u8]>, ino: u64, neg: bool, expires: u64, epoch: u64 }
+/// `seen`: a negative entry that has answered a lookup before (the next one keeps it per CPU, see `lookup_child`).
+struct DEnt { parent: u64, name: Box<[u8]>, ino: u64, neg: bool, seen: bool, expires: u64, epoch: u64 }
 struct IEnt {
     ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64,
     parent: u64, name: Box<[u8]>,
@@ -332,6 +333,9 @@ pub struct Serve {
     /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
     ngen: Box<[AtomicU64]>,
     igen: Box<[AtomicU64]>,
+    /// `pgen[h(dir,name)]` moves when a name of that shard comes into being (a positive dentry is put): validates the negative
+    /// component entries of `lc` together with `ngen`. A create cannot move `ngen` itself, its own seed is guarded by it.
+    pgen: Box<[AtomicU64]>,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
     ic: Box<[Mutex<Bucket<IEnt>>]>,
     files: Files,
@@ -521,6 +525,7 @@ impl Serve {
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
+            pgen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Files::new(), stats: Stats::default(),
@@ -593,13 +598,26 @@ impl Serve {
     }
     /// Remote invalidation: drop the dentry `(parent, name)`.
     pub fn inval_entry(&self, parent: u64, name: &[u8]) {
-        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        self.cgen.fetch_add(1, SeqCst);
+        self.inval_entry_in(parent, name);
+        self.cgen.fetch_add(1, SeqCst);
+    }
+    /// `inval_entry` inside the caller's own pair of `cgen` bumps: one before the first cache change, one after the last. The
+    /// last one ends every whole-path entry filled in between, so one pair serves all cache changes of a mutation (each bump
+    /// is a write to a line every walk of the mount reads).
+    fn inval_entry_in(&self, parent: u64, name: &[u8]) {
+        self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.ngen[fnv(parent, name) % GSH];
         g.fetch_add(1, SeqCst);
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
         drop(b);
         g.fetch_add(1, SeqCst);
+    }
+    /// Run `f`, which changes the caches through the `_in` / `_nc` forms, inside one pair of `cgen` bumps.
+    fn names_change(&self, f: impl FnOnce()) {
+        self.cgen.fetch_add(1, SeqCst);
+        f();
         self.cgen.fetch_add(1, SeqCst);
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
@@ -669,7 +687,7 @@ impl Serve {
         for w in 0..2 {
             if let Some(e) = &tab[base + w] {
                 if e.dir == dir && &e.name[..e.nlen as usize] == name && e.epoch == ep
-                    && (if special { e.cg == cg } else { e.ng == ng && e.ig == self.igen[gi_ino(e.ino)].load(core::sync::atomic::Ordering::Acquire) }) {
+                    && (if special { e.cg == cg } else { e.ng == ng && e.ig == self.lc_ig(e.ino, h).load(core::sync::atomic::Ordering::Acquire) }) {
                     hit = Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } });
                     break;
                 }
@@ -678,7 +696,12 @@ impl Serve {
         c.busy.store(false, core::sync::atomic::Ordering::Release);
         hit
     }
-    /// `gens`: the `(ngen, igen)` read before the entry's data was (components); ignored for whole-path/root entries (`cg`).
+    /// The second generation a component entry is valid by: the inode's `igen`, for a negative entry (`PC_NEG`) the `pgen` of the
+    /// name (`h`: its hash).
+    #[inline(always)]
+    fn lc_ig(&self, ino: u64, h: usize) -> &AtomicU64 { if ino == PC_NEG { &self.pgen[h % GSH] } else { &self.igen[gi_ino(ino)] } }
+    /// `gens`: the `(ngen, igen)` read before the entry's data was (components; `(ngen, pgen)` of a negative one); ignored for
+    /// whole-path/root entries (`cg`).
     fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64, gens: (u64, u64)) {
         if name.len() > LC_NAME || n.v.acl.is_some() { return; }
         let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
@@ -694,8 +717,11 @@ impl Serve {
             let dead = |e: &Option<LcEnt>| match e {
                 None => true,
                 Some(x) if x.dir == PC_KEY || x.dir == ROOT_KEY => x.cg != cur,
-                Some(x) => x.ng != self.ngen[fnv(x.dir, &x.name[..x.nlen as usize]) % GSH].load(core::sync::atomic::Ordering::Relaxed)
-                    || x.ig != self.igen[gi_ino(x.ino)].load(core::sync::atomic::Ordering::Relaxed),
+                Some(x) => {
+                    let h = fnv(x.dir, &x.name[..x.nlen as usize]);
+                    x.ng != self.ngen[h % GSH].load(core::sync::atomic::Ordering::Relaxed)
+                        || x.ig != self.lc_ig(x.ino, h).load(core::sync::atomic::Ordering::Relaxed)
+                }
             };
             if same(&tab[base]) { 0 } else if same(&tab[base + 1]) { 1 }
             else if dead(&tab[base]) { 0 } else if dead(&tab[base + 1]) { 1 }
@@ -705,13 +731,16 @@ impl Serve {
         c.busy.store(false, core::sync::atomic::Ordering::Release);
     }
 
-    fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, bool)> {
+    /// `(inode, negative, keep)`; `keep`: a negative entry without expiry that is asked for at least the second time.
+    fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, bool, bool)> {
         let ep = self.epoch();
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         let i = b.v.iter().position(|e| e.parent == parent && &*e.name == name)?;
-        let e = &b.v[i];
+        let e = &mut b.v[i];
         if e.epoch != ep || (e.expires != TTL_FOREVER && host.now_ns() >= e.expires) { b.v.swap_remove(i); return None; }
-        Some((e.ino, e.neg))
+        let keep = e.neg && e.seen && e.expires == TTL_FOREVER;
+        e.seen = true;
+        Some((e.ino, e.neg, keep))
     }
     /// The dentry `(parent, name)` is cached with no expiry.
     fn dexp_forever(&self, parent: u64, name: &[u8]) -> bool {
@@ -727,7 +756,21 @@ impl Serve {
     /// by a mutator (create, unlink, invalidation + seed) or a newer fill, and is at least as fresh as ours.
     fn dput_if(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
         self.cgen.fetch_add(1, SeqCst);
-        let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
+        self.dput_in(parent, name, ino, neg, expires, epoch, seq);
+        // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
+        // dentry (e.g. a negative one a create just replaced) and must not survive it.
+        self.cgen.fetch_add(1, SeqCst);
+    }
+    /// `dput_if` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
+    fn dput_in(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
+        // The name exists: negative per-CPU entries end, before and after for the same reason as `cgen`.
+        let pg = if neg { None } else { Some(&self.pgen[fnv(parent, name) % GSH]) };
+        if let Some(g) = pg { g.fetch_add(1, SeqCst); }
+        self.dput_locked(parent, name, ino, neg, expires, epoch, seq);
+        if let Some(g) = pg { g.fetch_add(1, SeqCst); }
+    }
+    fn dput_locked(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
+        let e = DEnt { parent, name: name.into(), ino, neg, seen: false, expires, epoch };
         {
             let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
             if let Some((q, now, keep, sh)) = seq {
@@ -741,9 +784,6 @@ impl Serve {
             }
             b.put(e, |x| x.parent == parent && &*x.name == name);
         }
-        // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
-        // dentry (e.g. a negative one a create just replaced) and must not survive it.
-        self.cgen.fetch_add(1, SeqCst);
     }
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
@@ -751,6 +791,11 @@ impl Serve {
     /// (both checked under the bucket lock, like `dput_if`).
     fn iput_if(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool, bool)>) {
         self.cgen.fetch_add(1, SeqCst);
+        self.iput_in(ino, attr, acl, expires, epoch, hint, fill);
+        self.cgen.fetch_add(1, SeqCst);
+    }
+    /// `iput_if` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
+    fn iput_in(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool, bool)>) {
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
         if let Some((q, now, keep, sh)) = fill {
             if (if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != q { return; }
@@ -761,8 +806,6 @@ impl Serve {
             None => match b.v.iter().find(|e| e.ino == ino) { Some(o) => (o.parent, o.name.clone()), None => (0, Box::new([])) },
         };
         b.put(IEnt { ino, attr, acl, expires, epoch, parent, name }, |x| x.ino == ino);
-        drop(b);
-        self.cgen.fetch_add(1, SeqCst);
     }
 
     /// The access ACL of `ino`. No ACL (ENODATA / unsupported / empty) is `None` and the mode bits
@@ -848,12 +891,30 @@ impl Serve {
         self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
     }
 
+    /// What this CPU's cache says about `(dir, name)`: a node, ENOENT, or nothing.
+    #[inline]
+    fn lc_child(&self, dir: u64, name: &[u8]) -> Option<R<Node>> {
+        let n = self.lc_get(dir, name)?;
+        if n.ino == PC_NEG { self.stats.dneg.fetch_add(1, Relaxed); return Some(Err(ENOENT)); }
+        self.stats.dhit.fetch_add(1, Relaxed);
+        Some(Ok(n))
+    }
+    /// Test hook: this CPU keeps `(dir, name)` as missing.
+    #[doc(hidden)] pub fn __test_lc_neg(&self, dir: u64, name: &[u8]) -> bool { self.lc_get(dir, name).map_or(false, |n| n.ino == PC_NEG) }
+
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
-        if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
+        if let Some(r) = self.lc_child(dir, name) { return r; }
         let ep0 = self.epoch();
-        let ng0 = self.ngen[fnv(dir, name) % GSH].load(SeqCst);
-        if let Some((ino, neg)) = self.dget(host, dir, name) {
-            if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }
+        let h = fnv(dir, name);
+        let (ng0, pg0) = (self.ngen[h % GSH].load(SeqCst), self.pgen[h % GSH].load(SeqCst));
+        if let Some((ino, neg, keep)) = self.dget(host, dir, name) {
+            if neg {
+                self.stats.dneg.fetch_add(1, Relaxed);
+                // A name asked for again and again although it is missing (a search path, a stat loop) is kept per CPU. Not at the
+                // first hit: the name an unlink left behind is asked for once, by the create that ends it.
+                if keep { self.lc_put(dir, name, &Node { ino: PC_NEG, v: IView { attr: Attr::default(), gen: 0, acl: None } }, 0, ep0, (ng0, pg0)); }
+                return Err(ENOENT);
+            }
             let mut iexp = 0u64;
             let ig0 = self.igen[gi_ino(ino)].load(SeqCst);
             if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp, None) {
@@ -1042,7 +1103,7 @@ impl Serve {
     }
 
     fn lookup_child_l(&self, host: &dyn Host, dir: u64, name: &[u8], lc: &LazyCred, clean: &mut bool) -> R<Node> {
-        if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
+        if let Some(r) = self.lc_child(dir, name) { return r; }
         *clean = false;
         self.lookup_child(host, dir, name, lc.cx())
     }
@@ -1252,7 +1313,13 @@ impl Serve {
         if id >= FIFO_ID_BASE { self.fifo_ids.lock().ack(host, id); }
     }
     pub fn drop_inode(&self, ino: u64) {
-        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        self.drop_inode_in(ino);
+        // Last: a whole-path fill that read this generation while the old attributes were still to be found ends here.
+        self.cgen.fetch_add(1, SeqCst);
+    }
+    /// `drop_inode` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
+    fn drop_inode_in(&self, ino: u64) {
+        self.inval_seq.fetch_add(1, SeqCst);
         // The shard moves before and after the removal: a component fill that read the old attributes before it
         // carries the old generation, and one that saw the gap between the two still dies at the second bump.
         let g = &self.igen[gi_ino(ino)];
@@ -1269,7 +1336,17 @@ impl Serve {
     pub(crate) fn post_inode(&self, host: &dyn Host, ino: u64, g0: u64, at: Option<Attr>) {
         let mode = PATTR.load(Relaxed);
         let Some(at) = at.filter(|_| mode != 0) else { return self.drop_inode(ino) };
-        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        self.cgen.fetch_add(1, SeqCst);
+        self.post_inode_in(host, ino, g0, at, mode);
+        self.cgen.fetch_add(1, SeqCst);
+    }
+    /// `post_inode` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`), with attributes or without.
+    pub(crate) fn post_inode_nc(&self, host: &dyn Host, ino: u64, g0: u64, at: Option<Attr>) {
+        let mode = PATTR.load(Relaxed);
+        match at.filter(|_| mode != 0) { Some(at) => self.post_inode_in(host, ino, g0, at, mode), None => self.drop_inode_in(ino) }
+    }
+    fn post_inode_in(&self, host: &dyn Host, ino: u64, g0: u64, at: Attr, mode: u8) {
+        self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.igen[gi_ino(ino)];
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
         if g.load(SeqCst) != g0 {
@@ -1291,7 +1368,6 @@ impl Serve {
         }
         let g1 = g.fetch_add(1, SeqCst) + 1;
         drop(b);
-        self.cgen.fetch_add(1, SeqCst);
         PA_PUBLISHED.fetch_add(1, Relaxed);
         if mode == 2 && g.load(SeqCst) == g1 {
             let s0 = self.inval_seq.load(SeqCst);
@@ -1384,12 +1460,14 @@ impl Serve {
         // of the new name bumps `inval_seq` before its `igen`).
         let attr_ok = match ia { Ia::Seq(q) if sh => self.inval_seq.load(SeqCst) == q, _ => true };
         let now = if keep { host.now_ns() } else { 0 };
+        self.cgen.fetch_add(1, SeqCst);
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
         if attr_ok && (!self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0) {
-            self.iput_if(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((ig, now, keep, sh)));
+            self.iput_in(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((ig, now, keep, sh)));
         }
-        self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
+        self.dput_in(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
+        self.cgen.fetch_add(1, SeqCst);
     }
     pub fn close(&self, fid: u64) {
         let f = self.files.lock(fid).remove(fid);
