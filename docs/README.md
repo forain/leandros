@@ -11,6 +11,7 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 - [Design principles](overview/design-principles.md) — the cross-cutting rules every subsystem follows
 - [Workspace layout](overview/workspace-layout.md) — crates, directories, and sibling repositories
 - [History](overview/history.md) — milestone timeline
+- [Release notes](overview/release-notes.md) — changes that can need an action on an updated system
 
 ### 2. [Getting started](getting-started/README.md)
 - [Prerequisites](getting-started/prerequisites.md) — toolchain, QEMU, linker, sibling repos, musl cross toolchain

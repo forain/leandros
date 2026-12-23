@@ -234,15 +234,13 @@ pub fn install(o: &Opts) -> Result<(), String> {
     disk.write_all(&t.entries).map_err(io)?;
     disk.write_all(&t.backup_hdr).map_err(io)?;
     disk.sync_all().map_err(io)?;
+    // Nothing boots from this disk before the last step: no old file system at the place of the ESP.
+    disk.seek(SeekFrom::Start(layout.esp.0 * gpt::SECTOR)).map_err(io)?;
+    disk.write_all(&zeros).map_err(io)?;
+    disk.sync_all().map_err(io)?;
     out.step("gpt", 100);
 
-    // 2. ESP
-    out.step("esp", 0);
-    let dst_esp = Dev::open_window(&target, layout.esp.0 * gpt::SECTOR, layout.esp.1 * gpt::SECTOR, true).map_err(io)?;
-    let r = esp::install_esp(&src_esp, &dst_esp, &root_pu, nvme, |p| out.step("esp", p)).map_err(|e| format!("ESP: {}", e))?;
-    out.info(&format!("ESP: {} files, {} bytes, rewrote {}", r.files, r.bytes, r.confs.join(",")));
-
-    // 3. log partition: zero the slot header pages
+    // 2. log partition: zero the slot header pages
     out.step("log", 0);
     let log_bytes = layout.log.1 * gpt::SECTOR;
     let slot = (log_bytes / 4).min(16 << 20) & !4095;
@@ -253,14 +251,14 @@ pub fn install(o: &Opts) -> Result<(), String> {
     disk.sync_all().map_err(io)?;
     out.step("log", 100);
 
-    // 4. home
+    // 3. home
     out.step("home", 0);
     let huuid = mkhome::random_uuid().map_err(io)?;
     mkhome::write_home_at_for(&mut disk, layout.home.0 * gpt::SECTOR, home_bytes, &huuid, mkhome::now(), &home_user(o)).map_err(|e| format!("home: {}", e))?;
     disk.sync_all().map_err(io)?;
     out.step("home", 100);
 
-    // 5. root: block copy of the live volume, bracketed by remount ro/rw
+    // 4. root: block copy of the live volume, bracketed by remount ro/rw
     out.step("root", 0);
     out.info("System files are read-only while copying");
     let mut guard = copy::RoGuard::new().map_err(|e| format!("remount / read-only: {}", e))?;
@@ -270,7 +268,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     rw.map_err(|e| format!("remount / read-write: {}", e))?;
     out.info(&format!("root: wrote {} MiB, skipped {} MiB of zeros", cr.written >> 20, cr.skipped >> 20));
 
-    // 6. verify
+    // 5. verify
     if !o.no_verify {
         out.step("verify", 0);
         copy::verify_root(&target, layout.root.0 * gpt::SECTOR, sb.bytes(), &cr.sha256, |p| out.step("verify", p)).map_err(|e| e.to_string())?;
@@ -279,13 +277,21 @@ pub fn install(o: &Opts) -> Result<(), String> {
     disk.sync_all().map_err(io)?;
     copy::flush_dev(&disk);
 
-    // 7. the verified copy gets its own identity, and account, time zone and keyboard if asked
+    // 6. the verified copy gets its own identity, and account, time zone and keyboard if asked
     {
         let node = crate::setup::ensure_part_node(&target, 2, layout.root.0 * gpt::SECTOR, layout.root.1 * gpt::SECTOR)?;
         crate::setup::apply(&node, o.setup.as_ref(), &out)?;
         disk.sync_all().map_err(io)?;
         copy::flush_dev(&disk);
     }
+
+    // 7. ESP, last: an install that was interrupted leaves nothing that boots with the identity of this system
+    out.step("esp", 0);
+    let dst_esp = Dev::open_window(&target, layout.esp.0 * gpt::SECTOR, layout.esp.1 * gpt::SECTOR, true).map_err(io)?;
+    let r = esp::install_esp(&src_esp, &dst_esp, &root_pu, nvme, |p| out.step("esp", p)).map_err(|e| format!("ESP: {}", e))?;
+    out.info(&format!("ESP: {} files, {} bytes, rewrote {}", r.files, r.bytes, r.confs.join(",")));
+    disk.sync_all().map_err(io)?;
+    copy::flush_dev(&disk);
     out.event(
         &format!(
             "{{\"ev\":\"done\",\"target\":\"{}\",\"root_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\"{}}}",

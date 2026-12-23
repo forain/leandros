@@ -877,10 +877,18 @@ def sshdcfg(ssh, user, pw, tmp):
             step("cfg_rules_apply_to_passwords", rc == 255, f"rc={rc}")
         for name, line, good in (
                 ("unknown", "AlowUsers x", False), ("authenticationmethods", "AuthenticationMethods publickey,password", False),
-                ("chroot", "ChrootDirectory /srv", False), ("include", "Include /etc/ssh/more.conf", False),
+                ("chroot", "ChrootDirectory /srv", False), ("include", "Include /etc/ssh/sshd_conf*", False), ("include_of_nothing", "Include /etc/ssh/no-such-dir/*.conf", True),
                 ("in_match", "Match all\n  PermitTTY no", False), ("harmless", "X11Forwarding no\nUsePAM yes", True)):
             rc, out, err = sudo_sh(ssh, user, pw, write_cmd("/tmp/sshdcfg-kw.conf", line) + f"; {SSHD2_BIN} -t -f /tmp/sshdcfg-kw.conf")
             step(f"cfg_keyword_{name}", rc == 0 if good else (rc == 1 and "line " in out + err), f"rc={rc} err={(out + err).strip()[-120:]!r}")
+        # A restriction that cannot be enforced refuses logins; the server keeps running and counts a changed file.
+        for name, extra, want in (("restriction", "ChrootDirectory /srv\n", False), ("unknown", "AlowUsers x\n", False),
+                                  ("in_this_match", f"Match User {user}\n  ChrootDirectory /srv\n", False),
+                                  ("in_another_match", "Match User nobody-such\n  ChrootDirectory /srv\n", True),
+                                  ("bad_list", "AllowUsers\n", False), ("global_in_match", "Match all\n  MaxStartups 5\n", True)):
+            if conf(extra):
+                rc, out, err = login()
+                step(f"cfg_refuse_{name}", (rc == 0 and out.strip() == user) if want else rc == 255, f"rc={rc} err={err.strip()[-100:]!r}")
         # --- development password: accepted here, because this image was built for a VM ----
         rc, out, err = ssh.run(user, "cat /proc/cmdline", key=True)
         step("cfg_vm_image_mark", "leandros.vmimage=1" in out.split(), f"cmdline={out.strip()[-160:]!r}")

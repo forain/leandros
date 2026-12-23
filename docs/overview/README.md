@@ -74,6 +74,7 @@ The dated record of how it got here is in [History](history.md); the live list o
 - [Design principles](design-principles.md) — the cross-cutting rules every subsystem follows, and why.
 - [Workspace layout](workspace-layout.md) — crates, directories and the sibling repositories the build uses.
 - [History](history.md) — a dated milestone timeline with commit ids.
+- [Release notes](release-notes.md) — changes that can need an action on an updated system.
 
 ## See also
 

@@ -1129,7 +1129,7 @@ else
         # VirtIO-GPU console on a secondary, unseen head.  Disabling it makes
         # VirtIO-GPU the sole display — matching the UEFI path above.
         exec $QEMU_SYSTEM $MACHINE_ARGS -cpu max -accel tcg -m ${LEANDROS_QEMU_MEM:-4G} \
-            -kernel "$KERNEL_ELF" -append "root=/dev/vda" \
+            -kernel "$KERNEL_ELF" -append "root=/dev/vda leandros.vmimage=1" \
             -device loader,file=initrd-x86_64.cpio,addr=0x10000000,force-raw=on \
             -drive if=none,id=data0,format=raw,file="$DATA0_IMG" \
             -device virtio-blk-pci,drive=data0 \

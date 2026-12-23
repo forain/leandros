@@ -238,6 +238,10 @@ impl Mon {
         if accounts::locked(user) {
             return Err("account is locked");
         }
+        if let Some(why) = &cfg.refuse {
+            log(&format!("{}: sshd_config {why}", self.peer));
+            return Err("sshd_config has a restriction this server cannot enforce");
+        }
         if !cfg.rules.is_empty() {
             return cfg.rules.check(&user.name, &accounts::group_names(user), self.peer.ip());
         }

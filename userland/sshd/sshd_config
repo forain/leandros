@@ -2,7 +2,8 @@
 # The OpenSSH keywords below are the ones this server understands. Another keyword
 # is logged to /var/log/sshd.log and ignored only when nobody gets in because of
 # that; with an unknown keyword, or one that restricts access and is not supported,
-# sshd does not start. Check a changed file with `sshd -t`. Of a repeated keyword the
+# sshd runs but refuses every login (inside Match: the logins the block applies to).
+# ALWAYS check a changed file with `sshd -t`. Of a repeated keyword the
 # first value counts. Restart: kill the sshd process, init starts it again. Disable
 # at boot: touch /etc/ssh/sshd_not_to_be_run (or boot with sshd=0 on the kernel
 # command line).

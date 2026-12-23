@@ -113,7 +113,7 @@ All lines carry `"ev"`. Errors go to stdout as an `error` event in JSON mode
 | `disk` (`list`) | `name`, `dev`, `size` (bytes), `model` (may be empty), `bus` (`nvme`/`virtio`/`sd`/`mmc`), `removable`, `ro`, `boot`, `eligible`, `reason` (empty when eligible; `boot disk`, `has mounted partitions`, `too small`, `read-only`, `removable`), `parts`: `[{n, kind, size}]` |
 | `plan` | `target`, `bus`, `size`, `root_partuuid`, `*_start`/`*_sectors` for `esp`, `root`, `home`, `log` (512-byte sectors), `f2fs_bytes`, `nvme_rw` |
 | `conf` (`--dry-run`) | `old`, `new` text of the boot ESP limine.conf |
-| `step` | `name` (`gpt`, `esp`, `log`, `home`, `root`, `verify`, `identity`, with setup flags `personalize`), `pct` 0-100. Emitted in that order. While `root` runs, `/` is read-only. |
+| `step` | `name` (`gpt`, `log`, `home`, `root`, `verify`, `identity`, with setup flags `personalize`, then `esp`), `pct` 0-100. Emitted in that order. While `root` runs, `/` is read-only. |
 | `info` | `msg` |
 | `done` | `target`, `root_partuuid`, `disk_guid`, `root_sha256` (`{"ev":"done","dry_run":true}` for a dry run) |
 | `error` | `msg` |

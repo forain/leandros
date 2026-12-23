@@ -145,6 +145,11 @@ const HARMLESS: &[&str] = &[
     "pidfile", "printlastlog", "printmotd", "rekeylimit", "strictmodes", "syslogfacility",
     "tcpkeepalive", "unusedconnectiontimeout", "channeltimeout", "usedns", "usepam", "versionaddendum",
     "x11displayoffset", "x11forwarding", "x11uselocalhost", "xauthlocation", "sshdsessionpath", "sshdauthpath",
+    // Without an effect in today's OpenSSH as well, or additions of distributions.
+    "dsaauthentication", "rsaauthentication", "rhostsrsaauthentication", "rhostsauthentication", "protocol",
+    "keyregenerationinterval", "serverkeybits", "useprivilegeseparation", "uselogin", "skeyauthentication",
+    "authorizedkeysfile2", "checkmail", "pamauthenticationviakbdint", "reversemappingcheck", "verifyreversemapping",
+    "gssapikeyexchange", "gssapistorecredentialsonrekey", "gssapikexalgorithms", "debianbanner",
 ];
 
 /// Keywords that restrict access and are not implemented, with the values that restrict nothing.
@@ -164,12 +169,32 @@ const RESTRICTING: &[(&str, &[&str])] = &[
     ("include", &[]),
 ];
 
+/// `Include` of patterns that name no file has no effect. A relative one is below /etc/ssh, as in OpenSSH.
+/// Only the last component may have wildcards; anything that cannot be decided counts as a file.
+fn includes_nothing(val: &str) -> bool {
+    let Ok(pats) = words(val) else { return false };
+    pats.iter().all(|p| {
+        let p = if p.starts_with('/') { p.clone() } else { format!("/etc/ssh/{p}") };
+        let Some((dir, name)) = p.rsplit_once('/') else { return false };
+        if dir.contains(['*', '?', '[']) || name.contains('[') {
+            return false;
+        }
+        match std::fs::read_dir(if dir.is_empty() { "/" } else { dir }) {
+            Ok(mut d) => !d.any(|e| e.map_or(true, |e| glob(name, &e.file_name().to_string_lossy()))),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
 /// A keyword the server does not implement: `Ok` when it may be ignored (with a log line), an error
-/// when the server must not start, because a rule of the administrator would be missing or because
-/// the keyword is not known at all.
+/// when logins must be refused, because a rule of the administrator would be missing or because the
+/// keyword is not known at all.
 pub fn unsupported(key: &str, val: &str) -> Result<(), String> {
     // MaxSessions: the number has no effect here, but 0 means "no session at all".
     if HARMLESS.contains(&key) || (key == "maxsessions" && val.parse::<u32>().is_ok_and(|n| n > 0)) {
+        return Ok(());
+    }
+    if key == "include" && includes_nothing(val) {
         return Ok(());
     }
     match RESTRICTING.iter().find(|(k, _)| *k == key) {
@@ -264,11 +289,11 @@ mod tests {
     #[test]
     fn keywords_that_are_not_implemented() {
         for (k, v) in [("x11forwarding", "no"), ("usepam", "yes"), ("chrootdirectory", "none"), ("permittty", "yes"),
-                       ("authenticationmethods", "any"), ("maxsessions", "10"), ("kbdinteractiveauthentication", "no")] {
+                       ("authenticationmethods", "any"), ("maxsessions", "10"), ("protocol", "2"), ("include", "/nonexistent-dir/*.conf"), ("kbdinteractiveauthentication", "no")] {
             assert!(unsupported(k, v).is_ok(), "{k} {v}");
         }
         for (k, v) in [("chrootdirectory", "/srv"), ("permittty", "no"), ("authenticationmethods", "publickey,password"),
-                       ("permitopen", "none"), ("maxsessions", "0"), ("addressfamily", "inet"), ("include", "/etc/ssh/sshd_config.d/*.conf"), ("alowusers", "a")] {
+                       ("permitopen", "none"), ("maxsessions", "0"), ("addressfamily", "inet"), ("include", "/etc/pass*"), ("include", "/nonexistent-dir/x /etc/passwd"), ("include", "/*/passwd"), ("alowusers", "a")] {
             assert!(unsupported(k, v).is_err(), "{k} {v}");
         }
     }

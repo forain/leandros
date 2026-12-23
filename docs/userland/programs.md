@@ -117,8 +117,10 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
   block replace the global ones), and so does `DisableForwarding`. Of any other repeated keyword the first value counts.
   A keyword this server does not implement is logged and ignored only when that lets nobody in
   (`X11Forwarding`, `UsePAM`, `Banner`, `Ciphers`, ...). With an unknown keyword, or one that restricts access and is not
-  implemented (`AuthenticationMethods`, `ChrootDirectory`, `PermitTTY no`, `Include`, ...), `sshd` prints the
-  line and does not start, as OpenSSH does (`src/access.rs`).
+  implemented (`AuthenticationMethods`, `ChrootDirectory`, `PermitTTY no`, an `Include` that names a file, ...), `sshd` runs but
+  refuses every login, or inside a `Match` block those the block applies to, and says the line on the console and in
+  `/var/log/sshd.log`. OpenSSH does not start in that case; here a changed file takes effect with the next connection,
+  without a restart. `sshd -t` prints the lines and exits with 1 (`src/access.rs`).
 - **Development passwords.** A password equal to the user name is accepted only in an image built for a virtual
   machine (`DevPasswordAuthentication local`, the default). `build-all.sh` marks its QEMU disk image with
   `leandros.vmimage=1` on the kernel command line; USB, Raspberry Pi and EC2 images and installed systems have no mark,

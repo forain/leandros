@@ -110,6 +110,9 @@ pub struct Config {
     pub disable_forwarding: bool,
     /// `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups`.
     pub rules: access::Rules,
+    /// Why nobody may log in with this configuration: a line that restricts access in a way this server
+    /// cannot enforce, or that it does not understand. In a Match block it holds for that block alone.
+    pub refuse: Option<String>,
     /// `Match` blocks, in file order; applied per connection once the user is known.
     pub matches: Vec<MatchBlock>,
 }
@@ -124,6 +127,8 @@ pub struct MatchBlock {
     /// (criterion, pattern list), criterion lowercase: user, group, host, address, localaddress, localport, rdomain.
     pub crit: Vec<(String, String)>,
     pub lines: Vec<(String, String)>,
+    /// See `Config::refuse`.
+    pub refuse: Option<String>,
 }
 
 /// Keywords a Match block may set.
@@ -181,6 +186,9 @@ impl Config {
                 });
             if !ok {
                 continue;
+            }
+            if eff.refuse.is_none() {
+                eff.refuse = b.refuse.clone();
             }
             for (k, v) in &b.lines {
                 let first = seen.insert(k.clone());
@@ -242,6 +250,7 @@ impl Default for Config {
             revoked_keys: None,
             disable_forwarding: false,
             rules: access::Rules::default(),
+            refuse: None,
             matches: Vec::new(),
         }
     }
@@ -397,10 +406,28 @@ fn parse_match(val: &str) -> Result<MatchBlock, String> {
     Ok(b)
 }
 
+/// Keywords of the global section that have no effect inside a Match block.
+const GLOBAL_KEYWORDS: &[&str] = &[
+    "port", "listenaddress", "hostkey", "subsystem", "setenv", "maxauthtries", "logingracetime", "maxstartups",
+    "permitemptypasswords", "trustedusercakeys",
+];
+
+/// Restrictions whose value may be wrong: that refuses logins, it does not stop the server.
+const REFUSING: &[&str] = &["allowusers", "denyusers", "allowgroups", "denygroups", "disableforwarding"];
+
+/// Collect the reasons, one after the other.
+fn refuse(to: &mut Option<String>, why: String) {
+    match to {
+        Some(t) => *t = format!("{t}; {why}"),
+        None => *to = Some(why),
+    }
+}
+
 /// The OpenSSH sshd_config subset this server understands. Keywords are
 /// case-insensitive. A keyword it does not implement is reported and ignored only when
-/// that lets nobody in; one that restricts access, or that OpenSSH does not know either, is
-/// an error, and the server does not start (`access::unsupported`).
+/// that lets nobody in. One that restricts access, or that is not known at all, does not stop
+/// the server, which may be the only way to correct the file: the logins it could concern are
+/// refused, with the line in the log (`refuse`), until the file is changed.
 fn parse_config(text: &str, cfg: &mut Config) -> Result<(), String> {
     let mut cur: Option<MatchBlock> = None;
     let mut seen = std::collections::HashSet::new();
@@ -420,24 +447,31 @@ fn parse_config(text: &str, cfg: &mut Config) -> Result<(), String> {
         }
         if let Some(b) = cur.as_mut() {
             if MATCH_KEYWORDS.contains(&key.as_str()) {
-                apply_kw(&mut cfg.clone(), &key, val).map_err(err)?;
-                b.lines.push((key, val.to_string()));
-            } else if apply_kw(&mut cfg.clone(), &key, val).map_err(err)? {
-                return Err(err(format!("{key} is not supported inside Match")));
+                match apply_kw(&mut cfg.clone(), &key, val) {
+                    Ok(_) => b.lines.push((key, val.to_string())),
+                    Err(m) if REFUSING.contains(&key.as_str()) => refuse(&mut b.refuse, err(m)),
+                    Err(m) => return Err(err(m)),
+                }
+            } else if GLOBAL_KEYWORDS.contains(&key.as_str()) {
+                log(&format!("config line {}: ignoring {key} inside Match (it is a global keyword here)", n + 1));
+            } else if let Err(m) = access::unsupported(&key, val) {
+                refuse(&mut b.refuse, err(m));
             } else {
-                access::unsupported(&key, val).map_err(err)?;
                 log(&format!("config line {}: ignoring {key} (not supported)", n + 1));
             }
             continue;
         }
         // A repeated keyword is still checked, but the first value stays.
         let first = seen.insert(key.clone()) || REPEATED.contains(&key.as_str());
-        let known = if first { apply_kw(cfg, &key, val) } else { apply_kw(&mut cfg.clone(), &key, val) }.map_err(err)?;
-        if !known {
-            access::unsupported(&key, val).map_err(err)?;
-            log(&format!("config line {}: ignoring {key} (not supported)", n + 1));
-        } else if !first {
-            log(&format!("config line {}: {key} is set above, the first value counts", n + 1));
+        match if first { apply_kw(cfg, &key, val) } else { apply_kw(&mut cfg.clone(), &key, val) } {
+            Ok(true) if first => {}
+            Ok(true) => log(&format!("config line {}: {key} is set above, the first value counts", n + 1)),
+            Ok(false) => match access::unsupported(&key, val) {
+                Ok(()) => log(&format!("config line {}: ignoring {key} (not supported)", n + 1)),
+                Err(m) => refuse(&mut cfg.refuse, err(m)),
+            },
+            Err(m) if REFUSING.contains(&key.as_str()) => refuse(&mut cfg.refuse, err(m)),
+            Err(m) => return Err(err(m)),
         }
     }
     if let Some(b) = cur.take() {
@@ -639,6 +673,24 @@ fn main() {
         }
         Err(e) => {
             eprintln!("sshd: {config_path}: {e}");
+            std::process::exit(1);
+        }
+    }
+    if !child_mode {
+        // To stderr as well: init's console shows it when the server starts.
+        let of_block = |b: &MatchBlock| b.refuse.as_ref().map(|r| (r.clone(), "logins the Match block applies to"));
+        let mut refusals: Vec<_> = cfg.refuse.iter().map(|r| (r.clone(), "ALL logins")).collect();
+        refusals.extend(cfg.matches.iter().filter_map(of_block));
+        for (why, whom) in &refusals {
+            let msg = format!("{config_path}: {why}: {whom} are REFUSED until this is changed (check it with sshd -t)");
+            if !test_only {
+                log(&msg);
+            }
+            if !to_stderr {
+                eprintln!("sshd: {msg}");
+            }
+        }
+        if test_only && !refusals.is_empty() {
             std::process::exit(1);
         }
     }

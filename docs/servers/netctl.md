@@ -433,7 +433,7 @@ Bytes of an entry beyond 288 are ignored, so entries may grow.
 4. Write it to the slot that is **not** the current winner, always as a new file: relative to the opened directory, create `profiles.X.new` with `O_CREAT|O_EXCL|O_NOFOLLOW`, give it the directory's group and mode 0660, write, `fsync`, `renameat` over the slot. An existing slot is never opened for writing.
 5. Issue `NETCTL_RELOAD_PROFILES`.
 
-Readers and writers open a slot with `O_NOFOLLOW`. A name that is not a regular file with one link counts as an invalid slot, and the next write replaces it. A slot that belongs to neither root nor the directory's group, or that others may write, is an error, and so is a directory that is not root's.
+`netctl` and the NetworkManager shim open a slot with `O_NOFOLLOW`, for reading and for writing. The kernel reads the slots by their path and follows a link like any other open; it takes a file only when its magic, version, length and checksum are right, and reports nothing else of its content. For the programs, a name that is not a regular file with one link counts as an invalid slot, and the next write replaces it. A slot that belongs to neither root nor the directory's group, or that others may write, is an error, and so is a directory that is not root's.
 
 Two concurrent writers serialize with `flock(LOCK_EX)` on `profiles.a` when the VFS provides it; since a write replaces the file, the holder checks after locking that the name still means the locked file, and opens it again if not. Otherwise the last writer wins, and a writer re-reads after its reload and retries if its `seq` lost. Writers preserve entries and `global_flags` they do not understand by round-tripping the list.
 
