@@ -277,6 +277,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     {
         sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);
         sysfs_server::cpu::set(cpu_topology(boot_info));
+        sysfs_server::params::set_modules(sysfs_server::params::Modules { each: crate::kmod::exports::params, store: crate::kmod::exports::param_store });
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
         if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
     }

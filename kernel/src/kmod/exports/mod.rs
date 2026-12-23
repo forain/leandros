@@ -36,6 +36,7 @@ mod fsk;
 mod input;
 mod wifi;
 mod thermal;
+mod param;
 mod powercap;
 mod acpi;
 mod smn;
@@ -83,6 +84,7 @@ pub use i2c::*;
 pub use usbfn::*;
 #[cfg(target_arch = "x86_64")]
 pub use msr::*;
+pub use param::*;
 pub use powercap::*;
 pub use hci::*;
 pub use core_::*;
@@ -208,6 +210,7 @@ const _: sys::WaitNotifyFn = kapi_fw_release;
 const _: sys::SecretPeekFn = kapi_secret_peek;
 const _: sys::ExtEventStatsFn = kapi_ext_event_stats;
 const _: sys::ProcPrimeFn = kapi_proc_prime;
+const _: sys::ParamRegisterFn = kapi_param_register;
 const _: sys::V4l2RegisterFn = kapi_v4l2_register;
 const _: sys::TickRegisterFn = kapi_tick_register;
 const _: sys::UsbClassRegisterFn = kapi_usb_class_register;
@@ -447,6 +450,7 @@ ksymtab! {
     sym!("kapi_secret_peek", kapi_secret_peek),
     sym!("kapi_ext_event_stats", kapi_ext_event_stats),
     sym!("kapi_proc_prime", kapi_proc_prime),
+    sym!("kapi_param_register", kapi_param_register),
     sym!("kapi_wq_create", kapi_wq_create),
     sym!("kapi_wq_queue", kapi_wq_queue),
     sym!("kapi_wq_flush", kapi_wq_flush),

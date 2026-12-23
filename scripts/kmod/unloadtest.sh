@@ -23,6 +23,7 @@ python3 "$RT" "$arch" ul1 --cmdline "kmod.leaktick=1 kmod.stage=1" \
   "for d in /lib/modules/*/; do if kmodctl load \${d}hello.kmod >/dev/null 2>&1; then kmodctl rmmod hello >/dev/null 2>&1; MD=\${d%/}; break; fi; done; echo MD=\$MD" \
   "for i in \$(seq 1 $N); do kmodctl load $M/hello.kmod >/dev/null 2>&1 || echo LOADFAIL \$i; kmodctl rmmod hello >/dev/null 2>&1 || echo UNLOADFAIL \$i; done; echo HELLOLOOP_DONE" \
   "kmodctl rmmod hello; echo ENOENT_RC=\$?" \
+  "P=/sys/module/hello/parameters/level; kmodctl load $M/hello.kmod; echo PARAM_WAS=\$(cat \$P) MODE=\$(stat -c %a \$P); echo 5 > \$P; echo PARAM_IS=\$(cat \$P); (echo 7 > \$P) 2>/dev/null; echo PARAM_BUSY=\$?; (echo 10 > \$P) 2>/dev/null; echo PARAM_MAX=\$? NOW=\$(cat \$P); kmodctl rmmod hello; test -e \$P; echo PARAM_GONE=\$?" \
   "kmodctl load $M/kmbad_hang.kmod; kmodctl rmmod kmbad_hang; echo HANGRM_RC=\$?; kmodctl load $M/kmbad_hang.kmod; echo HANGRELOAD_RC=\$?; cat /proc/modules" \
   "kmodctl load $M/kmbad_reload.kmod; sleep 1; kmodctl rmmod kmbad_reload; kmodctl load $M/kmbad_reload.kmod; sleep 1; kmodctl rmmod kmbad_reload; echo RELOAD_DONE" \
   "o=\$(kmodctl rmmod i915 2>&1); echo NOEXIT_RC=\$? OUT=\$o" \
@@ -38,6 +39,11 @@ check() { if grep -aq -- "$1" "$L"; then echo "ok   $2"; else echo "FAIL $2"; fa
 nocheck() { if grep -aq -- "$1" "$L"; then echo "FAIL $2"; fail=1; else echo "ok   $2"; fi; }
 check HELLOLOOP_DONE "hello loop finished"
 nocheck '^\(LOADFAIL\|UNLOADFAIL\) [0-9]' "hello x$N load/unload clean"
+check 'PARAM_WAS=1 MODE=644' "a module's setting is shown"
+check 'PARAM_IS=5' "and can be changed"
+check 'PARAM_BUSY=1' "the module refuses a value"
+check 'PARAM_MAX=1 NOW=5' "a value over the maximum is refused"
+check 'PARAM_GONE=1' "the setting goes with the module"
 check 'ENOENT_RC=1' "rmmod of unloaded module fails"
 check 'No such file' "ENOENT reported"
 check 'ZOMBIE: exit timeout' "kmbad_hang becomes Zombie"

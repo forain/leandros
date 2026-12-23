@@ -78,7 +78,7 @@ through a link, `card0-HDMI-A-1`), set for sysfs. Registered at `class/{rtc,leds
 
 ## /sys/kernel, /sys/module
 `servers/sysfs/src/kern.rs`: `/sys/module/<name>/{initstate,coresize,refcnt,taint,parameters/,holders/}` for every module in the kmod
-registry (names from `arch_kmod_report`; no module parameters exist yet, so `parameters/` is empty), `/sys/kernel/uevent_seqnum`,
+registry (names from `arch_kmod_report`; a loadable module registers its changeable settings with `kapi_param_register`), `/sys/kernel/uevent_seqnum`,
 `/sys/kernel/security/` (empty directory, the mount point). `/sys/fs/cgroup` stays the cgroup2 mount point.
 
 ## Tests
@@ -90,12 +90,13 @@ regression test stays); the fix `mnttest mountinfo_*` (nested `strtok`) and the 
 mount) are from this lane.
 
 ## Not done (open)
-* `/sys/fs/f2fs/<dev>/` is read-only (`servers/sysfs/src/f2fs.rs`: cp_version, features, free_segments, main_blkaddr, read_only, segment_count_main, valid_blocks, valid_nodes; list from `f2fs_server::sysfs_mounts`, refreshed by `sysfs_ev::F2FS` on mount/unmount). `/sys/kernel/mm/transparent_hugepage` (no consumer).
+* `/sys/fs/f2fs/<dev>/` is read-only (`servers/sysfs/src/f2fs.rs`: cp_version, features, free_segments, main_blkaddr, read_only, segment_count_main, valid_blocks, valid_nodes; list from `f2fs_server::sysfs_mounts`, refreshed by `sysfs_ev::F2FS` on mount/unmount). `feature_list/` says for each of Linux's features if the volume has it.
 * Module parameters: `/sys/module/<m>/parameters/<p>` come from `module.param=value` tokens of the kernel command line plus
   `module.sig_enforce` (`arch_kmod_params`), read-only, and from the table in `servers/sysfs/src/params.rs`: `vfs.fast`, `f2fs.mra` and
   `f2fs.fsync_delay_ms` are 0644, show the value in force and can be written by root of the initial user namespace (EINVAL for
-  anything but a decimal number in range). A built-in module with parameters has only `parameters/`. An =m module cannot register
-  its own yet.
+  anything but a decimal number in range). A built-in module with parameters has only `parameters/`. An =m module registers
+  its own with `kapi_param_register` (`kernel/src/kmod/exports/param.rs`; `e1000e.debug`, `hello.level`): the calls into the module go
+  through its gate and the files go with it.
 * f2fs `gc_urgent` and the other cleaner tunables of Linux have nothing to act on here: blocks are updated in place and there is no
   segment cleaner.
 * Attribute `show` snapshots are kept per handle; only the requested window is copied out of the lock.
