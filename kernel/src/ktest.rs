@@ -414,6 +414,7 @@ fn t_kstackguard() -> T {
         });
         t.check(ok, &format!("round {}: {} stacks work, nothing is mapped below and above them", round, held.len()));
         for b in held { mm::kstack::free(b); }
+        t.check(kstack_settle(), "ready for the next round");
     }
     // A CPU stack (256 KiB) made of single pages.
     let cpu = mm::kstack::alloc_cpu();
@@ -478,6 +479,8 @@ fn kstack_churn(t: &mut T) -> Vec<usize> {
     let all = make(800);
     t.check(all.len() == 800, "800 task stacks");
     for b in all { mm::kstack::free(b); }
+    // Else the 200 may all come from a cache that grew behind late flushes, and none is made.
+    t.check(kstack_settle(), "the freed stacks are flushed and the cache is short again");
     make(200)
 }
 
