@@ -18,6 +18,8 @@
 //!   execmt    a non-leader thread execve()s while siblings spin.
 //!   fair      2×ncpu spinners + yielders: every spinner progresses in every
 //!             250 ms window; spinners' CPU time within ±10 % of the mean.
+//!   latestart a waiting thread gets its turn although others keep arriving from
+//!             another CPU's queue.
 //!   reap      a storm of short children reaped by waitpid and by pidfd+poll.
 //!
 //! usage: schedstress [short|full] [case]      (default full, all cases)
@@ -70,6 +72,7 @@ extern "C" {
     fn eventfd(init: u32, flags: i32) -> i32;
     fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
     fn sched_yield() -> i32;
+    fn sched_getcpu() -> i32;
     fn sched_setaffinity(pid: i32, sz: usize, mask: *const u64) -> i32;
     fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     fn alarm(s: u32) -> u32;
@@ -976,6 +979,126 @@ fn case_twowake(c: &Ctx) -> bool {
     true
 }
 
+/// Tasks that keep arriving from another CPU must not keep a waiting one off the
+/// CPU. Ten workers run 8 ms on CPU 1, go to sleep on CPU 0, and are sent back
+/// to CPU 1 by a change of their affinity plus a wake, so every wake crosses
+/// queues (a plain ping-pong does not: a lone wakee joins its waker's CPU). A
+/// nice 19 hog keeps CPU 0's queue moving while they sleep. They came back with
+/// credit for that time and went ahead of everything on CPU 1, for good.
+/// The victim is pinned to CPU 1 and woken once per round; its turn must come
+/// within a second (one 40 ms slice for each task there is 440 ms).
+fn case_latestart(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  latestart: skipped (1 CPU)"); return true; }
+    // CPU 1 full of workers is 125 wakes per second; much less leaves it idle
+    // at times and shows nothing: a busy host. Another try, then no verdict.
+    const MIN_PER_S: u64 = 80;
+    for _ in 0..3 {
+        let (waits, per_s) = latestart_run(c);
+        println!("  latestart: waits {:?} ms, {} wakes/s crossed to CPU 1", waits, per_s);
+        if per_s < MIN_PER_S { sleep_ms(1000); continue; }
+        // One slow round may be the host taking the vCPU away.
+        let worst = waits.iter().copied().max().unwrap_or(0);
+        let slow = waits.iter().filter(|&&w| w > LATE_LIMIT_MS).count();
+        if slow >= 2 || worst >= LATE_GIVE_UP_MS { println!("latestart_delay: FAIL worst {} ms, {} rounds over {} ms", worst, slow, LATE_LIMIT_MS); return false; }
+        return true;
+    }
+    println!("  latestart: SKIPPED, no verdict: under {} wakes/s crossed queues in 3 tries (busy host)", MIN_PER_S);
+    true
+}
+
+const LATE_LIMIT_MS: u64 = 1000;
+const LATE_GIVE_UP_MS: u64 = 3000;
+
+/// One try: the victim's wait in each round (ms), and the wakes per second that
+/// crossed to CPU 1.
+fn latestart_run(c: &Ctx) -> (Vec<u64>, u64) {
+    const WORKERS: usize = 10;
+    const BUSY: u32 = 1;
+    const ASLEEP: u32 = 0;
+    struct Worker { state: AtomicU32, tid: AtomicU32, slept_at: AtomicU64, runs: AtomicU64 }
+    let base = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ws: Arc<Vec<Worker>> = Arc::new((0..WORKERS).map(|_| Worker {
+        state: AtomicU32::new(BUSY), tid: AtomicU32::new(0), slept_at: AtomicU64::new(0), runs: AtomicU64::new(0),
+    }).collect());
+    pin_self(Some(0)); // the threads below start here and inherit it
+    let (ctr, gap) = (counters(1), counters(1));
+    let hog = spawn_hog(0, Some(0), 19, &stop, &ctr, &gap);
+
+    // The victim sleeps on CPU 1 before the workers fill it.
+    let go = Arc::new(AtomicU32::new(0));
+    let ran = Arc::new(AtomicU32::new(0));
+    let victim = {
+        let (go, ran, stop) = (go.clone(), ran.clone(), stop.clone());
+        thread::spawn(move || {
+            pin_self(Some(1));
+            while !stop.load(Ordering::Relaxed) {
+                let done = ran.load(Ordering::Relaxed);
+                if go.load(Ordering::Acquire) == done { futex_wait(&go, done, 5000); continue; }
+                ran.store(go.load(Ordering::Acquire), Ordering::Release);
+            }
+        })
+    };
+    sleep_ms(50);
+    let mut hs = Vec::new();
+    for k in 0..WORKERS {
+        let (ws, stop) = (ws.clone(), stop.clone());
+        hs.push(thread::spawn(move || {
+            let w = &ws[k];
+            w.tid.store(gettid(), Ordering::Release);
+            while !stop.load(Ordering::Relaxed) {
+                // Sleep with CPU 0 as the home queue.
+                pin_self(Some(0));
+                while unsafe { sched_getcpu() } != 0 { unsafe { sched_yield(); } }
+                w.slept_at.store(base.elapsed().as_millis() as u64, Ordering::Relaxed);
+                w.state.store(ASLEEP, Ordering::Release);
+                while w.state.load(Ordering::Acquire) == ASLEEP && !stop.load(Ordering::Relaxed) { futex_wait(&w.state, ASLEEP, 2000); }
+                if unsafe { sched_getcpu() } == 1 { w.runs.fetch_add(1, Ordering::Relaxed); }
+                let t = thread_cpu_ns();
+                while thread_cpu_ns() - t < 8_000_000 { core::hint::spin_loop(); }
+            }
+        }));
+    }
+    // Sends the sleepers to CPU 1. 5 ms asleep: the futex wait has parked by then.
+    let sender = {
+        let (ws, stop) = (ws.clone(), stop.clone());
+        thread::spawn(move || while !stop.load(Ordering::Relaxed) {
+            for w in ws.iter() {
+                let slept = (base.elapsed().as_millis() as u64).saturating_sub(w.slept_at.load(Ordering::Relaxed));
+                if w.state.load(Ordering::Acquire) != ASLEEP || slept < 5 { continue; }
+                let mask = [2u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                unsafe { sched_setaffinity(w.tid.load(Ordering::Acquire) as i32, 128, mask.as_ptr()); }
+                w.state.store(BUSY, Ordering::Release);
+                futex_wake(&w.state, 1);
+            }
+            sleep_ms(1);
+        })
+    };
+    sleep_ms(300);
+    let crossed = |ws: &Vec<Worker>| ws.iter().map(|w| w.runs.load(Ordering::Relaxed)).sum::<u64>();
+    let (r0, t0) = (crossed(&ws), Instant::now());
+    let rounds = if c.short { 5 } else { 20 };
+    let mut waits = Vec::new();
+    for r in 1..=rounds {
+        let t = Instant::now();
+        go.store(r, Ordering::Release);
+        futex_wake(&go, 1);
+        while ran.load(Ordering::Acquire) != r && t.elapsed() < Duration::from_millis(LATE_GIVE_UP_MS) { sleep_ms(1); }
+        waits.push(t.elapsed().as_millis() as u64);
+        if ran.load(Ordering::Acquire) != r { break; }
+        sleep_ms(20);
+    }
+    let per_s = (crossed(&ws) - r0) * 1000 / (t0.elapsed().as_millis() as u64).max(1);
+    stop.store(true, Ordering::Relaxed);
+    go.fetch_add(1, Ordering::Release);
+    futex_wake(&go, 1);
+    for w in ws.iter() { w.state.store(BUSY, Ordering::Release); futex_wake(&w.state, 1); }
+    let _ = (hog.join(), victim.join(), sender.join());
+    for h in hs { let _ = h.join(); }
+    pin_self(None);
+    (waits, per_s)
+}
+
 fn case_heavylone(c: &Ctx) -> bool {
     if c.ncpu < 2 { println!("  heavylone: skipped (1 CPU)"); return true; }
     let mut worst = 0u64;
@@ -1129,13 +1252,13 @@ fn main() {
     let c = Ctx { short, ncpu };
     unsafe { alarm(if short { 600 } else { 3000 }); }
     println!("schedstress: {} mode, {} CPUs, pid {}", if short { "short" } else { "full" }, ncpu, unsafe { getpid() });
-    let cases: [(&str, fn(&Ctx) -> bool); 16] = [
+    let cases: [(&str, fn(&Ctx) -> bool); 17] = [
         ("pingpong", case_pingpong), ("signals", case_signals), ("stopcont", case_stopcont),
         ("exitgroup", case_exitgroup), ("forkmt", case_forkmt), ("execmt", case_execmt),
         ("fair", case_fair), ("reap", case_reap),
         ("pinstarve", case_pinstarve), ("nicemig", case_nicemig), ("pullchurn", case_pullchurn),
         ("pullchurn2", case_pullchurn2), ("twowake", case_twowake), ("heavylone", case_heavylone),
-        ("cputime", case_cputime), ("heldcpu", case_heldcpu),
+        ("cputime", case_cputime), ("heldcpu", case_heldcpu), ("latestart", case_latestart),
     ];
     let mut failures = 0;
     for (name, f) in cases {

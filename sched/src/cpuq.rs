@@ -27,7 +27,8 @@
 //!   its weight (`slice_vt`), and is re-anchored on the new queue's
 //!   reference (`place_floor`: the queue's real minimum when it has tasks,
 //!   `GVT - LAG_MAX` only when it is empty). A stale or lagging queue so
-//!   cannot hand out a large head start. `GVT` (the largest queue minimum)
+//!   cannot hand out a large head start. A sleeper's credit is the one it
+//!   had when it left its queue (`wake_ref`). `GVT` (the largest queue minimum)
 //!   bounds how far behind any placement may start.
 
 use core::cell::UnsafeCell;
@@ -285,6 +286,12 @@ fn pickable(i: usize) -> bool {
         && s.q_gen.load(Ordering::Relaxed) == s.gen.load(Ordering::Relaxed)
 }
 
+/// Slot `i` has been Ready for longer than `j`.
+#[inline]
+fn waits_longer(i: usize, j: usize) -> bool {
+    SCHED[i].ready_since.load(Ordering::Relaxed) < SCHED[j].ready_since.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn filtered(i: usize) -> bool {
     let s = &SCHED[i];
@@ -362,6 +369,24 @@ impl RqGuard {
     /// GVT-based: the task's vruntime is relative to this queue).
     #[inline]
     pub fn own_ref(&self) -> u64 { self.min_vr }
+
+    /// Slot `idx` leaves Ready (sleep, stop) with this queue as its home.
+    #[inline]
+    pub fn note_leave(&self, idx: usize) { SCHED[idx].leave_ref.store(self.min_vr, Ordering::Relaxed); }
+
+    /// The reference for the lag of a sleeper woken onto another queue; `self`
+    /// is its home queue. Credit is what it had when it went to sleep (Linux
+    /// saves the lag at dequeue): measured now, all that its home queue ran in
+    /// the meantime would count as credit, a slice of it at every wake, and tasks
+    /// that wake each other across CPUs would stay ahead of a task waiting
+    /// on the destination for as long as they keep doing it. A lead does
+    /// shrink while the task sleeps.
+    #[inline]
+    pub fn wake_ref(&self, idx: usize) -> u64 {
+        let v = slot::vr(idx);
+        let left = SCHED[idx].leave_ref.load(Ordering::Relaxed);
+        if left > v { left } else { self.min_vr.min(v) }
+    }
 
     /// EEVDF over this queue: the eligible candidate with the earliest
     /// virtual deadline. Drops stale entries; skips quiesce-filtered tasks
@@ -441,7 +466,9 @@ impl RqGuard {
                 let v = slot::vr(i);
                 let d = slot::vd(i);
                 let eligible = (v as u128) * (sum_w as u128) <= sum_wv;
-                if eligible && best.map_or(true, |(_, b)| d < b) { best = Some((i, d)); }
+                // Equal deadlines (tasks placed on the same floor): who waits
+                // longest, not the lowest slot, which a new thread never has.
+                if eligible && best.map_or(true, |(j, b)| d < b || (d == b && waits_longer(i, j))) { best = Some((i, d)); }
                 if fallback.map_or(true, |(_, b)| v < b) { fallback = Some((i, v)); }
             }
         }
@@ -772,6 +799,8 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
             return;
         }
         g.insert(idx);
+    } else {
+        g.note_leave(idx);
     }
 }
 

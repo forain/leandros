@@ -85,6 +85,10 @@ pub struct SchedSlot {
     /// EEVDF virtual runtime / deadline (NICE0 tick units, see task.rs).
     pub vr: AtomicU64,
     pub vd: AtomicU64,
+    /// The home queue's reference (`min_vr`) when the task last left Ready: its
+    /// credit on another queue at the next wake is measured against this one
+    /// (`RqGuard::wake_ref`), so sleeping earns none.
+    pub leave_ref: AtomicU64,
     // ── line 2: dispatch mirror ──
     pub m_ctx: AtomicUsize,
     pub m_kst: AtomicUsize,
@@ -249,6 +253,7 @@ pub(crate) fn note_state(idx: u16, old: TaskState, new: TaskState) {
         R4_LAST_ST.store(((old as u32) << 8) | new as u32, Ordering::Relaxed);
     } else if s.on_rq.load(Ordering::Relaxed) != 0 {
         g.remove(i);
+        g.note_leave(i);
         R4_DEQ.fetch_add(1, Ordering::Relaxed);
     }
     drop(g);
