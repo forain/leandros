@@ -916,7 +916,10 @@ unsafe fn spin_delay(iters: u64) {
 const LEAK_BUDGET_KIB: u64 = 256;
 
 /// `MemFree:` from /proc/meminfo, in KiB (buddy free pages x 4).
-unsafe fn mem_free_kib() -> u64 {
+unsafe fn mem_free_kib() -> u64 { meminfo_kib(b"MemFree:") }
+
+/// The line `key` of /proc/meminfo, in KiB; 0 if there is none.
+unsafe fn meminfo_kib(key: &[u8]) -> u64 {
     let fd = open(b"/proc/meminfo\0".as_ptr(), O_RDONLY);
     if fd < 0 { return 0; }
     let mut buf = [0u8; 512];
@@ -929,7 +932,6 @@ unsafe fn mem_free_kib() -> u64 {
     }
     close(fd);
     let text = &buf[..n];
-    let key = b"MemFree:";
     let mut i = 0usize;
     while i + key.len() <= text.len() {
         if &text[i..i + key.len()] == key {
@@ -1565,6 +1567,79 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
     let mut st: c_int = 0;
     let rc = if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 9 };
     check(b"SYNCOBJ_LIMIT_PER_USER", rc == 0);
+
+    // Buffers of an ordinary user, whose pages are charged. Exit code 0 = right.
+    let buf = |f: c_int, mib: u32| {
+        let mut c = DrmModeCreateDumb::default();
+        c.width = 1024; c.height = 256 * mib; c.bpp = 32;
+        if ioctl(f, DRM_IOCTL_MODE_CREATE_DUMB, &mut c as *mut _) != 0 { 0 } else { c.handle }
+    };
+    let status = |child: i32| {
+        let mut st: c_int = 0;
+        if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 99 }
+    };
+
+    // A mapping outlives the handle: its pages keep their content and nobody else gets them.
+    let child = if two[0] >= 0 { fork() } else { -1 };
+    if child == 0 {
+        if setuid(54321) != 0 { _exit(2); }
+        let f = two[0];
+        let h = buf(f, 1);
+        let p = mapped(f, h);
+        if h == 0 || p.is_null() { _exit(3); }
+        let words = len / 4;
+        for i in 0..words { core::ptr::write_volatile(p.add(i), 0xC10_5ED0 ^ i as u32); }
+        destroy_dumb(f, h);
+        if !mapped(f, h).is_null() { _exit(4); }
+        for _ in 0..32 {
+            let h = buf(f, 1);
+            let q = mapped(f, h);
+            if h == 0 || q.is_null() { _exit(5); }
+            for i in 0..words { if core::ptr::read_volatile(q.add(i)) != 0 { _exit(6); } core::ptr::write_volatile(q.add(i), !0); }
+            munmap(q as *mut c_void, len);
+            destroy_dumb(f, h);
+        }
+        for i in 0..words { if core::ptr::read_volatile(p.add(i)) != 0xC10_5ED0 ^ i as u32 { _exit(7); } }
+        munmap(p as *mut c_void, len);
+        _exit(0);
+    }
+    check(b"DUMB_MAPPED_AFTER_CLOSE", status(child) == 0);
+
+    // The limit is three quarters of the memory; a buffer that is closed but still mapped counts.
+    // Only where that much is free with room to spare: running out of memory is another test.
+    const MIB: u32 = 4;
+    let (total, free) = (meminfo_kib(b"MemTotal:") >> 10, meminfo_kib(b"MemFree:") >> 10);
+    let limit = total / 4 * 3;
+    if free < limit + 384 {
+        puts(b"DUMB_PAGES_LIMIT_PER_USER: SKIP (too little free memory)\n\0".as_ptr());
+    } else {
+        let child = if two[1] >= 0 { fork() } else { -1 };
+        if child == 0 {
+            if setuid(54321) != 0 { _exit(2); }
+            let f = two[1];
+            let (mut sum, mut last, mut before) = (0u64, 0u32, 0u32);
+            while sum <= limit + 64 {
+                let h = buf(f, MIB);
+                if h == 0 { break; }
+                before = last;
+                last = h;
+                sum += MIB as u64;
+            }
+            if errno() != 12 || sum > limit + 1 || sum + 2 * (MIB as u64) < limit || before == 0 { _exit(3); }
+            // Closed and not mapped: its pages can be had again.
+            destroy_dumb(f, last);
+            if buf(f, MIB) == 0 { _exit(4); }
+            // Closed and mapped: not before the unmapping.
+            let p = mapped(f, before);
+            if p.is_null() { _exit(5); }
+            destroy_dumb(f, before);
+            if buf(f, MIB) != 0 || errno() != 12 { _exit(6); }
+            munmap(p as *mut c_void, len);
+            if buf(f, MIB) == 0 { _exit(7); }
+            _exit(0);
+        }
+        check(b"DUMB_PAGES_LIMIT_PER_USER", status(child) == 0);
+    }
     for x in two { if x >= 0 { close(x); } }
 
     // PRIME calls on something that is no DRM node: ENOTTY.

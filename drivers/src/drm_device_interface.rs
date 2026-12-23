@@ -1725,13 +1725,18 @@ pub fn pages_zero(phys: usize, len: usize) {
         let n = (len - off).min(STEP);
         unsafe { ptr::write_bytes(base.add(off), 0, n); }
         off += n;
-        if off < len && sched::irqs_masked() && sched::current_pid() != 0
-            && !sched::irqctx::in_interrupt() && sched::irqctx::atomic_depth() == 0 && sched::spinheld::held() == 0 {
-            // No task switch: the caller holds pages nobody else knows about.
-            sched::preempt_disable();
-            sched::irq_window();
-            sched::preempt_enable_no_resched();
-        }
+        if off < len { irq_breath(); }
+    }
+}
+
+/// A window for interrupts in a long loop, where they are masked and no spin
+/// lock is held. No task switch: the caller holds pages nobody else knows about.
+fn irq_breath() {
+    if sched::irqs_masked() && sched::current_pid() != 0
+        && !sched::irqctx::in_interrupt() && sched::irqctx::atomic_depth() == 0 && sched::spinheld::held() == 0 {
+        sched::preempt_disable();
+        sched::irq_window();
+        sched::preempt_enable_no_resched();
     }
 }
 
@@ -1746,8 +1751,9 @@ pub fn pages_free(phys: usize, order: usize) -> bool {
     BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
     let queued = BO_LEDGER.lock().is_charged(phys >> 12) && {
         let mut l = LINGERING.lock();
-        let ok = l.try_reserve(1).is_ok();
-        if ok { mm::pageref::watch_releases(true); l.push(Lingering { phys, order, clear: 0 }); }
+        // And one for the block a reaper may have in hand.
+        let ok = l.try_reserve(2).is_ok();
+        if ok { mm::pageref::watch_releases(true); l.push_back(Lingering { phys, order, clear: 0 }); }
         ok
     };
     if queued {
@@ -1775,32 +1781,69 @@ struct Lingering {
     /// a page can give rise to another one.
     clear: usize,
 }
-/// Leaf lock.
-static LINGERING: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
+/// Every block is in here, except the one the holder of `REAPER` looks at. Leaf lock.
+static LINGERING: Mutex<VecDeque<Lingering>> = Mutex::new(VecDeque::new());
+/// One reaper at a time: whoever has it knows that no block is in other hands.
+static REAPER: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
-/// Free the lingering blocks nobody maps any more. Task context, no lock held.
+/// Look at up to `max` of the next `left` lingering blocks and free those
+/// nobody maps any more. Returns how many are left to look at.
+fn lingering_pass(max: usize, left: usize) -> usize {
+    let _one = REAPER.lock();
+    let mut left = left.min(LINGERING.lock().len());
+    let mut n = 0;
+    while n < max && left > 0 {
+        let Some(mut b) = LINGERING.lock().pop_front() else { return 0 };
+        n += 1;
+        left -= 1;
+        if block_is_mapped(&mut b) {
+            // Has room: `pages_free` keeps a place for the one block that is out.
+            LINGERING.lock().push_back(b);
+        } else {
+            block_give_back(b.phys, b.order);
+            mm::pageref::watch_releases(false);
+        }
+        if n % 64 == 0 { irq_breath(); }
+    }
+    left
+}
+
+fn block_is_mapped(b: &mut Lingering) -> bool {
+    const STEP: usize = 16 << 20;
+    let len = mm::buddy::PAGE_SIZE << b.order;
+    while b.clear < len {
+        let n = (len - b.clear).min(STEP);
+        if let Some(off) = mm::pageref::first_tracked(b.phys + b.clear, n) { b.clear += off; return true; }
+        b.clear += n;
+        if b.clear < len { irq_breath(); }
+    }
+    false
+}
+
+/// All of them now, for an allocation that failed. Not where the caller may not sleep.
 fn lingering_reap() {
-    let mut list = ::core::mem::take(&mut *LINGERING.lock());
-    list.retain_mut(|b| {
-        let len = mm::buddy::PAGE_SIZE << b.order;
-        if let Some(off) = mm::pageref::first_tracked(b.phys + b.clear, len - b.clear) { b.clear += off; return true; }
-        block_give_back(b.phys, b.order);
-        mm::pageref::watch_releases(false);
-        false
-    });
-    if list.is_empty() { return; }
-    let mut l = LINGERING.lock();
-    // What was queued meanwhile is the shorter list.
-    ::core::mem::swap(&mut *l, &mut list);
-    l.append(&mut list);
+    if sched::irqctx::can_sleep() { lingering_pass(usize::MAX, usize::MAX); }
 }
 
 /// Look at the lingering blocks soon. Any context: `mm::pageref` calls it after
 /// an unmapping gave pages back while there are such blocks.
 pub fn lingering_kick() {
-    extern "C" fn run(_: usize) { lingering_reap(); }
-    static WORK: sched::workqueue::Work = sched::workqueue::Work::new(run, 0);
-    sched::workqueue::queue_work(&WORK);
+    KICKED.store(true, Ordering::Release);
+    sched::workqueue::queue_work(&LINGERING_WORK);
+}
+/// Start again with all of them.
+static KICKED: AtomicBool = AtomicBool::new(false);
+static LINGERING_WORK: sched::workqueue::Work = sched::workqueue::Work::new(lingering_work, 0);
+
+/// Some at a time, then the other work of the system queue has its turn.
+extern "C" fn lingering_work(_: usize) {
+    const BATCH: usize = 256;
+    /// Only this function uses it, and it never runs twice at once.
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let left = if KICKED.swap(false, Ordering::AcqRel) { usize::MAX } else { LEFT.load(Ordering::Relaxed) };
+    let left = lingering_pass(BATCH, left);
+    LEFT.store(left, Ordering::Relaxed);
+    if left != 0 { sched::workqueue::queue_work(&LINGERING_WORK); }
 }
 
 /// BO teardowns that found a page still mapped (diagnostic).
@@ -5025,7 +5068,8 @@ fn syncobj_release_open(open_id: u32) {
         let mut n = 0;
         for &(_, h) in t.opens.range((open_id, 0)..=(open_id, u32::MAX)).take(dead.len()) { dead[n] = h; n += 1; }
         if n == 0 { return; }
-        for &h in &dead[..n] { syncobj_put(&mut t, h); }
+        // The handle goes, and with it the one reference that is the handle's.
+        for &h in &dead[..n] { t.opens.remove(&(open_id, h)); syncobj_put(&mut t, h); }
     }
 }
 
