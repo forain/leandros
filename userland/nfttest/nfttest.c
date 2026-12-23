@@ -237,6 +237,29 @@ int main(void)
     if (rc) printf("  nft: %.300s\n", out);
     same(cap_td, "b_teardown");
 
+    /* One batch of more than a megabyte: nft asks for a send buffer of that size. */
+    {
+        FILE *f = fopen("/tmp/nft-big.nft", "w");
+        if (f) {
+            fprintf(f, "table inet big {\n chain c {\n");
+            for (int i = 0; i < 6000; i++) fprintf(f, "  ip saddr 10.1.%d.%d tcp dport %d counter accept\n", i >> 8, i & 255, 1000 + i);
+            fprintf(f, " }\n}\n");
+            fclose(f);
+        }
+        run("nft flush ruleset 2>&1", out, sizeof out);
+        rc = run("nft -f /tmp/nft-big.nft 2>&1", out, sizeof out);
+        CHECK("a batch of 6000 rules loads", f && rc == 0);
+        if (rc) printf("  nft: %.300s\n", out);
+        CHECK("all of them are there", run("test $(nft list table inet big | grep -c accept) = 6000 2>&1", out, sizeof out) == 0);
+        remove("/tmp/nft-big.nft");
+        int s = socket(AF_NETLINK, SOCK_RAW, 12), v = 1 << 20, got_v = 0;
+        socklen_t n = sizeof got_v;
+        CHECK("SO_SNDBUFFORCE goes beyond the limit of SO_SNDBUF", setsockopt(s, SOL_SOCKET, 32, &v, sizeof v) == 0
+              && getsockopt(s, SOL_SOCKET, SO_SNDBUF, &got_v, &n) == 0 && got_v == 2 * v
+              && setsockopt(s, SOL_SOCKET, SO_SNDBUF, &v, sizeof v) == 0 && getsockopt(s, SOL_SOCKET, SO_SNDBUF, &got_v, &n) == 0 && got_v < v);
+        close(s);
+    }
+
     /* named set elements round trip */
     run("nft flush ruleset 2>&1", out, sizeof out);
     run("nft add table inet t 2>&1", out, sizeof out);

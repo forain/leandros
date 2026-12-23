@@ -383,6 +383,8 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
     val_reply(data.len() as u64)
 }
 
+/// The largest value SO_SNDBUFFORCE takes (Linux has no limit): a request is copied into the kernel in one piece.
+pub const SNDBUF_FORCED_MAX: u32 = 16 << 20;
 /// The longest request one send takes: Linux netlink_sendmsg's `sk_sndbuf - 32`.
 fn max_req(ofd: u32) -> usize { unix_sndbuf(ofd).saturating_sub(32) }
 

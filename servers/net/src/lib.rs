@@ -9617,6 +9617,18 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             let Some(v) = sched::uaccess::read_user::<u32>(optval_ptr) else { return err_reply(-14) };
             return nlsock::set_rcvbuf(o, v, optname == 33);
         }
+        // It bounds the length of one send (`nlsock::max_req`): nft asks for the size of its batch.
+        if level == SOL_SOCKET as usize && matches!(optname, SO_SNDBUF | 32) && optlen >= 4 { // SO_SNDBUFFORCE
+            let Some(v) = sched::uaccess::read_user::<i32>(optval_ptr) else { return err_reply(-14) };
+            let v = if optname == SO_SNDBUF { (v as u32).min(SNDBUF_MAX / 2) } else {
+                if !sched::caps::ns_capable_in(0, 12) { return err_reply(-1); }
+                (v.max(0) as u32).min(nlsock::SNDBUF_FORCED_MAX)
+            };
+            let mut so = sock_opts(o);
+            so.sndbuf = (v * 2).max(SNDBUF_MIN);
+            set_sock_opts(o, so);
+            return ok_reply();
+        }
         // The programs that filter uevents in the socket (libudev) filter what they read again.
         if level == SOL_SOCKET as usize && optname == SO_ATTACH_FILTER { return ok_reply(); }
         return match abi_noop::sockopt(level, optname) { 0 => ok_reply(), e => err_reply(e) };
@@ -10365,7 +10377,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                 (AF_INET | AF_INET6, SOCK_STREAM) => 6, (AF_INET | AF_INET6, SOCK_DGRAM) => 17, _ => 0 }),
             (l, SO_SNDBUF) if l == SOL_SOCKET as usize && sock_opts(e.ofd).sndbuf != 0 =>
                 Some(sock_opts(e.ofd).sndbuf),
-            (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && e.domain as usize == AF_UNIX =>
+            (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && matches!(e.domain as usize, AF_UNIX | AF_NETLINK) =>
                 Some(UNIX_SNDBUF_DEFAULT),
             (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && is_udp_entry(&e) =>
                 Some(if optname == SO_SNDBUF { UDP_TX_BUF as u32 } else { UDP_RX_BUF as u32 }),
