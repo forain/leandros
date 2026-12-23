@@ -205,6 +205,7 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     for &(_, sid) in list { crate::l2::forget(sid); }
     // No table lock is held: the stack locks are taken alone.
     for &(_, sid) in list { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
+    for &(_, sid) in list { crate::mcast::forget_sid(sid, false); }
     // The VIFS slot (the sid allocator's "taken" mark) is released only after
     // the stack is gone: freeing it first let a new veth reuse the sid and have
     // its fresh stack wiped by this late `= None`.
@@ -372,6 +373,7 @@ fn finish_dying(force: bool) {
         for &sid in x.sids.iter() { crate::l2::forget(sid); }
         // No stack lock is held here (VIFS/NETNS are released).
         for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
+        for &sid in x.sids.iter() { crate::mcast::forget_sid(sid, false); }
         // Release the sids only now (see free_vifs): a reused sid must not lose its new stack.
         let mut gone: Vec<(u16, [u8; 16])> = Vec::new();
         {

@@ -2638,7 +2638,7 @@ static int t_scm_cred_plain_send(void)
     return 0;
 }
 
-/* Data queued before SO_PASSCRED is switched on still reports the sender's creds. */
+/* Data queued before SO_PASSCRED is switched on names nobody: pid 0 and the overflow ids (seen on Linux 7.3). */
 static int t_scm_cred_late_enable(void)
 {
     int sp[2], types[2] = { SOCK_STREAM, SOCK_DGRAM };
@@ -2647,7 +2647,7 @@ static int t_scm_cred_late_enable(void)
         CHECK(socketpair(AF_UNIX, types[i], 0, sp) == 0);
         CHECK(send(sp[1], "x", 1, 0) == 1 && set_passcred(sp[0]) == 0);
         memset(&u, 0, sizeof u);
-        CHECK(cred_recv(sp[0], &u) == 0 && u.pid == getpid());
+        CHECK(cred_recv(sp[0], &u) == 0 && u.pid == 0 && u.uid == 65534 && u.gid == 65534);
         close(sp[0]); close(sp[1]);
     }
     return 0;

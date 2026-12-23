@@ -48,11 +48,24 @@ static MEMB: Mutex<alloc::collections::BTreeMap<u32, alloc::vec::Vec<G>>> =
     Mutex::new(alloc::collections::BTreeMap::new());
 static NOALL: Mutex<alloc::collections::BTreeSet<u32>> = Mutex::new(alloc::collections::BTreeSet::new());
 
-/// Stack `sid` was removed: the memberships on it go.
-pub(crate) fn forget_sid(sid: Sid) {
-    let mut g = GROUPS.lock();
-    for v in g.values_mut() { v.retain(|e| e.1 != sid); }
-    g.retain(|_, v| !v.is_empty());
+/// Interface `sid` goes or changes its network namespace: the memberships on
+/// it end, with their filters. `alive`: its stack stays, so it leaves the
+/// groups too. Call it when no socket can find the interface any more.
+pub(crate) fn forget_sid(sid: Sid, alive: bool) {
+    loop {
+        let mut g = GROUPS.lock();
+        let Some(group) = g.values().flatten().find(|e| e.1 == sid).map(|e| e.0) else { break };
+        for (&ofd, v) in g.iter_mut() {
+            let Some(i) = v.iter().position(|&e| e == (group, sid)) else { continue };
+            v.remove(i);
+            drop_filter(ofd, group, sid);
+            memb_del(ofd, group);
+        }
+        g.retain(|_, v| !v.is_empty());
+        if alive { let _ = interface_set(sid, group, false); }
+    }
+    igmp3::forget(sid);
+    mld2::forget(sid);
 }
 
 pub(crate) fn set_all(ofd: u32, on: bool) {

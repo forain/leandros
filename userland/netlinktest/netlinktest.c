@@ -510,6 +510,38 @@ static int sioc_addr(int u, unsigned long cmd, const char *ifn, const char *ip) 
     sin->sin_family = AF_INET; inet_pton(AF_INET, ip, &sin->sin_addr);
     return ioctl(u, cmd, &ifr) == 0 ? 0 : errno;
 }
+/* A membership ends with its interface: the socket joins again on the next one, with a source filter each time. */
+static int mcgone_body(void) {
+    alarm(30);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 1;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), u = socket(AF_INET, SOCK_DGRAM, 0);
+    for (int k = 0; k < 4; k++) {
+        if (nl_newlink_kind(s, "mg0", "veth", "mg1") != 0) return 2;
+        int i = if_nametoindex("mg0");
+        if (!i || nl_link(s, RTM_SETLINK, 0, i, IFF_UP, IFF_UP, 0, NULL, NULL) != 0) return 3;
+        struct ip_mreqn m; memset(&m, 0, sizeof m);
+        inet_pton(AF_INET, "239.77.2.1", &m.imr_multiaddr); m.imr_ifindex = i;
+        if (setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) != 0) return 10 + k;
+        struct group_source_req g; memset(&g, 0, sizeof g);
+        struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;
+        a.sin_addr = m.imr_multiaddr; memcpy(&g.gsr_group, &a, sizeof a);
+        inet_pton(AF_INET, "192.0.2.9", &a.sin_addr); memcpy(&g.gsr_source, &a, sizeof a);
+        g.gsr_interface = i;
+        if (setsockopt(u, IPPROTO_IP, MCAST_BLOCK_SOURCE, &g, sizeof g) != 0) return 20 + k;
+        if (setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) != -1 || errno != EADDRINUSE) return 30 + k;
+        if (nl_link(s, RTM_DELLINK, 0, i, 0, 0, 0, NULL, NULL) != 0) return 4;
+    }
+    return 0;
+}
+static void mcgone(void) {
+    fflush(stdout);
+    pid_t k = fork();
+    if (k == 0) _exit(mcgone_body());
+    int st = 0; waitpid(k, &st, 0);
+    if (st) printf("  multicast membership: status %#x\n", st);
+    CHECK("a multicast membership ends with its interface", k > 0 && st == 0);
+}
+
 static int addrcheck_body(void) {
     int bad = 0;
 #define A(name, cond) do { if (cond) printf("PASS %s\n", name); else { bad++; printf("FAIL %s\n", name); } } while (0)
@@ -1016,6 +1048,7 @@ static void msg_lengths(void) {
 int main(void) {
     rtnl_write_tests();
     nl_opener();
+    mcgone();
     v6_tests();
     int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     CHECK("socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)", s >= 0);

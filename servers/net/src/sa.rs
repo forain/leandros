@@ -62,6 +62,14 @@ pub fn parse_for(domain: usize, ptr: usize, len: usize) -> Result<SockAddr, i32>
     Ok(a)
 }
 
+/// The wildcard address and the port of a `sockaddr_in` whose family is
+/// AF_UNSPEC; None when it is too short or names an address.
+pub fn unspec_any(ptr: usize, len: usize) -> Option<SockAddr> {
+    if len < SIN_LEN { return None; }
+    let b = sched::uaccess::read_user::<[u8; 8]>(ptr)?;
+    (b[4..] == [0; 4]).then(|| SockAddr { ip: IpAddress::v4(0, 0, 0, 0), port: u16::from_be_bytes([b[2], b[3]]), scope: 0 })
+}
+
 /// bind() or connect() of an inet socket with an address of another family:
 /// EINVAL when it is too short for the socket's own, else EAFNOSUPPORT (Linux).
 pub fn wrong_family(domain: u8, len: usize) -> i32 {

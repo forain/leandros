@@ -1,7 +1,8 @@
 //! `scmtest cred` — SO_PEERCRED, as on Linux: a connector sees who called
 //! listen(), before the accept and after it, whoever accepts; an accepted
 //! socket sees who connected; a socket without a peer reports pid 0 and ids
-//! -1. And getsockopt() writes no more than `*optlen` bytes, says how many,
+//! -1. Data sent before SO_PASSCRED was set reports nobody, unless it was sent
+//! before the accept. And getsockopt() writes no more than `*optlen` bytes, says how many,
 //! and refuses a negative length. As root the listener runs as uid 1000.
 
 use super::*;
@@ -97,6 +98,38 @@ unsafe fn no_peer() -> bool {
     ok
 }
 
+/// recvmsg of up to 16 bytes: how many, and the SCM_CREDENTIALS with them.
+unsafe fn take(s: isize) -> (isize, Option<[u32; 3]>) {
+    let (mut b, mut c) = ([0u8; 16], [0u64; 8]);
+    let mut iv = [iovec { iov_base: b.as_mut_ptr(), iov_len: b.len() }];
+    let mut h = msghdr { msg_name: core::ptr::null_mut(), msg_namelen: 0, msg_iov: iv.as_mut_ptr(), msg_iovlen: 1,
+                         msg_control: c.as_mut_ptr() as *mut _, msg_controllen: 64, msg_flags: 0 };
+    let n = syscall3(SYS_RECVMSG, s as usize, &mut h as *mut _ as usize, MSG_DONTWAIT as usize);
+    let w = core::slice::from_raw_parts(c.as_ptr() as *const u32, 16);
+    (n, (h.msg_controllen as usize >= 28 && w[2] == 1 && w[3] == 2).then(|| [w[4], w[5], w[6]]))
+}
+
+/// SO_PASSCRED switched on after the data was sent: what was sent before the
+/// accept still names its sender, and so does what was sent while either end
+/// had it; other data names nobody.
+unsafe fn late(ty: usize) -> bool {
+    const UNKNOWN: [u32; 3] = [0, 65534, 65534];
+    let me = [getpid() as u32, geteuid(), getegid()];
+    let want = |s: isize| { let on = 1i32; syscall6(SYS_SETSOCKOPT, s as usize, SOL, 16, &on as *const i32 as usize, 4, 0) == 0 };
+    let say = |s: isize, n: usize| write(s as i32, b"0123456789".as_ptr(), n) == n as isize;
+    let (l, c) = (sock(1, ty), sock(1, ty));
+    let n = 60 + ty as u8;
+    let mut ok = call(SYS_BIND, l, getpid(), n) == 0 && syscall2(SYS_LISTEN, l as usize, 4) == 0
+        && call(SYS_CONNECT, c, getpid(), n) == 0 && say(c, 3);
+    let a = syscall3(SYS_ACCEPT, l as usize, 0, 0);
+    ok &= a >= 0 && say(c, 4) && want(a) && say(c, 5) && say(a, 6) && want(c);
+    ok &= take(a) == (3, Some(me)) && take(a) == (4, Some(UNKNOWN)) && take(a) == (5, Some(me)) && take(c) == (6, Some(me));
+    close(c as i32);
+    if ty == 1 { ok &= take(a) == (0, Some([0; 3])); }
+    close(a as i32); close(l as i32);
+    ok
+}
+
 unsafe fn lengths() -> bool {
     let mut p = [0i32; 2];
     if syscall4(SYS_SOCKETPAIR, 1, 1, 0, p.as_mut_ptr() as usize) != 0 { return false; }
@@ -133,6 +166,7 @@ pub unsafe fn run() -> i32 {
     let mut check = |name: &[u8], ok: bool| { report(name, ok); if !ok { fails += 1; } };
     check(b"peer of a connector is who listens, stream\0", listener(1));
     check(b"peer of a connector is who listens, seqpacket\0", listener(5));
+    check(b"credentials of data sent before they were asked for\0", late(1) && late(5));
     check(b"no peer: pid 0, ids -1\0", no_peer());
     check(b"getsockopt lengths\0", lengths());
     fails

@@ -90,6 +90,14 @@ unsafe fn families() -> bool {
             let s = sock(dom, ty);
             if s < 0 { return false; }
             ok &= bind(s, &un) == EAFNOSUPPORT && bind(s, &un[..min - 4]) == EINVAL;
+            // AF_UNSPEC with INADDR_ANY is AF_INET for an AF_INET socket, and nothing for others.
+            let any = sock(dom, ty);
+            let mut un0 = [0u8; 28];
+            un0[4] = 127;
+            ok &= bind(any, &un0) == EAFNOSUPPORT;
+            un0[4] = 0;
+            ok &= bind(any, &un0) == if dom == AF_INET { 0 } else { EAFNOSUPPORT };
+            shut(&[any]);
             // It is still a fresh inet socket.
             let mut lo = [0u8; 28];
             lo[0] = dom as u8;

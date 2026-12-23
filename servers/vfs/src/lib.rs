@@ -18222,6 +18222,40 @@ fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
     0
 }
 
+/// Take back the node `unix_bind_node` made at `path` for `sock_id`: the bind failed after it. A node somebody else
+/// put there meanwhile stays.
+pub fn unix_unbind_node(path: &[u8], sock_id: u64) {
+    mnt::name_gen_bump();
+    let mut cur = path.to_vec();
+    for _ in 0..=8 {
+        let Ok(r) = tmp_resolve_links(&cur, false) else { return };
+        if let Some(p) = tmpfs_path(&r) {
+            let open_fds = tmp_open_fd_mask(); // before TMP_FILES
+            let mut tmp = TMP_FILES.lock();
+            let i = tmp_find(&tmp, p).filter(|&i| tmp[i].is_sock && tmp[i].sock_id == sock_id);
+            let freed = i.and_then(|i| tmp_drop_name(&mut tmp, i, open_fds));
+            drop(tmp);
+            dmabuf_release(freed.unwrap_or(0));
+            return;
+        }
+        // By path too: the bind that won may have put this socket on a mounted filesystem as well.
+        let bound = {
+            let mut t = MOUNTED_SOCKS.lock();
+            t.iter().position(|e| e.2 == sock_id && e.3 == r).map(|i| t.swap_remove(i))
+        };
+        if let Some((port, ino, _, mut p)) = bound {
+            if !matches!(mounted_lstat(port, &p), Ok((_, _, _, i)) if i == ino) || p.try_reserve(1).is_err() { return; }
+            p.push(0);
+            let mut m = Message::empty();
+            m.tag = VFS_UNLINK;
+            m.data[0..8].copy_from_slice(&(p.as_ptr() as u64).to_le_bytes());
+            let _ = call_port(port, m);
+            return;
+        }
+        match link_redirect_next(&r) { Some(n) => cur = n, None => return }
+    }
+}
+
 // ── AF_UNIX sockets on mounted filesystems ───────────────────────────────────
 //
 // bind() makes a real S_IFSOCK inode through the mount server (permission and
