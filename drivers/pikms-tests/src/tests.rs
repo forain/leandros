@@ -584,7 +584,7 @@ mod planes {
     use crate::plane::*;
     use crate::regs::*;
 
-    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb, yuv: None } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
         Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
     }
@@ -1025,7 +1025,7 @@ mod plane_sets {
     use crate::plane::*;
     use crate::regs::*;
 
-    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb, yuv: None } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
         Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
     }
@@ -1148,7 +1148,7 @@ mod zpos_order {
     use crate::plane::*;
     use crate::regs::*;
 
-    fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true } }
+    fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true, yuv: None } }
     fn req(x: i32) -> Req { Req { fb: fb(), src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(64), Fx16::px(64)], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
@@ -1322,6 +1322,111 @@ mod yuv_tests {
         let p = sand(Format::P030, 1632, 0, 1920, 1080, 0);
         // stride (1920*4)/3 = 2560 -> 2592 * 2 = 5184 -> 21 units
         assert_eq!(upm_units(&p, 0, 0), 21);
-        assert_eq!(lbm_words(1920), 15360);
+        // __vc6_lbm_size: chroma 960 px * 4 words * 2 components / 64 words per line
+        assert_eq!(lbm_lines(1920), 120);
+        assert_eq!(lbm_lines(3840), 240);
+        assert_eq!(lbm_lines(2), 1);
+    }
+
+    #[test]
+    fn filter_kernel_words() {
+        // vc4_hvs.c mitchell_netravali_1_3_1_3_kernel: 6 packed words, then the first 5 mirrored
+        let k = kernel_words();
+        assert_eq!(k[0], 0 | (0x1fe << 9) | (0x1fa << 18));
+        assert_eq!(k[1], 0x1f8 | (0x1f6 << 9) | (0x1f8 << 18));
+        assert_eq!(k[4], 155 | (187 << 9) | (213 << 18));
+        assert_eq!(k[5], 227 | (227 << 9));
+        for i in 0..5 { assert_eq!(k[10 - i], k[i]); }
+    }
+}
+
+// ---- YUV overlays in a composed list ----
+mod yuv_overlay {
+    use crate::fx16::Fx16;
+    use crate::plane::*;
+    use crate::regs::*;
+    use crate::yuv;
+
+    const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
+
+    fn nv12(w: u32, h: u32) -> Fb {
+        let y = yuv::Fb { fmt: yuv::Format::Nv12, layout: yuv::Layout::Sand128 { param: 1632 }, phys: [0x1_2000_0000, 0x1_2002_0000], pitch: [w, w], w, h };
+        Fb { phys: y.phys[0], pitch: 0, w, h, argb: false, yuv: Some(y) }
+    }
+    fn rgb(w: u32, h: u32) -> Fb { Fb { phys: 0x1_3000_0000, pitch: w * 4, w, h, argb: true, yuv: None } }
+    fn req(f: Fb, x: i32, y: i32) -> Req {
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(f.w), Fx16::px(f.h)], x, y, w: f.w, h: f.h, alpha: 0xffff, blend: 0 }
+    }
+    fn mem() -> UpmAlloc { let mut a = UpmAlloc::new(); a.kernel = Some(0x810); a }
+
+    #[test]
+    fn a_yuv_overlay_sits_between_primary_and_cursor() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        s.req[0] = Some(req(nv12(1920, 1080), 0, 0));
+        s.req[CURSOR] = Some(req(rgb(64, 64), 5, 6));
+        assert!(s.check(0, &s.req[0].unwrap(), 1920, 1080, &m).is_ok());
+        assert_eq!((m.used_units(), m.used_lbm()), (0, 0), "a check allocates nothing");
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| panic!("nothing to retire"), &mut |_, _| true);
+        assert!(!c.no_mem);
+        assert_eq!(c.offs, [Some(8), None, Some(27)]);
+        assert_eq!((c.len, c.cursor.unwrap().0), (8 + 19 + 8 + 1, 27));
+        assert_eq!((c.out[8] >> 24) & 0x3f, 19);
+        assert_eq!(c.out[c.len - 1], CTL0_END);
+        // two UPM blocks with different handles, the kernel offset in the last four words
+        let (y, uv) = (c.out[8 + 5], c.out[8 + 8]);
+        assert_ne!(y & PTR0_UPM_HANDLE_MASK, uv & PTR0_UPM_HANDLE_MASK);
+        assert_ne!(y & PTR0_UPM_BASE_MASK, uv & PTR0_UPM_BASE_MASK);
+        assert_eq!(&c.out[23..27], &[0x810; 4]);
+        assert_eq!(m.used_lbm(), 120);
+        assert_eq!(our_list_len(&c.out[..c.len]), Some(c.len));
+    }
+
+    #[test]
+    fn hiding_or_switching_to_rgb_returns_every_block() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let mut gone = Vec::new();
+        s.req[0] = Some(req(nv12(1280, 720), 0, 0));
+        s.compose(&PRIM, 1920, 1080, &mut m, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(s.blocks().count(), 3);
+        s.req[0] = Some(req(rgb(256, 256), 0, 0));
+        s.compose(&PRIM, 1920, 1080, &mut m, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!((gone.len(), s.blocks().count()), (2, 1));
+        s.hide(0, &mut |b, h| gone.push((b, h)));
+        for (b, h) in gone { m.free(b, h); }
+        assert_eq!((m.used_units(), m.used_lbm(), s.blocks().count()), (0, 0, 0));
+    }
+
+    #[test]
+    fn refused_without_a_kernel_scaled_or_out_of_line_buffers() {
+        let s = SlotSet::new();
+        let r = req(nv12(1920, 1080), 0, 0);
+        assert_eq!(s.check(0, &r, 1920, 1080, &UpmAlloc::new()), Err(PlaneErr::NoLbm));
+        assert!(s.check(CURSOR, &r, 1920, 1080, &mem()).is_err());
+        let mut z = r;
+        z.w = 960;
+        assert_eq!(s.check(0, &z, 1920, 1080, &mem()), Err(PlaneErr::Scaled));
+        let mut m = mem();
+        assert!(m.alloc_lbm(LBM_LINES - 119).is_some());
+        assert_eq!(s.check(0, &r, 1920, 1080, &m), Err(PlaneErr::NoLbm));
+        let mut s2 = SlotSet::new();
+        s2.req[1] = Some(r);
+        let c = s2.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| panic!("no reference on a plane left out"));
+        assert!(c.no_mem && c.len == WORDS + 1);
+    }
+
+    #[test]
+    fn two_yuv_overlays_and_the_cursor_fit_the_longest_list() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        s.req = [Some(req(nv12(640, 480), 0, 0)), Some(req(nv12(640, 480), 700, 0)), Some(req(rgb(64, 64), 0, 0))];
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!(c.len, LIST_MAX);
+        assert_eq!(our_list_len(&c.out), Some(LIST_MAX));
+    }
+
+    #[test]
+    fn a_plane_partly_off_the_left_edge_starts_inside_the_buffer() {
+        let r = req(nv12(1920, 1080), -130, -10);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h, p.src_x, p.src_y), (0, 0, 1790, 1070, 130, 10));
     }
 }

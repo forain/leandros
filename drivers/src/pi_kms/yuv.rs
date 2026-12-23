@@ -86,7 +86,7 @@ pub struct Alloc {
     pub upm_handle: [u32; 2],
     /// PTR0.UPM_BUFF_SIZE (0 = 2 lines, what Linux uses).
     pub upm_lines: u32,
-    /// LBM base word (`lbm.start`).
+    /// LBM base word (`lbm.start`, in LBM lines).
     pub lbm_base: u32,
     /// PPF kernel offset (`filter->start`, 14 bit).
     pub kernel: u32,
@@ -144,8 +144,25 @@ pub fn upm_units(fb: &Fb, plane: usize, lines_code: u32) -> u32 {
     (bytes + 255) / 256
 }
 
-/// LBM words for a unity-width YUV plane (`__vc4_lbm_size`, HVS6: 16 bytes per pixel, 64 aligned, 2 pixels per word).
-pub fn lbm_words(src_w: u32) -> u32 { align(src_w * 16, 64) / 2 }
+/// LBM lines of a unity 4:2:0 plane whose source is `src_w` pixels wide (`__vc6_lbm_size`): luma
+/// is not scaled and needs none; chroma goes through the vertical PPF (4 words per component,
+/// 2 components, half the width rounded up to 4) at 128 / hsub = 64 words per line.
+pub fn lbm_lines(src_w: u32) -> u32 { (align(src_w / 2, 4) * 4 * 2).div_ceil(64) }
+
+/// Words of the PPF filter kernel in dlist RAM.
+pub const KERNEL_WORDS: usize = 11;
+
+/// The Mitchell/Netravali filter (B = C = 1/3) as Linux `vc4_hvs_upload_linear_kernel` stores it:
+/// coefficients 0..16 packed three per word, then the first five words mirrored.
+pub fn kernel_words() -> [u32; KERNEL_WORDS] {
+    const C: [i32; 16] = [0, -2, -6, -8, -10, -8, -3, 2, 18, 50, 82, 119, 155, 187, 213, 227];
+    let word = |a: i32, b: i32, c: i32| (a as u32 & 0x1ff) | ((b as u32 & 0x1ff) << 9) | ((c as u32 & 0x1ff) << 18);
+    let mut out = [0u32; KERNEL_WORDS];
+    for i in 0..5 { out[i] = word(C[3 * i], C[3 * i + 1], C[3 * i + 2]); }
+    out[5] = word(C[15], C[15], 0);
+    for i in 6..KERNEL_WORDS { out[i] = out[KERNEL_WORDS - 1 - i]; }
+    out
+}
 
 fn align(v: u32, a: u32) -> u32 { (v + a - 1) / a * a }
 
