@@ -12014,7 +12014,7 @@ fn do_mount(
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
                 if r == 0 {
                     vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
-                    vfs::alias::set_suid(alias_mp, flags & MS_NOSUID == 0);
+                    vfs::alias::set_suid(alias_mp, flags & 2 == 0); // MS_NOSUID
                 }
                 return r;
             }

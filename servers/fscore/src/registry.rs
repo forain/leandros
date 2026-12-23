@@ -118,7 +118,9 @@ impl Snapshot {
         let mut more = Vec::new();
         more.try_reserve_exact(n.div_ceil(PIECE).saturating_sub(1)).ok()?;
         for i in 1..n.div_ceil(PIECE) { more.push(piece(n - i * PIECE)?); }
-        Some(Box::new(Snapshot { first: piece(n)?, more }))
+        let mut lens = Vec::new();
+        lens.try_reserve_exact(n.min(PIECE)).ok()?;
+        Some(Box::new(Snapshot { first: piece(n)?, lens, more }))
     }
     /// Append `m`; there must be room.
     fn put(&mut self, m: Arc<Mount>) {
