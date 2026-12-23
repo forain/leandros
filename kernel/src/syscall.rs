@@ -5601,6 +5601,9 @@ fn sys_sync_file_range(fd: usize, off: i64, len: i64, flags: usize) -> isize {
 /// sync() — flush every mounted filesystem. Cannot fail.
 fn sys_sync() -> isize {
     sync_all();
+    // What is being unmounted took no sync: its data is on the disk when the unmount is through. Not in `sync_all`: a reboot
+    // waits for these itself, with a limit.
+    fscore::detach::wait_begun(&mut || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true });
     0
 }
 

@@ -58,9 +58,10 @@ pub(crate) fn start_reaper() -> bool {
 /// runs the ordinary unmount (umount checkpoint).
 ///
 /// `force` (MNT_FORCE with MNT_DETACH): pages that cannot be written any more, the disk is gone, do not keep the volume.
-pub(crate) struct F2fsDetached { pub port: u32, pub key: &'static str, pub range: Option<(u64, u64)>, pub force: bool }
+pub(crate) struct F2fsDetached { pub port: u32, pub key: &'static str, pub range: Option<(u64, u64)>, pub force: bool, pub dev: usize }
 impl fscore::detach::Detached for F2fsDetached {
     fn port(&self) -> u32 { self.port }
+    fn dev(&self) -> Option<usize> { Some(self.dev) }
     fn busy(&self) -> bool {
         // Runs under the registry spinlock: no sleeping call (umount_f2fs drained the map holds already).
         fscore::serve::get(self.port).map_or(false, |s| s.open_files() > 0) || crate::syscall::mmap_files_on_port(self.port)
@@ -84,9 +85,10 @@ impl fscore::detach::Detached for F2fsDetached {
 /// went into the detach registry (the path is free from here on).
 pub(crate) fn detach_f2fs(target: &str, port: u32, force: bool) -> bool {
     let range = fscore::fast::key_range_of_port(port);
-    let Some(key) = f2fs_server::detach_rekey(target, port) else { return false };
+    let Some((key, dev)) = f2fs_server::detach_rekey(target, port) else { return false };
+    // In this order, so that a sync(2) finds the volume in one of the two places.
+    fscore::detach::register(Arc::new(F2fsDetached { port, key, range, force, dev }));
     vfs_server::unregister_mount_keep_fast(target, port);
-    fscore::detach::register(Arc::new(F2fsDetached { port, key, range, force }));
     start_reaper();
     true
 }

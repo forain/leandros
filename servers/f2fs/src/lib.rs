@@ -10282,8 +10282,8 @@ pub fn dev_detached(dev_idx: usize) -> bool {
 }
 
 /// MNT_DETACH: re-key the volume on `port`, mounted at `prefix`, to a private hidden key (it stays mounted, fenced and fully live) so the
-/// path is free for a new mount. Returns the key, which `unmount` takes at the final teardown.
-pub fn detach_rekey(prefix: &str, port: u32) -> Option<&'static str> {
+/// path is free for a new mount. Returns the key (and the block device), which `unmount` takes at the final teardown.
+pub fn detach_rekey(prefix: &str, port: u32) -> Option<(&'static str, usize)> {
     let mut g = lock_mounts();
     let ms = g.iter_mut().flatten().find(|m| m.port == port && m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
@@ -10293,7 +10293,7 @@ pub fn detach_rekey(prefix: &str, port: u32) -> Option<&'static str> {
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
     ms.mount_prefix = key;
-    Some(key)
+    Some((key, ms.dev))
 }
 
 /// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
@@ -10354,6 +10354,9 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
     // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
     // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
     // unmount, or an unmount + remount), the Serve we took belongs to a dead mount: shut it down outside the lock and retry.
+    // From then on the volume takes no sync(2), which waits for `_ends` instead.
+    let _run = sched::ksync::MustFinish::new();
+    let mut _ends = None;
     let (mut mounts, early_sv) = loop {
         // Decided under the lock BEFORE it is left to unregister: a mount still showing the volume keeps it, and
         // `unmounting` makes every further mount of the device EBUSY until the teardown is done (re-registering the
@@ -10364,6 +10367,7 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
                 Some(m) => {
                     if m.mounting || shown_elsewhere(mount_point, m.dev) { return Some(-16); }
                     m.unmounting = true;
+                    if _ends.is_none() { _ends = Some(fscore::detach::Finalizing::new(Some(m.dev))); }
                     Some((m.port, m.trim_lock.clone()))
                 }
                 None => None,

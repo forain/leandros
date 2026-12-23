@@ -8,7 +8,7 @@
 //! reaper task through the kick hook (`kernel/src/fsdetach.rs`).
 use alloc::sync::Arc;
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::sync::atomic::{fence, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::room::gather;
@@ -29,7 +29,11 @@ static LIST: Mutex<BTreeMap<u32, Arc<dyn Detached>>> = Mutex::new(BTreeMap::new(
 static N: AtomicUsize = AtomicUsize::new(0);
 /// Devices whose mount left the registry (or its mount list) but whose server still syncs and holds the fence.
 /// Lock order: the filesystem's own mount list -> LIST -> FINALIZING.
-static FINALIZING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// With the number of the entry, which only grows.
+static FINALIZING: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// The next number. Under the lock of `FINALIZING`.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+fn push(l: &mut Vec<(usize, u64)>, dev: usize) { l.push((dev, NEXT.fetch_add(1, Ordering::Relaxed))); }
 
 /// Number of detached mounts (relaxed): the gate of every hook.
 pub fn count() -> usize { N.load(Ordering::Relaxed) }
@@ -48,16 +52,29 @@ pub fn register(e: Arc<dyn Detached>) {
 
 /// True when a detached mount or a finalizing teardown still holds block device `dev`.
 pub fn dev_busy(dev: usize) -> bool {
-    LIST.lock().values().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().contains(&dev)
+    LIST.lock().values().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().iter().any(|e| e.0 == dev)
 }
 /// The block device of the detached mount on `port`.
 pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| e.dev()) }
 /// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced meanwhile.
-pub fn finalizing_begin(dev: Option<usize>) { if let Some(d) = dev { FINALIZING.lock().push(d); } }
+pub fn finalizing_begin(dev: Option<usize>) { if let Some(d) = dev { push(&mut FINALIZING.lock(), d); } }
 /// Unmounts of block-device mounts under way (plain umount or reaper).
 pub fn finalizing() -> bool { !FINALIZING.lock().is_empty() }
+/// The youngest entry of `dev` goes: one teardown may be marked twice (by the umount that was killed and by the reaper), and
+/// [`wait_begun`] must see the old mark until both are gone.
 pub fn finalizing_end(dev: Option<usize>) {
-    if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().position(|x| *x == d) { f.remove(i); } }
+    if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().rposition(|x| x.0 == d) { f.remove(i); } }
+}
+/// [`finalizing_begin`] until it is dropped.
+pub struct Finalizing(Option<usize>);
+impl Finalizing { pub fn new(dev: Option<usize>) -> Finalizing { finalizing_begin(dev); Finalizing(dev) } }
+impl Drop for Finalizing { fn drop(&mut self) { finalizing_end(self.0); } }
+
+/// Wait for the unmounts under way now, not for those that begin later. sync(2) needs it: a mount that is being torn down is in
+/// no list any more and takes no sync, the teardown writes its data. `pause` sleeps for a moment; false: give up (a kill).
+pub fn wait_begun(pause: &mut dyn FnMut() -> bool) {
+    let end = { let _g = FINALIZING.lock(); NEXT.load(Ordering::Relaxed) };
+    while FINALIZING.lock().iter().any(|e| e.1 < end) { if !pause() { return; } }
 }
 
 /// The caller's thread finishes what it took out of a list, also when its process is killed meanwhile
@@ -85,7 +102,7 @@ fn reap_all() {
             let mut fin = FINALIZING.lock();
             g.retain(|_, e| {
                 if done.len() == BATCH || e.busy() { return true; }
-                if let Some(d) = e.dev() { fin.push(d); }
+                if let Some(d) = e.dev() { push(&mut fin, d); }
                 done.push(e.clone());
                 false
             });

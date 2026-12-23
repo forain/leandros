@@ -232,7 +232,12 @@ struct ServeDetached(Arc<ServeMnt>, Option<(u64, u64)>);
 impl fscore::detach::Detached for ServeDetached {
     fn port(&self) -> u32 { self.0.port }
     fn dev(&self) -> Option<usize> { self.0.dev }
-    fn busy(&self) -> bool { self.0.serve.syncing() || self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port) }
+    fn busy(&self) -> bool {
+        if self.0.serve.syncing() { return true; }
+        // A teardown that has begun and was handed over ends whoever opened a file in its last moment, as it does when it is not
+        // interrupted: sync(2) waits for it.
+        !self.0.ending.load(Ordering::Acquire) && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
+    }
     fn finalize(self: Arc<Self>) {
         if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.

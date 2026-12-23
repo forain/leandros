@@ -65,6 +65,13 @@ exec 7<>"kept open"; echo "still here" >&7; rm "kept open"; echo "and here" >&7 
 f0=$(stat -f -c %f .); head -c 200000 /dev/zero > z; rm z; sync; f1=$(stat -f -c %f .); [ "$f0" = "$f1" ] || err "free count $f0 $f1"
 sync || err sync
 '''
+# sync(2) while two volumes on slow disks are being unmounted: $1 by an umount that is killed, $2 by the last close after umount -l.
+LATE = r'''
+yes killed | head -c 8000000 > "$1/late.bin"; umount "$1" & p=$!
+exec 7> "$2/late.bin"; umount -l "$2" || echo "ERR umount -l"
+yes lazy | head -c 8000000 >&7
+sleep 0.3; kill -9 $p; exec 7>&-; sync; echo SYNCED
+'''
 HASH = r'''cd "$1" || exit 1; find . -type f -exec sha256sum {} + | sort -k 2; echo ==HASHED=='''
 FULL = r'''
 cd "$1" || exit 1
@@ -105,12 +112,15 @@ def main():
         "wx": ("exfat", dict(ss=512, spc=8, size_mb=32)),
         "cut32": ("vfat", dict(ftype=32, ss=512, spc=1, size_mb=40)),
         "cutx": ("exfat", dict(ss=512, spc=8, size_mb=32)),
+        "latek": ("vfat", dict(ftype=32, ss=512, spc=1, size_mb=40)),
+        "latel": ("vfat", dict(ftype=32, ss=512, spc=1, size_mb=40)),
     }
     imgs = {}
     for n, (ty, kw) in specs.items():
         imgs[n] = os.path.join(tmp, n + ".img")
         (fatimg.build_fat if ty == "vfat" else fatimg.build_exfat)(imgs[n], tree(), marker=("FATRO-" + n).encode(), **kw)
-    extra = " ".join(f"-drive if=none,id=fat{i},format=raw,cache=writeback,file={p} -device virtio-blk-pci,drive=fat{i},disable-legacy=on" for i, p in enumerate(imgs.values()))
+    slow = lambda n: ",throttling.bps-write=1000000" if n.startswith("late") else ""  # 8 MB are 8 s
+    extra = " ".join(f"-drive if=none,id=fat{i},format=raw,cache=writeback,file={p}{slow(n)} -device virtio-blk-pci,drive=fat{i},disable-legacy=on" for i, (n, p) in enumerate(imgs.items()))
     boot = os.path.join(tmp, "boot.img")
     src = os.path.join(REPO, f"leandros-limine-{arch}.img")
     if subprocess.run([*imgclone.CPC, src, boot]).returncode != 0:
@@ -145,7 +155,7 @@ def main():
         check("all images show up as block devices", set(dev) == set(imgs), str(sorted(dev)))
         if set(dev) != set(imgs):
             return 1
-        for n, t in (("work", WORK), ("hash", HASH), ("full", FULL)):
+        for n, t in (("work", WORK), ("hash", HASH), ("full", FULL), ("late", LATE)):
             script(n, t)
         run("mkdir -p /mnt/x")
         for n in ("w12", "w16", "w32", "wx"):
@@ -176,6 +186,25 @@ def main():
             print("  SKIP w32: umount -l was done before the file was opened")
         else:
             check("w32: a file opened during umount -l is written", all(x in o for x in ("UM=0", "WR=0", "first", "second", "SIZE 20971520", "UM2=0")), o[-300:])
+        # What sync(2) promised is on the disk when it returns, though both volumes had left the mount table. The copy of the images
+        # is the power cut: without the wait most of the 8 MB would still be on their way.
+        run("mkdir -p /mnt/k /mnt/l; mount -t vfat -o rw %s /mnt/k; mount -t vfat -o rw %s /mnt/l" % (dev["latek"], dev["latel"]))
+        o = run("brush /tmp/late.sh /mnt/k /mnt/l", 200)
+        late = {n: imgs[n] + ".cut" for n in ("latek", "latel")}
+        for n, p in late.items():
+            shutil.copyfile(imgs[n], p)
+        check("sync during a killed umount and after umount -l returns", "SYNCED" in o and "ERR" not in o, o[-300:])
+        for n, word in (("latek", b"killed\n"), ("latel", b"lazy\n")):
+            if not shutil.which("mcopy"):
+                print(f"  SKIP {n}: no mcopy on this host")
+                continue
+            out = os.path.join(tmp, n + ".bin")
+            subprocess.run(["mcopy", "-n", "-i", late[n], "::/late.bin", out], env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+            got = open(out, "rb").read() if os.path.exists(out) else b""
+            check(f"{n}: the file is complete on the disk when sync returns", got == (word * 8000000)[:8000000], f"{len(got)} bytes")
+        # (a killed umount may have left the volume mounted)
+        o = run("for i in 1 2 3 4 5 6 7 8 9; do grep -q ' /mnt/k ' /proc/mounts || break; umount /mnt/k; sleep 1; done; echo LEFT=$(grep -c ' /mnt/[kl] ' /proc/mounts)", 60)
+        check("both volumes are unmounted", "LEFT=0" in o, o[-300:])
         if os.environ.get("FATRW_MODULE"):  # fatmodtest.py: the writer was fat.ko, and it can go after the last mount
             o = run("grep '^fat ' /proc/modules | cut -d' ' -f1,5; kmodctl rmmod fat; echo RM=$?")
             check("fat.ko served the mounts and unloads", "fat Live" in o and "RM=0" in o, o[-200:])
@@ -197,12 +226,12 @@ def main():
         with open(imgs[n], "rb") as f:
             boot = f.read(512)
         dirty = boot[106] & 2 if ty == "exfat" else boot[65 if specs[n][1]["ftype"] == 32 else 37] & 1
-        if n.startswith("w"):
+        if not n.startswith("cut"):
             check(f"{n}: marked clean", not dirty)
         if tool is None:
             print(f"  SKIP {n}: no fsck for {ty} on this host")
             continue
-        if n.startswith("w"):
+        if not n.startswith("cut"):
             p = subprocess.run([tool, "-n", imgs[n]], capture_output=True, text=True, errors="replace")
             check(f"{n}: {os.path.basename(tool)} -n", p.returncode == 0, p.stdout[-400:])
         else:
