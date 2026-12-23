@@ -10,7 +10,7 @@
 | vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
-| sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |
+| sysfs | `fscore::synth` through [`servers/sysfs`](../../servers/sysfs) | default | the path intercepts in the VFS are gone |
 | `/proc` | `fscore::synth` through `servers/procfs` | default (`procfs.synth=1`) | per-family migration, see below |
 | `/dev` | `memfs` (devtmpfs) | always | see [filesystems.md](filesystems.md#dev-on-memfs) |
 | f2fs | [`servers/f2fs`](../../servers/f2fs) | only path | the old server path was deleted (`fscore.fs=-f2fs` and `fscore=0` are ignored with a log line) |
@@ -56,7 +56,7 @@ A synthetic filesystem is a tree of attributes and providers declared in tables.
 
 ### Filesystem modules
 
-A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tristate`, default `y`). The module is the unchanged server crate behind a small versioned table (`kmod_fs::shim::OPS`, ABI v3) and the `kapi_fs_*` group of kernel services; `mount -t X` autoloads it through an `fs X` alias, `rmmod` is `EBUSY` while mounted, `modules.blacklist=` makes the mount `ENODEV`. Overlay stacks other mounts, so the kernel resolves and pins the layers and **stages** them for the module (`ovl.stage=N`). See [../kernel/modules.md](../kernel/modules.md) and [fs-module-abi](../design/fs-module-abi.md).
+A filesystem can be a loadable module (`XFS_FS`, `FAT_FS`, `FUSE_FS`, `OVERLAY_FS` are `tristate`, default `y`). The module is the unchanged server crate behind a small versioned table (`kmod_fs::shim::OPS`, ABI v3) and the `kapi_fs_*` group of kernel services; `mount -t X` autoloads it through an `fs X` alias, `rmmod` is `EBUSY` while mounted, `modules.blacklist=` makes the mount `ENODEV`. Overlay stacks other mounts, so the kernel resolves and pins the layers and **stages** them for the module (`ovl.stage=N`). See [../kernel/modules.md](../kernel/modules.md) and [fs-module-abi](../design/fs-module-abi.md).
 
 ## Kernel command-line knobs
 
@@ -74,7 +74,7 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
 | `procfs.piddirs=` | `1` | `/proc/<pid>` and task directories on the synth path; `0` restores the legacy route |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
-| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat routing memo and negative-lookup shortcuts |
+| `vfs.fast=` | `0` | `1` enables the per-CPU stat routing memo and negative-lookup shortcuts, `2` (`verify`) also compares them with the full walk |
 
 ## Limitations and open work
 

@@ -119,8 +119,7 @@ Semantics:
 ## C. org.bluez for the desktop (`leandros-sysbus bluez`, ports/sysbus/src/bluez)
 
 The COSMIC Bluetooth applet (bluer 0.17) and Settings > Bluetooth (bluez-zbus) talk BlueZ 5 D-Bus.
-`leandros-sysbus bluez` (D-Bus activated from `org.bluez.service` on the session busd, which also
-serves as the system bus) exports `/org/bluez` (AgentManager1, ProfileManager1), `/org/bluez/hci0`
+`leandros-sysbus bluez` (D-Bus activated from `org.bluez.service`) exports `/org/bluez` (AgentManager1, ProfileManager1), `/org/bluez/hci0`
 (Adapter1, only while btd reports a ready controller) and `/org/bluez/hci0/dev_AA_BB_..` (Device1),
 ObjectManager at `/`. StartDiscovery = btd SCAN in 30 s rounds (Discovering stays true) until
 StopDiscovery (10 min cap); Pair = PAIR; RemoveDevice = REMOVE; Disconnect = DISCONNECT.
@@ -242,8 +241,7 @@ from the idle tick with the sshd backoff (1, 2, 4, 8, 16 s; give up after five e
 
 ## Applet build and permissions
 
-`lane/cosmicbt` builds the unmodified COSMIC Bluetooth applet (`ports/cosmic-applet-bluetooth`, bluer 0.17.4,
-linked against a client-only `libdbus-1.so.3` from `ports/libdbus`) and stages it with its `.desktop`, so it appears on the panel. The
+The COSMIC Bluetooth applet (bluer 0.17.4 over Alpine's `libdbus-1.so.3`) is unmodified and comes with the desktop's
+packages; the image adds it to the panel. The
 `bluetooth` group (gid 112) owns `btd.sock` and `bthid.connect` (`root:bluetooth 0660`); `/run` is a tmpfs.
-`leandros-sysbus` embeds its subcommand list so a stale shared binary is detected. The live applet-in-session
-check was still open in the lane note.
+`leandros-sysbus` embeds its subcommand list so a stale shared binary is detected.

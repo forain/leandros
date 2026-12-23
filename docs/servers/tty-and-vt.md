@@ -8,13 +8,13 @@
 |---|---|---|
 | console termios | [`lib.rs`](../../servers/tty/src/lib.rs) | one `Termios` per process for fd 0/1/2 on the console, which never appear in any fd table |
 | job control | [`jobctl.rs`](../../servers/tty/src/jobctl.rs) | Linux's `__tty_check_change` and `n_tty_read` job-control gate, shared by the console and every pty |
-| PTYs | [`pty.rs`](../../servers/tty/src/pty.rs) | 64 pairs with a full termios line discipline |
+| PTYs | [`pty.rs`](../../servers/tty/src/pty.rs) | up to 4096 pairs with a full termios line discipline |
 | VTs | [`vt.rs`](../../servers/tty/src/vt.rs) | `/dev/tty1..6`, per-VT text mirrors, switching, VT/KD ioctls, `KD_GRAPHICS` ownership |
 | keyboard | [`keyboard.rs`](../../servers/tty/src/keyboard.rs), [`defkeymap.rs`](../../servers/tty/src/defkeymap.rs) | a port of Linux's `keyboard.c` for the text consoles, with Linux's default keymap |
 
 ## The console
 
-fd 0, 1 and 2 of a process on the console are served by the kernel's read/write fast paths, so `tcgetattr`/`tcsetattr`/`isatty` on them are answered from the tty server's per-process `CONSOLE_TERMIOS` table (sized to the 512-process limit). Bytes from the UART drain pass through `console_intercept_byte`, the ISIG half of the line discipline, so `^C`, `^Z` and `^\` from the serial console or the keyboard become real `SIGINT`/`SIGTSTP`/`SIGQUIT` for the foreground process group.
+fd 0, 1 and 2 of a process on the console are served by the kernel's read/write fast paths, so `tcgetattr`/`tcsetattr`/`isatty` on them are answered from the tty server's per-process `CONSOLE_TERMIOS` table. Bytes from the UART drain pass through `console_intercept_byte`, the ISIG half of the line discipline, so `^C`, `^Z` and `^\` from the serial console or the keyboard become real `SIGINT`/`SIGTSTP`/`SIGQUIT` for the foreground process group.
 
 The console has two sinks — the UART and the framebuffer's own VT emulator — and **the framebuffer is authoritative**: two terminals of different geometry cannot both be right off one byte stream. So a cursor-position query (`CSI 6 n`) is answered from the framebuffer's cursor and never reaches the UART, and `TIOCGWINSZ` reports the framebuffer's real cell grid (1920×1080 at 8×16 is 240×67) rather than 80×24. Synthetic console input such as that CPR reply must be visible to `poll`, not just to `read`: crossterm waits for the reply in epoll, and a reply invisible to readiness left brush waiting out reedline's 2 s timeout and then leaked the stale reply into the next command (`bin/[13;1Recho`). See [../graphics/console.md](../graphics/console.md) for the emulator itself.
 
@@ -25,7 +25,7 @@ Console writes are atomic per call, and **kernel diagnostic lines are atomic per
 Job control is POSIX-shaped and backed by a real `Stopped` task state in the scheduler (see [../kernel/scheduler.md](../kernel/scheduler.md) and [../kernel/signals.md](../kernel/signals.md)), so `^Z`, `fg` and `bg` in brush behave as on Linux.
 
 - **One rule for every terminal.** `jobctl::check` is applied before a read, before a write when `TOSTOP` is set, and before `tcsetpgrp`, by the console and by every pty alike. A terminal exerts job control only over processes for which it is the controlling terminal — the same session — so a daemon whose stdio happens to be the console is never stopped by it. The foreground group proceeds; a background group gets `SIGTTIN` (read) or `SIGTTOU` (write, ioctl) sent to the *whole group*, unless the signal is ignored or blocked (a read then fails `EIO`, a write proceeds) or the group is orphaned (everything is `EIO`, since nothing could ever continue it).
-- **No syscall restart, so the stop runs in place.** Linux returns `-ERESTARTSYS`; this kernel has no restart mechanism, so `check` stops the caller right there and reports `Retry`, and the caller re-evaluates from the top once continued — exactly what a restarted syscall would do. A process that catches the signal gets `EINTR`, as on Linux without `SA_RESTART`. A pending `SIGKILL` breaks out instead of re-raising, or a background job could never be killed.
+- **The stop runs in place.** Linux returns `-ERESTARTSYS` here; `check` instead stops the caller right there and reports `Retry`, and the caller re-evaluates from the top once continued — exactly what a restarted syscall would do. A process that catches the signal gets `EINTR`, as on Linux without `SA_RESTART`. A pending `SIGKILL` breaks out instead of re-raising, or a background job could never be killed.
 - **Session-scoped `tcsetpgrp`** (`TIOCSPGRP`/`TIOCGPGRP`), `TIOCSCTTY`, `TIOCNOTTY`, `getsid`, and `setpgid` with Linux's checks (see [security.md](security.md)).
 - **Orphaned groups**: when a process group becomes orphaned and has stopped members, they receive `SIGHUP` then `SIGCONT`.
 - The line discipline generates `SIGINT`, `SIGQUIT`, `SIGTSTP` (`VSUSP`) and `SIGWINCH` on `TIOCSWINSZ`.
@@ -40,7 +40,7 @@ A PTY is two rings plus a line discipline, and the discipline is termios, which 
 
 - **Rings named for who reads them**: `to_slave` (what the user typed; input processing, `ISIG`, echo) and `to_master` (what the program printed; `OPOST`/`ONLCR` plus injected echo). 4 KiB in, 16 KiB out.
 - **Canonical mode commits whole lines.** In `ICANON` the master's bytes accumulate in `canon` and only a terminator or `VEOF` moves the line into `to_slave`. So `to_slave.count > 0` *means* "a complete line is readable" — the POSIX condition — and a canonical reader can never be woken for a half-typed line.
-- 64 pairs (`MAX_PTYS`; `/dev/pts` names stay two digits). Every cosmic-term window and tab holds one; eight capped a desktop at about seven terminals. `ptmx` returns `ENOSPC` when full, as Linux does.
+- 4096 pairs (`MAX_PTYS`), allocated as they are opened. Every cosmic-term window and tab holds one. `ptmx` returns `ENOSPC` when full, as Linux does.
 - Each pty records its controlling session, and `/dev/tty` resolves through `pty::ctty_for_sid` to the caller's controlling pty, to the console for the session that holds it (`console_is_ctty_of`), and to `ENXIO` otherwise (Linux; before 2026-10-18 a session with no terminal got the console). `tty_server::ctty_dev_of_sid` gives a session's terminal as Linux device numbers plus its foreground group — `pts/N` = (136 + N/256, N%256), VT N = (4, N), the serial console = (5, 1) — which is what `/proc/<pid>/stat` reports as `tty_nr` and `tpgid` and what `ps` decodes into its TTY column. The device nodes report the same numbers as `st_rdev` (see [vfs.md](vfs.md#proc)).
 
 ### The contract cosmic-term enforces
@@ -89,7 +89,7 @@ A switch must take the display *and* the input devices away from the session tha
 [`keyboard.rs`](../../servers/tty/src/keyboard.rs) is Linux's `keyboard.c` for the text consoles: 16 keymaps (the Shift/AltGr/Ctrl/Alt combinations) defaulting to Linux's `defkeymap` (generated by `ports/kbd-keymaps/gen-defkeymap.py` from `loadkeys --mktable`), every keysym type, F-key strings, cursor and keypad keys tracking DECCKM/DECKPAM/LNM from VT output, modifiers with held-key counts, Caps/Num/Scroll lock, dead keys, Alt+keypad, and `Console_N`/`Incr`/`Decr`/`Last`.
 
 - The default keyboard mode is **`K_UNICODE`** (Linux `default_utf8=1`).
-- Ioctls: `KDGKBENT`/`KDSKBENT`, `KDGKBSENT`/`KDSKBSENT`, `KDKBDREP`, `KDGKBLED`/`KDSKBLED`, `KDGKBMETA`/`KDSKBMETA`, `KDGETLED`/`KDSETLED`. The write ioctls are root-only (Linux also allows the VT's controlling user).
+- Ioctls: `KDGKBENT`/`KDSKBENT`, `KDGKBSENT`/`KDSKBSENT`, `KDKBDREP`, `KDGKBLED`/`KDSKBLED`, `KDGKBMETA`/`KDSKBMETA`, `KDGETLED`/`KDSETLED`. The write ioctls need `CAP_SYS_TTY_CONFIG` (Linux also allows the VT's controlling user).
 - Autorepeat on VT 2..6 is 250 ms delay / 33 ms period, adjustable with `KDKBDREP`, run from evdev's end-of-tick drain; evdev clients do their own repeat, as on Linux.
 - `/bin/loadkmap` ([`userland/loadkmap`](../../userland/loadkmap)) loads kbd's `loadkeys -b` / busybox binary keymaps through `KDSKBENT`. Keymaps ship in `/usr/share/keymaps` (us, uk, de-latin1 with and without dead keys, fr-latin1, es, br-abnt2), and `init` applies `/etc/vconsole.conf`'s `KEYMAP=` before the first getty.
 
@@ -109,16 +109,14 @@ A COSMIC session switched to VT 2, logged in and typed there, and switched back,
 - The one VT 1 repaint per boot at the greeter-to-session handoff remains: the greeter's compositor dies, so VT 1 briefly returns to text (Linux shows the same gap unless the display manager keeps the VT in graphics).
 - A present already inside its handler can land pixels after the console repaint — self-healing, but a visible flash.
 - VT 1 has no autorepeat (its keys come from the console tap, not the IRQ translation); Enter on VT 1 stays `\n` because the console has no `ICRNL` stage.
-- Keyboard LED state is reported but not written to the device.
-- No PAM session, no utmpx records for VT logins ([security.md](security.md#open-gaps)).
-- `setsid()` still succeeds for a process-group leader (Linux: `EPERM`).
+- No PAM session for VT logins ([security.md](security.md#open-gaps)); `login` writes their utmpx records itself.
 - The console's default `c_cc` indices look off (`cc[11]` = `^Q` lands in `VEOL`).
 - A staged kernel line with no trailing newline waits until its CPU prints one; interrupt-context lines can still be dropped under host back-pressure, by design.
 - **Console and pty reads fault pages in.** `read(0, buf, n)` on the console once returned `EFAULT` when `buf` lay in a never-touched file-backed page (a `.data` page of the exec image), because that path wrote with a helper that only fills pages already present. It now uses the fault-tolerant `uaccess` copy, so an absent page is faulted in like the task's own store and only a truly invalid range is `EFAULT` (lane ttyefault, 2026-10-27; `uaccesstest` covers console, pipe, `readv`, file, socket, pty and mmap destinations). Console and pty ioctls copy through a kernel bounce buffer (`tty_ioctl_bounce`) with no tty lock held ([invariants](../kernel/invariants.md#user-memory-is-reached-only-through-uaccess)).
 - `TIOCSIG` on a pty takes the signal by value (lane tiocsig).
 - **tty and pty nodes carry real times.** The creation stamp is set when the node appears; atime moves on a slave read and mtime on a write at 8 s granularity, as Linux's `tty_update_time`, and `console`/`ttyN` share one stamp. Before this `w` showed `20781days` idle for every login.
 - **Kernel lines are never spliced.** On aarch64 the UART line writers (`serial_print_str`, `print_hex`) and on x86_64 the console (a line of up to 2048 bytes is staged, queued and written whole) go through per-CPU line staging, and the kernel ends a console line whose newline the UART dropped. The "lost console line" sightings in the f2fs and console-loss tests were such splices, not lost data.
-- **Serial console input.** Bytes from the serial console reach only the console tty; an opt-in `serial-kbd` input node can turn them into mapped key press/release events for a compositor (lane serialkbd). The Pi 5 keeps console RX polled during framebuffer scroll/blit so input is not lost while the screen repaints.
+- **Serial console input.** Bytes from the serial console reach only the console tty; an opt-in `serial-kbd` input node (`evdev.serialkbd=1`) can turn them into mapped key press/release events for a compositor (lane serialkbd). The Pi 5 keeps console RX polled during framebuffer scroll/blit so input is not lost while the screen repaints.
 - **VT switch diagnostics.** `/proc/vtstat` counts hand-offs, a switch logs its origin, and the `doomsession` test has a `chvt` mode; games draw on VT 2 (`CREATE_FB` above 4 GiB is accepted) and fail loudly instead of falling back to the firmware framebuffer.
 
 ## Code and tests
