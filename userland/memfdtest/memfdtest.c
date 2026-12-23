@@ -275,6 +275,10 @@ int main(int argc, char **argv, char **envp)
         ok("seal_mmap_second_reads", q != MAP_FAILED && !memcmp(q, "abcdwxyz", 8));
         if (p != MAP_FAILED) { p[10] = 'Q'; ok("seal_mapping_coherent", q != MAP_FAILED && q[10] == 'Q'); }
         if (p != MAP_FAILED) munmap(p, 8192);
+        // q cannot be written, but m can: mprotect may still make q writable.
+        errno = 0;
+        ok("seal_add_write_mapped_EBUSY", fcntl(m, F_ADD_SEALS, SEAL_WRITE) < 0 && errno == EBUSY);
+        if (q != MAP_FAILED) munmap(q, 8192);
         ok("seal_add_write", fcntl(m, F_ADD_SEALS, SEAL_WRITE) == 0);
         errno = 0; r = pwrite(m, "z", 1, 0);
         ok("seal_write_EPERM", r < 0 && errno == EPERM);

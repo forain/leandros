@@ -338,7 +338,12 @@ pub fn owner_user(id: NsId) -> NsId { if id == 0 { 0 } else { OWNER_USER[id as u
 /// Create a mount namespace id owned by user namespace `owner_user`.
 pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
     if !quota_owner_ok(owner_user, 2) || !charge(2) { return Err(-28); }
-    for id in 1..NS_MAX {
+    // Ids go round: one that became free is used again as late as possible, so that a lookup that still has it finds no other
+    // namespace in its place.
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let start = NEXT.fetch_add(1, Relaxed);
+    for i in 0..NS_MAX - 1 {
+        let id = 1 + start.wrapping_add(i) % (NS_MAX - 1);
         if REFS[id].compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
             SLOT_KIND[id].store(2, Release);
             PARENT[id].store(0, Release);
@@ -403,6 +408,9 @@ pub fn reap(mut free: impl FnMut(NsId)) {
 
 /// True when a dead mount namespace awaits `reap`.
 pub fn has_zombies() -> bool { ZOMBIES.iter().any(|z| z.load(Relaxed) != 0) }
+
+/// Has the last reference to namespace `id` gone? Its data may stay until `reap`.
+pub fn is_dying(id: NsId) -> bool { REFS.get(id as usize).map_or(true, |r| r.load(Acquire) == DYING) }
 
 /// Number of parked (DYING) mount namespaces.
 pub fn dying_count() -> usize { (1..NS_MAX).filter(|&i| REFS[i].load(Relaxed) == DYING).count() }
@@ -767,19 +775,29 @@ pub fn setgroups_denied(ns: NsId) -> bool { ns != 0 && SETGROUPS_DENY[ns as usiz
 
 /// Credentials (userns, host euid/egid, effective caps) of a process.
 #[derive(Clone, Copy)]
-pub struct Cr(NsId, u32, u32, u64);
+pub struct Cr(NsId, u32, u32, u64); // user namespace, euid, egid, effective capabilities
 
 /// Identity of a process frozen at open() time, like Linux `file->f_cred` of a
-/// map file, plus the target namespace captured at open (a counted reference,
+/// map file or sysctl, plus the target namespace captured at open (a counted reference,
 /// so the slot cannot be reused under the fd) and the target thread group.
-pub struct Opener { cr: Cr, _own: NsRef, tns: NsRef, tgid: u32 }
+pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, net: NsRef, tns: NsRef, tgid: u32 }
+impl Opener {
+    pub fn euid(&self) -> u32 { self.cr.1 }
+    pub fn fsuid(&self) -> u32 { self.fsuid }
+    pub fn userns(&self) -> NsId { self.cr.0 }
+    pub fn netns(&self) -> NsId { self.net.id() }
+    /// `caps::pid_capable_in` with what the task had then.
+    pub fn capable(&self, target: NsId, cap: u32) -> bool { crate::caps::capable_snap(self.cr.0, self.cr.1, self.cr.3, target, cap) }
+}
+/// [`snapshot`] of `pid` for a file that is about no other process.
+pub fn opener(pid: u32) -> Option<Opener> { snapshot(pid, pid) }
 
 /// Snapshot `pid` (the opener) and the user namespace of `target` (a tgid).
 pub fn snapshot(pid: u32, target: u32) -> Option<Opener> {
     let rq = crate::RUN_QUEUE.lock();
     let o = rq.find_pid(pid)?;
     let t = rq.find_pid(target)?;
-    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), _own: o.userns.clone(), tns: t.userns.clone(), tgid: target })
+    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), fsuid: o.fsuid, _own: o.userns.clone(), net: o.netns.clone(), tns: t.userns.clone(), tgid: target })
 }
 
 fn writer_info(pid: u32) -> Option<Cr> {

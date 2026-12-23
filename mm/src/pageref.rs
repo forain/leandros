@@ -345,6 +345,11 @@ pub fn is_pinned(phys: usize) -> bool {
     crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).get(&phys).map_or(false, |e| e.1 > 0)
 }
 
+/// Does one of these frames hold a pin?
+pub fn any_of_pinned(frames: &[usize]) -> bool {
+    pinned_total() != 0 && frames.iter().any(|&p| p != 0 && is_pinned(p))
+}
+
 /// True when any 4 KiB frame in `[phys, phys + len)` holds a pin.
 pub fn any_pinned(phys: usize, len: usize) -> bool {
     if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 || len == 0 { return false; }

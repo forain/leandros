@@ -365,6 +365,11 @@ pub fn must_finish_begin() { klock_inc(crate::current_pid()) }
 /// End of a `must_finish_begin` section.
 pub fn must_finish_end() { klock_dec(crate::current_pid()) }
 
+/// A `must_finish_begin` section that ends when this is dropped.
+pub struct MustFinish(());
+impl MustFinish { pub fn new() -> Self { must_finish_begin(); MustFinish(()) } }
+impl Drop for MustFinish { fn drop(&mut self) { must_finish_end() } }
+
 // ── waiter list (intrusive, nodes live on the waiters' stacks) ─────────────
 
 const KIND_PLAIN: u8 = 0;
