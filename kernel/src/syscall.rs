@@ -4488,7 +4488,16 @@ fn sys_mremap(
 
     // The range must be one VMA: join what mprotect left apart.
     if with_current_address_space(|a| a.unjoined(old_addr, old_addr + old_len)).unwrap_or(false) { join_vmas(old_addr, old_addr + old_len); }
-    let src = match with_current_address_space(|a| a.mremap_source(old_addr, old_len)) {
+    let mut found = with_current_address_space(|a| a.mremap_source(old_addr, old_len));
+    if matches!(found, Some(Err(-14))) {
+        // Two mappings that are the same but for their place, one of them so large that they were left apart.
+        while with_current_address_space_mut(|as_| as_.join_step(old_addr, old_addr + old_len)) == Some(true) {
+            if sched::signal::fatal_signal_pending() { return -4; }
+            irq_window();
+        }
+        found = with_current_address_space(|a| a.mremap_source(old_addr, old_len));
+    }
+    let src = match found {
         Some(Ok(s)) => s,
         Some(Err(e)) => return e,
         None => return -14,

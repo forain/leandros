@@ -3567,6 +3567,24 @@ impl AddressSpace {
         None
     }
 
+    /// One bounded hold of making `[start, end)` a single VMA, for a call that needs it to be one. Unlike [`Self::merge_anon_step`]
+    /// it also takes a neighbour with a long table of frames, over in pieces, each cut off its front and joined to the VMA before
+    /// it. `true`: there is more to do. What is not joined yet is as valid as before.
+    pub fn join_step(&mut self, start: usize, end: usize) -> bool {
+        /// Whole chunks of the table of frames, which a cut moves without copying, and no more than `try_join` takes.
+        const PIECE: usize = 512;
+        for _ in 0..WALK_BUDGET / PIECE {
+            let Some(cur) = self.index.find(start).filter(|e| e.end < end) else { return false };
+            let Some(next) = self.index.from(cur.end).filter(|e| e.start == cur.end) else { return false };
+            let (a, b) = (cur.slot as usize, next.slot as usize);
+            if !self.joinable(a, b) { return false; }
+            if self.try_join(a, b) { continue; }
+            if (next.end - next.start) / PAGE_SIZE <= PIECE
+                || self.try_split_at(next.start + PIECE * PAGE_SIZE) != Ok(true) || !self.try_join(a, b) { return false; }
+        }
+        true
+    }
+
     /// `[start, end)`, not empty, just got a protection. `.0`: leave it a VMA of its own, because its protection goes back and
     /// forth and every join is a split again at the next call, both moving the frames of the shorter neighbour. `.1`: a range
     /// left so before that is no longer among the last ones, to be joined now.
@@ -3589,11 +3607,8 @@ impl AddressSpace {
     /// The child of a fork has the parent's VMAs, so also the unjoined ones.
     pub(crate) fn copy_flips(&mut self, from: &Self) { (self.flips, self.flip_next) = (from.flips, from.flip_next); }
 
-    /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous
-    /// memory outside the heap and the main stack (these two are known by one address in them).
-    fn try_join(&mut self, a: usize, b: usize) -> bool {
-        /// A VMA with a longer table of frames stays by itself: moving the table would cost more than it saves.
-        const MOVE_PAGES: usize = 512;
+    /// Are the VMAs in slots `a` and `b` neighbours that differ in nothing but their extent?
+    fn joinable(&self, a: usize, b: usize) -> bool {
         fn plain(r: &VmaRegion) -> bool {
             r.lazy && r.phys == 0 && r.file_cap == 0 && r.file_off == 0 && r.file_len == 0
                 && r.shm.is_none() && r.vmo == 0 && r.via == 0 && r.written.is_empty()
@@ -3602,10 +3617,18 @@ impl AddressSpace {
         let (stack, heap) = (self.stack_top, self.heap_start);
         let named = |r: &VmaRegion| (stack != 0 && r.start < stack && stack <= r.end) || (heap != 0 && r.start <= heap && heap < r.end);
         let (Some(Some(p)), Some(Some(n))) = (self.regions.get(a), self.regions.get(b)) else { return false };
-        if p.end != n.start || !plain(p) || !plain(n) || named(p) || named(n)
-            || p.flags.bits() != n.flags.bits() || p.prot != n.prot || p.map_flags != n.map_flags || p.fa.adv != n.fa.adv
-            || (n.lazy_count != 0 && n.lazy_pages.len() > MOVE_PAGES)
-        { return false; }
+        p.end == n.start && plain(p) && plain(n) && !named(p) && !named(n)
+            && p.flags.bits() == n.flags.bits() && p.prot == n.prot && p.map_flags == n.map_flags && p.fa.adv == n.fa.adv
+    }
+
+    /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous
+    /// memory outside the heap and the main stack (these two are known by one address in them).
+    fn try_join(&mut self, a: usize, b: usize) -> bool {
+        /// A VMA with a longer table of frames stays by itself: moving the table would cost more than it saves.
+        const MOVE_PAGES: usize = 512;
+        if !self.joinable(a, b) { return false; }
+        let (Some(Some(p)), Some(Some(n))) = (self.regions.get(a), self.regions.get(b)) else { return false };
+        if n.lazy_count != 0 && n.lazy_pages.len() > MOVE_PAGES { return false; }
         let (off, end, count) = (p.pages(), n.end, n.lazy_count);
         if count != 0 {
             let last = n.lazy_pages.present().last().map_or(0, |(i, _)| i);

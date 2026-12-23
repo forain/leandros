@@ -111,6 +111,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_mremap_preserves_data() { f += 1; }
             if !test_mremap_nomove() { f += 1; }
             if !test_mremap_after_flips() { f += 1; }
+            if !test_mremap_large_neighbour() { f += 1; }
             if !test_stack_demand_paged() { f += 1; }
             if !test_proc_rss_file_written() { f += 1; }
             return f;
@@ -191,6 +192,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_prot_none_faults() { failures += 1; }
     if !test_mremap_nomove() { failures += 1; }
     if !test_mremap_after_flips() { failures += 1; }
+    if !test_mremap_large_neighbour() { failures += 1; }
     if !test_big_lazy_reservations() { failures += 1; }
     if !test_mmap_hint_is_only_a_hint() { failures += 1; }
     if !test_mmap_skips_occupied_ranges() { failures += 1; }
@@ -1419,6 +1421,26 @@ unsafe fn test_mremap_nomove() -> bool {
     say_kb(b" r3=", (-r3) as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, r1 == -12 && still == 7 && r2 == p as isize + PAGE as isize && r3 == -14)
+}
+
+/// Two neighbours that were made equal again are one mapping for mremap, also when the second one has many pages.
+unsafe fn test_mremap_large_neighbour() -> bool {
+    let name = b"mremap_large_neighbour\0";
+    const N: usize = 5000;
+    let mut ok = true;
+    // The first piece of 8 pages, of no pages in memory, and of a length that is no part of a table.
+    for (first, touched) in [(8usize, true), (8, false), (1027, true)] {
+        let p = mmap(core::ptr::null_mut(), N * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+        if p as isize == -1 { return report(name, false); }
+        for i in 0..N { if touched || i >= first { *(p.add(i * PAGE) as *mut u32) = i as u32 + 1; } }
+        ok &= mprotect_raw(p, first * PAGE, PROT_READ) == 0 && mprotect_raw(p, first * PAGE, PROT_READ | PROT_WRITE) == 0;
+        let q = syscall5(nr::MREMAP, p as usize, N * PAGE, (N + 1) * PAGE, 1, 0); // MREMAP_MAYMOVE
+        if q < 0 { ok = false; munmap(p as _, N * PAGE); continue; }
+        let q = q as *mut u8;
+        ok &= (0..=N).all(|i| *(q.add(i * PAGE) as *const u32) == if i == N || !(touched || i >= first) { 0 } else { i as u32 + 1 });
+        ok &= munmap(q as _, (N + 1) * PAGE) == 0;
+    }
+    report(name, ok)
 }
 
 /// A page in the middle that was made read-only and writable again and again does not keep mremap from moving the whole
