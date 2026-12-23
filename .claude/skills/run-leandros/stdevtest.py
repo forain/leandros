@@ -184,16 +184,41 @@ def main():
               f"{g3('FDU_RC')} {g3('FDLINK')!r} stray={g3('STRAY')}")
         check("double_mount_alias_cwd_ebusy", g3("CWDB_RC") not in ("", "0") and g3("FDU2_RC") == "0" and g3("FDU3_RC") == "0" and "DONE3" in out3,
               f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
-        # Another volume on the first mount point of one that has two: its umount takes it away and moves nothing.
+        # Nothing covers a mount point of a volume that has two (EBUSY; Linux allows it), and a covered volume gets no second one.
         rc, out4 = drv("run", f"mount -t f2fs /dev/{db} /mnt/sda && echo B > /mnt/sda/who; umount /mnt/sda; "
                        f"mount -t f2fs /dev/{da} /mnt/sda && echo A > /mnt/sda/who; mount -t f2fs /dev/{da} /mnt/dup; "
-                       f"mount -t f2fs /dev/{db} /mnt/sda; echo OVER_RC=$? $(cat /mnt/sda/who); "
-                       f"umount /mnt/sda; echo OV1_RC=$? $(cat /mnt/sda/who) $(cat /mnt/dup/who) $(grep -c /dev/{db} /proc/mounts); "
-                       "umount /mnt/sda; echo OV2_RC=$? $(cat /mnt/dup/who) $(ls /mnt/sda | wc -l); rm -f /mnt/dup/who; "
-                       f"umount /mnt/dup; echo OV3_RC=$? $(grep -c /dev/{da} /proc/mounts); echo DONE4", "120", timeout=200)
+                       "for d in sda dup; do "
+                       f"mount -t f2fs /dev/{db} /mnt/$d 2>/dev/null; a=$?; mount -t tmpfs tmpfs /mnt/$d 2>/dev/null; b=$?; mount --bind /tmp /mnt/$d 2>/dev/null; "
+                       "echo OVER_$d=$a $b $? $(cat /mnt/sda/who) $(cat /mnt/dup/who); done; "
+                       "mount -t tmpfs tmpfs /mnt/sda/in 2>/dev/null || { mkdir -p /mnt/sda/in; mount -t tmpfs tmpfs /mnt/sda/in; }; echo BELOW=$?; umount /mnt/sda/in; rmdir /mnt/sda/in; "
+                       f"umount /mnt/dup; mount -t f2fs /dev/{db} /mnt/sda; echo ONE=$? $(cat /mnt/sda/who); "
+                       f"mount -t f2fs /dev/{da} /mnt/dup 2>/dev/null; echo SECOND=$? $(ls /mnt/dup | wc -l); "
+                       "umount /mnt/sda; echo BACK=$? $(cat /mnt/sda/who); rm -f /mnt/sda/who; "
+                       f"umount /mnt/sda; echo LAST=$? $(grep -c -e /dev/{da} -e /dev/{db} /proc/mounts); echo DONE4", "120", timeout=200)
         g4 = lambda tag: (re.search(rf"^{tag}=(.*)$", out4, re.M) or [None, ""])[1].strip()
-        check("double_mount_covered_by_another_volume", g4("OVER_RC") == "0 B" and g4("OV1_RC") == "0 A A 0" and g4("OV2_RC") == "0 A 0"
-              and g4("OV3_RC") == "0 0" and "DONE4" in out4, f"{g4('OVER_RC')!r} {g4('OV1_RC')!r} {g4('OV2_RC')!r} {g4('OV3_RC')!r}")
+        for d in ("sda", "dup"):
+            v = g4(f"OVER_{d}").split()
+            check(f"double_mount_not_covered_{d}", len(v) == 5 and "0" not in v[:3] and v[3:] == ["A", "A"], str(v))
+        check("double_mount_mount_below_is_fine", g4("BELOW") == "0", g4("BELOW"))
+        check("covered_volume_gets_no_second_mount", g4("ONE") == "0 B" and re.match(r"[1-9]\d* 0$", g4("SECOND")) is not None and g4("BACK") == "0 A"
+              and g4("LAST") == "0 0" and "DONE4" in out4, f"{g4('ONE')!r} {g4('SECOND')!r} {g4('BACK')!r} {g4('LAST')!r}")
+        # The second mount of a volume has its own flags, from mount(2) and from a remount; the first one keeps its own.
+        rc, out5 = drv("run", "o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
+                       "t() { /mnt/$2/x 2>/dev/null; e=$?; cat /mnt/$2/n 2>/dev/null; echo $1_$2=$(o /mnt/$2) exec=$e dev=$?; }; "
+                       f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; mknod /mnt/sda/n c 1 3; "
+                       f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; t N sda; t N dup; "
+                       "mount -o remount,rw /mnt/dup; t C sda; t C dup; mount -o remount,noexec /mnt/dup; t X sda; t X dup; "
+                       "umount /mnt/dup; rm -f /mnt/sda/x /mnt/sda/n; umount /mnt/sda; echo DONE5", "120", timeout=200)
+        g5 = lambda tag: (re.search(rf"^{tag}=(.*)$", out5, re.M) or [None, ""])[1].strip()
+        def flags2(tag, want, ex, dev):
+            m = re.match(r"(\S+) exec=(\d+) dev=(\d+)$", g5(tag))
+            got = {x for x in m[1].split(",") if x in ("nosuid", "nodev", "noexec")} if m else None
+            check(f"second_mount_flags_{tag}", bool(m) and got == want and (int(m[2]) == 126) == (not ex) and (int(m[3]) == 0) == dev, g5(tag))
+        flags2("N_sda", set(), True, True)
+        flags2("N_dup", {"nosuid", "nodev", "noexec"}, False, False)
+        for tag in ("C_sda", "C_dup", "X_sda"): flags2(tag, set(), True, True)
+        flags2("X_dup", {"noexec"}, False, True)
+        check("second_mount_flags_done", "DONE5" in out5, out5.strip()[-200:] if "DONE5" not in out5 else "")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)
