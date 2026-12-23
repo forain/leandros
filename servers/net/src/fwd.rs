@@ -27,12 +27,12 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::nfnl::{self, Ifc};
+use crate::ctshare::{self, Holder};
 use crate::vifsel::{Sid, VifKind};
 
 pub(crate) const PROTO_ICMP: u8 = 1;
 pub(crate) const PROTO_TCP: u8 = 6;
 pub(crate) const PROTO_UDP: u8 = 17;
-pub(crate) const CT_CAP: usize = 1024;
 const ARP_CAP: usize = 64;
 const PEND_FRAMES: usize = 4;
 pub(crate) const NAT_BASE: u16 = 61000;
@@ -90,7 +90,7 @@ pub(crate) static INQ_N: AtomicUsize = AtomicUsize::new(0);
 /// Diagnostic counters (/proc/net/nic "fwd_stats:"): where a forwarded UDP/ICMP flow is lost.
 /// Order: ing_udp ing_ttl ing_noroute ing_nft_drop ing_nopick emit arp_hit arp_miss pend_exp
 /// arp_learn arp_flush nicrx_udp nicrx_udp_hit nicrx_udp_miss icmperr_rx
-pub(crate) static STAT: [AtomicUsize; 36] = [const { AtomicUsize::new(0) }; 36];
+pub(crate) static STAT: [AtomicUsize; 38] = [const { AtomicUsize::new(0) }; 38];
 /// icmp_error_rx rejection reasons live at STAT[15 + n]; the last quoted tuple that found no conntrack entry is kept here.
 pub(crate) static LASTQ: [core::sync::atomic::AtomicU64; 2] = [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
 fn rej(n: usize) -> bool { STAT[15 + n].fetch_add(1, Ordering::Relaxed); false }
@@ -125,6 +125,9 @@ pub(crate) const S6_RX_MISS: usize = 32;
 pub(crate) const S_NONAT: usize = 33;
 const S_PARKED: usize = 34;
 const S_RX_RUN: usize = 35;
+/// `make_room`: entries given up for a new flow, new flows refused.
+const S_CT_EVICT: usize = 36;
+const S_CT_FULL: usize = 37;
 /// `n` frames in a row went elsewhere in one receive of a NIC's stack ("rx_run": the longest run).
 pub(crate) fn note_rx_run(n: usize) { if n > 1 { STAT[S_RX_RUN].fetch_max(n, Ordering::Relaxed); } }
 #[inline] pub(crate) fn stat6(i: usize) { STAT[i].fetch_add(1, Ordering::Relaxed); }
@@ -134,7 +137,7 @@ pub(crate) fn dump_stats(w: &mut dyn core::fmt::Write) {
     let _ = write!(w, "fwd_stats:");
     for (n, i) in ["ing_udp", "ing_ttl", "ing_noroute", "ing_nft_drop", "ing_nopick", "emit", "arp_hit", "arp_miss", "pend_exp",
                    "arp_learn", "arp_flush", "nicrx_udp", "nicrx_hit", "nicrx_miss", "icmperr_rx",
-                   "rej_hdr", "rej_frag", "rej_qhdr", "rej_proto", "rej_noct", "rej_odst", "icmperr_queued", "v6_nat", "v6_noroute", "v6_nomac", "v6_emit", "v6_nd_hit", "v6_nd_miss", "v6_nd_learn", "v6_rx", "v6_rx_l4", "v6_rx_hit", "v6_rx_miss", "route_nonat", "parked", "rx_run"].iter().zip(STAT.iter()) {
+                   "rej_hdr", "rej_frag", "rej_qhdr", "rej_proto", "rej_noct", "rej_odst", "icmperr_queued", "v6_nat", "v6_noroute", "v6_nomac", "v6_emit", "v6_nd_hit", "v6_nd_miss", "v6_nd_learn", "v6_rx", "v6_rx_l4", "v6_rx_hit", "v6_rx_miss", "route_nonat", "parked", "rx_run", "ct_evict", "ct_full"].iter().zip(STAT.iter()) {
         let _ = write!(w, " {}={}", n, i.load(Ordering::Relaxed));
     }
     let _ = writeln!(w);
@@ -499,7 +502,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
                 // Identity entry: conntrack tracks the flow though nothing is rewritten (nicip = container address,
                 // nat = container port), so replies and ICMP errors match it like a masqueraded one.
                 let mut g = FWD.lock();
-                if g.ct.len() >= CT_CAP { return; }
+                if !make_room(&mut g, Holder::Port(port)) { return; }
                 g.ct.push(Ct { proto: p.proto, nat: p.sport, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
                     rport, nic, nicip: p.src, last: now, replied: false, tst: 0, fins: 0,
                     kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
@@ -511,7 +514,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
             let claimed = if nfnl::has_tables(0) { nfnl::dnat_ports(0) } else { Vec::new() };
             for _ in 0..16 {
                 let mut g = FWD.lock();
-                if g.ct.len() >= CT_CAP { return; }
+                if !make_room(&mut g, Holder::Port(port)) { return; }
                 let mut cand = None;
                 for _ in 0..NAT_SPAN {
                     let c = NAT_BASE + g.next % NAT_SPAN;
@@ -585,7 +588,23 @@ fn arp_request(mac: [u8; 6], ip: [u8; 4], target: [u8; 4]) -> Vec<u8> {
     r
 }
 
-pub(crate) fn ct4_len(st: &St) -> usize { st.ct.len() }
+/// Make room for one more translated flow of `holder`, by giving up an unanswered one if need be
+/// (`ctshare::room`). False: it can't be had, the packet is dropped.
+pub(crate) fn make_room(st: &mut St, holder: Holder) -> bool {
+    let v4 = st.ct.iter().map(|e| ctshare::Row { assured: ctshare::assured(e.proto == PROTO_TCP, e.replied, e.tst), last: e.last,
+        holder: if e.kind == 1 { Holder::Out4(e.rip) } else { Holder::Port(e.port) } });
+    let n4 = st.ct.len();
+    match ctshare::room(v4.chain(st.ct6.iter().map(|e| e.row())), holder, ctshare::CT_CAP) {
+        ctshare::Room::Free => {}
+        ctshare::Room::Evict(i) => {
+            stat(S_CT_EVICT);
+            if i < n4 { st.ct.swap_remove(i); } else { st.ct6.swap_remove(i - n4); }
+        }
+        ctshare::Room::Refuse => { stat(S_CT_FULL); return false; }
+    }
+    st.ct.try_reserve(1).is_ok() && st.ct6.try_reserve(1).is_ok()
+}
+
 pub(crate) fn v4_nat_busy(st: &St, c: u16, proto: u8) -> bool { st.ct.iter().any(|e| e.nat == c && e.proto == proto) }
 pub(crate) fn sweep_pub(st: &mut St, now: u64) { sweep(st, now) }
 fn sweep(st: &mut St, now: u64) {
@@ -630,14 +649,14 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     }
     let Some(e) = st.ct.iter_mut().find(|e| key(e)) else { if p.proto == PROTO_UDP { stat(S_NICRX_MISS); } return false };
     if p.proto == PROTO_UDP { stat(S_NICRX_HIT); }
-    e.last = now; e.replied = true;
+    e.last = now; e.replied |= e.kind == 0; // the container answers an inbound flow (`reply_in`)
     if p.proto == PROTO_TCP { tcp_step(e, p.flags, e.kind == 1); }
     let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
     if f[22] <= 1 { return true; }
     // `new_in` has asked the rules about the first packet.
     if !first && nfnl::has_tables(0) {
         let Some(mut m) = rule_pkt(&f, nic_if(nic), again) else { return true };
-        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_EST, e.kind == 0, e.mark, crate::iface::is_nic_addr(p.dst));
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::ct_state(e.replied), e.kind == 0, e.mark, crate::iface::is_nic_addr(p.dst));
         let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat(cip, cport)), br_if(br));
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
@@ -1037,7 +1056,6 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) ->
     if frame[22] <= 1 { return 1; }
     // The source address is kept, whatever postrouting asks for.
     if nfnl::routed(0, &mut m, t.ifc).is_none() { return 1; }
-    if st.ct.len() >= CT_CAP || st.ct.iter().filter(|e| e.kind == 1).count() >= CT_CAP / 2 { return 1; }
     let Some((cmac, port)) = st.lrn.iter().find(|l| l.br == t.br && l.ip == cip).map(|l| (l.mac, l.port)) else {
         // Unknown MAC: ask for it and hold the frame; the ARP reply replays it (else the peer's retransmit finds it).
         let mut wide = [0u8; 16]; wide[..4].copy_from_slice(&cip);
@@ -1047,6 +1065,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) ->
         st.inq.push_back((t.br, crate::vifsel::NO_PEER, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
         return 1;
     };
+    if !make_room(st, Holder::Out4(p.src)) { return 1; }
     st.ct.push(Ct { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
         nic, nicip: p.dst, last: now, replied: false, tst: 0, fins: 0,
         kind: 1, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark: m.ctmark });
@@ -1101,7 +1120,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
     }
     let existed = hit.is_some();
     if hit.is_none() {
-        if !is_new_flow(p) || !host_local(p.dst) || st.ct.len() >= CT_CAP { return false; }
+        if !is_new_flow(p) || !host_local(p.dst) { return false; }
         let Some(mut m) = rule_pkt(f, br_if(br), again) else { return true };
         m.local = true;
         let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
@@ -1131,6 +1150,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
             drivers::netdev::kick(); // else the ARP request waits for the next housekeeping tick (~450 ms)
             return true;
         };
+        if !make_room(&mut st, Holder::Port(port)) { return true; }
         let claimed = nfnl::dnat_ports(0);
         let mut cand = None;
         if !masq { cand = Some(0); } else {

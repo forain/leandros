@@ -11,6 +11,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ctshare::{self, Holder};
 use crate::fwd::{self, FWD, PROTO_TCP, PROTO_UDP};
 use crate::nfnl;
 use crate::vifsel::Sid;
@@ -30,6 +31,11 @@ pub(crate) struct Ct6 {
     mark: u32,
 }
 impl Ct6 {
+    /// The entry as the limits see it.
+    pub(crate) fn row(&self) -> ctshare::Row {
+        ctshare::Row { assured: ctshare::assured(self.proto == PROTO_TCP, self.replied, self.tst), last: self.last,
+            holder: if self.kind == 1 { Holder::out6(&self.rip) } else { Holder::Port(self.port) } }
+    }
     const BLANK: Ct6 = Ct6 { proto: 0, nat: 0, cip: [0; 16], cport: 0, cmac: [0; 6], br: crate::vifsel::NO_PEER, port: crate::vifsel::NO_PEER, bmac: [0; 6],
         rip: [0; 16], rport: 0, nic: 0, nicip: [0; 16], last: 0, replied: false, tst: 0, fins: 0,
         kind: 0, tip: [0; 16], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark: 0 };
@@ -206,7 +212,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
             let mark = m.ctmark;
             if nomasq {
                 let mut g = FWD.lock();
-                if fwd::ct4_len(&g) + g.ct6.len() >= fwd::CT_CAP { return None; }
+                if !fwd::make_room(&mut g, Holder::Port(port)) { return None; }
                 g.ct6.push(Ct6 { proto: p.proto, nat: p.sport, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport,
                     nic, nicip: p.src, last: now, replied: false, tst: 0, fins: 0, mark, ..Ct6::BLANK });
                 st = g;
@@ -217,7 +223,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
             let claimed = if nfnl::has_tables(0) { nfnl::dnat_ports(0) } else { Vec::new() };
             for _ in 0..16 {
                 let mut g = FWD.lock();
-                if fwd::ct4_len(&g) + g.ct6.len() >= fwd::CT_CAP { return None; }
+                if !fwd::make_room(&mut g, Holder::Port(port)) { return None; }
                 let mut cand = None;
                 for _ in 0..fwd::NAT_SPAN {
                     let c = fwd::NAT_BASE + g.next % fwd::NAT_SPAN;
@@ -376,14 +382,14 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     }
     let Some(e) = st.ct6.iter_mut().find(|e| key(e)) else { fwd::stat6(fwd::S6_RX_MISS); return false };
     fwd::stat6(fwd::S6_RX_HIT);
-    e.last = now; e.replied = true;
+    e.last = now; e.replied |= e.kind == 0; // the container answers an inbound flow (`reply_in6`)
     if p.proto == PROTO_TCP { fwd::tcp_fsm(&mut e.tst, &mut e.fins, p.flags, e.kind == 1); }
     let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
     if f[21] <= 1 { return true; }
     // `new_in6` has asked the rules about the first packet.
     if !first && nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(&f, fwd::nic_if(nic), again) else { return true };
-        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_EST, e.kind == 0, e.mark, crate::ip6::is_host6(&p.dst));
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::ct_state(e.replied), e.kind == 0, e.mark, crate::ip6::is_host6(&p.dst));
         let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat6(cip, cport)), fwd::br_if(br));
         e.mark = m.ctmark;
         if !ok { return true; }
@@ -476,7 +482,6 @@ fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: boo
     if frame[21] <= 1 { return 1; }
     // The source address is kept, whatever postrouting asks for.
     if nfnl::routed(0, &mut m, t.ifc).is_none() { return 1; }
-    if fwd::ct4_len(st) + st.ct6.len() >= fwd::CT_CAP || st.ct6.iter().filter(|e| e.kind == 1).count() >= fwd::CT_CAP / 2 { return 1; }
     let Some((cmac, port)) = st.l6.lrn.iter().find(|l| l.br == t.br && l.ip == cip).map(|l| (l.mac, l.port)) else {
         fwd::park_nic(st, t.br, cip, true, nic, now, frame);
         ns_into(st, &t, cip);
@@ -484,6 +489,7 @@ fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: boo
     };
     USED6.store(true, Ordering::Relaxed);
     fwd::USED.store(true, Ordering::Relaxed);
+    if !fwd::make_room(st, Holder::out6(&p.src)) { return 1; }
     st.ct6.push(Ct6 { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
         nic, nicip: p.dst, last: now, replied: false, tst: 0, fins: 0, kind: 1, mark: m.ctmark, ..Ct6::BLANK });
     2
@@ -553,7 +559,7 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
         }
     }
     if hit.is_none() {
-        if !is_new_flow(p) || !crate::ip6::is_host6(&p.dst) || fwd::ct4_len(&st) + st.ct6.len() >= fwd::CT_CAP { return false; }
+        if !is_new_flow(p) || !crate::ip6::is_host6(&p.dst) { return false; }
         let Some(mut m) = fwd::rule_pkt(f, fwd::br_if(br), again) else { return true };
         m.local = true;
         let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
@@ -576,6 +582,7 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
             ns_into(&mut st, &t, cip);
             return true;
         };
+        if !fwd::make_room(&mut st, Holder::Port(port)) { return true; }
         let claimed = nfnl::dnat_ports(0);
         let mut cand = None;
         for _ in 0..fwd::NAT_SPAN {
