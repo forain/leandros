@@ -2,6 +2,8 @@
 //! gets one INTERRUPT) or not; a signal that ends the process ends the wait and takes back a request that was not read; a daemon
 //! that answers no WRITE holds a writer at the mount's share of dirty pages. A page fault waits for its READ like that too, and the
 //! daemon hears nothing; a process that is ended there reports the signal, not SIGBUS. No FORGET names a file that is open.
+//! A reader that waits for a page another one's READ will bring can be ended. A LOOKUP, OPEN or CREATE that is answered after its
+//! caller has ended leaves the daemon no lookup and no open handle.
 use super::*;
 use leandros_libc::syscall::{syscall4, syscall5};
 
@@ -15,10 +17,14 @@ const M12: &[u8] = b"/tmp/fusemnt12\0";
 const F12: &[u8] = b"/tmp/fusemnt12/f\0";
 const R12: &[u8] = b"/tmp/fusemnt12/r\0"; // node 3, one page of 'R'
 const D12: &[u8] = b"/tmp/fusemnt12/new\0";
+const L12: &[u8] = b"/tmp/fusemnt12/l\0";
+const C12: &[u8] = b"/tmp/fusemnt12/c\0";
 const SHARE: usize = 0x400_0000; // the most the writer tries, 4 KiB at a time, over and over in a file of that size
 /// Shared with the daemon: 0 = answer MKDIR and WRITE only when this is 0, 1 = MKDIRs read, 2 = INTERRUPTs of the held MKDIR,
 /// 3 = read nothing while this is 1, 4 = it reads nothing now, 5 = handler runs, 6 = 4 KiB blocks written, 7 = WRITEs read,
-/// 8 = READs held while 0 is not 0, 9 = INTERRUPTs of one, 10 = FORGETs of node 3 while it was open.
+/// 8 = READs held while 0 is not 0, 9 = INTERRUPTs of one, 10 = FORGETs of node 3 while it was open,
+/// 11 = the opcode to hold for "l" (node 20) and "c" (node 21) until this is 0, 12 = held ones, 13 and 14 = lookups and open handles
+/// of node 20, 15 and 16 = those of node 21, 17 = an open one of these was forgotten.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn set(i: usize, v: u32) { SH.add(i).write_volatile(v); }
@@ -29,7 +35,22 @@ unsafe fn catch_usr1() {
 }
 
 unsafe fn attr12(b: &mut [u8], n: u64) {
-    p64(b, 0, n); p64(b, 8, if n == 2 { SHARE as u64 } else { 4096 }); p32(b, 60, match n { 2 => 0o100666, 3 => 0o100644, _ => 0o040755 }); p32(b, 64, 1); p32(b, 80, 4096);
+    p64(b, 0, n); p64(b, 8, if n == 2 { SHARE as u64 } else { 4096 }); p32(b, 60, match n { 2 => 0o100666, 3 | 20 | 21 => 0o100644, _ => 0o040755 }); p32(b, 64, 1); p32(b, 80, 4096);
+}
+
+/// The answer to LOOKUP, OPEN or CREATE of node 20 or 21, counted; its length.
+unsafe fn give(out: &mut [u8], op: u32, n: u64) -> usize {
+    let i = 13 + (n as usize - 20) * 2;
+    for x in out.iter_mut() { *x = 0; }
+    if op != 14 { set(i, sh(i) + 1); p64(&mut out[16..], 0, n); attr12(&mut out[56..], n); }
+    if op != 1 { set(i + 1, sh(i + 1) + 1); }
+    match op { 1 => 128, 14 => { p64(&mut out[16..], 0, 5); 16 } _ => { p64(&mut out[144..], 0, 5); 144 } }
+}
+unsafe fn forgot(n: u64, by: u64) {
+    if n != 20 && n != 21 { return; }
+    let i = 13 + (n as usize - 20) * 2;
+    set(i, sh(i).wrapping_sub(by as u32));
+    if sh(i) == 0 && sh(i + 1) != 0 { set(17, 1); }
 }
 
 unsafe fn daemon12(fd: i32) -> ! {
@@ -38,6 +59,7 @@ unsafe fn daemon12(fd: i32) -> ! {
     static mut KEPT: [(u64, u32); 4096] = [(0, 0); 4096];
     let (mut kept, mut mk) = (0usize, 0u64);
     let (mut rd, mut open3) = (0u64, 0i32);
+    let mut late = (0u64, 0u32, 0u64);
     let answer = |out: &mut [u8], uniq: u64, err: i32, blen: usize| {
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
         write(fd, out.as_ptr(), 16 + blen);
@@ -48,6 +70,7 @@ unsafe fn daemon12(fd: i32) -> ! {
         let out = &mut *(&raw mut OUT);
         set(4, sh(3));
         if sh(3) != 0 { usleep(5_000); continue; }
+        if sh(11) == 0 && late.0 != 0 { let n = give(out, late.1, late.2); answer(out, late.0, 0, n); late.0 = 0; }
         if sh(0) == 0 {
             if mk != 0 { made(out); answer(out, mk, 0, 128); mk = 0; }
             if rd != 0 { page(out); answer(out, rd, 0, 4096); rd = 0; }
@@ -68,13 +91,18 @@ unsafe fn daemon12(fd: i32) -> ! {
         match op {
             // INIT: FUSE_WRITEBACK_CACHE
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, 1 << 16); p32(&mut out[16..], 20, 65536); blen = 64; }
-            2 => { if node == 3 && open3 > 0 { set(10, sh(10) + 1); } continue }
+            2 => { forgot(node, u64at(body, 0)); if node == 3 && open3 > 0 { set(10, sh(10) + 1); } continue }
             42 => {
-                for i in 0..(u32at(body, 0) as usize).min((body.len() - 8) / 16) { if u64at(body, 8 + i * 16) == 3 && open3 > 0 { set(10, sh(10) + 1); } }
+                for i in 0..(u32at(body, 0) as usize).min((body.len() - 8) / 16) { forgot(u64at(body, 8 + i * 16), u64at(body, 16 + i * 16)); if u64at(body, 8 + i * 16) == 3 && open3 > 0 { set(10, sh(10) + 1); } }
                 continue
             }
             // (a READ that is interrupted fails, as a daemon may let it)
             36 => { let u = u64at(body, 0); if u == mk { set(2, sh(2) + 1); } if u == rd && rd != 0 { set(9, sh(9) + 1); rd = 0; answer(out, u, -4, 0); } continue }
+            1 | 14 | 35 if node >= 20 || body == b"l\0" || op == 35 && body.ends_with(b"c\0") => {
+                let n = if node >= 20 { node } else if op == 35 { 21 } else { 20 };
+                if sh(11) == op { late = (uniq, op, n); set(12, sh(12) + 1); continue; }
+                blen = give(out, op, n);
+            }
             1 if body == b"r\0" => { p64(&mut out[16..], 0, 3); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr12(&mut out[56..], 3); blen = 128; }
             1 if body == b"f\0" => { p64(&mut out[16..], 0, 2); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr12(&mut out[56..], 2); blen = 128; }
             1 => err = -2,
@@ -84,6 +112,7 @@ unsafe fn daemon12(fd: i32) -> ! {
             15 if node == 3 && u64at(body, 8) < 4096 => { if sh(0) != 0 { rd = uniq; set(8, sh(8) + 1); continue; } page(out); blen = 4096; }
             15 => {}
             18 if node == 3 => open3 -= 1,
+            18 if node >= 20 => { let i = 14 + (node as usize - 20) * 2; set(i, sh(i).wrapping_sub(1)); }
             16 => {
                 let n = u32at(body, 16);
                 set(7, sh(7) + 1);
@@ -209,6 +238,50 @@ pub unsafe fn phase12() {
         if !ended2 { kill_child(m); }
         say(b"  fault read="); num(read1 as i64); say(b" ended="); num(ended as i64); say(b" status="); num(st as i64); say(b" interrupts="); num(sh(9) as i64 - intr as i64); say(b"\n");
         verdict(what, read1 && ended == deadly && ended2 && sh(9) == intr && if deadly { st & 0x7f == 15 } else { st == 0 && sh(5) > h });
+    }
+
+    // one reader's READ is not answered, another one waits for the same page: a signal that ends that one ends its wait
+    for (what, sig) in [(&b"fuse12_shared_page_wait_killed"[..], 9usize), (b"fuse12_shared_page_wait_terminated", 15)] {
+        let f = open(R12.as_ptr(), O_RDONLY, 0);
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+        write(d, b"1".as_ptr(), 1); close(d);
+        set(0, 1);
+        let n = sh(8);
+        let reader = || { let p = fork(); if p == 0 { let mut c = [0u8; 1]; exit(if read(f, c.as_mut_ptr(), 1) == 1 && c[0] == b'R' { 0 } else { 4 }); } p };
+        let a = reader();
+        let read1 = until(5000, || sh(8) > n);
+        let b = reader();
+        usleep(300_000);
+        let mut st = 0i32;
+        let waits = wait4(b, &raw mut st, 1, core::ptr::null_mut()) == 0;
+        syscall2(SYS_KILL, b as usize, sig);
+        let ended = until(5000, || wait4(b, &raw mut st, 1, core::ptr::null_mut()) == b);
+        set(0, 0);
+        let ra = phase8::wait_ms(a, 5000);
+        if ra == -1 { kill_child(a); }
+        if !ended { kill_child(b); }
+        close(f);
+        say(b"  shared page read="); num(read1 as i64); say(b" waits="); num(waits as i64); say(b" ended="); num(ended as i64); say(b" status="); num(st as i64); say(b" first="); num(ra as i64); say(b"\n");
+        verdict(what, read1 && waits && ended && st & 0x7f == sig as i32 && ra == 0);
+    }
+
+    // the answer comes after its caller was killed: the daemon gets back what it handed out
+    for (what, op, path, i) in [(&b"fuse12_late_lookup"[..], 1u32, L12, 13usize), (b"fuse12_late_open", 14, L12, 13), (b"fuse12_late_create", 35, C12, 15)] {
+        let n = sh(12);
+        set(17, 0); set(11, op);
+        let m = fork();
+        if m == 0 { open(path.as_ptr(), if op == 35 { O_RDWR | 0x40 } else { O_RDONLY }, 0o644); exit(0); }
+        let read1 = until(5000, || sh(12) == n + 1);
+        syscall2(SYS_KILL, m as usize, 9);
+        let r = phase8::wait_ms(m, 5000);
+        if r == -1 { kill_child(m); }
+        set(11, 0);
+        usleep(300_000);
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+        write(d, b"3".as_ptr(), 1); close(d);
+        let back = until(5000, || sh(i) == 0 && sh(i + 1) == 0);
+        say(b"  held="); num(read1 as i64); say(b" lookups="); num(sh(i) as i32 as i64); say(b" handles="); num(sh(i + 1) as i32 as i64); say(b"\n");
+        verdict(what, read1 && r != -1 && back && sh(17) == 0);
     }
 
     // open and close against drop_caches: the node is not forgotten between the answer to OPEN and the handle, nor before RELEASE

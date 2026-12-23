@@ -171,9 +171,12 @@ impl FuseFs {
     /// The daemon answered a request whose caller was gone, or never will: `nodes` are no longer held for it.
     /// Runs in the daemon's own write, so nothing here may wait for the daemon: a node with pages that still have to go to
     /// it stays, until the next `drop_caches` or umount.
-    /// `res`: see `Got::Left`.
-    pub(crate) fn answered(&self, nodes: [u64; 2], unique: u64, res: Result<u32, i32>) {
-        self.late_done(unique, res);
+    /// `res`: the answer's body.
+    pub(crate) fn answered(&self, op: u32, nodes: [u64; 2], unique: u64, res: Result<&[u8], i32>) {
+        // (a WRITE: how much was written)
+        self.late_done(unique, res.map(|b| if b.len() >= 4 { u32_at(b, 0) } else { 0 }));
+        // Before the nodes are let go: a handle goes back while its node is still held.
+        if let Ok(b) = res { self.undo(op, nodes[0], b); }
         for id in nodes {
             if id == 0 { continue; }
             let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id));
@@ -190,6 +193,51 @@ impl FuseFs {
             if let Some(x) = v { self.forget(alloc::vec![x]); }
         }
         self.finish_closing();
+    }
+
+    /// Nobody takes the answer `r` to request `op` on `node` any more. What the daemon handed out with it goes back: the open
+    /// handle, and one lookup for each node it named.
+    fn undo(&self, op: u32, node: u64, r: &[u8]) {
+        let cr = Cr { uid: 0, gid: 0, pid: 0 };
+        let release = |pin: Option<Pin<'_>>, op: u32, id: u64, fh: u64| {
+            let mut b = [0u8; 24];
+            p64(&mut b, 0, fh);
+            let _ = self.send_held(pin, op, id, &cr, &[&b]);
+        };
+        match op {
+            OPEN | OPENDIR if r.len() >= 16 => release(self.pin(node).ok(), if op == OPENDIR { RELEASEDIR } else { RELEASE }, node, u64_at(r, 0)),
+            CREATE if r.len() >= ENTRY_SZ + 16 && u64_at(r, 0) > 1 => {
+                let id = u64_at(r, 0);
+                // FORGET follows the answer to RELEASE: the node is held until then, and goes if nobody else looked it up.
+                {
+                    let mut s = self.st.lock();
+                    s.clock += 1;
+                    let tick = s.clock;
+                    let n = s.nodes.entry(id).or_insert(Node { nlookup: 0, kind: S_IFREG, gen: u64_at(r, 8), tick, busy: 0, gone: true });
+                    n.nlookup += 1;
+                    n.busy += 1;
+                }
+                self.ctr.lookups.fetch_add(1, Relaxed);
+                release(Some(Pin { fs: self, id }), RELEASE, id, u64_at(r, ENTRY_SZ));
+            }
+            LOOKUP | MKDIR | MKNOD | SYMLINK | LINK if r.len() >= ENTRY_SZ && u64_at(r, 0) > 1 => {
+                self.ctr.lookups.fetch_add(1, Relaxed);
+                self.forget(alloc::vec![(u64_at(r, 0), 1)]);
+            }
+            READDIRPLUS => {
+                let (mut v, mut o) = (Vec::new(), 0usize);
+                while o + ENTRY_SZ + 24 <= r.len() {
+                    let (id, nl) = (u64_at(r, o), u32_at(r, o + ENTRY_SZ + 16) as usize);
+                    let Some(name) = r.get(o + ENTRY_SZ + 24..o + ENTRY_SZ + 24 + nl) else { break };
+                    if nl == 0 { break; }
+                    if id > 1 && name != b"." && name != b".." { v.push((id, 1)); }
+                    o += ENTRY_SZ + ((24 + nl + 7) & !7);
+                }
+                self.ctr.lookups.fetch_add(v.len() as u64, Relaxed);
+                self.forget(v);
+            }
+            _ => {}
+        }
     }
 
     /// [`call`](Self::call) that nobody waits for.

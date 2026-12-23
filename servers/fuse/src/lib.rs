@@ -500,7 +500,7 @@ fn deliver(open_id: u32, unique: u64, code: i32, body: Vec<u8>) -> Result<(), i6
     };
     match got {
         Got::Wake => kenv::wake_class(POLL_CLASS, 1),
-        Got::Left(nodes, res) => if let Some(f) = fsx { f.answered(nodes, unique, res) },
+        Got::Left(r, res) => if let Some(f) = fsx { f.answered(r.op, r.held, unique, res.as_deref().map_err(|e| *e)) },
         Got::Dead(reqs) => { give_back(fsx, reqs); kenv::wake_poll(); }
         Got::Nothing => {}
         Got::Unknown => return Err(-2),
@@ -561,9 +561,8 @@ fn dev_handle(msg: &Message, _caller: u32, _port: u32) -> Message {
 enum Got {
     /// Its caller waits.
     Wake,
-    /// Its caller went away on a signal or never waited: the nodes that were held for it, and the error or the first word of
-    /// the answer (a WRITE: how much was written).
-    Left([u64; 2], Result<u32, i32>),
+    /// Its caller went away on a signal or never waited: the request, and the error or the answer.
+    Left(Req, Result<Vec<u8>, i32>),
     Nothing,
     /// INIT failed, the connection is over: the requests it had, for `give_back`.
     Dead(Vec<Req>),
@@ -594,8 +593,7 @@ fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
         Who::Left => {
             cn.nleft -= 1;
             cn.nreplies += 1;
-            let res = if err < 0 { Err(err) } else { Ok(if body.len() >= 4 { u32_at(&body, 0) } else { 0 }) };
-            return Got::Left(cn.inflight.remove(i).held, res);
+            return Got::Left(cn.inflight.remove(i), if err < 0 { Err(err) } else { Ok(body) });
         }
         Who::Caller => {}
     }
@@ -621,7 +619,7 @@ fn abort(open_id: u32) {
 
 /// `reqs` of a connection that is over: what was held for the requests nobody waits for goes back.
 fn give_back(fsx: Option<Arc<fs::FuseFs>>, reqs: Vec<Req>) {
-    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.held, r.unique, Err(ENOTCONN)); } }
+    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.op, r.held, r.unique, Err(ENOTCONN)); } }
 }
 
 // ── Mount ────────────────────────────────────────────────────────────────────

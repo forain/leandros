@@ -51,7 +51,9 @@ mount option `fscore=0|1` per mount.
   (not for READs of the page cache and what a page fault asks), and its answer counts. Only a signal that ends the process
   (`kenv::fatal`: SIGKILL, or a default action like that of Ctrl-C) ends the wait: a request that was not read is taken
   back, for one that was the transport keeps the nodes and returns
-  them with `FuseFs::answered` at the late answer or the end of the connection. After 2048 such requests of one user the
+  them with `FuseFs::answered` at the late answer or the end of the connection. What the daemon handed out with a late
+  answer goes back to it (`FuseFs::undo`): RELEASE for an open handle, FORGET for a lookup. A reader that waits for a page
+  somebody else's READ will bring stops waiting too when its process ends. After 2048 such requests of one user the
   user's new requests wait before they are sent, except written pages, FLUSH and RELEASE. Other users do not notice. Request ids are even; the
   INTERRUPT of a request has its id plus one, and the daemon may answer it (ENOSYS: send no more; EAGAIN: send it again).
   From before `push` until all this is settled the thread has a `kenv::MustFinish`: when another thread ends the process or
