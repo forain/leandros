@@ -51,6 +51,8 @@ outputs and a params.txt. The workload is deterministic in --wseed but the kill
 instant is wall-clock random, so a replay re-runs the same file mix, not the same cut.
 Re-run one failure with the params printed per iteration
 (`--wseed W --crashpt C --mode crashpt|kill --iters 1`).
+--beside: during the workload another program writes and fsyncs on the root volume the whole time, so both volumes
+write fsync records and checkpoints at once.
 """
 import imgclone
 import os
@@ -308,6 +310,7 @@ def main(argv):
     linux = loop = False
     keepfail = None
     fixed_cp = fixed_ws = None
+    beside = False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -335,6 +338,8 @@ def main(argv):
             linux = True
         elif a == "--mkfs":
             mkfs_v = argv[i + 1]; i += 1
+        elif a == "--beside":
+            beside = True
         else:
             sys.exit(__doc__)
         i += 1
@@ -491,6 +496,13 @@ def main(argv):
         if last:
             driver.cmd_stop()
             break
+        if beside:
+            r = run("(/bin/fsbench dbwrite /root/f2fscr-beside 300 600 >/dev/null 2>&1 &); sleep 2; "
+                    "pidof fsbench >/dev/null && test -s /root/f2fscr-beside && echo BESIDE_OK", 60)
+            if "BESIDE_OK" not in r["output"]:
+                fails.append(f"iter {it}: the writer on the root volume did not start")
+                hard_kill()
+                break
         # The workload, until the crash.
         d = f"/mnt/cr/w{it}"
         wseed = rnd.randint(1, 10 ** 9)
