@@ -782,6 +782,50 @@ fn detached(t: &mut T) {
     um(&a);
 }
 
+/// The flags a mount had last count for its open files once it is gone, not those at the open; also while the last
+/// descriptor on it is closed.
+fn detached_flags(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let _ = fs::write(format!("{a}/f"), "x");
+    let all = |t: &mut T, pre: &str| {
+        let q = mnt(&["-o", "bind", &a, &b]).0;
+        let Ok(f) = fs::File::open(format!("{b}/f")) else { return t.check(&format!("{pre}_last"), false, q) };
+        let p = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let wr = |p: &str| fs::OpenOptions::new().write(true).open(p).err().map(errno_of);
+        let before = wr(&p);
+        let u = (remount_bind(&b, 1), unsafe { umount2(cs(&b).as_ptr(), 2) });
+        let after = (wr(&p), f.set_permissions(fs::Permissions::from_mode(0o600)).err().map(errno_of));
+        t.check(&format!("{pre}_last"), q == 0 && u == (0, 0) && before.is_none() && after == (Some(30), Some(30)), (q, u, before, after));
+        drop(f);
+        let mut bad = 0;
+        for _ in 0..100 {
+            if mnt(&["-o", "bind", &a, &b]).0 != 0 { bad += 1; break; }
+            let Ok(f) = fs::File::open(format!("{b}/f")) else { bad += 1; break };
+            let p = format!("/proc/self/fd/{}", f.as_raw_fd());
+            if (remount_bind(&b, 1), unsafe { umount2(cs(&b).as_ptr(), 2) }) != (0, 0) { bad += 1; }
+            std::thread::scope(|s| {
+                let h = s.spawn(|| (0..50).filter(|_| !matches!(wr(&p), Some(30 | 2))).count());
+                drop(f);
+                bad += h.join().unwrap_or(1);
+            });
+        }
+        t.check(&format!("{pre}_last_close"), bad == 0, bad);
+    };
+    all(t, "mo_detached");
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if unsafe { unshare(0x20000) } != 0 { println!("mo_detached_ns_flags: SKIP ({})", std::io::Error::last_os_error()); exit(0); }
+        let mut t = T { fails: 0 };
+        all(&mut t, "mo_detached_ns");
+        exit((t.fails != 0) as i32);
+    }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_detached_ns_flags", r == 0 && st == 0, (r, pid, st));
+    um(&a);
+}
+
 /// A name with a mount on it cannot be removed or renamed, whatever leads to its directory, and nothing happens to what is mounted.
 fn busy_names(t: &mut T) {
     let (a, c) = (d("a"), d("c"));
@@ -1018,6 +1062,7 @@ fn main() {
     busy_names(&mut t);
     switched(&mut t);
     detached(&mut t);
+    detached_flags(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

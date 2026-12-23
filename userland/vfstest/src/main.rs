@@ -2085,6 +2085,7 @@ unsafe fn test_reopen_while_renamed(name: &[u8], dir: bool) -> bool {
         }
         syscall2(SYS_KILL_, pid as usize, 9);
         wait4(pid, core::ptr::null_mut(), 0, core::ptr::null_mut());
+        ok &= open(p.as_ptr(), O_RDONLY | O_NOFOLLOW_X, 0) == -1 && get_errno() == 40;
         // A directory is not made or emptied by an open.
         if dir { ok &= open(p.as_ptr(), O_RDONLY | O_CREAT, 0o644) == -1 && get_errno() == 21; }
         else {

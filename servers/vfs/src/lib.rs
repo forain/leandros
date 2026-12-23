@@ -1941,6 +1941,12 @@ impl FileRef {
         if desc { ofd::get(e.ofd); }
         FileRef { e: Some(e), held: true, desc, pin: ofd::pos_pin(e.ofd) }
     }
+    /// Keep the description too: the flags of its mount, when that is unmounted, last as long as a description that has it.
+    /// As for `new` the table's lock is held.
+    fn with_desc(mut self) -> FileRef {
+        if let (true, false, Some(e)) = (self.held, self.desc, self.e) { ofd::get(e.ofd); self.desc = true; }
+        self
+    }
     /// The call has its own reference: the descriptor number means nothing any more.
     #[inline]
     pub fn is_held(&self) -> bool { self.held }
@@ -2010,7 +2016,7 @@ pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
 pub fn fd_ref_mnt(pid: u32, fd: usize) -> (FileRef, Option<MntRec>) {
     let mut tbls = TblSlot::new();
     match find_tbl(sched::tgid_of(pid), &mut tbls) {
-        Some(t) if t.fds.used(fd) => { let m = ofd::mnt_rec(t.fds[fd].ofd); (FileRef::new(t.fds[fd], t.multi), m) }
+        Some(t) if t.fds.used(fd) => { let m = ofd::mnt_rec(t.fds[fd].ofd); let f = FileRef::new(t.fds[fd], t.multi); (if m.is_some() { f.with_desc() } else { f }, m) }
         _ => (FileRef::none(), None),
     }
 }
@@ -2749,9 +2755,9 @@ fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut OpenMnt, wait: &mut 
 /// table; mount id; its flags at the open).
 pub type MntRec = (u16, u32, u8);
 
-/// The flags of that mount now; those at the open when it is gone.
+/// The flags of that mount now; when it is gone those it had last, or, if nothing is left of it, those at the open.
 pub fn mnt_rec_flags((ns, id, old): MntRec) -> u8 {
-    if ns == u16::MAX { alias::flags_by_id(id) } else { mnt::flags_opt(ns, id) }.unwrap_or(old)
+    if ns == u16::MAX { alias::flags_by_id(id) } else { mnt::flags_left(ns, id) }.unwrap_or(old)
 }
 
 /// The record of a file that is on no mount the caller can see: only nosuid follows from it.
@@ -2775,7 +2781,10 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     let Some(kind) = file.kind() else { return Err(-2) };
     let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, wait);
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
-    if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) { rm.reopened = Some(rec); }
+    if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
+        // (With the flags of now: `file` keeps those of a mount that is gone only until here.)
+        rm.reopened = Some(rec.map(|m| (m.0, m.1, mnt_rec_flags(m))));
+    }
     r
 }
 
@@ -2783,7 +2792,7 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
 fn fd_ref_held(pid: u32, fd: usize) -> (FileRef, Option<MntRec>) {
     let mut tbls = TblSlot::new();
     match find_tbl(sched::tgid_of(pid), &mut tbls) {
-        Some(t) if t.fds.used(fd) => (FileRef::new(t.fds[fd], true), ofd::mnt_rec(t.fds[fd].ofd)),
+        Some(t) if t.fds.used(fd) => (FileRef::new(t.fds[fd], true).with_desc(), ofd::mnt_rec(t.fds[fd].ofd)),
         _ => (FileRef::none(), None),
     }
 }
@@ -2846,6 +2855,8 @@ fn kind_is_special(kind: VnodeKind) -> bool {
 fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, file: &FileRef, rec: Option<MntRec>, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
+    // Linux: the link itself is asked for. (With O_PATH that would be a descriptor of the link; it is one of the file here.)
+    if flags & (O_NOFOLLOW | O_PATH) == O_NOFOLLOW { return Err(-40); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
     // namespace remount) is EROFS, as for a path open through that mount.
     // (Without a record: the mount of the file system itself.)
@@ -19502,10 +19513,9 @@ pub fn read_stat_id(stat_ptr: usize) -> (u64, u64) {
 /// were, behind the namespace it is recorded for. None: no alias, bind or namespace mount is recorded; the file system the
 /// file is on has the flags.
 fn desc_mnt_flags(ofd: u32) -> Option<(u16, u8)> {
-    let (ns, mid) = ofd::mnt_of(ofd)?;
-    let live = if ns == u16::MAX { alias::flags_by_id(mid) } else { mnt::flags_opt(ns, mid) };
+    let m = ofd::mnt_rec(ofd)?;
     // (Nothing is known of that one but flags: the file system counts too.)
-    Some((if mid == MNT_GONE.1 { 0 } else { ns }, live.or_else(|| ofd::mnt_flags_of(ofd))?))
+    Some((if m.1 == MNT_GONE.1 { 0 } else { m.0 }, mnt_rec_flags(m)))
 }
 
 /// The record of the file `kind`, opened by the backing path at `opened`, for the ns-0 mount `mid` (flags `mfl`) that path
@@ -19530,10 +19540,8 @@ fn ns0_record(kind: VnodeKind, flags: u32, mid: u32, mfl: u8, opened: usize) -> 
 
 /// Was the file opened through a mount that is read-only now?
 fn desc_mnt_ro(e: &FdEntry) -> bool {
-    let ofd = e.ofd;
-    match ofd::mnt_of(ofd) {
-        Some((u16::MAX, mid)) => alias::flags_by_id(mid).or_else(|| ofd::mnt_flags_of(ofd)).map_or(false, |f| f & mnt::MNT_RDONLY != 0),
-        Some((ns, mid)) => mnt::flags_of(ns, mid) & mnt::MNT_RDONLY != 0,
+    match ofd::mnt_rec(e.ofd) {
+        Some(m) => mnt_rec_flags(m) & mnt::MNT_RDONLY != 0,
         // Opened on the mount of the file system itself.
         None if own_flags() & 1 != 0 => match e.kind {
             VnodeKind::MountedFile { port, .. } => MOUNTS.lock().iter().any(|m| m.in_use && m.port == port && m.mnt_ro),

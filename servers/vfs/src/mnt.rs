@@ -264,9 +264,9 @@ pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
     GONE.lock().iter().find(|e| e.id == id).map(|e| e.root.to_vec())
 }
 
-/// What a mount that is gone leaves for the descriptors opened through it: its backing root, and the backing paths that its
+/// What a mount that is gone leaves for the descriptors opened through it: its flags, its backing root, and the backing paths that its
 /// locked child mounts covered. As on Linux those stay attached to it, while the other children went with it.
-struct Gone { id: u32, root: Box<[u8]>, covers: Arc<[Box<[u8]>]> }
+struct Gone { id: u32, flags: u8, root: Box<[u8]>, covers: Arc<[Box<[u8]>]> }
 static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
 /// Length of `GONE` at which the entries that no open file refers to are dropped.
 static GONE_SWEEP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GONE_MIN);
@@ -276,26 +276,34 @@ const GONE_MIN: usize = 512;
 fn covers_in(t: &[Mnt], m: &Mnt, locked: bool) -> Arc<[Box<[u8]>]> {
     t.iter().filter(|c| c.parent == m.id && (!locked || c.locked & LOCK_MNT != 0)).map(|c| join(&m.root, &c.mp).into_boxed_slice()).collect()
 }
-fn gone_of(t: &[Mnt], m: &Mnt) -> Gone { Gone { id: m.id, root: m.root.clone(), covers: covers_in(t, m, true) } }
+fn gone_of(t: &[Mnt], m: &Mnt) -> Gone { Gone { id: m.id, flags: m.flags, root: m.root.clone(), covers: covers_in(t, m, true) } }
 
-fn note_gone(new: Vec<Gone>) {
+/// Make room for `n` more in `GONE`; the entries that no open file refers to go when there are many. False: no memory.
+fn gone_room(n: usize) -> bool {
     let mut old: Vec<Gone> = Vec::new();
     let len = GONE.lock().len();
-    if len + new.len() > GONE_SWEEP.load(Ordering::Relaxed) && old.try_reserve_exact(len).is_ok() {
+    if len + n > GONE_SWEEP.load(Ordering::Relaxed) && old.try_reserve_exact(len).is_ok() {
         if let Some(used) = crate::ofd::mounts_used() {
             let mut g = GONE.lock();
             let mut i = 0;
             while i < g.len() && old.len() < old.capacity() {
                 if used.binary_search(&g[i].id).is_err() { old.push(g.swap_remove(i)); } else { i += 1; }
             }
-            GONE_SWEEP.store((2 * (g.len() + new.len())).max(GONE_MIN), Ordering::Relaxed);
+            GONE_SWEEP.store((2 * (g.len() + n)).max(GONE_MIN), Ordering::Relaxed);
         }
     }
-    let mut g = GONE.lock();
-    // Without room nothing is noted, and nothing opens below such a descriptor ([`bounds`]).
-    if g.try_reserve(new.len()).is_ok() { g.extend(new); }
-    drop(g);
+    let r = GONE.lock().try_reserve(n);
     drop(old);
+    r.is_ok()
+}
+
+/// With the lock of the tree held, before the mounts go: whoever looks for one finds it here or there ([`flags_left`]).
+/// Without room nothing is noted, and nothing opens below such a descriptor ([`bounds`]).
+fn note_gone(new: Vec<Gone>) -> bool {
+    let mut g = GONE.lock();
+    let r = g.try_reserve(new.len()).is_ok();
+    if r { g.extend(new); }
+    r
 }
 
 /// For a walk below a descriptor of the mount (`ns`, `id`) that does not go through a mount tree: the backing root of the
@@ -321,6 +329,11 @@ pub fn name_in(ns: NsId, id: u32, backing: &[u8]) -> Option<Vec<u8>> {
 /// Flags of mount `id` in `ns`, None when that mount no longer exists.
 pub fn flags_opt(ns: NsId, id: u32) -> Option<u8> {
     NS.lock().get(&ns).and_then(|n| n.mnts.iter().find(|m| m.id == id)).map(|m| m.flags)
+}
+
+/// [`flags_opt`], or the flags a mount had when it went away. None: nothing is left of it.
+pub fn flags_left(ns: NsId, id: u32) -> Option<u8> {
+    flags_opt(ns, id).or_else(|| GONE.lock().iter().find(|e| e.id == id).map(|e| e.flags))
 }
 
 /// Flags of mount `id` in namespace `ns` (0 when unknown).
@@ -859,7 +872,9 @@ pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
 }
 
 pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
-    let (dead_sbs, left): (Vec<SbId>, Vec<Gone>) = {
+    // (The sweep is not for under the lock; few go at a time.)
+    if !gone_room(16) { return Err(-12); }
+    let dead_sbs: Vec<SbId> = {
         let mut g = NS.lock();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         let (i, off) = walk_idx(t, target).ok_or(-22)?;
@@ -873,11 +888,10 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
         let mut gone: Vec<u32> = kids.iter().map(|&k| t[k].id).collect();
         gone.push(m.id);
         let sbs: Vec<SbId> = t.iter().filter(|x| gone.contains(&x.id)).map(|x| x.sb).collect();
-        let left = t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)).collect();
+        if !note_gone(t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)).collect()) { return Err(-12); }
         t.retain(|x| !gone.contains(&x.id));
-        (sbs, left)
+        sbs
     };
-    note_gone(left);
     for sb in dead_sbs { sb_put(sb); }
     orphan_mark_dirty();
     Ok(())
@@ -966,11 +980,14 @@ pub fn mount_count(ns: NsId) -> usize { NS.lock().get(&ns).map_or(0, |n| n.mnts.
 /// Free the tree of `ns`, dropping its superblock references.
 pub fn release(ns: NsId) {
     ANON.lock().retain(|a| a.0 != ns);
-    let t = NS.lock().remove(&ns);
-    if let Some(t) = t {
-        for m in t.mnts.iter() { sb_put(m.sb); }
-        note_gone(t.mnts.iter().map(|m| gone_of(&t.mnts, m)).collect());
-    }
+    let n = mount_count(ns);
+    gone_room(n);
+    let t = {
+        let mut g = NS.lock();
+        if let Some(t) = g.get(&ns) { note_gone(t.mnts.iter().map(|m| gone_of(&t.mnts, m)).collect()); }
+        g.remove(&ns)
+    };
+    if let Some(t) = t { for m in t.mnts.iter() { sb_put(m.sb); } }
     orphan_mark_dirty();
 }
 

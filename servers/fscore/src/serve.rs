@@ -650,6 +650,11 @@ impl Serve {
     }
     /// Only callers whose effective uid and gid are `uid`/`gid` reach the filesystem (EACCES otherwise; root is no exception).
     pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); crate::vfast::bump(); }
+    /// May `c` use this mount at all ([`set_owner_only`](Self::set_owner_only))?
+    fn lets_in(&self, c: &xattr::Cred) -> bool {
+        let gate = self.owner_gate.load(SeqCst);
+        gate == 0 || (c.euid == ((gate >> 32) & 0x7fff_ffff) as u32 && c.egid == gate as u32)
+    }
     /// The superblock id of the mount (None until the fast table attached a backend).
     pub fn sb_id(&self) -> Option<u32> {
         let sb = self.sb.load(Relaxed);
@@ -1211,6 +1216,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; (f.ino, f.path.clone()) };
         let flags = flags & !(O_CREAT | O_EXCL);
         let lc = LazyCred::new(host, pid);
+        if !self.lets_in(lc.cred()) { return Some(erv(EACCES)); }
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
@@ -1550,8 +1556,7 @@ impl Serve {
             }
         }
         let c = host.cred(caller);
-        let gate = self.owner_gate.load(SeqCst);
-        if gate != 0 && msg.tag != VFS_CLOSE && (c.euid != ((gate >> 32) & 0x7fff_ffff) as u32 || c.egid != gate as u32) { return er(EACCES); }
+        if msg.tag != VFS_CLOSE && !self.lets_in(&c) { return er(EACCES); }
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         if self.fs.trait_mutations() {
