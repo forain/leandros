@@ -1894,7 +1894,7 @@ fn t_kmodkapi() -> T {
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
         extern "C" fn io(_: usize, _: u64, _: *mut u8, _: u32) -> i32 { -5 }
         extern "C" fn flush(_: usize) -> i32 { 0 }
-        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None };
+        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, start_stop: None };
         let mut d = KBlkDesc::zeroed();
         d.size = kmod_abi::KBLK_DESC_V0_SIZE as u32 - 1;
         t.check(crate::kmod::exports::kapi_blk_register(KmodId(0), &d, &ops, 0) == -22, "kapi_blk_register short desc -> -22");
