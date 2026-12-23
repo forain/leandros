@@ -14,7 +14,7 @@
 //! (`check_filter`, `run_stack`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::seccomp_notify::{Answer, Listener};
 
 /// Interrupt windows opened from inside filter evaluation (test probe, shown
@@ -74,14 +74,21 @@ fn strict_ptr() -> *mut FilterNode { &STRICT_SENTINEL as *const u8 as *mut Filte
 /// `Arc::into_raw` of the newest node (the slot owns one strong count).
 pub struct SeccompSlot {
     head: AtomicPtr<FilterNode>,
+    /// `ptrace::{TRACED, SYSCALLS}`: beside the filter head, so that the system call path looks at one cache line for both.
+    trace: AtomicU32,
 }
 
 impl SeccompSlot {
-    pub const fn new() -> Self { Self { head: AtomicPtr::new(core::ptr::null_mut()) } }
+    pub const fn new() -> Self { Self { head: AtomicPtr::new(core::ptr::null_mut()), trace: AtomicU32::new(0) } }
 
-    /// Lock-free fast-path test: any seccomp state at all?
+    /// Lock-free fast-path test: any seccomp state at all, or a tracer?
     #[inline]
-    pub fn active(&self) -> bool { !self.head.load(Ordering::Acquire).is_null() }
+    pub fn active(&self) -> bool { !self.head.load(Ordering::Acquire).is_null() || self.trace() != 0 }
+
+    #[inline]
+    pub fn trace(&self) -> u32 { self.trace.load(Ordering::Acquire) }
+    /// Under RUN_QUEUE.
+    pub(crate) fn set_trace(&self, bits: u32) { self.trace.store(bits, Ordering::Release); }
 
     pub fn mode(&self) -> u32 {
         let p = self.head.load(Ordering::Acquire);

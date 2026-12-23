@@ -1040,6 +1040,7 @@ mod nr {
     pub const BPF:            usize = 280;
     pub const PRCTL:          usize = 167;
     pub const PERSONALITY:    usize = 92;
+    pub const PTRACE:         usize = 117;
     pub const MADVISE:        usize = 233;
     pub const MSYNC:          usize = 227;
     pub const MLOCK:          usize = 228;
@@ -1325,6 +1326,7 @@ mod nr {
     pub const BPF:            usize = 321;
     pub const PRCTL:          usize = 157;
     pub const PERSONALITY:    usize = 135;
+    pub const PTRACE:         usize = 101;
     pub const MADVISE:        usize = 28;
     pub const MSYNC:          usize = 26;
     pub const MLOCK:          usize = 149;
@@ -1556,17 +1558,23 @@ pub extern "C" fn syscall_dispatch(
     mm::paging::tlb_service_pending();
     sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
-    if sched::current_seccomp().is_some() {
+    let mut traced = None;
+    if let Some(slot) = sched::current_seccomp() {
         let ip = if frame_ptr == 0 { 0 } else {
             let uf = unsafe { &*(frame_ptr as *const sched::context::UserFrame) };
             #[cfg(target_arch = "x86_64")] { uf.rip }
             #[cfg(target_arch = "aarch64")] { uf.elr_el1 }
         };
-        if let Some(r) = sched::seccomp::on_syscall(number, [a0, a1, a2, a3, a4, a5], ip) {
+        if slot.trace() != 0 {
+            traced = Some(traced_dispatch(number, [a0, a1, a2, a3, a4, a5], ip, frame_ptr));
+        } else if let Some(r) = sched::seccomp::on_syscall(number, [a0, a1, a2, a3, a4, a5], ip) {
             return r;
         }
     }
-    let ret = dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    let ret = match traced {
+        None => dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr),
+        Some(r) => r,
+    };
     sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
@@ -1587,6 +1595,22 @@ pub extern "C" fn syscall_dispatch(
         sched::signal::note_syscall_restart(RESTART_SYSCALL, a0, false);
         return -4;
     }
+    ret
+}
+
+/// The system call of a traced thread: it stops before seccomp has seen the call and again with the result, if its tracer asked
+/// for that. A thread that is killed in the first stop does not make the call; should it get back to user mode before it ends,
+/// it repeats it.
+#[cold]
+#[inline(never)]
+fn traced_dispatch(number: usize, a: [usize; 6], ip: u64, frame_ptr: usize) -> isize {
+    let stops = sched::current_seccomp().map_or(false, |s| s.trace() & sched::ptrace::SYSCALLS != 0);
+    if stops && !sched::ptrace::syscall_enter(frame_ptr, number) { return ERESTARTSYS; }
+    let ret = match sched::seccomp::on_syscall(number, a, ip) {
+        Some(r) => r,
+        None => dispatch(number, a[0], a[1], a[2], a[3], a[4], a[5], frame_ptr),
+    };
+    sched::ptrace::syscall_exit(frame_ptr, number, ret);
     ret
 }
 
@@ -3032,6 +3056,7 @@ fn dispatch_inner(
         // ── Misc ──────────────────────────────────────────────────────────────
         UNAME      => sys_uname(a0),
         PERSONALITY => sched::personality(a0 as u32) as isize,
+        PTRACE => sched::ptrace::sys_ptrace(a0, a1, a2, a3),
         PRLIMIT64  => sys_prlimit64(a0, a1, a2, a3),
         // Linux exit_group(2) kills every thread in the calling process, not
         // just the caller. `sched::exit_group` owns that sequence (single
@@ -4699,7 +4724,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
                 if rusage != 0 && write_rusage(rusage, &RusageVals::of_child(&acct)) != 0 { return -14; }
                 return pid as isize;
             }
-            sched::WaitTry::Stopped(pid, sig) => {
+            sched::WaitTry::Trapped(pid, sig) | sched::WaitTry::Stopped(pid, sig) => {
                 if !write_status(stopped_status(sig)) { return -14; }
                 return pid as isize;
             }
@@ -4830,6 +4855,9 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
                 // disagreement this file owned.
                 if !nowait { pidfd_reaped_wake(pid); }
                 return write_info(pid, status.si_code(), status.si_status());
+            }
+            sched::WaitTry::Trapped(pid, code) => {
+                return write_info(pid, sched::CLD_TRAPPED, code as i32);
             }
             sched::WaitTry::Stopped(pid, sig) => {
                 return write_info(pid, sched::CLD_STOPPED, sig as i32);
@@ -5216,6 +5244,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_NAME: usize = 15;
     const PR_GET_NAME: usize = 16;
     const PR_SET_DUMPABLE: usize = 4;
+    const PR_SET_PTRACER: usize = 0x59616d61; // "Yama"
     const PR_GET_DUMPABLE: usize = 3;
     const PR_GET_AUXV: usize = 0x4155_5856; // "AUXV"
     const PR_SET_MM: usize = 35;
@@ -5282,6 +5311,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         }
         // Linux accepts only SUID_DUMP_DISABLE (0) and SUID_DUMP_USER (1)
         // here. The flag gates the ptrace-attach check (pidfd_getfd).
+        PR_SET_PTRACER => sched::ptrace::set_ptracer(arg2),
         PR_SET_DUMPABLE => match arg2 { 0 | 1 => { sched::set_dumpable(arg2 == 1); 0 } _ => -22 },
         // The signal this process gets when the thread that created it
         // exits (sched::thread_children_on_exit / reparent_children).
@@ -8352,7 +8382,10 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // never the script itself. Applied past the point of no return below.
     nosuid |= !own && path_ignores_setid(&kpath);
     let mut exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
+    // From here to `exec_commit_ids` nobody attaches; a tracer that is there already may cost the program its set-ID bits.
+    let trace_guard = sched::ptrace::exec_begin();
     let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
+    if trace_guard.as_ref().map_or(false, |g| g.limited()) { (setid_uid0, setid_gid0) = (None, None); }
     if setid_uid0.is_some() || setid_gid0.is_some() {
         if let Some(p) = probe.as_mut() {
             // The path can be swapped between its check and the open. So a grant needs the held inode to pass the full
@@ -24523,6 +24556,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             child_stack,
             tls: if flags & CLONE_SETTLS != 0 { Some(tls as u64) } else { None },
             exit_signal: (flags & CSIGNAL) as u8,
+            untraced: flags & CLONE_UNTRACED != 0,
             set_tid: req.set_tid,
             share_fs: flags & CLONE_FS != 0,
             userns: req.userns,

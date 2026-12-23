@@ -86,6 +86,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // Held spin::Mutex accounting for might_sleep / preemption (sched::spinheld).
     sched::spinheld::init();
     sched::irqctx::parse_cmdline(crate::boot_cmdline().unwrap_or(""));
+    sched::ptrace::init(crate::boot_cmdline().unwrap_or(""));
     sched::lockdep::init(crate::boot_cmdline().unwrap_or(""));
     ipc::init();
     // ipc::init registered port::release_by_owner; the hook is a single slot,

@@ -567,11 +567,11 @@ fn ptrace_gate(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, ids_ok: 
 /// The capability rule (Linux `cap_ptrace_access_check`): who looks into `t` gets at everything `t` may do. So `c` is in the
 /// same user namespace and `t`'s permitted capabilities are among `caps`, or it has CAP_SYS_PTRACE in `t`'s user namespace.
 /// Equal ids are not enough: a process inside a namespace has the ids of its user outside.
-fn caps_within(caps: u64, c: &task::Task, t: &task::Task) -> bool {
+pub(crate) fn caps_within(caps: u64, c: &task::Task, t: &task::Task) -> bool {
     (c.userns.id() == t.userns.id() && t.caps[1] & !caps == 0) || ptrace_cap(c, t.userns.id())
 }
 
-/// How a process looks into another one (Linux PTRACE_MODE_*). READ and ATTACH differ for Yama only, which is not here.
+/// How a process looks into another one (Linux PTRACE_MODE_*). ATTACH asks Yama too, once ptrace(2) is there (`ptrace::scope_allows`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PtraceMode {
     /// Files of /proc: the filesystem ids and the effective capabilities.
@@ -588,6 +588,7 @@ pub enum PtraceMode {
 /// - The target is dumpable: it hasn't changed ids or executed a set-ID or unreadable image since its last ordinary exec.
 ///   Or the caller has CAP_SYS_PTRACE in the user namespace the image belongs to.
 /// - `caps_within`.
+/// - To attach, or to take something out: the Yama scope.
 pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, mode: PtraceMode) -> bool {
     if t.tgid == c.tgid { return true; }
     let (u, g, caps) = match mode {
@@ -596,6 +597,7 @@ pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task
     };
     let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
     ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t)
+        && (matches!(mode, PtraceMode::ReadFs | PtraceMode::ReadReal) || crate::ptrace::scope_allows(rq, c, t))
 }
 
 /// Linux `ptrace_may_access`: may `caller` look into `target` (both thread ids)? 0, -EPERM, or -ESRCH for a target that is gone.

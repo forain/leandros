@@ -183,6 +183,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `f2fs.ownerfix=` | off | `1` checks, `2` repairs block ownership at mount | [filesystems](../servers/filesystems.md) |
 | `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
+| `yama.ptrace_scope=` | no `ptrace` | `0`-`3` switch `ptrace(2)` on with that scope | [processes](processes.md#ptrace) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |

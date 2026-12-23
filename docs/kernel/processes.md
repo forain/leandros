@@ -173,6 +173,16 @@ Measured in-guest (x86_64 KVM, `scripts/forkexec/`, notes in [../development/per
 - **wait.** A `wait4`/`waitid`/`pidfd` waiter is woken inside the exiting task's own run-queue hold, not at the next 100 Hz tick (`fork`+`wait` went from 10 ms to immediate).
 - **Per-task fs/credential snapshot (`fsctx`).** Root, cwd, mount namespace, credentials and capabilities are published per slot in a lock-free snapshot, so a path syscall takes no run-queue lock; `sched.fsctx=0` falls back. Path operations also skip the run-queue hold while no non-initial namespace, chroot or strict-links state exists.
 
+### ptrace
+
+[sched/src/ptrace.rs](../../sched/src/ptrace.rs). Off (`ENOSYS`) unless the command line has `yama.ptrace_scope=<n>`, with Linux Yama's meaning: 0 the classic rule, 1 only descendants and processes that name the tracer with `prctl(PR_SET_PTRACER)`, 2 only `CAP_SYS_PTRACE`, 3 nobody. Implemented is what strace needs, and all of it only reads: `TRACEME`, `ATTACH`, `SEIZE`, `DETACH`, `CONT`, `SYSCALL`, `KILL`, `INTERRUPT`, `LISTEN`, `SETOPTIONS` (syscall marking, fork/vfork/clone/exec/vfork-done events, `EXITKILL`), `GETEVENTMSG`, `GETSIGINFO`, `GET_SYSCALL_INFO`, `PEEKTEXT`/`PEEKDATA`, `PEEKUSER` and `GETREGS` (x86_64), `GETREGSET`. Not there yet: writing registers or memory, floating point registers, single step, exit and seccomp events; a request for them is `EIO`.
+
+- **Who may.** `may_attach` runs in the `RUN_QUEUE` hold that makes the link: not one's own process, a kernel thread, an exiting or already traced thread; real ids equal to all ids of the target or `CAP_SYS_PTRACE` over its user namespace; dumpable or that capability over its memory's namespace; no more permitted capabilities than the tracer; then the scope. The link keeps the tracer's credentials of that moment. Every other request is answered `ESRCH` to anyone but the tracer *thread*. A memory read asks for dumpable or the capability again, and never reads a mapped device or a page without read permission (Linux reads the latter).
+- **execve.** From the look at the file's set-ID bits to the commit of the new credentials `Task::exec_guard` makes an attach wait. Under a tracer without `CAP_SYS_PTRACE` set-ID bits give nothing and the permitted capabilities do not grow.
+- **Stops.** A trace stop is `TaskState::Stopped` with `Link::stopped` (`t` in `/proc/<pid>/stat`). Only the tracer, its end, or a kill ends it; SIGCONT and the cgroup thaw do not. A traced thread is never parked in place by a group stop: it runs to its return to user mode and stops there for its tracer.
+- **Reports.** `wait4`/`waitid` look at the tracees of the caller's process first. A tracee whose tracer is not its parent, or that is not a group leader, leaves its box in the tracer's `dead_tracees` when it dies. The parent is told of a death at once; Linux waits until the tracer has collected it.
+- **Cost.** An untraced thread pays for none of this: the system call path tests the word next to the seccomp filter pointer that it reads anyway.
+
 ## Design decisions
 
 ### Fatal signals and faults end the whole thread group

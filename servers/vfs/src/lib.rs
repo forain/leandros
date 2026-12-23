@@ -12702,6 +12702,7 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
     let state_word: &[u8] = match state {
         b'S' => b"S (sleeping)",
         b'T' => b"T (stopped)",
+        b't' => b"t (tracing stop)",
         b'Z' => b"Z (zombie)",
         _    => b"R (running)",
     };
@@ -12743,7 +12744,8 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_u32(buf, p, pv(pid));
         p = write_lit(buf, p, b"\nPPid:\t");
         p = write_u32(buf, p, pv(ppid));
-        p = write_lit(buf, p, b"\nTracerPid:\t0");
+        p = write_lit(buf, p, b"\nTracerPid:\t");
+        p = write_u32(buf, p, match sched::ptrace::tracer_of(pid) { 0 => 0, t => pv(t) });
         p = write_lit(buf, p, b"\nPGid:\t");
         p = write_u32(buf, p, pv(pgid));
         // Real, effective, saved, filesystem ids. These were hardcoded 0,

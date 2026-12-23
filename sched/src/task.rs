@@ -142,6 +142,8 @@ pub const CLD_KILLED: i32 = 2;
 /// never sets `WCOREDUMP`'s 0x80 bit either. Named so the two stay consistent
 /// if that ever changes.
 pub const CLD_DUMPED: i32 = 3;
+/// SIGCHLD: a traced thread has stopped for its tracer; `si_status` is the signal or the event.
+pub const CLD_TRAPPED: i32 = 4;
 /// SIGCHLD: the child was stopped by a signal; `si_status` is that signal.
 pub const CLD_STOPPED: i32 = 5;
 /// SIGCHLD: a stopped child was resumed by SIGCONT; `si_status` is SIGCONT.
@@ -546,6 +548,15 @@ pub struct Task {
     /// seccomp filter chain head (lane seccore); inherited at clone/fork under
     /// the child-insert RUN_QUEUE hold, kept across execve.
     pub seccomp: crate::seccomp::SeccompSlot,
+    /// This thread as a tracee, and as a tracer (`ptrace.rs`). All under RUN_QUEUE.
+    pub ptrace: Option<alloc::boxed::Box<crate::ptrace::Link>>,
+    /// It traces, or traced, somebody.
+    pub tracer_used: bool,
+    pub dead_tracees: crate::ptrace::DeadList,
+    /// Its execve is deciding about credentials: nobody attaches to the process meanwhile (`ptrace::ExecGuard`).
+    pub exec_guard: bool,
+    /// Leader only: `prctl(PR_SET_PTRACER)`, a process id, 0 = none, u32::MAX = anybody.
+    pub ptracer: Pid,
     /// Resource limits (`getrlimit`/`setrlimit`/`prlimit64`), `[cur, max]`
     /// per `RLIMIT_*`. Per process: read and written on the thread-group
     /// leader only, copied to a forked child, kept across execve.
@@ -1053,6 +1064,7 @@ impl Task {
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
             seccomp: crate::seccomp::SeccompSlot::new(),
+            ptrace: None, tracer_used: false, dead_tracees: Default::default(), exec_guard: false, ptracer: 0,
             listen: crate::PollListen::OFF,
             ep_cache: None,
             kept: None,
@@ -1371,6 +1383,11 @@ impl Task {
         let seccomp_ptr = (dest as usize + core::mem::offset_of!(Task, seccomp))
             as *mut crate::seccomp::SeccompSlot;
         core::ptr::write(seccomp_ptr, crate::seccomp::SeccompSlot::new());
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, ptrace)) as *mut Option<alloc::boxed::Box<crate::ptrace::Link>>, None);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, tracer_used)) as *mut bool, false);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, dead_tracees)) as *mut crate::ptrace::DeadList, Default::default());
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, exec_guard)) as *mut bool, false);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, ptracer)) as *mut Pid, 0);
         let listen_ptr = (dest as usize + core::mem::offset_of!(Task, listen)) as *mut crate::PollListen;
         core::ptr::write_volatile(listen_ptr, crate::PollListen::OFF);
         let ep_cache_ptr = (dest as usize + core::mem::offset_of!(Task, ep_cache))
@@ -1523,6 +1540,7 @@ impl Task {
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
             seccomp: crate::seccomp::SeccompSlot::new(),
+            ptrace: None, tracer_used: false, dead_tracees: Default::default(), exec_guard: false, ptracer: 0,
             listen: crate::PollListen::OFF,
             ep_cache: None,
             kept: None,

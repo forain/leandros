@@ -201,7 +201,7 @@ pub fn stop_or_exit_pending() -> bool {
 /// Whole-predicate check (see above). Under RUN_QUEUE.
 pub(crate) fn sig_work_locked(rq: &super::runqueue::RunQueue, pid: super::task::Pid) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
-    if t.stop_pending || t.saved_sigmask.is_some() { return true; }
+    if t.stop_pending || t.saved_sigmask.is_some() || super::ptrace::trap_due(t) { return true; }
     let blocked = t.blocked_signals();
     if t.signal_pending & !blocked != 0 { return true; }
     match rq.find_pid(t.tgid) {
@@ -296,6 +296,8 @@ pub(crate) fn has_deliverable_signal_locked(
     // slept through.
     let shared = rq.find_pid(t.tgid).map(|l| l.shared_signal_pending).unwrap_or(0);
     let mut unmasked = (t.signal_pending | shared) & !t.blocked_signals();
+    // A tracer sees every signal before its action is looked at, and stops of its own.
+    if super::ptrace::linked(t) { return unmasked != 0 || super::ptrace::trap_due(t); }
     if unmasked == 0 { return false; }
     let leader = rq.find_pid(t.tgid);
     while unmasked != 0 {
@@ -342,6 +344,7 @@ pub fn force_noncanonical_sigsegv(frame_ptr: usize) {
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
+    super::ptrace::ptrace_first_return(frame_ptr);
     if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
 }
 
@@ -467,6 +470,18 @@ pub(crate) fn park_for_group_exit() -> ! {
     }
 }
 
+/// The caller comes out of a trace stop. If its process ended meanwhile it does not go back to user mode, as at the head of
+/// [`deliver_pending_signals`].
+fn leave_if_dying(pid: super::task::Pid) {
+    let (dying, owner) = {
+        let rq = super::RUN_QUEUE.lock();
+        let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return };
+        (rq.group_dying(tgid), rq.find_pid(tgid).map_or(0, |l| l.group_exit_owner))
+    };
+    if dying { super::exit(0); }
+    if owner != 0 && owner != pid { park_for_group_exit(); }
+}
+
 fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
     // Lane percpu sync wake: a wake this syscall deferred is paid on the way
     // out to user space (the task did not block, so this CPU stays busy).
@@ -567,6 +582,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
     // stopped the group, or deliver one signal.
     enum Step {
         Park,
+        Trap,
         Deliver(u32, crate::task::SigAction, u64, crate::task::SigInfo),
     }
 
@@ -577,10 +593,13 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
             let mut rq = super::RUN_QUEUE.lock();
             let idx = match rq.find_pid_idx(pid) { Some(i) => i, None => return };
             let park = match rq.get(idx) {
-                Some(t) => t.stop_pending && t.state != crate::task::TaskState::Zombie,
+                // A traced thread stops for its tracer instead, but the cgroup freezer holds it too.
+                Some(t) => t.stop_pending && t.state != crate::task::TaskState::Zombie && (t.frozen || !super::ptrace::linked(t)),
                 None => return,
             };
-            if park {
+            if !park && rq.get(idx).map_or(false, super::ptrace::trap_due) {
+                Step::Trap
+            } else if park {
                 // Another thread of this group took a stop signal and asked
                 // every sibling to park (see `do_signal_stop`). Honour it
                 // here, on the way back to user space, rather than waiting
@@ -656,7 +675,12 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
             }
         };
 
-        let (sig, action, old_mask, info) = match step {
+        let (mut sig, mut action, old_mask, mut info) = match step {
+            Step::Trap => {
+                super::ptrace::trap(frame_ptr);
+                leave_if_dying(pid);
+                continue;
+            }
             Step::Deliver(sig, action, mask, info) => (sig, action, mask, super::finish_dequeued(info)),
             Step::Park => {
                 // Resumed by SIGCONT/SIGKILL, which cleared `stop_pending`
@@ -693,6 +717,28 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 if let Some(t) = rq.get_mut(idx) {
                     t.signal_pending &= !(1u64 << (sig - 1));
                 }
+            }
+            // The tracer decides first. The kill is claimed after its answer; a thread that leaves meanwhile finds that out
+            // in the stop, and a sibling's SIGKILL ends it.
+            if sig != SIGKILL && rq.find_pid(pid).map_or(false, super::ptrace::linked) {
+                drop(rq);
+                sig = super::ptrace::signal_stop(frame_ptr, sig, &mut info);
+                if sig == 0 {
+                    leave_if_dying(pid);
+                    continue;
+                }
+                rq = super::RUN_QUEUE.lock();
+                let bit = 1u64 << (sig - 1);
+                if UNBLOCKABLE & bit == 0 && rq.find_pid(pid).map_or(0, |t| t.signal_mask) & bit != 0 {
+                    // Another signal than the one that was due, and it is blocked: it waits like any other.
+                    let _ = super::post_signal_thread(&mut rq, pid, sig, info);
+                    continue;
+                }
+                // The action as it is now: the stop may have been long.
+                action = if UNBLOCKABLE & bit != 0 { crate::task::DEFAULT_SIGACTION } else {
+                    rq.find_pid(pid).and_then(|t| rq.find_pid(t.tgid))
+                        .map_or(crate::task::DEFAULT_SIGACTION, |l| l.signal_actions[(sig - 1) as usize])
+                };
             }
             // A default kill: take the group exit in this same hold (see
             // `claim_fatal_signal_locked`), so the signal is never off the
@@ -855,6 +901,7 @@ pub(crate) fn clear_block_fields(t: &mut crate::task::Task) {
 /// wake sites.
 fn do_signal_stop(pid: super::task::Pid, sig: u32) {
     let mut kick: [Option<usize>; super::MAX_CPUS] = [None; super::MAX_CPUS];
+    let mut parked = false;
     let (ppid, uid, tgid) = {
         let mut rq = super::RUN_QUEUE.lock();
         let (tgid, ppid, uid) = match rq.find_pid(pid) {
@@ -886,9 +933,17 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
                     t.stop_pending = true;
                     crate::slot::mark_sb_slow(t.slot);
                     t.sig_kick();
-                    if t.pid == pid {
+                    if super::ptrace::linked(t) && !t.frozen {
+                        // It stops on its way back to user mode, where its tracer hears of it. This thread is on that way.
+                        if t.state == crate::task::TaskState::Blocked { t.set_state(crate::task::TaskState::Ready); }
+                        else if let Some(cpu) = t.on_cpu().filter(|_| t.pid != pid) {
+                            if n < kick.len() { kick[n] = Some(cpu); n += 1; }
+                        }
+                        false
+                    } else if t.pid == pid {
                         t.set_state(crate::task::TaskState::Stopped);
                         clear_block_fields(t);
+                        parked = true;
                         false
                     } else {
                         // One holding a sleeping kernel lock runs on until it has let
@@ -918,7 +973,7 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
     // parent blocked in wait4(WUNTRACED) re-scans and sees the stop.
     notify_parent_state_change(tgid, ppid, uid,
         crate::task::SigInfo::child_state(crate::task::CLD_STOPPED, tgid, uid, sig));
-    super::yield_now("stopped");
+    if parked { super::yield_now("stopped"); }
 }
 
 // ── Terminal job control: SIGTTIN/SIGTTOU from inside a syscall ──────────────
@@ -972,7 +1027,8 @@ pub fn stop_now_if_pending(sig: u32) -> bool {
     let bit = 1u64 << (sig - 1);
     let park_only = {
         let mut rq = super::RUN_QUEUE.lock();
-        let tgid = match rq.find_pid(pid) { Some(t) => t.tgid, None => return false };
+        // A traced thread stops at the return to user mode, and its tracer has a say in it.
+        let tgid = match rq.find_pid(pid) { Some(t) if !super::ptrace::linked(t) => t.tgid, _ => return false };
         let handler = rq.find_pid(tgid)
             .map(|l| l.signal_actions[(sig - 1) as usize].handler)
             .unwrap_or(0);
@@ -1262,7 +1318,9 @@ pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
     let handler = rq.find_pid(tgid)
         .map(|l| l.signal_actions[(sig - 1) as usize].handler)
         .unwrap_or(0);
-    if handler <= 1 || mask & bit != 0 {
+    let forced = handler <= 1 || mask & bit != 0;
+    if forced && force_traced(&mut rq, pid, sig, handler, crate::task::SigInfo::fault(si_code, addr)) { return true; }
+    if forced {
         // Lane faultclaim: the fault is fatal. Claim the group exit in the
         // hold that decided it, as `check_and_deliver_signals` does for a
         // dequeued kill: before, the claim came in the caller's
@@ -1279,6 +1337,22 @@ pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
         t.signal_info[(sig - 1) as usize] = crate::task::SigInfo::fault(si_code, addr);
         t.signal_pending |= bit;
         t.sig_kick();
+    }
+    true
+}
+
+/// A forced signal no handler can take, on the calling thread `pid`: a tracer sees it before it kills (Linux `force_sig_info`:
+/// the default action, unblocked, queued like any other). False: not traced.
+fn force_traced(rq: &mut super::runqueue::RunQueue, pid: super::task::Pid, sig: u32, handler: usize, info: crate::task::SigInfo) -> bool {
+    let bit = 1u64 << (sig - 1);
+    let Some(t) = rq.find_pid_mut(pid).filter(|t| super::ptrace::linked(t)) else { return false };
+    t.signal_mask &= !bit;
+    t.signal_info[(sig - 1) as usize] = info;
+    t.signal_pending |= bit;
+    t.sig_kick();
+    let tgid = t.tgid;
+    if handler != 0 {
+        if let Some(l) = rq.find_pid_mut(tgid) { l.signal_actions[(sig - 1) as usize].handler = 0; }
     }
     true
 }
@@ -1303,13 +1377,15 @@ pub fn force_sigsys_seccomp(syscall_nr: i32, arch: u32, call_addr: u64, errno_da
     let handler = rq.find_pid(tgid)
         .map(|l| l.signal_actions[(SIGSYS - 1) as usize].handler)
         .unwrap_or(0);
-    if handler <= 1 || mask & bit != 0 {
+    let forced = handler <= 1 || mask & bit != 0;
+    let info = crate::task::SigInfo::sigsys(errno_data, arch, syscall_nr, call_addr);
+    if forced && force_traced(&mut rq, pid, SIGSYS, handler, info) { return true; }
+    if forced {
         super::claim_fatal_signal_locked(&mut *rq, pid, SIGSYS);
         return false;
     }
     if let Some(t) = rq.find_pid_mut(pid) {
-        t.signal_info[(SIGSYS - 1) as usize] =
-            crate::task::SigInfo::sigsys(errno_data, arch, syscall_nr, call_addr);
+        t.signal_info[(SIGSYS - 1) as usize] = info;
         t.signal_pending |= bit;
         t.sig_kick();
     }
