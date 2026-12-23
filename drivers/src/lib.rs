@@ -140,6 +140,7 @@ pub mod gpu_uapi;
 pub mod gpu_kms;
 pub mod drm_fmt;
 pub mod fx16;
+pub mod drm_quota;
 pub mod kms_class;
 /// Sync files and dma-buf implicit fences (zink on a GPU UAPI backend).
 pub mod sync_file;

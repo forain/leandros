@@ -740,7 +740,7 @@ fn schedule(c: &mut Ctx) {
             let cap_ts: Vec<u64> = c.cap.bufs.iter().map(|b| b.ts_sec.wrapping_mul(1_000_000_000).wrapping_add(b.ts_usec.wrapping_mul(1000))).collect();
             let drv = c.drv;
             let (fourcc, bpl, size, w, h, open) = (c.cap.fourcc, c.cap.bpl, c.cap.size, c.vis_w, c.vis_h, c.open);
-            let caps: Vec<(usize, usize)> = c.cap.bufs.iter().map(|b| if b.mem.handle == 0 || !b.mem2.is_empty() { (0, 0) } else { (b.mem.phys, b.mem.capacity()) }).collect();
+            let caps: Vec<(usize, usize)> = c.cap.bufs.iter().map(|b| if !b.mem.is_own() || !b.mem2.is_empty() { (0, 0) } else { (b.mem.phys, b.mem.capacity()) }).collect();
             let mut keep = false;
             let ok = c.cap.fits(ci as usize) && {
                 let b = &c.out.bufs[oi as usize];
@@ -1518,16 +1518,17 @@ fn expbuf(pid: u32, open: u32, arg: usize) -> isize {
     let Some((out, _)) = which(g32(&b, 0)) else { return EINVAL };
     let idx = g32(&b, 4) as usize;
     let plane = g32(&b, 8) as usize;
-    let handle = {
+    let buf = {
         let mut l = CTXS.lock();
         let Some(c) = find(&mut l, open) else { return ENODEV };
         let q = c.q(out);
         // Only buffers of the driver's own memory can be exported; an imported dma-buf already is one.
         if q.memory != MEMORY_MMAP || plane >= q.nplanes as usize { return EINVAL; }
         let Some(bf) = q.bufs.get(idx) else { return EINVAL };
-        if plane == 0 { bf.mem.handle } else { bf.mem2.handle }
+        let m = if plane == 0 { &bf.mem } else { &bf.mem2 };
+        (m.obj, m.phys, m.order)
     };
-    match mem::export_fd(pid, handle, g32(&b, 12) & 0x8_0000 != 0) {
+    match mem::export_fd(pid, buf, g32(&b, 12) & 0x8_0000 != 0) {
         Ok(fd) => { p32(&mut b, 16, fd as u32); wr(arg, &b) }
         Err(e) => e,
     }

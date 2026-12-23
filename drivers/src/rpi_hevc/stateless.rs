@@ -203,6 +203,8 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     for c in &chunks { total += (c.1 + 63) & !63; }
     let mut guard = HW.lock();
     let hw = guard.as_mut().ok_or("no hardware")?;
+    // Nothing is allocated for a decoder that is off.
+    if hw.leak || super::hw::disabled() { return Err("decoder disabled"); }
     let mut src = DmaBuf::alloc_named(total + 64, DMA_LIMIT, "src").ok_or("out of DMA memory")?;
     let fb = if ten { sand30::frame_bytes(w, h) } else { sand::frame_bytes(w, h) };
     let cap = f.cap_bufs.get(f.cap_idx).copied().unwrap_or_default();

@@ -122,6 +122,9 @@ pub fn wifi_register(ops: &crate::wifi_radio::KWifiRadioOps, ctx: usize, legacy:
 pub use crate::kdiag::{emit, emit_logonly, now_ns, delay_us};
 
 /// DRM device-interface seam (fences, sync objects, ext events, offsets, stats).
+/// May the caller do what Linux reserves for `cap` in the initial user namespace?
+pub fn host_capable(cap: u32) -> bool { ::sched::caps::host_capable(cap) }
+
 pub mod drm {
     pub use crate::drm_device_interface::{DRM_STATS, v3d_va_stats_text};
     pub use crate::drm_device_interface::{

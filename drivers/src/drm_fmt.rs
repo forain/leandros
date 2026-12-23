@@ -105,6 +105,17 @@ static FORMATS: [FormatInfo; 15] = [
     fi(YV12, 3, ONE, ONE, ONE, 2, 2),
 ];
 
+/// `I915_FORMAT_MOD_Y_TILED_CCS`: a 32-bit format gets a second plane, the
+/// compression control surface (Linux `intel_fb_get_format_info`). The i915
+/// backend checks that plane's layout and size.
+pub const MOD_Y_TILED_CCS: u64 = (0x01 << 56) | 4;
+
+/// ADDFB's bpp/depth to a fourcc (Linux `drm_mode_legacy_fb_format`), for the
+/// formats a plane here can show.
+pub fn legacy_format(bpp: u32, depth: u32) -> Option<u32> {
+    match (bpp, depth) { (32, 24) => Some(XR24), (32, 32) => Some(AR24), (16, 16) => Some(RG16), _ => None }
+}
+
 pub fn format_info(f: u32) -> Option<&'static FormatInfo> { FORMATS.iter().find(|i| i.fourcc == f) }
 
 impl FormatInfo {
@@ -203,6 +214,8 @@ pub fn framebuffer_check(r: &Fb2, max_w: u32, max_h: u32) -> Result<&'static For
     if r.width % info.hsub as u32 != 0 || r.height % info.vsub as u32 != 0 { return Err(FbErr::Inval); }
     let mods = r.flags & FB_MODIFIERS != 0;
     let sand = mods && is_broadcom_sand(r.modifier[0]);
+    let aux = mods && r.modifier[0] == MOD_Y_TILED_CCS && info.num_planes == 1 && info.char_per_block[0] == 4;
+    if aux && (r.handles[1] == 0 || r.pitches[1] == 0 || r.modifier[1] != r.modifier[0]) { return Err(FbErr::Inval); }
     for i in 0..info.num_planes as usize {
         if r.handles[i] == 0 { return Err(FbErr::Inval); }
         let min_pitch = info.min_pitch(i, r.width);
@@ -214,7 +227,7 @@ pub fn framebuffer_check(r: &Fb2, max_w: u32, max_h: u32) -> Result<&'static For
         if r.modifier[i] != 0 && !mods { return Err(FbErr::Inval); }
         if mods && r.modifier[i] != r.modifier[0] { return Err(FbErr::Inval); }
     }
-    for i in info.num_planes as usize..4 {
+    for i in info.num_planes as usize + aux as usize..4 {
         if r.modifier[i] != 0 { return Err(FbErr::Inval); }
         if !mods { continue; }
         if r.handles[i] != 0 || r.pitches[i] != 0 || r.offsets[i] != 0 { return Err(FbErr::Inval); }

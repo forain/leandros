@@ -126,6 +126,8 @@ impl HevcBe {
 impl Backend for HevcBe {
     fn stage(&mut self, nals: &[&[u8]], addrs: &mut Vec<u64>) -> bool {
         self.unstage();
+        // Nothing is allocated for a decoder that is off.
+        if self.leaked { return false; }
         let total = nals.iter().fold(0usize, |a, n| a.saturating_add(n.len().saturating_add(63) & !63));
         if total == 0 || total > (64 << 20) { return false; }
         let Some(mut buf) = DmaBuf::alloc(total.saturating_add(64), DMA_LIMIT) else { return false };

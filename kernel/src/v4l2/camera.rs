@@ -285,6 +285,7 @@ pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
             let mut d = DEV.lock();
             if d.owner == id {
                 stream_off(&mut d);
+                pool_free();
                 d.owner = 0;
                 d.cam = None;
                 d.nreq = 0;
@@ -296,8 +297,7 @@ pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
 }
 
 /// mmap of `/dev/video0` at `off` for `len` bytes: the buffer's frames, each
-/// pinned (+1) for the VMA. Pool blocks are never freed, so the pool is the
-/// implicit owner and the VMA's pin can never reach zero.
+/// pinned (+1) for the VMA, which keeps them after the pool gave them up.
 pub(super) fn mmap_frames(open_id: u32, off: usize, len: usize) -> Result<Vec<usize>, isize> {
     let id = if open_id == 0 { u32::MAX } else { open_id };
     let d = DEV.lock();
@@ -370,11 +370,20 @@ fn buf_fill(b: &mut [u8; 88], i: usize, bytes: u32, flags: u32, seq: u32, ts_ns:
     p32(b, 72, len);
 }
 
-/// Make sure the pool holds `n` buffers of at least `cap` bytes.
+/// Give the buffers back. The stream is stopped. A mapping keeps its pages.
+fn pool_free() {
+    let old = core::mem::replace(&mut *POOL.lock(), Pool { cap: 0, order: 0, phys: [0; MAX_BUFS], n: 0 });
+    for &p in &old.phys[..old.n] { mm::pageref::free_block_pinned(p, old.order); }
+}
+
+/// Make sure the pool holds `n` zeroed buffers of at least `cap` bytes. A pool
+/// belongs to one client: `pool_free` runs when it closes the device.
 fn pool_ensure(n: usize, cap: usize) -> Result<(), isize> {
     let mut p = POOL.lock();
     if p.cap < cap {
-        // Leaked on purpose: an old mapping may still name these frames.
+        drop(p);
+        pool_free();
+        p = POOL.lock();
         let pages = (cap + 4095) / 4096;
         let order = (usize::BITS - (pages - 1).leading_zeros()) as usize;
         *p = Pool { cap: 4096 << order, order, phys: [0; MAX_BUFS], n: 0 };

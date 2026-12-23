@@ -143,6 +143,16 @@ impl DrmFramebuffer {
         self.height * self.pitch
     }
 
+    /// Physical address of the first pixel and the pitch in pixels, for the
+    /// presents that copy 32-bit pixels with the CPU. `None`: no guest pages,
+    /// or not a linear 32-bit format.
+    pub fn cpu_pixels(&self) -> Option<(u64, usize)> {
+        use crate::drm_fmt::{AR24, XR24};
+        if self.physical_addresses[0] == 0 || !matches!(self.fourcc, 0 | XR24 | AR24)
+            || self.pitch % 4 != 0 || (self.pitch as u64) < self.width as u64 * 4 { return None; }
+        Some((self.physical_addresses[0] + self.offsets[0] as u64, self.pitch as usize / 4))
+    }
+
     /// Check if framebuffer is valid
     pub fn is_valid(&self) -> bool {
         self.width > 0 && self.height > 0 && self.pitch > 0 && self.handles[0] != 0

@@ -890,11 +890,19 @@ fn gem_create(a: u64, open_id: u32, ext: bool) -> Result<usize, i32> {
     let size = c.size.checked_add(4095).ok_or(E2BIG)? & !4095;
     if size > MAX_BO { return Err(E2BIG); }
     let order = (size / 4096).next_power_of_two().trailing_zeros() as usize;
-    let mut st = STATE.lock();
-    st.open(open_id)?;
-    st.reap();
+    {
+        let mut st = STATE.lock();
+        st.open(open_id)?;
+        st.reap();
+    }
+    // A large object takes long to clear: not with the state locked.
     let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
-    unsafe { ptr::write_bytes(crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8, 0, size as usize); }
+    unsafe { ptr::write_bytes(crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8, 0, 4096usize << order); }
+    let mut st = STATE.lock();
+    if let Err(e) = st.open(open_id) {
+        crate::kenv::mm::buddy::free(phys as usize, order);
+        return Err(e);
+    }
     // A dma-buf records only a bare object number, and the DRM layer's
     // PRIME import / fd-close release try the backend FIRST with it
     // (`prime_import_blob`, `bo_release_exported`): an exported dumb
@@ -1153,6 +1161,8 @@ fn apply_param(st: &mut State, open_id: u32, ctx: &mut Ctx, p: &ContextParam, by
         CONTEXT_PARAM_PRIORITY => {
             let v = p.value as i64;
             if p.size != 0 || !(-1023..=1023).contains(&v) { return Err(EINVAL); }
+            const CAP_SYS_NICE: u32 = 23;
+            if v > 0 && !crate::kenv::host_capable(CAP_SYS_NICE) { return Err(EPERM); }
             ctx.priority = v;
         }
         CONTEXT_PARAM_RINGSIZE => {
