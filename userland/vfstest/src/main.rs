@@ -1614,6 +1614,9 @@ unsafe fn test_rename_exchange(dir: &[u8], name: &[u8]) -> bool {
     // Refused, and nothing has changed.
     ok = ok && xchg(b"rxp/d", b"rxp/no") == -2 && xchg(b"rxp/no", b"rxp/d") == -2
         && xchg(b"rxq", b"rxq/f") == -22 && xchg(b"rxq/f", b"rxq") == -22 && id(b"rxp/d") == f && id(b"rxq/f") == d;
+    // A trailing slash counts for the file of that name: `rxp/d` is a file, `rxq/f` a directory.
+    ok = ok && xchg(b"rxp/d/", b"rxq/f") == -20 && xchg(b"rxq/f", b"rxp/d/") == -20 && id(b"rxp/d") == f
+        && xchg(b"rxp/d", b"rxq/f/") == 0 && id(b"rxp/d") == d && xchg(b"rxp/d/", b"rxq/f") == 0 && id(b"rxp/d") == f;
     clean();
     let p = at(dir, b"rxp");
     report(name, ok && xstat_mode(p.as_ptr(), true) == -1)

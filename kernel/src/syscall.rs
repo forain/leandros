@@ -20838,11 +20838,13 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
     if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) { return -22; } // EINVAL
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
-    // A destination spelled with a trailing slash names a directory: a source that is not one (a symlink included,
-    // it is not followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path).
-    if let Ok(nraw) = copy_user_path(new_path_ptr) {
-        if nraw.len() > 1 && nraw.last() == Some(&b'/') {
-            if let Ok((m, _)) = ns_lstat(old.ns_bytes()) {
+    // A name spelled with a trailing slash is that of a directory: a file that is not one (a symlink included, it is not
+    // followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path). It is the file that has
+    // the name, or, for the new name of a plain rename, the one that gets it.
+    for (ptr, file) in [(old_path_ptr, &old), (new_path_ptr, if flags & 2 != 0 { &new } else { &old })] {
+        let Ok(raw) = copy_user_path(ptr) else { continue };
+        if raw.len() > 1 && raw.last() == Some(&b'/') {
+            if let Ok((m, _)) = ns_lstat(file.ns_bytes()) {
                 if m & 0o170000 != 0o040000 { return -20; }
             }
         }
