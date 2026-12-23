@@ -488,6 +488,7 @@ impl MemFs {
         let fm = match self.fm() { Some(f) => f, None => { self.st.lock().uncharge_ranges(ino.0, &newly); return Err(EIO); } };
         let r = filemap::write(&fm, ino, cx, old, off, src, len);
         let done = if r > 0 { r as u64 } else { 0 };
+        let mut rolled_back = false;
         let mut s = self.st.lock();
         // Give back the pages past what landed.
         let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
@@ -505,9 +506,12 @@ impl MemFs {
                 n.attr.mtime_ns = t; n.attr.ctime_ns = t;
             } else if append && n.attr.size == off + len as u64 {
                 n.attr.size = old; // the reserved tail never landed
+                rolled_back = true;
             }
         }
         drop(s);
+        // A reader may have told the cache the reserved size meanwhile, and cached zero pages there.
+        if rolled_back { filemap::truncate(&fm, ino, old); }
         if reaped { self.drop_keys(&[ino.0]); } // never leave pages cached under a reaped inode's key
         if r < 0 { return Err(Errno((-r) as i32)); }
         Ok((r as usize, off))
@@ -971,6 +975,7 @@ impl AddressSpaceOps for MemFs {
     /// A cache miss: holes and never-written pages read as zeros (the caller zero-fills).
     fn read_run(&self, _ino: Ino, _off: u64, _buf: &mut [u8]) -> R<usize> { Ok(0) }
     fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Ok(0) }
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.size_and_reg(ino).map(|x| x.0)) }
 }
 
 // ── mounts ──────────────────────────────────────────────────────────────────────────────────

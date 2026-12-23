@@ -51,6 +51,9 @@ impl PageStore for KStore {
     fn truncate(&self, key: u64, size: u64) { pc::truncate(key, size) }
     fn extend(&self, key: u64, from: u64, upto: u64) { pc::extend(key, from, upto) }
     fn note_size(&self, key: u64, size: u64) { pc::note_size(key, size) }
+    fn shrink_seq(&self, key: u64) -> u32 { pc::shrink_seq(key) }
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::set_size_if(key, size, seq) }
+    fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::note_grown_if(key, size, seq) }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) {
         let mut pins: Vec<pc::Pinned> = Vec::new();
         pc::wt_pin(key, pos, src.len(), &mut pins);

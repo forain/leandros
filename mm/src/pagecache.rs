@@ -379,6 +379,44 @@ pub fn set_size(key: u64, size: u64) {
     fe.size_known = true;
 }
 
+/// Shrink counters, one per hash slot of the key: [`truncate`] and [`drop_file`] move the file's counter under the cache
+/// lock, also when the cache does not track the file. Whoever wants to tell the cache a size it read without a lock that
+/// keeps the file from shrinking samples the counter first ([`shrink_seq`]) and hands the sample in with the size: a
+/// shrink that ran in between refuses it. Without that a reader could give the cache back the size from before a
+/// truncate, and pages past the new end could be filled behind the truncate's walk (a mapping would then read zeros
+/// there instead of getting SIGBUS). Linux has the mapping's invalidate lock for this.
+static SHRINK_SEQ: [AtomicU32; SHRINK_SLOTS] = [const { AtomicU32::new(0) }; SHRINK_SLOTS];
+const SHRINK_SLOTS: usize = 256;
+fn shrink_slot(key: u64) -> &'static AtomicU32 {
+    &SHRINK_SEQ[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize % SHRINK_SLOTS]
+}
+
+/// Sample for [`set_size_if`] / [`note_grown_if`]: take it before reading the size from the filesystem.
+pub fn shrink_seq(key: u64) -> u32 { shrink_slot(key).load(Ordering::SeqCst) }
+
+/// The file is (at least) `size` bytes long, read from the filesystem after `seq` was sampled: track the file with it,
+/// or raise the known size to it. False: the file shrank meanwhile, nothing was changed; read the size again.
+pub fn set_size_if(key: u64, size: u64, seq: u32) -> bool {
+    if key == 0 { return false; }
+    let mut c = cache_lock();
+    if shrink_slot(key).load(Ordering::SeqCst) != seq { return false; }
+    let fe = c.files.entry(key).or_insert_with(FileEnt::new);
+    if !fe.size_known || fe.size < size { fe.size = size; }
+    fe.size_known = true;
+    true
+}
+
+/// [`set_size_if`] of a write that ended at `size`: only for a file the cache tracks already.
+pub fn note_grown_if(key: u64, size: u64, seq: u32) -> bool {
+    let mut c = cache_lock();
+    if shrink_slot(key).load(Ordering::SeqCst) != seq { return false; }
+    if let Some(fe) = c.files.get_mut(&key) {
+        if fe.size_known && fe.size < size { fe.size = size; }
+        fe.atime_ok = 0;
+    }
+    true
+}
+
 /// The file's size changed to `size` (no-op unless the cache tracks it).
 pub fn note_size(key: u64, size: u64) {
     let mut c = cache_lock();
@@ -446,6 +484,7 @@ pub fn drop_file(key: u64) {
     // lock and walked after it is released.
     let pages = {
         let mut c = cache_lock();
+        shrink_slot(key).fetch_add(1, Ordering::SeqCst);
         match c.files.remove(&key) {
             Some(mut fe) => {
                 let pages = core::mem::take(&mut fe.pages);
@@ -641,40 +680,46 @@ pub fn begin_fill(key: u64, pgoff: u64, want: usize) -> Option<(u32, usize)> {
 /// Every frame passed in is either taken by the cache or freed. Returns how
 /// many were published.
 pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize) -> usize {
-    let mut freed: Vec<usize> = Vec::new();
-    let _ = freed.try_reserve(frames.len());
     let mut published = 0usize;
     let mut stale = 0usize;
-    {
-        let mut c = cache_lock();
-        match c.files.get_mut(&key) {
-            None => freed.extend_from_slice(frames),
-            Some(fe) => {
-                for (i, &phys) in frames.iter().enumerate() {
-                    let pg = pgoff + i as u64;
-                    let ours = matches!(fe.pages.get(&pg),
-                        Some(p) if p.state == ST_FILLING && p.token == token);
-                    if !ours { freed.push(phys); continue; }
-                    let p = fe.pages.get_mut(&pg).unwrap();
-                    FILLING.fetch_sub(1, Ordering::Relaxed);
-                    if p.flags & F_STALE != 0 || i * PAGE_SIZE >= valid {
-                        if p.flags & F_STALE != 0 { stale += 1; }
-                        fe.pages.remove(&pg);
-                        freed.push(phys);
-                        continue;
+    // One lock hold per 64 frames, the rejected ones in a bit mask: nothing here needs memory.
+    for (c64, chunk) in frames.chunks(64).enumerate() {
+        let mut freed = 0u64;
+        {
+            let mut c = cache_lock();
+            match c.files.get_mut(&key) {
+                None => freed = u64::MAX,
+                Some(fe) => {
+                    for (j, &phys) in chunk.iter().enumerate() {
+                        let i = c64 * 64 + j;
+                        let pg = pgoff + i as u64;
+                        let p = match fe.pages.get_mut(&pg) {
+                            Some(p) if p.state == ST_FILLING && p.token == token => p,
+                            _ => { freed |= 1 << j; continue; }
+                        };
+                        FILLING.fetch_sub(1, Ordering::Relaxed);
+                        if p.flags & F_STALE != 0 || i * PAGE_SIZE >= valid {
+                            if p.flags & F_STALE != 0 { stale += 1; }
+                            fe.pages.remove(&pg);
+                            freed |= 1 << j;
+                            continue;
+                        }
+                        p.phys = phys;
+                        p.state = ST_UPTODATE;
+                        p.flags = F_REF;
+                        published += 1;
+                        // Counted under the lock: whoever drops the page next must find it counted.
+                        CACHED.fetch_add(1, Ordering::Relaxed);
                     }
-                    p.phys = phys;
-                    p.state = ST_UPTODATE;
-                    p.flags = F_REF;
-                    published += 1;
                 }
             }
         }
+        if freed != 0 {
+            for (j, &phys) in chunk.iter().enumerate() { if freed & (1 << j) != 0 { crate::buddy::free(phys, 0); } }
+        }
     }
-    CACHED.fetch_add(published, Ordering::Relaxed);
     bump(&COUNTERS.fills, published);
     bump(&COUNTERS.stale, stale);
-    for phys in freed { crate::buddy::free(phys, 0); }
     published
 }
 
@@ -1045,9 +1090,15 @@ fn drop_pages(key: u64, first: u64, last: u64, keep_dirty: bool) {
 /// The file was truncated to `size`: pages wholly past it go (dirty or not;
 /// a mapping keeps its frame, detached), the tail of the new last page is
 /// zeroed, fills of affected pages in flight are doomed.
+///
+/// The walk is one forward pass with the lock dropped between chunks. No page can appear past `size` behind it: the known
+/// size is lowered first and `begin_fill` inserts nothing past it; it can rise again only through a writer or an extending
+/// truncate, which the filesystem keeps out until this returns (f2fs: the mount lock, tmpfs: the inode's `io` lock, FUSE:
+/// the inode gate), or through [`set_size_if`] / [`note_grown_if`], which refuse a size read before this call.
 pub fn truncate(key: u64, size: u64) {
     {
         let mut c = cache_lock();
+        shrink_slot(key).fetch_add(1, Ordering::SeqCst);
         let fe = match c.files.get_mut(&key) { Some(f) => f, None => return };
         if fe.size_known { fe.size = size; }
         fe.atime_ok = 0;

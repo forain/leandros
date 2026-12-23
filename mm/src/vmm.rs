@@ -3318,14 +3318,17 @@ impl AddressSpace {
         self.zap_backing_if(from, to, |r| is_file_backed(r.file_cap) && r.vmo == 0 && file_key(r.file_cap) == key, true)
     }
 
+    /// Works through each VMA in batches, so what it needs does not grow with the mapping; without memory for a batch's
+    /// list it uses one on the stack and waits for each flush itself. A truncate must not fail, whatever memory there is.
     fn zap_backing_if(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> bool, keep_cow: bool) -> usize {
+        const BATCH: usize = 4096;
         let pt = self.page_table_root;
-        let mut released: Vec<usize> = Vec::new();
-        let mut flush: Vec<(usize, usize)> = Vec::new();
         let mut peak_noted = false;
+        let mut total = 0usize;
+        let mut small = [0usize; 64];
         for i in 0..self.regions.len() {
             let hit = match self.regions[i].as_ref() {
-                Some(r) => r.lazy && sel(r),
+                Some(r) => r.lazy && r.lazy_count != 0 && sel(r),
                 None => false,
             };
             if !hit { continue; }
@@ -3334,27 +3337,53 @@ impl AddressSpace {
             let base = r.file_off;
             // An ELF segment's pages past its file extent are BSS, not file.
             let extent = if r.vmo != 0 { u64::MAX } else { r.file_len };
-            let mut dropped = false;
-            let present: Vec<usize> = r.lazy_pages.present().map(|(i, _)| i).collect();
-            for idx in present {
-                let off = base + (idx * PAGE_SIZE) as u64;
-                if off < from || off >= to || (idx * PAGE_SIZE) as u64 >= extent { continue; }
-                // Linux keeps a private page the mapper already CoW'd.
-                if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
-                if keep_cow && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
-                let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
-                unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
-                r.set_written(idx, false);
-                r.lazy_count = r.lazy_count.saturating_sub(1);
-                released.push(phys);
-                dropped = true;
+            let mut next = (from.saturating_sub(base) / PAGE_SIZE as u64) as usize;
+            let mut more = true;
+            while more {
+                let mut big: Vec<usize> = Vec::new();
+                let mut tickets = Vec::new();
+                let cap = r.lazy_count.min(BATCH);
+                let heap = big.try_reserve_exact(cap).is_ok() && tickets.try_reserve_exact(1).is_ok();
+                let cap = if heap { cap } else { small.len() };
+                let (mut n, mut lo, mut hi) = (0usize, 0usize, 0usize);
+                loop {
+                    if n == cap { break; }
+                    let idx = match r.lazy_pages.get(next) {
+                        Some(&0) if next % 512 != 0 => { next += 1; continue; }
+                        // A block boundary: jump over blocks nothing was faulted in.
+                        Some(&0) => match r.lazy_pages.present_from(next).next() { Some((i, _)) => i, None => { more = false; break } },
+                        Some(_) => next,
+                        None => { more = false; break; }
+                    };
+                    let off = base + (idx * PAGE_SIZE) as u64;
+                    if off >= to || (idx * PAGE_SIZE) as u64 >= extent { more = false; break; }
+                    next = idx + 1;
+                    if off < from { continue; }
+                    // Linux keeps a private page the mapper already CoW'd.
+                    if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
+                    if keep_cow && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
+                    let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
+                    unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
+                    r.set_written(idx, false);
+                    r.lazy_count = r.lazy_count.saturating_sub(1);
+                    if heap { big.push(phys); } else { small[n] = phys; }
+                    if n == 0 { lo = idx; }
+                    hi = idx;
+                    n += 1;
+                }
+                if n == 0 { break; }
+                total += n;
+                let (va, pages) = (r.start + lo * PAGE_SIZE, hi - lo + 1);
+                if heap {
+                    tickets.push(tlb_flush_range_start(pt, va, pages));
+                    free_after_flush(Deferred { owner: pt, tickets, frames: big, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+                } else {
+                    tlb_flush_range(pt, va, pages);
+                    for &phys in &small[..n] { crate::pageref::unref_or_free(phys, 0); }
+                }
             }
-            if dropped { flush.push((r.start, r.pages())); }
         }
-        let n = released.len();
-        let tickets: Vec<_> = flush.into_iter().map(|(va, k)| tlb_flush_range_start(pt, va, k)).collect();
-        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
-        n
+        total
     }
 
     /// Every page of every cached file or tmpfs object that this space can fault in again is dropped: all pages
