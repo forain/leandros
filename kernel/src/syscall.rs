@@ -5027,15 +5027,16 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
     // writes the readable prefix; EFAULT only for 0 bytes.
     prefault_user_ro(buf_ptr, count);
     let pid = current_pid();
-    let (file, r) = loop {
+    loop {
+        // The reference is not moved out of the loop: that would be block copies in every call.
         let file = vfs::fd_ref(pid, fd);
         let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0);
-        if r != -9 || !vfs::fd_moved(pid, fd, &file) { break (file, r); }
-    };
-    if (r == -14 || r == 0) && count > 1 {
-        return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0)).0;
+        if r == -9 && vfs::fd_moved(pid, fd, &file) { continue; }
+        if (r == -14 || r == 0) && count > 1 {
+            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0)).0;
+        }
+        return r;
     }
-    r
 }
 
 /// The positional write behind pwrite64(2), on an already validated (user or
