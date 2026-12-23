@@ -2687,15 +2687,20 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
     }
     // A real-time signal already pending on the thread queues another
     // instance behind it (see `rtq`); a POSIX timer's never does — it counts
-    // an overrun instead. A full queue drops the instance: EAGAIN for the
-    // senders that carry their own siginfo (sigqueue, tgkill), silently for
-    // kill(2), as Linux does.
-    let mut rt_full = false;
+    // an overrun instead. Above the limit of the receiving user EAGAIN for
+    // the senders that carry their own siginfo (sigqueue, tgkill), while a
+    // kill(2) makes the signal pending without a payload, as Linux does.
+    let mut info = info;
     if signo > 0 && signo <= 64 && rtq::is_rt(signo) {
         let already = rq.find_pid(pid).map_or(false, |t| t.signal_pending & (1 << (signo - 1)) != 0);
-        if already && !rt_timer_pending(rq, pid, false, signo, &info)
-            && !rq.rtq.push(pid, false, signo, info) {
-            rt_full = true;
+        if info.is_timer() {
+            if already && !rt_timer_pending(rq, pid, false, signo, &info) { rq.rtq.push_timer(pid, false, signo, info); }
+        } else if let Some(payer) = sigq_payer(rq, pid) {
+            let room = if already { rq.rtq.push(pid, false, signo, info, payer) } else { rq.rtq.fits(payer) };
+            if !room {
+                if info.si_code != task::SI_USER { return (-11, woke, resumed); } // EAGAIN
+                info = task::SigInfo::NONE;
+            }
         }
     }
     let ret = if let Some(t) = rq.find_pid_mut(pid) {
@@ -2724,7 +2729,7 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
                 t.set_state(TaskState::Ready);
                 woke = true;
             }
-            if rt_full && info.si_code < 0 { -11 } else { 0 } // EAGAIN
+            0
         } else {
             -22 // EINVAL
         }
@@ -2976,7 +2981,6 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
     // pending set: for these two, any live thread in the group is a valid
     // target. Belt and braces on the one pair of signals that must never fail.
     let unblockable = signal::UNBLOCKABLE & bit != 0;
-    let mut rt_full = false;
     let resumed;
     let ret = {
         // SIGCONT/SIGKILL: resume a stopped group first, so the thread chosen
@@ -3038,13 +3042,11 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                     // earlier process-level one is coalesced with this one.
                     // A timer's coalesces with its own pending instance.
                     let coalesce = rt_timer_pending(rq, tgid, true, signo, &info);
-                    if !coalesce && !rq.rtq.push(tgid, true, signo, info) {
-                        // Pool full: the old one-slot behaviour if the slot is free.
-                        match rq.get_mut(li) {
-                            Some(l) if (l.signal_pending | l.shared_signal_pending) & bit == 0 =>
-                                l.signal_info[idx] = info,
-                            _ => if info.si_code < 0 && info.si_code != task::SI_TIMER { rt_full = true; },
-                        }
+                    if info.is_timer() {
+                        if !coalesce { rq.rtq.push_timer(tgid, true, signo, info); }
+                    } else if !sigq_payer(rq, tgid).map_or(false, |p| rq.rtq.push(tgid, true, signo, info, p))
+                        && info.si_code != task::SI_USER {
+                        return (-11, woke, resumed); // EAGAIN; a kill goes through without its payload
                     }
                     if let Some(l) = rq.get_mut(li) { l.shared_signal_pending |= bit; }
                 } else if let Some(l) = rq.get_mut(li) {
@@ -3086,7 +3088,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                         }
                     }
                 }
-                if rt_full { -11 } else { 0 } // EAGAIN: sigqueue's RT queue is full
+                0
             }
             // SIGKILL/SIGSTOP, or no leader slot left (the group is going
             // away): the chosen thread's own set.
@@ -3275,11 +3277,11 @@ fn accept_pending_signal_locked(signo: u32) -> task::SigInfo {
 /// is an overrun, never a second instance. Always false for other senders.
 fn rt_timer_pending(rq: &runqueue::RunQueue, owner: Pid, shared: bool, signo: u32,
                     info: &task::SigInfo) -> bool {
-    if info.si_code != task::SI_TIMER { return false; }
+    if !info.is_timer() { return false; }
     let bit = 1u64 << (signo - 1);
     let in_slot = !shared && rq.find_pid(owner).map_or(false, |t| {
         let s = t.signal_info[(signo - 1) as usize];
-        t.signal_pending & bit != 0 && s.si_code == task::SI_TIMER && s.si_pid == info.si_pid
+        t.signal_pending & bit != 0 && s.is_timer() && s.si_pid == info.si_pid
     });
     in_slot || rq.rtq.has_timer(owner, shared, signo, info.si_pid)
 }
@@ -3309,21 +3311,58 @@ pub(crate) fn rt_take_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32)
 }
 
 /// Consume the oldest process-level pending instance of RT signal `signo`
-/// for group `tgid` (from the queue; the leader's slot only when a full
-/// queue left it there), keeping the leader's shared bit while more remain.
+/// for group `tgid` from the queue (nothing there: a kill that found no
+/// room, see `rtq`), keeping the leader's shared bit while more remain.
 pub(crate) fn rt_take_shared(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32) -> task::SigInfo {
     let bit = 1u64 << (signo - 1);
-    let idx = (signo - 1) as usize;
     let popped = rq.rtq.pop(tgid, true, signo);
-    let more = rq.rtq.has(tgid, true, signo);
-    match rq.find_pid_mut(tgid) {
-        Some(l) => {
-            let info = popped.unwrap_or(l.signal_info[idx]);
-            if !more { l.shared_signal_pending &= !bit; }
-            info
-        }
-        None => popped.unwrap_or(task::SigInfo::NONE),
+    if !rq.rtq.has(tgid, true, signo) {
+        if let Some(l) = rq.find_pid_mut(tgid) { l.shared_signal_pending &= !bit; }
     }
+    popped.unwrap_or(task::SigInfo::NONE)
+}
+
+/// Whom an instance queued for `pid` is charged to: its real user, with the RLIMIT_SIGPENDING of its process.
+fn sigq_payer(rq: &runqueue::RunQueue, pid: Pid) -> Option<rtq::Payer> {
+    let t = rq.find_pid(pid)?;
+    let limit = rq.find_pid(t.tgid).map_or(0, |l| l.rlimits[task::RLIMIT_SIGPENDING][0]);
+    Some((t.userns.id(), t.uid, limit))
+}
+
+/// Queue an instance that was just taken from another place of the queue: no limit of the process applies.
+fn rt_requeue(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: task::SigInfo) {
+    if info.is_timer() { rq.rtq.push_timer(pid, false, signo, info); }
+    else if let Some((ns, uid, _)) = sigq_payer(rq, pid) { rq.rtq.push(pid, false, signo, info, (ns, uid, u64::MAX)); }
+}
+
+/// `/proc/<pid>/status` SigQ: what is charged to the real user of `pid`, and its limit.
+pub fn sigq_of(pid: Pid) -> Option<(u32, u64)> {
+    let rq = RUN_QUEUE.lock();
+    let (ns, uid, limit) = sigq_payer(&rq, pid)?;
+    Some((rq.rtq.charged(ns, uid), limit))
+}
+
+/// Room in the signal queue for a new POSIX timer of the calling process, for [`sigq_timer_gone`]. `None`: at the limit (EAGAIN).
+pub fn sigq_timer_new() -> Option<u16> {
+    let mut rq = RUN_QUEUE.lock();
+    let payer = sigq_payer(&rq, current_pid())?;
+    rq.rtq.reserve(payer)
+}
+
+/// Timer `timerid` of process `tgid` is gone: give its room back and drop the signal it may still have in the queue.
+pub fn sigq_timer_gone(tgid: Pid, target_tid: Pid, signo: u32, timerid: i32, token: u16) {
+    let mut rq = RUN_QUEUE.lock();
+    if rtq::is_rt(signo) {
+        if target_tid != 0 {
+            rq.rtq.drop_timer(target_tid, false, signo, timerid);
+        } else if rq.rtq.has_timer(tgid, true, signo, timerid) {
+            rq.rtq.drop_timer(tgid, true, signo, timerid);
+            if !rq.rtq.has(tgid, true, signo) {
+                if let Some(l) = rq.find_pid_mut(tgid) { l.shared_signal_pending &= !(1u64 << (signo - 1)); }
+            }
+        }
+    }
+    rq.rtq.unreserve(token);
 }
 
 /// Give thread `pid` one more private pending instance of RT signal
@@ -3332,7 +3371,7 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     let bit = 1u64 << (signo - 1);
     let pending = rq.find_pid(pid).map_or(false, |t| t.signal_pending & bit != 0);
     if pending {
-        let _ = rq.rtq.push(pid, false, signo, info);
+        rt_requeue(rq, pid, signo, info);
     } else if let Some(t) = rq.find_pid_mut(pid) {
         t.signal_info[(signo - 1) as usize] = info;
         t.signal_pending |= bit;
@@ -6777,7 +6816,7 @@ pub fn register_timer_dequeue_hook(f: fn(Pid, i32) -> i32) {
 /// overruns up to the dequeue, not up to the expiry that queued it). No
 /// locks held.
 pub fn finish_dequeued(mut info: task::SigInfo) -> task::SigInfo {
-    if info.si_code == task::SI_TIMER {
+    if info.is_timer() {
         let h = TIMER_DEQUEUE_HOOK.load(Ordering::Acquire);
         if h != 0 {
             let f: fn(Pid, i32) -> i32 = unsafe { core::mem::transmute(h) };
@@ -9986,7 +10025,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
         while both != 0 {
             let b = both.trailing_zeros();
             both &= both - 1;
-            let _ = rq.rtq.push(tgid, false, b + 1, info[b as usize]);
+            rt_requeue(rq, tgid, b + 1, info[b as usize]);
         }
     }
     {

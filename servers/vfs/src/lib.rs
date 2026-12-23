@@ -10993,6 +10993,13 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_lit(buf, p, b"Threads:\t");
         p = write_u32(buf, p, threads);
         p = write_lit(buf, p, b"\n");
+        if let Some((n, limit)) = sched::sigq_of(pid) {
+            p = write_lit(buf, p, b"SigQ:\t");
+            p = write_u32(buf, p, n);
+            p = write_lit(buf, p, b"/");
+            p = write_u64(buf, p, limit);
+            p = write_lit(buf, p, b"\n");
+        }
         return Some(p);
     }
 

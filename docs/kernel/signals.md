@@ -120,11 +120,11 @@ Ctrl-T's task dump prints a stopped task as state `T` (see [../development/debug
 
 ## Design decisions
 
-### One payload per signal, not a queue
+### One payload per standard signal, a limited queue for real-time ones
 
-**Choice.** `signal_pending` is a bitmask and each signal has one `SigInfo` slot.
+**Choice.** `signal_pending` is a bitmask and each signal has one `SigInfo` slot. Further instances of a real-time signal wait in one fixed pool (`sched/src/rtq.rs`), charged to the real user of the receiving process within its RLIMIT_SIGPENDING (default: a quarter of the pool) and to the creators of its user namespaces. Above the limit `sigqueue` and `timer_create` answer EAGAIN and a `kill` arrives without its payload; a POSIX timer reserves its place when it is created. `SigQ` in `/proc/<pid>/status` shows the count.
 
-**Why.** POSIX guarantees only a single pending instance of a standard signal, which is exactly what the bitmask models. Real-time queueing (`SIGRTMIN..`, `sigqueue` depth) is used by nothing this kernel runs, and a multi-entry queue would multiply the per-signal cost inside `Task` — which `Task::new_kernel` materialises as a literal on the 128 KiB kernel stack (`scripts/check-stack-frames.py` guards that). Coalescing is visible where it matters: a POSIX timer whose signal is still pending counts the coalesced expiry as an overrun.
+**Why.** POSIX guarantees only a single pending instance of a standard signal, which is exactly what the bitmask models. A multi-entry queue per signal would multiply the per-signal cost inside `Task` — which `Task::new_kernel` materialises as a literal on the 128 KiB kernel stack (`scripts/check-stack-frames.py` guards that). Coalescing is visible where it matters: a POSIX timer whose signal is still pending counts the coalesced expiry as an overrun.
 
 ### SIGKILL and SIGSTOP are enforced as undeniable
 

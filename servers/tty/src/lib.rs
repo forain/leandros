@@ -444,13 +444,21 @@ struct PosixTimer {
     abs_rt:      bool,
     /// CK_THREAD: the thread whose CPU time this timer measures.
     cpu_tid:     u32,
+    /// Its room in the signal queue (`sched::sigq_timer_new`).
+    room:        u16,
 }
 
 impl PosixTimer {
     const fn new() -> Self {
         Self { in_use: false, signo: 0, interval: 0, deadline: 0, overrun: 0, overrun_last: 0, owner_pid: 0,
                sigev_value: 0, target_tid: 0, clock: CK_MONO, realtime: false, abs_rt: false,
-               cpu_tid: 0 }
+               cpu_tid: 0, room: 0 }
+    }
+
+    /// Clear slot `idx` of process `pid`, with the room and the queued signal the timer had.
+    fn delete(&mut self, pid: u32, idx: usize) {
+        if self.room != 0 { sched::sigq_timer_gone(pid, self.target_tid, self.signo, idx as i32 + 1, self.room); }
+        *self = PosixTimer::new();
     }
 }
 
@@ -739,6 +747,7 @@ fn ensure_itimer(pid: u32, slot: usize) {
 pub fn close_all(pid: u32) {
     let mut timers = TIMER_TABLES.lock();
     if let Some(t) = timers[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
+        for (idx, x) in t.timers.iter_mut().enumerate() { x.delete(pid, idx); }
         *t = ProcTimerTable::empty();
         sched::cpu_timers_note(pid, false);
     }
@@ -917,8 +926,9 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
         Some(t) => t, None => return err_reply(-12),
     };
     let slot = match tbl.alloc() { Some(s) => s, None => return err_reply(-11) };
+    let Some(room) = sched::sigq_timer_new() else { return err_reply(-11) }; // RLIMIT_SIGPENDING
     tbl.timers[slot] = PosixTimer { in_use: true, signo, owner_pid: pid, sigev_value, target_tid,
-                                    clock, realtime, cpu_tid: caller_tid, ..PosixTimer::new() };
+                                    clock, realtime, cpu_tid: caller_tid, room, ..PosixTimer::new() };
     drop(tbls);
     if timerid_ptr != 0 {
         // `timer_t` is a pointer-sized opaque handle (8 bytes on both our
@@ -940,7 +950,7 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
             // it passed the earlier range check, so don't leak the slot.
             let mut tbls = TIMER_TABLES.lock();
             if let Some(tbl) = tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
-                tbl.timers[slot] = PosixTimer::new();
+                tbl.timers[slot].delete(pid, slot);
             }
             return err_reply(-14);
         }
@@ -1219,7 +1229,7 @@ fn handle_timer_delete(pid: u32, timerid: usize) -> Message {
     let mut tbls = TIMER_TABLES.lock();
     match tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
         Some(tbl) if timerid < MAX_TIMERS && tbl.timers[timerid].in_use => {
-            tbl.timers[timerid] = PosixTimer::new();
+            tbl.timers[timerid].delete(pid, timerid);
             let armed = tbl.cpu_armed();
             sched::cpu_timers_note(pid, armed);
             ok_reply()
