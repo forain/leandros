@@ -146,6 +146,8 @@ impl fscore::SuperOps for XfsFs {
     /// write any more: EBUSY.
     fn finish(&self) -> R<()> {
         let Some(rw) = &self.m.rw else { return Ok(()) };
+        // after a shutdown nothing can be freed any more: EIO, not "busy"
+        if rw.state.is_shutdown() { return Err(fscore::EIO); }
         if !names::reap_all(&self.m, rw, false) { return Err(fscore::EBUSY); }
         names::force(rw)
     }
@@ -188,11 +190,16 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
-    /// A pin is an open without a handle: an inode that loses its last name meanwhile stays until the unpin.
+    /// A pin is an open without a handle: an inode that loses its last name meanwhile stays until the unpin. A kill waits until
+    /// the task has given it back.
     fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
-        match &self.m.rw { Some(rw) => names::open(&self.m, rw, ino.0, Some(gen.0)).map(|_| true), None => Ok(false) }
+        let Some(rw) = &self.m.rw else { return Ok(false) };
+        kenv::must_finish(true);
+        let r = names::open(&self.m, rw, ino.0, Some(gen.0)).map(|_| true);
+        if r.is_err() { kenv::must_finish(false); }
+        r
     }
-    fn unpin_inode(&self, ino: Ino) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); } }
+    fn unpin_inode(&self, ino: Ino) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); kenv::must_finish(false); } }
     fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, _cx: &fscore::Cx) -> R<Attr> {
         // The caller's rights (ownership, CAP_FOWNER/CAP_CHOWN, the set-gid rule of chmod, write access for UTIME_NOW) are checked
         // by the generic serve layer before this call; the library applies the change and the set-id kill of a chown.
@@ -239,7 +246,7 @@ impl fscore::InodeOps for XfsFs {
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let m = self.mount()?;
-        if let Some(rw) = &m.rw { return names::readdir(&m, rw, dir.0, cookie, sink); }
+        if let Some(rw) = &m.rw { return names::readdir(rw, dir.0, cookie, sink); }
         let cached = if cookie == 0 { None } else { self.dents.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone()) };
         let ents = match cached {
             Some(v) => v,

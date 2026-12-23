@@ -46,6 +46,10 @@ mod imp {
     /// The per-mount transaction mutex: a sleeping lock.
     pub type TxMutex<T> = sched::ksync::KMutex<T>;
 
+    /// `true`: the task starts something that others wait for and that a kill must not cut off half way; `false`: it is done. Nests.
+    #[inline]
+    pub fn must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
+
     // ── nofail memory of a read-write mount (lane xfsnofail, design orch/designs/xfslog-mem.md) ──
     /// The mount's reserve of pages for the allocations made while its transaction mutex is held.
     pub type NoPool = mm::slab::nofail::Pool;
@@ -151,6 +155,7 @@ mod imp {
     pub fn blk_flush(_dev: usize) -> bool { false }
     pub fn realtime() -> (i64, u32) { (0, 0) }
     pub type TxMutex<T> = spin::Mutex<T>;
+    pub fn must_finish(_on: bool) {}
 
     // The module build has no write path: the pool types exist so that rw.rs compiles; no mount ever makes one.
     pub struct NoPool;
@@ -201,3 +206,15 @@ mod imp {
 }
 #[cfg(all(feature = "module", not(feature = "kernel")))]
 pub use imp::*;
+
+/// Host tests (`tests/names.rs`): disks in memory, threads instead of tasks.
+#[cfg(all(feature = "host", not(any(feature = "kernel", feature = "module"))))]
+#[path = "kenv_host.rs"]
+mod imp;
+#[cfg(all(feature = "host", not(any(feature = "kernel", feature = "module"))))]
+pub use imp::*;
+
+/// A [`must_finish`] section that ends with the scope.
+pub struct Finish(());
+impl Finish { pub fn new() -> Finish { must_finish(true); Finish(()) } }
+impl Drop for Finish { fn drop(&mut self) { must_finish(false); } }

@@ -24,9 +24,13 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "host")]
+extern crate std;
 
 mod fsimpl;
 mod kenv;
+#[cfg(feature = "host")]
+pub use kenv::host;
 mod names;
 mod rw;
 
@@ -437,6 +441,10 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: no memory for the transaction reserve\n");
         return Err(ENOMEM);
     };
+    let Some(names) = names::Names::new() else {
+        kenv::log("[XFS] read-write mount refused: no memory for the directory cache\n");
+        return Err(ENOMEM);
+    };
     let owner = kenv::fence_owned(dev_idx);
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
     let sb = match xfs_log::rwgate::rw_gate(&blk) {
@@ -462,7 +470,7 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: the unlinked lists cannot be processed\n");
         return Err(EROFS);
     }
-    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
+    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool, names)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
     kenv::log("[XFS] mounted READ-WRITE (xfs.rw=1), ");
     kenv::log_dec(m.fs.sb.agcount as u64);
     kenv::log(" AGs, owned write fence up\n");

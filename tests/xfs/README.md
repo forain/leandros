@@ -446,6 +446,11 @@ fork are written too.
 - `dirimg.sh OUT [xg]`: base image, 4 KiB blocks, no parent pointers (mkimg kind `xg`), Linux-made short/block/leaf
   directories, a symlink and a fifo. (mkfs.xfs refuses directory blocks below 4 KiB, so 1 KiB-block images have
   dirblklog 2, which the writer refuses.) `dirnodeimg.sh OUT [N]`: a node-form directory made by mkfs.xfs from a protofile.
+- `xfsnames-test.sh [RUNS] [ROUNDS]` (no root): the kernel's XFS server with many threads on one read-write mount (`servers/xfs/tests/names.rs`,
+  feature `host`: disks in memory, `src/kenv_host.rs`): changes, lookups, listings, opens and syncs at once, `rm -r` of a large
+  directory, a change beside a sync, unlinked open files; each test ends with `xfs_repair -n` and a second mount of the result. The old order of
+  noting a change, an open that ignores the generation, a lookup that does not start over and a listing that stops when the
+  directory shrinks are each caught.
 - `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000
   names of one hash, a node-form directory made by mkfs.xfs, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
   (grow, mixed, drain; scenarios big = one directory driven through every form and back, tiny = constant log tail pushing,

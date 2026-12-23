@@ -13,12 +13,17 @@
 use super::*;
 use fscore::{Attr, Cx, DirSink, Entry, Errno, Ino, NewNode, PostAttrs, RenameFlags, XattrNs, R};
 use xfs_core::util::{be16, be32};
-use xfs_log::dir::{DEnt, Dir};
+use xfs_log::dir::{DEnt, Dir, Form};
 use xfs_log::ops_ns::{self, Creds, NsCfg};
 
 const CFG: NsCfg = NsCfg { read_only: false };
-/// Directory snapshots kept (the forms the writer knows end near 500 entries).
+/// Directory snapshots kept. Only of the forms below the node form, which end near 500 entries; a larger directory is never copied
+/// as a whole, its names are looked up in the log writer's blocks.
 const DIRS_MAX: usize = 64;
+/// Data blocks of a large directory listed in one hold of the mutex.
+const SCAN_BLOCKS: usize = 8;
+/// A readdir cookie that is a place in a large directory (`Dir::scan`), not a listing and an index.
+const PLACE: u64 = 1 << 62;
 /// Listings in progress kept per mount and per directory.
 const LISTS_MAX: usize = 128;
 const LISTS_PER_DIR: usize = 8;
@@ -26,20 +31,17 @@ const LISTS_PER_DIR: usize = 8;
 const FORCE_TICKS: usize = 6;
 
 /// A directory as the last change left it.
-pub(crate) enum Snap {
-    Model { parent: u64, ents: Vec<DEnt> },
-    /// A form the writer does not know, so it never changes it: the home blocks are current.
-    Home,
+pub(crate) struct Snap { parent: u64, ents: Vec<DEnt> }
+
+/// A directory under the transaction mutex.
+enum Loaded {
+    Small(Arc<Snap>),
+    /// The node form: only its block map and its parent are in memory.
+    Large(Dir),
 }
 
 /// What a getdents sequence walks: the directory as it was when the sequence started.
-#[derive(Clone)]
-enum List {
-    Model(Arc<Snap>),
-    Home(Arc<Vec<xfs_core::read::DirEnt>>),
-}
-
-struct Listing { dir: u64, id: u32, list: List }
+struct Listing { dir: u64, id: u32, list: Arc<Snap> }
 
 #[derive(Default)]
 struct Life {
@@ -52,7 +54,7 @@ struct Life {
 
 pub(crate) struct Names {
     gen: AtomicU64,
-    /// Most recent last.
+    /// Most recent last. Reserved at mount: nothing is allocated under the spin lock.
     dirs: Mutex<Vec<(u64, Arc<Snap>)>>,
     lists: kenv::TxMutex<Vec<Listing>>,
     list_id: AtomicUsize,
@@ -61,14 +63,20 @@ pub(crate) struct Names {
     pub pages: kenv::Pages,
     /// 0: everything is in the log. Else 1 + the ticks since the first change that is not.
     age: AtomicUsize,
+    /// An inode that could not be freed was reported.
+    reap_logged: core::sync::atomic::AtomicBool,
 }
 
 impl Names {
-    pub(crate) fn new() -> Names {
-        Names {
-            gen: AtomicU64::new(0), dirs: Mutex::new(Vec::new()), lists: kenv::TxMutex::new(Vec::new()), list_id: AtomicUsize::new(0),
+    /// None: no memory.
+    pub(crate) fn new() -> Option<Names> {
+        let mut dirs = Vec::new();
+        dirs.try_reserve_exact(DIRS_MAX).ok()?;
+        Some(Names {
+            gen: AtomicU64::new(0), dirs: Mutex::new(dirs), lists: kenv::TxMutex::new(Vec::new()), list_id: AtomicUsize::new(0),
             life: kenv::TxMutex::new(Life::default()), pages: kenv::Pages::new(), age: AtomicUsize::new(0),
-        }
+            reap_logged: core::sync::atomic::AtomicBool::new(false),
+        })
     }
     /// Something was changed that is not in the log yet.
     pub(crate) fn note_change(&self) { let _ = self.age.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed); }
@@ -80,7 +88,10 @@ impl Names {
         drop(g);
         drop(old);
     }
-    pub(crate) fn drop_dirs(&self) -> usize { let old = core::mem::take(&mut *self.dirs.lock()); old.len() }
+    /// (One at a time: the list keeps its memory, and each snapshot is freed without the lock.)
+    pub(crate) fn drop_dirs(&self) -> usize {
+        (0..DIRS_MAX).take_while(|_| { let old = self.dirs.lock().pop(); old.is_some() }).count()
+    }
 }
 
 fn e(r: i32) -> Errno { Errno(-r) }
@@ -106,96 +117,111 @@ pub(crate) fn live(xl: &XLog<rw::KDev>, ino: u64) -> core::result::Result<(), Lo
     Ok(())
 }
 
-fn load(rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64) -> core::result::Result<Arc<Snap>, LogError> {
-    if let Some(s) = rw.names.dir_get(dir) { return Ok(s); }
-    let s = Arc::new(match Dir::load(xl, dir) {
-        Ok(d) => Snap::Model { parent: d.parent, ents: d.try_list()? },
-        Err(LogError::Unsupported(_)) => Snap::Home,
-        Err(err) => return Err(err),
-    });
+/// The inode `ino`, under the transaction mutex: what the cache holds is what the log has.
+fn iget(m: &XMount, xl: &XLog<rw::KDev>, ino: u64) -> core::result::Result<Arc<Inode>, LogError> {
+    let hit = m.icache.lock().get(&ino).cloned();
+    match hit { Some(ip) => Ok(ip), None => view(m, xl, ino) }
+}
+
+fn load(rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64) -> core::result::Result<Loaded, LogError> {
+    if let Some(s) = rw.names.dir_get(dir) { return Ok(Loaded::Small(s)); }
+    let d = Dir::load(xl, dir)?;
+    if d.form == Form::Node { return Ok(Loaded::Large(d)); }
+    let s = Arc::new(Snap { parent: d.parent, ents: d.list(xl)? });
     let mut g = rw.names.dirs.lock();
     let old = if g.len() >= DIRS_MAX { Some(g.remove(0)) } else { None };
     g.push((dir, s.clone()));
     drop(g);
     drop(old);
-    Ok(s)
+    Ok(Loaded::Small(s))
 }
 
-fn snap(rw: &rw::Rw, dir: u64) -> R<Arc<Snap>> {
-    if let Some(s) = rw.names.dir_get(dir) { return Ok(s); }
-    rw.read(|xl| load(rw, xl, dir)).map_err(e)
-}
-
-/// The inode `name` has in `s`; None: the caller must ask the home blocks.
-fn find(s: &Snap, dir: u64, name: &[u8]) -> Option<Option<u64>> {
-    let Snap::Model { parent, ents } = s else { return None };
-    Some(match name {
+/// The inode `name` has in `s`.
+fn find(s: &Snap, dir: u64, name: &[u8]) -> Option<u64> {
+    match name {
         b"." => Some(dir),
-        b".." => Some(*parent),
-        _ => ents.iter().find(|x| x.name == name).map(|x| x.ino),
+        b".." => Some(s.parent),
+        _ => s.ents.iter().find(|x| x.name == name).map(|x| x.ino),
+    }
+}
+
+/// The inode `name` has in `dir`, under the transaction mutex.
+fn find_now(rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64, name: &[u8]) -> core::result::Result<Option<u64>, LogError> {
+    Ok(match load(rw, xl, dir)? {
+        Loaded::Small(s) => find(&s, dir, name),
+        Loaded::Large(d) => match name {
+            b"." => Some(dir),
+            b".." => Some(d.parent),
+            _ => d.lookup(xl, name)?.map(|x| x.ino),
+        },
     })
 }
-
-fn find_home(m: &XMount, dp: &Inode, name: &[u8]) -> R<Option<u64>> { Ok(m.fs.lookup(dp, name).map_err(|x| e(errno_of(x)))?.map(|x| x.ino)) }
 
 pub(crate) fn lookup(m: &XMount, rw: &rw::Rw, dir: u64, name: &[u8]) -> R<Arc<Inode>> {
     for _ in 0..4 {
         let g0 = rw.names.gen.load(Ordering::Acquire);
-        let r = (|| {
-            let s = snap(rw, dir)?;
-            let ino = match find(&s, dir, name) { Some(x) => x, None => find_home(m, &*m.iget(dir).map_err(e)?, name)? };
-            m.iget(ino.ok_or(fscore::ENOENT)?).map_err(e)
-        })();
+        let Some(s) = rw.names.dir_get(dir) else { break };
+        let r = find(&s, dir, name).ok_or(fscore::ENOENT).and_then(|ino| m.iget(ino).map_err(e));
         if rw.names.gen.load(Ordering::Acquire) == g0 { return r; }
     }
-    // the directory tree keeps changing: with the changes held off
-    rw.read(|xl| {
-        let s = load(rw, xl, dir)?;
-        let ino = match find(&s, dir, name) {
-            Some(x) => x,
-            None => { let dp = view(m, xl, dir)?; m.fs.lookup(&dp, name)?.map(|x| x.ino) }
-        };
-        view(m, xl, ino.ok_or(LogError::NotFound)?)
-    }).map_err(e)
+    // no snapshot, or the directory tree keeps changing: with the changes held off
+    rw.read(|xl| iget(m, xl, find_now(rw, xl, dir, name)?.ok_or(LogError::NotFound)?)).map_err(e)
+}
+
+/// The entries of a large directory from the place `at` on, `skip` of them left out. False: nothing was handed over because the
+/// directory is not (or no longer) large.
+fn scan(rw: &rw::Rw, dir: u64, mut at: u64, mut skip: usize, sink: &mut dyn DirSink) -> R<bool> {
+    let mut any = false;
+    loop {
+        // (the sink may write to user memory: not under the mutex)
+        let Some((ents, next)) = rw.read(|xl| Dir::load(xl, dir)?.scan(xl, at, SCAN_BLOCKS)).map_err(e)? else { return Ok(any) };
+        for (behind, x) in &ents {
+            if skip > 0 { skip -= 1; continue; }
+            if !sink.push(&x.name, Ino(x.ino), fsimpl::dirkind(x.ftype), PLACE | behind, None) { return Ok(true); }
+            any = true;
+        }
+        match next { Some(n) => at = n, None => return Ok(true) }
+    }
 }
 
 /// The cookie of an entry is `listing << 32 | index of the next one`. The listing stays what it was when the sequence began, so
 /// a task that removes what it lists (rm -r) misses nothing; one that was dropped goes on in the directory as it is now.
-pub(crate) fn readdir(m: &XMount, rw: &rw::Rw, dir: u64, cookie: u64, sink: &mut dyn DirSink) -> R<()> {
+/// In a large directory it is the place behind the entry, which stays valid while the directory is large. One that shrinks below
+/// that during a sequence is listed from its start again: names can come twice then, none is missed.
+pub(crate) fn readdir(rw: &rw::Rw, dir: u64, cookie: u64, sink: &mut dyn DirSink) -> R<()> {
     let n = &rw.names;
-    let (mut id, mut i) = ((cookie >> 32) as u32, cookie as u32 as usize);
-    let held = if cookie == 0 { None } else { n.lists.lock().iter().find(|l| l.dir == dir && l.id == id).map(|l| l.list.clone()) };
-    let list = match held {
+    let place = cookie & PLACE != 0;
+    if place && scan(rw, dir, cookie & (PLACE - 1), 0, sink)? { return Ok(()); }
+    let (mut id, mut i) = if place { (0, 0) } else { ((cookie >> 32) as u32, cookie as u32 as usize) };
+    let held = if id == 0 { None } else { n.lists.lock().iter().find(|l| l.dir == dir && l.id == id).map(|l| l.list.clone()) };
+    let s = match held {
         Some(l) => l,
-        None => {
-            let s = snap(rw, dir)?;
-            let l = match &*s {
-                Snap::Model { .. } => List::Model(s),
-                Snap::Home => List::Home(Arc::new(m.fs.readdir(&*m.iget(dir).map_err(e)?).map_err(|x| e(errno_of(x)))?)),
+        None => loop {
+            let small = match n.dir_get(dir) {
+                Some(s) => Some(s),
+                None => rw.read(|xl| Ok(match load(rw, xl, dir)? { Loaded::Small(s) => Some(s), Loaded::Large(_) => None })).map_err(e)?,
             };
-            // positive as an off_t, never 0
-            id = (n.list_id.fetch_add(1, Ordering::Relaxed) as u32 & 0x3fff_ffff) + 1;
+            let Some(s) = small else {
+                if scan(rw, dir, 0, i, sink)? { return Ok(()); }
+                continue; // it shrank in between
+            };
+            // positive as an off_t, never 0, below PLACE
+            id = (n.list_id.fetch_add(1, Ordering::Relaxed) as u32 & 0x1fff_ffff) + 1;
             let mut g = n.lists.lock();
             let same = g.iter().filter(|x| x.dir == dir).count();
             let out = if same >= LISTS_PER_DIR { g.iter().position(|x| x.dir == dir) } else if g.len() >= LISTS_MAX { Some(0) } else { None };
             let old = out.map(|k| g.remove(k));
-            g.push(Listing { dir, id, list: l.clone() });
+            g.push(Listing { dir, id, list: s.clone() });
             drop(g);
             drop(old);
-            l
+            break s;
         }
     };
     loop {
-        let (name, ino, ft): (&[u8], u64, u8) = match &list {
-            List::Home(v) => match v.get(i) { Some(x) => (&x.name[..], x.ino, x.ftype), None => break },
-            List::Model(s) => {
-                let Snap::Model { parent, ents } = &**s else { break };
-                match i {
-                    0 => (&b"."[..], dir, xfs_core::dir::FT_DIR),
-                    1 => (&b".."[..], *parent, xfs_core::dir::FT_DIR),
-                    _ => match ents.get(i - 2) { Some(x) => (&x.name[..], x.ino, x.ftype), None => break },
-                }
-            }
+        let (name, ino, ft): (&[u8], u64, u8) = match i {
+            0 => (&b"."[..], dir, xfs_core::dir::FT_DIR),
+            1 => (&b".."[..], s.parent, xfs_core::dir::FT_DIR),
+            _ => match s.ents.get(i - 2) { Some(x) => (&x.name[..], x.ino, x.ftype), None => break },
         };
         i += 1;
         if !sink.push(name, Ino(ino), fsimpl::dirkind(ft), (id as u64) << 32 | i as u64, None) { break; }
@@ -209,6 +235,8 @@ pub(crate) fn readlink(rw: &rw::Rw, ino: u64) -> R<Vec<u8>> { rw.read(|xl| ops_n
 
 /// An open handle on `ino`. ESTALE: the inode went (or is another file by now, `gen`) since the caller looked its name up.
 pub(crate) fn open(m: &XMount, rw: &rw::Rw, ino: u64, gen: Option<u32>) -> R<Arc<Inode>> {
+    // (a task killed between the locks would leave its count behind)
+    let _whole = kenv::Finish::new();
     {
         let mut l = rw.names.life.lock();
         if l.freeing.contains(&ino) { return Err(fscore::ESTALE); }
@@ -223,6 +251,7 @@ pub(crate) fn open(m: &XMount, rw: &rw::Rw, ino: u64, gen: Option<u32>) -> R<Arc
 }
 
 pub(crate) fn close(m: &XMount, rw: &rw::Rw, ino: u64) {
+    let _whole = kenv::Finish::new();
     let gone = {
         let mut l = rw.names.life.lock();
         let last = match l.opens.get_mut(&ino) { Some(n) if *n > 1 => { *n -= 1; false } Some(_) => { l.opens.remove(&ino); true } None => false };
@@ -241,6 +270,8 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
     // a task that may not sleep leaves it to the tick
     if !kenv::in_noscope() && !kenv::can_noscope() && !end { return; }
     let n = &rw.names;
+    // An inode in `freeing` cannot be opened: a task killed between the locks would leave it there.
+    let _whole = kenv::Finish::new();
     {
         let mut l = n.life.lock();
         if (!end && l.opens.contains_key(&ino)) || !l.orphans.remove(&ino) { return; }
@@ -254,6 +285,8 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
         return;
     }
     let r = rw.with(|xl| {
+        // the end of the mount took it over and freed it
+        if !n.life.lock().freeing.contains(&ino) { return Ok(()); }
         n.gen.fetch_add(1, Ordering::AcqRel);
         m.cache_forget(ino);
         n.dir_forget(ino);
@@ -262,21 +295,30 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
         n.pages.forget(ino);
         rw.publish(xl);
         n.gen.fetch_add(1, Ordering::AcqRel);
+        let mut l = n.life.lock();
+        l.freeing.remove(&ino);
+        // nothing was changed, or a part of the blocks is free and the inode still on the unlinked list: the tick goes on
+        if r.is_err() { l.orphans.insert(ino); }
         r
     });
+    let Err(err) = r else { return };
+    // (it may not have come to the change at all)
     let mut l = n.life.lock();
-    l.freeing.remove(&ino);
-    match r {
-        Ok(()) => {}
-        // nothing was changed, or a part of the blocks is free and the inode still on the unlinked list: the tick goes on
-        Err(ENOMEM) | Err(EAGAIN) => { l.orphans.insert(ino); }
-        Err(_) => { drop(l); kenv::log("[XFS] an unlinked inode could not be freed\n"); }
+    if l.freeing.remove(&ino) { l.orphans.insert(ino); }
+    drop(l);
+    if err != ENOMEM && err != EAGAIN && !n.reap_logged.swap(true, Ordering::Relaxed) {
+        kenv::log("[XFS] an unlinked inode could not be freed, trying again later\n");
     }
 }
 
 /// Free every unlinked inode nothing holds any more. True: none is left.
 pub(crate) fn reap_all(m: &XMount, rw: &rw::Rw, end: bool) -> bool {
-    let list: Vec<u64> = rw.names.life.lock().orphans.iter().copied().collect();
+    let list: Vec<u64> = {
+        let mut l = rw.names.life.lock();
+        // what another task is just freeing: whoever comes first to the mutex does it
+        if end { let mut f = core::mem::take(&mut l.freeing); l.orphans.append(&mut f); }
+        l.orphans.iter().copied().collect()
+    };
     for ino in list { reap(m, rw, ino, end); }
     rw.names.life.lock().orphans.is_empty()
 }
@@ -316,11 +358,9 @@ fn change<T>(m: &XMount, rw: &rw::Rw, dirs: &[u64], ino: Option<u64>, f: impl Fn
     }).map_err(e)
 }
 
-/// The inode `name` has now, with its snapshot dropped because the change is about it. None: no such name, or a directory the
-/// writer cannot change (it says so itself).
+/// The inode `name` has now, with its snapshot dropped because the change is about it.
 fn victim(m: &XMount, rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64, name: &[u8]) -> core::result::Result<Option<u64>, LogError> {
-    let s = load(rw, xl, dir)?;
-    let i = find(&s, dir, name).flatten();
+    let i = find_now(rw, xl, dir, name)?;
     if let Some(i) = i { m.cache_forget(i); rw.names.dir_forget(i); }
     Ok(i)
 }

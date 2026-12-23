@@ -87,7 +87,7 @@ const ENTER_WAIT_NS: u64 = 2_000_000_000;
 const ENTER_PAUSE_MAX_MS: u64 = 64;
 
 impl Rw {
-    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool) -> Rw {
+    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool, names: names::Names) -> Rw {
         let state = xl.state();
         let rw = Rw {
             tx: kenv::TxMutex::new(None),
@@ -99,7 +99,7 @@ impl Rw {
             pool,
             max_hold: AtomicUsize::new(0),
             refills: AtomicUsize::new(0),
-            names: names::Names::new(),
+            names,
         };
         rw.publish(&xl);
         *rw.tx.lock() = Some(xl);
@@ -183,8 +183,8 @@ impl Rw {
 
     /// Run `f` as the one transaction user. EIO after a shutdown (checked before the mutex is taken) and after umount.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
-        self.names.note_change();
-        self.with_mode(true, f)
+        // Noted in the same hold, after the change: a log force either finds the note, or runs after this hold and logs the change.
+        self.with_mode(true, |xl| { let r = f(xl); self.names.note_change(); r })
     }
 
     fn with_mode<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {

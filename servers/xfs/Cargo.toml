@@ -15,6 +15,12 @@ default = ["kernel"]
 kernel = ["dep:mm", "dep:drivers", "dep:vfs-server", "dep:sched", "fscore/kernel", "fscore/kstore"]
 # Built as the loadable module modules/xfs: kenv.rs calls the kapi_* file-system group (kmod-fs).
 module = ["dep:kmod-fs", "dep:kmod-rt"]
+# Host tests: `cargo test -p xfs-server --no-default-features --features host` (src/kenv_host.rs, tests/names.rs).
+host = []
+
+[[test]]
+name = "names"
+required-features = ["host"]
 
 [dependencies]
 # kernel crates: named by src/kenv.rs only (the module seam)

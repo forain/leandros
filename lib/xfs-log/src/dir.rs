@@ -160,6 +160,11 @@ impl Dir {
         Ok(v)
     }
 
+    /// A piece of a directory in the node form (`NodeDir::scan`); None: it has another form.
+    pub fn scan<S: Src>(&self, xl: &S, from: u64, blocks: usize) -> Result<Option<(Vec<(u64, DEnt)>, Option<u64>)>> {
+        self.node.as_ref().map(|n| n.scan(xl, from, blocks)).transpose()
+    }
+
     /// `list` of the forms below the node form.
     fn own_list(&self) -> Result<Vec<DEnt>> {
         let mut v = try_with_cap(self.own_count())?;

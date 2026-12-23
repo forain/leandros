@@ -255,6 +255,35 @@ impl NodeDir {
         Ok(())
     }
 
+    /// The entries from `from` on, "." and ".." included, out of at most `blocks` data blocks, each with the place behind it, and
+    /// where to go on (None: that was the end). A place is an offset in the directory / 8. An entry keeps its place as long as the
+    /// directory has this form, so a listing in pieces misses and repeats nothing that stays.
+    pub fn scan<S: Src>(&self, xl: &S, from: u64, blocks: usize) -> Result<(Vec<(u64, DEnt)>, Option<u64>)> {
+        let per = (self.bl.bs / 8) as u64;
+        let (mut v, mut left) = (Vec::new(), blocks);
+        for db in from / per..self.data_len() {
+            if !self.bl.mapped(db) {
+                continue;
+            }
+            if left == 0 {
+                return Ok((v, Some(db * per)));
+            }
+            left -= 1;
+            let b = self.data_block(xl, db)?;
+            let mut p = HDR;
+            while p < b.len() {
+                let (l, free) = item(&b, p)?;
+                if !free && db * per + (p / 8) as u64 >= from {
+                    let nl = b[p + 8] as usize;
+                    let e = DEnt { name: try_bytes(&b[p + 9..p + 9 + nl])?, ino: be64(&b, p), ftype: b[p + 9 + nl] };
+                    try_push(&mut v, (db * per + ((p + l) / 8) as u64, e))?;
+                }
+                p += l;
+            }
+        }
+        Ok((v, None))
+    }
+
     // ---- free index ----
 
     /// The valid entries of a free-index block, checked.
