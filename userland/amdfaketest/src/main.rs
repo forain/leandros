@@ -1,5 +1,5 @@
 //! amdfaketest — the amdgpu UAPI fake backend (`amdgpu.fake=1`), end to end, the way
-//! libdrm_amdgpu 2.4.134 / Mesa radeonsi drive it (the guest has no libdrm_amdgpu yet, so the
+//! libdrm_amdgpu 2.4.134 / Mesa radeonsi drive it (this program is static and links no library, so the
 //! ioctl sequence of `amdgpu_device_initialize`, `amdgpu_query_gpu_info`, `amdgpu_bo_alloc`,
 //! `amdgpu_bo_cpu_map`, `amdgpu_bo_va_op`, `amdgpu_cs_ctx_create`, `amdgpu_cs_submit_raw2` and
 //! `amdgpu_cs_query_fence_status` is replayed raw).
@@ -10,7 +10,8 @@
 //! WAIT_FENCES / SYNCOBJ_WAIT on it, and the error answers for bad submissions. The soft CP
 //! (drivers/src/amdgpu/softcp.rs) is checked by what it leaves in memory: a PM4 IB with
 //! WRITE_DATA / COPY_DATA / WAIT_REG_MEM / RELEASE_MEM and a chained IB, an SDMA copy, fill and
-//! fence, a hung wait that fails its fence, and FENCE_TO_HANDLE.
+//! fence, a hung wait that fails its fence, and FENCE_TO_HANDLE. A buffer is shared between two opens
+//! with PRIME, and a VCN decode has its buffers checked.
 //!
 //! Prints "<name>: PASS/FAIL"; exit code = failures. `amdfaketest -v` adds detail.
 
@@ -99,6 +100,8 @@ fn fails_with<T>(fd: c_int, req: u32, arg: &mut T, want: i32) -> bool { io(fd, r
 
 const DRM_IOCTL_VERSION: u32 = 0xC040_6400;
 const DRM_IOCTL_GEM_CLOSE: u32 = 0x4008_6409;
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = 0xC00C_642D;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = 0xC00C_642E;
 const DRM_IOCTL_SYNCOBJ_CREATE: u32 = 0xC008_64BF;
 const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = 0xC008_64C0;
 const DRM_IOCTL_SYNCOBJ_WAIT: u32 = 0xC020_64C3;
@@ -115,6 +118,7 @@ const IOCTL_GEM_WAIT_IDLE: u32 = amd(RW, NR_GEM_WAIT_IDLE, GEM_WAIT_IDLE_UNION_S
 const IOCTL_GEM_VA: u32 = amd(IOC_WRITE, NR_GEM_VA, core::mem::size_of::<GemVa>());
 const IOCTL_WAIT_CS: u32 = amd(RW, NR_WAIT_CS, WAIT_CS_UNION_SIZE);
 const IOCTL_GEM_OP: u32 = amd(RW, NR_GEM_OP, core::mem::size_of::<GemOp>());
+const IOCTL_GEM_METADATA: u32 = amd(RW, NR_GEM_METADATA, core::mem::size_of::<GemMetadata>());
 const IOCTL_WAIT_FENCES: u32 = amd(RW, NR_WAIT_FENCES, WAIT_FENCES_UNION_SIZE);
 const IOCTL_FENCE_TO_HANDLE: u32 = amd(RW, NR_FENCE_TO_HANDLE, FENCE_TO_HANDLE_UNION_SIZE);
 
@@ -231,6 +235,114 @@ unsafe fn killed_in_gem_create(fd: c_int) {
     }
     note(b"KiB of difference after 8 rounds", lost);
     report(b"gem_create_killed_leaks_nothing", free0 != 0 && lost < size >> 11 && gtt() == gtt0);
+}
+
+unsafe fn gem_close(fd: c_int, h: u32) { let mut c = [h, 0u32]; let _ = io(fd, DRM_IOCTL_GEM_CLOSE, &mut c); }
+/// The dma-buf of `handle` (O_RDWR | O_CLOEXEC), -1 on failure.
+unsafe fn prime_export(fd: c_int, handle: u32) -> c_int { let mut p = [handle, 0x8_0002, u32::MAX]; if io(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut p).is_ok() { p[2] as c_int } else { -1 } }
+/// The handle `fd` gets for dma-buf `dfd`, 0 on failure.
+unsafe fn prime_import(fd: c_int, dfd: c_int) -> u32 { let mut p = [0u32, 0, dfd as u32]; if io(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut p).is_ok() { p[0] } else { 0 } }
+/// CPU mapping of a GEM object through its render node; null on failure.
+unsafe fn cpu_map(fd: c_int, handle: u32, len: usize) -> *mut u32 {
+    let mut m = [handle as u64, 0u64];
+    if io(fd, IOCTL_GEM_MMAP, &mut m).is_err() { return core::ptr::null_mut(); }
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m[0] as i64) as *mut u32;
+    if p as usize == usize::MAX { core::ptr::null_mut() } else { p }
+}
+
+/// One buffer in two opens of the render node, by dma-buf; and a VCN decode in the second one.
+unsafe fn shared_buffer(a: c_int) {
+    use softcp::*;
+    const LEN: usize = 64 << 10;
+    const VS: u64 = 0x4000_0000;
+    const VI: u64 = 0x5000_0000;
+    const VR: u64 = 0x6000_0000;
+    let gtt = |fd: c_int| info_t::<u64>(fd, AMDGPU_INFO_GTT_USAGE, [0; 4]).unwrap_or(u64::MAX);
+    let used = gtt(a);
+    let b = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    let ha = gem_create(a, LEN as u64, AMDGPU_GEM_DOMAIN_GTT, 0).unwrap_or(0);
+    let mut md: GemMetadata = core::mem::zeroed();
+    md.handle = ha;
+    md.op = AMDGPU_GEM_METADATA_OP_SET_METADATA;
+    md.data.tiling_info = 0x1234_5678_9ABC;
+    md.data.data_size_bytes = 8;
+    md.data.data[0] = 0x77;
+    md.data.data[1] = 0x88;
+    let set = io(a, IOCTL_GEM_METADATA, &mut md).is_ok();
+    let dfd = prime_export(a, ha);
+    report(b"prime_export", b >= 0 && ha != 0 && dfd >= 0);
+    if b < 0 || dfd < 0 { return; }
+    report(b"prime_import_own_returns_same_handle", prime_import(a, dfd) == ha);
+    let own = gem_create(b, LEN as u64, AMDGPU_GEM_DOMAIN_GTT, 0).unwrap_or(0); // the numbers of two opens are independent
+    let hb = prime_import(b, dfd);
+    report(b"prime_import_other_open", hb != 0 && hb != own && prime_import(b, dfd) == hb);
+    let mut mg: GemMetadata = core::mem::zeroed();
+    mg.handle = hb;
+    mg.op = AMDGPU_GEM_METADATA_OP_GET_METADATA;
+    report(b"prime_metadata_is_shared", set && io(b, IOCTL_GEM_METADATA, &mut mg).is_ok() && mg.data.tiling_info == 0x1234_5678_9ABC && mg.data.data_size_bytes == 8 && mg.data.data[1] == 0x88);
+    // The second open writes with its GPU, the first one and the dma-buf see it.
+    let mut cx = [AMDGPU_CTX_OP_ALLOC_CTX, 0, 0, 0];
+    let ctx = if io(b, IOCTL_CTX, &mut cx).is_ok() { cx[0] } else { 0 };
+    let ib = cpu_map(b, own, LEN);
+    let pa = cpu_map(a, ha, LEN);
+    let pd = mmap(core::ptr::null_mut(), LEN, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0) as *mut u32;
+    let ok = ctx != 0 && !ib.is_null() && !pa.is_null() && pd as usize != usize::MAX
+        && va_op(b, own, AMDGPU_VA_OP_MAP, VI, 0, LEN as u64, RW_FLAGS).is_ok() && va_op(b, hb, AMDGPU_VA_OP_MAP, VS, 0, LEN as u64, RW_FLAGS).is_ok();
+    report(b"prime_map_everywhere", ok);
+    if !ok { return; }
+    // Fill the first page of the shared buffer; the fence's error, 0 = done.
+    let fill = |v: u32| -> i32 {
+        for (i, x) in [sdma_hdr(SDMA_OP_CONST_FILL, 0, 0), VS as u32, 0, v, 4095].iter().enumerate() { ib.add(i).write_volatile(*x); }
+        let Ok(s) = submit(b, ctx, 0, VI, 20, AMDGPU_HW_IP_DMA, 0, 0) else { return -1 };
+        let mut w = WaitCsIn { handle: s, timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_DMA, ip_instance: 0, ring: 0, ctx_id: ctx };
+        io(b, IOCTL_WAIT_CS, &mut w).err().unwrap_or(0)
+    };
+    report(b"prime_gpu_write_is_seen", fill(0xC0FF_EE01) == 0 && pa.add(1023).read_volatile() == 0xC0FF_EE01 && pd.read_volatile() == 0xC0FF_EE01 && pd.add(1024).read_volatile() == 0);
+    // The exporter lets go: the buffer lives on for the importer.
+    munmap(pa as *mut c_void, LEN);
+    gem_close(a, ha);
+    report(b"prime_survives_exporter_close", fill(0xC0FF_EE02) == 0 && pd.read_volatile() == 0xC0FF_EE02);
+    // Without the importer's handle its GPU mapping is gone, the dma-buf still holds the object.
+    gem_close(b, hb);
+    report(b"prime_close_ends_the_gpu_mapping", fill(0xC0FF_EE03) == 14 && pd.read_volatile() == 0xC0FF_EE02 && gtt(a) == used + 2 * LEN as u64);
+    let hc = prime_import(b, dfd);
+    report(b"prime_import_again", hc != 0);
+    gem_close(b, hc);
+    munmap(pd as *mut c_void, LEN);
+    close(dfd);
+    report(b"prime_last_reference_frees", gtt(a) == used + LEN as u64);
+    // An object that is always valid in one VM is not shared.
+    let hv = gem_create(a, 4096, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_VM_ALWAYS_VALID).unwrap_or(0);
+    let vfd = prime_export(a, hv);
+    report(b"prime_export_vm_local_refused", hv != 0 && vfd < 0);
+    if vfd >= 0 { close(vfd); }
+    gem_close(a, hv);
+
+    // A VCN decode: message at 0x1000, the other buffers behind it; the target is writable, read-only or missing.
+    let ro = va_op(b, own, AMDGPU_VA_OP_MAP, VR, 0, 4096, AMDGPU_VM_PAGE_READABLE).is_ok();
+    for (i, x) in [40u32, 40, 1, VCN_MSG_DECODE].iter().enumerate() { ib.add(0x400 + i).write_volatile(*x); }
+    let decode = |target: u64| -> i32 {
+        let mut n = 0;
+        let mut put = |r: u32, v: u32| { ib.add(n).write_volatile(r); ib.add(n + 1).write_volatile(v); n += 2; };
+        for (c, at) in [(VCN_CMD_MSG, VI + 0x1000), (VCN_CMD_BITSTREAM, VI + 0x2000), (VCN_CMD_TARGET, target), (VCN_CMD_FEEDBACK, VI + 0x3000)] {
+            if at == 0 { continue; }
+            put(VCN_REG_DATA0, at as u32);
+            put(VCN_REG_DATA1, (at >> 32) as u32);
+            put(VCN_REG_CMD, c << 1);
+        }
+        put(VCN_REG_ENGINE_CNTL, 1);
+        while n % 16 != 0 { ib.add(n).write_volatile(VCN_NOP); n += 1; }
+        let Ok(s) = submit(b, ctx, 0, VI, n as u32 * 4, AMDGPU_HW_IP_VCN_DEC, 0, 0) else { return -1 };
+        let mut w = WaitCsIn { handle: s, timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_VCN_DEC, ip_instance: 0, ring: 0, ctx_id: ctx };
+        io(b, IOCTL_WAIT_CS, &mut w).err().unwrap_or(0)
+    };
+    report(b"vcn_decode_done", decode(VI + 0x4000) == 0);
+    report(b"vcn_decode_target_read_only_efault", ro && decode(VR) == 14);
+    report(b"vcn_decode_target_unmapped_efault", decode(0x7000_0000) == 14);
+    report(b"vcn_decode_without_target_einval", decode(0) == EINVAL);
+    munmap(ib as *mut c_void, LEN);
+    close(b);
+    report(b"prime_close_open_frees", gtt(a) == used);
 }
 
 #[no_mangle]
@@ -532,6 +644,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     report(b"cs_bad_ring_einval", submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_GFX, 5, 0) == Err(EINVAL));
     report(b"cs_unknown_bo_list_enoent", submit(fd, ctx, 31337, VA1, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(ENOENT));
     report(b"cs_unaligned_ib_einval", submit(fd, ctx, 0, VA1 + 4, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(EINVAL));
+
+    shared_buffer(fd);
 
     // ── teardown ─────────────────────────────────────────────────────────────
     let mut hs = [sync, 0u32];

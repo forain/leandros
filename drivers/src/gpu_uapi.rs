@@ -46,8 +46,15 @@ pub struct UapiPrime {
     /// power-of-two, backing at `phys`; 0 = use `order`.
     pub pages: usize,
     pub len: usize,
-    /// Lifetime identity; one reference was taken for the fd.
+    /// Lifetime identity; one reference was taken for the fd. 0 only in [`UapiPrime::REFUSED`].
     pub obj: u32,
+}
+
+impl UapiPrime {
+    /// The handle is the backend's, but its object is not shared: nobody else is asked, no reference was taken. (An object
+    /// id is never 0, so this goes through a module's C table as it is.)
+    pub const REFUSED: UapiPrime = UapiPrime { phys: 0, order: 0, pages: 0, len: 0, obj: 0 };
+    pub fn refused(&self) -> bool { self.obj == 0 }
 }
 
 pub struct UapiBackend {
@@ -73,7 +80,8 @@ pub struct UapiBackend {
     pub mmap: fn(token: u64, open_id: u32) -> Option<(u64, bool)>,
     /// The last fd of an open closed.
     pub release_open: fn(open_id: u32),
-    /// PRIME_HANDLE_TO_FD of one of our handles (takes a reference).
+    /// PRIME_HANDLE_TO_FD of one of our handles (takes a reference). `None`: not our handle, the generic buffers are asked;
+    /// [`UapiPrime::REFUSED`]: ours, but not to be shared.
     pub prime_export: fn(handle: u32, open_id: u32) -> Option<UapiPrime>,
     /// PRIME_FD_TO_HANDLE of one of our objects: a handle for `open_id`.
     pub prime_import: fn(obj: u32, open_id: u32) -> Option<u32>,
