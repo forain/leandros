@@ -4159,9 +4159,11 @@ impl VmaRegion {
             return;
         }
         let access = self.prot & PROT_ACCESS != 0;
+        // The same flags as `map_private_vmo_frames` and `install_vmo_fault` use.
+        let flags = if self.map_flags & MAP_SHARED == 0 { self.flags & !PageFlags::WRITABLE } else { self.flags };
         for (k, &phys) in tail.iter().enumerate() {
             let idx = old_pages + k;
-            if access && !unsafe { map_page(root, self.start + idx * PAGE_SIZE, phys, self.flags) } {
+            if access && !unsafe { map_page(root, self.start + idx * PAGE_SIZE, phys, flags) } {
                 // No page table: leave the page absent (SIGBUS on touch).
                 crate::pageref::unref_or_free(phys, 0);
                 continue;
