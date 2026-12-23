@@ -287,8 +287,9 @@ pub(crate) struct ESeal {
 }
 
 impl ESeal {
-    pub(crate) fn new() -> Self {
-        ESeal { buf: alloc::vec![0u8; 2 * BLOCK_SIZE].into_boxed_slice(), armed: false, used: false,
+    /// `buf`: two blocks.
+    pub(crate) fn new(buf: Box<[u8]>) -> Self {
+        ESeal { buf, armed: false, used: false,
                 at: 0, seq: 0, ver: 0, ino: 0, nid: 0, addr: 0 }
     }
     fn arm(&mut self, ms_at: u64, seq: u32, ver: u64, tail: &(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)) {
@@ -1501,16 +1502,22 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
 // ── Mount: journal replay ────────────────────────────────────────────────────
 
 /// Read the journal of the pack whose commit block is `cpb` (at `base`) and
-/// check its CRC. Ok((homes, images, rf_start)); Err if it is corrupt.
+/// check its CRC. Ok((homes, images, rf_start)).
+pub(crate) enum JErr {
+    /// Corrupt or not readable: the other pack's may do.
+    Bad,
+    /// It says nothing about the volume: the mount must be refused, or it would drop what the journal holds.
+    NoMem,
+}
 pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_SIZE])
-    -> Result<(Vec<u32>, Vec<u8>, u32), ()>
+    -> Result<(Vec<u32>, Vec<u8>, u32), JErr>
 {
     let pack_blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
     if !cp_block_has_journal(cpb) { return Ok((Vec::new(), Vec::new(), 1)); }
     let total = r32(cpb, CPJ_BLOCKS_OFF);
     let j = r32(cpb, CPJ_COUNT_OFF) as usize;
     let next = r32(cpb, CPJ_NEXT_OFF) as usize;
-    if next > CPJ_EXT_MAX || j > total as usize { return Err(()); }
+    if next > CPJ_EXT_MAX || j > total as usize { return Err(JErr::Bad); }
     let ext: Vec<u64> = (0..next).map(|q| sb.main_blkaddr as u64
         + r32(cpb, CPJ_EXT_OFF + 4 * q) as u64 * sb.blocks_per_seg as u64).collect();
     let job_like = CpJob {
@@ -1518,26 +1525,26 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
         umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(),
     };
-    if total > job_like.pack_cap + 512 * next as u32 { return Err(()); }
+    if total > job_like.pack_cap + 512 * next as u32 { return Err(JErr::Bad); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
-    if h + j != total as usize { return Err(()); }
+    if h + j != total as usize { return Err(JErr::Bad); }
     let mut crc = 0u32;
-    let mut homes = Vec::new();
+    let mut homes: Vec<u32> = Vec::new();
     let mut imgs: Vec<u8> = Vec::new();
-    if imgs.try_reserve_exact(j * BLOCK_SIZE).is_err() { return Err(()); }
+    if imgs.try_reserve_exact(j * BLOCK_SIZE).is_err() || homes.try_reserve_exact(h * JIX_PER_BLK).is_err() { return Err(JErr::NoMem); }
     let mut buf = [0u8; BLOCK_SIZE];
     for k in 0..total {
-        if !virtio_blk::read_block(dev, jaddr(&job_like, k), &mut buf) { return Err(()); }
+        if !virtio_blk::read_block(dev, jaddr(&job_like, k), &mut buf) { return Err(JErr::Bad); }
         crc = crc32_upd(crc, &buf);
         if (k as usize) < h {
-            if r32(&buf, 0) != JIX_MAGIC { return Err(()); }
+            if r32(&buf, 0) != JIX_MAGIC { return Err(JErr::Bad); }
             let n = (r32(&buf, 4) as usize).min(JIX_PER_BLK);
             for q in 0..n { homes.push(r32(&buf, JIX_HDR + 4 * q)); }
         } else {
             imgs.extend_from_slice(&buf);
         }
     }
-    if crc != r32(cpb, CPJ_CRC_OFF) || homes.len() != j { return Err(()); }
+    if crc != r32(cpb, CPJ_CRC_OFF) || homes.len() != j { return Err(JErr::Bad); }
     let rf_start = if next == 0 && 1 + total < pack_blks { 1 + total } else { 0 };
     Ok((homes, imgs, rf_start))
 }
@@ -2050,21 +2057,23 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
 // ── Mount: roll-forward recovery ─────────────────────────────────────────────
 
 /// One record read back at mount.
-struct Rec { ino: u32, pino: u32, dentry: bool, nodes: Vec<(u32, u32)>, imgs: Vec<u8>,
+pub(crate) struct Rec { ino: u32, pino: u32, dentry: bool, nodes: Vec<(u32, u32)>, imgs: Vec<u8>,
              pos: u32, flags: u32, dents: Vec<(u32, u32)> }
 
 /// Check the data entries of the last record `l`: the address of the first block whose content does
 /// not match its CRC32c (stale or foreign content: the data never landed). A read error (EIO is not
 /// stale content) keeps the record.
 fn rec_data_missing(dev: usize, l: &Rec) -> Option<u32> {
-    let mut buf: Vec<u8> = Vec::new();
+    // Without memory for a long run it is read block by block.
+    let mut long: Vec<u8> = Vec::new();
+    let mut one = [0u8; BLOCK_SIZE];
+    let max = if long.try_reserve_exact(l.dents.len().min(64) * BLOCK_SIZE).is_ok() { 64 } else { 1 };
     let mut k = 0;
     while k < l.dents.len() {
         let mut n = 1;
-        while k + n < l.dents.len() && n < 64 && l.dents[k + n].0 == l.dents[k].0 + n as u32 { n += 1; }
-        buf.clear();
-        buf.resize(n * BLOCK_SIZE, 0);
-        if !virtio_blk::read_blocks(dev, l.dents[k].0 as u64, &mut buf) {
+        while k + n < l.dents.len() && n < max && l.dents[k + n].0 == l.dents[k].0 + n as u32 { n += 1; }
+        let buf: &mut [u8] = if max > 1 { long.resize(n * BLOCK_SIZE, 0); &mut long } else { &mut one };
+        if !virtio_blk::read_blocks(dev, l.dents[k].0 as u64, buf) {
             dbg_str("[F2FS] roll-forward: data block read error, last record kept\n");
             return None;
         }
@@ -2076,9 +2085,27 @@ fn rec_data_missing(dev: usize, l: &Rec) -> Option<u32> {
     None
 }
 
-/// Records of era `ver` in pack `base` from `start`; returns them and the
-/// block after the last valid one.
-fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> (Vec<Rec>, u32, u32) {
+/// The records behind a checkpoint, the block after the last valid one and the next sequence number.
+pub(crate) type Records = (Vec<Rec>, u32, u32);
+
+/// [`read_records`] of the pack `pack` of checkpoint `ver`, whose Linux tail has `tail` blocks, for [`recover`]. Read before the
+/// mount changes anything: without memory for them it must be refused, they are what fsync promised.
+pub(crate) fn records_of(dev: usize, sb: &SbInfo, pack: u8, ver: u64, rf_start: u32, tail: u32) -> Option<Records> {
+    let blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
+    let base = (sb.cp_blkaddr + pack as u32 * blks + sb.cp_payload) as u64;
+    read_records(dev, base, rf_start, blks - sb.cp_payload - tail, ver)
+}
+
+/// `n` entries of a record header from entry `from` on. None: no memory.
+fn pairs(hdr: &[u8], from: usize, n: usize) -> Option<Vec<(u32, u32)>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.extend((from..from + n).map(|q| (r32(hdr, RF_HDR + 8 * q), r32(hdr, RF_HDR + 8 * q + 4))));
+    Some(v)
+}
+
+/// Records of era `ver` in pack `base` from `start`. None: no memory.
+fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> Option<Records> {
     let mut out = Vec::new();
     let mut pos = start;
     let mut seq = 0u32;
@@ -2089,23 +2116,22 @@ fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> (Vec<R
         let n = r32(&hdr, 20) as usize;
         let dcnt = r16(&hdr, RF_DCNT_OFF) as usize;
         if n == 0 || n > RF_MAX_NODES || n + dcnt > RF_MAX_NODES || pos + 1 + n as u32 > end { break; }
-        let mut imgs = alloc::vec![0u8; n * BLOCK_SIZE];
+        let mut imgs = crate::zeroed::<u8>(n * BLOCK_SIZE)?;
+        out.try_reserve(1).ok()?;
         if !virtio_blk::read_blocks(dev, base + pos as u64 + 1, &mut imgs) { break; }
         let want = r32(&hdr, 24);
         let mut h0 = hdr;
         w32(&mut h0, 24, 0);
         if crc32_upd(crc32_upd(0, &h0), &imgs) != want { break; }
-        let nodes = (0..n).map(|q| (r32(&hdr, RF_HDR + 8 * q), r32(&hdr, RF_HDR + 8 * q + 4))).collect();
+        let nodes = pairs(&hdr, 0, n)?;
         let flags = r32(&hdr, 4);
-        let dents = if flags & RF_FLAG_DCRC != 0 {
-            (0..dcnt).map(|q| (r32(&hdr, RF_HDR + 8 * (n + q)), r32(&hdr, RF_HDR + 8 * (n + q) + 4))).collect()
-        } else { Vec::new() };
+        let dents = if flags & RF_FLAG_DCRC != 0 { pairs(&hdr, n, dcnt)? } else { Vec::new() };
         out.push(Rec { ino: r32(&hdr, 28), pino: r32(&hdr, 32), dentry: flags & RF_FLAG_DENTRY != 0,
                        nodes, imgs, pos, flags, dents });
         pos += 1 + n as u32;
         seq += 1;
     }
-    (out, pos, seq)
+    Some((out, pos, seq))
 }
 
 /// lx: make the segment of main-area block `a` a node (hot node) or data
@@ -2136,8 +2162,8 @@ fn label_is(ms: &mut MountState, name: &[u8]) -> bool {
 
 /// Roll the durable pack's records forward into the cache (called at mount,
 /// after the journal replay, before the mount checkpoint). Returns how many
-/// records were applied.
-pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
+/// records were applied. `records`: what [`records_of`] read.
+pub(crate) fn recover(ms: &mut MountState, records: Records, rf_start: u32, tail: u32) -> u32 {
     // Test only (`f2fs.ownerbug=1`, lane f2fsowner): the pre-113ac8964 NAT record (owner = nid), to make damaged images.
     // =2 also gives the first replayed non-inode node a footer owner no inode has (damage ownerfix must refuse).
     // Only on the test's own volume (label `f2fsown-test`, mounted under /mnt): left on a command line it damages nothing.
@@ -2149,9 +2175,8 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
         _ => 0,
     };
     let mut own_bug_foot = own_bug == 2;
-    let base = pack_base(ms, ms.dur.durable_pack);
     let end = pack_blocks(ms) - ms.sb.cp_payload - tail;
-    let (mut recs, mut next, mut seq) = read_records(ms.dev, base, rf_start, end, ms.dur.durable_ver);
+    let (mut recs, mut next, mut seq) = records;
     // V1: only the last record can have outrun its data (every earlier record is proven durable by
     // the valid record after it).
     if rf_verify_enabled() {

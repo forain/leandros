@@ -13,7 +13,7 @@ generic layer adapter (section "Write side" at the end).
   (RamFs layers: merge, whiteouts, opaque dirs, type mismatch, d_ino == st_ino, cookie resume, private xattrs).
 * `fscore::stack`: the generic stacking layer. A `Layer` = `Arc<dyn Fs>` + the directory ino the layer is rooted
   at + a page-cache-aware `ReadFn` + the port of the mount it lives on. `pin_port/unpin_port/pinned` count
-  stacking mounts over a mount; `umount(2)` of a pinned mount is EBUSY (MNT_FORCE/DETACH skip it). A later
+  stacking mounts over a mount; `umount(2)` of a pinned mount is EBUSY (MNT_DETACH skips it). A later
   module lane builds on `Layer` unchanged.
 * Kernel glue (`kernel/src/syscall.rs`, `mount_overlay` / `umount_overlay`, type registered in
   `fstype.rs`, no longer hidden): layer directories are resolved in the mounter's view (relative to cwd,

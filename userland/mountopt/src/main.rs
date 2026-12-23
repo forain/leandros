@@ -207,6 +207,27 @@ fn remount_bind(dir: &str, flags: c_ulong) -> i32 {
     unsafe { mount(std::ptr::null(), cs(dir).as_ptr(), std::ptr::null(), MS_REMOUNT_BIND | flags, std::ptr::null()) }
 }
 
+/// `remount,bind,ro` of `a` with a writer on it, then with one on `b`, the same directory by way of another mount (it has a file `x`).
+/// 0, or the number of the step that failed.
+fn ro_with_writer(a: &str, b: &str) -> i32 {
+    let open = |p: &str, w: bool| fs::OpenOptions::new().read(true).write(w).open(format!("{p}/x"));
+    let busy = || remount_bind(a, 1) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(16) && has(a, &["rw"], &["ro"]);
+    let Ok(f) = open(a, true) else { return 1 };
+    if !busy() { return 2; }
+    // A shared mapping that can write holds the mount like the file it was made from.
+    let m = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) };
+    drop(f);
+    if m as isize == -1 { return 3; }
+    let held = busy();
+    unsafe { munmap(m, 4096) };
+    if !held { return 4; }
+    let (Ok(_r), Ok(_w)) = (open(a, false), open(b, true)) else { return 5 };
+    if remount_bind(a, 1) != 0 || !has(a, &["ro"], &["rw"]) || open(b, true).is_err() { return 6; }
+    if open(a, true).err().map(errno_of) != Some(30) { return 7; }
+    if remount_bind(a, 0) != 0 || open(a, true).is_err() { return 8; }
+    0
+}
+
 /// `remount,bind,ro` at the mount point of a file system: that mount is read-only, a bind mount of it is not.
 fn own_ro(t: &mut T) {
     let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
@@ -224,6 +245,9 @@ fn own_ro(t: &mut T) {
     t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
     t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
     t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
+    // EBUSY while a file is open for writing on that mount, and nothing changes; a writer on the other mount does not matter.
+    let r = (ro_with_writer(&a, &b), ro_with_writer(&b, &a));
+    t.check("mo_bind_ro_writer_ebusy", r == (0, 0), r);
     um(&b);
     um(&a);
 }
@@ -348,7 +372,8 @@ fn child_ns(dir: &str, a: &str) -> i32 {
         if fs::metadata(format!("{a}/{n}")).err().map(errno_of) != Some(40) { return 12; }
     }
     if remount_bind(a, 0) != 0 || !has(a, &["noatime"], &["nosymfollow"]) || fs::read(format!("{a}/l")).is_err() { return 9; }
-    0
+    if fs::write(format!("{dir}/x"), "x").is_err() { return 13; }
+    match ro_with_writer(a, dir) { 0 => 0, n => 20 + n }
 }
 
 /// noexec belongs to the mount a file is reached through, not to its file system.
@@ -1376,6 +1401,53 @@ fn codes(t: &mut T) {
     um_all();
 }
 
+/// umount(2) with the errno.
+fn um_err(dir: &str) -> i32 { if um(dir) { 0 } else { errno_of(std::io::Error::last_os_error()) } }
+
+/// A directory somebody stands in is busy in the mount it is on, not in one that was made over it later. `args`: what to mount on `at`.
+fn cwd_below(at: &str, args: &[&str]) -> [i32; 4] {
+    let cd = |p: &str| std::env::set_current_dir(p).map_or_else(errno_of, |_| 0);
+    let before = cd(at);
+    let m = mnt(args).0;
+    let below = um_err(at);
+    let m2 = mnt(args).0;
+    let inside = cd(at);
+    let busy = um_err(at);
+    cd("/");
+    let last = um_err(at);
+    [before + m + m2 + inside, below, busy, last]
+}
+
+/// What keeps a mount busy: a cwd in it and not one below it, a mapping of a file that was opened through it.
+fn busy(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    let r = [cwd_below(&b, &["-t", "tmpfs", "none", &b]), cwd_below(&b, &["--bind", &a, &b])];
+    t.check("mo_cwd_below_mount_not_busy", r == [[0, 0, 16, 0]; 2], r);
+    um_all();
+    let _ = fs::write(format!("{a}/map"), [1u8; 4096]);
+    let mut got = Vec::new();
+    // shared and writable, shared and read-only, private
+    for (prot, flags) in [(3, 1), (1, 1), (1, 2)] {
+        if mnt(&["--bind", &a, &b]).0 != 0 { break; }
+        let f = fs::OpenOptions::new().read(true).write(prot == 3).open(format!("{b}/map"));
+        let p = f.as_ref().map_or(-1isize as *mut c_void, |f| unsafe { mmap(std::ptr::null_mut(), 4096, prot, flags, f.as_raw_fd(), 0) });
+        drop(f);
+        let ro = if remount_bind(&b, 1) == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+        let mapped = um_err(&b);
+        if p as isize != -1 { unsafe { munmap(p, 4096) }; }
+        got.push((p as isize != -1, ro, mapped, um_err(&b)));
+        um_all();
+    }
+    t.check("mo_mapped_file_keeps_mount_busy", got == [(true, 16, 16, 0), (true, 0, 16, 0), (true, 0, 16, 0)], got);
+    // The same file mapped from its own place does not hold the bind mount.
+    let f = fs::File::open(format!("{a}/map"));
+    let m = mnt(&["--bind", &a, &b]).0;
+    let p = f.as_ref().map_or(-1isize as *mut c_void, |f| unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) });
+    let r = um_err(&b);
+    if p as isize != -1 { unsafe { munmap(p, 4096) }; }
+    t.check("mo_mapped_elsewhere_not_busy", m == 0 && p as isize != -1 && r == 0, (m, r));
+}
+
 /// `/sbin/mount.<type>`: called with the documented arguments, its exit code is mount's, and -i leaves it alone.
 fn helper(t: &mut T) {
     let (a, log) = (d("a"), d("log"));
@@ -1414,6 +1486,7 @@ fn main() {
     binds(&mut t);
     nested(&mut t);
     own_ro(&mut t);
+    busy(&mut t);
     nosymfollow(&mut t);
     nosymfollow_second(&mut t);
     nosymfollow_deep(&mut t);

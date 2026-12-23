@@ -74,6 +74,8 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
 pub fn mount(rpi5: bool) -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
+    let (sb, _) = match vfs_server::mnt::sb_create("sysfs", None) { Ok(x) => x, Err(e) => return e as isize };
     let fs = Synth::with_copy("sysfs", copy, copy);
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
@@ -81,16 +83,15 @@ pub fn mount(rpi5: bool) -> isize {
     f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);
-    let Some(p) = port::create(0) else { return -12 };
-    let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
+    let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv.clone());
     fscore::serve::set_poll_port(p);
     port::register_kernel_handler(p, dispatch);
-    let (sb, _) = vfs_server::mnt::sb_create("sysfs", None);
     vfs_server::mnt::sb_get(sb);
     let dev = vfs_server::mnt::sb_dev(sb);
-    vfs_server::register_mount_dev("/sys", p, "sysfs", "sysfs", dev);
+    vfs_server::register_mount_dev(slot, "/sys", p, "sysfs", "sysfs", dev);
     *g = Some(Mnt { port: p, fs });
     0
 }

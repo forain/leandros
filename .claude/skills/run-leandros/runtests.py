@@ -584,7 +584,7 @@ SUITES = {
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],
-    "priv": ["/bin/privtest"],
+    "priv": ["/bin/privtest", "/bin/permtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
@@ -645,6 +645,8 @@ SUITES = {
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Privilege checks (credentials, set-id strip, fsuid, rlimits, mounts); was in no suite until lane privfix.
                 "/bin/privtest",
+                # Permission rules on f2fs /home and tmpfs: open, names, times, ACLs, pipes and FIFOs; was in no suite.
+                "/bin/permtest",
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
                 "/bin/epolltest cost",
@@ -672,6 +674,7 @@ SUITES = {
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
+                "/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs",
                 "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
@@ -896,6 +899,8 @@ SUITES = {
     "fuse": ["/bin/fusetest"],
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
+    # Everything tmpfs on memfs: memfds and the built-in /tmp, /dev/shm and /run too (own boot: memfd.memfs=1 tmpfs.builtin=all, set below).
+    "memfsall": ["/bin/memfstest", "/bin/memfdtest", "/bin/shmtest", "/bin/scmtest", "/bin/fpostest", "/bin/mnttest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
@@ -1051,6 +1056,7 @@ SUITES = {
     "oomknofail": ["/bin/oomtest knofail"],  # lane nofailmm: the nofail scope: pool used / empty / refill fails / atomic context, and the same probes with scopes off must fail (kmem.failinj=1, set below)
     "procseq": ["/bin/oomtest procseq"],  # lane procbuf: /proc files made in page-sized pieces: same text for any read size, long tables whole, ENOMEM not panic (kmem.failinj=1, set below); also in regress
     "ckbuf": ["/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts"],  # lane inotifybuf: inotify and mount lists of any length without a block above 32 KiB (kmem.failinj=1, set below); also in regress
+    "mntgrow": ["/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs"],  # lane mountgrow: mount tables and fanotify permission events grow without a block above 32 KiB or give ENOMEM / EPERM (kmem.failinj=1, set below); also in regress
     "procbench": ["/bin/oomtest procbench"],  # lane procbuf A/B microbench: ns per read of stat, maps, smaps; timing only (perfhost.sh)
     "openbench": ["/bin/oomtest openbench"],  # lane xfsnofail A/B microbench: open+close, fstat, stat from 1 process and from one per CPU; timing only (perfhost.sh)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
@@ -2288,12 +2294,14 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
+    if "memfsall" in suites and cmdline is None:
+        cmdline = "memfd.memfs=1 tmpfs.builtin=all"
     if "vrr" in suites and cmdline is None:
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:

@@ -1,5 +1,6 @@
 //! Phase 11: written pages of a daemon that takes its time. Nothing is lost however long a WRITE is not answered; sync(2), a
-//! killed process, a thread whose process ends or runs execve, umount -l and umount -f do not wait for it; an error answer reaches every descriptor once.
+//! killed process, a thread whose process ends or runs execve, umount -l and umount -f do not wait for it; an error answer reaches every descriptor once. A lazily unmounted
+//! mount lives until its last file is closed.
 use super::*;
 use leandros_libc::syscall::{syscall0, syscall1, syscall3, syscall5};
 
@@ -240,12 +241,80 @@ pub unsafe fn phase11() {
     let w = storer(50, b'E', |_, m| unsafe { msync11(m) });
     let sent = until(5000, || sh(2) == 1);
     let u = fork();
-    if u == 0 { exit(if umount2(M11.as_ptr(), 1) == 0 { 0 } else { 1 }); }
+    if u == 0 { exit(umount_err(1)); }
     let quick = phase8::wait_ms(u, 5000);
     if quick == -1 { kill_child(u); }
     let r = phase8::wait_ms(w, 5000);
     if r == -1 { kill_child(w); }
-    say(b"  umount -f="); num(quick as i64); say(b" msync="); num(r as i64); say(b"\n");
-    verdict(b"fuse11_forced_umount_ends_waits", sent && quick == 0 && r > 0);
+    // The writer has the file open, so the mount is busy, unless the writer was quicker.
+    let last = if quick == 16 { umount_err(0) } else { 0 };
+    say(b"  umount -f="); num(quick as i64); say(b" msync="); num(r as i64); say(b" umount="); num(last as i64); say(b"\n");
+    verdict(b"fuse11_forced_umount_ends_waits", sent && (quick == 0 || quick == 16) && r > 0 && last == 0);
+    if last != 0 { umount2(M11.as_ptr(), 2); }
     kill_child(dp);
+    forced_busy();
+    lazy_open_file();
+}
+
+/// umount(2) of the test's mount: 0 or the errno.
+unsafe fn umount_err(how: i32) -> i32 { if umount2(M11.as_ptr(), how) == 0 { 0 } else { get_errno() as i32 } }
+
+/// umount -f while a written page has no answer and a file is open: EBUSY, but nobody waits for that page any more, neither fsync
+/// nor the plain umount after the file is closed.
+unsafe fn forced_busy() {
+    let dp = mount11();
+    if dp <= 0 { verdict(b"fuse11_forced_umount_busy", false); return; }
+    let f = open(F11.as_ptr(), O_RDWR, 0);
+    set(0, 1);
+    let w = storer(60, b'F', |_, m| unsafe { syscall3(nr::MSYNC, m as usize, FSZ, 1) as i32 }); // MS_ASYNC
+    let sent = until(20_000, || sh(2) == 1);
+    let u = fork();
+    if u == 0 { exit(umount_err(1)); }
+    let force = phase8::wait_ms(u, 5000);
+    if force == -1 { kill_child(u); }
+    if phase8::wait_ms(w, 5000) == -1 { kill_child(w); }
+    let s = fork();
+    if s == 0 { exit(-syscall1(nr::FSYNC, f as usize) as i32); }
+    let sync = phase8::wait_ms(s, 5000);
+    if sync == -1 { kill_child(s); }
+    close(f);
+    let u = fork();
+    if u == 0 { exit(umount_err(0)); }
+    let last = phase8::wait_ms(u, 5000);
+    if last == -1 { kill_child(u); }
+    say(b"  umount -f="); num(force as i64); say(b" fsync="); num(sync as i64); say(b" umount="); num(last as i64); say(b"\n");
+    verdict(b"fuse11_forced_umount_busy", f >= 0 && sent && force == 16 && sync > 0 && last == 0);
+    set(0, 0);
+    if last != 0 { umount2(M11.as_ptr(), 2); }
+    kill_child(dp);
+}
+
+/// umount -l with a file open: the name is gone, the file goes on working, also as a mapping after its descriptor is closed, and
+/// the daemon is let go when the last of them goes.
+unsafe fn lazy_open_file() {
+    set(0, 0);
+    let dp = mount11();
+    if dp <= 0 { verdict(b"fuse11_lazy_umount_keeps_open_file", false); return; }
+    let f = open(F11.as_ptr(), O_RDWR, 0);
+    let m = mmap(core::ptr::null_mut(), FSZ, 3, 1, f, 0);
+    let u = umount_err(2);
+    let gone = stat_mode_size(F11).is_none();
+    let mut b = [0u8; 4];
+    let rd = f >= 0 && read(f, b.as_mut_ptr(), 4) == 4;
+    let mut ok = m as isize != -1;
+    if ok {
+        *m.add(70) = b'G';
+        ok = syscall1(nr::FSYNC, f as usize) == 0 && byte(70) == b'G';
+        close(f);
+        *m.add(71) = b'H';
+        ok &= msync11(m) == 0 && byte(71) == b'H';
+        ok &= phase8::wait_ms(dp, 500) == -1;
+        munmap(m, FSZ);
+    } else { close(f); }
+    // The connection ends: the daemon's read fails and it exits.
+    let ended = phase8::wait_ms(dp, 10_000) != -1;
+    if !ended { kill_child(dp); }
+    say(b"  umount -l="); num(u as i64); say(b" gone="); num(gone as i64); say(b" read="); num(rd as i64);
+    say(b" mapping="); num(ok as i64); say(b" daemon ended="); num(ended as i64); say(b"\n");
+    verdict(b"fuse11_lazy_umount_keeps_open_file", f >= 0 && u == 0 && gone && rd && ok && ended);
 }

@@ -3599,7 +3599,7 @@ fn t_mkwrite() -> T {
     if root == 0 || port == 0 { t.skip("no page table root or port"); return t; }
     let sb = fscore::SbId(0x7f_fff0);
     fscore::fast::attach(port, sb, &MKFS);
-    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 5) else { t.check(false, "register the file"); return t };
+    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 5, crate::syscall::MapVia { mnt: (0, 0), port }) else { t.check(false, "register the file"); return t };
     let key = fscore::fast::key_of(sb, 5).unwrap_or(0);
     pc::set_size(key, 4 * P as u64);
     let fill = |pg: u64| -> bool {

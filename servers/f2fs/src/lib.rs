@@ -542,7 +542,8 @@ struct USet { n: usize, a: Box<[u32]> }
 
 impl USet {
     const CAP: usize = 1024;
-    fn new() -> Self { USet { n: 0, a: alloc::vec![0u32; Self::CAP].into_boxed_slice() } }
+    /// `a`: `CAP` places.
+    fn new(a: Box<[u32]>) -> Self { USet { n: 0, a } }
     #[inline] fn is_empty(&self) -> bool { self.n == 0 }
     #[inline] fn contains(&self, v: &u32) -> bool { self.a[..self.n].binary_search(v).is_ok() }
     #[inline] fn clear(&mut self) { self.n = 0; }
@@ -559,6 +560,66 @@ impl USet {
     #[inline] fn has_room(&self, k: usize) -> bool { self.n + k <= Self::CAP }
 }
 const _: () = assert!(2 * durable::RF_MAX_NODES <= USet::CAP);
+
+/// `n` zeros on the heap, or None without memory.
+pub(crate) fn zeroed<T: Copy + Default>(n: usize) -> Option<alloc::vec::Vec<T>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, T::default());
+    Some(v)
+}
+
+/// The memory of a mounted volume. A mount takes it before it touches the volume: later nothing is refused for memory.
+struct MountMem {
+    state: Box<core::mem::MaybeUninit<MountState>>,
+    ino_mod: alloc::vec::Vec<u64>,
+    /// R2: the emergency spare chunk, so that the backstop never depends on a late allocation.
+    spare: alloc::vec::Vec<u8>,
+    /// Index arrays of the emergency checkpoint.
+    emerg: [alloc::vec::Vec<u32>; 2],
+    cache: CacheMem,
+}
+impl MountMem {
+    fn take() -> Option<MountMem> {
+        let mut state = alloc::vec::Vec::new();
+        state.try_reserve_exact(1).ok()?;
+        state.push(core::mem::MaybeUninit::<MountState>::uninit());
+        let cache = CacheMem::take(cache_cap())?;
+        let list = || { let mut v = alloc::vec::Vec::new(); v.try_reserve_exact(cache.cap * 2).ok()?; Some(v) };
+        Some(MountMem {
+            // SAFETY: a box of one element and a box of a slice with one element are the same allocation.
+            state: unsafe { Box::from_raw(Box::into_raw(state.into_boxed_slice()) as *mut core::mem::MaybeUninit<MountState>) },
+            ino_mod: zeroed(INO_MOD_SLOTS)?,
+            spare: zeroed(CACHE_CHUNK * BLOCK_SIZE)?,
+            emerg: [list()?, list()?],
+            cache,
+        })
+    }
+}
+
+/// The part of [`MountMem`] that [`BlockCache::new`] takes.
+struct CacheMem {
+    cap: usize,
+    buckets: alloc::vec::Vec<u32>,
+    gens: alloc::vec::Vec<u32>,
+    unsealed: Box<[u32]>,
+    eseal: Box<[u8]>,
+    scratch: [Box<[u8; BLOCK_SIZE]>; 2],
+}
+impl CacheMem {
+    fn take(cap: usize) -> Option<CacheMem> {
+        let mut buckets = zeroed::<u32>((cap * 2).next_power_of_two().max(1024))?;
+        buckets.fill(NIL);
+        let block = || zeroed::<u8>(BLOCK_SIZE)?.into_boxed_slice().try_into().ok();
+        Some(CacheMem {
+            cap, buckets,
+            gens: zeroed(GEN_BLK_SLOTS)?,
+            unsealed: zeroed(USet::CAP)?.into_boxed_slice(),
+            eseal: zeroed(2 * BLOCK_SIZE)?.into_boxed_slice(),
+            scratch: [block()?, block()?],
+        })
+    }
+}
 
 struct BlockCache {
     meta: alloc::vec::Vec<SlotMeta>,
@@ -709,21 +770,21 @@ impl Drop for BlockCache {
 }
 
 impl BlockCache {
-    fn new(cap: usize) -> Self {
-        let nb = (cap * 2).next_power_of_two().max(1024);
+    fn new(mem: CacheMem) -> Self {
+        let CacheMem { cap, buckets, gens, unsealed, eseal, scratch: [scratch_r, scratch_w] } = mem;
         Self {
             meta: alloc::vec::Vec::new(),
             chunks: alloc::vec::Vec::new(),
-            buckets: alloc::vec![NIL; nb],
-            hash_shift: 64 - nb.trailing_zeros(),
+            hash_shift: 64 - buckets.len().trailing_zeros(),
+            buckets,
             cap,
             acct_pages: 0,
             head: NIL,
             tail: NIL,
             ndirty: 0,
             npinned: 0,
-            unsealed: USet::new(),
-            eseal: durable::ESeal::new(),
+            unsealed: USet::new(unsealed),
+            eseal: durable::ESeal::new(eseal),
             eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
             spare: None,
             spare_refill: false,
@@ -749,13 +810,13 @@ impl BlockCache {
             ra_win: 0,
             dev_blocks: u64::MAX,
             dirtied: 0,
-            scratch_r: Box::new([0u8; BLOCK_SIZE]),
+            scratch_r,
             read_failed: false,
-            scratch_w: Box::new([0u8; BLOCK_SIZE]),
+            scratch_w,
             undo: alloc::vec::Vec::new(),
             undo_data: alloc::vec::Vec::new(),
             ep: 1,
-            gens: alloc::vec![0u32; GEN_BLK_SLOTS],
+            gens,
             wctx: 0,
         }
     }
@@ -1810,6 +1871,8 @@ struct MountState {
     mag_want:     bool,
     /// `unmount_ex` is tearing this volume down (lane f2fsdblmnt2): a further mount of the device is EBUSY meanwhile.
     unmounting:   bool,
+    /// The mount is in this table, but not registered with the VFS yet: an umount now would leave a dead registration, so it is EBUSY.
+    mounting:     bool,
 }
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
@@ -2907,7 +2970,10 @@ fn slot_fast_ensure(port: u32, slot: usize) -> bool {
     let Some(m) = CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == port) else { return false };
     let cell = &SLOT_FAST[m][slot / OF_CHUNK];
     if !cell.load(atomic::Ordering::Acquire).is_null() { return true; }
-    let chunk: Box<[SlotFast; OF_CHUNK]> = Box::new([const { SlotFast::new() }; OF_CHUNK]);
+    let mut v = alloc::vec::Vec::new();
+    if v.try_reserve_exact(OF_CHUNK).is_err() { return false; }
+    v.extend((0..OF_CHUNK).map(|_| SlotFast::new()));
+    let Ok(chunk): Result<Box<[SlotFast; OF_CHUNK]>, _> = v.into_boxed_slice().try_into() else { return false };
     let p = Box::into_raw(chunk);
     if cell.compare_exchange(core::ptr::null_mut(), p, atomic::Ordering::AcqRel, atomic::Ordering::Acquire).is_err() {
         drop(unsafe { Box::from_raw(p) });
@@ -3991,12 +4057,13 @@ fn nat_raise_next_free_nid(ms: &mut MountState) {
     // contiguous): one request per 256 KiB instead of one per 4 KiB, which
     // is what keeps this cheap on a USB stick. Nothing is dirty at mount.
     const CHUNK: u32 = 64;
-    let mut buf = alloc::vec![0u8; CHUNK as usize * BLOCK_SIZE];
+    // Without the memory: one block at a time, through the cache.
+    let mut buf = zeroed::<u8>(CHUNK as usize * BLOCK_SIZE).unwrap_or_default();
     let mut hi = total;
     while hi > 0 {
         let lo = (hi - 1) / CHUNK * CHUNK;
         let n = (hi - lo) as usize;
-        let ok = ms.sb.blocks_per_seg % CHUNK == 0
+        let ok = ms.sb.blocks_per_seg % CHUNK == 0 && !buf.is_empty()
             && io_read_blocks(IO_READ_MISS, ms.dev, ms.sb.nat_addr(lo) as u64, &mut buf[..n * BLOCK_SIZE]);
         let mut b = hi;
         while b > lo {
@@ -4393,7 +4460,7 @@ fn cp_merge_footer(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE])
     true
 }
 
-fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool) -> Option<usize> {
+fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, nomem: &mut bool) -> Option<usize> {
     // ro: the patched SIT/NAT blocks go to the RO_OVERLAY (read back by every
     // cache fill, never written); the device is not written at all.
     if ro { ro_overlay_clear(dev); }
@@ -4410,9 +4477,12 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     if payload > 0 {
         if CP_VER_BITMAP + nat_sz > durable::CP_CRC_OFF || sit_sz > payload * BLOCK_SIZE { bail!("bitmap-layout"); }
     } else if CP_VER_BITMAP + sit_sz + nat_sz > durable::CP_CRC_OFF { bail!("bitmap-layout"); }
-    let mut sit_bm = alloc::vec![0u8; sit_sz];
+    // All the memory before the first write: the bitmap, the payload it comes from, the summary of one segment.
+    let (Some(mut sit_bm), Some(mut pb), Some(mut ents)) = (zeroed::<u8>(sit_sz), zeroed::<u8>(payload * BLOCK_SIZE), zeroed::<u8>(bps as usize * SSA_ENTRY)) else {
+        *nomem = true;
+        return None;
+    };
     if payload > 0 {
-        let mut pb = alloc::vec![0u8; payload * BLOCK_SIZE];
         for k in 0..payload {
             let mut one = [0u8; BLOCK_SIZE];
             if !virtio_blk::read_block(dev, cp_addr + 1 + k as u64, &mut one) { bail!("payload-read"); }
@@ -4520,7 +4590,7 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
             for t in 0..3 {
                 let (_, cnt) = sums(t);
                 let cnt = cnt.min(bps as usize);
-                let mut ents = alloc::vec![0u8; cnt * SSA_ENTRY];
+                ents.fill(0);
                 for j in 0..cnt {
                     ents[j * SSA_ENTRY..(j + 1) * SSA_ENTRY].copy_from_slice(&blk[off..off + SSA_ENTRY]);
                     off += SSA_ENTRY;
@@ -4549,7 +4619,7 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
                 let (seg, cnt) = sums(t);
                 let cnt = cnt.min(bps as usize);
                 if seg >= sb.seg_cnt_main || cnt == 0 { continue; }
-                let mut ents = alloc::vec![0u8; cnt * SSA_ENTRY];
+                ents.fill(0);
                 for j in 0..cnt {
                     if !rd(sb.main_blkaddr as u64 + seg as u64 * bps + j as u64, &mut blk) { bail!("node-scan"); }
                     let nid = footer_nid(&blk);
@@ -8614,6 +8684,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let mounts = lock_mounts();
         if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
     }
+    // A place in the mount table and the memory for the caches before the volume is touched.
+    let (slot, room, mem) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?, MountMem::take().ok_or(-12)?))) { Ok(x) => x, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     if !virtio_blk::read_block(dev_idx, 0, &mut block0) { return None; }
@@ -8712,16 +8784,20 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Its journal must read back whole, else the other pack.
     let mut jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                         if pick1 { &cp_buf1 } else { &cp_buf0 });
-    if jnl.is_err() && (if pick1 { ok0 } else { ok1 }) {
+    if matches!(jnl, Err(durable::JErr::Bad)) && (if pick1 { ok0 } else { ok1 }) {
         dbg_str("[F2FS] the newest checkpoint's journal is corrupt; using the previous checkpoint\n");
         pick1 = !pick1;
         jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                     if pick1 { &cp_buf1 } else { &cp_buf0 });
     }
-    let (jhomes, jimgs, rf_start) = jnl.unwrap_or_else(|_| {
-        dbg_str("[F2FS] checkpoint journal unreadable; mounting without it\n");
-        (alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0)
-    });
+    let (jhomes, jimgs, rf_start) = match jnl {
+        Ok(j) => j,
+        Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
+        Err(durable::JErr::Bad) => {
+            dbg_str("[F2FS] checkpoint journal unreadable; mounting without it\n");
+            (alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0)
+        }
+    };
     let cp = if pick1 { cp1 } else { cp0 };
     let mut cp_orphans = durable::orphans_of(if pick1 { &cp_buf1 } else { &cp_buf0 });
     // Linux orphan blocks (design f2fslxrw S7): `f2fs_orphan_block` = ino[1020],
@@ -8750,6 +8826,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // one does not understand; do not modify the volume.
     let pbuf = if pick1 { &cp_buf1 } else { &cp_buf0 };
     let cp_tail = durable::cp_tail(pbuf);
+    let Some(records) = durable::records_of(dev_idx, &sb, cp.active_pack, cp.ver, rf_start, cp_tail) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
     let incompat = if durable::cp_block_has_journal(pbuf) { r32(pbuf, durable::CPJ_INCOMPAT_OFF) } else { 0 };
     let unknown = incompat & !durable::CPJ_INCOMPAT_KNOWN;
     let foreign = if pick1 { foreign1 } else { foreign0 };
@@ -8804,8 +8881,10 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             return None;
         }
         let cp_addr = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64;
-        match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only) {
+        let mut nomem = false;
+        match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only, &mut nomem) {
             Some(n) => { dbg_str("[F2FS] imported a Linux checkpoint: "); dbg_dec(n); dbg_str(" SIT/NAT block(s)/entries"); dbg_str(if read_only { " (read-only, in memory)\n" } else { "\n" }); }
+            None if nomem => { *shared_out = Some(MountRes::Failed(-12)); return None; }
             None => { dbg_str("[F2FS] cannot import the Linux checkpoint; not mounting\n"); return None; }
         }
     }
@@ -8850,17 +8929,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // fields are filled element-wise for the same reason: `BlockCache::new()`
     // alone is a ~16 KB temporary and `[OpenFile::empty(); MAX_OPEN_FILES]`
     // is ~55 KB.
-    // R2: the emergency spare chunk, taken now so the backstop never depends on a late allocation.
-    let spare = {
-        let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        if v.try_reserve_exact(CACHE_CHUNK * BLOCK_SIZE).is_err() {
-            dbg_str("[F2FS] cannot allocate the emergency cache chunk; not mounting\n");
-            return None;
-        }
-        v.resize(CACHE_CHUNK * BLOCK_SIZE, 0);
-        v
-    };
-    let mut uninit: Box<core::mem::MaybeUninit<MountState>> = Box::new_uninit();
+    let MountMem { state: mut uninit, ino_mod, spare, emerg: [emerg_a, emerg_b], cache } = mem;
     let state: Box<MountState> = unsafe {
         let p = uninit.as_mut_ptr();
         core::ptr::addr_of_mut!((*p).dev).write(dev_idx);
@@ -8889,8 +8958,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
         core::ptr::addr_of_mut!((*p).mag_want).write(false);
         core::ptr::addr_of_mut!((*p).unmounting).write(false);
+        core::ptr::addr_of_mut!((*p).mounting).write(true);
         let _ = mag_enabled();
-        core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
+        core::ptr::addr_of_mut!((*p).ino_mod).write(ino_mod);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
         core::ptr::addr_of_mut!((*p).req_ino).write(0);
         core::ptr::addr_of_mut!((*p).req_marked).write(false);
@@ -8900,14 +8970,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).open_paths).write(alloc::vec::Vec::new());
-        core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap()));
+        core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache));
         (*p).cache.spare = Some(spare);
         (*p).cache.dev_blocks = sb.block_count;
         if sb.feat & SB_FEAT_INODE_CHKSUM != 0 { (*p).cache.icsum = Some((sb.icsum_seed, sb.nat_blkaddr)); }
         // The emergency checkpoint's index arrays (never allocated later).
-        let ecap = (*p).cache.cap * 2;
-        let _ = (*p).dur.emerg_a.try_reserve_exact(ecap);
-        let _ = (*p).dur.emerg_b.try_reserve_exact(ecap);
+        (*p).dur.emerg_a = emerg_a;
+        (*p).dur.emerg_b = emerg_b;
         uninit.assume_init()
     };
     mounts[slot_idx] = Some(state);
@@ -8937,7 +9006,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             && ms.cp.valid_blocks <= ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
         ms.resv_replay = true;
         ms.reserved_blocks = if cp_reserved_ok { ms.cp.valid_blocks - sit_sum } else { 0 };
-        let mut recovered = durable::recover(ms, rf_start, cp_tail);
+        let mut recovered = durable::recover(ms, records, rf_start, cp_tail);
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
         // inodes without counting them): recount from the NAT, which is exact.
@@ -9001,12 +9070,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     start_pcache_thread();
     // The block registry's `/dev/<name>` (vdb, sda2, …), for /proc/mounts.
     let device_str = virtio_blk::dev_path(dev_idx);
-    fsimpl::attach(port, mount_point, read_only);
+    fsimpl::attach(room, port, mount_point, read_only);
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
-    vfs_server::register_mount(mount_point, port, device_str, "f2fs");
+    vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
+    if let Some(ms) = lock_mounts().iter_mut().flatten().find(|m| m.port == port) { ms.mounting = false; }
 
     Some(port)
 }
@@ -9177,7 +9247,7 @@ pub fn port_of_prefix(prefix: &str) -> Option<u32> {
 }
 
 /// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
-pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
+pub fn has_other_mounts(prefix: &str) -> bool { vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) }
 
 /// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
 /// independent instances over one device, so the mount is refused (EBUSY).
@@ -9192,7 +9262,7 @@ pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
     let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
     // attached to its mount point (the caller leaves the shared instance instead).
-    if ms.unmounting || !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() { return None; }
+    if ms.unmounting || ms.mounting || vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) { return None; }
     // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
@@ -9212,18 +9282,21 @@ pub fn unmount(mount_point: &str) -> bool { unmount_ex(mount_point) == Some(0) }
 /// Another mount of the volume at `mount_point` is still there (`mount_shared`), so the volume must outlive this one.
 /// Under the mount-table lock: the first of those takes over the instance (the registration moves to its mount point), so
 /// the last umount of any of them stops the volume. None = no other mount remains (the caller unmounts the volume
-/// as usual); Some(0) = this mount is gone, the volume lives on; Some(-16) = busy (the volume's root, a mount nested in it).
+/// as usual); Some(0) = this mount is gone, the volume lives on; Some(-16) = busy (the volume's root, a mount nested in it);
+/// Some(-12) = no memory to move the registration, this mount stays.
 pub fn leave_shared(mount_point: &str) -> Option<isize> {
     let mut mounts = lock_mounts();
     let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point))?;
-    let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
-    if others.is_empty() { return None; }
+    let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).into_iter().peekable();
+    if others.peek().is_none() { return None; }
+    if mounts[slot_idx].as_ref().map_or(false, |m| m.mounting) { return Some(-16); }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
         || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
         || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
         return Some(-16);
     }
+    let mut nomem = false;
     for mp in others {
         let ms = mounts[slot_idx].as_deref_mut()?;
         let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new, flags, suid| {
@@ -9231,7 +9304,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
             if flags & vfs_server::mnt::MNT_RDONLY != 0 && !ms.read_only { return false; }
             let Ok(n) = core::str::from_utf8(new) else { return false };
             let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
-            if !vfs_server::rename_mount(mount_point, n) { return false; }
+            if let Err(e) = vfs_server::rename_mount(mount_point, n) { nomem |= e == -12; return false; }
             ms.mount_prefix = n;
             // The mount that stays keeps its own flags, not those of the one that left.
             vfs_server::set_mount_nosuid(n, !suid);
@@ -9243,11 +9316,11 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
         if moved { return Some(0); }
     }
     // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
-    if vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { None } else { Some(-16) }
+    if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { Some(if nomem { -12 } else { -16 }) } else { None }
 }
 
 /// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
-/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first).
+/// mount of the volume appeared since `leave_shared` (the volume stays mounted; use that first), or the mount is still being made.
 pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     // The mount leaves the fscore registry before F2FS_MOUNTS is taken (see `fsimpl::unregister_early`). Once the lock
     // is held the mount at the prefix must still be the one that was unregistered; if it changed meanwhile (another
@@ -9260,7 +9333,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             let mut g = lock_mounts();
             match g.iter_mut().flatten().find(|m| m.mount_prefix == mount_point) {
                 Some(m) => {
-                    if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+                    if m.mounting || vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { return Some(-16); }
                     m.unmounting = true;
                     Some(m.port)
                 }
@@ -9276,7 +9349,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
-        if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() {
+        if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) {
             let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
             drop(mounts);
             if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }
@@ -9335,7 +9408,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);
             // Unregister from VFS
-            vfs_server::unregister_mount(mount_point);
+            vfs_server::unregister_mount(mount_point, ms.port);
             return Some(0);
         }
     }

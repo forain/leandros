@@ -129,7 +129,7 @@ pub fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let cred = vfs_server::cred_of(caller);
     let c = Cr { uid: cred.euid, gid: cred.egid, pid: caller };
     if msg.tag == VFS_CLOSE {
-        return match &serve { Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller), None => close(ci, arg(msg, 0) as usize, &c) };
+        return match &serve { Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller), None => { let r = close(ci, arg(msg, 0) as usize, &c); fscore::detach::kick(); r } };
     }
     if dead { return e(ENOTCONN); }
     // Without allow_other only the mounting user may touch the filesystem (root is no exception), except I/O on a descriptor
@@ -593,7 +593,7 @@ fn fast_gate(ci: usize, write: bool) -> Result<(), isize> {
     let (dead, rdonly) = {
         let mut g = CONNS.lock();
         let cn = conn_mut(&mut g, ci).ok_or(-19isize)?;
-        (cn.dead, cn.rdonly)
+        (cn.dead, cn.serve.as_ref().map_or(cn.rdonly, |s| s.is_ro()))
     };
     if dead { return Err(ENOTCONN as isize); }
     if write && rdonly { return Err(-30); }

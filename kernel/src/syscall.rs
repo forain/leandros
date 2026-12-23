@@ -187,7 +187,7 @@ const MAX_EXEC_FILES: usize = 64;
 static EXEC_FILES: spin::Mutex<[Option<ExecFileEntry>; MAX_EXEC_FILES]> =
     spin::Mutex::new([None; MAX_EXEC_FILES]);
 
-fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
+fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize> {
     // By inode first, like a private file mapping: one registry entry per
     // executable however many processes run it, and its pages shared
     // through the page cache (`mm::pagecache`) with every other mapping of
@@ -198,12 +198,12 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
         // The image's page faults read through the very handle that exec opened and checked (Linux keeps the struct file in
         // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
         let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-        let cap = mmap_file_register(port, sb, ino)?;
+        let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
         if !mmap_file_adopt(cap, port, file_id as u64) { fscore::fast::close(port, file_id as u64); }
         return Some(cap);
     }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino, MapVia { mnt, port }))
     {
         fscore::fast::close(port, file_id as u64);
         return Some(cap);
@@ -228,7 +228,7 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
         crate::serial_print_str("\n[EXEC] EXEC_FILES full: further exec images are backed by inode (MMAP_FILES)\n");
     }
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    let cap = mmap_file_register(port, sb, ino)?;
+    let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
 }
@@ -312,8 +312,19 @@ const MMAP_CAP_BASE: usize = 0x1_0000;
 // up in `MmapFiles::by_key` rather than scanning the table.
 const MAX_MMAP_FILES: usize = 1 << 20;
 
+/// Where a mapped file was opened, which its mapping keeps busy after the descriptor is closed (Linux: the VMA's `struct file`
+/// holds the mount). An inode mapped by way of two mounts has two registry entries, with one page-cache key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MapVia {
+    /// The mount the open recorded, as `vfs::ofd::mnt_of` says it; (0, 0): none, the file system's own mount.
+    pub mnt:  (u16, u32),
+    /// The mount port of the open file: another one than the inode's when an overlay maps a layer's file.
+    pub port: u32,
+}
+
 #[derive(Clone, Copy)]
 struct MmapFileEntry {
+    via:  MapVia,
     port: u32,
     sb:   u32,
     ino:  u64,
@@ -329,8 +340,8 @@ struct MmapFileEntry {
 
 struct MmapFiles {
     v:      alloc::vec::Vec<Option<MmapFileEntry>>,
-    /// (SbId, ino) -> index of its live entry.
-    by_key: alloc::collections::BTreeMap<(u32, u64), usize>,
+    /// (SbId, ino, where it was opened) -> index of its live entry.
+    by_key: alloc::collections::BTreeMap<(u32, u64, MapVia), usize>,
     /// Indexes of `None` entries, for reuse.
     free:   alloc::vec::Vec<usize>,
 }
@@ -344,10 +355,16 @@ impl MmapFiles {
     /// Clear entry `i` (its last reference went).
     fn remove(&mut self, i: usize) {
         if let Some(Some(e)) = self.v.get(i).copied() {
-            self.by_key.remove(&(e.sb, e.ino));
+            self.by_key.remove(&(e.sb, e.ino, e.via));
             self.v[i] = None;
             self.free.push(i);
         }
+    }
+    /// The live entries of an inode, one for each mount it is mapped by way of.
+    fn of_inode(&self, sb: u32, ino: u64) -> impl Iterator<Item = usize> + '_ {
+        const LO: MapVia = MapVia { mnt: (0, 0), port: 0 };
+        const HI: MapVia = MapVia { mnt: (u16::MAX, u32::MAX), port: u32::MAX };
+        self.by_key.range((sb, ino, LO)..=(sb, ino, HI)).map(|(_, &i)| i)
     }
 }
 
@@ -355,11 +372,11 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
     v: alloc::vec::Vec::new(), by_key: alloc::collections::BTreeMap::new(), free: alloc::vec::Vec::new(),
 });
 
-/// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
-pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+/// Cap for (SbId, ino) on the mount at `port`, opened by way of `via`, taking one reference (the caller's creation ref).
+pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64, via: MapVia) -> Option<usize> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
-    if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
+    if let Some(&i) = tbl.by_key.get(&(sb, ino, via)) {
         if let Some(e) = tbl.v[i].as_mut() { e.refs += 1; }
         return Some(MMAP_CAP_BASE + i);
     }
@@ -372,8 +389,8 @@ pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Optio
         }
     };
     let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
-    tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
-    tbl.by_key.insert((sb, ino), i);
+    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
+    tbl.by_key.insert((sb, ino, via), i);
     fscore::fast::pin(port, ino);
     drop(tbl);
     mm::pagecache::key_get(key);
@@ -487,13 +504,22 @@ fn exec_file_mkwrite_sleep(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite_sleep(e.port, e.ino, pgoff) >= 0
 }
 
-/// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
-fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
-    if cap < MMAP_CAP_BASE { return false; }
+/// mm hook: which of the `n` fault-around neighbours from `pgoff` on may be mapped writable now (bit 0: `pgoff`)?
+fn exec_file_wnear(cap: usize, pgoff: u64, n: usize) -> u64 {
+    if cap < MMAP_CAP_BASE { return 0; }
     let i = cap - MMAP_CAP_BASE;
-    if i >= MAX_MMAP_FILES { return false; }
-    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return false };
-    fscore::fast::page_wnear(e.port, e.ino, pgoff)
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::pages_wnear(e.port, e.ino, pgoff, n)
+}
+
+/// mm hook: cache the pages of a shared mapping's fault without copying them out (see `mm::vmm::FileFillFn`).
+fn exec_file_fill(cap: usize, offset: u64, len: usize) -> isize {
+    if cap < MMAP_CAP_BASE { return -1; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return -1; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) if e.hold == 0 => e, _ => return -1 };
+    fscore::fast::fault_fill(e.port, e.ino, len, offset).unwrap_or(-1)
 }
 
 /// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
@@ -512,20 +538,37 @@ fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().f
 /// mapping of a file opened for writing, a deleted file still in use. Linux refuses to remount it read-only then
 /// (`sb_prepare_remount_readonly`). Takes address spaces: no filesystem lock held.
 fn f2fs_has_writers(port: u32) -> bool {
-    if fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) { return true; }
+    fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) || mapped_for_write(|e| e.port == port) || f2fs_server::has_held_orphans(port)
+}
+
+/// Is a file whose registry entry `sel` accepts mapped shared from a descriptor that could write? Takes address spaces.
+fn mapped_for_write(sel: impl Fn(&MmapFileEntry) -> bool) -> bool {
     let mut caps: Vec<usize> = Vec::new();
     {
         let tbl = MMAP_FILES.lock();
-        let n = tbl.v.iter().flatten().filter(|e| e.port == port).count();
+        let n = tbl.v.iter().flatten().filter(|e| sel(e)).count();
         if caps.try_reserve_exact(n).is_err() { return true; } // cannot tell: as if there were one
-        caps.extend(tbl.v.iter().enumerate().filter(|(_, e)| e.map_or(false, |e| e.port == port)).map(|(i, _)| MMAP_CAP_BASE + i));
+        caps.extend(tbl.v.iter().enumerate().filter(|(_, e)| e.as_ref().map_or(false, &sel)).map(|(i, _)| MMAP_CAP_BASE + i));
     }
-    sched::shared_may_write_all(&caps) > 0 || f2fs_server::has_held_orphans(port)
+    sched::shared_may_write_all(&caps) > 0
 }
 
-/// True when a live mapping (or one being set up) still names a file of the mount on `port`.
+/// True when a live mapping (or one being set up) still names a file of the mount on `port`, or one an overlay on `port` opened.
 pub(crate) fn mmap_files_on_port(port: u32) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port || e.via.port == port)
+}
+
+/// Is a file mapped that was opened through mount `mnt` of namespace `ns` (`vfs::ofd::mnt_of`), its descriptor closed or not?
+/// Takes address spaces: no filesystem lock held.
+pub(crate) fn mapped_through(ns: u16, mnt: u32) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
+}
+/// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
+fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
+
+/// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
+fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
 }
 
 pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
@@ -603,13 +646,25 @@ fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
 }
 
-/// The registered cap of inode (port, ino) with a reference taken, if
-/// anything maps it (`mmap_file_ref(cap, false)` releases it).
+/// A registered cap of inode (sb, ino) with a reference taken, if
+/// anything maps it (`mmap_file_ref(cap, false)` releases it). There may be more of them: see [`mmap_zap`].
 fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     let mut tbl = MMAP_FILES.lock();
-    let i = *tbl.by_key.get(&(sb.0, ino))?;
+    let i = tbl.of_inode(sb.0, ino).next()?;
     tbl.v.get_mut(i)?.as_mut()?.refs += 1;
     Some(MMAP_CAP_BASE + i)
+}
+
+/// The file behind `cap` ([`mmap_cap_get`]) lost its bytes from `from` on: no mapping of it keeps such a page.
+fn mmap_zap(cap: usize, from: u64) {
+    let more = {
+        let tbl = MMAP_FILES.lock();
+        tbl[cap - MMAP_CAP_BASE].filter(|e| tbl.of_inode(e.sb, e.ino).nth(1).is_some()).map(|e| e.key)
+    };
+    match more {
+        Some(key) => sched::zap_backing_key_all(key, from, u64::MAX),
+        None => sched::zap_backing_all(cap, 0, from, u64::MAX),
+    };
 }
 
 /// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
@@ -634,6 +689,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
+    mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -3125,17 +3181,20 @@ fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usiz
     false
 }
 
-/// What mprotect may never give a new mapping, because of the file and how it was opened.
+/// What mprotect may never give a new mapping, because of the file and how it was opened; and the mount it was opened through.
 #[derive(Clone, Copy)]
 struct MmapBars {
     exec: bool,
     write: bool,
     /// A shared mapping of a file that may be written: the state of the seals it was checked against (`vfs::seal_seq`).
     seal: Option<u32>,
+    /// The mount of a tmpfs file, which is not in its record.
+    via: u64,
 }
 impl MmapBars {
     fn sealed_since(self) -> bool { self.seal.map_or(false, |s| !vfs::seal_seq_is(s)) }
     fn set(self, as_: &mut mm::vmm::AddressSpace, at: usize, len: usize) -> bool {
+        if self.via != 0 { as_.set_via(at, self.via); }
         (!self.exec || as_.mark_noexec_mount(at, len)) && (!self.write || as_.mark_nomaywrite(at, len))
     }
 }
@@ -3232,7 +3291,11 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let shared = flags & 0x01 != 0 && !file.is_none();
     let seal = if shared && file.is_file() && file.open_flags() & 3 != 0 { Some(vfs::seal_seq()) } else { None };
     let write = shared && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind())));
-    let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal } };
+    let via = match file.kind() {
+        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, via_word),
+        _ => 0,
+    };
+    let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
     if r == -12 && bars.sealed_since() { return MMAP_AGAIN; }
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
@@ -3847,11 +3910,17 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some(Err(e)) => return e,
                 None => {}
             }
+            let mnt = match file.mnt().or_else(|| vfs::fd_mnt(pid, fd)) {
+                // A record without a mount of its own: the file system's first one, as `ofd::writer_on_first` takes it.
+                Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
+                m => m.unwrap_or((0, 0)),
+            };
+            let via = MapVia { mnt, port };
             let (port, cap_src) = match tgt {
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
                 None => (port, fscore::fast::ino_of(port, file_id as u64)),
             };
-            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino, via))
             {
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
@@ -5444,7 +5513,7 @@ fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isiz
     for cap in mapped.into_iter().flatten() {
         if r == 0 {
             let from = (length as u64).saturating_add(4095) & !4095;
-            sched::zap_backing_all(cap, 0, from, u64::MAX);
+            mmap_zap(cap, from);
         }
         mmap_file_ref(cap, false);
     }
@@ -7264,10 +7333,11 @@ fn held_inode_perm(p: &mut ExecProbe, pid: u32) -> isize {
 }
 /// Host path of the held file (VFS_FD_PATH through the private table): where the open actually landed, symlinks
 /// resolved.
-fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
+fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> { open_host_path(p.key, p.fd) }
+fn open_host_path(key: u32, fd: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut out = try_zeroed(HOST_PATH_MAX)?;
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[p.fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, p.key));
+    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
+    let n = vfs_reply_val(&vfs::handle(&msg, key));
     if n <= 0 || n as usize > HOST_PATH_MAX || out[0] != b'/' { return None; }
     out.truncate(n as usize);
     Some(out)
@@ -7291,6 +7361,15 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
     let nosuid = nosuid || matches!(rec, Some((u16::MAX, m, _)) if vfs::alias::is_gen(m) && !vfs::alias::honours_suid(m))
         || held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
     (noexec || held_on_noexec(p, kp), nosuid)
+}
+/// The mount of a program image for [`MapVia`]: what the open of `fd` of table `key` recorded, else what the path `kp` says.
+fn exec_mnt(key: u32, fd: usize, kp: &KPath) -> (u16, u32) {
+    if let Some(m) = vfs::fd_mnt_rec(key, fd) { return if m.1 == vfs::MNT_GONE.1 { (0, 0) } else { (m.0, m.1) }; }
+    match kp.mnt0 {
+        Some((id, _)) if vfs::alias::is_gen(id) && open_host_path(key, fd).map_or(false, |h| vfs::alias::holds_landed(id, kp.bytes(), &h)) => (u16::MAX, id),
+        None if kp.mnt_id != 0 => (sched::current_mntns(), kp.mnt_id),
+        _ => (0, 0),
+    }
 }
 /// MS_NOEXEC of the mount `kp` lies in: a bind mount or a further mount of a volume has its own answer.
 fn kpath_noexec(kp: &KPath) -> bool {
@@ -7575,12 +7654,12 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
 /// private-mmap registry cap (one reference, the caller's) naming its inode.
 /// None when its mount cannot do that (or the registry is full): the caller
 /// falls back to the eager loader.
-fn interp_lazy(p: &ExecProbe) -> Option<(usize, alloc::vec::Vec<u8>)> {
+fn interp_lazy(p: &ExecProbe, kp: &KPath) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
     if !exec_lazy_ok(port, file_id as u64) { return None; }
     let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    let cap = mmap_file_register(port, sb, ino)?;
+    let cap = mmap_file_register(port, sb, ino, MapVia { mnt: exec_mnt(p.key, p.fd, kp), port })?;
     // A remote file's mappings need an open handle of their own.
     if fscore::fast::remote(port) && !mmap_file_hold(cap, port, file_id as u64, p.pid, 0, false) { mmap_file_ref(cap, false); return None; }
     Some((cap, hdr))
@@ -7880,8 +7959,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     } else { None };
     if let Some((key, fd, hdr)) = main_hdr {
         // The private table is only ours: the steal cannot see another file.
+        let mnt = exec_mnt(key, fd, &kpath);
         match vfs::steal_mounted_file(key, fd) {
-            Some((port, file_id)) => match exec_file_register(port, file_id) {
+            Some((port, file_id)) => match exec_file_register(port, file_id, mnt) {
                 Some(cap) => {
                     file_name_note(cap, kpath.bytes());
                     exec_cap = cap;
@@ -8104,7 +8184,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             }
         };
         nodump |= ip.unreadable;
-        if let Some((icap, ihdr)) = interp_lazy(&ip) {
+        if let Some((icap, ihdr)) = interp_lazy(&ip, &interp_kp) {
             let r = elf::load_lazy(&ihdr, &mut new_as, icap, INTERP_BASE);
             mmap_file_ref(icap, false); // the VMAs hold their own references
             match r {
@@ -10655,7 +10735,7 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     if fd >= 0 && flags & O_TRUNC != 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(pid, fd as usize) {
             for cap in mmap_caps_get(port, file_id as u64).into_iter().flatten() {
-                sched::zap_backing_all(cap, 0, 0, u64::MAX);
+                mmap_zap(cap, 0);
                 mmap_file_ref(cap, false);
             }
         }
@@ -11686,12 +11766,18 @@ fn do_mount(
             if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
         };
         if flags & 4096 != 0 && vfs::alias::is_mountpoint(alias_mp) {
-            vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
+            let fl = ns0_remount_flags(alias_mp, flags);
+            if let Some(id) = vfs::alias::id_at(alias_mp).filter(|&id| fl & vfs::mnt::MNT_RDONLY != 0 && vfs::alias::flags_by_id(id).map_or(false, |f| f & vfs::mnt::MNT_RDONLY == 0)) {
+                if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
+            }
+            vfs::alias::set_flags(alias_mp, fl);
             return 0;
         }
         // The same on the mount point of a file system: read-only is then a matter of this mount.
         if flags & 4096 != 0 {
             let Some(e) = vfs::mount_at_prefix(t) else { return -22 };
+            let writers = || vfs::ofd::writer_on_first(e.port) || mapped_for_write(|m| m.via == MapVia { mnt: (0, 0), port: e.port });
+            if flags & MS_RDONLY != 0 && !e.mnt_ro && !mount_to_ro(&writers, &|ro| vfs::set_mount_ro(e.prefix, ro)) { return -16; }
             set_mount_flags(e.prefix, flags);
             vfs::set_mount_own(e.prefix, Some(flags & MS_RDONLY != 0), flags & vfs::MS_NOSYMFOLLOW != 0);
             return 0;
@@ -11881,6 +11967,41 @@ pub(crate) struct MountCall<'a> {
     ex: &'a MountExtra,
 }
 
+/// The built-in tmpfs trees that are memfs instances (`tmpfs.builtin=`): mount point and superblock. Written once, at boot.
+static BUILTIN_TMPFS: spin::Once<Vec<(&'static [u8], u32)>> = spin::Once::new();
+
+/// Is the instance made at boot still what is mounted at `mp`? (After umount and mount it is a tmpfs like any other.)
+fn builtin_tmpfs_at(mp: &[u8]) -> bool {
+    BUILTIN_TMPFS.get().map_or(false, |v| v.iter().any(|&(m, sb)| m == mp && vfs::alias::tmpfs_sb_at(mp).map_or(false, |x| x.0 == sb)))
+}
+
+/// Put a memfs instance on each built-in tmpfs tree `tmpfs.builtin=` names, before any program runs. A tree whose instance
+/// cannot be made stays on the VFS pool. Returns the trees that were replaced.
+pub(crate) fn mount_builtin_tmpfs() -> usize {
+    let want = memfs_server::builtin();
+    if want == 0 { return 0; }
+    let trees: [(u32, &'static [u8], u16, &[(&[u8], u32)]); 3] = [
+        (memfs_server::BUILTIN_TMP, b"/tmp", 0o1777, &[]),
+        (memfs_server::BUILTIN_SHM, b"/dev/shm", 0o1777, &[]),
+        (memfs_server::BUILTIN_RUN, b"/run", 0o755, &[(b"user", 0o755), (b"user/0", 0o700)]),
+    ];
+    let mut done = Vec::new();
+    for (bit, mp, mode, dirs) in trees {
+        if want & bit == 0 { continue; }
+        let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
+        let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
+        vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
+        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, false, false, false, false) == 0
+            && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
+        { done.push((mp, sb)); }
+        vfs::mnt::sb_put(sb);
+    }
+    let n = done.len();
+    if n != 0 { vfs::set_tmpfs_replaced(); }
+    BUILTIN_TMPFS.call_once(|| done);
+    n
+}
+
 /// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nosuid/nodev/noexec
 /// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
 pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
@@ -11890,6 +12011,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     // alias holds the reference that keeps it alive; umount frees it.
     let mp = target_path.ns_bytes();
     if mp == b"/" { return -16; } // EBUSY
+    if builtin_tmpfs_at(mp) { vfs::alias::set_flags(mp, (flags & 0x0e) as u8); return 0; }
     match kpath_is_dir(target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
@@ -12173,10 +12295,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let ro = !has_upper || c.flags & 1 != 0;
     #[cfg(feature = "drv-overlay-fs")]
     let (ty, built) = {
-        let built = match work {
-            Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
-            _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
-        };
+        let built = overlay_server::OvlFs::new_for(layers, has_upper, userxattr, cx, work, want_ro);
         let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
         fs.set_redirect(o.redirect_on, o.redirect_follow);
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
@@ -12190,7 +12309,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     #[cfg(feature = "mod-overlay-fs")]
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     #[cfg(feature = "mod-overlay-fs")]
-    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
+    let token = ovl_stage_put(layers, work, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
     #[cfg(feature = "mod-overlay-fs")]
     let make = |_port: u32| {
         let Some(fst) = ty.def().module.clone() else { return Err(-22) };
@@ -12331,8 +12450,8 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     ovl_prune_stale();
     let t = target.trim_end_matches('/');
     // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
-    let port = OVL_MOUNTS.lock().iter().find(|m| m.0 == t).map(|m| m.1)?;
-    let r = crate::fstype::umount_serve(target, flags)?;
+    let port = OVL_MOUNTS.lock().iter().rev().find(|m| m.0 == t).map(|m| m.1)?;
+    let r = crate::fstype::umount_serve_port(target, port, flags)?;
     if r == 0 {
         // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
         // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
@@ -12760,7 +12879,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
         None => 0,
         Some(ro) if mns != 0 => {
             let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
-            match vfs::mnt::setattr(mns, &target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
+            ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
         }
         Some(ro) => {
             let t = core::str::from_utf8(&target).unwrap_or("");
@@ -12932,11 +13051,38 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            ns_setattr(ns, Err(id), set, clr, prop, rec)
         }
         Some(Err(e)) => e,
         None => -9,
     }
+}
+
+/// Make a mount that is read-write read-only with `set(true)`: false, and nothing changed, while `writers` are on it (Linux
+/// `mnt_hold_writers`). Asked again once it is read-only: a file opened in between is found then. (An open that passed the
+/// check of the flag before and has no descriptor yet is not.)
+fn mount_to_ro(writers: &dyn Fn() -> bool, set: &dyn Fn(bool)) -> bool {
+    if writers() { return false; }
+    set(true);
+    if writers() { set(false); return false; }
+    true
+}
+
+/// Is a file open for writing, or mapped shared and writable, that was opened through mount `id` of namespace `ns` (u16::MAX: a
+/// bind or alias mount of the first one)?
+fn mnt_has_writers(ns: u16, id: u32) -> bool {
+    vfs::ofd::writer_through(ns, id) || mapped_for_write(|m| m.via.mnt == (ns, id)) || sched::mapped_via(via_word((ns, id)), true)
+}
+
+/// Change the flags and the propagation of a mount of namespace `ns`, named by its path or its id (`rec`: and of those below).
+/// EBUSY, with nothing changed, when that makes a mount read-only that has a file open for writing.
+fn ns_setattr(ns: sched::ns::NsId, at: Result<&[u8], u32>, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
+    const RO: u8 = vfs::mnt::MNT_RDONLY;
+    let ids = if set & RO != 0 { vfs::mnt::to_rdonly(ns, at, rec) } else { Vec::new() };
+    let ro = |on: bool| for &id in &ids { let _ = vfs::mnt::setattr_id(ns, id, if on { RO } else { 0 }, if on { 0 } else { RO }, 0, false); };
+    if !ids.is_empty() && !mount_to_ro(&|| ids.iter().any(|&id| mnt_has_writers(ns, id)), &ro) { return -16; }
+    let r = match at { Ok(path) => vfs::mnt::setattr(ns, path, set, clr, prop, rec), Err(id) => vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) };
+    match r { Ok(()) => 0, Err(e) => { ro(false); e as isize } }
 }
 
 fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize, size: usize) -> isize {
@@ -12990,7 +13136,7 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
         Err(e) => return e,
     };
     if vfs::mnt::is_sb_path(&path) { return -2; }
-    match vfs::mnt::setattr(ns, &path, set, clr, prop as usize, flags & AT_RECURSIVE != 0) { Ok(()) => 0, Err(e) => e as isize }
+    ns_setattr(ns, Ok(&path[..]), set, clr, prop as usize, flags & AT_RECURSIVE != 0)
 }
 
 /// stat(2) the backing file of `kp`: Ok(is_dir).
@@ -13021,13 +13167,13 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
         // tmpfs on the fscore traits, behind a hidden superblock root: each mount-namespace copy keeps its instance.
         let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
         let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
-        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)).map_err(|e| e as isize)?;
         let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0, flags & 8 != 0);
         if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
         return Ok((sb, root));
     }
     let mode = o.mode.unwrap_or(0o1777);
-    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
+    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy)).map_err(|e| e as isize)?;
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {
         Ok(r) => r,
         Err(e) => { vfs::mnt::sb_put(sb); return Err(e as isize); }
@@ -13061,7 +13207,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
         let (set, clr) = vfs::ms_set_clear(flags);
-        return match vfs::mnt::setattr(mns, &target, set, clr, 0, flags & MS_REC != 0) { Ok(()) => 0, Err(e) => e as isize };
+        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
     }
     if flags & (MS_REMOUNT | MS_MOVE) != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
     let target = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
@@ -13155,10 +13301,18 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
-    // The last mount of a memfs instance is busy while one of its files is open or mapped, or a task's cwd is inside.
-    if flags & (MNT_FORCE | MNT_DETACH) == 0 {
-        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, target.ns_bytes()) {
-            if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
+    // Any mount is busy while a file opened through it is open or mapped, and while a task of this namespace has its cwd or
+    // root inside.
+    if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
+        umount_force_begin(&target, true);
+    }
+    if flags & MNT_DETACH == 0 {
+        let t = target.ns_bytes();
+        if let Some(id) = vfs::mnt::umountable_at(mns, t) {
+            if vfs::ofd::opened_through(mns, id) || mapped_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id)) { return -16; }
+        }
+        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
+            if local == 1 && memfs_server::sb_busy(sb) { return -16; }
         }
     }
     match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
@@ -13204,35 +13358,48 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     r
 }
 
+/// Has a task of namespace `mns` its cwd or root in the mount at `at`, `made` as in `sched::cwd_or_root_in`? Not asked for "/", which
+/// every task is below.
+pub(crate) fn cwd_or_root_in(at: &[u8], mns: sched::ns::NsId, made: u64) -> bool {
+    let at = at.strip_suffix(b"/").unwrap_or(at);
+    !at.is_empty() && sched::cwd_or_root_in(at, mns, made)
+}
+
+/// MNT_FORCE, before any check whether the mount is busy: the file system of the mount at `target` ends the calls that wait for
+/// its server, whichever of its mounts that is (Linux `umount_begin` of the superblock). `other`: `target` is a bind mount or a
+/// namespace's copy, so its backing path may lie anywhere in the file system; else it must be the mount point of one.
+fn umount_force_begin(target: &KPath, other: bool) {
+    let b = target.bytes();
+    if let Some((port, plen)) = vfs::route_port_of(b) {
+        if other || plen == b.len() { crate::fstype::umount_begin(port); }
+    }
+}
+
 fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     let mns = sched::current_mntns();
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
     let target_path = match resolve_user_path(target_ptr) { Ok(p) => p, Err(e) => return e };
-    // A tmpfs (memfs) instance's last mount is busy while a file of it is open or mapped, or a task's cwd is inside
-    // (MNT_DETACH / MNT_FORCE skip the check).
-    if umount_flags & 3 == 0 {
-        if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
-            if refs <= 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target_path.ns_bytes())) { return -16; }
+    // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
+    // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
+    let lazy = umount_flags & 2 != 0;
+    if umount_flags & 1 != 0 { umount_force_begin(&target_path, vfs::alias::is_mountpoint(target_path.ns_bytes())); }
+    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped,
+    // and while a task's cwd or root is inside.
+    if !lazy {
+        if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
+            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return -16; }
         }
     }
+    if !lazy && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
-    if umount_flags & 3 == 0 {
+    if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
                 return -16;
             }
         }
-    }
-    // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
-    // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
-    if umount_flags & 3 == 0 && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
-        let t = target_path.ns_bytes();
-        let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
-        if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
-        // Files opened through this mount (the whole volume's are not its business). Mappings carry no mount: not seen.
-        if vfs::alias::opened_at(t) != 0 { return -16; }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
@@ -13254,7 +13421,8 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
     let t = target_str.trim_end_matches('/');
     if !memfs_server::is_mounted(t) { return None; }
-    let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
+    if umount_flags & 2 == 0 && vfs::mount_at_prefix(t).is_some_and(|e| cwd_or_root_in(t.as_bytes(), sched::current_mntns(), e.made)) { return Some(-16); }
+    let r = memfs_server::unmount(t, umount_flags & 2 != 0);
     if r == 0 {
         vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
         if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
@@ -13263,24 +13431,58 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
 }
 
 #[cfg(feature = "drv-fuse-fs")]
+pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    if flags.unwrap_or(0) & 4096 != 0 { return Some(0); } // remount,bind means the one mount (see `remount_serve`)
+    if ro { drain_map_holds(); } // handles of files that are unmapped by now are no writers
+    Some(fuse_server::remount(port, ro))
+}
+
+/// A lazily unmounted mount of the built-in FUSE server.
+#[cfg(feature = "drv-fuse-fs")]
+struct FuseDetached(fuse_server::Gone);
+#[cfg(feature = "drv-fuse-fs")]
+impl fscore::detach::Detached for FuseDetached {
+    fn port(&self) -> u32 { self.0.port }
+    fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
+    fn finalize(&self) {
+        // What is written may wait for the daemon: not in the task that reaps for everybody.
+        let g = self.0;
+        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || g.finish())) { g.finish(); }
+    }
+}
+
+#[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
-    if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
+    let Some(e) = vfs::mount_at_prefix(target_str).filter(|e| e.fstype.starts_with("fuse")) else { return None };
     // The handles unmapped files kept open count as open files: release them first.
-    if umount_flags & 3 == 0 { drain_map_holds(); }
-    // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 1 != 0, umount_flags & 2 != 0, &crate::fstype::spawn_unmount);
+    if umount_flags & 2 == 0 {
+        if cwd_or_root_in(target_str.as_bytes(), sched::current_mntns(), e.made) { return Some(-16); }
+        drain_map_holds();
+    }
+    // MNT_FORCE ended the connection already (`fuse_server::umount_begin`); it does not take away a mount in use.
+    let (gone, later) = match fuse_server::unmount(target_str, umount_flags & 2 != 0) { Ok(g) => g, Err(e) => return Some(e as isize) };
+    // Lazy: files and mappings keep the file system until the last one goes, and what is written may take the daemon a while.
+    let d = FuseDetached(gone);
+    if umount_flags & 2 != 0 && (later || fscore::detach::Detached::busy(&d)) {
+        fscore::detach::register(alloc::sync::Arc::new(d));
+        crate::fsdetach::start_reaper();
+        crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+    } else { gone.finish(); }
+    let r = 0;
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
 }
 
-/// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
+/// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+/// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
+/// dirty pages cannot be written any more.
 pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
     let port = f2fs_server::port_of_prefix(target_str)?;
     let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
-    let plain = !force && !detach;
+    let plain = !detach;
     // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
     // goes away, and only a cwd or root below THIS mount point or a file opened through it makes that busy.
     let left = || if let Some(p) = vfs::mount_prefix_by_port(port) {
@@ -13290,11 +13492,12 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
-            if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
+            if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
             // Open files record the further mount they were opened through; the rest came through this one. Program
             // images record none: not counted. The further mounts first: a close in between then only hides a file.
-            let others = vfs::alias::opened_through_f2fs_mounts_of(target_str.as_bytes()) + exec_files_on_port(port);
-            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others { return Some(-16); }
+            let further = vfs::alias::f2fs_ids_of(target_str.as_bytes());
+            let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
+            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
         }
         if let Some(r) = f2fs_server::leave_shared(target_str) {
             if r == 0 { left(); }
@@ -13306,15 +13509,15 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
         let mns = sched::current_mntns();
         fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
-            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+            || sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port))
     };
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
-    if detach && !force && target_str != "/" {
+    if detach && target_str != "/" {
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
-            && crate::fsdetach::detach_f2fs(target_str, port) {
+            && crate::fsdetach::detach_f2fs(target_str, port, force) {
             vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
@@ -14261,7 +14464,8 @@ fn utimens_resolve(sec: i64, nsec: i64, now: (i64, i64)) -> Result<(i64, i64, bo
 /// Send a resolved `VFS_UTIMENS`/`VFS_LUTIMENS`/`VFS_FUTIMENS`.
 fn utimens_send(tag: u64, target: u64, at: (i64, i64, bool), mt: (i64, i64, bool)) -> isize {
     let mut flags = 0u64;
-    if at.2 || mt.2 { flags |= vfs::UTIMENS_EXPLICIT; }
+    // Write permission is enough for "both now" only: one time left alone counts as chosen (Linux ATTR_TIMES_SET).
+    if at.2 || mt.2 || at.1 == vfs::UTIME_OMIT || mt.1 == vfs::UTIME_OMIT { flags |= vfs::UTIMENS_EXPLICIT; }
     let pid = current_pid();
     let msg = make_vfs_msg(tag, &[target, at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64, flags]);
     if tag == vfs::VFS_FUTIMENS { return on_file(target as usize, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
@@ -14688,11 +14892,15 @@ fn sys_linkat(
     const AT_SYMLINK_FOLLOW: usize = 0x400;
     const AT_EMPTY_PATH: usize = 0x1000;
     // linkat(fd, "", .., AT_EMPTY_PATH) and linkat(AT_FDCWD, "/proc/self/fd/N", .., AT_SYMLINK_FOLLOW) name the open file
-    // itself (the way an O_TMPFILE descriptor gets its name).
-    let mut bare = false;
+    // itself (the way an O_TMPFILE descriptor gets its name). `/proc/<pid>/fd/N` of another process does too, for a caller
+    // that may look into that process.
+    let (mut bare, mut of) = (false, None);
     let by_fd: Option<usize> = match copy_user_path(oldpath_ptr) {
         Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => { bare = true; Some(olddirfd as u32 as usize) }
-        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
+        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_any_fd(&raw) {
+            Some((pid, fd, b"")) => { if sched::tgid_of(pid) != sched::current_tgid() { of = Some(pid); } Some(fd) }
+            _ => None,
+        },
         _ => None,
     };
     let new = |old: &KPath, src: u64, file: Option<&vfs::FileRef>| {
@@ -14710,7 +14918,11 @@ fn sys_linkat(
     // has now: it may be renamed meanwhile, so an answer that there is none is asked for again.
     let mut r = -2;
     for _ in 0..8 {
-        let (file, at) = FdPlace::held(fd);
+        let (file, at) = match of {
+            None => FdPlace::held(fd),
+            Some(pid) if sched::exists_probe(pid) != 0 => return -2,
+            Some(pid) => match proc_linked(pid, || Ok(FdPlace::held_of(pid, fd))) { Ok(f) if f.1.kind.is_some() => f, Ok(_) => return -2, Err(e) => return e },
+        };
         let own = matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }));
         r = match KPath::of_file(&at) { Ok(old) => new(&old, if own { fd as u64 + 1 } else { 0 }, Some(&file).filter(|_| own)), Err(e) => e };
         if r != -2 || !own { break; }
@@ -16037,6 +16249,12 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isi
 /// the caller's own descriptor table only (`self`, `thread-self` or a pid of
 /// the calling thread group).
 fn proc_own_fd(p: &[u8]) -> Option<(usize, &[u8])> {
+    let (pid, fd, below) = proc_any_fd(p)?;
+    (sched::tgid_of(pid) == sched::current_tgid()).then_some((fd, below))
+}
+
+/// `/proc/<pid>/fd/N[/rest]` of any process → (pid, N, rest). The caller checks that it may look there.
+fn proc_any_fd(p: &[u8]) -> Option<(u32, usize, &[u8])> {
     let (pid, rest) = proc_magic(p, b"fd")?;
     let rest = rest.strip_prefix(b"/")?;
     let (num, below) = match rest.iter().position(|&b| b == b'/') {
@@ -16044,10 +16262,9 @@ fn proc_own_fd(p: &[u8]) -> Option<(usize, &[u8])> {
         None => (rest, &b""[..]),
     };
     if num.is_empty() || num.len() >= 10 || !num.iter().all(|d| d.is_ascii_digit()) { return None; }
-    if sched::tgid_of(pid) != sched::current_tgid() { return None; }
     let mut fd = 0usize;
     for &d in num { fd = fd * 10 + (d - b'0') as usize; }
-    Some((fd, below))
+    Some((pid, fd, below))
 }
 
 /// A host-absolute (backing) path as the calling task sees it: alias mounts
@@ -16236,7 +16453,18 @@ impl FdPlace {
         // Descriptors the VFS does not own at all (sockets, epoll) would be
         // misinterpreted as VFS fd numbers — reject them up front.
         if fd >= net_server::SOCK_FD_BASE { return (vfs::FileRef::none(), FdPlace { fd, kind: None, host: None, mnt: None }); }
-        let (file, mnt) = vfs::fd_ref_mnt(current_pid(), fd);
+        FdPlace::at(fd, vfs::fd_ref_mnt(current_pid(), fd))
+    }
+
+    /// The same of a descriptor of process `pid`, for a caller with the rights to look into it.
+    fn held_of(pid: u32, fd: usize) -> (vfs::FileRef, FdPlace) {
+        if fd >= net_server::SOCK_FD_BASE { return (vfs::FileRef::none(), FdPlace { fd, kind: None, host: None, mnt: None }); }
+        let (file, mnt) = vfs::fd_ref_held(pid, fd);
+        if file.is_none() { return (file, FdPlace { fd, kind: None, host: None, mnt: None }); }
+        FdPlace::at(fd, (file, mnt))
+    }
+
+    fn at(fd: usize, (file, mnt): (vfs::FileRef, Option<vfs::MntRec>)) -> (vfs::FileRef, FdPlace) {
         let host = FdPlace::host_of(fd, &file);
         let kind = file.kind();
         (file, FdPlace { fd, kind, host, mnt })

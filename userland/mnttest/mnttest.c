@@ -1490,7 +1490,7 @@ static void devpts_copies(void) {
     }
     char c;
     read(up[0], &c, 1);
-    int ur = umount(d);
+    int ur = umount2(d, MNT_DETACH); /* m0 is open: a plain umount is EBUSY, as on Linux */
     int m2 = -1, mr = mount("none", d, "devpts", 0, "ptmxmode=0666");
     int n2 = (mr == 0) ? dpts_open(d, &m2) : -1;
     write(dn[1], "g", 1);

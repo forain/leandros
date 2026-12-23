@@ -150,7 +150,9 @@ mount option `fscore=0|1` per mount.
   (writes what stayed dirty for a 5 s round, at most `MAX_BACKGROUND` batches per connection at a time), sync(2) (so
   also suspend and shutdown; it waits for room to send, at most a second without progress), msync(MS_ASYNC),
   `drop_caches`, RELEASE. Memory reclaim never writes FUSE pages. `umount -f` aborts the connection and loses what was not
-  written, `umount -l` leaves the rest to a thread that waits for the daemon or its end. READs and WRITEs of a range wait
+  written, but a mount in use stays (EBUSY) as with a plain umount;
+  `umount -l` takes the mount out of the tree, open files and mappings go on working, and when the last one is gone a thread
+  writes the rest, waits for the daemon or its end, and ends the connection. READs and WRITEs of a range wait
   for a `late` WRITE of it. A mount may have 1 % of the dirty limit, at least 4 MiB, in dirty pages
   (`filemap::remote_dirty_max`): write(2) and the first store to a page of a mapping send pages and wait above that.
   Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
