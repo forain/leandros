@@ -274,6 +274,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/idmaptest" userland/idmaptest/idmaptest.c
     echo "[userland] Building cgtest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/cgtest" userland/cgtest/cgtest.c
+    echo "[userland] Building clocktest (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/clocktest" userland/clocktest/clocktest.c
     echo "[userland] Building serrx (clang $ZT)..."
     "$CCT" -Os -s -Wall -o "${OUT}/serrx" userland/serrx/serrx.c
 else

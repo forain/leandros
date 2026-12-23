@@ -269,6 +269,8 @@ struct ExitRecord {
     /// The process's start time: `/proc/<pid>` identity (`process_start_ns`) must not change when the task leaves the run queue,
     /// or its synth directory is taken for a reused pid's and retired while the zombie is still there.
     start_ns: u64,
+    /// The process's own `(cpu_ns, sys_ns)`, without the children it waited for (`process_clock`).
+    own_cpu: (u64, u64),
 }
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
@@ -534,7 +536,8 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
     let (exit_signal, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0), |t| (t.exit_signal, t.sid, t.start_ns));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false, start_ns });
+    let own_cpu = rq.find_pid(pid).map_or((0, 0), |t| (acct.cpu_ns.saturating_sub(t.c_cpu_ns), acct.sys_ns.saturating_sub(t.c_sys_ns)));
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false, start_ns, own_cpu });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -6386,8 +6389,29 @@ pub fn cpu_steal_ns(cpu: usize) -> u64 { unsafe { arch_steal_ns(cpu) } }
 
 /// `(cpu_ns, sys_ns)` of every live task of a thread group, summed (see
 /// `process_cpu_ns`; `sys_ns` is the in-syscall part, `sysacct`).
-pub fn process_cpu_sys_ns(tgid: Pid) -> (u64, u64) {
+pub fn process_cpu_sys_ns(tgid: Pid) -> (u64, u64) { group_cpu_sys(&RUN_QUEUE.lock(), tgid) }
+
+/// `process_cpu_sys_ns` for a pid that may name no process: None then, and for a thread that is not a group's leader.
+/// A zombie nobody has waited for keeps its times, as on Linux.
+pub fn process_clock(tgid: Pid) -> Option<(u64, u64)> {
     let rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid(tgid) { return if t.tgid == tgid { Some(group_cpu_sys(&rq, tgid)) } else { None }; }
+    drop(rq);
+    let mut hit = None;
+    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed { hit = Some(e.own_cpu); true } else { false } });
+    hit
+}
+
+/// CPU nanoseconds of thread `tid` if it is one of group `tgid`: all of them up to now, like `thread_cpu_ns`, or
+/// (`user`) those spent in user mode, up to its last switch.
+pub fn thread_clock(tid: Pid, tgid: Pid, user: bool) -> Option<u64> {
+    let rq = RUN_QUEUE.lock();
+    let t = rq.find_pid(tid).filter(|t| t.tgid == tgid && t.slot != slot::NO_SLOT)?;
+    if user { return Some(t.cpu_ns().saturating_sub(t.sys_ns())); }
+    Some(slot::cpu_ns_live(t.slot as usize, unsafe { arch_monotonic_ns() }, |c| unsafe { arch_steal_ns(c) }))
+}
+
+fn group_cpu_sys(rq: &runqueue::RunQueue, tgid: Pid) -> (u64, u64) {
     // Threads already reaped are kept on the leader (`exit_acct`).
     let (mut c, mut s) = rq.find_pid(tgid).map_or((0, 0), |l| (l.dead_cpu_ns, l.dead_sys_ns));
     for i in rq.live_slots() {

@@ -106,13 +106,15 @@ const NSLOTS:    usize = MAX_TIMERS + 3;
 /// `monotonic_ns` — CLOCK_MONOTONIC/BOOTTIME, and CLOCK_REALTIME (a relative
 /// arm runs on the monotonic clock as on Linux; an absolute one is translated
 /// and follows clock steps, see `PosixTimer::abs_rt`).
-const CK_MONO:   u8 = 0;
+pub const CK_MONO:   u8 = 0;
 /// The process's CPU time, user + system (CLOCK_PROCESS_CPUTIME_ID, ITIMER_PROF).
-const CK_PROF:   u8 = 1;
+pub const CK_PROF:   u8 = 1;
 /// The process's user CPU time (ITIMER_VIRTUAL).
-const CK_VIRT:   u8 = 2;
+pub const CK_VIRT:   u8 = 2;
 /// One thread's CPU time (CLOCK_THREAD_CPUTIME_ID: the creating thread's).
-const CK_THREAD: u8 = 3;
+pub const CK_THREAD: u8 = 3;
+/// One thread's user CPU time.
+pub const CK_THREAD_VIRT: u8 = 4;
 
 /// `timer_settime`'s absolute-deadline flag.
 const TIMER_ABSTIME: u64 = 1;
@@ -442,16 +444,42 @@ struct PosixTimer {
     /// translated onto `monotonic_ns`, and a clock step moves it
     /// (`clock_was_set`), as Linux re-programs absolute CLOCK_REALTIME timers.
     abs_rt:      bool,
-    /// CK_THREAD: the thread whose CPU time this timer measures.
-    cpu_tid:     u32,
+    /// A CPU-time clock: the thread or the process whose time this timer
+    /// measures, which may be another process than the owner's. 0 once it is
+    /// gone: the timer never expires again.
+    clock_of:    u32,
 }
 
 impl PosixTimer {
     const fn new() -> Self {
         Self { in_use: false, signo: 0, interval: 0, deadline: 0, overrun: 0, overrun_last: 0, owner_pid: 0,
                sigev_value: 0, target_tid: 0, clock: CK_MONO, realtime: false, abs_rt: false,
-               cpu_tid: 0 }
+               clock_of: 0 }
     }
+
+    /// The thread group that must run for this timer's clock to advance (0 for real time).
+    fn runs_with(&self) -> u32 {
+        match self.clock {
+            CK_MONO => 0,
+            CK_THREAD | CK_THREAD_VIRT if self.clock_of != 0 => self.owner_pid,
+            _ => self.clock_of,
+        }
+    }
+
+    /// Its clock can end while the owner lives: another process's, or a thread's.
+    fn on_others_clock(&self) -> bool { self.in_use && self.clock != CK_MONO && self.clock_of != self.owner_pid }
+}
+
+/// Timers in use whose clock can end before they do (`on_others_clock`). Only while there are any does an exit, or the
+/// CPU-timer service, look beyond the process's own table. Written under TIMER_TABLES.
+static OTHERS_CLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any timer, of whichever process, waits for CPU time of group `tgid` (the return-to-user check only runs for
+/// groups that have one, see `sched::cpu_timers_note`).
+fn cpu_armed(tbls: &[ProcTimerTable], tgid: u32) -> bool {
+    let all = OTHERS_CLOCKS.load(Ordering::Relaxed) != 0;
+    tbls[..timer_hwm()].iter().filter(|t| t.in_use && (all || t.pid == tgid))
+        .any(|t| t.timers.iter().any(|t| t.in_use && t.deadline != 0 && t.runs_with() == tgid && t.clock != CK_MONO))
 }
 
 /// The payload a timer's expiry carries: SI_TIMER with the handle, overrun
@@ -477,12 +505,6 @@ impl ProcTimerTable {
     /// A free `timer_create` slot (never one of the reserved itimer slots).
     fn alloc(&mut self) -> Option<usize> {
         self.timers[..MAX_TIMERS].iter().position(|t| !t.in_use)
-    }
-
-    /// Whether any CPU-clock timer is armed (the return-to-user check only
-    /// runs for groups that have one, see `sched::cpu_timers_note`).
-    fn cpu_armed(&self) -> bool {
-        self.timers.iter().any(|t| t.in_use && t.clock != CK_MONO && t.deadline != 0)
     }
 }
 
@@ -548,7 +570,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
                                     arg(msg,1) as usize, arg(msg,2) as usize),
         TIMER_CREATE  => handle_timer_create(caller_pid, arg(msg,0) as u32,
                                              arg(msg,1) as usize, arg(msg,2), arg(msg,3) as u32,
-                                             arg(msg,4) as u32, arg(msg,5) as u32),
+                                             arg(msg,4) as u32, arg(msg,5) as u32, arg(msg,6) as u8),
         // `timer_t` handles are `slot + 1` (see handle_timer_create) so a
         // valid handle never numerically equals NULL; undo that here at the
         // single IPC boundary that decodes a caller-supplied timer_t.
@@ -731,16 +753,36 @@ fn ensure_itimer(pid: u32, slot: usize) {
     };
     if !tbl.timers[slot].in_use {
         tbl.timers[slot] = PosixTimer { in_use: true, signo, owner_pid: pid, clock,
-                                        ..PosixTimer::new() };
+                                        clock_of: if clock == CK_MONO { 0 } else { pid }, ..PosixTimer::new() };
     }
 }
 
-/// Drop all terminal and timer state for a process on exit.
+/// Drop all terminal and timer state for a process on exit. Also called for
+/// each thread that exits: timers on its clock end.
 pub fn close_all(pid: u32) {
     let mut timers = TIMER_TABLES.lock();
-    if let Some(t) = timers[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
-        *t = ProcTimerTable::empty();
+    let hwm = timer_hwm();
+    if let Some(i) = timers[..hwm].iter().position(|t| t.in_use && t.pid == pid) {
+        let gone = timers[i];
+        timers[i] = ProcTimerTable::empty();
+        for t in gone.timers.iter().filter(|t| t.on_others_clock()) {
+            OTHERS_CLOCKS.fetch_sub(1, Ordering::Relaxed);
+            let g = t.runs_with();
+            if g != pid && t.deadline != 0 { let armed = cpu_armed(&timers, g); sched::cpu_timers_note(g, armed); }
+        }
         sched::cpu_timers_note(pid, false);
+    }
+    if OTHERS_CLOCKS.load(Ordering::Relaxed) != 0 {
+        let mut ended = false;
+        for tbl in timers[..hwm].iter_mut().filter(|t| t.in_use) {
+            for t in tbl.timers.iter_mut().filter(|t| t.on_others_clock() && t.clock_of == pid) {
+                t.clock_of = 0;
+                t.deadline = 0;
+                ended = true;
+            }
+        }
+        // A thread's timers leave its group's service armed; that looks again by itself.
+        if ended { sched::cpu_timers_note(pid, false); }
     }
     let mut console = CONSOLE_TERMIOS.lock();
     if let Some(c) = console[..console_hwm()].iter_mut().find(|c| c.in_use && c.pid == pid) {
@@ -899,18 +941,11 @@ fn write_itimerspec(ptr: usize, interval_ns: u64, value_ns: u64) -> bool {
 /// `timer_create`'s clock ids (validated by the kernel's `sys_timer_create`
 /// before they get here).
 const CLOCK_REALTIME:           u32 = 0;
-const CLOCK_PROCESS_CPUTIME_ID: u32 = 2;
-const CLOCK_THREAD_CPUTIME_ID:  u32 = 3;
 const CLOCK_REALTIME_ALARM:     u32 = 8;
 const CLOCK_TAI:                u32 = 11;
 
 fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u64, target_tid: u32,
-                       clockid: u32, caller_tid: u32) -> Message {
-    let clock = match clockid {
-        CLOCK_PROCESS_CPUTIME_ID => CK_PROF,
-        CLOCK_THREAD_CPUTIME_ID  => CK_THREAD,
-        _ => CK_MONO,
-    };
+                       clockid: u32, clock_of: u32, clock: u8) -> Message {
     let realtime = matches!(clockid, CLOCK_REALTIME | CLOCK_REALTIME_ALARM | CLOCK_TAI);
     let mut tbls = TIMER_TABLES.lock();
     let tbl = match get_or_create_timer_table(pid, &mut *tbls) {
@@ -918,7 +953,8 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
     };
     let slot = match tbl.alloc() { Some(s) => s, None => return err_reply(-11) };
     tbl.timers[slot] = PosixTimer { in_use: true, signo, owner_pid: pid, sigev_value, target_tid,
-                                    clock, realtime, cpu_tid: caller_tid, ..PosixTimer::new() };
+                                    clock, realtime, clock_of, ..PosixTimer::new() };
+    if tbl.timers[slot].on_others_clock() { OTHERS_CLOCKS.fetch_add(1, Ordering::Relaxed); }
     drop(tbls);
     if timerid_ptr != 0 {
         // `timer_t` is a pointer-sized opaque handle (8 bytes on both our
@@ -940,6 +976,7 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
             // it passed the earlier range check, so don't leak the slot.
             let mut tbls = TIMER_TABLES.lock();
             if let Some(tbl) = tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
+                if tbl.timers[slot].on_others_clock() { OTHERS_CLOCKS.fetch_sub(1, Ordering::Relaxed); }
                 tbl.timers[slot] = PosixTimer::new();
             }
             return err_reply(-14);
@@ -948,14 +985,17 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
     ok_reply()
 }
 
-/// The current reading of a CPU-time clock (`CK_PROF`/`CK_VIRT`/`CK_THREAD`)
-/// for a timer of process `tgid`. Takes RUN_QUEUE: callers may hold
-/// TIMER_TABLES (the established TIMER_TABLES -> RUN_QUEUE order).
-fn cpu_clock_now(clock: u8, tgid: u32, cpu_tid: u32) -> u64 {
+/// The current reading of a CPU-time clock (`CK_*` but `CK_MONO`) of thread
+/// or process `of`. Takes RUN_QUEUE: callers may hold TIMER_TABLES (the
+/// established TIMER_TABLES -> RUN_QUEUE order).
+fn cpu_clock_now(clock: u8, of: u32) -> u64 {
+    if of == 0 { return 0; } // gone
+    let user = |(c, s): (u64, u64)| c.saturating_sub(s);
     match clock {
-        CK_THREAD => sched::thread_cpu_ns(cpu_tid),
-        CK_VIRT => { let (c, s) = sched::process_cpu_sys_ns(tgid); c.saturating_sub(s) }
-        _ => sched::process_cpu_sys_ns(tgid).0,
+        CK_THREAD => sched::thread_cpu_ns(of),
+        CK_THREAD_VIRT => user(sched::thread_cpu_sys_ns(of)),
+        CK_VIRT => user(sched::process_cpu_sys_ns(of)),
+        _ => sched::process_cpu_sys_ns(of).0,
     }
 }
 
@@ -965,15 +1005,18 @@ fn cpu_clock_now(clock: u8, tgid: u32, cpu_tid: u32) -> u64 {
 /// instant on the timer's clock (a wall-clock one for a CLOCK_REALTIME
 /// timer, translated onto `monotonic_ns` and marked to follow clock steps);
 /// an instant already past fires at once. A zero `value_ns` disarms, with or
-/// without the flag. Returns the timer's previous `(interval_ns, remaining_ns)`.
+/// without the flag. Returns the timer's previous `(interval_ns, remaining_ns)`,
+/// EINVAL for a timer that does not exist, ESRCH if the thread or process whose
+/// CPU time it measures is gone.
 fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: bool)
-    -> Option<(u64, u64)>
+    -> Result<(u64, u64), i32>
 {
     let mut tbls = TIMER_TABLES.lock();
-    let tbl = tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid)?;
-    if timerid >= NSLOTS || !tbl.timers[timerid].in_use { return None; }
+    let tbl = tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid).ok_or(-22)?;
+    if timerid >= NSLOTS || !tbl.timers[timerid].in_use { return Err(-22); }
     let t = &mut tbl.timers[timerid];
-    let now = if t.clock == CK_MONO { sched::monotonic_ns() } else { cpu_clock_now(t.clock, pid, t.cpu_tid) };
+    if t.clock != CK_MONO && t.clock_of == 0 { return Err(-3); }
+    let now = if t.clock == CK_MONO { sched::monotonic_ns() } else { cpu_clock_now(t.clock, t.clock_of) };
     let old_interval = t.interval;
     let old_remaining = t.deadline.saturating_sub(now);
     t.interval = interval_ns;
@@ -993,10 +1036,10 @@ fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: boo
     } else {
         now.saturating_add(value_ns)
     };
-    let (deadline, clock, signo) = (t.deadline, t.clock, t.signo);
+    let (deadline, clock, signo, group) = (t.deadline, t.clock, t.signo, t.runs_with());
     if clock != CK_MONO {
-        let armed = tbl.cpu_armed();
-        sched::cpu_timers_note(pid, armed);
+        let armed = cpu_armed(&tbls, group);
+        sched::cpu_timers_note(group, armed);
     } else if deadline != 0 {
         // Publish under TIMER_TABLES (the IRQ service recomputes the hint
         // under the same lock, so this cannot be clobbered), then arm this
@@ -1006,7 +1049,7 @@ fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: boo
         drop(tbls);
         sched::register_poll_deadline(deadline);
     }
-    Some((old_interval, old_remaining))
+    Ok((old_interval, old_remaining))
 }
 
 /// Core read in nanoseconds: `(interval_ns, remaining_ns)` on the timer's
@@ -1016,7 +1059,7 @@ fn get_timer_ns(pid: u32, timerid: usize) -> Option<(u64, u64)> {
     let tbl = tbls[..timer_hwm()].iter().find(|t| t.in_use && t.pid == pid)?;
     if timerid >= NSLOTS || !tbl.timers[timerid].in_use { return None; }
     let t = &tbl.timers[timerid];
-    let now = if t.clock == CK_MONO { sched::monotonic_ns() } else { cpu_clock_now(t.clock, pid, t.cpu_tid) };
+    let now = if t.clock == CK_MONO { sched::monotonic_ns() } else { cpu_clock_now(t.clock, t.clock_of) };
     // An armed timer that is due but not yet serviced still reads as armed
     // (1 ns), never as "disarmed".
     let remaining = if t.deadline == 0 { 0 } else { t.deadline.saturating_sub(now).max(1) };
@@ -1057,8 +1100,8 @@ pub fn get_real_itimer(pid: u32) -> (u64, u64) {
 }
 
 /// Fire the due CPU-clock timers (CLOCK_PROCESS_CPUTIME_ID /
-/// CLOCK_THREAD_CPUTIME_ID timers, ITIMER_VIRTUAL, ITIMER_PROF) of the
-/// thread group running `tid`. Called on its way back to user space
+/// CLOCK_THREAD_CPUTIME_ID timers, ITIMER_VIRTUAL, ITIMER_PROF) that measure
+/// the thread group running `tid`, those of other processes included. Called on its way back to user space
 /// (`sched::cpu_timer_check`, which this is registered with), only for
 /// groups with such a timer armed: CPU time only advances while one of the
 /// group's threads runs, so its own returns to user space — the syscall
@@ -1067,24 +1110,25 @@ pub fn get_real_itimer(pid: u32) -> (u64, u64) {
 pub fn service_cpu_timers(tid: u32) {
     let tgid = sched::tgid_of(tid);
     let (cpu, sys) = sched::process_cpu_sys_ns(tgid);
-    let mut fire: [(u32, sched::SigInfo, u32); NSLOTS] = [(0, sched::SigInfo::NONE, 0); NSLOTS];
+    // (signal, info, target thread or 0, owner). More than fit are due again at the next check.
+    let mut fire: [(u32, sched::SigInfo, u32, u32); NSLOTS] = [(0, sched::SigInfo::NONE, 0, 0); NSLOTS];
     let mut nfire = 0;
     {
         let mut tbls = TIMER_TABLES.lock();
-        let Some(tbl) = tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == tgid) else {
-            sched::cpu_timers_note(tgid, false);
-            return;
-        };
-        for (idx, t) in tbl.timers.iter_mut().enumerate() {
-            if !t.in_use || t.clock == CK_MONO || t.deadline == 0 { continue; }
+        let all = OTHERS_CLOCKS.load(Ordering::Relaxed) != 0;
+        for (idx, t) in tbls[..timer_hwm()].iter_mut().filter(|t| t.in_use && (all || t.pid == tgid))
+            .flat_map(|t| t.timers.iter_mut().enumerate())
+        {
+            if !t.in_use || t.clock == CK_MONO || t.deadline == 0 || t.runs_with() != tgid { continue; }
             let now = match t.clock {
                 CK_PROF => cpu,
                 CK_VIRT => cpu.saturating_sub(sys),
-                _ => sched::thread_cpu_ns(t.cpu_tid),
+                c => cpu_clock_now(c, t.clock_of),
             };
             if now < t.deadline { continue; }
             if t.signo != 0 {
-                fire[nfire] = (t.signo, timer_info(idx, t), t.target_tid);
+                if nfire == fire.len() { break; }
+                fire[nfire] = (t.signo, timer_info(idx, t), t.target_tid, t.owner_pid);
                 nfire += 1;
             }
             if t.interval > 0 {
@@ -1095,14 +1139,14 @@ pub fn service_cpu_timers(tid: u32) {
                 t.deadline = 0;
             }
         }
-        let armed = tbl.cpu_armed();
+        let armed = cpu_armed(&tbls, tgid);
         sched::cpu_timers_note(tgid, armed);
     }
-    for &(signo, info, target) in &fire[..nfire] {
+    for &(signo, info, target, owner) in &fire[..nfire] {
         if target != 0 {
             let _ = sched::deliver_signal(target, signo, info);
         } else {
-            sched::deliver_signal_process(tgid, signo, info);
+            sched::deliver_signal_process(owner, signo, info);
         }
     }
 }
@@ -1160,8 +1204,8 @@ fn handle_timer_settime(pid: u32, timerid: usize, ispec_ptr: usize, ospec_ptr: u
 
     let abs = flags & TIMER_ABSTIME != 0;
     let (old_interval, old_remaining) = match arm_timer(pid, timerid, interval_ns, value_ns, abs) {
-        Some(v) => v,
-        None => return err_reply(-22),
+        Ok(v) => v,
+        Err(e) => return err_reply(e),
     };
 
     if ospec_ptr != 0 && !write_itimerspec(ospec_ptr, old_interval, old_remaining) {
@@ -1219,9 +1263,13 @@ fn handle_timer_delete(pid: u32, timerid: usize) -> Message {
     let mut tbls = TIMER_TABLES.lock();
     match tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
         Some(tbl) if timerid < MAX_TIMERS && tbl.timers[timerid].in_use => {
+            let t = tbl.timers[timerid];
             tbl.timers[timerid] = PosixTimer::new();
-            let armed = tbl.cpu_armed();
-            sched::cpu_timers_note(pid, armed);
+            if t.on_others_clock() { OTHERS_CLOCKS.fetch_sub(1, Ordering::Relaxed); }
+            if t.clock != CK_MONO {
+                let armed = cpu_armed(&tbls, t.runs_with());
+                sched::cpu_timers_note(t.runs_with(), armed);
+            }
             ok_reply()
         }
         _ => err_reply(-22),
