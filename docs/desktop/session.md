@@ -76,7 +76,7 @@ absent its systemd calls reduce to logged warnings
   registers no handler for it, so a child's diagnostics reach the log only through
   cosmic-session's relay — when cosmic-session dies, the session log goes quiet even though
   the desktop keeps running.
-- **Session stderr is kept in `/tmp`.** `start-cosmic-leandros` redirects its own stderr (inherited by cosmic-comp, the panel, applets and notifications) to `/tmp/cosmic-session-<uid>.log`, and the greeter launcher sends greetd's, the greeter's and its compositor's to `/tmp/greeter.log`. One previous generation is kept as `.1`, rotated at start. They are plain redirects because there is no `tee` or FIFO to pipe through; before this the output went to pipes nobody read.
+- **Session stderr is kept in a file.** `start-cosmic-leandros` redirects its own stderr (inherited by cosmic-comp, the panel, applets and notifications) to `$XDG_RUNTIME_DIR/cosmic-session.log`, with one previous generation as `.1`, rotated at start. greetd's, the greeter's and its compositor's goes to init's logger, which keeps `/var/log/greetd.log` and three earlier boots. They are plain redirects because there is no `tee` or FIFO to pipe through; before this the output went to pipes nobody read.
 - **Login sessions join the session cgroup.** sshd, greetd and the greeter-launch sessions create `/sys/fs/cgroup/user.slice/user-<uid>.slice/session-<id>.scope` (greetd through its session worker, keyed by the session pid), owned by the user, as `/bin/login` does for console logins, so per-session accounting and logind's view of the processes match. The step is best effort: on failure the session stays in the parent's cgroup.
 
 The kernel surfaces this choreography depends on are all ours and all guarded by

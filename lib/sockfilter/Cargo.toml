@@ -1,0 +1,14 @@
+# Classic BPF socket filters (SO_ATTACH_FILTER): Linux's bpf_check_classic
+# and the interpreter, with the packet offsets and ancillary data that
+# libpcap uses. No kernel integration, no dependencies.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p sockfilter --target x86_64-unknown-linux-gnu
+[package]
+name = "sockfilter"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

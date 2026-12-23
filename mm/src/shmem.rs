@@ -30,7 +30,7 @@
 
 extern crate alloc;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::buddy::PAGE_SIZE;
@@ -84,6 +84,8 @@ pub fn take_sysv_gone() -> bool { SYSV_GONE.load(Ordering::Relaxed) && SYSV_GONE
 /// One shared anonymous memory object: page offset → frame. Sparse, so a
 /// large reservation that is mostly untouched costs nothing.
 pub struct ShmObj {
+    /// Never used again for another object, unlike the address of this one.
+    pub id: u64,
     pages: Mutex<PageVec>,
     /// Frames in `pages`.
     held: AtomicUsize,
@@ -92,10 +94,15 @@ pub struct ShmObj {
     sysv: Option<Sysv>,
 }
 
+fn next_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl ShmObj {
     pub fn new() -> Arc<ShmObj> {
         LIVE_OBJS.fetch_add(1, Ordering::Relaxed);
-        Arc::new(ShmObj { pages: Mutex::new(PageVec::new()), held: AtomicUsize::new(0), limit: usize::MAX, sysv: None })
+        Arc::new(ShmObj { id: next_id(), pages: Mutex::new(PageVec::new()), held: AtomicUsize::new(0), limit: usize::MAX, sysv: None })
     }
 
     /// The memory of a System V segment of `pages` pages; nothing is allocated for them yet. None: no memory for the object.
@@ -104,7 +111,7 @@ impl ShmObj {
                           atime: AtomicI64::new(0), dtime: AtomicI64::new(0) };
         // Counted first: `try_new` drops the object when there is no memory for it.
         LIVE_OBJS.fetch_add(1, Ordering::Relaxed);
-        Arc::try_new(ShmObj { pages: Mutex::new(PageVec::new()), held: AtomicUsize::new(0), limit: pages, sysv: Some(sysv) }).ok()
+        Arc::try_new(ShmObj { id: next_id(), pages: Mutex::new(PageVec::new()), held: AtomicUsize::new(0), limit: pages, sysv: Some(sysv) }).ok()
     }
 
     pub fn sysv(&self) -> Option<&Sysv> { self.sysv.as_ref() }

@@ -76,6 +76,9 @@ pub struct LoopDev {
     /// Placed segments allowed (lane loplace): no observer sees lo frames
     /// (`NetStack::lo_plain`), refreshed by the stack before every poll.
     placed_ok: bool,
+    /// The network namespace, and whether its packet sockets see the frames (refreshed like `placed_ok`).
+    ns: u16,
+    tap: bool,
 }
 
 /// A queued loopback frame; `placed` set: its TCP payload is the span in the sender's tx ring.
@@ -85,19 +88,24 @@ pub(crate) struct LoFrame {
 }
 
 impl LoopDev {
-    pub(crate) fn new() -> Self { Self { queue: alloc::collections::VecDeque::new(), placed_ok: false } }
+    pub(crate) fn new() -> Self { Self { queue: alloc::collections::VecDeque::new(), placed_ok: false, ns: 0, tap: false } }
     /// Queue a received frame (the local copy of a multicast datagram).
     pub(crate) fn push(&mut self, f: alloc::vec::Vec<u8>) { self.queue.push_back(LoFrame { buf: f, placed: None }); }
     /// Allow or forbid placed segments for frames sent from now on; frames already queued
     /// are copied in by the interface when they are received while this is false.
     pub(crate) fn set_placed_ok(&mut self, ok: bool) { self.placed_ok = ok; }
-    #[cfg(test)]
+    pub(crate) fn set_tap(&mut self, on: bool) { self.tap = on; }
+    pub(crate) fn set_ns(&mut self, ns: u16) { self.ns = ns; }
+    pub(crate) fn ns(&self) -> u16 { self.ns }
+    fn tx(&mut self) -> LoopTx<'_> { LoopTx { queue: &mut self.queue, placed_ok: self.placed_ok, tap: self.tap.then_some(self.ns) } }
     pub(crate) fn queued(&self) -> usize { self.queue.len() }
 }
 
 pub struct LoopTx<'a> {
     queue: &'a mut alloc::collections::VecDeque<LoFrame>,
     placed_ok: bool,
+    /// Show the frame to the packet sockets of this namespace.
+    tap: Option<u16>,
 }
 
 impl<'a> LoopTx<'a> {
@@ -117,6 +125,7 @@ impl<'a> LoopTx<'a> {
         if pt != 0 { sched::prof::nadd(14, sched::prof::cyc().wrapping_sub(pt)); }
         sched::prof::nadd(10, 1);
         sched::prof::nadd(11, len as u64);
+        if let Some(ns) = self.tap { crate::packet::tap_lo(ns, &buf); }
         self.queue.push_back(LoFrame { buf, placed });
         r
     }
@@ -138,10 +147,10 @@ impl smoltcp::phy::Device for LoopDev {
         let LoFrame { buf, mut placed } = self.queue.pop_front()?;
         // An observer appeared after the frame was queued: the interface copies the span in.
         if let Some(p) = placed.as_mut() { p.materialize = !self.placed_ok; }
-        Some((GateRx(buf, placed), LoopTx { queue: &mut self.queue, placed_ok: self.placed_ok }))
+        Some((GateRx(buf, placed), self.tx()))
     }
 
-    fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> { Some(LoopTx { queue: &mut self.queue, placed_ok: self.placed_ok }) }
+    fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> { Some(self.tx()) }
 
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         let mut caps = smoltcp::phy::DeviceCapabilities::default();

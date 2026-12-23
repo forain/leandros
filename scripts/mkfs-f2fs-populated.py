@@ -490,7 +490,7 @@ def main():
     bin_files = []
     bins = [
         "shell", "login", "utmpd", "greeter-launch", "hello", "aplay", "memtest", "vfstest", "permtest", "f2fstest", "tput",
-        "pthreadtest", "timertest", "vdsotest", "sigtest", "polltest", "fdmaxtest", "mqtest", "sysvtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
+        "pthreadtest", "timertest", "vdsotest", "sigtest", "polltest", "abitest", "fdmaxtest", "mqtest", "sysvtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "ec2bench", "tcpresv", "tcpstream", "loshardtest", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "wakelat", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
@@ -1821,6 +1821,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("futextest", p, 0o100755))
 
+    # pkttest: AF_PACKET sockets on a veth pair.
+    p = f"userland/pkttest/target/{_musl_triple}/release/pkttest"
+    if os.path.exists(p):
+        bin_files.append(("pkttest", p, 0o100755))
+
     # schedstress: scheduler stress (lane percpu) -- lost wakes, stop/cont,
     # group exit, MT fork, non-leader exec, fairness, reaping storm.
     p = f"userland/schedstress/target/{_musl_triple}/release/schedstress"
@@ -1852,6 +1857,11 @@ def main():
     p = f"userland/fpostest/target/{_musl_triple}/release/fpostest"
     if os.path.exists(p):
         bin_files.append(("fpostest", p, 0o100755))
+
+    # sockrace: a socket closed by one thread while another is inside a call on it.
+    p = f"userland/sockrace/target/{_musl_triple}/release/sockrace"
+    if os.path.exists(p):
+        bin_files.append(("sockrace", p, 0o100755))
 
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its

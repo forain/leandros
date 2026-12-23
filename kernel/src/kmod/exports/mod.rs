@@ -20,6 +20,7 @@ unsafe fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] {
 
 
 mod common;
+pub(crate) fn virt_to_phys_for_test(va: usize) -> u64 { common::kapi_virt_to_phys(va) }
 mod core_;
 mod pci;
 mod irq;

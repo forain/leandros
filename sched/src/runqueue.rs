@@ -416,12 +416,16 @@ impl RunQueue {
     #[inline]
     fn free_slot(&self) -> Option<usize> {
         for w in 0..OCC_WORDS {
-            let free = !self.occupied[w];
-            if free != 0 {
+            let mut free = !self.occupied[w];
+            while free != 0 {
                 let i = w * 64 + free.trailing_zeros() as usize;
                 // A slot beyond the mapped window cannot be used (the grow
                 // lost a race or failed): the caller sees "full".
-                return if i < mm::tasktab::cap() { Some(i) } else { None };
+                if i >= mm::tasktab::cap() { return None; }
+                // One whose last task was killed in a call waits for the
+                // killer to let go of what that call held.
+                if crate::held::slot_free(i) { return Some(i); }
+                free &= free - 1;
             }
         }
         None
@@ -451,6 +455,7 @@ impl RunQueue {
                 task.stop_pending = true;
             }
         }
+        crate::held::slot_used(i);
         crate::slot::on_insert(i, &mut task);
         crate::slot::SCHED[i].aff.store(task.affinity, Ordering::Relaxed);
         if task.state != TaskState::Zombie { crate::uidcount::inc(task.uid); }

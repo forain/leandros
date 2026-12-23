@@ -34,6 +34,7 @@ pub mod playstat;
 pub mod context;
 pub mod caps;
 pub mod fsctx;
+pub mod held;
 pub mod ns;
 pub mod cgroup;
 pub mod pidns;
@@ -63,6 +64,7 @@ pub mod irqctx;
 pub mod spinheld;
 pub mod lockdep;
 pub mod kmodgen;
+mod killcheck;
 pub mod ksync;
 pub mod kthread;
 pub mod workqueue;
@@ -71,6 +73,7 @@ pub mod hrtimer;
 pub mod iolock;
 pub mod percpu;
 pub mod uidcount;
+pub mod share;
 pub mod slot;
 pub mod cpuq;
 pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
@@ -78,7 +81,8 @@ pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
-pub use futex::{futex_wait_intr_realtime, futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
+pub use futex::{futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -138,11 +142,15 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 /// space. Registered by the kernel to run the same fd/pipe/socket teardown
 /// the `EXIT` syscall performs — see `register_exit_teardown_hook`.
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// See [`register_group_settled_hook`].
+static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Optional hook called with the tgid of a process that just exited as its
 /// group's last thread, after it is marked zombie and outside the run-queue
 /// lock. The terminal layer uses it to hang up the controlling terminal of a
 /// session the process led (`sid == tgid`).
 static SESSION_LEADER_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// Gives back a thread's own descriptor table (`fdkey`), nothing else.
+static OWN_TABLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 // ── Exit-code log ────────────────────────────────────────────────────────────
 
@@ -644,6 +652,7 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// releases the reply port owned by `tgid`, free the kernel stack, drop the
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
+    if t.group_killed { futex::remove_waiter(t.pid); }
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -1185,7 +1194,7 @@ static IDLE_SINCE: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(Atomi
 /// The running task's signal hint is clear: no signal work can be pending
 /// for it (see `Task::sig_hint`). `false` = unknown, check under RUN_QUEUE.
 #[inline]
-pub(crate) fn current_sig_quiet() -> bool {
+pub fn current_sig_quiet() -> bool {
     let cpu = unsafe { cpu_id() }.min(MAX_CPUS - 1);
     let p = CURRENT_SIGHINT[cpu].load(Ordering::Relaxed);
     !p.is_null() && unsafe { (*p).load(Ordering::Acquire) } == 0
@@ -1670,6 +1679,21 @@ pub fn thread_count(tgid: Pid) -> usize {
 pub fn unshare_fs() {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.fs_id = 0; }
+}
+
+/// Does a live task other than `pid` share its filesystem context (Linux
+/// `fs->users`)? With `outside`, only tasks of other thread groups count: the
+/// threads of one process always share it.
+pub(crate) fn fs_shared_locked(rq: &runqueue::RunQueue, pid: Pid, outside: bool) -> bool {
+    let (fid, tgid) = match rq.find_pid(pid) { Some(t) => (t.fs_id, t.tgid), None => return false };
+    fid != 0 && rq.live_slots().filter_map(|i| rq.get(i))
+        .any(|o| o.fs_id == fid && o.pid != pid && o.state != TaskState::Zombie && !(outside && o.tgid == tgid))
+}
+
+/// Does a process other than the caller's share its cwd, root and umask
+/// (CLONE_FS)? Exec grants no set-ID ids then (Linux LSM_UNSAFE_SHARE).
+pub fn fs_shared_outside_group() -> bool {
+    fs_shared_locked(&RUN_QUEUE.lock(), current_pid(), true)
 }
 
 /// The tasks that see a cwd/root/umask change made by `pid`: itself and,
@@ -2848,13 +2872,13 @@ pub fn freeze_group(tgid: Pid) {
                     slot::mark_sb_slow(t.slot);
                     t.sig_kick();
                     // A sleeping-lock holder parks at its switch-back once it has let go.
-                    ksync::klocks_held(t.pid) == 0 && matches!(t.state, TaskState::Ready | TaskState::Blocked)
+                    !ksync::pinned(t) && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                 }
                 None => false,
             };
             if !park { continue; }
             match rq.try_park(i, TaskState::Stopped) {
-                Ok(()) => { if let Some(t) = rq.get_mut(i) { signal::clear_block_fields(t); } }
+                Ok(()) => { if let Some(t) = rq.get_mut(i) { signal::stopped_or_on(t); } }
                 Err(cpu) => { if n < kick.len() { kick[n] = Some(cpu); n += 1; } }
             }
         }
@@ -3231,7 +3255,11 @@ pub fn pending_signals() -> u64 {
 /// signalfd case — was reported again on every read, forever, because the
 /// shared half was never cleared. Two functions answering "consume this
 /// signal" is how that happened; there is now one.
+///
+/// Never SIGKILL or SIGSTOP: nothing but their default action may consume them
+/// (callers drop both from the set they wait for, see [`acceptable_signals`]).
 pub fn accept_pending_signal(signo: u32) -> task::SigInfo {
+    if signo != 0 && signo <= 64 && acceptable_signals(1u64 << (signo - 1)) == 0 { return task::SigInfo::NONE; }
     finish_dequeued(accept_pending_signal_locked(signo))
 }
 
@@ -3340,11 +3368,15 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     if let Some(t) = rq.find_pid(pid) { t.sig_kick(); }
 }
 
+/// The signals of `set` that sigtimedwait(2) or a signalfd may take: all but SIGKILL and SIGSTOP.
+pub fn acceptable_signals(set: u64) -> u64 { set & !signal::UNBLOCKABLE }
+
+/// Install `new_mask` as the running thread's signal mask (see `Task::set_signal_mask`); returns the old one.
 pub fn replace_signal_mask(new_mask: u64) -> u64 {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         let old = t.signal_mask;
-        t.signal_mask = new_mask;
+        t.set_signal_mask(new_mask);
         t.sig_kick(); // an unblock can make a pending signal deliverable
         old
     } else { 0 }
@@ -4129,6 +4161,11 @@ pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
     rq.find_pid(pid).map(cred_of_task)
 }
 
+/// Real, effective and saved uids and gids of `pid`; `None` for an unknown pid.
+pub fn res_ids_of(pid: Pid) -> Option<([u32; 3], [u32; 3])> {
+    RUN_QUEUE.lock().find_pid(pid).map(|t| ([t.uid, t.euid, t.suid], [t.gid, t.egid, t.sgid]))
+}
+
 /// The [`CredSnap`] of a task (RUN_QUEUE held).
 pub(crate) fn cred_of_task(t: &task::Task) -> CredSnap {
     CredSnap {
@@ -4566,11 +4603,11 @@ pub struct PollTag {
     pub bits: u64,
     pub n:    u8,
     pub keys: [u64; 3],
-    /// `slot + 1` when this answer is a nested epoll instance's (its `bits`
+    /// The instance (the kernel's `EpollInstance::id`) when this answer is a nested epoll instance's (its `bits`
     /// then OR its interests' bits, keyless): the park collector expands it
     /// into the inner interests' own tags instead (see the kernel's
     /// `epoll_collect`). 0 = not an epoll fd.
-    pub nested: u32,
+    pub nested: u64,
     /// The object's readiness is never published by a keyed wake
     /// (`wake_poll_key`): only bit-only wakes (`wake_poll_tagged`, the
     /// timerfd/deadline tick, broadcasts) reach it. Its bits then need no
@@ -8740,6 +8777,7 @@ const TASKTAB_HEADROOM: usize = 64;
 pub fn tasktab_init() -> bool {
     slot::SCHED.register();
     fsctx::tasktab_register();
+    held::tasktab_register();
     SLOT_PPID.register();
     signal::tasktab_register();
     cpuq::LAST_PULL.register();
@@ -9182,8 +9220,8 @@ fn scheduler_run_loop() -> ! {
                         // until SIGCONT. The flag stays set; the stop happens
                         // at a later switch-out or at the signal check on the
                         // way back to user space.
-                        let klocks = ksync::klocks_held(t.pid);
-                        if t.stop_pending && klocks == 0
+                        let pinned = ksync::pinned(t);
+                        if t.stop_pending && !pinned
                             && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                         {
                             t.set_state(TaskState::Stopped);
@@ -9196,10 +9234,11 @@ fn scheduler_run_loop() -> ! {
                         // for whatever wait it parked in); it parks for good
                         // at its return to user space and the killer's next
                         // round reaps it (`GroupKillStep::Deferred`).
-                        if t.state == TaskState::Zombie && t.group_killed && klocks != 0 {
+                        if t.state == TaskState::Zombie && t.group_killed && pinned {
                             t.set_state(TaskState::Ready);
                             percpu::pexit_bump();
                         }
+                        if t.state == TaskState::Zombie && t.group_killed { killcheck::note_reap(t); }
                         if !t.stop_pending && !t.group_killed {
                             s.sb_slow.store(0, Ordering::Relaxed);
                         }
@@ -9313,6 +9352,8 @@ fn scheduler_run_loop() -> ! {
 
             if let Some(l) = late_leader.take() { finish_reaped_leader(l, leader_sole); }
             if let Some(t) = zombie {
+                // Killed on its way into a futex wait: still in the table.
+                if t.group_killed { futex::remove_waiter(t.pid); }
                 if asfree::any_armed() { asfree::drop_delay(t.tgid); }
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
@@ -9451,6 +9492,16 @@ fn run_exit_teardown(pid: Pid) {
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
         hook(pid);
+    }
+}
+
+/// Run the registered hook for group `tgid`, whose other members are all gone. [`run_exit_teardown`] misses a member that
+/// was on a CPU when it was killed: that CPU's dispatch loop reaps it, where nothing may sleep.
+fn run_group_settled(tgid: Pid) {
+    let hook_ptr = GROUP_SETTLED_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
+        hook(tgid);
     }
 }
 
@@ -9615,6 +9666,8 @@ fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid) -> GroupExitCl
 /// the other CPU may in turn be waiting on *this* CPU for a TLB-shootdown
 /// acknowledgement — a bare IRQ-off spin here would deadlock the pair.
 fn run_group_kill(code: i32) {
+    let tgid = tgid_of(current_pid());
+    let mut any = false;
     let mut deferred = DeferWait::new();
     loop {
         match kill_next_group_member(code) {
@@ -9623,6 +9676,32 @@ fn run_group_kill(code: i32) {
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
+        any = true;
+    }
+    if any { run_group_settled(tgid); }
+    // After the holds: a socket that a dead thread still held would stay open.
+    drop_tables_left(tgid);
+}
+
+/// The caller ended all other threads of group `tgid`. One that was running
+/// was removed by its CPU's dispatch loop, which can close nothing: if it had
+/// a descriptor table of its own (`unshare(CLONE_FILES)`), that table and its
+/// files are still there. The caller, in task context, gives them back.
+fn drop_tables_left(tgid: Pid) {
+    // A pass takes the thread's entry out, so this ends; the bound is only
+    // for a kernel without the hook.
+    for _ in 0..=fdkey::SLOTS {
+        let Some(tid) = fdkey::left_by(tgid, current_pid()) else { break };
+        // Only the table: the task is gone, its number may be another's.
+        run_own_table_hook(tid);
+    }
+}
+
+fn run_own_table_hook(tid: Pid) {
+    let hook_ptr = OWN_TABLE_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
+        hook(tid);
     }
 }
 
@@ -9647,7 +9726,9 @@ impl DeferWait {
             irqctx::raw_log(" ms for thread "); irqctx::raw_dec(target as u64);
             irqctx::raw_log(" to leave the kernel (");
             irqctx::raw_dec(ksync::klocks_held(target) as u64);
-            irqctx::raw_log(" sleeping lock(s) held/queued)\n");
+            irqctx::raw_log(" sleeping lock(s) held/queued");
+            if RUN_QUEUE.lock().find_pid(target).map_or(false, ksync::wait_node_linked) { irqctx::raw_log(", asleep on a semaphore or wait queue"); }
+            irqctx::raw_log(")\n");
         }
         let deadline = now.saturating_add(1_000_000);
         if irqctx::can_sleep() {
@@ -9671,7 +9752,7 @@ fn wake_deferred_siblings() {
         let Some(tgid) = rq.find_pid(me).map(|t| t.tgid) else { return };
         for i in rq.live_slots() {
             if let Some(t) = rq.get_mut(i) {
-                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::klocks_held(t.pid) != 0 {
+                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::pinned(t) {
                     t.set_state(TaskState::Ready);
                     woke = true;
                 }
@@ -9801,6 +9882,8 @@ pub fn dethread_current_group() {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    run_group_settled(tgid);
+    drop_tables_left(tgid);
     exit_if_forced();
 }
 
@@ -9887,8 +9970,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // Lane loginhang: a leader inside kernel code holding (or queued for) a
     // sleeping lock is not taken over in place (see `GroupKillStep::Deferred`).
     if let Some(l) = rq.get(lidx) {
-        if ksync::klocks_held(l.pid) != 0 { return GroupKillStep::Deferred(l.pid); }
+        if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
     }
+    let was = rq.get(lidx).map_or(TaskState::Zombie, |l| l.state);
     let had_vfork = {
         // Off-CPU (Ready, Blocked or parked Stopped): nothing executes on
         // its stack. Zombie from here on, in the same hold that removes it
@@ -9912,6 +9996,12 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             trigger_preempt(lcpu);
             return GroupKillStep::Kicking;
         }
+        // As in `kill_next_group_member`: it may have run since the look above.
+        if was != TaskState::Zombie && ksync::pinned(leader) {
+            leader.set_state(TaskState::Ready);
+            return GroupKillStep::Deferred(tgid);
+        }
+        killcheck::note_reap(leader);
         leader.exit_code = 0;
         core::mem::replace(&mut leader.vfork_pending, false)
     };
@@ -9999,6 +10089,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             if t.ppid == old_pid && t.pid != old_pid { t.ppid = tgid; }
         }
     }
+    // A descriptor table of its own follows its task: the caller keeps its
+    // table for the new image, the leader's is closed with the leader.
+    fdkey::exchange(old_pid, tgid);
     CURRENT_PID[cpu].store(tgid, Ordering::Relaxed);
     // `me.reply_port` was just overwritten with the leader's (above): the
     // per-CPU cache `current_reply_port()`/IPC reply path reads is keyed by
@@ -10093,6 +10186,9 @@ pub fn exit(code: i32) -> ! {
     };
     if pid != tgid { run_exit_teardown(pid); }
     if last { run_exit_teardown(tgid); }
+    // A leader that leaves before its threads: the process's resources stay, a
+    // descriptor table of its own goes with it as any thread's.
+    else if pid == tgid && fdkey::any() { run_own_table_hook(pid); }
 
     // `exithold` knob (lane grpkilltest): park here, so that a group kill finds
     // this thread inside exit() before every step below.
@@ -10463,8 +10559,8 @@ pub enum GroupKillStep {
     /// spin; its own dispatch loop will reap it once it stops running.
     Kicking,
     /// Every remaining member is inside kernel code holding (or queued for) a
-    /// sleeping lock (`ksync::klocks_held`): `F2FS_MOUNTS`, a USB disk lock,
-    /// an RM mutex. Reaping it in place would leave that lock owned by a dead
+    /// sleeping lock, or asleep on a semaphore or wait queue
+    /// (`ksync::pinned`): `F2FS_MOUNTS`, a USB disk lock, an RM mutex. Reaping it in place would leave that lock owned by a dead
     /// pid (or its wait node linked from a freed kernel stack) for ever. It is
     /// left running; it finishes its kernel work, and parks at its return to
     /// user space (`signal::deliver_pending_signals` sees the group dying),
@@ -10510,10 +10606,11 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     };
 
     // Lane loginhang: a member holding (or queued for) a sleeping kernel lock
-    // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. With the run
-    // queue held, an off-CPU member cannot start running, so its count cannot
-    // rise between this check and the reap; an on-CPU member that takes a lock
-    // after being marked is caught by the dispatch loop's reap (`group_killed`).
+    // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. A Ready member
+    // can be picked by another CPU until it is marked Zombie (a pick does not
+    // take the run queue), so an off-CPU one is looked at again after the
+    // mark; an on-CPU member that takes a lock after being marked is caught by
+    // the dispatch loop's reap (`group_killed`).
     //
     // The leader goes last: reaping it tears down the process's fd table
     // (`run_exit_teardown(tgid)`), and a deferred sibling finishing an `open`
@@ -10533,7 +10630,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
                 // shared-memory TID word) depend on. It cannot return to user
                 // mode, so waiting for it (`Deferred`) is safe. A Zombie one (a
                 // delayed leader, or a member past its steps) is reaped as before.
-                if ksync::klocks_held(t.pid) != 0 || (t.exiting && t.state != TaskState::Zombie) {
+                if ksync::pinned(t) || (t.exiting && t.state != TaskState::Zombie) {
                     if deferred == 0 { deferred = t.pid; }
                     continue;
                 }
@@ -10550,10 +10647,21 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
         (None, None) => return GroupKillStep::Done,
     };
 
+    if asfree::any_armed() { killcheck::kill_gap(tgid); }
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
-        let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
+        let unmasked_pending = t.signal_pending & !t.blocked_signals();
+        let was = t.state;
         t.set_state(TaskState::Zombie);
+        if t.on_cpu().is_none() {
+            // Nobody can pick it any more. It may have run since the look above, taken a lock and been switched out.
+            // One that was a Zombie has ended and must not run again (its count can be another pid's).
+            if was != TaskState::Zombie && ksync::pinned(t) {
+                t.set_state(TaskState::Ready);
+                return GroupKillStep::Deferred(t.pid);
+            }
+            killcheck::note_reap(t);
+        }
         t.group_killed = true;
         t.exit_code = exit_code;
         // It never runs its own exit: the survivor walks its robust list.
@@ -10961,6 +11069,11 @@ pub fn register_session_leader_exit_hook(hook: fn(u32)) {
     SESSION_LEADER_EXIT_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
+/// `hook(tid)` closes the descriptor table that only `tid` has, if any.
+pub fn register_own_table_hook(hook: fn(u32)) {
+    OWN_TABLE_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
 pub fn register_task_exit_hook(hook: fn(u32)) {
     TASK_EXIT_HOOK.store(hook as *mut (), Ordering::Release);
 }
@@ -10977,6 +11090,13 @@ pub fn register_task_exit_hook(hook: fn(u32)) {
 /// the context the `EXIT` syscall already calls `vfs_close_all_current()` from.
 pub fn register_exit_teardown_hook(hook: fn(u32)) {
     EXIT_TEARDOWN_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is
+/// gone: `hook(tgid)` releases what those threads held by themselves and could not give back. It runs in the killer's
+/// context and may sleep.
+pub fn register_group_settled_hook(hook: fn(u32)) {
+    GROUP_SETTLED_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
 /// Write the current task's executable path to the raw UART as ` (<path>)`

@@ -119,6 +119,7 @@ fn put(mut id: NsId) {
                 }
             }
         }
+        MNT_GEN[id as usize].fetch_add(1, AcqRel);
         // A cgroup namespace unpins its root cgroup (its owner userns, held as
         // PARENT, is released by the loop below).
         if CGNS_FLAG[id as usize].swap(0, AcqRel) != 0 {
@@ -367,13 +368,18 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     let pid = crate::current_pid();
     let mut rq = crate::RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
-        Some(t) => { let o = core::mem::replace(&mut t.mntns, n); crate::fsctx::publish(t); Ok(o) }
+        Some(t) => {
+            t.fs_id = 0; // CLONE_NEWNS implies CLONE_FS: root and cwd belong to one namespace
+            let o = core::mem::replace(&mut t.mntns, n);
+            crate::fsctx::publish(t);
+            Ok(o)
+        }
         None => Err(-3),
     }
 }
 
-/// Reuse generation of each mount namespace slot: bumped by `reap` before the tree is freed, so a token that names (slot, generation)
-/// can tell its namespace is gone even after the slot was handed to another namespace.
+/// Reuse generation of each namespace slot: bumped when the namespace ends (a mount namespace: by `reap` before the tree is freed),
+/// so a token that names (slot, generation) can tell its namespace is gone even after the slot was handed to another namespace.
 static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
 pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
 
@@ -567,7 +573,8 @@ pub fn userns_of(pid: u32) -> NsId {
 }
 
 /// unshare(CLONE_NEWUSER) for the calling thread: it moves into a fresh user
-/// namespace and gets a full capability set there. Single-threaded callers
+/// namespace, gets a full capability set there and stops sharing its
+/// filesystem context (CLONE_FS). Single-threaded callers
 /// only (the caller checks). 0 or a negative errno.
 pub fn unshare_user() -> isize {
     let pid = crate::current_pid();
@@ -585,6 +592,7 @@ pub fn unshare_user() -> isize {
         match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.caps = crate::caps::userns_root_caps(t.caps[3]);
+                t.fs_id = 0; // CLONE_NEWUSER implies CLONE_FS
                 let o = core::mem::replace(&mut t.userns, new);
                 crate::fsctx::publish(t);
                 crate::cred::bump_gen();
@@ -771,19 +779,29 @@ pub fn setgroups_denied(ns: NsId) -> bool { ns != 0 && SETGROUPS_DENY[ns as usiz
 
 /// Credentials (userns, host euid/egid, effective caps) of a process.
 #[derive(Clone, Copy)]
-pub struct Cr(NsId, u32, u32, u64);
+pub struct Cr(NsId, u32, u32, u64); // user namespace, euid, egid, effective capabilities
 
 /// Identity of a process frozen at open() time, like Linux `file->f_cred` of a
-/// map file, plus the target namespace captured at open (a counted reference,
+/// map file or sysctl, plus the target namespace captured at open (a counted reference,
 /// so the slot cannot be reused under the fd) and the target thread group.
-pub struct Opener { cr: Cr, _own: NsRef, tns: NsRef, tgid: u32 }
+pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, net: NsRef, tns: NsRef, tgid: u32 }
+impl Opener {
+    pub fn euid(&self) -> u32 { self.cr.1 }
+    pub fn fsuid(&self) -> u32 { self.fsuid }
+    pub fn userns(&self) -> NsId { self.cr.0 }
+    pub fn netns(&self) -> NsId { self.net.id() }
+    /// `caps::pid_capable_in` with what the task had then.
+    pub fn capable(&self, target: NsId, cap: u32) -> bool { crate::caps::capable_snap(self.cr.0, self.cr.1, self.cr.3, target, cap) }
+}
+/// [`snapshot`] of `pid` for a file that is about no other process.
+pub fn opener(pid: u32) -> Option<Opener> { snapshot(pid, pid) }
 
 /// Snapshot `pid` (the opener) and the user namespace of `target` (a tgid).
 pub fn snapshot(pid: u32, target: u32) -> Option<Opener> {
     let rq = crate::RUN_QUEUE.lock();
     let o = rq.find_pid(pid)?;
     let t = rq.find_pid(target)?;
-    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), _own: o.userns.clone(), tns: t.userns.clone(), tgid: target })
+    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), fsuid: o.fsuid, _own: o.userns.clone(), net: o.netns.clone(), tns: t.userns.clone(), tgid: target })
 }
 
 fn writer_info(pid: u32) -> Option<Cr> {
@@ -1012,6 +1030,17 @@ pub fn hold_checked(kind: u8, id: NsId) -> bool {
         if r.compare_exchange(v, v + 1, AcqRel, Relaxed).is_ok() { return true; }
     }
 }
+/// A number that names namespace `id` (which the caller's task is in, or holds) for as long as the system runs: never 0, and
+/// never another namespace's, also when the slot is used again.
+pub fn token(id: NsId) -> u64 { 1 | (id as u64) << 16 | (MNT_GEN[id as usize].load(Acquire) as u64) << 32 }
+/// The namespace of link `kind` that [`token`] named, held; None when it has ended.
+pub fn by_token(kind: u8, tok: u64) -> Option<NsRef> {
+    let id = (tok >> 16) as u16;
+    if tok & 1 == 0 || !hold_checked(kind, id) { return None; }
+    let r = NsRef(id);
+    // Held now, so the generation stands still.
+    if MNT_GEN[id as usize].load(Acquire) == (tok >> 32) as u32 { Some(r) } else { None }
+}
 /// Drop a reference taken by `hold_raw`.
 pub fn put_raw(id: NsId) { drop(NsRef(id)); }
 
@@ -1066,7 +1095,7 @@ pub fn owner_userns(kind: usize, id: NsId) -> NsId {
 }
 
 /// The caller's state a join is checked against.
-struct Ctx { userns: NsId, admin: bool, chroot: bool, pidns: NsId, euid: u32 }
+struct Ctx { userns: NsId, admin: bool, chroot: bool, pidns: NsId, euid: u32, fs_shared: bool }
 
 fn cap_in(ctx: &Ctx, target_userns: NsId) -> bool { ctx.admin && covers(ctx.userns, target_userns) }
 
@@ -1078,6 +1107,9 @@ fn check_join(ctx: &mut Ctx, kind: usize, id: NsId, alone: bool, chrooted: bool)
         0 => {
             if id == ctx.userns { return -22; }
             if !alone { return -22; }
+            // Linux userns_install: root and cwd shared with another task
+            // (CLONE_FS) would change under a task outside that namespace.
+            if ctx.fs_shared { return -22; }
             if chrooted { return -1; }
             let creator = id != 0 && PARENT[id as usize].load(Acquire) == ctx.userns
                 && OWNER_EUID[id as usize].load(Acquire) == ctx.euid;
@@ -1111,7 +1143,8 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
     let mut ctx = {
         let rq = crate::RUN_QUEUE.lock();
         match rq.find_pid(pid) {
-            Some(t) => Ctx { userns: t.userns.id(), admin: t.caps[0] >> 21 & 1 != 0, chroot: t.caps[0] >> 18 & 1 != 0, pidns: t.pidns.id(), euid: t.euid },
+            Some(t) => Ctx { userns: t.userns.id(), admin: t.caps[0] >> 21 & 1 != 0, chroot: t.caps[0] >> 18 & 1 != 0, pidns: t.pidns.id(), euid: t.euid,
+                               fs_shared: crate::fs_shared_locked(&rq, pid, false) },
             None => return -3,
         }
     };
@@ -1125,16 +1158,11 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
     let mut old: alloc::vec::Vec<NsRef> = alloc::vec::Vec::new();
     {
         let mut rq = crate::RUN_QUEUE.lock();
-        let Some(t) = rq.find_pid(pid) else { return -3 };
-        // A mount-namespace join replaces the task's fs struct view: refuse
-        // while root/cwd are shared with other tasks (CLONE_FS), before any
-        // entry is applied.
-        if items.iter().any(|(k, _)| *k == 4) && t.fs_id != 0 {
-            let fid = t.fs_id;
-            if rq.live_slots().filter_map(|i| rq.get(i)).any(|o| o.pid != pid && o.fs_id == fid && o.state != crate::task::TaskState::Zombie) {
-                return -22;
-            }
-        }
+        // A mount-namespace join replaces the task's fs struct view, and a
+        // user-namespace join grants rights that must not reach the root of
+        // a task outside it: refuse while root/cwd are shared with other
+        // tasks (CLONE_FS), before any entry is applied.
+        if items.iter().any(|(k, _)| matches!(*k, 0 | 4)) && crate::fs_shared_locked(&rq, pid, false) { return -22; }
         let Some(t) = rq.find_pid_mut(pid) else { return -3 };
         for (kind, n) in items {
             match kind {
@@ -1235,6 +1263,10 @@ pub fn setns_fd(kind: usize, id: NsId, nstype: usize, alone: bool, chrooted: boo
 pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize {
     const KNOWN: usize = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
     if flags == 0 || flags & !KNOWN != 0 { return -22; }
+    // Linux validate_nsset: the right to look into the process, as for its
+    // /proc/<pid>/ns files.
+    let r = crate::cred::ptrace_attach_check(tgid);
+    if r < 0 { return r; }
     let mut items = alloc::vec::Vec::new();
     {
         let rq = crate::RUN_QUEUE.lock();
@@ -1424,6 +1456,22 @@ fn if_exists(ns: NsId, name: &[u8]) -> bool {
         if i > 64 { return false; }
     }
 }
+/// `idx`-th link of netns `ns` that has per-interface sysctls of its own (`lo` has static ones), for listing `conf/`.
+pub fn ifctl_link(ns: NsId, idx: usize, out: &mut [u8; 16]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i <= 64 {
+        let l = if_name(ns, i, out);
+        if l == 0 { break; }
+        if &out[..l] != b"lo" { if n == idx { return l; } n += 1; }
+        i += 1;
+    }
+    0
+}
+/// Does `ifctl_link` list `name` in netns `ns`?
+pub fn ifctl_has(ns: NsId, name: &[u8]) -> bool { name != b"lo" && if_exists(ns, name) }
+/// File names below `/proc/sys/net/<ipv>/conf/<if>/` (`ipv`: "ipv4" or "ipv6").
+pub fn ifctl_fields(ipv: &str) -> impl Iterator<Item = &'static str> + '_ { IF_FIELDS.iter().filter(move |f| f.0 == ipv).map(|f| f.1) }
+
 fn static_field(ns: NsId, scope: &str, ipv: &str, field: &str) -> u32 {
     let mut buf = [0u8; 64]; let mut n = 0;
     for part in [ipv, "/conf/", scope, "/", field] { for &c in part.as_bytes() { buf[n] = c; n += 1; } }

@@ -13,7 +13,8 @@ extern "C" {
     fn arch_kmod_params(buf: *mut u8, cap: usize) -> usize;
 }
 
-/// (module, parameter, value) of every module parameter: built-in and loadable modules alike, read-only.
+/// (module, parameter, value) of every module parameter, built-in and loadable modules alike: those of [`crate::params`] with
+/// the value in force, the others as given at boot.
 pub fn params() -> Vec<(String, String, String)> {
     let mut buf = alloc::vec![0u8; 4096];
     let mut n;
@@ -23,17 +24,32 @@ pub fn params() -> Vec<(String, String, String)> {
         if n < buf.len() || buf.len() >= (1 << 20) { break; }
         let l = buf.len() * 2; buf = alloc::vec![0u8; l];
     }
-    core::str::from_utf8(&buf[..n.min(buf.len())]).unwrap_or("").lines().filter_map(|l| {
+    let mut v: Vec<(String, String, String)> = core::str::from_utf8(&buf[..n.min(buf.len())]).unwrap_or("").lines().filter_map(|l| {
         let mut f = l.splitn(3, '\t');
         Some((f.next()?.into(), f.next()?.into(), f.next()?.into()))
-    }).collect()
+    }).collect();
+    for p in crate::params::all() {
+        match v.iter_mut().find(|r| r.0 == p.module && r.1 == p.name) {
+            Some(r) => r.2 = p.text(),
+            None => v.push((p.module.into(), p.name.into(), p.text())),
+        }
+    }
+    v
 }
 
-/// `/sys/module/<name>/parameters`: one read-only file per parameter of the module.
+/// `/sys/module/<name>/parameters`: one file per parameter of the module, writable (by root) for those of [`crate::params`].
 struct Params { module: String }
 impl DirProvider for Params {
     fn lookup(&self, n: &[u8]) -> Option<Spec> {
         let n = core::str::from_utf8(n).ok()?;
+        if let Some(p) = crate::params::find(&self.module, n) {
+            let show: Show = Arc::new(move |o: &mut Vec<u8>| { o.extend_from_slice(p.text().as_bytes()); o.push(b'\n'); });
+            let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::Cx| {
+                if !(cx.userns == 0 && cx.caps & (1u64 << 1) != 0) { return Err(fscore::EACCES); } // CAP_DAC_OVERRIDE
+                p.store(d).map(|_| d.len())
+            });
+            return Some(Spec::attr_rw(show, store));
+        }
         params().into_iter().find(|p| p.0 == self.module && p.1 == n)?;
         let (m, n) = (self.module.clone(), n.to_string());
         Some(attr(move |o| {

@@ -72,6 +72,20 @@ macro_rules! check {
 }
 use check;
 
+/// LEANDROS: `set_hardware_addr` was given an address no interface can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AddressError;
+
+impl core::fmt::Display for AddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "not a unicast address of this medium")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for AddressError {}
+
 /// A  network interface.
 ///
 /// The network interface logically owns a number of other data structures; to avoid
@@ -332,25 +346,16 @@ impl Interface {
 
     /// Set the HardwareAddress address of the interface.
     ///
-    /// # Panics
-    /// This function panics if the address is not unicast, and if the medium is not Ethernet or
-    /// Ieee802154.
+    /// LEANDROS: an address that is not unicast or not of the device's medium
+    /// is an error, and the interface keeps the one it has.
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-    pub fn set_hardware_addr(&mut self, addr: HardwareAddress) {
+    pub fn set_hardware_addr(&mut self, addr: HardwareAddress) -> Result<(), AddressError> {
+        if addr.medium() != self.inner.caps.medium || !addr.is_unicast() {
+            return Err(AddressError);
+        }
         self.inner.epoch = self.inner.epoch.wrapping_add(1);
-        #[cfg(all(feature = "medium-ethernet", not(feature = "medium-ieee802154")))]
-        assert!(self.inner.caps.medium == Medium::Ethernet);
-        #[cfg(all(feature = "medium-ieee802154", not(feature = "medium-ethernet")))]
-        assert!(self.inner.caps.medium == Medium::Ieee802154);
-
-        #[cfg(all(feature = "medium-ieee802154", feature = "medium-ethernet"))]
-        assert!(
-            self.inner.caps.medium == Medium::Ethernet
-                || self.inner.caps.medium == Medium::Ieee802154
-        );
-
-        InterfaceInner::check_hardware_addr(&addr);
         self.inner.hardware_addr = addr;
+        Ok(())
     }
 
     /// Get the IP addresses of the interface.
@@ -393,13 +398,18 @@ impl Interface {
 
     /// Update the IP addresses of the interface.
     ///
-    /// # Panics
-    /// This function panics if any of the addresses are not unicast.
-    pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
+    /// LEANDROS: false if `f` left an address that is neither unicast nor
+    /// unspecified; the interface keeps the addresses it had.
+    pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) -> bool {
+        let mut addrs = self.inner.ip_addrs.clone();
+        f(&mut addrs);
+        if !InterfaceInner::check_ip_addrs(&addrs) {
+            return false;
+        }
         self.inner.epoch = self.inner.epoch.wrapping_add(1);
-        f(&mut self.inner.ip_addrs);
+        self.inner.ip_addrs = addrs;
         InterfaceInner::flush_cache(&mut self.inner);
-        InterfaceInner::check_ip_addrs(&self.inner.ip_addrs)
+        true
     }
 
     /// Check whether the interface has the given IP address assigned.
@@ -1251,19 +1261,10 @@ impl InterfaceInner {
         self.now = now
     }
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-    fn check_hardware_addr(addr: &HardwareAddress) {
-        if !addr.is_unicast() {
-            panic!("Hardware address {addr} is not unicast")
-        }
-    }
-
-    fn check_ip_addrs(addrs: &[IpCidr]) {
-        for cidr in addrs {
-            if !cidr.address().is_unicast() && !cidr.address().is_unspecified() {
-                panic!("IP address {} is not unicast", cidr.address())
-            }
-        }
+    fn check_ip_addrs(addrs: &[IpCidr]) -> bool {
+        addrs
+            .iter()
+            .all(|cidr| cidr.address().is_unicast() || cidr.address().is_unspecified())
     }
 
     #[cfg(feature = "medium-ieee802154")]
@@ -1808,11 +1809,21 @@ impl InterfaceInner {
         // LEANDROS: an IPv6 packet to one of this interface's own addresses
         // (::1 on the Ethernet-medium loopback; smoltcp never answers an NS
         // for ::1) needs no neighbor discovery: it goes to our own MAC.
-        #[cfg(all(feature = "medium-ethernet", feature = "proto-ipv6"))]
-        if let IpAddress::Ipv6(_) = dst_addr {
-            if matches!(self.caps.medium, Medium::Ethernet) && self.has_ip_addr(*dst_addr) {
-                return Ok((self.hardware_addr, tx_token));
+        // The same for 127.0.0.0/8 on the interface that owns it. Asking
+        // itself by ARP cost the first packet to each such address a poll
+        // that never came (the request does not count as progress) and, with
+        // one request a second per interface, up to two seconds.
+        #[cfg(feature = "medium-ethernet")]
+        if matches!(self.caps.medium, Medium::Ethernet)
+            && match dst_addr {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddress::Ipv4(a) => a.is_loopback(),
+                #[cfg(feature = "proto-ipv6")]
+                IpAddress::Ipv6(_) => true,
             }
+            && self.has_ip_addr(*dst_addr)
+        {
+            return Ok((self.hardware_addr, tx_token));
         }
 
         let dst_addr = self

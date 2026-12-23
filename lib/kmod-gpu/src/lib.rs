@@ -142,6 +142,7 @@ pub fn host_capable(cap: u32) -> bool { kmod_kapi::nv::host_capable(cap) }
 pub mod sched {
     pub use kmod_kapi::sched::monotonic_ns;
     pub fn current_pid() -> u32 { kmod_kapi::sys_common::current_pid() }
+    pub fn current_euid() -> u32 { kmod_kapi::nv::current_euid() }
     pub mod kthread {
         pub use kmod_kapi::sched::kthread::{msleep, spawn};
         pub fn sleep_ns(ns: u64) { kmod_kapi::sys_common::sleep_until(super::monotonic_ns().saturating_add(ns)) }

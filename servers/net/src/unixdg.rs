@@ -225,8 +225,9 @@ pub(super) fn wake_tag(e: &SockEntry) -> sched::PollTag {
 
 /// Resolve a sockaddr_un name to `(sock_id, sock_type)` of a live bound
 /// socket: an abstract name matches by bytes, a pathname goes through the VFS.
-pub(super) fn resolve(pid: u32, slot: usize, pbytes: &[u8; PATH_MAX], path_len: usize,
-                      host: Option<&[u8]>) -> Result<(u64, u8), i32> {
+pub(super) fn resolve(pid: u32, slot: usize, ua: &UnixAddr) -> Result<(u64, u8), i32> {
+    let (pbytes, path_len) = (&ua.name, ua.len);
+    if path_len == 0 || path_len > PATH_MAX { return Err(-22); }
     if pbytes[0] == 0 {
         let nsid = sock_netns(pid, slot);
         let bound = BOUND_PATHS.lock();
@@ -241,9 +242,9 @@ pub(super) fn resolve(pid: u32, slot: usize, pbytes: &[u8; PATH_MAX], path_len: 
     let name_end = pbytes[..path_len].iter().position(|&b| b == 0).unwrap_or(path_len);
     let name = &pbytes[..name_end];
     if name.is_empty() { return Err(-22); }
-    // The system call resolves every pathname in the caller's root and mount
-    // namespace; one without that is not looked up.
-    let Some(host) = host else { return Err(-14) };
+    // Resolved by the system call in the caller's root and mount namespace;
+    // a pathname without that is not looked up.
+    let Some(host) = ua.host else { return Err(-22) };
     let r = vfs::unix_resolve_node(pid, host); // sock_id (>=0) or -errno
     if r < 0 { return Err(r as i32); }
     let sock_id = r as u64;
@@ -278,7 +279,7 @@ pub(super) fn autobind(pid: u32, fd: usize) -> Result<(), i32> {
             if tries > 0x10_0000 { return Err(-98); }
         }
         let Some(idx) = bound.iter().position(|b| !b.in_use) else { return Err(-12) };
-        bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, is_abstract: true,
+        bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, shut: 0, is_abstract: true,
                                  sock_type: SOCK_DGRAM as u8, netns: nsid, refs: 1,
                                  _owner_pid: pid, _owner_sock: slot };
         idx
@@ -309,13 +310,12 @@ pub(super) fn disconnect(pid: u32, fd: usize) -> Option<Message> {
     Some(ok_reply())
 }
 
-pub(super) fn connect(pid: u32, fd: usize, e: &SockEntry, pbytes: &[u8; PATH_MAX], path_len: usize,
-                      host: Option<&[u8]>) -> Message {
+pub(super) fn connect(pid: u32, fd: usize, e: &SockEntry, ua: &UnixAddr) -> Message {
     let Some(slot) = fd_to_slot(fd) else { return err_reply(-9) };
     if sock_opts(e.ofd).passcred {
         if let Err(er) = autobind(pid, fd) { return err_reply(er); }
     }
-    let (dst, tt) = match resolve(pid, slot, pbytes, path_len, host) { Ok(v) => v, Err(er) => return err_reply(er) };
+    let (dst, tt) = match resolve(pid, slot, ua) { Ok(v) => v, Err(er) => return err_reply(er) };
     if tt != SOCK_DGRAM as u8 { return err_reply(-91); } // EPROTOTYPE
     let me = sock_entry(pid, fd).unwrap_or_else(|| e.clone());
     let (my_sid, _) = my_name(&me);
@@ -339,9 +339,7 @@ pub(super) fn getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usi
 /// shutdown() of a datagram socket (bound or not): the UDP-style bits.
 pub(super) fn shutdown(e: &SockEntry, how: usize) -> Message {
     let bits = match how { SHUT_RD => SHUT_RD_BIT, SHUT_WR => SHUT_WR_BIT, _ => SHUT_RD_BIT | SHUT_WR_BIT };
-    let mut o = sock_opts(e.ofd);
-    o.shut |= bits;
-    set_sock_opts(e.ofd, o);
+    set_shut(e.ofd, |b| b | bits);
     if bits & SHUT_RD_BIT != 0 {
         let (sid, _) = my_name(e);
         if sid != 0 {
@@ -357,9 +355,9 @@ pub(super) fn shutdown(e: &SockEntry, how: usize) -> Message {
 fn drop_fds(fds: Vec<XferFd>) { for x in fds { xfer_drop(x); } }
 
 /// Send one datagram from `e`. `name`: the user sockaddr (ptr, len), if the
-/// caller gave one.
+/// caller gave one; `ua`: the same, read by the system call.
 fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(usize, usize)>,
-             host: Option<&[u8]>, fds: Vec<XferFd>, explicit: Option<Ucred>) -> Message {
+             ua: Option<&UnixAddr>, fds: Vec<XferFd>, explicit: Option<Ucred>) -> Message {
     let ofd = e.ofd;
     let opts = sock_opts(ofd);
     if data.len() > unix_sndbuf(ofd).saturating_sub(32) || data.len() > UNIX_DGRAM_MAX {
@@ -370,18 +368,15 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
     let Some(slot) = fd_to_slot(fd) else { drop_fds(fds); return err_reply(-9) };
     let mut named = false;
     let dst = match name {
-        Some((ptr, len)) if ptr != 0 && len > 0 => {
+        Some((ptr, len)) if ua.is_some() || (ptr != 0 && len > 0) => {
             named = true;
-            if len < 3 || len > 2 + PATH_MAX { drop_fds(fds); return err_reply(-22); }
-            match sched::uaccess::read_user::<u16>(ptr) {
-                Some(f) if f as usize == AF_UNIX => {}
-                Some(_) => { drop_fds(fds); return err_reply(-22); }
-                None => { drop_fds(fds); return err_reply(-14); }
-            }
-            let path_len = len - 2;
-            let mut pbytes = [0u8; PATH_MAX];
-            if !ucopy_in(&mut pbytes[..path_len], ptr + 2) { drop_fds(fds); return err_reply(-14); }
-            match resolve(pid, slot, &pbytes, path_len, host) {
+            let Some(ua) = ua else {
+                // Too short, too long or of another family; or not readable.
+                let bad = (3..=2 + PATH_MAX).contains(&len) && sched::uaccess::read_user::<u16>(ptr).is_none();
+                drop_fds(fds);
+                return err_reply(if bad { -14 } else { -22 });
+            };
+            match resolve(pid, slot, ua) {
                 Ok((sid, tt)) => {
                     if tt != SOCK_DGRAM as u8 { drop_fds(fds); return err_reply(-91); }
                     sid
@@ -421,7 +416,7 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
 
 /// send/sendto on a datagram socket.
 pub(super) fn send_k(pid: u32, fd: usize, e: SockEntry, buf_ptr: usize, len: usize,
-                     addr_ptr: usize, addrlen: usize, kdata: Option<Vec<u8>>, host: Option<&[u8]>) -> Message {
+                     addr_ptr: usize, addrlen: usize, kdata: Option<Vec<u8>>, ua: Option<&UnixAddr>) -> Message {
     let data = match kdata {
         Some(d) => d,
         None => {
@@ -433,14 +428,14 @@ pub(super) fn send_k(pid: u32, fd: usize, e: SockEntry, buf_ptr: usize, len: usi
             d
         }
     };
-    send_data(pid, fd, &e, data, Some((addr_ptr, addrlen)), host, Vec::new(), None)
+    send_data(pid, fd, &e, data, Some((addr_ptr, addrlen)), ua, Vec::new(), None)
 }
 
 /// sendmsg on a datagram socket: msg_name, the iovecs, SCM_RIGHTS and an
 /// explicit SCM_CREDENTIALS.
 pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn: bool,
                       one: Option<(usize, usize)>, iov_ptr: usize, iovcnt: usize,
-                      ctrl: &[u8], host: Option<&[u8]>) -> Message {
+                      ctrl: &[u8], ua: Option<&UnixAddr>) -> Message {
     let (name_ptr, name_len) = if syn { (0, 0) } else {
         let Some(p) = sched::uaccess::read_user::<usize>(msghdr_ptr) else { return err_reply(-14) };
         let Some(l) = sched::uaccess::read_user::<u32>(msghdr_ptr + 8) else { return err_reply(-14) };
@@ -465,7 +460,7 @@ pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn:
             None => { drop_fds(batch); return err_reply(-9); }
         }
     }
-    send_data(pid, fd, &e, data, Some((name_ptr, name_len)), host, batch, explicit)
+    send_data(pid, fd, &e, data, Some((name_ptr, name_len)), ua, batch, explicit)
 }
 
 /// recv/recvfrom: the head datagram into `buf_ptr`.
@@ -529,25 +524,15 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
     val_reply((if truncated && flags & MSG_TRUNC as usize != 0 { full } else { off }) as u64)
 }
 
-/// The host path the kernel resolved for a pathname destination (args 6-7 of
-/// NET_SEND / NET_SENDMSG), so a chrooted or mount-namespace sender reaches
-/// the socket node a plain open() would.
-fn host_arg(msg: &Message) -> Option<&'static [u8]> {
-    let (ptr, len) = (arg(msg, 6) as usize, arg(msg, 7) as usize);
-    if ptr == 0 || len == 0 { return None; }
-    // SAFETY: a kernel buffer owned by the calling syscall (see `host_path_arg`).
-    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
-}
-
-/// NET_SEND carrying a host path: only for a datagram socket.
+/// NET_SEND to an AF_UNIX address: only for a datagram socket.
 pub(super) fn handle_send(pid: u32, msg: &Message) -> Option<Message> {
     let fd = arg(msg, 0) as usize;
     let e = dg_entry(pid, fd)?;
     Some(send_k(pid, fd, e, arg(msg, 1) as usize, arg(msg, 2) as usize,
-                arg(msg, 4) as usize, arg(msg, 5) as usize, None, host_arg(msg)))
+                arg(msg, 4) as usize, arg(msg, 5) as usize, None, unix_addr_arg(msg, 6)))
 }
 
-/// NET_SENDMSG carrying a host path (a real msghdr, not a writev).
+/// NET_SENDMSG to an AF_UNIX address (a real msghdr, not a writev).
 pub(super) fn handle_sendmsg(pid: u32, msg: &Message) -> Option<Message> {
     let fd = arg(msg, 0) as usize;
     let mh = arg(msg, 1) as usize;
@@ -558,30 +543,31 @@ pub(super) fn handle_sendmsg(pid: u32, msg: &Message) -> Option<Message> {
     };
     if cp != 0 && cl > 0 && !sched::uaccess::user_range_ok(cp, cl) { return Some(err_reply(-14)); }
     let ctrl = match read_control(cp, cl) { Ok(c) => c, Err(er) => return Some(err_reply(er)) };
-    Some(sendmsg(pid, fd, e, mh, false, None, iov, cnt, &ctrl, host_arg(msg)))
+    Some(sendmsg(pid, fd, e, mh, false, None, iov, cnt, &ctrl, unix_addr_arg(msg, 6)))
 }
 
-/// GC view of the inboxes: for each bound datagram socket (by `BoundPath`
-/// index) the graph nodes of the sockets queued as SCM_RIGHTS in its inbox.
-/// Caller holds BOUND_PATHS (passed in); UNIX_INBOX is the innermost lock.
-pub(super) fn gc_edges(bp: &[BoundPath]) -> Vec<(usize, Vec<usize>)> {
-    let m = UNIX_INBOX.lock();
-    let mut out = Vec::new();
-    for (bi, b) in bp.iter().enumerate() {
-        if !b.in_use { continue; }
-        let Some(ib) = m.get(&b.sock_id) else { continue };
-        let t: Vec<usize> = ib.q.iter().flat_map(|d| d.fds.iter()).filter_map(gc_target).collect();
-        if !t.is_empty() { out.push((bi, t)); }
-    }
-    out
-}
+/// The inboxes as the collector sees them, locked. Caller holds BOUND_PATHS;
+/// UNIX_INBOX is the innermost lock.
+pub(super) struct GcInboxes(spin::MutexGuard<'static, BTreeMap<u64, Inbox>>);
 
-/// Lift every queued fd out of the inbox of `sid` (the GC found it
-/// unreachable). The datagrams stay, without their descriptors.
-pub(super) fn gc_take(sid: u64) -> Vec<XferFd> {
-    let mut out = Vec::new();
-    if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) {
-        for d in ib.q.iter_mut() { out.append(&mut d.fds); }
+impl GcInboxes {
+    pub(super) fn lock() -> Self { Self(UNIX_INBOX.lock()) }
+
+    /// The graph nodes of the sockets queued as SCM_RIGHTS in the inbox of `sid`.
+    pub(super) fn each(&self, sid: u64, f: impl FnMut(usize)) {
+        if let Some(ib) = self.0.get(&sid) { ib.q.iter().flat_map(|d| d.fds.iter()).filter_map(gc_target).for_each(f); }
     }
-    out
+
+    /// Lift the queued fds out of the inbox of `sid` (the GC found it
+    /// unreachable) into `out` from `k` on; false when it is full. The
+    /// datagrams stay, without their descriptors.
+    pub(super) fn take(&mut self, sid: u64, out: &mut [Vec<XferFd>], k: &mut usize) -> bool {
+        let Some(ib) = self.0.get_mut(&sid) else { return true };
+        for d in ib.q.iter_mut().filter(|d| !d.fds.is_empty()) {
+            if *k == out.len() { return false; }
+            out[*k] = core::mem::take(&mut d.fds);
+            *k += 1;
+        }
+        true
+    }
 }

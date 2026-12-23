@@ -5,10 +5,12 @@
 //! btctl scan [SECS]               inquiry + LE scan (default 10 s), prints devices as found
 //! btctl devices                   known devices      (alias: list)
 //! btctl paired-devices            bonded devices only
-//! btctl pair ADDR                 bond (SSP just-works / PIN 0000), stores the link key
-//! btctl connect ADDR [PSM]        no PSM: bring the link up + authenticate (pair if needed);
-//!                                 with PSM (e.g. 0x13 HID interrupt): open the channel and hex-dump
-//!                                 what arrives until the peer closes it
+//! btctl pair ADDR                 bond (SSP just-works / PIN 0000), stores the link key; for a paired
+//!                                 device that was reset: replaces its key
+//! btctl connect ADDR [PSM]        no PSM: bring the link up + authenticate (an unpaired device is
+//!                                 paired first; a paired one is never paired again);
+//!                                 with PSM (e.g. 0x13 HID interrupt, paired devices only): open the
+//!                                 channel and hex-dump what arrives until the peer closes it
 //! btctl disconnect ADDR
 //! btctl remove ADDR               forget the link key
 //! ```
@@ -34,6 +36,9 @@ fn fail(what: &str, e: Error) -> i32 {
         Error::Io(e) => eprintln!("btctl: {}: errno {}", what, e),
         Error::Status(s) => eprintln!("btctl: {}: {}", what, status::name(s)),
     }
+    if what == "connect" && e == Error::Status(status::AUTH_FAILED) {
+        eprintln!("btctl: the device is not paired, or it has lost its pairing: btctl remove ADDR, then btctl pair ADDR");
+    }
     1
 }
 
@@ -41,6 +46,7 @@ fn print_dev(prefix: &str, d: &DeviceInfo) {
     say!("{}Device {} {}", prefix, d.addr, if d.name.is_empty() { "(unknown)" } else { d.name.as_str() });
     if d.flags & 4 != 0 { say!(" [LE]"); }
     if d.flags & 1 != 0 { say!(" [paired]"); }
+    if d.flags & 16 != 0 { say!(" [key rejected: remove and pair again]"); }
     if d.flags & 2 != 0 { say!(" [connected]"); }
     if d.class != 0 { say!(" class 0x{:06x}", d.class); }
     if d.rssi != 0 { say!(" rssi {}", d.rssi); }
@@ -108,7 +114,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         "connect" => {
             let a = addr.unwrap();
             let Some(psm) = a3.map(parse_num) else {
-                return match bt.pair(a) {
+                let mut paired = false;
+                if let Err(e) = bt.devices(Msg::Devices, btd::bt_host::api::op::DEVICES, |d| paired |= d.addr == a && d.flags & 1 != 0) {
+                    return fail("connect", e);
+                }
+                // btd authenticates a paired device for any channel, SDP included.
+                let r = if paired { bt.connect(a, 0x0001).map(|_| ()) } else { bt.pair(a) };
+                return match r {
                     Ok(()) => { sayln!("Connection successful"); 0 }
                     Err(e) => fail("connect", e),
                 };

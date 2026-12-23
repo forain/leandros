@@ -9,6 +9,9 @@ extern crate alloc;
 
 #[path = "../../src/vifsel.rs"]
 mod vifsel;
+#[path = "../../src/addrcheck.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub mod addrcheck;
 #[path = "../../src/rxpolicy.rs"]
 pub mod rxpolicy;
 #[path = "../../src/dhcp6time.rs"]
@@ -42,6 +45,8 @@ mod rxcheck_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]
+mod addrcheck_tests;
+#[cfg(test)]
 mod latestack_tests;
 #[cfg(test)]
 mod dhcp6time_tests;
@@ -53,6 +58,15 @@ mod lotap_tests;
 mod loplace_tests;
 #[cfg(test)]
 mod pollwake_tests;
+#[cfg(test)]
+mod rxnext_tests;
+#[cfg(test)]
+mod loarp_tests;
+#[path = "../../src/rxturn.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod rxturn;
+#[cfg(test)]
+mod rxturn_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "sockrace"
+version = "0.1.0"
+edition = "2021"
+description = "sockets closed by one thread while another is inside a call on them"
+
+# Standalone, outside the userland workspace.
+[[bin]]
+name = "sockrace"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

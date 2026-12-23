@@ -27,7 +27,7 @@
 //! netif's carrier, address, route or DNS changed. Link-only events also go
 //! through `drivers::netdev::set_link_hook`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use smoltcp::wire::IpAddress;
 use spin::Mutex;
 
@@ -295,10 +295,15 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Stats { rx_bytes: AtomicU64::new(0), rx_pkts: AtomicU64::new(0), rx_drop: AtomicU64::new(0),
                 tx_bytes: AtomicU64::new(0), tx_pkts: AtomicU64::new(0), tx_drop: AtomicU64::new(0),
                 tx_held: AtomicU64::new(0), rx_weak_host: AtomicU64::new(0) }
+    }
+    pub(crate) fn reset(&self) {
+        for c in [&self.rx_bytes, &self.rx_pkts, &self.rx_drop, &self.tx_bytes, &self.tx_pkts, &self.tx_drop, &self.tx_held, &self.rx_weak_host] {
+            c.store(0, Ordering::Relaxed);
+        }
     }
     pub(crate) fn rx(&self, len: usize) {
         self.rx_pkts.fetch_add(1, Ordering::Relaxed);
@@ -310,18 +315,18 @@ impl Stats {
     }
 }
 
-/// A netif was removed: its routing, lease, admin and counter state start from scratch for the next one in the slot.
+/// A netif was removed: its routing, lease, admin, carrier and counter state start from scratch for the next one in the slot.
 pub(crate) fn reset_nic(id: u8) {
     IFRT.lock()[id as usize] = IfRt::new();
     *DHCP[id as usize].lock() = DhcpState { lease: None, restarts: 0, leases: 0, lost: 0 };
     ADMIN_DOWN[id as usize].store(false, Ordering::Relaxed);
-    let st = &STATS[id as usize];
-    for c in [&st.rx_bytes, &st.rx_pkts, &st.rx_drop, &st.tx_bytes, &st.tx_pkts, &st.tx_drop, &st.tx_held, &st.rx_weak_host] {
-        c.store(0, Ordering::Relaxed);
-    }
+    STATS[id as usize].reset();
+    for c in &CARRIER[id as usize] { c.store(0, Ordering::Relaxed); }
 }
 
 pub(crate) static STATS: [Stats; MAX_NETIF] = [const { Stats::new() }; MAX_NETIF];
+/// How often a NIC's carrier came and went.
+pub(crate) static CARRIER: [[AtomicU32; 2]; MAX_NETIF] = [const { [const { AtomicU32::new(0) }; 2] }; MAX_NETIF];
 
 // ── per-netif DHCP client state (/proc/net/nic) ─────────────────────────────
 

@@ -1049,6 +1049,14 @@ build_futextest() {
     "$ROOT_DIR/userland/futextest/build.sh" "$arch"
 }
 
+# Function to build pkttest -- AF_PACKET sockets (userland/pkttest). Same shape
+# as futextest.
+build_pkttest() {
+    local arch="$1"
+    echo "📦 Building $arch pkttest..."
+    "$ROOT_DIR/userland/pkttest/build.sh" "$arch"
+}
+
 # Function to build schedstress -- scheduler stress test (userland/
 # schedstress, lane percpu). Same shape as killmt.
 build_schedstress() {
@@ -1103,6 +1111,14 @@ build_fpostest() {
     local arch="$1"
     echo "Building $arch fpostest..."
     "$ROOT_DIR/userland/fpostest/build.sh" "$arch"
+}
+
+# Function to build sockrace -- a socket closed while another thread uses it
+# (userland/sockrace). Same shape as oomtest.
+build_sockrace() {
+    local arch="$1"
+    echo "Building $arch sockrace..."
+    "$ROOT_DIR/userland/sockrace/build.sh" "$arch"
 }
 
 # Function to build greetd-login -- start a desktop session from a root
@@ -1519,6 +1535,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_spawnwedge crate_step userland/spawnwedge build_spawnwedge "$arch"
     phase build_killmt crate_step userland/killmt build_killmt "$arch"
     phase build_futextest crate_step userland/futextest build_futextest "$arch"
+    phase build_pkttest crate_step userland/pkttest build_pkttest "$arch"
     phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
     phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"
     phase build_schedstress crate_step userland/schedstress build_schedstress "$arch"
@@ -1528,6 +1545,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_pidwraptest crate_step userland/pidwraptest build_pidwraptest "$arch"
     phase build_oomtest crate_step userland/oomtest build_oomtest "$arch"
     phase build_fpostest crate_step userland/fpostest build_fpostest "$arch"
+    phase build_sockrace crate_step userland/sockrace build_sockrace "$arch"
     phase build_blanktest crate_step userland/blanktest build_blanktest "$arch"
     phase build_mintest crate_step userland/mintest build_mintest "$arch"
     phase build_greetdlogin crate_step userland/greetdlogin build_greetdlogin "$arch"

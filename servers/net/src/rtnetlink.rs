@@ -10,6 +10,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use crate::addrcheck;
 
 #[cfg(test)]
 extern crate alloc;
@@ -109,6 +110,8 @@ pub struct Link {
     pub mtu: u32,
     pub up: bool,
     pub running: bool,
+    /// IFLA_OPERSTATE (IF_OPER_*).
+    pub oper: u8,
     pub loopback: bool,
     /// A tun/tap device (IFLA_INFO_KIND "tun").
     pub tap: bool,
@@ -197,8 +200,7 @@ pub fn link_msg(l: &Link, f6: u32, seq: u32, pid: u32) -> Vec<u8> {
     attr(&mut v, IFLA_ADDRESS, &l.mac);
     attr(&mut v, IFLA_BROADCAST, if l.loopback { &[0u8; 6] } else { &[0xff; 6] });
     attr(&mut v, IFLA_MTU, &l.mtu.to_ne_bytes());
-    // IF_OPER_UNKNOWN for lo, IF_OPER_UP / IF_OPER_DOWN otherwise.
-    attr(&mut v, IFLA_OPERSTATE, &[if l.loopback { 0 } else if l.running { 6 } else { 2 }]);
+    attr(&mut v, IFLA_OPERSTATE, &[l.oper]);
     attr(&mut v, IFLA_TXQLEN, &1000u32.to_ne_bytes());
     if l.veth && l.peer != 0 { attr(&mut v, IFLA_LINK, &l.peer.to_ne_bytes()); }
     {
@@ -488,6 +490,7 @@ fn parse_write6(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             if msg[23] != RTN_UNICAST && ty == RTM_NEWROUTE { return Err(95); }
             let dst = if plen == 0 { [0; 16] } else { clamp6(a16(find_attr(msg, 12, RTA_DST)).ok_or(22)?, plen) };
             let gw = a16(find_attr(msg, 12, RTA_GATEWAY));
+            let gw = if ty == RTM_NEWROUTE { addrcheck::v6_gateway(gw)? } else { gw };
             let oif = find_attr(msg, 12, RTA_OIF).filter(|o| o.len() == 4).map_or(0, |o| rd32(o, 0));
             let prio = find_attr(msg, 12, RTA_PRIORITY).filter(|o| o.len() == 4).map(|o| rd32(o, 0));
             Ok(if ty == RTM_NEWROUTE {
@@ -506,7 +509,7 @@ pub fn parse_write(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             let addr = a4(find_attr(msg, 8, IFA_LOCAL)).or_else(|| a4(find_attr(msg, 8, IFA_ADDRESS))).ok_or(22)?;
             let (prefix, index) = (msg[17], rd32(msg, 20));
             if prefix > 32 { return Err(22); }
-            Ok(if ty == RTM_NEWADDR { RtOp::AddAddr { index, addr, prefix, excl: flags & NLM_F_EXCL != 0 } }
+            Ok(if ty == RTM_NEWADDR { RtOp::AddAddr { index, addr: addrcheck::v4_addr(addr)?, prefix, excl: flags & NLM_F_EXCL != 0 } }
                else { RtOp::DelAddr { index, addr, prefix } })
         }
         _ => {
@@ -521,6 +524,7 @@ pub fn parse_write(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             let m = mask(prefix);
             let dst = [dst[0] & m[0], dst[1] & m[1], dst[2] & m[2], dst[3] & m[3]];
             let gw = a4(find_attr(msg, 12, RTA_GATEWAY));
+            let gw = if ty == RTM_NEWROUTE { addrcheck::v4_gateway(gw)? } else { gw };
             let oif = find_attr(msg, 12, RTA_OIF).filter(|o| o.len() == 4).map_or(0, |o| rd32(o, 0));
             let prio = find_attr(msg, 12, RTA_PRIORITY).filter(|o| o.len() == 4).map(|o| rd32(o, 0));
             Ok(if ty == RTM_NEWROUTE {
@@ -576,9 +580,7 @@ fn nla_name(a: Option<&[u8]>) -> Option<String> {
 /// VETH_INFO_PEER body after its ifinfomsg): (name, mtu, mac, up, ns).
 fn veth_end(b: &[u8], ifi_flags: u32, ifi_change: u32) -> Result<VethPeer, i32> {
     let mtu = match nla_find(b, IFLA_MTU) { Some(m) if m.len() >= 4 => Some(rd32(m, 0)), Some(_) => return Err(22), None => None };
-    let mac = match nla_find(b, IFLA_ADDRESS) {
-        Some(a) if a.len() == 6 => Some([a[0], a[1], a[2], a[3], a[4], a[5]]), Some(_) => return Err(22), None => None,
-    };
+    let mac = addrcheck::link_mac(nla_find(b, IFLA_ADDRESS))?;
     let ns = if let Some(f) = nla_find(b, IFLA_NET_NS_FD) {
         if f.len() < 4 { return Err(22); }
         PeerNs::Fd(rd32(f, 0) as i32)
@@ -650,9 +652,7 @@ fn new_link(msg: &[u8], flags_nl: u16, env: &Env) -> i32 {
         let mtu = match find_attr(msg, 16, IFLA_MTU) {
             Some(m) if m.len() >= 4 => Some(rd32(m, 0)), Some(_) => return 22, None => None,
         };
-        let mac = match find_attr(msg, 16, IFLA_ADDRESS) {
-            Some(a) if a.len() == 6 => Some([a[0], a[1], a[2], a[3], a[4], a[5]]), Some(_) => return 22, None => None,
-        };
+        let mac = match addrcheck::link_mac(find_attr(msg, 16, IFLA_ADDRESS)) { Ok(m) => m, Err(e) => return e };
         let name = find_attr(msg, 16, IFLA_IFNAME).and_then(|n| {
             let n = &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())];
             core::str::from_utf8(n).ok().map(String::from)
@@ -960,7 +960,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
         let up = sched::ns::lo_admin_up(ns);
         v.push(Link {
             index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-            up, running: up, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true,
+            up, running: up, oper: if up { 0 } else { 2 }, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true,
             addr: if up { Some(([127, 0, 0, 1], 8)) } else { None },
         });
         v.extend(super::tunbe::links(ns));
@@ -968,7 +968,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
     }
     v.push(Link {
         index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-        up: true, running: true, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)),
+        up: true, running: true, oper: 0, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)),
     });
     for s in super::iface::snapshot() {
         v.push(Link {
@@ -977,7 +977,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
             mac: s.mac.unwrap_or([0; 6]),
             mtu: 1500,
             up: s.admin_up,
-            running: s.carrier && s.admin_up,
+            running: s.carrier && s.admin_up, oper: if s.carrier && s.admin_up { 6 } else { 2 },
             tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false,
             addr: if s.admin_up { s.addr } else { None },
         });
@@ -1013,11 +1013,11 @@ mod tests {
 
     fn links() -> Vec<Link> {
         alloc::vec![
-            Link { index: 1, name: "lo".into(), mac: [0; 6], mtu: 65536, up: true, running: true,
+            Link { index: 1, name: "lo".into(), mac: [0; 6], mtu: 65536, up: true, running: true, oper: 6,
                    tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)) },
             Link { index: 2, name: "eth0".into(), mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], mtu: 1500,
-                   up: true, running: true, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 2, 15], 24)) },
-            Link { index: 3, name: "wifi0".into(), mac: [2; 6], mtu: 1500, up: true, running: false,
+                   up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 2, 15], 24)) },
+            Link { index: 3, name: "wifi0".into(), mac: [2; 6], mtu: 1500, up: true, running: false, oper: 2,
                    tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: None },
         ]
     }
@@ -1159,7 +1159,7 @@ mod tests {
         let mut ls = Vec::new();
         for i in 0..100 {
             ls.push(Link { index: i + 1, name: alloc::format!("eth{}", i), mac: [1; 6], mtu: 1500,
-                           up: true, running: true, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 0, 1], 24)) });
+                           up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 0, 1], 24)) });
         }
         let out = handle_request(&req(RTM_GETLINK, 0x301, 1), &ls, 1);
         assert!(out.len() > 2);

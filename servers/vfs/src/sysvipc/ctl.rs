@@ -35,8 +35,8 @@ pub const FILES: &[&str] = &["shmmax", "shmall", "shmmni", "sem", "msgmax", "msg
 /// Index in [`FILES`] of `/proc/sys/kernel/<name>`.
 pub fn find(name: &[u8]) -> Option<usize> { FILES.iter().position(|f| f.as_bytes() == name) }
 
-pub fn show(pid: u32, file: usize, out: &mut Vec<u8>) {
-    let ns = sched::ns::ipcns_of(pid);
+/// The text of `file` in namespace `ns`, which the caller holds (as for [`store`]).
+pub fn show(ns: NsId, file: usize, out: &mut Vec<u8>) {
     settle(ns);
     let l = limits(ns);
     let v = match FILES[file] {
@@ -62,8 +62,8 @@ fn put(out: &mut Vec<u8>, mut v: u64) {
     out.extend_from_slice(&d[i..]);
 }
 
-pub fn may_write(pid: u32) -> bool {
-    sched::caps::pid_capable_in(pid, sched::ns::owner_userns(3, sched::ns::ipcns_of(pid)), CAP_SYS_ADMIN)
+pub fn may_write(pid: u32, ns: NsId) -> bool {
+    sched::caps::pid_capable_in(pid, sched::ns::owner_userns(3, ns), CAP_SYS_ADMIN)
 }
 
 fn number(t: &[u8], max: u64) -> Result<u64, i32> {
@@ -76,8 +76,7 @@ fn number(t: &[u8], max: u64) -> Result<u64, i32> {
     if v > max { Err(-22) } else { Ok(v) }
 }
 
-pub fn store(pid: u32, file: usize, data: &[u8]) -> Result<(), i32> {
-    let ns = sched::ns::ipcns_of(pid);
+pub fn store(ns: NsId, file: usize, data: &[u8]) -> Result<(), i32> {
     settle(ns);
     let mut it = data.split(|c| c.is_ascii_whitespace()).filter(|t| !t.is_empty());
     let mut l = limits(ns);

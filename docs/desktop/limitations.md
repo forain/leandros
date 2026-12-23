@@ -36,7 +36,7 @@ this page is the explanation.
 - **Brightness and volume hotkeys are partly unconfirmed.** The EliteBook 840 G5 brightness
   keys are mapped (`E0 12`/`E0 17`) but a real key press reaching the compositor has not been
   confirmed; other machines' keys appear as `kbd: unmapped sc` lines until mapped.
-- **cosmic-monitor has little disk or network data.** `/proc/diskstats` now counts I/Os, sectors, time, flushes and in-flight requests for every block driver (December 2026), but `/sys/class/net` and `/sys/devices/system/cpu` (cpufreq) do not exist (`/sys/class/drm` connectors now do, see [drm-kms.md](../graphics/drm-kms.md#sysfs-view-of-the-connectors)), so the disk/network graphs and GPU/frequency readouts stay empty; CPU, memory, load and the process list work. CPU is shown as user time (no user/system split is kept).
+- **cosmic-monitor has little disk or network data.** `/proc/diskstats` now counts I/Os, sectors, time, flushes and in-flight requests for every block driver (December 2026), and `/sys/class/net` has the interfaces with their counters, but `/sys/devices/system/cpu` (cpufreq) does not exist (`/sys/class/drm` connectors do, see [drm-kms.md](../graphics/drm-kms.md#sysfs-view-of-the-connectors)), so the GPU/frequency readouts stay empty; whether the graphs fill now has not been looked at; CPU, memory, load and the process list work. CPU is shown as user time (no user/system split is kept).
 - **cosmic-initial-setup's Network pages need the system bus.** They `unwrap()` `zbus::Connection::system()`; it works only with `DBUS_SYSTEM_BUS_ADDRESS` set as in the session, not from a bare shell.
 - **Headless portal Screenshot needs a stored grant.** The portal asks the user through an
   Access dialog first; without an answer (or a "screenshot" entry in the permission store) the
@@ -62,7 +62,7 @@ this page is the explanation.
   sets (a root `capset` drop is accepted with no effect); rlimits are stored but only
   `RLIMIT_NICE`/`RLIMIT_RTPRIO` are enforced; the private IPC syscalls, `SYS_SPAWN` and the
   serial debug write carry no credential check; `setsid()` still succeeds for a process-group
-  leader; `protected_regular`/`protected_fifos` are not implemented. Details are in
+  leader. Details are in
   [../servers/security.md](../servers/security.md).
 
 ### Applications and toolkits

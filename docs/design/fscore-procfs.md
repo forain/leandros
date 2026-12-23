@@ -3,7 +3,8 @@
 FS plan row 17 asked for /proc on `fscore::synth`. /proc is still answered by the VFS path intercepts (about 200
 `/proc` branches in `servers/vfs/src/lib.rs`, snapshots parked in ephemeral tmp slots by `proc_snapshot`), not by a
 synth mount. This lane fixed the user-visible semantics row 17 names inside that structure and added the tests
-that a synth port must keep green. The synth port has since landed in steps (see "Synth port"; `procfs.synth=1` is the default).
+that a synth port must keep green. What such a slot is, and what a write to it sets, is a value the kernel gives it (`tmppool::Snap`), never
+its name; the right to is asked of who opened it and of who writes. The synth port has since landed in steps (see "Synth port"; `procfs.synth=1` is the default).
 
 ## Done
 * **Stable handles**: `proc_ino(path)` = hash of the canonical path (`/proc/self` -> `/proc/<tgid>`,
@@ -42,7 +43,7 @@ that a synth port must keep green. The synth port has since landed in steps (see
   the intercepts are bypassed when the mount exists: the `handle_open` `gen_proc_system` arm, the `PROC_SYSTEM_FILES` stat answer
   and the RAMFS `version`/`cpuinfo` entries for open/stat/access (`proc_synth_owned`). `/proc/cmdline` (root-dependent redaction)
   and `mounts` / `self` / `sys/*` / `nvrm_state` stay on the intercepts.
-* **Knob**: `procfs.synth=0` (or `off`) on the kernel command line mounts nothing: the old path answers everything. Default 1.
+* **Knob**: `procfs.synth=0` (or `off`) on the kernel command line mounted nothing: the old path answered everything. Removed, see the last section.
   st_size of the moved files is 0 as on Linux (sysfs attributes report 4096).
 * **Measured** (x86_64 KVM, 1000 iterations of a shell loop, ms synth=1 / synth=0): `read < /proc/meminfo` 67 / 61, `[ -e
   /proc/meminfo ]` 36 / 35, `read < /proc/self/stat` 137 / 138, `[ -e /proc/self/stat ]` 41 / 40 (self/stat is not moved).
@@ -357,3 +358,43 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   it cannot be had.
 * Fixed-size buffers up to 32 KiB stay (sysfs attributes, `vtstat`, `cpufreq`): the allocator retries those.
 * Test: `oomtest procseq` (suite `procseq`, also in `regress`); timing: `oomtest procbench`.
+
+## All of /proc/sys (card proc-synth-gaps)
+* The mount claims `/proc/sys` and everything below it (`proc_sys_claim`), names that do not exist included. Only
+  `fs/ovl_selftest` stays with the VFS: its text comes from mounting and writing overlays, which must not run inside a /proc read.
+* New on the tree: `kernel/{hostname,domainname}` (the reader's UTS namespace), `fs/{nr_open,file-max,file-nr}`,
+  `kernel/random/{boot_id,uuid}` (`SysK::Gen`), every fixed value of the RAMFS table (`SysK::Fixed`) and `net/ipv{4,6}/conf/<link>/*`
+  (`ConfProv`, `LinkProv`: the links of the reader's network namespace; `DirProvider::per_caller` keeps the serve layer from remembering a name, or its
+  absence, for a second as it does for other provider names). An open file or directory keeps the network (`net/*`) or user
+  namespace (`user/*`) of whoever opened it, like Linux, which finds the table once: the open gate returns `sched::ns::token` and
+  `proc_sys_show`/`proc_sys_store` take it (ENOENT when that namespace has ended). `eth0` of two namespaces are two nodes
+  (`DirProvider::key`), so nothing one namespace does ends an open file of the other. Files without a
+  store are 0444 and refuse a write open (EACCES) for root too, as on Linux.
+* What changes for programs: the directories list what is in them (`/proc/sys/fs` and `fs/inotify` did not exist as directories,
+  `kernel`, `vm`, `user` left out every file that was not in the RAMFS table, `conf` left out the links), they are 0555, and
+  `d_ino`, `stat` and `fstat` agree. `stat vm/drop_caches` answers for the node that is opened (it said 0444).
+* Checked and already done before: `d_ino` of `/proc/sys` (proctest `proc_root_dirino`), the reopen of an unlinked f2fs/xfs file through
+  `/proc/self/fd/N` (`Serve::reopen_fid`, proctest `deleted_fd[/root]`), owner and start token of pid directories (`procfs.piddirs`),
+  `limits`, `cgroup`, `mountinfo`, `wchan`, `syscall`.
+* Still on the intercepts: `<pid>/{cmdline,fd,fdinfo,exe,cwd,root,ns,uid_map,gid_map,setgroups,oom_score_adj}`, `/proc/net`, the LeandrOS
+  diagnostic files (`PROC_DIAG_FILES`).
+* Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns`, `proc_sys_fd_netns`; fscore `one_name_two_callers_two_nodes`.
+
+## The old path is gone (card procfs-synth0-tests-fail)
+* `procfs.synth=0` and `procfs.piddirs=0` are removed with the code only they reached. The old path had not been run since the default
+  changed and failed proctest and pstest: it knew neither the newer files nor the open-time checks. Options that are still given are ignored.
+* Deleted: the arms of `handle_open` for `/proc/sys/**`, `<pid>`, `environ`, `maps`, `smaps*`, `mounts`, `mountinfo`, `cgroup`, `wchan`,
+  `syscall` and for writing `comm`, their snapshot makers, the per-process part of the `/proc` listing, and the six tests for their
+  snapshots that every `write(2)` to a tmpfs file went through.
+* The rows "legacy" of the tables above can no longer be measured: compare two commits (`proctest bench`).
+
+## Route test and misses (card proc-synth-open-close-perf)
+* The claims of files below a process are syntactic like those of its directories: with the old path gone nobody else could answer for a
+  dead one. An open or stat of `/proc/<pid>/status` runs the route test at least twice, and each resolved the pid name (two for a
+  `task/<tid>` file: process and thread).
+* A miss in a pid directory is not remembered (`DirProvider::per_caller`). It was, for one second and for every caller: a pid looked up in one
+  pid namespace, or before a process got it, was ENOENT for the process that had it. Test: proctest `pid_miss_then_live`.
+* `cred::proc_fresh` and its task-table lock are not on the way of a repeated open any more since the stamps of lane procrev.
+* To measure (nothing measured yet): `/bin/proctest bench 20000`, min of 5 boots, this branch against its base; rows `open+read
+  /proc/<pid>/{status,stat}`, `open+close /proc/<pid>`, `stat /proc/<pid>`; x86 KVM, aarch64 on a quiet machine (HVF or Pi KVM, not TCG). Expected: the file
+  rows down by the resolutions, none above +2 %.

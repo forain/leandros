@@ -11,7 +11,7 @@
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |
-| `/proc` | `fscore::synth` through `servers/procfs` | default (`procfs.synth=1`) | per-family migration, see below |
+| `/proc` | `fscore::synth` through `servers/procfs` | always | per-family migration, see below |
 | `/dev` | `memfs` (devtmpfs) | always | see [filesystems.md](filesystems.md#dev-on-memfs) |
 | f2fs | [`servers/f2fs`](../../servers/f2fs) | only path | the old server path was deleted (`fscore.fs=-f2fs` and `fscore=0` are ignored with a log line) |
 | overlay | [`servers/overlay`](../../servers/overlay) | default | stacks other mounts; optional module |
@@ -25,7 +25,8 @@ Design records with the measurements behind each row are under [`docs/design/`](
 `Serve::handle` answers every filesystem request of a mount: it walks, checks permissions, consults the caches, then calls the filesystem's trait method. The kernel reaches a mount through a generic fast path (`ServeFast`) instead of a message where it can, so a typed `open`, `close`, `stat` or page-cache `read` is a function call into the mount.
 
 - **Walk.** Per component: `ENOTDIR`, search permission (ACL aware, before existence is revealed, so `EACCES` precedes `ENOENT`), name length, lookup, symlink. Relative symlinks are followed inside the volume (40 hops). An absolute target or a `..` above the volume root parks the walk and answers a redirect; the VFS re-dispatches (up to 8 redirects per call). A chroot jail inside the volume floors `..` at the jail depth.
-- **dcache.** 1024 buckets of 8 ways, positive and negative entries, per-entry time-to-live (forever for local filesystems, one second negative for remote ones such as FUSE). The epoch is the per-mount namespace generation, so mount-table and mount-namespace changes do not touch it. A filesystem invalidates **targeted** (`inval_entry(parent, name)`, `inval_inode(ino)`) for what a mutation touched, never with a global bump.
+- **dcache.** 1024 buckets of 8 ways, positive and negative entries, per-entry time-to-live (forever for local filesystems, one second negative for remote ones such as FUSE). The epoch is the per-mount namespace generation, so mount-table and mount-namespace changes do not touch it. A filesystem invalidates **targeted** (`inval_entry(parent, name)`, `inval_inode(ino)`) for what a mutation touched, never with a global bump. An entry holds the generation of its inode beside the number: attributes are cached and loaded by number, and those of another generation are of a file that got the number after the name was removed, so the name is looked up again.
+- **Pinned inodes.** A filesystem that gives freed inode numbers out again implements `InodeOps::pin_inode(ino, generation)` / `unpin_inode`. `serve` puts them around every change that names an inode by the number a path walk found (parents of a name change included): a number that belongs to another file by now is `ESTALE`, and an inode that loses its last name meanwhile lives until the unpin. f2fs does; the default does not pin. After ESTALE the path is walked a second time, as on Linux. A task that is killed finishes the change first (`must_finish_begin`), because a pin that stays would keep the number for good.
 - **Per-CPU path cache.** The whole result of a successful or failed (`ENOENT`, a negative entry) path walk is cached per CPU and validated by the cache generation (`cgen`), the namespace epoch and the strict-links state, so a repeated `open`/`stat` of one path skips the walk. `fscore.pcache=0|1|verify` selects it: `0` off, `1` (default) on, `verify` re-walks every hit, compares, logs `[pcache] MISMATCH` and counts mismatches (a test aid).
 - **Walk memo.** A mount that declares a short lifetime (`/proc`: 20 ms) memoises the walk of a path for the same caller, credentials and flags while no cache changed, so `open` of `/proc/<pid>/status` does not rebuild the same nodes.
 - **Lazy credentials.** The caller's credentials and the filesystem `Cx` are built only when a check needs them (`LazyCred`). A caller whose mode/ACL/capabilities grant everything for the volume (`perm_all`) never builds them, which is exact, not a shortcut: the grant is computed from the same data.
@@ -44,8 +45,8 @@ Design records with the measurements behind each row are under [`docs/design/`](
 
 A synthetic filesystem is a tree of attributes and providers declared in tables. sysfs (`/sys`, including `/sys/kernel` and `/sys/module`) is one; registries push change events into the tree instead of the tree polling. `/proc` moves onto it one family at a time:
 
-- **`procfs.synth=1|0`** (default on) routes the migrated paths through the synth mount; `0` restores the legacy VFS intercepts for them (a comparison switch; a migrated path must not be slower than `0`, `proctest bench` is the gate).
-- Migrated: `/proc/self`, the root listing (batched, pid-namespace aware), `/proc/<pid>/{status,stat,statm,comm,environ,maps,smaps,smaps_rollup}`, task directories, `sys` writes.
+- One predicate (`vfs_server::proc_claim`) decides which paths the synth mount answers; the old code of a migrated path is deleted, and so are the options that brought it back (`procfs.synth=0`, `procfs.piddirs=0`).
+- Migrated: `/proc/self`, the root listing (batched, pid-namespace aware), `/proc/<pid>/{status,stat,statm,comm,environ,maps,smaps,smaps_rollup}`, task directories, all of `/proc/sys`.
 - **Open-time gates.** A node can carry a gate evaluated once at open and kept in the handle: `environ`, `maps` and `smaps` run the same ptrace-read check as Linux (dumpable, credentials, and a token that dies at `execve`, so a handle opened before an exec reads empty); a `/proc/sys` write checks privilege at open. Before this, `maps`/`smaps` had no permission check at all.
 - Reads go by handle: chunked reads of one descriptor cut one snapshot instead of regenerating the text per 4 KiB.
 - Not migrated yet: `thread-self/<file>`, `/proc/net`, the writable `comm` owner rule. A pid listing never shows a task whose pid cannot be translated into the reader's pid namespace (it used to show the kernel pid).
@@ -64,7 +65,6 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 |---|---|---|
 | `fscore.fs=` | all on | comma list; `none` or `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs ignores the knob and `fscore=0\|1`: its old path was deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
-| `procfs.synth=` | `1` | `0` or `off` restores the legacy `/proc` intercepts |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
@@ -72,9 +72,8 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `f2fs.mra=` | `8` | metadata read-ahead batch |
 | `fscore.fillg=` | `1` | `0` turns off the per-shard fill guards (generation counters that stop a racing lookup from caching a stale dentry or inode) |
 | `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
-| `procfs.piddirs=` | `1` | `/proc/<pid>` and task directories on the synth path; `0` restores the legacy route |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
-| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat routing memo and negative-lookup shortcuts |
+| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat and open routing memos and negative-lookup shortcuts |
 
 ## Limitations and open work
 
