@@ -1995,19 +1995,21 @@ impl Serve {
             Some(f) => (f.ino, f.dir, f.pos), None => return erv(EBADF),
         };
         if !dir { return erv(ENOTDIR); }
-        struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool }
+        struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool }
         impl DirSink for Sink {
             // the smallest record (1-byte name) is 24 bytes
             fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
             fn blob(&mut self, recs: &[u8], last: u64) -> bool {
                 if self.out.len() + recs.len() > self.cap { return false; }
-                self.out.reserve_exact(recs.len());
+                if self.out.try_reserve_exact(recs.len()).is_err() { self.nomem = true; return false; }
                 self.out.extend_from_slice(recs); self.next = last; true
             }
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if self.out.len() + reclen > self.cap { self.refused = true; return false; }
-                if self.out.capacity() == 0 { self.out.reserve(self.cap.min(4096)); }
+                // The first page at once; past it the listing ends early without memory and the reader comes back for the rest.
+                let more = if self.out.capacity() == 0 { self.cap.min(4096) } else { reclen };
+                if self.out.try_reserve(more).is_err() { self.nomem = true; return false; }
                 let s = self.out.len();
                 self.out.resize(s + reclen, 0);
                 self.out[s..s + 8].copy_from_slice(&ino.0.to_le_bytes());
@@ -2019,8 +2021,9 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
+        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false, nomem: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return erv(e); }
+        if sink.out.is_empty() && sink.nomem { return erv(ENOMEM); }
         if sink.out.is_empty() && sink.refused { return erv(EINVAL); }
         if !host.put(buf, &sink.out) { return erv(Errno(14)); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
