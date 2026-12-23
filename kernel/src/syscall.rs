@@ -12480,12 +12480,12 @@ fn ns0_picked(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, bool)> {
 
 /// A call is about to make a mount at (and of) the backing paths `find` gives. Until the value is dropped no rename moves them,
 /// so the mount is made on the directory that the names mean, as under the directory's lock on Linux. The call has to look its
-/// names up after this. What `find` cannot find is for the call to report.
-fn mount_places(find: impl Fn() -> Result<Vec<Vec<u8>>, isize>) -> Result<Option<vfs::mnt::moves::Placing>, isize> {
+/// names up after this. What `find` cannot find is for the call to report. `bind`: it makes a bind mount (`moves::Renaming::open`).
+fn mount_places(bind: bool, find: impl Fn() -> Result<Vec<Vec<u8>>, isize>) -> Result<Option<vfs::mnt::moves::Placing>, isize> {
     let Ok(mut at) = find() else { return Ok(None) };
     for _ in 0..vfs::mnt::moves::TRIES {
         let v: Vec<&[u8]> = at.iter().map(|p| &p[..]).collect();
-        let (here, waited) = vfs::mnt::moves::placing(&v).map_err(|e| e as isize)?;
+        let (here, waited) = vfs::mnt::moves::placing(&v, bind).map_err(|e| e as isize)?;
         // Renamed before they were noted?
         let Ok(now) = find() else { return Ok(None) };
         if !waited && now == at { return Ok(Some(here)); }
@@ -12640,7 +12640,7 @@ fn do_mount(
     const MS_REMOUNT: usize = 32;
     // Not for a call that makes no mount (MS_REMOUNT, and MS_SHARED to MS_UNBINDABLE without MS_BIND) or that is refused.
     let _here = if flags & MS_REMOUNT != 0 || flags & 4096 == 0 && flags & (0xf << 17) != 0 && flags & 0xffff_0000 != 0xc0ed_0000 || !may_mount() { None } else {
-        match mount_places(|| {
+        match mount_places(flags & 4096 != 0, || {
             let mut v = Vec::new();
             covered_place(&mut v, &mount_target_kpath(target_m)?);
             if flags & 4096 != 0 { if let Ok(s) = mount_target_kpath(source_m) { v.push(s.bytes().to_vec()); } } // bounded: PATH_MAX
@@ -13938,7 +13938,7 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
     if mns == 0 { return newmnt_ns0(); }
     if !may_mount() { return -1; }
     vfs::mnt::reap();
-    let _here = match mount_places(|| {
+    let _here = match mount_places(false, || {
         let mut v = Vec::new();
         for s in [tree_src(to_dfd, to_ptr, flags & T_EMPTY_PATH != 0)?, tree_src(from_dfd, from_ptr, flags & F_EMPTY_PATH != 0)?] {
             if let TreeSrc::Path(p) = s { v.push(KPath::from_ns(p)?.bytes().to_vec()); } // bounded: PATH_MAX
