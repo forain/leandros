@@ -507,13 +507,22 @@ pub fn publish() {
 }
 
 /// Map the data page and the image into a fresh address space; returns the
-/// AT_SYSINFO_EHDR value.
+/// AT_SYSINFO_EHDR value. Every process maps the same two pages: the mappings
+/// are read-only for good. None: the process goes without the vDSO.
 pub fn map_into(a: &mut mm::vmm::AddressSpace) -> Option<usize> {
     let vv = VVAR_PHYS.load(Ordering::Acquire);
     let im = VDSO_PHYS.load(Ordering::Acquire);
     if vv == 0 || im == 0 { return None; }
-    use mm::paging::PageFlags;
-    if !a.map_device(VVAR_VA, vv, 4096, PageFlags::PRESENT | PageFlags::USER) { return None; }
-    if !a.map_device(VDSO_VA, im, 4096, PageFlags::PRESENT | PageFlags::USER | PageFlags::EXECUTE) { return None; }
-    Some(VDSO_VA)
+    use mm::{paging::PageFlags, vmm::{PROT_EXEC, PROT_READ}};
+    let mut map = |va, phys, flags, prot| {
+        if !a.map_device(va, phys, 4096, PageFlags::PRESENT | PageFlags::USER | flags) { return false; }
+        a.set_prot(va, prot);
+        a.mark_nomaywrite(va, 4096)
+    };
+    if map(VVAR_VA, vv, PageFlags::empty(), PROT_READ) && map(VDSO_VA, im, PageFlags::EXECUTE, PROT_READ | PROT_EXEC) {
+        return Some(VDSO_VA);
+    }
+    a.unmap_range(VVAR_VA, 4096);
+    a.unmap_range(VDSO_VA, 4096);
+    None
 }
