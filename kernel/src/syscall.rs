@@ -19942,10 +19942,13 @@ struct EpollFdEntry {
     tgid: u32,
     /// Number of further holders of this entry in `EpollFdTable::extra`.
     extra: u16,
+    /// Some instance has or had a registration of this number (`epoll_nested_mark`). While it is false the end of the
+    /// number concerns no other instance.
+    nested: bool,
 }
 
 impl EpollFdEntry {
-    const EMPTY: Self = Self { in_use: false, inst: 0, cloexec: false, tgid: 0, extra: 0 };
+    const EMPTY: Self = Self { in_use: false, inst: 0, cloexec: false, tgid: 0, extra: 0, nested: false };
 }
 
 /// A further holder of an epoll fd number (a fork child's copy).
@@ -19993,7 +19996,7 @@ impl EpollFdTable {
                 self.t.len() - 1
             }
         };
-        self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0 };
+        self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0, nested: false };
         Ok(i)
     }
 
@@ -20005,15 +20008,16 @@ impl EpollFdTable {
     }
 
     /// Drop `tgid`'s copy of entry `i`. Returns Some(slot) when that was the
-    /// last holder (the entry is freed and its instance reference must go),
+    /// last holder (the entry is freed and its instance reference must go) and
+    /// whether the number was ever registered in another instance (`nested`),
     /// Some(usize::MAX) when other holders remain, None when `tgid` held none.
-    fn drop_holder(&mut self, i: usize, tgid: u32) -> Option<usize> {
+    fn drop_holder(&mut self, i: usize, tgid: u32) -> Option<(usize, bool)> {
         if i >= self.t.len() || !self.t[i].in_use { return None; }
         if self.t[i].tgid == tgid {
             if self.t[i].extra == 0 {
-                let slot = ep_index(self.t[i].inst);
+                let gone = (ep_index(self.t[i].inst), self.t[i].nested);
                 self.t[i] = EpollFdEntry::EMPTY;
-                return Some(slot);
+                return Some(gone);
             }
             // Promote another holder to primary.
             let k = self.extra.iter().position(|h| h.idx as usize == i)?;
@@ -20021,13 +20025,13 @@ impl EpollFdTable {
             self.t[i].tgid = h.tgid;
             self.t[i].cloexec = h.cloexec;
             self.t[i].extra -= 1;
-            return Some(usize::MAX);
+            return Some((usize::MAX, false));
         }
         if self.t[i].extra == 0 { return None; }
         let k = self.extra.iter().position(|h| h.idx as usize == i && h.tgid == tgid)?;
         self.extra.swap_remove(k);
         self.t[i].extra -= 1;
-        Some(usize::MAX)
+        Some((usize::MAX, false))
     }
 
     /// The lowest number from `from` on that `tgid` holds.
@@ -20077,10 +20081,20 @@ fn epoll_fd_index(epfd: usize) -> Option<usize> {
 /// (by anyone). Readiness/tag helpers that do not act for a caller use this;
 /// everything a caller does through the number goes via `epoll_inst_for`.
 fn epoll_inst_of(epfd: usize) -> Option<u64> {
+    epoll_look(epfd, false)
+}
+
+/// [`epoll_inst_of`] for a number that is about to be registered in another instance: from now on its end looks for
+/// registrations of it (`epoll_renest`). With EPOLL_INSTANCES held, so that the number cannot end before it is registered.
+fn epoll_nested_mark(epfd: usize) -> Option<u64> { epoll_look(epfd, true) }
+
+fn epoll_look(epfd: usize, nested: bool) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
-    let t = EPOLL_FDS.lock();
-    let e = *t.t.get(i)?;
-    if e.in_use { Some(e.inst) } else { None }
+    let mut t = EPOLL_FDS.lock();
+    let e = t.t.get_mut(i)?;
+    if !e.in_use { return None; }
+    e.nested |= nested;
+    Some(e.inst)
 }
 
 /// Resolve an epoll fd to its instance for process `pid` (or the table with
@@ -20358,16 +20372,16 @@ fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
     let tgid = key();
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
-        Some(usize::MAX) => {
+        Some((usize::MAX, _)) => {
             let slot = ep_index(t.t[i].inst);
             if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             0
         }
-        Some(slot) => {
+        Some((slot, nested)) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
             if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
-            epoll_renest(&mut ep[..], &t, EPOLL_FD_BASE + i, slot);
+            if nested { epoll_renest(&mut ep[..], &mut t, EPOLL_FD_BASE + i, slot); }
             0
         }
     }
@@ -20380,10 +20394,11 @@ fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
 /// (`eventpoll_release`). Before lane epref they stayed on the dead number:
 /// the outer instance never reported the inner one again (cosmic-panel's
 /// applet compositor, nested in calloop's, x86_64 virgl).
-fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usize) {
+fn epoll_renest(ep: &mut [EpollInstance], t: &mut EpollFdTable, h: usize, slot: usize) {
     let alias = if ep.get(slot).map_or(false, |s| s.in_use) {
         t.t.iter().position(|e| e.in_use && ep_index(e.inst) == slot).map(|j| EPOLL_FD_BASE + j)
     } else { None };
+    if let Some(a) = alias { t.t[a - EPOLL_FD_BASE].nested = true; }
     let mut changed = false;
     for inst in ep.iter_mut() {
         if !inst.in_use { continue; }
@@ -20641,9 +20656,9 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // make a chain longer than EP_MAX_NESTS links (checked before EEXIST, as
     // Linux does).
     if op == CTL_ADD && target_ep {
-        if let Some(to) = epoll_inst_of(fd) {
-            if epoll_loop_check(&ep[..], ep_index(inst_id), ep_index(to)) { drop(ep); return -40; }
-        }
+        // None: another thread closed it since it was looked up above.
+        let Some(to) = epoll_nested_mark(fd) else { return -9 };
+        if epoll_loop_check(&ep[..], ep_index(inst_id), ep_index(to)) { drop(ep); return -40; }
     }
 
     let inst = &mut ep[ep_index(inst_id)];
