@@ -14641,9 +14641,9 @@ fn dup_fd_min(pid: u32, oldfd: usize, minfd: usize, cloexec: bool) -> Message {
     let floor = minfd;
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
+    if !tbl.fds.used(oldfd) && !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
     // F_DUPFD with a minimum at or past RLIMIT_NOFILE is EINVAL (Linux).
     if minfd >= tbl.cap() { return err_reply(-22); }
-    if !tbl.fds.used(oldfd) && !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
     // See handle_dup2: the kernel duplicates socket/epoll entries itself.
     if handle_of(&tbl.fds[oldfd].kind).is_some() { return err_reply(-9); }
     FDDUP[fdkind_idx(&tbl.fds[oldfd].kind)].fetch_add(1, atomic::Ordering::Relaxed);

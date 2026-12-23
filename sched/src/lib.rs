@@ -9641,7 +9641,7 @@ fn run_group_kill(code: i32) {
         any = true;
     }
     if any { run_group_settled(tgid); }
-    // After the holds: closing a socket may have to wait for one.
+    // After the holds: a socket that a dead thread still held would stay open.
     drop_tables_left(tgid);
 }
 

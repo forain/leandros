@@ -1854,8 +1854,8 @@ pub fn dispatch(
         (pid, focus, if focus != 0 { monotonic_ns() } else { 0 })
     } else { (0, 0u8, 0) };
     // Out here: every call would pay for the hold's end in each of the dispatcher's returns.
-    let (h0, h2, held) = fd_handle_args(number, a0, a1, a2);
-    let ret = dispatch_inner(number, h0, a1, h2, a3, a4, a5, frame_ptr);
+    let (h0, h1, h2, held) = fd_handle_args(number, a0, a1, a2);
+    let ret = dispatch_inner(number, h0, h1, h2, a3, a4, a5, frame_ptr);
     drop(held);
     if gd_stats() {
         gd_inc(K_SC);
@@ -2379,7 +2379,7 @@ fn log_enosys(number: usize) -> isize {
     -38
 }
 
-/// `a0` and `a2` have gone through [`fd_handle_args`].
+/// `a0`, `a1` and `a2` have gone through [`fd_handle_args`].
 fn dispatch_inner(
     number: usize,
     a0: usize, a1: usize, a2: usize,
@@ -2546,9 +2546,9 @@ fn dispatch_inner(
         EPOLL_WAIT  => sys_epoll_wait(a0, a1, a2, a3),
         GETDENTS64  => sys_getdents64(a0, a1, a2),
         DUP         => sys_dup(a0),
-        DUP3        => sys_dup3(a0, a1, a2),
+        DUP3        => user_dup3(a0, a1, a2),
         #[cfg(not(target_arch = "aarch64"))]
-        DUP2        => sys_dup3(a0, a1, 0),  // dup2(old,new) == dup3(old,new,0)
+        DUP2        => user_dup2(a0, a1),
         READLINKAT  => sys_readlinkat(a0, a1, a2, a3),
         PPOLL       => sys_ppoll(a0, a1, a2, a3, a4),
         #[cfg(not(target_arch = "aarch64"))]
@@ -3152,6 +3152,7 @@ fn shared_write_sealed(kind: Option<vfs::VnodeKind>) -> bool {
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
+    let fd = int_arg(fd);
     if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none()); }
     // One lookup for the whole call: another thread may give the number to another file meanwhile, and the checks
     // must be those of the file that is mapped. The reference goes when the mapping has one of its own.
@@ -5447,6 +5448,7 @@ fn sys_times(buf_ptr: usize) -> isize {
 /// sys_poll(fds_ptr, nfds, timeout_ms) — old-style poll syscall.
 #[cfg(not(target_arch = "aarch64"))]
 fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
+    let nfds = nfds as u32 as usize; // `unsigned int`
     // `poll(NULL, 0, ms)` is a portable sleep: nothing to probe, but the
     // timeout still has to elapse (it used to return 0 at once).
     if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
@@ -5475,6 +5477,7 @@ fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
 /// block-then-ppoll(unblocking mask) pattern: the signal stayed blocked and
 /// the wait ran to its timeout.
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize, sigmask_ptr: usize, sigsetsize: usize) -> isize {
+    let nfds = nfds as u32 as usize; // `unsigned int`
     if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
     let sz = nfds.saturating_mul(8);
     if nfds != 0 && !user_readable(fds_ptr, sz) { return -14; }
@@ -13396,6 +13399,9 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
 /// (F_DUPFD and F_DUPFD_CLOEXEC: [`sys_dupfd`].)
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
+    let cmd = cmd as u32 as usize;
+    // F_SETFD, F_SETFL, F_SETPIPE_SZ and F_ADD_SEALS take an `int`; the other commands a pointer or a pid.
+    let arg = if matches!(cmd, 2 | 4 | 1031 | 1033) { arg as u32 as usize } else { arg };
     if is_epoll_handle(fd) { return epoll_fcntl(fd, cmd, arg); }
     if is_sock_handle(fd) {
         const F_GETFD: usize = 1;
@@ -13858,13 +13864,20 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
     // stores both fds with FD_TABLES held, so it is handed a kernel buffer;
     // the pair is copied out here, with nothing held. A bad pointer is EFAULT
     // and both new ends are closed again, as on Linux.
+    const O_CLOEXEC:  usize = 0o2000000;
+    const O_NONBLOCK: usize = 0o4000;
+    const O_DIRECT:   usize = 0o40000;
+    const O_EXCL:     usize = 0o200; // O_NOTIFICATION_PIPE
+    // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
+    let oflags = open_flags_from_user(flags as u32 as usize);
+    if oflags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 { return -22; }
+    if oflags & O_EXCL != 0 { return -65; } // ENOPKG: Linux without watch queues
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
     let rfd_ptr = fds.as_mut_ptr() as usize;
     let wfd_ptr = rfd_ptr + 4;
     let pid = current_pid();
-    // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
-    let msg = make_vfs_msg(vfs::VFS_PIPE, &[rfd_ptr as u64, wfd_ptr as u64, open_flags_from_user(flags) as u64]);
+    let msg = make_vfs_msg(vfs::VFS_PIPE, &[rfd_ptr as u64, wfd_ptr as u64, oflags as u64]);
     let r = vfs_reply_val(&vfs::handle(&msg, pid));
     if r >= 0 && !sched::uaccess::write_user(pipefd_ptr, fds) {
         sys_close(fds[0] as usize);
@@ -13909,31 +13922,56 @@ impl Drop for SockHold {
 #[inline]
 fn fd_handle_held(fd: usize) -> (usize, usize) { vfs::resolve_held(sched::current_tgid(), fd, false, net_server::hold) }
 
+/// The value of a C `int` argument: the low half of its register, sign-extended.
+#[inline]
+fn int_arg(v: usize) -> usize { v as i32 as isize as usize }
+
 /// Translate the fd arguments of the syscalls that take a descriptor and act
 /// on what it names (I/O, socket calls, fcntl/ioctl/fstat, epoll) into the
 /// handle they name, once, at the boundary. close, dup, dup2/dup3
 /// and fcntl(F_DUPFD) are not translated here: they act on the descriptor number itself.
 /// poll/select readiness is translated per fd in the probe functions.
+///
+/// In the calls listed here a descriptor (and AT_FDCWD) is a C `int`: only the
+/// low half of its register counts, whatever a raw caller left in the upper one
+/// (`int_arg`; `sys_mmap` does its own). Not listed, so still the whole
+/// register: fanotify_mark, move_mount, fsconfig, mq_*.
 #[inline]
-fn fd_handle_args(number: usize, a0: usize, a1: usize, a2: usize) -> (usize, usize, SockHold) {
+fn fd_handle_args(number: usize, a0: usize, a1: usize, a2: usize) -> (usize, usize, usize, SockHold) {
+    let int = int_arg;
+    let none = || SockHold([0; 2]);
     match number {
-        FCNTL if is_dupfd(a1) => (a0, a2, SockHold([0; 2])),
+        FCNTL if is_dupfd(a1 as u32 as usize) => (int(a0), a1 as u32 as usize, a2 as u32 as usize, none()),
         READ | WRITE | READV | WRITEV | PREAD64 | PWRITE64 | PREADV | PWRITEV | PREADV2
         | PWRITEV2 | FSTAT | LSEEK | IOCTL
         | FCNTL | FLOCK | FSYNC | FDATASYNC | FTRUNCATE | FSTATFS | FCHMOD | FCHOWN
-        | NEWFSTATAT | STATX | SENDFILE | FALLOCATE
+        | NEWFSTATAT | STATX | FALLOCATE
         | BIND | LISTEN | ACCEPT | ACCEPT4 | CONNECT | SENDTO | RECVFROM | SENDMSG
         | RECVMSG | SENDMMSG | RECVMMSG | SHUTDOWN | GETSOCKNAME | GETPEERNAME | SETSOCKOPT | GETSOCKOPT
         | EPOLL_PWAIT | EPOLL_PWAIT2 | VMSPLICE
-            => { let (h, held) = fd_handle_held(a0); (h, a2, SockHold([held, 0])) }
+            => { let (h, held) = fd_handle_held(int(a0)); (h, a1, a2, SockHold([held, 0])) }
+        SENDFILE => { let (h, held) = fd_handle_held(int(a0)); (h, int(a1), a2, SockHold([held, 0])) }
         // splice(fd_in, off_in, fd_out, ...): either end may be a socket.
         EPOLL_CTL | SPLICE => {
-            let ((h0, held0), (h2, held2)) = (fd_handle_held(a0), fd_handle_held(a2));
-            (h0, h2, SockHold([held0, held2]))
+            let ((h0, held0), (h2, held2)) = (fd_handle_held(int(a0)), fd_handle_held(int(a2)));
+            (h0, a1, h2, SockHold([held0, held2]))
         }
         #[cfg(not(target_arch = "aarch64"))]
-        EPOLL_WAIT => (fd_handle(a0), a2, SockHold([0; 2])),
-        _ => (a0, a2, SockHold([0; 2])),
+        EPOLL_WAIT => (fd_handle(int(a0)), a1, a2, none()),
+        CLOSE | DUP | GETDENTS64 | FCHDIR | SYNCFS | SIGNALFD4 | TIMERFD_SETTIME | TIMERFD_GETTIME
+        | PIDFD_SEND_SIGNAL | SETNS | FSETXATTR | FGETXATTR | FLISTXATTR | FREMOVEXATTR
+        | OPENAT | OPENAT2 | READLINKAT | MKDIRAT | UNLINKAT | MKNODAT | FACCESSAT | FACCESSAT2
+        | FCHMODAT | FCHMODAT2 | FCHOWNAT | UTIMENSAT | EXECVEAT | NAME_TO_HANDLE_AT | OPEN_BY_HANDLE_AT
+        | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | POSIX_FADVISE | READAHEAD | SYNC_FILE_RANGE | FINIT_MODULE
+            => (int(a0), a1, a2, none()),
+        #[cfg(not(target_arch = "aarch64"))]
+        GETDENTS | FUTIMESAT => (int(a0), a1, a2, none()),
+        DUP3 | TEE | PIDFD_GETFD => (int(a0), int(a1), a2, none()),
+        #[cfg(not(target_arch = "aarch64"))]
+        DUP2 => (int(a0), int(a1), a2, none()),
+        SYMLINKAT => (a0, int(a1), a2, none()),
+        COPY_FILE_RANGE | LINKAT | RENAMEAT | RENAMEAT2 => (int(a0), a1, int(a2), none()),
+        _ => (a0, a1, a2, none()),
     }
 }
 
@@ -14036,6 +14074,24 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
 #[cold]
 fn dup_source_moved(oldfd: usize, h: usize) -> bool {
     fd_handle(oldfd) != h
+}
+
+/// dup2(oldfd, newfd): dup3 without flags, but a descriptor may be put onto
+/// itself. A negative `newfd` is past every limit: EBADF.
+#[cfg(not(target_arch = "aarch64"))]
+fn user_dup2(oldfd: usize, newfd: usize) -> isize {
+    if oldfd != newfd && newfd >= vfs::fd_limit(current_pid()) { return -9; }
+    sys_dup3(oldfd, newfd, 0)
+}
+
+/// dup3(oldfd, newfd, flags) as user space calls it: its argument checks, in
+/// Linux's order.
+fn user_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
+    const O_CLOEXEC: usize = 0x8_0000;
+    let flags = flags as u32 as usize;
+    if flags & !O_CLOEXEC != 0 || oldfd == newfd { return -22; }
+    if newfd >= vfs::fd_limit(current_pid()) { return -9; }
+    sys_dup3(oldfd, newfd, flags)
 }
 
 fn sys_dup(oldfd: usize) -> isize {
@@ -20884,7 +20940,8 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     use fscore::range as rg;
     let pid = current_pid();
     if flags != 0 { return -22; }
-    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -22; }
+    // Negative, or a raw handle number: no descriptor.
+    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -9; }
     let (fin, fout) = (vfs::fd_ref(pid, fd_in), vfs::fd_ref(pid, fd_out));
     let (fi, fo) = match (vfs::copy_facts_on(&fin), vfs::copy_facts_on(&fout)) {
         (Some(a), Some(b)) => (a, b),
