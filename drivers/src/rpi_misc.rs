@@ -362,7 +362,9 @@ fn wdt_feed_hook() {
     // tick-age test alone would keep the board alive forever.
     if PANICKED.load(Ordering::Acquire) { return; }
     let n = sched::active_cpu_count();
-    let stuck = wdt::stuck_cpu((1..n).map(|c| (c, sched::wdog_tick_age_secs(c), sched::cpu_idle(c))), wdt::STUCK_SECS);
+    let stuck = wdt::stuck_cpu((1..n).map(|c| wdt::Cpu {
+        cpu: c, tick_age: sched::wdog_tick_age_secs(c), idle: sched::cpu_idle(c), irq_age: sched::wdog_irq_age_secs(c),
+    }), wdt::STUCK_SECS);
     // Starved userspace: /dev/watchdog is open (or was closed uncleanly) and
     // its timeout passed. Unconfirmed trial: past the tryboot backstop, even if
     // the `tryboot` kthread never ran. Both stop the feed from the tick.
