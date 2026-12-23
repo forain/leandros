@@ -202,6 +202,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_mprotect_exec_fresh_code() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
+    if !test_madvise_free() { failures += 1; }
+    if !test_madvise_populate() { failures += 1; }
+    if !test_madvise_guard() { failures += 1; }
+    if !test_madvise_remove() { failures += 1; }
     if !test_pagecache_shared_across_processes() { failures += 1; }
     if !test_pagecache_cow_isolation() { failures += 1; }
     if !test_pagecache_write_truncate_unlink() { failures += 1; }
@@ -2006,6 +2010,148 @@ const MADV_DONTNEED: usize = 4;
 
 unsafe fn madvise_raw(p: *mut u8, len: usize, advice: usize) -> isize {
     syscall3(SYS_MADVISE_NR, p as usize, len, advice)
+}
+
+/// How a child that runs `f` ends, as wait4 tells it: 0, or the signal in the low bits.
+unsafe fn ends(f: impl FnOnce()) -> i32 {
+    let pid = fork();
+    if pid == 0 { f(); exit(0); }
+    let mut st = -1;
+    if pid < 0 || wait4(pid, &mut st, 0, core::ptr::null_mut()) != pid { return -1; }
+    st
+}
+
+unsafe fn anon_pages(n: usize, flags: i32) -> *mut u8 {
+    let p = mmap(core::ptr::null_mut(), n * PAGE, PROT_READ | PROT_WRITE, flags | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return core::ptr::null_mut(); }
+    for i in 0..n { core::ptr::write_volatile(p.add(i * PAGE), i as u8 + 1); }
+    p
+}
+
+/// Pages of `[p, p + n pages)` in memory (mincore).
+unsafe fn in_core(p: *mut u8, n: usize) -> usize {
+    let mut v = [0u8; 64];
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MINCORE: usize = 27;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MINCORE: usize = 232;
+    if n > 64 || syscall3(SYS_MINCORE, p as usize, n * PAGE, v.as_mut_ptr() as usize) != 0 { return usize::MAX; }
+    v[..n].iter().filter(|&&b| b & 1 != 0).count()
+}
+
+/// MADV_FREE: private anonymous memory only; a byte written after it stays.
+unsafe fn test_madvise_free() -> bool {
+    let (p, s) = (anon_pages(8, MAP_PRIVATE), anon_pages(2, MAP_SHARED));
+    if p.is_null() || s.is_null() { return report(b"madvise_free\0", false); }
+    let mut ok = madvise_raw(p.add(2 * PAGE), 4 * PAGE, 8) == 0 && madvise_raw(s, PAGE, 8) == -22;
+    core::ptr::write_volatile(p.add(3 * PAGE), 99);
+    for i in 0..8 {
+        let v = core::ptr::read_volatile(p.add(i * PAGE));
+        // A freed page has the old bytes or zeros.
+        ok &= if i == 3 { v == 99 } else if (2..6).contains(&i) { v == 0 || v == i as u8 + 1 } else { v == i as u8 + 1 };
+    }
+    munmap(p, 8 * PAGE); munmap(s, 2 * PAGE);
+    report(b"madvise_free\0", ok)
+}
+
+/// MADV_POPULATE_READ and _WRITE: the pages are in memory after it, and the errors.
+unsafe fn test_madvise_populate() -> bool {
+    const READ: usize = 22;
+    const WRITE: usize = 23;
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    for flags in [MAP_PRIVATE, MAP_SHARED] {
+        let p = mmap(core::ptr::null_mut(), 40 * PAGE, PROT_READ | PROT_WRITE, flags | MAP_ANONYMOUS, -1, 0) as *mut u8;
+        if p as isize == -1 { return report(b"madvise_populate\0", false); }
+        check(madvise_raw(p, 20 * PAGE, WRITE) == 0 && in_core(p, 20) == 20, b"  write: pages missing\0");
+        check(madvise_raw(p.add(20 * PAGE), 20 * PAGE, READ) == 0 && in_core(p, 40) == 40, b"  read: pages missing\0");
+        check((0..40).all(|i| core::ptr::read_volatile(p.add(i * PAGE)) == 0), b"  a page is not zero\0");
+        mprotect_raw(p, PAGE, PROT_READ);
+        check(madvise_raw(p, 2 * PAGE, WRITE) == -22 && madvise_raw(p, 2 * PAGE, READ) == 0, b"  a read-only page: not EINVAL for write alone\0");
+        munmap(p.add(3 * PAGE), PAGE);
+        check(madvise_raw(p, 5 * PAGE, READ) == -12, b"  a hole: not ENOMEM\0");
+        munmap(p, 40 * PAGE);
+    }
+    // Past the end of a file.
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-populate\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || ftruncate(fd, PAGE) != 0 { return report(b"madvise_populate\0", false); }
+    let m = mmap(core::ptr::null_mut(), 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) as *mut u8;
+    check(m as isize != -1 && madvise_raw(m, PAGE, WRITE) == 0 && madvise_raw(m, 2 * PAGE, READ) == -14, b"  past the end of the file: not EFAULT\0");
+    munmap(m, 2 * PAGE); close(fd);
+    report(b"madvise_populate\0", ok)
+}
+
+unsafe fn ftruncate(fd: i32, len: usize) -> isize {
+    #[cfg(target_arch = "x86_64")]
+    const NR: usize = 77;
+    #[cfg(target_arch = "aarch64")]
+    const NR: usize = 46;
+    leandros_libc::syscall::syscall2(NR, fd as usize, len)
+}
+
+/// MADV_GUARD_INSTALL and _REMOVE: SIGSEGV in the guard, which mprotect, MADV_DONTNEED and fork leave, and zeros after it.
+unsafe fn test_madvise_guard() -> bool {
+    const INSTALL: usize = 102;
+    const REMOVE: usize = 103;
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    let (p, s) = (anon_pages(8, MAP_PRIVATE), anon_pages(2, MAP_SHARED));
+    if p.is_null() || s.is_null() { return report(b"madvise_guard\0", false); }
+    check(madvise_raw(s, PAGE, INSTALL) == -22, b"  shared memory: not EINVAL\0");
+    check(madvise_raw(p.add(2 * PAGE), 3 * PAGE, INSTALL) == 0, b"  install failed\0");
+    let read = |i: usize| ends(|| { core::ptr::read_volatile(p.add(i * PAGE)); }) & 0x7f;
+    let write = |i: usize| ends(|| core::ptr::write_volatile(p.add(i * PAGE), 1)) & 0x7f;
+    check(read(1) == 0 && read(2) == 11 && read(4) == 11 && read(5) == 0 && write(3) == 11, b"  wrong pages guarded\0");
+    check(mprotect_raw(p, 8 * PAGE, PROT_READ) == 0 && read(3) == 11, b"  mprotect removed the guard\0");
+    check(madvise_raw(p.add(2 * PAGE), PAGE, MADV_DONTNEED) == 0 && read(2) == 11, b"  MADV_DONTNEED removed the guard\0");
+    check(madvise_raw(p, 8 * PAGE, 22) == -14, b"  MADV_POPULATE_READ over a guard: not EFAULT\0");
+    check(madvise_raw(p.add(3 * PAGE), PAGE, REMOVE) == 0 && read(3) == 0 && read(2) == 11 && read(4) == 11, b"  removed too much or too little\0");
+    check(write(3) == 11, b"  the protection set under the guard was lost\0");
+    check(madvise_raw(p, 8 * PAGE, REMOVE) == 0 && mprotect_raw(p, 8 * PAGE, PROT_READ | PROT_WRITE) == 0, b"  remove failed\0");
+    for i in 0..8 {
+        let want = if (2..5).contains(&i) { 0 } else { i as u8 + 1 };
+        check(core::ptr::read_volatile(p.add(i * PAGE)) == want, b"  wrong bytes after the guard\0");
+        core::ptr::write_volatile(p.add(i * PAGE), 5);
+    }
+    check(count_maps_in(p as usize, p as usize + 8 * PAGE) == 1, b"  the mapping stayed in pieces\0");
+    munmap(p, 8 * PAGE); munmap(s, 2 * PAGE);
+    report(b"madvise_guard\0", ok)
+}
+
+/// MADV_REMOVE: a hole in shared memory, in every process that maps it; refused for private and read-only mappings.
+unsafe fn test_madvise_remove() -> bool {
+    const REMOVE: usize = 9;
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    let (p, s) = (anon_pages(2, MAP_PRIVATE), anon_pages(8, MAP_SHARED));
+    if p.is_null() || s.is_null() { return report(b"madvise_remove\0", false); }
+    check(madvise_raw(p, PAGE, REMOVE) == -22, b"  private memory: not EINVAL\0");
+    // The child has the pages mapped and makes the hole; the parent has to see it, and what the child writes after it.
+    let st = ends(|| {
+        for i in 0..8 { if core::ptr::read_volatile(s.add(i * PAGE)) != i as u8 + 1 { exit(1); } }
+        if madvise_raw(s.add(2 * PAGE), 3 * PAGE, REMOVE) != 0 { exit(2); }
+        for i in 2..5 { if core::ptr::read_volatile(s.add(i * PAGE)) != 0 { exit(3); } }
+        core::ptr::write_volatile(s.add(3 * PAGE), 77);
+    });
+    check(st == 0, b"  shared memory: no hole in the process that made it\0");
+    for i in 0..8 {
+        let want = match i { 3 => 77, 2 | 4 => 0, _ => i as u8 + 1 };
+        check(core::ptr::read_volatile(s.add(i * PAGE)) == want, b"  shared memory: the other process has other bytes\0");
+    }
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-remove\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || ftruncate(fd, 4 * PAGE) != 0 { return report(b"madvise_remove\0", false); }
+    // From the second page of the file on, so that offsets in the mapping and in the file differ.
+    let m = mmap(core::ptr::null_mut(), 3 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE as i64) as *mut u8;
+    let all = mmap(core::ptr::null_mut(), 4 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) as *mut u8;
+    if m as isize == -1 || all as isize == -1 { return report(b"madvise_remove\0", false); }
+    for i in 0..4 { core::ptr::write_volatile(all.add(i * PAGE), i as u8 + 1); }
+    check(core::ptr::read_volatile(m) == 2 && madvise_raw(m, PAGE, REMOVE) == 0, b"  memfd: failed\0");
+    check((0..4).all(|i| core::ptr::read_volatile(all.add(i * PAGE)) == if i == 1 { 0 } else { i as u8 + 1 }), b"  memfd: the hole is not page 1\0");
+    let r = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    check(r as isize != -1 && madvise_raw(r, PAGE, REMOVE) == -13, b"  private map of a file: not EACCES\0");
+    munmap(r, PAGE); munmap(m, 3 * PAGE); munmap(all, 4 * PAGE); close(fd);
+    munmap(p, 2 * PAGE); munmap(s, 8 * PAGE);
+    report(b"madvise_remove\0", ok)
 }
 
 unsafe fn test_madvise_dontneed() -> bool {

@@ -7304,10 +7304,19 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
 /// allows the old data to stay), advice with a promised effect is EINVAL.
 fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
+    const MADV_FREE: usize = 8;
+    const MADV_REMOVE: usize = 9;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    const MADV_WIPEONFORK: usize = 18;
+    const MADV_KEEPONFORK: usize = 19;
+    const MADV_POPULATE_READ: usize = 22;
+    const MADV_POPULATE_WRITE: usize = 23;
+    const MADV_GUARD_INSTALL: usize = 102;
+    const MADV_GUARD_REMOVE: usize = 103;
     // Linux looks at the advice before the range.
-    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_FREE | MADV_REMOVE | MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK
+        | MADV_KEEPONFORK | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE) {
         let r = abi_noop::madvise(advice);
         return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
     }
@@ -7329,9 +7338,22 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     }
     if len == 0 { return 0; }
     let Some(end) = len.checked_add(0xFFF).and_then(|l| addr.checked_add(l & !0xFFF)) else { return -22 };
+    match advice {
+        MADV_WIPEONFORK | MADV_KEEPONFORK =>
+            return with_current_address_space_mut(|as_| as_.set_wipeonfork(addr, end - addr, advice == MADV_WIPEONFORK)).unwrap_or(-22),
+        MADV_POPULATE_READ | MADV_POPULATE_WRITE => return madvise_populate(addr, end, advice == MADV_POPULATE_WRITE),
+        MADV_REMOVE => return madvise_remove(addr, end),
+        MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => {
+            let r = with_current_address_space_mut(|as_| as_.set_guard(addr, end, advice == MADV_GUARD_INSTALL)).unwrap_or(-22);
+            if r != 0 { return r; }
+        }
+        // The pages go at once and not when memory gets short, which a program cannot tell from a machine that is short of it.
+        MADV_FREE if with_current_address_space(|as_| as_.only_private_anon(addr, end)) != Some(true) => return -22,
+        _ => {}
+    }
     // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
     let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
-    while at < end {
+    while at < end && advice != MADV_GUARD_REMOVE {
         let step = with_current_address_space_mut(|as_| {
             root = as_.root();
             if covered.is_none() { covered = Some(as_.covers(addr, end)); }
@@ -7346,7 +7368,76 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             irq_window();
         }
     }
+    if matches!(advice, MADV_GUARD_INSTALL | MADV_GUARD_REMOVE) {
+        (at, width) = (addr, usize::MAX);
+        while at < end {
+            let Some(next) = with_current_address_space_mut(|as_| {
+                covered = Some(as_.covers(addr, end));
+                as_.mprotect_pages(at, end, &mut width)
+            }) else { return -22 };
+            at = next;
+            if at < end { irq_window(); }
+        }
+        join_vmas(addr, end);
+    }
     if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
+}
+
+/// `MADV_POPULATE_READ` / `MADV_POPULATE_WRITE`: every page of the range is there when this returns 0, as if it had been touched.
+/// EINVAL: a mapping does not allow the access; EFAULT: a page past the end of its file, or a guard; ENOMEM: not mapped.
+fn madvise_populate(addr: usize, end: usize, write: bool) -> isize {
+    use mm::vmm::Populate;
+    let mut at = addr;
+    while at < end {
+        match with_current_address_space(|as_| as_.populate_step(at, end, write)) {
+            None => return -22,
+            Some(Populate::Fail(e)) => return e,
+            Some(Populate::Next(n)) => at = n,
+            Some(Populate::Fault(va)) => {
+                at = va;
+                if !sched::prefault_user_page_for(va, write) {
+                    if sched::signal::fatal_signal_pending() { return -4; }
+                    // The mapping may have changed since the look at it.
+                    return match with_current_address_space(|as_| as_.populate_step(va, va + 4096, write)) { Some(Populate::Fail(e)) => e, _ => -14 };
+                }
+            }
+        }
+        if sched::signal::fatal_signal_pending() { return -4; }
+        irq_window();
+    }
+    0
+}
+
+/// `MADV_REMOVE`: a hole in the shared memory behind the range, whose pages are free after it and read as zeros in every process.
+fn madvise_remove(addr: usize, end: usize) -> isize {
+    use mm::vmm::HoleOf;
+    let (mut at, mut hole) = (addr, false);
+    while at < end {
+        let h = match with_current_address_space(|as_| as_.hole_at(at, end)) {
+            None => return -22,
+            Some(Err(e)) => return e,
+            Some(Ok(None)) => { hole = true; break; }
+            Some(Ok(Some(h))) => h,
+        };
+        hole |= h.start != at;
+        let len = h.stop - h.start;
+        match h.of {
+            HoleOf::Shm(obj, page) => {
+                let to = page + len / 4096;
+                let mut p = page;
+                while let Some(n) = obj.punch(p, to) { p = n; irq_window(); }
+                sched::zap_shm_all(obj.id, (page * 4096) as u64, (to * 4096) as u64);
+            }
+            HoleOf::Vmo(id, off) => {
+                let r = vfs::vmo_punch_hole(id, off as usize, off as usize + len);
+                if r != 0 { return r as isize; }
+            }
+        }
+        at = h.stop;
+        if sched::signal::fatal_signal_pending() { return -4; }
+        irq_window();
+    }
+    if hole { -12 } else { 0 }
 }
 
 /// `brk(2)` has no errno. Failure is "the returned break is not the one you

@@ -154,6 +154,16 @@ impl ShmObj {
         Some(phys)
     }
 
+    /// Give back the object's pages `[from, to)`, a bounded part in each call: `Some(page)`, go on there. A mapping keeps the
+    /// frame it has until the caller takes it away (`AddressSpace::zap_shm`, after the last call here), a later touch gets a new one.
+    pub fn punch(&self, from: usize, to: usize) -> Option<usize> {
+        let mut n = 0;
+        let next = self.pages.lock().take_range(from, to, crate::vmm::WALK_BUDGET, |_, phys| { crate::pageref::unref_or_free(phys, 0); n += 1; });
+        self.held.fetch_sub(n, Ordering::Relaxed);
+        LIVE_PAGES.fetch_sub(n, Ordering::Relaxed);
+        next
+    }
+
     /// Frames the object holds.
     pub fn resident(&self) -> usize { self.held.load(Ordering::Relaxed) }
 }

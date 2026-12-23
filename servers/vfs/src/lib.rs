@@ -18706,6 +18706,35 @@ pub(crate) fn backing_punchable(kind: VnodeKind) -> bool {
     }
 }
 
+/// Punch bytes `[off, end)` (page aligned) out of the tmpfs or memfd object `id` for one of its mappings (`MADV_REMOVE`): 0 or a
+/// negative errno. The object may have lost its name and its last descriptor.
+pub fn vmo_punch_hole(id: u64, off: usize, end: usize) -> i64 {
+    if id == 0 { return -22; }
+    fn punch(v: &mut TmpVmo, off: usize, end: usize) -> Result<(usize, usize), i64> {
+        if v.borrowed { return Err(-95); }
+        if v.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(-1); } // EPERM
+        Ok(vmo_punch(v, off, end))
+    }
+    let idx = vmo_id_slot(id);
+    let named = {
+        let mut tmp = TMP_FILES.lock();
+        let mut vmos = TMP_VMOS.lock();
+        match vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id) {
+            Some(_) if tmp[idx].snap() != Snap::No => return -95,
+            Some(v) => { let r = punch(v, off, end); if r.is_ok() { tmp_touch_mtime(&mut tmp[idx]); } Some(r) }
+            None => None,
+        }
+    };
+    let r = named.or_else(|| TMP_ZOMBIES.lock().iter_mut().find(|v| v.id == id).map(|v| punch(v, off, end)));
+    match r {
+        Some(Ok((first, last))) if last > first => { sched::zap_backing_all(0, id, (first * 4096) as u64, (last * 4096) as u64); 0 }
+        Some(Err(e)) => e,
+        Some(Ok(_)) => 0,
+        // No such object: nothing was freed, and the caller must not believe it.
+        None => -22,
+    }
+}
+
 /// fallocate(fd, mode, offset, len).
 ///
 /// Validation is `fscore::range::falloc_validate` (Linux `vfs_fallocate` order: EBADF, EPERM on an

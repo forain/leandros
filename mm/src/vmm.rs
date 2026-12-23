@@ -430,6 +430,13 @@ pub fn set_file_backing_hooks(read: FileReadFn, retain: FileRefFn, release: File
 /// user-visible mmap flag): `clone_as` skips such a region, so the child has
 /// nothing there and the parent's guest-RAM frames never become CoW-shared.
 pub const MAP_DONTFORK: u32 = 1 << 31;
+/// `MADV_WIPEONFORK` marker, kept in the same way: a child gets the mapping without its pages, so they read as zeros there.
+pub const MAP_WIPEONFORK: u32 = 1 << 20;
+/// `MADV_GUARD_INSTALL` marker, kept in the same way: the VMA has no access rights until the guard is removed; the protection it
+/// then gets back (and that mprotect changes meanwhile) is in the three bits from [`GUARD_PROT_SHIFT`] on.
+pub const MAP_GUARD: u32 = 1 << 24;
+const GUARD_PROT_SHIFT: u32 = 21;
+const GUARD_PROT: u32 = 7 << GUARD_PROT_SHIFT;
 
 /// Range-invalidate hook (KVM stage 2): `fn(as_id, va, len)`, `as_id` being the
 /// address space's page-table root. Called with the address space's `busy`
@@ -709,7 +716,7 @@ pub const MAP_PLACEHOLDER: u32 = 1 << 19;
 /// Every bit that `map_flags` uses, each once. A new marker goes in here.
 const MAP_BITS: &[u32] = &[
     MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_PLACEHOLDER, MAP_WRITER, MAP_NOMAYWRITE, MAP_NOEXEC_MOUNT, MAP_FILE_COPY,
-    MAP_EOF_SIGBUS, MAP_DONTFORK,
+    MAP_EOF_SIGBUS, MAP_DONTFORK, MAP_WIPEONFORK, MAP_GUARD, GUARD_PROT,
     1 << 26, // memory a core file leaves out
 ];
 const _: () = {
@@ -720,6 +727,33 @@ const _: () = {
         i += 1;
     }
 };
+
+/// Page flags of anonymous memory with protection `prot`.
+fn anon_flags(prot: u32) -> PageFlags {
+    let mut f = PageFlags::PRESENT | PageFlags::USER;
+    if prot & PROT_WRITE != 0 { f |= PageFlags::WRITABLE; }
+    if prot & PROT_EXEC != 0 { f |= PageFlags::EXECUTE; }
+    f
+}
+
+/// Answer of [`AddressSpace::populate_step`].
+pub enum Populate {
+    /// Everything up to this address is there.
+    Next(usize),
+    /// This page has to be faulted in.
+    Fault(usize),
+    /// A negative errno: nothing is mapped, or the mapping does not allow it.
+    Fail(isize),
+}
+
+/// The object behind `[start, stop)`, see [`AddressSpace::hole_at`].
+pub struct Hole { pub start: usize, pub stop: usize, pub of: HoleOf }
+pub enum HoleOf {
+    /// Shared anonymous memory or a System V segment, and the page of it at `start`.
+    Shm(alloc::sync::Arc<crate::shmem::ShmObj>, usize),
+    /// A tmpfs or memfd object, and the byte of it at `start`.
+    Vmo(u64, u64),
+}
 
 /// What [`AddressSpace::futex_backing`] found at an address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3744,7 +3778,8 @@ impl AddressSpace {
     pub fn mremap_source(&self, addr: usize, len: usize) -> Result<MremapSource, isize> {
         let end = addr.checked_add(len).ok_or(-14isize)?;
         let r = self.find(addr).ok_or(-14isize)?;
-        if end > r.end { return Err(-14); }
+        // A guard is a mapping of its own here: nothing moves or grows out of it.
+        if end > r.end || r.map_flags & MAP_GUARD != 0 { return Err(-14); }
         Ok(MremapSource {
             vmo: r.vmo,
             // Plain memory has no offset: its VMA may start elsewhere at the caller's second look, when a neighbour was joined or
@@ -3914,6 +3949,11 @@ impl AddressSpace {
         self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), to != u64::MAX)
     }
 
+    /// [`zap_backing`](Self::zap_backing) for shared anonymous object `id`; the bytes are those of the object.
+    pub fn zap_shm(&mut self, id: u64, from: u64, to: u64) -> usize {
+        self.zap_backing_if(from, to, |r| r.shm.as_ref().is_some_and(|m| m.id == id), false)
+    }
+
     /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key`, private copies included.
     pub fn zap_backing_key(&mut self, key: u64, from: u64, to: u64) -> usize {
         if key == 0 || from >= to { return 0; }
@@ -3946,9 +3986,9 @@ impl AddressSpace {
             let Some(cow_from) = self.regions[i].as_ref().filter(|r| r.lazy).and_then(&sel) else { continue };
             if !peak_noted { self.update_hiwater(); peak_noted = true; }
             let r = self.regions[i].as_mut().unwrap();
-            let base = r.file_off;
+            let base = if r.shm.is_some() { (r.shm_pgoff * PAGE_SIZE) as u64 } else { r.file_off };
             // An ELF segment's pages past its file extent are BSS, not file.
-            let extent = if r.vmo != 0 { u64::MAX } else { r.file_len };
+            let extent = if r.vmo != 0 || r.shm.is_some() { u64::MAX } else { r.file_len };
             // A hypervisor lets go of these pages as well, or its guest would go on with the bytes the file lost. Also when
             // none is resident: a write fault may have dropped a stale one already.
             let size = (r.end - r.start) as u64;
@@ -4010,7 +4050,7 @@ impl AddressSpace {
     /// and so left alone: the size of a tmpfs object (`vmo`), and that a file shrank and grew again since.
     pub fn zap_all_refaultable(&mut self) -> usize {
         self.zap_backing_by(0, u64::MAX, |r| {
-            if r.vmo != 0 { return Some(u64::MAX); }
+            if r.vmo != 0 || r.shm.is_some() { return Some(u64::MAX); }
             if !is_file_backed(r.file_cap) { return None; }
             let key = file_key(r.file_cap);
             if key == 0 { return None; }
@@ -4408,7 +4448,7 @@ impl AddressSpace {
     /// Pages of `[at, end)` that [`Self::mem_counters`] would count as data once they are writable and doesn't count now.
     pub fn not_data_pages(&self, at: usize, end: usize) -> usize {
         self.overlapping(at, end)
-            .filter(|r| r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE == 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r))
+            .filter(|r| r.map_flags & MAP_SHARED == 0 && r.without_guard().0 & PROT_WRITE == 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r))
             .map(|r| (r.end.min(end) - r.start.max(at)) / PAGE_SIZE).sum()
     }
 
@@ -4452,9 +4492,13 @@ impl AddressSpace {
 
             // Device mappings keep their cache attributes across mprotect.
             let new_flags = new_flags | (region.flags & (PageFlags::NOCACHE | PageFlags::WRITECOMBINE));
+            changed = true;
+            if region.map_flags & MAP_GUARD != 0 {
+                region.map_flags = region.map_flags & !GUARD_PROT | (prot & PROT_ACCESS) << GUARD_PROT_SHIFT;
+                continue;
+            }
             region.prot  = prot;
             region.flags = new_flags;
-            changed = true;
         }
         if changed { self.shape += 1; }
         changed
@@ -4588,7 +4632,19 @@ impl AddressSpace {
     /// negative errno: -ENOMEM if part of the range is unmapped (the mapped parts are still
     /// updated, as Linux) or the region table is full, -EINVAL if the range cuts a device
     /// mapping (never split) or wraps.
-    pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> isize {
+    pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> isize { self.set_mark(addr, len, MAP_DONTFORK, on) }
+
+    /// `madvise(MADV_WIPEONFORK/KEEPONFORK)`: for private anonymous memory only (`-EINVAL`), else as [`Self::set_dontfork`].
+    pub fn set_wipeonfork(&mut self, addr: usize, len: usize, on: bool) -> isize {
+        if on && !self.only_private_anon(addr, addr.saturating_add(len)) { return -22; }
+        self.set_mark(addr, len, MAP_WIPEONFORK, on)
+    }
+
+    /// Is everything that is mapped in `[at, end)` private anonymous memory?
+    pub fn only_private_anon(&self, at: usize, end: usize) -> bool { self.overlapping(at, end).all(|r| r.private_anon()) }
+
+    /// The same for one of the markers above.
+    pub fn set_mark(&mut self, addr: usize, len: usize, mark: u32, on: bool) -> isize {
         let addr = addr & !(PAGE_SIZE - 1);
         let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
             Some(e) => e, None => return -12 };
@@ -4603,7 +4659,7 @@ impl AddressSpace {
             let Some(r) = self.regions[e.slot as usize].as_mut() else { continue };
             if r.start >= addr && r.end <= end {
                 covered += r.end - r.start;
-                if on { r.map_flags |= MAP_DONTFORK } else { r.map_flags &= !MAP_DONTFORK }
+                if on { r.map_flags |= mark } else { r.map_flags &= !mark }
             } else if r.file_cap == usize::MAX {
                 err = -22;
             } else if err == 0 {
@@ -4612,6 +4668,62 @@ impl AddressSpace {
         }
         if err != 0 { return err; }
         if covered != end - addr { -12 } else { 0 }
+    }
+
+    /// `madvise(MADV_GUARD_INSTALL/REMOVE)`, first half: the VMAs of `[addr, end)` (page aligned) lose all access rights, or get
+    /// back those they had. After an install the caller drops the pages ([`Self::drop_pages`]) and after both it brings the
+    /// page-table entries in line ([`Self::mprotect_pages`]). Holes are passed over. Unlike on Linux a guard is a VMA of its own.
+    pub fn set_guard(&mut self, addr: usize, end: usize, on: bool) -> isize {
+        if !self.only_private_anon(addr, end) { return -22; }
+        // Only a guard is cut for a removal: the rest stays as it is.
+        let cut = |s: &Self, b: usize| on || s.find(b).is_some_and(|r| r.map_flags & MAP_GUARD != 0);
+        for b in [addr, end] { if cut(self, b) && self.try_split_at(b).is_err() { return -12; } }
+        notify_range_invalidate(self.page_table_root, addr, end - addr);
+        let mut at = addr;
+        while let Some(e) = self.next_in(&mut at, end) {
+            let Some(r) = self.regions[e.slot as usize].as_mut() else { continue };
+            if (r.map_flags & MAP_GUARD != 0) == on { continue; }
+            if on {
+                r.map_flags |= MAP_GUARD | (r.prot & PROT_ACCESS) << GUARD_PROT_SHIFT;
+                r.prot = 0;
+                r.flags = anon_flags(0);
+            } else {
+                (r.prot, r.map_flags) = r.without_guard();
+                r.flags = anon_flags(r.prot);
+            }
+            self.shape += 1;
+        }
+        0
+    }
+
+    /// `madvise(MADV_POPULATE_READ/WRITE)`: the next page of `[at, end)` that is not there for this access, in one bounded hold.
+    pub fn populate_step(&self, at: usize, end: usize, write: bool) -> Populate {
+        let mut va = at;
+        while va < end && va - at < WALK_BUDGET * PAGE_SIZE {
+            let Some(r) = self.find(va) else { return Populate::Fail(-12) };
+            if r.map_flags & MAP_GUARD != 0 { return Populate::Fail(-14); }
+            if r.file_cap == usize::MAX || r.prot & (if write { PROT_WRITE } else { PROT_READ }) == 0 { return Populate::Fail(-22); }
+            if !self.page_ready(va, write) { return Populate::Fault(va); }
+            va += PAGE_SIZE;
+        }
+        Populate::Next(va)
+    }
+
+    /// `madvise(MADV_REMOVE)`: what the first mapping in `[at, end)` shows there, and the part of the range it covers. None: nothing
+    /// is mapped there.
+    pub fn hole_at(&self, at: usize, end: usize) -> Result<Option<Hole>, isize> {
+        let Some(r) = self.overlapping(at, end).next() else { return Ok(None) };
+        let (start, stop) = (r.start.max(at), r.end.min(end));
+        let skip = start - r.start;
+        if r.file_cap == usize::MAX || r.private_anon() { return Err(-22); }
+        // Who could not make the mapping writable must not change the object either.
+        let may_write = r.prot & PROT_WRITE != 0
+            || (r.map_flags & MAP_NOMAYWRITE == 0 && !r.shm.as_ref().is_some_and(|m| m.sysv().is_some()));
+        if r.map_flags & MAP_SHARED == 0 || !may_write { return Err(-13); }
+        let of = if let Some(m) = &r.shm { HoleOf::Shm((**m).clone(), r.shm_pgoff + skip / PAGE_SIZE) }
+            else if r.vmo != 0 { HoleOf::Vmo(r.vmo, r.file_off + skip as u64) }
+            else { return Err(-95) }; // EOPNOTSUPP: a file of a mounted volume, which only a descriptor can punch
+        Ok(Some(Hole { start, stop, of }))
     }
 
     /// `madvise(MADV_NORMAL/RANDOM/SEQUENTIAL)` over `[addr, addr+len)`: sets the fault-around
@@ -5111,6 +5223,27 @@ impl VmaRegion {
         self.map_flags & MAP_FILE_COPY == 0 && if self.lazy { self.strippable() } else { !is_file_backed(self.file_cap) && self.map_flags & MAP_SHARED == 0 && self.file_cap != usize::MAX }
     }
 
+    /// Memory that is this mapping's alone and belongs to no file: Linux's `vma_is_anonymous`.
+    fn private_anon(&self) -> bool {
+        self.file_cap == 0 && self.vmo == 0 && self.shm.is_none() && self.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0
+    }
+
+    /// Protection and `map_flags` of this VMA once it is no guard any more.
+    fn without_guard(&self) -> (u32, u32) {
+        if self.map_flags & MAP_GUARD == 0 { return (self.prot, self.map_flags); }
+        ((self.map_flags & GUARD_PROT) >> GUARD_PROT_SHIFT, self.map_flags & !(MAP_GUARD | GUARD_PROT))
+    }
+
+    /// What the child of a fork gets for a VMA with [`MAP_WIPEONFORK`]: the same without a page, and without a guard.
+    pub(crate) fn wiped(&self) -> VmaRegion {
+        let (prot, map_flags) = self.without_guard();
+        VmaRegion {
+            start: self.start, end: self.end, phys: 0, flags: anon_flags(prot), lazy: true,
+            lazy_pages: crate::pagevec::PageVec::new(), lazy_count: 0, prot, map_flags, file_cap: 0, file_off: 0, file_len: 0,
+            cow: false, written: Vec::new(), shm: None, shm_pgoff: 0, vmo: 0, via: 0, fa: self.fa,
+        }
+    }
+
     /// Can the pages of this VMA be dropped ahead of the VMA itself, a touch in between finding the same contents?
     fn strippable(&self) -> bool {
         self.lazy && self.file_cap != usize::MAX && (self.map_flags & MAP_SHARED == 0 || self.shm.is_some())
@@ -5216,13 +5349,15 @@ impl AddressSpace {
             c.size += span;
             lists += r.lazy_pages.bytes() + r.written.capacity() * 8;
             let stack = self.is_stack_vma(r);
+            // Memory under a guard counts as before: the guard goes without a check of the limits.
+            let prot = r.without_guard().0;
             if stack { c.stk += span; }
-            else if r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0
+            else if r.map_flags & MAP_SHARED == 0 && prot & PROT_WRITE != 0
                 && r.file_cap != usize::MAX
             {
                 c.data += span;
             }
-            if r.prot & PROT_EXEC != 0 && r.prot & PROT_WRITE == 0 { c.exe += span; }
+            if prot & PROT_EXEC != 0 && prot & PROT_WRITE == 0 { c.exe += span; }
             match r.rss_kind() {
                 RssKind::None  => {}
                 RssKind::Anon  => c.rss_anon += r.resident_pages(),
