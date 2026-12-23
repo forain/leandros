@@ -82,6 +82,8 @@ It boots, logs in as root on the serial console and runs each command through th
 | Suite | Commands |
 |---|---|
 | `regress` (default) | `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
+| `regress2` | The second run beside `regress`: suites that need a kernel command line, RAM or devices of their own, each in its own VM (`host:suitetest.py <suite>`), the timing suites, and `ptytest`, `permtest`, `uptrtest`, `idletest`, `racetest` |
+| `gpuq`, `venustest` | `gpuqtest` (with `--virgl` or `--venus`) and `venustest` (with `--venus`); host GPU needed |
 | `net-e2e` | `netctltest`, `nmtest` (mock, full and `--ro`), host `nmrealtest.py` and host `netroamtest.py` (each in its own boot) |
 | `net`, `udp`, `procps`, `netctl` | `nettest`, `udptest`, `pstest`, `netctltest` alone |
 | `wifisim`, `netroam` | `wifisimtest.py`, `netroamtest.py` alone |
