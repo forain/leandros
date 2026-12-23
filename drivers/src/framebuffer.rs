@@ -1740,7 +1740,7 @@ pub fn fb_putc(c: u8) {
     let mut fb = if NOWAIT.load(core::sync::atomic::Ordering::Relaxed) {
         let Some(g) = fb_lock_nowait() else { return };
         g
-    } else { KERNEL_FB.lock() };
+    } else { fb_lock() };
     irq_ring_drain(&mut fb);
     fb_putc_locked(&mut fb, c);
 }
@@ -1918,6 +1918,24 @@ fn rx_poll() {
     }
 }
 
+/// Take a lock that a console write has to wait for, and keep the console's RX moving meanwhile. The holder may be in a
+/// scroll with its blit, or wait for the host's answer to a flush: milliseconds in which this CPU spins with interrupts
+/// masked. After about 0.1 s it is a plain `take`, whose wait the lock diagnostics know. Without an RX hook (x86_64) it
+/// is that at once.
+fn take_polling<G>(try_take: impl Fn() -> Option<G>, take: impl FnOnce() -> G) -> G {
+    if RX_POLL_HOOK.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        for i in 1..1u32 << 20 {
+            if let Some(g) = try_take() { return g; }
+            for _ in 0..16 { core::hint::spin_loop(); }
+            if i % 64 == 0 { rx_poll(); }
+        }
+    }
+    take()
+}
+
+/// `KERNEL_FB` for the console's output path.
+fn fb_lock() -> spin::MutexGuard<'static, Framebuffer> { take_polling(|| KERNEL_FB.try_lock(), || KERNEL_FB.lock()) }
+
 /// Flush the kernel framebuffer to the GPU if present.
 ///
 /// Drops the KERNEL_FB lock before acquiring VIRTIO_GPU to avoid lock-order
@@ -1953,7 +1971,7 @@ pub fn fb_flush() {
         let mut fb = if nowait {
             let Some(g) = fb_lock_nowait() else { return };
             g
-        } else { KERNEL_FB.lock() };
+        } else { fb_lock() };
         if fb.width == 0 || fb.height == 0 { return; }
         let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
         irq_ring_drain(&mut fb);
@@ -1989,7 +2007,7 @@ pub fn fb_flush() {
             FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             return;
         }
-        if let Some(mut gpu) = crate::vgpu::lock_held().dev() {
+        if let Some(mut gpu) = take_polling(crate::vgpu::try_lock_held, crate::vgpu::lock_held).dev() {
             gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
         }
     }
