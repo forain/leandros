@@ -3861,18 +3861,26 @@ pub fn mounts() -> impl Iterator<Item = MountEntry> {
     }).filter(|m| m.in_use)
 }
 /// The registered mount at exactly `prefix`.
+/// Of the mounts at exactly `prefix` the one on top, which covers the others: the last one made (the routing table has it first).
+pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
+    let port = reg().by_prefix(prefix.as_bytes())?.port;
+    MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
+}
 pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).copied() }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
-pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, true) }
+pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, None, true) }
 
 /// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
 /// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
-pub fn unregister_mount_keep_fast(prefix: &str) -> bool { unregister_mount_impl(prefix, false) }
+pub fn unregister_mount_keep_fast(prefix: &str) -> bool { unregister_mount_impl(prefix, None, false) }
 
-fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
+/// The same for the mount served on `port`, whatever else is mounted at `prefix`.
+pub fn unregister_mount_port_keep_fast(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, Some(port), false) }
+
+fn unregister_mount_impl(prefix: &str, port: Option<u32>, detach_fast: bool) -> bool {
     let mut m = MOUNTS.lock();
-    if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
+    if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix && port.map_or(true, |p| p == e.port)) {
         if detach_fast { fscore::fast::detach(slot.port); }
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();

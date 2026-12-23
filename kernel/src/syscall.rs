@@ -12856,7 +12856,7 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
-    if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
+    if !vfs::top_mount_at(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
