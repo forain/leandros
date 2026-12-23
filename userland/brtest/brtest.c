@@ -1396,13 +1396,16 @@ static int fwd_body(void) {
         ok = tcp_dns_fd(fd);
         close(fd);
     }
-    else if (g_fwd_mode == 3) { /* UDP to a closed port beyond the NAT: the ICMP port-unreachable must come back */
-        char gw[32]; fwd_gateway(gw);
-        int u = socket(AF_INET, SOCK_DGRAM, 0);
-        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
-        inet_pton(AF_INET, gw, &a.sin_addr);
+    else if (g_fwd_mode == 3) {
+        /* TTL 2, which is 1 behind the forwarder: the next hop's ICMP time-exceeded must come back. Not a closed port of
+         * the gateway: slirp on a Linux host sends that port-unreachable from 127.0.0.1, which no receiver takes. */
+        int u = socket(AF_INET, SOCK_DGRAM, 0), ttl = 2, on = 1;
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(7001) };
+        inet_pton(AF_INET, "203.0.113.9", &a.sin_addr);
         struct timeval tv = { 3, 0 };
         setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(u, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+        setsockopt(u, IPPROTO_IP, IP_RECVERR, &on, sizeof on);
         ok = 0;
         if (u >= 0 && !connect(u, (struct sockaddr *)&a, sizeof a)) {
             char b[8];
@@ -1411,8 +1414,8 @@ static int fwd_body(void) {
                 ssize_t sn = send(u, "x", 1, 0), se = errno;
                 ssize_t rn = recv(u, b, sizeof b, 0);
                 int e = errno;
-                if (rn < 0 && e == ECONNREFUSED) ok = 1;
-                else printf("DETAIL icmperr %s:9 try %d: send=%zd(errno %zd) recv=%zd errno=%d after %ld ms\n", gw, k, sn, sn < 0 ? se : 0, rn, rn < 0 ? e : 0, mono_ms() - ts);
+                if (rn < 0 && e == EHOSTUNREACH) ok = 1;
+                else printf("DETAIL icmperr try %d: send=%zd(errno %zd) recv=%zd errno=%d after %ld ms\n", k, sn, sn < 0 ? se : 0, rn, rn < 0 ? e : 0, mono_ms() - ts);
             }
         }
         if (u >= 0) close(u);
@@ -1584,7 +1587,7 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
     else if (mode == 2) snprintf(msg, sizeof msg, "%s: TCP DNS query to the resolver%s is answered through NAT", name, g_http ? " and an HTTP GET" : "");
     else if (mode >= 4) snprintf(msg, sizeof msg, "%s: flow holder exited cleanly", name);
     else if (mode == 0 && ipfwd) snprintf(msg, sizeof msg, "%s: UDP DNS query to the resolver is answered through NAT", name);
-    else if (mode == 3 && ipfwd) snprintf(msg, sizeof msg, "%s: ICMP port-unreachable for a NATed UDP flow reaches the container (ECONNREFUSED)", name);
+    else if (mode == 3 && ipfwd) snprintf(msg, sizeof msg, "%s: ICMP time-exceeded for a NATed UDP flow reaches the container (EHOSTUNREACH)", name);
     else if (mode == 1 && ipfwd) snprintf(msg, sizeof msg, "%s: ICMP echo to the default gateway is answered through NAT", name);
     else snprintf(msg, sizeof msg, "%s: ip_forward=0 means no reply (nothing forwarded)", name);
     if (rc != 0 && mode < 4) {
@@ -2147,13 +2150,13 @@ static const char FR_RULES_ON[] =
  " chain POSTROUTING { type nat hook postrouting priority srcnat; policy accept;\n  ip saddr 10.97.0.0/24 masquerade\n }\n}\n";
 static void nftfwd_related_off(void) {
     g_fwd_nft = FR_RULES_OFF; g_fwd_expect_ovr = 0;
-    g_fwd_msg = "ICMP port-unreachable (ct state related) is dropped by the default-drop policy";
+    g_fwd_msg = "ICMP time-exceeded (ct state related) is dropped by the default-drop policy";
     fwd_case("nftfwd_related_drop", 3, 1);
     g_fwd_nft = NULL; g_fwd_expect_ovr = -1; g_fwd_msg = NULL;
 }
 static void nftfwd_related_on(void) {
     g_fwd_nft = FR_RULES_ON;
-    g_fwd_msg = "ICMP port-unreachable is delivered by `ct state related accept` under a default-drop policy (ECONNREFUSED)";
+    g_fwd_msg = "ICMP time-exceeded is delivered by `ct state related accept` under a default-drop policy (EHOSTUNREACH)";
     fwd_case("nftfwd_related_accept", 3, 1);
     g_fwd_nft = NULL; g_fwd_msg = NULL;
 }
