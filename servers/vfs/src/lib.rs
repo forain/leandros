@@ -6800,22 +6800,23 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             // later fchmod/fchown/futimens can answer EROFS on a read-only one.
             let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
             let mut rm: ReopenMnt = None;
+            let owner = open_table(caller_pid);
             let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut rm);
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
                     match cx.hidden_flags {
                         // Inherit the originating mount's flags (ns MAX: no live table).
-                        Some(hf) => fd_note_mnt(caller_pid, fd as usize, u16::MAX, cx.mnt_id.max(1), hf),
+                        Some(hf) => fd_note_mnt(owner, fd as usize, u16::MAX, cx.mnt_id.max(1), hf),
                         None => { let n = cx.ns.unwrap_or_else(sched::current_mntns);
-                                  fd_note_mnt(caller_pid, fd as usize, n, cx.mnt_id, mnt::flags_of(n, cx.mnt_id)) }
+                                  fd_note_mnt(owner, fd as usize, n, cx.mnt_id, mnt::flags_of(n, cx.mnt_id)) }
                     }
                 }
             }
             // A reopen through /proc/<pid>/fd/N keeps the mount of the descriptor it reopened.
             if let Some((ns, mid, mfl)) = rm {
                 let fd = reply_val(&r);
-                if fd >= 0 { fd_note_mnt(caller_pid, fd as usize, ns, mid, mfl); }
+                if fd >= 0 { fd_note_mnt(owner, fd as usize, ns, mid, mfl); }
             }
             r
         }
@@ -11140,6 +11141,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     handle_open_m(pid, path_ptr, flags, mode, &mut None)
 }
 
+/// Does `path` name a device that the open below serves itself? (Those of a mounted filesystem come to `devnode_open`.)
+fn is_dev_path(path: &[u8]) -> bool {
+    path.starts_with(b"/dev/") && (cdev::builtin_by_path(path).is_some() || block::lookup_dev_node(path).is_some()
+        || ptmx_inst(path).is_some() || pts_number(path).is_some() || cdev::port_by_path(path).is_some())
+}
+
 fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut ReopenMnt) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) {
         Some(r) => r,
@@ -11219,6 +11226,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     } else if proc_pid_root_dead(path) {
         return err_reply(-2); // ENOENT: no such process
     }
+
+    // Kernel exec open: a device is refused before its driver hears of it (a watchdog, a new pty pair).
+    if exec_regular_only() && is_dev_path(path) { return err_reply(-13); }
 
     // The path is still the bytes the caller gave (no `.`/trailing-slash/self rewrite): an fscore mount may take it directly.
     let raw_ok = fwd_ptr == path_ptr && path.len() == plen && path.as_ptr() == pbuf.as_ptr();
@@ -12060,9 +12070,16 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         return m;
     }
     let mut aliased = false;
+    let owner = open_table(pid);
+    if let Some(tf) = std_alias.filter(|_| owner != pid).and_then(|t| export_fd(pid, t)) {
+        // exec of /dev/stdin: the file is in the process's table, the descriptor goes into the private one.
+        let r = import_fd(owner, tf, false);
+        if r < 0 { drop_transfer(tf); }
+        return make_reply(r as i64);
+    }
     let installed = {
         let mut tbls = TblSlot::new();
-        match get_or_create(pid, &mut tbls) {
+        match get_or_create(owner, &mut tbls) {
             None => Err(-23), // ENFILE: fd-table pool full
             Some(tbl) => {
                 if let Some(t) = std_alias {
@@ -18827,9 +18844,12 @@ pub fn root_cred_guard() -> ovl::Guard { ovl::enter_cred(xattr::Cred::ROOT) }
 /// Threads inside the kernel's own exec open (Linux `open_exec`, FMODE_EXEC). Such an open of a regular file needs
 /// MAY_EXEC on the inode instead of read permission and changes no credential. It is per-thread kernel state, never an
 /// open flag, so no user open(2) can reach it.
+///
+/// The descriptor goes into the private table `key` (`sched::fdkey::alloc_key`), never into the process's own,
+/// whose numbers the other threads share.
 pub struct ExecOpenGuard;
-pub fn exec_open_guard() -> ExecOpenGuard {
-    sched::exec_open_enter();
+pub fn exec_open_guard(key: u32) -> ExecOpenGuard {
+    sched::exec_open_enter(key);
     ExecOpenGuard
 }
 impl ExecOpenGuard {
@@ -18854,6 +18874,16 @@ pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
 /// The VFS asks (before any FIFO / device open): regular files only.
 #[inline]
 pub fn exec_regular_only() -> bool { sched::exec_open_query(false) }
+
+/// The table an open by process `pid` installs its descriptor in: the private one of an exec open, else `pid`'s own.
+/// The opens a stacked filesystem makes meanwhile have their own caller id and keep their own table.
+#[inline]
+fn open_table(pid: u32) -> u32 {
+    match sched::exec_open_key() {
+        Some(key) if pid == sched::current_tgid() => key,
+        _ => pid,
+    }
+}
 
 /// The caller's credentials as every permission gate consumes them: the
 /// FILESYSTEM uid/gid (Linux fsuid/fsgid, equal to the effective ids unless

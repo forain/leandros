@@ -6842,63 +6842,64 @@ const S_IFREG_X: u32 = 0o100000;
 impl ExecProbe {
     /// Open `path` for exec: Ok(probe) with the first bytes read; Err(-13)
     /// when it is not a regular file (FIFO, device, directory: never opened
-    /// for exec, and O_NONBLOCK so a FIFO cannot hang the open); Err(0) for
-    /// any other failure (the caller falls through to the old error path).
+    /// for exec, and O_NONBLOCK so a FIFO cannot hang the open); Err(0) when
+    /// there is no such file (the caller then looks in the initrd); another
+    /// failure (ELOOP, ENOTDIR, EIO, ...) as its errno.
     ///
     /// Like Linux's `open_exec` the open needs no read permission: an
     /// execute-only file (04711 root) still runs. The caller has checked the
     /// path's execute permission, and checks the held inode's once more.
     fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> {
         const O_NONBLOCK: usize = 0o4000;
+        let errno = |e: isize| if e == -2 { 0 } else { e };
+        // The descriptor only ever exists in this private table, which `p` closes: no other thread can put another
+        // file in its place, and a full descriptor table does not stop an exec.
+        let key = sched::fdkey::alloc_key();
+        let mut p = ExecProbe { pid, key, fd: 0, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured: false, unreadable: false };
         let mut fallback_ident: Option<(u64, u64, u32, u32, u32)> = None;
         // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
         // check, no credential change, and anything but a regular file is EACCES.
-        let (mut honoured, mut unreadable);
-        let mut ufd = {
-            let g = vfs::exec_open_guard();
+        let mut fd = {
+            let g = vfs::exec_open_guard(key);
             let r = open_kernel_path(path, O_NONBLOCK, 0);
-            (honoured, unreadable) = g.finish_ex();
+            (p.honoured, p.unreadable) = g.finish_ex();
             r
         };
-        if ufd == -13 {
+        if fd == -13 {
             // Only a filesystem that applied the exec semantics makes a refusal final. One that
             // ignores the exec open (FUSE, xfs=m, initrd) applied a READ check, which an
             // execute-only file fails: reopen with kernel rights, but only a regular file (the
             // VFS refuses FIFOs and devices before any open), and only the inode the path names.
-            if honoured { return Err(-13); }
+            if p.honoured { return Err(-13); }
             let kp = KPath::raw(path.as_bytes());
             let mut pst = [0u8; STAT_SIZE];
             let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
-            if vfs_reply_val(&vfs::handle(&m, pid)) < 0 { return Err(0); }
+            let r = vfs_reply_val(&vfs::handle(&m, pid));
+            if r < 0 { return Err(errno(r)); }
             if stat_ident(&pst).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
-            let _g = vfs::exec_open_guard();
+            let _g = vfs::exec_open_guard(key);
             let _r = vfs::root_cred_guard();
-            ufd = open_kernel_path(path, O_NONBLOCK, 0);
+            fd = open_kernel_path(path, O_NONBLOCK, 0);
             drop(_r);
             let _ = _g.finish();
-            if ufd < 0 { return Err(if ufd == -13 { -13 } else { 0 }); }
-            honoured = false;
-            unreadable = false; // decided from the held inode by held_exec_perm
+            p.honoured = false;
+            p.unreadable = false; // decided from the held inode by held_exec_perm
             fallback_ident = Some(stat_ident(&pst));
-        } else if ufd < 0 { return Err(0); }
-        let ufd = ufd as usize;
-        // Lift the description out of the process table at once. Anything a
-        // sibling swapped in before this is simply what we hold and judge.
-        let key = sched::fdkey::alloc_key();
-        let tf = match vfs::export_fd(sched::tgid_of(pid), ufd) {
-            Some(t) => t,
-            None => { let _ = sys_close(ufd); return Err(0); }
-        };
-        let fd = vfs::import_fd(key, tf, false);
-        let _ = sys_close(ufd);
-        if fd < 0 { vfs::drop_transfer(tf); return Err(0); }
-        let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured, unreadable };
-        if held_stat(key, p.fd, &mut p.st) < 0 { return Err(0); }
+        }
+        if fd < 0 { return Err(errno(fd)); }
+        p.fd = fd as usize;
+        p.load(fallback_ident)
+    }
+    /// The rest of an open: a regular file, the one that `ident` describes if given; stat and the first bytes.
+    fn load(self, ident: Option<(u64, u64, u32, u32, u32)>) -> Result<ExecProbe, isize> {
+        let mut p = self;
+        let r = held_stat(p.key, p.fd, &mut p.st);
+        if r < 0 { return Err(r); }
         if stat_ident(&p.st).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
-        if let Some(id) = fallback_ident { if stat_ident(&p.st) != id { return Err(-13); } }
-        let Some(mut buf) = try_zeroed(EXEC_PROBE_BUF) else { return Err(0); };
-        let got = held_read(key, p.fd, &mut buf);
-        if got < 0 { return Err(0); }
+        if let Some(id) = ident { if stat_ident(&p.st) != id { return Err(-13); } }
+        let Some(mut buf) = try_zeroed(EXEC_PROBE_BUF) else { return Err(-12); };
+        let got = held_read(p.key, p.fd, &mut buf);
+        if got < 0 { return Err(got); }
         buf.truncate(got as usize);
         p.buf = buf;
         Ok(p)
@@ -6909,6 +6910,19 @@ impl Drop for ExecProbe {
         let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[self.key as u64]);
         let _ = vfs::handle(&m, self.pid);
     }
+}
+
+/// Open the ELF interpreter (PT_INTERP) `path`, the backing path of `kp`, with the checks of the program itself, as
+/// Linux does (`open_exec`): the caller may execute it, and its mount is not noexec. The probe is what gets mapped.
+fn open_elf_interp(kp: &KPath, path: &str, pid: u32) -> Result<ExecProbe, isize> {
+    if vfs::path_on_noexec_mount(kp.bytes()) { return Err(-13); }
+    let perm = exec_permitted(kp, pid);
+    if perm != 0 { return Err(perm); }
+    let mut p = ExecProbe::open(path, pid).map_err(|e| if e == 0 { -2 } else { e })?;
+    if held_mount(&p).0 { return Err(-13); }
+    let perm = held_exec_perm(&mut p, pid);
+    if perm != 0 { return Err(perm); }
+    Ok(p)
 }
 
 /// Execute permission of the caller on the HELD inode (mode, owner, group, the
@@ -6950,9 +6964,14 @@ fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
     out.truncate(n as usize);
     Some(out)
 }
-/// MS_NOEXEC of the mount the held file is on (symlinks resolved), as Linux `path_noexec` on the final file.
-fn held_on_noexec(p: &ExecProbe) -> bool {
-    held_host_path(p).map_or(false, |h| vfs::path_on_noexec_mount(&h))
+/// (noexec, nosuid) of the mount the held file is on, symlinks resolved (Linux `path_noexec`, `mnt_may_suid` on the final
+/// file): the one it was opened through, and the one its path is on. A file without a path counts as nosuid.
+fn held_mount(p: &ExecProbe) -> (bool, bool) {
+    let (noexec, nosuid) = fd_exec_mount(p.key, p.fd);
+    match held_host_path(p) {
+        Some(h) => (noexec || vfs::path_on_noexec_mount(&h), nosuid || vfs::path_on_nosuid_mount(&h)),
+        None => (noexec, true),
+    }
 }
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
@@ -7034,7 +7053,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
     // MS_NOEXEC on the file's mount (mount namespaces other than the host's).
-    if kp.mnt_id != 0 && vfs::mnt::flags_of(sched::current_mntns(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
+    if kp.via.0 || kp.mnt_id != 0 && vfs::mnt::flags_of(sched::current_mntns(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
     // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
     if kp.ctx_pid != 0 {
         if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
@@ -7052,7 +7071,14 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     let st_mode = vfs::read_stat_mode(stat_buf.as_ptr() as usize);
     if st_mode & 0o111 == 0 { -13 } else { 0 }
 }
-/// The ids a set-user-ID / set-group-ID file grants on exec: `(Some(owner),
+/// MS_NOSUID (Linux `mnt_may_suid`): the file's mount, or any alias mount the path went through, ignores the set-ID bits.
+fn path_ignores_setid(kp: &KPath) -> bool {
+    let mut crossed = false;
+    let _ = backing_walk(kp.ns_bytes(), &mut crossed);
+    crossed || kp.via.1 || vfs::path_on_nosuid_mount(kp.bytes())
+}
+
+/// The ids a set-user-ID / set-group-ID file grants on exec, unless its mount is nosuid (`path_ignores_setid`): `(Some(owner),
 /// _)` for S_ISUID, `(_, Some(group))` for S_ISGID with the group-execute
 /// bit (without it S_ISGID means mandatory locking, not set-group-ID). None
 /// when the bit is clear, the file cannot be stat'ed, or the process set
@@ -7068,11 +7094,6 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     // Inside a user namespace the set-id bits never grant host ids (stricter than
     // Linux, which maps the owner): credentials are host ids.
     if sched::ns::current_userns() != 0 { return (None, None); }
-    // MS_NOSUID (Linux `mnt_may_suid`): the file's mount, or any alias
-    // mount the path went through, ignores the set-ID bits.
-    let mut crossed = false;
-    let _ = backing_walk(kp.ns_bytes(), &mut crossed);
-    if crossed || vfs::path_on_nosuid_mount(kp.bytes()) { return (None, None); }
     // The mode and owner come from the very inode the loader reads (fstat of the
     // exec fd), not from a second path lookup that could name another file.
     let mut stat_buf = [0u8; STAT_SIZE];
@@ -7145,27 +7166,9 @@ pub(crate) fn read_fd_upto(fd: usize, buf: &mut [u8]) -> isize {
 /// demand-paged exec path; anything stranger falls back to the eager loader.
 const EXEC_HEADER_MAX: usize = 512 * 1024;
 
-/// Open `path` and read its ELF header + full program-header table.
-///
-/// Returns the still-open fd and the header bytes if `path` is a mounted
-/// (disk) file containing ELF magic — the preconditions for demand-paged
-/// exec.  On any failure the fd is closed and None is returned so the caller
-/// can fall back to the eager whole-file loader.
-fn open_exec_header(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
-    open_exec_header_k(path, pid, false)
-}
-
-/// `tmp`: accept a tmpfs (`TmpFile`) image instead of a file-system one (the caller maps it from the object's pages).
-fn open_exec_header_k(path: &str, pid: u32, tmp: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
-    // `path` is already absolute (sys_execve resolved it) and lives in kernel
-    // memory, so it must bypass sys_open's user-pointer validation.
-    let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-    if fd < 0 { return None; }
-    exec_header_fd(fd as usize, pid, tmp, None)
-}
-
-/// [`exec_header_fd`] for the held probe: `first` are the bytes already read from
-/// offset 0; the file stays open (the probe closes it). `tmp`: tmpfs, else mounted.
+/// The ELF header, program headers and interpreter name of the held file, when it is a mounted (disk) file, or with
+/// `tmp` a tmpfs one: what demand-paged exec needs. None: the caller reads the whole file. `first` are the bytes
+/// already read from offset 0; the file stays open (the probe closes it).
 fn exec_header_held(key: u32, fd: usize, tmp: bool, first: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     let kind = vfs::vfs_get_node_kind(key, fd);
     let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
@@ -7195,97 +7198,6 @@ fn exec_header_held(key: u32, fd: usize, tmp: bool, first: &[u8]) -> Option<allo
         hdr = held_head(key, fd, interp_end)?;
     }
     Some(hdr)
-}
-
-/// The body of `open_exec_header_k` on an fd that is already open. Takes
-/// ownership of `fd` (closed on every failure). `first`: the bytes the caller
-/// already read from offset 0 (the exec probe), reused instead of a seek + read.
-fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<u8>>) -> Option<(usize, alloc::vec::Vec<u8>)> {
-
-    // Demand paging needs a filesystem-backed file (positional reads via the
-    // mount port); anything else (ramfs, devices) uses the eager path.
-    let kind = vfs::vfs_get_node_kind(pid, fd);
-    let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
-             else { matches!(kind, Some(vfs::VnodeKind::MountedFile { .. })) };
-    if !ok {
-        let _ = sys_close(fd);
-        return None;
-    }
-
-    let (mut hdr, got) = match first {
-        Some(h) => { let n = h.len() as isize; (h, n) }
-        None => {
-            let Some(mut hdr) = try_zeroed(4096) else { let _ = sys_close(fd); return None; };
-            let _ = sys_lseek(fd, 0, 0 /* SEEK_SET */);
-            let got = read_fd_upto(fd, &mut hdr);
-            (hdr, got)
-        }
-    };
-    if got < 64 || hdr[0..4] != [0x7F, b'E', b'L', b'F'] {
-        let _ = sys_close(fd);
-        return None;
-    }
-    hdr.truncate(got as usize);
-
-    // Make sure the whole program-header table is in the buffer.
-    let phoff     = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
-    let phentsize = u16::from_le_bytes(hdr[54..56].try_into().unwrap()) as usize;
-    let phnum     = u16::from_le_bytes(hdr[56..58].try_into().unwrap()) as usize;
-    let needed = match phentsize.checked_mul(phnum).and_then(|n| n.checked_add(phoff)) {
-        Some(n) => n,
-        None    => { let _ = sys_close(fd); return None; }
-    };
-    if needed > EXEC_HEADER_MAX {
-        let _ = sys_close(fd);
-        return None;
-    }
-    if needed > hdr.len() {
-        hdr = alloc::vec![0u8; needed];
-        let _ = sys_lseek(fd, 0, 0);
-        if read_fd_upto(fd, &mut hdr) != needed as isize {
-            let _ = sys_close(fd);
-            return None;
-        }
-    }
-
-    // Ensure the PT_INTERP path string is also in the buffer.  It usually sits
-    // immediately after the program-header table, but that is not guaranteed;
-    // a dynamic binary is only ever loaded through this header, so the kernel
-    // must be able to read the interpreter path out of it (see sys_execve).
-    let mut interp_end = 0usize;
-    for i in 0..phnum {
-        let po = phoff + i * phentsize;
-        if po + 40 > hdr.len() { break; }
-        let p_type = u32::from_le_bytes(hdr[po..po + 4].try_into().unwrap());
-        if p_type == 3 /* PT_INTERP */ {
-            let p_offset = u64::from_le_bytes(hdr[po + 8..po + 16].try_into().unwrap()) as usize;
-            let p_filesz = u64::from_le_bytes(hdr[po + 32..po + 40].try_into().unwrap()) as usize;
-            interp_end = p_offset.saturating_add(p_filesz);
-        }
-    }
-    if interp_end > hdr.len() {
-        if interp_end > EXEC_HEADER_MAX {
-            let _ = sys_close(fd);
-            return None;
-        }
-        hdr = alloc::vec![0u8; interp_end];
-        let _ = sys_lseek(fd, 0, 0);
-        if read_fd_upto(fd, &mut hdr) < interp_end as isize {
-            let _ = sys_close(fd);
-            return None;
-        }
-    }
-    Some((fd, hdr))
-}
-
-fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
-    // Kernel-resident path — see open_kernel_path(); sys_open would reject it
-    // as a bad user pointer.
-    let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-    if fd < 0 {
-        return None;
-    }
-    read_fd_whole(fd as usize)
 }
 
 /// Read all of an open fd (closed on return). The eager exec image comes from
@@ -7323,20 +7235,16 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
     Some(buf)
 }
 
-/// Open the dynamic interpreter for demand paging: its ELF headers, and a
+/// The dynamic interpreter held as `p`, for demand paging: its ELF headers, and a
 /// private-mmap registry cap (one reference, the caller's) naming its inode.
-/// None when it is not an f2fs file (or the registry is full): the caller
+/// None when its mount cannot do that (or the registry is full): the caller
 /// falls back to the eager loader.
-fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
-    let (fd, hdr) = open_exec_header(path, pid)?;
-    let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
-            fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
-        _ => None,
-    };
-    let _ = sys_close(fd);
-    Some((cap?, hdr))
+fn interp_lazy(p: &ExecProbe) -> Option<(usize, alloc::vec::Vec<u8>)> {
+    let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
+    if !fscore::fast::can_exec(port) { return None; }
+    let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
+    let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+    Some((mmap_file_register(port, sb, ino)?, hdr))
 }
 
 /// A host-absolute *namespace* path as the calling task sees it: the chroot
@@ -7359,7 +7267,7 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // execve follows a final /proc magic link like open does:
     // `execv("/proc/self/exe")` re-runs the binary itself (and fd/N of a
     // mounted file runs that file) instead of failing on the link.
-    let kpath = match follow_magic_final(kpath) { Ok(p) => p, Err(e) => return e };
+    let kpath = match exec_follow_final(kpath) { Ok(p) => p, Err(e) => return e };
     sys_execve_kp(kpath, argv_ptr, envp_ptr, false)
 }
 
@@ -7386,13 +7294,9 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         } else {
             match fd_host_path(dirfd) { Some(h) => h, None => return -9 }
         };
-        // The fd keeps its vfsmount: MS_NOEXEC of the mount it was opened on applies.
-        let nx = match vfs::fd_mnt(current_pid(), dirfd) {
-            Some((n, m)) => vfs::mnt::flags_opt(n, m).or_else(|| vfs::fd_mnt_flags(current_pid(), dirfd)),
-            None => None,
-        };
-        if nx.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        let kp = KPath::raw(&host);
+        // The fd keeps its vfsmount: noexec and nosuid of the mount it was opened on apply.
+        let mut kp = KPath::raw(&host);
+        kp.via = fd_exec_mount(current_pid(), dirfd);
         return sys_execve_kp(kp, argv_ptr, envp_ptr, cloexec & 1 != 0);
     }
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -7401,8 +7305,33 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         if ns_readlink(kp.ns_bytes()).is_ok() { return -40; }
         return sys_execve_kp(kp, argv_ptr, envp_ptr, false);
     }
-    let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
+    let kp = match exec_follow_final(kp) { Ok(p) => p, Err(e) => return e };
     sys_execve_kp(kp, argv_ptr, envp_ptr, false)
+}
+
+/// (noexec, nosuid) of the mount that descriptor `fd` of table `pid` was opened through. The file is then named by the
+/// path behind the mount, which does not tell. A mount that is gone counts as nosuid.
+fn fd_exec_mount(pid: u32, fd: usize) -> (bool, bool) {
+    let old = || vfs::fd_mnt_flags(pid, fd);
+    let (fl, suid) = match vfs::fd_mnt(pid, fd) {
+        None => return (false, false),
+        Some((u16::MAX, id)) => (vfs::alias::flags_by_id(id).or_else(old).unwrap_or(0), vfs::alias::suid_by_id(id)),
+        Some((ns, id)) => { let f = vfs::mnt::flags_opt(ns, id); (f.or_else(old).unwrap_or(0), f.is_some()) }
+    };
+    (fl & vfs::mnt::MNT_NOEXEC != 0, !suid || fl & vfs::mnt::MNT_NOSUID != 0)
+}
+
+/// [`follow_magic_final`] for exec: the result keeps the flags of the mount that a final /proc/self/fd/N was opened through, or
+/// that the program of a final /proc/<pid>/exe was run from.
+fn exec_follow_final(kp: KPath) -> Result<KPath, isize> {
+    let via = if let Some((fd, b"")) = proc_own_fd(kp.bytes()) {
+        fd_exec_mount(current_pid(), fd)
+    } else if let Some((pid, b"")) = proc_magic(kp.bytes(), b"exe") {
+        (false, sched::exe_nosuid(sched::tgid_of(pid)))
+    } else { kp.via };
+    let mut kp = follow_magic_final(kp)?;
+    kp.via = via;
+    Ok(kp)
 }
 
 /// `fd_cloexec`: the file came from a close-on-exec fd (fexecve); a `#!`
@@ -7422,7 +7351,7 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
     let jail = sched::current_root_arc();
     let floor: &[u8] = jail.as_deref().unwrap_or(b"/");
     match vfs::ns_resolve_links(mns, &nsb, follow, floor) {
-        Ok(Some((nsp, _, _))) if nsp != nsb => KPath::from_ns(nsp),
+        Ok(Some((nsp, _, _))) if nsp != nsb => KPath::from_ns(nsp).map(|mut k| { k.via.0 |= kp.via.0; k.via.1 |= kp.via.1; k }),
         Ok(_) => Ok(kp),
         Err(e) => Err(e as isize),
     }
@@ -7457,6 +7386,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut depth = 0usize;
     // The open of the final binary (or the last interpreter), kept for the loaders.
     let mut probe: Option<ExecProbe> = None;
+    // The program's mount ignores set-ID bits.
+    let mut nosuid = false;
     loop {
         let cur = match core::str::from_utf8(kpath.bytes()) {
             Ok(s) => s,
@@ -7466,12 +7397,13 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
         let mut p = match ExecProbe::open(cur, pid) {
             Ok(p) => p,
-            Err(0) => break, // unreadable: the ELF path below reports it
-            Err(e) => return e, // not a regular file
+            Err(0) => break, // no such file: the initrd is asked below
+            Err(e) => return e,
         };
-        // MS_NOEXEC of the mount the held file is on (a file or directory symlink into one is not caught by the path).
-        if held_on_noexec(&p) { return -13; } // EACCES
-        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
+        // The mount the held file is on (a file or directory symlink into one is not caught by the path).
+        let (noexec, held_nosuid) = held_mount(&p);
+        if noexec { return -13; } // EACCES
+        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
         let perm = held_exec_perm(&mut p, pid);
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
@@ -7518,22 +7450,19 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
-    let (mut setid_uid0, mut setid_gid0) = exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st));
+    nosuid |= path_ignores_setid(&kpath);
+    let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
     if setid_uid0.is_some() || setid_gid0.is_some() {
         if let Some(p) = probe.as_mut() {
-            // The exec open's descriptor sits in the shared fd table until ExecProbe::open lifts it out: a sibling
-            // thread can dup2 another description (a readable set-id file it may not execute, one from a nosuid
-            // mount) onto that slot first. So a grant needs the held inode to pass the full check as the caller even
-            // when the open was honoured, and to be the inode the path names (else the image runs without it).
+            // The path can be swapped between its check and the open. So a grant needs the held inode to pass the full
+            // check as the caller even when the open was honoured, and to be the inode the path names (else the image
+            // runs without it).
             if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
-            // MS_NOSUID of the mount the held file is on: the path check in exec_setid reads `kpath` as written,
-            // so a symlink (file or directory component) into a nosuid mount escaped it.
-            let nosuid = held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
-            if nosuid || !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
+            if !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
         }
     }
     // Linux `would_dump`: an image the caller may not read is not dumpable.
-    let nodump = probe.as_ref().map_or(false, |p| p.unreadable);
+    let mut nodump = probe.as_ref().map_or(false, |p| p.unreadable);
     let cur_uid = sched::current_uid();
     let cur_gid = sched::current_gid();
 
@@ -7770,7 +7699,19 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // of them, no open-file slot held) rather than EXEC_FILES. Nothing is
         // read here beyond its headers; the eager whole-file read and copy
         // below (~1 MiB of libc per exec) is only the fallback.
-        if let Some((icap, ihdr)) = open_interp_lazy(interp_path, pid) {
+        let ip = match open_elf_interp(&interp_kp, interp_path, pid) {
+            Ok(p) => p,
+            Err(e) => {
+                if e == -2 {
+                    serial_print_str("[EXEC] dynamic interpreter not found: ");
+                    serial_print_str(interp_path);
+                    serial_print_str("\n");
+                }
+                drop(new_as); return e;
+            }
+        };
+        nodump |= ip.unreadable;
+        if let Some((icap, ihdr)) = interp_lazy(&ip) {
             let r = elf::load_lazy(&ihdr, &mut new_as, icap, INTERP_BASE);
             mmap_file_ref(icap, false); // the VMAs hold their own references
             match r {
@@ -7778,17 +7719,12 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 Err(_) => { drop(new_as); return -8; }
             }
         } else {
-        match read_file_from_vfs(interp_path) {
+        match held_whole(ip.key, ip.fd) {
             Some(ibytes) => match elf::load(&ibytes, &mut new_as, INTERP_BASE) {
                 Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
                 Err(_) => { drop(new_as); return -8; }
             },
-            None => {
-                serial_print_str("[EXEC] dynamic interpreter not found: ");
-                serial_print_str(interp_path);
-                serial_print_str("\n");
-                drop(new_as); return -8;
-            }
+            None => { drop(new_as); return -8; }
         }
         }
     }
@@ -8174,9 +8110,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     if let Some(r) = memfd_ref.take() {
         let p = r.path();
         vfs::exe_pin_commit(fd_owner, r);
-        sched::set_exe_path(fd_owner, &p);
+        sched::set_exe_path_mnt(fd_owner, &p, nosuid);
     } else {
-        sched::set_exe_path(fd_owner, kpath.bytes());
+        sched::set_exe_path_mnt(fd_owner, kpath.bytes(), nosuid);
     }
     // Where argv/envp strings sit on the new stack: /proc/<pid>/cmdline and
     // environ read them back from there (see sched::read_proc_args).
@@ -14714,6 +14650,8 @@ pub(crate) struct KPath {
     /// Thread pid under which a `vfs::mnt::CALLCTX` entry for `ptr()` is
     /// registered (0 = none: the ns-0 path takes no extra work).
     ctx_pid: u32,
+    /// (noexec, nosuid) for exec, of the mount of a descriptor or link that led here: the path does not show it.
+    via: (bool, bool),
 }
 
 impl Drop for KPath {
@@ -14728,7 +14666,7 @@ impl KPath {
         let mut buf = Vec::with_capacity(bytes.len() + 1);
         buf.extend_from_slice(bytes);
         buf.push(0);
-        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0 }
+        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, via: (false, false) }
     }
 
     /// A namespace path (host-absolute, normalised), translated through the
@@ -14739,12 +14677,16 @@ impl KPath {
         // Below /proc/self/fd/N: the namespace path is where that directory
         // really is, not the magic link, so chdir does not record a path
         // that depends on fd N staying open.
-        if let Some(b) = proc_fd_below(vfs::alias::translate(&ns).as_deref().unwrap_or(&ns)) {
+        let xl = vfs::alias::translate(&ns);
+        let p = xl.as_deref().unwrap_or(&ns);
+        if let Some(b) = proc_fd_below(p) {
+            let via = proc_own_fd(p).map_or((false, false), |(fd, _)| fd_exec_mount(current_pid(), fd));
             if b.len() >= HOST_PATH_MAX { return Err(-36); }
             let root = sched::current_root_arc();
             let ns = vfs::alias::reverse(&b, root.as_deref()).unwrap_or_else(|| b.clone());
             let mut kp = KPath::raw(&b);
             kp.ns = Some(ns);
+            kp.via = via;
             return Ok(kp);
         }
         // Per-mount flags of the ns-0 mount the path lies in (ro/nodev/noexec).
@@ -15141,6 +15083,7 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
     // namespace, chroot) can translate. Never hand them to the VFS as host paths.
     if proc_magic_hop(&host) { return Err(-40); } // ELOOP
     let mut kp = KPath::raw(&host);
+    kp.via = fd_exec_mount(current_pid(), fd);
     // The fd keeps its vfsmount: enforce that mount's flags (live if the mount
     // still exists, else as recorded at open). Unknown mount => read-only.
     let fl = match vfs::fd_mnt(current_pid(), fd) {

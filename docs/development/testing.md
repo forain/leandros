@@ -24,7 +24,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `scmtest` | `SCM_RIGHTS` fd passing, shared mmap, memfd seals and collisions, AF_UNIX socket nodes, tmpfs mounts, `mincore`, fork+exec fd inheritance |
 | `forktest` / `waittest` / `sigchldtest` / `racetest` | Process lifecycle, `wait4`/`waitid`, `SIGCHLD`, SMP races and starvation, process-group wait semantics |
 | `shmtest` | Shared anonymous memory across `fork()` ([memory.md](../kernel/memory.md#shared-anonymous-memory)): pages first touched after the fork, in both directions, across several forks, `munmap`, `MADV_DONTNEED`, `mprotect`, threads, `/dev/zero`, memfd, `mremap`, and release on the last reference |
-| `exectest` | `#!` scripts through `execve` with Linux `binfmt_script` semantics, nested interpreters, depth limit (`ELOOP`) |
+| `exectest` | `#!` scripts through `execve` with Linux `binfmt_script` semantics, nested interpreters, depth limit (`ELOOP`); `exectest interp`: the ELF interpreter is checked like the program and is the one that runs, special files are refused, a program named by a descriptor obeys the nosuid flag of its mount |
 | `jobtest` | Terminal job control on a PTY: `^Z` stops the foreground group, `SIGTTIN`/`SIGTTOU`, `tcsetpgrp` scoping, orphaned process groups |
 | `ptytest` | `/dev/ptmx` + `/dev/pts/N`: the rings, termios line discipline, ioctl routing (also run as a non-root user) |
 | `vttest` | The virtual consoles: VT/KD ioctls, switching, per-VT state |

@@ -3475,14 +3475,22 @@ pub fn strict_links() -> bool {
 /// Tasks inside the kernel's own exec open (a cheap "anyone at all" gate for the per-task flag).
 pub static EXEC_OPEN_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Mark the calling task as inside a kernel exec open (state 1).
-pub fn exec_open_enter() {
+/// Mark the calling task as inside a kernel exec open (state 1) whose descriptor goes into the private table `key`.
+pub fn exec_open_enter(key: u32) {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid_mut(pid) {
         if t.exec_open == 0 { EXEC_OPEN_N.fetch_add(1, Ordering::Release); }
         t.exec_open = 1;
+        t.exec_open_key = key;
     }
+}
+/// The private descriptor table of the calling task's exec open; None outside one.
+pub fn exec_open_key() -> Option<u32> {
+    if EXEC_OPEN_N.load(Ordering::Acquire) == 0 { return None; }
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    rq.find_pid_mut(pid).filter(|t| t.exec_open != 0).map(|t| t.exec_open_key)
 }
 /// Leave the exec open; the state bits (2: a filesystem consulted the flag, so its answer, a refusal included, is
 /// final; 4: it found the file unreadable for the caller), 0 when no exec open was active.
@@ -5728,13 +5736,14 @@ pub static SC_FOCUS2_TGID: AtomicU32 = AtomicU32::new(0);
 // executable must not read back from /proc/self/exe cut short.
 const EXE_PATH_MAX: usize = 4096;
 struct ExePaths {
-    map: alloc::collections::BTreeMap<Pid, alloc::boxed::Box<[u8]>>,
+    /// The path, and whether the mount it was run from ignores set-ID bits.
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, bool)>,
 }
 impl ExePaths {
     #[inline]
     fn get(&self, tgid: Pid) -> Option<&[u8]> {
         if tgid == 0 { return None; }
-        self.map.get(&tgid).map(|b| &b[..])
+        self.map.get(&tgid).map(|b| &b.0[..])
     }
 }
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
@@ -5744,15 +5753,21 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) {
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_mnt(tgid, bytes, false) }
+
+/// [`set_exe_path`] of a program run from a mount that ignores set-ID bits (`nosuid`) or not.
+pub fn set_exe_path_mnt(tgid: Pid, bytes: &[u8], nosuid: bool) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, path);
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, nosuid));
     drop(old);
 }
+
+/// Was `tgid`'s program run from a mount that ignores set-ID bits? `/proc/<pid>/exe` names it on that mount.
+pub fn exe_nosuid(tgid: Pid) -> bool { EXE_PATHS.lock().map.get(&tgid).map_or(false, |e| e.1) }
 
 /// Copy `tgid`'s executable path into `out`; returns its length, or None if
 /// unset (caller falls back to "/bin/init").
@@ -6092,7 +6107,7 @@ pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
     let a = ARG_AREAS.lock().get(&parent_tgid).copied();
     if let Some(a) = a { ARG_AREAS.lock().insert(child_tgid, a); }
     // Copied on the heap: a PATH_MAX buffer is too much for a kernel stack.
-    let path = EXE_PATHS.lock().get(parent_tgid).map(alloc::boxed::Box::<[u8]>::from);
+    let path = EXE_PATHS.lock().map.get(&parent_tgid).cloned();
     if let Some(path) = path {
         let old = EXE_PATHS.lock().map.insert(child_tgid, path);
         drop(old);

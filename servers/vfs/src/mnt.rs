@@ -1443,6 +1443,12 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
     MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2)
 }
 
+/// May a set-ID program run from the ns-0 mount with identity `id` (an alias mount made to honour them, or a self bind)?
+/// Not once the mount is gone.
+pub fn suid_by_id(id: u32) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && a.suid) || SELF_BINDS.lock().iter().any(|m| m.2 == id)
+}
+
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
 pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
     let flags = flags & ENFORCED;
