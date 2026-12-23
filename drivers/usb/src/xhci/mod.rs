@@ -86,7 +86,7 @@ const TRB_MAX_BYTES: usize = 64 * 1024;
 /// Largest bulk TD: 16 chained 64 KiB TRBs out of one 1 MiB bounce buffer.
 const TD_MAX_BYTES: usize = 16 * TRB_MAX_BYTES;
 const TD_MAX_TRBS: usize = TD_MAX_BYTES / TRB_MAX_BYTES + 2;
-/// EP0 data-stage buffer: one page. Control transfers above this fail.
+/// EP0 data-stage buffer: one page. Control transfers above this fail, but for the configuration descriptor (`read_config`).
 const CTRL_BUF_BYTES: usize = 4096;
 /// We never enable more slots than this (the DCBAA is one page either way).
 const MAX_SLOTS_LIMIT: u8 = 64;
@@ -1020,10 +1020,10 @@ fn control_on(hc: &Hc, slot: u8, serial: u32, req_type: u8, req: u8, value: u16,
         CtrlData::In(b) => (b.len(), true),
         CtrlData::Out(b) => (b.len(), false),
     };
-    if len > CTRL_BUF_BYTES { return Err(UsbErr::Other(0xFF)); }
     let td = {
         let mut x = hc.lock();
         let s = x.slot(slot).filter(|s| s.serial == serial).ok_or(UsbErr::Disconnected)?;
+        if len > s.ctrl_buf.len() { return Err(UsbErr::Other(0xFF)); }
         let buf_phys = s.ctrl_buf.phys();
         if let CtrlData::Out(b) = &data {
             s.ctrl_buf.copy_in(0, b);
@@ -1380,6 +1380,44 @@ fn desc_speed(speed: u8) -> crate::cfgdesc::Speed {
     }
 }
 
+/// Exchange the EP0 buffer of a device nothing else talks to yet. The old one is returned, to be freed without the lock.
+fn swap_ctrl_buf(hc: &Hc, slot: u8, serial: u32, b: DmaBuf) -> Option<DmaBuf> {
+    let mut x = hc.lock();
+    let s = x.slot_mut(slot).filter(|s| s.serial == serial)?;
+    Some(core::mem::replace(&mut s.ctrl_buf, b))
+}
+
+/// The configuration descriptor with everything behind it, `total` bytes as its header says (at most 64 KiB - 1): cameras have more than fits
+/// into the EP0 buffer, so a larger one takes its place for this one transfer. Without the memory for that the descriptor is cut.
+fn read_config(hc: &Hc, slot: u8, serial: u32, total: usize) -> Result<Vec<u8>, &'static str> {
+    let mut total = total.max(9);
+    let mut small = None;
+    if total > CTRL_BUF_BYTES {
+        let dma32 = hc.lock().dma32;
+        match DmaBuf::new(total.next_power_of_two(), dma32) {
+            Some(b) => small = Some(swap_ctrl_buf(hc, slot, serial, b).ok_or("slot vanished")?),
+            None => {
+                usb_log!("[XHCI] slot {}: no memory for a configuration descriptor of {} bytes, cut to {}\n", slot, total, CTRL_BUF_BYTES);
+                total = CTRL_BUF_BYTES;
+            }
+        }
+    }
+    let mut cfg = Vec::new();
+    let r = match cfg.try_reserve_exact(total) {
+        Ok(()) => {
+            cfg.resize(total, 0u8);
+            control_on(hc, slot, serial, 0x80, 6, 0x0200, 0, CtrlData::In(&mut cfg), ENUM_CTRL_TIMEOUT_MS)
+                .map_err(|_| "GET_DESCRIPTOR(config) failed")
+        }
+        Err(_) => Err("oom: configuration descriptor"),
+    };
+    // After an error the slot is given up, and the large buffer with it: a transfer that could not be stopped may still write to it.
+    let got = r?;
+    if let Some(b) = small { let _large = swap_ctrl_buf(hc, slot, serial, b); }
+    cfg.truncate(got);
+    Ok(cfg)
+}
+
 /// `port` is the root port; `route` the route string below it and `tt` the
 /// slot context DW2 (transaction translator) for a device behind a hub.
 fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, route: u32, tt: u32)
@@ -1469,13 +1507,8 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
     let mut hdr = [0u8; 9];
     control_on(hc, slot, serial, 0x80, 6, 0x0200, 0, CtrlData::In(&mut hdr), ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "GET_DESCRIPTOR(config, 9) failed")?;
-    let total = (u16::from_le_bytes([hdr[2], hdr[3]]) as usize).clamp(9, CTRL_BUF_BYTES);
-    let mut cfg = vec![0u8; total];
-    let got = control_on(hc, slot, serial, 0x80, 6, 0x0200, 0, CtrlData::In(&mut cfg), ENUM_CTRL_TIMEOUT_MS)
-        .map_err(|_| "GET_DESCRIPTOR(config) failed")?;
-    cfg.truncate(got);
-    // Every driver works on this checked copy, never on what the device sent.
-    let sent = cfg;
+    // Every driver works on the checked copy, never on what the device sent.
+    let sent = read_config(hc, slot, serial, u16::from_le_bytes([hdr[2], hdr[3]]) as usize)?;
     let cfg = crate::cfgdesc::clean(&sent, desc_speed(speed)).ok_or("bad configuration descriptor")?;
     if cfg != sent {
         usb_log!("[XHCI] slot {}: {:04x}:{:04x}: configuration descriptor corrected ({} -> {} bytes)\n",
@@ -1501,6 +1534,12 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
         Ctx::output(&s.out_ctx, csz).usb_address()
     };
 
+    let copy = |c: &[u8]| -> Result<Vec<u8>, &'static str> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(c.len()).map_err(|_| "oom: configuration descriptor")?;
+        v.extend_from_slice(c);
+        Ok(v)
+    };
     let mut info = crate::UsbDeviceInfo {
         bus, port, route, slot, address, vendor, product, speed,
         class: if dev_class != 0 { dev_class } else { ci.first_class },
@@ -1552,7 +1591,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
                     // from init and `adopt` then offers it the function.
                     if cfg!(feature = "bt-module") { let _ = crate::class::wants_or_load(&cfg, vendor, product); }
                     info.class = 0xE0;
-                    let f = isoch::UsbFunction { hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: cfg.clone() };
+                    let f = isoch::UsbFunction { hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: copy(&cfg)? };
                     return Ok(Enumerated { info, bulk: None, hid, hub: None, audio: Some(f) });
                 }
                 Err(e) => usb_log!("[XHCI] slot {}: Bluetooth SET_CONFIGURATION failed ({:?})\n", slot, e),
@@ -1565,7 +1604,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
                 Ok(_) => {
                     info.class = video.unwrap_or(0x01);
                     audio = Some(isoch::UsbFunction {
-                        hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: cfg.clone(),
+                        hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: copy(&cfg)?,
                     });
                 }
                 Err(e) => usb_log!("[XHCI] slot {}: audio SET_CONFIGURATION failed ({:?})\n", slot, e),

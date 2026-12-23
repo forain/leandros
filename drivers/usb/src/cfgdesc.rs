@@ -129,7 +129,7 @@ fn fix_companion(d: &mut [u8], ep: &[u8]) {
 struct Cur { iface: u8, alt: u8, at: usize, claimed: u8, kept: u8 }
 
 /// The checked copy of configuration descriptor `raw` (the bytes the device
-/// sent), or `None` when it does not start with a configuration header.
+/// sent), or `None` when it does not start with a configuration header (or there is no memory).
 pub fn clean(raw: &[u8], speed: Speed) -> Option<Vec<u8>> {
     let head = *raw.first()? as usize;
     if head < 9 || raw.len() < head || raw[1] != DT_CONFIG { return None; }
@@ -137,7 +137,8 @@ pub fn clean(raw: &[u8], speed: Speed) -> Option<Vec<u8>> {
     if total < head { return None; }
     let raw = &raw[..raw.len().min(total)];
 
-    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(raw.len()).ok()?; // up to 64 KiB
     out.extend_from_slice(&raw[..head]);
     let mut ifaces: Vec<(u8, u8)> = Vec::new();
     let mut nums: Vec<u8> = Vec::new();
