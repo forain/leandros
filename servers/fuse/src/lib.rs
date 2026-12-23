@@ -153,9 +153,9 @@ impl fscore::fast::FastFs for FuseFast {
             _ => -9,
         }
     }
-    // A store through a mapping waits like a write(2) while the mount has its share of dirty pages.
-    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::kstore::remote_store_waits(port) }
-    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize { fscore::kstore::remote_store_wait(port) }
+    // A store through a mapping waits like a write(2) while the mount has its share of dirty pages, and is refused on a read-only one.
+    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::kstore::remote_store_asks(port) }
+    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize { fscore::kstore::remote_store(port) }
     /// A fault reads through the open handle the mapping holds (`hold_open`), with the faulting process's credentials.
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };

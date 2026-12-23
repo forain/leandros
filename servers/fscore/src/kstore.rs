@@ -161,6 +161,18 @@ pub fn remote_store_waits(port: u32) -> bool {
     let max = crate::filemap::remote_dirty_max(&KSTORE);
     KSTORE.dirty_pages() >= max && crate::fast::key_range_of_port(port).map_or(false, |(lo, hi)| KSTORE.dirty_in(lo, hi) >= max)
 }
+/// Has a store to a clean page of a shared mapping of a file on that mount to ask [`remote_store`] first? Also when the mount is
+/// read-only by now (the mapping is older than the remount) or gone: nobody would write the page. (As above: no sleep.)
+pub fn remote_store_asks(port: u32) -> bool {
+    remote_store_waits(port) || crate::serve::get(port).map_or(true, |s| s.is_ro())
+}
+/// May the store go on? 0, or -EROFS or -EIO, the store's SIGBUS. Sleeps as `remote_store_wait` does.
+pub fn remote_store(port: u32) -> isize {
+    let ro = || match crate::serve::get(port) { Some(s) if s.is_ro() => -30, Some(_) => 0, None => -5 };
+    match ro() { 0 => {} e => return e }
+    remote_store_wait(port);
+    ro()
+}
 /// The first store to a clean page of a shared mapping sends pages and waits until there is room, the mount is gone or the
 /// process ends. Always 0: the store may go on.
 pub fn remote_store_wait(port: u32) -> isize {
