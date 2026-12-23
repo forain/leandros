@@ -81,7 +81,7 @@ Options:
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
-                             kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
+                             kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
                              dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; skips without the fixture)
@@ -500,6 +500,7 @@ ALONENEW = [
                 "host:kmodflushtest.py",
                 "host:kstackracetest.py",
                 "host:tlbacktest.py",
+                "host:kmodkapitest.py",
                 "host:kvalowtest.py",
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
@@ -545,9 +546,8 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed.
+# Pass alone, fail in parallel runs (rootstrict b/e/g/h on both arches): out of every gate until fixed.
 ALONEFLAKY = [
-                "host:kmodkapitest.py",
                 "host:rootstricttest.py",
 ]
 
