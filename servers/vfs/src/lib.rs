@@ -660,6 +660,37 @@ fn tmp_read_bounce(idx: usize, off: usize, dst: *mut u8, n: usize) -> usize {
     n - unsafe { sched::uaccess::copy_raw(dst, b.as_ptr(), n) }
 }
 
+/// The rest of a read longer than one round, `round` bytes per hold of the tmpfs locks; interrupts get in between, and a
+/// killed task stops. Returns the bytes delivered, short at the end of the file or where the destination has no page.
+#[cold]
+#[inline(never)]
+fn tmp_read_rest(idx: usize, off: usize, dst: *mut u8, count: usize, round: usize) -> usize {
+    let mut done = 0;
+    while done < count {
+        if sched::irqs_masked() { sched::irq_window(); }
+        if sched::signal::fatal_signal_pending_fast() { break; }
+        let at = off + done;
+        // SAFETY: `done < count`, the length of the caller's buffer.
+        let to = unsafe { dst.add(done) };
+        let (n, want) = {
+            let tmp = TMP_FILES.lock();
+            let vmos = TMP_VMOS.lock();
+            let mut want = (count - done).min(round).min(tmp[idx].len.saturating_sub(at));
+            if let Some(v) = vmos[idx].as_ref().filter(|v| v.borrowed) { want = want.min((v.pages.len() * 4096).saturating_sub(at)); }
+            // SAFETY: as above; the copy survives an absent page.
+            (unsafe { vmo_copy_out(vmos[idx].as_ref(), at, to, want) }, want)
+        };
+        if want == 0 { break; }
+        done += n;
+        if n < want {
+            let k = tmp_read_bounce(idx, at + n, unsafe { to.add(n) }, want - n);
+            if k == 0 { break; }
+            done += k;
+        }
+    }
+    done
+}
+
 /// The next bytes of a write whose source has an absent page: read into a
 /// buffer on the stack with no lock held, then handed to `round`. Always
 /// progress, however often the page leaves again. EFAULT when it cannot be
@@ -14246,12 +14277,12 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 if !cgroupfs::there(c) { return err_reply(-19); } // ENODEV: the cgroup or its controller is gone
             }
             // `entry.len` is the EOF for every regular file. A read is served
-            // whole (up to TMP_READ_MAX per call, which bounds how long the
-            // tmpfs locks are held): a short read from a regular file before
-            // EOF is legal but breaks callers that size one read() by st_size.
-            const TMP_READ_MAX: usize = 1 << 20;
+            // whole: a short read from a regular file before EOF is legal but
+            // breaks callers that size one read() by st_size. The tmpfs locks
+            // are held for TMP_READ_ROUND bytes at a time (`tmp_read_rest`).
+            const TMP_READ_ROUND: usize = 1 << 20;
             let remaining = tmp[idx].len.saturating_sub(cur);
-            let mut n = count.min(remaining).min(TMP_READ_MAX);
+            let mut n = count.min(remaining).min(TMP_READ_ROUND);
             if n == 0 { return val_reply(0); }
             // The VMO frames ARE the file, so read()↔mmap coherence is free;
             // holes (and a file with no VMO yet) read as zeros.
@@ -14283,6 +14314,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 tmp[idx].atime = now;
             }
             drop(tmp);
+            if n == TMP_READ_ROUND && n < count { n += tmp_read_rest(idx, cur + n, unsafe { buf.add(n) }, count - n, TMP_READ_ROUND); }
             if at.is_some() { return val_reply(n as u64); }
             tmp_pos_store(pid, fd, id, kind, cur + n);
             val_reply(n as u64)

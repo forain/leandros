@@ -2217,19 +2217,37 @@ impl Serve {
         crate::filemap::read_uncached_pub(&fm, Ino(ino), a.size, pos, dst, len)
     }
 
+    /// The calling task is being killed: a long transfer ends.
+    fn stopped(&self) -> bool {
+        #[cfg(feature = "kstore")]
+        { use crate::filemap::PageStore; return crate::kstore::KSTORE.fatal(); }
+        #[cfg(not(feature = "kstore"))]
+        false
+    }
+
     // ── handlers ────────────────────────────────────────────────────────────────────────────
     /// Answer one VFS message. `caller` is the calling pid.
     /// `VFS_READ`: a read through the open descriptor at its position.
     fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
-        let (slot, buf, count) = (arg(msg, 0) as usize, arg(msg, 1), (arg(msg, 2) as usize).min(1 << 24));
-        let (ino, dir, pos, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
+        // The file system is asked for a piece at a time, the reader gets all of it: read(2) is short only at the end of a file.
+        const PIECE: usize = 1 << 24;
+        let (slot, buf, all) = (arg(msg, 0) as usize, arg(msg, 1), arg(msg, 2) as usize);
+        let (ino, dir, start, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
             Some(f) => (f.ino, f.dir, f.pos, f.fh, f.flags & 0o40000 != 0), None => return er(EBADF),
         };
         if dir { return er(EISDIR); }
-        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-        let r = if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(start, all as u64, buf as u64) { return er(e); } }
+        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        let mut r = piece(start, buf, all.min(PIECE));
         if r < 0 { return reply(r as i64); }
-        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = pos + r as u64; }
+        let mut last = r as usize;
+        while last == PIECE && (r as usize) < all && !self.stopped() {
+            let n = piece(start + r as u64, buf + r as u64, (all - r as usize).min(PIECE));
+            if n <= 0 { break; } // what was read counts
+            last = n as usize;
+            r += n;
+        }
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = start + r as u64; }
         reply(r as i64)
     }
 
