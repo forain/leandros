@@ -2,8 +2,8 @@
 # build.sh <x86_64|aarch64|all> -- libflatpak (Alpine 3.24 flatpak) + closure for
 # cosmic-store's `flatpak` feature. build-in-alpine.sh (Alpine 3.24 container)
 # stages out/<arch>.alpine/ (the image tree, overlaid by scripts/mkfs-f2fs-populated.py)
-# and out/<arch>.sysroot/ (-dev files merged into the cross sysroot
-# m3-gl-stack/sysroot-<arch> by this script, no clobber).
+# and out/<arch>.sysroot/ (-dev files; no program of this tree is built
+# against them now that cosmic-store is a package).
 set -eu
 WHAT="${1:?usage: $0 <x86_64|aarch64|all>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -59,8 +59,6 @@ for ARCH in $ARCHS; do
     T="$OUT/$ARCH"; rm -rf "$T.new"; cp -a "$OUT/$ARCH.alpine" "$T.new"
     chmod -R a+rX "$T.new/usr"
     rm -rf "$T"; mv "$T.new" "$T"; touch "$T/.stamp"
-    SYS="$ART/m3-gl-stack/sysroot-$ARCH"
-    if [ -d "$SYS" ]; then leandros_sysroot_merge "$OUT/$ARCH.sysroot" "$SYS"; echo "sysroot merged into $SYS"; fi
     echo "staged $T ($(du -sh "$T" | cut -f1))"
   ) > "$LOG" 2>&1 || true
   tail -4 "$LOG"

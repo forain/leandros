@@ -69,7 +69,7 @@ The target side comes from **locked Alpine packages**, never from the host: [`po
 Two families of wrappers drive the cross-build:
 
 - **Static** - `scripts/toolchain/<arch>-linux-musl-{cc,c++}`: static non-PIE musl executables, no aarch64 outline atomics, `cc-rs`'s `--target=` spelling stripped; C++ is static libc++, libc++abi and libunwind. `-shared`, `-pie` and `-dynamic` links stay dynamic. The older `scripts/cc-<arch>-musl.sh`, `scripts/linker-<arch>-musl.sh` and `scripts/ar-musl.sh` are thin entry points into them; `ar-musl.sh` is `llvm-ar`, needed because `cc-rs` otherwise picks macOS `ar`, whose Mach-O archives `ld.lld` cannot read (the objects compile and every symbol comes back undefined at link time).
-- **Dynamic** - `scripts/toolchain/dyn/`: the wrappers for the COSMIC and GL stack, which links against the merged `m3-gl-stack/sysroot-<arch>` and so produces the dynamic musl binaries the desktop needs. `dyn/install.sh` rewrites the forwarders under `<artifacts>/{m6-session-bins,m3-gl-stack}/toolchain`, so run it from the checkout that should be canonical.
+- **Dynamic** - `scripts/toolchain/dyn/`: the wrappers for the COSMIC and GL stack, which links against a sysroot made for the tree's package locks (`dyn/sysroot.sh <arch>` prints where) and so produces the dynamic musl binaries the desktop needs. `dyn/install.sh` rewrites the forwarders under `<artifacts>/{m6-session-bins,m3-gl-stack}/toolchain`, so run it from the checkout that should be canonical.
 
 Without the toolchain, `build-all.sh` fails with a fix-it message instead of skipping the shims and C conformance tests. The MAME sibling is found at `../mame`, or at `$LEANDROS_MAME_DIR` when set (the box farm uses this).
 

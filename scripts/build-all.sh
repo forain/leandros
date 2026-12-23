@@ -752,21 +752,13 @@ build_gstreamer() {
     if [[ "${LEANDROS_GSTREAMER_REBUILD:-0}" != 1 && -f "$stamp" ]] \
        && leandros_port_fresh "$port" "$arch"; then
         echo "  up to date ($port/out/$arch)"
-        # ports/gstreamer/build.sh merges its -dev tree into the m3 cross sysroot only on a
-        # rebuild; an out/ seeded from another checkout, or a fresh artifacts dir, would leave
-        # cosmic-player without glib-2.0.pc. Same no-clobber merge, here on the fresh path.
-        local sys="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$arch"
-        if [[ -d "$port/out/$arch.sysroot" && -d "$sys" && ! -f "$sys/usr/lib/pkgconfig/gstreamer-1.0.pc" ]]; then
-            leandros_sysroot_merge "$port/out/$arch.sysroot" "$sys" && echo "  sysroot merged into $sys"
-        fi
         return 0
     fi
     stage_container_port "$port" "$arch" gstreamer GStreamer GSTREAMER
 }
 
 # Function to stage libflatpak (ports/libflatpak): Alpine 3.24 flatpak's libflatpak.so.0
-# + closure for cosmic-store's `flatpak` feature, plus its -dev tree merged into the
-# cross sysroot. Same rules as GStreamer; LEANDROS_LIBFLATPAK_REBUILD=1 forces it,
+# + closure for cosmic-store's `flatpak` feature. Same rules as GStreamer; LEANDROS_LIBFLATPAK_REBUILD=1 forces it,
 # LEANDROS_SKIP_LIBFLATPAK=1 skips it (cosmic-store then needs the feature removed).
 build_libflatpak() {
     local arch="$1"
@@ -780,10 +772,6 @@ build_libflatpak() {
     if [[ "${LEANDROS_LIBFLATPAK_REBUILD:-0}" != 1 && -f "$stamp" ]] \
        && leandros_port_fresh "$port" "$arch"; then
         echo "  up to date ($port/out/$arch)"
-        local sys="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$arch"
-        if [[ -d "$port/out/$arch.sysroot" && -d "$sys" && ! -f "$sys/usr/lib/pkgconfig/flatpak.pc" ]]; then
-            leandros_sysroot_merge "$port/out/$arch.sysroot" "$sys" && echo "  sysroot merged into $sys"
-        fi
         return 0
     fi
     stage_container_port "$port" "$arch" libflatpak libflatpak LIBFLATPAK
@@ -1464,13 +1452,14 @@ par_wait() { # wait for every par_run job, print their logs in start order, fail
 
 phase input_stack_shims build_input_stack_shims
 
-# Build-time Alpine -dev packages (dbus, xkbcommon, libinput, libevdev, mtdev, pixman, libdisplay-info) for
-# the cross sysroot (ports/alpine/devworld); the same package versions the image ships, pinned in <arch>.devlock.
+# The dynamic cross sysroot of this tree's locks: base files + Alpine -dev packages (ports/alpine/devworld, pinned in
+# <arch>.devlock, the versions the image ships). Made when missing, in a folder of its own named by its content; the
+# builds that link against it ask for it themselves (scripts/toolchain/dyn/sysroot.sh). Here it only fails early.
 stage_alpine_dev_sysroot() {
-    local arch="$1" sys="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$1"
-    echo "📚 Merging Alpine -dev packages into the $arch cross sysroot..."
-    [[ -d "$sys" ]] || { echo "  no sysroot $sys; skipped"; return 0; }
-    python3 "$ROOT_DIR/scripts/alpine-dev.py" merge "$arch" "$sys"
+    local arch="$1" base="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$1"
+    echo "📚 Dynamic $arch cross sysroot..."
+    [[ -d "$base" ]] || { echo "  no $base; skipped"; return 0; }
+    ./scripts/toolchain/dyn/sysroot.sh "$arch"
 }
 for arch in aarch64 x86_64; do
     [[ "$ARCH" == both || "$ARCH" == "$arch" ]] && phase "alpine_dev_$arch" stage_alpine_dev_sysroot "$arch"

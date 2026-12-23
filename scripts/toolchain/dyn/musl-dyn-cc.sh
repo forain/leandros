@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # musl-dyn-cc.sh <aarch64|x86_64> <c|c++> args...  -- clang for the DYNAMIC musl world (COSMIC/GL stack).
 # Dynamic-musl cc/c++ wrappers installed (as forwarders) into $ART/{m3-gl-stack,m6-session-bins}/toolchain.
-# Compile/link against the merged m3 sysroot (libc.so, crt*.o, GL stack); the L0 sysroot only supplies the
-# Linux UAPI headers (linux/, asm*/), compiler-rt builtins and libc++ headers, placed AFTER the m3 dirs.
+# Compile/link against the sysroot of this tree's locks (sysroot.sh: libc.so, crt*.o, GL stack); the L0 sysroot only supplies the
+# Linux UAPI headers (linux/, asm*/), compiler-rt builtins and libc++ headers, placed AFTER its dirs.
 # Default link is clang's dynamic PIE (PT_INTERP /lib/ld-musl-<arch>.so.1); the static world uses scripts/toolchain/<a>-linux-musl-cc.
 set -u
 arch=$1 lang=$2; shift 2
@@ -10,7 +10,7 @@ arch=$1 lang=$2; shift 2
 T=$TC_ROOT/$arch
 [ -f "$T/stamp" ] || { echo "toolchain: $T missing; run scripts/toolchain/mk-sysroot.sh $arch" >&2; exit 1; }
 if [ -z "${DYN_SYSROOT:-}" ]; then
-    DYN_SYSROOT=${LEANDROS_ARTIFACTS:-$(cd "$TC_BASE/.." && pwd)}/m3-gl-stack/sysroot-$arch
+    DYN_SYSROOT=$(LEANDROS_ARTIFACTS=${LEANDROS_ARTIFACTS:-$(cd "$TC_BASE/.." && pwd)} sh "$(dirname "${BASH_SOURCE[0]}")/sysroot.sh" "$arch")/sysroot-$arch
 fi
 [ -d "$DYN_SYSROOT/usr/lib" ] || { echo "toolchain: dynamic sysroot $DYN_SYSROOT missing (set DYN_SYSROOT)" >&2; exit 1; }
 args=() skip=0 opt=0 link=1
