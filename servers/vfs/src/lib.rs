@@ -9141,8 +9141,8 @@ fn gen_leandros_timer() -> Option<VnodeKind> {
 /// initial user namespace, x86_64 debug knob) re-arms the `timer.dead_delay` stall on that CPU.
 const PROC_TIMER_W: &[u8] = b"/tmp/.leandros_timer";
 
-/// `/proc/sys/vm/drop_caches` (lane fsperf): a write of 1 drops the clean page cache, 2 the f2fs block
-/// cache (applied on its next request) and every Serve filesystem's private metadata cache (xfs), 3 both. Write-only
+/// `/proc/sys/vm/drop_caches` (lane fsperf): a write of 1 drops the clean page cache and the f2fs block
+/// cache, 2 names, inodes, the f2fs block cache and every Serve filesystem's private metadata cache (xfs), 3 all. Write-only
 /// in effect (reads give 0); CAP_SYS_ADMIN in the initial user namespace like Linux's root-only knob.
 const PROC_DROPC_W: &[u8] = b"/tmp/.proc_drop_caches";
 /// Clean page-cache pages dropped by the last drop_caches write (diagnostics, `/proc/pcache` neighbours).
