@@ -581,6 +581,8 @@ mod hw {
 
     static QUEUE: Mutex<ClQueue> = Mutex::new(ClQueue::new());
     static PENDING: AtomicU32 = AtomicU32::new(0);
+    /// A fence outside the queue signalled: look at the waiting jobs again.
+    static RECHECK: AtomicBool = AtomicBool::new(false);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static REGS: AtomicPtr<MmioRegs> = AtomicPtr::new(core::ptr::null_mut());
     static VER: AtomicU32 = AtomicU32::new(0);
@@ -634,10 +636,19 @@ mod hw {
         loop {
             let mut q = match QUEUE.try_lock() { Some(q) => q, None => return };
             let bits = PENDING.swap(0, Ordering::AcqRel);
+            RECHECK.store(false, Ordering::SeqCst);
             q.service(r, &HwEnv, bits);
             drop(q);
-            if PENDING.load(Ordering::Acquire) == 0 { return; }
+            if PENDING.load(Ordering::Acquire) == 0 && !RECHECK.load(Ordering::SeqCst) { return; }
         }
+    }
+
+    /// An outside fence signalled (a flip's, from its vblank interrupt): a job waiting for it starts
+    /// now instead of at the next tick.
+    pub fn fence_kick() {
+        if !active() { return; }
+        RECHECK.store(true, Ordering::SeqCst);
+        service();
     }
 
     fn core_hook(bits: u32) {

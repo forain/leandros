@@ -234,6 +234,7 @@ extern "C" fn submit_(nr: u32, arg: usize, open_id: u32) -> i64 {
 }
 extern "C" fn reap_() { reap() }
 extern "C" fn tick() { submit::tick() }
+extern "C" fn fence_kick() { submit::fence_kick() }
 extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
     let deadline = kenv::sched::monotonic_ns().saturating_add(timeout_ns);
     loop {
@@ -249,5 +250,5 @@ extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
 
 pub static TABLE: KV3dOps = KV3dOps {
     size: core::mem::size_of::<KV3dOps>(),
-    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo,
+    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo, fence_kick,
 };

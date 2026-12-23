@@ -3644,6 +3644,7 @@ fn take_out_fence(crtc: usize) -> u64 {
 fn out_flip_signal(tok: u64) {
     if tok == 0 { return; }
     flip_fence_clear(FLIP_FENCE | (tok >> 20));
+    if let Some(v) = crate::v3d_class::ops() { (v.fence_kick)(); }
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 { syncobj_try_wake(); }
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
     if p == 0 { return; }

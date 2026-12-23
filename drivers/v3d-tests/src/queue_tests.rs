@@ -217,6 +217,27 @@ fn dependencies_gate_bin_and_render() {
     assert_eq!(q.phase(), Some(Phase::Render));
 }
 
+/// The kick of an outside fence is a `service` without interrupt bits: both halves start on it, no tick needed.
+#[test]
+fn outside_fence_kick_starts_the_waiting_half() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let mut j = job(10, true);
+    j.bin_deps = vec![3];
+    j.render_deps = vec![4];
+    q.push(j).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), None);
+    e.done.borrow_mut().insert(3);
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Bin));
+    q.service(&g, &e, INT_FLDONE);
+    q.service(&g, &e, 0); // some other flip
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    e.done.borrow_mut().insert(4);
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Render));
+}
+
 #[test]
 fn render_only_job_honours_bin_deps() {
     let (g, e, mut q) = (Gpu::new(), Env::new(), q());
