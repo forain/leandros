@@ -66,7 +66,8 @@ pub fn init() {
         // NMI, #DF and #MC run on their own per-CPU IST stacks (gdt.rs): the
         // interrupted RSP may be a user stack (SYSCALL entry window) or blown.
         IDT.0[2]  = IdtEntry::new(nmi_stub as *const () as usize, 0x08, crate::gdt::IST_NMI, 0x8E);
-        IDT.0[3]  = IdtEntry::new(fault_stub_3  as *const () as usize, 0x08, 0, 0x8E);
+        // DPL 3: `int3` is an instruction for programs (a debugger's breakpoint); with DPL 0 it is a #GP.
+        IDT.0[3]  = IdtEntry::new(fault_stub_3  as *const () as usize, 0x08, 0, 0xEE);
         IDT.0[4]  = IdtEntry::new(fault_stub_4  as *const () as usize, 0x08, 0, 0x8E);
         IDT.0[5]  = IdtEntry::new(fault_stub_5  as *const () as usize, 0x08, 0, 0x8E);
         IDT.0[6]  = IdtEntry::new(fault_stub_6  as *const () as usize, 0x08, 0, 0x8E);
@@ -266,8 +267,8 @@ const fn fault_signal(vector: u64) -> u32 {
 ///
 /// Linux's `arch/x86/kernel/traps.c` conventions: a page fault reports the
 /// faulting address with SEGV_MAPERR (not present) or SEGV_ACCERR (protection
-/// violation, error-code bit 0); #UD/#DE/#BP report the faulting RIP; #GP and
-/// the segment faults have no meaningful address and use SI_KERNEL.
+/// violation, error-code bit 0); #UD/#DE/#DB report the faulting RIP; #BP, #GP
+/// and the segment faults have no meaningful address and use SI_KERNEL.
 const fn fault_siginfo(vector: u64, error_code: u64, cr2: u64, rip: u64) -> (u32, i32, usize) {
     let sig = fault_signal(vector);
     match vector {
@@ -275,7 +276,7 @@ const fn fault_siginfo(vector: u64, error_code: u64, cr2: u64, rip: u64) -> (u32
         0  => (sig, sched::FPE_INTDIV,  rip as usize),
         16 | 19 => (sig, sched::FPE_FLTINV, rip as usize),
         6  | 7  => (sig, sched::ILL_ILLOPC, rip as usize),
-        3  => (sig, sched::TRAP_BRKPT, rip as usize),
+        3  => (sig, sched::SI_KERNEL, 0),
         1  => (sig, sched::TRAP_TRACE, rip as usize),
         17 => (sig, sched::BUS_ADRALN, 0),
         _  => (sig, sched::SI_KERNEL, 0),
@@ -944,6 +945,9 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
     if !from_user {
         fatal(report_fault, &KernelFault { frame, vector, error_code, cr2, cr3 });
     }
+
+    // The end of a debugger's single step.
+    if vector == 1 && sched::ptrace::step_trap(frame as *mut _ as usize) { return; }
 
     // A user fault with a handler installed: queue SIGSEGV/SIGBUS/… with its
     // siginfo and let the stub deliver it. Silent on purpose — a program

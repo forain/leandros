@@ -544,6 +544,9 @@ unsafe extern "C" fn exc_el0_sync_handler(esr: u64, elr: u64, frame: *mut UserFr
             }
         }
 
+        // The end of a debugger's single step.
+        if ec == 0x32 && sched::ptrace::step_trap(frame as usize) { return; }
+
         // The task may have a handler for this fault. If so, queue the
         // signal with its `siginfo_t` (SEGV_MAPERR/ACCERR, si_addr) and
         // return: the vector stub runs `check_and_deliver_signals` next,

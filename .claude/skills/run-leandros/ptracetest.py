@@ -1,5 +1,5 @@
 """ptrace(2) under each yama.ptrace_scope: `exectest ptrace <scope>`.
-The scope is a boot option, so a private image copy is booted once for each: 1 (refusals and what strace needs), 0 (the same
+The scope is a boot option, so a private image copy is booted once for each: 1 (refusals and what strace and gdb need), 0 (the same
 without the rule about descendants), 2 (root only) and 3 (nobody).
 Usage: LEANDROS_RUN_ID=<id> python3 ptracetest.py [aarch64|x86_64]    PTRACE_SCOPES=1 for some of them
 """

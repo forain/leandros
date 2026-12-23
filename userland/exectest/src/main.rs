@@ -57,6 +57,7 @@ mod outdir;
 mod privexec;
 mod interp;
 mod tracecases;
+mod gdbcases;
 
 type c_int = i32;
 type c_long = i64;
@@ -169,7 +170,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let only = if argc > 2 { Some(core::ffi::CStr::from_ptr(*argv.add(2) as *const _).to_bytes()) } else { None };
         return outdir::run_all(only);
     }
-    // `exectest ptrace <off|0|1|2|3>`: ptrace(2) under the scope the kernel was started with.
+    // `exectest ptrace <off|gdb|0|1|2|3>`: ptrace(2) under the scope the kernel was started with.
     if argc > 2 && cstr_is(*argv.add(1), b"ptrace\0") {
         let f = tracecases::run_all(*argv.add(2));
         puts(if f == 0 { b"EXECTEST PTRACE: PASS\0".as_ptr() } else { b"EXECTEST PTRACE: FAIL\0".as_ptr() });

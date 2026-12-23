@@ -1558,6 +1558,7 @@ pub extern "C" fn syscall_dispatch(
     mm::paging::tlb_service_pending();
     sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
+    let (mut number, mut a0) = (number, a0);
     let mut traced = None;
     if let Some(slot) = sched::current_seccomp() {
         let ip = if frame_ptr == 0 { 0 } else {
@@ -1566,7 +1567,9 @@ pub extern "C" fn syscall_dispatch(
             #[cfg(target_arch = "aarch64")] { uf.elr_el1 }
         };
         if slot.trace() != 0 {
-            traced = Some(traced_dispatch(number, [a0, a1, a2, a3, a4, a5], ip, frame_ptr));
+            let ret;
+            (number, a0, ret) = traced_dispatch(number, [a0, a1, a2, a3, a4, a5], ip, frame_ptr);
+            traced = Some(ret);
         } else if let Some(r) = sched::seccomp::on_syscall(number, [a0, a1, a2, a3, a4, a5], ip) {
             return r;
         }
@@ -1600,18 +1603,35 @@ pub extern "C" fn syscall_dispatch(
 
 /// The system call of a traced thread: it stops before seccomp has seen the call and again with the result, if its tracer asked
 /// for that. A thread that is killed in the first stop does not make the call; should it get back to user mode before it ends,
-/// it repeats it.
+/// it repeats it. The tracer may change number, arguments and result. Returns the number and first argument for a restart of
+/// the call (RT_SIGRETURN: it is not restarted) and the result.
 #[cold]
 #[inline(never)]
-fn traced_dispatch(number: usize, a: [usize; 6], ip: u64, frame_ptr: usize) -> isize {
-    let stops = sched::current_seccomp().map_or(false, |s| s.trace() & sched::ptrace::SYSCALLS != 0);
-    if stops && !sched::ptrace::syscall_enter(frame_ptr, number) { return ERESTARTSYS; }
-    let ret = match sched::seccomp::on_syscall(number, a, ip) {
+fn traced_dispatch(mut number: usize, mut a: [usize; 6], mut ip: u64, frame_ptr: usize) -> (usize, usize, isize) {
+    use sched::ptrace::{self, Entry};
+    let first = a[0];
+    let mut skip = None;
+    if sched::current_seccomp().map_or(false, |s| s.trace() & ptrace::SYSCALLS != 0) {
+        match ptrace::syscall_enter(frame_ptr, number) {
+            Entry::Die => return (number, first, ERESTARTSYS),
+            Entry::Skip(ret) => skip = Some(ret),
+            Entry::Call(nr) => {
+                number = nr;
+                (a, ip) = ptrace::call_args(frame_ptr);
+            }
+        }
+    }
+    ptrace::step_pause(frame_ptr);
+    // Seccomp judges the call that is really made.
+    let ret = match skip.or_else(|| sched::seccomp::on_syscall(number, a, ip)) {
         Some(r) => r,
-        None => dispatch(number, a[0], a[1], a[2], a[3], a[4], a[5], frame_ptr),
+        None => {
+            if matches!(number, EXIT | EXIT_GROUP) { ptrace::exit_event(frame_ptr, (a[0] as u64 & 0xff) << 8); }
+            dispatch(number, a[0], a[1], a[2], a[3], a[4], a[5], frame_ptr)
+        }
     };
-    sched::ptrace::syscall_exit(frame_ptr, number, ret);
-    ret
+    let (ret, again) = ptrace::syscall_exit(frame_ptr, if number == RT_SIGRETURN { usize::MAX } else { number }, ret);
+    (if again { number } else { RT_SIGRETURN }, first, ret)
 }
 
 /// `sched.errtrace=<comm>`: one line per failing syscall of a matching task.

@@ -74,7 +74,7 @@ fn strict_ptr() -> *mut FilterNode { &STRICT_SENTINEL as *const u8 as *mut Filte
 /// `Arc::into_raw` of the newest node (the slot owns one strong count).
 pub struct SeccompSlot {
     head: AtomicPtr<FilterNode>,
-    /// `ptrace::{TRACED, SYSCALLS}`: beside the filter head, so that the system call path looks at one cache line for both.
+    /// `ptrace::{TRACED, SYSCALLS, STEP}`: beside the filter head, so that the system call path looks at one cache line for both.
     trace: AtomicU32,
 }
 

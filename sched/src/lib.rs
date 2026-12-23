@@ -10050,6 +10050,9 @@ fn scheduler_run_loop() -> ! {
             }
             drop(q);
             slot::SB_SLOW.fetch_add(1, Ordering::Relaxed);
+            // A single-stepping thread asks for this path: the next one on this CPU must not step.
+            #[cfg(target_arch = "aarch64")]
+            ptrace::step_unload();
 
             // Slow switch-back, under TASKS: resolve the task's final state
             // (deferred stop, group kill, exit), release the run guard and
@@ -12035,13 +12038,16 @@ pub static FOREIGN_TASK_COPIES: AtomicU64 = AtomicU64::new(0);
 /// when `pid` has none, `Some(Err(()))` when it is the caller's own (use
 /// `uaccess`), `Some(Ok(r))` otherwise.
 fn with_foreign_task_as<R>(pid: Pid, f: impl FnOnce(&mut mm::vmm::AddressSpace) -> R) -> Option<Result<R, ()>> {
-    let a = task_as(pid)?;
+    let w = alloc::sync::Arc::downgrade(&task_as(pid)?);
+    with_foreign_as(&w, pid, f)
+}
+
+/// [`with_foreign_task_as`] on the address space `w`, found before; `pid` is for the log.
+fn with_foreign_as<R>(w: &alloc::sync::Weak<mm::vmm::AddressSpace>, pid: Pid, f: impl FnOnce(&mut mm::vmm::AddressSpace) -> R) -> Option<Result<R, ()>> {
     let cur = CURRENT_AS[unsafe { cpu_id() }].load(Ordering::Acquire);
-    if core::ptr::eq(cur, alloc::sync::Arc::as_ptr(&a)) { return Some(Err(())); }
+    if core::ptr::eq(cur, w.as_ptr()) { return Some(Err(())); }
     FOREIGN_TASK_COPIES.fetch_add(1, Ordering::Relaxed);
-    let w = alloc::sync::Arc::downgrade(&a);
-    drop(a);
-    let a = acquire_foreign_as(&w, pid)?;
+    let a = acquire_foreign_as(w, pid)?;
     lockwatch::note_hold(lockwatch::L_AS_BUSY, true);
     // Exclusive under `busy`, as `lock_leader_address_space` hands it out.
     let p = alloc::sync::Arc::as_ptr(&a) as *mut mm::vmm::AddressSpace;
@@ -12118,37 +12124,83 @@ pub fn copy_from_task(pid: Pid, src: usize, dst: &mut [u8]) -> bool {
     }
 }
 
-/// [`copy_from_task`] within one page, for a debugger: a page that is not there yet is brought in as the task's own access would
-/// (sleeps). The task is stopped, but others may share its memory: every step looks at the mapping again.
-pub(crate) fn read_task_any(pid: Pid, src: usize, dst: &mut [u8]) -> bool {
-    enum Step { Done(bool), Again, File(mm::vmm::FileFault), Vmo(mm::vmm::VmoFault) }
-    use mm::vmm::{Fault, FaultPlan};
-    if dst.is_empty() { return true; }
-    let n = dst.len();
-    // Each round ends the access or brings the page in; it can be taken away again only so often.
-    for _ in 0..16 {
-        let step = match with_foreign_task_as(pid, |a| {
-            if !foreign_range_ok(a, src, n, false) { return Step::Done(false); }
+/// A stopped task's memory, for its debugger: a page that is not there yet is brought in as the task's own access would
+/// (sleeps). Others may share the memory and run: every step looks at the mapping again.
+pub(crate) struct TraceeMem { space: alloc::sync::Weak<mm::vmm::AddressSpace>, pid: Pid }
+
+enum MemStep { Done(bool), Again, Plan(mm::vmm::FaultPlan) }
+
+impl MemStep {
+    /// Under the address space's `busy`: the file of a plan that is carried out without it stays open meanwhile.
+    fn plan(p: mm::vmm::FaultPlan) -> MemStep {
+        use mm::vmm::{Fault, FaultPlan};
+        match &p {
+            FaultPlan::Done(Fault::Handled) => return MemStep::Again,
+            FaultPlan::Done(_) => return MemStep::Done(false),
+            FaultPlan::Read(f) => mm::vmm::file_retain(f.cap),
+            FaultPlan::Mkwrite(f) => mm::vmm::file_retain(f.cap),
+            FaultPlan::Vmo(_) => {}
+        }
+        MemStep::Plan(p)
+    }
+}
+
+impl TraceeMem {
+    /// The memory `t` runs in. Under RUN_QUEUE, in the hold that decided that the caller may have it: an execve that comes
+    /// later gives the task other memory, not the caller.
+    pub(crate) fn of(rq: &RunQueue, t: &Task) -> Option<TraceeMem> {
+        let a = t.address_space.as_ref().or_else(|| rq.find_pid(t.tgid)?.address_space.as_ref())?;
+        Some(TraceeMem { space: alloc::sync::Arc::downgrade(a), pid: t.pid })
+    }
+
+    /// Bytes within one page.
+    pub(crate) fn read(&self, src: usize, dst: &mut [u8]) -> bool {
+        if dst.is_empty() { return true; }
+        let n = dst.len();
+        self.each(src, |a| {
+            if !foreign_range_ok(a, src, n, false) { return MemStep::Done(false); }
             // A mapped device is not for reading by others (Linux: no access to VM_IO and VM_PFNMAP).
             if let Some(p) = a.virt_to_phys(src) {
-                return Step::Done(mm::buddy::is_ram(p, n) && a.read_user_buf(src, dst));
+                return MemStep::Done(mm::buddy::is_ram(p, n) && a.read_user_buf(src, dst));
             }
-            match a.plan_user_page_fault(src, false) {
-                FaultPlan::Done(Fault::Handled) => Step::Again,
-                FaultPlan::Done(_) | FaultPlan::Mkwrite(_) => Step::Done(false),
-                FaultPlan::Read(p) => { mm::vmm::file_retain(p.cap); Step::File(p) }
-                FaultPlan::Vmo(p) => Step::Vmo(p),
+            MemStep::plan(a.plan_user_page_fault(src, false))
+        }).unwrap_or_else(|()| unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 })
+    }
+
+    /// Bytes within one page, also into code (see `debug_store`).
+    pub(crate) fn write(&self, dst: usize, src: &[u8]) -> bool {
+        if src.is_empty() { return true; }
+        self.each(dst, |a| {
+            if !uaccess::user_range_ok(dst, src.len()) || dst == 0 { return MemStep::Done(false); }
+            match a.debug_store(dst, src) {
+                mm::vmm::DebugStore::Done => MemStep::Done(true),
+                mm::vmm::DebugStore::Refused => MemStep::Done(false),
+                mm::vmm::DebugStore::Fault(p) => MemStep::plan(p),
             }
-        }) {
-            None => return false,
-            // A vfork child of the caller runs in the caller's own memory.
-            Some(Err(())) => return unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 },
-            Some(Ok(s)) => s,
-        };
-        match step {
-            Step::Done(ok) => return ok,
-            Step::Again => {}
-            Step::File(mut p) => {
+        }).unwrap_or_else(|()| unsafe { uaccess::copy_to_user(dst, src.as_ptr(), src.len()) == 0 })
+    }
+
+    /// `step` until it is done, each time after bringing in the page it asked for. Err: the task runs in the caller's own
+    /// memory (its vfork child).
+    fn each(&self, va: usize, mut step: impl FnMut(&mut mm::vmm::AddressSpace) -> MemStep) -> Result<bool, ()> {
+        // Each round ends the access or brings the page in; it can be taken away again only so often.
+        for _ in 0..16 {
+            match with_foreign_as(&self.space, self.pid, &mut step) {
+                None => return Ok(false),
+                Some(Err(())) => return Err(()),
+                Some(Ok(MemStep::Done(ok))) => return Ok(ok),
+                Some(Ok(MemStep::Again)) => {}
+                Some(Ok(MemStep::Plan(p))) => if !self.bring_in(va, p) { return Ok(false); },
+            }
+        }
+        Ok(false)
+    }
+
+    fn bring_in(&self, va: usize, plan: mm::vmm::FaultPlan) -> bool {
+        use mm::vmm::{Fault, FaultPlan};
+        match plan {
+            FaultPlan::Done(f) => f == Fault::Handled,
+            FaultPlan::Read(mut p) => {
                 let cap = p.cap;
                 // A shared mapping of a memory-backed file gets its pages into the cache, not a copy of them.
                 let filled = mm::vmm::file_fill(&p);
@@ -12158,27 +12210,31 @@ pub(crate) fn read_task_any(pid: Pid, src: usize, dst: &mut [u8]) -> bool {
                         None if p.len == 0 => 0,
                         None => mm::vmm::file_read(p.cap, p.pos, b.as_mut_ptr(), p.len),
                     };
-                    matches!(with_foreign_task_as(pid, |a| a.install_file_fault(&p, &b, got)), Some(Ok(Fault::Handled)))
+                    matches!(with_foreign_as(&self.space, self.pid, |a| a.install_file_fault(&p, &b, got)), Some(Ok(Fault::Handled)))
                 });
                 mm::vmm::file_release(cap);
-                if !ok { return false; }
+                ok
             }
-            Step::Vmo(mut p) => {
+            FaultPlan::Mkwrite(p) => {
+                let ok = mm::vmm::file_mkwrite_sleep(p.cap, p.pgoff)
+                    && matches!(with_foreign_as(&self.space, self.pid, |a| a.finish_mkwrite(va, &p)), Some(Ok(Fault::Handled)));
+                mm::vmm::file_release(p.cap);
+                ok
+            }
+            FaultPlan::Vmo(mut p) => {
                 let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
                 // Only the page itself: nobody runs through the ones around it.
                 p.win_va = p.page_va;
                 p.win_n = 1;
                 let (k, _) = mm::vmm::vmo_pages(p.vmo, p.off, &mut frames[..1]);
                 let frames = &frames[..k];
-                match with_foreign_task_as(pid, |a| a.install_vmo_fault(&p, frames)) {
-                    Some(Ok(Fault::Handled)) => {}
-                    Some(Ok(_)) => return false,
-                    _ => { for &f in frames { mm::pageref::unref_or_free(f, 0); } return false; }
+                match with_foreign_as(&self.space, self.pid, |a| a.install_vmo_fault(&p, frames)) {
+                    Some(Ok(f)) => f == Fault::Handled,
+                    _ => { for &f in frames { mm::pageref::unref_or_free(f, 0); } false }
                 }
             }
         }
     }
-    false
 }
 
 /// Zero `len` bytes at user address `dst` of process `pid`. False = EFAULT.

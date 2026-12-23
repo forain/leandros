@@ -28,7 +28,7 @@ Options:
                              heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
-                             ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops)
+                             ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops, gdb's breakpoints, steps and register writes)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)

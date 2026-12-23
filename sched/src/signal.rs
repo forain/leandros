@@ -166,6 +166,7 @@ pub fn stop_or_exit_pending() -> bool {
 //   || leader.shared_signal_pending & !T.signal_mask != 0
 //   || leader.group_exit_owner not in {0, T.pid}   (all of it `group_exiting_locked`)
 //   || leader.group_dying != 0   (every thread, the owner too: `killunwind`)
+//   || T is traced and has to trap, or on aarch64 to be single-stepped
 // Dispositions are deliberately not part of it (a pending SIG_IGN'd signal
 // still has to be dequeued), so `sigaction` needs no hint update.
 //
@@ -201,7 +202,7 @@ pub fn stop_or_exit_pending() -> bool {
 /// Whole-predicate check (see above). Under RUN_QUEUE.
 pub(crate) fn sig_work_locked(rq: &super::runqueue::RunQueue, pid: super::task::Pid) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
-    if t.stop_pending || t.saved_sigmask.is_some() || super::ptrace::trap_due(t) { return true; }
+    if t.stop_pending || t.saved_sigmask.is_some() || super::ptrace::trap_due(t) || super::ptrace::arm_due(t) { return true; }
     let blocked = t.blocked_signals();
     if t.signal_pending & !blocked != 0 { return true; }
     match rq.find_pid(t.tgid) {
@@ -428,7 +429,7 @@ pub fn note_syscall_restart(nr: usize, a0: usize, sa_restart_ok: bool) {
 /// Set in the `RESTART_NR` record for -ERESTARTNOHAND: restart only if no
 /// handler runs, whatever SA_RESTART says. Kept in the (restart-number) tuple
 /// as bit 63 of `nr`, stripped again before the rewind.
-const RESTART_NOHAND: u64 = 1 << 63;
+pub(crate) const RESTART_NOHAND: u64 = 1 << 63;
 
 fn take_syscall_restart() -> Option<(u64, u64)> {
     use core::sync::atomic::Ordering::Relaxed;
@@ -625,6 +626,10 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                         // The restored mask may unblock something: keep the
                         // hint set, the next return re-evaluates.
                         if let Some(t) = rq.get_mut(idx) { t.set_signal_mask(m); t.saved_sigmask = None; t.sig_kick(); }
+                        if rq.get(idx).map_or(false, super::ptrace::arm_due) { continue; }
+                    } else if rq.get(idx).map_or(false, super::ptrace::arm_due) {
+                        drop(rq);
+                        super::ptrace::step_arm();
                     } else if !sig_work_locked(&rq, pid) {
                         // Nothing left, in this very hold: where a syscall
                         // return clears the hint (see "Signal fast path").
@@ -677,7 +682,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
 
         let (mut sig, mut action, old_mask, mut info) = match step {
             Step::Trap => {
-                super::ptrace::trap(frame_ptr);
+                super::ptrace::trap(frame_ptr, restart);
                 leave_if_dying(pid);
                 continue;
             }
@@ -722,7 +727,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
             // in the stop, and a sibling's SIGKILL ends it.
             if sig != SIGKILL && rq.find_pid(pid).map_or(false, super::ptrace::linked) {
                 drop(rq);
-                sig = super::ptrace::signal_stop(frame_ptr, sig, &mut info);
+                sig = super::ptrace::signal_stop(frame_ptr, sig, &mut info, restart);
                 if sig == 0 {
                     leave_if_dying(pid);
                     continue;
@@ -739,6 +744,14 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                     rq.find_pid(pid).and_then(|t| rq.find_pid(t.tgid))
                         .map_or(crate::task::DEFAULT_SIGACTION, |l| l.signal_actions[(sig - 1) as usize])
                 };
+            }
+            // The tracer may want to look at a thread that a signal ends.
+            if sig != SIGKILL && action.handler == 0 && (SIGDFL_IGNORE | SIGDFL_STOP) & (1u64 << (sig - 1)) == 0
+                && rq.find_pid(pid).map_or(false, |t| super::ptrace::linked(t) && !super::pidns::is_ns_init(t))
+            {
+                drop(rq);
+                super::ptrace::exit_event(frame_ptr, sig as u64);
+                rq = super::RUN_QUEUE.lock();
             }
             // A default kill: take the group exit in this same hold (see
             // `claim_fatal_signal_locked`), so the signal is never off the
@@ -849,9 +862,19 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 // PC, so the handler's return resumes at the abort handler.
                 super::rseq::on_signal_deliver(frame_ptr);
 
+                // The handler does not run in single steps, nor does its frame say so.
+                let stepping = super::ptrace::step_into_handler(frame_ptr);
+
                 if !arch_prepare_signal_frame(frame_ptr, sig, handler, restorer, old_mask, action.get_flags(), info) {
                     // Frame write failed (stack fault) — deliver SIGSEGV.
                     super::exit_group_signal(SIGSEGV);
+                }
+
+                if stepping {
+                    // The step ends at the handler's first instruction.
+                    super::ptrace::step_stop(frame_ptr);
+                    leave_if_dying(pid);
+                    continue;
                 }
 
                 // One signal delivered; re-check for more on the next syscall return.
@@ -1346,7 +1369,7 @@ pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
 fn force_traced(rq: &mut super::runqueue::RunQueue, pid: super::task::Pid, sig: u32, handler: usize, info: crate::task::SigInfo) -> bool {
     let bit = 1u64 << (sig - 1);
     let Some(t) = rq.find_pid_mut(pid).filter(|t| super::ptrace::linked(t)) else { return false };
-    t.signal_mask &= !bit;
+    t.set_signal_mask(t.signal_mask & !bit);
     t.signal_info[(sig - 1) as usize] = info;
     t.signal_pending |= bit;
     t.sig_kick();
@@ -1355,6 +1378,19 @@ fn force_traced(rq: &mut super::runqueue::RunQueue, pid: super::task::Pid, sig: 
         if let Some(l) = rq.find_pid_mut(tgid) { l.signal_actions[(sig - 1) as usize].handler = 0; }
     }
     true
+}
+
+/// SIGTRAP for a step of the traced calling thread `pid`, with whatever action it has (Linux `force_sig_fault`).
+pub(crate) fn trap_traced(rq: &mut super::runqueue::RunQueue, pid: super::task::Pid, info: crate::task::SigInfo) {
+    const SIGTRAP: u32 = 5;
+    let bit = 1u64 << (SIGTRAP - 1);
+    let Some((tgid, mask)) = rq.find_pid(pid).map(|t| (t.tgid, t.signal_mask)) else { return };
+    let handler = rq.find_pid(tgid).map_or(0, |l| l.signal_actions[(SIGTRAP - 1) as usize].handler);
+    if handler <= 1 || mask & bit != 0 { force_traced(rq, pid, SIGTRAP, handler, info); return; }
+    let Some(t) = rq.find_pid_mut(pid) else { return };
+    t.signal_info[(SIGTRAP - 1) as usize] = info;
+    t.signal_pending |= bit;
+    t.sig_kick();
 }
 
 /// Seccomp `SECCOMP_RET_TRAP`: force SIGSYS onto the CURRENT thread with
@@ -1747,6 +1783,28 @@ pub fn write_siginfo(buf: &mut [u8], base: usize, sig: u32, info: crate::task::S
         put(buf, si_off::UID,    crate::ns::view_id(0, info.si_uid).to_le_bytes());
         put(buf, si_off::STATUS, info.si_status.to_le_bytes());
     }
+}
+
+/// The other way round: signal number and payload of a `siginfo_t` (PTRACE_SETSIGINFO).
+pub(crate) fn read_siginfo(b: &[u8; 128]) -> (u32, crate::task::SigInfo) {
+    let int = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let long = |o: usize| int(o) as u32 as u64 | (int(o + 4) as u32 as u64) << 32;
+    let (sig, code) = (int(si_off::SIGNO) as u32, int(si_off::CODE));
+    let mut i = crate::task::SigInfo { si_code: code, ..crate::task::SigInfo::NONE };
+    if (1..=64).contains(&sig) && crate::task::SYNCHRONOUS_MASK & (1u64 << (sig - 1)) != 0 && code > 0 {
+        i.si_addr = long(si_off::ADDR) as usize;
+    } else if sig == 31 && code == crate::task::SYS_SECCOMP {
+        i.si_pid = int(4);
+        i.si_value = long(si_off::ADDR);
+        i.si_status = int(si_off::STATUS);
+        i.si_uid = int(28) as u32;
+    } else {
+        i.si_pid = int(si_off::PID);
+        i.si_uid = int(si_off::UID) as u32;
+        if code != crate::task::SI_TIMER { i.si_uid = crate::ns::arg_id(0, i.si_uid).unwrap_or(65534); }
+        if matches!(code, crate::task::SI_TIMER | -1 | -3) { i.si_value = long(si_off::VALUE); } else { i.si_status = int(si_off::STATUS); }
+    }
+    (sig, i)
 }
 
 fn arch_restore_signal_frame(frame_ptr: usize, pid: u32) {
@@ -2234,6 +2292,8 @@ mod x86_64 {
         // so a handler declared without a prototype reads it. The real rax was
         // captured into uc_mcontext.gregs above and comes back on sigreturn.
         user_frame.rax    = 0;
+        // DF, RF and TF of the interrupted code are not the handler's (Linux `handle_signal`).
+        user_frame.rflags &= !0x1_0500;
 
         true
     }

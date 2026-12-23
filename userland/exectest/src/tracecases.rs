@@ -1,5 +1,6 @@
-//! tracecases — ptrace(2) (`exectest ptrace <off|0|1|2|3>`; the argument is the scope the kernel was started with,
-//! `yama.ptrace_scope=<n>`). First that every way in is refused to whoever must not have it, then what strace relies on.
+//! tracecases — ptrace(2) (`exectest ptrace <off|gdb|0|1|2|3>`; the argument is the scope the kernel was started with,
+//! `yama.ptrace_scope=<n>`). First that every way in is refused to whoever must not have it, then what strace relies on, then
+//! gdbcases.rs (`gdb`: these alone).
 //! Reference: Linux `__ptrace_may_access`, `ptrace_attach`, `ptrace_traceme`, `security/yama`.
 //!
 //! Each case runs in a child of its own, starts as root and answers with the step that went wrong (0 = none).
@@ -7,63 +8,72 @@
 use super::*;
 
 extern "C" {
-    fn prctl(op: c_int, ...) -> c_int;
-    fn getpid() -> pid_t;
+    pub fn prctl(op: c_int, ...) -> c_int;
+    pub fn getpid() -> pid_t;
     fn setresuid(r: u32, e: u32, s: u32) -> c_int;
     fn setpgid(pid: pid_t, pgid: pid_t) -> c_int;
     fn uname(b: *mut u8) -> c_int;
-    fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    pub fn munmap(a: *mut c_void, len: usize) -> c_int;
+    pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
 }
 
 const EPERM: i64 = -1;
-const ESRCH: i64 = -3;
-const EIO: i64 = -5;
-const EINVAL: i64 = -22;
+pub const ESRCH: i64 = -3;
+pub const EIO: i64 = -5;
+pub const EINVAL: i64 = -22;
 const ENOSYS: i64 = -38;
 
-const SIGTRAP: c_int = 5;
-const SIGUSR1: c_int = 10;
-const SIGTERM: c_int = 15;
+pub const SIGTRAP: c_int = 5;
+pub const SIGUSR1: c_int = 10;
+pub const SIGTERM: c_int = 15;
 const SIGCONT: c_int = 18;
-const SIGSTOP: c_int = 19;
+pub const SIGSTOP: c_int = 19;
 
 const TRACEME: i64 = 0;
-const PEEKDATA: i64 = 2;
-const CONT: i64 = 7;
+pub const PEEKDATA: i64 = 2;
+pub const POKEDATA: i64 = 5;
+pub const CONT: i64 = 7;
 const PT_KILL: i64 = 8;
+pub const SINGLESTEP: i64 = 9;
 const ATTACH: i64 = 16;
-const DETACH: i64 = 17;
-const SYSCALL: i64 = 24;
-const SETOPTIONS: i64 = 0x4200;
+pub const DETACH: i64 = 17;
+pub const SYSCALL: i64 = 24;
+pub const SETOPTIONS: i64 = 0x4200;
 const GETEVENTMSG: i64 = 0x4201;
-const GETSIGINFO: i64 = 0x4202;
-const GETREGSET: i64 = 0x4204;
-const SEIZE: i64 = 0x4206;
-const INTERRUPT: i64 = 0x4207;
+pub const GETSIGINFO: i64 = 0x4202;
+pub const SETSIGINFO: i64 = 0x4203;
+pub const GETREGSET: i64 = 0x4204;
+pub const SETREGSET: i64 = 0x4205;
+pub const SEIZE: i64 = 0x4206;
+pub const INTERRUPT: i64 = 0x4207;
 const LISTEN: i64 = 0x4208;
-const GET_SYSCALL_INFO: i64 = 0x420e;
+pub const GETSIGMASK: i64 = 0x420a;
+pub const SETSIGMASK: i64 = 0x420b;
+pub const GET_SYSCALL_INFO: i64 = 0x420e;
 
-const O_SYSGOOD: i64 = 1;
+pub const O_SYSGOOD: i64 = 1;
 const O_FORK: i64 = 2;
 const O_VFORK: i64 = 4;
+pub const O_CLONE: i64 = 8;
 const O_EXEC: i64 = 16;
 const O_VFORKDONE: i64 = 32;
+pub const O_EXIT: i64 = 64;
 const O_EXITKILL: i64 = 1 << 20;
 
 const PR_SET_DUMPABLE: c_int = 4;
 const PR_SET_KEEPCAPS: c_int = 8;
-const PR_SET_PTRACER: c_int = 0x59616d61;
+pub const PR_SET_PTRACER: c_int = 0x59616d61;
 const WALL: c_int = 0x4000_0000;
 
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const PTRACE: i64 = 101; pub const GETPPID: i64 = 110; pub const CLONE: i64 = 56; }
+pub mod nr { pub const PTRACE: i64 = 101; pub const GETPPID: i64 = 110; pub const CLONE: i64 = 56; }
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const PTRACE: i64 = 117; pub const GETPPID: i64 = 173; pub const CLONE: i64 = 220; }
+pub mod nr { pub const PTRACE: i64 = 117; pub const GETPPID: i64 = 173; pub const CLONE: i64 = 220; }
 
-unsafe fn pt(req: i64, pid: pid_t, addr: i64, data: i64) -> i64 { syscall(nr::PTRACE, req, pid as i64, addr, data) }
+pub unsafe fn pt(req: i64, pid: pid_t, addr: i64, data: i64) -> i64 { syscall(nr::PTRACE, req, pid as i64, addr, data) }
 
 /// The next report of `pid`, 5 s at most. None: there is none.
-unsafe fn status_of(pid: pid_t) -> Option<c_int> {
+pub unsafe fn status_of(pid: pid_t) -> Option<c_int> {
     for _ in 0..500 {
         let mut st = 0;
         let r = waitpid(pid, &mut st, WNOHANG | WALL);
@@ -73,15 +83,16 @@ unsafe fn status_of(pid: pid_t) -> Option<c_int> {
     }
     None
 }
-fn stopped(sig: c_int) -> Option<c_int> { Some(sig << 8 | 0x7f) }
-fn event(ev: c_int) -> Option<c_int> { Some((SIGTRAP | ev << 8) << 8 | 0x7f) }
-fn exited(code: c_int) -> Option<c_int> { Some(code << 8) }
+pub fn stopped(sig: c_int) -> Option<c_int> { Some(sig << 8 | 0x7f) }
+pub fn event(ev: c_int) -> Option<c_int> { Some((SIGTRAP | ev << 8) << 8 | 0x7f) }
+pub fn exited(code: c_int) -> Option<c_int> { Some(code << 8) }
 
 /// Fails with `$n` unless `$c`.
-macro_rules! step { ($n:expr, $c:expr) => { if !$c { return $n; } } }
+macro_rules! step { ($n:expr, $c:expr) => { if !($c) { return $n; } } }
+pub(crate) use step;
 
 /// A child that runs `prepare` and then sleeps until it is killed or its parent is gone. Ready when this returns.
-unsafe fn target(prepare: unsafe fn() -> bool) -> pid_t {
+pub unsafe fn target(prepare: unsafe fn() -> bool) -> pid_t {
     let mut fds: [c_int; 2] = [0; 2];
     if pipe(fds.as_mut_ptr()) != 0 { return -1; }
     let boss = getpid();
@@ -102,7 +113,7 @@ unsafe fn target(prepare: unsafe fn() -> bool) -> pid_t {
 }
 
 unsafe fn user() -> bool { setgid(1000) == 0 && setuid(1000) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
-unsafe fn as_is() -> bool { true }
+pub unsafe fn as_is() -> bool { true }
 unsafe fn other_user() -> bool { setgid(1000) == 0 && setuid(1001) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
 /// As a set-user-ID program that has gone back to its caller's ids: the saved id is still root's.
 unsafe fn saved_root() -> bool { setgid(1000) == 0 && setresuid(1000, 1000, 0) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
@@ -154,7 +165,9 @@ unsafe fn refuse_strangers() -> c_int {
         let iovp = iov.as_mut_ptr() as i64;
         let reqs = [(CONT, 0, 0), (SYSCALL, 0, 0), (DETACH, 0, 0), (PT_KILL, 0, 0), (PEEKDATA, addr_word, p),
             (SETOPTIONS, 0, 0), (GETEVENTMSG, 0, p), (GETSIGINFO, 0, p), (GETREGSET, 1, iovp), (INTERRUPT, 0, 0), (LISTEN, 0, 0),
-            (GET_SYSCALL_INFO, 88, p), (12, 0, p), (13, 0, p), (4, 0, 0), (5, 0, 0), (6, 0, 0), (0x4205, 1, iovp)];
+            (GET_SYSCALL_INFO, 88, p), (12, 0, p), (13, 0, p), (4, 0, 0), (POKEDATA, addr_word, 0), (6, 0, 0),
+            (SETREGSET, 1, iovp), (SETREGSET, 2, iovp), (GETREGSET, 2, iovp), (SINGLESTEP, 0, 0), (SETSIGINFO, 0, p), (GETSIGMASK, 8, p),
+            (SETSIGMASK, 8, p), (14, 0, p), (15, 0, p)];
         for (i, &(r, a, d)) in reqs.iter().enumerate() {
             if pt(r, traced, a, d) != ESRCH { _exit(10 + i as c_int); }
             if pt(r, free, a, d) != ESRCH { _exit(40 + i as c_int); }
@@ -203,7 +216,7 @@ unsafe fn refuse_all(scope: c_int) -> c_int {
 }
 
 /// A child that asks to be traced and stops; `prepare` before that.
-unsafe fn traced_child(prepare: unsafe fn() -> bool, then: unsafe fn() -> !) -> pid_t {
+pub unsafe fn traced_child(prepare: unsafe fn() -> bool, then: unsafe fn() -> !) -> pid_t {
     let c = fork();
     if c == 0 {
         if !prepare() || pt(TRACEME, 0, 0, 0) != 0 { _exit(98); }
@@ -230,6 +243,12 @@ unsafe fn peek_stack(pid: pid_t) -> i64 {
     pt(PEEKDATA, pid, b[2] as i64 & !7, &mut w as *mut u64 as i64)
 }
 
+unsafe fn poke_stack(pid: pid_t) -> i64 {
+    let mut b = [0u64; 11];
+    if pt(GET_SYSCALL_INFO, pid, 88, b.as_mut_ptr() as i64) < 24 { return 1; }
+    pt(POKEDATA, pid, b[2] as i64 & !7, 0)
+}
+
 /// execve of a traced uid-1000 process: set-ID bits give nothing, an image it may not read stays unreadable to its tracer.
 unsafe fn exec_limits() -> c_int {
     step!(1, privexec::stage_copy(b"/tmp/.trace-suid\0", 0o4755, false) && privexec::stage_copy(b"/tmp/.trace-xo\0", 0o711, false));
@@ -246,7 +265,7 @@ unsafe fn exec_limits() -> c_int {
     let c = traced_child(as_is, exec_unreadable);
     step!(8, c > 0 && peek_stack(c) == 0 && pt(CONT, c, 0, 0) == 0);
     step!(9, status_of(c) == stopped(SIGTRAP));
-    step!(10, peek_stack(c) == EIO);
+    step!(10, peek_stack(c) == EIO && poke_stack(c) == EIO);
     step!(11, pt(CONT, c, 0, 0) == 0 && status_of(c) == exited(0));
     0
 }
@@ -294,7 +313,7 @@ static mut WORDS: [u64; 1024] = [7; 1024];
 
 /// PEEK: a page that was never touched, one of a file that is not in memory yet, across a page border, and no page at all.
 /// Not on Linux: also ask for the answers that are this kernel's own.
-unsafe fn ours() -> bool {
+pub unsafe fn ours() -> bool {
     let mut u = [0u8; 65 * 6];
     uname(u.as_mut_ptr());
     u[..5] != *b"Linux"
@@ -317,7 +336,7 @@ unsafe fn peeks() -> c_int {
     0
 }
 
-unsafe fn term_self() -> ! { kill(getpid(), SIGTERM); _exit(7) }
+pub unsafe fn term_self() -> ! { kill(getpid(), SIGTERM); _exit(7) }
 
 /// The tracer takes a signal away, lets it through, or gives another.
 unsafe fn signals() -> c_int {
@@ -365,7 +384,7 @@ unsafe fn forks() -> ! {
     exec_plain()
 }
 
-unsafe fn message(pid: pid_t) -> pid_t {
+pub unsafe fn message(pid: pid_t) -> pid_t {
     let mut m = 0u64;
     if pt(GETEVENTMSG, pid, 0, &mut m as *mut u64 as i64) == 0 { m as pid_t } else { -1 }
 }
@@ -427,7 +446,7 @@ unsafe fn tracer_death() -> c_int {
     0
 }
 
-unsafe fn case(name: &[u8], f: impl FnOnce() -> c_int) -> c_int {
+pub unsafe fn case(name: &[u8], f: impl FnOnce() -> c_int) -> c_int {
     let c = fork();
     if c == 0 {
         setpgid(0, 0);
@@ -443,6 +462,7 @@ unsafe fn case(name: &[u8], f: impl FnOnce() -> c_int) -> c_int {
 }
 
 pub unsafe fn run_all(arg: *const u8) -> c_int {
+    if cstr_is(arg, b"gdb\0") { return gdbcases::run_all(); }
     if geteuid() != 0 { puts(b"ptrace: FAIL (needs root)\0".as_ptr()); return 1; }
     if cstr_is(arg, b"off\0") {
         return case(b"ptrace_off\0", || unsafe {
@@ -467,6 +487,7 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
     f += case(b"ptrace_events\0", || unsafe { events() });
     f += case(b"ptrace_kills\0", || unsafe { kills() });
     f += case(b"ptrace_tracer_death\0", || unsafe { tracer_death() });
+    f += gdbcases::run_all();
     unlink(b"/tmp/.trace-suid\0".as_ptr());
     unlink(b"/tmp/.trace-xo\0".as_ptr());
     f
