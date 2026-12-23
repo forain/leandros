@@ -6671,9 +6671,8 @@ const EXEC_ARG_MAX:   usize = USER_STACK_SIZE / 4;
 const MAX_ARG_STRLEN: usize = 32 * 4096;
 
 /// argv or envp as collected during execve, before the address space is
-/// replaced. Lives in a static (EXEC_ARGV/EXEC_ENVP) because
-/// replace_address_space never returns, so a local's heap would never be
-/// freed; `release` trims what a huge exec grew it to.
+/// replaced. One for each execve ([`ExecArgs`]): reading the strings faults
+/// user pages in, which can take as long as the file behind them.
 struct ExecStrBuf {
     data:    Vec<u8>,    // the strings, each NUL-terminated
     end:     usize,      // == data.len()
@@ -6690,6 +6689,17 @@ impl ExecStrBuf {
     /// Bytes this buffer will take on the new stack: strings plus pointers.
     fn footprint(&self) -> usize { self.end + self.count * core::mem::size_of::<usize>() }
 
+    /// Memory it takes, in bytes.
+    fn bytes(&self) -> usize {
+        self.data.capacity() + (self.offsets.capacity() + self.lengths.capacity()) * core::mem::size_of::<usize>()
+    }
+
+    /// Room for `n` more bytes and one more string.
+    fn room(&mut self, n: usize) -> bool {
+        self.data.try_reserve(n).is_ok() && self.offsets.try_reserve(1).is_ok() && self.lengths.try_reserve(1).is_ok()
+    }
+
+    /// The string from `start` on is complete ([`room`](Self::room) was made for it).
     fn commit(&mut self, start: usize) {
         self.offsets.push(start);
         self.lengths.push(self.data.len() - start - 1);
@@ -6699,7 +6709,7 @@ impl ExecStrBuf {
 
     /// Read one null-terminated C string from user-space `ptr` into the buffer.
     /// `budget` is what argv + envp may still take (see EXEC_ARG_MAX).
-    /// Err(-7) E2BIG when it does not fit, Err(-14) EFAULT on a bad pointer.
+    /// Err(-7) E2BIG when it does not fit, Err(-14) EFAULT on a bad pointer, Err(-12) ENOMEM.
     ///
     /// The user pointer is NEVER raw-dereferenced: each page-bounded chunk is
     /// first faulted in (`prefault_user`, backing a demand-paged .rodata/.data
@@ -6727,6 +6737,7 @@ impl ExecStrBuf {
                 as_.read_user_buf(read_from, &mut buf[..chunk])
             }).unwrap_or(false);
             if !ok { self.data.truncate(start); return Err(-14); }
+            if !self.room(chunk) { self.data.truncate(start); return Err(-12); }
             if let Some(z) = buf[..chunk].iter().position(|&b| b == 0) {
                 self.data.extend_from_slice(&buf[..=z]);
                 if self.data.len() - start + ptr_cost > budget {
@@ -6742,35 +6753,52 @@ impl ExecStrBuf {
 
     /// Append one string that already lives in kernel memory — the
     /// interpreter, its optional argument and the script path a `#!` line
-    /// puts in front of the caller's argv. Returns false when it does not fit.
-    fn push_bytes(&mut self, s: &[u8]) -> bool {
-        if s.len() >= MAX_ARG_STRLEN || self.footprint() + s.len() + 1 + 8 > EXEC_ARG_MAX { return false; }
+    /// puts in front of the caller's argv. E2BIG when it does not fit, ENOMEM.
+    fn push_bytes(&mut self, s: &[u8]) -> Result<(), isize> {
+        if s.len() >= MAX_ARG_STRLEN || self.footprint() + s.len() + 1 + 8 > EXEC_ARG_MAX { return Err(-7); }
+        if !self.room(s.len() + 1) { return Err(-12); }
         let start = self.data.len();
         self.data.extend_from_slice(s);
         self.data.push(0);
         self.commit(start);
-        true
-    }
-
-    fn reset(&mut self) {
-        self.data.clear(); self.offsets.clear(); self.lengths.clear();
-        self.end = 0; self.count = 0;
-    }
-
-    /// Empty the buffer and give back what an unusually large exec grew it
-    /// to; the common few-KiB case keeps its allocation.
-    fn release(&mut self) {
-        self.reset();
-        if self.data.capacity() > 64 * 1024 { self.data = Vec::new(); }
-        if self.offsets.capacity() > 1024 { self.offsets = Vec::new(); self.lengths = Vec::new(); }
+        Ok(())
     }
 }
 
-/// A sleeping lock (lane fsio): argv/envp collection prefaults user pages,
-/// and a fault on an absent demand-paged page reads the file through the
-/// sleeping `F2FS_MOUNTS`; a spinlock held across that park would leave
-/// every other execve spinning with IRQs masked.
-static EXEC_ARGV: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
+/// The argument and environment strings of one execve. No lock: another
+/// execve never waits for the faults of this one. The memory counts as
+/// anonymous pages of the caller until the new image has them (Linux
+/// `acct_arg_size`). A kill of the thread group is taken after the drop,
+/// because a task ended while it waits for a page would free none of it;
+/// the wait itself ends with the kill. Drop it before the address space is
+/// replaced, which never returns.
+struct ExecArgs { argv: ExecStrBuf, envp: ExecStrBuf, pages: usize }
+
+impl ExecArgs {
+    fn new() -> Self {
+        sched::ksync::must_finish_begin();
+        Self { argv: ExecStrBuf::new(), envp: ExecStrBuf::new(), pages: 0 }
+    }
+
+    /// Bring the caller's count up to date.
+    fn account(&mut self) {
+        let now = (self.argv.bytes() + self.envp.bytes()).div_ceil(mm::buddy::PAGE_SIZE);
+        if now > self.pages {
+            let more = now - self.pages;
+            if with_current_address_space(|a| { a.arg_pages.fetch_add(more, Ordering::Relaxed); }).is_some() { self.pages = now; }
+        }
+    }
+}
+
+impl Drop for ExecArgs {
+    fn drop(&mut self) {
+        let n = self.pages;
+        if n != 0 { with_current_address_space(|a| { a.arg_pages.fetch_sub(n, Ordering::Relaxed); }); }
+        self.argv = ExecStrBuf::new();
+        self.envp = ExecStrBuf::new();
+        sched::ksync::must_finish_end();
+    }
+}
 
 // ── `#!` scripts (Linux binfmt_script) ───────────────────────────────────────
 
@@ -7095,8 +7123,6 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     let sg = if mode & S_ISGID != 0 && mode & S_IXGRP != 0 { Some(gid) } else { None };
     (su, sg)
 }
-
-static EXEC_ENVP: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
 
 /// sys_execve(path_ptr, argv_ptr, envp_ptr) — Phase 3 ABI (VFS path lookup).
 ///
@@ -7658,10 +7684,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     if !lazy_hdr && elf_len == 0 { return -22; }
 
     // The image and its interpreter are loaded into the new address space
-    // BEFORE argv/envp are collected. The collection holds the global
-    // EXEC_ARGV/EXEC_ENVP buffers, and the loaders' file I/O (headers; the
-    // eager fallback's whole-file reads) used to run under them, making
-    // every other execve in the system wait on it. The new address space is
+    // BEFORE argv/envp are collected. The new address space is
     // private to this call until replace_address_space, so no lock is needed.
     // ── Load ELF into fresh address space ─────────────────────────────────────
     let pt_root = unsafe { arch_alloc_page_table_root() };
@@ -7812,15 +7835,12 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     drop(header_data);
 
     // ── Collect argv / envp strings ───────────────────────────────────────────
-    let mut argv = EXEC_ARGV.lock();
-    let mut envp = EXEC_ENVP.lock();
-    argv.reset();
-    envp.reset();
+    let mut args = ExecArgs::new();
 
     let t_pre = mm::paging::tlbstat::now_ns();
     // A script's rewritten head goes first (see the `#!` loop above).
     for a in &head_args {
-        if !argv.push_bytes(a) { return -7; } // E2BIG
+        if let Err(e) = args.argv.push_bytes(a) { return e; }
     }
     drop(head_args);
     // Read argv[] then envp[] from user space (NULL-terminated pointer
@@ -7851,12 +7871,14 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             };
             if str_ptr == 0 { break; }
             if !is_env && script && i == 0 { i += 1; continue; }
-            let budget = EXEC_ARG_MAX.saturating_sub(argv.footprint() + envp.footprint());
-            let buf = if is_env { &mut *envp } else { &mut *argv };
+            let budget = EXEC_ARG_MAX.saturating_sub(args.argv.footprint() + args.envp.footprint());
+            let buf = if is_env { &mut args.envp } else { &mut args.argv };
             if let Err(e) = buf.push_cstr(str_ptr, budget) { return e; }
+            args.account();
             i += 1;
         }
     }
+    let (argv, envp) = (&args.argv, &args.envp);
     let argc = argv.count;
     let envc = envp.count;
     {
@@ -8061,11 +8083,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     }
     drop(frame);
 
-    // Release argv/envp buffers before the AS swap.
-    argv.release();
-    envp.release();
-    drop(argv);
-    drop(envp);
+    // Free the argv/envp buffers before the AS swap.
+    drop(args);
 
     sched::prof::stamp(38);
     // ── VFS lifecycle and address space replacement ────────────────────────────

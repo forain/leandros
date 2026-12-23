@@ -752,6 +752,8 @@ pub struct AddressSpace {
     /// path. See [`AddressSpace::mem_counters`].
     pub hiwater_rss: usize,
     pub hiwater_vm: usize,
+    /// Kernel memory, in pages, that holds the argument strings of an execve in progress; anonymous memory of the process.
+    pub arg_pages: AtomicUsize,
     /// Page faults serviced without / with file I/O (`minflt` / `majflt` of
     /// `/proc/<pid>/stat`, `getrusage`). Counted by `sched::page_fault`
     /// while it holds `busy`; atomics only so readers need not take it.
@@ -977,6 +979,7 @@ impl AddressSpace {
             busy: core::sync::atomic::AtomicBool::new(false),
             closed: core::sync::atomic::AtomicBool::new(false),
             contents_released: false,
+            arg_pages: AtomicUsize::new(0),
             nocache_miss: false,
             lock_epoch: core::sync::atomic::AtomicU64::new(0),
             shape: SHAPE_NEXT.fetch_add(1 << 32, Ordering::Relaxed),
@@ -4448,6 +4451,7 @@ impl AddressSpace {
             }
         }
         c.lists = lists.div_ceil(PAGE_SIZE);
+        c.rss_anon += self.arg_pages.load(core::sync::atomic::Ordering::Relaxed);
         c.hwm = self.hiwater_rss.max(c.rss());
         c.peak = self.hiwater_vm.max(c.size);
         c.minflt = self.min_flt.load(core::sync::atomic::Ordering::Relaxed);
