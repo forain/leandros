@@ -28,10 +28,17 @@
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
 //!                    that was hardly ever so)
-//!   dupclose         a descriptor is copied (dup, dup2, fork, recvmsg) while another thread closes it and opens something
+//!   dupclose         a descriptor is copied (dup, dup2, fork, recvmsg, open of /dev/stdin and /proc/self/fd/N) while another thread closes it and opens something
 //!                    else: the copy names the old file or pipe, whole, and shares nothing with the new one
 //!   closechange      a thread closes the descriptor and opens another file while a second one does ftruncate, fallocate,
 //!                    fchmod, fchown, futimens, fsetxattr or fremovexattr with it: the new file stays as it is
+//!   mapswap          a thread maps a descriptor whose number goes to another file (dup2) meanwhile: the mapping, its access
+//!                    rights and the checks (open mode, seals, noexec mount) are all of the one file or all of the other
+//!   mapaccess        mmap by descriptors opened O_RDONLY, O_WRONLY, O_RDWR, O_PATH: refused or not, as on Linux
+//!   punchmap         a range of a mapped file is punched out or zeroed, also by a process that is killed half way: the
+//!                    mapping shows what the file holds, and a private page that was written stays
+//!   pipefail         pipe() fails (no number free, one free, bad address) more often than there are pipes in the system:
+//!                    nothing stays behind, and the next one works
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -40,7 +47,7 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
-//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork with nobody else at it (`BENCH alone_read1=...`, ns)
+//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
@@ -49,6 +56,7 @@
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
 mod dup;
+mod map;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -948,15 +956,17 @@ fn bench(dir: &str) {
     let t = std::thread::spawn(move || { s2.wait(); });
     round("thr");
     dup::bench(&p, "thr", &mut line);
+    map::bench(&p, "thr", &mut line);
     stop.wait();
     let _ = t.join();
     dup::bench(&p, "alone", &mut line);
+    map::bench(&p, "alone", &mut line);
     unsafe { close(fd); }
     let _ = std::fs::remove_file(&p);
     println!("{line}");
 }
 
-const CASES: [&str; 26] = ["pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 30] = ["punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1008,10 +1018,15 @@ fn main() {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
                             "dupclose" => if !procs {
                                 for how in ["dup", "dup2", "fork"] { for pipes in [false, true] { dup::dup_race(&mut o, d, how, pipes); } }
+                                for how in ["std", "procfd"] { dup::dup_race(&mut o, d, how, true); }
                                 dup::recv_race(&mut o, d);
                                 for listening in [false, true] { dup::sock_race(&mut o, listening); }
                             },
                             "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
+                            "mapswap" => if !procs { map::swaps(&mut o, d); },
+                            "mapaccess" => if !procs { map::access(&mut o, d); },
+                            "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
+                            "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
                             "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
