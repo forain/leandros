@@ -4,7 +4,9 @@
 Boots the guest twice with private copies of the boot image and extra virtio disks made here (mkfs.xfs images, never a real device):
 
   boot 1, `xfs.rw=1 xfs.rw_uuid=<A,C,D>`:
-    A   listed, passes the gate. mount rw; chmod, chown, touch work and read back; write, mkdir, rm, ln, mv refused (EROFS);
+    A   listed, passes the gate. mount rw; chmod, chown, touch work and read back; writing file data is refused (EROFS: write,
+        truncate, creating a file for writing, which leaves no name behind); names work: mkdir, rmdir, mknod, ln, ln -s (target in
+        the inode and in a block), mv (over a file, of a directory), rm, rm -r of 300 entries, xattrs, an unlinked open file;
         raw writes to the device under the mount refused, a second mount (rw or ro) EBUSY; df works; umount.
         Host afterwards: `xfs_repair -n` clean, the log is clean (valid unmount record), the attributes are on disk (xfs_db), a
         Linux loop mount of the image FILE sees them, the changes are exactly the setattr (tree equal otherwise).
@@ -187,9 +189,8 @@ def main():
             "chmod 600 /mnt/a/f1; echo A_CHMOD=$?; chown 1234:2345 /mnt/a/f1; echo A_CHOWN=$?; "
             "touch -t 200109090146.40 /mnt/a/f2; echo A_TOUCH=$?; "
             "stat -c 'A_ST1=%a:%u:%g' /mnt/a/f1; stat -c 'A_ST2=%Y' /mnt/a/f2; stat -c 'A_ST3=%a' /mnt/a/d; "
-            "echo x > /mnt/a/f1 2>/dev/null; echo A_WRITE=$?; mkdir /mnt/a/n 2>/dev/null; echo A_MKDIR=$?; rm /mnt/a/f2 2>/dev/null; echo A_RM=$?; "
-            "ln /mnt/a/f1 /mnt/a/h 2>/dev/null; echo A_LN=$?; mv /mnt/a/f2 /mnt/a/f9 2>/dev/null; echo A_MV=$?; "
-            "truncate -s 0 /mnt/a/f1 2>/dev/null; echo A_TRUNC=$?; ln -s x /mnt/a/s2 2>/dev/null; echo A_SYMLINK=$?; "
+            "echo x > /mnt/a/f1 2>/dev/null; echo A_WRITE=$?; (echo x > /mnt/a/newf) 2>/dev/null; echo A_CREATW=$?; [ -e /mnt/a/newf ]; echo A_NONAME=$?; "
+            "truncate -s 0 /mnt/a/f1 2>/dev/null; echo A_TRUNC=$?; "
             "echo A_READ2=\"$(cat /mnt/a/f1)\"; "
             # attribute forks in leaf blocks: what a chmod / chown changes there must be seen at once, not when the log goes home
             "U='su leandro -c'; $U 'cat /mnt/a/acl' >/dev/null 2>&1; echo A_ACL0=$?; chmod 600 /mnt/a/acl; echo A_ACLCH=$?; "
@@ -197,6 +198,20 @@ def main():
             "xattr -p security.capability /mnt/a/cap >/dev/null 2>&1; echo A_CAP0=$?; chown 1000 /mnt/a/cap; echo A_CAPCH=$?; "
             "xattr -p security.capability /mnt/a/cap >/dev/null 2>&1; echo A_CAP1=$?; xattr -p user.big /mnt/a/cap >/dev/null 2>&1; echo A_BIG=$?; "
             "chmod 600 /mnt/a/imm 2>/dev/null; echo A_IMM=$?; $U 'chmod 777 /mnt/a/f2' 2>/dev/null; echo A_USER=$?; stat -c 'A_ST4=%a' /mnt/a/f2; "
+            # names: everything read back at once (nothing of it has gone home yet)
+            "N=/mnt/a/n; mkdir $N; echo N_MKDIR=$?; mkdir $N 2>/dev/null; echo N_MKDIR2=$?; mkfifo $N/p; echo N_FIFO=$?; "
+            "ln /mnt/a/f1 $N/h; echo N_LN=$?; stat -c 'N_NLINK=%h' /mnt/a/f1; ln -s short $N/s; echo N_SYM=$?; "
+            "L=$(printf '%0700d' 7); ln -s $L $N/l; echo N_SYML=$?; [ \"$(readlink $N/l)\" = $L ]; echo N_RLL=$?; echo N_RLS=$(readlink $N/s); "
+            "mkdir $N/e $N/g; mv $N/s $N/e/t; echo N_MV=$?; [ -e $N/s ]; echo N_MVOLD=$?; echo N_MVNEW=$(readlink $N/e/t); "
+            "mv $N/e $N/g/e; echo N_MVD=$?; echo N_LSG=$(ls $N/g/e); rmdir $N/g 2>/dev/null; echo N_RMFULL=$?; "
+            "ln -s old $N/o; ln -s new $N/w; mv -f $N/w $N/o; echo N_OVER=$?; echo N_OVERV=$(readlink $N/o); "
+            "ln /mnt/a/f1 $N/u; exec 9<$N/u; rm $N/u $N/h; echo N_RM=$?; echo N_HELD=$(cat <&9); exec 9<&-; stat -c 'N_NLINK2=%h' /mnt/a/f1; "
+            "ln -s x $N/z; rm $N/z; ln -s y $N/z; echo N_AGAIN=$(readlink $N/z); "
+            "mkdir $N/b; i=0; while [ $i -lt 300 ]; do ln -s t$i $N/b/entry$i; i=$((i+1)); done; echo N_CNT=$(ls $N/b | wc -l); echo N_E299=$(readlink $N/b/entry299); "
+            "cp -r $N/b /tmp/xfsrwb; echo N_CNT2=$(ls /tmp/xfsrwb | wc -l); rm -r /tmp/xfsrwb; rm -r $N/b; echo N_RMR=$?; [ -e $N/b ]; echo N_RMRE=$?; "
+            "mkdir $N/keep; i=0; while [ $i -lt 120 ]; do mkdir $N/keep/dir$i; i=$((i+1)); done; stat -c 'N_KEEPL=%h' $N/keep; "
+            "xattr -w user.k v1 $N/keep; echo N_XW=$?; echo N_XR=$(xattr -p user.k $N/keep); "
+            "$U 'mkdir /mnt/a/n/no' 2>/dev/null; echo N_USER=$?; "
             "dd if=/dev/zero of=$A bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo A_RAW=$?; "
             "mount -t xfs $A /mnt/a2 2>/dev/null; echo A_SECOND=$?; mount -t xfs -o ro $A /mnt/a2 2>/dev/null; echo A_SECOND_RO=$?; "
             "S=$(findl rws); dd if=/dev/zero of=$S bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo S_RAW=$?; "
@@ -221,8 +236,20 @@ def main():
               val(out, "A_CAP0") == "0" and val(out, "A_CAPCH") == "0" and val(out, "A_CAP1") not in (None, "0") and val(out, "A_BIG") == "0", out)
         check("A chmod of an immutable file, and by a user who is not the owner, is refused",
               val(out, "A_IMM") not in (None, "0") and val(out, "A_USER") not in (None, "0") and val(out, "A_ST4") == "644", out)
-        refused = all(val(out, k) not in (None, "0") for k in ("A_WRITE", "A_MKDIR", "A_RM", "A_LN", "A_MV", "A_TRUNC", "A_SYMLINK"))
-        check("A write, mkdir, rm, ln, mv, truncate, symlink are refused", refused, out)
+        refused = all(val(out, k) not in (None, "0") for k in ("A_WRITE", "A_CREATW", "A_TRUNC", "A_NONAME"))
+        check("A write, truncate and creating a file for writing are refused, without leaving a name", refused, out)
+
+        def vals(what, **want):
+            bad = {k: val(out, k) for k, v in want.items() if val(out, k) != v}
+            check(what, not bad, f"{bad}")
+        no = [k for k in ("N_MKDIR2", "N_MVOLD", "N_RMFULL", "N_RMRE", "N_USER") if val(out, k) in (None, "0")]
+        check("A names: an existing name, a directory that is not empty and a user without the right are refused, old names are gone", not no, str(no))
+        vals("A names: mkdir, mkfifo, ln, ln -s (target in the inode, in a block)", N_MKDIR="0", N_FIFO="0", N_LN="0", N_NLINK="2", N_SYM="0",
+             N_SYML="0", N_RLL="0", N_RLS="short")
+        vals("A names: mv of a name, of a directory, over another name", N_MV="0", N_MVNEW="short", N_MVD="0", N_LSG="t", N_OVER="0", N_OVERV="new")
+        vals("A names: rm; a file unlinked while open is still read; a name can be used again", N_RM="0", N_HELD="one", N_NLINK2="1", N_AGAIN="y")
+        vals("A names: 300 entries listed, copied and removed by rm -r", N_CNT="300", N_E299="t299", N_CNT2="300", N_RMR="0")
+        vals("A names: 120 directories count as links; an extended attribute reads back", N_KEEPL="122", N_XW="0", N_XR="v1")
         check("A the file is unchanged after the refused writes", val(out, "A_READ2") == "one", out)
         check("A a raw write to the device under the rw mount is refused", val(out, "A_RAW") not in (None, "0"), out)
         check("A a second mount (rw or ro) is refused", val(out, "A_SECOND") not in (None, "0") and val(out, "A_SECOND_RO") not in (None, "0"), out)
@@ -237,6 +264,7 @@ def main():
         # C: setattr + fsync, then the VM dies without an umount
         out = guest(
             "C=$(findl rwc); mkdir -p /mnt/c; mount -t xfs $C /mnt/c; echo C_MNT=$?; chmod 751 /mnt/c/f1; echo C_CHMOD=$?; "
+            "mkdir /mnt/c/cd; ln -s f1 /mnt/c/cd/cs; mv /mnt/c/d/f3 /mnt/c/cd/f4; echo C_NAMES=$?; "
             "sync /mnt/c/f1; echo C_SYNC=$?; stat -c 'C_ST=%a' /mnt/c/f1; chmod 700 /mnt/c/f2; echo C_CHMOD2=$?; stat -c 'C_ST2=%a' /mnt/c/f2; echo END_C")
         print(out.strip()[-800:])
         check("C chmod + fsync of the file", val(out, "C_MNT") == "0" and val(out, "C_CHMOD") == "0" and val(out, "C_SYNC") == "0" and val(out, "C_ST") == "751", out)
@@ -266,9 +294,14 @@ def main():
         check("A: xfs_db reads mode 0100600, uid 1234, gid 2345 and the mtime on disk", "0100600" in t1 and "uid = 1234" in t1 and "gid = 2345" in t1 and "2001" in t2, t1 + t2)
         linux = loop_read(imgs["a"], tmp, ["f1", "f2"])
         check("A: a Linux loop mount of the image sees the same", linux is not None and "600 1234 2345" in linux and "1000000000" in linux, str(linux))
+        names = linux_sh(imgs["a"], tmp, "cd /mnt/t/n && echo TOP=$(ls | sort | tr '\\n' ,) && echo L=$(readlink l | wc -c) && echo T=$(readlink g/e/t) && echo O=$(readlink o) "
+                         "&& echo Z=$(readlink z) && [ -p p ] && echo KEEP=$(ls keep | wc -l):$(stat -c %h keep) && echo X=$(getfattr --only-values -n user.k keep) && echo H=$(stat -c %h ../f1)")
+        check("A: a Linux loop mount sees the same names", all(x in names for x in ("TOP=g,keep,l,o,p,z,", "L=701", "T=short", "O=new", "Z=y", "KEEP=120:122", "X=v1", "H=1")), names)
         # the crash image of C: copy, Linux replays the log, the fsynced mode is there
         cc = os.path.join(tmp, "c.crash.img")
         subprocess.run(["cp", "--sparse=always", imgs["c"], cc], check=True)
+        cn = linux_sh(cc, tmp, "echo CS=$(readlink /mnt/t/cd/cs) F4=$(cat /mnt/t/cd/f4) D=$(ls /mnt/t/d | wc -l)")
+        check("C: the names changed before the fsync are there after the kill", val(out, "C_NAMES") == "0" and "CS=f1 F4=three D=0" in cn, cn + out)
         ln, r = loop_read(cc, tmp, ["f1", "f2"], repair=True)
         check("C: after the kill, Linux replays the log and the fsynced chmod is there", ln is not None and re.search(r"^751 .*f1$", ln or "", re.M), str(ln))
         check("control: a chmod that was NOT fsynced is not in the log (so the fsync is what made the other one durable)", ln is not None and re.search(r"^644 .*f2$", ln or "", re.M) and val(out, "C_CHMOD2") == "0" and val(out, "C_ST2") == "700", str(ln) + out)
@@ -307,6 +340,19 @@ def main():
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS xfsrwmnt" if ok else "FAIL xfsrwmnt")
     return 0 if ok else 1
+
+
+def linux_sh(img, tmp, script):
+    """Run `script` with a COPY of an image FILE mounted by a real Linux on /mnt/t; its output (the mount's messages when that fails)."""
+    img = os.path.realpath(img)
+    assert os.path.isfile(img) and not img.startswith("/dev/") and img.startswith(os.path.realpath(tmp) + os.sep), img
+    cp = img + ".loop"
+    subprocess.run(["cp", "--sparse=always", img, cp], check=True)
+    try:
+        r = linuxtool.mount_run(cp, "xfs", script, writable=True, options="nouuid,noatime")
+    finally:
+        os.unlink(cp)
+    return r.stdout if r.returncode == 0 else r.stdout + r.stderr + r.kernel_log[-600:]
 
 
 def loop_read(img, tmp, names, repair=False):

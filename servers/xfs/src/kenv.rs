@@ -82,6 +82,23 @@ mod imp {
     #[inline]
     pub fn can_noscope() -> bool { mm::slab::nofail::can_scope() }
 
+    /// The kernel's page cache of this mount's files, by inode number. Unbound (before the kernel made the `Serve`, or while
+    /// it is torn down) nothing is cached and nothing is mapped.
+    pub struct Pages(spin::Once<alloc::sync::Weak<dyn core::any::Any + Send + Sync>>);
+    impl Pages {
+        pub const fn new() -> Pages { Pages(spin::Once::new()) }
+        pub fn bind(&self, serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) { self.0.call_once(|| serve); }
+        fn key(&self, ino: u64) -> Option<u64> {
+            let any = self.0.get()?.upgrade()?;
+            let sv = any.downcast_ref::<fscore::serve::Serve>()?;
+            fscore::fast::key_of(fscore::SbId(sv.sb_id()?), ino)
+        }
+        /// Does a mapping hold the file?
+        pub fn mapped(&self, ino: u64) -> bool { self.key(ino).map_or(false, |k| mm::pagecache::users(k) != 0) }
+        /// Forget every cached page: the inode number is about to name another file.
+        pub fn forget(&self, ino: u64) { if let Some(k) = self.key(ino) { mm::pagecache::drop_file(k); } }
+    }
+
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
     pub fn free_bytes() -> usize { mm::buddy::free_pages().saturating_mul(4096) }
@@ -89,6 +106,9 @@ mod imp {
     /// `dev_t` of a character/block special file (Linux encoding).
     #[inline]
     pub fn makedev(major: u32, minor: u32) -> u64 { vfs_server::makedev(major, minor) }
+    /// (major, minor) of a `dev_t`.
+    #[inline]
+    pub fn dev_major_minor(dev: u64) -> (u32, u32) { vfs_server::dev_major_minor(dev) }
 
     /// Console log line (no newline added).
     pub fn log(s: &str) { for b in s.bytes() { unsafe { arch_serial_putc(b); } } }
@@ -146,6 +166,13 @@ mod imp {
     pub fn has_nofail() -> bool { false }
     pub fn nosleep_is_exit() -> bool { false }
     pub fn nosleep_reason() -> &'static str { "no nofail scopes in the module build" }
+    pub struct Pages;
+    impl Pages {
+        pub const fn new() -> Pages { Pages }
+        pub fn bind(&self, _serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {}
+        pub fn mapped(&self, _ino: u64) -> bool { false }
+        pub fn forget(&self, _ino: u64) {}
+    }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
@@ -157,6 +184,8 @@ mod imp {
         let (ma, mi) = (major as u64, minor as u64);
         ((ma & 0xfff) << 8) | (mi & 0xff) | ((mi & !0xff) << 12)
     }
+    /// (major, minor) of a `dev_t` (as `vfs_server::dev_major_minor`).
+    pub fn dev_major_minor(dev: u64) -> (u32, u32) { (((dev >> 8) & 0xfff) as u32, ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32) }
 
     static LINE: spin::Mutex<alloc::string::String> = spin::Mutex::new(alloc::string::String::new());
 

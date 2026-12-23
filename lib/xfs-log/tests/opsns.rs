@@ -339,6 +339,35 @@ fn full_disk() {
     xl.unmount().unwrap();
 }
 
+/// What a mounted server reads between a change and its way home: the target of a new link (in the inode and in
+/// a block) and whether an inode number is in use, before anything was written to the device.
+#[test]
+fn links_and_inode_numbers_are_read_from_the_log() {
+    let _g = GATE.read().unwrap();
+    let Some(b) = base() else { return };
+    let (mut xl, w) = open_xl(&b);
+    let writes = xl.dev.journal.len();
+    for (i, len) in [1usize, 40, 336, 337, 600, 1023].into_iter().enumerate() {
+        let t: Vec<u8> = (0..len).map(|k| b'a' + (k % 26) as u8).collect();
+        let name = format!("l{i}");
+        let ino = symlink(&mut xl, &CFG, w, name.as_bytes(), &t, &CR, nowk(1)).unwrap();
+        assert_eq!(xfs_log::ops_ns::readlink(&xl, ino).unwrap(), t, "target of {len} bytes");
+        assert!(inode_allocated(&xl, ino).unwrap());
+    }
+    assert_eq!(errno(&xfs_log::ops_ns::readlink(&xl, w).unwrap_err()), 22);
+    // enough files for a new inode chunk, then all of them gone again
+    let inos: Vec<u64> = (0..200).map(|i| create_file(&mut xl, &CFG, w, format!("f{i}").as_bytes(), 0o644, &CR, None, nowk(2)).unwrap()).collect();
+    assert!(inos.iter().all(|&i| inode_allocated(&xl, i).unwrap()));
+    for (i, &ino) in inos.iter().enumerate() {
+        assert_eq!(unlink(&mut xl, &CFG, w, format!("f{i}").as_bytes(), nowk(3)).unwrap(), (ino, true));
+        assert!(inode_allocated(&xl, ino).unwrap(), "an unlinked inode stays in use until it is released");
+        release(&mut xl, &CFG, ino).unwrap();
+        assert!(!inode_allocated(&xl, ino).unwrap());
+    }
+    assert!(!inode_allocated(&xl, u64::MAX >> 1).unwrap());
+    eprintln!("log-view reads after {} device writes", xl.dev.journal.len() - writes);
+}
+
 /// Every step committed to disk, then a crash at every write event in all three ways of losing cached writes: a
 /// rename that replaces (a file, an open file, one of several links, a directory from another parent), attributes
 /// from short form to leaf to remote values and back, ACLs and chmod, remote symlinks and their inactivation.
