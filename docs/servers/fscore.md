@@ -36,6 +36,8 @@ Design records with the measurements behind each row are under [`docs/design/`](
 
 `fscore::filemap` is the shared page cache: filesystems implement `AddressSpaceOps` and get `read`, `write`, `mmap` faults, writeback, `fsync`/`msync` errseq reporting and `SEEK_DATA`/`SEEK_HOLE`. A filesystem that sets `FsFeatures::PCREAD` implements no `read_user`; the generic page-cache read serves it (xfs, overlay, FUSE). Writable `MAP_SHARED` mappings of a page-cache file are real shared mappings (a mapping that cannot be shared fails instead of degrading to a private copy), including FUSE. `O_DIRECT` follows Linux's alignment rule on every path. Range operations (`fallocate`, `copy_file_range`, `FICLONE`, `FIEMAP`, `chattr +i/+a`) are implemented once, with per-filesystem hooks.
 
+A page-cache key is 24 bits of superblock id over 40 bits of inode number (`fast::key_of`). Ids are not used again, so after about 16.7 million mounts since boot the files of further mounts have no key: they are read without the cache, writes through the page cache are `EIO` and they cannot be mapped. Older mounts are not affected; a reboot starts from the beginning.
+
 ### Mount API
 
 `fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount` of an fsmount fd, `mount_setattr` and `mount(2)` share one configuration and mount path. Filesystem types live in a registry (`fstype`): a type has a parameter table, flags (`REQUIRES_DEV`, `USERNS_MOUNT`) and a `get_tree`. An unknown type is `ENODEV`. A device or path given with `fsconfig` is resolved and pinned at that moment. The crun pattern (a private procfs or sysfs opened below an fsmount fd, an fsmount moved from another mount namespace) works.
