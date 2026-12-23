@@ -9,7 +9,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use xfs_log::ops_ns::{set_ns_break, NS_BREAK_NO_ACL, NS_BREAK_NO_FREE};
 use xfs_server::{get_tree_ex, host, Knobs};
 
 fn image() -> Option<PathBuf> {
@@ -19,6 +20,16 @@ fn image() -> Option<PathBuf> {
 }
 
 struct Mnt { fs: Arc<dyn Fs>, dev: usize, img: PathBuf }
+
+/// Held for reading by every test, for writing by those that turn on a fault (`set_ns_break` is for the whole process).
+static FAULTS: RwLock<()> = RwLock::new(());
+fn no_faults() -> std::sync::RwLockReadGuard<'static, ()> { FAULTS.read().unwrap_or_else(|e| e.into_inner()) }
+struct Fault(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+impl Fault {
+    fn new() -> Fault { Fault(FAULTS.write().unwrap_or_else(|e| e.into_inner())) }
+    fn set(&self, v: u32) { set_ns_break(v); }
+}
+impl Drop for Fault { fn drop(&mut self) { set_ns_break(0); } }
 
 fn mount() -> Option<Mnt> {
     let img = image()?;
@@ -101,6 +112,7 @@ impl Rng {
 /// The owner of a file says which name it was made for, so every look at it can tell whether it is the right one.
 #[test]
 fn changes_lookups_lists_and_opens_at_once() {
+    let _g = no_faults();
     let Some(m) = mount() else { return };
     let fs = &*m.fs;
     const CHANGERS: usize = 4;
@@ -115,12 +127,16 @@ fn changes_lookups_lists_and_opens_at_once() {
     let name = |t: usize, k: usize| format!("f{t}_{k}");
     let stop = AtomicBool::new(false);
     let (seen, held, stale) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    // on a busy machine the readers may hardly run in that time: the changes go on until they have seen enough
+    let enough = || seen.load(Ordering::Relaxed) > 200 && held.load(Ordering::Relaxed) > 100;
+    let enough = &enough;
     std::thread::scope(|s| {
         let changers: Vec<_> = (0..CHANGERS).map(|t| s.spawn(move || {
             // each thread changes its own names, so it knows what must work; the directories are everybody's
             let mut r = Rng(0x9e37 + t as u64);
             let mut at: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); FILES];
-            for _ in 0..rounds {
+            for i in 0..rounds * 40 {
+                if i >= rounds && enough() { break; }
                 let k = r.next(FILES);
                 let (n, d) = (name(t, k), r.next(3));
                 let has: Vec<usize> = at[k].iter().copied().collect();
@@ -236,6 +252,7 @@ fn changes_lookups_lists_and_opens_at_once() {
 /// `rm -r` of a directory that is large at first: every entry is met although the directory changes its form on the way.
 #[test]
 fn remove_what_is_listed() {
+    let _g = no_faults();
     let Some(m) = mount() else { return };
     let fs = &*m.fs;
     let d = mkdir(fs, fs.root(), "d");
@@ -263,6 +280,7 @@ fn remove_what_is_listed() {
 /// A change made while the log is forced is in the log after the time an unsynced change may wait.
 #[test]
 fn a_change_beside_a_sync_reaches_the_log() {
+    let _g = no_faults();
     let Some(m) = mount() else { return };
     let fs = &*m.fs;
     let f = touch(fs, fs.root(), "f", 1).unwrap();
@@ -284,6 +302,7 @@ fn a_change_beside_a_sync_reaches_the_log() {
 /// An unlinked file lives as long as it is open, and its number is another file only for those who come later.
 #[test]
 fn unlinked_and_open() {
+    let _g = no_faults();
     let Some(m) = mount() else { return };
     let fs = &*m.fs;
     let f = touch(fs, fs.root(), "f", 5).unwrap();
@@ -304,4 +323,55 @@ fn unlinked_and_open() {
     if g.ino == f.ino { assert!(g.gen != f.gen && fs.pin_inode(f.ino, f.gen) == Err(ESTALE) && fs.pin_inode(g.ino, Gen(g.gen.0)) == Ok(true)); fs.unpin_inode(g.ino); }
     fs.finish().unwrap();
     end(m);
+}
+
+/// An unlinked inode that cannot be freed is not forgotten, whoever unlinked it.
+#[test]
+fn what_cannot_be_freed_is_tried_again() {
+    let fault = Fault::new();
+    let Some(m) = mount() else { return };
+    let fs = &*m.fs;
+    touch(fs, fs.root(), "f", 5).unwrap();
+    fault.set(NS_BREAK_NO_FREE);
+    fs.unlink(fs.root(), b"f", false, &cx(0)).unwrap();
+    assert_eq!(fs.finish().map_err(|e| e.0), Err(fscore::EBUSY.0));
+    fault.set(0);
+    fs.finish().unwrap();
+    // a creation that fails at its last step and cannot take the inode back
+    for (name, node) in [("g", NewNode::Reg), ("h", NewNode::Dir)] {
+        fault.set(NS_BREAK_NO_ACL);
+        assert!(fs.create(fs.root(), name.as_bytes(), node, 0o755, &cx(0)).is_err());
+        assert_eq!(fs.lookup(fs.root(), name.as_bytes(), &cx(0)).map(|_| ()).map_err(|e| e.0), Err(ENOENT.0));
+        assert_eq!(fs.finish().map_err(|e| e.0), Err(fscore::EBUSY.0), "{name}: nobody knows of the inode");
+        fault.set(0);
+        fs.finish().unwrap();
+    }
+    assert_eq!(host::sections(), 0);
+    end(m);
+}
+
+/// The log of a mount that ends with an unlinked inode left is not marked clean, and holds every change.
+#[test]
+fn an_inode_left_at_the_end_keeps_the_log_dirty() {
+    let fault = Fault::new();
+    for left in [false, true] {
+        let Some(m) = mount() else { return };
+        touch(&*m.fs, m.fs.root(), "f", 5).unwrap();
+        touch(&*m.fs, m.fs.root(), "g", 6).unwrap();
+        fault.set(if left { NS_BREAK_NO_FREE } else { 0 });
+        m.fs.unlink(m.fs.root(), b"f", false, &cx(0)).unwrap();
+        m.fs.shutdown();
+        fault.set(0);
+        assert_eq!(host::sections(), 0);
+        drop(m.fs);
+        let out = std::env::temp_dir().join(format!("xfsnames-{}-{}.img", std::process::id(), m.dev));
+        assert!(std::process::Command::new("cp").args(["--sparse=always", "--no-preserve=mode"]).arg(&m.img).arg(&out).status().unwrap().success());
+        host::save(m.dev, &File::options().write(true).open(&out).unwrap()).unwrap();
+        let open = |k: Knobs| get_tree_ex(host::add_disk(File::open(&out).unwrap()), true, k);
+        assert_eq!(open(Knobs { refuse_dirty: true, ..Knobs::DEFAULT }).is_err(), left);
+        let ro = open(Knobs::DEFAULT).unwrap_or_else(|e| panic!("mount: {e}"));
+        let names: Vec<_> = list(&*ro.fs, ro.fs.root(), 9).into_iter().map(|x| x.0).collect();
+        assert!(names.contains(&b"g".to_vec()) && !names.contains(&b"f".to_vec()));
+        std::fs::remove_file(out).unwrap();
+    }
 }

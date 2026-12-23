@@ -20,8 +20,9 @@ const CFG: NsCfg = NsCfg { read_only: false };
 /// Directory snapshots kept. Only of the forms below the node form, which end near 500 entries; a larger directory is never copied
 /// as a whole, its names are looked up in the log writer's blocks.
 const DIRS_MAX: usize = 64;
-/// Data blocks of a large directory listed in one hold of the mutex.
-const SCAN_BLOCKS: usize = 8;
+/// Data blocks of a large directory listed in one hold of the mutex: the list of their names (up to 504) fits in one block of the
+/// pool (32 KiB).
+const SCAN_BLOCKS: usize = 2;
 /// A readdir cookie that is a place in a large directory (`Dir::scan`), not a listing and an index.
 const PLACE: u64 = 1 << 62;
 /// Listings in progress kept per mount and per directory.
@@ -78,6 +79,8 @@ impl Names {
             reap_logged: core::sync::atomic::AtomicBool::new(false),
         })
     }
+    /// No unlinked inode waits to be freed or is being freed.
+    pub(crate) fn none_unlinked(&self) -> bool { let l = self.life.lock(); l.orphans.is_empty() && l.freeing.is_empty() }
     /// Something was changed that is not in the log yet.
     pub(crate) fn note_change(&self) { let _ = self.age.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed); }
     fn dir_get(&self, dir: u64) -> Option<Arc<Snap>> { self.dirs.lock().iter().find(|e| e.0 == dir).map(|e| e.1.clone()) }
@@ -284,7 +287,9 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
         l.orphans.insert(ino);
         return;
     }
+    let mut ran = false;
     let r = rw.with(|xl| {
+        ran = true;
         // the end of the mount took it over and freed it
         if !n.life.lock().freeing.contains(&ino) { return Ok(()); }
         n.gen.fetch_add(1, Ordering::AcqRel);
@@ -302,16 +307,16 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
         r
     });
     let Err(err) = r else { return };
-    // (it may not have come to the change at all)
-    let mut l = n.life.lock();
-    if l.freeing.remove(&ino) { l.orphans.insert(ino); }
-    drop(l);
+    if !ran {
+        let mut l = n.life.lock();
+        if l.freeing.remove(&ino) { l.orphans.insert(ino); }
+    }
     if err != ENOMEM && err != EAGAIN && !n.reap_logged.swap(true, Ordering::Relaxed) {
         kenv::log("[XFS] an unlinked inode could not be freed, trying again later\n");
     }
 }
 
-/// Free every unlinked inode nothing holds any more. True: none is left.
+/// Free every unlinked inode nothing holds any more. True: none is left, and no other task is just freeing one.
 pub(crate) fn reap_all(m: &XMount, rw: &rw::Rw, end: bool) -> bool {
     let list: Vec<u64> = {
         let mut l = rw.names.life.lock();
@@ -320,7 +325,7 @@ pub(crate) fn reap_all(m: &XMount, rw: &rw::Rw, end: bool) -> bool {
         l.orphans.iter().copied().collect()
     };
     for ino in list { reap(m, rw, ino, end); }
-    rw.names.life.lock().orphans.is_empty()
+    rw.names.none_unlinked()
 }
 
 /// The periodic flusher's round.
@@ -334,6 +339,8 @@ pub(crate) fn tick(m: &XMount, rw: &rw::Rw) -> R<()> {
 
 /// Everything changed so far goes to the log, durably.
 pub(crate) fn force(rw: &rw::Rw) -> R<()> {
+    // (a task killed in between would leave changes nobody writes when their time is over)
+    let _whole = kenv::Finish::new();
     let a = rw.names.age.swap(0, Ordering::AcqRel);
     let r = rw.force().map_err(e);
     if r.is_err() && a != 0 { rw.names.note_change(); }
@@ -350,6 +357,7 @@ fn change<T>(m: &XMount, rw: &rw::Rw, dirs: &[u64], ino: Option<u64>, f: impl Fn
         for &d in dirs { m.cache_forget(d); n.dir_forget(d); }
         if let Some(i) = ino { m.cache_forget(i); }
         let r = f(xl);
+        if let Some(i) = xl.unfreed.take() { n.life.lock().orphans.insert(i); }
         // `f` may have read a directory into a snapshot before it changed it
         for &d in dirs { n.dir_forget(d); }
         rw.publish(xl);

@@ -41,6 +41,10 @@ static NS_BREAK: AtomicU32 = AtomicU32::new(0);
 pub const NS_BREAK_SKIP_UNLINKED: u32 = 1;
 /// The link-count limit of mkdir is checked after the directory exists.
 pub const NS_BREAK_LATE_REFUSAL: u32 = 2;
+/// Not a broken variant but a fault: an unlinked inode cannot be freed.
+pub const NS_BREAK_NO_FREE: u32 = 3;
+/// The same, and the ACLs of a new inode find no space.
+pub const NS_BREAK_NO_ACL: u32 = 4;
 pub fn ns_break() -> u32 {
     NS_BREAK.load(Ordering::Relaxed)
 }
@@ -458,6 +462,9 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
     }
     // the ACLs, as Linux does it, in transactions of their own after the inode exists
     let r = (|| -> Result<()> {
+        if ns_break() == NS_BREAK_NO_ACL {
+            return Err(LogError::NoSpace);
+        }
         if let Some(acl) = &acls.1 {
             attr_set(xl, ino, NS_ROOT, ACL_ACCESS_ATTR, &acl_to_disk(acl), SetMode::Any, now)?;
         }
@@ -467,22 +474,21 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
         Ok(())
     })();
     if let Err(e) = r {
-        // undo: the name goes, the inode is freed
-        if tmp {
-            let _ = inactivate_tmp(xl, ino);
-        } else if is_dir {
-            if rmdir(xl, cfg, dp, name, now).is_ok() {
-                let _ = inactivate(xl, ino);
-            }
-        } else if unlink(xl, cfg, dp, name, now).is_ok() {
-            let _ = inactivate(xl, ino);
+        // undo: the name goes, the inode is freed (when that fails too, it is the caller's to free)
+        let gone = tmp || if is_dir { rmdir(xl, cfg, dp, name, now).is_ok() } else { unlink(xl, cfg, dp, name, now).is_ok() };
+        if gone && free(xl, ino).is_err() {
+            xl.unfreed = Some(ino);
         }
         return Err(e);
     }
     Ok(ino)
 }
 
-fn inactivate_tmp<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+/// Free an unlinked inode.
+fn free<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+    if matches!(ns_break(), NS_BREAK_NO_FREE | NS_BREAK_NO_ACL) {
+        return Err(LogError::NoMemory);
+    }
     inactivate(xl, ino)
 }
 
@@ -778,7 +784,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
 /// The last close of an unlinked inode: free its blocks and the inode.
 pub fn release<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64) -> Result<()> {
     ro(cfg)?;
-    inactivate(xl, ino)
+    free(xl, ino)
 }
 
 /// Free every inode on the unlinked lists of the AGIs (what Linux does at mount): the files that

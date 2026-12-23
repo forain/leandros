@@ -167,7 +167,8 @@ impl fscore::SuperOps for XfsFs {
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
     fn shutdown(&self) {
         if let Some(rw) = &self.m.rw {
-            names::reap_all(&self.m, rw, true);
+            let _whole = kenv::Finish::new();
+            names::reap_all(&self.m, rw, true); // what is left keeps the log dirty (`rw::end`)
             rw::end(rw);
         }
     }

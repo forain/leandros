@@ -211,17 +211,24 @@ impl Rw {
 
 /// End of the mount (umount): the clean unmount record, or the log as it is after a shutdown. Drops the log writer, which
 /// lifts the fence. Idempotent.
+/// An unlinked inode that could not be freed leaves the log dirty too, with every change in it: the recovery frees the inode, but
+/// after a clean unmount nobody would look for it.
 pub(crate) fn end(rw: &Rw) {
+    let _whole = kenv::Finish::new();
     // Taken out under the scope, and the end runs inside it too: it writes the log and allocates like any transaction.
     let _ = rw.locked_mode(false, true, |g| end_locked(rw, g.take()));
 }
 
 fn end_locked(rw: &Rw, taken: Option<XLog<KDev>>) {
     let Some(mut xl) = taken else { return };
-    let ended = if xl.tx_count() == 0 && !xl.is_shutdown() { xfs_log::rwgate::Ended::Clean } else { xfs_log::rwgate::end_mount(&mut xl) };
+    let ended = if !rw.names.none_unlinked() {
+        kenv::log("[XFS] an unlinked inode could not be freed\n");
+        if !xl.is_shutdown() { let _ = xl.log_force().and_then(|_| xl.dev.flush()); }
+        xfs_log::rwgate::Ended::Dirty
+    } else if xl.tx_count() == 0 && !xl.is_shutdown() { xfs_log::rwgate::Ended::Clean } else { xfs_log::rwgate::end_mount(&mut xl) };
     match ended {
         xfs_log::rwgate::Ended::Clean => kenv::log("[XFS] read-write mount ended, log clean\n"),
-        xfs_log::rwgate::Ended::Dirty => kenv::log("[XFS] read-write mount ended with the log DIRTY (shutdown or failed unmount): the next mount replays it\n"),
+        xfs_log::rwgate::Ended::Dirty => kenv::log("[XFS] read-write mount ended with the log DIRTY (shutdown, failed unmount or an inode left): the next mount replays it\n"),
     }
     drop(xl);
     kenv::log("[XFS] nofail pool: largest hold ");

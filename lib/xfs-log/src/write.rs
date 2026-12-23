@@ -419,6 +419,8 @@ pub struct XLog<D: LogDev> {
     pub wr_break: u32,
     /// Tests: deliberately broken variants of the attribute writer (`ATTR_BREAK_*` bits), see `attr.rs`.
     pub attr_brk: u32,
+    /// An unlinked inode that a failed creation could not free again: whoever called takes it from here and frees it later.
+    pub unfreed: Option<u64>,
 }
 
 /// `attr_brk`: the attribute fork of an inode is never logged (only the core).
@@ -624,6 +626,7 @@ impl<D: LogDev> XLog<D> {
             dir_break: 0,
             wr_break: 0,
             attr_brk: 0,
+            unfreed: None,
         })
     }
 
