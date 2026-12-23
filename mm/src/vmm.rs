@@ -4641,9 +4641,6 @@ impl AddressSpace {
         unsafe { crate::paging::count_user_page_tables(self.page_table_root, from, 128) }
     }
 
-    /// The table changed its shape (see `shape`).
-    pub(crate) fn note_shape(&mut self) { self.shape += 1; }
-
     /// Fill `a` with the lowest VMAs that end above `from`, in address order.
     fn vmas_ahead(&self, from: usize, a: &mut VmaAhead) {
         let mut it = self.index.iter_from(from);
