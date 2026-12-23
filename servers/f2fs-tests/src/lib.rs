@@ -20,6 +20,17 @@ mod trim_tests {
     use std::collections::BTreeMap;
 
     const A: Area = Area { main: 1000, segs: 100, bps: 512 };
+
+    #[test]
+    fn marked_blocks_are_counted_once() {
+        let mut m = BTreeMap::new();
+        mark(A, &mut m, 1000 + 500, 20); // over a segment's end
+        assert_eq!((m.len(), count(&m)), (2, 20));
+        mark(A, &mut m, 1000 + 510, 20);
+        assert_eq!(count(&m), 30);
+        mark(A, &mut m, 990, 10); // in front of the main area
+        assert_eq!(count(&m), 30);
+    }
     const ALL: (u64, u64) = (0, u64::MAX);
     const FREE: [u64; 8] = [0; 8];
 

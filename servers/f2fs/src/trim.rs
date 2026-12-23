@@ -8,7 +8,8 @@
 //! allocated, let alone written, while a discard for it is on its way. One FITRIM at a time on a volume; an unmount
 //! waits for the batch in flight (`MountState::trim_lock`), so a later mount cannot meet a late discard either.
 //! A discard that fails may only have timed out and still be carried out later: its blocks stay out of the allocator's
-//! reach until the next boot (`trim_lost`).
+//! reach until the next boot (`trim_lost`), and `statfs` does not count them as free. Only the blocks of the command that
+//! failed: those before it were done, those after it never sent.
 //! A segment whose SIT block cannot be read is not free, it is unknown: the FITRIM ends with EIO and discards nothing of
 //! that batch.
 
@@ -107,17 +108,27 @@ pub(crate) fn fitrim(port: u32, pid: u32, user: usize) -> i64 {
         let mut lost = None;
         for &(at, blks) in runs.iter() {
             use drivers::blockdev::{BlkErr, RawWriteErr};
-            match drivers::blkdev::raw_discard(dev, at as u64 * bs, blks as u64 * bs, &|_, _| true) {
+            let sent = core::cell::Cell::new((0u64, 0u64));
+            match drivers::blkdev::raw_discard(dev, at as u64 * bs, blks as u64 * bs, &|o, n| { sent.set((o, n)); true }) {
                 Ok(()) => done += blks as u64 * bs,
                 Err(RawWriteErr::Io(BlkErr::Unsupported)) => { rc = -95; break; }
                 Err(RawWriteErr::ReadOnly) => { rc = -30; break; }
-                Err(RawWriteErr::Io(_)) => { rc = -5; lost = Some((at, blks)); break; }
+                Err(RawWriteErr::Io(_)) => {
+                    rc = -5;
+                    let (o, n) = sent.get(); // of the last command, in bytes of the volume
+                    lost = Some(((o / bs) as u32, ((o + n).div_ceil(bs) - o / bs) as u32));
+                    break;
+                }
                 Err(_) => { rc = -5; break; }
             }
         }
         if !runs.is_empty() {
             let _ = with_mount(port, |ms| {
-                if let Some((at, n)) = lost { let a = area(ms); trim_scan::mark(a, &mut ms.trim_lost, at, n); }
+                if let Some((at, n)) = lost {
+                    let a = area(ms);
+                    trim_scan::mark(a, &mut ms.trim_lost, at, n);
+                    ms.trim_lost_n = trim_scan::count(&ms.trim_lost);
+                }
                 ms.trim_hold.clear();
             });
         }

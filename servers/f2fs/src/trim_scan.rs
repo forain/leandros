@@ -71,6 +71,9 @@ pub(crate) fn collect(a: Area, mut seg: u32, (lo, hi): (u64, u64), min: u32, tak
     Some(Next { seg, end: seg >= a.segs })
 }
 
+/// How many blocks a map names.
+pub(crate) fn count(m: &BTreeMap<u32, SegMap>) -> u64 { m.values().flatten().map(|w| w.count_ones() as u64).sum() }
+
 /// Add the blocks `[at, at + n)` of the volume to the map by segment `m`.
 pub(crate) fn mark(a: Area, m: &mut BTreeMap<u32, SegMap>, at: u32, n: u32) {
     for b in at as u64..at as u64 + n as u64 {

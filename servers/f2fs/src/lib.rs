@@ -1879,6 +1879,8 @@ struct MountState {
     trim_hold: trim::SegMaps,
     /// Free blocks whose discard failed, perhaps only by a timeout: never allocated again before the next boot.
     trim_lost: trim::SegMaps,
+    /// How many blocks that is.
+    trim_lost_n: u64,
     /// Held by a running FITRIM; an unmount takes it after setting `unmounting`.
     trim_lock: trim::Lock,
     /// The allocator ran out of space this run while protected blocks
@@ -6595,8 +6597,8 @@ fn data_addr(a: u32) -> u32 { if a == NEW_ADDR { 0 } else { a } }
 
 /// What the allocator can fill: the overprovision and the lx reserve never hold user data.
 fn user_block_cap(ms: &MountState) -> u64 {
-    (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
-        * ms.sb.blocks_per_seg as u64
+    ((ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
+        * ms.sb.blocks_per_seg as u64).saturating_sub(ms.trim_lost_n)
 }
 
 /// Release `n` reservations. Releasing more than are counted proves the count wrong (`resv_bad`).
@@ -9487,7 +9489,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).prot_pending).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).prot_inflight).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).trim_hold).write(alloc::collections::BTreeMap::new());
-        core::ptr::addr_of_mut!((*p).trim_lost).write(trim::lost_take(dev_idx));
+        let lost = trim::lost_take(dev_idx);
+        core::ptr::addr_of_mut!((*p).trim_lost_n).write(trim_scan::count(&lost));
+        core::ptr::addr_of_mut!((*p).trim_lost).write(lost);
         core::ptr::addr_of_mut!((*p).trim_lock).write(alloc::sync::Arc::new(sched::ksync::KMutex::new(())));
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dio_ino).write(None);
