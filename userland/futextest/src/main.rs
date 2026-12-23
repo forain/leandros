@@ -409,7 +409,8 @@ fn pi_handoff_round(settle_ms: u64, bit_only: bool) -> (bool, String) {
 }
 
 /// LOCK_PI on a word that still names a TID that has exited must be ESRCH
-/// (strictness of the re-check that tolerates a word that moved on).
+/// (strictness of the re-check that tolerates a word that moved on). FUTEX_WAITERS
+/// is set by then, as on Linux, and a second try gets the same answer.
 fn pi_dead_owner() -> bool {
     static W: AtomicU32 = AtomicU32::new(0);
     static DEAD: AtomicU32 = AtomicU32::new(0);
@@ -418,8 +419,10 @@ fn pi_dead_owner() -> bool {
     W.store(dead, SeqCst);
     let r = futex(&W, FUTEX_LOCK_PI | FUTEX_PRIVATE, 0, core::ptr::null(), 0);
     let after = W.load(SeqCst);
-    let ok = r == -3 && after == dead;
-    report("pi_dead_owner", ok, format!("dead tid {} lock={} (want -3) word_after={:#x}", dead, r, after))
+    let again = futex(&W, FUTEX_LOCK_PI | FUTEX_PRIVATE, 0, core::ptr::null(), 0);
+    let want = dead | 0x8000_0000;
+    let ok = r == -3 && after == want && again == -3 && W.load(SeqCst) == want;
+    report("pi_dead_owner", ok, format!("dead tid {} lock={} again={} (want -3) word_after={:#x}", dead, r, again, after))
 }
 
 fn pi_handoff() -> bool {

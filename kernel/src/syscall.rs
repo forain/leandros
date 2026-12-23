@@ -6581,19 +6581,17 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
         if !sched::futex_owner_alive(owner_k) {
             // The word was loaded before the lookup: the owner may have
             // unlocked and exited in between. ESRCH only if the word still
-            // names the dead owner (Linux); otherwise re-evaluate. Each
-            // retry needs another thread to have changed the word, so the
-            // loop progresses with them and cannot spin on a stable word.
-            match ua::load_user_u32(uaddr) {
-                Some(w2) if w2 != w => continue,
-                Some(_) => {}
-                None => return -14,
-            }
+            // names the dead owner, and with FUTEX_WAITERS set in it (Linux);
+            // otherwise re-evaluate. Each retry needs another thread to have
+            // changed the word, so the loop progresses with them and cannot
+            // spin on a stable word.
+            let marked = w | FUTEX_WAITERS;
+            match cas(w, marked) { Ok(true) => {}, Ok(false) => continue, Err(e) => return e }
             // It died with waiters: one of them, or we, get the lock from it
             // (Linux: exit_pi_state_list). Without any it is ESRCH.
             if !queued && !sched::futex_pi_queued(uaddr, private, ktid) { return -3; }
             let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
-            match cas(w, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
+            match cas(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
         // Held: make the owner's unlock come to the kernel, then park
         // expecting exactly that word. FUTEX_WAITERS goes in BEFORE any
@@ -6630,8 +6628,8 @@ fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 { return Ok(false); }
         if !sched::futex_owner_alive(sched::pidns::from_cur(owner)?) {
-            // As in futex_lock_pi: only if the word still names it.
-            if ua::load_user_u32(uaddr).ok_or(-14isize)? == w { return Err(-3); }
+            // As in futex_lock_pi: only if the word still names it, and marked.
+            if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Err(-3); }
             continue;
         }
         if w & FUTEX_WAITERS != 0 { return Ok(true); }
