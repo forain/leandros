@@ -496,3 +496,26 @@ pub fn fsck(img: &[u8], exfat: bool, dir: &Path) {
     let (rc, out) = run_rc(c.arg(&p));
     assert_eq!(rc, 0, "{}", out);
 }
+
+/// The image after a power cut: everything up to the last flush before `at`, and some sectors of what followed.
+/// A request that begins in `whole` lands as a whole or not at all.
+pub fn cut(base: &[u8], log: &[Ev], at: usize, ss: usize, r: &mut Rng, mode: u64, whole: &std::ops::Range<u64>) -> Vec<u8> {
+    let mut img = base.to_vec();
+    let last = log[..at].iter().rposition(|e| matches!(e, Ev::Flush)).unwrap_or(0);
+    for (i, e) in log[..at].iter().enumerate() {
+        let Ev::Write(off, d) = e else { continue };
+        let unit = if whole.contains(off) { d.len() } else { ss };
+        for (k, s) in d.chunks(unit).enumerate() {
+            let keep = i < last || match mode {
+                0 => true,
+                1 => i + 1 < at || k == 0,
+                _ => r.below(2) == 0,
+            };
+            if keep {
+                let o = *off as usize + k * unit;
+                img[o..o + s.len()].copy_from_slice(s);
+            }
+        }
+    }
+    img
+}

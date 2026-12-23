@@ -338,18 +338,27 @@ impl FatRw {
         }
     }
 
-    /// Fill the part of a file that reads as zeros but is not on the device yet, so that its size can be stored.
+    /// One step of filling the part of a file that reads as zeros but is not on the device yet, up to `upto` or the file's size.
+    /// True: there is more to do. Caller holds `wb`, and lets go of it before the next step: a gap can be gigabytes long.
+    fn fill_step(&self, ino: u64, upto: Option<u64>) -> R<bool> {
+        let more = self.with(false, |st| {
+            let to = match upto {
+                Some(u) => u,
+                None => st.fs.size(ino)?,
+            };
+            st.fs.fill_gap(ino, to, GAP_STEP)
+        })?;
+        match more {
+            Err(Error::NotFound) => Ok(false),
+            r => r.map_err(wb_errno),
+        }
+    }
+    /// Fill the whole gap, so that the file's size can be stored.
     fn settle(&self, ino: u64) -> R<()> {
         loop {
             let _wb = self.wb.lock();
-            let more = self.with(false, |st| {
-                let size = st.fs.size(ino)?;
-                st.fs.fill_gap(ino, size, GAP_STEP)
-            })?;
-            match more {
-                Ok(true) => {}
-                Ok(false) | Err(Error::NotFound) => return Ok(()),
-                Err(e) => return Err(wb_errno(e)),
+            if !self.fill_step(ino, None)? {
+                return Ok(());
             }
         }
     }
@@ -446,7 +455,7 @@ impl FatRw {
         }
     }
 
-    /// Copy the pages `run` (adjacent) into the bounce buffer and write them.
+    /// Copy the pages `run` (adjacent) into the bounce buffer and write them. There is no gap below them (`fill_step`).
     fn write_run(&self, ino: u64, run: &[DirtyPage], bounce: &mut [u8]) -> R<()> {
         let Some(first) = run.first() else { return Ok(()) };
         let off = first.pgoff * 4096;
@@ -468,7 +477,6 @@ impl FatRw {
                 if st.fs.is_unlinked(ino) && st.fs.size(ino).is_err() {
                     return Ok(None); // the file is gone, its pages too
                 }
-                while st.fs.fill_gap(ino, off, GAP_STEP)? {}
                 st.fs.map(ino, off + done as u64, (full - done) as u64, true, &mut seg).map(Some)
             })?;
             let n = match r.map_err(wb_errno)? {
@@ -771,8 +779,14 @@ impl fscore::AddressSpaceOps for FatRw {
         while i < pages.len() {
             // Pages that left the cache while this call waited belong to a file that was removed or cut.
             let live = |p: &DirtyPage| kenv::still_dirty(key, p.pgoff, p.frame_va);
-            if !pages.get(i).is_some_and(live) {
+            let Some(first) = pages.get(i).filter(|p| live(p)) else {
                 i += 1;
+                continue;
+            };
+            if self.fill_step(ino.0, Some(first.pgoff * 4096))? {
+                // others get their turn between two steps; the pages are looked at again then
+                drop(b);
+                b = self.wb.lock();
                 continue;
             }
             let mut j = i + 1;

@@ -314,27 +314,6 @@ fn full_disk() {
     }
 }
 
-/// The image after a power cut: everything up to the last flush before `at`, and some sectors of what followed.
-fn cut(base: &[u8], log: &[Ev], at: usize, ss: usize, r: &mut Rng, mode: u64) -> Vec<u8> {
-    let mut img = base.to_vec();
-    let last = log[..at].iter().rposition(|e| matches!(e, Ev::Flush)).unwrap_or(0);
-    for (i, e) in log[..at].iter().enumerate() {
-        let Ev::Write(off, d) = e else { continue };
-        for (k, s) in d.chunks(ss).enumerate() {
-            let keep = i < last || match mode {
-                0 => true,
-                1 => i + 1 < at || k == 0,
-                _ => r.below(2) == 0,
-            };
-            if keep {
-                let o = *off as usize + k * ss;
-                img[o..o + s.len()].copy_from_slice(s);
-            }
-        }
-    }
-    img
-}
-
 #[test]
 fn power_cuts_never_damage_other_files() {
     let mut cuts = 0;
@@ -366,7 +345,7 @@ fn power_cuts_never_damage_other_files() {
             for at in (0..=n).step_by(every) {
                 for mode in 0..4 {
                     let s = v.dev.0.borrow();
-                    let img = cut(&base, &s.log, at, ss, &mut r, mode);
+                    let img = cut(&base, &s.log, at, ss, &mut r, mode, &(0..0));
                     drop(s);
                     cuts += 1;
                     let ctx = format!("{} seed {} cut {}/{} mode {}", tag, seed, at, n, mode);
@@ -386,7 +365,7 @@ fn power_cuts_never_damage_other_files() {
             }
             // after the sync everything is there
             let s = v.dev.0.borrow();
-            let img = cut(&base, &s.log, n, ss, &mut r, 2);
+            let img = cut(&base, &s.log, n, ss, &mut r, 2, &(0..0));
             let t = parse(&img, x).unwrap();
             assert!(t == m, "{} seed {}: {}", tag, seed, diff_trees(&m, &t));
         }

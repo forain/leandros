@@ -111,9 +111,12 @@ impl<D: BlockDevMut> Staged<D> {
             for p in l.iter() {
                 if let Some(s) = st.secs.get_mut(&(p.off / self.ss as u64)) {
                     put(&mut s.cur, (p.off % self.ss as u64) as usize, &p.data);
+                    s.touched = true;
                 }
             }
         }
+        // A sector without a change left may lie in a cluster the undone operation had taken: its next owner writes past the copy.
+        st.secs.retain(|_, s| core::mem::take(&mut s.touched));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -122,9 +125,10 @@ impl<D: BlockDevMut> Staged<D> {
     pub fn phase_empty(&self, phase: usize) -> bool {
         self.st.borrow().log.get(phase).map_or(true, |l| l.is_empty())
     }
-    /// Memory held by the sector copies, in bytes.
+    /// Memory held by the sector copies and the logs, in bytes.
     pub fn held(&self) -> usize {
-        self.st.borrow().secs.len() * 2 * self.ss
+        let st = self.st.borrow();
+        st.secs.len() * 2 * self.ss + st.log.iter().map(|l| l.len()).sum::<usize>() * core::mem::size_of::<Slot>()
     }
 
     /// Write the changes of `phase` to the device, adjacent sectors in one request (`io` = scratch space, at least a sector).
@@ -196,5 +200,49 @@ impl<D: BlockDev> BlockDev for Staged<D> {
             buf.get_mut((a - off) as usize..(b - off) as usize).ok_or(Error::Io)?.copy_from_slice(src);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Mem(RefCell<Vec<u8>>);
+    impl BlockDev for Mem {
+        fn len_bytes(&self) -> u64 {
+            self.0.borrow().len() as u64
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+            buf.copy_from_slice(&self.0.borrow()[off as usize..off as usize + buf.len()]);
+            Ok(())
+        }
+    }
+    impl BlockDevMut for Mem {
+        fn write_at(&self, off: u64, buf: &[u8]) -> Result<()> {
+            self.0.borrow_mut()[off as usize..off as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn an_undone_change_leaves_no_copy() {
+        let s = Staged::new(Mem(RefCell::new(alloc::vec![0; 2048])));
+        s.slot(P_DEL, 0, &[1; 32]).unwrap();
+        let m = s.mark();
+        s.slot(P_ENTRY, 32, &[2; 32]).unwrap();
+        s.slot(P_ENTRY, 1024, &[3; 32]).unwrap();
+        s.rollback(m);
+        s.raw().write_at(1024, &[9; 512]).unwrap();
+        let mut b = [0u8; 32];
+        s.read_at(1024, &mut b).unwrap();
+        assert_eq!(b, [9; 32]);
+        s.read_at(0, &mut b).unwrap();
+        assert_eq!(b, [1; 32]);
+        s.read_at(32, &mut b).unwrap();
+        assert_eq!(b, [0; 32]);
+        s.write_phase(P_DEL, &mut [0; 512]).unwrap();
+        s.clear();
+        assert_eq!((s.raw().0.borrow()[0], s.raw().0.borrow()[32], s.raw().0.borrow()[1024]), (1, 0, 9));
     }
 }
