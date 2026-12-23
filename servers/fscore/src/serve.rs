@@ -1184,7 +1184,7 @@ impl Serve {
     }
 
     /// The access ACL of `ino`. No ACL (ENODATA / unsupported / empty) is `None` and the mode bits
-    /// decide; an ACL that exists but cannot be read or decoded fails the call with EIO rather
+    /// decide; an ACL that exists but cannot be read or decoded fails the call, with EIO, rather
     /// than silently falling back to (more permissive) mode bits.
     fn load_acl(&self, ino: u64, attr: &Attr) -> R<Option<Arc<Vec<u8>>>> {
         if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK || attr.attributes & ATTR_NO_ACL != 0 { return Ok(None); }
@@ -1193,6 +1193,8 @@ impl Serve {
             Ok(_) if !out.is_empty() => Ok(Some(Arc::new(out))),
             Ok(_) => Ok(None),
             Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(None),
+            // A path that leads through more overlays than may follow each other: the file system has no fault.
+            Err(e) if e == ELOOP => Err(e),
             Err(_) => Err(EIO),
         }
     }
