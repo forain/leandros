@@ -2304,6 +2304,20 @@ pub fn kbd_wake_tags() -> u64 {
     tags
 }
 
+/// Drop VT `n`'s keystrokes that have not reached the line discipline: part of
+/// a hangup. Called with the pty pool locked; nothing takes that under `KBD`.
+pub(crate) fn drop_keys(n: usize) {
+    if n < 1 || n > VT_COUNT { return; }
+    let f = unsafe { arch_interrupt_save() };
+    {
+        let mut q = KBD.lock();
+        q[n - 1].r = 0;
+        q[n - 1].n = 0;
+        KBD_PENDING.fetch_and(!(1 << (n - 1)), Ordering::AcqRel);
+    }
+    unsafe { arch_interrupt_restore(f) };
+}
+
 /// Run VT `n`'s queued keystrokes through its line discipline. Task context.
 pub fn pump_input(n: usize) {
     if n < 2 || n > VT_COUNT { return; }

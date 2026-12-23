@@ -31,6 +31,9 @@ const TCSETSF: usize = 0x5404;
 const TIOCGPTN: usize = 0x8004_5430;
 const ECHO:    u32   = 0x0008;
 
+const EINTR: i32 = 4;
+const EAGAIN: i32 = 11;
+
 const MAX_ATTEMPTS: u32 = 3;
 
 struct UserRec {
@@ -91,22 +94,25 @@ unsafe fn fail_delay() {
 
 /// Read a line from fd 0, optionally echoing typed characters. Handles
 /// backspace/DEL. Stops at '\n'/'\r' (not included in the returned length).
+/// Exits at EOF or a read error: nobody can answer any more, and init starts
+/// the next login (on a terminal that was hung up, a working one).
 unsafe fn read_line(buf: &mut [u8], echo: bool) -> usize {
     let mut len = 0;
     loop {
         let mut ch = [0u8; 1];
         let n = read(STDIN_FILENO, ch.as_mut_ptr(), 1);
-        if n == 0 {
-            // EOF on a scripted (pipe/socket) stdin: no one can answer, quit
-            // instead of spinning on the prompt. A terminal never reports it.
-            let mut line = [0u8; 32];
-            let l = utmpx::tty_line(0, &mut line);
-            if l == 0 || line.starts_with(b"pipe:") || line.starts_with(b"socket:") {
-                exit(1);
-            }
+        if n < 0 && matches!(*leandros_libc::errno::__errno_location(), EINTR | EAGAIN) {
+            continue;
         }
         if n <= 0 {
-            continue;
+            let mut line = [0u8; 32];
+            let l = utmpx::tty_line(0, &mut line);
+            if l != 0 && !line.starts_with(b"pipe:") && !line.starts_with(b"socket:") {
+                // ^D at the prompt: not one of the immediate failures after
+                // which init gives a terminal up (VT_LOGIN_QUICK_SECS).
+                leandros_libc::usleep(2_500_000);
+            }
+            exit(1);
         }
         let c = ch[0];
 

@@ -42,6 +42,8 @@
 //!   and restore NOTHING. The deliberately unrecoverable machine that the project board
 //!   item 20's escape hatch (Ctrl+Alt+Esc) has to rescue; if it comes back
 //!   before `<ms>` elapses, the kernel brought it back.
+//! * `vttest consolehold <file>` — leave a process that keeps the console open
+//!   past the end of this login session and reports what is left of it.
 //! * `vttest state` — print the active VT, console mode, keyboard mode and
 //!   whether the keyboard is grabbable. What a rescue is checked against.
 //!
@@ -243,6 +245,15 @@ extern "C" {
     pub fn fork() -> c_int;
     pub fn setuid(uid: u32) -> c_int;
     pub fn setsid() -> c_int;
+    pub fn getsid(pid: c_int) -> c_int;
+    pub fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+    pub fn tcgetpgrp(fd: c_int) -> c_int;
+    pub fn getpgrp() -> c_int;
+    pub fn dup(fd: c_int) -> c_int;
+    pub fn unlink(path: *const u8) -> c_int;
+    pub fn rename(from: *const u8, to: *const u8) -> c_int;
+    pub fn splice(fd_in: c_int, off_in: *mut i64, fd_out: c_int, off_out: *mut i64,
+                  len: size_t, flags: u32) -> ssize_t;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
@@ -2472,11 +2483,101 @@ unsafe fn t_config_rights(tty0: c_int) -> bool {
     report(b"config_rights", st == 0 && busy)
 }
 
+const EIO: c_int = 5;
+
+/// `fd` was hung up: read(2) and splice(2) from it are EOF, writes both ways
+/// and ioctls are EIO, poll says so. A bit per property that does not hold.
+unsafe fn hung_up_faults(fd: c_int) -> c_int {
+    let mut pp = [-1 as c_int; 2];
+    if pipe(pp.as_mut_ptr()) != 0 { return 1 << 7; }
+    let none = core::ptr::null_mut::<i64>();
+    let mut buf = [0u8; 8];
+    let mut tio = [0u8; 64];
+    let mut f = 0;
+    let mut p = pollfd { fd, events: POLLIN, revents: 0 };
+    if !(poll(&mut p, 1, 0) == 1 && p.revents & (POLLHUP | POLLERR) == POLLHUP | POLLERR) { f |= 1; }
+    if read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) != 0 { f |= 2; }
+    if splice(fd, none, pp[1], none, 8, 0) != 0 { f |= 4; }
+    if !(write(fd, b"x".as_ptr() as *const c_void, 1) == -1 && errno() == EIO) { f |= 8; }
+    write(pp[1], b"x".as_ptr() as *const c_void, 1);
+    if !(splice(pp[0], none, fd, none, 1, 0) == -1 && errno() == EIO) { f |= 16; }
+    if !(ioctl(fd, TCGETS, tio.as_mut_ptr() as *mut c_void) == -1 && errno() == EIO) { f |= 32; }
+    close(pp[0]);
+    close(pp[1]);
+    f
+}
+
+/// A background process that splices from its controlling terminal is stopped
+/// with SIGTTIN, as one that reads it. True as well when fd 0 is no terminal
+/// this process is in the foreground of: there is nothing to ask then.
+unsafe fn background_splice_stops() -> bool {
+    const SIGTTIN: c_int = 21;
+    const WUNTRACED: c_int = 2;
+    if tcgetpgrp(0) != getpgrp() { out(b"  background splice: no terminal on fd 0, skipped\n"); return true; }
+    let mut pp = [-1 as c_int; 2];
+    if pipe(pp.as_mut_ptr()) != 0 { return false; }
+    let child = fork();
+    if child == 0 {
+        signal(SIGTTIN, 0); // SIG_DFL
+        setpgid(0, 0);
+        splice(0, core::ptr::null_mut(), pp[1], core::ptr::null_mut(), 1, 0);
+        exit(0);
+    }
+    let mut st: c_int = 0;
+    let mut got = 0;
+    for _ in 0..100 {
+        got = waitpid(child, &mut st, WUNTRACED | 1);
+        if got != 0 { break; }
+        sleep_ms(50);
+    }
+    let stopped = got == child && st & 0xff == 0x7f && (st >> 8) & 0xff == SIGTTIN;
+    if got == 0 || stopped { kill(child, 9); waitpid(child, &mut st, 0); }
+    close(pp[0]);
+    close(pp[1]);
+    stopped
+}
+
+/// `consolehold <file>`: leave a process behind that keeps this session's
+/// console open, and when the session is over writes to <file> whether the
+/// console is hung up for it. For ttyhanguptest.py, which logs out and in.
+unsafe fn cmd_consolehold(path: *const u8) -> c_int {
+    const O_WRONLY: c_int = 1;
+    const O_CREAT: c_int = 0o100;
+    const O_TRUNC: c_int = 0o1000;
+    unlink(path);
+    let fd = dup(0);
+    if fd < 0 { return 1; }
+    let child = fork();
+    if child < 0 { return 1; }
+    if child != 0 { return 0; }
+    setsid();
+    signal(1, 1); // SIGHUP, SIG_IGN
+    let mut waited = 0;
+    loop {
+        let mut p = pollfd { fd, events: 0, revents: 0 };
+        poll(&mut p, 1, 500);
+        if p.revents & POLLHUP != 0 || waited == 240 { break; }
+        waited += 1;
+        sleep_ms(500);
+    }
+    let mut line = *b"faults=000 stdio=000\n";
+    for (at, f) in [(7, hung_up_faults(fd)), (17, hung_up_faults(1))] {
+        line[at] += (f / 100 % 10) as u8;
+        line[at + 1] += (f / 10 % 10) as u8;
+        line[at + 2] += (f % 10) as u8;
+    }
+    let tmp = b"/tmp/consolehold.new\0".as_ptr();
+    let o = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600 as c_int);
+    if o < 0 { exit(1); }
+    write(o, line.as_ptr() as *const c_void, line.len());
+    close(o);
+    exit((rename(tmp, path) != 0) as c_int)
+}
+
 /// The end of the session on a virtual console ends every descriptor opened on
-/// it, and the next open is a working terminal.
+/// it, the next open is a working terminal, and a new login comes up there.
 unsafe fn t_session_end() -> bool {
     const TIOCSCTTY: c_ulong = 0x540E;
-    const EIO: c_int = 5;
     let node = b"/dev/tty5\0".as_ptr();
     let old = open(node, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if old < 0 { return report(b"session_end", false); }
@@ -2489,27 +2590,30 @@ unsafe fn t_session_end() -> bool {
     }
     let mut st: c_int = -1;
     waitpid(child, &mut st, 0);
-    let mut buf = [0u8; 8];
-    let eof = read(old, buf.as_mut_ptr() as *mut c_void, buf.len()) == 0;
-    let wfail = write(old, b"x".as_ptr() as *const c_void, 1) == -1 && errno() == EIO;
-    let ifail = get_mode(old) < 0;
-    let mut p = pollfd { fd: old, events: POLLIN, revents: 0 };
-    let hup = poll(&mut p, 1, 0) == 1 && p.revents & (POLLHUP | POLLERR) == POLLHUP | POLLERR;
+    let faults = hung_up_faults(old) | if get_mode(old) < 0 { 0 } else { 64 };
     close(old);
-    let mut fresh = false;
-    for _ in 0..100 { // init may be hanging it up for the next login meanwhile
+    // A terminal nobody controls names the caller's own session.
+    let mine = getsid(0);
+    let (mut fresh, mut login) = (false, 0);
+    for _ in 0..300 { // init may be hanging it up for the next login meanwhile
         let fd = open(node, O_RDWR | O_NOCTTY);
         if fd >= 0 {
+            let mut sid: c_int = 0;
             fresh = write(fd, b"\r\n".as_ptr() as *const c_void, 2) == 2;
+            if ioctl(fd, 0x5429, &mut sid as *mut c_int as *mut c_void) == 0 && sid != mine && sid != child { login = sid; }
             close(fd);
         }
-        if fresh { break; }
+        if fresh && login > 1 { break; }
         sleep_ms(50);
     }
-    out(b"  child="); out_int(st); out(b" eof="); out_int(eof as c_int);
-    out(b" write="); out_int(wfail as c_int); out(b" ioctl="); out_int(ifail as c_int);
-    out(b" poll="); out_int(hup as c_int); out(b" fresh="); out_int(fresh as c_int); out(b"\n");
-    report(b"session_end", st == 0 && eof && wfail && ifail && hup && fresh)
+    // Still there after the time in which init calls an exit immediate.
+    sleep_ms(3000);
+    let stays = login > 1 && kill(login, 0) == 0;
+    let bg = background_splice_stops();
+    out(b"  child="); out_int(st); out(b" faults="); out_int(faults);
+    out(b" fresh="); out_int(fresh as c_int); out(b" new login="); out_int(login);
+    out(b" stays="); out_int(stays as c_int); out(b" background splice="); out_int(bg as c_int); out(b"\n");
+    report(b"session_end", st == 0 && faults == 0 && fresh && stays && bg)
 }
 
 #[no_mangle]
@@ -2539,6 +2643,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         } else if arg_eq(argv, 1, b"chvt") && argc > 2 {
             // chvt <vt>: synchronous switch, for scripted VT checks (lane gamevt).
             if switch_to(tty0, arg_num(argv, 2)) { 0 } else { out(b"vttest chvt: switch failed\n"); 1 }
+        } else if arg_eq(argv, 1, b"consolehold") && argc > 2 {
+            cmd_consolehold(*argv.add(2))
         } else if arg_eq(argv, 1, b"kbdrep") {
             // kbdrate: set delay/period (ms), print what is in force.
             let mut r = kbd_repeat { delay: if argc > 2 { arg_num(argv, 2) as c_int } else { 0 },

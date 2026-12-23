@@ -280,6 +280,7 @@ impl Pty {
         self.canon_len = 0;
         self.eof_pending = false;
         self.to_slave.clear();
+        if self.vt != 0 { crate::vt::drop_keys(self.vt as usize); }
         self.termios = Termios::default_console();
         self.seq = self.seq.wrapping_add(1);
     }

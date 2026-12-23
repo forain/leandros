@@ -8922,6 +8922,15 @@ fn read_input_byte() -> Option<u8> {
     }
 }
 
+/// Drop what was typed on the console and not read yet: a hangup's flush. The
+/// events go through the keymap like a reader's, so it knows which modifier
+/// keys are down. Bounded, so somebody typing cannot hold it up.
+fn console_flush_input() {
+    for _ in 0..4096 {
+        if read_input_byte().is_none() { break; }
+    }
+}
+
 /// sys_write(fd, buf, count) — write bytes to a file descriptor.
 ///
 /// fd 1/2 write directly to serial.  All other fds route through VFS.
@@ -9355,17 +9364,17 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             if count == 0 { return 0; }
             if !is_kernel && !validate_user_buf(buf_ptr, count) { return -14; }
             // A descriptor of a login session that was hung up reads EOF.
-            let gen = if is_kernel { 0 } else { vfs::fd_console_gen(current_pid(), f) };
+            // This and the next check hold for a kernel buffer too (splice):
+            // it is the caller's descriptor either way.
+            let gen = vfs::fd_console_gen(current_pid(), f);
             if tty_server::console_hung(gen) { return 0; }
             // Job control: a background process of the console's session
             // reading its controlling terminal is stopped with SIGTTIN (EIO if
             // it cannot be) before any input is consumed. The stop runs
             // inside the check; it returns once the group is continued in
             // the foreground, or with the errno to report.
-            if !is_kernel {
-                let jc = tty_server::console_read_check();
-                if jc != 0 { return jc; }
-            }
+            let jc = tty_server::console_read_check();
+            if jc != 0 { return jc; }
             // Edge-triggered epoll consumers (crossterm/mio's TTY reader is
             // exactly this) set O_NONBLOCK and expect a "readable" epoll
             // notification to be followed by read-until-EAGAIN, not a
@@ -16611,6 +16620,7 @@ pub fn init_exit_teardown() {
     vfs::set_handle_close_hook(close_displaced);
     sched::register_own_table_hook(close_own_table);
     sched::register_session_leader_exit_hook(tty_server::session_leader_exited);
+    tty_server::register_console_flush(console_flush_input);
 }
 
 /// Close all FDs, sockets, TTY handles and epoll instances owned by `pid`.
@@ -20939,6 +20949,8 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
+    const POLLERR:  u32 = 0x0008;
+    const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
 
     // A pty end on 0/1/2 — a shell's stdio under a terminal emulator is
@@ -22104,6 +22116,8 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
         let jc = console_out_gate(pid, fd);
         if jc != 0 { return jc; }
         let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
+        // The lock may have been waited for.
+        if vfs::fd_console_hung(pid, fd) { return -5; }
         console_write_user(buf);
         return buf.len() as isize;
     }

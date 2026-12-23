@@ -231,6 +231,12 @@ pub fn console_ctty_gen(sid: u32) -> Option<u32> {
     if sid != 0 && *s == sid { Some(CONSOLE_GEN.load(Ordering::Acquire)) } else { None }
 }
 
+/// Drops the console's unread input, which the kernel holds.
+static CONSOLE_FLUSH: spin::Once<fn()> = spin::Once::new();
+
+/// Register what a console hangup calls to drop unread input.
+pub fn register_console_flush(f: fn()) { CONSOLE_FLUSH.call_once(|| f); }
+
 /// Hang the console up if session `sid` controls it. Some(foreground group)
 /// when it did.
 fn console_hang_up(sid: u32) -> Option<u32> {
@@ -243,6 +249,9 @@ fn console_hang_up(sid: u32) -> Option<u32> {
         CONSOLE_GEN.store(if gen == 0 { 1 } else { gen }, Ordering::Release);
         core::mem::take(&mut *CONSOLE_FG_PGID.lock())
     };
+    // Linux tty_ldisc_hangup() flushes too. After the generation: the old
+    // descriptors read nothing any more.
+    if let Some(flush) = CONSOLE_FLUSH.get() { flush(); }
     // Readers and pollers of the hung-up descriptors look again. A broadcast:
     // they park on input keys, and this is one per logout.
     sched::wake_poll();
