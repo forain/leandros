@@ -1749,6 +1749,47 @@ static int esc_child(uid_t uid)
     P(q, sizeof q, "U/dev"); if (lstat(q, &sb) == 0) return 11;
     return 0;
 }
+/* Root of the initial namespace, in the mount namespace of a user's own overlay: the layers are changed with the rights of that
+ * user, whoever asks (Linux `ovl_override_creds`). */
+static int user_mount_child(uid_t uid, int ready, int go)
+{
+    char p[256], o[1200], c;
+    if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    snprintf(p, sizeof p, "0 %u 1\n", uid);
+    if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/U,workdir=%s/W,userxattr", B, B, B);
+    if (mount("overlay", MPT, "overlay", 0, o)) return 4;
+    if (write(ready, "r", 1) != 1) return 5;
+    return read(go, &c, 1) < 0 ? 6 : 0; /* until the parent closes its end */
+}
+static int entered_child(pid_t mounter)
+{
+    char p[256]; struct stat sb;
+    snprintf(p, sizeof p, "/proc/%d/ns/mnt", mounter);
+    int fd = open(p, O_RDONLY); if (fd < 0 || setns(fd, CLONE_NEWNS)) return 1;
+    close(fd);
+    if (!content_is("M/theirs/x", "t") || !content_is("M/own/x", "o")) return 2;
+    P(p, sizeof p, "M/theirs/x"); errno = 0;
+    if (unlink(p) != -1 || errno != EACCES) return 3;
+    if (lstat(p, &sb)) return 4;
+    P(p, sizeof p, "M/own/x"); if (unlink(p) || !absent("M/own/x")) return 5;
+    return 0;
+}
+static int entered(void)
+{
+    int a[2], b[2], r; char c;
+    if (pipe(a)) return 20;
+    if (pipe(b)) { close(a[0]); close(a[1]); return 20; }
+    pid_t m = fork();
+    if (m == 0) { close(a[0]); close(b[1]); _exit(user_mount_child(1000, a[1], b[0])); }
+    close(a[1]); close(b[0]);
+    r = m > 0 && read(a[0], &c, 1) == 1 ? 0 : 21;
+    if (r == 0) { pid_t e = fork(); if (e == 0) _exit(entered_child(m)); r = k_status(e); }
+    close(b[1]); close(a[0]);
+    int s = k_status(m);
+    return r ? r : s ? 30 + s : 0;
+}
 static void group_Z(const char *tag)
 {
     char c[NAME_N], p[256], o[2400], l1[256], u[256], w[256]; struct stat sb;
@@ -1817,6 +1858,12 @@ static void group_Z(const char *tag)
     P(p, sizeof p, "L1/dev"); mknod(p, S_IFCHR | 0600, makedev(1, 3));
     P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
     { int r; pid_t pid = fork(); if (pid == 0) _exit(esc_child(1000)); r = k_status(pid); if (r) printf("# ns_escape: step %d\n", r); T("ns_user_no_escape", r == 0); }
+    build_rw_tree();
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    mkd("U/theirs"); mkf("U/theirs/x", "t"); mkd("U/own"); mkf("U/own/x", "o");
+    P(p, sizeof p, "U/own"); lchown(p, 1000, 1000); P(p, sizeof p, "U/own/x"); lchown(p, 1000, 1000);
+    { int r = entered(); if (r) printf("# ns_entered: step %d\n", r); T("ns_user_entered_by_root", r == 0);
+      T("ns_user_entered_layers", exists("U/theirs/x") && absent("U/own/x")); }
     for (int i = 0; i < 2; i++) {
         uid_t uid = i ? 1000 : 0;
         build_rw_tree();
