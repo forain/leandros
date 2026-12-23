@@ -12406,6 +12406,8 @@ struct OvlMnt {
     volatile_: bool,
     /// 1 + that of the deepest layer (Linux `s_stack_depth`; `vfs::ovl::MAX_DEPTH`).
     depth: u8,
+    /// Its superblock is gone, but there was no memory to take it down: [`ovl_retry_left`] does.
+    left: bool,
 }
 impl OvlMnt {
     /// The overlay is gone: give back what it held. Not under the `OVL_MOUNTS` lock.
@@ -12617,7 +12619,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
 fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usize, data_m: MStr, mflags: u8) -> isize {
     let device = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
-    fn destroy(root: &[u8]) { if let Ok(r) = core::str::from_utf8(root) { let _ = umount_overlay(r, 2); } } // MNT_DETACH
+    fn destroy(root: &[u8]) { ovl_prune_stale(); if let Ok(r) = core::str::from_utf8(root) { ovl_take_down(r); } }
     let (sb, root) = match vfs::mnt::sb_create("overlay", Some(destroy)) { Ok(x) => x, Err(e) => return e as isize };
     let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true), Err(_) => Err(-22) };
     let r = r.and_then(|(_, marked)| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| {
@@ -12642,6 +12644,7 @@ fn ovl_sb_busy(sb: vfs::mnt::SbId) -> bool {
 /// `hidden`: `target` is a hidden superblock root (a mount namespace's overlay).
 /// Returns its mount point and, when it marked the workdir (`volatile`), what `overlay_server::unmark_volatile` takes.
 fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
+    ovl_prune_stale();
     // Linux takes one page of options; containers/storage's four absolute paths are already past 256 bytes.
     let data = if data_m.is_null() { Vec::new() } else { data_m.copy(4096)? };
     let Ok(ds) = core::str::from_utf8(&data) else { return Err(-22) };
@@ -12737,9 +12740,13 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     let fl = if hidden { vfs::MountFlags::default() } else { vfs::MountFlags::from_ms(flags) };
     match crate::fstype::serve_mount(&ty, None, mp, vfs::MountFlags { rdonly: ro, ..fl }, false, make) {
         Ok(port) => {
-            // Linux SB_I_NODEV: device nodes on a file system mounted from a user namespace do not open.
+            // Linux SB_I_NODEV: device nodes on a file system mounted from a user namespace do not open, whatever the flags of
+            // a mount of it are or become.
             if cred.view.ns != 0 {
-                if let Some(sv) = fscore::serve::get(port) { sv.nodev.store(true, core::sync::atomic::Ordering::Relaxed); }
+                if let Some(sv) = fscore::serve::get(port) {
+                    sv.nodev.store(true, core::sync::atomic::Ordering::Relaxed);
+                    sv.untrusted.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
             }
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
             // (=m: the module installs the same hook through `kapi_serve_pc_inval` once the mount is bound.)
@@ -12750,7 +12757,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
                 }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
-            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth };
+            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth, left: false };
             OVL_MOUNTS.lock().push(m);
             // (In a mount namespace the flags are those of the mount node.)
             if !hidden { new_mount_extras(port, flags); }
@@ -12858,10 +12865,29 @@ fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
     OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.contains(&rp))
 }
 
+/// Take down the overlay on the hidden superblock root `root`, which nothing leads to any more.
+fn ovl_take_down(root: &str) {
+    if umount_overlay_at(root, 2) != Some(-12) { return; } // MNT_DETACH
+    // ENOMEM: nothing happened. Nobody else will ask for it again, so it is noted for the next look at the overlays.
+    if let Some(m) = OVL_MOUNTS.lock().iter_mut().find(|m| m.mp == root) { m.left = true; }
+}
+
+/// Try again to take down the overlays that memory was missing for ([`OvlMnt::left`]).
+fn ovl_retry_left() {
+    // Each once: one that fails again is marked again, and waits for the next call.
+    let mut n = OVL_MOUNTS.lock().iter().filter(|m| m.left).count();
+    while n > 0 {
+        n -= 1;
+        let Some(mp) = OVL_MOUNTS.lock().iter_mut().find(|m| m.left).map(|m| { m.left = false; m.mp }) else { return };
+        ovl_take_down(mp);
+    }
+}
+
 /// Drop overlay records whose mount is gone without passing through `umount_overlay` (torn down under a covering
 /// umount, a namespace exit, ...): their layer pins would keep the lower filesystems EBUSY forever (umountbusy after
 /// ovltest). The mount list is read per entry, never under the OVL_MOUNTS lock.
 pub(crate) fn ovl_prune_stale() {
+    ovl_retry_left();
     let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.port).collect();
     for p in ports {
         if crate::fstype::serve_port_live(p) { continue; }
@@ -12876,6 +12902,9 @@ pub(crate) fn ovl_prune_stale() {
 
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     ovl_prune_stale();
+    umount_overlay_at(target, flags)
+}
+fn umount_overlay_at(target: &str, flags: usize) -> Option<isize> {
     let t = target.trim_end_matches('/');
     // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
     let port = vfs::top_mount_at(t)?.port;

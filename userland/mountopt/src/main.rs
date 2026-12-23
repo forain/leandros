@@ -547,6 +547,61 @@ fn nodev_of_which(t: &mut T) {
     }
 }
 
+/// A device node of an overlay that was mounted in a user namespace opens for nobody (Linux SB_I_NODEV), by no name and after no
+/// remount, although the overlay has no nodev.
+fn userns_overlay(t: &mut T) {
+    let (a, b, c, l, u, w) = (d("a"), d("b"), d("c"), d("l"), d("u"), d("w"));
+    let bind = |from: &str, to: &str| if unsafe { mount(cs(from).as_ptr(), cs(to).as_ptr(), cs("none").as_ptr(), 4096, std::ptr::null()) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+    let lift = |dir: &str| if unsafe { mount(cs("none").as_ptr(), cs(dir).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+    let open = |dir: &str| fs::File::open(format!("{dir}/dev")).err().map_or(0, errno_of);
+    let made = unsafe { mknod(cs(&format!("{l}/dev")).as_ptr(), 0o020666, 0x103) };
+    let (opts, said) = (format!("lowerdir={l},upperdir={u},workdir={w}"), format!("{u}/said"));
+    // The same overlay of the host's root.
+    let r = (made, mnt(&["-t", "overlay", "-o", &opts, "overlay", &a]).0, open(&a));
+    t.check("mo_userns_overlay_control", r == (0, 0, 0), r);
+    um(&a);
+    let mut pid = unsafe { fork() };
+    if pid == 0 {
+        if unsafe { unshare(0x10020000) } != 0 { unsafe { _exit(1) } }
+        for _ in 0..500 { if unsafe { geteuid() } == 0 { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        let none = cs("none");
+        let opts = cs(&format!("{opts},userxattr"));
+        let ok = unsafe { mount(none.as_ptr(), cs("/").as_ptr(), std::ptr::null(), 0x4000 | (1 << 18), std::ptr::null()) == 0
+            && mount(cs("overlay").as_ptr(), cs(&a).as_ptr(), cs("overlay").as_ptr(), 0, opts.as_ptr().cast()) == 0 };
+        if !ok { unsafe { _exit(2) } }
+        let first = open(&a);
+        let r = [first, bind(&a, &b), open(&b), lift(&a), open(&a), lift(&b), open(&b)];
+        let _ = fs::write(format!("{a}/said"), format!("{r:?}\n"));
+        loop { unsafe { pause(); } }
+    }
+    // The id maps, once the child has its namespace.
+    let (mut mapped, mut answer) = (false, String::new());
+    for _ in 0..500 {
+        if !mapped {
+            let own = |p: &str| fs::read_link(format!("/proc/{p}/ns/user")).ok();
+            let there = own(&pid.to_string());
+            mapped = there.is_some() && there != own("self")
+                && ["gid_map", "uid_map"].iter().all(|m| fs::write(format!("/proc/{pid}/{m}"), "0 0 1\n").is_ok());
+        }
+        answer = fs::read_to_string(&said).unwrap_or_default();
+        if answer.ends_with('\n') { break; }
+        if unsafe { waitpid(pid, std::ptr::null_mut(), 1) } == pid { pid = -1; break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !answer.ends_with('\n') { println!("mo_userns_overlay: SKIP (no overlay in a user namespace, mapped {mapped})"); }
+    else {
+        t.check("mo_userns_overlay_inside", answer.trim() == "[13, 0, 13, 0, 13, 0, 13]", answer.trim());
+        // From here, by the way through /proc; a bind of it is refused, or opens the device no more than the rest.
+        let there = format!("/proc/{pid}/root{a}");
+        let r = (open(&there), bind(&there, &c));
+        let e = if r.1 == 0 { (lift(&c), open(&c)) } else { (0, 13) };
+        t.check("mo_userns_overlay_outside", r.0 == 13 && (r.1 == 0 || r.1 == 22) && e == (0, 13), (r, e));
+        if r.1 == 0 { um(&c); }
+    }
+    if pid > 0 { unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); } }
+    let _ = (fs::remove_file(format!("{l}/dev")), fs::remove_file(&said));
+}
+
 /// Set-ID bits count by the mount the program is on, whatever name leads there.
 fn set_id(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1637,6 +1692,7 @@ fn main() {
     per_mount_more(&mut t);
     set_id(&mut t);
     nodev_of_which(&mut t);
+    userns_overlay(&mut t);
     proc_dirs(&mut t);
     sockets(&mut t);
     busy_names(&mut t);
