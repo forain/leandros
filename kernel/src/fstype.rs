@@ -391,10 +391,10 @@ impl ServeFast {
 /// `get_tree`); the mount's port is owned by the kernel (pid 0). `fence` raises the block-layer
 /// write fence on `dev` for the lifetime of the mount. Returns the port, or a negative errno.
 pub fn serve_mount(
-    ty: &TypeRef, dev: Option<usize>, mp: &'static str, ro: bool, fence: bool,
+    ty: &TypeRef, dev: Option<usize>, mp: &'static str, fl: vfs_server::MountFlags, fence: bool,
     build: impl FnOnce(u32) -> Result<Arc<dyn fscore::Fs>, i32>,
 ) -> Result<u32, i32> {
-    serve_mount_ex(ty, dev, mp, ro, fence, |p| build(p).map(|fs| ServeBuilt { fs, ro: None, fence: None }))
+    serve_mount_ex(ty, dev, mp, fl, fence, |p| build(p).map(|fs| ServeBuilt { fs, ro: None, fence: None }))
 }
 
 /// What `build` of [`serve_mount_ex`] returns: the superblock object and, when the file system decides it only
@@ -405,7 +405,7 @@ pub struct ServeBuilt { pub fs: Arc<dyn fscore::Fs>, pub ro: Option<bool>, pub f
 
 /// `serve_mount` with a `build` that can override `ro` and `fence` (see [`ServeBuilt`]).
 pub fn serve_mount_ex(
-    ty: &TypeRef, dev: Option<usize>, mp: &'static str, ro: bool, fence: bool,
+    ty: &TypeRef, dev: Option<usize>, mp: &'static str, fl: vfs_server::MountFlags, fence: bool,
     build: impl FnOnce(u32) -> Result<ServeBuilt, i32>,
 ) -> Result<u32, i32> {
     let devstr: &'static str = match dev { Some(d) => drivers::blkdev::dev_path(d), None => "none" };
@@ -413,7 +413,7 @@ pub fn serve_mount_ex(
         if dev_mounted(d) { return Err(-16); } // EBUSY
         vfs_server::pin_mounting(devstr);
     }
-    let r = serve_mount_pinned(ty, dev, devstr, mp, ro, fence, build);
+    let r = serve_mount_pinned(ty, dev, devstr, mp, fl, fence, build);
     if dev.is_some() { vfs_server::unpin_mounting(devstr); }
     r
 }
@@ -436,7 +436,7 @@ impl Place {
 impl Drop for Place { fn drop(&mut self) { PLACES.fetch_sub(1, Ordering::Relaxed); } }
 
 fn serve_mount_pinned(
-    ty: &TypeRef, dev: Option<usize>, devstr: &'static str, mp: &'static str, ro: bool, fence: bool,
+    ty: &TypeRef, dev: Option<usize>, devstr: &'static str, mp: &'static str, fl: vfs_server::MountFlags, fence: bool,
     build: impl FnOnce(u32) -> Result<ServeBuilt, i32>,
 ) -> Result<u32, i32> {
     // Places in both tables first: once the volume is open, nothing here is refused.
@@ -447,7 +447,7 @@ fn serve_mount_pinned(
         Ok(f) => f,
         Err(e) => { ipc::port::close(port); return Err(e); }
     };
-    let (fs, ro, fence) = (built.fs, built.ro.unwrap_or(ro), built.fence.unwrap_or(fence));
+    let (fs, ro, fence) = (built.fs, built.ro.unwrap_or(fl.rdonly), built.fence.unwrap_or(fence));
     let remote = fs.info().features.has(fscore::FsFeatures::REMOTE);
     let fs_wpolicy_back = fs.info().wpolicy == fscore::WritePolicy::Back;
     let fs_rdonly = fs.info().features.has(fscore::FsFeatures::RDONLY);
@@ -467,8 +467,7 @@ fn serve_mount_pinned(
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
     let m = Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
-    vfs_server::register_mount(slot, mp, port, devstr, ty.name());
-    if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
+    vfs_server::register_mount(slot, mp, port, devstr, ty.name(), vfs_server::MountFlags { rdonly: ro, ..fl });
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
     // Last, because from here on an umount finds it: one that came before `register_mount` would leave a dead mount registered for good.
     { let mut t = MOUNTS.lock(); t.push(m); drop(place); } // in the room `place` stands for; given back under the same lock
@@ -656,7 +655,8 @@ fn serve_unmount_rest(m: &ServeMnt, mp: Option<&str>) {
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
-    let port = MOUNTS.lock().iter().rev().find(|m| m.mp == target).map(|m| m.port)?;
+    let port = vfs_server::top_mount_at(target)?.port;
+    if !MOUNTS.lock().iter().any(|m| m.port == port) { return None; } // another type's
     umount_serve_port(target, port, flags)
 }
 /// [`umount_serve`] of the mount served on `port`.

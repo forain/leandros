@@ -164,6 +164,10 @@ pub(crate) fn rd_cpu() -> usize {
     { 0 }
 }
 
+/// A mount with its numbers that no lookup finds yet ([`Registry::prepare`]).
+pub struct Prepared(Arc<Mount>);
+impl Prepared { pub fn route(&self) -> Route { self.0.route() } }
+
 pub struct Registry {
     cur: AtomicPtr<Snapshot>,
     epoch: AtomicUsize,
@@ -331,10 +335,21 @@ impl Registry {
     /// number (kept as given when no other mount uses it); `None`, 0, or a clash allocates an
     /// anonymous minor. The newest entry wins among equal prefixes.
     pub fn add(&self, prefix: &[u8], port: u32, fstype: &'static str, dev: Option<u64>, mnt_flags: u32) -> Route {
+        self.insert(self.prepare(prefix, port, fstype, dev, mnt_flags))
+    }
+
+    /// The first half of [`Registry::add`]: the mount has its numbers, but no lookup finds it before [`Registry::insert`]. What
+    /// belongs to it elsewhere can be made in between.
+    pub fn prepare(&self, prefix: &[u8], port: u32, fstype: &'static str, dev: Option<u64>, mnt_flags: u32) -> Prepared {
         let mut m = Self::blank(prefix, port, fstype, mnt_flags, None);
-        let (mut w, cur, new) = self.begin(1);
-        let r = Self::number(&mut w, &mut m, dev.filter(|&d| d != 0 && !cur.iter().any(|m| m.dev == d)));
-        let new = Self::added(cur, new, m);
+        let (mut w, cur, _) = self.begin(0);
+        Self::number(&mut w, &mut m, dev.filter(|&d| d != 0 && !cur.iter().any(|m| m.dev == d)));
+        Prepared(m)
+    }
+    pub fn insert(&self, m: Prepared) -> Route {
+        let r = m.route();
+        let (_w, cur, new) = self.begin(1);
+        let new = Self::added(cur, new, m.0);
         self.publish(new);
         r
     }
@@ -498,6 +513,21 @@ mod tests {
         }
         for (i, p) in paths.iter().step_by(3).enumerate() { if i % 2 == 0 { r.remove(p, i as u32 % 4); } else { r.rename(p, i as u32 % 4, b"/moved"); } }
         check(&r);
+    }
+
+    /// A prepared mount has its numbers and is not found; inserted, it is the first of its name with the same numbers.
+    #[test]
+    fn a_prepared_mount_is_not_found() {
+        let r = Registry::new();
+        let old = r.add(b"/m", 1, "x", None, 0);
+        let p = r.prepare(b"/m", 2, "x", None, 3);
+        let n = p.route();
+        assert!(n.mnt_id > old.mnt_id && n.dev != old.dev);
+        assert_eq!(r.route_port(b"/m/f").unwrap().port, 1);
+        assert!(r.by_port(2).is_none());
+        assert_eq!(r.insert(p).mnt_id, n.mnt_id);
+        let now = r.by_prefix(b"/m").unwrap();
+        assert_eq!((now.port, now.mnt_id, now.dev, now.mnt_flags), (2, n.mnt_id, n.dev, 3));
     }
 
     /// The first piece takes `PIECE` mounts, the next one starts the second; every lookup finds both ends.

@@ -741,7 +741,8 @@ pub fn dev_mounted(dev: usize) -> bool { CONNS.lock().iter().flatten().any(|c| c
 /// EBUSY when another FUSE mount has it).
 #[cfg(feature = "kernel")]
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
-             o: &MountOpts, rdonly: bool, dev: Option<usize>) -> isize {
+             o: &MountOpts, fl: vfs_server::MountFlags, dev: Option<usize>) -> isize {
+    let rdonly = fl.rdonly;
     let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
     let Some(p) = port::create(0) else { return -12 };
     if dev.is_some() {
@@ -768,8 +769,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         let mut g = CONNS.lock();
         if let Some(cn) = conn_mut(&mut g, ci) { cn.serve = Some(sv); cn.fsx = Some(fsx); }
     }
-    vfs_server::register_mount(slot, prefix, p, source, fstype);
-    vfs_server::set_mount_rdonly_by_port(p, rdonly);
+    vfs_server::register_mount(slot, prefix, p, source, fstype, fl);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
     if let Some(cn) = conn_mut(&mut CONNS.lock(), ci) { cn.live = true; }
     kenv::wake_poll();

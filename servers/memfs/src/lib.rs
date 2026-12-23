@@ -1032,7 +1032,7 @@ fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
 
 /// Mount a fresh memfs at `prefix` (`uid`/`gid` already translated, `o.mode` default 1777).
 pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool) -> isize {
-    mount_inner(prefix, o, uid, gid, rdonly, nodev, None, "tmpfs")
+    mount_inner(prefix, o, uid, gid, vfs_server::MountFlags { rdonly, nodev, ..Default::default() }, None, "tmpfs")
 }
 
 /// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
@@ -1046,7 +1046,7 @@ pub fn anon_prefix() -> Option<&'static str> {
     let mut up = ANON_UP.lock();
     if !*up {
         let o = MountOpts::default();
-        if mount_inner(ANON_PREFIX, &o, 0, 0, false, true, None, "tmpfs") != 0 { return None; }
+        if mount_inner(ANON_PREFIX, &o, 0, 0, vfs_server::MountFlags { nodev: true, ..Default::default() }, None, "tmpfs") != 0 { return None; }
         if let Some(m) = find_mnt(ANON_PREFIX) { m.fs.anon.store(true, Ordering::Relaxed); }
         *up = true;
     }
@@ -1056,23 +1056,20 @@ pub fn anon_prefix() -> Option<&'static str> {
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
-pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, nosuid: bool, noexec: bool) -> isize {
+pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags) -> isize {
     let Ok(s) = core::str::from_utf8(sb_root) else { return -22 };
     let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(s).into_boxed_str());
-    let r = mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb), "tmpfs");
-    if r == 0 { vfs_server::set_mount_nosuid(prefix, nosuid); vfs_server::set_mount_noexec(prefix, noexec); }
-    r
+    mount_inner(prefix, o, uid, gid, fl, Some(sb), "tmpfs")
 }
 
 /// Superblock destroy hook of a hidden memfs: the last mount node went. Open handles and mappings keep the
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
-    vfs_server::set_mount_noexec(s, false);
     unmount(s, false, true);
 }
 
-fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>, fstype: &'static str) -> isize {
+fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags, outer: Option<u32>, fstype: &'static str) -> isize {
     // What can fail comes first, before anything can reach the mount.
     let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
     let fs = MemFs::new(o, uid, gid);
@@ -1088,8 +1085,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
     };
     let sv = fscore::serve::Serve::new(fs.clone(), prefix);
     fs.set_port(p);
-    fs.ro.store(rdonly, Ordering::Relaxed);
-    sv.nodev.store(nodev, Ordering::Relaxed);
+    fs.ro.store(fl.rdonly, Ordering::Relaxed);
     sv.set_direct(true);
     let m = Arc::new(Mnt { port: p, prefix, fs, serve: sv.clone(), sb, outer: outer.unwrap_or(0) });
     match fscore::room::lock_room(&MOUNTS, 1) {
@@ -1098,8 +1094,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
     }
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);
-    vfs_server::register_mount_dev(slot, prefix, p, fstype, fstype, dev);
-    vfs_server::set_mount_rdonly_by_port(p, rdonly);
+    vfs_server::register_mount_dev(slot, prefix, p, fstype, fstype, dev, fl);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &MEMFS_FAST); }
     0
 }
@@ -1140,6 +1135,8 @@ pub fn covers(path: &[u8]) -> bool {
     })
 }
 
+/// Is the mount served on `port` a memfs?
+pub fn serves(port: u32) -> bool { MOUNTS.lock().iter().any(|m| m.port == port) }
 /// True when a memfs mount is at `prefix`.
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
@@ -1399,7 +1396,7 @@ pub fn devtmpfs_init() -> isize {
     if DEV_FS.get().is_some() { return 0; }
     let mut o = MountOpts::default();
     o.mode = Some(0o755);
-    let r = mount_inner("/dev", &o, 0, 0, false, false, None, "devtmpfs");
+    let r = mount_inner("/dev", &o, 0, 0, Default::default(), None, "devtmpfs");
     if r != 0 { return r; }
     let Some(m) = find_mnt("/dev") else { return -2 };
     DEV_FS.call_once(|| m);

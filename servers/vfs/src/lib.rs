@@ -3167,6 +3167,14 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
 /// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
 static MOUNTS: Mutex<alloc::vec::Vec<MountEntry>> = Mutex::new(alloc::vec::Vec::new());
 
+/// The flags of one mount.
+#[derive(Clone, Copy, Default)]
+pub struct MountFlags { pub rdonly: bool, pub nosuid: bool, pub nodev: bool, pub noexec: bool }
+impl MountFlags {
+    /// From the flags word of mount(2).
+    pub fn from_ms(f: usize) -> MountFlags { MountFlags { rdonly: f & 1 != 0, nosuid: f & 2 != 0, nodev: f & 4 != 0, noexec: f & 8 != 0 } }
+}
+
 /// A place in the mount table, reserved before a file system makes its mount: [`register_mount`] then cannot fail, and a table that
 /// cannot grow is ENOMEM while there is nothing to undo. Dropped unused, the place is free again.
 pub struct MountSlot(usize);
@@ -3188,30 +3196,36 @@ impl Drop for MountSlot {
 }
 
 /// Register a mounted filesystem at `prefix` (e.g. "/mnt") to an IPC `port`.
-pub fn register_mount(slot: MountSlot, prefix: &'static str, port: u32, device: &'static str, fstype: &'static str) {
-    register_mount_dev(slot, prefix, port, device, fstype, None)
+pub fn register_mount(slot: MountSlot, prefix: &'static str, port: u32, device: &'static str, fstype: &'static str, fl: MountFlags) {
+    register_mount_dev(slot, prefix, port, device, fstype, None, fl)
 }
 
 /// [`register_mount`] with a caller-chosen `st_dev` (the superblock registry's anonymous device of a
 /// `mnt::sb_create` instance), kept as given unless another mount already uses it.
-pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, device: &'static str, fstype: &'static str, dev: Option<u64>) {
+pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, device: &'static str, fstype: &'static str, dev: Option<u64>, fl: MountFlags) {
     // Linux reports the backing device's major:minor as st_dev. Two volumes
     // cloned from one image share every inode number, so a shared st_dev made
     // `cp -a /a/f /b/f` refuse "are the same file" and broke -xdev walks.
     let bdev = block::lookup_dev_node(device.as_bytes())
         .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
     // The registry picks the dev_t: the backing device's, else an anonymous 0:N. It allocates, so not under the table's lock.
-    let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
+    let made = reg().prepare(prefix.as_bytes(), port, fstype, bdev, reg_flags(fl.rdonly, fl.nosuid));
+    let r = made.route();
     fscore::fast::bind(port, r.id);
+    // The flags are in force before the first path leads to the mount.
+    if let Some(sv) = fscore::serve::get(port) { sv.nodev.store(fl.nodev, atomic::Ordering::Relaxed); }
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
-        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, noexec: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id };
         // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
         // would clear that one's place.
         core::mem::forget(slot);
     }
-    fuse_pc_clear();
+    recount_noexec(&m);
     recount_tmp_nested(&*m);
+    drop(m);
+    reg().insert(made);
+    fuse_pc_clear();
 }
 
 /// Register a partial mount (procfs.synth): `claim` sees the remainder under `prefix` (`/name`) and decides whether the
@@ -3924,12 +3938,10 @@ pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
     let port = reg().by_prefix(prefix.as_bytes())?.port;
     MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
 }
-/// The entry of the mount on top at `prefix`: the newest one.
-fn top_entry<'a>(m: &'a mut [MountEntry], prefix: &str) -> Option<&'a mut MountEntry> {
-    m.iter_mut().filter(|e| e.in_use && e.prefix == prefix).max_by_key(|e| e.mnt_id)
-}
 /// The registered mount at exactly `prefix` (the newest, when several stand there).
-pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { top_entry(&mut MOUNTS.lock(), prefix).copied() }
+pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> {
+    MOUNTS.lock().iter().filter(|e| e.in_use && e.prefix == prefix).max_by_key(|e| e.mnt_id).copied()
+}
 
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
 pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
@@ -3959,9 +3971,9 @@ pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
 /// Move the registered mount at `old` to `new` (a mount of the same volume stays visible under a different mount point
 /// once the one it was made at is unmounted, lane f2fsdblmnt2): routing key, mount-table entry, the volume's `Serve` prefix
 /// and its flags. False when nothing is mounted at `old`.
-pub fn rename_mount(old: &str, new: &'static str) -> bool {
+pub fn rename_mount(old: &str, port: u32, new: &'static str) -> bool {
     let mut m = MOUNTS.lock();
-    let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == old) else { return false };
+    let Some(e) = m.iter_mut().find(|e| e.in_use && e.port == port && e.prefix == old) else { return false };
     // The volume accepts paths spelled with `new` before the router hands them out, and keeps accepting `old` (ops
     // routed before the move) after; open files' recorded paths are rebased (they name the volume, not `old`).
     let sv = fscore::serve::get(e.port);
@@ -3991,25 +4003,29 @@ fn mounted_inside_tmpfs(path: &[u8]) -> bool {
     })
 }
 
-/// Set or clear MS_NOSUID on the mount at exactly `prefix` (mount(2) and
-/// MS_REMOUNT). False when nothing is mounted there.
-pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
+/// MS_REMOUNT: nosuid, nodev and noexec of the mount served on `port` (`rdonly` is the file system's to change, see
+/// [`set_mount_rdonly_by_port`]). False when there is none.
+pub fn set_mount_flags(port: u32, fl: MountFlags) -> bool {
     let e = {
         let mut m = MOUNTS.lock();
-        let Some(e) = top_entry(&mut m, prefix) else { return false };
-        e.nosuid = nosuid;
-        *e
+        let Some(e) = m.iter_mut().find(|e| e.in_use && e.port == port) else { return false };
+        (e.nosuid, e.noexec) = (fl.nosuid, fl.noexec);
+        let e = *e;
+        recount_noexec(&m);
+        e
     };
+    if let Some(sv) = fscore::serve::get(port) { sv.nodev.store(fl.nodev, atomic::Ordering::Relaxed); }
     reg_set_flags(&e);
     true
 }
 /// Give the routing table the flags of the mount `e` was (it allocates, so not under the mount table's lock). Done when they are still
 /// the same afterwards: two changes at once end with the later one.
+fn reg_flags(ro: bool, nosuid: bool) -> u32 { (ro as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID) }
 fn reg_set_flags(e: &MountEntry) {
     let now = || MOUNTS.lock().iter().find(|x| x.in_use && x.port == e.port && x.prefix == e.prefix).map(|x| (x.rdonly, x.nosuid));
     let mut f = now();
     while let Some((ro, nosuid)) = f {
-        reg().set_flags(e.prefix.as_bytes(), e.port, (ro as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID));
+        reg().set_flags(e.prefix.as_bytes(), e.port, reg_flags(ro, nosuid));
         let after = now();
         if after == f { return; }
         f = after;
@@ -4042,11 +4058,6 @@ fn mount_flags(m: &MountEntry) -> u8 {
     m.rdonly as u8 * mnt::MNT_RDONLY | m.nosuid as u8 * mnt::MNT_NOSUID | nodev as u8 * mnt::MNT_NODEV | m.noexec as u8 * mnt::MNT_NOEXEC
 }
 
-/// Set or clear MS_NODEV on the mount at exactly `prefix`: its device nodes cannot be opened (EACCES).
-pub fn set_mount_nodev(prefix: &str, on: bool) {
-    let port = top_entry(&mut MOUNTS.lock(), prefix).map(|e| e.port);
-    if let Some(sv) = port.and_then(fscore::serve::get) { sv.nodev.store(on, atomic::Ordering::Relaxed); }
-}
 
 /// The mount `find_mount_port` routes backing path `path` to.
 fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
@@ -4103,12 +4114,6 @@ pub fn path_on_noexec_mount(path: &[u8]) -> bool {
 
 /// Some mount may be MS_NOEXEC (every mmap of a file asks).
 static ANY_NOEXEC: atomic::AtomicBool = atomic::AtomicBool::new(false);
-/// Record / clear MS_NOEXEC for the mount at exactly `prefix`. (An umount drops the flag with the entry.)
-pub fn set_mount_noexec(prefix: &str, on: bool) {
-    let mut m = MOUNTS.lock();
-    if let Some(e) = top_entry(&mut m, prefix) { e.noexec = on; }
-    recount_noexec(&m);
-}
 fn recount_noexec(m: &[MountEntry]) { ANY_NOEXEC.store(m.iter().any(|e| e.in_use && e.noexec), atomic::Ordering::Release); }
 
 /// ST_* flags statfs reports for a tmpfs path (ST_NOSUID=2, ST_NODEV=4,
