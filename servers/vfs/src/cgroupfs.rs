@@ -386,21 +386,25 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
 /// What an `open` resolves to.
 pub enum Open { Dir(CgKey), Read(CgKey, Text), Write(CgKey, F, Text), Err(i32) }
 
+/// [`lookup`], and the hold on the cgroup it found: its slot is no other one's while that lives.
+fn lookup_held(pid: u32, path: &[u8]) -> (Option<Node>, CgKey, Option<cgroup::Held>) {
+    let (mut key, mut held) = (CgKey::of(0), None);
+    // The slot can go to another cgroup between the walk and the hold: then walk again.
+    loop {
+        let n = lookup(pid, path);
+        let Some(Node::Dir(cg) | Node::File(cg, _)) = n else { return (n, key, None) };
+        if held.is_some() && key.slot() == cg { return (n, key, held); }
+        key = CgKey::of(cg);
+        held = key.hold();
+    }
+}
+
 pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     const O_ACC: u32 = 3;
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
     let wr = flags & O_ACC != 0;
-    let (mut key, mut held) = (CgKey::of(0), None);
-    // The slot can go to another cgroup between the walk and the hold: then walk again.
-    let node = loop {
-        let n = lookup(pid, path);
-        let Some(Node::Dir(cg) | Node::File(cg, _)) = n else { break n };
-        if held.is_some() && key.slot() == cg { break n; }
-        key = CgKey::of(cg);
-        held = key.hold();
-        if held.is_none() { continue; }
-    };
+    let (node, key, _held) = lookup_held(pid, path);
     match node {
         None => Open::Err(if flags & O_CREAT != 0 { -13 } else { -2 }),
         Some(_) if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) => Open::Err(-17),
@@ -428,7 +432,8 @@ fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
 pub fn mkdir(pid: u32, path: &[u8]) -> isize {
     let Some((pp, name)) = split_parent(path) else { return -2 };
     if lookup(pid, path).is_some() || name.is_empty() { return -17; }
-    let cg = match lookup(pid, pp) {
+    let (node, _, _held) = lookup_held(pid, pp);
+    let cg = match node {
         Some(Node::Dir(c)) => c,
         Some(Node::File(..)) | Some(Node::Static(_)) => return -20,
         None => return -2,
@@ -443,7 +448,8 @@ pub fn mkdir(pid: u32, path: &[u8]) -> isize {
 
 /// rmdir(path) by `pid`; 0 or -errno.
 pub fn rmdir(pid: u32, path: &[u8]) -> isize {
-    match lookup(pid, path) {
+    let (node, _, _held) = lookup_held(pid, path);
+    match node {
         None => -2,
         Some(Node::File(..)) | Some(Node::Static(_)) => -20,
         Some(Node::Dir(cg)) => {
@@ -459,7 +465,8 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
 
 /// chown(path, uid, gid) by `pid` (u32::MAX = unchanged); 0 or -errno.
 pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
-    let cg = match lookup(pid, path) {
+    let (node, _, _held) = lookup_held(pid, path);
+    let cg = match node {
         None => return -2,
         Some(Node::File(c, _)) => {
             let (u, g) = cgroup::dir_owner(c);
