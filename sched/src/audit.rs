@@ -8,7 +8,7 @@
 //! comes from whatever it did since.
 
 use crate::RUN_QUEUE;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// No login: what the kernel's own tasks, init and its services have.
 pub const UNSET: u32 = u32::MAX;
@@ -19,6 +19,12 @@ const CAP_AUDIT_CONTROL: u32 = 30;
 
 static LAST_SESSION: AtomicU32 = AtomicU32::new(0);
 
+static KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Does this system's userland keep login ids: has a privileged process
+/// written one since boot? False with login programs that do not know them.
+pub fn kept() -> bool { KEPT.load(Ordering::SeqCst) }
+
 /// `(loginuid, sessionid)` of task `pid`; None when there is none.
 pub fn of(pid: u32) -> Option<(u32, u32)> { RUN_QUEUE.lock().find_pid(pid).map(|t| t.audit) }
 
@@ -28,6 +34,8 @@ pub fn session_of(pid: u32) -> Option<u32> { of(pid).map(|a| a.1).filter(|&s| s 
 /// Write `uid` to the calling task's `loginuid`: it is in a new session, or in
 /// none for [`UNSET`]. Once set it takes CAP_AUDIT_CONTROL in the initial user
 /// namespace to change (Linux `audit_set_loginuid`).
+///
+/// 1 instead of 0 when [`kept`] became true with it.
 pub fn set_loginuid(uid: u32) -> isize {
     let right = crate::caps::host_capable(CAP_AUDIT_CONTROL);
     let mut rq = RUN_QUEUE.lock();
@@ -39,5 +47,5 @@ pub fn set_loginuid(uid: u32) -> isize {
         n
     };
     t.audit = (uid, session);
-    0
+    (right && uid != UNSET && !KEPT.swap(true, Ordering::SeqCst)) as isize
 }

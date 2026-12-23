@@ -262,7 +262,7 @@ fn console_hang_up(sid: u32) -> Option<u32> {
 /// controlling terminal, whichever kind it is, with SIGHUP and SIGCONT to the
 /// foreground group (Linux `disassociate_ctty(1)`).
 pub fn session_leader_exited(sid: u32) {
-    let vt = vt::text_vt_of(sid);
+    let (vt, login) = (vt::text_vt_of(sid), sched::audit::session_of(sid));
     pty::session_leader_exited(sid);
     if let Some(fg) = console_hang_up(sid) {
         if fg != 0 {
@@ -270,7 +270,7 @@ pub fn session_leader_exited(sid: u32) {
             let _ = sched::kill_pgrp(fg, 18, sched::SigInfo::KERNEL);
         }
     }
-    vt::text_session_ended(vt);
+    vt::text_session_ended(vt, login);
 }
 
 /// `vhangup(2)`: hang up the caller's controlling terminal, if it has one.
@@ -279,11 +279,11 @@ pub fn session_leader_exited(sid: u32) {
 /// caller has checked CAP_SYS_TTY_CONFIG.
 pub fn vhangup() {
     let (sid, _) = sched::current_sid_pgid();
-    let vt = vt::text_vt_of(sid);
+    let (vt, login) = (vt::text_vt_of(sid), sched::audit::session_of(sid));
     if pty::hang_up_session(sid) || console_hang_up(sid).is_some() {
         sched::deliver_signal_process(sid, 1, sched::SigInfo::KERNEL);
         sched::deliver_signal_process(sid, 18, sched::SigInfo::KERNEL);
-        vt::text_session_ended(vt);
+        vt::text_session_ended(vt, login);
     }
 }
 

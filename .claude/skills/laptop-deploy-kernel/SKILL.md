@@ -42,6 +42,14 @@ default when the trial reached init. The reason line is in the previous boot's
 klog (`remote.py logs`). Tune with `--append 'netwatch.reach=600'`. Example:
 `remote.py deploy-kernel --reboot` (netwatch 180 + reach 300 implied).
 
+**greetd check.** Kernel and initrd do not carry greetd. A kernel that opens
+keyboards and mice only for the login session on screen needs a greetd that
+writes `/proc/self/loginuid`, else the desktop has no input. `deploy-kernel`
+refuses, before it uploads anything, when the target's `/bin/greetd` lacks the
+string `loginuid`. Update the root, then deploy again:
+`./scripts/build-all.sh --arch x86_64 && python3 scripts/remote.py dev-sync`.
+Never go around the refusal with `espctl install`.
+
 **f2fs roll-forward guard.** A kernel older than da51b45e (f2fsync) ignores the
 f2fs roll-forward fsync records, so after an unclean shutdown of a new kernel it
 would lose every acknowledged fsync of the last <=30 s. `deploy-kernel` reads the

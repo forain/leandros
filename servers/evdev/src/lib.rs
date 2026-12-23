@@ -185,13 +185,21 @@ const CLIENT_EVENTS: usize = 256;
 /// seventeenth reader (a second session, `evtest`, libinput's probe) silently
 /// took a LIVE compositor's keyboard queue away from it. A close or a
 /// revocation gives the place back, so nothing needs eviction to come back.
-pub const MAX_CLIENTS: usize = 64;
+///
+/// 64 -> 80 for the places kept for compositors, below.
+pub const MAX_CLIENTS: usize = 80;
 
-/// Of those, how many the unprivileged users have together (the rest is kept
-/// for the console and for privileged openers) and each of them alone. The
-/// difference is a whole set of [`MAX_DEVICES`] nodes, for the next login.
+/// Of those, how many the unprivileged users have together; the rest is for
+/// the console and for privileged openers.
 const USER_CLIENTS: usize = MAX_CLIENTS - 16;
-const CLIENTS_PER_USER: usize = USER_CLIENTS - MAX_DEVICES;
+/// How many a user's compositor ([`EvdevState::leaders`]) has for itself: one
+/// for every node, so that it can open them again after a switch whatever the
+/// user's other programs hold.
+const LEADER_CLIENTS: usize = MAX_DEVICES;
+/// What all other opens of the users have together, which leaves room for two
+/// compositors, and those of each user alone.
+const SHARED_CLIENTS: usize = USER_CLIENTS - 2 * LEADER_CLIENTS;
+const CLIENTS_PER_USER: usize = SHARED_CLIENTS / 2;
 
 /// `open_id` marking the in-kernel console drain's queue. The VFS allocates
 /// real open ids from 1 upward out of a 1024-entry table, so `u32::MAX` can
@@ -253,9 +261,13 @@ struct EvClient {
     system: bool,
     /// Opened in the graphical session of its VT, not in a text login there.
     graphical: bool,
-    /// The user its place counts for; None for the console and for privileged
-    /// openers.
+    /// The user its place counts for, by login uid; None for the console and
+    /// for privileged openers.
     user: Option<u32>,
+    /// It has one of the [`LEADER_CLIENTS`] places.
+    leader: bool,
+    /// Opened before any login id was written (`sched::audit::kept`).
+    early: bool,
     /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
     /// means CLOCK_MONOTONIC. Events are stamped monotonic at push time and
     /// converted by `restamp` when read.
@@ -281,6 +293,8 @@ impl EvClient {
             system: false,
             graphical: false,
             user: None,
+            leader: false,
+            early: false,
             clk: 0,
         }
     }
@@ -407,6 +421,10 @@ struct EvdevState {
     clients: [EvClient; MAX_CLIENTS],
     /// Monotonic counter stamped into `EvClient::touched`.
     tick: u64,
+    /// The compositor of the graphical session on each VT, as `(login session,
+    /// thread group)`: the first process of the login to open a keyboard,
+    /// mouse or touchpad, as long as it lives.
+    leaders: [(u32, u32); tty_server::vt::VT_COUNT],
 }
 
 impl EvdevState {
@@ -415,6 +433,7 @@ impl EvdevState {
             devs: [const { EvdevDevice::empty() }; MAX_DEVICES],
             clients: [const { EvClient::empty() }; MAX_CLIENTS],
             tick: 0,
+            leaders: [(0, 0); tty_server::vt::VT_COUNT],
         }
     }
 
@@ -436,10 +455,19 @@ impl EvdevState {
     fn register(&mut self, dev: u32, open_id: u32, pid: u32, o: Opener) -> bool {
         // A removed node takes no new readers (its fds answer ENODEV).
         if !self.devs.get(dev as usize).map_or(false, |d| d.in_use) { return false; }
+        let mut leader = false;
         if let Some(uid) = o.user {
-            let users = self.clients.iter().filter(|c| c.in_use && c.user.is_some());
-            if users.clone().count() >= USER_CLIENTS
-                || users.filter(|c| c.user == Some(uid)).count() >= CLIENTS_PER_USER { return false; }
+            if let Some((seen, new)) = o.leads {
+                let l = &mut self.leaders[o.vt as usize - 1];
+                if *l == seen { *l = new; }
+                leader = *l == new;
+            }
+            let count = |leader, user: Option<u32>| self.clients.iter().filter(|c| c.in_use && c.leader == leader
+                && c.user.is_some() && (user.is_none() || c.user == user)).count();
+            leader = leader && count(true, None) < 2 * LEADER_CLIENTS && count(true, Some(uid)) < LEADER_CLIENTS;
+            if !leader && (count(false, None) >= SHARED_CLIENTS || count(false, Some(uid)) >= CLIENTS_PER_USER) {
+                return false;
+            }
         }
         // Pool exhausted: refuse. Every queue in use belongs to an open that
         // is still open (VFS_CLOSE retires it), so evicting any of them would
@@ -468,6 +496,8 @@ impl EvdevState {
         c.system = o.system;
         c.graphical = o.graphical;
         c.user = o.user;
+        c.leader = leader;
+        c.early = o.early;
         c.clk = 0;
         true
     }
@@ -1486,10 +1516,15 @@ fn client_key(msg: &Message) -> (u32, u32) {
 
 /// Who opens a node, as far as its queue is concerned.
 #[derive(Clone, Copy)]
-struct Opener { vt: u32, system: bool, graphical: bool, user: Option<u32> }
+struct Opener {
+    vt: u32, system: bool, graphical: bool, user: Option<u32>, early: bool,
+    /// It may be its session's compositor: the entry of `EvdevState::leaders`
+    /// it replaces or has, and its own.
+    leads: Option<((u32, u32), (u32, u32))>,
+}
 
 /// The in-kernel console drain: it follows the VT on screen.
-const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, user: None };
+const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, user: None, early: false, leads: None };
 
 /// open(2) of node `dev` by task `pid`, after the check of the node's mode.
 /// 0, or a negative errno.
@@ -1500,6 +1535,10 @@ const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, u
 /// session (`/proc/<pid>/sessionid`) of the VT on screen. A gamepad opens for
 /// the login session of any VT. A login without a VT, as over ssh, and a
 /// service have neither: EACCES.
+///
+/// Until the first login id is written, the node's mode decides alone: the
+/// kernel may have been put on a system whose greetd and login know none.
+/// What is opened that way ends with it, see [`evdev_logins_kept`].
 ///
 /// The queue belongs to that session's VT, or for a privileged opener to its
 /// graphical session's, else to the VT on screen.
@@ -1513,12 +1552,23 @@ fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
         let o = if sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) {
             let g = tty_server::vt::graphical_vt_of(pid);
             Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32,
-                     system: g.is_none(), graphical: g.is_some(), user: None }
+                     system: g.is_none(), graphical: g.is_some(), user: None, early: false, leads: None }
+        } else if !sched::audit::kept() {
+            report_no_logins();
+            let g = tty_server::vt::graphical_vt_of(pid);
+            Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32, system: false,
+                     graphical: g.is_some(), user: Some(sched::euid_of(pid)), early: true, leads: None }
         } else {
-            let Some((vt, graphical)) = sched::audit::session_of(pid).and_then(tty_server::vt::vt_of_login)
+            let Some((uid, login)) = sched::audit::of(pid).filter(|a| a.1 != sched::audit::UNSET)
                 else { return -13 }; // EACCES
+            let Some((vt, graphical)) = tty_server::vt::vt_of_login(login) else { return -13 };
             if !pad && vt != tty_server::vt::active() { return -13; }
-            Opener { vt: vt as u32, system: false, graphical, user: Some(sched::euid_of(pid)) }
+            let me = (login, sched::tgid_of(pid));
+            let leads = if graphical { leader_on(vt) } else { None }.and_then(|l| {
+                let alive = l.0 == login && sched::audit::session_of(l.1) == Some(login);
+                (l == me || (!alive && !pad)).then_some((l, me))
+            });
+            Opener { vt: vt as u32, system: false, graphical, user: Some(uid), early: false, leads }
         };
         let f = unsafe { arch_interrupt_save() };
         let done = {
@@ -1531,6 +1581,47 @@ fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
             Some(false) => return -24, // EMFILE: no place
             None => {}
         }
+    }
+}
+
+/// [`EvdevState::leaders`] of VT `vt` (1-based).
+fn leader_on(vt: usize) -> Option<(u32, u32)> {
+    let f = unsafe { arch_interrupt_save() };
+    let l = STATE.lock().leaders.get(vt - 1).copied();
+    unsafe { arch_interrupt_restore(f); }
+    l
+}
+
+/// Once: input devices open by the mode of their nodes for now.
+fn report_no_logins() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) { return; }
+    for &b in b"\n[EVDEV] no login has written /proc/self/loginuid yet: input devices open by file mode alone (is greetd older than the kernel?)\n" {
+        unsafe { arch_serial_putc(b); }
+    }
+}
+
+/// The first login id was written (`sched::audit::kept`): what was opened by
+/// the node's mode alone is revoked, but for a graphical session's devices,
+/// which only a greetd that writes no login id can have begun before.
+/// Called by the VFS in task context with no lock held.
+#[no_mangle]
+pub extern "C" fn evdev_logins_kept() {
+    SESSION_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    let mut woken = 0u32;
+    for i in 0..MAX_CLIENTS {
+        let f = unsafe { arch_interrupt_save() };
+        {
+            let mut st = STATE.lock();
+            let c = &st.clients[i];
+            let (dev, open_id, pid) = (c.dev_id, c.open_id, c.pid);
+            if c.in_use && c.early && !c.graphical && st.revoke(dev, open_id, pid) == 0 { woken |= 1 << dev; }
+        }
+        unsafe { arch_interrupt_restore(f); }
+    }
+    for dev in 0..MAX_DEVICES as u32 {
+        if woken & (1 << dev) != 0 { wake_dev(dev); }
     }
 }
 

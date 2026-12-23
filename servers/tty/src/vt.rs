@@ -1744,11 +1744,32 @@ pub(crate) fn text_vt_of(sid: u32) -> u32 {
     }
 }
 
-/// The text login on VT `n` (0: none) has lost its terminal: the input devices
-/// opened in it end too. After the hangup, so that none is opened in it any
-/// more. Task context, no lock held.
-pub(crate) fn text_session_ended(n: u32) {
-    if n != 0 { unsafe { evdev_vt_session(n, 0, TEXT_ENDS) } }
+/// Session `sid` has lost VT `n` (0: none), its terminal. A graphical session
+/// that a program of it began there ends as well, with the VT's modes, and so
+/// do the input devices opened in either. `login` is its login session, taken
+/// before the hangup; this runs after it, so that nothing new begins in the
+/// session meanwhile. Task context, no lock held.
+///
+/// A graphical session of another login that has a right of its own to the VT
+/// (greetd's worker) stays, and what belongs to it.
+pub(crate) fn text_session_ended(n: u32, login: Option<u32>) {
+    if n == 0 { return; }
+    let i = n as usize - 1;
+    let held = { let m = MODES.lock(); (m[i].session, m[i].login, m[i].gfx_owner, m[i].owner) };
+    let (session, session_login, gfx_owner, owner) = held;
+    let ended = |l: Option<u32>| l.is_some() && l == login;
+    // Its right to the VT was the terminal, which it has no more.
+    let lost = |p: u32| !sched::caps::host_capable_of(p, sched::caps::CAP_SYS_TTY_CONFIG)
+        && sched::sid_of(p).try_into().map_or(true, |sid| text_vt_of(sid) != n);
+    let session_ends = session != 0 && (ended(session_login) || lost(session));
+    let session_stays = session != 0 && !session_ends;
+    let goes = |p: u32| p != 0 && ((p == session && session_ends)
+        || ended(sched::audit::session_of(p)) || (!session_stays && lost(p)));
+    let gone = [if session_ends { session } else { 0 },
+                if goes(gfx_owner) { gfx_owner } else { 0 },
+                if goes(owner) { owner } else { 0 }];
+    if gone != [0; 3] { let_go(|p| gone.contains(&p), 1 << i, true); }
+    unsafe { evdev_vt_session(n, 0, TEXT_ENDS) }
 }
 
 /// The login session (`sched::audit`) VT `idx` belongs to: the graphical one's,
@@ -1777,13 +1798,21 @@ pub fn vt_of_login(login: u32) -> Option<(usize, bool)> {
 /// way back. The watchdog is the backstop for a *live* process that will not
 /// answer; a dead one should cost nothing.
 pub fn cleanup_pid(pid: u32) {
-    if pid == 0 { return; }
+    if pid != 0 { let_go(|p| p == pid, u32::MAX, false); }
+}
+
+/// Take from the processes `who` says what they hold of the VTs `vts` (bit i:
+/// VT i): the graphical session, the graphics mode and the switch handshake;
+/// with `keys` the keyboard mode of a VT that leaves the graphics mode too.
+/// Task context, no lock held.
+fn let_go(who: impl Fn(u32) -> bool, vts: u32, keys: bool) {
+    let who = |i: usize, p: u32| p != 0 && vts & (1 << i) != 0 && who(p);
     let mut ended = 0u32; // bit i: VT i lost its graphical session
     {
         let mut m = MODES.lock();
-        if !m.iter().any(|v| v.owner == pid || v.gfx_owner == pid || v.session == pid) { return; }
+        if !m.iter().enumerate().any(|(i, v)| who(i, v.owner) || who(i, v.gfx_owner) || who(i, v.session)) { return; }
         for (i, v) in m.iter_mut().enumerate() {
-            if v.session == pid { v.session = 0; ended |= 1 << i; }
+            if who(i, v.session) { v.session = 0; ended |= 1 << i; }
         }
     }
     // Before the VT is a text console again: what the session's processes left
@@ -1798,7 +1827,7 @@ pub fn cleanup_pid(pid: u32) {
     {
         let mut m = MODES.lock();
         for (i, v) in m.iter_mut().enumerate() {
-            if v.owner == pid {
+            if who(i, v.owner) {
                 v.owner = 0;
                 v.mode = VT_AUTO;
                 touched = true;
@@ -1809,10 +1838,11 @@ pub fn cleanup_pid(pid: u32) {
             // manager died with it. Without this the console of that VT stays
             // dark — and its keyboard stays away from the line discipline —
             // until someone happens to issue KD_TEXT by hand.
-            if v.gfx_owner == pid {
+            if who(i, v.gfx_owner) {
                 v.gfx_owner = 0;
                 if v.graphics {
                     v.graphics = false;
+                    if keys { v.kb_mode_p1 = 0; }
                     text_again |= 1 << i;
                 }
             }
@@ -1821,7 +1851,13 @@ pub fn cleanup_pid(pid: u32) {
     if text_again != 0 {
         stats::GFX_REVERTED.fetch_add(text_again.count_ones() as u64, Ordering::Relaxed);
         let a = active_idx();
-        if text_again & (1 << a) != 0 { set_active_text_now(a); }
+        if text_again & (1 << a) != 0 {
+            if keys {
+                ACTIVE.store(active_word(a, active_is_graphics(), 0), Ordering::Relaxed);
+                crate::keyboard::repeat_cancel();
+            }
+            set_active_text_now(a);
+        }
     }
     if !touched { return; }
     match PHASE.load(Ordering::Relaxed) {

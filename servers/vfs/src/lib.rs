@@ -10977,11 +10977,16 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             // Linux proc_loginuid_write: a task sets its own only.
             if tid != sched::current_pid() { return err_reply(-1); }
             let id = core::str::from_utf8(s).ok().and_then(|t| t.parse::<u32>().ok());
-            match id {
+            let r = match id {
                 None => -22,
                 Some(sched::audit::UNSET) => sched::audit::set_loginuid(sched::audit::UNSET),
                 Some(id) => sched::ns::to_k(0, userns, id).map_or(-22, sched::audit::set_loginuid),
+            };
+            if r > 0 {
+                extern "C" { fn evdev_logins_kept(); }
+                unsafe { evdev_logins_kept() };
             }
+            r.min(0)
         }
         SnapSet::Hvs => {
             extern "C" { fn kernel_hvs_stats_reset(); }
