@@ -1,5 +1,7 @@
 # t4mode: bimodal 4-thread rows and the fscore.fs=f2fs xfs collapse (2026-12-10)
 
+> **Historical numbers** (2026-12-10). The lesson about placing both vCPUs on one L3 domain still holds.
+
 ## Bug 1: bimodal t4 rows per boot = host placement, not the kernel
 
 Symptom (quiet Linux comparison on main 766ad527): per perfab boot, f2fs stat_hot_t4 was either ~8.9 us or ~34 us,

@@ -1,5 +1,7 @@
 # fsquick: stat of a missing path, and the f2fs mount lock (perf notes)
 
+> **Historical numbers** (early December 2026). Measured on the f2fs path that has since been removed.
+
 Plan: kdcache-plan.md step 1 (S1/S2 of kdcache-B.md). Measured with `perfab.sh --no-a --groups fs --reps 3`
 on x86_64 KVM (2 vCPUs), two boots (before = main 871c75e1, after = lane/fsquick), host load average 9-12.
 

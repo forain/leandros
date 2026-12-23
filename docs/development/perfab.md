@@ -56,9 +56,9 @@ scripts/perfab/perfab.sh down
 
 ## Quiet host
 
-`up`, `run` and `all` (and `knobcheck.sh`) take the merge farm's `quiet` lock (`quiet.sh hold`): the merge queue and lane farm runs start nothing new
-while a timing run waits for or holds the host, and running farm runs finish first (up to 60 min, then perfab exits 75). `PERFAB_QUIET=<path>` picks
-another `quiet.sh`; `PERFAB_QUIET=` (empty) disables the lock (a timing run on a busy host is not a measurement).
+`up`, `run` and `all` (and `knobcheck.sh`) run under `$PERFAB_QUIET hold` when that script exists (its default path is
+outside the repository; empty turns it off). It does not stop FleetCI from starting work on the same host, and a timing run on a busy host is not a
+measurement. For the numbers of one guest command, `fleet perf` keeps the machine free by itself ([workflow](workflow.md#locks-the-regress-farm-and-lane-discipline)).
 
 ## File-system group (`--groups fs`, lane fsperf)
 

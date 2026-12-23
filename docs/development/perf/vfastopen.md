@@ -1,4 +1,6 @@
-# vfastopen: typed kernel open + cheaper close (lane vp5 of orch/designs/vfspath.md, 2026-12-12)
+# vfastopen: typed kernel open + cheaper close (lane vp5, 2026-12-12)
+
+> **Historical numbers** (2026-12-12). `vfs.fastopen=0` still turns the typed open off for a new comparison.
 
 Base: main bf2cc3b9. x86_64 KVM, 4 vCPUs, `ec2bench fs CASE DIR 2`, median of 3 (one boot), ns/op, host load ~8-10 (other lanes + farm).
 tmpfs = `mount -t tmpfs /mnt/t`, f2fs = /home. "before" = the same kernel with `vfs.fastopen=0` (the typed open off).

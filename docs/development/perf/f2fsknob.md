@@ -1,5 +1,7 @@
 # f2fsknob: f2fs on fscore (`fscore.fs=f2fs`) against the legacy path (2026-12-11)
 
+> **Historical numbers** (2026-12-11). The old f2fs path and the `fscore.fs=f2fs` switch are gone: f2fs always runs on fscore now, so the comparison cannot be repeated.
+
 Goal: with the knob on, every f2fs perfab row at least as fast as the legacy path, then make fscore the f2fs default.
 Result: most rows now are, the metadata-mutation rows are not, so **the default stays OFF** (`fscore.fs=f2fs` or
 mount option `fscore=1` turns it on; the revert-style default flip was built, passed the farm and was reverted).
