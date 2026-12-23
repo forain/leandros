@@ -151,7 +151,29 @@ fn serial_byte(b: u8) {
 
 #[cfg(target_arch = "x86_64")]
 fn serial_str(s: &[u8]) {
+    if FATAL.load(core::sync::atomic::Ordering::Relaxed) {
+        // The report of a fatal exception, the other CPUs stopped: the kernel's console, for the log and the screen.
+        extern "C" { fn serial_print(s: *const u8, len: usize); }
+        unsafe { serial_print(s.as_ptr(), s.len()); }
+        return;
+    }
     for &b in s { serial_byte(b); }
+}
+
+/// Set for good once this kernel ends with a fatal exception.
+#[cfg(target_arch = "x86_64")]
+static FATAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// End this kernel as a panic does (kernel/src/main.rs `kernel_fatal`): the other CPUs stop, `report` prints `ctx`, the log is
+/// saved, the reset policy applies. A plain halt here left the others running into the locks this CPU holds.
+#[cfg(target_arch = "x86_64")]
+fn fatal<T>(report: extern "C" fn(*const ()), ctx: &T) -> ! {
+    extern "C" { fn kernel_fatal(report: extern "C" fn(*const ()), ctx: *const ()) -> !; }
+    unsafe {
+        // May have landed in a ring-0 window with user GS: everything from here on reads the per-CPU block.
+        super::syscall::set_cpu_gs(crate::smp::arch_cpu_id_paranoid());
+        kernel_fatal(report, ctx as *const T as *const ())
+    }
 }
 
 /// Print a u64 as 16 hex digits.
@@ -260,7 +282,7 @@ const fn fault_siginfo(vector: u64, error_code: u64, cr2: u64, rip: u64) -> (u32
     }
 }
 
-/// Generate a print-and-halt handler for exceptions that are never a user
+/// Generate the handler for exceptions that are never a user
 /// task's own fault (the catch-all). Taken from ring 3 they still kill the
 /// task — there is nothing else to do — but they never reach a user signal
 /// handler. Not for the IST vectors (NMI, #DF, #MC): see `fatal_ist`.
@@ -286,41 +308,57 @@ fn fatal_exception(frame: &InterruptStackFrame, vector: u64, error_code: u64) ->
         serial_str(b": task killed\r\n");
         sched::exit_group_signal(fault_signal(vector));
     }
-    print_exception(frame, vector, error_code);
-    loop { unsafe { core::arch::asm!("hlt", options(nomem, nostack)); } }
+    fatal(report_plain, &PlainFault { frame, vector, error_code, rbp: 0 })
 }
 
-/// Print-and-halt for the IST vectors (#DF, #MC): never the task's doing, and
+/// A fatal exception of which only the hardware frame is known (`rbp` 0: no backtrace).
+#[cfg(target_arch = "x86_64")]
+struct PlainFault<'a> { frame: &'a InterruptStackFrame, vector: u64, error_code: u64, rbp: u64 }
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn report_plain(ctx: *const ()) {
+    let f = unsafe { &*(ctx as *const PlainFault) };
+    FATAL.store(true, core::sync::atomic::Ordering::Relaxed);
+    print_exception(f.frame, f.vector, f.error_code);
+    print_backtrace_from(f.rbp, f.frame.sp);
+}
+
+/// The return addresses of the interrupted kernel context.
+#[cfg(target_arch = "x86_64")]
+fn print_backtrace_from(rbp: u64, rsp: u64) {
+    extern "C" { fn print_backtrace(bt: *const u64, n: usize); }
+    let mut bt = [0u64; 24];
+    let n = walk_frames(rbp, rsp, &mut bt);
+    unsafe { print_backtrace(bt.as_ptr(), n); }
+}
+
+/// The end for the IST vectors (#DF, #MC): never the task's doing, and
 /// never `exit_group_signal` -- that would schedule away while this CPU's
 /// frame lives on its IST stack, which the next #DF/#MC on this CPU starts
 /// over at the top. A machine check is fatal here (no MCE recovery).
 #[cfg(target_arch = "x86_64")]
 fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
-    // May have landed in a ring-0 window with user GS: the printer calls cpu_id().
-    let cpu = unsafe { crate::smp::arch_cpu_id_paranoid() };
-    unsafe { super::syscall::set_cpu_gs(cpu); }
+    fatal(report_ist, &PlainFault { frame, vector, error_code, rbp: 0 })
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn report_ist(ctx: *const ()) {
+    let f = unsafe { &*(ctx as *const PlainFault) };
+    let frame = f.frame;
+    FATAL.store(true, core::sync::atomic::Ordering::Relaxed);
     // A kernel stack overflow ends here: the #PF on the guard page could not
     // push its frame, so the CPU escalated to #DF on its own IST stack.
-    let mut overflow = false;
-    if vector == 8 && frame.cs & 3 == 0 {
+    if f.vector == 8 && frame.cs & 3 == 0 {
         let sp = frame.sp as usize;
         if let Some(kind) = crate::gdt::ist_guard_hit(sp).map(|k| ("ist-", k)).or_else(|| mm::kstack::describe(sp.wrapping_sub(512)).map(|k| ("", k))) {
-            serial_str(b"[KERN] kernel stack overflow cpu="); serial_dec(cpu as u64);
+            serial_str(b"[KERN] kernel stack overflow cpu="); serial_dec(unsafe { crate::smp::arch_cpu_id_paranoid() } as u64);
             serial_str(b" task="); serial_dec(sched::current_pid() as u64);
             serial_str(b" sp=0x"); serial_hex64(frame.sp);
             serial_str(b" rip=0x"); serial_hex64(frame.ip);
             serial_str(b" ("); serial_str(kind.0.as_bytes()); serial_str(kind.1.as_bytes()); serial_str(b" stack guard)\r\n");
-            overflow = true;
         }
     }
-    print_exception(frame, vector, error_code);
-    if overflow {
-        extern "C" { fn kernel_fatal_halt() -> !; } // board reset policy, as a panic
-        super::kvm::svm::emergency_disable(); // like the panic handler: leave SVM before the halt/reset
-        super::pv_disable_self();
-        unsafe { kernel_fatal_halt() }
-    }
-    loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
+    print_exception(frame, f.vector, f.error_code);
 }
 
 /// kexec hand-off (`kernel/src/kexec/exec_x86_64.rs`) and the stop of the other
@@ -386,7 +424,7 @@ fn kernel_va_mapped(va: u64) -> bool {
 ///   it (what Linux's nested-NMI dance handles). Here nothing can fault: no
 ///   locks, no allocation, no user memory, and the stack walk reads only
 ///   words whose page `kernel_va_mapped` confirmed. #MC and #DF have their
-///   own IST stacks and halt. So no nested-NMI guard is needed; a path that
+///   own IST stacks and never return. So no nested-NMI guard is needed; a path that
 ///   can fault added here would need one.
 /// * **No scheduling.** An unknown NMI is logged and ignored, never fatal: a
 ///   probe NMI arriving after the watchdog gave up waiting (2 ms) finds its
@@ -477,12 +515,17 @@ fn nmi_walk_interrupted(cpu: usize, frame: &InterruptStackFrame, rbp_here: u64, 
     n
 }
 
-/// Panic-path backtrace of the calling context: follows the RBP chain upward within the current
-/// kernel stack, every word checked as mapped first. Allocation- and lock-free.
+/// Panic-path backtrace of the calling context. Allocation- and lock-free.
 #[cfg(target_arch = "x86_64")]
 pub fn panic_backtrace(bt: &mut [u64]) -> usize {
-    let (mut fp, sp): (u64, u64);
+    let (fp, sp): (u64, u64);
     unsafe { core::arch::asm!("mov {}, rbp", "mov {}, rsp", out(reg) fp, out(reg) sp, options(nomem, nostack)); }
+    walk_frames(fp, sp, bt)
+}
+
+/// Follow the RBP chain from `fp` upward within the kernel stack that holds `sp`, every word checked as mapped first.
+#[cfg(target_arch = "x86_64")]
+fn walk_frames(mut fp: u64, sp: u64, bt: &mut [u64]) -> usize {
     let size = sched::KERNEL_STACK_SIZE as u64;
     let hi = (sp & !(size - 1)).wrapping_add(size);
     let mut n = 0usize;
@@ -809,44 +852,7 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
     }
 
     if !from_user {
-        let isf = InterruptStackFrame {
-            ip: frame.rip, cs: frame.cs, flags: frame.rflags, sp: frame.rsp, ss: frame.ss,
-        };
-        print_exception(&isf, vector, error_code);
-        if vector == 14 { serial_str(b"CR2=0x"); serial_hex64(cr2); serial_str(b"\r\n"); }
-        if vector == 14 && mm::tasktab::in_window(cr2 as usize) { serial_str(b"[KERN] tasktab idx beyond cap (slot index never published)\r\n"); }
-        // The rest of the machine state a kernel-mode fault needs to be
-        // diagnosed from one serial dump: which CPU and task, which page
-        // table, the general registers (a corrupt pointer is usually still
-        // sitting in one of them), and the page-table walk of the faulting
-        // address so "not present" can be told apart from "wrong CR3".
-        serial_str(b"CR3=0x");   serial_hex64(cr3);
-        serial_str(b" CPU=0x");  serial_hex64(unsafe { sched::cpu_id() } as u64);
-        serial_str(b" PID=0x");  serial_hex64(sched::current_pid() as u64);
-        serial_str(b"\r\n");
-        serial_str(b"RAX=0x"); serial_hex64(frame.rax); serial_str(b" RBX=0x"); serial_hex64(frame.rbx);
-        serial_str(b" RCX=0x"); serial_hex64(frame.rcx); serial_str(b" RDX=0x"); serial_hex64(frame.rdx); serial_str(b"\r\n");
-        serial_str(b"RSI=0x"); serial_hex64(frame.rsi); serial_str(b" RDI=0x"); serial_hex64(frame.rdi);
-        serial_str(b" RBP=0x"); serial_hex64(frame.rbp); serial_str(b" R8 =0x"); serial_hex64(frame.r8);  serial_str(b"\r\n");
-        serial_str(b"R9 =0x"); serial_hex64(frame.r9);  serial_str(b" R10=0x"); serial_hex64(frame.r10);
-        serial_str(b" R11=0x"); serial_hex64(frame.r11); serial_str(b" R12=0x"); serial_hex64(frame.r12); serial_str(b"\r\n");
-        serial_str(b"R13=0x"); serial_hex64(frame.r13); serial_str(b" R14=0x"); serial_hex64(frame.r14);
-        serial_str(b" R15=0x"); serial_hex64(frame.r15); serial_str(b"\r\n");
-        if vector == 14 {
-            serial_str(b"page-table walk of CR2 in CR3:\r\n");
-            unsafe { super::paging::debug_walk_pte((cr3 & !0xFFF) as usize, cr2 as usize); }
-        }
-        // A few words of the kernel stack: the return addresses in them are
-        // the only backtrace a release kernel has.
-        serial_str(b"stack:");
-        for i in 0..24u64 {
-            let p = (frame.rsp + i * 8) as *const u64;
-            if (p as u64) < 0xFFFF_8000_0000_0000 { break; }
-            if i % 4 == 0 { serial_str(b"\r\n  "); }
-            serial_hex64(unsafe { p.read_volatile() }); serial_str(b" ");
-        }
-        serial_str(b"\r\n");
-        loop { unsafe { core::arch::asm!("hlt", options(nomem, nostack)); } }
+        fatal(report_fault, &KernelFault { frame, vector, error_code, cr2, cr3 });
     }
 
     // A user fault with a handler installed: queue SIGSEGV/SIGBUS/… with its
@@ -881,6 +887,54 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
         serial_str(b": task killed\r\n");
     }
     sched::exit_group_signal(sig);
+}
+
+/// A fault in kernel mode that nothing handled, with the whole register file.
+#[cfg(target_arch = "x86_64")]
+struct KernelFault<'a> { frame: &'a sched::context::UserFrame, vector: u64, error_code: u64, cr2: u64, cr3: u64 }
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn report_fault(ctx: *const ()) {
+    let &KernelFault { frame, vector, error_code, cr2, cr3 } = unsafe { &*(ctx as *const KernelFault) };
+    FATAL.store(true, core::sync::atomic::Ordering::Relaxed);
+    let isf = InterruptStackFrame {
+        ip: frame.rip, cs: frame.cs, flags: frame.rflags, sp: frame.rsp, ss: frame.ss,
+    };
+    print_exception(&isf, vector, error_code);
+    if vector == 14 { serial_str(b"CR2=0x"); serial_hex64(cr2); serial_str(b"\r\n"); }
+    if vector == 14 && mm::tasktab::in_window(cr2 as usize) { serial_str(b"[KERN] tasktab idx beyond cap (slot index never published)\r\n"); }
+    // The rest of the machine state a kernel-mode fault needs to be
+    // diagnosed from one serial dump: which CPU and task, which page
+    // table, the general registers (a corrupt pointer is usually still
+    // sitting in one of them), and the page-table walk of the faulting
+    // address so "not present" can be told apart from "wrong CR3".
+    serial_str(b"CR3=0x");   serial_hex64(cr3);
+    serial_str(b" CPU=0x");  serial_hex64(unsafe { sched::cpu_id() } as u64);
+    serial_str(b" PID=0x");  serial_hex64(sched::current_pid() as u64);
+    serial_str(b"\r\n");
+    serial_str(b"RAX=0x"); serial_hex64(frame.rax); serial_str(b" RBX=0x"); serial_hex64(frame.rbx);
+    serial_str(b" RCX=0x"); serial_hex64(frame.rcx); serial_str(b" RDX=0x"); serial_hex64(frame.rdx); serial_str(b"\r\n");
+    serial_str(b"RSI=0x"); serial_hex64(frame.rsi); serial_str(b" RDI=0x"); serial_hex64(frame.rdi);
+    serial_str(b" RBP=0x"); serial_hex64(frame.rbp); serial_str(b" R8 =0x"); serial_hex64(frame.r8);  serial_str(b"\r\n");
+    serial_str(b"R9 =0x"); serial_hex64(frame.r9);  serial_str(b" R10=0x"); serial_hex64(frame.r10);
+    serial_str(b" R11=0x"); serial_hex64(frame.r11); serial_str(b" R12=0x"); serial_hex64(frame.r12); serial_str(b"\r\n");
+    serial_str(b"R13=0x"); serial_hex64(frame.r13); serial_str(b" R14=0x"); serial_hex64(frame.r14);
+    serial_str(b" R15=0x"); serial_hex64(frame.r15); serial_str(b"\r\n");
+    if vector == 14 {
+        serial_str(b"page-table walk of CR2 in CR3:\r\n");
+        unsafe { super::paging::debug_walk_pte((cr3 & !0xFFF) as usize, cr2 as usize); }
+    }
+    // A few words of the kernel stack: the return addresses in them are
+    // the only backtrace a release kernel has.
+    serial_str(b"stack:");
+    for i in 0..24u64 {
+        let p = (frame.rsp + i * 8) as *const u64;
+        if !kernel_va_mapped(p as u64) { break; }
+        if i % 4 == 0 { serial_str(b"\r\n  "); }
+        serial_hex64(unsafe { p.read_volatile() }); serial_str(b" ");
+    }
+    serial_str(b"\r\n");
+    print_backtrace_from(frame.rbp, frame.rsp);
 }
 
 // Non-x86 stubs (satisfy the compiler on other targets).
