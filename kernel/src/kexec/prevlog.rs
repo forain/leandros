@@ -27,7 +27,7 @@
 //! that hangs until the watchdog ends it shows how far it came. A power cut, or
 //! another system booted in between, loses them.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Buffer size (an order-2 buddy block).
 pub const SIZE: usize = 16 * 1024;
@@ -108,8 +108,8 @@ pub fn tee(b: &[u8]) {
     let n = b.len().min(CAP - p);
     unsafe {
         core::ptr::copy_nonoverlapping(b.as_ptr(), (va + HDR + p) as *mut u8, n);
-        // Monotonic enough: `seal` writes the final value.
-        core::ptr::write_volatile((va + 8) as *mut u32, (p + n) as u32);
+        // Another CPU may have written a later piece already: the length only grows.
+        (*((va + 8) as *const AtomicU32)).fetch_max((p + n) as u32, Ordering::Relaxed);
     }
     if TO_RAM.load(Ordering::Relaxed) {
         clean(va + HDR + p, n);
