@@ -404,6 +404,7 @@ fn build(fs: &Synth) {
         let spec = if dir { Spec::dir(0o555) } else { Spec::text("") };
         let _ = fs.add_ino(fscore::synth::ROOT, n, spec, vfs_server::proc_ramfs_ino(&path_of(n)));
     }
+    let _ = fs.add_ino(fscore::synth::ROOT, b"kmsg", Spec::text("").with_mode(0o400), vfs_server::proc_pid_ino(b"kmsg", b""));
 }
 
 fn memo_key() -> Option<u64> {

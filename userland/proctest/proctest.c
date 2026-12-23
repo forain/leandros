@@ -36,6 +36,8 @@
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
+ *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
+ *   dmesg_restrict       who may read the log at 0 and at 1             [root]
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
  *                        a new id each time, kept by orphans, changed with
  *                        CAP_AUDIT_CONTROL only, and by the task itself only
@@ -89,10 +91,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
+#include <sys/uio.h>
+#include <poll.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/mount.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -2475,6 +2481,144 @@ static void proc_write_files(void) {
     if (bad) fail(n, "%d wrong", bad); else pass(n);
 }
 
+/* Read records until one contains `mark`; its text in `b`. Numbers must grow by one from record to record. */
+static int kmsg_find(int fd, const char *mark, char *b, size_t cap, char *why, size_t wl) {
+    unsigned long long last = 0, seq; int have = 0;
+    for (int k = 0; k < 20000; k++) {
+        ssize_t r = read(fd, b, cap - 1);
+        if (r < 0 && errno == EPIPE) { have = 0; continue; }
+        if (r < 0) { snprintf(why, wl, "read: %s before '%s'", strerror(errno), mark); return -1; }
+        b[r] = 0;
+        if (sscanf(b, "%*u,%llu,%*u,-;", &seq) != 1 || b[r - 1] != '\n') { snprintf(why, wl, "no record: %.60s", b); return -1; }
+        if (have && seq != last + 1) { snprintf(why, wl, "number %llu after %llu", seq, last); return -1; }
+        have = 1; last = seq;
+        if (strstr(b, mark)) return 0;
+    }
+    snprintf(why, wl, "'%s' not found", mark);
+    return -1;
+}
+
+static void kernel_log(void) {
+    const char *n = "kernel_log";
+    char b[8192], mark[64], line[128], why[160] = "";
+    struct stat st;
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    if (stat("/dev/kmsg", &st) || !S_ISCHR(st.st_mode) || st.st_rdev != makedev(1, 11) || (st.st_mode & 07777) != 0644) { fail(n, "node /dev/kmsg mode %o", (unsigned)st.st_mode); return; }
+    int fd = open("/dev/kmsg", O_RDWR | O_NONBLOCK);
+    if (fd < 0) { fail(n, "open: %s", strerror(errno)); return; }
+    /* a level, bytes that need an escape */
+    snprintf(mark, sizeof mark, "proctest-%d-a", (int)getpid());
+    if (lseek(fd, 0, SEEK_END) != 0) { fail(n, "SEEK_END: %s", strerror(errno)); goto out; }
+    int l = snprintf(line, sizeof line, "<3>%s x\\y\tz\n", mark);
+    if (write(fd, line, l) != l) { fail(n, "write: %s", strerror(errno)); goto out; }
+    if (kmsg_find(fd, mark, b, sizeof b, why, sizeof why)) { fail(n, "%s", why); goto out; }
+    if (atoi(b) != 11 || !strstr(b, " x\\x5cy\\x09z\n")) { fail(n, "record: %s", b); goto out; }
+    /* a writev is one record; without a level it is user.warning */
+    snprintf(mark, sizeof mark, "proctest-%d-b", (int)getpid());
+    struct iovec v[3] = { { mark, strlen(mark) }, { " two", 4 }, { " three", 6 } };
+    if (writev(fd, v, 3) != (ssize_t)strlen(mark) + 10) { fail(n, "writev: %s", strerror(errno)); goto out; }
+    if (kmsg_find(fd, mark, b, sizeof b, why, sizeof why)) { fail(n, "%s", why); goto out; }
+    if (atoi(b) != 12 || !strstr(b, "-b two three\n")) { fail(n, "writev record: %s", b); goto out; }
+    /* limits */
+    static char big[1025];
+    memset(big, 'x', sizeof big);
+    if (write(fd, big, sizeof big) != -1 || errno != EINVAL) { fail(n, "write of 1025: %s", strerror(errno)); goto out; }
+    if (lseek(fd, 1, SEEK_SET) != -1 || errno != ESPIPE) { fail(n, "lseek 1: %s", strerror(errno)); goto out; }
+    if (lseek(fd, 0, SEEK_CUR) != -1 || errno != EINVAL) { fail(n, "SEEK_CUR: %s", strerror(errno)); goto out; }
+    if (lseek(fd, 0, SEEK_SET) != 0 || read(fd, b, 4) != -1 || errno != EINVAL) { fail(n, "short read: %s", strerror(errno)); goto out; }
+    if (kmsg_find(fd, mark, b, sizeof b, why, sizeof why)) { fail(n, "from the start: %s", why); goto out; }
+    /* poll and a blocking read wake for a new line */
+    int bl = open("/dev/kmsg", O_RDONLY);
+    if (bl < 0 || lseek(bl, 0, SEEK_END)) { fail(n, "second open: %s", strerror(errno)); goto out; }
+    snprintf(mark, sizeof mark, "proctest-%d-c", (int)getpid());
+    pid_t c = fork();
+    if (c == 0) {
+        usleep(200000); int w = open("/dev/kmsg", O_WRONLY);
+        l = snprintf(line, sizeof line, "%s\n", mark);
+        _exit(write(w, line, l) != l);
+    }
+    alarm(20);
+    int e = kmsg_find(bl, mark, b, sizeof b, why, sizeof why);
+    alarm(0); close(bl);
+    int ws = 0; waitpid(c, &ws, 0);
+    if (e || ws) { fail(n, "blocking read: %s, writer %#x", why, ws); goto out; }
+    lseek(fd, 0, SEEK_END);
+    c = fork();
+    if (c == 0) { usleep(200000); int w = open("/dev/kmsg", O_WRONLY); _exit(write(w, "proctest poll\n", 14) != 14); }
+    struct pollfd p = { fd, POLLIN, 0 };
+    int pr = poll(&p, 1, 10000);
+    waitpid(c, &ws, 0);
+    if (pr != 1 || !(p.revents & POLLIN)) { fail(n, "poll: %d %x", pr, p.revents); goto out; }
+    /* syslog(2) */
+    int size = klogctl(10, NULL, 0);
+    char *all = size > 0 ? malloc((size_t)size + 1) : NULL;
+    if (!all) { fail(n, "SIZE_BUFFER: %d %s", size, strerror(errno)); goto out; }
+    int got = klogctl(3, all, size);
+    if (got <= 0) { fail(n, "READ_ALL: %s", strerror(errno)); free(all); goto out; }
+    all[got] = 0;
+    char *at = strstr(all, mark);
+    if (all[0] != '<' || !at) { fail(n, "READ_ALL: %.60s, mark %s", all, at ? "there" : "missing"); free(all); goto out; }
+    while (at > all && at[-1] != '\n') at--;
+    if (strncmp(at, "<12>[", 5)) { fail(n, "READ_ALL line: %.40s", at); free(all); goto out; }
+    got = klogctl(3, all, 200);
+    if (got <= 0 || got > 200 || all[0] != '<' || all[got - 1] != '\n') { fail(n, "READ_ALL of 200: %d", got); free(all); goto out; }
+    free(all);
+    if (klogctl(3, NULL, 10) != -1 || errno != EINVAL || klogctl(3, b, -1) != -1 || errno != EINVAL || klogctl(77, NULL, 0) != -1 || errno != EINVAL
+        || klogctl(3, (char *)8, 100) != -1 || errno != EFAULT || klogctl(8, NULL, 9) != -1 || errno != EINVAL) { fail(n, "bad arguments: %s", strerror(errno)); goto out; }
+    /* /proc/kmsg takes what syslog(2) READ takes */
+    int pk = open("/proc/kmsg", O_RDONLY | O_NONBLOCK);
+    if (pk < 0 || fstat(pk, &st) || (st.st_mode & 0177777) != 0100400) { fail(n, "/proc/kmsg: %s, mode %o", strerror(errno), (unsigned)st.st_mode); goto out; }
+    while (read(pk, b, sizeof b) > 0) ;
+    if (errno != EAGAIN) { fail(n, "/proc/kmsg read: %s", strerror(errno)); close(pk); goto out; }
+    if (write(fd, "proctest last\n", 14) != 14 || klogctl(9, NULL, 0) <= 0) { fail(n, "SIZE_UNREAD"); close(pk); goto out; }
+    if (read(pk, b, 3) != 3 || b[0] != '<') { fail(n, "/proc/kmsg in pieces"); close(pk); goto out; }
+    close(pk);
+    pass(n);
+out:
+    close(fd);
+}
+
+static void dmesg_restrict(void) {
+    const char *n = "dmesg_restrict", *f = "/proc/sys/kernel/dmesg_restrict";
+    char was[16];
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    if (proc_get(f, was, sizeof was) < 0) { fail(n, "%s: %s", f, strerror(errno)); return; }
+    int w = open(f, O_WRONLY), bad = 0;
+    if (w < 0 || write(w, "2", 1) != -1 || errno != EINVAL) { fail(n, "took 2: %s", strerror(errno)); if (w >= 0) close(w); return; }
+    for (int on = 0; on < 2; on++) {
+        if (write(w, on ? "1" : "0", 1) != 1) { fail(n, "write: %s", strerror(errno)); bad = 1; break; }
+        int k = open("/proc/klog", O_RDONLY), d = open("/dev/kmsg", O_RDONLY);
+        if (k < 0 || d < 0 || klogctl(10, NULL, 0) <= 0) { fail(n, "root at %d: %s", on, strerror(errno)); bad = 1; }
+        if (k >= 0) close(k);
+        if (d >= 0) close(d);
+        pid_t c = fork();
+        if (c == 0) {
+            char b[4096];
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            int e = on ? EPERM : 0;
+            #define WANT(x, code) do { errno = 0; long r_ = (x); if (e ? (r_ != -1 || errno != e) : r_ < 0) _exit(code); } while (0)
+            WANT(open("/proc/klog", O_RDONLY), 2);
+            WANT(open("/dev/kmsg", O_RDONLY), 3);
+            WANT(klogctl(3, b, sizeof b), 4);
+            WANT(klogctl(10, NULL, 0), 5);
+            e = EPERM;
+            WANT(klogctl(2, b, sizeof b), 6);
+            WANT(klogctl(5, NULL, 0), 7);
+            e = EACCES;
+            WANT(open("/proc/kmsg", O_RDONLY), 8);
+            WANT(open("/dev/kmsg", O_WRONLY), 9);
+            WANT(open("/proc/sys/kernel/dmesg_restrict", O_WRONLY), 10);
+            #undef WANT
+            _exit(0);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "uid 1000 at %d: child st=%#x", on, st); bad = 1; }
+    }
+    if (write(w, was, strlen(was)) < 0) bad = 1;
+    close(w);
+    if (!bad) pass(n);
+}
+
 /* user, system and idle of the first line of /proc/stat, and btime */
 static int stat_times(unsigned long long v[4]) {
     static char b[16384];
@@ -3248,6 +3392,8 @@ int main(int argc, char **argv) {
     pid_dir_names();
     synth_reap();
     synth_pid_reuse_fd();
+    kernel_log();
+    dmesg_restrict();
     login_session();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);

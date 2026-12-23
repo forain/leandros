@@ -1029,6 +1029,7 @@ mod nr {
     pub const CLOCK_ADJTIME:  usize = 266;
     pub const CLOCK_SETTIME:  usize = 112;
     pub const SYSINFO:        usize = 179;
+    pub const SYSLOG:         usize = 116;
     pub const GETRLIMIT:      usize = 163;
     pub const SETRLIMIT:      usize = 164;
     pub const SENDFILE:       usize = 71;
@@ -1312,6 +1313,7 @@ mod nr {
     pub const CLOCK_ADJTIME:  usize = 305;
     pub const CLOCK_SETTIME:  usize = 227;
     pub const SYSINFO:        usize = 99;
+    pub const SYSLOG:         usize = 103;
     pub const TIME:           usize = 201;
     pub const GETRLIMIT:      usize = 97;
     pub const SETRLIMIT:      usize = 160;
@@ -2851,6 +2853,7 @@ fn dispatch_inner(
         ADJTIMEX => crate::timex::sys_adjtimex(a0),
         CLOCK_ADJTIME => crate::timex::sys_clock_adjtime(a0 as i32, a1),
         SYSINFO      => sys_sysinfo(a0),
+        SYSLOG       => sys_syslog(a0, a1, a2),
         SENDFILE     => sys_sendfile(a0, a1, a2, a3),
         // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) puts the
         // descriptors in a0/a2 with *offset pointers* in a1/a3, whereas
@@ -6475,6 +6478,13 @@ fn sys_time(tloc: usize) -> isize {
         let _ = sched::uaccess::write_user::<i64>(tloc, t);
     }
     t as isize
+}
+
+/// syslog(type, buf, len), see `crate::kmsg`. Only SYSLOG_ACTION_READ waits.
+fn sys_syslog(action: usize, buf: usize, len: usize) -> isize {
+    let pid = current_pid();
+    block_until_ready(false, || crate::kmsg::syslog(pid, action as i32, buf, len as i32),
+        || (sched::PollTag::bits(crate::kmsg::read_tag()), u64::MAX))
 }
 
 /// sys_sysinfo(info_ptr) — fill Linux `struct sysinfo` (112 bytes).
@@ -10103,6 +10113,13 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize, ap: u64
         if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, dev_id }) = vfs::vfs_get_node_kind(pid, fd) {
             if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
+            }
+            // One record of the kernel log.
+            if crate::kmsg::is_port(port) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > crate::kmsg::WRITE_MAX { return -22; }
+                if total == 0 { return 0; }
+                return match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => vfs_write(pid, fd, r, 0, true, b.as_ptr() as usize, total), Err(e) => e };
             }
             // A reply of a FUSE daemon: header and data in one message.
             if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {

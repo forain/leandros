@@ -4272,7 +4272,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 /// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
 /// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Dmesg, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
     fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
@@ -4291,6 +4291,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         // Test-only (mm/src/kfail.rs): exists only when booted with kmem.failinj=1.
         b"/proc/sys/vm/kfail" if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::KFail),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
+        b"/proc/sys/kernel/dmesg_restrict" => return Some(SysK::Dmesg),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -4316,6 +4317,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
+    v.push(alloc::string::String::from("sys/kernel/dmesg_restrict"));
     for f in sysvipc::ctl::FILES { v.push(alloc::format!("sys/kernel/{}", f)); }
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
@@ -4398,6 +4400,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u
         SysK::Prot(i) => { let l = oom_text(xattr::PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::Dmesg => out.extend_from_slice(if DMESG_RESTRICT.load(core::sync::atomic::Ordering::Relaxed) { b"1\n" } else { b"0\n" }),
         SysK::Ipc(k) => sysvipc::ctl::show(ns, k, out),
         SysK::FailNth => {
             for (i, v) in mm::failinj::status().iter().enumerate() {
@@ -4501,6 +4504,12 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
         SysK::KFail => {
             let tg = sched::tgid_of(pid) as u32;
             mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count)
+        }
+        SysK::Dmesg => {
+            let v = num(trim_nl(&data[..count.min(15)]))?;
+            if v > 1 { return Err(-22); }
+            DMESG_RESTRICT.store(v == 1, core::sync::atomic::Ordering::Relaxed);
+            Ok(count)
         }
         SysK::Ipc(k) => sysvipc::ctl::store(ns, k, &data[..count.min(127)]).map(|_| count),
         SysK::PidMax => {
@@ -11196,6 +11205,32 @@ pub fn set_proc_klog_ram(f: fn() -> bool) {
     PROC_KLOG_RAM.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// `kernel.dmesg_restrict`: 1 = reading the kernel log needs CAP_SYSLOG, 0 = everybody may. Kernel command line `dmesg_restrict=`.
+static DMESG_RESTRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn klog_cmdline(cmdline: &str) {
+    for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("dmesg_restrict=") { DMESG_RESTRICT.store(v == "1", core::sync::atomic::Ordering::Relaxed); }
+    }
+}
+/// CAP_SYSLOG in the initial user namespace.
+pub fn klog_capable(pid: u32) -> bool { sched::caps::pid_capable_in(pid, 0, 34) }
+/// May task `pid` read the kernel log (`/proc/klog`, `/dev/kmsg`, syslog(2) READ_ALL)?
+pub fn klog_may_read(pid: u32) -> bool { !DMESG_RESTRICT.load(core::sync::atomic::Ordering::Relaxed) || klog_capable(pid) }
+
+/// The port that serves `/dev/kmsg` (device 0) and `/proc/kmsg` (device 1).
+static KMSG_PORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+const KMSG_PROC: u32 = 1;
+pub fn set_kmsg_port(port: u32) { KMSG_PORT.store(port, core::sync::atomic::Ordering::Release); }
+fn is_kmsg(port: u32) -> bool { KMSG_PORT.load(core::sync::atomic::Ordering::Acquire) == port }
+/// Open of `/proc/kmsg`, a file of root with mode 0400.
+fn open_proc_kmsg(pid: u32, flags: u32) -> Result<VnodeKind, i32> {
+    let port = KMSG_PORT.load(core::sync::atomic::Ordering::Acquire);
+    if port == u32::MAX { return Err(-2); }
+    if flags & O_PATH == 0 && !xattr::may_access(&PROC_KMSG_META, &cred_of(pid), None, open_mask(flags)) { return Err(-13); }
+    cdev::port_open(pid, port, KMSG_PROC, true, flags)
+}
+const PROC_KMSG_META: xattr::FileMeta = xattr::FileMeta { mode: 0o100400, uid: 0, gid: 0 };
+
 fn gen_klog_ram() -> Option<VnodeKind> {
     let f = PROC_KLOG_RAM.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return None; }
@@ -12520,7 +12555,7 @@ fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// Files of ours that Linux has in debugfs or not at all: what every process does, kernel addresses, the contents of a screen,
 /// self-tests. Mode 0400, and an open needs CAP_SYS_ADMIN in the initial user namespace (a container's root has not).
 const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
@@ -13641,7 +13676,13 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
+        } else if lookup_path == b"/proc/kmsg" {
+            match open_proc_kmsg(pid, flags) {
+                Ok(v)  => v,
+                Err(e) => return err_reply(e),
+            }
         } else if lookup_path == b"/proc/klog" {
+            if !klog_may_read(pid) { return err_reply(-1); }
             match gen_klog() {
                 Ok(v)  => v,
                 Err(e) => return err_reply(e as i32),
@@ -14999,6 +15040,16 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
         // offset 0 (`noop_llseek` / `null_lseek`). uutils dd seeks its output
         // even for `of=/dev/null` and aborted with "Invalid seek" on ESPIPE.
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom => val_reply(0),
+        VnodeKind::DynamicDevice { port, open_id, .. } if is_kmsg(*port) => {
+            let (port, open_id) = (*port, *open_id);
+            tbls.release();
+            let mut m = Message::empty();
+            m.tag = VFS_LSEEK;
+            m.data[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+            m.data[16..24].copy_from_slice(&(whence as u64).to_le_bytes());
+            m.data[32..40].copy_from_slice(&(open_id as u64).to_le_bytes());
+            call_port(port, m)
+        }
         _ => err_reply(-29), // ESPIPE — not seekable (pipes, ttys, etc.)
     }
 }
@@ -21322,6 +21373,8 @@ fn dyn_dev_meta(major: u32, minor: u32) -> xattr::FileMeta {
         (189, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         // /dev/i2c-N (major 89): root only, as the SMBus/I2C buses carry DIMM SPDs, the EC and the battery.
         (89, _) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
+        // /dev/kmsg: everybody opens it, `kernel.dmesg_restrict` decides about reading.
+        (1, 11) => xattr::FileMeta { mode: S_IFCHR | 0o644, uid: 0, gid: 0 },
         // /dev/hci0: raw HCI, only btd (root) opens it (docs/servers/bluetooth.md A).
         (HCI_MAJOR, HCI_MINOR) => xattr::FileMeta { mode: S_IFCHR | 0o600, uid: 0, gid: 0 },
         _ => xattr::FileMeta { mode: S_IFCHR | 0o666, uid: 0, gid: 0 },
@@ -22179,6 +22232,10 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
     // st_rdev — libdrm computes major(st_rdev)==226 to find /sys/dev/char/226:0,
     // and libudev keys on it. The rdev comes from the registry (port, dev_id).
     if let VnodeKind::DynamicDevice { port, dev_id, .. } = kind {
+        if dev_id == KMSG_PROC && is_kmsg(port) {
+            write_stat_full(stat_ptr, 0o100400, 1, 0, proc_ino(b"/proc/kmsg"), 0, 0);
+            return ok_reply();
+        }
         let rdev = lookup_device_rdev(port, dev_id);
         let m = dyn_dev_node_meta(((rdev >> 8) & 0xfff) as u32, ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32);
         write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, 0, m.uid, m.gid, rdev);
@@ -22533,7 +22590,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
         && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
-        write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
+        write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) || strip_trailing_slash(path) == b"/proc/kmsg" { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
     // The generated system files (`gen_proc_system`) exist for stat too:
@@ -22852,7 +22909,8 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
         }
         FdInfo::Dev(port, dev_id) => {
             // Unregistered while open (a hot-unplugged input device): the node is gone.
-            let p = cdev::path_of_port(port, dev_id).map_or(&b"/dev/unknown (deleted)"[..], |p| p.as_bytes());
+            let gone = if dev_id == KMSG_PROC && is_kmsg(port) { &b"/proc/kmsg"[..] } else { &b"/dev/unknown (deleted)"[..] };
+            let p = cdev::path_of_port(port, dev_id).map_or(gone, |p| p.as_bytes());
             let c = p.len().min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
             val_reply(c as u64)

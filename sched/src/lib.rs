@@ -4896,6 +4896,8 @@ pub mod poll_class {
     pub const CHRDEV: u32 = 33;
     /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
     pub const SYSVIPC: u32 = 34;
+    /// The kernel log (/dev/kmsg, /proc/kmsg, syslog(2)), index 0: a line was finished while somebody waited.
+    pub const KMSG: u32 = 39;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

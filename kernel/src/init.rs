@@ -448,6 +448,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
     vfs_server::set_proc_klog(|f| crate::klog::tail_chunks(256 << 10, f)); // /proc/klog (dmesg; boards with no ESP)
+    vfs_server::klog_cmdline(crate::boot_cmdline().unwrap_or("")); // kernel.dmesg_restrict
     {
         // Wedge diagnostics: on by default on the Pi 5 (wedge=0 turns them
         // off), opt-in (wedge=1) elsewhere.
@@ -603,6 +604,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl
     net_server::tundev::init(); // /dev/net/tun
+    crate::kmsg::init(); // /dev/kmsg, /proc/kmsg
     // Block devices are initialized, but f2fs disk mounting is deferred to userspace init.
 
     // ── Userspace Init ───────────────────────────────────────────────────────
