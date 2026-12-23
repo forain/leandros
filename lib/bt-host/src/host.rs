@@ -68,6 +68,10 @@ const LEAVE_MS: u64 = 10_000;
 pub const MAX_DEVICES: usize = 256;
 /// L2CAP channels one device may have at a time.
 pub const MAX_CHANS_PER_DEVICE: usize = 16;
+/// Channels, open PAIR requests and listened PSMs of all clients together.
+pub const MAX_CHANS: usize = 512;
+const MAX_PAIRS: usize = 64;
+const MAX_LISTENS: usize = 64;
 /// L2CAP bytes that may wait for one device. More is dropped, echo answers first.
 pub const MAX_TXQ: usize = 64 * 1024;
 const SCAN_OFF: u8 = 0;
@@ -1396,15 +1400,29 @@ impl Host {
         let le = self.links[i].le;
         self.links[i].last_activity = self.now;
         let mut rx = core::mem::take(&mut self.links[i].rx);
-        if pb == 0b01 { rx.extend_from_slice(data); } else { rx.clear(); rx.extend_from_slice(data); }
-        let mut pdus = Vec::new();
-        while rx.len() >= 4 {
-            let l = le16(&rx, 0) as usize + 4;
-            if rx.len() < l { break; }
-            pdus.push(rx.drain(..l).collect::<Vec<u8>>());
+        if pb == 0b01 {
+            // Nothing to continue: the start was dropped or never came.
+            if rx.is_empty() { return; }
+            rx.extend_from_slice(data);
+        } else {
+            rx.clear();
+            rx.extend_from_slice(data);
         }
-        if let Some(i) = self.link_by_handle(h) { self.links[i].rx = rx; }
-        for p in pdus { self.on_l2cap(h, le, le16(&p, 2), &p[4..]); }
+        if rx.len() >= 4 {
+            let want = le16(&rx, 0) as usize + 4;
+            if want > OUR_MTU as usize + 4 {
+                // Longer than we ever allowed: skip it and its continuations.
+                self.log(format!("{}: {}-byte PDU dropped", self.links[i].addr, want - 4));
+                if !le && le16(&rx, 2) == CID_SIG && rx.len() >= 6 {
+                    let m = OUR_MTU.to_le_bytes();
+                    self.sig_raw(h, 0x01, rx[5], &[1, 0, m[0], m[1]]); // signalling MTU exceeded
+                }
+                return;
+            }
+            if rx.len() == want { return self.on_l2cap(h, le, le16(&rx, 2), &rx[4..]); }
+            if rx.len() > want { return; } // more than it announced
+        }
+        self.links[i].rx = rx;
     }
 
     fn on_l2cap(&mut self, h: u16, le: bool, cid: u16, p: &[u8]) {
@@ -1524,6 +1542,14 @@ impl Host {
                     return self.sig_raw(h, 0x03, id, &r);
                 };
                 let Some(li) = self.up_link(a) else { return };
+                // Source CID outside the dynamic range, or already in use.
+                let bad = if scid < FIRST_DYN_CID { 6 } else if self.chans.iter().any(|c| c.addr == a && c.rcid == scid) { 7 } else { 0 };
+                if bad != 0 {
+                    let mut r = vec![0, 0];
+                    r.extend_from_slice(&scid.to_le_bytes());
+                    r.extend_from_slice(&[bad, 0, 0, 0]);
+                    return self.sig_raw(h, 0x03, id, &r);
+                }
                 if self.links[li].refused || (psm != PSM_SDP && !self.bonded(a) && !self.pairing(a)) {
                     self.log(format!("{}: refusing psm 0x{:04x}: not paired", a, psm));
                     let mut r = vec![0, 0];
@@ -1531,7 +1557,7 @@ impl Host {
                     r.extend_from_slice(&[3, 0, 0, 0]); // security block
                     return self.sig_raw(h, 0x03, id, &r);
                 }
-                if self.chans.iter().filter(|c| c.addr == a).count() >= MAX_CHANS_PER_DEVICE {
+                if self.chans.iter().filter(|c| c.addr == a).count() >= MAX_CHANS_PER_DEVICE || self.chans.len() >= MAX_CHANS {
                     let mut r = vec![0, 0];
                     r.extend_from_slice(&scid.to_le_bytes());
                     r.extend_from_slice(&[4, 0, 0, 0]); // no resources
@@ -1578,6 +1604,7 @@ impl Host {
                 }
                 if st != ChanState::WaitConnRsp { return; }
                 match result {
+                    0 if dcid < FIRST_DYN_CID => self.fail_chan(ci, status::REFUSED),
                     0 => {
                         let c = &mut self.chans[ci];
                         c.rcid = dcid;
@@ -1718,6 +1745,7 @@ impl Host {
                     self.log(format!("connect {} psm 0x{:04x}: not paired", addr, psm));
                     return fail(self, status::AUTH_FAILED);
                 }
+                if self.chans.len() >= MAX_CHANS { return fail(self, status::NO_RESOURCES); }
                 if self.ensure_link(addr).is_none() { return fail(self, status::REFUSED); }
                 let cid = self.alloc_cid();
                 self.chans.push(Chan {
@@ -1730,6 +1758,7 @@ impl Host {
                 let st = match self.listens.iter().find(|l| l.0 == psm) {
                     Some(l) if l.1 != owner => status::BUSY,
                     Some(_) => status::OK,
+                    None if self.listens.len() >= MAX_LISTENS => status::NO_RESOURCES,
                     None => { self.listens.push((psm, owner)); status::OK }
                 };
                 self.result(owner, aop::LISTEN, st);
@@ -1765,6 +1794,7 @@ impl Host {
             Msg::Pair { addr } => {
                 if !self.on() { return self.result(owner, aop::PAIR, status::NOT_READY); }
                 if self.blocked(addr) { return self.result(owner, aop::PAIR, status::BLOCKED); }
+                if self.pairs.len() >= MAX_PAIRS { return self.result(owner, aop::PAIR, status::NO_RESOURCES); }
                 if self.ensure_link(addr).is_none() { return self.result(owner, aop::PAIR, status::REFUSED); }
                 self.pairs.push((owner, addr, self.now + PAIR_WINDOW_MS));
                 self.advance(addr);

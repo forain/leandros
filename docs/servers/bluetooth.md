@@ -111,7 +111,8 @@ Semantics:
   paired it checks the stored key and replaces it only if the device no longer accepts it.
 - Channels belong to the client socket that opened/accepted them; when it disconnects btd closes
   them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy), and PSMs below
-  0x1001 only by root (status 4), as on Linux. A device may have 16 channels at a time.
+  0x1001 only by root (status 4), as on Linux. A device may have 16 channels at a time, all
+  together 512. PDUs longer than our MTU are dropped.
 - btd never waits for a client: up to 256 KiB of answers and events wait for each one, then it is disconnected. At most
   64 clients that are not root's are connected at a time.
 - Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
@@ -123,8 +124,8 @@ Semantics:
 - An ACL link with no channels and no pending op is disconnected after 5 s (`--idle-ms`); the rule does not
   fire on security traffic, and an incoming link from a bonded device gets a 20 s grace (`--grace-ms`).
 - Link keys: `/var/lib/bluetooth/linkkeys`, one line per device:
-  `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename; after a failed write the old
-  file stays). File 0600, directory 0700, both root's.
+  `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename, both synced; after a failed write the old
+  file stays and btd tries again every 10 s; a file that cannot be read whole is not replaced). File 0600, directory 0700, both root's.
 - BLOCK ends the link and pairing with a device and refuses all its connections and pairings until it is unblocked or
   removed; its key stays. POWER off ends every link, stops scanning and advertising and then resets the controller, which
   leaves it in standby; every request for a connection gets status 1. POWER on sets the controller up again. Both are kept in

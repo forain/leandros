@@ -1425,3 +1425,65 @@ fn links_take_turns() {
     assert_eq!(order.len(), 4);
     assert!(order.windows(2).all(|w| w[0] != w[1]), "{:x?}", order);
 }
+
+#[test]
+fn reassembly_takes_exactly_what_was_announced() {
+    let pong = |h: &mut Host| { let n = acl_out(h, 0x0b).len(); h.on_packet(&completed(0x0b, 8)); n };
+    let whole = echo_req(0x0b, 5, 20);
+    let l2 = &whole[5..];
+    let mut h = secured();
+    // Cut anywhere, also inside the header.
+    for cut in 1..l2.len() {
+        h.on_packet(&hci::acl(0x0b, 2, &l2[..cut]));
+        assert_eq!(pong(&mut h), 0);
+        h.on_packet(&hci::acl(0x0b, 1, &l2[cut..]));
+        assert_eq!(pong(&mut h), 1, "cut at {}", cut);
+    }
+    // A continuation of nothing, and more than announced.
+    h.on_packet(&hci::acl(0x0b, 1, l2));
+    let mut long = l2.to_vec();
+    long.extend_from_slice(l2);
+    h.on_packet(&hci::acl(0x0b, 2, &long));
+    assert_eq!(pong(&mut h), 0);
+    // Too long: rejected once, the rest skipped.
+    let mut big = 5000u16.to_le_bytes().to_vec();
+    big.extend([1, 0, 0x08, 9]);
+    big.resize(600, 0);
+    h.on_packet(&hci::acl(0x0b, 2, &big));
+    assert_eq!(acl_out(&mut h, 0x0b), vec![hx("02 0b 20 0c 00 08 00 01 00 01 09 04 00 01 00 a0 02")]);
+    h.on_packet(&hci::acl(0x0b, 1, l2));
+    assert_eq!(pong(&mut h), 0);
+    h.on_packet(&whole);
+    assert_eq!(pong(&mut h), 1);
+}
+
+#[test]
+fn reserved_and_used_channel_ids_are_refused() {
+    let mut h = secured();
+    let answer = |h: &mut Host| { let o = acl_out(h, 0x0b); h.on_packet(&completed(0x0b, 8)); o[0][17] };
+    feed(&mut h, "02 0b 20 0c 00 08 00 01 00 02 0a 04 00 13 00 01 00");
+    assert_eq!(answer(&mut h), 6);
+    feed(&mut h, OPEN_INTR);
+    assert_eq!(answer(&mut h), 0);
+    feed(&mut h, OPEN_INTR);
+    assert_eq!(answer(&mut h), 7);
+    assert_eq!(h.channel_count(), 1);
+}
+
+#[test]
+fn client_requests_are_bounded() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, KeyStore::default());
+    for i in 0..70_000u32 {
+        let b = i.to_le_bytes();
+        let addr = Addr([b[0], b[1], b[2], 0, 0, 2]);
+        h.request(1, Msg::Connect { req: 1, addr, psm: 1 });
+        if i < 5000 {
+            h.request(1, Msg::Pair { addr });
+            h.request(1, Msg::Listen { psm: 0x1001 + 2 * i as u16 });
+        }
+        evs(&mut h);
+        while h.take_log().is_some() {}
+    }
+    assert_eq!(h.channel_count(), crate::host::MAX_CHANS);
+}

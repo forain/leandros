@@ -596,6 +596,7 @@ impl Host {
                 let Some(i) = self.by_cid(cid) else { return };
                 if self.devs[i].sdp == Some(cid) {
                     self.devs[i].sdp = None;
+                    self.devs[i].acc.clear();
                     if self.devs[i].stage != Sdp::Idle {
                         self.devs[i].stage = Sdp::Idle;
                         if self.devs[i].desc.is_none() { self.devs[i].desc = Some(Vec::new()); }
@@ -613,7 +614,13 @@ impl Host {
                 let name = String::from_utf8_lossy(&p[11..]).into_owned();
                 let name = String::from(name.trim_end_matches('\0'));
                 if name.is_empty() { return; }
-                match self.names.iter_mut().find(|n| n.0 == a) { Some(n) => n.1 = name, None => self.names.push((a, name)) }
+                match self.names.iter_mut().find(|n| n.0 == a) {
+                    Some(n) => n.1 = name,
+                    None => {
+                        if self.names.len() >= 256 { self.names.remove(0); }
+                        self.names.push((a, name));
+                    }
+                }
             }
             EV_RESULT if p.len() >= 2 => {
                 if p[0] == OP_LISTEN && p[1] != 0 { eprintln!("bthid: LISTEN refused (status {}): another HID host running?", p[1]); }

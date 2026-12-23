@@ -113,6 +113,10 @@ fn sext(v: u32, n: usize) -> i32 {
 
 /// Longest report descriptor taken (Linux HID_MAX_DESCRIPTOR_SIZE).
 pub const MAX_DESCRIPTOR: usize = 4096;
+/// Most input fields and usages taken from a descriptor (Linux HID_MAX_FIELDS,
+/// HID_MAX_USAGES).
+pub const MAX_FIELDS: usize = 256;
+pub const MAX_USAGES: usize = 12288;
 /// Most attribute-list bytes collected from one SDP answer with continuations.
 pub const MAX_SDP_LISTS: usize = 32 * 1024;
 
@@ -127,6 +131,7 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
     let mut umin: Option<u32> = None;
     let mut umax: Option<u32> = None;
     let mut depth = 0u32;
+    let mut total = 0usize;
     let mut app = 0u32;
     // Next free bit per report id.
     let mut next_bit = [0u32; 256];
@@ -169,6 +174,8 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
                     // negative (e.g. 0x26 0xFF 0x00 is fine, 0x25 0xFF is not).
                     if g.lmin >= 0 && lmax < g.lmin { lmax = sext_fix(lmax, lmin_n); }
                     let bit = next_bit[g.id as usize];
+                    total += us.len();
+                    if out.fields.len() >= MAX_FIELDS || total > MAX_USAGES { break; }
                     out.fields.push(Field { report_id: g.id, bit, size, count, flags: v,
                         lmin: g.lmin, lmax, usages: us, app });
                     next_bit[g.id as usize] = bit + size as u32 * count as u32;
