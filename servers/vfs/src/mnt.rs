@@ -260,7 +260,8 @@ pub fn orphan_requeue(p: Vec<u8>, tries: u8) { ORPHAN_EVER.store(true, Ordering:
 
 /// Backing root of mount `id` (for pinning at bind time).
 pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
-    NS.lock().get(&ns)?.mnts.iter().find(|m| m.id == id).map(|m| m.root.to_vec())
+    if let Some(m) = NS.lock().get(&ns).and_then(|n| n.mnts.iter().find(|m| m.id == id)) { return Some(m.root.to_vec()); }
+    GONE.lock().iter().find(|e| e.id == id).map(|e| e.root.to_vec())
 }
 
 /// What a mount that is gone leaves for the descriptors opened through it: its backing root, and the backing paths that its
@@ -1514,11 +1515,11 @@ static SELF_N: AtomicUsize = AtomicUsize::new(0);
 /// Generation counter for ns-0 mounts; never reused.
 static MNT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 /// Mounts some open file description was opened under: `(id, refs, flags)`.
-/// `flags` is None while the mount is live and holds its flags once it was
-/// removed/replaced, so an fd opened under it keeps them (Linux keeps the
+/// The third is None while the mount is live and holds its flags once it was
+/// removed/replaced, with the backing path of its root, so an fd opened under it keeps them (Linux keeps the
 /// detached vfsmount alive until its last reference drops). An entry exists
 /// exactly while `refs > 0`: the last `mnt_unref` frees it.
-static MREFS: Mutex<Vec<(u32, u32, Option<u8>)>> = Mutex::new(Vec::new());
+static MREFS: Mutex<Vec<(u32, u32, Option<(u8, Vec<u8>)>)>> = Mutex::new(Vec::new());
 
 fn next_id() -> u32 { (MNT_GEN.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) | 0x8000_0000 }
 /// Is `id` an ns-0 mount generation id? (`MNT_GONE` is none.)
@@ -1536,13 +1537,13 @@ pub fn mnt_ref(id: u32) {
 pub fn mnt_ref_at(id: u32, mfl: u8) {
     if !is_gen(id) { return; }
     mnt_ref(id);
-    let mfl = mfl & ENFORCED;
+    let mfl = mfl & CARRIED;
     if mfl == 0 { return; }
     // Stamp unconditionally: while the mount is live `flags_by_id` reads the
     // live flags first, and `detach` (which may already have run, or may be
     // about to) overwrites this with the flags at removal. This also covers
     // `detach` running before the mount leaves ALIASES.
-    if let Some(e) = MREFS.lock().iter_mut().find(|e| e.0 == id) { if e.2.is_none() { e.2 = Some(mfl); } }
+    if let Some(e) = MREFS.lock().iter_mut().find(|e| e.0 == id) { if e.2.is_none() { e.2 = Some((mfl, Vec::new())); } }
 }
 /// The reference `mnt_ref` took is gone; the last one frees the record.
 pub fn mnt_unref(id: u32) {
@@ -1555,11 +1556,17 @@ pub fn mnt_unref(id: u32) {
 }
 /// Live records (for the leak check in /proc/mntselftest).
 pub fn mrefs_len() -> usize { MREFS.lock().len() }
-fn detach(id: u32, flags: u8) {
-    let flags = flags & ENFORCED;
+/// The mount `id` with the backing root `root` goes.
+fn detach(id: u32, flags: u8, root: &[u8]) {
+    let flags = flags & CARRIED;
     let mut d = MREFS.lock();
     let e = d.iter_mut().find(|e| e.0 == id);
-    if let Some(e) = e { if flags != 0 || e.2.is_some() { e.2 = Some(flags); } }
+    if let Some(e) = e { if flags != 0 || e.2.is_some() {
+        // (Without memory the root is not known: then no link below such a file is followed on a nosymfollow mount.)
+        let mut at = Vec::new();
+        if at.try_reserve_exact(root.len()).is_ok() { at.extend_from_slice(root); }
+        e.2 = Some((flags, at));
+    } }
 }
 /// Number of ns-0 mounts (aliases + self-binds) with nonzero flags.
 static FLAGGED: AtomicUsize = AtomicUsize::new(0);
@@ -1574,10 +1581,12 @@ fn recount() {
     if any || crate::own_flags() & 4 != 0 { crate::own_flags_set(4, if any { 4 } else { 0 }); }
 }
 
-/// The backing path of the root of the ns-0 mount with identity `id`.
+/// The backing path of the root of the ns-0 mount with identity `id`, also of one that is gone while files opened through it
+/// are not.
 pub fn source_of(id: u32) -> Option<Vec<u8>> {
     if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id) { return Some(a.source.clone()); }
-    SELF_BINDS.lock().iter().find(|m| m.2 == id).map(|m| m.0.clone())
+    if let Some(m) = SELF_BINDS.lock().iter().find(|m| m.2 == id) { return Some(m.0.clone()); }
+    MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2.as_ref()).filter(|g| !g.1.is_empty()).map(|g| g.1.clone())
 }
 
 /// Flags of the ns-0 mount whose mount point is the longest prefix of
@@ -1681,7 +1690,7 @@ pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
 pub fn flags_by_id(id: u32) -> Option<u8> {
     for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.flags & CARRIED); } }
     for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & CARRIED); } }
-    MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2)
+    MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2.as_ref().map(|g| g.0))
 }
 
 /// What the alias mount with identity `id` shows (its backing path).
@@ -1766,10 +1775,10 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         let old_dp = crate::devpts::inst_of_backing(&a.source);
         let old = tmpfs_inst_of(&a.source);
         if let Some((_, id)) = ns_src(&a.source) { crate::sched_ns_put(id); }
+        detach(a.gen, a.flags, &a.source);
         a.source = source.to_vec();
         a.fstype = fstype;
         a.device = device.to_vec();
-        detach(a.gen, a.flags);
         a.gen = next_id();
         a.flags = 0;
         a.suid = false;
@@ -1868,8 +1877,9 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, bool) -> bool) -
     // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
     if under(&cur, old) || under(old, &cur) || !f(&cur, t[idx].flags, t[idx].suid) { return false; }
     let gone = t.remove(idx);
-    detach(gone.gen, gone.flags);
+    detach(gone.gen, gone.flags, old);
     for a in t.iter_mut() { if under(&a.source, old) { a.source = rebase(&a.source, old, &cur); } }
+    for g in MREFS.lock().iter_mut().filter_map(|d| d.2.as_mut()) { if under(&g.1, old) { g.1 = rebase(&g.1, old, &cur); } }
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     drop(t);
     recount();
@@ -1880,14 +1890,14 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, bool) -> bool) -
 pub fn remove(mountpoint: &[u8]) -> bool {
     {
         let mut sb = SELF_BINDS.lock();
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump(); drop(sb); detach(m.2, m.1); recount(); return true; }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump(); drop(sb); detach(m.2, m.1, &m.0); recount(); return true; }
     }
     let mut t = ALIASES.lock();
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
     let before = t.len();
     let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| crate::devpts::inst_of_backing(&a.source));
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
-    if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { detach(a.gen, a.flags); }
+    if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { detach(a.gen, a.flags, &a.source); }
     t.retain(|a| a.mountpoint != mountpoint);
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     let removed = t.len() != before;

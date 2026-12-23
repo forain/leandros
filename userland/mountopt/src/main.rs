@@ -30,6 +30,7 @@ extern "C" {
     fn grantpt(fd: c_int) -> c_int;
     fn unlockpt(fd: c_int) -> c_int;
     fn syscall(n: c_long, ...) -> c_long;
+    fn dup2(old: c_int, new: c_int) -> c_int;
     fn name_to_handle_at(dir: c_int, p: *const c_char, h: *mut u32, mnt: *mut c_int, flags: c_int) -> c_int;
     fn open_by_handle_at(mnt: c_int, h: *mut u32, flags: c_int) -> c_int;
     fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
@@ -675,6 +676,112 @@ fn sockets(t: &mut T) {
     um(&a);
 }
 
+/// `run` over and over for two seconds, while another thread does `other` over and over.
+fn beside(other: impl Fn() + Sync, mut run: impl FnMut()) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| while !stop.load(Relaxed) { other(); });
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 2 { for _ in 0..64 { run(); } }
+        stop.store(true, Relaxed);
+    });
+}
+
+/// The number of a descriptor goes to another file while /proc/self/fd/N of it is opened: the file that is opened, the mount
+/// whose flags count and the kind of file are those of one moment.
+fn switched(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let _ = fs::write(format!("{a}/f"), "x");
+    let q = (unsafe { mknod(cs(&format!("{a}/fifo")).as_ptr(), 0o010644, 0) }, mnt(&["-o", "bind,ro", &a, &b]).0);
+    // (O_PATH; the standard library drops it with musl.)
+    let path = |p: String| match unsafe { openat(-100, cs(&p).as_ptr(), 0o12000000, 0) } { -1 => Err(errno_of(std::io::Error::last_os_error())), n => Ok(unsafe { fs::File::from_raw_fd(n) }) };
+    let (f, p) = (path(format!("{b}/f")), path(format!("{b}/fifo")));
+    let (Ok(f), Ok(p)) = (f, p) else { return t.check("mo_switch_mount", false, (r, q)) };
+    t.check("mo_switch_mount", r == 0 && q == (0, 0), (r, q));
+    let Ok(n) = f.try_clone() else { return t.check("mo_switch_clone", false, ()) };
+    let num = n.as_raw_fd();
+    let name = format!("/proc/self/fd/{num}");
+    let turn = |x: &fs::File, y: &fs::File| for z in [x, y] { unsafe { dup2(z.as_raw_fd(), num); } };
+    // A FIFO may be opened for writing on a read-only mount, a file not.
+    let (mut bad, mut ro, mut other) = (0u64, 0u64, 0u64);
+    beside(|| turn(&f, &p), || match fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(&name) {
+        Ok(x) => if x.metadata().map_or(true, |m| m.is_file()) { bad += 1; } else { other += 1; },
+        Err(e) => if errno_of(e) == 30 { ro += 1; } else { other += 1; },
+    });
+    t.check("mo_switch_read_only", bad == 0 && ro > 0, (bad, ro, other));
+    // A descriptor that was opened just now, by whoever guesses its number.
+    let id = f.metadata().map(|m| m.ino()).unwrap_or(0);
+    let hits = std::sync::atomic::AtomicU64::new(0);
+    let next = fs::File::open(format!("{b}/f")).map_or(0, |x| x.as_raw_fd());
+    beside(|| for k in next..next + 3 {
+        if let Ok(x) = fs::OpenOptions::new().write(true).open(format!("/proc/self/fd/{k}")) {
+            if x.metadata().map_or(false, |m| m.ino() == id) { hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        }
+    }, || { let _ = fs::File::open(format!("{b}/f")); });
+    let bad = hits.into_inner();
+    t.check("mo_switch_new", bad == 0, bad);
+    drop((f, p));
+    // (The number still has one of the files, which keeps the mount busy.)
+    let free = || if let Ok(z) = fs::File::open("/dev/null") { unsafe { dup2(z.as_raw_fd(), num); } };
+    free();
+    um(&b);
+    // Two devices, one on a nodev mount.
+    let dev = |n: &str, minor: u64| unsafe { mknod(cs(&format!("{a}/{n}")).as_ptr(), 0o020666, 1 << 8 | minor) };
+    if (dev("null", 3), dev("zero", 5)) != (0, 0) { println!("mo_switch_nodev: SKIP ({})", std::io::Error::last_os_error()); }
+    else {
+        let q = mnt(&["-o", "bind,nodev", &a, &b]).0;
+        if let (Ok(no), Ok(yes)) = (path(format!("{b}/null")), path(format!("{a}/zero"))) {
+            let (mut bad, mut refused, mut other) = (0u64, 0u64, 0u64);
+            beside(|| turn(&no, &yes), || match fs::File::open(&name) {
+                Ok(x) => if x.metadata().map_or(true, |m| m.rdev() == 1 << 8 | 3) { bad += 1; } else { other += 1; },
+                Err(e) => if errno_of(e) == 13 { refused += 1; } else { other += 1; },
+            });
+            t.check("mo_switch_nodev", q == 0 && bad == 0 && refused > 0, (q, bad, refused, other));
+        } else { t.check("mo_switch_nodev", false, q); }
+        free();
+        um(&b);
+    }
+    drop(n);
+    um(&a);
+}
+
+/// A descriptor keeps the flags of its mount when that is unmounted lazily.
+fn detached(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let _ = fs::create_dir(format!("{a}/dir"));
+    let _ = fs::write(format!("{a}/dir/f"), "x");
+    for (to, l) in [("dir", "ld"), ("dir/f", "lf")] { let _ = std::os::unix::fs::symlink(to, format!("{a}/{l}")); }
+    t.check("mo_detached_mount", r == 0 && fs::read(format!("{a}/ld/f")).is_ok(), r);
+    let all = |t: &mut T, pre: &str| for (name, src) in [("bind", &a), ("self", &b)] {
+        if name == "self" { let _ = fs::create_dir(format!("{b}/dir")); let _ = fs::write(format!("{b}/dir/f"), "x");
+            for (to, l) in [("dir", "ld"), ("dir/f", "lf")] { let _ = std::os::unix::fs::symlink(to, format!("{b}/{l}")); } }
+        let q = (mnt(&["-o", "bind", src, &b]).0, remount_bind(&b, 256));
+        let Ok(dir) = fs::File::open(&b) else { return t.check(&format!("{pre}_{name}"), false, q) };
+        let at = || ["lf", "ld/f", "dir/f"].map(|n| ofile(&dir, n, 0).err());
+        let before = at();
+        let u = unsafe { umount2(cs(&b).as_ptr(), 2) };
+        let after = at();
+        t.check(&format!("{pre}_{name}"), q == (0, 0) && u == 0 && before == [Some(40), Some(40), None] && after == before, (q, u, before, after));
+        drop(dir);
+        if name == "self" { let _ = fs::remove_dir_all(&b).and_then(|_| fs::create_dir(&b)); }
+    };
+    all(t, "mo_detached");
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if unsafe { unshare(0x20000) } != 0 { println!("mo_detached_ns: SKIP ({})", std::io::Error::last_os_error()); exit(0); }
+        let mut t = T { fails: 0 };
+        all(&mut t, "mo_detached_ns");
+        exit((t.fails != 0) as i32);
+    }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_detached_ns", st == 0, (pid, st));
+    um(&a);
+}
+
 /// A name with a mount on it cannot be removed or renamed, whatever leads to its directory, and nothing happens to what is mounted.
 fn busy_names(t: &mut T) {
     let (a, c) = (d("a"), d("c"));
@@ -909,6 +1016,8 @@ fn main() {
     proc_dirs(&mut t);
     sockets(&mut t);
     busy_names(&mut t);
+    switched(&mut t);
+    detached(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

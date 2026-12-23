@@ -156,6 +156,13 @@ fn split(id: u32) -> Option<(usize, u16)> {
 /// A new description with one reference, or 0 when the table is full.
 pub fn alloc() -> u32 { alloc_with(0, 0) }
 
+/// [`alloc`] and [`set_mnt`] of `m`, for a descriptor that gets its number afterwards.
+pub fn alloc_rec(m: Option<crate::MntRec>) -> u32 {
+    let id = alloc();
+    if let Some((ns, mnt, mfl)) = m { set_mnt(id, ns, mnt, mfl); }
+    id
+}
+
 /// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
 pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
     let id = alloc_with(mnt, mfl);
