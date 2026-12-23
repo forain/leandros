@@ -5,7 +5,7 @@
 use crate::sys::*;
 use crate::{drop_and_run, CapData, CapHdr, Ctx};
 use core::ffi::c_void;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// kill(-pgrp) where the group mixes a root process and one of ours:
 /// delivered to ours, EPERM swallowed, return 0, root process untouched.
@@ -826,14 +826,33 @@ unsafe fn prlimit_with_resource_cap(a: *mut c_void) {
     let mut old = Rlimit { cur: 0, max: 0 };
     expect("prlimit_other_resource_cap_ok", prlimit(t[0], RLIMIT_NOFILE, core::ptr::null(), &mut old) as i64, 0);
 }
+/// A page of memory behind this descriptor, which goes through every execve: the rounds the other process has looked, and whether
+/// it has stopped.
+const ROUNDS_FD: i32 = 41;
+unsafe fn rounds() -> Option<&'static [AtomicU32; 2]> {
+    let p = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ROUNDS_FD, 0);
+    if p as isize == -1 { None } else { Some(&*(p as *const [AtomicU32; 2])) }
+}
 /// `privtest --exec-hidden N`: not dumpable, then with a close-on-exec TARGET_FD, then N-1 of itself. Nobody else may ever get
 /// TARGET_FD: the image that has it is not dumpable, and the next one is, but does not have it.
+///
+/// An image is dumpable at its start. Whoever was allowed in then may still be on the way in when the same image has become not
+/// dumpable and made its descriptor (on Linux too: only an execve waits for him). So the descriptor is made after the others
+/// have ended a whole round that began later.
 pub unsafe fn exec_hidden(left: *const u8) -> i32 {
     if prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) != 0 { return 2; }
     let mut n = 0u32;
     let mut i = 0;
     while (*left.add(i)).is_ascii_digit() { n = n * 10 + (*left.add(i) - b'0') as u32; i += 1; }
     if n == 0 { return 0; }
+    let Some(s) = rounds() else { return 7 };
+    let from = s[0].load(Ordering::SeqCst);
+    let mut ms = 0;
+    while s[0].load(Ordering::SeqCst).wrapping_sub(from) < 2 && s[1].load(Ordering::SeqCst) == 0 {
+        if ms == 60_000 { return 8; }
+        usleep(if ms < 100 { 50 } else { 1000 });
+        ms += 1;
+    }
     let mut pp = [0i32; 2];
     if pipe(pp.as_mut_ptr()) != 0 || dup2(pp[0], TARGET_FD) != TARGET_FD { return 3; }
     for fd in [pp[0], pp[1], TARGET_FD] { if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 { return 4; } }
@@ -852,6 +871,7 @@ pub unsafe fn exec_hidden(left: *const u8) -> i32 {
 unsafe fn look_during_exec(a: *mut c_void) {
     let t = *(a as *const pid_t);
     if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
+    let Some(s) = rounds() else { check("exec_race_rounds", false, "no shared page"); return; };
     let (mut refused, mut got, mut links, mut lists, mut ended) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut link = [0u8; 64];
     let path = bf!(64, "/proc/{}/fd/{}", t, TARGET_FD);
@@ -865,6 +885,7 @@ unsafe fn look_during_exec(a: *mut c_void) {
         if readlink(path.p(), link.as_mut_ptr(), link.len()) >= 0 { links += 1; }
         let (mut head, mut len) = (0usize, 0usize);
         if sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize) == 0 && head != 0 { lists += 1; }
+        s[0].fetch_add(1, Ordering::SeqCst);
     }
     out!("   refused {}, descriptors {}, links {}, robust lists {}\n", refused, got, links, lists);
     check("exec_race_looked", refused > 0, "the target was never seen while not dumpable");
@@ -873,13 +894,20 @@ unsafe fn look_during_exec(a: *mut c_void) {
     check("exec_race_no_link", links == 0, "a link of the image that is not dumpable was read");
 }
 unsafe fn root_exec_race_case() {
+    let m = sc!(SYS_MEMFD_CREATE, b"rounds\0".as_ptr(), 0) as i32;
+    if m < 0 || ftruncate(m, 4096) != 0 || dup2(m, ROUNDS_FD) != ROUNDS_FD { skip("exec_race", "no shared memory"); return; }
+    close(m);
+    let Some(s) = rounds() else { skip("exec_race", "no shared memory"); close(ROUNDS_FD); return; };
     let mut t = fork();
     if t == 0 {
         if drop_to(u(), g()) != 0 { _exit(6); }
         _exit(exec_hidden(b"300\0".as_ptr()));
     }
-    if t < 0 { skip("exec_race", "fork failed"); return; }
+    if t < 0 { skip("exec_race", "fork failed"); close(ROUNDS_FD); return; }
     add_fail(in_child(look_during_exec, &mut t as *mut pid_t as *mut c_void));
+    // However it ended: nobody waits for more rounds.
+    s[1].store(1, Ordering::SeqCst);
+    close(ROUNDS_FD);
     let mut st = 0;
     waitpid(t, &mut st, 0);
     check("exec_race_target_done", wifexited(st) && wexitstatus(st) == 0, "the chain of execs did not come to its end");

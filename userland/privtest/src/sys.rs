@@ -136,6 +136,8 @@ nr!(SYS_IOCTL, 16, 29);
 nr!(SYS_EPOLL_PWAIT, 281, 22);
 pub const SYS_PIDFD_OPEN: i64 = 434;
 pub const SYS_PIDFD_GETFD: i64 = 438;
+#[cfg(target_arch = "x86_64")] pub const SYS_MEMFD_CREATE: i64 = 319;
+#[cfg(target_arch = "aarch64")] pub const SYS_MEMFD_CREATE: i64 = 279;
 #[cfg(target_arch = "x86_64")] pub const SYS_IOPL: i64 = 172;
 #[cfg(target_arch = "x86_64")] pub const SYS_IOPERM: i64 = 173;
 
