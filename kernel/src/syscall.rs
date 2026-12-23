@@ -32,8 +32,6 @@ use sched::{
     replace_address_space,
     with_current_address_space, with_current_address_space_mut
 };
-#[cfg(target_arch = "x86_64")]
-use sched::{set_fs_base, get_fs_base};
 use sched::uaccess as ua;
 use mm::paging::PageFlags;
 use elf;
@@ -911,6 +909,8 @@ mod nr {
     pub const NANOSLEEP:      usize = 101;
     pub const GETTIMEOFDAY:   usize = 169;
     pub const SETTIMEOFDAY:   usize = 170;
+    pub const ADJTIMEX:       usize = 171;
+    pub const CLOCK_ADJTIME:  usize = 266;
     pub const CLOCK_SETTIME:  usize = 112;
     pub const SYSINFO:        usize = 179;
     pub const GETRLIMIT:      usize = 163;
@@ -1189,6 +1189,8 @@ mod nr {
     pub const NANOSLEEP:      usize = 35;
     pub const GETTIMEOFDAY:   usize = 96;
     pub const SETTIMEOFDAY:   usize = 164;
+    pub const ADJTIMEX:       usize = 159;
+    pub const CLOCK_ADJTIME:  usize = 305;
     pub const CLOCK_SETTIME:  usize = 227;
     pub const SYSINFO:        usize = 99;
     pub const TIME:           usize = 201;
@@ -2728,6 +2730,8 @@ fn dispatch_inner(
         GETTIMEOFDAY => sys_gettimeofday(a0, a1),
         SETTIMEOFDAY => sys_settimeofday(a0, a1),
         CLOCK_SETTIME => sys_clock_settime(a0, a1),
+        ADJTIMEX => crate::timex::sys_adjtimex(a0),
+        CLOCK_ADJTIME => crate::timex::sys_clock_adjtime(a0 as i32, a1),
         SYSINFO      => sys_sysinfo(a0),
         SENDFILE     => sys_sendfile(a0, a1, a2, a3),
         // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) puts the
@@ -4833,19 +4837,21 @@ pub fn clock_ns_for_sched() -> u64 { realtime_ns() }
 /// sys_clock_gettime(clkid, tp_ptr).
 ///
 /// CLOCK_REALTIME (and _COARSE) is the wall clock; the CPU-time clocks are
-/// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE and
-/// BOOTTIME are all `monotonic_ns` (nothing here suspends, and the raw clock
-/// is not slewed). TAI is the wall clock (nothing sets an offset; Linux's is 0
-/// as well until an NTP daemon does). Negative ids are CPU-time clocks of
+/// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_COARSE and BOOTTIME are all
+/// `monotonic_ns` (nothing here suspends); MONOTONIC_RAW is the counter at its
+/// own rate, which adjtimex does not touch; TAI is the wall clock plus the
+/// seconds adjtimex was told (0 until then). Negative ids are CPU-time clocks of
 /// other threads and processes (`cpu_clock`). Unknown ids are EINVAL, as on Linux.
 fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
     let clkid = clkid as i32 as usize; // clockid_t is an int
     if !validate_user_ptr_aligned(tp_ptr, 16, 8) { return -14; }
     let ns = match clkid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM | CLOCK_TAI => realtime_ns(),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => realtime_ns(),
         CLOCK_PROCESS_CPUTIME_ID => sched::process_cpu_ns(sched::current_tgid()),
         CLOCK_THREAD_CPUTIME_ID  => sched::thread_cpu_ns(current_pid()),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => monotonic_ns(),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => monotonic_ns(),
+        CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
+        CLOCK_TAI => (realtime_ns() as i64).saturating_add(crate::timex::tai_offset_ns()).max(0) as u64,
         _ => match cpu_clock(clkid as i32, true) { Some(c) => c.ns, None => return -22 }, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }
@@ -4869,18 +4875,19 @@ fn sys_clock_settime(clkid: usize, tp_ptr: usize) -> isize {
     let ns = match read_user_timespec(tp_ptr) { Ok(n) => n, Err(e) => return e };
     // Linux settime_ns/do_sys_settimeofday64: CAP_SYS_TIME in the initial userns.
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
-    step_realtime_ns(ns);
+    crate::timex::set_time(ns);
     0
 }
 
-/// Step the wall clock (clock_settime / settimeofday) and tell the absolute
+/// Step the wall clock to the offset `new` from the monotonic one (clock_settime,
+/// settimeofday, ADJ_SETOFFSET, a leap second; `timex` holds its lock, so there
+/// is one step at a time) and tell the absolute
 /// CLOCK_REALTIME timerfds: they follow the wall instant, and the
 /// TFD_TIMER_CANCEL_ON_SET ones are cancelled and woken (Linux
 /// `clock_was_set` → `timerfd_clock_was_set`).
-fn step_realtime_ns(ns: u64) {
+pub fn step_realtime(new: i64) {
     let old = sched::realtime_offset_ns();
-    sched::set_realtime_ns(ns);
-    let new = sched::realtime_offset_ns();
+    sched::set_realtime_offset_ns(new);
     vfs::timerfd_clock_was_set(old, new);
     // Absolute CLOCK_REALTIME POSIX timers, and the threads parked until a
     // wall-clock instant (FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME,
@@ -4890,7 +4897,7 @@ fn step_realtime_ns(ns: u64) {
     sched::realtime_waiters_clock_was_set();
     // Raspberry Pi 5: keep the firmware RTC in step (Linux rtc-rpi via hwclock -w).
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-    drivers::rpi_misc::rtc_set_secs(ns / 1_000_000_000);
+    drivers::rpi_misc::rtc_set_secs(sched::realtime_ns() / 1_000_000_000);
 }
 
 /// sys_settimeofday(tv_ptr, tz_ptr) — step the wall clock from a `struct
@@ -4902,7 +4909,7 @@ fn sys_settimeofday(tv_ptr: usize, _tz_ptr: usize) -> isize {
     let tv_usec = match sched::uaccess::read_user::<i64>(tv_ptr + 8) { Some(v) => v, None => return -14 };
     if tv_sec < 0 || tv_usec < 0 || tv_usec >= 1_000_000 { return -22; }
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
-    step_realtime_ns((tv_sec as u64).saturating_mul(1_000_000_000) + (tv_usec as u64) * 1_000);
+    crate::timex::set_time((tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(tv_usec as u64 * 1_000));
     0
 }
 
@@ -6827,23 +6834,19 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
         const ARCH_GET_FS: usize = 0x1003;
         const ARCH_GET_GS: usize = 0x1004;
         match code {
-            // A per-thread user GS base, restored on every return to user
-            // mode. wasm2c "segue" sandboxes (Firefox's RLBox libraries) put
+            // A per-thread user GS base. wasm2c "segue" sandboxes (Firefox's RLBox libraries) put
             // their memory base here and abort when this fails.
             ARCH_SET_GS => {
                 if addr >= 0x0000_8000_0000_0000 { return -1; } // EPERM: not a user address
-                sched::set_user_gs_base(addr as u64);
+                sched::context::set_current_gs_base(addr as u64);
                 0
             }
             ARCH_GET_GS => {
-                if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = sched::get_user_gs_base();
-                let _ = sched::uaccess::write_user::<u64>(addr, base);
-                0
+                if sched::uaccess::write_user::<u64>(addr, sched::context::current_gs_base()) { 0 } else { -14 }
             }
             ARCH_SET_FS => {
-                set_fs_base(addr as u64);
-                // Immediately write to hardware for the current task.
+                // The register refuses a non-canonical address with #GP, here and at every switch back to the task.
+                if addr >= 0x0000_8000_0000_0000 { return -1; } // EPERM: not a user address
                 unsafe {
                     core::arch::asm!(
                         "wrfsbase {v}",
@@ -6854,10 +6857,7 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
                 0
             }
             ARCH_GET_FS => {
-                if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = get_fs_base();
-                let _ = sched::uaccess::write_user::<u64>(addr, base);
-                0
+                if sched::uaccess::write_user::<u64>(addr, sched::context::current_tls_base()) { 0 } else { -14 }
             }
             _ => -22, // EINVAL
         }
@@ -11001,6 +11001,7 @@ fn creat_slash_check(dirfd: usize, path_ptr: usize) -> Option<isize> {
     let name = &t[at.map_or(0, |i| i + 1)..];
     if name == b"." || name == b".." { return None; }
     let parent: &[u8] = match at { Some(i) => &t[..=i], None => b"./" };
+    if raw[0] != b'/' && dirfd_is_link(dirfd) { return Some(-20); }
     Some(match resolve_at_ns_ex(dirfd, parent, PathMode::Follow) { Ok(_) => -21, Err(e) => e })
 }
 
@@ -11299,6 +11300,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     }
     let raw = match copy_user_path(path_ptr) { Ok(v) => v, Err(e) => return e };
     if raw.is_empty() { return -2; }
+    if raw[0] != b'/' && dirfd_is_link(dirfd) { return -20; }
     // O_NOFOLLOW (and O_PATH|O_NOFOLLOW) acts on a final symlink itself.
     let follow_final = flags & O_NOFOLLOW == 0;
     let ns = match resolve_scoped(dirfd, None, &raw, resolve, follow_final) { Ok(p) => p, Err(e) => return e };
@@ -14947,6 +14949,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
 /// the fd's absolute path the same way and adopt it, after confirming it
 /// really is a directory (fchdir on a regular file is ENOTDIR, as on Linux).
 fn sys_fchdir(fd: usize) -> isize {
+    if dirfd_is_link(fd) { return -20; }
     let at = FdPlace::of(fd);
     // The cwd is kept as a path of the caller's tree, and a directory on a mount that is gone has none: another name of it
     // would lead `..` and the mounts below somewhere else.
@@ -16397,6 +16400,7 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
     let d = dirfd as u32 as i32 as isize as usize;
     let mut dir: Option<FdPlace> = None;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
+        if dirfd_is_link(d) { return Err(-20); }
         let at = &*dir.insert(FdPlace::of(d));
         // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
         // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
@@ -16433,8 +16437,23 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
     Ok(kp)
 }
 
+/// Is `fd` an O_PATH|O_NOFOLLOW descriptor of a symlink? It is no directory: a lookup below it is ENOTDIR, while its name put in
+/// front of the path would be followed. The stat is only made for a descriptor opened with these two flags.
+fn dirfd_is_link(fd: usize) -> bool {
+    const O_PATH: usize = 0o10000000;
+    let fd = fd as u32 as i32 as isize as usize;
+    if fd == AT_FDCWD || fd >= net_server::SOCK_FD_BASE { return false; }
+    let both = (O_PATH | OPEN_O_NOFOLLOW) as u32;
+    if vfs::fd_flags(current_pid(), fd).map_or(true, |f| f & both != both) { return false; }
+    let mut st = [0u8; STAT_SIZE];
+    let msg = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, st.as_mut_ptr() as u64]);
+    vfs_reply_val(&vfs::handle(&msg, current_pid())) >= 0
+        && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o120000
+}
+
 /// The namespace path `raw` names relative to `dirfd` (see resolve_at_path).
 fn resolve_at_ns(dirfd: usize, raw: &[u8]) -> Result<Vec<u8>, isize> {
+    if raw.first() != Some(&b'/') && dirfd_is_link(dirfd) { return Err(-20); }
     resolve_at_ns_ex(dirfd, raw, PathMode::Follow)
 }
 
@@ -22735,6 +22754,9 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     let flags = req.flags;
     // A pidfd names a process; thread pidfds (PIDFD_THREAD) are not offered.
     if flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0 { return -22; }
+    // As for ARCH_SET_FS: loading a non-canonical FS base would fault in the context switch to the child.
+    #[cfg(target_arch = "x86_64")]
+    if flags & CLONE_SETTLS != 0 && req.tls >= 0x0000_8000_0000_0000 { return -1; } // EPERM
     // Linux's copy_process consistency rules.
     if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 { return -22; }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 { return -22; }

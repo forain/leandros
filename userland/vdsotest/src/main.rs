@@ -450,7 +450,43 @@ unsafe fn test_rights() -> bool {
     check("vdso_rights", ok && (v.cgt)(1, &mut a) == 0)
 }
 
+/// Cost per clock_gettime in tenths of a nanosecond, best of five runs.
+unsafe fn cost(n: u64, get: impl Fn(&mut Ts)) -> u64 {
+    let mut best = u64::MAX;
+    for _ in 0..5 {
+        let (mut a, mut b, mut t) = (Ts::default(), Ts::default(), Ts::default());
+        sys_cgt(4, &mut a);
+        for _ in 0..n { get(&mut t); }
+        sys_cgt(4, &mut b);
+        best = best.min((ns(&b) - ns(&a)) as u64 * 10 / n);
+    }
+    best
+}
+
+/// One line with the clocks' cost. The syscalls of MONOTONIC and MONOTONIC_RAW
+/// differ in the kernel's reading only: `monotonic_ns` against the raw one.
+unsafe fn bench_line() {
+    let v = vd();
+    let costs = [
+        ("vdso_mono=", cost(40_000, |t| { (v.cgt)(1, t); })),
+        (" vdso_real=", cost(40_000, |t| { (v.cgt)(0, t); })),
+        (" vdso_raw=", cost(40_000, |t| { (v.cgt)(4, t); })),
+        (" sys_mono=", cost(10_000, |t| { sys_cgt(1, t); })),
+        (" sys_raw=", cost(10_000, |t| { sys_cgt(4, t); })),
+    ];
+    out("  CLOCKCOST ns:");
+    for (i, (name, c)) in costs.iter().enumerate() {
+        if i == 0 { out(" "); }
+        let mut b = [0u8; 24];
+        out(name); out(num(c / 10, &mut b));
+        let mut b = [0u8; 24];
+        out("."); out(num(c % 10, &mut b));
+    }
+    out("\n");
+}
+
 unsafe fn bench() {
+    bench_line();
     let v = vd();
     let mut t = Ts::default();
     let n = 200_000u64;

@@ -1,0 +1,14 @@
+# Host unit tests for the kernel's clock state (sched/src/clock.rs) and the
+# rules of adjtimex (sched/src/ntp.rs).
+#
+#   cd sched/clock-tests && cargo test
+[package]
+name = "clock-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

@@ -578,8 +578,8 @@ impl Synth {
             Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
-            Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
-            Kind::Link(LinkTarget::DynCx(f)) => { let mut v = Vec::new(); f(&mut v, &self.caller_pid_cx()); (S_IFLNK, v.len() as u64, 1) }
+            // The text is made at readlink, perhaps another one for each reader: Linux reports size 0 (/proc/self).
+            Kind::Link(LinkTarget::Dyn(_) | LinkTarget::DynCx(_)) => (S_IFLNK, 0, 1),
         };
         let perm = if fmt == S_IFLNK { 0o777 } else { perm };
         Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,

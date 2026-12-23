@@ -11,14 +11,21 @@ Linux tools/testing/selftests/watchdog style, in its own boot (run id `<caller>-
             the guest resets inside the same QEMU and a fresh login works (uptime small)
   unclean   /bin/wdttest unclean: closed without the magic char -> the dog keeps running and resets
   wdtd-disk-ok / wdtd-disk-fail  /bin/wdtd -f with a working / unwritable alive file: fed vs. no ping -> reset
+  hang      second boot with `stop.test_hang=sync` (the shutdown sleeps before its first sync, like a dead disk):
+            starved, the softdog asks for a restart, which hangs; a minute later it resets without a sync
+  wdtd-disk-full / wdtd-disk-ro  the alive file on a small f2fs disk that is full (file there, then file missing), then
+            remounted read-only: wdtd goes on feeding, no reset
+  hostwdtd  userland/wdtd/test_wdtd.py: wdtd's storage check on the host (full, read-only, I/O error)
   hostlogic cargo test of sched/wdtcore-tests (state machine + tryboot backstop policy)
 
 Exit 0 iff all PASS.
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,6 +48,7 @@ def main(argv):
     os.environ.pop("LEANDROS_NO_REBOOT", None)
     sys.path.insert(0, HERE)
     import driver  # noqa: E402
+    import hostclean  # noqa: E402
     scale = driver.wait_scale(arch, "uefi")
     results = {}
 
@@ -96,6 +104,44 @@ def main(argv):
         verdict(name + "-boot2", ok and up is not None and up < 600 * scale, f"uptime {up}")
         return ok
 
+    def hang_case():
+        import imgclone  # noqa: E402
+        tmp = tempfile.mkdtemp(prefix="wdthang-")
+        hostclean.track(tmp)
+        try:
+            for src, dst, var in ((f"leandros-limine-{arch}.img", "boot.img", "LEANDROS_DISK_IMAGE"),
+                                  (f"f2fs-data0-{arch}.img", "root.img", "LEANDROS_ROOT_IMAGE")):
+                imgclone.clone_file(os.path.join(REPO, src), os.path.join(tmp, dst))
+                env[var] = os.path.join(tmp, dst)
+            subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), os.path.join(tmp, "boot.img"),
+                            "stop.test_hang=sync"], check=True, capture_output=True)
+            rs = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True,
+                                errors="replace", timeout=900)
+            if rs.returncode != 0 or not login():
+                verdict("hang", False, "boot failed")
+                return
+            pid, mark = driver._qemu_pid(), log_size()
+            try:
+                driver.serial_run("/bin/wdttest starve", timeout=15 * scale, arch=arch)
+            except Exception:  # noqa: BLE001  (the shell dies with the system)
+                pass
+            forced, end = "the shutdown did not finish in time: reset without sync", time.time() + 60 + 180 * scale
+            while time.time() < end:
+                text = log_since(mark)
+                if forced in text and "login:" in text.split(forced, 1)[1]:
+                    break
+                time.sleep(2)
+            text = log_since(mark)
+            hung, reset = "shutdown hangs here" in text, forced in text
+            again = reset and "login:" in text.split(forced, 1)[1] and driver._qemu_pid() == pid
+            verdict("hang", hung and again, f"hung={hung} forced_reset={reset} next_login={again}")
+        finally:
+            subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+            for var in ("LEANDROS_DISK_IMAGE", "LEANDROS_ROOT_IMAGE"):
+                env.pop(var, None)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    small = os.path.join(REPO, f"wdtfull-{run_id}.img")
     try:
         # Host logic first: no boot needed.
         # Mac farm (no Linux cargo target there): WDT_HOST_TARGET=aarch64-apple-darwin runs the same
@@ -107,8 +153,20 @@ def main(argv):
         r = subprocess.run(cargo, cwd=os.path.join(REPO, "sched/wdtcore-tests"), capture_output=True, text=True, errors="replace", env=cenv)
         verdict("hostlogic", r.returncode == 0, "" if r.returncode == 0 else (r.stdout[-1500:] + r.stderr[-800:]))
 
+        r = subprocess.run([sys.executable, os.path.join(REPO, "userland/wdtd/test_wdtd.py")], capture_output=True, text=True, errors="replace")
+        verdict("hostwdtd", r.returncode == 0, "" if r.returncode == 0 else r.stdout[-400:] + r.stderr[-1200:])
+
         if driver._qemu_pid() is not None:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts/mkfs-f2fs-home.py"), "create", small, "--size", "64M"],
+                       check=True, stdout=subprocess.DEVNULL)
+        with open(small, "r+b") as f:  # own label in both superblocks: `leandros-home` is the real home volume's
+            for base in (0, 4096):
+                f.seek(base + 1024 + 124)
+                f.write("wdtfull".encode("utf-16-le").ljust(1024, b"\0"))
+        env["LEANDROS_QEMU_EXTRA"] = " ".join(filter(None, (
+            env.get("LEANDROS_QEMU_EXTRA"), f"-drive if=none,id=wdtfull,format=raw,file={small}",
+            "-device virtio-blk-pci,drive=wdtfull" + (",disable-legacy=on" if arch == "aarch64" else ""))))
         t0 = time.time()
         r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, errors="replace", timeout=900)
         ok = r.returncode == 0 and login()
@@ -130,12 +188,35 @@ def main(argv):
         out = rr.get("output", "")
         verdict("wdtd-disk-ok", "wdttest: PASS" in out, "" if "wdttest: PASS" in out else out[-300:].replace("\n", " | "))
 
+        # wdtd on a full, then a read-only disk. `fill` proves that the disk is full: one more block does not fit.
+        def sh(c, t=60):
+            return driver.serial_run(c, timeout=t * scale, arch=arch).get("output", "")
+
+        fill = ("dd if=/dev/zero of=/mnt/wf/fill$N bs=64k 2>/dev/null; dd if=/dev/zero of=/mnt/wf/fill$N bs=4k oflag=append conv=notrunc 2>/dev/null; "
+                "sync; dd if=/dev/zero of=/mnt/wf/fill$N bs=4k count=1 oflag=append conv=notrunc 2>/dev/null; echo FULLRC=$?")
+        out = sh("mkdir -p /mnt/wf && mount -t f2fs LABEL=wdtfull /mnt/wf && /bin/wdttest wdtd-ok /mnt/wf/alive")
+        ok = "wdttest: PASS" in out
+        for n, prep in ((1, ""), (2, "rm -f /mnt/wf/alive; ")):
+            full = re.search(r"FULLRC=[1-9]", sh(f"N={n}; {prep}{fill}", 180))
+            out = sh("/bin/wdttest wdtd-ok /mnt/wf/alive")
+            ok = ok and bool(full) and "wdttest: PASS" in out and "not pinging" not in out
+            if n == 2:  # the file is missing: nothing can be written, so this must be the full-disk branch
+                ok = ok and "still pinging" in out
+        verdict("wdtd-disk-full", ok, "" if ok else out[-300:].replace("\n", " | "))
+        out = sh("mount -o remount,ro /mnt/wf && /bin/wdttest wdtd-ok /mnt/wf/alive; umount /mnt/wf")
+        ok = "wdttest: PASS" in out and "still pinging" in out
+        verdict("wdtd-disk-ro", ok, "" if ok else out[-300:].replace("\n", " | "))
+
         if reset_case("starve", "starve", pid1) and reset_case("unclean", "unclean", pid1):
             # wdtd with a failing storage check withholds its pings: the softdog resets
             reset_case("wdtd-disk-fail", "wdtd-fail", pid1)
+        subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+        hang_case()
     finally:
         if not keep:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+            if os.path.exists(small):
+                os.unlink(small)
     ok = bool(results) and all(results.values())
     print(f"wdttest: {'PASS' if ok else 'FAIL'} " + " ".join(f"{k}={'ok' if v else 'FAIL'}" for k, v in results.items()))
     return 0 if ok else 1

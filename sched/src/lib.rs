@@ -72,6 +72,8 @@ pub mod ksync;
 pub mod kthread;
 pub mod workqueue;
 pub mod hrtimer;
+pub mod clock;
+pub mod ntp;
 /// Sleeping FIFO mutex with hold/wait accounting for locks held across device I/O (F2FS_MOUNTS).
 pub mod iolock;
 pub mod percpu;
@@ -1231,7 +1233,6 @@ extern "C" {
     fn arch_set_kernel_stack(rsp: u64);
     /// x86-64: the user GS.base the next return to user mode on this CPU
     /// loads. AArch64: no-op.
-    fn arch_set_user_gs(base: u64);
     #[cfg(not(target_arch = "x86_64"))]
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
@@ -1245,6 +1246,8 @@ extern "C" {
     fn arch_timer_arm_deadline(deadline_ns: u64);
     /// Monotonic nanoseconds since boot (sub-tick), for CPU-time accounting.
     fn arch_monotonic_ns() -> u64;
+    /// The free-running counter behind it, read in program order.
+    fn arch_clock_count() -> u64;
     /// Cumulative hypervisor steal ns of a CPU (x86 KVM; 0 elsewhere); the
     /// `_self` form is called by the CPU itself and registers it on first use.
     fn arch_steal_ns_self(cpu: usize) -> u64;
@@ -2504,7 +2507,8 @@ pub fn ticks() -> u64 {
 }
 
 /// CLOCK_MONOTONIC in nanoseconds: the architecture's free-running counter
-/// (CNTVCT_EL0 / TSC) against the boot epoch, sub-tick, never decreasing.
+/// (CNTVCT_EL0 / TSC) against the boot epoch at the rate adjtimex gave the
+/// clock (`clock.rs`), sub-tick, never decreasing.
 ///
 /// This is THE monotonic source for every timed wait in the kernel. Every
 /// `poll_deadline`, `NEXT_POLL_DEADLINE`, timerfd deadline and futex timeout
@@ -2521,30 +2525,41 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
-/// `(mult, shift)` turning counter cycles into nanoseconds as
-/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
-/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
-/// nanosecond deadline up converts back to at least that deadline. The shift
-/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
-/// `monotonic_ns` and the vDSO use this same pair, so both read identical
-/// values from one counter reading.
-pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
-    let f = freq_hz.max(1) as u128;
-    let mut s = 63u32;
-    loop {
-        let m = (((1_000_000_000u128) << s) + f - 1) / f;
-        if m < (1u128 << 64) { return (m as u64, s); }
-        s -= 1;
-    }
+pub use clock::clock_mult_shift;
+fn clock_cpu() -> u32 { unsafe { cpu_id() as u32 } }
+
+/// CLOCK_MONOTONIC_RAW: the counter against the boot epoch at its own rate,
+/// whatever rate `set_clock_rate` gave the other clocks.
+pub fn monotonic_raw_ns() -> u64 {
+    clock::CLOCK.raw_now(|| unsafe { arch_clock_count() }).unwrap_or_else(monotonic_ns)
 }
 
-/// Publication hook: the kernel's vDSO data page refreshes itself when the
-/// wall-clock offset steps.
+/// Publication hook of the kernel's vDSO data page. It runs the change it is
+/// given while its readers wait and shows the state after it, so that no reading
+/// through one way is behind an earlier one through the other.
+type ClockPublish = fn(&mut dyn FnMut());
 static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
-pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
-fn clock_publish() {
+pub fn register_clock_publish(f: ClockPublish) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish_with(change: &mut dyn FnMut()) {
     let f = CLOCK_PUBLISH.load(Ordering::Acquire);
-    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+    if f != 0 { let f: ClockPublish = unsafe { core::mem::transmute(f) }; f(change); } else { change(); }
+}
+/// Refresh the vDSO data page. Also from the timer interrupt.
+pub fn clock_publish() { clock_publish_with(&mut || {}) }
+
+/// Let every clock but CLOCK_MONOTONIC_RAW gain `rate` (ns << 32 per second;
+/// lose, below 0) against the counter from now on. Deadlines stay as they are:
+/// a CPU whose one-shot timer was armed for the old rate arms it again when it
+/// fires early, and its 100 Hz tick bounds how late it can be.
+pub fn set_clock_rate(rate: i64) {
+    static WRITER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    clock_publish_with(&mut || {
+        let irq = ksync::irq_save();
+        while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+        clock::CLOCK.set_rate(|| unsafe { arch_clock_count() }, rate);
+        WRITER.store(false, Ordering::Release);
+        ksync::irq_restore(irq);
+    });
 }
 
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the
@@ -2587,6 +2602,12 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 /// Step the wall clock so that CLOCK_REALTIME reads `realtime_ns` NOW.
 pub fn set_realtime_ns(realtime_ns: u64) {
     let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
+    REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
+}
+
+/// Step the wall clock to another offset from CLOCK_MONOTONIC.
+pub fn set_realtime_offset_ns(off: i64) {
     REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
     clock_publish();
 }
@@ -7142,6 +7163,9 @@ static WD_SEEN: [[AtomicU32; MAX_CPUS]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_CPUS] }; MAX_CPUS];
 static WD_AGE: [[AtomicU32; MAX_CPUS]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_CPUS] }; MAX_CPUS];
+/// cpu0 only: the target's `irqctx::irq_count` at the last scan, and the scans it has been unchanged while cpu0 kicked it.
+static WD_IRQ_SEEN: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static WD_IRQ_AGE: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 const WD_SCAN_TICKS: u32 = 50;   // scan every 0.5 s of the observer's ticks
 const WD_STALL_SCANS: u32 = 4;   // report after 2 s without a tick
 const WD_REPEAT_SCANS: u32 = 20; // then every 10 s while it lasts
@@ -7435,9 +7459,7 @@ fn wdog_selftest_stall() {
         for &b in b"\n[WDOG] selftest: cpu1 stalls with IRQs masked FOREVER (wdog.selftest=2); expect a hardware-watchdog reset\n" {
             unsafe { arch_serial_putc(b) }
         }
-        // Count as busy, not idle: the tick may have interrupted the idle
-        // loop, and an idle-flagged CPU is excluded from the stuck test.
-        IDLE_SINCE[1].store(0, Ordering::Relaxed);
+        // The tick may have interrupted the idle loop: the CPU stays flagged idle then, and `wdog_irq_age_secs` must tell.
         loop { core::hint::spin_loop(); }
     }
     for &b in b"\n[WDOG] selftest: cpu1 stalls with IRQs masked until reported (wdog.selftest=1)\n" {
@@ -7462,7 +7484,14 @@ pub fn wdog_tick_age_secs(cpu: usize) -> u32 {
     if cpu == 0 || cpu >= MAX_CPUS { return 0; }
     WD_AGE[0][cpu].load(Ordering::Relaxed).saturating_mul(WD_SCAN_TICKS) / 100
 }
-/// True while `cpu` is parked in its idle loop.
+/// Seconds for which `cpu` took no interrupt at all although cpu0 kicked it twice a second (`watchdog_scan` does that to a CPU
+/// without ticks for 2 s). An idle CPU whose timer sleeps answers the kick; one that hangs with interrupts masked, in an
+/// interrupt handler above the idle loop for example, does not.
+pub fn wdog_irq_age_secs(cpu: usize) -> u32 {
+    if cpu == 0 || cpu >= MAX_CPUS { return 0; }
+    WD_IRQ_AGE[cpu].load(Ordering::Relaxed).saturating_mul(WD_SCAN_TICKS) / 100
+}
+/// True while `cpu` is in its idle loop, or in an interrupt it took there.
 pub fn cpu_idle(cpu: usize) -> bool {
     cpu < MAX_CPUS && IDLE_SINCE[cpu].load(Ordering::Relaxed) != 0
 }
@@ -7513,6 +7542,13 @@ fn watchdog_scan(me: usize) {
         } else {
             let age = WD_AGE[me][j].load(Ordering::Relaxed).wrapping_add(1);
             WD_AGE[me][j].store(age, Ordering::Relaxed);
+        }
+        if me == 0 {
+            let irqs = irqctx::irq_count(j);
+            let kicked = WD_AGE[0][j].load(Ordering::Relaxed) > WD_STALL_SCANS;
+            let same = irqs == WD_IRQ_SEEN[j].load(Ordering::Relaxed);
+            WD_IRQ_SEEN[j].store(irqs, Ordering::Relaxed);
+            WD_IRQ_AGE[j].store(if same && kicked { WD_IRQ_AGE[j].load(Ordering::Relaxed).saturating_add(1) } else { 0 }, Ordering::Relaxed);
         }
     }
     // Pass 2: report. Only the lowest-numbered CPU that saw everything below
@@ -9245,7 +9281,6 @@ fn scheduler_run_loop() -> ! {
             let kernel_stack_top_virt = d.kst + KERNEL_STACK_SIZE;
             let page_table = d.pt;
             let as_ptr = d.as_ptr as *mut mm::vmm::AddressSpace;
-            unsafe { arch_set_user_gs(d.gs); }
             let limited = cgcpu::limited(d.cg);
             rseq::on_dispatch(id, &rseq::RseqReg { addr: d.rseq_addr, len: 0, sig: d.rseq_sig }, limited);
             if d.rseq_addr != 0 { rseq::cid_acquire(id, tgid); }
@@ -10998,38 +11033,6 @@ pub fn set_clear_child_tid(tidptr: usize) {
     }
 }
 
-pub fn set_fs_base(addr: u64) {
-    let pid = current_pid();
-    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
-        t.tls_base = addr;
-        #[cfg(target_arch = "x86_64")]
-        { t.ctx.fs_base = addr; }
-        #[cfg(target_arch = "aarch64")]
-        { t.ctx.tpidr_el0 = addr; }
-    }
-}
-
-/// arch_prctl(ARCH_SET_GS): record the calling thread's user GS base and make
-/// this CPU's next return to user mode load it.
-pub fn set_user_gs_base(addr: u64) {
-    let pid = current_pid();
-    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
-        t.user_gs_base = addr;
-        slot::publish(t);
-    }
-    unsafe { arch_set_user_gs(addr); }
-}
-
-pub fn get_user_gs_base() -> u64 {
-    let pid = current_pid();
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.user_gs_base).unwrap_or(0)
-}
-
-pub fn get_fs_base() -> u64 {
-    let pid = current_pid();
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.tls_base).unwrap_or(0)
-}
-
 pub fn replace_address_space(
     new_as: mm::vmm::AddressSpace,
     pt_root: usize,
@@ -11085,20 +11088,15 @@ pub fn replace_address_space(
             t.page_table    = pt_root;
             t.heap_start    = heap_start;
             t.heap_end      = heap_start;
-            // Reset the TLS base so the new program starts with a clean slate.
-            // The hardware register is zeroed in arch_execve_return, but ctx.tpidr_el0
-            // (AArch64) / ctx.fs_base (x86-64) holds the kernel-visible copy used by
-            // cpu_switch_to.  If a timer IRQ fires between eret and the new program's
-            // static_init, cpu_switch_to restores from ctx, overwriting the zeroed
-            // hardware register with the previous program's stale TLS pointer.
-            t.tls_base = 0;
-            t.user_gs_base = 0;
+            // The new program starts with a TLS base of 0 (Linux `start_thread`). The
+            // register is what counts: the next switch away from this task saves it
+            // over the copy in ctx. arch_execve_return zeroes tpidr_el0 on aarch64;
+            // on x86-64 the FS and GS bases are cleared here.
             slot::publish(t);
-            unsafe { arch_set_user_gs(0); }
             #[cfg(target_arch = "aarch64")]
             { t.ctx.tpidr_el0 = 0; }
             #[cfg(target_arch = "x86_64")]
-            { t.ctx.fs_base = 0; }
+            { t.ctx.fs_base = 0; t.ctx.gs_base = 0; context::set_current_gs_base(0); unsafe { core::arch::asm!("wrfsbase {}", in(reg) 0u64, options(nomem, nostack, preserves_flags)); } }
             // The TID-clear address belongs to the old image (Linux drops it
             // in `mm_release` on exec). Left in place, `exit` would write a
             // zero into whatever the new image put at that address; the new

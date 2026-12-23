@@ -8192,7 +8192,8 @@ fn wdt_ioctl(cmd: usize, arg: usize) -> Message {
             let info = w::support(w::identity());
             if sched::uaccess::write_user(arg, info) { ok_reply() } else { err_reply(-14) }
         }
-        w::WDIOC_GETSTATUS | w::WDIOC_GETBOOTSTATUS => put(0),
+        w::WDIOC_GETSTATUS => put(0),
+        w::WDIOC_GETBOOTSTATUS => put(w::boot_status()),
         w::WDIOC_KEEPALIVE => { w::keepalive(); ok_reply() }
         w::WDIOC_SETTIMEOUT => {
             let Some(v) = sched::uaccess::read_user::<i32>(arg) else { return err_reply(-14) };
@@ -18179,7 +18180,7 @@ const LVL_SELF: u8 = 0xF1;
 const LVL_SELF_THREAD: u8 = 0xF2;
 
 /// Link text of an O_PATH fd of `/proc/self` or `/proc/thread-self`
-/// (`readlinkat(fd, "")`, fstat's st_size): the same target readlink gives.
+/// (`readlinkat(fd, "")`): the same target readlink gives.
 pub fn self_link_text(pid: u32, fd: usize, out: &mut [u8; 48]) -> Option<usize> {
     let Some(VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. }) = vfs_get_node_kind(pid, fd) else { return None };
     self_link_text_of(level, out)
@@ -20100,9 +20101,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
     }
     if let VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. } = kind {
         let level_ino = level as u64;
-        let mut t = [0u8; 48];
-        let n = self_link_text_of(level, &mut t).unwrap_or(0);
-        write_stat_full(stat_ptr, 0o120777, 1, n as u64, 0x5000_0f00 + level_ino, 0, 0);
+        write_stat_full(stat_ptr, 0o120777, 1, 0, 0x5000_0f00 + level_ino, 0, 0);
         return ok_reply();
     }
 
@@ -20384,13 +20383,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 
     if !mount_only_path(path) {
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
-    // (S_IFLNK 0777, size = target length), stat the directory it names.
+    // (S_IFLNK 0777, size 0 as on Linux), stat the directory it names.
     {
         let mut tb = [0u8; 64];
         let had_slash = path.len() > 1 && path.ends_with(b"/");
         if let Some(n) = proc_self_target(strip_trailing_slash(path), &mut tb) {
             if !follow && !had_slash {
-                write_stat_owned(stat_ptr, 0o120777, (n - 6) as u64, path_ino(strip_trailing_slash(path), 7), 0, 0);
+                write_stat_owned(stat_ptr, 0o120777, 0, path_ino(strip_trailing_slash(path), 7), 0, 0);
                 return ok_reply();
             }
             let mut cb = [0u8; 65];

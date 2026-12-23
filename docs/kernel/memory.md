@@ -64,8 +64,7 @@ A `VmaRegion` records `start..end`, arch-neutral `PageFlags`, POSIX `prot` and `
 | `mmap` without a usable (free) hint | lowest free range of the process in `0x4000_0000..0x7f00_0000_0000`, first fit, freed ranges reused | `AddressSpace::find_free_range` (`MMAP_BASE`/`MMAP_TOP`) |
 | AArch64 sigreturn trampoline | `0x7fff_ff00_0000` | [sched/src/signal.rs](../../sched/src/signal.rs) |
 | Main-thread stack | 8 MiB below `0x7fff_ffff_f000`, demand-paged | `USER_STACK_SIZE` |
-| End of all mappings | below `0x7fff_ffff_f000` on x86-64 (as Linux, the last page of the user half stays free), below `0x8000_0000_0000` on AArch64 | `USER_VA_END` in [mm/src/vmm.rs](../../mm/src/vmm.rs) |
-| End of user space | `0x0000_8000_0000_0000` | `USER_SPACE_END` |
+| End of user space and of all mappings | below `0x7fff_ffff_f000` on x86-64 (as Linux, the last page of the user half stays free), below `0x8000_0000_0000` on AArch64 | `USER_VA_END` in [mm/src/vmm.rs](../../mm/src/vmm.rs), `USER_SPACE_END` in the syscall code is the same |
 
 The exec'd stack VMA is fixed at 8 MiB (the Linux `ulimit -s` default) and **demand-paged**: only the pages holding argv/envp/auxv plus a 4-page prefault below the initial SP are populated at exec, and nothing is mapped below the VMA, so running off its bottom faults outside any VMA and raises `SIGSEGV`. Until 2026-09-26 all 8 MiB were allocated eagerly at every exec — about 8 MiB of untouched RSS per process, ~250 MiB across a COSMIC session. Anonymous and private-file mappings can be up to 64 GiB each (SpiderMonkey reserves ~2 GiB of JIT space and up to ~8 GiB per wasm memory with `MAP_NORESERVE`); paths that populate at map time (device apertures, shared VMO frames, the eager private-copy fallback) stay limited to 256 MiB. The ELF and exec side of this is in [processes.md](processes.md#the-elf-loader).
 

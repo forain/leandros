@@ -311,8 +311,8 @@ pub fn load(bytes: &[u8], as_: &mut AddressSpace, bias: usize) -> Result<ElfInfo
             #[cfg(target_arch = "aarch64")]
             if ph.p_flags & PF_X != 0 {
                 unsafe {
-                    core::arch::asm!("ic iallu");
-                    core::arch::asm!("isb");
+                    // Every CPU: the new image may run anywhere.
+                    core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
                 }
             }
         }

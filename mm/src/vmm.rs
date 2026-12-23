@@ -1595,6 +1595,12 @@ impl AddressSpace {
         if !lazy_tab.try_prepare(0, pages) { release_all(); return note_fail(FAIL_NO_HEAP); }
         for i in 0..pages { lazy_tab[i] = frames[i]; }
 
+        if flags.contains(PageFlags::EXECUTE) {
+            // The object's bytes were written through the data side.
+            for &phys in frames { crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE); }
+            crate::pagecache::invalidate_icache();
+        }
+
         // Install a PTE for each frame. On failure, roll back the PTEs already
         // installed, then release every pin.
         for i in 0..pages {
@@ -1840,20 +1846,17 @@ impl AddressSpace {
             release_all(0);
             return Fault::Oom;
         }
+        if region.flags.contains(PageFlags::EXECUTE) {
+            // An executable page (a tmpfs exec image) holds bytes written through the data side.
+            for (i, &phys) in frames.iter().enumerate() {
+                if region.lazy_pages[base_idx + i] == 0 { crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE); }
+            }
+            crate::pagecache::invalidate_icache();
+        }
         for (i, &phys) in frames.iter().enumerate() {
             let idx = base_idx + i;
             if region.lazy_pages[idx] != 0 { crate::pageref::unref_or_free(phys, 0); continue; }
             let va = p.win_va + i * PAGE_SIZE;
-            // AArch64: an executable page (a tmpfs exec image) holds bytes written through the data side.
-            #[cfg(target_arch = "aarch64")]
-            if region.flags.contains(PageFlags::EXECUTE) {
-                unsafe {
-                    let mut line = crate::phys_to_virt(phys) & !63;
-                    let end_a = crate::phys_to_virt(phys) + PAGE_SIZE;
-                    while line < end_a { core::arch::asm!("dc cvac, {}", in(reg) line); line += 64; }
-                    core::arch::asm!("dsb ish");
-                }
-            }
             if !unsafe { map_page(page_table_root, va, phys, install) } {
                 crate::pageref::unref_or_free(phys, 0);
                 if i == first { release_all(i + 1); return Fault::Oom; }
@@ -1862,10 +1865,6 @@ impl AddressSpace {
             }
             region.lazy_pages[idx] = phys;
             region.lazy_count += 1;
-        }
-        #[cfg(target_arch = "aarch64")]
-        if region.flags.contains(PageFlags::EXECUTE) {
-            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
         }
         Fault::Handled
     }
@@ -2045,6 +2044,9 @@ impl AddressSpace {
                 buddy_free(new_phys, 0);
                 return FaultPlan::Done(Fault::Oom);
             }
+            // A new frame with old code in it: a store next to instructions must not send a sibling thread into whatever
+            // the instruction caches still hold of the frame.
+            if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
             unsafe { unmap_page(page_table_root, page_va); }
             tlb_flush_range(page_table_root, page_va, 1);
             if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
@@ -2102,8 +2104,6 @@ impl AddressSpace {
                                     crate::pageref::unref_or_free(phys, 0);
                                     return FaultPlan::Done(Fault::Oom);
                                 }
-                                #[cfg(target_arch = "aarch64")]
-                                if exec { unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); } }
                                 return FaultPlan::Mkwrite(p);
                             }
                         }
@@ -2185,10 +2185,6 @@ impl AddressSpace {
                         }
                         i += 1;
                     }
-                    #[cfg(target_arch = "aarch64")]
-                    if region.flags.contains(PageFlags::EXECUTE) {
-                        unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
-                    }
                     crate::lockprof::done(crate::lockprof::S_FAULT, t_fault, 1);
                     return FaultPlan::Done(Fault::Handled);
                 }
@@ -2244,6 +2240,8 @@ impl AddressSpace {
         if is_write && region.prot & PROT_WRITE == 0 && !region.flags.contains(PageFlags::WRITABLE) {
             return FaultPlan::Done(Fault::Segv);
         }
+        // An executable page must not show what the instruction caches still hold of its frame (Linux syncs it too).
+        let exec = region.flags.contains(PageFlags::EXECUTE);
         // Shared anonymous memory: the page is the object's, whichever
         // mapping (in whichever process) touched it first.
         if let Some(obj) = region.shm.as_ref() {
@@ -2255,6 +2253,7 @@ impl AddressSpace {
                 crate::pageref::unref_or_free(phys, 0);
                 return FaultPlan::Done(Fault::Oom);
             }
+            if exec { crate::pagecache::sync_icache(phys, 0, PAGE_SIZE); }
             if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
                 crate::pageref::unref_or_free(phys, 0);
                 return FaultPlan::Done(Fault::Oom); // no memory for its page table
@@ -2283,6 +2282,7 @@ impl AddressSpace {
                 if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
                     let n = 1usize << order;
                     unsafe { (crate::phys_to_virt(blk) as *mut u8).write_bytes(0, n * PAGE_SIZE); }
+                    if exec { crate::pagecache::sync_icache(blk, 0, n * PAGE_SIZE); }
                     let mut done = 0usize;
                     while done < n {
                         if !unsafe { map_page(page_table_root, page_va + done * PAGE_SIZE,
@@ -2311,6 +2311,7 @@ impl AddressSpace {
             buddy_free(phys, 0);
             return FaultPlan::Done(Fault::Oom);
         }
+        if exec { crate::pagecache::sync_icache(phys, 0, PAGE_SIZE); }
         if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
             buddy_free(phys, 0);
             return FaultPlan::Done(Fault::Oom);
@@ -2438,22 +2439,8 @@ impl AddressSpace {
                     core::ptr::copy_nonoverlapping(data.as_ptr().add(copy_start), dst, n);
                 }
             }
-            // AArch64: clean the D-cache for executable pages so the I-cache
-            // invalidate below refetches the freshly written bytes.
-            // A shared frame may later be mapped executable by another
-            // process, so every page entering the cache is cleaned too.
-            #[cfg(target_arch = "aarch64")]
-            if region.flags.contains(PageFlags::EXECUTE) || pgoff.is_some() {
-                unsafe {
-                    let mut line = dst as usize & !63;
-                    let end_a = dst as usize + PAGE_SIZE;
-                    while line < end_a {
-                        core::arch::asm!("dc cvac, {}", in(reg) line);
-                        line += 64;
-                    }
-                    core::arch::asm!("dsb ish");
-                }
-            }
+            // This process's own page (the cached ones are synced by the lookup).
+            if exec { crate::pagecache::sync_icache(phys, 0, PAGE_SIZE); }
             region.set_written(idx, false);
             let install = region.install_flags(idx, region.flags);
             let mapped = unsafe {
@@ -2465,14 +2452,6 @@ impl AddressSpace {
             }
             region.lazy_pages[idx] = phys;
             region.lazy_count += 1;
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        if region.flags.contains(PageFlags::EXECUTE) {
-            unsafe {
-                core::arch::asm!("ic iallu");
-                core::arch::asm!("isb");
-            }
         }
 
         Fault::Handled
@@ -3481,10 +3460,6 @@ impl AddressSpace {
         }
         r.end = new_end;
         r.extend_file_len();
-        #[cfg(target_arch = "aarch64")]
-        if r.flags.contains(PageFlags::EXECUTE) {
-            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
-        }
         let (flags, prot) = (r.flags, r.prot);
         self.regions[idx] = Some(r);
         if dontunmap && self.map_lazy(addr, old_len, flags, false) {
@@ -3797,6 +3772,8 @@ impl AddressSpace {
 
     fn write_buf(&mut self, user_va: usize, src: &[u8], setup: bool) -> bool {
         let mut offset = 0;
+        // Code written by the kernel (the signal return stub, a debugger's store): seen by instruction fetch too.
+        let mut exec = false;
         while offset < src.len() {
             let va = user_va + offset;
             if !setup && !self.find(va).map_or(false, |r| r.flags.contains(PageFlags::WRITABLE)) { return false; }
@@ -3832,8 +3809,13 @@ impl AddressSpace {
                 let dest_ptr = crate::phys_to_virt(phys) as *mut u8;
                 core::ptr::copy_nonoverlapping(src.as_ptr().add(offset), dest_ptr, chunk);
             }
+            if self.find(va).is_some_and(|r| r.flags.contains(PageFlags::EXECUTE)) {
+                crate::pagecache::clean_for_exec(phys, 0, chunk);
+                exec = true;
+            }
             offset += chunk;
         }
+        if exec { crate::pagecache::invalidate_icache(); }
         true
     }
 
@@ -3885,6 +3867,29 @@ impl AddressSpace {
         let end = addr.saturating_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
         self.regions.iter().flatten().any(|r|
             r.start < end && r.end > addr && r.map_flags & MAP_NOEXEC_MOUNT != 0)
+    }
+
+    /// The VMAs inside `[addr, end)` that are not executable yet are about to become so: make the bytes of their
+    /// resident pages visible to instruction fetch, before any executable PTE exists. The kernel wrote them through the
+    /// data side (the copy of a tmpfs file, a page read from a file, a copied-on-write page), and only mappings that
+    /// are executable from the start were synced then. Linux does it in `set_pte` for a page not known to be clean.
+    /// Pages that fault in later are synced by the fault path. AArch64 only.
+    fn sync_new_exec(&self, addr: usize, end: usize) {
+        if !cfg!(target_arch = "aarch64") { return; }
+        let mut any = false;
+        for r in self.regions.iter().flatten() {
+            if r.start < addr || r.end > end || r.flags.contains(PageFlags::EXECUTE) || r.file_cap == usize::MAX { continue; }
+            if r.lazy {
+                for (_, phys) in r.lazy_pages.present() {
+                    crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE);
+                    any = true;
+                }
+            } else if r.phys != 0 {
+                crate::pagecache::clean_for_exec(r.phys, 0, r.end - r.start);
+                any = true;
+            }
+        }
+        if any { crate::pagecache::invalidate_icache(); }
     }
 
     /// Change protection flags on `[addr, addr+len)`.
@@ -3958,6 +3963,8 @@ impl AddressSpace {
         let mut new_flags = PageFlags::PRESENT | PageFlags::USER;
         if prot & PROT_WRITE != 0 { new_flags |= PageFlags::WRITABLE; }
         if prot & PROT_EXEC  != 0 { new_flags |= PageFlags::EXECUTE; }
+
+        if prot & PROT_EXEC != 0 { self.sync_new_exec(addr, end); }
 
         let mut changed = false;
         for slot in self.regions.iter_mut() {

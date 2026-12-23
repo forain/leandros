@@ -590,13 +590,9 @@ pub struct Task {
     pub heap_end:   usize,
 
     // ââ Architecture-specific TLS register âââââââââââââââââââââââââââââââââââ
-    /// x86-64: FS.base (thread-local storage pointer), saved/restored on switch.
-    /// AArch64: TPIDR_EL0, saved/restored on switch.
-    pub tls_base: u64,
-    /// x86-64: the user GS.base (arch_prctl ARCH_SET_GS). Loaded into the
-    /// GS_BASE MSR on every return to user mode on the CPU running the task
-    /// (see `arch_set_user_gs`). Unused on AArch64.
-    pub user_gs_base: u64,
+    // FS.base and GS.base (x86-64) and TPIDR_EL0 (AArch64) have no field here: user mode writes them without a system call, so
+    // only the register (`context::current_tls_base`, `current_gs_base`) or, for a task that is switched out, its `ctx` knows
+    // the value.
 
     // ââ Filesystem state ââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Current working directory, host-absolute and normalised; `None` is
@@ -998,8 +994,6 @@ impl Task {
             rseq: crate::rseq::RseqReg::NONE,
             heap_start: 0,
             heap_end: 0,
-            tls_base: 0,
-            user_gs_base: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
             strict_links: false,
@@ -1272,12 +1266,6 @@ impl Task {
         let heap_end_ptr = (dest as usize + core::mem::offset_of!(Task, heap_end)) as *mut usize;
         core::ptr::write_volatile(heap_end_ptr, 0);
 
-        let tls_base_ptr = (dest as usize + core::mem::offset_of!(Task, tls_base)) as *mut u64;
-        core::ptr::write_volatile(tls_base_ptr, 0);
-
-        let user_gs_ptr = (dest as usize + core::mem::offset_of!(Task, user_gs_base)) as *mut u64;
-        core::ptr::write_volatile(user_gs_ptr, 0);
-
         let umask_ptr = (dest as usize + core::mem::offset_of!(Task, umask)) as *mut u32;
         core::ptr::write_volatile(umask_ptr, 0o022);
 
@@ -1461,8 +1449,6 @@ impl Task {
             rseq: crate::rseq::RseqReg::NONE,
             heap_start: 0,
             heap_end: 0,
-            tls_base: 0,
-            user_gs_base: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
             strict_links: false,

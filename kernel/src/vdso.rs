@@ -4,8 +4,9 @@
 //!
 //! The data page sits one page below the vDSO image. It holds a seqlock, the
 //! monotonic clock's `(epoch, mult, shift)` — the very triple the kernel's own
-//! `monotonic_ns` uses, so a vDSO read and a syscall read of one counter value
-//! agree bit for bit — and the CLOCK_REALTIME offset. Everything else is derived
+//! `monotonic_ns` uses (`sched::clock`), so a vDSO read and a syscall read of one
+//! counter value agree bit for bit —, the epoch and mult of CLOCK_MONOTONIC_RAW,
+//! and the CLOCK_REALTIME offset. Everything else is derived
 //! in user mode from one counter read (RDTSC / CNTVCT_EL0):
 //!
 //! ```text
@@ -16,10 +17,13 @@
 //! 24  u32 shift
 //! 32  i64 realtime offset (CLOCK_REALTIME - CLOCK_MONOTONIC), ns
 //! 40  u64 resolution, ns
+//! 48  u64 epoch of CLOCK_MONOTONIC_RAW
+//! 56  u64 mult of CLOCK_MONOTONIC_RAW (same shift)
 //! ```
 //!
-//! MONOTONIC, MONOTONIC_RAW, BOOTTIME and the COARSE clocks are all the one
-//! monotonic reading (as in the syscall); REALTIME adds the offset. The CPU-time
+//! adjtimex changes epoch and mult, never the code: the clocks it steers cost
+//! what they cost without it. MONOTONIC, BOOTTIME and the COARSE clocks are the
+//! one monotonic reading (as in the syscall); REALTIME adds the offset. The CPU-time
 //! clocks and anything unknown go to the real syscall, as does every call when
 //! the fast path is off: `vdso.tsc=0` on the command line, or (x86) a TSC that
 //! is neither architecturally invariant nor aligned through the KVM pvclock
@@ -55,9 +59,9 @@ vdso_sym_cgt:
     lea r8, [rip + vdso_blob_start - 0x1400]
     cmp edi, 7
     ja 9f
-    mov eax, 0xF3
+    mov eax, 0xE3
     bt eax, edi
-    jnc 9f
+    jnc 3f
     test dword ptr [r8 + 4], 1
     jz 9f
     mov eax, 0x21
@@ -66,7 +70,7 @@ vdso_sym_cgt:
     push rax
     call vdso_ns
     add rsp, 8
-    mov rcx, rax
+7:  mov rcx, rax
     shr rax, 9
     movabs rdx, 0x44B82FA09B5A53
     mul rdx
@@ -77,6 +81,29 @@ vdso_sym_cgt:
     mov [rsi + 8], rcx
     xor eax, eax
     ret
+    // CLOCK_MONOTONIC_RAW: vdso_ns with the numbers of the counter alone.
+3:  cmp edi, 4
+    jne 9f
+    test dword ptr [r8 + 4], 1
+    jz 9f
+4:  mov r9d, [r8]
+    test r9b, 1
+    jz 5f
+    pause
+    jmp 4b
+5:  mov r10, [r8 + 48]
+    mov r11, [r8 + 56]
+    mov ecx, [r8 + 24]
+    lfence
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r10
+    mul r11
+    shrd rax, rdx, cl
+    cmp r9d, [r8]
+    jne 4b
+    jmp 7b
 9:  mov eax, 228
     syscall
     ret
@@ -211,11 +238,12 @@ vdso_blob_start:
     .endm
 
     // In: x8 = data page, x9 = mask (-1: add the realtime offset). Out: x16 = ns.
-    .macro VDSO_NS
+    // The arguments are where epoch and mult are in the page.
+    .macro VDSO_NS epoch=8, mult=16
 1:  ldar w10, [x8]
     tbnz w10, #0, 1b
-    ldr x11, [x8, #8]
-    ldr x12, [x8, #16]
+    ldr x11, [x8, #\epoch]
+    ldr x12, [x8, #\mult]
     ldr w13, [x8, #24]
     ldr x14, [x8, #32]
     isb
@@ -257,9 +285,9 @@ vdso_sym_cgt:
     VDSO_DATA
     cmp w0, #7
     b.hi 9f
-    mov w2, #0xF3
+    mov w2, #0xE3
     lsr w2, w2, w0
-    tbz w2, #0, 9f
+    tbz w2, #0, 3f
     ldr w2, [x8, #4]
     tbz w2, #0, 9f
     mov w2, #0x21
@@ -267,10 +295,18 @@ vdso_sym_cgt:
     and x9, x2, #1
     neg x9, x9
     VDSO_NS
-    VDSO_SPLIT
+7:  VDSO_SPLIT
     stp x17, x16, [x1]
     mov x0, #0
     ret
+    // CLOCK_MONOTONIC_RAW: the numbers of the counter alone.
+3:  cmp w0, #4
+    b.ne 9f
+    ldr w2, [x8, #4]
+    tbz w2, #0, 9f
+    mov x9, #0
+    VDSO_NS 48, 56
+    b 7b
 9:  mov x8, #113
     svc #0
     ret
@@ -472,37 +508,47 @@ pub fn init() {
     }
     VDSO_PHYS.store(im, Ordering::Release);
     VVAR_PHYS.store(vv, Ordering::Release);
-    sched::register_clock_publish(publish);
+    sched::register_clock_publish(publish_with);
     publish();
 }
 
 /// Refresh the data page from the timekeeping state (seqlock writer).
-pub fn publish() {
-    let Some(v) = vvar() else { return };
-    let mut p = [0u64; 3];
-    let st = unsafe { arch_clock_params(p.as_mut_ptr()) };
-    let trusted = match crate::cmdline_knob("vdso.tsc") {
-        Some("0") => false,
-        Some("1") => true,
-        _ => st & 2 != 0,
-    };
-    let enabled = st & 1 != 0 && trusted;
+pub fn publish() { publish_with(&mut || {}) }
+
+/// The same, with `change` made while user mode waits: a clock that gets another
+/// rate gets it here and in the kernel at one time.
+fn publish_with(change: &mut dyn FnMut()) {
+    let Some(v) = vvar() else { return change() };
+    let forced = match crate::cmdline_knob("vdso.tsc") { Some("0") => Some(false), Some("1") => Some(true), _ => None };
+    // The timer interrupt publishes too (pvclock::watch): it must not land on a writer of its own CPU. And every reader waits
+    // for the writer.
+    let irq = sched::ksync::irq_save();
     while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+    // Read under the lock: a state from before it could be older than the one the last writer published ("TSC trusted" after
+    // the tick found the TSCs apart), and nobody would correct it. But before the readers wait: it asks the CPU for its features.
+    let st = unsafe { arch_clock_params([0u64; 3].as_mut_ptr()) };
+    let enabled = st & 1 != 0 && forced.unwrap_or(st & 2 != 0);
     unsafe {
         let seq = &*(v as *const core::sync::atomic::AtomicU32);
         let s = seq.load(Ordering::Relaxed);
         seq.store(s.wrapping_add(1), Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::SeqCst);
+        change();
         (v.add(4) as *mut u32).write_volatile(enabled as u32);
-        (v.add(8) as *mut u64).write_volatile(p[0]);
-        (v.add(16) as *mut u64).write_volatile(p[1]);
-        (v.add(24) as *mut u32).write_volatile(p[2] as u32);
+        if let Some(p) = sched::clock::CLOCK.params() {
+            (v.add(8) as *mut u64).write_volatile(p.epoch);
+            (v.add(16) as *mut u64).write_volatile(p.mult);
+            (v.add(24) as *mut u32).write_volatile(p.shift);
+            (v.add(48) as *mut u64).write_volatile(p.raw_epoch);
+            (v.add(56) as *mut u64).write_volatile(p.raw_mult);
+        }
         (v.add(32) as *mut i64).write_volatile(sched::realtime_offset_ns());
         (v.add(40) as *mut u64).write_volatile(crate::syscall::clock_resolution_ns());
         core::sync::atomic::fence(Ordering::SeqCst);
         seq.store(s.wrapping_add(2), Ordering::Release);
     }
     WRITER.store(false, Ordering::Release);
+    sched::ksync::irq_restore(irq);
 }
 
 /// Map the data page and the image into a fresh address space; returns the

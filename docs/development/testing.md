@@ -16,7 +16,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `f2fstest` | Direct, indirect and double-indirect block pointers, directories |
 | `pthreadtest` | `pthread_create`/`join`, mutex, condvar, TSD, cleanup handlers |
 | `clocktest` | clock ids: CPU time of other threads and processes, `CLOCK_TAI`, `clock_getres`, timers on CPU time |
-| `timertest` | POSIX timers, `alarm`/`setitimer`, real `SIGALRM` delivery, timerfd `TFD_TIMER_ABSTIME`, sub-tick `clock_gettime`/timerfd intervals |
+| `timertest` | POSIX timers, `alarm`/`setitimer`, real `SIGALRM` delivery, timerfd `TFD_TIMER_ABSTIME`, sub-tick `clock_gettime`/timerfd intervals, `adjtimex` |
 | `sigtest` | `sigaction` struct layout, delivery and return, `sigprocmask`/`sigpending`, `SIG_IGN`, `raise()`, timed futex waits under signals, the lock-free signal hint (`sigtest sigfast [N]`: `RUN_QUEUE` holds per syscall from `/proc/rqhold`, cross-CPU posts that must not be lost) |
 | `sigtest2` | Mask and disposition inheritance across `fork`/`pthread_create`, fault-handler `siginfo`, default-action kills, stop/continue/kill-while-stopped |
 | `polltest` | `poll`/`select`/`epoll` real fd readiness, `epoll_wait` timeout and wake latency, pipe `POLLHUP` writer refcount across `dup` |

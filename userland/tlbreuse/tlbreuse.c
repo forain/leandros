@@ -239,15 +239,27 @@ static int p2_main(uint64_t deadline, int negstop)
     return 0;
 }
 
+/* Free memory plus the file cache: a frame that got lost is in neither, one that another process's file I/O moved from
+ * free to cached is no leak. */
 static long memfree_kb(void)
 {
     FILE *f = fopen("/proc/meminfo", "r");
     char l[128];
-    long v = -1;
-    while (f && fgets(l, sizeof l, f))
-        if (sscanf(l, "MemFree: %ld kB", &v) == 1) break;
+    long mfree = -1, sum = 0, v;
+    while (f && fgets(l, sizeof l, f)) {
+        if (sscanf(l, "MemFree: %ld kB", &v) == 1) mfree = v;
+        else if (sscanf(l, "Buffers: %ld kB", &v) == 1 || sscanf(l, "Cached: %ld kB", &v) == 1) sum += v;
+    }
     if (f) fclose(f);
-    return v;
+    return mfree < 0 ? -1 : mfree + sum;
+}
+
+/* Did the threads reach what this test is about? On a loaded host T5 may not get the CPU in the few microseconds between
+ * T1's munmap and mmap for a long time. */
+static int covered(void)
+{
+    uint64_t it = atomic_load(&it1);
+    return it >= 20 && atomic_load(&reuse1) * 2 >= it && atomic_load(&steals) != 0;
 }
 
 static int cmdline_pendcheck(void)
@@ -285,9 +297,11 @@ int main(int argc, char **argv)
         if (pthread_create(&th[i], 0, fn[i], 0)) { puts("tlbreuse: FAIL (pthread_create)"); return 1; }
 
     int p2st = -1;
-    while (nowns() < deadline) {
+    /* Longer, up to four times, while the interesting case has not happened yet. */
+    uint64_t last = deadline + (uint64_t)secs * 3000000000ULL;
+    while (nowns() < deadline || (!neg && !covered() && nowns() < last)) {
         usleep(50000);
-        if (neg && (atomic_load(&fail_rd) || atomic_load(&fail_misc))) break;
+        if (atomic_load(&fail_rd) || atomic_load(&fail_misc)) break;
         if (p2st < 0) {
             int st;
             if (waitpid(child, &st, WNOHANG) == child) p2st = WIFEXITED(st) ? WEXITSTATUS(st) : 99;
@@ -325,9 +339,11 @@ int main(int argc, char **argv)
         return 1;
     }
     if (atomic_load(&steals) == 0) { puts("tlbreuse: FAIL (T5 never won the window)"); return 1; }
+    /* A leak stays; what other processes hold for a moment, and frames whose freeing is deferred, come back. */
     long mf1 = memfree_kb();
+    for (int i = 0; i < 100 && mf0 > 0 && mf1 > 0 && mf0 - mf1 > 2048; i++) { usleep(100000); mf1 = memfree_kb(); }
     if (mf0 > 0 && mf1 > 0 && mf0 - mf1 > 2048) {
-        printf("tlbreuse: FAIL (MemFree %ld -> %ld kB)\n", mf0, mf1);
+        printf("tlbreuse: FAIL (MemFree + cache %ld -> %ld kB)\n", mf0, mf1);
         return 1;
     }
     puts("tlbreuse: PASS");

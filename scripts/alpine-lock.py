@@ -68,7 +68,8 @@ LEANDROS_PUBLIC_URL = "https://forain.github.io/leandros-apk/edge/leandros"   # 
 LEANDROS_URL = os.environ.get("LEANDROS_APK_URL", LEANDROS_PUBLIC_URL).rstrip("/")
 KEYDIR = os.path.join(ROOT, "ports", "apk", "keys")
 ALPINE_KEYDIR = os.path.join(ADIR, "keys")   # <arch>/<key>.rsa.pub: what Alpine signs that architecture's indexes with (README there)
-MIRROR_DIR = os.environ.get("LEANDROS_APK_MIRROR", "/home/forain/code/leandros-artifacts/apk-mirror")
+MIRROR_DIR = os.environ.get("LEANDROS_APK_MIRROR") or os.path.join(
+    os.environ.get("LEANDROS_ARTIFACTS") or os.path.expanduser("~/code/leandros-artifacts"), "apk-mirror")
 CACHE = os.environ.get("LEANDROS_APK_CACHE", os.path.expanduser(os.path.join(os.environ.get("XDG_CACHE_HOME", "~/.cache"), "leandros/apk")))
 SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade",
                 ".pre-deinstall", ".post-deinstall", ".trigger")

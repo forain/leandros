@@ -24,8 +24,9 @@
 //! `IA32_TSC_ADJUST`, and re-reads to confirm. Afterwards all TSCs tick on one
 //! timeline to within a few cycles, and userspace may read it directly.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use super::apic;
+use super::pvwatch::{self, Snap, Verdict, Watch, FLAG_STABLE};
 
 /// MSR_KVM_SYSTEM_TIME_NEW (KVM_FEATURE_CLOCKSOURCE2).
 const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
@@ -34,7 +35,6 @@ const MSR_IA32_TSC: u32 = 0x10;
 /// Bytes between consecutive vCPUs' records (one cache line each).
 const STRIDE: usize = 64;
 const MAX: usize = 4096 / STRIDE;
-const FLAG_STABLE: u8 = 1;
 /// Residual (TSC cycles) above which a CPU is considered unaligned.
 const FAIL_CYCLES: i64 = 2_000;
 
@@ -43,24 +43,27 @@ static ALLOWED: AtomicBool = AtomicBool::new(true);
 static PHYS: AtomicUsize = AtomicUsize::new(0);
 /// APs whose TSC could not be aligned (or whose clock is not stable).
 static FAILED: AtomicU32 = AtomicU32::new(0);
+/// The records showed after start-up that the TSCs are not on one timeline any more (`watch`).
+static DEGRADED: AtomicBool = AtomicBool::new(false);
+/// `tsc_to_system_mul` and `tsc_shift` of the BSP at start-up (`mul << 8 | shift`).
+static BOOT_RATE: AtomicU64 = AtomicU64::new(0);
 /// Largest residual seen on any AP, in TSC cycles (diagnostic).
 static WORST: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_allowed(on: bool) { ALLOWED.store(on, Ordering::Relaxed); }
-
-/// A consistent copy of one vCPU's record.
-#[derive(Clone, Copy)]
-struct Snap { ts: u64, st: u64, mul: u32, shift: i8, flags: u8, ver: u32 }
 
 fn page() -> Option<*const u8> {
     let p = PHYS.load(Ordering::Acquire);
     if p == 0 { None } else { Some(mm::phys_to_virt(p) as *const u8) }
 }
 
-fn snap(cpu: usize) -> Option<Snap> {
+fn snap(cpu: usize) -> Option<Snap> { snap_tries(cpu, 1_000_000) }
+
+/// `None` when the record was never written, or stayed under rewrite for `tries` reads.
+fn snap_tries(cpu: usize, tries: u32) -> Option<Snap> {
     if cpu >= MAX { return None; }
     let rec = unsafe { page()?.add(cpu * STRIDE) };
-    for _ in 0..1_000_000 {
+    for _ in 0..tries {
         unsafe {
             let v0 = core::ptr::read_volatile(rec as *const u32);
             if v0 & 1 != 0 || v0 == 0 { core::hint::spin_loop(); continue; }
@@ -78,14 +81,6 @@ fn snap(cpu: usize) -> Option<Snap> {
         }
     }
     None
-}
-
-/// TSC cycles for a signed nanosecond span at this record's scale (inverse of
-/// `ns = ((cycles << shift) * mul) >> 32`).
-fn ns_to_cycles(ns: i128, s: &Snap) -> i128 {
-    if s.mul == 0 { return 0; }
-    let c = (ns << 32) / s.mul as i128;
-    if s.shift >= 0 { c >> s.shift } else { c << (-s.shift) }
 }
 
 /// KVM with the paravirtual clock and its stability promise.
@@ -114,7 +109,10 @@ pub unsafe fn bsp_init() -> bool {
     PHYS.store(phys, Ordering::Release);
     register(0);
     match snap(0) {
-        Some(s) if s.flags & FLAG_STABLE != 0 => true,
+        Some(s) if s.flags & FLAG_STABLE != 0 => {
+            BOOT_RATE.store((s.mul as u64) << 8 | s.shift as u8 as u64, Ordering::Relaxed);
+            true
+        }
         _ => {
             apic::wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0);
             PHYS.store(0, Ordering::Release);
@@ -125,7 +123,9 @@ pub unsafe fn bsp_init() -> bool {
 }
 
 /// Every vCPU's TSC is on the one pvclock timeline.
-pub fn aligned() -> bool { PHYS.load(Ordering::Acquire) != 0 && FAILED.load(Ordering::Acquire) == 0 }
+pub fn aligned() -> bool {
+    PHYS.load(Ordering::Acquire) != 0 && FAILED.load(Ordering::Acquire) == 0 && !DEGRADED.load(Ordering::Acquire)
+}
 /// pvclock is the reference at all (BSP registered and stable).
 pub fn active() -> bool { PHYS.load(Ordering::Acquire) != 0 }
 /// Largest AP residual in TSC cycles (diagnostic).
@@ -135,9 +135,7 @@ pub fn worst_residual() -> u32 { WORST.load(Ordering::Relaxed) }
 fn delta_to_bsp(cpu: usize) -> Option<(i64, Snap)> {
     let (s0, si) = (snap(0)?, snap(cpu)?);
     if s0.flags & si.flags & FLAG_STABLE == 0 { return None; }
-    let d = (s0.ts.wrapping_sub(si.ts) as i64) as i128
-        + ns_to_cycles(si.st.wrapping_sub(s0.st) as i64 as i128, &s0);
-    Some((d.clamp(i64::MIN as i128, i64::MAX as i128) as i64, si))
+    Some((pvwatch::delta(&s0, &si), si))
 }
 
 /// AP, early (before it has a CPU slot elsewhere): register `idx`'s record and
@@ -175,6 +173,60 @@ pub unsafe fn sync_ap(idx: usize, has_adjust: bool, khz: u64) -> bool {
     super::cpus::log_dec(ns);
     super::cpus::log(" ns\n");
     true
+}
+
+/// BSP tick, about once a second: do the records still say what `sync_ap` found? One read of each
+/// CPU's record, no wait. Follows a live migration or a host suspend (see `pvwatch.rs`); a changed
+/// TSC rate is only reported, the clock keeps the rate of start-up.
+pub fn watch(khz: u64) {
+    // Only the BSP's tick handler gets here, never nested.
+    static mut WATCH: Watch = Watch::new();
+    static RATE_LOGGED: AtomicBool = AtomicBool::new(false);
+    if !active() { return; }
+    let Some(s0) = snap_tries(0, 4) else { return };
+    let limit = khz / 100; // 10 us
+    let mut v = Verdict::Coherent;
+    for cpu in 1..MAX {
+        // Never written: not started. Under rewrite: the next check sees it.
+        let Some(si) = snap_tries(cpu, 4) else { continue };
+        match pvwatch::judge(&s0, &si, limit) {
+            Verdict::Coherent => {}
+            bad => { v = bad; if bad == Verdict::Unstable { break; } }
+        }
+    }
+    if s0.flags & FLAG_STABLE == 0 { v = Verdict::Unstable; }
+    let b = BOOT_RATE.load(Ordering::Relaxed);
+    if pvwatch::rate_changed(((b >> 8) as u32, b as u8 as i8), (s0.mul, s0.shift)) && !RATE_LOGGED.swap(true, Ordering::Relaxed) {
+        super::cpus::log("[TSCSYNC] the host changed the TSC rate: the clock runs at the old one until reboot\n");
+    }
+    // SAFETY: one user, see above.
+    if let Some(degraded) = unsafe { (*core::ptr::addr_of_mut!(WATCH)).step(v, || super::timer::raw_passed_clamp(limit)) } {
+        DEGRADED.store(degraded, Ordering::Release);
+        super::timer::update_coherence();
+        sched::clock_publish(); // user mode stops or resumes reading the TSC
+        super::cpus::log(match (degraded, v) {
+            (false, _) => "[TSCSYNC] the TSCs agree again: direct TSC reads on\n",
+            (true, Verdict::Unstable) => "[TSCSYNC] the host's clock is not stable any more: clamped clock, vDSO off\n",
+            (true, _) => "[TSCSYNC] the vCPUs' TSCs drifted apart: clamped clock, vDSO off\n",
+        });
+    }
+}
+
+/// Resume from S3, IRQs off, on the CPU itself: the sleep reset the vCPU and with it the MSR, so the host stopped writing the
+/// record and `watch` would judge the values from before the sleep. Only the boot CPU sleeps (S3 needs `nosmp`); a CPU
+/// started later registers in `sync_ap`. The rate of start-up stays: the clock keeps it too.
+pub fn resume_self(cpu: usize) {
+    if !active() || cpu >= MAX { return; }
+    let before = snap_tries(cpu, 4).map(|s| s.ver);
+    register(cpu);
+    // The host writes the record before it runs this vCPU again; a record that did not change is the old one.
+    let now = snap_tries(cpu, 1000);
+    super::cpus::log(match &now {
+        Some(s) if Some(s.ver) == before => "[TSCSYNC] resume: the host does not write the clock record\n",
+        Some(s) if s.flags & FLAG_STABLE != 0 => "[TSCSYNC] resume: clock record registered again\n",
+        Some(_) => "[TSCSYNC] resume: clock record registered again, not stable\n",
+        None => "[TSCSYNC] resume: the clock record is not readable\n",
+    });
 }
 
 /// Stop the host updating this CPU's kvmclock record (call on the CPU itself

@@ -471,6 +471,24 @@ pub fn flush_now() { flush_job(); }
 /// they must reach the stick even when the periodic flush is backed off).
 pub fn request_flush() { FLUSH_REQ.store(true, Ordering::Release); }
 
+/// Have the flusher thread write what is in the log now and wait for it, `ms` at most. For a caller that must go on even if
+/// the disk never answers. Task context, no lock held.
+pub fn flush_within(ms: u64) {
+    let head = HEAD.load(Ordering::SeqCst);
+    let end = sched::monotonic_ns().saturating_add(ms * 1_000_000);
+    request_flush();
+    loop {
+        match STATE.try_lock().as_deref() {
+            Some(None) => return, // RAM only
+            Some(Some(st)) if st.pos >= head => return,
+            _ => {}
+        }
+        let now = sched::monotonic_ns();
+        if now >= end { return; }
+        drivers::kenv::sleep_until((now + 50_000_000).min(end));
+    }
+}
+
 /// Final flush before poweroff/reboot/halt: waits (bounded) for a running
 /// periodic flush, then writes data and the header page synchronously.
 pub fn flush_final() {

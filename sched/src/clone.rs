@@ -442,7 +442,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let pnet = if opts.netns != 0 { opts.netns } else { pnet };
         let pipc = if opts.ipcns != 0 { opts.ipcns } else { pipc };
         let (caps, puser) = if opts.userns != 0 { (crate::caps::userns_root_caps(caps[3]), opts.userns) } else { (caps, puser) };
-        let (heap_start, heap_end, pid, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, cwd, tls_base,
+        let (heap_start, heap_end, pid, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, cwd,
              nice, umask, root, signal_mask, groups, altstack, no_new_privs) = {
             let rq = super::RUN_QUEUE.lock();
             if let Some(t) = rq.find_pid(parent_pid) {
@@ -453,7 +453,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                     .map(|a| (a.heap_start, a.heap_end))
                     .unwrap_or((0, 0));
                 (hs, he, t.pid, t.tgid, t.pgid, t.sid,
-                 t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.cwd.clone(), t.tls_base,
+                 t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.cwd.clone(),
                  t.priority, t.umask, t.root.clone(), t.signal_mask, (t.ngroups, t.groups),
                  (t.altstack_sp, t.altstack_size, t.altstack_flags),
                  (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
@@ -472,28 +472,16 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // this the child's first #[thread_local] access (errno, etc.) reads
         // through a null TLS base and faults.
         //
-        // On x86-64 the kernel maintains the TLS base itself (arch_prctl
-        // ARCH_SET_FS traps into set_fs_base), so Task::tls_base is
-        // authoritative and used directly.
-        //
-        // On AArch64 there is NO such trap: musl (and any libc that follows
-        // the aarch64 ABI) installs the main thread's TLS with a bare
-        // `msr tpidr_el0` from EL0, which the kernel never observes, so the
-        // Task::tls_base shadow field stays 0 for the whole process lifetime
-        // (see context::current_tls_base's doc comment). Copying that 0 into
-        // the child gives it a NULL TLS base. The live register is the only
-        // source of truth, so read it directly — exactly as clone_thread
-        // already does for its vfork-style fallback. This was masked for the
-        // common fork-then-immediately-execve case (arch_execve_return zeroes
-        // tpidr_el0 anyway, and musl's raw fork+exec child touches no TLS),
-        // but Rust std's fork+exec child runs #[thread_local]-touching Rust
-        // code *between* fork and execve, so it faulted on the null base
-        // (e.g. brush -c spawning an external command).
+        // The live register is the only source of truth on both architectures:
+        // user mode sets it without the kernel noticing (`msr tpidr_el0` on
+        // AArch64, `wrfsbase` on x86-64, where CR4.FSGSBASE is on). Linux
+        // saves the register first, too (`current_save_fsgs`). A copy kept in
+        // the Task gave the child a stale or null TLS base.
+        let tls_base = opts.tls.unwrap_or_else(crate::context::current_tls_base);
         #[cfg(target_arch = "x86_64")]
-        { child_ctx.fs_base = opts.tls.unwrap_or(tls_base); }
+        { child_ctx.fs_base = tls_base; child_ctx.gs_base = crate::context::current_gs_base(); }
         #[cfg(target_arch = "aarch64")]
-        { child_ctx.tpidr_el0 = opts.tls.unwrap_or_else(crate::context::current_tls_base); }
-        let tls_base = opts.tls.unwrap_or(tls_base);
+        { child_ctx.tpidr_el0 = tls_base; }
 
         crate::prof::stamp(48);
         // ── Step 7: build and enqueue child task ──────────────────────────────
@@ -502,9 +490,6 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             child_pid, 0, stack_base_virt, stack_size, child_pt,
         );
         child.ctx           = child_ctx;
-        child.tls_base      = tls_base;
-        // fork copies the user GS base along with everything else (Linux).
-        child.user_gs_base  = super::get_user_gs_base();
         child_as.owner_tgid.store(child_pid as usize, core::sync::atomic::Ordering::Relaxed);
         child.address_space = Some(alloc::sync::Arc::new(child_as));
         child.ppid          = pid;
@@ -784,7 +769,7 @@ pub fn clone_thread(
         // Real Linux clone() always inherits the caller's *current* TLS base
         // into the child; CLONE_SETTLS only *overrides* it with a caller-
         // supplied one, it's never the difference between "some TLS" and
-        // "no TLS" (see fork_current's identical t.tls_base carry-over,
+        // "no TLS" (see the same step in fork_current,
         // which covers the CLONE_VM-clear fork() case). Forcing 0 here for
         // any clone() that omits CLONE_SETTLS broke vfork()-style spawns —
         // musl's Command::spawn() posix_spawn fast path calls
@@ -792,10 +777,7 @@ pub fn clone_thread(
         // expecting the child to keep running with the parent's live TLS
         // block (e.g. for errno) until it execve()s or _exit()s. Zeroing it
         // null-derefs on the child's very first thread-local access.
-        // Read the register directly (crate::context::current_tls_base), not
-        // Task::tls_base — that shadow field is never populated on AArch64
-        // (see current_tls_base's doc comment), and reading it here would
-        // silently reintroduce the same null-TLS crash on that arch alone.
+        // The register, not a copy in the Task: see `current_tls_base`.
         let child_tls = if flags & CLONE_SETTLS != 0 { tls as u64 } else { crate::context::current_tls_base() };
 
         #[cfg(target_arch = "aarch64")]
@@ -826,6 +808,8 @@ pub fn clone_thread(
             }
             child_ctx.rsp = child_ksp as u64;
             child_ctx.fs_base = child_tls;
+            // A thread starts with its creator's GS base, as on Linux.
+            child_ctx.gs_base = crate::context::current_gs_base();
         }
 
         // ── Collect parent credentials and page table ─────────────────────────
@@ -890,9 +874,6 @@ pub fn clone_thread(
             child_pid, 0, stack_base_virt, stack_size, page_table,
         );
         child.ctx        = child_ctx;
-        child.tls_base   = child_tls;
-        // A thread starts with its creator's GS base, as on Linux.
-        child.user_gs_base = super::get_user_gs_base();
         child.ppid       = parent_pid;
         child.tgid       = if flags & CLONE_THREAD != 0 { parent_tgid } else { child_pid };
         // Every child aliases the same Arc — not a copy: the whole point of

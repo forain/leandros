@@ -222,11 +222,13 @@ pub fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) -> isiz
 /// first one is about to take the machine down, as Linux's
 /// `system_transition_mutex` would make it wait).
 fn shutdown_prepare(state: u8) {
+    sched::wdtdev::shutdown_grace();
     if SYSTEM_STATE.compare_exchange(SYSTEM_RUNNING, state, Ordering::AcqRel, Ordering::Acquire).is_err() {
         loop { core::hint::spin_loop(); }
     }
-    sched::wdtdev::shutdown_grace();
+    if state != SYSTEM_KEXEC { crate::kexec::prevlog::start_reset(); }
     phase(PH_PREPARE);
+    crate::stoptest::hang("sync");
     // Shutdown notifiers: none are registered in this kernel.
     // Device shutdown: the block layer (see the module comment).
     crate::syscall::sync_all();
@@ -319,6 +321,13 @@ fn stop_park() -> ! {
     arch_x86_64::power::halt_forever()
 }
 
+/// The mask of CPUs `0..n` without `me`.
+fn cpus_but(me: usize, n: usize) -> usize {
+    const { assert!(sched::MAX_CPUS <= usize::BITS as usize) };
+    let all = if n >= usize::BITS as usize { usize::MAX } else { (1 << n) - 1 };
+    all & !(1 << me)
+}
+
 /// Stop every other CPU (no mask change in the caller). Bounded: gives up
 /// after 500 ms and names the CPUs that did not arrive. Call after all
 /// sync/flush work; never for kexec (it stops them itself).
@@ -330,12 +339,13 @@ fn stop_park() -> ! {
 /// ring have no lock, the screen is drawn only when its lock is free.
 fn stop_other_cpus() {
     mm::vheap::disable(); // from here on no page table changes and no flushes
+    sched::clock::CLOCK.others_stop();
     drivers::framebuffer::console_nowait();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
-    if n <= 1 || n >= 64 { return; }
+    if n <= 1 { return; }
     crate::stoptest::go();
     crate::stoptest::report();
     #[cfg(target_arch = "aarch64")]
@@ -352,7 +362,7 @@ fn stop_other_cpus() {
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
     crate::stoptest::stop_sent();
-    let want = ((1usize << n) - 1) & !(1 << me);
+    let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 500_000_000 {
         core::hint::spin_loop();
@@ -372,9 +382,14 @@ fn stop_other_cpus() {
 
 /// Panic-path variant of [`stop_other_cpus`]: no heap, no formatting, no
 /// console output; gives up after 50 ms. Stopping the other CPUs first keeps
-/// them from holding the slab/console locks the report needs.
-pub fn panic_stop_other_cpus() {
+/// them from holding the slab/console locks the report needs. Returns the mask
+/// of the CPUs that did not stop. An x86 NMI reaches a CPU whatever it does. On
+/// aarch64 the stop is an SGI; a CPU that waits for a lock with interrupts
+/// masked polls the park hook, and one that spins on anything else masked is
+/// given up on: it takes the pending SGI the moment it unmasks.
+pub fn panic_stop_other_cpus() -> usize {
     mm::vheap::disable();
+    sched::clock::CLOCK.others_stop();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
@@ -387,7 +402,7 @@ pub fn panic_stop_other_cpus() {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
-    if n <= 1 || n >= 64 { return; }
+    if n <= 1 { return 0; }
     crate::stoptest::panic_published();
     #[cfg(target_arch = "aarch64")]
     {
@@ -402,11 +417,23 @@ pub fn panic_stop_other_cpus() {
         arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
-    let want = ((1usize << n) - 1) & !(1 << me);
+    let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 50_000_000 {
         core::hint::spin_loop();
     }
+    want & !PARKED.load(Ordering::Acquire)
+}
+
+/// Another CPU already reports a panic or a fatal fault: this one is done, for good.
+pub fn park_this_cpu() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // As in the stop's NMI: never sleep for good with GIF clear or SVM on.
+        arch_x86_64::kvm::svm::emergency_disable();
+        arch_x86_64::pv_disable_self();
+    }
+    stop_park()
 }
 
 // ── Reboot / power-off knobs (kernel command line) ───────────────────────────
@@ -436,6 +463,17 @@ pub fn panic_stop_other_cpus() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResetMethod { Auto, Acpi, Cf9, Cf9Full, Kbd, Triple }
+
+#[cfg(target_arch = "x86_64")]
+impl ResetMethod {
+    fn arch(self) -> arch_x86_64::power::Method {
+        use arch_x86_64::power::Method;
+        match self {
+            ResetMethod::Auto => Method::Auto, ResetMethod::Acpi => Method::Acpi, ResetMethod::Cf9 => Method::Cf9,
+            ResetMethod::Cf9Full => Method::Cf9Full, ResetMethod::Kbd => Method::Kbd, ResetMethod::Triple => Method::Triple,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -586,6 +624,10 @@ fn kernel_power_off() -> ! {
     phase(PH_STOPCPUS);
     stop_other_cpus();
     phase(PH_FINAL);
+    machine_power_off()
+}
+
+fn machine_power_off() -> ! {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         if let Some(p) = (*core::ptr::addr_of!(ACPI_POWER)).as_ref() {
@@ -611,12 +653,14 @@ fn kernel_power_off() -> ! {
 /// reason at emergency level (flushed into the persistent klog so the next boot can show it), send SIGUSR2
 /// to init (its orderly power-off request: stop the session, remount read-only, reboot(2) power-off) and arm
 /// a fallback thread that calls `kernel_power_off` after `thermal.emergency_ms` (default 20000) if no
-/// shutdown has begun by then. Without a running init the fallback alone does it.
+/// shutdown has begun by then. Without a running init the fallback alone does it. A shutdown that hangs (a disk
+/// or a mount that never answers a sync), init's or the fallback's, is cut off `HW_CUT_MS` later. The cut does not ask
+/// whether the sync still makes progress: heat or an empty battery ends the machine anyway, and f2fs recovers from a cut.
 pub fn hw_protection_poweroff(reason: &str) {
+    const HW_CUT_MS: u64 = 30_000;
     static ARMED: AtomicBool = AtomicBool::new(false);
     if ARMED.swap(true, Ordering::AcqRel) { return; }
     serial_print_str(&alloc::format!("[THERMAL] EMERGENCY: {}; powering off\n", reason));
-    crate::klog::flush_now();
     let delay_ms = opt("thermal.emergency_ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(20_000);
     let init = sched::init_pid();
     if init != 0 {
@@ -636,6 +680,14 @@ pub fn hw_protection_poweroff(reason: &str) {
         kernel_power_off();
     });
     if spawned.is_none() { serial_print_str("[THERMAL] fallback thread failed to start\n"); }
+    let cut = sched::kthread::spawn("thermal-cut", move || {
+        sched::kthread::msleep(delay_ms + HW_CUT_MS);
+        emergency_down("[THERMAL] the shutdown did not finish; cutting the power without a sync\n");
+        machine_power_off();
+    });
+    if cut.is_none() { serial_print_str("[THERMAL] power-cut thread failed to start\n"); }
+    // Last: this writes to the disk, which may be what hangs.
+    crate::klog::flush_now();
 }
 
 /// Linux `device_shutdown()` for restart and power-off: every registered
@@ -670,14 +722,7 @@ fn kernel_restart() -> ! {
     let bm = quiesce_phase1(&cfg, "restart");
     serial_print_str("reboot: Restarting system\n");
     #[cfg(target_arch = "x86_64")]
-    plog(&alloc::format!("chain: {}", arch_x86_64::power::chain_text(match cfg.method {
-        ResetMethod::Auto => arch_x86_64::power::Method::Auto,
-        ResetMethod::Acpi => arch_x86_64::power::Method::Acpi,
-        ResetMethod::Cf9 => arch_x86_64::power::Method::Cf9,
-        ResetMethod::Cf9Full => arch_x86_64::power::Method::Cf9Full,
-        ResetMethod::Kbd => arch_x86_64::power::Method::Kbd,
-        ResetMethod::Triple => arch_x86_64::power::Method::Triple,
-    })));
+    plog(&alloc::format!("chain: {}", arch_x86_64::power::chain_text(cfg.method.arch())));
     crate::stoptest::arm();
     machine_prepare();
     quiesce_phase2(&cfg, &bm);
@@ -685,17 +730,16 @@ fn kernel_restart() -> ! {
     phase(PH_STOPCPUS);
     stop_other_cpus();
     phase(PH_FINAL);
+    machine_restart(&cfg)
+}
+
+/// The arch's reset, nothing before it (Linux `machine_restart`).
+fn machine_restart(cfg: &RebootCfg) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    let _ = cfg;
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let m = match cfg.method {
-            ResetMethod::Auto => arch_x86_64::power::Method::Auto,
-            ResetMethod::Acpi => arch_x86_64::power::Method::Acpi,
-            ResetMethod::Cf9 => arch_x86_64::power::Method::Cf9,
-            ResetMethod::Cf9Full => arch_x86_64::power::Method::Cf9Full,
-            ResetMethod::Kbd => arch_x86_64::power::Method::Kbd,
-            ResetMethod::Triple => arch_x86_64::power::Method::Triple,
-        };
-        arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), m);
+        arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), cfg.method.arch());
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -722,6 +766,89 @@ fn kernel_restart() -> ! {
     }
 }
 
+/// What happens after a panic (Linux `panic=`): `panic=<n>` restarts after n seconds, a negative n at once, `panic=0` stays.
+/// `panic.reset=` is the older name and wins if both are given. `None`: not given or not a number, the machine stays, but a
+/// hardware watchdog that runs already may reset it. The Pi 5 has its own default (`rpi_misc::panic_end`).
+fn panic_policy() -> Option<i64> {
+    opt("panic.reset").or_else(|| opt("panic")).and_then(|v| v.parse::<i64>().ok())
+}
+
+/// Will the end of a panic restart the machine? (On the Pi 5 also without the option.)
+pub(crate) fn panic_restarts() -> bool {
+    panic_policy().map_or(cfg!(all(target_arch = "aarch64", feature = "rpi5")), |n| n != 0)
+}
+
+/// The panic restart has begun its reset steps.
+static PANIC_RESETTING: AtomicBool = AtomicBool::new(false);
+
+/// A fault on the way out came after [`panic_restart`] was begun. If it had decided for a restart, one of its steps is what
+/// broke: x86_64 leaves by the triple fault, which touches neither memory-mapped registers nor ACPI data. On aarch64 there
+/// is no other way than PSCI: a running hardware watchdog ends it, or it stays.
+pub(crate) fn panic_restart_failed() {
+    if !PANIC_RESETTING.load(Ordering::Acquire) { return; }
+    #[cfg(target_arch = "x86_64")]
+    unsafe { arch_x86_64::power::triple_fault() }
+}
+
+/// The end of a panic: the report is out and the log is saved, interrupts are masked on this CPU and the others are stopped.
+/// Restarts the machine if the command line says so; returns if it is to stay. No lock, no allocation, and nothing that
+/// needs another CPU or an interrupt: only the reset chain of a restart, not the shutdown before it.
+pub(crate) fn panic_restart() {
+    let secs = match panic_policy() {
+        None => return,
+        Some(0) => {
+            #[cfg(target_arch = "x86_64")]
+            drivers::fch_wdt::panic_stay();
+            return;
+        }
+        Some(n) => n.clamp(0, 3600) as u64,
+    };
+    PANIC_RESETTING.store(true, Ordering::Release);
+    say(format_args!("[PANIC] restart in {} s (panic=)\n", secs));
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        for _ in 0..secs * 10 { arch_x86_64::power::udelay(100_000); }
+        serial_print_str("[PANIC] restarting\n");
+        crate::stoptest::fault_here("restart");
+        arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), RebootCfg::from_cmdline().method.arch());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let t0 = sched::monotonic_ns();
+        while sched::monotonic_ns().wrapping_sub(t0) < secs * 1_000_000_000 { core::hint::spin_loop(); }
+        serial_print_str("[PANIC] restarting\n");
+        crate::stoptest::fault_here("restart");
+        arch_aarch64::power::system_reset();
+        serial_print_str("[PANIC] PSCI SYSTEM_RESET failed; System halted\n");
+    }
+}
+
+/// Reset without a sync and without a driver (Linux `emergency_restart`), after the few seconds `emergency_down` gives the log.
+/// Task context.
+/// For a watchdog whose orderly restart hangs; the disks see a power cut, which
+/// f2fs recovers from.
+pub fn emergency_restart(why: &str) -> ! {
+    emergency_down(why);
+    machine_restart(&RebootCfg::from_cmdline())
+}
+
+/// Say `why`, give the kernel log `LOG_MS` to reach the disk, interrupts off. The log's own thread writes it: the disk may be
+/// what hangs, and a write that never returns must not hold back the cut.
+fn emergency_down(why: &str) {
+    const LOG_MS: u64 = 5_000;
+    drivers::framebuffer::console_nowait();
+    serial_print_str(why);
+    crate::klog::flush_within(LOG_MS);
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    drivers::rpi_misc::clear_trial_flag_nonblocking();
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
+}
+
 /// `kernel_kexec`: boot the image staged by `kexec_file_load`. EINVAL when
 /// none is loaded. Same shutdown as a restart (filesystems, NVMe CC.SHN,
 /// audio, e1000e, xHCI halt + reset, but no USB VBUS off), with the HDA link
@@ -731,6 +858,9 @@ fn kernel_restart() -> ! {
 /// one, resets the PCI functions (kexec::devreset) and jumps.
 fn kernel_kexec() -> isize {
     if let Err(e) = crate::kexec::exec_prepare() { return e; }
+    // The next kernel is not told that it follows a trial, so it would not clear
+    // the firmware's flag before its own plain reset.
+    crate::tryboot::before_plain_reset();
     shutdown_prepare(SYSTEM_KEXEC);
     nvidia_kexec_unload();
     let mut cfg = RebootCfg::from_cmdline();
@@ -770,6 +900,7 @@ fn kernel_kexec() -> isize {
     }
     serial_print_str(&kexec_quiesced_line(&ok, xhci, &bad));
     mm::vheap::disable(); // from here on no page table changes and no flushes: the other CPUs are about to stop
+    sched::clock::CLOCK.others_stop();
     crate::stoptest::go();
     crate::stoptest::report();
     // `exec_jump` logs on the UART alone; this covers a line from anything it calls.
@@ -888,6 +1019,12 @@ fn kernel_halt() -> ! {
     machine_prepare();
     phase(PH_STOPCPUS);
     stop_other_cpus();
+    // Nobody feeds from here: a watchdog left running would turn the halt into a
+    // reset (Linux: `watchdog_stop_on_reboot`).
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    drivers::rpi_pm::wdt_stop_nolock();
+    #[cfg(target_arch = "x86_64")]
+    drivers::fch_wdt::stop();
     #[cfg(target_arch = "x86_64")]
     arch_x86_64::power::halt_forever();
     #[cfg(target_arch = "aarch64")]

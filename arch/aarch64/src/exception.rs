@@ -59,11 +59,6 @@ fn exc_vector_table_ptr() -> usize {
     core::ptr::addr_of!(__exception_vectors) as usize
 }
 
-/// x86-64's user GS base has no AArch64 counterpart (`sched` calls it on
-/// every dispatch).
-#[no_mangle]
-pub unsafe extern "C" fn arch_set_user_gs(_base: u64) {}
-
 /// Updates the per-CPU kernel stack pointer used on EL0 exception entry.
 #[no_mangle]
 pub unsafe extern "C" fn arch_set_kernel_stack(kst: u64) {
@@ -414,15 +409,12 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
         }
     }
 
-    serial_print_str("\n[EXC] EL1 Sync Fault! ESR=");
-    print_hex(esr as usize);
-    serial_print_str(" ELR=");
-    print_hex(elr as usize);
-    serial_print_str(" FAR=");
-    print_hex(far as usize);
-    serial_print_str(" TCR=");
-    print_hex(tcr as usize);
-    serial_print_str("\n");
+    let fault = El1Fault { esr, elr, far, tcr, frame };
+    // Not the task's doing (see below): the kernel ends here.
+    if far >> 48 != 0 || !(ec == 0x25 || (ec == 0x21 && elr >> 48 == 0)) {
+        fatal(report_el1_fault, &fault);
+    }
+    print_el1_fault(&fault);
 
     // A kernel-mode data abort (EC 0x25) on a *user* (TTBR0, FAR[63:48]==0)
     // address that handle_page_fault could not service means the CURRENT task
@@ -431,7 +423,7 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
     // SIGSEGV-equivalent exit — instead of hanging the whole machine.  A
     // genuine kernel bug (a fault on a kernel TTBR1 address, or an instruction
     // abort at EL1) is not the task's fault and still halts here for triage.
-    if ec == 0x25 && far >> 48 == 0 {
+    if ec == 0x25 {
         serial_print_str("[EXC] killing PID=");
         print_number(sched::current_pid());
         serial_print_str(" (unresolvable user-pointer fault in kernel)\n");
@@ -457,15 +449,57 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
     // Whatever steered it there came from the current task (a corrupted
     // function pointer, or the root-only `secprobe` test), so it dies the
     // same way instead of halting the machine.
-    if ec == 0x21 && far >> 48 == 0 && elr >> 48 == 0 {
-        serial_print_str("[EXC] killing PID=");
-        print_number(sched::current_pid());
-        serial_print_str(" (kernel instruction fetch from user memory, PXN)\n");
-        sched::exit_group_signal(SIGSEGV);
-    }
+    serial_print_str("[EXC] killing PID=");
+    print_number(sched::current_pid());
+    serial_print_str(" (kernel instruction fetch from user memory, PXN)\n");
+    sched::exit_group_signal(SIGSEGV)
+}
 
-    extern "C" { fn kernel_fatal_halt() -> !; }
-    kernel_fatal_halt()
+/// End this kernel as a panic does (kernel/src/main.rs `kernel_fatal`): the other CPUs stop, `report` prints `ctx`, the log is
+/// saved, the reset policy applies.
+fn fatal<T>(report: extern "C" fn(*const ()), ctx: &T) -> ! {
+    extern "C" { fn kernel_fatal(report: extern "C" fn(*const ()), ctx: *const ()) -> !; }
+    unsafe { kernel_fatal(report, ctx as *const T as *const ()) }
+}
+
+fn hex(v: u64) { unsafe { print_hex(v as usize) } }
+fn num(v: u32) { unsafe { print_number(v) } }
+
+struct El1Fault { esr: u64, elr: u64, far: u64, tcr: u64, frame: *const u64 }
+
+fn print_el1_fault(f: &El1Fault) {
+    serial_print_str("\n[EXC] EL1 Sync Fault! ESR=");
+    hex(f.esr);
+    serial_print_str(" ELR=");
+    hex(f.elr);
+    serial_print_str(" FAR=");
+    hex(f.far);
+    serial_print_str(" TCR=");
+    hex(f.tcr);
+    serial_print_str("\n");
+}
+
+/// The fault, who had it, the registers and the return addresses of the interrupted kernel code.
+extern "C" fn report_el1_fault(ctx: *const ()) {
+    extern "C" { fn print_backtrace(bt: *const u64, n: usize); }
+    let f = unsafe { &*(ctx as *const El1Fault) };
+    print_el1_fault(f);
+    serial_print_str("cpu=");
+    num(unsafe { crate::smp::arch_cpu_id() } as u32);
+    serial_print_str(" task=");
+    num(sched::current_pid() as u32);
+    // The stub's frame: x0-x30, then SP_EL0, ELR, SPSR, TTBR0. The interrupted SP is right above it.
+    let reg = |i: usize| unsafe { *f.frame.add(i) };
+    for i in 0..31 {
+        serial_print_str(if i % 4 == 0 { "\nx" } else { " x" });
+        num(i as u32);
+        serial_print_str("=");
+        hex(reg(i));
+    }
+    serial_print_str("\n");
+    let mut bt = [0u64; 24];
+    let n = walk_frames(reg(29), f.frame as u64, &mut bt);
+    unsafe { print_backtrace(bt.as_ptr(), n); }
 }
 
 #[no_mangle]
@@ -834,35 +868,41 @@ const _: () = assert!(mm::kstack::BASE == 0xfffff03c00000000 && mm::kstack::REGI
 /// the private `ovf_stack`, reports, halts. `sp` is the overflowed pointer.
 #[no_mangle]
 unsafe extern "C" fn exc_stack_overflow(sp: u64, elr: u64, esr: u64, far: u64) -> ! {
-    extern "C" { fn print_number(n: u32); fn kernel_fatal_halt() -> !; }
+    fatal(report_stack_overflow, &[sp, elr, esr, far])
+}
+
+extern "C" fn report_stack_overflow(ctx: *const ()) {
+    let [sp, elr, esr, far] = unsafe { *(ctx as *const [u64; 4]) };
     let kind = mm::kstack::describe((sp as usize).wrapping_sub(288)).unwrap_or("?");
     serial_print_str("\n[KERN] kernel stack overflow cpu=");
-    print_number(crate::smp::arch_cpu_id() as u32);
+    num(unsafe { crate::smp::arch_cpu_id() } as u32);
     serial_print_str(" task=");
-    print_number(sched::current_pid() as u32);
+    num(sched::current_pid() as u32);
     serial_print_str(" sp=");
-    print_hex(sp as usize);
+    hex(sp);
     serial_print_str(" elr=");
-    print_hex(elr as usize);
+    hex(elr);
     serial_print_str(" esr=");
-    print_hex(esr as usize);
+    hex(esr);
     serial_print_str(" far=");
-    print_hex(far as usize);
+    hex(far);
     serial_print_str(" (");
     serial_print_str(kind);
     serial_print_str(" stack guard)\n");
-    kernel_fatal_halt()
 }
 
 #[no_mangle]
 unsafe extern "C" fn exc_unexpected_handler(esr: u64, elr: u64) {
+    fatal(report_unexpected, &[esr, elr])
+}
+
+extern "C" fn report_unexpected(ctx: *const ()) {
+    let [esr, elr] = unsafe { *(ctx as *const [u64; 2]) };
     serial_print_str("\n[EXC] Unexpected Exception! ESR=");
-    print_hex(esr as usize);
+    hex(esr);
     serial_print_str(" ELR=");
-    print_hex(elr as usize);
+    hex(elr);
     serial_print_str("\n");
-    extern "C" { fn kernel_fatal_halt() -> !; }
-    kernel_fatal_halt()
 }
 
 /// True when a kernel-half address translates for a privileged read right now (`AT S1E1R`), so the
@@ -877,12 +917,17 @@ fn kernel_va_readable(va: u64) -> bool {
     par & 1 == 0
 }
 
-/// Panic-path backtrace of the calling context: follows the frame-pointer chain (x29; every kernel
-/// build keeps frame pointers) upward within the current kernel stack, each frame checked as readable
-/// first. Raw return addresses only; allocation- and lock-free, bounded by `bt.len()`.
+/// Panic-path backtrace of the calling context.
 pub fn panic_backtrace(bt: &mut [u64]) -> usize {
-    let (mut fp, sp): (u64, u64);
+    let (fp, sp): (u64, u64);
     unsafe { core::arch::asm!("mov {}, x29", "mov {}, sp", out(reg) fp, out(reg) sp, options(nomem, nostack)); }
+    walk_frames(fp, sp, bt)
+}
+
+/// Follow the frame-pointer chain from `fp` (x29; every kernel build keeps frame pointers) upward within the kernel stack
+/// that holds `sp`, each frame checked as readable first. Raw return addresses only; allocation- and lock-free, bounded by
+/// `bt.len()`.
+fn walk_frames(mut fp: u64, sp: u64, bt: &mut [u64]) -> usize {
     let size = sched::KERNEL_STACK_SIZE as u64;
     let hi = (sp & !(size - 1)).wrapping_add(size);
     let mut n = 0usize;

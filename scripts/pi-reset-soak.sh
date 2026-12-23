@@ -24,7 +24,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-LOCK=${LOCK3:-/home/forain/code/leandros-artifacts/orch/box/lock3.sh}
+LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
 RUNS=3; CONTROL=0; HOST=${LEANDROS_PI_HOST:-}; SLOG=; KERNEL=; INITRD=; INNER=0
 IDLE_S=${SOAK_IDLE_S:-3600}; SSH_S=${SOAK_SSH_S:-1800}; SSH_EVERY=${SOAK_SSH_EVERY:-300}
 while [ $# -gt 0 ]; do case $1 in

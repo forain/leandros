@@ -17,6 +17,7 @@ pub mod apic;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 pub mod cpuidle;
+mod teo;
 #[cfg(target_arch = "x86_64")]
 pub mod msr;
 #[cfg(target_arch = "x86_64")]
@@ -40,6 +41,7 @@ pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
 pub mod pvclock;
+mod pvwatch;
 pub mod steal;
 
 /// A CPU leaving this kernel for good (kexec, reboot, panic halt): stop the
@@ -582,6 +584,11 @@ pub extern "C" fn arch_irqs_enabled() -> bool {
 pub extern "C" fn arch_monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
+
+/// The TSC, read in program order (`sched::set_clock_rate`).
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn arch_clock_count() -> u64 { timer::clock_count() }
 
 /// Cumulative KVM steal nanoseconds of `cpu` (see `steal`); the calling CPU
 /// registers its record on first use. 0 without the feature.

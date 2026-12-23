@@ -333,7 +333,8 @@ second flow built on the firmware's **tryboot** feature:
   next `reboot 1` from Pi OS boots the card's good slot (verified on the real Pi 2026-12-05). `/proc/tryboot` shows `state=off|armed|held|confirmed` with `deadline_s`, `left_s` and `holds`.
 - **A kexec-started kernel never arms the deadline.** After `pi-deploy` (kexec) the new kernel inherits `leandros.tryboot=1` in its command line but is not a firmware
   trial; it ignores the marker, so no reset into the other boot partition fires 15 minutes later. `remote.py` also drops `leandros.tryboot=` and
-  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches).
+  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches). A trial kernel clears the firmware's tryboot flag before a kexec, as
+  before a plain reset.
 ### Other boot media
 
 - `RPI5_USBROOT=1 ./scripts/build-all.sh --arch aarch64 --rpi5` builds the **USB-root profile** (`rpi5_usbroot`
@@ -785,12 +786,12 @@ hypervisor on the real board. The kernel is not built that way by default (the K
 ## Board support: watchdog, panic, fan, identity
 
 - **Watchdog** (`piwdt`). The BCM2712 PM watchdog (`brcm,bcm2712-pm`, `0x10_7d200000`) is armed at boot (since lane pisdmisc at the very top of `init_task_main`, before the PCIe, SD, Wi-Fi and V3D bring-ups, and only once) with
-  its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking; a CPU stuck with
+  its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking and every idle one answers cpu0's kicks; a CPU stuck with
   interrupts masked therefore lets the board reset itself roughly a minute into the stall. `wdt.off=1`
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
   node, so arming now keys off the BCM2712 chip id plus a PM register sanity read (`piwdtdt`).
 - **Panic reset** (`piwdtpanic`). A panic used to leave the watchdog fed (the panicking CPU kept ticking).
-  The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (default 5; 0 =
+  The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (or Linux' `panic=<s>`; default 5; 0 =
   halt). `wdog.selftest=1|2` exercises the stuck-CPU and countdown paths.
 - **Fan** (`piboard`, `rp1_fan`): the curve follows the DTB cpu-thermal trips, ticks every second, forces full
   speed at 85 C; `fan=auto|off|0..4`. `/proc/thermal` has a `fan:` line with state, level and RPM

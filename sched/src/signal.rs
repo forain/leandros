@@ -371,15 +371,15 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
     super::cpu_timer_check();
     deliver_pending_signals(frame_ptr, &mut restart);
     if let Some(r) = restart { rewind_syscall(frame_ptr, r); }
-    // x86-64: a non-canonical user RIP (syscall at 0x7ffffffffffe, forged
-    // sigcontext) must never reach iretq/sysretq: it #GPs in ring 0.
-    #[cfg(target_arch = "x86_64")]
-    {
+    loop {
+        // x86-64: a non-canonical user RIP (forged sigcontext, a handler or
+        // rseq abort address) must never reach iretq/sysretq: it #GPs in
+        // ring 0. The last step, after everything that can change the frame.
+        #[cfg(target_arch = "x86_64")]
         if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
-    }
-    // The delivery loop can park a stopped thread and resume it on another
-    // CPU; the dispatch re-armed the flag, so honour it before user space.
-    if super::rseq::resume_pending() {
+        // The delivery loop can park a stopped thread and resume it on another
+        // CPU; the dispatch re-armed the flag, so honour it before user space.
+        if !super::rseq::resume_pending() { break; }
         super::rseq::notify_resume(frame_ptr);
         deliver_pending_signals(frame_ptr, &mut None);
     }

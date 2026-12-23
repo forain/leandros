@@ -82,6 +82,9 @@ const F_EXEC: u8 = 4;
 const F_STALE: u8 = 8;
 /// Hint: handed to a mapping, not seen unmapped by the hand since.
 const F_MAPPED: u8 = 16;
+/// AArch64: instruction fetch sees the frame's bytes on every CPU (Linux's `PG_dcache_clean`). Set under the cache lock by
+/// the first executable lookup, once the maintenance is complete; cleared by a store the kernel makes or lets through.
+const F_ICLEAN: u8 = 32;
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -331,8 +334,15 @@ fn note_gone(p: &Page, fe: &mut FileEnt) {
 
 /// Make the bytes of a frame that changed in place visible to instruction
 /// fetch (AArch64; x86 keeps the I-cache coherent).
+pub(crate) fn sync_icache(phys: usize, off: usize, len: usize) {
+    clean_for_exec(phys, off, len);
+    invalidate_icache();
+}
+
+/// First half of [`sync_icache`]: write the bytes back to where instruction fetch reads. After the last frame of a
+/// batch, [`invalidate_icache`] once, before the first executable PTE of any of them.
 #[allow(unused_variables)]
-fn sync_icache(phys: usize, off: usize, len: usize) {
+pub(crate) fn clean_for_exec(phys: usize, off: usize, len: usize) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let base = crate::phys_to_virt(phys) + off;
@@ -341,8 +351,23 @@ fn sync_icache(phys: usize, off: usize, len: usize) {
             core::arch::asm!("dc cvau, {}", in(reg) line);
             line += 64;
         }
-        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
     }
+}
+
+/// Drop the instruction caches of every CPU, once the cleans before it are done.
+pub(crate) fn invalidate_icache() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb"); }
+}
+
+/// The page is about to be mapped executable: write its bytes back unless that was done before. True: the caller must
+/// [`invalidate_icache`] before it drops the cache lock, so that whoever finds `F_ICLEAN` set may install an executable
+/// PTE at once.
+fn clean_first_exec(p: &mut Page) -> bool {
+    if !cfg!(target_arch = "aarch64") || p.flags & F_ICLEAN != 0 { return false; }
+    clean_for_exec(p.phys, 0, PAGE_SIZE);
+    p.flags |= F_ICLEAN;
+    true
 }
 
 /// Clean a freshly filled frame to the point of coherency, so a later
@@ -747,7 +772,8 @@ pub fn abort_fill(key: u64, token: u32, pgoff: u64, n: usize) {
 // ── mappings ──────────────────────────────────────────────────────────────────
 
 /// The cached frame for (`key`, `pgoff`), with a new reference taken for
-/// the caller's mapping. `exec`: the mapping is executable.
+/// the caller's mapping. `exec`: the mapping is executable; the frame then needs no further cache maintenance before its
+/// PTE is set.
 pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     if key == 0 { return None; }
     let t = crate::lockprof::t0();
@@ -756,6 +782,7 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     if p.state != ST_UPTODATE || p.phys == 0 { return None; }
     if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
     p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+    if exec && clean_first_exec(p) { invalidate_icache(); }
     let phys = p.phys;
     crate::pageref::inc(phys);
     drop(c);
@@ -788,14 +815,17 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     let mut n = 0usize;
+    let mut stale = false;
     for (&pg, p) in fe.pages.range_mut(pgoff..) {
         if pg != pgoff + n as u64 || n == out.len() { break; }
         if p.state != ST_UPTODATE || p.phys == 0 { break; }
         if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
         p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+        if exec { stale |= clean_first_exec(p); }
         out[n] = p.phys;
         n += 1;
     }
+    if stale { invalidate_icache(); }
     if n != 0 { crate::pageref::inc_many(&out[..n]); }
     drop(c);
     crate::lockprof::done(crate::lockprof::S_CACHE_HOLD, t, n);
@@ -812,6 +842,7 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     let p = match fe.pages.get_mut(&pgoff) { Some(p) => p, None => return false };
     if p.state != ST_UPTODATE || p.phys != phys { return false; }
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
         fe.note_dirty();
@@ -850,6 +881,7 @@ pub fn mark_dirty_granted(key: u64, pgoff: u64, phys: usize, stamp: u64) -> Gran
     let clean = p.flags & F_DIRTY == 0;
     if clean && (p.token as u64) << 16 | p.seq as u64 != stamp { return Granted::Stale; }
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     if clean {
         p.flags |= F_DIRTY;
         fe.note_dirty();
@@ -868,6 +900,7 @@ pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
     // SAFETY: `p.phys` is a live cache frame (the lock keeps it from being freed).
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (crate::phys_to_virt(p.phys) + poff) as *mut u8, src.len()); }
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     p.flags |= F_REF;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
@@ -883,6 +916,7 @@ pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
     let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return false };
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
         fe.note_dirty();
@@ -1034,8 +1068,9 @@ pub fn wt_update(key: u64, pos: u64, len: usize, mut copy: impl FnMut(usize, *mu
             let hi = end.min(pstart + PAGE_SIZE as u64);
             let (off, n) = ((lo - pstart) as usize, (hi - lo) as usize);
             copy((lo - pos) as usize, (crate::phys_to_virt(p.phys) + off) as *mut u8, n);
-            // The new bytes must be visible to instruction fetch.
-            if p.exec { sync_icache(p.phys, off, n); }
+            // The new bytes must be visible to instruction fetch. A fault that made the page executable during the copy
+            // synced only what had landed by then.
+            if p.exec || (cfg!(target_arch = "aarch64") && mapped_exec(key, p)) { sync_icache(p.phys, off, n); }
             crate::pageref::unref_or_free(p.phys, 0);
         }
         if n != 0 { bump(&COUNTERS.wrote_through, n); }
@@ -1061,6 +1096,12 @@ fn wt_pin(key: u64, first: u64, last: u64, out: &mut [Pinned; WT_RUN]) -> usize 
     }
     crate::pageref::inc_many(&phys[..n]);
     n
+}
+
+/// Is the pinned frame still the cached page, and has it been mapped executable?
+fn mapped_exec(key: u64, pin: &Pinned) -> bool {
+    let c = cache_lock();
+    c.files.get(&key).and_then(|f| f.pages.get(&pin.pgoff)).is_some_and(|p| p.phys == pin.phys && p.flags & F_EXEC != 0)
 }
 
 /// Zero `[from, upto)` of the cached page holding byte `from` (bytes past an

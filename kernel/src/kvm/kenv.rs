@@ -8,6 +8,8 @@ use super::*;
 // ---- sched ----
 #[inline(always)] pub fn tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
 #[inline(always)] pub fn monotonic_ns() -> u64 { sched::monotonic_ns() }
+/// At the rate of the counter, whatever adjtimex does.
+#[inline(always)] pub fn monotonic_raw_ns() -> u64 { sched::monotonic_raw_ns() }
 #[inline(always)] pub fn realtime_ns() -> u64 { sched::realtime_ns() }
 #[inline(always)] pub fn preempt_check() { sched::preempt_check_vcpu() }
 #[inline(always)] pub fn has_deliverable_signal() -> bool { sched::signal::has_deliverable_signal() }

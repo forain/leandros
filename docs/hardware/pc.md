@@ -584,6 +584,12 @@ and EC GPE clearing (other GPE methods only with `acpi_power.gpe=1`). It exposes
   from sysfs, which is what the COSMIC battery applet shows. A battery reporting `now==0 && full==0` (a failed EC
   read) is treated as absent.
 - `/sys/class/leds/<vendor>::kbd_backlight` (lane kbdlight, 2026-11-26): a hardware driver registers get/set callbacks with `kbd_register`; `acpi_power.fake=1` serves a fake `hp::kbd_backlight` (max 2) for tests, and `brightness_hw_changed` reports a change the hardware made (the Fn key). UPower's `KbdBacklight` serves the first `kbd_backlight` LED and is not exported when there is none, as upowerd does, so the COSMIC applet hides the slider instead of showing NaN %. This unit has no keyboard-backlight driver yet; only the plumbing exists.
+- a power-off at critical battery: init does it; when the level has held for 60 s and init has not, the kernel asks init
+  once more and powers off itself 20 s later. 50 s after that request the power is cut whatever the shutdown is doing.
+  **The cut does not look at whether the sync still makes progress**, so a very slow disk with much to write can lose the
+  last writes, as in a power failure (f2fs recovers to its last checkpoint and fsyncs). That is on purpose: the battery
+  would do the same a little later. The critical-temperature power-off uses the same path (`hw_protection_poweroff`, first
+  step `thermal.emergency_ms`, 20 s)
 - an "ACPI Power Buttons" evdev switch device (lid as `SW_LID`, power button), and PS/2 E0 20/2E/30 as mute and volume
   keys. The HP brightness keys arrive as PS/2 set-1 `E0 12`/`E0 17` and map to `KEY_BRIGHTNESSDOWN`/`UP` (lane `bkeys`);
   other unmapped scancodes log `kbd: unmapped sc e0 xx dn|up` (rate-limited). `brightness` is writable by root and, since

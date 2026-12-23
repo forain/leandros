@@ -191,6 +191,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc >= 2 && arg_eq(argv, 1, b"killwait") {
         return if killwait::test_killwait() { 0 } else { 1 };
     }
+    // Mode `pthreadtest s3gs <core|none>`: the GS base over a suspend. Needs `nosmp pm.s3=1`.
+    #[cfg(target_arch = "x86_64")]
+    if argc >= 3 && arg_eq(argv, 1, b"s3gs") {
+        return if test_gs_over_suspend(*argv.offset(2)) { 0 } else { 1 };
+    }
     if argc >= 3 && arg_eq(argv, 1, b"late_leader_churn") {
         return churn_barrier_exit(arg_num(argv, 2));
     }
@@ -224,6 +229,18 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_group_kill_exiting_sibling_effects() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_arch_gs_base() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_wrfsbase_fork() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_wrgsbase_kept() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_arch_prctl_get_pointer() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_exec_fs_base_zero() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_bad_return_address() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_user_wrgsbase() { failures += 1; }
 
     puts(b"--- pthreadtest done ---\n\0".as_ptr());
     failures
@@ -329,6 +346,115 @@ extern "C" fn gs_worker(_arg: *mut c_void) -> *mut c_void {
     core::ptr::null_mut()
 }
 
+// ── 1e. A GS base loaded with `wrgsbase` survives the kernel ────────────────
+//
+// CR4.FSGSBASE lets user code load GS.base without a system call. Every kernel
+// exit used to put back the last ARCH_SET_GS value. Check: the base holds over
+// a system call, timer ticks and sleeps, ARCH_GET_GS reports it, a second
+// thread keeps its own, a forked child inherits it, ARCH_SET_GS still wins.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn wrgsbase(v: u64) { core::arch::asm!("wrgsbase {}", in(reg) v, options(nostack)); }
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn wrgs_worker(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        wrgsbase(core::ptr::addr_of!(GS_CELL_WORKER) as u64);
+        for _ in 0..5 { usleep(3_000); }
+        GS_WORKER_SAW = [0, gs_read_u64()];
+    }
+    core::ptr::null_mut()
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_user_wrgsbase() -> bool {
+    let name = b"user_wrgsbase\0";
+    if core::arch::x86_64::__cpuid(0).eax < 7 || core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0 {
+        let msg = b"[user_wrgsbase] CPU without FSGSBASE, skipped\n";
+        write(1, msg.as_ptr(), msg.len());
+        return report(name, true);
+    }
+    let cell = core::ptr::addr_of!(GS_CELL_MAIN) as u64;
+    // Known to the kernel: 0. Everything below must come from the register.
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+    wrgsbase(cell);
+    syscall(39);  // getpid
+    syscall(110); // getppid
+    let mut bad: u32 = 0;
+    // Compare the base itself first: a lost one (0) would fault on the load.
+    let base = || { let v: u64; core::arch::asm!("rdgsbase {}", out(reg) v, options(nomem, nostack)); v };
+    if base() != cell { bad |= 1; }
+    let mut got: u64 = 0;
+    if syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut got as *mut u64) != 0 || got != cell { bad |= 2; }
+    // Timer ticks: about 50 ms and more in user mode.
+    for i in 0..50_000_000u64 { core::hint::black_box(i); }
+    if base() != cell { bad |= 4; }
+    let mut thread: pthread_t = core::ptr::null_mut();
+    GS_WORKER_SAW = [1, 0];
+    if pthread_create(&mut thread, core::ptr::null(), wrgs_worker, core::ptr::null_mut()) != 0 {
+        return report(name, false);
+    }
+    for _ in 0..10 {
+        usleep(2_000);
+        if base() != cell { bad |= 8; }
+    }
+    let mut rv: *mut c_void = core::ptr::null_mut();
+    pthread_join(thread, &mut rv);
+    if GS_WORKER_SAW != [0, GS_CELL_WORKER] { bad |= 16; }
+    let child = fork();
+    if child == 0 {
+        usleep(3_000);
+        exit(if base() == cell { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    waitpid(child, &mut st, 0);
+    if st != 0 { bad |= 32; }
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+    if base() != 0 { bad |= 64; }
+    if bad != 0 {
+        let mut msg = *b"[user_wrgsbase] failed checks (bit mask): 000\n";
+        msg[42] += (bad / 100) as u8; msg[43] += (bad / 10 % 10) as u8; msg[44] += (bad % 10) as u8;
+        write(1, msg.as_ptr(), msg.len());
+    }
+    report(name, bad == 0)
+}
+
+/// The thread that asks for the suspend has a GS base of its own, loaded with ARCH_SET_GS and then with `wrgsbase`: after the
+/// resume it is still there, and never a kernel address. `level` goes to /sys/power/pm_test: `core` = everything but the sleep
+/// itself, `none` = a real S3 of a few seconds.
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_gs_over_suspend(level: *const u8) -> bool {
+    let name = b"gs_over_suspend\0";
+    let put = |path: &[u8], v: *const u8| -> bool {
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 { return false; }
+        let mut n = 0;
+        while *v.add(n) != 0 { n += 1; }
+        let ok = write(fd, v, n) == n as isize;
+        close(fd);
+        ok
+    };
+    let base = || { let v: u64; core::arch::asm!("rdgsbase {}", out(reg) v, options(nomem, nostack)); v };
+    let cell = core::ptr::addr_of!(GS_CELL_MAIN) as u64;
+    if !put(b"/sys/power/pm_test\0", level) { return report(name, false); }
+    let has = core::arch::x86_64::__cpuid(0).eax >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 != 0;
+    for own in [false, true] {
+        if own && !has { break; }
+        syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, if own { 0 } else { cell });
+        if own { wrgsbase(cell); }
+        put(b"/sys/class/rtc/rtc0/wakealarm\0", b"0\0".as_ptr());
+        let slept = put(b"/sys/class/rtc/rtc0/wakealarm\0", b"+6\0".as_ptr()) && put(b"/sys/power/state\0", b"mem\0".as_ptr());
+        let mut got = 0u64;
+        let known = syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut got as *mut u64) == 0 && got == cell;
+        if !slept || !known || (has && base() != cell) || gs_read_u64() != GS_CELL_MAIN {
+            put(b"/sys/power/pm_test\0", b"none\0".as_ptr());
+            return report(name, false);
+        }
+    }
+    put(b"/sys/power/pm_test\0", b"none\0".as_ptr());
+    report(name, true)
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn test_arch_gs_base() -> bool {
     let name = b"arch_gs_base\0";
@@ -365,6 +491,305 @@ unsafe fn test_arch_gs_base() -> bool {
         write(1, msg.as_ptr(), msg.len());
     }
     report(name, ok)
+}
+
+// ── 1d2. GS.base set by the wrgsbase instruction ────────────────────────────
+//
+// User mode may set it without a system call; the kernel put back the last arch_prctl value on its next return. Check: the
+// value survives a system call, a sleep, and interrupts and time slices against a second busy process on the same CPU, which
+// has a base of its own; ARCH_GET_GS and a forked child see it; a new image starts with 0.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn rdgsbase() -> u64 {
+    let v: u64;
+    core::arch::asm!("rdgsbase {}", out(reg) v, options(nostack, nomem));
+    v
+}
+
+/// Set the base to `v` and look at it for about `ms` of this process' own running time without a system call in the loop.
+#[cfg(target_arch = "x86_64")]
+unsafe fn gs_spin(v: u64, ms: u64) -> bool {
+    const SYS_CLOCK_GETTIME: i64 = 228;
+    const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+    let cpu_ms = || {
+        let mut t = [0u64; 2];
+        raw2(SYS_CLOCK_GETTIME, CLOCK_PROCESS_CPUTIME_ID, t.as_mut_ptr() as u64);
+        t[0] * 1000 + t[1] / 1_000_000
+    };
+    wrgsbase(v);
+    let end = cpu_ms() + ms;
+    while cpu_ms() < end {
+        for _ in 0..200_000 { if rdgsbase() != v { return false; } }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_wrgsbase_kept() -> bool {
+    const SYS_SCHED_YIELD: i64 = 24;
+    const SYS_SETAFFINITY: i64 = 203;
+    const SYS_GETAFFINITY: i64 = 204;
+    const OLD: u64 = 0x1111_0000;
+    const NEW: u64 = 0x2222_0000;
+    const OTHER: u64 = 0x3333_0000;
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, OLD);
+    wrgsbase(NEW);
+    raw2(SYS_SCHED_YIELD, 0, 0);
+    let after_call = rdgsbase() == NEW;
+    let mut out: u64 = 0;
+    let get = raw2(SYS_ARCH_PRCTL, ARCH_GET_GS as u64, &mut out as *mut u64 as u64) == 0
+        && core::ptr::read_volatile(&out) == NEW;
+    usleep(20_000);
+    let after_sleep = rdgsbase() == NEW;
+    let pid = fork();
+    if pid == 0 { syscall(231, if rdgsbase() == NEW { 0u64 } else { 1 }); }
+    let mut st: i32 = -1;
+    let child = pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0;
+
+    // Both on one CPU: this thread's lowest allowed one.
+    let mut mask = [0u64; 16];
+    let have = syscall(SYS_GETAFFINITY, 0u64, 128u64, mask.as_mut_ptr()) > 0;
+    let mut one = [0u64; 16];
+    if let Some(i) = mask.iter().position(|&w| w != 0) { one[i] = mask[i] & mask[i].wrapping_neg(); }
+    let pinned = have && syscall(SYS_SETAFFINITY, 0u64, 128u64, one.as_ptr()) == 0;
+    let pid = fork();
+    if pid == 0 { syscall(231, if gs_spin(OTHER, 150) { 0u64 } else { 1 }); }
+    let mine = gs_spin(NEW, 150);
+    let mut st: i32 = -1;
+    let other = pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0;
+    if pinned { syscall(SYS_SETAFFINITY, 0u64, 128u64, mask.as_ptr()); }
+
+    // tiny: ARCH_GET_GS into its stack, exit code 1 if it is not 0.
+    let from = core::ptr::addr_of!(tiny_gs);
+    let code = core::slice::from_raw_parts(from, core::ptr::addr_of!(tiny_gs_end) as usize - from as usize);
+    let exec = exec_tiny(0x40_0000, code) == Some(0);
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+
+    let bits = [after_call, get, after_sleep, child, pinned, mine, other, exec];
+    let ok = !bits.contains(&false);
+    if !ok { print_bits(b"[wrgsbase_kept] call/get/sleep/child/pinned/mine/other/exec: ", &bits); }
+    report(b"wrgsbase_kept\0", ok)
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(r#"
+.section .rodata
+.global tiny_gs
+.global tiny_gs_end
+tiny_gs:
+    rdgsbase rax
+    xor   edi, edi
+    test  rax, rax
+    setnz dil
+    mov   eax, 231             // exit_group(base != 0)
+    syscall
+tiny_gs_end:
+.text
+"#);
+#[cfg(target_arch = "x86_64")]
+extern "C" { static tiny_gs: u8; static tiny_gs_end: u8; }
+
+/// ARCH_GET_FS and ARCH_GET_GS write with put_user: any alignment is good, and an address that cannot be written is EFAULT.
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_arch_prctl_get_pointer() -> bool {
+    const ARCH_GET_FS: i64 = 0x1003;
+    const EFAULT: i64 = 14;
+    static READ_ONLY: [u64; 2] = [7; 2];
+    let fs: u64;
+    core::arch::asm!("rdfsbase {}", out(reg) fs, options(nostack, nomem));
+    let mut ok = true;
+    for (code, want) in [(ARCH_GET_FS, fs), (ARCH_GET_GS, rdgsbase())] {
+        let mut buf = [0xa5u8; 24];
+        let p = buf.as_mut_ptr().add(3);
+        let unaligned = raw2(SYS_ARCH_PRCTL, code as u64, p as u64) == 0
+            && core::ptr::read_volatile(p as *const [u8; 8]) == want.to_le_bytes();
+        let ro = raw2(SYS_ARCH_PRCTL, code as u64, READ_ONLY.as_ptr() as u64) == -EFAULT;
+        let null = raw2(SYS_ARCH_PRCTL, code as u64, 0) == -EFAULT;
+        if !(unaligned && ro && null) {
+            print_bits(b"[arch_prctl_get_pointer] unaligned/read-only/null: ", &[unaligned, ro, null]);
+            ok = false;
+        }
+    }
+    report(b"arch_prctl_get_pointer\0", ok)
+}
+
+// ── 1e. FS.base set by the wrfsbase instruction ─────────────────────────────
+//
+// User mode may set its thread pointer without a system call. The kernel kept a
+// copy from the last arch_prctl(ARCH_SET_FS) and gave that to fork's child and
+// to ARCH_GET_FS. No libc call runs while the new base is loaded. Also: a non-canonical base is refused (EPERM) by ARCH_SET_FS
+// and by clone(CLONE_SETTLS); the kernel faulted when it loaded one.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_wrfsbase_fork() -> bool {
+    let name = b"wrfsbase_fork\0";
+    const ARCH_SET_FS: i64 = 0x1002;
+    const ARCH_GET_FS: i64 = 0x1003;
+    const SYS_CLONE: i64 = 56;
+    const SYS_FORK: i64 = 57;
+    const SYS_EXIT_GROUP: i64 = 231;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const NON_CANONICAL: u64 = 0x0000_8000_0000_0000;
+    let refused = syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, NON_CANONICAL) == -1;
+    let pid = syscall(SYS_CLONE, CLONE_SETTLS | 17, 0u64, 0u64, 0u64, NON_CANONICAL);
+    if pid == 0 { syscall(SYS_EXIT_GROUP, 0); }
+    let mut st: i32 = -1;
+    if pid > 0 { waitpid(pid as i32, &mut st, 0); }
+    let clone_refused = pid == -1;
+
+    let old: u64;
+    core::arch::asm!("rdfsbase {}", out(reg) old, options(nostack, nomem));
+    // A signal handler or the stack protector may still read the thread block: give it the same bytes.
+    let mut block = [0u64; 64];
+    core::ptr::copy_nonoverlapping(old as *const u64, block.as_mut_ptr(), 32);
+    let new = block.as_mut_ptr() as u64;
+    let (got_rc, got, child): (i64, u64, i64);
+    let mut out: u64 = 0;
+    core::arch::asm!("wrfsbase {}", in(reg) new, options(nostack));
+    got_rc = raw2(SYS_ARCH_PRCTL, ARCH_GET_FS as u64, &mut out as *mut u64 as u64);
+    child = raw2(SYS_FORK, 0, 0);
+    if child == 0 {
+        let mine: u64;
+        core::arch::asm!("rdfsbase {}", out(reg) mine, options(nostack, nomem));
+        raw2(SYS_EXIT_GROUP, if mine == new { 0 } else { 1 }, 0);
+    }
+    core::arch::asm!("wrfsbase {}", in(reg) old, options(nostack));
+    got = core::ptr::read_volatile(&out);
+    core::hint::black_box(&block);
+    let mut st: i32 = -1;
+    if child > 0 { waitpid(child as i32, &mut st, 0); }
+    let ok = refused && clone_refused && got_rc == 0 && got == new && child > 0 && st == 0;
+    if !ok {
+        let msg = b"[wrfsbase_fork] refused/clone/get/child mismatch: ";
+        write(1, msg.as_ptr(), msg.len());
+        for v in [refused, clone_refused, got_rc == 0 && got == new, child > 0 && st == 0] {
+            write(1, if v { b"1".as_ptr() } else { b"0".as_ptr() }, 1);
+        }
+        write(1, b"\n".as_ptr(), 1);
+    }
+    report(name, ok)
+}
+
+// ── exec starts with a thread pointer of 0 ──────────────────────────────────
+//
+// The FS base of the old program stayed in the register across execve; a program that reads it before its libc sets its own
+// saw it. A static image of a few instructions asks with ARCH_GET_FS, as the first thing it does.
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(r#"
+.section .rodata
+.global tiny_get_fs
+.global tiny_get_fs_end
+tiny_get_fs:
+    mov   edi, 0x1003          // ARCH_GET_FS
+    lea   rsi, [rsp - 16]
+    mov   eax, 158
+    syscall
+    xor   edi, edi
+    or    rax, [rsp - 16]
+    setne dil
+    mov   eax, 231             // exit_group(0 if the call answered 0 and the base is 0)
+    syscall
+tiny_get_fs_end:
+.text
+"#);
+
+/// Run `code` as a static program with one read-and-execute segment at `vaddr`. Its wait status, or None if exec refused it.
+#[cfg(target_arch = "x86_64")]
+unsafe fn exec_tiny(vaddr: u64, code: &[u8]) -> Option<i32> {
+    const SYS_MEMFD: i64 = 319;
+    const SYS_EXECVEAT: i64 = 322;
+    const SYS_EXIT_GROUP: i64 = 231;
+    const NO_EXEC: i32 = 113;
+    const HDR: usize = 0x78;
+    let mut img = [0u8; 512];
+    let len = HDR + code.len();
+    if len > img.len() { return None; }
+    img[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0");
+    img[20] = 1;                                                             // e_version
+    img[24..32].copy_from_slice(&(vaddr.wrapping_add(HDR as u64)).to_le_bytes()); // e_entry
+    img[32] = 64;                                                            // e_phoff
+    img[52] = 64; img[54] = 56; img[56] = 1; img[58] = 64;                   // e_ehsize, e_phentsize, e_phnum, e_shentsize
+    img[64] = 1; img[68] = 5;                                                // PT_LOAD, R+X
+    img[80..88].copy_from_slice(&vaddr.to_le_bytes());                       // p_vaddr
+    img[88..96].copy_from_slice(&vaddr.to_le_bytes());                       // p_paddr
+    img[96..104].copy_from_slice(&(len as u64).to_le_bytes());               // p_filesz
+    img[104..112].copy_from_slice(&(len as u64).to_le_bytes());              // p_memsz
+    img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());                 // p_align
+    img[HDR..len].copy_from_slice(code);
+    let fd = syscall(SYS_MEMFD, b"tiny\0".as_ptr(), 0u64);
+    if fd < 0 { return None; }
+    if write(fd as i32, img.as_ptr(), len) != len as isize { close(fd as i32); return None; }
+    let pid = fork();
+    if pid == 0 {
+        let argv = [b"tiny\0".as_ptr(), core::ptr::null()];
+        syscall(SYS_EXECVEAT, fd, b"\0".as_ptr(), argv.as_ptr(), argv.as_ptr().add(1), 0x1000u64 /* AT_EMPTY_PATH */);
+        syscall(SYS_EXIT_GROUP, NO_EXEC as u64);
+    }
+    close(fd as i32);
+    let mut st: i32 = -1;
+    if pid < 0 || waitpid(pid, &mut st, 0) != pid || st == NO_EXEC << 8 { return None; }
+    Some(st)
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" { static tiny_get_fs: u8; static tiny_get_fs_end: u8; }
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_exec_fs_base_zero() -> bool {
+    let (a, b) = (core::ptr::addr_of!(tiny_get_fs), core::ptr::addr_of!(tiny_get_fs_end));
+    let code = core::slice::from_raw_parts(a, b as usize - a as usize);
+    report(b"exec_fs_base_zero\0", exec_tiny(0x40_0000, code) == Some(0))
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn print_bits(what: &[u8], bits: &[bool]) {
+    write(1, what.as_ptr(), what.len());
+    for &v in bits { write(1, if v { b"1".as_ptr() } else { b"0".as_ptr() }, 1); }
+    write(1, b"\n".as_ptr(), 1);
+}
+
+// ── A program that is sent to an address it cannot run at ───────────────────
+//
+// By a jump and by a signal handler. Each time the program gets SIGSEGV, and nobody else notices.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_bad_return_address() -> bool {
+    const BAD: u64 = 0x0000_8000_0000_0000;
+    const SYS_SIGACTION: i64 = 13;
+    const SYS_KILL: i64 = 62;
+    const SIGUSR1: u64 = 10;
+    const SIGSEGV: i32 = 11;
+    let killed = |pid: i32| {
+        let mut st: i32 = -1;
+        pid > 0 && waitpid(pid, &mut st, 0) == pid && st & 0x7f == SIGSEGV
+    };
+    // handler, flags (SA_RESTORER), restorer, mask
+    let act: [u64; 4] = [BAD, 0x0400_0000, BAD, 0];
+
+    let pid = fork();
+    if pid == 0 { core::arch::asm!("jmp {}", in(reg) BAD, options(noreturn)); }
+    let jump = killed(pid);
+
+    let pid = fork();
+    if pid == 0 {
+        syscall(SYS_SIGACTION, SIGUSR1, act.as_ptr(), 0u64, 8u64);
+        syscall(SYS_KILL, raw2(ids::GETPID, 0, 0), SIGUSR1);
+        syscall(231, 0u64);
+    }
+    let handler = killed(pid);
+
+    let ok = jump && handler;
+    if !ok { print_bits(b"[bad_return_address] jump/handler: ", &[jump, handler]); }
+    report(b"bad_return_address\0", ok)
+}
+
+/// A system call that touches no thread-local (libc's wrapper writes errno).
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw2(nr: i64, a: u64, b: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") nr => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
+    r
 }
 
 // ── 1c. getrandom() never repeats back to back ──────────────────────────────

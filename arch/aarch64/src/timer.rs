@@ -165,25 +165,14 @@ fn write_ctl(v: u64) {
 /// venus ring throttles renderer wake-ups to one per 1 ms using this clock and
 /// hangs when two submissions read the same timestamp.
 pub fn monotonic_ns() -> u64 {
-    let e = EPOCH.load(Ordering::Relaxed);
-    let m = MONO_MULT.load(Ordering::Relaxed);
-    if e == 0 || m == 0 { return 0; }
-    let d = cntvct().wrapping_sub(e);
-    (((d as u128) * m as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64
+    sched::clock::CLOCK.now(cntvct).unwrap_or(0)
 }
 
-/// Counter -> ns: `(cycles * MONO_MULT) >> MONO_SHIFT` (see
-/// `sched::clock_mult_shift`), shared bit for bit with the vDSO. Set by the
-/// BSP's `init` before the epoch.
-static MONO_MULT: AtomicU64 = AtomicU64::new(0);
-static MONO_SHIFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The counter behind the clocks, read in program order.
+pub fn clock_count() -> u64 { cntvct() }
 
 /// `(epoch count, mult, shift)` of the monotonic clock, or `None` before `init`.
-pub fn clock_params() -> Option<(u64, u64, u32)> {
-    let m = MONO_MULT.load(Ordering::Acquire);
-    let e = EPOCH.load(Ordering::Acquire);
-    if m == 0 || e == 0 { None } else { Some((e, m, MONO_SHIFT.load(Ordering::Relaxed))) }
-}
+pub fn clock_params() -> Option<(u64, u64, u32)> { sched::clock::CLOCK.params().map(|p| (p.epoch, p.mult, p.shift)) }
 
 /// Whole 10 ms ticks of real time since the BSP timer started, from the
 /// counter (what `sched::ticks()` converges to after each BSP tick).
@@ -232,14 +221,10 @@ fn interval() -> u64 {
 static ONESHOT_CPU: [AtomicU64; TIMER_MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; TIMER_MAX_CPUS];
 
-/// Absolute `monotonic_ns()` instant → counter value, rounded UP (so the
-/// compare never fires before the deadline on the clock that judges it).
-fn ns_to_cnt(ns: u64) -> u64 {
-    let e = EPOCH.load(Ordering::Relaxed);
-    let f = freq();
-    let d = ((ns as u128) * f as u128 + 999_999_999) / 1_000_000_000u128;
-    e.wrapping_add(d.min(u64::MAX as u128 / 2) as u64)
-}
+/// Absolute `monotonic_ns()` instant → counter value at the rate of now, rounded
+/// UP (so the compare never fires before the deadline on the clock that judges
+/// it).
+fn ns_to_cnt(ns: u64) -> u64 { sched::clock::CLOCK.count_at(ns).unwrap_or(u64::MAX / 2) }
 
 /// Arm this CPU's one-shot timer for the absolute `monotonic_ns()` instant
 /// `deadline_ns` when it is sooner than what is armed already (see
@@ -296,9 +281,7 @@ pub fn init() {
     let now = cntvct();
     let iv = interval();
     let epoch = if cpu == 0 {
-        let (m, sh) = sched::clock_mult_shift(freq());
-        MONO_SHIFT.store(sh, Ordering::Relaxed);
-        MONO_MULT.store(m, Ordering::Release);
+        sched::clock::CLOCK.start(now, freq());
         EPOCH.store(now, Ordering::Release);
         now
     } else {

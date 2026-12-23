@@ -13,7 +13,7 @@
 # Exit: 0 PASS, 1 FAIL.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=/home/forain/code/leandros-artifacts/orch/box/lock3.sh
+LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
 CREDS=${1:?usage: pi-ffgl-check.sh CREDENTIALS_FILE}
 if [ -z "${PIFFGL_LOCKED:-}" ]; then PIFFGL_LOCKED=1 exec bash "$LOCK" pi bash "$0" "$@"; fi
 RM="python3 $REPO/scripts/remote.py"

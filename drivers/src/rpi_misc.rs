@@ -49,8 +49,9 @@ fn map(phys: u64, len: usize) -> Option<usize> {
     mm::kva::ioremap(phys, len, mm::kva::CacheMode::Uncached)
 }
 
+/// The value of `key=`; the last one counts if it is given twice, as in Linux and in `power.rs`.
 fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
-    cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+    cmdline.split_ascii_whitespace().filter_map(|t| t.strip_prefix(key)?.strip_prefix('=')).last()
 }
 
 fn line(f: impl FnOnce(&mut Buf)) {
@@ -362,7 +363,9 @@ fn wdt_feed_hook() {
     // tick-age test alone would keep the board alive forever.
     if PANICKED.load(Ordering::Acquire) { return; }
     let n = sched::active_cpu_count();
-    let stuck = wdt::stuck_cpu((1..n).map(|c| (c, sched::wdog_tick_age_secs(c), sched::cpu_idle(c))), wdt::STUCK_SECS);
+    let stuck = wdt::stuck_cpu((1..n).map(|c| wdt::Cpu {
+        cpu: c, tick_age: sched::wdog_tick_age_secs(c), idle: sched::cpu_idle(c), irq_age: sched::wdog_irq_age_secs(c),
+    }), wdt::STUCK_SECS);
     // Starved userspace: /dev/watchdog is open (or was closed uncleanly) and
     // its timeout passed. Unconfirmed trial: past the tryboot backstop, even if
     // the `tryboot` kthread never ran. Both stop the feed from the tick.
@@ -379,6 +382,7 @@ fn wdt_feed_hook() {
             if WDT_FED.swap(false, Ordering::Relaxed) {
                 line(|b| match why {
                     wdt::Stop::Cpu(cpu, secs) => { b.s("[WDT] cpu").u(cpu as u64).s(" stuck ").u(secs as u64).s("s: letting hardware watchdog reset"); }
+                    wdt::Stop::User if sched::wdtdev::shutdown_bounded() => { b.s("[WDT] the shutdown did not finish in time: letting hardware watchdog reset"); }
                     wdt::Stop::User => { b.s("[WDT] userspace missed its /dev/watchdog timeout: letting hardware watchdog reset"); }
                     wdt::Stop::Trial => { b.s("[WDT] trial boot not confirmed past its deadline + backstop: letting hardware watchdog reset"); }
                 });
@@ -439,9 +443,9 @@ fn wdt_init(cmdline: &str) {
         }
         serial_debug("[WDT] no PM node in the DTB (kexec FDT): BCM2712 chip id, PM regs sane, using 0x107d200000\n");
     }
-    match opt(cmdline, "panic.reset").map(|v| v.parse::<u32>()) {
+    match opt(cmdline, "panic.reset").or_else(|| opt(cmdline, "panic")).map(|v| v.parse::<i64>()) {
         Some(Ok(0)) => PANIC_RESET_SECS.store(u32::MAX, Ordering::Relaxed),
-        Some(Ok(n)) => PANIC_RESET_SECS.store(n.min(3600), Ordering::Relaxed),
+        Some(Ok(n)) => PANIC_RESET_SECS.store(n.clamp(0, 3600) as u32, Ordering::Relaxed),
         _ => {}
     }
     PM_OK.store(true, Ordering::Release);
