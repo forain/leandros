@@ -12411,6 +12411,8 @@ fn do_mount(
                 if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
             }
             vfs::alias::set_flags(alias_mp, fl);
+            // Every other alias is nosuid by itself; a further mount of an f2fs volume has the flag of its own.
+            if vfs::alias::f2fs_source_at(alias_mp).is_some() { vfs::alias::set_suid(alias_mp, flags & 2 == 0); } // MS_NOSUID
             return 0;
         }
         // The same on the mount point of a file system: read-only is then a matter of this mount.
@@ -12428,10 +12430,11 @@ fn do_mount(
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
             core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
         };
-        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance
-        // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, below).
-        if flags & 4096 == 0 && vfs::top_mount_at(t).is_none() {
-            let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance, the other
+        // flags to this mount. Asked by the name the caller sees: `t` is where the volume's first mount stands.
+        // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above.)
+        {
+            let inst = vfs::alias::f2fs_source_at(alias_mp)
                 .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
