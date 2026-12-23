@@ -3193,6 +3193,8 @@ static pid_t ns_spawn(unsigned long fl, int uid, int *hold_w)
         close(rdy[0]); close(hold[1]);
         if (uid && drop_to(uid)) _exit(1);
         if (unshare(fl)) _exit(2);
+        /* setuid cleared it; a pidfd setns by the same user needs it */
+        if (uid && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) _exit(4);
         if (fl & CLONE_NEWNET) {
             int s = socket(AF_INET, SOCK_STREAM, 0);
             struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(NS_PORT) };
@@ -3384,6 +3386,63 @@ static int t_setns_userns_threaded(void)
     return 0;
 }
 
+/* Linux userns_install: EINVAL while root and cwd are shared (CLONE_FS) with
+ * another task, for the ns fd and the pidfd alike, and nothing is joined;
+ * it works again once they are the caller's own. */
+static int t_setns_userns_fs_shared(void)
+{
+    int hw; pid_t c = ns_spawn(CLONE_NEWUSER | CLONE_NEWNET, 1000, &hw);
+    CHECK(c > 0);
+    int uf = ns_open(c, "user");
+    int pf = syscall(NR_PIDFD_OPEN, c, 0);
+    CHECK(uf >= 0 && pf >= 0);
+    CHECK(drop_to(1000) == 0);
+    unsigned long me = link_ino("/proc/self/ns/user"), net = link_ino("/proc/self/ns/net");
+    CHECK(me && me != ns_link_ino(c, "user"));
+    pid_t k = do_clone(CLONE_FS);
+    CHECK(k >= 0);
+    if (k == 0) {
+        errno = 0; if (sys_setns(uf, CLONE_NEWUSER) != -1 || errno != EINVAL) _exit(1);
+        errno = 0; if (sys_setns(uf, 0) != -1 || errno != EINVAL) _exit(2);
+        errno = 0; if (sys_setns(pf, CLONE_NEWUSER) != -1 || errno != EINVAL) _exit(3);
+        errno = 0; if (sys_setns(pf, CLONE_NEWUSER | CLONE_NEWNET) != -1 || errno != EINVAL) _exit(4);
+        if (link_ino("/proc/self/ns/user") != me || link_ino("/proc/self/ns/net") != net) _exit(5);
+        errno = 0; if (chroot("/tmp") != -1 || errno != EPERM) _exit(6);
+        if (unshare(CLONE_FS)) _exit(7);
+        if (sys_setns(pf, CLONE_NEWUSER | CLONE_NEWNET)) _exit(8);
+        if (chroot("/tmp")) _exit(9);
+        _exit(0);
+    }
+    int st = 0; CHECK(waitpid(k, &st, 0) == k);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) printf("  DIAG fs_shared: child status %x\n", st);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(access("/bin/nstest", F_OK) == 0);        /* our root did not move */
+    CHECK(sys_setns(uf, CLONE_NEWUSER) == 0);       /* the only other sharer is gone */
+    ns_release(c, hw);
+    return 0;
+}
+
+/* The same flags by unshare and clone: unshare(CLONE_NEWUSER) leaves the
+ * shared fs context by itself, clone refuses CLONE_NEWUSER with CLONE_FS. */
+static int t_userns_fs_detached(void)
+{
+    CHECK(drop_to(1000) == 0);
+    errno = 0; CHECK(do_clone(CLONE_NEWUSER | CLONE_FS) == -1 && errno == EINVAL);
+    errno = 0; CHECK(do_clone3(CLONE_NEWUSER | CLONE_FS) == -1 && errno == EINVAL);
+    pid_t k = do_clone(CLONE_FS);
+    CHECK(k >= 0);
+    if (k == 0) {
+        if (unshare(CLONE_NEWUSER)) _exit(1);
+        if (chroot("/tmp") || chdir("/")) _exit(2);
+        umask(0);
+        _exit(access("/bin/nstest", F_OK) == 0 ? 3 : 0);
+    }
+    int st = 0; CHECK(waitpid(k, &st, 0) == k);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(access("/bin/nstest", F_OK) == 0);
+    return 0;
+}
+
 static int t_setns_userns_chroot(void)
 {
     int hw; pid_t c = ns_spawn(CLONE_NEWUSER, 0, &hw);
@@ -3479,6 +3538,19 @@ static int t_setns_pidfd(void)
     CHECK(sys_setns(pf, CLONE_NEWNET | CLONE_NEWIPC) == 0);
     CHECK(link_ino("/proc/self/ns/net") == ns_link_ino(c, "net"));
     CHECK(link_ino("/proc/self/ns/ipc") == ns_link_ino(c, "ipc"));
+    ns_release(c, hw);
+    return 0;
+}
+
+/* A pidfd of a process the caller may not look into (other ids): EPERM. */
+static int t_setns_pidfd_gate(void)
+{
+    int hw; pid_t c = ns_spawn(CLONE_NEWUSER, 1000, &hw);
+    CHECK(c > 0);
+    int pf = syscall(NR_PIDFD_OPEN, c, 0);
+    CHECK(pf >= 0);
+    CHECK(drop_to(1001) == 0);
+    errno = 0; CHECK(sys_setns(pf, CLONE_NEWUSER) == -1 && errno == EPERM);
     ns_release(c, hw);
     return 0;
 }
@@ -3808,9 +3880,10 @@ static int run_userns_cases(void)
         { "fdinfo_other_uid", t_fdinfo_other_uid },
         { "setns_net", t_setns_net }, { "procsysnet_newns_ignores_init", t_procsysnet_newns_ignores_init }, { "setns_port_not_ephemeral", t_setns_port_not_ephemeral }, { "setns_stat", t_setns_stat }, { "setns_eperm", t_setns_eperm },
         { "setns_userns_owner", t_setns_userns_owner }, { "setns_userns_root", t_setns_userns_root },
-        { "setns_userns_threaded", t_setns_userns_threaded }, { "setns_userns_chroot", t_setns_userns_chroot },
+        { "setns_userns_threaded", t_setns_userns_threaded },
+        { "setns_userns_fs_shared", t_setns_userns_fs_shared }, { "userns_fs_detached", t_userns_fs_detached }, { "setns_userns_chroot", t_setns_userns_chroot },
         { "setns_misc", t_setns_misc }, { "setns_pid_children", t_setns_pid_children },
-        { "setns_ioctl", t_setns_ioctl }, { "setns_pidfd", t_setns_pidfd }, { "setns_fd_holds", t_setns_fd_holds }, { "setns_uts", t_setns_uts },
+        { "setns_ioctl", t_setns_ioctl }, { "setns_pidfd", t_setns_pidfd }, { "setns_pidfd_gate", t_setns_pidfd_gate }, { "setns_fd_holds", t_setns_fd_holds }, { "setns_uts", t_setns_uts },
         { "scm_cred_into_pidns", t_scm_cred_into_pidns }, { "scm_cred_from_pidns", t_scm_cred_from_pidns },
         { "scm_cred_self_in_pidns", t_scm_cred_self_in_pidns }, { "scm_cred_unmapped", t_scm_cred_unmapped },
         { "scm_cred_forge", t_scm_cred_forge }, { "scm_cred_accept_inherit", t_scm_cred_accept_inherit },
