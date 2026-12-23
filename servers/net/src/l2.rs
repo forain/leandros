@@ -16,10 +16,11 @@
 #![allow(dead_code)]
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering::Relaxed;
 use spin::Mutex;
 
 use crate::vifsel::{Sid, VifKind, NO_PEER, RXQ_CAP};
-use crate::vif::VIFS;
+use crate::vif::{VIFS, VSTATS};
 
 /// Bridge parameters (netlink IFLA_BR_*; times in USER_HZ = 1/100 s).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +55,9 @@ fn now_cs() -> u64 { sched::monotonic_ns() / 10_000_000 }
 /// Queue `f` on vif `to`'s rxq if it is up and the frame fits; true if queued.
 pub(crate) fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid) -> bool {
     let Some(x) = v[to as usize].as_mut() else { return false };
-    if !x.admin_up || f.len() > x.mtu as usize + 14 || x.rxq.len() >= RXQ_CAP { return false; }
+    let st = &VSTATS[to as usize];
+    if !x.admin_up || f.len() > x.mtu as usize + 14 || x.rxq.len() >= RXQ_CAP { st.rx_drop.fetch_add(1, Relaxed); return false; }
+    st.rx(f.len());
     x.rxq.push_back(f.to_vec());
     if x.kind == VifKind::Bridge { x.rxsrc.push_back(src); }
     x.pending = true;
@@ -67,6 +70,7 @@ fn out_port(v: &mut crate::vifsel::VifTable, p: Sid, f: &[u8]) {
     if !x.admin_up { return; }
     if crate::packet::on(x.netns) { crate::packet::tap(&crate::tunbe::at(x), f, true); }
     let peer = x.peer;
+    VSTATS[p as usize].tx(f.len());
     if peer != NO_PEER { push(v, peer, f, NO_PEER); }
 }
 

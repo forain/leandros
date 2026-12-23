@@ -4018,6 +4018,7 @@ mod rxturn;
 mod udpany;
 mod icmpany;
 mod syngate;
+mod sysnet;
 mod lotap;
 mod sa;
 mod msgvec;
@@ -4030,6 +4031,7 @@ pub fn init() {
     mcast::init();
     sched::register_dump_hook(dump_sockets);
     vfs::set_proc_net_gen(procnet::generate);
+    vfs::sysnet::set_source(sysnet::links);
     seed_ephemeral();
     init_loopback();
     for nif in drivers::netdev::iter() { init_nic(nif); }
@@ -4395,6 +4397,7 @@ fn track_carrier(nif: drivers::netdev::Netif, t: &mut NicTrack, now: u64) {
     if up != t.carrier {
         t.carrier = up;
         if !up { t.down_since = now; }
+        iface::CARRIER[nif.id as usize][!up as usize].fetch_add(1, Ordering::Relaxed);
         iface::IFRT.lock()[nif.id as usize].carrier = up;
         iface::serial(&[b"[NET] ", nif.name().as_bytes(), if up { b": carrier up\r\n" as &[u8] } else { b": carrier down\r\n" }]);
         // The default route may have moved: DNS follows it.

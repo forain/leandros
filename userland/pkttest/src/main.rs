@@ -767,6 +767,24 @@ fn namespaces(n: &Net, c: &mut Check) {
     c.eq("child", st, 0);
 }
 
+/// What a packet socket sends counts for both ends of the pair.
+fn counters(n: &Net, c: &mut Check) {
+    let get = |i: usize| -> (u64, u64) {
+        let t = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        let name = ["va:", "vb:"][i];
+        let Some(l) = t.lines().find_map(|l| l.trim_start().strip_prefix(name)) else { return (0, 0) };
+        let w: Vec<u64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        // Received and sent packets.
+        (w.get(1).copied().unwrap_or(0), w.get(9).copied().unwrap_or(0))
+    };
+    let (tx, rx) = (Sock::on(RAW, 0, n.a), Sock::on(RAW, TEST, n.b));
+    let old = (get(0).1, get(1).0);
+    for _ in 0..5 { tx.send(&frame(n.mb, n.ma, TEST, b"count me"), None); }
+    for _ in 0..5 { c.ok("frame lost", rx.recv().is_ok()); }
+    c.ok("sent", get(0).1 >= old.0 + 5);
+    c.ok("received", get(1).0 >= old.1 + 5);
+}
+
 /// /proc/net/packet lists the socket.
 fn proc_file(n: &Net, c: &mut Check) {
     let _s = Sock::on(DGRAM, TEST, n.b);
@@ -889,7 +907,7 @@ fn main() {
     let tests: &[(&str, fn(&Net, &mut Check))] = &[
         ("raw", raw), ("dgram", dgram), ("directions", directions), ("lengths", lengths), ("filter", filter),
         ("statistics", statistics), ("errors", errors), ("membership", membership), ("control", control), ("ring_v2", ring_v2), ("ring_v3", ring_v3), ("wakes", wakes),
-        ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("share", share), ("ring_mapped", ring_mapped),
+        ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("counters", counters), ("share", share), ("ring_mapped", ring_mapped),
         ("churn", churn),
         ("removed", removed),
     ];

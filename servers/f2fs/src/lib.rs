@@ -678,14 +678,21 @@ const EXTRA_MISS_MAX: usize = 1 << 16;
 const FETCH_GAP: u64 = 4;
 
 /// Blocks fetched per metadata miss (`f2fs.mra=N` on the kernel command line,
-/// 1 = no readahead). Read once.
+/// 1 = no readahead). The command line is read once; `/sys/module/f2fs/parameters/mra` changes it later.
+static META_RA: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+pub const META_READAHEAD_MAX: u64 = FETCH_MAX as u64;
+pub fn meta_readahead_get() -> u64 { meta_readahead() as u64 }
+pub fn meta_readahead_set(n: u64) -> bool {
+    if n == 0 || n > META_READAHEAD_MAX { return false; }
+    META_RA.store(n as usize, atomic::Ordering::Relaxed);
+    true
+}
 fn meta_readahead() -> usize {
-    static STATE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
-    match STATE.load(atomic::Ordering::Relaxed) {
+    match META_RA.load(atomic::Ordering::Relaxed) {
         0 => {
             let n = drivers::nvidia_probe::cmdline_opt("f2fs.mra").map_or(8, |v| v as usize).clamp(1, FETCH_MAX);
-            STATE.store(n, atomic::Ordering::Relaxed);
-            n
+            // Not over a value written meanwhile.
+            META_RA.compare_exchange(0, n, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed).map_or_else(|v| v, |_| n)
         }
         n => n,
     }
@@ -5475,6 +5482,16 @@ fn fsync_cfg_load() {
             delay_ms));
     }
     dbg_str(&s);
+}
+
+/// `/sys/module/f2fs/parameters/fsync_delay_ms`: the cap of the delayed group commit. Cannot be set on a boot with
+/// `f2fs.fsyncbatch=0`, which stands for "no delay at all".
+pub fn fsync_delay_ms_get() -> u64 { fsync_cfg_load(); FSYNC_DELAY_CAP_NS.load(atomic::Ordering::Relaxed) / 1_000_000 }
+pub fn fsync_delay_ms_set(ms: u64) -> bool {
+    fsync_cfg_load(); // so that a first mount later does not put the boot value back
+    if ms > 10_000 || !FSYNCBATCH_ON.load(atomic::Ordering::Relaxed) { return false; }
+    FSYNC_DELAY_CAP_NS.store(ms * 1_000_000, atomic::Ordering::Relaxed);
+    true
 }
 
 /// The delayed-commit window now: the configured cap, but at most twice the

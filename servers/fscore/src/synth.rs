@@ -91,31 +91,33 @@ pub enum Kind {
 
 /// What a node is plus its permission bits (`mode` is only the permission part) and owner.
 #[derive(Clone)]
-pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool }
+pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool, pub per_caller: bool }
 
 impl Spec {
-    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
     /// Fixed text, read-only 0444.
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
-    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
     /// Read-only attribute whose text depends on the caller and on the token of its gate (see [`Spec::gated`]).
-    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
     /// Writable [`Spec::attr_tok`]: show and store both get the open-time gate token of the handle.
-    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
-    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false } }
+    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
     pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
     /// With a gate: the gate alone decides write opens (the generic owner/mode check is skipped for them).
     pub fn gate_decides_write(mut self) -> Spec { self.gate_wr = true; self }
+    /// The name exists for some callers only: nothing remembers that it was found (see [`DirProvider::per_caller`]).
+    pub fn per_caller(mut self) -> Spec { self.per_caller = true; self }
     pub fn owned(mut self, uid: u32, gid: u32) -> Spec { self.uid = uid; self.gid = gid; self }
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
@@ -142,6 +144,15 @@ pub trait DirProvider: Send + Sync {
     /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
     /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
     fn token(&self, _name: &[u8]) -> u64 { 0 }
+    /// Which names exist depends on the calling task (or changes without a notice): "no such name" is not remembered.
+    /// For the names that are found, [`Spec::per_caller`] says the same.
+    fn per_caller(&self) -> bool { false }
+    /// The key the child `name` is kept under when the same name is another object for another caller (a network link of the
+    /// caller's namespace): each object has its own node and inode number, an open one stays what it is whoever uses it, and
+    /// [`DirProvider::lookup_key`] finds it again without the caller. None (default): the name is the key.
+    fn key(&self, _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// The child kept under `key`, or None when it is gone for everybody. Whoever asks: the answer never depends on the caller.
+    fn lookup_key(&self, key: &[u8]) -> Option<Spec> { self.lookup(key) }
     /// Cheap liveness of child `name` for nodes whose spec does not depend on anything but existence (the owner may lag one
     /// cache lifetime): `Some(true)` lets a revalidation of a node with an unchanged token skip rebuilding its spec; `None`
     /// (the default) always runs `lookup`.
@@ -547,10 +558,13 @@ impl Synth {
         })
     }
 
+    /// How long the serve layer may answer for the node without asking again.
+    fn ttl_of(n: &Node) -> u64 { if n.spec.per_caller { 0 } else if n.dynamic { DYN_TTL_NS } else { TTL_FOREVER } }
+
     fn entry_of(&self, st: &St, ino: u64) -> R<Entry> {
         let attr = self.attr_of(st, ino)?;
         let n = &st.nodes[&ino];
-        let ttl = if n.dynamic { DYN_TTL_NS } else { TTL_FOREVER };
+        let ttl = Self::ttl_of(n);
         Ok(Entry { ino: Ino(ino), gen: Gen(n.gen), attr, entry_ttl_ns: ttl, attr_ttl_ns: ttl })
     }
 
@@ -644,7 +658,7 @@ impl Synth {
             }
             nb[..plain].to_vec()
         } else { name };
-        match p.lookup(&name) {
+        match p.lookup_key(&name) {
             Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(false) }
             None => {
                 let mut st = self.st.lock();
@@ -874,7 +888,7 @@ impl InodeOps for Synth {
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok, want); self.entry_of(&st, i) }
+            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let key = p.key(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, key.as_deref().unwrap_or(name), spec, tok, want); self.entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }
@@ -882,8 +896,8 @@ impl InodeOps for Synth {
         match self.lookup(dir, name, cx) {
             Ok(e) => Ok(Lookup::Pos(e)),
             Err(e) if e == ENOENT => {
-                let dynamic = Self::provider(&self.st.lock(), dir.0).is_some();
-                Ok(Lookup::Neg(if dynamic { Some(DYN_TTL_NS) } else { None }))
+                let p = Self::provider(&self.st.lock(), dir.0);
+                Ok(Lookup::Neg(p.map(|p| if p.per_caller() { 0 } else { DYN_TTL_NS })))
             }
             Err(e) => Err(e),
         }
@@ -896,7 +910,7 @@ impl InodeOps for Synth {
         self.revalidate(ino.0)?;
         let st = self.st.lock();
         let a = self.attr_of(&st, ino.0)?;
-        Ok((a, if st.nodes[&ino.0].dynamic { DYN_TTL_NS } else { TTL_FOREVER }))
+        Ok((a, Self::ttl_of(&st.nodes[&ino.0])))
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         // sa::SIZE (O_TRUNC) is ignored like Linux kernfs: attributes have no stored length.
@@ -963,7 +977,7 @@ impl InodeOps for Synth {
                 let st = self.st.lock();
                 let kids = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref());
                 let known = |name: &[u8]| -> Option<u64> {
-                    let ino = *kids?.dyn_ids.get(name)?;
+                    let ino = *kids?.dyn_ids.get(p.key(name).as_deref().unwrap_or(name))?;
                     let n = st.nodes.get(&ino)?;
                     if n.dead { None } else { Some(n.tok) }
                 };
@@ -974,9 +988,11 @@ impl InodeOps for Synth {
             if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
             for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
+                let key = p.key(&name);
+                let key = key.as_deref().unwrap_or(&name);
                 let ino = match spec {
-                    Some(spec) => Self::intern(&mut st, dir.0, &name, spec, tok, want),
-                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(&*name)).copied() { Some(i) => i, None => { record = false; continue } },
+                    Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want),
+                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() { Some(i) => i, None => { record = false; continue } },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;
                 if acc.len() >= LISTING_MAX { record = false; acc = Vec::new(); }
@@ -1086,7 +1102,8 @@ impl FileOps for Synth {
         let snap = match cached {
             Some(s) => s,
             None => {
-                let current = self.handle_current(ino.0, hgen, hpar, hep);
+                // In sysfs what goes away is a device.
+                let current = self.handle_current(ino.0, hgen, hpar, hep).map_err(|e| if self.name == "sysfs" { ENODEV } else { e });
                 // A handle that read before has its producer in the state; its version can only be old at offset 0.
                 let kind = if seq.is_some() && off != 0 { None } else { match self.kind_of(ino.0) {
                     Ok((Kind::Seq { next }, ver)) => {

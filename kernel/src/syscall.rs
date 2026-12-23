@@ -8416,9 +8416,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 // A private table that only the caller names moves as it is: nobody else can join it.
                 let sole = k & sched::fdkey::FD_KEY_PRIVATE != 0 && sched::fdkey::users(k, exec_tgid) == 1;
                 let new = if sole { Some(k) } else { fd_copy_own(exec_tgid, false) };
+                // First the new table gets its name: a kill during the close below finds it as the process's own.
+                if let Some(n) = new { fd_rename_table(n, exec_tgid); }
                 // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
                 if sole { let _ = sched::fdkey::drop(my_tid); } else { close_own_table(my_tid); }
-                if let Some(n) = new { fd_rename_table(n, exec_tgid); }
             }
         }
     }
@@ -10757,13 +10758,17 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     })??;
     let ns = &out[..on];
     if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    // Only an open that got past everything below is remembered, so a hit needs none of it.
+    let fast = fscore::vfast::mode() != 0;
+    let g0 = if fast { fscore::vfast::gen() } else { 0 };
+    if fast { if let Some(r) = vfs::op::vfast_open(ns, flags as u32) { return Some(r); } }
     if vfs::op::open_early_decline(ns) { return None; }
     // The backing path through the ns-0 alias mounts and the mount the path lies in (what the general path records on
     // the fd), from one pass over the alias table. A bind mount or a flagged (ro/nodev) mount: general path.
     let (tr, mid) = vfs::alias::translate_plain(ns)?;
     let backing: &[u8] = tr.as_deref().unwrap_or(ns);
     if tr.is_some() && (backing.starts_with(b"/proc") || backing.len() >= HOST_PATH_MAX) { return None; }
-    match vfs::op::open(backing, mid, flags as u32) {
+    match vfs::op::open(ns, g0, backing, mid, flags as u32) {
         vfs::op::OpenRes::Done(r) => Some(r),
         vfs::op::OpenRes::Slow => None,
     }

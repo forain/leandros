@@ -64,15 +64,14 @@ pub(crate) enum Snap {
     /// A file of /proc or of a cgroup opened for writing: what a write sets.
     Set(SnapSet),
 }
-/// With the thread, slot or file it is about.
+/// With the thread or file it is about. (The files of /proc/sys and comm are nodes of the synth tree, not snapshots.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapSet {
-    Comm(u32), Oom(u32),
+    Oom(u32),
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
     Cgroup(sched::cgroup::CgId, crate::cgroupfs::F),
-    NetCtl(usize), NsLimit(usize), Inotify(usize),
-    Hvs, Duid, DrmHold, Timer, AsFree, DropCaches, CallTrace,
+    Hvs, DrmHold, Timer, AsFree, CallTrace,
 }
 
 type XattrArena = [u8; xattr::TMP_XATTR_ARENA];

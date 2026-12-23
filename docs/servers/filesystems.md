@@ -117,7 +117,7 @@ Diagnostics every 5 s (kernel log only; `fsync.console=1` also prints them on th
 
 ### Kernel command-line knobs
 
-All are read once, from the kernel command line (`/proc/cmdline`, the stick's `limine.conf`); a key given twice takes the last value. `LEANDROS_USB_EXTRA_CMDLINE` and `nvidia-test-stick.sh --cmdline` append to the stick's.
+All are read once, from the kernel command line (`/proc/cmdline`, the stick's `limine.conf`); a key given twice takes the last value. `f2fs.mra` and `f2fs.fsync_delay_ms` can also be changed while the system runs, through `/sys/module/f2fs/parameters/`. `LEANDROS_USB_EXTRA_CMDLINE` and `nvidia-test-stick.sh --cmdline` append to the stick's.
 
 | Knob | Default | Meaning |
 |---|---|---|
@@ -138,7 +138,7 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `f2fs.ssr=0` | on | the pre-f2fsgc allocator: a dirty segment is never reused (`f2fsgctest.py --cmdline f2fs.ssr=0` must fail with `ENOSPC`) |
 | `fscore.fs=` | all on | `none` or `-xfs`, `-fuse` keeps that filesystem on its previous server path (f2fs ignores it) ([fscore.md](fscore.md#kernel-command-line-knobs)) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compares every hit with a fresh walk |
-| `tmpfs.memfs=`, `procfs.synth=` | `1` | `0` restores the previous VFS-served tmpfs, `/proc` arms |
+| `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=`, `xfs.rw=`, `xfs.rw_uuid=` | `0`, `recover`, `8`, `0`, none | see [xfs](#xfs) |
 | `pcache=0` | on | no page cache for `read(2)`; mappings cache only for their lifetime. See [memory.md](../kernel/memory.md#the-unified-page-cache) |
 | `pcache.max_mb=N` | half of RAM | page-cache cap |
@@ -239,6 +239,7 @@ Block ioctls are routed by **fd kind**. A loop device takes its **own** open of 
 ### Design decisions
 
 - **Synthesise sysfs, never store it.** Materialising `/sys/class/block` would cost tmpfs slots and create a coherence problem: every BLKPG change, every `LOOP_SET_FD`/`LOOP_CLR_FD` and every `ftruncate` of a backing file would have to rewrite the tree, and any path that forgot would serve a stale `size`. Directories are `VnodeKind::SysBlock { dev, level }` — no path string, the pair *is* the identity — and attribute files are generated into an ephemeral slot at open time.
+- **`/sys/class/net`** has a page of its own: [networking.md](networking.md#sysclassnet).
 - **Own only `/sys/class/block`.** See the black-desktop regression in [vfs.md](vfs.md#routing-a-path).
 - **Leaf locks only.** `BDEVS` and `LOOPS` are never held across a call out of the module: loop I/O re-enters the VFS on the same thread, so every path copies what it needs, drops the lock, then does I/O.
 - **No yielding inside block I/O.** Syscalls run with interrupts off under IRQ-off spinlocks, so a yield there deadlocks; USB I/O spins with preemption disabled, like virtio.
