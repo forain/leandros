@@ -147,7 +147,8 @@ def run(arch, which, run_id):
             t0 = time.time()
             while time.time() - t0 < 30 and "UNPLUG_READY" not in sh("cat /tmp/unplug.out", 20): time.sleep(1)
             rc, o = drv("qmp", "device_del", json.dumps({"id": "usbkbd"}), timeout=60); print("device_del", rc)
-            time.sleep(4)
+            t0 = time.time()  # the program itself gives up after 80 s
+            while time.time() - t0 < 90 and "UNPLUG_DONE" not in sh("cat /tmp/unplug.out", 20): time.sleep(1)
             ok &= verdict("unplug", sh("cat /tmp/unplug.out", 20), [r"UNPLUG_DONE fails=0"])
             n2, _ = nodes()
             if kb in n2: ok = False; print("FAIL: node still listed after unplug")
