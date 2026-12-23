@@ -2783,7 +2783,8 @@ fn dispatch_inner(
         CAPSET => sys_capset(a0, a1),
 
         // ── Modern Linux (stubs) ──────────────────────────────────────────────
-        MEMBARRIER  => 0,
+        // Not built: ENOSYS, so that the C library uses its own replacement (a signal to each thread).
+        MEMBARRIER  => -38,
         // NUMA memory policy on a single-node machine (node 0 only).
         GET_MEMPOLICY => sys_get_mempolicy(a0, a1, a2, a3, a4),
         SET_MEMPOLICY => sys_set_mempolicy(a0, a1, a2),
