@@ -57,24 +57,37 @@ mod tests {
     fn one_odd_check_changes_nothing() {
         let mut w = Watch::new();
         for _ in 0..10 {
-            assert_eq!(w.step(Verdict::Skewed), None);
-            assert_eq!(w.step(Verdict::Skewed), None);
-            assert_eq!(w.step(Verdict::Coherent), None);
+            assert_eq!(w.step(Verdict::Skewed, || true), None);
+            assert_eq!(w.step(Verdict::Skewed, || true), None);
+            assert_eq!(w.step(Verdict::Coherent, || true), None);
         }
     }
 
     #[test]
     fn degrades_once_and_recovers_slowly() {
         let mut w = Watch::new();
-        assert_eq!(w.step(Verdict::Skewed), None);
-        assert_eq!(w.step(Verdict::Skewed), None);
-        assert_eq!(w.step(Verdict::Skewed), Some(true));
-        assert_eq!(w.step(Verdict::Skewed), None);
-        for _ in 0..GOOD - 1 { assert_eq!(w.step(Verdict::Coherent), None); }
-        assert_eq!(w.step(Verdict::Skewed), None); // counts from the start again
-        for _ in 0..GOOD - 1 { assert_eq!(w.step(Verdict::Coherent), None); }
-        assert_eq!(w.step(Verdict::Coherent), Some(false));
+        assert_eq!(w.step(Verdict::Skewed, || true), None);
+        assert_eq!(w.step(Verdict::Skewed, || true), None);
+        assert_eq!(w.step(Verdict::Skewed, || true), Some(true));
+        assert_eq!(w.step(Verdict::Skewed, || true), None);
+        for _ in 0..GOOD - 1 { assert_eq!(w.step(Verdict::Coherent, || true), None); }
+        assert_eq!(w.step(Verdict::Skewed, || true), None); // counts from the start again
+        for _ in 0..GOOD - 1 { assert_eq!(w.step(Verdict::Coherent, || true), None); }
+        assert_eq!(w.step(Verdict::Coherent, || true), Some(false));
         // A lost promise counts at once.
-        assert_eq!(w.step(Verdict::Unstable), Some(true));
+        assert_eq!(w.step(Verdict::Unstable, || true), Some(true));
+    }
+
+    #[test]
+    fn stays_degraded_until_the_plain_clock_has_caught_up() {
+        let mut w = Watch::new();
+        assert_eq!(w.step(Verdict::Unstable, || true), Some(true));
+        for _ in 0..600 { assert_eq!(w.step(Verdict::Coherent, || false), None); }
+        assert_eq!(w.step(Verdict::Coherent, || true), Some(false));
+        // Being past it is not enough: the checks count as before.
+        assert_eq!(w.step(Verdict::Unstable, || true), Some(true));
+        for _ in 0..GOOD - 1 { assert_eq!(w.step(Verdict::Coherent, || true), None); }
+        assert_eq!(w.step(Verdict::Skewed, || true), None);
+        assert_eq!(w.step(Verdict::Coherent, || true), None);
     }
 }

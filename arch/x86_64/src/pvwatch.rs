@@ -56,7 +56,7 @@ pub fn rate_changed(boot: (u32, i8), now: (u32, i8)) -> bool {
 /// Skewed checks in a row that count: the host rewrites the records one after the other, so one
 /// check can see an old one next to a new one.
 pub const BAD: u8 = 3;
-/// Coherent checks in a row that end a degraded phase.
+/// Coherent checks in a row that end a degraded phase, at the earliest (see `Watch::step`).
 pub const GOOD: u8 = 30;
 
 pub struct Watch { bad: u8, good: u8, degraded: bool }
@@ -64,13 +64,14 @@ pub struct Watch { bad: u8, good: u8, degraded: bool }
 impl Watch {
     pub const fn new() -> Self { Watch { bad: 0, good: 0, degraded: false } }
 
-    /// One check (about once a second). `Some(degraded)` when the state changes.
-    pub fn step(&mut self, v: Verdict) -> Option<bool> {
+    /// One check (about once a second). `Some(degraded)` when the state changes. `passed`: has the plain clock gone past
+    /// everything the clamped one has returned? Before that the phase does not end, or time would step back.
+    pub fn step(&mut self, v: Verdict, passed: impl FnOnce() -> bool) -> Option<bool> {
         if v == Verdict::Coherent {
             self.bad = 0;
             if !self.degraded { return None; }
-            self.good += 1;
-            if self.good < GOOD { return None; }
+            self.good = (self.good + 1).min(GOOD);
+            if self.good < GOOD || !passed() { return None; }
             self.degraded = false;
             return Some(false);
         }
