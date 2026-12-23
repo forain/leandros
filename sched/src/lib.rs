@@ -4561,11 +4561,11 @@ pub struct PollTag {
     pub bits: u64,
     pub n:    u8,
     pub keys: [u64; 3],
-    /// `slot + 1` when this answer is a nested epoll instance's (its `bits`
+    /// The instance (the kernel's `EpollInstance::id`) when this answer is a nested epoll instance's (its `bits`
     /// then OR its interests' bits, keyless): the park collector expands it
     /// into the inner interests' own tags instead (see the kernel's
     /// `epoll_collect`). 0 = not an epoll fd.
-    pub nested: u32,
+    pub nested: u64,
     /// The object's readiness is never published by a keyed wake
     /// (`wake_poll_key`): only bit-only wakes (`wake_poll_tagged`, the
     /// timerfd/deadline tick, broadcasts) reach it. Its bits then need no
