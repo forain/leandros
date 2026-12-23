@@ -116,7 +116,8 @@ pub static GVT: AtomicU64 = AtomicU64::new(0);
 pub static BALANCE_DUE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Ticks in a row that found no pick since the tick before, and the CPUs (one bit each) where that has
 /// lasted `HELD_TICKS` with tasks queued: something there runs with preemption off, for example the
-/// holder of a disk lock whose device does not answer, or a long section under a spin lock.
+/// holder of a disk lock whose device does not answer. Only sections that still take the timer tick are
+/// seen: a CPU that keeps interrupts masked throughout counts nothing here and is not marked.
 static NO_PICK_TICKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static HELD_CPUS: AtomicU64 = AtomicU64::new(0);
 const HELD_TICKS: u32 = 2;
@@ -551,6 +552,10 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
     if (0..n).any(|c| MISPLACED[c].load(Ordering::SeqCst)) { ANY_MISPLACED.store(true, Ordering::SeqCst); }
     moved
 }
+
+/// CPU `c` cannot switch at the moment (`HELD_CPUS`): a task queued there would wait. A hint, no lock.
+#[inline]
+pub fn is_held(c: usize) -> bool { HELD_CPUS.load(Ordering::Relaxed) & (1 << c) != 0 }
 
 /// Timer tick of CPU `me` with no pick since the tick before (atomics only: interrupt context).
 #[cold]

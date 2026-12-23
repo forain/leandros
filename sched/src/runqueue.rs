@@ -506,7 +506,8 @@ impl RunQueue {
 
     /// CPU to queue a woken task on: its home CPU if that is idle with an
     /// empty queue; else an idle CPU with an empty queue, preferring one
-    /// whose whole core is idle (SMT, as `wake_up_an_idle_cpu`); else home.
+    /// whose whole core is idle (SMT, as `wake_up_an_idle_cpu`); else home,
+    /// or the least loaded CPU while home cannot switch (`cpuq::is_held`).
     /// Lock-free peeks.
     fn select_cpu(home: usize, aff: u64) -> usize {
         let n = crate::active_cpus();
@@ -521,18 +522,21 @@ impl RunQueue {
             if crate::core_idle_except(c) { return c; }
             if fallback.is_none() { fallback = Some(c); }
         }
-        fallback.unwrap_or(home)
+        fallback.unwrap_or_else(|| if crate::cpuq::is_held(home) { Self::least_loaded(aff) } else { home })
     }
 
     /// Least-loaded CPU (queued + running) for a new task; ties → lowest.
+    /// A CPU that cannot switch (`cpuq::is_held`) is taken only when no other
+    /// is allowed: the others empty its queue, so it looks the least loaded.
     fn least_loaded(aff: u64) -> usize {
         let n = crate::active_cpus();
-        let mut best = (u32::MAX, 0usize);
+        let mut best = ((true, u32::MAX), 0usize);
         for c in 0..n {
             if !crate::slot::mask_allows(aff, c) { continue; }
             let load = crate::cpuq::NR_QUEUED[c].load(Ordering::Relaxed)
                 + (crate::cpuq::CURR[c].load(Ordering::Relaxed) != 0) as u32;
-            if load < best.0 { best = (load, c); }
+            let key = (crate::cpuq::is_held(c), load);
+            if key < best.0 { best = (key, c); }
         }
         best.1
     }
