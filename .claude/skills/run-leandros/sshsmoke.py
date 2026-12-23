@@ -878,7 +878,8 @@ def sshdcfg(ssh, user, pw, tmp):
         for name, line, good in (
                 ("unknown", "AlowUsers x", False), ("authenticationmethods", "AuthenticationMethods publickey,password", False),
                 ("chroot", "ChrootDirectory /srv", False), ("include", "Include /etc/ssh/sshd_conf*", False), ("include_of_nothing", "Include /etc/ssh/no-such-dir/*.conf", True),
-                ("in_match", "Match all\n  PermitTTY no", False), ("harmless", "X11Forwarding no\nUsePAM yes", True)):
+                ("in_match", "Match all\n  PermitTTY no", False), ("grace_time", "LoginGraceTime=2m", True),
+                ("limits_keep_default", "LoginGraceTime soon\nMaxAuthTries many\nMaxStartups x:y", True), ("harmless", "X11Forwarding no\nUsePAM yes", True)):
             rc, out, err = sudo_sh(ssh, user, pw, write_cmd("/tmp/sshdcfg-kw.conf", line) + f"; {SSHD2_BIN} -t -f /tmp/sshdcfg-kw.conf")
             step(f"cfg_keyword_{name}", rc == 0 if good else (rc == 1 and "line " in out + err), f"rc={rc} err={(out + err).strip()[-120:]!r}")
         # A restriction that cannot be enforced refuses logins; the server keeps running and counts a changed file.

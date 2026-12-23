@@ -28,6 +28,30 @@ pub fn split_keyword(line: &str) -> (String, &str) {
     (line[..end].to_ascii_lowercase(), rest.strip_prefix('=').unwrap_or(rest).trim())
 }
 
+/// A time as OpenSSH writes it: seconds, or numbers with the units s, m, h, d and w (`90`, `2m`,
+/// `1h30m`). `None` when it is not one.
+pub fn time_secs(val: &str) -> Option<u64> {
+    let (mut total, mut num) = (0u64, None::<u64>);
+    for c in val.chars() {
+        if let Some(d) = c.to_digit(10) {
+            num = Some(num.unwrap_or(0).checked_mul(10)?.checked_add(d.into())?);
+            continue;
+        }
+        let unit = match c.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 7 * 86400,
+            _ => return None,
+        };
+        total = total.checked_add(num.take()?.checked_mul(unit)?)?;
+    }
+    let total = total.checked_add(num.unwrap_or(0))?;
+    // OpenSSH keeps it in an int.
+    (!val.is_empty() && total <= i32::MAX as u64).then_some(total)
+}
+
 /// The words of a value; double quotes group, an unquoted word that starts with `#` ends the line.
 pub fn words(val: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -226,6 +250,17 @@ mod tests {
     fn ok(r: &Rules, user: &str, groups: &[&str], ip: &str) -> bool {
         let g: Vec<String> = groups.iter().map(|s| s.to_string()).collect();
         r.check(user, &g, ip.parse().unwrap()).is_ok()
+    }
+
+    #[test]
+    fn times_have_units() {
+        for (v, want) in [("0", 0), ("120", 120), ("90s", 90), ("2m", 120), ("2M", 120), ("1h30m", 5400), ("1m30", 90), ("1w", 604800)] {
+            assert_eq!(time_secs(v), Some(want), "{v}");
+        }
+        for v in ["", "m", "2x", "-1", "1 m", "2mm", "99999999999999999999", "4000w"] {
+            assert_eq!(time_secs(v), None, "{v}");
+        }
+        assert_eq!(split_keyword("LoginGraceTime=2m"), ("logingracetime".to_string(), "2m"));
     }
 
     #[test]

@@ -322,8 +322,7 @@ fn apply_kw(cfg: &mut Config, key: &str, val: &str) -> Result<bool, String> {
             cfg.max_auth_tries = val.parse().map_err(|_| err(format!("bad MaxAuthTries {val}")))?
         }
         "logingracetime" => {
-            cfg.login_grace_secs =
-                val.trim_end_matches('s').parse().map_err(|_| err(format!("bad LoginGraceTime {val}")))?
+            cfg.login_grace_secs = access::time_secs(val).ok_or_else(|| err(format!("bad LoginGraceTime {val}")))?
         }
         "maxstartups" => {
             let n: Vec<usize> = val.split(':').filter_map(|p| p.parse().ok()).collect();
@@ -415,6 +414,10 @@ const GLOBAL_KEYWORDS: &[&str] = &[
 /// Restrictions whose value may be wrong: that refuses logins, it does not stop the server.
 const REFUSING: &[&str] = &["allowusers", "denyusers", "allowgroups", "denygroups", "disableforwarding"];
 
+/// Limits with a safe default: a value that cannot be read is reported and the default stays. The
+/// server must not end over one, it may be the only way into the machine.
+const KEEP_DEFAULT: &[&str] = &["logingracetime", "maxauthtries", "maxstartups"];
+
 /// Collect the reasons, one after the other.
 fn refuse(to: &mut Option<String>, why: String) {
     match to {
@@ -471,6 +474,7 @@ fn parse_config(text: &str, cfg: &mut Config) -> Result<(), String> {
                 Err(m) => refuse(&mut cfg.refuse, err(m)),
             },
             Err(m) if REFUSING.contains(&key.as_str()) => refuse(&mut cfg.refuse, err(m)),
+            Err(m) if KEEP_DEFAULT.contains(&key.as_str()) => log(&format!("config line {}: {m}, ignored", n + 1)),
             Err(m) => return Err(err(m)),
         }
     }
