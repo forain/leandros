@@ -450,17 +450,47 @@ impl MemFs {
     /// A write that finds no memory waits for the OOM killer with NO lock held (the inode `io` lock is a spin
     /// RwLock: sleeping under it would park the holder behind its own spinners). Bounded to ~5 s; a fatal
     /// signal or no victim gives up with ENOMEM. `write_once` leaves no reservation behind on failure.
+    ///
+    /// Nor is a page of the source brought in under that lock (it may be a mapped file whose filesystem sleeps): when
+    /// `write_once` stops at an absent page, the next bytes go through a buffer on the stack, filled with no lock held.
+    /// That is always progress, however often the page leaves again. The callers prefault the source, so it is rare; only
+    /// then can another write of the file come in between. The same holds for a page that another task is filling and does
+    /// not finish at once (EAGAIN of `write_once`): the wait for it is here, with no lock held.
     fn write_at(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
         let mut w = fscore::kstore::OomWait::new();
+        let mut done = 0usize;
+        let mut at = off;
+        // Returned offset: such that offset + count is the end of what was written last.
+        let ret = |done: usize, at: u64| Ok((done, at.wrapping_sub(done as u64)));
         loop {
-            match self.write_once(ino, off, src, len, cx, append) {
-                Err(e) if e == ENOMEM && w.again() => {}
-                r => return r,
+            // SAFETY: `done <= len`.
+            let (n, want) = match self.write_once(ino, at, unsafe { src.add(done) }, len - done, cx, append) {
+                Ok((n, o, want)) => { at = o + n as u64; done += n; (n, want) }
+                Err(e) if e == ENOMEM && done == 0 && w.again() => continue,
+                Err(e) if e == EAGAIN && !KSTORE.fatal() => { KSTORE.wait(); continue; }
+                Err(e) if e == EFAULT => (0, 1),
+                Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
+            };
+            if n == want || done == len { return ret(done, at); } // all, or cut at the size limit
+            let mut b = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+            let p = b.as_mut_ptr() as *mut u8;
+            let k = (len - done).min(4096);
+            let k = k - KSTORE.copy_from(p, unsafe { src.add(done) }, k);
+            if k == 0 { return if done > 0 { ret(done, at) } else { Err(EFAULT) }; }
+            loop {
+                match self.write_once(ino, at, p, k, cx, append) {
+                    Ok((n, o, _)) => { at = o + n as u64; done += n; if n < k || done == len { return ret(done, at); } break; }
+                    Err(e) if e == ENOMEM && done == 0 && w.again() => {}
+                    Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                    Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
+                }
             }
         }
     }
 
-    fn write_once(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
+    /// One write under the inode's `io` lock: (bytes that landed, where, bytes that fit under the size limit). Fewer than fit:
+    /// the source has an absent page there, or memory ran out.
+    fn write_once(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64, usize)> {
         self.rw()?;
         let io = self.io_of(ino)?;
         let _io = io.write();
@@ -473,7 +503,7 @@ impl MemFs {
             if ino.0 >= KEY_LIMIT { return Err(EIO); }
             let old = n.attr.size;
             let off = if append { old } else { off };
-            if len == 0 { return Ok((0, off)); }
+            if len == 0 { return Ok((0, off, 0)); }
             let end = off.checked_add(len as u64).filter(|&e| e <= i64::MAX as u64).ok_or(EFBIG)?;
             if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 || (n.seals & SEAL_GROW != 0 && end > old) { return Err(EPERM); }
             let (p0, p1) = (off / PG, (end - 1) / PG);
@@ -488,6 +518,7 @@ impl MemFs {
         let fm = match self.fm() { Some(f) => f, None => { self.st.lock().uncharge_ranges(ino.0, &newly); return Err(EIO); } };
         let r = filemap::write(&fm, ino, cx, old, off, src, len);
         let done = if r > 0 { r as u64 } else { 0 };
+        let mut rolled_back = false;
         let mut s = self.st.lock();
         // Give back the pages past what landed.
         let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
@@ -503,19 +534,34 @@ impl MemFs {
             if r > 0 {
                 if off + done > n.attr.size { n.attr.size = off + done; }
                 n.attr.mtime_ns = t; n.attr.ctime_ns = t;
-            } else if append && n.attr.size == off + len as u64 {
-                n.attr.size = old; // the reserved tail never landed
+            }
+            if append && done < len as u64 && n.attr.size == off + len as u64 {
+                n.attr.size = old.max(off + done); // the rest of the reserved tail never landed
+                rolled_back = true;
             }
         }
         drop(s);
+        // A reader may have told the cache the reserved size meanwhile, and cached zero pages there.
+        if rolled_back { filemap::truncate(&fm, ino, old.max(off + done)); }
         if reaped { self.drop_keys(&[ino.0]); } // never leave pages cached under a reaped inode's key
         if r < 0 { return Err(Errno((-r) as i32)); }
-        Ok((r as usize, off))
+        Ok((r as usize, off, len))
     }
 
     /// Drop the whole pages of `[off, off+len)` (and zero the partial edges that hold data). The
-    /// caller (the kernel) drops the range from every mapping afterwards.
+    /// caller (the kernel) drops the range from every mapping afterwards. Waits as `write_at` does: with no lock held,
+    /// then from the start (what was zeroed already stays zero).
     fn punch(&self, ino: Ino, off: u64, len: u64) -> R<()> {
+        let mut w = fscore::kstore::OomWait::new();
+        loop {
+            match self.punch_once(ino, off, len) {
+                Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                Err(e) if e == ENOMEM && w.again() => {}
+                r => return r,
+            }
+        }
+    }
+    fn punch_once(&self, ino: Ino, off: u64, len: u64) -> R<()> {
         let io = self.io_of(ino)?;
         let _io = io.write();
         let end = off.saturating_add(len);
@@ -543,7 +589,8 @@ impl MemFs {
             while done < l {
                 let n = (l - done).min(4096);
                 let r = filemap::write(&fm, ino, &cx, size, o + done, zeros.as_ptr(), n as usize);
-                if r <= 0 { break; }
+                if r < 0 { return Err(Errno((-r) as i32)); }
+                if r == 0 { return Err(EIO); }
                 done += r as u64;
             }
         }
@@ -971,6 +1018,7 @@ impl AddressSpaceOps for MemFs {
     /// A cache miss: holes and never-written pages read as zeros (the caller zero-fills).
     fn read_run(&self, _ino: Ino, _off: u64, _buf: &mut [u8]) -> R<usize> { Ok(0) }
     fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Ok(0) }
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.size_and_reg(ino).map(|x| x.0)) }
 }
 
 // ── mounts ──────────────────────────────────────────────────────────────────────────────────
@@ -1109,11 +1157,14 @@ pub fn sb_busy(sb: u32) -> bool {
 fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().find(|m| m.prefix == prefix).cloned() }
 
 /// `MS_REMOUNT` of the memfs at `prefix`: `ro`/`nodev` and the `size=`/`nr_inodes=` of `data`.
-/// 0 or -errno: EBUSY going read-only with writers open, EINVAL for a limit below current use.
+/// 0 or -errno: EBUSY going read-only with a file open for writing or mapped shared and writable, EINVAL for a limit below current use.
 pub fn remount(prefix: &str, ro: bool, nodev: Option<bool>, data: &str) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let opts = if data.is_empty() { None } else { match parse_opts(data) { Ok(o) => Some(o), Err(e) => return e.neg() as isize } };
-    if ro && !m.fs.ro.load(Ordering::Relaxed) && m.serve.open_writers() > 0 { return -16; }
+    if ro && !m.fs.ro.load(Ordering::Relaxed) {
+        if m.serve.open_writers() > 0 { return -16; }
+        if fscore::fast::key_range_of_port(m.port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+    }
     if let Some(o) = &opts { if let Err(e) = m.fs.reconfigure_opts(o) { return e.neg() as isize; } }
     m.fs.ro.store(ro, Ordering::Relaxed);
     if let Some(nd) = nodev { m.serve.nodev.store(nd, Ordering::Relaxed); }

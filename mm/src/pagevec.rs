@@ -279,6 +279,19 @@ impl Index<usize> for PageVec {
     }
 }
 
+impl PageVec {
+    /// Store `v` at `lo..`, a range [`try_prepare`](Self::try_prepare) made room for.
+    pub fn set_frames(&mut self, lo: usize, v: &[usize]) {
+        let mut done = 0;
+        while done < v.len() {
+            let (ci, j) = ((lo + done) / CHUNK, (lo + done) % CHUNK);
+            let take = (CHUNK - j).min(v.len() - done);
+            self.chunks[ci][j..j + take].copy_from_slice(&v[done..done + take]);
+            done += take;
+        }
+    }
+}
+
 impl IndexMut<usize> for PageVec {
     /// Grows the slot's chunk up to the slot on first write (Vec growth
     /// within a chunk, capped at CHUNK slots).

@@ -366,7 +366,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
+        let mut walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -617,16 +617,18 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
-        let (mut protected, mut zapped) = (false, false);
+        let (mut protected, mut zaps) = (false, 0u32);
         let mut rq = loop {
             let rq = super::lock_rq_room(1);
             use crate::aswalk::{Kind, FORKS_REDONE};
             let protect = !protected && walks.missed(Kind::Protect);
-            let zap = !zapped && walks.missed(Kind::Zap);
+            let zap = zaps < 8 && walks.missed(Kind::Zap);
             if !(protect || zap) { break rq; }
             // A write-back or a truncate went through all processes while this child was in none of them. Do to the
-            // whole child what the walk did to its pages; after that no walk of that kind has anything to do in it.
+            // whole child what the walk did to its pages. After that no write-back has anything to do in it; a truncate
+            // begun since can have left private copies past a newer end, so that one is looked for again (bounded).
             drop(rq);
+            if zap { walks.renew(Kind::Zap); }
             if let Some(a) = child.address_space.as_ref() {
                 // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
                 let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
@@ -634,7 +636,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 if zap { a.zap_all_refaultable(); }
             }
             protected |= protect;
-            zapped |= zap;
+            zaps += zap as u32;
             if protect { FORKS_REDONE[Kind::Protect as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
             if zap { FORKS_REDONE[Kind::Zap as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
         };

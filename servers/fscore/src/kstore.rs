@@ -16,6 +16,7 @@ impl PageStore for KStore {
     fn file_size(&self, key: u64) -> Option<u64> { pc::file_size(key) }
     fn set_size(&self, key: u64, size: u64) { pc::set_size(key, size) }
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
+        if mm::failinj::fail(mm::failinj::PGBUSY) { return Run::Busy; }
         match pc::pin_run(key, pg, out) { pc::Run::Hit(n) => Run::Hit(n), pc::Run::Miss => Run::Miss, pc::Run::Busy => Run::Busy }
     }
     fn pins_cheap(&self) -> bool { mm::pageref::array_on() }
@@ -51,21 +52,12 @@ impl PageStore for KStore {
     fn truncate(&self, key: u64, size: u64) { pc::truncate(key, size) }
     fn extend(&self, key: u64, from: u64, upto: u64) { pc::extend(key, from, upto) }
     fn note_size(&self, key: u64, size: u64) { pc::note_size(key, size) }
+    fn shrink_seq(&self, key: u64) -> u32 { pc::shrink_seq(key) }
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::set_size_if(key, size, seq) }
+    fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::note_grown_if(key, size, seq) }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) {
-        let mut pins: Vec<pc::Pinned> = Vec::new();
-        pc::wt_pin(key, pos, src.len(), &mut pins);
-        for p in &pins {
-            let pstart = p.pgoff * PG as u64;
-            let lo = pos.max(pstart);
-            let hi = (pos + src.len() as u64).min(pstart + PG as u64);
-            if hi <= lo { continue; }
-            // SAFETY: the frame is pinned; the range lies inside it.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize),
-                    (mm::phys_to_virt(p.phys) + (lo - pstart) as usize) as *mut u8, (hi - lo) as usize);
-            }
-        }
-        pc::wt_done(pos, src.len(), &pins);
+        // SAFETY: the source lies inside `src`, the frame is pinned.
+        pc::wt_update(key, pos, src.len(), |at, dst, n| unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add(at), dst, n) });
     }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::mark_dirty(key, pg, phys) }
     fn write_copy(&self, key: u64, pg: u64, poff: usize, src: &[u8]) -> Option<bool> { Some(pc::write_copy(key, pg, poff, src)) }
@@ -79,6 +71,7 @@ impl PageStore for KStore {
         let mut n = 0usize;
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
+    fn mapped_writable(&self, lo: u64, hi: u64) -> bool { sched::shared_writable_in(lo, hi) }
     fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
     fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         let mut n = 0usize;
@@ -127,6 +120,9 @@ impl PageStore for KStore {
     }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         unsafe { sched::uaccess::copy_raw(dst, src, len) }
+    }
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        unsafe { sched::uaccess::copy_raw_nofault(dst, src, len) }
     }
     fn flush(&self, ptr: *mut u8, len: usize) { pc::clean_dcache(ptr as usize, len) }
     fn critical(&self, enter: bool) {

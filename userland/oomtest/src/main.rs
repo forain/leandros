@@ -2275,6 +2275,36 @@ fn case_failsites() -> u32 {
         off();
         match r { Ok(s) => println!("failsites: maps ok {s}"), Err(s) => { println!("failsites: FAIL maps: {s}"); bad.push("maps".into()); } }
     }
+    // defer: munmap frees pages that other threads' CPUs still have translations of, and there is no memory for the queue
+    // entry: it waits for the CPUs itself. Fires only where an acknowledgement is late (x86-64 with two CPUs or more).
+    {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let rel = std::sync::atomic::Ordering::Relaxed;
+        let n0 = fired();
+        let r = thread::scope(|s| {
+            for _ in 0..3 { s.spawn(|| while !stop.load(rel) { std::hint::spin_loop(); }); }
+            let run = || -> Result<(), String> {
+                if std::fs::write(P, "1+ defer").is_err() { return Err("cannot arm".into()); }
+                for i in 0..2000usize {
+                    let len = 32 * 4096;
+                    let m = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) } as *mut u8;
+                    if m as isize == -1 { return Err(format!("mmap errno {}", errno())); }
+                    for p in (0..len).step_by(4096) {
+                        let v = unsafe { m.add(p).read_volatile() };
+                        if v != 0 { return Err(format!("round {i}: a fresh page holds {v}")); }
+                        unsafe { m.add(p).write_volatile(0xA5); }
+                    }
+                    if unsafe { munmap(m as _, len) } != 0 { return Err(format!("munmap errno {}", errno())); }
+                }
+                Ok(())
+            };
+            let r = run();
+            stop.store(true, rel);
+            r
+        });
+        off();
+        match r { Ok(()) => println!("failsites: defer ok (fired {})", fired() - n0), Err(e) => { println!("failsites: FAIL defer: {e}"); bad.push("defer".into()); } }
+    }
     if bad.is_empty() { pass("failsites", format!("sites={:?}", st())) } else { fail("failsites", bad.join(" ")) }
 }
 

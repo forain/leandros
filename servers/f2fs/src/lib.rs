@@ -1093,7 +1093,7 @@ impl BlockCache {
         self.acct_pages = pages;
     }
 
-    /// Forget every clean, unpinned block (drop_caches 2, `/proc/f2fsdropcache`). Returns `(dropped, kept)`
+    /// Forget every clean, unpinned block (drop_caches 1 and 2, `/proc/f2fsdropcache`). Returns `(dropped, kept)`
     /// where kept counts the live pinned (dirty or writeback) slots.
     fn drop_clean(&mut self) -> (usize, usize) {
         let (mut dropped, mut kept) = (0usize, 0usize);
@@ -2181,7 +2181,7 @@ fn apply_pending_fd_closes(g: &mut MountsGuard) {
     }
 }
 
-/// drop_caches 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
+/// drop_caches 1 and 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
 /// mount-table lock held. Returns `(dropped, kept)`.
 fn drop_all_clean() -> (usize, usize) {
     let mut mounts = lock_mounts();
@@ -2192,7 +2192,9 @@ fn drop_all_clean() -> (usize, usize) {
 struct F2fsShrinker;
 impl mm::shrink::Shrinker for F2fsShrinker {
     fn name(&self) -> &'static str { "f2fs_cache" }
-    fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
+    // The block cache holds file data and node blocks. On Linux both are page cache (the inodes' and the node inode's
+    // mappings), which drop 1 empties; drop 2 without 1 keeps taking them so that names are looked up on the disk again.
+    fn levels(&self) -> u32 { mm::shrink::DROP_PAGECACHE | mm::shrink::DROP_SLAB }
     fn order(&self) -> u8 { 2 }
     fn count(&self) -> usize { 0 }
     fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
@@ -3233,23 +3235,14 @@ fn pc_write_through(port: u32, ino: u32, pos: u64, src: *const u8, done: usize,
     if done == 0 { return; }
     let key = page_cache_key(port, ino);
     if pos > old_size { mm::pagecache::extend(key, old_size, pos); }
-    let mut pins: alloc::vec::Vec<mm::pagecache::Pinned> = alloc::vec::Vec::new();
-    mm::pagecache::wt_pin(key, pos, done, &mut pins);
-    let ps = BLOCK_SIZE as u64;
-    for p in pins.iter() {
-        let pstart = p.pgoff * ps;
-        let lo = pos.max(pstart);
-        let hi = (pos + done as u64).min(pstart + ps);
-        if hi <= lo { continue; }
-        let d = (mm::phys_to_virt(p.phys) + (lo - pstart) as usize) as *mut u8;
-        let s = unsafe { src.add((lo - pos) as usize) };
+    mm::pagecache::wt_update(key, pos, done, |at, d, n| {
+        let s = unsafe { src.add(at) };
         // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
-        if s as usize == d as usize { continue; }
+        if s as usize == d as usize { return; }
         // The filesystem copied the same bytes from `src` a moment ago; a
         // fault now leaves the page as it was (the caller gets its count).
-        let _ = unsafe { sched::uaccess::copy_raw(d, s, (hi - lo) as usize) };
-    }
-    mm::pagecache::wt_done(pos, done, &pins);
+        let _ = unsafe { sched::uaccess::copy_raw(d, s, n) };
+    });
     if new_size != old_size { mm::pagecache::note_size(key, new_size); }
 }
 
@@ -8005,7 +7998,7 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         for &(a, b) in edges.iter() {
             let b = b.min(old_size);
             if b <= a { continue; }
-            // The cached bytes of the edge pages (`wt_pin` skips pages not cached).
+            // The cached bytes of the edge pages (`wt_update` skips pages not cached).
             pc_write_through(ms.port, ino, a, zeros.as_ptr(), (b - a) as usize, old_size, old_size);
         }
         if new_size != old_size {
@@ -9340,12 +9333,32 @@ const RO_QUIET_MS: u32 = 10;
 /// `f2fs_remount` does via `f2fs_sync_fs` + the umount checkpoint, so a volume
 /// left read-only (the root fs at shutdown) is clean even if it is never
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
-/// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
-/// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
+/// Returns 0, -22 (no f2fs volume behind `port`), -16 (a file is mapped shared and writable and `force` is not set, or a writer
+/// keeps dirtying pages; the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
 /// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
-/// Linux refuses whenever a file is open for writing or mapped shared and writable. We do not: a store that comes
-/// later than [`RO_QUIET_MS`] through such a mapping cannot be written, its fsync/msync reports EIO.
-pub fn remount_by_port(port: u32, ro: bool) -> isize {
+/// `force`: the mappings stay. Before the write-back `Serve` is told that the mount is read-only: from then on no clean page
+/// becomes writable (`ServeFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is
+/// a SIGBUS. The same holds for a mapping made after the check.
+/// Linux refuses also while a file is only open for writing. We do not (card f2fs-double-mount-leftovers).
+pub fn remount_by_port(port: u32, ro: bool, force: bool) -> isize {
+    let was_ro = match lock_mounts().iter().flatten().find(|m| m.port == port) { Some(m) => m.read_only, None => return -22 };
+    if ro && !was_ro {
+        if !force && fscore::fast::key_range_of_port(port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+        // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
+        // disturbed nobody. What gets dirty until the switch is left for the rounds below.
+        if !fsimpl::flush_all(port) { return -5; }
+        fsimpl::remounted(port, true);
+    }
+    let r = remount_locked(port, ro);
+    // Refused or failed: `Serve` follows what the volume is now.
+    if r != 0 {
+        let now = lock_mounts().iter().flatten().find(|m| m.port == port).map(|m| m.read_only);
+        if let Some(now) = now { fsimpl::remounted(port, now); }
+    }
+    r
+}
+
+fn remount_locked(port: u32, ro: bool) -> isize {
     let mut tries = 0;
     let mut mounts = loop {
         if ro && !fsimpl::flush_all(port) { return -5; }
@@ -9432,6 +9445,8 @@ pub fn shutdown_all() -> usize {
         let mut n = 0usize;
         for m in lock_mounts().iter().flatten() { if !m.read_only { ports[n] = m.port; n += 1; } }
         for &p in &ports[..n] {
+            // No page becomes writable any more: a store after the write-back is a SIGBUS.
+            fsimpl::remounted(p, true);
             if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
         }
     }

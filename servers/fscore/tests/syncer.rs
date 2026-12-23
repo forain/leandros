@@ -221,6 +221,12 @@ fn remount_ro_preparation_keeps_the_mount_writable_on_error() {
     assert_eq!(sv.prepare_ro_with(&st), Err(EBUSY), "a file open for writing");
     assert!(!sv.is_ro() && ram.probe.log.lock().is_empty());
     let (ram, sv, st) = serve_env();
+    st.mapped_rw.store(true, SeqCst);
+    assert_eq!(sv.prepare_ro_with(&st), Err(EBUSY), "a file mapped shared and writable, its descriptor closed");
+    assert!(!sv.is_ro() && ram.probe.log.lock().is_empty());
+    st.mapped_rw.store(false, SeqCst);
+    assert_eq!(sv.prepare_ro_with(&st), Ok(()), "unmapped");
+    let (ram, sv, st) = serve_env();
     ram.probe.sync_err.store(EIO.0, SeqCst);
     assert_eq!(sv.prepare_ro_with(&st), Err(EIO));
     assert!(!sv.is_ro());

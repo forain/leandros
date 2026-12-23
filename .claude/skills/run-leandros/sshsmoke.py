@@ -1219,7 +1219,7 @@ def sshdcfg(ssh, user, pw, tmp):
                 "trap '' HUP",
                 "rm -f /tmp/sshdcfg-ro-*",
                 "sleep 3",
-                "mount -o remount,ro /",
+                "mount -o remount,ro,ro_force /",  # a running system has files mapped for writing
                 "touch /etc/sshdcfg-ro-probe 2>/dev/null; echo $? > /tmp/sshdcfg-ro-probe",
                 "sleep 14",
                 f"grep '^{user}:' /etc/shadow | cut -d: -f2 | cut -c1-8 > /tmp/sshdcfg-ro-field",

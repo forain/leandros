@@ -38,9 +38,13 @@ pub const BLK_BATCH: usize = 14;
 pub const FDTAB: usize = 15;
 /// A copy from user memory with a lock held (`sched::uaccess::copy_raw_nofault`) meets an absent page.
 pub const UACCESS: usize = 16;
-pub const NSITES: usize = 17;
+/// A page of a cached file stays in the hands of another filler (a writer's `pin_run` finds it busy).
+pub const PGBUSY: usize = 17;
+/// The queue entry of frames whose TLB flush is not acknowledged yet (`vmm::free_after_flush`).
+pub const DEFER: usize = 18;
+pub const NSITES: usize = 19;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess", b"pgbusy", b"defer"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

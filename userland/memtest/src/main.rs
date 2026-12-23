@@ -48,6 +48,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == 0 { lazy_child(false); }
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
+        // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
+        if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' { return if test_fault_run_edges() { 0 } else { 1 }; }
         // `memtest leak`: only the per-death residual check.
         if *a == b'l' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'k' {
             if argc >= 3 { ALT_TRUE = *argv.add(2); }
@@ -95,6 +97,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             let mut f = 0;
             if !test_truncate_mapped_sigbus() { f += 1; }
             if !test_truncate_followups() { f += 1; }
+            if !test_fork_truncate_private_copy() { f += 1; }
             if !test_mremap_linux_semantics() { f += 1; }
             if !test_prot_none_moves_nothing_behind() { f += 1; }
             if !test_mprotect_hole() { f += 1; }
@@ -211,6 +214,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_munmap_frees_page_tables() { failures += 1; }
     if !test_truncate_mapped_sigbus() { failures += 1; }
     if !test_truncate_followups() { failures += 1; }
+    if !test_fork_truncate_private_copy() { failures += 1; }
     if !test_mremap_linux_semantics() { failures += 1; }
     if !test_private_alias_grow() { failures += 1; }
     if !test_sealed_memfd_grow() { failures += 1; }
@@ -2011,6 +2015,54 @@ unsafe fn test_pagecache_shared_across_processes() -> bool {
     report(name, ok)
 }
 
+/// Fault-around runs at their edges: a run across a page-table boundary (2 MiB), up to the end of the mapping, into pages
+/// already present and past pages with private copies; then a store after mprotect must copy, not write the page cache.
+unsafe fn test_fault_run_edges() -> bool {
+    let name = b"fault_run_edges\0";
+    const PAGES: usize = 96;
+    const HUGE: usize = 2 << 20;
+    const MAP_FIXED: i32 = 0x10;
+    const SEED: usize = 21;
+    let path = b"/root/.memtest-farun\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    // Every page into the page cache.
+    let w = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let area = mmap(core::ptr::null_mut(), 3 * HUGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if area as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let edge = (area as usize + HUGE + HUGE - 1) & !(HUGE - 1);
+    // `before` pages of the mapping lie below the 2 MiB boundary; the first touch is `first`.
+    for before in [1usize, 5, 15, 16, 17, 40] {
+        for first in [0usize, 1, 3] {
+            let at = (edge - before * PAGE) as *mut u8;
+            let p = mmap(at, PAGES * PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+            if p != at { chk(false, b"  fixed map failed\0"); continue; }
+            // A page in the middle of the first window is present already; the run must stop there and go on after it.
+            let _ = core::ptr::read_volatile(p.add((first + 7) * PAGE));
+            let _ = core::ptr::read_volatile(p.add(first * PAGE));
+            chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data across the boundary\0");
+            // Clean pages stay copy-on-write after mprotect.
+            chk(mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_WRITE) == 0, b"  mprotect failed\0");
+            for pg in [0usize, before - 1, before, before + 1, PAGES - 1] { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+            chk((0..PAGES).all(|pg| pc_page_ok(w, SEED, pg)), b"  a private store reached the page cache\0");
+            // Around private copies: drop everything but nothing of the copies' neighbours may be stale.
+            chk(madvise_raw(p, before * PAGE, MADV_DONTNEED) == 0, b"  madvise failed\0");
+            chk((0..before).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data after MADV_DONTNEED\0");
+            chk(core::ptr::read_volatile(p.add(before * PAGE)) == 0xEE, b"  a run replaced a private copy\0");
+            munmap(p, PAGES * PAGE);
+        }
+    }
+    munmap(area, 3 * HUGE);
+    munmap(w, PAGES * PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
 /// Writes to a shared clean page stay in the writer's mapping: another
 /// mapping, a fresh mapping, read(2) and a fork child's sibling all keep the
 /// file's bytes. A kernel store into a read-only mapping must not reach the
@@ -3595,6 +3647,59 @@ unsafe fn child_signal(f: impl FnOnce()) -> i32 {
     let pid = fork();
     if pid == 0 { f(); exit(0); }
     wait_status(pid) & 0x7f
+}
+
+/// A fork races an ftruncate of a file whose pages past the new end the parent has private copies of. Once both are done
+/// neither the parent nor the child may still have such a page: SIGBUS, and the copies below the new end stay.
+unsafe fn test_fork_truncate_private_copy() -> bool {
+    let name = b"fork_truncate_private_copy\0";
+    const PAGES: usize = 512;
+    const KEEP: usize = 8;
+    let path = b"/root/.memtest-forktrunc\0";
+    let fd = pc_make_file(path, KEEP, 9);
+    if fd < 0 { return report(name, false); }
+    let flags = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u32;
+    if flags as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let (go, done) = (flags, flags.add(1));
+    let (mut kept, mut lost, mut broken) = (0usize, 0usize, false);
+    for round in 0..200usize {
+        if syscall2(SYS_FTRUNCATE_NR, fd as usize, PAGES * PAGE) != 0 { broken = true; break; }
+        let p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+        if p as isize == -1 { broken = true; break; }
+        for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xC0); }
+        core::ptr::write_volatile(go, 0);
+        core::ptr::write_volatile(done, 0);
+        let cutter = fork();
+        if cutter == 0 {
+            while core::ptr::read_volatile(go) == 0 { core::hint::spin_loop(); }
+            for _ in 0..round * 200 { core::hint::spin_loop(); } // move the truncate through the fork
+            let ok = syscall2(SYS_FTRUNCATE_NR, fd as usize, KEEP * PAGE) == 0;
+            core::ptr::write_volatile(done, 1);
+            exit(if ok { 0 } else { 1 });
+        }
+        if cutter < 0 { broken = true; munmap(p as _, PAGES * PAGE); break; }
+        core::ptr::write_volatile(go, 1);
+        let child = fork();
+        if child == 0 {
+            while core::ptr::read_volatile(done) == 0 { core::hint::spin_loop(); }
+            if (0..KEEP).any(|pg| core::ptr::read_volatile(p.add(pg * PAGE)) != 0xC0) { exit(2); }
+            let _ = core::ptr::read_volatile(p.add((KEEP + round % (PAGES - KEEP)) * PAGE));
+            exit(0); // the copy past the end is still there
+        }
+        let st = wait_status(child);
+        if child < 0 || wait_status(cutter) != 0 { broken = true; }
+        if st & 0x7f != 7 { if st == 0 { kept += 1; } else { lost += 1; } }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add((PAGES - 1) * PAGE)); }) != 7 { kept += 1; }
+        munmap(p as _, PAGES * PAGE);
+        if broken { break; }
+    }
+    if broken { puts(b"  setup failed\0".as_ptr()); }
+    if kept != 0 { puts(b"  a private copy past the new end survived\0".as_ptr()); }
+    if lost != 0 { puts(b"  a private copy below the new end was lost\0".as_ptr()); }
+    munmap(flags as _, PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, !broken && kept == 0 && lost == 0)
 }
 
 #[cfg(target_arch = "x86_64")] const SYS_SETUID_NR: usize = 105;

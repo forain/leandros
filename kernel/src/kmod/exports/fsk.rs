@@ -41,6 +41,9 @@ extern "C" fn ks_abort_fill(key: u64, tok: u32, pg: u64, n: usize) { KSTORE.abor
 extern "C" fn ks_truncate(key: u64, size: u64) { KSTORE.truncate(key, size) }
 extern "C" fn ks_extend(key: u64, from: u64, upto: u64) { KSTORE.extend(key, from, upto) }
 extern "C" fn ks_note_size(key: u64, size: u64) { KSTORE.note_size(key, size) }
+extern "C" fn ks_shrink_seq(key: u64) -> u32 { KSTORE.shrink_seq(key) }
+extern "C" fn ks_set_size_if(key: u64, size: u64, seq: u32) -> u32 { KSTORE.set_size_if(key, size, seq) as u32 }
+extern "C" fn ks_note_grown_if(key: u64, size: u64, seq: u32) -> u32 { KSTORE.note_grown_if(key, size, seq) as u32 }
 extern "C" fn ks_update_cached(key: u64, pos: u64, src: *const u8, len: usize) {
     if len != 0 { KSTORE.update_cached(key, pos, unsafe { core::slice::from_raw_parts(src, len) }) }
 }
@@ -100,6 +103,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     invalidate_clean_range: ks_invalidate_clean_range, dirty_limit: ks_dirty_limit, drop_file: ks_drop_file, wait: ks_wait,
     copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall, fatal: ks_fatal,
     wb_epoch: ks_wb_epoch, take_dirty_from: ks_take_dirty_from,
+    shrink_seq: ks_shrink_seq, set_size_if: ks_set_size_if, note_grown_if: ks_note_grown_if,
 };
 
 #[no_mangle]

@@ -28,6 +28,7 @@ mod orphanreuse;
 mod ostree;
 mod trunc;
 mod umountbusy;
+mod romap;
 mod umlazy;
 mod umlazy2;
 mod wberr;
@@ -59,6 +60,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 let mut v = 30u64;
                 if argc >= 4 { v = 0; for &c in arg(argv, 3) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } }
                 return umdl::umspin(dir, v);
+            }
+            b"umdirty" | b"umcheck" => {
+                let num = |i: usize, d: u64| if argc > i as i32 { arg(argv, i).iter().filter(|c| c.is_ascii_digit()).fold(0u64, |a, &c| a * 10 + (c - b'0') as u64) } else { d };
+                return if arg(argv, 1) == b"umdirty" { umdl::umdirty(dir, num(3, 0), num(4, 60)) } else { umdl::umcheck(dir, num(3, 0), num(4, 0)) };
             }
             b"fsyncbench" => {
                 let n = if argc >= 4 {
@@ -116,6 +121,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return stress::stress(dir, n(3, 60), n(4, 8));
             }
             b"umountbusy" => return umountbusy::umountbusy(dir),
+            b"romap" => return romap::romap(dir),
             b"umlazy" => return umlazy::umlazy(dir),
             b"umlazydl" => return umlazy2::umlazydl(dir),
             b"umlazysync" => return umlazy2::umlazysync(dir),

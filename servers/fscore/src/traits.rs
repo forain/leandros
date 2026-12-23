@@ -264,6 +264,10 @@ pub trait AddressSpaceOps {
     /// pages asks `killed` meanwhile and answers EAGAIN, which leaves the pages dirty.
     fn writepages_killable(&self, ino: Ino, pages: &[DirtyPage], _killed: &dyn Fn() -> bool) -> R<()> { self.writepages(ino, pages) }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
+    /// The size of regular file `ino` now (not a cached copy that a truncate may have made stale). The page cache asks when
+    /// its own size and a reader's disagree. No lock is held by the caller. None (the default): the filesystem cannot tell,
+    /// the reader's size is taken.
+    fn cur_size(&self, _ino: Ino) -> Option<R<u64>> { None }
     /// This filesystem wants [`page_mkwrite`](Self::page_mkwrite) before a clean page of a shared mapping becomes
     /// writable (default no: the page is dirtied at once, as before).
     fn wants_page_mkwrite(&self) -> bool { false }
