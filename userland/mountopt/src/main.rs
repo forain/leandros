@@ -206,6 +206,8 @@ fn own_ro(t: &mut T) {
     let e = |p: String| fs::write(p, "y").err().map(errno_of);
     let r = (e(format!("{a}/x")), e(format!("{a}/new")), fs::remove_file(format!("{a}/x")).err().map(errno_of));
     t.check("mo_own_ro_enforced", r == (Some(30), Some(30), Some(30)), r);
+    let r = std::os::unix::net::UnixListener::bind(format!("{a}/sock")).err().map(errno_of);
+    t.check("mo_own_ro_bind_socket", r == Some(30), r);
     t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
     t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
     t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
@@ -234,6 +236,9 @@ fn nosymfollow(t: &mut T) {
         let w = ["ld/", "ld/.", "ld/../dir/f", "ld/../dir"].map(|n| fs::metadata(p(n)).err().map(errno_of));
         t.check(&format!("mo_nosymfollow_{kind}_eloop_walk"), w == [Some(40); 4] && fs::metadata(p("dir/../dir/")).is_ok(), w);
         let r = (fs::read_link(p("lf")).is_ok(), fs::symlink_metadata(p("lf")).is_ok(), at("dir/f"));
+        let s = |n: &str| std::os::unix::net::UnixListener::bind(p(n)).err().map(errno_of);
+        let q = (s("ld/sock"), s("dir/sock"), std::os::unix::net::UnixStream::connect(p("ld/sock")).err().map(errno_of));
+        t.check(&format!("mo_nosymfollow_{kind}_socket"), q == (Some(40), None, Some(40)), q);
         t.check(&format!("mo_nosymfollow_{kind}_others"), r == (true, true, None), r);
         t.check(&format!("mo_nosymfollow_{kind}_undone"), remount_bind(&a, 0) == 0 && at("ld/f").is_none(), at("ld/f"));
         um(&a);

@@ -18434,11 +18434,27 @@ fn unix_tmp_links(path: &[u8], follow: bool, on: Option<(u32, u8)>) -> Result<(V
     if r == strip_trailing_slash(path) { Ok((r, on)) } else { redirect_mount(r) }
 }
 
+/// The flags that are the mount's own, for the socket path `path` in the mount `on`: links on a nosymfollow mount are ELOOP, and
+/// for `VFS_MKNOD` a mount that alone is read-only is EROFS.
+fn unix_own_flags(tag: u64, path: &[u8], follow: bool, on: Option<(u32, u8)>) -> Result<(), i32> {
+    // (In a mount namespace the kernel has followed the links.)
+    if sched::current_mntns() != 0 { return Ok(()); }
+    match on {
+        Some((id, fl)) => match alias::source_of(id) {
+            Some(root) if fl & mnt::MNT_NOSYMFOLLOW != 0 => no_links_below(&root, path, follow),
+            _ => Ok(()),
+        },
+        None if own_flags() & 3 != 0 => { let mut m = Message::empty(); m.tag = tag; own_mount_check(&m, path, follow) }
+        None => Ok(()),
+    }
+}
+
 fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32, on: Option<(u32, u8)>) -> i32 {
     let (resolved, on) = match unix_tmp_links(path, false, on) {
         Ok(v)  => v,
         Err(e) => return e,
     };
+    if let Err(e) = unix_own_flags(VFS_MKNOD, &resolved, false, on) { return e; }
     let ro = on.map_or(false, |m| m.1 & mnt::MNT_RDONLY != 0);
     let rpath = &resolved[..];
     let tpath = match tmpfs_path(rpath) {
@@ -18653,6 +18669,7 @@ fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32, on: Option<(u32, u8)>)
         Ok(v)  => v,
         Err(e) => return e as i64,
     };
+    if let Err(e) = unix_own_flags(VFS_STAT, &resolved, true, on) { return e as i64; }
     let rpath = &resolved[..];
     let tpath = match tmpfs_path(rpath) {
         Some(p) => p,
