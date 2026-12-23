@@ -4003,7 +4003,10 @@ fn bo_fence(handle: u32, open_id: u32) -> Option<u64> {
 /// Attach `fence` to `handle`. False if the BO went away between validation and
 /// submission (a concurrent GEM_CLOSE), which is benign — a closed BO is one
 /// nothing can wait on.
-fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
+fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool { bo_update_fence(handle, open_id, |_| fence) }
+
+/// `bo_attach_fence` with the new fence made from the attached one.
+fn bo_update_fence(handle: u32, open_id: u32, new: impl Fn(u64) -> u64) -> bool {
     // Resolve handle → object under the handle map, then write the fence under
     // the object map. Never both at once (see `BO LIFETIME`). The fence lives on
     // the object because a submission fences the buffer, not the name for it.
@@ -4017,7 +4020,7 @@ fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
     };
     if let Some(obj) = obj {
         return match BLOB_OBJS.lock().get_mut(&obj) {
-            Some(o) => { o.last_fence = fence; true }
+            Some(o) => { o.last_fence = new(o.last_fence); true }
             None => false,
         };
     }
@@ -4026,7 +4029,7 @@ fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
     // The fence belongs to the object: an alias writes its primary's.
     let key = dumb_primary_key(&map, handle);
     match map.get_mut(&key) {
-        Some(b) => { b.last_fence = fence; true }
+        Some(b) => { b.last_fence = new(b.last_fence); true }
         None => false,
     }
 }
@@ -6006,7 +6009,9 @@ pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
 pub fn v3d_bo_unref(obj: u32) { if !blob_unref(obj, 0) { dumb_unref_by_obj(obj); } }
 
 /// Fence a BO by handle (`kapi_v3d_bo_fence`).
-pub fn v3d_bo_fence(handle: u32, open_id: u32, fence: u64) { bo_attach_fence(handle, open_id, fence); }
+/// Fences are attached after queueing, so of two submits at once the later one's may come first:
+/// the BO keeps the newer.
+pub fn v3d_bo_fence(handle: u32, open_id: u32, fence: u64) { bo_update_fence(handle, open_id, |old| old.max(fence)); }
 
 // ── DRM_IOCTL_V3D_SUBMIT_CPU: kernel-side access (parsing + byte work: crate::v3d_cpu) ───────────
 
