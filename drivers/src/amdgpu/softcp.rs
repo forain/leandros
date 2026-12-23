@@ -50,6 +50,11 @@
 //!     (4-aligned), addr hi, 32-bit seq; a 64-bit fence is a second FENCE packet at addr + 4.
 //!   * TRAP: header + `INT_CONTEXT` dword (:4238), 2 dwords. NOP: header with `COUNT [29:16]` further
 //!     dwords (`sdma_v5_2_ring_insert_nop`, sdma_v5_2.c:253; navi10_sdma_pkt_open.h:4452).
+//!   * WRITE linear (`sdma_v5_2_vm_write_pte`): header (WRITE, sub 0), dst lo/hi, `COUNT = dwords - 1`
+//!     (20 bits), then the data.
+//!   * POLL_REGMEM (`sdma_v5_2_ring_emit_pipeline_sync`): header with FUNC [30:28] and MEM_POLL bit 31, addr
+//!     lo/hi, reference, mask, interval/retry count; 6 dwords, FUNC as in WAIT_REG_MEM.
+//!   * TIMESTAMP GET (sub 1) and GET_GLOBAL (sub 2): header, addr lo (8-aligned)/hi; 3 dwords, stores 64 bits.
 //!
 //! Pure: the host tests in drivers/amdgpu-tests drive it over a sparse byte map.
 
@@ -296,8 +301,13 @@ pub const SDMA_OP_COPY: u32 = 1;
 pub const SDMA_OP_WRITE: u32 = 2;
 pub const SDMA_OP_FENCE: u32 = 5;
 pub const SDMA_OP_TRAP: u32 = 6;
+pub const SDMA_OP_POLL_REGMEM: u32 = 8;
 pub const SDMA_OP_CONST_FILL: u32 = 11;
+pub const SDMA_OP_TIMESTAMP: u32 = 13;
 pub const SDMA_SUBOP_COPY_LINEAR: u32 = 0;
+pub const SDMA_SUBOP_WRITE_LINEAR: u32 = 0;
+pub const SDMA_SUBOP_TIMESTAMP_GET: u32 = 1;
+pub const SDMA_SUBOP_TIMESTAMP_GET_GLOBAL: u32 = 2;
 
 /// `SDMA_PKT_COPY_LINEAR`: 7 dwords (`sdma_v5_2_emit_copy_buffer`), COUNT = bytes - 1.
 pub const SDMA_COPY_LINEAR_DW: u32 = 7;
@@ -355,6 +365,12 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
             SDMA_OP_CONST_FILL if sub == 0 => SDMA_CONST_FILL_DW,
             SDMA_OP_FENCE => SDMA_FENCE_DW,
             SDMA_OP_TRAP => SDMA_TRAP_DW,
+            SDMA_OP_WRITE if sub == SDMA_SUBOP_WRITE_LINEAR => {
+                if pc + 16 > end { bad!(pc, h); }
+                4 + (rd!(pc + 12) & 0xF_FFFF) + 1
+            }
+            SDMA_OP_POLL_REGMEM if sub == 0 => 6,
+            SDMA_OP_TIMESTAMP if matches!(sub, SDMA_SUBOP_TIMESTAMP_GET | SDMA_SUBOP_TIMESTAMP_GET_GLOBAL) => 3,
             _ => { mem.unknown(true, op | sub << 8); st.unknown += 1; bad!(pc, h) }
         };
         if pc + len as u64 * 4 > end { bad!(pc, h); }
@@ -384,7 +400,33 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
                 st.stores += 1;
                 st.fences += 1;
             }
-            _ => st.skipped += 1, // NOP, TRAP (the interrupt is the fence's business, not ours)
+            SDMA_OP_WRITE => {
+                let dst = rd!(pc + 4) as u64 | (rd!(pc + 8) as u64) << 32;
+                if dst & 3 != 0 { bad!(pc, h); }
+                for i in 0..(len - 4) as u64 {
+                    let v = rd!(pc + 16 + i * 4);
+                    let a = dst.wrapping_add(i * 4);
+                    if !mem.write32(a, v) { return Outcome::Fault { va: a, stats: st }; }
+                    st.stores += 1;
+                }
+            }
+            SDMA_OP_POLL_REGMEM if h & (1 << 31) != 0 => {
+                let a = addr(rd!(pc + 4), rd!(pc + 8));
+                let (rf, mask) = (rd!(pc + 12), rd!(pc + 16));
+                let mut met = false;
+                for _ in 0..WAIT_POLLS {
+                    match cmp((h >> 28) & 7, rd!(a) & mask, rf) { Some(true) => { met = true; break } Some(false) => mem.relax(), None => bad!(pc, h) }
+                }
+                if !met { return Outcome::Timeout { va: pc, stats: st }; }
+            }
+            SDMA_OP_TIMESTAMP => {
+                let a = rd!(pc + 4) as u64 | (rd!(pc + 8) as u64) << 32;
+                if a & 7 != 0 { bad!(pc, h); }
+                let t = mem.timestamp();
+                if !mem.write64(a, t) { return Outcome::Fault { va: a, stats: st }; }
+                st.stores += 1;
+            }
+            _ => st.skipped += 1, // a register poll (HDP flush), NOP, TRAP (the interrupt is the fence's business, not ours)
         }
         pc += len as u64 * 4;
     }

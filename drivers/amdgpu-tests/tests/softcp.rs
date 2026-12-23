@@ -419,3 +419,30 @@ fn linux_sdma_v5_2_fence_with_interrupt_trap() {
     assert!(matches!(r, Outcome::Done(s) if s.fences == 1 && s.packets == 2), "{r:?}");
     assert_eq!(vm.r32(BUF), 0x99);
 }
+
+/// `sdma_v5_2_vm_write_pte` (WRITE linear, count - 1), `sdma_v5_2_ring_emit_pipeline_sync` (POLL_REGMEM on memory) and
+/// the TIMESTAMP packet.
+#[test]
+fn linux_sdma_v5_2_write_poll_timestamp() {
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let poll = |func: u32, mem: u32, r: u32, mask: u32| [SDMA_OP_POLL_REGMEM | func << 28 | mem << 31, BUF as u32, 0, r, mask, 0xFFF << 16 | 4];
+    let mut ib = vec![SDMA_OP_WRITE, BUF as u32, 0, 2, 0x11, 0x22, 0x33];
+    ib.extend(poll(3, 1, 0x11, 0xFFFF_FFFF));
+    ib.extend(poll(5, 1, 1, 0x10));
+    ib.extend(poll(3, 0, 0x55, 0xFFFF_FFFF)); // a register: nothing to wait for
+    ib.extend([sdma_hdr(SDMA_OP_TIMESTAMP, SDMA_SUBOP_TIMESTAMP_GET_GLOBAL, 0), BUF as u32 + 0x40, 0]);
+    assert!(srun(&mut vm, &ib).is_done());
+    assert_eq!([vm.r32(BUF), vm.r32(BUF + 4), vm.r32(BUF + 8), vm.r32(BUF + 12)], [0x11, 0x22, 0x33, 0]);
+    assert_eq!(vm.r64(BUF + 0x40), 0x1122_3344_5566_7788);
+
+    assert!(matches!(srun(&mut vm, &poll(3, 1, 0x99, 0xFFFF_FFFF)), Outcome::Timeout { va: IB, .. }));
+    assert_eq!(vm.relaxed, WAIT_POLLS);
+    assert!(matches!(srun(&mut vm, &poll(7, 1, 0x99, 0xFFFF_FFFF)), Outcome::Bad { .. }));
+    // data past the end of the IB, a cut header, misaligned destinations, an unmapped one
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, BUF as u32, 0, 0xF_FFFF, 1]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, BUF as u32]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, BUF as u32 + 2, 0, 0, 1]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[sdma_hdr(SDMA_OP_TIMESTAMP, 1, 0), BUF as u32 + 4, 0]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, 0x7000_0000, 0, 0, 1]), Outcome::Fault { va: 0x7000_0000, .. }));
+}
