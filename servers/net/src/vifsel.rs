@@ -36,6 +36,8 @@ pub(crate) struct Vif {
     pub rxsrc: VecDeque<Sid>,
     /// Tap/Tun: the tundev handle of the attached fd (`NO_TUN` = detached persistent).
     pub tun: u32,
+    /// Tap/Tun without an fd: persistent, and who may attach it again.
+    pub persist: Option<Owner>,
     /// rxq non-empty or a timer is due: poll this pass.
     pub pending: bool,
     /// Veth: the other end's sid (`NO_PEER` = none). The ends may live in different netns.
@@ -43,6 +45,12 @@ pub(crate) struct Vif {
     /// Veth: the bridge this end is enslaved to (`NO_PEER` = none). A port owns no stack.
     pub master: Sid,
 }
+
+/// Who may re-attach a persistent interface without CAP_NET_ADMIN; `u32::MAX`
+/// is nobody. Kept with the interface while it has no fd ([`Vif::persist`]), so
+/// it goes where the interface goes: a new name, another namespace, away.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Owner { pub uid: u32, pub gid: u32 }
 
 pub(crate) const NO_PEER: Sid = 255;
 pub(crate) const NO_TUN: u32 = u32::MAX;
@@ -112,7 +120,7 @@ mod tests {
 
     fn vif(up: bool, addrs: &[([u8; 4], u8)]) -> Vif {
         Vif { netns: 1, ifindex: 2, name: [0; 16], kind: VifKind::Lo, admin_up: up, mtu: 1500, mac: [0; 6],
-              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER }
+              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None }
     }
 
     #[test]
