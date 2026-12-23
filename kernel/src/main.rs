@@ -2061,6 +2061,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if let Some(ms) = cmdline_knob("panic.test").and_then(|v| v.parse::<usize>().ok()) {
         let _ = sched::spawn_with_arg(panic_test_thread, ms);
     }
+    if let Some(ms) = cmdline_knob("fault.test").and_then(|v| v.parse::<usize>().ok()) {
+        let _ = sched::spawn_with_arg(fault_test_thread, ms);
+    }
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
     #[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
     a64_its_init();
@@ -2503,9 +2506,6 @@ fn kfacil_init(hhdm_offset: u64) {
     let _ = hhdm_offset;
 }
 
-/// Board hook at the start of every fatal stop (panic, EL1 fault halt):
-/// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
-#[inline(always)]
 /// `panic.test=<ms>` (test knob): panic from a kernel thread after `ms`, to
 /// check the report reaches serial with other CPUs running and IRQs live.
 extern "C" fn panic_test_thread(ms: usize) -> ! {
@@ -2514,6 +2514,18 @@ extern "C" fn panic_test_thread(ms: usize) -> ! {
     panic!("panic.test: deliberate late panic");
 }
 
+/// `fault.test=<ms>` (test knob): like `panic.test`, but the thread takes a kernel fault that no handler can resolve: a
+/// store to the last page of the address space, which is never mapped. The report must be as complete as a panic's.
+extern "C" fn fault_test_thread(ms: usize) -> ! {
+    sched::kthread::msleep(ms as u64);
+    stoptest::arm();
+    serial_print_str("fault.test: deliberate kernel fault\n");
+    unsafe { core::ptr::write_volatile(0xffff_ffff_ffff_f000usize as *mut u64, 1); }
+    panic!("fault.test: the store went through");
+}
+
+/// Board hook at the start of every fatal stop (panic, fatal fault):
+/// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
 fn fatal_begin() {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
@@ -2525,41 +2537,210 @@ fn fatal_begin() {
 /// `panic.reset=<s>` (default 5; 0 = halt). Then spin.
 fn fatal_end() -> ! {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-    drivers::rpi_misc::panic_end();
+    if fatal_step(FatalStep::End) { drivers::rpi_misc::panic_end(); }
     loop { core::hint::spin_loop(); }
 }
 
-/// For arch fault paths that halt the machine (aarch64 EL1 faults): the same
-/// board reset policy as a panic. Call after the report is printed.
-#[no_mangle]
-pub extern "C" fn kernel_fatal_halt() -> ! {
-    fatal_begin();
-    fatal_end()
-}
+/// The CPU (+ 1) that reports the end of this kernel: the first one to panic or to take a fatal fault.
+static FATAL_CPU: AtomicUsize = AtomicUsize::new(0);
+/// How often that CPU came here: the report itself may fault.
+static FATAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    // Latch: a panic while panicking (or on a second CPU) prints a fixed
-    // string and halts; nothing below is re-entrant.
-    static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if PANICKING.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        serial_print_str("\n--- NESTED KERNEL PANIC ---\n");
-        loop { core::hint::spin_loop(); }
-    }
-    // Mask IRQs first: a timer IRQ on this CPU must not park it before the report is out.
+/// Mask interrupts (a timer IRQ must not park this CPU before the report is out) and claim the report. Returns how many
+/// claims this CPU made: 1 = go on, more = the report failed. Any other CPU is parked here (Linux: `panic_smp_self_stop`);
+/// it counts as stopped. Works on an exception stack and before the per-CPU block is set up.
+fn fatal_claim() -> usize {
     unsafe {
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!("cli", options(nomem, nostack));
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
-    fatal_begin();
+    #[cfg(target_arch = "x86_64")]
+    let me = unsafe { arch_x86_64::smp::arch_cpu_id_paranoid() } + 1;
+    #[cfg(target_arch = "aarch64")]
+    let me = unsafe { arch_aarch64::smp::arch_cpu_id() } + 1;
+    match FATAL_CPU.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
+        Err(owner) if owner != me => power::park_this_cpu(),
+        _ => FATAL_DEPTH.fetch_add(1, Ordering::AcqRel) + 1,
+    }
+}
+
+/// The parts of the way out, in their order. Each is begun once: when one of them faults, the nested run goes on with the
+/// next, so the other CPUs are stopped and the log is saved whatever fails before.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum FatalStep {
+    Board,
+    #[cfg(target_arch = "x86_64")]
+    Guest,
+    Screen, StopCpus, Console, Staging, Header, Report, NestedHeader, SaveLog,
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    End,
+}
+
+/// Is it this call that begins `step`? Only the claiming CPU asks.
+fn fatal_step(step: FatalStep) -> bool {
+    static BEGUN: AtomicUsize = AtomicUsize::new(0);
+    let bit = 1 << step as usize;
+    BEGUN.fetch_or(bit, Ordering::AcqRel) & bit == 0
+}
+
+/// The first report and its argument, for the nested run if it was not begun. Written by the claiming CPU, once.
+static FATAL_REPORT: AtomicUsize = AtomicUsize::new(0);
+static FATAL_CTX: AtomicUsize = AtomicUsize::new(0);
+
+fn fatal_first_report() {
+    let f = FATAL_REPORT.load(Ordering::Relaxed);
+    if f == 0 || !fatal_step(FatalStep::Report) { return; }
+    let f: extern "C" fn(*const ()) = unsafe { core::mem::transmute(f) };
+    stoptest::fault_here("report");
+    f(FATAL_CTX.load(Ordering::Relaxed) as *const ());
+}
+
+/// What a panic and a fatal fault do first: the board's watchdog, the guest state.
+fn fatal_stop() {
+    stoptest::fault_here("begin");
+    if fatal_step(FatalStep::Board) { fatal_begin(); }
     // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
     #[cfg(target_arch = "x86_64")]
-    {
+    if fatal_step(FatalStep::Guest) {
         arch_x86_64::kvm::svm::emergency_disable();
         arch_x86_64::pv_disable_self();
     }
+}
+
+/// Stop the other CPUs and take the screen: the console is this CPU's alone afterwards. Waits for no lock, allocates nothing.
+fn fatal_take_console() {
+    // Take the framebuffer back before printing anything. The console yields
+    // the scanout to a DRM master (drivers/src/framebuffer.rs), and nothing is
+    // going to give it back, so a panic during a graphical session would reach
+    // the serial line and nothing else. Two atomic stores, no locks — the
+    // panicking thread may already hold KERNEL_FB.
+    if fatal_step(FatalStep::Screen) { drivers::framebuffer::console_force_reclaim(); }
+    // Park the other CPUs so none can hold the slab or console lock the
+    // report (or the heap) needs. Bounded, allocation-free.
+    static MISSING: AtomicUsize = AtomicUsize::new(0);
+    if fatal_step(FatalStep::StopCpus) {
+        stoptest::go();
+        MISSING.store(power::panic_stop_other_cpus(), Ordering::Relaxed);
+    }
+    if fatal_step(FatalStep::Console) { console_after_stop(); }
+    if fatal_step(FatalStep::Staging) { console_staging_disable_and_drain(); }
+    if !fatal_step(FatalStep::Header) { return; }
+    stoptest::report();
+    serial_print_str("\n--- KERNEL PANIC ---\n");
+    let missing = MISSING.load(Ordering::Relaxed);
+    if missing != 0 {
+        // aarch64 only: the stop is an interrupt, and these have them masked outside every lock's wait loop. It stays
+        // pending and parks them as soon as they unmask.
+        serial_print_str("CPUs that did not stop (mask): ");
+        serial_print_hex(missing);
+        serial_print_str("\n");
+    }
+}
+
+/// The report is out: save the log, then the screen, then the board's reset policy.
+fn fatal_finish() -> ! {
+    serial_print_str("\n--------------------\n");
+    if fatal_step(FatalStep::SaveLog) { klog::flush_panic(); }
+    // Last on purpose: sending the text to a virtio-gpu host allocates, and a
+    // stopped CPU may hold the allocator. Serial and the log are complete here.
+    drivers::framebuffer::panic_present();
+    fatal_end()
+}
+
+/// Something on the way out failed. Do the parts that were not begun, up to saving the log, and go by the reset policy.
+/// `second` is the report of the fault that led here. Every part and every report is begun once, so this ends even if each
+/// of them fails.
+fn fatal_nested(second: Option<(extern "C" fn(*const ()), *const ())>) -> ! {
+    fatal_stop();
+    fatal_take_console();
+    fatal_first_report();
+    if let Some((report, ctx)) = second { report(ctx); }
+    if fatal_step(FatalStep::NestedHeader) { serial_print_str("\n--- NESTED KERNEL PANIC ---\n"); }
+    if fatal_step(FatalStep::SaveLog) { klog::flush_panic(); }
+    fatal_end()
+}
+
+/// Stack for the report of a fatal fault: the exception stacks (8 KiB on x86_64, 16 KiB on aarch64) are too small for the
+/// console and for writing the log, and the faulting task's own stack may be the thing that broke. One CPU gets here
+/// ([`fatal_claim`]). When the report faults, `ctx` of that fault lies on this stack: the second report runs below it.
+#[repr(C, align(16))]
+struct FatalStack(core::cell::UnsafeCell<[u8; 65536]>);
+unsafe impl Sync for FatalStack {}
+static FATAL_STACK: FatalStack = FatalStack(core::cell::UnsafeCell::new([0; 65536]));
+
+/// A CPU exception in the kernel that nothing can recover from: the same end as a panic. Stops the other CPUs (the faulting
+/// one may hold any lock, so they would only pile up behind it), has the architecture `report` what it knows about `ctx`
+/// (which stays valid: the stack it lies on is left alone), saves the log and resets or halts as a panic does.
+#[no_mangle]
+pub extern "C" fn kernel_fatal(report: extern "C" fn(*const ()), ctx: *const ()) -> ! {
+    let mut depth = fatal_claim();
+    let base = FATAL_STACK.0.get() as usize;
+    let mut top = base + core::mem::size_of::<FatalStack>();
+    if depth == 2 {
+        let sp: usize;
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        if (base..top).contains(&sp) {
+            // Too little left: from the top, without the second report.
+            if sp - base < 16384 { depth = 3; } else { top = sp & !15; }
+        }
+    }
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov rsp, {top}", "xor ebp, ebp", "call {f}", "ud2", top = in(reg) top, f = sym kernel_fatal_on_stack,
+                         in("rdi") report, in("rsi") ctx, in("rdx") depth, options(noreturn));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov sp, {top}", "mov x29, xzr", "mov x30, xzr", "b {f}", top = in(reg) top, f = sym kernel_fatal_on_stack,
+                         in("x0") report, in("x1") ctx, in("x2") depth, options(noreturn));
+    }
+}
+
+extern "C" fn kernel_fatal_on_stack(report: extern "C" fn(*const ()), ctx: *const (), depth: usize) -> ! {
+    // A fault on the way out: say where, once.
+    if depth > 1 { fatal_nested((depth == 2).then_some((report, ctx))); }
+    FATAL_CTX.store(ctx as usize, Ordering::Relaxed);
+    FATAL_REPORT.store(report as *const () as usize, Ordering::Relaxed);
+    fatal_stop();
+    // Before the console exists: see `panic`.
+    if boot::earlyfb::fatal_begin(boot::earlyfb::RED) {
+        use core::fmt::Write;
+        let _ = write!(boot::earlyfb::Writer, "KERNEL FAULT before the console (last boot stage {}); details on the serial line\n",
+                       boot::earlyfb::last_stage());
+        boot::earlyfb::puts("photograph this screen. Halted.\n");
+    }
+    fatal_take_console();
+    fatal_first_report();
+    fatal_finish()
+}
+
+/// `bt:` line of a report: raw return addresses, for addr2line. No heap, no lock.
+#[no_mangle]
+pub extern "C" fn print_backtrace(bt: *const u64, n: usize) {
+    serial_print_str("bt:");
+    for &a in unsafe { core::slice::from_raw_parts(bt, n) } {
+        serial_print_str(" ");
+        for sh in (0..16).rev() {
+            let d = ((a >> (sh * 4)) & 0xf) as u8;
+            let c = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+            serial_print_str(unsafe { core::str::from_utf8_unchecked(&c) });
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // A panic while panicking prints a fixed string; one on a second CPU parks it. Nothing below is re-entrant.
+    if fatal_claim() > 1 { fatal_nested(None); }
+    FATAL_CTX.store(info as *const _ as usize, Ordering::Relaxed);
+    FATAL_REPORT.store(report_panic as *const () as usize, Ordering::Relaxed);
+    fatal_stop();
     // Before the console exists the only way out is the early framebuffer
     // text (boot/src/earlyfb.rs): paint the message there, knob or not. This
     // path allocates nothing and takes no lock it could deadlock on.
@@ -2574,20 +2755,14 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         }
         boot::earlyfb::puts("photograph this screen. Halted.\n");
     }
-    // Take the framebuffer back before printing anything. The console yields
-    // the scanout to a DRM master (drivers/src/framebuffer.rs), and nothing is
-    // going to give it back, so a panic during a graphical session would reach
-    // the serial line and nothing else. Two atomic stores, no locks — the
-    // panicking thread may already hold KERNEL_FB.
-    drivers::framebuffer::console_force_reclaim();
-    // Park the other CPUs so none can hold the slab or console lock the
-    // report (or the heap) needs. Bounded, allocation-free.
-    stoptest::go();
-    power::panic_stop_other_cpus();
-    console_after_stop();
-    console_staging_disable_and_drain();
-    stoptest::report();
-    serial_print_str("\n--- KERNEL PANIC ---\n");
+    fatal_take_console();
+    fatal_first_report();
+    fatal_finish()
+}
+
+/// `ctx` is the `PanicInfo`.
+extern "C" fn report_panic(ctx: *const ()) {
+    let info = unsafe { &*(ctx as *const core::panic::PanicInfo) };
     {
         // Format into a static buffer: no heap (the panic may be an OOM).
         use core::fmt::Write;
@@ -2623,22 +2798,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         let n = arch_x86_64::idt::panic_backtrace(&mut bt);
         #[cfg(target_arch = "aarch64")]
         let n = arch_aarch64::exception::panic_backtrace(&mut bt);
-        serial_print_str("\nbt:");
-        for &a in &bt[..n] {
-            serial_print_str(" ");
-            for sh in (0..16).rev() {
-                let d = ((a >> (sh * 4)) & 0xf) as u8;
-                let c = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
-                serial_print_str(unsafe { core::str::from_utf8_unchecked(&c) });
-            }
-        }
+        serial_print_str("\n");
+        print_backtrace(bt.as_ptr(), n);
     }
-    serial_print_str("\n--------------------\n");
-    klog::flush_panic();
-    // Last on purpose: sending the text to a virtio-gpu host allocates, and a
-    // stopped CPU may hold the allocator. Serial and the log are complete here.
-    drivers::framebuffer::panic_present();
-    fatal_end()
 }
 
 /// Seed CLOCK_REALTIME from the board's real-time clock (PL031 on virt,

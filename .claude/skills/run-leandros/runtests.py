@@ -70,7 +70,7 @@ Options:
                              autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
-                             stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks)
+                             stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
@@ -1279,7 +1279,7 @@ SUITES = {
 HOST_TIMEOUTS = {"f2fstailtest.py": 1800, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
-HOST_TIMEOUTS["stoplocktest.py"] = 1500
+HOST_TIMEOUTS["stoplocktest.py"] = 3300
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800

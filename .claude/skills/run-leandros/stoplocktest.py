@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,cross] -- the machine goes down although a stopped CPU holds locks.
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,cross] -- the machine goes down although a stopped CPU holds locks.
 
 Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
 virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
@@ -10,6 +10,11 @@ right before the stop. Own boots, each on a clone of the images:
   all    hold=gpu,fb,console,heap:  the same after a kexec with the locks held
   panic  hold=heap, then all four:  the panic report is complete on serial, location and backtrace included
          no lock held:              the report is on the screen as well
+  fault  the same for a kernel fault outside panic!() (`fault.test`): hold=irqoff (a CPU that spins with interrupts
+         masked; aarch64 cannot stop it and names it), all four locks, none. Nothing may be printed after the report:
+         the other CPUs used to run on and their watchdog reported the halted one
+  nested the same kernel fault, and the way out of it faults too (`stop.test_fault`): before anything is stopped (with a
+         CPU stopped the hard way), in the report, and at both places. The other CPUs are stopped and the end is reached
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
 
@@ -231,8 +236,47 @@ def panic(name, arch, hold):
             screen_check(name)
 
 
+def fault(name, arch, hold):
+    with Vm(arch, "fault.test=60000" + (f" stop.test_hold={hold}" if hold else "")):
+        scale = driver.wait_scale(arch, "uefi")
+        what = r"\*\*\* KERNEL EXCEPTION \*\*\*" if arch == "x86_64" else r"\[EXC\] EL1 Sync Fault!"
+        end = re.compile(r"fault\.test: deliberate kernel fault.*?--- KERNEL PANIC ---.*?" + what
+                         + r".*?bt:( [0-9a-f]{16})+\r?\n-{20}\r?\n", re.S)
+        ok = wait_for(lambda: end.search(log()), 240 * scale)
+        t = log()
+        verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
+        if not ok:
+            return
+        named = "CPUs that did not stop" in t
+        verdict(f"{name} every CPU stopped or named", named == (hold == "irqoff" and arch == "aarch64"))
+        m = end.search(t).end()
+        time.sleep(15)
+        # The board's reset policy and the log writer may still speak.
+        late = [l for l in log()[m:].splitlines() if l.strip() and not l.startswith(("[WDT]", "[KLOG]"))]
+        verdict(f"{name} nothing runs afterwards", not late, "; ".join(late[:2]))
+        if not hold:
+            screen_check(name)
+
+
+def nested(name, arch, where, hold):
+    """`begin`: both faults are reported. `report`: the second one, the first report is what broke. Both: neither."""
+    with Vm(arch, f"fault.test=60000 stop.test_fault={where}" + (f" stop.test_hold={hold}" if hold else "")):
+        scale = driver.wait_scale(arch, "uefi")
+        end = re.compile(r"fault\.test: deliberate kernel fault.*?--- KERNEL PANIC ---(.*?)--- NESTED KERNEL PANIC ---\r?\n", re.S)
+        m = wait_for(lambda: end.search(log()), 240 * scale)
+        t = log()
+        want = [a for w, a in (("begin", "fffffffffffff000"), ("begin", "ffffffffffffe000"), ("report", "ffffffffffffe000")) if where == w]
+        ok = m and (not hold or held(t, hold)) and all(a in m.group(1).lower() for a in want)
+        if not verdict(f"{name} reported", ok, "" if ok else tail(t)):
+            return
+        verdict(f"{name} every CPU stopped", "CPUs that did not stop" not in t)
+        time.sleep(15)
+        late = [l for l in log()[m.end():].splitlines() if l.strip() and not l.startswith(("[WDT]", "[KLOG]"))]
+        verdict(f"{name} nothing runs afterwards", not late, "; ".join(late[:2]))
+
+
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "cross"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "cross"]
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
@@ -247,6 +291,14 @@ def main(argv):
         panic("panic heap", arch, "heap")
         panic("panic all", arch, ALL)
         panic("panic free", arch, "")
+    if "fault" in only:
+        fault("fault irqoff", arch, "irqoff")
+        fault("fault all", arch, ALL)
+        fault("fault free", arch, "")
+    if "nested" in only:
+        nested("nested begin", arch, "begin", "irqoff" if arch == "x86_64" else ALL)
+        nested("nested report", arch, "report", "")
+        nested("nested both", arch, "begin,report", "")
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
     ok = bool(RES) and all(v for _, v in RES)

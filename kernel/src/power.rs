@@ -319,6 +319,13 @@ fn stop_park() -> ! {
     arch_x86_64::power::halt_forever()
 }
 
+/// The mask of CPUs `0..n` without `me`.
+fn cpus_but(me: usize, n: usize) -> usize {
+    const { assert!(sched::MAX_CPUS <= usize::BITS as usize) };
+    let all = if n >= usize::BITS as usize { usize::MAX } else { (1 << n) - 1 };
+    all & !(1 << me)
+}
+
 /// Stop every other CPU (no mask change in the caller). Bounded: gives up
 /// after 500 ms and names the CPUs that did not arrive. Call after all
 /// sync/flush work; never for kexec (it stops them itself).
@@ -334,7 +341,7 @@ fn stop_other_cpus() {
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
-    if n <= 1 || n >= 64 { return; }
+    if n <= 1 { return; }
     crate::stoptest::go();
     crate::stoptest::report();
     #[cfg(target_arch = "aarch64")]
@@ -351,7 +358,7 @@ fn stop_other_cpus() {
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
     crate::stoptest::stop_sent();
-    let want = ((1usize << n) - 1) & !(1 << me);
+    let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 500_000_000 {
         core::hint::spin_loop();
@@ -371,8 +378,12 @@ fn stop_other_cpus() {
 
 /// Panic-path variant of [`stop_other_cpus`]: no heap, no formatting, no
 /// console output; gives up after 50 ms. Stopping the other CPUs first keeps
-/// them from holding the slab/console locks the report needs.
-pub fn panic_stop_other_cpus() {
+/// them from holding the slab/console locks the report needs. Returns the mask
+/// of the CPUs that did not stop. An x86 NMI reaches a CPU whatever it does. On
+/// aarch64 the stop is an SGI; a CPU that waits for a lock with interrupts
+/// masked polls the park hook, and one that spins on anything else masked is
+/// given up on: it takes the pending SGI the moment it unmasks.
+pub fn panic_stop_other_cpus() -> usize {
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
@@ -385,7 +396,7 @@ pub fn panic_stop_other_cpus() {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
-    if n <= 1 || n >= 64 { return; }
+    if n <= 1 { return 0; }
     crate::stoptest::panic_published();
     #[cfg(target_arch = "aarch64")]
     {
@@ -400,11 +411,23 @@ pub fn panic_stop_other_cpus() {
         arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
-    let want = ((1usize << n) - 1) & !(1 << me);
+    let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 50_000_000 {
         core::hint::spin_loop();
     }
+    want & !PARKED.load(Ordering::Acquire)
+}
+
+/// Another CPU already reports a panic or a fatal fault: this one is done, for good.
+pub fn park_this_cpu() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // As in the stop's NMI: never sleep for good with GIF clear or SVM on.
+        arch_x86_64::kvm::svm::emergency_disable();
+        arch_x86_64::pv_disable_self();
+    }
+    stop_park()
 }
 
 // ── Reboot / power-off knobs (kernel command line) ───────────────────────────
