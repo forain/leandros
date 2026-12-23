@@ -319,6 +319,13 @@ fn stop_park() -> ! {
     arch_x86_64::power::halt_forever()
 }
 
+/// The mask of CPUs `0..n` without `me`.
+fn cpus_but(me: usize, n: usize) -> usize {
+    const { assert!(sched::MAX_CPUS <= usize::BITS as usize) };
+    let all = if n >= usize::BITS as usize { usize::MAX } else { (1 << n) - 1 };
+    all & !(1 << me)
+}
+
 /// Stop every other CPU (no mask change in the caller). Bounded: gives up
 /// after 500 ms and names the CPUs that did not arrive. Call after all
 /// sync/flush work; never for kexec (it stops them itself).
@@ -334,7 +341,7 @@ fn stop_other_cpus() {
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
     let (me, n) = (unsafe { arch_x86_64::smp::arch_cpu_id() }, arch_x86_64::cpus::assigned());
-    if n <= 1 || n >= 64 { return; }
+    if n <= 1 { return; }
     crate::stoptest::go();
     crate::stoptest::report();
     #[cfg(target_arch = "aarch64")]
@@ -351,7 +358,7 @@ fn stop_other_cpus() {
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
     crate::stoptest::stop_sent();
-    let want = ((1usize << n) - 1) & !(1 << me);
+    let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 500_000_000 {
         core::hint::spin_loop();
@@ -389,7 +396,7 @@ pub fn panic_stop_other_cpus() -> usize {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
-    if n <= 1 || n >= 64 { return 0; }
+    if n <= 1 { return 0; }
     crate::stoptest::panic_published();
     #[cfg(target_arch = "aarch64")]
     {
@@ -404,7 +411,7 @@ pub fn panic_stop_other_cpus() -> usize {
         arch_x86_64::idt::NMI_DIVERT.store(stop_park_nmi as fn() as usize, Ordering::Release);
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
-    let want = ((1usize << n) - 1) & !(1 << me);
+    let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
     while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 50_000_000 {
         core::hint::spin_loop();

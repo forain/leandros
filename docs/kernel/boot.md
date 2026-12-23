@@ -113,12 +113,12 @@ Without `root=`, resolution is the old chain (QEMU's `vdb`, else the unique remo
 
 A panic and a CPU exception in the kernel that nothing can resolve end the same way ([kernel/src/main.rs](../../kernel/src/main.rs), `panic` and `kernel_fatal`):
 
-1. The first CPU claims the report (`fatal_claim`); any other CPU that gets here parks. A fault inside the report prints once more and goes straight to the reset policy.
+1. The first CPU claims the report (`fatal_claim`); any other CPU that gets here parks. Every part of what follows is begun once: when one of them faults, the nested run prints where, goes on with the parts that are left (so the other CPUs are stopped and the log is saved in any case), and ends with the reset policy.
 2. The hardware watchdog is no longer fed, the screen is taken back, and the other CPUs are stopped. On x86_64 that is an NMI and always arrives. On aarch64 it is an SGI: a CPU that waits for a lock with interrupts masked polls a hook in the wait loop, and one that spins masked on anything else is given up on after 50 ms and named in the report; the SGI stays pending and parks it as soon as it unmasks.
 3. The report goes to the console, so to the serial line, the kernel log and the screen: `--- KERNEL PANIC ---`, then the panic message and location or the exception with its registers, then `bt:` with raw return addresses.
 4. The log is written to the log partition (`klog::flush_panic`), then the board's reset policy applies (`panic.reset=` on the Pi 5, a running hardware watchdog on x86_64).
 
-The report of a fault runs on a 64 KiB stack of its own: the exception stacks are too small for it. Before, a fault outside `panic!()` halted its CPU only; the others ran on into the locks it held, and on x86_64 the report existed on COM1 alone. Test knobs: `panic.test=<ms>`, `fault.test=<ms>`, `stop.test_hold=`; test: `stoplocktest.py`.
+The report of a fault runs on a 64 KiB stack of its own: the exception stacks are too small for it. Before, a fault outside `panic!()` halted its CPU only; the others ran on into the locks it held, and on x86_64 the report existed on COM1 alone. Test knobs: `panic.test=<ms>`, `fault.test=<ms>`, `stop.test_hold=`, `stop.test_fault=<begin|report>`; test: `stoplocktest.py`.
 
 ### Restart, power-off and the Pi 5 tryboot
 

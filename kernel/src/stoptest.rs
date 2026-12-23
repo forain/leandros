@@ -13,6 +13,10 @@
 //!            the report must name it and be complete without it
 //!   panic    alone, no lock: the other CPU panics, and the stop reaches it
 //!            once it has announced itself as the panicking CPU
+//!
+//! `stop.test_fault=<begin|report>[,...]`: the way out of a panic or a fatal fault
+//! faults itself, once at each named place: before anything is stopped, or at the
+//! start of the first report.
 
 use core::mem::forget;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +29,16 @@ static HELD: AtomicBool = AtomicBool::new(false);
 fn list() -> Option<&'static str> {
     crate::boot_cmdline()?.split_ascii_whitespace()
         .filter_map(|t| t.strip_prefix("stop.test_hold=")).last().filter(|l| !l.is_empty())
+}
+
+/// `stop.test_fault`: a store to a page that is never mapped, once per `place`.
+pub fn fault_here(place: &str) {
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    let Some(list) = crate::boot_cmdline().and_then(|c| c.split_ascii_whitespace()
+        .filter_map(|t| t.strip_prefix("stop.test_fault=")).last()) else { return };
+    let bit = if place == "begin" { 1 } else { 2 };
+    if !list.split(',').any(|t| t == place) || DONE.fetch_or(bit, Ordering::AcqRel) & bit != 0 { return; }
+    unsafe { core::ptr::write_volatile(0xffff_ffff_ffff_e000usize as *mut u64, 1); }
 }
 
 /// Park a thread on another CPU, ready to take the locks. Task context.
