@@ -4853,7 +4853,7 @@ static NEXT_SYNCOBJ_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 /// The virtio/v3d fences that have retired. Lock-free so an ISR can publish into it. The size is twice the
 /// most jobs the V3D queue holds (`v3d::queue::MAX_JOBS`).
-static SYNCOBJ_FENCES: SeqFences<128> = SeqFences::new();
+static SYNCOBJ_FENCES: SeqFences<1024> = SeqFences::new();
 
 /// Tasks currently parked inside a syncobj wait (or any other wait on a
 /// syncobj fence: `wait_fences`, VIRTGPU_WAIT).

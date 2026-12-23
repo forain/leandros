@@ -84,11 +84,12 @@ fn hold_all(handles: &[u32], open_id: u32) -> Result<(Vec<u32>, Vec<u64>), Drive
 
 fn reap() { submit::reap(&mut |obj| kenv::bo_unref(obj)); }
 
-/// Queue the job (waiting up to 2 s for room), then attach the fence everywhere.
-/// How long a submit waits for room. A job in the queue may wait `DEP_TIMEOUT_NS` for a fence before
-/// it is given up and leaves; only a queue that does not move after that is EBUSY.
+/// How long a submit waits for room when its client already has hundreds of unfinished jobs
+/// (`ClQueue::has_room_for`). `DEP_TIMEOUT_NS` after its submit a job that still waits for a fence is
+/// given up, with all its client has queued; only a queue that does not move after that is EBUSY.
 const SUBMIT_WAIT_NS: u64 = queue::DEP_TIMEOUT_NS + 2_000_000_000;
 
+/// Queues the job, then attaches its fence everywhere.
 fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) -> Result<usize, DriverError> {
     // The job runs under its client's page table; ENOMEM (no table for a new client) fails the
     // submit, it never falls back to a shared table.
