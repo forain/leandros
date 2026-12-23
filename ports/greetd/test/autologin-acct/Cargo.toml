@@ -2,7 +2,7 @@
 # /etc/{passwd,group,shadow,subuid,subgid} with lib/instsetup (the installer's own
 # rewrite functions) and writes the greetd.conf with an [initial_session] section.
 # Standalone (own workspace); build for the host:
-#   cargo build --release --target x86_64-unknown-linux-gnu
+#   cargo build --release --target "$(rustc -vV | sed -n 's/^host: //p')"
 [package]
 name = "autologin-acct"
 version = "0.1.0"
