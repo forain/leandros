@@ -580,12 +580,13 @@ mod modeset {
 // ---- planes (overlay + cursor) ----
 
 mod planes {
+    use crate::fx16::Fx16;
     use crate::plane::*;
     use crate::regs::*;
 
     fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
-        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
     }
 
     #[test]
@@ -640,20 +641,47 @@ mod planes {
     #[test]
     fn src_window_and_refusals() {
         let mut r = req(fb(128, 128, false), 10, 10, 32, 16);
-        r.src = [8 << 16, 4 << 16, 32 << 16, 16 << 16];
+        r.src = [Fx16::px(8), Fx16::px(4), Fx16::px(32), Fx16::px(16)];
         let p = place(&r, 640, 480).unwrap().unwrap();
         assert_eq!(p.phys, 0x1_2000_0000 + 4 * 512 + 8 * 4);
-        r.src[2] = 16 << 16; // 16 -> 32 wide: scaled
+        r.src[2] = Fx16::px(16); // 16 -> 32 wide: scaled
         assert_eq!(place(&r, 640, 480), Err(PlaneErr::Scaled));
-        r.src = [0x8000, 0, 32 << 16, 16 << 16];
+        r.src = [Fx16::from_prop(0x8000).unwrap(), Fx16::ZERO, Fx16::px(32), Fx16::px(16)];
         assert_eq!(place(&r, 640, 480), Err(PlaneErr::Fractional));
-        r.src = [120 << 16, 0, 32 << 16, 16 << 16];
+        r.src = [Fx16::px(120), Fx16::ZERO, Fx16::px(32), Fx16::px(16)];
         assert_eq!(place(&r, 640, 480), Err(PlaneErr::OutsideFb));
         let mut b = req(fb(16, 16, false), 0, 0, 16, 16);
         b.fb.phys = 0x1_0000_0002;
         assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
         b.fb.phys = 1 << 40;
         assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
+    }
+
+    /// The way of an atomic commit: property values in 16.16 go to the driver unchanged.
+    #[test]
+    fn source_rectangle_from_property_values() {
+        let at = |v: [u64; 4]| {
+            let mut r = req(fb(1920, 1080, true), 100, 50, 640, 360);
+            r.src = v.map(|v| Fx16::from_prop(v).unwrap());
+            place(&r, 1920, 1080)
+        };
+        let p = at([64 << 16, 32 << 16, 640 << 16, 360 << 16]).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (100, 50, 640, 360));
+        assert_eq!(p.phys, 0x1_2000_0000 + 32 * 1920 * 4 + 64 * 4);
+        // whole pixels taken for 16.16 are a fraction of a pixel, never a plane
+        assert_eq!(at([0, 0, 640, 360]), Err(PlaneErr::Fractional));
+        assert_eq!(at([0x8000, 0, 640 << 16, 360 << 16]), Err(PlaneErr::Fractional));
+        assert_eq!(at([0, 0, 320 << 16, 360 << 16]), Err(PlaneErr::Scaled));
+    }
+
+    #[test]
+    fn fixed_point_conversions() {
+        assert_eq!(Fx16::from_prop(1920 << 16), Some(Fx16::px(1920)));
+        assert_eq!(Fx16::from_prop(1 << 32), None);
+        assert_eq!((Fx16::px(7).whole(), Fx16::px(7).trunc()), (Some(7), 7));
+        let half = Fx16::from_prop((7 << 16) | 0x8000).unwrap();
+        assert_eq!((half.whole(), half.trunc()), (None, 7));
+        assert_eq!(Fx16::from_prop(u32::MAX as u64).unwrap().trunc(), 0xffff);
     }
 
     #[test]
@@ -993,12 +1021,13 @@ mod hpd_irq {
 
 #[cfg(test)]
 mod plane_sets {
+    use crate::fx16::Fx16;
     use crate::plane::*;
     use crate::regs::*;
 
     fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
-        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
     }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
@@ -1115,11 +1144,12 @@ mod plane_sets {
 
 #[cfg(test)]
 mod zpos_order {
+    use crate::fx16::Fx16;
     use crate::plane::*;
     use crate::regs::*;
 
     fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true } }
-    fn req(x: i32) -> Req { Req { fb: fb(), src: [0, 0, 64 << 16, 64 << 16], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
+    fn req(x: i32) -> Req { Req { fb: fb(), src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(64), Fx16::px(64)], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
     #[test]

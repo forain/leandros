@@ -46,6 +46,7 @@ pub mod yuv;
 
 pub use modeset::{big_allowed, boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode, refuse_bigger_than_boot};
 
+use crate::fx16::Fx16;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -854,7 +855,7 @@ pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool 
         let Some(s) = g.as_mut() else { return false };
         s.slots[plane::CURSOR].req = Some(plane::Req {
             fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true },
-            src: [0, 0, size << 16, size << 16], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
+            src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
         });
         s.slots[plane::CURSOR].obj = 0;
     }
