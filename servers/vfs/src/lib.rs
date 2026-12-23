@@ -3824,7 +3824,9 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     }
     recount_tmp_nested(&*m);
     drop(m);
+    let on = reg().route(prefix.as_bytes()).map_or(0, |r| r.port);
     reg().insert(made);
+    note_cover(prefix.as_bytes(), on);
     // A remount or a change to read-only that came in between is in the table only.
     let e = MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied();
     if let Some(e) = e.filter(|e| (e.rdonly, e.nosuid) != (fl.rdonly, fl.nosuid)) { reg_set_flags(&e); }
@@ -4634,7 +4636,11 @@ pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl
 
 /// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
 /// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
-pub fn unregister_mount_keep_fast(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, false) }
+pub fn unregister_mount_keep_fast(prefix: &str, port: u32) -> bool {
+    // The paths of its open files lead elsewhere from here on.
+    COVERS.store(true, atomic::Ordering::Release);
+    unregister_mount_impl(prefix, port, false)
+}
 
 fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
     if detach_fast { fscore::fast::detach(port); }
@@ -4706,6 +4712,58 @@ pub fn open_door(port: u32) -> Option<alloc::string::String> {
     DOORS_N.fetch_add(1, atomic::Ordering::SeqCst);
     Some(door)
 }
+/// Was something mounted over a file or directory that was open? Then descriptors have to be asked ([`uncovered`]); before
+/// that nothing is.
+static COVERS: atomic::AtomicBool = atomic::AtomicBool::new(false);
+#[inline] pub fn covers() -> bool { COVERS.load(atomic::Ordering::Acquire) }
+/// Something was mounted on the directory with the backing path `at`, which lay in the volume on `port` (0: none that is served).
+/// (An open that ran at the same moment may be missed: it named the directory while the mount was being made.)
+pub fn note_cover(at: &[u8], port: u32) {
+    if covers() { return; }
+    let open = match fscore::serve::get(port) {
+        Some(s) => s.open_below(at),
+        None => { let t = TMP_FILES.lock(); (0..t.len()).any(|i| alias::under(t[i].path(), at) && tmp_fd_open(i)) }
+    };
+    if open { COVERS.store(true, atomic::Ordering::Release); }
+}
+/// The same for a name of namespace 0 on which an alias or bind mount was made: `at` is the directory it stands on.
+pub fn note_cover_ns0(at: &[u8]) { if !covers() { note_cover(at, reg().route(at).map_or(0, |r| r.port)); } }
+/// The one door of a volume that shows it as its own mount does, for descriptors whose directory was covered since: number 0. It
+/// stays open as long as the volume is served.
+fn own_door(port: u32) -> Option<Vec<u8>> {
+    let door = alloc::format!("{}{}-0", mnt::DOORS, port).into_bytes();
+    if reg().route(&door).is_some_and(|r| r.door) { return Some(door); }
+    static MAKE: Mutex<()> = Mutex::new(());
+    let _one = MAKE.lock();
+    if reg().route(&door).is_some_and(|r| r.door) { return Some(door); }
+    fscore::serve::get(port)?.expect_doors(&alloc::format!("{}{}-", mnt::DOORS, port));
+    if !reg().add_door(&door, port) { return None; }
+    DOORS_N.fetch_add(1, atomic::Ordering::SeqCst);
+    Some(door)
+}
+/// Is `p` a path by an [`own_door`]?
+pub fn is_own_door(p: &[u8]) -> bool {
+    p.strip_prefix(mnt::DOORS.as_bytes()).is_some_and(|r| r.split(|&c| c == b'/').next().is_some_and(|n| n.ends_with(b"-0")))
+}
+/// The door `p` leads through.
+pub fn door_root(p: &[u8]) -> Option<&[u8]> {
+    let r = p.strip_prefix(mnt::DOORS.as_bytes())?;
+    Some(&p[..mnt::DOORS.len() + r.iter().position(|&c| c == b'/').unwrap_or(r.len())])
+}
+/// The path of an open file of the volume on `port`, recorded as `p`: by the volume's own door when `p` leads to another mount now.
+pub fn uncovered(port: u32, p: Vec<u8>) -> Vec<u8> {
+    if !covers() || reg().route(&p).is_none_or(|r| r.port == port) { return p; }
+    let Some(sv) = fscore::serve::get(port) else { return p };
+    match own_door(port) { Some(d) => sv.by_way(&d, &p), None => p }
+}
+/// The name for `p`, a path by an [`own_door`], that user space sees.
+pub fn covered_name(p: &[u8]) -> Option<Vec<u8>> {
+    if !is_own_door(p) { return None; }
+    let sv = fscore::serve::get(reg().route(p)?.port)?;
+    let mut v = sv.by_way(if sv.pfx() == "/" { b"" } else { sv.pfx().as_bytes() }, p);
+    if v.is_empty() { v.push(b'/'); }
+    Some(v)
+}
 /// The volume that `door` leads into, by its port.
 pub fn door_port(door: &[u8]) -> Option<u32> {
     core::str::from_utf8(door.strip_prefix(mnt::DOORS.as_bytes())?).ok()?.split('-').next()?.parse().ok()
@@ -4731,7 +4789,10 @@ pub fn doors_of(port: u32) -> Vec<Vec<u8>> { if DOORS_N.load(atomic::Ordering::S
 /// through a mount since unmounted (MNT_DETACH). One that stays open longer than it has to does no harm.
 pub fn reap_doors() {
     if DOORS_N.load(atomic::Ordering::SeqCst) == 0 { return; }
-    for d in reg().doors(None) { if !alias::door_used(&d) && !door_in_use(&d) && !DOORS_NEW.lock().contains(&d) { close_door(&d); } }
+    for d in reg().doors(None) {
+        if is_own_door(&d) { if door_port(&d).is_none_or(|p| fscore::serve::get(p).is_none()) { close_door(&d); } continue; }
+        if !alias::door_used(&d) && !door_in_use(&d) && !DOORS_NEW.lock().contains(&d) { close_door(&d); }
+    }
 }
 /// `below` (with `..` in it) under the directory `host` (a path through a door), in namespace 0: the backing path and its mount. `..`
 /// may lead out of the mount, so it goes by the names the caller sees, and not above the caller's root.
@@ -4975,8 +5036,9 @@ fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
         let pb = e.prefix.as_bytes();
         path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
     }).max_by_key(|e| (e.prefix.len(), e.mnt_id)).copied()
-        // By a door: a further mount, whose flags are in the alias table.
+        // By a door: a further mount, whose flags are in the alias table; or the volume's own mount.
         .filter(|e| !mnt::is_door_path(path) || mnt::is_door_path(e.prefix.as_bytes()))
+        .or_else(|| if is_own_door(path) { door_port(path).and_then(|p| m.iter().find(|e| e.in_use && e.port == p).copied()) } else { None })
 }
 
 /// `MNT_NOSUID | MNT_NODEV | MNT_NOEXEC` of the mount backing path `path` lives on: the
@@ -4989,7 +5051,8 @@ fn path_mnt_flags(path: &[u8]) -> u8 {
 pub fn path_on_nosuid_mount(path: &[u8]) -> bool { path_mnt_flags(path) & mnt::MNT_NOSUID != 0 }
 /// The same for a path that leads through the mount `id` of namespace 0: a further mount of the volume has its own nosuid.
 pub fn path_nosuid_via(path: &[u8], id: u32) -> bool {
-    if mnt::is_door_path(path) { !alias::honours_suid(id) } else { path_on_nosuid_mount(path) }
+    if !mnt::is_door_path(path) { return path_on_nosuid_mount(path); }
+    if is_own_door(path) { path_on_nosuid_mount(path) || (id != 0 && !alias::honours_suid(id)) } else { !alias::honours_suid(id) }
 }
 /// Is the file system backing path `path` lives on mounted read-only? (The flags of the mount of a namespace the path was
 /// reached through are the caller's to ask for.)

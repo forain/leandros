@@ -17400,8 +17400,11 @@ fn fd_ns_path(mns: sched::ns::NsId, at: &FdPlace, below: &[u8]) -> Option<Vec<u8
 /// pivot_root or in another namespace) or lies outside its chroot. Such a descriptor still refers to its object, so
 /// relative lookups go below its backing path; that path is never spelled
 /// into the namespace tree, where it could name a different file.
+///
+/// The same when something was mounted over the directory, or one above it, since: the descriptor stays in the directory.
 fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
     if mns == 0 {
+        if at.covered() { return at.host.clone(); }
         // ns 0: a dirfd opened through a flagged (ro/nodev/noexec) alias or bind mount keeps those flags. While the mount
         // is there, the path in it says so and shows what is mounted below; afterwards walk by backing path, like a
         // hidden fd.
@@ -17436,7 +17439,8 @@ fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
         // reachable by any path the caller can spell.
         Some(p) => match sched::current_root_arc() {
             Some(r) if r.len() > 1 && !vfs::alias::under(&p, &r) => Some(host),
-            _ => None,
+            // The name of its mount point leads to what was mounted on it.
+            _ => vfs::mnt::translate(mns, &p).filter(|x| x.ns_prefix_len == p.len() && x.backing != host && at.hint(mns) != x.mnt_id && at.hint(mns) != 0).map(|_| host),
         },
     }
 }
@@ -17463,6 +17467,12 @@ fn outside_below_once(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isi
     let (base, o) = if vfs::fsctx_target(current_pid(), at.fd).is_ok() { (host.to_vec(), vfs::mnt::Outside::object(host)) } else {
         let base = fd_object(at)?;
         let (root, covers) = vfs::mnt::bounds(at.mnt.map(|(n, m, _)| (n, m))).ok_or(-2isize)?;
+        // In namespace 0 nothing ends the way up but the root, or that of the tmpfs or volume the hidden path is in.
+        let root = root.or_else(|| {
+            let of_ns0 = sched::current_mntns() == 0 && at.mnt.map_or(true, |m| m.0 == u16::MAX && vfs::alias::is_live(m.1));
+            if !of_ns0 { None } else if let Some(s) = at.mnt.and_then(|m| vfs::alias::source_by_id(m.1)) { Some(s) }
+            else if !vfs::mnt::is_sb_path(&base) { Some(b"/".to_vec()) } else { vfs::door_root(&base).map(|d| d.to_vec()) }
+        });
         let root = root.filter(|r| vfs::alias::under(&base, r));
         let is_root = root.is_some();
         let floor = root.unwrap_or_else(|| base.clone());
@@ -17563,7 +17573,7 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
 /// (A task and a descriptor of namespace 0; else [`outside_below`].)
 fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
-    if sched::current_mntns() != 0 || sched::current_root_arc().map_or(false, |r| r.len() > 1)
+    if sched::current_mntns() != 0 || at.covered() || sched::current_root_arc().map_or(false, |r| r.len() > 1)
         || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
     for comp in rel.split(|&b| b == b'/') {
@@ -17640,6 +17650,8 @@ fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> { view_of(p, hint, false) }
 fn view_of(p: &[u8], hint: u32, at_base: bool) -> Vec<u8> {
     let root = sched::current_root_arc();
     let mns = sched::current_mntns();
+    let plain = if at_base || !vfs::covers() { None } else { vfs::covered_name(p) };
+    let p = plain.as_deref().unwrap_or(p);
     if mns != 0 {
         // The namespace's own tree answers; its root is the task's root. A
         // hidden superblock path with no namespace name never leaks out.
@@ -17825,8 +17837,11 @@ impl FdPlace {
     }
 
     fn at(pid: u32, fd: usize, (file, mnt): (vfs::FileRef, Option<vfs::MntRec>)) -> (vfs::FileRef, FdPlace) {
-        let host = FdPlace::host_of(pid, fd, &file);
         let kind = file.kind();
+        let host = match (FdPlace::host_of(pid, fd, &file), &kind) {
+            (Some(h), Some(vfs::VnodeKind::MountedFile { port, .. })) if vfs::covers() => Some(vfs::uncovered(*port, h)),
+            (h, _) => h,
+        };
         (file, FdPlace { pid, fd, kind, host, mnt })
     }
 
@@ -17865,6 +17880,16 @@ impl FdPlace {
         if sched::current_mntns() != 0 { return None; }
         let (u16::MAX, id, _) = self.mnt? else { return None };
         vfs::alias::name_in(id, self.host.as_deref()?, sched::current_root_arc().as_deref())
+    }
+
+    /// In namespace 0: does the name of the file lead to something that was mounted over it, or over a directory above it?
+    fn covered(&self) -> bool {
+        if !vfs::covers() { return false; }
+        let Some(host) = self.host.as_deref() else { return false };
+        // (Generated trees have mounts of their own, and are never covered by path.)
+        if [&b"/proc"[..], b"/sys", b"/dev"].iter().any(|r| vfs::alias::under(host, r)) { return false; }
+        let Some(name) = self.name_in_mount().or_else(|| vfs::alias::reverse(host, None)).or_else(|| (!vfs::mnt::is_sb_path(host)).then(|| host.to_vec())) else { return vfs::is_own_door(host) };
+        vfs::alias::translate(&name).as_deref().unwrap_or(&name) != host
     }
 
     /// See [`fd_abs_path`].

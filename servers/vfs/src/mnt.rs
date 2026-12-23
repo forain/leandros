@@ -2294,6 +2294,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     }
     if under(source, mountpoint) { return Err(-22); }
     let (mp, mut src, mut dev) = (copy(mountpoint)?, copy(source)?, copy(device)?);
+    let on = if crate::covers() { None } else { Some(stand(mountpoint)) };
     let mut t = lock_room(&ALIASES, 1)?;
     if let Some(a) = t.iter_mut().find(|a| a.mountpoint == mountpoint) {
         // One entry for each place: this one would be lost with what is on it.
@@ -2315,6 +2316,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         drop(t);
         if let Some(n) = old { super::sb_put(n); }
         if let Some(n) = old_dp { crate::devpts::put(n); }
+        if let Some(on) = on { crate::note_cover_ns0(&on); }
         return Ok(());
     }
     if t.len() >= MAX_ALIASES { return Err(-28); }
@@ -2324,6 +2326,8 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     // A mount holds a reference on the tmpfs instance it exposes.
     if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
     if let Some(n) = crate::devpts::inst_of_backing(source) { crate::devpts::get(n); }
+    drop(t);
+    if let Some(on) = on { crate::note_cover_ns0(&on); }
     Ok(())
 }
 

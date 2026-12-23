@@ -1182,6 +1182,35 @@ fn over_bind(t: &mut T) {
     let _ = fs::remove_file(format!("{u}/mo-over"));
 }
 
+/// A directory that was open before something was mounted over it, or over one above it: names below the descriptor are still
+/// looked up in the directory itself, `..` leads out of it, and the mount shows by its name only.
+fn covered_dirs(t: &mut T) {
+    use std::io::Read;
+    let read = |f: &fs::File, n: &str| ofile(f, n, 0).map(|mut f| { let mut s = String::new(); let _ = f.read_to_string(&mut s); s }).unwrap_or_else(|e| format!("errno {e}"));
+    for (base, what) in [(d("a"), "tmp"), ("/home/mo-covered".to_string(), "home")] {
+        let (dir, sub) = (format!("{base}/cd"), format!("{base}/cd/sub"));
+        let ok = fs::create_dir_all(&sub).is_ok() && fs::write(format!("{dir}/f"), "below").is_ok() && fs::write(format!("{sub}/g"), "sub").is_ok();
+        let (Ok(fd), Ok(fs_)) = (fs::File::open(&dir), fs::File::open(&sub)) else { t.check(&format!("mo_covered_{what}"), false, "open"); continue };
+        for kind in ["tmpfs", "overlay"] {
+            let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &dir]) } else {
+                mnt(&["-t", "overlay", "-o", &format!("lowerdir={},upperdir={},workdir={}", d("l"), d("u"), d("w")), "overlay", &dir])
+            };
+            if r.0 != 0 { println!("mo_covered_{what}_{kind}: SKIP ({})", r.1.trim()); continue; }
+            let _ = fs::write(format!("{dir}/f"), "above");
+            let got = (read(&fd, "f"), read(&fd, "sub/g"), read(&fs_, "g"), fs::read_to_string(format!("{dir}/f")).unwrap_or_default());
+            t.check(&format!("mo_covered_{what}_{kind}"), ok && got == ("below".into(), "sub".into(), "sub".into(), "above".into()), &got);
+            let up = read(&fs_, "../f");
+            t.check(&format!("mo_covered_{what}_{kind}_dotdot"), up == "below", up);
+            let _ = fs::remove_file(format!("{dir}/f"));
+            um(&dir);
+            t.check(&format!("mo_covered_{what}_{kind}_again"), read(&fd, "f") == "below", read(&fd, "f"));
+        }
+        drop((fd, fs_));
+        let _ = fs::remove_dir_all(&dir);
+        if what == "home" { let _ = fs::remove_dir(&base); }
+    }
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1771,6 +1800,7 @@ fn main() {
     links_in_tmpfs(&mut t);
     links_in_ns(&mut t);
     over_bind(&mut t);
+    covered_dirs(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

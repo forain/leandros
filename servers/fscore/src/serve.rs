@@ -924,6 +924,18 @@ impl Serve {
     }
     /// May a file be open by a name of `p`? (With a door, by another spelling of it than the one that is counted.)
     fn may_be_open(&self, p: &[u8]) -> bool { !self.door.load(core::sync::atomic::Ordering::Acquire).is_null() || self.files.named(p) }
+    /// Is a file or directory open that lies at or below `full`, by whichever way it was opened?
+    pub fn open_below(&self, full: &[u8]) -> bool {
+        let at = self.name_in(full);
+        self.files.any(|f| self.name_in(&f.path).strip_prefix(at).is_some_and(|r| r.is_empty() || r[0] == b'/' || at.is_empty()))
+    }
+    /// The path `full` of this volume, by `door` instead of the prefix it has.
+    pub fn by_way(&self, door: &[u8], full: &[u8]) -> Vec<u8> {
+        let n = self.name_in(full);
+        let mut v = door.to_vec();
+        if !n.is_empty() { v.push(b'/'); v.extend_from_slice(n); }
+        v
+    }
     /// The mount behind `door` is gone: files opened by it go by `own` from now on.
     pub fn door_closed(&self, door: &str, own: &str) {
         self.files.each_mut(|f| { if let Some(p) = rebase_path(&f.path, door, own) { f.path = p; } });
