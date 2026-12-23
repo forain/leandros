@@ -333,8 +333,10 @@ impl FuseFs {
     /// [`flush_inode`](Self::flush_inode) before a request that must come after the pages: EINTR when the caller is ending
     /// and the daemon does not have them all. Pages that were deferred are tried until it has them: written later they would
     /// overtake the request, and bring back what a truncate cut off.
-    pub(super) fn flush_first(&self, ino: Ino) -> R<()> {
-        while !self.flush_inode_all(ino, None, true).1 {
+    pub(super) fn flush_first(&self, ino: Ino) -> R<()> { self.flush_first_ex(ino, false) }
+    /// `kill` as in [`flush_inode_ex`](Self::flush_inode_ex).
+    fn flush_first_ex(&self, ino: Ino, kill: bool) -> R<()> {
+        while !self.flush_inode_ex(ino, None, true, kill).1 {
             if kenv::fatal() { return Err(Errno(4)); }
             kenv::store().wait();
         }
@@ -343,7 +345,9 @@ impl FuseFs {
     /// [`flush_inode`](Self::flush_inode), and whether the daemon has every page that was dirty at the call (false: the caller
     /// is ending). Pages a writer dirtied since do not count. Not `wait`: send what there is room for; true: nothing is
     /// left, no answer either.
-    pub(super) fn flush_inode_all(&self, ino: Ino, fh: Option<Fh>, wait: bool) -> (R<()>, bool) {
+    pub(super) fn flush_inode_all(&self, ino: Ino, fh: Option<Fh>, wait: bool) -> (R<()>, bool) { self.flush_inode_ex(ino, fh, wait, false) }
+    /// `kill`: the end of the process also ends it between two requests, not only when an answer stays away.
+    fn flush_inode_ex(&self, ino: Ino, fh: Option<Fh>, wait: bool, kill: bool) -> (R<()>, bool) {
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return (Ok(()), true) };
         let mut all = true;
         let overlay = self.pc.local.lock().contains_key(&ino.0);
@@ -360,7 +364,7 @@ impl FuseFs {
         }
         // A failed write-back (an earlier msync(MS_ASYNC) or flusher round) leaves clean pages and a recorded error:
         // the handle still has to see it, so an idle inode only skips the write-back.
-        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { all = filemap::writeback_all(fm, k, k); });
+        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { let p = filemap::writeback_all_pass(fm, k, k, kill); all = p.deferred == 0 && !p.killed; });
             // Those that others sent, before the errors are looked at.
             if self.late_wait(ino, 0, u64::MAX, &kenv::fatal).is_err() { all = false; }
         }
@@ -381,15 +385,17 @@ impl FuseFs {
         r?;
         if all { Ok(()) } else { Err(EIO) }
     }
-    /// Every file ([`SuperOps::sync_fs`]).
-    pub(super) fn flush_all(&self, wait: bool) -> R<()> {
+    /// Every file ([`SuperOps::sync_fs`]). `kill`: EINTR as soon as the process is ending, however well the daemon answers:
+    /// others wait for the end of a sync(2). Not at the unmount: what is not written then is lost.
+    pub(super) fn flush_all(&self, wait: bool, kill: bool) -> R<()> {
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
         let mut since = self.pc.maps.sb.sample();
         let mut left = false;
         for k in keys {
             let ino = Ino(k & filemap::INO_MASK);
+            if kill && kenv::fatal() { return Err(Errno(4)); }
             // An umount drops what is still dirty after this.
-            if wait { self.flush_first(ino)?; } else { left |= !self.flush_inode_all(ino, None, false).1; }
+            if wait { self.flush_first_ex(ino, kill)?; } else { left |= !self.flush_inode_all(ino, None, false).1; }
         }
         self.finish_closing();
         if wait { return self.pc.maps.sb.check(&mut since); }
@@ -399,7 +405,7 @@ impl FuseFs {
     /// file that was opened just now. A file that is open (or mapped: a mapping holds a handle) also keeps its size and
     /// its error sequence.
     pub(super) fn pc_drop_caches(&self) {
-        if !self.tr.dead() { let _ = self.flush_all(false); }
+        if !self.tr.dead() { let _ = self.flush_all(false, false); }
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
         for k in keys {
             let ino = Ino(k & filemap::INO_MASK);

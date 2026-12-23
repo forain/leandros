@@ -13715,7 +13715,7 @@ struct FuseDetached(fuse_server::Gone);
 impl fscore::detach::Detached for FuseDetached {
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
-    fn finalize(&self) {
+    fn finalize(self: alloc::sync::Arc<Self>) {
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         let g = self.0;
         if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || g.finish())) { g.finish(); }

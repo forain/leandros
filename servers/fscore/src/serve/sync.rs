@@ -5,17 +5,31 @@ use crate::filemap::{Fm, PageStore};
 use crate::syncer;
 use crate::traits::AddressSpaceOps;
 
+const EINTR: Errno = Errno(4);
 const CLOSING: u32 = 1 << 31;
 /// How long going read-only, finalise and umount wait for changes under way: one that is stuck (a lost device) must not hold them.
 pub const DRAIN_LIMIT_NS: u64 = 3_000_000_000;
 
-/// A whole-mount sync in progress: the teardown of the mount waits for it ([`Serve::umount_sync_with`]).
-struct Syncing<'a>(&'a Serve);
-impl Drop for Syncing<'_> { fn drop(&mut self) { self.0.syncs.fetch_sub(1, SeqCst); } }
+/// `PageStore::critical` of the kernel's store: the thread runs on until the matching `false`, so the guard it holds is dropped.
+#[cfg(feature = "kstore")]
+fn critical(on: bool) { crate::kstore::KSTORE.critical(on) }
+#[cfg(not(feature = "kstore"))]
+fn critical(_on: bool) {}
 
-/// A change of the mount in progress ([`Serve::changing`]).
+/// A whole-mount sync in progress: the teardown of the mount waits for it ([`Serve::umount_sync_with`]). The section is
+/// `critical`: others wait for the count, so the thread that raised it lowers it. A fatal signal ends the sync early.
+struct Syncing<'a>(&'a Serve, &'a dyn PageStore);
+impl Drop for Syncing<'_> {
+    fn drop(&mut self) {
+        // The last one: a detached mount may have waited for it (the reaper passes over one that is `syncing`).
+        if self.0.syncs.fetch_sub(1, SeqCst) & !CLOSING == 1 { core::sync::atomic::fence(SeqCst); crate::detach::kick(); }
+        self.1.critical(false);
+    }
+}
+
+/// A change of the mount in progress ([`Serve::changing`]); `critical` like [`Syncing`].
 pub struct Changing<'a>(Option<&'a Serve>);
-impl Drop for Changing<'_> { fn drop(&mut self) { if let Some(s) = self.0 { s.changes.fetch_sub(1, SeqCst); } } }
+impl Drop for Changing<'_> { fn drop(&mut self) { if let Some(s) = self.0 { s.changes.fetch_sub(1, SeqCst); critical(false); } } }
 
 impl Serve {
     /// The mount writes a local medium of its own (not memory-backed, not REMOTE, not an overlay, whose calls may sleep for a
@@ -30,6 +44,7 @@ impl Serve {
     pub fn changing(&self) -> Option<Changing<'_>> {
         if self.is_ro() { return None; }
         if !self.local_rw.load(Relaxed) { return Some(Changing(None)); }
+        critical(true);
         self.changes.fetch_add(1, SeqCst);
         let g = Changing(Some(self));
         core::sync::atomic::fence(SeqCst); // the count is visible before the read-only flag is read again
@@ -42,7 +57,7 @@ impl Serve {
         core::sync::atomic::fence(SeqCst);
         let t0 = store.now_ns();
         while self.changes.load(SeqCst) != 0 {
-            if killable && store.fatal() { return Err(Errno(4)); }
+            if killable && store.fatal() { return Err(EINTR); }
             if store.now_ns().saturating_sub(t0) > DRAIN_LIMIT_NS { return Err(EBUSY); }
             store.wait();
         }
@@ -72,23 +87,32 @@ impl Serve {
     }
 
     /// None: the mount is being torn down, whose own sync writes everything.
-    fn sync_enter(&self) -> Option<Syncing<'_>> {
-        let g = Syncing(self);
+    fn sync_enter<'a>(&'a self, store: &'a dyn PageStore) -> Option<Syncing<'a>> {
+        store.critical(true);
+        let g = Syncing(self, store);
         if self.syncs.fetch_add(1, SeqCst) & CLOSING != 0 { return None; }
         Some(g)
     }
 
+    /// A sync or flusher round is inside the mount.
+    pub fn syncing(&self) -> bool { self.syncs.load(SeqCst) & !CLOSING != 0 }
+
     /// First half of the teardown, before the server's `shutdown`: no sync(2), syncfs or flusher round that still holds this
     /// `Serve` may reach the server afterwards (the device may have its next owner by then), then the dirty pages of a
     /// writable `Back` mount and the server's `sync_fs`. A fatal signal of the caller does not cut it short: what is not
-    /// written here is lost.
-    pub fn umount_sync_with(&self, store: &dyn PageStore) -> R<()> {
+    /// written here is lost. Only the wait for the others ends with one, with None: nothing was written, the server may still be
+    /// in use, and the caller must leave the teardown (this call included) to somebody who can wait.
+    #[must_use]
+    pub fn umount_sync_with(&self, store: &dyn PageStore) -> Option<R<()>> {
         self.syncs.fetch_or(CLOSING, SeqCst);
-        while self.syncs.load(SeqCst) & !CLOSING != 0 { store.wait(); }
+        while self.syncing() {
+            if store.fatal() { return None; }
+            store.wait();
+        }
         // A change that looked the mount up before it left the registry; what the others wrote is synced even if one is stuck.
         let drained = self.drain(store, false);
-        if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return drained; }
-        drained.and(self.sync_all_with(store, true, false))
+        if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return Some(drained); }
+        Some(drained.and(self.sync_all_with(store, true, false)))
     }
 
     /// Bind the superblock id the page-cache keys of this mount use (the kernel's fast-path table does it at attach).
@@ -103,7 +127,7 @@ impl Serve {
     /// sync(2) of this mount against `store`: dirty files, then `sync_fs(wait)`. A mount without a bound superblock
     /// has no cached pages: only `sync_fs`.
     pub fn sync_with(&self, store: &dyn PageStore, wait: bool) -> R<()> {
-        let Some(_g) = self.sync_enter() else { return Ok(()) };
+        let Some(_g) = self.sync_enter(store) else { return Ok(()) };
         self.sync_all_with(store, wait, true)
     }
 
@@ -126,7 +150,7 @@ impl Serve {
 
     /// One flusher round of this mount (see [`syncer::flush_tick`]); a read-only mount does nothing.
     pub fn flush_tick_with(&self, store: &dyn PageStore, st: &mut syncer::FlushState, now: u64) -> usize {
-        let Some(_g) = self.sync_enter() else { return 0 };
+        let Some(_g) = self.sync_enter(store) else { return 0 };
         match self.fm_with(store) {
             Some(fm) => syncer::flush_tick(&fm, &*self.fs, st, now, self.is_ro()),
             None => 0,
@@ -136,7 +160,7 @@ impl Serve {
     /// Finish the mount for reboot, poweroff or kexec: no more mutations, everything written back, the server told to
     /// finish. The mount stays visible and read-only.
     pub fn finalize_with(&self, store: &dyn PageStore) -> R<()> {
-        let Some(_g) = self.sync_enter() else { return Ok(()) };
+        let Some(_g) = self.sync_enter(store) else { return Ok(()) };
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
         let drained = self.drain(store, false);
@@ -149,7 +173,7 @@ impl Serve {
     /// on an error the mount is read-write again. A REMOTE mount goes read-only also when its server took not every page
     /// (Linux ignores that too; fsync reports it to the writer).
     pub fn prepare_ro_with(&self, store: &dyn PageStore) -> R<()> {
-        let Some(_g) = self.sync_enter() else { return Err(EBUSY) };
+        let Some(_g) = self.sync_enter(store) else { return Err(EBUSY) };
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
         // Writers are counted after the drain: an open for writing that passed the read-only check is in the table by then.
@@ -185,7 +209,7 @@ impl Serve {
     #[cfg(feature = "kstore")]
     pub fn fsync_fid(&self, fid: u64, datasync: bool) -> R<()> { self.fsync_with(&crate::kstore::KSTORE, fid, datasync) }
     #[cfg(feature = "kstore")]
-    pub fn umount_sync(&self) -> R<()> { self.umount_sync_with(&crate::kstore::KSTORE) }
+    pub fn umount_sync(&self) -> Option<R<()>> { self.umount_sync_with(&crate::kstore::KSTORE) }
     #[cfg(feature = "kstore")]
     pub fn flush_tick(&self, st: &mut syncer::FlushState, now: u64) -> usize { self.flush_tick_with(&crate::kstore::KSTORE, st, now) }
     #[cfg(feature = "kstore")]

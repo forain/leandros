@@ -10,7 +10,8 @@ Boots the guest twice with private copies of the boot image and extra virtio dis
         Linux loop mount of the image FILE sees them, the changes are exactly the setattr (tree equal otherwise).
     B   volume UUID not listed: a rw mount is refused (EROFS), the image is byte-identical afterwards, `-o ro` works.
     D   parent pointers (gate rule): rw refused, image identical, `-o ro` works.
-    C   chmod + fsync of the file, then the VM is killed (no umount): a Linux loop mount of a COPY replays the log and shows the new
+    C   `killmt 200 fsmark`: processes killed during changes, syncs and unmounts; remount read-only and umount work afterwards. Then
+        chmod + fsync of the file, then the VM is killed (no umount): a Linux loop mount of a COPY replays the log and shows the new
         mode, so the acknowledged fsync reached the log.
     RS  control for the fence: an unmounted volume takes a raw write (the same dd that A refused), so the refusal proves the fence.
   boot 2, default command line (xfs.rw=0): A and B mounted rw are refused (EROFS), `-o ro` works, every image is byte-identical.
@@ -234,6 +235,12 @@ def main():
         check("A statfs answers", "A_DF=" in out and val(out, "A_UMNT") == "0", out)
         check("B (uuid not listed): rw refused, ro works", val(out, "B_RW") not in (None, "0") and val(out, "B_RO") == "0" and val(out, "B_LS") == "4", out)
         check("D (parent pointers): rw refused, ro works", val(out, "D_RW") not in (None, "0") and val(out, "D_RO") == "0", out)
+        # processes killed in the middle of changes and syncs leave a mount that can go read-only and be unmounted
+        out = guest("C=$(findl rwc); mkdir -p /mnt/c; mount -t xfs $C /mnt/c; echo M_MNT=$?; /bin/killmt 200 fsmark /mnt/c; echo M_RC=$?; "
+                    "grep -c ' /mnt/c ' /proc/mounts; mount -t xfs $C /mnt/c && chmod 644 /mnt/c/f1 /mnt/c/f2; echo M_AGAIN=$?; umount /mnt/c; echo M_UMNT=$?; echo END_M", timeout=400)
+        print(out.strip()[-800:])
+        check("kills during changes, syncs and unmounts leave the mount usable", val(out, "M_MNT") == "0" and val(out, "M_RC") == "0"
+              and val(out, "M_AGAIN") == "0" and val(out, "M_UMNT") == "0", out)
         # C: setattr + fsync, then the VM dies without an umount
         out = guest(
             "C=$(findl rwc); mkdir -p /mnt/c; mount -t xfs $C /mnt/c; echo C_MNT=$?; chmod 751 /mnt/c/f1; echo C_CHMOD=$?; "

@@ -1053,7 +1053,7 @@ struct MemDetached(Arc<Mnt>);
 impl fscore::detach::Detached for MemDetached {
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { !idle(&self.0) }
-    fn finalize(&self) {
+    fn finalize(self: Arc<Self>) {
         {
             let mut g = DETACHED.lock();
             g.remove(&self.0.port);
