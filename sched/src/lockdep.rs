@@ -138,10 +138,11 @@ pub fn slot_acquire(key: usize, must_hold_nothing: bool) {
     });
 }
 
-/// `irq_save` returned `flags`.
+/// `irq_save` returned `flags`. Not counted inside the checker, like the restore that belongs to it.
 #[inline]
 pub fn note_save(flags: usize, loc: &'static Location<'static>) {
     let c = cpu();
+    if BUSY[c].load(Relaxed) { return; }
     CORE.irq_save(c, flags, loc as *const _ as usize);
 }
 
@@ -161,9 +162,16 @@ pub fn window() {
     guarded(|c, o| CORE.window(c, s, o));
 }
 
-/// Hard-IRQ entry (after `irqctx::irq_enter`'s count).
+/// Hard-IRQ entry (after `irqctx::irq_enter`'s count). An interrupt that hits this CPU inside the
+/// checker is not followed at all: `guarded` leaves out its exit, so its entry must not count
+/// either. (It did: after `IRQ_NEST_MAX` such interrupts every lock the interrupted code held was
+/// printed as held at irq-exit, and a save counted there was a finding at the next syscall exit.)
 #[inline]
-pub fn irq_enter() { if on() { CORE.irq_enter(cpu()); } }
+pub fn irq_enter() {
+    if !on() { return; }
+    let c = cpu();
+    if !BUSY[c].load(Relaxed) { CORE.irq_enter(c); }
+}
 
 /// Hard-IRQ exit (before `irqctx::irq_exit`'s count).
 #[inline]
@@ -193,6 +201,20 @@ fn dump_held(c: usize, what: &str, from: usize) {
         let _ = Raw.write_str("\n");
         i += 1;
     }
+}
+
+/// An interrupt that arrives while this CPU is inside the checker, with an `irq_save` pair in its
+/// handler, leaves nothing counted (ktest). The caller has IRQs masked.
+pub fn selftest_irq_inside() -> bool {
+    let c = cpu();
+    let before = CORE.pending(c);
+    BUSY[c].store(true, Relaxed);
+    irq_enter();
+    note_save(0, Location::caller());
+    note_restore(0, Location::caller());
+    irq_exit();
+    BUSY[c].store(false, Relaxed);
+    CORE.pending(c) == before
 }
 
 pub fn nmi_enter() { NMI[cpu()].store(true, Relaxed); }

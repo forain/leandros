@@ -63,7 +63,7 @@ impl Cell {
     fn unlock(&self) { self.lock.store(0, Ordering::Release); }
 }
 
-static CELLS: mm::tasktab::TaskArray<Cell, 1, MAX_TASKS> = mm::tasktab::TaskArray::new();
+static CELLS: mm::tasktab::TaskArray<Cell, {mm::tasktab::idx::FSCTX}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 pub(crate) fn tasktab_register() { CELLS.register(); }
 /// A fresh window page is all zero; Rust does not promise that this reads as
 /// `None` for `Option<Data>` (`publish` would drop the "old" value). Boot check.

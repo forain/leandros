@@ -393,8 +393,8 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
 /// follows for the same task. Per task rather than per CPU so that a
 /// reschedule (and migration) between the two cannot hand the record to
 /// another task or lose it.
-static RESTART_NR: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, 3, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
-static RESTART_A0: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, 4, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+static RESTART_NR: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, {mm::tasktab::idx::RESTART_NR}, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+static RESTART_A0: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, {mm::tasktab::idx::RESTART_A0}, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
 pub(crate) fn tasktab_register() { RESTART_NR.register(); RESTART_A0.register(); }
 
 /// A new task in slot `i` starts with no pending restart.
@@ -856,7 +856,7 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
             l.cont_pending = false;
         }
         let mut n = 0;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             let park = match rq.get_mut(i) {
                 Some(t) => {
                     if t.tgid != tgid || t.state == crate::task::TaskState::Zombie { continue; }
@@ -957,7 +957,7 @@ pub fn stop_now_if_pending(sig: u32) -> bool {
             .unwrap_or(0);
         if handler != 0 { return false; } // caught (or SIG_IGN, never sent): EINTR path
         let mut found = false;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
                 if t.tgid != tgid { continue; }
                 if t.signal_pending & bit != 0 {
@@ -1001,7 +1001,7 @@ pub fn stop_now_if_pending(sig: u32) -> bool {
 /// Evaluated against a run-queue borrow: `kill_orphaned_pgrps` scans several
 /// groups under one acquisition.
 fn pgrp_orphaned_locked(rq: &super::runqueue::RunQueue, pgid: super::task::Pid) -> bool {
-    for i in rq.live_slots() {
+    for i in rq.pgrp_slots(pgid) {
         if let Some(t) = rq.get(i) {
             if t.pgid != pgid || t.pid != t.tgid
                 || t.state == crate::task::TaskState::Zombie { continue; }
@@ -1031,7 +1031,7 @@ pub fn pgrp_is_orphaned(pgid: super::task::Pid) -> bool {
 /// only: `stop_signal` lives there, and a non-leader thread's `pgid` may be
 /// stale (see `current_sid_pgid`).
 fn pgrp_has_stopped_locked(rq: &super::runqueue::RunQueue, pgid: super::task::Pid) -> bool {
-    for i in rq.live_slots() {
+    for i in rq.pgrp_slots(pgid) {
         if let Some(t) = rq.get(i) {
             if t.pgid != pgid || t.pid != t.tgid
                 || t.state == crate::task::TaskState::Zombie { continue; }
@@ -1059,33 +1059,31 @@ pub(crate) fn kill_orphaned_pgrps(exiting: super::task::Pid) {
     let mut n = 0usize;
     {
         let rq = super::RUN_QUEUE.lock();
-        let (my_pgid, my_sid) = match rq.find_pid(exiting) {
-            Some(t) => (t.pgid, t.sid),
+        let (my_pgid, my_sid, my_ppid) = match rq.find_pid(exiting) {
+            Some(t) => (t.pgid, t.sid, t.ppid),
             None => return,
         };
+        // Its own group loses an anchor only if this process was one: its parent
+        // sits in another group of the same session (Linux kill_orphaned_pgrp).
+        let anchored = rq.find_pid(my_ppid).and_then(|p| rq.find_pid(p.tgid))
+            .map_or(false, |p| p.pgid != my_pgid && p.sid == my_sid);
         let mut cands = [0 as super::task::Pid; MAX_GROUPS];
         let mut nc = 0usize;
-        if my_pgid != 0 { cands[nc] = my_pgid; nc += 1; }
-        for i in rq.live_slots() {
+        if my_pgid != 0 && anchored { cands[nc] = my_pgid; nc += 1; }
+        for i in rq.child_slots(exiting) {
             if let Some(t) = rq.get(i) {
                 if t.pid != t.tgid || t.state == crate::task::TaskState::Zombie
                     || t.sid != my_sid || t.pgid == 0 || t.pgid == my_pgid { continue; }
                 // A child of the exiting process, in its session, in another
                 // group: the exiting process was what kept that group anchored.
-                // The cheap field tests above run first; `find_pid` is a scan,
-                // and this runs on every process exit.
-                let parent_tgid = if t.ppid == exiting { exiting } else {
-                    rq.find_pid(t.ppid).map(|p| p.tgid).unwrap_or(t.ppid)
-                };
-                if parent_tgid != exiting { continue; }
                 if cands[..nc].contains(&t.pgid) { continue; }
                 if nc < MAX_GROUPS { cands[nc] = t.pgid; nc += 1; }
             }
         }
-        // Stopped members first: that is one linear pass and almost always
-        // false, and only then the parent-per-member orphan scan.
+        // The orphan test first: it ends at the first member that is still
+        // anchored, where the search for a stopped one goes through them all.
         for &g in &cands[..nc] {
-            if pgrp_has_stopped_locked(&rq, g) && pgrp_orphaned_locked(&rq, g) {
+            if pgrp_orphaned_locked(&rq, g) && pgrp_has_stopped_locked(&rq, g) {
                 doomed[n] = g; n += 1;
             }
         }
@@ -1109,7 +1107,7 @@ pub(crate) fn hup_orphaned_stopped_pgrps(cands: &[super::task::Pid]) {
     {
         let rq = super::RUN_QUEUE.lock();
         for &g in cands {
-            if n < doomed.len() && pgrp_has_stopped_locked(&rq, g) && pgrp_orphaned_locked(&rq, g) {
+            if n < doomed.len() && pgrp_orphaned_locked(&rq, g) && pgrp_has_stopped_locked(&rq, g) {
                 doomed[n] = g; n += 1;
             }
         }
@@ -1140,7 +1138,7 @@ pub fn fatal_signal_pending() -> bool {
     } else {
         return true; // leader gone: the group is dying
     }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid && t.signal_pending & bit != 0 { return true; }
         }

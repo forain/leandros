@@ -827,6 +827,10 @@ fn t_lockdep() -> T {
     let prev = sched::lockdep::mode();
     sched::lockdep::set_mode(1);
     sched::lockdep::selftest_mark(true);
+    let f = sched::ksync::irq_save();
+    let clean = sched::lockdep::selftest_irq_inside();
+    sched::ksync::irq_restore(f);
+    t.check(clean, "an interrupt inside the checker leaves no entry or save counted");
     let n0 = sched::lockdep::nreports();
     // Pretend handler: A then B (counts as IRQ context), then a plain spin lock.
     let f = sched::ksync::irq_save();

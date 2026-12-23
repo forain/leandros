@@ -25,6 +25,7 @@ Options:
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk)
+                             heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
@@ -501,6 +502,7 @@ ALONENEW = [
                 "host:ec2inittest.py",
                 "host:irqctxtest.py",
                 "host:irqpanictest.py",
+                "host:heldcputest.py",
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
@@ -882,9 +884,11 @@ SUITES = {
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],
+    # Boot self test of keyed poll wakes: a colliding key wakes nobody, the real one does (own boot: sched.keyselftest=1).
+    "keysel": ["/bin/sh -c 'i=0; while [ $i -lt 90 ]; do dmesg | grep -q \"KEYSELFTEST. result=\" && break; sleep 1; i=$((i+1)); done; dmesg | grep KEYSELFTEST; dmesg | grep -q \"KEYSELFTEST. result=PASS\"'"],
     # Scheduler fairness / latency across CPUs (lane starvefix): relative-lag migration must keep CPU hogs fair
     # (schedstress fair), wakes prompt, and no spinner starved.
-    "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
+    "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short latestart", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
     # Narrow poll parks of blocked /dev/netctl and console readers.
     "pollnarrow": ["host:pollnarrowtest.py"],
     # Narrow poll parks of TCP listeners, and their accept latency.
@@ -990,6 +994,7 @@ SUITES = {
     "usbisoch": ["host:usbisochtest.py"],
     "blkslow": ["host:blkslowtest.py"],
     "s3gs": ["host:s3gstest.py"],
+    "heldcpu": ["host:heldcputest.py"],
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
@@ -1068,6 +1073,8 @@ SUITES = {
     "taskmax": ["/bin/taskmaxtest"],
     # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=100, set below).
     "tasktabinj": ["/bin/taskmaxtest tasktabinj"],
+    # fork, exit and wait must not get slower with the number of processes: medians at 1000 and ~16000 sleepers.
+    "forkscale": ["/bin/taskmaxtest forkscale"],
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
@@ -2338,7 +2345,7 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
-    if "taskmax" in suites:
+    if "taskmax" in suites or "forkscale" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
     if small:
         os.environ.setdefault("LEANDROS_QEMU_MEM", SMALL_RAM[small[0]])  # small on purpose; one suite here, see the split above
@@ -2354,6 +2361,8 @@ def main(argv, _claimed=False):
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
+    if "keysel" in suites and cmdline is None:
+        cmdline = "sched.keyselftest=1"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
@@ -2462,6 +2471,7 @@ def main(argv, _claimed=False):
             all_ok = False
             continue
         miss_seen = kill_seen = False
+        link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
             for c in cmds:
                 def attempt(c, first=True):
@@ -2591,9 +2601,9 @@ def main(argv, _claimed=False):
                 # command after which it is non-zero fails the run.
                 # The same for a group kill that freed the stack of a linked waiter or reaped a lock holder
                 # (sched/src/killcheck.rs).
-                if not (miss_seen and kill_seen) and not self_boots(c) and driver._qemu_pid() is not None:
+                if not (miss_seen and kill_seen and link_seen) and not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = driver.serial_run("grep '^# sigfast' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", timeout=60, arch=arch)
+                        q = driver.serial_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", timeout=60, arch=arch)
                         left = [f"{k}={v}" for k, v in re.findall(r"^kill_(stale_nodes|pinned_reaped) (\d+)", q["output"], re.M) if int(v)]
                         if left and not kill_seen:
                             kill_seen = True
@@ -2602,7 +2612,7 @@ def main(argv, _claimed=False):
                             res.write(f"=== group-kill guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "group-kill-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["kill_" + x.split("=")[0] for x in left]})
-                        m = re.search(r"\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
+                        m = re.search(r"# sigfast.*?\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
                         if m and int(m.group(1)) > 0 and not miss_seen:
                             miss_seen = True
                             all_ok = False
@@ -2610,6 +2620,16 @@ def main(argv, _claimed=False):
                             res.write(f"=== sig_kick guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "sig_kick-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["sig_kick_miss"]})
+                        # Task lists (children, threads, process groups): the checker repairs a wrong link, so
+                        # nothing else shows that a writer of ppid/tgid/pgid forgot RunQueue::relink.
+                        m = re.search(r"\blink_bad (\d+)\b", q["output"])
+                        if m and int(m.group(1)) > 0 and not link_seen:
+                            link_seen = True
+                            all_ok = False
+                            print(f"=== task list guard: FAIL link_bad={m.group(1)} (after {c})", flush=True)
+                            res.write(f"=== task list guard: FAIL after {c}\n{q['output']}\n")
+                            entry["results"].append({"cmd": "link_bad-guard", "rc": 1, "status": "ok",
+                                                     "secs": 0, "fails": ["link_bad"]})
                     except Exception:  # noqa: BLE001
                         pass
         if os.path.exists(driver.SERIAL_LOG):

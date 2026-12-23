@@ -86,6 +86,10 @@ pub struct SchedSlot {
     /// EEVDF virtual runtime / deadline (NICE0 tick units, see task.rs).
     pub vr: AtomicU64,
     pub vd: AtomicU64,
+    /// The home queue's reference (`min_vr`) when the task last left Ready: its
+    /// credit on another queue at the next wake is measured against this one
+    /// (`RqGuard::wake_ref`), so sleeping earns none.
+    pub leave_ref: AtomicU64,
     // ── line 2: dispatch mirror ──
     pub m_ctx: AtomicUsize,
     pub m_kst: AtomicUsize,
@@ -116,6 +120,8 @@ pub struct SchedSlot {
     /// (`cg_time`). Written under TASKS.
     pub cg_cpu0: AtomicU64,
     pub cg_sys0: AtomicU64,
+    /// When the hung-ready watchdog last reported the task (`scan_check`).
+    pub hung_said: AtomicU64,
     /// Dispatch-in-flight state, on its own cache line (see `RunAcct`).
     pub run: RunAcct,
     // ── line 4: per-thread rusage (lane procfs) ──
@@ -136,6 +142,8 @@ pub struct SchedSlot {
     /// `Task::weight`; `weight` is this one scaled by the task's cgroup (`cgweight`), usually the same. Written under
     /// `RQ[cpu]`.
     pub w_base: AtomicU32,
+    /// Sleeping locks the task holds or is queued for, and its `must_finish_begin` sections (`ksync::klocks_held`).
+    pub klocks: AtomicU32,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
@@ -177,7 +185,7 @@ impl SchedSlot {
 const _: () = assert!(core::mem::offset_of!(SchedSlot, nvcsw) % 64 == 0);
 
 /// Per-slot scheduler state, in the task-table window (`mm::tasktab`); grows with the slots in use.
-pub static SCHED: mm::tasktab::TaskArray<SchedSlot, 0, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub static SCHED: mm::tasktab::TaskArray<SchedSlot, {mm::tasktab::idx::SCHED}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 
 /// `Task::slot` of a task not (yet) in the table.
 pub const NO_SLOT: u16 = u16::MAX;
@@ -265,6 +273,7 @@ pub(crate) fn note_state(idx: u16, old: TaskState, new: TaskState) {
         R4_LAST_ST.store(((old as u32) << 8) | new as u32, Ordering::Relaxed);
     } else if s.on_rq.load(Ordering::Relaxed) != 0 {
         g.remove(i);
+        g.note_leave(i);
         R4_DEQ.fetch_add(1, Ordering::Relaxed);
     }
     drop(g);
@@ -357,7 +366,7 @@ pub static GEN_MISS: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds per 100 Hz tick: vruntime is charged `VT_PER_TICK` per tick
 /// of real CPU time (nice 0), measured in ns.
-const NS_PER_TICK: u64 = 10_000_000;
+pub(crate) const NS_PER_TICK: u64 = 10_000_000;
 
 #[inline]
 pub(crate) fn vr(idx: usize) -> u64 { SCHED[idx].vr.load(Ordering::Relaxed) }
@@ -568,6 +577,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.sb_slow.store(0, Ordering::Relaxed);
     s.yl.store(0, Ordering::Relaxed);
     s.wait_node.store(false, Ordering::Relaxed);
+    s.klocks.store(0, Ordering::Relaxed);
     s.w_base.store(t.weight.max(1), Ordering::Relaxed);
     s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
@@ -708,11 +718,12 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
     crate::fsctx::check(idx, t);
     if t.state == TaskState::Ready && s.on_cpu.load(Ordering::Relaxed) == 0 && idle_cpu && !filtered {
         let since = s.ready_since.load(Ordering::Relaxed);
-        if now_ns.saturating_sub(since) > 1_000_000_000 {
+        // Reported once per second per task. `ready_since` stays as it is: the pick reads it (`RqGuard::overdue`).
+        if now_ns.saturating_sub(since.max(s.hung_said.load(Ordering::Relaxed))) > 1_000_000_000 {
             HUNG_READY.fetch_add(1, Ordering::Relaxed);
             HUNG_READY_PID.store(t.pid, Ordering::Relaxed);
             crate::cpuq::READY_WAIT_MAX_NS.fetch_max(now_ns.saturating_sub(since), Ordering::Relaxed);
-            s.ready_since.store(now_ns, Ordering::Relaxed); // once per second per task
+            s.hung_said.store(now_ns, Ordering::Relaxed);
             // At most one console line a second in all: this runs under
             // every scheduler lock and a serial line is slow (TCG).
             static LAST_PRINT: AtomicU64 = AtomicU64::new(0);
@@ -741,11 +752,11 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " dispatches {} mirror_miss {} mirror_field {} state_miss {} hung_ready {} hung_pid {} rqmiss {} rqmiss_pid {} woken_late {} rq_bad {} gen_miss {} stale {} sb_fast {} sb_slow {} r4_deq {} r4_running {}",
+    write!(f, " dispatches {} mirror_miss {} mirror_field {} state_miss {} hung_ready {} hung_pid {} rqmiss {} rqmiss_pid {} woken_late {} rq_bad {} gen_miss {} link_bad {} stale {} sb_fast {} sb_slow {} r4_deq {} r4_running {}",
         l(&DISPATCHES), l(&MIRROR_MISS), MIRROR_MISS_FIELD.load(Ordering::Relaxed),
         l(&STATE_MISS), l(&HUNG_READY), HUNG_READY_PID.load(Ordering::Relaxed),
         l(&RQMISS), RQMISS_PID.load(Ordering::Relaxed), l(&WOKEN_LATE), l(&RQ_BAD), l(&GEN_MISS),
-        l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
+        l(&crate::runqueue::LINK_BAD), l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
     write!(f, " fsctx_miss {}", crate::fsctx::MISS.load(Ordering::Relaxed))?;
     let l4 = R4_LAST.load(Ordering::Relaxed);
     if l4 != 0 {

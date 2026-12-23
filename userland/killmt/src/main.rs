@@ -771,6 +771,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--exec-child") { exec_child_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-spin") { proclife::exec_spin_main(&args); }
+    if args.get(1).map(|s| s.as_str()) == Some("--exec-kidwait") { proclife::exec_kidwait_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-state") { proclife::exec_state_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--own-table") { proclife::own_table_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-plain") {
