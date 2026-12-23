@@ -22,6 +22,7 @@ use drivers::blkdev as virtio_blk;
 mod cpflags;
 mod lxchain;
 mod slotmag;
+mod errdevs;
 mod durable;
 mod ownerfix;
 mod trim;
@@ -1322,7 +1323,7 @@ impl BlockCache {
             self.scratch_r.fill(0);
             return None;
         }
-        if !io_read_block(IO_READ_MISS, dev, blk, self.data_mut(i)) {
+        if meta_read_fails(dev) || !io_read_block(IO_READ_MISS, dev, blk, self.data_mut(i)) {
             // Never cache a failed read as valid zeros: the request reports
             // EIO, and the device refuses writes from now on (the mount is
             // read-only) so nothing derived from zeroed metadata reaches disk.
@@ -2016,22 +2017,21 @@ fn io_read_blocks(kind: usize, dev: usize, blk: u64, buf: &mut [u8]) -> bool {
     r
 }
 
+/// Test only: this metadata read fails (`f2fsmeta` of /proc/sys/vm/failnth, on the volume mounted last under /mnt/).
+fn meta_read_fails(dev: usize) -> bool { durable::is_test_volume(dev) && mm::failinj::fail(mm::failinj::F2FS_META) }
+
 /// Devices with a failed read: their writes are refused (per-mount I/O-error
 /// state, read-only until remount).
-static IO_ERR_DEVS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-fn io_err_mark(dev: usize) {
-    if dev < 32 && IO_ERR_DEVS.fetch_or(1 << dev, atomic::Ordering::Relaxed) & (1 << dev) == 0 {
-        dbg_str("[F2FS] device read failed: mount is now read-only (I/O error)\n");
-    }
-}
+static IO_ERR_DEVS: errdevs::ErrDevs = errdevs::ErrDevs::new();
+fn io_err_mark(dev: usize) { io_err_mark_why(dev, "device read failed: mount is now read-only (I/O error)"); }
 fn io_err_mark_why(dev: usize, why: &str) {
-    if dev < 32 && IO_ERR_DEVS.fetch_or(1 << dev, atomic::Ordering::Relaxed) & (1 << dev) == 0 {
+    if IO_ERR_DEVS.mark(dev) {
         dbg_str("[F2FS] ");
         dbg_str(why);
         dbg_str("\n");
     }
 }
-fn io_err(dev: usize) -> bool { dev < 32 && IO_ERR_DEVS.load(atomic::Ordering::Relaxed) & (1 << dev) != 0 }
+fn io_err(dev: usize) -> bool { IO_ERR_DEVS.has(dev) }
 
 fn io_write_block(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if io_err(dev) { return false; }
@@ -2552,7 +2552,9 @@ fn fetch_read(dev: usize, r: FetchRange) -> Option<(alloc::vec::Vec<u8>, bool)> 
     if buf.try_reserve_exact(r.n * BLOCK_SIZE).is_err() { return None; }
     buf.resize(r.n * BLOCK_SIZE, 0);
     let t0 = sched::monotonic_ns();
-    let ok = if r.n == 1 {
+    let ok = if meta_read_fails(dev) {
+        false
+    } else if r.n == 1 {
         virtio_blk::read_block(dev, r.blk, (&mut buf[..BLOCK_SIZE]).try_into().unwrap())
     } else {
         virtio_blk::read_blocks(dev, r.blk, &mut buf)
