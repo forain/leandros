@@ -1,0 +1,120 @@
+//! nettest — IPv4 networking basics through the net server, with the results Linux gives. The same program builds for a
+//! Linux host (`cargo run -p nettest`, in `userland/`) and for LeandrOS, so the two outputs can be compared.
+//!
+//!   nettest [-g GATEWAY] [-d DNS_SERVER] [-n NAME] [-t IP:PORT]
+//!
+//!   -g  ICMP echo target (default: the default route's gateway from /proc/net/route, the way `route -n` finds it —
+//!       10.0.2.2 on QEMU user-net, 192.168.105.1 on a Mac running socket_vmnet; 10.0.2.2 if the file has no default
+//!       route)
+//!   -d  DNS server for the raw UDP and TCP queries (default: the first nameserver in /etc/resolv.conf)
+//!   -n  name to resolve (default example.com)
+//!   -t  optional HTTP server for a TCP GET (e.g. a host `python3 -m http.server`); the case is SKIPped without it
+//!
+//! Cases:
+//!   icmp_raw / icmp_dgram   4 echo requests to the gateway over SOCK_RAW (root only; EPERM for others) and over the
+//!                           unprivileged SOCK_DGRAM ping socket, each reply awaited with poll(); 4/4 replies required
+//!   icmp_nonblock           MSG_DONTWAIT recvfrom on an idle ICMP socket is EAGAIN at once
+//!   icmp_poll_timeout       poll() for a reply that never comes (TEST-NET-1; echo replies with another seq are strays,
+//!                           ignored) returns 0 after its timeout, not early, not never
+//!   icmp_recv_eintr         a blocking recvfrom with nothing to read is ended by SIGALRM with EINTR (handler without
+//!                           SA_RESTART)
+//!   icmp_peek               MSG_PEEK on a ping socket leaves the reply queued: two peeks and the real read return the
+//!                           same bytes, poll stays POLLIN and FIONREAD (if supported) is the reply's length until the
+//!                           read, then 0
+//!   icmp_recvmsg            recvmsg scatters ONE reply over two iovecs and fills msg_name with the gateway's address
+//!   udp_dns_raw             hand-built DNS A query over UDP, answer matched by id with QR set and RCODE 0
+//!   udp_getaddrinfo         libc resolver (musl: UDP via /etc/resolv.conf)
+//!   tcp_dns                 the same query over TCP port 53 (2-byte length)
+//!   tcp_http                GET / from -t, expects an "HTTP/1." status line
+//!   tcp_shutdown            over 127.0.0.1: SHUT_WR on the client is EOF for the server while the server's reply still
+//!                           reaches the client; shutdown() of an unconnected socket and of a listener is
+//!                           ENOTCONN
+//!   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are SOCK_DGRAM/IPPROTO_ICMP
+//!   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen 4) before and after connect, an accepted
+//!                           socket inherits it and SO_KEEPALIVE from the listener, and the TCP level is ENOPROTOOPT on
+//!                           UDP and EOPNOTSUPP on AF_UNIX, as on Linux
+//!   tcp_nodelay_latency     informational (SKIP): write-write-read round time over 127.0.0.1 and the packet count of a
+//!                           small-write burst to the DNS server, Nagle vs NODELAY
+//!   tcp_keepalive           SO_KEEPALIVE and TCP_KEEPIDLE/INTVL/CNT: Linux defaults (0, 7200, 75, 9), set/get round
+//!                           trip, EINVAL out of range, SO_KEEPALIVE on UDP and AF_UNIX; then a 127.0.0.1 connection
+//!                           with idle=1 intvl=1 cnt=2 (dead after 3 s without an answer) sits idle 6 s and still
+//!                           carries data both ways: the deadline does not kill a peer that answers its probes
+//!   tcp_keepalive_probes    an idle connection to the DNS server sends >= 3 more packets in 4 s with a 1 s keepalive
+//!                           than without one
+//!   ping_tool               /bin/ping -c 2 GATEWAY gets 2 replies and writes nothing to stderr (its SOCK_RAW reads carry
+//!                           the IPv4 header; the libc startup prints no debug)
+//!   proc_net_route          /proc/net/route has an UP|GATEWAY default route
+//!   proc_net_dev            the default route's interface is in /proc/net/dev and its tx_packets grew across the ICMP
+//!                           cases
+//!   proc_net_tcp            a 127.0.0.1 listener (st 0A) and both ends of a connection to it (st 01) appear with our euid
+//!   proc_net_udp            a bound UDP socket appears (st 07)
+//!   proc_net_unix           a listening AF_UNIX path appears with __SO_ACCEPTCON
+//!
+//! Output: "<name>: PASS|FAIL ...|SKIP ..." per case and a summary "nettest: N passed, M failed, K skipped". Exit
+//! status = failures (capped).
+
+mod icmp;
+mod proc;
+mod sys;
+mod tcp;
+mod udp;
+
+use sys::*;
+
+/// NETTEST_ONLY=name,name: run just those groups (a bisection aid); unset runs all.
+fn want(name: &str) -> bool { std::env::var("NETTEST_ONLY").map_or(true, |o| o.contains(name)) }
+
+fn usage() -> ! {
+    eprintln!("usage: nettest [-g gateway] [-d dns] [-n name] [-t ip:port]");
+    std::process::exit(2)
+}
+
+fn main() {
+    // std ignores SIGPIPE and catches SIGSEGV; the cases (and /bin/ping) want both as a C program has them.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); libc::signal(libc::SIGSEGV, libc::SIG_DFL); }
+    let (mut gw, mut dns, mut name, mut http) = (None, None, "example.com".to_string(), None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        // "-g X" and "-gX", like getopt
+        let Some((o, rest)) = a.strip_prefix('-').and_then(|a| Some((a.chars().next()?, a.get(1..)?.to_string()))) else { break };
+        if !"gdnt".contains(o) { usage(); }
+        let v = if rest.is_empty() { args.next().unwrap_or_else(|| usage()) } else { rest };
+        match o { 'g' => gw = Some(v), 'd' => dns = Some(v), 'n' => name = v, _ => http = Some(v) }
+    }
+    let route = proc::default_route();
+    let gw = gw.or_else(|| route.as_ref().map(|r| r.0.clone())).unwrap_or_else(|| "10.0.2.2".into());
+    let dns = dns.or_else(proc::first_nameserver).unwrap_or_else(|| gw.clone());
+    let (gw, dns, name) = (gw.as_str(), dns.as_str(), name.as_str());
+    println!("nettest: uid {}, gateway {gw}, dns {dns}, name {name}", euid());
+
+    let ifn = route.as_ref().map_or("", |r| r.1.as_str());
+    proc::route(route.as_ref());
+    let tx0 = if route.is_some() { proc::dev_tx_packets(ifn) } else { None };
+    if want("icmp_echo_case_icmp_raw") { icmp::echo("icmp_raw", libc::SOCK_RAW, gw); }
+    if want("icmp_echo_case_icmp_dgram") { icmp::echo("icmp_dgram", libc::SOCK_DGRAM, gw); }
+    if want("icmp_timeout_cases") { icmp::timeouts(); }
+    if want("icmp_peek_cases") { icmp::peek(gw); }
+    if want("ping_tool") { icmp::ping_tool(gw); }
+    if want("udp_dns_raw") { udp::dns_raw(dns, name); }
+    if want("udp_getaddrinfo") { udp::getaddrinfo(name); }
+    if want("tcp_dns") { tcp::dns(dns, name); }
+    if want("tcp_http") { tcp::http(http.as_deref()); }
+    if want("tcp_shutdown") { tcp::shutdown(); }
+    if want("tcp_kill_closes") { tcp::kill_closes(); }
+    if want("lo_slash8") { tcp::lo_slash8(); }
+    if want("raw_close_delivers") { icmp::raw_close_delivers(); }
+    if want("icmp_sockopt") { icmp::sockopt(); }
+    if want("tcp_nodelay") { tcp::nodelay(); }
+    if want("tcp_nodelay_latency") { tcp::nodelay_latency(dns, ifn); }
+    if want("tcp_keepalive") { tcp::keepalive(); }
+    if want("tcp_keepalive_probes") { tcp::keepalive_probes(dns, ifn); }
+    if want("proc_net_dev") { proc::dev(ifn, tx0); }
+    if want("proc_net_tcp") { proc::tcp(); }
+    if want("proc_net_udp") { proc::udp(); }
+    if want("proc_net_unix") { proc::unix(); }
+    if want("connect_unspec") { udp::connect_unspec(); }
+
+    let (p, f, s) = totals();
+    println!("nettest: {p} passed, {f} failed, {s} skipped");
+    std::process::exit(f.min(100) as i32);
+}
