@@ -205,6 +205,7 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py -
 | `fsabi`, `fsmod`, `fusemod`, `ovlmod` | the filesystem-module ABI (`hellofs`), xfs as a module, FUSE as a module (autoload, `EBUSY`, daemon, reload, blacklist), overlay as a module (including mount/`rmmod` races) |
 | `fuse`, `odirect`, `f2fsstress` | FUSE data path and shared mappings, `O_DIRECT`, an eight-process f2fs stress with a watchdog |
 | `xfsro`, `xfsrecov` | xfs read-only and recovery on crafted images (13 dirty images, two boots per image; long host timeouts); crash matrices are checked against Linux |
+| `hostunit`, `hostcrate` | host only: `cargo test` of the stand-alone test crates (`*-tests`) and the harness (`hostunittest.py`), and of the crates of the system themselves (`hostcratetest.py`, x86_64 runs; a crate with a `#[test]` that is in none of its lists fails). A file that needs the kernel around it but whose tests do not gets a `*-tests` crate that includes it |
 | `droptest` | `drop_caches` makes reads cold: asserts sectors read after level 3, f2fs on the root, xfs on a read-only fixture |
 | `blkzc`, `blkflush`, `nvmeq`, `pinmem` | block-layer zero-copy, flush ordering, NVMe multi-queue, DMA-pinned page semantics |
 | `tun`, `tcpresv`, `tcpstream`, `tcpstream0`, `loshardtest` | `tun`, TCP reserve/commit copies, loopback TCP streams (with and without placement), loopback shards |

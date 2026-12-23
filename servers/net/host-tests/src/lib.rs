@@ -25,6 +25,10 @@ pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
+#[cfg(test)]
+#[path = "../../src/rtnetlink.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it; its tests are in the file
+mod rtnetlink;
 
 #[cfg(test)]
 mod tests;
