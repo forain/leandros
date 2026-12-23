@@ -7,7 +7,7 @@
 //! `reap` sleeps (sync, port close): sleepable callers only; contexts that cannot sleep ask the kernel's
 //! reaper task through the kick hook (`kernel/src/fsdetach.rs`).
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
@@ -22,7 +22,8 @@ pub trait Detached: Send + Sync {
     fn finalize(&self);
 }
 
-static LIST: Mutex<Vec<Arc<dyn Detached>>> = Mutex::new(Vec::new());
+/// By port. A tree, so that it grows in small nodes under the lock.
+static LIST: Mutex<BTreeMap<u32, Arc<dyn Detached>>> = Mutex::new(BTreeMap::new());
 static N: AtomicUsize = AtomicUsize::new(0);
 /// Devices whose mount left the registry (or its mount list) but whose server still syncs and holds the fence.
 /// Lock order: the filesystem's own mount list -> LIST -> FINALIZING.
@@ -34,14 +35,15 @@ pub fn count() -> usize { N.load(Ordering::Relaxed) }
 /// Add a detached mount. The caller has already removed it from its own mount list (under that list's lock, so the
 /// device never looks free in between).
 pub fn register(e: Arc<dyn Detached>) {
+    let port = e.port();
     let mut g = LIST.lock();
-    g.push(e);
+    g.insert(port, e);
     N.store(g.len(), Ordering::Relaxed);
 }
 
 /// True when a detached mount or a finalizing teardown still holds block device `dev`.
 pub fn dev_busy(dev: usize) -> bool {
-    LIST.lock().iter().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().contains(&dev)
+    LIST.lock().values().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().contains(&dev)
 }
 /// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced meanwhile.
 pub fn finalizing_begin(dev: Option<usize>) { if let Some(d) = dev { FINALIZING.lock().push(d); } }
@@ -58,7 +60,7 @@ pub fn reap() {
         let mut g = LIST.lock();
         let mut out = Vec::new();
         let mut fin = FINALIZING.lock();
-        g.retain(|e| if !e.busy() {
+        g.retain(|_, e| if !e.busy() {
             if let Some(d) = e.dev() { fin.push(d); }
             out.push(e.clone()); false } else { true });
         N.store(g.len(), Ordering::Relaxed);
@@ -79,6 +81,6 @@ pub fn kick() {
 }
 
 /// Ports of every detached mount (sync(2) walks them too: their dirty data is still live).
-pub fn ports() -> Vec<u32> { if count() == 0 { return Vec::new(); } LIST.lock().iter().map(|e| e.port()).collect() }
+pub fn ports() -> Vec<u32> { if count() == 0 { return Vec::new(); } LIST.lock().keys().copied().collect() }
 /// One line per detached mount, for the leak dump.
-pub fn dump() -> Vec<(u32, bool)> { LIST.lock().iter().map(|e| (e.port(), e.busy())).collect() }
+pub fn dump() -> Vec<(u32, bool)> { LIST.lock().iter().map(|(p, e)| (*p, e.busy())).collect() }

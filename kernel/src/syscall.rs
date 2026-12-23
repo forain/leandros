@@ -12519,13 +12519,13 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
         // tmpfs on the fscore traits, behind a hidden superblock root: each mount-namespace copy keeps its instance.
         let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
         let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
-        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)).map_err(|e| e as isize)?;
         let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0, flags & 8 != 0);
         if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
         return Ok((sb, root));
     }
     let mode = o.mode.unwrap_or(0o1777);
-    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
+    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy)).map_err(|e| e as isize)?;
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {
         Ok(r) => r,
         Err(e) => { vfs::mnt::sb_put(sb); return Err(e as isize); }

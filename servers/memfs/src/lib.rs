@@ -979,12 +979,13 @@ struct Mnt { port: u32, prefix: &'static str, fs: Arc<MemFs>, serve: Arc<fscore:
 static MOUNTS: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
 /// Lazily unmounted (MNT_DETACH) mounts: gone from the path tree, alive until their last handle and
 /// mapping goes.
-static DETACHED: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
+/// By port; a tree, so that it grows in small nodes under the lock.
+static DETACHED: Mutex<BTreeMap<u32, Arc<Mnt>>> = Mutex::new(BTreeMap::new());
 static DETACHED_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn mnt_by_port(p: u32) -> Option<Arc<Mnt>> {
     if let Some(m) = MOUNTS.lock().iter().find(|m| m.port == p) { return Some(m.clone()); }
-    if DETACHED_N.load(Ordering::Relaxed) != 0 { return DETACHED.lock().iter().find(|m| m.port == p).cloned(); }
+    if DETACHED_N.load(Ordering::Relaxed) != 0 { return DETACHED.lock().get(&p).cloned(); }
     None
 }
 
@@ -1009,7 +1010,7 @@ impl fscore::detach::Detached for MemDetached {
     fn finalize(&self) {
         {
             let mut g = DETACHED.lock();
-            g.retain(|x| !Arc::ptr_eq(x, &self.0));
+            g.remove(&self.0.port);
             DETACHED_N.store(g.len(), Ordering::Relaxed);
         }
         finalize(&self.0);
@@ -1072,27 +1073,32 @@ pub fn sb_destroy(sb_root: &[u8]) {
 }
 
 fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>, fstype: &'static str) -> isize {
+    // What can fail comes first, before anything can reach the mount.
+    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
+    // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
+    let (sb, dev) = match outer {
+        // Hidden instance: the caller's superblock entry owns the anonymous device.
+        Some(o) => (0, vfs_server::mnt::sb_dev(o)),
+        None => match vfs_server::mnt::sb_create(fstype, None) {
+            Ok((sb, _)) => { vfs_server::mnt::sb_get(sb); (sb, vfs_server::mnt::sb_dev(sb)) }
+            Err(e) => { port::close(p); return e as isize; }
+        },
+    };
     let sv = fscore::serve::Serve::new(fs.clone(), prefix);
     fs.set_port(p);
     fs.ro.store(rdonly, Ordering::Relaxed);
     sv.nodev.store(nodev, Ordering::Relaxed);
     sv.set_direct(true);
-    fscore::serve::register(p, sv.clone());
+    let m = Arc::new(Mnt { port: p, prefix, fs, serve: sv.clone(), sb, outer: outer.unwrap_or(0) });
+    match fscore::room::lock_room(&MOUNTS, 1) {
+        Ok(mut g) => g.push(m),
+        Err(e) => { port::close(p); vfs_server::mnt::sb_put(sb); return e as isize; }
+    }
+    fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);
-    // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
-    let (sb, dev) = match outer {
-        // Hidden instance: the caller's superblock entry owns the anonymous device.
-        Some(o) => (0, vfs_server::mnt::sb_dev(o)),
-        None => {
-            let (sb, _) = vfs_server::mnt::sb_create(fstype, None);
-            vfs_server::mnt::sb_get(sb);
-            (sb, vfs_server::mnt::sb_dev(sb))
-        }
-    };
-    MOUNTS.lock().push(Arc::new(Mnt { port: p, prefix, fs, serve: sv, sb, outer: outer.unwrap_or(0) }));
-    vfs_server::register_mount_dev(prefix, p, fstype, fstype, dev);
+    vfs_server::register_mount_dev(slot, prefix, p, fstype, fstype, dev);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &MEMFS_FAST); }
     0
@@ -1152,7 +1158,7 @@ pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
     vfs_server::unregister_mount(prefix);
     if detach && !force && held {
         let mut g = DETACHED.lock();
-        g.push(m.clone());
+        g.insert(m.port, m.clone());
         DETACHED_N.store(g.len(), Ordering::Relaxed);
         drop(g);
         fscore::detach::register(Arc::new(MemDetached(m)));

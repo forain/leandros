@@ -408,6 +408,9 @@ fn serve_mount_pinned(
     ty: &TypeRef, dev: Option<usize>, devstr: &'static str, mp: &'static str, ro: bool, fence: bool,
     build: impl FnOnce(u32) -> Result<ServeBuilt, i32>,
 ) -> Result<u32, i32> {
+    // Places in both tables first: once the volume is open, nothing here is refused.
+    let slot = vfs_server::mount_slot()?;
+    drop(fscore::room::lock_room(&MOUNTS, 8)?);
     let port = ipc::port::create(0).ok_or(-12)?; // ENOMEM
     let built = match build(port) {
         Ok(f) => f,
@@ -433,7 +436,7 @@ fn serve_mount_pinned(
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
     MOUNTS.lock().push(Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, _ty: ty.clone() }));
     ipc::port::register_kernel_handler(port, serve_dispatch);
-    vfs_server::register_mount(mp, port, devstr, ty.name());
+    vfs_server::register_mount(slot, mp, port, devstr, ty.name());
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
     if remote { start_remote_flusher(); }

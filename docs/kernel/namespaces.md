@@ -90,6 +90,10 @@ Namespace 0 keeps the original alias table (`alias.rs` is now a shim over `mnt::
 - **Introspection.** `/proc/self/mountinfo` prints mount ids, parent ids, propagation fields (`shared:N`, `master:N`) and per-mount options; `/` starts out `shared:1`. `/proc/mntselftest` exposes `ns_live/ns_dying/sb_count` for leak checks (dead namespaces are reaped when a new one is created).
 - **devpts / tmpfs instances.** `devpts` mounts are refcounted superblocks with monotonic ids (`newinstance`, `ptmxmode`), and namespace copies of tmpfs aliases hold a reference to their instance, so an instance outlives the namespace that created it only while someone holds it.
 
+### Memory for the mount tables
+
+An ordinary user can make a user and a mount namespace and mount in it, so none of the tables behind a mount may depend on a large block: under a spin lock the heap refuses one at once when memory is fragmented, and an infallible `push` would then panic the kernel. Tables that a mount can leave at their size (the tree of a namespace, `MOUNTS`, the aliases, the superblocks, the devpts instances) take their memory before the lock ([`fscore::room::lock_room`](../../servers/fscore/src/room.rs)) and answer `ENOMEM` with nothing registered. What an umount or a later step needs (the routing snapshot, the served file systems, detached mounts) is made of blocks of at most 32 KiB. `oomtest mntgrow` mounts, copies namespaces and unmounts while larger blocks are refused.
+
 ### Descriptors and magic links across mounts
 
 Flatpak's `bwrap` and `crun` name mounts through descriptors rather than paths, which needed several rules of how the kernel names a file by the mount it was opened through (lanes flatbwrap, bwrapmnt, flatinst and neighbours):

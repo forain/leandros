@@ -3119,32 +3119,48 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
 /// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
 static MOUNTS: Mutex<alloc::vec::Vec<MountEntry>> = Mutex::new(alloc::vec::Vec::new());
 
+/// A place in the mount table, reserved before a file system makes its mount: [`register_mount`] then cannot fail, and a table that
+/// cannot grow is ENOMEM while there is nothing to undo. Dropped unused, the place is free again.
+pub struct MountSlot(usize);
+/// `port` of a slot that is reserved, but not in use yet.
+const SLOT_RESERVED: u32 = u32::MAX;
+
+/// Reserve a [`MountSlot`]; -ENOMEM.
+pub fn mount_slot() -> Result<MountSlot, i32> {
+    let mut m = fscore::room::lock_room(&MOUNTS, 1)?;
+    let i = m.iter().position(|e| !e.in_use && e.port != SLOT_RESERVED).unwrap_or(m.len());
+    if i == m.len() { m.push(MountEntry::empty()); }
+    m[i].port = SLOT_RESERVED;
+    Ok(MountSlot(i))
+}
+impl Drop for MountSlot {
+    fn drop(&mut self) {
+        if let Some(e) = MOUNTS.lock().get_mut(self.0) { if !e.in_use { *e = MountEntry::empty(); } }
+    }
+}
+
 /// Register a mounted filesystem at `prefix` (e.g. "/mnt") to an IPC `port`.
-pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fstype: &'static str) {
-    register_mount_dev(prefix, port, device, fstype, None)
+pub fn register_mount(slot: MountSlot, prefix: &'static str, port: u32, device: &'static str, fstype: &'static str) {
+    register_mount_dev(slot, prefix, port, device, fstype, None)
 }
 
 /// [`register_mount`] with a caller-chosen `st_dev` (the superblock registry's anonymous device of a
 /// `mnt::sb_create` instance), kept as given unless another mount already uses it.
-pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str, fstype: &'static str, dev: Option<u64>) {
+pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, device: &'static str, fstype: &'static str, dev: Option<u64>) {
     // Linux reports the backing device's major:minor as st_dev. Two volumes
     // cloned from one image share every inode number, so a shared st_dev made
     // `cp -a /a/f /b/f` refuse "are the same file" and broke -xdev walks.
     let bdev = block::lookup_dev_node(device.as_bytes())
         .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
+    // The registry picks the dev_t: the backing device's, else an anonymous 0:N. It allocates, so not under the table's lock.
+    let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
+    fscore::fast::bind(port, r.id);
     let mut m = MOUNTS.lock();
-    let slot = match m.iter().position(|e| !e.in_use) {
-        Some(i) => Some(i),
-        None => { m.push(MountEntry::empty()); Some(m.len() - 1) }
-    };
-    if let Some(i) = slot {
-        // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
-        let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
-        fscore::fast::bind(port, r.id);
-        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
-        fuse_pc_clear();
-        recount_tmp_nested(&*m);
+    if let Some(e) = m.get_mut(slot.0) {
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
     }
+    fuse_pc_clear();
+    recount_tmp_nested(&*m);
 }
 
 /// Register a partial mount (procfs.synth): `claim` sees the remainder under `prefix` (`/name`) and decides whether the
@@ -3852,18 +3868,16 @@ pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, tr
 pub fn unregister_mount_keep_fast(prefix: &str) -> bool { unregister_mount_impl(prefix, false) }
 
 fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
+    let Some(old) = mount_at_prefix(prefix) else { return false };
+    if detach_fast { fscore::fast::detach(old.port); }
+    // First out of the routing table, and by one caller only.
+    if !reg().remove(prefix.as_bytes(), old.port) { return false; }
     let mut m = MOUNTS.lock();
-    if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
-        if detach_fast { fscore::fast::detach(slot.port); }
-        reg().remove(slot.prefix.as_bytes(), slot.port);
-        *slot = MountEntry::empty();
-        fuse_pc_clear();
-        while m.last().map_or(false, |e| !e.in_use) { m.pop(); }
-        recount_tmp_nested(&*m);
-        true
-    } else {
-        false
-    }
+    if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.port == old.port && e.prefix == prefix) { *slot = MountEntry::empty(); }
+    fuse_pc_clear();
+    while m.last().map_or(false, |e| !e.in_use && e.port != SLOT_RESERVED) { m.pop(); }
+    recount_tmp_nested(&*m);
+    true
 }
 
 /// Where the mount served on `port` is attached now (a pivot_root moves the root volume's registration to "/").
@@ -3884,7 +3898,9 @@ pub fn rename_mount(old: &str, new: &'static str) -> bool {
     if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
     e.prefix = new;
     if let Some(sv) = &sv { sv.move_prefix(new); }
-    for p in NOEXEC_MOUNTS.lock().iter_mut() { if p.as_str() == old { *p = alloc::string::String::from(new); } }
+    let mut n = NOEXEC_MOUNTS.lock();
+    if n.remove(old) { n.insert(alloc::string::String::from(new)); }
+    drop(n);
     fuse_pc_clear();
     recount_tmp_nested(&*m);
     fscore::vfast::bump();
@@ -3910,10 +3926,25 @@ fn mounted_inside_tmpfs(path: &[u8]) -> bool {
 /// Set or clear MS_NOSUID on the mount at exactly `prefix` (mount(2) and
 /// MS_REMOUNT). False when nothing is mounted there.
 pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
-    let mut m = MOUNTS.lock();
-    match m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
-        Some(e) => { e.nosuid = nosuid; reg().set_flags(e.prefix.as_bytes(), e.port, (e.rdonly as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID)); true }
-        None => false,
+    let e = {
+        let mut m = MOUNTS.lock();
+        let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) else { return false };
+        e.nosuid = nosuid;
+        *e
+    };
+    reg_set_flags(&e);
+    true
+}
+/// Give the routing table the flags of the mount `e` was (it allocates, so not under the mount table's lock). Done when they are still
+/// the same afterwards: two changes at once end with the later one.
+fn reg_set_flags(e: &MountEntry) {
+    let now = || MOUNTS.lock().iter().find(|x| x.in_use && x.port == e.port && x.prefix == e.prefix).map(|x| (x.rdonly, x.nosuid));
+    let mut f = now();
+    while let Some((ro, nosuid)) = f {
+        reg().set_flags(e.prefix.as_bytes(), e.port, (ro as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID));
+        let after = now();
+        if after == f { return; }
+        f = after;
     }
 }
 
@@ -3921,13 +3952,13 @@ pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
 /// remount, or the filesystem going read-only at shutdown). False when no
 /// mount uses that port.
 pub fn set_mount_rdonly_by_port(port: u32, rdonly: bool) -> bool {
-    let mut m = MOUNTS.lock();
-    let mut hit = false;
-    for e in m.iter_mut().filter(|e| e.in_use && e.port == port) {
-        e.rdonly = rdonly; hit = true;
-        reg().set_flags(e.prefix.as_bytes(), e.port, (rdonly as u32 * RF_RDONLY) | (e.nosuid as u32 * RF_NOSUID));
-    }
-    hit
+    let set = {
+        let mut m = MOUNTS.lock();
+        for e in m.iter_mut().filter(|e| e.in_use && e.port == port) { e.rdonly = rdonly; }
+        m.iter().any(|e| e.in_use && e.port == port)
+    };
+    if set { for e in mounts().filter(|e| e.port == port) { reg_set_flags(&e); } }
+    set
 }
 
 /// The ST_* flags statfs reports for the mount served by `port`.
@@ -4006,12 +4037,11 @@ pub fn path_on_noexec_mount(path: &[u8]) -> bool {
 }
 
 /// Mount points (FUSE) mounted MS_NOEXEC in the host namespace.
-static NOEXEC_MOUNTS: spin::Mutex<Vec<alloc::string::String>> = spin::Mutex::new(Vec::new());
+static NOEXEC_MOUNTS: spin::Mutex<alloc::collections::BTreeSet<alloc::string::String>> = spin::Mutex::new(alloc::collections::BTreeSet::new());
 /// Record / clear MS_NOEXEC for the mount at exactly `prefix` (the mount(2) / umount(2) of a FUSE mount).
 pub fn set_mount_noexec(prefix: &str, on: bool) {
     let mut n = NOEXEC_MOUNTS.lock();
-    n.retain(|p| p != prefix);
-    if on { n.push(alloc::string::String::from(prefix)); }
+    if on { n.insert(alloc::string::String::from(prefix)); } else { n.remove(prefix); }
 }
 
 /// ST_* flags statfs reports for a tmpfs path (ST_NOSUID=2, ST_NODEV=4,
@@ -8221,15 +8251,16 @@ fn gen_mount_view(ns: sched::ns::NsId, info: bool, w: &mut Text) {
 fn text_u32(w: &mut Text, n: u32) { w.push_u32(n); }
 
 /// Namespace mountpoints of the initial namespace (see `ns0_snapshot`).
-pub(crate) fn ns0_mountpoints() -> Vec<Vec<u8>> {
+pub(crate) fn ns0_mountpoints() -> Result<Vec<Vec<u8>>, i32> {
+    use fscore::room::push;
     let mut v: Vec<Vec<u8>> = alloc::vec![b"/".to_vec()];
-    for m in mounts() { v.push(m.prefix.as_bytes().to_vec()); }
-    for r in TMPFS_ROOTS.iter() { v.push(r.to_vec()); }
-    for p in [&b"/proc"[..], b"/dev", b"/dev/pts", b"/sys"] { v.push(p.to_vec()); }
-    for (mp, ..) in alias::entries() { v.push(mp); }
-    for mp in alias::self_binds() { v.push(mp); }
-    v.sort(); v.dedup();
-    v
+    for m in mounts() { push(&mut v, m.prefix.as_bytes().to_vec())?; }
+    for r in TMPFS_ROOTS.iter() { push(&mut v, r.to_vec())?; }
+    for p in [&b"/proc"[..], b"/dev", b"/dev/pts", b"/sys"] { push(&mut v, p.to_vec())?; }
+    for (mp, ..) in alias::entries()? { push(&mut v, mp)?; }
+    for mp in alias::self_binds()? { push(&mut v, mp)?; }
+    v.sort_unstable(); v.dedup(); // the stable sort allocates
+    Ok(v)
 }
 
 /// Append one `/proc/self/mountinfo`-format line per in-use mount:
@@ -8245,7 +8276,7 @@ fn write_mountinfo_lines(w: &mut Text) {
     // Ids come from the registry (the same ones statx reports); namespace aliases continue
     // after the highest registry id.
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
-    let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
+    let mut mount_id: u32 = reg().read(|s| s.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
     for m in mounts() {
         if mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         text_u32(w, m.mnt_id);
@@ -8931,65 +8962,77 @@ pub fn tmpfs_instance_destroy(sb_root: &[u8]) {
 /// mount namespace: MOUNTS, the built-in tmpfs roots, the synthesized
 /// `/proc` `/dev` `/dev/pts` `/sys`, and the ns-0 alias/bind mounts, nested
 /// by namespace path. Every mount is private; superblock 0 (not registered).
-pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
-    use alloc::boxed::Box;
-    // (ns mountpoint, backing root, fstype, device, flags)
-    let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8)> = Vec::new();
+pub(crate) fn ns0_snapshot() -> Result<Vec<mnt::Mnt>, i32> {
+    let mut nssb = Vec::new();
+    let r = ns0_snapshot_with(&mut nssb);
+    // The superblocks made for the copy go again, and their namespace references with them.
+    if r.is_err() { for &(_, sb) in nssb.iter() { mnt::sb_put(sb); } }
+    r
+}
+/// `nssb`: gets (mount point, superblock) of every bound nsfs file.
+fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mnt>, i32> {
+    use fscore::room::{boxed, copy, push};
+    // (ns mountpoint, backing root, fstype, device, flags, place in the list)
+    let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8, usize)> = Vec::new();
+    let mut add = |mp: &[u8], root: &[u8], fs: &'static str, dev: &[u8], fl: u8| -> Result<(), i32> {
+        let n = raw.len() + 1;
+        push(&mut raw, (copy(mp)?, copy(root)?, fs, copy(dev)?, fl, n))
+    };
     let mut have_root = false;
     for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
         let mut fl = mnt::MNT_RELATIME;
         if m.nosuid { fl |= mnt::MNT_NOSUID; }
         if m.rdonly { fl |= mnt::MNT_RDONLY; }
-        raw.push((m.prefix.as_bytes().to_vec(), m.prefix.as_bytes().to_vec(), m.fstype, m.device.as_bytes().to_vec(), fl));
+        add(m.prefix.as_bytes(), m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl)?;
     }
-    if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
-    for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), mnt::MNT_RELATIME)); }
+    if !have_root { add(b"/", b"/", "rootfs", b"rootfs", mnt::MNT_RELATIME)?; } // the shortest one, so first after the sort
+    for r in TMPFS_ROOTS.iter() { add(r, r, "tmpfs", b"tmpfs", mnt::MNT_RELATIME)?; }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         if p == b"/dev" { continue; }
-        raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), mnt::MNT_RELATIME));
+        add(p, p, fs, fs.as_bytes(), mnt::MNT_RELATIME)?;
     }
-    let mut nssb: Vec<(Vec<u8>, mnt::SbId)> = Vec::new();
-    for (mp, src, fs, dev) in alias::entries() {
+    for (mp, src, fs, dev) in alias::entries()? {
         // A bound nsfs file: the copy takes its own namespace reference,
         // owned by a superblock of its own (dropped with the last copy).
-        let sb = match alias::ns_src(&src) {
-            Some((_, id)) => { sched::ns::hold_raw(id); mnt::nsfs_sb_new(id) }
-            None => 0,
-        };
-        if sb != 0 { nssb.push((mp.clone(), sb)); }
+        if let Some((_, id)) = alias::ns_src(&src) {
+            nssb.try_reserve(1).map_err(|_| -12)?;
+            let mp = copy(&mp)?;
+            sched::ns::hold_raw(id);
+            match mnt::nsfs_sb_new(id) { Ok(sb) => nssb.push((mp, sb)), Err(e) => { sched_ns_put(id); return Err(e); } }
+        }
         let xf = alias::flags_at(&mp);
-        raw.push((mp, src, fs, dev, mnt::MNT_NOSUID | mnt::MNT_RELATIME | xf));
+        add(&mp, &src, fs, &dev, mnt::MNT_NOSUID | mnt::MNT_RELATIME | xf)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
-    for mp in alias::self_binds() {
+    for mp in alias::self_binds()? {
         let xf = alias::flags_at(&mp);
-        raw.push((mp.clone(), mp, "none", b"none".to_vec(), mnt::MNT_NOSUID | mnt::MNT_RELATIME | xf));
+        add(&mp, &mp, "none", b"none", mnt::MNT_NOSUID | mnt::MNT_RELATIME | xf)?;
     }
     // Parents: the deepest earlier-or-equal mountpoint covering ours (the
     // root first, so "/" is its own tree root and later duplicates overmount).
-    raw.sort_by_key(|r| r.0.len());
-    let ids: Vec<u32> = raw.iter().map(|_| mnt::alloc_mnt_id()).collect();
-    let mut out: Vec<mnt::Mnt> = Vec::new();
+    raw.sort_unstable_by_key(|r| (r.0.len(), r.5)); // the stable sort allocates
+    let base = mnt::alloc_mnt_ids(raw.len());
+    let mut out: Vec<mnt::Mnt> = fscore::room::grown(raw.len())?;
     for (i, r) in raw.iter().enumerate() {
         let parent = (0..i).filter(|&j| alias::under(&r.0, &raw[j].0)).max_by_key(|&j| (raw[j].0.len(), j));
-        let (pid, rel): (u32, Vec<u8>) = match parent {
-            None => (0, b"/".to_vec()),
+        let (pid, rel): (u32, &[u8]) = match parent {
+            None => (0, b"/"),
             Some(j) => {
                 let pm = &raw[j].0;
                 let rest = if pm == b"/" { &r.0[..] } else { &r.0[pm.len()..] };
-                (ids[j], if rest.is_empty() { b"/".to_vec() } else { rest.to_vec() })
+                (base + j as u32, if rest.is_empty() { b"/" } else { rest })
             }
         };
         let pg = mnt::ns0_prop(&r.0);
-        let mut m = mnt::Mnt { id: ids[i], parent: pid, mp: rel.into_boxed_slice(), root: r.1.clone().into_boxed_slice(),
+        let mut m = mnt::Mnt { id: base + i as u32, parent: pid, mp: boxed(rel)?, root: boxed(&r.1)?,
             sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1))
                 .or_else(|| if alias::ns_src(&r.1).is_some() { nssb.iter().find(|e| e.0 == r.0).map(|e| e.1) } else { None }).unwrap_or(0), flags: r.4, locked: 0, group: pg.0, master: pg.1, unbindable: pg.2, fstype: r.2,
-            device: r.3.clone().into_boxed_slice(), opts: Box::from(&b""[..]), pin: None, vgen: 0 };
-        if pid == 0 && i != 0 { m.parent = ids[0]; m.mp = r.0.clone().into_boxed_slice(); }
+            device: boxed(&r.3)?, opts: Default::default(), pin: None, vgen: 0 };
+        if pid == 0 && i != 0 { m.parent = base; m.mp = boxed(&r.0)?; }
         out.push(m);
     }
-    out
+    Ok(out)
 }
 
 /// `/proc/tryboot`: `state=off|armed|held|confirmed deadline_s= left_s= holds=`.
@@ -15734,7 +15777,7 @@ fn handle_inotify_create(pid: u32, flags: u32) -> Message {
     let mut inst = 0;
     if real {
         if o == 0 { return err_reply(-23); }
-        if !inotify::create(o, &inotify_chain(pid)) { ofd::put(o); return err_reply(-24); }
+        if let Err(e) = inotify::create(o, &inotify_chain(pid)) { ofd::put(o); return err_reply(e); }
         // The last put of this description must free the instance.
         ofd::mark_watched(o);
         inst = o;
@@ -16255,7 +16298,7 @@ fn fan_rename_records(out: &mut Vec<u8>, gfid: u32, blob: &[u8]) {
 /// with an fd opened on the object in the reader's table.
 ///
 /// One event at a time, straight to the reader (Linux `copy_event_to_user`): nothing grows with the size of the reader's buffer,
-/// and an event that does not fit goes back to the head of the queue. No further event ends the read; a bad address is EFAULT.
+/// and an event that does not fit stays in the queue. No further event ends the read; a bad address is EFAULT.
 fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
     const MD: usize = 24;
     if count < MD { return err_reply(-22); }
@@ -16263,7 +16306,9 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
     let gfid = inotify::fan_fid(inst);
     let mut done = 0usize;
     while count - done >= MD {
-        let ev = match inotify::fan_read(inst) {
+        // The length of an event of a FID group is known only once its records are made: such an event is looked at first and taken
+        // when it fits. Any other one is `MD` bytes.
+        let ev = match if gfid != 0 { inotify::fan_peek(inst) } else { inotify::fan_read(inst) } {
             Ok(e) => e,
             Err(e) if done == 0 => return err_reply(e),
             Err(_) => break,
@@ -16277,10 +16322,10 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
         }
         let len = MD + info.len();
         if len > count - done {
-            inotify::fan_unread(inst, ev);
             if done == 0 { return err_reply(-22); } // the reader's buffer cannot take this event
             break;
         }
+        if gfid != 0 && !inotify::fan_take(inst, &ev) { continue; } // another reader has it
         if gfid == 0 && !ev.path.is_empty() {
             let mut z = ev.path.clone();
             z.push(0);

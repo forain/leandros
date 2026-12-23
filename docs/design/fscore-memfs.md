@@ -7,7 +7,7 @@ namespace rules, rename rules and open-file table all come from `serve.rs` / `se
 
 * **Knob**: kernel command line `tmpfs.memfs=1` (off by default). When on, `mount("tmpfs", ...)` in the host mount
   namespace at a non-root target creates a `MemFs` volume registered like a FUSE/xfs mount
-  (`vfs_server::register_mount(prefix, port, "tmpfs", "tmpfs")`, fast path attached). Not covered yet (they keep
+  (`vfs_server::register_mount(slot, prefix, port, "tmpfs", "tmpfs")`, fast path attached). Not covered yet (they keep
   using the old tmpfs, knob or not): mounts inside a mount namespace (`sys_mount_ns`), `fsopen/fsmount` tmpfs,
   the built-in tmpfs roots (`/tmp`, `/run`, ...), `MS_REMOUNT` of a memfs mount, bind mounts of one.
 * **Inodes**: `BTreeMap<u64, Node>`; serials start at 1 (root), come from a 64-bit counter and are never reused
@@ -174,7 +174,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   per mount binding. With every tmpfs mount now a memfs, the budget ran out; `sb_bound` then returned None and `MemFs::write`
   answered EIO. The table is now chunked (512 slots per chunk, 4096 chunks, allocated on demand) and `latest(port)` walks a
   per-port hash chain (`head[port % 1024]`, `Slot::prev`), so lookups stay O(1) however many dead slots there are.
-* vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full).
+* vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full); a mount reserves its slot
+  with `mount_slot` before it makes anything and gives it to `register_mount`.
 * With `tmpfs.memfs=0`, `rmdir` of a pool-tmpfs instance root answers EBUSY like a mount point.
 
 ## Lane memfsperf (2026-12-10): data-path performance

@@ -132,7 +132,8 @@ struct Wk { hash: u64, ino: Id, multi: bool, mount: bool }
 impl Watch { fn k(&self) -> Wk { Wk { hash: self.hash, ino: self.ino, multi: self.multi, mount: self.mount } } }
 struct Ev { ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
 struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
-struct Instance { fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
+/// `over`: an overflow event is in the queue (Linux keeps one). `heads`: how often the head of the queue went.
+struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
 struct State {
     insts: BTreeMap<u32, Instance>,
     by_path: BTreeMap<u64, Vec<(u32, i32)>>,
@@ -225,12 +226,13 @@ fn push(i: &mut Instance, mut ev: Ev) -> bool {
         if t.wd == ev.wd && t.mask == ev.mask && t.cookie == ev.cookie && t.name == ev.name { EV_COALESCED.fetch_add(1, Relaxed); return false; }
     }
     // This runs under a spin lock, where a large block may be refused at once. A queue that cannot grow is a full queue, as on Linux
-    // when an event cannot be allocated. The second slot is the one the overflow event then takes.
+    // when an event cannot be allocated. The second slot is the one the overflow event then takes: without one in the queue, a slot is
+    // always free (`create`, `perm_queue`).
     let grown = i.queue.try_reserve(2).is_ok();
-    if !grown && i.queue.len() == i.queue.capacity() { EV_OVERFLOW.fetch_add(1, Relaxed); return false; }
     if !grown || i.queue.len() >= MAX_QUEUED.load(Relaxed) {
-        if i.queue.back().map_or(false, |t| t.mask == IN_Q_OVERFLOW) { return false; }
+        if i.over || i.queue.len() == i.queue.capacity() { return false; }
         EV_OVERFLOW.fetch_add(1, Relaxed);
+        i.over = true;
         i.bytes += unit;
         i.queue.push_back(Ev { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
         i.seq += 1;
@@ -243,20 +245,32 @@ fn push(i: &mut Instance, mut ev: Ev) -> bool {
     true
 }
 
+/// Take the head of the queue.
+fn pop(i: &mut Instance) -> Option<Ev> {
+    let e = i.queue.pop_front()?;
+    i.heads += 1;
+    if e.mask & IN_Q_OVERFLOW != 0 { i.over = false; }
+    Some(e)
+}
+
 fn name_len(name: &[u8]) -> usize { if name.is_empty() { 0 } else { (name.len() + 1 + 15) & !15 } }
 fn ev_len(e: &Ev) -> usize { 16 + name_len(&e.name) }
 
 // ── instances ────────────────────────────────────────────────────────────────
 
-/// Create the instance for description `inst`. False at the instance limit.
-pub fn create(inst: u32, chain: &[UKey]) -> bool {
+/// Create the instance for description `inst`. EMFILE at the instance limit, ENOMEM.
+pub fn create(inst: u32, chain: &[UKey]) -> Result<(), i32> {
+    // Room for an event and an overflow event from the start.
+    let mut queue = VecDeque::new();
+    queue.try_reserve(2).map_err(|_| -12)?;
+    let charge = chain.to_vec();
     let mut st = STATE.lock();
-    if st.insts.len() >= MAX_INSTANCES { return false; }
+    if st.insts.len() >= MAX_INSTANCES { return Err(-24); }
     let max = MAX_USER_INST.load(Relaxed);
-    if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return false; }
+    if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
     uc_adj(&mut st.uc, chain, 1, 0);
-    st.insts.insert(inst, Instance { fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::new(), bytes: 0, seq: 0, watches: Vec::new(), charge: chain.to_vec() });
-    true
+    st.insts.insert(inst, Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue, bytes: 0, seq: 0, watches: Vec::new(), charge });
+    Ok(())
 }
 
 /// The last reference to description `inst` is gone: drop its watches.
@@ -388,8 +402,8 @@ pub fn fan_flush(inst: u32, mount: bool) {
     }
 }
 
-/// A fanotify event taken off the queue by its reader.
-pub struct FanEv { pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32 }
+/// A fanotify event for its reader. `head`: the state of the queue it was seen in.
+pub struct FanEv { pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32, head: u64 }
 impl FanEv {
     /// Id of the pending decision of a permission event, else 0.
     pub fn permid(&self) -> u32 { if self.mask & FAN_PERM != 0 { (-self.wd) as u32 } else { 0 } }
@@ -399,17 +413,27 @@ impl FanEv {
 pub fn fan_read(inst: u32) -> Result<FanEv, i32> {
     let mut st = STATE.lock();
     let i = st.insts.get_mut(&inst).ok_or(-22)?;
-    let e = i.queue.pop_front().ok_or(-11)?;
+    let e = pop(i).ok_or(-11)?;
     i.bytes = i.bytes.saturating_sub(24);
-    Ok(FanEv { mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd })
+    Ok(FanEv { mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd, head: i.heads })
 }
 
-/// Put an event back at the head of the queue (it did not fit the reader's buffer).
-pub fn fan_unread(inst: u32, e: FanEv) {
+/// A copy of the oldest event, which stays in the queue until [`fan_take`]. Err(-11) when there is none.
+pub fn fan_peek(inst: u32) -> Result<FanEv, i32> {
+    let st = STATE.lock();
+    let i = st.insts.get(&inst).ok_or(-22)?;
+    let e = i.queue.front().ok_or(-11)?;
+    Ok(FanEv { mask: e.mask, path: fscore::room::copy(&e.name)?, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd, head: i.heads })
+}
+
+/// Take the event [`fan_peek`] gave. False: another reader took it meanwhile.
+pub fn fan_take(inst: u32, e: &FanEv) -> bool {
     let mut st = STATE.lock();
-    let Some(i) = st.insts.get_mut(&inst) else { return };
-    i.bytes += 24;
-    i.queue.push_front(Ev { wd: e.wd, mask: e.mask, cookie: e.epid, name: e.path, ino: e.ino, named: e.named });
+    let Some(i) = st.insts.get_mut(&inst).filter(|i| i.heads == e.head) else { return false };
+    let old = pop(i);
+    i.bytes = i.bytes.saturating_sub(24);
+    drop(st);
+    old.is_some()
 }
 
 /// Does mount mark `w` cover an object whose mount is rooted at `root` on
@@ -510,7 +534,7 @@ pub fn read(inst: u32, max: usize, out: &mut [u8]) -> Result<usize, i32> {
             if at == 0 { return Err(-22); }
             break;
         }
-        let e = i.queue.pop_front().unwrap();
+        let Some(e) = pop(i) else { break };
         i.bytes -= n;
         let o = &mut out[at..at + n];
         o[..4].copy_from_slice(&e.wd.to_le_bytes());
@@ -813,7 +837,8 @@ fn pkey(inst: u32) -> u64 { sched::poll_key(sched::poll_class::INOTIFY, inst | 0
 /// directory mark with ON_CHILD on its parent, or a covering mount mark)
 /// whether the access `mask` (FAN_OPEN_PERM / FAN_ACCESS_PERM) may proceed.
 /// Blocks the caller until each verdict arrives; a group that closes, or
-/// stays silent for `PERM_TIMEOUT_NS`, allows. The group's own thread group
+/// stays silent for `PERM_TIMEOUT_NS`, allows. A group whose event finds no memory
+/// refuses at once with EPERM, as on Linux. The group's own thread group
 /// never waits on it (Linux gives the listener's event fds FMODE_NONOTIFY;
 /// here the whole listener process is exempt, which can never deadlock).
 pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
@@ -821,10 +846,10 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     let pid = sched::tgid_of(sched::current_pid()) as u32;
     let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
-    let mut waits: Vec<(u32, u32)> = Vec::new();
+    let mut ask: Vec<u32> = Vec::new();
     {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
+        let st = STATE.lock();
+        for (&inst, i) in st.insts.iter() {
             if !i.perm || i.owner == pid { continue; }
             if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & mask != 0) { continue; }
             let hit = i.watches.iter().any(|w| {
@@ -833,13 +858,15 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
                 if w.mount { return mnt_match(w, &root, dev); }
                 w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             });
-            if !hit { continue; }
-            let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
-            i.pend.push(Pend { id, fd: -1, verdict: 0, errno: 0 });
-            i.queue.push_back(Ev { wd: -(id as i32), mask: (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false });
-            i.bytes += 24;
-            i.seq += 1;
-            waits.push((inst, id));
+            if hit { ask.push(inst); }
+        }
+    }
+    let mut waits: Vec<(u32, u32)> = Vec::with_capacity(ask.len());
+    for inst in ask {
+        match perm_queue(inst, path, (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, pid) {
+            Ok(Some(id)) => waits.push((inst, id)),
+            Ok(None) => {} // the group is gone
+            Err(()) => { for (inst, id) in waits { perm_drop(inst, id); } return -1; }
         }
     }
     if waits.is_empty() { return 0; }
@@ -847,6 +874,31 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     let mut rc = 0;
     for (inst, id) in waits { let e = perm_wait(inst, id); if e != 0 && rc == 0 { rc = e; } }
     rc
+}
+
+/// Queue a permission event of `inst`: the id of the decision to wait for, None when the group is gone, Err without memory. The memory
+/// is taken without the lock. One slot more than needed stays free for an overflow event.
+fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<u32>, ()> {
+    let name = fscore::room::copy(path).map_err(|_| ())?;
+    let (mut queue, mut pend) = (VecDeque::new(), Vec::new());
+    loop {
+        let mut st = STATE.lock();
+        let Some(i) = st.insts.get_mut(&inst) else { return Ok(None) };
+        let want = i.queue.len() + 2;
+        if i.queue.capacity() < want && queue.capacity() >= want { queue.append(&mut i.queue); core::mem::swap(&mut queue, &mut i.queue); }
+        if i.queue.capacity() >= want && fscore::room::fits(&mut i.pend, &mut pend, 1) {
+            let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
+            i.pend.push(Pend { id, fd: -1, verdict: 0, errno: 0 });
+            i.queue.push_back(Ev { wd: -(id as i32), mask, cookie: pid, name, ino: (0, 0), named: false });
+            i.bytes += 24;
+            i.seq += 1;
+            return Ok(Some(id));
+        }
+        let np = i.pend.len() + 1;
+        drop(st);
+        queue = VecDeque::from(fscore::room::grown(want).map_err(|_| ())?);
+        pend = fscore::room::grown(np).map_err(|_| ())?;
+    }
 }
 
 /// Verdict of one pending event: Some(allow) once decided, the group gone
@@ -864,7 +916,7 @@ fn perm_drop(inst: u32, id: u32) {
     let mut st = STATE.lock();
     if let Some(i) = st.insts.get_mut(&inst) {
         i.pend.retain(|e| e.id != id);
-        if let Some(p) = i.queue.iter().position(|e| e.wd == -(id as i32) && e.mask & FAN_PERM != 0) { i.queue.remove(p); i.bytes = i.bytes.saturating_sub(24); }
+        if let Some(p) = i.queue.iter().position(|e| e.wd == -(id as i32) && e.mask & FAN_PERM != 0) { i.queue.remove(p); i.heads += 1; i.bytes = i.bytes.saturating_sub(24); }
     }
 }
 

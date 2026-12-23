@@ -565,6 +565,7 @@ pub fn mod_reset() { let mut g = CONNS.lock(); g.clear(); g.shrink_to_fit(); }
 #[cfg(feature = "kernel")]
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
              o: &MountOpts, rdonly: bool) -> isize {
+    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
     let Some(p) = port::create(0) else { return -12 };
     let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => { port::close(p); return e as isize; } };
     port::register_kernel_handler(p, ops::dispatch);
@@ -578,7 +579,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         let mut g = CONNS.lock();
         if let Some(cn) = conn_mut(&mut g, ci) { cn.serve = Some(sv); cn.fsx = Some(fsx); }
     }
-    vfs_server::register_mount(prefix, p, source, fstype);
+    vfs_server::register_mount(slot, prefix, p, source, fstype);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
     kenv::wake_poll();
