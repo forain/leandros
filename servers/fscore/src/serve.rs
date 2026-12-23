@@ -267,7 +267,7 @@ impl<T> Bucket<T> {
 struct NoCap(Split<Mutex<(u64, [Option<u64>; 4], usize)>, 2, 32>);
 impl NoCap {
     fn new() -> Option<NoCap> { Some(NoCap(Split::new(|| Mutex::new((0, [None; 4], 0)))?)) }
-    fn sh(&self, ino: u64) -> &Mutex<(u64, [Option<u64>; 4], usize)> { &self.0[fnv(ino, b"") % self.0.len()] }
+    fn sh(&self, ino: u64) -> &Mutex<(u64, [Option<u64>; 4], usize)> { &self.0[fnv(ino, b"") % 64] }
     fn has(&self, ino: u64) -> bool { self.sh(ino).lock().1.contains(&Some(ino)) }
     fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock().0 }
     /// `gen`: what `gen` said before the filesystem was asked.
