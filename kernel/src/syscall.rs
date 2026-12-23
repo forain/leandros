@@ -24221,7 +24221,8 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         || vfs::fd_console_may(pid, out_fd, true));
     let out_sock = is_sock_handle(out_fd);
     if in_console { return -22; }
-    if fin.is_none() || !fin.allows(false) { return -9; }
+    // (`allows` does not know the ends of a pipe.)
+    if fin.is_none() || !fin.allows(false) || matches!(fin.kind(), Some(K::Pipe { is_write: true, rdwr: false, .. })) { return -9; }
     if !out_console && !out_sock && !is_epoll_handle(out_fd) && (fout.is_none() || !fout.allows(true)) { return -9; }
     let out_pipe = match fout.kind() {
         Some(K::Pipe { is_write: false, rdwr: false, .. }) => return -9,
