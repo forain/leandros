@@ -835,6 +835,11 @@ pub unsafe fn exec_hidden(left: *const u8) -> i32 {
     let mut pp = [0i32; 2];
     if pipe(pp.as_mut_ptr()) != 0 || dup2(pp[0], TARGET_FD) != TARGET_FD { return 3; }
     for fd in [pp[0], pp[1], TARGET_FD] { if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 { return 4; } }
+    // An empty list, whose address the next image doesn't have either: its own is null.
+    static mut LIST: [usize; 3] = [0; 3];
+    let list = &raw mut LIST;
+    (*list)[0] = list as usize;
+    if sc!(SYS_SET_ROBUST_LIST, list as usize, core::mem::size_of::<[usize; 3]>()) != 0 { return 6; }
     let mut me = [0u8; 256];
     crate::self_path(&mut me);
     let next = bf!(16, "{}", n - 1);
@@ -845,7 +850,7 @@ pub unsafe fn exec_hidden(left: *const u8) -> i32 {
 unsafe fn look_during_exec(a: *mut c_void) {
     let t = *(a as *const pid_t);
     if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
-    let (mut refused, mut got, mut links, mut ended) = (0u32, 0u32, 0u32, 0u32);
+    let (mut refused, mut got, mut links, mut lists, mut ended) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut link = [0u8; 64];
     let path = bf!(64, "/proc/{}/fd/{}", t, TARGET_FD);
     loop {
@@ -856,10 +861,13 @@ unsafe fn look_during_exec(a: *mut c_void) {
         // The end: no process, or (a zombie on some kernels) never again one that refuses.
         if r < 0 && e == ESRCH || ended > 50_000 { break; }
         if readlink(path.p(), link.as_mut_ptr(), link.len()) >= 0 { links += 1; }
+        let (mut head, mut len) = (0usize, 0usize);
+        if sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize) == 0 && head != 0 { lists += 1; }
     }
-    out!("   refused {}, descriptors {}, links {}\n", refused, got, links);
+    out!("   refused {}, descriptors {}, links {}, robust lists {}\n", refused, got, links, lists);
     check("exec_race_looked", refused > 0, "the target was never seen while not dumpable");
     check("exec_race_no_descriptor", got == 0, "a descriptor of the image that is not dumpable came out");
+    check("exec_race_no_robust_list", lists == 0, "the robust list of the image that is not dumpable was read");
     check("exec_race_no_link", links == 0, "a link of the image that is not dumpable was read");
 }
 unsafe fn root_exec_race_case() {

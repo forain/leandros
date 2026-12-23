@@ -2795,7 +2795,7 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Reop
     let Some(kind) = file.kind() else { return Err(-2) };
     // What is read from the table after this is compared with `kind`, or asks again.
     if !still() { return Err(PROC_STALE); }
-    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, rec.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_RDONLY != 0));
+    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, rec.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_RDONLY != 0), still);
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
         *rm = rec;
@@ -2803,7 +2803,7 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Reop
     r
 }
 
-fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, ro: bool) -> Result<VnodeKind, i32> {
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, ro: bool, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
@@ -3532,21 +3532,16 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
         b"cgroup" => { out.extend_from_slice(&cgroupfs::proc_cgroup(tpid, reader)); return; }
         // Linux proc_pid_wchan: "0" unless ptrace_may_access(READ_FSCREDS), checked at show.
         b"wchan" => {
-            let t = if sched::cred::ptrace_read_check(reader, tpid) == 0 { sched::proc_wchan(tpid).unwrap_or("0") } else { "0" };
+            let t = sched::of_one_image(tpid, || sched::cred::ptrace_read_check(reader, tpid), || sched::proc_wchan(tpid)).ok().flatten().unwrap_or("0");
             out.extend_from_slice(t.as_bytes()); return;
         }
         // Linux proc_pid_syscall (lock_trace): the access check is at show.
         b"syscall" => {
             // The registers must be those of the image the answer was given for.
-            let tg = sched::tgid_of(tpid);
-            loop {
-                let Some(seq) = sched::exec_seq_settled(tg) else { return };
-                if sched::cred::ptrace_attach_fscreds_check(reader, tpid) != 0 { return; }
-                let t = sched::proc_syscall(tpid);
-                if sched::exec_seq(tg) != seq { continue; }
-                if let Some(t) = t { out.extend_from_slice(t.as_bytes()); }
-                return;
+            if let Ok(Some(t)) = sched::of_one_image(tpid, || sched::cred::ptrace_attach_fscreds_check(reader, tpid), || sched::proc_syscall(tpid)) {
+                out.extend_from_slice(t.as_bytes());
             }
+            return;
         }
         _ => {}
     }
@@ -11018,7 +11013,7 @@ pub fn proc_ptrace_gate(caller: u32, target: u32) -> Result<u64, i32> {
     // execve since here the token is an old one, and nothing is read with it. EINTR for a caller that is being killed.
     let tg = sched::tgid_of(target);
     let seq = sched::exec_seq_settled(tg).ok_or(-4)?;
-    match sched::cred::ptrace_read_check(caller, target) { 0 => {} _ => return Err(-13) }
+    match sched::cred::ptrace_read_check(caller, target) { 0 => {} -3 => return Err(-2), _ => return Err(-13) }
     Ok(((tg as u64) << 32) | seq as u64)
 }
 

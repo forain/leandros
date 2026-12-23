@@ -6162,6 +6162,20 @@ pub fn exec_seq_settled(tgid: Pid) -> Option<u32> {
     r
 }
 
+/// What `read` finds out about thread `tid` after `check` (0 or an errno) allowed it, both of one image of its process: an execve
+/// in between, and both are done again. Err: the errno of `check`, or EINTR for a caller that is being killed.
+pub fn of_one_image<T>(tid: Pid, check: impl Fn() -> isize, mut read: impl FnMut() -> T) -> Result<T, isize> {
+    let tgid = tgid_of(tid);
+    loop {
+        let seq = exec_seq_settled(tgid).ok_or(-4isize)?;
+        let r = check();
+        if r != 0 { return Err(r); }
+        let v = read();
+        if exec_seq(tgid) == seq { return Ok(v); }
+        if signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
+
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
     if tgid == 0 { return; }
