@@ -1792,6 +1792,11 @@ impl AddressSpace {
             // owner, upgraded in place once it is this mapping's alone.
             let clean_write = is_write && region.flags.contains(PageFlags::WRITABLE)
                 && region.clean_file_page(page_idx);
+            // A write the mapping does not allow, also to a page shared with a fork sibling: the promotion below would map it
+            // read-only again, and the access would fault for ever (in the kernel's own copies beyond the reach of SIGKILL).
+            if is_write && region.prot & PROT_WRITE == 0 && !region.flags.contains(PageFlags::WRITABLE) {
+                return FaultPlan::Done(Fault::Segv);
+            }
             // Page already present. A write to a CoW-shared page needs a
             // promotion (below). Any other fault on a present page is most
             // likely a *concurrent* fault: a sibling thread touched the same
