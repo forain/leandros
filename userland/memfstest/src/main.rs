@@ -727,8 +727,13 @@ unsafe fn umount_bind_open(own_ns: bool) {
     if mapped != (EBUSY, EBUSY) { note(b"umount_mapped_bind_rc", mapped.0 as i64); note(b"umount_mapped_other_rc", mapped.1 as i64); }
     verdict(name(b"umount_bind_ebusy_with_mapping", b"ns_umount_bind_ebusy_with_mapping"), mapped == (EBUSY, EBUSY));
     if q > 0 { syscall3(nr::MUNMAP, q as usize, 8192, 0); }
+    // A cwd holds the mount it is in, and that one only.
+    let in_b = syscall3(CHDIR, B.as_ptr() as usize, 0, 0);
     verdict(name(b"umount_other_with_mapping", b"ns_umount_other_with_mapping"), umnt(M2) == 0);
     if p > 0 { syscall3(nr::MUNMAP, p as usize, 8192, 0); }
+    let only_cwd = umnt(B);
+    verdict(name(b"umount_bind_ebusy_cwd_only", b"ns_umount_bind_ebusy_cwd_only"), in_b == 0 && only_cwd == EBUSY);
+    syscall3(CHDIR, b"/\0".as_ptr() as usize, 0, 0);
     verdict(name(b"umount_bind_after_close", b"ns_umount_bind_after_close"), umnt(B) == 0);
     syscall3(UNLINKAT, AT_FDCWD, B.as_ptr() as usize, 0x200);
 }

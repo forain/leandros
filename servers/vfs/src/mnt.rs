@@ -865,13 +865,6 @@ pub fn umountable_at(ns: NsId, target: &[u8]) -> Option<u32> {
     match walk_idx(&n.mnts, target) { Some((i, off)) if off == target.len() && n.mnts[i].parent != 0 && n.mnts[i].locked & LOCK_MNT == 0 => Some(n.mnts[i].id), _ => None }
 }
 
-/// Is the mount at exactly `target` in namespace `ns` one of a tmpfs instance?
-pub fn tmpfs_mounted_at(ns: NsId, target: &[u8]) -> bool {
-    let g = NS.lock();
-    let Some(n) = g.get(&ns) else { return false };
-    walk_idx(&n.mnts, target).map_or(false, |(i, off)| off == target.len() && n.mnts[i].fstype == "tmpfs" && n.mnts[i].sb != 0)
-}
-
 /// Is there a mount at exactly `target` that [`umount`] would take away, were it not busy?
 pub fn may_umount(ns: NsId, target: &[u8]) -> bool {
     let g = NS.lock();

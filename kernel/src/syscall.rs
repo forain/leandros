@@ -12858,17 +12858,16 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
-    // Any mount is busy while a file opened through it is open or mapped. A tmpfs mount is also busy while a task of this
-    // namespace has its cwd or root inside.
+    // Any mount is busy while a file opened through it is open or mapped, and while a task of this namespace has its cwd or
+    // root inside.
     if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
         umount_force_begin(&target, true);
     }
     if flags & MNT_DETACH == 0 {
         let t = target.ns_bytes();
         if let Some(id) = vfs::mnt::umountable_at(mns, t) {
-            if vfs::ofd::opened_through(mns, id) || mmap_files_through(mns, id) { return -16; }
+            if vfs::ofd::opened_through(mns, id) || mmap_files_through(mns, id) || cwd_or_root_in(t, mns) { return -16; }
         }
-        if t != b"/" && vfs::mnt::tmpfs_mounted_at(mns, t) && (sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns)) { return -16; }
         if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
             if local == 1 && memfs_server::sb_busy(sb) { return -16; }
         }
@@ -12911,6 +12910,13 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     r
 }
 
+/// Has a task of namespace `mns` its cwd or root at or below the mount point `at`? (Both are paths: one left below a mount point
+/// that is gone would name another directory.) Not asked for "/", which every task is below.
+fn cwd_or_root_in(at: &[u8], mns: sched::ns::NsId) -> bool {
+    let at = at.strip_suffix(b"/").unwrap_or(at);
+    !at.is_empty() && (sched::any_cwd_under_ns(at, mns) || sched::any_root_under_ns(at, mns))
+}
+
 /// MNT_FORCE, before any check whether the mount is busy: the file system of the mount at `target` ends the calls that wait for
 /// its server, whichever of its mounts that is (Linux `umount_begin` of the superblock). `other`: `target` is a bind mount or a
 /// namespace's copy, so its backing path may lie anywhere in the file system; else it must be the mount point of one.
@@ -12930,19 +12936,14 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
     let lazy = umount_flags & 2 != 0;
     if umount_flags & 1 != 0 { umount_force_begin(&target_path, vfs::alias::is_mountpoint(target_path.ns_bytes())); }
-    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped.
+    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped,
+    // and while a task's cwd or root is inside.
     if !lazy {
         if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
-            if vfs::alias::open_refs(id) != 0 || mmap_files_through(u16::MAX, id) { return -16; }
+            if vfs::alias::open_refs(id) != 0 || mmap_files_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns) { return -16; }
         }
     }
-    // A mount of a tmpfs instance is also busy while a task's cwd or root is inside.
-    if !lazy {
-        if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
-            let t = target_path.ns_bytes();
-            if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) || (refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
-        }
-    }
+    if !lazy && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
@@ -12951,13 +12952,6 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
                 return -16;
             }
         }
-    }
-    // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
-    // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
-    if !lazy && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
-        let t = target_path.ns_bytes();
-        let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
-        if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
@@ -12998,7 +12992,10 @@ pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usi
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
     if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
     // The handles unmapped files kept open count as open files: release them first.
-    if umount_flags & 2 == 0 { drain_map_holds(); }
+    if umount_flags & 2 == 0 {
+        if cwd_or_root_in(target_str.as_bytes(), sched::current_mntns()) { return Some(-16); }
+        drain_map_holds();
+    }
     // MNT_FORCE ended the connection already (`fuse_server::umount_begin`); it does not take away a mount in use.
     let r = fuse_server::unmount(target_str, umount_flags & 2 != 0);
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
