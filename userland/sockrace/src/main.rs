@@ -10,6 +10,8 @@
 //!
 //!   sockrace                all cases
 //!   sockrace -c CASE [SECS] one case (`foreign` for SECS per call kind, default 4)
+//!   sockrace -c nomem [off] sockets closed while the kernel heap gives the process nothing of 1 KiB or more (boot with
+//!                           kmem.failinj=1; `off`: without that, on any system)
 //!   sockrace -b             speed: ns per send+recv
 
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -547,6 +549,97 @@ fn twice(o: &mut Out) {
     }
 }
 
+// ── no memory ───────────────────────────────────────────────────────────────
+
+const KNOB: &str = "/proc/sys/vm/kfail";
+
+/// Queue copies of `fds` on socket `to`.
+fn pass(to: i32, fds: &[i32]) {
+    let mut c = vec![0u64; 2 + fds.len().div_ceil(2)];
+    c[0] = 16 + 4 * fds.len() as u64;
+    c[1] = 1 | 1 << 32; // SOL_SOCKET, SCM_RIGHTS
+    unsafe { std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, (c.as_mut_ptr() as *mut u8).add(16), 4 * fds.len()); }
+    let mut b = *b"x";
+    let mut iov = Iov { base: b.as_mut_ptr(), len: 1 };
+    let m = Msg { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: c.as_mut_ptr() as *mut u8, ctllen: c[0] as usize, flags: 0 };
+    let r = unsafe { sendmsg(to, &m, NOSIG | DONTWAIT) };
+    assert!(r == 1, "sendmsg with {} descriptors: errno {}", fds.len(), errno());
+}
+
+/// Sockets a process has open when it closes them or ends: every one that can hold a descriptor holds `w`. Returns them.
+fn build(shape: &str, w: i32) -> Vec<i32> {
+    let mut v = Vec::new();
+    match shape {
+        "600 tcp sockets" => for _ in 0..600 { v.push(unsafe { socket(INET, STREAM, 0) }); },
+        "600 socket pairs" => for _ in 0..600 { v.extend(pair(STREAM)); },
+        "3000 queued descriptors" => {
+            let s = pair(STREAM);
+            for _ in 0..12 { pass(s[0], &[w; 250]); }
+            v.extend(s);
+        }
+        "sockets queued on themselves" => for _ in 0..100 { let s = pair(STREAM); pass(s[0], &[s[1], w]); v.extend(s); },
+        "a ring of sockets" => {
+            let s: Vec<_> = (0..100).map(|_| pair(STREAM)).collect();
+            for i in 0..100 { pass(s[i][0], &[s[(i + 1) % 100][1], w]); }
+            v.extend(s.iter().flatten());
+        }
+        "listeners queued on their backlog" => for _ in 0..40 {
+            let (l, a) = sock(UNIX, STREAM);
+            let c = conn(UNIX, STREAM, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+            pass(c, &[l, w]);
+            v.extend([l, c]);
+        },
+        _ => for _ in 0..40 {
+            let (d, a) = sock(UNIX, DGRAM);
+            let c = conn(UNIX, DGRAM, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+            pass(c, &[d, w]);
+            v.extend([d, c]);
+        },
+    }
+    assert!(v.iter().all(|&f| f >= 0), "socket: errno {}", errno());
+    v
+}
+
+fn nomem(o: &mut Out, inject: bool) {
+    extern "C" { fn setrlimit(r: i32, l: *const [u64; 2]) -> i32; fn pipe(p: *mut i32) -> i32; }
+    if inject && std::fs::metadata(KNOB).is_err() { return o.say(false, "nomem", &format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    let mut lim = [4096u64, 4096];
+    unsafe { if setrlimit(7, &lim) != 0 { lim[0] = 2048; setrlimit(7, &lim); } }
+    for shape in ["600 tcp sockets", "600 socket pairs", "3000 queued descriptors", "sockets queued on themselves",
+                  "a ring of sockets", "listeners queued on their backlog", "datagram sockets queued on themselves"] {
+        for how in ["close", "exit"] {
+            println!("sockrace: next {shape}, {how}"); // a panic names its case
+            let mut p = [0i32; 2];
+            assert!(unsafe { pipe(p.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            let kid = unsafe { fork() };
+            if kid == 0 {
+                let v = build(shape, p[1]);
+                if inject && std::fs::write(KNOB, "size 1024\n").is_err() { unsafe { _exit(5) } }
+                if how == "close" {
+                    for f in &v { unsafe { close(*f); } } // v stays: a free() may munmap, which is not the subject here
+                    unsafe { write(p[1], b"c".as_ptr(), 1); close(p[1]); }
+                    ms(30_000);
+                }
+                unsafe { _exit(0) }
+            }
+            shut(p[1]);
+            // The end of the pipe: no copy of its other end is left, open or queued.
+            let r = std::sync::Arc::new(AtomicI32::new(-1));
+            let (r2, fd) = (r.clone(), p[0]);
+            let h = std::thread::spawn(move || { let mut b = [0u8; 8]; let mut got = 0; loop { let n = unsafe { read(fd, b.as_mut_ptr(), 8) }; if n <= 0 { break; } got += n as i32; } r2.store(got, SeqCst); });
+            let t = Instant::now();
+            while r.load(SeqCst) < 0 && t.elapsed() < Duration::from_secs(20) { ms(5); }
+            let got = r.load(SeqCst);
+            let mut st = 0;
+            unsafe { if how == "close" { kill(kid, 9); } waitpid(kid, &mut st, 0); }
+            if inject { let _ = std::fs::write(KNOB, "0\n"); }
+            let want = if how == "close" { (1, 9) } else { (0, 0) };
+            o.say((got, st) == want, &format!("no memory, {shape}, {how}"), &format!("{}, child status {st:#x}", if got < 0 { "a descriptor queued in them is still there after 20 s" } else { "all released" }));
+            if got >= 0 { let _ = h.join(); shut(p[0]); }
+        }
+    }
+}
+
 // ── speed ───────────────────────────────────────────────────────────────────
 
 /// ns per send and recv of 64 bytes, best of 15 rounds: `alone` in a process with one thread, `thr` with a second one that
@@ -598,7 +691,7 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|ends|twice [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
@@ -609,6 +702,7 @@ fn main() {
     if on("send") { redirect_send(&mut o); }
     if on("ends") { ends(&mut o); }
     if on("twice") { twice(&mut o); }
+    if only == "nomem" { nomem(&mut o, a.get(2).map_or(true, |s| s != "off")); }
     println!("sockrace: {}", if o.bad == 0 { "all PASS".to_string() } else { format!("{} FAILED", o.bad) });
     std::process::exit((o.bad != 0) as i32);
 }
