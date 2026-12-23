@@ -5,7 +5,8 @@ Minimal `org.freedesktop.login1`, `org.freedesktop.locale1` and
 binary; `argv[1]` picks the service. busd starts each one on first use via the
 `.service` files in `ports/dbus/session-pkg/services/`.
 
-LeandrOS has no system bus. `start-cosmic-leandros` points
+The session does not use the system bus (a `dbus-daemon` under runit, for services
+that need one). `start-cosmic-leandros` points
 `DBUS_SYSTEM_BUS_ADDRESS` at the session busd, so these "system" services run
 there, as the session user. Anything that needs root fails with an error and
 never pretends to succeed:

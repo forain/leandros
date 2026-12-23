@@ -1,5 +1,8 @@
 # ports/pop-launcher
 
+> The image takes COSMIC from packages (`cosmic-leandros`, see [ports/alpine/world](../alpine/world)). This recipe is used only with
+> `LEANDROS_COSMIC_FROM_SOURCE=1` and needs the `m6-session-bins` directory, which is not published.
+
 [pop-os/launcher](https://github.com/pop-os/launcher) — the search backend that
 `cosmic-launcher` talks to over piped stdin/stdout JSON. **Built unmodified, no
 patches.** Until 2026-09-15 it was neither built nor staged: the launcher window

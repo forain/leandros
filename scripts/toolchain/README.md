@@ -5,7 +5,7 @@ Every host-side C/C++ compile and link in the tree goes through these wrappers.
 - `<arch>-linux-musl-{cc,c++}` — static musl cc/c++ (static ET_EXEC, non-PIE codegen,
   no aarch64 outline atomics, `-DNDEBUG` at -O2/-O3/-Os/-Oz; cc-rs `--target` stripped; `-Wl,--version-script <p>` joined).
   `-shared`/`-pie`/`-dynamic` links stay dynamic. C++ = libc++ + libc++abi + libunwind, static.
-- `mk-sysroot.sh <arch>` — builds `$LEANDROS_TOOLCHAIN/lock-<sha12 of toolchain.lock>/<arch>/{sysroot,resource}` (default `<artifacts>/llvm-musl`); trees on different locks coexist, builds serialise through `tclock.py` (mkdir lock, stale-pid recovery), old `lock-*` dirs are pruned (keep 3 newest, none touched within 24 h)
+- `mk-sysroot.sh <arch>` — builds `$LEANDROS_TOOLCHAIN/lock-<sha12 of toolchain.lock>/<arch>/{sysroot,resource}` (default `<artifacts>/llvm-musl`); trees on different locks coexist, builds serialise through `tclock.py` (mkdir lock, stale-pid recovery), old `lock-*` dirs are pruned (keep 3 newest, none touched within 72 h)
   from `ports/alpine/toolchain.lock` (musl-dev == image musl, linux-headers, compiler-rt builtins, llvm-libunwind, libc++).
   `toolchain-lock.py refresh` re-pins the lock (run after `alpine-lock.py refresh`).
 - `check.sh [arch]` — fails with a fix-it line when sysroot is missing/stale (clang upgrade, lock change).

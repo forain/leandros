@@ -1,4 +1,4 @@
-# XFS test images and Linux oracles (design: orch/designs/xfs.md, stage G0)
+# XFS test images and Linux oracles (stage G0)
 
 Images are made with Linux `mkfs.xfs` and populated/dirtied with Linux loop mounts (sudo,
 own images only; never a device, never the real /data). Linux and xfsprogs are oracles only.
@@ -120,7 +120,7 @@ whether a device has a volatile cache at all.
   next one. Intent ids increase, so intents reach the log in creation order. An intent holds the AIL
   tail until its done item is checkpointed. `buf_inval` logs cancel items for freed tree blocks;
   `log_inode_fork` logs the data fork extent list (ILOG_DEXT) until the inode is home.
-- Review fixes (lane xfsalloc2, review `orch/designs/xfsalloc-review.md`): MF1 busy extents: `free_now` marks the
+- Review fixes (lane xfsalloc2): MF1 busy extents: `free_now` marks the
   freed range busy (per transaction, moved to the log at commit, cleared when `log_force` made a checkpoint
   durable); `pick` trims busy blocks off the candidate record, the AGFL refill skips them, and when that leaves
   nothing and committed frees are not durable yet the log is forced and the pick retried. MF2: after the intents'
@@ -297,7 +297,7 @@ replay order and pointer-only inode bufs, no ICREATE LSN guard, all-ones block L
 ## Hostile input (lane xfsharden)
 
 `servers/xfs` is linked into the kernel (panic = abort) and `xfs.dirty=recover` is the default, so every field of a
-dirty log is untrusted input. Review: `orch/designs/xfsint-review2.md` (M1-M5, T1-T7) and `xfsint-review.md` (MF1).
+dirty log is untrusted input.
 
 What the recovery now guarantees (`lib/xfs-log`: log.rs, items.rs, replay.rs):
 - Record headers: `h_len` and `h_size` <= 256 KiB, sizes in u64 math, fallible allocation, the log must lie inside the

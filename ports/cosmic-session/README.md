@@ -1,5 +1,8 @@
 # ports/cosmic-session
 
+> The image takes COSMIC from packages (`cosmic-leandros`, see [ports/alpine/world](../alpine/world)). This recipe is used only with
+> `LEANDROS_COSMIC_FROM_SOURCE=1` and needs the `m6-session-bins` directory, which is not published.
+
 **There is no LeandrOS patch to cosmic-session any more.** The shipped binary is
 upstream [cosmic-session](https://github.com/pop-os/cosmic-epoch) at the
 `epoch-1.3.0` submodule revision (`b5ef6c0`), built unmodified with its default
