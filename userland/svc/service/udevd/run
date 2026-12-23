@@ -11,7 +11,8 @@ if [ "$1" = coldplug ]; then
     [ -S /run/udev/control ] || { echo "svc: udevd: no control socket after 5 s"; exit 0; }
     udevadm trigger --type=devices --action=add --subsystem-match=block --subsystem-match=usb
     udevadm settle --timeout=10 || echo "svc: udevd: events still pending after 10 s"
-    : > "/run/udev/ready.$2"
+    # Not when udevd was started again meanwhile: that one has its own.
+    [ -e "/run/udev/start.$3" ] && : > "/run/udev/ready.$2"
     exit 0
 fi
 if grep -qw 'udev=0' /proc/cmdline; then
@@ -27,6 +28,7 @@ fi
 read -r boot < /proc/sys/kernel/random/boot_id
 rm -rf /run/udev
 mkdir -p /run/udev/rules.d
+: > "/run/udev/start.$$"
 # The disks the system was started from and runs from are not removable media, even when they are a USB stick or a card: udisks2 then
 # asks for `...-system` actions, which are root's (UDISKS_SYSTEM; Linux distributions leave it to the administrator).
 # Theirs are the mounts there are now, other than those below the places for media, and the disk the kernel says it was loaded from.
@@ -54,5 +56,5 @@ mkdir -p /run/udev/rules.d
     done < /proc/klog
 } > /run/udev/rules.d/75-system-disk.rules
 # Not `( ... ) &`: brush runs that inside this process, and it would end with the exec below.
-sh /etc/service/udevd/run coldplug "$boot" &
+sh /etc/service/udevd/run coldplug "$boot" $$ &
 exec /sbin/udevd

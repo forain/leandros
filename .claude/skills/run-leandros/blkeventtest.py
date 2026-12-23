@@ -69,7 +69,8 @@ def main():
         d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": "st", "id": "stick"}), timeout=60)
 
         def blk(act, typ):
-            return lambda e: e.get("SUBSYSTEM") == "block" and e.get("ACTION") == act and e.get("DEVTYPE") == typ
+            # Not the events that udevd asked for (SYNTH_UUID): it looks at the disks that were there at boot.
+            return lambda e: "SYNTH_UUID" not in e and e.get("SUBSYSTEM") == "block" and e.get("ACTION") == act and e.get("DEVTYPE") == typ
         part, disk = wait(blk("add", "partition")), wait(blk("add", "disk"), 5)
         check("add events for the disk and its partition", len(part) == 1 and len(disk) == 1, str(events())[-400:])
         if fails:
