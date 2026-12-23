@@ -52,6 +52,8 @@
 //! Process-lifetime modes (src/proclife.rs, also run by default, all four as
 //! `killmt N proclife`): exit_settle, exec_kill, exec_exit, exec_state.
 //!
+//! cgroup modes (src/cgroups.rs, by name; all three as `killmt N cgroup`): cg_owner, cg_move, cg_kill.
+//!
 //! Extra modes (by name only): single_sleep / single_spin / single_pipe (one
 //! thread, SIGKILLed), and two memory baselines with no kill at all —
 //!   exec_plain        — a single-threaded child execve()s this binary, which
@@ -75,6 +77,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod proclife;
+mod cgroups;
 
 extern "C" {
     fn fork() -> i32;
@@ -774,6 +777,10 @@ fn main() {
         unsafe { write(fd, b"OK\n".as_ptr(), 3); close(fd); _exit(42); }
     }
     let iters: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);
+    if let Some(failures) = args.get(2).and_then(|n| cgroups::run(n, iters)) {
+        println!("--- killmt done --- failures={}", failures);
+        unsafe { _exit(failures); }
+    }
     // Lane proclife's modes run by name, or all three as `proclife`; the
     // default battery runs them after the classic modes.
     let mut extra: Vec<&str> = match args.get(2).map(|s| s.as_str()) {

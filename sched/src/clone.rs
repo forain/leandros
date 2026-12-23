@@ -436,8 +436,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         };
         let pmnt = if opts.mntns != 0 { opts.mntns } else { pmnt };
         let putsns = if opts.utsns != 0 { opts.utsns } else { putsns };
-        let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
+        let pcgns = super::RUN_QUEUE.lock().find_pid(parent_pid)
+            .map(|t| t.cgns.id()).unwrap_or(0);
         let pcgns = if opts.cgns != 0 { opts.cgns } else { pcgns };
         let pnet = if opts.netns != 0 { opts.netns } else { pnet };
         let pipc = if opts.ipcns != 0 { opts.ipcns } else { pipc };
@@ -526,7 +526,6 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         child.mntns         = crate::ns::NsRef::get(pmnt);
         child.utsns         = crate::ns::NsRef::get(putsns);
         child.cgns          = crate::ns::NsRef::get(pcgns);
-        child.cgroup        = pcg;
         child.egid          = egid;
         child.suid          = suid;
         child.sgid          = sgid;
@@ -640,6 +639,13 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
+        if crate::cgroup::join_parent(&rq, parent_pid, &mut child) != 0 {
+            drop(rq);
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return -11; // EAGAIN: pids.max
+        }
+        let killed = crate::cgroup::killed(&child);
         crate::pidns::claim_init(pidns_target, child_pid);
         if !rq.enqueue(child) {
             if pidns_target != 0 { crate::ns::set_pid_dead(pidns_target); }
@@ -652,6 +658,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
+        // The caller's cgroup is being killed: a child nobody has listed goes with it.
+        if killed { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
         super::wake_up_an_idle_cpu();
         crate::prof::stamp(50);
@@ -831,8 +839,8 @@ pub fn clone_thread(
         // CLONE_NEWNS|CLONE_VM (not a thread): the child starts in the new tree.
         let pmnt = if mntns != 0 { mntns } else { pmnt };
         let putsns = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.utsns.id()).unwrap_or(0);
-        let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
+        let pcgns = super::RUN_QUEUE.lock().find_pid(parent_pid)
+            .map(|t| t.cgns.id()).unwrap_or(0);
         let (page_table, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, heap_start, heap_end,
              ctid_phys, ptid_phys, cwd, leader_as, nice, umask, root, signal_mask, groups,
              no_new_privs) = {
@@ -940,7 +948,6 @@ pub fn clone_thread(
         child.mntns      = crate::ns::NsRef::get(pmnt);
         child.utsns      = crate::ns::NsRef::get(putsns);
         child.cgns       = crate::ns::NsRef::get(pcgns);
-        child.cgroup     = pcg;
         child.suid       = suid; child.sgid = sgid;
         child.ngroups    = groups.0; child.groups = groups.1;
         (child.no_new_privs, child.fsuid, child.fsgid, child.dumpable) = no_new_privs;
@@ -1013,6 +1020,13 @@ pub fn clone_thread(
             super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
+        if crate::cgroup::join_parent(&rq, parent_pid, &mut child) != 0 {
+            drop(rq);
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return -11; // EAGAIN: pids.max
+        }
+        let killed = crate::cgroup::killed(&child);
         crate::pidns::claim_init(pidns_target, child_pid);
         if !rq.enqueue(child) {
             if pidns_target != 0 { crate::ns::set_pid_dead(pidns_target); }
@@ -1021,6 +1035,8 @@ pub fn clone_thread(
             super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
+        // The caller's cgroup is being killed: a child nobody has listed goes with it.
+        if killed && flags & CLONE_THREAD == 0 { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
         super::wake_up_an_idle_cpu();
 

@@ -575,6 +575,7 @@ SUITES = {
     "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
+    "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
@@ -892,7 +893,7 @@ SUITES = {
     "inotify": ["/bin/inotifytest"],
     "inotifyforce": ["/bin/inotifytest force"],
     "gfilemon": ["/usr/bin/gfilemon /run /root"],
-    "cgroup": ["/bin/cgtest"],
+    "cgroup": ["/bin/cgtest", "/bin/killmt 2000 cgroup"],
     # The cpu controller of cgroup v2: cpu.stat, cpu.max, cpu.weight (measures CPU shares, so not in the default regress).
     "cgcpu": ["/bin/cgtest cpu"],
     # The simulated Wi-Fi (kernel wifi_sim + wifi_mgr) self-test in its own boot.

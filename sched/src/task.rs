@@ -504,6 +504,8 @@ pub struct Task {
     /// cgroup namespace (0 = initial) and the cgroup this thread belongs to.
     pub cgns: crate::ns::NsRef,
     pub cgroup: crate::cgroup::CgId,
+    /// Kills of cgroups there had been when it came into `cgroup` (see `cgroup::killed`).
+    pub cgroup_since: u64,
     pub egid: u32,
     pub suid: u32,
     pub sgid: u32,
@@ -948,6 +950,7 @@ impl Task {
             utsns: crate::ns::NsRef::INIT,
             cgns: crate::ns::NsRef::INIT,
             cgroup: 0,
+            cgroup_since: 0,
             egid: 0,
             suid: 0,
             sgid: 0,
@@ -1407,6 +1410,7 @@ impl Task {
             utsns: crate::ns::NsRef::INIT,
             cgns: crate::ns::NsRef::INIT,
             cgroup: 0,
+            cgroup_since: 0,
             egid: 0,
             suid: 0,
             sgid: 0,

@@ -44,8 +44,8 @@ pub fn is_path(path: &[u8]) -> bool {
 }
 
 /// Read-only description files of the cgroup2 interface (Linux serves them
-/// under /sys/kernel/cgroup; `delegate` lists the files chowned along with a
-/// delegated directory, which here is every file: ownership is the directory's).
+/// under /sys/kernel/cgroup; `delegate` lists the files that go with a delegated
+/// directory, see [`delegatable`]).
 const STATIC_FILES: [(&[u8], &[u8]); 2] = [
     (b"/sys/kernel/cgroup/delegate",
      b"cgroup.procs\ncgroup.threads\ncgroup.subtree_control\ncgroup.freeze\ncgroup.kill\nmemory.oom.group\n"),
@@ -77,7 +77,27 @@ const ALL: [F; 33] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F
 
 /// Stored (not enforced) controller knobs, keyed by (cgroup, file index).
 static KNOBS: Mutex<BTreeMap<(CgId, u8), String>> = Mutex::new(BTreeMap::new());
-pub fn forget_knobs(cg: CgId) { KNOBS.lock().retain(|k, _| k.0 != cg); }
+pub fn forget_knobs(cg: CgId) {
+    KNOBS.lock().retain(|k, _| k.0 != cg);
+    FILE_OWNERS.lock().retain(|k, _| k.0 != cg);
+}
+
+/// Files with a chown of their own.
+static FILE_OWNERS: Mutex<BTreeMap<(CgId, u8), (u32, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The files that a chown of the directory hands over with it (`/sys/kernel/cgroup/delegate`): what is needed to manage the
+/// processes below. The limits are not among them: who gets a cgroup keeps within the limits it was given.
+fn delegatable(f: F) -> bool {
+    matches!(f, F::Procs | F::Threads | F::SubtreeControl | F::Freeze | F::Kill | F::MemOomGroup)
+}
+
+fn file_owner(cg: CgId, f: F) -> (u32, u32) {
+    if let Some(&o) = FILE_OWNERS.lock().get(&(cg, f as u8)) { return o; }
+    if delegatable(f) { cgroup::dir_owner(cg) } else { cgroup::dir_creator(cg) }
+}
+
+/// One move of a process, kill or freeze of a cgroup at a time (Linux `cgroup_mutex`).
+static CHANGE: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 fn ctrl_of(f: F) -> u8 {
     match f {
@@ -294,7 +314,8 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
     if !cgroup::alive(cg) { return -19; } // ENODEV
     if read_only(f) { return -13; }
     let fsuid = sched::fsuid_of(pid);
-    if !may_write(pid, cgroup::dir_owner(cg).0) { return -13; }
+    if !may_write(pid, file_owner(cg, f).0) { return -13; }
+    let _one = if matches!(f, F::Procs | F::Threads | F::Freeze | F::Kill) { Some(CHANGE.lock()) } else { None };
     match f {
         F::Procs | F::Threads => {
             let t = match core::str::from_utf8(data).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
@@ -307,7 +328,7 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
             // ancestor (Linux cgroup_procs_write_permission) and a writer
             // that owns the target process (or is host root).
             let anc = cgroup::common_ancestor(src, cg);
-            if !may_write(pid, cgroup::dir_owner(anc).0) { return -13; }
+            if !may_write(pid, file_owner(anc, F::Procs).0) { return -13; }
             if !sched::host_root_of(pid) && fsuid != sched::euid_of(tgid) && fsuid != sched::ruid_of(tgid) { return -13; }
             let r = cgroup::migrate_tgid(tgid, cg, view_root(pid));
             // The mover adopts the destination's freezer state (Linux
@@ -369,9 +390,7 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
         F::Kill => {
             // Write-only; only "1" is valid. SIGKILL every process of the subtree.
             if core::str::from_utf8(data).map(|s| s.trim() != "1").unwrap_or(true) { return -22; }
-            for t in cgroup::subtree_tgids(cg) {
-                let _ = sched::deliver_signal_process(t, 9, sched::task::SigInfo::KERNEL);
-            }
+            cgroup::kill_subtree(cg);
             0
         }
         F::Type => if core::str::from_utf8(data).map(|s| s.trim() == "domain").unwrap_or(false) { 0 } else { -22 },
@@ -427,7 +446,7 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
         }
         Node::Static(d) => Some((0o100444, 1, 0x6000_0000 - 1, 0, 0)).map(|x| { let _ = d; x }),
         Node::File(cg, f) => {
-            let (u, g) = cgroup::dir_owner(cg);
+            let (u, g) = file_owner(cg, f);
             Some((if f == F::Kill { 0o100200 } else if read_only(f) { 0o100444 } else { 0o100644 }, 1,
                   dir_ino(cg) + 1 + f as u64, u, g))
         }
@@ -452,7 +471,7 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
                 if f == F::Kill { return Open::Err(-22); }
                 return Open::Read(read(cg, f));
             }
-            if read_only(f) || !may_write(pid, cgroup::dir_owner(cg).0) {
+            if read_only(f) || !may_write(pid, file_owner(cg, f).0) {
                 return Open::Err(-13);
             }
             Open::Write(cg, f, read(cg, f))
@@ -517,10 +536,13 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
 pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
     let cg = match lookup(pid, path) {
         None => return -2,
-        Some(Node::File(c, _)) => {
-            let (u, g) = cgroup::dir_owner(c);
+        Some(Node::File(c, f)) => {
+            let (u, g) = file_owner(c, f);
             let same = (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g);
-            return if same || sched::caps::host_capable_of(pid, sched::caps::CAP_CHOWN) { 0 } else { -1 };
+            if same { return 0; }
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_CHOWN) { return -1; }
+            FILE_OWNERS.lock().insert((c, f as u8), (if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid }));
+            return 0;
         }
         Some(Node::Static(_)) => return -1,
         Some(Node::Dir(c)) => c,
