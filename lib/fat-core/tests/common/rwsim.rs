@@ -23,6 +23,8 @@ pub struct Sim {
     /// Requests until every one fails.
     pub fuse: Option<u64>,
     pub sector: usize,
+    /// Read requests so far.
+    pub reads: std::cell::Cell<u64>,
 }
 #[derive(Clone)]
 pub struct SimDev(pub Rc<RefCell<Sim>>);
@@ -51,7 +53,9 @@ impl BlockDev for SimDev {
         self.0.borrow().img.len() as u64
     }
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
-        self.0.borrow().img.read_at(off, buf)
+        let s = self.0.borrow();
+        s.reads.set(s.reads.get() + 1);
+        s.img.read_at(off, buf)
     }
 }
 impl BlockDevMut for SimDev {
@@ -211,6 +215,7 @@ impl Vfs {
         Ok((self.walk(d)?, u(n)))
     }
     pub fn tick(&mut self) -> i64 {
+        assert_eq!(self.fs.counted_runs(), self.fs.map_runs(), "the count of the cluster maps is wrong");
         self.now += 1_000_000_000;
         self.now
     }

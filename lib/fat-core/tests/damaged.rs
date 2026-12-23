@@ -127,3 +127,82 @@ fn a_chain_that_comes_back_is_an_error() {
         assert_eq!(v.read(a).unwrap().len() as u64, len * 512);
     }
 }
+
+#[test]
+fn the_cluster_maps_of_growing_files_stay_small() {
+    for exfat in [false, true] {
+        let img = if exfat { empty_exfat(512, 1, 6000) } else { empty_fat(16, 512, 1, 6000) };
+        let mut v = Vfs::open(img, 512, exfat);
+        v.fs.limit_maps(200);
+        let files: Vec<u64> = (0..40).map(|i| v.create(&format!("/f{}", i)).unwrap()).collect();
+        let len = 50;
+        for i in 0..len {
+            for (k, &f) in files.iter().enumerate() {
+                v.write(f, i * 512, &vec![k as u8 + 1; 512]).unwrap();
+                assert!(v.fs.map_runs() < 200 + 3 * len as usize, "{} pieces, cluster {} of file {}", v.fs.map_runs(), i, k);
+            }
+        }
+        for (k, &f) in files.iter().enumerate() {
+            assert_eq!(v.read(f).unwrap(), vec![k as u8 + 1; len as usize * 512]);
+        }
+        let img = v.umount();
+        check_image(&img, exfat).unwrap();
+    }
+}
+
+#[test]
+fn changed_entries_do_not_walk_their_directory_each() {
+    let mut v = Vfs::open(empty_exfat(512, 1, 6000), 512, true);
+    v.mkdir("/d").unwrap();
+    let mut files = Vec::new();
+    for i in 0..300 {
+        let f = v.create(&format!("/d/f{}", i)).unwrap();
+        v.write(f, 0, &[1; 512]).unwrap(); // the directory's clusters are not adjacent
+        v.fs.get(f).unwrap();
+        files.push(f);
+    }
+    v.sync().unwrap();
+    v.fs.drop_dirs();
+    let before = v.dev.0.borrow().reads.get();
+    for &f in &files {
+        v.write(f, 0, &[2; 700]).unwrap();
+    }
+    v.fs.drop_dirs();
+    v.sync().unwrap();
+    let reads = v.dev.0.borrow().reads.get() - before;
+    assert!(reads < 12 * files.len() as u64, "{} reads for {} entries", reads, files.len());
+    for f in files {
+        v.fs.put(f);
+    }
+    check_image(&v.umount(), true).unwrap();
+}
+
+#[test]
+fn the_count_of_the_maps_stays_right() {
+    for exfat in [false, true] {
+        let img = if exfat { empty_exfat(512, 1, 6000) } else { empty_fat(16, 512, 1, 6000) };
+        let mut v = Vfs::open(img, 512, exfat);
+        // directories that come and go take nothing from the count of what stays
+        let (a, b) = (v.create("/a").unwrap(), v.create("/b").unwrap());
+        for i in 0..300 {
+            v.mkdir("/d").unwrap();
+            assert_eq!(v.fs.counted_runs(), v.fs.map_runs());
+            v.write(if i % 2 == 0 { a } else { b }, i / 2 * 512, &[1; 512]).unwrap();
+            v.rmdir("/d").unwrap();
+            assert_eq!(v.fs.counted_runs(), v.fs.map_runs());
+        }
+        // inodes that are forgotten
+        v.mkdir("/many").unwrap();
+        for i in 0..90 {
+            let f = v.create(&format!("/many/{}", i)).unwrap();
+            v.write(f, 0, &[1; 512]).unwrap();
+        }
+        v.sync().unwrap();
+        let before = v.fs.map_runs();
+        v.fs.limit_nodes(10);
+        v.walk("/many/1").unwrap();
+        assert!(v.fs.map_runs() + 50 < before, "{} pieces of {} left", v.fs.map_runs(), before);
+        assert_eq!(v.fs.counted_runs(), v.fs.map_runs());
+        check_image(&v.umount(), exfat).unwrap();
+    }
+}

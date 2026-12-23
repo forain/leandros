@@ -619,6 +619,10 @@ impl<D: BlockDevMut> RwFs<D> {
     pub fn limit_maps(&mut self, n: usize) {
         (self.runs_max, self.runs_cap) = (n, n);
     }
+    /// For tests: forget unused inodes at the next step that finds more than `n`.
+    pub fn limit_nodes(&mut self, n: usize) {
+        self.node_cap = n;
+    }
     /// Drop cluster maps that can be read from the device again: those of inodes whose chain is there as the map has it. `all`: under
     /// memory pressure; else because there are too many. Returns their number.
     fn drop_maps(&mut self, all: bool) -> usize {
@@ -649,11 +653,12 @@ impl<D: BlockDevMut> RwFs<D> {
         // twice: a directory goes when its last child went
         for _ in 0..2 {
             let parents: BTreeSet<u64> = self.nodes.values().map(|n| n.parent).collect();
-            let (dirty, gaps, dirs) = (&self.dirty, &self.gaps, &mut self.dirs);
+            let (dirty, gaps, dirs, runs) = (&self.dirty, &self.gaps, &mut self.dirs, &mut self.runs);
             self.nodes.retain(|i, n| {
                 let keep = *i == ROOT || n.users > 0 || n.dead || n.dc != n.ext.as_ref().map_or(n.dc, |x| x.total()) || n.cut || dirty.contains(i) || gaps.contains(i) || parents.contains(i);
                 if !keep {
                     dirs.remove(i);
+                    *runs = runs.saturating_sub(n.ext.as_ref().map_or(0, |x| x.runs().len()));
                 }
                 keep
             });
@@ -776,6 +781,10 @@ impl<D: BlockDevMut> RwFs<D> {
         Ok(ino)
     }
 
+    /// Pieces as they are counted for the limit: always `map_runs`.
+    pub fn counted_runs(&self) -> usize {
+        self.runs
+    }
     /// Pieces in the cluster maps in memory.
     pub fn map_runs(&self) -> usize {
         self.nodes.values().filter_map(|n| n.ext.as_ref()).map(|x| x.runs().len()).sum()
@@ -993,7 +1002,12 @@ impl<D: BlockDevMut> RwFs<D> {
             let (c, k) = m.take(left, x.last().map(|l| l + 1)).ok_or(Error::NoSpace)?;
             self.op_alloc.push((c, k));
             self.mem_only += k as u64;
+            let runs = x.runs().len();
             x.push(c, k)?;
+            self.runs += x.runs().len() - runs;
+            if x.runs().len() > RUNS_FILE {
+                return Err(Error::NoMem); // `load_ext` would refuse it
+            }
             left -= k;
         }
         Ok(())
@@ -1006,6 +1020,7 @@ impl<D: BlockDevMut> RwFs<D> {
         if x.total() > keep {
             self.free_gen += 1;
         }
+        let runs = x.runs().len();
         let (frees, freed, map, mem_only, was_dirty) = (&mut self.frees, &mut self.freed, &mut self.map, &mut self.mem_only, &mut self.was_dirty);
         x.truncate(keep, |fc, start, len| {
             // The part that is on the device is freed there first, the rest was never seen. A directory keeps that too until
@@ -1027,6 +1042,7 @@ impl<D: BlockDevMut> RwFs<D> {
                 *mem_only = mem_only.saturating_sub((len - on) as u64);
             }
         });
+        self.runs = self.runs.saturating_sub(runs - x.runs().len());
         if keep < dc {
             n.dc = keep;
             n.cut = keep > 0 && !n.nfc;
@@ -1083,7 +1099,9 @@ impl<D: BlockDevMut> RwFs<D> {
             self.st().rollback(m);
             for (ino, n) in core::mem::take(&mut self.op_grow) {
                 if let Some(x) = self.nodes.get_mut(&ino).and_then(|n| n.ext.as_mut()) {
+                    let runs = x.runs().len();
                     x.truncate(n, |_, _, _| {});
+                    self.runs = self.runs.saturating_sub(runs - x.runs().len());
                 }
             }
             for (c, k) in core::mem::take(&mut self.op_alloc) {
@@ -1431,6 +1449,7 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         let p = self.place(dir, name, None, is_dir, &t)?;
         let ino = self.new_ino(p.pos);
+        self.runs += ext.runs().len();
         let node = Node {
             parent: dir,
             pos: p.pos,
@@ -1901,6 +1920,9 @@ impl<D: BlockDevMut> RwFs<D> {
         let mut out: Vec<Plan> = Vec::new();
         out.try_reserve_exact(self.dirty.len()).map_err(|_| Error::NoMem)?;
         let exfat = self.exfat;
+        if exfat {
+            self.load_parents();
+        }
         for &ino in &self.dirty {
             let Some(n) = self.nodes.get(&ino).filter(|n| !n.dead) else { continue };
             // FAT stores no valid length: the entry says how much of the file is on the device
@@ -1933,6 +1955,22 @@ impl<D: BlockDevMut> RwFs<D> {
             out.push(p);
         }
         Ok(out)
+    }
+
+    /// The cluster maps of the directories that hold the changed entries, once for all their entries: `slot_off` finds a slot without
+    /// the map too, but walks the chain for each one. A map that is not loaded here (memory, too many) costs time only.
+    fn load_parents(&mut self) {
+        let most = self.runs.max(self.runs_max).saturating_add(self.runs_max / 4);
+        let dirty = core::mem::take(&mut self.dirty);
+        for ino in &dirty {
+            if self.runs > most {
+                break;
+            }
+            if let Some(d) = self.nodes.get(ino).filter(|n| !n.dead).map(|n| n.parent) {
+                let _ = self.load_ext(d);
+            }
+        }
+        self.dirty = dirty;
     }
 
     fn stage_entry(&self, n: &Node, first: u32, nfc: bool, size: u64, valid: u64) -> Result<()> {
