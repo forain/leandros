@@ -58,6 +58,15 @@ pub fn falloc_validate(mode: u32, offset: i64, len: i64, t: &Target, modes: u32)
     Ok(())
 }
 
+/// How much of `at..end` one request of a fallocate to a file system covers: 8 MiB, so that the volume's lock is not held for the
+/// whole range, and an end on a 4 KiB boundary, so that the next piece starts aligned. Collapse and insert move everything behind
+/// the range: cut in pieces each would move what the one before it left there, so they go as one.
+pub fn falloc_step(mode: u32, at: u64, end: u64) -> u64 {
+    const PIECE: u64 = 8 << 20;
+    if mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE) != 0 { return end - at; }
+    ((at + PIECE) & !4095).min(end) - at
+}
+
 pub const ETXTBSY: Errno = Errno(26);
 
 /// What `copy_file_range(2)` does for one pair of files.
@@ -171,6 +180,16 @@ pub fn seek_data_hole_extents(exts: &[(u64, u64)], size: u64, off: i64, whence: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn falloc_pieces() {
+        let pieces = |mode, mut at: u64, end| { let mut v = Vec::new(); while at < end { let n = falloc_step(mode, at, end); v.push((at, n)); at += n; } v };
+        const M: u64 = 1 << 20;
+        assert_eq!(pieces(0, 100, 200), [(100, 100)]);
+        assert_eq!(pieces(FALLOC_FL_KEEP_SIZE, 100, 9 * M), [(100, 8 * M - 100), (8 * M, M)]);
+        assert_eq!(pieces(FALLOC_FL_COLLAPSE_RANGE, 4096, 40 * M), [(4096, 40 * M - 4096)]);
+        assert_eq!(pieces(FALLOC_FL_INSERT_RANGE, 0, 40 * M), [(0, 40 * M)]);
+    }
 
     fn tgt() -> Target { Target { writable: true, is_regular: true, ..Default::default() } }
     const ALL: u32 = FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;

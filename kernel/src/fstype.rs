@@ -179,7 +179,7 @@ pub fn init() {
         let _ = register(def(n, NODEV, None, None, None));
     }
     #[cfg(feature = "drv-overlay-fs")]
-    let _ = register(def("overlay", NODEV, Some(sc::mount_overlay), Some(sc::umount_overlay), None));
+    let _ = register(def("overlay", NODEV, Some(sc::mount_overlay), Some(sc::umount_overlay), Some(remount_serve)));
 }
 
 // ── generic Serve mount ──────────────────────────────────────────────────────────────────────
@@ -577,11 +577,21 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
 }
 
 /// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
-/// as an unmount, the mount stays); EBUSY with a file open for writing, and any error leaves the mount read-write. No type can
-/// go read-write yet: EROFS, so that the caller is not told of a change that did not happen.
-pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+/// as an unmount, the mount stays); EBUSY with a file open for writing, and any error leaves the mount read-write. Back to
+/// read-write goes only a mount without a device whose server can write (an overlay with an upper layer): there was no medium to
+/// finish. Any other is EROFS, so that the caller is not told of a change that did not happen.
+pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     let sv = fscore::serve::get(port)?;
-    if !ro { return Some(if sv.is_ro() { -30 } else { 0 }); }
+    let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && m.dev.is_none());
+    // remount,bind means the one mount, not the file system (container tools do that to their root).
+    if no_medium && flags.unwrap_or(0) & 4096 != 0 { return Some(0); }
+    if !ro {
+        if !sv.is_ro() { return Some(0); }
+        if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) { return Some(-30); }
+        sv.set_ro(false);
+        vfs_server::set_mount_rdonly_by_port(port, false);
+        return Some(0);
+    }
     if sv.is_ro() || sv.info.features.has(fscore::FsFeatures::REMOTE) { return Some(0); }
     Some(match sv.prepare_ro() { Ok(()) => { vfs_server::set_mount_rdonly_by_port(port, true); 0 } Err(e) => e.neg() as isize })
 }

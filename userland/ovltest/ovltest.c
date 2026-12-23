@@ -859,10 +859,38 @@ static void group_D(const char *tag)
 #undef T
 }
 
+/* remount,ro and back: refused while a file is open for writing, then nothing on the mount can be changed, then everything again */
+static void group_O(const char *tag)
+{
+    char c[128];
+    const char *t = UX ? "u" : "";
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_O%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    build_rw_tree();
+    if (rw_mount(0)) { T("mount", 0); return; }
+    int fd = open(MPT "/f", O_WRONLY | O_APPEND);
+    T("ro_busy_with_writer", mount("none", MPT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY && write(fd, "+", 1) == 1);
+    close(fd);
+    T("ro", mount("none", MPT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0);
+    fd = open(MPT "/new", O_CREAT | O_WRONLY, 0644);
+    T("ro_create_erofs", fd < 0 && errno == EROFS);
+    if (fd >= 0) close(fd);
+    T("ro_unlink_erofs", unlink(MPT "/f") == -1 && errno == EROFS);
+    struct statfs sf;
+    T("ro_statfs", statfs(MPT, &sf) == 0 && (sf.f_flags & 1));
+    T("rw", mount("none", MPT, NULL, MS_REMOUNT, NULL) == 0);
+    fd = open(MPT "/new", O_CREAT | O_WRONLY, 0644);
+    T("rw_create", fd >= 0 && write(fd, "n", 1) == 1);
+    if (fd >= 0) close(fd);
+    um();
+    T("ro_mount", rw_mount(MS_RDONLY) == 0);
+    um();
+#undef T
+}
+
 static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
-    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); }
+    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); group_O(tag); }
     rmtree(B);
 }
 
