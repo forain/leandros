@@ -62,7 +62,8 @@ fn room<T>(v: &mut Vec<T>, n: usize, nomem: fn() -> bool) -> bool {
     v.capacity() - v.len() >= n || (!nomem() && v.try_reserve(n).is_ok())
 }
 
-/// Requests per `submit_batch` when there is no memory for the tables of a longer one (each then fits one page).
+/// Requests per `submit_batch` when there is no memory for the tables of a longer one (each then fits one page). Bytes do not
+/// matter: a driver that splits requests into commands must not need memory for that (NVMe: `exec_reqs`).
 const SHORT_SUBMIT: usize = 32;
 
 /// Pure merge planner. It never needs memory it cannot do without: a table that cannot grow answers `Full` (submit
@@ -226,8 +227,8 @@ impl<'a> Core<'a> {
     pub fn submit(&mut self) {
         let merged = self.m.take();
         if merged.is_empty() { return; }
-        // The tables here and in the driver grow with the number of requests (up to about 64 bytes each).
-        let step = if merged.len() <= SHORT_SUBMIT || room(&mut Vec::<[u64; 8]>::new(), merged.len(), self.m.nomem) { merged.len() } else { SHORT_SUBMIT };
+        // The tables here and in the driver grow with the number of requests (up to about 90 bytes each: NVMe's `Req`).
+        let step = if merged.len() <= SHORT_SUBMIT || room(&mut Vec::<[u64; 12]>::new(), merged.len(), self.m.nomem) { merged.len() } else { SHORT_SUBMIT };
         for part in merged.chunks(step) { self.submit_part(part); }
     }
     fn submit_part(&mut self, merged: &[Merged<&'a [u8]>]) {

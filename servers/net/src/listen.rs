@@ -221,10 +221,16 @@ pub(crate) fn register(lid: u32, local: IpEndpoint, v6only: bool) { REGISTRY.loc
 /// on it there. Returns how many it carries. Caller holds no net lock.
 pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = REGISTRY.lock().snapshot();
-    crate::latestack::adopt(&snap, |(local, _)| stacks_for(0, *local).contains(&sid),
-        |lid, (local, v6only)| create(sid, lid, *local, *v6only),
+    let mut missed = (0usize, 0u16);
+    let n = crate::latestack::adopt(&snap, |(local, _)| stacks_for(0, *local).contains(&sid),
+        |lid, (local, v6only)| match try_create(sid, lid, *local, *v6only) {
+            Ok(there) => there,
+            Err(()) => { missed = (missed.0 + 1, local.port); false }
+        },
         |lid| REGISTRY.lock().contains(lid),
-        |lid| destroy(sid, lid))
+        |lid| destroy(sid, lid));
+    if missed.0 != 0 { iface::missed_sockets(sid, b"listener", missed); }
+    n
 }
 
 /// Take listener `lid` off every stack and wake its pollers: whoever is
