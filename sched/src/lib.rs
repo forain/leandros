@@ -2813,10 +2813,110 @@ fn sigkill_target(rq: &runqueue::RunQueue, pid: Pid, signo: u32) -> Pid {
             && rq.find_pid(tgid).map_or(false, |l| l.signal_actions[(signo - 1) as usize].handler == 0);
         if !fatal { return pid; }
     }
+    // A thread inside `exit` never returns to user mode, so it would never act
+    // on the SIGKILL, and its siblings would live on: another thread takes it.
+    // (Linux marks the whole group at send time for `kill`; a `tgkill` at an
+    // exiting thread it lets go. Here kernel senders name threads too, so both
+    // end the process.)
+    let gone = signo == signal::SIGKILL && !can_take_signal(t);
     match rq.find_pid(tgid).map(|l| l.group_exit_owner) {
         Some(o) if o != 0 && o != pid && rq.find_pid(o).is_some() => o,
+        _ if gone => pick_signal_thread(rq, tgid, 1 << (signo - 1))
+            .and_then(|i| rq.get(i)).filter(|t| can_take_signal(t))
+            .map_or(pid, |t| t.pid),
         _ => pid,
     }
+}
+
+/// False once a thread is inside `exit` (or dead): it takes no signal any more
+/// (Linux `wants_signal`: not `PF_EXITING`).
+fn can_take_signal(t: &task::Task) -> bool {
+    !t.exiting && t.state != TaskState::Zombie
+}
+
+/// The slot of the thread of `tgid` that signal `bit` should wake: a sleeping
+/// one with it unmasked, else any with it unmasked. A thread already inside
+/// `exit` only when there is no other: the whole group is leaving then.
+fn pick_signal_thread(rq: &runqueue::RunQueue, tgid: Pid, bit: u64) -> Option<usize> {
+    let unblockable = signal::UNBLOCKABLE & bit != 0;
+    let mut chosen = None;
+    let mut best = 0u8;
+    for i in rq.thread_slots(tgid) {
+        let Some(t) = rq.get(i) else { continue };
+        if t.tgid != tgid || t.state == TaskState::Zombie || !(unblockable || t.signal_mask & bit == 0) {
+            continue;
+        }
+        let rank = if t.exiting { 1 } else if t.state != TaskState::Blocked { 2 } else { 3 };
+        if rank > best {
+            chosen = Some(i);
+            best = rank;
+            if rank == 3 { break; }
+        }
+    }
+    chosen
+}
+
+/// Does the group throw `signo` away when it is delivered (SIG_IGN, or SIG_DFL
+/// of a signal ignored by default)?
+fn group_discards(rq: &runqueue::RunQueue, tgid: Pid, signo: u32) -> bool {
+    let bit = 1u64 << (signo - 1);
+    signal::UNBLOCKABLE & bit == 0 && rq.find_pid(tgid).map_or(false, |l| {
+        let h = l.signal_actions[(signo - 1) as usize].handler;
+        h == 1 || (h == 0 && signal::SIGDFL_IGNORE & bit != 0 && signo != signal::SIGCONT)
+    })
+}
+
+/// Thread `pid` has just been marked `exiting` and its group lives on: pass on
+/// the signals it was meant to take. Returns what `post_signal_thread` does,
+/// without the error.
+///
+/// - Its own SIGKILL and SIGSTOP (`post_signal_process` queues them on one
+///   thread, for the whole process) and any other unmasked signal that ends
+///   the process are posted to another thread. The rest of its own signals die
+///   with it.
+/// - A process-level signal stays on the leader, but `pid` may be the only
+///   thread that was woken for it: wake another (Linux
+///   `retarget_shared_pending`).
+fn hand_on_signals(rq: &mut runqueue::RunQueue, pid: Pid, tgid: Pid) -> (bool, Option<(Pid, Pid, u32)>) {
+    let mut woke = false;
+    let mut resumed = None;
+    let Some((own, mask)) = rq.find_pid(pid).map(|t| (t.signal_pending, t.signal_mask)) else {
+        return (false, None);
+    };
+    let shared = rq.find_pid(tgid).map_or(0, |l| l.shared_signal_pending);
+    let mut bits = own & (signal::UNBLOCKABLE | !mask);
+    while bits != 0 {
+        let bit = bits & bits.wrapping_neg();
+        bits &= !bit;
+        let signo = bit.trailing_zeros() + 1;
+        let fatal = signal::default_terminates(signo)
+            && rq.find_pid(tgid).map_or(false, |l| l.signal_actions[(signo - 1) as usize].handler == 0);
+        if signal::UNBLOCKABLE & bit == 0 && !fatal { continue; }
+        let Some(to) = pick_signal_thread(rq, tgid, bit).and_then(|i| rq.get(i))
+            .filter(|t| can_take_signal(t)).map(|t| t.pid) else { continue };
+        let Some(t) = rq.find_pid_mut(pid) else { break };
+        let info = t.signal_info[(signo - 1) as usize];
+        t.signal_pending &= !bit;
+        let (_, w, r) = post_signal_thread(rq, to, signo, info);
+        woke |= w;
+        resumed = resumed.or(r);
+    }
+    let mut bits = shared & !mask;
+    while bits != 0 {
+        let bit = bits & bits.wrapping_neg();
+        bits &= !bit;
+        if group_discards(rq, tgid, bit.trailing_zeros() + 1) { continue; }
+        let Some(i) = pick_signal_thread(rq, tgid, bit) else { continue };
+        if let Some(t) = rq.get_mut(i) {
+            if !can_take_signal(t) { continue; }
+            t.sig_kick();
+            if t.state == TaskState::Blocked {
+                t.set_state(TaskState::Ready);
+                woke = true;
+            }
+        }
+    }
+    (woke, resumed)
 }
 
 /// Job-control side effects of *generating* `signo` for thread group `tgid`,
@@ -3039,21 +3139,8 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
         resumed = r;
         woke |= made_ready;
         // Prefer a Blocked thread with the signal unmasked; otherwise any
-        // unmasked thread; otherwise the leader.
-        let mut chosen: Option<usize> = None;
-        let mut chosen_blocked = false;
-        for i in rq.thread_slots(tgid) {
-            if let Some(t) = rq.get(i) {
-                if t.tgid == tgid && t.state != TaskState::Zombie && (unblockable || (t.signal_mask & bit) == 0) {
-                    let blocked = t.state == TaskState::Blocked;
-                    if chosen.is_none() || (blocked && !chosen_blocked) {
-                        chosen = Some(i);
-                        chosen_blocked = blocked;
-                        if blocked { break; }
-                    }
-                }
-            }
-        }
+        // unmasked thread; otherwise the leader. A thread inside `exit` last.
+        let mut chosen = pick_signal_thread(rq, tgid, bit);
         // The signal is queued at the PROCESS level — on the leader's
         // `shared_signal_pending` — whichever thread is chosen, as Linux keeps
         // it on `signal->shared_pending` and only picks a thread to wake
@@ -3128,10 +3215,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                 // discarded on the next return to user space, as before;
                 // sigwait / signalfd consumers mask it and are woken by
                 // the signal key instead.
-                let discarded = !unblockable && rq.find_pid(tgid).map_or(false, |l| {
-                    let h = l.signal_actions[idx].handler;
-                    h == 1 || (h == 0 && signal::SIGDFL_IGNORE & bit != 0 && signo != signal::SIGCONT)
-                });
+                let discarded = group_discards(rq, tgid, signo);
                 if let Some(slot) = chosen.filter(|_| !discarded) {
                     if let Some(t) = rq.get_mut(slot) {
                         if t.state == TaskState::Blocked {
@@ -10209,7 +10293,7 @@ pub fn exit(code: i32) -> ! {
     // and parks for its loop. Turning itself into a Zombie here made a
     // leader's exit during an exec takeover a *process* exit: the parent was
     // told the process died, and the exec'd image lost its pid.
-    let (tgid, last) = {
+    let (tgid, last, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let tgid = rq.find_pid(pid).map(|t| t.tgid).unwrap_or(pid);
         let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(0);
@@ -10227,8 +10311,14 @@ pub fn exit(code: i32) -> ! {
                 }
             }
         }
-        (tgid, last)
+        // From here on nobody picks this thread for a signal; what it was
+        // already picked for goes to a thread that stays.
+        let (woke, resumed) = if last { (false, None) } else { hand_on_signals(&mut rq, pid, tgid) };
+        if woke { sync_flush(&mut rq); }
+        (tgid, last, woke, resumed)
     };
+    if woke { wake_up_an_idle_cpu_sync(); }
+    if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     if pid != tgid { run_exit_teardown(pid); }
     if last { run_exit_teardown(tgid); }
     // A leader that leaves before its threads: the process's resources stay, a

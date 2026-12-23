@@ -31,6 +31,14 @@
 //!                 ends is still a child of the process: the new image waits
 //!                 for it and gets its exit status, not ECHILD, and after it
 //!                 has no child left.
+//!   exit_kill   — SIGKILL while a non-leader thread is inside exit(): held
+//!                 there (`exithold` of /proc/leandros_asfree) with kill() or
+//!                 tgkill() at it, or racing its raw SYS_exit; then many
+//!                 rounds of a sibling's tgkill() at the thread while it runs
+//!                 into SYS_exit, so that some find it in the kernel but not
+//!                 marked as exiting yet (it must pass the signal on). The thread
+//!                 exiting must not swallow the signal: the process must die
+//!                 by SIGKILL.
 use super::*;
 
 extern "C" {
@@ -81,7 +89,7 @@ fn disposition(sig: i32) -> u64 {
 
 extern "C" fn usr2_handler(_: i32) {}
 
-pub const NAMES: [&str; 14] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait"];
+pub const NAMES: [&str; 15] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait", "exit_kill"];
 
 /// Run proclife mode `name` for `iters` iterations; prints PASS/FAIL.
 pub fn run(name: &str, iters: usize) -> bool {
@@ -100,6 +108,7 @@ pub fn run(name: &str, iters: usize) -> bool {
         "own_table" => own_table(iters.max(100)),
         "exec_leaderless" => exec_leaderless(iters.min(20)),
         "exec_kidwait" => exec_kidwait(iters.min(20)),
+        "exit_kill" => exit_kill(iters.clamp(8, 40)),
         _ => Err(format!("unknown mode {}", name)),
     };
     match r {
@@ -1274,4 +1283,129 @@ fn exec_kidwait(iters: usize) -> Result<String, String> {
         }
     }
     Ok(format!("{}/{}", iters, iters))
+/// Time the exiting thread is held inside the kernel's exit().
+const EXIT_HOLD_US: u64 = 300_000;
+
+fn exit_kill_child(res: i32, go: i32, variant: usize, delay: u64) -> ! {
+    // The siblings spin when the exiting thread is held, so that it is the
+    // only sleeper (the kernel prefers those); in the race they sleep, so that
+    // nobody but the thread the signal goes to can notice it.
+    let spin = variant < 2;
+    thread::spawn(move || if spin { spin_forever() } else { sleep_forever() });
+    thread::spawn(move || {
+        let line = format!("{}\n", unsafe { syscall1(SYS_GETTID as u64, 0) });
+        unsafe { write(res, line.as_ptr(), line.len()); close(res); }
+        await_go(go);
+        spin_for(Duration::from_micros(delay));
+        unsafe { syscall1(SYS_EXIT_THREAD, 0); }
+        loop {}
+    });
+    if spin { spin_forever() } else { sleep_forever() }
+}
+
+/// Rounds of the tgkill race, with the kill sent a little later each time.
+const TGKILL_ROUNDS: usize = 400;
+const TOO_LATE: i32 = 42;
+
+/// One thread runs into SYS_exit while another sends it SIGKILL; the leader
+/// sleeps. Exits with `TOO_LATE` if the thread had gone before the kill.
+fn exit_tgkill_child(round: usize) -> ! {
+    let tid = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(AtomicBool::new(false));
+    let (t, g) = (tid.clone(), go.clone());
+    thread::spawn(move || {
+        t.store(unsafe { syscall1(SYS_GETTID as u64, 0) } as usize, Ordering::SeqCst);
+        while !g.load(Ordering::SeqCst) { std::hint::spin_loop(); }
+        // A short lead for the killer: its system call takes a while too.
+        for _ in 0..50 { std::hint::spin_loop(); }
+        unsafe { syscall1(SYS_EXIT_THREAD, 0); }
+        loop {}
+    });
+    thread::spawn(move || {
+        while tid.load(Ordering::SeqCst) == 0 { std::hint::spin_loop(); }
+        let (pid, tid) = (unsafe { getpid() } as u64, tid.load(Ordering::SeqCst) as u64);
+        spin_for(Duration::from_micros(200));           // the thread spins on `go` by now
+        go.store(true, Ordering::SeqCst);
+        for _ in 0..round % 100 { std::hint::spin_loop(); }
+        if unsafe { syscall4(pnr::TGKILL, pid, tid, SIGKILL as u64, 0) } != 0 { unsafe { _exit(TOO_LATE) } }
+        sleep_forever()
+    });
+    sleep_forever()
+}
+
+/// Returns how many rounds came too late.
+fn exit_tgkill_race() -> Result<usize, String> {
+    let mut late = 0;
+    for round in 0..TGKILL_ROUNDS {
+        let pid = unsafe { fork() };
+        if pid < 0 { return Err(format!("tgkill race: fork failed at {}", round)); }
+        if pid == 0 { exit_tgkill_child(round); }
+        match wait_bounded(pid, 0, Duration::from_secs(5)) {
+            Some(st) if wifsignaled(st) && wtermsig(st) == SIGKILL => {}
+            Some(st) if wifexited(st) && wexitstatus(st) == TOO_LATE => late += 1,
+            Some(st) => return Err(format!("tgkill race {}: status 0x{:x}, want SIGKILL", round, st)),
+            None => {
+                unsafe { kill(pid, SIGKILL); }
+                let gone = wait_bounded(pid, 0, Duration::from_secs(5)).is_some();
+                return Err(format!("tgkill race {}: alive after 5 s, the exiting thread swallowed the SIGKILL (a second one ended it: {})", round, gone));
+            }
+        }
+    }
+    if late == TGKILL_ROUNDS { return Err("tgkill race: every kill came too late".to_string()); }
+    Ok(late)
+}
+
+fn exit_kill(iters: usize) -> Result<String, String> {
+    for it in 0..iters {
+        // Every fourth round each: kill() and tgkill() at a held thread. The
+        // other half races.
+        let variant = (it % 4).min(2);
+        let mut rp = [0i32; 2];
+        unsafe { pipe(rp.as_mut_ptr()); }
+        let go = go_pipe();
+        let pid = unsafe { fork() };
+        if pid < 0 { return Err(format!("fork failed at {}", it)); }
+        if pid == 0 {
+            unsafe { close(rp[0]); close(go[1]); }
+            exit_kill_child(rp[1], go[0], variant, (it as u64 * 7) % 60);
+        }
+        unsafe { close(rp[1]); close(go[0]); }
+        // The write end closes with the report, so this ends at once.
+        let (text, _) = drain(rp[0], Duration::from_secs(10));
+        unsafe { close(rp[0]); }
+        let give_up = |why: String| {
+            unsafe { kill(pid, SIGKILL); }
+            let gone = wait_bounded(pid, 0, Duration::from_secs(5)).is_some();
+            Err(format!("it {} v{}: {}{}", it, variant, why, if gone { "" } else { "; and a second SIGKILL did not end it" }))
+        };
+        let Ok(tid) = text.trim().parse::<u64>() else {
+            return give_up(format!("no thread id ({:?})", text));
+        };
+        if variant < 2 {
+            let cmd = format!("exithold {} {}", pid, EXIT_HOLD_US);
+            if let Err(e) = std::fs::write("/proc/leandros_asfree", cmd) {
+                return give_up(format!("cannot arm exithold: {}", e));
+            }
+        }
+        release(go[1]);
+        if variant < 2 {
+            spin_for(Duration::from_millis(50));        // the thread is held now
+        } else {
+            spin_for(Duration::from_micros((it as u64 * 13) % 90));
+        }
+        let r = if variant == 1 {
+            unsafe { syscall4(pnr::TGKILL, pid as u64, tid, SIGKILL as u64, 0) }
+        } else {
+            unsafe { kill(pid, SIGKILL) as i64 }
+        };
+        // In the held rounds the thread still exists, so tgkill finds it.
+        if r != 0 { return give_up(format!("the kill failed ({})", r)); }
+        match wait_bounded(pid, 0, Duration::from_secs(5)) {
+            Some(st) if wifsignaled(st) && wtermsig(st) == SIGKILL => {}
+            Some(st) => return Err(format!("it {} v{}: status 0x{:x}, want SIGKILL", it, variant, st)),
+            None => return give_up("alive 5 s after SIGKILL: the exiting thread swallowed it".to_string()),
+        }
+    }
+    let late = exit_tgkill_race()?;
+    Ok(format!("{}/{}, tgkill race {} rounds, {} too late", iters, iters, TGKILL_ROUNDS, late))
 }
