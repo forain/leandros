@@ -104,7 +104,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   passes both ways.
 * Writes copy from user memory under the inode's `io` spin lock with faults off (`copy_raw_nofault`): an absent source page ends
   the copy, and `write_at` takes the next bytes through a stack buffer filled with no lock held. `/proc/sys/vm/failnth`
-  site `uaccess` (`mm.failinj=1`) injects it.
+  site `uaccess` (`mm.failinj=1`) injects it. Nor does the write wait for a page another task fills: it stops with EAGAIN
+  after a few rounds and `write_at` (and `punch`) waits with no lock held (site `pgbusy`).
 * A read-only (`ro`, remount ro, fspick reconfigure) memfs refuses every mutation with EROFS from the trait layer.
 
 ## Lane memfs2 (2026-12-09): hidden instances, O_TMPFILE, default ON

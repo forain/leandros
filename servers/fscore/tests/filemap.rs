@@ -173,6 +173,49 @@ fn memory_policy_pages_are_the_data() {
     assert_eq!(e.fs.begin_calls.load(Relaxed), 2);
 }
 
+/// A memory-backed file is written under a spin lock: a page that someone else fills ends the write (EAGAIN, or the count
+/// so far) and is never waited for in there.
+#[test]
+fn memory_write_never_waits_for_a_busy_page() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    let k = key(&fm);
+    e.st.tick_ns.store(1, Relaxed);
+    let t0 = e.st.now_ns();
+    let d = pattern(3 * P);
+    e.st.set_size(k, 3 * P as u64);
+    let (tok, n) = e.st.begin_fill(k, 1, 1).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(wr(&fm, 3 * P as u64, 0, &d), P as isize, "the part before the busy page");
+    assert_eq!(wr(&fm, 3 * P as u64, P as u64, &d[P..]), -11);
+    assert_eq!(e.st.now_ns(), t0, "wait() was called");
+    e.st.abort_fill(k, tok, 1, 1);
+    assert_eq!(wr(&fm, 3 * P as u64, P as u64, &d[P..]), 2 * P as isize);
+    assert_eq!(rd(&fm, 3 * P as u64, 0, 3 * P), d);
+}
+
+/// Others wait for the reader that fills the page, however slow its device is; a killed writer leaves.
+#[test]
+fn write_waits_for_a_slow_reader() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let k = key(&fm);
+    e.fs.put(INO, pattern(2 * P));
+    e.st.tick_ns.store(1, Relaxed);
+    e.st.set_size(k, 2 * P as u64);
+    let (tok, _) = e.st.begin_fill(k, 0, 1).unwrap();
+    e.st.fatal.store(true, Relaxed);
+    assert_eq!(wr(&fm, 2 * P as u64, 10, b"abc"), -4);
+    e.st.fatal.store(false, Relaxed);
+    let t0 = e.st.now_ns();
+    std::thread::scope(|s| {
+        s.spawn(|| { while e.st.now_ns() < t0 + 500 { std::thread::yield_now(); } e.st.abort_fill(k, tok, 0, 1); });
+        assert_eq!(wr(&fm, 2 * P as u64, 10, b"abc"), 3);
+    });
+    let mut want = pattern(2 * P); want[10..13].copy_from_slice(b"abc");
+    assert_eq!(rd(&fm, 2 * P as u64, 0, 2 * P), want);
+}
+
 #[test]
 fn through_policy_patches_cached_pages() {
     let e = env(4096);
