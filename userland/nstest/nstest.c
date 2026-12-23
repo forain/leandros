@@ -1642,6 +1642,7 @@ static int ub_exe_bound(void)
     const char *over = "/tmp/nst_exe_over";
     alarm(20);
     CHECK(realpath("/bin/nstest", self) != 0);
+    CHECK(map_self_1000() == 0);   /* without an id of its own it makes no file (EOVERFLOW), as on Linux */
     CHECK(unshare(CLONE_NEWNS) == 0 && mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) == 0);
     int f = open(over, O_CREAT | O_WRONLY, 0755);
     CHECK(f >= 0 && close(f) == 0);
