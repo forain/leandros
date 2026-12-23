@@ -13,6 +13,25 @@ pub struct Key {
     pub name: String,
 }
 
+/// Orders HCI link key types by the protection they give; 0 = never usable
+/// (debug keys and unknown types).
+pub fn strength(ktype: u8) -> u8 {
+    match ktype {
+        0..=2 => 1, // legacy PIN
+        4 => 2,     // unauthenticated, P-192
+        7 => 3,     // unauthenticated, P-256
+        5 => 4,     // authenticated, P-192
+        8 => 5,     // authenticated, P-256
+        _ => 0,
+    }
+}
+
+impl Key {
+    pub fn strength(&self) -> u8 { strength(self.ktype) }
+    /// Made by Secure Connections, so the link must use AES-CCM.
+    pub fn needs_aes(&self) -> bool { matches!(self.ktype, 7 | 8) }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyStore {
     pub keys: Vec<Key>,
