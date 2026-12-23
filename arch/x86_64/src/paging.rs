@@ -283,8 +283,10 @@ const PHYS_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 /// is safe to call both before and after a user PML4 switch.
 ///
 /// Returns `true` on success, `false` if an intermediate page-table node
-/// could not be allocated (OOM).
+/// could not be allocated (OOM), or for a user page outside the user half: the
+/// table indexes below keep only 48 bits of the address.
 pub unsafe fn map_4k(pml4_phys: usize, virt: usize, phys: usize, flags: PageTableFlags) -> bool {
+    if virt >= mm::vmm::USER_VA_END && flags.contains(PageTableFlags::USER) { return false; }
     let pml4_idx = (virt >> 39) & 0x1FF;
     let pdpt_idx = (virt >> 30) & 0x1FF;
     let pd_idx   = (virt >> 21) & 0x1FF;
