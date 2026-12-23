@@ -580,6 +580,7 @@ pub unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool { core::slice::from_raw_pa
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     let args = core::slice::from_raw_parts(argv, argc as usize);
     if argc == 9 && cstr_eq(args[1], b"--ids") { return ids_report(&args[2..]); }
+    if argc == 3 && cstr_eq(args[1], b"--exec-hidden") { return root::exec_hidden(args[2]); }
     if argc == 2 && cstr_eq(args[1], b"--atrandom") { return atrandom_report(); }
     if argc == 2 && cstr_eq(args[1], b"--stackprobe") { return rlimits::stackprobe(); }
     let eu = getenv(b"PRIVTEST_UID\0".as_ptr());

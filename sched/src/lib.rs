@@ -6133,11 +6133,34 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
 /// Per-process-group generation: a fresh value at fork (new group) and at every execve. `/proc/<pid>/{environ,maps,..}` handles
 /// keep it with their open-time permission decision, so a read after the target exec'd (its mm was replaced) sees nothing.
 /// Heap map keyed by tgid like `EXE_PATHS`; never read under another lock.
-static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// The flag: an execve is changing what the process is, see [`exec_change_begin`].
+static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, (u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 static EXEC_CTR: AtomicU32 = AtomicU32::new(0);
-pub fn bump_exec_seq(tgid: Pid) { let v = EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1); EXEC_SEQ.lock().insert(tgid, v); }
+/// Those who wait in [`exec_seq_settled`].
+static EXEC_WQ: ksync::KWaitQueue = ksync::KWaitQueue::new();
+fn next_exec_seq() -> u32 { EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1) }
+pub fn bump_exec_seq(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().entry(tgid).or_insert((v, false)).0 = v; }
+/// From here to the switch to the new address space the parts of `tgid` belong to two images: its ids and the dumpable flag are
+/// the new ones, its program and memory not yet. A question for the rights to look into it waits (Linux holds exec_update_lock).
+/// Nothing in between may fail, or wait for another process.
+pub fn exec_change_begin(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().insert(tgid, (v, true)); }
+fn exec_change_end(tgid: Pid) {
+    let v = next_exec_seq();
+    EXEC_SEQ.lock().insert(tgid, (v, false));
+    EXEC_WQ.wake_all();
+}
 /// The exec generation of group `tgid` (0 = none recorded).
-pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).copied().unwrap_or(0) }
+pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).map_or(0, |e| e.0) }
+/// The generation to take before a check of the rights to look into `tgid`: never one of the middle of an execve, whose end is
+/// waited for. None when the caller is being killed, or after two seconds.
+pub fn exec_seq_settled(tgid: Pid) -> Option<u32> {
+    let look = || match EXEC_SEQ.lock().get(&tgid) { Some(&(_, true)) => None, Some(&(v, false)) => Some(v), None => Some(0) };
+    let mut r = look();
+    if r.is_none() {
+        EXEC_WQ.wait_event_killable_deadline(|| { r = look(); r.is_some() }, monotonic_ns().saturating_add(2_000_000_000));
+    }
+    r
+}
 
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
@@ -10864,6 +10887,8 @@ pub fn replace_address_space(
         };
         (displaced, sole)
     };
+    // The process is the new image in all its parts.
+    exec_change_end(current_tgid());
 
     extern "C" {
         fn arch_execve_return(entry: usize, user_sp: usize) -> !;

@@ -3540,7 +3540,7 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
             // The registers must be those of the image the answer was given for.
             let tg = sched::tgid_of(tpid);
             loop {
-                let seq = sched::exec_seq(tg);
+                let Some(seq) = sched::exec_seq_settled(tg) else { return };
                 if sched::cred::ptrace_attach_fscreds_check(reader, tpid) != 0 { return; }
                 let t = sched::proc_syscall(tpid);
                 if sched::exec_seq(tg) != seq { continue; }
@@ -11014,10 +11014,10 @@ fn proc_environ_allowed(caller: u32, target: u32) -> bool { proc_ptrace_gate(cal
 /// the capability in the right namespace) and the kernel's euid-only exe/cwd/root test.
 pub fn proc_ptrace_gate(caller: u32, target: u32) -> Result<u64, i32> {
     if sched::proc_stat_of(target).is_none() { return Err(-2); }
-    // The generation first: execve commits the new ids, then moves the generation, then shows the new memory. After an execve
-    // since here the token is an old one, and nothing is read with it.
+    // The generation first, and none of the middle of an execve: ids, program and memory are then those of one image. After an
+    // execve since here the token is an old one, and nothing is read with it. EINTR for a caller that is being killed.
     let tg = sched::tgid_of(target);
-    let seq = sched::exec_seq(tg);
+    let seq = sched::exec_seq_settled(tg).ok_or(-4)?;
     match sched::cred::ptrace_read_check(caller, target) { 0 => {} _ => return Err(-13) }
     Ok(((tg as u64) << 32) | seq as u64)
 }
@@ -11034,7 +11034,17 @@ fn proc_gated<T>(caller: u32, target: u32, mut f: impl FnMut(&dyn Fn() -> bool) 
         let tok = proc_ptrace_gate(caller, target)?;
         let r = f(&|| proc_token_live(tok));
         if !matches!(r, Err(PROC_STALE)) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
     }
+}
+
+/// The namespace of link `k` of /proc/<target>/ns with a reference, for a `caller` with the rights to look into the target.
+fn proc_ns_grab(caller: u32, target: u32, k: usize) -> Result<sched::ns::NsId, i32> {
+    proc_gated(caller, target, |still| {
+        let id = sched::ns::grab(target, k).ok_or(-2)?;
+        if !still() { sched::ns::put_raw(id); return Err(PROC_STALE); }
+        Ok(id)
+    })
 }
 
 /// Is the target of a [`proc_ptrace_gate`] token still there, with the same image?
@@ -12078,12 +12088,10 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-13); }
             // PTRACE_MODE_READ_FSCREDS on the target (Linux proc_ns_get_link).
-            let pr = sched::cred::ptrace_read_check(pid, tpid);
-            if pr != 0 { return err_reply(pr as i32); }
             // The fd holds the namespace alive (taken atomically with the read).
-            match sched::ns::grab(tpid, k) {
-                Some(id) => VnodeKind::NsFd { kind: k as u8, id },
-                None     => return err_reply(-2),
+            match proc_ns_grab(pid, tpid, k) {
+                Ok(id) => VnodeKind::NsFd { kind: k as u8, id },
+                Err(e) => return err_reply(e),
             }
         } else if let Some(tpid) = proc_ns_dir(lookup_path, pid) {
             // /proc/<pid>/ns: the directory of namespace links.
@@ -15910,9 +15918,7 @@ pub(crate) fn sched_ns_put(id: u16) { sched::ns::put_raw(id); }
 pub fn nsfs_bind_source(path: &[u8], caller: u32) -> Result<Option<Vec<u8>>, isize> {
     let Some(r) = proc_ns_file(path, caller) else { return Ok(None) };
     let Some((tpid, k)) = r else { return Err(-2) };
-    let pr = sched::cred::ptrace_read_check(caller, tpid);
-    if pr != 0 { return Err(pr as isize); }
-    let Some(id) = sched::ns::grab(tpid, k) else { return Err(-2) };
+    let id = proc_ns_grab(caller, tpid, k).map_err(|e| e as isize)?;
     let mut v = alias::NS_SRC.to_vec();
     push_dec(&mut v, k as u32); v.push(b'/'); push_dec(&mut v, id as u32);
     Ok(Some(v))

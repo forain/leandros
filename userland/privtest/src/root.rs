@@ -651,6 +651,8 @@ unsafe fn root_nosuid_cases() {
 // of the target's real/effective/saved ids, and the target dumpable. Same
 // real uid alone (a set-user-ID program the user started) is not enough.
 const TARGET_FD: i32 = 40;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
 unsafe fn spawn_target(mode: i32) -> pid_t {
     let (uu, gg) = (u(), g());
     let mut fds = [0i32; 2];
@@ -822,6 +824,56 @@ unsafe fn prlimit_with_resource_cap(a: *mut c_void) {
     let mut old = Rlimit { cur: 0, max: 0 };
     expect("prlimit_other_resource_cap_ok", prlimit(t[0], RLIMIT_NOFILE, core::ptr::null(), &mut old) as i64, 0);
 }
+/// `privtest --exec-hidden N`: not dumpable, then with a close-on-exec TARGET_FD, then N-1 of itself. Nobody else may ever get
+/// TARGET_FD: the image that has it is not dumpable, and the next one is, but does not have it.
+pub unsafe fn exec_hidden(left: *const u8) -> i32 {
+    if prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) != 0 { return 2; }
+    let mut n = 0u32;
+    let mut i = 0;
+    while (*left.add(i)).is_ascii_digit() { n = n * 10 + (*left.add(i) - b'0') as u32; i += 1; }
+    if n == 0 { return 0; }
+    let mut pp = [0i32; 2];
+    if pipe(pp.as_mut_ptr()) != 0 || dup2(pp[0], TARGET_FD) != TARGET_FD { return 3; }
+    for fd in [pp[0], pp[1], TARGET_FD] { if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 { return 4; } }
+    let mut me = [0u8; 256];
+    crate::self_path(&mut me);
+    let next = bf!(16, "{}", n - 1);
+    let av = [b"privtest\0".as_ptr(), b"--exec-hidden\0".as_ptr(), next.p(), core::ptr::null()];
+    execv(me.as_ptr(), av.as_ptr());
+    5
+}
+unsafe fn look_during_exec(a: *mut c_void) {
+    let t = *(a as *const pid_t);
+    if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
+    let (mut refused, mut got, mut links, mut ended) = (0u32, 0u32, 0u32, 0u32);
+    let mut link = [0u8; 64];
+    let path = bf!(64, "/proc/{}/fd/{}", t, TARGET_FD);
+    loop {
+        let r = getfd_of(t);
+        let e = errno();
+        if r >= 0 { got += 1; }
+        if r < 0 && e == EPERM { refused += 1; ended = 0; } else { ended += 1; }
+        // The end: no process, or (a zombie on some kernels) never again one that refuses.
+        if r < 0 && e == ESRCH || ended > 50_000 { break; }
+        if readlink(path.p(), link.as_mut_ptr(), link.len()) >= 0 { links += 1; }
+    }
+    out!("   refused {}, descriptors {}, links {}\n", refused, got, links);
+    check("exec_race_looked", refused > 0, "the target was never seen while not dumpable");
+    check("exec_race_no_descriptor", got == 0, "a descriptor of the image that is not dumpable came out");
+    check("exec_race_no_link", links == 0, "a link of the image that is not dumpable was read");
+}
+unsafe fn root_exec_race_case() {
+    let mut t = fork();
+    if t == 0 {
+        if drop_to(u(), g()) != 0 { _exit(6); }
+        _exit(exec_hidden(b"300\0".as_ptr()));
+    }
+    if t < 0 { skip("exec_race", "fork failed"); return; }
+    add_fail(in_child(look_during_exec, &mut t as *mut pid_t as *mut c_void));
+    let mut st = 0;
+    waitpid(t, &mut st, 0);
+    check("exec_race_target_done", wifexited(st) && wexitstatus(st) == 0, "the chain of execs did not come to its end");
+}
 unsafe fn root_access_cases() {
     let mut t = [0 as pid_t; 4];
     for (k, p) in t.iter_mut().enumerate() { *p = spawn_access_target(k as i32); }
@@ -834,6 +886,7 @@ unsafe fn root_access_cases() {
         }
     }
     for p in t { if p > 0 { reap(p); } }
+    root_exec_race_case();
 }
 
 // ── fsuid / fsgid ────────────────────────────────────────────────────────────
