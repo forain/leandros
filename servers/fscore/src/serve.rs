@@ -647,7 +647,9 @@ impl Serve {
     }
     pub fn shutdown(&self) { self.bump_ns_gen(); self.files.clear(); self.fs.shutdown(); }
 
-    fn neg_ttl(&self) -> u64 { if self.info.features.has(FsFeatures::REMOTE) { 1_000_000_000 } else { TTL_FOREVER } }
+    /// How long the generic layer may remember a name it removed. A file system that ignores case never lets it: another spelling
+    /// of the name can create the file again, and the miss under this one would stay.
+    fn neg_ttl(&self) -> u64 { if self.info.features.has(FsFeatures::CASEFOLD) { 0 } else if self.info.features.has(FsFeatures::REMOTE) { 1_000_000_000 } else { TTL_FOREVER } }
     fn exp(host: &dyn Host, ttl: u64) -> u64 { if ttl == TTL_FOREVER { TTL_FOREVER } else { host.now_ns().saturating_add(ttl) } }
 
     // ── dcache ──────────────────────────────────────────────────────────────────────────────
@@ -1428,6 +1430,24 @@ impl Serve {
         #[cfg(feature = "kstore")]
         if self.pcread && !(self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino)) { return self.pc_read(ino, off, dst, len); }
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+    }
+
+    /// A write of a `Back` file system that serialises its writers itself: the bytes go into the page cache of this mount
+    /// (`filemap::write`). Returns bytes or a negative errno.
+    #[cfg(feature = "kstore")]
+    pub fn write_cached(&self, ino: u64, cx: &Cx, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
+        match self.fm_with(&crate::kstore::KSTORE) {
+            Some(fm) => crate::filemap::write(&fm, Ino(ino), cx, old_size, pos, src, len),
+            None => EIO.neg() as isize,
+        }
+    }
+    /// The file system changed the size of `ino` from `old` to `new`: bring the cached pages in line.
+    #[cfg(feature = "kstore")]
+    pub fn resize_cached(&self, ino: u64, old: u64, new: u64) {
+        use crate::filemap::PageStore;
+        let st = &crate::kstore::KSTORE;
+        let Some(key) = self.sb_id().and_then(|sb| crate::fast::key_of(SbId(sb), ino)) else { return };
+        if new < old { st.truncate(key, new); } else if new > old { st.extend(key, old, new); st.note_size(key, new); }
     }
 
     /// The generic page-cache read (`PCREAD` filesystems): `fscore::filemap` over the kernel page cache,

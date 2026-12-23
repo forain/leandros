@@ -42,6 +42,8 @@ pub struct FatGeometry {
     pub fsinfo_sector: Option<u32>,
     /// Which FAT copy is read (0 unless FAT32 mirroring is turned off).
     pub active_fat: u32,
+    /// All FAT copies are kept equal (false: FAT32 with mirroring turned off, only the active copy counts).
+    pub mirrored: bool,
     /// Byte offsets from the start of the volume.
     pub fat_off: u64,
     pub root_off: u64,
@@ -105,6 +107,7 @@ impl FatGeometry {
         }
         let (mut active_fat, mut root_cluster, mut fsinfo, vid);
         active_fat = 0u32;
+        let mut mirrored = true;
         root_cluster = 0u32;
         fsinfo = None;
         if is32 {
@@ -116,6 +119,7 @@ impl FatGeometry {
             }
             let flags = u16le(b, 40);
             if flags & 0x80 != 0 {
+                mirrored = false;
                 active_fat = (flags & 0xf) as u32;
                 if active_fat >= nfats {
                     return Err(Error::BadField("active FAT"));
@@ -173,6 +177,7 @@ impl FatGeometry {
             root_cluster,
             fsinfo_sector: fsinfo,
             active_fat,
+            mirrored,
             fat_off,
             root_off,
             root_bytes: root_entries as u64 * 32,
@@ -263,6 +268,10 @@ impl<D: BlockDev> FatVolume<D> {
     }
     pub fn read_dir<'a>(&'a self, dir: &Stream) -> FatDirIter<'a, D> {
         FatDirIter { slots: Slots::new(self, *dir), lfn: Lfn::default(), fat32: self.g.fat_type == FatType::Fat32, fused: false }
+    }
+    /// The directory whose clusters are `ext` (see `Slots::over`).
+    pub fn read_dir_over<'a>(&'a self, ext: &'a ExtMap) -> FatDirIter<'a, D> {
+        FatDirIter { slots: Slots::over(self, ext), lfn: Lfn::default(), fat32: self.g.fat_type == FatType::Fat32, fused: false }
     }
     /// Case-insensitive lookup in one directory.
     pub fn lookup(&self, dir: &Stream, name: &[u16]) -> Result<Option<DirEntry>> {
@@ -563,6 +572,7 @@ impl<'a, D: BlockDev> FatDirIter<'a, D> {
                 pos,
                 first_pos,
                 slots,
+                slot: (self.slots.index() + 1).saturating_sub(slots),
             }));
         }
     }

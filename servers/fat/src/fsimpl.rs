@@ -46,8 +46,8 @@ const MAX_DEPTH: u32 = 1024;
 const ALIAS: u32 = 1 << 31;
 /// 1980-01-01 00:00:00, what the root directory (no entry) shows.
 const EPOCH_1980: i64 = 315_532_800;
-const VFAT_MAGIC: u32 = 0x4d44;
-const EXFAT_MAGIC: u32 = 0x2011_BAB0;
+pub(crate) const VFAT_MAGIC: u32 = 0x4d44;
+pub(crate) const EXFAT_MAGIC: u32 = 0x2011_BAB0;
 
 enum Vol {
     Fat(FatVolume<BlkRef>),
@@ -125,7 +125,23 @@ fn fnv(units: impl Iterator<Item = u16>) -> u32 {
     h
 }
 
-fn is_exe(short: &Option<[u8; 11]>) -> bool {
+/// The mode shown for an entry with DOS attributes `attr` (`exe`: its 8.3 extension is EXE, COM or BAT).
+pub(crate) fn mode_of(o: &Opts, exfat: bool, attr: u16, is_dir: bool, exe: bool) -> u32 {
+    let mut m = 0o777u32;
+    if attr & ATTR_RO != 0 && (exfat || !is_dir || o.rodir) {
+        m &= !0o222;
+    }
+    if is_dir {
+        (m & !o.dmask) | S_IFDIR
+    } else {
+        if o.showexec && !exfat && !exe {
+            m &= !0o111;
+        }
+        (m & !o.fmask) | S_IFREG
+    }
+}
+
+pub(crate) fn is_exe(short: &Option<[u8; 11]>) -> bool {
     match short {
         Some(s) => {
             let mut x = [0u8; 3];
@@ -272,18 +288,7 @@ impl FatFs {
     }
 
     fn mode_of(&self, r: &Rec) -> u32 {
-        let mut m = 0o777u32;
-        if r.attr & ATTR_RO != 0 && (self.exfat || !r.is_dir || self.o.rodir) {
-            m &= !0o222;
-        }
-        if r.is_dir {
-            (m & !self.o.dmask) | S_IFDIR
-        } else {
-            if self.o.showexec && !self.exfat && !r.exe {
-                m &= !0o111;
-            }
-            (m & !self.o.fmask) | S_IFREG
-        }
+        mode_of(&self.o, self.exfat, r.attr, r.is_dir, r.exe)
     }
 
     fn attr_of(&self, ino: u64, r: &Rec) -> Attr {

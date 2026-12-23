@@ -94,7 +94,7 @@ impl Serve {
     /// Bind the superblock id the page-cache keys of this mount use (the kernel's fast-path table does it at attach).
     pub fn bind_sb(&self, sb: SbId) { self.sb.store(sb.0, Relaxed); }
 
-    fn fm_with<'a>(&'a self, store: &'a dyn PageStore) -> Option<Fm<'a>> {
+    pub(super) fn fm_with<'a>(&'a self, store: &'a dyn PageStore) -> Option<Fm<'a>> {
         let sb = self.sb_id()?;
         let aops: &dyn AddressSpaceOps = &*self.fs;
         Some(Fm { store, aops, maps: &self.maps, sb: SbId(sb), policy: self.info.wpolicy })

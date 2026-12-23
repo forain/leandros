@@ -36,6 +36,8 @@ pub struct DirEntry {
     pub first_pos: u64,
     /// Number of 32-byte slots from `first_pos` to the end of the entry.
     pub slots: u32,
+    /// Index of the first slot within the directory.
+    pub slot: u32,
 }
 
 impl DirEntry {
