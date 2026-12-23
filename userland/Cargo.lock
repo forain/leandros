@@ -445,6 +445,10 @@ name = "v3dbocnt"
 version = "0.1.0"
 
 [[package]]
+name = "v3dcputest"
+version = "0.1.0"
+
+[[package]]
 name = "v3dmmutest"
 version = "0.1.0"
 
