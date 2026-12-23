@@ -8006,9 +8006,11 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
     let (noexec, nosuid) = mnt_exec_flags(rec);
     let own = vfs::fd_mount_flags(p.key, p.fd);
     let nosuid = nosuid || own & vfs::mnt::MNT_NOSUID != 0;
-    // A bind or alias mount of namespace 0 decides about noexec alone.
+    // A bind or alias mount of namespace 0 decides about noexec alone, a further mount of a volume about nosuid too: what the
+    // flags of the volume say is its first mount's.
     match kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h))) {
-        Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0, nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id)),
+        Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0,
+            !vfs::alias::suid_volume(id) && (nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id))),
         None => (noexec || own & vfs::mnt::MNT_NOEXEC != 0, nosuid),
     }
 }
