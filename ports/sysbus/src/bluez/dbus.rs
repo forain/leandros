@@ -274,8 +274,8 @@ impl Device {
             return Err(BzError::NotSupported("LE connections are not supported yet".into()));
         }
         // A link alone is not enough: the one left over from pairing ends when
-        // nobody uses it. The HID host ignores a request for a device it has.
-        if connected && self.sh.held.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&a.0) {
+        // nobody uses it.
+        if connected && (self.get(|d| d.input) || self.sh.held.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&a.0)) {
             return Ok(());
         }
         log(format_args!("connect {a} ({})", if hid { "HID" } else { "generic" }));
@@ -285,7 +285,7 @@ impl Device {
             self.pair().await?;
         }
         if hid && super::hid_hook(&a) {
-            if super::wait_connected(&self.sh, &a, true, 15).await {
+            if super::wait_input(&self.sh, &a, 15).await {
                 self.sh.kick();
                 return Ok(());
             }

@@ -30,6 +30,7 @@ pub type Owner = u32;
 
 pub const OUR_MTU: u16 = 672;
 pub const PSM_SDP: u16 = 0x0001;
+pub const PSM_HID_INTERRUPT: u16 = 0x0013;
 const CID_SIG: u16 = 0x0001;
 const CID_ATT: u16 = 0x0004;
 const CID_LE_SIG: u16 = 0x0005;
@@ -72,6 +73,12 @@ pub const MAX_CHANS_PER_DEVICE: usize = 16;
 pub const MAX_CHANS: usize = 512;
 const MAX_PAIRS: usize = 64;
 const MAX_LISTENS: usize = 64;
+/// What one client may have of these.
+pub const MAX_CHANS_PER_CLIENT: usize = 32;
+pub const MAX_PAIRS_PER_CLIENT: usize = 4;
+pub const MAX_LISTENS_PER_CLIENT: usize = 4;
+/// Changes remembered while a file cannot be read.
+const MAX_UNSAVED: usize = 1024;
 /// L2CAP bytes that may wait for one device. More is dropped, echo answers first.
 pub const MAX_TXQ: usize = 64 * 1024;
 const SCAN_OFF: u8 = 0;
@@ -128,7 +135,17 @@ struct TxPdu {
     bytes: usize,
     /// Its first packet is on the way: the rest has to follow.
     started: bool,
-    echo: bool,
+    kind: Pdu,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Pdu {
+    /// Signalling, LE, and channels that need no secure link.
+    Plain,
+    /// An echo answer: the first to go when the queue is full.
+    Echo,
+    /// Channel data that leaves on a secure link only.
+    Secure,
 }
 
 struct Link {
@@ -154,6 +171,8 @@ struct Link {
     /// We are ending this link: it never counts as secure again.
     refused: bool,
     leaving_at: u64,
+    /// We have cancelled this connection attempt.
+    cancelled: bool,
     /// Security step to repeat at this time (0: none), and how often it was repeated.
     sec_retry_at: u64,
     sec_tries: u8,
@@ -210,6 +229,13 @@ pub struct Host {
     pub keys: KeyStore,
     settings: Settings,
     settings_dirty: bool,
+    /// The file could not be read: nothing is written until it can be, and
+    /// what was changed meanwhile is applied to it then.
+    keys_unread: bool,
+    settings_unread: bool,
+    unsaved_removes: Vec<Addr>,
+    unsaved_blocks: Vec<(Addr, bool)>,
+    unsaved_power: Option<bool>,
     /// Switching off: when the radio goes off at the latest (0: not switching off).
     off_by: u64,
     /// In State::Off: when the controller was reset.
@@ -263,7 +289,8 @@ impl Host {
     }
     pub fn with_settings(name: &str, keys: KeyStore, settings: Settings, now: u64) -> Host {
         let mut h = Host {
-            settings, settings_dirty: false, off_by: 0, off_at: 0, waking: false,
+            settings, settings_dirty: false, keys_unread: false, settings_unread: false,
+            unsaved_removes: Vec::new(), unsaved_blocks: Vec::new(), unsaved_power: None, off_by: 0, off_at: 0, waking: false,
             state: State::Init, info: Info::default(), name: String::from(name), devices: Vec::new(), keys,
             now, init_step: 0, cmdq: VecDeque::new(), inflight: None, credits: 1, out: VecDeque::new(),
             events: VecDeque::new(), logs: VecDeque::new(), links: Vec::new(), chans: Vec::new(),
@@ -280,6 +307,46 @@ impl Host {
         h
     }
 
+    // ── files that could not be read ───────────────────────────────────────
+    /// The key file could not be read (whole). Until [`Host::keys_read`] a
+    /// change of the keys is answered with NOT_SAVED and nobody can pair.
+    pub fn set_keys_unread(&mut self) { self.keys_unread = true; }
+    /// The settings file could not be read (whole): nobody knows who is
+    /// blocked, so the radio stays off until [`Host::settings_read`].
+    pub fn set_settings_unread(&mut self) {
+        self.settings_unread = true;
+        self.settings.powered = false;
+    }
+    /// The key file could be read after all.
+    pub fn keys_read(&mut self, mut keys: KeyStore) {
+        self.keys_unread = false;
+        self.keys_dirty = false;
+        for a in core::mem::take(&mut self.unsaved_removes) { self.keys_dirty |= keys.remove(a); }
+        self.keys = keys;
+        for k in self.keys.keys.clone() {
+            self.remember(k.addr);
+            if let Some(d) = self.devices.iter_mut().find(|d| d.addr == k.addr && d.name.is_empty()) { d.name = k.name; }
+        }
+        self.sync_scan_mode();
+        self.pump_cmds();
+    }
+    /// The settings file could be read after all.
+    pub fn settings_read(&mut self, settings: Settings) {
+        self.settings_unread = false;
+        self.settings = settings.clone();
+        for (a, on) in core::mem::take(&mut self.unsaved_blocks) { self.settings.block(a, on); }
+        if let Some(on) = self.unsaved_power.take() { self.settings.powered = on; }
+        self.settings_dirty = self.settings != settings;
+        for a in self.settings.blocked.clone() { self.remember(a); }
+        self.power_tick();
+        self.sync_scan_mode();
+        self.pump_cmds();
+    }
+    fn unsaved_block(&mut self, a: Addr, on: bool) {
+        self.unsaved_blocks.retain(|b| b.0 != a);
+        if self.unsaved_blocks.len() < MAX_UNSAVED { self.unsaved_blocks.push((a, on)); }
+    }
+
     // ── outputs ────────────────────────────────────────────────────────────
     pub fn take_out(&mut self) -> Option<Vec<u8>> { self.out.pop_front() }
     pub fn take_event(&mut self) -> Option<(Owner, Msg)> { self.events.pop_front() }
@@ -292,13 +359,13 @@ impl Host {
     pub fn take_log(&mut self) -> Option<String> { self.logs.pop_front() }
     /// The link-key file contents when they changed since the last call.
     pub fn take_keys_dirty(&mut self) -> Option<String> {
-        if !self.keys_dirty { return None; }
+        if !self.keys_dirty || self.keys_unread { return None; }
         self.keys_dirty = false;
         Some(self.keys.serialize())
     }
     /// The settings file contents when they changed since the last call.
     pub fn take_settings_dirty(&mut self) -> Option<String> {
-        if !self.settings_dirty { return None; }
+        if !self.settings_dirty || self.settings_unread { return None; }
         self.settings_dirty = false;
         Some(self.settings.serialize())
     }
@@ -611,6 +678,7 @@ impl Host {
                 l.paging = false;
                 l.accepting = false;
                 l.expect_until = 0;
+                l.cancelled = false;
                 let (h, incoming) = (l.handle, l.incoming);
                 self.log(format!("connected {} handle 0x{:03x}", a, h));
                 self.link_event(a, true, incoming);
@@ -883,6 +951,7 @@ impl Host {
         let bonded = self.bonded(d.addr);
         if (0..self.links.len()).any(|i| self.links[i].addr == d.addr && self.links[i].state == LinkState::Up
             && (self.links[i].le || !bonded || self.secure(i))) { flags |= dev_flags::CONNECTED; }
+        if self.chans.iter().any(|c| c.addr == d.addr && c.psm == PSM_HID_INTERRUPT && c.state == ChanState::Open) { flags |= dev_flags::INPUT; }
         if d.key_rejected { flags |= dev_flags::KEY_REJECTED; }
         if self.blocked(d.addr) { flags |= dev_flags::BLOCKED; }
         if d.le { flags |= dev_flags::LE; }
@@ -960,7 +1029,7 @@ impl Host {
             txq: VecDeque::new(),
             addr: a, handle: 0xffff, le, state, since: self.now, authenticated: false, encrypted: false,
             key_ok: false, auth_pending: false, enc_pending: false, size_pending: false, size_again: false, auth_retried: false,
-            repair: false, refused: false, leaving_at: 0, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
+            repair: false, refused: false, leaving_at: 0, cancelled: false, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
             last_activity: self.now, outstanding: 0, paging: false, accepting: false, incoming: false,
             used: false, up_at: self.now, expect_until: 0,
         });
@@ -1093,6 +1162,7 @@ impl Host {
             self.start_security(i);
         }
         self.advance(a);
+        self.pump_acl(); // data that waited for this
     }
 
     /// Ends an Up link. Its users hear `st` now; whoever asks for the device
@@ -1101,6 +1171,7 @@ impl Host {
         if self.links[i].leaving_at != 0 { return; }
         self.links[i].refused = true;
         self.links[i].leaving_at = self.now.max(1);
+        self.links[i].txq.clear();
         let (a, h) = (self.links[i].addr, self.links[i].handle.to_le_bytes());
         if !self.links[i].le { self.fail_users(a, st); }
         self.send_cmd(op::DISCONNECT, &[h[0], h[1], reason]);
@@ -1135,7 +1206,7 @@ impl Host {
             if self.links[i].state == LinkState::Up { self.drop_link(i, reason, st); continue; }
             // Not up yet: if it still comes up it is ended at once.
             self.links[i].refused = true;
-            if self.links[i].paging { self.send_cmd(op::CREATE_CONN_CANCEL, &a.0); }
+            if self.links[i].paging { self.links[i].cancelled = true; self.send_cmd(op::CREATE_CONN_CANCEL, &a.0); }
         }
     }
 
@@ -1286,8 +1357,8 @@ impl Host {
             self.acl_avail = (self.acl_avail + l.outstanding).min(self.info.acl_pkts);
         }
         if l.le { return; } // channels and pairings belong to BR/EDR links
-        // Requests that came after we had ended this link get a new one.
-        let again = l.leaving_at != 0 && self.wanted(a) && self.on();
+        // Requests that came after we had ended or cancelled this link get a new one.
+        let again = (l.leaving_at != 0 || l.cancelled) && self.wanted(a) && self.on();
         if !again { self.fail_users(a, st); }
         if l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
         if again && self.ensure_link(a).is_none() { self.fail_users(a, st); }
@@ -1295,24 +1366,24 @@ impl Host {
 
     // ── ACL ────────────────────────────────────────────────────────────────
     fn send_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8]) {
-        self.queue_l2cap(handle, le, cid, payload, false);
+        self.queue_l2cap(handle, le, cid, payload, Pdu::Plain);
     }
 
     /// PDUs waiting on all links.
     fn tx_waiting(&self) -> usize { self.links.iter().map(|l| l.txq.len()).sum() }
 
-    fn queue_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8], echo: bool) {
+    fn queue_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8], kind: Pdu) {
         let mtu = if le && self.info.le_mtu > 0 { self.info.le_mtu } else { self.info.acl_mtu };
         let mtu = if mtu == 0 { 27 } else { mtu as usize };
-        let Some(i) = self.link_by_handle(handle) else { return };
+        let Some(i) = self.link_by_handle(handle).filter(|&i| self.links[i].leaving_at == 0) else { return };
         let bytes = 4 + payload.len();
         let l = &mut self.links[i];
         let mut waiting: usize = l.txq.iter().map(|p| p.bytes).sum();
         if waiting + bytes > MAX_TXQ && !l.txq.is_empty() {
             // The device does not take what it asks for.
-            l.txq.retain(|p| !p.echo || p.started);
+            l.txq.retain(|p| p.kind != Pdu::Echo || p.started);
             waiting = l.txq.iter().map(|p| p.bytes).sum();
-            if echo || (waiting + bytes > MAX_TXQ && !l.txq.is_empty()) {
+            if kind == Pdu::Echo || (waiting + bytes > MAX_TXQ && !l.txq.is_empty()) {
                 let a = l.addr;
                 if self.trace { self.log(format!("{}: {} bytes waiting, dropping {}", a, waiting, bytes)); }
                 return;
@@ -1325,7 +1396,7 @@ impl Host {
         let frags = pdu.chunks(mtu).enumerate().map(|(n, chunk)| {
             hci::acl(handle, if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 }, chunk)
         }).collect();
-        self.links[i].txq.push_back(TxPdu { frags, bytes, started: false, echo });
+        self.links[i].txq.push_back(TxPdu { frags, bytes, started: false, kind });
         self.pump_acl();
     }
 
@@ -1337,6 +1408,16 @@ impl Host {
         (total.saturating_sub(1) / (n as u16).max(1)).max(1)
     }
 
+    /// The PDU link `i` sends next. The first one stays once it has been
+    /// started. Data that needs a secure link waits while the link is not.
+    fn next_pdu(&self, i: usize) -> Option<usize> {
+        let q = &self.links[i].txq;
+        let secure = self.secure(i);
+        let may = |p: &TxPdu| secure || p.kind != Pdu::Secure;
+        if q.front()?.started { return may(&q[0]).then_some(0); }
+        q.iter().position(may)
+    }
+
     /// Sends what the controller has room for, one packet from each link in turn.
     fn pump_acl(&mut self) {
         let shares = [self.tx_share(false), self.tx_share(true)];
@@ -1344,19 +1425,20 @@ impl Host {
         let le_pool = |l: &Link| l.le && split;
         loop {
             let (acl, le) = (self.acl_avail, self.le_avail);
-            let ready = |l: &Link| l.state == LinkState::Up && !l.txq.is_empty()
+            let ready = |l: &Link| l.state == LinkState::Up
                 && l.outstanding < shares[le_pool(l) as usize] && if le_pool(l) { le > 0 } else { acl > 0 };
             // The next handle after the one served last, else the lowest.
             let turn = self.tx_turn;
-            let next = (0..self.links.len()).filter(|&i| ready(&self.links[i]))
+            let next = (0..self.links.len()).filter(|&i| ready(&self.links[i]) && self.next_pdu(i).is_some())
                 .min_by_key(|&i| (self.links[i].handle <= turn, self.links[i].handle));
-            let Some(i) = next else { break };
+            let Some((i, k)) = next.and_then(|i| Some((i, self.next_pdu(i)?))) else { break };
             let pool = if le_pool(&self.links[i]) { &mut self.le_avail } else { &mut self.acl_avail };
             *pool -= 1;
             let av = *pool;
             self.tx_blocked_logged = false;
             let l = &mut self.links[i];
             let h = l.handle;
+            if k > 0 { if let Some(p) = l.txq.remove(k) { l.txq.push_front(p); } }
             let Some(p) = l.txq.front_mut() else { break };
             p.started = true;
             let pkt = p.frags.pop_front();
@@ -1468,7 +1550,7 @@ impl Host {
         let mut p = vec![code, ident];
         p.extend_from_slice(&(d.len() as u16).to_le_bytes());
         p.extend_from_slice(d);
-        self.queue_l2cap(h, false, CID_SIG, &p, code == 0x09);
+        self.queue_l2cap(h, false, CID_SIG, &p, if code == 0x09 { Pdu::Echo } else { Pdu::Plain });
     }
 
     fn sig(&mut self, h: u16, code: u8, d: &[u8]) -> u8 {
@@ -1745,7 +1827,9 @@ impl Host {
                     self.log(format!("connect {} psm 0x{:04x}: not paired", addr, psm));
                     return fail(self, status::AUTH_FAILED);
                 }
-                if self.chans.len() >= MAX_CHANS { return fail(self, status::NO_RESOURCES); }
+                if self.chans.len() >= MAX_CHANS || self.chans.iter().filter(|c| c.owner == owner).count() >= MAX_CHANS_PER_CLIENT {
+                    return fail(self, status::NO_RESOURCES);
+                }
                 if self.ensure_link(addr).is_none() { return fail(self, status::REFUSED); }
                 let cid = self.alloc_cid();
                 self.chans.push(Chan {
@@ -1758,7 +1842,7 @@ impl Host {
                 let st = match self.listens.iter().find(|l| l.0 == psm) {
                     Some(l) if l.1 != owner => status::BUSY,
                     Some(_) => status::OK,
-                    None if self.listens.len() >= MAX_LISTENS => status::NO_RESOURCES,
+                    None if self.listens.len() >= MAX_LISTENS || self.listens.iter().filter(|l| l.1 == owner).count() >= MAX_LISTENS_PER_CLIENT => status::NO_RESOURCES,
                     None => { self.listens.push((psm, owner)); status::OK }
                 };
                 self.result(owner, aop::LISTEN, st);
@@ -1775,7 +1859,8 @@ impl Host {
                 }
                 if let Some(h) = self.chan_handle(ci) {
                     let r = self.chans[ci].rcid;
-                    self.send_l2cap(h, false, r, &data);
+                    let kind = if self.needs_secure(a, psm) { Pdu::Secure } else { Pdu::Plain };
+                    self.queue_l2cap(h, false, r, &data, kind);
                 }
             }
             Msg::Close { cid } => {
@@ -1794,7 +1879,9 @@ impl Host {
             Msg::Pair { addr } => {
                 if !self.on() { return self.result(owner, aop::PAIR, status::NOT_READY); }
                 if self.blocked(addr) { return self.result(owner, aop::PAIR, status::BLOCKED); }
-                if self.pairs.len() >= MAX_PAIRS { return self.result(owner, aop::PAIR, status::NO_RESOURCES); }
+                // A key that is not saved, or replaces one we have not seen, is no pairing.
+                if self.keys_unread { return self.result(owner, aop::PAIR, status::NOT_SAVED); }
+                if self.pairs.len() >= MAX_PAIRS || self.pairs.iter().filter(|p| p.0 == owner).count() >= MAX_PAIRS_PER_CLIENT { return self.result(owner, aop::PAIR, status::NO_RESOURCES); }
                 if self.ensure_link(addr).is_none() { return self.result(owner, aop::PAIR, status::REFUSED); }
                 self.pairs.push((owner, addr, self.now + PAIR_WINDOW_MS));
                 self.advance(addr);
@@ -1805,10 +1892,16 @@ impl Host {
                 // Forgetting a device forgets that it was blocked.
                 let was_blocked = self.blocked(addr);
                 if was_blocked { self.settings.block(addr, false); self.settings_dirty = true; }
+                if self.keys_unread && !self.unsaved_removes.contains(&addr) && self.unsaved_removes.len() < MAX_UNSAVED {
+                    self.unsaved_removes.push(addr);
+                }
+                if self.settings_unread { self.unsaved_block(addr, false); }
                 self.end_pairing(addr, status::LOCAL_CLOSE);
                 if let Some(i) = self.up_link(addr) { self.drop_link(i, REASON_USER, status::LINK_LOST); }
                 self.devices.retain(|d| d.addr != addr);
-                self.result(owner, aop::REMOVE, if had || was_blocked { status::OK } else { status::BAD_REQUEST });
+                let st = if self.keys_unread || self.settings_unread { status::NOT_SAVED }
+                    else if had || was_blocked { status::OK } else { status::BAD_REQUEST };
+                self.result(owner, aop::REMOVE, st);
             }
             Msg::Disconnect { addr } => {
                 let st = match self.up_link(addr) {
@@ -1823,7 +1916,8 @@ impl Host {
                 if open && !self.wanted(addr) {
                     if let Some(i) = self.up_link(addr) {
                         if !self.secure(i) { self.drop_link(i, REASON_USER, status::LOCAL_CLOSE); }
-                    } else if self.links.iter().any(|l| l.addr == addr && !l.le && l.paging) {
+                    } else if let Some(l) = self.links.iter_mut().find(|l| l.addr == addr && !l.le && l.paging) {
+                        l.cancelled = true;
                         self.send_cmd(op::CREATE_CONN_CANCEL, &addr.0);
                     }
                 }
@@ -1843,7 +1937,15 @@ impl Host {
                         st = status::NO_RESOURCES;
                     }
                 }
+                if self.settings_unread {
+                    self.unsaved_block(addr, on);
+                    if st == status::OK { st = status::NOT_SAVED; }
+                }
                 self.result(owner, aop::BLOCK, st);
+            }
+            Msg::Power { on } if self.settings_unread => {
+                self.unsaved_power = Some(on);
+                self.result(owner, aop::POWER, status::NOT_SAVED);
             }
             Msg::Power { on } => {
                 self.set_power(on);
@@ -1915,6 +2017,7 @@ impl Host {
                 if self.acl_avail == 0 && tot > 0 && self.links.iter().all(|l| l.outstanding == 0) {
                     self.log(format!("ACL credit leak, restoring {}", tot));
                     self.acl_avail = tot;
+                    self.pump_acl();
                 }
                 self.fail_chan(ci, status::TIMEOUT);
             } else {

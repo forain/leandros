@@ -19,12 +19,16 @@ pub mod status {
     pub const LOCAL_CLOSE: u8 = 11;
     /// The user has blocked the device.
     pub const BLOCKED: u8 = 12;
+    /// The key or settings file cannot be read, so the change is not on disk.
+    /// It is made there once the file can be read.
+    pub const NOT_SAVED: u8 = 13;
 
     pub fn name(s: u8) -> &'static str {
         match s {
             0 => "ok", 1 => "no controller", 2 => "page timeout", 3 => "authentication failed",
             4 => "refused", 5 => "security block", 6 => "no resources", 7 => "busy",
-            8 => "bad request", 9 => "timeout", 10 => "link lost", 11 => "closed", 12 => "blocked", _ => "error",
+            8 => "bad request", 9 => "timeout", 10 => "link lost", 11 => "closed", 12 => "blocked",
+            13 => "not saved, the file cannot be read", _ => "error",
         }
     }
 }
@@ -62,6 +66,8 @@ pub mod dev_flags {
     pub const KEY_REJECTED: u8 = 16;
     /// The user has blocked the device.
     pub const BLOCKED: u8 = 32;
+    /// Its input reports arrive: the HID interrupt channel is open.
+    pub const INPUT: u8 = 64;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

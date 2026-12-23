@@ -93,13 +93,13 @@ Replies / events (btd -> client):
 | 0x84 | CLOSED         | cid:u16 reason:u8 (status code) |
 | 0x85 | INCOMING       | cid:u16 bdaddr[6] psm:u16 peer_mtu:u16 |
 | 0x86 | LINK           | bdaddr[6] up:u8 incoming:u8 (BR/EDR ACL up/down; sent to LISTEN owners) |
-| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted, 32 blocked) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
+| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted, 32 blocked, 64 input channel open) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
 | 0x91 | RESULT         | op:u8 status:u8 |
 | 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead, 3 switched off) name… |
 
 Status codes: 0 ok, 1 no controller/not ready, 2 page timeout (unreachable), 3 auth failed,
 4 refused (PSM not supported), 5 security block, 6 no resources, 7 busy, 8 bad request,
-9 timeout, 10 remote closed / link lost, 11 local close, 12 device blocked.
+9 timeout, 10 remote closed / link lost, 11 local close, 12 device blocked, 13 not saved (below).
 
 Semantics:
 - CONNECT brings up the ACL link if needed (Create_Connection). For any PSM other than SDP (1) the
@@ -114,18 +114,24 @@ Semantics:
   0x1001 only by root (status 4), as on Linux. A device may have 16 channels at a time, all
   together 512. PDUs longer than our MTU are dropped.
 - btd never waits for a client: up to 256 KiB of answers and events wait for each one, then it is disconnected. At most
-  64 clients that are not root's are connected at a time.
+  64 clients that are not root's, 12 of one user, are connected at a time. One client may have 32 channels, 4 open PAIR
+  requests and 4 LISTENs.
 - Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
   only when the channel is open. Unlistened PSMs get "PSM not supported".
 - Each link has its own send queue of at most 64 KiB; what does not fit is dropped, echo answers first. Links take turns, and
-  none may hold all of the controller's buffers.
+  none may hold all of the controller's buffers. What waits is dropped when btd ends the link, and channel data waits while
+  the link is not secure.
 - SEND payload <= peer_mtu (larger SDUs are dropped with a log line). btd fragments into ACL.
   SEND on an unknown/foreign cid answers CLOSED(cid, 8).
 - An ACL link with no channels and no pending op is disconnected after 5 s (`--idle-ms`); the rule does not
   fire on security traffic, and an incoming link from a bonded device gets a 20 s grace (`--grace-ms`).
 - Link keys: `/var/lib/bluetooth/linkkeys`, one line per device:
   `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename, both synced; after a failed write the old
-  file stays and btd tries again every 10 s; a file that cannot be read whole is not replaced). File 0600, directory 0700, both root's.
+  file stays and btd tries again every 10 s; a new key is written before btd sends anything else). File 0600, directory 0700, both root's.
+- A key or settings file that cannot be read whole is not replaced. btd tries again every 10 s and at each request that
+  changes it. Until then REMOVE, BLOCK and POWER get status 13 and are applied to the file once it can be read (REMOVE and
+  BLOCK work at once until then), PAIR is refused with 13, and without the settings the radio stays off, because btd does not
+  know which devices are blocked.
 - BLOCK ends the link and pairing with a device and refuses all its connections and pairings until it is unblocked or
   removed; its key stays. POWER off ends every link, stops scanning and advertising and then resets the controller, which
   leaves it in standby; every request for a connection gets status 1. POWER on sets the controller up again. Both are kept in

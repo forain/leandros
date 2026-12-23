@@ -141,6 +141,8 @@ pub struct Dev {
     pub blocked: bool,
     pub le: bool,
     pub random: bool,
+    /// Its input channel is open (the HID host has it).
+    pub input: bool,
     /// It did not accept the stored link key: it must be removed and paired again.
     pub key_rejected: bool,
     pub seen: Instant,
@@ -234,6 +236,7 @@ impl Model {
             blocked: false,
             le: false,
             random: false,
+            input: false,
             key_rejected: false,
             seen: now,
         });
@@ -252,6 +255,7 @@ impl Model {
         e.le = d.flags & bt_host::api::dev_flags::LE != 0;
         e.random = d.flags & bt_host::api::dev_flags::LE_RANDOM != 0;
         e.blocked = d.flags & bt_host::api::dev_flags::BLOCKED != 0;
+        e.input = d.flags & bt_host::api::dev_flags::INPUT != 0;
         e.key_rejected = d.flags & bt_host::api::dev_flags::KEY_REJECTED != 0;
         if from_scan {
             e.seen = now;
@@ -364,7 +368,19 @@ pub async fn hold_link(sh: &Sh, a: Addr) -> Result<(), u8> {
         }
     };
     let (tx, mut rx) = oneshot::channel::<()>();
-    sh.held.lock().unwrap_or_else(|e| e.into_inner()).insert(a.0, tx);
+    let first = {
+        let mut held = sh.held.lock().unwrap_or_else(|e| e.into_inner());
+        let first = held.get(&a.0).is_none_or(|t| t.is_closed());
+        if first {
+            held.insert(a.0, tx);
+        }
+        first
+    };
+    if !first {
+        // Another Connect was faster: its channel holds the link.
+        let _ = b.send(&Msg::Close { cid }).await;
+        return Ok(());
+    }
     let sh2 = sh.clone();
     tokio::spawn(async move {
         loop {
@@ -377,7 +393,13 @@ pub async fn hold_link(sh: &Sh, a: Addr) -> Result<(), u8> {
                 }
             }
         }
-        sh2.held.lock().unwrap_or_else(|e| e.into_inner()).remove(&a.0);
+        // Ours only: a later Connect may hold the link by now.
+        drop(rx);
+        let mut held = sh2.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&a.0).is_some_and(|t| t.is_closed()) {
+            held.remove(&a.0);
+        }
+        drop(held);
         sh2.kick();
     });
     Ok(())
@@ -396,17 +418,17 @@ pub fn hid_hook(a: &Addr) -> bool {
     }
 }
 
-/// Polls btd until `a` reports connected (or not), up to `secs`. Gives up at
-/// once when the device does not accept its stored link key.
-pub async fn wait_connected(sh: &Sh, a: &Addr, want: bool, secs: u64) -> bool {
+/// Polls btd until the HID host has the input channel of `a`, up to `secs`.
+/// Gives up at once when the device does not accept its stored link key.
+pub async fn wait_input(sh: &Sh, a: &Addr, secs: u64) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) {
         poll(sh).await;
         if let Some(d) = sh.lock().devs.get(&a.0) {
-            if d.connected == want {
+            if d.input {
                 return true;
             }
-            if want && d.key_rejected && t0.elapsed() > Duration::from_secs(3) {
+            if d.key_rejected && t0.elapsed() > Duration::from_secs(3) {
                 return false;
             }
         }
