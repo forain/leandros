@@ -2155,8 +2155,9 @@ fn session_busy(idx: usize) -> bool {
 }
 
 /// Open the session on VT `n` (2..=6), allocating it on first use. Returns the
-/// pty pair, with one slave reference taken for the caller's new fd.
-pub fn session_open(n: usize) -> Result<usize, i32> {
+/// pty pair and the generation of the new descriptor, with one slave reference
+/// taken for it.
+pub fn session_open(n: usize) -> Result<(usize, u32), i32> {
     if n < 2 || n > VT_COUNT { return Err(-6); } // ENXIO
     if !READY.load(Ordering::Acquire) { init(); }
     let idx = n - 1;
@@ -2177,8 +2178,8 @@ pub fn session_open(n: usize) -> Result<usize, i32> {
             }
         }
     };
-    crate::pty::slave_open(pair)?;
-    Ok(pair)
+    let gen = crate::pty::slave_open(pair)?;
+    Ok((pair, gen))
 }
 
 // ── keyboard → session ────────────────────────────────────────────────────────

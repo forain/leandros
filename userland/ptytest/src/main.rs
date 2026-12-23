@@ -174,6 +174,7 @@ extern "C" {
     pub fn kill(pid: pid_t, sig: c_int) -> c_int;
     pub fn setpgid(pid: pid_t, pgid: pid_t) -> c_int;
     pub fn setsid() -> pid_t;
+    pub fn vhangup() -> c_int;
     pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> c_int;
     pub fn isatty(fd: c_int) -> c_int;
@@ -922,6 +923,64 @@ unsafe fn test_leader_exit_hup(m: c_int, n: usize) -> bool {
     report(b"leader_exit_hup", ok)
 }
 
+// ── vhangup(2): every open slave is dead, the next one is a fresh terminal ───
+
+static HUPS: AtomicU32 = AtomicU32::new(0);
+extern "C" fn on_vhup(_sig: c_int) { HUPS.fetch_add(1, Ordering::SeqCst); }
+
+/// Reads EOF, and writes and terminal ioctls fail with EIO.
+unsafe fn is_hung_up(fd: c_int) -> bool {
+    const EIO: c_int = 5;
+    let mut buf = [0u8; 8];
+    let mut t = termios::blank();
+    try_read(fd, &mut buf) == 0
+        && write(fd, b"x".as_ptr() as *const c_void, 1) == -1 && *__errno_location() == EIO
+        && ioctl(fd, TCGETS, &mut t as *mut termios as *mut c_void) == -1 && *__errno_location() == EIO
+}
+
+unsafe fn test_vhangup(m: c_int, n: usize) -> bool {
+    let mut path = [0u8; 16];
+    pts_path(n, &mut path);
+    let before = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if before < 0 {
+        return report(b"vhangup", false);
+    }
+    let child = fork();
+    if child == 0 {
+        close(m);
+        let fd = child_take_ctty(n);
+        if fd < 0 {
+            _exit(1);
+        }
+        signal(SIGHUP, on_vhup as *const () as usize);
+        if vhangup() != 0 { _exit(2); }
+        if HUPS.load(Ordering::SeqCst) != 1 { _exit(3); }
+        if !is_hung_up(fd) || !is_hung_up(before) { _exit(4); }
+        // No controlling terminal any more, and a new one can be taken.
+        if open(b"/dev/tty\0".as_ptr(), O_RDWR) >= 0 { _exit(5); }
+        let again = open(path.as_ptr(), O_RDWR);
+        if again < 0 || ioctl(again, TIOCSCTTY, core::ptr::null_mut()) != 0 { _exit(6); }
+        _exit(0);
+    }
+    let mut status: c_int = 0;
+    waitpid(child, &mut status, 0);
+    let old = is_hung_up(before);
+    let fresh = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    let mut buf = [0u8; 16];
+    let works = fresh >= 0 && write_all(m, b"new\n") && try_read(fresh, &mut buf) == 4 && &buf[..4] == b"new\n";
+    // The old descriptor sees nothing of the new terminal's input.
+    let apart = write_all(m, b"more\n") && try_read(before, &mut buf) == 0;
+    close(before);
+    if fresh >= 0 { close(fresh); }
+    if status != 0 || !old || !works || !apart {
+        out(b"  vhangup: child="); out_num(status as usize >> 8);
+        out(b" old="); out_num(old as usize);
+        out(b" works="); out_num(works as usize);
+        out(b" apart="); out_num(apart as usize); out(b"\n");
+    }
+    report(b"vhangup", status == 0 && old && works && apart)
+}
+
 // ── 12. /dev/tty is the *controlling* terminal, not the machine console ──────
 //
 // The one path that cannot be reached without a session. `/dev/tty` resolved
@@ -1267,7 +1326,7 @@ unsafe fn with_pair(name: &[u8], f: unsafe fn(c_int, usize) -> bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
-    const TOTAL: usize = 20 + 1; // + ctty_rules
+    const TOTAL: usize = 22;
     let mut passed = 0usize;
 
     let (m, s) = match open_pair() {
@@ -1318,6 +1377,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if with_pair(b"sigint_fg_only", test_sigint) { passed += 1; }
     if with_pair(b"sighup_on_close", test_sighup) { passed += 1; }
     if with_pair(b"leader_exit_hup", test_leader_exit_hup) { passed += 1; }
+    if with_pair(b"vhangup", test_vhangup) { passed += 1; }
     if with_pair(b"devtty_is_ctty", test_devtty) { passed += 1; }
     if with_pair(b"devtty_enxio_after_hangup", test_devtty_after_hangup) { passed += 1; }
     if test_master_eio() { passed += 1; }

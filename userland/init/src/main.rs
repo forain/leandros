@@ -27,6 +27,39 @@ const O_CLOEXEC: usize = 0x8_0000;
 
 const TIOCSCTTY: usize = 0x540E;
 
+/// `vhangup(2)`: end every descriptor on the caller's controlling terminal.
+/// SIGHUP, which it sends to the session leader, is ignored meanwhile.
+unsafe fn vhangup() {
+    #[cfg(target_arch = "x86_64")]
+    const NR_VHANGUP: usize = 153;
+    #[cfg(target_arch = "aarch64")]
+    const NR_VHANGUP: usize = 58;
+    // struct sigaction { handler, flags, restorer, mask }
+    let ign: [usize; 4] = [1, 0, 0, 0];
+    let mut old: [usize; 4] = [0; 4];
+    const SIGHUP: usize = 1;
+    syscall4(nr::RT_SIGACTION, SIGHUP, ign.as_ptr() as usize, old.as_mut_ptr() as usize, 8);
+    syscall0(NR_VHANGUP);
+    syscall4(nr::RT_SIGACTION, SIGHUP, old.as_ptr() as usize, 0, 8);
+}
+
+/// Before a login on the serial console: end whatever an earlier session
+/// still has open on it. A child takes the terminal and hangs it up; the
+/// stdio init and its services have is the system console and stays.
+unsafe fn console_hangup() {
+    let pid = fork();
+    if pid == 0 {
+        setsid();
+        ioctl(0, TIOCSCTTY, 1);
+        vhangup();
+        exit(0);
+    }
+    if pid > 0 {
+        let mut st = 0i32;
+        wait4(pid, &mut st, 0, core::ptr::null_mut());
+    }
+}
+
 // ── Text logins on VT 2..6 ───────────────────────────────────────────────────
 //
 // Each of /dev/tty2../dev/tty6 is a terminal of its own (servers/tty/src/vt.rs,
@@ -66,9 +99,18 @@ unsafe fn spawn_vt_login(n: u8) -> i32 {
         setsid();
         let path: [u8; 10] = [b'/', b'd', b'e', b'v', b'/', b't', b't', b'y', b'0' + n, 0];
         const O_RDWR: i32 = 2;
+        // As agetty does: root's again whatever the last session made of it,
+        // then hung up, so nothing of that session shares it with this one.
+        chown(path.as_ptr(), 0, 5); // group tty
+        chmod(path.as_ptr(), 0o620);
+        let old = open(path.as_ptr(), O_RDWR, 0);
+        if old < 0 { exit(1); }
+        ioctl(old, TIOCSCTTY, 1);
+        vhangup();
+        close(old);
         let fd = open(path.as_ptr(), O_RDWR, 0);
         if fd < 0 { exit(1); }
-        ioctl(fd, TIOCSCTTY, 1); // 1: also from a session that is still there
+        ioctl(fd, TIOCSCTTY, 1);
         for t in 0..3 { if fd != t { dup3(fd, t, 0); } }
         if fd > 2 { close(fd); }
         // agetty's issue line: which terminal this is.
@@ -1853,6 +1895,7 @@ fn fmt_u32(out: &mut [u8], mut n: u32) -> usize {
 /// Fork the serial getty: a fresh session running /bin/login. Returns the
 /// child's pid, or -1 if the fork failed.
 unsafe fn spawn_login() -> i32 {
+    console_hangup();
     let pid = fork();
     if pid == 0 {
         run_session();

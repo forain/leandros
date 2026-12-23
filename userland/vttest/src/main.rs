@@ -242,6 +242,7 @@ extern "C" {
     pub fn readlink(path: *const u8, buf: *mut u8, len: size_t) -> ssize_t;
     pub fn fork() -> c_int;
     pub fn setuid(uid: u32) -> c_int;
+    pub fn setsid() -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
@@ -2471,6 +2472,46 @@ unsafe fn t_config_rights(tty0: c_int) -> bool {
     report(b"config_rights", st == 0 && busy)
 }
 
+/// The end of the session on a virtual console ends every descriptor opened on
+/// it, and the next open is a working terminal.
+unsafe fn t_session_end() -> bool {
+    const TIOCSCTTY: c_ulong = 0x540E;
+    const EIO: c_int = 5;
+    let node = b"/dev/tty5\0".as_ptr();
+    let old = open(node, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if old < 0 { return report(b"session_end", false); }
+    let child = fork();
+    if child == 0 {
+        setsid();
+        let fd = open(node, O_RDWR | O_NOCTTY);
+        // 1: take it from the login that waits there.
+        exit((fd < 0 || ioctl(fd, TIOCSCTTY, 1usize as *mut c_void) != 0) as c_int);
+    }
+    let mut st: c_int = -1;
+    waitpid(child, &mut st, 0);
+    let mut buf = [0u8; 8];
+    let eof = read(old, buf.as_mut_ptr() as *mut c_void, buf.len()) == 0;
+    let wfail = write(old, b"x".as_ptr() as *const c_void, 1) == -1 && errno() == EIO;
+    let ifail = get_mode(old) < 0;
+    let mut p = pollfd { fd: old, events: POLLIN, revents: 0 };
+    let hup = poll(&mut p, 1, 0) == 1 && p.revents & (POLLHUP | POLLERR) == POLLHUP | POLLERR;
+    close(old);
+    let mut fresh = false;
+    for _ in 0..100 { // init may be hanging it up for the next login meanwhile
+        let fd = open(node, O_RDWR | O_NOCTTY);
+        if fd >= 0 {
+            fresh = write(fd, b"\r\n".as_ptr() as *const c_void, 2) == 2;
+            close(fd);
+        }
+        if fresh { break; }
+        sleep_ms(50);
+    }
+    out(b"  child="); out_int(st); out(b" eof="); out_int(eof as c_int);
+    out(b" write="); out_int(wfail as c_int); out(b" ioctl="); out_int(ifail as c_int);
+    out(b" poll="); out_int(hup as c_int); out(b" fresh="); out_int(fresh as c_int); out(b"\n");
+    report(b"session_end", st == 0 && eof && wfail && ifail && hup && fresh)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -2517,7 +2558,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 56usize + 1; // + config_rights
+    let total = 58usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2576,6 +2617,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_fb_tab_stops(tty0) { passed += 1; }
     if t_text_cursor(tty0) { passed += 1; }
     if t_config_rights(tty0) { passed += 1; }
+    if t_session_end() { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS

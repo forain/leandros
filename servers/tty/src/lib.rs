@@ -209,6 +209,71 @@ static CONSOLE_FG_PGID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::
 /// writes it as a plain device, exactly as on Linux.
 static CONSOLE_SID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
 
+/// Generation of the console's login descriptors: raised by every hangup.
+///
+/// A console descriptor carries 0 (init and the services it starts, whose
+/// stdio is the system console: never hung up, as Linux's `/dev/console`) or
+/// the generation of the login session it came from (see
+/// `vfs::console_ctty_taken`). Written with [`CONSOLE_SID`] held.
+static CONSOLE_GEN: AtomicU32 = AtomicU32::new(1);
+
+/// True when a console descriptor of generation `gen` was hung up: it reads
+/// EOF and everything else on it fails with EIO.
+#[inline]
+pub fn console_hung(gen: u32) -> bool {
+    gen != 0 && gen != CONSOLE_GEN.load(Ordering::Acquire)
+}
+
+/// The generation a console descriptor of session `sid` carries, None when the
+/// console is not its controlling terminal.
+pub fn console_ctty_gen(sid: u32) -> Option<u32> {
+    let s = CONSOLE_SID.lock();
+    if sid != 0 && *s == sid { Some(CONSOLE_GEN.load(Ordering::Acquire)) } else { None }
+}
+
+/// Hang the console up if session `sid` controls it. Some(foreground group)
+/// when it did.
+fn console_hang_up(sid: u32) -> Option<u32> {
+    if sid == 0 { return None; }
+    let fg = {
+        let mut s = CONSOLE_SID.lock();
+        if *s != sid { return None; }
+        *s = 0;
+        let gen = CONSOLE_GEN.load(Ordering::Relaxed).wrapping_add(1);
+        CONSOLE_GEN.store(if gen == 0 { 1 } else { gen }, Ordering::Release);
+        core::mem::take(&mut *CONSOLE_FG_PGID.lock())
+    };
+    // Readers and pollers of the hung-up descriptors look again. A broadcast:
+    // they park on input keys, and this is one per logout.
+    sched::wake_poll();
+    Some(fg)
+}
+
+/// The leader of session `sid` exited (scheduler hook): hang up its
+/// controlling terminal, whichever kind it is, with SIGHUP and SIGCONT to the
+/// foreground group (Linux `disassociate_ctty(1)`).
+pub fn session_leader_exited(sid: u32) {
+    pty::session_leader_exited(sid);
+    if let Some(fg) = console_hang_up(sid) {
+        if fg != 0 {
+            let _ = sched::kill_pgrp(fg, 1, sched::SigInfo::KERNEL);
+            let _ = sched::kill_pgrp(fg, 18, sched::SigInfo::KERNEL);
+        }
+    }
+}
+
+/// `vhangup(2)`: hang up the caller's controlling terminal, if it has one.
+/// Every descriptor opened on it so far is dead, the caller's included; the
+/// session leader gets SIGHUP and SIGCONT (Linux `tty_vhangup_self`). The
+/// caller has checked CAP_SYS_TTY_CONFIG.
+pub fn vhangup() {
+    let (sid, _) = sched::current_sid_pgid();
+    if pty::hang_up_session(sid) || console_hang_up(sid).is_some() {
+        sched::deliver_signal_process(sid, 1, sched::SigInfo::KERNEL);
+        sched::deliver_signal_process(sid, 18, sched::SigInfo::KERNEL);
+    }
+}
+
 /// The console's current foreground process group (0 = unset).
 pub fn console_fg_pgid() -> u32 { *CONSOLE_FG_PGID.lock() }
 
