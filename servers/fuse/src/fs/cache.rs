@@ -351,7 +351,6 @@ impl FuseFs {
     /// spin lock across a daemon call), so two appenders can never take the same offset.
     pub(super) fn append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
         self.known(ino)?;
-        if self.cfg.rdonly { return Err(EROFS); }
         let _g = self.gate(ino)?;
         let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
         let size = match local { Some(s) => s, None => self.getattr_ttl(ino)?.0.size };

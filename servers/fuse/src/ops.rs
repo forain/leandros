@@ -592,7 +592,7 @@ fn fast_gate(ci: usize, c: &Cr, write: bool) -> Result<(), isize> {
     let (uid, allow, dead, rdonly) = {
         let mut g = CONNS.lock();
         let cn = conn_mut(&mut g, ci).ok_or(-19isize)?;
-        (cn.uid, cn.allow_other, cn.dead, cn.rdonly)
+        (cn.uid, cn.allow_other, cn.dead, cn.serve.as_ref().map_or(cn.rdonly, |s| s.is_ro()))
     };
     if dead { return Err(ENOTCONN as isize); }
     if !allow && c.uid != uid { return Err(-13); }

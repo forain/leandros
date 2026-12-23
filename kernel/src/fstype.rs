@@ -163,7 +163,7 @@ pub fn init() {
     tmpfs.reconf = Some(sc::reconf_tmpfs);
     let _ = register(tmpfs);
     #[cfg(feature = "drv-fuse-fs")]
-    let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), None));
+    let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), Some(sc::remount_fuse)));
     let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
     let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), Some(remount_serve)));
@@ -454,6 +454,8 @@ fn serve_mount_pinned(
     let m = Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
     vfs_server::register_mount(slot, mp, port, devstr, ty.name());
+    // A module's FUSE leaves read-only to the mount, so that a remount can end it (as the built-in server does).
+    if ro && remote && !fs_rdonly { sv.set_ro(true); }
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
     // Last, because from here on an umount finds it: one that came before `register_mount` would leave a dead mount registered for good.
@@ -592,7 +594,8 @@ pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<us
         vfs_server::set_mount_rdonly_by_port(port, false);
         return Some(0);
     }
-    if sv.is_ro() || sv.info.features.has(fscore::FsFeatures::REMOTE) { return Some(0); }
+    if sv.is_ro() { return Some(0); }
+    crate::syscall::drain_map_holds(); // handles of files that are unmapped by now are no writers
     Some(match sv.prepare_ro() { Ok(()) => { vfs_server::set_mount_rdonly_by_port(port, true); 0 } Err(e) => e.neg() as isize })
 }
 

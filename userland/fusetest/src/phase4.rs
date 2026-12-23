@@ -315,6 +315,50 @@ unsafe fn umount_frees_cache() {
     }
 }
 
+/// remount,ro of a FUSE mount: EBUSY with a file open for writing, then no change gets through until remount,rw. It used to answer 0
+/// and leave the mount writable. Also of a mount that began read-only, and of one whose daemon is dead.
+unsafe fn remount_ro() {
+    const MZ: &[u8] = b"/tmp/fusemnt4b\0";
+    let again = |fl: usize| { let r = mount(core::ptr::null(), MZ.as_ptr(), core::ptr::null(), 32 | fl, core::ptr::null()); if r == 0 { 0 } else { get_errno() } };
+    for wb in [false, true] {
+        let Some(p) = mount4(MB, wb, 2) else { verdict(b"fuse4_remount_ro", false); return };
+        let f = open_in(MB, b"wb", O_RDWR);
+        let mut b = [b'r'; 100];
+        let w = write(f, b.as_ptr(), 100) == 100;
+        let busy = again(1 | 2);
+        let w2 = write(f, b.as_ptr(), 100) == 100; // refused: still read-write
+        close(f);
+        let ro = again(1 | 2);
+        let g = open_in(MB, b"wb", O_RDWR);
+        let ge = get_errno();
+        if g >= 0 { close(g); }
+        let h = open_in(MB, b"wb", O_RDONLY);
+        let rd = read(h, b.as_mut_ptr(), 100) == 100 && b[0] == b'r';
+        close(h);
+        let rw = again(2);
+        let f = open_in(MB, b"wb", O_RDWR);
+        let w3 = write(f, b.as_ptr(), 100) == 100;
+        close(f);
+        kill_child(p);
+        let dead = again(1 | 2); // nothing is dirty or open: no call to the daemon is needed
+        umount2(MZ.as_ptr(), 2);
+        say(b"  open for writing="); num(busy as i64); say(b" ro="); num(ro as i64); say(b" open="); num(ge as i64);
+        say(b" rw="); num(rw as i64); say(b" dead="); num(dead as i64); say(b"\n");
+        verdict(if wb { b"fuse4_remount_ro_writeback" } else { b"fuse4_remount_ro" },
+                w && busy == 16 && w2 && ro == 0 && g < 0 && ge == 30 && rd && rw == 0 && w3 && dead == 0);
+    }
+    // A mount that began read-only can be made writable.
+    let Some(p) = mount4(MB, false, 1 | 2) else { verdict(b"fuse4_remount_rw_after_ro_mount", false); return };
+    let g = open_in(MB, b"wb", O_RDWR);
+    let ge = get_errno();
+    let rw = again(2);
+    let f = open_in(MB, b"wb", O_RDWR);
+    if f >= 0 { close(f); }
+    kill_child(p);
+    umount2(MZ.as_ptr(), 2);
+    verdict(b"fuse4_remount_rw_after_ro_mount", g < 0 && ge == 30 && rw == 0 && f >= 0);
+}
+
 /// Four umounts at once of a mount whose daemon is dead: one does it, for the others there is no mount (EINVAL). The kernel once
 /// stopped when the slower one found the connection gone.
 unsafe fn umount_dead_daemon_race() {
@@ -618,6 +662,7 @@ pub unsafe fn phase4() {
     } }
     umount_frees_cache();
     umount_dead_daemon_race();
+    remount_ro();
     perf4();
     let _ = syscall3;
 }

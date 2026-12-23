@@ -12868,6 +12868,13 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
 }
 
 #[cfg(feature = "drv-fuse-fs")]
+pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    if flags.unwrap_or(0) & 4096 != 0 { return Some(0); } // remount,bind means the one mount (see `remount_serve`)
+    if ro { drain_map_holds(); } // handles of files that are unmapped by now are no writers
+    Some(fuse_server::remount(port, ro))
+}
+
+#[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
     if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
     // The handles unmapped files kept open count as open files: release them first.

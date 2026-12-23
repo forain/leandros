@@ -550,7 +550,7 @@ pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
 pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::FuseFs>, i32> {
     let ci = attach(open_id, "", 0, o, rdonly)?;
     let cfg = fs::FuseCfg {
-        default_perms: o.default_permissions, rdonly, readdirplus: true,
+        default_perms: o.default_permissions, readdirplus: true,
         owner: if o.allow_other { None } else { Some((o.user_id, o.group_id)) },
     };
     let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
@@ -572,9 +572,10 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
     let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => { port::close(p); return e as isize; } };
     port::register_kernel_handler(p, ops::dispatch);
     if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
-        let cfg = fs::FuseCfg { default_perms: o.default_permissions, rdonly, readdirplus: true, owner: None };
+        let cfg = fs::FuseCfg { default_perms: o.default_permissions, readdirplus: true, owner: None };
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
         let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
+        if rdonly { sv.set_ro(true); } // a state of the mount, not of the file system: a remount can end it
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);
         fscore::serve::register(p, sv.clone());
@@ -586,6 +587,29 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
     if let Some(cn) = conn_mut(&mut CONNS.lock(), ci) { cn.live = true; }
     kenv::wake_poll();
+    0
+}
+
+/// remount of the FUSE mount on `port` as read-only or read-write (Linux: the daemon isn't told, the kernel stops sending changes).
+/// Read-only: EBUSY with a file open for writing or a change the daemon doesn't answer; what is dirty goes to the daemon first.
+#[cfg(feature = "kernel")]
+pub fn remount(port: u32, ro: bool) -> isize {
+    let sv = {
+        let mut g = CONNS.lock();
+        let Some(cn) = g.iter_mut().flatten().find(|c| c.live && c.port == port) else { return -22 };
+        match &cn.serve {
+            Some(sv) => sv.clone(),
+            None => { // the old request path (`fscore=0`) doesn't record how a file was opened: any open one counts
+                if ro && !cn.rdonly && cn.files.iter().flatten().any(|f| !f.dir) { return -16; }
+                cn.rdonly = ro;
+                drop(g);
+                vfs_server::set_mount_rdonly_by_port(port, ro);
+                return 0;
+            }
+        }
+    };
+    if ro { if let Err(e) = sv.prepare_ro() { return e.neg() as isize; } } else { sv.set_ro(false); }
+    vfs_server::set_mount_rdonly_by_port(port, ro);
     0
 }
 
