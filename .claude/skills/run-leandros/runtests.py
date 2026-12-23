@@ -2265,7 +2265,7 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("farun", "mm.farun=1 mm.faadapt=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
@@ -2302,6 +2302,8 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
+    if "farun" in suites and "mm.farun" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1") if x)
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same
