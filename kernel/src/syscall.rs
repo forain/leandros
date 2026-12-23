@@ -6750,7 +6750,15 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             match cas(w, marked) { Ok(true) => {}, Ok(false) => continue, Err(e) => return e }
             // It died with waiters: one of them, or we, get the lock from it
             // (Linux: exit_pi_state_list). Without any it is ESRCH.
-            if !queued && !sched::futex_pi_queued(uaddr, private, ktid) { return -3; }
+            // The word is looked at again after the queue: a waiter may have got the lock and left the queue
+            // since the exchange above, and then the word names it.
+            if !queued && !sched::futex_pi_queued(uaddr, private, ktid) {
+                match ua::load_user_u32(uaddr) {
+                    None => return -14,
+                    Some(v) if v == marked => return -3,
+                    Some(_) => continue,
+                }
+            }
             let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
             match take(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
