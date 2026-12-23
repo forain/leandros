@@ -73,6 +73,8 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
     {
         let mut t = vm.vcpus.lock();
         if t[id].as_ref().map_or(false, |w| w.strong_count() > 0) { return -17; } // EEXIST
+        // Linux kvm_arch_vcpu_precreate: EBUSY once the vGIC is initialised, its tables are sized for the vCPUs there were.
+        if vm.vgic.lock().as_ref().map_or(false, |g| g.inited) { return -16; }
         // `enable_mte` holds this lock while it checks for vCPUs: pick up the final `mte` here.
         if let Some(hw) = v.arch.lock().hw_mut() { hw.mte.en = vm.mte() as u64; }
         t[id] = Some(Arc::downgrade(&v));

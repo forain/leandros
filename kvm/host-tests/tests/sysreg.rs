@@ -285,3 +285,39 @@ fn mte_regs_are_listed_only_with_the_cap_and_round_trip() {
         assert!(get_one(&hw, r).is_err());
     }
 }
+
+#[test]
+fn host_owned_registers_are_undefined() {
+    let mut h = hw();
+    for (op0, op1, crn, crm, op2) in [
+        (3, 0, 5, 3, 1), (3, 0, 5, 4, 1),   // ERRSELR_EL1, ERXCTLR_EL1 (HCR_EL2.TERR)
+        (3, 0, 10, 4, 0),                   // LORSA_EL1 (TLOR)
+        (3, 0, 2, 1, 0), (3, 0, 2, 3, 1),   // APIAKeyLo_EL1, APGAKeyHi_EL1 (APK = 0)
+        (2, 1, 0, 1, 0),                    // TRCPRGCTLR (CPTR_EL2.TTA)
+        (3, 3, 13, 2, 0),                   // AMCR_EL0 (CPTR_EL2.TAM)
+        (3, 0, 9, 9, 0), (3, 0, 1, 2, 1),   // PMSCR_EL1 (TPMS), TRFCR_EL1 (TTRF)
+    ] {
+        for read in [false, true] {
+            let pc = h.pc;
+            assert_eq!(trap(&mut h, iss(op0, op1, crn, crm, op2, 1, read)), TrapResult::Undef, "S{op0}_{op1}_C{crn}_C{crm}_{op2}");
+            assert_eq!(h.pc, pc);
+        }
+    }
+    use kvm::hw::*;
+    assert_eq!(GUEST_HCR & (HCR_TERR | HCR_TLOR), HCR_TERR | HCR_TLOR);
+    assert_eq!(GUEST_HCR & (HCR_API | HCR_APK), 0);
+    assert_eq!(field(match get_one(&h, sys::ID_AA64MMFR1_EL1) { Ok(Val::U64(v)) => v, x => panic!("{x:?}") }, 19, 16), 0, "LO");
+}
+
+/// switch.s cannot use the Rust constants: compare its `.equ` lines.
+#[test]
+fn switch_s_trap_constants_match() {
+    let asm = include_str!("../../../arch/aarch64/src/kvm/switch.s");
+    let equ = |n: &str| {
+        let l = asm.lines().find(|l| l.starts_with(&format!(".equ {n},"))).unwrap();
+        u64::from_str_radix(l.split(',').nth(1).unwrap().trim().trim_start_matches("0x"), 16).unwrap()
+    };
+    assert_eq!(equ("G_CPTR"), kvm::hw::GUEST_CPTR);
+    assert_eq!(equ("G_MDCR"), kvm::hw::GUEST_MDCR);
+    assert_eq!(equ("G_CNTHCTL"), kvm::hw::GUEST_CNTHCTL);
+}

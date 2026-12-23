@@ -14,7 +14,7 @@
 //! `Vcpu::boot` and kick.
 use super::*;
 use ::kvm::abi::exit::*;
-use ::kvm::esr::{self, Exit};
+use ::kvm::esr::{self, DataAbort, Exit, FaultClass, InstAbort};
 use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_VF, HCR_VI, HCR_VSE};
 use ::kvm::psci::{self, CpuState, PsciOut, PsciVm};
 use ::kvm::sysreg::{self, TrapResult};
@@ -169,6 +169,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
         }
+        // The guest queued more ITS commands than one pass runs: go on, with the vGIC lock dropped in between.
+        if vm.arch.its_more.load(Ordering::Relaxed) { its_pass(vm, v); continue; }
         // Dirty ring at its soft limit: userspace must harvest and KVM_RESET_DIRTY_RINGS (Linux
         // kvm_dirty_ring_check_request; it stays requested while the ring is still soft full).
         if v.ring.as_ref().map_or(false, |r| r.soft_full()) {
@@ -256,6 +258,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         // preemption cannot move the vCPU between the load and the entry. An abort
         // below still runs timer::save and vgic_leave, which undo both loads.
         let flags = kenv::irq_save();
+        vm.vcpu_ran_here(v.id, vttbr);
         vgic_enter(vm, v, hw);
         super::timer::load(hw, forced);
         v.guest_cpu.store(unsafe { kenv::cpu_id() }, Ordering::Relaxed);
@@ -292,6 +295,18 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             Flow::User(r) => return r,
         }
     }
+}
+
+/// One pass over the ITS command queue on behalf of the run loop.
+fn its_pass(vm: &Vm, v: &Vcpu) {
+    let kicks = {
+        let mut guard = vm.vgic.lock();
+        let Some(g) = guard.as_mut() else { return };
+        let more = g.its_step(&mut super::vgicdev::VmMem(vm, Some(v)));
+        vm.arch.its_more.store(more, Ordering::Relaxed);
+        g.take_kicks()
+    };
+    super::kick::kick_mask(vm, kicks & !(1u64 << v.id));
 }
 
 /// Publish the run loop's working copy of the vCPU state back into `Vcpu::arch`.
@@ -454,6 +469,13 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             }
             Flow::Resume
         }
+        Exit::DataAbort(DataAbort { dfsc: fsc, .. }) | Exit::InstAbort(InstAbort { ifsc: fsc, .. })
+            if esr::fault_class(fsc) != FaultClass::Stage2 => {
+            // Linux kvm_handle_guest_abort: an external abort belongs to the guest, other causes end the run.
+            if esr::fault_class(fsc) == FaultClass::Unsupported { return internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, raw.hpfar]); }
+            if esr::ec(raw.esr) == esr::EC_IABT_LOW { inject_pabt(hw, raw.far) } else { inject_dabt(hw, raw.far) }
+            Flow::Resume
+        }
         Exit::DataAbort(da) => {
             let (fw, fx) = ::kvm::esr::fault_access(&Exit::DataAbort(da));
             let s1 = if da.s1ptw { Some(da.dfsc & 0x3c == 0x04) } else { None };
@@ -475,7 +497,10 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             let vg = {
                 let mut guard = vm.vgic.lock();
                 match guard.as_mut() {
-                    Some(g) => if g.mmio_mem(v.id as usize, da.ipa, len, da.write, &mut val, &mut super::vgicdev::VmMem(vm, Some(v))) { Some(g.take_kicks()) } else { None },
+                    Some(g) => if g.mmio_mem(v.id as usize, da.ipa, len, da.write, &mut val, &mut super::vgicdev::VmMem(vm, Some(v))) {
+                        if g.its_queued() { vm.arch.its_more.store(true, Ordering::Relaxed); }
+                        Some(g.take_kicks())
+                    } else { None },
                     None => None,
                 }
             };
@@ -505,7 +530,9 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             // No memslot (or MMIO/read-only slot): the guest took a fetch from non-memory.
             Err(_) => { inject_pabt(hw, raw.far); Flow::Resume }
         },
-        Exit::Unknown { ec, iss } => internal_error(run, KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, &[ec as u64, iss as u64, raw.esr]),
+        // SVE, SME, PAuth, LD64B, ...: features the ID registers hide. Linux kvm_handle_unknown_ec: UNDEFINED in the
+        // guest.
+        Exit::Unknown { .. } => { inject_undef(hw); Flow::Resume }
     }
 }
 

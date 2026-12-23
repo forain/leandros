@@ -61,9 +61,23 @@ impl DeviceOps for ItsDev {
             let mut guard = self.vm.vgic.lock();
             let g = guard.as_mut().ok_or(ENODEV)?;
             g.its_attr_access(a.group, a.attr, &mut val, op == AttrOp::Set, &mut VmMem(&self.vm, None))?;
+            self.vm.arch.its_more.store(g.its_queued(), Ordering::Relaxed);
             g.take_kicks()
         };
         kick::kick_mask(&self.vm, kicks);
+        // As on Linux the queue is empty when the ioctl returns, unless a signal ends the work early: then the
+        // next KVM_RUN goes on with it.
+        while op == AttrOp::Set && self.vm.arch.its_more.load(Ordering::Relaxed) && !kenv::has_deliverable_signal() {
+            kenv::preempt_check();
+            let kicks = {
+                let mut guard = self.vm.vgic.lock();
+                let g = guard.as_mut().ok_or(ENODEV)?;
+                let more = g.its_step(&mut VmMem(&self.vm, None));
+                self.vm.arch.its_more.store(more, Ordering::Relaxed);
+                g.take_kicks()
+            };
+            kick::kick_mask(&self.vm, kicks);
+        }
         if op == AttrOp::Get && sz != 0 {
             let b = val.to_le_bytes();
             if unsafe { ua::copy_to_user(a.addr as usize, b.as_ptr(), sz) } != 0 { return Err(14); }
@@ -118,10 +132,6 @@ impl Dev {
 impl DeviceOps for Dev {
     fn attr(&mut self, op: AttrOp, a: &mut KvmDeviceAttr) -> Result<(), i32> {
         if op != AttrOp::Has && matches!(a.group, GRP_CPU_SYSREGS | GRP_CPU_REGS) { return self.cpu_iface(op, a); }
-        let n = self.vm.vcpus.lock().iter().filter(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)).count();
-        let mut guard = self.vm.vgic.lock();
-        let g = guard.as_mut().ok_or(ENODEV)?;
-        if op == AttrOp::Has { return g.attr_has(a.group, a.attr); }
         let sz = val_size(a.group, a.attr);
         let mut val = 0u64;
         if op == AttrOp::Set && sz != 0 {
@@ -129,6 +139,13 @@ impl DeviceOps for Dev {
             if unsafe { ua::copy_from_user(b.as_mut_ptr(), a.addr as usize, sz) } != 0 { return Err(14); }
             val = u64::from_le_bytes(b);
         }
+        // Held to the end: KVM_CREATE_VCPU checks `inited` under it, so no vCPU appears after INIT sized the vGIC.
+        let vcpus = self.vm.vcpus.lock();
+        // Highest id + 1, not the count: the vGIC indexes by vCPU id.
+        let n = vcpus.iter().rposition(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)).map_or(0, |i| i + 1);
+        let mut guard = self.vm.vgic.lock();
+        let g = guard.as_mut().ok_or(ENODEV)?;
+        if op == AttrOp::Has { return g.attr_has(a.group, a.attr); }
         if op == AttrOp::Set && a.group == GRP_CTRL && a.attr == CTRL_INIT {
             // QEMU creates every vCPU before INIT: size the redistributor table to them.
             g.set_nr_vcpus(n);
@@ -142,6 +159,8 @@ impl DeviceOps for Dev {
         if op == AttrOp::Set && g.version == Version::V2 && g.ready {
             if let Some(cpu) = g.cpu_base { map_gicv(&self.vm, cpu)?; }
         }
+        drop(guard);
+        drop(vcpus);
         if op == AttrOp::Get && sz != 0 {
             let b = val.to_le_bytes();
             if unsafe { ua::copy_to_user(a.addr as usize, b.as_ptr(), sz) } != 0 { return Err(14); }

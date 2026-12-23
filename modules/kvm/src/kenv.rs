@@ -194,6 +194,7 @@ pub mod a64 {
     pub unsafe fn tlbi_ipa(vttbr: u64, ipa: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 1, vttbr, ipa, 0) } }
     pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 2, vttbr, ipa, len) } }
     pub unsafe fn tlbi_vmid(vttbr: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 3, vttbr, 0, 0) } }
+    pub unsafe fn tlbi_local_vcpu(vttbr: u64) { unsafe { sys::kapi_kvm_a64_tlbi(owner(), 4, vttbr, 0, 0) } }
     pub fn bhb_init() -> ::kvm::bhb::Mitigation {
         let mut o = MaybeUninit::<::kvm::bhb::Mitigation>::uninit();
         unsafe { sys::kapi_kvm_a64_bhb_init(owner(), o.as_mut_ptr() as *mut u8); o.assume_init() }

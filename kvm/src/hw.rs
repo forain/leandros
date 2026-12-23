@@ -163,6 +163,12 @@ pub const HCR_TACR: u64 = 1 << 21;
 pub const HCR_TSW: u64 = 1 << 22;
 pub const HCR_RW: u64 = 1 << 31;
 pub const HCR_E2H: u64 = 1 << 34;
+/// HCR_EL2.TLOR: LORegion registers trap (they are not switched, and MMFR1.LO is hidden).
+pub const HCR_TLOR: u64 = 1 << 35;
+/// HCR_EL2.TERR: the RAS error record registers trap; they belong to the host (PFR0.RAS is hidden).
+pub const HCR_TERR: u64 = 1 << 36;
+/// HCR_EL2.API / APK set = pointer authentication does not trap. Left clear for a guest: it has no PAuth in its ID
+/// registers and the APxKey registers are the host's, not switched (Linux without KVM_ARM_VCPU_PTRAUTH).
 pub const HCR_APK: u64 = 1 << 40;
 /// HCR_EL2.ATA: allocation-tag access (FEAT_MTE2) for EL1/EL0; clear it and the MTE registers and tag
 /// instructions trap / are NOPs. Set only for a VM that enabled `KVM_CAP_ARM_MTE`.
@@ -172,12 +178,13 @@ pub const HCR_API: u64 = 1 << 41;
 /// Plan section 3 guest HCR_EL2 (TGE=0).
 pub const GUEST_HCR: u64 = HCR_VM | HCR_SWIO | HCR_FMO | HCR_IMO | HCR_AMO | HCR_FB | HCR_BSU_IS
     | HCR_TWI | HCR_TWE | HCR_TID3 | HCR_TSC | HCR_TIDCP | HCR_TACR | HCR_TSW
-    | HCR_RW | HCR_E2H | HCR_API | HCR_APK;
+    | HCR_RW | HCR_E2H | HCR_TLOR | HCR_TERR;
 
-/// MDCR_EL2: TPMCR|TPM|TDA|TDOSA|TDRA. HPMN (bits 4:0) is OR-ed in from the host value by switch.s.
-pub const GUEST_MDCR: u64 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11);
-/// CPTR_EL2 (E2H layout): FPEN=0b11 (no FP/SIMD trap), ZEN=0, TTA=0.
-pub const GUEST_CPTR: u64 = 0b11 << 20;
+/// MDCR_EL2: TPMCR|TPM|TDA|TDOSA|TDRA|TPMS|TTRF. HPMN (bits 4:0) is OR-ed in from the host value by switch.s.
+pub const GUEST_MDCR: u64 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 14) | (1 << 19);
+/// CPTR_EL2 (E2H layout): FPEN=0b11 (no FP/SIMD trap), ZEN=0, SMEN=0; TTA=1 and TAM=1: the trace unit and the
+/// activity monitors are the host's.
+pub const GUEST_CPTR: u64 = 0b11 << 20 | 1 << 28 | 1 << 30;
 /// CNTHCTL_EL2 (E2H layout): EL1PCTEN=1, EL1PTEN=0 (guest ptimer trapped).
 pub const GUEST_CNTHCTL: u64 = 1 << 10;
 
