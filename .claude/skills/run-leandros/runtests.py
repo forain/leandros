@@ -865,6 +865,7 @@ SUITES = {
     "podsmoke": ["host:podsmoketest.py"],
     "memfd": ["/bin/memfdtest"],
     "memfdbench": ["/bin/memfdbench"],
+    "tablebench": ["/bin/fdmaxtest tablebench"],  # timing, no gate: fork, unshare and exec with 20 and 10000 descriptors (null, sockets)
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
     "podbridge": ["host:podbridgetest.py"],
     # podman pause/unpause freeze and resume a container (needs LEANDROS_IMAGE_ARCHIVE image).
