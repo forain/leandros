@@ -168,25 +168,6 @@ fn opts(mut b: &[u8]) -> Vec<(u16, &[u8])> {
     v
 }
 
-/// Domain search list option (RFC 1035 labels, no compression).
-fn parse_domains(mut b: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    while !b.is_empty() {
-        let mut name = Vec::new();
-        loop {
-            let Some(&l) = b.first() else { return out };
-            let l = l as usize;
-            if l == 0 { b = &b[1..]; break; }
-            if l > 63 || 1 + l > b.len() { return out; }
-            if !name.is_empty() { name.push(b'.'); }
-            name.extend_from_slice(&b[1..1 + l]);
-            b = &b[1 + l..];
-        }
-        if !name.is_empty() { out.push(name); }
-    }
-    out
-}
-
 /// The client DUID in force: the one userland set through `/proc/sys/net/ipv6/dhcp6_duid`
 /// (`netctl duid` restores it from `/var/lib/dhcp6/duid` at boot), else a DUID-LL (type 3,
 /// hardware type 1) of the first NIC by name that has a MAC, stored so userland can persist it.
@@ -302,8 +283,12 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                     if status_bad { d.refused(now); return; }
                     if let Some((_, sid)) = o.iter().find(|x| x.0 == 2) { d.server = sid.to_vec(); }
                     for x in &o {
-                        if x.0 == 23 { d.dns = x.1.chunks_exact(16).map(|c| c.try_into().unwrap()).collect(); dns_changed = true; }
-                        if x.0 == 24 { d.dom = parse_domains(x.1); dns_changed = true; }
+                        if x.0 == 23 {
+                            d.dns = x.1.chunks_exact(16).map(|c| <[u8; 16]>::try_from(c).unwrap())
+                                .filter(|a| a[0] != 0xff && *a != [0; 16]).take(crate::ip6::DNS_MAX).collect();
+                            dns_changed = true;
+                        }
+                        if x.0 == 24 { d.dom = crate::rxcheck::domain_list(x.1, crate::ip6::DNS_MAX); dns_changed = true; }
                     }
                     if d.mode == MODE_FULL {
                         if ia_addrs.is_empty() { d.refused(now); return; }

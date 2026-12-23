@@ -3624,14 +3624,8 @@ fn rx_one(netif: drivers::netdev::Netif, buf: &mut [u8; 2048], pass_rx: &mut u64
                 let proto = buf[23];
                 let src_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[26..30]));
                 let dst_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[30..34]));
-                let mut src_port = None;
-                let mut dst_port = None;
-                if proto == 6 || proto == 17 {
-                    if len >= 38 {
-                        src_port = Some(u16::from_be_bytes([buf[34], buf[35]]));
-                        dst_port = Some(u16::from_be_bytes([buf[36], buf[37]]));
-                    }
-                }
+                let ports = rxcheck::l4_ports(&buf[..len]);
+                let (src_port, dst_port) = (ports.map(|p| p.0), ports.map(|p| p.1));
 
                 let mut engine = NFTABLES.lock();
                 let verdict = engine.evaluate(
@@ -3747,12 +3741,8 @@ impl smoltcp::phy::TxToken for TxToken {
                 let proto = buf[23];
                 let src_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[26..30]));
                 let dst_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[30..34]));
-                let mut src_port = None;
-                let mut dst_port = None;
-                if proto == 6 || proto == 17 {
-                    src_port = Some(u16::from_be_bytes([buf[34], buf[35]]));
-                    dst_port = Some(u16::from_be_bytes([buf[36], buf[37]]));
-                }
+                let ports = rxcheck::l4_ports(&buf);
+                let (src_port, dst_port) = (ports.map(|p| p.0), ports.map(|p| p.1));
 
                 let mut engine = NFTABLES.lock();
                 let verdict = engine.evaluate(
@@ -4002,6 +3992,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
 mod listen;
 mod sockfree;
 mod unixdg;
+mod rxcheck;
 pub mod rxpolicy;
 pub mod latestack;
 mod mcast;
@@ -4167,7 +4158,7 @@ fn apply_lease(nif: drivers::netdev::Netif, addr: smoltcp::wire::Ipv4Cidr,
         if let Some(ref mut s) = *stack {
             ip6::replace_v4(&mut s.interface, Some(IpCidr::new(IpAddress::Ipv4(addr.address()), addr.prefix_len())));
             if let Some(gateway) = router {
-                s.interface.routes_mut().add_default_ipv4_route(gateway).unwrap();
+                let _ = s.interface.routes_mut().add_default_ipv4_route(gateway);
             }
         }
     }

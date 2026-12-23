@@ -87,7 +87,7 @@ fn deliver(s: &mut Stack, frame: Vec<u8>) -> bool {
     // Teach the neighbor cache the peer's MAC so a SYN-ACK can leave at once.
     let mut arp = vec![0u8; 42];
     arp[0..6].copy_from_slice(&ME); arp[6..12].copy_from_slice(&PEER); arp[12..14].copy_from_slice(&[0x08, 0x06]);
-    arp[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+    arp[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]); // a request: a reply nobody asked for is not learned
     arp[22..28].copy_from_slice(&PEER); arp[28..32].copy_from_slice(&PEER_IP);
     arp[32..38].copy_from_slice(&ME); arp[38..42].copy_from_slice(&MY_IP);
     s.dev.rx.push_back(arp);
