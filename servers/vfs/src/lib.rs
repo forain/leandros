@@ -2779,7 +2779,8 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     // meanwhile.
     let (file, rec) = fd_ref_held(target, fd);
     let Some(kind) = file.kind() else { return Err(-2) };
-    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, wait);
+    let r = if flags & 0o20000000 != 0 { tmpfile_in_fd(pid, flags, rm.mode, kind, &file, rec) }
+        else { reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, wait) };
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
         // (With the flags of now: `file` keeps those of a mount that is gone only until here.)
@@ -2788,8 +2789,65 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     r
 }
 
+/// O_TMPFILE through the link of a directory's descriptor `file`: an unnamed file in that directory.
+fn tmpfile_in_fd(pid: u32, flags: u32, mode: u32, kind: VnodeKind, file: &FileRef, rec: Option<MntRec>) -> Result<VnodeKind, i32> {
+    if flags & O_NOFOLLOW != 0 { return Err(-40); }
+    let VnodeKind::MountedFile { port, file_id } = kind else { return Err(-95) };
+    let Some(sv) = fscore::serve::get(port) else { return Err(-95) };
+    if rec_ro(rec, file) { return Err(-30); }
+    match sv.tmpfile_fid(&FSCORE_HOST, file_id as u64, flags as u64, mode, pid) {
+        v if v < 0 => Err(v as i32),
+        v => Ok(VnodeKind::MountedFile { port, file_id: v as u32 }),
+    }
+}
+
+/// Is the mount `rec` of `file` read-only? (Without a record: the mount of the file system itself.)
+fn rec_ro(rec: Option<MntRec>, file: &FileRef) -> bool {
+    match rec { Some(m) => mnt_rec_flags(m) & mnt::MNT_RDONLY != 0, None => file.e.as_ref().map_or(false, desc_mnt_ro) }
+}
+
+/// access(2) of the file that descriptor `fd` has (R_OK 4, W_OK 2, X_OK 1), with the real or effective (`eaccess`) ids.
+pub fn fd_access(pid: u32, fd: usize, amode: u32, eaccess: bool) -> isize {
+    let (file, rec) = fd_ref_held(pid, fd);
+    let Some(kind) = file.kind() else { return -2 };
+    if amode & 7 == 0 { return 0; }
+    let mut st = [0u8; STAT_SIZE];
+    let r = reply_val(&handle_fstat_inner(kind, st.as_mut_ptr() as usize, &mut None));
+    if r < 0 { return r as isize; }
+    let mode = read_stat_mode(st.as_ptr() as usize);
+    if amode & 1 != 0 && mode & 0o170000 == 0o100000 && fd_on_noexec_mount(&file) { return -13; }
+    let r = match kind {
+        VnodeKind::MountedFile { port, file_id } => match fscore::serve::get(port) {
+            Some(sv) => sv.access_fid(&FSCORE_HOST, file_id as u64, amode, eaccess, pid) as isize,
+            None => -2,
+        },
+        VnodeKind::TmpFile { idx, .. } => {
+            let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
+            tmp_access(&cred, &TMP_FILES.lock(), idx, amode) as isize
+        },
+        _ => {
+            let (uid, gid) = read_stat_owner(st.as_ptr() as usize);
+            let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
+            let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
+            if xattr::access_check(&meta, &cred, None, amode & 4 != 0, amode & 2 != 0, amode & 1 != 0) { 0 } else { -13 }
+        }
+    };
+    if r == 0 && amode & 2 != 0 && rec_ro(rec, &file) && matches!(mode & 0o170000, 0o100000 | 0o040000 | 0o120000) { return -30; }
+    r
+}
+
+/// access(2) of entry `idx` of the pool.
+fn tmp_access(cred: &xattr::Cred, tmp: &TmpPool, idx: usize, amode: u32) -> i32 {
+    let owner = tmp_owner(tmp, idx);
+    if amode == 0 { return 0; } // F_OK: existence only
+    let (e, xa) = (&tmp[owner], tmp.xattr(owner));
+    let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
+    let ok = xattr::access_check(&tmp_meta(e), cred, acl, amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
+    if ok { 0 } else { -13 } // EACCES
+}
+
 /// [`fd_ref_mnt`] with a reference to a file in any case: the table may be another process's.
-fn fd_ref_held(pid: u32, fd: usize) -> (FileRef, Option<MntRec>) {
+pub fn fd_ref_held(pid: u32, fd: usize) -> (FileRef, Option<MntRec>) {
     let mut tbls = TblSlot::new();
     match find_tbl(sched::tgid_of(pid), &mut tbls) {
         Some(t) if t.fds.used(fd) => (FileRef::new(t.fds[fd], true).with_desc(), ofd::mnt_rec(t.fds[fd].ofd)),
@@ -2859,10 +2917,8 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
     if flags & (O_NOFOLLOW | O_PATH) == O_NOFOLLOW { return Err(-40); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
     // namespace remount) is EROFS, as for a path open through that mount.
-    // (Without a record: the mount of the file system itself.)
-    let ro = || match rec { Some(m) => mnt_rec_flags(m) & mnt::MNT_RDONLY != 0, None => file.e.as_ref().map_or(false, desc_mnt_ro) };
     if matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. })
-        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && ro() && !kind_is_special(kind) { return Err(-30); }
+        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && rec_ro(rec, file) && !kind_is_special(kind) { return Err(-30); }
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             // Never truncate another file.
@@ -7492,7 +7548,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             // The mount of the path: the new description remembers it (`OpenMnt`), so a
             // later fchmod/fchown/futimens can answer EROFS on a read-only one.
             let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
-            let mut on = OpenMnt { cx, path_ptr: arg(msg,0) as usize, reopened: None };
+            let mut on = OpenMnt { cx, path_ptr: arg(msg,0) as usize, reopened: None, mode: 0 };
             handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut on)
         }
         VFS_READ         => handle_read(caller_pid, arg(msg,0) as usize,
@@ -7568,7 +7624,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_READLINK         => handle_readlink(arg(msg,0) as usize, arg(msg,1) as usize,
                                                 arg(msg,2) as usize),
-        VFS_LINK             => handle_link(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
+        VFS_LINK             => handle_link(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, arg(msg,2) as usize, arg(msg,3), h),
         VFS_LSTAT            => { let r = stat_common(arg(msg,0) as usize, arg(msg,1) as usize, false); if reply_val(&r) >= 0 { bindpin_orphan_nlink(arg(msg,0) as usize, arg(msg,1) as usize); } r }
         VFS_SETXATTR | VFS_LSETXATTR
                              => handle_setxattr(caller_pid, msg.tag, arg(msg,0) as usize,
@@ -11960,7 +12016,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
     // Since lane memfs2 a directory on a fscore-served mount (memfs) creates it generically (`Serve::open_tmpfile`).
     if flags & 0o20200000 == 0o20200000 {
         let d = strip_trailing_slash(&pbuf[..plen]);
-        let served = tmpfs_path(d).is_none() && find_mount_port(d).is_some_and(|p| fscore::serve::get(p).is_some());
+        rm.mode = mode;
+        let served = proc_self_fd_number(d).is_some() || tmpfs_path(d).is_none() && find_mount_port(d).is_some_and(|p| fscore::serve::get(p).is_some());
         if !served { return err_reply(-95); }
     }
     let flags = if flags & O_PATH != 0 {
@@ -19268,7 +19325,16 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
 /// that to fall back to a copy. Directory sources are EPERM (Linux reserves
 /// directory hard links for the filesystem's own "." and ".." and refuses them
 /// to userspace, because a directory cycle has no safe unwind).
-fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize) -> Message {
+/// `src`: the descriptor (+ 1) whose file is linked; `old_ptr` is the name it had. `bare`: the call gave only the number.
+fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize, src: usize, bare: u64, h: Held) -> Message {
+    let mut pool = None;
+    let held = if src == 0 { None } else {
+        match entry_copy(pid, src - 1, h).map(|e| e.kind) {
+            Some(VnodeKind::MountedFile { port, file_id }) => Some((port, file_id)),
+            Some(VnodeKind::TmpFile { idx, .. }) => { pool = Some(idx); None }
+            _ => return err_reply(-2),
+        }
+    };
     let (obuf, olen) = match read_cstr_raw(old_ptr) { Some(r) => r, None => return err_reply(-14) };
     let (nbuf, nlen) = match read_cstr_raw(new_ptr) { Some(r) => r, None => return err_reply(-14) };
     let (oraw, nraw) = (&obuf[..olen], &nbuf[..nlen]);
@@ -19283,6 +19349,8 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize) -> Message {
             if tmp[src].is_dir { return err_reply(-1); } // EPERM
             if let Err(e) = tmp_create_gate(&tmp, new, &cred) { return err_reply(e); }
             let owner = tmp_owner(&tmp, src);
+            // Another file has that name by now.
+            if pool.map_or(false, |i| tmp_owner(&tmp, i) != owner) { return err_reply(-2); }
             let may_rw = tmp_may(&tmp, src, &cred, xattr::MAY_READ | xattr::MAY_WRITE);
             if xattr::hardlink_denied_c(&tmp_meta(&tmp[owner]), &cred, may_rw) {
                 return err_reply(-1); // EPERM — protected_hardlinks
@@ -19310,12 +19378,15 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize) -> Message {
         }
         (None, None) => {
             // Both outside tmpfs: legal only if one mount owns both.
+            if pool.is_some() { return err_reply(-2); }
             match (find_mount_port(oraw), find_mount_port(nraw)) {
-                (Some(a), Some(b)) if a == b => {
+                (Some(a), Some(b)) if a == b && held.map_or(true, |s| s.0 == a) => {
                     let mut proxy = Message::empty();
                     proxy.tag = VFS_LINK;
                     proxy.data[0..8].copy_from_slice(&(old_ptr as u64).to_le_bytes());
                     proxy.data[8..16].copy_from_slice(&(new_ptr as u64).to_le_bytes());
+                    proxy.data[16..24].copy_from_slice(&held.map_or(0, |s| s.1 as u64 + 1).to_le_bytes());
+                    proxy.data[24..32].copy_from_slice(&bare.to_le_bytes());
                     call_port(a, proxy)
                 }
                 (Some(_), Some(_)) => err_reply(-18), // EXDEV
@@ -19430,9 +19501,11 @@ struct OpenMnt {
     path_ptr: usize,
     /// The file came from another descriptor: the mount of that one. The new description keeps it.
     reopened: Option<Option<MntRec>>,
+    /// The mode of a file the open makes.
+    mode: u32,
 }
 impl OpenMnt {
-    const fn none() -> OpenMnt { OpenMnt { cx: None, path_ptr: 0, reopened: None } }
+    const fn none() -> OpenMnt { OpenMnt { cx: None, path_ptr: 0, reopened: None, mode: 0 } }
 
     /// The mount to record for the opened file `kind`, before it gets a descriptor.
     fn record(&self, kind: VnodeKind, flags: u32) -> Option<MntRec> {
@@ -20360,14 +20433,7 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
         // kernel's stat-based fallback answers, exactly as before VFS_ACCESS
         // existed. A genuinely missing file still ends up ENOENT there.
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-38) };
-        let owner = tmp_owner(&tmp, idx);
-        if amode == 0 { return ok_reply(); } // F_OK: existence only
-        let (e, xa) = (&tmp[owner], tmp.xattr(owner));
-        let meta = tmp_meta(e);
-        let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
-        let ok = xattr::access_check(&meta, &cred, acl,
-                                     amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
-        return if ok { ok_reply() } else { err_reply(-13) }; // EACCES
+        return match tmp_access(&cred, &tmp, idx, amode) { 0 => ok_reply(), e => err_reply(e) };
     }
     // Synthesized block device nodes live under the root mount's prefix but
     // not on it: answer from the mode stat reports (see blockdev_meta).

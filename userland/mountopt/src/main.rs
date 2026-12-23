@@ -31,6 +31,14 @@ extern "C" {
     fn unlockpt(fd: c_int) -> c_int;
     fn syscall(n: c_long, ...) -> c_long;
     fn dup2(old: c_int, new: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn access(p: *const c_char, mode: c_int) -> c_int;
+    fn chmod(p: *const c_char, mode: c_uint) -> c_int;
+    fn truncate(p: *const c_char, len: i64) -> c_int;
+    fn utimensat(dir: c_int, p: *const c_char, ts: *const i64, flags: c_int) -> c_int;
+    fn linkat(od: c_int, op: *const c_char, nd: c_int, np: *const c_char, flags: c_int) -> c_int;
+    fn execve(p: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+    fn _exit(code: c_int) -> !;
     fn name_to_handle_at(dir: c_int, p: *const c_char, h: *mut u32, mnt: *mut c_int, flags: c_int) -> c_int;
     fn open_by_handle_at(mnt: c_int, h: *mut u32, flags: c_int) -> c_int;
     fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
@@ -826,6 +834,85 @@ fn detached_flags(t: &mut T) {
     um(&a);
 }
 
+/// The calls through /proc/self/fd/N act on the file of the descriptor while its name goes back and forth between two files.
+fn by_link(t: &mut T) {
+    let a = d("a");
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let (f, g, x) = (format!("{a}/f"), format!("{a}/g"), format!("{a}/x"));
+    let put = |p: &str, s: &str, m: u32| fs::write(p, s).is_ok() && fs::set_permissions(p, fs::Permissions::from_mode(m)).is_ok();
+    let ok = put(&f, "#!/bin/sh\nexit 7\n", 0o644) && put(&g, "#!/bin/sh\nexit 9\n", 0o755);
+    let (Ok(h), Ok(o)) = (fs::File::open(&f), fs::File::open(&g)) else { return t.check("mo_link_files", false, r) };
+    t.check("mo_link_files", r == 0 && ok, r);
+    let ino = |f: &fs::File| f.metadata().map_or(0, |m| m.ino());
+    // (A number that an exec keeps.)
+    let num = h.as_raw_fd() + 40;
+    unsafe { dup2(h.as_raw_fd(), num); }
+    let link = format!("/proc/self/fd/{num}");
+    let l = cs(&link);
+    let new = cs(&format!("{a}/new"));
+    let swap = || { let _ = fs::rename(&f, &x); let _ = fs::rename(&g, &f); let _ = fs::rename(&x, &g); };
+    let len = o.metadata().map_or(0, |m| m.len());
+    let mut bad = [0u32; 6];
+    beside(swap, || {
+        bad[0] += (fs::metadata(&link).map_or(0, |m| m.ino()) != ino(&h)) as u32;
+        bad[1] += (unsafe { access(l.as_ptr(), 1) } == 0) as u32;
+        bad[2] += (unsafe { chmod(l.as_ptr(), 0o604) } != 0) as u32;
+        bad[3] += (unsafe { truncate(l.as_ptr(), 5) } != 0) as u32;
+        bad[4] += (unsafe { utimensat(-100, l.as_ptr(), [1i64, 0, 1, 0].as_ptr(), 0) } != 0) as u32;
+        if unsafe { linkat(-100, l.as_ptr(), -100, new.as_ptr(), 0x400) } == 0 {
+            bad[5] += (fs::metadata(format!("{a}/new")).map_or(0, |m| m.ino()) != ino(&h)) as u32;
+            let _ = fs::remove_file(format!("{a}/new"));
+        }
+    });
+    for (n, b) in ["stat", "access", "chmod", "truncate", "utimens", "link"].iter().zip(bad) { t.check(&format!("mo_link_{n}"), b == 0, b); }
+    let m = |f: &fs::File| f.metadata().map(|m| (m.mode() & 0o7777, m.len(), m.mtime())).unwrap_or((0, 0, 0));
+    t.check("mo_link_own_file", m(&h) == (0o604, 5, 1), m(&h));
+    t.check("mo_link_other_file", { let o = m(&o); o.0 == 0o755 && o.1 == len && o.2 != 1 }, m(&o));
+    // Programs: the script of the descriptor, by either call.
+    let ok = { use std::io::Write; fs::OpenOptions::new().write(true).open(&link).and_then(|mut w| w.write_all(b"#!/bin/sh\nexit 7\n")).is_ok() } && unsafe { chmod(l.as_ptr(), 0o755) } == 0;
+    let run = |at: bool| {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            let (argv, envp) = ([l.as_ptr(), std::ptr::null()], [std::ptr::null()]);
+            unsafe { if at { syscall(SYS_EXECVEAT, num, l.as_ptr().add(link.len()), argv.as_ptr(), envp.as_ptr(), 0x1000); } else { execve(l.as_ptr(), argv.as_ptr(), envp.as_ptr()); } _exit(100) }
+        }
+        let mut st = -1;
+        if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+        st >> 8
+    };
+    let mut codes = [0u32; 3];
+    // (Not `beside`: a fork from a program with threads, and fewer rounds.)
+    let sw = unsafe { fork() };
+    if sw == 0 { loop { swap(); } }
+    for i in 0..100 { match run(i % 2 == 0) { 7 => codes[0] += 1, 9 => codes[1] += 1, _ => codes[2] += 1 } }
+    if sw > 0 { unsafe { kill(sw, 9); waitpid(sw, std::ptr::null_mut(), 0); } }
+    t.check("mo_link_exec", ok && codes == [100, 0, 0], (ok, codes));
+    // Directories: another one has the old name.
+    let (p, q) = (format!("{a}/p"), format!("{a}/q"));
+    let _ = fs::create_dir(&p);
+    if let Ok(dir) = fs::File::open(&p) {
+        let ok = fs::rename(&p, &q).is_ok() && fs::create_dir(&p).is_ok() && fs::write(format!("{q}/in"), "x").is_ok();
+        let link = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let cwd = std::env::current_dir();
+        let e = std::env::set_current_dir(&link).err().map(errno_of);
+        let there = (fs::metadata(".").map_or(0, |m| m.ino()), fs::metadata("in").is_ok());
+        if let Ok(c) = cwd { let _ = std::env::set_current_dir(c); }
+        t.check("mo_link_chdir", ok && e.is_none() && there == (ino(&dir), true), (ok, e, there));
+        // A file without a name takes the group of a set-group-ID directory.
+        let own = std::os::unix::fs::chown(&q, None, Some(1)).and_then(|_| fs::set_permissions(&q, fs::Permissions::from_mode(0o2755)));
+        let r = fs::OpenOptions::new().read(true).write(true).custom_flags(0o20000000 | fs_o_directory()).open(&link);
+        let g = r.as_ref().ok().and_then(|f| f.metadata().ok()).map(|m| m.gid());
+        t.check("mo_link_unnamed", g == Some(if own.is_ok() { 1 } else { 0 }), (g, r.err()));
+    } else { t.check("mo_link_chdir", false, ()); }
+    unsafe { close(num); }
+    drop((h, o));
+    um(&a);
+}
+#[cfg(target_arch = "aarch64")] const SYS_EXECVEAT: c_long = 281;
+#[cfg(not(target_arch = "aarch64"))] const SYS_EXECVEAT: c_long = 322;
+#[cfg(target_arch = "aarch64")] fn fs_o_directory() -> i32 { 0o40000 }
+#[cfg(not(target_arch = "aarch64"))] fn fs_o_directory() -> i32 { 0o200000 }
+
 /// A name with a mount on it cannot be removed or renamed, whatever leads to its directory, and nothing happens to what is mounted.
 fn busy_names(t: &mut T) {
     let (a, c) = (d("a"), d("c"));
@@ -1063,6 +1150,7 @@ fn main() {
     switched(&mut t);
     detached(&mut t);
     detached_flags(&mut t);
+    by_link(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

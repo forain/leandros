@@ -280,7 +280,9 @@ impl Files {
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
-struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
+struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32,
+    /// Who opened it: fsuid and fsgid.
+    by: (u32, u32) }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -1203,7 +1205,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino) }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: (cx.fsuid, cx.fsgid) }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
@@ -1219,6 +1221,39 @@ impl Serve {
         if !self.lets_in(lc.cred()) { return Some(erv(EACCES)); }
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
+    }
+    /// access(2) of a file the walk or a descriptor led to.
+    fn access_node(&self, n: &Node, want: u32, c: &xattr::Cred, cx: &Cx) -> R<()> {
+        let k = n.v.attr.kind();
+        if want & 2 != 0 && self.is_ro() && matches!(k, S_IFREG | S_IFDIR | S_IFLNK) { return Err(EROFS); }
+        // X_OK on a non-directory needs at least one x bit whoever asks and whatever
+        // does the permission checking (Linux generic_permission / path_noexec).
+        if want & 1 != 0 && k != S_IFDIR && n.v.attr.mode & 0o111 == 0 { return Err(EACCES); }
+        if want != 0 && !self.mayf(c, &n.v, want as u8) { return Err(EACCES); }
+        // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
+        if want != 0 && self.noperm { self.fs.remote_access(Ino(n.ino), want, cx)?; }
+        Ok(())
+    }
+    /// access(2) of open file `fid` for `pid`, with its real or effective (`eaccess`) ids: 0 or -errno.
+    pub fn access_fid(&self, host: &dyn Host, fid: u64, want: u32, eaccess: bool, pid: u32) -> i64 {
+        let Some((ino, ..)) = self.file_info(fid) else { return erv(EBADF) };
+        if !self.lets_in(&host.cred(pid)) { return erv(EACCES); }
+        let c = if eaccess { host.cred(pid) } else { host.real_cred(pid) };
+        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return e.neg() };
+        match self.access_node(&Node { ino, v }, want & 7, &c, &mkcx(pid, &c)) { Ok(()) => 0, Err(e) => erv(e) }
+    }
+    /// `O_TMPFILE` in the directory behind open file `fid`: the new open file or -errno.
+    pub fn tmpfile_fid(&self, host: &dyn Host, fid: u64, flags: u64, mode: u32, pid: u32) -> i64 {
+        let Some((ino, mut path)) = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.path.clone())) else { return erv(EBADF) };
+        self.fix_path(&mut path);
+        let c = host.cred(pid);
+        if !self.lets_in(&c) { return erv(EACCES); }
+        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return e.neg() };
+        match self.tmpfile_in(|| Ok(Node { ino, v }), path, flags, mode, &c, &mkcx(pid, &c)) {
+            Ok(v) => v,
+            Err(Wr::E(e)) => erv(e),
+            Err(_) => erv(ENOENT),
+        }
     }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
     pub fn truncate_fid(&self, host: &dyn Host, fid: u64, pid: u32) -> i64 {
@@ -1653,18 +1688,7 @@ impl Serve {
                 // access()/faccessat() without AT_EACCESS (arg 2 == 0) uses the REAL ids for the whole walk.
                 let (c, cx) = if a(2) != 0 { (c, cx) } else { let rc = host.real_cred(caller); let rx = mkcx(caller, &rc); (rc, rx) };
                 match self.walk(host, self.rl(full), full, true, &c, &cx) {
-                    Ok(n) => {
-                        let want = a(1) as u32 & 7;
-                        let k = n.v.attr.kind();
-                        if want & 2 != 0 && self.is_ro() && matches!(k, S_IFREG | S_IFDIR | S_IFLNK) { return er(EROFS); }
-                        // X_OK on a non-directory needs at least one x bit whoever asks and whatever
-                        // does the permission checking (Linux generic_permission / path_noexec).
-                        if want & 1 != 0 && k != S_IFDIR && n.v.attr.mode & 0o111 == 0 { return er(EACCES); }
-                        if want != 0 && !self.mayf(&c, &n.v, want as u8) { return er(EACCES); }
-                        // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
-                        if want != 0 && self.noperm { if let Err(e) = self.fs.remote_access(Ino(n.ino), want, &cx) { return er(e); } }
-                        reply(0)
-                    }
+                    Ok(n) => match self.access_node(&n, a(1) as u32 & 7, &c, &cx) { Ok(()) => reply(0), Err(e) => er(e) },
                     Err(r) => self.wr(host, r),
                 }
             }
@@ -2019,7 +2043,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino) };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: { let cx = lc.cx(); (cx.fsuid, cx.fsgid) } };
        
        
         match self.add_file(f) {

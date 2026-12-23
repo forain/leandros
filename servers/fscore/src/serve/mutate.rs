@@ -239,9 +239,26 @@ impl Serve {
             })(),
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
-                let tmpf = self.tmpfile_src(of);
-                let src = match &tmpf {
-                    Some((ino, _)) => { let ino = *ino; Node { ino, v: self.iview(host, ino, None, None)? } }
+                // a(2): the open file (+ 1) that is linked, whatever `of` leads to by now. a(3): named by the number alone
+                // (AT_EMPTY_PATH), which is for who opened it, or with CAP_DAC_READ_SEARCH.
+                let held = match a(2) {
+                    0 => None,
+                    f => {
+                        let (ino, p, by) = self.files.lock(f - 1).get(f as usize - 1).and_then(|f| f.as_ref()).map(|f| (f.ino, f.path.clone(), f.by)).ok_or(Wr::E(EBADF))?;
+                        if a(3) != 0 && by != (c.euid, c.egid) && c.caps >> xattr::CAP_DAC_READ_SEARCH & 1 == 0 { return Err(Wr::E(ENOENT)); }
+                        Some((ino, p))
+                    }
+                };
+                let is_tmp = |ino: u64, p: &[u8]| p.ends_with(alloc::format!("/#tmpfile:{ino}").as_bytes());
+                let tmpf = match &held { Some((ino, p)) => held.clone().filter(|_| is_tmp(*ino, p)), None => self.tmpfile_src(of) };
+                let src = match tmpf.as_ref().or(held.as_ref()) {
+                    Some((ino, _)) => {
+                        let ino = *ino;
+                        let n = Node { ino, v: self.iview(host, ino, None, None)? };
+                        // Its last name is gone.
+                        if tmpf.is_none() && n.v.attr.nlink == 0 { return Err(Wr::E(ENOENT)); }
+                        n
+                    }
                     None => self.walk(host, rel(self.pfx(), of), of, false, c, cx)?,
                 };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
@@ -492,28 +509,28 @@ impl Serve {
     /// the open-file table as `<dir>/#tmpfile:<ino>`; `linkat` of that descriptor (AT_EMPTY_PATH or
     /// /proc/self/fd/N) names it (`VFS_LINK` below).
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let flags = arg(msg, 1);
-        let r: Result<i64, Wr> = (|| {
-            if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
-            let Some(_ch) = self.changing() else { return Err(Wr::E(EROFS)) };
-            if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
-            let d = self.walk(host, rel(self.pfx(), full), full, true, c, cx)?;
-            if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-            self.dir_wx(c, &d)?;
-            let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, arg(msg, 2) as u32, cx)?;
-            let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
-            let (fh, ofl) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
-            let mut path = full.to_vec();
-            while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
-            if path.last() != Some(&b'/') { path.push(b'/'); }
-            path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0 };
-            match self.add_file(f) {
-                Some(slot) => Ok(slot as i64),
-                None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
-            }
-        })();
+        let r = self.tmpfile_in(|| self.walk(host, rel(self.pfx(), full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
+    }
+    /// The same in the directory `dir`, which is called `path`.
+    pub(super) fn tmpfile_in(&self, dir: impl FnOnce() -> Result<Node, Wr>, mut path: Vec<u8>, flags: u64, mode: u32, c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
+        if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
+        let Some(_ch) = self.changing() else { return Err(Wr::E(EROFS)) };
+        if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
+        let d = dir()?;
+        if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
+        self.dir_wx(c, &d)?;
+        let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, mode, cx)?;
+        let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
+        let (fh, ofl) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
+        while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
+        if path.last() != Some(&b'/') { path.push(b'/'); }
+        path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
+        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: (cx.fsuid, cx.fsgid) };
+        match self.add_file(f) {
+            Some(slot) => Ok(slot as i64),
+            None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
+        }
     }
 
     /// A fresh open of the unnamed inode `ino` (named by its descriptor's `<dir>/#tmpfile:<ino>` path).
@@ -525,7 +542,7 @@ impl Serve {
             let _ch = if acc != 0 { Some(self.changing().ok_or(Wr::E(EROFS))?) } else { None };
             let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
             let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
-            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino) }) {
+            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: (cx.fsuid, cx.fsgid) }) {
                 Some(slot) => Ok(slot as i64),
                 None => { self.fs.release(Ino(ino), fh); Err(Wr::E(Errno(24))) }
             }
@@ -567,7 +584,7 @@ impl Serve {
                 Some(h) => h,
                 None => self.fs.open(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), cx)?,
             };
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0) };
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: (cx.fsuid, cx.fsgid) };
             match self.add_file(f) {
                 Some(slot) => Ok(Some(slot as i64)),
                 None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }

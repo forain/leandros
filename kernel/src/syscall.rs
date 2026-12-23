@@ -6891,7 +6891,10 @@ impl ExecProbe {
             if p.honoured { return Err(-13); }
             let kp = KPath::resolved(path.as_bytes());
             let mut pst = [0u8; STAT_SIZE];
-            let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
+            let m = match proc_own_file_fd(path.as_bytes()) {
+                Some(h) => make_vfs_msg(vfs::VFS_FSTAT, &[h as u64, pst.as_mut_ptr() as u64]),
+                None => make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]),
+            };
             let r = vfs_reply_val(&vfs::handle(&m, pid));
             if r < 0 { return Err(errno(r)); }
             if stat_ident(&pst).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
@@ -6907,6 +6910,22 @@ impl ExecProbe {
         if fd < 0 { return Err(errno(fd)); }
         p.fd = fd as usize;
         p.load(fallback_ident)
+    }
+    /// The path of the held file: to show, not to open.
+    fn name(&self) -> KPath {
+        let host = held_host_path(self).unwrap_or_else(|| b"/".to_vec());
+        let at = FdPlace { fd: usize::MAX, kind: vfs::vfs_get_node_kind(self.key, self.fd), host: None, mnt: vfs::fd_mnt_rec(self.key, self.fd) };
+        let mns = sched::current_mntns();
+        if mns != 0 {
+            if let Ok(o) = vfs::outside_object(&host, Some(vfs::read_stat_id(self.st.as_ptr() as usize))) {
+                let mut kp = KPath::raw(&o);
+                kp.set_outside(Some(&at), vfs::mnt::Outside::object(&o));
+                return kp;
+            }
+        }
+        let mut kp = KPath::raw(&host);
+        kp.set_via(at.via(mns, None));
+        kp
     }
     /// The rest of an open: a regular file, the one that `ident` describes if given; stat and the first bytes.
     fn load(self, ident: Option<(u64, u64, u32, u32, u32)>) -> Result<ExecProbe, isize> {
@@ -7300,7 +7319,7 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // execve follows a final /proc magic link like open does:
     // `execv("/proc/self/exe")` re-runs the binary itself (and fd/N of a
     // mounted file runs that file) instead of failing on the link.
-    let kpath = match follow_magic_final(kpath) { Ok(p) => p, Err(e) => return e };
+    let kpath = match follow_magic_final_open(kpath) { Ok(p) => p, Err(e) => return e };
     sys_execve_kp(kpath, (AT_FDCWD, path_ptr), argv_ptr, envp_ptr, false)
 }
 
@@ -7328,14 +7347,11 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         const F_GETFD: usize = 1;
         let cloexec = sys_fcntl(fd_handle(dirfd), F_GETFD, 0);
         if cloexec < 0 { return -9; } // EBADF
-        // A tmpfs inode (a memfd is nameless; its path may be a stale
-        // pool path) is exec'd through the VFS' by-identity route.
+        // An inode of tmpfs (a memfd is nameless; its path may be a stale
+        // pool path) or a mounted filesystem is exec'd through the VFS'
+        // by-identity route.
         let at = FdPlace::of(dirfd);
-        let by_id = match at.kind {
-            Some(vfs::VnodeKind::TmpFile { .. }) => true,
-            Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
-            _ => false,
-        };
+        let by_id = matches!(at.kind, Some(vfs::VnodeKind::TmpFile { .. } | vfs::VnodeKind::MountedFile { .. }));
         let kp = if by_id {
             let mut kp = KPath::raw(alloc::format!("/proc/self/fd/{}", dirfd).as_bytes());
             kp.set_via(at.unrecorded());
@@ -7357,7 +7373,7 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         if link { return -40; }
         return sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false);
     }
-    let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
+    let kp = match follow_magic_final_open(kp) { Ok(p) => p, Err(e) => return e };
     sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false)
 }
 
@@ -7414,8 +7430,21 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
 
 fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
     sched::prof::stamp(21);
-    let mut kpath = match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e };
     let pid = current_pid();
+    // The file of a descriptor is opened at once, by handle; its name is only what /proc/<pid>/exe shows.
+    let mut by_fd: Option<ExecProbe> = None;
+    let link = match proc_own_mounted_fd(kpath.bytes()) {
+        Some(fd) => alloc::format!("/proc/self/fd/{}", fd),
+        None => alloc::string::String::new(),
+    };
+    let own = !link.is_empty();
+    let mut kpath = if own {
+        match ExecProbe::open(&link, pid) {
+            Ok(p) => { let k = p.name(); by_fd = Some(p); k }
+            Err(0) => return -2,
+            Err(e) => return e,
+        }
+    } else { match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e } };
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
     // sweep: pin it now (dropped again on any early return).
     let mut memfd_ref = match proc_own_fd(kpath.bytes()) {
@@ -7449,12 +7478,17 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             Ok(s) => s,
             Err(_) => return -2,
         };
-        // Path search + ACLs, as the caller; the held inode is checked below.
-        { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
-        let mut p = match ExecProbe::open(cur, pid) {
-            Ok(p) => p,
-            Err(0) => break, // no such file: the initrd is asked below
-            Err(e) => return e,
+        let mut p = match by_fd.take() {
+            Some(p) => p,
+            None => {
+                // Path search + ACLs, as the caller; the held inode is checked below.
+                { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
+                match ExecProbe::open(cur, pid) {
+                    Ok(p) => p,
+                    Err(0) => break, // no such file: the initrd is asked below
+                    Err(e) => return e,
+                }
+            }
         };
         // The mount the held file is on (a file or directory symlink into one is not caught by the path).
         let (noexec, held_nosuid) = held_mount(&p, &kpath);
@@ -7479,7 +7513,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // chrooted caller must get the jail-relative form, or the interpreter
         // re-resolves "<root>/<root>/script" and fails with ENOENT.
         // A path outside the caller's tree has no name there: the one of the call then.
-        next.push(if depth > 0 || (kpath.in_own_tree() && kpath.below_root()) { jail_relative(kpath.ns_bytes()) } else {
+        // Nor by a name when a descriptor led to it: that may be another file's by the time the interpreter opens it.
+        next.push(if depth > 0 || (!own && kpath.in_own_tree() && kpath.below_root()) { jail_relative(kpath.ns_bytes()) } else {
             match script_name(at.0, at.1) { Ok(n) => n, Err(e) => return e }
         });
         // The previous level's interpreter name (head_args[0]) is the file we
@@ -7494,6 +7529,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         depth += 1;
     }
     let script = !head_args.is_empty();
+    // What is loaded was opened by its descriptor.
+    let own = own && !script;
 
     // The binary itself (or the script's interpreter) needs execute permission:
     // the path was checked before the open (a missing file still reports ENOENT,
@@ -7509,7 +7546,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
-    nosuid |= path_ignores_setid(&kpath);
+    nosuid |= !own && path_ignores_setid(&kpath);
     let exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
     let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
     if setid_uid0.is_some() || setid_gid0.is_some() {
@@ -7518,7 +7555,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             // check as the caller even when the open was honoured, and to be the inode the path names (else the image
             // runs without it).
             if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
-            if !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
+            if !own && !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
         }
     }
     // Linux `would_dump`: an image the caller may not read is not dumpable.
@@ -7602,7 +7639,14 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             eager_data = held_whole(p.key, p.fd);
             eager_ok = eager_data.is_some();
         } else {
-            let efd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
+            let efd = if own { -1 } else { open_kernel_path(path, 0 /* O_RDONLY */, 0) };
+            if own {
+                // Once more by the descriptor, if it still has that file.
+                match ExecProbe::open(&link, pid) {
+                    Ok(p) if Some(vfs::read_stat_id(p.st.as_ptr() as usize)) == exe_id => eager_data = held_whole(p.key, p.fd),
+                    _ => return -23, // ENFILE
+                }
+            }
             if efd >= 0 { eager_data = read_fd_whole(efd as usize); }
         }
     }
@@ -10411,7 +10455,7 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
     let pid = current_pid();
     let tg = sched::tgid_of(pid);
     let fd2 = match resolve_at_path(dirfd, path_ptr) {
-        Ok(p) => match follow_magic_final_open(p, flags) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
+        Ok(p) => match follow_magic_final_open(p) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
         Err(e) => e,
     };
     // The fast fd took the last slot: the general open fails EMFILE only because of it (no compare).
@@ -10457,7 +10501,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let flags = uflags;
     let path = if flags & OPEN_O_NOFOLLOW == 0 {
-        match follow_magic_final_open(path, flags) { Ok(p) => p, Err(e) => return e }
+        match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e }
     } else { path };
     vfs_open_resolved(path.ptr(), flags, mode)
 }
@@ -10543,28 +10587,27 @@ fn proc_own_anon_fd(ns_path: &[u8]) -> Option<usize> {
     Some(h)
 }
 
-/// `/proc/<own>/fd/N` naming a tmpfs inode (a regular file, or a mknod'ed
-/// device node, which is a tmpfs entry with a device type): the VFS handle.
-/// chmod/chown through the magic link act on the inode, as on Linux, even for
-/// an O_PATH descriptor (crun: openat(O_PATH|O_NOFOLLOW) of a fresh mknod'ed
-/// /dev/null, then fchmodat(procfd, "self/fd/N")). The VFS cannot resolve the
-/// /proc spelling as a path, so this goes through fchmod/fchown on the handle.
-/// `/proc/<own>/fd/N` naming an unlinked file of a mounted filesystem ("<path> (deleted)"): the VFS
-/// handle. stat describes the open inode, as on Linux; the dead path has nothing to resolve.
-fn proc_own_deleted_fd(ns_path: &[u8]) -> Option<usize> {
-    let (fd, below) = proc_own_fd(ns_path)?;
-    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
-    if !matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::MountedFile { .. })) { return None; }
-    let h = fd_handle(fd);
-    let host = fd_host_path(h)?;
-    if host.ends_with(b" (deleted)") { Some(h) } else { None }
-}
-
-fn proc_own_tmp_inode_fd(ns_path: &[u8]) -> Option<usize> {
+/// `/proc/<own>/fd/N` naming an inode of tmpfs or a mounted filesystem (a file, directory or
+/// device node, with or without a name) or a pty: the VFS handle. The calls through the magic
+/// link act on the inode, as on Linux, even for an O_PATH descriptor (crun:
+/// openat(O_PATH|O_NOFOLLOW) of a fresh mknod'ed /dev/null, then fchmodat(procfd, "self/fd/N")).
+/// So they go to the call's form for a descriptor, never by the file's name, which may be another
+/// file's by then.
+fn proc_own_file_fd(ns_path: &[u8]) -> Option<usize> {
     let (fd, below) = proc_own_fd(ns_path)?;
     if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
     match vfs::vfs_get_node_kind(current_pid(), fd) {
-        Some(vfs::VnodeKind::TmpFile { .. }) => Some(fd_handle(fd)),
+        Some(vfs::VnodeKind::TmpFile { .. } | vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::Pty { .. }) => Some(fd_handle(fd)),
+        _ => None,
+    }
+}
+
+/// `/proc/<own>/fd/N` naming a file of a mounted filesystem (no memfd): N.
+fn proc_own_mounted_fd(ns_path: &[u8]) -> Option<usize> {
+    let (fd, below) = proc_own_fd(ns_path)?;
+    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    match vfs::vfs_get_node_kind(current_pid(), fd) {
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none() => Some(fd),
         _ => None,
     }
 }
@@ -10606,8 +10649,8 @@ fn follow_magic_final(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(
 
 /// `follow_magic_final` for an open: an fd link to a file on a mounted filesystem stays `/proc/self/fd/N`, and the VFS opens
 /// that file by handle, with the flags of the descriptor's mount. A name found for it may be another file's by the time it is
-/// opened. Not for exec or path operations, which work on a path, nor for O_TMPFILE, which wants a directory to make a file in.
-fn follow_magic_final_open(kp: KPath, flags: usize) -> Result<KPath, isize> { follow_magic_final_x(kp, flags & 0o20000000 == 0) }
+/// opened. The same for O_TMPFILE, which makes a file in that directory, and for exec.
+fn follow_magic_final_open(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, true) }
 
 fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
     let b = kp.bytes();
@@ -10804,7 +10847,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     if resolve == 0 {
         let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
         let path = if flags & O_NOFOLLOW == 0 {
-            match follow_magic_final_open(path, flags) { Ok(p) => p, Err(e) => return e }
+            match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e }
         } else { path };
         return vfs_open_resolved(path.ptr(), flags, mode as usize);
     }
@@ -10818,7 +10861,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     }
     let kp = match KPath::from_ns(ns) { Ok(k) => k, Err(e) => return e };
     let kp = if follow_final {
-        match follow_magic_final_open(kp, flags) { Ok(k) => k, Err(e) => return e }
+        match follow_magic_final_open(kp) { Ok(k) => k, Err(e) => return e }
     } else { kp };
     // Every symlink on the way was resolved above; a final one that appeared
     // since must not be followed behind the walk's back.
@@ -13316,7 +13359,7 @@ fn fstatat_into(
 fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize, user_dest: bool) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())).or_else(|| proc_own_deleted_fd(path.ns_bytes())).or_else(|| proc_own_tmp_inode_fd(path.ns_bytes())) {
+        if let Some(fd) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())).or_else(|| proc_own_anon_fd(path.ns_bytes())) {
             return fstat_into(fd, statbuf_ptr, user_dest);
         }
     }
@@ -13580,16 +13623,13 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
 fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_tmpfs_dir_fd(path.ns_bytes()) {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())) {
             return sys_fchmod(h, mode);
         }
         if let Some(fd) = proc_own_anon_fd(path.ns_bytes()) {
             let mut kb = [0u64; STAT_SIZE.div_ceil(8)];
             let r = fstat_into(fd, kb.as_mut_ptr() as usize, false);
             return if r >= 0 { 0 } else { r };
-        }
-        if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
-            return sys_fchmod(h, mode);
         }
     }
     let path = if flags & AT_SYMLINK_NOFOLLOW == 0 {
@@ -13654,13 +13694,10 @@ fn sys_setxattr(
     }
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FSETXATTR
     } else if nofollow {
@@ -13694,13 +13731,10 @@ fn sys_getxattr(
     kval.resize(size, 0);
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FGETXATTR
     } else if nofollow {
@@ -13724,13 +13758,10 @@ fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow:
     klist.resize(size, 0);
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FLISTXATTR
     } else if nofollow {
@@ -13748,13 +13779,10 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FREMOVEXATTR
     } else if nofollow {
@@ -13800,7 +13828,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, uid: usize, gid: usize, flags: us
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()) {
             return fchown_kids(h, uid, gid);
         }
     }
@@ -13904,6 +13932,9 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         return utimens_send(vfs::VFS_FUTIMENS, dirfd as u64, at, mt);
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    if flags & AT_SYMLINK_NOFOLLOW == 0 {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()) { return utimens_send(vfs::VFS_FUTIMENS, h as u64, at, mt); }
+    }
     let tag = if flags & AT_SYMLINK_NOFOLLOW != 0 { vfs::VFS_LUTIMENS } else { vfs::VFS_UTIMENS };
     utimens_send(tag, path.ptr() as u64, at, mt)
 }
@@ -13936,6 +13967,7 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
     let at = match utimens_resolve(ts[0], ts[1], now) { Ok(v) => v, Err(e) => return e };
     let mt = match utimens_resolve(ts[2], ts[3], now) { Ok(v) => v, Err(e) => return e };
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    if let Some(h) = proc_own_file_fd(path.ns_bytes()) { return utimens_send(vfs::VFS_FUTIMENS, h as u64, at, mt); }
     utimens_send(vfs::VFS_UTIMENS, path.ptr() as u64, at, mt)
 }
 
@@ -14288,18 +14320,33 @@ fn sys_linkat(
     const AT_EMPTY_PATH: usize = 0x1000;
     // linkat(fd, "", .., AT_EMPTY_PATH) and linkat(AT_FDCWD, "/proc/self/fd/N", .., AT_SYMLINK_FOLLOW) name the open file
     // itself (the way an O_TMPFILE descriptor gets its name).
+    let mut bare = false;
     let by_fd: Option<usize> = match copy_user_path(oldpath_ptr) {
-        Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => Some(olddirfd as u32 as usize),
+        Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => { bare = true; Some(olddirfd as u32 as usize) }
         Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
         _ => None,
     };
-    let old = match by_fd {
-        Some(fd) => match KPath::of_file(&FdPlace::of(fd)) { Ok(p) => p, Err(e) => return e },
-        None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
+    let new = |old: &KPath, src: u64, file: Option<&vfs::FileRef>| {
+        let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
+        let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64, src, bare as u64]);
+        match file {
+            Some(f) => vfs_reply_val(&vfs::handle_held(&msg, current_pid(), f)),
+            None => vfs_reply_val(&vfs::handle(&msg, current_pid())),
+        }
     };
-    let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
-    let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
-    vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    let Some(fd) = by_fd else {
+        return match resolve_at_path(olddirfd, oldpath_ptr) { Ok(old) => new(&old, 0, None), Err(e) => e };
+    };
+    // That file is linked, never another one that has its name by then. The name is for the mounts, and tmpfs needs the one it
+    // has now: it may be renamed meanwhile, so an answer that there is none is asked for again.
+    let mut r = -2;
+    for _ in 0..8 {
+        let (file, at) = FdPlace::held(fd);
+        let own = matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }));
+        r = match KPath::of_file(&at) { Ok(old) => new(&old, if own { fd as u64 + 1 } else { 0 }, Some(&file).filter(|_| own)), Err(e) => return e };
+        if r != -2 || !own { break; }
+    }
+    r
 }
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
@@ -14356,24 +14403,54 @@ fn sys_chdir(path_ptr: usize) -> isize {
 /// the fd's absolute path the same way and adopt it, after confirming it
 /// really is a directory (fchdir on a regular file is ENOTDIR, as on Linux).
 fn sys_fchdir(fd: usize) -> isize {
-    let base = match fd_abs_path(fd) { Some(b) => b, None => return -9 }; // EBADF
+    // The working directory is kept as a path: one that leads to the descriptor's directory once it is set. (Another directory
+    // may get the name in between; the descriptor's name follows a rename.)
+    let old = sched::current_cwd_arc();
+    for _ in 0..8 {
+        match fchdir_once(fd) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
+        if let Some(o) = &old { sched::set_cwd(o); }
+    }
+    -2
+}
+
+/// Ok(false): the name of the directory leads elsewhere by now, and the working directory may be wrong.
+fn fchdir_once(fd: usize) -> Result<bool, isize> {
+    let (file, at) = FdPlace::held(fd);
+    let Some(base) = at.abs() else { return Err(-9) }; // EBADF
     // fd_abs_path answers in the caller's chrooted view ("/" for the jail
     // root), but the cwd is stored host-absolute: re-anchor it under the
     // jail, or a jailed fchdir(open("/")) put the cwd at the REAL root -- a
     // jail escape, and why apk's fchdir(root_fd); chroot(".") inside an
     // Alpine chroot ran its package scripts against the host. Unjailed this
     // is the same normalised absolute path.
-    let kp = match resolve_ns(&base).and_then(KPath::from_ns) { Ok(k) => k, Err(e) => return e };
+    let kp = resolve_ns(&base).and_then(KPath::from_ns)?;
 
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
-    let mut stat_buf = [0u8; STAT_SIZE];
-    let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
-    if vfs_reply_val(&vfs::handle(&msg, current_pid())) < 0 { return -9; } // EBADF
-    if vfs::read_stat_mode(stat_buf.as_ptr() as usize) & S_IFMT != S_IFDIR { return -20; } // ENOTDIR
-
+    let mut st = [0u8; STAT_SIZE];
+    let msg = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, st.as_mut_ptr() as u64]);
+    // (Not every generated directory has an identity.)
+    let id = if matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. })) && vfs_reply_val(&vfs::handle_held(&msg, current_pid(), &file)) >= 0 {
+        if vfs::read_stat_mode(st.as_ptr() as usize) & S_IFMT != S_IFDIR { return Err(-20); } // ENOTDIR
+        Some(vfs::read_stat_id(st.as_ptr() as usize))
+    } else { None };
+    let named = || {
+        let mut st = [0u8; STAT_SIZE];
+        let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, st.as_mut_ptr() as u64]);
+        let r = vfs_reply_val(&vfs::handle(&msg, current_pid()));
+        // Or something is mounted there by now, and the directory still has its name in its file system.
+        let same = id.map_or(true, |i| i == vfs::read_stat_id(st.as_ptr() as usize)
+            || at.host.as_deref().map_or(false, |h| vfs::outside_object(h, id).map_or(false, |o| o == h)));
+        (r, vfs::read_stat_mode(st.as_ptr() as usize), same)
+    };
+    match named() {
+        (r, _, _) if r < 0 => return if id.is_some() { Ok(false) } else { Err(-9) }, // EBADF
+        (_, m, same) if same && m & S_IFMT != S_IFDIR => return Err(-20), // ENOTDIR
+        (_, _, false) => return Ok(false),
+        _ => {}
+    }
     sched::set_cwd(kp.ns_bytes());
-    0
+    Ok(id.is_none() || matches!(named(), (0.., _, true)))
 }
 
 fn sys_getcwd(buf_ptr: usize, size: usize) -> isize {
@@ -14538,6 +14615,9 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
 
 fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    if flags & AT_SYMLINK_NOFOLLOW == 0 {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()) { return vfs::fd_access(current_pid(), h, mode as u32, flags & 0x200 /* AT_EACCESS */ != 0); }
+    }
     // access(2) checks what a final magic link (`/proc/self/exe`) names,
     // unless AT_SYMLINK_NOFOLLOW asks for the link itself.
     let path = if flags & AT_SYMLINK_NOFOLLOW == 0 {
@@ -21253,10 +21333,15 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
 fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
     let pid = current_pid();
+    let own = proc_own_file_fd(path.ns_bytes());
+    let path = if own.is_some() { match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e } } else { path };
     // truncate(2) of a FIFO is EINVAL (Linux); opening it O_RDWR would register both ends on it.
     {
         let mut st = [0u8; STAT_SIZE];
-        let smsg = make_vfs_msg(vfs::VFS_STAT, &[path.ptr() as u64, st.as_mut_ptr() as u64]);
+        let smsg = match own {
+            Some(h) => make_vfs_msg(vfs::VFS_FSTAT, &[h as u64, st.as_mut_ptr() as u64]),
+            None => make_vfs_msg(vfs::VFS_STAT, &[path.ptr() as u64, st.as_mut_ptr() as u64]),
+        };
         if vfs_reply_val(&vfs::handle(&smsg, pid)) >= 0 && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o010000 {
             return -22; // EINVAL
         }
