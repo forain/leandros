@@ -691,6 +691,9 @@ fn t_irqctx() -> T {
         let n = mm::slab::nofail::waiting_ids(&mut ids);
         t.check(!ids[..n].contains(&(sched::current_pid() as usize)), "oom: a nofail scope that is not waiting for memory does not shield its group");
     } else { t.check(false, "oom: no memory for the nofail pool of the held-group test"); }
+    // The task that waits for memory in a scope is itself the last victim: it is given up, another process is judged.
+    let wrong = sched::oom::self_held_failures();
+    t.check(wrong.is_empty(), &format!("oom: a victim that waits inside its own nofail scope is given up ({:?})", wrong));
     t
 }
 
