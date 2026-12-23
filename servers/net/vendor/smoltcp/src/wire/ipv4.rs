@@ -35,6 +35,13 @@ pub struct Key {
     protocol: Protocol,
 }
 
+impl Key {
+    /// The sender of the fragmented datagram.
+    pub(crate) const fn src_addr(&self) -> Address {
+        self.src_addr
+    }
+}
+
 /// A four-octet IPv4 address.
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
 pub struct Address(pub [u8; ADDR_SIZE]);
