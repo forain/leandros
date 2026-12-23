@@ -48,7 +48,7 @@ const IDX_MASK: u32 = (1 << IDX_BITS) - 1;
 const GEN_MASK: u16 = (1 << (32 - IDX_BITS)) - 1;
 /// Slots per block. A block belongs to one shard for good: block `b` to shard `b % SHARDS`, so the shard of an id follows from
 /// the id, and slots (and position locks) of different shards share no cache line.
-const BLOCK: usize = 512;
+const BLOCK: usize = 256;
 /// Every shard has a lock of its own. An open takes a slot from the shard of its CPU, so opens and closes of
 /// tasks on different CPUs do not meet.
 const SHARDS: usize = 8;
@@ -59,10 +59,17 @@ const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 /// static RamFS file's read position (see the VFS's `desc_pos`). A tmpfs
 /// file has its own description table (`TMP_OFDS`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
-#[derive(Clone, Copy)]
-struct Slot { refs: u32, gen: u16, watched: bool, pos: u64, mnt: u32, mns: u16, mfl: u8 }
+/// `dev`: of a device, the node it was opened through; `name`: that node's path where the kind of the device does not tell it
+/// (a node made by mknod; boxed twice to keep the slot small).
+#[derive(Clone)]
+struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>> }
 
-const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 };
+const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None };
+
+/// The inode `ino` (generation `gen`) of the mount served at `port`. `ino` 0: none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DevAt { pub port: u32, pub gen: u32, pub ino: u64 }
+impl DevAt { pub const NONE: DevAt = DevAt { port: 0, gen: 0, ino: 0 }; }
 
 /// One shard. Aligned, so that two shards share no cache line.
 #[repr(align(128))]
@@ -206,20 +213,43 @@ fn split(id: u32) -> Option<(usize, u16)> {
 }
 
 /// A new description with one reference, or 0 when the table is full.
-pub fn alloc() -> u32 { alloc_with(0, 0) }
+pub fn alloc() -> u32 { alloc_with(0, 0, DevAt::NONE, None) }
+
+/// [`alloc`] for a device opened through the node `dev`, whose path is `name` if that is not the device's usual one. Without
+/// memory for the name neither is recorded: a node is never reported under another one's name.
+pub fn alloc_dev(dev: DevAt, name: Option<&[u8]>) -> u32 {
+    let name = match name {
+        None => None,
+        Some(n) => {
+            let mut v = Vec::new();
+            if v.try_reserve_exact(n.len()).is_err() { return alloc(); }
+            v.extend_from_slice(n);
+            Some(Box::new(v.into_boxed_slice()))
+        }
+    };
+    alloc_with(0, 0, dev, name)
+}
+
+/// The node a device's description was opened through.
+pub fn dev_of(id: u32) -> Option<DevAt> { with_slot(id, |e| e.dev).filter(|d| d.ino != 0) }
+
+/// The first bytes of the name given to [`alloc_dev`], and its whole length. 0: none was given.
+pub fn name_of(id: u32, out: &mut [u8]) -> usize {
+    with_slot(id, |e| e.name.as_ref().map_or(0, |n| { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); n.len() })).unwrap_or(0)
+}
 
 /// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
 pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
-    let id = alloc_with(mnt, mfl);
+    let id = alloc_with(mnt, mfl, DevAt::NONE, None);
     if id != 0 { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
     id
 }
 
-fn alloc_with(mnt: u32, mfl: u8) -> u32 {
+fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>) -> u32 {
     let home = unsafe { sched::cpu_id() } % SHARDS;
     // The other shards only when this one is at its limit or cannot grow.
     for k in 0..SHARDS {
-        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl) { return id; }
+        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl, dev, &mut name) { return id; }
     }
     static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -229,7 +259,7 @@ fn alloc_with(mnt: u32, mfl: u8) -> u32 {
 }
 
 /// A slot of shard `sh`. None: all are busy and there is no more memory, or the shard is at its limit.
-fn alloc_in(sh: usize, mnt: u32, mfl: u8) -> Option<u32> {
+fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<[u8]>>>) -> Option<u32> {
     loop {
         let have = {
             let mut t = OFDS[sh].0.lock();
@@ -240,7 +270,7 @@ fn alloc_in(sh: usize, mnt: u32, mfl: u8) -> Option<u32> {
                     let next = if l + 1 >= n { 0 } else { l + 1 };
                     let i = global(sh, l);
                     if let Some(e) = t.at(l).filter(|e| e.refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0)) {
-                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl };
+                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take() };
                         let id = (e.gen as u32) << IDX_BITS | i as u32;
                         pos_refs(i, 1);
                         t.cursor = next;
@@ -305,8 +335,10 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     let w = core::mem::replace(&mut e.watched, false);
     let m = if e.mns == u16::MAX && e.mnt != 0 { Some(e.mnt) } else { None };
     e.mnt = 0; e.mns = 0;
+    let name = e.name.take();
     t.live -= 1;
     drop(t);
+    drop(name);
     crate::ofd_locks_dropped(id);
     if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
     (true, w)

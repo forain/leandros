@@ -154,6 +154,56 @@ static int selfctl(const char *cmd) {
     return n == (ssize_t)strlen(cmd) ? 0 : -e;
 }
 
+/* /proc/self/fd/<f> into `out` (empty on error). */
+static void fd_name(int f, char *out, size_t cap) {
+    char lp[40];
+    snprintf(lp, sizeof lp, "/proc/self/fd/%d", f);
+    ssize_t n = readlink(lp, out, cap - 1);
+    out[n > 0 ? n : 0] = 0;
+}
+
+/* The descriptor of a device is the node it was opened through: fstat gives that node's identity, mode, owner and times, and
+ * /proc/self/fd names it. */
+static void dev_fd_identity(void) {
+    static const char *const nodes[] = { "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/console", "/dev/fuse", "/dev/loop-control" };
+    for (unsigned i = 0; i < sizeof nodes / sizeof *nodes; i++) {
+        struct stat a, b; char l[128];
+        int f = open(nodes[i], O_RDONLY | O_NOCTTY | O_NONBLOCK);
+        if (f < 0) { printf("cdevtest: dev_fd_identity %s: errno %d (skipped)\n", nodes[i], errno); continue; }
+        int g = dup(f);
+        fd_name(g, l, sizeof l);
+        if (fstat(g, &a) || stat(nodes[i], &b) || a.st_ino != b.st_ino || a.st_dev != b.st_dev || a.st_mode != b.st_mode || a.st_uid != b.st_uid
+            || a.st_gid != b.st_gid || a.st_rdev != b.st_rdev || a.st_ctime != b.st_ctime || strcmp(l, nodes[i])) {
+            printf("cdevtest: FAIL %s: fstat ino %lu mode %o rdev %lx, stat ino %lu mode %o rdev %lx, name '%s'\n", nodes[i], (unsigned long)a.st_ino, a.st_mode,
+                   (unsigned long)a.st_rdev, (unsigned long)b.st_ino, b.st_mode, (unsigned long)b.st_rdev, l);
+            fails++;
+        }
+        close(f); close(g);
+    }
+}
+
+/* The same for a copy made by mknod on a disk or in /dev: it is not /dev/null, although it opens the same driver. */
+static void dev_fd_copy(const char *dir) {
+    char p[96], l[160], want[128]; struct stat a, b;
+    snprintf(p, sizeof p, "%s/cdt_copy.%d", dir, (int)getpid());
+    unlink(p);
+    if (mknod(p, S_IFCHR | 0600, makedev(1, 3))) { printf("cdevtest: FAIL dev_fd_copy mknod %s errno %d\n", p, errno); fails++; return; }
+    int f = open(p, O_RDWR), n = open("/dev/null", O_RDWR);
+    CHECK(f >= 0 && n >= 0);
+    CHECK(fstat(f, &a) == 0 && stat(p, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_rdev == makedev(1, 3));
+    CHECK(fstat(n, &b) == 0 && (a.st_ino != b.st_ino || a.st_dev != b.st_dev));
+    CHECK((a.st_mode & 07777) == 0600 && chmod(p, 0640) == 0 && fstat(f, &a) == 0 && (a.st_mode & 07777) == 0640);
+    fd_name(f, l, sizeof l);
+    if (strcmp(l, p)) { printf("cdevtest: FAIL name '%s' want '%s'\n", l, p); fails++; }
+    CHECK(unlink(p) == 0);
+    fd_name(f, l, sizeof l);
+    snprintf(want, sizeof want, "%s (deleted)", p);
+    if (strcmp(l, want)) { printf("cdevtest: FAIL name '%s' want '%s'\n", l, want); fails++; }
+    CHECK(fstat(f, &a) == 0 && S_ISCHR(a.st_mode) && a.st_rdev == makedev(1, 3));
+    CHECK(write(f, "x", 1) == 1);
+    close(f); close(n);
+}
+
 /* Default owner/mode (udev/Linux): console root 0600, ttyN root:tty 0620, media nodes root:video 0660;
  * fstat on an open dynamic-device fd follows chmod (it used to report the by-number default). */
 static void dev_default_modes(void) {
@@ -385,6 +435,9 @@ int main(int argc, char **argv) {
     devtmpfs_memfs();
     dev_default_modes();
     devtmpfs_dynamic();
+    dev_fd_identity();
+    dev_fd_copy("/home");
+    dev_fd_copy("/dev");
     open_cache_cases();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
