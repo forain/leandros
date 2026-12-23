@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--linux] [--mkfs lxext|lx2g|lxdir]
+"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir]
 
 Crash consistency of f2fs (lane f2fsync), on a fresh 64 MiB volume attached
 as an extra disk (run id `<caller>-f2fscr`). Every iteration:
@@ -27,6 +27,9 @@ as an extra disk (run id `<caller>-f2fscr`). Every iteration:
             whole; every r<k> a whole version; then umount and fsck again
             with --strict-leaks.
 Exit 0 iff every iteration passes.
+
+--loop: the workload only rewrites blocks, through a loop device on the file, and claims them after fsync of that
+device or an O_DSYNC write to it: a flush of a loop device must reach the file.
 
 --linux (lane f2fsp2): the whole run uses `f2fs.lxchain=1` (Linux-format fsync
 node chains) and, between the crash and the LeandrOS recovery boot, the crashed
@@ -302,7 +305,7 @@ def main(argv):
     mkfs_v = None
     arch, iters, mode, seed, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 6, "mix", None, False
     extra_cmd = ""
-    linux = False
+    linux = loop = False
     keepfail = None
     fixed_cp = fixed_ws = None
     i = 0
@@ -326,6 +329,8 @@ def main(argv):
             keep = True
         elif a == "--keep-fail":
             keepfail = os.path.abspath(argv[i + 1]); i += 1
+        elif a == "--loop":
+            loop = True
         elif a == "--linux":
             linux = True
         elif a == "--mkfs":
@@ -495,7 +500,7 @@ def main(argv):
         try:
             ser.pump(0.2)
             start = len(ser.buf)
-            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}", 10.0 * driver.wait_scale(arch))
+            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}{' loop' if loop else ''}", 10.0 * driver.wait_scale(arch))
             if how == "kill":
                 secs = rnd.uniform(4, 20)
                 ser.pump(secs)
