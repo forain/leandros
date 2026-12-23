@@ -3147,39 +3147,43 @@ fn kmodkapi_k2b(t: &mut T) {
     registry::release_all(b);
     t.check(drivers::power_sysfs::bl_count(b.0 as u32) == 0, "k2b: second owner withdrawn");
 
-    // page references: the checks below compare buddy::free_pages(), a global counter that every CPU moves. On aarch64
-    // SMP the ktest thread runs while init and the servers still start (a 32-page allocation landed between two
-    // reads), so wait until the counter has stood still for 3 samples 10 ms apart (bounded: 1.2 s, under the 2 s tick watchdog) before measuring.
+    // page references: the checks compare buddy::free_pages(), a global counter that every CPU moves while init and
+    // the servers start. A foreign allocation between two reads spoils one attempt, a wrong count spoils every one:
+    // repeat until the counts are exact, 10 ms apart (bounded: 0.5 s, under the 2 s tick watchdog).
     // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM.
-    {
-        let (mut last, mut calm) = (mm::buddy::free_pages(), 0);
-        for _ in 0..120 {
-            kthread::udelay(10_000);
-            let now = mm::buddy::free_pages();
-            if now == last { calm += 1; if calm >= 3 { break; } } else { calm = 0; last = now; }
-        }
-    }
-    let p = exports::kapi_page_alloc(1, 0);
-    t.check(p != 0, "k2b: page_alloc order 1");
-    if p != 0 {
+    let mut counts = alloc::string::String::new();
+    let mut exact = false;
+    for _ in 0..50 {
+        let p = exports::kapi_page_alloc(1, 0);
+        if p == 0 { t.check(false, "k2b: page_alloc order 1"); break; }
         let p0 = p as usize;
         let frames = [p0];
         exports::kapi_page_ref_many(frames.as_ptr(), 1);
         exports::kapi_page_ref_many(core::ptr::null(), 4);
-        t.check(mm::pageref::get(p0) == 2 && mm::pageref::get(p0 + 4096) == 1, "k2b: ref_many counts the listed frame only");
+        let refs = mm::pageref::get(p0) == 2 && mm::pageref::get(p0 + 4096) == 1;
         let free0 = mm::buddy::free_pages();
-        t.check(exports::kapi_page_free_pinned(p, 1), "k2b: free_pinned reports a still-held page");
+        let held = exports::kapi_page_free_pinned(p, 1);
         let (rf, f1) = (mm::pageref::get(p0), mm::buddy::free_pages());
-        t.check(rf == 1 && f1 == free0 + 1, &format!("k2b: free_pinned dropped our ref and freed the unheld page (ref {}, free {} -> {})", rf, free0, f1));
         exports::kapi_page_free(p, 0);
         let f2 = mm::buddy::free_pages();
-        t.check(f2 == free0 + 2, &format!("k2b: last holder frees the held page (free {} -> {})", free0, f2));
-    }
-    let q = exports::kapi_page_alloc(0, 0);
-    if q != 0 {
+        let q = exports::kapi_page_alloc(0, 0);
         let fq = mm::buddy::free_pages();
-        t.check(!exports::kapi_page_free_pinned(q, 0) && mm::buddy::free_pages() == fq + 1, "k2b: free_pinned on an unshared block frees it whole");
+        let whole = q == 0 || !exports::kapi_page_free_pinned(q, 0);
+        let fw = mm::buddy::free_pages();
+        // Not counts: these must hold in every attempt.
+        if !(refs && held && rf == 1 && whole) {
+            t.check(refs, "k2b: ref_many counts the listed frame only");
+            t.check(held, "k2b: free_pinned reports a still-held page");
+            t.check(rf == 1, &format!("k2b: free_pinned dropped our ref (ref {})", rf));
+            t.check(whole, "k2b: free_pinned on an unshared block reports nothing held");
+            break;
+        }
+        counts = format!("free {} -> {} -> {}, unshared {} -> {}", free0, f1, f2, fq, fw);
+        exact = f1 == free0 + 1 && f2 == free0 + 2 && (q == 0 || fw == fq + 1);
+        if exact { break; }
+        kthread::udelay(10_000);
     }
+    t.check(exact, &format!("k2b: free_pinned frees the unheld page, the last holder the held one, an unshared block whole ({})", counts));
 
     // memory totals
     let mut mi = [0u64; 3];
