@@ -186,12 +186,14 @@ pub fn swaps(o: &mut Out, dir: &str) {
 pub fn access(o: &mut Out, dir: &str) {
     let p = format!("{dir}/fpos-a");
     let k = file(&p, b'A');
-    let m = memfd(b'A', true);
+    let (m, m2) = (memfd(b'A', true), memfd(b'A', false));
     let (ok, no, late) = (Got::Map(b'A', 0), Got::Err(EACCES), Got::Map(b'A', EACCES));
     let bad_fd = Got::Err(EBADF);
-    for (fl, name) in [(O_RDONLY, "rdonly"), (O_WRONLY, "wronly"), (O_RDWR, "rdwr"), (O_PATH, "path"), (-1, "sealed memfd")] {
-        let fd = if fl < 0 { m } else { opn(&p, fl) };
-        let col = match fl { O_RDONLY => 0, O_WRONLY => 1, O_RDWR => 2, O_PATH => 3, _ => 4 };
+    for (fl, name) in [(O_RDONLY, "rdonly"), (O_WRONLY, "wronly"), (O_RDWR, "rdwr"), (O_PATH, "path"), (-1, "sealed memfd"),
+                       (-2, "memfd reopened rdonly"), (-3, "memfd reopened wronly"), (-4, "memfd reopened rdwr")] {
+        let again = match fl { -2 => O_RDONLY, -3 => O_WRONLY, -4 => O_RDWR, _ => -1 };
+        let fd = if again >= 0 { super::seal::reopen(m2, again) } else if fl < 0 { m } else { opn(&p, fl) };
+        let col = match fl { O_RDONLY | -2 => 0, O_WRONLY | -3 => 1, O_RDWR | -4 => 2, O_PATH => 3, _ => 4 };
         let mut bad = Vec::new();
         for (prot, map, then, want) in [
             (R, SHARED, 0, [ok, no, ok, bad_fd, ok]),
@@ -202,13 +204,13 @@ pub fn access(o: &mut Out, dir: &str) {
             (R, SHARED, R | W, [late, no, ok, bad_fd, late]),
             (R, PRIVATE, R | W, [ok, no, ok, bad_fd, ok]),
         ] {
-            let g = once(fd, prot, map, then, &[if fl < 0 { m } else { k }, k], b'm');
+            let g = once(fd, prot, map, then, &[if again >= 0 { m2 } else if fl < 0 { m } else { k }, k], b'm');
             if g != want[col] { bad.push(format!("prot {prot} flags {map} then {then}: {g:?} instead of {:?}", want[col])); }
         }
         if fd != m { unsafe { close(fd); } }
         o.say(bad.is_empty(), &format!("{dir} mapaccess {name}"), "threads", bad.join(", "));
     }
-    unsafe { close(k); close(m); }
+    unsafe { close(k); close(m); close(m2); }
     let _ = std::fs::remove_file(&p);
 }
 
