@@ -9,7 +9,8 @@ ssh or on a virtual terminal that is not on the screen, an unmounted partition o
 switching off touches a stick that is mounted, and what one user mounted stays mounted when another one tries. Unmounted, the drive
 obeys: a medium that is ejected is gone, and a stick that is switched off leaves /dev and /sys until it is plugged in again.
 It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick, which says that its medium
-is not removable (as USB hard disks do), works. Then the guest starts again with a
+is not removable (as USB hard disks do), works. A stick with ext4, whose files keep their owners and modes, is mounted for the user as well:
+a set-user-ID program and a device node on it have no effect. Then the guest starts again with a
 udevd that fails at once: the login comes up as before, udisksctl answers, and no process waits for udevd.
 
 The same suite is the test of the loadable usb-storage: build with CONFIG_MODULES=y and CONFIG_USB_STORAGE=m in .config.
@@ -127,8 +128,10 @@ def main():
                   "udevadm settle --timeout=2; echo SETTLED=$?"):
             print("\n".join("  | " + x for x in sh(c, 30).splitlines() if "[FORK]" not in x), flush=True)
 
-    def plug(n, volume=None):
-        make_stick(img, f"STICK{n}")
+    def plug(n, volume=None, keep=False):
+        """`volume`: what the partition holds instead of FAT; `keep`: the image stays as the guest left it."""
+        if not keep:
+            make_stick(img, f"STICK{n}")
         if volume:
             with open(img, "r+b") as f:
                 f.seek(START * 512)
@@ -339,6 +342,34 @@ def main():
             o = user(f"udisksctl mount --no-user-interaction {opt} -b /dev/{part}") if part else "no node"
             check(f"and not mounted for a user {opt}", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
         unplug(3)
+
+        # ext4: the guest makes the volume, because the host may have no mke2fs that copies files. Then the stick is plugged in again.
+        part = plug(5)
+        o = sh("rm -rf /tmp/e6; mkdir /tmp/e6; cd /tmp/e6; echo from ext4 > hello.txt; echo hidden > secret; chmod 600 secret; "
+               "cp -L $(command -v id) id; chmod 4755 id; mknod null c 1 3; chmod 666 null; cd /; "
+               f"mke2fs -q -F -t ext4 -b 4096 -J size=4 -L STICK6 -d /tmp/e6 /dev/{part}; echo MK=$?; sync; rm -rf /tmp/e6", 120) if part else "no node"
+        made = check("the guest makes an ext4 volume on a stick", "MK=0" in o, o)
+        unplug(5)
+        until("test -L /dev/disk/by-label/STICK5 || echo NO''LINK", lambda o: "NOLINK" in o)
+        part = plug(6, keep=True) if made else None
+        o = sh(f"udevadm info /dev/{part}") if part else "no node"
+        if check("an ext4 stick is recognised", "ID_FS_TYPE=ext4" in o, o):
+            o = user(f"udisksctl mount --no-user-interaction -b /dev/{part}")
+            check("the user mounts it", "/run/media/leandro/STICK6" in o, o)
+            m = "/run/media/leandro/STICK6"
+            o = sh("grep STICK6 /proc/mounts")
+            check("as ext4 with nosuid and nodev", " ext4 " in o and "nosuid" in o and "nodev" in o, o)
+            o = user(f"cat {m}/hello.txt; stat -c \"F %U %a\" {m}/secret; cat {m}/secret")
+            check("files keep owner and mode", "from ext4" in o and "F root 600" in o and "denied" in o and "hidden" not in o, o)
+            o = user(f"stat -c \"F %U %a\" {m}/id; echo EUID=$({m}/id -u)")
+            check("a set-user-ID program runs as the user", "F root 4755" in o and re.search(r"^EUID=1\d{3}$", o, re.M) is not None, o)
+            o = user(f"stat -c \"F %t:%T %a\" {m}/null; cat {m}/null && echo OPE''NED")
+            check("a device node on it cannot be opened", "F 1:3 666" in o and "denied" in o and "OPENED" not in o, o)
+            o = user(f"udisksctl unmount -b /dev/{part}") + sh("grep -c STICK6 /proc/mounts")
+            check("the user unmounts it", "Unmounted" in o and re.search(r"^0$", o, re.M) is not None, o)
+            o = user(f"udisksctl mount --no-user-interaction -t vfat -b /dev/{part}")
+            check("another driver than the one found is refused", "Mounted" not in o and re.search(r"NotAuthorized|OptionNotPermitted|not allowed|Not authorized", o) is not None, o)
+        unplug(6)
 
         # A udevd that fails at once, from the next start on.
         old = sh("cat /proc/sys/kernel/random/boot_id")
