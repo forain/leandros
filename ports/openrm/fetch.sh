@@ -14,13 +14,20 @@
 # official .run installer (a makeself archive whose payload is a zstd tar).
 # The 358 MiB .run is deleted afterwards unless KEEP_RUN=1.
 #
+# fetch.sh firmware    only the firmware: every x86_64 image has it, also one whose kernel is built without OpenRM.
+# Files that are there with the right hash are kept and nothing is downloaded; parallel builds may run it at once.
+#
 # Needs: curl, shasum (or sha256sum), tar, zstd.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=ports/openrm/version.sh
 source "$HERE/version.sh"
+WHAT="${1:-all}"
+case "$WHAT" in all|firmware) ;; *) echo "usage: $0 [firmware]" >&2; exit 2 ;; esac
 mkdir -p "$OPENRM_CACHE"
+TMP="$(mktemp -d "$OPENRM_CACHE/.fetch.XXXXXX")"      # this run's own files: another build fetches beside us
+trap 'rm -rf "$TMP"' EXIT
 
 sha256() {
     if command -v sha256sum >/dev/null; then sha256sum "$1" | awk '{print $1}'
@@ -40,33 +47,37 @@ verify() { # file expected
 fetch() { # url dest sha
     if [[ -f "$2" ]] && [[ "$(sha256 "$2")" == "$3" ]]; then return; fi
     echo "=== [openrm] downloading $1"
-    net_curl -fL --retry 3 -o "$2.part" "$1"
-    mv "$2.part" "$2"
-    verify "$2" "$3"
+    net_curl -fL --retry 3 -o "$TMP/part" "$1"
+    verify "$TMP/part" "$3"
+    mv -f "$TMP/part" "$2"
 }
 
 # ---- source -----------------------------------------------------------------
-if [[ ! -d "$OPENRM_SRC/src/nvidia" ]]; then
+if [[ "$WHAT" == all && ! -d "$OPENRM_SRC/src/nvidia" ]]; then
     TARBALL="$OPENRM_CACHE/open-gpu-kernel-modules-$OPENRM_TAG.tar.gz"
     fetch "$OPENRM_TARBALL_URL" "$TARBALL" "$OPENRM_TARBALL_SHA256"
-    tar -xzf "$TARBALL" -C "$OPENRM_CACHE"
+    tar -xzf "$TARBALL" -C "$TMP"
+    # renamed into place whole; when another build was faster, its copy stays
+    [[ -d "$OPENRM_SRC" ]] || mv "$TMP/$(basename "$OPENRM_SRC")" "$OPENRM_SRC"
 fi
-echo "=== [openrm] source: $OPENRM_SRC"
+[[ "$WHAT" != all ]] || echo "=== [openrm] source: $OPENRM_SRC"
 
 # ---- GSP firmware -------------------------------------------------------------
 GA="$OPENRM_FW_DIR/gsp_ga10x.bin"
 TU="$OPENRM_FW_DIR/gsp_tu10x.bin"
 if [[ ! -f "$GA" || "$(sha256 "$GA")" != "$GSP_GA10X_SHA256" ||
       ! -f "$TU" || "$(sha256 "$TU")" != "$GSP_TU10X_SHA256" ]]; then
-    RUN="$OPENRM_CACHE/NVIDIA-Linux-x86_64-$OPENRM_TAG.run"
+    RUN="$TMP/NVIDIA-Linux-x86_64-$OPENRM_TAG.run"
     fetch "$NVRUN_URL" "$RUN" "$NVRUN_SHA256"
     SKIP="$(head -n 20 "$RUN" | LC_ALL=C sed -n "s/^skip=//p")"
-    mkdir -p "$OPENRM_FW_DIR"
+    mkdir -p "$OPENRM_FW_DIR" "$TMP/fw"
     tail -n +"$SKIP" "$RUN" | zstd -dc | \
-        tar -x -C "$OPENRM_FW_DIR" --strip-components 1 firmware/gsp_ga10x.bin firmware/gsp_tu10x.bin
-    [[ "${KEEP_RUN:-0}" == 1 ]] || rm -f "$RUN"
+        tar -x -C "$TMP/fw" --strip-components 1 firmware/gsp_ga10x.bin firmware/gsp_tu10x.bin
+    [[ "${KEEP_RUN:-0}" != 1 ]] || mv -f "$RUN" "$OPENRM_CACHE/"
+    verify "$TMP/fw/gsp_ga10x.bin" "$GSP_GA10X_SHA256"
+    verify "$TMP/fw/gsp_tu10x.bin" "$GSP_TU10X_SHA256"
+    mv -f "$TMP/fw/gsp_ga10x.bin" "$GA"
+    mv -f "$TMP/fw/gsp_tu10x.bin" "$TU"
 fi
-verify "$GA" "$GSP_GA10X_SHA256"
-verify "$TU" "$GSP_TU10X_SHA256"
 echo "=== [openrm] firmware: $OPENRM_FW_DIR"
 ls -l "$OPENRM_FW_DIR"
