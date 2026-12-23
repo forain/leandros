@@ -5091,7 +5091,7 @@ fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => monotonic_ns(),
         CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => sched::boottime_ns(), // goes on while the machine sleeps
         CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
-        CLOCK_TAI => (realtime_ns() as i64).saturating_add(crate::timex::tai_offset_ns()).max(0) as u64,
+        CLOCK_TAI => sched::tai_ns(),
         _ => match cpu_clock(clkid as i32, true) { Some(c) => c.ns, None => return -22 }, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }
@@ -5121,19 +5121,22 @@ fn sys_clock_settime(clkid: usize, tp_ptr: usize) -> isize {
 
 /// Step the wall clock to the offset `new` from the monotonic one (clock_settime,
 /// settimeofday, ADJ_SETOFFSET, a leap second; `timex` holds its lock, so there
-/// is one step at a time) and tell the absolute
+/// is one step at a time) and CLOCK_TAI to `tai` from the wall clock (ADJ_TAI, a
+/// leap second, which moves the two against each other and leaves CLOCK_TAI
+/// where it is), and tell the absolute
 /// CLOCK_REALTIME timerfds: they follow the wall instant, and the
 /// TFD_TIMER_CANCEL_ON_SET ones are cancelled and woken (Linux
 /// `clock_was_set` → `timerfd_clock_was_set`).
-pub fn step_realtime(new: i64) {
+pub fn step_realtime(new: i64, tai: i64) {
     let old = sched::realtime_offset_ns();
-    sched::set_realtime_offset_ns(new);
+    let old_tai = sched::tai_offset_ns();
+    sched::set_clock_offsets(new, tai);
     vfs::timerfd_clock_was_set(old, new);
     // Absolute CLOCK_REALTIME POSIX timers, and the threads parked until a
     // wall-clock instant (FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME,
     // clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME)), follow the step: each
     // still expires at its wall-clock instant (Linux `clock_was_set`).
-    tty_server::timers_clock_was_set(old, new);
+    tty_server::timers_clock_was_set(old, new, tai - old_tai);
     sched::realtime_waiters_clock_was_set();
     // Raspberry Pi 5: keep the firmware RTC in step (Linux rtc-rpi via hwclock -w).
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
@@ -5150,7 +5153,7 @@ pub fn clock_slept_waiters(ns: u64) {
     let old = new.saturating_sub(ns as i64);
     vfs::timerfd_clock_was_set(old, new);
     vfs::timerfd_slept(ns);
-    tty_server::timers_clock_was_set(old, new);
+    tty_server::timers_clock_was_set(old, new, 0);
     tty_server::timers_slept(ns);
     sched::realtime_waiters_clock_was_set();
 }
@@ -6350,9 +6353,9 @@ const TIMER_ABSTIME: usize = 1;
 /// The relative form is `sys_nanosleep` on every clock (a relative interval
 /// is the same length on the wall clock and the monotonic one) but
 /// CLOCK_BOOTTIME, whose sleeps include the time the machine sleeps. With
-/// `TIMER_ABSTIME` the deadline is an instant on `clockid`: CLOCK_REALTIME is
-/// translated onto the monotonic clock through the current offset, everything
-/// else is read as monotonic. This used to dispatch straight to
+/// `TIMER_ABSTIME` the deadline is an instant on `clockid`: CLOCK_REALTIME and
+/// CLOCK_TAI are translated onto the monotonic clock through the current
+/// offsets, everything else is read as monotonic. This used to dispatch straight to
 /// `sys_nanosleep(a2, a3)`, discarding the flags, which turned "wait until
 /// this absolute timestamp" into "sleep FOR that timestamp": a deadline a few
 /// seconds into the future became a sleep of however long the machine has
@@ -6373,6 +6376,7 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
     let target = match clkid {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => sched::realtime_to_monotonic_ns(ns),
+        CLOCK_TAI => sched::tai_to_monotonic_ns(ns),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => return -22, // EINVAL, as Linux
         _ => ns,
     };
@@ -6380,8 +6384,8 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if target <= monotonic_ns() { return 0; }
     // A wall-clock deadline is re-translated whenever the clock is stepped
     // while this thread sleeps (`sleep_until_realtime_ns`).
-    if matches!(clkid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE) {
-        return sleep_until_realtime_ns(ns);
+    if matches!(clkid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI) {
+        return sleep_until_realtime_ns(ns, clkid == CLOCK_TAI);
     }
     // Absolute sleeps have nothing to report in rmtp on EINTR (the caller
     // simply re-issues with the same deadline), so pass 0 for it.
@@ -6389,17 +6393,18 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
 }
 
 /// clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME) until wall-clock instant
-/// `rt_ns`: parks like [`sleep_until_ns`], registered as a wall-clock waiter
+/// `rt_ns`, or CLOCK_TAI's if `tai`: parks like [`sleep_until_ns`], registered as a wall-clock waiter
 /// (`sched::block_on_poll_prepare_realtime`), so a clock step moves its
 /// monotonic deadline and the instant is honoured however the clock moves.
 /// Interrupted, it restarts with the same instant (-ERESTARTNOHAND).
-fn sleep_until_realtime_ns(rt_ns: u64) -> isize {
+fn sleep_until_realtime_ns(rt_ns: u64, tai: bool) -> isize {
+    let due = || monotonic_ns() >= if tai { sched::tai_to_monotonic_ns(rt_ns) } else { sched::realtime_to_monotonic_ns(rt_ns) };
     loop {
         if interrupted() { return ERESTARTNOHAND; }
-        let deadline = sched::realtime_to_monotonic_ns(rt_ns);
-        if monotonic_ns() >= deadline { return 0; }
-        sched::block_on_poll_prepare_realtime(rt_ns, sched::POLL_MASK_TIMED_ONLY);
-        if monotonic_ns() >= sched::realtime_to_monotonic_ns(rt_ns) || interrupted() {
+        if due() { return 0; }
+        if tai { sched::block_on_poll_prepare_tai(rt_ns, sched::POLL_MASK_TIMED_ONLY); }
+        else { sched::block_on_poll_prepare_realtime(rt_ns, sched::POLL_MASK_TIMED_ONLY); }
+        if due() || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();

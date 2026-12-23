@@ -10,7 +10,7 @@ The kernel has one monotonic clock — the architecture's free-running counter (
 | `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_COARSE` | `sched::monotonic_ns()` = `arch_monotonic_ns()`: the counter against the epoch at the rate of the clock, sub-tick, never decreasing. It stands still while the machine sleeps. |
 | `CLOCK_MONOTONIC_RAW` | `sched::monotonic_raw_ns()`: the counter at its own rate, whatever the other clocks are steered to |
 | `CLOCK_REALTIME`, `CLOCK_REALTIME_COARSE`, `CLOCK_REALTIME_ALARM` | `sched::realtime_ns()` = `monotonic_ns() + REALTIME_OFFSET_NS` |
-| `CLOCK_TAI` | `CLOCK_REALTIME` plus the seconds set with `ADJ_TAI` (0 at boot); sleeps and timers on it do not count these seconds |
+| `CLOCK_TAI` | `CLOCK_REALTIME` plus the seconds set with `ADJ_TAI` (0 at boot); absolute sleeps and timers on it follow both |
 | `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID` | per-task `cpu_ns` accounting; the process clock sums the group's threads, those that have exited included |
 | negative ids, from `pthread_getcpuclockid` and `clock_getcpuclockid` | `cpu_clock()` in [kernel/src/syscall.rs](../../kernel/src/syscall.rs): the CPU time of a thread of the caller's own process, or of any process the caller can see (its pid namespace), a zombie included. Like Linux there is no further permission check; a thread of another process and a pid without a process are `EINVAL`, which the libc turns into `ESRCH`. |
 | anything else | `EINVAL`, as Linux |
@@ -183,7 +183,6 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 - **Live migration / host TSC rescale** of a KVM guest: the BSP's tick compares all pvclock records once a second (`pvclock::watch`). When the host drops the stable flag, or the vCPUs' TSCs are more than 10 us apart in three checks in a row, the clock falls back to the clamp and the vDSO to the syscall; 30 good checks in a row undo that, once the plain clock has passed everything the clamped one returned. The TSCs are not aligned again, and a changed TSC rate is only logged: the clock keeps the rate of start-up. S3 is refused with more than one CPU (`nosmp`), so no other CPU's record from before the sleep is compared after it.
 
 - No daemon steers the clock by default: the wall clock is the RTC at boot plus the counter until a program calls `adjtimex`.
-- Sleeps and timers on `CLOCK_TAI` run on the wall clock: they do not count the seconds set with `ADJ_TAI`.
 - Wake latency is bounded by one-shot timer granularity plus `RUN_QUEUE` contention: tens of microseconds on KVM, coarser under TCG; a `[WDOG]`-class IRQ-masked stall still shows up as multi-millisecond lateness.
 
 ## Code and tests

@@ -6,7 +6,7 @@
 //! leap second is due, so an idle machine is not woken by it.
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, Ordering};
 use sched::hrtimer::{HrTimer, TimerMode};
 use sched::ksync::KMutex;
 use sched::ntp::{Now, Ntp, Timex, NS};
@@ -16,12 +16,11 @@ use sched::uaccess::{read_user, write_user};
 /// the state are one. A sleeping lock: a step wakes timers.
 static STATE: KMutex<Ntp> = KMutex::new(Ntp::new());
 static TIMER: spin::Once<Box<HrTimer>> = spin::Once::new();
-/// TAI - UTC in seconds, for CLOCK_TAI.
-static TAI: AtomicI32 = AtomicI32::new(0);
 /// The rate the clock has. Written with `STATE` held.
 static RATE: AtomicI64 = AtomicI64::new(0);
 
-pub fn tai_offset_ns() -> i64 { TAI.load(Ordering::Relaxed) as i64 * NS }
+/// CLOCK_TAI - CLOCK_REALTIME as the state has it, ns.
+fn tai(n: &Ntp) -> i64 { n.tai as i64 * NS }
 
 fn now() -> Now { Now { mono: sched::monotonic_ns(), raw: sched::monotonic_raw_ns(), real: sched::realtime_ns() } }
 
@@ -29,7 +28,7 @@ fn now() -> Now { Now { mono: sched::monotonic_ns(), raw: sched::monotonic_raw_n
 fn advance(n: &mut Ntp) {
     let leap = n.advance(now());
     if leap != 0 {
-        crate::syscall::step_realtime(sched::realtime_offset_ns().saturating_add(leap as i64 * NS));
+        crate::syscall::step_realtime(sched::realtime_offset_ns().saturating_add(leap as i64 * NS), tai(n));
         crate::serial_print_str(if leap < 0 { "[CLOCK] leap second inserted
 " } else { "[CLOCK] leap second left out
 " });
@@ -48,7 +47,7 @@ fn apply(n: &mut Ntp) -> bool {
     if !armed { n.stop(); }
     let rate = n.rate();
     if RATE.swap(rate, Ordering::Relaxed) != rate { sched::set_clock_rate(rate); }
-    TAI.store(n.tai, Ordering::Relaxed);
+    if tai(n) != sched::tai_offset_ns() { crate::syscall::step_realtime(sched::realtime_offset_ns(), tai(n)); }
     armed
 }
 
@@ -61,7 +60,7 @@ extern "C" fn on_timer(_: usize) {
 /// The wall clock is set to `ns` (clock_settime, settimeofday).
 pub fn set_time(ns: u64) {
     let mut n = STATE.lock();
-    crate::syscall::step_realtime((ns as i64).saturating_sub(sched::monotonic_ns() as i64));
+    crate::syscall::step_realtime((ns as i64).saturating_sub(sched::monotonic_ns() as i64), tai(&n));
     n.clear();
     apply(&mut n);
 }
@@ -76,7 +75,7 @@ pub fn sys_adjtimex(ptr: usize) -> isize {
         if let Some(by) = Ntp::step(&t) {
             // No time before 1970 or past the end of the clock.
             if (sched::realtime_ns() as i64).checked_add(by).map_or(true, |v| v < 0) { return -22; }
-            crate::syscall::step_realtime(sched::realtime_offset_ns().saturating_add(by));
+            crate::syscall::step_realtime(sched::realtime_offset_ns().saturating_add(by), tai(&n));
             n.clear();
         }
         let r = n.adjtimex(&mut t, now());

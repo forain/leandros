@@ -559,6 +559,8 @@ struct PosixTimer {
     /// Created on a wall clock (CLOCK_REALTIME and its alarm/TAI variants):
     /// TIMER_ABSTIME values are wall-clock instants.
     realtime:    bool,
+    /// The wall clock is CLOCK_TAI, which also moves with the seconds between TAI and UTC.
+    tai:         bool,
     /// Armed with TIMER_ABSTIME on a wall clock: `deadline` is that instant
     /// translated onto `monotonic_ns`, and a clock step moves it
     /// (`clock_was_set`), as Linux re-programs absolute CLOCK_REALTIME timers.
@@ -576,7 +578,7 @@ struct PosixTimer {
 impl PosixTimer {
     const fn new() -> Self {
         Self { boottime: false, in_use: false, signo: 0, interval: 0, deadline: 0, overrun: 0, overrun_last: 0, owner_pid: 0,
-               sigev_value: 0, target_tid: 0, target_start: 0, clock: CK_MONO, realtime: false, abs_rt: false,
+               sigev_value: 0, target_tid: 0, target_start: 0, clock: CK_MONO, realtime: false, tai: false, abs_rt: false,
                clock_of: 0, clock_start: 0, room: 0 }
     }
 
@@ -1116,7 +1118,7 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
     if clock_start != 0 && OTHERS.lock().try_reserve(1).is_err() { return err_reply(-11); }
     let Some(room) = sched::sigq_timer_new() else { return err_reply(-11) }; // RLIMIT_SIGPENDING
     tbl.timers[slot] = PosixTimer { in_use: true, signo, owner_pid: pid, sigev_value, target_tid, target_start,
-                                    clock, realtime, boottime: matches!(clockid, CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM),
+                                    clock, realtime, tai: clockid == CLOCK_TAI, boottime: matches!(clockid, CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM),
                                     clock_of, clock_start, room, ..PosixTimer::new() };
     if clock_start != 0 {
         if let Some(i) = tbls[..timer_hwm()].iter().position(|t| t.in_use && t.pid == pid) {
@@ -1195,7 +1197,7 @@ fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: boo
     } else if abs {
         let target = if t.clock == CK_MONO && t.realtime {
             t.abs_rt = true;
-            sched::realtime_to_monotonic_ns(value_ns)
+            if t.tai { sched::tai_to_monotonic_ns(value_ns) } else { sched::realtime_to_monotonic_ns(value_ns) }
         } else if t.boottime {
             sched::boottime_to_monotonic_ns(value_ns)
         } else {
@@ -1319,9 +1321,13 @@ pub fn service_cpu_timers(tid: u32) {
 /// absolute CLOCK_REALTIME timer so it still expires at its wall-clock
 /// instant (wall = mono_old + old_off = mono_new + new_off), as Linux's
 /// `clock_was_set` re-programs them. Relative ones keep their interval.
-pub fn timers_clock_was_set(old_off: i64, new_off: i64) {
-    if old_off == new_off { return; }
-    timers_move(new_off.wrapping_sub(old_off), |t| t.abs_rt);
+/// `tai`: how far CLOCK_TAI went ahead of the wall clock at the same time.
+pub fn timers_clock_was_set(old_off: i64, new_off: i64, tai: i64) {
+    let step = new_off.wrapping_sub(old_off);
+    if step != 0 { timers_move(step, |t| t.abs_rt && !t.tai); }
+    // A leap second moves the wall clock and not CLOCK_TAI: 0.
+    let step = step.wrapping_add(tai);
+    if step != 0 { timers_move(step, |t| t.abs_rt && t.tai); }
 }
 
 /// The machine was asleep for `ns`: CLOCK_BOOTTIME timers are that much nearer.
