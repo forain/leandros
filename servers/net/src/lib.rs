@@ -1121,6 +1121,8 @@ struct BoundPath {
     is_abstract: bool,
     /// `SOCK_*` type of the socket that bound this address (EPROTOTYPE checks).
     sock_type:  u8,
+    /// listen() was called: only then do connect() and accept() work on it.
+    listening:  bool,
     /// Network namespace of the binder: abstract names are scoped by it.
     netns:      u16,
     /// shutdown() of a listener (`SHUT_RD_BIT`, `SHUT_WR_BIT`).
@@ -1143,7 +1145,7 @@ struct BoundPath {
 impl BoundPath {
     const fn new() -> Self {
         Self { in_use: false, path: [0u8; PATH_MAX], path_len: 0,
-               sock_id: 0, is_abstract: false, sock_type: 0, netns: 0, shut: 0, refs: 0,
+               sock_id: 0, is_abstract: false, sock_type: 0, listening: false, netns: 0, shut: 0, refs: 0,
                _owner_pid: 0, _owner_sock: 0 }
     }
 }
@@ -2579,6 +2581,23 @@ fn unix_listener_gone(sock_id: u64) {
         dbg("[NET] listener gone sid="); dbg_u(sock_id);
         dbg(" reset conn="); dbg_u(ci as u64); dbg("\r\n");
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, ci as u32));
+    }
+}
+
+/// Did the owner of the bound address `bound_idx` call listen()?
+fn unix_listening(bound_idx: usize) -> bool {
+    BOUND_PATHS.lock().get(bound_idx).map_or(false, |b| b.in_use && b.listening)
+}
+
+/// May a stream or seqpacket socket in this state connect (Linux
+/// unix_stream_connect)? With the address it is bound to, if it has one. The
+/// caller holds SOCK_TABLES, under which listen() works too.
+fn unix_may_connect(state: &SockState) -> Result<Option<usize>, i32> {
+    match *state {
+        SockState::Unbound { .. } => Ok(None),
+        SockState::UnixListening { bound_idx } if !unix_listening(bound_idx) => Ok(Some(bound_idx)),
+        SockState::UnixConnected { .. } | SockState::UnixPendingAccept { .. } => Err(-106), // EISCONN
+        _ => Err(-22),
     }
 }
 
@@ -4908,7 +4927,7 @@ pub fn force_bind_unix(path_str: &str, _port: u32) {
             path,
             path_len,
             sock_id: alloc_sock_id(),
-            is_abstract: false, sock_type: 0, netns: 0, shut: 0,
+            is_abstract: false, sock_type: 0, listening: false, netns: 0, shut: 0,
             // No fd names this one — it is bound on behalf of the system, and
             // the single reference is what keeps it alive for good.
             refs: 1,
@@ -5278,7 +5297,11 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             }
             ok_reply()
         }
-        AF_UNIX | _ => {
+        _ => {
+            // The family in the address must be the socket's.
+            let Some(me) = sock_entry(pid, fd) else { return err_reply(-9) };
+            if is_inet(me.domain) { return err_reply(sa::wrong_family(me.domain, addrlen)); }
+            if sa_family != AF_UNIX { return err_reply(-22); }
             // bind(addrlen == 2) on a datagram socket: Linux autobind.
             if addrlen == 2 && sa_family == AF_UNIX && unixdg::dg_entry(pid, fd).is_some() {
                 return match unixdg::autobind(pid, fd) { Ok(()) => ok_reply(), Err(e) => err_reply(e) };
@@ -5287,6 +5310,9 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             // Not an AF_UNIX address: EINVAL, as unix_bind answers.
             let Some(ua) = ua.filter(|u| u.len <= PATH_MAX) else { return err_reply(-22) };
             let (pbytes, path_len) = (ua.name, ua.len);
+            // A socket is bound once. (Linux also lets a connected one take a
+            // name; here the connection and the name share the state.)
+            if !matches!(me.state, SockState::Unbound { .. }) { return err_reply(-22); }
             let is_abstract = pbytes[0] == 0;
             let sock_id = alloc_sock_id();
             let nsid_b = sock_netns(pid, slot);
@@ -5305,22 +5331,16 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
                     -17 => return err_reply(-98), // node exists → EADDRINUSE
                     e   => return make_reply(e as i64), // ENOENT/EACCES/EOPNOTSUPP/ENOSPC
                 }
-            } else {
-                // Abstract namespace: byte-matched here, never a VFS node.
-                let nsid = sock_netns(pid, slot);
-                let bound = BOUND_PATHS.lock();
-                for bp in bound.iter() {
-                    if bp.in_use && bp.is_abstract && bp.netns == nsid && bp.path_len == path_len
-                       && bp.path[..path_len] == pbytes[..path_len] {
-                        return err_reply(-98); // EADDRINUSE
-                    }
-                }
             }
 
-            let bind_e = sock_entry(pid, fd);
-            let bind_ty = bind_e.as_ref().map_or(0, |e| e.sock_type & 0xf);
-            let bind_ofd = bind_e.as_ref().map_or(0, |e| e.ofd);
+            let bind_ty = me.sock_type & 0xf;
             let mut bound = BOUND_PATHS.lock();
+            // Abstract namespace: byte-matched here, never a VFS node, and
+            // taken in the hold that found the name free.
+            if is_abstract && bound.iter().any(|bp| bp.in_use && bp.is_abstract && bp.netns == nsid_b
+                && bp.path_len == path_len && bp.path[..path_len] == pbytes[..path_len]) {
+                return err_reply(-98); // EADDRINUSE
+            }
             let idx = match bound.iter().position(|b| !b.in_use) {
                 Some(i) => i,
                 // Pathname node already created; leave it as a stale socket file
@@ -5328,29 +5348,31 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
                 None => return err_reply(-12),
             };
             bound[idx] = BoundPath { in_use: true, path: pbytes, path_len,
-                                     sock_id, is_abstract, sock_type: bind_ty, shut: 0, netns: if is_abstract { nsid_b } else { 0 }, refs: 1,
+                                     sock_id, is_abstract, sock_type: bind_ty, listening: false, shut: 0, netns: if is_abstract { nsid_b } else { 0 }, refs: 1,
                                      _owner_pid: pid, _owner_sock: slot };
             drop(bound);
             // A datagram socket receives into an inbox keyed by its sock_id,
             // published before the state that makes the name connectable.
-            if bind_ty == SOCK_DGRAM as u8 && bind_e.as_ref().map_or(false, |e| e.domain as usize == AF_UNIX) {
-                unixdg::create(sock_id, sock_opts(bind_ofd).dg_peer);
+            if bind_ty == SOCK_DGRAM as u8 {
+                unixdg::create(sock_id, sock_opts(me.ofd).dg_peer);
             }
 
-            // Scope the SOCK_TABLES lock so it is released before any
-            // free_bound_idx (which takes BOUND_PATHS) — the two are never held
-            // nested, keeping BOUND_PATHS strictly a leaf.
-            let ok = {
+            // Scope the SOCK_TABLES lock so it is released before
+            // free_bound_idx, which takes other locks after BOUND_PATHS. The
+            // state is asked again: another thread may have bound, connected
+            // or closed the socket meanwhile.
+            let r = {
                 let mut tbls = SOCK_TABLES.lock();
-                match find_tbl(pid, &mut *tbls) {
-                    Some(t) if slot < t.socks.len() && t.socks[slot].in_use => {
-                        t.socks[slot].state = SockState::UnixListening { bound_idx: idx };
-                        true
+                match find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)).filter(|e| e.in_use) {
+                    Some(e) if matches!(e.state, SockState::Unbound { .. }) => {
+                        e.state = SockState::UnixListening { bound_idx: idx };
+                        0
                     }
-                    _ => false,
+                    Some(_) => -22,
+                    None => -9,
                 }
             };
-            if !ok { free_bound_idx(idx); return err_reply(-9); }
+            if r != 0 { free_bound_idx(idx); return err_reply(r); }
             ok_reply()
         }
     }
@@ -5428,15 +5450,14 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
             return err_reply(-EOPNOTSUPP);
         }
         match tbl.socks[slot].state {
-            // `handle_bind` is what marks an AF_UNIX socket UnixListening, so
-            // this server has one state where Linux has two: "bound, still
-            // TCP_CLOSE" and "already TCP_LISTEN". Linux answers 0 to both —
-            // a repeat listen() only updates sk_max_ack_backlog — so
-            // collapsing them onto one success arm is faithful, and listen()
-            // stays idempotent. Nothing is re-armed: bind() already published
-            // the address, and re-running any of it would be the same
-            // orphaned-listener bug `07d461c` avoided on the AF_INET side.
-            SockState::UnixListening { .. } => ok_reply(),
+            // `UnixListening` is any bound AF_UNIX socket; `listening` in its
+            // address says which of Linux's two states it is in, TCP_CLOSE or
+            // TCP_LISTEN. Linux answers 0 in both: a repeated listen() only
+            // updates sk_max_ack_backlog.
+            SockState::UnixListening { bound_idx } => {
+                if let Some(b) = BOUND_PATHS.lock().get_mut(bound_idx).filter(|b| b.in_use) { b.listening = true; }
+                ok_reply()
+            }
             // Everything else is EINVAL:
             //   Unbound            — never bound, Linux's `!u->addr` gate.
             //   UnixConnected      — a socketpair end, an accepted socket, or
@@ -5590,6 +5611,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                 if bound_idx >= MAX_BOUND || !bound[bound_idx].in_use {
                     return err_reply(-11); // listener's address gone → nothing to accept
                 }
+                if !bound[bound_idx].listening { return err_reply(-22); } // bound only
                 (bound[bound_idx].sock_id, bound[bound_idx].shut)
             };
             let l_pc = sock_opts(listen_ofd).passcred;
@@ -5602,6 +5624,10 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     // The accepting socket is end B; record its creds for the
                     // connector's SO_PEERCRED.
                     let cred_b = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
+                    // The descriptor first: without one the connection stays
+                    // on the backlog for the next accept (Linux too).
+                    let tbl = find_tbl(pid, &mut *tbls).unwrap();
+                    let new_slot = match tbl.alloc() { Ok(s) => s, Err(e) => return err_reply(e) };
                     {
                         let mut c = UNIX_CONNS.lock();
                         // "A pending entry exists" no longer implies "the
@@ -5628,8 +5654,6 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         // writable/connected (an edge for it).
                         c[conn_idx].seq = c[conn_idx].seq.wrapping_add(1);
                     }
-                    let tbl = find_tbl(pid, &mut *tbls).unwrap();
-                    let new_slot = match tbl.alloc() { Ok(s) => s, Err(e) => return err_reply(e) };
                     tbl.socks[new_slot] = SockEntry {
                         state:      SockState::UnixConnected { conn_idx, is_a: false },
                         in_use:     true,
@@ -6075,7 +6099,12 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
     }
 
     if sa_family == AF_INET || sa_family == AF_INET6 {
-        let sdom = sock_entry(pid, fd).map_or(AF_INET, |e| e.domain as usize);
+        let Some(me) = sock_entry(pid, fd) else { return err_reply(-9) };
+        let sdom = me.domain as usize;
+        if !is_inet(me.domain) { return err_reply(-22); } // unix_validate_addr
+        // A ping or raw socket keeps no destination here, so it cannot be
+        // connected (Linux can); it stays what it is.
+        if matches!(me.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { return err_reply(-EOPNOTSUPP); }
         let parsed = match sa::parse_for(sdom, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
         let port = parsed.port;
         let remote_ip = parsed.ip;
@@ -6148,6 +6177,8 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
             if let SockState::InetConnected { .. } = tbl.socks[slot].state {
                 return err_reply(if tbl.socks[slot].connecting { -114 } else { -106 });
             }
+            // A listening one: EISCONN (inet_stream_connect), it keeps listening.
+            if let SockState::InetListening { .. } = tbl.socks[slot].state { return err_reply(-106); }
         }
         // A UDP socket that already sent or bound owns a smoltcp socket on
         // its port: connect() only (re)sets the peer. Creating a second one,
@@ -6261,10 +6292,13 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         drivers::netdev::kick();
         reply
     } else {
-        // AF_UNIX Connect
+        // AF_UNIX Connect. The family in the address must be the socket's.
+        let Some(me) = sock_entry(pid, fd) else { return err_reply(-9) };
+        if is_inet(me.domain) { return err_reply(sa::wrong_family(me.domain, addrlen)); }
         if sa_family == AF_UNSPEC {
             if let Some(r) = unixdg::disconnect(pid, fd) { return r; }
         }
+        if sa_family != AF_UNIX { return err_reply(-22); }
         if addrlen < 3 || addrlen > 2 + PATH_MAX { return err_reply(-22); }
         // Not an AF_UNIX address: EINVAL, as unix_stream_connect answers.
         let Some(ua) = ua.filter(|u| u.len <= PATH_MAX) else { return err_reply(-22) };
@@ -6276,7 +6310,9 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         };
         // A stream or seqpacket connect to another kind of socket (a datagram
         // name) is EPROTOTYPE, before any embryo exists.
-        if tgt_ty != 0 && sock_entry(pid, fd).map_or(false, |e| e.sock_type & 0xf != tgt_ty) { return err_reply(-91); }
+        if tgt_ty != 0 && me.sock_type & 0xf != tgt_ty { return err_reply(-91); }
+        // Bound, but nobody listens: ECONNREFUSED.
+        if !BOUND_PATHS.lock().iter().any(|b| b.in_use && b.sock_id == sock_id && b.listening) { return err_reply(-111); }
 
         // The connecting socket becomes end A at accept time; capture its creds.
         let cred = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
@@ -6295,8 +6331,9 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         };
         orphans.drop_all();
 
-        // The entry and the listener's backlog in one SOCK_TABLES hold: an
-        // accept() (which scans under SOCK_TABLES too) that took it before
+        // The entry's state is asked and changed in one SOCK_TABLES hold, and
+        // the connection is on the listener's backlog only now, in that hold:
+        // an accept() (which scans under SOCK_TABLES too) that took it before
         // the entry existed would leave the entry pending for ever. A
         // listener that was closed or shut down meanwhile takes nobody any
         // more; with BOUND_PATHS held it cannot go in between, and one that
@@ -6304,23 +6341,28 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         let queued = {
             let mut tbls = SOCK_TABLES.lock();
             let ent = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)).filter(|e| e.in_use);
+            let may = ent.as_ref().map_or(Err(-9), |e| unix_may_connect(&e.state));
             let mut conns = UNIX_CONNS.lock();
             let bound = BOUND_PATHS.lock();
             let takes = bound.iter().any(|b| b.in_use && b.sock_id == sock_id && b.shut & SHUT_RD_BIT == 0);
-            match ent {
-                Some(e) if takes => {
+            let may = if takes { may } else { may.and(Err(-111)) };
+            match (ent, may) {
+                (Some(e), Ok(_)) => {
                     e.state = SockState::UnixPendingAccept { conn_idx, sock_id };
                     conns[conn_idx].pending_sid = sock_id;
                     conns[conn_idx].pending_ord = PENDING_ORD.fetch_add(1, Ordering::Relaxed);
-                    0
                 }
-                e => {
-                    conns[conn_idx].in_use = false;
-                    if e.is_some() { -111 } else { -9 }
-                }
+                _ => conns[conn_idx].in_use = false,
             }
+            may
         };
-        if queued != 0 { return err_reply(queued); }
+        match queued {
+            // The connection has no place for a name, so the one the socket
+            // was bound to is given back (Linux keeps it).
+            Ok(Some(idx)) => free_bound_idx(idx),
+            Ok(None) => {}
+            Err(e) => return err_reply(e),
+        }
         dbg("[NET] connect pid="); dbg_u(pid as u64);
         dbg(" fd="); dbg_u(fd as u64);
         dbg(" conn="); dbg_u(conn_idx as u64);

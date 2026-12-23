@@ -62,6 +62,13 @@ pub fn parse_for(domain: usize, ptr: usize, len: usize) -> Result<SockAddr, i32>
     Ok(a)
 }
 
+/// bind() or connect() of an inet socket with an address of another family:
+/// EINVAL when it is too short for the socket's own, else EAFNOSUPPORT (Linux).
+pub fn wrong_family(domain: u8, len: usize) -> i32 {
+    let need = if domain as usize == AF_INET6 { SIN6_MIN } else { SIN_LEN };
+    if len < need { -22 } else { -97 }
+}
+
 /// Build the sockaddr for `ep` as seen by a socket of `domain`.
 pub fn encode(domain: usize, ip: IpAddress, port: u16, scope: u32) -> ([u8; SIN6_LEN], usize) {
     let mut sa = [0u8; SIN6_LEN];
