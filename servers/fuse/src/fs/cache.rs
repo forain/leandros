@@ -112,9 +112,17 @@ impl AddressSpaceOps for FuseAs<'_> {
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.fs.cur_size(ino)) }
 }
 
-/// Held while a write that may extend one inode, or a truncate of it, is in flight.
+/// Held while a write that may extend one inode, or a truncate of it, is in flight, also across the daemon's answers. A kill
+/// of the group waits for it (`critical`): a holder reaped in place would keep the inode closed for ever. The waits under
+/// it end for every signal and when the process exits (`kenv::has_signal`), or have a deadline.
 pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
-impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); kenv::wake_poll(); } }
+impl Drop for AppendGate<'_> {
+    fn drop(&mut self) {
+        self.fs.pc.busy.lock().remove(&self.ino);
+        kenv::wake_poll();
+        KSTORE.critical(false);
+    }
+}
 
 /// A read, write or notification still running at the unmount can cache pages after `pc_shutdown`; each holds the
 /// file system, so what they left goes with the last of them.
@@ -342,7 +350,9 @@ impl FuseFs {
 
     pub(super) fn gate(&self, ino: Ino) -> R<AppendGate<'_>> {
         loop {
+            KSTORE.critical(true); // before the entry; the guard ends it
             if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
+            KSTORE.critical(false);
             if self.tr.dead() { return Err(ENOTCONN); }
             if kenv::has_signal() { return Err(Errno(4)); }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 1_000_000);
