@@ -33,6 +33,10 @@ mod nr { pub const CGT: i64 = 113; pub const CGR: i64 = 114;
 
 #[cfg(target_arch = "x86_64")] const WRITE: i64 = 1;
 #[cfg(target_arch = "aarch64")] const WRITE: i64 = 64;
+#[cfg(target_arch = "x86_64")] const MPROTECT: i64 = 10;
+#[cfg(target_arch = "aarch64")] const MPROTECT: i64 = 226;
+#[cfg(target_arch = "x86_64")] const MREMAP: i64 = 25;
+#[cfg(target_arch = "aarch64")] const MREMAP: i64 = 216;
 #[cfg(target_arch = "x86_64")] const NANOSLEEP: i64 = 35;
 #[cfg(target_arch = "aarch64")] const NANOSLEEP: i64 = 101;
 #[cfg(target_arch = "x86_64")] const SETAFF: i64 = 203;
@@ -422,7 +426,67 @@ unsafe fn test_vvar_readonly() -> bool {
     check("vdso_vvar_readonly", killed && alive)
 }
 
+/// Both pages keep their rights, also in a child and after a move.
+unsafe fn test_rights() -> bool {
+    const EACCES: i64 = -13;
+    let v = vd();
+    let (data, image) = ((v.base - 4096) as i64, v.base as i64);
+    let refused = || [(data, 4096), (image, 4096), (data, 8192)].iter().all(|&(a, n)|
+        rt::raw_syscall(MPROTECT, [a, n, 3, 0, 0, 0]) == EACCES && rt::raw_syscall(MPROTECT, [a, n, 2, 0, 0, 0]) == EACCES);
+    let mut ok = refused();
+    let pid = fork();
+    if pid == 0 {
+        let kept = refused();
+        let to = rt::raw_syscall(MREMAP, [data, 4096, 4096, 1 | 4, 0, 0]); // MAYMOVE|DONTUNMAP: private memory only
+        let to = if to < 0 && to > -4096 { rt::raw_syscall(MREMAP, [data, 4096, 4096, 1 | 2, 0x5000_0000, 0]) } else { to };
+        let moved = to < 0 && to > -4096 || rt::raw_syscall(MPROTECT, [to, 4096, 3, 0, 0, 0]) == EACCES;
+        _exit(if kept && moved { 0 } else { 1 });
+    }
+    let mut st = 1; waitpid(pid, &mut st, 0);
+    ok &= st == 0;
+    // Less than the full rights and back again is the process's own affair.
+    ok &= rt::raw_syscall(MPROTECT, [image, 4096, 1, 0, 0, 0]) == 0 && rt::raw_syscall(MPROTECT, [image, 4096, 5, 0, 0, 0]) == 0;
+    let mut a = Ts::default();
+    check("vdso_rights", ok && (v.cgt)(1, &mut a) == 0)
+}
+
+/// Cost per clock_gettime in tenths of a nanosecond, best of five runs.
+unsafe fn cost(n: u64, get: impl Fn(&mut Ts)) -> u64 {
+    let mut best = u64::MAX;
+    for _ in 0..5 {
+        let (mut a, mut b, mut t) = (Ts::default(), Ts::default(), Ts::default());
+        sys_cgt(4, &mut a);
+        for _ in 0..n { get(&mut t); }
+        sys_cgt(4, &mut b);
+        best = best.min((ns(&b) - ns(&a)) as u64 * 10 / n);
+    }
+    best
+}
+
+/// One line with the clocks' cost. The syscalls of MONOTONIC and MONOTONIC_RAW
+/// differ in the kernel's reading only: `monotonic_ns` against the raw one.
+unsafe fn bench_line() {
+    let v = vd();
+    let costs = [
+        ("vdso_mono=", cost(40_000, |t| { (v.cgt)(1, t); })),
+        (" vdso_real=", cost(40_000, |t| { (v.cgt)(0, t); })),
+        (" vdso_raw=", cost(40_000, |t| { (v.cgt)(4, t); })),
+        (" sys_mono=", cost(10_000, |t| { sys_cgt(1, t); })),
+        (" sys_raw=", cost(10_000, |t| { sys_cgt(4, t); })),
+    ];
+    out("  CLOCKCOST ns:");
+    for (i, (name, c)) in costs.iter().enumerate() {
+        if i == 0 { out(" "); }
+        let mut b = [0u8; 24];
+        out(name); out(num(c / 10, &mut b));
+        let mut b = [0u8; 24];
+        out("."); out(num(c % 10, &mut b));
+    }
+    out("\n");
+}
+
 unsafe fn bench() {
+    bench_line();
     let v = vd();
     let mut t = Ts::default();
     let n = 200_000u64;
@@ -470,6 +534,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !test_realtime_step() { fails += 1; }
     if !test_fork_exec() { fails += 1; }
     if !test_vvar_readonly() { fails += 1; }
+    if !test_rights() { fails += 1; }
     bench();
     puts(b"--- vdsotest done ---\0".as_ptr());
     fails

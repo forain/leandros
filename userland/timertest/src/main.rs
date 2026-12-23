@@ -22,6 +22,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 mod posixtime;
+mod timex;
 
 type c_int = i32;
 type c_long = i64;
@@ -116,6 +117,8 @@ mod nr {
     pub const EPOLL_PWAIT2: i64 = 441;
     pub const GETTID: i64 = 186;
     pub const CLOCK_SETTIME: i64 = 227;
+    pub const ADJTIMEX: i64 = 159;
+    pub const CLOCK_ADJTIME: i64 = 305;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -134,6 +137,8 @@ mod nr {
     pub const EPOLL_PWAIT2: i64 = 441;
     pub const GETTID: i64 = 178;
     pub const CLOCK_SETTIME: i64 = 112;
+    pub const ADJTIMEX: i64 = 171;
+    pub const CLOCK_ADJTIME: i64 = 266;
 }
 
 const TFD_TIMER_ABSTIME: i64 = 1;
@@ -226,6 +231,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         return f;
     }
 
+    // `timertest adjtimex`: only the calls that steer the clock.
+    if argc > 1 && *(*argv.add(1)) == b'a' { return timex::all(); }
+
     if !test_timer_create_delete_slot_zero() { failures += 1; }
     if !test_timer_oneshot_signal_delivery() { failures += 1; }
     if !test_timer_periodic_overrun() { failures += 1; }
@@ -264,6 +272,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !posixtime::test_sigev_thread_callback() { failures += 1; }
     if !posixtime::test_clock_step_moves_realtime_waiters() { failures += 1; }
     if !posixtime::test_times_and_loadavg() { failures += 1; }
+    failures += timex::all();
 
     puts(b"--- timertest done ---\n\0".as_ptr());
     failures

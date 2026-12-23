@@ -100,7 +100,7 @@ A related trap: a missing `cld` on kernel entry left `RFLAGS.DF` set after musl'
 
 ## Procfs counters
 
-Kernel-side CPU questions — "is this process busy, or is the kernel busy on its behalf?" — are answered from a handful of `/proc` files. All are cumulative since boot: read twice over a fixed window and diff. The guest has no `grep`, so pull the files to the host (`remote.py pull`, or the runner's `--post` output) and analyse them there.
+Kernel-side CPU questions — "is this process busy, or is the kernel busy on its behalf?" — are answered from a handful of `/proc` files. Those of ours (`PROC_ROOT_FILES`) are for the administrator: mode 0400, `CAP_SYS_ADMIN` in the initial user namespace. All are cumulative since boot: read twice over a fixed window and diff. The guest has no `grep`, so pull the files to the host (`remote.py pull`, or the runner's `--post` output) and analyse them there.
 
 | File | Lines | Use |
 |---|---|---|

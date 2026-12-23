@@ -42,6 +42,7 @@ mod fstype;
 mod fsdetach;
 mod syscall;
 mod vdso;
+mod timex;
 mod bpf;
 mod mem;
 mod firmware;
@@ -742,6 +743,8 @@ fn push_stamp(st: &mut Stage, direct: bool) {
 
 /// Turn line staging on (BSP, right before it enters the scheduler).
 pub fn console_staging_enable() {
+    // `abi.lax=0`: an option number no table knows gets Linux's errno instead of 0 (`abi_noop`).
+    abi_noop::set_strict(cmdline_knob("abi.lax") == Some("0"));
     // `printk.time=0` turns the "[   12.345678] " line prefix off (default on).
     if cmdline_knob("printk.time").map_or(false, |v| v == "0") {
         PRINTK_TIME.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -2473,6 +2476,7 @@ fn kfacil_init(hhdm_offset: u64) {
         panic!("[KVA] could not create the ioremap/vmap window (task table needs it)");
     } else {
         mm::kstack::init();
+        mm::vheap::init();
         mm::kstack::set_extra_render(kstack_extra_render);
         if !sched::tasktab_init() { panic!("[KERN] tasktab: cannot map the task-table window"); }
         serial_print_str(&alloc::format!("[KERN] tasktab: cap {}/{}\n", mm::tasktab::cap(), sched::runqueue::MAX_TASKS));
@@ -2527,6 +2531,7 @@ extern "C" fn fault_test_thread(ms: usize) -> ! {
 /// Board hook at the start of every fatal stop (panic, fatal fault):
 /// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
 fn fatal_begin() {
+    mm::vheap::disable();
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
     #[cfg(target_arch = "x86_64")]

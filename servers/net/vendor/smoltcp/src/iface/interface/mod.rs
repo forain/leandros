@@ -72,6 +72,20 @@ macro_rules! check {
 }
 use check;
 
+/// LEANDROS: `set_hardware_addr` was given an address no interface can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AddressError;
+
+impl core::fmt::Display for AddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "not a unicast address of this medium")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for AddressError {}
+
 /// A  network interface.
 ///
 /// The network interface logically owns a number of other data structures; to avoid
@@ -332,25 +346,16 @@ impl Interface {
 
     /// Set the HardwareAddress address of the interface.
     ///
-    /// # Panics
-    /// This function panics if the address is not unicast, and if the medium is not Ethernet or
-    /// Ieee802154.
+    /// LEANDROS: an address that is not unicast or not of the device's medium
+    /// is an error, and the interface keeps the one it has.
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-    pub fn set_hardware_addr(&mut self, addr: HardwareAddress) {
+    pub fn set_hardware_addr(&mut self, addr: HardwareAddress) -> Result<(), AddressError> {
+        if addr.medium() != self.inner.caps.medium || !addr.is_unicast() {
+            return Err(AddressError);
+        }
         self.inner.epoch = self.inner.epoch.wrapping_add(1);
-        #[cfg(all(feature = "medium-ethernet", not(feature = "medium-ieee802154")))]
-        assert!(self.inner.caps.medium == Medium::Ethernet);
-        #[cfg(all(feature = "medium-ieee802154", not(feature = "medium-ethernet")))]
-        assert!(self.inner.caps.medium == Medium::Ieee802154);
-
-        #[cfg(all(feature = "medium-ieee802154", feature = "medium-ethernet"))]
-        assert!(
-            self.inner.caps.medium == Medium::Ethernet
-                || self.inner.caps.medium == Medium::Ieee802154
-        );
-
-        InterfaceInner::check_hardware_addr(&addr);
         self.inner.hardware_addr = addr;
+        Ok(())
     }
 
     /// Get the IP addresses of the interface.
@@ -393,13 +398,18 @@ impl Interface {
 
     /// Update the IP addresses of the interface.
     ///
-    /// # Panics
-    /// This function panics if any of the addresses are not unicast.
-    pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
+    /// LEANDROS: false if `f` left an address that is neither unicast nor
+    /// unspecified; the interface keeps the addresses it had.
+    pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) -> bool {
+        let mut addrs = self.inner.ip_addrs.clone();
+        f(&mut addrs);
+        if !InterfaceInner::check_ip_addrs(&addrs) {
+            return false;
+        }
         self.inner.epoch = self.inner.epoch.wrapping_add(1);
-        f(&mut self.inner.ip_addrs);
+        self.inner.ip_addrs = addrs;
         InterfaceInner::flush_cache(&mut self.inner);
-        InterfaceInner::check_ip_addrs(&self.inner.ip_addrs)
+        true
     }
 
     /// Check whether the interface has the given IP address assigned.
@@ -1251,19 +1261,10 @@ impl InterfaceInner {
         self.now = now
     }
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-    fn check_hardware_addr(addr: &HardwareAddress) {
-        if !addr.is_unicast() {
-            panic!("Hardware address {addr} is not unicast")
-        }
-    }
-
-    fn check_ip_addrs(addrs: &[IpCidr]) {
-        for cidr in addrs {
-            if !cidr.address().is_unicast() && !cidr.address().is_unspecified() {
-                panic!("IP address {} is not unicast", cidr.address())
-            }
-        }
+    fn check_ip_addrs(addrs: &[IpCidr]) -> bool {
+        addrs
+            .iter()
+            .all(|cidr| cidr.address().is_unicast() || cidr.address().is_unspecified())
     }
 
     #[cfg(feature = "medium-ieee802154")]
@@ -1617,6 +1618,15 @@ impl InterfaceInner {
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
+        // LEANDROS: a connection has two unicast ends (Linux tcp_v4_rcv,
+        // tcp_v4_conn_request, tcp_v6_conn_request).
+        if !src_addr.is_unicast()
+            || !dst_addr.is_unicast()
+            || self.is_broadcast(&src_addr)
+            || self.is_broadcast(&dst_addr)
+        {
+            return None;
+        }
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
         let tcp_repr = check!(TcpRepr::parse(
             &tcp_packet,
@@ -1901,6 +1911,7 @@ impl InterfaceInner {
 
         // The request got dispatched, limit the rate on the cache.
         self.neighbor_cache.limit_rate(self.now);
+        self.neighbor_cache.note_request(dst_addr, self.now);
         neighbor_stat(NS_PENDING);
         Err(DispatchError::NeighborPending)
     }
@@ -1920,7 +1931,9 @@ impl InterfaceInner {
         frag: &mut Fragmenter,
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
-        assert!(!ip_repr.dst_addr().is_unspecified());
+        if ip_repr.dst_addr().is_unspecified() {
+            return Err(DispatchError::NoRoute);
+        }
 
         // Dispatch IEEE802.15.4:
 
@@ -2080,7 +2093,9 @@ impl InterfaceInner {
                         repr.payload_len = first_frag_ip_len - repr.buffer_len();
 
                         // Emit the IP header to the buffer.
-                        emit_ip(&ip_repr, &mut frag.buffer, false);
+                        // LEANDROS: only as long as the packet; the buffer may
+                        // still have the length of a larger one.
+                        emit_ip(&ip_repr, &mut frag.buffer[..total_ip_len], false);
 
                         let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut frag.buffer[..]);
                         frag.ipv4.ident = ipv4_id;
@@ -2189,7 +2204,9 @@ impl InterfaceInner {
                             frag.ipv6.dst_hardware_addr = dst_hardware_addr;
                         }
                         // The whole packet: header, then payload.
-                        emit_ip(&ip_repr, &mut frag.buffer, false);
+                        // LEANDROS: only as long as the packet; the buffer may
+                        // still have the length of a larger one.
+                        emit_ip(&ip_repr, &mut frag.buffer[..total_ip_len], false);
                         let repr = match &ip_repr { IpRepr::Ipv6(r) => *r, _ => unreachable!() };
                         frag.is_v6 = true;
                         frag.packet_len = total_ip_len;

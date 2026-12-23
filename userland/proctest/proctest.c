@@ -35,6 +35,7 @@
  *                        under task/<tid>/)
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
  *   syscall_path_trace   /proc/syscall_trace_pid <tgid> logs [SCTRACE] path lines
  * lifetime:
  *   clone3_exit_signal   clone3 exit_signal SIGUSR1: the parent gets SIGUSR1
@@ -2119,6 +2120,95 @@ static void environ_fdpass(void) {
     pass(n);
 }
 
+/* The files of /proc that take a write: each reads back what was set, wants the right to at the open, at the write and at an
+ * open through /proc/self/fd, and is procfs for fstatfs. */
+static ssize_t proc_get(const char *path, char *b, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t r = read(fd, b, cap - 1);
+    close(fd);
+    b[r > 0 ? r : 0] = 0;
+    return r;
+}
+static void proc_write_files(void) {
+    const char *n = "proc_write_files";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    static const struct { const char *path, *bad; int own; } f[] = {
+        { "/proc/self/comm", NULL, 1 },
+        { "/proc/self/oom_score_adj", "x", 1 },
+        { "/proc/sys/net/ipv4/ip_forward", "x", 0 },
+        { "/proc/sys/user/max_net_namespaces", "x", 0 },
+        { "/proc/sys/fs/inotify/max_user_watches", "x", 0 },
+        { "/proc/sys/net/ipv6/dhcp6_duid", "x", 0 },
+        { "/proc/syscall_trace_pid", "x", 0 },
+        { "/proc/leandros_asfree", "x", 0 },
+        { "/proc/leandros_timer", "x", 0 },
+        { "/proc/sys/vm/drop_caches", "9", 0 },
+    };
+    enum { N = sizeof f / sizeof *f };
+    int bad = 0, fds[N];
+    for (int i = 0; i < N; i++) {
+        char was[512], now[512], lp[40];
+        struct statfs sf;
+        if (proc_get(f[i].path, was, sizeof was) < 0) { printf("  %s: read: %s\n", f[i].path, strerror(errno)); bad++; }
+        int r = open(f[i].path, O_RDONLY);
+        errno = 0;
+        if (r < 0 || write(r, "0", 1) != -1 || errno != EBADF) { printf("  %s: write to a read-only fd: %s\n", f[i].path, strerror(errno)); bad++; }
+        if (r >= 0) close(r);
+        int w = fds[i] = open(f[i].path, O_RDWR);
+        if (w < 0) { printf("  %s: open for writing: %s\n", f[i].path, strerror(errno)); bad++; continue; }
+        if (fstatfs(w, &sf) || sf.f_type != 0x9fa0) { printf("  %s: fstatfs type %lx\n", f[i].path, (unsigned long)sf.f_type); bad++; }
+        errno = 0;
+        if (f[i].bad && (write(w, f[i].bad, strlen(f[i].bad)) != -1 || errno != EINVAL)) { printf("  %s: took '%s' (%s)\n", f[i].path, f[i].bad, strerror(errno)); bad++; }
+        if (i < 7) {    /* the others do not read as what was written */
+            size_t l = strlen(was);
+            snprintf(lp, sizeof lp, "/proc/self/fd/%d", w);
+            int w2 = open(lp, O_WRONLY);
+            if (write(w, was, l) != (ssize_t)l || (w2 >= 0 && write(w2, was, l) != (ssize_t)l) || proc_get(f[i].path, now, sizeof now) < 0 || strcmp(was, now)) {
+                printf("  %s: wrote '%s', reads '%s' (%s)\n", f[i].path, was, now, strerror(errno)); bad++;
+            }
+            if (w2 >= 0) close(w2);
+        }
+    }
+    int c1 = fds[N - 1];
+    if (c1 >= 0 && write(c1, "1", 1) != 1) { printf("  drop_caches: %s\n", strerror(errno)); bad++; }
+    /* a new value each, then the old one */
+    int p = fork();
+    if (p == 0) {
+        char b[64];
+        int c = open("/proc/self/comm", O_WRONLY), o = open("/proc/self/oom_score_adj", O_WRONLY);
+        if (write(c, "newname\n", 8) != 8 || proc_get("/proc/self/comm", b, sizeof b) < 0 || strcmp(b, "newname\n")) _exit(1);
+        if (write(o, "321", 3) != 3 || proc_get("/proc/self/oom_score_adj", b, sizeof b) < 0 || atoi(b) != 321) _exit(2);
+        if (write(o, "1001", 4) != -1 || errno != EINVAL) _exit(3);
+        _exit(0);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("  comm, oom_score_adj: child st=%#x\n", st); bad++; }
+    /* without the right */
+    p = fork();
+    if (p == 0) {
+        int e = 0;
+        if (setgid(1000) || setuid(1000)) _exit(100);
+        for (int i = 0; i < N; i++) {
+            char lp[40];
+            const char *path = !f[i].own ? f[i].path : i == 0 ? "/proc/1/comm" : "/proc/1/oom_score_adj";
+            errno = 0;
+            if (open(path, O_WRONLY) >= 0 || errno != EACCES) { printf("  %s: open as uid 1000: %s\n", path, strerror(errno)); e++; }
+            if (f[i].own || fds[i] < 0) continue;
+            errno = 0;
+            if (write(fds[i], "0", 1) != -1 || (errno != EPERM && errno != EACCES)) { printf("  %s: write as uid 1000: %s\n", path, strerror(errno)); e++; }
+            snprintf(lp, sizeof lp, "/proc/self/fd/%d", fds[i]);
+            if (open(lp, O_WRONLY) >= 0) { printf("  %s: opened again as uid 1000\n", path); e++; }
+        }
+        fflush(stdout);
+        _exit(e);
+    }
+    waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("  uid 1000: child st=%#x\n", st); bad++; }
+    for (int i = 0; i < N; i++) if (fds[i] >= 0) close(fds[i]);
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
+
 static void maps_other_uid(void) {
     const char *n = "maps_other_uid";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
@@ -2131,6 +2221,37 @@ static void maps_other_uid(void) {
         if (fd >= 0 || errno != EACCES) _exit(12);
         fd = open("/proc/1/smaps", O_RDONLY);
         if (fd >= 0 || errno != EACCES) _exit(13);
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+/* The kernel's own diagnostic files are for the administrator: 0400, EACCES for others; module addresses read 0. */
+static void diag_files_root_only(void) {
+    const char *n = "diag_files_root_only";
+    static const char *f[] = { "sysstat", "kmemstat", "kobjcount", "wakestat", "epollstat", "pollfds", "rqhold", "lockstat", "lockdep", "kstackstat", "vtstat", "vtgrid" };
+    char p[64]; struct stat sb;
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        snprintf(p, sizeof p, "/proc/%s", f[i]);
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) { fail(n, "root open %s: %s", p, strerror(errno)); return; }
+        close(fd);
+        if (stat(p, &sb) || (sb.st_mode & 07777) != 0400) { fail(n, "%s mode %o", p, (unsigned)sb.st_mode); return; }
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+            snprintf(p, sizeof p, "/proc/%s", f[i]);
+            if (open(p, O_RDONLY) >= 0 || errno != EACCES) _exit(10 + (int)i);
+        }
+        FILE *m = fopen("/proc/modules", "r");
+        char l[256];
+        if (!m) _exit(2);
+        while (fgets(l, sizeof l, m)) { char *a = strstr(l, " 0x"); if (a && strspn(a + 3, "0") != strcspn(a + 3, "\n")) _exit(3); }
         _exit(0);
     }
     int st = 0; waitpid(c, &st, 0);
@@ -2718,8 +2839,10 @@ int main(int argc, char **argv) {
     proc_stable_ino();
     proc_seq_short();
     environ_fdpass();
+    proc_write_files();
     maps_other_uid();
     syscall_wchan_gate();
+    diag_files_root_only();
     mountinfo_dead_ns();
     mountinfo_unrelated_ns();
     environ_after_exec();

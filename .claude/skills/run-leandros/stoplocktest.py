@@ -140,7 +140,10 @@ def reboot(name, arch, hold, scale):
     send("reboot", arch, scale)
     ok = wait_for(lambda: "other CPUs stopped" in log(m) and "login:" in log(m).split("other CPUs stopped", 1)[1], 150 * scale)
     t = log(m)
-    return verdict(f"{name} reboot", ok and held(t, hold) and stopped(t), "" if ok else tail(t)) and login(scale)
+    # The next cycle writes over the log: say here which line is missing.
+    why = tail(t) if not ok else "; lines: " + " | ".join(l.strip() for l in t.splitlines() if "[STOPTEST]" in l or "[POWER]" in l)[-600:]
+    good = bool(ok and held(t, hold) and stopped(t))
+    return verdict(f"{name} reboot", good, "" if good else why) and login(scale)
 
 
 def poweroff(name, arch, hold, scale):

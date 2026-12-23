@@ -66,13 +66,17 @@ Coverage, by area (each links to the page that owns the semantics):
 - memory: `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `mincore`, `madvise`, `membarrier`, `get_mempolicy`/`set_mempolicy`/`mbind` for one node ([memory.md](memory.md));
 - processes and threads: `clone` (incl. `CLONE_PIDFD`, `CLONE_VFORK` with or without `CLONE_VM`), `clone3`, `fork`/`vfork` (x86-64), `execve`, `exit`, `exit_group`, `wait4`, `waitid` (incl. `P_PIDFD`), `pidfd_open`/`pidfd_send_signal`/`pidfd_getfd`, `set_tid_address`, `rseq`, `prctl`, credentials, `chroot`, `pivot_root`, priorities and rlimits ([processes.md](processes.md), [threads-and-futex.md](threads-and-futex.md));
 - signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `kill`/`tkill`/`tgkill`, `rt_sigqueueinfo`, `signalfd` ([signals.md](signals.md));
-- time: `clock_gettime`, `clock_nanosleep`, `nanosleep`, POSIX timers, `timerfd`, `restart_syscall` ([time.md](time.md));
+- time: `clock_gettime`, `adjtimex`/`clock_adjtime`, `clock_nanosleep`, `nanosleep`, POSIX timers, `timerfd`, `restart_syscall` ([time.md](time.md));
 - I/O and files: the full VFS surface, `openat`/`faccessat2`/`renameat2`/`utimensat`, xattrs, `getdents64`, pipes, `eventfd`, `inotify`, `fanotify` (notification groups, `FAN_REPORT_FID`/`DIR_FID`/`NAME` info records, `FAN_OPEN_EXEC_PERM`, `FAN_DENY_ERRNO`), `name_to_handle_at`/`open_by_handle_at` (the same FID handle format as fanotify), `memfd_create`, `close_range`, `sendfile`, `splice`/`tee`/`vmsplice` ([servers/vfs.md](../servers/vfs.md));
 - event loops: `poll`/`ppoll`, `select`/`pselect6`, `epoll_*` ([event-loop.md](event-loop.md));
 - sockets: AF_UNIX, AF_INET (TCP/UDP/ICMP), `SCM_RIGHTS`, `sendmmsg`/`recvmmsg`, UDP GSO ([servers/networking.md](../servers/networking.md));
 - misc: `uname`, `getrandom`, `reboot`, `getcpu`, `getrusage` and `wait4`'s `rusage` (user/system split, maxrss carried across execve, minflt/majflt where a fault is major only when it reached a device, nvcsw/nivcsw; `RUSAGE_THREAD` is the thread's own), `unshare` (`CLONE_FS`), `capget`/`capset`.
 
 Deliberate non-implementations answer the way Linux would for the caller: root-only operations the kernel does not implement (`acct`, `swapon`, `iopl`/`ioperm`) return `EPERM` to an unprivileged caller, as Linux's capability check would, and `ENOSYS` to root. `kexec_file_load` (x86-64 320, AArch64 294) and `reboot(LINUX_REBOOT_CMD_KEXEC)` are implemented and root-only ([boot.md](boot.md#kexec-leandros-to-leandros)); `kexec_load` (the segment-list form) is not.
+
+### Options without an implementation
+
+`setsockopt`, `prctl`, `madvise` and `fcntl` take an option number, and Linux has more of them than this kernel. [`lib/abi-noop`](../../lib/abi-noop) names each one with a verdict: implemented, accepted without effect (with the reason why that is harmless: a hint, or something that does not exist here) or refused with the errno of a Linux without the feature. A program then takes the fallback it has. The last arm of each call asks this table; a new option goes into the table or gets an arm of its own. A number that no table knows is accepted, and refused with `abi.lax=0` on the command line. `/proc/kmemstat` counts each answer (lines `abi <call> <name> <level> <number> <count>`), which shows what the programs of a running system really ask for.
 
 ### Dispatcher structure
 

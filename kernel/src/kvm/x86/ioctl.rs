@@ -299,9 +299,9 @@ pub fn host_tsc_khz() -> u32 {
     static CACHE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let c = CACHE.load(Ordering::Relaxed);
     if c != 0 { return c; }
-    let t0 = rdtsc(); let n0 = kenv::monotonic_ns();
-    while kenv::monotonic_ns() - n0 < 5_000_000 { core::hint::spin_loop(); }
-    let (t1, n1) = (rdtsc(), kenv::monotonic_ns());
+    let t0 = rdtsc(); let n0 = kenv::monotonic_raw_ns();
+    while kenv::monotonic_raw_ns() - n0 < 5_000_000 { core::hint::spin_loop(); }
+    let (t1, n1) = (rdtsc(), kenv::monotonic_raw_ns());
     let khz = ((t1 - t0) as u128 * 1_000_000 / (n1 - n0) as u128) as u32;
     // Round to the nearest 10 kHz: a kHz-exact value from a noisy calibration would only be a coin flip.
     let khz = (khz + 5) / 10 * 10;

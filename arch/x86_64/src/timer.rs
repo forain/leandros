@@ -42,20 +42,19 @@ static TICKS_PER_IRQ: AtomicU32 = AtomicU32::new(0);
 static TSC_PER_TICK:  AtomicU64 = AtomicU64::new(0);
 /// The resolved TSC frequency in kHz (0 until `init`). See `resolve_tsc_khz`.
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
-/// TSC cycles -> ns: `(cycles * MONO_MULT) >> MONO_SHIFT` (see
-/// `sched::clock_mult_shift`). Shared bit for bit with the vDSO.
-static MONO_MULT: AtomicU64 = AtomicU64::new(0);
-static MONO_SHIFT: AtomicU32 = AtomicU32::new(0);
 /// The per-CPU TSCs are not known to share one timeline (no invariant TSC and no
 /// pvclock alignment): `monotonic_ns` then never returns less than a value any
 /// CPU has already returned (`MONO_LAST`), as Linux does for an unstable clock.
 static MONO_CLAMP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static MONO_LAST: AtomicU64 = AtomicU64::new(0);
+/// The same for the bare count (`clock_count`).
+static COUNT_LAST: AtomicU64 = AtomicU64::new(0);
 /// Where `TSC_KHZ` came from (a `TscSource` discriminant), for `/proc/cpuinfo`
 /// readers and the boot line.
 static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
-/// TSC at `init` on the BSP: the origin of CLOCK_MONOTONIC and of the tick
-/// grid. 0 until the BSP timer has started.
+/// TSC at `init` on the BSP: the origin of the tick grid, which has the rate of
+/// the TSC. 0 until the BSP timer has started. The clocks have their own
+/// (`sched::clock::CLOCK`).
 static EPOCH_TSC: AtomicU64 = AtomicU64::new(0);
 /// The grid point (TSC value `EPOCH_TSC + TICK_COUNT × TSC_PER_TICK`) of the
 /// most recent tick the BSP has accounted. See `on_tick`.
@@ -105,24 +104,20 @@ fn rdtsc() -> u64 {
 /// not the tick count with a clamped fraction, which inherited every lost tick
 /// (see `on_tick`). Falls back to the tick count until `init` has run.
 pub fn monotonic_ns() -> u64 {
-    let m = MONO_MULT.load(Ordering::Relaxed);
-    let e = EPOCH_TSC.load(Ordering::Relaxed);
-    if m == 0 || e == 0 {
+    let Some(v) = sched::clock::CLOCK.now(rdtsc) else {
         return TICK_COUNT.load(Ordering::Relaxed).wrapping_mul(10_000_000);
-    }
-    let v = cycles_to_ns(rdtsc().wrapping_sub(e), m);
+    };
     if MONO_CLAMP.load(Ordering::Relaxed) { v.max(MONO_LAST.fetch_max(v, Ordering::AcqRel)) } else { v }
 }
 
-#[inline]
-fn cycles_to_ns(d: u64, mult: u64) -> u64 { (((d as u128) * mult as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64 }
-
-/// The plain clock of this CPU without its last `margin` TSC cycles is past every value the clamped clock has returned. With
+/// The plain clock (and the bare count) of this CPU without its last `margin` TSC cycles is past every value the clamped one has returned. With
 /// `margin` = how far apart the TSCs may be, that holds for all CPUs, and the clamp can go without time stepping back.
 pub fn raw_passed_clamp(margin: u64) -> bool {
-    let Some((e, m, _)) = clock_params() else { return false };
-    let d = rdtsc().wrapping_sub(e) as i64; // negative: a TSC that was set back behind the epoch
-    d > margin as i64 && cycles_to_ns(d as u64 - margin, m) > MONO_LAST.load(Ordering::Acquire)
+    let Some((e, m, s)) = clock_params() else { return false };
+    let now = rdtsc();
+    let d = now.wrapping_sub(e) as i64; // negative: a TSC that was set back behind the epoch
+    d > margin as i64 && sched::clock::to_ns(d as u64 - margin, m, s) > MONO_LAST.load(Ordering::Acquire)
+        && now.saturating_sub(margin) > COUNT_LAST.load(Ordering::Acquire)
 }
 
 /// The TSCs of all running CPUs share one timeline: architecturally invariant
@@ -136,16 +131,23 @@ pub fn tsc_coherent() -> bool {
 /// Re-derive the clamp after the CPUs came up (or a CPU failed to align, or `pvclock::watch` changed its mind).
 pub fn update_coherence() {
     // `MONO_LAST` stood still while there was no clamp: a new one starts at this CPU's time, not at the end of the last one.
-    if !tsc_coherent() && !MONO_CLAMP.load(Ordering::Acquire) { MONO_LAST.fetch_max(monotonic_ns(), Ordering::AcqRel); }
+    if !tsc_coherent() && !MONO_CLAMP.load(Ordering::Acquire) {
+        MONO_LAST.fetch_max(monotonic_ns(), Ordering::AcqRel);
+        COUNT_LAST.fetch_max(rdtsc(), Ordering::AcqRel);
+    }
     MONO_CLAMP.store(!tsc_coherent(), Ordering::Release);
 }
 
-/// `(epoch TSC, mult, shift)` of the monotonic clock, or `None` before `init`.
-pub fn clock_params() -> Option<(u64, u64, u32)> {
-    let m = MONO_MULT.load(Ordering::Acquire);
-    let e = EPOCH_TSC.load(Ordering::Acquire);
-    if m == 0 || e == 0 { None } else { Some((e, m, MONO_SHIFT.load(Ordering::Relaxed))) }
+/// The TSC, not read before the instructions ahead of it are done, and not
+/// behind another CPU's.
+pub fn clock_count() -> u64 {
+    unsafe { core::arch::x86_64::_mm_lfence(); }
+    let c = rdtsc();
+    if MONO_CLAMP.load(Ordering::Relaxed) { c.max(COUNT_LAST.fetch_max(c, Ordering::AcqRel)) } else { c }
 }
+
+/// `(epoch TSC, mult, shift)` of the monotonic clock, or `None` before `init`.
+pub fn clock_params() -> Option<(u64, u64, u32)> { sched::clock::CLOCK.params().map(|p| (p.epoch, p.mult, p.shift)) }
 
 /// The TSC is architecturally invariant (CPUID.80000007H:EDX[8]).
 pub fn tsc_invariant() -> bool {
@@ -530,9 +532,6 @@ pub unsafe fn init() {
     let (khz, src) = resolve_tsc_khz(stated, measured_khz);
     TSC_KHZ.store(khz, Ordering::Release);
     TSC_PER_TICK.store(khz * 10, Ordering::Release);
-    let (mm_, ms_) = sched::clock_mult_shift(khz * 1000);
-    MONO_SHIFT.store(ms_, Ordering::Relaxed);
-    MONO_MULT.store(mm_, Ordering::Release);
     TSC_SOURCE.store(src as u32, Ordering::Release);
     log_tsc(khz, src, stated, measured_khz);
     if super::pvclock::bsp_init() {
@@ -565,6 +564,7 @@ pub unsafe fn init() {
     //                 [16]=0 (not masked)
     //                 [7:0]=vector
     let now = rdtsc();
+    sched::clock::CLOCK.start(now, khz * 1000);
     EPOCH_TSC.store(now, Ordering::Release);
     GRID_TSC.store(now, Ordering::Relaxed);
     let dl = TSCDL_ALLOWED.load(Ordering::Relaxed)
@@ -635,14 +635,18 @@ pub unsafe fn init_local_timer() {
     apic::write(apic::LAPIC_TIMER_INIT, ticks_per_irq);
 }
 
-/// S3 resume: the TSC restarted. Re-seed the epoch so CLOCK_MONOTONIC continues
-/// from `mono_ns`, and shift every stored raw TSC value by the same delta. Call
-/// before the local timer is re-armed. Returns the delta (wrapping).
-pub unsafe fn pm_rebase(mono_ns: u64) -> u64 {
+/// S3 resume: the TSC restarted. Re-seed the epochs so CLOCK_MONOTONIC continues
+/// from `mono_ns` and CLOCK_MONOTONIC_RAW from `raw_ns`, and shift every stored
+/// raw TSC value by the same delta. Call before the local timer is re-armed.
+/// Returns the delta (wrapping).
+pub unsafe fn pm_rebase(mono_ns: u64, raw_ns: u64) -> u64 {
     let per = TSC_PER_TICK.load(Ordering::Relaxed);
-    let new_epoch = rdtsc().wrapping_sub(((mono_ns as u128) * per as u128 / 10_000_000u128) as u64);
+    let now = rdtsc();
+    sched::clock::CLOCK.rebase(now, mono_ns, raw_ns);
+    let new_epoch = now.wrapping_sub(((raw_ns as u128) * per as u128 / 10_000_000u128) as u64);
     let old = EPOCH_TSC.swap(new_epoch, Ordering::SeqCst);
     MONO_LAST.store(mono_ns, Ordering::SeqCst);
+    COUNT_LAST.store(now, Ordering::SeqCst);
     let delta = new_epoch.wrapping_sub(old);
     GRID_TSC.store(GRID_TSC.load(Ordering::Relaxed).wrapping_add(delta), Ordering::SeqCst);
     for i in 0..TIMER_MAX_CPUS {
@@ -794,13 +798,8 @@ pub extern "C" fn arch_timer_cpu_stats(out: *mut u64, n: usize) {
 static LAST_TICK_TSC: [AtomicU64; TIMER_MAX_CPUS] =
     [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
 
-/// Absolute `monotonic_ns()` instant → TSC value, rounded up.
-fn ns_to_tsc(ns: u64) -> u64 {
-    let per = TSC_PER_TICK.load(Ordering::Relaxed);
-    let e = EPOCH_TSC.load(Ordering::Relaxed);
-    let d = ((ns as u128) * per as u128 + 9_999_999) / 10_000_000u128;
-    e.wrapping_add(d.min(u64::MAX as u128 / 2) as u64)
-}
+/// Absolute `monotonic_ns()` instant → TSC value at the rate of now, rounded up.
+fn ns_to_tsc(ns: u64) -> u64 { sched::clock::CLOCK.count_at(ns).unwrap_or(u64::MAX / 2) }
 
 /// TSC cycles from now until `target` → LAPIC initial count (divide-by-16
 /// units), biased 1/256 late so the APIC and TSC calibrations disagreeing by

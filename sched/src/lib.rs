@@ -67,6 +67,8 @@ pub mod ksync;
 pub mod kthread;
 pub mod workqueue;
 pub mod hrtimer;
+pub mod clock;
+pub mod ntp;
 /// Sleeping FIFO mutex with hold/wait accounting for locks held across device I/O (F2FS_MOUNTS).
 pub mod iolock;
 pub mod percpu;
@@ -78,7 +80,8 @@ pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
-pub use futex::{futex_wait_intr_realtime, futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
+pub use futex::{futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -644,6 +647,7 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// releases the reply port owned by `tgid`, free the kernel stack, drop the
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
+    if t.group_killed { futex::remove_waiter(t.pid); }
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -1213,6 +1217,8 @@ extern "C" {
     fn arch_timer_arm_deadline(deadline_ns: u64);
     /// Monotonic nanoseconds since boot (sub-tick), for CPU-time accounting.
     fn arch_monotonic_ns() -> u64;
+    /// The free-running counter behind it, read in program order.
+    fn arch_clock_count() -> u64;
     /// Cumulative hypervisor steal ns of a CPU (x86 KVM; 0 elsewhere); the
     /// `_self` form is called by the CPU itself and registers it on first use.
     fn arch_steal_ns_self(cpu: usize) -> u64;
@@ -1669,6 +1675,21 @@ pub fn thread_count(tgid: Pid) -> usize {
 pub fn unshare_fs() {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.fs_id = 0; }
+}
+
+/// Does a live task other than `pid` share its filesystem context (Linux
+/// `fs->users`)? With `outside`, only tasks of other thread groups count: the
+/// threads of one process always share it.
+pub(crate) fn fs_shared_locked(rq: &runqueue::RunQueue, pid: Pid, outside: bool) -> bool {
+    let (fid, tgid) = match rq.find_pid(pid) { Some(t) => (t.fs_id, t.tgid), None => return false };
+    fid != 0 && rq.live_slots().filter_map(|i| rq.get(i))
+        .any(|o| o.fs_id == fid && o.pid != pid && o.state != TaskState::Zombie && !(outside && o.tgid == tgid))
+}
+
+/// Does a process other than the caller's share its cwd, root and umask
+/// (CLONE_FS)? Exec grants no set-ID ids then (Linux LSM_UNSAFE_SHARE).
+pub fn fs_shared_outside_group() -> bool {
+    fs_shared_locked(&RUN_QUEUE.lock(), current_pid(), true)
 }
 
 /// The tasks that see a cwd/root/umask change made by `pid`: itself and,
@@ -2441,7 +2462,8 @@ pub fn ticks() -> u64 {
 }
 
 /// CLOCK_MONOTONIC in nanoseconds: the architecture's free-running counter
-/// (CNTVCT_EL0 / TSC) against the boot epoch, sub-tick, never decreasing.
+/// (CNTVCT_EL0 / TSC) against the boot epoch at the rate adjtimex gave the
+/// clock (`clock.rs`), sub-tick, never decreasing.
 ///
 /// This is THE monotonic source for every timed wait in the kernel. Every
 /// `poll_deadline`, `NEXT_POLL_DEADLINE`, timerfd deadline and futex timeout
@@ -2458,31 +2480,41 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
-/// `(mult, shift)` turning counter cycles into nanoseconds as
-/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
-/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
-/// nanosecond deadline up converts back to at least that deadline. The shift
-/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
-/// `monotonic_ns` and the vDSO use this same pair, so both read identical
-/// values from one counter reading.
-pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
-    let f = freq_hz.max(1) as u128;
-    let mut s = 63u32;
-    loop {
-        let m = (((1_000_000_000u128) << s) + f - 1) / f;
-        if m < (1u128 << 64) { return (m as u64, s); }
-        s -= 1;
-    }
+pub use clock::clock_mult_shift;
+fn clock_cpu() -> u32 { unsafe { cpu_id() as u32 } }
+
+/// CLOCK_MONOTONIC_RAW: the counter against the boot epoch at its own rate,
+/// whatever rate `set_clock_rate` gave the other clocks.
+pub fn monotonic_raw_ns() -> u64 {
+    clock::CLOCK.raw_now(|| unsafe { arch_clock_count() }).unwrap_or_else(monotonic_ns)
 }
 
-/// Publication hook: the kernel's vDSO data page refreshes itself when the
-/// wall-clock offset steps.
+/// Publication hook of the kernel's vDSO data page. It runs the change it is
+/// given while its readers wait and shows the state after it, so that no reading
+/// through one way is behind an earlier one through the other.
+type ClockPublish = fn(&mut dyn FnMut());
 static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
-pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
-/// Refresh the vDSO data page. Also from the timer interrupt.
-pub fn clock_publish() {
+pub fn register_clock_publish(f: ClockPublish) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish_with(change: &mut dyn FnMut()) {
     let f = CLOCK_PUBLISH.load(Ordering::Acquire);
-    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+    if f != 0 { let f: ClockPublish = unsafe { core::mem::transmute(f) }; f(change); } else { change(); }
+}
+/// Refresh the vDSO data page. Also from the timer interrupt.
+pub fn clock_publish() { clock_publish_with(&mut || {}) }
+
+/// Let every clock but CLOCK_MONOTONIC_RAW gain `rate` (ns << 32 per second;
+/// lose, below 0) against the counter from now on. Deadlines stay as they are:
+/// a CPU whose one-shot timer was armed for the old rate arms it again when it
+/// fires early, and its 100 Hz tick bounds how late it can be.
+pub fn set_clock_rate(rate: i64) {
+    static WRITER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    clock_publish_with(&mut || {
+        let irq = ksync::irq_save();
+        while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+        clock::CLOCK.set_rate(|| unsafe { arch_clock_count() }, rate);
+        WRITER.store(false, Ordering::Release);
+        ksync::irq_restore(irq);
+    });
 }
 
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the
@@ -2525,6 +2557,12 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 /// Step the wall clock so that CLOCK_REALTIME reads `realtime_ns` NOW.
 pub fn set_realtime_ns(realtime_ns: u64) {
     let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
+    REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
+}
+
+/// Step the wall clock to another offset from CLOCK_MONOTONIC.
+pub fn set_realtime_offset_ns(off: i64) {
     REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
     clock_publish();
 }
@@ -3228,7 +3266,11 @@ pub fn pending_signals() -> u64 {
 /// signalfd case — was reported again on every read, forever, because the
 /// shared half was never cleared. Two functions answering "consume this
 /// signal" is how that happened; there is now one.
+///
+/// Never SIGKILL or SIGSTOP: nothing but their default action may consume them
+/// (callers drop both from the set they wait for, see [`acceptable_signals`]).
 pub fn accept_pending_signal(signo: u32) -> task::SigInfo {
+    if signo != 0 && signo <= 64 && acceptable_signals(1u64 << (signo - 1)) == 0 { return task::SigInfo::NONE; }
     finish_dequeued(accept_pending_signal_locked(signo))
 }
 
@@ -3337,11 +3379,15 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     if let Some(t) = rq.find_pid(pid) { t.sig_kick(); }
 }
 
+/// The signals of `set` that sigtimedwait(2) or a signalfd may take: all but SIGKILL and SIGSTOP.
+pub fn acceptable_signals(set: u64) -> u64 { set & !signal::UNBLOCKABLE }
+
+/// Install `new_mask` as the running thread's signal mask (see `Task::set_signal_mask`); returns the old one.
 pub fn replace_signal_mask(new_mask: u64) -> u64 {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         let old = t.signal_mask;
-        t.signal_mask = new_mask;
+        t.set_signal_mask(new_mask);
         t.sig_kick(); // an unblock can make a pending signal deliverable
         old
     } else { 0 }
@@ -4126,6 +4172,11 @@ pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
     rq.find_pid(pid).map(cred_of_task)
 }
 
+/// Real, effective and saved uids and gids of `pid`; `None` for an unknown pid.
+pub fn res_ids_of(pid: Pid) -> Option<([u32; 3], [u32; 3])> {
+    RUN_QUEUE.lock().find_pid(pid).map(|t| ([t.uid, t.euid, t.suid], [t.gid, t.egid, t.sgid]))
+}
+
 /// The [`CredSnap`] of a task (RUN_QUEUE held).
 pub(crate) fn cred_of_task(t: &task::Task) -> CredSnap {
     CredSnap {
@@ -4561,11 +4612,11 @@ pub struct PollTag {
     pub bits: u64,
     pub n:    u8,
     pub keys: [u64; 3],
-    /// `slot + 1` when this answer is a nested epoll instance's (its `bits`
+    /// The instance (the kernel's `EpollInstance::id`) when this answer is a nested epoll instance's (its `bits`
     /// then OR its interests' bits, keyless): the park collector expands it
     /// into the inner interests' own tags instead (see the kernel's
     /// `epoll_collect`). 0 = not an epoll fd.
-    pub nested: u32,
+    pub nested: u64,
     /// The object's readiness is never published by a keyed wake
     /// (`wake_poll_key`): only bit-only wakes (`wake_poll_tagged`, the
     /// timerfd/deadline tick, broadcasts) reach it. Its bits then need no
@@ -9322,6 +9373,8 @@ fn scheduler_run_loop() -> ! {
 
             if let Some(l) = late_leader.take() { finish_reaped_leader(l, leader_sole); }
             if let Some(t) = zombie {
+                // Killed on its way into a futex wait: still in the table.
+                if t.group_killed { futex::remove_waiter(t.pid); }
                 if asfree::any_armed() { asfree::drop_delay(t.tgid); }
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
@@ -10561,7 +10614,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
 
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
-        let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
+        let unmasked_pending = t.signal_pending & !t.blocked_signals();
         t.set_state(TaskState::Zombie);
         t.group_killed = true;
         t.exit_code = exit_code;

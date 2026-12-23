@@ -193,6 +193,15 @@ pub struct Device {
 }
 
 impl Device {
+    /// BlueZ's reason when the device has lost its pairing (the user removes
+    /// it and pairs it again), else `other`.
+    fn connect_error(&self, other: &str) -> String {
+        if self.get(|d| d.key_rejected) {
+            log(format_args!("connect {}: the device has lost its pairing; remove it and pair it again", self.addr));
+            return "br-connection-key-missing".into();
+        }
+        other.into()
+    }
     fn get<R: Default>(&self, f: impl FnOnce(&super::Dev) -> R) -> R {
         self.sh.lock().devs.get(&self.addr.0).map(f).unwrap_or_default()
     }
@@ -221,10 +230,11 @@ impl Device {
     fn cancel_pairing(&self) {}
     async fn connect(&self) -> Result<(), BzError> {
         let a = self.addr;
-        let (ready, powered, connected, hid, le) = {
+        super::poll(&self.sh).await;
+        let (ready, powered, connected, hid, le, paired) = {
             let m = self.sh.lock();
             let d = m.devs.get(&a.0);
-            (m.ready, m.powered, d.map(|d| d.connected).unwrap_or(false), d.map(|d| d.is_hid()).unwrap_or(false), d.map(|d| d.le).unwrap_or(false))
+            (m.ready, m.powered, d.map(|d| d.connected).unwrap_or(false), d.map(|d| d.is_hid()).unwrap_or(false), d.map(|d| d.le).unwrap_or(false), d.map(|d| d.paired).unwrap_or(false))
         };
         if !ready || !powered {
             return Err(BzError::NotReady("Resource Not Ready".into()));
@@ -236,14 +246,22 @@ impl Device {
             return Ok(());
         }
         log(format_args!("connect {a} ({})", if hid { "HID" } else { "generic" }));
+        // The user's Connect on an unpaired input device is a request to pair
+        // it; btd never pairs for a mere connection.
+        if hid && !paired {
+            self.pair().await?;
+        }
         if hid && super::hid_hook(&a) {
             if super::wait_connected(&self.sh, &a, true, 15).await {
                 self.sh.kick();
                 return Ok(());
             }
-            return Err(BzError::Failed("br-connection-page-timeout".into()));
+            return Err(BzError::Failed(self.connect_error("br-connection-page-timeout")));
         }
-        super::hold_link(&self.sh, a).await.map_err(status_err)?;
+        if let Err(s) = super::hold_link(&self.sh, a).await {
+            super::poll(&self.sh).await;
+            return Err(if self.get(|d| d.key_rejected) { BzError::Failed(self.connect_error("")) } else { status_err(s) });
+        }
         if let Some(d) = self.sh.lock().devs.get_mut(&a.0) {
             d.connected = true;
         }

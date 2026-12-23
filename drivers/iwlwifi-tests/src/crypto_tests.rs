@@ -430,6 +430,28 @@ fn retransmitted_msg3_is_reacknowledged_without_reinstall() {
 }
 
 #[test]
+fn group_key_in_use_is_not_installed_again() {
+    let (mut sup, auth, _) = handshake_to_complete();
+    let new = [0x33u8; 16];
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &new))[..], [HsEvent::Send(_), HsEvent::InstallGtk { key_id: 2, .. }]));
+    // The AP repeats the message (our answer was lost): an answer only, under any index.
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(4, 2, &new))[..], [HsEvent::Send(_)]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(5, 1, &new))[..], [HsEvent::Send(_)]));
+    // The next key is a new one.
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 1, &[0x44; 16]))[..], [HsEvent::Send(_), HsEvent::InstallGtk { key_id: 1, .. }]));
+}
+
+#[test]
+fn key_data_must_be_encrypted() {
+    let (mut sup, auth, _) = handshake_to_complete();
+    let ptk = auth.ptk.as_ref().unwrap();
+    let mut m = build_eapol_key(2, 2 | key_info::ACK | key_info::MIC | key_info::SECURE, 16, &rc(3), &[0; 32], &gtk_kde(2, &[0x33; 16]));
+    eapol_set_mic(&ptk.kck, &mut m);
+    assert!(matches!(sup.on_eapol(&m)[..], [HsEvent::Error("group key data is not encrypted")]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &[0x33; 16]))[..], [HsEvent::Send(_), HsEvent::InstallGtk { .. }]));
+}
+
+#[test]
 fn msg1_retransmit_restarts_with_new_anonce() {
     let (mut sup, mut auth) = setup();
     let mut ev = sup.on_eapol(&auth.msg1(1));

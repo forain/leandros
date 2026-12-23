@@ -386,3 +386,47 @@ fn negative_lookup_vs_unlink_create_threads() {
     }
     for t in th { t.join().unwrap(); }
 }
+
+/// fs.protected_symlinks, protected_regular and protected_fifos in a sticky directory everyone may write to.
+#[test]
+fn sticky_directories_guard_links_and_creating_opens() {
+    const O_CREAT: u64 = 0o100;
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let mk = |d: Ino, n: &str, k: NewNode, mode: u32, uid: u32| {
+        let i = fs.create(d, n.as_bytes(), k, 0o777, &cx).unwrap().ino;
+        fs.setattr(i, &SetAttr { mask: sa::MODE | sa::UID, mode, uid, ..SetAttr::default() }, &cx).unwrap();
+        i
+    };
+    let s = mk(fs.root(), "s", NewNode::Dir, 0o1777, 0);
+    let p = mk(fs.root(), "p", NewNode::Dir, 0o777, 0);
+    let g = mk(fs.root(), "g", NewNode::Dir, 0o1775, 0);
+    for d in [s, p, g] {
+        for (who, uid) in [("r", 0), ("u", 1000), ("o", 1001)] {
+            mk(d, &format!("{who}f"), NewNode::Reg, 0o666, uid);
+            mk(d, &format!("{who}l"), NewNode::Symlink(b"rf"), 0o777, uid);
+            mk(d, &format!("{who}d"), NewNode::Symlink(b"."), 0o777, uid);
+            mk(d, &format!("{who}n"), NewNode::Symlink(b"../p/none"), 0o777, uid);
+        }
+    }
+    let sv = Serve::new(fs.clone(), "/mnt");
+    let h = FakeHost::new("");
+    let go = |uid: u32, path: &str, flags: u64| {
+        let (c, full) = (xattr::Cred::new(uid, uid), format!("/mnt{path}"));
+        match sv.walk_open(&h, full.as_bytes(), true, flags, &c, &Cx::root(), None) { Ok(_) => 0, Err(Wr::E(e)) => e.0, Err(_) => -1 }
+    };
+    // Twice: the second time from the caches.
+    for _ in 0..2 {
+        for uid in [0, 1000] {
+            assert_eq!(go(uid, "/s/ol", 0), EACCES.0, "uid {uid}");
+            assert_eq!(go(uid, "/s/on", O_CREAT), EACCES.0, "uid {uid}");
+            assert_eq!(go(uid, "/s/of", O_CREAT), EACCES.0, "uid {uid}");
+            assert_eq!(go(uid, "/g/of", O_CREAT), EACCES.0, "uid {uid}");
+            for ok in ["/s/rl", "/s/of", "/s/od/rf", "/p/ol", "/g/ol"] { assert_eq!(go(uid, ok, 0), 0, "uid {uid} {ok}"); }
+            for ok in ["/s/rf", "/p/of"] { assert_eq!(go(uid, ok, O_CREAT), 0, "uid {uid} {ok}"); }
+        }
+        assert_eq!(go(1000, "/s/ul", 0), 0);
+        assert_eq!(go(1000, "/s/uf", O_CREAT), 0);
+        assert_eq!(go(0, "/s/ul", 0), EACCES.0);
+    }
+}

@@ -121,7 +121,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     let mut failures = 0;
 
     // Re-exec target of clone_files_exec_unshares.
-    if _argc > 1 { return 0; }
+    if _argc > 1 { return if *(*_argv.add(1)).add(2) == b's' { exec_share_image() } else { 0 }; }
 
     if !test_fork_return_and_waitpid() { failures += 1; }
     if !test_child_malloc_after_fork() { failures += 1; }
@@ -139,6 +139,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_clone_files_vfork_setns() { failures += 1; }
     if !test_clone_files_exec_unshares() { failures += 1; }
     if !test_clone_files_separate() { failures += 1; }
+    if !test_clone_files_exec_share() { failures += 1; }
     if !test_failing_syscall_odd_args() { failures += 1; }
     if !test_clone_files_socket_shared() { failures += 1; }
     if !test_clone_files_close_visible() { failures += 1; }
@@ -813,6 +814,11 @@ const NR_SETNS: i64 = 268;
 #[cfg(target_arch = "x86_64")]
 const NR_SETNS: i64 = 308;
 
+#[cfg(target_arch = "aarch64")]
+const NR_DUP3: i64 = 24;
+#[cfg(target_arch = "x86_64")]
+const NR_DUP3: i64 = 292;
+
 const CLONE_FILES_FLAG: i64 = 0x400;
 const SIGCHLD_N: i64 = 17;
 const F_GETFD: c_int = 1;
@@ -957,6 +963,61 @@ unsafe fn test_clone_files_exec_unshares() -> bool {
     let still = fcntl(a, F_GETFD) >= 0;
     close(a);
     report(name, rc == 0 && still)
+}
+
+const OWN_FD: c_int = 57;
+
+/// `forktest --share`: the image that a table's owner became. It opens a file of its own under a known number; the other
+/// process, its child, reports through its exit code.
+unsafe fn exec_share_image() -> i32 {
+    let n = open(b"/dev/null\0".as_ptr(), 0);
+    if n < 0 || rt::raw_syscall(NR_DUP3, [n as i64, OWN_FD as i64, 0, 0, 0, 0]) != OWN_FD as i64 { return 98; }
+    let mut st: c_int = 0;
+    if waitpid(-1, &mut st, 0) <= 0 || st & 0x7f != 0 { return 97; }
+    (st >> 8) & 0xff
+}
+
+/// The owner of a shared table execs while the other process makes more CLONE_FILES children: each keeps its own table.
+unsafe fn test_clone_files_exec_share() -> bool {
+    let name = b"clone_files_exec_share\0";
+    let mut bad = 0;
+    for round in 0..40u32 {
+        let owner = fork();
+        if owner < 0 { return report(name, false); }
+        if owner == 0 {
+            let pg = shared_page() as *mut AtomicU32;
+            if pg.is_null() { _exit(96); }
+            let mark = open(b"/dev/null\0".as_ptr(), 0);
+            let sharer = clone_plain(CLONE_FILES_FLAG);
+            if mark < 0 || sharer < 0 { _exit(95); }
+            if sharer == 0 {
+                for i in 0..60u32 {
+                    let c = clone_plain(CLONE_FILES_FLAG);
+                    if c == 0 {
+                        for _ in 0..4 {
+                            if fcntl(OWN_FD, F_GETFD) >= 0 { _exit(1); }
+                            if fcntl(mark, F_GETFD) < 0 { _exit(2); }
+                            usleep(200);
+                        }
+                        _exit(0);
+                    }
+                    if c < 0 { _exit(3); }
+                    (*pg).store(i + 1, Ordering::SeqCst);
+                    let rc = reap_code(c);
+                    if rc != 0 { _exit(rc as c_int); }
+                }
+                _exit(0);
+            }
+            while (*pg).load(Ordering::SeqCst) == 0 { usleep(50); }
+            usleep(round * 37);
+            let argv: [*const u8; 3] = [b"forktest\0".as_ptr(), b"--share\0".as_ptr(), core::ptr::null()];
+            let envp: [*const u8; 1] = [core::ptr::null()];
+            execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            _exit(99);
+        }
+        if reap_code(owner) != 0 { bad += 1; }
+    }
+    report(name, bad == 0)
 }
 
 /// Without CLONE_FILES the tables stay separate.

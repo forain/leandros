@@ -585,6 +585,11 @@ pub extern "C" fn arch_monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
 
+/// The TSC, read in program order (`sched::set_clock_rate`).
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn arch_clock_count() -> u64 { timer::clock_count() }
+
 /// Cumulative KVM steal nanoseconds of `cpu` (see `steal`); the calling CPU
 /// registers its record on first use. 0 without the feature.
 #[cfg(target_arch = "x86_64")]

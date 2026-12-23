@@ -370,8 +370,7 @@ impl DrmDevice {
         let (hw_base, hw_width, hw_height, hw_pitch) = crate::framebuffer::get_hardware_fb_info()
             .ok_or(DriverError::NotFound)?;
 
-        let src_phys = drm_fb.physical_addresses[0];
-        if src_phys == 0 { return Ok(()); } // No buffer bound
+        let Some((src_phys, src_stride)) = drm_fb.cpu_pixels() else { return Ok(()) }; // nothing to copy
 
         // Past this point the destination is written unconditionally, so this
         // is where a DRM client takes the surface away from the console.
@@ -390,7 +389,13 @@ impl DrmDevice {
         // Perform fast copy if resolutions match
         if src_w == dst_w && src_h == dst_h {
             unsafe {
-                ptr::copy_nonoverlapping(src_ptr, dst_ptr, src_w * src_h);
+                if src_stride == src_w && dst_pitch == src_w * 4 {
+                    ptr::copy_nonoverlapping(src_ptr, dst_ptr, src_w * src_h);
+                } else {
+                    for y in 0..src_h {
+                        ptr::copy_nonoverlapping(src_ptr.add(y * src_stride), dst_ptr.add(y * (dst_pitch / 4)), src_w);
+                    }
+                }
             }
             return Ok(());
         }
@@ -399,7 +404,7 @@ impl DrmDevice {
         for dy in 0..dst_h {
             let sy = (dy * src_h) / dst_h;
             unsafe {
-                let src_row = src_ptr.add(sy * src_w);
+                let src_row = src_ptr.add(sy * src_stride);
                 let dst_row = dst_ptr.add(dy * (dst_pitch / 4));
                 for dx in 0..dst_w {
                     let sx = (dx * src_w) / dst_w;
@@ -441,8 +446,7 @@ impl DrmDevice {
         let (hw_base, hw_width, hw_height, hw_pitch) =
             crate::framebuffer::get_hardware_fb_info().ok_or(DriverError::NotFound)?;
 
-        let src_phys = drm_fb.physical_addresses[0];
-        if src_phys == 0 { return Ok(()); } // No buffer bound
+        let Some((src_phys, src_stride)) = drm_fb.cpu_pixels() else { return Ok(()) }; // nothing to copy
 
         // Counted even for a clip list that turns out to be empty: a commit
         // naming a framebuffer means a DRM client owns the display, whether or
@@ -488,7 +492,7 @@ impl DrmDevice {
                 for y in dy0..dy1 {
                     unsafe {
                         ptr::copy_nonoverlapping(
-                            src_ptr.add(y * src_w + dx0),
+                            src_ptr.add(y * src_stride + dx0),
                             dst_ptr.add(y * dst_stride + dx0),
                             dx1 - dx0,
                         );
@@ -502,7 +506,7 @@ impl DrmDevice {
                 for dy in dy0..dy1 {
                     let sy = (dy * src_h) / dst_h;
                     unsafe {
-                        let src_row = src_ptr.add(sy * src_w);
+                        let src_row = src_ptr.add(sy * src_stride);
                         let dst_row = dst_ptr.add(dy * dst_stride);
                         for dx in dx0..dx1 {
                             let sx = (dx * src_w) / dst_w;

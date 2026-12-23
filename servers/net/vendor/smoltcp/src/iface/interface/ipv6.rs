@@ -95,32 +95,31 @@ impl InterfaceInner {
             let first_nh = ip_payload[0];
             let (fr, data) = (check!(Ipv6FragmentRepr::parse(&fh)), &ip_payload[8..]);
             let off = fr.frag_offset as usize * 8;
-            if fr.more_frags && (data.is_empty() || data.len() % 8 != 0) {
+            if data.is_empty() || (fr.more_frags && data.len() % 8 != 0) {
                 return None;
             }
-            if data.is_empty() && !(fr.more_frags) && off == 0 {
-                return None;
-            }
-            let key = FragKey::Ipv6(Ipv6FragKey { src: ipv6_repr.src_addr, dst: ipv6_repr.dst_addr, ident: fr.ident });
-            let (assembler, timeout) = reasm?;
-            let f = match assembler.get(&key, self.now + timeout) {
-                Ok(f) => f,
-                Err(_) => {
-                    net_debug!("No available packet assembler for fragmented packet");
+            if off == 0 && !fr.more_frags {
+                // The whole datagram in one fragment: nothing to wait for (RFC 6946).
+                (IpProtocol::from(first_nh), data)
+            } else {
+                let key = FragKey::Ipv6(Ipv6FragKey { src: ipv6_repr.src_addr, dst: ipv6_repr.dst_addr, ident: fr.ident });
+                let (assembler, timeout) = reasm?;
+                let f = match assembler.get_fair(&key, self.now + timeout, FragKey::same_source) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        net_debug!("No available packet assembler for fragmented packet");
+                        return None;
+                    }
+                };
+                if let Err(e) = f.add_fragment(data, off, !fr.more_frags, crate::iface::fragmentation::MAX_IPV6_REASSEMBLED) {
+                    net_debug!("fragmentation error: {:?}", e);
+                    f.reset();
                     return None;
                 }
-            };
-            if !fr.more_frags {
-                check!(f.set_total_size(off + data.len()));
-            }
-            if let Err(e) = f.add_limited(data, off, crate::iface::fragmentation::MAX_IPV6_REASSEMBLED) {
-                net_debug!("fragmentation error: {:?}", e);
-                f.reset();
-                return None;
-            }
-            match f.assemble() {
-                Some(payload) => (IpProtocol::from(first_nh), payload),
-                None => return None,
+                match f.assemble() {
+                    Some(payload) => (IpProtocol::from(first_nh), payload),
+                    None => return None,
+                }
             }
         } else {
             (next_header, ip_payload)
@@ -180,14 +179,15 @@ impl InterfaceInner {
         ipv6_repr: Ipv6Repr,
         ip_payload: &'frame [u8],
     ) -> HopByHopResponse<'frame> {
-        let param_problem = || {
+        // `pointer`: where the option starts, from the IPv6 header on.
+        let param_problem = |pointer: usize| {
             let payload_len =
                 icmp_reply_payload_len(ip_payload.len(), IPV6_MIN_MTU, ipv6_repr.buffer_len());
             self.icmpv6_reply(
                 ipv6_repr,
                 Icmpv6Repr::ParamProblem {
                     reason: Icmpv6ParamProblem::UnrecognizedOption,
-                    pointer: ipv6_repr.buffer_len() as u32,
+                    pointer: pointer as u32,
                     header: ipv6_repr,
                     data: &ip_payload[0..payload_len],
                 },
@@ -197,29 +197,38 @@ impl InterfaceInner {
         let ext_hdr = check!(Ipv6ExtHeader::new_checked(ip_payload));
         let ext_repr = check!(Ipv6ExtHeaderRepr::parse(&ext_hdr));
         let hbh_hdr = check!(Ipv6HopByHopHeader::new_checked(ext_repr.data));
-        let hbh_repr = check!(Ipv6HopByHopRepr::parse(&hbh_hdr));
 
-        for opt_repr in &hbh_repr.options {
+        // LEANDROS: every option counts, however many there are
+        // (`Ipv6HopByHopRepr` holds only the first few).
+        let mut at = ipv6_repr.buffer_len() + ext_repr.header_len();
+        for opt_repr in Ipv6OptionsIterator::new(hbh_hdr.options()) {
+            let opt_repr = check!(opt_repr);
+            let pointer = at;
+            at += opt_repr.buffer_len();
             match opt_repr {
                 Ipv6OptionRepr::Pad1 | Ipv6OptionRepr::PadN(_) => (),
                 #[cfg(feature = "proto-rpl")]
                 Ipv6OptionRepr::Rpl(_) => {}
 
                 Ipv6OptionRepr::Unknown { type_, .. } => {
-                    match Ipv6OptionFailureType::from(*type_) {
+                    match Ipv6OptionFailureType::from(type_) {
                         Ipv6OptionFailureType::Skip => (),
                         Ipv6OptionFailureType::Discard => {
                             return HopByHopResponse::Discard(None);
                         }
                         Ipv6OptionFailureType::DiscardSendAll => {
-                            return HopByHopResponse::Discard(param_problem());
+                            return HopByHopResponse::Discard(param_problem(pointer));
                         }
                         Ipv6OptionFailureType::DiscardSendUnicast
                             if !ipv6_repr.dst_addr.is_multicast() =>
                         {
-                            return HopByHopResponse::Discard(param_problem());
+                            return HopByHopResponse::Discard(param_problem(pointer));
                         }
-                        _ => unreachable!(),
+                        // LEANDROS: to a multicast address: no answer (RFC 8200 4.2).
+                        Ipv6OptionFailureType::DiscardSendUnicast
+                        | Ipv6OptionFailureType::Unknown(_) => {
+                            return HopByHopResponse::Discard(None);
+                        }
                     }
                 }
             }
@@ -271,6 +280,9 @@ impl InterfaceInner {
 
             #[cfg(feature = "socket-raw")]
             _ if handled_by_raw_socket => None,
+
+            // LEANDROS: no error about a multicast packet (RFC 4443 2.4 e.3).
+            _ if ipv6_repr.dst_addr.is_multicast() => None,
 
             _ => {
                 // Send back as much of the original payload as we can.
@@ -479,8 +491,14 @@ impl InterfaceInner {
             } => {
                 // LEANDROS: the resolved address is the NA's target (RFC 4861 7.2.5), not its IP source:
                 // a proxy (pasta) answers for ::2 from its own link-local address.
-                let _ = &ip_repr;
                 let ip_addr = target_addr.into();
+                // LEANDROS: as Linux (ndisc_recv_na): an answer to a request
+                // is never multicast, and what nobody asked for adds no entry.
+                if (ip_repr.dst_addr.is_multicast() && flags.contains(NdiscNeighborFlags::SOLICITED))
+                    || !self.neighbor_cache.expects(&ip_addr, self.now)
+                {
+                    return None;
+                }
                 if let Some(lladdr) = lladdr {
                     let lladdr = check!(lladdr.parse(self.caps.medium));
                     if !lladdr.is_unicast() || !target_addr.is_unicast() {
@@ -506,9 +524,11 @@ impl InterfaceInner {
                     if !lladdr.is_unicast() || !target_addr.is_unicast() {
                         return None;
                     }
-                    if self
-                        .neighbor_cache
-                        .fill(ip_repr.src_addr.into(), lladdr, self.now)
+                    // LEANDROS: only from a request for an address of ours (Linux).
+                    if self.has_ip_addr(target_addr)
+                        && self
+                            .neighbor_cache
+                            .fill(ip_repr.src_addr.into(), lladdr, self.now)
                     {
                         self.epoch = self.epoch.wrapping_add(1);
                     }
