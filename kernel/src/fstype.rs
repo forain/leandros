@@ -239,6 +239,7 @@ impl fscore::detach::Detached for ServeDetached {
         // interrupted: sync(2) waits for it.
         !self.0.ending.load(Ordering::Acquire) && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
     }
+    fn by_last_user(&self) -> bool { !is_remote(&self.0.serve) }
     fn finalize(self: Arc<Self>) {
         if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.

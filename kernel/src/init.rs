@@ -25,6 +25,7 @@ fn task_exit_cleanup(pid: u32) {
     vfs_server::mnt::callctx_exit(pid);
     vfs_server::lock_waiter_gone(pid);
     crate::loopdisk::task_gone(pid);
+    fscore::detach::forget(|t| t == pid);
 }
 
 /// The main entry point for the kernel's init task.
