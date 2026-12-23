@@ -47,7 +47,7 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
-//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
+//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
@@ -966,10 +966,12 @@ fn bench(dir: &str) {
     round("thr");
     dup::bench(&p, "thr", &mut line);
     map::bench(&p, "thr", &mut line);
+    seal::bench(&p, "thr", &mut line);
     stop.wait();
     let _ = t.join();
     dup::bench(&p, "alone", &mut line);
     map::bench(&p, "alone", &mut line);
+    seal::bench(&p, "alone", &mut line);
     unsafe { close(fd); }
     let _ = std::fs::remove_file(&p);
     println!("{line}");

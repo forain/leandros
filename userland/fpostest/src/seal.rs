@@ -289,3 +289,37 @@ pub fn pipe_fault(o: &mut Out) {
           format!("{c} failing calls, {} without EFAULT, {busy} times the number was reserved: {seen} times an end was seen, {lost} descriptors of another thread closed", odd.load(SeqCst)));
     unsafe { munmap(ro as *mut u8, PG); close(file); }
 }
+
+extern "C" fn nothing(_: i32) {}
+
+/// ns of calls the kernel answers with a store into memory that may be written: a signal taken by a handler, timer_gettime,
+/// F_GETLK, mincore and a wait4 that finds a child (with its fork).
+pub fn bench(p: &str, name: &str, line: &mut String) {
+    extern "C" { fn signal(sig: i32, h: extern "C" fn(i32)) -> usize; fn raise(sig: i32) -> i32; }
+    let fd = opn(p, O_RDWR);
+    let mut timer = 0i32;
+    assert!(unsafe { syscall(nr::TIMER_CREATE, 1i64, 0usize, &mut timer as *mut i32) } == 0, "timer_create: errno {}", errno());
+    unsafe { signal(10, nothing); }
+    let m = map(-1, RW, PRIVATE | 0x20).unwrap();
+    for (what, calls, rounds) in [("sig", 256, 100), ("timerget", 256, 100), ("getlk", 256, 100), ("mincore", 256, 100), ("forkwait", 4, 60)] {
+        let mut best = f64::MAX;
+        for _ in 0..rounds {
+            unsafe { m.write_bytes(0, 64); }
+            let t = std::time::Instant::now();
+            for _ in 0..calls {
+                let r = unsafe { match what {
+                    "sig" => raise(10) as i64,
+                    "timerget" => syscall(nr::TIMER_GETTIME, timer as i64, m),
+                    "getlk" => fcntl(fd, 5, m) as i64,
+                    "mincore" => syscall(nr::MINCORE, m, PG, m),
+                    _ => { let c = child(0); (waitpid(c, m as *mut i32, 0) != c) as i64 }
+                } };
+                assert!(r == 0, "{what}: errno {}", errno());
+                if what == "getlk" { unsafe { m.write_bytes(0, 64); } }
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / calls as f64);
+        }
+        *line += &format!(" {name}_{what}={best:.1}");
+    }
+    unsafe { munmap(m, 2 * PG); close(fd); }
+}
