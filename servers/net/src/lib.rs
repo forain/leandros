@@ -2627,6 +2627,9 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
     let tbl = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
     let mut entry = tbl.socks[slot].clone();
+    // Another thread may have closed the descriptor since it was looked up; the
+    // copy is a descriptor of its own.
+    entry.closing = false;
     // An inet socket: the in-flight copy is one more holder of its
     // description, which is the socket's refcount (see "Shared inet
     // sockets"). One with no description cannot be shared.
