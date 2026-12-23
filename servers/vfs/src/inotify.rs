@@ -2,9 +2,12 @@
 //!
 //! Watches live here, in the VFS; events are emitted from the VFS's own
 //! routing points (see `inotify_hooks` in lib.rs) after an operation succeeds.
-//! An instance is keyed by the id of the open file description it lives on
-//! (`VnodeKind::Inotify { inst }`), so dup/fork/SCM_RIGHTS share it and the
-//! last `ofd::put` frees it (`released`).
+//! An instance has a number of its own (`VnodeKind::Inotify { inst }`), so
+//! dup/fork/SCM_RIGHTS share it, and lives on the open file description it was
+//! made with (`by_ofd`), whose last `ofd::put` frees it (`released`). The number
+//! is not the description's id: that comes back after 4096 uses of its slot, and
+//! a call still at work on a closed instance would then reach another one's. A
+//! number comes back only after 2^31 - 1 others.
 //!
 //! Lock rule: `STATE` is a leaf lock. It is never held across a wake
 //! (`sched::wake_poll_key`) and never takes another lock.
@@ -137,13 +140,17 @@ struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
 struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
 struct State {
     insts: BTreeMap<u32, Instance>,
+    /// Open file description -> its instance.
+    by_ofd: BTreeMap<u32, u32>,
+    /// The number given out last.
+    last: u32,
     by_path: BTreeMap<u64, Vec<(u32, i32)>>,
     by_ino: BTreeMap<Id, Vec<(u32, i32)>>,
     nwatches: usize,
     /// (instances, watches) charged per ucounts key.
     uc: BTreeMap<UKey, (usize, usize)>,
 }
-static STATE: Mutex<State> = Mutex::new(State { insts: BTreeMap::new(), by_path: BTreeMap::new(), by_ino: BTreeMap::new(), nwatches: 0, uc: BTreeMap::new() });
+static STATE: Mutex<State> = Mutex::new(State { insts: BTreeMap::new(), by_ofd: BTreeMap::new(), last: 0, by_path: BTreeMap::new(), by_ino: BTreeMap::new(), nwatches: 0, uc: BTreeMap::new() });
 
 fn uc_adj(uc: &mut BTreeMap<UKey, (usize, usize)>, chain: &[UKey], inst: isize, watch: isize) {
     for k in chain {
@@ -259,8 +266,17 @@ fn ev_len(e: &Ev) -> usize { 16 + name_len(&e.name) }
 
 // ── instances ────────────────────────────────────────────────────────────────
 
-/// Create the instance for description `inst`. EMFILE at the instance limit, ENOMEM.
-pub fn create(inst: u32, chain: &[UKey]) -> Result<(), i32> {
+/// The number after `last` that no instance has: never 0 (the stub's), nor with the top bit, which is `pkey`'s.
+fn next_number(last: u32, used: impl Fn(u32) -> bool) -> u32 {
+    let mut n = last;
+    loop {
+        n = if n >= 0x7fff_ffff { 1 } else { n + 1 };
+        if !used(n) { return n; } // there are at most MAX_INSTANCES
+    }
+}
+
+/// Create the instance for description `ofd`; its number. EMFILE at the instance limit, ENOMEM.
+pub fn create(ofd: u32, chain: &[UKey]) -> Result<u32, i32> {
     // Room for an event and an overflow event from the start.
     let mut queue = VecDeque::new();
     queue.try_reserve(2).map_err(|_| -12)?;
@@ -270,14 +286,18 @@ pub fn create(inst: u32, chain: &[UKey]) -> Result<(), i32> {
     let max = MAX_USER_INST.load(Relaxed);
     if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
     uc_adj(&mut st.uc, chain, 1, 0);
+    let inst = next_number(st.last, |n| st.insts.contains_key(&n));
+    st.last = inst;
+    st.by_ofd.insert(ofd, inst);
     st.insts.insert(inst, Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue, bytes: 0, seq: 0, watches: Vec::new(), charge });
-    Ok(())
+    Ok(inst)
 }
 
-/// The last reference to description `inst` is gone: drop its watches.
-pub fn released(inst: u32) {
-    if files_watched() || !NOTES.lock().is_empty() { note_closed(inst); }
+/// The last reference to description `ofd` is gone: drop the instance on it, with its watches.
+pub fn released(ofd: u32) {
+    if files_watched() || !NOTES.lock().is_empty() { note_closed(ofd); }
     let mut st = STATE.lock();
+    let Some(inst) = st.by_ofd.remove(&ofd) else { return };
     if let Some(i) = st.insts.remove(&inst) {
         if i.perm { PERMG.fetch_sub(1, Relaxed); sched::wake_poll_key(pkey(inst)); }
         let n = i.watches.len();
@@ -1033,4 +1053,18 @@ pub fn fan_open_exec(path: &[u8]) {
         }
     }
     wake(&keys);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers() {
+        use super::next_number;
+        assert_eq!(next_number(0, |_| false), 1);
+        // One that was closed does not come back at once, and one in use is left out.
+        assert_eq!(next_number(5, |n| n == 6), 7);
+        // Neither 0 nor the top bit, also after the last one.
+        assert_eq!(next_number(0x7fff_fffe, |_| false), 0x7fff_ffff);
+        assert_eq!(next_number(0x7fff_ffff, |n| n < 3), 3);
+    }
 }

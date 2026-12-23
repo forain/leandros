@@ -1938,7 +1938,7 @@ pub enum VnodeKind {
     /// inotify: a valid fd that accepts watches (init/add_watch) but never
     /// delivers events — keeps a config-watch source quiet in an event loop.
     /// `next_wd` hands out monotonic watch descriptors (≥1).
-    /// `inst` is the id of the description the instance lives on (`inotify.rs`).
+    /// `inst` is the number of the instance, on the open file description it was made with (`inotify.rs`).
     Inotify { inst: u32 },
     /// A socket descriptor. `sock` is the socket's handle in the net server
     /// (`SOCK_HANDLE_BASE + slot`); every socket a process holds is one of
@@ -17425,10 +17425,9 @@ fn handle_inotify_create(pid: u32, flags: u32) -> Message {
     let mut inst = 0;
     if real {
         if o == 0 { return err_reply(-23); }
-        if let Err(e) = inotify::create(o, &inotify_chain(pid)) { ofd::put(o); return err_reply(e); }
+        inst = match inotify::create(o, &inotify_chain(pid)) { Ok(i) => i, Err(e) => { ofd::put(o); return err_reply(e); } };
         // The last put of this description must free the instance.
         ofd::mark_watched(o);
-        inst = o;
     }
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::Inotify { inst }, flags: stored, in_use: true, ofd: o });
     val_reply(fd as u64)
