@@ -9087,6 +9087,7 @@ fn scheduler_run_loop() -> ! {
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
             slot::account(idx, run_ns, sys, nr, acc, t0);
+            CPU_SYS_NS[id].fetch_add(if page_table == 0 { run_ns } else { sys.min(run_ns) }, Ordering::Relaxed);
             {
                 // ru_nvcsw / ru_nivcsw (Linux: a switch-out still runnable,
                 // sched_yield included, is involuntary).
@@ -9414,13 +9415,16 @@ fn scheduler_run_loop() -> ! {
             }
             // x86_64: HLT by default, POLL/MWAIT by knob (arch cpuidle);
             // aarch64: wfi. Entered and left with IRQs masked.
+            let idle_acc = &CPU_IDLE_NS[id.min(MAX_CPUS - 1)];
+            let before = idle_acc.load(Ordering::Relaxed);
+            idle_acc.store(NAPPING | (before.wrapping_sub(t_idle) & !NAPPING), Ordering::Relaxed);
             unsafe { arch_cpu_idle(id); }
             // Woken from idle (any interrupt): cheap dead-local-tick check (one
             // rdtsc on the live path, see timer::check_alive).
             #[cfg(target_arch = "x86_64")]
             unsafe { arch_timer_check_alive(); }
             let idle_ns = unsafe { arch_monotonic_ns() }.saturating_sub(t_idle);
-            CPU_IDLE_NS[id.min(MAX_CPUS - 1)].fetch_add(idle_ns, Ordering::Relaxed);
+            idle_acc.store(before + idle_ns, Ordering::Relaxed);
             if idlestat::enabled() {
                 idlestat::on_idle(id, idle_ns);
             }
@@ -9428,12 +9432,33 @@ fn scheduler_run_loop() -> ! {
     }
 }
 
-/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi).
+/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi). Written by that CPU only. While it is parked: `NAPPING`
+/// and, modulo 2^63, that sum minus the time the nap began, so that one load tells a reader the sum with the running nap in it.
 static CPU_IDLE_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat and /proc/uptime).
+/// Nanoseconds each CPU ran system calls and tasks without a user address space. Written by that CPU at switch-back.
+static CPU_SYS_NS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+/// Cumulative kernel nanoseconds of `cpu` (/proc/stat); what runs there right now counts once it is switched out.
+pub fn cpu_sys_ns(cpu: usize) -> u64 { CPU_SYS_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
+
+const NAPPING: u64 = 1 << 63;
+
+/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat), a nap that is not over included.
 pub fn cpu_idle_ns(cpu: usize) -> u64 {
-    CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed)
+    let acc = &CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)];
+    let mut v = acc.load(Ordering::Acquire);
+    let now = loop {
+        if v & NAPPING == 0 { return v; }
+        let now = monotonic_ns();
+        // The nap must still be on after the clock was read, or time after its end would count.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let w = acc.load(Ordering::Acquire);
+        if w == v { break now; }
+        v = w;
+    };
+    let sum = v.wrapping_add(now) & !NAPPING;
+    // More than there was time for: the first nap began after `now` by the clock of that CPU.
+    if sum > now { 0 } else { sum }
 }
 
 /// Run the registered fd/pipe/socket teardown for `pid`, if one is installed.

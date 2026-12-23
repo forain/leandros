@@ -9978,43 +9978,45 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
 
     if path == b"/proc/stat" {
         let mut p = 0;
-        // Real per-CPU accounting: idle = time parked in hlt/wfi, busy (shown as
-        // user time: no user/system split is kept) = uptime - idle, in jiffies.
+        // Real per-CPU accounting in jiffies: idle = time parked in hlt/wfi, steal = taken by the hypervisor, the rest is
+        // system (system calls, kernel threads) or user time.
         let ncpu = sched::active_cpu_count();
         let up_j = uptime_sec * 100 + (ticks % 100);
-        let mut idle_tot = 0u64;
-        let mut busy_tot = 0u64;
-        let mut steal_tot = 0u64;
-        // Hypervisor steal (KVM steal time) in jiffies; it is not busy time.
-        let steal_j = |c: usize, idle: u64| (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
-        for c in 0..ncpu {
+        let row = |c: usize| -> [u64; 4] {
             let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
-            let st = steal_j(c, idle);
-            idle_tot += idle;
-            steal_tot += st;
-            busy_tot += up_j - idle - st;
-        }
-        p = write_lit(buf, p, b"cpu  ");
-        p = write_u64(buf, p, busy_tot);
-        p = write_lit(buf, p, b" 0 0 ");
-        p = write_u64(buf, p, idle_tot);
-        p = write_lit(buf, p, b" 0 0 0 ");
-        p = write_u64(buf, p, steal_tot);
-        for c in 0..ncpu {
-            let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
-            let st = steal_j(c, idle);
-            p = write_lit(buf, p, b" 0 0\ncpu");
-            p = write_u32(buf, p, c as u32);
+            let steal = (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
+            let busy = up_j - idle - steal;
+            // Kernel time is known once a task is switched out. Until then it counts as user time, but neither figure
+            // that was shown may go back (`busy` can by one, from rounding): what is new since the last look is there to divide.
+            static SEEN: Mutex<[(u64, u64); sched::MAX_CPUS]> = Mutex::new([(0, 0); sched::MAX_CPUS]);
+            let mut g = SEEN.lock();
+            let (busy0, user0) = g[c];
+            let busy = busy.max(busy0);
+            let user = busy.saturating_sub(sched::cpu_sys_ns(c) / 10_000_000).max(user0).min(user0 + (busy - busy0));
+            g[c] = (busy, user);
+            [user, busy - user, idle, steal]
+        };
+        let mut rows = [[0u64; 4]; sched::MAX_CPUS];
+        let mut sum = [0u64; 4];
+        for c in 0..ncpu { rows[c] = row(c); for i in 0..4 { sum[i] += rows[c][i]; } }
+        for c in 0..=ncpu {
+            let r = if c == 0 { &sum } else { &rows[c - 1] };
+            p = write_lit(buf, p, b"cpu");
+            if c == 0 { p = write_lit(buf, p, b" "); } else { p = write_u32(buf, p, c as u32 - 1); }
             p = write_lit(buf, p, b" ");
-            p = write_u64(buf, p, up_j - idle - st);
-            p = write_lit(buf, p, b" 0 0 ");
-            p = write_u64(buf, p, idle);
+            p = write_u64(buf, p, r[0]);
+            p = write_lit(buf, p, b" 0 ");
+            p = write_u64(buf, p, r[1]);
+            p = write_lit(buf, p, b" ");
+            p = write_u64(buf, p, r[2]);
             p = write_lit(buf, p, b" 0 0 0 ");
-            p = write_u64(buf, p, st);
+            p = write_u64(buf, p, r[3]);
+            p = write_lit(buf, p, b" 0 0\n");
         }
-        p = write_lit(buf, p, b" 0 0\nbtime ");
-        // Boot time = now − uptime (fake: use 0)
-        p = write_lit(buf, p, b"0\nctxt ");
+        p = write_lit(buf, p, b"btime ");
+        // When the monotonic clock was 0, by the wall clock as it is set now (so is Linux's).
+        p = write_u64(buf, p, (sched::realtime_offset_ns() / 1_000_000_000).max(0) as u64);
+        p = write_lit(buf, p, b"\nctxt ");
         p = write_u64(buf, p, sched::slot::DISPATCHES.load(core::sync::atomic::Ordering::Relaxed));
         // `processes` is forks since boot (the last pid is the best count
         // kept); procs_running the runnable tasks now, as /proc/loadavg.
