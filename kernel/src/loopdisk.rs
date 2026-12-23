@@ -222,7 +222,7 @@ fn make(name: &str, at: LoopRef, l: &mut Vec<Disk>) -> Result<usize, isize> {
     let disk = Arc::new(LoopDisk { sh: sh.clone(), name });
     let work = sh.clone();
     sched::kthread::spawn(name, move || worker(work)).ok_or(-12isize)?;
-    let idx = drivers::blkdev::register_stacked(disk).map_err(|_| -12isize)?;
+    let idx = drivers::blkdev::register_stacked(disk).map_err(|e| if e == drivers::blockdev::BlkErr::Unsupported { -95isize } else { -12 })?;
     l.push(Disk { sh, idx });
     COUNT.store(l.len(), Ordering::SeqCst);
     Ok(idx)

@@ -150,6 +150,8 @@ pub fn register(_dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
 }
 
 pub fn register_plugged(_dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
+/// No loop device can be mounted on this build.
+pub fn register_stacked(_dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
 
 /// No log partition support on the SD-card boards.
 pub fn find_log_partition(_boot: Option<BootDisk>) -> Option<usize> { None }
