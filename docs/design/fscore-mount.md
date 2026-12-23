@@ -1,7 +1,9 @@
 # fscore mount API (lane mountapi)
 
+> **Record.** Built. Current description: [Filesystems](../servers/filesystems.md) and [Namespaces](../kernel/namespaces.md).
+
 fsopen/fsconfig/fsmount/fspick, move_mount of an fsmount fd, and mount(2) share one
-configuration and mount path. Design reference: orch fscommon.md sec. 3-4.
+configuration and mount path.
 
 ## Pieces
 
@@ -92,7 +94,7 @@ and fuseblk are parameter-only) is EINVAL as before.
 
 ## fscore split and the xfs kenv seam (lane fscoresplit)
 
-Preparation for file systems as loadable modules (orch/designs/fskmod.md); everything is still built in (`=y`)
+Preparation for file systems as loadable modules; everything is still built in (`=y`)
 and behaves the same.
 
 - **`kernel` feature of `fscore`.** Everything stateful lives behind it: the fast-path table

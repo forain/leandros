@@ -1,6 +1,6 @@
 # I2C / SMBus core and /dev/i2c-N
 
-Lane i2ccore (design: orch `lapsmbus-pmc.md`). Code: `drivers/src/i2c/{bus,smbus,dev,stub}.rs` (pure logic, host tests in
+Code: `drivers/src/i2c/{bus,smbus,dev,stub}.rs` (pure logic, host tests in
 `drivers/i2c-tests`), `kernel/src/i2c_dev.rs` (the `/dev/i2c-N` port, user copies), `kernel/src/kmod/exports/i2c.rs` (kapi).
 
 - Kconfig `I2C` (bool, y) and `I2C_CHARDEV` (bool, y). The core is always compiled; `I2C_CHARDEV` gates `/dev/i2c-N`.

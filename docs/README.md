@@ -21,7 +21,7 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 ### 3. [Kernel](kernel/README.md)
 - [Boot](kernel/boot.md) — Limine and DTB boot paths, hand-off to init
 - [Memory management](kernel/memory.md) — buddy, slab, VMM, demand paging, CoW, the unified page cache, W^X, user-copy discipline
-- [Scheduler and SMP](kernel/scheduler.md) — run queue, context switch, CPU bring-up, watchdog
+- [Scheduler and SMP](kernel/scheduler.md) — run queues, context switch, CPU bring-up, watchdog
 - [IPC](kernel/ipc.md) — ports, messages, `sys_call`, auxv service discovery
 - [System calls](kernel/syscalls.md) — the native ABI and the Linux personality
 - [Processes](kernel/processes.md) — thread groups, `fork`/`execve`, the ELF loader, credentials
@@ -31,13 +31,15 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 - [The event loop](kernel/event-loop.md) — `poll`/`select`/`epoll`, wait channels, readiness edges
 - [Namespaces, capabilities and sandboxing](kernel/namespaces.md) — user/PID/mount/network namespaces, id maps, seccomp, cgroup v2
 - [Loadable kernel modules](kernel/modules.md) — Kconfig Y/M/N, module slots, the kapi table, autoload, root on a module
+- [KVM](kernel/kvm.md) — `/dev/kvm` on AArch64 (VHE) and AMD SVM hosts
+- [I2C and SMBus](kernel/i2c.md) — the adapter core, `/dev/i2c-N`, the i801 host
 - [x86-64](kernel/arch-x86_64.md) and [AArch64](kernel/arch-aarch64.md) architecture support
 - [Kernel invariants](kernel/invariants.md) — the hard rules, and the bugs that taught them
 
 ### 4. [Servers](servers/README.md)
 - [VFS](servers/vfs.md) — fd tables, mounts, tmpfs, shared memory, `/proc`, `/sys`
 - [fscore](servers/fscore.md) — the shared file-system layer (`Serve`, caches, mount API, synthetic `/proc` and `/sys`, shrinkers)
-- [Filesystems and storage](servers/filesystems.md) — xfs, overlayfs, `/dev` on memfs, F2FS (including performance on slow media and the storage knob table), xattrs and POSIX ACLs, block devices
+- [Filesystems and storage](servers/filesystems.md) — xfs, FAT and exFAT, overlayfs, `/dev` on memfs, F2FS (including performance on slow media and the storage knob table), xattrs and POSIX ACLs, block devices
 - [Networking](servers/networking.md) — smoltcp TCP/IP and IPv6, nftables and a complete AF_UNIX
 - [TTYs and virtual terminals](servers/tty-and-vt.md) — line discipline, job control, PTYs, VT switching
 - [Network control](servers/netctl.md) — the `/dev/netctl` protocol
@@ -80,6 +82,6 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 - [Conventions](development/conventions.md) — project rules for code and commits
 
 ### Appendix
-- [Design records](design/README.md) — the original design documents, kept verbatim
+- [Design records](design/README.md) — the original design documents, each with a note on what was built
 - [Project board](https://github.com/users/forain/projects/1) — the live work tracker (Todo / In Progress / Done); [development/known-limits.md](development/known-limits.md) — by-design limits and decisions
 - License: GPL-3.0 ([`LICENSE`](../LICENSE))

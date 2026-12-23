@@ -59,22 +59,22 @@ Rather than a name-service daemon, `execve` stamps server port ids into the ELF 
 | `AT_LEANDROS_NET_PORT` | 257 | net server port (currently `u32::MAX`: no code registers it; sockets are reached through syscalls) |
 | `AT_LEANDROS_AUDIO_PORT` | 258 | PipeWire server port |
 
-The `leandros-libc` start-up code ([userland/libc/src/start.rs](../../userland/libc/src/start.rs)) reads them into `get_vfs_port()`, `get_net_port()`, `get_audio_port()`; [servers/libc-shim](../../servers/libc-shim/src/lib.rs) does the same for its consumers. There is no DRM tag: DRM is reached through `/dev/dri/*` file descriptors and ioctls like on Linux, and the older documentation's `get_drm_port()` does not exist. musl and musl ignore unknown tags, so stock Linux binaries are unaffected.
+The `leandros-libc` start-up code ([userland/libc/src/start.rs](../../userland/libc/src/start.rs)) reads them into `get_vfs_port()`, `get_net_port()`, `get_audio_port()`; [servers/libc-shim](../../servers/libc-shim/src/lib.rs) does the same for its consumers. There is no DRM tag: DRM is reached through `/dev/dri/*` file descriptors and ioctls like on Linux, and the older documentation's `get_drm_port()` does not exist. musl ignores unknown tags, so stock Linux binaries are unaffected.
 
-The full auxv `execve` builds (18 pairs): `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_RANDOM` (16 bytes on the stack), `AT_PAGESZ`, `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`, the three Leandros ports, `AT_ENTRY`, `AT_BASE` (interpreter base or 0), `AT_SECURE`, `AT_HWCAP`, `AT_EXECFN`, `AT_NULL`. `prctl(PR_GET_AUXV)` returns `EINVAL` rather than an empty vector: returning 0 made rustix read a page size of 0 and `bottom` report 0 bytes of memory. See [processes.md](processes.md#execve) for the stack layout.
+The full auxv `execve` builds (21 pairs): `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_RANDOM` (16 bytes on the stack), `AT_PAGESZ`, `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`, the three Leandros ports, `AT_ENTRY`, `AT_BASE` (interpreter base or 0), `AT_SECURE`, `AT_HWCAP`, `AT_EXECFN`, `AT_RSEQ_FEATURE_SIZE`, `AT_RSEQ_ALIGN`, `AT_SYSINFO_EHDR` (the vDSO), `AT_NULL`. `prctl(PR_GET_AUXV)` returns `EINVAL` rather than an empty vector: returning 0 made rustix read a page size of 0 and `bottom` report 0 bytes of memory. See [processes.md](processes.md#execve) for the stack layout.
 
 ## Design decisions
 
 ### `LIVE_BUCKETS`: the ceiling that looked like RAM (history; the table is a slab since 2026-10-19)
 
-`MAX_PORTS` (65536) bounds only the **id namespace**; `LIVE_BUCKETS` bounds how many ports can **exist at once**, and it is the real system-wide ceiling. Every task that reaches a server through `call_port` holds one bucket as its reply port from its first call until it exits, and `call_port` is on the path of every `open`, `stat`, `getdents64` and the `execve` that opens the binary. The consumers are **threads**, not processes.
+`MAX_LIVE_PORTS` (65536) bounds how many ports can **exist at once**, system-wide. Every task that reaches a server through `call_port` holds one port as its reply port from its first call until it exits, and `call_port` is on the path of every `open`, `stat`, `getdents64` and the `execve` that opens the binary. The consumers are **threads**, not processes.
 
 It was 64. On 2026-08-08 a stock COSMIC session on x86-64/KVM was measured at **61/64** live ports when the desktop settled and 64/64 once four more components started, with 1.1–1.2 GiB of RAM free. Unblocking four autostarted multithreaded components (a D-Bus `ServiceUnknown` fix in `busd`) pushed it over during start-up: `stat("/usr/share/X11/xkb")` — a directory that exists — returned errno 12, `xkb_context_new` returned `NULL`, SCTK dereferenced it at offset `0x880`, and the session wedged. The recorded cause had been "a failed `calloc`"; nothing had allocated. Two investigations had gone looking for a memory leak. Fix: 512 buckets (6× the measured peak of 84; ~7.5 KiB per bucket, ~3.8 MiB of BSS). Falsified by mutation in both directions on both architectures: back to 64 reproduced the whole chain down to the same faulting address (`CR2=0x880` on x86-64, `FAR=0x880` on AArch64, a struct offset and so architecture-independent); 24 buckets made `ls` of an existing directory fail with "Out of memory" after 20 background `sleep`s.
 
 What stays from that investigation:
 
-- **`report_table_full` is not gated.** When `port::create` fails it prints, once per boot, `[IPC] port table FULL: N/512 live buckets -- … this is ipc::port::LIVE_BUCKETS, not RAM`. Two lines, only when it matters.
-- **`PORT_STATS`** (committed `false`) prints one line per new occupancy high-water mark, at most `LIVE_BUCKETS` lines per boot, because the mark only rises. The occupancy scan is behind the flag, not merely its print, because `create` is a hot path.
+- **`report_table_full` is not gated.** When `port::create` fails it prints, once per boot, `[IPC] port::create failed: <reason>, N/65536 ports live -- every caller turns this into ENOMEM`. One line, only when it matters.
+- **`PORT_STATS`** (committed `false`) prints one line per new occupancy high-water mark, at most `MAX_LIVE_PORTS` lines per boot, because the mark only rises. The occupancy scan is behind the flag, not merely its print, because `create` is a hot path.
 - The general rule — an errno must name its cause — is in [memory.md](memory.md#enomem-must-name-its-cause) and [invariants.md](invariants.md#an-errno-names-its-cause-and-a-full-table-says-so).
 
 ### A growable slab, allocated outside the lock
@@ -88,9 +88,8 @@ A name service would be one more server to start before anything else can find a
 ## Limitations and open work
 
 - The table is global; `MAX_LIVE_PORTS` (65536, 16x the task table) bounds it so `SYS_PORT_CREATE` in a loop runs out before kernel memory does.
-- `AT_LEANDROS_NET_PORT` is never populated; `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` are always 0 and `AT_HWCAP` is 0 (so AArch64 userspace selects baseline code paths by HWCAP), and `AT_SECURE` is 0 even across a privilege change.
+- `AT_LEANDROS_NET_PORT` is never populated.
 - The capability slot in `Message` and `Channel` are unused; the `capability` crate is not linked ([README.md](README.md#crate-map)).
-- The comment above `ipc::init()` in `kernel/src/init.rs` still describes the table as 64 buckets.
 
 ## Code and tests
 
