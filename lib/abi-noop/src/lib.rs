@@ -53,7 +53,7 @@ const SOCK: &[Opt] = &[
     o(SOL_SOCKET, 5, "SO_DONTROUTE", Errno(ENOPROTOOPT)), // the routing table is always used
     o(SOL_SOCKET, 6, "SO_BROADCAST", Real),
     o(SOL_SOCKET, 7, "SO_SNDBUF", Real),
-    o(SOL_SOCKET, 8, "SO_RCVBUF", Ignored("the receive buffers have a fixed size")),
+    o(SOL_SOCKET, 8, "SO_RCVBUF", Real),
     o(SOL_SOCKET, 9, "SO_KEEPALIVE", Real),
     o(SOL_SOCKET, 10, "SO_OOBINLINE", Ignored("urgent data always arrives in line")),
     o(SOL_SOCKET, 11, "SO_NO_CHECK", Ignored("checksums are always sent")),
@@ -78,7 +78,7 @@ const SOCK: &[Opt] = &[
     o(SOL_SOCKET, 30, "SO_ACCEPTCONN", Errno(ENOPROTOOPT)), // read only
     o(SOL_SOCKET, 31, "SO_PEERSEC", Errno(ENOPROTOOPT)), // read only
     o(SOL_SOCKET, 32, "SO_SNDBUFFORCE", Ignored("the send buffers keep their size")),
-    o(SOL_SOCKET, 33, "SO_RCVBUFFORCE", Ignored("the receive buffers have a fixed size")),
+    o(SOL_SOCKET, 33, "SO_RCVBUFFORCE", Real),
     o(SOL_SOCKET, 34, "SO_PASSSEC", Ignored("there are no security labels")),
     o(SOL_SOCKET, 35, "SO_TIMESTAMPNS_OLD", Ignored("the control message is missing, which a reader sees")),
     o(SOL_SOCKET, 36, "SO_MARK", Ignored("nothing reads marks; the caller's right is checked first")),
@@ -186,7 +186,7 @@ const SOCK: &[Opt] = &[
     o(SOL_IP, 129, "EBT_SO_SET_COUNTERS", Errno(ENOPROTOOPT)),
     o(SOL_TCP, 1, "TCP_NODELAY", Real),
     o(SOL_TCP, 2, "TCP_MAXSEG", Ignored("the segment size follows the path MTU")),
-    o(SOL_TCP, 3, "TCP_CORK", Ignored("a partial segment is sent at once")),
+    o(SOL_TCP, 3, "TCP_CORK", Real),
     o(SOL_TCP, 4, "TCP_KEEPIDLE", Real),
     o(SOL_TCP, 5, "TCP_KEEPINTVL", Real),
     o(SOL_TCP, 6, "TCP_KEEPCNT", Real),
@@ -201,7 +201,7 @@ const SOCK: &[Opt] = &[
     o(SOL_TCP, 15, "TCP_COOKIE_TRANSACTIONS", Errno(ENOPROTOOPT)),
     o(SOL_TCP, 16, "TCP_THIN_LINEAR_TIMEOUTS", Ignored("a retransmission hint")),
     o(SOL_TCP, 17, "TCP_THIN_DUPACK", Ignored("a retransmission hint")),
-    o(SOL_TCP, 18, "TCP_USER_TIMEOUT", Ignored("the time until a silent peer is given up is fixed")),
+    o(SOL_TCP, 18, "TCP_USER_TIMEOUT", Real),
     o(SOL_TCP, 19, "TCP_REPAIR", Errno(ENOPROTOOPT)),
     o(SOL_TCP, 20, "TCP_REPAIR_QUEUE", Errno(ENOPROTOOPT)),
     o(SOL_TCP, 21, "TCP_QUEUE_SEQ", Errno(ENOPROTOOPT)),

@@ -44,6 +44,11 @@
 //!                           carries data both ways: the deadline does not kill a peer that answers its probes
 //!   tcp_keepalive_probes    an idle connection to the DNS server sends >= 3 more packets in 4 s with a 1 s keepalive
 //!                           than without one
+//!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
+//!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
+//!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
+//!   so_linger_wait          close() waits for a peer that takes nothing until the time is over, not for one that does
+//!   tcp_info_live           TCP_INFO has the round trip time, window and segment size of the connection
 //!   ping_tool               /bin/ping -c 2 GATEWAY gets 2 replies and writes nothing to stderr (its SOCK_RAW reads carry
 //!                           the IPv4 header; the libc startup prints no debug)
 //!   proc_net_route          /proc/net/route has an UP|GATEWAY default route
@@ -57,6 +62,7 @@
 //! status = failures (capped).
 
 mod icmp;
+mod opts;
 mod proc;
 mod sys;
 mod tcp;
@@ -112,6 +118,11 @@ fn main() {
     if want("tcp_nodelay") { tcp::nodelay(); }
     if want("tcp_nodelay_latency") { tcp::nodelay_latency(dns, ifn); }
     if want("tcp_keepalive") { tcp::keepalive(); }
+    if want("tcp_cork") { opts::cork(); }
+    if want("tcp_user_timeout") { opts::user_timeout(); }
+    if want("so_rcvbuf") { opts::rcvbuf(); }
+    if want("so_linger_wait") { opts::lingering(); }
+    if want("tcp_info_live") { opts::info(); }
     if want("tcp_keepalive_probes") { tcp::keepalive_probes(dns, ifn); }
     if want("proc_net_dev") { proc::dev(ifn, tx0); }
     if want("proc_net_tcp") { proc::tcp(); }

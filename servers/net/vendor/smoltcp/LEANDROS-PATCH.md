@@ -417,3 +417,14 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 ## icmp::Socket::set_peer (2026-12-23)
 
 A socket with a peer accepts messages from that address only (a connected raw socket).
+
+## tcp::Socket: options of a program (2026-12-23)
+
+- `set_user_timeout` (TCP_USER_TIMEOUT): the connection ends with ETIMEDOUT when what was sent, or waits for a closed
+  window, isn't acknowledged for this long, counted from the first try, also when the frames can't leave. `set_timeout` is something else: it counts from the last packet of the peer and
+  also ends a quiet connection with keep-alive.
+- `set_cork` (TCP_CORK): a segment that isn't full waits, for 200 ms at most, and an ACK goes without it. Not one that is
+  sent again, nor the FIN.
+- `set_rx_limit` (SO_RCVBUF): the largest window to offer, in place of the autotuning. The right edge never moves back.
+- `SenderSnapshot` has what TCP_INFO shows; the round trip time there is in microseconds and starts at the first sample.
+- Tests: `test_user_timeout_*`, `test_cork_*`, `test_rx_limit`.

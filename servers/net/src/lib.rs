@@ -195,6 +195,11 @@ const SOL_SOCKET:       i32   = 1;
 const SCM_RIGHTS:       i32   = 1;
 const SO_ERROR:         usize = 4;
 const SO_SNDBUF:        usize = 7;
+const SO_RCVBUF:        usize = 8;
+const SO_RCVBUFFORCE:   usize = 33;
+/// Twice rmem_max (4 MiB), and Linux's SOCK_MIN_RCVBUF.
+const RCVBUF_MAX: u32 = 8 << 20;
+const RCVBUF_MIN: u32 = 2304;
 const SO_PEERCRED:      usize = 17;
 const SO_PEERPIDFD:     usize = 77;
 const SO_PASSCRED:      usize = 16;
@@ -265,6 +270,8 @@ const TCP_INFO_LEN:  usize = 104;
 const TCP_KEEPIDLE:  usize = 4;
 const TCP_KEEPINTVL: usize = 5;
 const TCP_KEEPCNT:   usize = 6;
+const TCP_CORK:      usize = 3;
+const TCP_USER_TIMEOUT: usize = 18;
 const SO_KEEPALIVE:  usize = 9;
 const SO_BROADCAST:  usize = 6;
 /// The timeval forms of SO_RCVTIMEO/SO_SNDTIMEO (`_OLD`) and the 64-bit time
@@ -1541,6 +1548,11 @@ struct SockOpts {
     /// (`release_inet_state`). A longer time is stored and read back only.
     linger:    bool,
     linger_s:  u32,
+    /// SO_RCVBUF as Linux stores it (doubled); 0 = never set, then TCP tunes its window itself.
+    rcvbuf:    u32,
+    cork:      bool,
+    /// TCP_USER_TIMEOUT in milliseconds, 0 = none.
+    user_timeout: u32,
     /// SO_SNDBUF as Linux stores it (twice the value set, clamped); 0 =
     /// never set (`UNIX_SNDBUF_DEFAULT`). Enforced on AF_UNIX datagrams.
     sndbuf:    u32,
@@ -1617,7 +1629,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 7200, keepintvl: 75, keepcnt: 9,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
 }
 
 /// Rows for live descriptions with a non-default `SockOpts`. Leaf lock: taken
@@ -1757,6 +1769,10 @@ fn apply_tcp_opts(t: &mut tcp::Socket, o: SockOpts, _established: bool) {
         t.set_keep_alive_probes(None, 0);
     }
     t.set_timeout(None);
+    t.set_user_timeout((o.user_timeout != 0).then(|| Duration::from_millis(o.user_timeout as u64)));
+    t.set_cork(o.cork);
+    // Half of SO_RCVBUF is the window, the other half Linux's room for the overhead (tcp_adv_win_scale 1).
+    t.set_rx_limit((o.rcvbuf != 0).then_some(o.rcvbuf as usize / 2));
 }
 
 /// One serial line, the first time no socket table can be had for a process.
@@ -9707,6 +9723,21 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         set_sock_opts(e.ofd, o);
         return ok_reply();
     }
+    // SO_RCVBUF, and SO_RCVBUFFORCE that may pass rmem_max: stored as SO_SNDBUF is. It bounds the window a TCP socket offers;
+    // the others only read it back, their queues keep their size.
+    if level == SOL_SOCKET as usize && (optname == SO_RCVBUF || optname == SO_RCVBUFFORCE) {
+        let val: Option<i32> = if optlen < 4 { None } else { sched::uaccess::read_user::<i32>(optval_ptr) };
+        let Some(v) = val else { return err_reply(if optlen < 4 { -22 } else { -14 }) };
+        let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+        let v = if optname == SO_RCVBUF { (v as u32).min(RCVBUF_MAX / 2) }
+            else if !sched::caps::ns_capable_in_of(pid, 0, 12 /* CAP_NET_ADMIN */) { return err_reply(-1) } // in the first user namespace, as on Linux
+            else { v.clamp(0, i32::MAX / 2) as u32 };
+        let mut o = sock_opts(e.ofd);
+        o.rcvbuf = (v * 2).max(RCVBUF_MIN);
+        set_sock_opts(e.ofd, o);
+        if is_tcp_entry(&e) { retune_tcp(pid, fd); }
+        return ok_reply();
+    }
     // SO_LINGER: struct linger { int l_onoff; int l_linger; }. Turning it off
     // keeps the time, as Linux.
     if level == SOL_SOCKET as usize && optname == SO_LINGER {
@@ -9716,6 +9747,7 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         let mut o = sock_opts(e.ofd);
         o.linger = on != 0;
         if on != 0 { o.linger_s = secs; }
+        if on != 0 && secs != 0 { LINGER_USED.store(true, Ordering::Relaxed); }
         set_sock_opts(e.ofd, o);
         return ok_reply();
     }
@@ -9783,10 +9815,12 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         match optname {
             _ if keepalive => o.keepalive = match val {
                 Some(v) => v != 0, None => return err_reply(bad_val) },
-            TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT => {
+            TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_CORK | TCP_USER_TIMEOUT => {
                 let v = match val { Some(v) => v, None => return err_reply(bad_val) };
                 match optname {
                     TCP_NODELAY => o.nodelay = v != 0,
+                    TCP_CORK => o.cork = v != 0,
+                    TCP_USER_TIMEOUT if v >= 0 => o.user_timeout = v as u32,
                     TCP_KEEPIDLE if (1..=32767).contains(&v) => o.keepidle = v as u16,
                     TCP_KEEPINTVL if (1..=32767).contains(&v) => o.keepintvl = v as u16,
                     TCP_KEEPCNT if (1..=127).contains(&v) => o.keepcnt = v as u8,
@@ -9838,6 +9872,47 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         }
     }
     not_implemented(&e, level, optname)
+}
+
+/// A connected TCP socket `fd` takes over the options its description has now.
+fn retune_tcp(pid: u32, fd: usize) {
+    let Some(slot) = fd_to_slot(fd) else { return };
+    // Held across the stack lock (the documented order), so the handle cannot be released underneath us.
+    let tbls = SOCK_TABLES.read();
+    let Some(e) = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|e| e.in_use) else { return };
+    let SockState::InetConnected { socket_handle, sid, .. } = e.state else { return };
+    let o = sock_opts(e.ofd);
+    if let Some(s) = stack_for(sid).as_mut() {
+        apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(socket_handle), o, !e.connecting);
+    }
+}
+
+/// Whether any socket ever got an SO_LINGER with a time, so that close(2) has something to look at.
+static LINGER_USED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A TCP connection whose close(2) waits (SO_LINGER with a time).
+pub struct Linger { sid: Sid, h: SocketHandle, ends: (Option<IpEndpoint>, Option<IpEndpoint>), pub seconds: u32 }
+
+/// Before a close of `fd`: what the call has to wait for afterwards, if anything.
+pub fn linger_start(pid: u32, fd: usize) -> Option<Linger> {
+    if !LINGER_USED.load(Ordering::Relaxed) { return None; }
+    let e = sock_entry(sched::tgid_of(pid), fd)?;
+    if !is_tcp_entry(&e) { return None; }
+    let o = sock_opts(e.ofd);
+    if !o.linger || o.linger_s == 0 { return None; }
+    let SockState::InetConnected { socket_handle: h, sid, .. } = e.state else { return None };
+    let stack = stack_for(sid);
+    let t = stack.as_ref()?.socket_set.try_get::<tcp::Socket>(h)?;
+    Some(Linger { sid, h, ends: (t.local_endpoint(), t.remote_endpoint()), seconds: o.linger_s })
+}
+
+/// After that close: the peer has taken what was sent and the end of it, or the connection is gone (Linux
+/// sk_stream_wait_close). Another holder keeps it open: then there is nothing to wait for either.
+pub fn linger_done(l: &Linger) -> bool {
+    let stack = stack_for(l.sid);
+    let Some(t) = stack.as_ref().and_then(|s| s.socket_set.try_get::<tcp::Socket>(l.h)) else { return true };
+    (t.local_endpoint(), t.remote_endpoint()) != l.ends
+        || !matches!(t.state(), tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck)
 }
 
 /// The answer to an option that no arm of setsockopt implements for this
@@ -10354,7 +10429,6 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
     // read back what setsockopt stored (`SockOpts`).
     {
         const SO_TYPE: usize = 3;
-        const SO_RCVBUF: usize = 8;
         const SO_PROTOCOL: usize = 38;
         const SO_DOMAIN: usize = 39;
         const SO_REUSEADDR: usize = 2;
@@ -10375,6 +10449,8 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                 (AF_INET | AF_INET6, SOCK_STREAM) => 6, (AF_INET | AF_INET6, SOCK_DGRAM) => 17, _ => 0 }),
             (l, SO_SNDBUF) if l == SOL_SOCKET as usize && sock_opts(e.ofd).sndbuf != 0 =>
                 Some(sock_opts(e.ofd).sndbuf),
+            (l, SO_RCVBUF) if l == SOL_SOCKET as usize && sock_opts(e.ofd).rcvbuf != 0 =>
+                Some(sock_opts(e.ofd).rcvbuf),
             (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && e.domain as usize == AF_UNIX =>
                 Some(UNIX_SNDBUF_DEFAULT),
             (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && is_udp_entry(&e) =>
@@ -10422,6 +10498,8 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             (IPPROTO_TCP, _) if !is_tcp_entry(&e) =>
                 return err_reply(if matches!(e.domain as usize, AF_UNIX | AF_INET) { -EOPNOTSUPP } else { -ENOPROTOOPT }),
             (IPPROTO_TCP, TCP_NODELAY)   => Some(sock_opts(e.ofd).nodelay as u32),
+            (IPPROTO_TCP, TCP_CORK)      => Some(sock_opts(e.ofd).cork as u32),
+            (IPPROTO_TCP, TCP_USER_TIMEOUT) => Some(sock_opts(e.ofd).user_timeout),
             (IPPROTO_TCP, TCP_KEEPIDLE)  => Some(sock_opts(e.ofd).keepidle as u32),
             (IPPROTO_TCP, TCP_KEEPINTVL) => Some(sock_opts(e.ofd).keepintvl as u32),
             (IPPROTO_TCP, TCP_KEEPCNT)   => Some(sock_opts(e.ofd).keepcnt as u32),
@@ -10491,46 +10569,10 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             return if wr_user(optlen_ptr, 0u32) { ok_reply() } else { err_reply(-14) };
         }
         // TCP_INFO: Linux's `struct tcp_info` prefix (104 bytes: through
-        // total_retrans). Only the state and a few plausible constants are
-        // modelled; passt's pasta reads it on every connection and sizes its
-        // feature probes from the length we return.
+        // total_retrans); passt's pasta reads it on every connection and sizes
+        // its feature probes from the length we return.
         if level == IPPROTO_TCP && optname == TCP_INFO && is_tcp_entry(&e) {
-            let st: u8 = match e.state {
-                SockState::InetListening { .. } => 10,
-                SockState::InetConnected { socket_handle, sid, .. } => {
-                    let mut stack = stack_for(sid);
-                    match stack.as_mut() {
-                        Some(s) => match s.socket_set.get_mut::<tcp::Socket>(socket_handle).state() {
-                            tcp::State::Established => 1, tcp::State::SynSent => 2,
-                            tcp::State::SynReceived => 3, tcp::State::FinWait1 => 4,
-                            tcp::State::FinWait2 => 5, tcp::State::TimeWait => 6,
-                            tcp::State::Closed => 7, tcp::State::CloseWait => 8,
-                            tcp::State::LastAck => 9, tcp::State::Listen => 10,
-                            tcp::State::Closing => 11,
-                        },
-                        None => 7,
-                    }
-                }
-                _ => 7,
-            };
-            let mut b = [0u8; TCP_INFO_LEN];
-            b[0] = st;
-            let put = |b: &mut [u8; TCP_INFO_LEN], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-            put(&mut b, 8, 200_000);   // rto (us)
-            // The path MTU the cache knows (ICMP frag-needed / packet-too-big)
-            // clamps the sender's segment size, as tcp_sync_mss does.
-            let pmtu = match e.state {
-                SockState::InetConnected { sid, remote_endpoint: Some(r), .. } =>
-                    path_mtu_ip(sid, r.addr).min(1500),
-                _ => 1500,
-            };
-            let hdr = if matches!(e.state, SockState::InetConnected { remote_endpoint: Some(IpEndpoint { addr: IpAddress::Ipv6(_), .. }), .. }) { 72 } else { 52 };
-            put(&mut b, 16, (pmtu - hdr).min(1448)); // snd_mss
-            put(&mut b, 20, 1448);     // rcv_mss
-            put(&mut b, 60, pmtu);     // pmtu
-            put(&mut b, 68, 1000);     // rtt (us)
-            put(&mut b, 80, 10);       // snd_cwnd
-            put(&mut b, 84, 1460);     // advmss
+            let b = tcp_info(&e);
             return put_opt(optval_ptr, optlen_ptr, cap, &b);
         }
     }
@@ -10539,6 +10581,70 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
     // e.g. zbus's probe of an option that yields a descriptor would take the
     // zero-initialised buffer as fd 0 and close it later.
     err_reply(-ENOPROTOOPT)
+}
+
+/// `struct tcp_info` of the TCP socket `e`. What isn't known is 0.
+fn tcp_info(e: &SockEntry) -> [u8; TCP_INFO_LEN] {
+    let mut b = [0u8; TCP_INFO_LEN];
+    let (sid, h, peer) = match e.state {
+        // tcpi_unacked and tcpi_sacked of a listener are its queue and the most it takes.
+        SockState::InetListening { lid, .. } => {
+            b[0] = 10;
+            let n = listen::backlog(lid).1 as u32;
+            b[24..28].copy_from_slice(&n.to_ne_bytes());
+            return b;
+        }
+        SockState::InetConnected { socket_handle, sid, remote_endpoint } => (sid, socket_handle, remote_endpoint),
+        _ => { b[0] = 7; return b; }
+    };
+    let now = smoltcp::time::Instant::from_micros((sched::monotonic_ns() / 1000) as i64);
+    let (st, i) = {
+        let stack = stack_for(sid);
+        let Some(t) = stack.as_ref().and_then(|s| s.socket_set.try_get::<tcp::Socket>(h)) else { b[0] = 7; return b };
+        (t.state(), t.sender_snapshot(now))
+    };
+    b[0] = match st {
+        tcp::State::Established => 1, tcp::State::SynSent => 2,
+        tcp::State::SynReceived => 3, tcp::State::FinWait1 => 4,
+        tcp::State::FinWait2 => 5, tcp::State::TimeWait => 6,
+        tcp::State::Closed => 7, tcp::State::CloseWait => 8,
+        tcp::State::LastAck => 9, tcp::State::Listen => 10,
+        tcp::State::Closing => 11,
+    };
+    // tcpi_ca_state: Loss after a timeout, Recovery after duplicate ACKs.
+    b[1] = if i.rto_recovery { 4 } else if i.recover >= 0 { 3 } else { 0 };
+    b[3] = i.probes;
+    // SACK, and window scaling with the peer's shift in the low half and ours in the high one.
+    b[5] = (i.sack as u8) << 1;
+    if i.wscale >= 0 { b[5] |= 4; b[6] = i.wscale as u8 & 15 | i.rcv_wscale << 4; }
+    // The path MTU the cache knows (ICMP frag-needed / packet-too-big) clamps
+    // the sender's segment size, as tcp_sync_mss does.
+    let pmtu = peer.map_or(1500, |r| path_mtu_ip(sid, r.addr).min(1500));
+    let hdr = if peer.is_some_and(|r| matches!(r.addr, IpAddress::Ipv6(_))) { 72 } else { 52 };
+    let mss = (i.mss as u32).min(pmtu.saturating_sub(hdr)).max(1);
+    let segs = |octets: u32| octets.div_ceil(mss);
+    let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+    put(8, (i.rto_ms as u32).saturating_mul(1000));
+    put(12, 10_000); // ato: the delayed ACK
+    put(16, mss);
+    put(20, pmtu.saturating_sub(hdr)); // rcv_mss: what we announce at most
+    put(24, segs(i.snd_nxt.wrapping_sub(i.snd_una)));
+    put(44, i.idle_snd);
+    put(52, i.idle_rcv);
+    put(56, i.idle_ack);
+    put(60, pmtu);
+    put(64, i.rcv_clamp);
+    put(68, i.rtt_us);
+    put(72, i.rttvar_us);
+    // Linux shows an unlimited threshold as 0x7fffffff.
+    put(76, if i.ssthresh as u64 >= i32::MAX as u64 { i32::MAX as u32 } else { segs(i.ssthresh as u32) });
+    put(80, segs(i.cwnd as u32));
+    put(84, pmtu.saturating_sub(hdr - 12));
+    put(88, 3); // reordering: duplicate ACKs before a retransmission
+    put(92, i.rcv_rtt_us);
+    put(96, i.rcv_space);
+    put(100, i.rtx as u32);
+    b
 }
 
 /// The credentials recvmsg on `fd` reports when the receiving description has

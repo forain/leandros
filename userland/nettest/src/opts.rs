@@ -1,0 +1,153 @@
+//! TCP options with an effect over 127.0.0.1: TCP_CORK, TCP_USER_TIMEOUT, SO_RCVBUF, SO_LINGER with a time, TCP_INFO.
+
+use std::time::Instant;
+
+use libc::{IPPROTO_TCP, MSG_DONTWAIT, SOL_SOCKET, SO_LINGER, SO_RCVBUF, TCP_CORK, TCP_INFO, TCP_USER_TIMEOUT};
+
+use crate::sys::*;
+use crate::tcp::lo_connect_accept;
+
+macro_rules! check { ($c:expr, $($a:tt)*) => { if !$c { return Err(format!($($a)*)); } } }
+
+/// A connection over 127.0.0.1: the connecting and the accepted end.
+fn pair(rcvbuf: i32) -> Result<(Sock, Sock), String> {
+    let l = Sock::tcp().map_err(strerror)?;
+    if rcvbuf != 0 { check!(l.seti(SOL_SOCKET, SO_RCVBUF, rcvbuf) == 0, "SO_RCVBUF of the listener: {}", last()); }
+    check!(l.bind(&sin4("127.0.0.1", 0)) == 0 && l.listen(4) == 0, "listener: {}", last());
+    let c = Sock::tcp().map_err(strerror)?;
+    let s = lo_connect_accept(&l, &c).ok_or_else(|| format!("connect/accept: {}", last()))?;
+    Ok((c, s))
+}
+
+/// Send without waiting for `ms`; how much went.
+fn pump(c: &Sock, ms: i64) -> usize {
+    let (t, d, mut n) = (Instant::now(), vec![7u8; 65536], 0);
+    while ms_since(t) < ms {
+        match c.send(&d, MSG_DONTWAIT) { r if r > 0 => n += r as usize, _ => sleep_ms(5) }
+    }
+    n
+}
+
+fn linger(s: &Sock, secs: i32) -> i32 {
+    let l = libc::linger { l_onoff: 1, l_linger: secs };
+    unsafe { libc::setsockopt(s.fd(), SOL_SOCKET, SO_LINGER, (&l as *const libc::linger).cast(), std::mem::size_of_val(&l) as _) }
+}
+
+pub fn cork() {
+    verdict("tcp_cork", (|| {
+        let (c, s) = pair(0)?;
+        check!(c.geti(IPPROTO_TCP, TCP_CORK) == (0, 0), "a new socket is corked");
+        check!(c.seti(IPPROTO_TCP, TCP_CORK, 1) == 0 && c.geti(IPPROTO_TCP, TCP_CORK) == (0, 1), "TCP_CORK doesn't read back 1");
+        let mut b = [0u8; 8];
+        check!(c.send(b"abc", 0) == 3, "send: {}", last());
+        check!(s.poll(libc::POLLIN, 60).0 == 0, "a partial segment left at once");
+        let t = Instant::now();
+        check!(c.send(b"d", 0) == 1 && c.seti(IPPROTO_TCP, TCP_CORK, 0) == 0, "uncork: {}", last());
+        check!(s.poll(libc::POLLIN, 5000).0 == 1, "uncorked data did not come");
+        check!(s.recv(&mut b, 0) == 4 && &b[..4] == b"abcd", "not both writes in one read");
+        let freed = ms_since(t);
+        c.seti(IPPROTO_TCP, TCP_CORK, 1);
+        let t = Instant::now();
+        check!(c.send(b"e", 0) == 1 && s.poll(libc::POLLIN, 5000).0 == 1, "corked data never came");
+        let held = ms_since(t);
+        check!((100..3000).contains(&held), "corked data came after {held} ms, not about 200");
+        println!("tcp_cork: {freed} ms after the uncork, {held} ms corked");
+        Ok(())
+    })());
+}
+
+pub fn user_timeout() {
+    verdict("tcp_user_timeout", (|| {
+        let (c, _s) = pair(0)?;
+        check!(c.seti(IPPROTO_TCP, TCP_USER_TIMEOUT, -1) < 0 && errno() == libc::EINVAL, "-1 is not EINVAL");
+        check!(c.seti(IPPROTO_TCP, TCP_USER_TIMEOUT, 700) == 0 && c.geti(IPPROTO_TCP, TCP_USER_TIMEOUT) == (0, 700), "does not read back 700");
+        // Quiet: it stays.
+        check!(c.poll(0, 1500).0 == 0, "an idle connection ended");
+        // The peer doesn't read: its window closes and stays so.
+        pump(&c, 300);
+        let t = Instant::now();
+        check!(c.poll(0, 15_000).0 == 1, "still open after 15 s");
+        let e = c.geti(SOL_SOCKET, libc::SO_ERROR).1;
+        check!(e == libc::ETIMEDOUT, "SO_ERROR is {}, not ETIMEDOUT", strerror(e));
+        println!("tcp_user_timeout: ended {} ms after the last send", ms_since(t));
+        Ok(())
+    })());
+}
+
+pub fn rcvbuf() {
+    verdict("so_rcvbuf", (|| {
+        for new in [Sock::tcp, Sock::udp] {
+            let s = new().map_err(strerror)?;
+            for (v, want) in [(1, 2304), (8192, 16384)] {
+                check!(s.seti(SOL_SOCKET, SO_RCVBUF, v) == 0 && s.geti(SOL_SOCKET, SO_RCVBUF) == (0, want),
+                    "{v} reads back {:?}, not {want}", s.geti(SOL_SOCKET, SO_RCVBUF));
+            }
+        }
+        // An accepted socket has the listener's. What the first window let in is read, then no more than the buffer waits.
+        let (c, s) = pair(8192)?;
+        check!(s.geti(SOL_SOCKET, SO_RCVBUF) == (0, 16384), "not inherited by the accepted socket");
+        let mut b = vec![0u8; 1 << 20];
+        let mut queued = 0;
+        for _ in 0..4 {
+            pump(&c, 300);
+            check!(unsafe { libc::ioctl(s.fd(), libc::FIONREAD as _, &mut queued) } == 0, "FIONREAD: {}", last());
+            check!(s.recv(&mut b, MSG_DONTWAIT) > 0, "nothing arrived");
+        }
+        check!((1..=16384).contains(&queued), "{queued} bytes wait in a buffer of 16384");
+        Ok(())
+    })());
+}
+
+pub fn lingering() {
+    verdict("so_linger_wait", (|| {
+        let (c, s) = pair(0)?;
+        check!(linger(&c, 1) == 0, "SO_LINGER: {}", last());
+        pump(&c, 300);
+        let t = Instant::now();
+        drop(c);
+        let full = ms_since(t);
+        check!((900..5000).contains(&full), "close with unread data took {full} ms, not about 1000");
+        drop(s);
+        let (c, mut b) = (pair(0)?, [0u8; 4]);
+        let (c, s) = c;
+        check!(linger(&c, 10) == 0 && c.send(b"end", 0) == 3, "SO_LINGER: {}", last());
+        let t = Instant::now();
+        drop(c);
+        let quick = ms_since(t);
+        check!(quick < 5000, "close waited {quick} ms for a peer that took everything");
+        check!(s.read_some(&mut b, 3000) == 3 && &b[..3] == b"end", "the data did not arrive");
+        // Another descriptor keeps the connection: no wait.
+        let (c, _s) = pair(0)?;
+        linger(&c, 10);
+        let d = unsafe { libc::dup(c.fd()) };
+        let t = Instant::now();
+        drop(c);
+        let kept = ms_since(t);
+        unsafe { libc::close(d) };
+        check!(d >= 0 && kept < 2000, "close of one of two descriptors waited {kept} ms");
+        println!("so_linger_wait: {full} ms with a full window, {quick} ms with a reader");
+        Ok(())
+    })());
+}
+
+pub fn info() {
+    verdict("tcp_info_live", (|| {
+        fn get(s: &Sock) -> Result<[u32; 26], String> {
+            let (mut v, mut l) = ([0u32; 26], 104u32);
+            let r = unsafe { libc::getsockopt(s.fd(), IPPROTO_TCP, TCP_INFO, v.as_mut_ptr().cast(), &mut l) };
+            if r == 0 && l == 104 { Ok(v) } else { Err(format!("TCP_INFO: {} (length {l})", last())) }
+        }
+        let (c, s) = pair(0)?;
+        let mut b = [0u8; 16];
+        for _ in 0..5 { check!(c.send(b"ping", 0) == 4 && s.read_some(&mut b[..4], 3000) == 4, "ping: {}", last()); }
+        sleep_ms(100);
+        let i = get(&c)?;
+        let (state, unacked, rtt, cwnd, mss) = (i[0] as u8, i[6], i[17], i[20], i[4]);
+        check!(state == 1 && unacked == 0, "state {state}, {unacked} segments unacknowledged after a quiet time");
+        check!((1..1_000_000).contains(&rtt), "round trip time {rtt} us");
+        check!(cwnd > 0 && mss > 500, "congestion window {cwnd}, segment size {mss}");
+        check!((90..60_000).contains(&i[11]), "last data sent {} ms ago, not 100", i[11]);
+        println!("tcp_info_live: rtt {rtt} us, cwnd {cwnd}, mss {mss}, window {}", i[16]);
+        Ok(())
+    })());
+}

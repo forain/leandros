@@ -12093,11 +12093,15 @@ fn close_fd(fd: usize, internal: bool) -> isize {
         // reach the handle by this number any more (`fd_handle_held`) or
         // close it a second time, then the handle (its epoll registrations,
         // keyed by the handle, go with it).
-        let _end = MustFinish::new();
+        let linger = if is_sock_handle(h) && !internal { net_server::linger_start(pid, h) } else { None };
+        let end = MustFinish::new();
         if let Some((h, maybe_held)) = vfs::take_handle(pid, fd) {
             close_handle(pid, h, maybe_held);
+            drop(end);
+            if let Some(l) = linger { linger_wait(&l); }
             return 0;
         }
+        drop(end);
         // Not a socket any more: closed by another thread, or a file that its
         // dup2 put there, which is closed below.
     }
@@ -12111,6 +12115,15 @@ fn close_fd(fd: usize, internal: bool) -> isize {
     }
     // Also closes a socket that a dup2 of another thread put there after the look above.
     vfs::op::close(pid, fd, internal)
+}
+
+/// The wait of close(2) for a TCP socket with SO_LINGER and a time, also with O_NONBLOCK as on Linux: until the peer has taken
+/// everything, the time is over or a signal comes. The descriptor is closed already, so close(2) answers 0 in each case.
+fn linger_wait(l: &net_server::Linger) {
+    let end = sched::monotonic_ns().saturating_add(l.seconds as u64 * 1_000_000_000);
+    // Nobody wakes for a socket that has no descriptor: look every 10 ms.
+    block_until_ready(false, || if net_server::linger_done(l) || sched::monotonic_ns() >= end { 0 } else { -11 },
+        || (sched::PollTag::NONE, end.min(sched::monotonic_ns() + 10_000_000)));
 }
 
 /// Real Linux `struct stat` size: 144 bytes on x86-64, but only 128 on
