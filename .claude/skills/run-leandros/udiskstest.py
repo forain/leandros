@@ -50,9 +50,13 @@ def main():
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     rid = f"{caller}-udisks" if caller else "x"
     img = os.path.join(REPO, f"udisks-{rid}.img")
+    builtin_img = os.path.join(REPO, f"udisks-{rid}-builtin.img")
+    make_stick(builtin_img, "BUILTIN")
     env = dict(os.environ, LEANDROS_RUN_ID=rid)
     # A mouse is there from the start: a controller without any device at boot is another test.
     env["LEANDROS_QEMU_EXTRA"] = "-device qemu-xhci,id=xhs -device usb-mouse,bus=xhs.0,id=m0"
+    # A built-in disk that is not mounted: it is the system's, a user needs the administrator for it.
+    env["LEANDROS_QEMU_EXTRA"] += f" -drive if=none,id=bi,format=raw,file={builtin_img} -device virtio-blk-pci,drive=bi" + (",disable-legacy=on" if arch == "aarch64" else "")
     fails = []
 
     def d(*a, timeout=200):
@@ -107,7 +111,6 @@ def main():
             return [x for x in re.findall(r"^P (\S+) (\S+) (\S+)$", o, re.M) if x[1:] != (("600", "0:0") if "/bus/" in x[0] else ("660", "0:6"))]
         o = sh(perms)
         check("the nodes keep the kernel's owner and mode", "P /dev/" in o and not odd(o), str(odd(o)) or o)
-        builtin = sh("cat /proc/mounts")
 
         part = plug(1)
         if not check("udevd makes the label link of the stick", part is not None, sh("ls -l /dev/disk/*; dmesg | tail -n 5")):
@@ -129,10 +132,12 @@ def main():
         if check("the login user mounts it", m is not None, o):
             o = user(f"cat {m.group(1)}/hello.txt; stat -c \"O %U\" {m.group(1)}/hello.txt")
             check("and reads a file as its owner", TEXT in o and "O leandro" in o, o)
-        src = re.search(r"^/dev/(\S+) / ", builtin, re.M)
-        if check("the root disk is known", src is not None, builtin):
+        o = sh("readlink -f /dev/disk/by-label/BUILTIN")
+        src = re.search(r"^/dev/(vd[a-z]+1)$", o, re.M)
+        if check("the built-in disk is there", src is not None, o):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
-            check("a built-in disk is refused", "Mounted" not in o and re.search(r"NotAuthorized|AlreadyMounted|Not authorized|already mounted", o) is not None, o)
+            check("a built-in disk is refused", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
+            check("and is not mounted", "/dev/" + src.group(1) not in sh("cat /proc/mounts"))
 
         unplug(1)
         o = until(f"grep -c STICK1 /proc/mounts; test -e /dev/{disk} || echo NO''DE; test -L /dev/disk/by-label/STICK1 || echo NO''LINK",
@@ -162,7 +167,7 @@ def main():
             d("stop", timeout=60)
         except subprocess.TimeoutExpired:
             pass
-        for f in (img, img + ".part"):
+        for f in (img, img + ".part", builtin_img):
             if os.path.exists(f):
                 os.unlink(f)
     print(("FAIL udisks_" + arch + ": " + ", ".join(fails)) if fails else f"PASS udisks_{arch}")

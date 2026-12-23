@@ -48,8 +48,15 @@ def cpu_ticks(text):
 
 
 def no_its(arch, run_id):
-    """aarch64: did the guest boot without a GICv3 ITS (a GICv2 KVM host, HVF)? Then it has no MSI-X."""
-    return arch == "aarch64" and "[ITS] ready" not in serial_log(run_id)
+    """aarch64: does the machine have no GICv3 ITS (a GICv2 KVM host, HVF)? Then there is no MSI-X. The kernel says nothing
+    about an ITS then; one that is there but did not start is a failure, not a reason to skip."""
+    return arch == "aarch64" and "[ITS] " not in serial_log(run_id)
+
+
+def its_down(arch, run_id):
+    """aarch64: the ITS of the machine is not in use."""
+    log = serial_log(run_id)
+    return arch == "aarch64" and ("[ITS] ready" not in log or "ITS not used" in log)
 
 
 def one_mode(arch, run_id, mode, img, want_hash, base, check):
@@ -74,6 +81,8 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
         if rc != 0:
             check(False, f"{mode}: login", out); return None
         if no_its(arch, run_id): return "skip"
+        if its_down(arch, run_id):
+            check(False, f"{mode}: the ITS of this machine did not start", "\n".join(l for l in serial_log(run_id).splitlines() if "[ITS]" in l)); return None
         t_start = time.time()
         out = drv("run", WORKLOAD, str(int(120 * SCALE)), timeout=200 * SCALE)[1]
         el = time.time() - t_start
