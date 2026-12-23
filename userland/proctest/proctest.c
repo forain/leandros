@@ -489,6 +489,120 @@ static void lstat_magic(void) {
 
 /* /proc/self and /proc/thread-self are symlinks (lstat: S_IFLNK 0777, size =
  * strlen(target)); every following call lands on the /proc/<tgid> directory. */
+/* Every name listed below /proc/sys/<dir> can be looked up, with the number and type the listing gave; `want` (space separated)
+ * must be among them. Files that can be read are read (root may be refused by the mode: drop_caches). Returns the entry count. */
+static int sysctl_dir_ok(const char *n, const char *dir, const char *want) {
+    char p[400], names[4096] = " ";
+    snprintf(p, sizeof p, "/proc/sys/%s", dir);
+    struct stat ds, st;
+    if (lstat(p, &ds) || !S_ISDIR(ds.st_mode) || (ds.st_mode & 0222)) { fail(n, "%s: %s mode %o (want a directory nobody may write)", p, strerror(errno), ds.st_mode); return -1; }
+    DIR *d = opendir(p);
+    if (!d) { fail(n, "opendir %s: %s", p, strerror(errno)); return -1; }
+    int k = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        k++;
+        size_t l = strlen(names);
+        snprintf(names + l, sizeof names - l, "%s ", e->d_name);
+        snprintf(p, sizeof p, "/proc/sys/%s/%s", dir, e->d_name);
+        if (lstat(p, &st)) { fail(n, "%s is listed but lstat says %s", p, strerror(errno)); closedir(d); return -1; }
+        if (st.st_ino != e->d_ino || st.st_dev != ds.st_dev || e->d_type != (S_ISDIR(st.st_mode) ? DT_DIR : DT_REG)) {
+            fail(n, "%s: d_ino %llu st_ino %llu d_type %d mode %o", p, (unsigned long long)e->d_ino, (unsigned long long)st.st_ino, e->d_type, st.st_mode);
+            closedir(d); return -1;
+        }
+        if (S_ISREG(st.st_mode) && (st.st_mode & 0444)) {
+            char b[512];
+            int fd = open(p, O_RDONLY);
+            if (fd < 0 || read(fd, b, sizeof b) <= 0) { fail(n, "read %s: %s", p, strerror(errno)); if (fd >= 0) close(fd); closedir(d); return -1; }
+            close(fd);
+        }
+    }
+    closedir(d);
+    char w[64];
+    while (sscanf(want, "%63s", w) == 1) {
+        char pat[70];
+        snprintf(pat, sizeof pat, " %s ", w);
+        if (!strstr(names, pat)) { fail(n, "/proc/sys/%s does not list %s:%s", dir, w, names); return -1; }
+        want = strstr(want, w) + strlen(w);
+    }
+    return k;
+}
+
+/* The directories below /proc/sys list what is there. */
+static void proc_sys_tree(void) {
+    const char *n = "proc_sys_tree";
+    static const char *const t[][2] = {
+        { "fs/inotify", "max_queued_events max_user_instances max_user_watches" },
+        { "kernel/random", "boot_id uuid" },
+        { "user", "max_user_namespaces max_net_namespaces" },
+        { "net/ipv4/conf", "all default lo" },
+        { "net/ipv4/conf/lo", "forwarding rp_filter arp_notify" },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (sysctl_dir_ok(n, t[i][0], t[i][1]) < 0) return;
+    /* These hold files a reader may be refused (or that differ by kernel): only the names. */
+    static const char *const f[] = { "fs/inotify", "fs/nr_open", "fs/file-max", "kernel/pid_max", "kernel/hostname", "kernel/random", "vm/drop_caches", "vm/max_map_count", "net/ipv4" };
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        char p[100]; int hit = 0;
+        snprintf(p, sizeof p, "/proc/sys/%s", f[i]);
+        char *sl = strrchr(p, '/'); *sl = 0;
+        DIR *d = opendir(p);
+        struct dirent *e;
+        while (d && (e = readdir(d))) if (!strcmp(e->d_name, sl + 1)) hit++;
+        if (d) closedir(d);
+        if (hit != 1) { fail(n, "%s lists %s %d times", p, sl + 1, hit); return; }
+    }
+    struct stat st;
+    if (stat("/proc/sys/kernel/no_such_sysctl", &st) == 0 || errno != ENOENT) { fail(n, "a name that does not exist: %s", strerror(errno)); return; }
+    /* A read-only sysctl cannot be opened for writing, not even by root. */
+    int fd = open("/proc/sys/kernel/osrelease", O_WRONLY);
+    if (fd >= 0 || errno != EACCES) { fail(n, "write open of kernel/osrelease: fd %d %s (want EACCES)", fd, strerror(errno)); if (fd >= 0) close(fd); return; }
+    /* The hostname is the one of the reader's UTS namespace. */
+    char h[70] = "", g[70] = "";
+    fd = open("/proc/sys/kernel/hostname", O_RDONLY);
+    ssize_t r = fd >= 0 ? read(fd, h, sizeof h - 1) : -1;
+    if (fd >= 0) close(fd);
+    gethostname(g, sizeof g - 2);
+    strcat(g, "\n");
+    if (r <= 0 || strcmp(h, g)) { fail(n, "kernel/hostname '%s' gethostname '%s'", h, g); return; }
+    pass(n);
+}
+
+/* conf/ has a directory per link of the reader's network namespace, and only of that one: a name seen a moment ago in another
+ * namespace is gone (ENOENT). */
+static void proc_sys_conf_netns(void) {
+    const char *n = "proc_sys_conf_netns";
+    char link[64] = "", p[200];
+    DIR *d = opendir("/proc/sys/net/ipv4/conf");
+    if (!d) { fail(n, "opendir: %s", strerror(errno)); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) if (e->d_name[0] != '.' && strcmp(e->d_name, "all") && strcmp(e->d_name, "default") && strcmp(e->d_name, "lo")) snprintf(link, sizeof link, "%s", e->d_name);
+    closedir(d);
+    if (!link[0]) { skip(n, "(no network link but lo)"); return; }
+    snprintf(p, sizeof p, "net/ipv4/conf/%s", link);
+    if (sysctl_dir_ok(n, p, "forwarding rp_filter") < 0) return;
+    snprintf(p, sizeof p, "/proc/sys/net/ipv4/conf/%s/forwarding", link);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        struct stat st;
+        if (stat(p, &st)) _exit(10);
+        if (unshare(CLONE_NEWNET) && unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(77);
+        if (stat(p, &st) == 0) _exit(11);
+        if (errno != ENOENT) _exit(12);
+        if (open(p, O_RDONLY) >= 0) _exit(13);
+        d = opendir("/proc/sys/net/ipv4/conf");
+        int lo = 0, other = 0;
+        while (d && (e = readdir(d))) { if (!strcmp(e->d_name, "lo")) lo++; if (!strcmp(e->d_name, link)) other++; }
+        _exit(lo == 1 && !other ? 0 : 14);
+    }
+    int s = -1;
+    waitpid(c, &s, 0);
+    if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
+    if (s) { fail(n, "child status %x (link %s)", s, link); return; }
+    pass(n);
+}
+
 /* readdir("/proc") d_ino agrees with stat() for the process directories, the dirs that are not synth-served and the
  * synth-served files; the listing has "self" and the caller's pid exactly once. */
 static void proc_root_dirino(void) {
@@ -2643,6 +2757,8 @@ int main(int argc, char **argv) {
     lstat_magic();
     proc_self_link();
     proc_root_dirino();
+    proc_sys_tree();
+    proc_sys_conf_netns();
     exec_proc_self_exe();
     for (int i = 0; i < ndirs; i++) { fd_rename_follow(dirs[i]); fd_deleted(dirs[i]); }
 

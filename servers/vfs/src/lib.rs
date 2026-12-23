@@ -3204,7 +3204,7 @@ pub fn set_pid_dirs_on_synth(on: bool) { PID_DIRS.store(on, atomic::Ordering::Re
 
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
-    if rem.starts_with(b"/sys/") { return proc_sys_claim(rem); }
+    if rem == b"/sys" || rem.starts_with(b"/sys/") { return proc_sys_claim(rem); }
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
@@ -3580,16 +3580,25 @@ pub fn proc_comm_store(vname: &[u8], tname: Option<&[u8]>, data: &[u8], reader: 
     Ok(data.len())
 }
 
-/// True for the `/proc` directory itself once the synth mount serves its root (open, stat and listing), so the RAMFS
+/// True for `/proc` itself and the directories below it that the synth mount serves (open, stat and listing), so the RAMFS
 /// directory entry stands aside.
-fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.load(atomic::Ordering::Acquire) }
+fn proc_dir_on_synth(dir: &[u8]) -> bool { (dir == b"/proc" && PROC_SYNTH_ON.load(atomic::Ordering::Acquire)) || proc_synth_owned(dir) }
 
-/// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
-/// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
+/// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
+/// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf }
-fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Uts(bool), Gen, Fixed(&'static [u8]) }
+impl SysK {
+    /// Has a store; the others are 0444 and refuse to be opened for writing.
+    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
+}
+/// Files of `SysK::Gen`, below /proc/.
+const PROC_SYS_GEN: [&str; 5] = ["sys/fs/nr_open", "sys/fs/file-max", "sys/fs/file-nr", "sys/kernel/random/boot_id", "sys/kernel/random/uuid"];
+/// What `path` is for a task in network namespace `ns` (the per-interface files are those of the links there).
+fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
     match path {
+        b"/proc/sys/kernel/hostname" => return Some(SysK::Uts(false)),
+        b"/proc/sys/kernel/domainname" => return Some(SysK::Uts(true)),
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
         b"/proc/sys/vm/max_map_count" => return Some(SysK::MapCount),
         // Test-only (mm/src/failinj.rs): exists only when booted with mm.failinj=1.
@@ -3603,10 +3612,15 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     }
     if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
     if let Some(k) = inotify_sysctl(path) { return Some(SysK::Inot(k)); }
-    path.strip_prefix(b"/proc/sys/net/").and_then(sched::ns::netctl_find).map(SysK::Net)
+    if let Some(k) = path.strip_prefix(b"/proc/sys/net/").and_then(|r| sched::ns::netctl_find_ns(ns, r)) { return Some(SysK::Net(k)); }
+    let rem = path.strip_prefix(b"/proc/")?;
+    if PROC_SYS_GEN.iter().any(|g| g.as_bytes() == rem) { return Some(SysK::Gen); }
+    if !rem.starts_with(b"sys/") { return None; }
+    RAMFS.iter().find(|e| e.path == path).map(|e| SysK::Fixed(e.data))
 }
-/// Every synth-owned /proc/sys file as a path relative to /proc (`sys/...`), for building the tree.
-pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
+/// Every /proc/sys file as a path relative to /proc (`sys/...`) and whether it can be written, for building the tree. Not in it:
+/// the files of the network links, which come and go (`ConfProv` in servers/procfs).
+pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
     v.push(alloc::string::String::from("sys/vm/max_map_count"));
@@ -3620,24 +3634,38 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
         v.push(alloc::format!("sys/fs/inotify/{}", n));
     }
     for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
-    v
+    for f in ["sys/kernel/hostname", "sys/kernel/domainname"].iter().chain(PROC_SYS_GEN.iter()) { v.push(alloc::string::String::from(*f)); }
+    // The fixed ones; a RAMFS entry of a file made above is its old placeholder.
+    for e in RAMFS {
+        if let Some(r) = e.path.strip_prefix(b"/proc/").filter(|r| r.starts_with(b"sys/")).and_then(|r| core::str::from_utf8(r).ok()) {
+            if !v.iter().any(|f| f == r) { v.push(alloc::string::String::from(r)); }
+        }
+    }
+    v.into_iter().map(|f| { let w = proc_sys_writable(&f); (f, w) }).collect()
 }
-/// True when the synth mount owns `/proc<rem>` (`rem` = `/sys/...`).
+/// `f`: a name of [`proc_sys_files`].
+fn proc_sys_writable(f: &str) -> bool { proc_sys_kind(alloc::format!("/proc/{}", f).as_bytes(), 0).map_or(false, |k| k.writable()) }
+/// True when the synth mount owns `/proc<rem>` (`rem` = `/sys` or `/sys/...`): files, directories and names that do not exist.
+/// `ovl_selftest` stays outside: its text comes from mounting and writing overlays, which must not run inside a /proc read.
 pub fn proc_sys_claim(rem: &[u8]) -> bool {
-    if !rem.starts_with(b"/sys/") { return false; }
-    let mut p = [0u8; 160];
-    if rem.len() + 5 > p.len() { return false; }
-    p[..5].copy_from_slice(b"/proc"); p[5..5 + rem.len()].copy_from_slice(rem);
-    proc_sys_kind(&p[..5 + rem.len()]).is_some()
+    (rem == b"/sys" || rem.starts_with(b"/sys/")) && rem != b"/sys/fs/ovl_selftest"
 }
 
 /// Text of the owned sysctl `/proc<rem>` as seen by task `pid` (its netns / user namespace).
 pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
     let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
-    let Some(k) = proc_sys_kind(&p) else { return };
+    let Some(k) = proc_sys_kind(&p, sched::ns::netns_of(pid)) else { return };
     let mut d = [0u8; 12];
     match k {
+        SysK::Fixed(t) => out.extend_from_slice(t),
+        SysK::Uts(domain) => {
+            let (h, dn) = sched::ns::uts_names(sched::ns::utsns_of(pid));
+            let (b, l) = if domain { dn } else { h };
+            out.extend_from_slice(&b[..l]);
+            out.push(b'\n');
+        }
+        SysK::Gen => { proc_global_show(&p[6..], out); }
         SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
@@ -3687,13 +3715,13 @@ fn sysk_may_write(k: &SysK, pid: u32) -> bool {
 pub fn proc_sys_may_write(rem: &[u8], pid: u32) -> bool {
     let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
-    match proc_sys_kind(&p) { Some(k) => sysk_may_write(&k, pid), None => true }
+    match proc_sys_kind(&p, sched::ns::netns_of(pid)) { Some(k) => sysk_may_write(&k, pid), None => true }
 }
 /// A write to the owned sysctl `/proc<rem>` by task `pid`: bytes accepted or a negative errno.
 pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
     let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
-    let k = proc_sys_kind(&p).ok_or(-2)?;
+    let k = proc_sys_kind(&p, sched::ns::netns_of(pid)).ok_or(-2)?;
     if !sysk_may_write(&k, pid) { return Err(-13); }
     let count = data.len();
     let num = |t: &[u8]| -> Result<u64, i32> {
@@ -3701,6 +3729,7 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         Ok(t.iter().fold(0u64, |v, &d| v.saturating_mul(10).saturating_add((d - b'0') as u64)))
     };
     match k {
+        SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-13),
         SysK::Net(k) => {
             let ns = sched::ns::netns_of(pid);
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
@@ -11932,7 +11961,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
             if found.is_none() {
                 for &dir in RAMFS_DIRS {
-                    if lookup_path == dir && !proc_root_on_synth(dir) {
+                    if lookup_path == dir && !proc_dir_on_synth(dir) {
                         found = Some(VnodeKind::RamFile { data: dir, pos: 0, is_dir: true });
                         break;
                     }
@@ -20516,7 +20545,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     }
     // LeandrOS's diagnostic /proc files exist only in handle_open's chain;
     // without this, stat and access(2) said ENOENT while open worked.
-    if PROC_DIAG_FILES.contains(&strip_trailing_slash(path))
+    if PROC_DIAG_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
         && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
         write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
@@ -20532,7 +20561,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(lookup_path) = should_lookup_ramfs(path) {
         // Known static directories.
         for &dir in RAMFS_DIRS {
-            if lookup_path == dir && !proc_root_on_synth(dir) {
+            if lookup_path == dir && !proc_dir_on_synth(dir) {
                 write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
                 return ok_reply();
             }
