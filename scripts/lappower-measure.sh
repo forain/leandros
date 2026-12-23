@@ -9,6 +9,7 @@ while getopts n:w:s:o:l: o; do
   case $o in n) N=$OPTARG;; w) W=$OPTARG;; s) SETTLE=$OPTARG;; o) OUT=$OPTARG;; l) LABEL=$OPTARG;; *) sed -n 2,7p "$0"; exit 1;; esac
 done
 PC=/sys/class/powercap
+[ -e $PC/intel-rapl:0/energy_uj ] && [ ! -r $PC/intel-rapl:0/energy_uj ] && { echo "lappower: run as root (energy_uj is readable by root only)" >&2; exit 2; }
 [ -r $PC/intel-rapl:0/energy_uj ] || { echo "lappower: no RAPL (/sys/class/powercap/intel-rapl:0) on this machine" >&2; exit 2; }
 DBG=/sys/kernel/debug/pmc_core
 BAT=$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -n 1)
