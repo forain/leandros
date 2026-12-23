@@ -910,8 +910,11 @@ pub fn vmo_release(id: u64) {
 /// for a dmabuf/borrowed object, or a range reaching past EOF (a fault
 /// there would be SIGBUS, which the eager path never raised).
 pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u64> {
+    tmp_lazy_prepare(tmpfile_owner_of(pid, fd)?, off, len)
+}
+/// [`vmo_lazy_prepare`] for the tmpfs file `idx`, which the caller holds ([`FileRef`]).
+pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
-    let idx = tmpfile_owner_of(pid, fd)?;
     let end = off.checked_add(len)?.checked_add(4095)? & !4095;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
@@ -1004,9 +1007,8 @@ pub fn vmo_debug_probe(idx: usize) -> Option<(usize, usize, u64, usize)> {
     Some((np, vmo.pages[0], sum, vmo.len))
 }
 
-/// Seals of the pool memfd behind `fd` (0 when it is not one).
-pub fn memfd_seals_of_fd(pid: u32, fd: usize) -> u32 {
-    let Some(idx) = tmpfile_owner_of(pid, fd) else { return 0 };
+/// Seals of the pool memfd `idx` (0 when it is not one).
+pub fn memfd_seals_of(idx: usize) -> u32 {
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() { Some(v) if v.is_memfd => v.seals, _ => 0 }
 }
@@ -1252,8 +1254,9 @@ pub fn dmabuf_handle_of(pid: u32, fd: usize) -> Option<u32> {
 /// importing open gets a handle of its own; the exporter's handle number is
 /// meaningless to any other open (see `BlobHandle::owner`). `None` if the fd is
 /// not a borrowed dmabuf VMO.
-pub fn dmabuf_obj_of(pid: u32, fd: usize) -> Option<u32> {
-    let idx = tmpfile_owner_of(pid, fd)?;
+pub fn dmabuf_obj_of(pid: u32, fd: usize) -> Option<u32> { dmabuf_obj(tmpfile_owner_of(pid, fd)?) }
+/// [`dmabuf_obj_of`] for the tmpfs file `idx`.
+pub fn dmabuf_obj(idx: usize) -> Option<u32> {
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() {
         Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 => Some(vmo.dmabuf_obj),
@@ -1466,11 +1469,10 @@ fn tmpfs_pool_full() {
 /// Lock order: FD_TABLES → TMP_FILES → TMP_VMOS, all leaf `spin::Mutex`es,
 /// never nested under AS-`busy` or RUN_QUEUE. The caller maps the returned
 /// frames *after* this returns (AS-`busy` taken second).
-pub fn vmo_acquire_frames(pid: u32, fd: usize, off: usize, len: usize)
+pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     -> Option<(alloc::vec::Vec<usize>, u64)>
 {
     if len == 0 || off % 4096 != 0 { return None; }
-    let idx = tmpfile_owner_of(pid, fd)?;
     let first = off / 4096;
     let n = (len + 4095) / 4096;
     let need_pages = first.checked_add(n)?;
@@ -1528,8 +1530,7 @@ pub fn vmo_acquire_frames(pid: u32, fd: usize, off: usize, len: usize)
     drop(vmos);
     drop(tmp);
     if mm::gap2::budget_ok() {
-        mm::gap2::s("[G2ACQ] pid="); mm::gap2::h(pid as usize);
-        mm::gap2::kv(" fd=",     fd);
+        mm::gap2::s("[G2ACQ] pid="); mm::gap2::h(sched::current_pid() as usize);
         mm::gap2::kv(" idx=",    idx);
         mm::gap2::kv(" off=",    off);
         mm::gap2::kv(" len=",    len);
@@ -1942,6 +1943,15 @@ impl FileRef {
     pub fn is_held(&self) -> bool { self.held }
     /// The descriptor's flags, when there is a reference.
     pub fn flags(&self) -> Option<u32> { if self.held { self.e.map(|e| e.flags) } else { None } }
+    /// What the number named at the lookup, with or without a reference.
+    #[inline]
+    pub fn kind(&self) -> Option<VnodeKind> { self.e.map(|e| e.kind) }
+    /// Its open flags then.
+    #[inline]
+    pub fn open_flags(&self) -> u32 { self.e.map_or(0, |e| e.flags) }
+    /// It is a file (of a mounted volume, tmpfs, the initrd, a sysfs block node): the kinds that get a reference.
+    #[inline]
+    pub fn is_file(&self) -> bool { self.e.map_or(false, |e| is_file(&e.kind)) }
     /// The number was not open (or is no number of this table) at the lookup.
     #[inline]
     pub fn is_none(&self) -> bool { self.e.is_none() }
@@ -2756,13 +2766,16 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom => Ok(kind),
         // A pipe: a new description on the same pipe, whose end follows the
         // access mode asked for (O_RDONLY reads, O_WRONLY writes) whichever
-        // end the original was. O_RDWR keeps the original's end. The caller
-        // takes the endpoint reference once the fd is installed.
-        VnodeKind::Pipe { ring, is_write, wsnap, .. } => {
-            let accmode = flags & 0x3;
-            let w = match accmode { O_WRONLY => true, O_RDWR => is_write, _ => false };
-            Ok(VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap })
-        }
+        // end the original was. O_RDWR keeps the original's end. The new end's
+        // reference is taken here, while `fd` still names the pipe; it is the
+        // caller's to give back when the open fails after all.
+        VnodeKind::Pipe { .. } => with_tbl(sched::tgid_of(target), |t| {
+            let Some(FdEntry { kind: VnodeKind::Pipe { ring, is_write, wsnap, .. }, .. }) = t.fds.get(fd).copied() else { return Err(-2) };
+            let w = match flags & 0x3 { O_WRONLY => true, O_RDWR => is_write, _ => false };
+            let k = VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap };
+            pipe_ref_inc(&k);
+            Ok(k)
+        }).unwrap_or(Err(-2)),
         // A file on a mounted filesystem: reopen by the path the owning
         // server reports for it, through the ordinary forwarded open, so the
         // new description has a fresh offset and the new flags.
@@ -4023,12 +4036,12 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { tmpfs_flags_of(path) as u64 }
 /// mmap(PROT_EXEC) / mprotect(PROT_EXEC) of the file open as `fd` is refused
 /// (EPERM) when it lives on a noexec tmpfs mount. Nameless/ephemeral inodes
 /// (memfd, dmabuf, unlinked) are not on a mount and are never refused.
-pub fn fd_on_noexec_mount(pid: u32, fd: usize) -> bool {
-    let Some(idx) = tmpfile_owner_of(pid, fd) else {
+pub fn fd_on_noexec_mount(pid: u32, fd: usize, file: &FileRef) -> bool {
+    let Some(VnodeKind::TmpFile { idx, .. }) = file.kind() else {
         // A FUSE mount mounted MS_NOEXEC: match the fd's path against the recorded mount points.
         if NOEXEC_MOUNTS.lock().is_empty() { return false; }
         let mut b = [0u8; 128];
-        return match block::fd_path_kernel(pid, fd, &mut b) {
+        return match block::fd_path_kernel(pid, fd, &mut b, Some(file)) {
             Some(n) if b[0] == b'/' => { let n = b[..n].iter().position(|&c| c == 0).unwrap_or(n); path_on_noexec_mount(&b[..n]) }
             _ => false,
         };
@@ -12249,20 +12262,15 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         Some(b"/dev/stderr") => Some(2usize),
         _ => None,
     };
-    // A pipe reopened through /proc/<pid>/fd/N is a second endpoint on the
-    // same ring: it takes the reference a dup would.
-    let mut aliased = matches!(kind, VnodeKind::Pipe { .. })
-        && (proc_self_fd_number(path).is_some() || proc_pid_fd_number(path).is_some());
     // A blocking FIFO open installs no descriptor yet: the reply carries the pending wait (and no fd); the
     // kernel parks, then calls `fifo_wait_install` (or `fifo_wait_abort` when interrupted), so an fd number
     // is never visible, and never closed again, for an open that did not complete.
     if let Some(w) = fifo_pending {
-        if !aliased {
-            let mut m = val_reply(0);
-            fifo_wait_encode(&mut m, w);
-            return m;
-        }
+        let mut m = val_reply(0);
+        fifo_wait_encode(&mut m, w);
+        return m;
     }
+    let mut aliased = false;
     let installed = {
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
@@ -12277,25 +12285,20 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                 }
                 match tbl.alloc_fd() {
                     None     => Err(-24),
-                    Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() }); Ok(fd) }
+                    Some(fd) => {
+                        // A second descriptor on fd N's object: the reference dup takes, before anybody can close either.
+                        if aliased { pipe_ref_inc(&kind); }
+                        tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() });
+                        Ok(fd)
+                    }
                 }
             }
         }
     };
-    if aliased {
-        // A second descriptor on fd N's object: take the reference dup takes.
-        // On failure nothing was claimed, so there is nothing to release.
-        return match installed {
-            Ok(fd) => { pipe_ref_inc(&kind); val_reply(fd as u64) }
-            Err(e) => err_reply(e),
-        };
-    }
     match installed {
-        Ok(fd) => {
-            let mut m = val_reply(fd as u64);
-            if let Some(w) = fifo_pending { fifo_wait_encode(&mut m, w); }
-            m
-        }
+        Ok(fd) => val_reply(fd as u64),
+        // Nothing was claimed for a copy of fd N.
+        Err(e) if aliased => err_reply(e),
         Err(e) => {
             // The open identity claimed above has no fd to own it; release it
             // (and tell the server) rather than leaking the slot.
@@ -12330,7 +12333,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                     let _ = call_port(port, proxy);
                 }
-                // A named FIFO end: `fifo_open` took its reference.
+                // `fifo_open` (a named FIFO) or `reopen_fd_kind_of` took its reference.
                 VnodeKind::Pipe { ring, is_write, rdwr, .. } => pipe_drop_ref(ring, is_write, rdwr),
                 // No fd owns the description (or, for a /proc snapshot, the
                 // ephemeral slot) this open claimed.
@@ -13761,14 +13764,22 @@ fn handle_pipe(pid: u32, rfd_ptr: usize, wfd_ptr: usize, flags: u32) -> Message 
         rings[i].writers = 1;
         i
     };
+    // Both ends go back when there is no table or number for them; nobody else has seen the pipe.
+    let give_back = |tbls: TblSlot, e: i32| {
+        drop(tbls);
+        pipe_drop_ref(ring_idx, true, false);
+        pipe_drop_ref(ring_idx, false, false);
+        err_reply(e)
+    };
     let mut tbls = TblSlot::new();
-    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
-    let rfd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(-24) };
+    let Some(tbl) = get_or_create(pid, &mut tbls) else { return give_back(tbls, -23) };
+    let Some(rfd) = tbl.alloc_fd() else { return give_back(tbls, -24) };
     tbl.fds.set(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false, rdwr: false, wsnap: 0 },
                              flags: inherited, in_use: true, ofd: 0 });
-    let wfd = match tbl.alloc_fd() { Some(f) => f, None => {
-        tbl.fds.clear(rfd); return err_reply(-24);
-    }};
+    let Some(wfd) = tbl.alloc_fd() else {
+        tbl.fds.clear(rfd);
+        return give_back(tbls, -24);
+    };
     tbl.fds.set(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true, rdwr: false, wsnap: 0 },
                              flags: inherited | O_WRONLY, in_use: true, ofd: ofd::alloc() });
     tbl.fds[rfd].ofd = ofd::alloc();
