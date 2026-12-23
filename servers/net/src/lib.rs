@@ -15,6 +15,7 @@ mod addrcheck;
 mod nlsock;
 mod nfeval;
 mod nfpkt;
+mod nftrack;
 mod nfnl;
 mod iface;
 mod ip6;
@@ -137,6 +138,9 @@ fn tx_held_episode(id: usize, now_ms: i64, held: u64) {
         for &b in b"netd: tx held >2 s (see tx_held in /proc/net)\n" { unsafe { arch_serial_putc(b); } }
     }
 }
+
+/// The secret of the flow table (`nftrack`).
+fn flow_seed() -> u64 { let mut b = [0u8; 8]; sched::random::fill(&mut b); u64::from_ne_bytes(b) }
 
 /// One line on the serial console. Users can cause these: after a burst of eight, one in five seconds.
 pub(crate) fn console_line(msg: &str) {

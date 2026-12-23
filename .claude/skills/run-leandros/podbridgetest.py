@@ -223,6 +223,29 @@ def main():
         check("podman_internal_unreachable", wm is not None and wm.group(1) != "0" and "hello-from-host" not in out, out.strip()[-160:].replace("\n", " | "))
         run("podman network rm -f pbint2 >/dev/null 2>&1")
 
+        # Routed between two networks that are not separated, with a firewall on top: what pbf1 begins is answered,
+        # pbf2 begins nothing.
+        run("for n in pbf1 pbf2; do podman network rm -f $n; podman network create -o isolate=false $n; done >/dev/null 2>&1")
+        srv_tcp("pbfsrv", "--network=pbf2", 80)
+        run(f"podman run -d --rm --name pbfcli --network=pbf1 {IMG} sleep 300 2>&1")
+        ips = []
+        for c, n in (("pbfcli", "pbf1"), ("pbfsrv", "pbf2")):
+            rc, o = run(f"podman inspect {c} -f '{{{{.NetworkSettings.Networks.{n}.IPAddress}}}}' 2>&1")
+            am = re.search(r"\d+\.\d+\.\d+\.\d+", o)
+            ips.append(am.group(0) if am else "0.0.0.0")
+        rc, o = run("podman network inspect pbf2 -f '{{.NetworkInterface}}' 2>&1")
+        fif = o.strip().split("\n")[-1].strip()
+        rc, o = run("nft add table inet pbf && nft add chain inet pbf f '{ type filter hook forward priority -10 ; }' && "
+                    f"nft add rule inet pbf f iifname {fif} ct state established,related accept && nft add rule inet pbf f iifname {fif} drop 2>&1")
+        check("podman_flow_rules", rc == 0, f"if={fif} rc={rc} " + o.strip()[-160:].replace("\n", " | "))
+        rc, o = run(f"podman exec pbfcli wget -T 10 -qO- http://{ips[1]}/ 2>&1")
+        check("podman_flow_tcp", "hello-pbfsrv" in o, f"rc={rc} " + o.strip()[-120:].replace("\n", " | "))
+        rc, o = run(f"podman exec pbfcli ping -c 3 -W 3 {ips[1]} 2>&1")
+        check("podman_flow_ping", rc == 0, f"rc={rc} " + o.strip()[-120:].replace("\n", " | "))
+        rc, o = run(f"podman exec pbfsrv ping -c 2 -W 2 {ips[0]} 2>&1")
+        check("podman_flow_other_way", rc != 0 and "100% packet loss" in o, f"rc={rc} " + o.strip()[-120:].replace("\n", " | "))
+        run("nft delete table inet pbf; podman rm -f pbfsrv pbfcli >/dev/null 2>&1; podman network rm -f pbf1 pbf2 >/dev/null 2>&1")
+
         # Teardown: 5 create/remove cycles leave the ruleset where it started.
         run(f"i=0; while [ $i -lt 5 ]; do podman run -d --rm --name pbcyc -p 18090:80 {IMG} sleep 30 >/dev/null 2>&1; "
             "podman rm -f pbcyc >/dev/null 2>&1; i=$((i+1)); done")

@@ -34,6 +34,9 @@ pub(crate) mod nfeval;
 #[path = "../../src/nfpkt.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod nfpkt;
+#[path = "../../src/nftrack.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nftrack;
 #[path = "../../src/nfnl.rs"]
 #[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 pub(crate) mod nfnl;
@@ -41,6 +44,8 @@ pub(crate) mod nfnl;
 mod vif { pub(crate) fn claim(_ns: u16) {} }
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn console_line(_msg: &str) {}
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn flow_seed() -> u64 { 0x5eed }
 #[path = "../../src/msgvec.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod msgvec;
@@ -73,6 +78,8 @@ mod loplace_tests;
 mod pollwake_tests;
 #[cfg(test)]
 mod nfnl_tests;
+#[cfg(test)]
+mod nftrack_tests;
 #[cfg(test)]
 mod netavark21;
 

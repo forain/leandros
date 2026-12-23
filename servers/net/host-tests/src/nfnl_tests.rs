@@ -11,12 +11,14 @@ const ENOSPC: i32 = 28;
 const EMLINK: i32 = 31;
 const ELOOP: i32 = 40;
 const EOPNOTSUPP: i32 = 95;
-const NEST: u16 = 0x8000;
+/// Held by a test that uses the rules of the initial namespace.
+pub(crate) static NS0: spin::Mutex<()> = spin::Mutex::new(());
+pub(crate) const NEST: u16 = 0x8000;
 const INET: u8 = 1;
 const JUMP: i32 = -3;
 const GOTO: i32 = -4;
 
-fn at(t: u16, body: &[u8]) -> Vec<u8> {
+pub(crate) fn at(t: u16, body: &[u8]) -> Vec<u8> {
     let mut o = ((4 + body.len()) as u16).to_ne_bytes().to_vec();
     o.extend_from_slice(&t.to_ne_bytes());
     o.extend_from_slice(body);
@@ -24,7 +26,7 @@ fn at(t: u16, body: &[u8]) -> Vec<u8> {
     o
 }
 fn st(t: u16, s: &str) -> Vec<u8> { at(t, &[s.as_bytes(), b"\0"].concat()) }
-fn n32(t: u16, v: u32) -> Vec<u8> { at(t, &v.to_be_bytes()) }
+pub(crate) fn n32(t: u16, v: u32) -> Vec<u8> { at(t, &v.to_be_bytes()) }
 
 fn msg(ty: u16, flags: u16, family: u8, body: &[u8]) -> Vec<u8> {
     let mut m = ((20 + body.len()) as u32).to_ne_bytes().to_vec();
@@ -38,20 +40,20 @@ fn msg(ty: u16, flags: u16, family: u8, body: &[u8]) -> Vec<u8> {
 }
 fn nft(cmd: u16, flags: u16, body: &[Vec<u8>]) -> Vec<u8> { msg(10 << 8 | cmd, flags, INET, &body.concat()) }
 
-fn table() -> Vec<u8> { nft(0, 0x400, &[st(1, "t")]) }
+pub(crate) fn table() -> Vec<u8> { nft(0, 0x400, &[st(1, "t")]) }
 fn chain(name: &str) -> Vec<u8> { nft(3, 0x400, &[st(1, "t"), st(3, name)]) }
-fn base_policy(name: &str, hook: u32, policy: u32) -> Vec<u8> {
+pub(crate) fn base_policy(name: &str, hook: u32, policy: u32) -> Vec<u8> {
     let h = [n32(1, hook), n32(2, 0)].concat();
     nft(3, 0x400, &[st(1, "t"), st(3, name), at(4 | NEST, &h), n32(5, policy), st(7, "filter")])
 }
-fn base(name: &str, hook: u32) -> Vec<u8> { base_policy(name, hook, 1) }
-fn expr(name: &str, data: &[Vec<u8>]) -> Vec<u8> { at(1 | NEST, &[st(1, name), at(2 | NEST, &data.concat())].concat()) }
-fn verdict(code: i32, to: Option<&str>) -> Vec<u8> {
+pub(crate) fn base(name: &str, hook: u32) -> Vec<u8> { base_policy(name, hook, 1) }
+pub(crate) fn expr(name: &str, data: &[Vec<u8>]) -> Vec<u8> { at(1 | NEST, &[st(1, name), at(2 | NEST, &data.concat())].concat()) }
+pub(crate) fn verdict(code: i32, to: Option<&str>) -> Vec<u8> {
     let mut v = n32(1, code as u32);
     if let Some(c) = to { v.extend(st(2, c)); }
     expr("immediate", &[n32(1, 0), at(2 | NEST, &at(2 | NEST, &v))])
 }
-fn rule(chain: &str, exprs: &[Vec<u8>]) -> Vec<u8> { nft(6, 0x400 | 0x800, &[st(1, "t"), st(2, chain), at(4 | NEST, &exprs.concat())]) }
+pub(crate) fn rule(chain: &str, exprs: &[Vec<u8>]) -> Vec<u8> { nft(6, 0x400 | 0x800, &[st(1, "t"), st(2, chain), at(4 | NEST, &exprs.concat())]) }
 fn jump(from: &str, to: &str) -> Vec<u8> { rule(from, &[verdict(JUMP, Some(to))]) }
 fn flush(chain: &str) -> Vec<u8> { nft(8, 0, &[st(1, "t"), st(2, chain)]) }
 fn set(name: &str, flags: u32, key_len: u32) -> Vec<u8> { nft(9, 0x400, &[st(1, "t"), st(2, name), n32(3, flags), n32(5, key_len)]) }
@@ -82,7 +84,7 @@ fn errno(r: &[Vec<u8>]) -> i32 {
     }
     0
 }
-fn batch(ns: u16, msgs: &[Vec<u8>]) -> i32 { errno(&send(ns, msgs)) }
+pub(crate) fn batch(ns: u16, msgs: &[Vec<u8>]) -> i32 { errno(&send(ns, msgs)) }
 fn dump(ns: u16) -> Vec<Vec<u8>> {
     [1u16, 4, 7, 10, 16].iter().flat_map(|&g| handle(ns, 1, true, &msg(10 << 8 | g, if g == 16 { 0 } else { 0x300 }, 0, &[]))).collect()
 }
@@ -253,6 +255,7 @@ fn hooks_and_dnat_ports_follow_the_commit() {
 /// reached; one that only accepts is taken (netavark's INPUT).
 #[test]
 fn a_drop_without_effect_is_refused() {
+    let _one = NS0.lock();
     for ns in [0, 110] {
         for hook in [0u32, 1, 3, 4] {
             refused(ns, &[table(), base_policy("in", hook, 0)], EOPNOTSUPP);
@@ -289,10 +292,10 @@ fn interval_sets_match_their_ranges() {
     forget(ns);
 }
 
-fn cmp(op: u32, v: &[u8]) -> Vec<u8> { expr("cmp", &[n32(1, 1), n32(2, op), at(3 | NEST, &at(1, v))]) }
-fn load(kind: &str, key: u32) -> Vec<u8> { expr(kind, &[n32(1, 1), n32(2, key)]) }
+pub(crate) fn cmp(op: u32, v: &[u8]) -> Vec<u8> { expr("cmp", &[n32(1, 1), n32(2, op), at(3 | NEST, &at(1, v))]) }
+pub(crate) fn load(kind: &str, key: u32) -> Vec<u8> { expr(kind, &[n32(1, 1), n32(2, key)]) }
 /// A 4-byte value as the packet filter compares it: host order.
-fn host(v: u32) -> [u8; 4] { v.to_ne_bytes() }
+pub(crate) fn host(v: u32) -> [u8; 4] { v.to_ne_bytes() }
 
 /// Does the rule `m` and then drop match the packet?
 fn hits(ns: u16, m: &[Vec<u8>], p: Pkt) -> bool {
@@ -489,7 +492,7 @@ fn ip4(l4: u8, frag: u16, body: &[u8]) -> Vec<u8> {
     p
 }
 fn to_port(p: u16, n: usize) -> Vec<u8> { let mut b = vec![0x12, 0x34]; b.extend_from_slice(&p.to_be_bytes()); b.resize(n, 0); b }
-fn dport(p: u16) -> Vec<Vec<u8>> { vec![expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]), cmp(0, &p.to_be_bytes())] }
+pub(crate) fn dport(p: u16) -> Vec<Vec<u8>> { vec![expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]), cmp(0, &p.to_be_bytes())] }
 
 #[test]
 fn ports_of_short_and_fragmented_packets() {

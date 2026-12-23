@@ -279,10 +279,8 @@ fn emit(st: &mut fwd::St, now: u64, nic: u8, nh: [u8; 16], nicip: [u8; 16], nicm
 fn route6_l3(sbr: Sid, sport: Sid, p: &P6, t: &Tgt6, mut f: Vec<u8>, again: bool) {
     if nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(&f, fwd::br_if(sbr), again) else { return };
-        // No flows are kept here: a TCP segment that opens nothing counts as answered.
-        m.ct = nfnl::ct_state(p.proto == PROTO_TCP && p.flags & 0x12 != 0x02);
         // The source address is kept, whatever postrouting asks for.
-        if nfnl::forward(0, &mut m, t.ifc).is_none() { return; }
+        if !crate::nftrack::between(&mut m, sport, t.ifc, sched::monotonic_ns()) { return; }
     }
     let mut st = FWD.lock();
     USED6.store(true, Ordering::Relaxed);

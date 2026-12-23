@@ -45,9 +45,11 @@ impl Ifc {
 }
 
 // `ct state` bits (NF_CT_STATE_BIT).
+pub const CT_INVALID: u32 = 1;
 pub const CT_EST: u32 = 2;
 pub const CT_REL: u32 = 4;
 pub const CT_NEW: u32 = 8;
+pub const CT_UNTRACKED: u32 = 64;
 
 /// `ct state` of a packet of a flow that was (or was not) answered.
 pub fn ct_state(answered: bool) -> u32 { if answered { CT_EST } else { CT_NEW } }
@@ -388,6 +390,8 @@ fn run_ops(cx: &mut Cx, ops: &[Op]) -> Flow {
             Op::SetMark(s) => cx.m.mark = word(&regs, *s),
             Op::Ct { d, key } => match *key as u32 {
                 CT_STATE => set(&mut regs, *d, &cx.m.ct.to_ne_bytes()),
+                // As Linux: a packet without a flow has no direction and no mark.
+                _ if cx.m.ct & (CT_INVALID | CT_UNTRACKED) != 0 => return Flow::Fall,
                 CT_DIRECTION => set(&mut regs, *d, &[cx.m.reply as u8]),
                 _ => set(&mut regs, *d, &cx.m.ctmark.to_ne_bytes()),
             },

@@ -219,6 +219,7 @@ pub(crate) fn ct_len() -> usize { let mut g = FWD.lock(); let now = sched::monot
 /// Drop every entry that belongs to bridge `sid` or entered through port `sid` (it went away).
 pub(crate) fn forget(sid: Sid) {
     if !USED.load(Ordering::Relaxed) { return; }
+    crate::nftrack::forget_port(sid);
     let mut g = FWD.lock();
     g.ct.retain(|e| e.br != sid && e.port != sid && e.tbr != sid && e.tps != sid);
     g.lrn.retain(|l| l.br != sid && l.port != sid);
@@ -419,10 +420,8 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>, again: bool) {
         // One whose headers are cut off is dropped: no rule could say what it is.
         let Some(mut m) = rule_pkt(&f, br_if(sbr), again) else { stat(S_ING_NFT); return };
         let len = m.raw.len();
-        // No flows are kept here: a TCP segment that opens nothing counts as answered.
-        m.ct = nfnl::ct_state(m.l4 == PROTO_TCP && !m.frag && f[14 + ihl + 13] & 0x12 != 0x02);
         // The source address is kept, whatever postrouting asks for.
-        if nfnl::forward(0, &mut m, t.ifc).is_none() { stat(S_ING_NFT); return; }
+        if !crate::nftrack::between(&mut m, sport, t.ifc, sched::monotonic_ns()) { stat(S_ING_NFT); return; }
         f.truncate(14 + len);
     }
     let dip = [f[30], f[31], f[32], f[33]];
