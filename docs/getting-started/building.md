@@ -101,7 +101,7 @@ The host suite `fastbuild` builds twice and fails when the second build compiles
 
 ## Kernel builds
 
-The standard (Limine) and the direct-boot kernel are one compile and one fat LTO: `scripts/kernel-link.sh`, the linker of the kernel builds, links the same objects a second time with the direct-boot linker script (`<output>.direct` beside cargo's binary). Cargo decides whether anything is stale; `kernel/build.rs` tells it about the linker scripts, which rustc does not track. With unchanged kernel sources nothing is compiled or linked.
+The standard (Limine) and the direct-boot kernel are one compile and one fat LTO: `scripts/kernel-link.sh`, the linker of the kernel builds, links the same objects a second time with the direct-boot linker script (`<output>.direct` beside cargo's binary). Cargo decides whether anything is stale; `kernel/build.rs` tells it about the linker scripts, which rustc does not track. With unchanged kernel sources nothing is compiled or linked. Both links put the hot functions of `linkers/hot-order.txt` first, in the order of that list (`scripts/kernel-order.py`), so a change elsewhere does not move them: moved code alone gave up to 4 % in speed tests.
 
 Every cargo call of the build compares sources by content (`CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true`, set by `build-all.sh` and by the scripts that are also run alone: `sshd-unit.sh`, `kmod-build.sh`, `m7z2-kernel-only.sh`, `ports/openrm/build-kernel.sh`), so a file put back with an old time is noticed and a new time alone compiles nothing. What a `build.rs` names with `rerun-if-changed` still goes by time; the kernel's linker scripts and `libnvrm.a` are passed as checksums for that reason. A cargo call typed by hand goes by times unless you set the variable.
 
