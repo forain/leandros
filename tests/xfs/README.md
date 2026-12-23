@@ -16,7 +16,17 @@ own images only; never a device, never the real /data). Linux and xfsprogs are o
 - `factory.sh [NDIRTY]` end to end (XFS_XL=1 adds xl).
 
 Images go to `$XFS_IMG_DIR` (default `$XFSIMG`, the variable of the run-leandros suites, else `~/xfsimg`), never into the repo. Not done here:
-aged images, Linux KVM guest and XFS_DEBUG kernel, `xmeta` (needs the user's OK for the freeze).
+`xmeta` (needs the user's OK for the freeze).
+
+### Debug guest and aged images
+
+- `dbgguest.sh kernel SRC` builds a Linux kernel with `CONFIG_XFS_DEBUG` and `CONFIG_XFS_ONLINE_SCRUB` from a source tree outside
+  the repo; `dbgguest.sh check IMG` (or `oracle.sh debug IMG`) boots it in KVM over a copy of the image: mount with replay,
+  `xfs_scrub -n`, unmount, then `xfs_repair -n`. Any XFS assertion, WARN, corruption message or finding fails.
+  `dbgguest.sh selftest` checks the judge of the guest's log without a guest.
+- `ageimg.sh tools SRC` builds `fsstress` and `fsx` from an upstream xfstests checkout outside the repo; `ageimg.sh age xs OUT [SEED]`
+  makes an aged clean image, `ageimg.sh dirty IMG OUT [SEED]` a dirty one by SIGKILLing the guest inside fsstress.
+- Kernel, tools, initramfs and logs live in `$XFS_ORACLE_DIR` (default `$XFS_IMG_DIR/oracle`).
 
 `fmt-test.sh` runs the `lib/xfs-core` host tests (on-disk format crate, lane xfsfmt): every
 structure of `xs`/`xm`/xdirty parsed and CRC-verified, fields cross-checked against `xfs_db`
