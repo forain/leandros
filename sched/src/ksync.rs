@@ -429,10 +429,15 @@ pub fn must_finish_end() {
     irq_restore(f);
 }
 
-/// A `must_finish_begin` section that ends when this is dropped.
-pub struct MustFinish(());
-impl MustFinish { pub fn new() -> Self { must_finish_begin(); MustFinish(()) } }
-impl Drop for MustFinish { fn drop(&mut self) { must_finish_end() } }
+/// A `must_finish_begin` section until it is dropped. For state that others wait for or that is undone only by a `Drop` further
+/// on: without it the thread of a killed process that sleeps in between is removed where it is, and no `Drop` runs. A wait
+/// inside must end by itself or look at `signal::fatal_signal_pending` (a pending signal also ends `has_deliverable_signal`
+/// waits), else the process cannot be killed.
+#[must_use]
+pub struct MustFinish(core::marker::PhantomData<*const ()>);
+impl MustFinish { pub fn new() -> Self { must_finish_begin(); MustFinish(core::marker::PhantomData) } }
+pub fn must_finish() -> MustFinish { MustFinish::new() }
+impl Drop for MustFinish { fn drop(&mut self) { must_finish_end(); } }
 
 // ── waiter list (intrusive, nodes live on the waiters' stacks) ─────────────
 
@@ -1040,6 +1045,11 @@ impl<T> KMutex<T> {
     #[track_caller]
     pub fn try_lock(&self) -> Option<KMutexGuard<'_, T>> {
         if self.raw.try_lock() { Some(KMutexGuard { m: self }) } else { None }
+    }
+    /// `None`: the caller has been killed and leaves the kernel ([`KRawMutex::lock_killable`]).
+    #[track_caller]
+    pub fn lock_killable(&self) -> Option<KMutexGuard<'_, T>> {
+        if self.raw.lock_killable() { Some(KMutexGuard { m: self }) } else { None }
     }
     /// Lock queueing as `class` says ([`KRawMutex::lock_class`]), no timeout.
     #[track_caller]

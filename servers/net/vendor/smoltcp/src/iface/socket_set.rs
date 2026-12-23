@@ -229,6 +229,12 @@ impl<'a> SocketSet<'a> {
     pub fn try_reserve_slot(&mut self) -> bool {
         if self.added.try_reserve(1).is_err() { return false; }
         for k in self.kinds.iter_mut() { if k.try_reserve(1).is_err() { return false; } }
+        // Room for every slot in the work lists: closing a socket marks it,
+        // and must not need memory.
+        let n = self.sockets.len() + 1;
+        for v in [&mut self.dirty, &mut self.stale, &mut self.touched] {
+            if v.try_reserve(n.saturating_sub(v.len())).is_err() { return false; }
+        }
         if self.sockets.iter().any(|s| s.inner.is_none()) { return true; }
         match &mut self.sockets {
             ManagedSlice::Borrowed(_) => false,
@@ -572,10 +578,25 @@ impl<'a> SocketSet<'a> {
         &self.dirty
     }
 
+    /// The slots each of the lists has room for (tests).
+    #[cfg(test)]
+    pub(crate) fn work_room(&self) -> usize {
+        self.dirty.capacity().min(self.stale.capacity()).min(self.touched.capacity())
+    }
+
+    /// Swap the work list `list` for the emptied `out`, which must have room
+    /// for all of `slots` (see `try_reserve_slot`). Without memory for that
+    /// the list stays as it is until the next call, and `out` is empty.
+    fn hand_over(list: &mut alloc::vec::Vec<u32>, out: &mut alloc::vec::Vec<u32>, slots: usize) {
+        out.clear();
+        if out.capacity() >= slots || out.try_reserve(slots).is_ok() {
+            core::mem::swap(out, list);
+        }
+    }
+
     /// Hand over the slots touched since the last call (replacing `out`).
     pub fn swap_touched(&mut self, out: &mut alloc::vec::Vec<u32>) {
-        out.clear();
-        core::mem::swap(out, &mut self.touched);
+        Self::hand_over(&mut self.touched, out, self.sockets.len());
         out.sort_unstable();
         out.dedup();
         for &i in out.iter() {
@@ -593,8 +614,7 @@ impl<'a> SocketSet<'a> {
 
     /// Move the dirty slots into `out` (sorted, deduplicated) and clear them.
     pub(crate) fn take_dirty(&mut self, out: &mut alloc::vec::Vec<u32>) {
-        out.clear();
-        core::mem::swap(out, &mut self.dirty);
+        Self::hand_over(&mut self.dirty, out, self.sockets.len());
         out.sort_unstable();
         out.dedup();
         for &i in out.iter() {

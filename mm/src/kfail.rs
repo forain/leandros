@@ -14,6 +14,7 @@
 //! * `scatter K`: heap requests above 4 KiB of order >= K from that tgid find no contiguous block, as on fragmented memory, and get
 //!   scattered pages (mm::vheap); other buddy allocations of order >= K fail
 //! * `scatterfail N`: the N-th page from now on that a heap block of scattered pages asks for is refused, once (any task; 0: off)
+//! * `pages N`: the next N such allocations fail, memory is not short; reading shows how many are left
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
 //! Probes of the allocator slow path (lane kallocpol). Unlike the modes above, which are injections the slow path
@@ -487,6 +488,7 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
         (b"scatterfail", Some(v)) => { SCATTER_LEFT.store(parse_num(v).ok_or(())?, Relaxed); return Ok(()); }
         (b"scatter", Some(v)) => (6, parse_num(v).ok_or(())?),
         (b"order", Some(v)) => (2, parse_num(v).ok_or(())?),
+        (b"pages", Some(v)) => { arm_retry(tg, usize::MAX, parse_num(v).ok_or(())?); return Ok(()); }
         (b"pages", None) => {
             ARMED.store(false, Relaxed);
             MODE.store(2, Relaxed); TGID.store(tg, Relaxed); SHOWN.store(0, Relaxed); ORDER.store(0, Relaxed);
@@ -513,7 +515,7 @@ pub fn status() -> [usize; 4 + NF] {
     let mut s = [0usize; 4 + NF];
     let on = ARMED.load(Relaxed);
     let m = MODE.load(Relaxed);
-    s[0] = if on && m == 0 { LEFT.load(Relaxed) } else { 0 };
+    s[0] = if on && (m == 0 || m == 3) { LEFT.load(Relaxed) } else { 0 };
     s[1] = if on && m == 1 { SIZE.load(Relaxed) } else { 0 };
     s[2] = if on && m == 2 { ORDER.load(Relaxed) } else { 0 };
     s[3] = LASTLEFT.load(Relaxed);

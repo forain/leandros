@@ -25,9 +25,56 @@
 //! it is.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// An opaque fence id. 0 never names a fence.
 pub type FenceId = u64;
+
+/// Which fences of one ascending id sequence have signalled, when their order of completion is not that of
+/// their ids: a high-water mark, minus the ids `start`ed and not yet `finish`ed. A producer that finishes in
+/// order may use `finish` alone. Lock-free, so an interrupt handler can finish a fence.
+pub struct SeqFences<const N: usize> {
+    /// Highest id finished.
+    done: AtomicU64,
+    /// Started, unfinished ids (0 = free) and their number. The producer keeps fewer than `N`.
+    open: [AtomicU64; N],
+    n_open: AtomicU64,
+    finished: AtomicU64,
+}
+
+impl<const N: usize> SeqFences<N> {
+    pub const fn new() -> Self {
+        SeqFences { done: AtomicU64::new(0), open: [const { AtomicU64::new(0) }; N], n_open: AtomicU64::new(0), finished: AtomicU64::new(0) }
+    }
+
+    /// Before `f` is given to anyone. False when the table is full: `f` then counts as finished as soon as a
+    /// later id is.
+    pub fn start(&self, f: FenceId) -> bool {
+        self.n_open.fetch_add(1, Ordering::AcqRel);
+        if self.open.iter().any(|e| e.compare_exchange(0, f, Ordering::AcqRel, Ordering::Relaxed).is_ok()) { return true; }
+        self.n_open.fetch_sub(1, Ordering::AcqRel);
+        false
+    }
+
+    /// The mark moves first: until the entry is gone `f` still reads as pending.
+    pub fn finish(&self, f: FenceId) {
+        self.done.fetch_max(f, Ordering::AcqRel);
+        if self.n_open.load(Ordering::Acquire) != 0
+            && self.open.iter().any(|e| e.compare_exchange(f, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()) {
+            self.n_open.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.finished.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn is_done(&self, f: FenceId) -> bool {
+        // 0 is "no fence" (and marks a free entry).
+        f == 0 || f <= self.done.load(Ordering::Acquire)
+            && (self.n_open.load(Ordering::Acquire) == 0 || !self.open.iter().any(|e| e.load(Ordering::Acquire) == f))
+    }
+
+    /// Changes with every `finish`.
+    pub fn epoch(&self) -> u64 { self.finished.load(Ordering::Relaxed) }
+}
 
 /// What a payload link (or a looked-up point) is waiting on.
 #[derive(Clone, Debug, PartialEq, Eq)]

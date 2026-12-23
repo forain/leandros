@@ -285,3 +285,71 @@ fn mte_regs_are_listed_only_with_the_cap_and_round_trip() {
         assert!(get_one(&hw, r).is_err());
     }
 }
+
+#[test]
+fn host_owned_registers_are_undefined() {
+    let mut h = hw();
+    for (op0, op1, crn, crm, op2) in [
+        (3, 0, 5, 3, 1), (3, 0, 5, 4, 1),   // ERRSELR_EL1, ERXCTLR_EL1 (HCR_EL2.TERR)
+        (3, 0, 10, 4, 0),                   // LORSA_EL1 (TLOR)
+        (3, 0, 2, 1, 0), (3, 0, 2, 3, 1),   // APIAKeyLo_EL1, APGAKeyHi_EL1 (APK = 0)
+        (2, 1, 0, 1, 0),                    // TRCPRGCTLR (CPTR_EL2.TTA)
+        (3, 3, 13, 2, 0),                   // AMCR_EL0 (CPTR_EL2.TAM)
+        (3, 0, 9, 9, 0), (3, 0, 1, 2, 1),   // PMSCR_EL1 (TPMS), TRFCR_EL1 (TTRF)
+    ] {
+        for read in [false, true] {
+            let pc = h.pc;
+            assert_eq!(trap(&mut h, iss(op0, op1, crn, crm, op2, 1, read)), TrapResult::Undef, "S{op0}_{op1}_C{crn}_C{crm}_{op2}");
+            assert_eq!(h.pc, pc);
+        }
+    }
+    use kvm::hw::*;
+    assert_eq!(GUEST_HCR & (HCR_TERR | HCR_TLOR), HCR_TERR | HCR_TLOR);
+    assert_eq!(GUEST_HCR & (HCR_API | HCR_APK), 0);
+    assert_eq!(field(match get_one(&h, sys::ID_AA64MMFR1_EL1) { Ok(Val::U64(v)) => v, x => panic!("{x:?}") }, 19, 16), 0, "LO");
+}
+
+/// switch.s cannot use the Rust constants: compare its `.equ` lines.
+#[test]
+fn switch_s_trap_constants_match() {
+    let asm = include_str!("../../../arch/aarch64/src/kvm/switch.s");
+    let equ = |n: &str| {
+        let l = asm.lines().find(|l| l.starts_with(&format!(".equ {n},"))).unwrap();
+        u64::from_str_radix(l.split(',').nth(1).unwrap().trim().trim_start_matches("0x"), 16).unwrap()
+    };
+    assert_eq!(equ("G_CPTR"), kvm::hw::GUEST_CPTR);
+    assert_eq!(equ("G_MDCR"), kvm::hw::GUEST_MDCR);
+    assert_eq!(equ("G_CNTHCTL"), kvm::hw::GUEST_CNTHCTL);
+}
+
+/// DC ISW/CSW/CISW: the first one asks for a flush of the guest's memory and traps the stage 1 controls until the caches are on.
+#[test]
+fn set_way_cache_operations() {
+    use kvm::hw::HCR_TVM;
+    let mut h = hw();
+    h.el1.sctlr = 0x30d0_0800;
+    h.pc = 0x1000;
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 2, 3, false)), TrapResult::FlushMemory);
+    assert_eq!((h.pc, h.hcr & HCR_TVM), (0x1004, HCR_TVM));
+    for crm in [6, 10, 14] { assert_eq!(trap(&mut h, iss(1, 0, 7, crm, 2, 3, false)), TrapResult::Handled, "{crm}"); }
+    assert_eq!(h.pc, 0x1010);
+    // A trapped control that leaves the caches alone.
+    h.gp[7] = 0x1234;
+    assert_eq!(trap(&mut h, iss(3, 0, 2, 0, 0, 7, false)), TrapResult::Handled);
+    assert_eq!((h.el1.ttbr0, h.hcr & HCR_TVM), (0x1234, HCR_TVM));
+    // MMU without caches: nothing yet. Both on: one flush, and the trap goes away.
+    h.gp[7] = 0x30d0_0801;
+    assert_eq!(trap(&mut h, iss(3, 0, 1, 0, 0, 7, false)), TrapResult::Handled);
+    h.gp[7] = 0x30d0_0805;
+    assert_eq!(trap(&mut h, iss(3, 0, 1, 0, 0, 7, false)), TrapResult::FlushMemory);
+    assert_eq!((h.el1.sctlr, h.hcr & HCR_TVM), (0x30d0_0805, 0));
+    // By set and way with the caches on, then the caches off (a guest that powers a CPU down).
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 2, 3, false)), TrapResult::FlushMemory);
+    h.gp[7] = 0x30d0_0800;
+    assert_eq!(trap(&mut h, iss(3, 0, 1, 0, 0, 7, false)), TrapResult::FlushMemory);
+    assert_eq!(h.hcr & HCR_TVM, HCR_TVM);
+    // The tag forms exist for an MTE guest only.
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 4, 3, false)), TrapResult::Undef);
+    h.mte.en = 1;
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 4, 3, false)), TrapResult::Handled);
+}

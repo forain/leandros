@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 /// A sparse VM of 4 KiB pages; unmapped pages fault.
 #[derive(Default)]
-struct Vm { pages: BTreeMap<u64, Box<[u8; 4096]>>, ro: Vec<u64>, unknown: Vec<(bool, u32)>, relaxed: u32 }
+struct Vm { pages: BTreeMap<u64, Box<[u8; 4096]>>, ro: Vec<u64>, unknown: Vec<(bool, u32)>, relaxed: u32, moved: u64, budget: Option<u64> }
 impl Vm {
     fn map(&mut self, va: u64, n: usize) { for i in 0..n as u64 { self.pages.insert(va / 4096 + i, Box::new([0; 4096])); } }
     fn dw(&mut self, va: u64, v: &[u32]) { for (i, x) in v.iter().enumerate() { assert!(self.write32(va + i as u64 * 4, *x)); } }
@@ -31,6 +31,7 @@ impl GpuMem for Vm {
     }
     fn timestamp(&self) -> u64 { 0x1122_3344_5566_7788 }
     fn relax(&mut self) { self.relaxed += 1; }
+    fn go_on(&mut self, bytes: u32) -> bool { assert!(bytes <= STEP); self.moved += bytes as u64; self.budget.map_or(true, |b| self.moved < b) }
     fn unknown(&mut self, sdma: bool, op: u32) { self.unknown.push((sdma, op)); }
 }
 
@@ -418,4 +419,56 @@ fn linux_sdma_v5_2_fence_with_interrupt_trap() {
     let r = srun(&mut vm, &[0x30005, BUF as u32, 0, 0x99, 0x6, 0]);
     assert!(matches!(r, Outcome::Done(s) if s.fences == 1 && s.packets == 2), "{r:?}");
     assert_eq!(vm.r32(BUF), 0x99);
+}
+
+/// `sdma_v5_2_vm_write_pte` (WRITE linear, count - 1), `sdma_v5_2_ring_emit_pipeline_sync` (POLL_REGMEM on memory) and
+/// the TIMESTAMP packet.
+#[test]
+fn linux_sdma_v5_2_write_poll_timestamp() {
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let poll = |func: u32, mem: u32, r: u32, mask: u32| [SDMA_OP_POLL_REGMEM | func << 28 | mem << 31, BUF as u32, 0, r, mask, 0xFFF << 16 | 4];
+    let mut ib = vec![SDMA_OP_WRITE, BUF as u32, 0, 2, 0x11, 0x22, 0x33];
+    ib.extend(poll(3, 1, 0x11, 0xFFFF_FFFF));
+    ib.extend(poll(5, 1, 1, 0x10));
+    ib.extend(poll(3, 0, 0x55, 0xFFFF_FFFF)); // a register: nothing to wait for
+    ib.extend([sdma_hdr(SDMA_OP_TIMESTAMP, SDMA_SUBOP_TIMESTAMP_GET_GLOBAL, 0), BUF as u32 + 0x40, 0]);
+    assert!(srun(&mut vm, &ib).is_done());
+    assert_eq!([vm.r32(BUF), vm.r32(BUF + 4), vm.r32(BUF + 8), vm.r32(BUF + 12)], [0x11, 0x22, 0x33, 0]);
+    assert_eq!(vm.r64(BUF + 0x40), 0x1122_3344_5566_7788);
+
+    assert!(matches!(srun(&mut vm, &poll(3, 1, 0x99, 0xFFFF_FFFF)), Outcome::Timeout { va: IB, .. }));
+    assert_eq!(vm.relaxed, WAIT_POLLS);
+    assert!(matches!(srun(&mut vm, &poll(7, 1, 0x99, 0xFFFF_FFFF)), Outcome::Bad { .. }));
+    // data past the end of the IB, a cut header, misaligned destinations, an unmapped one
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, BUF as u32, 0, 0xF_FFFF, 1]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, BUF as u32]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, BUF as u32 + 2, 0, 0, 1]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[sdma_hdr(SDMA_OP_TIMESTAMP, 1, 0), BUF as u32 + 4, 0]), Outcome::Bad { .. }));
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_WRITE, 0x7000_0000, 0, 0, 1]), Outcome::Fault { va: 0x7000_0000, .. }));
+}
+
+/// A job is asked at every step whether it may go on, and ends where it may not.
+#[test]
+fn long_jobs_end_when_told_to() {
+    let mut vm = Vm::default();
+    vm.map(IB, 32); vm.map(0x10_0000, 1025); vm.map(0x80_0000, 1025);
+    let copy = [SDMA_OP_COPY, 0x3F_FFFF, 0, 0x10_0000, 0, 0x80_0000, 0]; // 4 MiB
+    assert!(srun(&mut vm, &copy).is_done());
+    assert!(vm.moved >= 4 << 20);
+    vm.moved = 0; vm.budget = Some(100 << 10);
+    let r = srun(&mut vm, &copy);
+    assert!(matches!(r, Outcome::Runaway(_)) && r.fence_error() == 62 && vm.moved <= 101 << 10, "{r:?}");
+    vm.moved = 0;
+    assert!(matches!(srun(&mut vm, &[SDMA_OP_CONST_FILL, 0x10_0000, 0, 7, 0x3F_FFFF]), Outcome::Runaway(_)));
+    assert_eq!((vm.r32(0x10_0000), vm.r32(0x10_0000 + (200 << 10))), (7, 0));
+    // A write packet with its data in the IB.
+    let mut w = vec![SDMA_OP_WRITE, 0x10_0000, 0, 9999];
+    w.resize(10004, 5);
+    vm.moved = 0; vm.budget = Some(8 << 10);
+    assert!(matches!(srun(&mut vm, &w), Outcome::Runaway(_)));
+    let mut w = vec![pkt3(PKT3_WRITE_DATA, 10002), 5 << 8, 0x10_0000, 0];
+    w.resize(10004, 5);
+    vm.moved = 0;
+    assert!(matches!(run(&mut vm, &w), Outcome::Runaway(_)));
 }

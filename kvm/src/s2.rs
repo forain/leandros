@@ -384,6 +384,30 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
         Some((F::addr(d) | (ipa & (PAGE_SIZE - 1)), F::perm(d)))
     }
 
+    /// Physical addresses of the pages mapped in `[ipa, end)`, at most `out.len()`. Returns how many, and the address to go on
+    /// from (`>= end` when done). One call looks at a bounded number of entries, so it may be made under a spin lock.
+    pub fn leaves(&self, mut ipa: u64, end: u64, out: &mut [u64]) -> (usize, u64) {
+        let end = end.min(1u64 << self.geo.ipa_bits);
+        let mut n = 0;
+        for _ in 0..512 {
+            if ipa >= end || n == out.len() { break; }
+            let mut table = self.root;
+            let mut idx = self.root_index(ipa);
+            let mut level = self.geo.start_level;
+            loop {
+                let e = unsafe { table.add(idx).read_volatile() };
+                if !F::is_valid(e) { break; }
+                if level == 3 { out[n] = F::addr(e); n += 1; break; }
+                table = self.alloc.ptr(F::addr(e));
+                idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
+                level += 1;
+            }
+            // Past the page, or past the whole empty subtree.
+            ipa = (ipa | (level_span(level) - 1)) + 1;
+        }
+        (n, if ipa >= end { u64::MAX } else { ipa })
+    }
+
     /// Change the permission of an existing leaf (e.g. grant X lazily).
     /// Returns false when `ipa` is unmapped or exec is requested on Device.
     /// Removing rights needs a TLB invalidation by the caller.

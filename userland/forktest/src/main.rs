@@ -123,7 +123,13 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     let mut failures = 0;
 
     // Re-exec target of clone_files_exec_unshares.
-    if _argc > 1 { return if *(*_argv.add(1)).add(2) == b's' { exec_share_image() } else { 0 }; }
+    if _argc > 1 { return match *(*_argv.add(1)).add(2) {
+        b's' => exec_share_image(),
+        // `thread_exec_own_table`: the descriptor of the thread's table, and not the one of the process's.
+        b'o' => if fcntl(OWN_FD, F_GETFD) < 0 { 1 } else if fcntl(OWN_FD + 1, F_GETFD) >= 0 { 2 } else { 0 },
+        b'k' => { let r = exec_kept_image(*_argv.add(2)); if r != 0 { r } else { exec_share_image() } }
+        _ => 0,
+    }; }
 
     if !test_fork_return_and_waitpid() { failures += 1; }
     if !test_child_malloc_after_fork() { failures += 1; }
@@ -143,6 +149,10 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_clone_files_exec_unshares() { failures += 1; }
     if !test_clone_files_separate() { failures += 1; }
     if !test_clone_files_exec_share() { failures += 1; }
+    if !test_clone_files_exec_io() { failures += 1; }
+    if !test_clone_files_record_locks() { failures += 1; }
+    if !test_thread_exec_own_table() { failures += 1; }
+    if !test_scm_inflight_sibling_kill() { failures += 1; }
     if !test_failing_syscall_odd_args() { failures += 1; }
     if !test_clone_files_socket_shared() { failures += 1; }
     if !test_clone_files_close_visible() { failures += 1; }
@@ -824,6 +834,7 @@ const NR_DUP3: i64 = 292;
 
 const CLONE_FILES_FLAG: i64 = 0x400;
 const SIGCHLD_N: i64 = 17;
+const F_DUPFD: c_int = 0;
 const F_GETFD: c_int = 1;
 const CLONE_NEWNET_N: i64 = 0x4000_0000;
 const NS_NET: &[u8] = b"/proc/self/ns/net\0";
@@ -969,6 +980,222 @@ unsafe fn test_clone_files_exec_unshares() -> bool {
 }
 
 const OWN_FD: c_int = 57;
+
+extern "C" fn own_table_exec(_: *mut c_void) -> *mut c_void {
+    unsafe {
+        if sys(nr::UNSHARE, [CLONE_FILES_FLAG, 0, 0, 0, 0, 0]) != 0 { _exit(11); }
+        // The table of the process has one of these, and the thread's the other.
+        if close(OWN_FD + 1) != 0 { _exit(12); }
+        let n = open(b"/dev/null\0".as_ptr(), 0);
+        if n < 0 || sys(NR_DUP3, [n as i64, OWN_FD as i64, 0, 0, 0, 0]) != OWN_FD as i64 { _exit(13); }
+        let argv: [*const u8; 3] = [b"forktest\0".as_ptr(), b"--own\0".as_ptr(), core::ptr::null()];
+        let envp: [*const u8; 1] = [core::ptr::null()];
+        execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        _exit(14)
+    }
+}
+
+/// execve by a thread that isn't the leader and has a descriptor table of its own: the new image has that table.
+unsafe fn test_thread_exec_own_table() -> bool {
+    let name = b"thread_exec_own_table\0";
+    let mut bad = 0;
+    for _ in 0..10 {
+        let c = fork();
+        if c < 0 { return report(name, false); }
+        if c == 0 {
+            let n = open(b"/dev/null\0".as_ptr(), 0);
+            if n < 0 || sys(NR_DUP3, [n as i64, OWN_FD as i64 + 1, 0, 0, 0, 0]) != OWN_FD as i64 + 1 { _exit(10); }
+            let mut th = core::ptr::null_mut();
+            if pthread_create(&mut th, core::ptr::null(), own_table_exec, core::ptr::null_mut()) != 0 { _exit(15); }
+            loop { usleep(1000); }
+        }
+        if reap_code(c) != 0 { bad += 1; }
+    }
+    report(name, bad == 0)
+}
+
+#[repr(C)]
+struct Flock { ty: i16, whence: i16, start: i64, len: i64, pid: i32 }
+
+/// Take an exclusive record lock on the whole file: 0, or -1.
+unsafe fn lock_whole(fd: c_int) -> c_int {
+    const F_SETLK: c_int = 6;
+    let l = Flock { ty: 1 /* F_WRLCK */, whence: 0, start: 0, len: 0, pid: 0 };
+    fcntl(fd, F_SETLK, &l as *const Flock)
+}
+
+/// 1: another process can take the lock on `path`; 0: it can't.
+unsafe fn other_can_lock(path: &[u8]) -> c_int {
+    let c = fork();
+    if c == 0 {
+        let fd = open(path.as_ptr(), 2);
+        _exit(if fd < 0 { 9 } else if lock_whole(fd) == 0 { 1 } else { 0 });
+    }
+    reap_code(c) as c_int
+}
+
+/// The end of a descriptor table that a process has left to others doesn't release what the process has locked since.
+unsafe fn test_clone_files_record_locks() -> bool {
+    let name = b"clone_files_record_locks\0";
+    let path = b"/tmp/forktest.locks\0";
+    let pg = shared_page() as *mut AtomicU32;
+    let fd = open(path.as_ptr(), 0o102 /* O_RDWR | O_CREAT */, 0o600);
+    if pg.is_null() || fd < 0 { return report(name, false); }
+    // This process leaves the table and takes a lock through its copy; then the table ends with the sharer.
+    let c = clone_plain(CLONE_FILES_FLAG);
+    if c == 0 {
+        while (*pg).load(Ordering::SeqCst) == 0 { usleep(200); }
+        _exit(0);
+    }
+    let u = sys(nr::UNSHARE, [CLONE_FILES_FLAG as i64, 0, 0, 0, 0, 0]) == 0 && lock_whole(fd) == 0;
+    (*pg).store(1, Ordering::SeqCst);
+    let b = reap_code(c) == 0 && other_can_lock(path) == 0;
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, u && b)
+}
+
+#[cfg(target_arch = "aarch64")]
+mod scm { pub const SENDMSG: i64 = 211; pub const SETRESUID: i64 = 147; pub const PRLIMIT64: i64 = 261; }
+#[cfg(target_arch = "x86_64")]
+mod scm { pub const SENDMSG: i64 = 46; pub const SETRESUID: i64 = 117; pub const PRLIMIT64: i64 = 302; }
+
+const SCM_BUF: usize = 60_000;
+const SCM_USER: i64 = 54341;
+
+/// Send `len` bytes at `buf` with 20 copies of `fd`. What sendmsg returns.
+unsafe fn send_20(s: c_int, fd: c_int, buf: *const u8, len: usize) -> i64 {
+    // cmsghdr: length, SOL_SOCKET, SCM_RIGHTS.
+    let mut c = [0u64; 12];
+    c[0] = 16 + 80;
+    c[1] = 1 | 1 << 32;
+    for w in c[2..].iter_mut() { *w = fd as u64 | (fd as u64) << 32; }
+    let iov = [buf as u64, len as u64];
+    let m = [0u64, 0, iov.as_ptr() as u64, 1, c.as_ptr() as u64, 96, 0];
+    sys(scm::SENDMSG, [s as i64, m.as_ptr() as i64, 0, 0, 0, 0])
+}
+
+unsafe fn scm_limited() -> bool {
+    let lim = [64u64; 2];
+    sys(scm::PRLIMIT64, [0, 7 /* RLIMIT_NOFILE */, lim.as_ptr() as i64, 0, 0, 0]) == 0
+        && sys(scm::SETRESUID, [SCM_USER, SCM_USER, SCM_USER, 0, 0, 0]) == 0
+}
+
+#[repr(C)]
+struct ScmPair { s: [c_int; 2], fill: c_int }
+
+/// Sends from pages that are new each time, so the copy faults.
+extern "C" fn scm_sender(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let p = &*(a as *const ScmPair);
+        loop {
+            let b = mmap(core::ptr::null_mut(), SCM_BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if b as isize == -1 { _exit(3); }
+            send_20(p.s[0], p.fill, b as *const u8, SCM_BUF);
+            munmap(b, SCM_BUF);
+        }
+    }
+}
+
+extern "C" fn scm_receiver(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let p = &*(a as *const ScmPair);
+        let mut b = [0u8; 4096];
+        loop { if read(p.s[1], b.as_mut_ptr() as *mut c_void, b.len()) <= 0 { _exit(4); } }
+    }
+}
+
+/// A thread is killed by its group's end somewhere in a send or a receive of descriptors: the user's account of descriptors in
+/// flight is empty afterwards (four messages of 20 pass a limit of 64, the fifth doesn't).
+unsafe fn test_scm_inflight_sibling_kill() -> bool {
+    let name = b"scm_inflight_sibling_kill\0";
+    let fill = open(b"/dev/null\0".as_ptr(), 0);
+    let mut bad = 0;
+    for round in 0..80u32 {
+        let c = fork();
+        if c < 0 { return report(name, false); }
+        if c == 0 {
+            let mut p = ScmPair { s: [0; 2], fill };
+            let mut th = [core::ptr::null_mut(); 2];
+            if !scm_limited() || socketpair(1, 1, 0, p.s.as_mut_ptr()) != 0 { _exit(1); }
+            let a = &mut p as *mut ScmPair as *mut c_void;
+            if pthread_create(&mut th[0], core::ptr::null(), scm_sender, a) != 0
+                || pthread_create(&mut th[1], core::ptr::null(), scm_receiver, a) != 0 { _exit(2); }
+            usleep(2000 + round * 53);
+            _exit(0);
+        }
+        if reap_code(c) != 0 { bad += 1; }
+    }
+    let c = fork();
+    if c == 0 {
+        let mut s = [0 as c_int; 2];
+        if !scm_limited() || socketpair(1, 1, 0, s.as_mut_ptr()) != 0 { _exit(1); }
+        for _ in 0..4 { if send_20(s[0], fill, b"x".as_ptr(), 1) != 1 { _exit(2); } }
+        _exit(if send_20(s[0], fill, b"x".as_ptr(), 1) == -109 { 0 } else { 3 });
+    }
+    let left = reap_code(c);
+    close(fill);
+    report(name, bad == 0 && left == 0)
+}
+
+/// The new image of `clone_files_exec_io`: the file, the socket and the epoll handle it was started with work. 0, or what doesn't.
+unsafe fn exec_kept_image(nums: *const u8) -> i32 {
+    let fd = |i: usize| (*nums.add(i) - b'0') as c_int;
+    let (file, sock, ep) = (fd(0), fd(1), fd(2));
+    let mut b = [0u8; 1];
+    if read(file, b.as_mut_ptr() as *mut _, 1) != 0 { return 31; }
+    let (mut ty, mut len) = (0i32, 4u32);
+    if sys(nr::GETSOCKOPT, [sock as i64, 1, 3 /* SO_TYPE */, &mut ty as *mut i32 as i64, &mut len as *mut u32 as i64, 0]) != 0 || ty != 1 {
+        return 32;
+    }
+    let mut ev = [1u64, 0];
+    if sys(nr::EPOLL_CTL, [ep as i64, 1, sock as i64, ev.as_mut_ptr() as i64, 0, 0]) != 0 { return 33; }
+    0
+}
+
+/// The owner of a shared table execs while the other process uses descriptors of every kind: no call fails, and what it opens
+/// meanwhile stays open.
+unsafe fn test_clone_files_exec_io() -> bool {
+    let name = b"clone_files_exec_io\0";
+    let mut bad = 0;
+    for round in 0..40u32 {
+        let owner = fork();
+        if owner < 0 { return report(name, false); }
+        if owner == 0 {
+            let pg = shared_page() as *mut AtomicU32;
+            if pg.is_null() { _exit(96); }
+            let file = open(b"/dev/null\0".as_ptr(), 0);
+            let sock = sys(nr::SOCKET, [1, 1, 0, 0, 0, 0]) as c_int;
+            let ep = sys(nr::EPOLL_CREATE1, [0; 6]) as c_int;
+            if file < 0 || sock < 0 || ep < 0 || file.max(sock).max(ep) > 60 { _exit(94); }
+            let sharer = clone_plain(CLONE_FILES_FLAG);
+            if sharer < 0 { _exit(95); }
+            if sharer == 0 {
+                for i in 0..3000u32 {
+                    (*pg).store(i + 1, Ordering::SeqCst);
+                    for (k, &fd) in [file, sock, ep].iter().enumerate() {
+                        let d = fcntl(fd, F_DUPFD, 0);
+                        if d < 0 { _exit(1 + k as c_int); }
+                        if close(d) != 0 { _exit(11 + k as c_int); }
+                    }
+                    let n = open(b"/dev/null\0".as_ptr(), 0);
+                    if n < 0 { _exit(21); }
+                    if close(n) != 0 { _exit(22); }
+                }
+                _exit(0);
+            }
+            while (*pg).load(Ordering::SeqCst) == 0 { usleep(50); }
+            usleep(round * 37);
+            let nums = [b'0' + file as u8, b'0' + sock as u8, b'0' + ep as u8, 0];
+            let argv: [*const u8; 4] = [b"forktest\0".as_ptr(), b"--kept\0".as_ptr(), nums.as_ptr(), core::ptr::null()];
+            let envp: [*const u8; 1] = [core::ptr::null()];
+            execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            _exit(99);
+        }
+        if reap_code(owner) != 0 { bad += 1; }
+    }
+    report(name, bad == 0)
+}
 
 /// `forktest --share`: the image that a table's owner became. It opens a file of its own under a known number; the other
 /// process, its child, reports through its exit code.
@@ -1227,8 +1454,11 @@ unsafe fn test_clone_files_socket_shared() -> bool {
     let name = b"clone_files_socket_shared\0";
     let pg = shared_page() as *mut AtomicU32;
     if pg.is_null() { return report(name, false); }
+    // The process has a socket table already, and the child's socket belongs in there.
+    let own = sys(nr::SOCKET, [2, 2, 0, 0, 0, 0]);
     let fd = files_child(pg, child_udp_socket);
-    if fd < 0 { return report(name, false); }
+    close(own as c_int);
+    if own < 0 || fd < 0 { return report(name, false); }
     let sa = sin_loopback(0);
     let b = sys(nr::BIND, [fd, sa.as_ptr() as i64, 16, 0, 0, 0]);
     let dst = sin_loopback(9u16.to_be());

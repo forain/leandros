@@ -27,19 +27,7 @@ pub struct PciDevice {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn pci_read_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let address = ((bus as u32) << 16) | ((dev as u32) << 11) |
-                  ((func as u32) << 8) | ((offset as u32) & 0xFC) | 0x8000_0000;
-    let mut val: u32;
-    core::arch::asm!(
-        "mov dx, 0xCF8",
-        "out dx, eax",
-        "mov dx, 0xCFC",
-        "in eax, dx",
-        inout("eax") address => val,
-        out("dx") _,
-        options(nomem, nostack)
-    );
-    val
+    PciFunction::new(bus, dev, func).legacy((offset & 0xFC) as u16, 4, None)
 }
 
 static mut PCI_ECAM_BASE: usize = 0;
@@ -235,73 +223,15 @@ pub unsafe fn pci_read_config_32(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn pci_read_config_32_any(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 { 0 }
 
-#[cfg(target_arch = "x86_64")]
+/// 16-bit write to config space at `offset` < 0x100: one 16-bit access, as in Linux. Writing the whole dword back would
+/// clear status bits next to it (`PCI_STATUS`, `PCI_EXP_DEVSTA`, ...: a 1 that was read and written back clears them).
 pub unsafe fn pci_write_config_16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
-    let address = ((bus as u32) << 16) | ((dev as u32) << 11) |
-                  ((func as u32) << 8) | ((offset as u32) & 0xFC) | 0x8000_0000;
-    
-    let mut current = pci_read_config(bus, dev, func, offset & 0xFC);
-    let shift = (offset & 3) * 8;
-    current &= !(0xFFFF << shift);
-    current |= (val as u32) << shift;
-
-    core::arch::asm!(
-        "mov dx, 0xCF8",
-        "out dx, eax",
-        "mov eax, edi",
-        "mov dx, 0xCFC",
-        "out dx, eax",
-        // eax is overwritten with the data dword: declare it clobbered, or
-        // LLVM reuses it as the address of the next config access (a BAR
-        // sizing read-back then hit bus 255 and read all-ones).
-        inout("eax") address => _,
-        in("edi") current,
-        out("dx") _,
-        options(nomem, nostack)
-    );
+    PciFunction::new(bus, dev, func).write16(offset as u16, val)
 }
-
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pci_write_config_16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
-    if let Some(f) = cfg_backend() { f(bus, dev, func, (offset & 0xFE) as u16, 2, Some(val as u32)); return; }
-    let ecam_base = PCI_ECAM_BASE;
-    if ecam_base == 0 { return; }
-    
-    let addr = ecam_base + 
-               ((bus as usize) << 20) + 
-               ((dev as usize) << 15) + 
-               ((func as usize) << 12) + 
-               (offset as usize & 0xFC);
-               
-    let mut current = leandros_lib::mmio::read(addr as *const u32);
-    let shift = (offset & 3) * 8;
-    current &= !(0xFFFF << shift);
-    current |= (val as u32) << shift;
-    
-    leandros_lib::mmio::write(addr as *mut u32, current);
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub unsafe fn pci_write_config_16(_bus: u8, _dev: u8, _func: u8, _offset: u8, _val: u16) {}
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pci_write_config_32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let address = ((bus as u32) << 16) | ((dev as u32) << 11) |
-                  ((func as u32) << 8) | ((offset as u32) & 0xFC) | 0x8000_0000;
-    core::arch::asm!(
-        "mov dx, 0xCF8",
-        "out dx, eax",
-        "mov eax, edi",
-        "mov dx, 0xCFC",
-        "out dx, eax",
-        // eax is overwritten with the data dword: declare it clobbered, or
-        // LLVM reuses it as the address of the next config access (a BAR
-        // sizing read-back then hit bus 255 and read all-ones).
-        inout("eax") address => _,
-        in("edi") val,
-        out("dx") _,
-        options(nomem, nostack)
-    );
+    PciFunction::new(bus, dev, func).legacy((offset & 0xFC) as u16, 4, Some(val));
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -354,15 +284,28 @@ pub fn scan() -> Vec<PciDevice> {
         #[cfg(target_arch = "aarch64")]
         mmio_next: 0x1000_0000,
         visited: [false; 256],
+        #[cfg(target_arch = "x86_64")]
+        behind: [false; 256],
         last_bus: 0,
     };
 
-    // x86_64: legacy config space reaches every bus, so probe all 256 flat.
+    // x86_64: legacy config space reaches every bus, so probe all 256 flat; with a single root bus only those a bridge leads
+    // to (see `init_root_buses`), in the same order. The firmware numbered the bridges, a bus behind one is always higher.
     // aarch64: only the ECAM slices that were mapped exist; walk the tree from
     // bus 0 through PCI-to-PCI bridges (secondary bus numbers), numbering any
     // bridge firmware left unconfigured, up to the ECAM window's last bus.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for bus in 0..=255u8 { scan_bus(&mut c, bus, false); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let one = single_root();
+        for bus in 0..=255u8 {
+            if !one || bus == 0 || c.behind[bus as usize] { scan_bus(&mut c, bus, one); }
+        }
+        if one {
+            serial_line(format_args!("[PCI] one root bus: scanned {} of 256 buses (pci.scan=flat: all)", c.visited.iter().filter(|v| **v).count()));
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     scan_bus(&mut c, 0, true);
 
@@ -381,11 +324,49 @@ static PCI_MAX_BUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 /// See [`PCI_MAX_BUS`].
 pub fn set_max_bus(bus: u8) { PCI_MAX_BUS.store(bus, core::sync::atomic::Ordering::Relaxed); }
 
+/// x86_64 virtual machine whose ACPI tables have no `_BBN` object: bus 0 is the only PCI root bus.
+#[cfg(target_arch = "x86_64")]
+static SINGLE_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Is bus 0 the only root bus, so that a bus no bridge leads to need not be probed? False when that is not known.
+#[cfg(target_arch = "x86_64")]
+pub fn single_root() -> bool { SINGLE_ROOT.load(core::sync::atomic::Ordering::Relaxed) }
+
+/// Find out whether bus 0 is the only PCI root bus, before the first walk over the buses. Every probe of an empty slot is
+/// two VM exits in a virtual machine, about 16000 for all 256 buses. ACPI wants a `_BBN` for every other root bus (ACPI 6.5
+/// section 6.5.5; QEMU's expander bridges have it). A root bus without one, or with one only in a table that AML loads
+/// later, is not seen here: `flat` (boot option `pci.scan=flat`) keeps the probe of all buses, as on bare metal. No
+/// allocation.
+#[cfg(target_arch = "x86_64")]
+pub fn init_root_buses(rsdp_phys: u64, hhdm: u64, flat: bool) {
+    if flat || core::arch::x86_64::__cpuid(1).ecx & (1 << 31) == 0 { return; }
+    let mut bbn = false;
+    // SAFETY: the ACPI tables are readable through the HHDM.
+    let all = unsafe { boot::acpi::for_each_aml_table(rsdp_phys, hhdm, &mut |aml| bbn |= boot::acpi::aml_names(aml, b"_BBN")) };
+    // A table that was left out may have one: not known.
+    SINGLE_ROOT.store(all && !bbn, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bus behind the PCI-to-PCI bridge `bus:dev.func`, as the firmware numbered it. None: not a bridge, or not numbered.
+#[cfg(target_arch = "x86_64")]
+pub fn bus_behind(bus: u8, dev: u8, func: u8) -> Option<u8> {
+    // SAFETY: config space reads through the ports.
+    unsafe {
+        if pci_read_config_8(bus, dev, func, 0x0E) & 0x7f != 1 { return None; }
+        let r = pci_read_config(bus, dev, func, 0x18);
+        let (sec, sub) = ((r >> 8) as u8, (r >> 16) as u8);
+        (sec > bus && sub >= sec).then_some(sec)
+    }
+}
+
 struct ScanCtx {
     devices: Vec<PciDevice>,
     #[cfg(target_arch = "aarch64")]
     mmio_next: usize,
     visited: [bool; 256],
+    /// Buses that a bridge seen so far leads to.
+    #[cfg(target_arch = "x86_64")]
+    behind: [bool; 256],
     /// Highest bus number reached so far (for numbering new bridges).
     last_bus: u8,
 }
@@ -405,10 +386,17 @@ fn scan_bus(c: &mut ScanCtx, bus: u8, recurse: bool) {
     }
 }
 
+/// Note the bus behind a bridge; `scan` comes to it later. One the firmware left without a number has nothing behind it.
+#[cfg(target_arch = "x86_64")]
+fn scan_bridge(c: &mut ScanCtx, bus: u8, dev: u8, func: u8) {
+    if let Some(b) = bus_behind(bus, dev, func) { c.behind[b as usize] = true; }
+}
+
 /// Walk the bus behind a PCI-to-PCI bridge. A bridge whose secondary bus is
 /// unset (no firmware) is numbered here: secondary = next free bus,
 /// subordinate = the last bus found below it; on that path its memory window
 /// is also set to cover the BARs assigned to the devices behind it.
+#[cfg(not(target_arch = "x86_64"))]
 fn scan_bridge(c: &mut ScanCtx, bus: u8, dev: u8, func: u8) {
     let max = PCI_MAX_BUS.load(core::sync::atomic::Ordering::Relaxed);
     let busreg = unsafe { pci_read_config(bus, dev, func, 0x18) };
@@ -607,9 +595,11 @@ pub fn find_by_class(class: u8, subclass: u8, prog_if: u8) -> Vec<PciDevice> {
 // ECAM with a legacy fallback, capability walkers, BAR sizing, command bits.
 // ════════════════════════════════════════════════════════════════════════════
 
-/// Serialises legacy 0xCF8/0xCFC accesses made through [`PciFunction`]: the
-/// address/data pair is two port writes and must not interleave across CPUs.
-/// IRQ-safe (an interrupt handler may read config space).
+/// Serialises legacy 0xCF8/0xCFC accesses: the address/data pair is two port
+/// accesses and must not interleave across CPUs, or with an interrupt handler
+/// that reads config space (the lock masks interrupts). Every user of the
+/// ports goes through [`PciFunction::legacy`], except the last step of a
+/// kexec, which runs alone (kexec/devreset.rs).
 #[cfg(target_arch = "x86_64")]
 static LEGACY_CFG: sched::ksync::KSpinLock<()> = sched::ksync::KSpinLock::new(());
 
@@ -754,15 +744,16 @@ impl PciFunction {
             | ((self.func as u32) << 8) | (off as u32 & 0xFC);
         let port = 0xCFCu16 + (off & 3);
         let _g = LEGACY_CFG.lock();
+        // No `nomem`: the compiler must keep the port accesses between lock and unlock.
         unsafe {
-            core::arch::asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") addr, options(nomem, nostack));
+            core::arch::asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") addr, options(nostack));
             match (size, write) {
-                (1, None) => { let v: u8; core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)); v as u32 }
-                (2, None) => { let v: u16; core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack)); v as u32 }
-                (_, None) => { let v: u32; core::arch::asm!("in eax, dx", out("eax") v, in("dx") 0xCFCu16, options(nomem, nostack)); v }
-                (1, Some(w)) => { core::arch::asm!("out dx, al", in("dx") port, in("al") w as u8, options(nomem, nostack)); 0 }
-                (2, Some(w)) => { core::arch::asm!("out dx, ax", in("dx") port, in("ax") w as u16, options(nomem, nostack)); 0 }
-                (_, Some(w)) => { core::arch::asm!("out dx, eax", in("dx") 0xCFCu16, in("eax") w, options(nomem, nostack)); 0 }
+                (1, None) => { let v: u8; core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nostack)); v as u32 }
+                (2, None) => { let v: u16; core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nostack)); v as u32 }
+                (_, None) => { let v: u32; core::arch::asm!("in eax, dx", out("eax") v, in("dx") 0xCFCu16, options(nostack)); v }
+                (1, Some(w)) => { core::arch::asm!("out dx, al", in("dx") port, in("al") w as u8, options(nostack)); 0 }
+                (2, Some(w)) => { core::arch::asm!("out dx, ax", in("dx") port, in("ax") w as u16, options(nostack)); 0 }
+                (_, Some(w)) => { core::arch::asm!("out dx, eax", in("dx") 0xCFCu16, in("eax") w, options(nostack)); 0 }
             }
         }
     }
@@ -770,8 +761,9 @@ impl PciFunction {
     fn access(&self, off: u16, size: u8, write: Option<u32>) -> u32 {
         let ones = match size { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
         if off >= 0x1000 || (off as u32) % size as u32 != 0 { return ones; }
-        // x86_64: legacy for the first 256 bytes (always present; the path
-        // every existing driver uses), ECAM above. aarch64: ECAM always.
+        // x86_64: legacy for the first 256 bytes, ECAM above, as Linux
+        // (`raw_pci_read`). Not ECAM for both: sizing a BAR moves it for a
+        // moment, and it can then cover the ECAM window. aarch64: ECAM always.
         #[cfg(target_arch = "x86_64")]
         if off < 0x100 && self.segment == 0 { return self.legacy(off, size, write); }
         #[cfg(target_arch = "aarch64")]

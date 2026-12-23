@@ -42,6 +42,63 @@ impl VmArch {
 #[derive(Default)]
 pub struct RunState { pub total_exits: u64, pub st: Option<Box<XState>> }
 
+/// The lock of [`RunState`]. It sleeps, like Linux's `vcpu->mutex`, and does not count as a held spin lock: KVM_RUN keeps it
+/// while the guest runs. Its users are inside `Finish`, so a killed holder still drops the guard.
+///
+/// Not fair: a waiter polls every millisecond, and a thread that calls KVM_RUN in a loop can take the lock again each time
+/// before it looks. Linux's mutex would hand it over. A VMM uses a vCPU from its own thread, and one that wants the state
+/// from another one kicks that thread out of KVM_RUN first, so nothing is queued here.
+pub struct RunLock {
+    held: AtomicBool,
+    /// Waiters with a signal: KVM_RUN returns -EINTR and stays out until they had their turn.
+    leave: AtomicU32,
+    v: core::cell::UnsafeCell<RunState>,
+}
+unsafe impl Sync for RunLock where RunState: Send {}
+pub struct RunGuard<'a>(&'a RunLock, core::marker::PhantomData<*mut ()>);
+impl RunLock {
+    pub fn new(v: RunState) -> Self { RunLock { held: AtomicBool::new(false), leave: AtomicU32::new(0), v: core::cell::UnsafeCell::new(v) } }
+    fn try_lock(&self) -> Option<RunGuard<'_>> {
+        self.held.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| RunGuard(self, core::marker::PhantomData))
+    }
+    fn nap() {
+        kenv::block_on_poll_prepare_masked(kenv::monotonic_ns() + 1_000_000, 0);
+        kenv::block_on_poll_commit();
+    }
+    /// For the state ioctls: like Linux `mutex_lock_killable`, -EINTR only when the process is dying, since a VMM does not
+    /// expect EINTR from KVM_GET_REGS. Any other signal has to wait for the end of the ioctl, and a SIGSTOP that only this
+    /// thread has got stops the group (and so ends the holder's KVM_RUN) only when this thread takes it on its way to user
+    /// space. So the waiter then asks the holder to leave: `kick` gets it out of the guest or its sleep.
+    pub fn lock(&self, kick: impl Fn()) -> Result<RunGuard<'_>, isize> {
+        let mut asked = false;
+        let r = loop {
+            if let Some(g) = self.try_lock() { break Ok(g); }
+            if kenv::fatal_signal_pending() { break Err(-state::EINTR); }
+            if !asked && kenv::signal_pending() {
+                asked = true;
+                self.leave.fetch_add(1, Ordering::SeqCst); // before the kick, see `asked_to_leave`
+                kick();
+            }
+            Self::nap();
+        };
+        if asked { self.leave.fetch_sub(1, Ordering::SeqCst); }
+        r
+    }
+    /// For KVM_RUN, which may return -EINTR for every signal and for a group stop.
+    pub fn lock_for_run(&self) -> Result<RunGuard<'_>, isize> {
+        loop {
+            if !self.asked_to_leave() { if let Some(g) = self.try_lock() { return Ok(g); } }
+            if kenv::signal_pending() { return Err(-state::EINTR); }
+            Self::nap();
+        }
+    }
+    /// The run loop checks this wherever it checks for a signal, also after `in_guest` is set.
+    pub fn asked_to_leave(&self) -> bool { self.leave.load(Ordering::SeqCst) != 0 }
+}
+impl core::ops::Deref for RunGuard<'_> { type Target = RunState; fn deref(&self) -> &RunState { unsafe { &*self.0.v.get() } } }
+impl core::ops::DerefMut for RunGuard<'_> { fn deref_mut(&mut self) -> &mut RunState { unsafe { &mut *self.0.v.get() } } }
+impl Drop for RunGuard<'_> { fn drop(&mut self) { self.0.held.store(false, Ordering::Release); } }
+
 pub(super) const HAS_VM: bool = true;
 
 /// Boot report of the SVM probe (arch_x86_64::svm ran on every CPU already): the parsed capabilities of
@@ -94,6 +151,7 @@ pub(super) fn ipa_max_bits() -> u32 { 48 }
 pub(super) fn mmap_size() -> usize { 8192 }
 pub const CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 pub const CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
+pub const CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
 /// KVM_CHECK_EXTENSION on x86 (svm-A.md 2.1 "Caps nonzero in M1"); everything not listed answers 0.
 pub(super) fn check_extension(c: u32) -> Option<i32> {
     use uapi::*;
@@ -120,6 +178,8 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         // LeandrOS private, read-only: 1 = IBPB on every exit (kvm.srso=ibpb_exit), 0 = off; and the exit-IBPB count (low 31 bits).
         CAP_LEANDROS_SRSO => kenv::x86::ibpb_exit() as i32,
         CAP_LEANDROS_IBPB_EXITS => (kenv::x86::ibpb_exit_count() & 0x7fff_ffff) as i32,
+        // Private too: VMs of all users that exist now, for the leak tests; 0 for everybody but root.
+        CAP_LEANDROS_VMS => if kenv::host_admin() { super::vm::NVMS.load(Ordering::Acquire) as i32 } else { 0 },
         _ => 0,
     })
 }

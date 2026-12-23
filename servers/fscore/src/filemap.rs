@@ -115,6 +115,8 @@ pub trait PageStore: Sync {
         out[..v.len()].copy_from_slice(&v);
         v.len()
     }
+    /// Is a file with a key in `[lo, hi]` mapped shared and writable by any process? (going read-only is EBUSY then)
+    fn mapped_writable(&self, _lo: u64, _hi: u64) -> bool { false }
     /// A write-back pass begins: a number above every earlier one. Files that become dirty from now on are not the
     /// pass's: [`take_dirty_from`](Self::take_dirty_from) leaves them out.
     fn wb_epoch(&self) -> u64;
@@ -320,9 +322,12 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
         else if fault || fm.aops.ra_fault_sizing() { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
         else { st.ra_window_read(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
+    // From before the pages are marked busy until they are published or given up: others wait for them without a limit.
+    st.critical(true);
     let (token, n) = match st.begin_fill(key, pg, want) {
         Some(t) => t,
         None => {
+            st.critical(false);
             // Past the cache's known EOF (one of the two sizes is stale) or busy/present: the caller settles the size.
             return match st.file_size(key) {
                 Some(cs) if pg * PAGE >= cs && pg * PAGE < size => Err(FillErr::Resize),
@@ -331,10 +336,9 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
         }
     };
     let (base, got_pages) = st.alloc_run(n);
-    if got_pages == 0 { st.abort_fill(key, token, pg, n); return Err(FillErr::NoRoom); }
+    if got_pages == 0 { st.abort_fill(key, token, pg, n); st.critical(false); return Err(FillErr::NoRoom); }
     if got_pages < n { st.abort_fill(key, token, pg + got_pages as u64, n - got_pages); }
     let n = got_pages;
-    st.critical(true);
     let ptr = st.page_ptr(base);
     // SAFETY: the run is `n` contiguous frames we own until published or freed.
     let buf = unsafe { core::slice::from_raw_parts_mut(ptr, n * PG) };
@@ -554,10 +558,10 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     let st = fm.store;
     // A write cannot be served uncached: it uses the fault policy (only a real shortage refuses).
     if !st.make_room(1, true) { return Err(FillErr::NoRoom); }
-    let (token, _) = st.begin_fill(key, pg, 1).ok_or(FillErr::Retry)?;
+    st.critical(true); // as in `fill`
+    let Some((token, _)) = st.begin_fill(key, pg, 1) else { st.critical(false); return Err(FillErr::Retry) };
     let (base, got_pages) = st.alloc_run(1);
-    if got_pages == 0 { st.abort_fill(key, token, pg, 1); return Err(FillErr::NoRoom); }
-    st.critical(true);
+    if got_pages == 0 { st.abort_fill(key, token, pg, 1); st.critical(false); return Err(FillErr::NoRoom); }
     let ptr = st.page_ptr(base);
     let buf = unsafe { core::slice::from_raw_parts_mut(ptr, PG) };
     let got = if mode == Mode::Zero { Ok(0) } else { fm.aops.read_run(ino, pg * PAGE, buf) };

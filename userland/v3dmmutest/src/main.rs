@@ -10,7 +10,9 @@
 //!   4 ALTERNATE   N legitimate A/B jobs, each CRC-checked (PT switch correctness under load)
 //!   5 SHARING     B exports its BO over PRIME, A imports it: A's store lands
 //!   6 FREE        both handles closed: a later store to the old VA faults
-//!   7 CSD         (--csd) SUBMIT_CSD with a shader inside B's BO from A: EINVAL
+//!   7 TFU_MIPS    a mipmap job (WebGL generateMipmap): a one-colour 256x256 image and its 8 levels;
+//!                 the levels land below level 0, nothing outside the chain is written
+//!   8 CSD         (--csd) SUBMIT_CSD with a shader inside B's BO from A: EINVAL
 //!
 //! Prints "<name>: PASS|FAIL|SKIP"; exit code = failures. Options: --csd, --n N (alternate jobs, default 10000), --faults N (faulting repeats, default 20).
 #![no_std]
@@ -43,6 +45,7 @@ const IOCTL_V3D_CREATE_BO: c_ulong = 0xC0106442;
 const IOCTL_V3D_MMAP_BO: c_ulong = 0xC0106443;
 const IOCTL_V3D_GET_PARAM: c_ulong = 0xC0106444;
 const IOCTL_V3D_GET_BO_OFFSET: c_ulong = 0xC0086445;
+const IOCTL_V3D_SUBMIT_TFU: c_ulong = 0x40586446;
 const IOCTL_V3D_SUBMIT_CSD: c_ulong = 0x40586447;
 const IOCTL_PRIME_HANDLE_TO_FD: c_ulong = 0xC00C642D;
 const IOCTL_PRIME_FD_TO_HANDLE: c_ulong = 0xC00C642E;
@@ -85,6 +88,13 @@ struct SubmitCsd {
     cfg: [u32; 7], coef: [u32; 4], pad0: u32, bo_handles: u64, bo_handle_count: u32, in_sync: u32,
     out_sync: u32, perfmon_id: u32, extensions: u64, flags: u32, pad1: u32,
 }
+
+#[repr(C)] #[derive(Default, Clone, Copy)]
+struct SubmitTfu {
+    icfg: u32, iia: u32, iis: u32, ica: u32, iua: u32, ioa: u32, ios: u32, coef: [u32; 4],
+    bo_handles: [u32; 4], in_sync: u32, out_sync: u32, flags: u32, extensions: u64, ioc: u32, pad: u32,
+}
+const _: () = assert!(core::mem::size_of::<SubmitTfu>() == 88);
 
 #[derive(Clone, Copy)]
 struct Bo { handle: u32, va: u32, map: *mut u8, size: usize }
@@ -197,6 +207,52 @@ unsafe fn run_cl(fd: c_int, cl: &Bo, handles: &[u32]) -> i32 {
 
 unsafe fn image_ok(bo: &Bo) -> bool { count_ne(bo, IMG_OFF, (STRIDE * H) as usize, CLEAR_COLOR) == 0 }
 
+/// generateMipmap as Mesa submits it: raster RGBA8 source -> UIF level 0 at IOA, levels 1..=8 below
+/// it. The image has one colour, so every level has it too, whatever the filter does.
+unsafe fn tfu_mips(fd: c_int) -> bool {
+    const COLOR: u32 = 0xFF33_6699;
+    const GUARD: u32 = 0x0BAD_F00D;
+    const DST: usize = 1 << 20;
+    const LEVEL0: usize = 512 << 10;
+    let img = (TFU_MIP_DIM * TFU_MIP_DIM * 4) as usize;
+    let (src, dst) = match (create_bo(fd, img), create_bo(fd, DST)) { (Some(a), Some(b)) => (a, b), _ => return false };
+    fill(&src, COLOR);
+    fill(&dst, GUARD);
+    let mut t = SubmitTfu::default();
+    t.icfg = 4 << 16; // RGBA8, raster input
+    t.iia = src.va;
+    t.iis = TFU_MIP_DIM;
+    t.ioa = dst.va + LEVEL0 as u32;
+    t.ios = TFU_MIP_DIM << 16 | TFU_MIP_DIM;
+    t.ioc = TFU_MIP_LEVELS << 4 | 6 << 12 | (TFU_MIP_DIM / 8) << 16; // UIF, 8-row blocks per column
+    t.bo_handles = [dst.handle, src.handle, 0, 0];
+    let mut r = 0;
+    if ioctl(fd, IOCTL_V3D_SUBMIT_TFU, &mut t as *mut _) != 0 { r = errno(); }
+    if r == 0 {
+        let mut w = WaitBo { handle: dst.handle, pad: 0, timeout_ns: 5_000_000_000 };
+        if ioctl(fd, IOCTL_V3D_WAIT_BO, &mut w as *mut _) != 0 { r = errno(); }
+    }
+    let below = TFU_MIP_BELOW as usize;
+    let before = count_ne(&dst, 0, LEVEL0 - below, GUARD);
+    let after = count_ne(&dst, LEVEL0 + img, DST - LEVEL0 - img, GUARD);
+    let level0 = count_ne(&dst, LEVEL0, img, COLOR);
+    let (not_color, not_guard) = (count_ne(&dst, LEVEL0 - below, below, COLOR), count_ne(&dst, LEVEL0 - below, below, GUARD));
+    // Padding may stay as it was or take the colour, but nothing else; every texel is there.
+    let colored = below / 4 - not_color;
+    let mut texels = 0;
+    for l in 1..=TFU_MIP_LEVELS { let d = (TFU_MIP_DIM >> l) as usize; texels += d * d; }
+    note(b"  tfu mips: errno=", r as u64);
+    note(b"  tfu mips: words outside the chain=", (before + after) as u64);
+    note(b"  tfu mips: wrong words in level 0=", level0 as u64);
+    note(b"  tfu mips: coloured words below=", colored as u64);
+    for b in [&src, &dst] {
+        munmap(b.map as *mut c_void, b.size);
+        let mut gc = [b.handle, 0u32];
+        ioctl(fd, IOCTL_GEM_CLOSE, gc.as_mut_ptr());
+    }
+    r == 0 && before + after + level0 == 0 && colored >= texels && colored == not_guard
+}
+
 unsafe fn arg_val(argc: isize, argv: *mut *mut u8, name: &[u8]) -> Option<u64> {
     let mut i = 1;
     while i < argc {
@@ -233,17 +289,12 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         note(b"switch_fail=", param(fd_a, 20).unwrap_or(0));
         note(b"ctx_live=", param(fd_a, 21).unwrap_or(0));
         note(b"resets=", param(fd_a, 15).unwrap_or(0));
+        note(b"dep_timeouts=", param(fd_a, 22).unwrap_or(0));
+        note(b"overtakes=", param(fd_a, 23).unwrap_or(0));
         return 0;
     }
     if param(fd_a, PARAM_SUPPORTS_CSD) != Some(1) {
         skip(b"V3DMMU (no real V3D hardware)");
-        return 0;
-    }
-    if arg_val(argc, argv, b"--stats").is_some() {
-        note(b"faults=", param(fd_a, 17).unwrap_or(0));
-        note(b"switches=", param(fd_a, 19).unwrap_or(0));
-        note(b"switch_fail=", param(fd_a, 20).unwrap_or(0));
-        note(b"live_ctx=", param(fd_a, 21).unwrap_or(0));
         return 0;
     }
     let fault_ctr = faults(fd_a).is_some();
@@ -344,7 +395,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let mut j = 0;
         while good && j < (STRIDE * H) as usize / 4 { if img.add(j).read_volatile() != CLEAR_COLOR { good = false; } j += 61; }
         if good && k % 64 == 0 { good = image_ok(tgt); }
-        if !good { alt_ok = false; sw_bad += 1; if sw_bad > 5 { break; } }
+        if !good {
+            alt_ok = false;
+            if sw_bad == 0 {
+                note(b"  first bad job=", k);
+                note(b"  first bad job: result (0=ok, else errno)=", (r as i64).unsigned_abs());
+                note(b"  first bad job: gpu resets so far=", param(fd_a, 15).unwrap_or(0));
+            }
+            sw_bad += 1; if sw_bad > 5 { break; }
+        }
         k += 1;
     }
     note(b"  alternate jobs=", k);
@@ -391,7 +450,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !report(b"V3DMMU_PRIME_SHARED_STORE", shared_ok) { fails += 1; }
     }
 
-    // 7 CSD
+    // 7 TFU_MIPS
+    if !report(b"V3DMMU_TFU_MIPS", tfu_mips(fd_a)) { fails += 1; }
+
+    // 8 CSD
     if do_csd {
         let mut c = SubmitCsd::default();
         c.cfg[0] = 1 << 16; c.cfg[1] = 1 << 16; c.cfg[2] = 1 << 16;

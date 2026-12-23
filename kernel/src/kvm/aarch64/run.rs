@@ -14,12 +14,12 @@
 //! `Vcpu::boot` and kick.
 use super::*;
 use ::kvm::abi::exit::*;
-use ::kvm::esr::{self, Exit};
-use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_VF, HCR_VI, HCR_VSE};
+use ::kvm::esr::{self, DataAbort, Exit, FaultClass, InstAbort};
+use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_TVM, HCR_VF, HCR_VI, HCR_VSE};
 use ::kvm::psci::{self, CpuState, PsciOut, PsciVm};
 use ::kvm::sysreg::{self, TrapResult};
 use ::kvm::vgic::lr::{VgicHw, V2Codec, V3Codec, HCR_EN};
-use ::kvm::vgic::Version;
+use ::kvm::vgic::{ItsOps, Version};
 use kenv::a64::{self as vgic_hw, V2Hw, V3Hw};
 
 const EINTR: isize = 4;
@@ -37,6 +37,8 @@ pub struct RunState {
     wfi: bool,
     /// Inject a virtual SError on the next entry.
     vse: bool,
+    /// The guest's memory has to be cleaned from the caches from here on (`flush_guest_memory`) before the next entry.
+    flush: Option<(usize, u64)>,
     /// `device_irq_level` last given to userspace (kernel-irqchip=off).
     last_dev_level: u64,
     /// Timer lines last pushed into the in-kernel vGIC (PPI 27 / PPI 30).
@@ -162,13 +164,41 @@ fn vcpu_irq_pending(vm: &Vm, v: &Vcpu) -> bool {
     match vm.vgic.lock().as_ref() { Some(g) => g.pending(v.id as usize), None => false }
 }
 
+/// Clean and invalidate every page of the guest's memory slots that stage 2 maps (Linux `stage2_flush_vm`), from `at` (slot,
+/// address) on. A page mapped later is cleaned when it is mapped. `Some` = a signal is waiting: go on from there before the
+/// guest runs again. It must not hold up a signal.
+fn flush_guest_memory(vm: &Vm, at: (usize, u64)) -> Option<(usize, u64)> {
+    let mut pas = [0u64; 64];
+    for i in at.0..KVM_NR_MEMSLOTS as usize {
+        let Some(s) = vm.slots.lock().get(i) else { continue };
+        let (mut ipa, end) = (if i == at.0 { at.1.max(s.gpa) } else { s.gpa }, s.gpa + s.size);
+        while ipa < end {
+            let (n, next) = vm.s2.lock().leaves(ipa, end, &mut pas);
+            // Outside the lock: a page that is unmapped and freed meanwhile is still ordinary memory, cleaning it is harmless.
+            for &pa in &pas[..n] { clean_to_poc(pa as usize); }
+            ipa = next;
+            kenv::preempt_check();
+            if kenv::signal_pending() { return Some((i, ipa)); }
+        }
+    }
+    None
+}
+
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isize {
     loop {
         kenv::preempt_check();
-        if unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal() {
+        if unsafe { (*run).immediate_exit } != 0 || kenv::signal_pending() {
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
         }
+        let flush = v.run.lock().flush;
+        if let Some(at) = flush {
+            let rest = flush_guest_memory(vm, at);
+            v.run.lock().flush = rest;
+            continue;
+        }
+        // The guest queued more ITS commands than one pass runs, or switched LPIs on: go on with it.
+        if vm.arch.its_more.load(Ordering::Relaxed) && its_pass(vm, v) { continue; }
         // Dirty ring at its soft limit: userspace must harvest and KVM_RESET_DIRTY_RINGS (Linux
         // kvm_dirty_ring_check_request; it stays requested while the ring is still soft full).
         if v.ring.as_ref().map_or(false, |r| r.soft_full()) {
@@ -244,7 +274,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             | if lines & vcpu::IRQ_PENDING != 0 { HCR_VI } else { 0 }
             | if lines & vcpu::FIQ_PENDING != 0 { HCR_VF } else { 0 }
             | if vse { HCR_VSE } else { 0 }
-            | if hw.mte.en != 0 { HCR_ATA } else { 0 };
+            | if hw.mte.en != 0 { HCR_ATA } else { 0 }
+            | hw.hcr & HCR_TVM; // `sysreg::trap` sets and clears it
         let forced = vt;
         // Run on a stack copy: `v.arch` is a spin lock and handle_exit can sleep
         // (stage-2 fault -> prefault_user_page) or yield, so it is not held across
@@ -256,6 +287,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         // preemption cannot move the vCPU between the load and the entry. An abort
         // below still runs timer::save and vgic_leave, which undo both loads.
         let flags = kenv::irq_save();
+        vm.vcpu_ran_here(v.id, vttbr);
         vgic_enter(vm, v, hw);
         super::timer::load(hw, forced);
         v.guest_cpu.store(unsafe { kenv::cpu_id() }, Ordering::Relaxed);
@@ -266,7 +298,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         core::sync::atomic::fence(Ordering::SeqCst);
         let abort = v.req.load(Ordering::SeqCst) != 0
             || unsafe { (*run).immediate_exit } != 0
-            || kenv::has_deliverable_signal();
+            || kenv::signal_pending();
         let raw = if abort { None } else { Some(unsafe { kenv::a64::enter(hw) }) };
         vm.vmid_exit(vmid);
         // A virtual SError stays pending until the guest takes it (hardware clears HCR.VSE
@@ -292,6 +324,18 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             Flow::User(r) => return r,
         }
     }
+}
+
+/// One pass over the ITS command queue on behalf of the run loop. False = another thread is at it: run the guest
+/// meanwhile, it sees the progress in GITS_CREADR (as on Linux, where only the writer of GITS_CWRITER waits).
+fn its_pass(vm: &Vm, v: &Vcpu) -> bool {
+    let Some(_its) = vm.arch.its_lock.try_lock() else { return false };
+    let Some(mut cell) = super::vgicdev::VmVgic::new(vm) else { return false };
+    let mut mem = super::vgicdev::VmMem::new(vm, Some(v));
+    cell.lpi_pending_sync(&mut mem);
+    cell.its_step(&mut mem);
+    super::kick::kick_mask(vm, cell.finish() & !(1u64 << v.id));
+    true
 }
 
 /// Publish the run loop's working copy of the vCPU state back into `Vcpu::arch`.
@@ -450,8 +494,16 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             }
             match sysreg::trap(hw, esr::iss(raw.esr)) {
                 TrapResult::Handled => {}
+                TrapResult::FlushMemory => v.run.lock().flush = Some((0, 0)),
                 TrapResult::Undef => inject_undef(hw),
             }
+            Flow::Resume
+        }
+        Exit::DataAbort(DataAbort { dfsc: fsc, .. }) | Exit::InstAbort(InstAbort { ifsc: fsc, .. })
+            if esr::fault_class(fsc) != FaultClass::Stage2 => {
+            // Linux kvm_handle_guest_abort: an external abort belongs to the guest, other causes end the run.
+            if esr::fault_class(fsc) == FaultClass::Unsupported { return internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, raw.hpfar]); }
+            if esr::ec(raw.esr) == esr::EC_IABT_LOW { inject_pabt(hw, raw.far) } else { inject_dabt(hw, raw.far) }
             Flow::Resume
         }
         Exit::DataAbort(da) => {
@@ -472,12 +524,21 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
                 advance(hw, raw.esr);
                 return Flow::Resume;
             }
-            let vg = {
-                let mut guard = vm.vgic.lock();
-                match guard.as_mut() {
-                    Some(g) => if g.mmio_mem(v.id as usize, da.ipa, len, da.write, &mut val, &mut super::vgicdev::VmMem(vm, Some(v))) { Some(g.take_kicks()) } else { None },
-                    None => None,
-                }
+            // A write to the ITS reads its command queue and tables, which can sleep: under the ITS lock, the vGIC lock only
+            // in between. A signal ends the wait for it; the guest then executes the instruction again.
+            let its = da.write && vm.vgic.lock().as_ref().map_or(false, |g| g.its_frame(da.ipa));
+            let vg = if its {
+                let Some(_its) = vm.arch.its_lock.lock_intr() else { return Flow::Resume };
+                super::vgicdev::VmVgic::new(vm).map(|mut cell| {
+                    cell.its_mmio_write(da.ipa, len, val, &mut super::vgicdev::VmMem::new(vm, Some(v)));
+                    cell.finish()
+                })
+            } else {
+                vm.vgic.lock().as_mut().and_then(|g| {
+                    if !g.mmio_state(v.id as usize, da.ipa, len, da.write, &mut val) { return None; }
+                    if g.its_work() { vm.arch.its_more.store(true, Ordering::Relaxed); }
+                    Some(g.take_kicks())
+                })
             };
             if let Some(k) = vg {
                 if !da.write { ::kvm::mmio::finish_read(hw, da.srt, da.sse, da.sf, da.sas, val); }
@@ -505,7 +566,9 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             // No memslot (or MMIO/read-only slot): the guest took a fetch from non-memory.
             Err(_) => { inject_pabt(hw, raw.far); Flow::Resume }
         },
-        Exit::Unknown { ec, iss } => internal_error(run, KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, &[ec as u64, iss as u64, raw.esr]),
+        // SVE, SME, PAuth, LD64B, ...: features the ID registers hide. Linux kvm_handle_unknown_ec: UNDEFINED in the
+        // guest.
+        Exit::Unknown { .. } => { inject_undef(hw); Flow::Resume }
     }
 }
 

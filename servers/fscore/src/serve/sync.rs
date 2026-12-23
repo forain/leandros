@@ -144,7 +144,16 @@ impl Serve {
         self.fs.finish()
     }
 
-    /// Remount read-only: EBUSY with a file open for writing, else written back and finished like
+    /// Can a store through a mapping still reach a file of this mount?
+    fn mapped_writable(&self, store: &dyn PageStore) -> bool {
+        let Some(sb) = self.sb_id() else { return false }; // no page-cache keys, no file mappings
+        match (crate::fast::key_of(SbId(sb), 0), crate::fast::key_of(SbId(sb), (1u64 << 40) - 1)) {
+            (Some(lo), Some(hi)) => store.mapped_writable(lo, hi),
+            _ => false,
+        }
+    }
+
+    /// Remount read-only: EBUSY with a file open for writing or mapped shared and writable, else written back and finished like
     /// [`finalize_with`](Self::finalize_with). Mutations stop before the write-back (nothing may follow the server's `finish`);
     /// on an error the mount is read-write again.
     pub fn prepare_ro_with(&self, store: &dyn PageStore) -> R<()> {
@@ -152,7 +161,7 @@ impl Serve {
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
         // Writers are counted after the drain: an open for writing that passed the read-only check is in the table by then.
-        let r = self.drain(store, true).and_then(|_| if self.open_writers() != 0 { Err(EBUSY) } else { self.sync_all_with(store, true, true) }).and_then(|_| self.fs.finish());
+        let r = self.drain(store, true).and_then(|_| if self.open_writers() != 0 || self.mapped_writable(store) { Err(EBUSY) } else { self.sync_all_with(store, true, true) }).and_then(|_| self.fs.finish());
         if r.is_err() { self.set_ro(false); }
         r
     }

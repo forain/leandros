@@ -340,6 +340,18 @@ pub mod mm {
         /// Free a block that mmap pins may still hold; true when some page was still held.
         pub fn free_block_pinned(phys: usize, order: usize) -> bool { unsafe { sys::kapi_page_free_pinned(phys as u64, order as u32) } }
     }
+
+    /// Pages of GPU buffer objects, charged to the calling user until they are free again.
+    pub mod gpu_pages {
+        use super::*;
+        /// A zeroed block of `2^order` pages; `None`: no memory, or the user is at the limit.
+        pub fn alloc(order: usize) -> Option<usize> {
+            match unsafe { sys::kapi_gpu_pages_alloc(order as u32) } { 0 => None, p => Some(p as usize) }
+        }
+        /// Charge pages from another allocator; false: the user is at the limit.
+        pub fn charge(phys: usize, pages: usize) -> bool { unsafe { sys::kapi_gpu_pages_charge(phys as u64, pages) } }
+        pub fn zero(phys: usize, len: usize) { unsafe { sys::kapi_gpu_pages_zero(phys as u64, len) } }
+    }
 }
 
 /// The kernel's `kdiag` (clock and bounded busy-wait) for driver sources that name `crate::kdiag`.
@@ -746,6 +758,8 @@ pub mod drm {
         unsafe { sys::kapi_kms_set_panel_edid(edid.as_ptr(), edid.len(), timing.map_or(core::ptr::null(), |t| t.as_ptr())) }
     }
     pub fn hotplug(minor: u8) { unsafe { sys::kapi_drm_hotplug(minor) } }
+    /// `link-status` of extra connector `idx` goes BAD.
+    pub fn link_bad(idx: u32) { unsafe { sys::kapi_drm_link_bad(idx) } }
     pub fn any_master() -> bool { unsafe { sys::kapi_drm_any_master() } }
     pub fn ext_present_stats() -> [u64; 3] { let mut o = [0u64; 3]; unsafe { sys::kapi_ext_present_stats(o.as_mut_ptr()) }; o }
     pub fn tmpfs_census() -> Option<[u64; 9]> { let mut o = [0u64; 9]; if unsafe { sys::kapi_tmpfs_census(o.as_mut_ptr()) } { Some(o) } else { None } }

@@ -10,3 +10,6 @@ publish = false
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+hevcparse = { path = "../../lib/hevcparse" }

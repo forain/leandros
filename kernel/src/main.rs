@@ -1937,8 +1937,10 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
+    syscall::TMP_PRIVATE_LAZY.store(cmdline_knob("mm.tmplazy").map_or(false, |v| v != "0"), core::sync::atomic::Ordering::Relaxed);
     let faadapt = cmdline_knob("mm.faadapt").map_or(false, |v| v != "0");
     mm::vmm::set_fault_adapt(faadapt);
+    mm::vmm::set_fault_run(cmdline_knob("mm.farun").map_or(false, |v| v != "0"));
     serial_print_str(if faadapt { "[mm] fault-around: adaptive growth on\n" } else { "[mm] fault-around: adaptive growth off\n" });
     mm::pageref::REFAUDIT.store(cmdline_knob("mm.refaudit").map_or(false, |v| v != "0"), Ordering::Relaxed);
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
@@ -2012,6 +2014,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     #[cfg(target_arch = "x86_64")]
     unsafe { power::init_acpi((*core::ptr::addr_of!(BOOT_INFO)).rsdp_addr, hhdm_offset); }
     early_mark(9);
+    // Which PCI buses are worth a probe: before the first walk over them, the USB handoff.
+    #[cfg(target_arch = "x86_64")]
+    drivers::pci::init_root_buses(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).rsdp_addr }, hhdm_offset, cmdline_knob("pci.scan") == Some("flat"));
     // USB legacy (BIOS SMM) ownership of every xHCI/EHCI ends here, before
     // the i8042 probe, as Linux's PCI-fixup-time `quirk_usb_early_handoff`
     // does (`usb.early_handoff=0` defers it to the xHCI driver again).

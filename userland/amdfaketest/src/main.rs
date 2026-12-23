@@ -54,6 +54,12 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
     pub fn __errno_location() -> *mut c_int;
+    pub fn fork() -> c_int;
+    pub fn kill(pid: c_int, sig: c_int) -> c_int;
+    pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    pub fn usleep(us: u32) -> c_int;
+    pub fn clock_gettime(clk: c_int, ts: *mut i64) -> c_int;
+    pub fn _exit(code: c_int) -> !;
 }
 
 static mut VERBOSE: bool = false;
@@ -169,6 +175,64 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> usize {
     }
 }
 
+/// CLOCK_MONOTONIC in ms.
+fn now_ms() -> u64 { let mut t = [0i64; 2]; unsafe { clock_gettime(1, t.as_mut_ptr()) }; t[0] as u64 * 1000 + t[1] as u64 / 1_000_000 }
+
+/// `MemFree` of /proc/meminfo in KiB.
+fn mem_free_kb() -> u64 {
+    let mut b = [0u8; 4096];
+    let n = read_file(b"/proc/meminfo\0", &mut b);
+    let key = b"MemFree:";
+    let Some(at) = b[..n].windows(key.len()).position(|w| w == key) else { return 0 };
+    b[at + key.len()..n].iter().skip_while(|c| **c == b' ').take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (c - b'0') as u64)
+}
+
+/// A signal during GEM_CREATE: the memory and the accounting are the same afterwards.
+unsafe fn killed_in_gem_create(fd: c_int) {
+    // As large as this machine can give in one piece.
+    let mut size = 1u64 << 30;
+    while size >= 64 << 20 {
+        if let Ok(h) = gem_create(fd, size, AMDGPU_GEM_DOMAIN_GTT, 0) {
+            let mut bc = [h, 0u32];
+            let _ = io(fd, DRM_IOCTL_GEM_CLOSE, &mut bc);
+            break;
+        }
+        size >>= 1;
+    }
+    report(b"gem_create_large", size >= 64 << 20);
+    if size < 64 << 20 { return; }
+    note(b"large bo MiB", size >> 20);
+    let gtt = || info_t::<u64>(fd, AMDGPU_INFO_GTT_USAGE, [0; 4]).unwrap_or(0);
+    let (free0, gtt0) = (mem_free_kb(), gtt());
+    let mut ok = true;
+    for ms in [0u32, 1, 2, 4, 8, 16, 32, 64] {
+        let pid = fork();
+        if pid == 0 {
+            let f = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+            loop {
+                let Ok(h) = gem_create(f, size, AMDGPU_GEM_DOMAIN_GTT, 0) else { _exit(1) };
+                let mut bc = [h, 0u32];
+                let _ = io(f, DRM_IOCTL_GEM_CLOSE, &mut bc);
+            }
+        }
+        if pid < 0 { ok = false; break; }
+        usleep(5000 + ms * 1000);
+        kill(pid, 9);
+        let mut st = 0;
+        ok &= waitpid(pid, &mut st, 0) == pid && st & 0x7f == 9;
+    }
+    report(b"gem_create_killed_by_signal", ok);
+    // The last close may run a moment after the exit.
+    let mut lost = 0;
+    for _ in 0..50 {
+        lost = free0.saturating_sub(mem_free_kb());
+        if lost < size >> 11 && gtt() == gtt0 { break; }
+        usleep(20_000);
+    }
+    note(b"KiB of difference after 8 rounds", lost);
+    report(b"gem_create_killed_leaks_nothing", free0 != 0 && lost < size >> 11 && gtt() == gtt0);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     for i in 1..argc.max(1) as usize {
@@ -228,6 +292,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     let t1 = info_t::<u64>(fd, AMDGPU_INFO_TIMESTAMP, [0; 4]).unwrap_or(0);
     report(b"info_timestamp_monotonic", t0 != 0 && t1 >= t0);
     report(b"info_unknown_query_einval", info_t::<u32>(fd, 0x7f, [0; 4]) == Err(EINVAL));
+
+    killed_in_gem_create(fd);
 
     // ── contexts ─────────────────────────────────────────────────────────────
     let mut cx = [0u32; 4]; // drm_amdgpu_ctx_in: op, flags, ctx_id, priority
@@ -396,6 +462,43 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         let s = submit(fd, ctx, 0, VA1 + 0x5100, flt_bytes, AMDGPU_HW_IP_GFX, 0, 0);
         let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
         report(b"softcp_vm_fault_fence_efault", s == Ok(5) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 14));
+        // An SDMA job longer than the time limit ends after 10 s with -ETIME.
+        const VA2: u64 = 0xC000_0000;
+        let big = gem_create(fd, 8 << 20, AMDGPU_GEM_DOMAIN_GTT, 0).unwrap_or(0);
+        let mut bm = [big as u64, 0u64];
+        let bp = if big != 0 && va_op(fd, big, AMDGPU_VA_OP_MAP, VA2, 0, 8 << 20, RW_FLAGS).is_ok() && io(fd, IOCTL_GEM_MMAP, &mut bm).is_ok() {
+            mmap(core::ptr::null_mut(), 8 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bm[0] as i64) as *mut u32
+        } else { core::ptr::null_mut() };
+        let bok = !bp.is_null() && bp as usize != usize::MAX;
+        report(b"softcp_big_bo", bok);
+        if bok {
+            const FILLS: usize = 200_000; // of 4 MiB each, 5 dwords per packet: less than 4 MiB of IB
+            for i in 0..FILLS {
+                for (k, v) in [11u32, (VA2 + (4 << 20)) as u32, 0, i as u32, 0x3F_FFFF].iter().enumerate() { bp.add(i * 5 + k).write_volatile(*v); }
+            }
+            let s = submit(fd, ctx, 0, VA2, (FILLS * 20) as u32, AMDGPU_HW_IP_DMA, 0, 0);
+            let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_DMA, ip_instance: 0, ring: 0, ctx_id: ctx };
+            report(b"softcp_endless_fill_fence_etime", s == Ok(3) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 62));
+            // The same job from another process, a second one waiting behind it: a kill ends both at once.
+            let (mut pids, mut stt) = ([0; 2], 0);
+            let t0 = now_ms();
+            for (i, p) in pids.iter_mut().enumerate() {
+                *p = fork();
+                // The children share the open file, and with it the context and the mapping.
+                if *p == 0 { let _ = submit(fd, ctx, 0, VA2, (FILLS * 20) as u32, AMDGPU_HW_IP_DMA, 0, 0); _exit(0); }
+                usleep(300_000 * (2 - i as u32));
+            }
+            let mut killed = pids[0] > 0 && pids[1] > 0;
+            for &p in &[pids[1], pids[0]] {
+                if p > 0 { kill(p, 9); killed &= waitpid(p, &mut stt, 0) == p && stt & 0x7f == 9; }
+            }
+            let ms = now_ms() - t0;
+            note(b"kill of a running and a waiting submission, ms", ms);
+            report(b"cs_running_and_waiting_die_on_kill", killed && ms < 6000);
+            munmap(bp as *mut c_void, 8 << 20);
+        }
+        let mut bc = [big, 0u32];
+        let _ = io(fd, DRM_IOCTL_GEM_CLOSE, &mut bc);
         // The earlier fences are unaffected.
         let mut w = WaitCsIn { handle: 3, timeout: 0, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
         report(b"softcp_earlier_fence_still_ok", io(fd, IOCTL_WAIT_CS, &mut w).is_ok());

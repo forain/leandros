@@ -46,7 +46,7 @@ use super::{idump, ilog};
 
 // ── memory ───────────────────────────────────────────────────────────────────
 
-const LOW4G: usize = 1 << 32;
+pub(super) const LOW4G: usize = 1 << 32;
 
 /// Page-table pages from the buddy allocator, accessed through the HHDM.
 pub(super) struct KStore;
@@ -84,22 +84,41 @@ pub(super) fn order_for(size: u64) -> usize {
 }
 
 pub(super) fn alloc_bo(size: u64, ggtt: u64, g: &Gsm) -> Option<Bo> {
+    let mut b = alloc_pages(size)?;
+    map_bo(&mut b, ggtt, g);
+    Some(b)
+}
+
+/// Zeroed memory without a place in the global GTT (`ggtt` 0) until `map_bo`.
+pub(super) fn alloc_pages(size: u64) -> Option<Bo> {
     let order = order_for(size);
     let phys = crate::kenv::mm::buddy::alloc_below(order, LOW4G)? as u64;
     let va = crate::kenv::mm::phys_to_virt(phys as usize);
     unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096 << order); }
-    for i in 0..(size + 4095) / 4096 {
-        g.write(ggtt / 4096 + i, hw::ggtt_pte(phys + i * 4096));
-    }
-    Some(Bo { phys, size, ggtt, va })
+    Some(Bo { phys, size, ggtt: 0, va })
+}
+
+/// The caller invalidates the GGTT TLB before the GPU uses the object.
+pub(super) fn map_bo(b: &mut Bo, ggtt: u64, g: &Gsm) {
+    for i in 0..(b.size + 4095) / 4096 { g.write(ggtt / 4096 + i, hw::ggtt_pte(b.phys + i * 4096)); }
+    b.ggtt = ggtt;
+}
+
+/// Clear the GGTT PTEs of an object the GPU no longer uses. The caller invalidates the GGTT TLB.
+pub(super) fn unmap_bo(b: &mut Bo, g: &Gsm) {
+    for i in 0..(b.size + 4095) / 4096 { g.write(b.ggtt / 4096 + i, 0); }
+    b.ggtt = 0;
 }
 
 /// Unbind (GGTT PTEs cleared) and free a `alloc_bo` object. The caller
 /// invalidates the GGTT TLB and guarantees the GPU no longer uses it.
 pub(super) fn free_bo(b: &Bo, g: &Gsm) {
-    for i in 0..(b.size + 4095) / 4096 { g.write(b.ggtt / 4096 + i, 0); }
-    crate::kenv::mm::buddy::free(b.phys as usize, order_for(b.size));
+    unmap_bo(&mut { *b }, g);
+    free_pages(b);
 }
+
+/// Free an object that has no place in the global GTT.
+pub(super) fn free_pages(b: &Bo) { crate::kenv::mm::buddy::free(b.phys as usize, order_for(b.size)); }
 
 /// `enable_execlists` + `reset_csb_pointers` on the engine at `e`, with its
 /// status page `hwsp`. Shared by the G2 self-tests and the G3b core.

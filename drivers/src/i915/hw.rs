@@ -1443,6 +1443,42 @@ pub fn ctx_descriptor(lrca: u32, hw_id: u32, four_level: bool, force_restore: bo
     d | (lrca as u64 & 0xFFFF_F000) | (((hw_id & ((1 << ctx::DESC_ID_WIDTH) - 1)) as u64) << ctx::DESC_ID_SHIFT)
 }
 
+/// Which requests an engine has finished with, by its context status events.
+/// Every submission gets a context id of its own: an event that comes late then
+/// says that the image of an earlier request is saved, not that of this one.
+#[derive(Default)]
+pub struct IdleWatch { last: u32, running: Option<u32>, unsaved: Option<u32> }
+
+/// What an event says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Idle { No, Running, Earlier }
+
+impl IdleWatch {
+    /// The context id for the request that goes to the engine now. 0 and the
+    /// ids of the self-tests (`gt.rs`, below 0x100) are not used.
+    pub fn start(&mut self) -> u32 {
+        self.last = if self.last < 0x100 || self.last >= (1 << ctx::DESC_ID_WIDTH) - 1 { 0x100 } else { self.last + 1 };
+        self.running = Some(self.last);
+        self.last
+    }
+
+    /// The event `status` for context `id`.
+    pub fn event(&mut self, status: u32, id: u32) -> Idle {
+        if status & CSB_ACTIVE_IDLE == 0 { return Idle::No; }
+        if self.unsaved == Some(id) { self.unsaved = None; return Idle::Earlier; }
+        // With no earlier request open, it can only be this one.
+        if self.running.is_some() && (self.running == Some(id) || self.unsaved.is_none()) { return Idle::Running; }
+        Idle::No
+    }
+
+    /// The running request is over; `saved`: its event came. An earlier one is
+    /// saved in any case, for the engine has switched to this one.
+    pub fn end(&mut self, saved: bool) { self.unsaved = self.running.take().filter(|_| !saved); }
+
+    /// The engine was reset.
+    pub fn reset(&mut self) { self.running = None; self.unsaved = None; }
+}
+
 /// The four ELSP writes for a submission of `port0` (and optionally
 /// `port1`) on gen8/9: element 1 upper, lower, then element 0 upper, lower
 /// (the write of element 0's lower dword triggers the load).

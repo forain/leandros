@@ -25,4 +25,6 @@ pub struct KV3dOps {
     pub tick: extern "C" fn(),
     /// Task-context bounded wait for `fence`; false on timeout.
     pub wait_bo: extern "C" fn(fence: u64, timeout_ns: u64) -> bool,
+    /// A fence of somebody else (a flip's) signalled: jobs waiting for it may start. Any context.
+    pub fence_kick: extern "C" fn(),
 }

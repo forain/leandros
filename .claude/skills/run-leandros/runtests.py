@@ -67,7 +67,7 @@ Options:
                              kexecel2 host:kexecel2test.py alone (aarch64 TCG virtualization=on: EL2 stub kexec chains non-KVM<->KVM, incl. a Limine E2H-drop first boot (case L); needs BUILD_KVM_SIBLING=1 build)
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
-                             kvmmte   kvmtest excmte alone (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
+                             kvmmte   kvmtest excmte and mteslots (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
@@ -611,8 +611,10 @@ SUITES = {
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
+    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 (set below): file fault-around installed as one run
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, or a page copied on write and then made executable, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
+    "tmplazy": ["/bin/memtest tmplazy", "/bin/exectest"],  # mm.tmplazy=1 (set below): private tmpfs maps alias the file on demand
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
@@ -654,6 +656,8 @@ SUITES = {
     "odirect": ["/bin/f2fstest odirect /home"],
     # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
+    # card remount-ro-writable-mapping-busy: remount read-only is EBUSY with a file mapped shared and writable; ro_force makes later stores SIGBUS.
+    "romap": ["/bin/f2fstest romap /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
@@ -668,6 +672,7 @@ SUITES = {
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
                 "/bin/f2fstest umountbusy /home",
+                "/bin/f2fstest romap /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Privilege checks (credentials, set-id strip, fsuid, rlimits, mounts); was in no suite until lane privfix.
                 "/bin/privtest",
@@ -902,6 +907,7 @@ SUITES = {
     # Root `podman run --rm alpine echo hi` (skips without the LEANDROS_IMAGE_ARCHIVE image).
     "podsmoke": ["host:podsmoketest.py"],
     "memfd": ["/bin/memfdtest"],
+    "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest"],  # memfd.memfs=1 (set below): memfds and their seals on memfs instead of the VMO pool
     "memfdbench": ["/bin/memfdbench"],
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
     "podbridge": ["host:podbridgetest.py"],
@@ -984,7 +990,7 @@ SUITES = {
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
     "kvm": ["/bin/kvmtest all", "/bin/pidwraptest kvmexec"],
-    "kvmmte": ["/bin/kvmtest excmte"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
+    "kvmmte": ["/bin/kvmtest excmte", "/bin/kvmtest mteslots"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
     # lane svmrun: x86_64 /dev/kvm on AMD SVM (own VMM, userspace irqchip); needs CONFIG_KVM=y and an SVM-capable outer CPU
     # (nested: `-cpu host,+svm` under KVM, or TCG `-cpu max`). SKIPs without SVM.
     "kvmx86": ["/bin/kvmtest all"],
@@ -1111,7 +1117,7 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
-    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/pcachetest truncrace", "/bin/memfstest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
+    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/oomtest tmpfault", "/bin/pcachetest truncrace", "/bin/memfstest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
@@ -2359,12 +2365,10 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
-    if "keysel" in suites and cmdline is None:
-        cmdline = "sched.keyselftest=1"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
@@ -2386,9 +2390,10 @@ def main(argv, _claimed=False):
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1 nvrm.desktop=0"
+    # The suites that show pictures need card0 to themselves: no greeter (nvrm.desktop=0).
     if "i915multi" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
     if "i915hotplug" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4 nvrm.desktop=0"
     if "i915fence" in suites and cmdline is None:
@@ -2401,7 +2406,11 @@ def main(argv, _claimed=False):
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
+        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
+    if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
+    if "farun" in suites and "mm.farun" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1") if x)
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same

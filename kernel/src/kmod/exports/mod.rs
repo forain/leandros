@@ -171,6 +171,7 @@ const _: sys::MutexNewFn = kapi_mutex_new;
 const _: sys::WaitNotifyFn = kapi_mutex_lock;
 const _: sys::WaitNotifyFn = kapi_mutex_unlock;
 const _: sys::MutexTryFn = kapi_mutex_trylock;
+const _: sys::MutexTryFn = kapi_mutex_lock_killable;
 const _: sys::SemNewFn = kapi_sem_new;
 const _: sys::WaitTimeoutFn = kapi_sem_down_timeout;
 const _: sys::WaitNotifyFn = kapi_sem_up;
@@ -230,6 +231,9 @@ const _: unsafe extern "C" fn(*mut kmod_abi::KBootFb) -> bool = kapi_boot_fb;
 const _: unsafe extern "C" fn(KmodId, Option<kmod_abi::KBlGetFn>, Option<kmod_abi::KBlSetFn>, usize) -> i32 = kapi_backlight_register;
 const _: unsafe extern "C" fn(*const usize, usize) = kapi_page_ref_many;
 const _: unsafe extern "C" fn(u64, u32) -> bool = kapi_page_free_pinned;
+const _: unsafe extern "C" fn(u32) -> u64 = kapi_gpu_pages_alloc;
+const _: unsafe extern "C" fn(u64, usize) -> bool = kapi_gpu_pages_charge;
+const _: unsafe extern "C" fn(u64, usize) = kapi_gpu_pages_zero;
 const _: unsafe extern "C" fn(*mut u64) = kapi_mem_info;
 const _: unsafe extern "C" fn() -> u64 = kapi_irq_save;
 const _: unsafe extern "C" fn(u64) = kapi_irq_restore;
@@ -371,12 +375,16 @@ ksymtab! {
     sym!("kapi_kms_register_fake_hpd", kapi_kms_register_fake_hpd),
     sym!("kapi_kms_set_panel_edid", kapi_kms_set_panel_edid),
     sym!("kapi_drm_hotplug", kapi_drm_hotplug),
+    sym!("kapi_drm_link_bad", kapi_drm_link_bad),
     sym!("kapi_ext_present_stats", kapi_ext_present_stats),
     sym!("kapi_tmpfs_census", kapi_tmpfs_census),
     sym!("kapi_boot_fb", kapi_boot_fb),
     sym!("kapi_backlight_register", kapi_backlight_register),
     sym!("kapi_page_ref_many", kapi_page_ref_many),
     sym!("kapi_page_free_pinned", kapi_page_free_pinned),
+    sym!("kapi_gpu_pages_alloc", kapi_gpu_pages_alloc),
+    sym!("kapi_gpu_pages_charge", kapi_gpu_pages_charge),
+    sym!("kapi_gpu_pages_zero", kapi_gpu_pages_zero),
     sym!("kapi_mem_info", kapi_mem_info),
     sym!("kapi_irq_save", kapi_irq_save),
     sym!("kapi_irq_restore", kapi_irq_restore),
@@ -399,6 +407,7 @@ ksymtab! {
     sym!("kapi_mutex_lock", kapi_mutex_lock),
     sym!("kapi_mutex_unlock", kapi_mutex_unlock),
     sym!("kapi_mutex_trylock", kapi_mutex_trylock),
+    sym!("kapi_mutex_lock_killable", kapi_mutex_lock_killable),
     sym!("kapi_sem_new", kapi_sem_new),
     sym!("kapi_sem_down_timeout", kapi_sem_down_timeout),
     sym!("kapi_sem_up", kapi_sem_up),
@@ -442,6 +451,7 @@ ksymtab! {
     sym!("kapi_sleep_forbidden_reason", kapi_sleep_forbidden_reason),
     sym!("kapi_phys_end", kapi_phys_end),
     sym!("kapi_max_order", kapi_max_order),
+    sym!("kapi_page_reclaim_below", kapi_page_reclaim_below),
     sym!("kapi_kva_in_window", kapi_kva_in_window),
     sym!("kapi_kva_stats", kapi_kva_stats),
     sym!("kapi_atomic_alloc", kapi_atomic_alloc),

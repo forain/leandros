@@ -336,7 +336,9 @@ static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS
 /// caller has filled the VMCB (intercepts incl. VMRUN, INTR and NMI, V_INTR_MASKING, guest state).
 /// `check` adds the ABI canary and the host-state comparison. `abort` is evaluated once more with interrupts and GIF off
 /// (after the caller's own pre-entry check): true = return `aborted` without entering. Preemption is off for the entry and
-/// restored (with a possible reschedule) on return; the vCPU may be on another CPU next time.
+/// restored on return, without a reschedule: the caller still has the vCPU marked as in the guest (`in_guest`, the NPT flush
+/// state), and an NPT flush waits for it.
+/// The run loop clears the marks and then calls `preempt_check`; the vCPU may be on another CPU next time.
 ///
 /// # Safety
 /// `hw.vmcb` is a valid VMCB page that no other CPU is running; ring 0.
@@ -344,7 +346,7 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     let c = caps().ok_or(RunErr::NoSvm)?;
     sched::preempt_disable();
     let cpu = crate::smp::arch_cpu_id().min(MAX_CPUS - 1);
-    if let Err(e) = ensure_enabled(cpu) { sched::preempt_enable(); return Err(RunErr::Enable(e)); }
+    if let Err(e) = ensure_enabled(cpu) { sched::preempt_enable_no_resched(); return Err(RunErr::Enable(e)); }
 
     // Close the window first: a kick IPI sent after the caller's pre-entry check stays pending behind IF=0/GIF=0 and makes
     // the guest exit the moment VMRUN sets GIF; the abort check below sees every request published before the IPI.
@@ -355,7 +357,7 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
         if a() {
             asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));
             if flags & (1 << 9) != 0 { asm!("sti", options(nomem, nostack)); }
-            sched::preempt_enable();
+            sched::preempt_enable_no_resched();
             return Ok(RunOut { cpu, abi_bad: 0, state_changed: false, aborted: true });
         }
     }
@@ -394,8 +396,22 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
         if ctx.host_spec != eff { wrmsr_raw(MSR_SPEC_CTRL, eff); }
     }
 
+    // DR7 is 0x400 (nothing enabled) in the host after every #VMEXIT and the host sets no hardware breakpoints, so the
+    // guest's addresses may stay behind in DR0-3; another vCPU cannot read them (its accesses are intercepted first).
+    if hw.dr_load {
+        let d = &hw.dr;
+        asm!("mov dr0, {}", "mov dr1, {}", "mov dr2, {}", "mov dr3, {}", in(reg) d[0], in(reg) d[1], in(reg) d[2], in(reg) d[3],
+             options(nomem, nostack, preserves_flags));
+    }
+
     let abi_bad = if check { svm_vmrun_canary(&mut ctx) } else { svm_vmrun_asm(&mut ctx); 0 };
 
+    if hw.dr_save {
+        let (a, b, d, e): (u64, u64, u64, u64);
+        asm!("mov {}, dr0", "mov {}, dr1", "mov {}, dr2", "mov {}, dr3", out(reg) a, out(reg) b, out(reg) d, out(reg) e,
+             options(nomem, nostack, preserves_flags));
+        hw.dr = [a, b, d, e];
+    }
     if hw.switch_tsc_aux && c.rdtscp { wrmsr_raw(MSR_TSC_AUX, host_aux); }
     if hw.xcr0 != 0 && c.xsave && host_xcr0 != 0 && host_xcr0 != hw.xcr0 { xsetbv0(host_xcr0); }
     let state_changed = match before { Some(b) => host_snapshot(&c) != b, None => false };
@@ -410,6 +426,6 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     // the guest exit through INTR is pending and must be taken now, or the next entry exits again.
     asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));
     if flags & (1 << 9) != 0 { asm!("sti", options(nomem, nostack)); }
-    sched::preempt_enable();
+    sched::preempt_enable_no_resched();
     Ok(RunOut { cpu, abi_bad, state_changed, aborted: false })
 }

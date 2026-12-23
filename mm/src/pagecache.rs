@@ -1278,7 +1278,10 @@ pub fn maybe_reclaim() {
 
 /// Clock eviction of up to `want` pages. Normal context only (it edits the
 /// index, which allocates and frees heap memory). Returns pages freed.
-pub fn reclaim_pages(want: usize) -> usize {
+pub fn reclaim_pages(want: usize) -> usize { reclaim_below(want, usize::MAX) }
+
+/// As [`reclaim_pages`], but only pages below the physical address `limit`.
+pub fn reclaim_below(want: usize, limit: usize) -> usize {
     // Fixed-size batches on the stack (3 KiB of a 128 KiB kernel stack): this runs exactly when memory is
     // short, so it must not allocate.
     const BATCH: usize = 128;
@@ -1317,7 +1320,7 @@ pub fn reclaim_pages(want: usize) -> usize {
                     scanned += 1;
                     if p.state != ST_UPTODATE { continue; }
                     if p.phys == 0 { victims.push((k, pg)); continue; }
-                    if p.flags & F_DIRTY != 0 { continue; }
+                    if p.phys >= limit || p.flags & F_DIRTY != 0 { continue; }
                     if crate::pageref::get(p.phys) > 1 {
                         if p.flags & F_MAPPED == 0 {
                             p.flags |= F_MAPPED;

@@ -30,6 +30,10 @@ Enable with `CONFIG_RPI_HEVC` (`drv-rpi-hevc`, depends on the Pi 5 board; defaul
 
 Exposed exactly like Linux's `rpi-hevc-dec` (rpi-6.12.y): OUTPUT `V4L2_PIX_FMT_HEVC_SLICE` (`S265`), frame-based decoding with Annex-B start codes, and the `V4L2_CID_STATELESS_HEVC_*` controls (SPS, PPS, slice params, scaling matrix, decode params, decode mode, start code, entry-point offsets) bound to requests. CAPTURE is linear `NV12` or `NC12` (SAND128 columns; `bytesperline` is the luma rows per column, as rpivid does, and the luma height is reported); frames export as dma-bufs. Decoding completes on the decoder IRQ (SPI 98). This is the interface the Raspberry Pi FFmpeg fork's `hevc_v4l2request` hwaccel (`ffmpeg -hwaccel drm`) drives.
 
+The core decodes into frames of its own and copies each one into the CAPTURE buffer. With **`hevc.zerocopy=1`** on the kernel command line (off by default, not yet tried on hardware) an `NC12` frame is decoded straight into its CAPTURE buffer and later pictures read their references there, as Linux does; that saves one frame copy per picture and one frame of memory per buffer. It applies to MMAP buffers that lie below 4 GiB (they are allocated there) and have at least 64 KiB behind the frame for a guard pattern; every other buffer is decoded the old way, and both kinds mix. If the guard of a CAPTURE buffer is damaged the frame gets `V4L2_BUF_FLAG_ERROR` and the session goes back to copying. After a hardware timeout the CAPTURE buffers are never freed, because the core may still write to them.
+
+**Main10.** With **`hevc.main10=1`** (off by default, not yet tried on hardware) the stateless node decodes 10-bit 4:2:0 streams: once the client has set a 10-bit SPS, `ENUM_FMT` offers `NC30` (three samples per 32-bit word, 96 samples per 128-byte column) and nothing else, as Linux does. Without it a 10-bit stream finds no format of its depth and the client decodes in software. The stateful node stays 8-bit.
+
 ### Stateful: `/dev/video20`
 
 OUTPUT `HEVC` (an Annex-B byte stream, any chunking), CAPTURE linear `NV12` (the SAND frame is converted per frame). This is what FFmpeg's `hevc_v4l2m2m` and Firefox's V4L2 probe need. The OUTPUT buffer size scales with the frame (4 to 16 MiB) and honours a larger client request. At most **two sessions** decode at once; a third open fails with `EBUSY`. Anything outside what the hardware does (10-bit/Main10, non-4:2:0) is refused at format negotiation, so a client falls back to software decoding instead of getting corrupt frames. A hostile or damaged stream produces `V4L2_BUF_FLAG_ERROR`, never a fault: the parsing front end is panic-free, bounds-checked and fuzzed on the host.
@@ -43,10 +47,25 @@ Correctness was measured against software decoding with `framecrc`: the full cli
 - **FFmpeg on aarch64** is the `rpi-ffmpeg9` APK from the public LeandrOS APK repository (`forain/leandros-apk`, repository `leandros`, signed index pinned by `ports/apk/keys`): FFmpeg 9.1 plus the Raspberry Pi patch set (DRM_PRIME `hevc_v4l2m2m`, the V4L2 Request HEVC hwaccel, SAND and `NV12_COL128`, the `unsand` filter). `ports/alpine/world.aarch64` lists `rpi-ffmpeg9-libs` (it provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`) and `rpi-ffmpeg9-tools` (`/usr/bin/ffmpeg`, `ffprobe`). x86_64 keeps Alpine's stock FFmpeg. Try `ffmpeg -hwaccel drm -i clip.hevc -f null -` (stateless) or `ffmpeg -c:v hevc_v4l2m2m -i clip.hevc -f null -` (stateful).
 - **Firefox** dlopens `libavcodec.so.62` or older for system FFmpeg, so Alpine's `ffmpeg8-libavcodec` (`.62`) is installed beside `.63` on both architectures; on x86_64 and the laptop that gives H.264 and VA-API decode. On the Pi, Firefox 161 loads the fork's `.63` and plays HEVC through `hevc_v4l2m2m` on `/dev/video20` with its RDD process at about 2 % CPU (63 % in software).
 
+### What the Pi 5 decodes in hardware
+
+The BCM2712 has one video decoder, and it does HEVC only (the H.264 block of the Pi 4 is gone). LeandrOS drives it for 8-bit 4:2:0.
+
+| Video | Decoded by | Where one meets it |
+|---|---|---|
+| HEVC Main (8-bit 4:2:0), up to 4096x4096 | hardware, `/dev/video19` or `/dev/video20` | MP4 (`hvc1`/`hev1`), MKV, MPEG-TS |
+| HEVC Main10 and other profiles | CPU | HDR films, some phone cameras |
+| H.264, VP8, VP9, AV1 | CPU | most web video; YouTube serves VP9, AV1 and H.264, never HEVC |
+
+So Firefox shows hardware decode only for a site or file that offers HEVC in MP4 or MKV; a YouTube video always runs on the CPU, on every operating system. `about:support` → *Media* lists the codecs, and `about:processes` shows the load of the RDD process. A headless Firefox reports `Hw codec disabled by gfxVars` and decodes in software: check in a desktop session.
+
+MP4 and MKV files give each packet a timestamp in display order while the packets come in decode order. The stateful node returns the OUTPUT buffer's timestamp with the frame it belongs to, in display order. An `ffmpeg` that dropped about half the frames of a clip with B-frames (149 of 295) had its own fault, in the fork's packet tracking; `rpi-ffmpeg9` has carried the fix (`leandros-v4l2-pts-reorder.patch`) since its release 2. To check: `ffmpeg -c:v hevc_v4l2m2m -i clip.mp4 -f framecrc -` must print as many frames as `ffmpeg -i clip.mp4 -f framecrc -`.
+
 ## Limitations
 
-- Only 8-bit 4:2:0 HEVC is decoded in hardware; Main10 falls back to software.
+- Only 8-bit 4:2:0 HEVC is decoded in hardware; Main10 falls back to software (stateless node: unless `hevc.main10=1`).
 - Two stateful sessions at a time.
+- After a decoder timeout the hardware may still write to memory, so the decoder stays off until a reboot and the buffers of that job are never reused. `hevc.reset=1` on the kernel command line switches the block's firmware clock off and on instead and goes on, but only when registers the job had set read 0 afterwards; it gives up after three timeouts without a decoded picture between them. **Not tried on a board yet**, therefore off by default. To try it: `hevc.reset=2 hevc.test=all` takes the first job for a timeout; the log must say `[hevc] reset: ... done`, the first clip fails and the later ones must match.
 - The Pi can only be tested on hardware; QEMU runs the framework through `vdectest`, `camtest` and `v4l2-compliance`, and the QEMU suites SKIP the HEVC hardware cases.
 - mpv and VLC from Alpine link the stock `libavcodec.so.63` and do not use the Pi hwaccel.
 

@@ -133,6 +133,8 @@ pub fn sys_kexec_file_load(kernel_fd: usize, initrd_fd: usize, cmdline_len: usiz
         cmdline.pop();
     }
 
+    // Until the new image is stored: a killed loader must not leave BUSY set, nor its pages without an owner.
+    let _stay = sched::ksync::must_finish();
     if BUSY.swap(true, Ordering::Acquire) { return EBUSY; }
     let r = do_load(kfd as usize, initrd, &cmdline);
     BUSY.store(false, Ordering::Release);

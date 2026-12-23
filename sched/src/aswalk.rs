@@ -16,7 +16,9 @@
 //! hold that enqueues the child it asks [`ForkMark::missed`], and if a walk ran
 //! in between it first does to the whole child what the walk does to the pages
 //! it names (write-protect every written page of a shared file mapping, drop
-//! every page that can be faulted in again), then enqueues. The walker never
+//! every page that can be faulted in again and every private copy past the end of
+//! its file), then enqueues. A newer truncate can have moved an end meanwhile, so
+//! the drop is repeated for it, a few times at most. The walker never
 //! waits for a fork (write-back may be what the fork is waiting for) and need
 //! not look twice.
 //!
@@ -54,6 +56,8 @@ pub static FORKS_REDONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Forks between the end of their copy and the enqueue of the child, by the parity of the [`EPOCH`] they began in.
 static UNDER_WAY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Forks whose copy was complete, ever: see [`any`].
+static FORKS: AtomicU64 = AtomicU64::new(0);
 /// The file [`maywrite`] asks about (its two names, see `AddressSpace::maps_maywrite`; both 0: nobody asks), and whether
 /// a fork copied a mapping of it meanwhile.
 static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -74,6 +78,7 @@ impl ForkMark {
             if EPOCH.load(SeqCst) == e { break e; }
             UNDER_WAY[e as usize & 1].fetch_sub(1, SeqCst);
         };
+        FORKS.fetch_add(1, SeqCst); // after UNDER_WAY: whoever has not counted this one yet sees it there
         let (key, vmo) = (ASKED[0].load(SeqCst), ASKED[1].load(SeqCst));
         if (key != 0 || vmo != 0) && parent.maps_maywrite(key, vmo) { COPIED.store(true, SeqCst); }
         // `gen` first: a walk that begins between the two loads raises `active` before `gen`, so it is
@@ -87,6 +92,27 @@ impl ForkMark {
     pub fn missed(&self, k: Kind) -> bool {
         self.walking[k as usize] || GATES[k as usize].gen.load(SeqCst) != self.gen[k as usize]
     }
+    /// The whole child is treated now, for every walk that has begun: [`missed`](Self::missed) is true again only after
+    /// a newer one. Call before the treatment.
+    pub fn renew(&mut self, k: Kind) {
+        self.gen[k as usize] = GATES[k as usize].gen.load(SeqCst);
+        self.walking[k as usize] = false;
+    }
+}
+
+/// Does `f` hold for the address space of any process? Also for one that a fork is about to enqueue: while there is such
+/// a fork, or one copied an address space during the walk, it is asked again. `None`: forks came without a break.
+/// Same locking rules as [`for_each`].
+pub fn any(mut f: impl FnMut(&mm::vmm::AddressSpace) -> bool) -> Option<bool> {
+    for _ in 0..1000 {
+        let n = FORKS.load(SeqCst); // first: a fork counted in it is in the list or still in UNDER_WAY
+        if UNDER_WAY[0].load(SeqCst) == 0 && UNDER_WAY[1].load(SeqCst) == 0 {
+            if visit_all(&mut |a| f(a) as usize) != 0 { return Some(true); }
+            if FORKS.load(SeqCst) == n { return Some(false); }
+        }
+        crate::yield_now("fork");
+    }
+    None
 }
 
 impl Drop for ForkMark {

@@ -2695,6 +2695,29 @@ fn t_pci() -> T {
         if f.read32(0) != legacy || f.vendor_id() != d.vendor_id || f.device_id() != d.device_id { ok_id = false; }
     }
     t.check(ok_id, "PciFunction::read32/16 agree with the legacy accessors on every function");
+    // Readers on all CPUs at once, through both interfaces: a pair of address and data accesses must not be torn (needs
+    // two CPUs to say anything).
+    {
+        let ids: Arc<Vec<(u8, u8, u8, u32)>> = Arc::new(devs.iter().filter(|d| d.segment == 0)
+            .map(|d| (d.bus, d.dev, d.func, d.vendor_id as u32 | (d.device_id as u32) << 16)).collect());
+        let (bad, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut ths = Vec::new();
+        for i in 0..4usize {
+            let (ids, bad, done) = (ids.clone(), bad.clone(), done.clone());
+            ths.extend(kthread::spawn("ktest-pci", move || {
+                for n in 0..4000usize {
+                    let (b, d, f, id) = ids[(i + n) % ids.len()];
+                    let v = if (i + n) % 2 == 0 { unsafe { pci::pci_read_config_32(b, d, f, 0) } } else { PciFunction::new(b, d, f).read32(0) };
+                    if v != id { bad.fetch_add(1, Ordering::AcqRel); }
+                    if n % 64 == 0 { kthread::cond_resched(); }
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        for th in &ths { th.join_timeout(30_000_000_000); }
+        t.check(ths.len() == 4 && done.load(Ordering::Acquire) == 4 && bad.load(Ordering::Acquire) == 0,
+            &format!("4 threads read config space at once: {} of 16000 reads wrong", bad.load(Ordering::Acquire)));
+    }
     // Capabilities of the first virtio device.
     if let Some(d) = devs.iter().find(|d| d.vendor_id == 0x1af4) {
         let f = d.function();
@@ -3197,7 +3220,7 @@ mod k2a {
     extern "C" fn event(_c: usize, ev: u32) { HITS.fetch_add(ev, Ordering::SeqCst); }
     extern "C" fn busy(_c: usize) -> bool { true }
     extern "C" fn wait(_c: usize, ns: u64) -> bool { ns == 7 }
-    pub static FL: KKmsFlipOps = KKmsFlipOps { size: core::mem::size_of::<KKmsFlipOps>() as u32, queue, event, busy, wait_idle: wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None };
+    pub static FL: KKmsFlipOps = KKmsFlipOps { size: core::mem::size_of::<KKmsFlipOps>() as u32, queue, event, busy, wait_idle: wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None, flip_check: None };
     extern "C" fn cset(_c: usize, s: *const KKmsCursorSrc, x: i32, y: i32) -> bool { let s = unsafe { &*s }; s.token == 3 && s.width == 64 && x == -4 && y == 5 }
     extern "C" fn cmove(_c: usize, x: i32, _y: i32) { HITS.fetch_add(x as u32, Ordering::SeqCst); }
     extern "C" fn chide(_c: usize) { HITS.fetch_add(100_000, Ordering::SeqCst); }
@@ -3221,7 +3244,7 @@ mod k2a {
     pub static P2: KKmsPipe2Ops = KKmsPipe2Ops {
         size: core::mem::size_of::<KKmsPipe2Ops>() as u32, name: NAME.as_ptr(), name_len: 9, modeset: pmodeset, disable: pdisable,
         queue, event, busy, wait_idle: wait, mode: pmode, dumb_ok: true, has_cursor: true,
-        queue_fenced: None, frame: None, wait_frame: None, vblank_enable: None, console_restore: None,
+        queue_fenced: None, frame: None, wait_frame: None, vblank_enable: None, console_restore: None, flip_check: None,
     };
 
     // KDrmOps with the tail
@@ -3266,12 +3289,12 @@ fn kmodkapi_kms_abi(t: &mut T) {
     use core::mem::{offset_of, size_of};
     t.check(size_of::<KKmsTiming>() == 24 && size_of::<KKmsConnInfo>() == 264, "kms abi: KKmsTiming = 24, KKmsConnInfo = 264");
     t.check(size_of::<KKmsBackendOps>() == 80, "kms abi: KKmsBackendOps = 80");
-    t.check(size_of::<KKmsFlipOps>() == 80 && offset_of!(KKmsFlipOps, queue_async) == 40
-        && offset_of!(KKmsFlipOps, vblank_enable) == 64 && offset_of!(KKmsFlipOps, queue_fenced) == 72, "kms abi: KKmsFlipOps = 80, appended fields at 40/64/72");
+    t.check(size_of::<KKmsFlipOps>() == 88 && offset_of!(KKmsFlipOps, queue_async) == 40
+        && offset_of!(KKmsFlipOps, vblank_enable) == 64 && offset_of!(KKmsFlipOps, queue_fenced) == 72 && offset_of!(KKmsFlipOps, flip_check) == 80, "kms abi: KKmsFlipOps = 88, appended fields at 40/64/72/80");
     t.check(size_of::<KKmsCursorOps>() == 32, "kms abi: KKmsCursorOps = 32");
     t.check(size_of::<KKmsOutputsOps>() == 48 && offset_of!(KKmsOutputsOps, ext_edid) == 40, "kms abi: KKmsOutputsOps = 48, ext_edid at 40");
-    t.check(size_of::<KKmsPipe2Ops>() == 128 && offset_of!(KKmsPipe2Ops, queue_fenced) == 88
-        && offset_of!(KKmsPipe2Ops, console_restore) == 120, "kms abi: KKmsPipe2Ops = 128, appended fields from 88");
+    t.check(size_of::<KKmsPipe2Ops>() == 136 && offset_of!(KKmsPipe2Ops, queue_fenced) == 88
+        && offset_of!(KKmsPipe2Ops, console_restore) == 120 && offset_of!(KKmsPipe2Ops, flip_check) == 128, "kms abi: KKmsPipe2Ops = 136, appended fields from 88");
     t.check(size_of::<KKmsPipesOps>() == 24 && size_of::<KKmsOutputsXOps>() == 16 && size_of::<KKmsModesetAOps>() == 24, "kms abi: Pipes/OutputsX/ModesetA = 24/16/24");
     t.check(size_of::<KKmsOverlayOps>() == 40, "kms abi: KKmsOverlayOps = 40");
     // Every table a module hands over carries its own size: the ktest tables do.
@@ -3285,7 +3308,7 @@ fn kmodkapi_k2a(t: &mut T) {
     use core::sync::atomic::Ordering;
     let owner = KmodId(60020);
     let reg = |k: u32, p: *const u8| exports::kapi_kms_register(owner, k, p, 0xC0DE);
-    for n in ["kapi_kms_register", "kapi_kms_set_internal_panel", "kapi_drm_hotplug", "kapi_ext_present_stats", "kapi_tmpfs_census"] {
+    for n in ["kapi_kms_register", "kapi_kms_set_internal_panel", "kapi_drm_hotplug", "kapi_drm_link_bad", "kapi_ext_present_stats", "kapi_tmpfs_census"] {
         t.check(exports::lookup(n).is_some(), "k2a export in KSYMTAB");
     }
     t.check(reg(KIND_BACKEND, core::ptr::null()) == -22 && reg(99, &k2a::BE as *const _ as *const u8) == -22, "k2a: null table / bad kind = -22");
@@ -3370,7 +3393,7 @@ extern "C" fn kt_bl_set(_ctx: usize, duty: u32) -> bool { KT_BL_DUTY.store(duty,
 fn kmodkapi_k2b(t: &mut T) {
     use crate::kmod::{exports, registry};
     use kmod_abi::{KBootFb, KmodId, RegKind};
-    for n in ["kapi_boot_fb", "kapi_backlight_register", "kapi_page_ref_many", "kapi_page_free_pinned", "kapi_mem_info", "kapi_irq_save", "kapi_irq_restore"] {
+    for n in ["kapi_boot_fb", "kapi_backlight_register", "kapi_page_ref_many", "kapi_page_free_pinned", "kapi_gpu_pages_alloc", "kapi_gpu_pages_charge", "kapi_gpu_pages_zero", "kapi_mem_info", "kapi_irq_save", "kapi_irq_restore"] {
         t.check(exports::lookup(n).is_some(), "k2b export in KSYMTAB");
     }
     // boot framebuffer
@@ -3466,7 +3489,7 @@ fn kmodkapi_nv(t: &mut T) {
               "kapi_sleep_ns", "kapi_cond_resched", "kapi_active_cpu_count", "kapi_realtime_ns", "kapi_current_tgid", "kapi_current_euid",
               "kapi_host_capable", "kapi_exe_path", "kapi_must_finish_begin", "kapi_must_finish_end", "kapi_in_irq", "kapi_atomic_depth", "kapi_sleep_forbidden_reason", "kapi_phys_end",
               "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold", "kapi_nv_bringup",
-              "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing",
+              "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing", "kapi_page_reclaim_below",
               "kapi_fatal_signal_pending", "kapi_late_start_register", "kapi_gpu_kexec_register", "kapi_rsdp_phys", "kapi_klog_flush", "kapi_alloc_bo_obj",
               "kapi_fence_wait_stats_take", "kapi_ext_frame_stats_take", "kapi_sync_file_pending", "kapi_tsc_khz", "kapi_msi_set_masked", "kapi_cpu_id"] {
         t.check(exports::lookup(n).is_some(), "nv export in KSYMTAB");
@@ -3724,9 +3747,11 @@ fn t_mkwrite() -> T {
     t.check(r.map_or(false, |r| a.install_file_fault(&r, &data, P as isize) == Fault::Handled) && !a.nocache_miss
         && a.virt_to_phys(va).is_some() && pc::dirty_in(key, key) == 0, "the read maps it read-only, clean");
     t.check(a.prefault_range(va, 8) == Some(va) && a.prefault_range_ro(va, 8).is_none(), "prefault for a kernel store hands it to the unlocked path");
+    t.check(a.page_ready(va, false) && !a.page_ready(va, true), "a clean file page is ready to read, not to write");
     t.check(!a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 0, "a locked kernel store is refused, not lost");
     let p = plan(&mut a, va);
     t.check(p.map_or(false, |p| a.finish_mkwrite(va, &p) == Fault::Handled) && a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 1, "after the call it goes through, page dirty");
+    t.check(a.page_ready(va, true), "and is ready to write");
 
     clean();
 
@@ -3882,12 +3907,14 @@ fn t_kvmmem() -> T {
             let w = as_.pin_user_page(ro, true);
             let d = as_.pin_user_page_dma(ro, true);
             let _ = mm::kfail::command(tg, b"0");
+            t.check(as_.page_ready(ro, false) && !as_.page_ready(ro, true), "the page is ready to read, not to write");
             let r = as_.pin_user_page(ro, false);
             t.check(armed, "page allocations failed meanwhile");
             t.check(w.is_none() && d.is_none(), "write pin without memory for the copy is refused");
             t.check(r == Some(f), "read pin takes the shared frame");
             for p in [w, d, r].into_iter().flatten() { mm::vmm::unpin_user_page(p); }
             let w = as_.pin_user_page(ro, true);
+            t.check(as_.page_ready(ro, true), "after the copy it is ready to write");
             t.check(w.map_or(false, |p| p != f), "with memory the write pin gets a private copy");
             t.check(mm::pageref::get(f) == 1, "the shared frame has only its owner left");
             if let Some(p) = w {

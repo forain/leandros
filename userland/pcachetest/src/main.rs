@@ -1176,6 +1176,55 @@ unsafe fn t_mprotect_wb_large() -> bool {
     report(name, true)
 }
 
+/// Stores through fresh shared mappings while another process keeps dropping the clean pages: a write fault that finds its
+/// page and then loses it to the drop must read it again, never let the store go to a page the cache has forgotten.
+unsafe fn t_write_fault_dropped() -> bool {
+    let name = b"write_fault_dropped";
+    if !shared_maps_cached(name) { return true; }
+    const N: usize = 64;
+    let path = b"/root/pc_wfd.bin\0";
+    let fd = mkfile(path, N, 81);
+    if fd < 0 { return why(name, b"create", 0); }
+    fsync(fd);
+    let dfd = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_WRONLY, 0);
+    if dfd < 0 { close(fd); unlink(path.as_ptr()); return why(name, b"open drop_caches", get_errno() as u64); }
+    let dropper = fork();
+    if dropper == 0 { loop { if write(dfd, b"1".as_ptr(), 1) != 1 { exit(1); } } }
+    let now = || { let mut t = timespec { tv_sec: 0, tv_nsec: 0 }; clock_gettime(1, &mut t); t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000 };
+    let t0 = now();
+    let (mut round, mut lost) = (0u64, None);
+    while now() - t0 < 4000 && lost.is_none() {
+        round += 1;
+        let m = mmap(core::ptr::null_mut(), N * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if m as isize == -1 { lost = Some((0, get_errno() as u64)); break; }
+        for i in 0..N {
+            // Every other page is read first, so that both a first fault and a read-only one turned writable are raced.
+            if i % 2 == 0 { let _ = core::ptr::read_volatile(m.add(i * PS)); }
+            core::ptr::write_volatile(m.add(i * PS + 24) as *mut u64, round);
+        }
+        munmap(m, N * PS);
+        // Clean and unmapped: the next drop may take them, also while the check below reads.
+        if fsync(fd) != 0 { lost = Some((0, get_errno() as u64)); break; }
+        for i in 0..N {
+            let mut v = [0u8; 8];
+            pread(fd, v.as_mut_ptr(), 8, (i * PS + 24) as _);
+            if u64::from_le_bytes(v) != round { lost = Some((i, u64::from_le_bytes(v))); break; }
+        }
+    }
+    syscall2(nr::KILL, dropper as usize, 9);
+    let mut st = 0i32;
+    wait4(dropper, &mut st, 0, core::ptr::null_mut());
+    close(dfd);
+    close(fd);
+    unlink(path.as_ptr());
+    say(name); say(b": rounds "); say_num(round); say(b"\n");
+    if dropper < 0 || sig_of(st) != 9 { return why(name, b"the dropper ended early, status", st as u64); }
+    match lost {
+        None => report(name, true),
+        Some((i, v)) => { say(name); say(b": page "); say_num(i as u64); say(b" round "); say_num(round); say(b"\n"); why(name, b"store lost, the file holds", v) }
+    }
+}
+
 unsafe fn t_sync_hot_pages() -> bool {
     let name = b"sync_hot_pages";
     if !shared_maps_cached(name) { return true; }
@@ -1352,7 +1401,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_mprotect_wb_large, t_sync_hot_pages, trunc::t_truncate_race] {
+                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_mprotect_wb_large, t_write_fault_dropped, t_sync_hot_pages, trunc::t_truncate_race] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -1363,7 +1412,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
               t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_mprotect_wb_large, t_sync_hot_pages, trunc::t_truncate_race, t_big_evict] {
+              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_mprotect_wb_large, t_write_fault_dropped, t_sync_hot_pages, trunc::t_truncate_race, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));

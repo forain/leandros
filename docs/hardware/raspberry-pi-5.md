@@ -495,7 +495,7 @@ What `pi.kms=2` provides:
   and sends the `change card0 drm` uevent so `cosmic-comp` rescans. `pi.kms.hpd=off` disables the thread, `pi.kms.hpdirq=0` keeps the pure poll.
 - **Planes.** CRTC A gets two overlay planes (zpos 1 and 2) and a cursor plane on top (up to 256x256 ARGB) after the primary in the same list; a cursor move rewrites
   only `POS0` of the live list, a geometry change builds a new one. The overlay zpos of CRTC A can be changed (stacking order in the list, cursor fixed on top;
-  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`.
+  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`; `pi.kms.yuv=1` adds NV12/P030 video buffers to the overlays (off by default, untested on hardware).
 - **HDMI1 as a second output (CRTC B).** `HDMI-A-2` on HVS channel 1 and PV1 (vblank SPI 110) with its own two overlays and cursor, `possible_crtcs` bit 1. HDMI0 and HDMI1 share
   the HSM and BVB firmware clocks, which are never retuned under a live HDMI0, so CRTC B runs only a mode of its sink whose pixel clock is the one HDMI0 runs now; every
   other mode is refused by the atomic check and not offered (at most four are listed). `pi.kms.crtcb=0` (or `pi.kms.hpd=off`) disables it.
@@ -551,7 +551,7 @@ decode on this board). `CONFIG_RPI_HEVC=y` is set in `configs/rpi5_defconfig` (a
   | `/dev/video20` | `rpi-hevc-dec (stateful)` | **Stateful**: HEVC on OUTPUT, NV12 on CAPTURE, the node FFmpeg's `hevc_v4l2m2m` and Firefox open |
 
   The stateful OUTPUT `sizeimage` scales with the frame (4 to 16 MiB) and honours a larger client request; a 10-bit (Main10) stream is refused at format negotiation
-  (the stateless path answers `EINVAL`), which is the signal for software fallback. A capture `TRY_FMT` returns at least the requested size.
+  (the stateless node offers no 10-bit format unless `hevc.main10=1`), which is the signal for software fallback. A capture `TRY_FMT` returns at least the requested size.
 - **Userspace.** The aarch64 image carries FFmpeg 9.1 with the Raspberry Pi patches (the `rpi-ffmpeg9` APK from the LeandrOS APK repository provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`; x86_64 stays on Alpine's FFmpeg). `ffmpeg -c:v hevc_v4l2m2m` (stateful) and
   `-hwaccel drm` (stateless) give frame CRCs identical to software decode across a matrix of streams (CTB 16/32/64, WPP, slices, scaling lists, QP and deblocking offsets,
   1080p and 2160p). Firefox 161 loads the fork as `libavcodec.so.63`, receives DRM_PRIME frames, and plays HEVC in MP4/MKV with the RDD process near idle (2.4 % of a core against 63 % in
@@ -736,6 +736,7 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
   `0x706d` (`POWUP|ISPOW|ISFUNC`, `POWOK` and `MRDONE` clear) with V3D answering behind it. The gate now
   requires the three bits that are set. The firmware's `SET_DOMAIN_STATE` is rejected on this board
   (`BadCode`); `v3d.pwr=fw` (off by default) tries it and `v3d.pwr=nogate` skips the island check.
+  `v3d.pwr=rst` (off by default, not yet tried on the board) resets the whole block through PM `V3DRSTN`, as Linux's reset controller does, when the SMS keeps its interrupt (SPI 281) asserted after its own reset; the boot log then has `[v3d] sms rst`.
 - **Mesa `v3d` renders GLES on the Pi** (`pigpu2`). It had fallen back to softpipe because the Pi root still
   carried the virtio-pci sysfs identity for card0/renderD128 and `pi-sync` skips `/sys/dev/char/226:*`.
   `scripts/pi-v3d-sysfs.sh` rewrites the identity to a platform device once per root. `es31test --fbo`

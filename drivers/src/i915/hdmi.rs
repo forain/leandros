@@ -20,6 +20,53 @@ pub fn edid_hdmi_sink(edid: &[u8]) -> bool {
     false
 }
 
+/// Highest TMDS clock (kHz) the sink's vendor blocks state: Max_TMDS_Clock of the HDMI VSDB (byte 7,
+/// in 5 MHz) or, larger, Max_TMDS_Character_Rate of the HDMI Forum VSDB (OUI C4-5D-D8, byte 5).
+/// 0: not stated (Linux `drm_parse_hdmi_vsdb_video` / `drm_parse_hdmi_forum_scds`).
+pub fn edid_max_tmds_khz(edid: &[u8]) -> u32 {
+    let mut best = 0u32;
+    for blk in edid.chunks_exact(128).skip(1) {
+        if blk[0] != 0x02 { continue; }
+        let end = (blk[2] as usize).clamp(4, 127);
+        let mut i = 4;
+        while i < end {
+            let (tag, len) = (blk[i] >> 5, (blk[i] & 0x1F) as usize);
+            if i + 1 + len > 128 { break; }
+            let d = &blk[i + 1..i + 1 + len];
+            if tag == 3 && len >= 7 && d[..3] == [0x03, 0x0C, 0x00] { best = best.max(d[6] as u32 * 5000); }
+            if tag == 3 && len >= 5 && d[..3] == [0xD8, 0x5D, 0xC4] { best = best.max(d[4] as u32 * 5000); }
+            i += 1 + len;
+        }
+    }
+    best
+}
+
+/// Pixel clock limit of a single-link DVI cable and of a passive (type 1) DP++ adaptor.
+pub const TMDS_165: u32 = 165_000;
+
+/// Highest TMDS clock (kHz) of the DP++ adaptor on a dual-mode port, 0 = no adaptor in the way.
+/// `regs`: the first 32 bytes at DDC address 0x40, None when nothing answered. As Linux
+/// `intel_hdmi_dp_dual_mode_detect`: a type 1 DVI adaptor need not answer, so silence on a port the
+/// VBT calls dual-mode counts as one; on a native HDMI port whatever answers there is part of the sink or
+/// the cable and sets no limit.
+pub fn dual_mode_max_khz(regs: Option<&[u8; 32]>, vbt_dual: bool) -> u32 {
+    if !vbt_dual { return 0; }
+    let Some(r) = regs else { return TMDS_165 };
+    // Type 2: ADAPTOR_ID (0x10) is 0xA0 (type) | 0 (revision), the limit in 2.5 MHz at 0x1D.
+    if r[0x10] == 0xA0 && r[0x1D] != 0 && r[0x1D] != 0xFF { return r[0x1D] as u32 * 2500; }
+    TMDS_165
+}
+
+/// The pixel clock limit (kHz, 0 = the platform's) of an HDMI-A connector: VBT, adaptor, sink. A
+/// sink without an HDMI vendor block is DVI (Linux `hdmi_port_clock_limit`).
+pub fn port_limit_khz(vbt: u32, adaptor: u32, edid: &[u8]) -> u32 {
+    let sink = if edid_hdmi_sink(edid) { edid_max_tmds_khz(edid) } else { TMDS_165 };
+    [vbt, adaptor, sink].into_iter().filter(|&v| v != 0).min().unwrap_or(0)
+}
+
+/// VBT device type of a DP++ port (Linux `DEVICE_TYPE_DP_DUAL_MODE`, compared over its class bits).
+pub fn vbt_dual_mode(device_type: u16) -> bool { device_type & 0x163F == 0x60D6 & 0x163F }
+
 /// Quantization-select (VCDB QS) of the CEA block: true = selectable range
 /// and full is the sink's choice. v1 always outputs full-range pixels.
 pub fn edid_vcdb_qs(edid: &[u8]) -> bool {
@@ -117,5 +164,49 @@ mod tests {
         assert!(!edid_hdmi_sink(&edid_with(false)));
         assert!(!edid_hdmi_sink(&[0u8; 128]));
         assert!(edid_vcdb_qs(&edid_with(true)));
+    }
+
+    /// An EDID whose CEA block holds the vendor block `v`.
+    fn edid_vendor(v: &[u8]) -> Vec<u8> {
+        let mut e = alloc::vec![0u8; 256];
+        e[126] = 1;
+        e[128] = 0x02; e[129] = 3;
+        e[132] = 3 << 5 | v.len() as u8;
+        e[133..133 + v.len()].copy_from_slice(v);
+        e[130] = 5 + v.len() as u8;
+        e
+    }
+
+    #[test]
+    fn tmds_limits() {
+        let hdmi14 = edid_vendor(&[3, 0x0C, 0, 0x10, 0, 0, 60]);
+        assert_eq!(edid_max_tmds_khz(&hdmi14), 300_000);
+        assert_eq!(edid_max_tmds_khz(&edid_vendor(&[0xD8, 0x5D, 0xC4, 1, 120])), 600_000);
+        assert_eq!(edid_max_tmds_khz(&edid_with(true)), 0);
+        // A sink that states nothing leaves the platform's limit, a DVI sink is single link.
+        assert_eq!(port_limit_khz(0, 0, &edid_with(true)), 0);
+        assert_eq!(port_limit_khz(0, 0, &edid_with(false)), TMDS_165);
+        assert_eq!(port_limit_khz(297_000, 0, &hdmi14), 297_000);
+        assert_eq!(port_limit_khz(297_000, TMDS_165, &hdmi14), TMDS_165);
+    }
+
+    #[test]
+    fn dual_mode_adaptors() {
+        assert_eq!(dual_mode_max_khz(None, false), 0);
+        assert_eq!(dual_mode_max_khz(None, true), TMDS_165);
+        let mut r = [0u8; 32];
+        r[..16].copy_from_slice(b"DP-HDMI ADAPTOR\x04");
+        assert_eq!(dual_mode_max_khz(Some(&r), true), TMDS_165);
+        r[0x10] = 0xA0;
+        assert_eq!(dual_mode_max_khz(Some(&r), true), TMDS_165);
+        r[0x1D] = 120;
+        assert_eq!(dual_mode_max_khz(Some(&r), true), 300_000);
+        r[0x1D] = 0xFF;
+        assert_eq!(dual_mode_max_khz(Some(&r), true), TMDS_165);
+        // A native HDMI port: 4K30 (297 MHz) stays available whatever answers at the adaptor's address.
+        assert_eq!(dual_mode_max_khz(Some(&r), false), 0);
+        r[0x1D] = 120;
+        assert_eq!(dual_mode_max_khz(Some(&r), false), 0);
+        assert!(vbt_dual_mode(0x60D6) && !vbt_dual_mode(0x60D2) && !vbt_dual_mode(0x68C6));
     }
 }

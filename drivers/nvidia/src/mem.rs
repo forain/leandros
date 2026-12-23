@@ -105,7 +105,7 @@ pub(crate) fn pieces(from: usize, to: usize, mut emit: impl FnMut(usize, usize))
 fn free_run(base: usize, n: usize) {
     // A sysmem buffer's pages may still be mmap'd (each mapped frame pinned
     // by sys_mmap, L1.14/L11.9): the last unmap frees those pages instead.
-    fn fbp(p: usize, o: usize) { mm::pageref::free_block_pinned(p, o); }
+    fn fbp(p: usize, o: usize) { crate::kenv::drivers::drm_device_interface::pages_free(p, o); }
     pieces(0, n, |off, k| mm::kva::free_frames(base + off * PAGE, k, fbp));
 }
 
@@ -216,7 +216,7 @@ pub(crate) fn alloc_pages(page_count: usize, chunk_pages: usize, contiguous: boo
     }
     for &(p, n) in &a.runs {
         let va = mm::phys_to_virt(p);
-        unsafe { core::ptr::write_bytes(va as *mut u8, 0, n * PAGE) };
+        crate::kenv::drivers::drm_device_interface::pages_zero(p, n * PAGE);
         if !matches!(cache_mode(cache_type), CacheMode::WriteBack) {
             flush_lines(va, n * PAGE);
         }

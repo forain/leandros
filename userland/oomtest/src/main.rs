@@ -2135,6 +2135,49 @@ fn case_sigorder() -> u32 {
     if st == 0 && got == N && bad == 0 { pass("sigorder", m) } else { fail("sigorder", m) }
 }
 
+/// The first touch of a page of a grown memfd mapping finds no memory a few times (`pages N`): the access waits for it like any
+/// other. It was SIGBUS. And a page that has data needs none, whatever is missing before it in the fault-around window.
+fn case_tmpfault() -> u32 {
+    extern "C" { fn memfd_create(n: *const std::ffi::c_char, f: u32) -> i32; fn mremap(a: *mut u8, o: usize, n: usize, f: i32, ...) -> *mut u8;
+        fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+        fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize; }
+    const PG: usize = 4096;
+    let knob = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2, 0) };
+    if knob < 0 { return fail("tmpfault", "no /proc/sys/vm/kfail (boot with kmem.failinj=1)".into()); }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let code = unsafe {
+            let fd = memfd_create(c"tmpfault".as_ptr(), 0);
+            let mut p = std::ptr::null_mut();
+            if fd >= 0 && ftruncate(fd, 64 * PG as i64) == 0 { p = mmap(std::ptr::null_mut(), PG, 3, 1, fd, 0); }
+            // To a 2 MiB boundary: page 0 brings the page table of all 64.
+            let room = mmap(std::ptr::null_mut(), 4 << 20, 0, 0x22, -1, 0);
+            if !p.is_null() && p as isize != -1 && room as isize != -1 {
+                p = mremap(p, PG, 64 * PG, 3, ((room as usize + (2 << 20) - 1) & !((2 << 20) - 1)) as *mut u8);
+            }
+            let there = pwrite(fd, b"D".as_ptr(), 1, 20 * PG as i64) == 1;
+            if p.is_null() || p as isize == -1 || !there || p.read_volatile() != 0 { 2 } else {
+                write(knob, b"pages 1000".as_ptr(), 10);
+                let d = p.add(20 * PG).read_volatile();
+                write(knob, b"0".as_ptr(), 1);
+                if d != b'D' { std::process::exit(5); }
+                write(knob, b"pages 3".as_ptr(), 7);
+                p.add(40 * PG).write_volatile(0x5A);
+                let left = std::fs::read_to_string("/proc/sys/vm/kfail").unwrap_or_default();
+                write(knob, b"0".as_ptr(), 1);
+                let mut b = [0u8; 1];
+                if left.split_whitespace().next() != Some("0") { 3 }
+                else if pread(fd, b.as_mut_ptr(), 1, 40 * PG as i64) != 1 || b[0] != 0x5A || p.add(41 * PG).read_volatile() != 0 { 4 }
+                else { 0 }
+            }
+        };
+        std::process::exit(code);
+    }
+    let st = reap(pid);
+    unsafe { close(knob); }
+    if st == 0 { pass("tmpfault", "the store waited for memory".into()) } else { fail("tmpfault", format!("child status {st:#x} (7: SIGBUS, 0x300: no failure fired)")) }
+}
+
 /// Named injection sites of /proc/sys/vm/failnth (boot knob mm.failinj=1; suite "oomfail"): each fallback of a failed
 /// kernel allocation is taken on purpose and what follows must be right. Every case must fire.
 fn case_failsites() -> u32 {
@@ -2825,6 +2868,7 @@ fn main() {
     if want.as_deref() == Some("failinj") { f += case_failinj(); }
     if want.as_deref() == Some("failsites") { f += case_failsites(); }
     if want.as_deref() == Some("sigorder") { f += case_sigorder(); }
+    if want.as_deref() == Some("tmpfault") { f += case_tmpfault(); }
     if want.as_deref() == Some("klog") { f += case_klog(); }
     // after the destructive cases on purpose: open() must survive the memory they fragment
     if on("trunc_big") { f += case_trunc_big(); }

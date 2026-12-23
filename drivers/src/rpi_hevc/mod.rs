@@ -7,6 +7,7 @@ pub mod regs;
 pub mod job;
 #[cfg(feature = "rpi-hevc-api")]
 pub mod front;
+pub mod ctrl;
 pub mod sand;
 pub mod sand30;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
@@ -64,6 +65,9 @@ pub mod hw {
     }
 
     pub fn probe_boot(cmdline: &str, hhdm: u64, serror_check: SerrorCheck) {
+        if let Some(v) = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("hevc.reset=")) {
+            RESET.store(v.parse().unwrap_or(0), Ordering::Relaxed);
+        }
         let test = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("hevc.test="));
         if !probe_enabled(cmdline) && test.is_none() { return; }
         let map = |p: u64, l: usize| ioremap(p, l, CacheMode::Uncached);
@@ -139,10 +143,16 @@ pub mod hw {
     use super::job::Plan;
     pub use super::api::{upload_cmds, Core, DmaBuf, PicBufs, RunError, SerrorCheck};
 
-    /// Set after a DMA overrun or a decoder timeout (the hardware may still be writing): every
-    /// later job fails until reboot.
+    /// Set after a DMA overrun or a decoder timeout that `reset` did not end (the hardware may still be
+    /// writing): every later job fails until reboot.
     static DISABLED: AtomicBool = AtomicBool::new(false);
     static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    /// `hevc.reset=` on the kernel command line: 1 = reset the decoder after a timeout and go on, 2 = also take the first job
+    /// for a timeout (a test of the reset), 0 (default until the reset is proven on a board) = the decoder stays off.
+    static RESET: AtomicU32 = AtomicU32::new(0);
+    /// Resets since the last picture that was decoded.
+    static RESETS: AtomicU32 = AtomicU32::new(0);
 
     pub fn disabled() -> bool { DISABLED.load(Ordering::SeqCst) }
 
@@ -151,8 +161,8 @@ pub mod hw {
     /// wait a bounded time for the job in flight to finish: `run` holds `JOB` for both phases, so
     /// owning it means the core is idle. The wait is a counted MMIO read loop (the timer is off).
     /// False when a job never finished (the hardware may still be writing).
-    /// No soft reset is exposed by this block's register map here, so a stuck
-    /// job cannot be forced idle; the hook reports failure instead.
+    /// `reset` needs the firmware mailbox and sleeps, so a stuck job is not forced idle here;
+    /// the hook reports failure instead.
     fn kexec_shutdown() -> bool {
         DISABLED.store(true, Ordering::SeqCst);
         let intc = INTC_VA.load(Ordering::Acquire);
@@ -167,6 +177,47 @@ pub mod hw {
     fn disable(msg: &str) {
         DISABLED.store(true, Ordering::SeqCst);
         if !REPORTED.swap(true, Ordering::SeqCst) { serial_debug(msg); }
+    }
+
+    fn pause_ms(ms: u64) { WQ.wait_event_timeout(|| false, ms * 1_000_000); }
+
+    /// End a job that never finished: the block has no reset register we know of, so its clock goes off and on through the
+    /// firmware. True only when that provably reset it (`sizing::reset_proven`). The caller holds `JOB`. No register is
+    /// touched while the clock is off (the access would hang the bus): the interrupt is masked and its handler gets no base.
+    fn reset(core: &Core, serror: SerrorCheck) -> bool {
+        const REGS: [u32; 6] = [RPI_PUWBASE, RPI_PUWSTRIDE, RPI_COEFFWBASE, RPI_COEFFWSTRIDE, RPI_PURBASE, RPI_OUTYBASE];
+        let hhdm = mm::phys_to_virt(0);
+        let Some(maxr) = fw_tag(hhdm, 0x0003_0004, &[FW_CLK_HEVC, 0]) else { return false };
+        let before = REGS.map(|r| core.r(r));
+        let intc = INTC_VA.swap(0, Ordering::AcqRel);
+        wr(core.intc, 0, 0);
+        let _ = rd(core.intc, 0);
+        pause_ms(1); // a handler that read the base before the swap is through
+        let off = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 0]).is_some();
+        let was_off = off && fw_tag(hhdm, 0x0003_0001, &[FW_CLK_HEVC, 0]).map_or(false, |s| s[1] & 1 == 0);
+        pause_ms(10);
+        let on = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1]).map_or(false, |s| s[1] & 1 != 0);
+        let _ = fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, maxr[1], 0]);
+        if !on { serial_debug("[hevc] reset: the clock did not come back\n"); return false; } // no access any more
+        pause_ms(1);
+        let after = REGS.map(|r| core.r(r));
+        let ok = sizing::reset_proven(was_off, &before, &after) && serror().is_none();
+        serial_debug(&format!("[hevc] reset: clock off={} registers {:x?} -> {:x?}: {}\n", was_off, before, after, if ok { "done" } else { "NOT reset" }));
+        core.reset_irq();
+        INTC_VA.store(intc, Ordering::Release);
+        PENDING.store(0, Ordering::Release);
+        ok
+    }
+
+    /// Phase `phase` timed out with status `st`: reset the decoder, or switch it off for good.
+    fn timed_out(core: &Core, b: &PicBufs, phase: u8, st: u32, serror: SerrorCheck) -> RunError {
+        let off = if phase == 1 { RunError::Phase1Timeout(st) } else { RunError::Phase2Timeout(st) };
+        if RESET.load(Ordering::Relaxed) != 0 && RESETS.fetch_add(1, Ordering::Relaxed) < sizing::RESETS_MAX && reset(core, serror) {
+            // What it wrote until then must have stayed inside its buffers.
+            return match check_guards(b) { Ok(()) => RunError::TimedOut(phase, st), Err(e) => e };
+        }
+        disable(&format!("[hevc] phase {} timeout: decoder disabled until reboot\n", phase));
+        off
     }
 
     /// Check every guard; on a hit log `[hevc] DMA overrun buffer=<name>` once and disable the decoder.
@@ -254,7 +305,7 @@ pub mod hw {
         }
 
         /// Run both phases for one picture. `plan.cmds` must already be in `b.cmds` (as `RpiCmd`).
-        /// After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
+        /// After `TimedOut` the decoder was reset and is idle. After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
         /// caller must NOT free the buffers (leak them). After `Overrun` the decoder is disabled too.
         pub fn run(&self, plan: &Plan, b: &PicBufs, serror: SerrorCheck) -> Result<(), RunError> {
             let _job = JOB.lock();
@@ -266,7 +317,8 @@ pub mod hw {
             // stops with an EXHAUSTED status when the row is full (Linux phase1_claimed).
             let pu_stride = sizing::row_stride(b.pu.len, ch);
             let coeff_stride = sizing::row_stride(b.coeff.len, ch);
-            if pu_stride == 0 || coeff_stride == 0 || b.out_y == 0 || b.out_c == 0 || (plan.mk_aux && b.mv_base == 0) {
+            if pu_stride == 0 || coeff_stride == 0 || b.out_y == 0 || b.out_c == 0 || (plan.mk_aux && b.mv_base == 0)
+                || (plan.dpbno_col.is_some() && b.col_base == 0) {
                 return Err(RunError::BadBuffer);
             }
             // Phase 1.
@@ -278,10 +330,8 @@ pub mod hw {
             self.arm(IC_ACTIVE1_INT);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.addr(RPI_CFBASE, b.cmds.phys as u64);
-            if !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) {
-                let st = self.r(RPI_STATUS);
-                disable("[hevc] phase 1 timeout: decoder disabled until reboot\n");
-                return Err(RunError::Phase1Timeout(st));
+            if !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) || RESET.compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return Err(timed_out(self, b, 1, self.r(RPI_STATUS), serror));
             }
             check_guards(b)?;
             if let Some(s) = serror() { return Err(RunError::Serror(s)); }
@@ -317,12 +367,11 @@ pub mod hw {
             self.arm(IC_ACTIVE2_INT);
             self.a(RPI_NUMROWS, plan.ctb_height);
             if !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
-                let st = self.r(RPI_STATUS2);
-                disable("[hevc] phase 2 timeout: decoder disabled until reboot\n");
-                return Err(RunError::Phase2Timeout(st));
+                return Err(timed_out(self, b, 2, self.r(RPI_STATUS2), serror));
             }
             check_guards(b)?;
             if let Some(s) = serror() { return Err(RunError::Serror(s)); }
+            RESETS.store(0, Ordering::Relaxed);
             Ok(())
         }
     }

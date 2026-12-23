@@ -991,5 +991,46 @@ class Follow(Base):
         self.assertEqual(rows, [("a", "1", "2", "both"), ("m", "1", "2", "toolchain x86_64")])
 
 
+class Overtaken(unittest.TestCase):
+    """`alpine-lock.py check` tells when Alpine moved past what one of our packages stands in for."""
+    def idx(self, alpine):
+        def p(name, ver, repo, prov=()):
+            return {"name": name, "ver": ver, "repo": repo, "prov": list(prov), "deps": [], "iif": [], "k": 0}
+        rows = [p("rpi-ffmpeg9-libs", "9.1_git20261201-r5", "leandros",
+                  ["ffmpeg-libavcodec=9.1-r1", "ffmpeg-libavutil=9.1-r1", "so:libavcodec.so.63=63.1.100", "bare"]),
+                p("ffmpeg-libavcodec", alpine, "community"), p("ffmpeg-libavutil", "9.1-r1", "community"),
+                p("bare", "2-r0", "main"), p("so:libavcodec.so.63", "64-r0", "main")]
+        return {r["name"]: r for r in rows}
+
+    def test_newer_version_and_revision(self):
+        for new in ("9.2-r0", "9.1-r2"):
+            self.assertEqual(lk.overtaken(self.idx(new), "rpi-ffmpeg9-libs"), [("ffmpeg-libavcodec", "9.1-r1", new)])
+
+    def test_same_or_older_is_quiet(self):
+        for new in ("9.1-r1", "9.0-r7"):
+            self.assertEqual(lk.overtaken(self.idx(new), "rpi-ffmpeg9-libs"), [])
+
+    def test_only_our_packages(self):
+        i = self.idx("9.2-r0")
+        self.assertEqual(lk.overtaken(i, "ffmpeg-libavcodec"), [])
+        self.assertEqual(lk.overtaken(i, "absent"), [])
+
+    def check(self, alpine):
+        i, out = self.idx(alpine), io.StringIO()
+        lock = {"rpi-ffmpeg9-libs": i["rpi-ffmpeg9-libs"]}
+        with unittest.mock.patch.object(lk, "REL", "edge"), \
+             unittest.mock.patch.object(lk, "read_lock", lambda a: (lock, [], None)), \
+             unittest.mock.patch.object(lk, "load_index", lambda a, c: i), \
+             contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            lk.cmd_check("aarch64")
+        return e.exception.code, out.getvalue()
+
+    def test_check_reports_it(self):
+        code, out = self.check("9.2-r0")
+        self.assertEqual(code, 1)
+        self.assertIn("rpi-ffmpeg9-libs needs a rebuild in leandros-apk", out)
+        self.assertEqual(self.check("9.1-r1")[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

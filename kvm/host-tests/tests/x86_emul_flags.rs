@@ -282,15 +282,18 @@ fn cmp_test_golden_forms() {
 
 #[test]
 fn cmp_test_unsupported_groups() {
-    // 80/81/83 with /0../6 (ADD OR ADC SBB AND SUB XOR) and F6/F7 /2../7 (NOT NEG MUL IMUL DIV IDIV) are outside the set
+    // F6/F7 /2../7 (NOT NEG MUL IMUL DIV IDIV) are outside the set; so are the register forms of
+    // 80/81/83 /0../6 (ADD OR ADC SBB AND SUB XOR), which access no memory
     for ext in 0u8..8 {
         for op in [0x80u8, 0x81, 0x83] {
             let b = [op, 0x40 | (ext << 3), 0x10, 1, 0, 0, 0];
             let r = Emul::decode(CpuMode::Long, &b);
+            assert!(r.is_ok(), "{op:#x} /{ext}");
+            let r = Emul::decode(CpuMode::Long, &[op, 0xc0 | (ext << 3), 1, 0, 0, 0]);
             if ext == 7 {
                 assert!(r.is_ok(), "{op:#x} /7");
             } else {
-                assert_eq!(r.err(), Some(DecErr::Unsupported), "{op:#x} /{ext}");
+                assert_eq!(r.err(), Some(DecErr::Unsupported), "{op:#x} /{ext} reg");
             }
         }
         for op in [0xf6u8, 0xf7] {
@@ -328,4 +331,104 @@ fn cmp_test_high_byte_regs_and_rex() {
     let mut e = Emul::decode(CpuMode::Long, &[0x45, 0x39, 0xd1]).unwrap();
     assert_eq!(e.run(&mut r, &mut Val(0)), Outcome::Done);
     assert_eq!(r.rflags & RFLAGS_ARITH, native(4, true, 5, 7));
+}
+
+/// Result and flags the host CPU produces for `op a, b` with the carry flag set to `cf`.
+fn native_alu(sz: u8, op: u8, a: u64, b: u64, cf: bool) -> (u64, u64) {
+    macro_rules! go {
+        ($t:ty, $cls:ident, $m:literal, $op:literal) => {{
+            let (mut x, f): (u64, u64);
+            let mut v = a as $t;
+            unsafe {
+                core::arch::asm!("bt {c:e}, 0", concat!($op, " {a", $m, "}, {b", $m, "}"), "pushfq", "pop {f}",
+                    c = in(reg) cf as u32, a = inout($cls) v, b = in($cls) b as $t, f = out(reg) f);
+            }
+            x = v as u64;
+            x &= msk(!0, sz);
+            (x, f & RFLAGS_ARITH)
+        }};
+    }
+    macro_rules! size {
+        ($op:literal) => {
+            match sz {
+                1 => go!(u8, reg_byte, "", $op),
+                2 => go!(u16, reg, ":x", $op),
+                4 => go!(u32, reg, ":e", $op),
+                _ => go!(u64, reg, "", $op),
+            }
+        };
+    }
+    match op { 0 => size!("add"), 1 => size!("or"), 2 => size!("adc"), 3 => size!("sbb"), 4 => size!("and"), 5 => size!("sub"), _ => size!("xor") }
+}
+
+/// Memory with one value: RAM or a device register.
+struct Cell { v: u64, mmio: bool, writes: u32 }
+impl Env for Cell {
+    fn read(&mut self, lin: u64, _: usize) -> MemRes<u64> {
+        if self.mmio { MemRes::Io(lin) } else { MemRes::Ok(self.v) }
+    }
+    fn write(&mut self, lin: u64, _: usize, v: u64) -> MemRes<()> {
+        if self.mmio { return MemRes::Io(lin); }
+        self.v = v;
+        self.writes += 1;
+        MemRes::Ok(())
+    }
+}
+
+#[test]
+fn alu_memory_forms_match_cpu() {
+    let mut rng = Rng(0x0dd_ba11_c0de_f00d);
+    for sz in [1u8, 2, 4, 8] {
+        let w = (sz > 1) as u8;
+        for n in 0..3000u32 {
+            let op = (n % 7) as u8;
+            let (mem, reg) = (rng.val(sz), rng.val(sz));
+            let ilen = if sz == 1 { 1 } else if sz == 2 { 2 } else { 4 };
+            let imm = rng.val(ilen as u8);
+            let mut rmreg = pfx(sz); rmreg.extend([op * 8 + w, 0x10]);          // op [rax], rdx
+            let mut regrm = pfx(sz); regrm.extend([op * 8 + 2 + w, 0x10]);      // op rdx, [rax]
+            let mut rmimm = pfx(sz); rmimm.extend([0x80 + w, op << 3]); rmimm.extend(imm_bytes(sz, imm, false));
+            let mut locked = vec![0xf0u8]; locked.extend(&rmreg);
+            for (bytes, a, b, store) in [(&rmreg, mem, reg, true), (&locked, mem, reg, true), (&regrm, reg, mem, false),
+                                         (&rmimm, mem, msk(sext(imm, ilen as u32), sz), true)] {
+                let fl = (rng.next() & RFLAGS_ARITH) | 0x202;
+                let (want, mut wf) = native_alu(sz, op, a, b, fl & RFLAGS_CF != 0);
+                for mmio in [true, false] {
+                    let ctx = format!("{bytes:02x?} mmio={mmio} a={a:#x} b={b:#x} fl={fl:#x}");
+                    let mut e = Emul::decode(CpuMode::Long, bytes).unwrap_or_else(|x| panic!("{x:?} {ctx}"));
+                    assert_eq!((e.insn.len as usize, e.insn.opsz), (bytes.len(), sz), "{ctx}");
+                    let mut r = Regs::new(CpuMode::Long);
+                    r.gpr[RAX] = 0x1000;
+                    r.gpr[RDX] = reg;
+                    r.rflags = fl;
+                    let mut c = Cell { v: mem, mmio, writes: 0 };
+                    let mut o = e.run(&mut r, &mut c);
+                    if !mmio && bytes[0] == 0xf0 {
+                        assert_eq!((o, c.writes, r.rflags, r.rip), (Outcome::Restart, 0, fl, 0), "{ctx}");
+                        continue;
+                    }
+                    if mmio {
+                        assert_eq!(o, Outcome::Io(IoReq { pio: false, addr: 0x1000, size: sz, write: false, data: 0 }), "{ctx}");
+                        assert_eq!(r.rflags, fl, "{ctx}");
+                        o = e.resume(&mut r, &mut c, mem);
+                        if store {
+                            assert_eq!(o, Outcome::Io(IoReq { pio: false, addr: 0x1000, size: sz, write: true, data: want }), "{ctx}");
+                            o = e.resume(&mut r, &mut c, 0);
+                        }
+                    } else if store {
+                        assert_eq!((c.v, c.writes), (want, 1), "{ctx}");
+                    }
+                    assert_eq!((o, r.rip), (Outcome::Done, bytes.len() as u64), "{ctx}");
+                    assert_eq!(r.gpr[RDX], if store || sz == 8 { if store { reg } else { want } } else { want }, "{ctx}");
+                    let mut got = r.rflags & RFLAGS_ARITH;
+                    if matches!(op, 1 | 4 | 6) { got &= !RFLAGS_AF; wf &= !RFLAGS_AF; }
+                    assert_eq!(got, wf, "{ctx}");
+                    assert_eq!(r.rflags & !RFLAGS_ARITH, 0x202, "{ctx}");
+                }
+            }
+        }
+    }
+    // LOCK needs a memory destination
+    assert_eq!(Emul::decode(CpuMode::Long, &[0xf0, 0x03, 0x10]).err(), Some(DecErr::Invalid));
+    assert_eq!(Emul::decode(CpuMode::Long, &[0xf0, 0x83, 0x38, 1]).err(), Some(DecErr::Invalid));
 }

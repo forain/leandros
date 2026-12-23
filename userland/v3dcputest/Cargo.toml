@@ -1,0 +1,12 @@
+[package]
+name = "v3dcputest"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "v3dcputest"
+path = "src/main.rs"
+
+[dependencies]
+# Links against static musl (userland/muslrt) like drmsmoke.

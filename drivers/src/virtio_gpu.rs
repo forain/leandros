@@ -3810,19 +3810,32 @@ impl VirtioGpuDevice {
 /// connector's `EDID` property blob read this).
 static PRIMARY_EDID: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
 
-static EDID_TRIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// GET_EDID attempts the host answered without a usable EDID; `EDID_TRIES` of them end the asking.
+static EDID_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const EDID_TRIES: u32 = 3;
 
 /// Lazy: on x86_64 Limine hands over a GOP framebuffer, so
 /// `setup_console_framebuffer` never runs; fetch on first use instead.
+/// Asked again after a use before the device was up or after a failed round trip (a host busy
+/// with other work): one bad moment must not leave the connector without an EDID until reboot.
 pub fn primary_edid() -> Option<Vec<u8>> {
+    use core::sync::atomic::Ordering::Relaxed;
     if let Some(e) = PRIMARY_EDID.lock().clone() { return Some(e); }
-    if EDID_TRIED.swap(true, core::sync::atomic::Ordering::AcqRel) { return None; }
-    let e = {
-        let mut guard = VIRTIO_GPU.lock();
-        guard.as_mut()?.get_edid(0)
-    };
-    if let Some(e) = &e { *PRIMARY_EDID.lock() = Some(e.clone()); }
-    e
+    if EDID_FAILS.load(Relaxed) >= EDID_TRIES { return None; }
+    let mut guard = VIRTIO_GPU.lock();
+    // Another task fetched it, or used up the tries, while this one waited for the device.
+    if let Some(e) = PRIMARY_EDID.lock().clone() { return Some(e); }
+    if EDID_FAILS.load(Relaxed) >= EDID_TRIES { return None; }
+    let gpu = guard.as_mut()?;
+    match gpu.get_edid(0) {
+        Some(e) => { *PRIMARY_EDID.lock() = Some(e.clone()); Some(e) }
+        None => {
+            let n = if gpu.has_feature(VIRTIO_GPU_F_EDID) { EDID_FAILS.fetch_add(1, Relaxed) + 1 } else { EDID_FAILS.store(EDID_TRIES, Relaxed); 0 };
+            drop(guard);
+            if n != 0 { crate::kenv::pci::serial_debug("[GPU] GET_EDID failed\n"); }
+            None
+        }
+    }
 }
 
 /// The reply-needing (synchronous) control-queue commands, written once for

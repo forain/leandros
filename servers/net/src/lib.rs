@@ -876,9 +876,101 @@ enum XferFd {
 struct PendingFdBatch {
     seq_byte: u64,
     end_byte: u64,
-    fds:      alloc::vec::Vec<XferFd>,
+    fds:      FdBatch,
     /// SCM_CREDENTIALS captured at send time (host pid/uid/gid).
     cred:     Option<Ucred>,
+}
+
+/// The descriptors of one queued message. They sit in an allocation of their own with a link, made by the send, which may
+/// fail for want of memory. So releasing them needs none: a batch met while others are being released is linked to those
+/// (`fds_release`). Dropping one that holds descriptors would leak their references.
+#[derive(Default)]
+struct FdBatch(Option<alloc::boxed::Box<FdNode>>);
+
+struct FdNode {
+    next: FdBatch,
+    fds:  alloc::vec::Vec<XferFd>,
+    /// The user who sent them (the real user id in the initial user namespace).
+    uid:  u32,
+    /// They are in that user's account (`FdBatch::queued`).
+    counted: bool,
+}
+
+/// Descriptors in flight per sending user; only users who have some. A leaf lock. A message is counted from the hold of the
+/// queue's lock that puts it into the queue to the one that takes it out, so what is counted is what is queued, also when a
+/// sender or receiver is killed on the way.
+static USER_INFLIGHT: spin::Mutex<alloc::vec::Vec<(u32, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Linux `too_many_unix_fds`: may the calling process `pid`, of user `uid`, send more descriptors? ETOOMANYREFS when that user
+/// already has more in flight than the RLIMIT_NOFILE of the process, unless it may exceed limits. So one message can pass the
+/// limit, and the next can't.
+fn may_send_fds(pid: u32, uid: u32) -> Result<(), i32> {
+    const CAP_SYS_ADMIN: u32 = 21;
+    const CAP_SYS_RESOURCE: u32 = 24;
+    let used = {
+        let mut t = USER_INFLIGHT.lock();
+        if t.try_reserve(1).is_err() { return Err(-12); } // ENOMEM; room for `FdBatch::queued`
+        t.iter().find(|u| u.0 == uid).map_or(0, |u| u.1)
+    };
+    if used <= vfs::fd_limit(pid) || sched::caps::ns_capable_in(0, CAP_SYS_RESOURCE) || sched::caps::ns_capable_in(0, CAP_SYS_ADMIN) {
+        Ok(())
+    } else { Err(ETOOMANYREFS) }
+}
+
+impl FdBatch {
+    /// The descriptors `fds` that `pid` sends. On an error (ENOMEM, or ETOOMANYREFS from `may_send_fds`) they come
+    /// back with it.
+    fn new(pid: u32, fds: alloc::vec::Vec<XferFd>) -> Result<Self, (i32, alloc::vec::Vec<XferFd>)> {
+        if fds.is_empty() { return Ok(Self(None)); }
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(1).is_err() { return Err((-12, fds)); }
+        let uid = sched::ruid_of(pid);
+        if let Err(e) = may_send_fds(pid, uid) { return Err((e, fds)); }
+        v.push(FdNode { next: Self(None), fds, uid, counted: false });
+        // The buffer has room for exactly this one, so it becomes the box.
+        let p = alloc::boxed::Box::into_raw(v.into_boxed_slice()) as *mut FdNode;
+        // SAFETY: a boxed slice of one element has the layout of a box of that element.
+        Ok(Self(Some(unsafe { alloc::boxed::Box::from_raw(p) })))
+    }
+
+    /// It goes into a queue, whose lock the caller holds.
+    fn queued(mut self) -> Self {
+        if let Some(n) = self.0.as_mut().filter(|n| !n.counted) {
+            let mut t = USER_INFLIGHT.lock();
+            if let Some(u) = t.iter_mut().find(|u| u.0 == n.uid) {
+                u.1 += n.fds.len();
+                n.counted = true;
+            } else if t.try_reserve(1).is_ok() { // else it goes uncounted
+                t.push((n.uid, n.fds.len()));
+                n.counted = true;
+            }
+        }
+        self
+    }
+
+    /// It leaves the queue, whose lock the caller holds.
+    fn unqueued(&mut self) {
+        let Some(n) = self.0.as_mut().filter(|n| n.counted) else { return };
+        n.counted = false;
+        let mut t = USER_INFLIGHT.lock();
+        let Some(i) = t.iter().position(|u| u.0 == n.uid) else { return };
+        t[i].1 = t[i].1.saturating_sub(n.fds.len());
+        if t[i].1 == 0 { t.swap_remove(i); }
+    }
+
+    fn into_vec(self) -> alloc::vec::Vec<XferFd> { self.0.map_or(alloc::vec::Vec::new(), |n| n.fds) }
+}
+
+impl ::core::ops::Deref for FdBatch {
+    type Target = [XferFd];
+    fn deref(&self) -> &[XferFd] { self.0.as_ref().map_or(&[], |n| &n.fds) }
+}
+
+/// Take the first batch out of `q`, under UNIX_CONNS.
+fn take_first_fds(q: &mut alloc::vec::Vec<PendingFdBatch>) -> alloc::vec::Vec<XferFd> {
+    let mut b = q.remove(0);
+    b.fds.unqueued();
+    b.fds.into_vec()
 }
 
 /// The fd queues of a connection, lifted out of it under UNIX_CONNS: to
@@ -890,9 +982,7 @@ struct Lifted([alloc::vec::Vec<PendingFdBatch>; 2]);
 impl Lifted {
     const fn none() -> Self { Self([alloc::vec::Vec::new(), alloc::vec::Vec::new()]) }
     fn drop_all(self) {
-        for b in self.0.into_iter().flatten() {
-            for x in b.fds { xfer_drop(x); }
-        }
+        for b in self.0.into_iter().flatten() { fds_release(b.fds); }
     }
 }
 
@@ -1073,6 +1163,7 @@ impl UnixConn {
     fn take_rx_fds(&mut self, is_a: bool) -> alloc::vec::Vec<PendingFdBatch> {
         let q = self.rx_fdq(is_a);
         // The queue moves as it is: this must work without memory.
+        for b in q.iter_mut() { b.fds.unqueued(); }
         if q.is_empty() { alloc::vec::Vec::new() } else { core::mem::take(q) }
     }
 
@@ -1280,12 +1371,14 @@ impl ProcSockTable {
         self.socks = alloc::vec::Vec::new();
     }
 
-    /// A free slot, growing the table by one when none is.
-    fn alloc(&mut self) -> Option<usize> {
-        if let Some(i) = self.socks.iter().position(|s| !s.in_use) { return Some(i); }
-        if self.socks.len() >= MAX_SOCKS || self.socks.try_reserve(1).is_err() { return None; }
+    /// A free slot, growing the table by one when none is. EMFILE, ENOMEM.
+    fn alloc(&mut self) -> Result<usize, i32> {
+        if let Some(i) = self.socks.iter().position(|s| !s.in_use) { return Ok(i); }
+        if self.socks.len() >= MAX_SOCKS { return Err(-24); }
+        if self.socks.len() == self.socks.capacity()
+            && (mm::failinj::fail(mm::failinj::FDTAB) || self.socks.try_reserve(1).is_err()) { return Err(-12); }
         self.socks.push(SockEntry::empty());
-        Some(self.socks.len() - 1)
+        Ok(self.socks.len() - 1)
     }
 }
 
@@ -1637,7 +1730,7 @@ fn report_sock_tables_full() {
     static REPORTED: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
     if REPORTED.swap(true, ::core::sync::atomic::Ordering::Relaxed) { return; }
     extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in b"\n[NET] socket-table pool FULL (ENFILE) -- heap, not this process's fd limit\n" {
+    for &b in b"\n[NET] no memory for a socket table (ENOMEM)\n" {
         unsafe { arch_serial_putc(b); }
     }
 }
@@ -1651,49 +1744,39 @@ fn tk(pid: u32) -> u32 {
     if pid & sched::fdkey::FD_KEY_PRIVATE != 0 { pid } else { vfs::tbl_key(sched::tgid_of(pid)) }
 }
 
-/// Move the socket table `from` to key `to` (the table follows its fd table).
-pub fn rekey_table(from: u32, to: u32) {
+/// Move the socket table `from` to key `to` (the table follows its fd table), if `rename` says so. `rename` moves the fd table
+/// and changes the key in its users, all in one hold of SOCK_TABLES: a lookup, which reads its key under that lock, finds the
+/// sockets before and after. Returns its answer; None: not now (see `vfs::rekey_table_if`).
+pub fn rekey_table_if(from: u32, to: u32, rename: impl Fn() -> Option<bool>) -> Option<bool> {
     let mut tbls = SOCK_TABLES.lock();
+    if !rename()? { return Some(false); }
     if let Some(t) = tbls.iter_mut().find(|t| t.in_use && t.pid == from) {
         t.pid = to;
         sched::held::rename(|v| (v as u32 == from).then_some(v >> 32 << 32 | to as u64));
     }
-}
-
-/// Move the socket at `slot` of table `src` into a free slot of table `dst`
-/// (no refcount change). Returns the new handle. Used after a dup within
-/// `src` to hand the new reference to a split-off table.
-pub fn move_slot(src: u32, slot_fd: usize, dst: u32) -> isize {
-    let Some(slot) = fd_to_slot(slot_fd) else { return -9 };
-    let mut tbls = SOCK_TABLES.lock();
-    let (entry, hidden) = match tbls.iter().find(|t| t.in_use && t.pid == src) {
-        Some(t) if slot < t.socks.len() && t.socks[slot].in_use => (t.socks[slot].clone(), t.is_hidden(slot)),
-        _ => return -9,
-    };
-    let Some(d) = get_or_create(dst, &mut *tbls) else { return -23 };
-    let Some(ns) = d.alloc() else { return -24 };
-    d.socks[ns] = entry; d.set_hidden(ns, hidden);
-    if let Some(t) = tbls.iter_mut().find(|t| t.in_use && t.pid == src) { t.socks[slot] = SockEntry::empty(); }
-    (ns + SOCK_FD_BASE) as isize
+    Some(true)
 }
 
 fn find_tbl_key<'a>(key: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTable> {
     tbls.iter_mut().find(|t| t.in_use && t.pid == key)
 }
 
-/// Duplicate socket `fd` inside table `key` (exact key), returning the new fd.
-pub fn dup_in(key: u32, fd: usize, cloexec: bool) -> isize {
-    let m = handle_dup(key, fd, cloexec, false);
-    let b: [u8; 8] = m.data[0..8].try_into().unwrap_or([0u8; 8]);
-    i64::from_le_bytes(b) as isize
-}
-
-/// FD_CLOEXEC of socket `fd` in table `key` (exact key).
-pub fn sock_cloexec(key: u32, fd: usize) -> bool {
-    let Some(slot) = fd_to_slot(fd) else { return false };
-    let tbls = SOCK_TABLES.read();
-    tbls.iter().find(|t| t.in_use && t.pid == key)
-        .map_or(false, |t| slot < t.socks.len() && t.socks[slot].in_use && t.socks[slot].cloexec)
+/// Duplicate the socket `fd` of table `src` into table `dst`. Returns the new handle in `dst`, or an errno with nothing
+/// taken: ENOMEM and EMFILE from `dst`, EBADF when `src` has no such socket, ENFILE for one that cannot be shared.
+pub fn dup_across(src: u32, fd: usize, dst: u32) -> isize {
+    let Some(slot) = fd_to_slot(fd) else { return -9 };
+    let mut tbls = SOCK_TABLES.lock();
+    let entry = match find_tbl_key(src, &mut *tbls) {
+        Some(t) if slot < t.socks.len() && t.socks[slot].is_open() => t.socks[slot].clone(),
+        _ => return -9,
+    };
+    let Some(d) = get_or_create(dst, &mut *tbls) else { return -12 };
+    let ns = match d.alloc() { Ok(s) => s, Err(e) => return e as isize };
+    let e = hold_again(&entry);
+    if e < 0 { return e as isize; }
+    d.socks[ns] = entry;
+    d.set_hidden(ns, false);
+    (ns + SOCK_FD_BASE) as isize
 }
 
 fn find_tbl<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTable> {
@@ -1701,13 +1784,15 @@ fn find_tbl<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTa
 }
 
 fn get_or_create<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTable> {
-    if let Some(pos) = tbls.pos_of(pid) {
+    // Made under the key it is looked up by, which is not `pid` for a task that uses another process's table.
+    let key = tk(pid);
+    if let Some(pos) = tbls.iter().position(|t| t.in_use && t.pid == key) {
         return Some(&mut tbls[pos]);
     }
     if let Some(pos) = tbls.claim() {
         tbls[pos].reset();
         tbls[pos].in_use = true;
-        tbls[pos].pid    = pid;
+        tbls[pos].pid    = key;
         return Some(&mut tbls[pos]);
     }
     report_sock_tables_full();
@@ -1769,7 +1854,7 @@ fn close_held(t: usize) {
         // As NET_CLOSE does (`handle`). The hold ends in there, unless the
         // table has got another key (`rekey_table`): then once more.
         let keys = e.as_ref().map(sock_wake_set);
-        close_key(key, slot + SOCK_FD_BASE, Close::Held(t));
+        close_key(|| key, slot + SOCK_FD_BASE, Close::Held(t));
         if let Some(k) = keys { sock_state_moved(&k); }
         if e.map_or(false, |e| is_inet(e.domain)) { drivers::netdev::kick(); }
     }
@@ -2720,8 +2805,8 @@ fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize {
         XferFd::Sock(entry) => {
             let slot = {
                 let mut tbls = SOCK_TABLES.lock();
-                let Some(tbl) = get_or_create(pid, &mut *tbls) else { return -23 }; // ENFILE
-                let Some(slot) = tbl.alloc() else { return -24 };                   // EMFILE
+                let Some(tbl) = get_or_create(pid, &mut *tbls) else { return -12 };
+                let slot = match tbl.alloc() { Ok(s) => s, Err(e) => return e as isize }; // EMFILE, ENOMEM
                 let mut e = entry.clone();
                 e.cloexec = cloexec;
                 e.hidden = false; // the receiver holds a plain socket
@@ -2753,9 +2838,75 @@ fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize {
     }
 }
 
+/// A task that is releasing queued descriptors, on its own stack.
+struct FdDrain {
+    tid:  u32,
+    /// Batches met on the way, linked.
+    todo: FdBatch,
+    next: *mut FdDrain,
+}
+struct FdDrains(*mut FdDrain);
+// SAFETY: the entries are only touched with FD_DRAINS held, and each is taken out before its stack frame ends.
+unsafe impl Send for FdDrains {}
+static FD_DRAINS: spin::Mutex<FdDrains> = spin::Mutex::new(FdDrains(::core::ptr::null_mut()));
+
+/// Release the descriptors of a queued message that nobody will receive.
+/// Caller must hold neither UNIX_CONNS nor BOUND_PATHS.
+fn fds_release(b: FdBatch) { if b.0.is_some() { fds_drain(b, None); } }
+
 /// Release an in-flight descriptor that never reached a receiver.
 /// Caller must hold neither UNIX_CONNS nor BOUND_PATHS.
 fn xfer_drop(x: XferFd) {
+    // Only a socket can have a queue of its own.
+    if matches!(x, XferFd::Vfs(_)) { return xfer_release(x); }
+    fds_drain(FdBatch(None), Some(x));
+}
+
+/// Release `one` and the batch `b`. One of them may be the last reference to a socket with descriptors in its queue, which may
+/// again be such sockets, and so on. So within a release a batch is only linked to the list of the outermost call of the
+/// task, which takes them one after the other. That needs no memory and no more stack for a longer chain.
+fn fds_drain(mut b: FdBatch, one: Option<XferFd>) {
+    let mut d = FdDrain { tid: sched::current_pid(), todo: FdBatch(None), next: ::core::ptr::null_mut() };
+    // A kill that reaped the task in here would leave its entry in the list, and the rest unreleased.
+    sched::ksync::must_finish_begin();
+    let dp = &raw mut d;
+    let outer = {
+        let mut l = FD_DRAINS.lock();
+        let mut p = l.0;
+        // SAFETY: see `FdDrains`.
+        unsafe {
+            while !p.is_null() && (*p).tid != (*dp).tid { p = (*p).next; }
+            if p.is_null() {
+                (*dp).next = l.0;
+                l.0 = dp;
+            } else if let Some(mut n) = b.0.take() {
+                n.next = ::core::mem::take(&mut (*p).todo);
+                (*p).todo = FdBatch(Some(n));
+            }
+        }
+        p.is_null()
+    };
+    if let Some(x) = one { xfer_release(x); }
+    while outer {
+        if let Some(n) = b.0.take() { for x in n.fds { xfer_release(x); } }
+        let mut l = FD_DRAINS.lock();
+        // SAFETY: as above.
+        unsafe {
+            b = ::core::mem::take(&mut (*dp).todo);
+            if let Some(n) = b.0.as_mut() {
+                (*dp).todo = ::core::mem::take(&mut n.next);
+                continue;
+            }
+            let mut p = &raw mut l.0;
+            while *p != dp { p = &raw mut (**p).next; }
+            *p = (*dp).next;
+        }
+        break;
+    }
+    sched::ksync::must_finish_end();
+}
+
+fn xfer_release(x: XferFd) {
     inflight_adj(&x, false);
     match x {
         XferFd::Vfs(tf) => vfs::drop_transfer(tf),
@@ -2788,11 +2939,18 @@ fn xfer_drop(x: XferFd) {
 /// `dst`'s table, close-on-exec — an SCM_RIGHTS transfer without the socket,
 /// so sockets and VFS descriptors alike keep sharing their open description.
 /// EBADF for a descriptor that cannot be transferred.
-pub fn dup_fd_across(src: u32, fd: usize, dst: u32) -> isize {
-    let Some(x) = xfer_export(src, fd) else { return -9 };
+///
+/// `still` is asked when the reference is taken and before `dst` gets it. None: it said no, and nothing was done.
+pub fn dup_fd_across(src: u32, fd: usize, dst: u32, still: impl Fn() -> bool) -> Option<isize> {
+    let x = xfer_export(src, fd);
+    if !still() {
+        if let Some(x) = x { xfer_drop(x); }
+        return None;
+    }
+    let Some(x) = x else { return Some(-9) };
     let r = xfer_import(dst, x.clone(), true);
     if r < 0 { xfer_drop(x); }
-    r
+    Some(r)
 }
 
 /// A second in-flight reference to what `x` names, for a MSG_PEEK that
@@ -2887,7 +3045,7 @@ static GC_SCRATCH: Mutex<GcScratch> =
 const GC_LIFT: usize = 16;
 struct GcOut {
     batches: [alloc::vec::Vec<PendingFdBatch>; GC_LIFT],
-    fds:     [alloc::vec::Vec<XferFd>; GC_LIFT],
+    fds:     [FdBatch; GC_LIFT],
     /// Garbage was left behind.
     more:    bool,
 }
@@ -2914,10 +3072,8 @@ fn unix_gc() {
         if GC_ACTIVE.swap(true, AcqRel) { GC_AGAIN.store(true, Release); return; }
         GC_AGAIN.store(false, Release);
         let dead = unix_gc_collect();
-        for b in dead.batches.into_iter().flatten() {
-            for x in b.fds { xfer_drop(x); }
-        }
-        for x in dead.fds.into_iter().flatten() { xfer_drop(x); }
+        for b in dead.batches.into_iter().flatten() { fds_release(b.fds); }
+        for b in dead.fds { fds_release(b); }
         GC_ACTIVE.store(false, Release);
         if !GC_AGAIN.swap(false, AcqRel) && !dead.more { return; }
     }
@@ -2926,7 +3082,7 @@ fn unix_gc() {
 /// Steps 1 to 3 above. Returns the fds lifted off the garbage sockets' queues.
 /// Allocates nothing.
 fn unix_gc_collect() -> GcOut {
-    let mut out = GcOut { batches: [const { alloc::vec::Vec::new() }; GC_LIFT], fds: [const { alloc::vec::Vec::new() }; GC_LIFT], more: false };
+    let mut out = GcOut { batches: [const { alloc::vec::Vec::new() }; GC_LIFT], fds: [const { FdBatch(None) }; GC_LIFT], more: false };
     let mut scratch = GC_SCRATCH.lock();
     let GcScratch { inflight, st, stack } = &mut *scratch;
     let listeners = INFLIGHT_LISTENERS.load(core::sync::atomic::Ordering::Acquire) != 0;
@@ -3034,10 +3190,9 @@ fn unix_gc_collect() -> GcOut {
     let mut k = 0;
     for n in 0..nconn * 2 {
         if st[n] != 1 { continue; }
-        let q = conns[n / 2].rx_fdq(n % 2 == 0);
-        if q.is_empty() { continue; }
+        if conns[n / 2].rx_fdq(n % 2 == 0).is_empty() { continue; }
         if k == GC_LIFT { out.more = true; break; }
-        out.batches[k] = core::mem::take(q);
+        out.batches[k] = conns[n / 2].take_rx_fds(n % 2 == 0);
         k += 1;
     }
     if let Some(ib) = inboxes.as_mut() {
@@ -5073,7 +5228,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
         NET_CLOSE       => with_state_wake(caller_pid, arg(msg,0) as usize, true, ||
                                handle_close(caller_pid, arg(msg,0) as usize, arg(msg,1) != 0)),
         NET_POLL        => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32),
-        NET_DUP         => handle_dup(tk(caller_pid), arg(msg,0) as usize, arg(msg,1) != 0, arg(msg,2) != 0),
+        NET_DUP         => handle_dup(|| tk(caller_pid), arg(msg,0) as usize, arg(msg,1) != 0, arg(msg,2) != 0),
         NET_FORK_DUP    => handle_fork_dup(arg(msg,0) as u32, arg(msg,1) as u32),
         NET_EXEC_CLOEXEC => handle_exec_cloexec(arg(msg,0) as u32),
         NET_SETFL       => handle_setfl(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
@@ -5131,9 +5286,9 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
     }
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match get_or_create(pid, &mut *tbls) {
-        Some(t) => t, None => return err_reply(-23), // ENFILE: table pool full
+        Some(t) => t, None => return err_reply(-12),
     };
-    let slot = match tbl.alloc() { Some(s) => s, None => return err_reply(-24) };
+    let slot = match tbl.alloc() { Ok(s) => s, Err(e) => return err_reply(e) };
     let state = if (domain == AF_INET && protocol == IPPROTO_ICMP) || (domain == AF_INET6 && protocol == IPPROTO_ICMPV6) {
         SockState::IcmpUnbound
     } else {
@@ -5164,7 +5319,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
         let ofd = tbl.socks[slot].ofd;
         drop(tbls);
         if !packet::create(ofd, pid, sched::ns::netns_of(pid), sock_type & 0xf == SOCK_RAW, protocol as u16) {
-            close_key(tk(pid), slot + SOCK_FD_BASE, Close::Fd { unheld: true });
+            close_key(|| tk(pid), slot + SOCK_FD_BASE, Close::Fd { unheld: true });
             return err_reply(-105); // ENOBUFS
         }
         return val_reply((slot + SOCK_FD_BASE) as u64);
@@ -5626,8 +5781,8 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     Some(t) => t, None => return err_reply(-9),
                 };
                 let new_slot = match tbl.alloc() {
-                    Some(sn) => sn,
-                    None => { drop(tbls); drop_conn(from, established); return err_reply(-24); }
+                    Ok(sn) => sn,
+                    Err(e) => { drop(tbls); drop_conn(from, established); return err_reply(e); }
                 };
                 // Linux sk_clone: the child lives in the listener's netns.
                 let lns = tbl.socks[slot].ns.clone();
@@ -5728,7 +5883,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         c[conn_idx].seq = c[conn_idx].seq.wrapping_add(1);
                     }
                     let tbl = find_tbl(pid, &mut *tbls).unwrap();
-                    let new_slot = match tbl.alloc() { Some(s) => s, None => return err_reply(-24) };
+                    let new_slot = match tbl.alloc() { Ok(s) => s, Err(e) => return err_reply(e) };
                     tbl.socks[new_slot] = SockEntry {
                         state:      SockState::UnixConnected { conn_idx, is_a: false },
                         in_use:     true,
@@ -6461,20 +6616,20 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize) -> Message {
     let free_conn = || UNIX_CONNS.lock()[conn_idx].in_use = false;
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match get_or_create(pid, &mut *tbls) {
-        Some(t) => t, None => { drop(tbls); free_conn(); return err_reply(-23) } // ENFILE: table pool full
+        Some(t) => t, None => { drop(tbls); free_conn(); return err_reply(-12) }
     };
     const SOCK_CLOEXEC: usize = 0x80000;
     const SOCK_NONBLOCK: usize = 0x800;
     let cloexec  = sock_type & SOCK_CLOEXEC != 0;
     let nonblock = sock_type & SOCK_NONBLOCK != 0;
-    let slot_a = match tbl.alloc() { Some(s) => s, None => { drop(tbls); free_conn(); return err_reply(-24) } };
+    let slot_a = match tbl.alloc() { Ok(s) => s, Err(e) => { drop(tbls); free_conn(); return err_reply(e) } };
     tbl.socks[slot_a] = SockEntry {
         state: SockState::UnixConnected { conn_idx, is_a: true },
         in_use: true, bound_port: 0, domain: AF_UNIX as u8, sock_type: sock_type as u8,
         cloexec, nonblock, reuseaddr: false, ofd: 0, hidden: false, closing: false, connecting: false, ns: sched::ns::NsRef::get(sched::ns::netns_of(pid)),
     };
-    let slot_b = match tbl.alloc() { Some(s) => s, None => {
-        tbl.socks[slot_a] = SockEntry::empty(); drop(tbls); free_conn(); return err_reply(-24);
+    let slot_b = match tbl.alloc() { Ok(s) => s, Err(e) => {
+        tbl.socks[slot_a] = SockEntry::empty(); drop(tbls); free_conn(); return err_reply(e);
     }};
     tbl.socks[slot_b] = SockEntry {
         state: SockState::UnixConnected { conn_idx, is_a: false },
@@ -7144,7 +7299,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     {
         let q = c.rx_fdq(is_a);
         while q.first().map_or(false, |b| b.seq_byte < rstart) {
-            out.discard.extend(q.remove(0).fds);
+            out.discard.extend(take_first_fds(q));
         }
     }
     let limit = match c.rx_fdq(is_a).first() {
@@ -7192,7 +7347,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     out.cred = c.rx_fdq(is_a)[0].cred;
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.clone();
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
             let mut clones = alloc::vec::Vec::with_capacity(batch.len());
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
@@ -7200,7 +7355,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
             out.fds = Some(clones);
         }
     } else {
-        let fds = c.rx_fdq(is_a).remove(0).fds;
+        let fds = take_first_fds(c.rx_fdq(is_a));
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
@@ -7266,7 +7421,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     {
         let q = c.rx_fdq(is_a);
         while q.first().map_or(false, |b| b.seq_byte < rstart) {
-            out.discard.extend(q.remove(0).fds);
+            out.discard.extend(take_first_fds(q));
         }
     }
     let ring = if is_a { &mut c.ring_ba } else { &mut c.ring_ab };
@@ -7277,7 +7432,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     out.cred = c.rx_fdq(is_a)[0].cred;
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.clone();
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
             let mut clones = alloc::vec::Vec::with_capacity(batch.len());
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
@@ -7285,7 +7440,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
             out.fds = Some(clones);
         }
     } else {
-        let fds = c.rx_fdq(is_a).remove(0).fds;
+        let fds = take_first_fds(c.rx_fdq(is_a));
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
@@ -7937,6 +8092,7 @@ fn send_cred(pid: u32, conn_idx: usize, is_a: bool, explicit: Option<Ucred>) -> 
 /// so `unix_dgram_read_locked` hands it to the recvmsg that takes the record.
 fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &[u8], fd_nums: &[i32], cred: Option<Ucred>) -> Message {
     let mut batch: alloc::vec::Vec<XferFd> = alloc::vec::Vec::new();
+    if batch.try_reserve_exact(fd_nums.len()).is_err() { return err_reply(-12); }
     for &n in fd_nums {
         match xfer_export(pid, n as usize) {
             Some(tf) => batch.push(tf),
@@ -7944,7 +8100,11 @@ fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &
         }
     }
     let sndbuf = unix_sndbuf(fd_ofd(pid, fd).unwrap_or(0));
-    let fail = |batch: alloc::vec::Vec<XferFd>, e: i32| { for tf in batch { xfer_drop(tf); } err_reply(e) };
+    let batch = match FdBatch::new(pid, batch) {
+        Ok(b) => b,
+        Err((e, batch)) => { for tf in batch { xfer_drop(tf); } return err_reply(e); }
+    };
+    let fail = |batch: FdBatch, e: i32| { fds_release(batch); err_reply(e) };
     let mut conns = UNIX_CONNS.lock();
     let conn = &mut conns[conn_idx];
     if !conn.in_use || (if is_a { conn.closed_b } else { conn.closed_a })
@@ -7954,6 +8114,7 @@ fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &
     }
     let queued: usize = conn.rx_fdq(!is_a).iter().map(|b| b.fds.len()).sum();
     if queued + batch.len() > QUEUED_FD_CAP { drop(conns); return fail(batch, ETOOMANYREFS); }
+    if conn.rx_fdq(!is_a).try_reserve(1).is_err() { drop(conns); return fail(batch, -12); }
     let ring = if is_a { &mut conn.ring_ab } else { &mut conn.ring_ba };
     let seq = ring.wtotal;
     match ring.write_dgram(data.as_ptr(), data.len(), sndbuf) {
@@ -7962,7 +8123,7 @@ fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &
         Err(e) => { drop(conns); return fail(batch, e); }
     }
     let end = ring.wtotal;
-    conn.rx_fdq(!is_a).push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch, cred });
+    conn.rx_fdq(!is_a).push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch.queued(), cred });
     conn.seq = conn.seq.wrapping_add(1);
     drop(conns);
     sched::wake_poll_key(unix_rd_key(conn_idx, !is_a));
@@ -8086,12 +8247,17 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     let iovs = match one.map_or_else(|| read_iovs(iov_ptr, iovcnt), |b| Ok(Iovs::one(b))) { Ok(v) => v, Err(e) => return err_reply(e) };
     let requested = iovs.iter().fold(0usize, |a, v| a.saturating_add(v.1));
     let mut batch: alloc::vec::Vec<XferFd> = alloc::vec::Vec::new();
+    if batch.try_reserve_exact(nfd).is_err() { return err_reply(-12); }
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
             Some(tf) => batch.push(tf),
             None => { for tf in batch { xfer_drop(tf); } return err_reply(-9); } // EBADF
         }
     }
+    let batch = match FdBatch::new(pid, batch) {
+        Ok(b) => b,
+        Err((e, batch)) => { for tf in batch { xfer_drop(tf); } return err_reply(e); }
+    };
 
     // Source bytes faulted in before UNIX_CONNS is taken (see handle_send).
     {
@@ -8106,7 +8272,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // requested there is no byte to ride and no EAGAIN retry could ever place
     // one — drop the batch (Linux does not queue fds for a zero-length send).
     if requested == 0 {
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return val_reply(0);
     }
 
@@ -8116,20 +8282,20 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     let conn = &mut conns[conn_idx];
     if !conn.in_use {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-32);
     }
     let peer_closed = if is_a { conn.closed_b } else { conn.closed_a };
     if peer_closed {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-32); // EPIPE
     }
     // Half-close, same rule as handle_send: our write direction or the peer's
     // read direction retired is EPIPE; the peer's write direction is not.
     if conn.wr_shut(is_a) || conn.rd_shut(!is_a) {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-32); // EPIPE
     }
     // Bound the in-flight SCM_RIGHTS fds on this direction. Past the cap the
@@ -8142,7 +8308,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     };
     if queued + nfd > QUEUED_FD_CAP {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(ETOOMANYREFS);
     }
     // Reserve ring space, copy from the caller with UNIX_CONNS released
@@ -8158,38 +8324,41 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         if !conn.in_use || (if is_a { conn.closed_b } else { conn.closed_a })
             || conn.wr_shut(is_a) || conn.rd_shut(!is_a) {
             drop(conns);
-            for tf in batch { xfer_drop(tf); }
+            fds_release(batch);
             return err_reply(-32); // EPIPE
         }
     };
     let (total, fault) = if sp.n == 0 { (0, false) } else { conns.unlocked(|| sp.fill(&iovs)) };
     let conn = &mut conns[conn_idx];
+    // Room for the batch before the bytes that carry it: without it nothing is sent.
+    let room = (if is_a { &mut conn.fdq_ab } else { &mut conn.fdq_ba }).try_reserve(1).is_ok();
+    let total = if room { total } else { 0 };
     let seq = if is_a { conn.ring_ab.wtotal } else { conn.ring_ba.wtotal };
     if is_a { conn.ring_ab.commit_write(&sp, total) } else { conn.ring_ba.commit_write(&sp, total) }
     // The peer went away during the copy: the bytes are lost with it, and so
     // must the fds be (pushing them would pin them in a dead queue).
     if total > 0 && (!conn.in_use || (if is_a { conn.closed_b } else { conn.closed_a })) {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return val_reply(total as u64);
     }
-    if total == 0 && fault {
+    if total == 0 && (fault || !room) {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
-        return err_reply(-14); // EFAULT
+        fds_release(batch);
+        return err_reply(if room { -14 } else { -12 }); // EFAULT, ENOMEM
     }
     if total == 0 {
         // Couldn't place even the first byte; the blocking wrapper will retry.
         // Release the batch so the retry re-exports a fresh copy.
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-11); // EAGAIN
     }
     let end = seq + total as u64;
     if is_a {
-        conn.fdq_ab.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch, cred });
+        conn.fdq_ab.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch.queued(), cred });
     } else {
-        conn.fdq_ba.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch, cred });
+        conn.fdq_ba.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch.queued(), cred });
     }
     // New readable edge for the peer (total > 0 guaranteed above).
     conn.seq = conn.seq.wrapping_add(1);
@@ -10344,22 +10513,19 @@ fn handle_getfd(pid: u32, sockfd: usize) -> Message {
     }
 }
 
-/// fcntl(F_DUPFD/F_DUPFD_CLOEXEC) on a socket fd: allocate a second slot
-/// aliasing the same connection end (tokio/mio clone the fd of one
-/// socketpair end this way for their signal driver).
-fn handle_dup(key: u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
-    let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
-    let mut tbls = SOCK_TABLES.lock();
-    let tbl = match find_tbl_key(key, &mut *tbls) {
-        Some(t) => t, None => return err_reply(-9),
-    };
-    if slot >= tbl.socks.len() || !tbl.socks[slot].is_open() { return err_reply(-9); }
-    let entry = tbl.socks[slot].clone();
-    let new_slot = match tbl.alloc() { Some(s) => s, None => return err_reply(-24) };
+/// One more table entry for the socket of `entry`: takes its reference on what the state names and on the description.
+/// 0, or an errno with nothing taken. The caller holds SOCK_TABLES.
+fn hold_again(entry: &SockEntry) -> i32 {
     if let SockState::UnixConnected { conn_idx, is_a } = entry.state {
         let mut conns = UNIX_CONNS.lock();
-        if !conns[conn_idx].in_use { return err_reply(-9); }
+        if !conns[conn_idx].in_use { return -9; }
         if is_a { conns[conn_idx].refs_a += 1; } else { conns[conn_idx].refs_b += 1; }
+    }
+    // A connect() that nobody accepted yet is end A of its connection, as in fork.
+    else if let SockState::UnixPendingAccept { conn_idx, .. } = entry.state {
+        let mut conns = UNIX_CONNS.lock();
+        if !conns[conn_idx].in_use { return -9; }
+        conns[conn_idx].refs_a += 1;
     }
     // An AF_UNIX listener is refcounted through its bound address, so the two
     // fds share one listening queue and the address survives until the last of
@@ -10379,16 +10545,33 @@ fn handle_dup(key: u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
     // the socket's refcount (see "Shared inet sockets"); `vfs::ofd::get` below
     // takes it in this same SOCK_TABLES hold.
     else if is_inet_state(&entry.state) {
-        if !inet_shareable(&entry) { return err_reply(-23); } // ENFILE: no description
+        if !inet_shareable(&entry) { return -23; } // ENFILE: no description
     }
     else if !matches!(entry.state, SockState::Unbound { .. }) {
-        return err_reply(-22); // EINVAL — dup of this socket kind unsupported
+        return -22; // EINVAL — dup of this socket kind unsupported
     }
+    vfs::ofd::get(entry.ofd); // leaf lock: fine under SOCK_TABLES
+    0
+}
+
+/// fcntl(F_DUPFD/F_DUPFD_CLOEXEC) on a socket fd: allocate a second slot
+/// aliasing the same connection end (tokio/mio clone the fd of one
+/// socketpair end this way for their signal driver).
+fn handle_dup(key: impl FnOnce() -> u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
+    let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
+    let mut tbls = SOCK_TABLES.lock();
+    let tbl = match find_tbl_key(key(), &mut *tbls) {
+        Some(t) => t, None => return err_reply(-9),
+    };
+    if slot >= tbl.socks.len() || !tbl.socks[slot].is_open() { return err_reply(-9); }
+    let entry = tbl.socks[slot].clone();
+    let new_slot = match tbl.alloc() { Ok(s) => s, Err(e) => return err_reply(e) };
+    let e = hold_again(&entry);
+    if e < 0 { return err_reply(e); }
     let mut new_entry = entry.clone();
     new_entry.cloexec = cloexec;
     tbl.socks[new_slot] = new_entry;
     tbl.set_hidden(new_slot, hidden);
-    vfs::ofd::get(entry.ofd); // leaf lock: fine under SOCK_TABLES
     val_reply((new_slot + SOCK_FD_BASE) as u64)
 }
 
@@ -10405,13 +10588,14 @@ pub fn sock_is_hidden(pid: u32, fd: usize) -> bool {
 /// Whether `fd` is an open socket of `pid` (used to drop VFS aliases whose
 /// socket the close-on-exec sweep retired).
 /// Descriptor numbers of every open socket of `pid`'s process.
-pub fn open_sock_fds(pid: u32) -> alloc::vec::Vec<usize> {
+pub fn open_sock_fds_from(pid: u32, from: usize, out: &mut [usize]) -> usize {
     let pid = sched::tgid_of(pid);
     let tbls = SOCK_TABLES.read();
-    match tbls.of(pid) {
-        Some(t) => t.socks.iter().enumerate().filter(|(_, e)| e.is_open()).map(|(i, _)| SOCK_FD_BASE + i).collect(),
-        None => alloc::vec::Vec::new(),
-    }
+    let Some(t) = tbls.of(pid) else { return 0 };
+    let open = t.socks.iter().enumerate().skip(from.saturating_sub(SOCK_FD_BASE)).filter(|(_, e)| e.is_open());
+    let mut n = 0;
+    for (o, (i, _)) in out.iter_mut().zip(open) { *o = SOCK_FD_BASE + i; n += 1; }
+    n
 }
 
 /// Whether `fd` is a datagram socket (SOCK_DGRAM or SOCK_RAW): an EPIPE from
@@ -10465,7 +10649,7 @@ fn unix_end_drop(conn_idx: usize, is_a: bool) {
 /// the fd's reference on its open file description — the last one releases
 /// the description's epoll registrations (`vfs::ofd`), and for an inet socket
 /// its smoltcp handles (see "Shared inet sockets").
-fn handle_close(pid: u32, sockfd: usize, unheld: bool) -> Message { close_key(tk(pid), sockfd, Close::Fd { unheld }) }
+fn handle_close(pid: u32, sockfd: usize, unheld: bool) -> Message { close_key(|| tk(pid), sockfd, Close::Fd { unheld }) }
 
 /// Why a table entry goes.
 #[derive(Clone, Copy, PartialEq)]
@@ -10479,8 +10663,8 @@ enum Close {
     Exit,
 }
 
-/// [`handle_close`] in table `key`.
-fn close_key(key: u32, sockfd: usize, why: Close) -> Message {
+/// [`handle_close`] in table `key()`, asked under SOCK_TABLES (see `rekey_table_if`).
+fn close_key(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> Message {
     let (r, removed) = close_entry(key, sockfd, why);
     match removed {
         // A reference just went away, so a cycle of in-flight sockets may now
@@ -10497,14 +10681,15 @@ fn close_key(key: u32, sockfd: usize, why: Close) -> Message {
 /// SOCK_TABLES, to finish.
 enum Closed { Plain(u32), Inet(InetPut) }
 
-/// Remove `sockfd` from table `key` and drop this holder's reference on
+/// Remove `sockfd` from table `key()` and drop this holder's reference on
 /// the object (None: EBADF, or a running call still holds it and will do it).
 /// The caller finishes it, and runs `unix_gc`. Allocates nothing.
-fn close_entry(key: u32, sockfd: usize, why: Close) -> (Message, Option<Closed>) {
+fn close_entry(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> (Message, Option<Closed>) {
     if sockfd < SOCK_FD_BASE { return (err_reply(-9), None); }
     let slot = sockfd - SOCK_FD_BASE;
-    let name = hold_name(key, slot);
     let mut tbls = SOCK_TABLES.lock();
+    let key = key();
+    let name = hold_name(key, slot);
     if let Close::Held(t) = why {
         if sched::held::value(t) != name { return (err_reply(-9), None); }
         sched::held::forget(t);
@@ -10917,7 +11102,7 @@ fn handle_close_all(pid: u32) -> bool {
             }
         }
         any = true;
-        match close_entry(pid, slot + SOCK_FD_BASE, Close::Exit).1 {
+        match close_entry(|| pid, slot + SOCK_FD_BASE, Close::Exit).1 {
             Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::closed(ofd); }
             // Process exit parks no TIME_WAIT port.
             Some(Closed::Inet(p)) => { had_inet = true; inet_put_finish(p, false); }

@@ -1,9 +1,11 @@
 //! Phase 9: the position lock of an open file whose daemon never answers. A reader holds it while it waits for the
 //! daemon; who waits for the lock must still be killable, must go on when the reader is gone, and must not wait at all on
-//! a stream (FOPEN_STREAM), which has no position.
+//! a stream (FOPEN_STREAM), which has no position. Also a truncate of a file whose O_TRUNC open was killed.
 use super::*;
 use super::phase8::{daemon8, wait_ms, RELEASED};
 
+#[cfg(target_arch = "x86_64")] const SYS_TRUNCATE9: usize = 76;
+#[cfg(target_arch = "aarch64")] const SYS_TRUNCATE9: usize = 45;
 const M9: &[u8] = b"/tmp/fusemnt9\0";
 
 unsafe fn read1(fd: i32) -> ! { let mut b = [0u8; 16]; let r = read(fd, b.as_mut_ptr(), 16); exit(if r >= 0 { 0 } else { 1 }) }
@@ -130,6 +132,23 @@ pub unsafe fn phase9() {
     syscall2(SYS_KILL, holder as usize, 9); syscall2(SYS_KILL, w as usize, 9);
     wait_ms(holder, 3000); if r == -1 { wait_ms(w, 3000); }
     close(f); close(s);
+
+    // the daemon never answers the open of "hang". An open with O_TRUNC keeps other size changes of the file out while it
+    // waits; when it is killed, a truncate goes on
+    let hang = b"/tmp/fusemnt9/hang\0";
+    let opener = child(|| { let f = open(hang.as_ptr(), O_RDWR | O_TRUNC, 0); if f >= 0 { 0 } else { 1 } });
+    let held = wait_ms(opener, 300) == -1;
+    let waiter = child(|| { syscall2(SYS_TRUNCATE9, hang.as_ptr() as usize, 10); 0 });
+    let waits = wait_ms(waiter, 300) == -1;
+    syscall2(SYS_KILL, opener as usize, 9);
+    let died = wait_ms(opener, 3000) != -1;
+    let went_on = wait_ms(waiter, 3000) != -1;
+    let next = child(|| { syscall2(SYS_TRUNCATE9, hang.as_ptr() as usize, 10); 0 });
+    let again = wait_ms(next, 3000) != -1;
+    say(b"  truncating open: held="); num(held as i64); say(b" truncate waits="); num(waits as i64); say(b" open killed="); num(died as i64);
+    say(b" truncate went on="); num(went_on as i64); say(b" next truncate="); num(again as i64); say(b"\n");
+    verdict(b"fuse_killed_trunc_open_frees_file", held && waits && died && went_on && again);
+    for (p, done) in [(waiter, went_on), (next, again)] { if !done { syscall2(SYS_KILL, p as usize, 9); wait_ms(p, 3000); } }
     kill_child(dp);
     for _ in 0..40 { if umount2(M9.as_ptr(), 0) == 0 { break; } usleep(100_000); }
 }

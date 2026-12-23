@@ -141,27 +141,34 @@ int main(int argc, char **argv) {
 	dropc('1');
 	struct sh p1 = shrink("pagecache");
 	s0 = rdsec(); uint64_t h2 = readall(big, NULL); uint64_t after1 = rdsec() - s0;
-	/* The fs-private block caches (f2fs BlockCache, xfs RoBlk) may still hold data blocks after drop 1 (level 1 is the
-	 * page cache only, as on Linux where no such cache exists); drop 3 clears both and the re-read goes to the disk. */
+	/* Drop 1 also clears the f2fs block cache; the xfs one (RoBlk) may still hold data blocks after it. Drop 3 clears
+	 * both and the re-read goes to the disk. */
 	dropc('3');
 	s0 = rdsec(); uint64_t h3 = readall(big, NULL); uint64_t cold = rdsec() - s0;
 	printf("a: warm %llu sectors, after drop1 %llu, after drop3 %llu of %llu, pagecache freed +%llu\n", (unsigned long long)warm, (unsigned long long)after1,
 	       (unsigned long long)cold, (unsigned long long)want, (unsigned long long)(p1.freed - p0.freed));
 	rep("a_warm_reread_cached", warm < 2048 && h1 == h0);
+	if (isf2fs) rep("a_drop1_rereads_from_disk", after1 * 10 >= want * 9 && h2 == h0);
 	rep("a_drop3_rereads_from_disk", cold * 10 >= want * 9 && h2 == h0 && h3 == h0);
 	rep("a_pagecache_freed", p1.freed > p0.freed);
 
 	/* b */
-	statall(dir, pfx, lo, 200);
-	dropc('1');
-	s0 = rdsec(); int n1 = statall(dir, pfx, lo, 200); uint64_t d1 = rdsec() - s0;
-	/* The counter is that of the whole disk, and drop 1 also threw out the program text of every process: one of them
-	 * reading a page of it again (64 KiB) is not a lost dentry. Lost dentries cost reads in every round. */
-	for (int k = 0; k < 4 && d1 != 0; k++) {
-		printf("b: %llu sectors read after drop1, again\n", (unsigned long long)d1);
+	/* /proc/diskstats counts every program's reads, and drop 1 takes the clean pages of all of them: another program that
+	 * faults its own pages back meanwhile must not fail this. If drop 1 took directory entries it would do so every time,
+	 * and its own counters say so; one quiet try is enough. */
+	int n1 = 0, kept = 0; uint64_t d1 = 0;
+	for (int i = 0; i < 10 && !kept; i++) {
+		statall(dir, pfx, lo, 200);
+		struct sh a = shrink("serve_names");
 		dropc('1');
 		s0 = rdsec(); n1 = statall(dir, pfx, lo, 200); d1 = rdsec() - s0;
+		struct sh b = shrink("serve_names");
+		kept = d1 == 0 && b.objs == a.objs;
+		if (!kept) { printf("b: try %d: %llu sectors read after drop1, names dropped +%llu\n", i, (unsigned long long)d1, (unsigned long long)(b.objs - a.objs)); usleep(200000); }
 	}
+	/* Drop 1 emptied the f2fs block cache and the stats above read nothing: fill it again, so that drop 2 has blocks to take. */
+	dropc('3');
+	statall(dir, pfx, lo, 200);
 	struct sh n0 = shrink("serve_names"), m0 = shrink("fs_meta"), g0 = shrink("f2fs_cache");
 	dropc('2');
 	struct sh n2 = shrink("serve_names"), m2 = shrink("fs_meta"), g2 = shrink("f2fs_cache");
@@ -170,7 +177,7 @@ int main(int argc, char **argv) {
 	printf("b: stat ok %d/%d, drop1 -> %llu sectors, drop2 -> %llu sectors, names +%llu meta +%llu\n", n1, n3, (unsigned long long)d1, (unsigned long long)d2,
 	       (unsigned long long)(n2.objs - n0.objs), (unsigned long long)(m2.objs - m0.objs));
 	rep("b_stat_ok", n1 >= 100 && n3 == n1);
-	rep("b_drop1_keeps_dentries", d1 == 0);
+	rep("b_drop1_keeps_dentries", kept);
 	rep("b_drop2_forgets_dentries", d2 > 0 && n2.objs > n0.objs && m2.objs > m0.objs);
 
 	/* c */

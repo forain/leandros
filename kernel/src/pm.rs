@@ -171,6 +171,8 @@ pub(crate) fn devs_resume(done: usize, flags: u32, out: &mut String) -> bool {
 /// waits at the block gate) and to the report string.
 pub fn freeze_cycle(flags: u32, hold_ms: u32) -> (bool, String) {
     let mut out = String::new();
+    // Whoever suspends the devices resumes them, killed or not; the hold ends early then.
+    let _stay = sched::ksync::must_finish();
     if BUSY.swap(true, Ordering::AcqRel) {
         line(&mut out, "busy: a cycle is already running");
         return (false, out);
@@ -194,7 +196,7 @@ pub fn freeze_cycle(flags: u32, hold_ms: u32) -> (bool, String) {
     if ok {
         line(&mut out, &alloc::format!("all devices quiesced after {} us", (sched::monotonic_ns() - t0) / 1000));
         let until = sched::monotonic_ns() + hold_ms as u64 * 1_000_000;
-        while sched::monotonic_ns() < until { sched::kthread::msleep(5); }
+        while sched::monotonic_ns() < until && !sched::signal::fatal_signal_pending() { sched::kthread::msleep(5); }
     }
     let steps = STEPS.lock();
     for d in steps[..done.min(steps.len())].iter().rev() {

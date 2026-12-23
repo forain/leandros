@@ -1,6 +1,7 @@
 //! `pi.kms.planetest=<delay s>`: boot-time overlay + cursor plane exercise on the live channel (the
 //! compositor keeps flipping underneath). Logs `[pikms] planetest ...` lines and one PASS/FAIL verdict.
 
+use crate::fx16::Fx16;
 use super::*;
 
 fn contiguous(order: usize, bytes: usize) -> Option<u64> {
@@ -43,8 +44,8 @@ pub fn run(delay_s: u64) {
     let Some(cup) = contiguous(4, 64 * 64 * 4) else { log("[pikms] planetest FAIL no memory\n"); return };
     fill_argb(cup, 64, 64, |x, y| if x + y < 64 && x < 40 { if x < 3 || y < 3 || x + y > 61 { 0xff00_0000 } else { 0xffff_ffff } } else { 0 });
     let req = plane::Req {
-        fb: plane::Fb { phys: ovp, pitch: ow * 4, w: ow, h: oh, argb: true },
-        src: [0, 0, ow << 16, oh << 16], x: 100, y: 100, w: ow, h: oh, alpha: 0xffff, blend: 0,
+        fb: plane::Fb { phys: ovp, pitch: ow * 4, w: ow, h: oh, argb: true, yuv: None },
+        src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(ow), Fx16::px(oh)], x: 100, y: 100, w: ow, h: oh, alpha: 0xffff, blend: 0,
     };
     let chk = overlay_check(0, &req);
     let set = overlay_set(0, Some((0, req)));

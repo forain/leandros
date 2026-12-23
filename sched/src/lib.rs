@@ -2354,6 +2354,11 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
+/// Does any process have a file with a page-cache key in `[lo, hi]` mapped shared and writable (or so that mprotect may make it
+/// writable)? A mount that goes read-only asks for its files. Also true when it cannot be told, because forks come without
+/// a break. Same locking rules as [`zap_backing_all`].
+pub fn shared_writable_in(lo: u64, hi: u64) -> bool { aswalk::any(|a| a.maps_maywrite_in(lo, hi)).unwrap_or(true) }
+
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
@@ -6567,11 +6572,48 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
 /// Per-process-group generation: a fresh value at fork (new group) and at every execve. `/proc/<pid>/{environ,maps,..}` handles
 /// keep it with their open-time permission decision, so a read after the target exec'd (its mm was replaced) sees nothing.
 /// Heap map keyed by tgid like `EXE_PATHS`; never read under another lock.
-static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// The flag: an execve is changing what the process is, see [`exec_change_begin`].
+static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, (u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 static EXEC_CTR: AtomicU32 = AtomicU32::new(0);
-pub fn bump_exec_seq(tgid: Pid) { let v = EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1); EXEC_SEQ.lock().insert(tgid, v); }
+/// Those who wait in [`exec_seq_settled`].
+static EXEC_WQ: ksync::KWaitQueue = ksync::KWaitQueue::new();
+fn next_exec_seq() -> u32 { EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1) }
+pub fn bump_exec_seq(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().entry(tgid).or_insert((v, false)).0 = v; }
+/// From here to the switch to the new address space the parts of `tgid` belong to two images: its ids and the dumpable flag are
+/// the new ones, its program and memory not yet. A question for the rights to look into it waits (Linux holds exec_update_lock).
+/// Nothing in between may fail, or wait for another process.
+pub fn exec_change_begin(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().insert(tgid, (v, true)); }
+fn exec_change_end(tgid: Pid) {
+    let v = next_exec_seq();
+    EXEC_SEQ.lock().insert(tgid, (v, false));
+    EXEC_WQ.wake_all();
+}
 /// The exec generation of group `tgid` (0 = none recorded).
-pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).copied().unwrap_or(0) }
+pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).map_or(0, |e| e.0) }
+/// The generation to take before a check of the rights to look into `tgid`: never one of the middle of an execve, whose end is
+/// waited for. None when the caller is being killed, or after two seconds.
+pub fn exec_seq_settled(tgid: Pid) -> Option<u32> {
+    let look = || match EXEC_SEQ.lock().get(&tgid) { Some(&(_, true)) => None, Some(&(v, false)) => Some(v), None => Some(0) };
+    let mut r = look();
+    if r.is_none() {
+        EXEC_WQ.wait_event_killable_deadline(|| { r = look(); r.is_some() }, monotonic_ns().saturating_add(2_000_000_000));
+    }
+    r
+}
+
+/// What `read` finds out about thread `tid` after `check` (0 or an errno) allowed it, both of one image of its process: an execve
+/// in between, and both are done again. Err: the errno of `check`, or EINTR for a caller that is being killed.
+pub fn of_one_image<T>(tid: Pid, check: impl Fn() -> isize, mut read: impl FnMut() -> T) -> Result<T, isize> {
+    let tgid = tgid_of(tid);
+    loop {
+        let seq = exec_seq_settled(tgid).ok_or(-4isize)?;
+        let r = check();
+        if r != 0 { return Err(r); }
+        let v = read();
+        if exec_seq(tgid) == seq { return Ok(v); }
+        if signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
 
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
@@ -8388,6 +8430,18 @@ pub fn prefault_user_page(addr: usize) -> bool {
     page_fault(addr, false, true)
 }
 
+/// [`prefault_user_page`] for an access the caller repeats only a few times (a hypervisor's pin): like a real access it
+/// faults until the page is there and, for `write`, private. So without memory it waits, or the OOM policy decides.
+/// False: the access is not allowed, nothing can be killed, or this task is being killed. May sleep: no spin lock held.
+pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
+    loop {
+        if !page_fault(addr, write, true) { return false; }
+        // `None`: the address space is going away.
+        match with_current_address_space_mut(|a| a.page_ready(addr, write)) { Some(false) => {} r => return r.is_some() }
+        if signal::fatal_signal_pending() { return false; }
+    }
+}
+
 /// Pin `out.len()` consecutive user pages starting at the page-aligned `ptr` of the current
 /// process for device DMA: each frame gets an extra `pageref` reference (it survives munmap and
 /// exit until [`unpin_user_pages`]) and its physical address is stored in `out`. `write` means the
@@ -8601,16 +8655,23 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             mm::vmm::file_release(p.cap);
             f
         }
-        mm::vmm::FaultPlan::Vmo(p) => {
+        mm::vmm::FaultPlan::Vmo(mut p) => {
             pk = prof::F_VMO;
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
-            let r = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
-            let frames = &frames[..r & !mm::vmm::VMO_NOMEM];
-            if r & mm::vmm::VMO_NOMEM != 0 && frames.len() <= (p.page_va - p.win_va) / 4096 {
-                // No memory for the page itself: the OOM killer and another try, as for anonymous memory (Linux
-                // VM_FAULT_OOM), not SIGBUS. What was filled before it stays in the file.
+            let (mut n, mut nomem) = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            if n < p.win_n && p.page_va > p.win_va && n <= (p.page_va - p.win_va) / mm::buddy::PAGE_SIZE {
+                // The batch ended before the page itself, at a hole that got no page: that says nothing about this one.
+                for &f in &frames[..n] { mm::pageref::unref_or_free(f, 0); }
+                p.win_va = p.page_va;
+                p.win_n = 1;
+                (n, nomem) = mm::vmm::vmo_pages(p.vmo, p.off, &mut frames[..1]);
+            }
+            let frames = &frames[..n];
+            // No memory for the page itself: the OOM policy below, as for any other page. (The object's end and a full
+            // tmpfs are SIGBUS.)
+            if nomem && n <= (p.page_va - p.win_va) / mm::buddy::PAGE_SIZE {
                 for &f in frames { mm::pageref::unref_or_free(f, 0); }
                 mm::vmm::Fault::Oom
             } else { match lock_leader_address_space(pid) {
@@ -11481,6 +11542,8 @@ pub fn replace_address_space(
         };
         (displaced, sole)
     };
+    // The process is the new image in all its parts.
+    exec_change_end(current_tgid());
 
     extern "C" {
         fn arch_execve_return(entry: usize, user_sp: usize) -> !;

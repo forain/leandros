@@ -39,7 +39,7 @@ fn sink(sim: &SimHw, port: u32, rate: u8, lanes: u8, f: impl FnOnce(&mut SimSink
     b.copy_from_slice(&s.dpcd[..16]);
     let h = s.into_handle();
     sim.set_sink(port as u8, Box::new(h.clone()));
-    (h, DpCfg { ch: port as u8, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, devid: 0x5917 })
+    (h, DpCfg { ch: port as u8, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, normal_late: false, devid: 0x5917 })
 }
 
 /// Every DDI_BUF_CTL write selects one of the 9 entries; every lane set is a table level.
@@ -352,5 +352,49 @@ fn dp_and_hdmi_together() {
     assert!(g.violations().is_empty() && sim.violations().is_empty(), "{:?} {:?}", g.violations(), sim.violations());
     assert!(x.proc_line(&g, false).contains("B DDI1/DPLL1 dp 0x06x4 C DDI2/DPLL2"), "{}", x.proc_line(&g, false));
     x.disable_all(&g);
+    idle(&sim);
+}
+
+/// `i915.dp_normal_late=1`: the idle pattern stays on until the transcoder runs; the default sends
+/// pixels right after the training.
+#[test]
+fn dp_normal_late_waits_for_the_transcoder() {
+    for late in [false, true] {
+        let sim = SimHw::new();
+        let g = Guard::new(&sim);
+        let (_s, mut cfg) = sink(&sim, 1, HBR2, 4, |_| {});
+        cfg.normal_late = late;
+        let mut x = ExtPipes::new();
+        x.enable_dp(&g, req(1, 1, Timing::M1080), cfg).unwrap();
+        assert!(g.violations().is_empty(), "{:?}", g.violations());
+        let tr = sim.trace();
+        // DP_TP_CTL_B writes with the normal pattern (bits 10:8 = 3), TRANSCONF_B enable.
+        let normal = tr.iter().rposition(|l| l.strip_prefix("W 64140 ").map_or(false, |v| u32::from_str_radix(v, 16).unwrap() >> 8 & 7 == 3)).unwrap();
+        let trans = tr.iter().rposition(|l| l.starts_with("W 71008 8")).unwrap();
+        assert_eq!(normal > trans, late, "late {}", late);
+        assert_eq!(sim.raw(0x64140) >> 8 & 7, 3);
+        x.disable_pipe(&g, 1);
+        idle(&sim);
+    }
+}
+
+/// A sink that cannot be trained again makes the link bad until the pipe is enabled anew.
+#[test]
+fn dp_bad_link_asks_for_a_new_enable() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let (s, cfg) = sink(&sim, 2, HBR2, 4, |_| {});
+    let mut x = ExtPipes::new();
+    x.enable_dp(&g, req(2, 2, Timing::M1080), cfg).unwrap();
+    assert!(!x.link_is_bad(1));
+    s.borrow_mut().cr_fail_rates = vec![RBR, HBR, HBR2];
+    s.borrow_mut().lose_link();
+    assert!(matches!(x.hpd(&g, 2, false, true), Some(st) if st != LinkState::Good));
+    assert!(x.link_is_bad(1) && !x.link_is_bad(0));
+    s.borrow_mut().cr_fail_rates.clear();
+    x.disable_pipe(&g, 2);
+    x.enable_dp(&g, req(2, 2, Timing::M1080), cfg).unwrap();
+    assert!(!x.link_is_bad(1));
+    x.disable_pipe(&g, 2);
     idle(&sim);
 }

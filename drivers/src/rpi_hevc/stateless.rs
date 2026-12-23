@@ -8,17 +8,25 @@
 //! contiguous, below 4 GiB, with the motion-vector aux buffer), so references stay valid whatever the
 //! CAPTURE format is, and the CAPTURE buffer receives a converted copy.
 //!
+//! With `FrameIn::cap_bufs` (`hevc.zerocopy=1`) an `NV12_COL128` frame is decoded straight into its CAPTURE
+//! buffer, as Linux does, and later pictures read it there: no shadow frame, no copy. That needs a buffer
+//! the core can reach with room for a guard behind the frame (`sizing::direct_guard`); any other buffer takes
+//! the shadow path, and both kinds mix freely in one DPB. The guard lies in memory the client can map, so a
+//! damaged one is no proof against the hardware: the frame fails and the session goes back to shadow frames,
+//! whose private guards decide.
+//!
 //! Struct offsets are the Linux 6.12 uapi (`v4l2-controls.h`) on LP64.
 use super::hw::{bring_up, upload_cmds, Core, DmaBuf, PicBufs, SerrorCheck};
 use super::hw::RunError;
-use super::job::{self, DpbEntry, Plan, Pps, Slice, ScalingMatrix, Sps};
-use super::{sand, sizing};
-use crate::kenv::hevc::{sched, serial_debug};
+use super::job::{self, DpbEntry, Plan, Pps, Slice, Sps};
+use super::ctrl::{dpb_count, matrix_present, scaling_matrix, tile_bounds};
+use super::{sand, sand30, sizing};
+use crate::kenv::hevc::{dcache_clean_inval, mm, sched, serial_debug};
 use alloc::format;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-pub use super::api::{FrameIn, Out, DECODE_SIZE, PPS_SIZE, SCALING_SIZE, SLICE_SIZE, SPS_SIZE};
+pub use super::api::{CapBuf, FrameIn, Out, DECODE_SIZE, PPS_SIZE, SCALING_SIZE, SLICE_SIZE, SPS_SIZE};
 /// Everything below this physical address is reachable by the decoder.
 const DMA_LIMIT: usize = 1 << 32;
 
@@ -53,71 +61,62 @@ pub fn init(serror: SerrorCheck) -> bool {
     *st == 1
 }
 
-struct Shadow { buf: DmaBuf, mv: Option<DmaBuf> }
-
-/// Per-open decoder state: one shadow frame per CAPTURE buffer index.
+/// Where the frame of one CAPTURE index lives.
 #[derive(Default)]
-pub struct Session { frames: Vec<Option<Shadow>>, dims: (u32, u32) }
+struct Shadow {
+    /// Private frame; `None` while only CAPTURE memory was used for this index.
+    buf: Option<DmaBuf>,
+    mv: Option<DmaBuf>,
+    /// The frame is in the CAPTURE buffer at this address (0 = in `buf`).
+    direct: usize,
+}
+
+/// Per-open decoder state: one frame record per CAPTURE buffer index.
+#[derive(Default)]
+pub struct Session {
+    frames: Vec<Option<Shadow>>,
+    /// Width, height and bytes of a frame (which differ between 8 and 10 bit).
+    dims: (u32, u32, usize),
+    /// A guard in a CAPTURE buffer was damaged: decode into private frames from now on.
+    no_direct: bool,
+}
 
 impl Session {
     pub fn new() -> Session { Session::default() }
     /// Forget every buffer without freeing (the hardware may still be writing into them).
     pub fn leak(&mut self) {
         for s in self.frames.drain(..).flatten() { core::mem::forget(s); }
-        self.dims = (0, 0);
+        self.dims = (0, 0, 0);
     }
     pub fn release(&mut self) {
-        for s in self.frames.drain(..).flatten() { s.buf.free(); if let Some(m) = s.mv { m.free(); } }
-        self.dims = (0, 0);
+        for s in self.frames.drain(..).flatten() { for b in [s.buf, s.mv].into_iter().flatten() { b.free(); } }
+        self.dims = (0, 0, 0);
     }
-    fn ensure(&mut self, idx: usize, w: u32, h: u32, mv: bool) -> bool {
-        if self.dims != (w, h) { self.release(); self.dims = (w, h); }
+    /// The record of `idx` with what decoding into it needs. `direct`: address of its CAPTURE buffer, 0 = a private frame.
+    fn ensure(&mut self, idx: usize, w: u32, h: u32, fb: usize, mv: bool, direct: usize) -> bool {
+        if self.dims != (w, h, fb) { self.release(); self.dims = (w, h, fb); }
         if self.frames.len() <= idx { self.frames.resize_with(idx + 1, || None); }
-        if self.frames[idx].is_none() {
-            let Some(buf) = DmaBuf::alloc_named(sizing::sand_frame_bytes(w, h), DMA_LIMIT, "frame") else { return false };
-            self.frames[idx] = Some(Shadow { buf, mv: None });
+        let s = self.frames[idx].get_or_insert_with(Shadow::default);
+        s.direct = direct;
+        if direct == 0 && s.buf.is_none() {
+            s.buf = DmaBuf::alloc_named(fb, DMA_LIMIT, "frame");
+            if s.buf.is_none() { return false; }
         }
-        let Some(s) = self.frames[idx].as_mut() else { return false };
         if mv && s.mv.is_none() {
             s.mv = DmaBuf::alloc_named(sizing::colmv_picsize(w, h), DMA_LIMIT, "mv");
         }
         !mv || s.mv.is_some()
     }
+    /// Address of the frame of CAPTURE index `idx`. `None`: nothing decoded there, or the CAPTURE buffer
+    /// that held it is gone (a new REQBUFS, another imported dma-buf).
+    fn frame_phys(&self, idx: usize, caps: &[CapBuf]) -> Option<usize> {
+        let s = self.frames.get(idx)?.as_ref()?;
+        if s.direct != 0 { return if caps.get(idx)?.phys == s.direct { Some(s.direct) } else { None }; }
+        s.buf.as_ref().map(|b| b.phys)
+    }
 }
 
 impl Drop for Session { fn drop(&mut self) { self.release(); } }
-
-fn tile_bounds(pps: &[u8], flags: u64, ctb_w: u32, ctb_h: u32) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
-    if flags & (1 << 11) == 0 { return Ok(job::single_tile(ctb_w, ctb_h)); }
-    let (nc, nr) = (pps[8] as usize + 1, pps[9] as usize + 1);
-    if nc > 20 || nr > 22 || nc as u32 > ctb_w || nr as u32 > ctb_h { return Err("tile count"); }
-    let bd = |n: usize, total: u32, base: usize, max: usize| -> Result<Vec<u32>, &'static str> {
-        let mut v = alloc::vec![0u32];
-        let mut acc = 0u32;
-        for i in 0..n {
-            if flags & (1 << 20) != 0 { acc = ((i as u32 + 1) * total) / n as u32; }
-            else if i + 1 < n { if i >= max { return Err("tile table"); } acc += pps[base + i] as u32 + 1; }
-            else { acc = total; }
-            v.push(acc);
-        }
-        if acc != total { return Err("tile sum"); }
-        Ok(v)
-    };
-    Ok((bd(nc, ctb_w, 10, 20)?, bd(nr, ctb_h, 30, 22)?))
-}
-
-fn scaling_matrix(b: &[u8]) -> ScalingMatrix {
-    let mut m = ScalingMatrix { l4: [[0; 16]; 6], l8: [[0; 64]; 6], l16: [[0; 64]; 6], dc16: [0; 6], l32: [[0; 64]; 6], dc32: [0; 6] };
-    for i in 0..6 {
-        m.l4[i].copy_from_slice(&b[i * 16..i * 16 + 16]);
-        m.l8[i].copy_from_slice(&b[96 + i * 64..96 + i * 64 + 64]);
-        m.l16[i].copy_from_slice(&b[480 + i * 64..480 + i * 64 + 64]);
-    }
-    for i in 0..2 { m.l32[i].copy_from_slice(&b[864 + i * 64..864 + i * 64 + 64]); }
-    m.dc16.copy_from_slice(&b[992..998]);
-    m.dc32[..2].copy_from_slice(&b[998..1000]);
-    m
-}
 
 /// Length of the Annex-B start code at the head of `b` (0 when there is none).
 fn start_code_len(b: &[u8]) -> usize {
@@ -130,8 +129,11 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     if f.slices.is_empty() || f.slices.len() % SLICE_SIZE != 0 { return Err("slice params size"); }
     let (sps, pps, dec) = (f.sps, f.pps, f.dec);
     let (w, h) = (le16(sps, 2), le16(sps, 4));
-    if sps[6] != 0 || sps[7] != 0 { return Err("10-bit not supported"); }
-    if w == 0 || h == 0 || w > 4096 || h > 4096 { return Err("size"); }
+    // 8 or 10 bit, luma and chroma alike, into the CAPTURE format of that depth (Linux `hevc_d_try_ctrl`).
+    let ten = sps[6] == 2;
+    if (sps[6] != 0 && !ten) || sps[6] != sps[7] { return Err("bit depth not supported"); }
+    if ten != f.sand30 { return Err("bit depth does not match the CAPTURE format"); }
+    if w < 16 || h < 16 || w > 4096 || h > 4096 { return Err("size"); }
     let sf = le64(sps, 32);
     let pf = le64(pps, 56);
     // Without PCM FFmpeg (and Linux) leave the PCM fields wrapped (0xff, 0xff, 0xfd); the core ORs them into
@@ -154,17 +156,19 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     if !(4..=6).contains(&log2_ctb) { return Err("ctb size"); }
     let (ctb_w, ctb_h) = ((w + (1 << log2_ctb) - 1) >> log2_ctb, (h + (1 << log2_ctb) - 1) >> log2_ctb);
     let (col_bd, row_bd) = tile_bounds(pps, pf, ctb_w, ctb_h)?;
+    let cu_qp_delta = pf & 0x40 != 0;
     let jpps = Pps {
-        diff_cu_qp_delta_depth: pps[5] as u32, init_qp_minus26: s8(pps, 4), cb_qp_offset: s8(pps, 6), cr_qp_offset: s8(pps, 7),
+        // Without cu_qp_delta the field says nothing (Linux clears it when the control is set).
+        diff_cu_qp_delta_depth: if cu_qp_delta { pps[5] as u32 } else { 0 }, init_qp_minus26: s8(pps, 4), cb_qp_offset: s8(pps, 6), cr_qp_offset: s8(pps, 7),
         log2_parallel_merge_level_minus2: pps[54] as u32,
-        cu_qp_delta: pf & 0x40 != 0, transquant_bypass: pf & 0x400 != 0, transform_skip: pf & 0x20 != 0,
+        cu_qp_delta, transquant_bypass: pf & 0x400 != 0, transform_skip: pf & 0x20 != 0,
         sign_data_hiding: pf & 4 != 0, constrained_intra_pred: pf & 0x10 != 0,
         weighted_pred: pf & 0x100 != 0, weighted_bipred: pf & 0x200 != 0,
         loop_filter_across_tiles: pf & 0x2000 != 0, entropy_coding_sync: pf & 0x1000 != 0,
         col_bd, row_bd,
     };
     // DPB: entry i names its CAPTURE buffer by timestamp.
-    let n_dpb = (dec[8] as usize).min(16);
+    let n_dpb = dpb_count(dec)?;
     let mut dpb = alloc::vec![DpbEntry::default(); 16];
     let mut dpb_cap: [Option<usize>; 16] = [None; 16];
     for i in 0..n_dpb {
@@ -172,9 +176,11 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
         dpb[i] = DpbEntry { poc: le32(dec, e + 12) as i32, long_term: dec[e + 8] & 1 != 0 };
         let ts = le64(dec, e);
         dpb_cap[i] = f.cap_ts.iter().enumerate().position(|(c, &t)| t == ts && c != f.cap_idx
-            && sess.frames.get(c).map_or(false, |s| s.is_some())).map(|p| p);
+            && sess.frame_phys(c, f.cap_bufs).is_some());
     }
     let need_mv = jsps.temporal_mvp;
+    // Without a matrix the core would use the one an earlier picture left in it.
+    if jsps.scaling_list_enabled && !matrix_present(f.scaling) { return Err("no scaling matrix"); }
     // Slices: chunk i of `src` is [start code][NAL]; copy NALs 64-byte aligned into a DMA buffer.
     let ns = f.slices.len() / SLICE_SIZE;
     let col128 = matches!(out, Out::Col128(_));
@@ -200,20 +206,45 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     // Nothing is allocated for a decoder that is off.
     if hw.leak || super::hw::disabled() { return Err("decoder disabled"); }
     let mut src = DmaBuf::alloc_named(total + 64, DMA_LIMIT, "src").ok_or("out of DMA memory")?;
-    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128);
-    if hw.leak { sess.leak(); core::mem::forget(src); } else { src.free(); }
+    let fb = if ten { sand30::frame_bytes(w, h) } else { sand::frame_bytes(w, h) };
+    let cap = f.cap_bufs.get(f.cap_idx).copied().unwrap_or_default();
+    let direct = if col128 && !sess.no_direct { sizing::direct_guard(cap.phys, cap.cap, fb, DMA_LIMIT) } else { None };
+    if let Some(g) = direct {
+        // The guard, and no dirty line of an earlier CPU write that could land on the hardware's output.
+        let va = mm::phys_to_virt(cap.phys) as usize;
+        sizing::fill_guard(unsafe { core::slice::from_raw_parts_mut((va + fb) as *mut u8, g) });
+        dcache_clean_inval(va, fb + g);
+    }
+    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128, fb, direct.map_or(0, |_| cap.phys));
+    if hw.leak {
+        if !f.cap_bufs.is_empty() { f.keep.store(true, core::sync::atomic::Ordering::Release); }
+        sess.leak();
+        core::mem::forget(src);
+    } else { src.free(); }
     r?;
+    if let Some(g) = direct {
+        let va = mm::phys_to_virt(cap.phys) as usize;
+        dcache_clean_inval(va, fb + g);
+        if !sizing::guard_intact(unsafe { core::slice::from_raw_parts((va + fb) as *const u8, g) }) {
+            sess.no_direct = true;
+            serial_debug("[hevc] v4l2: the guard behind a CAPTURE frame was overwritten; this session copies from now on\n");
+            return Err("capture guard damaged");
+        }
+        return Ok(());
+    }
     // Hand the frame back.
-    let s = sess.frames[f.cap_idx].as_ref().ok_or("no frame")?;
-    s.buf.flush();
-    let fb = sand::frame_bytes(w, h);
+    let s = sess.frames[f.cap_idx].as_ref().and_then(|s| s.buf.as_ref()).ok_or("no frame")?;
+    s.flush();
     match out {
         Out::Col128(dst) => {
             if dst.len() < fb { return Err("capture too small"); }
-            dst[..fb].copy_from_slice(&s.buf.bytes()[..fb]);
+            dst[..fb].copy_from_slice(&s.bytes()[..fb]);
+            // The GPU and the display read an exported buffer from memory, not from the CPU's caches.
+            dcache_clean_inval(dst.as_ptr() as usize, fb);
         }
         Out::Nv12 { dst, bpl, uv_off } => {
-            if !sand::sand8_to_nv12(s.buf.bytes(), w, h, dst, bpl, uv_off) { return Err("capture too small"); }
+            if !sand::sand8_to_nv12(s.bytes(), w, h, dst, bpl, uv_off) { return Err("capture too small"); }
+            dcache_clean_inval(dst.as_ptr() as usize, dst.len());
         }
     }
     Ok(())
@@ -221,9 +252,9 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
 
 #[allow(clippy::too_many_arguments)]
 fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb: &[DpbEntry], dpb_cap: &[Option<usize>; 16],
-       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool) -> Result<(), &'static str> {
+       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool, fb: usize, direct: usize) -> Result<(), &'static str> {
     let (w, h) = (jsps.width, jsps.height);
-    if !sess.ensure(f.cap_idx, w, h, need_mv) { return Err("out of DMA memory"); }
+    if !sess.ensure(f.cap_idx, w, h, fb, need_mv, direct) { return Err("out of DMA memory"); }
     let mut offs = Vec::new();
     let mut pos = 0usize;
     for c in chunks {
@@ -262,7 +293,9 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
             for k in 0..(js.num_ref_idx_active_minus1[l] as usize + 1).min(16) {
                 let idx = sl[40 + 16 * l + k] as usize;
                 let Some(cap) = dpb_cap.get(idx).copied().flatten() else { return Err("missing reference") };
-                if !sess.ensure(cap, w, h, need_mv) { return Err("out of DMA memory"); }
+                // Its frame stays where it is; it only may lack a motion-vector buffer.
+                let at = sess.frames.get(cap).and_then(|s| s.as_ref()).map_or(0, |s| s.direct);
+                if !sess.ensure(cap, w, h, fb, need_mv, at) { return Err("out of DMA memory"); }
                 js.ref_idx[l][k] = idx as u8;
             }
         }
@@ -285,27 +318,29 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
         serial_debug(&format!("[hevc] v4l2: build_plan {:?}\n", e));
         "build_plan"
     })?;
-    let (pu_need, co_need) = sizing::pu_coeff_sizes(w, h);
+    // Sized by the CAPTURE width, which is whole columns of 96 samples in 10 bit.
+    let (pu_need, co_need) = sizing::pu_coeff_sizes(if f.sand30 { sand30::linux_width(w) } else { w }, h);
     let cmd_need = plan.cmds.len() * core::mem::size_of::<job::RpiCmd>() + 4096;
     if !grow(&mut hw.pu, pu_need, "pu") || !grow(&mut hw.coeff, co_need, "coeff") || !grow(&mut hw.cmds, cmd_need, "cmds") {
         return Err("out of DMA memory");
     }
     let cmds = hw.cmds.as_mut().ok_or("no cmd buffer")?;
     if !upload_cmds(cmds, &plan.cmds) { return Err("command list too large"); }
+    // A column has the same rows and bytes in both depths; only its width in samples differs.
     let cs = sand::col_stride(h) as u32;
     let hh = sand::luma_rows(h) as u64;
     let cur = sess.frames[f.cap_idx].as_ref().ok_or("no frame")?;
-    let (cur_y, cur_mv) = (cur.buf.phys as u64, cur.mv.as_ref().map_or(0, |m| m.phys as u64));
+    let cur_y = sess.frame_phys(f.cap_idx, f.cap_bufs).ok_or("no frame")? as u64;
+    let cur_mv = cur.mv.as_ref().map_or(0, |m| m.phys as u64);
     let mut refs = [(cur_y, cur_y + hh * 128); 16];
     for (i, c) in dpb_cap.iter().enumerate() {
-        if let Some(s) = c.and_then(|c| sess.frames.get(c)).and_then(|s| s.as_ref()) { refs[i] = (s.buf.phys as u64, s.buf.phys as u64 + hh * 128); }
+        if let Some(p) = c.and_then(|c| sess.frame_phys(c, f.cap_bufs)) { refs[i] = (p as u64, p as u64 + hh * 128); }
     }
     let col = plan.dpbno_col.and_then(|d| dpb_cap.get(d).copied().flatten()).and_then(|c| sess.frames.get(c)).and_then(|s| s.as_ref())
         .and_then(|s| s.mv.as_ref()).map_or(0, |m| m.phys as u64);
+    if plan.dpbno_col.is_some() && col == 0 { return Err("no motion vectors of the collocated picture"); }
     for attempt in 0..8 {
-        let mut extra: Vec<&DmaBuf> = Vec::new();
-        extra.push(&cur.buf);
-        if let Some(m) = cur.mv.as_ref() { extra.push(m); }
+        let extra: Vec<&DmaBuf> = [cur.buf.as_ref(), cur.mv.as_ref()].into_iter().flatten().collect();
         let bufs = PicBufs {
             cmds: hw.cmds.as_ref().ok_or("no cmd buffer")?, pu: hw.pu.as_ref().ok_or("no pu buffer")?, coeff: hw.coeff.as_ref().ok_or("no coeff buffer")?,
             out_y: cur_y, out_c: cur_y + hh * 128, luma_stride: cs, chroma_stride: cs,

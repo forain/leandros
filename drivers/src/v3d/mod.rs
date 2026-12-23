@@ -74,6 +74,7 @@ pub fn ident_line(r: &power::ProbeReport) -> alloc::string::String {
 pub fn sms_line(r: &power::ProbeReport) -> alloc::string::String {
     alloc::format!("[v3d] sms ree=after:0x{:08x} tee=0x{:08x}->0x{:08x}\n",
         r.sms_post[0], r.sms_pre[1], r.sms_post[1]) + &alloc::format!("[v3d] sms clr ree=0x{:08x} tee=0x{:08x}\n", r.sms_clr[0], r.sms_clr[1])
+        + &r.sms_rst.map_or(alloc::string::String::new(), |v| alloc::format!("[v3d] sms rst ree=0x{:08x} tee=0x{:08x}\n", v[0], v[1]))
 }
 
 /// Formats the one failure line.
@@ -128,6 +129,9 @@ mod hw {
         fw_dom: bool,
         /// `v3d.pwr=nogate`: pm_confirm only requires V3DRSTN (GRAFX POWOK/MRDONE ignored).
         nogate: bool,
+        /// `v3d.pwr=rst`: reset the whole block when the SMS keeps its interrupt asserted (not yet
+        /// proven on the board, so off by default; without it the driver polls).
+        rst: bool,
     }
 
     impl Env {
@@ -172,6 +176,7 @@ mod hw {
             self.tag(TAG_SET_CLOCK_RATE, &[id, hz, 0]).map(|v| v[1])
         }
         fn relaxed_gate(&mut self) -> bool { self.nogate }
+        fn rst_pulse_allowed(&mut self) -> bool { self.rst }
         fn fw_domain(&mut self, domain: u32, on: bool) -> Option<u32> {
             if !self.fw_dom { return None; }
             // Raw diagnostics: GET before, SET, GET after, for the V3D domain and its neighbours.
@@ -220,7 +225,8 @@ mod hw {
         };
         // The HHDM does not cover the mailbox registers this late in boot.
         crate::kenv::v3d::mbox_set_virt(mbox);
-        let mut env = Env { pm, hhdm: hhdm_offset as usize, nogate: cmdline.split_ascii_whitespace().any(|t| t == "v3d.pwr=nogate"), fw_dom: cmdline.split_ascii_whitespace().any(|t| t == "v3d.pwr=fw") };
+        let has = |w: &str| cmdline.split_ascii_whitespace().any(|t| t == w);
+        let mut env = Env { pm, hhdm: hhdm_offset as usize, nogate: has("v3d.pwr=nogate"), fw_dom: has("v3d.pwr=fw"), rst: has("v3d.pwr=rst") };
         let t0 = sched::monotonic_ns();
         let res = power::power_on(MmioRegs { hub, core, sms }, &mut env);
         // Bus errors from the accesses above are asynchronous: catch them here,

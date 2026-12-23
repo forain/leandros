@@ -30,6 +30,7 @@ pub(crate) mod kenv;
 mod irqfd;
 mod memslot;
 mod ring;
+mod sleeplock;
 mod vcpu;
 mod vm;
 
@@ -130,17 +131,34 @@ pub(crate) fn init() {
     archm::post_init();
 }
 
+/// While it lives, a kill of the thread group waits for this thread (`kenv::must_finish`): declared before the first
+/// reference to a KVM object, so it is dropped after the last one.
+struct Finish;
+impl Finish { fn begin() -> Finish { kenv::must_finish(true); Finish } }
+impl Drop for Finish { fn drop(&mut self) { kenv::must_finish(false); } }
+
+/// Longest sleep of a vCPU: a group stop does not wake a thread inside [`Finish`], so it has to look by itself.
+pub(crate) const MAX_BLOCK_NS: u64 = 100_000_000;
+
 /// sys_ioctl hook (next to `syncfile_ioctl::intercept`): every `0xAE` ioctl on
 /// /dev/kvm or a KVM object fd. `None` leaves everything else to the VFS.
 pub(crate) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
     if (cmd >> 8) & 0xff != ::kvm::abi::ioctl::KVMIO { return None; }
     match vfs::vfs_get_node_kind(pid, fd)? {
-        vfs::VnodeKind::KvmObj { id } => Some(match lookup(id)? {
-            Obj::Vm(v) => vm::ioctl(&v, pid, cmd, arg),
-            Obj::Vcpu(v) => vcpu::ioctl(&v, pid, cmd, arg),
-            Obj::Dev(d) => device::ioctl(&d, pid, cmd, arg),
-        }),
-        vfs::VnodeKind::DynamicDevice { port, .. } if port == KVM_PORT.load(Ordering::Acquire) => Some(dev::ioctl(pid, cmd, arg)),
+        vfs::VnodeKind::KvmObj { id } => {
+            let _finish = Finish::begin();
+            let obj = lookup(id)?;
+            let r = match &obj {
+                Obj::Vm(v) => vm::ioctl(v, pid, cmd, arg),
+                Obj::Vcpu(v) => vcpu::ioctl(v, pid, cmd, arg),
+                Obj::Dev(d) => device::ioctl(d, pid, cmd, arg),
+            };
+            Some(r) // `obj` drops here, then `_finish`
+        }
+        vfs::VnodeKind::DynamicDevice { port, .. } if port == KVM_PORT.load(Ordering::Acquire) => {
+            let _finish = Finish::begin(); // KVM_CREATE_VM holds a new VM before its fd exists
+            Some(dev::ioctl(pid, cmd, arg))
+        }
         _ => None,
     }
 }
@@ -155,6 +173,7 @@ pub(crate) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
     // fd-table lookup on every file mmap.
     if vm::NVMS.load(Ordering::Acquire) == 0 { return None; }
     let id = vfs::kvm_obj_of_fd(pid, fd)?;
+    let _finish = Finish::begin();
     let Some(Obj::Vcpu(v)) = lookup(id) else { return Some(-19) }; // ENODEV: only vCPU fds map
     if !v.vm.owned(pid) { return Some(-5); }
     if flags & MAP_SHARED == 0 || prot & 4 != 0 { return Some(-22); }

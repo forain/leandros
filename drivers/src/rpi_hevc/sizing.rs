@@ -25,6 +25,16 @@ pub const STATUS_PU_EXHAUSTED: u32 = 16;
 /// Upper bound for a grown scratch buffer (stops a hostile stream from eating memory).
 pub const SCRATCH_MAX: usize = 96 << 20;
 
+/// Timeouts in a row after which the decoder is no longer reset but stays off.
+pub const RESETS_MAX: u32 = 3;
+
+/// Did switching the clock off and on reset the block? `before` / `after`: registers the job had programmed. Proven only when
+/// the firmware said the clock was off, and every one that was not 0 reads 0 now. A block that keeps its registers
+/// was only paused and may go on writing to the buffers of the job.
+pub fn reset_proven(clock_was_off: bool, before: &[u32], after: &[u32]) -> bool {
+    clock_was_off && before.len() == after.len() && before.iter().any(|&b| b != 0) && after.iter().all(|&a| a == 0)
+}
+
 pub const fn align_up(x: usize, a: usize) -> usize { (x + a - 1) / a * a }
 
 /// Linux `hevc_d_round_up_size`.
@@ -66,6 +76,15 @@ pub fn colmv_picsize(w: u32, h: u32) -> usize { colmv_stride(w) * (align_up(h as
 
 /// Guard length for a block of `block` bytes holding `len` usable bytes.
 pub fn guard_len(block: usize, len: usize) -> usize { block.saturating_sub(len).min(GUARD_MAX) }
+
+/// Guard bytes behind a frame of `frame` bytes that the hardware writes straight into a buffer of `cap` bytes
+/// at `phys`; `None`: it must not (out of the decoder's reach below `limit`, not page aligned, or no room for a
+/// guard, so an overrun would leave the buffer).
+pub fn direct_guard(phys: usize, cap: usize, frame: usize, limit: usize) -> Option<usize> {
+    if phys == 0 || phys & 4095 != 0 || frame == 0 || phys.checked_add(cap)? > limit { return None; }
+    let slack = cap.checked_sub(frame)?;
+    if slack < GUARD_MIN { None } else { Some(slack.min(GUARD_MAX)) }
+}
 
 /// Guard byte `i` (a rolling pattern so neither a zero fill nor a constant fill passes).
 pub const fn guard_byte(i: usize) -> u8 { (i as u8).wrapping_mul(31) ^ 0xA5 }

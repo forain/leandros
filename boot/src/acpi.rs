@@ -329,43 +329,55 @@ pub unsafe fn find_power_info(rsdp_phys: u64, hhdm_offset: u64) -> Option<AcpiPo
     Some(p)
 }
 
+/// Does the AML contain the name segment `name`? A byte search: it may find a match inside other data (a false yes),
+/// never miss a name.
+pub fn aml_names(aml: &[u8], name: &[u8; 4]) -> bool { aml.windows(4).any(|w| w == name) }
+
 /// Call `f` with the AML of the DSDT and of every SSDT (raw table bytes,
 /// header included). For cheap byte-pattern scans, not interpretation.
 ///
+/// True when `f` saw them all. False: a table was left out because its length is not plausible (less than its header, or
+/// 4 MiB and more), or the DSDT or the root table was not found; what `f` did not find may still be there.
+///
 /// # Safety
 /// The ACPI tables must be readable through the HHDM at `hhdm_offset`.
-pub unsafe fn for_each_aml_table(rsdp_phys: u64, hhdm_offset: u64, f: &mut dyn FnMut(&[u8])) {
-    let table = |phys: u64, sig: &[u8; 4]| -> Option<&'static [u8]> {
+pub unsafe fn for_each_aml_table(rsdp_phys: u64, hhdm_offset: u64, f: &mut dyn FnMut(&[u8])) -> bool {
+    // None: not a table with this signature. Some(false): one that was left out.
+    let mut table = |phys: u64, sig: &[u8; 4]| -> Option<bool> {
         if phys == 0 { return None; }
         let t = (phys + hhdm_offset) as *const u8;
         if core::slice::from_raw_parts(t, 4) != sig { return None; }
         let len = read_u32(t.add(4)) as usize;
-        if len <= 36 || len >= 4 << 20 { return None; }
-        Some(core::slice::from_raw_parts(t, len))
+        if len == 36 { return Some(true); } // a header alone
+        if len < 36 || len >= 4 << 20 { return Some(false); }
+        f(core::slice::from_raw_parts(t, len));
+        Some(true)
     };
+    let mut all = false;
     if let Some(fadt) = find_table(rsdp_phys, hhdm_offset, b"FACP") {
         let len = read_u32(fadt.add(4)) as usize;
         let mut dsdt_phys = if len >= 44 { read_u32(fadt.add(40)) as u64 } else { 0 };
         if len >= 148 && read_u64(fadt.add(140)) != 0 { dsdt_phys = read_u64(fadt.add(140)); }
-        if let Some(aml) = table(dsdt_phys, b"DSDT") { f(aml); }
+        all = table(dsdt_phys, b"DSDT") == Some(true);
     }
-    if rsdp_phys == 0 { return; }
+    if rsdp_phys == 0 { return false; }
     let rsdp = (rsdp_phys + hhdm_offset) as *const u8;
-    if core::slice::from_raw_parts(rsdp, 8) != RSDP_SIG { return; }
+    if core::slice::from_raw_parts(rsdp, 8) != RSDP_SIG { return false; }
     let (root_phys, entry_size) = if *rsdp.add(15) >= 2 && read_u64(rsdp.add(24)) != 0 {
         (read_u64(rsdp.add(24)), 8usize)
     } else {
         (read_u32(rsdp.add(16)) as u64, 4usize)
     };
-    if root_phys == 0 { return; }
+    if root_phys == 0 { return false; }
     let root = (root_phys + hhdm_offset) as *const u8;
     let len = read_u32(root.add(4)) as usize;
-    if len < 36 || len > 1 << 20 { return; }
+    if len < 36 || len > 1 << 20 { return false; }
     for i in 0..(len - 36) / entry_size {
         let e = root.add(36 + i * entry_size);
         let phys = if entry_size == 8 { read_u64(e) } else { read_u32(e) as u64 };
-        if let Some(aml) = table(phys, b"SSDT") { f(aml); }
+        if table(phys, b"SSDT") == Some(false) { all = false; }
     }
+    all
 }
 
 /// Locate `Name(_S5_, Package(){SLP_TYPa, SLP_TYPb, ...})` in raw AML — the

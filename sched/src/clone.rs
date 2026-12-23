@@ -132,6 +132,22 @@ fn inherit_signal_actions(child: &mut task::Task, parent_tgid: u32) {
     }
 }
 
+/// A child whose tables exist (`before_enqueue`) but which is in no run queue yet. Dropped as it is, it gives them back.
+struct Unborn<U: FnOnce(u32)> { pid: u32, undo: Option<U> }
+
+impl<U: FnOnce(u32)> Unborn<U> {
+    fn new(pid: u32, undo: U) -> Self { crate::ksync::must_finish_begin(); Self { pid, undo: Some(undo) } }
+    /// It is in the run queue.
+    fn born(mut self) { self.undo = None; }
+}
+
+impl<U: FnOnce(u32)> Drop for Unborn<U> {
+    fn drop(&mut self) {
+        if let Some(u) = self.undo.take() { u(self.pid); }
+        crate::ksync::must_finish_end();
+    }
+}
+
 /// Perform a POSIX `fork()`.
 ///
 /// `frame_ptr` — virtual address of the `UserFrame` saved on the parent's
@@ -143,13 +159,17 @@ fn inherit_signal_actions(child: &mut task::Task, parent_tgid: u32) {
 /// child the instant it is enqueued, and if the child's first syscall
 /// (`pipe()`, `open()`) beats the fd-table clone, the VFS creates a fresh
 /// empty table and hands the child fd 0/1 for regular files — aliasing
-/// stdin/stdout.
+/// stdin/stdout.  A negative result fails the fork with that errno.
+///
+/// `undo` gives back what `before_enqueue` took, when it or anything after it
+/// fails.  From the one to the other, or to the child in the run queue, a kill
+/// of the parent's group waits for this thread: nobody else knows the child.
 ///
 /// Returns the child PID (> 0) to the parent, or a negative `errno` on error:
 /// * `-12` ENOMEM  — OOM or run queue full
 /// * `-38` ENOSYS  — architecture not supported
-pub fn fork_current(frame_ptr: usize, before_enqueue: impl FnOnce(u32)) -> isize {
-    fork_current_with(frame_ptr, ForkOpts::default(), before_enqueue)
+pub fn fork_current(frame_ptr: usize, before_enqueue: impl FnOnce(u32) -> isize, undo: impl FnOnce(u32)) -> isize {
+    fork_current_with(frame_ptr, ForkOpts::default(), before_enqueue, undo)
 }
 
 /// The clone(2)/clone3(2) options a copy-the-address-space fork honours.
@@ -202,10 +222,10 @@ fn join_fs_group(rq: &mut crate::runqueue::RunQueue, parent: u32, child: &mut ta
 }
 
 /// [`fork_current`] with clone flags applied (see [`ForkOpts`]).
-pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl FnOnce(u32)) -> isize {
+pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl FnOnce(u32) -> isize, undo: impl FnOnce(u32)) -> isize {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let _ = (frame_ptr, opts, before_enqueue);
+        let _ = (frame_ptr, opts, before_enqueue, undo);
         return -38; // ENOSYS on other architectures
     }
 
@@ -358,7 +378,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let walks = early_mark.unwrap_or_else(|| crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr }));
+        let mut walks = early_mark.unwrap_or_else(|| crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr }));
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -583,21 +603,29 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         // Give the caller its chance to set up per-child kernel state (VFS
         // fd table) while the child is still invisible to other CPUs.
-        before_enqueue(child_pid);
+        let unborn = Unborn::new(child_pid, undo);
+        let e = before_enqueue(child_pid);
+        if e < 0 {
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return e;
+        }
         if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); crate::killcheck::fork_point(parent_tgid); }
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
-        let (mut protected, mut zapped) = (false, false);
+        let (mut protected, mut zaps) = (false, 0u32);
         let mut rq = loop {
             let rq = super::lock_rq_room(1);
             use crate::aswalk::{Kind, FORKS_REDONE};
             let protect = !protected && walks.missed(Kind::Protect);
-            let zap = !zapped && walks.missed(Kind::Zap);
+            let zap = zaps < 8 && walks.missed(Kind::Zap);
             if !(protect || zap) { break rq; }
             // A write-back or a truncate went through all processes while this child was in none of them. Do to the
-            // whole child what the walk did to its pages; after that no walk of that kind has anything to do in it.
+            // whole child what the walk did to its pages. After that no write-back has anything to do in it; a truncate
+            // begun since can have left private copies past a newer end, so that one is looked for again (bounded).
             drop(rq);
+            if zap { walks.renew(Kind::Zap); }
             if let Some(a) = child.address_space.as_ref() {
                 // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
                 let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
@@ -605,7 +633,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 if zap { a.zap_all_refaultable(); }
             }
             protected |= protect;
-            zapped |= zap;
+            zaps += zap as u32;
             if protect { FORKS_REDONE[Kind::Protect as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
             if zap { FORKS_REDONE[Kind::Zap as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
         };
@@ -662,6 +690,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // The caller's cgroup is being killed: a child nobody has listed goes with it.
         if killed { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
+        unborn.born();
         drop(walks); // the child is where a walk finds it; the wait below may last for ever
         super::wake_up_an_idle_cpu();
         crate::prof::stamp(50);
@@ -710,7 +739,7 @@ fn vfork_wait(child_pid: u32) {
 /// then parks in `__tl_lock` holding `__malloc_lock`, and the process wedges
 /// — cosmic-comp's first keybinding spawn.
 ///
-/// `before_enqueue` mirrors `fork_current`'s hook of the same name: it runs
+/// `before_enqueue` and `undo` mirror `fork_current`'s: the first runs
 /// with the child's PID after construction but before the child is made
 /// runnable, so the caller can duplicate per-process kernel-side state (the
 /// VFS fd table) with no window for the child to run a syscall against a
@@ -726,7 +755,8 @@ pub fn clone_thread(
     ctid:        usize,
     frame_ptr:   usize,
     mntns:       crate::ns::NsId,
-    before_enqueue: impl FnOnce(u32),
+    before_enqueue: impl FnOnce(u32) -> isize,
+    undo:        impl FnOnce(u32),
 ) -> isize {
     #[allow(dead_code)]
     const CLONE_SETTLS:         usize = 0x0008_0000;
@@ -971,7 +1001,13 @@ pub fn clone_thread(
         if flags & CLONE_THREAD == 0 {
             super::inherit_exe_path(parent_tgid, child_pid);
         }
-        before_enqueue(child_pid);
+        let unborn = Unborn::new(child_pid, undo);
+        let e = before_enqueue(child_pid);
+        if e < 0 {
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return e;
+        }
 
         // A new process reports its exit with the CSIGNAL byte (SIGCHLD for
         // fork/vfork, anything for clone, 0 for none); a thread never does.
@@ -1024,6 +1060,7 @@ pub fn clone_thread(
         // The caller's cgroup is being killed: a child nobody has listed goes with it.
         if killed && flags & CLONE_THREAD == 0 { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
+        unborn.born();
         super::wake_up_an_idle_cpu();
 
         // CLONE_VFORK: suspend the parent until the child execve()s or

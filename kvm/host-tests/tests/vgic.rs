@@ -669,3 +669,18 @@ fn level_spi_exit_between_ack_and_eoi_still_resamples() {
     g.sync_out(0, &mut hw, &V3Codec);
     assert_eq!(g.take_resample(), vec![32]);
 }
+
+/// vCPU ids the vGIC was not sized for: no interrupts, no panic.
+#[test]
+fn unknown_vcpu_has_no_interrupts() {
+    let mut g = Vgic::new(Version::V3, 96, 8);
+    g.set_nr_vcpus(2);
+    let mut lrs = [!0u64; 4];
+    assert_eq!(g.flush(5, &mut lrs, &V3Codec), 0);
+    assert_eq!(lrs, [0; 4]);
+    g.fold(5, &lrs, 0, &V3Codec);
+    assert_eq!(g.inject_sgi(5, 1 << 40), 0);
+    assert_eq!(g.set_line(27, 5, true), 0);
+    assert!(!g.pending(5));
+    assert_eq!(g.dbg_irq(5, 27), (false, false, false, false, false));
+}

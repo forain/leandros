@@ -61,6 +61,8 @@ pub fn sleep_forbidden_reason() -> Option<String> {
     }
 }
 pub fn phys_end() -> u64 { unsafe { sys::kapi_phys_end() } }
+/// Give back up to `want` clean page-cache pages below `limit`. Task context, no spin lock held.
+pub fn page_reclaim_below(want: usize, limit: usize) -> usize { unsafe { sys::kapi_page_reclaim_below(want, limit as u64) } }
 pub fn max_order() -> u32 { unsafe { sys::kapi_max_order() } }
 pub fn kva_in_window(va: usize) -> bool { unsafe { sys::kapi_kva_in_window(va) } }
 pub fn kva_stats() -> [u64; 3] { let mut o = [0u64; 3]; unsafe { sys::kapi_kva_stats(o.as_mut_ptr()) }; o }

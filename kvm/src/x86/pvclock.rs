@@ -101,6 +101,16 @@ pub fn ticks_to_ns(delta: u64, khz: u32) -> u64 {
     ((delta as u128 * 1_000_000) / khz as u128) as u64
 }
 
+/// The VM-wide clock where the host's TSCs are not one clock: nanoseconds of the host's monotonic clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonoBase { pub mono0: u64 }
+
+impl MonoBase {
+    pub fn set(&mut self, ns: u64, mono: u64) { self.mono0 = mono.wrapping_sub(ns); }
+    /// A TSC line that is good on this CPU, from now on: `host_tsc` and `mono` are read together on it.
+    pub fn line(&self, host_tsc: u64, mono: u64, khz: u32) -> Master { Master { tsc0: host_tsc, ns0: mono.wrapping_sub(self.mono0), khz } }
+}
+
 /// The VM-wide clock: a linear TSC to nanosecond base. `kvmclock(tsc) = ns0 + ticks_to_ns(tsc - tsc0)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Master { pub tsc0: u64, pub ns0: u64, pub khz: u32 }

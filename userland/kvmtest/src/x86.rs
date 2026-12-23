@@ -115,6 +115,53 @@ global_asm!(r#"
 .section .rodata
 .balign 16
 .code16
+// drswitch: report DR0, load DR0 with ebx, stop; again report DR0
+.globl g_dr_s
+g_dr_s:
+  mov %dr0, %eax
+  mov %eax, (%di)
+  mov %ebx, %dr0
+  mov $0x80, %dx
+  out %al, %dx
+  mov %dr0, %eax
+  mov %eax, 4(%di)
+  out %al, %dx
+  jmp g_dr_s
+.globl g_dr_e
+g_dr_e:
+// hostregs: RDPMC and INVLPGA raise #GP and #UD; the handler (one for each vector, at 0x3000 and 0x3100) counts and skips
+// the instruction (2 or 3 bytes)
+.globl g_hostregs_s
+g_hostregs_s:
+  xor %ecx, %ecx
+  xor %eax, %eax
+  rdpmc
+  .byte 0x0f, 0x01, 0xdf
+  mov $0x80, %dx
+  out %al, %dx
+  hlt
+.globl g_hostregs_e
+g_hostregs_e:
+.globl g_skip2_s
+g_skip2_s:
+  push %bp
+  mov %sp, %bp
+  addw $2, 2(%bp)
+  pop %bp
+  incw 0x2000
+  iretw
+.globl g_skip2_e
+g_skip2_e:
+.globl g_skip3_s
+g_skip3_s:
+  push %bp
+  mov %sp, %bp
+  addw $3, 2(%bp)
+  pop %bp
+  incw 0x2002
+  iretw
+.globl g_skip3_e
+g_skip3_e:
 .globl g_basic_s
 g_basic_s:
   mov $0x1234, %ax
@@ -222,6 +269,20 @@ g_spin_s:
   jmp 1b
 .globl g_spin_e
 g_spin_e:
+.globl g_touch_s
+g_touch_s:
+  mov $0x1000, %ax
+1:
+  mov %ax, %ds
+  incw 0
+  add $0x100, %ax
+  cmp $0x8000, %ax
+  jne 1b
+2:
+  incw 0
+  jmp 2b
+.globl g_touch_e
+g_touch_e:
 .globl g_ro_s
 g_ro_s:
   mov $0x8000, %ax
@@ -257,6 +318,8 @@ g_pv_s:
   mov $0x80, %dx
   out %al, %dx
   out %al, %dx
+  hlt
+  hlt
   hlt
 .globl g_pv_e
 g_pv_e:
@@ -585,8 +648,9 @@ g_la_e:
 "#, options(att_syntax));
 
 extern "C" {
+    static g_dr_s: u8; static g_dr_e: u8; static g_hostregs_s: u8; static g_hostregs_e: u8; static g_skip2_s: u8; static g_skip2_e: u8; static g_skip3_s: u8; static g_skip3_e: u8;
     static g_basic_s: u8; static g_basic_e: u8; static g_cpuid_s: u8; static g_cpuid_e: u8; static g_pio_s: u8; static g_pio_e: u8;
-    static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
+    static g_touch_s: u8; static g_touch_e: u8; static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
     static g_ro_s: u8; static g_ro_e: u8; static g_dirty_s: u8; static g_dirty_e: u8; static g_long_s: u8; static g_long_e: u8;
     static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8; static g_spec_s: u8; static g_spec_e: u8;
@@ -1154,6 +1218,56 @@ extern "C" fn unmap_thread(_a: *mut c_void) -> *mut c_void {
     unsafe { usleep(80_000); munmap(UNMAP_TARGET.0 as *mut c_void, UNMAP_TARGET.1); }
     null_mut()
 }
+/// RDPMC and INVLPGA, and event vectors VMRUN refuses.
+unsafe fn ph_hostinsn() -> bool {
+    let n = b"hostinsn";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_hostregs_s, g_hostregs_e)) else { return false };
+    let mut ev: Events = core::mem::zeroed();
+    ev.exc[0] = 1; ev.exc[1] = 40;
+    if ioctl(x.vcpu, KVM_SET_VCPU_EVENTS, &ev as *const Events) != -1 || errno() != EINVAL_ { return fail(n, b"SET_VCPU_EVENTS with exception vector 40 (want EINVAL)", errno() as u64); }
+    for (vec, at, code) in [(13usize, 0x3000usize, code!(g_skip2_s, g_skip2_e)), (6, 0x3100, code!(g_skip3_s, g_skip3_e))] {
+        core::ptr::copy_nonoverlapping(code.as_ptr(), x.ram.add(at), code.len());
+        (x.ram.add(vec * 4) as *mut u32).write_volatile(at as u32); // IVT: 0000:at
+    }
+    if !expect_io(n, &x, b"RDPMC/INVLPGA guest", 0x80, true, 1) { return false; }
+    if mem16(&x, 0x2000) != 1 { return fail(n, b"RDPMC did not raise #GP, count", mem16(&x, 0x2000) as u64); }
+    if mem16(&x, 0x2002) != 1 { return fail(n, b"INVLPGA did not raise #UD, count", mem16(&x, 0x2002) as u64); }
+    pass(n, b"RDPMC = #GP, INVLPGA = #UD, exception vector 40 refused")
+}
+
+/// DR0-3 are not switched by VMRUN: two vCPUs on one thread must each keep their own.
+unsafe fn ph_drswitch() -> bool {
+    let n = b"drswitch";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(a) = setup_x(n, kvm, code!(g_dr_s, g_dr_e)) else { return false };
+    let Some((vcpu, run)) = new_vcpu(n, a.vm, kvm, 1) else { return false };
+    let b = X { kvm, vm: a.vm, vcpu, run, ram: a.ram };
+    if !real_regs(&b, CODE) { return fail(n, b"regs errno", errno() as u64); }
+    for (x, v, at) in [(&a, 0x1111_1111u64, 0x2000u64), (&b, 0x2222_2222, 0x2010)] {
+        let mut r = get_regs(x); r.rbx = v; r.rdi = at;
+        if ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs) != 0 { return fail(n, b"SET_REGS errno", errno() as u64); }
+    }
+    let both = |step: &[u8]| expect_io(n, &a, step, 0x80, true, 1) && expect_io(n, &b, step, 0x80, true, 1);
+    if !both(b"first read") { return false; }
+    if mem32(&b, 0x2010) != 0 { return fail(n, b"vCPU 1 sees another vCPU's DR0", mem32(&b, 0x2010) as u64); }
+    for _ in 0..8 {
+        if !both(b"second read") { return false; }
+        if mem32(&a, 0x2004) != 0x1111_1111 || mem32(&b, 0x2014) != 0x2222_2222 { return fail(n, b"DR0 of vCPU 0 / 1 after a switch", (mem32(&a, 0x2004) as u64) << 32 | mem32(&b, 0x2014) as u64); }
+        if !both(b"write") { return false; }
+    }
+    let mut d: DbgRegs = core::mem::zeroed();
+    ioctl(a.vcpu, KVM_GET_DEBUGREGS, &mut d as *mut DbgRegs);
+    if d.db[0] != 0x1111_1111 { return fail(n, b"GET_DEBUGREGS after the guest's write", d.db[0]); }
+    d.db[0] = 0x3333_3333;
+    if ioctl(a.vcpu, KVM_SET_DEBUGREGS, &d as *const DbgRegs) != 0 { return fail(n, b"SET_DEBUGREGS errno", errno() as u64); }
+    if !both(b"after SET_DEBUGREGS") { return false; }
+    if mem32(&a, 0x2004) != 0x3333_3333 { return fail(n, b"guest reads the DR0 userspace set", mem32(&a, 0x2004) as u64); }
+    pass(n, b"DR0-3 belong to the vCPU: kept across switches between two vCPUs, not visible to the other, in step with GET/SET_DEBUGREGS")
+}
+
 unsafe fn ph_unmapmid() -> bool {
     let n = b"unmapmid";
     let kvm = open_kvm();
@@ -1167,6 +1281,19 @@ unsafe fn ph_unmapmid() -> bool {
     let r = exit_reason(&x);
     if rc != 0 || r != X_INTERNAL { return fail(n, b"KVM_RUN after unmapping the guest RAM (want exit 17)", r as u64); }
     pass(n, b"munmap of guest RAM under a running vCPU: NPT flush + kick, next fault exits INTERNAL_ERROR (17)")
+}
+
+/// inc %bx; mov %bx, 0x2000; jmp back: a store that the MMIO path can decode too.
+const G_STORE: [u8; 7] = [0x43, 0x89, 0x1e, 0x00, 0x20, 0xeb, 0xf9];
+
+unsafe fn ph_pinslot() -> bool {
+    let n = b"pinslot";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, &G_STORE) else { return false };
+    // Slot 0 ends before the page the guest stores to: that one is slot 1's.
+    if set_slot(x.vm, 0, 0, 0, 0, x.ram) != 0 || set_slot(x.vm, 0, 0, 0, 0x2000, x.ram) != 0 { return fail(n, b"slot 0 errno", errno() as u64); }
+    pin_slot(n, x.vm, x.vcpu, x.run, 0x2000)
 }
 
 unsafe fn ph_forkvm() -> bool {
@@ -1287,6 +1414,17 @@ unsafe fn ph_kvmclock() -> bool {
     if !expect(n, &x, b"hlt", X_HLT) { return false; }
     let rec3: [u8; 32] = ram_bytes(&x, 0x3000);
     if rec3[29] & 2 == 0 { return fail(n, b"GUEST_STOPPED not set after KVMCLOCK_CTRL, flags", rec3[29] as u64); }
+    // A record that replaces it keeps the bit until the guest has cleared it (as on Linux).
+    let mut ver = le32(&rec3[0..]);
+    for seen in [false, true] {
+        if seen { x.ram.add(0x3000 + 29).write_volatile(rec3[29] & !2); }
+        if ioctl(x.vm, KVM_SET_CLOCK_, &set as *const ClockData) != 0 { return fail(n, b"SET_CLOCK errno", errno() as u64); }
+        if !expect(n, &x, b"next hlt", X_HLT) { return false; }
+        let r: [u8; 32] = ram_bytes(&x, 0x3000);
+        if le32(&r[0..]) == ver { return fail(n, b"record not republished after GUEST_STOPPED, version", ver as u64); }
+        ver = le32(&r[0..]);
+        if (r[29] & 2 == 0) != seen { return fail(n, if seen { b"GUEST_STOPPED came back after the guest cleared it, flags" } else { b"GUEST_STOPPED lost before the guest saw it, flags" }, r[29] as u64); }
+    }
     pass(n, b"KVM leaves, record/wall clock published and consistent with GET_CLOCK, SET_CLOCK republishes, KVMCLOCK_CTRL sets GUEST_STOPPED")
 }
 
@@ -1368,6 +1506,7 @@ const KVM_CHECK_EXTENSION_: usize = 0xAE03;
 /// LeandrOS private read-only caps: kvm.srso mode (1 = IBPB on every exit) and the exit-IBPB count.
 const KVM_CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 const KVM_CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
+const KVM_CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
 
 /// Guest SPEC_CTRL (dynamic passthrough after the first non-zero write), VIRT_SSBD, and the kvm.srso knob: with
 /// ibpb_exit every exit issues an IBPB (the count follows the exits), with off none does. Also prints the round-trip
@@ -1385,6 +1524,8 @@ unsafe fn ph_specctrl() -> bool {
     let virt = e8 & (1 << 25) != 0;
     let mode = ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_SRSO) as u64;
     let Some(x) = setup_x(n, kvm, code!(g_spec_s, g_spec_e)) else { return false };
+    // Userspace saves and restores it whatever the guest's CPUID says (none is set yet).
+    if get_msr(x.vcpu, 0x48) != Some(0) || !set_msr(x.vcpu, 0x48, 0) { return fail(n, b"GET/SET_MSRS SPEC_CTRL without the CPUID bits", 0); }
     if ioctl(x.vcpu, KVM_SET_CPUID2, &mut C as *mut Cpuid2) != 0 { return fail(n, b"SET_CPUID2 errno", errno() as u64); }
     const LOOP: u32 = 4000;
     (x.ram.add(0x2040) as *mut u32).write_volatile(LOOP);
@@ -1861,12 +2002,436 @@ unsafe fn ph_splitreplay() -> bool {
     pass(n, b"QEMU split-mode setup replayed: caps, SPLIT_IRQCHIP(24) (25 and late enable refused), 24 MSI routes, MP_STATE, GET/SET_LAPIC equal to Linux's reset pages, IRQ_LINE_STATUS")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 33] = [
+/// The MXCSR bits of this CPU: a guest image may use exactly these.
+fn mxcsr_mask() -> u32 {
+    #[repr(C, align(16))] struct Fx([u32; 128]);
+    let mut b = Fx([0; 128]);
+    unsafe { core::arch::asm!("fxsave64 ({})", in(reg) b.0.as_mut_ptr(), options(att_syntax, nostack)); }
+    if b.0[7] == 0 { 0xffbf } else { b.0[7] }
+}
+
+/// Values from the VMM that the host loads into its own registers.
+unsafe fn ph_hostregs() -> bool {
+    let n = b"hostregs";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_basic_s, g_basic_e)) else { return false };
+    let mask = mxcsr_mask();
+    // A reserved MXCSR bit is refused. Every bit the CPU has is accepted.
+    static mut BUF: [u32; 1024] = [0; 1024];
+    let buf = core::ptr::addr_of_mut!(BUF) as *mut u32;
+    if ioctl(x.vcpu, KVM_GET_XSAVE_, buf) != 0 { return fail(n, b"GET_XSAVE errno", errno() as u64); }
+    for bit in 0..32 {
+        buf.add(6).write(1 << bit);
+        let rc = ioctl(x.vcpu, KVM_SET_XSAVE_, buf);
+        if mask & (1 << bit) != 0 { if rc != 0 { return fail(n, b"SET_XSAVE refuses a valid MXCSR bit", bit); } }
+        else if rc != -1 || errno() != EINVAL_ { return fail(n, b"SET_XSAVE accepts a reserved MXCSR bit", bit); }
+    }
+    buf.add(6).write(0x1f80);
+    if ioctl(x.vcpu, KVM_SET_XSAVE_, buf) != 0 { return fail(n, b"SET_XSAVE errno", errno() as u64); }
+    let mut f: Fpu = core::mem::zeroed();
+    ioctl(x.vcpu, KVM_GET_FPU, &mut f as *mut Fpu);
+    f.mxcsr = 0xffff_ffff;
+    if ioctl(x.vcpu, KVM_SET_FPU, &f as *const Fpu) != 0 { return fail(n, b"SET_FPU errno", errno() as u64); }
+    ioctl(x.vcpu, KVM_GET_FPU, &mut f as *mut Fpu);
+    if f.mxcsr != mask { return fail(n, b"MXCSR after SET_FPU of all ones is not the CPU's mask", f.mxcsr as u64); }
+    let mut m = Msrs { n: 1, pad: 0, e: [MsrEnt { index: 0xc000_0103, res: 0, data: u64::MAX }; 8] };
+    if ioctl(x.vcpu, KVM_SET_MSRS, &mut m as *mut Msrs) != 1 { return fail(n, b"SET_MSRS(TSC_AUX)", errno() as u64); }
+    ioctl(x.vcpu, KVM_GET_MSRS, &mut m as *mut Msrs);
+    if m.e[0].data != 0xffff_ffff { return fail(n, b"TSC_AUX keeps 32 bits", m.e[0].data); }
+    // All of it is loaded for the guest here.
+    if !expect_io(n, &x, b"guest with these values", 0x80, true, 1) { return false; }
+    pass(n, b"SET_XSAVE takes exactly the MXCSR bits of the CPU, SET_FPU drops the others, TSC_AUX has 32 bits, the guest runs with them")
+}
+
+/// XSETBV is a kernel instruction: at CPL 3 it is #GP, and the guest's XCR0 stays.
+unsafe fn ph_xsetbvcpl() -> bool {
+    let n = b"xsetbvcpl";
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 27) == 0 { return skip(n, b"the host does not use XSAVE"); }
+    for cpl in [0u8, 3] {
+        let kvm = open_kvm();
+        if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+        // xsetbv; out %al, $0x80; hlt. No IDT: the #GP ends in a shutdown.
+        let Some(x) = setup_x(n, kvm, &[0x0f, 0x01, 0xd1, 0xe6, 0x80, 0xf4]) else { return false };
+        if !long_regs(&x) { return fail(n, b"long-mode sregs errno", errno() as u64); }
+        let p = x.ram as *mut u64;
+        for t in [0x3000, 0x4000, 0x5000] { *p.add(t / 8) |= 4; } // user pages
+        let mut s: Sregs = core::mem::zeroed();
+        ioctl(x.vcpu, KVM_GET_SREGS, &mut s as *mut Sregs);
+        s.cr4 |= 1 << 18;
+        s.cs.dpl = cpl; s.cs.selector = 8 | cpl as u16;
+        s.ss.dpl = cpl; s.ss.selector = 16 | cpl as u16;
+        if ioctl(x.vcpu, KVM_SET_SREGS, &s as *const Sregs) != 0 { return fail(n, b"SET_SREGS errno", errno() as u64); }
+        let mut c: Xcrs = core::mem::zeroed();
+        c.n = 1; c.x[0].value = 3;
+        if ioctl(x.vcpu, KVM_SET_XCRS, &c as *const Xcrs) != 0 { return fail(n, b"SET_XCRS errno", errno() as u64); }
+        let mut r = get_regs(&x);
+        r.rax = 1; r.rcx = 0; r.rdx = 0; r.rflags = 0x3002; // IOPL 3: the OUT works at either level
+        ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs);
+        if cpl == 0 {
+            if !expect_io(n, &x, b"XSETBV at CPL 0", 0x80, true, 1) { return false; }
+            ioctl(x.vcpu, KVM_GET_XCRS, &mut c as *mut Xcrs);
+            if c.x[0].value != 1 { return fail(n, b"XCR0 after XSETBV at CPL 0", c.x[0].value); }
+        } else if !expect(n, &x, b"XSETBV at CPL 3 (want a shutdown by #GP)", X_SHUTDOWN) { return false; }
+        close(kvm);
+    }
+    pass(n, b"XSETBV sets XCR0 at CPL 0 and is #GP at CPL 3")
+}
+
+/// A long REP string on a device the kernel serves itself: KVM_RUN still answers signals.
+unsafe fn ph_repdev() -> bool {
+    let n = b"repdev";
+    const DEV: u64 = 1 << 39;  // 512 GiB of guest addresses, every page the LAPIC page
+    const MEM: u64 = 2 << 39;  // 512 GiB of guest addresses, every page the RAM page 0x20000
+    const COUNT: u64 = 1 << 36;
+    const KVM_IOEVENTFD_: usize = 0x4040_ae79;
+    #[repr(C)] struct IoEv { datamatch: u64, addr: u64, len: u32, fd: c_int, flags: u32, pad: [u8; 36] }
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    // (step, code, RSI, RDI, bytes per iteration)
+    let cases: [(&[u8], [u8; 3], u64, u64, u64); 4] = [
+        (b"REP STOS to the LAPIC page", [0xf3, 0xab, 0xf4], 0, DEV, 4),
+        (b"REP MOVS from the LAPIC page to RAM", [0xf3, 0xa5, 0xf4], DEV, MEM, 4),
+        (b"REP MOVS from the LAPIC page to itself", [0xf3, 0xa5, 0xf4], DEV, DEV, 4),
+        (b"REP OUTS to an ioeventfd", [0xf3, 0x6e, 0xf4], MEM, 0, 1),
+    ];
+    for (step, code, rsi, rdi, sz) in cases {
+        let kvm = open_kvm();
+        if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+        let Some((vm, ram, xs)) = split_vm(n, kvm, &code, 1) else { return false };
+        let x = xs[0].as_ref().unwrap();
+        if !long_regs(x) { return fail(n, b"long-mode sregs errno", errno() as u64); }
+        let p = ram as *mut u64;
+        for (slot, t, leaf) in [(1usize, 0x10000u64, 0xfee0_0000u64 | 0x13), (2, 0x13000, 0x20000 | 3)] {
+            p.add(0x3000 / 8 + slot).write(t | 3);
+            for (lvl, e) in [(0u64, t + 0x1000 | 3), (1, t + 0x2000 | 3), (2, leaf)] {
+                for i in 0..512 { p.add((t + lvl * 0x1000) as usize / 8 + i).write(e); }
+            }
+        }
+        let fd = eventfd(0, EFD_NONBLOCK);
+        let e = IoEv { datamatch: 0, addr: 0x99, len: 1, fd, flags: 2, pad: [0; 36] }; // PIO
+        if ioctl(vm, KVM_IOEVENTFD_, &e as *const IoEv) != 0 { return fail(n, b"IOEVENTFD errno", errno() as u64); }
+        let mut r = get_regs(x);
+        r.rax = 0; r.rcx = COUNT; r.rdx = 0x99; r.rsi = rsi; r.rdi = rdi;
+        ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs);
+        let mut left = COUNT;
+        for _ in 0..2 {
+            KICK_TARGET = pthread_self();
+            let mut t = 0usize;
+            pthread_create(&mut t, null(), kick_thread, null_mut());
+            let t0 = now_ns();
+            let (rc, e) = xrun(x);
+            let dt = (now_ns() - t0) / 1_000_000;
+            pthread_join(t, null_mut());
+            if rc != -1 || e != EINTR_ { Line::new().s(step).flush(); return fail(n, b"KVM_RUN after SIGUSR1 (want EINTR), exit reason", exit_reason(x) as u64); }
+            if dt > 1500 { Line::new().s(step).flush(); return fail(n, b"ms until the signal ended KVM_RUN", dt); }
+            // Registers of a whole number of iterations.
+            let g = get_regs(x);
+            let done = COUNT - g.rcx;
+            if g.rcx >= left || g.rip != CODE { Line::new().s(step).flush(); return fail(n, b"no progress, or RIP moved; RCX", g.rcx); }
+            if (rsi != 0 && g.rsi != rsi + done * sz) || (rdi != 0 && g.rdi != rdi + done * sz) { Line::new().s(step).flush(); return fail(n, b"RSI/RDI do not match RCX, iterations", done); }
+            left = g.rcx;
+        }
+        close(fd); close(x.vcpu); close(vm); close(kvm);
+    }
+    pass(n, b"a signal ends KVM_RUN in REP STOS/MOVS on the LAPIC page and REP OUTS to an ioeventfd with 2^36 iterations, registers consistent")
+}
+
+extern "C" {
+    fn sched_setaffinity(pid: c_int, len: usize, mask: *const u64) -> c_int;
+    fn sched_getaffinity(pid: c_int, len: usize, mask: *mut u64) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn geteuid() -> u32;
+}
+const SIGKILL: c_int = 9;
+const SIGCONT: c_int = 18;
+const SIGSTOP: c_int = 19;
+const WNOHANG: c_int = 1;
+const WUNTRACED: c_int = 2;
+
+/// Pin the calling thread (and the threads it creates from now on) to its first CPU; returns the old mask.
+unsafe fn pin_one_cpu() -> Option<[u64; 16]> {
+    let mut old = [0u64; 16];
+    if sched_getaffinity(0, 128, old.as_mut_ptr()) < 0 || old[0] == 0 { return None; }
+    let mut one = [0u64; 16];
+    one[0] = old[0] & old[0].wrapping_neg();
+    if sched_setaffinity(0, 128, one.as_ptr()) != 0 { return None; }
+    Some(old)
+}
+
+struct Share { vcpu: c_int, target: usize, rc: c_int }
+extern "C" fn share_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let s = &mut *(a as *mut Share);
+        // Runs only when the scheduler takes the CPU from the vCPU thread.
+        for _ in 0..20 { usleep(1000); }
+        let mut t = 0usize;
+        KICK_TARGET = s.target;
+        pthread_create(&mut t, null(), kick_thread, null_mut());
+        let mut r = Regs::default();
+        s.rc = ioctl(s.vcpu, KVM_GET_REGS, &mut r as *mut Regs); // waits for the end of KVM_RUN
+        pthread_join(t, null_mut());
+    }
+    null_mut()
+}
+
+/// A guest that only computes must not keep its CPU for itself: other threads pinned there go on.
+unsafe fn ph_vcpushare() -> bool {
+    let n = b"vcpushare";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_spin_s, g_spin_e)) else { return false };
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    let Some(old) = pin_one_cpu() else { return fail(n, b"pin to one CPU errno", errno() as u64) };
+    let mut s = Share { vcpu: x.vcpu, target: pthread_self(), rc: -1 };
+    let mut t = 0usize;
+    pthread_create(&mut t, null(), share_thread, &mut s as *mut Share as *mut c_void);
+    let t0 = now_ns();
+    let (rc, e) = xrun(&x);
+    let dt = (now_ns() - t0) / 1_000_000;
+    pthread_join(t, null_mut());
+    sched_setaffinity(0, 128, old.as_ptr());
+    if rc != -1 || e != EINTR_ { return fail(n, b"KVM_RUN after SIGUSR1 (want EINTR), exit reason", exit_reason(&x) as u64); }
+    if s.rc != 0 { return fail(n, b"KVM_GET_REGS of a second thread", s.rc as u64); }
+    if dt > 5000 { return fail(n, b"ms until the threads on the same CPU were done", dt); }
+    pass(n, b"threads on the CPU of a spinning guest run; an ioctl of another thread on the vCPU waits for KVM_RUN")
+}
+
+struct Flush { vm: c_int, run: *mut u8, ram: *mut u8, target: usize, rounds: u64, err: u64, done: core::sync::atomic::AtomicBool }
+extern "C" fn flush_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let f = &mut *(a as *mut Flush);
+        let page = f.ram.add(0x2000);
+        let t0 = now_ns();
+        while now_ns() - t0 < 2_000_000_000 && f.err == 0 {
+            // Each step takes the page the guest writes out of its nested table, which waits for the vCPU.
+            if mprotect(page as *mut c_void, 4096, 1) != 0 || mprotect(page as *mut c_void, 4096, 3) != 0 { f.err = 1; }
+            if munmap(page as *mut c_void, 4096) != 0 { f.err = 2; }
+            if mmap(page as *mut c_void, 4096, 3, 0x32, -1, 0) as *mut u8 != page { f.err = 3; }
+            if set_slot(f.vm, 1, 0, 0x2000, 0, page) != 0 || set_slot(f.vm, 1, 1, 0x2000, 4096, page) != 0 { f.err = 4; }
+            if set_slot(f.vm, 1, 0, 0x2000, 4096, page) != 0 { f.err = 5; }
+            f.rounds += 1;
+            // The guest gets the page back now and then, else there is nothing to flush.
+            if f.rounds % 4 == 0 { usleep(1000); }
+        }
+        f.done.store(true, core::sync::atomic::Ordering::SeqCst);
+        wr8(f.run, R_IMM, 1); // for a KVM_RUN that starts after the signal
+        pthread_kill(f.target, SIGUSR1);
+    }
+    null_mut()
+}
+
+/// Guest memory changes from a thread on the CPU of a spinning guest: the nested TLB flush waits until the vCPU is out of
+/// the guest.
+unsafe fn ph_flushshare() -> bool {
+    let n = b"flushshare";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_spin_s, g_spin_e)) else { return false };
+    // The page the guest writes gets a slot of its own, so that the code stays mapped.
+    if set_slot(x.vm, 0, 0, 0, 0, x.ram) != 0 || set_slot(x.vm, 0, 0, 0, 0x2000, x.ram) != 0
+        || set_slot(x.vm, 1, 0, 0x2000, 4096, x.ram.add(0x2000)) != 0 { return fail(n, b"memslots errno", errno() as u64); }
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    let Some(old) = pin_one_cpu() else { return fail(n, b"pin to one CPU errno", errno() as u64) };
+    let mut f = Flush { vm: x.vm, run: x.run, ram: x.ram, target: pthread_self(), rounds: 0, err: 0, done: core::sync::atomic::AtomicBool::new(false) };
+    let fp = &mut f as *mut Flush;
+    let mut t = 0usize;
+    let t0 = now_ns();
+    pthread_create(&mut t, null(), flush_thread, fp as *mut c_void);
+    let mut bad = None;
+    while !(*fp).done.load(core::sync::atomic::Ordering::SeqCst) {
+        let (rc, e) = xrun(&x);
+        // Without the slot the write is an MMIO exit, without the host page EFAULT.
+        let ok = if rc == 0 { exit_reason(&x) == X_MMIO_ } else { e == EINTR_ || e == EFAULT_ };
+        if !ok && bad.is_none() { bad = Some(if rc == 0 { exit_reason(&x) as u64 } else { 1000 + e as u64 }); }
+    }
+    pthread_join(t, null_mut());
+    let dt = (now_ns() - t0) / 1_000_000;
+    sched_setaffinity(0, 128, old.as_ptr());
+    if let Some(b) = bad { return fail(n, b"KVM_RUN: exit reason, or 1000 + errno", b); }
+    if (*fp).err != 0 { return fail(n, b"memory change failed, step", (*fp).err); }
+    if (*fp).rounds < 10 { return fail(n, b"rounds of memory changes in 2 s (want 10)", (*fp).rounds); }
+    if dt > 20_000 { return fail(n, b"ms for 2 s of memory changes", dt); }
+    pass(n, b"mprotect, munmap/mmap and memslot changes from a thread on the CPU of a spinning guest")
+}
+const X_MMIO_: u32 = 6;
+
+unsafe fn live_vms(kvm: c_int) -> c_int { ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_VMS) }
+
+/// A line of /proc/kobjcount.
+unsafe fn kobj(name: &[u8]) -> Option<u64> {
+    extern "C" { fn read(fd: c_int, buf: *mut u8, n: usize) -> isize; }
+    let fd = open(b"/proc/kobjcount\0".as_ptr(), 0);
+    if fd < 0 { return None; }
+    let mut b = [0u8; 512];
+    let r = read(fd, b.as_mut_ptr(), b.len());
+    close(fd);
+    let l = b[..r.max(0) as usize].split(|c| *c == b'\n').find(|l| l.starts_with(name) && l.get(name.len()) == Some(&b' '))?;
+    Some(l[name.len() + 1..].iter().take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (*c - b'0') as u64))
+}
+
+/// waitpid with a time limit; None when it is over.
+unsafe fn wait_ms(pid: c_int, opts: c_int, ms: u64) -> Option<c_int> {
+    let t0 = now_ns();
+    loop {
+        let mut st = 0 as c_int;
+        if waitpid(pid, &mut st, opts | WNOHANG) == pid { return Some(st); }
+        if now_ns() - t0 > ms * 1_000_000 { return None; }
+        usleep(1000);
+    }
+}
+unsafe fn vms_back(kvm: c_int, want: c_int) -> bool {
+    let t0 = now_ns();
+    while live_vms(kvm) != want { if now_ns() - t0 > 5_000_000_000 { return false; } usleep(1000); }
+    true
+}
+
+/// Written by the vCPU thread of a child, read by the parent (a shared page).
+struct Runs { returned: core::sync::atomic::AtomicU64 }
+struct RunCtx { vcpu: c_int, runs: *const Runs }
+extern "C" fn run_for_ever(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let c = &*(a as *const RunCtx);
+        loop {
+            let _ = vrun(c.vcpu);
+            (*c.runs).returned.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+/// The child's side: a VM whose vCPU runs in a second thread on the same CPU. Halted needs an in-kernel LAPIC.
+unsafe fn vmm_child(n: &[u8], halted: bool, runs: *const Runs) -> c_int {
+    let kvm = open_kvm();
+    if kvm < 0 { _exit(3); }
+    let vcpu = if halted {
+        let Some((_, _, xs)) = split_vm(n, kvm, code!(g_hlt_s, g_hlt_e), 1) else { _exit(4) };
+        xs[0].as_ref().unwrap().vcpu
+    } else {
+        let Some(x) = setup_x(n, kvm, code!(g_touch_s, g_touch_e)) else { _exit(4) };
+        x.vcpu
+    };
+    if pin_one_cpu().is_none() { _exit(5); }
+    static mut CTX: RunCtx = RunCtx { vcpu: -1, runs: null() };
+    CTX = RunCtx { vcpu, runs };
+    let mut t = 0usize;
+    if pthread_create(&mut t, null(), run_for_ever, core::ptr::addr_of_mut!(CTX) as *mut c_void) != 0 { _exit(6); }
+    vcpu
+}
+unsafe fn shared_runs(n: &[u8]) -> Option<*const Runs> {
+    let p = mmap(null_mut(), 4096, 3, 0x21, -1, 0);
+    if p as isize == -1 { fail(n, b"mmap shared errno", errno() as u64); return None; }
+    Some(p as *const Runs)
+}
+
+/// The end of a VMM whose vCPU thread is in KVM_RUN, or switched out in the middle of it, gives everything back.
+unsafe fn ph_vmkill() -> bool {
+    let n = b"vmkill";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if geteuid() != 0 { return skip(n, b"only root can read the VM count"); }
+    let base = live_vms(kvm);
+    let Some(runs) = shared_runs(n) else { return false };
+    const ROUNDS: u64 = 60;
+    let (Some(obj0), Some(pins0)) = (kobj(b"kvmobj"), kobj(b"pins")) else { return fail(n, b"no kvmobj or pins in /proc/kobjcount", 0) };
+    for round in 0..ROUNDS {
+        let by_kill = round % 2 == 0;
+        let pid = fork();
+        if pid < 0 { return fail(n, b"fork errno", errno() as u64); }
+        if pid == 0 {
+            vmm_child(n, false, runs);
+            // Busy, so that the vCPU thread is often switched out in KVM_RUN when the end comes.
+            let t0 = now_ns();
+            while by_kill || now_ns() - t0 < (20 + round % 7) * 1_000_000 { core::hint::spin_loop(); }
+            _exit(0);
+        }
+        if by_kill {
+            // Wait until the VM exists, then let the guest touch its memory.
+            let t0 = now_ns();
+            while live_vms(kvm) == base && now_ns() - t0 < 5_000_000_000 { usleep(500); }
+            usleep(20_000 + (round % 7) as u32 * 1000);
+            kill(pid, SIGKILL);
+        }
+        let Some(st) = wait_ms(pid, 0, 10_000) else { kill(pid, SIGKILL); return fail(n, b"the VMM did not end in 10 s, round", round) };
+        if st != if by_kill { SIGKILL } else { 0 } { return fail(n, b"wait status", st as u64); }
+        if !vms_back(kvm, base) { return fail(n, b"a VM is left behind, round", round); }
+        // A leaked guest keeps 112 pages pinned. Other programs (a GPU driver) may pin a few meanwhile.
+        let t0 = now_ns();
+        loop {
+            let (obj, pins) = (kobj(b"kvmobj").unwrap_or(u64::MAX), kobj(b"pins").unwrap_or(u64::MAX));
+            if obj <= obj0 && pins <= pins0 + 64 { break; }
+            if now_ns() - t0 > 5_000_000_000 {
+                if obj > obj0 { return fail(n, b"KVM objects left behind", obj - obj0); }
+                return fail(n, b"pinned pages left behind", pins - pins0);
+            }
+            usleep(1000);
+        }
+    }
+    pass(n, b"kill -9 and exit_group with a spinning guest leave no VM, KVM object or pinned page behind")
+}
+
+/// A signal for one thread (there is no libc wrapper to rely on).
+unsafe fn tgkill(tgid: c_int, tid: c_int, sig: c_int) {
+    core::arch::asm!("syscall", inlateout("rax") 234usize => _, in("rdi") tgid as usize, in("rsi") tid as usize, in("rdx") sig as usize,
+        lateout("rcx") _, lateout("r11") _, options(nostack));
+}
+
+/// SIGSTOP and SIGCONT of a VMM: the vCPU thread leaves KVM_RUN for the stop, whether its guest spins or sleeps in HLT.
+unsafe fn ph_vmstop() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    let n = b"vmstop";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if geteuid() != 0 { return skip(n, b"only root can read the VM count"); }
+    let base = live_vms(kvm);
+    let Some(runs) = shared_runs(n) else { return false };
+    // 0: spinning guest, 1: halted guest, 2: spinning guest while the main thread waits for the vCPU and gets the signal.
+    for mode in 0..3u64 {
+        let pid = fork();
+        if pid < 0 { return fail(n, b"fork errno", errno() as u64); }
+        if pid == 0 {
+            let vcpu = vmm_child(n, mode == 1, runs);
+            loop {
+                usleep(1000);
+                let mut r = Regs::default();
+                if mode == 2 && ioctl(vcpu, KVM_GET_REGS, &mut r as *mut Regs) != 0 { _exit(7); }
+            }
+        }
+        let t0 = now_ns();
+        while live_vms(kvm) == base && now_ns() - t0 < 5_000_000_000 { usleep(500); }
+        usleep(100_000);
+        let mut why: Option<&[u8]> = None;
+        for _ in 0..10 {
+            let before = (*runs).returned.load(SeqCst);
+            if mode == 2 { tgkill(pid, pid, SIGSTOP); } else { kill(pid, SIGSTOP); }
+            match wait_ms(pid, WUNTRACED, 5000) {
+                Some(st) if st & 0xffff == (SIGSTOP << 8) | 0x7f => {}
+                _ => { why = Some(b"no stop status within 5 s, mode"); break; }
+            }
+            // Longer than the 100 ms after which a halted vCPU looks: all threads are parked now.
+            usleep(150_000);
+            let parked = (*runs).returned.load(SeqCst);
+            usleep(50_000);
+            if (*runs).returned.load(SeqCst) != parked { why = Some(b"the vCPU thread runs in a stopped process, mode"); break; }
+            kill(pid, SIGCONT);
+            let t0 = now_ns();
+            while (*runs).returned.load(SeqCst) == before && now_ns() - t0 < 5_000_000_000 { usleep(1000); }
+            if (*runs).returned.load(SeqCst) == before { why = Some(b"KVM_RUN did not return for the stop, mode"); break; }
+            usleep(5000);
+        }
+        kill(pid, SIGKILL);
+        let ended = wait_ms(pid, 0, 10_000);
+        if let Some(w) = why { return fail(n, w, mode); }
+        if ended != Some(SIGKILL) { return fail(n, b"end after SIGKILL, mode", mode); }
+        if !vms_back(kvm, base) { return fail(n, b"a VM is left behind, mode", mode); }
+    }
+    pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
+}
+
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 43] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
-    (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
+    (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
-    (b"specctrl", ph_specctrl),
+    (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
+    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop),
 ];
 

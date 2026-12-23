@@ -86,10 +86,13 @@ pub fn attr_mode(kind: u32, id: u32, name: &str) -> u32 {
 /// Attribute text, or -errno.
 pub fn show(kind: u32, id: u32, name: &str, out: &mut [u8]) -> Result<usize, i32> {
     let o = ops().ok_or(-19)?;
+    // A sensor may sleep, and the end of its driver waits until nobody is inside: a killed reader must get out.
+    let _stay = sched::ksync::must_finish();
     let r = (o.show)(o.ctx, kind, id, name.as_ptr(), name.len(), out.as_mut_ptr(), out.len());
     if r < 0 { Err(r as i32) } else { Ok((r as usize).min(out.len())) }
 }
 pub fn store(kind: u32, id: u32, name: &str, data: &[u8]) -> i32 {
+    let _stay = sched::ksync::must_finish(); // see `show`
     match ops() { Some(o) => (o.store)(o.ctx, kind, id, name.as_ptr(), name.len(), data.as_ptr(), data.len()), None => -19 }
 }
 /// Registration generation of an object (0 = gone).

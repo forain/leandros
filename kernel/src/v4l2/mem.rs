@@ -22,11 +22,16 @@ impl Mem {
 
     pub fn is_empty(&self) -> bool { self.cap == 0 }
 
+    /// Allocated here, not an imported dma-buf.
+    pub fn is_own(&self) -> bool { self.own }
+
     /// `len` bytes of zeroed contiguous memory (rounded up to a page; the
     /// buddy block behind it is a power of two pages).
-    pub fn alloc(len: usize) -> Result<Mem, isize> {
+    /// The memory lies below the physical address `limit` (a device that cannot reach all of it;
+    /// `usize::MAX` = anywhere).
+    pub fn alloc_below(len: usize, limit: usize) -> Result<Mem, isize> {
         let pages = len.div_ceil(4096).max(1);
-        let (obj, phys, order) = drivers::drm_device_interface::kernel_buf_alloc(pages as u32).ok_or(ENOMEM)?;
+        let (obj, phys, order) = drivers::drm_device_interface::kernel_buf_alloc(pages as u32, limit).ok_or(ENOMEM)?;
         Ok(Mem { obj, own: true, phys, order, cap: 4096usize << order })
     }
 
@@ -42,6 +47,11 @@ impl Mem {
     }
 
     pub fn capacity(&self) -> usize { self.cap }
+
+    /// Never free these pages: a device may still write to them. Takes a reference nobody gives back.
+    pub fn pin_forever(&self) {
+        if self.obj != 0 { let _ = drivers::drm_device_interface::bo_acquire_obj(self.obj); }
+    }
 
     pub fn bytes(&self, n: usize) -> &mut [u8] {
         let n = n.min(self.cap);

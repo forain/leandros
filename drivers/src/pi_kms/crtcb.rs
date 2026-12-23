@@ -14,6 +14,7 @@
 //! An unplug tears the pipe down (`on_down`): pending events complete, the CRTC reads inactive.
 //! The PV1 interrupt is requested at the first modeset, never at boot.
 
+use crate::fx16::Fx16;
 use super::*;
 use super::bpolicy;
 use super::hotplug;
@@ -41,6 +42,8 @@ struct B {
     /// Overlay + cursor planes of this CRTC, the UPM blocks of hidden / grown ones (base, handle, frame
     /// count then; freed two vblanks later), and the primary the newest list shows.
     slots: plane::SlotSet,
+    /// Overlay planes of the commit being applied (as CRTC A's).
+    staged: plane::Staged,
     upm_stale: Vec<(u32, u32, u32)>,
     last_prim: Option<Prim>,
     pend_len: usize,
@@ -176,7 +179,7 @@ pub fn modeset(m: &Mode) -> Result<(), DriverError> {
     request_irq_once();
     *BS.lock() = Some(B { mode: sink, upm, cur: head, cur_len: 1, cur_obj: 0, pend: 0, pend_obj: 0, pending: false, ev: 0, issued_ns: 0,
         extra: Vec::new(), stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd1_count(),
-        slots: plane::SlotSet::new(), upm_stale: Vec::new(), last_prim: None, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS],
+        slots: plane::SlotSet::new(), staged: plane::Staged::new(), upm_stale: Vec::new(), last_prim: None, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS],
         cur_cursor: None, pend_cursor: None });
     MODESETS.fetch_add(1, Ordering::Relaxed);
     BLANKED.store(false, Ordering::Release);
@@ -223,11 +226,11 @@ pub fn restore() {
 
 /// Light the blanked pipe again in its old mode (the first flip after a console hand-off).
 fn relight() -> Result<(), DriverError> {
-    let (m, reqs, objs) = BS.lock().as_ref().map(|b| (b.mode, b.slots.req, b.slots.obj)).ok_or(DriverError::NotFound)?;
+    let (m, reqs, objs, staged) = BS.lock().as_ref().map(|b| (b.mode, b.slots.req, b.slots.obj, b.staged)).ok_or(DriverError::NotFound)?;
     teardown("console restore relight");
     modeset(&m)?;
     // The planes the compositor set stay set across the blank.
-    if let Some(b) = BS.lock().as_mut() { b.slots.req = reqs; b.slots.obj = objs; }
+    if let Some(b) = BS.lock().as_mut() { b.slots.req = reqs; b.slots.obj = objs; b.staged = staged; }
     Ok(())
 }
 
@@ -342,7 +345,7 @@ fn teardown(why: &str) {
     for o in [b.cur_obj, b.pend_obj].into_iter().chain(ovs).filter(|&o| o != 0).chain(b.retire.iter().map(|x| x.0)) { dri::v3d_scanout_unref(o); }
     if let Some(s) = STATE.lock().as_mut() {
         s.upm.free(b.upm.0, b.upm.2);
-        for u in b.slots.upm.iter().flatten() { s.upm.free(u.0, u.2); }
+        for u in b.slots.blocks() { s.upm.free(u.0, u.2); }
         for u in b.upm_stale.iter() { s.upm.free(u.0, u.1); }
     }
     log(&format!("[pikms] crtcb: CRTC B off ({})\n", why));
@@ -548,7 +551,10 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     }
     let b = g.as_mut().ok_or(DriverError::NotFound)?;
     let p = Prim { obj, phys, pitch, w, h };
-    let comp = compose(b, &p)?;
+    // The commit's overlay planes go into the same list as its primary.
+    let (old, _) = apply_staged(b);
+    let comp = match compose(b, &p) { Ok(c) => c, Err(e) => { b.slots.undo(&old); return Err(e); } };
+    b.staged = plane::Staged::new();
     let comp_head = comp.head;
     install(b, comp, &p, false);
     b.ev = ev;
@@ -574,12 +580,18 @@ struct Comp {
     cursor: Option<(usize, plane::Placed)>,
 }
 
+/// Hide slot `i`; its HVS memory is freed once the HVS has surely left it.
+fn hide_slot(b: &mut B, i: usize) {
+    let B { slots, upm_stale, frames, .. } = b;
+    slots.hide(i, &mut |base, h| upm_stale.push((base, h, *frames)));
+}
+
 /// Write a list showing `p` plus every visible plane; takes one BO reference per plane (and the primary).
 fn compose(b: &mut B, p: &Prim) -> Result<Comp, DriverError> {
     if p.obj != 0 && !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
     let (cw, chh) = (b.mode.hdisplay, b.mode.vdisplay);
     let (vw, vh) = (p.w.min(cw), p.h.min(chh));
-    let req = plane::Req { fb: plane::Fb { phys: p.phys, pitch: p.pitch, w: p.w, h: p.h, argb: false }, src: [0, 0, vw << 16, vh << 16], x: 0, y: 0, w: vw, h: vh, alpha: 0xffff, blend: 2 };
+    let req = plane::Req { fb: plane::Fb { phys: p.phys, pitch: p.pitch, w: p.w, h: p.h, argb: false, yuv: None }, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(vw), Fx16::px(vh)], x: 0, y: 0, w: vw, h: vh, alpha: 0xffff, blend: 2 };
     let placed = match plane::place(&req, cw, chh) {
         Ok(Some(pl)) => pl,
         _ => { if p.obj != 0 { dri::v3d_scanout_unref(p.obj); } return Err(DriverError::InvalidParameter); }
@@ -594,6 +606,7 @@ fn compose(b: &mut B, p: &Prim) -> Result<Comp, DriverError> {
     };
     let c = b.slots.compose(&prim_words, cw, chh, &mut s.upm, &mut |base, h| retired.push((base, h)),
         &mut |_, o| dri::v3d_scanout_ref_obj(o));
+    if c.no_mem { proc::set_err("crtcb: no HVS memory for a plane"); }
     b.upm_stale.extend(retired.into_iter().map(|(base, h)| (base, h, frames)));
     let head = s.alloc.alloc(c.len, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 }));
     drop(g);
@@ -670,26 +683,39 @@ pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
     }
 }
 
-/// Show (`Some((obj, req))`) or hide overlay `idx`.
-pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(), DriverError> {
+/// Note what the commit being applied asks of overlay `idx` (as `pi_kms::overlay_stage`).
+pub fn overlay_stage(idx: usize, plane_req: Option<(u32, plane::Req)>, zpos: Option<u32>) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
     let mut g = BS.lock();
     let Some(b) = g.as_mut() else {
         // Hiding a plane of a CRTC that is off is already true.
         return if plane_req.is_none() { Ok(()) } else { Err(DriverError::NotFound) };
     };
-    match plane_req {
-        Some((obj, r)) => { b.slots.req[idx] = Some(r); b.slots.obj[idx] = obj; }
-        None => {
-            if b.slots.req[idx].is_none() { return Ok(()); }
-            let frames = b.frames;
-            let mut gone = None;
-            b.slots.hide(idx, &mut |base, h| gone = Some((base, h, frames)));
-            b.upm_stale.extend(gone);
-        }
-    }
+    b.staged.set(idx, plane_req, zpos);
     OVL_SETS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The commit failed before anything of it was shown.
+pub fn overlay_drop() {
+    if let Some(b) = BS.lock().as_mut() { b.staged = plane::Staged::new(); }
+}
+
+fn apply_staged(b: &mut B) -> (plane::Saved, bool) {
+    let B { slots, staged, upm_stale, frames, .. } = b;
+    slots.apply(staged, &mut |base, h| upm_stale.push((base, h, *frames)))
+}
+
+/// Show the staged planes with the primary that is up; nothing to do when the commit's flip took them.
+pub fn overlay_show() -> Result<(), DriverError> {
+    let mut g = BS.lock();
+    let Some(b) = g.as_mut() else { return Ok(()) };
+    if b.staged.is_empty() { return Ok(()); }
+    let (old, changed) = apply_staged(b);
+    b.staged = plane::Staged::new();
+    if !changed { return Ok(()); }
     let r = rebuild(&mut g);
+    if r.is_err() { if let Some(b) = g.as_mut() { b.slots.undo(&old); } }
     drop(g);
     after_rebuild();
     r
@@ -716,8 +742,8 @@ pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool 
     let mut g = BS.lock();
     let Some(b) = g.as_mut() else { return false };
     b.slots.req[plane::CURSOR] = Some(plane::Req {
-        fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true },
-        src: [0, 0, size << 16, size << 16], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
+        fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true, yuv: None },
+        src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
     });
     b.slots.obj[plane::CURSOR] = 0;
     CURSOR_SETS.fetch_add(1, Ordering::Relaxed);
@@ -762,10 +788,7 @@ pub fn cursor_hide() {
     let mut g = BS.lock();
     let Some(b) = g.as_mut() else { return };
     if b.slots.req[plane::CURSOR].is_none() { return; }
-    let frames = b.frames;
-    let mut gone = None;
-    b.slots.hide(plane::CURSOR, &mut |base, h| gone = Some((base, h, frames)));
-    b.upm_stale.extend(gone);
+    hide_slot(b, plane::CURSOR);
     let _ = rebuild(&mut g);
     drop(g);
     after_rebuild();
