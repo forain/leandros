@@ -522,6 +522,12 @@ impl Core {
         pc.irq_mark[k - 1].load(Relaxed) as usize
     }
 
+    /// Interrupts entered but not left, and saves not restored, on `cpu`.
+    pub fn pending(&self, cpu: usize) -> (u32, u32) {
+        let pc = self.cpu(cpu);
+        (pc.irq_n.load(Relaxed), pc.save_n.load(Relaxed))
+    }
+
     /// Class `i` (table slot): `(key, kind, flags, site)`, `None` if empty.
     pub fn class_at(&self, i: usize) -> Option<(usize, u32, u32, usize)> {
         let c = self.classes.get(i)?;
