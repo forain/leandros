@@ -320,6 +320,9 @@ unsafe fn socket_namespace() {
     check(b"netns_first_kept\0", up(s0), first);
     for s in [s0, s1, s2] { sc(nr::CLOSE, s, 0, 0, 0, 0); }
     check(b"netns_closed\0", up(s1), EBADF);
+    // No terminal call either on a number that was never open.
+    let mut t = [0u8; 64];
+    check(b"ioctl_not_open\0", sc(nr::IOCTL, 900, 0x5401, t.as_mut_ptr() as i64, 0, 0), EBADF);
 }
 
 #[no_mangle]

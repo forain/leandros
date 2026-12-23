@@ -16404,7 +16404,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     {
         use net_server::rtnetlink as nl;
         // The socket's namespace, not the caller's (Linux sock_net).
-        let Some(ns) = net_server::fd_netns(pid, fd) else { return -9 };
+        // `ns_ref` keeps it to the end, also when the socket is closed meanwhile.
+        let Some(ns_ref) = net_server::fd_netns(pid, fd) else { return -9 };
+        let ns = ns_ref.id();
         let links = nl::current_links(ns);
         if cmd as u32 == nl::SIOCGIFCONF {
             // struct ifconf { int ifc_len; (pad) char *ifc_buf; }
@@ -17164,6 +17166,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if fd <= 2 && !console_proxy && !vfs::fd_is_console_stdio(pid, fd) {
         return ENOTTY;
     }
+    // Nothing above took it, and the TTY server does not look at the
+    // descriptor: one that is not open is EBADF, whatever the command. A socket
+    // or an epoll instance arrives as its handle, so it is open.
+    if fd > 2 && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
 
     // termios/winsize are copied with CONSOLE_TERMIOS held: bounce them.
     tty_ioctl_bounce(cmd, arg, |karg| {
