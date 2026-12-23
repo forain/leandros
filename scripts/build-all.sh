@@ -153,6 +153,10 @@ source "$ROOT_DIR/scripts/lib/deny-warnings.sh"
 # KVM body reaches the kernel only through kvm::kenv (modsplit2 K2).
 "$ROOT_DIR/scripts/check-kvm-seam.sh" >/dev/null || { "$ROOT_DIR/scripts/check-kvm-seam.sh"; echo "kvm seam check failed"; exit 1; }
 
+# A program's address is copied through the checking helpers, or its check is on record.
+python3 "$ROOT_DIR/scripts/check-user-copies.py" --selftest && python3 "$ROOT_DIR/scripts/check-user-copies.py" \
+    || { echo "user copy check failed"; exit 1; }
+
 # Emit `.stack_sizes` (exact per-function frame sizes, straight from the
 # backend) into the linked kernel, and refuse to ship one whose frames threaten
 # the kernel stack. A frame larger than the 128 KiB stack does not fault — the
