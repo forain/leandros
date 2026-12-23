@@ -10411,7 +10411,7 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
     let pid = current_pid();
     let tg = sched::tgid_of(pid);
     let fd2 = match resolve_at_path(dirfd, path_ptr) {
-        Ok(p) => match follow_magic_final_open(p) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
+        Ok(p) => match follow_magic_final_open(p, flags) { Ok(p) => vfs_open_resolved(p.ptr(), flags, mode), Err(e) => e },
         Err(e) => e,
     };
     // The fast fd took the last slot: the general open fails EMFILE only because of it (no compare).
@@ -10457,7 +10457,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let flags = uflags;
     let path = if flags & OPEN_O_NOFOLLOW == 0 {
-        match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e }
+        match follow_magic_final_open(path, flags) { Ok(p) => p, Err(e) => return e }
     } else { path };
     vfs_open_resolved(path.ptr(), flags, mode)
 }
@@ -10604,12 +10604,12 @@ fn fd_dir_kpath(at: &FdPlace) -> Option<KPath> {
 /// `/proc/<pid>/fd/N`, which the VFS reopens itself) is returned unchanged.
 fn follow_magic_final(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, false) }
 
-/// `follow_magic_final` for an open: an fd link whose file lost its name reopens by handle
-/// (`/proc/self/fd/N` passed through to the VFS). Never for exec or path operations: those must
-/// apply the mount's noexec/nosuid flags, which a by-handle reopen cannot see.
-fn follow_magic_final_open(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, true) }
+/// `follow_magic_final` for an open: an fd link to a file on a mounted filesystem stays `/proc/self/fd/N`, and the VFS opens
+/// that file by handle, with the flags of the descriptor's mount. A name found for it may be another file's by the time it is
+/// opened. Not for exec or path operations, which work on a path, nor for O_TMPFILE, which wants a directory to make a file in.
+fn follow_magic_final_open(kp: KPath, flags: usize) -> Result<KPath, isize> { follow_magic_final_x(kp, flags & 0o20000000 == 0) }
 
-fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
+fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
     let b = kp.bytes();
     if let Some((pid, rest)) = proc_magic(b, b"exe") {
         if rest.is_empty() {
@@ -10655,8 +10655,8 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
             return KPath::from_ns(r);
         }
     }
-    // /proc/<own pid>/fd/N naming a file on a mounted filesystem: reopen it
-    // by its path. The VFS reopens tmpfs files and memfds itself (by
+    // /proc/<own pid>/fd/N naming a file on a mounted filesystem: its path, for
+    // all but an open. The VFS reopens tmpfs files and memfds itself (by
     // identity, which a path cannot do for an unlinked memfd), so those keep
     // the /proc path; another process's table is not reachable from here.
     if let Some((fd, below)) = proc_own_fd(b) {
@@ -10667,9 +10667,15 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                 at.kind,
                 Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none());
             if mounted {
+                if open {
+                    // The VFS takes the mount from the descriptor, with the file.
+                    let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
+                    k.set_via(at.unrecorded());
+                    return Ok(k);
+                }
                 let mns = sched::current_mntns();
                 if mns != 0 {
-                    // Reopen through the namespace tree so ro/nodev/mask and
+                    // Resolve through the namespace tree so ro/nodev/mask and
                     // link resolution apply, then prove it is the same file.
                     if let Some(p) = fd_ns_path(mns, &at, b"") {
                         let mut kp2 = KPath::from_ns_mnt(p, mns)?;
@@ -10677,34 +10683,17 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                         let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
                         let m2 = make_vfs_msg(vfs::VFS_STAT, &[kp2.ptr() as u64, b2.as_mut_ptr() as u64]);
                         if vfs_reply_val(&vfs::handle_held(&m1, current_pid(), &file)) < 0 { return Err(-2); }
-                        // The dead name (unlinked or replaced) no longer reaches the file: the VFS reopens it by
-                        // handle (same inode, the caller's access checked against it) through /proc/self/fd/N.
-                        let by_handle = || {
-                            if !by_handle_ok { return Err(-2); }
-                            let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
-                            k.set_via(at.unrecorded());
-                            Ok(k)
-                        };
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
-                        if r == -2 { return by_handle(); }
                         if r < 0 { return Err(r); }
-                        if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return by_handle(); }
+                        // The name is another file's by now.
+                        if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return Err(-2); }
                         kp2.set_via(at.via(mns, Some(kp2.mnt_id)));
                         return Ok(kp2);
                     }
                 }
-                if mns != 0 {
-                    return match KPath::of_file(&at) {
-                        Err(-2) if by_handle_ok => {
-                            let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
-                            k.set_via(at.unrecorded());
-                            Ok(k)
-                        }
-                        r => r,
-                    };
-                }
+                if mns != 0 { return KPath::of_file(&at); }
                 if let Some(host) = at.host.as_deref() {
-                    // Unlinked or replaced: its dead path no longer names the file, the VFS reopens by handle.
+                    // Unlinked or replaced: its dead path no longer names the file.
                     let mut hk = KPath::raw(host);
                     let (mut a, mut b2) = ([0u8; STAT_SIZE], [0u8; STAT_SIZE]);
                     let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
@@ -10712,8 +10701,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                     if vfs_reply_val(&vfs::handle_held(&m1, current_pid(), &file)) >= 0 {
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
                         if r == -2 || (r >= 0 && vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize)) {
-                            if !by_handle_ok { return Err(-2); }
-                            return Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()));
+                            return Err(-2);
                         }
                     }
                     hk.set_via(at.via(mns, None));
@@ -10816,7 +10804,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     if resolve == 0 {
         let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
         let path = if flags & O_NOFOLLOW == 0 {
-            match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e }
+            match follow_magic_final_open(path, flags) { Ok(p) => p, Err(e) => return e }
         } else { path };
         return vfs_open_resolved(path.ptr(), flags, mode as usize);
     }
@@ -10830,7 +10818,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     }
     let kp = match KPath::from_ns(ns) { Ok(k) => k, Err(e) => return e };
     let kp = if follow_final {
-        match follow_magic_final_open(kp) { Ok(k) => k, Err(e) => return e }
+        match follow_magic_final_open(kp, flags) { Ok(k) => k, Err(e) => return e }
     } else { kp };
     // Every symlink on the way was resolved above; a final one that appeared
     // since must not be followed behind the walk's back.

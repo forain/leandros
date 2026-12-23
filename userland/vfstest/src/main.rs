@@ -1280,6 +1280,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_flock_conflict() { failures += 1; }
     if !test_fcntl_byte_range_conflict() { failures += 1; }
     if !test_mount_fd_share_stress() { failures += 1; }
+    if !test_reopen_while_renamed(b"reopen_renamed_file\0", false) { failures += 1; }
+    if !test_reopen_while_renamed(b"reopen_renamed_dir\0", true) { failures += 1; }
     if !test_ofd_locks(b"/tmp/vt_ofd_lock\0", b"ofd_locks_tmpfs\0") { failures += 1; }
     if !test_ofd_locks(b"/home/.vfstest/vt_ofd_lock\0", b"ofd_locks_f2fs\0") { failures += 1; }
     if !test_permission_enforced() { failures += 1; }
@@ -2054,6 +2056,47 @@ unsafe fn test_mount_fd_share_stress() -> bool {
         if !good || st != 0 { ok = false; }
         if !ok { break; }
     }
+    report(name, ok)
+}
+
+/// open("/proc/self/fd/N") opens the file the descriptor has while another process keeps giving its name to another file.
+unsafe fn test_reopen_while_renamed(name: &[u8], dir: bool) -> bool {
+    let (a, b, c) = (b"/home/.vfstest/rn_a\0".as_ptr(), b"/home/.vfstest/rn_b\0".as_ptr(), b"/home/.vfstest/rn_c\0".as_ptr());
+    let clear = || for p in [a, b, c] { unlink(p); rmdir(p); };
+    clear();
+    let mut ok = true;
+    for p in [a, b] {
+        if dir { ok &= mkdir(p, 0o755) == 0; }
+        else { let f = open(p, O_CREAT | O_WRONLY, 0o644); ok &= f >= 0; close(f); }
+    }
+    let fd = open(a, O_RDONLY, 0);
+    let want = dev_ino_fd(fd);
+    ok &= fd >= 0;
+    let pid = if ok { fork() } else { -1 };
+    if pid == 0 { loop { rename(a, c); rename(b, a); rename(c, b); } }
+    if pid > 0 {
+        let mut p = [0u8; 40];
+        fmt_fd_path(&mut p, fd);
+        for _ in 0..2000 {
+            let n = open(p.as_ptr(), O_RDONLY, 0);
+            ok &= n >= 0 && dev_ino_fd(n) == want;
+            if n >= 0 { close(n); }
+            if !ok { break; }
+        }
+        syscall2(SYS_KILL_, pid as usize, 9);
+        wait4(pid, core::ptr::null_mut(), 0, core::ptr::null_mut());
+        // A directory is not made or emptied by an open.
+        if dir { ok &= open(p.as_ptr(), O_RDONLY | O_CREAT, 0o644) == -1 && get_errno() == 21; }
+        else {
+            // Without any name too.
+            clear();
+            let n = open(p.as_ptr(), O_RDONLY, 0);
+            ok &= n >= 0 && dev_ino_fd(n) == want;
+            if n >= 0 { close(n); }
+        }
+    } else { ok = false; }
+    if fd >= 0 { close(fd); }
+    clear();
     report(name, ok)
 }
 

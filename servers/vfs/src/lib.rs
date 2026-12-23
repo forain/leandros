@@ -2887,13 +2887,15 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
             pipe_ref_inc(&k);
             Ok(k)
         }).unwrap_or(Err(-2)),
-        // A file on a mounted filesystem: reopen by the path the owning
-        // server reports for it, through the ordinary forwarded open, so the
-        // new description has a fresh offset and the new flags.
+        // A file on a mounted filesystem: the same inode, with a fresh offset
+        // and the new flags. (By the path the owning server reports for it
+        // only where that server has no opens by handle.)
         VnodeKind::MountedFile { port, file_id } => {
             // A served mount reopens the inode by handle: an unlinked file has no path to walk, and the access
             // check is the inode's for the new mode (Linux re-runs may_open), not the descriptor's.
             if let Some(sv) = fscore::serve::get(port) {
+                // A directory (`may_open`).
+                if flags & (O_CREAT | O_TRUNC) != 0 && sv.file_info(file_id as u64).map_or(false, |f| f.1) { return Err(-21); }
                 // O_TRUNC runs only after the check that this is still the file (see below).
                 if let Some(v) = sv.reopen_fid(&FSCORE_HOST, file_id as u64, (flags & !O_TRUNC) as u64, pid) {
                     // A FIFO or device: the code of a node, not an errno.
@@ -2910,6 +2912,8 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
                     }
                     return Ok(VnodeKind::MountedFile { port, file_id: v as u32 });
                 }
+                // Closed meanwhile: its old name may be another file's.
+                return Err(-2);
             }
             let mut buf = [0u8; 512];
             let r = reply_val(&handle_fd_path(target, fd, buf.as_mut_ptr() as usize, buf.len() - 1, Some(file)));
@@ -7159,6 +7163,17 @@ fn inotify_arg(msg: &Message, n: usize) -> Option<Vec<u8>> {
     Some(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)).to_vec())
 }
 
+/// The name of the file on descriptor `fd`, in the form of [`inotify_arg`]. None: it is no file with a name.
+fn inotify_fd_path(pid: u32, fd: usize) -> Option<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(4096).ok()?;
+    buf.resize(4096, 0);
+    let n = reply_val(&handle_fd_path(pid, fd, buf.as_mut_ptr() as usize, buf.len(), None));
+    if n <= 0 || n as usize > buf.len() || buf[0] != b'/' { return None; }
+    buf.truncate(n as usize);
+    Some(buf)
+}
+
 /// Inode identity of an existing path: `(st_dev, st_ino)`, link count, kind.
 struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool }
 
@@ -7290,7 +7305,9 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
     match msg.tag {
         VFS_OPEN => {
             let flags = arg(msg, 1) as u32;
-            let path = inotify_arg(msg, 0);
+            // /proc/self/fd/N opens the file the descriptor has: its events are on that file's name.
+            let link = inotify_arg(msg, 0).as_deref().and_then(proc_self_fd_number).filter(|_| flags & O_NOFOLLOW == 0);
+            let path = match link { Some(n) => inotify_fd_path(pid, n), None => inotify_arg(msg, 0) };
             let pre = match &path {
                 Some(p) if flags & (O_CREAT | O_TRUNC) != 0 => inotify_kind_if_watched(p),
                 _ => None,
@@ -7307,6 +7324,11 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             }
             let r = dispatch_inner(msg, pid, h);
             let v = reply_val(&r);
+            // (A blocking open of a FIFO has no descriptor yet.)
+            let opened = if link.is_some() && v >= 0 && fifo_wait_decode(&r).is_none() { inotify_fd_path(pid, v as usize) } else { None };
+            // The number had another file by then: ask for that one.
+            if opened.is_some() && opened != path && perm_watched() && flags & O_PATH == 0 { perm_after = true; }
+            let path = opened.or(path);
             if perm_after && v >= 0 {
                 if let Some(p) = &path {
                     let pr = fan_perm(p, FAN_OPEN_PERM, false);
