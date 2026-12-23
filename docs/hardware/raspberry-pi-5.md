@@ -333,7 +333,8 @@ second flow built on the firmware's **tryboot** feature:
   next `reboot 1` from Pi OS boots the card's good slot (verified on the real Pi 2026-12-05). `/proc/tryboot` shows `state=off|armed|held|confirmed` with `deadline_s`, `left_s` and `holds`.
 - **A kexec-started kernel never arms the deadline.** After `pi-deploy` (kexec) the new kernel inherits `leandros.tryboot=1` in its command line but is not a firmware
   trial; it ignores the marker, so no reset into the other boot partition fires 15 minutes later. `remote.py` also drops `leandros.tryboot=` and
-  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches).
+  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches). A trial kernel clears the firmware's tryboot flag before a kexec, as
+  before a plain reset.
 ### Other boot media
 
 - `RPI5_USBROOT=1 ./scripts/build-all.sh --arch aarch64 --rpi5` builds the **USB-root profile** (`rpi5_usbroot`
