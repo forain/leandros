@@ -138,8 +138,10 @@ mount option `fscore=0|1` per mount.
 * **SEEK_DATA / SEEK_HOLE**: `VFS_LSEEK` whence 3/4 -> `FileOps::seek_data_hole(ino, fh, off, whence, size, cx)`;
   FUSE sends `FUSE_LSEEK` (ENOSYS remembered, then the generic whole-file-is-data answer), the reply is checked to lie
   inside `[off, size]`.
-* **fallocate**: `FUSE_FALLOCATE` with the handle; hole modes drop the cache once they reach it. The VFS
-  (`handle_fallocate`, lane fsrange's file) still refuses everything but mode 0/KEEP_SIZE on mounted files.
+* **fallocate**: `FUSE_FALLOCATE` with the handle, for modes made of KEEP_SIZE, PUNCH_HOLE and ZERO_RANGE; the others are
+  EOPNOTSUPP without asking the daemon (Linux). After a punch or zero range the whole pages inside go from the cache, dirty
+  or not (Linux `truncate_pagecache_range`), so a store through a mapping during the call cannot write the old page back
+  into the hole; edge pages stay and only their part of the hole is zeroed.
 * **mmap / exec**: file mappings are demand-paged page-cache frames with a per-mapping open handle (lane fusemmap, see
   fscore-filemap.md "FUSE shared mappings"): stores through `MAP_SHARED` are seen by other mappers and read(2) and reach the
   daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES

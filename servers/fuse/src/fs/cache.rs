@@ -239,16 +239,28 @@ impl FuseFs {
             for _ in 0..4 { if self.flush_inode_all(Ino(k & filemap::INO_MASK), None).1 { break; } }
         }
     }
-    /// drop_caches: write everything back, then forget the clean pages. A file that is open (or mapped: a mapping
-    /// holds a handle) keeps what a running writer dirtied meanwhile, its size and its error sequence.
+    /// drop_caches: write everything back, then drop the clean pages: what a writer dirtied meanwhile stays, also in a
+    /// file that was opened just now. A file that is open (or mapped: a mapping holds a handle) also keeps its size and
+    /// its error sequence.
     pub(super) fn pc_drop_caches(&self) {
         if !self.tr.dead() { self.flush_all(); }
         let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
         for k in keys {
             let ino = Ino(k & filemap::INO_MASK);
-            let open = self.st.lock().handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some();
-            if open { self.drop_clean_pages(ino); } else { self.pc_forget(ino); }
+            self.drop_clean_pages(ino);
+            self.pc_forget_idle(ino, k);
         }
+    }
+    /// Forget what is kept about a file that is not open and has no dirty page. An open adds its handle under the
+    /// lock held here, and only a handle can write or map: no store can come between the checks and the drop.
+    fn pc_forget_idle(&self, ino: Ino, key: u64) {
+        let s = self.st.lock();
+        if s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some() || KSTORE.dirty_in(key, key) != 0 { return; }
+        if self.pc.keys.lock().remove(&key) { KSTORE.drop_file(key); }
+        self.pc.maps.forget(ino);
+        self.pc.local.lock().remove(&ino.0);
+        self.pc.seen.lock().remove(&ino.0);
+        self.pc.selfw.lock().remove(&ino.0);
     }
     /// The mount is gone (its files are closed, what could be written back is): forget every cached page, also those of
     /// files that were open at a forced unmount or whose daemon died. A module's mount: the kernel drops the key range.
@@ -270,7 +282,7 @@ impl FuseFs {
         self.pc.seen.lock().remove(&ino.0);
         self.pc.selfw.lock().remove(&ino.0);
     }
-    /// The file's data changed under the cache (fallocate hole, remote truncate): flush, then drop it all.
+    /// The file's data may have changed under the cache (an open without KEEP_CACHE): flush, then drop it all.
     pub(super) fn pc_drop_all(&self, ino: Ino) {
         self.pc.seen.lock().remove(&ino.0);
         let cached = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).map_or(false, |k| self.pc.keys.lock().contains(&k));
@@ -279,6 +291,24 @@ impl FuseFs {
         // Back, also without FUSE_WRITEBACK_CACHE: a page that a racing store through a mapping dirtied meanwhile is
         // written, not dropped.
         self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
+    }
+    /// The daemon made a hole in `[off, off + len)` (Linux `truncate_pagecache_range`). The pages wholly inside go, the
+    /// dirty ones too: a store through a mapping dirtied them during the call, and writing such a page back whole would
+    /// put the old bytes around the store into the hole. A page that is only partly inside keeps its other bytes (and
+    /// its dirty state), the part in the hole becomes zero.
+    pub(super) fn pc_hole(&self, ino: Ino, off: u64, len: u64) {
+        static ZERO: [u8; PG] = [0; PG];
+        self.pc.seen.lock().remove(&ino.0);
+        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return };
+        let pg = PG as u64;
+        let end = off.saturating_add(len);
+        let (first, stop) = (off.div_ceil(pg), end / pg); // the whole pages
+        if first < stop { KSTORE.invalidate_range(key, first, stop - 1); }
+        let head = end.min(first * pg);
+        if off < head { KSTORE.update_cached(key, off, &ZERO[..(head - off) as usize]); }
+        let tail = off.max(stop * pg);
+        // (a hole inside one page is all head)
+        if tail >= head && tail < end { KSTORE.update_cached(key, tail, &ZERO[..(end - tail) as usize]); }
     }
     pub(super) fn pc_truncated(&self, ino: Ino, size: u64) {
         // The overlay must not keep a size the truncate just made stale.
