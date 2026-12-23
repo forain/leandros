@@ -551,13 +551,14 @@ impl Turn {
     }
 }
 
-/// The numbers from 1 to `n`, but on a slow machine (one that is emulated) no more than fit into four seconds.
+/// The numbers from 1 to `n`, but on a slow machine (one that is emulated) no more than fit into four seconds; never less
+/// than 30, as a race that was hardly run proves nothing.
 struct Rounds { i: u64, n: u64, since: std::time::Instant }
 impl Rounds { fn new(n: u64) -> Rounds { Rounds { i: 0, n, since: std::time::Instant::now() } } }
 impl Iterator for Rounds {
     type Item = u64;
     fn next(&mut self) -> Option<u64> {
-        if self.i == self.n || (self.i > 0 && self.since.elapsed().as_secs() >= 4) { return None; }
+        if self.i == self.n || (self.i >= 30 && self.since.elapsed().as_secs() >= 4) { return None; }
         self.i += 1;
         Some(self.i)
     }
@@ -1065,7 +1066,7 @@ fn main() {
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "kstore" => if !procs { seal::stores(&mut o); },
                             "sealwrite" => if !procs { seal::seals(&mut o); },
-                            "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
+                            "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
                             "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },

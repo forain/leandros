@@ -8,6 +8,7 @@ extern "C" {
     fn waitid(ty: i32, id: u32, info: *mut u8, fl: i32) -> i32;
     fn socketpair(d: i32, ty: i32, p: i32, sv: *mut i32) -> i32;
     fn getpid() -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn fsync(fd: i32) -> i32;
     fn mremap(old: *mut u8, len: usize, new: usize, fl: i32, ...) -> *mut u8;
 }
@@ -317,8 +318,28 @@ pub fn pipe_fault(o: &mut Out) {
     });
     let c = calls.load(SeqCst);
     o.say(seen == 0 && lost == 0 && odd.load(SeqCst) == 0 && c > rnd.i / 100, "pipefault", "threads",
-          format!("{c} failing calls, {} without EFAULT, {busy} times the number was reserved: {seen} times an end was seen, {lost} descriptors of another thread closed", odd.load(SeqCst)));
+          format!("{} rounds, {c} failing calls, {} without EFAULT, {busy} times the number was reserved: {seen} times an end was seen, {lost} descriptors of another thread closed", rnd.i, odd.load(SeqCst)));
     unsafe { munmap(ro as *mut u8, PG); close(file); }
+}
+
+/// pipe() with its two numbers on two pages, one of which may not be written: EFAULT, no number is taken, and if it is the
+/// first page nothing is stored in the second.
+pub fn pipe_two_pages(o: &mut Out) {
+    let free = || { let f = unsafe { dup(1) }; assert!(f >= 0, "dup: errno {}", errno()); unsafe { close(f); } f };
+    for (first, what) in [(true, "first page read-only"), (false, "second page read-only")] {
+        let m = map(-1, RW, PRIVATE | 0x20).unwrap();
+        let mut bad = Vec::new();
+        for at in [PG - 4, PG - 2] {
+            unsafe { mprotect(m, 2 * PG, RW); m.write_bytes(0x5a, 2 * PG); mprotect(if first { m } else { m.add(PG) }, PG, R); }
+            let before = free();
+            let r = unsafe { pipe(m.add(at) as *mut i32) };
+            if r != -1 || errno() != EFAULT { bad.push(format!("at {at}: result {r}, errno {}", errno())); }
+            if free() != before { bad.push(format!("at {at}: a number stays taken")); }
+            if first && unsafe { std::slice::from_raw_parts(m.add(PG), 8) } != [0x5a; 8] { bad.push(format!("at {at}: stored in the second page")); }
+        }
+        unsafe { munmap(m, 2 * PG); }
+        o.say(bad.is_empty(), &format!("pipefault {what}"), "single", if bad.is_empty() { "EFAULT, nothing left over".into() } else { bad.join("; ") });
+    }
 }
 
 /// A socket is put on the number that a pipe() of another thread is about to take: no copy of the socket is left over. Nobody
