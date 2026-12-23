@@ -11253,12 +11253,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         // `pending`) matters only to a node that is missing (ENOENT) or a block node (it may be gone).
         if devtmpfs::dirty() { devtmpfs::settle(); }
         if let Some(port) = dev_route_port() {
-            let mut go = || fscore::serve::with_direct(port, |sv| sv.open_direct_node(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid, &mut dev_node));
-            let mut r = go();
+            let mut go = || fscore::serve::with_direct_dev(port, |sv| sv.open_direct_node(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid, &mut dev_node));
+            let peek = fscore::vfast::dev_open(&FSCORE_HOST, port, &pbuf[..plen], flags as u64);
+            let mut r = match peek { Some((v, _)) => Some(Some(v)), None => go() };
             if let Some(Some(v)) = r {
                 let blk = v <= -DEVNODE_BASE && v > -FIFO_BASE && (-v - DEVNODE_BASE) >> 32 & 1 == 1;
                 if (v == -2 || blk) && devtmpfs::pending() { devtmpfs::settle(); r = go(); }
             }
+            if let Some((_, n)) = peek { dev_node = n; }
             if let Some(Some(v)) = r { dev_pre = Some((port, v)); }
         }
     }

@@ -218,7 +218,13 @@ Findings:
   (new disks, removed disks) runs only when the open returns ENOENT or a block node, then retries once. Exact:
   a missing node or a node that may have gone away is the only place a stale registry is visible.
 - What is left (~3 %): `walk_fast` hit (hash, per-CPU cache CAS, 120-byte `Node` copies), the `SERVES` read lock in
-  `with_direct`. A per-CPU /dev node memo validated by `cgen`/epoch would remove both.
+  `with_direct`.
+- Since then (card devtmpfs-open-perf, not measured yet) a character device that everybody may open in the asked mode is answered by
+  `vfast::dev_open`: one pointer per CPU to the /dev `Serve` and its per-CPU path cache, which `cgen` and the epoch keep valid. That
+  skips the `SERVES` lock, the reference count on the `Serve`, the credentials cell and the general open. Every other case (block
+  nodes, 0600/0620/0660 nodes, chroot, a miss) goes the way above. To measure: `/bin/cdevtest bench`, min of 5 boots, this branch
+  against its base, x86 KVM and aarch64 (not TCG); `/dev/null` should gain, no row may lose more than 2 %. There is no memfs=0 any more
+  to compare with.
 
 
 ## Default node modes (lane devmodes)
@@ -233,4 +239,4 @@ stdio, and Firefox/ffmpeg decode users are in `video`.
 node's own mode and owner (`dyn_dev_node_meta`: the node is looked up by its registered path on the /dev mount), so
 chmod/chown of `/dev/pipewire` etc. take effect; the by-number table is only the fallback. A failing
 `devtmpfs_init` now panics at boot instead of leaving a degraded /dev.
-Tests: `cdevtest` `dev_default_modes`.
+Tests: `cdevtest` `dev_default_modes`, `dev_open_warm`.

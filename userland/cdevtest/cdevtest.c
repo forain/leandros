@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <time.h>
@@ -204,6 +205,41 @@ static void dev_fd_copy(const char *dir) {
     close(f); close(n);
 }
 
+/* An open answered from what the last one left must see a chmod and a node made anew under the same name. */
+static void dev_open_warm(void) {
+    const char *p = "/dev/cdt_warm"; struct stat st;
+    unlink(p);
+    if (mknod(p, S_IFCHR | 0600, makedev(1, 3))) { printf("cdevtest: FAIL dev_open_warm mknod errno %d\n", errno); fails++; return; }
+    CHECK(chmod(p, 0666) == 0);
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 20; i++) { int f = open(p, O_RDWR); CHECK(f >= 0 && fstat(f, &st) == 0 && st.st_rdev == makedev(1, 3)); close(f); }
+        CHECK(chmod(p, 0644) == 0);
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(65534) || setuid(65534)) _exit(9);
+            int w = open(p, O_RDWR), we = errno, r = open(p, O_RDONLY);
+            _exit(w >= 0 ? 1 : we != EACCES ? 2 : r < 0 ? 3 : 0);
+        }
+        int s = -1;
+        CHECK(c > 0 && waitpid(c, &s, 0) == c);
+        if (s) { printf("cdevtest: FAIL dev_open_warm child status %x\n", s); fails++; }
+        CHECK(chmod(p, 0666) == 0);
+        int f = open(p, O_RDWR); CHECK(f >= 0); close(f);
+        /* the name is /dev/zero for a moment, then gone, then /dev/null again */
+        CHECK(unlink(p) == 0 && open(p, O_RDWR) < 0 && errno == ENOENT);
+        CHECK(mknod(p, S_IFCHR | 0666, makedev(1, 5)) == 0 && chmod(p, 0666) == 0);
+        for (int i = 0; i < 3; i++) {
+            char b = 1;
+            f = open(p, O_RDWR);
+            CHECK(f >= 0 && read(f, &b, 1) == 1 && b == 0 && fstat(f, &st) == 0 && st.st_rdev == makedev(1, 5));
+            close(f);
+        }
+        CHECK(unlink(p) == 0 && mknod(p, S_IFCHR | 0666, makedev(1, 3)) == 0 && chmod(p, 0666) == 0);
+    }
+    CHECK(unlink(p) == 0);
+}
+
 /* Default owner/mode (udev/Linux): console root 0600, ttyN root:tty 0620, media nodes root:video 0660;
  * fstat on an open dynamic-device fd follows chmod (it used to report the by-number default). */
 static void dev_default_modes(void) {
@@ -305,7 +341,6 @@ static void bench(void) {
 #include <grp.h>
 #include <sched.h>
 #include <sys/mount.h>
-#include <sys/wait.h>
 #include <sys/xattr.h>
 
 /* open `p` as uid/gid with supplementary `groups`, in a child; returns 0 or -errno. `again`: after the first
@@ -438,6 +473,7 @@ int main(int argc, char **argv) {
     dev_fd_identity();
     dev_fd_copy("/home");
     dev_fd_copy("/dev");
+    dev_open_warm();
     open_cache_cases();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
