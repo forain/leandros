@@ -12,8 +12,6 @@ pub mod slotmag;
 #[path = "../../f2fs/src/errdevs.rs"]
 mod errdevs;
 #[cfg(test)]
-extern crate alloc;
-#[cfg(test)]
 #[path = "../../f2fs/src/trim_scan.rs"]
 mod trim_scan;
 
