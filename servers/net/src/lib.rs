@@ -2380,37 +2380,34 @@ pub fn fd_wake_tag(pid: u32, fd: usize) -> Option<sched::PollTag> {
 }
 
 /// What `block_info` resolved for the pre-sleep readiness check: the stack and socket of a plain
-/// UDP receive (`None` = not one: the check says "maybe ready").
+/// UDP receive (`None` = not one: the check says "maybe ready"), and the description of a wildcard
+/// server (else 0).
 #[derive(Clone, Copy)]
-pub struct Plain(Option<(Sid, SocketHandle)>, Option<[Option<SocketHandle>; MIRROR_STACKS]>);
+pub struct Plain(Option<(Sid, SocketHandle)>, u32);
 
 /// `(O_NONBLOCK, SO_SNDTIMEO/SO_RCVTIMEO in ns or 0, park tag, plain UDP)` of
 /// `fd` from a single socket lookup (a blocking send/recv used to do three).
 /// `plain UDP`: a connected/bound AF_INET UDP socket that is not a wildcard
 /// server and has no SHUT_RD, the one kind `udp_recv_maybe_ready` can judge.
 pub fn block_info(pid: u32, fd: usize, send: bool) -> (bool, u64, Option<sched::PollTag>, Plain) {
-    let Some(e) = sock_entry(sched::tgid_of(pid), fd) else { return (false, 0, None, Plain(None, None)) };
+    let Some(e) = sock_entry(sched::tgid_of(pid), fd) else { return (false, 0, None, Plain(None, 0)) };
     let o = sock_opts(e.ofd);
     let timeo = if send { o.sndtimeo } else { o.rcvtimeo };
     if let SockState::InetConnected { socket_handle, sid, .. } = e.state {
         if e.sock_type == SOCK_DGRAM as u8 {
             let plain = !send && o.shut & SHUT_RD_BIT == 0;
-            return match udpany::of(e.ofd) {
+            return match udpany::socks(e.ofd, (sid, socket_handle)) {
                 None => {
                     // The one key a plain UDP socket parks under (what `sock_keys` answers), without its Vec.
                     let tag = Some(keys_tag(&[inet_key(sid, socket_handle)]));
-                    (e.nonblock, timeo, tag, Plain(if plain { Some((sid, socket_handle)) } else { None }, None))
+                    (e.nonblock, timeo, tag, Plain(if plain { Some((sid, socket_handle)) } else { None }, 0))
                 }
-                Some(hs) => {
-                    let keys: alloc::vec::Vec<u64> = udpany::order(&hs, (sid, socket_handle))
-                        .map(|(sd, h)| inet_key(sd, h)).collect();
-                    (e.nonblock, timeo, Some(keys_tag(&keys)),
-                     Plain(if plain { Some((sid, socket_handle)) } else { None }, if plain { Some(hs) } else { None }))
-                }
+                Some(socks) => (e.nonblock, timeo, Some(socks_tag(&socks)),
+                                Plain(if plain { Some((sid, socket_handle)) } else { None }, e.ofd)),
             };
         }
     }
-    (e.nonblock, timeo, wake_tag_of(&e), Plain(None, None))
+    (e.nonblock, timeo, wake_tag_of(&e), Plain(None, 0))
 }
 
 /// Conservative "could a receive on the socket `block_info` called plain
@@ -2423,8 +2420,10 @@ pub fn block_info(pid: u32, fd: usize, send: bool) -> (bool, u64, Option<sched::
 /// runs, so the next pass runs the real receive.
 pub fn udp_recv_maybe_ready(plain: Plain) -> bool {
     let Some((sid, h)) = plain.0 else { return true };
-    if let Some(hs) = plain.1 {
-        for (sd, x) in udpany::order(&hs, (sid, h)) {
+    if plain.1 != 0 {
+        // No longer a wildcard server: the real receive finds out.
+        let Some(socks) = udpany::socks(plain.1, (sid, h)) else { return true };
+        for &(sd, x) in socks.iter() {
             let mut stack = stack_for(sd);
             let Some(s) = stack.as_mut() else { return true };
             if !s.socket_set.contains(x) { return true; }
@@ -3206,6 +3205,18 @@ fn keys_tag(keys: &[u64]) -> sched::PollTag {
     if keys.contains(&KEY_ALL) { return sched::PollTag::ALL; }
     if keys.len() <= 3 { return sched::PollTag::keyed(keys, 0); }
     sched::PollTag::bits(keys.iter().fold(0u64, |b, &k| b | sched::poll_key_bit(k)))
+}
+
+/// `keys_tag` of the sockets of a wildcard UDP server, without a key list on the heap.
+fn socks_tag(socks: &udpany::Socks) -> sched::PollTag {
+    // A socket missing in the list must still be able to wake: any key does then.
+    if socks.short() { return sched::PollTag::bits(u64::MAX); }
+    let mut k = [0u64; 3];
+    if socks.len() <= k.len() {
+        for (k, &(sid, h)) in k.iter_mut().zip(socks.iter()) { *k = inet_key(sid, h); }
+        return keys_tag(&k[..socks.len()]);
+    }
+    sched::PollTag::bits(socks.iter().fold(0u64, |b, &(sid, h)| b | sched::poll_key_bit(inet_key(sid, h))))
 }
 
 /// The SOCKSTATE key of socket description `ofd` (`poll_class::SOCKSTATE`):
@@ -5190,7 +5201,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
                 SockState::Unbound { .. } if is_inet(me.domain) => {}
                 SockState::InetConnected { socket_handle, sid, .. }
                     if me.sock_type == SOCK_DGRAM as u8 && me.bound_port == 0
-                        && udpany::of(me.ofd).is_none() => released = Some((sid, socket_handle)),
+                        && !udpany::is_server(me.ofd) => released = Some((sid, socket_handle)),
                 // A ping socket: Linux records a source address; this server
                 // picks the stack at the first send, so nothing is kept. It
                 // used to turn the socket into a UDP one.
@@ -5733,7 +5744,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     let mut tbls = SOCK_TABLES.lock();
     let Some(tbl) = find_tbl(pid, &mut *tbls) else { return false };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return false; }
-    if udpany::of(tbl.socks[slot].ofd).is_some() { return false; }
+    if udpany::is_server(tbl.socks[slot].ofd) { return false; }
     let remote = match tbl.socks[slot].state {
         SockState::InetConnected { socket_handle, remote_endpoint, sid }
             if socket_handle == handle && sid == from => remote_endpoint,
@@ -5918,7 +5929,7 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
         SockState::Unbound { .. } | SockState::InetBound { .. }
         | SockState::IcmpUnbound | SockState::IcmpBound { .. } => Some(ok_reply()),
         SockState::InetConnected { socket_handle, sid, .. } if e.sock_type == SOCK_DGRAM as u8 => {
-            let keep_port = lock & BIND_PORT_LOCK != 0 || udpany::of(e.ofd).is_some();
+            let keep_port = lock & BIND_PORT_LOCK != 0 || udpany::is_server(e.ofd);
             {
                 let mut stack = stack_for(sid);
                 if let Some(s) = stack.as_mut() {
@@ -7231,10 +7242,10 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         {
             unixdg::recv(unixdg::sid_of(bound_idx), buf_ptr, len, addr_ptr, addrlen_ptr, flags)
         }
-        SockState::InetConnected { .. } if sock_type == SOCK_DGRAM as u8 => {
+        SockState::InetConnected { socket_handle, sid, .. } if sock_type == SOCK_DGRAM as u8 => {
             // A datagram that fits what was prefaulted is copied straight out of
             // smoltcp's packet buffer (no Vec); anything else takes the general path.
-            let direct = if !peek { udp_recv_direct(pid, fd, ofd, buf_ptr, len) } else { None };
+            let direct = if !peek { udp_recv_direct(ofd, (sid, socket_handle), buf_ptr, len) } else { None };
             let r = match direct {
                 Some(Ok((n, full, from))) => Ok((n, full, nft_unorig(pid, fd, from))),
                 Some(Err(e)) => Err(e),
@@ -8155,18 +8166,18 @@ const UDP_DIRECT_MAX: usize = 2048;
 /// (wildcard server, UDP_GRO, a datagram longer than what was prefaulted, no
 /// stack) and nothing was consumed, the caller runs the general path.
 /// `Some(Err)`: the receive's answer (EAGAIN, a pending ICMP error, EFAULT).
-fn udp_recv_direct(pid: u32, fd: usize, ofd: u32, buf_ptr: usize, len: usize)
+fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usize)
     -> Option<Result<(usize, usize, IpEndpoint), i32>>
 {
     if sock_opts(ofd).recv & RECV_GRO != 0 { return None; }
-    let (state, _, _) = inet_sock_info(pid, fd)?;
-    let SockState::InetConnected { socket_handle, sid, .. } = state else { return None };
-    let wild = udpany::of(ofd);
+    let wild = udpany::rx_socks(ofd);
     let pre = len.min(UDP_DIRECT_MAX);
     if pre != 0 { sched::uaccess::prefault(buf_ptr, pre, false); }
-    // A wildcard server answers from whichever of its stacks has a datagram, primary
+    // A wildcard server answers from whichever of its stacks has a datagram, the last one that had
     // first (see `udp_any_recv`); a plain socket from its own, and reports its pending error.
-    for (sid, h) in udpany::order(wild.as_ref().unwrap_or(&udpany::NO_MIRRORS), (sid, socket_handle)) {
+    let one = [sock];
+    let cands: &[(Sid, SocketHandle)] = match &wild { Some(socks) => socks, None => &one };
+    for &(sid, h) in cands {
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
         if !s.socket_set.contains(h) { if wild.is_some() { continue; } return None; }
@@ -8187,7 +8198,10 @@ fn udp_recv_direct(pid: u32, fd: usize, ofd: u32, buf_ptr: usize, len: usize)
         if n != 0 && unsafe { sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), n) } != 0 {
             return Some(Err(-14));
         }
-        return Some(Ok((n, full, m.endpoint)));
+        let from = m.endpoint;
+        drop(stack);
+        if let Some(socks) = &wild { udpany::rx_took(ofd, socks, sid); }
+        return Some(Ok((n, full, from)));
     }
     if wild.is_some() { Some(Err(-11)) } else { None }
 }
@@ -8211,7 +8225,7 @@ fn udp_recv_k0(pid: u32, fd: usize, cap: usize, peek: bool, gro: bool)
     let (handle, sid) = match state {
         SockState::InetConnected { socket_handle, sid, .. } => {
             let ofd = fd_ofd(pid, fd).unwrap_or(0);
-            if udpany::of(ofd).is_some() { return udp_any_recv(ofd, (sid, socket_handle), cap, peek, gro); }
+            if udpany::is_server(ofd) { return udp_any_recv(ofd, cap, peek, gro); }
             (socket_handle, sid)
         }
         SockState::IcmpBound { socket_handle, sid } => {
@@ -8296,16 +8310,19 @@ fn udp_next_locked(s: &mut NetStack, sid: Sid, h: SocketHandle, cap: usize, peek
 }
 
 /// The next datagram of a wildcard UDP server (`udpany`) from whichever of
-/// its stacks has one, primary first (see `udp_next_locked`). One stack lock
+/// its stacks has one, the stack that had the last one first (see `udp_next_locked`). One stack lock
 /// at a time; EAGAIN when none is queued.
-fn udp_any_recv(ofd: u32, primary: (Sid, SocketHandle), cap: usize, peek: bool, gro: bool)
+fn udp_any_recv(ofd: u32, cap: usize, peek: bool, gro: bool)
     -> Result<(alloc::vec::Vec<u8>, usize, RxMeta), i32>
 {
-    let Some(hs) = udpany::of(ofd) else { return Err(-11) };
-    for (sid, h) in udpany::order(&hs, primary) {
+    let Some(socks) = udpany::rx_socks(ofd) else { return Err(-11) };
+    for &(sid, h) in socks.iter() {
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
         if let Ok(r) = udp_next_locked(s, sid, h, cap, peek, gro, false) {
+            drop(stack);
+            // A peek changes nothing, so the read after it finds the same datagram.
+            if !peek { udpany::rx_took(ofd, &socks, sid); }
             return Ok(r);
         }
     }
@@ -9537,7 +9554,7 @@ fn udp_set_recverr(pid: u32, fd: usize, on: bool) {
     let Some(e) = sock_entry(pid, fd) else { return };
     if !is_udp_entry(&e) { return; }
     let SockState::InetConnected { socket_handle, sid, .. } = e.state else { return };
-    if udpany::of(e.ofd).is_some() { return; }
+    if udpany::is_server(e.ofd) { return; }
     let mut stack = stack_for(sid);
     if let Some(s) = stack.as_mut() { s.socket_set.get_mut::<udp::Socket>(socket_handle).set_recverr(on); }
 }
@@ -9559,7 +9576,7 @@ fn udp_take_error(pid: u32, fd: usize) -> Option<u8> {
     let e = sock_entry(pid, fd)?;
     if !is_udp_entry(&e) { return None; }
     let SockState::InetConnected { socket_handle, sid, .. } = e.state else { return Some(0) };
-    if udpany::of(e.ofd).is_some() { return Some(0); }
+    if udpany::is_server(e.ofd) { return Some(0); }
     let mut stack = stack_for(sid);
     Some(stack.as_mut().map_or(0, |s| s.socket_set.get_mut::<udp::Socket>(socket_handle).take_error()))
 }
@@ -10043,10 +10060,10 @@ fn handle_queue_len(pid: u32, sockfd: usize, outq: bool) -> Message {
             if outq { 0 } else { unixdg::head_len(unixdg::sid_of(bound_idx)) }
         }
         // A wildcard UDP server: the datagram a read would return next.
-        SockState::InetConnected { socket_handle, sid, .. }
-            if sock_type == SOCK_DGRAM as u8 && udpany::of(ofd).is_some() =>
+        SockState::InetConnected { .. }
+            if sock_type == SOCK_DGRAM as u8 && udpany::is_server(ofd) =>
         {
-            if outq { 0 } else { udp_any_recv(ofd, (sid, socket_handle), 0, true, false).map(|(_, full, _)| full).unwrap_or(0) }
+            if outq { 0 } else { udp_any_recv(ofd, 0, true, false).map(|(_, full, _)| full).unwrap_or(0) }
         }
         SockState::UnixConnected { conn_idx, is_a } => {
             let conns = UNIX_CONNS.lock();
@@ -10537,13 +10554,13 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
         // without a broadcast mask (which woke Firefox's QUIC socket thread
         // on every AF_UNIX message in the system).
         SockState::InetConnected { socket_handle, sid, .. }
-            if sock_type == SOCK_DGRAM as u8 && udpany::of(ofd).is_some() =>
+            if sock_type == SOCK_DGRAM as u8 && udpany::is_server(ofd) =>
         {
             drop(tbls);
             let shut = sock_opts(ofd).shut;
-            let hs = udpany::of(ofd).unwrap_or([None; MIRROR_STACKS]);
+            let socks = udpany::socks(ofd, (sid, socket_handle)).unwrap_or_else(|| udpany::Socks::one((sid, socket_handle)));
             let (mut readable, mut writable, mut seq) = (false, false, 0u64);
-            for (sd, h) in udpany::order(&hs, (sid, socket_handle)) {
+            for &(sd, h) in socks.iter() {
                 let mut stack = stack_for(sd);
                 let Some(s) = stack.as_mut() else { continue };
                 seq = seq.wrapping_add(s.inet_seq.get(&h).copied().unwrap_or(0));
@@ -10553,7 +10570,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             }
             let mut ev = (if readable { POLLIN } else { 0 }) | (if writable { POLLOUT } else { 0 });
             ev |= shut_events(shut);
-            (ev, Some(seq), sock_tag(&ent))
+            (ev, Some(seq), Some(socks_tag(&socks)))
         }
         SockState::InetConnected { socket_handle, sid, .. } => {
             drop(tbls);

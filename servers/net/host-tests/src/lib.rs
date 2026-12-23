@@ -40,6 +40,8 @@ mod lotap_tests;
 mod loplace_tests;
 #[cfg(test)]
 mod pollwake_tests;
+#[cfg(test)]
+mod loarp_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

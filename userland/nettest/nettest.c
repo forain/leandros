@@ -670,6 +670,55 @@ static void lo_slash8(void) {
     else { printf("%s: tcp 127.0.0.3 and udp 127.0.0.5 work\n", N); pass(N); }
 }
 
+/* A UDP server on INADDR_ANY with datagrams waiting on two interfaces: a burst over loopback that
+ * fits Linux's default receive buffer arrives whole, the datagram from the network gets its turn
+ * inside it, and recv() returns what MSG_PEEK showed. */
+static void udp_any_two_links(const char *dns, const char *name) {
+    const char *N = "udp_any_two_links";
+    enum { BURST = 200 };
+    if (!strncmp(dns, "127.", 4)) { skip(N, "(the name server is local)"); return; }
+    int s = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = sin4("0.0.0.0", 0), to = sin4("127.0.0.1", 0), ns = sin4(dns, 53);
+    /* A chosen port, not port 0: only that is a server on every interface. */
+    int bound = 0;
+    for (int i = 0; i < 50 && s >= 0 && !bound; i++) {
+        any.sin_port = to.sin_port = htons((uint16_t)(20000 + (getpid() + i * 37) % 10000));
+        bound = bind(s, (struct sockaddr *)&any, sizeof any) == 0;
+    }
+    if (!bound || c < 0) { fail(N, "socket/bind: %s", strerror(errno)); close(s); close(c); return; }
+    struct pollfd p = { s, POLLIN, 0 };
+    uint8_t b[1500], k[1500], q[300];
+    /* The server is busy on loopback. */
+    for (int i = 0; i < 3; i++) {
+        if (sendto(c, "warm", 4, 0, (struct sockaddr *)&to, sizeof to) != 4 || poll(&p, 1, 2000) != 1 || recv(s, b, sizeof b, 0) != 4) {
+            fail(N, "loopback datagram %d: %s", i, strerror(errno)); close(s); close(c); return;
+        }
+    }
+    uint16_t id = (uint16_t)(getpid() * 17 + 3);
+    int ql = dns_query(q, id, name);
+    if (sendto(s, q, ql, 0, (struct sockaddr *)&ns, sizeof ns) != ql || poll(&p, 1, 3000) != 1) {
+        skip(N, "(no answer from the name server)"); close(s); close(c); return;
+    }
+    for (uint32_t i = 0; i < BURST; i++) {
+        if (sendto(c, &i, 4, 0, (struct sockaddr *)&to, sizeof to) != 4) { fail(N, "send %u: %s", i, strerror(errno)); close(s); close(c); return; }
+    }
+    int got = 0, dnsat = -1, ordered = 1, peeked = 1;
+    for (int i = 0; i < BURST + 8 && poll(&p, 1, 500) == 1; i++) {
+        ssize_t kn = recv(s, k, sizeof k, MSG_PEEK | MSG_DONTWAIT), n = recv(s, b, sizeof b, MSG_DONTWAIT);
+        if (n < 0) break;
+        if (kn != n || memcmp(k, b, (size_t)n)) peeked = 0;
+        if (n == 4) { uint32_t v; memcpy(&v, b, 4); if (v != (uint32_t)got) ordered = 0; got++; }
+        else if (n >= 12 && (uint16_t)(b[0] << 8 | b[1]) == id && dnsat < 0) dnsat = i;
+    }
+    close(s); close(c);
+    if (got != BURST) fail(N, "%d of %d loopback datagrams", got, BURST);
+    else if (!ordered) fail(N, "loopback datagrams out of order");
+    else if (!peeked) fail(N, "recv returned another datagram than MSG_PEEK");
+    else if (dnsat < 0) fail(N, "the datagram from the network was not received");
+    else if (dnsat >= BURST) fail(N, "the datagram from the network came after the whole burst");
+    else { printf("%s: network datagram at %d of %d\n", N, dnsat, BURST); pass(N); }
+}
+
 /* close() right after sendto must still deliver the queued raw ICMP packet. */
 static void raw_close_delivers(void) {
     const char *N = "raw_close_delivers";
@@ -1299,6 +1348,7 @@ int main(int argc, char **argv) {
     if (want("tcp_shutdown")) tcp_shutdown();
     if (want("tcp_kill_closes")) tcp_kill_closes();
     if (want("lo_slash8")) lo_slash8();
+    if (want("udp_any_two_links")) udp_any_two_links(dns, name);
     if (want("raw_close_delivers")) raw_close_delivers();
     if (want("icmp_sockopt")) icmp_sockopt();
     if (want("tcp_nodelay")) tcp_nodelay();
