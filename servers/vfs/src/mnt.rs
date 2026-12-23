@@ -38,10 +38,16 @@ pub const MNT_NODEV: u8 = 4;
 pub const MNT_NOEXEC: u8 = 8;
 pub const MNT_NOATIME: u8 = 16;
 pub const MNT_NODIRATIME: u8 = 32;
-pub const MNT_RELATIME: u8 = 64;
+/// MS_NOSYMFOLLOW: a symbolic link on the mount is not followed (ELOOP); readlink works.
+pub const MNT_NOSYMFOLLOW: u8 = 64;
 pub const MNT_STRICTATIME: u8 = 128;
+/// The access-time mode. No bit: relatime.
+pub const MNT_ATIME: u8 = MNT_NOATIME | MNT_NODIRATIME | MNT_STRICTATIME;
 /// `Mnt::locked` bit: the mount itself is locked (cannot be umounted).
 pub const LOCK_MNT: u8 = 0x80;
+/// `Mnt::locked` bit: the access-time mode may not change (Linux `MNT_LOCK_ATIME`). The low four bits lock ro, nosuid, nodev and
+/// noexec; nosymfollow is never locked.
+const LOCK_ATIME: u8 = 0x40;
 // MNT_LOCK_{RDONLY,NOSUID,NODEV,NOEXEC,ATIME} reuse the low flag bits.
 
 pub type SbId = u32;
@@ -77,6 +83,13 @@ impl Clone for Mnt {
         Mnt { id: self.id, parent: self.parent, mp: self.mp.clone(), root: self.root.clone(), sb: self.sb,
               flags: self.flags, locked: self.locked, group: self.group, master: self.master,
               unbindable: self.unbindable, fstype: self.fstype, device: self.device.clone(), opts: self.opts.clone(), pin: self.pin, vgen: self.vgen }
+    }
+}
+
+impl Mnt {
+    /// Do the locked flags let the mount have the flags `new` (Linux `can_change_locked_flags`)?
+    fn may_get(&self, new: u8) -> bool {
+        self.locked & 0x0f & !new == 0 && (self.locked & LOCK_ATIME == 0 || (self.flags ^ new) & MNT_ATIME == 0)
     }
 }
 
@@ -409,7 +422,7 @@ pub fn copy(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Resul
         m.parent = nid(m.parent);
         sb_get(m.sb);
         if owner_changed {
-            m.locked |= LOCK_MNT | (m.flags & 0x7f);
+            m.locked |= LOCK_MNT | LOCK_ATIME | (m.flags & 0x0f);
             if m.group != 0 { m.master = m.group; m.group = 0; }
         }
     }
@@ -643,7 +656,7 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
         if off != path.len() && !(path == b"/" && off == 0) { return Err(-22); }
         let mut idx: Vec<usize> = alloc::vec![i];
         if rec { idx.extend(descendants(t, t[i].id)); }
-        if idx.iter().any(|&k| clr & t[k].locked & 0x7f != 0) { return Err(-1); }
+        if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !clr) | set)) { return Err(-1); }
         for &k in idx.iter() { note_noexec(set, &t[k].root); t[k].flags = (t[k].flags & !clr) | set; }
     }
     if prop != 0 {
@@ -671,7 +684,7 @@ pub fn setattr_id(ns: NsId, id: u32, set: u8, clr: u8, prop: usize, rec: bool) -
         let i = t.iter().position(|m| m.id == id).ok_or(-22)?;
         let mut idx: Vec<usize> = alloc::vec![i];
         if rec { idx.extend(descendants(t, id)); }
-        if idx.iter().any(|&k| clr & t[k].locked & 0x7f != 0) { return Err(-1); }
+        if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !clr) | set)) { return Err(-1); }
         for &k in idx.iter() { note_noexec(set, &t[k].root); t[k].flags = (t[k].flags & !clr) | set; }
         ns_mountpoint(t, i)
     };
@@ -725,7 +738,7 @@ pub fn bind_nsfs(ns: NsId, synth: &[u8], dst: &[u8]) -> Result<u32, i32> {
         if t.len() >= MNT_MAX { return Err(-28); }
         let (pid, mp) = attach_point(t, dst)?;
         let mut m = mk(alloc_mnt_id(), pid, &mp, synth, sb);
-        m.flags = MNT_NOSUID | MNT_RELATIME;
+        m.flags = MNT_NOSUID;
         m.fstype = "nsfs";
         m.device = Box::from(&b"nsfs"[..]);
         let mid = m.id;
@@ -767,7 +780,7 @@ pub fn fully_visible(ns: NsId, fstype: &str, new_flags: u8) -> bool {
     let full: &[u8] = if fstype == "proc" { b"/proc" } else { b"/sys" };
     t.iter().any(|m| {
         m.fstype == fstype && &*m.root == full
-            && (m.locked & 0x7f) & !new_flags == 0
+            && m.may_get(new_flags)
             && !t.iter().any(|c| c.parent == m.id && c.locked & LOCK_MNT != 0)
     })
 }
@@ -993,6 +1006,7 @@ fn push_flag_opts(v: &mut Text, flags: u8) {
         if flags & bit != 0 { v.extend_from_slice(name); }
     }
     if flags & MNT_STRICTATIME == 0 && flags & MNT_NOATIME == 0 { v.extend_from_slice(b",relatime"); }
+    if flags & MNT_NOSYMFOLLOW != 0 { v.extend_from_slice(b",nosymfollow"); }
 }
 
 /// Linux escapes space, tab, newline and backslash as octal in path fields.
@@ -1383,6 +1397,9 @@ pub struct Alias {
 /// The per-mount flags ns-0 mounts can carry and the VFS/exec paths enforce.
 pub const ENFORCED: u8 = super::MNT_RDONLY | super::MNT_NODEV | super::MNT_NOEXEC;
 
+/// What a path that leads through a mount carries on to the VFS: these flags act on the lookup or on the open file.
+const CARRIED: u8 = ENFORCED | super::MNT_NOATIME | super::MNT_NOSYMFOLLOW;
+
 static ALIASES: Mutex<Vec<Alias>> = Mutex::new(Vec::new());
 /// Mount points created by binding a path onto itself: `(path, flags, id, below)`, the last two as in [`Alias`].
 static SELF_BINDS: Mutex<Vec<(Vec<u8>, u8, u32, u32)>> = Mutex::new(Vec::new());
@@ -1442,9 +1459,19 @@ fn detach(id: u32, flags: u8) {
 static FLAGGED: AtomicUsize = AtomicUsize::new(0);
 
 fn recount() {
-    let n = ALIASES.lock().iter().filter(|a| a.flags != 0).count()
-        + SELF_BINDS.lock().iter().filter(|m| m.1 != 0).count();
+    // Counted and stored under both locks: of two changes at once, the one that stores last has seen the other.
+    let (a, s) = (ALIASES.lock(), SELF_BINDS.lock());
+    let n = a.iter().filter(|a| a.flags != 0).count() + s.iter().filter(|m| m.1 != 0).count();
     FLAGGED.store(n, Ordering::Release);
+    let no = |f: u8| f & super::MNT_NOSYMFOLLOW != 0;
+    let any = a.iter().any(|a| no(a.flags)) || s.iter().any(|m| no(m.1));
+    if any || crate::own_flags() & 4 != 0 { crate::own_flags_set(4, if any { 4 } else { 0 }); }
+}
+
+/// The backing path of the root of the ns-0 mount with identity `id`.
+pub fn source_of(id: u32) -> Option<Vec<u8>> {
+    if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id) { return Some(a.source.clone()); }
+    SELF_BINDS.lock().iter().find(|m| m.2 == id).map(|m| m.0.clone())
 }
 
 /// Flags of the ns-0 mount whose mount point is the longest prefix of
@@ -1480,7 +1507,7 @@ pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
     for m in SELF_BINDS.lock().iter() {
         if under(p, &m.0) && best.map_or(true, |b| m.0.len() >= b.0) { best = Some((m.0.len(), m.2, m.1)); }
     }
-    best.map(|b| (b.1, b.2 & ENFORCED))
+    best.map(|b| (b.1, b.2 & CARRIED))
 }
 
 /// Is there a mount in namespace 0 that a symbolic link could lead to?
@@ -1553,7 +1580,7 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
 pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
-    let flags = flags & (ENFORCED | super::MNT_NOATIME | super::MNT_NODIRATIME | super::MNT_STRICTATIME);
+    let flags = flags & !super::MNT_NOSUID;
     let mut hit = false;
     if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { super::note_noexec(flags, &a.source); a.flags = flags; hit = true; }
     else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { super::note_noexec(flags, &m.0); m.1 = flags; hit = true; }
@@ -1787,7 +1814,7 @@ pub fn translate_plain(path: &[u8]) -> Option<(Option<Vec<u8>>, Option<u32>)> {
     if ACTIVE.load(Ordering::Acquire) == 0 { return Some((None, None)); }
     let t = ALIASES.lock();
     let id = match t.iter().filter(|a| under(path, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) {
-        Some(a) => { if a.flags & ENFORCED != 0 { return None; } Some(a.gen) }
+        Some(a) => { if a.flags & CARRIED != 0 { return None; } Some(a.gen) }
         None => None,
     };
     let mut cur: Option<Vec<u8>> = None;
