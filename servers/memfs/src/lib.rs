@@ -618,7 +618,17 @@ impl InodeOps for MemFs {
                 n.attr.size = sa.size;
                 if sa.size != old { n.attr.mtime_ns = t; }
             }
-            if sa.mask & sa::MODE != 0 {
+            // A chown takes the set-id bits and the file capabilities from the inode as it is in this hold (Linux
+            // `notify_change` under the inode lock). The mode that comes with it was computed from an earlier look: a chmod
+            // may have come in between, so it is not used.
+            let chown = sa.mask & (sa::UID | sa::GID) != 0;
+            let mut uncharge = 0i64;
+            if chown && n.attr.kind() != S_IFDIR {
+                n.attr.mode &= if n.attr.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+                let key = (ns_idx(XattrNs::Security), b"capability".to_vec());
+                if let Some(v) = n.xattrs.remove(&key) { uncharge = (XATTR_COST + (v.len() + key.1.len()) as u64) as i64; }
+            }
+            if sa.mask & sa::MODE != 0 && !chown {
                 n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777);
                 if let Some(v) = n.xattrs.get_mut(&(3, b"posix_acl_access".to_vec())) { xattr::acl_chmod_rewrite(v, (sa.mode & 0o7777) as u16); }
             }
@@ -629,6 +639,7 @@ impl InodeOps for MemFs {
             if sa.mask & sa::MTIME != 0 { n.attr.mtime_ns = sa.mtime_ns; }
             if sa.mask & sa::MTIME_NOW != 0 { n.attr.mtime_ns = t; }
             n.attr.ctime_ns = if sa.mask & sa::CTIME != 0 { sa.ctime_ns } else { t };
+            if uncharge != 0 { s.icharge(ino.0, -uncharge); }
             s.attr_of(ino.0).unwrap()
         };
         if let Some(fm) = self.fm() {

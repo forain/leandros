@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
 }
 use nr::*;
 
@@ -711,6 +711,34 @@ unsafe fn setgid_strip() {
     umnt(M2);
 }
 
+/// After a chown the file has no set-id bit, whatever its owner sets while the call runs: once root owns it, that user's
+/// chmod is refused, so nothing can bring a bit back before the look at the mode.
+unsafe fn chown_vs_chmod() {
+    if !fresh(b"\0") { verdict(b"chown_chmod_mount", false); return; }
+    let p = b"/tmp/memfsmnt2/c\0";
+    let own = |u: usize| syscall5(FCHOWNAT, AT_FDCWD, p.as_ptr() as usize, u, u, 0);
+    closef(openp(p, O_CREAT | O_RDWR, 0o755));
+    verdict(b"chown_drops_filecap", setx(p, b"security.capability\0", &[1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0) == 0
+            && own(1000) == 0 && getx(p, b"security.capability\0", &mut [0u8; 32]) == -61);
+    let pid = fork();
+    if pid == 0 {
+        syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+        loop { syscall4(FCHMODAT, AT_FDCWD, p.as_ptr() as usize, 0o6755, 0); }
+    }
+    let (mut set, mut bad) = (0i64, 0i64);
+    for _ in 0..20000 {
+        if stat(p).is_some_and(|s| s.0 & 0o6000 != 0) { set += 1; }
+        if own(0) != 0 || stat(p).map_or(true, |s| s.0 & 0o6000 != 0) { bad += 1; }
+        if own(1000) != 0 { bad += 1; }
+    }
+    if pid > 0 { syscall3(KILL, pid as usize, 9, 0); }
+    waitst(pid);
+    note(b"rounds with the bits set before the chown", set);
+    if bad != 0 { note(b"bits left after it", bad); }
+    verdict(b"chown_vs_chmod_drops_setid", pid > 0 && set > 0 && bad == 0);
+    umnt(M2);
+}
+
 unsafe fn xattr_budget() {
     if !fresh(b"nr_inodes=4\0") { verdict(b"xattr_budget_mount", false); return; }
     let fd = openp(b"/tmp/memfsmnt2/x\0", O_CREAT | O_RDWR, 0o644);
@@ -883,7 +911,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_vs_chmod(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
