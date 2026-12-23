@@ -87,7 +87,7 @@ pub mod slot;
 pub mod cpuq;
 pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 
-pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread, parent_of_caller};
+pub use clone::{fork_current, fork_current_with, ForkOpts, ChildStart, clone_thread, parent_of_caller};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
 pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
@@ -9556,7 +9556,7 @@ pub fn task_census() -> (usize, usize) {
 /// The process and task limits are checked again under the enqueue hold
 /// (`admit_locked`), which is what makes them exact; this early pass only
 /// spares a doomed fork its stack and address-space copy.
-pub fn fork_admission(new_process: bool) -> isize {
+pub fn fork_admission(new_process: bool, into: Option<cgroup::StartIn>) -> isize {
     // Memory first: a fork/thread that cannot be paid for from outside the
     // reserve is ENOMEM, not a panic in a later kernel allocation. Room for the
     // kernel stack, page tables and the first heap objects of a few forks racing.
@@ -9567,7 +9567,7 @@ pub fn fork_admission(new_process: bool) -> isize {
     let rq = lock_rq_room(TASKTAB_HEADROOM);
     if admit_locked(&rq, new_process) != 0 { return -11; }
     let Some(me) = rq.find_pid(pid) else { return 0 };
-    if cgroup::fork_check(me.cgroup) != 0 { return -11; }
+    if cgroup::fork_check(into.map_or(me.cgroup, |s| s.dst.slot())) != 0 { return -11; }
     if me.userns.id() == 0 && (me.caps[0] >> 21 & 1 != 0 || me.caps[0] >> 24 & 1 != 0) { return 0; }
     let uid = me.uid;
     let limit = rq.find_pid(me.tgid).map_or(task::RLIM_INFINITY, |l| l.rlimits[task::RLIMIT_NPROC][0]);

@@ -20,7 +20,7 @@
 //! child's kernel stack and sets up the child's context to return via
 //! `fork_ret_to_user`.
 
-use crate::task::{self, DEFAULT_SIGACTION};
+use crate::task::{self, SigAction, DEFAULT_SIGACTION};
 
 /// Report a full task table once per boot. `fork`/`clone` return EAGAIN here
 /// with any amount of physical memory free, and userspace only ever sees the
@@ -172,9 +172,27 @@ pub fn fork_current(frame_ptr: usize, before_enqueue: impl FnOnce(u32) -> isize,
     fork_current_with(frame_ptr, ForkOpts::default(), before_enqueue, undo)
 }
 
+/// clone3's own wishes for the new process.
+#[derive(Clone, Copy, Default)]
+pub struct ChildStart {
+    /// CLONE_INTO_CGROUP: the cgroup it starts in.
+    pub into: Option<crate::cgroup::StartIn>,
+    /// CLONE_CLEAR_SIGHAND: no handlers of the creator, see [`clear_handlers`].
+    pub clear_sighand: bool,
+}
+
+/// Linux `flush_signal_handlers`: every signal has its default action, but one that is ignored stays so.
+fn clear_handlers(child: &mut task::Task) {
+    for act in child.signal_actions.iter_mut() {
+        *act = SigAction { handler: if act.handler == 1 { 1 } else { 0 }, ..DEFAULT_SIGACTION };
+    }
+}
+
 /// The clone(2)/clone3(2) options a copy-the-address-space fork honours.
 #[derive(Clone, Copy)]
 pub struct ForkOpts {
+    /// What clone3 can ask for besides.
+    pub start: ChildStart,
     /// CLONE_VFORK: the parent sleeps until the child execs or exits.
     pub vfork: bool,
     /// The child's user stack pointer (0 = the parent's, the fork default).
@@ -213,7 +231,7 @@ pub struct ForkOpts {
 
 impl Default for ForkOpts {
     fn default() -> Self {
-        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, sibling: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
+        ForkOpts { start: ChildStart::default(), vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, sibling: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
     }
 }
 
@@ -308,7 +326,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let pidns_target = match crate::pidns::fork_target(parent_pid, false, opts.pidns) { Ok(t) => t, Err(e) => return e };
 
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
-        let adm = super::fork_admission(true);
+        let adm = super::fork_admission(true, opts.start.into);
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
         // Every pid below pid_max in use: EAGAIN before any work.
         let child_pid = match opts.set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
@@ -652,6 +670,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // child that did not exec.
         child.set_signal_mask(signal_mask);
         inherit_signal_actions(&mut child, parent_tgid);
+        if opts.start.clear_sighand { clear_handlers(&mut child); }
         // sigaltstack(2): "A child created via fork(2) inherits a copy of its
         // parent's alternate signal stack settings" — the child's memory is a
         // copy, so the same address is valid there. (A CLONE_VM thread starts
@@ -767,11 +786,12 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
-        if crate::cgroup::join_parent(&rq, parent_pid, &mut child) != 0 {
+        let e = crate::cgroup::join_parent(&rq, parent_pid, &mut child, opts.start.into);
+        if e != 0 {
             drop(rq);
             drop(child);
             super::free_kstack(stack_base_virt);
-            return -11; // EAGAIN: pids.max
+            return e; // EAGAIN: pids.max
         }
         let killed = crate::cgroup::killed(&child);
         crate::pidns::claim_init(pidns_target, child_pid);
@@ -790,6 +810,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         if killed { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
         unborn.born();
+        crate::cgroup::freeze_started(child_pid, opts.start.into);
         drop(walks); // the child is where a walk finds it; the wait below may last for ever
         super::wake_up_an_idle_cpu();
         crate::prof::stamp(50);
@@ -855,6 +876,7 @@ pub fn clone_thread(
     ctid:        usize,
     frame_ptr:   usize,
     mntns:       crate::ns::NsId,
+    start:       ChildStart,
     before_enqueue: impl FnOnce(u32) -> isize,
     undo:        impl FnOnce(u32),
 ) -> isize {
@@ -885,7 +907,7 @@ pub fn clone_thread(
         let pidns_target = match crate::pidns::fork_target(parent_pid, flags & CLONE_THREAD != 0, 0) { Ok(t) => t, Err(e) => return e };
 
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
-        let adm = super::fork_admission(flags & CLONE_THREAD == 0);
+        let adm = super::fork_admission(flags & CLONE_THREAD == 0, start.into);
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
         let child_pid = match set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
@@ -1080,6 +1102,7 @@ pub fn clone_thread(
         child.set_signal_mask(signal_mask);
         if flags & CLONE_THREAD == 0 {
             inherit_signal_actions(&mut child, parent_tgid);
+            if start.clear_sighand { clear_handlers(&mut child); }
         } else {
             child.signal_actions = [DEFAULT_SIGACTION; 64];
         }
@@ -1145,11 +1168,12 @@ pub fn clone_thread(
             super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
-        if crate::cgroup::join_parent(&rq, parent_pid, &mut child) != 0 {
+        let e = crate::cgroup::join_parent(&rq, parent_pid, &mut child, start.into);
+        if e != 0 {
             drop(rq);
             drop(child);
             super::free_kstack(stack_base_virt);
-            return -11; // EAGAIN: pids.max
+            return e; // EAGAIN: pids.max
         }
         let killed = crate::cgroup::killed(&child);
         crate::pidns::claim_init(pidns_target, child_pid);
@@ -1164,6 +1188,7 @@ pub fn clone_thread(
         if killed && flags & CLONE_THREAD == 0 { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
         unborn.born();
+        crate::cgroup::freeze_started(child_pid, start.into);
         super::wake_up_an_idle_cpu();
 
         // CLONE_VFORK: suspend the parent until the child execve()s or

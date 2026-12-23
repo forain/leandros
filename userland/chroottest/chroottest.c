@@ -27,6 +27,7 @@
  *   clone_vfork_novm     clone(CLONE_VFORK|SIGCHLD) without CLONE_VM: the
  *                        parent still waits for the child's exit
  *   clone3_errors        clone3 size versioning and argument validation
+ *   clone3_clear_sighand CLONE_CLEAR_SIGHAND: default handlers in the child
  *   clone3_fork          clone3 as fork: exit status, CLONE_PARENT_SETTID
  *                        and CLONE_PIDFD through their separate pointers
  *   clone3_vfork         clone3(CLONE_VM|CLONE_VFORK) shares memory
@@ -452,6 +453,39 @@ static void clone3_fork(void) {
     close(pidfd);
     if (pr != 1) { fail(N, "pidfd not readable on exit"); return; }
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 7) { fail(N, "status %#x (99 = child held the pidfd)", st); return; }
+    pass(N);
+}
+
+/* CLONE_CLEAR_SIGHAND: handlers are gone in the child, what is ignored stays ignored; the parent keeps its own */
+static void c3_handler(int s) { (void)s; }
+static void clone3_clear_sighand(void) {
+    const char *N = "clone3_clear_sighand";
+    struct cargs a;
+    memset(&a, 0, sizeof a);
+    a.flags = 0x100000000ULL; a.exit_signal = SIGCHLD;
+    struct sigaction sa, old1, old2, now;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = c3_handler;
+    sigaction(SIGUSR1, &sa, &old1);
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGUSR2, &sa, &old2);
+    long pid = clone3(&a, sizeof a);
+    if (pid == 0) {
+        struct sigaction h, i;
+        sigaction(SIGUSR1, NULL, &h);
+        sigaction(SIGUSR2, NULL, &i);
+        syscall(SYS_exit_group, h.sa_handler != SIG_DFL ? 1 : i.sa_handler != SIG_IGN ? 2 : 0);
+    }
+    int e = errno, st = -1;
+    if (pid > 0) waitpid((pid_t)pid, &st, 0);
+    sigaction(SIGUSR1, NULL, &now);
+    sigaction(SIGUSR1, &old1, NULL);
+    sigaction(SIGUSR2, &old2, NULL);
+    if (pid < 0) { fail(N, "clone3: errno %d", e); return; }
+    if (st != 0) { fail(N, "status %#x", st); return; }
+    if (now.sa_handler != c3_handler) { fail(N, "the parent lost its handler"); return; }
+    a.flags |= CLONE_SIGHAND | CLONE_VM;
+    EXPECT_ERR(N, clone3(&a, sizeof a), EINVAL, "with CLONE_SIGHAND");
     pass(N);
 }
 
@@ -1262,6 +1296,7 @@ int main(int argc, char **argv) {
     clone_vfork_novm();
     clone3_errors();
     clone3_fork();
+    clone3_clear_sighand();
     clone3_vfork();
     clone_pidfd_emfile();
     long_path();

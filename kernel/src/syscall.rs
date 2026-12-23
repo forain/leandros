@@ -24194,6 +24194,9 @@ struct CloneReq {
     pidfd: usize,
     /// clone3 `set_tid`: the pid the child must get.
     set_tid: Option<u32>,
+    /// clone3 CLONE_INTO_CGROUP: the descriptor of the cgroup's directory.
+    cgroup: Option<usize>,
+    start: sched::ChildStart,
 }
 
 const CLONE_VM:             usize = 0x0000_0100;
@@ -24256,7 +24259,7 @@ fn sys_clone_or_fork(
         return -22;
     }
     let pidfd = if flags & CLONE_PIDFD != 0 { ptid } else { 0 };
-    do_clone(CloneReq { flags, stack, ptid, ctid, tls, pidfd, set_tid: None, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
+    do_clone(CloneReq { flags, stack, ptid, ctid, tls, pidfd, set_tid: None, cgroup: None, start: Default::default(), userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
 }
 
 /// vfork(2): `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` — the child runs on
@@ -24266,7 +24269,7 @@ fn sys_clone_or_fork(
 fn sys_vfork(frame_ptr: usize) -> isize {
     const SIGCHLD: usize = 17;
     do_clone(CloneReq { flags: CLONE_VM | CLONE_VFORK | SIGCHLD, stack: 0, ptid: 0, ctid: 0,
-                        tls: 0, pidfd: 0, set_tid: None, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
+                        tls: 0, pidfd: 0, set_tid: None, cgroup: None, start: Default::default(), userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr)
 }
 
 /// clone3(uargs, size): `struct clone_args` translated onto the clone path.
@@ -24276,7 +24279,7 @@ fn sys_vfork(frame_ptr: usize) -> isize {
 /// not know (past VER2, 88 bytes) must be zero (E2BIG otherwise).
 /// `set_tid` picks the child's pid (one pid namespace level here, root
 /// only: EINVAL for more levels or an out-of-range pid, EPERM unprivileged,
-/// EEXIST when taken). `CLONE_INTO_CGROUP` is not supported (EINVAL).
+/// EEXIST when taken).
 fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
     const VER0: usize = 64;
     const VER2: usize = 88;
@@ -24334,8 +24337,8 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
             _ => return -14,
         }
     };
-    // Not supported here: placing the child in a cgroup.
-    if flags & CLONE_INTO_CGROUP != 0 { return -22; }
+    let cgroup = if flags & CLONE_INTO_CGROUP != 0 { Some(cgroup as usize) } else { None };
+    let start = sched::ChildStart { into: None, clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0 };
     // set_tid: one entry per pid-namespace level, and there is one level.
     let set_tid_pid = if set_tid_size != 0 {
         if set_tid_size > 1 { return -22; }
@@ -24348,18 +24351,14 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
         if !(sched::caps::host_capable(sched::caps::CAP_CHECKPOINT_RESTORE) || sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)) { return -1; }
         Some(want as u32)
     } else { None };
-    // Default handlers in the child: what the child of a fork that is about
-    // to exec wants. Dispositions are copied at fork; not modelled yet, so
-    // refuse rather than silently keep handlers the caller asked to drop.
-    if flags & CLONE_CLEAR_SIGHAND != 0 { return -22; }
 
-    let flags = (flags as usize) | exit_signal as usize;
+    let flags = (flags & LEGACY) as usize | exit_signal as usize;
     let pidfd_ptr = if flags & CLONE_PIDFD != 0 { pidfd as usize } else { 0 };
     if let Some(p) = set_tid_pid {
         if let Err(e) = sched::reserve_pid(p) { return e; }
     }
     let r = do_clone(CloneReq { flags, stack: sp, ptid: parent_tid as usize, ctid: child_tid as usize,
-                                tls: tls as usize, pidfd: pidfd_ptr, set_tid: set_tid_pid, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr);
+                                tls: tls as usize, pidfd: pidfd_ptr, set_tid: set_tid_pid, cgroup, start, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, cgns: 0, mntns: 0 }, frame_ptr);
     if let Some(p) = set_tid_pid { sched::release_reserved_pid(p); }
     r
 }
@@ -24470,7 +24469,20 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
         None
     };
 
-    let ret = clone_or_fork_inner(&req, pidfd, frame_ptr);
+    let ret = loop {
+        if let Some(fd) = req.cgroup {
+            match vfs::clone_into_cgroup(fd) {
+                // A thread stays in the cgroup of its process.
+                Ok(s) if flags & CLONE_THREAD != 0 && s.src != s.dst.slot() => break -95, // EOPNOTSUPP
+                Ok(s) => req.start.into = if flags & CLONE_THREAD != 0 { None } else { Some(s) },
+                Err(e) => break e,
+            }
+        }
+        let r = clone_or_fork_inner(&req, pidfd, frame_ptr);
+        // Somebody moved the caller to another cgroup since the check.
+        if r != sched::cgroup::MOVED { break r; }
+        if sched::signal::fatal_signal_pending() { break -4; }
+    };
     if let Some(fd) = pidfd {
         if ret > 0 {
             vfs::pidfd_retarget(current_pid(), fd, ret as u32);
@@ -24514,7 +24526,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         // A vfork-style child gets its own fd table (below): EAGAIN up front
         // when the vfs pool has none left, as for fork.
         if flags & CLONE_THREAD == 0 && !vfs::fd_table_slot_free() { return -11; }
-        let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, |child_pid| {
+        let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, req.start, |child_pid| {
             if let Some(mut p) = undo.take() {
                 p.give(child_pid, if flags & CLONE_THREAD != 0 { parent_pid } else { child_pid });
             }
@@ -24558,6 +24570,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         let parent_pid = sched::tgid_of(current_pid());
         if !vfs::fd_table_slot_free() { return -11; } // EAGAIN, as for FORK
         let opts = sched::ForkOpts {
+            start: req.start,
             mntns: req.mntns,
             vfork: flags & CLONE_VFORK != 0,
             child_stack,

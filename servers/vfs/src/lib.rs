@@ -17187,6 +17187,16 @@ pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::Held, i32> {
     }
 }
 
+/// clone3's CLONE_INTO_CGROUP: the caller's descriptor `fd` names the directory of the cgroup its child is to start in.
+/// EBADF for anything else, else as `cgroupfs::start_in`.
+pub fn clone_into_cgroup(fd: usize) -> Result<sched::cgroup::StartIn, isize> {
+    if fd >= FD_NUMBER_CEIL { return Err(-9); }
+    match with_tbl(sched::current_tgid(), |t| t.fds.get(fd).map(|e| e.kind)).flatten() {
+        Some(VnodeKind::SysBlock { dev, gen, .. }) if cgroupfs::is_dev(dev) => cgroupfs::start_in(cgroupfs::dev_key(dev, gen)),
+        _ => Err(-9),
+    }
+}
+
 /// Point pidfd `fd` of process `pid` at `target`. clone(CLONE_PIDFD) reserves
 /// the descriptor (naming pid 0) before the child exists, so a full table
 /// fails the clone instead of orphaning a child, and names the child here.

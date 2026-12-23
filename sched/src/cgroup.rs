@@ -479,13 +479,41 @@ pub fn fork_check(cg: CgId) -> isize {
     }
 }
 
-/// Put the new task `child` into the cgroup its creator `parent` is in now, under the hold that enqueues it: the creator may have
-/// been moved since the child was prepared. 0, or EAGAIN over a `pids.max` ([`fork_check`], exact here).
-pub(crate) fn join_parent(rq: &crate::runqueue::RunQueue, parent: u32, child: &mut crate::task::Task) -> isize {
+/// Where a new task starts in place of its creator's cgroup (clone3's CLONE_INTO_CGROUP). cgroupfs has checked the creator's
+/// rights on the way from `src` to `dst`.
+#[derive(Clone, Copy)]
+pub struct StartIn { pub src: CgId, pub dst: CgKey }
+
+/// [`join_parent`]: the creator is not in `StartIn::src` any more. The rights have to be checked again.
+pub const MOVED: isize = -516;
+
+/// Put the new task `child` into the cgroup its creator `parent` is in now, or into `into`, under the hold that enqueues it: the
+/// creator may have been moved since the child was prepared. 0, or EAGAIN over a `pids.max` ([`fork_check`], exact here). With
+/// `into` also ENODEV (removed), EBUSY (it hands out controllers, so it takes no process) and [`MOVED`].
+pub(crate) fn join_parent(rq: &crate::runqueue::RunQueue, parent: u32, child: &mut crate::task::Task, into: Option<StartIn>) -> isize {
     let Some(p) = rq.find_pid(parent) else { return 0 };
     child.cgroup = p.cgroup;
     child.cgroup_since = if killed(p) { p.cgroup_since } else { KILLS.load(Acquire) };
-    fork_check(p.cgroup)
+    if let Some(StartIn { src, dst }) = into {
+        if p.cgroup != src { return MOVED; }
+        // `remove` marks a cgroup under the same lock.
+        if !dst.alive() { return E_NODEV; }
+        let dst = dst.slot();
+        if dst != 0 && SUBTREE[dst as usize].load(Acquire) != 0 { return E_BUSY; }
+        // A `cgroup.kill` that is on its way to the creator reaches the child there too.
+        if killed(p) { child.cgroup_since = DOOMED; }
+        child.cgroup = dst;
+    }
+    fork_check(child.cgroup)
+}
+
+/// The new process `tgid` started in `into`: if that is frozen, so is the process, as one that is moved there.
+pub(crate) fn freeze_started(tgid: u32, into: Option<StartIn>) {
+    let Some(StartIn { dst, .. }) = into else { return };
+    if !freeze_effective(dst.slot()) { return; }
+    crate::freeze_group(tgid);
+    // Thawed in between: that walk may have come before the freeze here.
+    if !freeze_effective(dst.slot()) { crate::thaw_group(tgid); }
 }
 
 /// `cgroup_since` of a task that was moved with a `cgroup.kill` on its way to it.

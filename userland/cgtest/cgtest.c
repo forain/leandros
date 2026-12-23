@@ -1041,6 +1041,96 @@ static int t_cg_freeze_join(void)
     return 0;
 }
 
+/* clone3 with CLONE_INTO_CGROUP: fork into the cgroup that `dir` names */
+struct c3args { unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; };
+static long fork_into(const char *dir)
+{
+    int fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    struct c3args a;
+    memset(&a, 0, sizeof a);
+    a.flags = 0x200000000ULL; a.exit_signal = SIGCHLD; a.cgroup = (unsigned)fd;
+    long r = syscall(435, &a, sizeof a);
+    int e = errno;
+    if (r != 0) close(fd);
+    return r < 0 ? -e : r;
+}
+
+/* The child is in the cgroup from its first step, with the rights, limits and states of a write to cgroup.procs. */
+static int t_cg_clone_into(void)
+{
+    CHECK(mnt() == 0);
+    CHECK(mkdir(CGR "/cgt_i", 0755) == 0 && mkdir(CGR "/cgt_i/sub", 0755) == 0);
+    char b[256];
+    long c = fork_into(CGR "/cgt_i/sub");
+    if (c == 0) _exit(cg_of(getpid(), b, sizeof b) > 0 && strstr(b, "0::/cgt_i/sub\n") ? 0 : 1);
+    CHECK(c > 0 && wait_ok(c));
+    /* it can go on to exec and is counted there */
+    c = fork_into(CGR "/cgt_i/sub");
+    if (c == 0) { pause(); _exit(0); }
+    CHECK(c > 0);
+    CHECK(rd(CGR "/cgt_i/sub/pids.current", b, sizeof b) <= 0 || atoi(b) == 1);
+    CHECK(rd(CGR "/cgt_i/sub/cgroup.procs", b, sizeof b) > 0 && atol(b) == c);
+    CHECK(rmdir(CGR "/cgt_i/sub") != 0 && errno == EBUSY);
+    CHECK(wr(CGR "/cgt_i/cgroup.kill", "1") == 0 && killed(c));
+    /* what is no cgroup directory, and a cgroup that is gone */
+    long r = fork_into("/tmp");
+    if (r == 0) _exit(0);
+    CHECK(r == -EBADF);
+    int fd = open(CGR "/cgt_i/sub", O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && rmdir_retry(CGR "/cgt_i/sub") == 0);
+    struct c3args a;
+    memset(&a, 0, sizeof a);
+    a.flags = 0x200000000ULL; a.exit_signal = SIGCHLD; a.cgroup = (unsigned)fd;
+    r = syscall(435, &a, sizeof a);
+    if (r == 0) _exit(0);
+    CHECK(r == -1 && errno == ENODEV);
+    close(fd);
+    /* no process in a cgroup that hands out controllers */
+    CHECK(mkdir(CGR "/cgt_i/sub", 0755) == 0);
+    if (wr(CGR "/cgroup.subtree_control", "+pids") == 0 && wr(CGR "/cgt_i/cgroup.subtree_control", "+pids") == 0) {
+        r = fork_into(CGR "/cgt_i");
+        if (r == 0) _exit(0);
+        CHECK(r == -EBUSY);
+        CHECK(wr(CGR "/cgt_i/sub/pids.max", "0") == 0);
+        r = fork_into(CGR "/cgt_i/sub");
+        if (r == 0) _exit(0);
+        CHECK(r == -EAGAIN);
+        CHECK(wr(CGR "/cgt_i/sub/pids.max", "max") == 0);
+    }
+    /* another user may not; not even into a cgroup of its own from one that is not */
+    CHECK(chown(CGR "/cgt_i/sub", 1000, 1000) == 0 && chown(CGR "/cgt_i/sub/cgroup.procs", 1000, 1000) == 0);
+    pid_t u = fork();
+    if (u == 0) {
+        if (setgid(1000) != 0 || setuid(1000) != 0) _exit(1);
+        long x = fork_into(CGR "/cgt_i");
+        if (x == 0) _exit(0);
+        if (x != -EACCES) _exit(2);
+        x = fork_into(CGR "/cgt_i/sub");
+        if (x == 0) _exit(0);
+        _exit(x == -EACCES ? 0 : 3);
+    }
+    CHECK(u > 0 && wait_ok(u));
+    /* a frozen one: the child does not run on */
+    CHECK(wr(CGR "/cgt_i/sub/cgroup.freeze", "1") == 0);
+    volatile unsigned long *ctr = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(ctr != MAP_FAILED);
+    c = fork_into(CGR "/cgt_i/sub");
+    if (c == 0) { for (;;) (*ctr)++; }
+    CHECK(c > 0);
+    usleep(300000);
+    unsigned long n = *ctr;
+    usleep(300000);
+    CHECK(*ctr == n);
+    CHECK(wr(CGR "/cgt_i/sub/cgroup.freeze", "0") == 0);
+    usleep(300000);
+    CHECK(*ctr > n);
+    CHECK(wr(CGR "/cgt_i/cgroup.kill", "1") == 0 && killed(c));
+    munmap((void *)ctr, 4096);
+    CHECK(rmdir_retry(CGR "/cgt_i/sub") == 0 && rmdir_retry(CGR "/cgt_i") == 0);
+    return 0;
+}
+
 /* freeze/kill follow directory ownership: EACCES for a non-owner, writable after chown */
 static int t_cg_freeze_delegate(void)
 {
@@ -1758,6 +1848,7 @@ int main(int argc, char **argv)
         { "cg_boot_controllers", t_cg_boot_controllers }, { "cg_child_ctrl_files", t_cg_child_ctrl_files },
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },
         { "cg_kill_tree", t_cg_kill_tree }, { "cg_freeze_delegate", t_cg_freeze_delegate }, { "cg_freeze_real", t_cg_freeze_real }, { "cg_freeze_join", t_cg_freeze_join },
+        { "cg_clone_into", t_cg_clone_into },
         { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_churn", t_cpu_max_churn }, { "cpu_max_owner", t_cpu_max_owner },
         { "cpu_open_file", t_cpu_open_file }, { "cpu_weight_files", t_cpu_weight_files },
     };
