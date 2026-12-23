@@ -658,7 +658,7 @@ SUITES = {
                 # aarch64 only: the x86_64 megadriver has no v3d.
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
-                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
+                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/pkttest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
                 "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
@@ -819,6 +819,7 @@ SUITES = {
     "nft": ["/bin/nfttest"],
     "tun": ["/bin/tuntest"],
     "bridge": ["/bin/brtest"],
+    "packet": ["/bin/pkttest"],
     # socket_vmnet head-of-line guard (L5.13): wedges the shared bridge with a
     # client that never reads, checks driver.py's probe sees it and that it
     # heals. Not in regress: while it runs, every vmnet VM on this Mac is deaf.

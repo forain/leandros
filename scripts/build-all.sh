@@ -1049,6 +1049,14 @@ build_futextest() {
     "$ROOT_DIR/userland/futextest/build.sh" "$arch"
 }
 
+# Function to build pkttest -- AF_PACKET sockets (userland/pkttest). Same shape
+# as futextest.
+build_pkttest() {
+    local arch="$1"
+    echo "📦 Building $arch pkttest..."
+    "$ROOT_DIR/userland/pkttest/build.sh" "$arch"
+}
+
 # Function to build schedstress -- scheduler stress test (userland/
 # schedstress, lane percpu). Same shape as killmt.
 build_schedstress() {
@@ -1527,6 +1535,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_spawnwedge crate_step userland/spawnwedge build_spawnwedge "$arch"
     phase build_killmt crate_step userland/killmt build_killmt "$arch"
     phase build_futextest crate_step userland/futextest build_futextest "$arch"
+    phase build_pkttest crate_step userland/pkttest build_pkttest "$arch"
     phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
     phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"
     phase build_schedstress crate_step userland/schedstress build_schedstress "$arch"

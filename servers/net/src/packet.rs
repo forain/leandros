@@ -1,0 +1,742 @@
+//! AF_PACKET sockets: link-layer frames of the interfaces of one network namespace.
+//!
+//! As for netlink (`nlsock`), the socket table entry is an ordinary `Unbound { domain: AF_PACKET }` one and the
+//! state lives here, keyed by the open file description.
+//!
+//! Frames come from taps ([`tap`]) where an interface receives or sends one: the NIC passes of the daemon, the
+//! virtual interfaces (`tunbe::poll_all`), bridge ports (`l2::out_port`) and the loopback device. While no socket
+//! wants frames a tap is one relaxed load ([`on`]).
+//!
+//! Locks: a tap may run with a stack lock or `VIFS` held, so [`SOCKS`] comes after those, and nothing but the
+//! allocator is taken under it. Wakes are left to the daemon ([`daemon_pass`]). User memory is never touched
+//! under it.
+
+use super::*;
+use crate::tunbe::Xmit;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::AtomicUsize;
+use sched::uaccess::read_user;
+use sockfilter::Insn;
+
+const SOL_PACKET: usize = 263;
+const ETH_P_ALL: u16 = 3;
+const SLL_LEN: usize = 20;
+const ARPHRD_ETHER: u16 = 1;
+const ARPHRD_LOOPBACK: u16 = 772;
+const ARPHRD_NONE: u16 = 0xfffe;
+/// sll_pkttype.
+const HOST: u8 = 0;
+const BROADCAST: u8 = 1;
+const MULTICAST: u8 = 2;
+const OTHERHOST: u8 = 3;
+const OUTGOING: u8 = 4;
+/// Linux's rmem_default and rmem_max.
+const RCVBUF: usize = 212_992;
+const RCVBUF_FORCE_MAX: usize = 16 << 20;
+/// What a queued packet counts for besides its bytes.
+const OVERHEAD: usize = 256;
+/// Frames waiting for the daemon to give them to a NIC.
+const TXQ_CAP: usize = 256;
+const MEMBERSHIPS_MAX: usize = 64;
+/// An `ifindex` no interface has: that of a socket whose interface is gone.
+const GONE: u32 = u32::MAX;
+
+/// The link layer an interface shows. A tun device has none: `ll` of its frames only tells the protocol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hat { Ether, Loopback, None }
+
+impl Hat {
+    fn arphrd(self) -> u16 { match self { Hat::Ether => ARPHRD_ETHER, Hat::Loopback => ARPHRD_LOOPBACK, Hat::None => ARPHRD_NONE } }
+}
+
+/// The interface of a tapped frame.
+#[derive(Clone, Copy)]
+pub(crate) struct At { pub ns: u16, pub ifindex: u32, pub hat: Hat, pub mac: [u8; 6], /** A bridge port. */ pub port: bool }
+
+struct Pkt {
+    data: Vec<u8>,
+    /// Length on the wire (as this socket type counts it); `data` may be cut by the filter.
+    wire: u32,
+    /// Where the network header starts in `data`.
+    net: u16,
+    proto: u16,
+    ifindex: u32,
+    hatype: u16,
+    pkttype: u8,
+    halen: u8,
+    src: [u8; 6],
+    /// Realtime clock, ns.
+    ts: u64,
+}
+
+struct Member { ifindex: u32, ty: u16, addr: [u8; 8], alen: u16, n: u32 }
+
+struct PktSock {
+    ofd: u32,
+    ns: sched::ns::NsRef,
+    raw: bool,
+    uid: u32,
+    /// Ethertype, host order; 0: no frames.
+    proto: u16,
+    /// 0: every interface.
+    ifindex: u32,
+    /// The bound interface was up when it was last looked at.
+    up: bool,
+    /// Pending error (an errno), reported once.
+    err: i32,
+    filter: Option<Arc<Vec<Insn>>>,
+    filter_locked: bool,
+    q: VecDeque<Pkt>,
+    bytes: usize,
+    limit: usize,
+    packets: u32,
+    drops: u32,
+    auxdata: bool,
+    ignore_outgoing: bool,
+    /// SO_TIMESTAMP (1) or SO_TIMESTAMPNS (2).
+    stamp: u8,
+    members: Vec<Member>,
+    /// Counts what makes the socket readable: the poll edge sequence.
+    gen: u64,
+    /// Its pollers have a wake to come.
+    moved: bool,
+}
+
+static SOCKS: Mutex<Vec<PktSock>> = Mutex::new(Vec::new());
+/// Length of `SOCKS`.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+/// Sockets that have a protocol, i.e. may want a frame.
+static ON: AtomicUsize = AtomicUsize::new(0);
+/// Some socket is `moved`.
+static MOVED: AtomicBool = AtomicBool::new(false);
+static TXQ: Mutex<VecDeque<(u8, Vec<u8>)>> = Mutex::new(VecDeque::new());
+static TXQ_N: AtomicUsize = AtomicUsize::new(0);
+
+/// A frame may interest someone: the gate before every [`tap`].
+#[inline(always)]
+pub(crate) fn on() -> bool { ON.load(Ordering::Relaxed) != 0 }
+
+fn recount(v: &[PktSock]) {
+    OPEN.store(v.len(), Ordering::Release);
+    ON.store(v.iter().filter(|s| s.proto != 0).count(), Ordering::Release);
+}
+
+fn with<R>(ofd: u32, f: impl FnOnce(&mut PktSock) -> R) -> Option<R> { SOCKS.lock().iter_mut().find(|s| s.ofd == ofd).map(f) }
+
+// ── sockets ──────────────────────────────────────────────────────────────────
+
+/// State for the new description `ofd` in namespace `ns`; false without memory for it.
+pub(crate) fn create(ofd: u32, pid: u32, ns: u16, raw: bool, proto_be: u16) -> bool {
+    prune();
+    let s = PktSock {
+        ofd, ns: sched::ns::NsRef::get(ns), raw, uid: sched::euid_of(pid), proto: u16::from_be(proto_be), ifindex: 0, up: true, err: 0,
+        filter: None, filter_locked: false, q: VecDeque::new(), bytes: 0, limit: RCVBUF, packets: 0, drops: 0,
+        auxdata: false, ignore_outgoing: false, stamp: 0, members: Vec::new(), gen: 0, moved: false,
+    };
+    let mut v = SOCKS.lock();
+    if v.try_reserve(1).is_err() { drop(v); return false; }
+    v.push(s);
+    recount(&v);
+    true
+}
+
+/// Drop the sockets whose description is gone. Called after a close and by the daemon.
+pub(crate) fn prune() {
+    if OPEN.load(Ordering::Acquire) == 0 { return; }
+    loop {
+        // One at a time: what it holds is freed with no lock held.
+        let dead = {
+            let mut v = SOCKS.lock();
+            let Some(i) = v.iter().position(|s| !vfs::ofd::live(s.ofd)) else { return };
+            let s = v.swap_remove(i);
+            recount(&v);
+            s
+        };
+        drop(dead);
+    }
+}
+
+/// The description of `fd` when it is a packet socket.
+pub(crate) fn of(pid: u32, fd: usize) -> Option<u32> {
+    if OPEN.load(Ordering::Acquire) == 0 { return None; }
+    sock_entry(pid, fd).filter(|e| e.domain as usize == AF_PACKET).map(|e| e.ofd)
+}
+
+/// (readable, pending error, edge sequence) for poll.
+pub(crate) fn poll_state(ofd: u32) -> (bool, bool, u64) {
+    with(ofd, |s| (!s.q.is_empty() || s.err != 0, s.err != 0, s.gen)).unwrap_or((false, false, 0))
+}
+
+/// FIONREAD: the length of the next packet.
+pub(crate) fn next_len(ofd: u32) -> usize { with(ofd, |s| s.q.front().map_or(0, |p| p.data.len())).unwrap_or(0) }
+
+// ── taps ─────────────────────────────────────────────────────────────────────
+
+/// The protocol a frame is offered under (`eth_type_trans`): 802.3 frames have a length where the ethertype is.
+fn ethertype(ll: &[u8], net: &[u8]) -> u16 {
+    let t = if ll.len() >= 14 { u16::from_be_bytes([ll[12], ll[13]]) } else { 0 };
+    if t >= 0x600 { t } else if net.starts_with(&[0xff, 0xff]) { 1 } else { 4 }
+}
+
+/// Interface `at` received (or sends: `out`) `frame`. Call it only if [`on`]. `skip`: the socket that sends it.
+pub(crate) fn tap(at: &At, frame: &[u8], out: bool) { tap_from(at, frame, out, 0) }
+
+fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
+    if frame.len() < 14 { return; }
+    let (ll, net) = frame.split_at(14);
+    let proto = ethertype(ll, net);
+    if at.hat == Hat::None && proto != 0x0800 && proto != 0x86dd { return; } // ARP that the device answers for itself
+    let pkttype = if out { OUTGOING } else if at.hat != Hat::Ether || ll[..6] == at.mac { HOST }
+        else if ll[..6] == [0xff; 6] { BROADCAST } else if ll[0] & 1 != 0 { MULTICAST } else { OTHERHOST };
+    let ll = if at.hat == Hat::None { &[][..] } else { ll };
+    let mut ts = 0;
+    let mut hit = false;
+    for s in SOCKS.lock().iter_mut() {
+        if s.proto == 0 || s.ns.id() != at.ns || s.ifindex != 0 && s.ifindex != at.ifindex || s.ofd == skip { continue; }
+        // One protocol: received frames only, and those of a bridge port belong to the bridge.
+        if s.proto != ETH_P_ALL && (out || at.port || s.proto != proto) || out && s.ignore_outgoing { continue; }
+        let l2 = if s.raw { ll } else { &[][..] };
+        let mut keep = l2.len() + net.len();
+        if let Some(f) = s.filter.as_ref() {
+            let pkt = sockfilter::Packet {
+                ll, net, from_ll: s.raw, protocol: proto, pkttype, ifindex: at.ifindex, hatype: at.hat.arphrd(),
+                cpu: unsafe { sched::cpu_id() } as u32, random: sched::monotonic_ns() as u32 ^ (s.gen as u32).wrapping_mul(0x9e37_79b9),
+            };
+            keep = keep.min(sockfilter::run(f, &pkt) as usize);
+            if keep == 0 { continue; }
+        }
+        let mut data = Vec::new();
+        if s.bytes >= s.limit || data.try_reserve_exact(keep).is_err() || s.q.try_reserve(1).is_err() {
+            s.drops = s.drops.wrapping_add(1);
+            continue;
+        }
+        let k = keep.min(l2.len());
+        data.extend_from_slice(&l2[..k]);
+        data.extend_from_slice(&net[..keep - k]);
+        if ts == 0 { ts = sched::realtime_ns(); }
+        let mut src = [0u8; 6];
+        if !ll.is_empty() { src.copy_from_slice(&ll[6..12]); }
+        s.bytes += keep + OVERHEAD;
+        s.packets = s.packets.wrapping_add(1);
+        s.q.push_back(Pkt { data, wire: (l2.len() + net.len()) as u32, net: k as u16, proto, ifindex: at.ifindex, hatype: at.hat.arphrd(),
+                            pkttype, halen: if ll.is_empty() { 0 } else { 6 }, src, ts });
+        s.gen += 1;
+        s.moved = true;
+        hit = true;
+    }
+    if hit { MOVED.store(true, Ordering::Release); drivers::netdev::kick(); }
+}
+
+/// A frame on the loopback device of `ns`: Linux shows it leaving and then arriving. Its stack resolves
+/// neighbours like an Ethernet one, which on Linux it doesn't: those frames are not shown.
+pub(crate) fn tap_lo(ns: u16, frame: &[u8]) {
+    if frame.len() < 14 { return; }
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x0800 => {}
+        0x86dd if !(frame.len() > 54 && frame[20] == 58 && (133..=137).contains(&frame[54])) => {}
+        _ => return,
+    }
+    tap_lo_from(ns, frame, 0);
+}
+
+fn tap_lo_from(ns: u16, frame: &[u8], skip: u32) {
+    let at = At { ns, ifindex: 1, hat: Hat::Loopback, mac: [0; 6], port: false };
+    // The addresses the stack uses for itself are not part of the frame, which would need a copy: hide them.
+    let mut f = Vec::new();
+    if f.try_reserve_exact(frame.len()).is_err() { return; }
+    f.extend_from_slice(&[0; 12]);
+    f.extend_from_slice(&frame[12..]);
+    tap_from(&at, &f, true, skip);
+    tap_from(&at, &f, false, 0);
+}
+
+/// [`tap`] for a frame of NIC `nif`.
+pub(crate) fn tap_nic(nif: &drivers::netdev::Netif, frame: &[u8], out: bool) {
+    tap(&At { ns: 0, ifindex: nif.ifindex(), hat: Hat::Ether, mac: nif.mac().unwrap_or([0; 6]), port: false }, frame, out);
+}
+
+// ── the daemon's part ────────────────────────────────────────────────────────
+
+/// Wake whoever got packets, and tell bound sockets when their interface goes down or away. No lock held.
+pub(crate) fn daemon_pass() {
+    if OPEN.load(Ordering::Acquire) == 0 { return; }
+    let mut after = 0;
+    loop {
+        // Bound sockets, one by one in the order of their descriptions.
+        let next = SOCKS.lock().iter().filter(|s| s.ofd > after && s.ifindex != 0 && s.ifindex != GONE)
+            .min_by_key(|s| s.ofd).map(|s| (s.ofd, s.ns.id(), s.ifindex, s.up));
+        let Some((ofd, ns, ifindex, was_up)) = next else { break };
+        after = ofd;
+        let d = dev(ns, ifindex);
+        let up = d.as_ref().is_some_and(|d| d.up);
+        if d.is_some() && up == was_up { continue; }
+        with(ofd, |s| {
+            if s.ifindex != ifindex { return; }
+            if d.is_none() { s.ifindex = GONE; }
+            s.up = up;
+            if was_up && !up { s.err = 100; s.gen += 1; s.moved = true; MOVED.store(true, Ordering::Release); }
+        });
+    }
+    if !MOVED.swap(false, Ordering::AcqRel) { return; }
+    loop {
+        let mut keys = [0u64; 16];
+        let mut n = 0;
+        for s in SOCKS.lock().iter_mut().filter(|s| s.moved).take(keys.len()) {
+            s.moved = false;
+            keys[n] = sock_state_key(s.ofd);
+            n += 1;
+        }
+        for &k in &keys[..n] { sched::wake_poll_key(k); }
+        if n < keys.len() { return; }
+    }
+}
+
+/// Give the frames that wait for `nif` to it; while it is down they are dropped.
+pub(crate) fn drain_tx(nif: &drivers::netdev::Netif, down: bool) {
+    if TXQ_N.load(Ordering::Acquire) == 0 { return; }
+    while down || nif.tx_ready() {
+        let f = {
+            let mut q = TXQ.lock();
+            let Some(i) = q.iter().position(|x| x.0 == nif.id) else { return };
+            let f = q.remove(i);
+            TXQ_N.store(q.len(), Ordering::Release);
+            f
+        };
+        let Some((_, f)) = f else { return };
+        let st = &iface::STATS[nif.id as usize];
+        if !down && nif.send(&f) { st.tx(f.len()); LAST_TRAFFIC_NS.store(sched::monotonic_ns(), Ordering::Relaxed); }
+        else { st.tx_drop.fetch_add(1, Ordering::Relaxed); }
+    }
+}
+
+// ── interfaces ───────────────────────────────────────────────────────────────
+
+enum Dev { Lo, Nic(u8), Vif(Sid) }
+struct DevInfo { dev: Dev, at: At, up: bool, mtu: usize }
+
+/// Interface `ifindex` of namespace `ns`.
+fn dev(ns: u16, ifindex: u32) -> Option<DevInfo> {
+    let at = |hat, mac| At { ns, ifindex, hat, mac, port: false };
+    if ifindex == 1 {
+        return Some(DevInfo { dev: Dev::Lo, at: at(Hat::Loopback, [0; 6]), up: ns == 0 || sched::ns::lo_admin_up(ns), mtu: 65536 });
+    }
+    if ns == 0 {
+        if let Some(n) = drivers::netdev::iter().find(|n| n.ifindex() == ifindex) {
+            return Some(DevInfo { dev: Dev::Nic(n.id), at: at(Hat::Ether, n.mac().unwrap_or([0; 6])), up: !iface::admin_down(n.id), mtu: 1500 });
+        }
+    }
+    let v = vif::VIFS.lock();
+    let (i, x) = v.iter().enumerate().find_map(|(i, x)| x.as_ref().filter(|x| x.netns == ns && x.ifindex == ifindex).map(|x| (i, x)))?;
+    Some(DevInfo { dev: Dev::Vif(i as Sid), at: at(tunbe::hat(x.kind), x.mac), up: x.admin_up, mtu: x.mtu as usize })
+}
+
+// ── system calls ─────────────────────────────────────────────────────────────
+
+/// A `sockaddr_ll` from the caller.
+struct Sll { proto: u16, ifindex: u32, halen: u8, addr: [u8; 8] }
+
+fn read_sll(ptr: usize, len: usize) -> Result<Sll, i32> {
+    if len < SLL_LEN { return Err(-22); }
+    let mut b = [0u8; SLL_LEN];
+    if !ucopy_in(&mut b, ptr) { return Err(-14); }
+    if u16::from_ne_bytes([b[0], b[1]]) as usize != AF_PACKET { return Err(-22); }
+    Ok(Sll { proto: u16::from_be_bytes([b[2], b[3]]), ifindex: u32::from_ne_bytes([b[4], b[5], b[6], b[7]]), halen: b[11], addr: b[12..20].try_into().unwrap() })
+}
+
+fn sll(proto: u16, ifindex: u32, hatype: u16, pkttype: u8, halen: u8, addr: [u8; 6]) -> [u8; SLL_LEN] {
+    let mut b = [0u8; SLL_LEN];
+    b[0..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
+    b[2..4].copy_from_slice(&proto.to_be_bytes());
+    b[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+    b[8..10].copy_from_slice(&hatype.to_ne_bytes());
+    b[10] = pkttype;
+    b[11] = halen;
+    b[12..18].copy_from_slice(&addr);
+    b
+}
+
+pub(crate) fn bind(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
+    let a = match read_sll(addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+    let Some(ns) = with(ofd, |s| s.ns.id()) else { return err_reply(-9) };
+    let up = if a.ifindex == 0 { true } else {
+        match dev(ns, a.ifindex) { Some(d) => d.up, None => return err_reply(-19) } // ENODEV
+    };
+    let mut v = SOCKS.lock();
+    let Some(s) = v.iter_mut().find(|s| s.ofd == ofd) else { return err_reply(-9) };
+    if a.proto != 0 { s.proto = a.proto; }
+    s.ifindex = a.ifindex;
+    s.up = up;
+    // As on Linux, binding to an interface that is down works, and the next call hears of it.
+    if !up { s.err = 100; s.gen += 1; }
+    recount(&v);
+    ok_reply()
+}
+
+pub(crate) fn getsockname(ofd: u32, addr_ptr: usize, addrlen_ptr: usize) -> Message {
+    let Some((ns, proto, ifindex)) = with(ofd, |s| (s.ns.id(), s.proto, s.ifindex)) else { return err_reply(-9) };
+    let Some(cap) = read_user::<i32>(addrlen_ptr) else { return err_reply(-14) };
+    if cap < 0 { return err_reply(-22); }
+    let d = if ifindex == 0 { None } else { dev(ns, ifindex) };
+    let (hat, halen, mac) = d.map_or((0, 0, [0; 6]), |d| (d.at.hat.arphrd(), if d.at.hat == Hat::None { 0 } else { 6 }, d.at.mac));
+    let b = sll(proto, ifindex, hat, 0, halen, mac);
+    let n = 12 + halen as usize;
+    if !ucopy_out(addr_ptr, &b[..n.min(cap as usize)]) || !wr_user(addrlen_ptr, n as u32) { return err_reply(-14); }
+    ok_reply()
+}
+
+/// Send `data` as socket `ofd`; `addr`: the caller's (pointer, length), if any.
+fn send(ofd: u32, data: Vec<u8>, addr: Option<(usize, usize)>) -> Message {
+    let to = match addr.map(|(p, l)| read_sll(p, l)) { Some(Ok(a)) => Some(a), Some(Err(e)) => return err_reply(e), None => None };
+    let Some((ns, raw, sproto, bound, err)) = with(ofd, |s| (s.ns.id(), s.raw, s.proto, s.ifindex, core::mem::take(&mut s.err))) else { return err_reply(-9) };
+    if err != 0 { return err_reply(-err); }
+    let (proto, ifindex) = to.as_ref().map_or((sproto, bound), |a| (a.proto, a.ifindex));
+    let Some(d) = dev(ns, ifindex) else { return err_reply(-6) }; // ENXIO
+    if !d.up { return err_reply(-100); } // ENETDOWN
+    let len = data.len();
+    let hlen = if d.at.hat == Hat::None { 0 } else { 14 };
+    if len > d.mtu + if raw { hlen } else { 0 } { return err_reply(-90); } // EMSGSIZE
+    // Every frame has an Ethernet header in here, that of a tun device just isn't shown.
+    let frame = if raw && hlen != 0 {
+        if len < hlen { return err_reply(-22); }
+        data
+    } else {
+        let mut dst = [0u8; 6];
+        if hlen != 0 {
+            // The destination is the address's; without one there is no header to build.
+            match &to { Some(a) if a.halen >= 6 => dst.copy_from_slice(&a.addr[..6]), _ => return err_reply(-22) }
+        }
+        let proto = if proto != 0 || hlen != 0 { proto } else if data.first().is_some_and(|b| b >> 4 == 6) { 0x86dd } else { 0x0800 };
+        let mut f = Vec::new();
+        if f.try_reserve_exact(14 + len).is_err() { return err_reply(-105); }
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&d.at.mac);
+        f.extend_from_slice(&proto.to_be_bytes());
+        f.extend_from_slice(&data);
+        f
+    };
+    let r = match d.dev {
+        Dev::Lo => { if on() { tap_lo_from(ns, &frame, ofd); } lo_receive(ns, frame) }
+        Dev::Nic(id) => {
+            {
+                let mut q = TXQ.lock();
+                if q.len() >= TXQ_CAP || q.try_reserve(1).is_err() { return err_reply(-105); } // ENOBUFS
+                // Shown to the other sockets before the daemon can get an answer to it.
+                if on() { tap_from(&d.at, &frame, true, ofd); }
+                q.push_back((id, frame));
+                TXQ_N.store(q.len(), Ordering::Release);
+            }
+            drivers::netdev::kick();
+            Ok(())
+        }
+        Dev::Vif(sid) => { if on() { tap_from(&d.at, &frame, true, ofd); } tunbe::xmit(sid, frame) }
+    };
+    match r { Ok(()) => val_reply(len as u64), Err(Xmit::Full) => err_reply(-105), Err(Xmit::Gone) => err_reply(-6) }
+}
+
+/// Queue `frame` on the loopback device of `ns`, addressed to its stack.
+fn lo_receive(ns: u16, mut frame: Vec<u8>) -> Result<(), Xmit> {
+    // The address of `make_loopback_stack`.
+    const LO_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+    frame[..6].copy_from_slice(&LO_MAC);
+    frame[6..12].copy_from_slice(&LO_MAC);
+    let Some(sid) = (if ns == 0 { Some(LO) } else { vif::lo_up_sid(ns) }) else { return Err(Xmit::Gone) };
+    if let Some(d) = stack_for(sid).as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.push(frame); }
+    drivers::netdev::kick();
+    Ok(())
+}
+
+/// The longest message there can be a frame for.
+const MAX_SEND: usize = 65536 + 14;
+
+pub(crate) fn send_buf(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
+    if len > MAX_SEND { return err_reply(-90); }
+    let Some(mut data) = try_zeroed_vec(len) else { return err_reply(-105) };
+    // A kernel buffer when sendfile or splice calls; the system call checked a user one.
+    if !dcopy_in(&mut data, buf_ptr) { return err_reply(-14); }
+    send(ofd, data, if addr_ptr != 0 { Some((addr_ptr, addrlen)) } else { None })
+}
+
+/// The iovecs of a message: `(pointer, length)` pairs in user memory.
+fn iov(iov_ptr: usize, i: usize) -> Result<(usize, usize), i32> { Ok((rd_usize(iov_ptr + i * 16)?, rd_usize(iov_ptr + i * 16 + 8)?)) }
+
+/// `syn`: (iov pointer, count) of a writev, which has no msghdr.
+pub(crate) fn send_msg(ofd: u32, msghdr_ptr: usize, syn: Option<(usize, usize)>) -> Message {
+    let run = || -> Result<Message, i32> {
+        let (name, nlen, iov_ptr, cnt) = match syn {
+            Some((p, c)) => (0, 0, p, c),
+            None => (rd_usize(msghdr_ptr)?, read_user::<u32>(msghdr_ptr + 8).ok_or(-14)? as usize, rd_usize(msghdr_ptr + 16)?, rd_usize(msghdr_ptr + 24)?),
+        };
+        if cnt > UIO_MAXIOV { return Err(-90); }
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..cnt {
+            let (b, l) = iov(iov_ptr, i)?;
+            if l > MAX_SEND - data.len() { return Err(-90); }
+            let at = data.len();
+            data.try_reserve(l).map_err(|_| -105)?;
+            data.resize(at + l, 0);
+            if l != 0 && !ucopy_in(&mut data[at..], b) { return Err(-14); }
+        }
+        Ok(send(ofd, data, if name != 0 { Some((name, nlen)) } else { None }))
+    };
+    run().unwrap_or_else(err_reply)
+}
+
+/// The next packet (a copy with `peek`).
+fn next(ofd: u32, peek: bool) -> Result<Pkt, i32> {
+    with(ofd, |s| {
+        if s.err != 0 { return Err(-core::mem::take(&mut s.err)); }
+        if peek {
+            let p = s.q.front().ok_or(-11)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(p.data.len()).map_err(|_| -105)?;
+            data.extend_from_slice(&p.data);
+            return Ok(Pkt { data, ..*p });
+        }
+        let p = s.q.pop_front().ok_or(-11)?;
+        s.bytes -= p.data.len() + OVERHEAD;
+        Ok(p)
+    }).unwrap_or(Err(-9))
+}
+
+/// Store the sender of `p` at `ptr`, whose room and length are at `len_ptr`.
+fn put_name(p: &Pkt, ptr: usize, len_ptr: usize) -> Result<(), i32> {
+    let cap = read_user::<i32>(len_ptr).ok_or(-14)?;
+    if cap < 0 { return Err(-22); }
+    let b = sll(p.proto, p.ifindex, p.hatype, p.pkttype, p.halen, p.src);
+    if !ucopy_out(ptr, &b[..SLL_LEN.min(cap as usize)]) || !wr_user(len_ptr, SLL_LEN as u32) { return Err(-14); }
+    Ok(())
+}
+
+pub(crate) fn recv(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) -> Message {
+    if flags & MSG_ERRQUEUE != 0 { return err_reply(-11); }
+    let p = match next(ofd, flags & MSG_PEEK != 0) { Ok(p) => p, Err(e) => return err_reply(e) };
+    let n = p.data.len().min(len);
+    if n > 0 && !dcopy_out(buf_ptr, &p.data[..n]) { return err_reply(-14); }
+    if addr_ptr != 0 { if let Err(e) = put_name(&p, addr_ptr, addrlen_ptr) { return err_reply(e); } }
+    val_reply(if flags & MSG_TRUNC as usize != 0 { p.data.len() } else { n } as u64)
+}
+
+pub(crate) fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize, syn: Option<(usize, usize)>) -> Message {
+    if flags & MSG_ERRQUEUE != 0 { return err_reply(-11); }
+    let run = || -> Result<usize, i32> {
+        let (name, iov_ptr, cnt, ctl, room) = match syn {
+            Some((p, c)) => (0, p, c, 0, 0),
+            None => (rd_usize(msghdr_ptr)?, rd_usize(msghdr_ptr + 16)?, rd_usize(msghdr_ptr + 24)?, rd_usize(msghdr_ptr + 32)?, rd_usize(msghdr_ptr + 40)?),
+        };
+        if cnt > UIO_MAXIOV { return Err(-90); }
+        let p = next(ofd, flags & MSG_PEEK != 0)?;
+        let mut off = 0;
+        for i in 0..cnt {
+            if off >= p.data.len() { break; }
+            let (b, l) = iov(iov_ptr, i)?;
+            let k = l.min(p.data.len() - off);
+            if k > 0 && !ucopy_out(b, &p.data[off..off + k]) { return Err(-14); }
+            off += k;
+        }
+        if name != 0 { put_name(&p, name, msghdr_ptr + 8)?; }
+        let (aux, stamp) = with(ofd, |s| (s.auxdata, s.stamp)).unwrap_or((false, 0));
+        let mut c = Control { ptr: ctl, room: if ctl == 0 { 0 } else { room }, used: 0, cut: false };
+        if stamp != 0 {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(p.ts / 1_000_000_000).to_ne_bytes());
+            let sub = p.ts % 1_000_000_000;
+            b[8..].copy_from_slice(&(if stamp == 1 { sub / 1000 } else { sub }).to_ne_bytes());
+            c.put(SOL_SOCKET as u32, if stamp == 1 { SO_TIMESTAMP } else { SO_TIMESTAMPNS } as u32, &b)?;
+        }
+        if aux {
+            // struct tpacket_auxdata: status, len, snaplen, mac, net, vlan_tci, vlan_tpid. A VLAN tag stays in the frame.
+            let mut b = [0u8; 20];
+            b[0..4].copy_from_slice(&status(&p).to_ne_bytes());
+            b[4..8].copy_from_slice(&p.wire.to_ne_bytes());
+            b[8..12].copy_from_slice(&(p.data.len() as u32).to_ne_bytes());
+            b[14..16].copy_from_slice(&p.net.to_ne_bytes());
+            c.put(SOL_PACKET as u32, PACKET_AUXDATA as u32, &b)?;
+        }
+        unsafe { write_msg_tail(msghdr_ptr, c.used, if off < p.data.len() { MSG_TRUNC } else { 0 } | if c.cut { MSG_CTRUNC } else { 0 }); }
+        Ok(if flags & MSG_TRUNC as usize != 0 { p.data.len() } else { off })
+    };
+    match run() { Ok(n) => val_reply(n as u64), Err(e) => err_reply(e) }
+}
+
+/// tp_status of `p`: for the user (1); the checksums of loopback packets are not filled in (8).
+fn status(p: &Pkt) -> u32 { 1 | if p.hatype == ARPHRD_LOOPBACK { 8 } else { 0 } }
+
+/// Control messages for the caller's buffer.
+struct Control { ptr: usize, room: usize, used: usize, cut: bool }
+impl Control {
+    fn put(&mut self, level: u32, ty: u32, d: &[u8]) -> Result<(), i32> {
+        let len = 16 + d.len();
+        if self.room - self.used < len { self.cut = true; return Ok(()); }
+        let mut b = [0u8; 48];
+        b[..8].copy_from_slice(&len.to_ne_bytes());
+        b[8..12].copy_from_slice(&level.to_ne_bytes());
+        b[12..16].copy_from_slice(&ty.to_ne_bytes());
+        b[16..len].copy_from_slice(d);
+        if !ucopy_out(self.ptr + self.used, &b[..len]) { return Err(-14); }
+        self.used = (self.used + ((len + 7) & !7)).min(self.room);
+        Ok(())
+    }
+}
+
+const PACKET_ADD_MEMBERSHIP: usize = 1;
+const PACKET_DROP_MEMBERSHIP: usize = 2;
+const PACKET_STATISTICS: usize = 6;
+const PACKET_COPY_THRESH: usize = 7;
+const PACKET_AUXDATA: usize = 8;
+const PACKET_ORIGDEV: usize = 9;
+const PACKET_QDISC_BYPASS: usize = 20;
+const PACKET_IGNORE_OUTGOING: usize = 23;
+const SO_RCVBUF: usize = 8;
+const SO_ATTACH_FILTER: usize = 26;
+const SO_DETACH_FILTER: usize = 27;
+const SO_TIMESTAMP: usize = 29;
+const SO_RCVBUFFORCE: usize = 33;
+const SO_TIMESTAMPNS: usize = 35;
+const SO_PROTOCOL: usize = 38;
+const SO_LOCK_FILTER: usize = 44;
+const CAP_NET_ADMIN: u32 = 12;
+
+/// `None`: an option every socket has, which the caller handles.
+pub(crate) fn setsockopt(ofd: u32, pid: u32, level: usize, name: usize, ptr: usize, len: usize) -> Option<Message> {
+    let int = || if len < 4 { Err(-22) } else { read_user::<i32>(ptr).ok_or(-14) };
+    let r = if level == SOL_PACKET {
+        match name {
+            PACKET_ADD_MEMBERSHIP | PACKET_DROP_MEMBERSHIP => membership(ofd, name == PACKET_ADD_MEMBERSHIP, ptr, len),
+            PACKET_AUXDATA => int().map(|v| { with(ofd, |s| s.auxdata = v != 0); }),
+            PACKET_IGNORE_OUTGOING => int().and_then(|v| if v & !1 != 0 { Err(-22) } else { with(ofd, |s| s.ignore_outgoing = v != 0); Ok(()) }),
+            // Without a meaning here: no copy to a second queue, no bonded interfaces, no queueing discipline.
+            PACKET_COPY_THRESH | PACKET_ORIGDEV | PACKET_QDISC_BYPASS => int().map(|_| ()),
+            _ => Err(-ENOPROTOOPT),
+        }
+    } else if level == SOL_SOCKET as usize {
+        match name {
+            SO_ATTACH_FILTER => attach(ofd, ptr, len),
+            SO_DETACH_FILTER => {
+                let old = with(ofd, |s| if s.filter_locked { Err(-1) } else { Ok(s.filter.take()) });
+                match old { Some(Ok(Some(_))) => Ok(()), Some(Ok(None)) => Err(-2), Some(Err(e)) => Err(e), None => Err(-9) }
+            }
+            SO_LOCK_FILTER => int().and_then(|v| with(ofd, |s| {
+                if s.filter_locked && v == 0 { return Err(-1); }
+                s.filter_locked = v != 0;
+                Ok(())
+            }).unwrap_or(Err(-9))),
+            SO_TIMESTAMP | SO_TIMESTAMPNS => int().map(|v| { with(ofd, |s| s.stamp = if v == 0 { 0 } else if name == SO_TIMESTAMP { 1 } else { 2 }); }),
+            SO_RCVBUF | SO_RCVBUFFORCE => int().and_then(|v| {
+                let force = name == SO_RCVBUFFORCE;
+                if force && !sched::caps::ns_capable_in_of(pid, 0, CAP_NET_ADMIN) { return Err(-1); }
+                // Linux doubles the value for its own overhead, and has a smallest size.
+                let v = (v.max(0) as usize).min(if force { RCVBUF_FORCE_MAX / 2 } else { RCVBUF }) * 2;
+                with(ofd, |s| s.limit = v.max(2304));
+                Ok(())
+            }),
+            _ => return None,
+        }
+    } else { return None };
+    Some(match r { Ok(()) => ok_reply(), Err(e) => err_reply(e) })
+}
+
+/// `struct sock_fprog { unsigned short len; struct sock_filter *filter; }`
+fn attach(ofd: u32, ptr: usize, len: usize) -> Result<(), i32> {
+    if len != 16 { return Err(-22); }
+    let n = read_user::<u16>(ptr).ok_or(-14)? as usize;
+    let at = rd_usize(ptr + 8)?;
+    if n == 0 || n > sockfilter::MAX_INSNS { return Err(-22); }
+    let mut raw = try_zeroed_vec(n * 8).ok_or(-12)?;
+    if !ucopy_in(&mut raw, at) { return Err(-14); }
+    let mut p: Vec<Insn> = Vec::new();
+    p.try_reserve_exact(n).map_err(|_| -12)?;
+    p.extend(raw.chunks_exact(8).map(|c| Insn { code: u16::from_ne_bytes([c[0], c[1]]), jt: c[2], jf: c[3], k: u32::from_ne_bytes([c[4], c[5], c[6], c[7]]) }));
+    if !sockfilter::check(&p) { return Err(-22); }
+    let mut new = Some(Arc::new(p));
+    // What it replaces is freed after the lock.
+    let r = with(ofd, |s| if s.filter_locked { Err(-1) } else { core::mem::swap(&mut s.filter, &mut new); Ok(()) });
+    drop(new);
+    r.unwrap_or(Err(-9))
+}
+
+/// `struct packet_mreq { int ifindex; unsigned short type, alen; unsigned char address[8]; }`. The interfaces take
+/// every multicast frame already, and none has a promiscuous mode to switch on: a membership is only kept.
+fn membership(ofd: u32, add: bool, ptr: usize, len: usize) -> Result<(), i32> {
+    if len < 16 { return Err(-22); }
+    let mut b = [0u8; 16];
+    if !ucopy_in(&mut b, ptr) { return Err(-14); }
+    let ifindex = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    let (ty, alen) = (u16::from_ne_bytes([b[4], b[5]]), u16::from_ne_bytes([b[6], b[7]]));
+    let addr: [u8; 8] = b[8..16].try_into().unwrap();
+    let ns = with(ofd, |s| s.ns.id()).ok_or(-9)?;
+    if add {
+        if dev(ns, ifindex).is_none() { return Err(-19); }
+        if alen > 6 || ty > 3 { return Err(-22); }
+    }
+    with(ofd, |s| {
+        let a = alen.min(8) as usize;
+        let at = s.members.iter().position(|m| m.ifindex == ifindex && m.ty == ty && m.alen == alen && m.addr[..a] == addr[..a]);
+        match (add, at) {
+            (true, Some(i)) => s.members[i].n = s.members[i].n.saturating_add(1),
+            (true, None) => {
+                if s.members.len() >= MEMBERSHIPS_MAX || s.members.try_reserve(1).is_err() { return Err(-105); }
+                s.members.push(Member { ifindex, ty, addr, alen, n: 1 });
+            }
+            (false, Some(i)) => { s.members[i].n -= 1; if s.members[i].n == 0 { s.members.swap_remove(i); } }
+            (false, None) => {} // as on Linux
+        }
+        Ok(())
+    }).unwrap_or(Err(-9))
+}
+
+/// `None`: an option every socket has, which the caller handles.
+pub(crate) fn getsockopt(ofd: u32, level: usize, name: usize, ptr: usize, len_ptr: usize) -> Option<Message> {
+    let int = |v: Option<u32>| v.map(|v| ([v, 0], 4)).ok_or(-9);
+    let r: Result<([u32; 2], usize), i32> = if level == SOL_PACKET {
+        match name {
+            // Reading them clears them. The packets include the dropped ones.
+            PACKET_STATISTICS => with(ofd, |s| {
+                let r = [s.packets.wrapping_add(s.drops), s.drops];
+                s.packets = 0; s.drops = 0;
+                (r, 8)
+            }).ok_or(-9),
+            PACKET_AUXDATA => int(with(ofd, |s| s.auxdata as u32)),
+            PACKET_IGNORE_OUTGOING => int(with(ofd, |s| s.ignore_outgoing as u32)),
+            PACKET_ORIGDEV | PACKET_QDISC_BYPASS => int(Some(0)),
+            _ => Err(-ENOPROTOOPT),
+        }
+    } else if level == SOL_SOCKET as usize {
+        match name {
+            SO_ERROR => int(with(ofd, |s| core::mem::take(&mut s.err) as u32)),
+            SO_RCVBUF => int(with(ofd, |s| s.limit as u32)),
+            SO_PROTOCOL => int(Some(0)), // as on Linux: the protocol is part of the address
+            SO_LOCK_FILTER => int(with(ofd, |s| s.filter_locked as u32)),
+            SO_TIMESTAMP => int(with(ofd, |s| (s.stamp == 1) as u32)),
+            SO_TIMESTAMPNS => int(with(ofd, |s| (s.stamp == 2) as u32)),
+            _ => return None,
+        }
+    } else { return None };
+    let r = r.and_then(|(v, size)| {
+        let cap = read_user::<i32>(len_ptr).ok_or(-14)?;
+        if cap < 0 { return Err(-22); }
+        let mut b = [0u8; 8];
+        b[..4].copy_from_slice(&v[0].to_ne_bytes());
+        b[4..].copy_from_slice(&v[1].to_ne_bytes());
+        let n = size.min(cap as usize);
+        if !ucopy_out(ptr, &b[..n]) || !wr_user(len_ptr, n as u32) { return Err(-14); }
+        Ok(())
+    });
+    Some(match r { Ok(()) => ok_reply(), Err(e) => err_reply(e) })
+}
+
+/// /proc/net/packet of namespace `ns`.
+pub(crate) fn proc_packet(w: &mut dyn core::fmt::Write, ns: u16) {
+    let _ = w.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+    let mut after = 0;
+    loop {
+        // One at a time: `w` allocates.
+        let next = SOCKS.lock().iter().filter(|s| s.ofd > after && s.ns.id() == ns).min_by_key(|s| s.ofd)
+            .map(|s| (s.ofd, if s.raw { SOCK_RAW } else { SOCK_DGRAM }, s.proto, s.ifindex as i32, s.up, s.bytes, s.uid));
+        let Some((ofd, ty, proto, ifindex, up, bytes, uid)) = next else { return };
+        after = ofd;
+        let _ = writeln!(w, "0000000000000000 {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}", 3, ty, proto, ifindex,
+                         (proto != 0 && up) as u8, bytes, uid, ofd);
+    }
+}

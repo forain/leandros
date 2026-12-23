@@ -39,6 +39,7 @@ members = [
     "lib/kmod-abi",
     "lib/kmod-fs",
     "lib/seccomp-bpf",
+    "lib/sockfilter",
     "lib/lockdep-core",
     "kvm",
     "lib/ebpf-cgdev",

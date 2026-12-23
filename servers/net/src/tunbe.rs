@@ -32,6 +32,47 @@ fn peer_mac(mac: [u8; 6]) -> [u8; 6] { let mut m = mac; m[5] ^= 0x80; m }
 
 fn name_len(n: &[u8; 16]) -> usize { n.iter().position(|&b| b == 0).unwrap_or(16) }
 
+/// The link layer that packet sockets see on an interface of this kind.
+pub(crate) fn hat(k: VifKind) -> crate::packet::Hat {
+    match k {
+        VifKind::Lo => crate::packet::Hat::Loopback,
+        VifKind::Tun => crate::packet::Hat::None,
+        _ => crate::packet::Hat::Ether,
+    }
+}
+
+/// `x` as the interface of a tapped frame.
+pub(crate) fn at(x: &Vif) -> crate::packet::At {
+    crate::packet::At { ns: x.netns, ifindex: x.ifindex, hat: hat(x.kind), mac: x.mac, port: x.master != NO_PEER }
+}
+
+/// Why [`xmit`] didn't take a frame.
+pub(crate) enum Xmit { Full, Gone }
+
+/// Send `f`, which has an Ethernet header, out of interface `sid`: a packet socket's way around the stack. As on
+/// Linux the frame is dropped without an error if the other end is down or can't take its size.
+pub(crate) fn xmit(sid: Sid, mut f: Vec<u8>) -> Result<(), Xmit> {
+    let (kind, tun) = {
+        let mut v = VIFS.lock();
+        let x = v[sid as usize].as_ref().ok_or(Xmit::Gone)?;
+        let (kind, tun, peer) = (x.kind, x.tun, x.peer);
+        if kind == VifKind::Veth && peer != NO_PEER {
+            let full = v[peer as usize].as_ref().is_some_and(|p| p.admin_up && p.rxq.len() >= RXQ_CAP);
+            if full { return Err(Xmit::Full); }
+            crate::l2::push(&mut v, peer, &f, NO_PEER);
+        }
+        (kind, tun)
+    };
+    match kind {
+        VifKind::Bridge => crate::l2::forward(sid, sid, alloc::vec![f]),
+        VifKind::Tap if tun != NO_TUN => tundev::deliver(tun, f),
+        VifKind::Tun if tun != NO_TUN => { f.drain(..14.min(f.len())); tundev::deliver(tun, f) }
+        _ => {}
+    }
+    drivers::netdev::kick();
+    Ok(())
+}
+
 fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | VifKind::Veth | VifKind::Bridge) }
 
 // ── hooks ────────────────────────────────────────────────────────────────────
@@ -252,13 +293,14 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
     let mut dad_next: Option<u64> = None;
     for sid in sids {
         // Drain the vif's queue before the stack lock is taken.
-        let (rx, rxsrc, mtu, h, l3, mac, peer, kind, master) = {
+        let (rx, rxsrc, mtu, h, l3, mac, peer, kind, master, at) = {
             let mut v = VIFS.lock();
             let Some(x) = v[sid as usize].as_mut() else { continue };
             x.pending = false;
             let peer = if x.kind == VifKind::Veth { Some(x.peer) } else { None };
-            (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master)
+            (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master, at(x))
         };
+        if crate::packet::on() { for f in &rx { crate::packet::tap(&at, f, false); } }
         // Frames to the bridge MAC for another network may be forwarded (fwd.rs).
         let rx = if kind == VifKind::Bridge { crate::fwd::divert(sid, rx, rxsrc) } else { rx };
         // A bridge port has no stack: what its peer sent goes into the switch.
@@ -287,6 +329,8 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         let mut dev = dev;
         loop_own(sid, mac, &mut dev.tx);
         dev.tx.extend(dadtx);
+        // A tun device's neighbour discovery stays inside: its frames are shown where they leave.
+        if !l3 && crate::packet::on() { for f in &dev.tx { crate::packet::tap(&at, f, true); } }
         // Stack lock released: the bridge's own frames enter the switch.
         if kind == VifKind::Bridge {
             if !dev.tx.is_empty() { crate::l2::forward(sid, sid, dev.tx); }
@@ -341,6 +385,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
                 drop(v);
                 drivers::netdev::kick();
             } else if et == 0x0800 || et == 0x86dd {
+                if crate::packet::on() { crate::packet::tap(&at, &f, true); }
                 tundev::deliver(h, f[14..].to_vec());
             }
         }

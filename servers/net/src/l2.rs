@@ -52,7 +52,7 @@ pub(crate) fn fdb_len(br: Sid) -> usize { L2.lock().fdb.iter().filter(|e| e.br =
 fn now_cs() -> u64 { sched::monotonic_ns() / 10_000_000 }
 
 /// Queue `f` on vif `to`'s rxq if it is up and the frame fits; true if queued.
-fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid) -> bool {
+pub(crate) fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid) -> bool {
     let Some(x) = v[to as usize].as_mut() else { return false };
     if !x.admin_up || f.len() > x.mtu as usize + 14 || x.rxq.len() >= RXQ_CAP { return false; }
     x.rxq.push_back(f.to_vec());
@@ -65,6 +65,7 @@ fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid) -> bool {
 fn out_port(v: &mut crate::vifsel::VifTable, p: Sid, f: &[u8]) {
     let Some(x) = v[p as usize].as_ref() else { return };
     if !x.admin_up { return; }
+    if crate::packet::on() { crate::packet::tap(&crate::tunbe::at(x), f, true); }
     let peer = x.peer;
     if peer != NO_PEER { push(v, peer, f, NO_PEER); }
 }

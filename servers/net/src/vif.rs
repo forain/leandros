@@ -153,6 +153,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     };
     let mut st = crate::make_loopback_stack();
     st.interface.set_pmtu_scope(sid as u16);
+    if let Some(d) = st.loopback_dev.as_mut() { d.set_ns(ns); }
     smoltcp::pmtu::clear_scope(sid as u16);
     crate::bump_stack_gen();
     *crate::STACKS[sid as usize].lock() = Some(st);
@@ -167,6 +168,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
 pub(crate) fn daemon_pass() {
     // A closed or exited process's netlink socket still holds its netns.
     crate::nlsock::prune();
+    crate::packet::prune();
     if ANY_GONE.swap(false, Ordering::AcqRel) {
         for (w, word) in GONE.iter().enumerate() {
             let mut bits = word.load(Ordering::Acquire);

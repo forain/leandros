@@ -1821,6 +1821,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("futextest", p, 0o100755))
 
+    # pkttest: AF_PACKET sockets on a veth pair.
+    p = f"userland/pkttest/target/{_musl_triple}/release/pkttest"
+    if os.path.exists(p):
+        bin_files.append(("pkttest", p, 0o100755))
+
     # schedstress: scheduler stress (lane percpu) -- lost wakes, stop/cont,
     # group exit, MT fork, non-leader exec, fairness, reaping storm.
     p = f"userland/schedstress/target/{_musl_triple}/release/schedstress"

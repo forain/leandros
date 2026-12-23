@@ -218,6 +218,7 @@ pub fn generate(name: &[u8], out: &mut Text) -> bool {
         b"udp6" => inet6(&mut w, false),
         b"raw" => raw(&mut w),
         b"raw6" => raw6(&mut w),
+        b"packet" => crate::packet::proc_packet(&mut w, sched::ns::netns_of(sched::current_pid())),
         _ => return false,
     }
     true
