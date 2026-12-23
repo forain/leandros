@@ -295,6 +295,7 @@ def main():
             "mount -o remount,rw /mnt/a 2>/dev/null; echo K_RRW=$?; echo K_ROFLAG=\"$(grep ' /mnt/a ' /proc/mounts | grep -c ' ro,nosuid[ ,]')\"; "
             "mount -o remount,ro /mnt/a; echo K_RRO=$?; echo K_SUID=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; "
             "mount -o remount,ro,suid /mnt/a; echo K_RSUID=$?; echo K_SUID2=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; umount /mnt/a; "
+            "/bin/mountopt fresh $A /mnt/a xfs sl; echo K_FRESH=$?; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write)')\"; echo END_BOOT2", timeout=240)
         print(out.strip()[-1500:])
         try:
@@ -307,6 +308,7 @@ def main():
         # mount(8) adds the options the mount has now to those it is given (util-linux); only `suid` takes nosuid away.
         check("control: mount -o remount,ro keeps nosuid", val(out, "K_RRO") == "0" and val(out, "K_SUID") == "1", out)
         check("control: a remount that succeeds replaces nosuid", val(out, "K_RSUID") == "0" and val(out, "K_SUID2") == "0", out)
+        check("a mount made with noatime and nosymfollow shows both and follows no link", val(out, "K_FRESH") == "0", out)
         check("xfs.rw=0: the images are bit-identical afterwards", same(fresh_a + ".pre", fresh_a) and same(fresh_b + ".pre", fresh_b), "")
         ok = all(CHECKS)
     finally:

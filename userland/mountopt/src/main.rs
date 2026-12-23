@@ -259,6 +259,18 @@ fn own_ro(t: &mut T) {
     um(&a);
 }
 
+/// `mountopt fresh SOURCE DIR TYPE LINK`: a read-only mount made with noatime and nosymfollow shows both, and following LINK on it
+/// is ELOOP. For volumes that another program made (suite xfsrwmnt).
+fn fresh(src: &str, dir: &str, ty: &str, link: &str) -> i32 {
+    let r = unsafe { mount(cs(src).as_ptr(), cs(dir).as_ptr(), cs(ty).as_ptr(), 1 | 1024 | 256, std::ptr::null()) };
+    if r != 0 { println!("fresh: FAIL (mount: {})", std::io::Error::last_os_error()); return 1; }
+    let p = format!("{dir}/{link}");
+    let (shown, text, q) = (info(dir), fs::read_link(&p).is_ok(), fs::read(&p).err().map(errno_of));
+    let ok = has(dir, &["ro", "noatime", "nosymfollow"], &[]) && text && q == Some(40);
+    println!("fresh: {} ({shown:?} {text} {q:?})", if ok { "PASS" } else { "FAIL" });
+    if !um(dir) || !ok { 1 } else { 0 }
+}
+
 /// nosymfollow: a link on the mount is ELOOP where it would be followed; its text can be read.
 fn nosymfollow(t: &mut T) {
     let (a, l, u, work) = (d("a"), d("l"), d("u"), d("w"));
@@ -1605,6 +1617,7 @@ fn main() {
         let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
         exit(0);
     }
+    if args.len() == 6 && args[1] == "fresh" { exit(fresh(&args[2], &args[3], &args[4], &args[5])); }
     if args.len() == 4 && args[1] == "child-ns" { exit(child_ns(&args[2], &args[3])); }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();
