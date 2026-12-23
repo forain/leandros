@@ -390,8 +390,11 @@ syscall_entry:
     // user CS/SS, no TF/RF/NT/IOPL/VM, and a canonical lower-half RIP.  A
     // non-canonical RIP at SYSRET raises #GP in ring 0 on the user stack
     // (CVE-2012-0217), hence the rotate check; anything else uses IRETQ.
-    // (AMD SS-attribute quirk: the kernel SS is only ever the STAR
-    // selector, so SYSRET's stale-SS case cannot arise.)
+    // (AMD: SYSRET sets the SS selector but not the cached attributes, and SS is
+    // NULL here when this CPU last entered ring 0 by an interrupt from user mode
+    // and then switched to this task. 64-bit user code never uses the
+    // attributes and there is no compat mode, so nothing sees it; a compat
+    // descriptor would need Linux's reload of SS at the context switch.)
     cmp   byte ptr [rip + LEANDROS_SYSRET_ON], 0
     je    9f
     cmp   rcx, [rsp]              // rcx == frame rip

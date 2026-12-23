@@ -187,6 +187,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc >= 2 && arg_eq(argv, 1, b"gkexit_effects") {
         return if test_group_kill_exiting_sibling_effects() { 0 } else { 1 };
     }
+    // Mode `pthreadtest s3gs <core|none>`: the GS base over a suspend. Needs `nosmp pm.s3=1`.
+    #[cfg(target_arch = "x86_64")]
+    if argc >= 3 && arg_eq(argv, 1, b"s3gs") {
+        return if test_gs_over_suspend(*argv.offset(2)) { 0 } else { 1 };
+    }
     if argc >= 3 && arg_eq(argv, 1, b"late_leader_churn") {
         return churn_barrier_exit(arg_num(argv, 2));
     }
@@ -230,6 +235,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_exec_fs_base_zero() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_bad_return_address() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_user_wrgsbase() { failures += 1; }
 
     puts(b"--- pthreadtest done ---\n\0".as_ptr());
     failures
@@ -335,6 +342,115 @@ extern "C" fn gs_worker(_arg: *mut c_void) -> *mut c_void {
     core::ptr::null_mut()
 }
 
+// ── 1e. A GS base loaded with `wrgsbase` survives the kernel ────────────────
+//
+// CR4.FSGSBASE lets user code load GS.base without a system call. Every kernel
+// exit used to put back the last ARCH_SET_GS value. Check: the base holds over
+// a system call, timer ticks and sleeps, ARCH_GET_GS reports it, a second
+// thread keeps its own, a forked child inherits it, ARCH_SET_GS still wins.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn wrgsbase(v: u64) { core::arch::asm!("wrgsbase {}", in(reg) v, options(nostack)); }
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn wrgs_worker(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        wrgsbase(core::ptr::addr_of!(GS_CELL_WORKER) as u64);
+        for _ in 0..5 { usleep(3_000); }
+        GS_WORKER_SAW = [0, gs_read_u64()];
+    }
+    core::ptr::null_mut()
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_user_wrgsbase() -> bool {
+    let name = b"user_wrgsbase\0";
+    if core::arch::x86_64::__cpuid(0).eax < 7 || core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0 {
+        let msg = b"[user_wrgsbase] CPU without FSGSBASE, skipped\n";
+        write(1, msg.as_ptr(), msg.len());
+        return report(name, true);
+    }
+    let cell = core::ptr::addr_of!(GS_CELL_MAIN) as u64;
+    // Known to the kernel: 0. Everything below must come from the register.
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+    wrgsbase(cell);
+    syscall(39);  // getpid
+    syscall(110); // getppid
+    let mut bad: u32 = 0;
+    // Compare the base itself first: a lost one (0) would fault on the load.
+    let base = || { let v: u64; core::arch::asm!("rdgsbase {}", out(reg) v, options(nomem, nostack)); v };
+    if base() != cell { bad |= 1; }
+    let mut got: u64 = 0;
+    if syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut got as *mut u64) != 0 || got != cell { bad |= 2; }
+    // Timer ticks: about 50 ms and more in user mode.
+    for i in 0..50_000_000u64 { core::hint::black_box(i); }
+    if base() != cell { bad |= 4; }
+    let mut thread: pthread_t = core::ptr::null_mut();
+    GS_WORKER_SAW = [1, 0];
+    if pthread_create(&mut thread, core::ptr::null(), wrgs_worker, core::ptr::null_mut()) != 0 {
+        return report(name, false);
+    }
+    for _ in 0..10 {
+        usleep(2_000);
+        if base() != cell { bad |= 8; }
+    }
+    let mut rv: *mut c_void = core::ptr::null_mut();
+    pthread_join(thread, &mut rv);
+    if GS_WORKER_SAW != [0, GS_CELL_WORKER] { bad |= 16; }
+    let child = fork();
+    if child == 0 {
+        usleep(3_000);
+        exit(if base() == cell { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    waitpid(child, &mut st, 0);
+    if st != 0 { bad |= 32; }
+    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, 0u64);
+    if base() != 0 { bad |= 64; }
+    if bad != 0 {
+        let mut msg = *b"[user_wrgsbase] failed checks (bit mask): 000\n";
+        msg[42] += (bad / 100) as u8; msg[43] += (bad / 10 % 10) as u8; msg[44] += (bad % 10) as u8;
+        write(1, msg.as_ptr(), msg.len());
+    }
+    report(name, bad == 0)
+}
+
+/// The thread that asks for the suspend has a GS base of its own, loaded with ARCH_SET_GS and then with `wrgsbase`: after the
+/// resume it is still there, and never a kernel address. `level` goes to /sys/power/pm_test: `core` = everything but the sleep
+/// itself, `none` = a real S3 of a few seconds.
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_gs_over_suspend(level: *const u8) -> bool {
+    let name = b"gs_over_suspend\0";
+    let put = |path: &[u8], v: *const u8| -> bool {
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 { return false; }
+        let mut n = 0;
+        while *v.add(n) != 0 { n += 1; }
+        let ok = write(fd, v, n) == n as isize;
+        close(fd);
+        ok
+    };
+    let base = || { let v: u64; core::arch::asm!("rdgsbase {}", out(reg) v, options(nomem, nostack)); v };
+    let cell = core::ptr::addr_of!(GS_CELL_MAIN) as u64;
+    if !put(b"/sys/power/pm_test\0", level) { return report(name, false); }
+    let has = core::arch::x86_64::__cpuid(0).eax >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 != 0;
+    for own in [false, true] {
+        if own && !has { break; }
+        syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, if own { 0 } else { cell });
+        if own { wrgsbase(cell); }
+        put(b"/sys/class/rtc/rtc0/wakealarm\0", b"0\0".as_ptr());
+        let slept = put(b"/sys/class/rtc/rtc0/wakealarm\0", b"+6\0".as_ptr()) && put(b"/sys/power/state\0", b"mem\0".as_ptr());
+        let mut got = 0u64;
+        let known = syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut got as *mut u64) == 0 && got == cell;
+        if !slept || !known || (has && base() != cell) || gs_read_u64() != GS_CELL_MAIN {
+            put(b"/sys/power/pm_test\0", b"none\0".as_ptr());
+            return report(name, false);
+        }
+    }
+    put(b"/sys/power/pm_test\0", b"none\0".as_ptr());
+    report(name, true)
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn test_arch_gs_base() -> bool {
     let name = b"arch_gs_base\0";
@@ -385,9 +501,6 @@ unsafe fn rdgsbase() -> u64 {
     core::arch::asm!("rdgsbase {}", out(reg) v, options(nostack, nomem));
     v
 }
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn wrgsbase(v: u64) { core::arch::asm!("wrgsbase {}", in(reg) v, options(nostack, nomem)); }
 
 /// Set the base to `v` and look at it for about `ms` of this process' own running time without a system call in the loop.
 #[cfg(target_arch = "x86_64")]
