@@ -105,7 +105,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"rerrops" if argc >= 5 => return rerr::ops(dir, arg(argv, 3), arg(argv, 4)),
             b"rerrdata" => return rerr::data(dir),
             b"rerrrecs" => return rerr::recs(dir),
-            b"rerrmount" if argc >= 5 => return rerr::mounts(dir, arg(argv, 3), arg(argv, 4)),
+            b"rerrmount" if argc >= 6 => return rerr::mounts(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"rerrcheck" => return rerr::check(dir),
             b"odirect" => return odirect::odirect(dir),
             b"ogen" => return ogen::ogen(dir),

@@ -9,8 +9,11 @@ The guest part is `f2fstest rerr*` (userland/f2fstest/src/rerr.rs), the failures
   recs, home  files in a checkpoint and files only an fsync made durable; then the machine is killed. In `home` the host
           then wipes the blocks whose images are in the checkpoint's journal, as if the crash had cut the writes home
 Boot 2:
-  recs    mount(2) with every read of the mount failing in turn: EIO until none fails, and then all files are there
-  home    the same for the writes of the journal replay and its flush
+  recs    mount(2), read-only and read-write, with each read of it failing in turn: it is there, writable or read-only
+          (then for good), all files are there, and the failures change nothing on the volume
+  home    the same for the writes of the journal replay and its flush: read-only, with all files
+  csum    the same for a volume Linux made, whose mount counts the reservations in all nodes: a node it cannot read there
+          leaves the mount writable
 Then Linux checks every volume: fsck.f2fs clean, and the files are there.
 """
 import hashlib
@@ -185,9 +188,9 @@ def main():
     n = wipe_homes(imgs["home"])
     result("wiped homes", [] if n else ["the checkpoint has no journal in its pack"])
     boot()
-    for v, site in (("recs", "f2fsmeta"), ("home", "f2fshome")):
+    for v, how in (("recs", "f2fsmeta all"), ("home", "f2fshome home"), ("csum", "f2fsmeta count")):
         if v in dev:
-            bad = guest(v, f"mkdir -p /mnt/{v} && /bin/f2fstest rerrmount /mnt/{v} {dev[v]} {site} && umount /mnt/{v} && echo UMOUNTED", "RERR check")
+            bad = guest(v, f"mkdir -p /mnt/{v} && /bin/f2fstest rerrmount /mnt/{v} {dev[v]} {how}", "RERR check")
             result(v + " (boot 2)", bad)
     why = driver.hard_kill()
     if why:

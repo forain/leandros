@@ -8,9 +8,12 @@
 //!   unmounted and mounted again, and then it must work.
 //! `rerrdata DIR`: a file with an unreadable data block: EIO for that read and that write, the volume stays writable.
 //! `rerrrecs DIR`: files in a checkpoint, then files that only an fsync made durable. The host kills the machine.
-//! `rerrmount DIR DEV f2fsmeta|f2fshome`: mount(2) with the N-th read (or journal write) failing, for N = 1, 2, ...: EIO
-//!   until none fails, and then every file of `rerrrecs` must be there (`rerrcheck DIR`). A failure that comes when the
-//!   volume is already mounted counts as "late": it is unmounted and the next round goes on.
+//! `rerrmount DIR DEV f2fsmeta|f2fshome all|home|count`: mount(2) with exactly the N-th read (or write of the journal replay)
+//!   failing. It must succeed, read-write or, when it lost a block it needs, read-only; then a change is EROFS and so is
+//!   `remount,rw`. The volume keeps everything: `all` (first with `-o ro`, which may write nothing, then read-write from the last
+//!   read to the first) and `home` find every file of `rerrrecs` at the end, `count` (a volume Linux made: the mount counts
+//!   reservations in all its nodes) those of `rerrops`.
+//! `rerrcheck DIR`: the files of `rerrrecs` are there.
 
 use leandros_libc::*;
 use leandros_libc::syscall::{syscall2, syscall4, syscall5};
@@ -70,14 +73,17 @@ unsafe fn put(file: &[u8], s: &[u8]) -> bool {
 }
 
 /// Arm "every `site` failure from the N-th on" (`n` 0: disarm).
-unsafe fn arm(n: usize, site: &[u8]) -> bool {
+unsafe fn arm(n: usize, site: &[u8]) -> bool { arm_how(n, site, true) }
+/// The same, or only the N-th.
+unsafe fn arm_how(n: usize, site: &[u8], on: bool) -> bool {
     let mut b = [0u8; 48];
     let mut l = 0;
     if n >= 100 { b[l] = b'0' + (n / 100) as u8; l += 1; }
     if n >= 10 { b[l] = b'0' + (n / 10 % 10) as u8; l += 1; }
     b[l] = b'0' + (n % 10) as u8; l += 1;
     if n != 0 {
-        b[l] = b'+'; b[l + 1] = b' '; l += 2;
+        if on { b[l] = b'+'; l += 1; }
+        b[l] = b' '; l += 1;
         b[l..l + site.len()].copy_from_slice(site);
         l += site.len();
     }
@@ -290,34 +296,71 @@ pub unsafe fn check(dir: &[u8]) -> i32 {
     (bad != 0) as i32
 }
 
-pub unsafe fn mounts(dir: &[u8], dev: &[u8], site: &[u8]) -> i32 {
-    if dir.len() > 200 || dev.len() > 60 || site.len() > 30 { return 2; }
+/// One mount with the `n`-th `site` failing. Some((a failure hit it, it is writable)); it is unmounted again.
+unsafe fn round(dir: &[u8], dev: &[u8], site: &[u8], n: usize, ro: bool, content: unsafe fn(&[u8]) -> bool) -> Option<(bool, bool)> {
     let (mut d, mut v) = ([0u8; 256], [0u8; 64]);
     d[..dir.len()].copy_from_slice(dir);
     v[..dev.len()].copy_from_slice(dev);
-    let (mut refused, mut late) = (0u64, 0u64);
-    for n in 1..=999 {
-        if !arm(n, site) { say(&[b"RERR mount FAIL cannot arm\n"]); return 1; }
-        let before = fired();
-        let r = mount(v.as_ptr(), d.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null());
-        let e = get_errno();
-        let hit = fired() - before;
-        arm(0, site);
-        if r != 0 && (e != 5 || hit == 0) {
-            say(&[b"RERR mount FAIL ", site, b" errno "]); out_dec(e as u64); out(b" at failure "); out_dec(n as u64); out(b"\n");
-            return 1;
-        }
-        if r != 0 { refused += 1; continue; }
-        if hit != 0 {
-            late += 1;
-            if umount2(d.as_ptr(), 0) != 0 { say(&[b"RERR mount FAIL umount after a late failure\n"]); return 1; }
-            continue;
-        }
-        let ok = refused != 0;
-        say(&[b"RERR mount ", if ok { b"PASS " } else { b"FAIL no failure hit it " }, site, b" (refused "]);
-        out_dec(refused); out(b", late "); out_dec(late); out(b")\n");
-        return check(dir) | !ok as i32;
+    let mnt = |flags: usize| if mount(v.as_ptr(), d.as_ptr(), b"f2fs\0".as_ptr(), flags as _, core::ptr::null()) == 0 { 0 } else { get_errno() };
+    let mut why: &[u8] = b"";
+    if !arm_how(n, site, false) { why = b"cannot arm"; }
+    let before = fired();
+    let e = mnt(ro as usize);
+    let hit = fired() != before;
+    arm(0, site);
+    if e != 0 { why = b"not mounted"; }
+    let mut rw = false;
+    if why.is_empty() {
+        let w = P::new(dir, b'w', 0);
+        let fd = open(w.c(), O_CREAT | O_WRONLY, 0o644);
+        rw = fd >= 0;
+        if rw {
+            close(fd);
+            if unlink(w.c()) != 0 { why = b"unlink"; }
+            if ro { why = b"a read-only mount takes a file"; }
+        } else if get_errno() != 30 { why = b"create is not EROFS"; }
+        else if !ro && !hit { why = b"read-only without a failure"; }
+        else if !ro && mnt(32) != 30 { why = b"remount,rw is not EROFS"; } // MS_REMOUNT
+        // The failure was a single one: the mount that shows what is left finds everything.
+        if why.is_empty() && !ro && !content(dir) { why = b"wrong files"; }
+        if umount2(d.as_ptr(), 0) != 0 { why = b"umount"; }
     }
-    say(&[b"RERR mount FAIL never got through\n"]);
-    1
+    if why.is_empty() { return Some((hit, rw)); }
+    say(&[b"RERR mount FAIL ", site, if ro { b" -o ro: " } else { b": " }, why, b" at failure "]);
+    out_dec(n as u64); out(b" errno "); out_dec(e as u64); out(b"\n");
+    None
+}
+
+unsafe fn recs_there(dir: &[u8]) -> bool { (0..RECS).all(|i| same(&P::new(dir, b'g', i), i + 1) && same(&P::new(dir, b'h', i), i + 2)) }
+unsafe fn ops_there(dir: &[u8]) -> bool { (0..OPS).all(|i| same(&P::new(dir, b'k', i), 20 + i)) }
+
+pub unsafe fn mounts(dir: &[u8], dev: &[u8], site: &[u8], how: &[u8]) -> i32 {
+    if dir.len() > 200 || dev.len() > 60 || site.len() > 30 { return 2; }
+    let content: unsafe fn(&[u8]) -> bool = if how == b"count" { ops_there } else { recs_there };
+    let (mut hits, mut still, mut top) = (0u64, 0u64, 0usize); // mounts with a failure, those of them that were writable
+    if how == b"all" {
+        for n in 1..=999 {
+            let Some((hit, _)) = round(dir, dev, site, n, true, content) else { return 1 };
+            if !hit { break; }
+            top = n;
+        }
+        // The late reads first: a mount that is writable uses up what there is to recover.
+        for n in (1..=top).rev() {
+            let Some((hit, rw)) = round(dir, dev, site, n, false, content) else { return 1 };
+            hits += hit as u64; still += (hit && rw) as u64;
+        }
+    } else {
+        for n in 1..=999 {
+            let Some((hit, rw)) = round(dir, dev, site, n, false, content) else { return 1 };
+            if !hit { break; }
+            hits += 1; still += rw as u64;
+        }
+    }
+    // A failed write of the replay is never writable; a failed read of a node that is only counted always is.
+    let ok = hits != 0 && match how { b"home" => still == 0, b"count" => still != 0 && still != hits, _ => still != hits };
+    say(&[b"RERR mount ", if ok { b"PASS " } else { b"FAIL not the failures expected " }, site, b" (mounts with a failure "]);
+    out_dec(hits); out(b", writable "); out_dec(still); out(b", -o ro "); out_dec(top as u64); out(b")\n");
+    let Some((_, rw)) = round(dir, dev, site, 0, false, content) else { return 1 };
+    say(&[b"RERR check ", if ok && rw { b"PASS\n" } else { b"FAIL\n" }]);
+    !(ok && rw) as i32
 }

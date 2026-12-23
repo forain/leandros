@@ -561,6 +561,14 @@ impl USet {
 }
 const _: () = assert!(2 * durable::RF_MAX_NODES <= USet::CAP);
 
+/// `n` zeros on the heap, or None without memory.
+pub(crate) fn zeroed<T: Copy + Default>(n: usize) -> Option<alloc::vec::Vec<T>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, T::default());
+    Some(v)
+}
+
 struct BlockCache {
     meta: alloc::vec::Vec<SlotMeta>,
     chunks: alloc::vec::Vec<Box<[u8]>>,
@@ -616,6 +624,8 @@ struct BlockCache {
     /// The current run got zeros instead of a block (failed read, or an inode with a wrong checksum): what it
     /// computed is worthless, and `with_mount` reports it as EIO (see `fail_run`).
     run_bad: bool,
+    /// A block had no place in the cache (no memory, or nothing evictable): the mount tells that from a lost block.
+    no_slot: bool,
     /// What the next read is for: `RD_META`, `RD_DATA` (a file's data, only read) or `RD_RMW` (a data block about to
     /// be changed in part).
     rd_kind: u8,
@@ -749,6 +759,7 @@ impl BlockCache {
             backstop_force: drivers::nvidia_probe::cmdline_opt("f2fs.backstop_force").unwrap_or(0) as u64,
             probe: PROBE_OFF,
             run_bad: false,
+            no_slot: false,
             rd_kind: RD_META,
             bad_sum: NULL_BLK,
             icsum: None,
@@ -1362,6 +1373,7 @@ impl BlockCache {
         let i = self.take_slot(dev);
         if i == usize::MAX {
             // No slot (write-back failed or nothing evictable): EIO for this request, never a panic.
+            self.no_slot = true;
             self.fail_run(dev, true);
             self.scratch_r.fill(0);
             return None;
@@ -1466,7 +1478,7 @@ impl BlockCache {
                 if i == usize::MAX {
                     // Doomed (probe missed): the request is redone. Otherwise the write cannot be
                     // taken: report EIO instead of dropping it silently.
-                    if self.probe != PROBE_MISSED { self.fail_run(dev, true); }
+                    if self.probe != PROBE_MISSED { self.no_slot = true; self.fail_run(dev, true); }
                     return;
                 }
                 self.install(i, blk);
@@ -1774,6 +1786,8 @@ struct MountState {
     /// More reservations were released than `reserved_blocks` held: the count (so its seed, the
     /// checkpoint's) was too low. The mount and the remount rw walk the NAT then.
     resv_bad: bool,
+    /// Read-only because a block the mount needs is lost (`mount_with_pinned`): no remount rw.
+    salvage: bool,
     /// Mount-time roll-forward: restoring a fsynced file's name may take a block although the
     /// resurrected reservations fill the volume (the checkpoint's files plus the replayed ones).
     resv_replay: bool,
@@ -8256,37 +8270,63 @@ fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
     (0, u64::MAX / 2)
 }
 
-/// Number of `NEW_ADDR` slots of regular file `ino`.
-fn count_new_addr(ms: &mut MountState, ino: u32) -> u64 {
-    if inode_is_inline_data(ms, ino) { return 0; }
-    let mut n = 0u64;
-    let mut idx = 0u64;
-    loop {
-        let (raw, span) = slot_span(ms, ino, idx);
-        if span >= u64::MAX / 2 { break; }
-        if raw == NEW_ADDR { n += 1; }
-        idx += if raw != 0 { 1 } else { span };
-    }
-    n
+/// `f` on block `a` as it is now: from the cache, else read from the device, not kept, inode checksum not looked at. None: it
+/// cannot be read, or there is no memory. That is the caller's to judge: unlike `BlockCache::read` it sets no error mark.
+fn peek_block<T>(ms: &mut MountState, a: u64, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    if let Some(i) = ms.cache.find(a) { return Some(f(&ms.cache.data(i)[..])); }
+    match fetch_read(ms.dev, FetchRange { blk: a, n: 1 }) { Some((b, true)) => Some(f(&b)), _ => None }
 }
 
-/// Mount-time recount of every reservation of the volume (walks the NAT for regular files).
-fn count_reserved_blocks(ms: &mut MountState) -> u64 {
-    let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * NAT_ENTRY_PER_BLK as u32);
+/// `NEW_ADDR` slots of node block `b`, which the NAT maps to `nid`. None: the footer names another node.
+fn node_new_addrs(b: &[u8], nid: u32) -> Option<u64> {
+    if footer_nid(b) != nid { return None; }
+    let ofs = r32(b, NODE_FOOTER + 8) >> 3;
+    let (from, to) = if footer_ino(b) == nid {
+        let base = inode_addr_base(b);
+        (base, base + inode_max_direct(b) * 4)
+    } else if ofs == NODE_OFS_XATTR || lxchain::lx_ofs_indirect(ofs) {
+        (0, 0) // names and values, or node numbers
+    } else {
+        (0, NODE_FOOTER)
+    };
+    Some(b[from..to].chunks_exact(4).filter(|s| *s == [0xff; 4]).count() as u64)
+}
+
+/// Every reservation of the volume: each NAT block and each live node block is read once. None: one of them cannot be read or
+/// is not what the NAT says, or there is no memory.
+fn count_reserved_blocks(ms: &mut MountState) -> Option<u64> {
+    let per = NAT_ENTRY_PER_BLK as u32;
+    let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * per);
+    let mut nat: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    nat.try_reserve_exact(BLOCK_SIZE).ok()?;
     let mut total = 0u64;
-    let mut nid = ms.sb.root_ino;
-    while nid < last {
-        let ia = nat_lookup(ms, nid);
-        if ia != 0 {
-            let is_ino = r32(ms.cache.read(ms.dev, (ms.sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32)) as u64),
-                (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE + 1) == nid;
-            if is_ino && inode_mode(ms.cache.read(ms.dev, ia as u64)) & S_IFMT == S_IFREG {
-                total += count_new_addr(ms, nid);
-            }
+    for nb in 0..last.div_ceil(per) {
+        let at = ms.sb.nat_addr(nb) as u64;
+        nat.clear();
+        peek_block(ms, at, |b| nat.extend_from_slice(b))?;
+        for i in 0..per.min(last - nb * per) {
+            let a = r32(&nat, i as usize * NAT_ENTRY_SIZE + 5);
+            if a < ms.sb.main_blkaddr || a == NEW_ADDR { continue; }
+            total += peek_block(ms, a as u64, |b| node_new_addrs(b, nb * per + i))??;
         }
-        nid += 1;
     }
-    total
+    Some(total)
+}
+
+/// Replace a reservation count that cannot be trusted by a walk. Where the walk fails, the count stays (at mount: what the
+/// checkpoint has over the SIT) and so does `resv_bad`. The count is for statfs and ENOSPC only: no reason to refuse a mount.
+fn resv_recount(ms: &mut MountState) {
+    match count_reserved_blocks(ms) {
+        Some(n) => {
+            dbg_str("[F2FS] reservations recounted from the NAT\n");
+            ms.reserved_blocks = n;
+            ms.resv_bad = false;
+        }
+        None => {
+            dbg_str("[F2FS] reservations could not be counted (unreadable or wrong node); keeping the checkpoint's number\n");
+            ms.resv_bad = true;
+        }
+    }
 }
 
 fn inode_is_inline_data(ms: &mut MountState, ino: u32) -> bool {
@@ -8701,7 +8741,9 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_onl
     let dev = virtio_blk::dev_path(dev_idx);
     vfs_server::pin_mounting(dev);
     let mut shared = None;
-    let r = mount_with_pinned(dev_idx, mount_point, owner_pid, read_only, share, &mut shared);
+    let mut again = false;
+    let mut r = mount_with_pinned(dev_idx, mount_point, owner_pid, read_only, false, share, &mut shared, &mut again);
+    if again { r = mount_with_pinned(dev_idx, mount_point, owner_pid, true, true, share, &mut shared, &mut again); }
     vfs_server::unpin_mounting(dev);
     match (shared, r) { (Some(o), _) => o, (None, Some(p)) => MountRes::New(p), (None, None) => MountRes::Failed(-1) }
 }
@@ -8736,8 +8778,21 @@ fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: 
     }
 }
 
-fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool,
-                     share: Option<(&[u8], bool)>, shared_out: &mut Option<MountRes>) -> Option<u32> {
+/// Say that a block the mount needs is lost.
+fn mount_lost(dev_idx: usize, what: &str, then: &str) {
+    dbg_str("[F2FS] ");
+    dbg_str(virtio_blk::dev_path(dev_idx));
+    dbg_str(": CANNOT READ OR WRITE ");
+    dbg_str(what);
+    dbg_str(then);
+}
+const LOST_RO: &str = ": read-only with what is left, recent changes may be missing. Save the data, check the disk\n";
+
+/// `salvage`: a read-write mount of this volume just failed on a lost block, and this read-only one shows what there is. It stays
+/// read-only, as does a mount that was asked to be read-only and finds a block lost: what could not be read is unknown, and the
+/// first checkpoint would drop it for good. Missing memory is no lost block: ENOMEM. `again`: the read-write mount wants that second try; nothing of it is left.
+fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool, salvage: bool,
+                     share: Option<(&[u8], bool)>, shared_out: &mut Option<MountRes>, again: &mut bool) -> Option<u32> {
     // Already mounted: share it (or refuse) before any further read of the volume.
     {
         let mounts = lock_mounts();
@@ -8747,13 +8802,14 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let mut block0 = [0u8; BLOCK_SIZE];
     // Test only: injected read failures hit the volume that is being mounted.
     if mm::failinj::ENABLED.load(atomic::Ordering::Relaxed) { durable::test_volume(dev_idx, mount_point); }
-    // A block the disk does not give is never taken for "not there": it may be the newest checkpoint, its journal or
-    // a file's last fsync, and the next write would lose it for good. The mount fails with EIO.
-    let eio = |what: &str| -> Option<MountRes> {
-        dbg_str("[F2FS] cannot read "); dbg_str(what); dbg_str("; not mounting\n");
-        Some(MountRes::Failed(-5))
-    };
-    if !mount_read(dev_idx, 0, &mut block0) { *shared_out = eio("the superblock"); return None; }
+    // The second superblock is a copy of the first (Linux takes it too).
+    if !mount_read(dev_idx, 0, &mut block0) && !mount_read(dev_idx, 1, &mut block0) {
+        mount_lost(dev_idx, "the superblock", ": not mounting\n");
+        *shared_out = Some(MountRes::Failed(-5));
+        return None;
+    }
+    // A block was lost: this mount is read-only and stays so.
+    let mut lost = salvage;
     let sb = SbInfo::parse(&block0)?;
     // The legacy LeandrOS-private node layout (volumes made before lane
     // lxdefault, `init_version` neither "LeandrOS lxnode" nor "Linux
@@ -8791,23 +8847,27 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let pack_blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
     let mut cp_buf0 = [0u8; BLOCK_SIZE];
     let mut cp_buf1 = [0u8; BLOCK_SIZE];
-    // Both must be read: the one that cannot be may be the newest. (Linux takes the other one then. Here the newest
-    // checkpoint's journal may already be home in part, which the older one does not fit.)
-    if !mount_read(dev_idx, sb.cp_blkaddr as u64, &mut cp_buf0)
-        || !mount_read(dev_idx, (sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1) {
-        *shared_out = eio("a checkpoint pack");
-        return None;
-    }
     // Big volumes: the version bitmaps fill the commit block's private area,
     // so our fields come from the pack's footer (durable::commit_pack). A
     // footer that was read and does not fit is a torn pack.
-    let (rd0, rd1) = if sb.big_cp() {
-        match (cp_merge_footer(dev_idx, &sb, sb.cp_blkaddr as u64, &mut cp_buf0),
-               cp_merge_footer(dev_idx, &sb, (sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1)) {
-            (Ok(a), Ok(b)) => (a, b),
-            _ => { *shared_out = eio("a checkpoint pack's footer"); return None; }
+    let pack = |at: u64, b: &mut [u8; BLOCK_SIZE]| -> Result<bool, ()> {
+        if !mount_read(dev_idx, at, b) { return Err(()); }
+        if sb.big_cp() { cp_merge_footer(dev_idx, &sb, at, b) } else { Ok(true) }
+    };
+    let (rd0, rd1) = (pack(sb.cp_blkaddr as u64, &mut cp_buf0), pack((sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1));
+    // The pack that cannot be read may be the newest. Linux takes the other one then, also to write. Here the newest
+    // checkpoint's journal may already be home in part, which the older one does not fit: good enough to look at the files.
+    if rd0.is_err() || rd1.is_err() {
+        if rd0 != Ok(true) && rd1 != Ok(true) {
+            mount_lost(dev_idx, "a checkpoint pack, and there is no other", ": not mounting\n");
+            *shared_out = Some(MountRes::Failed(-5));
+            return None;
         }
-    } else { (true, true) };
+        mount_lost(dev_idx, "a checkpoint pack", LOST_RO);
+        if !read_only { *again = true; return None; }
+        lost = true;
+    }
+    let (rd0, rd1) = (rd0 == Ok(true), rd1 == Ok(true));
     if !rd0 { cp_buf0 = [0u8; BLOCK_SIZE]; }
     if !rd1 { cp_buf1 = [0u8; BLOCK_SIZE]; }
     if !rd0 && !rd1 {
@@ -8856,17 +8916,26 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Its journal must read back whole, else the other pack.
     let mut jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                         if pick1 { &cp_buf1 } else { &cp_buf0 });
-    if matches!(jnl, Err(durable::JnlErr::Bad)) && (if pick1 { ok0 } else { ok1 }) {
+    if matches!(jnl, Err(durable::JErr::Bad)) && (if pick1 { ok0 } else { ok1 }) {
         dbg_str("[F2FS] the newest checkpoint's journal is corrupt; using the previous checkpoint\n");
         pick1 = !pick1;
         jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                     if pick1 { &cp_buf1 } else { &cp_buf0 });
     }
-    if matches!(jnl, Err(durable::JnlErr::Io)) { *shared_out = eio("the checkpoint's journal"); return None; }
-    let (jhomes, jimgs, rf_start) = jnl.unwrap_or_else(|_| {
-        dbg_str("[F2FS] checkpoint journal unreadable; mounting without it\n");
-        (alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0)
-    });
+    // Without its journal the newest checkpoint is the one before it, as far as the journal's blocks are not home yet.
+    if matches!(jnl, Err(durable::JErr::Io)) {
+        mount_lost(dev_idx, "the checkpoint's journal", LOST_RO);
+        if !read_only { *again = true; return None; }
+        lost = true;
+    }
+    let (jhomes, jimgs, rf_start) = match jnl {
+        Ok(j) => j,
+        Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
+        Err(_) => {
+            dbg_str("[F2FS] checkpoint journal unreadable; mounting without it\n");
+            (alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0)
+        }
+    };
     let cp = if pick1 { cp1 } else { cp0 };
     let mut cp_orphans = durable::orphans_of(if pick1 { &cp_buf1 } else { &cp_buf0 });
     // Linux orphan blocks (design f2fslxrw S7): `f2fs_orphan_block` = ino[1020],
@@ -8895,6 +8964,17 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // one does not understand; do not modify the volume.
     let pbuf = if pick1 { &cp_buf1 } else { &cp_buf0 };
     let cp_tail = durable::cp_tail(pbuf);
+    // (without the journal's blocks there is nothing the records fit on: `rf_start` is 0 then, no records)
+    let records = match durable::records_of(dev_idx, &sb, cp.active_pack, cp.ver, rf_start, cp_tail) {
+        Ok(r) => r,
+        Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
+        Err(_) => {
+            mount_lost(dev_idx, "the fsync records", LOST_RO);
+            if !read_only { *again = true; return None; }
+            lost = true;
+            (alloc::vec::Vec::new(), 0, 0)
+        }
+    };
     let incompat = if durable::cp_block_has_journal(pbuf) { r32(pbuf, durable::CPJ_INCOMPAT_OFF) } else { 0 };
     let unknown = incompat & !durable::CPJ_INCOMPAT_KNOWN;
     let foreign = if pick1 { foreign1 } else { foreign0 };
@@ -9043,6 +9123,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).kept_orphan).write(0);
         core::ptr::addr_of_mut!((*p).kept_drop).write(0);
         core::ptr::addr_of_mut!((*p).unmounting).write(false);
+        core::ptr::addr_of_mut!((*p).salvage).write(lost);
         let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
         core::ptr::addr_of_mut!((*p).mod_global).write(0);
@@ -9078,9 +9159,10 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // volume is committed at once.
         let rewritten = match durable::replay_journal(ms, &jhomes, &jimgs) {
             Ok(n) => n,
+            // (only a read-write mount writes; the other one keeps the images in memory)
             Err(()) => {
-                dbg_str("[F2FS] the checkpoint's journal cannot be written home; not mounting\n");
-                *shared_out = Some(MountRes::Failed(-5));
+                mount_lost(dev_idx, "a block of the checkpoint's journal at its home", LOST_RO);
+                *again = true;
                 mount_undo(mounts, slot_idx);
                 return None;
             }
@@ -9099,22 +9181,20 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             && ms.cp.valid_blocks <= ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
         ms.resv_replay = true;
         ms.reserved_blocks = if cp_reserved_ok { ms.cp.valid_blocks - sit_sum } else { 0 };
-        let mut recovered = match durable::recover(ms, rf_start, cp_tail) {
-            Ok(n) => n,
-            Err(()) => { *shared_out = eio("the fsync records"); mount_undo(mounts, slot_idx); return None; }
-        };
+        let mut recovered = durable::recover(ms, records, rf_start, cp_tail);
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
         // inodes without counting them): recount from the NAT, which is exact.
         nat_raise_next_free_nid(ms);
         if !ms.read_only { ms.cp.valid_inodes = nat_count_inodes(ms); }
-        // Everything up to here is needed to go on: a table block, or a node of a file that was rolled forward
+        // Everything up to here is needed to write: a table block, or a node of a file that was rolled forward
         // (`run_bad`: its inode's checksum is wrong). Nothing has been written but the journal's blocks, which any
-        // later mount writes again. A read-only mount shows what there is; the wrong inode answers EIO.
+        // later mount writes again. A read-only mount shows what there is; a wrong or unreadable inode answers EIO.
+        if ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); mount_undo(mounts, slot_idx); return None; }
         if io_err(dev_idx) || (ms.cache.run_bad && !ms.read_only) {
-            *shared_out = eio("the volume's tables or a recovered file");
-            mount_undo(mounts, slot_idx);
-            return None;
+            mount_lost(dev_idx, "the volume's tables or a recovered file", LOST_RO);
+            if !ms.read_only { *again = true; mount_undo(mounts, slot_idx); return None; }
+            ms.salvage = true;
         }
         // Lane f2fsorphan: inodes unlinked while open when that checkpoint
         // was cut; nothing holds them now. After roll-forward, so a record
@@ -9141,12 +9221,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // reservations).
         ms.resv_replay = false;
         if ms.sb.native || sit_fixed || !cp_reserved_ok || ms.resv_bad {
-            dbg_str("[F2FS] reservations recounted from the NAT\n");
-            ms.reserved_blocks = count_reserved_blocks(ms);
-            ms.resv_bad = false;
+            // Nobody allocates on a read-only mount: a later remount rw counts.
+            if ms.read_only { ms.resv_bad = true; } else { resv_recount(ms); }
         } else if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
             // Debug cross-check (f2fs.reservecheck=1): the incremental count must equal the NAT walk.
-            let walked = count_reserved_blocks(ms);
+            let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
             dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
             dbg_dec(ms.reserved_blocks as usize);
             dbg_str(" ");
@@ -9163,13 +9242,19 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // workload (mmap read faults) must not touch the medium at mount.
         let lx_mount_cp = !durable::lx_enabled()
             && (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
-        // Not a word of what the reap or the recount could not read may be committed.
-        if io_err(dev_idx) { *shared_out = eio("an orphan or a node"); mount_undo(mounts, slot_idx); return None; }
+        // Not a word of what the reap could not read may be committed.
+        let mut stuck = !ms.read_only && io_err(dev_idx);
         ms.cache.run_bad = false;
-        if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only {
-            let ok = write_checkpoint(ms, false);
-            // The commit could not read or write what it needs. The volume is as it was; the next mount recovers again.
-            if !ok && io_err(dev_idx) { *shared_out = eio("or write a block of the first checkpoint"); mount_undo(mounts, slot_idx); return None; }
+        if !stuck && (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only {
+            // A commit that could not read or write what it needs leaves the volume as it was; the next mount recovers again.
+            stuck = !write_checkpoint(ms, false) && io_err(dev_idx);
+        }
+        if stuck && ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); mount_undo(mounts, slot_idx); return None; }
+        if stuck {
+            mount_lost(dev_idx, "an orphan, or a block of the first checkpoint", LOST_RO);
+            *again = true;
+            mount_undo(mounts, slot_idx);
+            return None;
         }
         ms.dur.ext_free = durable::count_ext_free(ms);
     }
@@ -9571,6 +9656,9 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     }
                 } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
                     // Linux-made volume: stays read-only (design f2fslxrw).
+                } else if !ro && ms.read_only && ms.salvage {
+                    dbg_str("[F2FS] remount rw refused: the mount found an unreadable block\n");
+                    rc = -30;
                 } else if !ro && ms.read_only {
                     ms.read_only = false;
                     // Lane f2fsorph3: the committed orphan list a read-only
@@ -9585,13 +9673,12 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     }
                     // The count is maintained across the read-only mount (seeded and adjusted
                     // exactly as at a read-write mount) and `free_block` refunds the reaped
-                    // reservations: no NAT walk unless that count underflowed, only the f2fs.reservecheck=1 cross-check.
-                    if reaped > 0 && ms.resv_bad {
-                        dbg_str("[F2FS] reservations recounted from the NAT\n");
-                        ms.reserved_blocks = count_reserved_blocks(ms);
-                        ms.resv_bad = false;
+                    // reservations: no NAT walk unless that count underflowed or the mount would have counted, only the
+                    // f2fs.reservecheck=1 cross-check.
+                    if ms.resv_bad {
+                        resv_recount(ms);
                     } else if reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
-                        let walked = count_reserved_blocks(ms);
+                        let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
                         dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
                         dbg_dec(ms.reserved_blocks as usize);
                         dbg_str(" ");
