@@ -35,6 +35,11 @@ const TAG_LAST: u32 = 8;
 const ESCAPED: u64 = 1 << 63;
 /// Most revoke records kept (16 MiB); each one stands for a freed metadata block.
 const REVOKES_MAX: usize = 1 << 20;
+/// Most logged blocks followed: a full journal of 4 GiB with blocks of 4 KiB. Reading such a log takes up to 72 MiB, revoke records
+/// included, and 16 MiB stay. The size of the log comes from the volume, the memory must not.
+const LOGGED_MAX: usize = (32 << 20) / core::mem::size_of::<Logged>();
+/// Most pieces the journal file may be in (1.5 MiB).
+const RUNS_MAX: usize = 1 << 16;
 
 #[derive(Default)]
 pub struct Replay {
@@ -159,6 +164,9 @@ pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<Replay> {
     while l < blocks {
         let r = fs.map(&ip, l, blocks - l)?;
         let Kind::Data(p) = r.kind else { return Err(Error::Corrupt("hole in the journal")) };
+        if runs.len() >= RUNS_MAX {
+            return Err(Error::Unsupported("the journal is in too many pieces"));
+        }
         push(&mut runs, (l, r.len, p))?;
         l += r.len;
     }
@@ -205,9 +213,13 @@ pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<Replay> {
     }
     let r = walk(&log, seq0, start)?;
     if fc != 0 {
-        // Fast commits of the transaction after the last full one describe changes (new names, new extents) instead of blocks.
-        log.read(log.last, &mut b)?;
-        if le16(&b, 0)? == 9 && le32(&b, 8)? == seq0.wrapping_add(r.transactions) {
+        // Fast commits of the transaction after the last full one describe changes (new names, new extents) instead of blocks. Their area
+        // begins one block after the end of the ring (Linux: `j_fc_first = j_last + 1`); the block between is not used.
+        let used = log.last + 1 < max;
+        if used {
+            log.read(log.last + 1, &mut b)?;
+        }
+        if used && le16(&b, 0)? == 9 && le32(&b, 8)? == seq0.wrapping_add(r.transactions) {
             return Err(Error::Unsupported("the log ends in fast commits (mount it on Linux once)"));
         }
     }
@@ -254,6 +266,9 @@ fn walk<D: BlockDev>(log: &Log<'_, D>, seq0: u32, start: u64) -> Result<Replay> 
                         sum = crc32_be(sum, &b);
                     }
                     let esc = if flags & TAG_ESCAPE != 0 { ESCAPED } else { 0 };
+                    if all.len() >= LOGGED_MAX {
+                        return Err(Error::Unsupported("too many blocks in the log"));
+                    }
                     push(&mut all, Logged { home, at: log.place(pos)? | esc, csum, tx })?;
                     pos = log.next(pos);
                 }
