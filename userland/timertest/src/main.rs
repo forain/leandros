@@ -1326,7 +1326,7 @@ unsafe fn test_timerfd_create_flags() -> bool {
     close(good);
     for f in [1i64, 0o2, 0o2000, 1 << 30] {
         let r = syscall(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as c_long, f | TFD_NONBLOCK) as c_int;
-        ok &= r == -1 && *__errno_location() == 22;
+        ok &= r == -22; // `syscall` gives the kernel's own result
         if r >= 0 { close(r); }
     }
     report(b"timerfd_create_flags\0", ok)
