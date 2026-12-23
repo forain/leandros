@@ -26,6 +26,7 @@ struct Faults {
     sync_asc: u8,
     /// How REQUEST SENSE answers.
     sense_reply: SenseReply,
+    modes: Modes,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -39,6 +40,22 @@ enum SenseReply {
     Short(usize),
     /// This many bytes, then zeros up to 18.
     Padded(usize),
+}
+
+/// What MODE SENSE(6) for all pages answers after the header.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Modes {
+    /// Another page, then a caching page with WCE.
+    #[default]
+    WriteBack,
+    /// A caching page without WCE.
+    WriteThrough,
+    /// The header and a page that says nothing about a cache.
+    NoCachePage,
+    /// As `WriteBack`, but only 4 bytes are ever sent.
+    HeaderOnly,
+    /// ILLEGAL REQUEST.
+    Refused,
 }
 
 enum Stage {
@@ -175,8 +192,18 @@ impl Mock {
                 Stage::DataIn(d)
             }
             0x1A => {
-                let d = vec![3, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 0];
-                Stage::DataIn(d)
+                let mut d = vec![0, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 8];
+                d.extend([0; 8]); // block descriptor
+                d.extend([0x01, 10, 0xC4, 8, 0, 0, 0, 0, 0, 0, 0, 0]); // error recovery: bit 2 set is not WCE
+                d.extend([0x5C, 0x01, 0, 2, 4, 4]); // with a subpage: long header
+                if self.f.modes != Modes::NoCachePage {
+                    d.extend([0x08, 18, if self.f.modes == Modes::WriteThrough { 0 } else { 0x04 }]);
+                    d.extend([0; 17]);
+                }
+                d[0] = d.len() as u8 - 1;
+                if self.f.modes == Modes::HeaderOnly { d.truncate(4); }
+                d.truncate(dlen);
+                if self.f.modes == Modes::Refused { self.check(5, 0x24, 0) } else { Stage::DataIn(d) }
             }
             0x28 | 0x88 => {
                 assert_eq!(flags, 0x80);
@@ -692,6 +719,52 @@ fn cbw_tags_increment() {
 }
 
 fn sync_cmds(d: &mut ScsiDisk<Mock>) -> usize { d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count() }
+
+/// A stick that says it has no write cache, or does not say, gets no SYNCHRONIZE CACHE: it may take seconds
+/// over one or fail it.
+#[test]
+fn flush_only_with_a_write_cache() {
+    for (modes, cache) in [(Modes::WriteBack, true), (Modes::WriteThrough, false), (Modes::NoCachePage, false),
+                           (Modes::HeaderOnly, false), (Modes::Refused, false)] {
+        let mut m = Mock::new(512, 64);
+        m.f.modes = modes;
+        m.f.sync_key = Some(3); // MEDIUM ERROR, if it is sent
+        m.dpofua = true;
+        let mut d = ready(m);
+        assert_eq!((d.write_cache(), d.supports_fua(), d.read_only()), (cache, cache, false));
+        assert_eq!(d.flush().is_err(), cache);
+        assert_eq!(sync_cmds(&mut d) != 0, cache);
+        d.write_sectors_fua(3, &[7; 512], true).unwrap();
+        assert_eq!((d.transport_mut().fua_writes, d.transport_mut().plain_writes), if cache { (1, 0) } else { (0, 1) });
+    }
+}
+
+#[test]
+fn write_protected_disk_has_nothing_to_flush() {
+    let mut m = Mock::new(512, 64);
+    m.wp = true;
+    let mut d = ready(m);
+    assert_eq!((d.read_only(), d.write_cache()), (true, false));
+    d.flush().unwrap();
+    assert_eq!(sync_cmds(&mut d), 0);
+}
+
+/// Devices that hide their cache, or choke on MODE SENSE.
+#[test]
+fn write_cache_quirks() {
+    for (vid, pid, modes, asked, cache) in [
+        (0x0480, 0xd010, Modes::WriteThrough, false, true), (0x0bc2, 0x2300, Modes::NoCachePage, true, true),
+        (0x0bc2, 0x2300, Modes::WriteThrough, true, false), (0x0951, 0x1697, Modes::WriteBack, false, false),
+        (0x1234, 0x5678, Modes::NoCachePage, true, false),
+    ] {
+        let mut m = Mock::new(512, 64);
+        m.f.modes = modes;
+        let mut d = ScsiDisk::new(m, |_| {});
+        d.set_ids(vid, pid);
+        d.init().unwrap();
+        assert_eq!((d.transport_mut().cmds.contains(&0x1A), d.write_cache()), (asked, cache), "{vid:04x}:{pid:04x}");
+    }
+}
 
 #[test]
 fn refused_flush_is_not_sent_again() {

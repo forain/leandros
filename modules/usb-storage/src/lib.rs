@@ -123,7 +123,7 @@ impl BlockDevice for UsbDisk {
         self.alive()?;
         let mut g = self.disk.lock();
         self.alive()?;
-        if g.sync_cache_unsupported() { return Ok(()); }
+        if !g.write_cache() || g.sync_cache_unsupported() { return Ok(()); }
         g.flush().map_err(map_err)
     }
     fn removable(&self) -> bool { true }
@@ -145,6 +145,7 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
     let mut disk = ScsiDisk::new(KBulk { pipe, iface: i.iface }, delay_ms);
     disk.set_atomic_probe(|| !kmod_kapi::blk::env::sched::irqctx::can_sleep());
     disk.set_ready_timeout_ms(PROBE_READY_MS);
+    disk.set_ids(i.vid, i.pid);
     if let Err(e) = disk.init() {
         kmod_rt::kerr!("[USB-MSC] slot {}: no usable LUN ({:?})", i.slot, e);
         kusb::bulk_close(pipe);
