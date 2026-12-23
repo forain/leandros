@@ -223,9 +223,6 @@ const NUM_TX: usize = 256;
 /// Per-descriptor buffer (two per page). A frame larger than this arrives
 /// fragmented and is dropped; the stack's MTU is 1500.
 const BUF_SIZE: usize = 2048;
-/// Frames shorter than the Ethernet minimum are zero-padded (some revisions
-/// do not pad by themselves).
-const ETH_ZLEN: usize = 60;
 const MAX_FRAME: usize = 1514;
 
 // ── logging ─────────────────────────────────────────────────────────────────
@@ -281,6 +278,14 @@ impl Mmio {
     fn doorbell(&self) {
         if is_8125_regs() { self.w16(hw::TX_POLL_8125, 1) } else { self.w8(TX_POLL, TXPOLL_NPQ) }
     }
+    /// Linux `rtl_wait_txrx_fifo_empty()`, VER_63 .. LAST: stop request, then
+    /// wait for the FIFOs and the DMA engine (`rtl_rxtx_empty_cond`, `_2`).
+    fn stop_fifo_8125b(&self) {
+        self.set8(CHIP_CMD, CMD_STOP_REQ);
+        self.wait("MCU RXTX_EMPTY", 100, 42, true,
+                  |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
+        self.wait("IntrMitigate 0x0103", 100, 42, true, |m| m.r16(INTR_MITIGATE) & 0x0103 == 0x0103);
+    }
     /// Read back to push preceding posted writes to the chip.
     fn commit(&self) { let _ = self.r8(CHIP_CMD); }
     /// Poll `cond` every `us` µs, at most `n` times, until it equals `want`.
@@ -302,6 +307,8 @@ impl Mmio {
 /// interrupt can fire.
 static IS_8125: AtomicBool = AtomicBool::new(false);
 fn is_8125_regs() -> bool { IS_8125.load(Ordering::Relaxed) }
+/// MAC version of the bound chip, for the send path's padding rules.
+static CHIP_VER: AtomicU8 = AtomicU8::new(0);
 /// MMIO base for the ISR and the info/tally readers (0 = no NIC).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Data path enabled (set after the first full bring-up; cleared around a
@@ -656,11 +663,7 @@ impl Hw {
             self.m.wait("MCU RXTX_EMPTY", 100, 42, true,
                         |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
         } else if self.ver >= 63 {
-            // Linux rtl_wait_txrx_fifo_empty(), VER_63 .. LAST (rtl_rxtx_empty_cond, _2).
-            self.m.set8(CHIP_CMD, CMD_STOP_REQ);
-            self.m.wait("MCU RXTX_EMPTY", 100, 42, true,
-                        |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
-            self.m.wait("IntrMitigate 0x0103", 100, 42, true, |m| m.r16(INTR_MITIGATE) & 0x0103 == 0x0103);
+            self.m.stop_fifo_8125b();
         } else if self.ver == 61 {
             self.m.wait("MCU RXTX_EMPTY", 100, 42, true,
                         |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
@@ -1208,9 +1211,9 @@ impl Hw {
             if self.ver != 38 { self.m.clr8(EEE_LED, 0x07); }
             self.eri_clear(0x1b0, 0x0003);
         }
-        if self.ver >= 63 && !self.opts.eee {
-            // Linux rtl_enable_tx_lpi(false), VER_63 .. LAST.
-            self.mac_ocp_modify(0xe040, 0x0003, 0);
+        if self.ver >= 63 {
+            // MAC-side TX LPI: Linux rtl8125b_config_eee_mac() sets both bits.
+            self.mac_ocp_modify(0xe040, 0x0003, if self.opts.eee { 0x0003 } else { 0 });
         }
         if irq_active() { self.m.set_imr(IRQ_EN.load(Ordering::Relaxed)); }
     }
@@ -1591,6 +1594,7 @@ pub fn init(cmdline: &str) {
         return;
     }
     IS_8125.store(hw::is_8125(chip.ver), Ordering::SeqCst);
+    CHIP_VER.store(chip.ver, Ordering::SeqCst);
 
     let dash = match chip.ver { 28 | 31 => Dash::Dp, 51 | 52 => Dash::Ep, _ => Dash::None };
     let mut hwst = Hw {
@@ -1671,9 +1675,20 @@ pub fn init(cmdline: &str) {
 }
 
 fn alloc_rings() -> Option<Rings> {
-    let lim = 1usize << 32;
-    let rxd = mm::buddy::alloc_below(0, lim)?;
-    let txd = mm::buddy::alloc_below(0, lim)?;
+    // Every page taken so far; given back when a later one is not to be had.
+    let mut pages = Vec::with_capacity(2 + (NUM_RX + NUM_TX) * BUF_SIZE / 4096);
+    let r = alloc_rings_from(&mut || {
+        let p = mm::buddy::alloc_below(0, 1usize << 32)?;
+        pages.push(p);
+        Some(p)
+    });
+    if r.is_none() { for p in pages { mm::buddy::free(p, 0); } }
+    r
+}
+
+fn alloc_rings_from(page: &mut dyn FnMut() -> Option<usize>) -> Option<Rings> {
+    let rxd = page()?;
+    let txd = page()?;
     unsafe {
         core::ptr::write_bytes(mm::phys_to_virt(rxd) as *mut u8, 0, 4096);
         core::ptr::write_bytes(mm::phys_to_virt(txd) as *mut u8, 0, 4096);
@@ -1681,12 +1696,12 @@ fn alloc_rings() -> Option<Rings> {
     let per_page = 4096 / BUF_SIZE;
     let mut rx_buf_phys = Vec::with_capacity(NUM_RX);
     for _ in 0..NUM_RX / per_page {
-        let p = mm::buddy::alloc_below(0, lim)?;
+        let p = page()?;
         for k in 0..per_page { rx_buf_phys.push((p + k * BUF_SIZE) as u64); }
     }
     let mut tx_buf_phys = Vec::with_capacity(NUM_TX);
     for _ in 0..NUM_TX / per_page {
-        let p = mm::buddy::alloc_below(0, lim)?;
+        let p = page()?;
         unsafe { core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096); }
         for k in 0..per_page { tx_buf_phys.push((p + k * BUF_SIZE) as u64); }
     }
@@ -1768,6 +1783,7 @@ fn driver_thread(mut hw: Hw) {
 
     let t_up = now_ms();
     let mut last_up = false;
+    let mut last_mode = (0u32, false);
     let mut reported_nolink = 0u32;
     let mut tx_stall_since: Option<(u64, u64)> = None; // (since ms, dirty at that time)
     // RX watchdog (last resort): no frame consumed for 2 s while the chip says
@@ -1887,7 +1903,15 @@ fn driver_thread(mut hw: Hw) {
             (ps, hw::decode_phystatus(ps))
         };
         LAST_PHYSTATUS.store(ps, Ordering::Relaxed);
+        if up && last_up && speed != 0 && (speed, full) != last_mode {
+            // Renegotiated between two looks (the latched BMSR link bit is read
+            // away), or the speed was not resolved yet when the link came up.
+            LINK.store(1 | if full { 2 } else { 0 } | (speed << 8), Ordering::SeqCst);
+            rlog!("eth0: link is now {} Mbps {}-duplex", speed, if full { "full" } else { "half" });
+            last_mode = (speed, full);
+        }
         if up != last_up {
+            last_mode = (speed, full);
             LINK_CHANGES.fetch_add(1, Ordering::Relaxed);
             if up {
                 LINK.store(1 | if full { 2 } else { 0 } | (speed << 8), Ordering::SeqCst);
@@ -1968,6 +1992,14 @@ pub fn shutdown() -> Option<String> {
     m.set_imr(0);
     if is_8125_regs() { m.w32(hw::INTR_STATUS_8125, 0xffff_ffff); } else { m.w16(INTR_STATUS, 0xffff); }
     m.w32(RX_CONFIG, m.r32(RX_CONFIG) & !ACCEPT_MASK);
+    if is_8125_regs() {
+        // As in Linux's rtl8169_cleanup(): gate the receiver and let the FIFOs
+        // and the DMA engine run dry before the reset.
+        m.w32(MISC, m.r32(MISC) | MISC_RXDV_GATED_EN);
+        udelay(2000);
+        m.stop_fifo_8125b();
+        udelay(2000);
+    }
     m.clr8(CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
     m.commit();
     m.w8(CHIP_CMD, CMD_RESET);
@@ -2036,11 +2068,11 @@ pub fn send_packet(buf: &[u8]) -> bool {
             return false;
         }
     };
-    let len = buf.len().max(ETH_ZLEN);
+    let len = hw::tx_padto(CHIP_VER.load(Ordering::Relaxed), buf);
     unsafe {
         let dst = mm::phys_to_virt(r.tx_buf_phys[idx] as usize) as *mut u8;
         core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len());
-        if buf.len() < ETH_ZLEN { core::ptr::write_bytes(dst.add(buf.len()), 0, ETH_ZLEN - buf.len()); }
+        if len > buf.len() { core::ptr::write_bytes(dst.add(buf.len()), 0, len - buf.len()); }
     }
     r.tx.post(idx, len);
     Mmio(base).doorbell();
