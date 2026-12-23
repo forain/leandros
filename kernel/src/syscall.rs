@@ -7424,7 +7424,7 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
         // The final component must not be a symlink: Linux gives ELOOP.
-        if ns_readlink(kp.ns_bytes()).is_ok() { return -40; }
+        if ns_readlink(kp.ns_bytes(), false).is_ok() { return -40; }
         return sys_execve_kp(kp, argv_ptr, envp_ptr, false);
     }
     let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
@@ -10411,7 +10411,9 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     if path_needs_walk(&raw[..rn]).0 { return None; }
-    if vfs::own_flags() != 0 { return None; } // read-only or nosymfollow for one mount
+    // A nosymfollow mount: a link anywhere may lead to it, so the general path looks at every one. One mount's own read-only
+    // state matters to opens for writing only.
+    if vfs::own_flags() & if flags & 3 != 0 { 7 } else { 6 } != 0 { return None; }
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
@@ -10863,9 +10865,15 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
     Ok((vfs::read_stat_mode(st.as_ptr() as usize), dev))
 }
 
-/// The body of symlink `ns` (namespace path).
-fn ns_readlink(ns: &[u8]) -> Result<Vec<u8>, isize> {
+/// The body of symlink `ns` (namespace path). `follow`: to follow it, which is ELOOP when its mount is nosymfollow.
+fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
+    let mns = sched::current_mntns();
+    if follow {
+        let no = if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
+            else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
+        if no { return Err(-40); }
+    }
     let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
     let r = vfs_reply_val(&vfs::handle(&m, current_pid()));
@@ -10980,7 +10988,7 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
-            let target = ns_readlink(&next)?;
+            let target = ns_readlink(&next, true)?;
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
                 cur = anchor.clone();
@@ -13201,7 +13209,7 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash:
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     // A trailing slash or a `..` after a name needs the component walk (resolve_at_ns_ex).
     if path_needs_walk(&raw[..rn]).0 { return None; }
-    if vfs::own_flags() != 0 { return None; } // a nosymfollow mount: the general path looks at every link
+    if vfs::own_flags() & 6 != 0 { return None; } // a nosymfollow mount: the general path looks at every link
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }

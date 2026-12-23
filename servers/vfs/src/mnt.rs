@@ -1440,11 +1440,12 @@ static FLAGGED: AtomicUsize = AtomicUsize::new(0);
 pub fn any_flags() -> bool { FLAGGED.load(Ordering::Acquire) != 0 }
 
 fn recount() {
-    let n = ALIASES.lock().iter().filter(|a| a.flags != 0).count()
-        + SELF_BINDS.lock().iter().filter(|m| m.1 != 0).count();
+    // Counted and stored under both locks: of two changes at once, the one that stores last has seen the other.
+    let (a, s) = (ALIASES.lock(), SELF_BINDS.lock());
+    let n = a.iter().filter(|a| a.flags != 0).count() + s.iter().filter(|m| m.1 != 0).count();
     FLAGGED.store(n, Ordering::Release);
     let no = |f: u8| f & super::MNT_NOSYMFOLLOW != 0;
-    let any = ALIASES.lock().iter().any(|a| no(a.flags)) || SELF_BINDS.lock().iter().any(|m| no(m.1));
+    let any = a.iter().any(|a| no(a.flags)) || s.iter().any(|m| no(m.1));
     if any || crate::own_flags() & 4 != 0 { crate::own_flags_set(4, if any { 4 } else { 0 }); }
 }
 

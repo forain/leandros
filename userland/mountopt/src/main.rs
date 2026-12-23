@@ -219,6 +219,9 @@ fn nosymfollow(t: &mut T) {
         t.check(&format!("mo_nosymfollow_{kind}_shown"), r == 0 && has(&a, &["nosymfollow"], &[]), info(&a));
         let st = fs::metadata(p("lf")).err().map(errno_of);
         t.check(&format!("mo_nosymfollow_{kind}_eloop"), at("lf") == Some(40) && at("ld/f") == Some(40) && st == Some(40), (at("lf"), at("ld/f"), st));
+        // A trailing slash, or `..` behind the link, goes through another walk of the kernel.
+        let w = ["ld/", "ld/.", "ld/../dir/f", "ld/../dir"].map(|n| fs::metadata(p(n)).err().map(errno_of));
+        t.check(&format!("mo_nosymfollow_{kind}_eloop_walk"), w == [Some(40); 4] && fs::metadata(p("dir/../dir/")).is_ok(), w);
         let r = (fs::read_link(p("lf")).is_ok(), fs::symlink_metadata(p("lf")).is_ok(), at("dir/f"));
         t.check(&format!("mo_nosymfollow_{kind}_others"), r == (true, true, None), r);
         t.check(&format!("mo_nosymfollow_{kind}_undone"), remount_bind(&a, 0) == 0 && at("ld/f").is_none(), at("ld/f"));
@@ -262,6 +265,11 @@ fn child_ns(dir: &str, a: &str) -> i32 {
     if read_moves_atime(&format!("{dir}/f")) != Some(true) { return 6; }
     if std::os::unix::fs::symlink("f", format!("{dir}/l")).is_err() || fs::read(format!("{dir}/l")).is_err() { return 7; }
     if fs::read(format!("{a}/l")).err().map(errno_of) != Some(40) || fs::read_link(format!("{a}/l")).is_err() { return 8; }
+    if fs::create_dir(format!("{dir}/sd")).is_err() || std::os::unix::fs::symlink("sd", format!("{dir}/dl")).is_err() { return 10; }
+    for n in ["dl/", "dl/../f"] {
+        if fs::metadata(format!("{dir}/{n}")).is_err() { return 11; }
+        if fs::metadata(format!("{a}/{n}")).err().map(errno_of) != Some(40) { return 12; }
+    }
     if remount_bind(a, 0) != 0 || !has(a, &["noatime"], &["nosymfollow"]) || fs::read(format!("{a}/l")).is_err() { return 9; }
     0
 }

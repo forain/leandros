@@ -4071,6 +4071,12 @@ pub fn path_mount_flags(path: &[u8]) -> u8 {
         & (mnt::MNT_NODEV | mnt::MNT_NOEXEC)
 }
 
+/// Is following a link at backing path `path` ELOOP? For a path that leads through no alias or bind mount.
+pub fn path_on_nosymfollow_mount(path: &[u8]) -> bool {
+    if tmpfs_path(path).is_some() { return tmpfs_flags_of(path) & mnt::MNT_NOSYMFOLLOW != 0; }
+    own_flags() & 2 != 0 && mount_of_path(path).map_or(false, |e| e.nosymfollow)
+}
+
 /// The mount `find_mount_port` routes backing path `path` to.
 fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
     let m = MOUNTS.lock();
@@ -6472,7 +6478,10 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             }
         }
         }
-    } else if own_flags() & 3 != 0 && sched::current_mntns() == 0 {
+    } else if own_flags() & 3 != 0 && sched::current_mntns() == 0
+        // Read-only alone doesn't concern a call that only reads.
+        && !(own_flags() & 2 == 0 && (matches!(msg.tag, VFS_STAT | VFS_LSTAT | VFS_READLINK)
+            || msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (3 | O_CREAT | O_TRUNC) == 0)) {
         own_mount_check(msg, path, follow)?;
     }
     if !is_tmp_path(path) { return Ok(()); }
