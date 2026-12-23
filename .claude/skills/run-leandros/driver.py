@@ -647,7 +647,12 @@ _PASTE_ON  = b"\x1b[?2004h"
 # "-> " diagnostics by the dozen (scmtest emits one per subtest, e.g.
 # "read via received fd -> 5 bytes"), so that heuristic cut a 25-subtest run
 # off after the first one and the truncation read as a hang.
-_PROMPT_TAIL_RE = re.compile(r"\n\S*[#$>] \Z")
+#
+# "## " is not a prompt but the start of a line of init's banners, and a read of
+# the serial line can end right there: `start` then said "Shell ready." before
+# there was a login, and the name typed next was dropped with all input that
+# comes before the login.
+_PROMPT_TAIL_RE = re.compile(r"\n(?!##+ )\S*[#$>] \Z")
 
 # Kernel diagnostics the BSP timer tick writes straight to the UART, e.g.
 # "[TLBSTAT] t=10 flush=172 ...\n" every 10 s after a period with an exec.
@@ -677,7 +682,7 @@ def _login_prompt_seen(buf: bytes) -> bool:
     login's password), with kernel diagnostic lines and escapes removed."""
     text = _strip_ansi(_KLOG_LINE_RE.sub(b"", buf)).decode("utf-8", errors="replace")
     text = re.sub(r"\x1b[=>78]", "", text).replace("\x1b", "")
-    return bool(re.search(r"\S[#$] ", text))
+    return bool(re.search(r"[^\s#][#$] ", text))
 
 
 def _at_prompt(buf: bytes) -> bool:

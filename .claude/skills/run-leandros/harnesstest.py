@@ -232,6 +232,13 @@ _r, _t = _boot([f"[{i}.000001] [WDOG] cpu{i % 4} stuck for {i} s at 0x{i * 77:x}
 check("counters_of_a_hung_boot_are_no_progress", _r is None and _t < 4)
 _r, _t = _boot([f"line {'x' * i}\n" for i in range(99)], 0.2, **{**_kw, "limit": 3})
 check("the_limit_holds", _r is None and 2.5 < _t < 5)
+# A read can end anywhere in a banner of init's: only the login prompt ends the wait, and only a shell's prompt is one.
+_banner = "\n######\n## NO GPU RENDERER: the graphical login was NOT started.\n## Details: /var/log/greetd.log.\n######\nStarting getty loop...\n\nLeandrOS\n\n"
+check("no_part_of_a_banner_is_a_prompt", not [i for i in range(len(_banner) + 1) if driver._at_prompt(_banner[:i].encode())])
+check("a_banner_after_the_password_is_no_prompt", not driver._login_prompt_seen(_banner.encode()))
+check("shell_prompts_are_seen", all(driver._at_prompt(b"\n" + p) for p in (b"brush-0.5# ", b"# ", b"$ ", b"user@host:~$ "))
+      and driver._login_prompt_seen(b"\n" + _banner.encode() + b"brush-0.5# "))
+check("a_start_waits_for_the_login_behind_a_banner", (_boot(["\n######\n## ", "NO GPU RENDERER\n######\n", "login: "], 0.7, timeout=6)[0] or "").endswith("login: "))
 
 # None of this may touch the files of a VM the caller has running.
 if caller:
