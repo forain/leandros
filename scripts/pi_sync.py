@@ -350,7 +350,7 @@ def plan(t, R, man, blobdir):
                 merged.append((path, e2, n))
                 notes.append(f"{path}: {' '.join(n)}")
                 if path == "/etc/passwd":
-                    notes.append("  (new users get no /etc/shadow entry: no password login until set)")
+                    notes.append("  (shadowfix gives new users a `*` shadow record: no password login until one is set)")
         acts["merge"] = merged
     return acts, notes
 
