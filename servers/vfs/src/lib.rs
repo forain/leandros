@@ -146,19 +146,9 @@ fn poll_reply(revents: u32, seq: u64, tag: u64) -> Message {
 // stay full once they fill, and the console costs ~0.19 s per line. A dead
 // mount port is not one of them: it answers ENOTCONN (`report_send_failed`).
 
-extern "C" { fn arch_serial_putc(c: u8); }
+fn dbg_str(msg: &str) { sched::conline::puts(msg) }
 
-fn dbg_str(msg: &str) {
-    for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) }; }
-}
-
-fn dbg_dec(mut v: usize) {
-    if v == 0 { unsafe { arch_serial_putc(b'0') }; return; }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    while v > 0 { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; }
-    for &b in &buf[i..] { unsafe { arch_serial_putc(b) }; }
-}
+fn dbg_dec(v: usize) { sched::conline::dec(v as u64) }
 
 /// The caller has no reply port and the IPC table could not give it one, so
 /// every operation on a mounted filesystem now fails. `ipc::port` prints the

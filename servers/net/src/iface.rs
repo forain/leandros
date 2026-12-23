@@ -337,8 +337,7 @@ pub(crate) static DHCP: [Mutex<DhcpState>; MAX_NETIF] =
     [const { Mutex::new(DhcpState { lease: None, restarts: 0, leases: 0, lost: 0 }) }; MAX_NETIF];
 
 pub(crate) fn serial(parts: &[&[u8]]) {
-    extern "C" { fn arch_serial_putc(b: u8); }
-    for p in parts { for &b in *p { unsafe { arch_serial_putc(b); } } }
+    for p in parts { sched::conline::piece(p); }
 }
 
 /// The DHCP client was restarted because the link came up.

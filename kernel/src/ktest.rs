@@ -1046,6 +1046,20 @@ fn t_kthread() -> T {
     let mut tasks1 = sched::task_census().0;
     while tasks1 > tasks0 && now() - a < 2_000_000_000 { kthread::msleep(10); tasks1 = sched::task_census().0; }
     t.check(tasks1 <= tasks0, &format!("exited kthreads reaped (tasks {} -> {})", tasks0, tasks1));
+    // Console lines written in pieces by four threads that sleep between the pieces stay whole.
+    let ths: Vec<_> = (0..4u64).filter_map(|i| kthread::spawn("ktest-line", move || for j in 0..5u64 {
+        sched::conline::puts("[KTEST-LINE] "); sched::conline::dec(i);
+        kthread::msleep(2);
+        sched::conline::puts(" x "); sched::conline::dec(j);
+        kthread::msleep(2);
+        sched::conline::puts(" end\n");
+    })).collect();
+    for th in &ths { th.join_timeout(2_000_000_000); }
+    let mut log = Vec::new();
+    let read = crate::klog::tail_chunks(32 << 10, &mut |c| { if log.try_reserve(c.len()).is_err() { return false; } log.extend_from_slice(c); true });
+    let log = String::from_utf8_lossy(&log);
+    let whole = (0..20u64).filter(|n| { let l = format!("[KTEST-LINE] {} x {} end", n / 5, n % 5); log.lines().any(|x| x.ends_with(l.as_str())) }).count();
+    t.check(read && whole == 20, &format!("console lines written in pieces stay whole ({} of 20)", whole));
     let a = now();
     kthread::msleep(25);
     let dt = now() - a;
