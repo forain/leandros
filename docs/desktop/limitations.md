@@ -10,14 +10,16 @@ this page is the explanation.
 
 ### Session services
 
-- **No document portal.** `xdg-document-portal` needs FUSE, which LeandrOS does not have.
+- **No document portal.** The portal package is built without `xdg-document-portal` and without
+  the file-transfer service, although the kernel now has the FUSE it needs.
   The FileChooser, Screenshot, Settings and Access portals work; applications receive plain
   `file://` URIs, and the portal frontend logs one `unknown destination
   org.freedesktop.portal.Documents` warning per login.
 - **No `locale -a`**, so Settings' "Add language" list is empty. timedate1, SwitcherooControl and
   the a11y bus exist but are minimal ([session.md](session.md#system-services-leandros-sysbus)): no
-  NTP, no PRIME, no at-spi registry.
-- **Services run as the session user.** There is no system bus and no setuid helper, so the
+  NTP switch, no PRIME, no at-spi registry.
+- **Services run as the session user.** The session uses its own bus for the "system" names too
+  (a real system bus runs beside it, [session.md](session.md#the-real-system-bus-dbus-daemon)), so the
   login1/locale1/UPower implementations cannot do anything that needs root. `SetLocale` as a
   normal user answers `AccessDenied` (`/etc` is root's); power-off is the one root operation
   that is supported, by delegation to init ([session.md](session.md#shut-down-and-restart)).
@@ -25,7 +27,7 @@ this page is the explanation.
   ([session.md](session.md#brightness-keys-and-login1-setbrightness)).
 - **Power management is shutdown and reboot only.** Suspend, hibernate and hybrid sleep are
   `NotSupported`; logind "block" inhibitors for shutdown are accepted but not enforced
-  (COSMIC only takes handle-power-key inhibitors); Ctrl-Alt-Del does not reach init yet. The
+  (COSMIC only takes handle-power-key inhibitors); no key generates Ctrl-Alt-Del yet. The
   power applet's Lock is a no-op (no screen locker exists) and its log-out path to the greeter
   is unverified on hardware. Power off and restart from the greeter and from a user session
   work through login1.
@@ -36,7 +38,7 @@ this page is the explanation.
 - **Brightness and volume hotkeys are partly unconfirmed.** The EliteBook 840 G5 brightness
   keys are mapped (`E0 12`/`E0 17`) but a real key press reaching the compositor has not been
   confirmed; other machines' keys appear as `kbd: unmapped sc` lines until mapped.
-- **cosmic-monitor has little disk or network data.** `/proc/diskstats` now counts I/Os, sectors, time, flushes and in-flight requests for every block driver (December 2026), but `/sys/class/net` and `/sys/devices/system/cpu` (cpufreq) do not exist (`/sys/class/drm` connectors now do, see [drm-kms.md](../graphics/drm-kms.md#sysfs-view-of-the-connectors)), so the disk/network graphs and GPU/frequency readouts stay empty; CPU, memory, load and the process list work. CPU is shown as user time (no user/system split is kept).
+- **cosmic-monitor shows no network or CPU-frequency data.** `/sys/class/net` and `cpufreq` do not exist (`/sys/devices/system/cpu` has the topology files only). `/proc/diskstats`, `/proc/stat`, memory, load, the process list, the `/sys/class/drm` connectors ([drm-kms.md](../graphics/drm-kms.md#sysfs-view-of-the-connectors)) and, on machines with a sensor driver, `/sys/class/thermal` and `/sys/class/hwmon` are there.
 - **cosmic-initial-setup's Network pages need the system bus.** They `unwrap()` `zbus::Connection::system()`; it works only with `DBUS_SYSTEM_BUS_ADDRESS` set as in the session, not from a bare shell.
 - **Headless portal Screenshot needs a stored grant.** The portal asks the user through an
   Access dialog first; without an answer (or a "screenshot" entry in the permission store) the
@@ -55,14 +57,12 @@ this page is the explanation.
   cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root,
   because `libseat` is a shim with no seatd behind it to broker revocable device fds; only the
   greeter client drops to uid 990. That is a recorded gap, not a design.
-- **The privilege model is Linux's minus capabilities.** Since the `perms` and `privcheck`
+- **The privilege model is Linux's, with gaps.** Since the `perms` and `privcheck`
   work (2026-09-16, `e1ee68a`) path resolution, `AF_UNIX` connect, signals, mounts,
   credentials, scheduling, rlimits and device nodes follow Linux's rules (checked by
-  `permtest` and a 124-case comparison against a Linux host). What remains: no real capability
-  sets (a root `capset` drop is accepted with no effect); rlimits are stored but only
-  `RLIMIT_NICE`/`RLIMIT_RTPRIO` are enforced; the private IPC syscalls, `SYS_SPAWN` and the
-  serial debug write carry no credential check; `setsid()` still succeeds for a process-group
-  leader; `protected_regular`/`protected_fifos` are not implemented. Details are in
+  `permtest` and a 124-case comparison against a Linux host). Capabilities are real, per thread,
+  but file capabilities are not honoured by `execve`, and some rlimits (`MEMLOCK`, `CORE`, `SIGPENDING`,
+  `MSGQUEUE`) are stored without effect. Details are in
   [../servers/security.md](../servers/security.md).
 
 ### Applications and toolkits
@@ -85,7 +85,7 @@ this page is the explanation.
 - **No Xwayland.** The package is in the image as a dependency of cosmic-session, but it is
   switched off (`COSMIC_DISABLE_XWAYLAND=1` in the session profile, `--no-xwayland` for the greeter).
 - **A virgl client that hits `EMFILE` while submitting loses its GPU context**, as on Linux.
-  The defence is fd headroom (512 descriptors per process), not a different failure mode.
+  The defence is fd headroom (`RLIMIT_NOFILE`, 1024 soft and 524288 hard), not a different failure mode.
 
 ### Display, input and hardware
 
@@ -107,15 +107,15 @@ kept here because each was a real, recorded gap and the reason it closed is wort
 |---|---|
 | **No D-Bus activation** — `busd` omitted `<servicedir>`, so no portal, no screenshot, no file chooser | busd activates `.service` files (`84ec91a`), spawns each service once for concurrent callers (`e1b6dcf`) and waits 25 s like dbus-daemon (`6593739`); login1, locale1, UPower, power-profiles, PolicyKit1, RealtimeKit1 and the portal all start on demand ([session.md](session.md)) |
 | **VT switching lands, device arbitration does not** — a background VT could read live keyboard/pointer events | DRM master is per VT and follows the switch (`959710d`, `869014d`); `EVIOCGRAB` is enforced and `EVIOCREVOKE` implemented; VT 2..6 are real terminals with their own logins; a measured round trip shows cosmic-comp dropping and retaking master itself through the shim ([../servers/tty-and-vt.md](../servers/tty-and-vt.md)) |
-| **The privilege boundary is thinner than it looks** — the greeter reached a `0700 root` `/run/user/0` and a root-owned socket because path resolution applied no search-permission test and `AF_UNIX` connect discarded the caller's identity | Search permission is enforced on every component and write permission on socket inodes; the greeter now uses its own `/run/user/990` ([login.md](login.md#greetds-control-socket-cannot-live-in-run)) |
+| **The privilege boundary is thinner than it looks** — the greeter reached a `0700 root` `/run/user/0` and a root-owned socket because path resolution applied no search-permission test and `AF_UNIX` connect discarded the caller's identity | Search permission is enforced on every component and write permission on socket inodes; the greeter now uses its own `/run/user/990` ([login.md](login.md#where-greetds-control-socket-lives)) |
 | **A compositor death leaks kernel memory** — roughly 140 MB per `cosmic-comp` respawn; a fast respawn storm could exhaust the buddy allocator | It was user pages, not kernel heap: eager VMAs are backed by a power-of-two buddy block, and the unmapped tail was lost whenever the VMA was split or forked. `free_eager_tail` returns it (14.1k pages per death → −26) ([lane-greeterleak](../../artifacts/notes/lane-greeterleak-2026-09-24.md)) |
-| **Closed windows leak a GPU texture each** | the approved `weak_window` cosmic-comp patch ([README.md](README.md#almost-no-cosmic-source-patches)) |
+| **Closed windows leak a GPU texture each** | the approved `weak_window` cosmic-comp patch ([README.md](README.md#few-cosmic-source-patches)) |
 | **cosmic-comp runs as root** | true only for the greeter session; the user session's compositor runs as the user |
 | **Software rendering (softpipe) by default** | GPU by default (Zink over Venus, else virgl); softpipe only by explicit opt-in |
 | **No `#!` scripts** — every launcher had to be run as `sh <script>` | `execve` follows Linux `binfmt_script` semantics (`3762fb6`, `userland/exectest`); the launchers are still invoked through `sh` |
-| **The greeter's power buttons do nothing** — cosmic-greeter was built without its `logind` feature and had no system bus | built with `--features logind`, run under `dbus-run-session` with its own bus; shut down and restart work from the greeter and, via `leandros-sysbus power`, for a regular user ([session.md](session.md#power-off-and-restart-from-the-greeter-and-as-a-user)) |
+| **The greeter's power buttons do nothing** — cosmic-greeter was built without its `logind` feature and had no system bus | built with the `logind` feature, run under `dbus-run-session` with its own bus; shut down and restart work from the greeter and, via `leandros-sysbus power`, for a regular user ([session.md](session.md#power-off-and-restart-from-the-greeter-and-as-a-user)) |
 | **Battery and Bluetooth applets have nothing to show** — UPower answered "no battery" and there was no bluez | UPower reads `/sys/class/power_supply`; the `org.bluez` shim over btd serves the Bluetooth applet and Settings ([../servers/bluetooth.md](../servers/bluetooth.md)) |
-| **Only the clock stand-in and five applets** | time, battery, notifications, status-area, input-sources, a11y, app-list, power and Bluetooth are staged, plus cosmic-files, cosmic-edit, cosmic-store (its backend is the PackageKit facade over apk, `leandros-sysbus packagekit`, with a build-time Alpine appstream snapshot, and a Flatpak backend on a libflatpak port that lists Flathub apps), cosmic-screenshot and a Firefox launcher entry |
+| **Only the clock stand-in and five applets** | all of Alpine's `cosmic-applets` package (time, battery, audio, network, notifications, status-area, input-sources, a11y, app-list, power, Bluetooth, ...), plus cosmic-files, cosmic-edit, cosmic-store (its backend is the PackageKit facade over apk, `leandros-sysbus packagekit`, with a build-time Alpine appstream snapshot, and a Flatpak backend on a libflatpak port that lists Flathub apps), cosmic-player, cosmic-monitor, cosmic-screenshot and a Firefox launcher entry |
 | **No power-off** — the shutdown dialog's Confirm failed | login1 → init → `reboot(2)` → ACPI S5 / PSCI, with a clean f2fs unmount |
 
 ## Refuted limitations
@@ -143,4 +143,4 @@ Recorded so they are not reopened without new evidence:
 
 | Limit | Detail |
 |---|---|
-| **cosmic-player is gated by `gstsession.py` (aarch64 + x86_64 on the Mac)** | Audio works through the patched gst-plugin-pipewire 1.2.7 (the pool-activation deadlock is fixed). It needs `GST_PLUGIN_FEATURE_RANK=pipewiresink:PRIMARY` (set by the `.desktop`). The gate (`.claude/skills/run-leandros/gstsession.py <arch> <outdir>`) passes when the player is still running after ~40 s with no panic and no GStreamer error line; sound on x86_64 is unverified. See `artifacts/notes/lane-gstport-2026-10-30.md`. |
+| **cosmic-player is gated by `gstsession.py` (aarch64 + x86_64 on the Mac)** | Audio works through the patched PipeWire GStreamer plugin of [`ports/gstreamer`](../../ports/gstreamer). The gate (`.claude/skills/run-leandros/gstsession.py <arch> <outdir>`) passes when the player is still running after ~40 s with no panic and no GStreamer error line; sound on x86_64 is unverified. See `artifacts/notes/lane-gstport-2026-10-30.md`. |
