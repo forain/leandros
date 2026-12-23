@@ -395,6 +395,8 @@ ksymtab! {
     sym!("kapi_mutex_lock", kapi_mutex_lock),
     sym!("kapi_mutex_unlock", kapi_mutex_unlock),
     sym!("kapi_mutex_trylock", kapi_mutex_trylock),
+    sym!("kapi_must_finish", kapi_must_finish),
+    sym!("kapi_fatal_signal_pending", kapi_fatal_signal_pending),
     sym!("kapi_sem_new", kapi_sem_new),
     sym!("kapi_sem_down_timeout", kapi_sem_down_timeout),
     sym!("kapi_sem_up", kapi_sem_up),

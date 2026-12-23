@@ -77,6 +77,13 @@ pub extern "C" fn kapi_mutex_unlock(h: usize) { if h != 0 { unsafe { (*(h as *co
 #[no_mangle]
 pub extern "C" fn kapi_mutex_trylock(h: usize) -> bool { h != 0 && unsafe { (*(h as *const sched::ksync::KRawMutex)).try_lock() } }
 
+/// `sched::ksync::must_finish_begin` / `_end`: the calling thread holds something that only it can give back.
+#[no_mangle]
+pub extern "C" fn kapi_must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
+/// Linux `fatal_signal_pending()`, cheap enough for loops.
+#[no_mangle]
+pub extern "C" fn kapi_fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending_fast() }
+
 /// Counting semaphore with `n` initial permits. Permanent handle.
 #[no_mangle]
 pub extern "C" fn kapi_sem_new(n: u32) -> usize { Box::into_raw(Box::new(sched::ksync::KSemaphore::new(n as i64))) as usize }

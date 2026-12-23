@@ -54,6 +54,11 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
     pub fn __errno_location() -> *mut c_int;
+    pub fn fork() -> c_int;
+    pub fn kill(pid: c_int, sig: c_int) -> c_int;
+    pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    pub fn usleep(us: u32) -> c_int;
+    pub fn _exit(code: c_int) -> !;
 }
 
 static mut VERBOSE: bool = false;
@@ -169,6 +174,61 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> usize {
     }
 }
 
+/// `MemFree` of /proc/meminfo in KiB.
+fn mem_free_kb() -> u64 {
+    let mut b = [0u8; 4096];
+    let n = read_file(b"/proc/meminfo\0", &mut b);
+    let key = b"MemFree:";
+    let Some(at) = b[..n].windows(key.len()).position(|w| w == key) else { return 0 };
+    b[at + key.len()..n].iter().skip_while(|c| **c == b' ').take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (c - b'0') as u64)
+}
+
+/// A signal during GEM_CREATE: the memory and the accounting are the same afterwards.
+unsafe fn killed_in_gem_create(fd: c_int) {
+    // As large as this machine can give in one piece.
+    let mut size = 1u64 << 30;
+    while size >= 64 << 20 {
+        if let Ok(h) = gem_create(fd, size, AMDGPU_GEM_DOMAIN_GTT, 0) {
+            let mut bc = [h, 0u32];
+            let _ = io(fd, DRM_IOCTL_GEM_CLOSE, &mut bc);
+            break;
+        }
+        size >>= 1;
+    }
+    report(b"gem_create_large", size >= 64 << 20);
+    if size < 64 << 20 { return; }
+    note(b"large bo MiB", size >> 20);
+    let gtt = || info_t::<u64>(fd, AMDGPU_INFO_GTT_USAGE, [0; 4]).unwrap_or(0);
+    let (free0, gtt0) = (mem_free_kb(), gtt());
+    let mut ok = true;
+    for ms in [0u32, 1, 2, 4, 8, 16, 32, 64] {
+        let pid = fork();
+        if pid == 0 {
+            let f = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+            loop {
+                let Ok(h) = gem_create(f, size, AMDGPU_GEM_DOMAIN_GTT, 0) else { _exit(1) };
+                let mut bc = [h, 0u32];
+                let _ = io(f, DRM_IOCTL_GEM_CLOSE, &mut bc);
+            }
+        }
+        if pid < 0 { ok = false; break; }
+        usleep(5000 + ms * 1000);
+        kill(pid, 9);
+        let mut st = 0;
+        ok &= waitpid(pid, &mut st, 0) == pid && st & 0x7f == 9;
+    }
+    report(b"gem_create_killed_by_signal", ok);
+    // The last close may run a moment after the exit.
+    let mut lost = 0;
+    for _ in 0..50 {
+        lost = free0.saturating_sub(mem_free_kb());
+        if lost < size >> 11 && gtt() == gtt0 { break; }
+        usleep(20_000);
+    }
+    note(b"KiB of difference after 8 rounds", lost);
+    report(b"gem_create_killed_leaks_nothing", free0 != 0 && lost < size >> 11 && gtt() == gtt0);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     for i in 1..argc.max(1) as usize {
@@ -228,6 +288,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     let t1 = info_t::<u64>(fd, AMDGPU_INFO_TIMESTAMP, [0; 4]).unwrap_or(0);
     report(b"info_timestamp_monotonic", t0 != 0 && t1 >= t0);
     report(b"info_unknown_query_einval", info_t::<u32>(fd, 0x7f, [0; 4]) == Err(EINVAL));
+
+    killed_in_gem_create(fd);
 
     // ── contexts ─────────────────────────────────────────────────────────────
     let mut cx = [0u32; 4]; // drm_amdgpu_ctx_in: op, flags, ctx_id, priority

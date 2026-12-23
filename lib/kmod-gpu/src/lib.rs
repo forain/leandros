@@ -146,8 +146,13 @@ pub mod sched {
         /// The module is permanent: its threads never stop.
         pub fn should_stop() -> bool { false }
     }
+    pub mod signal {
+        pub fn fatal_signal_pending_fast() -> bool { unsafe { kmod_abi::sys::kapi_fatal_signal_pending() } }
+    }
     pub mod ksync {
         pub use kmod_kapi::ksync::{KSemaphore, KSpinLock};
+        pub fn must_finish_begin() { unsafe { kmod_abi::sys::kapi_must_finish(true) } }
+        pub fn must_finish_end() { unsafe { kmod_abi::sys::kapi_must_finish(false) } }
         pub struct KMutex<T>(kmod_kapi::ksync::KMutex<T>);
         impl<T> KMutex<T> {
             pub const fn new(v: T) -> Self { Self(kmod_kapi::ksync::KMutex::new("gpu", v)) }

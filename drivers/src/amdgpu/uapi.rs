@@ -36,6 +36,8 @@ use super::{dump, log};
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
+const EINTR: i32 = 4;
+const EBADF: i32 = 9;
 const EFAULT: i32 = 14;
 const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
@@ -179,6 +181,10 @@ impl State {
         }))
     }
 
+    /// The state of an open that already has one. For the end of a long operation: `open` would make a new one for a file
+    /// that was closed meanwhile, and nothing would remove it.
+    fn known(&mut self, open_id: u32) -> Result<&mut Open, i32> { self.opens.get_mut(&open_id).ok_or(EBADF) }
+
     fn obj_of(&mut self, open_id: u32, handle: u32) -> Result<u32, i32> {
         self.open(open_id)?.handles.get(&handle).copied().ok_or(ENOENT)
     }
@@ -307,6 +313,22 @@ fn info(a: u64) -> Result<usize, i32> {
 
 // ── GEM ──────────────────────────────────────────────────────────────────────
 
+/// A block of `1 << order` pages whose first `size` bytes (up to 1 GiB) are zero, cleared in steps. EINTR when the process
+/// is killed meanwhile. The caller is in a `must_finish` section and holds no lock.
+fn zeroed_block(order: usize, size: u64) -> Result<u64, i32> {
+    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
+    for off in (0..size).step_by(1 << 20) {
+        let n = (size - off).min(1 << 20);
+        unsafe { core::ptr::write_bytes(crate::kenv::mm::phys_to_virt((phys + off) as usize) as *mut u8, 0, n as usize); }
+        crate::kenv::sched::kthread::cond_resched();
+        if crate::kenv::sched::signal::fatal_signal_pending_fast() {
+            crate::kenv::mm::buddy::free(phys as usize, order);
+            return Err(EINTR);
+        }
+    }
+    Ok(phys)
+}
+
 fn gem_create(a: u64, open_id: u32) -> Result<usize, i32> {
     let c: GemCreateIn = read_user(a)?;
     // amdgpu_gem_create_ioctl: unknown flag or domain bits, zero size.
@@ -327,27 +349,28 @@ fn gem_create(a: u64, open_id: u32) -> Result<usize, i32> {
     if want_vram && !vram_fits && c.domains & (AMDGPU_GEM_DOMAIN_GTT | AMDGPU_GEM_DOMAIN_CPU) == 0 { return Err(ENOMEM); }
     let order = (size / 4096).next_power_of_two().trailing_zeros() as usize;
     STATE.lock().open(open_id)?;
-    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
-    // Up to 1 GiB: not under the lock, and in steps.
-    for off in (0..size).step_by(1 << 20) {
-        let n = (size - off).min(1 << 20);
-        unsafe { core::ptr::write_bytes(crate::kenv::mm::phys_to_virt((phys + off) as usize) as *mut u8, 0, n as usize); }
-        crate::kenv::sched::kthread::cond_resched();
-    }
-    let mut st = STATE.lock();
-    if let Err(e) = st.open(open_id) {
-        drop(st);
-        crate::kenv::mm::buddy::free(phys as usize, order);
-        return Err(e);
-    }
-    if in_vram { VRAM_USED.fetch_add(size, Ordering::Relaxed); } else { GTT_USED.fetch_add(size, Ordering::Relaxed); }
-    let obj = st.next_obj;
-    st.next_obj += 1;
-    st.bos.insert(obj, Bo { phys, order, size, handles: 1, exports: 0, create: c, in_vram, tiling_flags: 0, meta_size: 0, meta: [0; 64], dead: false });
-    let o = st.open(open_id)?;
-    let h = alloc_handle(o);
-    o.handles.insert(h, obj);
-    drop(st);
+    // Between the allocation and the insert only this thread knows the block: a kill of the process must not take the
+    // thread away while it is off the CPU.
+    crate::kenv::sched::ksync::must_finish_begin();
+    let r = zeroed_block(order, size).and_then(|phys| {
+        let mut st = STATE.lock();
+        // Another thread may have closed the file meanwhile.
+        if st.known(open_id).is_err() {
+            drop(st);
+            crate::kenv::mm::buddy::free(phys as usize, order);
+            return Err(EBADF);
+        }
+        if in_vram { VRAM_USED.fetch_add(size, Ordering::Relaxed); } else { GTT_USED.fetch_add(size, Ordering::Relaxed); }
+        let obj = st.next_obj;
+        st.next_obj += 1;
+        st.bos.insert(obj, Bo { phys, order, size, handles: 1, exports: 0, create: c, in_vram, tiling_flags: 0, meta_size: 0, meta: [0; 64], dead: false });
+        let o = st.known(open_id)?;
+        let h = alloc_handle(o);
+        o.handles.insert(h, obj);
+        Ok((phys, h))
+    });
+    crate::kenv::sched::ksync::must_finish_end();
+    let (phys, h) = r?;
     write_user::<u32>(a, h)?;
     write_user::<u32>(a + 4, 0)?;
     ulog!(2, "open {}: GEM_CREATE {} KiB domains {:#x} flags {:#x} -> handle {} ({}, phys {:#x})", open_id, size >> 10, c.domains, c.domain_flags,
@@ -747,7 +770,7 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
             let key = (c.ctx_id, ib.ip, ib.inst, ib.ring);
             let s = {
                 let mut st = STATE.lock();
-                let o = st.open(open_id)?;
+                let o = st.known(open_id)?;
                 let s = o.seq.entry(key).or_insert(0);
                 *s += 1;
                 let s = *s;
