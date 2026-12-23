@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi-noop"
+version = "0.1.0"
+
+[[package]]
 name = "adler"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -275,6 +279,7 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "abi-noop",
  "arch-aarch64",
  "arch-x86_64",
  "bitflags 2.11.1",
@@ -981,6 +986,7 @@ dependencies = [
 name = "net-server"
 version = "0.1.0"
 dependencies = [
+ "abi-noop",
  "drivers",
  "ipc",
  "mm",
@@ -1203,6 +1209,7 @@ dependencies = [
 name = "vfs-server"
 version = "0.1.0"
 dependencies = [
+ "abi-noop",
  "fscore",
  "ipc",
  "mm",

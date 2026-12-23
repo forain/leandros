@@ -155,9 +155,10 @@ fn victim_pending(me: Pid) -> bool {
         return false;
     }
     if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
-    if gone && age < 2 * GRACE_NS {
+    if (gone || p as Pid != me) && age < 2 * GRACE_NS {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
-        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64).
+        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64). A victim with many threads may
+        // need longer than the grace to get there: as long as memory comes back nobody else is judged.
         let free = mm::buddy::free_pages();
         if free > PROG_FREE.load(Ordering::Relaxed) {
             PROG_FREE.store(free, Ordering::Relaxed);

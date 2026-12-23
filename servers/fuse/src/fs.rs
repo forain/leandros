@@ -19,7 +19,7 @@ use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DE
 mod cache;
 use cache::Pc;
 use fscore::filemap::PageStore;
-use crate::transport::{FuseTransport, InitInfo};
+use crate::transport::{FuseTransport, InitInfo, Wait};
 
 pub const FUSE_MAGIC: u32 = 0x6573_5546;
 const MAX_NODES: usize = 1 << 18;
@@ -36,7 +36,9 @@ pub struct FuseCfg {
     pub owner: Option<(u32, u32)>,
 }
 
-struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64 }
+/// `busy`: requests that name the node and are not answered yet; it is not FORGOTten before the last of them. `gone`:
+/// [`FuseFs::evict`] wanted it away while it was busy, the last [`Pin`] does it.
+struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64, busy: u32, gone: bool }
 #[derive(Clone, Copy)]
 struct Hd { uid: u32, gid: u32, pid: u32, dir: bool, noop: bool, oflags: u32, wr: bool, since: u32 }
 struct St {
@@ -60,10 +62,25 @@ pub struct FuseFs {
     pub(crate) sv: kenv::ServeBind,
     pub ctr: Counters,
     pc: Pc,
-    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE are not asked again.
-    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool,
+    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE / FALLOCATE / RENAME2 are not asked again.
+    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool, no_falloc: AtomicBool, no_rename2: AtomicBool, no_flush: AtomicBool,
     /// Bumped by FUSE_NOTIFY_POLL (the poll edge counter).
     poll_gen: AtomicU64,
+}
+
+/// A node a request names, held until the answer is there (see [`Node`]).
+struct Pin<'a> { fs: &'a FuseFs, id: u64 }
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        let v = {
+            let mut s = self.fs.st.lock();
+            let Some(n) = s.nodes.get_mut(&self.id) else { return };
+            n.busy -= 1;
+            if n.busy != 0 || !n.gone || s.handles.range((self.id, 0)..=(self.id, u64::MAX)).next().is_some() { return; }
+            s.nodes.remove(&self.id).map(|n| (self.id, n.nlookup))
+        };
+        if let Some(x) = v { self.fs.pc_forget(Ino(self.id)); self.fs.forget(alloc::vec![x]); }
+    }
 }
 
 fn eno(e: i32) -> Errno { Errno(if e < 0 { -e } else { e }) }
@@ -95,10 +112,10 @@ fn attr_of(b: &[u8], gen: u64) -> R<Attr> {
 impl FuseFs {
     pub fn new(tr: Arc<dyn FuseTransport>, cfg: FuseCfg) -> FuseFs {
         let mut nodes = BTreeMap::new();
-        nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
+        nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0, busy: 0, gone: false });
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
-            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
+            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), no_flush: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -114,9 +131,125 @@ impl FuseFs {
     }
     fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid } }
 
+    /// Hold node `id` for a request that names it; ESTALE when the daemon was already told to forget it.
+    fn pin(&self, id: u64) -> R<Pin<'_>> {
+        let mut s = self.st.lock();
+        let tick = s.clock;
+        let n = s.nodes.get_mut(&id).ok_or(ESTALE)?;
+        n.busy += 1;
+        n.tick = tick;
+        Ok(Pin { fs: self, id })
+    }
+
+    /// One request and its answer. The node stays known to the daemon until then.
     fn call(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
-        let u = self.tr.push(op, nodeid, cr, parts).map_err(eno)?;
-        self.tr.wait(u, cr).map_err(eno)
+        // The last requests of a handle reach the daemon also when the caller is being killed.
+        let last = matches!(op, FLUSH | RELEASE | RELEASEDIR);
+        self.request(op, nodeid, None, cr, parts, &Wait { keep: last, ..Wait::default() })
+    }
+
+    /// [`call`](Self::call) of a request whose body names the node `other`.
+    fn call2(&self, op: u32, nodeid: u64, other: Ino, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
+        self.request(op, nodeid, Some(other.0), cr, parts, &Wait::default())
+    }
+
+    /// Both nodes stay held until the daemon has answered, whatever becomes of the caller (`MustFinish`), also when the caller stops waiting before that (`answered`).
+    fn request(&self, op: u32, nodeid: u64, other: Option<u64>, cr: &Cr, parts: &[&[u8]], how: &Wait) -> R<Vec<u8>> {
+        let _stay = kenv::MustFinish::new();
+        // Requests on an open handle go out in any case: the handle holds the node, or did until now.
+        let a = match self.pin(nodeid) { Ok(p) => Some(p), Err(_) if matches!(op, FLUSH | RELEASE | RELEASEDIR | WRITE) => None, Err(e) => return Err(e) };
+        let b = match other { Some(o) => Some(self.pin(o)?), None => None };
+        let id = |p: &Option<Pin<'_>>| p.as_ref().map_or(0, |p| p.id);
+        let u = crate::message(op, nodeid, cr, parts).and_then(|m| self.tr.push(m, [id(&a), id(&b)], how)).map_err(eno)?;
+        self.tr.wait(u, how).map_err(|f| {
+            // The transport has them now.
+            if f.left { core::mem::forget((a, b)); }
+            eno(f.err)
+        })
+    }
+
+    /// The daemon answered a request whose caller was gone, or never will: `nodes` are no longer held for it.
+    /// Runs in the daemon's own write, so nothing here may wait for the daemon: a node with pages that still have to go to
+    /// it stays, until the next `drop_caches` or umount.
+    /// `res`: the answer's body.
+    pub(crate) fn answered(&self, op: u32, nodes: [u64; 2], unique: u64, res: Result<&[u8], i32>) {
+        // (a WRITE: how much was written)
+        self.late_done(unique, res.map(|b| if b.len() >= 4 { u32_at(b, 0) } else { 0 }));
+        // Before the nodes are let go: a handle goes back while its node is still held.
+        if let Ok(b) = res { self.undo(op, nodes[0], b); }
+        for id in nodes {
+            if id == 0 { continue; }
+            let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id));
+            let v = {
+                let mut s = self.st.lock();
+                let Some(n) = s.nodes.get_mut(&id) else { continue };
+                n.busy -= 1;
+                if n.busy != 0 || !n.gone { continue; }
+                if key.map_or(false, |k| kenv::KSTORE.dirty_in(k, k) != 0) { n.gone = false; continue; }
+                if s.handles.range((id, 0)..=(id, u64::MAX)).next().is_some() { continue; }
+                s.nodes.remove(&id).map(|n| (id, n.nlookup))
+            };
+            if let Some(k) = key { self.pc_forget_idle(Ino(id), k); }
+            if let Some(x) = v { self.forget(alloc::vec![x]); }
+        }
+        self.finish_closing();
+    }
+
+    /// Nobody takes the answer `r` to request `op` on `node` any more. What the daemon handed out with it goes back: the open
+    /// handle, and one lookup for each node it named.
+    fn undo(&self, op: u32, node: u64, r: &[u8]) {
+        let cr = Cr { uid: 0, gid: 0, pid: 0 };
+        let release = |pin: Option<Pin<'_>>, op: u32, id: u64, fh: u64| {
+            let mut b = [0u8; 24];
+            p64(&mut b, 0, fh);
+            let _ = self.send_held(pin, op, id, &cr, &[&b]);
+        };
+        match op {
+            OPEN | OPENDIR if r.len() >= 16 => release(self.pin(node).ok(), if op == OPENDIR { RELEASEDIR } else { RELEASE }, node, u64_at(r, 0)),
+            CREATE if r.len() >= ENTRY_SZ + 16 && u64_at(r, 0) > 1 => {
+                let id = u64_at(r, 0);
+                // FORGET follows the answer to RELEASE: the node is held until then, and goes if nobody else looked it up.
+                {
+                    let mut s = self.st.lock();
+                    s.clock += 1;
+                    let tick = s.clock;
+                    let n = s.nodes.entry(id).or_insert(Node { nlookup: 0, kind: S_IFREG, gen: u64_at(r, 8), tick, busy: 0, gone: true });
+                    n.nlookup += 1;
+                    n.busy += 1;
+                }
+                self.ctr.lookups.fetch_add(1, Relaxed);
+                release(Some(Pin { fs: self, id }), RELEASE, id, u64_at(r, ENTRY_SZ));
+            }
+            LOOKUP | MKDIR | MKNOD | SYMLINK | LINK if r.len() >= ENTRY_SZ && u64_at(r, 0) > 1 => {
+                self.ctr.lookups.fetch_add(1, Relaxed);
+                self.forget(alloc::vec![(u64_at(r, 0), 1)]);
+            }
+            READDIRPLUS => {
+                let (mut v, mut o) = (Vec::new(), 0usize);
+                while o + ENTRY_SZ + 24 <= r.len() {
+                    let (id, nl) = (u64_at(r, o), u32_at(r, o + ENTRY_SZ + 16) as usize);
+                    let Some(name) = r.get(o + ENTRY_SZ + 24..o + ENTRY_SZ + 24 + nl) else { break };
+                    if nl == 0 { break; }
+                    if id > 1 && name != b"." && name != b".." { v.push((id, 1)); }
+                    o += ENTRY_SZ + ((24 + nl + 7) & !7);
+                }
+                self.ctr.lookups.fetch_add(v.len() as u64, Relaxed);
+                self.forget(v);
+            }
+            _ => {}
+        }
+    }
+
+    /// [`call`](Self::call) that nobody waits for.
+    pub(super) fn send(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<()> {
+        self.send_held(self.pin(nodeid).ok(), op, nodeid, cr, parts)
+    }
+    /// [`send`](Self::send) of a request about the node `p` holds, if it is known.
+    fn send_held(&self, p: Option<Pin<'_>>, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<()> {
+        let m = crate::message(op, nodeid, cr, parts).map_err(eno)?;
+        self.tr.push(m, [p.as_ref().map_or(0, |p| p.id), 0], &Wait { nowait: true, ..Wait::default() }).map_err(eno)?;
+        core::mem::forget(p); // until `answered`
+        Ok(())
     }
 
     fn known(&self, ino: Ino) -> R<()> {
@@ -139,25 +272,26 @@ impl FuseFs {
                 Some(n) => {
                     n.tick = tick;
                     n.nlookup += 1;
+                    n.gone = false;
                     if n.kind != kind { n.kind = kind; n.gen = gen; changed = true; bad = true; }
                     else if n.gen != gen { n.gen = gen; changed = true; }
                 }
-                None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen, tick }); }
+                None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen, tick, busy: 0, gone: false }); }
             }
         }
         if changed { self.sv.bump_ns_gen(); }
         if bad { Err(EIO) } else { Ok(()) }
     }
 
-    /// Over `MAX_NODES`: FORGET the least recently answered half (never the root, `keep`, or a node
-    /// held by an open handle) and drop the generic caches that may still name them. Not a full
+    /// Over `MAX_NODES`: FORGET the least recently used half (never the root, `keep`, or a node held by an open
+    /// handle or a request in flight) and drop the generic caches that may still name them. Not a full
     /// `drop_caches` on every lookup.
     fn trim(&self, keep: Ino) {
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             if s.nodes.len() <= MAX_NODES { return; }
             let open: alloc::collections::BTreeSet<u64> = s.handles.keys().map(|k| k.0).collect();
-            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).map(|(id, n)| (n.tick, *id)).collect();
+            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)).collect();
             c.sort_unstable();
             c.truncate(s.nodes.len() - MAX_NODES / 2);
             c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
@@ -191,6 +325,8 @@ impl FuseFs {
             // The server counted this lookup: give it back at once (the node is not entered in the table).
             Err(e) => { self.ctr.lookups.fetch_add(1, Relaxed); self.forget(alloc::vec![(id, 1)]); return Err(e); }
         };
+        // The root is nobody's entry (Linux `invalid_nodeid`); it is never FORGOTten either.
+        if id == 1 { return Err(EIO); }
         self.account(id, attr.kind(), gen)?;
         let mut attr = attr;
         self.overlay(id, &mut attr);
@@ -271,20 +407,29 @@ impl FuseFs {
         }
     }
 
-    pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr) -> R<Vec<u8>> {
+    /// GETATTR for a page fault: a signal goes unmentioned (see [`Wait::quiet`]).
+    fn getattr_quiet(&self, ino: Ino) -> R<Attr> {
+        let r = self.request(GETATTR, ino.0, None, &Self::cr(&Self::cx_now()), &[&[0u8; 16]], &Wait { quiet: true, ..Wait::default() })?;
+        self.attr_out(ino, &r).map(|x| x.0)
+    }
+
+    /// `fill`: for the page cache.
+    pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr, fill: bool) -> R<Vec<u8>> {
+        // Pages that were dropped from the cache while the daemon still has their WRITE.
+        self.late_wait(ino, off, off.saturating_add(n as u64), &kenv::fatal)?;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh.0); p64(&mut ri, 8, off); p32(&mut ri, 16, n as u32);
-        let r = self.call(READ, ino.0, cr, &[&ri])?;
+        let r = self.request(READ, ino.0, None, cr, &[&ri], &Wait { quiet: fill, ..Wait::default() })?;
         if r.len() > n { return Err(EIO); }
         Ok(r)
     }
     pub(crate) fn max_io(&self) -> usize { (self.init().max_write as usize).clamp(4096, 1 << 20) }
-    /// One WRITE request (`write_flags`: FUSE_WRITE_CACHE for writeback; `deadline` monotonic ns or 0).
-    pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], wflags: u32, cr: &Cr, deadline: u64) -> R<usize> {
+    /// One WRITE request of a write(2).
+    pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr) -> R<usize> {
+        self.late_wait(ino, off, off.saturating_add(data.len() as u64), &kenv::fatal)?;
         let mut wi = [0u8; 40];
-        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, wflags);
-        let u = self.tr.push(WRITE, ino.0, cr, &[&wi, data]).map_err(eno)?;
-        let r = if wflags & cache::WRITE_CACHE != 0 { self.tr.wait_uninterruptible(u, cr, deadline) } else { self.tr.wait_until(u, cr, deadline) }.map_err(eno)?;
+        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32);
+        let r = self.call(WRITE, ino.0, cr, &[&wi, data])?;
         let w = u32_at(&r, 0) as usize;
         if r.len() < 8 || w > data.len() { return Err(EIO); }
         Ok(w)
@@ -309,7 +454,10 @@ impl SuperOps for FuseFs {
             frsize: u32_at(&r, 40).max(512), flags: 0,
         })
     }
-    fn sync_fs(&self, _wait: bool) -> R<()> { self.flush_all(); Ok(()) }
+    /// `wait`: until the daemon has everything; the first error, EINTR when the caller is killed. Else only send what it has
+    /// room for: EAGAIN while something is left or not answered.
+    fn sync_fs(&self, wait: bool) -> R<()> { self.flush_all(wait) }
+    fn umount_begin(&self) { self.tr.abort() }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.known(ino)?;
         let a = self.getattr(ino)?;
@@ -320,14 +468,13 @@ impl SuperOps for FuseFs {
     fn has_ioctl(&self) -> bool { true }
     fn atomic_trunc(&self) -> bool { self.init().flags & F_ATOMIC_O_TRUNC != 0 }
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
-    /// about (except the root and nodes held by open handles) is FORGOTten with its exact count.
+    /// about (except the root and nodes held by open handles or a request in flight) is FORGOTten with its exact count.
     fn drop_caches(&self, _level: u32) {
         self.pc_drop_caches();
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();
-            let keep = |id: &u64| *id == 1 || open.contains(id);
-            let ids: Vec<u64> = s.nodes.keys().copied().filter(|id| !keep(id)).collect();
+            let ids: Vec<u64> = s.nodes.iter().filter(|(id, n)| **id != 1 && n.busy == 0 && !open.contains(id)).map(|(id, _)| *id).collect();
             ids.into_iter().filter_map(|id| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
         };
         self.forget(v);
@@ -339,11 +486,15 @@ impl SuperOps for FuseFs {
     }
     /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
     #[cfg(feature = "module")]
-    fn shutdown(&self) { self.drop_caches(2); self.tr.destroy(); }
+    fn shutdown(&self) { let _ = self.flush_all(true); self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();
-            if ino.0 == 1 || s.handles.keys().any(|k| k.0 == ino.0) { return; }
+            if ino.0 == 1 { return; }
+            let open = s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some();
+            // Only written pages keep it open: it goes with the answer of its RELEASE.
+            if open && !self.is_closing(ino) { return; }
+            if let Some(n) = s.nodes.get_mut(&ino.0) { if n.busy != 0 || open { n.gone = true; return; } }
             s.nodes.remove(&ino.0).map(|n| (ino.0, n.nlookup))
         };
         if let Some(x) = v { self.pc_forget(ino); self.forget(alloc::vec![x]); }
@@ -355,6 +506,7 @@ impl InodeOps for FuseFs {
         match self.lookup2(dir, name, cx)? { Lookup::Pos(e) => Ok(e), Lookup::Neg(_) => Err(ENOENT) }
     }
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         self.trim(dir);
@@ -362,7 +514,11 @@ impl InodeOps for FuseFs {
             // An ENOENT error carries no timeout: not cached (Linux revalidates it every time).
             Err(e) if e == ENOENT => Ok(Lookup::Neg(Some(0))),
             Err(e) => Err(e),
-            Ok(r) => self.entry(&r, true),
+            Ok(r) => match self.entry(&r, true)? {
+                // A directory that is its own child (Linux: `d_splice_alias` answers ELOOP).
+                Lookup::Pos(e) if e.ino == dir => Err(Errno(40)),
+                l => Ok(l),
+            },
         }
     }
     fn getattr(&self, ino: Ino) -> R<Attr> { self.getattr_ttl(ino).map(|x| x.0) }
@@ -383,6 +539,7 @@ impl InodeOps for FuseFs {
     fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr_x(ino, Some(fh), sa, cx) }
 
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         let cx = Self::cx_now();
         let cr = Self::cr(&cx);
@@ -401,11 +558,14 @@ impl InodeOps for FuseFs {
         Ok(())
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         let cr = Self::cr(cx);
         let (perm, umask) = (mode & 0o7777, (mode >> 16) & 0o777);
         let pm = perm & !umask;
+        let want = match n { NewNode::Dir => S_IFDIR, NewNode::Symlink(_) => S_IFLNK, NewNode::Reg => S_IFREG, NewNode::Chr(_) => S_IFCHR, NewNode::Blk(_) => S_IFBLK,
+                             NewNode::Fifo => S_IFIFO, NewNode::Sock => S_IFSOCK, NewNode::Whiteout | NewNode::Tmpfile => return Err(EOPNOTSUPP) };
         let ent = match n {
             NewNode::Dir => {
                 let mut h = [0u8; 8];
@@ -431,9 +591,12 @@ impl InodeOps for FuseFs {
             NewNode::Sock => self.mknod(dir, name, S_IFSOCK | pm, 0, umask, &cr)?,
             NewNode::Whiteout | NewNode::Tmpfile => return Err(EOPNOTSUPP),
         };
+        // Something else than what was asked for (Linux `create_new_entry`).
+        if ent.attr.kind() != want { return Err(EIO); }
         Ok(ent)
     }
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         let cr = Self::cr(cx);
@@ -447,18 +610,18 @@ impl InodeOps for FuseFs {
             Ok(r) => {
                 if r.len() < ENTRY_SZ + 16 { return Err(EIO); }
                 let (fh, fl) = (u64_at(&r, ENTRY_SZ), u32_at(&r, ENTRY_SZ + 8));
-                let e = match self.entry_pos(&r) {
-                    Ok(e) => e,
-                    Err(er) => {
-                        // The server opened a handle for an entry we refuse: give it back.
-                        let mut b = [0u8; 24];
-                        p64(&mut b, 0, fh);
-                        if u64_at(&r, 0) != 0 { let _ = self.call(RELEASE, u64_at(&r, 0), &cr, &[&b]); }
-                        return Err(er);
-                    }
-                };
-                // The handle belongs to this open: returned directly, never parked by node id.
-                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(e.ino).err.sample() });
+                let id = Ino(u64_at(&r, 0));
+                if id.0 <= 1 || !matches!(attr_of(&r[40..ENTRY_SZ], 0), Ok(a) if a.kind() == S_IFREG) {
+                    // The server opened a handle for an entry we refuse: give it back, before a FORGET of the node.
+                    let mut b = [0u8; 24];
+                    p64(&mut b, 0, fh);
+                    if id.0 != 0 { let _ = self.send(RELEASE, id.0, &cr, &[&b]); }
+                    return self.entry_pos(&r).and(Err(EIO));
+                }
+                // The handle belongs to this open: returned directly, never parked by node id. It is in the table before the
+                // node is, so that no `drop_caches` finds the node without it.
+                self.st.lock().handles.entry((id.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(id).err.sample() });
+                let e = match self.entry_pos(&r) { Ok(e) => e, Err(er) => { self.release_now(id, Fh(fh)); return Err(er); } };
                 if fl & 3 == 0 { self.pc_drop_all(e.ino); }
                 Ok((e, Some((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))))
             }
@@ -481,9 +644,10 @@ impl InodeOps for FuseFs {
         }
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        let _stay = kenv::MustFinish::new();
         self.known(ino)?; self.known(dir)?;
         if !valid_name(name) { return Err(EINVAL); }
-        let r = self.call(LINK, dir.0, &Self::cr(cx), &[&ino.0.to_le_bytes(), &nul(name)])?;
+        let r = self.call2(LINK, dir.0, ino, &Self::cr(cx), &[&ino.0.to_le_bytes(), &nul(name)])?;
         self.entry_pos(&r)
     }
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
@@ -496,11 +660,15 @@ impl InodeOps for FuseFs {
         if !valid_name(on) || !valid_name(nn) { return Err(EINVAL); }
         let cr = Self::cr(cx);
         if f.0 == 0 {
-            self.call(RENAME, od.0, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
+            self.call2(RENAME, od.0, nd, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
         } else {
+            if self.no_rename2.load(Relaxed) { return Err(EINVAL); }
             let mut h = [0u8; 16];
             p64(&mut h, 0, nd.0); p32(&mut h, 8, f.0);
-            self.call(RENAME2, od.0, &cr, &[&h, &nul(on), &nul(nn)]).map(|_| ())
+            match self.call2(RENAME2, od.0, nd, &cr, &[&h, &nul(on), &nul(nn)]) {
+                Err(e) if e == ENOSYS => { self.no_rename2.store(true, Relaxed); Err(EINVAL) }
+                r => r.map(|_| ()),
+            }
         }
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
@@ -529,7 +697,8 @@ impl InodeOps for FuseFs {
             Err(e) if e == ENOSYS => return Ok(()),
             x => x?,
         };
-        if r.len() > 1 << 16 || (!r.is_empty() && r.last() != Some(&0)) { return Err(EIO); }
+        // Names, each ended by a NUL, none empty (Linux `fuse_verify_xattr_list`).
+        if r.len() > 1 << 16 || (!r.is_empty() && (r[0] == 0 || r.last() != Some(&0) || r.windows(2).any(|w| w == [0, 0]))) { return Err(EIO); }
         out.extend_from_slice(&r);
         Ok(())
     }
@@ -559,14 +728,17 @@ impl FuseFs {
 
     /// OPEN / OPENDIR; `dir` forces OPENDIR (internal readdir handle).
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
+        let _stay = kenv::MustFinish::new();
         self.known(ino)?;
+        // Until the handle is in the table, which holds the node from then on: `drop_caches` may come between the answer and that.
+        let _pin = self.pin(ino.0)?;
         let isdir = dir || self.is_dir(ino);
         let atomic = !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0;
         // The OPEN truncates in the daemon: with a writeback cache, whose size the kernel keeps, writers wait until it is
         // done, as for a truncate (see `setattr_x`). Only then, as on Linux: a daemon may write the same file while it answers.
         let mut _g = if atomic && self.wb_on() { Some(self.gate(ino)?) } else { None };
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
-        if !isdir && flags & O_TRUNC != 0 { let _ = self.flush_inode(ino, None); }
+        if !isdir && flags & O_TRUNC != 0 { self.flush_first(ino)?; }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };
@@ -597,8 +769,22 @@ impl FuseFs {
     }
 
     fn do_release(&self, ino: Ino, fh: Fh, _cx: &Cx) {
-        // Dirty pages go to the daemon while a writable handle (their credentials) still exists.
-        if let Some(h) = self.hd_of(ino, fh) { if !h.dir && !h.noop { let _ = self.flush_inode(ino, Some(fh)); } }
+        let _stay = kenv::MustFinish::new();
+        // Written pages go to the daemon with a writable handle and its credentials. close(2) waited for them; what is left
+        // (the process was killed, or this was a mapping's handle) keeps the handle until the daemon has it.
+        if let Some(h) = self.hd_of(ino, fh) {
+            if h.wr && !h.dir && !h.noop {
+                let _ = self.flush_inode_all(ino, None, false);
+                if self.close_later(ino, fh) { return; }
+            }
+        }
+        self.release_now(ino, fh);
+    }
+
+    /// The handle goes. Nobody waits for the answer, as on Linux.
+    pub(super) fn release_now(&self, ino: Ino, fh: Fh) {
+        // The handle held the node; from here on this does, until RELEASE is answered.
+        let pin = self.pin(ino.0).ok();
         let hd = {
             let mut s = self.st.lock();
             let k = (ino.0, fh.0);
@@ -612,11 +798,11 @@ impl FuseFs {
         let cr = Cr { uid: h.uid, gid: h.gid, pid: h.pid };
         let mut b = [0u8; 24];
         p64(&mut b, 0, fh.0);
-        if !h.dir { let _ = self.call(FLUSH, ino.0, &cr, &[&b]); }
-        let _ = self.call(if h.dir { RELEASEDIR } else { RELEASE }, ino.0, &cr, &[&b]);
+        let _ = self.send_held(pin, if h.dir { RELEASEDIR } else { RELEASE }, ino.0, &cr, &[&b]);
     }
 
     fn readdir_at(&self, dir: Ino, fh: u64, cookie: u64, cr: &Cr, sink: &mut dyn DirSink) -> R<()> {
+        let _stay = kenv::MustFinish::new();
         let plus = self.cfg.readdirplus && self.init().flags & F_DO_READDIRPLUS != 0;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh); p64(&mut ri, 8, cookie); p32(&mut ri, 16, 65536);
@@ -640,7 +826,7 @@ impl FuseFs {
             let mut ent = None;
             if plus {
                 let id = u64_at(&r, o);
-                if id != 0 && !dot {
+                if id > 1 && !dot { // (the root as an entry: listed, nothing cached)
                     match self.entry(&r[o..o + ENTRY_SZ], false) { Ok(Lookup::Pos(e)) => ent = Some(e), _ => { err = Some(EIO); break; } }
                 }
             }
@@ -671,9 +857,21 @@ fn open_flags(fl: u32, dio_mmap: bool) -> OpenFlags {
 impl FileOps for FuseFs {
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.do_open(ino, flags, cx, false) }
     fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
-        match self.hd_of(ino, fh) { Some(h) if !h.dir && !h.noop => self.flush_inode(ino, Some(fh)), _ => Ok(()) }
+        let Some(h) = self.hd_of(ino, fh).filter(|h| !h.dir && !h.noop) else { return Ok(()) };
+        self.flush_inode(ino, Some(fh))?;
+        if self.no_flush.load(Relaxed) { return Ok(()); }
+        let cr = Cr { uid: h.uid, gid: h.gid, pid: h.pid };
+        let mut b = [0u8; 24];
+        p64(&mut b, 0, fh.0);
+        // Nobody reads the result of a close at the end of a process, and the daemon may be that process.
+        if kenv::fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
+        match self.call(FLUSH, ino.0, &cr, &[&b]) {
+            Err(e) if e == ENOSYS => { self.no_flush.store(true, Relaxed); Ok(()) }
+            r => r.map(|_| ()),
+        }
     }
-    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode(ino, None); }
+    /// msync(MS_ASYNC): it only starts.
+    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode_all(ino, None, false); }
     fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh, &Self::cx_now()) }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         self.known(ino)?;
@@ -693,13 +891,22 @@ impl FileOps for FuseFs {
         self.fallocate_fh(ino, fh, mode, off, len, &Self::cx_now())
     }
     fn fallocate_fh(&self, ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
+        const KEEP_SIZE: u32 = 1;
+        const PUNCH_HOLE: u32 = 2;
+        const ZERO_RANGE: u32 = 0x10;
         self.known(ino)?;
+        // Linux fuse_file_fallocate: the modes that move data (COLLAPSE_RANGE, INSERT_RANGE) never reach the daemon.
+        if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 || self.no_falloc.load(Relaxed) { return Err(EOPNOTSUPP); }
         let mut b = [0u8; 32];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p64(&mut b, 16, len); p32(&mut b, 24, mode);
-        let _ = self.flush_inode(ino, None);
-        self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b])?;
-        // Hole punch / zero / collapse / insert change data under the cache; a size extension changes attributes.
-        if mode & (2 | 8 | 0x10 | 0x20) != 0 { self.pc_drop_all(ino); }
+        self.flush_first(ino)?;
+        if let Err(e) = self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b]) {
+            if e != ENOSYS { return Err(e); }
+            self.no_falloc.store(true, Relaxed);
+            return Err(EOPNOTSUPP);
+        }
+        // Hole punch and zero range change data under the cache; a size extension changes attributes.
+        if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { self.pc_hole(ino, off, len); }
         self.sv.drop_inode(ino.0);
         Ok(())
     }
@@ -735,6 +942,9 @@ impl FileOps for FuseFs {
         match self.call(IOCTL, ino.0, &cr, &[&b]) {
             Ok(r) => {
                 if r.len() < 16 { return Err(EIO); }
+                // FUSE_IOCTL_RETRY (the daemon wants other memory of the caller) is for unrestricted ioctls, which only a
+                // character device in user space (CUSE) has; on a file it is an error (Linux `fuse_do_ioctl`).
+                if u32_at(&r, 4) & 4 != 0 { return Err(EIO); }
                 let res = u32_at(&r, 0) as i32;
                 let out = &r[16..];
                 let n = out.len().min(out_sz);
@@ -749,12 +959,12 @@ impl FileOps for FuseFs {
         if self.no_copy.load(Relaxed) { return Err(EOPNOTSUPP); }
         self.known(s)?; self.known(d)?;
         if self.cfg.rdonly { return Err(EROFS); }
-        let _ = self.flush_inode(s, None);
-        let _ = self.flush_inode(d, None);
+        self.flush_first(s)?;
+        self.flush_first(d)?;
         let len = len.min(u32::MAX as u64 & !0xfff);
         let mut b = [0u8; 56];
         p64(&mut b, 0, sfh.0); p64(&mut b, 8, so); p64(&mut b, 16, d.0); p64(&mut b, 24, dfh.0); p64(&mut b, 32, doff); p64(&mut b, 40, len);
-        match self.call(COPY_FILE_RANGE, s.0, &Self::cr(cx), &[&b]) {
+        match self.call2(COPY_FILE_RANGE, s.0, d, &Self::cr(cx), &[&b]) {
             Ok(r) if r.len() >= 4 => {
                 let n = u32_at(&r, 0) as u64;
                 if n > len { return Err(EIO); }
@@ -768,32 +978,16 @@ impl FileOps for FuseFs {
         }
     }
     fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> { self.lseek_dh(ino, fh, off, whence, size, cx) }
-    fn read_file(&self, ino: Ino, fh: Fh, mut off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         let len = len.min(1 << 20);
         if let Some(r) = self.cached_read(ino, fh, off, dst, len, cx) { return r; }
-        // A DIRECT_IO read of a file that may be shared-mapped sees the mapping's stores (Linux:
-        // filemap_write_and_wait_range before a direct read).
-        if self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0 && self.hd_of(ino, fh).map_or(false, |h| h.oflags & 1 != 0) {
-            self.flush_inode(ino, None)?;
-        }
-        let cr = Self::cr(cx);
-        let mut done = 0usize;
-        while done < len {
-            let n = (len - done).min(self.max_io());
-            let r = match self.rd(ino, fh, off, n, &cr) { Ok(r) => r, Err(e) => { if done > 0 { break; } return Err(e); } };
-            if !r.is_empty() && unsafe { kenv::copy_raw(dst.add(done), r.as_ptr(), r.len()) } != 0 {
-                return if done > 0 { Ok(done) } else { Err(EFAULT) };
-            }
-            done += r.len(); off += r.len() as u64;
-            if r.len() < n { break; }
-        }
-        Ok(done)
+        self.read_direct(ino, fh, off, dst, len, cx, false)
     }
     fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         if let Some(r) = self.cached_read_x(ino, fh, off, dst, len.min(1 << 20), cx, true) { return r; }
-        self.read_file(ino, fh, off, dst, len, cx)
+        self.read_direct(ino, fh, off, dst, len, cx, true)
     }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
@@ -811,13 +1005,35 @@ impl FileOps for FuseFs {
 }
 
 impl FuseFs {
+    /// A read past the page cache; `fault`: for a page fault.
+    fn read_direct(&self, ino: Ino, fh: Fh, mut off: u64, dst: *mut u8, len: usize, cx: &Cx, fault: bool) -> R<usize> {
+        let len = len.min(1 << 20);
+        // A DIRECT_IO read of a file that may be shared-mapped sees the mapping's stores (Linux:
+        // filemap_write_and_wait_range before a direct read).
+        if self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0 && self.hd_of(ino, fh).map_or(false, |h| h.oflags & 1 != 0) {
+            self.flush_inode(ino, None)?;
+        }
+        let cr = Self::cr(cx);
+        let mut done = 0usize;
+        while done < len {
+            let n = (len - done).min(self.max_io());
+            let r = match self.rd(ino, fh, off, n, &cr, fault) { Ok(r) => r, Err(e) => { if done > 0 { break; } return Err(e); } };
+            if !r.is_empty() && unsafe { kenv::copy_raw(dst.add(done), r.as_ptr(), r.len()) } != 0 {
+                return if done > 0 { Ok(done) } else { Err(EFAULT) };
+            }
+            done += r.len(); off += r.len() as u64;
+            if r.len() < n { break; }
+        }
+        Ok(done)
+    }
     fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        let _stay = kenv::MustFinish::new();
         self.known(ino)?;
         // A size change and the cache's truncate are one step for every writer that can extend the file (Linux: i_rwsem).
         // Without that a write that began before the truncate gave the file its old size back, and the truncate's walk
         // could drop a page that a mapping had dirtied after the file grew again.
         let _g = if sa.mask & sa::SIZE != 0 { Some(self.gate(ino)?) } else { None };
-        let _ = self.flush_inode(ino, None);
+        self.flush_first(ino)?;
         let mut b = [0u8; 88];
         let mut v = 0u32;
         if let Some(h) = fh { v |= 64; p64(&mut b, 8, h.0); }
@@ -842,7 +1058,7 @@ impl FuseFs {
     /// else straight to the daemon (DIRECT_IO; the cached range is dropped).
     fn write_at(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx, size: u64) -> R<usize> {
         if let Some(r) = self.cached_write(ino, fh, off, src, len, cx, size) { return r; }
-        let _ = self.flush_inode(ino, None);
+        self.flush_first(ino)?;
         let cr = Self::cr(cx);
         let start = off;
         let mut done = 0usize;
@@ -853,7 +1069,7 @@ impl FuseFs {
                 if done > 0 { break; }
                 return Err(EFAULT);
             }
-            let w = match self.wr(ino, fh, off, &data, 0, &cr, 0) { Ok(w) => w, Err(e) => { if done > 0 { break; } return Err(e); } };
+            let w = match self.wr(ino, fh, off, &data, &cr) { Ok(w) => w, Err(e) => { if done > 0 { break; } return Err(e); } };
             done += w; off += w as u64;
             if w < n { break; }
         }

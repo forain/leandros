@@ -759,12 +759,13 @@ pub(super) struct FlipRegs {
 #[derive(Clone, Copy)]
 pub(super) struct FbInfo { pub phys: u64, pub pitch: u32, pub offset: u32, pub width: u32, pub height: u32, pub tiled: bool, pub tiling: hw::Tiling }
 
-/// (phys of byte 0 of the framebuffer, pitch, width, height) of a backend
-/// framebuffer (the cursor's image source).
-pub(super) fn fb_info(token: u32) -> Option<FbInfo> {
+/// A backend framebuffer to read from (the cursor's image source): phys of
+/// its byte 0, pitch, size, and a reference that keeps the pages meanwhile.
+pub(super) fn fb_hold(token: u32) -> Option<(FbInfo, uapi::BoHold)> {
     let slot = token.wrapping_sub(1) as usize;
     let fb = FBS.lock().get(slot).copied().flatten()?;
-    Some(FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height, tiled: fb.tiled, tiling: fb.tiling })
+    let hold = uapi::BoHold::of_obj(fb.obj)?;
+    Some((FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height, tiled: fb.tiled, tiling: fb.tiling }, hold))
 }
 
 /// Validate a flip of `token` from (src_x, src_y) and compute its registers.

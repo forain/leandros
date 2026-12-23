@@ -115,7 +115,9 @@ Open flags: a `FOPEN_DIRECT_IO` file is `ENODEV` for `MAP_SHARED` (Linux: only w
 `OpenFlags::DIO_MMAP` is set on such files and they map through the page cache like any other) and a `MAP_PRIVATE` map of a
 DIRECT_IO file without it stays the eager copy (its reads bypass the cache). msync(MS_ASYNC) writes the dirty mapped pages back
 (`fast::flush_file`, no FUSE_FSYNC). `keep_cache`: an open without it drops the cached pages first (dirty ones written), which now also unmaps them, so the
-second opener sees the first mapper's stores. Executables on FUSE are still not demand-paged (`can_exec` false).
+second opener sees the first mapper's stores. Executables are demand-paged like a private mapping: the image keeps the handle that exec
+opened (`mmap_file_adopt`), the dynamic loader one of its own. Only a DIRECT_IO file without `FUSE_DIRECT_IO_ALLOW_MMAP` is
+still read whole at exec. A daemon that dies under a running program gives that program SIGBUS at its next fault, as on Linux.
 
 Read-only descriptors (every file system): a `MAP_SHARED` mapping of a descriptor opened `O_RDONLY` carries
 `mm::vmm::MAP_NOMAYWRITE` (Linux clears VM_MAYWRITE) and `mprotect(PROT_WRITE)` on it is `EACCES`; `MAP_PRIVATE` can still be made

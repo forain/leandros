@@ -685,9 +685,20 @@ struct TmpWrote {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn tmp_write_round(pid: u32, idx: usize, at: usize, share: Option<usize>, append: bool, fsize: u64,
-                   kill_setid: Option<&xattr::Cred>, buf: *const u8, count: usize) -> Result<TmpWrote, i64> {
-    let mut tmp = TMP_FILES.lock();
-    if let Some(c) = kill_setid { tmp_kill_setid(&mut tmp, idx, c); }
+                   buf: *const u8, count: usize) -> Result<TmpWrote, i64> {
+    // The set-ID bits are looked at in the hold that writes: one that a chmod sets in between is dropped too. The
+    // caller's credentials (RUN_QUEUE: not under the tmpfs locks) are fetched only for a file that has a bit to lose.
+    let mut kcred = None;
+    let mut tmp = loop {
+        let t = TMP_FILES.lock();
+        if kcred.is_some() || !tmp_has_setid(&t, idx) { break t; }
+        drop(t);
+        kcred = Some(cred_of(pid));
+    };
+    match &kcred {
+        Some(c) => tmp_kill_setid(&mut tmp, idx, c),
+        None => { let o = tmp_owner(&tmp, idx); tmp_kill_filecap(&mut tmp, o) }
+    }
     let mut vmos = TMP_VMOS.lock();
     // The starting offset is read under TMP_FILES and the shared one
     // advanced before it is released, so writers sharing a description
@@ -2414,7 +2425,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
     if dynamic_device_number(port, dev_id) == Some((NETCTL_MAJOR, NETCTL_MINOR)) {
         return Some(fd_poll_tag(&kind, netctl_wake_tag(open_id), None));
     }
-    let (revents, _, tag, dev_key) = poll_vnode_k(&kind, caller);
+    let (revents, _, tag, dev_key) = poll_vnode_k(&kind, caller, 0);
     dev_block_tag(revents, tag, write).map(|t| fd_poll_tag(&kind, t, dev_key))
 }
 
@@ -3214,7 +3225,7 @@ static FUSE_PC_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 fn fuse_pc_clear() { FUSE_PC_GEN.fetch_add(1, atomic::Ordering::Release); fuse_pc_clear_slots(); }
 fn fuse_pc_clear_slots() { for s in FUSE_PC.iter() { s.store(0, atomic::Ordering::Relaxed); } }
 fn fuse_port_slow(port: u32) -> bool {
-    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk"))
+    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk" || e.fstype.starts_with("fuseblk.")))
 }
 
 /// `copy_file_range(2)` between two files of one FUSE mount: the daemon copies (FUSE_COPY_FILE_RANGE). `None`: not applicable
@@ -5169,38 +5180,49 @@ impl TblSlot {
 
 /// Lock `pid`'s table into `slot` (reusing it if it already holds that
 /// table). None: the process has no table (or it exited).
-fn find_tbl<'a>(pid: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
-    let pid = tbl_key(pid);
-    if !slot.holds(pid) {
-        let t = table_ref(pid)?;
-        slot.lock(t);
-        if !slot.holds(pid) {
-            // A dead table: from a stale cache entry, or the process exited
-            // after the lookup. Ask the map once more.
-            slot.release();
-            let t = table_ref_uncached(pid)?;
-            slot.lock(t);
-            if !slot.holds(pid) { slot.release(); return None; }
-        }
+fn find_tbl<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
+    loop {
+        let pid = tbl_key(who);
+        let found = lock_tbl(pid, slot);
+        // The owner of a shared table may have left it to the others since the key was read, and have a new one under it.
+        if tbl_key(who) == pid { return if found { Some(slot.get()) } else { None }; }
+        slot.release();
     }
-    Some(slot.get())
+}
+
+/// Lock the table with the key `pid` into `slot`. false: there is none.
+fn lock_tbl(pid: u32, slot: &mut TblSlot) -> bool {
+    if slot.holds(pid) { return true; }
+    let Some(t) = table_ref(pid) else { return false };
+    slot.lock(t);
+    if slot.holds(pid) { return true; }
+    // A dead table: from a stale cache entry, or the process exited after the
+    // lookup. Ask the map once more.
+    slot.release();
+    let Some(t) = table_ref_uncached(pid) else { return false };
+    slot.lock(t);
+    if !slot.holds(pid) { slot.release(); return false; }
+    true
 }
 
 /// `find_tbl`, creating an empty table for a process that has none. A table
 /// whose process exited while this waited for its lock is dead; the retry
 /// then finds no table in the map and creates one, as the old global lock
 /// would have.
-fn get_or_create<'a>(pid: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
-    let pid = tbl_key(pid);
-    if find_tbl(pid, slot).is_some() { return Some(slot.get()); }
-    for _ in 0..4 {
-        if slot.holds(pid) { break; }
-        let t = table_ref_or_create(pid);
-        slot.lock(t);
-        if slot.holds(pid) { break; }
+fn get_or_create<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
+    loop {
+        let pid = tbl_key(who);
+        let mut found = lock_tbl(pid, slot);
+        for _ in 0..4 {
+            if found { break; }
+            let t = table_ref_or_create(pid);
+            slot.lock(t);
+            found = slot.holds(pid);
+            if !found { slot.release(); }
+        }
+        if tbl_key(who) == pid { return if found { Some(slot.get()) } else { None }; } // as in `find_tbl`
         slot.release();
     }
-    if slot.holds(pid) { Some(slot.get()) } else { None }
 }
 
 /// [`with_tbl`] for an exact table id, with no thread translation.
@@ -6782,7 +6804,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_FUTIMENS         => handle_futimens(caller_pid, msg, h),
         VFS_FCHOWN           => handle_fchown(caller_pid, arg(msg,0) as usize,
                                                arg(msg,1) as u32, arg(msg,2) as u32, h),
-        VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
+        VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32),
         VFS_PIVOT_ROOT       => handle_pivot_root(arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_READLINK         => handle_readlink(arg(msg,0) as usize, arg(msg,1) as usize,
@@ -8476,6 +8498,9 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     for (n, v) in ["taken", "lowest", "waits", "scopes", "fragwaits", "fragrefills", "entered"].iter().zip(mm::slab::nofail::stats()) {
         w.s("\noom_nofail_"); w.s(n); w.s(" "); w.i(v as isize);
     }
+    for (n, v) in ["blocks", "bytes", "live_pages", "peak_pages", "failures", "irq_refused", "pending_pages", "phys_refused"].iter().zip(mm::vheap::stats()) {
+        w.s("\nscattered_heap_"); w.s(n); w.s(" "); w.i(v as isize);
+    }
     w.s("\nlargest_free_order "); w.i(mm::buddy::largest_free_order().map_or(-1, |o| o as isize));
     w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
@@ -8526,6 +8551,13 @@ fn gen_kmemstat() -> Option<VnodeKind> {
         w.t.truncate(n);
         w.s(CUT);
     }
+    // Options accepted without effect or refused because they are not implemented (`abi_noop`).
+    // An unknown number has the name "-".
+    w.s("fields abi call name level number count\n");
+    abi_noop::counts(&mut |call, name, level, num, n| {
+        w.s("abi "); w.s(call); w.s(" "); w.s(if name.is_empty() { "-" } else { name });
+        w.s(" "); w.i(level as isize); w.s(" "); w.i(num as isize); w.s(" "); w.i(n as isize); w.s("\n");
+    });
     proc_snapshot_text(b"/tmp/.kmemstat", &w.t)
 }
 
@@ -9411,12 +9443,18 @@ fn gen_thermal() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.thermal", &out, false)
 }
 
-/// `/proc/modules`: loaded kernel modules (`kernel::kmod::sys`).
-fn gen_modules() -> Option<VnodeKind> {
+/// `/proc/modules`: loaded kernel modules (`kernel::kmod::sys`). Without `addrs` the load address, the last field, reads 0.
+fn gen_modules(addrs: bool) -> Option<VnodeKind> {
     let mut out = alloc::vec![0u8; 4096];
     extern "C" { fn arch_kmod_report(buf: *mut u8, cap: usize) -> usize; }
     let n = unsafe { arch_kmod_report(out.as_mut_ptr(), out.len()) };
     out.truncate(n);
+    if !addrs {
+        // `0x` and digits to the end of each line; a line cut off by the buffer included.
+        for l in out.split_mut(|&b| b == b'\n') {
+            if let Some(at) = l.windows(3).rposition(|w| w == b" 0x") { for b in &mut l[at + 3..] { *b = b'0'; } }
+        }
+    }
     proc_snapshot(b"/tmp/.modules", &out, false)
 }
 
@@ -10650,6 +10688,14 @@ const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+/// Files of ours that Linux has in debugfs or not at all: what every process does, kernel addresses, the contents of a screen,
+/// self-tests. Mode 0400, and an open needs CAP_SYS_ADMIN in the initial user namespace (a container's root has not).
+const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
+                                    b"/proc/rqhold", b"/proc/pcsample", b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/vtstat", b"/proc/vtgrid",
+                                    b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_shrink", b"/proc/leandros_hvs", b"/proc/syscall_trace_pid",
+                                    b"/proc/i915", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
+                                    b"/proc/v3d_headless", b"/proc/v3d_headless_fb", b"/proc/mntselftest", b"/proc/sys/fs/ovl_selftest"];
+
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -11218,6 +11264,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
     } else if let Some(lookup_path) = if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_open_on_synth(path, flags)) } {
+        if PROC_ROOT_FILES.contains(&lookup_path) && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -11806,7 +11853,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                 None    => return err_reply(-12),
             }
         } else if lookup_path == b"/proc/modules" {
-            match gen_modules() {
+            // Load addresses: Linux shows 0 without CAP_SYSLOG (kptr_restrict).
+            match gen_modules(sched::caps::pid_capable_in(pid, 0, 34) || sched::caps::pid_capable_in(pid, 0, 21)) {
                 Some(v) => v,
                 None    => return err_reply(-12),
             }
@@ -12651,15 +12699,12 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let id = ent.ofd;
             drop(tbls);
             let ofd = match kind { VnodeKind::TmpFile { ofd, .. } => ofd, _ => 0 };
-            let (setid, snap) = { let tmp = TMP_FILES.lock(); (tmp_has_setid(&tmp, idx), tmp[idx].snap()) };
+            let snap = { let tmp = TMP_FILES.lock(); tmp[idx].snap() };
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
                 Snap::Proc | Snap::System | Snap::Cgroup => return err_reply(-9),
             }
-            // Looked up before TMP_FILES is retaken, and only for a file
-            // that has a set-ID bit to lose.
-            let kcred = if setid { cred_of(pid) } else { xattr::Cred::ROOT };
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
             let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
             let share = (ofd != 0 && at.is_none()).then_some(ofd as usize);
@@ -12669,8 +12714,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let (mut done, mut new_pos) = (0usize, 0usize);
             while done < count {
                 let from = unsafe { (buf as *const u8).add(done) };
-                let round = |src: *const u8, n: usize| tmp_write_round(pid, idx, base + done, share, append, fsize,
-                                                                      setid.then_some(&kcred), src, n);
+                let round = |src: *const u8, n: usize| tmp_write_round(pid, idx, base + done, share, append, fsize, src, n);
                 let r = match round(from, count - done) {
                     Err(-14) => tmp_write_bounce(from, count - done, &round),
                     r => r,
@@ -14014,6 +14058,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
     const F_DUPFD_CLOEXEC: usize = 1030;
     const F_SETPIPE_SZ:    usize = 1031;
     const F_GETPIPE_SZ:    usize = 1032;
+    const F_GETLEASE:      usize = 1025;
     // fcntl's FD_CLOEXEC is bit 0 of the *descriptor* flags, a different
     // namespace from the O_CLOEXEC bit we store in `flags`.
     const FD_CLOEXEC: u32 = 1;
@@ -14127,7 +14172,8 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                 match fscore::fast::seals(port, file_id as u64) { Some(v) => val_reply(v as u64), None => err_reply(-22) }
             } else { err_reply(-22) }
         }
-        _ => ok_reply(), // silently ignore unknown fcntl
+        F_GETLEASE => val_reply(F_UNLCK as u64), // there are no leases
+        _ => match abi_noop::fcntl(cmd) { 0 => ok_reply(), e => err_reply(e) },
     }
 }
 
@@ -14496,7 +14542,11 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         drop(tbls);
         let mine = if !lless && thread_view { find_tbl(pid, &mut TblSlot::new()).map_or(0, |t| collect(t)) } else { 0 };
         let nfds = if !lless && !thread_view {
-            with_tbl_raw(leader_key(tgt), &mut collect).unwrap_or(0)
+            loop {
+                let key = leader_key(tgt);
+                let n = with_tbl_raw(key, &mut collect).unwrap_or(0);
+                if leader_key(tgt) == key { break n; } // as in `find_tbl`
+            }
         } else { mine };
         let fds = &fdbuf[..nfds];
         let (mut tbls2, mut own2) = (TblSlot::new(), None);
@@ -15316,9 +15366,7 @@ fn ns_ioctl(pid: u32, kind: u8, id: u16, cmd: usize, arg: usize) -> isize {
         0xb704 => { // NS_GET_OWNER_UID
             if k != 0 { return -22; }
             let uid = sched::ns::view_id(0, sched::ns::owner(id).0);
-            if arg == 0 { return -14; }
-            unsafe { sched::uaccess::copy_raw(arg as *mut u8, &uid as *const u32 as *const u8, 4); }
-            0
+            if sched::uaccess::write_user(arg, uid) { 0 } else { -14 }
         }
         _ => -25,
     }
@@ -15346,6 +15394,7 @@ fn signalfd_mask(ofd: u32, initial: u64) -> u64 {
 /// named signalfd's mask is replaced — on its open file description, so every
 /// copy of it sees the new mask. No backing pool, so close needs no teardown.
 fn handle_signalfd_create(pid: u32, existing_fd: usize, mask: u64, flags: u32) -> Message {
+    let mask = sched::acceptable_signals(mask); // as Linux: SIGKILL and SIGSTOP are dropped silently
     let mut tbls = TblSlot::new();
     if existing_fd != usize::MAX {
         let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
@@ -16371,7 +16420,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
 /// `want_ofd` != 0: the caller (an epoll registration) only wants `fd` if it
 /// still names that open file description; anything else answers ESTALE so
 /// it can look for the description elsewhere (see `ofd_holder`).
-fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
+fn handle_poll(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Message {
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
@@ -16384,7 +16433,7 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
     // readiness — correct edge behaviour for an always-ready fd.
     let kind = tbl.fds[fd].kind;
     drop(tbls);
-    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid);
+    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid, events);
     let mut m = poll_reply(revents, seq, tag);
     // Pipes and eventfds also carry their exact key (see sched::PollSet): their
     // producers wake with `sched::wake_poll_key` of the same key. So do device
@@ -16408,8 +16457,8 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
 /// console (an untracked fd 0-2, a `DevStdio` or `DevVt` proxy), a socket or
 /// epoll alias, a description other than `want_ofd` (when non-zero).
 /// Otherwise (masked-by-nothing revents, edge seq, tag) exactly as
-/// `handle_poll`'s reply reads.
-pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32) -> Option<(u32, u64, sched::PollTag)> {
+/// `handle_poll`'s reply reads. `events`: what the caller waits for (0: not known), see `poll_vnode_k`.
+pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Option<(u32, u64, sched::PollTag)> {
     if fd >= FD_NUMBER_CEIL { return None; }
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
@@ -16421,7 +16470,7 @@ pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32) -> Option<(u32, u64, s
     if handle_of(&kind).is_some() || matches!(kind, VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. }) {
         return None;
     }
-    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid);
+    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid, events);
     Some((revents, seq, fd_poll_tag(&kind, tag, dev_key)))
 }
 
@@ -16481,14 +16530,15 @@ fn timerfd_key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::TIMERFD,
 /// The readiness of one vnode: (revents, edge seq, wake tag) — the probe of a
 /// description that no fd names (`poll_transfer`), which reports bit-only.
 fn poll_vnode(kind: &VnodeKind, pid: u32) -> (u32, u64, u64) {
-    let (ev, seq, tag, _) = poll_vnode_k(kind, pid);
+    let (ev, seq, tag, _) = poll_vnode_k(kind, pid, 0);
     (ev, seq, tag)
 }
 
 /// `poll_vnode` plus the exact key a device server (`DynamicDevice`) answered
 /// with (data[33] == `POLL_REPLY_KEYS`, one key): `handle_poll`, once the fd
-/// is resolved. Called with no VFS lock held.
-fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
+/// is resolved. Called with no VFS lock held. `events` (0: not known) only reaches a FUSE daemon, which is told what the
+/// caller waits for; the answer is never masked with it here.
+fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Option<u64>) {
     let mut dev_key: Option<u64> = None;
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
@@ -16532,6 +16582,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             proxy.tag = VFS_POLL;
             proxy.data[0..8].copy_from_slice(&(*file_id as u64).to_le_bytes());
             proxy.data[8..16].copy_from_slice(&(pid as u64).to_le_bytes());
+            proxy.data[16..24].copy_from_slice(&(events as u64).to_le_bytes());
             let reply = call_port(*port, proxy);
             let raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
             if raw < 0 { (POLLERR, 0, sched::POLL_TAG_ALL) } else {
@@ -16903,7 +16954,9 @@ fn handle_sync() -> Message {
     // Collect the ports first, then release MOUNTS: call_port re-enters the
     // server, and holding the mount table across that invites a deadlock.
     let (ports, n) = ports;
+    let remote = |p: u32| fscore::serve::get(p).filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE));
     for &port in &ports[..n] {
+        if remote(port).is_some() { continue; }
         let mut proxy = Message::empty();
         proxy.tag = VFS_FSYNC;
         let _ = call_port(port, proxy);
@@ -16914,7 +16967,24 @@ fn handle_sync() -> Message {
         proxy.tag = VFS_FSYNC;
         let _ = call_port(port, proxy);
     }
+    // Last, so that no daemon keeps the others from their disk.
+    for &port in &ports[..n] { if let Some(sv) = remote(port) { sync_remote(&sv); } }
     ok_reply()
+}
+
+/// sync(2) (also of a suspend or a shutdown) of a mount whose server is a process (FUSE). As on Linux it sends what is dirty and
+/// does not wait for the answers. It waits for room to send, but only for a second without progress.
+fn sync_remote(sv: &fscore::serve::Serve) {
+    use fscore::filemap::PageStore;
+    let store = &fscore::kstore::KSTORE;
+    let dirty = || fscore::fast::key_range_of_port(sv.port()).map_or(0, |(lo, hi)| store.dirty_in(lo, hi));
+    let (mut least, mut since) = (usize::MAX, sched::monotonic_ns());
+    while sv.fs.sync_fs(false) == Err(fscore::EAGAIN) {
+        let (n, now) = (dirty(), sched::monotonic_ns());
+        if n < least { (least, since) = (n, now); }
+        if n == 0 || now - since > 1_000_000_000 || store.fatal() { return; }
+        store.wait();
+    }
 }
 
 /// sync(2) of the one mount on `port` (syncfs of an overlay syncs its layers with it). 0 or -errno.
@@ -18225,7 +18295,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
         }
         let mut tmp = TMP_FILES.lock();
         return match tmp_find(&tmp, path) {
-            Some(idx) => { let o = tmp_owner(&tmp, idx); apply_chown(&mut tmp[o], &cred, uid, gid) }
+            Some(idx) => { let o = tmp_owner(&tmp, idx); apply_chown(&mut tmp, o, &cred, uid, gid) }
             None => err_reply(-2), // ENOENT
         };
     }
@@ -18250,7 +18320,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let o = tmp_owner(&tmp, idx);
-            apply_chown(&mut tmp[o], &cred, uid, gid)
+            apply_chown(&mut tmp, o, &cred, uid, gid)
         }
         VnodeKind::MountedFile { port, file_id } => {
             let mut proxy = Message::empty();
@@ -18271,7 +18341,11 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
 /// change the owning uid (a non-root owner may restate its own); the owner may
 /// change the gid only to a group it belongs to, which with no supplementary
 /// groups means its egid; anyone else is EPERM. All-or-nothing.
-fn apply_chown(e: &mut TmpFileEntry, cred: &xattr::Cred, uid: u32, gid: u32) -> Message {
+///
+/// A new owner does not take over what the old one set up: anything but a directory loses S_ISUID, S_ISGID when the group may
+/// execute, and its file capabilities, whoever calls (Linux `chown_common`). `o`: the data-owning slot.
+fn apply_chown(tmp: &mut TmpPool, o: usize, cred: &xattr::Cred, uid: u32, gid: u32) -> Message {
+    let e = &mut tmp[o];
     // Linux chown_ok/chgrp_ok: CAP_CHOWN over the inode (held in the caller's
     // user namespace, owner and group of the inode mapped there), else the
     // owner restating its uid and moving the group to one of its own.
@@ -18282,7 +18356,12 @@ fn apply_chown(e: &mut TmpFileEntry, cred: &xattr::Cred, uid: u32, gid: u32) -> 
     }
     if uid != u32::MAX { e.uid = uid; }
     if gid != u32::MAX { e.gid = gid; }
+    if !e.is_dir {
+        e.mode &= !0o4000;
+        if e.mode & 0o2010 == 0o2010 { e.mode &= !0o2000; }
+    }
     tmp_touch_ctime(e);
+    if !e.is_dir { tmp_kill_filecap(tmp, o); }
     ok_reply()
 }
 
@@ -18403,11 +18482,20 @@ fn tmp_has_setid(tmp: &[TmpFileEntry], idx: usize) -> bool {
     xattr::setid_kill_bits(tmp_meta(&tmp[tmp_owner(tmp, idx)]).mode) != 0
 }
 
-/// Strip the set-ID bits of tmpfs file `idx` as a write, truncate or O_TRUNC
-/// open by `fsuid` requires (`xattr::setid_kill_bits`, Linux
-/// `file_remove_privs`).
-fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
+/// Remove the file capabilities (`security.capability`) of the data-owning slot `o`. Unlike the set-ID bits they go whoever
+/// writes or changes the owner (Linux `security_inode_killpriv`).
+fn tmp_kill_filecap(tmp: &mut TmpPool, o: usize) {
+    if xattr::find(&tmp.xattr(o)[..], xattr::IDX_SECURITY, b"capability").is_none() { return; }
+    let _ = xattr::remove(&mut tmp.xattr_mut(o)[..], xattr::IDX_SECURITY, b"capability");
+    tmp_touch_ctime(&mut tmp[o]);
+}
+
+/// Strip the set-ID bits and the file capabilities of tmpfs file `idx` as a
+/// write, truncate or O_TRUNC open by `fsuid` requires
+/// (`xattr::setid_kill_bits`, Linux `file_remove_privs`).
+fn tmp_kill_setid(tmp: &mut TmpPool, idx: usize, cred: &xattr::Cred) {
     let o = tmp_owner(tmp, idx);
+    tmp_kill_filecap(tmp, o);
     let kill = xattr::setid_kill_bits_c(&tmp_meta(&tmp[o]), cred);
     if kill != 0 {
         tmp[o].mode &= !(kill as u32);
@@ -20062,13 +20150,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
         && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
+        write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
     // The generated system files (`gen_proc_system`) exist for stat too:
     // mount(2) of a bind onto one (OCI masked paths, lxcfs) stats its target.
     if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path)) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
+        write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
 
@@ -20486,6 +20574,7 @@ impl fscore::serve::Host for FscoreHost {
         pipe::fifo_in_use(port, key)
     }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
+    fn res_ids(&self, pid: u32) -> Option<([u32; 3], [u32; 3])> { if ovl::cred_override(pid).is_some() { None } else { sched::res_ids_of(pid) } }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] {
         unsafe {

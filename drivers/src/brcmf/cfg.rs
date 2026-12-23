@@ -1597,8 +1597,11 @@ impl<F: Fwil> Brcmf<F> {
     fn host_eapol(&mut self) {
         let Some(mut h) = self.host.take() else { return };
         let mut eap: Vec<Vec<u8>> = Vec::new();
+        let mac = self.mac;
         self.rx.rx.retain(|f| {
-            if f.len() >= 18 && f[12..14] == ETH_P_PAE { eap.push(f.to_vec()); false } else { true }
+            if f.len() < 18 || f[12..14] != ETH_P_PAE { return true; }
+            if f[..6] == mac { eap.push(f.to_vec()); }
+            false
         });
         for f in eap {
             self.stats.eapol_rx += 1;

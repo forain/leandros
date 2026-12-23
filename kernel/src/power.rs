@@ -329,6 +329,7 @@ fn stop_park() -> ! {
 /// console is switched over first (`console_nowait`): the UART and the klog
 /// ring have no lock, the screen is drawn only when its lock is free.
 fn stop_other_cpus() {
+    mm::vheap::disable(); // from here on no page table changes and no flushes
     drivers::framebuffer::console_nowait();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
@@ -373,6 +374,7 @@ fn stop_other_cpus() {
 /// console output; gives up after 50 ms. Stopping the other CPUs first keeps
 /// them from holding the slab/console locks the report needs.
 pub fn panic_stop_other_cpus() {
+    mm::vheap::disable();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
@@ -767,6 +769,7 @@ fn kernel_kexec() -> isize {
         bad.extend(bus_bad);
     }
     serial_print_str(&kexec_quiesced_line(&ok, xhci, &bad));
+    mm::vheap::disable(); // from here on no page table changes and no flushes: the other CPUs are about to stop
     crate::stoptest::go();
     crate::stoptest::report();
     // `exec_jump` logs on the UART alone; this covers a line from anything it calls.

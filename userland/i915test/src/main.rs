@@ -60,6 +60,7 @@ extern "C" {
     pub fn __errno_location() -> *mut c_int;
     pub fn fork() -> c_int;
     pub fn pipe(fds: *mut c_int) -> c_int;
+    pub fn kill(pid: c_int, sig: c_int) -> c_int;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn _exit(code: c_int) -> !;
     pub fn setresuid(r: u32, e: u32, s: u32) -> c_int;
@@ -717,6 +718,55 @@ unsafe fn ctx_engine_slots(fd: c_int) {
 // the wake pattern that was a system-wide herd before lane/gpuwake. Read
 // /proc/wakestat and /proc/lockstat around it. Fails only if a wait fails.
 
+/// One open file can have so many contexts that ran something, then ENOSPC. A
+/// destroyed context makes room, and another open file is not affected.
+unsafe fn ctx_limit() {
+    const MOST: usize = 384; // drivers/src/i915/ctxslots.rs PER_OPEN
+    const ENOSPC: i32 = 28;
+    let (a, b) = (open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR), open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR));
+    let run = |fd: c_int, bh: u32, ctx: u32| -> i32 {
+        let mut o = [obj(bh, CB_VA, false)];
+        let mut eb = Execbuf2 { buffers: o.as_mut_ptr() as u64, count: 1, flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST | 1, rsvd1: ctx as u64, ..Default::default() };
+        io(fd, I915_GEM_EXECBUFFER2_WR, &mut eb).err().unwrap_or(0)
+    };
+    let batch = |fd: c_int| -> u32 {
+        let h = gem_create(fd, 4096);
+        let p = map(fd, h, 4096);
+        if h == 0 || p.is_null() { return 0; }
+        *p = 0x0A << 23;
+        munmap(p as *mut c_void, 4096);
+        h
+    };
+    let new = |fd: c_int| -> u32 {
+        let mut cc = CtxCreateExt::default();
+        if io(fd, I915_GEM_CONTEXT_CREATE_EXT, &mut cc).is_ok() { cc.id } else { 0 }
+    };
+    let (ba, bb) = (batch(a), batch(b));
+    let (mut ran, mut last, mut e) = (0, 0, 0);
+    while e == 0 && ran <= MOST {
+        let c = new(a);
+        if c == 0 { e = -1; break; }
+        e = run(a, ba, c);
+        if e == 0 { ran += 1; last = c; }
+    }
+    note(b"contexts of one open file that ran", ran as u64);
+    report(b"ctx_limit_enospc", ran == MOST && e == ENOSPC);
+    report(b"ctx_limit_other_open_runs", run(b, bb, new(b)) == 0);
+    let mut d = HandleVal { handle: last, val: 0 };
+    let gone = io(a, I915_GEM_CONTEXT_DESTROY, &mut d).is_ok() && wait_bo(a, ba);
+    // Hardware frees the place when it sees that the last request is done.
+    let mut e = ENOSPC;
+    let c = new(a);
+    for _ in 0..100 {
+        e = run(a, ba, c);
+        if e != ENOSPC { break; }
+        sleep_ms(10);
+    }
+    report(b"ctx_limit_destroy_makes_room", gone && e == 0);
+    close(a);
+    close(b);
+}
+
 unsafe fn sleep_ms(ms: u64) {
     let ts = [0i64, (ms * 1_000_000) as i64];
     #[cfg(target_arch = "x86_64")]
@@ -886,6 +936,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let mut wake_only = 0u32;
     let mut vblrate_only = 0u32;
     let mut infence_only = false;
+    let mut holds_only = false;
     let mut hw = false;
     let mut xtile_only = false;
     let mut xtile_ext = false;
@@ -897,6 +948,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if a.is_null() { continue; }
         // `i915test infence` (suite i915infence, i915.fake_exec_ms=300): NONBLOCK commits with a pending IN_FENCE_FD.
         if *a == b'i' && *a.add(1) == b'n' && *a.add(2) == b'f' { infence_only = true; }
+        // `i915test holds` (suite i915infence): PREAD/PWRITE of a busy object while it is closed, or its caller stopped or killed.
+        if *a == b'h' && *a.add(1) == b'o' && *a.add(2) == b'l' { holds_only = true; }
         // `i915test infence hw`: the real-hardware latency measurement (needs DRM master: stop the compositor).
         if *a == b'h' && *a.add(1) == b'w' { hw = true; }
         // `i915test xtilescan`: flip a linear, an X-tiled and a linear fb of one image (needs DRM master and i915.kmscrc=1).
@@ -954,6 +1007,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         out_num(fl as u64, false);
         out(b" ---\n");
         return fl;
+    }
+    if holds_only {
+        prw_holds(fd);
+        close(fd);
+        out(b"--- i915test holds done, failures = ");
+        out_num(FAILS as u64, false);
+        out(b" ---\n");
+        return FAILS;
     }
     if vblrate_only != 0 {
         let fl = vbltest::rate(b"/dev/dri/card0\0", vblrate_only) as i32;
@@ -1334,7 +1395,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     churn(fd, CHURN_ITERS);
 
-    if exec_ran { coherency(fd); }
+    if exec_ran { coherency(fd); ctx_limit(); }
 
     // ── teardown ─────────────────────────────────────────────────────────────
     if !bp.is_null() { munmap(bp as *mut c_void, 4096); }
@@ -2295,6 +2356,87 @@ unsafe fn settle(fd: c_int) {
         let ts = [0i64, 10_000_000];
         syscall(SYS_NANOSLEEP, ts.as_ptr(), core::ptr::null_mut::<i64>());
     }
+}
+
+const HOLD_SIZE: usize = 2 << 20;
+
+/// PREAD or PWRITE of the whole object, asking again on EINTR as libdrm does. Counts the EINTRs.
+unsafe fn prw_retry(fd: c_int, h: u32, write: bool, buf: *mut u32, eintr: &mut u32) -> Result<(), i32> {
+    loop {
+        let mut p = Prw { handle: h, offset: 0, size: HOLD_SIZE as u64, data: buf as u64, ..Default::default() };
+        match io(fd, if write { I915_GEM_PWRITE } else { I915_GEM_PREAD }, &mut p) {
+            Err(4) => *eintr += 1,
+            r => return r,
+        }
+    }
+}
+
+/// PREAD and PWRITE of an object a request still uses (`i915.fake_exec_ms`)
+/// keep it until they are done: it is closed, or the calling process is stopped
+/// and continued, or killed, in the meantime. Every object is gone afterwards.
+unsafe fn prw_holds(fd: c_int) {
+    const WORDS: usize = HOLD_SIZE / 4;
+    const SIGKILL: c_int = 9;
+    const SIGCONT: c_int = 18;
+    const SIGSTOP: c_int = 19;
+    let bh = gem_create(fd, 4096);
+    let bp = map(fd, bh, 4096);
+    let buf = mmap(core::ptr::null_mut(), HOLD_SIZE, PROT_READ | PROT_WRITE, 0x22 /* PRIVATE|ANONYMOUS */, -1, 0) as *mut u32;
+    if bh == 0 || bp.is_null() || buf as isize == -1 { report(b"holds_setup", false); return; }
+    *bp = 0x0A << 23;
+    settle(fd);
+    let objs = gp(fd, P_OBJS);
+    let names: [[&[u8]; 3]; 2] = [
+        [b"pread_object_closed_meanwhile", b"pread_caller_stopped_and_continued", b"pread_caller_killed"],
+        [b"pwrite_object_closed_meanwhile", b"pwrite_caller_stopped_and_continued", b"pwrite_caller_killed"],
+    ];
+    for write in [false, true] {
+        for (case, name) in names[write as usize].iter().enumerate() {
+            let tag = 0x5A00_0000 | (case as u32) << 8 | write as u32;
+            let h = gem_create(fd, HOLD_SIZE as u64);
+            let p = map(fd, h, HOLD_SIZE);
+            if h == 0 || p.is_null() { report(name, false); continue; }
+            fill(p, WORDS, tag);
+            fill(buf, WORDS, if write { !tag } else { 0 });
+            let mut o = [obj(bh, CB_VA, false), obj(h, SH_VA, true)];
+            let mut ok = exec(fd, &mut o, 1);
+            let t0 = mono_ms();
+            let pid = fork();
+            if pid == 0 {
+                let mut eintr = 0;
+                let r = prw_retry(fd, h, write, buf, &mut eintr);
+                _exit(match r { Ok(()) if write || check(buf, WORDS, tag) => 0, Ok(()) => 1, Err(e) => e.clamp(2, 100) });
+            }
+            ok &= pid > 0;
+            sleep_ms(60);
+            let mut st = 0;
+            if case == 0 { ok &= gem_close(fd, h).is_ok(); }
+            if case == 1 {
+                ok &= kill(pid, SIGSTOP) == 0 && waitpid(pid, &mut st, 2 /* WUNTRACED */) == pid && st == SIGSTOP << 8 | 0x7f;
+                sleep_ms(20);
+                ok &= kill(pid, SIGCONT) == 0;
+            }
+            if case == 2 { ok &= kill(pid, SIGKILL) == 0; }
+            ok &= waitpid(pid, &mut st, 0) == pid;
+            ok &= st == if case == 2 { SIGKILL } else { 0 };
+            // Well under fake_exec_ms: a killed caller does not wait for the request.
+            if case == 2 { note(b"  killed caller gone after ms", mono_ms() - t0); }
+            if !ok { note(b"  wait status", st as u64); }
+            if case != 0 { ok &= wait_bo(fd, h); }
+            // The mapping still shows the object: the data written, or the old data.
+            if case != 2 { ok &= check(p, WORDS, if write { !tag } else { tag }); }
+            munmap(p as *mut c_void, HOLD_SIZE);
+            if case != 0 { ok &= gem_close(fd, h).is_ok(); }
+            ok &= wait_bo(fd, bh);
+            settle(fd);
+            let now = gp(fd, P_OBJS);
+            if now != objs { note(b"  objects left over", (now - objs) as u64); ok = false; }
+            report(name, ok);
+        }
+    }
+    munmap(buf as *mut c_void, HOLD_SIZE);
+    munmap(bp as *mut c_void, 4096);
+    let _ = gem_close(fd, bh);
 }
 
 unsafe fn churn(fd: c_int, iters: u32) {

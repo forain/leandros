@@ -26,33 +26,29 @@ pub fn from_v6(b: [u8; 16]) -> IpAddress {
     }
 }
 
-/// Parse the sockaddr at `ptr` (`len` bytes). The family inside the
-/// sockaddr decides the layout; `Err(-97)` when it is neither AF_INET nor
+/// Parse the sockaddr at `ptr` (`len` bytes), read once. The family inside
+/// the sockaddr decides the layout; `Err(-97)` when it is neither AF_INET nor
 /// AF_INET6, `Err(-22)` when too short, `Err(-14)` on a fault.
-pub fn parse(ptr: usize, len: usize) -> Result<SockAddr, i32> {
+pub fn parse(ptr: usize, len: usize) -> Result<SockAddr, i32> { parse_fam(ptr, len).map(|(_, a)| a) }
+
+fn parse_fam(ptr: usize, len: usize) -> Result<(usize, SockAddr), i32> {
     if len < 2 { return Err(-22); }
-    let fam = sched::uaccess::read_user::<u16>(ptr).ok_or(-14)? as usize;
+    let mut b = [0u8; SIN6_LEN];
+    if !crate::ucopy_in(&mut b[..len.min(SIN6_LEN)], ptr) { return Err(-14); }
+    let fam = u16::from_ne_bytes([b[0], b[1]]) as usize;
+    let port = u16::from_be_bytes([b[2], b[3]]);
     match fam {
         AF_INET => {
             if len < 8 { return Err(-22); }
-            let mut b = [0u8; 8];
-            if !crate::ucopy_in(&mut b, ptr) { return Err(-14); }
-            Ok(SockAddr {
-                ip: IpAddress::Ipv4(Ipv4Address([b[4], b[5], b[6], b[7]])),
-                port: u16::from_be_bytes([b[2], b[3]]),
-                scope: 0,
-            })
+            Ok((fam, SockAddr { ip: IpAddress::Ipv4(Ipv4Address([b[4], b[5], b[6], b[7]])), port, scope: 0 }))
         }
         AF_INET6 => {
             if len < SIN6_MIN { return Err(-22); }
-            let mut b = [0u8; SIN6_MIN];
-            if !crate::ucopy_in(&mut b, ptr) { return Err(-14); }
             let mut a = [0u8; 16];
             a.copy_from_slice(&b[8..24]);
-            let scope = if len >= SIN6_LEN {
-                sched::uaccess::read_user::<u32>(ptr + 24).ok_or(-14)?
-            } else { 0 };
-            Ok(SockAddr { ip: from_v6(a), port: u16::from_be_bytes([b[2], b[3]]), scope })
+            // Zero when the address ends before it.
+            let scope = u32::from_ne_bytes([b[24], b[25], b[26], b[27]]);
+            Ok((fam, SockAddr { ip: from_v6(a), port, scope: if len >= SIN6_LEN { scope } else { 0 } }))
         }
         _ => Err(-97),
     }
@@ -61,8 +57,7 @@ pub fn parse(ptr: usize, len: usize) -> Result<SockAddr, i32> {
 /// Parse and check the address family against the socket's domain (bind,
 /// connect: Linux EAFNOSUPPORT for a sockaddr of the other family).
 pub fn parse_for(domain: usize, ptr: usize, len: usize) -> Result<SockAddr, i32> {
-    let a = parse(ptr, len)?;
-    let fam = sched::uaccess::read_user::<u16>(ptr).ok_or(-14)? as usize;
+    let (fam, a) = parse_fam(ptr, len)?;
     if fam != domain { return Err(-97); }
     Ok(a)
 }

@@ -772,8 +772,11 @@ fn arp_learn(nic: u8, b: &[u8]) {
     let Some(cfg) = crate::iface::rt(nic).cfg else { return };
     if !cfg.on_link(ip) { return; }
     let now = sched::monotonic_ns();
-    stat(S_ARP_LEARN);
     let mut st = FWD.lock();
+    // As Linux: a new entry only from a request for our address or for a packet that waits.
+    let asks_us = b[21] == 1 && b[38..42] == cfg.addr;
+    if !asks_us && !st.arp.iter().any(|a| a.nic == nic && a.ip == ip) && !st.pend.iter().any(|q| q.nic == nic && q.ip == ip) { return; }
+    stat(S_ARP_LEARN);
     if let Some(a) = st.arp.iter_mut().find(|a| a.nic == nic && a.ip == ip) { a.mac = mac; a.t = now; }
     else {
         if st.arp.len() >= ARP_CAP { st.arp.remove(0); }

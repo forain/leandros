@@ -50,6 +50,8 @@
 extern crate leandros_libc;
 
 mod bench;
+mod msgshape;
+mod ping;
 mod udpmax;
 use leandros_libc::*;
 use leandros_libc::syscall::{nr, syscall0, syscall1, syscall2, syscall3, syscall4, syscall6};
@@ -1438,6 +1440,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             }
             return bench::pairs(iters);
         }
+        if !a1.is_null() && *a1 == b'p' && *a1.add(1) == b'i' {
+            return ping::run();
+        }
         if !a1.is_null() && *a1 == b'u' && *a1.add(1) == b'd' {
             return udpmax::run();
         }
@@ -1553,6 +1558,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_tcp_connect_refused() { failures += 1; }
     if !test_inet_msg_peek() { failures += 1; }
     if !test_unix_dgram_sizes() { failures += 1; }
+    failures += msgshape::run();
     if !test_fd_pass_mounted_closed() { failures += 1; }
     if !report(b"unix_concurrent_stress\0", bench::stress()) { failures += 1; }
 

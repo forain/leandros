@@ -139,7 +139,7 @@ fn kmem() -> Kmem {
             ["total_pages", v] => k.total = v.parse().unwrap_or(0),
             ["heap", sz, n] => { k.heap.insert(sz.parse().unwrap_or(0), n.parse().unwrap_or(0)); }
             ["site", n, live, _] => { k.sites.insert(n.to_string(), live.parse().unwrap_or(0)); }
-            [n, v] if n.starts_with("oom_") || n.starts_with("fork_nomem") => { k.ctr.insert(n.to_string(), v.parse().unwrap_or(0)); }
+            [n, v] if n.starts_with("oom_") || n.starts_with("scattered_heap_") || n.starts_with("fork_nomem") => { k.ctr.insert(n.to_string(), v.parse().unwrap_or(0)); }
             _ => {}
         }
     }
@@ -280,7 +280,14 @@ fn case_forkbomb() -> u32 {
         for &p in &pids { reap(p); }
         (n, e)
     });
-    verdict("forkbomb", st, cnt, er, secs, "forked")
+    // The page tables of the thousands of kernel stacks went with them (they split large free blocks, lane memfrag).
+    let txt = std::fs::read_to_string("/proc/kstackstat").unwrap_or_default();
+    let get = |n: &str| txt.lines().find_map(|l| l.strip_prefix(n)?.trim().parse::<i64>().ok()).unwrap_or(-1);
+    let (tables, unused, freed) = (get("tables "), get("tables_unused "), get("tables_freed "));
+    let m = format!("{tables} stack page tables, {unused} of them unused, {freed} given back; largest free order {}", largest_free_order());
+    let ok = (0..=16).contains(&unused) && freed > 0;
+    let r = if ok { pass("forkbomb.tables", m) } else { fail("forkbomb.tables", m) };
+    r + verdict("forkbomb", st, cnt, er, secs, "forked")
 }
 
 fn case_hog() -> u32 {
@@ -1085,6 +1092,111 @@ fn case_kheap_pressure() -> u32 {
     if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
 }
 
+/// Give every other page of a fresh mapping of `n` pages another protection: about `n` mappings. The first error, 0 = all done.
+fn stripe(n: usize) -> (*mut u8, i32) {
+    let p = unsafe { mmap(std::ptr::null_mut(), n * 4096, 3, 0x4022, -1, 0) };
+    if p as isize == -1 { return (std::ptr::null_mut(), errno()); }
+    for i in (1..n).step_by(2) {
+        if unsafe { mprotect(p.add(i * 4096), 4096, 1) } != 0 { return (p, errno()); }
+    }
+    (p, 0)
+}
+
+/// kscatter -- opt-in (runtests `oomkscatter`, boot knob kmem.failinj=1): the kernel heap finds no contiguous block above 4 KiB
+/// for this process (`scatter 1`: what fragmented memory does), so its large blocks consist of scattered pages (mm/src/vheap.rs).
+/// A mapping table above 512 KiB must grow and be copied by fork, 1000 times without losing a page, and when any single page
+/// of such a block is refused the call must fail with ENOMEM or work, and the next one work.
+fn case_kscatter() -> u32 {
+    const NAME: &str = "kscatter";
+    const VMAS: usize = 8000;
+    if std::fs::metadata(KFAIL_KNOB).is_err() { return fail(NAME, format!("{KFAIL_KNOB} missing (boot with kmem.failinj=1)")); }
+    // Freed blocks wait for a batch: live and pending pages are looked at apart.
+    let sc = |k: &Kmem, n: &str| k.ctr.get(&format!("scattered_heap_{n}")).copied().unwrap_or(-1);
+    let mut bad: Vec<String> = Vec::new();
+    let fork_once = |p: *mut u8| -> Result<(), i32> {
+        let c = unsafe { fork() };
+        if c == 0 { unsafe { *p = 7; _exit(if *p.add(4096) == 0 { 3 } else { 4 }) } }
+        if c < 0 { return Err(errno()); }
+        let st = reap(c);
+        if st == 3 << 8 { Ok(()) } else { Err(1000 + st) }
+    };
+    let (st, nbad, _, secs) = supervised(|| {
+        let mut bad = 0;
+        let mut note = |ok: bool, m: String| { println!("kscatter: {} {m}", if ok { "ok" } else { bad += 1; "FAIL" }); };
+        let k0 = kmem();
+        let e = knob_cmd("scatter 1");
+        note(e == 0, format!("knob armed (errno {e})"));
+        let (p, e) = stripe(VMAS);
+        let k1 = kmem();
+        let (blocks, live) = (sc(&k1, "blocks") - sc(&k0, "blocks"), sc(&k1, "live_pages") - sc(&k0, "live_pages"));
+        note(e == 0 && blocks > 0 && live >= 128, format!("{VMAS} mappings (errno {e}): {blocks} scattered blocks made, {live} pages in use now"));
+        if p.is_null() { return (bad, 0); }
+        // 1000 forks; the copy of the table is a scattered block each time.
+        let mut worst = Ok(());
+        let _ = fork_once(p);
+        let k2 = kmem();
+        for _ in 0..1000 { let r = fork_once(p); if r.is_err() { worst = r; break; } }
+        let k3 = kmem();
+        let lost = (k2.free - sc(&k3, "pending_pages")) - k3.free;
+        note(worst.is_ok(), format!("1000 forks ({worst:?})"));
+        note(sc(&k3, "blocks") - sc(&k2, "blocks") >= 1000, format!("{} scattered blocks for them", sc(&k3, "blocks") - sc(&k2, "blocks")));
+        note(sc(&k3, "live_pages") <= sc(&k2, "live_pages") + 64 && lost < 2048,
+            format!("no page lost: live {} -> {}, free pages down by {lost}", sc(&k2, "live_pages"), sc(&k3, "live_pages")));
+        // Refuse the N-th page of the blocks, N growing, until a whole fork needs fewer.
+        let (mut n, mut failed, mut wrong, mut after) = (1usize, 0, 0, 0);
+        while n < 4096 {
+            let f0 = sc(&kmem(), "failures");
+            knob_cmd(&format!("scatterfail {n}"));
+            match fork_once(p) { Ok(()) => {} Err(ENOMEM) | Err(EAGAIN) => failed += 1, Err(_) => wrong += 1 }
+            knob_cmd("scatterfail 0");
+            if fork_once(p).is_err() { after += 1; }
+            if sc(&kmem(), "failures") == f0 { break; }
+            n += 1 + n / 8;
+        }
+        note(failed > 0 && wrong == 0 && after == 0, format!("page refusals up to number {n}: {failed} forks failed cleanly, {wrong} wrongly, {after} did not work afterwards"));
+        // The same for growing the table.
+        let (mut failed, mut wrong) = (0, 0);
+        for n in [1usize, 2, 3, 9, 40, 200] {
+            knob_cmd(&format!("scatterfail {n}"));
+            let (q, e) = stripe(3000);
+            knob_cmd("scatterfail 0");
+            if e == ENOMEM { failed += 1; } else if e != 0 { wrong += 1; }
+            if !q.is_null() && unsafe { munmap(q, 3000 * 4096) } != 0 { wrong += 1; }
+        }
+        note(wrong == 0, format!("table growth with a refused page: {failed} of 6 failed cleanly, {wrong} wrongly"));
+        let e = unsafe { munmap(p, VMAS * 4096) };
+        note(e == 0, "unmapped".to_string());
+        // 300 processes at once: their kernel stacks have to be made anew, from single pages.
+        let stacks = || std::fs::read_to_string("/proc/kstackstat").unwrap_or_default().lines()
+            .find_map(|l| l.strip_prefix("scattered_stacks ").and_then(|v| v.trim().parse::<i64>().ok())).unwrap_or(-1);
+        let s0 = stacks();
+        let mut hold = [0i32; 2];
+        unsafe { pipe(hold.as_mut_ptr()); }
+        let mut kids = Vec::new();
+        for _ in 0..300 {
+            let c = unsafe { fork() };
+            if c == 0 { unsafe { close(hold[1]); let mut b = [0u8; 1]; read(hold[0], b.as_mut_ptr(), 1); _exit(5); } }
+            if c < 0 { break; }
+            kids.push(c);
+        }
+        unsafe { close(hold[1]); }
+        let n = kids.len();
+        let good = kids.into_iter().filter(|&c| reap(c) == 5 << 8).count();
+        unsafe { close(hold[0]); }
+        note(good == 300 && stacks() - s0 >= 200, format!("300 processes at once: {n} made, {good} ended well, {} kernel stacks of single pages", stacks() - s0));
+        knob_cmd("0");
+        (bad, 0)
+    });
+    knob_cmd("0");
+    if st != 0 { bad.push(format!("worker ended with status {st:#x}")); }
+    if nbad != 0 { bad.push(format!("{nbad} checks failed")); }
+    let k = kmem();
+    if sc(&k, "irq_refused") != 0 { bad.push(format!("{} requests in IRQ context", sc(&k, "irq_refused"))); }
+    if sc(&k, "phys_refused") != 0 { bad.push(format!("{} physical addresses of scattered memory asked for", sc(&k, "phys_refused"))); }
+    let m = format!("{secs:.1}s peak {} pages {}", sc(&k, "peak_pages"), bad.join("; "));
+    if bad.is_empty() { pass(NAME, m) } else { fail(NAME, m) }
+}
+
 /// The slow path of `GlobalAlloc::alloc`, driven by the probes of mm/src/kfail.rs (the buddy really has no block for
 /// Largest free buddy order from `/proc/kmemstat` (-1 when unreadable).
 fn largest_free_order() -> i64 {
@@ -1159,6 +1271,9 @@ fn case_kfrag() -> u32 {
         for _ in 0..700 {
             let c = unsafe { socket(2, 1, 0) };
             if c < 0 { let e = errno(); note("socket", okerr(e), format!("errno {e}")); refused += 1; break; }
+            // Each socket takes about 0.5 MiB of buffers. Leave memory for the steps below: with none left the OOM killer
+            // rightly ends this process, and that is not what this case is about.
+            if socks.len() % 8 == 0 { let k = kmem(); if k.ok && k.free < k.reserve + 16384 { unsafe { close(c); } break; } }
             unsafe { fcntl(c, 4, 0x800); }
             if unsafe { connect(c, &sa, 16) } < 0 { let e = errno(); if e != 115 && !okerr(e) { note("connect", false, format!("errno {e}")); } }
             socks.push(c);
@@ -1259,6 +1374,19 @@ fn case_kfrag() -> u32 {
                 }
             }
         }
+        // A mapping table above 512 KiB and forks of it, with only single pages free.
+        let s0 = kmem().ctr.get("scattered_heap_blocks").copied().unwrap_or(0);
+        let (p, e) = stripe(6000);
+        note("6000 mappings", e == 0, format!("errno {e}"));
+        for _ in 0..10 {
+            let c = unsafe { fork() };
+            if c == 0 { unsafe { _exit(0); } }
+            if c < 0 { note("fork with 6000 mappings", false, format!("errno {}", errno())); break; }
+            let st = reap(c);
+            note("child of a process with 6000 mappings", st == 0, format!("status {st:#x}"));
+        }
+        if !p.is_null() { unsafe { munmap(p, 6000 * 4096); } }
+        println!("kfrag: {} scattered heap blocks for that", kmem().ctr.get("scattered_heap_blocks").copied().unwrap_or(0) - s0);
         for s in socks { unsafe { close(s); } }
         for p in pipes { unsafe { close(p[0]); close(p[1]); } }
         (bad, 0)
@@ -1272,7 +1400,8 @@ fn case_kfrag() -> u32 {
     if unsafe { kill(1, 0) } != 0 { bad.push("init gone".to_string()); }
     let slack = base.total / 50 + 4096;
     if k.ok && base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
-    let m = format!("free_pages {} -> {} {secs:.1}s {}", base.free, k.free, bad.join("; "));
+    let m = format!("free_pages {} -> {} ({} freed heap pages not collected yet) {secs:.1}s {}", base.free, k.free,
+        k.ctr.get("scattered_heap_pending_pages").copied().unwrap_or(-1), bad.join("; "));
     if bad.is_empty() { pass("kfrag", m) } else { fail("kfrag", m) }
 }
 
@@ -2501,7 +2630,13 @@ fn case_sparse_tables() -> u32 {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
-        thread::spawn(|| { knob_cmd("nofail linger 4000"); });
+        // With a descriptor table of its own: in a shared one the write itself holds the file position lock, a sleeping lock
+        // that a kill waits for as well, and the scope would not be what is tested.
+        thread::spawn(|| {
+            extern "C" { fn unshare(flags: i32) -> i32; }
+            if unsafe { unshare(0x400) } != 0 { println!("knofail-linger2: unshare(CLONE_FILES): errno {}", errno()); std::process::exit(9); }
+            knob_cmd("nofail linger 4000");
+        });
         scope_alive();
         thread::sleep(Duration::from_millis(100));
         std::process::exit(0);
@@ -2539,6 +2674,7 @@ fn main() {
     if on("mapcount_w") { f += case_mapcount_w(); }
     // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest
     if want.as_deref() == Some("kheap_pressure") { f += case_kheap_pressure(); }
+    if want.as_deref() == Some("kscatter") { f += case_kscatter(); }
     if want.as_deref() == Some("kslow") { f += case_kslow(); }
     if want.as_deref() == Some("knofail") { f += case_knofail(); }
     if want.as_deref() == Some("xfsnofail") { f += case_xfsnofail(&std::env::args().nth(2).unwrap_or_default()); }
