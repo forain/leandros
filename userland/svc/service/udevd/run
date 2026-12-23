@@ -35,9 +35,13 @@ mkdir -p /run/udev/rules.d
         p=${p#/sys}
         echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", DEVPATH==\"$p|$p/*\", ENV{UDISKS_SYSTEM}=\"1\""
     done < /proc/self/mountinfo | sort -u
-    dmesg | sed -n 's/^.*\[BLK\] boot disk: [A-Za-z ]* \([0-9A-Fa-f-]*\)$/\1/p' | head -n 1 | while read -r id; do
-        [ -n "$id" ] && echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", ENV{ID_PART_TABLE_UUID}==\"$id\", ENV{UDISKS_SYSTEM}=\"1\""
-    done
+    # In the shell itself: the image has no sed.
+    while read -r line; do
+        case $line in *'[BLK] boot disk: '*) ;; *) continue ;; esac
+        id=${line##* }
+        case $id in ''|*[!0-9A-Fa-f-]*) ;; *) echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", ENV{ID_PART_TABLE_UUID}==\"$id\", ENV{UDISKS_SYSTEM}=\"1\"" ;; esac
+        break
+    done < /proc/klog
 } > /run/udev/rules.d/75-system-disk.rules
 # Coldplug: the events of the devices that were there before udevd. Then say that the data is complete (ports/udev/udev-env).
 (
