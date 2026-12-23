@@ -331,14 +331,14 @@ fn scan_one(bus: u8, hc: &Controller, port: u8, route: u32, ccs: bool, changed: 
 /// Poll every hub port of `bus` (GET_STATUS). A hub enumerated during the
 /// pass is scanned in the same pass. Returns the number of devices added.
 fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
-    let mut done: Vec<u8> = Vec::new();
+    let mut done: Vec<u32> = Vec::new();
     let mut added = 0;
     loop {
-        let next = HUBS.lock().iter().find(|(b, h)| *b == bus && !done.contains(&h.slot)).map(|x| x.1);
+        let next = HUBS.lock().iter().find(|(b, h)| *b == bus && !done.contains(&h.serial)).map(|x| x.1);
         let Some(h) = next else { break };
-        done.push(h.slot);
+        done.push(h.serial);
         for p in 1..=h.nports {
-            if !HUBS.lock().iter().any(|(b, x)| *b == bus && x.slot == h.slot) { break; }
+            if !HUBS.lock().iter().any(|(b, x)| *b == bus && x.serial == h.serial) { break; }
             let Some((st, ch)) = xhci::hub_port_status(hc, &h, p) else { break };
             let changed = ch & xhci::HUB_PC_CONNECTION != 0;
             if changed { xhci::hub_clear_port_feature(hc, &h, p, xhci::HUB_FEAT_C_CONNECTION); }

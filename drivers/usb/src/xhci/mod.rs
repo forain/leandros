@@ -1267,11 +1267,11 @@ fn parse_config(d: &[u8]) -> ConfigInfo {
     ci
 }
 
-fn get_string(hc: &Hc, slot: u8, idx: u8, langid: u16) -> String {
+fn get_string(hc: &Hc, slot: u8, serial: u32, idx: u8, langid: u16) -> String {
     let mut s = String::new();
     if idx == 0 { return s; }
     let mut buf = [0u8; 255];
-    let Ok(n) = control(hc, slot, 0x80, 6, 0x0300 | idx as u16, langid, CtrlData::In(&mut buf), ENUM_CTRL_TIMEOUT_MS)
+    let Ok(n) = control_on(hc, slot, serial, 0x80, 6, 0x0300 | idx as u16, langid, CtrlData::In(&mut buf), ENUM_CTRL_TIMEOUT_MS)
     else { return s };
     let n = n.min(buf[0] as usize);
     let mut i = 2;
@@ -1490,9 +1490,9 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
         Ok(n) if n >= 4 => u16::from_le_bytes([langs[2], langs[3]]),
         _ => 0x0409,
     };
-    let manufacturer = get_string(hc, slot, dd[14], lang);
-    let product_name = get_string(hc, slot, dd[15], lang);
-    let persist_serial = get_string(hc, slot, dd[16], lang);
+    let manufacturer = get_string(hc, slot, serial, dd[14], lang);
+    let product_name = get_string(hc, slot, serial, dd[15], lang);
+    let persist_serial = get_string(hc, slot, serial, dd[16], lang);
 
     let address = {
         let x = hc.lock();
@@ -1508,7 +1508,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
     };
 
     if dev_class == 0x09 {
-        let hub = setup_hub(hc, slot, speed, ci.value, port, route, tt)?;
+        let hub = setup_hub(hc, slot, serial, speed, ci.value, port, route, tt)?;
         return Ok(Enumerated { info, bulk: None, hid: Vec::new(), hub: Some(hub), audio: None });
     }
 
@@ -1768,6 +1768,9 @@ pub fn release_slot(hc: &Hc, slot: u8) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct HubPorts {
     pub slot: u8,
+    /// Which device this is (`Slot::serial`): every request names it, so one for a hub that was unplugged never goes to the next device on
+    /// the slot id.
+    pub serial: u32,
     pub root_port: u8,
     /// Route string of the hub itself (0 = on a root port).
     pub route: u32,
@@ -1803,17 +1806,17 @@ use crate::hubproto::{self, ChildSpeed};
 /// context Hub bit and port count, then power every downstream port.
 /// A SuperSpeed hub reads the 0x2A descriptor and is told its tier with
 /// SET_HUB_DEPTH; it has no transaction translator.
-fn setup_hub(hc: &Arc<Hc>, slot: u8, speed: u8, config: u8, root_port: u8, route: u32, tt: u32)
+fn setup_hub(hc: &Arc<Hc>, slot: u8, serial: u32, speed: u8, config: u8, root_port: u8, route: u32, tt: u32)
     -> Result<HubPorts, &'static str>
 {
     let ss = speed >= SPEED_SS;
     let depth = hubproto::route_depth(route);
     if depth >= hubproto::MAX_DEPTH { return Err("hub nested too deep"); }
-    control(hc, slot, 0x00, 9, config as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+    control_on(hc, slot, serial, 0x00, 9, config as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "SET_CONFIGURATION failed")?;
     let (wvalue, len) = hubproto::descriptor_request(ss);
     let mut hd = [0u8; 12];
-    let n = control(hc, slot, 0xA0, 6, wvalue, 0, CtrlData::In(&mut hd[..len]), ENUM_CTRL_TIMEOUT_MS)
+    let n = control_on(hc, slot, serial, 0xA0, 6, wvalue, 0, CtrlData::In(&mut hd[..len]), ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "GET_DESCRIPTOR(hub) failed")?;
     let desc = hubproto::parse_descriptor(ss, &hd[..n.min(len)])?;
     if desc.reported_ports > desc.nports {
@@ -1821,36 +1824,40 @@ fn setup_hub(hc: &Arc<Hc>, slot: u8, speed: u8, config: u8, root_port: u8, route
                  slot, desc.reported_ports, desc.nports);
     }
     if ss {
-        control(hc, slot, 0x20, hubproto::REQ_SET_HUB_DEPTH, depth as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+        control_on(hc, slot, serial, 0x20, hubproto::REQ_SET_HUB_DEPTH, depth as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_HUB_DEPTH failed")?;
     }
     let (nports, power_ms) = (desc.nports, desc.power_ms);
     let ttt = if speed == SPEED_HS { ((desc.characteristics >> 5) & 3) as u32 } else { 0 };
-    let in_phys = hc.lock().build_hub_input(slot, nports, ttt).ok_or("slot vanished")?;
-    match run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24)) {
+    let in_phys = {
+        let mut x = hc.lock();
+        if x.serial(slot) != serial { return Err("slot vanished"); }
+        x.build_hub_input(slot, nports, ttt).ok_or("slot vanished")?
+    };
+    match run_cmd_on(hc, slot, serial, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24)) {
         Ok((CC_SUCCESS, _)) => {}
         Ok((cc, _)) => usb_log!("[XHCI] slot {}: hub slot context not accepted (cc {}), continuing\n", slot, cc),
         Err(_) => usb_log!("[XHCI] slot {}: hub Configure Endpoint timed out, continuing\n", slot),
     }
     for p in 1..=nports {
-        let _ = control(hc, slot, 0x23, HUB_REQ_SET_FEATURE, HUB_FEAT_PORT_POWER, p as u16,
+        let _ = control_on(hc, slot, serial, 0x23, HUB_REQ_SET_FEATURE, HUB_FEAT_PORT_POWER, p as u16,
                         CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
     }
     sleep_ms(power_ms);
-    Ok(HubPorts { slot, root_port, route, depth, nports, speed, tt })
+    Ok(HubPorts { slot, serial, root_port, route, depth, nports, speed, tt })
 }
 
 /// GET_STATUS of hub downstream `port`: (wPortStatus, wPortChange).
 pub fn hub_port_status(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Option<(u16, u16)> {
     let mut b = [0u8; 4];
-    match control(hc, hub.slot, 0xA3, HUB_REQ_GET_STATUS, 0, port as u16, CtrlData::In(&mut b), ENUM_CTRL_TIMEOUT_MS) {
+    match control_on(hc, hub.slot, hub.serial, 0xA3, HUB_REQ_GET_STATUS, 0, port as u16, CtrlData::In(&mut b), ENUM_CTRL_TIMEOUT_MS) {
         Ok(4) => Some((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]))),
         _ => None,
     }
 }
 
 pub fn hub_clear_port_feature(hc: &Arc<Hc>, hub: &HubPorts, port: u8, feature: u16) {
-    let _ = control(hc, hub.slot, 0x23, HUB_REQ_CLEAR_FEATURE, feature, port as u16,
+    let _ = control_on(hc, hub.slot, hub.serial, 0x23, HUB_REQ_CLEAR_FEATURE, feature, port as u16,
                     CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
 }
 
@@ -1862,7 +1869,7 @@ pub fn enumerate_hub_port(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Result<Enum
     sleep_ms(100);
     let (st, _) = hub_port_status(hc, hub, port).ok_or("hub GET_STATUS failed")?;
     if st & HUB_PS_CONNECTION == 0 { return Err("device left during debounce"); }
-    control(hc, hub.slot, 0x23, HUB_REQ_SET_FEATURE, HUB_FEAT_PORT_RESET, port as u16,
+    control_on(hc, hub.slot, hub.serial, 0x23, HUB_REQ_SET_FEATURE, HUB_FEAT_PORT_RESET, port as u16,
             CtrlData::None, ENUM_CTRL_TIMEOUT_MS).map_err(|_| "hub port reset failed")?;
     let d = Deadline::after_ms(500);
     let st = loop {
