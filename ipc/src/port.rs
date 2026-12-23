@@ -286,11 +286,11 @@ fn dh_remove(id: u32) {
     None
 }
 
-#[cfg(feature = "kernel")]
 /// The ports of `create_for_user` by user. Taken before PORT_TABLE by whoever removes a port or sets its payer, so that count
 /// and entry change in one hold; apart from it, because a new user's record is allocated.
 static PORT_USERS: Mutex<Shares> = Mutex::new(Shares::new());
 
+#[cfg(feature = "kernel")]
 static PORT_TABLE: sched::lockwatch::TrackedMutex<PortTable> =
     sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_PORT_TABLE, PortTable::new());
 #[cfg(not(feature = "kernel"))]

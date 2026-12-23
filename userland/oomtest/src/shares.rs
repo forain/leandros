@@ -85,15 +85,55 @@ fn one(uid: u32, take: Take, n: u32) -> i32 {
     if st & 0x7f == 0 { st >> 8 & 0xff } else { -(st & 0x7f) }
 }
 
-/// `limit`: what the share must be. `clean` removes what outlives the processes.
-fn share(take: Take, each: u32, limit: std::ops::RangeInclusive<u32>, errno: i32, clean: fn()) -> Result<String, String> {
+/// A process takes a write lock as root and becomes user A, whose share is full: asking for a read lock instead is refused, and
+/// the write lock stays.
+fn convert_lock() -> Result<(), String> {
+    const AT: u32 = 2_000_000;
+    let (mut p, mut q) = ([0i32; 2], [0i32; 2]);
+    if unsafe { pipe(p.as_mut_ptr()) != 0 || pipe(q.as_mut_ptr()) != 0 } { return Err(format!("pipe: errno {}", err())); }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let first = take_lock(AT);
+        become_user(A);
+        let l = Flock { ty: 0, whence: 0, start: AT as i64 * 2, len: 1, pid: 0 };
+        let fd = unsafe { open(c(LOCKED).as_ptr(), 2, 0) };
+        let e = if first.is_err() || fd < 0 { -1 } else if unsafe { fcntl(fd, 6, &l as *const Flock) } == 0 { 0 } else { err() };
+        unsafe { write(p[1], e.to_ne_bytes().as_ptr(), 4); let mut b = 0u8; close(q[1]); read(q[0], &mut b, 1); _exit(0) }
+    }
+    let mut e = [0u8; 4];
+    unsafe { close(p[1]); close(q[0]); read(p[0], e.as_mut_ptr(), 4); }
+    // The type of the lock somebody else has there (2 = none).
+    let mut l = Flock { ty: 1, whence: 0, start: AT as i64 * 2, len: 1, pid: 0 };
+    let fd = unsafe { open(c(LOCKED).as_ptr(), 2, 0) };
+    let r = unsafe { fcntl(fd, 5, &mut l as *mut Flock) };
+    unsafe { close(fd); close(q[1]); close(p[0]); waitpid(pid, std::ptr::null_mut(), 0); }
+    let e = i32::from_ne_bytes(e);
+    if (r, e, l.ty) == (0, ENOLCK, 1) { Ok(()) } else { Err(format!("a lock converted beyond the share: errno {e}, then the lock has type {}", l.ty)) }
+}
+
+/// A memfd and a file of /proc, for a user who can't have more files in /tmp.
+fn nameless() -> Result<(), String> {
+    fn take(_: u32) -> Result<(), i32> {
+        extern "C" { fn memfd_create(n: *const c_char, fl: u32) -> i32; }
+        for _ in 0..500 {
+            if unsafe { memfd_create(c"shares".as_ptr(), 0) } < 0 || unsafe { open(c"/proc/self/mounts".as_ptr(), 0, 0) } < 0 { return Err(err()); }
+        }
+        Ok(())
+    }
+    match one(A, take, 0) { 0 => Ok(()), e => Err(format!("user {A} with a full share gets no memfd or /proc file: errno {e}")) }
+}
+
+/// `limit`: what the share must be. `full` is run while user A has all of it. `clean` removes what outlives the processes.
+fn share(take: Take, each: u32, limit: std::ops::RangeInclusive<u32>, errno: i32, full: fn() -> Result<(), String>, clean: fn()) -> Result<String, String> {
     let r = (|| {
         let (n, e, kids) = fill(A, take, each, *limit.end() + 1)?;
         let others = (one(B, take, 1_000_001), one(0, take, 1_000_002));
+        let more = full();
         end(&kids);
         clean();
         if e != errno || !limit.contains(&n) { return Err(format!("user {A} got {n} places, then errno {e}; want {limit:?}, errno {errno}")); }
         if others != (0, 0) { return Err(format!("meanwhile user {B} got errno {}, root errno {}", others.0, others.1)); }
+        more?;
         // Every place came back: the same number fits again.
         let (m, e, kids) = fill(A, take, each, *limit.end() + 1)?;
         end(&kids);
@@ -104,6 +144,8 @@ fn share(take: Take, each: u32, limit: std::ops::RangeInclusive<u32>, errno: i32
     clean();
     r
 }
+
+fn none() -> Result<(), String> { Ok(()) }
 
 fn take_pipe(_: u32) -> Result<(), i32> { if unsafe { pipe([0i32; 2].as_mut_ptr()) } == 0 { Ok(()) } else { Err(err()) } }
 fn take_pty(_: u32) -> Result<(), i32> { if unsafe { open(c"/dev/ptmx".as_ptr(), 2 | 0o400, 0) } >= 0 { Ok(()) } else { Err(err()) } }
@@ -191,14 +233,14 @@ pub fn run(what: &str) -> i32 {
     let r = match what {
         "offsets" => offsets(),
         // An eighth of RAM in buffers of 16 KiB, at most a quarter of the table.
-        "pipes" => share(take_pipe, 4000, 1024..=32768, ENFILE, || ()),
-        "ptys" => share(take_pty, 400, 1024..=1024, ENOSPC, || ()),
-        "ports" => share(take_port, 300, 1024..=1024, ENOMEM, || ()),
+        "pipes" => share(take_pipe, 4000, 1024..=32768, ENFILE, none, || ()),
+        "ptys" => share(take_pty, 400, 1024..=1024, ENOSPC, none, || ()),
+        "ports" => share(take_port, 300, 1024..=1024, ENOMEM, none, || ()),
         "locks" => std::fs::write(LOCKED, b"").map_err(|e| e.to_string())
             .and_then(|_| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(LOCKED, PermissionsExt::from_mode(0o666)).map_err(|e| e.to_string()) })
-            .and_then(|_| share(take_lock, 6000, 16384..=16384, ENOLCK, || ())),
-        "socks" => open_dir(SOCKS).and_then(|_| share(take_sock, 5000, 4096..=4096, ENOSPC, || empty(SOCKS))),
-        "tmpfs" => open_dir(FILES).and_then(|_| share(take_file, 20000, 16384..=16384, ENOSPC, || empty(FILES))),
+            .and_then(|_| share(take_lock, 6000, 16384..=16384, ENOLCK, convert_lock, || ())),
+        "socks" => open_dir(SOCKS).and_then(|_| share(take_sock, 5000, 4096..=4096, ENOSPC, none, || empty(SOCKS))),
+        "tmpfs" => open_dir(FILES).and_then(|_| share(take_file, 25000, 20480..=20480, ENOSPC, nameless, || empty(FILES))),
         _ => Err("offsets, pipes, ptys, ports, locks, socks or tmpfs".into()),
     };
     for d in [SOCKS, FILES] { let _ = std::fs::remove_dir_all(d); }

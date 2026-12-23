@@ -42,8 +42,11 @@ use sched::share::{Limits, Payer, Refused, Shares};
 /// VMO identity keeps the slot in its low 16 bits, so 32768 is the largest
 /// power of two (the name index masks) that fits both.
 pub(crate) const MAX_TMP_FILES: usize = 32768;
-/// One user holds half of the slots: a checkout or a build in /tmp takes many. The last eighth is for privileged tasks.
-pub(crate) const LIMITS: Limits = Limits { max: MAX_TMP_FILES, reserve: MAX_TMP_FILES / 8, share: MAX_TMP_FILES / 2 };
+/// One user holds five eighths of the slots with files that have a name: a checkout or a build in /tmp takes many.
+pub(crate) const NAMED_SHARE: usize = MAX_TMP_FILES / 8 * 5;
+/// Another eighth is there for slots without a name (memfds, generated /proc files, unlinked files that are open), so a
+/// user with a full /tmp can still open those. The last eighth of the pool is for privileged tasks.
+pub(crate) const LIMITS: Limits = Limits { max: MAX_TMP_FILES, reserve: MAX_TMP_FILES / 8, share: NAMED_SHARE + MAX_TMP_FILES / 8 };
 /// Slots a fresh pool grows to on its first claim; every growth doubles.
 const FIRST_CAP: usize = 512;
 /// A stored path is shorter than this (PATH_MAX, NUL included).
@@ -174,8 +177,9 @@ pub(crate) struct TmpPool {
     table:  alloc::vec::Vec<u16>,
     /// In-use slot count.
     count:  usize,
-    /// Slots by the user who claimed them.
+    /// Slots by the user who claimed them, and those of them that have a name.
     users:  Shares,
+    named:  Shares,
     /// Last inode number handed out; every claim takes the next one.
     next_ino: u64,
     /// Last object serial handed out (see `TmpFileEntry::serial`).
@@ -196,7 +200,7 @@ impl TmpPool {
         Self { e: Vec::new(), xattr: Vec::new(),
                parent: Vec::new(), first: Vec::new(), next: Vec::new(), prev: Vec::new(),
                hash: Vec::new(), phash: Vec::new(), nalias: Vec::new(), used: Vec::new(),
-               table: Vec::new(), count: 0, users: Shares::new(), next_ino: 0, next_serial: 0 }
+               table: Vec::new(), count: 0, users: Shares::new(), named: Shares::new(), next_ino: 0, next_serial: 0 }
     }
 
     // ── growth ──────────────────────────────────────────────────────────────
@@ -357,8 +361,11 @@ impl TmpPool {
             .map(|(k, w)| k * 64 + (!*w).trailing_zeros() as usize)
     }
 
-    /// May `p` claim one more slot?
-    pub(crate) fn may_claim(&self, p: Payer) -> Result<(), Refused> { LIMITS.check(p, self.users.of(p.uid), self.count) }
+    /// May `p` claim one more slot, for a file with a name if `named`?
+    pub(crate) fn may_claim(&self, p: Payer, named: bool) -> Result<(), Refused> {
+        if named && !p.privileged && self.named.of(p.uid) >= NAMED_SHARE { return Err(Refused::Share); }
+        LIMITS.check(p, self.users.of(p.uid), self.count)
+    }
 
     /// In-use slot count.
     pub(crate) fn count(&self) -> usize { self.count }
@@ -369,7 +376,10 @@ impl TmpPool {
     pub(crate) fn claim(&mut self, idx: usize, path: &[u8], ephemeral: bool) {
         self.release(idx);
         let uid = sched::cred::payer().uid;
-        let payer = if self.users.add(uid) { Some(uid) } else { None }; // no memory for a new user's count: this one goes uncounted
+        // No memory for a new user's count: this one goes uncounted.
+        let payer = if !self.users.add(uid) { None }
+            else if ephemeral || self.named.add(uid) { Some(uid) }
+            else { self.users.sub(uid); None };
         let e = &mut self.e[idx];
         e.payer = payer;
         e.in_use = true;
@@ -391,7 +401,7 @@ impl TmpPool {
     /// the slot's VMO.
     pub(crate) fn release(&mut self, idx: usize) {
         if !self.e[idx].in_use { return; }
-        if self.e[idx].named() { self.index_remove(idx); }
+        if self.e[idx].named() { self.unname(idx); }
         let to = self.e[idx].link_to;
         if to != 0 && to - 1 < self.e.len() {
             self.nalias[to - 1] = self.nalias[to - 1].saturating_sub(1);
@@ -435,9 +445,15 @@ impl TmpPool {
         out
     }
 
+    /// Named slot `idx` leaves the index and its user's count of names.
+    fn unname(&mut self, idx: usize) {
+        self.index_remove(idx);
+        if let Some(uid) = self.e[idx].payer { self.named.sub(uid); }
+    }
+
     /// Drop a slot's name but keep the inode (see `tmp_drop_name`).
     pub(crate) fn make_nameless(&mut self, idx: usize) {
-        if self.e[idx].named() { self.index_remove(idx); }
+        if self.e[idx].named() { self.unname(idx); }
         self.e[idx].ephemeral = true;
         self.e[idx].unlinked = true;
         self.fsck("make_nameless");
@@ -567,6 +583,7 @@ impl TmpPool {
         if links != total_alias { bad += 1; }
         if n != self.count { bad += 1; }
         if self.e.iter().filter(|e| e.payer.is_some()).count() != self.users.total() { bad += 1; }
+        if self.e.iter().filter(|e| e.payer.is_some() && e.named()).count() != self.named.total() { bad += 1; }
         if self.table.iter().filter(|&&v| v != 0).count() != indexed { bad += 1; }
         let cap = self.e.len();
         for l in [self.xattr.len(), self.parent.len(), self.first.len(), self.next.len(),

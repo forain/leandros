@@ -481,8 +481,11 @@ const _: () = assert!(MAX_TMP_FILES <= 1usize << VMO_ID_IDX_BITS);
 /// `MAX_TMP_FILES` slots exist and all are in use, or the heap is out of
 /// memory, or the calling task's user has its share; callers answer ENOSPC. Caller holds
 /// TMP_FILES and must NOT hold TMP_VMOS (order TMP_FILES -> TMP_VMOS).
-fn tmp_free_slot(tmp: &mut TmpPool) -> Option<usize> {
-    tmp.may_claim(sched::cred::payer()).ok()?;
+/// This one is for a slot without a name; `tmp_free_named` for one that gets a name.
+fn tmp_free_slot(tmp: &mut TmpPool) -> Option<usize> { tmp_free(tmp, false) }
+fn tmp_free_named(tmp: &mut TmpPool) -> Option<usize> { tmp_free(tmp, true) }
+fn tmp_free(tmp: &mut TmpPool, named: bool) -> Option<usize> {
+    tmp.may_claim(sched::cred::payer(), named).ok()?;
     if let Some(i) = tmp.free_slot() { return Some(i); }
     let cap = tmp.next_cap()?;
     {
@@ -6005,7 +6008,7 @@ pub fn init(owner_pid: u32) -> Option<u32> {
     {
         let mut tmp = TMP_FILES.lock();
         // The pool starts empty; grow it so slot 0 exists (and is free).
-        let first = tmp_free_slot(&mut *tmp);
+        let first = tmp_free_named(&mut *tmp);
         debug_assert_eq!(first, Some(0));
         tmp.claim(0, b"/run/user/0", false);
         let e = &mut tmp[0];
@@ -8828,7 +8831,7 @@ const TMPFS_INST_DIR: &[u8] = b"/.leandros-sb/tmpfs";
 /// there, whatever it is (an entry we did not create is never adopted).
 fn tmpfs_inst_mkdir(tmp: &mut TmpPool, path: &[u8], uid: u32, gid: u32, mode: u16) -> Result<(), i32> {
     if tmp_find(tmp, path).is_some() { return Err(-17); }
-    let idx = tmp_free_slot(tmp).ok_or(-28)?;
+    let idx = tmp_free_named(tmp).ok_or(-28)?;
     tmp.claim(idx, path, false);
     tmp[idx].is_dir = true;
     tmp[idx].uid = uid;
@@ -11454,7 +11457,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     }
                     if path.len() > MAX_TMP_PATH - 1 { return err_reply(-36); }
                     // Allocate a new slot.
-                    match tmp_free_slot(&mut *tmp) {
+                    // The kernel makes a memfd under such a name and takes the name away at once.
+                    match tmp_free(&mut tmp, !path.starts_with(b"/tmp/memfd:")) {
                         Some(idx) => {
                             tmp.claim(idx, path, false);
                             tmp[idx].is_dir   = false;
@@ -14065,26 +14069,40 @@ impl LockRecord {
     const fn empty() -> Self {
         Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, start: 0, end: 0, exclusive: false, in_use: false, payer: 0 }
     }
+    /// Does it belong to description `ofd`, or if that is 0 to process `pid`?
+    fn owned_by(&self, pid: u32, ofd: u32) -> bool { if ofd != 0 { self.ofd == ofd } else { self.ofd == 0 && self.pid == pid } }
 }
 
 static LOCKS: Mutex<alloc::vec::Vec<LockRecord>> = Mutex::new(alloc::vec::Vec::new());
 /// Records in use in `LOCKS` (bumped under the lock): close skips the table scan (and its global lock) while no lock exists.
 static LOCKS_LIVE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-/// Store `rec` for `payer` in a free record, growing the table if none is free. False:
-/// ENOLCK.
-fn lock_insert(locks: &mut alloc::vec::Vec<LockRecord>, payer: sched::share::Payer, mut rec: LockRecord) -> bool {
-    let (mut free, mut mine) = (None, 0);
+/// Give `rec` to `payer` in place of the records its owner has on the same file and that `pick` selects. Ok: were there any?
+/// Err: ENOLCK, and the owner keeps what it had.
+fn lock_replace(locks: &mut alloc::vec::Vec<LockRecord>, payer: sched::share::Payer, mut rec: LockRecord,
+                pick: impl Fn(&LockRecord) -> bool) -> Result<bool, ()> {
+    let goes = |l: &LockRecord| l.in_use && l.key == rec.key && l.owned_by(rec.pid, rec.ofd) && pick(l);
+    let (mut free, mut mine, mut gone) = (None, 0, 0);
     for (i, l) in locks.iter().enumerate() {
-        if !l.in_use { if free.is_none() { free = Some(i); } } else if l.payer == payer.uid { mine += 1; }
+        if l.in_use && !goes(l) { if l.payer == payer.uid { mine += 1; } continue; }
+        if l.in_use { gone += 1; }
+        if free.is_none() { free = Some(i); }
     }
-    if LOCK_LIMITS.check(payer, mine, LOCKS_LIVE.load(atomic::Ordering::Relaxed)).is_err() { return false; }
+    LOCK_LIMITS.check(payer, mine, LOCKS_LIVE.load(atomic::Ordering::Relaxed) - gone).map_err(|_| ())?;
+    let at = match free {
+        Some(i) => i,
+        None => {
+            if locks.len() >= MAX_LOCKS || locks.try_reserve(1).is_err() { return Err(()); }
+            locks.push(LockRecord::empty());
+            locks.len() - 1
+        }
+    };
+    if gone != 0 { for l in locks.iter_mut() { if goes(l) { *l = LockRecord::empty(); } } }
     rec.payer = payer.uid;
-    if let Some(i) = free { locks[i] = rec; LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release); return true; }
-    if locks.len() >= MAX_LOCKS || locks.try_reserve(1).is_err() { return false; }
-    locks.push(rec);
+    locks[at] = rec;
     LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release);
-    true
+    LOCKS_LIVE.fetch_sub(gone, atomic::Ordering::Release);
+    Ok(gone != 0)
 }
 
 /// Identify the lock domain of a vnode. Only regular tmpfs/mounted files are lockable.
@@ -14237,8 +14255,7 @@ fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32, ofd: u32,
                mut pick: impl FnMut(&LockRecord) -> bool) -> bool {
     let mut cleared = false;
     for l in locks.iter_mut() {
-        let own = if ofd != 0 { l.ofd == ofd } else { l.ofd == 0 && l.pid == pid };
-        if l.in_use && l.key == key && own && pick(l) {
+        if l.in_use && l.key == key && l.owned_by(pid, ofd) && pick(l) {
             *l = LockRecord::empty();
             LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release);
             cleared = true;
@@ -14404,12 +14421,11 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
         // No sub-range splitting: a new grant simply supersedes any range
         // this same pid already held that overlaps it — which can release
         // bytes or downgrade exclusive to shared, so it wakes like a release.
-        let cleared = locks_clear(&mut locks, key, pid, own_ofd,
-                                  |l| ranges_overlap(l.start, l.end, start, end));
-        let ok = lock_insert(&mut locks, payer, LockRecord { key, slot, pid, ofd: own_ofd, start, end, exclusive, in_use: true, payer: 0 });
+        let rec = LockRecord { key, slot, pid, ofd: own_ofd, start, end, exclusive, in_use: true, payer: 0 };
+        let r = lock_replace(&mut locks, payer, rec, |l| ranges_overlap(l.start, l.end, start, end));
         drop(locks);
-        if cleared { locks_released(key); }
-        Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
+        if r == Ok(true) { locks_released(key); }
+        Some(if r.is_ok() { ok_reply() } else { err_reply(-37) }) // ENOLCK
     };
     if cmd == F_SETLK { return try_grant().unwrap_or_else(|| err_reply(-11)); } // EAGAIN
     // F_SETLKW: parked on the domain's lock tag, woken by every release.
@@ -14444,11 +14460,11 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
         let mut locks = LOCKS.lock();
         if find_conflict(&*locks, key, pid, 0, 0, u64::MAX, exclusive).is_some() { return None; }
         // A conversion replaces the holder's own lock (EX -> SH releases).
-        let cleared = locks_clear(&mut locks, key, pid, 0, |_| true);
-        let ok = lock_insert(&mut locks, payer, LockRecord { key, slot, pid, ofd: 0, start: 0, end: u64::MAX, exclusive, in_use: true, payer: 0 });
+        let rec = LockRecord { key, slot, pid, ofd: 0, start: 0, end: u64::MAX, exclusive, in_use: true, payer: 0 };
+        let r = lock_replace(&mut locks, payer, rec, |_| true);
         drop(locks);
-        if cleared { locks_released(key); }
-        Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
+        if r == Ok(true) { locks_released(key); }
+        Some(if r.is_ok() { ok_reply() } else { err_reply(-37) }) // ENOLCK
     };
     if nonblock { return try_grant().unwrap_or_else(|| err_reply(-11)); } // EWOULDBLOCK
     // Parked on the domain's lock tag, woken by every release (see F_SETLKW).
@@ -17627,7 +17643,7 @@ fn handle_mkdir(pid: u32, path_ptr: usize, mode: u32) -> Message {
         // caller needs write + search on the parent, checked in Linux's
         // order (see `tmp_create_gate`: EEXIST before the write check).
         if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return err_reply(e); }
-        let idx = match tmp_free_slot(&mut *tmp) {
+        let idx = match tmp_free_named(&mut *tmp) {
             Some(i) => i,
             None    => return err_reply(-28), // ENOSPC
         };
@@ -17690,7 +17706,7 @@ fn handle_mknod(pid: u32, path_ptr: usize, mode: u32, dev: u64) -> Message {
         let cred = cred_of(pid);
         let mut tmp = TMP_FILES.lock();
         if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return err_reply(e); }
-        let idx = match tmp_free_slot(&mut *tmp) {
+        let idx = match tmp_free_named(&mut *tmp) {
             Some(i) => i,
             None    => return err_reply(-28), // ENOSPC
         };
@@ -18022,7 +18038,7 @@ fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
     let mut tmp = TMP_FILES.lock();
     // A socket node is an entry like any other: write + search on the parent.
     if let Err(e) = tmp_create_gate(&tmp, tpath, &cred) { return e; }
-    let idx = match tmp_free_slot(&mut *tmp) {
+    let idx = match tmp_free_named(&mut *tmp) {
         Some(i) => i, None => return -28, // ENOSPC
     };
     tmp.claim(idx, tpath, false);
@@ -18080,7 +18096,9 @@ fn mounted_sock_prune(uid: Option<u32>) {
             p.extend_from_slice(&e.path);
             (e.port, e.ino, p)
         };
-        if matches!(mounted_lstat(port, &path), Ok((_, _, _, n)) if n == ino) { i += 1; continue; }
+        // Any other error (the caller may not look into that directory, no memory) says nothing about the node.
+        let gone = match mounted_lstat(port, &path) { Ok((_, _, _, n)) => n != ino, Err(e) => e == -2 || e == -20 };
+        if !gone { i += 1; continue; }
         let mut t = MOUNTED_SOCKS.lock();
         if t.get(i).map_or(false, |e| e.port == port && e.ino == ino && e.path == path) { t.swap_remove(i); } else { i += 1; }
     }
@@ -18295,7 +18313,7 @@ fn handle_symlink(pid: u32, target_ptr: usize, link_ptr: usize) -> Message {
         let cred = cred_of(pid);
         let mut tmp = TMP_FILES.lock();
         if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return err_reply(e); }
-        let idx = match tmp_free_slot(&mut *tmp) {
+        let idx = match tmp_free_named(&mut *tmp) {
             Some(i) => i,
             None    => return err_reply(-28), // ENOSPC
         };
@@ -18478,7 +18496,7 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize) -> Message {
             if xattr::hardlink_denied_c(&tmp_meta(&tmp[owner]), &cred, may_rw) {
                 return err_reply(-1); // EPERM — protected_hardlinks
             }
-            let idx = match tmp_free_slot(&mut *tmp) {
+            let idx = match tmp_free_named(&mut *tmp) {
                 Some(i) => i,
                 None    => return err_reply(-28), // ENOSPC
             };
