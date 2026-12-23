@@ -29,7 +29,8 @@ _spec.loader.exec_module(lk)
 # group. Our /etc/shadow is 0600 root:root and the image has no `shadow` group, so setgid would be setgid gid 0 and read
 # nothing: a non-root caller (lock screen, su -l from a user) could never verify its own password. Use the RHEL/Fedora
 # arrangement that fits root-only shadow: setuid root, no group dependence. unix_chkpwd itself only lets a non-root caller
-# check its own account. An `apk upgrade` of linux-pam installs the package's mode all the same; init repairs it at boot.
+# check its own account. The package linux-pam-leandros (forain/leandros-apk) has this mode itself and keeps it through
+# `apk upgrade`; with Alpine's linux-pam an upgrade installs Alpine's mode, and init repairs it at the next boot.
 MODES = {"/usr/sbin/unix_chkpwd": 0o4755}
 
 ALLOWED_SCRIPTS = ("trigger", "pre-deinstall", "post-deinstall", "pre-upgrade", "post-upgrade")
