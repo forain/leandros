@@ -6477,14 +6477,25 @@ static ORIG_PEER: Mutex<alloc::vec::Vec<(u32, usize, IpEndpoint, IpEndpoint)>> =
 
 /// nftables OUTPUT chain for a host-local connect (podnat L2): `fib daddr type local` + DNAT redirects
 /// 127.0.0.1:H / nicip:H to the container. getpeername keeps the original (see `ORIG_PEER`).
+/// Outside the initial namespace: for a connect to any address, by the rules of the socket's namespace.
 fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoint) -> (IpAddress, IpEndpoint) {
-    if !nfnl::has_tables(0) || sock_netns(pid, slot) != 0 { return (ip, ep) }
+    if !nfnl::any_tables() { return (ip, ep) }
+    let ns = sock_netns(pid, slot);
+    if !nfnl::translates_out(ns) { return (ip, ep) }
     let l4 = match sock_entry(pid, fd).map(|e| e.sock_type) {
         Some(t) if t == SOCK_STREAM as u8 => 6u8,
         Some(t) if t == SOCK_DGRAM as u8 => 17u8,
         _ => return (ip, ep),
     };
-    let (mut m, v6) = match ip {
+    let (mut m, v6) = if ns != 0 {
+        let oif = iface::route_select(ns, ip).and_then(vif::rule_if).map_or(nfnl::Ifc::NONE, |v| v.1);
+        let m = nfnl::Pkt { l4, dport: ep.port, oif, local: vif::is_addr_in(ns, ip), ..nfnl::Pkt::BLANK };
+        // The source is chosen with the route, after this: one of the interface, or the same address.
+        match ip {
+            IpAddress::Ipv4(a) => (nfnl::Pkt { src: if m.local { a.0 } else { [0; 4] }, dst: a.0, ..m }, false),
+            IpAddress::Ipv6(a) => (nfnl::Pkt { v6: Some((if m.local { a.0 } else { [0; 16] }, a.0)), ..m }, true),
+        }
+    } else { match ip {
         IpAddress::Ipv4(a) => {
             let d = a.0;
             if !fwd::host_local(d) { return (ip, ep) }
@@ -6497,10 +6508,10 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
             if !lo && !ip6::is_host6(&d) { return (ip, ep) }
             (nfnl::Pkt { l4, dport: ep.port, oif: nfnl::Ifc::LO, local: true, v6: Some((d, d)), ..nfnl::Pkt::BLANK }, true)
         }
-    };
+    } };
     // Only asked for a translation here: `nfhook` takes the packets themselves through output.
     m.again = true;
-    let nat = nfnl::eval(0, nfnl::H_OUT, &mut m).1;
+    let nat = nfnl::eval(ns, nfnl::H_OUT, &mut m).1;
     let real = match (nat, v6) {
         (nfnl::Nat::Dnat(c, cp), false) => IpEndpoint::new(IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(c[0], c[1], c[2], c[3])), if cp == 0 { ep.port } else { cp }),
         (nfnl::Nat::Dnat6(c, cp), true) => IpEndpoint::new(IpAddress::Ipv6(smoltcp::wire::Ipv6Address(c)), if cp == 0 { ep.port } else { cp }),
@@ -6516,7 +6527,7 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
 /// A datagram's source as the application knows the peer: the container's address maps back to the
 /// 127.0.0.1:H it sent to (see `ORIG_PEER`).
 fn nft_unorig(pid: u32, fd: usize, ep: IpEndpoint) -> IpEndpoint {
-    if !nfnl::has_tables(0) { return ep; }
+    if !nfnl::any_tables() { return ep; }
     let Some(slot) = fd_to_slot(fd) else { return ep };
     ORIG_PEER.lock().iter().find(|x| x.0 == pid && x.1 == slot && x.3 == ep).map_or(ep, |x| x.2)
 }

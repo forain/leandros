@@ -563,7 +563,7 @@ fn ports_of_short_and_fragmented_packets() {
 }
 
 /// A base chain of type nat.
-fn nat_base(name: &str, hook: u32) -> Vec<u8> {
+pub(crate) fn nat_base(name: &str, hook: u32) -> Vec<u8> {
     nft(3, 0x400, &[st(1, "t"), st(3, name), at(4 | NEST, &[n32(1, hook), n32(2, 0)].concat()), st(7, "nat")])
 }
 fn set_mark(kind: &str, key: u32, v: u32) -> Vec<Vec<u8>> {

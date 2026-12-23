@@ -111,23 +111,30 @@ static void scenario(const char *label, const char *json)
 }
 
 /* What a connection to 127.0.0.1:port over lo gets within 1.5 s: 0, or an errno (ETIMEDOUT: nothing). */
-static int lo_connect(int port, int listening)
+/* The listener is at 127.0.0.1:port; the connection goes to `to`:tp and has that peer. */
+static int connect_via(const char *to, int tp, int port, int listening)
 {
+    struct sockaddr_in t = { .sin_family = AF_INET, .sin_port = htons(tp) }, who = { 0 };
+    inet_pton(AF_INET, to, &t.sin_addr);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1, e = 0;
     socklen_t n = sizeof e;
     struct pollfd p = { .fd = c, .events = POLLOUT };
     setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (listening && (bind(l, (void *)&a, sizeof a) != 0 || listen(l, 4) != 0)) { e = -errno; goto out; }
-    if (connect(c, (void *)&a, sizeof a) == 0) goto out;
+    if (connect(c, (void *)&t, sizeof t) == 0) goto out;
     if (errno != EINPROGRESS) { e = errno; goto out; }
     if (poll(&p, 1, 1500) <= 0) e = ETIMEDOUT;
     else getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &n);
+    n = sizeof who;
+    if (e == 0 && (getpeername(c, (void *)&who, &n) != 0 || who.sin_port != t.sin_port || who.sin_addr.s_addr != t.sin_addr.s_addr)) e = EPROTO;
 out:
     close(l);
     close(c);
     return e;
 }
+
+static int lo_connect(int port, int listening) { return connect_via("127.0.0.1", port, port, listening); }
 
 /* Input and output rules decide over what this namespace receives and sends. */
 static void filter(const char *ns)
@@ -152,6 +159,10 @@ static void filter(const char *ns)
                                   "nft add rule inet fw in tcp dport 7787 ct state new accept && nft add rule inet fw in drop 2>&1", out, sizeof out) == 0);
     NAMED("a new flow passes by its rule and its answers by state", lo_connect(7787, 1) == 0);
     NAMED("a new flow without a rule does not", lo_connect(7788, 1) == ETIMEDOUT);
+    NAMED("output translation loads", run("nft flush ruleset && nft add table ip nt && nft add chain ip nt o '{ type nat hook output priority -100; }' && "
+                                          "nft add rule ip nt o ip daddr 127.0.0.1 tcp dport 7789 counter dnat to 127.0.0.1:7790 2>&1", out, sizeof out) == 0);
+    NAMED("output translates a destination", connect_via("127.0.0.1", 7789, 7790, 1) == 0);
+    NAMED("output leaves another one", lo_connect(7791, 1) == 0);
     run("nft flush ruleset 2>&1", out, sizeof out);
     NAMED("without the rules it connects again", lo_connect(7788, 1) == 0);
 }

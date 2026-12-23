@@ -63,6 +63,16 @@ pub(crate) fn rule_if(sid: Sid) -> Option<(u16, crate::nfnl::Ifc)> {
     Some((x.netns, if x.kind == VifKind::Lo { crate::nfnl::Ifc::LO } else { crate::nfnl::Ifc::new(&x.name, x.ifindex) }))
 }
 
+/// Is `ip` an address of namespace `ns` (not the initial one)?
+pub(crate) fn is_addr_in(ns: u16, ip: smoltcp::wire::IpAddress) -> bool {
+    use smoltcp::wire::IpAddress::*;
+    if crate::iface::is_loopback(ip) { return true; }
+    VIFS.lock().iter().flatten().any(|x| x.netns == ns && match ip {
+        Ipv4(a) => x.addrs.iter().any(|&(b, _)| b == a.0),
+        Ipv6(a) => x.addrs6.iter().any(|&(b, _)| b == a.0),
+    })
+}
+
 /// The user namespace that owns `ns`, for the CAP_NET_ADMIN check
 /// (`ns_capable(CAP_NET_ADMIN, owner_userns(netns))`). 0 for the initial one.
 pub(crate) fn owner_userns(ns: u16) -> u16 { sched::ns::owner_userns(1, ns) }

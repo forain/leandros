@@ -2157,6 +2157,52 @@ static void nftnat_xbridge(void) {
     close(s);
 }
 
+/* nftnat_in_ns: the rules are the container's own. Prerouting there moves port 8080 to its port 80, output moves
+ * 10.97.0.1:9090 to the host's port 9091. */
+static int inns_body(void) {
+    int s = nl_sock(), idx = link_get(s, "eth0", NULL, NULL);
+    if (!idx || addr_add(s, idx, "10.97.0.2", 24) || link_set_up(s, idx)) return 1;
+    link_set_up(s, link_get(s, "lo", NULL, NULL));
+    close(s);
+    FILE *nf = fopen("/tmp/in.nft", "w");
+    if (!nf) return 2;
+    fputs("table ip inns {\n chain pre { type nat hook prerouting priority dstnat; policy accept;\n  tcp dport 8080 dnat to 10.97.0.2:80\n }\n"
+          " chain out { type nat hook output priority -100; policy accept;\n  ip daddr 10.97.0.1 tcp dport 9090 dnat to 10.97.0.1:9091\n }\n}\n", nf);
+    fclose(nf);
+    if (system("nft -f /tmp/in.nft >/tmp/in.err 2>&1") != 0) return 3;
+    int c = nn_connect("10.97.0.1", 9090);
+    if (c < 0) return 4;
+    close(c);
+    g_nn_mode = 0;
+    return nn_serve("10.97.0.1");
+}
+static void nftnat_in_ns(void) {
+    char ch = 'g', b[8] = { 0 };
+    int s = nl_sock();
+    unsigned char m0[6] = { 0x02, 0x00, 0x5e, 0x97, 0x00, 0x01 };
+    int ok = br_new(s, "br0", m0) == 0, b0 = link_get(s, "br0", NULL, NULL);
+    ok = ok && b0 > 0 && addr_add(s, b0, "10.97.0.1", 24) == 0 && link_set_up(s, b0) == 0;
+    CHECK("nftnat_in_ns: br0 10.97.0.1/24 is up", ok);
+    int l = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9091) };
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    ok = bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0;
+    pid_t sv = spawn_ns(inns_body);
+    int fc = netns_fd_of(sv);
+    ok = ok && veth_new_m(s, "vethS", "eth0", fc, b0) == 0 && link_set_up(s, link_get(s, "vethS", NULL, NULL)) == 0;
+    close(fc);
+    write(ctl[1], &ch, 1);
+    CHECK("nftnat_in_ns: output there translates, and its server is up", ok && rd_to(done_[0], &ch) == 1);
+    int c = nn_connect("10.97.0.2", 8080);
+    CHECK("nftnat_in_ns: prerouting there translates, and the answers back", c >= 0 && nn_poll(c, POLLIN, 8000) && read(c, b, 2) == 2 && !strcmp(b, "hi"));
+    if (c >= 0) close(c);
+    int rc = wait_child(sv);
+    char msg[96]; snprintf(msg, sizeof msg, "nftnat_in_ns: the server saw the client's own address (exit %d)", rc); CHECK(msg, rc == 0);
+    close(l);
+    link_del(s, link_get(s, "vethS", NULL, NULL)); link_del(s, b0);
+    close(s);
+}
+
 static const char FN_RULES_FMT_A[] =
  "table inet netavark {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n  ct state invalid drop\n  oifname \"br0\" drop\n }\n"
  " chain POSTROUTING { type nat hook postrouting priority srcnat; policy accept;\n  ip saddr 10.98.0.0/24 masquerade\n }\n}\n";
@@ -3045,6 +3091,7 @@ int main(int argc, char **argv) {
     if (want("nftnat_postnomasq")) nftnat_postnomasq();
     if (want("nftnat_nonat_ident")) nftnat_nonat_ident();
     if (want("nftnat_xbridge")) nftnat_xbridge();
+    if (want("nftnat_in_ns")) nftnat_in_ns();
     if (want("nftnat_masq_ok")) nftnat_masq_ok();
     if (want("fwd_udp")) fwd_udp();
     if (want("nftfwd_midflow_established")) nftfwd_midflow();
