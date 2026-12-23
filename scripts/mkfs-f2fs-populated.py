@@ -1544,24 +1544,10 @@ def main():
         m4_share_files.append(("/usr/share/cosmic/com.system76.CosmicPanel.Panel/v1", "plugins_wings",
                                "ports/cosmic-applets-panel/panel_plugins_wings"))
 
-    # leandros-applet — a minimal dependency-free wl_shm xdg_toplevel panel applet.
-    # cosmic-panel refuses to render its bar with no applet content (render()
-    # early-returns while actual_size<=20), and the real cosmic applets pull
-    # tokio+zbus+system services (timedate1/logind/upower) absent on LeandrOS. This
-    # tiny client draws one solid block so the panel has real content and commits
-    # frame 0. It is spawned by cosmic-panel via the desktop file staged into
-    # /usr/share/applications (m6-session-data/shared) whose stem matches the panel
-    # config's center applet name (com.system76.CosmicAppletTime). Pure-Rust wayland
-    # backend => only ld-musl at runtime.
-    m7w_applet = os.path.expanduser(
-        f"~/code/leandros-artifacts/m7w-applet/out/leandros-applet-{arch}")
-    if os.path.exists(m7w_applet):
-        bin_files.append(("leandros-applet", m7w_applet, 0o100755))
-
     # wl-globals — M9 Stage 0a instrument. Dumps the wl_registry of EVERY
     # wayland-* socket in $XDG_RUNTIME_DIR and exits, ignoring the environment
     # (so it reaches cosmic-comp, not the panel's embedded server that
-    # leandros-applet is handed via WAYLAND_SOCKET). Measurement only; nothing
+    # an applet is handed via WAYLAND_SOCKET). Measurement only; nothing
     # in the session depends on it.
     m9_wlglobals = os.path.expanduser(
         f"~/code/leandros-artifacts/m9-wlglobals/out/wl-globals-{arch}")
