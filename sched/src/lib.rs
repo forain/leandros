@@ -7744,9 +7744,9 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     }
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
-    let r = page_fault(addr, is_write, false);
-    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0),
-                       1 + mm::vmm::fault_extra() as u64);
+    let mut pages = 1;
+    let r = page_fault_pages(addr, is_write, false, &mut pages);
+    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0), pages);
     r
 }
 
@@ -7829,7 +7829,11 @@ pub fn prefault_current_range(ptr: usize, len: usize, read_only: bool) {
     }
 }
 
-fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
+fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool { page_fault_pages(addr, is_write, quiet, &mut 1) }
+
+/// `pages`: set to the number of pages a fault handled without I/O mapped. Read under the address-space lock: once that
+/// is dropped, another fault on this CPU may have replaced `mm::vmm::fault_extra`.
+fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -> bool {
     fn print_str(s: &str) {
         extern "C" { fn arch_serial_putc(c: u8); }
         for &b in s.as_bytes() {
@@ -7882,6 +7886,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // minflt: counted under `busy`, so the address space is ours.
             if matches!(f, mm::vmm::Fault::Handled) {
                 let n = 1 + mm::vmm::fault_extra() as u64;
+                *pages = n;
                 let _ = with_current_slot(|s| {
                     if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(n, Ordering::Relaxed); } }
                     s.minflt.fetch_add(n, Ordering::Relaxed)

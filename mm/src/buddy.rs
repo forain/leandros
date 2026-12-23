@@ -805,8 +805,8 @@ pub fn try_alloc(order: usize) -> Option<usize> {
     let loc = core::panic::Location::caller();
     let addr = match alloc_untracked(order) {
         Some(a) => a,
-        None if order > 0 => { pcp_drain_all(); alloc_untracked(order)? }
-        None => return None,
+        // Also for a single page: the last ones may be in another CPU's list.
+        None => { pcp_drain_all(); alloc_untracked(order)? }
     };
     if TAGS.load(Ordering::Relaxed) != 0 {
         let slot = site_slot(loc);
