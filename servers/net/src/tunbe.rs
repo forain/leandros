@@ -148,30 +148,27 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller)
 }
 
 fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
-    let found = {
-        let nss = NETNS.lock();
-        let v = VIFS.lock();
-        nss.iter().find_map(|(&ns, st)| st.sids.iter().copied()
-            .find(|&s| v[s as usize].as_ref().map_or(false, |x| x.tun == h && is_tun_kind(x.kind)))
-            .map(|s| (ns, s)))
-    };
-    let Some((ns, sid)) = found else { return };
-    if keep.is_some() {
-        let mut v = VIFS.lock();
-        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
-        sync_carriers(&mut v);
-        drop(v);
-        crate::nlsock::poll_notify();
-        return;
-    }
-    {
-        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
+    let (ns, sid) = {
+        // Found and let go in one hold of the locks: `move_link` may be taking it to another namespace.
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        let Some(st) = nss.get_mut(&ns).filter(|st| st.sids.contains(&sid)) else { return };
-        st.sids.retain(|&s| s != sid);
-        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; }
-    }
+        let Some((ns, sid)) = nss.iter().find_map(|(&ns, st)| st.sids.iter().copied()
+            .find(|&s| v[s as usize].as_ref().map_or(false, |x| x.tun == h && is_tun_kind(x.kind)))
+            .map(|s| (ns, s))) else { return };
+        if let Some(x) = v[sid as usize].as_mut() {
+            x.tun = NO_TUN;
+            if keep.is_some() { x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
+        }
+        if keep.is_some() {
+            sync_carriers(&mut v);
+            drop((v, nss));
+            crate::nlsock::poll_notify();
+            return;
+        }
+        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
+        if let Some(st) = nss.get_mut(&ns) { st.sids.retain(|&s| s != sid); }
+        (ns, sid)
+    };
     crate::vif::free_vifs(&[(ns, sid)]);
     crate::nlsock::poll_notify(); // DELLINK for the vanished tap
 }
@@ -1099,11 +1096,13 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, tns), CAP_NET_ADMIN) { return 1; }
     crate::vif::claim(tns);
     let _ = release(sid); // a bridge port leaves its bridge
-    {
+    let ifindex = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         nss.entry(tns).or_insert_with(|| NetNsState::new(tns));
         if nss[&tns].sids.len() + 1 > ns_sid_cap(tns) { return 23; }
+        // Whoever took it out of `ns` meanwhile (its program closed it, the namespace died) frees it.
+        if !nss.get(&ns).is_some_and(|st| st.sids.contains(&sid)) { return 19; }
         let Some(cur) = v[sid as usize].as_ref().map(|x| x.name) else { return 19 };
         let nm = &cur[..name_len(&cur)];
         let clash = nm == b"lo" || nss[&tns].sids.iter().any(|&q| v[q as usize].as_ref()
@@ -1112,15 +1111,23 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
             match pick_name(&nss[&tns], &v, b"eth%d", None) { Ok(n) => n, Err(e) => return e }
         } else { cur };
         let ifindex = { let st = nss.get_mut(&tns).unwrap(); let i = st.next_ifindex; st.next_ifindex += 1; i };
-        if let Some(st) = nss.get_mut(&ns) { st.sids.retain(|&q| q != sid); }
+        if let Some(st) = nss.get_mut(&ns) { st.sids.retain(|&q| q != sid); st.routes.retain(|r| r.oif != sid); }
         nss.get_mut(&tns).unwrap().sids.push(sid);
         let x = v[sid as usize].as_mut().unwrap();
         x.netns = tns; x.ifindex = ifindex; x.name = fin;
         x.admin_up = false; x.addrs.clear(); x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
         sync_carriers(&mut v);
+        ifindex
+    };
+    if let Some(s) = stack_for(sid).as_mut() {
+        // The interface may be gone again and `sid` another one's. A slot is free only after its stack, so while the
+        // stack is held the slot tells whose it is.
+        if !VIFS.lock()[sid as usize].as_ref().is_some_and(|x| x.netns == tns && x.ifindex == ifindex) { return 0; }
+        crate::procstat::leave(ns, s);
+        s.interface.set_net_ns(tns);
+        s.interface.update_ip_addrs(|v| v.clear());
     }
-    if let Some(s) = stack_for(sid).as_mut() { crate::procstat::leave(ns, s); s.interface.set_net_ns(tns); }
-    sync_addrs(sid, &[]);
+    resync_routes(tns, sid); // those of `ns` stay behind
     crate::mcast::forget_sid(sid, true);
     0
 }

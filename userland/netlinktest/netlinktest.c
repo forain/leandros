@@ -1225,6 +1225,71 @@ static int neigh_body(void) {
     waitpid(p, NULL, 0);
     return !found ? 9 : !arp ? 10 : 0;
 }
+/* A tap whose program closes it goes, also while it is moved to another namespace. */
+static int tap_move_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int go[2], up[2], end[2], ans[2], left = -1;
+    char ch = 0;
+    if (pipe(go) || pipe(up) || pipe(end) || pipe(ans)) return 3;
+    pid_t far = fork();
+    if (far == 0) {     /* the other namespace: at the end, how many of the taps it still has */
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(end[0], &ch, 1) != 1) _exit(1);
+        int n = 0;
+        for (int k = 0; k < 50; k++) {
+            n = proc_has("/proc/net/dev", "mv0:") + proc_has("/proc/net/dev", "eth0:");
+            if (!n) break;
+            usleep(100000);
+        }
+        if (write(ans[1], &n, sizeof n) != sizeof n) _exit(1);
+        _exit(0);
+    }
+    if (read(up[0], &ch, 1) != 1) return 4;
+    pid_t mover = fork();
+    if (mover == 0) {
+        int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), idx;
+        while (read(go[0], &idx, sizeof idx) == sizeof idx && idx) {
+            struct ifinfomsg i;
+            memset(&i, 0, sizeof i);
+            i.ifi_index = idx;
+            struct nlb m;
+            nl_begin(&m, RTM_NEWLINK, 0, &i, sizeof i);
+            nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &far, 4);
+            nl_do(s, &m);
+            if (write(up[1], &ch, 1) != 1) _exit(1);
+        }
+        _exit(0);
+    }
+    int bad = 0;
+    for (int k = 0; k < 300 && !bad; k++) {
+        int fd = open("/dev/net/tun", O_RDWR), idx;
+        char ifr[40];
+        memset(ifr, 0, sizeof ifr);
+        strcpy(ifr, "mv0");
+        *(short *)(ifr + 16) = 0x1002; /* IFF_TAP | IFF_NO_PI */
+        if (fd < 0 || ioctl(fd, TUNSETIFF, ifr) != 0 || !(idx = if_nametoindex("mv0"))) { bad = 5; break; }
+        if (write(go[1], &idx, sizeof idx) != sizeof idx) bad = 6;
+        for (volatile int d = 0; d < k * 200; d++) { }
+        close(fd);
+        if (read(up[0], &ch, 1) != 1) bad = 7;
+    }
+    int stop = 0;
+    if (write(go[1], &stop, sizeof stop) != sizeof stop) bad = 8;
+    waitpid(mover, NULL, 0);
+    if (write(end[1], &ch, 1) != 1 || read(ans[0], &left, sizeof left) != sizeof left) bad = 9;
+    waitpid(far, NULL, 0);
+    if (!bad && if_nametoindex("mv0")) bad = 10;
+    return bad ? bad : left ? 11 : 0;
+}
+static void tap_move_tests(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(tap_move_body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[96];
+    snprintf(msg, sizeof msg, "tap: closed while it is moved, it is gone from both namespaces (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
 static void neigh_tests(void) {
     fflush(stdout);
     pid_t p = fork();
@@ -1242,6 +1307,7 @@ int main(void) {
     sockdiag_tests();
     counter_tests();
     neigh_tests();
+    tap_move_tests();
     rtnl_write_tests();
     nl_opener();
     mcgone();
