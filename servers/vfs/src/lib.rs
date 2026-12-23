@@ -2941,7 +2941,7 @@ pub struct MountEntry {
     /// MS_NOSUID: execve ignores set-user-ID / set-group-ID bits of files
     /// on this mount; /proc/mounts lists `nosuid`.
     pub nosuid: bool,
-    /// MS_NOEXEC: no execve and no PROT_EXEC mapping of files on this mount. (MS_NODEV is the mount's `Serve::nodev`.)
+    /// MS_NOEXEC: no execve and no PROT_EXEC mapping of files on this mount. (MS_NODEV is `Serve::nodev`, asked in `dev_refused`.)
     pub noexec: bool,
     /// Set up in a user namespace other than the initial one: always nosuid and nodev, whatever a mount or remount asks
     /// (Linux `SB_I_NODEV` and `mnt_may_suid`).
@@ -4080,6 +4080,7 @@ pub fn set_tmpfs_root_flags(path: &[u8], ms_flags: usize) -> bool {
     let Some(i) = tmpfs_root_index(path) else { return false };
     // A tmpfs root is never read-only.
     let f = ms_to_mnt(TMPFS_ROOT_FLAGS[i].load(atomic::Ordering::Relaxed), ms_flags, ms_flags & 32 != 0) & !mnt::MNT_RDONLY;
+    mnt::note_noexec(f, path);
     TMPFS_ROOT_FLAGS[i].store(f, atomic::Ordering::Relaxed);
     true
 }
@@ -4117,6 +4118,8 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { mnt_to_st(tmpfs_flags_of(path)) }
 /// Nameless/ephemeral inodes (memfd, dmabuf, unlinked) are not on a mount
 /// and are never refused.
 pub fn fd_on_noexec_mount(file: &FileRef) -> bool {
+    // The usual system has no such mount: no lock for its mmaps.
+    if !ANY_NOEXEC.load(atomic::Ordering::Acquire) && !mnt::noexec_seen() { return false; }
     let Some(ofd) = file.e.as_ref().map(|e| e.ofd) else { return false };
     match desc_mnt_flags(ofd) {
         Some((_, fl)) if fl & mnt::MNT_NOEXEC != 0 => return true,
@@ -4124,6 +4127,11 @@ pub fn fd_on_noexec_mount(file: &FileRef) -> bool {
         Some((u16::MAX, _)) => return false,
         _ => {}
     }
+    file_system_noexec(file)
+}
+
+/// Is the file system `file` is on noexec, whatever mount the file was opened through?
+fn file_system_noexec(file: &FileRef) -> bool {
     let Some(VnodeKind::TmpFile { idx, .. }) = file.kind() else {
         // A mounted file system: the mount its server belongs to.
         if !ANY_NOEXEC.load(atomic::Ordering::Acquire) { return false; }
@@ -6371,7 +6379,11 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if let Some(hf) = cx.hidden_flags {
             // dirfd with no name in this namespace: the flags of the mount it
             // was opened on still apply (Linux: the fd keeps its vfsmount).
-            if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, hf)?; }
+            if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 {
+                // nodev is not for a device behind a link that leaves the mount (`mount_open_dev` has the last word).
+                let left = msg.tag == VFS_OPEN && hf & mnt::MNT_NODEV != 0 && dev_left_mount(cx.mnt_id, path, arg(msg, 1) as u32);
+                mnt_flag_check(msg.tag, msg, path, if left { hf & !mnt::MNT_NODEV } else { hf })?;
+            }
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
             if hf != 0 { return Ok(()); }
         } else {
@@ -6881,7 +6893,11 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
-                    let link = read_cstr_raw(arg(msg,0) as usize).map_or(false, |(p, n)| mnt::proc_link(&p[..n]));
+                    let link = read_cstr_raw(arg(msg,0) as usize).map_or(false, |(p, n)| {
+                        let fl = cx.hidden_flags.unwrap_or_else(|| mnt::flags_of(cx.ns.unwrap_or_else(sched::current_mntns), cx.mnt_id));
+                        mnt::note_noexec(fl, &p[..n]);
+                        mnt::proc_link(&p[..n])
+                    });
                     match cx.hidden_flags {
                         // The file of a /proc link is not on the proc mount.
                         _ if link => {}
@@ -8941,6 +8957,7 @@ fn tmpfs_inst_attr(n: u32) -> (u8, usize) {
 /// Record the mount flags (MS_* bits) and size limit of instance `n`.
 pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) {
     let f = (ms_flags & (TMPFS_MS_NOSUID | TMPFS_MS_NODEV | TMPFS_MS_NOEXEC) as usize) as u8;
+    mnt::note_noexec(f, TMPFS_INST_DIR);
     let mut t = TMPFS_INST_ATTR.lock();
     t.retain(|e| e.0 != n);
     if f != 0 || size_pages != 0 { t.push((n, f, size_pages)); }
@@ -11224,6 +11241,55 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
 }
 
+/// Is a device node refused that an open of the path at `path_ptr` found, on a volume that is nodev or not (`volume`)? On an
+/// `untrusted` one ([`MountEntry::untrusted`]) always, whatever a bind mount of it says.
+/// `landed` is the path the node really has. The flags are those of the mount the path lies in: of an alias or bind mount
+/// of the initial namespace alone, until a link has left it, else those of the volume too. A link that leads to another
+/// file system goes on by a path of its own, which is not registered.
+fn dev_refused(untrusted: bool, volume: bool, path_ptr: usize, opened: &[u8], landed: &[u8]) -> bool {
+    if untrusted { return true; }
+    let Some(c) = mnt::callctx_get(sched::current_pid(), path_ptr) else { return volume };
+    match c.hidden_flags {
+        Some(f) if mnt::ns0::is_gen(c.mnt_id) => if mnt::ns0::holds_landed(c.mnt_id, opened, landed) { f & mnt::MNT_NODEV != 0 } else { volume },
+        Some(f) => volume || f & mnt::MNT_NODEV != 0,
+        None => volume || mnt::flags_of(c.ns.unwrap_or_else(sched::current_mntns), c.mnt_id) & mnt::MNT_NODEV != 0,
+    }
+}
+
+/// An open by a path in an alias or bind mount of the initial namespace?
+fn own_mount(path_ptr: usize) -> bool {
+    mnt::callctx_get(sched::current_pid(), path_ptr).map_or(false, |c| c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id))
+}
+
+/// [`mount_open`] (`first`: its answer, if it was asked already) of the path at `path_ptr`, `raw`, with nodev checked for the
+/// node that is opened: another one may have the name by the time a second call looks. So the device number to open and
+/// the place it was found come from one walk.
+fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32) -> i64 {
+    let mut r = first.unwrap_or_else(|| mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode));
+    for _ in 0..64 {
+        if r > -DEVNODE_BASE || r <= -FIFO_BASE { return r; }
+        // The volume is being unmounted: nobody knows its flags any more.
+        let Some(sv) = fscore::serve::get(port) else { return -13 };
+        let volume = sv.nodev.load(atomic::Ordering::Relaxed);
+        let untrusted = MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && e.untrusted);
+        if untrusted || !own_mount(path_ptr) { return if dev_refused(untrusted, volume, path_ptr, raw, raw) { -13 } else { r }; }
+        if let Some((code, landed)) = sv.device_at(&FSCORE_HOST, raw, flags as u64, pid) {
+            return if dev_refused(untrusted, volume, path_ptr, strip_trailing_slash(raw), &landed) { -13 } else { code };
+        }
+        // Not a device any more: open what is there now.
+        r = mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode);
+    }
+    -116 // ESTALE
+}
+
+/// Does the open of `path` with `flags` end on a device node outside the alias or bind mount `id`, by a link?
+fn dev_left_mount(id: u32, path: &[u8], flags: u32) -> bool {
+    if !mnt::ns0::is_gen(id) || tmpfs_path(path).is_some() { return false; }
+    find_mount_port(path).and_then(fscore::serve::get)
+        .and_then(|sv| sv.device_at(&FSCORE_HOST, path, flags as u64, sched::current_pid()))
+        .map_or(false, |(_, landed)| !mnt::ns0::holds_landed(id, path, &landed))
+}
+
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     handle_open_m(pid, path_ptr, flags, mode, &mut None)
 }
@@ -11479,7 +11545,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (blk, rdev) = (tmp[idx].devtype == 2, tmp[idx].rdev);
                         drop(tmp);
                         // A device node on a nodev tmpfs mount is not openable (Linux: EACCES).
-                        if tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0 { return err_reply(-13); }
+                        if dev_refused(false, tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0, path_ptr, path, path) { return err_reply(-13); }
                         return devnode_open(pid, blk, rdev, flags, mode);
                     }
                     // A named FIFO: a pipe ring keyed by the entry's 64-bit object serial (never reused, never wraps), like a mounted filesystem's FIFO. Opened after the locks drop.
@@ -12043,7 +12109,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
-                    let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
+                    let file_id_raw = mount_open_dev(None, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -12066,9 +12132,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     } else {
         // Only mounts should be checked if we are NOT looking up RAMFS
         let routed = match dev_pre {
-            Some(r) => Some(r),
-            None => find_mount_port(path).map(|port| (port, mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode))),
-        };
+            Some((port, r)) => Some((port, Some(r))),
+            None => find_mount_port(path).map(|port| (port, None)),
+        }.map(|(port, r)| (port, mount_open_dev(r, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode)));
         if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
@@ -18663,8 +18729,10 @@ fn desc_mnt_flags(ofd: u32) -> Option<(u16, u8)> {
 /// Tag `pid`'s fd, opened by backing path `opened`, with the ns-0 mount `mid` (flags `mfl`) that path leads through, unless
 /// the file is not on that mount.
 fn fd_note_ns0(pid: u32, fd: usize, mid: u32, mfl: u8, opened: usize) {
-    // Only a link can lead elsewhere, and only flags make it matter.
-    if mnt::ns0::is_gen(mid) && (mnt::ns0::any_flags() || ANY_NOEXEC.load(atomic::Ordering::Acquire)) {
+    // Only a link can lead elsewhere. It matters when this mount has flags, which would then not be for the file, or when it
+    // has none and the file system the file is on is noexec, which would be forgotten.
+    let matters = || mfl != 0 || (ANY_NOEXEC.load(atomic::Ordering::Acquire) || mnt::noexec_seen()) && file_system_noexec(&fd_ref(pid, fd));
+    if mnt::ns0::is_gen(mid) && matters() {
         let mut landed = alloc::vec::Vec::new();
         if let (Some((o, n)), Ok(())) = (read_cstr_raw(opened), landed.try_reserve_exact(HOST_PATH_MAX)) {
             landed.resize(HOST_PATH_MAX, 0);

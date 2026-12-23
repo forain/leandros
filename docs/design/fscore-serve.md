@@ -175,7 +175,7 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
   `write_at`/`dio_*` (O_DIRECT latch, `VFS_SETDIRECT` updates the slot), `fsync_port`, `handle_close` (orphan reclaim),
   `handle_fallocate`, NEW_ADDR handling and the lock model (`with_mount`/`run_mutating`, write-back policy after each
   mutation) are the existing code, keyed by slot. `write_append` returns the offset written at. FIFOs and device nodes are
-  answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies, nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
+  answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies; the VFS checks nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
 * **Legacy shim** (`SuperOps::legacy`): VFS_IOCTL (FS_IOC_GETFLAGS/SETFLAGS/FIEMAP, descriptor id translated to the
   slot), VFS_INO_PATH and anything `Serve` does not route go to `dispatch_locked`. `sync(2)`/`syncfs(2)` (FSYNC kind 0/3,
   no descriptor) are never offered to `Serve`: the volume-wide commit stays as it was.

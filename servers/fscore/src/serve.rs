@@ -302,7 +302,8 @@ pub struct Serve {
     ro: core::sync::atomic::AtomicBool,
     root: u64,
     noperm: bool,
-    /// `nodev` mount: device nodes cannot be opened (EACCES).
+    /// `nodev` of the volume's first mount: device nodes cannot be opened (EACCES). The VFS, which opens the device, asks
+    /// for it: a further mount or a bind mount of the volume has its own answer.
     pub nodev: core::sync::atomic::AtomicBool,
     /// FIFO inodes whose node id is >= 2^31 (a FUSE daemon picks any 64-bit id): (ino, gen) -> compact ring id >= 2^31,
     /// so the open reply's `gen24 << 32 | ino32` key stays unique. An id is recycled only once its ring is idle (see `FifoIds`).
@@ -1871,6 +1872,23 @@ impl Serve {
         self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
     }
 
+    /// The device node an open of `full` finds: its reply code (`DEVNODE_BASE`) and the host path it really has, all links
+    /// resolved, from one walk. None: something else is there, or the caller may not open it.
+    pub fn device_at(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<(i64, Vec<u8>)> {
+        let lc = LazyCred::new(host, pid);
+        let mut at: Vec<u8> = Vec::new();
+        let node = self.walk_inner(host, self.rl(full), full, flags & O_NOFOLLOW == 0, lc.cred(), lc.cx(), None, Some(&mut at)).ok()?;
+        if !matches!(node.v.attr.kind(), S_IFCHR | S_IFBLK) || flags & O_PATH != 0 { return None; }
+        let code = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        if code > -DEVNODE_BASE { return None; }
+        let pfx = self.pfx().as_bytes();
+        let mut p = Vec::new();
+        p.try_reserve_exact(pfx.len() + at.len()).ok()?;
+        p.extend_from_slice(if pfx == b"/" { b"" } else { pfx });
+        p.extend_from_slice(&at);
+        Some((code, p))
+    }
+
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
     fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
         let ino = node.ino;
@@ -1914,7 +1932,6 @@ impl Serve {
                 if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
                 if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
-                if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
                         let port = self.port.load(Relaxed);

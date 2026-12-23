@@ -386,3 +386,29 @@ fn negative_lookup_vs_unlink_create_threads() {
     }
     for t in th { t.join().unwrap(); }
 }
+
+/// The device node and the path it really has come from one walk; anything else is no answer.
+#[test]
+fn device_at_tells_where_the_node_is() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let mk = |d: Ino, n: &[u8], k: NewNode| fs.create(d, n, k, 0o666, &cx).unwrap().ino;
+    let s = mk(root, b"s", NewNode::Dir);
+    mk(s, b"in", NewNode::Chr(0x103));
+    mk(root, b"out", NewNode::Chr(0x105));
+    mk(s, b"file", NewNode::Reg);
+    mk(s, b"up", NewNode::Symlink(b"../out"));
+    mk(s, b"stay", NewNode::Symlink(b"in"));
+    mk(s, b"abs", NewNode::Symlink(b"/s/in"));
+    for prefix in ["/", "/mnt"] {
+        let sv = Serve::new(fs.clone(), prefix);
+        let h = FakeHost::new("");
+        let p = if prefix == "/" { "" } else { prefix };
+        let at = |n: &str, fl: u64| sv.device_at(&h, format!("{p}/s/{n}").as_bytes(), fl, 1).map(|(c, l)| ((-c - (1 << 40)) as u32, String::from_utf8(l).unwrap()));
+        assert_eq!(at("in", 0), Some((0x103, format!("{p}/s/in"))));
+        assert_eq!(at("stay", 0), Some((0x103, format!("{p}/s/in"))));
+        assert_eq!(at("up", 0), Some((0x105, format!("{p}/out"))));
+        for (n, fl) in [("file", 0), ("none", 0), ("abs", 0), ("up", 0o400000), ("in", 0o10000000)] { assert_eq!(at(n, fl), None, "{n}"); }
+    }
+}

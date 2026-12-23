@@ -10720,7 +10720,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                             return Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()));
                         }
                     }
-                    return Ok(hk);
+                    return Ok(hk.on_mount_of(fd));
                 }
             } else if let Some(dir) = fd_dir_host_path(fd) {
                 // A directory descriptor on a non-mounted filesystem (tmpfs,
@@ -14921,6 +14921,21 @@ impl KPath {
         Ok(kp)
     }
 
+    /// The path names a file of the mount that descriptor `fd` was opened on, whatever path leads there: the flags of that
+    /// mount count, as they are now or, if it is gone, as they were at the open.
+    fn on_mount_of(mut self, fd: usize) -> KPath {
+        let pid = current_pid();
+        let Some((n, m)) = vfs::fd_mnt(pid, fd) else { return self };
+        let live = if n == u16::MAX { vfs::alias::flags_by_id(m) } else { vfs::mnt::flags_opt(n, m) };
+        let Some(fl) = live.or_else(|| vfs::fd_mnt_flags(pid, fd)) else { return self };
+        if n == u16::MAX && vfs::alias::is_gen(m) { self.mnt0 = Some((m, fl)); }
+        if self.ctx_pid == 0 && (self.mnt0.is_some() || fl != 0) {
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m, hidden_flags: Some(fl), ns: None });
+            self.ctx_pid = pid;
+        }
+        self
+    }
+
     /// Pointer to pass to the VFS in place of the user `path_ptr`.
     #[inline]
     fn ptr(&self) -> usize { self.buf.as_ptr() as usize }
@@ -15259,7 +15274,7 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
         None => 0, // opened outside any mount-ns tree (ns 0): no per-mount flags
     };
     if let Some((u16::MAX, m)) = rec { if vfs::alias::is_gen(m) { kp.mnt0 = Some((m, fl)); } }
-    if fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
+    if kp.mnt0.is_some() || fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
         let pid = current_pid();
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: rec.map_or(0, |x| x.1), hidden_flags: Some(fl), ns: None });
         kp.ctx_pid = pid;
@@ -20483,12 +20498,25 @@ fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize 
     if nb != 12 || ty != 0x4c { return -22; }
     let ino: u64 = ur(fh_ptr + 8);
     let d = mount_fd as u32 as i32 as isize as usize;
-    let mp = if d == AT_FDCWD { match resolve_ns(b".").and_then(KPath::from_ns) { Ok(k) => k.buf[..k.buf.len() - 1].to_vec(), Err(e) => return e } }
+    let mut cwd = None;
+    let mp = if d == AT_FDCWD { match resolve_ns(b".").and_then(KPath::from_ns) { Ok(k) => cwd.insert(k).bytes().to_vec(), Err(e) => return e } }
              else { match fd_host_path(d) { Some(h) => h, None => return -9 } };
     let gen: u32 = ur(fh_ptr + 16);
     if vfs::fh_fs(&mp) == vfs::FhFs::NoExport { return -95; }
     match vfs::fh_lookup(&mp, vfs::fh_dev(&mp), ino, gen) {
-        Some(p) => { let kp = KPath::raw(&p); vfs_open_resolved(kp.ptr(), open_flags_from_user(flags), 0) }
+        Some(p) => {
+            // As on Linux the file is opened on the mount that `mount_fd` names.
+            let mut kp = KPath::raw(&p);
+            match cwd.and_then(|c| c.mnt0) {
+                Some((m, fl)) => {
+                    kp.ctx_pid = current_pid();
+                    vfs::mnt::callctx_set(kp.ctx_pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: m, hidden_flags: Some(fl), ns: None });
+                }
+                None if d != AT_FDCWD => kp = kp.on_mount_of(d),
+                None => {}
+            }
+            vfs_open_resolved(kp.ptr(), open_flags_from_user(flags), 0)
+        }
         None => -116,
     }
 }
