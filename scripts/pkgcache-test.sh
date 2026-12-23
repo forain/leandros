@@ -76,4 +76,16 @@ h1=$(leandros_port_srchash "$ROOT/ports/p1"); h2=$(leandros_port_srchash "$ROOT/
 printf '# release v3.25\n' > "$ROOT/ports/alpine/toolchain.lock"
 h1b=$(leandros_port_srchash "$ROOT/ports/p1"); h2b=$(leandros_port_srchash "$ROOT/ports/p2")
 [ "$h1" != "$h1b" ] && [ "$h2" = "$h2b" ] && ok "srchash: lock change invalidates Alpine ports only" || bad "srchash $h1 $h1b $h2 $h2b"
+# srchash: the locked packages of the port itself, not those of another one
+printf 'pkg p1 foo 1.0-r0 main Q1a aaa\npkg p9 bar 1.0-r0 main Q1b bbb\n' > "$ROOT/ports/alpine/x86_64.portlock"
+h1=$(leandros_port_srchash "$ROOT/ports/p1")
+printf 'pkg p1 foo 1.0-r0 main Q1a aaa\npkg p9 bar 1.1-r0 main Q1b ccc\n' > "$ROOT/ports/alpine/x86_64.portlock"
+h1b=$(leandros_port_srchash "$ROOT/ports/p1")
+printf 'pkg p1,p9 foo 1.1-r0 main Q1a ddd\n' > "$ROOT/ports/alpine/x86_64.portlock"
+h1c=$(leandros_port_srchash "$ROOT/ports/p1")
+[ "$h1" = "$h1b" ] && [ "$h1" != "$h1c" ] && ok "srchash: a port's own locked packages count" || bad "srchash portlock $h1 $h1b $h1c"
+for f in pipewire gstreamer libflatpak; do
+  ! grep -v '^ *#' "$HERE/../ports/$f/build-in-alpine.sh" | grep 'apk add\|APK add' | grep -qv -- '--no-network --repositories-file /dev/null' \
+    && ok "$f installs locked packages only" || bad "$f installs from a repository"
+done
 exit $fail

@@ -1,0 +1,10 @@
+# What the container ports install, one group per port: <group> <package>... (scripts/alpine-lock.py portlock).
+# <arch>.portlock pins them with their dependencies, version and hash; the containers have no network, so every machine
+# stages the same files. A package the image has too (<arch>.lock) is pinned at the image's version. Vanilla Alpine only.
+# <port> holds the target's packages, `cross` the tools of a container of another architecture (LEANDROS_PW_PLATFORM).
+pipewire pipewire pipewire-tools pipewire-pulse wireplumber pipewire-dev glib-dev binutils file patchelf build-base
+gstreamer gstreamer gstreamer-tools gst-plugins-base gst-plugins-good gst-libav gst-plugin-pipewire
+gstreamer pipewire-dev gstreamer-dev gst-plugins-base-dev glib-dev util-linux-dev pcre2-dev binutils file patchelf build-base
+libflatpak flatpak ostree xdg-dbus-proxy
+libflatpak flatpak-dev ostree-dev json-glib-dev libxmlb-dev glib-dev util-linux-dev pcre2-dev binutils file patchelf build-base
+cross binutils file patchelf clang lld pkgconf alpine-keys
