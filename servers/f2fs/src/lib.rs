@@ -607,10 +607,17 @@ struct BlockCache {
     /// `f2fs.backstop_force=N` (tests only, 0 = off).
     backstop_force: u64,
     /// No-I/O request mode (lane nostall, see `with_mount`): `PROBE_OFF`,
-    /// `PROBE_ON` (a miss is recorded instead of read) or `PROBE_MISSED`
-    /// (a miss happened: the request's result will be discarded and its
-    /// changes undone, so from here on nothing real is changed).
+    /// `PROBE_ON` (a miss is recorded instead of read), `PROBE_LAST` (the last
+    /// run of a request: misses are read with the lock held, changes can still
+    /// be undone) or `PROBE_MISSED` (a miss or, in the last run, a failed read
+    /// happened: the request's result will be discarded and its changes undone,
+    /// so from here on nothing real is changed).
     probe: u8,
+    /// The current run got zeros instead of a block (failed read, or an inode with a wrong checksum): what it
+    /// computed is worthless, and `with_mount` reports it as EIO (see `fail_run`).
+    run_bad: bool,
+    /// The last block an unlocked fetch refused for its inode checksum (`NULL_BLK`: none).
+    bad_sum: u64,
     /// Linux INODE_CHKSUM volume: (checksum seed, NAT start block). Inode blocks get
     /// their checksum stamped at write-back and verified when read (lane f2fslxcsum).
     icsum: Option<(u32, u32)>,
@@ -665,6 +672,7 @@ struct BlockCache {
 const PROBE_OFF: u8 = 0;
 const PROBE_ON: u8 = 1;
 const PROBE_MISSED: u8 = 2;
+const PROBE_LAST: u8 = 3;
 const UNDO_NEW: usize = usize::MAX;
 const GEN_BLK_SLOTS: usize = 4096;
 /// Largest run of blocks one unlocked miss fetch reads (data-run misses).
@@ -734,6 +742,8 @@ impl BlockCache {
             cp_wanted: false,
             backstop_force: drivers::nvidia_probe::cmdline_opt("f2fs.backstop_force").unwrap_or(0) as u64,
             probe: PROBE_OFF,
+            run_bad: false,
+            bad_sum: NULL_BLK,
             icsum: None,
             misses: [(0, 0); MISS_BATCH],
             collect_all: false,
@@ -759,6 +769,24 @@ impl BlockCache {
     #[inline]
     fn poisoned(&self) -> bool { self.probe == PROBE_MISSED }
 
+    /// Must a miss be recorded instead of read?
+    #[inline]
+    fn no_io(&self) -> bool { self.probe == PROBE_ON || self.probe == PROBE_MISSED }
+
+    /// The current run needed a block it cannot have (`io`: the device failed; else the inode's checksum is wrong)
+    /// and goes on with zeros. Nothing it does from here on may count, and what it did is taken back: a last run
+    /// becomes a doomed one. Outside such a run nothing can be taken back: after a device error the volume stops
+    /// writing, and for a wrong checksum the caller looks at `run_bad`.
+    fn fail_run(&mut self, dev: usize, io: bool) {
+        self.read_failed = true;
+        self.run_bad = true;
+        if self.probe == PROBE_LAST {
+            self.probe = PROBE_MISSED;
+            self.nmiss = 0;
+        }
+        if io { io_err_mark(dev); }
+    }
+
     #[inline]
     fn gen_idx(blk: u64) -> usize {
         (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize % GEN_BLK_SLOTS
@@ -770,6 +798,8 @@ impl BlockCache {
     /// A request starts in no-I/O mode.
     fn probe_start(&mut self) {
         self.probe = PROBE_ON;
+        self.run_bad = false;
+        self.read_failed = false;
         self.collect_all = false;
         self.extra.clear();
         self.ep += 1;
@@ -823,7 +853,7 @@ impl BlockCache {
     /// a miss, so nothing ever has to be undone; misses from here on are read
     /// with the lock held, as before lane nostall (counted).
     fn probe_abandon(&mut self) {
-        if self.probe == PROBE_ON {
+        if self.probe == PROBE_ON || self.probe == PROBE_LAST {
             self.probe = PROBE_OFF;
             NOIO_ABANDONED.fetch_add(1, atomic::Ordering::Relaxed);
         }
@@ -842,7 +872,7 @@ impl BlockCache {
     /// Record slot `i`'s state before the current request changes it (once
     /// per request; `new` = the request installed it).
     fn log_slot(&mut self, i: usize, new: bool) {
-        if self.probe != PROBE_ON || self.meta[i].uep == self.ep { return; }
+        if (self.probe != PROBE_ON && self.probe != PROBE_LAST) || self.meta[i].uep == self.ep { return; }
         if self.undo.try_reserve(1).is_err() { self.probe_abandon(); return; }
         let data_off = if new { UNDO_NEW } else {
             if self.undo_data.try_reserve(BLOCK_SIZE).is_err() { self.probe_abandon(); return; }
@@ -908,7 +938,11 @@ impl BlockCache {
         self.meta[i].blk_no = blk;
         // A bad inode checksum is never cached (the caller's own read then
         // reports EIO, like Linux's EFSBADCRC).
-        if self.icsum.is_some() && !self.icsum_verify(dev, i) { return false; }
+        if self.icsum.is_some() && !self.icsum_verify(dev, i) {
+            self.meta[i].blk_no = NULL_BLK;
+            self.bad_sum = blk;
+            return false;
+        }
         self.install(i, blk);
         true
     }
@@ -1305,7 +1339,7 @@ impl BlockCache {
             self.touch(i);
             return Some(i);
         }
-        if self.probe != PROBE_OFF {
+        if self.no_io() {
             // Metadata readahead (Linux f2fs_ra_meta_pages / f2fs_ra_node_page):
             // the blocks that follow a missed node/NAT/dentry block are fetched
             // in the same device command, so a cold path walk waits for the
@@ -1318,7 +1352,7 @@ impl BlockCache {
         let i = self.take_slot(dev);
         if i == usize::MAX {
             // No slot (write-back failed or nothing evictable): EIO for this request, never a panic.
-            self.read_failed = true;
+            self.fail_run(dev, true);
             self.scratch_r.fill(0);
             return None;
         }
@@ -1327,8 +1361,7 @@ impl BlockCache {
             // EIO, and the device refuses writes from now on (the mount is
             // read-only) so nothing derived from zeroed metadata reaches disk.
             self.data_mut(i).fill(0);
-            self.read_failed = true;
-            io_err_mark(dev);
+            self.fail_run(dev, true);
             self.scratch_r.fill(0);
             return None;
         }
@@ -1337,7 +1370,8 @@ impl BlockCache {
             // Corrupt inode (checksum mismatch): EIO for this request only,
             // the block is not cached and the mount stays as it is.
             self.data_mut(i).fill(0);
-            self.read_failed = true;
+            self.meta[i].blk_no = NULL_BLK;
+            self.fail_run(dev, false);
             self.scratch_r.fill(0);
             return None;
         }
@@ -1365,7 +1399,8 @@ impl BlockCache {
                 tmp.try_reserve_exact(BLOCK_SIZE).ok()?;
                 tmp.resize(BLOCK_SIZE, 0);
                 let arr: &mut [u8; BLOCK_SIZE] = (&mut tmp[..]).try_into().ok()?;
-                if !io_read_block(IO_READ_MISS, dev, nb, arr) { return None; }
+                // Unknown is not "no checksum": a write-back that cannot tell must not happen.
+                if !io_read_block(IO_READ_MISS, dev, nb, arr) { io_err_mark(dev); return None; }
                 r32(arr, off)
             }
         };
@@ -1419,7 +1454,7 @@ impl BlockCache {
                 if i == usize::MAX {
                     // Doomed (probe missed): the request is redone. Otherwise the write cannot be
                     // taken: report EIO instead of dropping it silently.
-                    if self.probe != PROBE_MISSED { self.read_failed = true; }
+                    if self.probe != PROBE_MISSED { self.fail_run(dev, true); }
                     return;
                 }
                 self.install(i, blk);
@@ -1802,6 +1837,10 @@ struct MountState {
     mag_claim:    MagClaim,
     /// The current run was a plain open that found the magazine short: refill it when the run is kept.
     mag_want:     bool,
+    /// What the current run owes the page cache once it is kept (`kept_apply`; 0 = nothing): the inode it unlinked
+    /// while open, and the one it freed. A run that is taken back must not have dropped the pages of a live file.
+    kept_orphan:  u32,
+    kept_drop:    u32,
     /// `unmount_ex` is tearing this volume down (lane f2fsdblmnt2): a further mount of the device is EBUSY meanwhile.
     unmounting:   bool,
 }
@@ -2161,7 +2200,7 @@ fn apply_pending_fd_closes(g: &mut MountsGuard) {
         for (port, slot) in pending {
             for m in g.iter_mut() {
                 if let Some(ref mut ms) = m {
-                    if ms.port == port { let _ = handle_close(ms, slot); }
+                    if ms.port == port { ms.cache.run_bad = false; let _ = handle_close(ms, slot); }
                 }
             }
         }
@@ -2378,6 +2417,8 @@ struct ProbeSnap {
 fn probe_begin(ms: &mut MountState) -> ProbeSnap {
     ms.cache.probe_start();
     ms.of_undo_n = 0;
+    ms.kept_orphan = 0;
+    ms.kept_drop = 0;
     ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
@@ -2385,10 +2426,40 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
     }
 }
 
+/// The run is kept: tell the page cache about the inode it unlinked or freed.
+fn kept_apply(ms: &mut MountState) {
+    let (orphan, gone) = (core::mem::take(&mut ms.kept_orphan), core::mem::take(&mut ms.kept_drop));
+    if orphan != 0 {
+        mm::pagecache::set_orphan(page_cache_key(ms.port, orphan));
+        if !ms.orphans.contains(&orphan) { ms.orphans.push(orphan); }
+        orphan_note(ms, orphan);
+    }
+    if gone != 0 { mm::pagecache::drop_file(page_cache_key(ms.port, gone)); }
+}
+
+/// The inode `ino` lost its last name but is held open: an orphan, once this run is kept.
+fn orphan_add(ms: &mut MountState, ino: u32) {
+    if ms.cache.poisoned() { return; }
+    ms.kept_orphan = ino;
+    if ms.cache.probe == PROBE_OFF { kept_apply(ms); }
+}
+
+/// The inode `ino` is being freed: its cached pages go, once this run is kept.
+fn freed_pages(ms: &mut MountState, ino: u32) {
+    if ms.cache.poisoned() { return; }
+    // More than one inode freed in one run: only orphans are, whose pages nobody will read again.
+    if ms.cache.probe == PROBE_OFF || (ms.kept_drop != 0 && ms.kept_drop != ino) {
+        mm::pagecache::drop_file(page_cache_key(ms.port, ino));
+    } else {
+        ms.kept_drop = ino;
+    }
+}
+
 /// End of a request run in no-I/O mode: None if it completed (keep it), or
 /// the block run it missed, with everything it changed undone.
 fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
     let miss = ms.cache.probe_stop();
+    if miss.is_none() { kept_apply(ms); }
     if mag_hot(ms) { if miss.is_none() { mag_post(ms); } else { mag_drop(ms); } }
     if miss.is_some() {
         for k in (0..ms.of_undo_n).rev() {
@@ -2414,7 +2485,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
 fn of_log(ms: &mut MountState, slot: usize) -> bool {
     match ms.cache.probe {
         PROBE_MISSED => false,
-        PROBE_ON => {
+        PROBE_ON | PROBE_LAST => {
             if ms.of_undo[..ms.of_undo_n].iter().any(|&(s, _)| s == slot) { return true; }
             if ms.of_undo_n == OF_UNDO_MAX {
                 ms.cache.probe_abandon();
@@ -2625,18 +2696,48 @@ fn nostall_enabled() -> bool {
     }
 }
 
+/// The last run of a request: a block that is still missing is read with the lock held, and changes can be taken
+/// back until the end. With the result: did the run get zeros instead of a block? Then nothing it did counts.
+fn last_run<R>(ms: &mut MountState, f: &mut impl FnMut(&mut MountState) -> R) -> (R, bool) {
+    let snap = probe_begin(ms);
+    ms.cache.probe = PROBE_LAST;
+    let r = tracked(ms, f);
+    let bad = run_verdict(ms);
+    let _ = probe_end(ms, &snap);
+    (r, bad)
+}
+
+/// Did the run that just ended (before its `probe_end`) get zeros instead of a block? One that can no longer be
+/// taken back stops the volume's writes: its changes are in the cache and must not reach a checkpoint.
+fn run_verdict(ms: &mut MountState) -> bool {
+    let bad = core::mem::take(&mut ms.cache.run_bad);
+    if bad && ms.cache.probe == PROBE_OFF { io_err_mark(ms.dev); }
+    bad
+}
+
+/// `with_mount_st` for a caller that handles a failed read itself (`BlockCache::read_failed`) or reads nothing.
+fn with_mount<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> { with_mount_st(port, f).map(|r| r.0) }
+
+/// `with_mount_st`; None (EIO) also when the request could not read a block it needed. Nothing was changed then.
+fn with_mount_ok<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> {
+    match with_mount_st(port, f) { Some((r, false)) => Some(r), _ => None }
+}
+
 /// Run `f` on the mount behind `port` with F2FS_MOUNTS held and no device
 /// I/O under it (see above); None if no f2fs volume is behind `port`. `f`
 /// may run several times and must keep everything it changes inside the
 /// `MountState` (the block cache, open-file slots via `of_log`, the
-/// allocator); its result is used only from the run that completed.
-fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R> {
+/// allocator); its result is used only from the run that completed. The
+/// flag with it: that run got zeros instead of a block it needed (failed
+/// read, wrong inode checksum). All its changes were taken back, and the
+/// caller answers EIO.
+fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<(R, bool)> {
     if !nostall_enabled() {
         // `f2fs.nostall=0`: metadata misses read with the lock held, as
-        // before lane nostall (one run, no undo).
+        // before lane nostall (one run).
         let mut mounts = lock_mounts();
         let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
-        return Some(tracked(ms, &mut f));
+        return Some(last_run(ms, &mut f));
     }
     let noio = sched::irqctx::can_sleep() && sched::current_pid() != 0;
     if !noio { note_atomic_request(); }
@@ -2657,12 +2758,13 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
                     dbg_str("[F2FS] a request needed more than 1024 unlocked metadata reads; finishing it with reads under the lock\n");
                 }
             }
-            return Some(tracked(ms, &mut f));
+            return Some(last_run(ms, &mut f));
         }
         let snap = probe_begin(ms);
         ms.space_short = false;
         ms.cache.cp_wanted = false;
         let r = tracked(ms, &mut f);
+        let bad = run_verdict(ms);
         if ms.cache.cp_wanted && pressure_cps >= 2 {
             // Two checkpoints did not free the cache: the request alone pins
             // it. Run it for real; the backstop writes in place (last resort).
@@ -2670,7 +2772,7 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             drop(r);
             mag_drop(ms);
             let _ = probe_end(ms, &snap);
-            return Some(tracked(ms, &mut f));
+            return Some(last_run(ms, &mut f));
         }
         if ms.space_short && space_cps >= 2 {
             // Two checkpoints did not make room: the volume is full. Run it
@@ -2679,10 +2781,10 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             drop(r);
             mag_drop(ms);
             let _ = probe_end(ms, &snap);
-            return Some(tracked(ms, &mut f));
+            return Some(last_run(ms, &mut f));
         }
         let list = match probe_end(ms, &snap) {
-            None => return Some(r),
+            None => return Some((r, bad)),
             Some(m) => m,
         };
         drop(r);
@@ -2727,9 +2829,9 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
         drop(mounts);
         let fetched = fetch_pass(dev, &ranges[..k]);
         mounts = lock_mounts();
-        let ms = mounts.iter_mut().flatten().find(|m| m.port == port);
+        let mut ms = mounts.iter_mut().flatten().find(|m| m.port == port);
+        if let Some(ms) = ms.as_deref_mut() { ms.cache.bad_sum = NULL_BLK; }
         let mut g = 0;
-        let mut ms = ms;
         for (i, r) in ranges[..k].iter().enumerate() {
             if let Some((buf, claimed, ok)) = &fetched[i] {
                 if !*ok {
@@ -2755,6 +2857,12 @@ fn with_mount<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R
             let (m, ok) = fetch_install(port, mounts, dev, &rg[..kk]);
             mounts = m;
             if !ok { rounds = NOIO_MAX_ROUNDS; break; }
+        }
+        // An inode the request asked for has a wrong checksum: reading it again does not help. (A block of the
+        // readahead window that nobody asked for does not count.)
+        if let Some(ms) = mounts.iter().flatten().find(|m| m.port == port) {
+            let b = ms.cache.bad_sum;
+            if b != NULL_BLK && (list.0[..list.1].iter().any(|m| m.0 == b) || extra.contains(&b)) { rounds = NOIO_MAX_ROUNDS; }
         }
         rounds += 1;
         vfs_server::F2FS_NOIO_ROUNDS.fetch_add(1, atomic::Ordering::Relaxed);
@@ -3257,8 +3365,10 @@ fn cp_throttle(ms: &MountState) -> bool {
 
 /// One request that may dirty the cache, under the lock, followed by the
 /// write-back policy (`dispatch_locked`'s, for calls not shaped as messages).
+/// None: no such mount, or a block it needed could not be read. Nothing was
+/// changed then: the caller answers EIO.
 fn run_mutating<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R> {
-    let (r, throttle, kick) = with_mount(port, |ms| {
+    let (r, throttle, kick) = with_mount_ok(port, |ms| {
         let r = f(ms);
         let c = &ms.cache;
         let rw = !ms.read_only;
@@ -3425,7 +3535,7 @@ fn reap_orphans() {
     for &port in &ports[..np] {
         // with_mount may run the closure again after an undo: it only reads
         // the list here, and drops the reclaimed ids in a second, I/O-free call.
-        let done = with_mount(port, |ms| {
+        let done = with_mount_ok(port, |ms| {
             if ms.cache.poisoned() { return alloc::vec::Vec::new(); }
             // Fallible copies: no memory = the orphans stay listed, next round.
             let mut list: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
@@ -3435,7 +3545,18 @@ fn reap_orphans() {
             if done.try_reserve(list.len()).is_err() { return done; }
             for ino in list { if reclaim_orphan(ms, ino, false) { done.push(ino); } }
             done
-        }).unwrap_or_default();
+        });
+        let done = done.unwrap_or_else(|| {
+            // One of them cannot be read and the whole run was taken back: each on its own, the bad one stays.
+            let mut done: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+            let mut at = 0usize;
+            while let Some(Some(ino)) = with_mount(port, |ms| ms.orphans.get(at).copied()) {
+                at += 1;
+                if done.try_reserve(1).is_err() { break; }
+                if with_mount_ok(port, |ms| reclaim_orphan(ms, ino, false)) == Some(true) { done.push(ino); }
+            }
+            done
+        });
         if !done.is_empty() {
             with_mount(port, |ms| { ms.orphans.retain(|i| !done.contains(i)); orphan_rebuild(ms); });
         }
@@ -3544,7 +3665,7 @@ fn f2fs_iomap(ms: &mut MountState, ino: u32, off: u64, len: u64) -> fscore::IoMa
 /// [`f2fs_iomap`] for the mount on `port` (host of the odirect conformance checks and the
 /// fscore migration: `AddressSpaceOps::iomap_begin` is this call).
 pub fn iomap_by_port(port: u32, ino: u32, off: u64, len: u64) -> Option<fscore::IoMap> {
-    with_mount(port, |ms| f2fs_iomap(ms, ino, off, len))
+    with_mount_ok(port, |ms| f2fs_iomap(ms, ino, off, len))
 }
 
 /// Write back the dirty page-cache pages of `ino` (shared mappings) so the filesystem has them.
@@ -6351,9 +6472,8 @@ fn free_inode_data_and_nodes(ms: &mut MountState, ino: u32) {
 fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
     dio_wait(ms.port, ino);
     data_changed(ms, ino);
-    // The inode is going away: so do its cached pages (a doomed round
-    // dropping them early costs a re-read, nothing else).
-    mm::pagecache::drop_file(page_cache_key(ms.port, ino));
+    // The inode is going away: so do its cached pages.
+    freed_pages(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return; }
     let iblk = read_block_copy(ms, iblkaddr);
@@ -6657,6 +6777,8 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
         let blk_idx  = file_off / BLOCK_SIZE as u64;
         let blk_off  = (file_off % BLOCK_SIZE as u64) as usize;
         let phys = inode_logical_to_phys(ms, ino, blk_idx);
+        // The node block with the address could not be read: that is no hole.
+        if ms.cache.read_failed { break; }
         let chunk = (BLOCK_SIZE - blk_off).min(readable - done);
 
         // Fast path: a full-block-aligned span. Gather the run of blocks that
@@ -6685,7 +6807,7 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(buf.add(done), run * BLOCK_SIZE)
             };
-            if ms.cache.probe != PROBE_OFF {
+            if ms.cache.no_io() {
                 // No device I/O with the lock held (lane nostall): the run is
                 // this request's miss, fetched into the cache unlocked.
                 ms.cache.note_miss(phys as u64, run);
@@ -7606,7 +7728,7 @@ fn ino_is_open(ms: &MountState, ino: u32) -> bool {
 /// Reclaim inode `ino` if its last name is gone and nothing holds it (with
 /// `ignore_pins`: no open descriptor; mappings ignored, for unmount/shutdown).
 /// True when the inode needs no more tracking: reclaimed now, already freed,
-/// or linked again. False while it is still held.
+/// or linked again. False while it is still held, or when its inode cannot be read.
 fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
     let held = if ignore_pins { ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino }) }
                else { open_for_free(ms, ino) };
@@ -7618,6 +7740,8 @@ fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
     // an indirect node whose word 3 is 0. Only the footer tells them apart.
     let (links, mode, mine) = { let b = ms.cache.read(ms.dev, a as u64);
         (inode_links(b), inode_mode(b), footer_nid(b) == ino && footer_ino(b) == ino) };
+    // The inode could not be read, so nothing is known about it: it stays on the list.
+    if ms.cache.run_bad { return false; }
     if !mine || links != 0 || mode == 0 { return true; }
     if !ignore_pins { mm::pagecache::drop_file(page_cache_key(ms.port, ino)); }
     free_inode_data_and_nodes(ms, ino);
@@ -7625,6 +7749,16 @@ fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
     durable::node_freed(ms, ino);
     namespace_changed(ms);
     true
+}
+
+/// Unmount and shutdown: reclaim every orphan no descriptor holds. One whose inode cannot be read stays on the list,
+/// which goes into the checkpoint: the next mount tries again.
+fn reclaim_orphans_last(ms: &mut MountState) {
+    for ino in core::mem::take(&mut ms.orphans) {
+        ms.cache.run_bad = false;
+        if !reclaim_orphan(ms, ino, true) && ms.cache.run_bad { ms.orphans.push(ino); }
+    }
+    ms.cache.run_bad = false;
 }
 
 /// Mount: reclaim every inode of the committed orphan list (lane f2fsorphan)
@@ -8844,6 +8978,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).of_undo_n).write(0);
         core::ptr::addr_of_mut!((*p).mag_claim).write(MagClaim::NONE);
         core::ptr::addr_of_mut!((*p).mag_want).write(false);
+        core::ptr::addr_of_mut!((*p).kept_orphan).write(0);
+        core::ptr::addr_of_mut!((*p).kept_drop).write(0);
         core::ptr::addr_of_mut!((*p).unmounting).write(false);
         let _ = mag_enabled();
         core::ptr::addr_of_mut!((*p).ino_mod).write(alloc::vec![0u64; INO_MOD_SLOTS]);
@@ -9233,7 +9369,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
-                for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(&mut ms, ino, true); }
+                reclaim_orphans_last(&mut ms);
                 orphan_rebuild(&ms);
                 // A failed checkpoint (I/O error) still tears down, like Linux; report it once.
                 if !write_checkpoint(&mut ms, true) { dbg_str("[F2FS] unmount: umount checkpoint failed\n"); }
@@ -9397,7 +9533,7 @@ pub fn shutdown_all() -> usize {
     for slot in mounts.iter_mut() {
         if let Some(ref mut ms) = slot {
             if !ms.read_only {
-                for ino in core::mem::take(&mut ms.orphans) { reclaim_orphan(ms, ino, true); }
+                reclaim_orphans_last(ms);
                 orphan_rebuild(ms);
                 // A failed commit writes no clean-unmount mark: say so, and do not count the volume as committed.
                 if write_checkpoint(ms, true) { n += 1; } else {
