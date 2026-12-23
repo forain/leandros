@@ -220,6 +220,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |
 | `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
+| `aio=1` | off | Linux AIO: `io_setup`, `io_submit` and the others | [syscalls](syscalls.md) |
 | `mm.failinj=`, `kmem.failinj=`, `tasktab.failgrow=` | off | allocation-failure injection (tests) | [memory](memory.md) |
 | `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
 | `idle=`, `cpuidle.off=`, `cpuidle.max=`, `intel_idle.max_cstate=`, `idle.max_latency_us=` | `hlt` | x86-64 idle states | [scheduler](scheduler.md#idle-states) |

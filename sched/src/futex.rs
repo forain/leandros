@@ -674,7 +674,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                 // A timed waiter records its wake deadline so the poll-deadline
                 // tick releases it at timeout even if no FUTEX_WAKE arrives.
                 t.poll_deadline = if handing { u64::MAX } else { deadline.unwrap_or(u64::MAX) };
-                t.rt_wait = if handing { 0 } else { rt.map_or(0, |r| r.max(1)) };
+                t.rt_wait = if handing { 0 } else { rt.map_or(0, super::wait_realtime) };
             }
             if deadline.is_some() && !handing { if let Some(i) = ti { rq.note_timed_wait_idx(i); } }
             handing
@@ -850,7 +850,7 @@ pub fn futex_wait_multiple(ents: &mut [WaitvEntry], mono_deadline: Option<u64>, 
                         t.blocked_futex = ents[0].uaddr;
                         t.blocked_on    = None;
                         t.poll_deadline = deadline.unwrap_or(u64::MAX);
-                        t.rt_wait       = rt.map_or(0, |r| r.max(1));
+                        t.rt_wait       = rt.map_or(0, super::wait_realtime);
                     }
                     if deadline.is_some() { if let Some(i) = ti { rq.note_timed_wait_idx(i); } }
                     verdict = PARKED;

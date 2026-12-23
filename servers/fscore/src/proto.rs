@@ -23,7 +23,7 @@ pub const VFS_FTRUNCATE:   u64 = 0x21; // ftruncate(fd, length) — set file siz
 pub const VFS_RENAME:      u64 = 0x22; // rename(old_ptr, new_ptr) — rename /tmp file
 pub const VFS_FD_PATH:     u64 = 0x23; // fd_path(fd, buf_ptr, buf_len) → len or -errno
 pub const VFS_EVENTFD:     u64 = 0x24; // eventfd2(initval, flags) → fd or -errno
-pub const VFS_TIMERFD_CREATE:  u64 = 0x25; // timerfd_create(flags, clockid) → fd
+pub const VFS_TIMERFD_CREATE:  u64 = 0x25; // timerfd_create(flags, clockid, on its _ALARM variant) → fd
 pub const VFS_TIMERFD_SETTIME: u64 = 0x26; // timerfd_settime(fd, value_ns (0 = disarm), interval_ns, TFD_TIMER_* flags)
 pub const VFS_TIMERFD_GETTIME: u64 = 0x27; // timerfd_gettime(fd, out_ptr)
 pub const VFS_IOCTL:           u64 = 0x28; // ioctl(fd, cmd, arg) → result or -errno

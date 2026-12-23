@@ -41,6 +41,8 @@ use vfs_server as vfs;
 mod syncfile_ioctl;
 #[path = "sysvipc.rs"]
 pub(crate) mod sysvipc;
+#[path = "aio.rs"]
+pub(crate) mod aio;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(feature = "drv-kvm")]
@@ -984,6 +986,12 @@ pub const SYS_SECPROBE: usize = 591;
 // ── AArch64 Linux syscall numbers ─────────────────────────────────────────────
 #[cfg(target_arch = "aarch64")]
 mod nr {
+    pub const IO_SETUP:       usize = 0;
+    pub const IO_DESTROY:     usize = 1;
+    pub const IO_SUBMIT:      usize = 2;
+    pub const IO_CANCEL:      usize = 3;
+    pub const IO_GETEVENTS:   usize = 4;
+    pub const IO_PGETEVENTS:  usize = 292;
     pub const RESTART_SYSCALL: usize = 128;
     pub const SET_ROBUST_LIST: usize = 99;
     pub const GET_ROBUST_LIST: usize = 100;
@@ -1263,6 +1271,12 @@ mod nr {
 // ── x86-64 Linux syscall numbers ──────────────────────────────────────────────
 #[cfg(not(target_arch = "aarch64"))]
 mod nr {
+    pub const IO_SETUP:       usize = 206;
+    pub const IO_DESTROY:     usize = 207;
+    pub const IO_GETEVENTS:   usize = 208;
+    pub const IO_SUBMIT:      usize = 209;
+    pub const IO_CANCEL:      usize = 210;
+    pub const IO_PGETEVENTS:  usize = 333;
     pub const RESTART_SYSCALL: usize = 219;
     pub const SET_ROBUST_LIST: usize = 273;
     pub const GET_ROBUST_LIST: usize = 274;
@@ -3094,6 +3108,14 @@ fn dispatch_inner(
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
         FSPICK => sys_fspick(a0, a1, a2),
+
+        // Linux AIO, with `aio=1`.
+        IO_SETUP      if aio::on() => aio::sys_io_setup(a0, a1),
+        IO_DESTROY    if aio::on() => aio::sys_io_destroy(a0),
+        IO_SUBMIT     if aio::on() => aio::sys_io_submit(a0, a1, a2),
+        IO_CANCEL     if aio::on() => aio::sys_io_cancel(a0, a1, a2),
+        IO_GETEVENTS  if aio::on() => aio::sys_io_getevents(a0, a1, a2, a3, a4),
+        IO_PGETEVENTS if aio::on() => aio::sys_io_pgetevents(a0, a1, a2, a3, a4, a5),
 
         // Kernel keyrings and statmount/listmount: Linux without CONFIG_KEYS
         // (or before 6.8) answers ENOSYS without a trace; podman/crun/systemd
@@ -5151,7 +5173,7 @@ fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => monotonic_ns(),
         CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => sched::boottime_ns(), // goes on while the machine sleeps
         CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
-        CLOCK_TAI => (realtime_ns() as i64).saturating_add(crate::timex::tai_offset_ns()).max(0) as u64,
+        CLOCK_TAI => sched::tai_ns(),
         _ => match cpu_clock(clkid as i32, true) { Some(c) => c.ns, None => return -22 }, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }
@@ -5181,19 +5203,22 @@ fn sys_clock_settime(clkid: usize, tp_ptr: usize) -> isize {
 
 /// Step the wall clock to the offset `new` from the monotonic one (clock_settime,
 /// settimeofday, ADJ_SETOFFSET, a leap second; `timex` holds its lock, so there
-/// is one step at a time) and tell the absolute
+/// is one step at a time) and CLOCK_TAI to `tai` from the wall clock (ADJ_TAI, a
+/// leap second, which moves the two against each other and leaves CLOCK_TAI
+/// where it is), and tell the absolute
 /// CLOCK_REALTIME timerfds: they follow the wall instant, and the
 /// TFD_TIMER_CANCEL_ON_SET ones are cancelled and woken (Linux
 /// `clock_was_set` → `timerfd_clock_was_set`).
-pub fn step_realtime(new: i64) {
+pub fn step_realtime(new: i64, tai: i64) {
     let old = sched::realtime_offset_ns();
-    sched::set_realtime_offset_ns(new);
+    let old_tai = sched::tai_offset_ns();
+    sched::set_clock_offsets(new, tai);
     vfs::timerfd_clock_was_set(old, new);
     // Absolute CLOCK_REALTIME POSIX timers, and the threads parked until a
     // wall-clock instant (FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME,
     // clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME)), follow the step: each
     // still expires at its wall-clock instant (Linux `clock_was_set`).
-    tty_server::timers_clock_was_set(old, new);
+    tty_server::timers_clock_was_set(old, new, tai - old_tai);
     sched::realtime_waiters_clock_was_set();
     // Raspberry Pi 5: keep the firmware RTC in step (Linux rtc-rpi via hwclock -w).
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
@@ -5210,7 +5235,7 @@ pub fn clock_slept_waiters(ns: u64) {
     let old = new.saturating_sub(ns as i64);
     vfs::timerfd_clock_was_set(old, new);
     vfs::timerfd_slept(ns);
-    tty_server::timers_clock_was_set(old, new);
+    tty_server::timers_clock_was_set(old, new, 0);
     tty_server::timers_slept(ns);
     sched::realtime_waiters_clock_was_set();
 }
@@ -6423,9 +6448,9 @@ const TIMER_ABSTIME: usize = 1;
 /// The relative form is `sys_nanosleep` on every clock (a relative interval
 /// is the same length on the wall clock and the monotonic one) but
 /// CLOCK_BOOTTIME, whose sleeps include the time the machine sleeps. With
-/// `TIMER_ABSTIME` the deadline is an instant on `clockid`: CLOCK_REALTIME is
-/// translated onto the monotonic clock through the current offset, everything
-/// else is read as monotonic. This used to dispatch straight to
+/// `TIMER_ABSTIME` the deadline is an instant on `clockid`: CLOCK_REALTIME and
+/// CLOCK_TAI are translated onto the monotonic clock through the current
+/// offsets, everything else is read as monotonic. This used to dispatch straight to
 /// `sys_nanosleep(a2, a3)`, discarding the flags, which turned "wait until
 /// this absolute timestamp" into "sleep FOR that timestamp": a deadline a few
 /// seconds into the future became a sleep of however long the machine has
@@ -6446,6 +6471,7 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
     let target = match clkid {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => sched::realtime_to_monotonic_ns(ns),
+        CLOCK_TAI => sched::tai_to_monotonic_ns(ns),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => return -22, // EINVAL, as Linux
         _ => ns,
     };
@@ -6453,8 +6479,8 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if target <= monotonic_ns() { return 0; }
     // A wall-clock deadline is re-translated whenever the clock is stepped
     // while this thread sleeps (`sleep_until_realtime_ns`).
-    if matches!(clkid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE) {
-        return sleep_until_realtime_ns(ns);
+    if matches!(clkid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI) {
+        return sleep_until_realtime_ns(ns, clkid == CLOCK_TAI);
     }
     // Absolute sleeps have nothing to report in rmtp on EINTR (the caller
     // simply re-issues with the same deadline), so pass 0 for it.
@@ -6462,17 +6488,18 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
 }
 
 /// clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME) until wall-clock instant
-/// `rt_ns`: parks like [`sleep_until_ns`], registered as a wall-clock waiter
+/// `rt_ns`, or CLOCK_TAI's if `tai`: parks like [`sleep_until_ns`], registered as a wall-clock waiter
 /// (`sched::block_on_poll_prepare_realtime`), so a clock step moves its
 /// monotonic deadline and the instant is honoured however the clock moves.
 /// Interrupted, it restarts with the same instant (-ERESTARTNOHAND).
-fn sleep_until_realtime_ns(rt_ns: u64) -> isize {
+fn sleep_until_realtime_ns(rt_ns: u64, tai: bool) -> isize {
+    let due = || monotonic_ns() >= if tai { sched::tai_to_monotonic_ns(rt_ns) } else { sched::realtime_to_monotonic_ns(rt_ns) };
     loop {
         if interrupted() { return ERESTARTNOHAND; }
-        let deadline = sched::realtime_to_monotonic_ns(rt_ns);
-        if monotonic_ns() >= deadline { return 0; }
-        sched::block_on_poll_prepare_realtime(rt_ns, sched::POLL_MASK_TIMED_ONLY);
-        if monotonic_ns() >= sched::realtime_to_monotonic_ns(rt_ns) || interrupted() {
+        if due() { return 0; }
+        if tai { sched::block_on_poll_prepare_tai(rt_ns, sched::POLL_MASK_TIMED_ONLY); }
+        else { sched::block_on_poll_prepare_realtime(rt_ns, sched::POLL_MASK_TIMED_ONLY); }
+        if due() || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
@@ -20390,14 +20417,41 @@ struct EpollInstance {
     /// Its name, never used again (`ep_id`). What keeps an instance beyond one hold of `EPOLL_INSTANCES` keeps this and
     /// finds the instance with `ep_at`.
     id:        u64,
+    /// Who pays for its slots ([`EP_SLOTS`]): the user who created it (Linux `ep->user`).
+    payer:     u32,
+    /// A slot below `interests.len()` may be free. False: an ADD needs no search for one.
+    holes:     bool,
 }
+
+/// Registration slots of all instances by user (`/proc/sys/fs/epoll/max_user_watches`). A slot counts from the ADD that
+/// makes it until its instance goes, because the instance keeps the memory of a registration that is removed; the next ADD
+/// takes that slot without paying. So only a growing instance and the end of one come here. Taken under EPOLL_INSTANCES.
+static EP_SLOTS: spin::Mutex<sched::share::Shares> = spin::Mutex::new(sched::share::Shares::new());
+const _: () = assert!(2 * core::mem::size_of::<EpollInterest>() <= vfs::EPOLL_ITEM);
 
 impl EpollInstance {
     const fn empty() -> Self {
         Self { owner_pid: 0, owner_tgid: 0,
                interests: alloc::vec::Vec::new(),
-               in_use: false, refs: 0, waits: 0, hi: 0, id: 0 }
+               in_use: false, refs: 0, waits: 0, hi: 0, id: 0, payer: 0, holes: false }
     }
+
+    /// A slot for a new registration. ENOSPC: the user has max_user_watches of them, or the instance is full; ENOMEM.
+    fn slot(&mut self) -> Result<usize, isize> {
+        if self.holes {
+            if let Some(i) = self.interests.iter().position(|i| !i.in_use) { return Ok(i); }
+            self.holes = false;
+        }
+        if self.interests.len() >= MAX_EPOLL_INTERESTS { return Err(-28); }
+        let max = vfs::epoll_max_user_watches();
+        let mut users = EP_SLOTS.lock();
+        if users.of(self.payer) >= max { return Err(-28); }
+        if self.interests.try_reserve(1).is_err() || !users.add(self.payer) { return Err(-12); }
+        self.interests.push(EpollInterest::empty());
+        Ok(self.interests.len() - 1)
+    }
+
+    fn clear(&mut self, i: usize) { self.interests[i] = EpollInterest::empty(); self.holes = true; }
 }
 
 const EP_INDEX_BITS: u32 = MAX_EPOLL_INSTANCES.trailing_zeros();
@@ -20437,6 +20491,7 @@ fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
     if e.refs == 0 && e.waits == 0 { ep_free(e); }
 }
 fn ep_free(e: &mut EpollInstance) {
+    if !e.interests.is_empty() { EP_SLOTS.lock().sub_n(e.payer, e.interests.len()); }
     *e = EpollInstance::empty();
     sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
@@ -20488,10 +20543,13 @@ struct EpollFdEntry {
     tgid: u32,
     /// Number of further holders of this entry in `EpollFdTable::extra`.
     extra: u16,
+    /// Some instance has or had a registration of this number (`epoll_nested_mark`). While it is false the end of the
+    /// number concerns no other instance.
+    nested: bool,
 }
 
 impl EpollFdEntry {
-    const EMPTY: Self = Self { in_use: false, inst: 0, cloexec: false, tgid: 0, extra: 0 };
+    const EMPTY: Self = Self { in_use: false, inst: 0, cloexec: false, tgid: 0, extra: 0, nested: false };
 }
 
 /// A further holder of an epoll fd number (a fork child's copy).
@@ -20539,7 +20597,7 @@ impl EpollFdTable {
                 self.t.len() - 1
             }
         };
-        self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0 };
+        self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0, nested: false };
         Ok(i)
     }
 
@@ -20551,15 +20609,16 @@ impl EpollFdTable {
     }
 
     /// Drop `tgid`'s copy of entry `i`. Returns Some(slot) when that was the
-    /// last holder (the entry is freed and its instance reference must go),
+    /// last holder (the entry is freed and its instance reference must go) and
+    /// whether the number was ever registered in another instance (`nested`),
     /// Some(usize::MAX) when other holders remain, None when `tgid` held none.
-    fn drop_holder(&mut self, i: usize, tgid: u32) -> Option<usize> {
+    fn drop_holder(&mut self, i: usize, tgid: u32) -> Option<(usize, bool)> {
         if i >= self.t.len() || !self.t[i].in_use { return None; }
         if self.t[i].tgid == tgid {
             if self.t[i].extra == 0 {
-                let slot = ep_index(self.t[i].inst);
+                let gone = (ep_index(self.t[i].inst), self.t[i].nested);
                 self.t[i] = EpollFdEntry::EMPTY;
-                return Some(slot);
+                return Some(gone);
             }
             // Promote another holder to primary.
             let k = self.extra.iter().position(|h| h.idx as usize == i)?;
@@ -20567,13 +20626,13 @@ impl EpollFdTable {
             self.t[i].tgid = h.tgid;
             self.t[i].cloexec = h.cloexec;
             self.t[i].extra -= 1;
-            return Some(usize::MAX);
+            return Some((usize::MAX, false));
         }
         if self.t[i].extra == 0 { return None; }
         let k = self.extra.iter().position(|h| h.idx as usize == i && h.tgid == tgid)?;
         self.extra.swap_remove(k);
         self.t[i].extra -= 1;
-        Some(usize::MAX)
+        Some((usize::MAX, false))
     }
 
     /// The lowest number from `from` on that `tgid` holds.
@@ -20623,10 +20682,20 @@ fn epoll_fd_index(epfd: usize) -> Option<usize> {
 /// (by anyone). Readiness/tag helpers that do not act for a caller use this;
 /// everything a caller does through the number goes via `epoll_inst_for`.
 fn epoll_inst_of(epfd: usize) -> Option<u64> {
+    epoll_look(epfd, false)
+}
+
+/// [`epoll_inst_of`] for a number that is about to be registered in another instance: from now on its end looks for
+/// registrations of it (`epoll_renest`). With EPOLL_INSTANCES held, so that the number cannot end before it is registered.
+fn epoll_nested_mark(epfd: usize) -> Option<u64> { epoll_look(epfd, true) }
+
+fn epoll_look(epfd: usize, nested: bool) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
-    let t = EPOLL_FDS.lock();
-    let e = *t.t.get(i)?;
-    if e.in_use { Some(e.inst) } else { None }
+    let mut t = EPOLL_FDS.lock();
+    let e = t.t.get_mut(i)?;
+    if !e.in_use { return None; }
+    e.nested |= nested;
+    Some(e.inst)
 }
 
 /// Resolve an epoll fd to its instance for process `pid` (or the table with
@@ -20904,16 +20973,16 @@ fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
     let tgid = key();
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
-        Some(usize::MAX) => {
+        Some((usize::MAX, _)) => {
             let slot = ep_index(t.t[i].inst);
             if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             0
         }
-        Some(slot) => {
+        Some((slot, nested)) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
             if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
-            epoll_renest(&mut ep[..], &t, EPOLL_FD_BASE + i, slot);
+            if nested { epoll_renest(&mut ep[..], &mut t, EPOLL_FD_BASE + i, slot); }
             0
         }
     }
@@ -20926,10 +20995,11 @@ fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
 /// (`eventpoll_release`). Before lane epref they stayed on the dead number:
 /// the outer instance never reported the inner one again (cosmic-panel's
 /// applet compositor, nested in calloop's, x86_64 virgl).
-fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usize) {
+fn epoll_renest(ep: &mut [EpollInstance], t: &mut EpollFdTable, h: usize, slot: usize) {
     let alias = if ep.get(slot).map_or(false, |s| s.in_use) {
         t.t.iter().position(|e| e.in_use && ep_index(e.inst) == slot).map(|j| EPOLL_FD_BASE + j)
     } else { None };
+    if let Some(a) = alias { t.t[a - EPOLL_FD_BASE].nested = true; }
     let mut changed = false;
     for inst in ep.iter_mut() {
         if !inst.in_use { continue; }
@@ -20940,7 +21010,7 @@ fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usiz
             if !it.is(h as i32, 0) { continue; }
             match alias {
                 Some(a) if alias_free => { it.fd = a as i32; it.mseq = epoll_next_seq(); }
-                _ => *it = EpollInterest::empty(),
+                _ => { *it = EpollInterest::empty(); inst.holes = true; }
             }
             changed = true;
         }
@@ -21096,6 +21166,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
     }
     // Owner is the thread group, not the creating thread: the instance must
     // survive its creator thread's exit and be cleaned up with the process.
+    let payer = sched::cred::payer().uid;
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
     let pid = ep_cur();
@@ -21118,6 +21189,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
             ep[i].id        = id;
+            ep[i].payer     = payer;
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
@@ -21185,21 +21257,17 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // make a chain longer than EP_MAX_NESTS links (checked before EEXIST, as
     // Linux does).
     if op == CTL_ADD && target_ep {
-        if let Some(to) = epoll_inst_of(fd) {
-            if epoll_loop_check(&ep[..], ep_index(inst_id), ep_index(to)) { drop(ep); return -40; }
-        }
+        // None: another thread closed it since it was looked up above.
+        let Some(to) = epoll_nested_mark(fd) else { return -9 };
+        if epoll_loop_check(&ep[..], ep_index(inst_id), ep_index(to)) { drop(ep); return -40; }
     }
 
     let inst = &mut ep[ep_index(inst_id)];
     let cur = inst.interests[..inst.hi as usize].iter().position(|i| i.is(fd as i32, ofd));
     let r = match (op, cur) {
         (CTL_ADD, Some(_)) => -17, // EEXIST
-        (CTL_ADD, None) => match inst.interests.iter().position(|i| !i.in_use).or_else(|| {
-            if inst.interests.len() >= MAX_EPOLL_INTERESTS || inst.interests.try_reserve(1).is_err() { return None; }
-            inst.interests.push(EpollInterest::empty());
-            Some(inst.interests.len() - 1)
-        }) {
-            Some(i) => {
+        (CTL_ADD, None) => match inst.slot() {
+            Ok(i) => {
                 inst.interests[i] = EpollInterest { fd: fd as i32, events: ev.0, data: ev.1, in_use: true,
                     last_seq: u64::MAX, armed: true, ofd, ptgid: 0, pfd: 0, mseq: epoll_next_seq() };
                 if i as u32 >= inst.hi { inst.hi = i as u32 + 1; }
@@ -21209,11 +21277,11 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
                 // one released after it runs the release hook, which waits
                 // for this lock and then removes the item.
                 if ofd != 0 && !vfs::ofd::mark_watched(ofd) {
-                    inst.interests[i] = EpollInterest::empty();
+                    inst.clear(i);
                     -9
                 } else { 0 }
             }
-            None => -28, // ENOSPC: max_user_watches
+            Err(e) => e,
         },
         // MOD re-arms too: it is how a caller re-arms an EPOLLONESHOT
         // interest that disarmed itself after firing. The holder cache
@@ -21226,7 +21294,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
             it.mseq = epoll_next_seq();
             0
         }
-        (CTL_DEL, Some(i)) => { inst.interests[i] = EpollInterest::empty(); 0 }
+        (CTL_DEL, Some(i)) => { inst.clear(i); 0 }
         (CTL_MOD, None) | (CTL_DEL, None) => -2, // ENOENT
         _ => -22, // EINVAL
     };
@@ -22345,7 +22413,7 @@ fn epoll_release_fd(pid: u32, tgid: u32, fd: usize) {
             if it.is(fd as i32, 0) {
                 match alias {
                     Some(a) if alias_free => it.fd = a as i32,
-                    _ => *it = EpollInterest::empty(),
+                    _ => { *it = EpollInterest::empty(); inst.holes = true; }
                 }
                 changed = true;
             }
@@ -22382,7 +22450,7 @@ fn epoll_ofd_released(id: u32) {
         if !inst.in_use { continue; }
         let n = inst.hi as usize;
         for it in inst.interests[..n].iter_mut() {
-            if it.in_use && it.ofd == id { *it = EpollInterest::empty(); changed = true; }
+            if it.in_use && it.ofd == id { *it = EpollInterest::empty(); inst.holes = true; changed = true; }
         }
     }
     if changed { EPOLL_CTL_GEN.fetch_add(1, Ordering::AcqRel); }
@@ -22477,6 +22545,7 @@ fn epoll_drop_range(tgid: u32, lo: usize, hi: usize) {
         for it in inst.interests[..n].iter_mut() {
             if it.in_use && it.ofd == 0 && it.fd >= 0 && (lo..=hi).contains(&(it.fd as usize)) {
                 *it = EpollInterest::empty();
+                inst.holes = true;
                 changed = true;
             }
         }
@@ -23662,16 +23731,18 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
 
 fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
     // The _ALARM variants (8, 9) run on their clock but do not wake the machine.
-    let clockid = match clockid as i32 {
-        8 | 9 if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) => return -1, // EPERM
-        0 | 8 => CLOCK_REALTIME,
-        1 => CLOCK_MONOTONIC,
-        7 | 9 => CLOCK_BOOTTIME,
+    let (clock, alarm) = match clockid as i32 {
+        0 => (CLOCK_REALTIME, false),
+        1 => (CLOCK_MONOTONIC, false),
+        7 => (CLOCK_BOOTTIME, false),
+        8 => (CLOCK_REALTIME, true),
+        9 => (CLOCK_BOOTTIME, true),
         _ => return -22, // EINVAL
     };
     const TFD_NONBLOCK: u32 = 0x800;
     const TFD_CLOEXEC: u32 = 0x80000;
     if flags as u32 & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 { return -22; }
+    if alarm && !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
     let pid = current_pid();
     // flags carries TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). It MUST
     // be recorded on the fd: the `polling` crate (calloop's poller) creates its
@@ -23680,7 +23751,7 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
     // kernel read path yield-spins on EAGAIN, pinning the caller's thread in the
     // read instead of letting its event loop poll other fds — which is exactly
     // how a single-threaded compositor stops accepting wayland clients.
-    let msg = make_vfs_msg(vfs::VFS_TIMERFD_CREATE, &[flags as u64, clockid as u64]);
+    let msg = make_vfs_msg(vfs::VFS_TIMERFD_CREATE, &[flags as u64, clock as u64, alarm as u64]);
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -23712,6 +23783,9 @@ const TFD_TIMER_CANCEL_ON_SET: usize = 2;
 ///
 /// `old_value_ptr`, if given, receives the timer's previous setting exactly as
 /// timerfd_gettime would report it, before the new one is armed.
+///
+/// A timer on an _ALARM clock is set only by a caller with CAP_WAKE_ALARM,
+/// whoever created it (EPERM), as on Linux.
 fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> isize {
     if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 { return -22; } // EINVAL
     if new_ptr == 0 || !validate_user_buf(new_ptr, 32) { return -14; } // EFAULT
@@ -23732,7 +23806,10 @@ fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) 
     if old_ptr != 0 {
         if !validate_user_buf(old_ptr, 32) { return -14; }
         // The vfs writes the itimerspec straight into user memory, so the
-        // fetch has to happen while the old setting is still in place.
+        // fetch has to happen while the old setting is still in place. A
+        // caller who may not set the timer gets none (the vfs asks again).
+        let e = vfs::timerfd_may_set(pid, fd);
+        if e != 0 { return e as isize; }
         let gmsg = make_vfs_msg(vfs::VFS_TIMERFD_GETTIME, &[fd as u64, old_ptr as u64]);
         let r = vfs_reply_val(&vfs::handle(&gmsg, pid));
         if r < 0 { return r; }

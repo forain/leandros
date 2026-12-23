@@ -2751,6 +2751,27 @@ pub fn realtime_to_monotonic_ns(realtime_ns: u64) -> u64 {
     (realtime_ns as i64).saturating_sub(off).max(0) as u64
 }
 
+/// CLOCK_TAI - CLOCK_REALTIME in ns: the seconds adjtimex was told (ADJ_TAI), and the leap seconds since.
+static TAI_OFFSET_NS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+
+pub fn tai_offset_ns() -> i64 { TAI_OFFSET_NS.load(Ordering::Relaxed) }
+
+/// CLOCK_TAI: `realtime_ns` plus the seconds between TAI and UTC.
+pub fn tai_ns() -> u64 {
+    (monotonic_ns() as i64).saturating_add(realtime_offset_ns()).saturating_add(tai_offset_ns()).max(0) as u64
+}
+
+/// [`realtime_to_monotonic_ns`] for an instant of CLOCK_TAI.
+pub fn tai_to_monotonic_ns(ns: u64) -> u64 {
+    (ns.min(i64::MAX as u64) as i64).saturating_sub(tai_offset_ns()).saturating_sub(realtime_offset_ns()).max(0) as u64
+}
+
+/// Step CLOCK_REALTIME to the offset `real` from CLOCK_MONOTONIC, and CLOCK_TAI to `tai` from CLOCK_REALTIME.
+pub fn set_clock_offsets(real: i64, tai: i64) {
+    TAI_OFFSET_NS.store(tai, Ordering::Relaxed);
+    set_realtime_offset_ns(real);
+}
+
 /// How long the machine has been asleep (S3) since boot. CLOCK_BOOTTIME counts
 /// it, CLOCK_MONOTONIC does not.
 static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
@@ -2782,10 +2803,17 @@ pub fn boot_epoch_secs() -> u64 {
 
 /// Set in `Task::rt_wait` when the instant is one of CLOCK_BOOTTIME.
 const WAIT_BOOTTIME: u64 = 1 << 63;
+/// Set in `Task::rt_wait` when it is one of CLOCK_TAI.
+const WAIT_TAI: u64 = 1 << 62;
+
+/// `Task::rt_wait` for the CLOCK_REALTIME instant `ns`; one after the year 2116 is taken as that.
+pub(crate) fn wait_realtime(ns: u64) -> u64 { ns.clamp(1, WAIT_TAI - 1) }
 
 /// The monotonic deadline of a `Task::rt_wait` instant.
 fn wait_to_monotonic_ns(at: u64) -> u64 {
-    if at & WAIT_BOOTTIME != 0 { boottime_to_monotonic_ns(at & !WAIT_BOOTTIME) } else { realtime_to_monotonic_ns(at) }
+    if at & WAIT_BOOTTIME != 0 { boottime_to_monotonic_ns(at & !WAIT_BOOTTIME) }
+    else if at & WAIT_TAI != 0 { tai_to_monotonic_ns(at & !WAIT_TAI) }
+    else { realtime_to_monotonic_ns(at) }
 }
 
 /// Nanosecond clock source registered by the kernel at boot, used to stamp
@@ -5028,6 +5056,8 @@ pub mod poll_class {
     pub const CHRDEV: u32 = 33;
     /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
     pub const SYSVIPC: u32 = 34;
+    /// A context of Linux AIO, indexed by its number: an event came, or the context is gone.
+    pub const AIO: u32 = 40;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -5400,7 +5430,12 @@ pub fn block_on_poll_prepare_masked(deadline: u64, mask: u64) {
 /// clock step re-translates its deadline (`realtime_waiters_clock_was_set`).
 /// The waiter calls [`realtime_wait_done`] once its park is over.
 pub fn block_on_poll_prepare_realtime(rt_ns: u64, mask: u64) {
-    prepare_until(rt_ns.clamp(1, !WAIT_BOOTTIME), mask);
+    prepare_until(wait_realtime(rt_ns), mask);
+}
+
+/// The same until the CLOCK_TAI instant `ns`, which also moves with the seconds between TAI and UTC.
+pub fn block_on_poll_prepare_tai(ns: u64, mask: u64) {
+    prepare_until(ns.min(WAIT_TAI - 1) | WAIT_TAI, mask);
 }
 
 /// The same until the CLOCK_BOOTTIME instant `ns`, which a sleep of the machine

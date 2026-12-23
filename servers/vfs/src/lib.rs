@@ -2109,6 +2109,8 @@ impl FileRef {
     /// It is a file (of a mounted volume, tmpfs, the initrd, a sysfs block node): the kinds that get a reference.
     #[inline]
     pub fn is_file(&self) -> bool { self.e.map_or(false, |e| is_file(&e.kind)) }
+    /// A block device's node.
+    pub fn is_block_dev(&self) -> bool { self.e.map_or(false, |e| matches!(e.kind, VnodeKind::BlockDev { .. })) }
     /// The number was not open (or is no number of this table) at the lookup.
     #[inline]
     pub fn is_none(&self) -> bool { self.e.is_none() }
@@ -4335,7 +4337,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
-    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
+    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) | SysK::Inot(inotify::AIO_NOW)) }
 }
 /// Files of `SysK::Gen`, below /proc/.
 const PROC_SYS_GEN: [&str; 5] = ["sys/fs/nr_open", "sys/fs/file-max", "sys/fs/file-nr", "sys/kernel/random/boot_id", "sys/kernel/random/uuid"];
@@ -4384,6 +4386,10 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
         v.push(alloc::format!("sys/fs/inotify/{}", n));
     }
     for (n, _) in xattr::PROTECTED_NAMES { v.push(alloc::format!("sys/fs/{}", n)); }
+    v.push(alloc::string::String::from("sys/fs/epoll/max_user_watches"));
+    if AIO_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        for f in ["sys/fs/aio-max-nr", "sys/fs/aio-nr"] { v.push(alloc::string::String::from(f)); }
+    }
     for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
     for f in ["sys/kernel/hostname", "sys/kernel/domainname"].iter().chain(PROC_SYS_GEN.iter()) { v.push(alloc::string::String::from(*f)); }
     // The fixed ones; a RAMFS entry of a file made above is its old placeholder.
@@ -5441,6 +5447,16 @@ pub fn eventfd_fence_meta(pid: u32, fd: usize) -> Option<(u8, u64)> {
 // signalling side only ever try-locks, because a tick must not spin on a pool lock a
 // preempted task may hold.
 
+/// A reference to the eventfd that `fd` names, for [`eventfd_slot_signal`] and [`eventfd_slot_unref`]. EBADF; EINVAL: `fd` is
+/// something else.
+pub fn eventfd_ref_of(pid: u32, fd: usize) -> Result<usize, i32> {
+    let mut tbls = TblSlot::new();
+    let t = find_tbl(sched::tgid_of(pid), &mut tbls).ok_or(-9)?;
+    if !t.fds.used(fd) { return Err(-9); }
+    // Under the table's lock, so that the number still holds it.
+    match t.fds[fd].kind { VnodeKind::EventFd { slot } => { EVENTFDS.lock().hold(slot); Ok(slot.to_bits() as usize) } _ => Err(-22) }
+}
+
 /// Take one more reference on eventfd `slot` (`SlotId::to_bits`, as in all of these). Nothing happens when it is gone.
 pub fn eventfd_slot_ref(slot: usize) { EVENTFDS.lock().hold(SlotId::from_bits(slot as u64)); }
 
@@ -5517,6 +5533,8 @@ struct TimerFdEntry {
     /// TFD_TIMER_ABSTIME `it_value` is read at settime. A sleep of the machine
     /// moves every BOOTTIME deadline (`timerfd_slept`).
     clockid:      u32,
+    /// Created on the _ALARM variant of `clockid`: to set it needs CAP_WAKE_ALARM.
+    alarm:        bool,
     /// Armed with TFD_TIMER_ABSTIME on CLOCK_REALTIME: the deadline is a wall
     /// instant, so a clock step moves the monotonic `deadline_ns` with it
     /// (`timerfd_clock_was_set`), as a Linux CLOCK_REALTIME hrtimer does.
@@ -5534,8 +5552,8 @@ struct TimerFdEntry {
 }
 
 impl TimerFdEntry {
-    const fn new(clockid: u32) -> Self {
-        Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid,
+    const fn new(clockid: u32, alarm: bool) -> Self {
+        Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid, alarm,
                abs_realtime: false, might_cancel: false, canceled: false, cancels: 0 }
     }
     /// Recompute the pending-expiration count against the monotonic clock, folding any missed periods into `expirations`
@@ -8805,7 +8823,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_FANOTIFY_INIT    => handle_fanotify_init(caller_pid, arg(msg,0) as u32, arg(msg,1) as u32),
         VFS_FANOTIFY_MARK    => handle_fanotify_mark(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, arg(msg,2) as u32, arg(msg,3), arg(msg,4) as usize),
         VFS_INOTIFY_RM       => handle_inotify_rm(caller_pid, arg(msg,0) as usize, arg(msg,1) as i32),
-        VFS_TIMERFD_CREATE   => handle_timerfd_create(caller_pid, arg(msg,0) as u32, arg(msg,1) as u32),
+        VFS_TIMERFD_CREATE   => handle_timerfd_create(caller_pid, arg(msg,0) as u32, arg(msg,1) as u32, arg(msg,2) != 0),
         VFS_TIMERFD_SETTIME  => handle_timerfd_settime(caller_pid, arg(msg,0) as usize,
                                                         arg(msg,1) as u64, arg(msg,2) as u64,
                                                         arg(msg,3) as u32),
@@ -17763,8 +17781,31 @@ fn gen_proc_drm_hold(pid: u32, write: bool) -> Option<VnodeKind> {
     snap_writable(pid, b"/tmp/.proc_drmhold", SnapSet::DrmHold, data)
 }
 
-/// `/proc/sys/fs/inotify/<name>` -> limit index.
+/// `/proc/sys/fs/epoll/max_user_watches`; `usize::MAX`: nobody has set it.
+static EPOLL_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// What the slot of a registration costs at most: twice its size, because the vector it is in grows by doubling.
+pub const EPOLL_ITEM: usize = 128;
+/// Slots for epoll registrations one user may have. Until it is set: what fits in 4 % of RAM, as on Linux.
+pub fn epoll_max_user_watches() -> usize {
+    match EPOLL_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => (mm::buddy::total_pages() / 25 * mm::buddy::PAGE_SIZE / EPOLL_ITEM).min(i32::MAX as usize),
+        n => n,
+    }
+}
+
+/// Linux AIO is there (`aio=1`, kernel/src/aio.rs), and with it the next two.
+pub static AIO_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// `/proc/sys/fs/aio-max-nr`: events that all contexts together may ask for.
+pub static AIO_MAX_NR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(65536);
+/// `/proc/sys/fs/aio-nr`: what they have asked for.
+pub static AIO_NR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// `/proc/sys/fs/inotify/<name>`, `/proc/sys/fs/epoll/max_user_watches`, `/proc/sys/fs/aio-*` -> limit index.
 fn inotify_sysctl(path: &[u8]) -> Option<usize> {
+    if path == b"/proc/sys/fs/epoll/max_user_watches" { return Some(inotify::EPOLL); }
+    if AIO_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        match path { b"/proc/sys/fs/aio-max-nr" => return Some(inotify::AIO_MAX), b"/proc/sys/fs/aio-nr" => return Some(inotify::AIO_NOW), _ => {} }
+    }
     match path.strip_prefix(b"/proc/sys/fs/inotify/")? {
         b"max_queued_events" => Some(0), b"max_user_instances" => Some(1), b"max_user_watches" => Some(2),
         b"events_queued" => Some(3), b"events_coalesced" => Some(4), b"events_overflow" => Some(5),
@@ -18167,14 +18208,14 @@ fn handle_inotify_rm(pid: u32, fd: usize, wd: i32) -> Message {
     match inotify::rm(inst, wd) { Ok(()) => ok_reply(), Err(e) => err_reply(e) }
 }
 
-fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
+fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32, alarm: bool) -> Message {
     // Preserve TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). The polling
     // crate (calloop's poller) reads its timeout timerfd expecting EAGAIN before
     // it fires; without the recorded O_NONBLOCK the kernel read yield-spins,
     // pinning a single-threaded compositor's event loop.
     let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
     let _f = sched::ksync::MustFinish::new(); // until a descriptor has the reference
-    let Some(id) = TIMERFDS.lock().add(MAX_TIMERFDS, TimerFdEntry::new(clockid)) else {
+    let Some(id) = TIMERFDS.lock().add(MAX_TIMERFDS, TimerFdEntry::new(clockid, alarm)) else {
         report_pool_full("timerfd", MAX_TIMERFDS);
         return err_reply(-23);
     };
@@ -18193,6 +18234,25 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
     };
     if r < 0 { TIMERFDS.lock().put(id); return err_reply(r); }
     val_reply(r as u64)
+}
+
+/// The timerfd behind `fd`: EBADF, EINVAL for another kind of file.
+fn timerfd_slot(pid: u32, fd: usize) -> Result<SlotId, i32> {
+    let mut tbls = TblSlot::new();
+    let tbl = find_tbl(pid, &mut tbls).ok_or(-9)?;
+    if !tbl.fds.used(fd) { return Err(-9); }
+    match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => Ok(slot), _ => Err(-22) }
+}
+
+/// The errno timerfd_settime on `fd` fails with whatever the new setting is, or 0. The caller is the current task.
+pub fn timerfd_may_set(pid: u32, fd: usize) -> i32 {
+    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return e };
+    let alarm = TIMERFDS.lock().get(slot).map(|e| e.alarm);
+    match alarm {
+        None => -9,
+        Some(true) if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) => -1,
+        _ => 0,
+    }
 }
 
 /// Arm (or disarm, `value_ns == 0`) a timerfd.
@@ -18222,12 +18282,14 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
 fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, flags: u32) -> Message {
     let absolute = flags & TFD_TIMER_ABSTIME != 0;
     let (value_ns, interval_ns) = (value_ns.min(TIMERFD_NEVER), interval_ns.min(TIMERFD_NEVER));
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    let slot = match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => slot, _ => return err_reply(-22) };
-    drop(tbls);
+    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return err_reply(e) };
     let mut pool = TIMERFDS.lock();
+    if pool.get(slot).is_some_and(|e| e.alarm) {
+        // Not under the pool's lock, which the timer interrupt tries. `alarm` never changes.
+        drop(pool);
+        if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return err_reply(-1); }
+        pool = TIMERFDS.lock();
+    }
     let Some(e) = pool.get(slot) else { return err_reply(-9) };
     let realtime_abs = absolute && e.clockid == TFD_CLOCK_REALTIME;
     e.might_cancel = realtime_abs && flags & TFD_TIMER_CANCEL_ON_SET != 0;
@@ -18384,11 +18446,7 @@ fn timerfd_move(delta: i64, wall: bool) {
 
 fn handle_timerfd_gettime(pid: u32, fd: usize, out_ptr: usize) -> Message {
     if out_ptr == 0 { return err_reply(-14); }
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    let slot = match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => slot, _ => return err_reply(-22) };
-    drop(tbls);
+    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return err_reply(e) };
     let Some((remaining_ns, interval_ns)) = timerfd_with(slot, |e| {
         (if e.armed { e.deadline_ns.saturating_sub(sched::monotonic_ns()) } else { 0 }, e.interval_ns)
     }) else { return err_reply(-9) };

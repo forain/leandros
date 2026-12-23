@@ -475,6 +475,12 @@ pub fn notify_range_invalidate(as_id: usize, va: usize, len: usize) {
     }
 }
 
+/// Told the `AddressSpace::id` of an address space whose contents are about to go (exit, execve), once for each: what the
+/// kernel keeps for a process by that id goes too (Linux AIO). May be interrupted, holds no lock of `mm`.
+static SPACE_END_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_space_end_hook(f: fn(u64)) { SPACE_END_HOOK.store(f as usize, Ordering::Release); }
+
 /// Reference a device range that a VMA maps (`phys`, `len` bytes). Called once
 /// per device VMA that comes into being by aliasing (fork), and the release
 /// once per device VMA that goes away (munmap, exit/exec teardown). The first
@@ -1196,6 +1202,12 @@ impl AddressSpace {
     pub fn release_contents(&mut self) {
         if self.contents_released { return; }
         self.contents_released = true;
+        let f = SPACE_END_HOOK.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: only `set_space_end_hook` stores here.
+            let f: fn(u64) = unsafe { core::mem::transmute(f) };
+            f(self.id);
+        }
         let mut batch = 0usize;
         let mut freed = 0usize;
         let mut pt_freed = 0usize;
