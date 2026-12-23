@@ -130,15 +130,19 @@ pub enum RingKind {
     /// Thread-group leaders, keyed by their process group. A plain thread's own
     /// `pgid` is not authoritative (see `current_sid_pgid`).
     Pgrp = 2,
+    /// Thread-group leaders whose `ppid` is a thread other than its group's leader,
+    /// keyed by that `ppid` (Linux keeps `children` per thread): what an exiting
+    /// thread hands over, without a look at the other children of the process.
+    Forked = 3,
 }
-const RINGS: usize = 3;
+const RINGS: usize = 4;
 /// Hash buckets per ring kind.
 const RING_HEADS: usize = MAX_TASKS / 2;
 const _: () = assert!(MAX_TASKS <= crate::ring::MAX_SLOTS);
 
 /// Links of every slot, in the task-table window; grows with the slots in use.
 /// Written only under RUN_QUEUE.
-pub(crate) static LINKS: mm::tasktab::TaskArray<[crate::ring::Node; RINGS], 6, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub(crate) static LINKS: mm::tasktab::TaskArray<[crate::ring::Node; RINGS], {mm::tasktab::idx::LINKS}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 
 struct RingNodes(RingKind);
 impl crate::ring::Nodes for RingNodes {
@@ -373,6 +377,10 @@ impl RunQueue {
     #[inline]
     pub fn child_slots(&self, tgid: Pid) -> RingWalk { self.walk(RingKind::Child, tgid) }
 
+    /// Slots of the child processes that thread `pid`, not a group leader, forked.
+    #[inline]
+    pub fn forked_slots(&self, pid: Pid) -> RingWalk { self.walk(RingKind::Forked, pid) }
+
     /// Slots of the processes (leaders) in process group `pgid`.
     #[inline]
     pub fn pgrp_slots(&self, pgid: Pid) -> RingWalk { self.walk(RingKind::Pgrp, Self::pgrp_key(pgid)) }
@@ -385,8 +393,11 @@ impl RunQueue {
     /// The ring keys slot `i` must have, by `RingKind`: a function of its task.
     fn ring_keys(&self, i: usize) -> [Pid; RINGS] {
         let Some(t) = self.tasks[i].as_deref() else { return [0; RINGS] };
-        if t.pid != t.tgid { return [t.tgid, 0, 0]; }
-        [t.tgid, self.find_pid(t.ppid).map_or(t.ppid, |p| p.tgid), Self::pgrp_key(t.pgid)]
+        if t.pid != t.tgid { return [t.tgid, 0, 0, 0]; }
+        // No parent (init, kernel threads): do not look pid 0 up, it is not
+        // indexed and costs a walk over the table.
+        let parent = if t.ppid == 0 { 0 } else { self.find_pid(t.ppid).map_or(t.ppid, |p| p.tgid) };
+        [t.tgid, parent, Self::pgrp_key(t.pgid), if parent == t.ppid { 0 } else { t.ppid }]
     }
 
     /// Bring slot `i` into the rings its task belongs to. REQUIRED after every
@@ -398,7 +409,7 @@ impl RunQueue {
 
     #[inline]
     fn set_rings(&mut self, i: usize, keys: [Pid; RINGS]) {
-        for (r, kind) in [RingKind::Thread, RingKind::Child, RingKind::Pgrp].into_iter().enumerate() {
+        for (r, kind) in [RingKind::Thread, RingKind::Child, RingKind::Pgrp, RingKind::Forked].into_iter().enumerate() {
             self.rings[r].set(&RingNodes(kind), i, keys[r]);
         }
     }
@@ -412,10 +423,9 @@ impl RunQueue {
     /// Thread `pid` of `tgid` is leaving the table: the children it forked name
     /// it as `ppid`; from here on they name the process.
     fn adopt_children_of(&mut self, pid: Pid, tgid: Pid) {
-        for i in self.child_slots(tgid) {
-            if let Some(t) = self.tasks[i].as_deref_mut() {
-                if t.ppid == pid { t.ppid = tgid; } // same ring: its key is the tgid already
-            }
+        for i in self.forked_slots(pid) {
+            if let Some(t) = self.tasks[i].as_deref_mut() { t.ppid = tgid; }
+            self.note_ppid(i);
         }
     }
 

@@ -161,7 +161,7 @@ impl SchedSlot {
 const _: () = assert!(core::mem::offset_of!(SchedSlot, nvcsw) % 64 == 0);
 
 /// Per-slot scheduler state, in the task-table window (`mm::tasktab`); grows with the slots in use.
-pub static SCHED: mm::tasktab::TaskArray<SchedSlot, 0, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub static SCHED: mm::tasktab::TaskArray<SchedSlot, {mm::tasktab::idx::SCHED}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 
 /// `Task::slot` of a task not (yet) in the table.
 pub const NO_SLOT: u16 = u16::MAX;

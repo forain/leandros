@@ -386,8 +386,8 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
 /// follows for the same task. Per task rather than per CPU so that a
 /// reschedule (and migration) between the two cannot hand the record to
 /// another task or lose it.
-static RESTART_NR: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, 3, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
-static RESTART_A0: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, 4, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+static RESTART_NR: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, {mm::tasktab::idx::RESTART_NR}, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+static RESTART_A0: mm::tasktab::TaskArray<core::sync::atomic::AtomicU64, {mm::tasktab::idx::RESTART_A0}, {super::runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
 pub(crate) fn tasktab_register() { RESTART_NR.register(); RESTART_A0.register(); }
 
 /// A new task in slot `i` starts with no pending restart.

@@ -156,7 +156,7 @@ pub static MIG_CREDIT_BIG: AtomicU64 = AtomicU64::new(0);
 pub static READY_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
 /// Anti-churn (lane starvefix2): tick of the last balance pull of each slot;
 /// the tick balance does not pull the same task again within `PULL_HOLD_TICKS`.
-pub(crate) static LAST_PULL: mm::tasktab::TaskArray<AtomicU64, 5, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub(crate) static LAST_PULL: mm::tasktab::TaskArray<AtomicU64, {mm::tasktab::idx::LAST_PULL}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 const PULL_HOLD_TICKS: u64 = 4;
 
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);

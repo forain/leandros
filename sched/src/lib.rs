@@ -1126,7 +1126,7 @@ static CURRENT_SLOT: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(A
 /// Per slot: parent tgid of a thread-group LEADER (0 = unknown / not a
 /// leader). Written by `RunQueue::note_ppid` under RUN_QUEUE; read lock-free by
 /// [`current_leader_ppid_fast`] so `getppid` skips the global lock (lane scwork).
-pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, 2, {runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, {mm::tasktab::idx::SLOT_PPID}, {runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
 
 /// The running task's parent tgid, when it is a thread-group leader whose
 /// mirror is set; `None` -> take the locked path.
@@ -1935,7 +1935,9 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
                     new_parent = found;
                 }
             }
-            for i in rq.child_slots(tgid) {
+            // A leader is named by the children it forked itself and by
+            // those that were handed to it.
+            for i in if pid == tgid { rq.child_slots(tgid) } else { rq.forked_slots(pid) } {
                 if let Some(t) = rq.get_mut(i) {
                     if t.ppid != pid || t.tgid == tgid { continue; }
                     if nk == BATCH { more = true; break; }
@@ -9943,6 +9945,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             // The process goes on under a new tgid: its children, running
             // and exited, go with it, whichever thread forked them.
             for i in rq.child_slots(tgid) {
+                // The caller itself: a thread's `ppid` is the thread that created
+                // it. As its own child it would keep wait(-1) from ECHILD.
+                if i == me_idx { continue; }
                 if let Some(t) = rq.get_mut(i) { t.ppid = pid; }
                 rq.note_ppid(i);
             }

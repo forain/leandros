@@ -2504,8 +2504,8 @@ def main(argv, _claimed=False):
                 # command after which it is non-zero fails the run.
                 if not miss_seen and not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = driver.serial_run("grep '^# sigfast' /proc/rqhold", timeout=60, arch=arch)
-                        m = re.search(r"\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
+                        q = driver.serial_run("grep -E '^# sigfast|link_bad' /proc/rqhold", timeout=60, arch=arch)
+                        m = re.search(r"# sigfast.*?\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
                         if m and int(m.group(1)) > 0:
                             miss_seen = True
                             all_ok = False
@@ -2513,6 +2513,16 @@ def main(argv, _claimed=False):
                             res.write(f"=== sig_kick guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "sig_kick-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["sig_kick_miss"]})
+                        # Task lists (children, threads, process groups): the checker repairs a wrong link, so
+                        # nothing else shows that a writer of ppid/tgid/pgid forgot RunQueue::relink.
+                        m = re.search(r"\blink_bad (\d+)\b", q["output"])
+                        if m and int(m.group(1)) > 0:
+                            miss_seen = True
+                            all_ok = False
+                            print(f"=== task list guard: FAIL link_bad={m.group(1)} (after {c})", flush=True)
+                            res.write(f"=== task list guard: FAIL after {c}\n{q['output']}\n")
+                            entry["results"].append({"cmd": "link_bad-guard", "rc": 1, "status": "ok",
+                                                     "secs": 0, "fails": ["link_bad"]})
                     except Exception:  # noqa: BLE001
                         pass
         if os.path.exists(driver.SERIAL_LOG):

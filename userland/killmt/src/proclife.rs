@@ -24,7 +24,8 @@
 //!                 thread.
 //!   exec_kidwait — a child forked by a thread that another thread's execve
 //!                 ends is still a child of the process: the new image waits
-//!                 for it and gets its exit status, not ECHILD.
+//!                 for it and gets its exit status, not ECHILD, and after it
+//!                 has no child left.
 use super::*;
 
 extern "C" {
@@ -1076,12 +1077,16 @@ pub fn exec_kidwait_main(args: &[String]) -> ! {
     let mut st = 0i32;
     let r = unsafe { waitpid(kid, &mut st, 0) };
     let ok = r == kid && wifexited(st) && wexitstatus(st) == 7;
-    unsafe { _exit(if ok { 42 } else { 43 }) }
+    if !ok { unsafe { _exit(43) } }
+    // ECHILD now. A process that has become its own child would wait for ever, so
+    // ask with WNOHANG: 0 = there is still one.
+    let left = unsafe { waitpid(-1, &mut st, 1) };
+    unsafe { _exit(if left == -1 { 42 } else { 45 }) }
 }
 
 /// exec_kidwait: a worker forks a child that waits at a gate, and parks; the
-/// leader (even iterations) or another worker (odd ones) execve()s, which ends the
-/// forking thread while its child runs.
+/// leader, another worker, or a worker whose leader has already exited (by turns)
+/// execve()s, which ends the forking thread while its child runs.
 fn exec_kidwait(iters: usize) -> Result<String, String> {
     for it in 0..iters {
         let pid = unsafe { fork() };
@@ -1110,13 +1115,19 @@ fn exec_kidwait(iters: usize) -> Result<String, String> {
                 let envp: [*const u8; 1] = [core::ptr::null()];
                 unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()); _exit(99); }
             };
-            if it % 2 == 0 { exec(); }
-            thread::spawn(exec);
+            match it % 3 {
+                0 => exec(),
+                1 => { thread::spawn(exec); }
+                _ => {
+                    thread::spawn(move || { thread::sleep(Duration::from_millis(20)); exec() });
+                    unsafe { pthread_exit(core::ptr::null_mut()) }
+                }
+            }
             park_forever()
         }
         match wait_bounded(pid, 0, Duration::from_secs(10)) {
             Some(st) if wifexited(st) && wexitstatus(st) == 42 => {}
-            Some(st) => return Err(format!("it {}: status 0x{:x} (exit 43: the new image could not wait for the child)", it, st)),
+            Some(st) => return Err(format!("it {}: status 0x{:x} (exit 43: the new image could not wait for the child, 45: it still has one after that)", it, st)),
             None => { unsafe { kill(pid, SIGKILL); } return Err(format!("it {}: {} hangs", it, pid)); }
         }
     }
