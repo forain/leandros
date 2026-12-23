@@ -2804,7 +2804,8 @@ unsafe fn t_evdev_text_logout(tty0: c_int) -> bool {
     if leader == 0 {
         setsid();
         let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
-        if t3 < 0 || ioctl(t3, TIOCSCTTY, core::ptr::null_mut()) != 0 { exit(8); }
+        // 1: take it from the login that waits there.
+        if t3 < 0 || ioctl(t3, TIOCSCTTY, 1usize as *mut c_void) != 0 { exit(8); }
         write(up[1], b"r".as_ptr() as *const c_void, 1);
         read(go[0], bp, 1);
         exit(0);
