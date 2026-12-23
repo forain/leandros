@@ -5470,6 +5470,17 @@ pub(crate) fn pin_dec(k: &VnodeKind) {
     if let VnodeKind::DynamicDevice { port, dev_id, open_id } = k { device_close(*port, *dev_id, *open_id); }
 }
 
+/// Move the position of the /dev/fb0 description `id` behind `fd`, unless the
+/// number names something else by now.
+fn fb_set_pos(pid: u32, fd: usize, id: u32, to: usize) {
+    let mut tbls = TblSlot::new();
+    if let Some(t) = find_tbl(pid, &mut tbls) {
+        if t.fds.used(fd) && t.fds[fd].ofd == id {
+            if let VnodeKind::DevFb { pos } = &mut t.fds[fd].kind { *pos = to; }
+        }
+    }
+}
+
 /// One call's reference on an open of a character device: the open does not end
 /// before it is dropped, whatever happens to the descriptor meanwhile.
 pub struct DeviceRef { kind: VnodeKind, open_id: u32 }
@@ -12285,10 +12296,13 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             } else {
                 mm::phys_to_virt(base as usize + cur)
             };
+            // The table lock is released before user memory is touched.
+            let id = ent.ofd;
+            drop(tbls);
             if unsafe { sched::uaccess::copy_raw(buf, fb_virt as *const u8, n) } != 0 {
                 return err_reply(-14);
             }
-            *pos = cur + n;
+            fb_set_pos(pid, fd, id, cur + n);
             val_reply(n as u64)
         }
         // A block device. The FD table lock is released before any I/O:
@@ -13196,6 +13210,9 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 mm::phys_to_virt(base as usize + cur)
             } as *mut u8;
 
+            // The table lock is released before user memory is touched.
+            let id = ent.ofd;
+            drop(tbls);
             let ok = sched::with_current_address_space(|as_| {
                 unsafe {
                     as_.read_user_buf(buf_ptr, core::slice::from_raw_parts_mut(fb_virt, n))
@@ -13204,7 +13221,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
 
             if !ok { return err_reply(-14); } // EFAULT
 
-            *pos += n;
+            fb_set_pos(pid, fd, id, cur + n);
 
             // Flush any console text still pending, then put the rows this
             // write touched on screen. `fb_flush` alone transfers only the

@@ -295,6 +295,20 @@ unsafe fn clock_main() -> i32 {
         report_num(dname, d as u64);
         if !report(name, d < 50_000) { failures += 1; }
     }
+    // The clock belongs to the open: another one's choice leaves ours alone.
+    let other = open(b"/dev/input/event1\0".as_ptr(), O_RDONLY | O_NONBLOCK);
+    let (mono, real, bad) = (CLOCK_MONOTONIC, 0 as c_int, 5 as c_int);
+    let set = other >= 0 && ioctl(fd, EVIOCSCLOCKID, &mono as *const _) == 0 && ioctl(other, EVIOCSCLOCKID, &real as *const _) == 0;
+    if !report(b"clock_unknown_id_refused", ioctl(fd, EVIOCSCLOCKID, &bad as *const _) != 0) { failures += 1; }
+    drain(fd);
+    let rc = epoll_wait(epfd, evs.as_mut_ptr(), 8, 3000);
+    let mut buf = [0u8; 24];
+    let n = if rc > 0 { read(fd, buf.as_mut_ptr() as *mut c_void, 24) } else { -1 };
+    let mut now = timespec::default();
+    clock_gettime(CLOCK_MONOTONIC, &mut now);
+    let e = core::ptr::read_unaligned(buf.as_ptr() as *const input_event);
+    if !report(b"clock_per_open", set && n == 24 && (now.tv_sec - e.tv_sec).abs() <= 1) { failures += 1; }
+    if other >= 0 { close(other); }
     close(epfd);
     close(fd);
     failures
