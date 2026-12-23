@@ -174,7 +174,8 @@ unsafe impl Sync for LcCpu {}
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
 
-struct DEnt { parent: u64, name: Box<[u8]>, ino: u64, neg: bool, expires: u64, epoch: u64 }
+/// `gen`: the generation of `ino` when the name was found. The name may be gone by now and the number another file's.
+struct DEnt { parent: u64, name: Box<[u8]>, ino: u64, gen: u32, neg: bool, expires: u64, epoch: u64 }
 struct IEnt {
     ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64,
     parent: u64, name: Box<[u8]>,
@@ -705,13 +706,17 @@ impl Serve {
         c.busy.store(false, core::sync::atomic::Ordering::Release);
     }
 
-    fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, bool)> {
+    fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, u32, bool)> {
         let ep = self.epoch();
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         let i = b.v.iter().position(|e| e.parent == parent && &*e.name == name)?;
         let e = &b.v[i];
         if e.epoch != ep || (e.expires != TTL_FOREVER && host.now_ns() >= e.expires) { b.v.swap_remove(i); return None; }
-        Some((e.ino, e.neg))
+        Some((e.ino, e.gen, e.neg))
+    }
+    /// Drop the dentry `(parent, name)` if it still is the one of this inode.
+    fn dforget(&self, parent: u64, name: &[u8], ino: u64, gen: u32) {
+        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name && e.ino == ino && e.gen == gen));
     }
     /// The dentry `(parent, name)` is cached with no expiry.
     fn dexp_forever(&self, parent: u64, name: &[u8]) -> bool {
@@ -725,9 +730,9 @@ impl Serve {
     /// the lock left a window in which a stale negative dentry was inserted after a create had invalidated it.
     /// A conditional (fill) insert also never overwrites a live entry for the key: whatever is there was put
     /// by a mutator (create, unlink, invalidation + seed) or a newer fill, and is at least as fresh as ours.
-    fn dput_if(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
+    fn dput_if(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
         self.cgen.fetch_add(1, SeqCst);
-        let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
+        let e = DEnt { parent, name: name.into(), ino, gen, neg, expires, epoch };
         {
             let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
             if let Some((q, now, keep, sh)) = seq {
@@ -835,7 +840,7 @@ impl Serve {
     /// (what `lookup_child` does after its filesystem call returned Neg).
     #[doc(hidden)] pub fn __test_inval_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
     #[doc(hidden)] pub fn __test_fill_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq: u64) {
-        self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((seq, host.now_ns(), true, fillg())));
+        self.dput_if(dir, name, (0, 0), true, TTL_FOREVER, self.epoch(), Some((seq, host.now_ns(), true, fillg())));
     }
     /// Test hooks: the guard token a fill/seed of `(dir, name)` reads before its filesystem call, and the value a
     /// mutator that made `glob` mount-wide bumps (or `shard` bumps of the name's shard) expects at its seed.
@@ -845,18 +850,22 @@ impl Serve {
 
     /// Test hook: unlink's trailing negative dentry insert (`seq0 + 3`, checked under the bucket lock).
     #[doc(hidden)] pub fn __test_unlink_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq0: u64) {
-        self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
+        self.dput_if(dir, name, (0, 0), true, TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
     }
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
         if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
         let ep0 = self.epoch();
         let ng0 = self.ngen[fnv(dir, name) % GSH].load(SeqCst);
-        if let Some((ino, neg)) = self.dget(host, dir, name) {
+        if let Some((ino, gen, neg)) = self.dget(host, dir, name) {
             if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }
             let mut iexp = 0u64;
             let ig0 = self.igen[gi_ino(ino)].load(SeqCst);
-            if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp, None) {
+            // Attributes are cached by number: those of another generation are of a file that got the number after this name was
+            // removed, and the answer is what the name is now.
+            let v = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp, None);
+            if !matches!(&v, Ok(v) if v.gen == gen) { self.dforget(dir, name, ino, gen); }
+            else if let Ok(v) = v {
                 self.stats.dhit.fetch_add(1, Relaxed);
                 let n = Node { ino, v };
                 // Only entries that can never expire (local filesystems) are kept per CPU.
@@ -870,11 +879,11 @@ impl Serve {
         match self.fs.lookup2(Ino(dir), name, cx) {
             Ok(Lookup::Pos(ent)) => {
                 let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
-                self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true, sh)));
+                self.dput_if(dir, name, (ent.ino.0, ent.attr.gen), false, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true, sh)));
                 Ok(Node { ino: ent.ino.0, v })
             }
             Ok(Lookup::Neg(t)) => {
-                self.dput_if(dir, name, 0, true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)));
+                self.dput_if(dir, name, (0, 0), true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)));
                 Err(ENOENT)
             }
             Err(e) => Err(e),
@@ -1389,7 +1398,7 @@ impl Serve {
         if attr_ok && (!self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0) {
             self.iput_if(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((ig, now, keep, sh)));
         }
-        self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
+        self.dput_if(dir, name, (ent.ino.0, ent.attr.gen), false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
     }
     pub fn close(&self, fid: u64) {
         let f = self.files.lock(fid).remove(fid);

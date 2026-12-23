@@ -27,14 +27,29 @@ fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16
 
 /// An inode the filesystem keeps for the change that runs (see [`Serve::pin`]).
 struct Pin<'a>(Option<(&'a dyn Fs, Ino)>);
-impl Drop for Pin<'_> { fn drop(&mut self) { if let Some((fs, ino)) = self.0 { fs.unpin_inode(ino); } } }
+impl Drop for Pin<'_> { fn drop(&mut self) { if let Some((fs, ino)) = self.0 { fs.unpin_inode(ino); must_finish(false); } } }
+
+/// A task that is killed while it sleeps in the kernel never runs its destructors: between the two calls it is left to finish.
+fn must_finish(_on: bool) {
+    #[cfg(feature = "kstore")]
+    if _on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() }
+}
 
 impl Serve {
     /// Hold `n` while a change that names it by number runs: its number may have been freed and given to another file since the
     /// walk that found it (ESTALE). Taken right before the filesystem call, after everything that can fault or wait for the user.
     fn pin(&self, n: &Node) -> R<Pin<'_>> {
         let ino = Ino(n.ino);
-        Ok(Pin(self.fs.pin_inode(ino, Gen(n.v.attr.gen))?.then(|| (&*self.fs, ino))))
+        must_finish(true);
+        match self.fs.pin_inode(ino, Gen(n.v.attr.gen)) {
+            Ok(true) => Ok(Pin(Some((&*self.fs, ino)))),
+            r => {
+                must_finish(false);
+                // What is cached of the number is wrong or about to be: the second walk asks the filesystem.
+                if r.is_err() { self.drop_inode(n.ino); }
+                r.map(|_| Pin(None))
+            }
+        }
     }
 
     fn fin(&self, host: &dyn Host, r: Result<i64, Wr>) -> Message {
@@ -165,6 +180,10 @@ impl Serve {
     }
 
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
+        self.mutate_x(host, msg, c, cx, false)
+    }
+    /// `again`: the second try, after a file was gone between the walk and the change (ESTALE; Linux walks again too).
+    fn mutate_x(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx, again: bool) -> Option<Message> {
         let a = |n| arg(msg, n);
         let r: Result<i64, Wr> = match msg.tag {
             VFS_WRITE | VFS_PWRITE => return Some(self.m_write(host, msg, c, cx)),
@@ -321,7 +340,7 @@ impl Serve {
                 // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
                 // our check and our insert cannot be overwritten by the negative.
                 let r = r.map(|_| ());
-                if r.is_ok() { self.dput_if(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                if r.is_ok() { self.dput_if(p.ino, &name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -490,6 +509,9 @@ impl Serve {
             })(),
             _ => return None,
         };
+        let by_path = matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD
+            | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR);
+        if !again && by_path && matches!(&r, Err(Wr::E(e)) if *e == ESTALE) { return self.mutate_x(host, msg, c, cx, true); }
         Some(self.fin(host, r))
     }
 
@@ -532,7 +554,10 @@ impl Serve {
             let d = self.walk(host, rel(self.pfx(), full), full, true, c, cx)?;
             if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
             self.dir_wx(c, &d)?;
-            let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, arg(msg, 2) as u32, cx)?;
+            let pin = self.pin(&d)?;
+            let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, arg(msg, 2) as u32, cx);
+            drop(pin);
+            let e = e?;
             let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
             let (fh, ofl) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
             let mut path = full.to_vec();
@@ -584,7 +609,7 @@ impl Serve {
             self.dir_wx(c, &p)?;
             let (sq, iq, ep) = self.seed_pre(p.ino, &name);
             let g0 = self.ig_now(p.ino);
-            let pin = self.pin(&p)?;
+            let pin = match self.pin(&p) { Err(e) if e == ESTALE && budget > 0 => return Ok(None), r => r? };
             let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
             drop(pin);
             self.post_inode(host, p.ino, g0, res.as_ref().ok().and_then(|r| r.2.dir));
@@ -599,7 +624,11 @@ impl Serve {
             self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
             let (fh, ofl) = match h {
                 Some(h) => h,
-                None => self.fs.open(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), cx)?,
+                // (the new name may be removed already, and its number another file's)
+                None => match self.fs.open_gen(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), Some(e.attr.gen), cx) {
+                    Err(er) if er == ESTALE && flags & O_EXCL == 0 && budget > 0 => { self.inval_entry(p.ino, &name); return Ok(None); }
+                    r => r?,
+                },
             };
             let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0) };
             match self.add_file(f) {
