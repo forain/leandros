@@ -3688,7 +3688,9 @@ impl AddressSpace {
         if end > r.end { return Err(-14); }
         Ok(MremapSource {
             vmo: r.vmo,
-            vmo_off: r.file_off + (addr - r.start) as u64,
+            // Plain memory has no offset: its VMA may start elsewhere at the caller's second look, when a neighbour was joined or
+            // cut off, and it is still the same mapping.
+            vmo_off: if r.file_cap == 0 && r.vmo == 0 && r.map_flags & MAP_FILE_COPY == 0 { 0 } else { r.file_off + (addr - r.start) as u64 },
             device: r.file_cap == usize::MAX,
             private_anon: r.file_cap == 0 && r.vmo == 0 && r.shm.is_none()
                 && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0,
