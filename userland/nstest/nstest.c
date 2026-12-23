@@ -1633,6 +1633,28 @@ static int ub_proc_magic_ns(void)
 }
 PCASE(proc_magic_pidns, ub_proc_magic_ns)
 
+/* A program bound over another file is one file with two names: /proc/<pid>/exe says the one it was run by. */
+static int ub_exe_bound(void)
+{
+    static char self[PATH_MAX];
+    const char *over = "/tmp/nst_exe_over";
+    alarm(20);
+    CHECK(realpath("/bin/nstest", self) != 0);
+    CHECK(unshare(CLONE_NEWNS) == 0 && mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) == 0);
+    int f = open(over, O_CREAT | O_WRONLY, 0755);
+    CHECK(f >= 0 && close(f) == 0);
+    CHECK(mount(self, over, 0, MS_BIND, 0) == 0);
+    const char *run[] = { self, over, self };
+    for (int i = 0; i < 3; i++) {
+        pid_t p = fork();
+        if (p == 0) { execl(run[i], "nstest", "--exe", run[i], (char *)0); _exit(9); }
+        CHECK(child_ok(p) == 0);
+    }
+    CHECK(umount(over) == 0 && unlink(over) == 0);
+    return 0;
+}
+PCASE(proc_exe_bound, ub_exe_bound)
+
 static void *leaderless_thr(void *a) { (void)a; for (;;) pause(); return 0; }
 /* pidsec G3: a member whose main thread exited (thread still runs) dies with the ns init. */
 static int ub_zap_leaderless(void)
@@ -3917,7 +3939,7 @@ static int run_userns_cases(void)
         { "pidns_leak", t_pidns_leak }, { "fork_enomem", t_fork_enomem },
         { "init_ignores_inside", t_init_ignores_inside }, { "init_blocked_queued", t_init_blocked_queued }, { "init_kill_outside", t_init_kill_outside },
         { "init_handler", t_init_handler }, { "orphan_to_init", t_orphan_to_init },
-        { "init_death_kills", t_init_death_kills }, { "proc_magic_pidns", t_proc_magic_pidns },
+        { "init_death_kills", t_init_death_kills }, { "proc_magic_pidns", t_proc_magic_pidns }, { "proc_exe_bound", t_proc_exe_bound },
         { "zap_leaderless", t_zap_leaderless }, { "zap_forkrace", t_zap_forkrace }, { "kill_minus1_scoped", t_kill_minus1_scoped },
         { "sid_pgid", t_sid_pgid }, { "byid_calls", t_byid_calls }, { "peercred", t_peercred },
         { "proc_self_tgid", t_proc_self_tgid }, { "proc_self_init", t_proc_self_init },
@@ -4488,6 +4510,13 @@ int main(int argc, char **argv)
         if (prctl(PR_SET_DUMPABLE, 0)) return 5;
         if (write(atoi(argv[2]), &c, 1) != 1) return 6;
         if (read(atoi(argv[3]), &c, 1) < 0) return 7;
+        return 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "--exe")) { // is /proc/self/exe argv[2]?
+        char b[256]; ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+        if (n < 0) return 5;
+        b[n] = 0;
+        if (strcmp(b, argv[2])) { printf("  /proc/self/exe is %s, run as %s\n", b, argv[2]); fflush(stdout); return 6; }
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--euid")) return print_euid();
