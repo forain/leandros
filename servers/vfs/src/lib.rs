@@ -5085,6 +5085,16 @@ impl FdVec {
         if self.is_reserved(fd) { self.reserved -= 1; self.clear(fd); }
     }
 
+    /// The entry for a number taken by `reserve`.
+    fn fill(&mut self, fd: usize, e: FdEntry) {
+        if self.is_reserved(fd) {
+            self.reserved -= 1;
+            self.count -= 1;
+            self.bits[fd / FD_CHUNK] &= !(1u64 << (fd % FD_CHUNK));
+        }
+        self.set(fd, e); // counts it again
+    }
+
     /// The lowest number `>= from` with no entry (it may be past the end).
     fn lowest_free(&self, from: usize) -> usize {
         let mut ci = from / FD_CHUNK;
@@ -13624,12 +13634,14 @@ pub fn pipe_new(pid: u32, flags: u32, put: impl FnOnce([u32; 2]) -> bool) -> i32
     let ok = put([rfd as u32, wfd as u32]);
     let mut tbls = TblSlot::new();
     let Some(tbl) = get_or_create(pid, &mut tbls) else { return give_back(tbls, -23) };
-    tbl.fds.unreserve(rfd);
-    tbl.fds.unreserve(wfd);
-    if !ok { return give_back(tbls, -14); }
-    tbl.fds.set(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false, rdwr: false, wsnap: 0 },
+    if !ok {
+        tbl.fds.unreserve(rfd);
+        tbl.fds.unreserve(wfd);
+        return give_back(tbls, -14);
+    }
+    tbl.fds.fill(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false, rdwr: false, wsnap: 0 },
                              flags: inherited, in_use: true, ofd: ofd::alloc() });
-    tbl.fds.set(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true, rdwr: false, wsnap: 0 },
+    tbl.fds.fill(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true, rdwr: false, wsnap: 0 },
                              flags: inherited | O_WRONLY, in_use: true, ofd: ofd::alloc() });
     0
 }

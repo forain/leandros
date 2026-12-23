@@ -13863,17 +13863,19 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
     // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
-    // The store must not wait (see `pipe_new`), so it reads no page in: that is done before, and again if the page went
-    // meanwhile. Memory that may not be written stays EFAULT.
+    // The store must not wait (see `pipe_new`), so it reads no page in: if one is missing, that is done before the next try.
+    // Memory that may not be written stays EFAULT.
+    let head = (4096 - pipefd_ptr % 4096).min(8);
     let mut r = -14;
-    for _ in 0..8 {
-        prefault_user(pipefd_ptr, 8);
+    for i in 0..8 {
+        if i > 0 { prefault_user(pipefd_ptr, 8); }
         r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32, |f| {
             fds = f;
             let b = (f[0] as u64 | (f[1] as u64) << 32).to_ne_bytes();
+            // Nearly always the page is there and may be written.
+            if head == 8 && unsafe { sched::uaccess::copy_raw_nofault(pipefd_ptr as *mut u8, b.as_ptr(), 8) } == 0 { return true; }
             // All or nothing, also across a page boundary: nothing is stored unless both pages may be written, and the
             // second page, which may be missing, comes first.
-            let head = (4096 - pipefd_ptr % 4096).min(8);
             with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)
                 && (head == 8 || as_.write_user_buf(pipefd_ptr + head, &b[head..]))
                 && as_.write_user_buf(pipefd_ptr, &b[..head])).unwrap_or(false)
