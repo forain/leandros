@@ -1300,7 +1300,7 @@ stage_dbus_session() {
     par_run port_busd_sysbus step "dbus-$arch" --own ports/sysbus/target --own ports/busd/.work/busd-0.5.0 --in ports/busd --in ports/dbus --crate ports/sysbus \
         --depinfo "ports/sysbus/target/$arch-unknown-linux-musl/release/*.d" \
         --out "$ship/libexec/busd" --out "$ship/bin/dbus-run-session" --out "$ship/share/dbus-1" \
-        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
+        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/lib/polkit-1/polkit-agent-helper-1" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
         -- _dbus_ports "$arch"
     # Alpine appstream snapshot for cosmic-store's PackageKit backend (kept when fresh or offline).
     par_run port_appstream _port_step appstream-alpine "$arch" "cosmic-store would list no Alpine apps"

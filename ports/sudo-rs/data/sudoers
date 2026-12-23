@@ -12,3 +12,7 @@ Defaults timestamp_timeout=5
 
 root   ALL=(ALL:ALL) ALL
 %wheel ALL=(ALL:ALL) ALL
+
+# Refreshing the package lists changes no package: the COSMIC Store does it without a password
+# (ports/sysbus). Installing, updating and removing asks for one.
+%wheel ALL=(root) NOPASSWD: /usr/libexec/leandros-pk-helper update

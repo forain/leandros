@@ -1,0 +1,44 @@
+diff --git a/src/sudo/pam.rs b/src/sudo/pam.rs
+index 2227013..b9dea46 100644
+--- a/src/sudo/pam.rs
++++ b/src/sudo/pam.rs
+@@ -9,6 +9,7 @@ use crate::system::term::current_tty_name;
+ 
+ pub(super) struct InitPamArgs<'a> {
+     pub(super) launch: LaunchType,
++    pub(super) command: &'a std::path::Path,
+     pub(super) use_askpass: bool,
+     pub(super) use_stdin: bool,
+     pub(super) bell: bool,
+@@ -25,6 +26,7 @@ pub(super) struct InitPamArgs<'a> {
+ pub(super) fn init_pam(
+     InitPamArgs {
+         launch,
++        command,
+         use_askpass,
+         use_stdin,
+         bell,
+@@ -39,6 +41,11 @@ pub(super) fn init_pam(
+     }: InitPamArgs,
+ ) -> PamResult<PamContext> {
+     let service_name = match launch {
++        // LeandrOS: the desktop's package changes. A dialog has asked for the password already, so
++        // /etc/pam.d/leandros-packages has no other way to authenticate.
++        LaunchType::Direct if command == std::path::Path::new("/usr/libexec/leandros-pk-helper") => {
++            "leandros-packages"
++        },
+         LaunchType::Login if cfg!(feature = "pam-login") => "sudo-i",
+         LaunchType::Login | LaunchType::Shell | LaunchType::Direct => "sudo",
+     };
+diff --git a/src/sudo/pipeline.rs b/src/sudo/pipeline.rs
+index 2382337..996458b 100644
+--- a/src/sudo/pipeline.rs
++++ b/src/sudo/pipeline.rs
+@@ -190,6 +190,7 @@ fn auth_and_update_record_file(
+ 
+     let mut pam_context = init_pam(InitPamArgs {
+         launch: context.launch,
++        command: &context.command.command,
+         use_askpass: context.askpass,
+         use_stdin: context.stdin,
+         bell: context.bell,

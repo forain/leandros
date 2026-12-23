@@ -115,6 +115,7 @@ Options:
                              straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs; implies --virgl: greetd needs a GL renderer)
                              oldgreetd host:oldgreetdtest.py (a session of a greetd that writes no login id keeps its keyboard when somebody logs in over ssh; needs a boot without a greeter)
                              memguard host:memguardtest.py (the memory guard kills the largest program of a remote login; implies --virgl)
+                             pkauth   leandros-sysbus pk-auth-test alone (the password question of package changes)
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
                              udp      /bin/udptest alone
@@ -796,8 +797,11 @@ SUITES = {
                 "/usr/libexec/leandros-sysbus activation-test",
                 # PackageKit facade over apk (cosmic-store backend): activation,
                 # resolve/search/install/remove through pkcon's client code,
-                # non-wheel refusal of the setuid helper. Needs network.
+                # refusal of the helper to anybody but root. Needs network.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test",
+                # The password question of package changes: own users, agent and a stand-in for apk in
+                # a mount namespace of its own. No network, no package is changed.
+                "/usr/libexec/leandros-sysbus pk-auth-test",
                 # Input on one evdev device wakes no waiter on another (QMP
                 # tablet motion vs a waiter parked on the keyboard).
                 "host:evherdtest.py",
@@ -904,6 +908,7 @@ SUITES = {
     # cases resolve example.com, so the host needs internet access.
     "busdact": ["/usr/libexec/leandros-sysbus activation-test"],
     "leakdns": ["/bin/leakns 16", "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
+    "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "net": ["/bin/nettest"],
     "netlink": ["/bin/netlinktest"],

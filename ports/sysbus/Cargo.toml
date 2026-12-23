@@ -18,6 +18,10 @@ path = "src/bin/busctl.rs"
 name = "leandros-pk-helper"
 path = "src/bin/leandros-pk-helper.rs"
 
+[[bin]]
+name = "polkit-agent-helper-1"
+path = "src/bin/polkit-agent-helper-1.rs"
+
 [dependencies]
 # zbus 5 (busd 0.5.0 uses the same major), tokio flavour only.
 zbus = { version = "5.13", default-features = false, features = ["tokio"] }

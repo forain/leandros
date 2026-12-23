@@ -214,6 +214,14 @@ impl Sha256 {
     }
 }
 
+/// SHA-256 of `d`.
+#[allow(dead_code)] // not every program that includes this file needs it
+pub fn sha256(d: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.write(d);
+    h.finish()
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

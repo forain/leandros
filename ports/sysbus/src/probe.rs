@@ -186,19 +186,23 @@ pub async fn run(conn: zbus::Connection) -> (u32, u32) {
             .map(|m| format!("{} props", m.len()))
     });
 
-    // PolicyKit1: cosmic-osd's registration, and a non-root check is refused.
+    // PolicyKit1: the registration of an agent, and a non-root check is refused.
     check!("PolicyKit1 Register + CheckAuthorization", async {
         let mut d: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
         d.insert("session-id", "c1".into());
-        call::<_, ()>(c, "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
+        // Only cosmic-osd may be the session's dialog, so this program is refused.
+        match call::<_, ()>(c, "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
             "org.freedesktop.PolicyKit1.Authority", "RegisterAuthenticationAgent",
-            &(("unix-session", d), "en_US", "/org/leandros/ProbeAgent")).await?;
+            &(("unix-session", d), "en_US", "/org/leandros/ProbeAgent")).await {
+            Err(zbus::Error::MethodError(n, _, _)) if n.as_str().ends_with(".AccessDenied") => {}
+            other => return Err(zbus::Error::Failure(format!("registration: {other:?}, wanted AccessDenied"))),
+        }
         let mut u: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
         u.insert("uid", 1000u32.into());
         let (ok, challenge, _): (bool, bool, HashMap<String, String>) = call(c, "org.freedesktop.PolicyKit1",
             "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority", "CheckAuthorization",
             &(("unix-user", u), "org.freedesktop.login1.power-off", HashMap::<&str, &str>::new(), 0u32, "")).await?;
-        if !ok && !challenge { Ok("registered; uid 1000 not authorized".to_string()) }
+        if !ok && !challenge { Ok("this program is no agent; uid 1000 not authorized".to_string()) }
         else { Err(zbus::Error::Failure(format!("uid 1000 authorized={ok} challenge={challenge}"))) }
     });
 

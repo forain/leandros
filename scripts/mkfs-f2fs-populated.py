@@ -1138,7 +1138,7 @@ def main():
                 hp = os.path.join(dirpath, fn)
                 if not os.path.isfile(hp):
                     continue
-                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "leandros-pk-helper"):  # must be executable
+                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "leandros-pk-helper", "polkit-agent-helper-1"):  # must be executable
                     m5_exec_files.append((image_dir, fn, hp))
                 else:                                       # session.conf etc. = data
                     m4_share_files.append((image_dir, fn, hp))
@@ -1604,6 +1604,7 @@ def main():
                                       ("/etc/pam.d",  "leandros-fprint", "../../pam-rundir/data/leandros-fprint"),
                                       ("/etc/pam.d",  "sudo",        "../../pam-rundir/data/sudo"),
                                       ("/etc/pam.d",  "sudo-i",      "../../pam-rundir/data/sudo-i"),
+                                      ("/etc/pam.d",  "leandros-packages", "../../pam-rundir/data/leandros-packages"),
                                       ("/etc/pam.d",  "su",          "../../pam-rundir/data/su"),
                                       ("/etc/pam.d",  "su-l",        "../../pam-rundir/data/su-l"),
                                       ("/etc",        "profile",     "profile"),
@@ -3314,10 +3315,8 @@ def main():
         m5_exec_by_ino = {}
         for image_dir, name, hostpath in m5_exec_files:
             ino = _path_to_ino[image_dir]
-            # leandros-pk-helper is the set-user-ID-root half of the PackageKit
-            # facade (ports/sysbus): it authorises the real uid itself.
-            m5_exec_by_ino.setdefault(ino, []).append(
-                (name, hostpath, 0o104755 if name == "leandros-pk-helper" else 0o100755))
+            # None is set-user-ID: sudo starts leandros-pk-helper as root (ports/sysbus).
+            m5_exec_by_ino.setdefault(ino, []).append((name, hostpath, 0o100755))
         for ino in sorted(m5_exec_by_ino):
             add_files_to_dir(ino, m5_exec_by_ino[ino])
 

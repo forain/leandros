@@ -32,12 +32,31 @@ The portal frontend is the patched `xdg-desktop-portal-leandros` package; see [s
 LeandrOS has no system bus and no PackageKit daemon. cosmic-store's `packagekit` feature still expects `org.freedesktop.PackageKit`, so [`ports/sysbus`](../../ports/sysbus/) provides a small facade, `leandros-sysbus packagekit` (`src/packagekit.rs`), that translates PackageKit transactions into `apk` operations.
 
 - **Reads** (`Resolve`, `GetPackages`, `GetUpdates`, `SearchNames`, `GetDetails`) run `apk.static` read-only as the session user.
-- **Writes** (`RefreshCache`, `InstallPackages`, `RemovePackages`, `UpdatePackages`) exec the set-user-ID-root helper `/usr/libexec/leandros-pk-helper` (`src/bin/leandros-pk-helper.rs`). The helper authorises root or a member of `wheel`, validates the package names and runs `/usr/sbin/apk`. A refusal comes back as the PackageKit error `not-authorized`; there is no polkit prompt.
+- **Writes** (`InstallPackages`, `RemovePackages`, `UpdatePackages`) need root. The facade shows the session's password dialog (cosmic-osd's polkit agent), and `sudo` checks the password and runs `/usr/libexec/leandros-pk-helper` (`src/bin/leandros-pk-helper.rs`), which validates the package names and runs `/usr/sbin/apk`. See [the password](#the-password-for-package-changes). A refusal comes back as the PackageKit error `not-authorized`. A facade that runs as root runs the helper itself.
+- **`RefreshCache`** runs the helper with `sudo -n`: `/etc/sudoers` allows exactly `leandros-pk-helper update` without a password, because the store refreshes the lists when it starts.
 - `InstallFiles` and `GetDetailsLocal` answer `not-supported`. Every transaction logs one line to stderr.
 - `/usr/bin/pkcon` is a client (`leandros-sysbus pkcon search|resolve|install|remove|get-packages|get-updates|refresh|get-details`), and `leandros-sysbus pk-test` is the self-test (the `pktest` suite; it needs network).
 - Store metadata comes from an Alpine appstream snapshot built by `ports/appstream-alpine/build.sh` into `/var/lib/swcatalog`.
 
-Why a facade: the store needs a PackageKit endpoint and the system already has a package manager, `apk`, which is the authority for the image. Writing the endpoint as a thin translation keeps one source of truth for what is installed, and putting the only privileged step in a small, validating, set-user-ID helper means the service itself never runs as root. It matches how the other "system" services work here: they run as the session user on the session bus and refuse honestly what needs root (see [session.md](session.md#services-as-the-session-user-refusing-honestly)).
+Why a facade: the store needs a PackageKit endpoint and the system already has a package manager, `apk`, which is the authority for the image. Writing the endpoint as a thin translation keeps one source of truth for what is installed, and putting the only privileged step in a small, validating helper started by sudo means the service itself never runs as root. It matches how the other "system" services work here: they run as the session user on the session bus and refuse honestly what needs root (see [session.md](session.md#services-as-the-session-user-refusing-honestly)).
+
+### The password for package changes
+
+Each change asks for the password, and one password allows one change:
+
+1. The facade fixes the operation, checks it, and makes a cookie of random digits and a checksum of the operation. It opens a socket for the cookie in `/run/user/<uid>`, gets the dialog from the PolicyKit1 facade (`org.leandros.AuthenticationAgents.Current`; only cosmic-osd can register, and the first one stays) and calls its `BeginAuthentication`. The text comes from the operation and names every package.
+2. cosmic-osd shows its dialog and starts `/usr/lib/polkit-1/polkit-agent-helper-1` (`src/bin/polkit-agent-helper-1.rs`). It has polkit's name and dialogue but no privileges: it reads the operation from the socket, compares it with the cookie and puts it in the prompt ("Password to install htop").
+3. It gives the password through a pipe to `sudo -k -S -- /usr/libexec/leandros-pk-helper add htop`: that operation and no other. `-k` uses no earlier authentication and leaves none. The PAM service is [`leandros-packages`](../../ports/pam-rundir/data/leandros-packages) (`ports/sudo-rs/patches/0005`): only the password counts, no fingerprint, and an account without a password is refused. The password is on no command line, in no log and not on the bus.
+4. The root helper runs `apk` in a session of its own and goes on when the desktop session ends. Its output goes to the facade and to `/var/log/leandros-packages.log` (root only). A second change at the same time gets `cannot-get-lock`. If the helper itself was killed, or the machine lost power, the next change runs `apk fix` first, until one succeeds.
+
+After three questions in a row without an accepted password the facade waits a minute. The account must be in `wheel`. Over SSH, or in a session without cosmic-osd, there is no dialog and the change is refused; use `sudo apk add NAME`.
+
+What it does not protect against:
+
+- In the live system and the development images the password is public (the account's name), so the question is no protection there.
+- A program of the same user can draw a dialog that looks the same, call cosmic-osd's dialog with a text of its own (the prompt in the password field still names the operation), or read the memory of cosmic-osd. The question keeps programs from changing packages by themselves; it does not make a compromised account safe.
+
+`leandros-sysbus pk-auth-test` (suite `pkauth`, as root) checks this with the real sudo and PAM, users of its own and a stand-in for `apk`.
 
 ## busd service activation
 
@@ -50,5 +69,5 @@ Activation is lazy because a session that never opens the store should not pay f
 ## Limits
 
 - Only the files present at busd's start are activatable; a `.service` file dropped into a running session is not seen.
-- PackageKit writes need root or `wheel`; there are no repository operations and no polkit prompts.
+- PackageKit writes need root, or a member of `wheel` and that member's password; an administrator cannot give a password for another account. There are no repository operations.
 - Flatpak installs and sandboxes work on both architectures (the Flathub and click-to-install tests need network and a GPU path), but anything that needs a real system bus or logind-backed policy does not.

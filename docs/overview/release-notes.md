@@ -2,6 +2,10 @@
 
 Changes that can need an action on a system that is updated. The newest entry is first.
 
+## Package changes in the COSMIC Store ask for the password
+
+Installing, updating and removing Alpine packages in the store (or with `pkcon`) shows the password dialog, for the account's own password; the account must be in `wheel` and have a password. Each change asks. Without a desktop session use `sudo apk add NAME`. A system that keeps an edited `/etc/sudoers` needs the new last line of the shipped file, or the store cannot refresh its package lists. Flatpak applications are not affected.
+
 ## SSH server: stricter `sshd_config`, development passwords only in virtual machines
 
 Before you update a machine you reach only over the network:
