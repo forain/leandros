@@ -1578,7 +1578,8 @@ pub fn winsize(pair: PairId) -> (u16, u16) {
 // The pty paths work under the PTYS spinlock, so user memory is never
 // touched there: these bounce the caller's buffer through kernel memory with
 // the fault-tolerant uaccess copy (a bad pointer is EFAULT) and run the
-// `_k` bodies on the kernel copy.
+// `_k` bodies on the kernel copy. The buffer is one of the kernel's own for a
+// splice or sendfile; the system calls that get it from a program check its range.
 
 /// Bounce size: one chunk per pass of a `_k` body.
 const BOUNCE: usize = 16 * 1024;
@@ -1590,7 +1591,7 @@ unsafe fn write_user_chunks(buf: *const u8, count: usize,
     let mut total = 0usize;
     while total < count {
         let n = (count - total).min(kbuf.len());
-        if sched::uaccess::copy_from_user(kbuf.as_mut_ptr(), buf as usize + total, n) != 0 {
+        if sched::uaccess::copy_raw(kbuf.as_mut_ptr(), buf.add(total), n) != 0 {
             return if total > 0 { total as isize } else { -14 };
         }
         let r = body(kbuf.as_ptr(), n);
@@ -1605,17 +1606,18 @@ unsafe fn read_user_chunk(buf: *mut u8, count: usize,
                           body: impl Fn(*mut u8, usize) -> isize) -> isize {
     let mut kbuf = alloc::vec![0u8; count.min(BOUNCE)];
     let r = body(kbuf.as_mut_ptr(), kbuf.len());
-    if r > 0 && sched::uaccess::copy_to_user(buf as usize, kbuf.as_ptr(), r as usize) != 0 {
+    if r > 0 && sched::uaccess::copy_raw(buf, kbuf.as_ptr(), r as usize) != 0 {
         return -14;
     }
     r
 }
 
-/// The slave writes `count` bytes from the caller's user buffer `buf`, through
+/// The slave writes `count` bytes from the caller's buffer `buf`, through
 /// a descriptor of generation `gen`.
 ///
 /// # Safety
-/// `buf` is a user address of the calling task (the system call checked the range; the copy survives a fault).
+/// `buf` is a user address of the calling task (the system call checked the range; the copy survives a fault) or kernel
+/// memory of `count` bytes.
 pub unsafe fn slave_write(pair: PairId, gen: u32, buf: *const u8, count: usize) -> isize {
     write_user_chunks(buf, count, |k, n| unsafe { slave_write_k(pair, gen, k, n) })
 }
