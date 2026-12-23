@@ -133,7 +133,7 @@ fn try_push<T>(v: &mut Vec<T>, x: T) -> Result<(), i32> {
 }
 
 /// Where `p` is after the rename; None: where it was.
-pub(super) fn place(pairs: &[Pair], exchange: bool, p: &[u8]) -> Result<Option<Box<[u8]>>, i32> {
+pub(crate) fn place(pairs: &[Pair], exchange: bool, p: &[u8]) -> Result<Option<Box<[u8]>>, i32> {
     for q in pairs {
         if under(p, &q.old) { return try_box(&q.new, &p[q.old.len()..]).map(Some); }
         if exchange && under(p, &q.new) { return try_box(&q.old, &p[q.new.len()..]).map(Some); }

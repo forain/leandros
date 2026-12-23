@@ -604,6 +604,8 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.ready_since.store(crate::monotonic_ns(), Ordering::Relaxed);
     publish(t);
     crate::fsctx::publish(t);
+    // (Its creator may have gone to another directory since it took the paths.)
+    for p in [&t.cwd, &t.root].into_iter().flatten() { crate::fs_name_note(p); }
 }
 
 /// The task at `idx` leaves the table (its box goes to the reaper); the

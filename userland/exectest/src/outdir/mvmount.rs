@@ -9,7 +9,7 @@ const EEXIST: c_int = 17;
 const EINVAL: c_int = 22;
 const ENOTEMPTY: c_int = 39;
 
-extern "C" { fn getpid() -> c_int; }
+extern "C" { fn getpid() -> c_int; fn chdir(p: *const u8) -> c_int; fn getcwd(b: *mut u8, n: usize) -> *mut u8; }
 
 /// `n` in the test directory.
 unsafe fn at(n: &[u8]) -> P { P::new(&[dir(), b"/", n]) }
@@ -220,6 +220,7 @@ unsafe fn cases() -> bool {
     clean(&at(b"lk"));
     names_from_outside();
     made_meanwhile(b"mv_made_meanwhile");
+    task_dirs();
     true
 }
 
@@ -253,6 +254,30 @@ unsafe fn by_link(name: &[u8]) {
         is(b"_there_bind_source", head(b"lk/b/s"), b'S' as i64);
     }]);
     for m in [b"lk/real/f/m".as_slice(), b"lk/real/f/n", b"lk/b"] { is(b"_umount", syscall(nr::UMOUNT2, at(m).p(), 0i64) as i64, 0); }
+}
+
+/// The working directory of a task goes along with a rename above it, by its name in the task's own mount namespace, and stays
+/// where it is when another directory gets the old name.
+unsafe fn task_dirs() {
+    mkdirs(&at(b"cw/in/deep"));
+    if !put(&at(b"cw/in/f"), b"W") || chdir(at(b"cw/in").p()) != 0 { return check(&[b"mv_cwd_stage"], false, 0); }
+    let here = |n: &[u8]| first(&Below { fd: AT_FDCWD, p: P::new(&[n]) }, false);
+    let named = |name: &[u8], want: &[u8]| {
+        let mut b = [0u8; 512];
+        let ok = !getcwd(b.as_mut_ptr(), b.len()).is_null();
+        let want = at(want);
+        let l = want.0.iter().position(|&c| c == 0).unwrap_or(0);
+        check(&[name], ok && b[..l] == want.0[..l] && b[l] == 0, ok as i64);
+    };
+    is(b"mv_cwd", mv(b"cw", b"cx", 0), 0);
+    is(b"mv_cwd_file", here(b"f"), b'W' as i64);
+    named(b"mv_cwd_name", b"cx/in");
+    mkdirs(&at(b"cw/in"));
+    is(b"mv_cwd_old_name", here(b"f"), b'W' as i64);
+    is(b"mv_cwd_itself", mv(b"cx/in", b"cy", 0), 0);
+    is(b"mv_cwd_itself_file", here(b"f"), b'W' as i64);
+    named(b"mv_cwd_itself_name", b"cy");
+    chdir(b"/\0".as_ptr());
 }
 
 /// Mounts made on a directory while the one above it is renamed to and fro: each is found under one of the two names, and can

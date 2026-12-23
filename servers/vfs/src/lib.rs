@@ -86,6 +86,7 @@ mod plock;
 mod tmpofd;
 mod walks;
 mod procmem;
+mod taskdirs;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
@@ -19172,6 +19173,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
         v.extend(more);
         v
     };
+    let moved = |r: &Message| match reply_val(r) { v if v >= 0 => true, -4 | -110 => id(o).is_none() && id(n).is_some(), _ => false };
     let catch_up = |r: &Message| {
         let done = match reply_val(r) {
             v if v >= 0 => exchange || id(o).is_none(),
@@ -19182,9 +19184,13 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     };
     // No mount is there. It may take long; a copy of a mount that is made in a new namespace meanwhile goes along as well.
     let mounts = mnt::moves::tables();
+    let task_dir = |p: &[u8]| taskdirs::may(p) && meta_at(p).is_some_and(|m| m.0.mode & 0o170000 == 0o040000);
+    let dirs = || if task_dir(o) || (exchange && task_dir(n)) { taskdirs::before(&pairs(), exchange) } else { taskdirs::Dirs::none() };
     let plain = || {
+        let dirs = dirs();
         let r = rename_in_fs(pid, old_ptr, new_ptr, flags);
         if mnt::moves::tables() != mounts && !mnt::moves::mine() && names.iter().any(|p| mnt::moves::may_touch(p)) { catch_up(&r); }
+        if !dirs.is_empty() && moved(&r) { dirs.renamed(); }
         r
     };
     if !touch { return plain(); }
@@ -19197,6 +19203,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
         Ok(Some(m)) => m,
         Err(e) => return err_reply(e),
     };
+    let dirs = dirs();
     let r = rename_in_fs(pid, old_ptr, new_ptr, flags);
     let done = match reply_val(&r) {
         // Two names of one file: it succeeds and does nothing.
@@ -19206,6 +19213,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
         _ => false,
     };
     mv.finish(done);
+    if done && !dirs.is_empty() { dirs.renamed(); }
     r
 }
 

@@ -110,6 +110,8 @@ Only namespaces with a mount at the names are concerned, and only calls at the n
 
 A call that makes a mount notes its places first (`placing`), and every rename notes its names (`renaming`): one of the two sees the other and waits, 5 s at most, then translates again. So a mount is always made on the directory that its name means, also in namespace 0 and on a served file system.
 
+The working and root directories of tasks are paths as well, and follow a rename of a directory at or above them in the same step (`taskdirs`). A mount made over such a directory later still covers it for the task: Linux keeps the task in the covered directory.
+
 Paths of namespace 0 can have symlinks in them: the names of a rename, and those that a mount was made by. They are compared without them (`straight`). A mount that is recorded by a path with a link gets a new name along the same link where it can, or else the plain one (`spelled`). What a FUSE server has below its mount point is not looked up for that: it need not answer.
 
 A rename that no mount is concerned by costs a few lookups in an index of hashes. Its links are looked at only when its last name is on the way to a mount (`names_of`, `may_touch`). It has no names for itself: when mounts were made at them while it ran, their entries are changed right after it (`late`), and only in between do they still have the old name.
