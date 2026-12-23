@@ -6976,8 +6976,13 @@ fn held_mount(p: &ExecProbe) -> (bool, bool) {
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
     let mut pst = [0u8; STAT_SIZE];
-    let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
-    if vfs_reply_val(&vfs::handle(&m, pid)) < 0 { return false; }
+    // The VFS does not follow a descriptor's link in a stat: ask the descriptor. A memfd is on no mount of the caller, so
+    // it grants nothing (Linux `mnt_may_suid`).
+    let r = match proc_own_fd(kp.bytes()) {
+        Some((fd, b"")) => if vfs::memfd_exe_take(p.key, p.fd).is_some() { -13 } else { held_stat(pid, fd, &mut pst) },
+        _ => vfs_reply_val(&vfs::handle(&make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]), pid)),
+    };
+    if r < 0 { return false; }
     let (a, b) = (stat_ident(&pst), stat_ident(&p.st));
     a.0 == b.0 && a.1 == b.1
 }
