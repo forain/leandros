@@ -50,6 +50,8 @@
 //!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
 //!   pktinfo_index           IP_PKTINFO names lo and tun links of a new network namespace by their numbers there
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
+//!   unix_bind_twice         two binds of one AF_UNIX socket at once: one wins, the other is EINVAL and leaves no node
+//!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
 //!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
 //!                           handshakes
 //!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
@@ -74,6 +76,7 @@
 mod icmp;
 mod opts;
 mod proc;
+mod races;
 mod small;
 mod sys;
 mod tcp;
@@ -136,6 +139,8 @@ fn main() {
     if want("empty_read") { small::empty_read(); }
     if want("pktinfo_index") { small::pktinfo_index(); }
     if want("new_netns_empty") { small::new_netns_empty(); }
+    if want("unix_bind_twice") { races::unix_bind_twice(); }
+    if want("tun_close_and_move") { races::tun_close_and_move(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_retry_limits") { wire::retry_limits(); }
     if want("tcp_cork") { opts::cork(); }
