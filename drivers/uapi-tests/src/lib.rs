@@ -159,6 +159,22 @@ mod syncobj_tests {
     }
 
     #[test]
+    fn a_fence_finds_its_place_taken() {
+        let s: SeqFences<4> = SeqFences::new();
+        // 5 and 9 belong where 1 is.
+        for f in [1, 5, 9] { assert!(s.start(f)); }
+        s.finish(9);
+        assert!(!s.is_done(1) && !s.is_done(5) && s.is_done(9) && s.is_done(4));
+        s.finish(1);
+        assert!(s.is_done(1) && !s.is_done(5));
+        s.finish(5);
+        assert!(s.is_done(5));
+        for f in 10..=13 { assert!(s.start(f)); }
+        assert!(!s.start(14));
+        for f in 10..=13 { s.finish(f); assert!(s.is_done(f)); }
+    }
+
+    #[test]
     fn fences_never_announced_retire_with_a_later_one() {
         let s: SeqFences<2> = SeqFences::new();
         s.finish(7);

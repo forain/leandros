@@ -2,17 +2,19 @@
 //!
 //! Gen-6 D plane words as Linux `vc6_plane_mode_set` writes them for a unity linear RGB plane
 //! (rpi-6.12.y): CTL0 POS0 CTL2 POS2 POS3 PTR0 PTR1 PTR2 (8 words, POS1 only exists when scaled).
-//! Scaled planes are refused here (`PlaneErr::Scaled`): userspace falls back to composing, as it does
-//! for any plane the atomic check refuses. Linux semantics kept: formats XRGB8888/ARGB8888,
+//! Scaled and mirrored overlays (`pi.kms.scale=1`) add POS1 and the words of `scaler.rs`; without the
+//! option they are refused (`PlaneErr::Scaled`): userspace falls back to composing, as it does for any
+//! plane the atomic check refuses. The cursor is always unity. Linux semantics kept: formats XRGB8888/ARGB8888,
 //! 2712-D fixed alpha through CTL0.ALPHA_MASK, premultiplied blend sets CTL2.ALPHA_PREMULT,
 //! plane alpha != opaque on an alpha format sets CTL2.ALPHA_MIX, the UPM buffer is
 //! `ALIGN(((pitch + 62) / 32) * 32 * (2 << lines_code), 256)` with the 2-lines code, clipping
 //! against the CRTC moves the first fetched pixel (offset into the BO) and trims the size.
-//! An overlay may also show a 2-plane YUV buffer (`Fb::yuv`): its entry is `yuv.rs`'s 19 words and
-//! needs a second UPM block (CbCr), line-buffer memory (LBM) and the PPF filter kernel.
+//! An overlay may also show a 2-plane YUV buffer (`Fb::yuv`): its entry is `yuv.rs`'s 19 words (more when
+//! scaled) and needs a second UPM block (CbCr), line-buffer memory (LBM) and the PPF filter kernel.
 
 use super::regs::*;
 use crate::fx16::Fx16;
+use super::scaler::{self, Axis, Mode, Words};
 use super::yuv;
 
 /// Words of one unity plane entry.
@@ -23,9 +25,9 @@ pub const OVERLAYS: usize = 2;
 pub const SLOTS: usize = OVERLAYS + 1;
 /// Slot index of the cursor.
 pub const CURSOR: usize = OVERLAYS;
-/// Most words of one plane entry (a YUV overlay).
-pub const ENTRY_MAX: usize = yuv::BODY_WORDS;
-/// Longest list: the primary, every overlay as YUV, the cursor, END.
+/// Most words of one plane entry (a scaled YUV overlay; `MAX_WORDS` counts an END of its own).
+pub const ENTRY_MAX: usize = scaler::MAX_WORDS - 1;
+/// Longest list: the primary, every overlay as scaled YUV, the cursor, END.
 pub const LIST_MAX: usize = WORDS + ENTRY_MAX * OVERLAYS + WORDS + 1;
 
 pub const UPM_UNIT: u32 = 256;
@@ -67,13 +69,19 @@ pub struct Req {
     pub h: u32,
     pub alpha: u16,
     pub blend: u8,
+    /// Mirrored left to right / top to bottom (both: turned by 180 degrees).
+    pub flip: [bool; 2],
+    /// Colour space of a YUV buffer.
+    pub enc: yuv::Encoding,
+    pub range: yuv::Range,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaneErr {
-    /// Source and CRTC rectangles differ in size (the HVS scaler words are not written).
+    /// Source and CRTC rectangles differ in size, or the plane is mirrored, and that is off; or the source
+    /// is shrunk by more than the scaler can.
     Scaled,
-    /// Sub-pixel source offset or size.
+    /// Sub-pixel source offset or size, with scaling off.
     Fractional,
     /// The source rectangle leaves the framebuffer.
     OutsideFb,
@@ -83,7 +91,7 @@ pub enum PlaneErr {
     TooBig,
     /// No UPM space or handle left for the plane's fetch buffer.
     NoUpm,
-    /// No line-buffer memory left for a YUV plane, or no filter kernel loaded (YUV planes off).
+    /// No line-buffer memory left for a YUV or scaled plane, or no filter kernel loaded.
     NoLbm,
 }
 
@@ -98,31 +106,43 @@ pub struct Placed {
     /// First visible source pixel inside the framebuffer.
     pub src_x: u32,
     pub src_y: u32,
+    /// The visible source and its scaling.
+    pub xs: Axis,
+    pub ys: Axis,
 }
 
-/// Validate `r` and clip it to a `cw` x `ch` CRTC. `Ok(None)`: entirely off screen (no entry).
-pub fn place(r: &Req, cw: u32, ch: u32) -> Result<Option<Placed>, PlaneErr> {
+impl Placed {
+    fn unity(&self) -> bool { self.xs.mode() == Mode::None && self.ys.mode() == Mode::None }
+}
+
+/// Validate the unity plane `r` and clip it to a `cw` x `ch` CRTC. `Ok(None)`: entirely off screen (no entry).
+pub fn place(r: &Req, cw: u32, ch: u32) -> Result<Option<Placed>, PlaneErr> { place_with(r, cw, ch, false) }
+
+/// `place` for an overlay that may be scaled and mirrored when `scale`.
+pub fn place_with(r: &Req, cw: u32, ch: u32, scale: bool) -> Result<Option<Placed>, PlaneErr> {
     let f = &r.fb;
     if f.phys == 0 || f.phys & 3 != 0 || f.phys >> 40 != 0 { return Err(PlaneErr::BadAddress); }
     if f.yuv.is_none() && (f.pitch < 4 || f.pitch & 3 != 0 || f.pitch > PTR2_PITCH_MASK) {
         return Err(PlaneErr::BadAddress);
     }
-    // Linux filters a sub-pixel source with the scaler, which is not programmed here: refused, the client composes.
-    let [Some(sx), Some(sy), Some(sw), Some(sh)] = r.src.map(Fx16::whole) else { return Err(PlaneErr::Fractional) };
+    // Linux filters a sub-pixel source with the scaler: refused without it, the client composes.
+    if !scale && r.src.iter().any(|v| v.whole().is_none()) { return Err(PlaneErr::Fractional); }
+    let [sx, sy, sw, sh] = r.src.map(Fx16::raw);
     if sw == 0 || sh == 0 || r.w == 0 || r.h == 0 { return Ok(None); }
-    if sw != r.w || sh != r.h { return Err(PlaneErr::Scaled); }
-    if sw > POS_MASK + 1 || sh > POS_MASK + 1 { return Err(PlaneErr::TooBig); }
-    if sx.checked_add(sw).map_or(true, |e| e > f.w) || sy.checked_add(sh).map_or(true, |e| e > f.h) { return Err(PlaneErr::OutsideFb); }
+    if !scale && (sw >> 16 != r.w || sh >> 16 != r.h || r.flip != [false; 2]) { return Err(PlaneErr::Scaled); }
+    let most = (POS_MASK + 1) << 16;
+    if sw > most || sh > most { return Err(PlaneErr::TooBig); }
+    if sx as u64 + sw as u64 > (f.w as u64) << 16 || sy as u64 + sh as u64 > (f.h as u64) << 16 { return Err(PlaneErr::OutsideFb); }
     if f.yuv.is_none() && f.pitch < f.w * 4 { return Err(PlaneErr::BadAddress); }
-    let (x0, y0) = (r.x as i64, r.y as i64);
-    let (x1, y1) = (x0 + r.w as i64, y0 + r.h as i64);
-    let (cx0, cy0, cx1, cy1) = (x0.max(0), y0.max(0), x1.min(cw as i64), y1.min(ch as i64));
-    if cx0 >= cx1 || cy0 >= cy1 { return Ok(None); }
-    let (left, top) = ((cx0 - x0) as u64, (cy0 - y0) as u64);
-    // A YUV entry computes its own plane addresses (tiled layouts) from the source origin.
-    let phys = if f.yuv.is_some() { f.phys } else { f.phys + (sy as u64 + top) * f.pitch as u64 + (sx as u64 + left) * 4 };
-    Ok(Some(Placed { x: cx0 as u32, y: cy0 as u32, w: (cx1 - cx0) as u32, h: (cy1 - cy0) as u32, phys,
-        src_x: sx + left as u32, src_y: sy + top as u32 }))
+    let Some((x0, xn, x, w)) = scaler::clip(sx, sw, r.x, r.w, cw, r.flip[0]) else { return Ok(None) };
+    let Some((y0, yn, y, h)) = scaler::clip(sy, sh, r.y, r.h, ch, r.flip[1]) else { return Ok(None) };
+    let (xs, ys) = (Axis::new(x0, xn, w).ok_or(PlaneErr::Scaled)?, Axis::new(y0, yn, h).ok_or(PlaneErr::Scaled)?);
+    if xs.pixels() > POS_MASK + 1 || ys.pixels() > POS_MASK + 1 { return Err(PlaneErr::TooBig); }
+    // Upside down, the HVS starts with the last line. A YUV entry computes its own plane addresses
+    // (tiled layouts) from the source origin.
+    let line = ys.first() + if r.flip[1] { ys.pixels() - 1 } else { 0 };
+    let phys = if f.yuv.is_some() { f.phys } else { f.phys + line as u64 * f.pitch as u64 + xs.first() as u64 * 4 };
+    Ok(Some(Placed { x, y, w, h, phys, src_x: xs.first(), src_y: ys.first(), xs, ys }))
 }
 
 /// POS0: START_Y, START_X.
@@ -140,12 +160,13 @@ pub fn encode(r: &Req, p: &Placed, upm_base: u32, upm_handle: u32) -> [u32; WORD
     let ctl2 = if mask_fixed { CTL2_MODE_FIXED } else { 0 } | if r.blend == 0 { CTL2_PREMULT } else { 0 } | if mix { CTL2_MIX } else { 0 } | (((r.alpha >> 4) as u32) << 4);
     [
         ctl0,
-        pos0(p.x, p.y),
+        pos0(p.x, p.y) | if r.flip[0] { POS0_HFLIP } else { 0 },
         ctl2,
         (((p.h - 1) & POS_MASK) << 16) | ((p.w - 1) & POS_MASK),
         POS3_CONTEXT,
         ((upm_base << PTR0_UPM_BASE_SHIFT) & PTR0_UPM_BASE_MASK)
             | ((upm_handle << PTR0_UPM_HANDLE_SHIFT) & PTR0_UPM_HANDLE_MASK)
+            | if r.flip[1] { PTR0_VFLIP } else { 0 }
             | (((p.phys >> 32) as u32) & PTR0_UPPER_ADDR_MASK),
         p.phys as u32,
         r.fb.pitch & PTR2_PITCH_MASK,
@@ -165,12 +186,36 @@ impl Entry {
     pub fn as_slice(&self) -> &[u32] { &self.words[..self.len] }
 }
 
-/// The entry of a YUV plane. Colour: BT.709 limited range, the default of Linux vc4's
-/// COLOR_ENCODING / COLOR_RANGE plane properties (which are not offered here).
+/// The HVS memory of an RGB plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RgbAlloc { pub upm_base: u32, pub upm_handle: u32, pub lbm_base: u32, pub kernel: u32 }
+
+/// The entry of an RGB plane: the 8 unity words, or with POS1 and the filter words when scaled.
+pub fn encode_rgb(r: &Req, p: &Placed, a: &RgbAlloc) -> Entry {
+    let u = encode(r, p, a.upm_base, a.upm_handle);
+    if p.unity() { return Entry::of(&u); }
+    let (xc, yc) = (p.xs.full(), p.ys.full());
+    // Both scaler channels do the same for RGB.
+    let scl = scaler::scl_field(xc.mode, yc.mode);
+    let mut w = Words::new();
+    w.push((u[0] & !(CTL0_UNITY | CTL0_NEXT_MASK)) | (scl << CTL0_SCL1_SHIFT) | (scl << CTL0_SCL0_SHIFT));
+    w.push(u[1]);
+    w.push(u[2]);
+    w.push(u[3]); // POS1: the size on the CRTC
+    w.push((((p.ys.pixels() - 1) & POS_MASK) << 16) | ((p.xs.pixels() - 1) & POS_MASK));
+    for &v in &u[4..] { w.push(v); }
+    if yc.mode != Mode::None { w.push(a.lbm_base); }
+    w.channel(&xc, &yc);
+    w.kernels(a.kernel, &[&xc, &yc]);
+    w.w[0] |= (w.n as u32) << CTL0_NEXT_SHIFT;
+    Entry::of(&w.w[..w.n])
+}
+
+/// The entry of a YUV plane.
 fn encode_yuv(r: &Req, fb: &yuv::Fb, p: &Placed, a: &yuv::Alloc) -> Result<Entry, PlaneErr> {
     let q = yuv::Req {
-        fb: *fb, src_x: p.src_x, src_y: p.src_y, w: p.w, h: p.h, x: p.x, y: p.y, alpha: r.alpha, blend: r.blend,
-        enc: yuv::Encoding::Bt709, range: yuv::Range::Limited, plane_end: false,
+        fb: *fb, xs: p.xs, ys: p.ys, x: p.x, y: p.y, flip: r.flip, alpha: r.alpha, blend: r.blend,
+        enc: r.enc, range: r.range, plane_end: false,
     };
     yuv::encode(&q, a).map(|e| Entry::of(e.as_slice()))
 }
@@ -215,18 +260,30 @@ pub fn build_list_ordered(out: &mut [u32; LIST_MAX], primary: &[u32; WORDS], pla
     (at + 1, offs)
 }
 
-/// Length of one of OUR lists at `words[0]` (a chain of valid unity entries of 8 words, or 19 for a YUV plane, then END), for
-/// reclaiming lists an earlier kernel left behind. POS3 is not compared (the HVS rewrites it).
+/// The length an entry of ours has that starts with `ctl0` (scaler modes and format say it).
+fn entry_len(ctl0: u32) -> usize {
+    let unity = ctl0 & CTL0_UNITY != 0;
+    let (scl1, scl0) = (ctl0 >> CTL0_SCL1_SHIFT & 7, ctl0 >> CTL0_SCL0_SHIFT & 7);
+    let luma = if unity { None } else { Some(scl1) };
+    if matches!(ctl0 & CTL0_PIXEL_FORMAT_MASK, yuv::PIXEL_FORMAT_YUV420_2PLANE | yuv::PIXEL_FORMAT_YCBCR_10BIT) {
+        return WORDS + 3 + !unity as usize + scaler::tail_words([Some(scl0), luma]);
+    }
+    WORDS + !unity as usize + scaler::tail_words([luma, None])
+}
+
+/// Length of one of OUR lists at `words[0]` (a valid unity entry of 8 words, then entries of the length
+/// their first word says, then END), for reclaiming lists an earlier kernel left behind. POS3 is not
+/// compared (the HVS rewrites it).
 pub fn our_list_len(words: &[u32]) -> Option<usize> {
     let mut at = 0;
     let mut n = 0;
     loop {
         let c = *words.get(at)?;
         if c == CTL0_END { return if n > 0 { Some(at + 1) } else { None }; }
-        if c & (CTL0_VALID | CTL0_END | CTL0_UNITY) != CTL0_VALID | CTL0_UNITY
-        { return None; }
+        if c & (CTL0_VALID | CTL0_END) != CTL0_VALID || (n == 0 && c & CTL0_UNITY == 0) { return None; }
         let next = ((c & CTL0_NEXT_MASK) >> CTL0_NEXT_SHIFT) as usize;
-        if next != WORDS && !(n > 0 && next == ENTRY_MAX) { return None; }
+        let want = if n == 0 { WORDS } else { entry_len(c) };
+        if next != want { return None; }
         at += next;
         n += 1;
         if n > 1 + SLOTS { return None; }
@@ -239,18 +296,20 @@ pub const LBM_LINES: u32 = 1024;
 pub const LBM_HANDLE: u32 = 0xff;
 
 /// UPM allocator: 1024 units of 256 bytes, 32 handles (PTR0 handle field 0..31). It also owns the
-/// HVS's other per-plane memory: the line buffers (LBM) of the YUV planes of every CRTC, and the
-/// place of the PPF filter kernel in dlist RAM (`None`: YUV planes are off).
+/// HVS's other per-plane memory: the line buffers (LBM) of the YUV and scaled planes of every CRTC, and
+/// the place of the PPF filter kernel in dlist RAM (`None`: neither is on).
 #[derive(Clone, Copy, Debug)]
 pub struct UpmAlloc {
     used: [(u32, u32, u32); 34],
     handles: u32,
     lbm: [(u32, u32); 12],
     pub kernel: Option<u32>,
+    /// Overlays may be scaled and mirrored (needs `kernel`).
+    pub scale: bool,
 }
 
 impl UpmAlloc {
-    pub const fn new() -> Self { UpmAlloc { used: [(0, 0, 0); 34], handles: 0, lbm: [(0, 0); 12], kernel: None } }
+    pub const fn new() -> Self { UpmAlloc { used: [(0, 0, 0); 34], handles: 0, lbm: [(0, 0); 12], kernel: None, scale: false } }
     /// Mark a range / handle taken (the firmware's planes).
     pub fn reserve(&mut self, base: u32, units: u32, handle: u32) -> bool {
         let Some(i) = self.used.iter().position(|u| u.1 == 0) else { return false };
@@ -328,7 +387,7 @@ pub struct SlotSet {
     pub req: [Option<Req>; SLOTS],
     pub obj: [u32; SLOTS],
     pub upm: [Option<Block>; SLOTS],
-    /// YUV overlays only: the CbCr plane's UPM block and the line buffers.
+    /// The CbCr plane's UPM block (YUV overlays), the line buffers (YUV and vertically scaled ones).
     pub upm_c: [Option<Block>; SLOTS],
     pub lbm: [Option<Block>; SLOTS],
     /// Stacking value per slot (overlays changeable, the cursor fixed at `CURSOR_ZPOS`).
@@ -380,14 +439,28 @@ impl SlotSet {
         ensure(&mut self.upm[i], upm_units(pitch, 0), retire, |u| alloc.alloc(u))
     }
 
-    /// The HVS memory of a YUV plane `src_w` pixels wide in slot `i` (one UPM block per pixel plane,
+    /// The HVS memory of the YUV plane `r`, placed at `p`, in slot `i` (one UPM block per pixel plane,
     /// the line buffers), and the filter kernel. What was obtained before a refusal stays with the slot.
-    fn ensure_yuv(&mut self, i: usize, fb: &yuv::Fb, src_w: u32, alloc: &mut UpmAlloc, retire: &mut dyn FnMut(u32, u32)) -> Result<yuv::Alloc, PlaneErr> {
+    fn ensure_yuv(&mut self, i: usize, fb: &yuv::Fb, r: &Req, p: &Placed, alloc: &mut UpmAlloc, retire: &mut dyn FnMut(u32, u32)) -> Result<yuv::Alloc, PlaneErr> {
         let kernel = alloc.kernel.ok_or(PlaneErr::NoLbm)?;
         let y = ensure(&mut self.upm[i], yuv::upm_units(fb, 0, 0), retire, |u| alloc.alloc(u)).ok_or(PlaneErr::NoUpm)?;
         let c = ensure(&mut self.upm_c[i], yuv::upm_units(fb, 1, 0), retire, |u| alloc.alloc(u)).ok_or(PlaneErr::NoUpm)?;
-        let l = ensure(&mut self.lbm[i], yuv::lbm_lines(src_w), retire, |u| alloc.alloc_lbm(u)).ok_or(PlaneErr::NoLbm)?;
+        let lines = yuv::plane_lbm_lines(r.src[2].trunc(), r.w, &p.ys);
+        let l = ensure(&mut self.lbm[i], lines, retire, |u| alloc.alloc_lbm(u)).ok_or(PlaneErr::NoLbm)?;
         Ok(yuv::Alloc { upm_base: [y.0, c.0], upm_handle: [y.1, c.1], upm_lines: 0, lbm_base: l.0, kernel })
+    }
+
+    /// The HVS memory of the RGB plane `r`, placed at `p`, in slot `i`: a UPM block, and the line buffers
+    /// when it is scaled vertically. What the slot held for a YUV or scaled plane before goes to `retire`.
+    fn ensure_rgb(&mut self, i: usize, r: &Req, p: &Placed, alloc: &mut UpmAlloc, retire: &mut dyn FnMut(u32, u32)) -> Result<RgbAlloc, PlaneErr> {
+        let lines = scaler::lbm_lines(r.src[2].trunc().min(r.w), p.ys.mode(), if r.fb.argb || p.ys.mode() == Mode::Tpz { 4 } else { 3 }, 1);
+        if let Some((b, _, h)) = self.upm_c[i].take() { retire(b, h); }
+        if lines == 0 { if let Some((b, _, h)) = self.lbm[i].take() { retire(b, h); } }
+        let (upm_base, upm_handle) = self.ensure_upm(i, r.fb.pitch, alloc, retire).ok_or(PlaneErr::NoUpm)?;
+        if p.unity() { return Ok(RgbAlloc { upm_base, upm_handle, ..RgbAlloc::default() }); }
+        let kernel = alloc.kernel.ok_or(PlaneErr::NoLbm)?;
+        let lbm_base = if lines == 0 { 0 } else { ensure(&mut self.lbm[i], lines, retire, |u| alloc.alloc_lbm(u)).ok_or(PlaneErr::NoLbm)?.0 };
+        Ok(RgbAlloc { upm_base, upm_handle, lbm_base, kernel })
     }
 
     /// Every block the slots hold (the CRTC goes down: free them all).
@@ -431,18 +504,14 @@ impl SlotSet {
     /// Atomic check of a request for slot `i` on a `cw` x `ch` CRTC against the current UPM state;
     /// allocates nothing.
     pub fn check(&self, i: usize, r: &Req, cw: u32, ch: u32, alloc: &UpmAlloc) -> Result<(), PlaneErr> {
-        let Some(pl) = place(r, cw, ch)? else { return Ok(()) };
+        let Some(pl) = place_with(r, cw, ch, alloc.scale && i != CURSOR)? else { return Ok(()) };
+        let (mut s, mut t) = (*self, *alloc);
         if let Some(y) = &r.fb.yuv {
             if i == CURSOR { return Err(PlaneErr::BadAddress); }
-            let (mut s, mut t) = (*self, *alloc);
-            let a = s.ensure_yuv(i, y, r.w, &mut t, &mut |_, _| {})?;
+            let a = s.ensure_yuv(i, y, r, &pl, &mut t, &mut |_, _| {})?;
             return encode_yuv(r, y, &pl, &a).map(|_| ());
         }
-        let units = upm_units(r.fb.pitch, 0);
-        if self.upm[i].map_or(false, |u| u.1 >= units) { return Ok(()); }
-        let mut t = *alloc;
-        if t.alloc(units).is_none() { return Err(PlaneErr::NoUpm); }
-        Ok(())
+        s.ensure_rgb(i, r, &pl, &mut t, &mut |_, _| {}).map(|_| ())
     }
 
     /// Compose the list for `primary` plus every visible slot. `take(slot, obj)` pins a plane's BO
@@ -455,16 +524,14 @@ impl SlotSet {
         let mut placed_cursor = None;
         for i in 0..SLOTS {
             let Some(req) = self.req[i] else { continue };
-            let Some(pl) = place(&req, cw, ch).ok().flatten() else { continue };
+            let Some(pl) = place_with(&req, cw, ch, alloc.scale && i != CURSOR).ok().flatten() else { continue };
             let entry = if let Some(y) = &req.fb.yuv {
-                let Ok(a) = self.ensure_yuv(i, y, req.w, alloc, retire) else { no_mem = true; continue };
+                let Ok(a) = self.ensure_yuv(i, y, &req, &pl, alloc, retire) else { no_mem = true; continue };
                 let Ok(e) = encode_yuv(&req, y, &pl, &a) else { continue };
                 e
             } else {
-                // The slot showed YUV before: that memory is not needed any more.
-                for s in [&mut self.upm_c[i], &mut self.lbm[i]] { if let Some((b, _, h)) = s.take() { retire(b, h); } }
-                let Some((base, handle)) = self.ensure_upm(i, req.fb.pitch, alloc, retire) else { no_mem = true; continue };
-                Entry::of(&encode(&req, &pl, base, handle))
+                let Ok(a) = self.ensure_rgb(i, &req, &pl, alloc, retire) else { no_mem = true; continue };
+                encode_rgb(&req, &pl, &a)
             };
             let o = self.obj[i];
             if o != 0 && !take(i, o) { continue; }

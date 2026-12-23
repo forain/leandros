@@ -505,7 +505,7 @@ pub mod kms {
     extern "C" fn ma_modeset(_: usize, t: *const KTiming) -> i32 { st((g!(MA).modeset)(&tim(unsafe { &*t }))) }
     extern "C" fn ma_check(_: usize, t: *const KTiming) -> i32 { st((g!(MA).check)(&tim(unsafe { &*t }))) }
     fn ovq(r: &KOverlayReq) -> KmsOverlayReq {
-        KmsOverlayReq { token: r.token, src: r.src, crtc_x: r.crtc_x, crtc_y: r.crtc_y, crtc_w: r.crtc_w, crtc_h: r.crtc_h, zpos: r.zpos, alpha: r.alpha, blend: r.blend }
+        KmsOverlayReq { token: r.token, src: r.src, crtc_x: r.crtc_x, crtc_y: r.crtc_y, crtc_w: r.crtc_w, crtc_h: r.crtc_h, zpos: r.zpos, alpha: r.alpha, blend: r.blend, ..KmsOverlayReq::OFF }
     }
     extern "C" fn ov_count(_: usize, c: usize) -> usize { (g!(OV).count)(c) }
     extern "C" fn ov_set(_: usize, c: usize, i: usize, r: *const KOverlayReq) -> i32 { st((g!(OV).set)(c, i, &ovq(unsafe { &*r }))) }

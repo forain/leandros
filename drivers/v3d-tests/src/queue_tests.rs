@@ -289,11 +289,11 @@ fn head_dependency_that_never_signals_fails_only_that_job() {
     e.adv(DEP_TIMEOUT_NS);
     q.tick(&g, &e);
     assert_eq!(*e.signalled.borrow(), vec![1]);
-    // The second job's wait starts only now: it gets the whole time.
-    e.adv(DEP_TIMEOUT_NS / 2);
+    // The second job was submitted just as long ago, but is the next one only now: it gets a little time.
+    e.adv(DEP_GRACE_NS / 2);
     q.tick(&g, &e);
     assert_eq!(*e.signalled.borrow(), vec![1]);
-    e.adv(DEP_TIMEOUT_NS);
+    e.adv(DEP_GRACE_NS);
     q.tick(&g, &e);
     assert_eq!(*e.signalled.borrow(), vec![1, 2]);
     assert_eq!(q.phase(), Some(Phase::Csd));
@@ -690,14 +690,41 @@ fn many_waiting_jobs_of_one_client_cost_the_others_no_time() {
     while q.has_space_for(&a) { f += 1; q.push(of(after(job(f, false), &[1000 + f], &[]), 1, &[])).unwrap(); }
     assert_eq!(f as usize, MAX_JOBS / 2, "a share, not the whole queue");
     let t0 = e.now.get();
-    let b = of(job(100, true), 2, &[]);
+    let last = f + 1;
+    let b = of(job(last, true), 2, &[]);
     assert!(q.has_space_for(&b.ctx));
     q.push(b).unwrap();
     q.service(&g, &e, 0);
     q.service(&g, &e, INT_FLDONE);
     q.service(&g, &e, INT_FRDONE);
-    assert_eq!(*e.signalled.borrow(), vec![100]);
+    assert_eq!(*e.signalled.borrow(), vec![last]);
     assert!(e.now.get() - t0 < 100_000);
+}
+
+#[test]
+fn hundreds_of_jobs_behind_a_flip_run_in_order() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let n = MAX_JOBS as u64 / 2;
+    // The first waits for a flip, every other one for its predecessor; a second client reads their buffer.
+    for f in 1..n {
+        let dep = if f == 1 { 9000 } else { f - 1 };
+        let j = of(after(job(f, false), &[dep], &[]), 1, &[5]);
+        assert!(q.has_space_for(&j.ctx));
+        q.push(j).unwrap();
+    }
+    q.push(of(job(n, false), 2, &[5])).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), None);
+    e.done.borrow_mut().insert(9000);
+    q.service(&g, &e, 0);
+    for _ in 0..n { q.service(&g, &e, INT_FRDONE); }
+    assert_eq!(*e.signalled.borrow(), (1..=n).collect::<Vec<u64>>());
+    assert!(q.idle());
+    // Finished jobs that nobody reaped keep their place, their numbers are free again.
+    assert!(q.has_space());
+    while q.take_retired().is_some() {}
+    for f in 1..=MAX_JOBS as u64 { q.push(job(n + f, false)).unwrap(); }
+    assert!(!q.has_space());
 }
 
 #[test]
@@ -757,4 +784,107 @@ fn waiting_jobs_of_several_clients_time_out_together() {
     q.tick(&g, &e);
     assert_eq!(*e.signalled.borrow(), vec![1, 2, 3]);
     assert_eq!((q.stats.dep_timeouts, q.stats.resets, q.phase()), (3, 0, Some(Phase::Render)));
+}
+
+#[test]
+fn a_hang_fails_only_the_hung_job() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.push(of(job(1, true), 1, &[5])).unwrap();
+    q.push(of(job(2, true), 1, &[])).unwrap();
+    q.push(of(job(3, false), 2, &[])).unwrap();
+    // These wait for the hung job: by its fence, and by the buffer it names. Its end is enough for them.
+    q.push(of(after(job(4, false), &[1], &[1]), 3, &[])).unwrap();
+    q.push(of(job(5, false), 4, &[5])).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Bin));
+    e.adv(HANG_TIMEOUT_NS + 1);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1]);
+    assert_eq!((q.stats.timeouts, q.stats.resets, q.stats.dropped), (1, 1, 0));
+    assert_eq!(q.phase(), Some(Phase::Bin), "the client's next job runs after the reset");
+    q.service(&g, &e, INT_FLDONE);
+    for _ in 0..4 { q.service(&g, &e, INT_FRDONE); }
+    assert_eq!(*e.signalled.borrow(), vec![1, 2, 3, 4, 5]);
+    assert!(q.idle());
+    let mut end = vec![];
+    while let Some(j) = q.take_retired() { end.push((j.fence, j.ok)); }
+    assert_eq!(end, [(1, false), (2, true), (3, true), (4, true), (5, true)]);
+}
+
+#[test]
+fn a_fence_that_never_comes_takes_the_queued_jobs_of_its_client_along() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.add_chunk(0x10_0000);
+    // Its bin half has run and holds a chunk; the render half waits for ever, as do the jobs behind it.
+    q.push(of(after(job(1, true), &[], &[9000]), 1, &[])).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_OUTOMEM);
+    q.service(&g, &e, INT_FLDONE);
+    for f in 2..=200 { q.push(of(after(job(f, false), &[1000 + f], &[]), 1, &[5])).unwrap(); }
+    q.push(of(job(201, false), 2, &[5])).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), (1..=200).collect::<Vec<u64>>());
+    assert_eq!((q.stats.dep_timeouts, q.stats.dropped, q.stats.resets), (1, 199, 0));
+    assert_eq!((q.phase(), q.free_chunks()), (Some(Phase::Render), 1), "the other client's job runs");
+}
+
+#[test]
+fn a_hang_leaves_the_job_another_client_has_set_aside() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.add_chunk(0x10_0000);
+    q.push(of(after(job(1, true), &[], &[90]), 1, &[])).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_OUTOMEM);
+    q.service(&g, &e, INT_FLDONE);
+    q.push(of(job(2, false), 2, &[])).unwrap();
+    q.service(&g, &e, 0);
+    e.adv(HANG_TIMEOUT_NS + 1);
+    q.tick(&g, &e);
+    assert_eq!((e.signalled.borrow().clone(), q.free_chunks()), (vec![2], 0), "another client's job stays");
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!((e.signalled.borrow().clone(), q.free_chunks()), (vec![2, 1], 1));
+    assert!(q.idle());
+}
+
+#[test]
+fn the_dependency_clock_starts_with_the_submit() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    // Three clients in a row through one buffer, each waiting for a fence that never comes.
+    for c in 1..=3u32 { q.push(of(after(job(c as u64, false), &[90 + c as u64], &[]), c, &[5])).unwrap(); }
+    q.service(&g, &e, 0);
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1]);
+    e.adv(DEP_GRACE_NS);
+    q.tick(&g, &e);
+    e.adv(DEP_GRACE_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1, 2, 3], "not ten seconds each");
+}
+
+#[test]
+fn the_buffers_named_by_queued_jobs_are_limited() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let many: Vec<u64> = (0..4096).collect();
+    let mut f = 0;
+    loop {
+        let j = of(after(job(f + 1, false), &[90], &[]), 1, &many);
+        if !q.has_room_for(&j) { break; }
+        f += 1;
+        q.push(j).unwrap();
+    }
+    assert_eq!(f as usize * many.len(), MAX_KEYS / 2, "a share, not the whole queue");
+    assert!(q.has_room_for(&of(job(f + 1, false), 1, &[])), "a job without buffers is no burden");
+    let b = of(job(f + 1, false), 2, &many);
+    assert!(q.has_room_for(&b));
+    q.push(b).unwrap();
+    e.done.borrow_mut().insert(90);
+    q.service(&g, &e, 0);
+    for _ in 0..=f { q.service(&g, &e, INT_FRDONE); }
+    assert_eq!(*e.signalled.borrow(), (1..=f + 1).collect::<Vec<u64>>());
+    assert!(q.has_room_for(&of(job(f + 2, false), 1, &many)), "finished jobs do not count");
 }
