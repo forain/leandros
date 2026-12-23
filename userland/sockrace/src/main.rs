@@ -51,6 +51,8 @@ extern "C" {
     fn memfd_create(n: *const u8, f: u32) -> i32;
     fn ftruncate(fd: i32, n: i64) -> i32;
     fn mmap(a: *mut u8, n: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut u8;
+    fn epoll_create1(f: i32) -> i32;
+    fn execv(p: *const u8, a: *const *const u8) -> i32;
     fn madvise(a: *mut u8, n: usize, w: i32) -> i32;
 }
 
@@ -616,6 +618,8 @@ fn build(shape: &str, w: i32) -> Vec<i32> {
     let mut v = Vec::new();
     match shape {
         "600 tcp sockets" => for _ in 0..600 { v.push(unsafe { socket(INET, STREAM, 0) }); },
+        "300 connected tcp sockets" => for _ in 0..150 { v.extend(link(INET, STREAM)); },
+        "300 epoll descriptors" => for _ in 0..300 { v.push(unsafe { epoll_create1(0) }); },
         "600 socket pairs" => for _ in 0..600 { v.extend(pair(STREAM)); },
         "3000 queued descriptors" => for _ in 0..3 { // LeandrOS queues at most 1024 on a socket
             let s = pair(STREAM);
@@ -651,7 +655,8 @@ fn nomem(o: &mut Out, inject: bool) {
     let mut lim = [4096u64, 4096];
     unsafe { if setrlimit(7, &lim) != 0 { lim[0] = 2048; setrlimit(7, &lim); } }
     for shape in ["600 tcp sockets", "600 socket pairs", "3000 queued descriptors", "sockets queued on themselves",
-                  "a ring of sockets", "listeners queued on their backlog", "datagram sockets queued on themselves"] {
+                  "a ring of sockets", "listeners queued on their backlog", "datagram sockets queued on themselves",
+                  "300 connected tcp sockets", "300 epoll descriptors"] {
         for how in ["close", "exit"] {
             println!("sockrace: next {shape}, {how}"); // a panic names its case
             let mut p = [0i32; 2];
@@ -682,6 +687,60 @@ fn nomem(o: &mut Out, inject: bool) {
             o.say((got, st) == want, &format!("no memory, {shape}, {how}"), &format!("{}, child status {st:#x}", if got < 0 { "a descriptor queued in them is still there after 20 s" } else { "all released" }));
             if got >= 0 { let _ = h.join(); shut(p[0]); }
         }
+    }
+}
+
+// ── threads that never come back ────────────────────────────────────────────
+
+/// execve while other threads run in and out of recv: they go in the middle of the call, some while they are on a CPU. The
+/// new image closes the descriptor, and then the peer must see the end.
+fn exec(o: &mut Out) {
+    extern "C" { fn pipe(p: *mut i32) -> i32; }
+    let me = std::ffi::CString::new(std::env::current_exe().unwrap().into_os_string().into_encoded_bytes()).unwrap();
+    for (name, dom, ty) in [("unix stream", UNIX, STREAM), ("unix seqpacket", UNIX, SEQ), ("tcp", INET, STREAM)] {
+        const N: u32 = 250;
+        let (mut runs, mut stuck, mut odd) = (0, 0, 0);
+        let start = Instant::now();
+        while runs < N && stuck + odd < 5 && start.elapsed() < Duration::from_secs(15) {
+            let s = link(dom, ty);
+            let mut p = [0i32; 2];
+            assert!(unsafe { pipe(p.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            let kid = unsafe { fork() };
+            if kid == 0 {
+                shut(s[1]);
+                let fd = s[0];
+                let n = Arc::new(AtomicU32::new(0));
+                for _ in 0..3 {
+                    let n = n.clone();
+                    std::thread::spawn(move || { let mut b = [0u8; 8]; loop { unsafe { recv(fd, b.as_mut_ptr(), 1, 0) }; n.fetch_add(1, SeqCst); } });
+                }
+                while n.load(SeqCst) < 30 { std::hint::spin_loop(); }
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_micros(runs as u64 % 50) { std::hint::spin_loop(); }
+                let a = [me.to_bytes_with_nul(), b"-closed\0", format!("{fd}\0").as_bytes(), format!("{}\0", p[1]).as_bytes()].map(|x| x.to_vec());
+                let v = [a[0].as_ptr(), a[1].as_ptr(), a[2].as_ptr(), a[3].as_ptr(), std::ptr::null()];
+                unsafe { execv(v[0], v.as_ptr()); _exit(6) }
+            }
+            shut(s[0]);
+            shut(p[1]);
+            // One byte at a time, so that the threads keep going to sleep and waking up.
+            unsafe { fcntl(p[0], 4, 0o4000); } // F_SETFL, O_NONBLOCK
+            let (t, mut c, mut up) = (Instant::now(), 0u8, false);
+            while !up && t.elapsed() < Duration::from_secs(20) {
+                unsafe { send(s[1], b"x".as_ptr(), 1, NOSIG | DONTWAIT); }
+                let w = Instant::now();
+                while w.elapsed() < Duration::from_micros(4) { std::hint::spin_loop(); }
+                up = unsafe { read(p[0], &mut c, 1) } == 1;
+            }
+            if !up { odd += 1; } else if !drain(s[1], 3000).1 { stuck += 1; }
+            let mut st = 0;
+            unsafe { kill(kid, 9); waitpid(kid, &mut st, 0); }
+            shut(s[1]);
+            shut(p[0]);
+            runs += 1;
+        }
+        o.say(stuck + odd == 0, &format!("closed after an execve that ended threads in recv, {name}"),
+              &format!("{runs} rounds, {stuck} times the peer never saw the end, {odd} times the new image did not come up"));
     }
 }
 
@@ -733,10 +792,12 @@ fn main() {
     unsafe { alarm(300); }
     let only = match a.first().map(|s| s.as_str()) {
         Some("-b") => return bench(),
+        // The new image of `exec`.
+        Some("-closed") if a.len() == 3 => { let f = |i: usize| a[i].parse().unwrap(); shut(f(1)); unsafe { write(f(2), b"c".as_ptr(), 1); } ms(60_000); return; }
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
@@ -746,6 +807,7 @@ fn main() {
     if on("accept") { redirect_accept(&mut o); }
     if on("send") { redirect_send(&mut o); }
     if on("stop") { stop(&mut o); }
+    if on("exec") { exec(&mut o); }
     if on("ends") { ends(&mut o); }
     if on("twice") { twice(&mut o); }
     if only == "nomem" { nomem(&mut o, a.get(2).map_or(true, |s| s != "off")); }
