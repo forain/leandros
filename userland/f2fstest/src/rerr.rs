@@ -11,7 +11,7 @@
 //! `rerrmount DIR DEV f2fsmeta|f2fshome all|home|count`: mount(2) with exactly the N-th read (or write of the journal replay)
 //!   failing. It must succeed, read-write or, when it lost a block it needs, read-only; then a change is EROFS and so is
 //!   `remount,rw`. The volume keeps everything: `all` (first with `-o ro`, which may write nothing, then read-write from the last
-//!   read to the first) and `home` find every file of `rerrrecs` at the end, `count` (a volume Linux made: the mount counts
+//!   read to the first) and `home` find every file of `rerrrecs` at the end, `count` (no mark in the checkpoint: the mount counts
 //!   reservations in all its nodes) those of `rerrops`.
 //! `rerrcheck DIR`: the files of `rerrrecs` are there.
 
