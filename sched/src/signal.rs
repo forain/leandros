@@ -80,6 +80,7 @@ pub(crate) fn default_terminates(sig: u32) -> bool {
 }
 
 // Signal numbers used for default-terminate calculation.
+const SIGBUS:  u32 = 7;
 const SIGSEGV: u32 = 11;
 const SIGCHLD: u32 = 17;
 
@@ -1200,10 +1201,14 @@ pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::ta
 /// The payload overwrites any earlier pending instance of the same signal:
 /// a fault's `si_addr` is what the handler is about to inspect, and a stale
 /// `kill(2)` payload for the same number would misdirect it.
+///
+/// A SIGBUS of a process that is about to end is dropped: the read of the page may have failed only because the signal that ends
+/// the process stopped the wait for it, and that signal is the one to report (Linux's `fault_signal_pending`).
 pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
     if sig == 0 || sig > 64 { return false; }
     let pid = super::current_pid();
     if pid == 0 { return false; }
+    if sig == SIGBUS && ending_signal_pending() { return true; }
     let bit = 1u64 << (sig - 1);
     let mut rq = super::RUN_QUEUE.lock();
     let (tgid, mask) = match rq.find_pid(pid) {

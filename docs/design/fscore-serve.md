@@ -45,9 +45,10 @@ mount option `fscore=0|1` per mount.
 
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held, how) -> unique`, `wait(unique, how)`, `post` (no
   reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
-  answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. That also holds when the caller
+  answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. OPEN's node stays held until its handle
+  is in the table, RELEASE's from before its handle leaves it. That also holds when the caller
   is killed. A signal does not end the wait, as on Linux: the daemon gets an INTERRUPT once it has read the request
-  (not for READs of the page cache), and its answer counts. Only a signal that ends the process
+  (not for READs of the page cache and what a page fault asks), and its answer counts. Only a signal that ends the process
   (`kenv::fatal`: SIGKILL, or a default action like that of Ctrl-C) ends the wait: a request that was not read is taken
   back, for one that was the transport keeps the nodes and returns
   them with `FuseFs::answered` at the late answer or the end of the connection. After 2048 such requests of one user the

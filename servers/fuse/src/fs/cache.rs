@@ -477,7 +477,12 @@ impl FuseFs {
         let hd = self.hd_of(ino, fh)?;
         if hd.dir || (hd.oflags & 1 != 0 && !fault) { return None; }
         if self.st.lock().nodes.get(&ino.0).map(|n| n.kind) != Some(S_IFREG) { return None; }
-        let size = match self.cur_size(ino) { Ok(s) => s, Err(e) => return Some(Err(e)) };
+        let size = match self.cur_size(ino) {
+            Ok(s) => s,
+            // A signal that a page fault cannot return for: ask again without telling the daemon of it.
+            Err(Errno(4)) if fault && !kenv::fatal() => match self.getattr_quiet(ino) { Ok(a) => a.size, Err(e) => return Some(Err(e)) },
+            Err(e) => return Some(Err(e)),
+        };
         let r = self.with_fm(ino, fh, Self::cr(cx), WritePolicy::Through, |fm, key| {
             if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); }
             filemap::read(fm, ino, size, off, dst, len)
