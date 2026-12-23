@@ -390,6 +390,16 @@ pub enum LockClass {
     /// continues (it does not lose its place to later `Fifo` arrivals).
     Resume,
 }
+/// [`must_finish_begin`] until this is dropped, for a scope that has no wait in it.
+pub struct MustFinish(());
+impl MustFinish {
+    #[inline]
+    pub fn new() -> MustFinish { must_finish_begin(); MustFinish(()) }
+}
+impl Drop for MustFinish {
+    #[inline]
+    fn drop(&mut self) { must_finish_end(); }
+}
 
 /// Per-waiter bound on `reclaim_handoff` taking back its grant.
 const MAX_RECLAIMS: u8 = 3;

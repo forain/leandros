@@ -99,9 +99,9 @@ pub fn reap() {
     }
 }
 
-/// What a queue counts for in RLIMIT_MSGQUEUE (Linux: its messages with their headers and the nodes of the tree).
+/// What a queue counts for in RLIMIT_MSGQUEUE: its messages, each with Linux's `msg_msg` and `posix_msg_tree_node`.
 fn charge_of(maxmsg: i64, msgsize: i64) -> Option<u64> {
-    const PER_MSG: u64 = 48 + 64;
+    const PER_MSG: u64 = 48 + 48;
     (maxmsg as u64).checked_mul((msgsize as u64).checked_add(PER_MSG)?)
 }
 
@@ -218,8 +218,9 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
         if own.try_reserve_exact(name.len()).is_err() { return -12; }
         own.extend_from_slice(name);
     }
-    // The descriptor's reference is taken in the hold of the lock that finds the queue.
-    let id = {
+    // The descriptor's reference is taken in the hold of the lock that finds the queue, and reaches the descriptor.
+    let _f = sched::ksync::MustFinish::new();
+    let (id, made) = {
         let mut mqs = MQS.lock();
         match find(&mqs, ns, name).and_then(|s| mqs[s].as_mut()) {
             Some(q) => {
@@ -228,7 +229,7 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
                 let r = q.may_open(&cred, oflag);
                 if r < 0 { return r; }
                 q.refs += 1;
-                q.id
+                (q.id, false)
             }
             None => {
                 if oflag & O_CREAT == 0 { return -2; }
@@ -264,14 +265,17 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
                     refs: 1, unlinked: false, seq: 1, bytes: 0, msgs: Vec::new(),
                     recv_waiters: 0, notify: None,
                 });
-                id
+                (id, true)
             }
         }
     };
-    install_fd(pid, id, oflag)
+    let r = install_fd(pid, id, oflag);
+    // Without a descriptor there is no new queue either.
+    if r < 0 { put(id, |q| q.unlinked |= made, sched::wake_poll_key); }
+    r
 }
 
-/// A descriptor for the queue `id`; the caller's reference goes to it.
+/// A descriptor for the queue `id`; the caller's reference goes to it, except on an error.
 fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
     // An O_PATH descriptor names the queue only: neither reads nor writes.
     let access = if oflag & O_PATH != 0 { O_PATH } else { oflag & O_ACCMODE };
@@ -282,7 +286,7 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
             tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
             fd
         }
-        None => { drop(tbls); put(id, |_| {}, sched::wake_poll_key); return -24; } // EMFILE
+        None => return -24, // EMFILE
     };
     fd as isize
 }

@@ -460,7 +460,7 @@ unsafe fn t_permissions() {
     check(b"root removes its queue", mq_unlink(b"/mqt_p_644"), 0);
 }
 
-/// RLIMIT_MSGQUEUE: a queue of 4 messages of 16 bytes counts 4 * (16 + 112).
+/// RLIMIT_MSGQUEUE: a queue of 4 messages of 16 bytes counts 4 * (16 + 96).
 unsafe fn limit_1002() {
     let lim = [1024u64, 1024];
     check(b"prlimit RLIMIT_MSGQUEUE", sc(nr::PRLIMIT64, [0, 12, lim.as_ptr() as i64, 0, 0, 0]), 0);
@@ -475,6 +475,17 @@ unsafe fn limit_1002() {
     truth(b"room again after its last close", c >= 0);
     for q in [b, c] { close(q); }
     mq_unlink(b"/mqt_l_b"); mq_unlink(b"/mqt_l_c");
+}
+
+/// No free descriptor: EMFILE, and no queue is left behind.
+unsafe fn no_descriptor_1005() {
+    let lim = [16u64, 16];
+    check(b"prlimit RLIMIT_NOFILE", sc(nr::PRLIMIT64, [0, 7, lim.as_ptr() as i64, 0, 0, 0]), 0);
+    let mut last = 0;
+    while { let q = at(nr::OPENAT, b"/dev/null", O_RDONLY, 0); if q >= 0 { last = q; } q >= 0 } {}
+    check(b"mq_open without a free descriptor", may(b"/mqt_nofd", O_CREAT | O_EXCL | O_RDWR), -24);
+    close(last);
+    check(b"it made no queue", may(b"/mqt_nofd", O_RDWR), ENOENT);
 }
 
 /// The queues of an IPC namespace go with it: neither a limit nor a later namespace sees them.
@@ -628,6 +639,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     t_proc();
     t_permissions();
     as_user(1002, limit_1002);
+    as_user(1005, no_descriptor_1005);
     t_dead_namespaces();
     t_two_processes();
     t_open_unlink();
