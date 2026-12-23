@@ -6878,7 +6878,8 @@ fn backing_link(backing: &[u8]) -> Result<Vec<u8>, i32> {
     // and a strict-links filesystem answers VFS_ELINKRACE for a link the
     // namespace walk left unresolved, so every such path was ELOOP in a
     // mount namespace (flatpak's Mesa: drmGetDeviceFromDevId found no device).
-    if backing.starts_with(b"/proc") || backing.starts_with(b"/dev") { return Err(-22); }
+    // (/dev/shm is a tmpfs like /tmp: nobody but the walk that asks here follows its links.)
+    if backing.starts_with(b"/proc") || backing.starts_with(b"/dev") && !is_tmp_path(backing) { return Err(-22); }
     let mut p = backing.to_vec();
     p.push(0);
     // (Most targets are short, and PATH_MAX holds every one.)
