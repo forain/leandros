@@ -447,7 +447,10 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
     write_str(" ms\n");
 
     // 3. sync, then unmount every other f2fs volume and remount / read-only
-    //    (each commits a clean-unmount checkpoint).
+    //    (each commits a clean-unmount checkpoint). Forced: a file that is
+    //    still open for writing (a process that survived SIGKILL) must not
+    //    leave the volume unclean.
+    const FORCE_RO: &[u8] = b"f2fs_ro=force\0";
     write_str("[init] Syncing filesystems...\n");
     syscall0(nr::SYNC);
     let count = leandros_libc::devinfo::mounts_count();
@@ -461,7 +464,7 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
         path[..mp.len()].copy_from_slice(mp);
         if mp == b"/" {
             write_str("[init] Remounting / read-only\n");
-            if syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, 0) < 0 {
+            if syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, FORCE_RO.as_ptr() as usize) < 0 {
                 write_str("[init] WARNING: remount of / read-only failed\n");
             }
         } else {
@@ -469,7 +472,7 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
             out_bytes(&mp[..mp.len()]);
             write_str("\n");
             if syscall2(nr::UMOUNT2, path.as_ptr() as usize, 0) < 0 {
-                syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, 0);
+                syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, FORCE_RO.as_ptr() as usize);
             }
         }
     }
