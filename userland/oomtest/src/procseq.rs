@@ -263,9 +263,10 @@ fn steps() -> ! {
             // Free slots at the front of the kernel's table: a fork closes them, so the others move.
             b'h' => { low += 10; (low - 10..low).all(|i| unsafe { munmap((base + 2 * i * PG) as *mut u8, PG) } == 0) }
             b'f' => unsafe { let p = fork(); if p == 0 { _exit(0) } p > 0 && waitpid(p, std::ptr::null_mut(), 0) == p },
-            // Grow into the hole behind it: stays where it is. / Longer than the hole: MREMAP_MAYMOVE has to move it.
+            // Grow into the hole behind it: stays where it is. / Longer than the hole: MREMAP_MAYMOVE has to move it, as the next
+            // mapping is in the way (one is left out: behind a mapping that moved away there is room).
             b'g' | b'm' => {
-                high -= 1;
+                high -= if c == b'g' { 1 } else { 2 };
                 let a = base + 2 * high * PG;
                 let q = unsafe { mremap(a as *mut u8, PG, if c == b'g' { 2 } else { 3 } * PG, (c == b'm') as i32) } as usize;
                 q as isize != -1 && (q == a) == (c == b'g')
@@ -295,6 +296,7 @@ fn stepped() -> Result<(), String> {
     let get = |p: &str| whole(p, 65536).map_err(|e| format!("maps between steps: errno {e}"));
     step(b'b')?; // the heap exists from here on: later steps grow it
     let mut b = vec![0u8; 1 << 20];
+    let mut stale = Vec::new();
     for c in *b"fgmbfgmb" {
         // The first read makes one, two or three pieces of at most a page: the lines behind them must be of the present.
         for (first, made) in [(100usize, 1usize), (5000, 2), (10000, 3)] {
@@ -315,10 +317,11 @@ fn stepped() -> Result<(), String> {
             if ranges(got)?.windows(2).any(|w| w[0].1 > w[1].0) { return Err(format!("{what}: out of order")); }
             let start = &tail[..tail.iter().position(|&x| x == b'-').ok_or(format!("{what}: no lines left"))? + 1];
             let cut = |t: &[u8]| t.split_inclusive(|&x| x == b'\n').skip_while(|l| !l.starts_with(start)).collect::<Vec<_>>().concat();
-            if tail != cut(&now) { return Err(format!("{what}: the rest of the open file is not what a new reader sees")); }
+            if tail != cut(&now) { stale.push(what); continue; }
             if (c == b'f') != (cut(&before) == cut(&now)) { return Err(format!("{what}: the change is not where the test needs it")); }
         }
     }
+    if !stale.is_empty() { return Err(format!("the rest of an open maps file is not what a new reader sees: {}", stale.join(", "))); }
     println!("procseq: fork, mremap and brk between two reads");
     Ok(())
 }
