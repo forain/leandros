@@ -181,14 +181,14 @@ const MSG_CTRUNC:       i32   = 0x08;
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 /// Linux SCM_MAX_FD: at most this many fds may ride one message.
 const SCM_MAX_FD:       usize = 253;
-/// `sizeof(struct cmsghdr)` on 64-bit: size_t len(8) + int level(4) + int type(4).
-const CMSG_HDR_LEN:     usize = 16;
-/// Bound on how much of a user control buffer we parse/emit (fits SCM_MAX_FD
-/// fds plus the header, rounded up).
-const MAX_CONTROL:      usize = CMSG_HDR_LEN + SCM_MAX_FD * 4 + 8;
+use msgvec::CMSG_HDR_LEN;
+/// The most control bytes one recvmsg writes: SCM_MAX_FD fds and credentials.
+const MAX_CONTROL:      usize = cmsg_align(CMSG_HDR_LEN + SCM_MAX_FD * 4) + cmsg_align(CMSG_HDR_LEN + 12);
+/// The longest control buffer a sendmsg takes: Linux's optmem_max.
+const OPTMEM_MAX:       usize = 128 * 1024;
 
 #[inline]
-fn cmsg_align(n: usize) -> usize { (n + 7) & !7 }
+const fn cmsg_align(n: usize) -> usize { (n + 7) & !7 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -408,22 +408,30 @@ fn time_wait_snapshot(out: &mut [u16; MAX_TIME_WAIT]) -> usize {
 
 // ── Message helpers ───────────────────────────────────────────────────────────
 
-#[inline]
-/// NET_BIND / NET_CONNECT args 3 and 4: the host-absolute (backing) path the
-/// kernel resolved a pathname AF_UNIX address to — the caller's cwd, chroot
-/// and alias mounts applied, exactly as open(2) resolves a path — as a
-/// kernel pointer and length. Absent (len 0) for other families, abstract
-/// names and in-kernel callers; the raw sun_path is then used as given.
-/// sun_path itself stays what the caller wrote: it is what getsockname and
-/// the peer's accept report back, as on Linux.
-fn host_path_arg(msg: &Message) -> Option<&'static [u8]> {
-    let (ptr, len) = (arg(msg, 3) as usize, arg(msg, 4) as usize);
-    if ptr == 0 || len == 0 { return None; }
-    // SAFETY: a kernel buffer owned by the calling syscall, which stays
-    // blocked in this call for the whole request (see the kernel's KPath).
-    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
+/// An AF_UNIX address as the system call read it, once: the server never
+/// looks at the caller's `sun_path` itself.
+pub struct UnixAddr<'a> {
+    /// `sun_path` as the caller wrote it: what getsockname and the peer's
+    /// accept report back, as on Linux.
+    pub name: [u8; PATH_MAX],
+    /// addrlen without the family; more than PATH_MAX is EINVAL.
+    pub len: usize,
+    /// The host-absolute (backing) path of a pathname: the caller's cwd,
+    /// chroot and alias mounts applied, exactly as open(2) resolves a path.
+    /// None for an abstract name.
+    pub host: Option<&'a [u8]>,
 }
 
+/// Message argument `n`: a pointer to the caller's `UnixAddr` (NET_BIND and
+/// NET_CONNECT: 3, NET_SEND and NET_SENDMSG: 6), 0 when the address is not
+/// an AF_UNIX one.
+fn unix_addr_arg(msg: &Message, n: usize) -> Option<&UnixAddr<'_>> {
+    // SAFETY: a kernel object owned by the calling syscall, which stays
+    // blocked in this call for the whole request.
+    unsafe { (arg(msg, n) as usize as *const UnixAddr).as_ref() }
+}
+
+#[inline]
 fn arg(msg: &Message, n: usize) -> u64 {
     let off = n * 8;
     u64::from_le_bytes(msg.data[off..off + 8].try_into().unwrap_or([0u8; 8]))
@@ -2275,10 +2283,6 @@ fn seed_ephemeral() {
 /// always reports the full address length back. The caller must hold NO server
 /// lock — this touches user memory, which can demand-page and re-enter the
 /// scheduler.
-unsafe fn write_sockaddr_in(dom: usize, addr_ptr: usize, addrlen_ptr: usize, endpoint: IpEndpoint) {
-    sa::write(dom, addr_ptr, addrlen_ptr, endpoint);
-}
-
 /// The domain (AF_INET / AF_INET6) of the inet socket at `fd`; AF_INET when unknown.
 fn sock_dom(pid: u32, fd: usize) -> usize {
     sock_entry(pid, fd).map_or(AF_INET, |e| e.domain as usize)
@@ -4004,6 +4008,7 @@ mod icmpany;
 mod syngate;
 mod lotap;
 mod sa;
+mod msgvec;
 
 pub fn init() {
     fn pb() -> u64 { if sched::prof::on() { sched::prof::cyc() } else { 0 } }
@@ -4972,7 +4977,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
         NET_BIND        => with_state_wake(caller_pid, arg(msg,0) as usize, false, ||
                                handle_bind(caller_pid, arg(msg,0) as usize,
                                            arg(msg,1) as usize, arg(msg,2) as usize,
-                                           host_path_arg(msg))),
+                                           unix_addr_arg(msg, 3))),
         NET_LISTEN      => with_state_wake(caller_pid, arg(msg,0) as usize, false, ||
                                handle_listen(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize)),
         NET_ACCEPT      => handle_accept(caller_pid, arg(msg,0) as usize,
@@ -4981,7 +4986,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
         NET_CONNECT     => with_state_wake(caller_pid, arg(msg,0) as usize, false, ||
                                handle_connect(caller_pid, arg(msg,0) as usize,
                                               arg(msg,1) as usize, arg(msg,2) as usize,
-                                              host_path_arg(msg))),
+                                              unix_addr_arg(msg, 3))),
         NET_SEND if arg(msg,6) != 0 && unixdg::dg_entry(caller_pid, arg(msg,0) as usize).is_some()
                         => unixdg::handle_send(caller_pid, msg).unwrap_or_else(|| err_reply(-9)),
         NET_SENDMSG if arg(msg,6) != 0 && arg(msg,1) != 0 && unixdg::dg_entry(caller_pid, arg(msg,0) as usize).is_some()
@@ -5007,9 +5012,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
                                                 arg(msg,1) as usize, arg(msg,2) as usize),
         NET_GETPEERNAME  => handle_getpeername(caller_pid, arg(msg,0) as usize,
                                                 arg(msg,1) as usize, arg(msg,2) as usize),
-        NET_SOCKETPAIR  => handle_socketpair(caller_pid, arg(msg,0) as usize,
-                                             arg(msg,1) as usize, arg(msg,2) as usize,
-                                             arg(msg,3) as usize),
+        NET_SOCKETPAIR  => handle_socketpair(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
         NET_SETSOCKOPT  => handle_setsockopt(caller_pid, arg(msg,0) as usize,
                                              arg(msg,1) as usize, arg(msg,2) as usize,
                                              arg(msg,3) as usize, arg(msg,4) as usize),
@@ -5150,7 +5153,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
     val_reply((slot + SOCK_FD_BASE) as u64)
 }
 
-fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Option<&[u8]>) -> Message {
+fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<&UnixAddr>) -> Message {
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     if let Some(o) = nlsock::of(pid, fd) { return nlsock::bind(o, addr_ptr, addrlen); }
     if addrlen < 2 { return err_reply(-22); }
@@ -5310,13 +5313,9 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
                 return match unixdg::autobind(pid, fd) { Ok(()) => ok_reply(), Err(e) => err_reply(e) };
             }
             if addrlen < 3 || addrlen > 2 + PATH_MAX { return err_reply(-22); }
-            let path_len = addrlen - 2;
-            let path_ptr = (addr_ptr + 2) as *const u8;
-
-            // Copy sun_path out of user memory into a kernel buffer up front —
-            // no user dereference happens under any lock or inside the VFS.
-            let mut pbytes = [0u8; PATH_MAX];
-            if !ucopy_in(&mut pbytes[..path_len], path_ptr as usize) { return err_reply(-14); }
+            // Not an AF_UNIX address: EINVAL, as unix_bind answers.
+            let Some(ua) = ua.filter(|u| u.len <= PATH_MAX) else { return err_reply(-22) };
+            let (pbytes, path_len) = (ua.name, ua.len);
             let is_abstract = pbytes[0] == 0;
             let sock_id = alloc_sock_id();
             let nsid_b = sock_netns(pid, slot);
@@ -5329,7 +5328,8 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
                 let name_end = pbytes[..path_len].iter().position(|&b| b == 0).unwrap_or(path_len);
                 let name = &pbytes[..name_end];
                 if name.is_empty() { return err_reply(-22); }
-                match vfs::unix_bind_node(pid, host.unwrap_or(name), sock_id) {
+                let Some(host) = ua.host else { return err_reply(-22) };
+                match vfs::unix_bind_node(pid, host, sock_id) {
                     0   => {}
                     -17 => return err_reply(-98), // node exists → EADDRINUSE
                     e   => return make_reply(e as i64), // ENOENT/EACCES/EOPNOTSUPP/ENOSPC
@@ -5590,7 +5590,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                 new_slot
             };
 
-            if addr_ptr != 0 && addrlen_ptr != 0 {
+            if addr_ptr != 0 {
                 // Read the peer endpoint under the stack lock, write it into
                 // user memory only after that lock is gone.
                 let peer = {
@@ -5599,7 +5599,11 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         s.socket_set.get_mut::<tcp::Socket>(established).remote_endpoint())
                 };
                 if let Some(endpoint) = peer {
-                    unsafe { write_sockaddr_in(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint); }
+                    if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint) {
+                        // Linux drops the connection with the call.
+                        let _ = handle_close(pid, new_slot + SOCK_FD_BASE, false);
+                        return err_reply(-14);
+                    }
                 }
             }
 
@@ -5708,13 +5712,18 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     // AF_UNIX ("file descriptor did not correspond to a Unix socket"),
                     // so both fields must be set — previously sun_family was zeroed to
                     // AF_UNSPEC and addrlen was left untouched.
-                    put_sockaddr_unnamed(addr_ptr, addrlen_ptr, AF_UNIX as u16);
+                    let told = addr_ptr == 0 || (addrlen_ptr != 0 && put_sockaddr_unnamed(addr_ptr, addrlen_ptr, AF_UNIX as u16));
                     dbg("[NET] accept pid="); dbg_u(pid as u64);
                     dbg(" sid="); dbg_u(listen_sock_id);
                     dbg(" conn="); dbg_u(conn_idx as u64);
                     dbg(" -> fd="); dbg_u((new_slot + SOCK_FD_BASE) as u64); dbg("\r\n");
                     // Wake the connector parked in poll/connect (K2).
                     sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, conn_idx as u32));
+                    if !told {
+                        // Linux drops the connection with the call.
+                        let _ = handle_close(pid, new_slot + SOCK_FD_BASE, false);
+                        return err_reply(-14);
+                    }
                     val_reply((new_slot + SOCK_FD_BASE) as u64)
                 }
                 // shutdown(SHUT_RD) of the listener, and its backlog is empty.
@@ -6082,7 +6091,7 @@ fn nft_unorig(pid: u32, fd: usize, ep: IpEndpoint) -> IpEndpoint {
     ORIG_PEER.lock().iter().find(|x| x.0 == pid && x.1 == slot && x.3 == ep).map_or(ep, |x| x.2)
 }
 
-fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Option<&[u8]>) -> Message {
+fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<&UnixAddr>) -> Message {
     if let Some(o) = nlsock::of(pid, fd) { return nlsock::connect(o, addr_ptr, addrlen); }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     if addrlen < 2 { return err_reply(-22); }
@@ -6286,15 +6295,12 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             if let Some(r) = unixdg::disconnect(pid, fd) { return r; }
         }
         if addrlen < 3 || addrlen > 2 + PATH_MAX { return err_reply(-22); }
-        let path_len = addrlen - 2;
-        let path_ptr = (addr_ptr + 2) as *const u8;
-        let mut pbytes = [0u8; PATH_MAX];
-        if !ucopy_in(&mut pbytes[..path_len], path_ptr as usize) { return err_reply(-14); }
-        let is_abstract = pbytes[0] == 0;
+        // Not an AF_UNIX address: EINVAL, as unix_stream_connect answers.
+        let Some(ua) = ua.filter(|u| u.len <= PATH_MAX) else { return err_reply(-22) };
         if let Some(e) = unixdg::dg_entry(pid, fd) {
-            return unixdg::connect(pid, fd, &e, &pbytes, path_len, host);
+            return unixdg::connect(pid, fd, &e, ua);
         }
-        let (sock_id, tgt_ty) = match unixdg::resolve(pid, slot, &pbytes, path_len, host) {
+        let (sock_id, tgt_ty) = match unixdg::resolve(pid, slot, ua) {
             Ok(v) => v, Err(e) => return err_reply(e),
         };
         // A stream or seqpacket connect to another kind of socket (a datagram
@@ -6348,7 +6354,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         dbg(" fd="); dbg_u(fd as u64);
         dbg(" conn="); dbg_u(conn_idx as u64);
         dbg(" sid="); dbg_u(sock_id);
-        dbg(if is_abstract { " abstract\r\n" } else { " path\r\n" });
+        dbg(if ua.host.is_none() { " abstract\r\n" } else { " path\r\n" });
         // A listener parked in accept/poll now has a pending connect on its
         // address (K2 real blocking).
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, sock_id as u32));
@@ -6356,8 +6362,9 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
     }
 }
 
-fn handle_socketpair(pid: u32, domain: usize, sock_type: usize,
-                     _protocol: usize, sv_ptr: usize) -> Message {
+/// Answers both handles in one value: the first in the low half, the second
+/// in the high half.
+fn handle_socketpair(pid: u32, domain: usize, sock_type: usize) -> Message {
     if domain != AF_UNIX { return err_reply(-97); }
 
     // Both ends belong to the creating process — SO_PEERCRED on either reports it.
@@ -6376,22 +6383,24 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize,
     };
     orphans.drop_all();
 
+    // No descriptor for one of the ends: the connection goes too.
+    let free_conn = || UNIX_CONNS.lock()[conn_idx].in_use = false;
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match get_or_create(pid, &mut *tbls) {
-        Some(t) => t, None => return err_reply(-23), // ENFILE: table pool full
+        Some(t) => t, None => { drop(tbls); free_conn(); return err_reply(-23) } // ENFILE: table pool full
     };
     const SOCK_CLOEXEC: usize = 0x80000;
     const SOCK_NONBLOCK: usize = 0x800;
     let cloexec  = sock_type & SOCK_CLOEXEC != 0;
     let nonblock = sock_type & SOCK_NONBLOCK != 0;
-    let slot_a = match tbl.alloc() { Some(s) => s, None => return err_reply(-24) };
+    let slot_a = match tbl.alloc() { Some(s) => s, None => { drop(tbls); free_conn(); return err_reply(-24) } };
     tbl.socks[slot_a] = SockEntry {
         state: SockState::UnixConnected { conn_idx, is_a: true },
         in_use: true, bound_port: 0, domain: AF_UNIX as u8, sock_type: sock_type as u8,
         cloexec, nonblock, reuseaddr: false, ofd: 0, hidden: false, closing: false, connecting: false, ns: sched::ns::NsRef::get(sched::ns::netns_of(pid)),
     };
     let slot_b = match tbl.alloc() { Some(s) => s, None => {
-        tbl.socks[slot_a] = SockEntry::empty(); return err_reply(-24);
+        tbl.socks[slot_a] = SockEntry::empty(); drop(tbls); free_conn(); return err_reply(-24);
     }};
     tbl.socks[slot_b] = SockEntry {
         state: SockState::UnixConnected { conn_idx, is_a: false },
@@ -6400,15 +6409,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize,
     };
     tbl.socks[slot_a].ofd = vfs::ofd::alloc();
     drop(tbls);
-    // sv[] is written with no lock held (a fault under SOCK_TABLES would
-    // stall every socket call behind it), and fault-tolerantly.
-    let sv = [(slot_a + SOCK_FD_BASE) as u32, (slot_b + SOCK_FD_BASE) as u32];
-    if !wr_user(sv_ptr, sv) {
-        let _ = handle_close(pid, slot_a + SOCK_FD_BASE, false);
-        let _ = handle_close(pid, slot_b + SOCK_FD_BASE, false);
-        return err_reply(-14);
-    }
-    ok_reply()
+    val_reply((slot_a + SOCK_FD_BASE) as u64 | ((slot_b + SOCK_FD_BASE) as u64) << 32)
 }
 
 fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
@@ -6419,7 +6420,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         if seg != 0 && len > seg && inet_dgram(pid, fd) {
             if len > UDP_MAX_PAYLOAD && len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
             let Some(mut data) = try_zeroed_vec(len) else { return err_reply(-12) };
-            if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
+            if !dcopy_in(&mut data, buf_ptr) { return err_reply(-14); }
             return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
         }
     }
@@ -6473,21 +6474,14 @@ fn udp_send_gso(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, data: allo
 /// The UDP_SEGMENT size a sendmsg control buffer carries (cmsg SOL_UDP /
 /// UDP_SEGMENT, a u16), if any. Other control messages (IP_TOS, IP_PKTINFO)
 /// are ignored, as before.
-fn cmsg_udp_segment(ctrl_ptr: usize, ctrl_len: usize) -> Option<usize> {
+fn cmsg_udp_segment(ctrl: &[u8]) -> Option<usize> {
     const SOL_UDP: i32 = 17;
     const UDP_SEGMENT: i32 = 103;
-    let mut pos = 0usize;
-    while pos + CMSG_HDR_LEN <= ctrl_len {
-        let clen  = rd_usize(ctrl_ptr + pos).ok()?;
-        let level = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 8)?;
-        let ty    = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 12)?;
-        if clen < CMSG_HDR_LEN || pos + clen > ctrl_len { return None; }
-        if level == SOL_UDP && ty == UDP_SEGMENT && clen >= CMSG_HDR_LEN + 2 {
-            return sched::uaccess::read_user::<u16>(ctrl_ptr + pos + CMSG_HDR_LEN).map(|v| v as usize);
+    for m in msgvec::cmsgs(ctrl) {
+        let (level, ty, data) = m.ok()?;
+        if level == SOL_UDP && ty == UDP_SEGMENT && data.len() >= 2 {
+            return Some(u16::from_ne_bytes([data[0], data[1]]) as usize);
         }
-        let step = cmsg_align(clen);
-        if step == 0 { break; }
-        pos += step;
     }
     None
 }
@@ -6670,7 +6664,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                         else if len > udp_max_payload(sock_domain) { return err_reply(-90) } else { len };
                     // Not zeroed: ucopy_in fills every byte or the call fails.
                     let mut d = uninit_vec(len);
-                    if len > 0 && !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+                    if len > 0 && !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     kvec = d; &kvec[..]
                 }
             };
@@ -6859,7 +6853,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
                     let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
-                    if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+                    if !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
             };
@@ -6931,7 +6925,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
                     let Some(mut d) = try_zeroed_vec(len) else { return err_reply(-12) };
-                    if !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+                    if !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     d
                 }
             };
@@ -7227,7 +7221,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         // destination as the source address, no cmsgs (Linux ip_recv_error).
         let e = match udp_recv_err(pid, fd, !peek) { Ok(e) => e, Err(x) => return err_reply(x) };
         let n = e.payload.len().min(len);
-        if n > 0 && !ucopy_out(buf_ptr, &e.payload[..n]) { return err_reply(-14); }
+        if n > 0 && !dcopy_out(buf_ptr, &e.payload[..n]) { return err_reply(-14); }
         if addr_ptr != 0 && addrlen_ptr != 0 { sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, e.dst); }
         return val_reply((if flags & MSG_TRUNC as usize != 0 { e.payload.len() } else { n }) as u64);
     }
@@ -7265,7 +7259,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                 None => match udp_recv_k(pid, fd, len, peek, false) {
                     Ok((data, full, m)) => {
                         let n = data.len();
-                        if !ucopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
+                        if !dcopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
                         Ok((n, full, m.from))
                     }
                     Err(e) => Err(e),
@@ -7417,7 +7411,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                             // Out to the caller with the stack lock released.
                             drop(stack);
                             if pressure && n > 0 { lo_inline_finish_or_kick(inl); }
-                            if !ucopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
+                            if !dcopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
                             val_reply(n as u64)
                         }
                         Err(_) => err_reply(-104),
@@ -7437,7 +7431,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                 Ok((data, _, from_addr, _)) => {
                     let n = data.len();
                     // Out to the caller with NET_STACK released.
-                    if !ucopy_out(buf_ptr, &data) { return err_reply(-14); }
+                    if !dcopy_out(buf_ptr, &data) { return err_reply(-14); }
                     if addr_ptr != 0 && addrlen_ptr != 0 {
                         // ICMP has no port.
                         let (sa, n) = sa::encode(sock_domain, from_addr, 0, 0);
@@ -7518,8 +7512,6 @@ macro_rules! rd_or_efault {
 /// produced; a bad pointer here leaves the caller's field unwritten).
 fn wr_user<T: Copy>(p: usize, v: T) -> bool { sched::uaccess::write_user(p, v) }
 
-/// Fault-tolerant copy of a caller buffer (user, or a kernel buffer from an
-/// in-kernel caller) into `dst`; false if it could not all be read.
 /// A zero-filled buffer of `n` bytes, or None when memory cannot be had (callers answer ENOMEM).
 pub(crate) fn try_zeroed_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut v = alloc::vec::Vec::new();
@@ -7699,13 +7691,90 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     val_reply(done as u64)
 }
 
+/// Fault-tolerant copy from the caller's memory; false on a fault or when
+/// the range is not all user memory.
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {
+    sched::uaccess::user_range_ok(src, dst.len()) && dcopy_in(dst, src)
+}
+
+/// Fault-tolerant copy of `src` out to the caller's memory; false on a fault
+/// or when the range is not all user memory.
+fn ucopy_out(dst: usize, src: &[u8]) -> bool {
+    sched::uaccess::user_range_ok(dst, src.len()) && dcopy_out(dst, src)
+}
+
+/// `ucopy_in` for the data buffer of NET_SEND, which is a kernel buffer when
+/// splice/sendfile calls. The system call checked a user one. Never for a
+/// pointer read out of user memory or an address argument.
+fn dcopy_in(dst: &mut [u8], src: usize) -> bool {
     unsafe { sched::uaccess::copy_raw(dst.as_mut_ptr(), src as *const u8, dst.len()) == 0 }
 }
 
-/// Fault-tolerant copy of `src` out to a caller buffer; false on a fault.
-fn ucopy_out(dst: usize, src: &[u8]) -> bool {
+/// `dcopy_in`, the other way: the data buffer of NET_RECV.
+fn dcopy_out(dst: usize, src: &[u8]) -> bool {
     unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
+}
+
+/// An iovec array in kernel memory; the usual short one takes no heap.
+struct Iovs { few: [(usize, usize); 16], n: usize, many: alloc::vec::Vec<(usize, usize)> }
+
+impl Iovs {
+    /// One buffer the system call (or an in-kernel caller) vouches for.
+    fn one(b: (usize, usize)) -> Iovs {
+        let mut few = [(0, 0); 16];
+        few[0] = b;
+        Iovs { few, n: 1, many: alloc::vec::Vec::new() }
+    }
+}
+
+impl core::ops::Deref for Iovs {
+    type Target = [(usize, usize)];
+    fn deref(&self) -> &[(usize, usize)] {
+        if self.n <= self.few.len() { &self.few[..self.n] } else { &self.many }
+    }
+}
+
+/// A whole iovec array, read once (Linux import_iovec): EFAULT unless every
+/// buffer is user memory, EMSGSIZE for more than UIO_MAXIOV entries.
+fn read_iovs(iov_ptr: usize, iovcnt: usize) -> Result<Iovs, i32> {
+    if iovcnt > UIO_MAXIOV { return Err(-90); }
+    let mut v = Iovs { few: [(0, 0); 16], n: iovcnt, many: alloc::vec::Vec::new() };
+    if iovcnt > v.few.len() { v.many.try_reserve_exact(iovcnt).map_err(|_| -12)?; }
+    for i in 0..iovcnt {
+        let [b, l] = sched::uaccess::read_user::<[usize; 2]>(iov_ptr.wrapping_add(i * 16)).ok_or(-14)?;
+        if l > 0 && !sched::uaccess::user_range_ok(b, l) { return Err(-14); }
+        if iovcnt > v.few.len() { v.many.push((b, l)); } else { v.few[i] = (b, l); }
+    }
+    Ok(v)
+}
+
+/// The bytes of an iovec array (or of the single buffer `one`) as one record.
+/// EMSGSIZE as soon as the length so far is refused by `fits`, before memory
+/// is taken for it; ENOBUFS when there is none.
+fn gather_iovs(iov_ptr: usize, iovcnt: usize, one: Option<(usize, usize)>,
+               fits: impl Fn(usize) -> bool) -> Result<alloc::vec::Vec<u8>, i32> {
+    let iovs = match one { Some(b) => Iovs::one(b), None => read_iovs(iov_ptr, iovcnt)? };
+    let mut data = alloc::vec::Vec::new();
+    for &(base, len) in iovs.iter() {
+        let at = data.len();
+        let tot = msgvec::grow(at, len, &fits).ok_or(-90)?;
+        data.try_reserve(len).map_err(|_| -105)?;
+        data.resize(tot, 0);
+        // `read_iovs` checked the range; `one` may be a kernel buffer.
+        if len > 0 && !dcopy_in(&mut data[at..], base) { return Err(-14); }
+    }
+    Ok(data)
+}
+
+/// The control buffer of a sendmsg, copied in once: every parser below looks
+/// at the same bytes. Empty when there is none, ENOBUFS for one longer than
+/// OPTMEM_MAX.
+fn read_control(ctrl_ptr: usize, ctrl_len: usize) -> Result<alloc::vec::Vec<u8>, i32> {
+    if ctrl_ptr == 0 || ctrl_len < CMSG_HDR_LEN { return Ok(alloc::vec::Vec::new()); }
+    if ctrl_len > OPTMEM_MAX { return Err(-105); }
+    let mut c = try_zeroed_vec(ctrl_len).ok_or(-105)?;
+    if !ucopy_in(&mut c, ctrl_ptr) { return Err(-14); }
+    Ok(c)
 }
 
 /// Store an unnamed address (family only, addrlen 2). Fault-tolerant.
@@ -7713,30 +7782,19 @@ fn put_sockaddr_unnamed(addr_ptr: usize, addrlen_ptr: usize, family: u16) -> boo
     (addr_ptr == 0 || wr_user(addr_ptr, family)) && (addrlen_ptr == 0 || wr_user(addrlen_ptr, 2u32))
 }
 
-/// Parse SCM_RIGHTS control messages out of a user control buffer into
-/// `out` (int fds). Returns the fd count, or Err(errno) on a malformed cmsg
-/// (EINVAL). Non-SCM_RIGHTS cmsgs are skipped. Reads user memory directly
-/// (caller's address space is active) — no lock is held here.
-unsafe fn parse_scm_rights(ctrl_ptr: usize, ctrl_len: usize, out: &mut [i32; SCM_MAX_FD]) -> Result<usize, i32> {
-    let mut pos = 0usize;
+/// Parse the SCM_RIGHTS messages of a control buffer (`read_control`) into
+/// `out` (int fds). Returns the fd count, or Err(EINVAL) for a malformed cmsg
+/// or too many fds. Other cmsgs are skipped.
+fn parse_scm_rights(ctrl: &[u8], out: &mut [i32; SCM_MAX_FD]) -> Result<usize, i32> {
     let mut nfd = 0usize;
-    while pos + CMSG_HDR_LEN <= ctrl_len {
-        let cmsg_len   = rd_usize(ctrl_ptr + pos)?;
-        let cmsg_level = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 8).ok_or(-14)?;
-        let cmsg_type  = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 12).ok_or(-14)?;
-        if cmsg_len < CMSG_HDR_LEN || pos + cmsg_len > ctrl_len { return Err(-22); } // EINVAL
-        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
-            let data_len = cmsg_len - CMSG_HDR_LEN;
-            let count = data_len / 4;
-            for i in 0..count {
-                if nfd >= SCM_MAX_FD { return Err(-22); } // > SCM_MAX_FD → EINVAL
-                out[nfd] = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + CMSG_HDR_LEN + i * 4).ok_or(-14)?;
-                nfd += 1;
-            }
+    for m in msgvec::cmsgs(ctrl) {
+        let (level, ty, data) = m.map_err(|_| -22)?;
+        if level != SOL_SOCKET || ty != SCM_RIGHTS { continue; }
+        for f in data.chunks_exact(4) {
+            if nfd >= SCM_MAX_FD { return Err(-22); } // > SCM_MAX_FD → EINVAL
+            out[nfd] = i32::from_ne_bytes([f[0], f[1], f[2], f[3]]);
+            nfd += 1;
         }
-        let step = cmsg_align(cmsg_len);
-        if step == 0 { break; }
-        pos += step;
     }
     Ok(nfd)
 }
@@ -7746,22 +7804,16 @@ unsafe fn parse_scm_rights(ctrl_ptr: usize, ctrl_len: usize, out: &mut [i32; SCM
 /// malformed one (EINVAL), an unmapped id (EINVAL) or one the sender may not
 /// claim (EPERM): its own pid / ruid,euid,suid / rgid,egid,sgid, unless it
 /// holds CAP_SYS_ADMIN / CAP_SETUID / CAP_SETGID in its own namespace.
-fn parse_scm_creds(pid: u32, ctrl_ptr: usize, ctrl_len: usize) -> Result<Option<Ucred>, i32> {
+fn parse_scm_creds(pid: u32, ctrl: &[u8]) -> Result<Option<Ucred>, i32> {
     const CAP_SETGID: u32 = 6;
     const CAP_SETUID: u32 = 7;
     const CAP_SYS_ADMIN: u32 = 21;
-    let mut pos = 0usize;
-    while pos + CMSG_HDR_LEN <= ctrl_len {
-        let cmsg_len   = rd_usize(ctrl_ptr + pos)?;
-        let cmsg_level = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 8).ok_or(-14)?;
-        let cmsg_type  = sched::uaccess::read_user::<i32>(ctrl_ptr + pos + 12).ok_or(-14)?;
-        if cmsg_len < CMSG_HDR_LEN || pos + cmsg_len > ctrl_len { return Err(-22); }
-        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_CREDENTIALS {
-            if cmsg_len < CMSG_HDR_LEN + 12 { return Err(-22); }
-            let b = ctrl_ptr + pos + CMSG_HDR_LEN;
-            let vpid = sched::uaccess::read_user::<u32>(b).ok_or(-14)?;
-            let vuid = sched::uaccess::read_user::<u32>(b + 4).ok_or(-14)?;
-            let vgid = sched::uaccess::read_user::<u32>(b + 8).ok_or(-14)?;
+    for m in msgvec::cmsgs(ctrl) {
+        let (level, ty, d) = m.map_err(|_| -22)?;
+        if level == SOL_SOCKET && ty == SCM_CREDENTIALS {
+            if d.len() < 12 { return Err(-22); }
+            let word = |o: usize| u32::from_ne_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+            let (vpid, vuid, vgid) = (word(0), word(4), word(8));
             // Ids are in the sender's user namespace: translate to kernel ids
             // (kuids) before any permission check; an unmapped one is invalid.
             let (Some(uid), Some(gid)) = (sched::ns::to_k(0, sched::ns::current_userns(), vuid), sched::ns::to_k(1, sched::ns::current_userns(), vgid))
@@ -7780,9 +7832,6 @@ fn parse_scm_creds(pid: u32, ctrl_ptr: usize, ctrl_len: usize) -> Result<Option<
                 && !sched::caps::ns_capable(CAP_SETGID) { return Err(-1); }
             return Ok(Some(Ucred { pid: kpid, uid, gid }));
         }
-        let step = cmsg_align(cmsg_len);
-        if step == 0 { break; }
-        pos += step;
     }
     Ok(None)
 }
@@ -7859,8 +7908,10 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     };
     if ctrl_ptr != 0 && ctrl_len > 0 && !sched::uaccess::user_range_ok(ctrl_ptr, ctrl_len) { return err_reply(-14); }
 
+    let ctrl = match read_control(ctrl_ptr, ctrl_len) { Ok(c) => c, Err(e) => return err_reply(e) };
+
     if let Some(e) = unixdg::dg_entry(pid, fd) {
-        return unixdg::sendmsg(pid, fd, e, msghdr_ptr, syn.is_some(), one, iov_ptr, iovcnt, ctrl_ptr, ctrl_len, None);
+        return unixdg::sendmsg(pid, fd, e, msghdr_ptr, syn.is_some(), one, iov_ptr, iovcnt, &ctrl, None);
     }
 
     let unix_end = unix_stream_end(pid, fd);
@@ -7873,8 +7924,8 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // rides with its record (`unix_dgram_send_fds`). They used to be dropped
     // without a word.
     let dgram_end = if unix_end.is_none() && unix_dgram_connected(pid, fd) { unix_conn_end(pid, fd) } else { None };
-    if (unix_end.is_some() || dgram_end.is_some()) && ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-        match unsafe { parse_scm_rights(ctrl_ptr, ctrl_len.min(MAX_CONTROL), &mut fd_nums) } {
+    if (unix_end.is_some() || dgram_end.is_some()) && !ctrl.is_empty() {
+        match parse_scm_rights(&ctrl, &mut fd_nums) {
             Ok(n)  => nfd = n,
             Err(e) => return err_reply(e),
         }
@@ -7884,9 +7935,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // when the peer end has SO_PASSCRED.
     let mut cred: Option<Ucred> = None;
     if let Some(&(ci, ia)) = unix_end.as_ref().or(dgram_end.as_ref()) {
-        let explicit = if ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-            match parse_scm_creds(pid, ctrl_ptr, ctrl_len.min(MAX_CONTROL)) { Ok(c) => c, Err(e) => return err_reply(e) }
-        } else { None };
+        let explicit = match parse_scm_creds(pid, &ctrl) { Ok(c) => c, Err(e) => return err_reply(e) };
         cred = send_cred(pid, ci, ia, explicit);
     }
 
@@ -7899,24 +7948,13 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         let name_len = if syn.is_some() { 0 } else { match sched::uaccess::read_user::<u32>(msghdr_ptr + 8) {
             Some(v) => v as usize, None => return err_reply(-14),
         } };
-        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov  = iov_ptr + i * 16;
-            let base = rd_or_efault!(iov);
-            let len  = rd_or_efault!(iov + 8);
-            if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
-            let tot = data.len() + len;
-            if tot > UDP_MAX_PAYLOAD && tot > udp_dgram_limit(pid, fd, name_ptr, name_len) { return err_reply(-90); } // EMSGSIZE
-            let at = data.len();
-            data.resize(at + len, 0);
-            if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
-        }
+        let data = match gather_iovs(iov_ptr, iovcnt, None,
+            |t| t <= UDP_MAX_PAYLOAD || t <= udp_dgram_limit(pid, fd, name_ptr, name_len)) {
+            Ok(d) => d, Err(e) => return err_reply(e),
+        };
         let (a, l) = if name_ptr != 0 { (name_ptr, name_len) } else { (0, 0) };
         // UDP_SEGMENT: the cmsg, else the socket option.
-        let seg = if ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-            cmsg_udp_segment(ctrl_ptr, ctrl_len.min(MAX_CONTROL))
-        } else { None };
-        let seg = match seg {
+        let seg = match cmsg_udp_segment(&ctrl) {
             Some(s) => s,
             None if GSO_USED.load(Ordering::Relaxed) => fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize,
             None => 0,
@@ -7928,17 +7966,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // above. Sent one iovec at a time, a two-iovec message reached the peer
     // as two datagrams.
     if dgram_end.is_some() || (nfd == 0 && cred.is_none() && unix_dgram_connected(pid, fd)) {
-        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov  = iov_ptr + i * 16;
-            let (base, len) = match one { Some(o) => o, None => (rd_or_efault!(iov), rd_or_efault!(iov + 8)) };
-            if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
-            if data.len() + len > UNIX_DGRAM_MAX { return err_reply(-90); } // EMSGSIZE
-            let at = data.len();
-            if data.try_reserve(len).is_err() { return err_reply(-105); } // ENOBUFS
-            data.resize(at + len, 0);
-            if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
-        }
+        let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(e) => return err_reply(e) };
         if nfd == 0 && cred.is_none() { return handle_send_k(pid, fd, 0, 0, 0, 0, Some(data)); }
         let (conn_idx, is_a) = dgram_end.unwrap();
         return unix_dgram_send_fds(pid, fd, conn_idx, is_a, &data, &fd_nums[..nfd], cred);
@@ -7947,11 +7975,8 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // No ancillary fds or credentials → original plain-data fast path (also covers inet).
     if nfd == 0 && cred.is_none() {
         let mut total = 0isize;
-        for i in 0..iovcnt.min(16) {
-            let iov  = iov_ptr + i * 16;
-            let base = rd_or_efault!(iov);
-            let len  = rd_or_efault!(iov + 8);
-            if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
+        let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+        for &(base, len) in iovs.iter() {
             let n = net_val(&handle_send(pid, fd, base, len, 0, 0));
             if n < 0 { return if total > 0 { val_reply(total as u64) } else { make_reply(n as i64) }; }
             total += n;
@@ -7971,6 +7996,8 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // Have fds. Export them out of the sender's fd table (locks FD_TABLES —
     // done BEFORE taking UNIX_CONNS so the two locks are never nested here).
     let (conn_idx, is_a) = unix_end.unwrap();
+    let iovs = match one.map_or_else(|| read_iovs(iov_ptr, iovcnt), |b| Ok(Iovs::one(b))) { Ok(v) => v, Err(e) => return err_reply(e) };
+    let requested = iovs.iter().fold(0usize, |a, v| a.saturating_add(v.1));
     let mut batch: alloc::vec::Vec<XferFd> = alloc::vec::Vec::new();
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
@@ -7979,22 +8006,10 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         }
     }
 
-    // Pre-read the iov descriptors before taking the lock.
-    let mut iovs = [(0usize, 0usize); 16];
-    let n_iov = iovcnt.min(16);
-    let mut requested = 0usize;
-    for i in 0..n_iov {
-        let iov = iov_ptr + i * 16;
-        iovs[i] = match (one.map_or_else(|| rd_usize(iov), |o| Ok(o.0)), one.map_or_else(|| rd_usize(iov + 8), |o| Ok(o.1))) {
-            (Ok(b), Ok(l)) if l == 0 || sched::uaccess::user_range_ok(b, l) => (b, l),
-            _ => { for tf in batch { xfer_drop(tf); } return err_reply(-14); }
-        };
-        requested += iovs[i].1;
-    }
     // Source bytes faulted in before UNIX_CONNS is taken (see handle_send).
     {
         let mut budget = RING_MAX;
-        for &(base, len) in iovs[..n_iov].iter() {
+        for &(base, len) in iovs.iter() {
             if budget == 0 { break; }
             sched::uaccess::prefault(base, len.min(budget), true);
             budget -= len.min(budget);
@@ -8060,7 +8075,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
             return err_reply(-32); // EPIPE
         }
     };
-    let (total, fault) = if sp.n == 0 { (0, false) } else { conns.unlocked(|| sp.fill(&iovs[..n_iov])) };
+    let (total, fault) = if sp.n == 0 { (0, false) } else { conns.unlocked(|| sp.fill(&iovs)) };
     let conn = &mut conns[conn_idx];
     let seq = if is_a { conn.ring_ab.wtotal } else { conn.ring_ba.wtotal };
     if is_a { conn.ring_ab.commit_write(&sp, total) } else { conn.ring_ba.commit_write(&sp, total) }
@@ -8437,15 +8452,8 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
     // in msg_name, MSG_TRUNC when it did not fit.
     if unix_end.is_none() && inet_dgram(pid, fd) {
         let name_ptr = if syn.is_some() { 0 } else { rd_or_efault!(msghdr_ptr) };
-        let mut iovs: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let mut cap = 0usize;
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov = iov_ptr + i * 16;
-            let (b, l) = (rd_or_efault!(iov), rd_or_efault!(iov + 8));
-            if l > 0 && !sched::uaccess::user_range_ok(b, l) { return err_reply(-14); } // EFAULT: kernel iov_base
-            iovs.push((b, l));
-            cap += l;
-        }
+        let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+        let cap = iovs.iter().fold(0usize, |c, v| c.saturating_add(v.1));
         let (recv, recv6) = fd_ofd(pid, fd).map_or((0, 0), |o| { let so = sock_opts(o); (so.recv, so.recv6) });
         if flags & MSG_ERRQUEUE != 0 {
             // The socket error queue (Linux ip_recv_error / ipv6_recv_error):
@@ -8541,15 +8549,8 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
     // Read one iovec at a time, a record that exactly filled the first iovec
     // was followed by the NEXT record in the second.
     if unix_end.is_none() && unix_dgram_connected(pid, fd) {
-        let mut iovs: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let mut cap = 0usize;
-        for i in 0..iovcnt.min(UIO_MAXIOV) {
-            let iov = iov_ptr + i * 16;
-            let (b, l) = (rd_or_efault!(iov), rd_or_efault!(iov + 8));
-            if l > 0 && !sched::uaccess::user_range_ok(b, l) { return err_reply(-14); } // EFAULT: kernel iov_base
-            iovs.push((b, l));
-            cap = cap.saturating_add(l);
-        }
+        let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+        let cap = iovs.iter().fold(0usize, |c, v| c.saturating_add(v.1));
         let cap = cap.min(UNIX_DGRAM_MAX);
         let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if kbuf.try_reserve_exact(cap).is_err() { return err_reply(-105); } // ENOBUFS
@@ -8606,11 +8607,8 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
         Some(e) => e,
         None => {
             let mut total = 0isize;
-            for i in 0..iovcnt.min(16) {
-                let iov  = iov_ptr + i * 16;
-                let base = rd_or_efault!(iov);
-                let len  = rd_or_efault!(iov + 8);
-                if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); } // EFAULT: kernel iov_base
+            let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+            for &(base, len) in iovs.iter() {
                 let n = net_val(&handle_recv(pid, fd, base, len, 0, 0, flags));
                 if n < 0 { return if total > 0 { val_reply(total as u64) } else { make_reply(n as i64) }; }
                 total += n;
@@ -8625,16 +8623,8 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
         }
     };
 
-    // Pre-read iov descriptors.
-    let mut iovs = [(0usize, 0usize); 16];
-    let n_iov = iovcnt.min(16);
-    let mut requested = 0usize;
-    for i in 0..n_iov {
-        let iov = iov_ptr + i * 16;
-        iovs[i] = (rd_or_efault!(iov), rd_or_efault!(iov + 8));
-        if iovs[i].1 > 0 && !sched::uaccess::user_range_ok(iovs[i].0, iovs[i].1) { return err_reply(-14); } // EFAULT: kernel iov_base
-        requested += iovs[i].1;
-    }
+    let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+    let requested = iovs.iter().fold(0usize, |a, v| a.saturating_add(v.1));
     // Destination bytes (and the control buffer) faulted in and unshared
     // before UNIX_CONNS is taken (see handle_send). Only the bytes queued now
     // are prefaulted (a 52-page walk per call otherwise); if more arrives and
@@ -8646,7 +8636,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
     };
     let prefault_iovs = |cap: usize| {
         let mut budget = cap.min(RING_MAX);
-        for &(base, len) in iovs[..n_iov].iter() {
+        for &(base, len) in iovs.iter() {
             if budget == 0 { break; }
             sched::uaccess::prefault(base, len.min(budget), false);
             budget -= len.min(budget);
@@ -8669,7 +8659,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
         unsafe { write_msg_tail(msghdr_ptr, 0, 0); }
         return val_reply(0);
     }
-    let mut sr = unix_stream_read_locked(&mut conns, conn_idx, is_a, &iovs[..n_iov], peek, true);
+    let mut sr = unix_stream_read_locked(&mut conns, conn_idx, is_a, &iovs, peek, true);
     if sr.fault && sr.nread == 0 && queued < RING_MAX {
         // Data arrived after the queue length was sampled: fault in the full
         // window and read again.
@@ -8682,7 +8672,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
             unsafe { write_msg_tail(msghdr_ptr, 0, 0); }
             return val_reply(0);
         }
-        sr = unix_stream_read_locked(&mut conns, conn_idx, is_a, &iovs[..n_iov], peek, true);
+        sr = unix_stream_read_locked(&mut conns, conn_idx, is_a, &iovs, peek, true);
     }
     let nread = sr.nread;
     let conn = &mut conns[conn_idx];
@@ -8923,7 +8913,7 @@ fn handle_getsockname(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
     // Endpoint resolved first; user memory is written with no lock held.
     let endpoint = inet_local_endpoint(pid, fd);
     match endpoint {
-        Some(ep) => unsafe { write_sockaddr_in(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep); },
+        Some(ep) => if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep) { return err_reply(-14); },
         None => match unix_bound_name(pid, fd) {
             Some((name, len)) => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &name[..len]) {
                 return err_reply(-14);
@@ -8974,7 +8964,7 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
         ORIG_PEER.lock().iter().find(|x| x.0 == pid && x.1 == slot && x.3 == ep).map_or(ep, |x| x.2)
     });
     match endpoint {
-        Some(ep) => unsafe { write_sockaddr_in(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep); },
+        Some(ep) => if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep) { return err_reply(-14); },
         // An AF_INET socket with no peer (unconnected UDP, a listener, a
         // TCP socket never connected): ENOTCONN, as on Linux. It answered
         // success with an AF_UNSPEC address, which a caller asking "am I
