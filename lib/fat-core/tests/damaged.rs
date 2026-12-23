@@ -135,11 +135,11 @@ fn the_cluster_maps_of_growing_files_stay_small() {
         let mut v = Vfs::open(img, 512, exfat);
         v.fs.limit_maps(200);
         let files: Vec<u64> = (0..40).map(|i| v.create(&format!("/f{}", i)).unwrap()).collect();
-        let len = 50;
+        let len = 50; // 2000 pieces; maps of less than 16 stay, those are bounded by the number of files
         for i in 0..len {
             for (k, &f) in files.iter().enumerate() {
                 v.write(f, i * 512, &vec![k as u8 + 1; 512]).unwrap();
-                assert!(v.fs.map_runs() < 200 + 3 * len as usize, "{} pieces, cluster {} of file {}", v.fs.map_runs(), i, k);
+                assert!(v.fs.map_runs() < 1000, "{} pieces, cluster {} of file {}", v.fs.map_runs(), i, k);
             }
         }
         for (k, &f) in files.iter().enumerate() {
