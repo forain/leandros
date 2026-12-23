@@ -1682,13 +1682,16 @@ fn get_or_create<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcS
 // on, as on Linux. The last holder does the close.
 
 /// The calling thread holds socket `h` of the table `key` until [`unhold`].
-/// false: not open. Called with that process's fd table locked.
+/// false: not open, or no memory to note it (the call fails, the kernel does not).
+/// Called with that process's fd table locked.
 pub fn hold(key: u32, h: usize) -> bool {
     let Some(slot) = fd_to_slot(h) else { return false };
     let tbls = SOCK_TABLES.read();
     let Some(t) = tbls.iter().find(|t| t.in_use && t.pid == key) else { return false };
     if !t.socks.get(slot).map_or(false, |e| e.is_open()) { return false; }
-    t.holds.lock().push((sched::current_pid(), slot as u32));
+    let mut v = t.holds.lock();
+    if v.try_reserve(1).is_err() { return false; }
+    v.push((sched::current_pid(), slot as u32));
     true
 }
 
@@ -10276,7 +10279,7 @@ fn close_entry(key: u32, sockfd: usize, why: Close) -> (Message, Option<Closed>)
         Some(t) => t,
         None    => return (err_reply(-9), None),
     };
-    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use 
+    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use
         || (why != Close::Exit && tbl.socks[slot].closing != (why == Close::Held)) { return (err_reply(-9), None); }
     if why == Close::Fd && tbl.is_held(slot) {
         tbl.socks[slot].closing = true;
