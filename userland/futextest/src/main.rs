@@ -425,6 +425,65 @@ fn pi_dead_owner() -> bool {
     report("pi_dead_owner", ok, format!("dead tid {} lock={} again={} (want -3) word_after={:#x}", dead, r, again, after))
 }
 
+/// The owner of a PI lock ends while one thread waits for it, and another asks for
+/// the lock all the time without waiting (its deadline has passed). The lock goes
+/// to one of the two: it is never ESRCH, which is for a lock nobody waited for.
+fn pi_dead_owner_asked() -> bool {
+    static W: AtomicU32 = AtomicU32::new(0);
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let take = |ts: *const Timespec| futex(&W, FUTEX_LOCK_PI | FUTEX_PRIVATE, 0, ts, 0);
+    let release = || futex(&W, FUTEX_UNLOCK_PI | FUTEX_PRIVATE, 0, core::ptr::null(), 0);
+    let mut got = 0;
+    for round in 0..300 {
+        W.store(0, SeqCst);
+        ASKED.store(0, SeqCst);
+        STOP.store(0, SeqCst);
+        let waiter_tid = AtomicU32::new(0);
+        let (waits, lost, asked) = thread::scope(|s| {
+            let owner = s.spawn(|| {
+                let r = take(core::ptr::null());
+                // It ends with the lock when the other two are there.
+                let t0 = Instant::now();
+                let there = || ASKED.load(SeqCst) > 0 && waiter_tid.load(SeqCst) != 0 && thread_state(waiter_tid.load(SeqCst)) == 'S';
+                while !there() && t0.elapsed() < Duration::from_secs(10) { thread::yield_now(); }
+                r
+            });
+            while W.load(SeqCst) & TID_MASK == 0 { thread::yield_now(); }
+            let waiter = s.spawn(|| {
+                waiter_tid.store(gettid(), SeqCst);
+                let r = take(core::ptr::null());
+                if r == 0 { release() } else { r }
+            });
+            let asker = s.spawn(|| {
+                let past = Timespec { tv_sec: 1, tv_nsec: 0 };
+                let (mut bad, mut n) = (0, 0);
+                while STOP.load(SeqCst) == 0 {
+                    match take(&past) {
+                        0 => { n += 1; let r = release(); if r != 0 { bad = r; break; } }
+                        -110 => {}
+                        r => { bad = r; break; }
+                    }
+                    ASKED.store(1, SeqCst);
+                }
+                (bad, n)
+            });
+            let lost = owner.join().unwrap_or(-1);
+            let waits = waiter.join().unwrap_or(-1);
+            STOP.store(1, SeqCst);
+            (waits, lost, asker.join().unwrap_or((-1, 0)))
+        });
+        c.eq("the owner's lock", lost, 0);
+        c.eq("the waiter's lock", waits, 0);
+        c.eq("the asker's", asked.0, 0);
+        got += asked.1;
+        if !c.0.is_empty() { c.ok(&format!("round {}", round), false); break; }
+    }
+    println!("pi_dead_owner_asked: the asker had the lock {} times", got);
+    c.report("pi_dead_owner_asked")
+}
+
 fn pi_handoff() -> bool {
     let (ok, detail) = pi_handoff_round(50, false);
     report("pi_handoff", ok, detail)
@@ -2090,6 +2149,7 @@ fn main() {
         ("robust_pi_exit", || robust_process("robust_pi_exit", Death::ExitWhileWaited, true)),
         ("pi_handoff", pi_handoff),
         ("pi_dead_owner", pi_dead_owner),
+        ("pi_dead_owner_asked", pi_dead_owner_asked),
         ("pi_owner_killed", pi_owner_killed),
         ("pi_unlock_killed", pi_unlock_killed),
         ("requeue_pi_owner_killed", requeue_pi_owner_killed),

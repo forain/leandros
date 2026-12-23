@@ -334,6 +334,16 @@ impl FutexTable {
         }
     }
 
+    /// Free the slot that task `pid` kept on the PI lock `key` (see [`end_wait`]).
+    fn leave(&mut self, key: &FutexKey, pid: u32) {
+        let mut i = self.head[bucket(key)];
+        while i != NIL {
+            let cur = i as usize;
+            i = self.next[cur];
+            if self.slot[cur].is_some_and(|w| w.pid == pid && w.pi & PI_LOCKER != 0 && w.key == *key) { self.free(cur); }
+        }
+    }
+
     /// Record `to(recorded owner)` as the owner of the PI lock `key` for every
     /// locker that is queued on it.
     fn set_owner(&self, key: &FutexKey, to: impl Fn(u32) -> u32) {
@@ -522,7 +532,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                     Some(i) => i,
                     None    => return -11, // table full — let the caller retry
                 },
-                Extra::Owner(o) => match tbl.insert(w) {
+                Extra::Owner(o) => match { tbl.leave(&key, pid); tbl.insert(w) } {
                     Some(i) => {
                         PI_QUEUED.fetch_add(1, Ordering::SeqCst);
                         PI_OWNER[i].store(o, Ordering::Relaxed);
@@ -568,12 +578,12 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             // a signal say — we own the lock already.
             let handing = claimed && ho == 1;
             if claimed && !handing {
-                clear_slot(&mut tbl, idx, pid);
+                end_wait(&mut tbl, idx, pid, true);
                 return claimed_result(ho, pi_now);
             }
 
             if !handing && current != Some(expected) {
-                clear_slot(&mut tbl, idx, pid);
+                end_wait(&mut tbl, idx, pid, false);
                 // EFAULT for an unreadable word, else EAGAIN — value
                 // changed before we could sleep.
                 return if gone { 0 } else if current.is_none() { -14 } else { -11 };
@@ -617,7 +627,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                 && super::signal::has_deliverable_signal_locked(&rq, pid) {
                 drop(rq);
                 // Un-register: we are not going to sleep after all.
-                clear_slot(&mut tbl, idx, pid);
+                end_wait(&mut tbl, idx, pid, false);
                 // Interrupted before parking. `futex_wait_keyed` reports this
                 // as a spurious wake (every futex caller re-checks its own
                 // condition), `sys_futex` as a restartable interruption. Either
@@ -679,7 +689,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             // Woken by a FUTEX_WAKE/REQUEUE that already reset this task's
             // wait fields under RUN_QUEUE: nothing left to do there.
             if tidy && ho == 0 {
-                clear_slot(&mut tbl, idx, pid);
+                end_wait(&mut tbl, idx, pid, true);
                 crate::playstat::FWAIT_TIDY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 break (true, 0, false, pi_now);
             }
@@ -698,7 +708,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                 drop(tbl);
                 continue; // back to the switch at the top of this loop
             }
-            clear_slot(&mut tbl, idx, pid);
+            end_wait(&mut tbl, idx, pid, claimed);
             if let Some(t) = rq.find_pid_mut(pid) {
                 t.blocked_futex = 0;
                 t.poll_deadline = u64::MAX;
@@ -866,6 +876,31 @@ const PARKED: isize = isize::MIN;
 fn clear_slot(tbl: &mut FutexTable, idx: usize, pid: u32) {
     if matches!(tbl.slot[idx], Some(w) if w.pid == pid) {
         tbl.free(idx);
+    }
+}
+
+/// The wait of task `pid` in slot `idx` is over. A locker of a PI lock keeps the
+/// slot, claimed, while it looks at the word again: until it has the lock or gives
+/// up, a dead owner's lock is being passed on, and [`futex_pi_queued`] must say so.
+/// [`futex_pi_leave`] frees it, or the next wait. `claimed`: a wake ended the wait;
+/// only then does a requeued waiter go on to lock.
+fn end_wait(tbl: &mut FutexTable, idx: usize, pid: u32, claimed: bool) {
+    let Some(w) = tbl.slot[idx].as_mut().filter(|w| w.pid == pid) else { return };
+    if w.pi == PI_LOCKER || (w.pi == PI_REQUEUED && claimed && w.handoff == 0) { w.woken = true; } else { tbl.free(idx); }
+}
+
+/// The caller's FUTEX_LOCK_PI, which has waited, ends: free the slot it kept. By
+/// the task, not by the key, as the lock's mapping may have changed.
+pub fn futex_pi_leave() {
+    let pid = current_pid();
+    let mut tbl = FUTEX_TABLE.lock();
+    for k in 0..tbl.used.len() {
+        let mut bits = tbl.used[k];
+        while bits != 0 {
+            let i = k * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if tbl.slot[i].is_some_and(|w| w.pid == pid && w.pi & PI_LOCKER != 0) { tbl.free(i); }
+        }
     }
 }
 
