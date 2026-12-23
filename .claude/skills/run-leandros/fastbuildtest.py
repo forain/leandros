@@ -340,10 +340,6 @@ def main(argv):
         if r.returncode:
             return 1
         env = {"LEANDROS_KERNEL_TAG": "fastbuild-1"}
-        if full and "LEANDROS_M5_SHIP" not in os.environ:   # not the ship tree other builds write to
-            ship = os.path.join(var, ".m5-ship")
-            shutil.copytree(os.path.expanduser("~/code/leandros-artifacts/m5-session-ship"), ship, symlinks=True)
-            env["LEANDROS_M5_SHIP"] = ship
         b = Build(var, arch, full, **env)
         check("first_build", b.rc == 0)
         rules_result(rules)
