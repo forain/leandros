@@ -5030,6 +5030,45 @@ fn ring_ident(ring: usize) -> RingIdent {
     (r.fifo, r.fifo_port, (r.meta.mode, r.meta.uid, r.meta.gid))
 }
 
+/// fchmod (`Ok`) or fchown (`Err`, `u32::MAX` leaves the owner or the group) of the open pipe or FIFO `ring`. A FIFO's inode is
+/// changed, whatever name it has now; a pipe, or a FIFO that is gone from its file system, has its owner and mode in the ring.
+fn ring_change(pid: u32, ring: usize, to: Result<u32, (u32, u32)>) -> Message {
+    let (fifo, port, _) = ring_ident(ring);
+    let cred = cred_of(pid);
+    if fifo != 0 {
+        let id = fifo & !(1 << 63);
+        let done = if port == TMPFS_SB {
+            let mut tmp = TMP_FILES.lock();
+            let i = tmp.iter().position(|e| e.in_use() && e.is_fifo && e.serial == id);
+            i.map(|i| {
+                let r = match to { Ok(mode) => tmp_chmod(&mut tmp, i, &cred, mode), Err((u, g)) => apply_chown(&mut tmp, i, &cred, u, g) };
+                (reply_val(&r), Some(tmp_meta(&tmp[i])))
+            })
+        } else {
+            fscore::serve::get(port).and_then(|sv| Some((sv.fifo_change(&FSCORE_HOST, id, pid, to)?, sv.fifo_meta(&FSCORE_HOST, id))))
+        };
+        if let Some((r, now)) = done {
+            if let Some(now) = now { PIPE_RINGS.lock()[ring].meta = now; }
+            return make_reply(r);
+        }
+    }
+    let mut rings = PIPE_RINGS.lock();
+    let m = &mut rings[ring].meta;
+    match to {
+        Ok(mode) => {
+            if cred.euid != m.uid && !cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid) { return err_reply(-1); } // EPERM
+            m.mode = m.mode & !0o7777 | xattr::chmod_filter_mode_c(&cred, m, mode) as u16 & 0o7777;
+        }
+        Err((uid, gid)) => {
+            if !chown_ok(&cred, m.uid, m.gid, uid, gid) { return err_reply(-1); } // EPERM
+            if uid != u32::MAX { m.uid = uid; }
+            if gid != u32::MAX { m.gid = gid; }
+            m.mode &= if m.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+        }
+    }
+    ok_reply()
+}
+
 /// May `pid` open the pipe or FIFO `who` with the rights `want`? A FIFO is asked by its inode, with the mode and ACL it has now.
 fn ring_may(pid: u32, who: &RingIdent, want: u8) -> bool {
     let (fifo, port, (mode, uid, gid)) = *who;
@@ -5738,6 +5777,29 @@ const O_NOATIME: u32 = 0o1000000;
 /// May `cred` open the file `m` with O_NOATIME, or set that later: its owner, or CAP_FOWNER over it.
 fn noatime_ok(cred: &xattr::Cred, m: &xattr::FileMeta) -> bool {
     cred.euid == m.uid || cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid)
+}
+
+/// `r`, the answer to the open of `path_ptr` with `flags`, or EPERM and nothing open: O_NOATIME asks for the owner of the files that
+/// the VFS serves itself (/proc, /sys, /dev, pipes), too. An open on tmpfs or on a mounted file system has asked already.
+fn noatime_opened(pid: u32, owner: u32, path_ptr: usize, flags: u32, r: Message) -> Message {
+    let fd = reply_val(&r);
+    if fd < 0 || flags & (O_NOATIME | O_PATH) != O_NOATIME { return r; }
+    let kind = match vfs_get_node_kind(owner, fd as usize) {
+        None | Some(VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. }) => return r,
+        Some(k) => k,
+    };
+    let (uid, gid) = match kind {
+        VnodeKind::Pipe { ring, .. } => match ring_ident(ring) { (0, _, (_, u, g)) => (u, g), _ => return r },
+        _ => {
+            let mut st = [0u64; 18];
+            let at = st.as_mut_ptr() as usize;
+            // Of the path, which has the owner of every device node.
+            if reply_val(&handle_stat(path_ptr, at)) < 0 { (0, 0) } else { read_stat_owner(at) }
+        }
+    };
+    if noatime_ok(&cred_of(pid), &xattr::FileMeta { mode: 0, uid, gid }) { return r; }
+    handle_close(owner, fd as usize, true);
+    err_reply(-1) // EPERM
 }
 
 #[derive(Clone, Copy)]
@@ -8655,7 +8717,8 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             // later fchmod/fchown/futimens can answer EROFS on a read-only one.
             let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
             let mut on = OpenMnt { cx, path_ptr: arg(msg,0) as usize, reopened: None, mode: 0 };
-            handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut on)
+            let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut on);
+            noatime_opened(caller_pid, open_table(caller_pid), arg(msg,0) as usize, arg(msg,1) as u32, r)
         }
         VFS_READ         => handle_read(caller_pid, arg(msg,0) as usize,
                                          arg(msg,1) as usize, arg(msg,2) as usize, None, h),
@@ -20589,6 +20652,18 @@ fn handle_rmdir(pid: u32, path_ptr: usize) -> Message {
 // have no mount port and no per-file storage, so they remain EROFS/EPERM
 // rather than the previous silent no-op.
 
+/// chmod of the tmpfs inode `owner` by `cred`.
+fn tmp_chmod(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred, mode: u32) -> Message {
+    let om = tmp_meta(&tmp[owner]);
+    if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
+    let mode = xattr::chmod_filter_mode_c(cred, &om, mode);
+    if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
+    if let Err(e) = tmp_acl_chmod_sync(tmp, owner, mode) { return err_reply(e); }
+    tmp[owner].mode = mode & 0o7777;
+    tmp_touch_ctime(&mut tmp[owner]);
+    ok_reply()
+}
+
 /// `follow` is false for the `AT_SYMLINK_NOFOLLOW` form. The tmpfs branch needs
 /// no special handling — `path_args` has already resolved (or deliberately not
 /// resolved) the path by the time we get here — but the mounted branch must
@@ -20614,13 +20689,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool, seen: &SetAt
                 let owner = tmp_owner(&tmp, idx);
                 let om = tmp_meta(&tmp[owner]);
                 if !as_seen(seen, &om) { return err_reply(-11); }
-                if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
-                let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
-                if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
-                if let Err(e) = tmp_acl_chmod_sync(&mut tmp, owner, mode) { return err_reply(e); }
-                tmp[owner].mode = mode & 0o7777;
-                tmp_touch_ctime(&mut tmp[owner]);
-                ok_reply()
+                tmp_chmod(&mut tmp, owner, &cred, mode)
             }
             None => err_reply(-2), // ENOENT
         };
@@ -20777,14 +20846,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let owner = tmp_owner(&tmp, idx);
-            let om = tmp_meta(&tmp[owner]);
-            if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
-            let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
-            if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
-            if let Err(e) = tmp_acl_chmod_sync(&mut tmp, owner, mode) { return err_reply(e); }
-            tmp[owner].mode = mode & 0o7777;
-            tmp_touch_ctime(&mut tmp[owner]);
-            ok_reply()
+            tmp_chmod(&mut tmp, owner, &cred, mode)
         }
         VnodeKind::MountedFile { port, file_id } => {
             let mut proxy = Message::empty();
@@ -20796,20 +20858,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
             pts_chmod(pid, pair as usize, mode)
         }
-        // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
-        VnodeKind::Pipe { ring, .. } => {
-            match fifo_ring_path(ring) {
-                Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true, &SetAttr::default()),
-                None => {
-                    let cred = cred_of(pid);
-                    let mut rings = PIPE_RINGS.lock();
-                    let m = &mut rings[ring].meta;
-                    if cred.euid != m.uid && !cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid) { return err_reply(-1); } // EPERM
-                    m.mode = xattr::chmod_filter_mode_c(&cred, m, mode) as u16 & 0o7777;
-                    ok_reply()
-                }
-            }
-        }
+        VnodeKind::Pipe { ring, .. } => ring_change(pid, ring, Ok(mode)),
         _ => err_reply(-1), // EPERM — devices/RAMFS have fixed, root-owned modes
     }
 }
@@ -20882,16 +20931,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             pts_chown(pid, pair as usize, uid, gid)
         }
         // A pipe can be given to another user, who may then open it again through /proc/self/fd.
-        VnodeKind::Pipe { ring, .. } if fifo_ring_path(ring).is_none() => {
-            let cred = cred_of(pid);
-            let mut rings = PIPE_RINGS.lock();
-            let m = &mut rings[ring].meta;
-            if !chown_ok(&cred, m.uid, m.gid, uid, gid) { return err_reply(-1); } // EPERM
-            if uid != u32::MAX { m.uid = uid; }
-            if gid != u32::MAX { m.gid = gid; }
-            m.mode &= if m.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
-            ok_reply()
-        }
+        VnodeKind::Pipe { ring, .. } => ring_change(pid, ring, Err((uid, gid))),
         _ => err_reply(-1),
     }
 }
@@ -23192,7 +23232,7 @@ pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
     fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
-    fn task_alive(&self, tid: u32) -> bool { sched::futex_task_exists(tid) }
+    fn task_alive(&self, tid: u32) -> bool { sched::futex_owner_alive(tid) }
     fn fifo_busy(&self, port: u32, payload: u64) -> bool {
         let key = payload | (1u64 << 63);
         PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))

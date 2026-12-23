@@ -197,3 +197,22 @@ fn a_mounted_on_name_is_busy() {
     assert_eq!(t.op(VFS_RENAME, &["/l/m", "/l/x"], &[0]), 0);
     assert_eq!(t.op(VFS_UNLINK, &["/l/f"], &[]), 0);
 }
+
+/// A file made under the name of one that is just being unlinked stays findable: the unlink drops the new name from the
+/// cache with the old one, and must not note it as missing.
+#[test]
+fn a_name_made_again_during_its_unlink_is_found() {
+    let t = Arc::new(T::new());
+    let make = |t: &T| t.op(VFS_OPEN, &["/r"], &[0o100 | 2, 0o644]);
+    // (closed: an open file outlives its name)
+    assert_eq!(t.op(VFS_CLOSE, &[], &[make(&t) as u64]), 0);
+    let old = t.fs.lookup(t.fs.root(), b"r", &Cx::root()).unwrap().ino;
+    let t2 = t.clone();
+    // Without its cached attributes the old name leads nowhere, and the open makes a new file.
+    *t.fs.after_unlink.lock() = Some(Arc::new(move |_| { t2.sv.drop_inode(old.0); assert!(make(&t2) >= 0) }));
+    assert_eq!(t.op(VFS_UNLINK, &["/r"], &[]), 0);
+    *t.fs.after_unlink.lock() = None;
+    let new = t.fs.lookup(t.fs.root(), b"r", &Cx::root()).unwrap().ino;
+    assert_ne!(new, old);
+    for _ in 0..3 { assert_eq!(t.stat("/r").map(|a| a.nlink), Ok(1), "the new file is not found"); }
+}

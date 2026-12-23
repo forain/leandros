@@ -21,7 +21,9 @@ FIFO (`servers/vfs`: `fifo_open`, one pipe ring per live object, shared by all o
   plain `O_RDONLY` descriptor of the same ring cannot write: EBADF) and owns a writer reference released when it
   closes. It polls `POLLOUT`.
 - An open through `/proc/<pid>/fd/N` asks the inode for the access that is wanted, whichever end the descriptor has: a FIFO
-  by its mode and ACL of now, a pipe by its own owner and mode (its creator, 0600; `fchown` and `fchmod` change them).
+  by its mode and ACL of now, a pipe by its own owner and mode (its creator, 0600).
+- `fchmod` and `fchown`, and `chmod` and `chown` of `/proc/self/fd/N` or `/dev/stdout`, change that inode: a FIFO's by its
+  identity, not by the name it was opened with, and a pipe's own owner and mode.
 - `O_PATH` is a path handle: it never registers an end and never blocks (f2fs does not answer `FIFO_BASE` for it).
 - `chdir`/`truncate` of a FIFO are `ENOTDIR`/`EINVAL` (stat first, never open).
 - A blocking open registers its end first (so the opposite non-blocking open succeeds) and returns the wait token

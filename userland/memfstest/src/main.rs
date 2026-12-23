@@ -461,6 +461,25 @@ unsafe fn tmpfile_link() {
     if g >= 0 { closef(g); }
     closef(fd);
     unlinkp(b"/tmp/memfsmnt/linked\0");
+    // With O_EXCL the file never gets a name, whichever way it is asked for; it can still be opened again.
+    let fd = syscall4(OPENAT, AT_FDCWD, b"/tmp/memfsmnt\0".as_ptr() as usize, O_TMPFILE | O_EXCL | O_RDWR, 0o600);
+    verdict(b"o_tmpfile_excl_open", fd >= 0 && pwr(fd, b"tmpfiledata", 0) == 11);
+    if fd < 0 { return; }
+    let mut pb = [0u8; 40];
+    pb[..pre.len()].copy_from_slice(pre);
+    let mut i = 8; let mut v = fd as u32;
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    pb[pre.len()..pre.len() + 8 - i].copy_from_slice(&t[i..]);
+    const GONE: isize = -2; // ENOENT
+    let name = b"/tmp/memfsmnt/excl\0";
+    let link = |dfd: usize, from: *const u8, fl: usize| syscall5(LINKAT, dfd, from as usize, AT_FDCWD, name.as_ptr() as usize, fl);
+    let (r1, r2) = (link(AT_FDCWD, pb.as_ptr(), 0x400), link(fd as usize, b"\0".as_ptr(), 0x1000));
+    if r1 != GONE || r2 != GONE { note(b"proc_rc", r1 as i64); note(b"empty_rc", r2 as i64); }
+    verdict(b"o_tmpfile_excl_linkat_enoent", r1 == GONE && r2 == GONE && stat(name).is_none());
+    let g = openp(&pb, O_RDONLY, 0);
+    verdict(b"o_tmpfile_excl_reopen", g >= 0 && prd(g, &mut b, 0) == 11 && &b == b"tmpfiledata" && link(g as usize, b"\0".as_ptr(), 0x1000) == GONE);
+    closef(g);
+    closef(fd);
 }
 
 /// "<pre><n>\0".

@@ -111,7 +111,8 @@ pub trait Host: Sync {
     /// `old` was renamed to `new` in the mount at `port` (`exchange`: and `new` to `old`): `inos` (0: none) are what moved, a device
     /// or a directory at least.
     fn dev_renamed(&self, _port: u32, _inos: [u64; 2], _old: &[u8], _new: &[u8], _exchange: bool) {}
-    /// The calling task (thread) and whether a task still exists: pending FIFO ids of an exited opener are dropped.
+    /// The calling task (thread), and whether a task still runs (a zombie does not): what an exited one left is dropped, a pending
+    /// FIFO id or a hold on the names of a sticky directory.
     fn cur_tid(&self) -> u32 { 0 }
     fn task_alive(&self, _tid: u32) -> bool { true }
     /// Copy `n` bytes of user memory at `src`.
@@ -468,9 +469,26 @@ impl NameLock {
     fn lock(&self) -> bool { while self.l.swap(true, SeqCst) { core::hint::spin_loop(); } true }
     fn unlock(&self) { self.l.store(false, SeqCst) }
 }
+/// On a REMOTE mount: (directory, thread) pairs. A thread that waits for its server can be killed at any time and gives nothing
+/// back then, so an entry counts only while its thread exists.
+type FarNames = Mutex<Vec<(u64, u32)>>;
+/// Wait a moment for another thread; false: the caller was killed.
+#[cfg(feature = "kstore")]
+fn moment() -> bool {
+    if sched::signal::fatal_signal_pending() { return false; }
+    sched::kthread::msleep(1);
+    true
+}
+#[cfg(not(feature = "kstore"))]
+fn moment() -> bool { core::hint::spin_loop(); true }
 /// The locks of up to two directories, see [`Serve::hold_names`].
-struct NameHold<'a>([Option<&'a NameLock>; 2]);
-impl Drop for NameHold<'_> { fn drop(&mut self) { for l in self.0.iter().rev().flatten() { l.unlock(); } } }
+struct NameHold<'a> { near: [Option<&'a NameLock>; 2], far: Option<(&'a FarNames, u32)> }
+impl Drop for NameHold<'_> {
+    fn drop(&mut self) {
+        for l in self.near.iter().rev().flatten() { l.unlock(); }
+        if let Some((t, me)) = self.far { t.lock().retain(|e| e.1 != me); }
+    }
+}
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32,
     by: By }
@@ -494,9 +512,10 @@ impl Drop for By { fn drop(&mut self) { if self.held { sched::ns::put_raw(self.n
 /// The owner of the inode, or CAP_FOWNER over it: who may read without a trace (O_NOATIME, Linux `inode_owner_or_capable`).
 fn owns(c: &xattr::Cred, v: &IView) -> bool { c.euid == v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, v.attr.uid, v.attr.gid) }
 
-/// Is `path` what `open_tmpfile` put down for the unnamed inode `ino`, `<dir>/#tmpfile:<ino>`?
+/// Is `path` what `open_tmpfile` put down for the unnamed inode `ino`, `<dir>/#tmpfile:<ino>` (with an "x" after it: never to be named)?
 fn unnamed_path(ino: u64, path: &[u8]) -> bool {
     path.rsplit(|&b| b == b'/').next().and_then(|n| n.strip_prefix(b"#tmpfile:".as_slice()))
+        .map(|n| n.strip_suffix(mutate::TMPFILE_EXCL).unwrap_or(n))
         .and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<u64>().ok()) == Some(ino)
 }
 
@@ -550,6 +569,7 @@ pub struct Serve {
     walk_memo: Mutex<Vec<WMemo>>,
     /// See [`Serve::hold_names`].
     names: [NameLock; NAME_LOCKS],
+    far_names: FarNames,
     ns_gen: AtomicU64,
     /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
     /// outside state (/proc owners follow task credentials) drops its cached entries when that state moves.
@@ -827,7 +847,7 @@ impl Serve {
         let sv = Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), mnt_flags: core::sync::atomic::AtomicU8::new(0), untrusted: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
             files: Files::new(paths), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
@@ -1171,17 +1191,41 @@ impl Serve {
     /// Keep the names in the sticky ones of directories `a` and `b` on their inodes until the guard goes, from the lookup that
     /// the sticky rule is asked for to the removal, which goes by name. A name gets another inode only after it was removed or
     /// replaced, so unlink, rmdir and rename take this and a create need not. Two locks are taken in the order of the array.
-    /// Not on a REMOTE mount: the holder of a lock cannot be killed, and the wait for its server may never end.
-    fn hold_names(&self, a: &Node, b: &Node) -> Result<NameHold<'_>, Wr> {
-        let mut h = NameHold([None, None]);
-        if self.info.features.has(FsFeatures::REMOTE) { return Ok(h); }
+    /// On a REMOTE mount the wait for the server may never end, and the holder of a sleeping lock cannot be killed: there the
+    /// thread is put down in `far_names`, both directories at once.
+    fn hold_names(&self, host: &dyn Host, a: &Node, b: &Node) -> Result<NameHold<'_>, Wr> {
+        let mut h = NameHold { near: [None, None], far: None };
+        if self.info.features.has(FsFeatures::REMOTE) {
+            let sticky = |n: &Node| (n.v.attr.mode & 0o1000 != 0).then_some(n.ino);
+            let (x, y) = (sticky(a), sticky(b).filter(|i| sticky(a) != Some(*i)));
+            if x.is_none() && y.is_none() { return Ok(h); }
+            let me = host.cur_tid();
+            loop {
+                let other = {
+                    let mut t = self.far_names.lock();
+                    let other = t.iter().find(|e| Some(e.0) == x || Some(e.0) == y).map(|e| e.1);
+                    if other.is_none() {
+                        t.try_reserve(2).map_err(|_| Wr::E(ENOMEM))?;
+                        t.extend(x.into_iter().chain(y).map(|i| (i, me)));
+                        h.far = Some((&self.far_names, me));
+                        return Ok(h);
+                    }
+                    other
+                };
+                // Asked without the lock: it takes the scheduler's.
+                match other {
+                    Some(o) if !host.task_alive(o) => self.far_names.lock().retain(|e| e.1 != o),
+                    _ => if !moment() { return Err(Wr::E(Errno(4))); }, // EINTR
+                }
+            }
+        }
         let at = |n: &Node| (n.v.attr.mode & 0o1000 != 0).then_some(n.ino as usize % NAME_LOCKS);
         let (x, y) = (at(a), at(b));
         let (first, second) = if x <= y { (x, y) } else { (y, x) };
         for (i, k) in [first, second.filter(|_| x != y)].into_iter().enumerate() {
             let Some(k) = k else { continue };
             if !self.names[k].lock() { return Err(Wr::E(Errno(4))); } // EINTR; `h` gives back the first
-            h.0[i] = Some(&self.names[k]);
+            h.near[i] = Some(&self.names[k]);
         }
         Ok(h)
     }
@@ -1255,6 +1299,16 @@ impl Serve {
         self.names_change(|| self.dput_gone(host, dir, name, (seq0, self.made[fnv(dir, name) % GSH].load(SeqCst)), TTL_FOREVER, self.epoch()));
     }
 
+    /// Test hooks: the last step of a create's seed (after its first check), and unlink's negative dentry with what `gone_tk` read
+    /// before the filesystem call.
+    #[doc(hidden)] pub fn __test_seed_last(&self, dir: u64, name: &[u8], ent: &Entry, expected: u64) {
+        self.dput_if(dir, name, (ent.ino.0, ent.attr.gen), false, TTL_FOREVER, self.epoch(), Some((expected, 0, false, fillg())));
+    }
+    #[doc(hidden)] pub fn __test_gone_tk(&self, dir: u64, name: &[u8]) -> (u64, u64) { self.gone_tk(dir, name) }
+    #[doc(hidden)] pub fn __test_unlink_neg_at(&self, host: &dyn Host, dir: u64, name: &[u8], was: (u64, u64)) {
+        self.names_change(|| self.dput_gone(host, dir, name, was, TTL_FOREVER, self.epoch()));
+    }
+
     /// What this CPU's cache says about `(dir, name)`: a node, ENOENT, or nothing.
     #[inline]
     fn lc_child(&self, dir: u64, name: &[u8]) -> Option<R<Node>> {
@@ -1304,7 +1358,7 @@ impl Serve {
         }
         self.stats.bump(Stat::DMiss);
         let (seq, sh) = (self.seed_tk(dir, name), fillg());
-        let ep = self.epoch();
+        let (ep, made) = (self.epoch(), self.made_tk(dir, name));
         match self.fs.lookup2(Ino(dir), name, cx) {
             Ok(Lookup::Pos(ent)) => {
                 let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
@@ -1312,7 +1366,7 @@ impl Serve {
                 Ok(Node { ino: ent.ino.0, v })
             }
             Ok(Lookup::Neg(t)) => {
-                self.dput_if(dir, name, (0, 0), true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)));
+                self.dput_x(dir, name, (0, 0), true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)), Some(made));
                 Err(ENOENT)
             }
             Err(e) => Err(e),
@@ -1940,6 +1994,8 @@ impl Serve {
     #[inline] pub fn seed_tk(&self, dir: u64, name: &[u8]) -> u64 {
         if fillg() { self.ngen[fnv(dir, name) % GSH].load(SeqCst) } else { self.inval_seq.load(SeqCst) }
     }
+    /// What `made` of the name reads: for the negative dentry of a thread that asks the filesystem next.
+    #[inline] pub(crate) fn made_tk(&self, dir: u64, name: &[u8]) -> u64 { self.made[fnv(dir, name) % GSH].load(SeqCst) }
     /// What the token must read at the mutator's seed: `glob` is the number of mount-wide bumps its own invalidations
     /// make (create 1: the parent's `drop_inode`; unlink 3), `shard` the bumps of the name's own shard (only
     /// `inval_entry`/`retire_entry` move it: unlink 2).

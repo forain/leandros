@@ -4,6 +4,8 @@
 use super::*;
 
 const O_ACCMODE_: u64 = 3;
+/// End of the path of an unnamed file opened with O_EXCL: `linkat` must not name it.
+pub(super) const TMPFILE_EXCL: &[u8] = b"x";
 const NOW: i64 = (1 << 30) - 1;
 const OMIT: i64 = (1 << 30) - 2;
 
@@ -117,7 +119,7 @@ impl Serve {
             if bad { return Err(EPERM); }
         }
         // The file capabilities go whoever writes (Linux `security_inode_killpriv`), the set-id bits unless with CAP_FSETID.
-        if v.attr.kind() == S_IFREG { self.drop_caps(ino)?; }
+        if v.attr.kind() == S_IFREG { self.drop_caps(ino, &SetAttr::default())?; }
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }
         let kcx = Cx { _rsvd: cx._rsvd | crate::types::CX_KILLPRIV, ..*cx };
@@ -128,12 +130,13 @@ impl Serve {
     /// Remove the file capabilities of `ino`, which the caller holds (an open file, or `pin`): the one rule for a write, a
     /// truncate and a change of owner on every filesystem with trait mutations. An inode seen without any is remembered, so
     /// that the next write does not ask the filesystem (Linux S_NOSEC); not on a remote one, whose server changes them unseen.
-    fn drop_caps(&self, ino: u64) -> R<()> {
+    /// `seen`: only while the inode is as in that (`SetAttr::if_same`), else EAGAIN.
+    fn drop_caps(&self, ino: u64, seen: &SetAttr) -> R<()> {
         if self.nocap.has(ino) { return Ok(()); }
         let g = self.nocap.gen(ino);
         match self.fs.xattr_get(Ino(ino), XattrNs::Security, b"capability", &mut Vec::new()) {
             Ok(_) => {
-                let r = self.fs.xattr_remove(Ino(ino), XattrNs::Security, b"capability");
+                let r = self.fs.xattr_change(Ino(ino), XattrNs::Security, b"capability", None, 0, seen);
                 self.drop_inode(ino);
                 match r { Err(e) if e != ENODATA => Err(e), _ => Ok(()) }
             }
@@ -214,10 +217,70 @@ impl Serve {
         }
     }
 
+    /// The file handle of an open-descriptor argument (not of a path, `pth`).
+    fn fh_arg(&self, msg: &Message, pth: bool) -> Option<Fh> { if pth { None } else { self.file_info(arg(msg, 0)).map(|t| t.2) } }
+    fn chmod_node(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, mode: u32, c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
+        self.owner_or_root(c, n)?;
+        // S_ISGID needs membership of the file's group (or CAP_FSETID).
+        let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), mode & 0o7777);
+        self.setattr_node_fh(host, n, fh, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
+    }
+    /// `u32::MAX` leaves the owner or the group.
+    fn chown_node(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, (u, g): (u32, u32), c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
+        let mut m = 0;
+        if u != u32::MAX { m |= sa::UID; }
+        if g != u32::MAX { m |= sa::GID; }
+        if m != 0 && !self.noperm && !c.cap_inode(xattr::CAP_CHOWN, n.v.attr.uid, n.v.attr.gid) {
+            let uid_ok = u == u32::MAX || u == n.v.attr.uid;
+            let gid_ok = g == u32::MAX || c.in_group(g) || g == n.v.attr.gid;
+            if !(c.euid == n.v.attr.uid && uid_ok && gid_ok) { return Err(Wr::E(EPERM)); }
+        }
+        // chown drops S_ISUID, and S_ISGID when group-executable (Linux chown_common), on non-directories. One that names
+        // no owner and no group too, for those who may change the mode; anyone else gets EPERM when there are such bits.
+        let mut mode = 0;
+        let mut kcx = *cx;
+        if !n.v.attr.is_dir() {
+            let cur = n.v.attr.mode & 0o7777;
+            let mut k = cur & 0o4000;
+            if cur & 0o2010 == 0o2010 { k |= 0o2000; }
+            if m == 0 {
+                let r = self.owner_or_root(c, n);
+                if r.is_err() { return if k != 0 { r.map(|_| 0) } else { Ok(0) }; }
+                if n.v.attr.attributes & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 { return if k != 0 { Err(Wr::E(EPERM)) } else { Ok(0) }; }
+                // (only the bits, from the mode the file has by then)
+                kcx._rsvd |= crate::types::CX_KILLPRIV;
+            }
+            if k != 0 { m |= sa::MODE; mode = cur & !k; }
+            // The file capabilities go too, and first: a failure in between leaves the old owner without them, never
+            // the new one with them (Linux `notify_change`).
+            if !self.nocap.has(n.ino) {
+                let _pin = self.pin(n)?;
+                self.drop_caps(n.ino, &self.checked(SetAttr::default(), &n.v))?;
+            }
+        }
+        if m == 0 { return Ok(0); }
+        self.setattr_node_fh(host, n, fh, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), &kcx)
+    }
+    /// fchmod (`Ok`) or fchown (`Err`) by `pid` of the FIFO whose open was answered with `payload`. None: the inode is gone.
+    pub fn fifo_change(&self, host: &dyn Host, payload: u64, pid: u32, to: Result<u32, (u32, u32)>) -> Option<i64> {
+        self.fifo_node(host, payload)?;
+        let Some(_ch) = self.changing() else { return Some(EROFS.neg()) };
+        let c = host.cred(pid);
+        let cx = super::mkcx(pid, &c);
+        Some(match self.retry_same(&SetAttr::default(), || {
+            let n = self.fifo_node(host, payload).ok_or(Wr::E(ESTALE))?;
+            match to { Ok(mode) => self.chmod_node(host, &n, None, mode, &c, &cx), Err(own) => self.chown_node(host, &n, None, own, &c, &cx) }
+        }) {
+            Ok(v) => v,
+            Err(Wr::E(e)) if e == ESTALE => return None, // gone meanwhile
+            Err(Wr::E(e)) => e.neg(),
+            Err(Wr::Redirect) => EIO.neg(),
+        })
+    }
+
     /// `setattr_node` for a path (`pth`) or open-descriptor argument: the descriptor's handle goes along (FUSE FATTR_FH).
     fn setattr_node_arg(&self, host: &dyn Host, msg: &Message, pth: bool, n: &Node, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
-        let fh = if pth { None } else { self.file_info(arg(msg, 0)).map(|t| t.2) };
-        self.setattr_node_fh(host, n, fh, sa, cx)
+        self.setattr_node_fh(host, n, self.fh_arg(msg, pth), sa, cx)
     }
     fn setattr_node_fh(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
         let _ = host;
@@ -368,6 +431,7 @@ impl Serve {
                 };
                 // An unnamed file is reached in this way only: whoever knows what its descriptor reports as path has no right to it by that.
                 let tmpf = held.clone().filter(|(ino, p)| unnamed_path(*ino, p));
+                let excl = tmpf.as_ref().is_some_and(|(_, p)| p.ends_with(TMPFILE_EXCL));
                 let src = match &held {
                     Some((ino, _)) => {
                         let ino = *ino;
@@ -386,6 +450,8 @@ impl Serve {
                 // permission checks the caller is taken to be allowed to open the source read-write.
                 let rw = self.noperm || (Self::may(c, &src.v, xattr::MAY_READ) && Self::may(c, &src.v, xattr::MAY_WRITE));
                 if xattr::hardlink_denied_c(&fm(&src.v), c, rw) { return Err(Wr::E(EPERM)); }
+                // Opened with O_TMPFILE|O_EXCL: the file never gets a name.
+                if excl { return Err(Wr::E(ENOENT)); }
                 let (sq, _, ep) = self.seed_pre(p.ino, &name);
                 let (g0, gs) = (self.ig_now(p.ino), self.ig_now(src.ino));
                 let pin = (self.pin(&src)?, self.pin(&p)?);
@@ -407,7 +473,7 @@ impl Serve {
                 let full = host.cstr(a(0));
                 let w = self.parent_walk(host, full, c, cx, false)?;
                 let Pw { p, name, trailing, .. } = &w;
-                let _names = self.hold_names(p, p)?;
+                let _names = self.hold_names(host, p, p)?;
                 // Look the name up (needs search permission on the parent) before the write check:
                 // a missing name is ENOENT even in a directory the caller cannot modify.
                 if !self.mayf(c, &p.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
@@ -450,7 +516,7 @@ impl Serve {
                 let ow = self.parent_walk_x(host, of, c, cx, false, true)?;
                 let nw = self.parent_walk_x(host, nf, c, cx, false, true)?;
                 let (op, on, np, nn) = (&ow.p, &ow.name, &nw.p, &nw.name);
-                let _names = self.hold_names(op, np)?;
+                let _names = self.hold_names(host, op, np)?;
                 if !self.mayf(c, &op.v, xattr::MAY_EXEC) || !self.mayf(c, &np.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
                 let src = self.lookup_child(host, op.ino, on, cx)?;
                 let dst = match self.lookup_child(host, np.ino, nn, cx) {
@@ -522,48 +588,12 @@ impl Serve {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHMOD, msg.tag == VFS_CHMOD)?;
                 if msg.tag != VFS_FCHMOD { Self::as_seen(msg, &n)?; }
                 if msg.tag == VFS_LCHMOD && n.v.attr.kind() == S_IFLNK { return Err(Wr::E(EOPNOTSUPP)); }
-                self.owner_or_root(c, &n)?;
-                // S_ISGID needs membership of the file's group (or CAP_FSETID).
-                let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), a(1) as u32 & 0o7777);
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
+                self.chmod_node(host, &n, self.fh_arg(msg, msg.tag != VFS_FCHMOD), a(1) as u32, c, cx)
             }),
             VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHOWN, msg.tag == VFS_CHOWN)?;
                 if msg.tag != VFS_FCHOWN { Self::as_seen(msg, &n)?; }
-                let (u, g) = (a(1) as u32, a(2) as u32);
-                let mut m = 0;
-                if u != u32::MAX { m |= sa::UID; }
-                if g != u32::MAX { m |= sa::GID; }
-                if m != 0 && !self.noperm && !c.cap_inode(xattr::CAP_CHOWN, n.v.attr.uid, n.v.attr.gid) {
-                    let uid_ok = u == u32::MAX || u == n.v.attr.uid;
-                    let gid_ok = g == u32::MAX || c.in_group(g) || g == n.v.attr.gid;
-                    if !(c.euid == n.v.attr.uid && uid_ok && gid_ok) { return Err(Wr::E(EPERM)); }
-                }
-                // chown drops S_ISUID, and S_ISGID when group-executable (Linux chown_common), on non-directories. One that names
-                // no owner and no group too, for those who may change the mode; anyone else gets EPERM when there are such bits.
-                let mut mode = 0;
-                let mut kcx = *cx;
-                if !n.v.attr.is_dir() {
-                    let cur = n.v.attr.mode & 0o7777;
-                    let mut k = cur & 0o4000;
-                    if cur & 0o2010 == 0o2010 { k |= 0o2000; }
-                    if m == 0 {
-                        let r = self.owner_or_root(c, &n);
-                        if r.is_err() { return if k != 0 { r.map(|_| 0) } else { Ok(0) }; }
-                        if n.v.attr.attributes & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 { return if k != 0 { Err(Wr::E(EPERM)) } else { Ok(0) }; }
-                        // (only the bits, from the mode the file has by then)
-                        kcx._rsvd |= crate::types::CX_KILLPRIV;
-                    }
-                    if k != 0 { m |= sa::MODE; mode = cur & !k; }
-                    // The file capabilities go too, and first: a failure in between leaves the old owner without them, never
-                    // the new one with them (Linux `notify_change`).
-                    if !self.nocap.has(n.ino) {
-                        let _pin = self.pin(&n)?;
-                        self.drop_caps(n.ino)?;
-                    }
-                }
-                if m == 0 { return Ok(0); }
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), &kcx)
+                self.chown_node(host, &n, self.fh_arg(msg, msg.tag != VFS_FCHOWN), (a(1) as u32, a(2) as u32), c, cx)
             }),
             VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
@@ -674,7 +704,8 @@ impl Serve {
     /// creation (EEXIST without O_EXCL: the name appeared behind our back) re-runs the open.
     /// `open(dir, O_TMPFILE | O_RDWR/O_WRONLY)`: an unnamed inode (nlink 0) opened for writing. It reads in
     /// the open-file table as `<dir>/#tmpfile:<ino>`, which is no name: the file is reached through the descriptor only.
-    /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above).
+    /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
+    /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
         let r = self.tmpfile_in(|| self.walk(host, rel(self.pfx(), full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
@@ -697,6 +728,7 @@ impl Serve {
         while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
         if path.last() != Some(&b'/') { path.push(b'/'); }
         path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
+        if flags & O_EXCL != 0 { path.extend_from_slice(TMPFILE_EXCL); }
         let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx) };
         match self.add_file(f) {
             Ok(slot) => Ok(slot as i64),
