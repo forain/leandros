@@ -396,6 +396,19 @@ def scenario_parts_run_by_shell(con):
         out = con.submit("jobs", timeout=8)
         check(f"{label}: no job is left", out is not None and b"Stopped" not in out, tail(con))
         alive(con, label)
+    # The last part ended before the stop: its status is the job's.
+    settle(con)
+    con.line("sleep 4 | sh -c 'exit 7'")
+    time.sleep(1.5 * scale)
+    con.raw(b"\x1a")
+    check("ended last part: ^Z stops the pipeline",
+          con.expect(rb"\[1\]\+?\s*Stopped", timeout=8) is not None, tail(con))
+    con.expect_prompt(timeout=6)
+    con.clear()
+    con.line("fg; echo st-$?")
+    check("ended last part: fg gives its status",
+          con.expect(rb"st-7\n", timeout=25) is not None and con.expect_prompt(timeout=15), tail(con))
+    alive(con, "ended last part")
     # Nothing but builtins: only the part's own process can take ^C and ^Z.
     settle(con)
     con.line("while :; do :; done | cat")

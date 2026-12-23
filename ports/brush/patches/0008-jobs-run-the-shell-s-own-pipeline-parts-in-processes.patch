@@ -1,4 +1,4 @@
-From 1a07226dcc56fdf363a6fd8861862a3ab3415fa1 Mon Sep 17 00:00:00 2001
+From f11cd3d6f6869479ee546a49a0ac13b0e0f97fa2 Mon Sep 17 00:00:00 2001
 From: Leandro Forain <forain@gmail.com>
 Date: Wed, 23 Dec 2026 06:14:17 -0300
 Subject: [PATCH] jobs: run the shell's own pipeline parts in processes when
@@ -19,9 +19,9 @@ before a pipe): they become members of the stopped job.
  brush-core/src/commands.rs             | 174 +++++++++++++-----
  brush-core/src/env.rs                  |  18 ++
  brush-core/src/expansion.rs            |  10 +-
- brush-core/src/interp.rs               | 116 +++++++++---
+ brush-core/src/interp.rs               | 132 +++++++++++---
  brush-core/src/jobpart.rs              | 240 +++++++++++++++++++++++++
- brush-core/src/jobs.rs                 |  28 ++-
+ brush-core/src/jobs.rs                 |  62 +++++--
  brush-core/src/lib.rs                  |   2 +
  brush-core/src/processes.rs            |   8 +
  brush-core/src/results.rs              |  14 --
@@ -31,8 +31,8 @@ before a pipe): they become members of the stopped job.
  brush-core/src/variables.rs            |   6 +
  brush-shell/Cargo.toml                 |   4 +-
  brush-shell/src/entry.rs               |  53 ++++++
- brush-shell/tests/interactive_tests.rs |  50 ++++++
- 18 files changed, 682 insertions(+), 91 deletions(-)
+ brush-shell/tests/interactive_tests.rs |  91 ++++++++++
+ 18 files changed, 767 insertions(+), 97 deletions(-)
  create mode 100644 brush-core/src/jobpart.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -351,7 +351,7 @@ index 139e501d6ae..5e546c14ad8 100644
 +    std::process::id()
 +}
 diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
-index d9319c05511..e92e98738a1 100644
+index d9319c05511..7d011a997b4 100644
 --- a/brush-core/src/interp.rs
 +++ b/brush-core/src/interp.rs
 @@ -1,4 +1,5 @@
@@ -381,7 +381,7 @@ index d9319c05511..e92e98738a1 100644
                  cmd_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
              }
  
-@@ -610,28 +612,60 @@ async fn spawn_pipeline_processes(
+@@ -610,29 +612,63 @@ async fn spawn_pipeline_processes(
      Ok(spawn_results)
  }
  
@@ -433,6 +433,7 @@ index d9319c05511..e92e98738a1 100644
 +        });
 +    }
 +    let mut stopped_children = vec![];
++    let mut last_member = None;
 +
 +    for element in elements {
 +        let element = match element {
@@ -449,9 +450,11 @@ index d9319c05511..e92e98738a1 100644
 +        match element {
 +            PipelineElement::Completed(current_result) => {
                  result = current_result;
++                last_member = Some(result.exit_code);
                  shell.set_last_exit_status(result.exit_code.into());
                  shell
-@@ -643,18 +677,24 @@ async fn wait_for_pipeline_processes_and_update_status(
+                     .last_pipeline_statuses_mut()
+@@ -643,18 +679,25 @@ async fn wait_for_pipeline_processes_and_update_status(
                      last_failure_exit_code = Some(result.exit_code);
                  }
              }
@@ -459,6 +462,7 @@ index d9319c05511..e92e98738a1 100644
 +            PipelineElement::Task(_) => (),
 +            PipelineElement::Stopped(task) => {
                  result = ExecutionResult::stopped();
++                last_member = None;
                  shell.set_last_exit_status(result.exit_code.into());
                  shell
                      .last_pipeline_statuses_mut()
@@ -478,7 +482,27 @@ index d9319c05511..e92e98738a1 100644
      // Apply pipefail semantics if enabled
      if shell.options().return_last_failure_from_pipeline {
          if let Some(failure_exit_code) = last_failure_exit_code {
-@@ -716,20 +756,21 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+@@ -669,11 +712,14 @@ async fn wait_for_pipeline_processes_and_update_status(
+     // If there were stopped jobs, then encapsulate the pipeline as a managed job and hand it
+     // off to the job manager.
+     if !stopped_children.is_empty() {
+-        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+-            stopped_children,
+-            pipeline.to_string(),
+-            jobs::JobState::Stopped,
+-        ));
++        let job = shell.jobs_mut().add_as_current(
++            jobs::Job::new(
++                stopped_children,
++                pipeline.to_string(),
++                jobs::JobState::Stopped,
++            )
++            .with_last_member(last_member),
++        );
+ 
+         let formatted = job.to_string();
+ 
+@@ -716,20 +762,21 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                  if let commands::ShellForCommand::OwnedShell { target, .. } = pipeline_context.shell {
                      let compound = compound.clone();
                      let mut shell = *target;
@@ -510,7 +534,7 @@ index d9319c05511..e92e98738a1 100644
                          // The task's copies of the pipe ends go away with it.
                          drop(params);
                          Ok(result)
-@@ -772,6 +813,33 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+@@ -772,6 +819,33 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
      }
  }
  
@@ -791,23 +815,96 @@ index 00000000000..8706095b78f
 +    Ok(T::deserialize(&mut de).map_err(std::io::Error::other)?)
 +}
 diff --git a/brush-core/src/jobs.rs b/brush-core/src/jobs.rs
-index a83f6464f77..95c1380422a 100644
+index a83f6464f77..faea6b9423a 100644
 --- a/brush-core/src/jobs.rs
 +++ b/brush-core/src/jobs.rs
-@@ -474,16 +474,26 @@ impl Job {
-     /// Waits for the job to complete.
+@@ -10,6 +10,7 @@ use futures::FutureExt;
+ use crate::ExecutionResult;
+ use crate::error;
+ use crate::processes;
++use crate::results::ExecutionExitCode;
+ use crate::sys;
+ use crate::trace_categories;
+ use crate::traps;
+@@ -342,9 +343,13 @@ impl Display for JobAnnotation {
+ 
+ /// Encapsulates a set of processes managed by the shell as a single unit.
+ pub struct Job {
+-    /// The tasks that make up the job.
++    /// The members of the job that have not ended, in pipeline order.
+     tasks: VecDeque<JobTask>,
+ 
++    /// How the last member of the pipeline ended, which is the status of the job; `None` while it is still among
++    /// `tasks`, as the last one there.
++    last_member: Option<ExecutionExitCode>,
++
+     /// If available, the process group ID of the job's processes.
+     pgid: Option<sys::process::ProcessId>,
+ 
+@@ -391,6 +396,7 @@ impl Job {
+         Self {
+             id: 0,
+             tasks: tasks.into_iter().collect(),
++            last_member: None,
+             pgid: None,
+             annotation: JobAnnotation::None,
+             command_line,
+@@ -399,6 +405,21 @@ impl Job {
+         }
+     }
+ 
++    /// For a job made of what is left of a pipeline: `status` is how its last member ended, if it has.
++    #[must_use]
++    pub(crate) const fn with_last_member(mut self, status: Option<ExecutionExitCode>) -> Self {
++        self.last_member = status;
++        self
++    }
++
++    /// Takes the ended member `i` out of the job.
++    fn member_ended(&mut self, i: usize, status: ExecutionExitCode) {
++        if self.last_member.is_none() && i + 1 == self.tasks.len() {
++            self.last_member = Some(status);
++        }
++        self.tasks.remove(i);
++    }
++
+     /// Attaches a shared PID slot to the job. The slot is expected to be filled in
+     /// asynchronously by the background task executing the job, once it has spawned its first
+     /// external process.
+@@ -455,7 +476,10 @@ impl Job {
+             let task = &mut self.tasks[0];
+             match task.poll() {
+                 Some(r) => {
+-                    self.tasks.remove(0);
++                    let status = r
++                        .as_ref()
++                        .map_or(ExecutionExitCode::GeneralError, |r| r.exit_code);
++                    self.member_ended(0, status);
+                     result = Some(r);
+                 }
+                 None => {
+@@ -468,6 +492,10 @@ impl Job {
+ 
+         self.state = JobState::Done;
+ 
++        if let (Some(Ok(result)), Some(status)) = (&mut result, self.last_member) {
++            result.exit_code = status;
++        }
++
+         Ok(result)
+     }
+ 
+@@ -475,21 +503,35 @@ impl Job {
      pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
          let mut result = ExecutionResult::success();
--
+ 
 -        while let Some(task) = self.tasks.back_mut() {
 -            match task.wait().await? {
 -                JobTaskWaitResult::Completed(execution_result) => {
 -                    result = execution_result;
 -                    self.tasks.pop_back();
-+        let last = self.tasks.len().saturating_sub(1);
-+
 +        // The processes first, as they can stop. A task inside the shell ends once they have: it reads or writes a
-+        // pipe of theirs. The last member gives the job its status.
++        // pipe of theirs. The last member gives the job its status, also when it ended before the job was stopped.
 +        for external in [true, false] {
 +            for i in (0..self.tasks.len()).rev() {
 +                if self.tasks[i].is_external() != external {
@@ -818,10 +915,11 @@ index a83f6464f77..95c1380422a 100644
 -                    return Ok(ExecutionResult::stopped());
 +                match self.tasks[i].wait().await? {
 +                    JobTaskWaitResult::Completed(execution_result) => {
-+                        if i == last {
++                        let is_last = self.last_member.is_none() && i + 1 == self.tasks.len();
++                        self.member_ended(i, execution_result.exit_code);
++                        if is_last {
 +                            result = execution_result;
 +                        }
-+                        self.tasks.remove(i);
 +                    }
 +                    JobTaskWaitResult::Stopped => {
 +                        self.state = JobState::Stopped;
@@ -830,6 +928,16 @@ index a83f6464f77..95c1380422a 100644
                  }
              }
          }
+ 
+         self.state = JobState::Done;
+ 
++        if let Some(status) = self.last_member {
++            result.exit_code = status;
++        }
++
+         Ok(result)
+     }
+ 
 diff --git a/brush-core/src/lib.rs b/brush-core/src/lib.rs
 index ee0cdfaa532..7521c19b0be 100644
 --- a/brush-core/src/lib.rs
@@ -1084,10 +1192,10 @@ index 15340add475..0f037bf6561 100644
  fn install_panic_handlers() {
      //
 diff --git a/brush-shell/tests/interactive_tests.rs b/brush-shell/tests/interactive_tests.rs
-index 194a891cdbc..c45ab489614 100644
+index 194a891cdbc..003a0f52f43 100644
 --- a/brush-shell/tests/interactive_tests.rs
 +++ b/brush-shell/tests/interactive_tests.rs
-@@ -138,6 +138,56 @@ fn run_pipeline_suspend_and_fg() -> anyhow::Result<()> {
+@@ -138,6 +138,97 @@ fn run_pipeline_suspend_and_fg() -> anyhow::Result<()> {
      Ok(())
  }
  
@@ -1100,13 +1208,28 @@ index 194a891cdbc..c45ab489614 100644
 +    session.expect_prompt()?;
 +    session.exec_output("v=42; a=(one two); f() { sleep 2; echo \"fn-$1-$v-${a[1]}-$$\"; }")?;
 +    let pid = session.exec_output("echo $$")?;
-+    let pid = pid.trim().lines().last().unwrap_or_default().trim().to_owned();
++    let pid = pid
++        .trim()
++        .lines()
++        .last()
++        .unwrap_or_default()
++        .trim()
++        .to_owned();
 +
 +    for (line, output) in [
-+        ("{ sleep 2; echo \"group-$v\"; } | cat", String::from("group-42")),
++        (
++            "{ sleep 2; echo \"group-$v\"; } | cat",
++            String::from("group-42"),
++        ),
 +        ("f x | cat", std::format!("fn-x-42-two-{pid}")),
-+        ("echo hi | { sleep 2; read w; echo \"read-$w\"; }", String::from("read-hi")),
-+        ("for i in 1 2; do sleep 1; echo \"loop-$i\"; done | cat | cat", String::from("loop-2")),
++        (
++            "echo hi | { sleep 2; read w; echo \"read-$w\"; }",
++            String::from("read-hi"),
++        ),
++        (
++            "for i in 1 2; do sleep 1; echo \"loop-$i\"; done | cat | cat",
++            String::from("loop-2"),
++        ),
 +        ("sleep 2 | read x; echo after-fg", String::new()),
 +    ] {
 +        session.send_line(line)?;
@@ -1124,6 +1247,32 @@ index 194a891cdbc..c45ab489614 100644
 +        session.expect_prompt()?;
 +        let jobs = session.exec_output("jobs")?;
 +        assert!(!jobs.contains("Stopped"), "{line}, after fg: {jobs}");
++    }
++
++    // The status is that of the last member, whether it ended before the stop, between two stops or at the end.
++    for (line, stops, status) in [
++        ("sleep 2 | sh -c 'exit 3'", 1, "3"),
++        ("sleep 3 | sh -c 'sleep 1; exit 4'", 2, "4"),
++        ("sh -c 'exit 5' | sleep 2", 1, "0"),
++        ("sleep 1 | sh -c 'sleep 2; exit 6'", 1, "6"),
++    ] {
++        session.send_line(line)?;
++        for stop in 0..stops {
++            if stop > 0 {
++                session.send_line("fg")?;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(500 + 1000 * stop));
++            session.suspend()?;
++            session.expect("Stopped")?;
++            session.expect_prompt()?;
++        }
++        session.send_line("fg")?;
++        session.expect_prompt()?;
++        let output = session.exec_output("echo status-$?")?;
++        assert!(
++            output.contains(&std::format!("status-{status}")),
++            "{line}: {output}"
++        );
 +    }
 +
 +    // A loop of builtins has no program that a stop could reach.
@@ -1144,6 +1293,3 @@ index 194a891cdbc..c45ab489614 100644
  #[test_with::executable(sleep)]
  #[test]
  fn run_in_background_reports_pid() -> anyhow::Result<()> {
--- 
-2.56.1
-
