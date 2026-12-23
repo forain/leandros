@@ -220,3 +220,47 @@ fn aml_name_search() {
     assert!(!aml_names(b"\x5b\x82\x0cPCI0\x08_UID\x00", b"_BBN"));
     assert!(!aml_names(b"_BB", b"_BBN"));
 }
+
+/// RSDP at 0x10, RSDT, FADT, DSDT and SSDTs in one buffer; the tables' "physical" addresses are offsets into it.
+fn aml_image(dsdt: &[u8], ssdts: &[&[u8]]) -> Vec<u8> {
+    let mut m = vec![0u8; 0x40];
+    let mut add = |t: &[u8]| { let at = m.len() as u32; m.extend(t); while m.len() % 16 != 0 { m.push(0); } at };
+    let mut fadt = hdr(b"FACP", 116);
+    let d = if dsdt.is_empty() { 0 } else { add(dsdt) };
+    put32(&mut fadt, 40, d);
+    let mut tables = vec![add(&fadt), add(&hdr(b"APIC", 44))];
+    tables.extend(ssdts.iter().map(|t| add(t)));
+    let mut root = hdr(b"RSDT", 36 + 4 * tables.len());
+    for (i, t) in tables.iter().enumerate() { put32(&mut root, 36 + 4 * i, *t); }
+    let r = add(&root);
+    m[0x10..0x18].copy_from_slice(b"RSD PTR ");
+    put32(&mut m, 0x20, r);
+    m
+}
+
+/// How many tables the walk passed on, and whether it says that these were all.
+fn aml_walk(m: &[u8]) -> (usize, bool) {
+    let mut n = 0;
+    // SAFETY: every address in the image is an offset into it.
+    let all = unsafe { boot::acpi::for_each_aml_table(0x10, m.as_ptr() as u64, &mut |_| n += 1) };
+    (n, all)
+}
+
+#[test]
+fn aml_walk_says_when_a_table_was_left_out() {
+    let (dsdt, ssdt) = (hdr(b"DSDT", 60), hdr(b"SSDT", 50));
+    assert_eq!(aml_walk(&aml_image(&dsdt, &[&ssdt, &ssdt])), (3, true));
+    // Without a body there is nothing to look at.
+    assert_eq!(aml_walk(&aml_image(&dsdt, &[&hdr(b"SSDT", 36), &ssdt])), (2, true));
+    // 4 MiB and more, or shorter than its own header. The table after it is still passed on.
+    for len in [4u32 << 20, u32::MAX, 35, 0] {
+        let mut bad = ssdt.clone();
+        put32(&mut bad, 4, len);
+        assert_eq!(aml_walk(&aml_image(&dsdt, &[&bad, &ssdt])), (2, false), "SSDT of {len} bytes");
+        let mut bad = dsdt.clone();
+        put32(&mut bad, 4, len);
+        assert_eq!(aml_walk(&aml_image(&bad, &[&ssdt])), (1, false), "DSDT of {len} bytes");
+    }
+    assert_eq!(aml_walk(&aml_image(&[], &[&ssdt])), (1, false));
+    assert_eq!(unsafe { boot::acpi::for_each_aml_table(0, 0, &mut |_| ()) }, false);
+}
