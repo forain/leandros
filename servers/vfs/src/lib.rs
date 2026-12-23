@@ -6368,7 +6368,11 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if let Some(hf) = cx.hidden_flags {
             // dirfd with no name in this namespace: the flags of the mount it
             // was opened on still apply (Linux: the fd keeps its vfsmount).
-            if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, hf)?; }
+            if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 {
+                // nodev is not for a device behind a link that leaves the mount (`mount_open_dev` has the last word).
+                let left = msg.tag == VFS_OPEN && hf & mnt::MNT_NODEV != 0 && dev_left_mount(cx.mnt_id, path, arg(msg, 1) as u32);
+                mnt_flag_check(msg.tag, msg, path, if left { hf & !mnt::MNT_NODEV } else { hf })?;
+            }
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
             if hf != 0 { return Ok(()); }
         } else {
@@ -11226,16 +11230,50 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
 }
 
-/// Does the path at `path_ptr` lie in an alias or bind mount of the initial namespace? The flags of that mount were checked
-/// for it (`mnt_flag_check`), and those of the file system's first mount are not for it. A link that leads to another file
-/// system goes on by a path of its own, which is not registered.
+/// Is a device node refused that an open of the path at `path_ptr` found, on a volume that is nodev or not (`volume`)?
+/// `landed` is the path the node really has. The flags are those of the mount the path lies in: of an alias or bind mount
+/// of the initial namespace alone, until a link has left it, else those of the volume too. A link that leads to another
+/// file system goes on by a path of its own, which is not registered.
+fn dev_refused(volume: bool, path_ptr: usize, opened: &[u8], landed: &[u8]) -> bool {
+    let Some(c) = mnt::callctx_get(sched::current_pid(), path_ptr) else { return volume };
+    match c.hidden_flags {
+        Some(f) if mnt::ns0::is_gen(c.mnt_id) => if mnt::ns0::holds_landed(c.mnt_id, opened, landed) { f & mnt::MNT_NODEV != 0 } else { volume },
+        Some(f) => volume || f & mnt::MNT_NODEV != 0,
+        None => volume || mnt::flags_of(c.ns.unwrap_or_else(sched::current_mntns), c.mnt_id) & mnt::MNT_NODEV != 0,
+    }
+}
+
+/// An open by a path in an alias or bind mount of the initial namespace?
 fn own_mount(path_ptr: usize) -> bool {
     mnt::callctx_get(sched::current_pid(), path_ptr).map_or(false, |c| c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id))
 }
 
-/// Is the device node that the file system behind `port` found at `path_ptr` on a nodev mount?
-fn dev_refused(port: u32, path_ptr: usize) -> bool {
-    fscore::serve::get(port).map_or(false, |s| s.nodev.load(atomic::Ordering::Relaxed)) && !own_mount(path_ptr)
+/// [`mount_open`] (`first`: its answer, if it was asked already) of the path at `path_ptr`, `raw`, with nodev checked for the
+/// node that is opened: another one may have the name by the time a second call looks. So the device number to open and
+/// the place it was found come from one walk.
+fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32) -> i64 {
+    let mut r = first.unwrap_or_else(|| mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode));
+    for _ in 0..64 {
+        if r > -DEVNODE_BASE || r <= -FIFO_BASE { return r; }
+        // The volume is being unmounted: nobody knows its flags any more.
+        let Some(sv) = fscore::serve::get(port) else { return -13 };
+        let volume = sv.nodev.load(atomic::Ordering::Relaxed);
+        if !own_mount(path_ptr) { return if dev_refused(volume, path_ptr, raw, raw) { -13 } else { r }; }
+        if let Some((code, landed)) = sv.device_at(&FSCORE_HOST, raw, flags as u64, pid) {
+            return if dev_refused(volume, path_ptr, strip_trailing_slash(raw), &landed) { -13 } else { code };
+        }
+        // Not a device any more: open what is there now.
+        r = mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode);
+    }
+    -116 // ESTALE
+}
+
+/// Does the open of `path` with `flags` end on a device node outside the alias or bind mount `id`, by a link?
+fn dev_left_mount(id: u32, path: &[u8], flags: u32) -> bool {
+    if !mnt::ns0::is_gen(id) || tmpfs_path(path).is_some() { return false; }
+    find_mount_port(path).and_then(fscore::serve::get)
+        .and_then(|sv| sv.device_at(&FSCORE_HOST, path, flags as u64, sched::current_pid()))
+        .map_or(false, |(_, landed)| !mnt::ns0::holds_landed(id, path, &landed))
 }
 
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
@@ -11493,7 +11531,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (blk, rdev) = (tmp[idx].devtype == 2, tmp[idx].rdev);
                         drop(tmp);
                         // A device node on a nodev tmpfs mount is not openable (Linux: EACCES).
-                        if tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0 && !own_mount(path_ptr) { return err_reply(-13); }
+                        if dev_refused(tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0, path_ptr, path, path) { return err_reply(-13); }
                         return devnode_open(pid, blk, rdev, flags, mode);
                     }
                     // A named FIFO: a pipe ring keyed by the entry's 64-bit object serial (never reused, never wraps), like a mounted filesystem's FIFO. Opened after the locks drop.
@@ -12057,7 +12095,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
-                    let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
+                    let file_id_raw = mount_open_dev(None, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -12066,7 +12104,6 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     } else {
                     if file_id_raw <= -DEVNODE_BASE {
                         let v = (-file_id_raw - DEVNODE_BASE) as u64;
-                        if dev_refused(port, path_ptr) { return err_reply(-13); }
                         return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
                     }
                     if file_id_raw < 0 {
@@ -12081,9 +12118,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     } else {
         // Only mounts should be checked if we are NOT looking up RAMFS
         let routed = match dev_pre {
-            Some(r) => Some(r),
-            None => find_mount_port(path).map(|port| (port, mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode))),
-        };
+            Some((port, r)) => Some((port, Some(r))),
+            None => find_mount_port(path).map(|port| (port, None)),
+        }.map(|(port, r)| (port, mount_open_dev(r, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode)));
         if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
@@ -12093,7 +12130,6 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             } else {
             if file_id_raw <= -DEVNODE_BASE {
                 let v = (-file_id_raw - DEVNODE_BASE) as u64;
-                if dev_refused(port, path_ptr) { return err_reply(-13); }
                 return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
             }
             if file_id_raw < 0 {

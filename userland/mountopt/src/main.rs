@@ -4,7 +4,7 @@
 //! mounted a second time, holds a program for a moment and is noexec for a moment; /proc gets flags for a moment. Needs root. Prints `<case>: PASS|FAIL|SKIP`; exit status 0 = nothing failed.
 use std::ffi::CString;
 use std::fs;
-use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{exit, Command};
@@ -20,6 +20,9 @@ extern "C" {
     fn posix_openpt(flags: c_int) -> c_int;
     fn grantpt(fd: c_int) -> c_int;
     fn unlockpt(fd: c_int) -> c_int;
+    fn syscall(n: c_long, ...) -> c_long;
+    fn name_to_handle_at(dir: c_int, p: *const c_char, h: *mut u32, mnt: *mut c_int, flags: c_int) -> c_int;
+    fn open_by_handle_at(mnt: c_int, h: *mut u32, flags: c_int) -> c_int;
     fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
 }
 const BASE: &str = "/tmp/mountopt";
@@ -239,6 +242,79 @@ fn per_mount_more(t: &mut T) {
     }
 }
 
+/// Exchange two names: 0 or the errno.
+fn exchange(a: &str, b: &str) -> i32 {
+    let nr: c_long = if cfg!(target_arch = "aarch64") { 276 } else { 316 };
+    if unsafe { syscall(nr, -100 as c_long, cs(a).as_ptr(), -100 as c_long, cs(b).as_ptr(), 2 as c_long) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) }
+}
+
+/// Which mount's nodev counts for a device: that of the mount it is reached on, for the file that is really opened.
+fn nodev_of_which(t: &mut T) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (a, l, u, w) = (d("a"), d("l"), d("u"), d("w"));
+    // `s` is bound to `m` beside it, so `..` leads to the same directory from both.
+    let (s, m, out) = (format!("{a}/s"), format!("{a}/m"), format!("{a}/out"));
+    let open = |p: &str| fs::File::open(p).err().map_or(0, errno_of);
+    for kind in ["tmpfs", "overlay"] {
+        let n = |x: &str| format!("mo_which_{kind}_{x}");
+        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) }
+                else { mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]) };
+        if r.0 != 0 { println!("mo_which_{kind}: SKIP ({})", r.1.trim()); continue; }
+        for x in [&s, &m] { let _ = fs::create_dir(x); }
+        let made = [&out, &format!("{s}/in")].iter().all(|p| unsafe { mknod(cs(p).as_ptr(), 0o020666, 0x103) } == 0);
+        for (to, name) in [("../out", "up"), ("in", "stay")] { let _ = std::os::unix::fs::symlink(to, format!("{s}/{name}")); }
+        let r = mnt(&["-o", "bind", &s, &m]);
+        t.check(&n("made"), made && r.0 == 0, (made, r));
+        let set = |dir: &str, fl: c_ulong| unsafe { mount(cs("none").as_ptr(), cs(dir).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | fl, std::ptr::null()) };
+        let see = || ["in", "stay", "up"].map(|f| open(&format!("{m}/{f}")));
+        let r = (set(&a, 0), set(&m, 4), see());
+        t.check(&n("bind_nodev"), r == (0, 0, [13, 13, 0]), r);
+        // By a descriptor that only names the node, and by its handle: the mount of the descriptor counts.
+        let by = |dir: &str| fs::OpenOptions::new().read(true).custom_flags(0o10000000).open(format!("{dir}/in")).map_or(-1, |f| open(&format!("/proc/self/fd/{}", f.as_raw_fd())));
+        let r = (by(&m), by(&s));
+        t.check(&n("path_fd"), r == (13, 0), r);
+        let (mut h, mut id) = ([0u32; 34], 0);
+        h[0] = 128;
+        if unsafe { name_to_handle_at(-100, cs(&format!("{s}/in")).as_ptr(), h.as_mut_ptr(), &mut id, 0) } == 0 {
+            let mut by = |dir: &str| {
+                let at = fs::File::open(dir).unwrap();
+                let fd = unsafe { open_by_handle_at(at.as_raw_fd(), h.as_mut_ptr(), 0o2000000) };
+                if fd < 0 { errno_of(std::io::Error::last_os_error()) } else { drop(unsafe { fs::File::from_raw_fd(fd) }); 0 }
+            };
+            let r = (by(&m), by(&s));
+            t.check(&n("handle"), r == (13, 0), r);
+        } else { println!("{}: SKIP (no handles)", n("handle")); }
+        // The name goes back and forth between a file and a device: an open gets the file or EACCES.
+        let (x, y, stop) = (format!("{s}/x"), format!("{s}/y"), AtomicBool::new(false));
+        fs::write(&x, "x").unwrap();
+        unsafe { mknod(cs(&y).as_ptr(), 0o020666, 0x103) };
+        let e = exchange(&x, &y);
+        if e == 0 {
+            let (mut files, mut refused, mut other) = (0u32, 0u32, Vec::new());
+            std::thread::scope(|sc| {
+                sc.spawn(|| while !stop.load(SeqCst) { exchange(&x, &y); });
+                let from = std::time::Instant::now();
+                while from.elapsed().as_millis() < 1500 {
+                    match fs::File::open(format!("{m}/x")) {
+                        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => files += 1,
+                        Ok(_) => { other.push(0); break; }
+                        Err(e) => { let e = errno_of(e); if e == 13 { refused += 1 } else { other.push(e); break; } }
+                    }
+                }
+                stop.store(true, SeqCst);
+            });
+            t.check(&n("name_changes"), other.is_empty() && files + refused > 0, (files, refused, &other));
+        } else { println!("{}: SKIP (exchange: errno {e})", n("name_changes")); }
+        // The other way round: devices on the bind mount alone.
+        let r = (set(&a, 4), set(&m, 0), see());
+        t.check(&n("volume_nodev"), r == (0, 0, [0, 0, 13]), r);
+        um(&m);
+        set(&a, 0);
+        let _ = (fs::remove_dir_all(&s), fs::remove_file(&out), fs::remove_dir(&m));
+        um(&a);
+    }
+}
+
 /// `proc /proc proc nosuid,nodev,noexec`, as every distribution has it: the files that /proc/self/fd/N and /proc/self/exe name
 /// are not on it.
 fn proc_flags(t: &mut T) {
@@ -416,6 +492,7 @@ fn main() {
     nested(&mut t);
     noexec_per_mount(&mut t);
     per_mount_more(&mut t);
+    nodev_of_which(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
