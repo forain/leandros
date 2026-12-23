@@ -39,9 +39,8 @@ current picture; `Fs::legacy` is the per-message fallthrough).
 ## FUSE on fscore::serve (lane fuse1, 2026-12-09)
 
 `servers/fuse` serves mounts through `Serve` over `FuseFs` (`servers/fuse/src/fs.rs`), a FUSE connection
-implementing the fscore traits. The old path walker (`ops.rs::run`) stays selectable: kernel command line
-`fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
-mount option `fscore=0|1` per mount.
+implementing the fscore traits. It is the only path: the old path walker was deleted in December 2026, `fscore.fs=` and the mount
+option `fscore=0|1` are ignored for FUSE.
 
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held, how) -> unique`, `wait(unique, how)`, `post` (no
   reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
@@ -190,7 +189,7 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
 
 * **Gate**: none. `f2fs_dispatch` is `fsimpl::route(..)` or EIO. The kernel command line `fscore.fs=none|-f2fs` and the
   mount option `fscore=0|1` are accepted and ignored with one log line each (`f2fs_server::set_cmdline`,
-  `mount_with_opts`); the token is shared with xfs/fuse, where it still selects their legacy paths.
+  `mount_with_opts`); the token is shared with xfs, where it still selects its legacy path.
 * **Traits**: `SuperOps` (statfs, iget by (ino, i_generation), `sync_fs`, `trait_mutations() = true`), `InodeOps`
   (lookup, getattr, setattr = chown/chmod/truncate/utimens through the existing inode-level cores, readdir with the
   dentry-slot position as cookie, readlink, create/mkdir/mknod/symlink in one `mk_node`, link, unlink/rmdir, rename
