@@ -72,7 +72,7 @@ These are properties of the kernel GPU driver that Mesa and test programs observ
 ## Code and tests
 
 - Pure logic with host tests in `drivers/pikms-tests` (`cd drivers/pikms-tests && cargo test --target x86_64-unknown-linux-gnu`): timings, PHY, EDID, clocks, DDC, display lists, planes, HPD policy, CRTC B policy. `drivers/v3d-tests` and `drivers/uapi-tests` cover V3D contexts, placement and the TFU check.
-- On the Pi: `drmsmoke --pikms-planes` (overlay and cursor planes of both CRTCs), `v3dmmutest`, `v3dbocnt`; the QEMU suites SKIP the Pi-only cases.
+- On the Pi: `drmsmoke --pikms-planes` (overlay and cursor planes of both CRTCs), `v3dmmutest`, `v3dcputest` (performance-query and indirect-dispatch CPU jobs), `v3dbocnt`; the QEMU suites SKIP the Pi-only cases.
 
 ## See also
 
