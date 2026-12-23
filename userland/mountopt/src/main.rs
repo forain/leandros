@@ -925,6 +925,73 @@ fn by_link_rights(t: &mut T) {
     } else { t.check("mo_link_noexec", false, q); }
     um(&b);
     um(&a);
+/// A link counts for the mount where it leads.
+fn links_lead(t: &mut T) {
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let m = format!("{a}/m");
+    let r = (mnt(&["-t", "tmpfs", "none", &a]).0, fs::create_dir(&m).is_ok() && fs::create_dir(format!("{a}/sub")).is_ok(), mnt(&["-t", "tmpfs", "none", &m]).0, mnt(&["-t", "tmpfs", "none", &c]).0);
+    let ln = |to: &str, at: &str| std::os::unix::fs::symlink(to, format!("{a}/{at}")).is_ok();
+    // Relative links over the mount point, plain, by a parent directory and by another link.
+    let ok = ln("m", "l") && ln("../m", "sub/up") && ln("sub", "s2") && fs::write(format!("{m}/x"), "in").is_ok();
+    t.check("mo_lead_mounts", r == (0, true, 0, 0) && ok, (r, ok));
+    for (i, p) in ["l", "sub/up", "s2/up"].iter().enumerate() {
+        let got = fs::read_to_string(format!("{a}/{p}/x")).unwrap_or_default();
+        let made = fs::write(format!("{a}/{p}/n{i}"), "").is_ok() && fs::metadata(format!("{m}/n{i}")).is_ok();
+        let dev = |p: &str| fs::metadata(p).map_or(0, |m| m.dev());
+        t.check(&format!("mo_lead_over_{i}"), got == "in" && made && dev(&format!("{a}/{p}")) == dev(&m), (got, made));
+    }
+    // `..` behind a link is the parent of where the link leads, also on the other file system, and the directories before it count.
+    let ok = fs::create_dir_all(format!("{c}/rel/5/x")).is_ok() && fs::create_dir(format!("{c}/shared")).is_ok() && fs::create_dir(format!("{c}/rel/shared")).is_ok()
+        && ln(&format!("{c}/cur/../shared"), "data") && std::os::unix::fs::symlink("rel/5", format!("{c}/cur")).is_ok() && fs::write(format!("{c}/rel/shared/f"), "right").is_ok()
+        && fs::write(format!("{c}/shared/f"), "wrong").is_ok() && ln("s2/../m/x", "round") && ln(&format!("{c}/none/../shared"), "none") && ln(&format!("{c}/shared/f/../f"), "nodir");
+    let got = fs::read_to_string(format!("{a}/data/f")).unwrap_or_default();
+    let w = [fs::write(format!("{a}/data/new"), "1").is_ok(), fs::metadata(format!("{c}/rel/shared/new")).is_ok(), fs::remove_file(format!("{a}/data/f")).is_ok(), fs::metadata(format!("{c}/shared/f")).is_ok()];
+    // The name of an open file, and what is found by a directory descriptor.
+    let dir = fs::File::open(format!("{a}/data"));
+    let name = dir.as_ref().ok().and_then(|f| fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok());
+    let below = dir.as_ref().map_or(-1, |f| ofile(f, "new", 0).err().unwrap_or(0));
+    let e = [fs::metadata(format!("{a}/none/f")), fs::metadata(format!("{a}/nodir"))].map(|r| r.err().map(errno_of));
+    t.check("mo_lead_dots", ok && got == "right" && w == [true; 4] && below == 0 && name == Some(format!("{c}/rel/shared").into()), (ok, got, w, below, name));
+    t.check("mo_lead_dots_round", fs::read_to_string(format!("{a}/round")).is_ok_and(|s| s == "in") && e == [Some(2), Some(20)], e);
+    // Trees that are served without a file system of their own.
+    let ok = ln("../../../proc/self", "p") && ln("../../../run", "r") && ln("../../../tmp/mountopt", "t") && fs::write("/run/mountopt-lead", "run").is_ok();
+    let got = (fs::read_to_string(format!("{a}/r/mountopt-lead")).unwrap_or_default(), fs::metadata(format!("{a}/p/status")).is_ok(), fs::metadata(format!("{a}/t/a")).is_ok());
+    let _ = fs::remove_file("/run/mountopt-lead");
+    if fs::metadata("/run").map_or(0, |m| m.uid()) != unsafe { geteuid() } || !ok { println!("mo_lead_trees: SKIP (/run)"); } else { t.check("mo_lead_trees", got == ("run".into(), true, true), got); }
+    let _ = (fs::remove_file(format!("{a}/data")), fs::remove_dir_all(format!("{c}/rel")), fs::remove_file(format!("{c}/cur")), fs::remove_dir_all(format!("{c}/shared")));
+    // Out of a read-only bind mount.
+    let ok = ln(&c, "out") && ln(&format!("{c}/file"), "file") && ln("sub/../../c/rel", "rel") && ln("sub", "stay") && fs::write(format!("{c}/old"), "1").is_ok();
+    let q = mnt(&["-o", "bind,ro", &a, &b]).0;
+    let no = |r: std::io::Result<()>| r.err().map(errno_of);
+    let w = [no(fs::write(format!("{b}/file"), "1")), no(fs::write(format!("{b}/rel"), "1")), no(fs::write(format!("{b}/out/old"), "2")), no(fs::create_dir(format!("{b}/out/dir"))),
+        no(fs::set_permissions(format!("{b}/file"), fs::Permissions::from_mode(0o600))), no(fs::rename(format!("{b}/out/old"), format!("{b}/out/new"))), no(fs::remove_file(format!("{b}/out/new")))];
+    let there = ["file", "rel", "dir"].iter().all(|n| fs::metadata(format!("{c}/{n}")).is_ok());
+    t.check("mo_lead_out_of_ro", ok && q == 0 && w == [None; 7] && there, (ok, q, w, there));
+    let w = [no(fs::write(format!("{b}/stay/x"), "")), no(fs::create_dir(format!("{b}/stay/x"))), no(fs::write(format!("{b}/x"), "")), no(fs::remove_file(format!("{b}/file"))),
+        no(fs::set_permissions(format!("{b}/stay"), fs::Permissions::from_mode(0o700)))];
+    t.check("mo_lead_in_ro", w == [Some(30); 5], w);
+    // A loop, a long target, and a directory that may not be searched.
+    let long = format!("{}{c}/long", "/.".repeat(1500));
+    let ok = ln("turn", "round1") && ln("round1", "turn") && ln(&format!("{b}/again"), "again") && ln(&long, "long") && fs::create_dir(format!("{a}/shut")).is_ok()
+        && ln(&format!("{c}/old"), "shut/out") && fs::set_permissions(format!("{a}/shut"), fs::Permissions::from_mode(0o700)).is_ok() && fs::set_permissions(format!("{c}/old"), fs::Permissions::from_mode(0o666)).is_ok();
+    let w = [no(fs::write(format!("{b}/turn"), "1")), no(fs::write(format!("{b}/again"), "1")), no(fs::write(format!("{b}/long"), "1"))];
+    t.check("mo_lead_ro_loop", ok && w == [Some(40), Some(40), None] && fs::metadata(format!("{c}/long")).is_ok(), (ok, w));
+    let e = in_child(|| {
+        if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { return 200; }
+        fs::OpenOptions::new().write(true).open(format!("{b}/shut/out")).err().map_or(0, errno_of)
+    });
+    if e == 200 { println!("mo_lead_ro_search: SKIP (no other user)"); } else { t.check("mo_lead_ro_search", e == 13, e); }
+    let e = fs::OpenOptions::new().write(true).create_new(true).open(format!("{b}/file")).err().map(errno_of);
+    t.check("mo_lead_excl", e == Some(17), e);
+    // A socket: connect follows the link, bind does not.
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let l = UnixListener::bind(format!("{c}/sock"));
+    let ok = std::os::unix::fs::symlink("sock", format!("{c}/near")).is_ok() && ln(&format!("{c}/sock"), "far");
+    let w = [no(UnixStream::connect(format!("{c}/near")).map(|_| ())), no(UnixStream::connect(format!("{a}/far")).map(|_| ())), no(UnixStream::connect(format!("{b}/far")).map(|_| ())),
+        no(UnixListener::bind(format!("{c}/near")).map(|_| ()))];
+    t.check("mo_lead_socket", l.is_ok() && ok && w == [None, None, None, Some(98)], w);
+    drop(l);
+    for p in [&b, &c, &m, &a] { um(p); }
 }
 
 /// The calls through /proc/self/fd/N act on the file of the descriptor while its name goes back and forth between two files.
@@ -1004,6 +1071,60 @@ fn by_link(t: &mut T) {
 #[cfg(not(target_arch = "aarch64"))] const SYS_EXECVEAT: c_long = 322;
 #[cfg(target_arch = "aarch64")] fn fs_o_directory() -> i32 { 0o40000 }
 #[cfg(not(target_arch = "aarch64"))] fn fs_o_directory() -> i32 { 0o200000 }
+
+/// Only mounts of the caller's own namespace can be bound or mounted on; a bind mount made through a descriptor has the flags of
+/// the mount the descriptor is on.
+fn bind_whose(t: &mut T) {
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let _ = fs::create_dir(format!("{a}/dir"));
+    let bind = |from: &str, to: &str| if unsafe { mount(cs(from).as_ptr(), cs(to).as_ptr(), cs("none").as_ptr(), 4096, std::ptr::null()) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let none = || cs("none");
+        let ok = unsafe { unshare(0x20000) == 0 && mount(none().as_ptr(), cs("/").as_ptr(), std::ptr::null(), 0x4000 | (1 << 18), std::ptr::null()) == 0 }
+            && mnt(&["-o", "bind,ro", &a, &b]).0 == 0;
+        let _ = fs::write(format!("{a}/{}", if ok { "ready" } else { "no" }), "");
+        loop { unsafe { pause(); } }
+    }
+    for _ in 0..500 {
+        if ["ready", "no"].iter().any(|n| fs::metadata(format!("{a}/{n}")).is_ok()) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if fs::metadata(format!("{a}/ready")).is_err() { println!("mo_whose_ns: SKIP (no mount namespace)"); }
+    else {
+        let there = format!("/proc/{pid}/root{b}");
+        let dir = fs::File::open(&there);
+        let fd = dir.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let r = [bind(&there, &c), bind(&format!("{there}/dir"), &c), bind(&format!("/proc/self/fd/{fd}"), &c), bind(&format!("/proc/self/fd/{fd}/dir"), &c)];
+        t.check("mo_whose_ns_source", dir.is_ok() && r == [22; 4], r);
+        let r = [bind(&a, &there), bind(&a, &format!("{there}/dir")), bind(&a, &format!("/proc/self/fd/{fd}"))];
+        t.check("mo_whose_ns_target", r == [22; 3], r);
+        for _ in 0..8 { um(&c); }
+    }
+    if pid > 0 { unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); } }
+    // The own namespace, also by /proc.
+    let q = (r, mnt(&["-o", "bind,ro,noexec", &a, &b]).0);
+    for (name, from) in [("path", b.clone()), ("root", format!("/proc/self/root{b}"))] {
+        let e = bind(&from, &c);
+        t.check(&format!("mo_whose_{name}"), q == (0, 0) && e == 0 && has(&c, &["ro", "noexec"], &[]), (q, e, info(&c)));
+        um(&c);
+    }
+    if let Ok(f) = fs::File::open(&b) {
+        for (name, tail) in [("fd", ""), ("fd_below", "/dir")] {
+            let e = bind(&format!("/proc/self/fd/{}{tail}", f.as_raw_fd()), &c);
+            t.check(&format!("mo_whose_{name}"), e == 0 && has(&c, &["ro", "noexec"], &[]) && fs::write(format!("{c}/w"), "").err().map(errno_of) == Some(30), (e, info(&c)));
+            um(&c);
+        }
+        // Not mounted any more.
+        let u = unsafe { umount2(cs(&b).as_ptr(), 2) };
+        let r = [bind(&format!("/proc/self/fd/{}", f.as_raw_fd()), &c), bind(&format!("/proc/self/fd/{}/dir", f.as_raw_fd()), &c)];
+        t.check("mo_whose_detached", u == 0 && r == [22; 2], (u, r));
+        for _ in 0..2 { um(&c); }
+    } else { t.check("mo_whose_fd", false, ()); }
+    um(&b);
+    um(&a);
+}
 
 /// A name with a mount on it cannot be removed or renamed, whatever leads to its directory, and nothing happens to what is mounted.
 fn busy_names(t: &mut T) {
@@ -1242,8 +1363,10 @@ fn main() {
     switched(&mut t);
     detached(&mut t);
     detached_flags(&mut t);
+    bind_whose(&mut t);
     by_link(&mut t);
     by_link_rights(&mut t);
+    links_lead(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

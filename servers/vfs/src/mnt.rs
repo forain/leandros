@@ -1525,6 +1525,8 @@ pub const ENFORCED: u8 = super::MNT_RDONLY | super::MNT_NODEV | super::MNT_NOEXE
 const CARRIED: u8 = ENFORCED | super::MNT_NOATIME | super::MNT_NOSYMFOLLOW;
 
 static ALIASES: Mutex<Vec<Alias>> = Mutex::new(Vec::new());
+/// The names of the mount points of both tables.
+pub static NAMES: fscore::registry::LastNames = fscore::registry::LastNames::new();
 /// Mount points created by binding a path onto itself: `(path, flags, id, below)`, the last two as in [`Alias`].
 static SELF_BINDS: Mutex<Vec<(Vec<u8>, u8, u32, u32)>> = Mutex::new(Vec::new());
 /// `SELF_BINDS.len()`, kept next to every push/remove so lookups skip the lock while it is empty.
@@ -1710,6 +1712,9 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
     MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2.as_ref().map(|g| g.0))
 }
 
+/// Is the ns-0 mount `id` mounted (not only remembered by the files opened through it)?
+pub fn is_live(id: u32) -> bool { ALIASES.lock().iter().any(|a| a.gen == id) || SELF_BINDS.lock().iter().any(|m| m.2 == id) }
+
 /// What the alias mount with identity `id` shows (its backing path).
 pub fn source_by_id(id: u32) -> Option<Vec<u8>> {
     ALIASES.lock().iter().find(|a| a.gen == id).map(|a| a.source.to_vec())
@@ -1781,6 +1786,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         let mut sb = SELF_BINDS.lock();
         if !sb.iter().any(|m| m.0.as_slice() == mountpoint) {
             if sb.len() >= MAX_ALIASES { return Err(-28); }
+            NAMES.add(mountpoint);
             sb.push((mountpoint.to_vec(), 0, next_id(), below));
             SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump();
         }
@@ -1809,6 +1815,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         return Ok(());
     }
     if t.len() >= MAX_ALIASES { return Err(-28); }
+    NAMES.add(mountpoint);
     t.push(Alias { mountpoint: mountpoint.to_vec(), source: source.to_vec(), fstype,
                    device: device.to_vec(), flags: 0, gen: next_id(), suid: false, below });
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
@@ -1894,6 +1901,7 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, bool) -> bool) -
     // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
     if under(&cur, old) || under(old, &cur) || !f(&cur, t[idx].flags, t[idx].suid) { return false; }
     let gone = t.remove(idx);
+    NAMES.remove(&gone.mountpoint);
     detach(gone.gen, gone.flags, old);
     for a in t.iter_mut() { if under(&a.source, old) { a.source = rebase(&a.source, old, &cur); } }
     for g in MREFS.lock().iter_mut().filter_map(|d| d.2.as_mut()) { if under(&g.1, old) { g.1 = rebase(&g.1, old, &cur); } }
@@ -1907,14 +1915,14 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, bool) -> bool) -
 pub fn remove(mountpoint: &[u8]) -> bool {
     {
         let mut sb = SELF_BINDS.lock();
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump(); drop(sb); detach(m.2, m.1, &m.0); recount(); return true; }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); fscore::vfast::bump(); drop(sb); detach(m.2, m.1, &m.0); recount(); return true; }
     }
     let mut t = ALIASES.lock();
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
     let before = t.len();
     let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| crate::devpts::inst_of_backing(&a.source));
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
-    if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { detach(a.gen, a.flags, &a.source); }
+    if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { NAMES.remove(mountpoint); detach(a.gen, a.flags, &a.source); }
     t.retain(|a| a.mountpoint != mountpoint);
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     let removed = t.len() != before;

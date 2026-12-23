@@ -71,11 +71,11 @@ pub trait Host: Sync {
     fn capable_in(&self, _pid: u32, _userns: u32, _cap: u32) -> bool { false }
     /// Park (walked path, continuation) for the VFS to re-dispatch on.
     fn redirect(&self, walked: &[u8], to: &[u8]);
-    /// A symbolic link in directory `dir` of the path `full` (host paths) has the target `rest`, with the rest of the path
-    /// after it. Does it lead over a mount point of the VFS? Then the path where the walk has to go on, by a redirect.
-    fn link_leads(&self, _full: &[u8], _dir: &[u8], _rest: &[u8]) -> Option<Vec<u8>> { None }
-    /// Can `link_leads` have an answer for the calling task at all?
-    fn links_may_cross(&self) -> bool { false }
+    /// The walk of `full` stands in the directory `dir` (host paths, `dir` without links) and goes on to `name`, or up by `..`. Where
+    /// something else is mounted, by another way than the text of `full` says: the path there, for a redirect.
+    fn step_leads(&self, _full: &[u8], _dir: &[u8], _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// Can `step_leads` have an answer for `name` in some directory? Cheap: it is asked for every name behind a link.
+    fn may_lead(&self, _name: &[u8]) -> bool { false }
     /// Does some mount refuse to follow links (nosymfollow)? Then a call that did not come through the VFS's own look at the path
     /// (`open_direct`, `stat_direct`) must not follow one, wherever it is: it may lead to that mount.
     fn links_checked(&self) -> bool { false }
@@ -1002,8 +1002,10 @@ impl Serve {
         let mut cur = match self.root_node(host, &mut clean) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
         let mut it = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".");
         let mut next = it.next();
+        // Behind a link something may be mounted that the text of the path does not show: the general walk asks for it.
+        let (asks, mut moved) = (!self.canon.load(Relaxed), false);
         while let Some(cp) = next {
-            if cp == b".." { return None; }
+            if cp == b".." || moved && asks && host.may_lead(cp) { return None; }
             next = it.next();
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
            
@@ -1037,7 +1039,7 @@ impl Serve {
             // anything else (a path, `..`, a gated link, strict links) takes the general walk.
             if node.v.attr.kind() == S_IFLNK {
                 clean = false;
-                if (next.is_some() || follow) && (!self.canon.load(Relaxed) && host.links_may_cross() || host.links_checked()) { return None; }
+                if (next.is_some() || follow) && host.links_checked() { return None; }
             }
             let mut hops = 0;
             let mut resolved: Option<Vec<u8>> = None;
@@ -1051,6 +1053,8 @@ impl Serve {
                 let mut t = Vec::new();
                 if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
                 if t.is_empty() || t == b"." || t == b".." || t.contains(&b'/') { return None; }
+                if asks && host.may_lead(&t) { return None; }
+                moved = true;
                 node = match self.lookup_child(host, cur.ino, &t, lc.cx()) { Ok(n) => n, Err(_) => return None };
                 resolved = Some(t);
                 hops += 1;
@@ -1121,11 +1125,27 @@ impl Serve {
             for x in comps.iter().filter(|x| !x.is_empty() && x[..] != b"."[..]) { t.push(b'/'); t.extend_from_slice(x); }
             t
         };
+        // Where the walk stands is not what `full` says any more, once a link was followed or `..` taken.
+        let (asks, mut moved) = (!self.canon.load(Relaxed), false);
+        let crosses = |names: &[Vec<u8>], cp: &[u8], comps: &VecDeque<Vec<u8>>| -> bool {
+            if !host.may_lead(cp) { return false; }
+            let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+            for n in names { dir.push(b'/'); dir.extend_from_slice(n); }
+            if dir.is_empty() { dir.push(b'/'); }
+            let Some(mut to) = host.step_leads(full, &dir, cp) else { return false };
+            if to == b"/" { to.clear(); }
+            to.extend_from_slice(&tail(comps));
+            if to.is_empty() { to.push(b'/'); }
+            host.redirect(&normalize(full), &to);
+            true
+        };
         while let Some(cp) = comps.pop_front() {
             if cp.is_empty() || cp == b"." { continue; }
             if cp == b".." {
                 // Leaving a directory needs search permission on it.
                 if let Some(d) = stack.last() { if !self.mayf(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
+                if asks && crosses(&names, &cp, &comps) { return Err(Wr::Redirect); }
+                moved = true;
                 if jrel.is_some() {
                     // Jailed in this volume: never above the jail root (stays there like Linux).
                     if stack.len() > 1 + jdepth { stack.pop(); names.pop(); }
@@ -1148,6 +1168,7 @@ impl Serve {
             if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
+            if moved && asks && crosses(&names, &cp, &comps) { return Err(Wr::Redirect); }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
                 if host.strict_links() {
@@ -1162,16 +1183,7 @@ impl Serve {
                 let mut t = Vec::new();
                 self.fs.readlink(Ino(node.ino), &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
-                if !self.canon.load(Relaxed) && host.links_may_cross() {
-                    let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
-                    for n in &names { dir.push(b'/'); dir.extend_from_slice(n); }
-                    let mut rest = t.clone();
-                    rest.extend_from_slice(&tail(&comps));
-                    if let Some(to) = host.link_leads(full, &dir, &rest) {
-                        host.redirect(&normalize(full), &to);
-                        return Err(Wr::Redirect);
-                    }
-                }
+                moved = true;
                 if t[0] == b'/' {
                     if let Some(j) = &jrel {
                         // Re-anchor at the jail root, inside this volume: no redirect.
@@ -1204,6 +1216,22 @@ impl Serve {
         if let Some(cn) = canon.as_mut() { cn.clear(); for n in names.iter() { cn.push(b'/'); cn.extend_from_slice(n); } if cn.is_empty() { cn.push(b'/'); } }
         if let Some(ch) = chain.as_mut() { ch.clear(); ch.extend(stack.iter().map(|n| n.ino)); }
         Ok(stack.pop().unwrap())
+    }
+
+    /// The path without links of the directory that the host path `full` leads to for the caller `pid`, who may leave it by `..`.
+    /// Err(None): the walk goes on elsewhere, the redirect is set.
+    pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<Vec<u8>, Option<Errno>> {
+        let lc = LazyCred::new(host, pid);
+        let mut at: Vec<u8> = Vec::new();
+        let r = self.walk_inner(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at));
+        let n = r.map_err(|e| match e { Wr::E(e) => Some(e), Wr::Redirect => None })?;
+        if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
+        if !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
+        if n.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(n.ino), Access::Search, lc.cx()).map_err(Some)?; }
+        let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+        if at != b"/" { p.extend_from_slice(&at); }
+        if p.is_empty() { p.push(b'/'); }
+        Ok(p)
     }
 
     fn wr(&self, host: &dyn Host, r: Wr) -> Message {

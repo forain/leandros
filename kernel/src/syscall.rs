@@ -11227,17 +11227,25 @@ fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
             }
         }
     }
-    let mut host = fd_host_path(fd).ok_or(-2isize)?;
+    let at = FdPlace::of(fd);
+    let mns = sched::current_mntns();
+    if mns == 0 {
+        // Only a mount of this namespace can be bound or mounted on, by the name it has here: that has its flags.
+        if at.mnt.map_or(false, |m| !vfs::mnt_rec_mounted(m)) { return Err(-22); }
+        if let Some(n) = at.name_in_mount() { return Ok(n); }
+        // (It has none below the caller's root, or something is mounted over it.)
+        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::alias::is_gen(m.1) && vfs::mnt_rec_flags(m) != 0) { return Err(-22); }
+    }
+    let mut host = at.host.clone().ok_or(-2isize)?;
     // A cgroup2 directory reports its absolute cgroup path, but the tree is
     // served relative to the reader's cgroup namespace root: a descriptor
     // anywhere in it names the mount point /sys/fs/cgroup.
     if vfs::cgroupfs::is_path(&host) { host.truncate(vfs::cgroupfs::ROOT.len()); }
-    let mns = sched::current_mntns();
     // The mount the descriptor was opened through names it (bwrap 0.12 mounts
     // onto O_PATH fds of /newroot/<x>, whose backing is also visible under /oldroot).
     let via = if mns != 0 {
-        match vfs::fd_mnt(current_pid(), fd) {
-            Some((n, m)) if n as sched::ns::NsId == mns && m != 0 => vfs::mnt::reverse_via(mns, &host, m),
+        match at.mnt {
+            Some((n, m, _)) if n as sched::ns::NsId == mns && m != 0 => vfs::mnt::reverse_via(mns, &host, m),
             _ => None,
         }
     } else { None };
@@ -11274,7 +11282,11 @@ fn mount_target_kpath(target_m: MStr) -> Result<KPath, isize> {
 
 /// A path for mount calls, which work on the caller's mount tree: EINVAL for one outside it, as Linux
 /// for a detached mount and one of another namespace.
-fn in_tree(kp: KPath) -> Result<KPath, isize> { if kp.in_own_tree() { Ok(kp) } else { Err(-22) } }
+fn in_tree(kp: KPath) -> Result<KPath, isize> {
+    // (In namespace 0 the path alone does not tell: `KPath::via`.)
+    let there = sched::current_mntns() != 0 || kp.via.map_or(true, vfs::mnt_rec_mounted);
+    if there && kp.in_own_tree() { Ok(kp) } else { Err(-22) }
+}
 
 /// A MS_BIND source spelled `/proc/self/fd/N` where N is an opened nsfs file
 /// (bwrap's `--bind /proc/self/ns/user /run/.userns` opens the source O_PATH and

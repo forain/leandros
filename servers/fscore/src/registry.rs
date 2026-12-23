@@ -11,7 +11,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use spin::Mutex;
 
 use crate::traits::Fs;
@@ -118,7 +118,23 @@ pub(crate) fn rd_cpu() -> usize {
     { 0 }
 }
 
+/// The last names of a set of mount points, counted by hash: a walk asks for every name behind a link whether something may be
+/// mounted there. No lock, no memory; a wrong yes only costs the exact look.
+pub struct LastNames([AtomicU32; 1024]);
+impl LastNames {
+    pub const fn new() -> Self { LastNames([const { AtomicU32::new(0) }; 1024]) }
+    fn at(&self, name: &[u8]) -> &AtomicU32 {
+        let h = name.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        &self.0[((h ^ h >> 15) % 1024) as usize]
+    }
+    fn of(path: &[u8]) -> &[u8] { path.rsplit(|&b| b == b'/').next().unwrap_or(path) }
+    pub fn add(&self, mount_point: &[u8]) { self.at(Self::of(mount_point)).fetch_add(1, SeqCst); }
+    pub fn remove(&self, mount_point: &[u8]) { self.at(Self::of(mount_point)).fetch_sub(1, SeqCst); }
+    pub fn may_have(&self, name: &[u8]) -> bool { self.at(name).load(SeqCst) != 0 }
+}
+
 pub struct Registry {
+    names: LastNames,
     cur: AtomicPtr<Snapshot>,
     epoch: AtomicUsize,
     /// Reader counts per epoch parity and per CPU (cache-line padded): a route costs no write
@@ -134,6 +150,7 @@ static EMPTY: Snapshot = Snapshot { mounts: Vec::new() };
 impl Registry {
     pub const fn new() -> Self {
         Self {
+            names: LastNames::new(),
             cur: AtomicPtr::new(core::ptr::null_mut()),
             epoch: AtomicUsize::new(0),
             readers: [const { [const { Cnt(AtomicUsize::new(0)) }; RD_CPUS] }; 2],
@@ -190,11 +207,16 @@ impl Registry {
         self.read(|s| s.mounts.iter().find(|m| m.prefix == prefix).map(|m| m.route()))
     }
     pub fn len(&self) -> usize { self.read(|s| s.mounts.len()) }
+    /// Can `name` be the last name of some mount point?
+    pub fn may_have_name(&self, name: &[u8]) -> bool { self.names.may_have(name) }
 
     /// Publish `list` (already sorted) as the new snapshot and retire the old one.
     fn publish(&self, list: Vec<Arc<Mount>>) {
+        for m in list.iter() { self.names.add(&m.prefix); }
         let new = Box::into_raw(Box::new(Snapshot { mounts: list }));
         let old = self.cur.swap(new, SeqCst);
+        // (It is freed below at the earliest.)
+        if !old.is_null() { for m in unsafe { (*old).mounts.iter() } { self.names.remove(&m.prefix); } }
         self.epoch.fetch_add(1, SeqCst);
         // A routing input changed: every `vfast` memo made before this is dead (after the swap, so a filler that
         // read the generation afterwards also read the new table).
@@ -401,6 +423,19 @@ mod tests {
         assert_eq!(a.dev, d);
         assert_ne!(b.dev, d);
         assert_eq!(dev_major_minor(b.dev).0, 0);
+    }
+
+    #[test]
+    fn names_of_mount_points() {
+        let r = Registry::new();
+        assert!(!r.may_have_name(b"disk"));
+        for i in 0..300 { r.add(format!("/run/{i}/merged").as_bytes(), i + 1, "x", None, 0); }
+        r.add(b"/mnt/disk", 1000, "x", None, 0);
+        assert!(r.may_have_name(b"disk") && r.may_have_name(b"merged") && !r.may_have_name(b"mnt"));
+        assert!(r.rename(b"/mnt/disk", 1000, b"/mnt/other"));
+        assert!(!r.may_have_name(b"disk") && r.may_have_name(b"other"));
+        for i in 0..300 { assert!(r.may_have_name(b"merged")); r.remove(format!("/run/{i}/merged").as_bytes(), i + 1); }
+        assert!(!r.may_have_name(b"merged") && r.may_have_name(b"other"));
     }
 
     #[test]
