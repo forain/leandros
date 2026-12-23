@@ -149,7 +149,7 @@ pub mod hw {
     static REPORTED: AtomicBool = AtomicBool::new(false);
 
     /// `hevc.reset=` on the kernel command line: 1 = reset the decoder after a timeout and go on, 2 = also take the first job
-    /// for a timeout (a test of the reset), 0 (default until the reset is proven on a board) = the decoder stays off.
+    /// for a timeout (a test of the reset), 3 / 4 = the same for the first job still running in phase 1 / phase 2, 0 (default until the reset is proven on a board) = the decoder stays off.
     static RESET: AtomicU32 = AtomicU32::new(0);
     /// Resets since the last picture that was decoded.
     static RESETS: AtomicU32 = AtomicU32::new(0);
@@ -193,6 +193,8 @@ pub mod hw {
         wr(core.intc, 0, 0);
         let _ = rd(core.intc, 0);
         pause_ms(1); // a handler that read the base before the swap is through
+        // Where the job was: phase 1 has work left while the first is below the second.
+        let at = [RPI_CFSTATUS, RPI_CFNUM, RPI_STATUS, RPI_STATUS2].map(|r| core.r(r));
         let off = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 0]).is_some();
         let was_off = off && fw_tag(hhdm, 0x0003_0001, &[FW_CLK_HEVC, 0]).map_or(false, |s| s[1] & 1 == 0);
         pause_ms(10);
@@ -202,17 +204,41 @@ pub mod hw {
         pause_ms(1);
         let after = REGS.map(|r| core.r(r));
         let ok = sizing::reset_proven(was_off, &before, &after) && serror().is_none();
-        serial_debug(&format!("[hevc] reset: clock off={} registers {:x?} -> {:x?}: {}\n", was_off, before, after, if ok { "done" } else { "NOT reset" }));
+        serial_debug(&format!("[hevc] reset: at {:x?} clock off={} registers {:x?} -> {:x?}: {}\n", at, was_off, before, after, if ok { "done" } else { "NOT reset" }));
         core.reset_irq();
         INTC_VA.store(intc, Ordering::Release);
         PENDING.store(0, Ordering::Release);
         ok
     }
 
+    /// Nothing the hardware writes for this job changes any more. Cleared registers say nothing about writes that
+    /// were already on their way.
+    fn writes_ended(b: &PicBufs) -> bool {
+        let sums = || -> alloc::vec::Vec<u64> {
+            [b.pu, b.coeff].into_iter().chain(b.extra.iter().copied()).map(|d| { d.flush(); sizing::checksum(d.bytes()) }).collect()
+        };
+        let first = sums();
+        pause_ms(100);
+        let ok = first == sums();
+        serial_debug(if ok { "[hevc] reset: no writes afterwards\n" } else { "[hevc] reset: STILL WRITING\n" });
+        ok
+    }
+
+    /// The test modes 3 and 4: true for the first job that is still running shortly after its start.
+    fn cut_short(core: &Core, mode: u32, bit: u32) -> bool {
+        if RESET.load(Ordering::Relaxed) != mode { return false; }
+        let t0 = now_us();
+        while now_us().wrapping_sub(t0) < 20 { core::hint::spin_loop(); }
+        // Finished already: the next one then.
+        if PENDING.load(Ordering::Acquire) & bit != 0 || rd(core.intc, 0) & bit != 0 { return false; }
+        RESET.store(1, Ordering::Relaxed);
+        true
+    }
+
     /// Phase `phase` timed out with status `st`: reset the decoder, or switch it off for good.
     fn timed_out(core: &Core, b: &PicBufs, phase: u8, st: u32, serror: SerrorCheck) -> RunError {
         let off = if phase == 1 { RunError::Phase1Timeout(st) } else { RunError::Phase2Timeout(st) };
-        if RESET.load(Ordering::Relaxed) != 0 && RESETS.fetch_add(1, Ordering::Relaxed) < sizing::RESETS_MAX && reset(core, serror) {
+        if RESET.load(Ordering::Relaxed) != 0 && RESETS.fetch_add(1, Ordering::Relaxed) < sizing::RESETS_MAX && reset(core, serror) && writes_ended(b) {
             // What it wrote until then must have stayed inside its buffers.
             return match check_guards(b) { Ok(()) => RunError::TimedOut(phase, st), Err(e) => e };
         }
@@ -330,7 +356,7 @@ pub mod hw {
             self.arm(IC_ACTIVE1_INT);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.addr(RPI_CFBASE, b.cmds.phys as u64);
-            if !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) || RESET.compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            if cut_short(self, 3, IC_ACTIVE1_INT) || !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) || RESET.compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 return Err(timed_out(self, b, 1, self.r(RPI_STATUS), serror));
             }
             check_guards(b)?;
@@ -366,7 +392,7 @@ pub mod hw {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.arm(IC_ACTIVE2_INT);
             self.a(RPI_NUMROWS, plan.ctb_height);
-            if !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
+            if cut_short(self, 4, IC_ACTIVE2_INT) || !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
                 return Err(timed_out(self, b, 2, self.r(RPI_STATUS2), serror));
             }
             check_guards(b)?;

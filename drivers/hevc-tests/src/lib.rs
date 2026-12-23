@@ -271,6 +271,19 @@ mod tests {
     }
 
     #[test]
+    fn checksum_sees_every_byte() {
+        use super::sizing::checksum;
+        let mut b = vec![0u8; 131];
+        let zero = checksum(&b);
+        for i in 0..b.len() {
+            b[i] = 1;
+            assert_ne!(checksum(&b), zero, "byte {}", i);
+            b[i] = 0;
+        }
+        assert_eq!(checksum(&b), zero);
+    }
+
+    #[test]
     fn reset_is_proven_by_cleared_registers_only() {
         use super::sizing::reset_proven;
         assert!(reset_proven(true, &[0x40, 0, 7], &[0, 0, 0]));

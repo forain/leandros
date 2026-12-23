@@ -25,6 +25,15 @@ pub const STATUS_PU_EXHAUSTED: u32 = 16;
 /// Upper bound for a grown scratch buffer (stops a hostile stream from eating memory).
 pub const SCRATCH_MAX: usize = 96 << 20;
 
+/// FNV-1a over 8-byte words (and the bytes left over): did a buffer change?
+pub fn checksum(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut w = b.chunks_exact(8);
+    for c in &mut w { h = (h ^ u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).wrapping_mul(0x0000_0100_0000_01b3); }
+    for c in w.remainder() { h = (h ^ *c as u64).wrapping_mul(0x0000_0100_0000_01b3); }
+    h
+}
+
 /// Timeouts in a row after which the decoder is no longer reset but stays off.
 pub const RESETS_MAX: u32 = 3;
 
