@@ -220,6 +220,20 @@ pub(crate) fn holder_of(addr: IpAddress) -> Option<Sid> {
     (0..n).find(|&i| t[i].cfg.map_or(false, |c| c.addr == a)).map(|i| sid_of(i as u8))
 }
 
+/// The stack of interface `index` of namespace `ns` (Linux dev_get_by_index),
+/// the only way from a number a program gives to a stack.
+pub(crate) fn sid_in_ns(ns: u16, index: i32) -> Option<Sid> {
+    let i = u32::try_from(index).ok()?;
+    let sid = if ns == 0 && (1..=FIRST_DYN as u32).contains(&i) { (i - 1) as Sid } else { crate::vif::sid_by_index(ns, i)? };
+    crate::stack_for(sid).is_some().then_some(sid)
+}
+
+/// The stack of namespace `ns` that holds address `a` (Linux ip_dev_find).
+pub(crate) fn sid_of_addr(ns: u16, a: IpAddress) -> Option<Sid> {
+    if is_loopback(a) { return if ns == 0 { Some(LO) } else { crate::vif::lo_up_sid(ns) }; }
+    crate::stack_holding(ns, a)
+}
+
 /// Weak host receive (Linux's default): a unicast IPv4 packet that arrived
 /// on `netif` for an address another interface holds is that interface's,
 /// so it goes to the holder's stack (sockets live per stack). `None` when
@@ -462,6 +476,12 @@ pub fn any_ipv4_address() -> bool {
     let n = netdev::count().min(MAX_NETIF);
     let t = IFRT.lock();
     t.iter().take(n).any(|r| r.cfg.is_some())
+}
+
+/// Append the address of every NIC to `out`.
+pub(crate) fn nic_addrs(out: &mut alloc::vec::Vec<[u8; 4]>) {
+    let n = netdev::count().min(MAX_NETIF);
+    out.extend(IFRT.lock().iter().take(n).filter_map(|r| r.cfg.map(|c| c.addr)));
 }
 
 /// True when `d` is the address of one of the NICs.

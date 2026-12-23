@@ -118,6 +118,8 @@ Options:
                              pkauth   leandros-sysbus pk-auth-test alone (the password question of package changes)
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
+                             unixsock /bin/scmtest and /bin/scmtest bind (AF_UNIX state checks)
+                             peercred /bin/scmtest and /bin/scmtest cred (SO_PEERCRED, getsockopt lengths)
                              udp      /bin/udptest alone
                              tcpresv  /bin/tcpresv alone (large TCP send/recv, peek, close/RST stress)
                              vfs      /bin/vfstest alone (flock, POSIX + OFD byte-range locks, renames, perms)
@@ -704,7 +706,7 @@ SUITES = {
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
-    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
+    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/exectest outdir", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
@@ -746,7 +748,7 @@ SUITES = {
                 # aarch64 only: the x86_64 megadriver has no v3d.
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/clocktest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
-                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/pkttest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/tcpresv", "/bin/pcachetest",
+                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/pkttest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/scmtest mcastns", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
                 "/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs",
                 "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
@@ -911,6 +913,8 @@ SUITES = {
     "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "net": ["/bin/nettest"],
+    "unixsock": ["/bin/scmtest", "/bin/scmtest bind"],
+    "peercred": ["/bin/scmtest", "/bin/scmtest cred"],
     "netlink": ["/bin/netlinktest"],
     "nft": ["/bin/nfttest"],
     "tun": ["/bin/tuntest"],
@@ -929,7 +933,7 @@ SUITES = {
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
-    "udp": ["/bin/udptest", "/bin/scmtest udpmax", "/bin/scmtest ping"],
+    "udp": ["/bin/udptest", "/bin/scmtest udpmax", "/bin/scmtest ping", "/bin/scmtest mcastns"],
     # Large TCP send/recv reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "tcpresv": ["/bin/tcpresv"],
     "tcpstream": ["/bin/tcpstream 4"],
@@ -1160,7 +1164,7 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing: run it with `fleet perf`
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
-    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
+    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/fdmaxtest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],

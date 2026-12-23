@@ -320,9 +320,19 @@ static void nl_connect_test(void) {
  * the DOWN lo first, then RTM_NEWLINK IFF_UP. Its reply reader insists on
  * nlmsg_pid == getpid() (the pid-namespace-local pid), else it returns -1
  * with a stale errno ("No child process"). */
-static int nl_do_pid(int s, struct nlb *m, unsigned *pid_out) {
+/* How a request goes out: without a destination, or to nl_pid 0 by sendto or sendmsg. */
+enum { NL_SEND, NL_SENDTO, NL_SENDMSG };
+static ssize_t nl_send_as(int s, struct nlb *m, int form) {
+    struct sockaddr_nl to; memset(&to, 0, sizeof to); to.nl_family = AF_NETLINK;
+    struct iovec v = { m->b, m->len };
+    struct msghdr h; memset(&h, 0, sizeof h);
+    h.msg_name = &to; h.msg_namelen = sizeof to; h.msg_iov = &v; h.msg_iovlen = 1;
     ((struct nlmsghdr *)m->b)->nlmsg_len = m->len;
-    if (send(s, m->b, m->len, 0) != m->len) return -1;
+    return form == NL_SEND ? send(s, m->b, m->len, 0) : form == NL_SENDTO ? sendto(s, m->b, m->len, 0, (struct sockaddr *)&to, sizeof to)
+         : sendmsg(s, &h, 0);
+}
+static int nl_do_as(int s, struct nlb *m, unsigned *pid_out, int form) {
+    if (nl_send_as(s, m, form) != m->len) return -1;
     char rb[2048];
     ssize_t n = recv(s, rb, sizeof rb, 0);
     struct nlmsghdr *h = (struct nlmsghdr *)rb;
@@ -330,6 +340,7 @@ static int nl_do_pid(int s, struct nlb *m, unsigned *pid_out) {
     *pid_out = h->nlmsg_pid;
     return -((struct nlmsgerr *)NLMSG_DATA(h))->error;
 }
+static int nl_do_pid(int s, struct nlb *m, unsigned *pid_out) { return nl_do_as(s, m, pid_out, NL_SEND); }
 static int bwrap_lo_body(void) {
     alarm(20);
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID) != 0) return 1;
@@ -355,6 +366,94 @@ static int bwrap_lo_body(void) {
     }
     int st = 0; waitpid(k, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
+}
+
+/* Linux netlink_net_capable: a change needs CAP_NET_ADMIN of the task that
+ * sends and, unless the send names its destination, of the one that opened
+ * the socket. In a new network namespace, as
+ * root: a socket opened with effective uid 1000 reads, and changes something only by a
+ * send with an address. */
+static int nl_open_as(uid_t u, int proto) {
+    if (seteuid(u) != 0) return -1;
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto);
+    if (seteuid(0) != 0) return -1;
+    return s;
+}
+static int nl_lo_up(void) {
+    struct ifreq r; memset(&r, 0, sizeof r); strcpy(r.ifr_name, "lo");
+    int s = socket(AF_INET, SOCK_DGRAM, 0), e = ioctl(s, SIOCGIFFLAGS, &r);
+    close(s);
+    return e == 0 && (r.ifr_flags & IFF_UP) != 0;
+}
+static int nl_opener_body(void) {
+    alarm(20);
+    if (unshare(CLONE_NEWNET) != 0) return 1;
+    int low = nl_open_as(1000, NETLINK_ROUTE), root = nl_open_as(0, NETLINK_ROUTE);
+    if (low < 0 || root < 0) return 2;
+    unsigned pid;
+    struct nlb m;
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    i.ifi_index = 1; i.ifi_flags = IFF_UP; i.ifi_change = IFF_UP;
+    struct ifaddrmsg a; memset(&a, 0, sizeof a);
+    a.ifa_family = AF_INET; a.ifa_prefixlen = 8; a.ifa_index = 1;
+    a.ifa_scope = RT_SCOPE_HOST; // as the 127.0.0.1 that lo gets when it goes up
+    struct in_addr in; inet_pton(AF_INET, "127.0.0.2", &in);
+    for (int k = 0; k < 2; k++) {
+        int s = k ? root : low, want = k ? 0 : EPERM;
+        nl_begin(&m, RTM_NEWLINK, NLM_F_ACK, &i, sizeof i);
+        if (nl_do_pid(s, &m, &pid) != want || nl_lo_up() != k) return 3 + k;
+        nl_begin(&m, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK, &a, sizeof a);
+        nl_attr(&m, IFA_LOCAL, &in, 4);
+        nl_attr(&m, IFA_ADDRESS, &in, 4);
+        if (nl_do_pid(s, &m, &pid) != want) return 5 + k;
+    }
+    // With a destination only the sender counts: lo down, then up again.
+    for (int f = NL_SENDTO; f <= NL_SENDMSG; f++) {
+        i.ifi_flags = f == NL_SENDTO ? 0 : IFF_UP;
+        nl_begin(&m, RTM_NEWLINK, NLM_F_ACK, &i, sizeof i);
+        if (nl_do_as(low, &m, &pid, f) != 0 || nl_lo_up() != (f == NL_SENDMSG)) return 15 + f;
+    }
+    // The sender's rights always count: both sockets used as uid 1000.
+    i.ifi_flags = 0;
+    for (int k = 0; k < 6; k++) {
+        if (seteuid(1000) != 0) return 7;
+        nl_begin(&m, RTM_NEWLINK, NLM_F_ACK, &i, sizeof i);
+        int e = nl_do_as(k & 1 ? root : low, &m, &pid, k / 2);
+        if (seteuid(0) != 0 || e != EPERM || !nl_lo_up()) return 8;
+    }
+    // A destination is a whole sockaddr_nl.
+    struct sockaddr_nl to; memset(&to, 0, sizeof to); to.nl_family = AF_NETLINK;
+    if (sendto(root, m.b, m.len, 0, (struct sockaddr *)&to, sizeof to - 1) != -1 || errno != EINVAL) return 18;
+    to.nl_family = AF_INET;
+    if (sendto(root, m.b, m.len, 0, (struct sockaddr *)&to, sizeof to) != -1 || errno != EINVAL || !nl_lo_up()) return 19;
+    // Reading needs no rights.
+    static char b[16384];
+    if (dump(low, RTM_GETLINK, 77, b, sizeof b) <= 0) return 9;
+    // nfnetlink: NFT_MSG_GETGEN, answered or EPERM.
+    for (int c = 0; c < 4; c++) {
+        int k = c != 0, f = c > 1 ? c - 1 : NL_SEND; // opened as uid 1000, but for c 1
+        int s = nl_open_as(c == 1 ? 0 : 1000, NETLINK_NETFILTER);
+        if (s < 0) return 10;
+        unsigned char g[4] = { AF_INET, 0, 0, 0 };
+        nl_begin(&m, (10 << 8) | 16, 0, g, sizeof g);
+        if (nl_send_as(s, &m, f) != m.len) return 11;
+        ssize_t n = recv(s, b, sizeof b, 0);
+        struct nlmsghdr *h = (struct nlmsghdr *)b;
+        if (n < (ssize_t)NLMSG_HDRLEN) return 12;
+        int denied = h->nlmsg_type == NLMSG_ERROR && ((struct nlmsgerr *)NLMSG_DATA(h))->error == -EPERM;
+        if (denied == k) return 13 + k;
+        close(s);
+    }
+    return 0;
+}
+static void nl_opener(void) {
+    if (geteuid() != 0) { printf("SKIP netlink opener's rights (not root)\n"); return; }
+    fflush(stdout);
+    pid_t k = fork();
+    if (k == 0) _exit(nl_opener_body());
+    int st = 0; waitpid(k, &st, 0);
+    if (st) printf("  netlink opener: status %#x\n", st);
+    CHECK("netlink asks for the rights of the sender, and of the opener without a destination", k > 0 && st == 0);
 }
 
 /* ---- event-driven RTNLGRP notifications (lane rtnlev) ------------------------
@@ -411,6 +510,38 @@ static int sioc_addr(int u, unsigned long cmd, const char *ifn, const char *ip) 
     sin->sin_family = AF_INET; inet_pton(AF_INET, ip, &sin->sin_addr);
     return ioctl(u, cmd, &ifr) == 0 ? 0 : errno;
 }
+/* A membership ends with its interface: the socket joins again on the next one, with a source filter each time. */
+static int mcgone_body(void) {
+    alarm(30);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 1;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), u = socket(AF_INET, SOCK_DGRAM, 0);
+    for (int k = 0; k < 4; k++) {
+        if (nl_newlink_kind(s, "mg0", "veth", "mg1") != 0) return 2;
+        int i = if_nametoindex("mg0");
+        if (!i || nl_link(s, RTM_SETLINK, 0, i, IFF_UP, IFF_UP, 0, NULL, NULL) != 0) return 3;
+        struct ip_mreqn m; memset(&m, 0, sizeof m);
+        inet_pton(AF_INET, "239.77.2.1", &m.imr_multiaddr); m.imr_ifindex = i;
+        if (setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) != 0) return 10 + k;
+        struct group_source_req g; memset(&g, 0, sizeof g);
+        struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;
+        a.sin_addr = m.imr_multiaddr; memcpy(&g.gsr_group, &a, sizeof a);
+        inet_pton(AF_INET, "192.0.2.9", &a.sin_addr); memcpy(&g.gsr_source, &a, sizeof a);
+        g.gsr_interface = i;
+        if (setsockopt(u, IPPROTO_IP, MCAST_BLOCK_SOURCE, &g, sizeof g) != 0) return 20 + k;
+        if (setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) != -1 || errno != EADDRINUSE) return 30 + k;
+        if (nl_link(s, RTM_DELLINK, 0, i, 0, 0, 0, NULL, NULL) != 0) return 4;
+    }
+    return 0;
+}
+static void mcgone(void) {
+    fflush(stdout);
+    pid_t k = fork();
+    if (k == 0) _exit(mcgone_body());
+    int st = 0; waitpid(k, &st, 0);
+    if (st) printf("  multicast membership: status %#x\n", st);
+    CHECK("a multicast membership ends with its interface", k > 0 && st == 0);
+}
+
 static int addrcheck_body(void) {
     int bad = 0;
 #define A(name, cond) do { if (cond) printf("PASS %s\n", name); else { bad++; printf("FAIL %s\n", name); } } while (0)
@@ -916,6 +1047,8 @@ static void msg_lengths(void) {
 
 int main(void) {
     rtnl_write_tests();
+    nl_opener();
+    mcgone();
     v6_tests();
     int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     CHECK("socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)", s >= 0);

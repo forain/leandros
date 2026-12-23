@@ -11,7 +11,7 @@ by hand, `btd &` as root once `/dev/hci0` exists. Without a controller btd print
 inherited fd, any byte stream), `--sock PATH`, `--keys PATH`. Other flags: `--idle-ms N` (idle ACL
 disconnect, default 5 s), `--grace-ms N` (grace for incoming links from bonded devices, default 20 s),
 `--accept-peripheral` (see [Incoming links](#g-incoming-links-page-crossing-and-reconnect)).
-`btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR`
+`btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off`
 is the command-line client.
 
 Layering:
@@ -80,6 +80,9 @@ Requests (client -> btd):
 | 0x13 | REMOVE  | bdaddr[6]                     | RESULT(op=0x13) |
 | 0x14 | INFO    | -                             | INFO |
 | 0x15 | DISCONNECT | bdaddr[6]                  | RESULT(op=0x15) |
+| 0x16 | CANCEL_PAIR | bdaddr[6]                 | RESULT(op=0x16); each open PAIR gets status 11 |
+| 0x17 | BLOCK   | bdaddr[6] on:u8               | RESULT(op=0x17) |
+| 0x18 | POWER   | on:u8                         | RESULT(op=0x18), before the change is complete (see INFO) |
 
 Replies / events (btd -> client):
 
@@ -90,13 +93,13 @@ Replies / events (btd -> client):
 | 0x84 | CLOSED         | cid:u16 reason:u8 (status code) |
 | 0x85 | INCOMING       | cid:u16 bdaddr[6] psm:u16 peer_mtu:u16 |
 | 0x86 | LINK           | bdaddr[6] up:u8 incoming:u8 (BR/EDR ACL up/down; sent to LISTEN owners) |
-| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
+| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted, 32 blocked, 64 input channel open) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
 | 0x91 | RESULT         | op:u8 status:u8 |
-| 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead) name… |
+| 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead, 3 switched off) name… |
 
 Status codes: 0 ok, 1 no controller/not ready, 2 page timeout (unreachable), 3 auth failed,
 4 refused (PSM not supported), 5 security block, 6 no resources, 7 busy, 8 bad request,
-9 timeout, 10 remote closed / link lost, 11 local close.
+9 timeout, 10 remote closed / link lost, 11 local close, 12 device blocked, 13 not saved (below).
 
 Semantics:
 - CONNECT brings up the ACL link if needed (Create_Connection). For any PSM other than SDP (1) the
@@ -107,15 +110,32 @@ Semantics:
   just-works; numeric comparison auto-accepted), else legacy PIN `0000`. For a device that is already
   paired it checks the stored key and replaces it only if the device no longer accepts it.
 - Channels belong to the client socket that opened/accepted them; when it disconnects btd closes
-  them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy).
+  them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy), and PSMs below
+  0x1001 only by root (status 4), as on Linux. A device may have 16 channels at a time, all
+  together 512. PDUs longer than our MTU are dropped.
+- btd never waits for a client: up to 256 KiB of answers and events wait for each one, then it is disconnected. At most
+  64 clients that are not root's, 12 of one user, are connected at a time. One client may have 32 channels, 4 open PAIR
+  requests and 4 LISTENs.
 - Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
   only when the channel is open. Unlistened PSMs get "PSM not supported".
+- Each link has its own send queue of at most 64 KiB; what does not fit is dropped, echo answers first. Links take turns, and
+  none may hold all of the controller's buffers. What waits is dropped when btd ends the link, and channel data waits while
+  the link is not secure.
 - SEND payload <= peer_mtu (larger SDUs are dropped with a log line). btd fragments into ACL.
   SEND on an unknown/foreign cid answers CLOSED(cid, 8).
 - An ACL link with no channels and no pending op is disconnected after 5 s (`--idle-ms`); the rule does not
   fire on security traffic, and an incoming link from a bonded device gets a 20 s grace (`--grace-ms`).
 - Link keys: `/var/lib/bluetooth/linkkeys`, one line per device:
-  `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename).
+  `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename, both synced; after a failed write the old
+  file stays and btd tries again every 10 s; a new key is written before btd sends anything else). File 0600, directory 0700, both root's.
+- A key or settings file that cannot be read whole is not replaced. btd tries again every 10 s and at each request that
+  changes it. Until then REMOVE, BLOCK and POWER get status 13 and are applied to the file once it can be read (REMOVE and
+  BLOCK work at once until then), PAIR is refused with 13, and without the settings the radio stays off, because btd does not
+  know which devices are blocked.
+- BLOCK ends the link and pairing with a device and refuses all its connections and pairings until it is unblocked or
+  removed; its key stays. POWER off ends every link, stops scanning and advertising and then resets the controller, which
+  leaves it in standby; every request for a connection gets status 1. POWER on sets the controller up again. Both are kept in
+  `/var/lib/bluetooth/settings` (0600; `powered on|off`, `blocked ADDR` lines) and apply again after a restart.
 - LE: scan only (advertising reports -> DEVICE with flag 4). Incoming LE links get ATT (MTU 23,
   everything else "request not supported") and SMP ("pairing not supported") stubs. HOGP later.
 
@@ -129,9 +149,10 @@ StopDiscovery (10 min cap); Pair = PAIR (`Already Exists` for a paired device); 
 Connect on an input-class device (major class 5) pairs it first if it is not paired, then appends `AA:BB:CC:DD:EE:FF` to bthid's spool
 `/run/bluetooth/bthid.connect` (bthid creates it root:bluetooth 0660) and waits up to 15 s for the link; other
 devices get an SDP channel held open until Disconnect. Connected/Paired come from btd DEVICES,
-polled every 1.5 s. Powered is a soft switch (btd keeps the controller up). Agents are accepted
+polled every 1.5 s. Powered = POWER (the adapter object stays while it is off), Blocked = BLOCK. Agents are accepted
 and never called (btd pairs just-works). When a paired device does not accept its key, Connect fails with
-`br-connection-key-missing` (as BlueZ); the user removes the device and pairs it again. Test: `dbus-run-session -- leandros-sysbus bluez-test`
+`br-connection-key-missing` (as BlueZ), and when the device called by itself the shim shows a desktop notification (at most
+one in 10 minutes for a device); the user removes the device and pairs it again. CancelPairing = CANCEL_PAIR. Test: `dbus-run-session -- leandros-sysbus bluez-test`
 (regress), which runs `bttest serve SOCK KEYS` (btd on the scripted controller).
 
 ## D. Pi 5 transport: UART HCI bring-up (`drivers/src/bt/`)
@@ -195,8 +216,8 @@ with a synthetic interface, because QEMU has no USB Bluetooth controller.
 
 `userland/bthid` is the HID host (`lane/bthid`). It is a btd client that listens on PSMs 0x11 and 0x13, runs its
 own SDP client on PSM 1 (PnP record for vendor/product, HID descriptor list with continuation), opens HIDP
-control and interrupt channels for outgoing connects and accepts incoming reconnects. It caches descriptors in
-`/var/lib/bluetooth/hid-<ADDR>` and keeps `/var/lib/bluetooth/hid-devices`. A report-descriptor parser
+control and interrupt channels for outgoing connects and accepts incoming reconnects. It caches descriptors (at most
+4096 bytes) in `/var/lib/bluetooth/hid-<ADDR>` once the device's HID channels are open, and keeps `/var/lib/bluetooth/hid-devices`. A report-descriptor parser
 maps devices to a gamepad, keyboard or mouse role, one evdev node each; gamepads are normalised like Linux
 (`-32768..32767` sticks, `0..255` triggers, hat, positional `BTN_SOUTH..`). Quirk paths exist for DS4,
 DualSense, Switch Pro and 8BitDo in Switch mode (`057e:2009`) and a generic path for 8BitDo D-input and Xbox One S
@@ -242,11 +263,11 @@ auto-reconnected (user-confirmed). Incoming connection under role `0x00` showed 
 - **Pairing needs the user.** Every kind of pairing (legacy PIN, SSP; SMP is always refused) is answered positively only
   while a PAIR request for that address is open. Connections, those of `bthid` included, never count as one.
 - **Keys stay.** A stored link key is replaced only inside a PAIR request, never by a weaker kind of key (legacy PIN <
-  unauthenticated P-192 < unauthenticated P-256 < authenticated P-192 < authenticated P-256; debug keys are never taken),
+  unauthenticated P-192 < unauthenticated P-256 < authenticated P-192 < authenticated P-256; debug keys are never taken or loaded),
   and it stays stored until the new one has arrived. Only REMOVE deletes it.
 - **Secure link.** btd authenticated the device itself with the stored key (in whichever role; encryption or
   authentication started by the device is no substitute), encryption is on, and the encryption key has 7 to 16 bytes
-  (`Read_Encryption_Key_Size`, read again after every key refresh). A key made with Secure Connections needs AES-CCM.
+  (`Read_Encryption_Key_Size`, read again after every key refresh, before any further data). A key made with Secure Connections needs AES-CCM.
   Channels open and carry data only on a secure link; the one exception is SDP to a device that is not paired. When
   encryption goes off, data stops until the device has been authenticated again, for at most 10 s.
 - **Failure.** A paired device that fails any of this is disconnected (reason 0x05). Its key is kept, clients get status 3,

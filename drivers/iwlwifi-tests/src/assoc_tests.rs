@@ -207,3 +207,11 @@ fn ht_rate_codes() {
     assert_eq!((lq[4], lq[5], lq[6], lq[7]), (0, 3, ANT_A, 3));
     assert_eq!(u32_at(&lq, 20), ht_rate(4, false, ANT_A));
 }
+
+#[test]
+fn removing_a_pairwise_key_empties_its_slot() {
+    let k = remove_sta_key(1, 0);
+    assert_eq!(k.len(), 64);
+    assert_eq!(&k[..4], &[1, 0, 0x08, 0x08]); // key map | not valid
+    assert!(k[4..].iter().all(|b| *b == 0));
+}

@@ -12,7 +12,11 @@ use syngate::{Frames, GateRx};
 
 /// The vif as a smoltcp device for one poll: `rx` was drained from the vif's
 /// queue before the stack lock was taken, `tx` is delivered after it is dropped.
-pub(crate) struct FrameDev { pub rx: VecDeque<Vec<u8>>, pub tx: Vec<Vec<u8>>, pub mtu: usize }
+/// The first `local` frames of `rx` are what this stack sent to itself.
+pub(crate) struct FrameDev { rx: VecDeque<Vec<u8>>, pub tx: Vec<Vec<u8>>, mtu: usize, local: usize, was_local: bool }
+impl FrameDev {
+    pub(crate) fn new(rx: VecDeque<Vec<u8>>, local: usize, mtu: usize) -> Self { Self { rx, tx: Vec::new(), mtu, local, was_local: false } }
+}
 pub struct FrameTx<'a>(&'a mut Vec<Vec<u8>>);
 
 impl<'a> smoltcp::phy::TxToken for FrameTx<'a> {
@@ -38,6 +42,8 @@ impl smoltcp::phy::Device for FrameDev {
 
     fn receive(&mut self, _ts: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let f = self.rx.pop_front()?;
+        self.was_local = self.local > 0;
+        self.local = self.local.saturating_sub(1);
         Some((GateRx(f, None), FrameTx(&mut self.tx)))
     }
     fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> {
@@ -53,5 +59,7 @@ impl smoltcp::phy::Device for FrameDev {
 
 impl Frames for FrameDev {
     fn frame<'a>(mut rx: GateRx) -> Vec<u8> where Self: 'a { core::mem::take(&mut rx.0) }
+    fn token(&mut self) -> FrameTx<'_> { FrameTx(&mut self.tx) }
+    fn via(&self) -> Option<Sid> { self.was_local.then_some(LO) }
 }
 

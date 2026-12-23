@@ -111,9 +111,19 @@ fn sext(v: u32, n: usize) -> i32 {
     match n { 1 => v as u8 as i8 as i32, 2 => v as u16 as i16 as i32, _ => v as i32 }
 }
 
+/// Longest report descriptor taken (Linux HID_MAX_DESCRIPTOR_SIZE).
+pub const MAX_DESCRIPTOR: usize = 4096;
+/// Most input fields and usages taken from a descriptor (Linux HID_MAX_FIELDS,
+/// HID_MAX_USAGES).
+pub const MAX_FIELDS: usize = 256;
+pub const MAX_USAGES: usize = 12288;
+/// Most attribute-list bytes collected from one SDP answer with continuations.
+pub const MAX_SDP_LISTS: usize = 32 * 1024;
+
 /// Parse a HID report descriptor (HID 1.11 §6.2.2). Malformed trailing bytes
 /// end the parse; whatever was understood is kept.
 pub fn parse_descriptor(d: &[u8]) -> Descriptor {
+    let d = &d[..d.len().min(MAX_DESCRIPTOR)];
     let mut out = Descriptor::default();
     let mut g = Globals::default();
     let mut stack: Vec<Globals> = Vec::new();
@@ -121,6 +131,7 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
     let mut umin: Option<u32> = None;
     let mut umax: Option<u32> = None;
     let mut depth = 0u32;
+    let mut total = 0usize;
     let mut app = 0u32;
     // Next free bit per report id.
     let mut next_bit = [0u32; 256];
@@ -163,6 +174,8 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
                     // negative (e.g. 0x26 0xFF 0x00 is fine, 0x25 0xFF is not).
                     if g.lmin >= 0 && lmax < g.lmin { lmax = sext_fix(lmax, lmin_n); }
                     let bit = next_bit[g.id as usize];
+                    total += us.len();
+                    if out.fields.len() >= MAX_FIELDS || total > MAX_USAGES { break; }
                     out.fields.push(Field { report_id: g.id, bit, size, count, flags: v,
                         lmin: g.lmin, lmax, usages: us, app });
                     next_bit[g.id as usize] = bit + size as u32 * count as u32;
@@ -515,7 +528,7 @@ impl HidDevice {
                 for k in 0..count as u32 {
                     let v = get(k);
                     if v < lmin || v > lmax { continue; }
-                    let Some(&u) = usages.get((v - lmin) as usize) else { continue };
+                    let Some(&u) = usages.get((v as i64 - lmin as i64) as usize) else { continue };
                     if u == KBD | 1 { rollover = true; }
                     let code = self.array_code(role, u);
                     if code != 0 && !now.contains(&code) { now.push(code); }
@@ -562,7 +575,7 @@ impl HidDevice {
                 SIM_BRAKE => self.pad(out, Axis::L2, v, lmin, lmax),
                 SIM_ACCEL => self.pad(out, Axis::R2, v, lmin, lmax),
                 GD_HAT => {
-                    let span = lmax - lmin + 1;
+                    let span = lmax as i64 - lmin as i64 + 1;
                     let pos = if v < lmin || v > lmax || (flags & F_NULL != 0 && span < 1) { None }
                         else if span == 4 { Some(((v - lmin) * 2) as u32) }
                         else if span == 8 { Some((v - lmin) as u32) } else { None };
@@ -689,8 +702,11 @@ pub fn sdp_response(pdu: &[u8], acc: &mut Vec<u8>) -> Option<Vec<u8>> {
     if pdu.len() < 7 || pdu[0] != 0x07 { return None; }
     let n = u16::from_be_bytes([pdu[5], pdu[6]]) as usize;
     let body = pdu.get(7..7 + n)?;
-    acc.extend_from_slice(body);
     let cl = *pdu.get(7 + n)? as usize;
+    // At most 16 bytes of continuation state (Core spec vol 3 part B 4.3), and
+    // every partial answer must bring something.
+    if cl > 16 || (cl > 0 && n == 0) || acc.len() + n > MAX_SDP_LISTS { return None; }
+    acc.extend_from_slice(body);
     Some(pdu.get(8 + n..8 + n + cl)?.to_vec())
 }
 
@@ -738,7 +754,7 @@ pub fn sdp_hid_descriptor(lists: &[u8]) -> Option<Vec<u8>> {
                 let kv = de_seq(d);
                 if kv.len() >= 2 && de_uint(kv[0]) == Some(0x22) {
                     let (ty, h, n) = de_hdr(kv[1])?;
-                    if ty == 4 { return kv[1].get(h..h + n).map(|s| s.to_vec()); }
+                    if ty == 4 && n <= MAX_DESCRIPTOR { return kv[1].get(h..h + n).map(|s| s.to_vec()); }
                 }
             }
         }

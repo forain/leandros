@@ -215,8 +215,7 @@ fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32, now: u64) -> Vec<u8> {
 }
 
 fn fresh_xid(id: usize, now: u64) -> [u8; 3] {
-    let mut x = now ^ ((id as u64 + 1) << 40) ^ 0x9e37_79b9_7f4a_7c15;
-    x ^= x >> 29; x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9); x ^= x >> 32;
+    let x = smoltcp::seqno::keyed(&[id as u64, now]);
     [x as u8, (x >> 8) as u8, (x >> 16) as u8]
 }
 

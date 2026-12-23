@@ -16,12 +16,13 @@
 //!
 //! * `arm`: a socket in LISTEN, re-armed by [`maintain`] after every daemon
 //!   poll as soon as the previous one took a SYN, so a new SYN always finds
-//!   one (up to [`BACKLOG`] connections pending).
+//!   one while the queue has room. Without an arm (the queue is full, no
+//!   memory) the interface drops the SYN, as Linux does; it is never reset.
 //! * `queue`: the sockets that took a SYN, in arrival order: handshakes in
 //!   progress and completed connections waiting for accept() (ESTABLISHED or
-//!   CLOSE-WAIT; both are "ready"). A handshake that does not complete within
-//!   [`SYN_RECV_TIMEOUT_NS`] is aborted (Linux gives up after five SYN-ACK
-//!   retries, about a minute); a connection reset before accept() goes.
+//!   CLOSE-WAIT; both are "ready"). How many of each it holds, and which
+//!   handshake goes when there are too many, is in [`listenq`](crate::listenq);
+//!   a connection reset before accept() goes.
 //! * The arm is kept at a higher socket slot than every queued socket of its
 //!   listener: smoltcp hands a segment to the first socket (in slot order)
 //!   that accepts it, and a LISTEN socket accepts any SYN, so a retransmitted
@@ -43,30 +44,37 @@
 use super::*;
 use smoltcp::wire::{IpListenEndpoint, IpVersion};
 
-/// Connections a listener holds before accept() takes them (handshakes in
-/// progress included), per stack. A SYN beyond that gets an RST.
-pub(crate) const BACKLOG: usize = 16;
-/// A handshake (SYN-RECEIVED) older than this is aborted.
-pub(crate) const SYN_RECV_TIMEOUT_NS: u64 = 60_000_000_000;
+pub use crate::listenq::Listen;
+use crate::listenq::{maintain_one, ready_state};
 
-/// One listener on one stack (see the module docs).
-pub struct Listen {
-    pub lid: u32,
-    pub ep: IpListenEndpoint,
-    /// The family a wildcard listener is restricted to (None: both).
-    pub fam: Option<IpVersion>,
-    /// Big-socket cap of the stack it lives on (`shard::big_cap`).
-    pub cap: usize,
-    pub arm: Option<SocketHandle>,
-    /// (socket, `monotonic_ns` when it left LISTEN), oldest first.
-    pub queue: alloc::vec::Vec<(SocketHandle, u64)>,
-    /// EPOLLET edge-seq: a new `INET_SEQ_GEN` value each time a queued
-    /// connection becomes ready for accept() (0: none ever did). An EPOLLET
-    /// acceptor is owed one edge per new connection, also while older ones
-    /// wait (Linux wakes the listener for each), and none in between.
-    pub seq: u64,
-    /// The queued sockets that already produced their edge.
-    pub seen: alloc::vec::Vec<SocketHandle>,
+/// The backlog of each listener (`listenq::backlog`), for the stacks it is
+/// put on later. A leaf lock, taken under a stack lock.
+static BACKLOGS: Mutex<alloc::collections::BTreeMap<u32, usize>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+/// listen(2) with `asked` on listener `lid` of namespace `ns`, the first one
+/// (before `create_all`) or a repeated one.
+pub(crate) fn set_backlog(ns: u16, lid: u32, asked: i32) {
+    let max = sched::ns::netctl_find(b"core/somaxconn").map_or(4096, |k| sched::ns::netctl_get(ns, k));
+    let n = crate::listenq::backlog(asked, max);
+    if BACKLOGS.lock().insert(lid, n).is_none() { return; }
+    for sid in sids_of(lid) {
+        if let Some(l) = stack_for(sid).as_mut().and_then(|s| s.listens.iter_mut().find(|l| l.lid == lid)) { l.backlog = n; }
+    }
+    // Room for the SYNs that were dropped until now.
+    drivers::netdev::kick();
+}
+
+/// The server's side of `listenq`.
+struct Srv;
+impl crate::listenq::Host for Srv {
+    fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> { new_arm(set, l.ep, l.fam, l.cap) }
+    fn next_seq(&mut self) -> u64 { INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed) }
+    fn gone(&mut self, l: &Listen, h: SocketHandle, set: &SocketSet<'static>) {
+        if !crate::syngate::diag::enabled() { return; }
+        let t = set.get::<tcp::Socket>(h);
+        let rp = t.remote_endpoint().map_or(0, |e| e.port);
+        crate::syngate::diag::out(&alloc::format!("[SYNDIAG] conn gone before accept lid={} port={} rport={} st={:?}\n", l.lid, l.ep.port, rp, t.state()));
+    }
 }
 
 static NEXT_LID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
@@ -162,10 +170,11 @@ fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> Result<boo
     let ep = listen_ep(local);
     let fam = wildcard_family(local.addr, v6only);
     // Room for the entry first: an armed socket without one would take SYNs for nobody.
-    if mm::failinj::fail(mm::failinj::NET_LISTEN) || s.listens.try_reserve(1).is_err() { return Err(()); }
-    // A failed arm (no memory) leaves the entry without one, as a full backlog does: `maintain_one` arms it later.
+    if mm::failinj::fail(mm::failinj::NET_LISTEN) || s.listens.try_reserve(1).is_err() || !s.interface.add_listening(ep, fam) { return Err(()); }
+    let backlog = BACKLOGS.lock().get(&lid).copied().unwrap_or(crate::listenq::ACCEPT_MAX);
+    // A failed arm (no memory) leaves the entry without one, as a full queue does: `maintain_one` arms it later.
     let arm = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid));
-    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), arm, queue: alloc::vec::Vec::new(), seq: 0, seen: alloc::vec::Vec::new() });
+    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), backlog, arm, queue: alloc::vec::Vec::new(), seq: 0 });
     if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
     Ok(true)
 }
@@ -183,7 +192,7 @@ pub(crate) fn oldest_ready(sid: Sid, lid: u32) -> Option<u64> {
     let stack = stack_for(sid);
     let s = stack.as_ref()?;
     let l = s.listens.iter().find(|l| l.lid == lid)?;
-    l.queue.iter().find(|(h, _)| ready_state(s.socket_set.get::<tcp::Socket>(*h).state())).map(|&(_, t)| t)
+    l.queue.iter().find(|p| ready_state(s.socket_set.get::<tcp::Socket>(p.h).state())).map(|p| p.since)
 }
 
 /// The shards holding a copy of listener `lid`.
@@ -235,6 +244,7 @@ pub(crate) fn destroy_all(lid: u32) {
     REGISTRY.lock().unregister(lid);
     for sid in all_sids().chain(crate::shard::built_sids()) { destroy(sid, lid); }
     SHARD_MASK.lock().remove(&lid);
+    BACKLOGS.lock().remove(&lid);
     sched::wake_poll_key(wake_key(lid));
 }
 
@@ -246,112 +256,15 @@ fn destroy(sid: Sid, lid: u32) {
     let Some(s) = stack.as_mut() else { return };
     let Some(i) = s.listens.iter().position(|l| l.lid == lid) else { return };
     let l = s.listens.swap_remove(i);
+    s.interface.remove_listening(l.ep, l.fam);
     if let Some(b) = shard_bit(sid) {
         let mut m = SHARD_MASK.lock();
         if let Some(v) = m.get_mut(&lid) { *v &= !b; if *v == 0 { m.remove(&lid); } }
     }
     if let Some(a) = l.arm { s.remove_socket(a); }
-    for (h, _) in l.queue {
-        let t = s.socket_set.get_mut::<tcp::Socket>(h);
-        if matches!(t.state(), tcp::State::Closed | tcp::State::Listen) {
-            s.remove_socket(h);
-        } else {
-            // The RST goes out on the next poll; the orphan reaper frees it.
-            t.abort();
-            s.orphan(h);
-        }
+    for crate::listenq::Pending { h, .. } in l.queue {
+        s.reset_socket(h);
     }
-}
-
-fn ready_state(st: tcp::State) -> bool { matches!(st, tcp::State::Established | tcp::State::CloseWait) }
-
-/// Swap two sockets' contents in `set` (`a != b`): the handles keep their
-/// slots, the sockets trade places.
-fn swap_sockets(set: &mut SocketSet<'static>, a: SocketHandle, b: SocketHandle) {
-    // Precondition (loshard depends on it): neither socket has an outstanding
-    // pin, since pins (placed frames, reservations) name a socket by handle.
-    debug_assert!(set.get::<tcp::Socket>(a).pins() == 0 && set.get::<tcp::Socket>(b).pins() == 0);
-    set.swap_sockets(a, b);
-}
-
-/// Bring one listener up to date after a poll (see the module docs). True
-/// when its edge-seq moved, i.e. a queued connection became ready for
-/// accept(): the caller must then wake `wake_key(l.lid)`. This is the only
-/// way the listener's poll answer turns readable (a connection only becomes
-/// ready in a stack poll, and every stack poll is followed by `maintain`), so
-/// the seq and the wake are produced by one condition and cannot diverge.
-fn maintain_one(set: &mut SocketSet<'static>, dead: &mut alloc::vec::Vec<SocketHandle>, l: &mut Listen, now: u64) -> bool {
-    // The arm took a SYN (or was reset or aborted): it joins the queue.
-    if let Some(a) = l.arm {
-        match set.get::<tcp::Socket>(a).state() {
-            tcp::State::Listen => {}
-            tcp::State::Closed => { if crate::syngate::diag::enabled() { crate::syngate::diag::out(&alloc::format!("[SYNDIAG] arm closed lid={} port={}\n", l.lid, l.ep.port)); } crate::sockfree::remove(set, dead, a); l.arm = None; }
-            _ => { l.queue.push((a, now)); l.arm = None; }
-        }
-    }
-    let mut i = 0;
-    while i < l.queue.len() {
-        let (h, since) = l.queue[i];
-        let st = set.get::<tcp::Socket>(h).state();
-        match st {
-            // Reset by the peer, aborted by us (stuck handshake, address
-            // gone) or timed out: nothing left to accept.
-            tcp::State::Closed | tcp::State::TimeWait => {
-                let rp = set.get::<tcp::Socket>(h).remote_endpoint().map(|e| e.port).unwrap_or(0);
-                if crate::syngate::diag::enabled() { crate::syngate::diag::out(&alloc::format!("[SYNDIAG] queued conn gone before accept lid={} port={} rport={} st={:?}\n", l.lid, l.ep.port, rp, st)); }
-                crate::sockfree::remove(set, dead, h);
-                l.queue.remove(i);
-                continue;
-            }
-            // An RST during the handshake puts a smoltcp socket back into
-            // LISTEN: it is an arm again (or a spare one, dropped).
-            tcp::State::Listen => {
-                l.queue.remove(i);
-                if l.arm.is_none() { l.arm = Some(h); } else { crate::sockfree::remove(set, dead, h); }
-                continue;
-            }
-            tcp::State::SynReceived if now.saturating_sub(since) >= SYN_RECV_TIMEOUT_NS => {
-                set.get_mut::<tcp::Socket>(h).abort();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    // A failed re-arm (no memory) is retried by the next `maintain_one` and by accept(); SYNs that come in
-    // meanwhile are answered with RST, where Linux drops them.
-    if l.arm.is_none() && l.queue.len() < BACKLOG {
-        l.arm = new_arm(set, l.ep, l.fam, l.cap);
-    }
-    // The arm must come after every queued socket in slot order.
-    if let Some(a) = l.arm {
-        if let Some(qi) = (0..l.queue.len()).max_by_key(|&k| l.queue[k].0) {
-            let q = l.queue[qi].0;
-            if q > a {
-                swap_sockets(set, a, q);
-                l.arm = Some(q);
-                l.queue[qi].0 = a;
-                // The two sockets traded slots: an edge already counted
-                // follows its socket.
-                let had_a = l.seen.contains(&a);
-                let had_q = l.seen.contains(&q);
-                l.seen.retain(|&h| h != a && h != q);
-                if had_a { l.seen.push(q); }
-                if had_q { l.seen.push(a); }
-            }
-        }
-    }
-    // Edges: each queued connection that became ready since the last look.
-    // States only change in a daemon poll, and this runs right after each.
-    l.seen.retain(|h| l.queue.iter().any(|(q, _)| q == h));
-    let mut moved = false;
-    for &(h, _) in l.queue.iter() {
-        if ready_state(set.get::<tcp::Socket>(h).state()) && !l.seen.contains(&h) {
-            l.seen.push(h);
-            l.seq = INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed);
-            moved = true;
-        }
-    }
-    moved
 }
 
 /// Every listener of a stack, after its poll. Caller holds the stack lock.
@@ -363,7 +276,7 @@ pub(crate) fn maintain(s: &mut NetStack, now: u64, keys: &mut sched::WakeKeys) -
     let NetStack { socket_set, listens, pinned_dead, .. } = s;
     let mut mask = 0u64;
     for l in listens.iter_mut() {
-        if maintain_one(socket_set, pinned_dead, l, now) {
+        if maintain_one(socket_set, pinned_dead, l, now, &mut Srv) {
             keys.push(wake_key(l.lid));
             mask |= sched::poll_key_bit(wake_key(l.lid));
         }
@@ -381,11 +294,11 @@ pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
         let s = stack.as_mut()?;
         let NetStack { socket_set, listens, pinned_dead, .. } = s;
         let l = listens.iter_mut().find(|l| l.lid == lid)?;
-        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns());
-        let i = l.queue.iter().position(|(h, _)| ready_state(socket_set.get::<tcp::Socket>(*h).state()))?;
-        let (h, _) = l.queue.remove(i);
-        // A slot freed in the queue: re-arm if the backlog was full.
-        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns());
+        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
+        let i = l.queue.iter().position(|p| ready_state(socket_set.get::<tcp::Socket>(p.h).state()))?;
+        let h = l.queue.remove(i).h;
+        // A slot freed in the queue: re-arm if it was full.
+        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
         Some(h)
     })();
     // The daemon's own `maintain` runs after every poll, so this never
@@ -402,7 +315,7 @@ pub(crate) fn ready_seq(sid: Sid, lid: u32) -> (bool, u64) {
     let Some(s) = stack.as_mut() else { return (false, 0) };
     let Some(l) = s.listens.iter().find(|l| l.lid == lid) else { return (false, 0) };
     let set = &s.socket_set;
-    let ready = l.queue.iter().any(|(h, _)| ready_state(set.get::<tcp::Socket>(*h).state()))
+    let ready = l.queue.iter().any(|p| ready_state(set.get::<tcp::Socket>(p.h).state()))
         || l.arm.map_or(false, |a| ready_state(set.get::<tcp::Socket>(a).state()));
     (ready, l.seq)
 }
@@ -415,8 +328,8 @@ pub(crate) fn backlog(lid: u32) -> (usize, usize) {
         let stack = stack_for(sid);
         let Some(s) = stack.as_ref() else { continue };
         let Some(l) = s.listens.iter().find(|l| l.lid == lid) else { continue };
-        for (h, _) in l.queue.iter() {
-            match s.socket_set.get::<tcp::Socket>(*h).state() {
+        for p in l.queue.iter() {
+            match s.socket_set.get::<tcp::Socket>(p.h).state() {
                 tcp::State::SynReceived => syn += 1,
                 st if ready_state(st) => est += 1,
                 _ => {}

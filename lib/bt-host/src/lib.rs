@@ -7,6 +7,7 @@
 //!   [`host::Host::take_out`] (packets for `/dev/hci0`) and the client events.
 //! * [`api`]  — the `/run/bluetooth/btd.sock` frame format (docs/servers/bluetooth.md).
 //! * [`keys`] — the `/var/lib/bluetooth/linkkeys` text format.
+//! * [`settings`] — the `/var/lib/bluetooth/settings` text format (power, blocked devices).
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
@@ -15,6 +16,7 @@ pub mod api;
 pub mod hci;
 pub mod host;
 pub mod keys;
+pub mod settings;
 
 #[cfg(test)]
 mod tests;

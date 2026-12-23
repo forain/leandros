@@ -531,7 +531,7 @@ fn unix(w: &mut Out) {
     for s in snaps.iter() {
         let ty = s.sock_type as u16;
         let row = match s.state {
-            SockState::UnixListening { bound_idx } => (SO_ACCEPTCON, ty, SS_UNCONNECTED, s.ofd, Some(bound_idx)),
+            SockState::UnixListening { bound_idx } => (if unix_listening(bound_idx) { SO_ACCEPTCON } else { 0 }, ty, SS_UNCONNECTED, s.ofd, Some(bound_idx)),
             SockState::UnixConnected { .. } => (0, ty, SS_CONNECTED, s.ofd, None),
             SockState::UnixPendingAccept { .. } => (0, ty, SS_CONNECTING, s.ofd, None),
             _ => (0, if ty == 0 { s.domain as u16 } else { ty }, SS_UNCONNECTED, s.ofd, None),

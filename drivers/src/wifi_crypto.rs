@@ -1109,7 +1109,11 @@ pub enum HsEvent {
     Send(Vec<u8>),
     /// Install the pairwise temporal key (16-byte CCMP TK). Emitted after
     /// message 3 is verified, after the `Send(msg4)` event: the caller
-    /// transmits message 4 unencrypted first, then installs the key.
+    /// transmits message 4 first (unencrypted, or on a running link under the
+    /// old key), then installs the key. On a running link it takes the old key
+    /// from the receiver, delivers what arrived under it, and only then
+    /// restarts the receive packet numbers; key and transmit packet number
+    /// change together.
     InstallPtk([u8; 16]),
     /// Install a group key (16-byte CCMP GTK, or 32-byte TKIP GTK in the
     /// KDE layout, see `TkipKey::from_gtk`) with its key index and receive
@@ -1126,7 +1130,8 @@ pub enum HsEvent {
         key: [u8; 16],
         ipn: [u8; 6],
     },
-    /// The 4-way handshake completed (port authorized).
+    /// The 4-way handshake completed (port authorized); again after each
+    /// pairwise rekey.
     Complete,
     /// The AP's Transition Disable KDE (message 3): bitmap of the security
     /// modes whose weaker transition fallbacks must be turned off
@@ -1144,10 +1149,15 @@ pub struct Supplicant {
     own_addr: [u8; 6],
     ap_addr: [u8; 6],
     own_rsn_ie: Vec<u8>,
-    snonce: [u8; 32],
-    anonce: Option<[u8; 32]>,
-    ptk: Option<Ptk>,
-    /// Last accepted replay counter.
+    /// The nonce for the next handshake; `None` once one has been completed
+    /// with it (see `set_snonce`).
+    snonce: Option<[u8; 32]>,
+    /// The keys in use and the ANonce they were made with.
+    ptk: Option<(Ptk, [u8; 32])>,
+    /// The same of a handshake whose message 3 has not arrived. Message 1 is
+    /// not authenticated, so nothing in use depends on it.
+    next: Option<(Ptk, [u8; 32])>,
+    /// Replay counter of the last message with a valid MIC.
     replay: Option<u64>,
     complete: bool,
     /// Expected GTK length: 16 (CCMP group) or 32 (TKIP group).
@@ -1172,8 +1182,8 @@ impl Drop for Supplicant {
         for k in &mut self.gtks { zeroize(k); }
         for k in self.igtks.iter_mut().flatten() { zeroize(k); }
         zeroize(&mut self.pmk);
-        zeroize(&mut self.snonce);
-        // `ptk` zeroes itself on drop.
+        if let Some(s) = self.snonce.as_mut() { zeroize(s); }
+        // `ptk` and `next` zero themselves on drop.
     }
 }
 
@@ -1197,9 +1207,9 @@ impl Supplicant {
             own_addr,
             ap_addr,
             own_rsn_ie,
-            snonce,
-            anonce: None,
+            snonce: Some(snonce),
             ptk: None,
+            next: None,
             replay: None,
             complete: false,
             gtk_len: GTK_LEN,
@@ -1247,6 +1257,17 @@ impl Supplicant {
 
     pub fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    /// The AP may start a new handshake at any time, and each one needs a
+    /// nonce of its own: true when `set_snonce` is due. Call before `on_eapol`.
+    pub fn needs_snonce(&self) -> bool {
+        self.snonce.is_none()
+    }
+
+    /// 32 fresh random bytes for the next handshake.
+    pub fn set_snonce(&mut self, snonce: [u8; 32]) {
+        self.snonce = Some(snonce);
     }
 
     /// The events for the group keys in verified key data. A key that is
@@ -1311,41 +1332,52 @@ impl Supplicant {
     }
 
     fn on_msg1(&mut self, k: &EapolKey<'_>) -> Vec<HsEvent> {
-        if self.complete {
-            return Self::err("pairwise rekey not supported");
+        if !self.replay_fresh(&k.replay_counter) {
+            return Self::err("message 1 replayed");
         }
+        let Some(snonce) = self.snonce else {
+            return Self::err("no nonce for a new handshake");
+        };
         let ver = k.key_info & key_info::VERSION_MASK;
         let ptk = if self.akm == 6 || self.akm == 8 || ver == 3 {
-            derive_ptk_sha256(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &self.snonce)
+            derive_ptk_sha256(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &snonce)
         } else {
-            derive_ptk(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &self.snonce)
+            derive_ptk(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &snonce)
         };
         self.ver = ver;
-        self.anonce = Some(k.nonce);
-        self.replay = Some(u64::from_be_bytes(k.replay_counter));
+        // On a running link message 2 says that keys are in place, as
+        // wpa_supplicant's does.
+        let secure = if self.complete { key_info::SECURE } else { 0 };
         let mut msg2 = build_eapol_key(
             k.version,
-            self.ver | key_info::TYPE_PAIRWISE | key_info::MIC,
+            self.ver | key_info::TYPE_PAIRWISE | key_info::MIC | secure,
             0,
             &k.replay_counter,
-            &self.snonce,
+            &snonce,
             &{ let mut kd = self.own_rsn_ie.clone(); if let Some(x) = self.own_rsnxe.as_ref() { kd.extend_from_slice(x); } kd },
         );
         eapol_set_mic(&ptk.kck, &mut msg2);
-        self.ptk = Some(ptk);
+        self.next = Some((ptk, k.nonce));
         vec![HsEvent::Send(msg2)]
     }
 
     fn on_msg3(&mut self, k: &EapolKey<'_>, pdu: &[u8]) -> Vec<HsEvent> {
-        let (Some(ptk), Some(anonce)) = (self.ptk.as_ref(), self.anonce) else {
+        if self.next.is_none() && self.ptk.is_none() {
             return Self::err("message 3 before message 1");
-        };
-        if k.nonce != anonce {
+        }
+        // Of the handshake under way, or repeated from the last one.
+        let ours = |p: &Option<(Ptk, [u8; 32])>| p.as_ref().is_some_and(|p| p.1 == k.nonce);
+        let mic = |p: &Option<(Ptk, [u8; 32])>| p.as_ref().is_some_and(|p| p.1 == k.nonce && eapol_mic_ok(&p.0.kck, pdu));
+        if !ours(&self.next) && !ours(&self.ptk) {
             return Self::err("message 3 ANonce mismatch");
         }
-        if !eapol_mic_ok(&ptk.kck, pdu) {
+        let new = mic(&self.next);
+        if !new && !mic(&self.ptk) {
             return Self::err("message 3 MIC failure");
         }
+        let Some((ptk, _)) = (if new { &self.next } else { &self.ptk }) else {
+            return Self::err("message 3 before message 1");
+        };
         if !self.replay_fresh(&k.replay_counter) {
             return Self::err("message 3 replayed");
         }
@@ -1384,9 +1416,13 @@ impl Supplicant {
         );
         eapol_set_mic(&ptk.kck, &mut msg4);
         let mut ev = vec![HsEvent::Send(msg4)];
-        if !self.complete {
+        // Repeated: an answer only. A key that is in use is never installed
+        // again, that would start its packet numbers anew.
+        if new {
+            if self.ptk.as_ref().is_none_or(|p| p.0.tk != ptk.tk) { ev.push(HsEvent::InstallPtk(ptk.tk)); }
+            self.ptk = self.next.take();
+            if let Some(mut s) = self.snonce.take() { zeroize(&mut s); }
             self.complete = true;
-            ev.push(HsEvent::InstallPtk(ptk.tk));
             self.group_keys(gtk, k.rsc, &data, &mut ev);
             if let Some(td) = find_td_kde(&data) { ev.push(HsEvent::TransitionDisable(td)); }
             ev.push(HsEvent::Complete);
@@ -1395,7 +1431,7 @@ impl Supplicant {
     }
 
     fn on_group(&mut self, k: &EapolKey<'_>, pdu: &[u8]) -> Vec<HsEvent> {
-        let (true, Some(ptk)) = (self.complete, self.ptk.as_ref()) else {
+        let (true, Some((ptk, _))) = (self.complete, self.ptk.as_ref()) else {
             return Self::err("group key message before handshake completion");
         };
         if !eapol_mic_ok(&ptk.kck, pdu) {

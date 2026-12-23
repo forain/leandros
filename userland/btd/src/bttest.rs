@@ -28,6 +28,7 @@ fn check(name: &str, ok: bool, detail: &str) {
 
 const SOCK: &[u8] = b"/tmp/bttest.sock\0";
 const KEYS: &[u8] = b"/tmp/bttest.keys\0";
+const SETTINGS: &[u8] = b"/tmp/bttest.keys.settings\0";
 const PAD: [u8; 6] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
 
 fn cc(o: u16, ret: &[u8]) -> Vec<u8> {
@@ -191,6 +192,9 @@ unsafe fn arg(argv: *const *const u8, i: usize) -> Vec<u8> {
 /// clients that test against a known adapter (the org.bluez shim's test).
 unsafe fn serve(sock: &[u8], keys: &[u8]) -> i32 {
     sys::unlink(keys);
+    let mut settings = keys[..keys.len() - 1].to_vec();
+    settings.extend_from_slice(b".settings\0");
+    sys::unlink(&settings);
     let Ok(sv) = sys::socketpair() else { return 1 };
     let ctl = leandros_libc::fork();
     if ctl == 0 { sys::close(sv[1]); controller(sv[0]); }
@@ -207,6 +211,7 @@ unsafe fn serve(sock: &[u8], keys: &[u8]) -> i32 {
     syscall3(nr::KILL, ctl as usize, 15, 0);
     wait_exit(ctl);
     sys::unlink(sock);
+    sys::unlink(&settings);
     0
 }
 
@@ -220,6 +225,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     check("no_controller_exits_1", wait_exit(pid) == 1, "btd without a controller must exit 1");
 
     sys::unlink(KEYS);
+    sys::unlink(SETTINGS);
     let Ok(sv) = sys::socketpair() else { check("socketpair", false, ""); return 1; };
     let ctl = leandros_libc::fork();
     if ctl == 0 { sys::close(sv[1]); controller(sv[0]); }
@@ -247,6 +253,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             Err(_) => 1,
         });
         check("sock_group_member_allowed", member == 0, "uid 1000 in group bluetooth could not use btd.sock");
+        let listen = as_user(1000, 1000, &[1000, sys::GID_BLUETOOTH], || match Bt::open_at(SOCK) {
+            Ok(mut b) => if b.listen(0x0011) == Err(btd::client::Error::Status(btd::status::REFUSED)) { 0 } else { 2 },
+            Err(_) => 1,
+        });
+        check("sock_listen_needs_root", listen == 0, "uid 1000 could take over the input PSM");
         let outsider = as_user(1001, 1001, &[1001], || if Bt::open_at(SOCK).is_ok() { 1 } else { 0 });
         check("sock_outsider_refused", outsider == 0, "uid 1001 outside group bluetooth could connect to btd.sock");
     }
@@ -255,6 +266,16 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             check("info_fields", addr == Addr::parse("11:22:33:44:55:66").unwrap() && lmp_subver == 0x6119 && name == "bttest", "");
         }
         let pad = Addr(PAD);
+        // A client that asks and never reads neither blocks btd nor stays.
+        let mut slow = Bt::open_at(SOCK).ok();
+        let mut refused = false;
+        if let Some(s) = slow.as_mut() {
+            for _ in 0..400_000 { if s.send_msg(&Msg::Info).is_err() { refused = true; break; } }
+        }
+        let t = sys::now_ms();
+        let answers = matches!(bt.info(), Ok(Msg::InfoRsp { .. }));
+        check("slow_client_disconnected", refused && answers && sys::now_ms() - t < 2000, "");
+        drop(slow);
         let mut seen = false;
         let r = bt.devices(Msg::Scan { secs: 1 }, aop::SCAN, |d| seen |= d.addr == pad && d.name == "LeandrOS Test Pad");
         check("scan_finds_pad", r.is_ok() && seen, "");
@@ -267,6 +288,28 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         let mut flags = 0;
         let r = bt.devices(Msg::Devices, aop::DEVICES, |d| if d.addr == pad { flags = d.flags });
         check("devices_paired_connected", r.is_ok() && flags & 3 == 3, "");
+        // Blocked: refused, kept on disk, and back with the same key.
+        let r = bt.block(pad, true);
+        let refused = bt.connect(pad, 0x0011) == Err(btd::client::Error::Status(btd::status::BLOCKED));
+        let kept = contains(&read_file(SETTINGS), b"blocked 06:05:04:03:02:01") && contains(&read_file(KEYS), b"06:05:04:03:02:01");
+        check("blocked_device_refused", r.is_ok() && refused && kept, "");
+        let r = bt.block(pad, false);
+        check("unblocked_device_connects", r.is_ok() && bt.connect(pad, 0x0011).is_ok(), "");
+        // Radio off and on again.
+        let state = |bt: &mut Bt, want: u8| {
+            let t = sys::now_ms();
+            while sys::now_ms() - t < 10_000 {
+                if matches!(bt.info(), Ok(Msg::InfoRsp { state, .. }) if state == want) { return true; }
+                leandros_libc::usleep(50_000);
+            }
+            false
+        };
+        let r = bt.power(false);
+        let off = state(&mut bt, 3) && contains(&read_file(SETTINGS), b"powered off");
+        let refused = bt.connect(pad, 0x0011) == Err(btd::client::Error::Status(btd::status::NOT_READY));
+        check("power_off", r.is_ok() && off && refused, "");
+        let r = bt.power(true);
+        check("power_on", r.is_ok() && state(&mut bt, 1) && bt.connect(pad, 0x0011).is_ok(), "");
         let r = bt.connect(pad, 0x0102);
         check("bad_psm_rejected", r == Err(btd::client::Error::Status(btd::status::BAD_REQUEST)), "");
         let r = bt.remove(pad);
@@ -278,6 +321,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     wait_exit(ctl);
     sys::unlink(SOCK);
     sys::unlink(KEYS);
+    sys::unlink(SETTINGS);
     let f = FAILS;
     sayln!("--- bttest done: {} failure(s)", f);
     if f == 0 { 0 } else { 1 }

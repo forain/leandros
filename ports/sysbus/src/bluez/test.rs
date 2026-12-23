@@ -198,6 +198,22 @@ pub async fn run(c: zbus::Connection) -> (u32, u32) {
     let r = call(&c, PAD, "org.freedesktop.DBus.Properties", "Set", &("org.bluez.Device1", "Trusted", Value::from(true))).await;
     t.check("set_trusted", r.is_ok() && get_bool(&c, PAD, "org.bluez.Device1", "Trusted").await == Some(true), format!("{r:?}"));
 
+    // Blocked: no connection; unblocked: the pairing is still there.
+    let set = |v: bool| ("org.bluez.Device1", "Blocked", Value::from(v));
+    let r1 = call(&c, PAD, "org.freedesktop.DBus.Properties", "Set", &set(true)).await;
+    let b = get_bool(&c, PAD, "org.bluez.Device1", "Blocked").await;
+    let r2 = call(&c, PAD, "org.bluez.Device1", "Connect", &()).await;
+    let r3 = call(&c, PAD, "org.freedesktop.DBus.Properties", "Set", &set(false)).await;
+    let p = get_bool(&c, PAD, "org.bluez.Device1", "Paired").await;
+    t.check("blocked", r1.is_ok() && b == Some(true) && r2.is_err() && r3.is_ok() && p == Some(true), format!("{r1:?} {b:?} {r2:?} {r3:?} {p:?}"));
+    // Radio off and on: the adapter stays.
+    let set = |v: bool| ("org.bluez.Adapter1", "Powered", Value::from(v));
+    let r1 = call(&c, ADAPTER, "org.freedesktop.DBus.Properties", "Set", &set(false)).await;
+    let off = get_bool(&c, ADAPTER, "org.bluez.Adapter1", "Powered").await;
+    let r2 = call(&c, ADAPTER, "org.freedesktop.DBus.Properties", "Set", &set(true)).await;
+    let on = get_bool(&c, ADAPTER, "org.bluez.Adapter1", "Powered").await;
+    t.check("power_off_on", r1.is_ok() && off == Some(false) && r2.is_ok() && on == Some(true), format!("{r1:?} {off:?} {r2:?} {on:?}"));
+
     let r = call(&c, PAD, "org.bluez.Device1", "Connect", &()).await;
     let now = get_bool(&c, PAD, "org.bluez.Device1", "Connected").await;
     t.check("connect", r.is_ok() && now == Some(true), format!("{r:?} Connected={now:?}"));

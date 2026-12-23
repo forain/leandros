@@ -52,7 +52,10 @@ extern crate leandros_libc;
 mod bench;
 mod msgshape;
 mod ping;
+mod peercred;
+mod mcastns;
 mod udpmax;
+mod unixaddr;
 use leandros_libc::*;
 use leandros_libc::syscall::{nr, syscall0, syscall1, syscall2, syscall3, syscall4, syscall6};
 
@@ -1443,6 +1446,15 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if !a1.is_null() && *a1 == b'p' && *a1.add(1) == b'i' {
             return ping::run();
         }
+        if !a1.is_null() && *a1 == b'b' && *a1.add(1) == b'i' {
+            return unixaddr::run();
+        }
+        if !a1.is_null() && *a1 == b'c' && *a1.add(1) == b'r' {
+            return peercred::run();
+        }
+        if !a1.is_null() && *a1 == b'm' && *a1.add(1) == b'c' {
+            return mcastns::run();
+        }
         if !a1.is_null() && *a1 == b'u' && *a1.add(1) == b'd' {
             return udpmax::run();
         }
@@ -1551,8 +1563,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // ── AF_INET TCP over the loopback interface ────────────────
     if !test_inet_loopback_tcp() { failures += 1; }
     if !test_inet_listen_twice() { failures += 1; }
+    if !test_inet_listen_backlog() { failures += 1; }
     if !test_tcp_time_wait() { failures += 1; }
     if !test_udp_unconnected() { failures += 1; }
+    if !test_udp_dest_family() { failures += 1; }
     if !test_udp_msghdr() { failures += 1; }
     if !test_tcp_peer_close_eof() { failures += 1; }
     if !test_tcp_connect_refused() { failures += 1; }
@@ -3340,6 +3354,81 @@ unsafe fn test_inet_listen_twice() -> bool {
     report(name, ok)
 }
 
+/// sendto() on an AF_INET datagram socket, fresh and used: an AF_INET6 address
+/// is EAFNOSUPPORT, also a mapped one, and AF_UNSPEC counts as AF_INET.
+unsafe fn test_udp_dest_family() -> bool {
+    let name = b"udp_dest_family\0";
+    let srv = raw_socket(AF_INET, SOCK_DGRAM, 0);
+    let ba = sockaddr_in::new([127, 0, 0, 1], 0);
+    let mut sa = sockaddr_in::new([0, 0, 0, 0], 0);
+    let mut slen: u32 = 16;
+    let fd = raw_socket(AF_INET, SOCK_DGRAM, 0);
+    let mut ok = srv >= 0 && fd >= 0 && raw_bind_in(srv, &ba) == 0 && raw_getsockname(srv, &mut sa, &mut slen) == 0;
+    let port = sa.sin_port.to_ne_bytes();
+    let mut v4 = [0u8; 28];
+    v4[2..4].copy_from_slice(&port);
+    v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let mut v6 = v4;
+    v6[..2].copy_from_slice(&10u16.to_ne_bytes());
+    v6[4..8].fill(0);
+    let mut mapped = v6;
+    v6[23] = 1;
+    mapped[18..24].copy_from_slice(&[0xff, 0xff, 127, 0, 0, 1]);
+    let to = |a: &[u8; 28], len: usize| syscall6(nr::SENDTO, fd as usize, b"x".as_ptr() as usize, 1, 0, a.as_ptr() as usize, len);
+    for _ in 0..2 {
+        let (a, b, c) = (to(&v6, 28), to(&mapped, 28), to(&v4, 16));
+        dbg2(b"[udp family] AF_INET6=%d mapped=%d (want -97 -97)\n\0", a as i64, b as i64);
+        dbg2(b"[udp family] AF_UNSPEC=%d (want %d)\n\0", c as i64, 1);
+        ok &= a == -97 && b == -97 && c == 1;
+    }
+    close(srv); close(fd);
+    report(name, ok)
+}
+
+/// The backlog of listen(2): `listen(fd, 24)` keeps 24 completed connections
+/// waiting (16 was the limit of every listener once), and one that finds the
+/// queue full is not refused: it waits and completes after an accept().
+unsafe fn test_inet_listen_backlog() -> bool {
+    let name = b"inet_listen_backlog\0";
+    const N: usize = 24;
+    let srv = raw_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let ba = sockaddr_in::new([127, 0, 0, 1], 0);
+    let mut sa = sockaddr_in::new([0, 0, 0, 0], 0);
+    let mut slen: u32 = 16;
+    if srv < 0 || raw_bind_in(srv, &ba) != 0 || raw_getsockname(srv, &mut sa, &mut slen) != 0 || raw_listen(srv, N as i32) != 0 {
+        close(srv);
+        return report(name, false);
+    }
+    let ca = sockaddr_in::new([127, 0, 0, 1], u16::from_be(sa.sin_port));
+    let mut c = [-1i32; N];
+    let mut up = 0;
+    for f in c.iter_mut() {
+        *f = raw_socket(AF_INET, SOCK_STREAM, 0);
+        up += (*f >= 0 && raw_connect_in(*f, &ca) == 0) as usize;
+    }
+    // Fill the queue, then one more: neither may be refused.
+    let _ = raw_listen(srv, 0);
+    sleep_ms(100); // the listener is updated by the next network pass
+    let late = raw_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let r = raw_connect_in(late, &ca);
+    let e = get_errno();
+    sleep_ms(300);
+    let again = raw_connect_in(late, &ca);
+    let e2 = get_errno();
+    let waits = r == -1 && e == EINPROGRESS && again == -1 && e2 == EALREADY;
+    // Take all of them; the late one follows when its SYN is sent again.
+    let (mut taken, mut tries) = (0, 0);
+    while taken < N + 1 && tries < 500 {
+        let a = xret(syscall3(SYS_ACCEPT, srv as usize, 0, 0)) as i32;
+        if a >= 0 { taken += 1; close(a); } else { sleep_ms(20); tries += 1; }
+    }
+    dbg2(b"[backlog] connected=%d accepted=%d (want 24 25)\n\0", up as i64, taken as i64);
+    dbg2(b"[backlog] full: errno=%d then %d (want 115 114)\n\0", e as i64, e2 as i64);
+    for f in c { close(f); }
+    close(late); close(srv);
+    report(name, up == N && waits && taken == N + 1)
+}
+
 /// recv with the same poll-cadence-aware retry the accept loop uses: a segment
 /// sent into a smoltcp socket only leaves on the daemon's next poll.
 unsafe fn inet_recv_retry(fd: i32, buf: *mut u8, len: usize) -> isize {
@@ -3793,6 +3882,7 @@ unsafe fn test_tcp_peer_close_eof() -> bool {
 const POLLERR_: i16 = 0x8;
 const ECONNREFUSED: i32 = 111;
 const EINPROGRESS: i32 = 115;
+const EALREADY: i32 = 114;
 const SOCK_NONBLOCK: i32 = 0x800;
 const SO_ERROR: i32 = 4;
 

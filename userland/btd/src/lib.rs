@@ -12,6 +12,7 @@ pub use bt_host::Addr;
 pub const SOCK_PATH: &[u8] = b"/run/bluetooth/btd.sock\0";
 pub const KEYS_PATH: &[u8] = b"/var/lib/bluetooth/linkkeys\0";
 pub const KEYS_TMP: &[u8] = b"/var/lib/bluetooth/linkkeys.tmp\0";
+pub const SETTINGS_PATH: &[u8] = b"/var/lib/bluetooth/settings\0";
 
 pub mod sys {
     use leandros_libc::syscall::{nr, syscall3, syscall4, syscall5, syscall6};
@@ -35,6 +36,8 @@ pub mod sys {
     pub const EAGAIN: i32 = 11;
     pub const EINTR: i32 = 4;
     pub const EEXIST: i32 = 17;
+    pub const ENOENT: i32 = 2;
+    pub const EINVAL: i32 = 22;
     const AF_UNIX: usize = 1;
     const SOCK_STREAM: usize = 1;
     const SOCK_CLOEXEC: usize = 0o2000000;
@@ -52,6 +55,13 @@ pub mod sys {
     }
     pub fn write(fd: i32, b: &[u8]) -> Result<usize, i32> {
         res(unsafe { syscall3(nr::WRITE, fd as usize, b.as_ptr() as usize, b.len()) })
+    }
+    /// Writes to a non-blocking socket without raising SIGPIPE; Ok(0) when it is full.
+    pub fn send_some(fd: i32, b: &[u8]) -> Result<usize, i32> {
+        match res(unsafe { syscall6(nr::SENDTO, fd as usize, b.as_ptr() as usize, b.len(), MSG_NOSIGNAL, 0, 0) }) {
+            Err(EAGAIN) | Err(EINTR) => Ok(0),
+            r => r,
+        }
     }
     /// Writes all of `b` to a socket without raising SIGPIPE.
     pub fn send_all(fd: i32, mut b: &[u8]) -> Result<(), i32> {
@@ -86,10 +96,27 @@ pub mod sys {
         #[cfg(target_arch = "x86_64")]  const SYS_FCHOWNAT: usize = 260;
         res(unsafe { syscall5(SYS_FCHOWNAT, AT_FDCWD, path.as_ptr() as usize, uid as usize, gid as usize, 0) }).map(|_| ())
     }
-    pub fn fsync(fd: i32) {
+    /// umask(2); returns the previous mask.
+    pub fn umask(mask: u32) -> u32 {
+        #[cfg(target_arch = "aarch64")] const SYS_UMASK: usize = 166;
+        #[cfg(target_arch = "x86_64")]  const SYS_UMASK: usize = 95;
+        unsafe { syscall3(SYS_UMASK, mask as usize, 0, 0) as u32 }
+    }
+    /// The uid at the other end of a connected AF_UNIX socket.
+    pub fn peer_uid(fd: i32) -> Option<u32> {
+        #[cfg(target_arch = "aarch64")] const SYS_GETSOCKOPT: usize = 209;
+        #[cfg(target_arch = "x86_64")]  const SYS_GETSOCKOPT: usize = 55;
+        const SOL_SOCKET: usize = 1;
+        const SO_PEERCRED: usize = 17;
+        let mut cred = [u32::MAX; 3]; // pid, uid, gid
+        let mut len = 12u32;
+        res(unsafe { syscall5(SYS_GETSOCKOPT, fd as usize, SOL_SOCKET, SO_PEERCRED, cred.as_mut_ptr() as usize, &mut len as *mut _ as usize) }).ok()?;
+        if len == 12 { Some(cred[1]) } else { None }
+    }
+    pub fn fsync(fd: i32) -> Result<(), i32> {
         #[cfg(target_arch = "aarch64")] const SYS_FSYNC: usize = 82;
         #[cfg(target_arch = "x86_64")]  const SYS_FSYNC: usize = 74;
-        unsafe { syscall3(SYS_FSYNC, fd as usize, 0, 0); }
+        res(unsafe { syscall3(SYS_FSYNC, fd as usize, 0, 0) }).map(|_| ())
     }
 
     #[repr(C)]
@@ -270,6 +297,11 @@ pub mod client {
         pub fn send(&mut self, cid: u16, data: &[u8]) -> Result<(), Error> { self.send_msg(&Msg::Send { cid, data: data.to_vec() }) }
         pub fn close(&mut self, cid: u16) -> Result<(), Error> { self.send_msg(&Msg::Close { cid }) }
         pub fn pair(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Pair { addr }, op::PAIR) }
+        pub fn cancel_pair(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::CancelPair { addr }, op::CANCEL_PAIR) }
+        /// The user's block on a device; it survives restarts.
+        pub fn block(&mut self, addr: Addr, on: bool) -> Result<(), Error> { self.op(Msg::Block { addr, on }, op::BLOCK) }
+        /// Radio on or off; it survives restarts. Returns before the change is complete (see `info`).
+        pub fn power(&mut self, on: bool) -> Result<(), Error> { self.op(Msg::Power { on }, op::POWER) }
         pub fn remove(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Remove { addr }, op::REMOVE) }
         pub fn disconnect(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Disconnect { addr }, op::DISCONNECT) }
         /// Collects DEVICE replies until the RESULT for `o` (SCAN or DEVICES); `each` sees them as they arrive.

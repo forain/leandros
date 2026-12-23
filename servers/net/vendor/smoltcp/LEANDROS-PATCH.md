@@ -83,7 +83,7 @@ The net server enables `proto-igmp`, `proto-ipv4-fragmentation`,
    UDP socket whose peer the quote names gets a *fatal* one as a pending
    error (`error`/`take_error`, wakes the reader); a TCP socket in SYN-SENT
    whose SYN (ports and sequence number) it names closes with the errno
-   (`process_icmp_error`, `icmp_errno`). `Icmpv4Repr::parse` no longer
+   (`process_icmp_error`, `error`). `Icmpv4Repr::parse` no longer
    refuses a quoted packet whose total length exceeds the quote (every real
    error about a datagram longer than 8 bytes was dropped).
 5. **Fragmentation**: every non-last fragment carries a multiple of 8 payload
@@ -253,6 +253,8 @@ sockets that changed (loopback round trips used to grow ~90 ns per idle socket).
   retransmit / keepalive / TIME_WAIT / delayed-ACK, DHCP and neighbor-silence
   timers still fire) and a **touched list** (sockets a poll processed or a
   packet reached: the only ones whose state can have changed).
+  `try_reserve_slot` gives each list room for every slot and a hand-over keeps
+  it, so closing a socket (which marks it) never allocates.
 - `socket_egress` pops the due timers into the dirty list, then dispatches
   only the dirty sockets (slot order). After each one it re-files the socket
   from its `poll_at`: dirty again (`Now`), a timer (`Time`), or neither
@@ -360,6 +362,10 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 
 `SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.
 
+## Initial sequence numbers (RFC 6528)
+
+`src/seqno.rs`: the initial sequence number of a connection, active or passive, is SipHash-2-4 of both endpoints and the network namespace (`Interface::set_net_ns`) under a 128-bit key plus a 64 ns clock, not the interface's generator. The net server calls `seqno::set_key` once at boot, before the first interface, with bytes of the kernel's random generator, and seeds `Config::random_seed` of every interface from there too. `seqno::keyed` gives other identifiers under the same key.
+
 ## Received packets are checked as on Linux
 
 - Hop-by-hop options (`process_hopbyhop`): every option is looked at, also behind the first `IPV6_HBH_MAX_OPTIONS`; for a multicast destination an option of type `11` drops the packet without an answer; the Parameter Problem pointer is the place of the option. An unknown next header in a multicast packet gets no error.
@@ -367,11 +373,12 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 - Neighbours (`Cache::expects`, `note_request`): an ARP reply or neighbour advertisement updates an entry or answers a request of the last 8 s, it adds none otherwise. A neighbour solicitation fills the cache only when it asks for an address of ours.
 - `Routes::lookup`, `Cache::lookup` and `dispatch_ip` take any address: one that is no unicast address has no route.
 - TCP: segments from or to an address that is not unicast are dropped; the peer's MSS counts as at least 48.
+- TCP resets (RFC 5961 3.2): one at the next expected sequence number, or right behind the last data received out of order, closes the connection, one elsewhere in the window gets a challenge ACK (at most one a second for each connection), one outside is dropped. After the peer's FIN the number before it counts too (Linux tcp_reset_check).
 - DHCPv4: a router and a server must be unicast addresses; T1 and T2 count only within the lease; a lease lasts at least 20 s and is renewed after 10 s at the earliest.
 - A packet that leaves in fragments is written into a part of the fragment buffer as long as itself: behind a larger earlier one the checksum of a long echo reply covered old bytes.
 - An ICMP socket bound to a UDP port looks only at the quoted port, an error may quote no more than 8 bytes.
 
-Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
+Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted; `test_established_rst_bad_seq` uses numbers inside the window. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
 
 ## Interface addresses are checked, not asserted
 
@@ -387,3 +394,22 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 - `endpoint()` returns what the socket is bound to; the net server writes a
   ping socket's identifier into its requests.
 - Tests: `socket/icmp.rs`, `test_queued_messages`.
+
+## Listening endpoints
+
+`Interface::add_listening` / `remove_listening`: the net server tells the interface which endpoints have a listener. `process_tcp` drops a SYN for one of them that no socket took (the listener's queue is full or a new LISTEN socket could not be allocated) instead of answering RST.
+
+## tcp::Socket: why a connection ended (2026-12-23)
+
+- `error()` / `take_error()`: the errno Linux keeps in `sk_err`. A received RST
+  sets ECONNREFUSED (SYN-SENT), EPIPE (CLOSE-WAIT) or ECONNRESET, unanswered
+  keep-alive probes and the timeout set ETIMEDOUT, an ICMP error sets its own.
+  It replaces `icmp_errno`. `abort()` sets none.
+- `fin_received()`: the peer's FIN has arrived.
+- Test: `socket/tcp.rs`, `test_rst_error`.
+
+## tcp::Socket: abort without the buffers (2026-12-23)
+
+- `abort_and_free()`: like `abort()`, and frees both buffers at once, for a
+  socket without an owner that only waits for its RST to be sent.
+- Test: `servers/net/host-tests/src/resetq_tests.rs`.

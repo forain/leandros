@@ -246,12 +246,14 @@ impl Authenticator {
     }
 
     /// Verify message 2 and derive the PTK from its SNonce.
-    fn on_msg2(&mut self, pdu: &[u8]) {
+    fn on_msg2(&mut self, pdu: &[u8]) { self.check_msg2(pdu, 0) }
+
+    fn check_msg2(&mut self, pdu: &[u8], secure: u16) {
         let k = parse_eapol_key(pdu).expect("msg2 parses");
         assert_eq!(k.key_info & key_info::VERSION_MASK, 2);
         assert_eq!(
             k.key_info & !key_info::VERSION_MASK,
-            key_info::TYPE_PAIRWISE | key_info::MIC
+            key_info::TYPE_PAIRWISE | key_info::MIC | secure
         );
         assert_eq!(k.key_data, &self.own_rsn[..]);
         let ptk = derive_ptk(&self.pmk, &AP, &STA, &self.anonce, &k.nonce);
@@ -653,4 +655,143 @@ fn msg3_rsne_compare_is_parsed_not_bytewise() {
     sup.set_ap_ies_multi(vec![psk.clone(), beacon.clone()], None, None);
     handshake_to_msg3(&mut sup, &mut auth);
     assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &m3, &[])).last(), Some(HsEvent::Complete)));
+}
+
+// ── a new 4-way handshake on a running link ─────────────────────────────────
+
+/// Messages 1 and 2 of a new handshake with `anonce`; the AP's old keys.
+fn rekey_to_msg2(sup: &mut Supplicant, auth: &mut Authenticator, counter: u64, anonce: [u8; 32], snonce: [u8; 32]) -> Option<Ptk> {
+    assert!(sup.needs_snonce());
+    sup.set_snonce(snonce);
+    auth.anonce = anonce;
+    let mut ev = sup.on_eapol(&auth.msg1(counter));
+    assert_eq!(ev.len(), 1);
+    let msg2 = expect_send(&mut ev);
+    assert_eq!(parse_eapol_key(&msg2).unwrap().nonce, snonce);
+    let old = auth.ptk.take();
+    auth.check_msg2(&msg2, key_info::SECURE);
+    assert!(sup.is_complete(), "the link goes on");
+    old
+}
+
+#[test]
+fn pairwise_rekey_installs_the_new_key_once() {
+    let (mut sup, mut auth, tk) = handshake_to_complete();
+    let old = rekey_to_msg2(&mut sup, &mut auth, 3, [0x99; 32], [0xa5; 32]).unwrap();
+    let new_tk = auth.ptk.as_ref().unwrap().tk;
+    assert_ne!(new_tk, tk);
+    // The group key is the one in use: not installed again.
+    let mut ev = sup.on_eapol(&auth.msg3(4, &[0x77; 16], [9; 8]));
+    let msg4 = expect_send(&mut ev);
+    auth.check_reply(&msg4, 4, key_info::TYPE_PAIRWISE | key_info::MIC | key_info::SECURE);
+    assert!(matches!(&ev[..], [HsEvent::InstallPtk(k), HsEvent::Complete] if *k == new_tk));
+    // Repeated: answered, nothing installed. Replayed: refused.
+    assert!(matches!(sup.on_eapol(&auth.msg3(5, &[0x77; 16], [0; 8]))[..], [HsEvent::Send(_)]));
+    assert!(matches!(sup.on_eapol(&auth.msg3(5, &[0x77; 16], [0; 8]))[..], [HsEvent::Error(_)]));
+    // The group handshake runs under the new keys only.
+    let gtk = [0x33; 16];
+    let new = auth.ptk.replace(old);
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 2, &gtk))[..], [HsEvent::Error(_)]));
+    auth.ptk = new;
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 2, &gtk))[..], [HsEvent::Send(_), HsEvent::InstallGtk { key_id: 2, .. }]));
+}
+
+#[test]
+fn rekey_can_bring_a_new_group_key() {
+    let (mut sup, mut auth, _) = handshake_to_complete();
+    rekey_to_msg2(&mut sup, &mut auth, 3, [0x99; 32], [0xa5; 32]);
+    let ev = sup.on_eapol(&auth.msg3(4, &[0x55; 16], [0; 8]));
+    assert!(matches!(ev[..], [HsEvent::Send(_), HsEvent::InstallPtk(_), HsEvent::InstallGtk { .. }, HsEvent::Complete]));
+}
+
+#[test]
+fn each_handshake_needs_a_nonce_of_its_own() {
+    let (mut sup, mut auth, tk) = handshake_to_complete();
+    assert!(sup.needs_snonce());
+    assert!(matches!(sup.on_eapol(&auth.msg1(3))[..], [HsEvent::Error("no nonce for a new handshake")]));
+    // Even with the ANonce of before the keys are new ones.
+    let anonce = auth.anonce;
+    rekey_to_msg2(&mut sup, &mut auth, 3, anonce, [0xa5; 32]);
+    let ev = sup.on_eapol(&auth.msg3(4, &[0x77; 16], [0; 8]));
+    assert!(matches!(&ev[..], [HsEvent::Send(_), HsEvent::InstallPtk(k), HsEvent::Complete] if *k != tk));
+    // Message 1 repeated within one handshake has the same answer.
+    sup.set_snonce([0xc3; 32]);
+    let a = expect_send(&mut sup.on_eapol(&auth.msg1(5)));
+    let b = expect_send(&mut sup.on_eapol(&auth.msg1(6)));
+    assert_eq!(parse_eapol_key(&a).unwrap().nonce, parse_eapol_key(&b).unwrap().nonce);
+}
+
+#[test]
+fn message_1_alone_changes_nothing() {
+    let (mut sup, auth, _) = handshake_to_complete();
+    sup.set_snonce([0xa5; 32]);
+    // Not authenticated: its counter counts for nothing.
+    let mut other = build_eapol_key(2, 2 | key_info::TYPE_PAIRWISE | key_info::ACK, 16, &rc(u64::MAX), &[0x99; 32], &[]);
+    assert!(matches!(sup.on_eapol(&other)[..], [HsEvent::Send(_)]));
+    // The keys in use stay: message 3 repeated, group rekey.
+    assert!(matches!(sup.on_eapol(&auth.msg3(3, &[0x77; 16], [0; 8]))[..], [HsEvent::Send(_)]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(4, 2, &[0x33; 16]))[..], [HsEvent::Send(_), HsEvent::InstallGtk { .. }]));
+    // An old counter is refused.
+    other = build_eapol_key(2, 2 | key_info::TYPE_PAIRWISE | key_info::ACK, 16, &rc(4), &[0x99; 32], &[]);
+    assert!(matches!(sup.on_eapol(&other)[..], [HsEvent::Error("message 1 replayed")]));
+}
+
+#[test]
+fn rekey_message_3_must_match_the_beacon_too() {
+    let (mut sup, mut auth, _) = handshake_to_complete();
+    rekey_to_msg2(&mut sup, &mut auth, 3, [0x99; 32], [0xa5; 32]);
+    sup.set_ap_ies(vec![48, 2, 1, 0], None, None);
+    assert!(matches!(sup.on_eapol(&auth.msg3(4, &[0x77; 16], [0; 8]))[..], [HsEvent::Downgrade(_)]));
+}
+
+/// A station and its AP through many rekeys, with repeated and lost messages:
+/// no key is used twice with one packet number, and nothing sent under an old
+/// key is taken after the change.
+#[test]
+fn no_packet_number_is_used_twice_with_a_key() {
+    use crate::wifi_frame::{fc, RxGuard, RxReject};
+    use std::collections::HashSet;
+    let (mut sup, mut auth, mut tk) = handshake_to_complete();
+    let mut guard = RxGuard::new(AP, STA, true);
+    guard.pairwise_key();
+    let frame = |pn: u64, seq: u16| {
+        let mut f = (0x0208u16 | fc::PROTECTED).to_le_bytes().to_vec();
+        f.extend_from_slice(&[0, 0]);
+        for a in [STA, AP, AP] { f.extend_from_slice(&a); }
+        f.extend_from_slice(&(seq << 4).to_le_bytes());
+        let p = pn.to_le_bytes();
+        f.extend_from_slice(&[p[0], p[1], 0, 0x20, p[2], p[3], p[4], p[5]]);
+        f.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        f
+    };
+    let (mut used, mut pn, mut counter, mut seq) = (HashSet::new(), 0u64, 2u64, 0u16);
+    for round in 0..50u8 {
+        for _ in 0..5 { pn += 1; assert!(used.insert((tk, pn))); }
+        for n in 1..=9u64 { seq += 1; assert_eq!(guard.check(&frame(n, seq), true), Ok(())); }
+        sup.set_snonce([round ^ 0x5a; 32]);
+        auth.anonce = [round; 32];
+        let mut m1 = Vec::new();
+        for _ in 0..1 + round % 3 { counter += 1; m1 = sup.on_eapol(&auth.msg1(counter)); }
+        auth.check_msg2(&expect_send(&mut m1), key_info::SECURE);
+        for _ in 0..1 + round % 4 {
+            counter += 1;
+            for e in sup.on_eapol(&auth.msg3(counter, &[0x77; 16], [0; 8])) {
+                match e {
+                    HsEvent::InstallPtk(k) => {
+                        assert_ne!(k, tk);
+                        (tk, pn) = (k, 0);
+                        guard.pairwise_key();
+                    }
+                    HsEvent::Send(_) => { pn += 1; assert!(used.insert((tk, pn))); }
+                    HsEvent::Complete => {}
+                    _ => panic!("unexpected event"),
+                }
+            }
+        }
+        // The first frame under the new key, then the same number again.
+        seq += 1;
+        assert_eq!(guard.check(&frame(1, seq), true), Ok(()));
+        assert_eq!(guard.check(&frame(1, seq + 1), true), Err(RxReject::Replay));
+        guard.pairwise_key();
+    }
 }
