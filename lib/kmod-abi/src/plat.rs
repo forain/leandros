@@ -26,6 +26,8 @@ pub struct KPlatReg { pub phys: u64, pub len: u64 }
 pub type KPlatProbeFn = extern "C" fn(ctx: usize, dev: *const KPlatDev) -> bool;
 /// DMA quiesce hook (kexec stop of a bus master): true when the engine is quiet. Must be bounded and lock-free.
 pub type KDmaQuiesceFn = extern "C" fn(ctx: usize) -> bool;
+/// Writes at most `cap` bytes of text to `buf`; returns the length, or a negative errno.
+pub type KProcTextFn = extern "C" fn(ctx: usize, buf: *mut u8, cap: usize) -> isize;
 
 /// `kapi_dma_quiesce_register` stages.
 pub mod quiesce_stage { pub const DEVICE: u32 = 0; pub const BUS: u32 = 1; }
@@ -152,6 +154,7 @@ pub mod sys_plat {
     pub type VmapFn = unsafe extern "C" fn(*const u64, usize, u32) -> usize;
     pub type VunmapFn = unsafe extern "C" fn(usize);
     pub type DmaQuiesceRegisterFn = unsafe extern "C" fn(KmodId, *const u8, usize, u32, KDmaQuiesceFn, usize) -> i32;
+    pub type ProcSdRegisterFn = unsafe extern "C" fn(KmodId, KProcTextFn, usize) -> i32;
     pub type Rp1IrqRequestFn = unsafe extern "C" fn(KmodId, u32, bool, crate::KIrqHandler, usize) -> i32;
     pub type Rp1IrqFreeFn = unsafe extern "C" fn(KmodId, u32) -> i32;
     pub type IrqRequestSpiAnyFn = unsafe extern "C" fn(KmodId, u32, crate::KIrqHandler, usize) -> i64;
@@ -174,6 +177,8 @@ pub mod sys_plat {
         /// the SD host's vqmmc 1.8 V select / card power (kernel-side whitelist of gio_aon lines 3 and 4; returns 0/1 or 0,
         /// -19 when unavailable). Unknown ops -22.
         pub fn kapi_pi5_pins(owner: KmodId, op: u32, arg: u32, out: *mut u64) -> i32;
+        /// The text of `/proc/leandros_sd`, for the module named `sdhci` only (-1 otherwise). -17 when there is one already.
+        pub fn kapi_proc_sd_register(owner: KmodId, f: KProcTextFn, ctx: usize) -> i32;
         /// Pending SError syndrome since the last checkpoint, 0 when clean (always 0 off aarch64).
         pub fn kapi_serror_checkpoint() -> u64;
         /// Map `n` physical pages (array of page addresses) contiguously in the kernel window. `cache`: 0 UC, 1 WC, 2 WB. 0 on failure.

@@ -463,7 +463,7 @@ pub mod input;
 pub mod plat;
 pub mod thermal;
 pub mod powercap;
-pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
+pub use blk::{KBlkDesc, KBLKF_LBS512, KBLKF_SPECIAL, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
 pub use plat::{KDmaQuiesceFn, KHdmiSink, KPlatDev, KPlatProbeFn, KPlatReg};
 
 /// Export-table entry; `name` is NUL-terminated.

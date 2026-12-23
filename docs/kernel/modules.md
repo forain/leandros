@@ -133,7 +133,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `USB_HID` | `usb-hid` | boot keyboards/mice via `usb 03 01 01/02` aliases, interrupt pipe, per-device evdev nodes |
 | `USB_STORAGE` | `usb-storage` | USB bulk pipes, block kapi, in BOOT |
 | `BT` | `bt` | HCI over USB (Intel), `usb_bt_*` pipes |
-| `SDHCI` | `sdhci` | SD/eMMC host, block kapi, `of:` aliases `brcm,bcm2712-sdhci` and `brcm,bcm2711-emmc2`, in BOOT; fixed 256 GiB capacity (no C_SIZE) |
+| `SDHCI` | `sdhci` | SD/eMMC host, block kapi, `of:` aliases `brcm,bcm2712-sdhci` and `brcm,bcm2711-emmc2`, in BOOT; same names as built in: `vdb` root volume (fixed 256 GiB capacity), `vdc` boot FAT, `mmcblk0` whole card, `/proc/leandros_sd` |
 
 **Y-only (bool) drivers:** the platform pieces (RP1, bcm2712 blocks, PSMOUSE, I2C-HID, ...). `RPI_HEVC` is tristate and defaults to `n` (see the next paragraph).
 

@@ -195,6 +195,9 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
                 if f.is_empty() || f.len() > NAME_MAX - 3 { return Err(BlkErr::Unsupported); }
                 if t.e[..t.n].iter().flatten().any(|x| !x.gone && x.name() == f) { return Err(BlkErr::Unsupported); }
                 name[..f.len()].copy_from_slice(f);
+                // A fixed `<class><letter>` (vdb, the SD card of a module) has that letter's ordinal: its minors, and the
+                // letter stays taken for the next disk of the class.
+                if let Some([l @ b'a'..=b'z']) = f.strip_prefix(e.class.as_bytes()) { e.ordinal = (l - b'a') as u16; }
                 f.len()
             } else {
                 let c = e.class.as_bytes();
@@ -271,7 +274,8 @@ fn add_disk(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
 
 /// Read the partition table of whole disk `idx` and append its partitions.
 fn scan_partitions(idx: usize) {
-    let e = match get(idx) { Some(e) if e.parent.is_none() => e, _ => return };
+    // The VFS reads the table of an SD card (`mmcblk`) itself; nothing reads a boot-firmware device.
+    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && !e.dev.special() => e, _ => return };
     let dev = e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     let disk_id = match res.table {
@@ -1264,13 +1268,13 @@ pub fn describe(idx: usize) -> Option<DiskDesc> {
         pno: e.pno,
         start_bytes: e.start * e.ss as u64,
         bytes: e.nsectors * e.ss as u64,
-        sector_size: e.ss,
+        sector_size: e.dev.logical_sector_size(),
         removable: e.removable,
         read_only: e.dev.read_only() || policy_ro(idx) || tb,
         class: e.class,
         ordinal: e.ordinal,
         gone: e.gone,
-        special: tb,
+        special: tb || e.dev.special(),
     })
 }
 
@@ -1403,10 +1407,22 @@ pub fn root_override_restore(old: (usize, u64)) {
     ROOT_FS_BYTES.store(old.1, Ordering::Release);
 }
 
+/// The root volume on the SD card of the SDHCI module: `vdb`, at whatever index (no virtio boot disk holds index 0).
+fn sd_root() -> Option<usize> {
+    let i = lookup_name("vdb")?;
+    let e = get(i)?;
+    (e.parent.is_none() && e.dev.disk_name() == Some("vdb") && has_f2fs(i)).then_some(i)
+}
+
 fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<usize, RootErr> {
     if let Some(spec) = cmdline.and_then(parse_root_arg) {
         match crate::blockdev::root_form(spec) {
-            crate::blockdev::RootForm::Dev(name) => return lookup_name(name).ok_or(RootErr::NotFound),
+            crate::blockdev::RootForm::Dev(name) => return match lookup_name(name) {
+                Some(i) => Ok(i),
+                // The Pi firmware's own default (no cmdline.txt) is `root=/dev/mmcblk0p2`: the SD card's root volume.
+                None if name.starts_with("mmcblk0p") => sd_root().ok_or(RootErr::NotFound),
+                None => Err(RootErr::NotFound),
+            },
             crate::blockdev::RootForm::PartUuid(id) => {
                 let r = resolve_partuuid(id);
                 if r == Err(RootErr::Ambiguous) {
@@ -1434,7 +1450,8 @@ fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<u
     if let Some(e) = get(1) {
         if e.parent.is_none() && e.class == "vd" && has_f2fs(1) { return Ok(1); }
     }
-    // A lone whole "vd" disk (the SDHCI module registers the SD card as vda: no virtio boot disk holds index 0).
+    if let Some(i) = sd_root() { return Ok(i); }
+    // A lone whole "vd" disk.
     if device_count() == 1 {
         if let Some(e) = get(0) {
             if e.parent.is_none() && e.class == "vd" && has_f2fs(0) { return Ok(0); }

@@ -114,6 +114,11 @@ pub trait BlockDevice: Send + Sync {
     fn read_only(&self) -> bool { false }
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
+    /// See [`DiskDesc::special`]. Its partition table is not read either.
+    fn special(&self) -> bool { false }
+    /// The logical sector size to report (partition tables count in it): 512 for the SD card, whose driver takes 4096-byte
+    /// blocks.
+    fn logical_sector_size(&self) -> u32 { self.sector_size() }
 }
 
 /// `write_sectors_flags`: this write's own data is durable on completion.

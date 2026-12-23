@@ -2,7 +2,7 @@
 //! through `kapi_blk_register`, plus the few scheduler helpers the storage drivers need.
 //! Add-only: nothing here changes an existing signature.
 
-/// Disk description. `class` is the Linux name class ("vd", "sd", "nvme", NUL padded); a non-empty
+/// Disk description. `class` is the Linux name class ("vd", "sd", "nvme", "mmcblk", NUL padded); a non-empty
 /// `name` names the disk itself ("nvme0n1") instead of `<class><letter>`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -15,12 +15,18 @@ pub struct KBlkDesc {
     pub class: [u8; 16],
     pub name: [u8; 32],
     pub model: [u8; 48],
+    /// `KBLKF_*`.
+    pub flags: u32,
 }
+/// A boot-firmware device (the Pi's boot FAT): opened by its explicit path only, never listed, its table never scanned.
+pub const KBLKF_SPECIAL: u32 = 1;
+/// The disk reports 512-byte sectors (its partition table counts in them) although the ops take `sector_size` units.
+pub const KBLKF_LBS512: u32 = 2;
 
 impl KBlkDesc {
     pub const fn zeroed() -> KBlkDesc {
         KBlkDesc { size: core::mem::size_of::<KBlkDesc>() as u32, sector_size: 512, nsectors: 0, removable: 0,
-                   read_only: 0, class: [0; 16], name: [0; 32], model: [0; 48] }
+                   read_only: 0, class: [0; 16], name: [0; 32], model: [0; 48], flags: 0 }
     }
 }
 

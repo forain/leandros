@@ -61,6 +61,8 @@ pub fn register(d: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
     desc.read_only = d.read_only() as u8;
     put(&mut desc.class, d.name_class());
     if let Some(n) = d.disk_name() { put(&mut desc.name, n); }
+    if d.special() { desc.flags |= kmod_abi::KBLKF_SPECIAL; }
+    if d.logical_sector_size() == 512 && desc.sector_size != 512 { desc.flags |= kmod_abi::KBLKF_LBS512; }
     let ctx = alloc::boxed::Box::leak(alloc::boxed::Box::new(d)) as *const Dev as usize;
     kmod_kapi::blk::register(&desc, &OPS, ctx).map(|i| i as usize).map_err(|_| BlkErr::Io)
 }
