@@ -7,10 +7,14 @@
 //! - the worker holds no lock of the file system above. It may wait for the one below, never the other way round. A disk whose
 //!   file is on a volume of itself cannot be made (`LOOP_CHANGE_FD` checks), so workers never wait for each other in a circle;
 //! - memory: the allocator never writes pages back to get memory (it drops clean ones), and a writer above its dirty limit
-//!   writes only pages of its own mount. So a worker that needs memory never waits for a write of the volume above. A refused
-//!   allocation in the file system below is an error of the request. The request itself allocates nothing.
+//!   writes only pages of its own mount. So a worker that needs memory never waits for a write of the volume above. A write
+//!   that finds no memory in the tmpfs below waits for the OOM killer for about 5 seconds (`OomWait`) before it is an error of the request, any other
+//!   refused allocation there is one at once. The request itself allocates nothing, except for a buffer in user memory: that goes
+//!   through a kernel buffer of up to 64 KiB, which the caller allocates before the worker is asked.
 //!
 //! read(2) and write(2) of the node itself stay on the caller's stack (`vfs_server::block`): nothing else is below them.
+//!
+//! The disks are in the block registry (`drivers::blkdev::register_stacked`) on every build, also where the real disks are not.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};

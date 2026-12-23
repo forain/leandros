@@ -704,6 +704,19 @@ pub mod sdmbr {
         }
     }
 
+    /// How far from the start of the root partition a discard may go: the file system's size, only when it was read from the superblock and is
+    /// not more than the partition has. 0: nowhere.
+    pub fn discard_bytes(mbr: &[u8], g: &RootGuard) -> u64 {
+        if g.from_sb && g.bytes <= entry_bytes(mbr, g.start_lba) { g.bytes } else { 0 }
+    }
+
+    /// Bytes of the Linux partition that starts at `start`, from its MBR entry (0: not told).
+    fn entry_bytes(mbr: &[u8], start: u64) -> u64 {
+        (0..4usize).map(|i| &mbr[446 + i * 16..462 + i * 16])
+            .find(|e| e[4] == 0x83 && u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64 == start)
+            .map_or(0, |e| u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64 * 512)
+    }
+
     /// F2FS size in bytes from a superblock slice (the 1024..1024+x bytes of
     /// the partition): `None` without the magic or with a bogus block size.
     pub fn f2fs_bytes(sb: &[u8]) -> Option<u64> {
@@ -742,9 +755,7 @@ pub mod sdmbr {
             return Ok(Some((RootGuard { start_lba: start, bytes, from_sb: true }, pick)));
         }
         // Unknown size: the partition's MBR entry, else the rest of the card.
-        let len = (0..4usize).map(|i| &mbr[446 + i * 16..462 + i * 16])
-            .find(|e| e[4] == 0x83 && u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64 == start)
-            .map_or(0, |e| u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64 * 512);
+        let len = entry_bytes(mbr, start);
         Ok(Some((RootGuard { start_lba: start, bytes: if len == 0 { u64::MAX / 2 } else { len }, from_sb: false }, pick)))
     }
 }
@@ -911,6 +922,80 @@ pub mod sdgrant {
     }
 }
 
+/// Discard on an SD card (CMD32 first sector, CMD33 last sector, CMD38): what the card announces, and how long it may take.
+/// Reference: SD Physical Layer 4.10.2 (SD Status), 4.14 (erase timeout), and Linux's drivers/mmc/core/sd.c.
+pub mod sderase {
+    /// Largest range of one command, in sectors (1 MiB): the controller is held until the card is done with it. A slow card gets less
+    /// ([`Erase::max_sectors`]).
+    pub const MAX_SECTORS: u32 = 2048;
+    /// Longest wait for one command. Others give up on the controller after 20 s (`sched::iolock`): well below that.
+    pub const LIMIT_MS: u32 = 10_000;
+    /// R1 bits that say an erase was refused or not done as asked (Linux `mmc_do_erase`).
+    pub const R1_ERRORS: u32 = 0xFDF9_2000;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Erase {
+        /// Argument of CMD38: 1 = DISCARD (the card has it), 0 = ERASE.
+        pub arg: u32,
+        /// Allocation unit in sectors; 0: not told.
+        au: u32,
+        /// Milliseconds per allocation unit, and once per command; 0: not told.
+        per_au_ms: u32,
+        offset_ms: u32,
+    }
+
+    const AU_KIB: [u32; 16] = [0, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 65536];
+
+    /// From the CSD (`csd`: the four response words of CMD9, that is CSD[127:8]) and the SD Status (ACMD13, in the order of the wire). `None`:
+    /// no discard. Only cards with CSD version 2 (SDHC, SDXC): they are addressed by sector and erase single sectors.
+    pub fn parse(csd: &[u32; 4], ssr: &[u8; 64]) -> Option<Erase> {
+        if csd[3] >> 22 & 3 != 1 { return None; }
+        let classes = csd[2] >> 12 & 0xFFF; // CCC = CSD[95:84]
+        if classes & 1 << 5 == 0 { return None; }
+        // An answer of zeros or ones is no status at all: bits 511:510 are the bus width, 0 or 2, and 509:0 are never all the same.
+        if ssr.iter().all(|&b| b == ssr[0]) { return None; }
+        let au = AU_KIB[(ssr[10] >> 4) as usize] * 2;
+        let size = u16::from_be_bytes([ssr[11], ssr[12]]) as u32;
+        let timeout = (ssr[13] >> 2) as u32;
+        let told = au != 0 && size != 0 && timeout != 0;
+        let e = Erase {
+            arg: (ssr[24] >> 1 & 1) as u32, // DISCARD_SUPPORT, bit 313
+            au,
+            per_au_ms: if told { (timeout * 1000).div_ceil(size) } else { 0 },
+            offset_ms: if told { (ssr[13] & 3) as u32 * 1000 } else { 0 },
+        };
+        if e.max_sectors() == 0 { None } else { Some(e) }
+    }
+
+    impl Erase {
+        /// Sectors one command may name, wherever they are: the card must be done with them within [`LIMIT_MS`]. 0: it is too slow for any.
+        pub fn max_sectors(&self) -> u32 {
+            let mut n = MAX_SECTORS;
+            // From the last sector of a unit on, a range touches the most units.
+            while n >= 8 {
+                if self.busy_ms(self.unit() - 1, n) <= LIMIT_MS { return n; }
+                n /= 2;
+            }
+            0
+        }
+
+        /// How long the card may be busy with `n` sectors from `at`. Never less than a second, for up to `max_sectors` never more than
+        /// [`LIMIT_MS`].
+        pub fn timeout_ms(&self, at: u64, n: u32) -> u32 { self.busy_ms(at, n).clamp(1000, LIMIT_MS) }
+
+        /// Sectors per allocation unit; the smallest there is (16 KiB) when the card does not tell.
+        fn unit(&self) -> u64 { if self.au == 0 { 32 } else { self.au as u64 } }
+
+        fn busy_ms(&self, at: u64, n: u32) -> u32 {
+            if self.arg == 1 { return 1000; }
+            let au = self.unit();
+            let units = ((at + n.max(1) as u64 - 1) / au - at / au + 1) as u32;
+            let per = if self.per_au_ms == 0 { 250 } else { self.per_au_ms };
+            units.saturating_mul(per).saturating_add(self.offset_ms)
+        }
+    }
+}
+
 /// Lock policy of the SD host controller mutex (`sdhci::HOST`), pure so the
 /// host tests can pin it.
 pub mod sdhost {
@@ -1066,6 +1151,19 @@ mod tests {
         assert!(g.overlaps(1_003_520 * 512, 1));
         assert!(g.overlaps(0, u64::MAX / 4));
         assert!(!g.overlaps(1_003_520 * 512 - 4096, 4096)); // p1 end / gap
+    }
+
+    #[test]
+    fn discard_only_inside_a_file_system_of_known_size() {
+        let (m, rd) = real_card();
+        let g = sdmbr::root_guard(&m, rd).unwrap();
+        assert_eq!(sdmbr::discard_bytes(&m, &g), g.bytes);
+        // The partition's size or the rest of the card is a guess.
+        for bytes in [g.bytes, u64::MAX / 2] { assert_eq!(sdmbr::discard_bytes(&m, &sdmbr::RootGuard { bytes, from_sb: false, ..g }), 0); }
+        // A superblock that says more than the partition has.
+        assert_eq!(sdmbr::discard_bytes(&m, &sdmbr::RootGuard { bytes: 7_495_680 * 512 + 4096, ..g }), 0);
+        let mut z = m; z[446 + 16 + 12..446 + 16 + 16].fill(0);
+        assert_eq!(sdmbr::discard_bytes(&z, &g), 0);
     }
 
     #[test]

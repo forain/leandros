@@ -71,6 +71,39 @@ pub(crate) fn collect(a: Area, mut seg: u32, (lo, hi): (u64, u64), min: u32, tak
     Some(Next { seg, end: seg >= a.segs })
 }
 
+/// What the `discard` mount option may name of a segment: of the blocks that were `freed`, those that are not `busy` now.
+pub(crate) fn only_freed(busy: &SegMap, freed: &SegMap) -> SegMap { core::array::from_fn(|w| busy[w] | !freed[w]) }
+
+/// Freed blocks by segment, in the order of the segments. All of its memory is taken when it is made: it is filled under the mount lock.
+pub(crate) struct Queue { v: Vec<(u32, SegMap)>, cap: usize }
+
+impl Queue {
+    /// Room for `cap` segments. None: no memory.
+    pub(crate) fn new(cap: usize) -> Option<Queue> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(cap).ok()?;
+        Some(Queue { v, cap })
+    }
+    /// Add the blocks a checkpoint has just freed; what does not fit is forgotten (fstrim finds it).
+    pub(crate) fn add(&mut self, freed: &BTreeMap<u32, SegMap>) {
+        let old = self.v.len();
+        for (&s, m) in freed {
+            match self.v[..old].binary_search_by_key(&s, |e| e.0) {
+                Ok(i) => for w in 0..8 { self.v[i].1[w] |= m[w]; },
+                Err(_) if self.v.len() < self.cap => self.v.push((s, *m)),
+                Err(_) => {}
+            }
+        }
+        if old != 0 && self.v.len() > old { self.v.sort_unstable_by_key(|e| e.0); }
+    }
+    pub(crate) fn is_empty(&self) -> bool { self.v.is_empty() }
+    pub(crate) fn first(&self) -> Option<u32> { self.v.first().map(|e| e.0) }
+    pub(crate) fn get(&self, s: u32) -> Option<&SegMap> { self.v.binary_search_by_key(&s, |e| e.0).ok().map(|i| &self.v[i].1) }
+    /// Forget the segments below `s`.
+    pub(crate) fn drop_below(&mut self, s: u32) { self.v.drain(..self.v.partition_point(|e| e.0 < s)); }
+    pub(crate) fn clear(&mut self) { self.v.clear(); }
+}
+
 /// How many blocks a map names.
 pub(crate) fn count(m: &BTreeMap<u32, SegMap>) -> u64 { m.values().flatten().map(|w| w.count_ones() as u64).sum() }
 

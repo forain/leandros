@@ -76,10 +76,11 @@ fn fat12(name: &[u8; 11], data: &[u8]) -> Vec<u8> {
 }
 
 /// Put the file `path` on a free loop device that lets go of it with the last use. The descriptor and the device's number.
-fn attach(path: &str) -> (i32, i32) {
+fn attach(path: &str) -> (i32, i32) { attach_as(path, O_RDONLY) }
+fn attach_as(path: &str, mode: i32) -> (i32, i32) {
     let n = free_loop();
     let fd = opn(&format!("/dev/loop{n}"), O_RDWR);
-    let file = opn(path, O_RDONLY);
+    let file = opn(path, mode);
     let mut c = [0u8; 304]; // struct loop_config
     c[..4].copy_from_slice(&(file as u32).to_le_bytes());
     c[8 + 52..8 + 56].copy_from_slice(&AUTOCLEAR.to_le_bytes());
@@ -165,6 +166,7 @@ pub fn all(o: &mut Out, dir: &str) {
     let end = free_again(g);
     o.say(e == 0 && end == ENXIO, "loop mount", "the grown device is freed", format!("errno {e}, status {end}"));
 
+    refused_early(o, &img);
     twice(o, &img, &outer, &inner);
     exclusive(o, &img, &outer);
 
@@ -241,6 +243,33 @@ fn exclusive(o: &mut Out, img: &str, dir: &str) {
     for f in [second, held, busy, plain, after, fd] { shut(f); }
     let end = free_again(n);
     o.say(end == ENXIO, "O_EXCL open", "the device is freed", format!("status {end}"));
+}
+
+/// Creating a read-write file system on a read-only loop device is EROFS at once (fsconfig), so that mount(8) can try again read-only, and
+/// not when the finished mount is attached. Nothing is mounted here.
+fn refused_early(o: &mut Out, img: &str) {
+    let create = |n: i32, ro: bool| -> i32 {
+        let dev = CString::new(format!("/dev/loop{n}")).unwrap();
+        // the same numbers on both architectures: fsopen, fsconfig
+        unsafe {
+            let fd = syscall(430, c"f2fs".as_ptr(), 1usize) as i32;
+            if fd < 0 { return -errno(); }
+            let set = syscall(431, fd as usize, 1usize, c"source".as_ptr(), dev.as_ptr(), 0usize);
+            let set = if set == 0 && ro { syscall(431, fd as usize, 0usize, c"ro".as_ptr(), 0usize, 0usize) } else { set };
+            let e = if set != 0 { -errno() } else if syscall(431, fd as usize, 6usize, 0usize, 0usize, 0usize) != 0 { errno() } else { 0 };
+            close(fd);
+            e
+        }
+    };
+    let (n, fd) = attach(img);
+    let read_only = (create(n, false), create(n, true));
+    unsafe { close(fd); }
+    let freed = free_again(n);
+    let (n, fd) = attach_as(img, O_RDWR);
+    let writable = create(n, false);
+    unsafe { close(fd); }
+    o.say(read_only == (30, 0) && writable == 0 && freed == ENXIO, "loop mount", "read-only device refused early",
+          format!("errno (read-write, read-only) {read_only:?}, on a writable device {writable}, status after the close {freed}"));
 }
 
 /// `mount -o loop` of one image twice, one after the other and at the same time, and of a part of it: the file has one device.

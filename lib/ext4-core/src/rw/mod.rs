@@ -171,6 +171,10 @@ impl<D: BlockDevMut> RwFs<D> {
         if fs.replay.cut {
             return Err(Error::Unsupported("the last transaction of the log is damaged (run e2fsck)"));
         }
+        // `gate` refuses the feature; a journal can name it without the superblock.
+        if fs.fast_commits() != 0 {
+            return Err(Error::Unsupported("the log ends in fast commits (mount it on Linux once)"));
+        }
         let recovered = fs.replay.transactions;
         let mut v = RwFs {
             log: ring, zones, freed: Vec::new(), revoke: Vec::new(), free_blocks: 0, free_inodes: 0, orphans: Vec::new(), orphans_before: None,

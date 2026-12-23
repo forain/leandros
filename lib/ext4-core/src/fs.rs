@@ -41,7 +41,8 @@ impl<D: BlockDev> Fs<D> {
         sb.check_kind(o.kind)?;
         let mut fs = Fs { dev, sb, replay: Replay::default() };
         if fs.sb.has_incompat(INCOMPAT_RECOVER) && !o.noload {
-            fs.replay = journal::recover(&fs)?;
+            let (replay, fast) = journal::recover(&fs)?;
+            fs.replay = replay;
             if !fs.replay.is_empty() {
                 // the log may hold a newer superblock (counters, an online resize)
                 let new = read_sb(|off, b| fs.read_bytes(off, b), fs.dev.len_bytes())?;
@@ -51,6 +52,7 @@ impl<D: BlockDev> Fs<D> {
                 new.check_kind(o.kind)?;
                 fs.sb = new;
             }
+            fs.lay_over(fast)?;
         }
         if !fs.inode(ROOT_INO)?.is_dir() {
             return Err(Error::Corrupt("the root inode is no directory"));
@@ -60,6 +62,8 @@ impl<D: BlockDev> Fs<D> {
 
     /// Transactions and blocks of the in-memory log replay (0, 0: nothing to replay).
     pub fn replayed(&self) -> (u32, usize) { (self.replay.transactions, self.replay.len()) }
+    /// Fast commits laid over the volume after them.
+    pub fn fast_commits(&self) -> u32 { self.replay.fast.commits }
     /// The log ended in a transaction with a wrong checksum, which was left out.
     pub fn replay_cut(&self) -> bool { self.replay.cut }
 
@@ -130,7 +134,7 @@ impl<D: BlockDev> Fs<D> {
         Ok((gd.inode_table + (at >> self.sb.block_bits), at as usize & (self.sb.block_size() - 1)))
     }
 
-    /// The stored bytes of an inode.
+    /// The stored bytes of an inode (without what fast commits changed).
     pub(crate) fn inode_bytes(&self, ino: u32) -> Result<Vec<u8>> {
         let (blk, off) = self.inode_pos(ino)?;
         let mut b = zeroed(self.sb.inode_size as usize)?;
@@ -139,7 +143,17 @@ impl<D: BlockDev> Fs<D> {
     }
 
     /// Any inode, reserved ones included.
-    pub(crate) fn inode_any(&self, ino: u32) -> Result<Inode> { Inode::parse(&self.sb, ino, &self.inode_bytes(ino)?) }
+    pub(crate) fn inode_any(&self, ino: u32) -> Result<Inode> {
+        if self.replay.fast.is_empty() {
+            return Inode::parse(&self.sb, ino, &self.inode_bytes(ino)?);
+        }
+        if let Some(ip) = self.fast_inode(ino)? {
+            return Ok(ip);
+        }
+        let mut ip = Inode::parse(&self.sb, ino, &self.inode_bytes(ino)?)?;
+        self.fast_links(&mut ip);
+        Ok(ip)
+    }
 
     /// An inode a directory may name: the root or a user inode.
     pub fn inode(&self, ino: u32) -> Result<Inode> {

@@ -294,3 +294,86 @@ fn logs_written_by_debugfs() {
         assert!(new[23 * bs..24 * bs] == old[23 * bs..24 * bs], "{name}: the revoked block");
     }
 }
+
+/// Fast commits after a log written by debugfs: our view and what e2fsck's own replay leaves. Files only: for new directories e2fsck asks for a repair.
+#[test]
+fn fast_commits_like_e2fsck() {
+    if !tools() { return; }
+    let d = dir("fast");
+    let src = d.join("src");
+    fs::create_dir(&src).unwrap();
+    source(&src, 300);
+    for (name, mk) in [("csum", vec!["-b", "1024"]), ("4k", vec!["-b", "4096"]), ("plain", vec!["-b", "4096", "-O", "^metadata_csum"])] {
+        let (dirty, clean) = (d.join("dirty"), d.join("clean"));
+        let _ = fs::remove_file(&dirty);
+        let img = dirty.to_str().unwrap();
+        let mut a = vec!["-q", "-F", "-O", "fast_commit", "-d", src.to_str().unwrap()];
+        a.extend(&mk);
+        a.extend([img, "64M"]);
+        run(0, "mkfs.ext4", &a);
+        let ask = |q: &str| run(0, "debugfs", &["-R", q, img]);
+        let last = |q: &str| -> u32 { ask(q).split_whitespace().rev().find_map(|w| w.parse().ok()).unwrap_or_else(|| panic!("{name}: {q}")) };
+        let bs = number(&run(0, "dumpe2fs", &["-h", img]), "Block size:") as usize;
+        // a transaction, so that there is something to recover
+        let one = bytes(bs, 100);
+        fs::write(d.join("one"), &one).unwrap();
+        let cmds = format!("jo{}\njw -b {} {}/one\njc\n", if name == "plain" { "" } else { " -c" }, last("bmap /sub/deep/big 20"), d.display());
+        fs::write(d.join("cmds"), &cmds).unwrap();
+        run(0, "debugfs", &["-w", "-f", d.join("cmds").to_str().unwrap(), img]);
+        // the state after it names the inodes; the journal superblock says where the area is and gets the feature
+        let v = open(&dirty);
+        let at = |p: &str| p.split('/').fold(2, |i, n| v.lookup(&v.inode(i).unwrap(), n.as_bytes()).unwrap());
+        let (sub, deep, many, big, one_) = (at("sub"), at("sub/deep"), at("many"), at("sub/deep/big"), at("sub/one"));
+        let raw = |i: u32| v.inode(i).unwrap();
+        let f = fs::OpenOptions::new().read(true).write(true).open(&dirty).unwrap();
+        let home = last("bmap <8> 0") as u64 * bs as u64;
+        let mut j = vec![0; 1024];
+        f.read_exact_at(&mut j, home).unwrap();
+        let be = |j: &[u8], o: usize| u32::from_be_bytes(j[o..o + 4].try_into().unwrap());
+        let (max, inc) = (be(&j, 0x10), be(&j, 0x28) | 0x20);
+        let area = match be(&j, 0x54) { 0 => 256, n => n };
+        common::b32(&mut j, 0x28, inc);
+        if inc & 0x18 != 0 {
+            common::b32(&mut j, 0xFC, 0);
+            let c = ext4_core::crc::crc32c(!0, &j);
+            common::b32(&mut j, 0xFC, c);
+        }
+        f.write_all_at(&j, home).unwrap();
+        let free: Vec<u32> = ask("ffb 6").split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        let new: Vec<u32> = ask("ffi").split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        assert!(free.len() >= 6 && !new.is_empty(), "{name}: {free:?} {new:?}");
+        for (i, b) in free.iter().enumerate() { f.write_all_at(&bytes(bs, 200 + i as u64), *b as u64 * bs as u64).unwrap(); }
+        let mut c = common::Fc::new(bs, be(&j, 0x18).wrapping_add(v.replayed().0));
+        let size = |n: usize| (n * bs) as u32;
+        c.inode(new[0], 7, 0o100600, 1, size(3) - 10, common::EXTENTS, &[]);
+        for i in 0..3 { c.add(new[0], i, 1, free[i as usize]); }
+        c.create(sub, "new", new[0]);
+        c.commit();
+        c.link(deep, "again", new[0]);
+        c.inode(new[0], 7, 0o100600, 2, size(3) - 10, common::EXTENTS, &[]);
+        c.unlink(sub, "one", one_);
+        c.link(many, "moved", one_);
+        c.add(big, 7, 1, free[4]);
+        c.del(big, 30, 4000);
+        c.inode(big, raw(big).generation, 0o100640, 1, size(30), common::EXTENTS, &[]);
+        c.commit();
+        c.unlink(sub, "new", new[0]); // no tail: it never happened
+        assert!(c.b.len() / bs < area as usize - 2);
+        for (i, b) in c.b.chunks(bs).enumerate() {
+            f.write_all_at(b, last(&format!("bmap <8> {}", max - area + 1 + i as u32)) as u64 * bs as u64).unwrap();
+        }
+        drop((v, f));
+        fs::copy(&dirty, &clean).unwrap();
+        let out = run(1, "e2fsck", &["-fy", clean.to_str().unwrap()]);
+        assert!(out.contains("recovering journal"), "{name}: {out}");
+        let (a, b) = (open(&dirty), open(&clean));
+        assert_eq!((a.fast_commits(), b.fast_commits()), (2, 0), "{name}");
+        let (ta, tb) = (walk(&a).unwrap(), walk(&b).unwrap());
+        for n in ["/sub/new", "/sub/deep/again", "/many/moved"] { assert!(ta.contains_key(n), "{name}: {n}"); }
+        assert!(!ta.contains_key("/sub/one"));
+        assert_eq!(ta.keys().collect::<Vec<_>>(), tb.keys().collect::<Vec<_>>(), "{name}: {out}");
+        for (k, x) in &ta { assert!(*x == tb[k], "{name}: {k} differs from e2fsck's replay"); }
+        let new = &ta["/sub/deep/big"].2;
+        assert!(new.len() == 30 * bs && new[7 * bs..8 * bs] == bytes(bs, 204) && new[20 * bs..21 * bs] == one, "{name}");
+    }
+}

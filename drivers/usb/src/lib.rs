@@ -275,7 +275,7 @@ fn under(route: u32, at: u32) -> bool {
 /// their slots freed, hubs dropped from the scan, and mass storage reported
 /// to its driver.
 fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>) {
-    let gone: Vec<UsbDeviceInfo> = {
+    let mut gone: Vec<UsbDeviceInfo> = {
         let mut d = DEVICES.lock();
         let (g, keep): (Vec<_>, Vec<_>) = d.drain(..)
             .partition(|x| x.bus == bus && x.port == port && under(x.route, route));
@@ -285,8 +285,10 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
     HUBS.lock().retain(|(b, h)| !(*b == bus && h.root_port == port && under(h.route, route)));
     HOT_FAILED.lock().retain(|&(b, p, r)| !(b == bus && p == port && under(r, route)));
     if !gone.is_empty() { devices_changed(); }
+    // All of them stop answering first, then they leave one by one: devices before the hub they are on, as Linux reports it.
+    for i in &gone { xhci::mark_slot_gone(hc, i.slot); }
+    gone.sort_unstable_by_key(|i| hubproto::removal_key(i.route));
     for i in &gone {
-        xhci::mark_slot_gone(hc, i.slot);
         uevent("remove", i);
         usb_log!("[USB] Bus {:03} Device {:03}: disconnected from {}\n", bus, i.address, loc_name(port, i.route));
         if i.mass_storage {
@@ -331,14 +333,14 @@ fn scan_one(bus: u8, hc: &Controller, port: u8, route: u32, ccs: bool, changed: 
 /// Poll every hub port of `bus` (GET_STATUS). A hub enumerated during the
 /// pass is scanned in the same pass. Returns the number of devices added.
 fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
-    let mut done: Vec<u8> = Vec::new();
+    let mut done: Vec<u32> = Vec::new();
     let mut added = 0;
     loop {
-        let next = HUBS.lock().iter().find(|(b, h)| *b == bus && !done.contains(&h.slot)).map(|x| x.1);
+        let next = HUBS.lock().iter().find(|(b, h)| *b == bus && !done.contains(&h.serial)).map(|x| x.1);
         let Some(h) = next else { break };
-        done.push(h.slot);
+        done.push(h.serial);
         for p in 1..=h.nports {
-            if !HUBS.lock().iter().any(|(b, x)| *b == bus && x.slot == h.slot) { break; }
+            if !HUBS.lock().iter().any(|(b, x)| *b == bus && x.serial == h.serial) { break; }
             let Some((st, ch)) = xhci::hub_port_status(hc, &h, p) else { break };
             let changed = ch & xhci::HUB_PC_CONNECTION != 0;
             if changed { xhci::hub_clear_port_feature(hc, &h, p, xhci::HUB_FEAT_C_CONNECTION); }

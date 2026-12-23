@@ -80,6 +80,7 @@
 //!                                   descriptor (loop, /dev/fb0, /dev/mem) share the position; which file the device uses,
 //!                                   what it allows, and binding it from two threads or under writes (root)
 //!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on its disk (refused) and on a loop device (root)
+//!        fpostest -T <dir>...       the volume of the directory is mounted with the option discard: deleted files reach the disk without FITRIM (root)
 //!        fpostest -L <dir>...       the file of a loop device taken away, changed or cut short while the device is in use (root)
 //!        fpostest -M <dir>...       file systems mounted from loop devices, one in a file on the other (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
@@ -1512,7 +1513,7 @@ fn main() {
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-M" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-T" | "-L" | "-M" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1542,6 +1543,7 @@ fn main() {
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); loop_file(&mut o, d); loop_part(&mut o, d); loop_race(&mut o, d); continue; }
+        if mode == "-T" { trim::online(&mut o, d); continue; }
         if mode == "-t" { trim::fitrim(&mut o, d); trim::mounted(&mut o, d); trim::loop_discard(&mut o, d); continue; }
         if mode == "-L" { loops::all(&mut o, d); continue; }
         if mode == "-M" { loopmnt::all(&mut o, d); continue; }

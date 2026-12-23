@@ -489,6 +489,8 @@ pub fn configure_opt(cmdline_in: Option<&str>) {
             "sdhci.uhs=0" => UHS_ON.store(false, Ordering::Relaxed),
             "sdhci.rw=0" => RW_ON.store(false, Ordering::Relaxed),
             "sdhci.rw=1" => RW_ON.store(true, Ordering::Relaxed),
+            "sdhci.discard=1" => DISCARD_ASKED.store(true, Ordering::Relaxed),
+            "sdhci.discard=0" => DISCARD_ASKED.store(false, Ordering::Relaxed),
             "sdhci.expose=ro" => EXPOSE_RO.store(true, Ordering::Relaxed),
             _ => {
                 if let Some(v) = w.strip_prefix("sdhci.spin_us=") {
@@ -697,6 +699,11 @@ const CMD_APP_CMD:            u8 = 55;
 const ACMD_SET_BUS_WIDTH:     u8 = 6;
 const ACMD_SD_SEND_OP_COND:   u8 = 41;
 const ACMD_SEND_SCR:          u8 = 51;
+const ACMD_SD_STATUS:         u8 = 13;
+// Discard: first sector, last sector, go.
+const CMD_ERASE_FIRST:        u8 = 32;
+const CMD_ERASE_LAST:         u8 = 33;
+const CMD_ERASE:              u8 = 38;
 
 // CMD6 (SWITCH_FUNC) arguments. Bit 31 is the mode (0 = check whether a
 // function exists, 1 = actually switch to it); the remaining six nibbles select
@@ -2445,6 +2452,7 @@ unsafe fn find_f2fs_partition(dev: &SdhciDevice) -> Result<Option<u64>, ()> {
     // labelled one first. A failed read is an error, never "not found".
     let Some((g, pick)) = sdmbr::root_guard_t(&mbr[..512], |blk, buf| read_retry(&raw, blk, buf))? else { return Ok(None) };
     ROOT_FS_BYTES.store(g.bytes, Ordering::Relaxed);
+    DISCARD_BYTES.store(sdmbr::discard_bytes(&mbr[..512], &g), Ordering::Relaxed);
     PICK_PNO.store(pick.pno, Ordering::Relaxed);
     DISK_ID.store(sdmbr::disk_id(&mbr[..512]), Ordering::Relaxed);
     crate::kenv::pci::serial_debug(&alloc::format!(
@@ -2493,6 +2501,83 @@ unsafe fn probe_final_sb(dev: &SdhciDevice) -> Result<(bool, alloc::string::Stri
 }
 
 /// Whole card in 4096-byte blocks, from the CSD (0 = unknown).
+/// `sdhci.discard=1`: the card may be told about free blocks (default off: a discard destroys data, and this card holds the system).
+static DISCARD_ASKED: AtomicBool = AtomicBool::new(false);
+/// What the card can do, once asked at the probe. `None`: no discard, also after the first error.
+static ERASE: Mutex<Option<crate::rpi_misc_logic::sderase::Erase>> = Mutex::new(None);
+
+/// Read the SD Status of the selected card and note what it says about discard. Only with `sdhci.discard=1`.
+unsafe fn probe_erase(dev: &SdhciDevice, rca: u32, csd: Option<[u32; 4]>) {
+    *ERASE.lock() = None;
+    if !DISCARD_ASKED.load(Ordering::Relaxed) || !dev.high_capacity { return; }
+    let mut ssr = [0u8; 64];
+    let read = dev.app_cmd(rca) && dev.read_data_command(ACMD_SD_STATUS, 0, &mut ssr);
+    if !read { dev.reset_cmd_dat(); }
+    let e = if read { csd.and_then(|c| crate::rpi_misc_logic::sderase::parse(&c, &ssr)) } else { None };
+    crate::kenv::pci::serial_debug(match e {
+        Some(e) if e.arg == 1 => "[sdhci] discard: on (DISCARD)\n",
+        Some(_) => "[sdhci] discard: on (ERASE)\n",
+        None => "[sdhci] discard: asked for, but the card does not have it or is too slow\n",
+    });
+    *ERASE.lock() = e;
+}
+
+/// Bytes from the start of the root partition that a discard may name (`sdmbr::discard_bytes`).
+static DISCARD_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The bytes from the start of the root partition that a discard may name, its file system, and the sectors of one command.
+/// None: no discard on `dev_idx` (every other device, the card without the write grant, a file system of unknown size).
+pub fn discard_limits(dev_idx: usize) -> Option<(u64, u32)> {
+    if dev_idx != 1 || !WRITE_GRANT.load(Ordering::Acquire) || LOCKED_RO.load(Ordering::Relaxed) { return None; }
+    let max = (*ERASE.lock())?.max_sectors();
+    Some((DISCARD_BYTES.load(Ordering::Relaxed), max)).filter(|l| l.0 != 0)
+}
+
+/// Discard `n` sectors (at most what `discard_limits` says) from sector `at` of the root partition; `Unsupported` when there is no discard. The
+/// controller is held until the card is done, as nothing else may be sent to it, but the CPU is not: the caller sleeps. After an error
+/// there is no further discard until the next boot. The caller holds a `MustFinish`: the thread sleeps with the controller and has to
+/// give it back (the module interface has no such type, and the module no discard).
+pub fn discard(dev_idx: usize, at: u64, n: u32) -> Result<(), crate::blockdev::BlkErr> {
+    use crate::blockdev::BlkErr;
+    use crate::rpi_misc_logic::sderase;
+    let Some((bytes, max)) = discard_limits(dev_idx) else { return Err(BlkErr::Unsupported) };
+    let Some(e) = *ERASE.lock() else { return Err(BlkErr::Unsupported) };
+    let dev = dev_at(dev_idx).filter(|d| !d.boot_fat && d.high_capacity).ok_or(BlkErr::NoDevice)?;
+    let rca = CARD_RCA.load(Ordering::Relaxed);
+    if n == 0 || n > max || rca == 0 || at.checked_add(n as u64).map_or(true, |x| x > bytes / SECTOR_SIZE as u64) {
+        return Err(BlkErr::OutOfRange);
+    }
+    let first = dev.partition_offset * SECTORS_PER_BLOCK as u64 + at;
+    let (Ok(from), Ok(to)) = (u32::try_from(first), u32::try_from(first + n as u64 - 1)) else { return Err(BlkErr::OutOfRange) };
+    let _host = host_lock(false).ok_or(BlkErr::Io)?;
+    dev.maybe_retune();
+    let send = |cmd: u8, arg: u32, resp: u16| -> bool {
+        unsafe { dev.send_command(cmd, arg, resp, false, true, true) }.is_some_and(|r| r[0] & sderase::R1_ERRORS == 0)
+    };
+    // The card forgets the range when anything else than the next step follows, so a failure in between erases nothing.
+    let mut ok = send(CMD_ERASE_FIRST, from, RESP_48) && send(CMD_ERASE_LAST, to, RESP_48) && send(CMD_ERASE, e.arg, RESP_48B);
+    let end = sched::monotonic_ns() + e.timeout_ms(first, n) as u64 * 1_000_000;
+    while ok {
+        let r = unsafe { dev.send_command(CMD_SEND_STATUS, rca << 16, RESP_48, false, true, true) };
+        match r.map(|r| crate::flush_logic::sd_prog_state(r[0])) {
+            Some(crate::flush_logic::SdProg::Done) => return Ok(()),
+            Some(crate::flush_logic::SdProg::Busy) if sched::monotonic_ns() < end => {
+                // As in `sleep_wait`: the hold keeps preemption off, but for the sleep.
+                sched::preempt_enable_no_resched();
+                if sched::irqctx::can_sleep() { let _ = ERASE_WAIT.down_timeout(500_000); } else { core::hint::spin_loop(); }
+                sched::preempt_disable();
+            }
+            _ => ok = false,
+        }
+    }
+    unsafe { dev.reset_cmd_dat(); }
+    *ERASE.lock() = None;
+    crate::kenv::pci::serial_debug("[sdhci] discard failed: none are sent until the next boot\n");
+    Err(BlkErr::Io)
+}
+/// Never signalled: a sleep between two looks at the card.
+static ERASE_WAIT: sched::ksync::KSemaphore = sched::ksync::KSemaphore::new(0);
+
 static CARD_BLOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Byte length of the F2FS root filesystem (superblock block_count), 0 = unknown.
 static ROOT_FS_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -2669,9 +2754,11 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
     //
     // Failure is not fatal. `negotiate_bus` reads a zero as "unknown" and falls
     // back to the 25 MHz every SDHC card is required to support.
+    let mut csd_read = None;
     let tran_speed_khz = match dev.send_command(CMD_SEND_CSD, rca << 16, RESP_136, false, true, false) {
         Some(csd) => {
             card_capacity_from_csd(&csd);
+            csd_read = Some(csd);
             tran_speed_to_khz(((csd[2] >> 24) & 0xFF) as u8)
         }
         None => { dev.reset_cmd_dat(); dbg(b'd'); 0 }
@@ -2692,6 +2779,7 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
     } else {
         negotiate_bus(&dev, rca, tran_speed_khz);
     }
+    probe_erase(&dev, rca, csd_read);
 
     // F2FS root: where, and is it ours? Every read is tri-state (yes / no /
     // read error, retried); an error fails the probe so `probe_card` re-runs

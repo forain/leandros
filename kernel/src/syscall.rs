@@ -13791,6 +13791,11 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     }
 }
 
+/// `discard` or `nodiscard` in the options of an f2fs mount: the last one counts. Off when neither is there, other than on Linux.
+fn f2fs_discard(data: &str) -> Option<bool> {
+    data.split(',').rev().find_map(|o| match o { "discard" => Some(true), "nodiscard" => Some(false), _ => None })
+}
+
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     // A mount is made whole or not at all, also when the process is killed meanwhile.
     let _finish = sched::ksync::MustFinish::new();
@@ -13810,7 +13815,11 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
         match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     }
     match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) }, data) {
-        f2fs_server::MountRes::New(port) => { new_mount_extras(port, c.flags); 0 }
+        f2fs_server::MountRes::New(port) => {
+            new_mount_extras(port, c.flags);
+            if f2fs_discard(data) == Some(true) { f2fs_server::set_discard(port, true); }
+            0
+        }
         f2fs_server::MountRes::Attached => {
             // The further mount's own flags (its nosuid is set with the attachment).
             let fl = ns0_mnt_flags(c.flags & !1 | read_only as usize);
@@ -14071,8 +14080,7 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
 
 /// Does a read-write mount of `source` as file system `ty` end with EROFS, because the type (without its `.rw=1`) or the
 /// device is only read? The volume is opened when the mount is attached, but a caller that wants to try again read-only
-/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards. (A read-only loop device is
-/// still found out about at the attach.)
+/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards.
 fn write_refused(ty: &str, source: Option<&str>) -> bool {
     use fscore::{FsType, FsTypeFlags};
     let (flags, can_rw) = match ty {
@@ -14090,7 +14098,9 @@ fn write_refused(ty: &str, source: Option<&str>) -> bool {
         }
     };
     if flags.has(FsTypeFlags::RDONLY_ONLY) && !(can_rw && fs_rw_allowed(ty)) { return true; }
-    source.and_then(|s| s.strip_prefix("/dev/")).and_then(drivers::blkdev::lookup_name).is_some_and(drivers::blkdev::read_only)
+    let Some(name) = source.and_then(|s| s.strip_prefix("/dev/")) else { return false };
+    // A loop device is a disk of the block layer only while it is mounted, so its node is asked.
+    vfs::block::loop_read_only(name.as_bytes()).unwrap_or_else(|| drivers::blkdev::lookup_name(name).is_some_and(drivers::blkdev::read_only))
 }
 
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
@@ -14974,7 +14984,9 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
     // of the last step of a shutdown, and of the installer that copies the running root.
     let mut owner = None;
     let mut force = false;
+    let mut discard = None;
     if let Ok(ds) = data() {
+        discard = f2fs_discard(&ds);
         for o in ds.split(',') {
             if let Some(v) = o.strip_prefix("f2fs_ro=") {
                 if v != "force" { return Some(-22); }
@@ -14993,7 +15005,9 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
     let writers = || f2fs_has_writers(port);
     let busy: Option<&dyn Fn() -> bool> = if force { None } else { Some(&writers) };
     let switch = || f2fs_server::remount_by_port(port, ro, busy) as isize;
-    Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
+    let r = if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } };
+    if let (0, Some(on)) = (r, discard) { f2fs_server::set_discard(port, on); }
+    Some(r)
 }
 
 /// pivot_root(2) inside a mount namespace: re-root that namespace's tree
