@@ -162,10 +162,10 @@ fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErro
     r
 }
 
-/// What `f_queue` refuses: a dead token, a source offset outside the framebuffer.
+/// What `f_queue` refuses: a dead token, a YUV framebuffer (overlay planes only), a source offset outside the framebuffer.
 fn f_flip_check(token: u32, src_x: u32, src_y: u32, _asyn: bool) -> Result<(), DriverError> {
     let g = FBS.lock();
-    let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+    let fb = rgb_fb(&g, token)?;
     if src_x >= fb.w || src_y >= fb.h { return Err(DriverError::InvalidParameter); }
     Ok(())
 }
