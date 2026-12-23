@@ -1122,15 +1122,18 @@ pub fn autoboot_partition(txt: &[u8]) -> Option<u32> {
 
 /// What a plain reboot or a power cycle boots. The file decides between the two
 /// systems of a dual-boot card; if it is lost, LeandrOS starts instead of Linux.
-fn autoboot_line<D: Disk>(f: &mut Fat<D>) -> R<String> {
-    let Some(en) = f.lookup("autoboot.txt")? else {
-        return Ok("autoboot.txt absent: a plain reboot boots this partition (LeandrOS)\n".into());
+///
+/// A file that cannot be read is said here and does not end `status`, which is wanted most when the card is damaged.
+fn autoboot_line<D: Disk>(f: &mut Fat<D>) -> String {
+    let t = match f.lookup("autoboot.txt").and_then(|en| en.map(|en| f.read_file(&en)).transpose()) {
+        Ok(Some(t)) => t,
+        Ok(None) => return "autoboot.txt absent: a plain reboot boots this partition (LeandrOS)\n".into(),
+        Err(er) => return format!("autoboot.txt unreadable ({}): what a plain reboot boots is unknown\n", er),
     };
-    let t = f.read_file(&en)?;
-    Ok(match autoboot_partition(&t) {
+    match autoboot_partition(&t) {
         Some(p) => format!("autoboot.txt len={} boot_partition={}: a plain reboot boots partition {}\n", t.len(), p, p),
         None => format!("autoboot.txt len={} without a boot_partition for a plain boot: this partition (LeandrOS) boots\n", t.len()),
-    })
+    }
 }
 
 pub fn status<D: Disk>(f: &mut Fat<D>, sys: &dyn Sys) -> R<String> {
@@ -1140,7 +1143,7 @@ pub fn status<D: Disk>(f: &mut Fat<D>, sys: &dyn Sys) -> R<String> {
     s += &format!("fat32 spc={} data0={} clusters={} free={} ({} MiB) data0%8={}\n", f.spc, f.data0, f.ncl, free, free as u64 * f.cluster_bytes() >> 20, f.data0 % 8);
     s += &format!("config.txt len={} sha8={} os_prefix={}\n", st.cfg.len(), &sha(&st.cfg)[..8], st.cur.map_or("none".into(), |n| format!("slots/s{}/", n)));
     s += &format!("tryboot.txt os_prefix={} pending-sectors={:?}\n", st.tb_slot.map_or("none".into(), |n| format!("slots/s{}/", n)), diff_sectors(&st.cfg, &st.tb));
-    s += &autoboot_line(f)?;
+    s += &autoboot_line(f);
     for (n, i) in st.infos.iter().enumerate() {
         s += &format!("s{} state={} tag={} klen={} k8={} ilen={} i8={}\n", n, i.state, i.tag, i.klen, i.kernel.get(..8).unwrap_or("-"), i.ilen, i.initrd.get(..8).unwrap_or("-"));
     }
