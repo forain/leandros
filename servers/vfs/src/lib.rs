@@ -3817,11 +3817,13 @@ fn trim_nl(mut s: &[u8]) -> &[u8] {
 }
 /// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_open`) and again at store, of the task that writes: net
 /// sysctls need CAP_NET_ADMIN over the owner userns of the file's netns `ns`, the limits of user namespace `ns`
-/// `nslimit_may_write`, the rest CAP_SYS_ADMIN in the initial userns.
+/// `nslimit_may_write`, `fs/protected_*` root of the initial userns whatever its capabilities (Linux: global uid 0), the rest
+/// CAP_SYS_ADMIN in the initial userns.
 fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
     match k {
         SysK::Net(_) => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
         SysK::NsLim(_) => nslimit_may_write(pid, ns),
+        SysK::Prot(_) => sched::host_root_of(pid),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
     }
 }
