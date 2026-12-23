@@ -5357,6 +5357,9 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
     // worker threads — with raw task pids the worker found an empty table
     // and every operation failed with EBADF).
     let caller_pid = sched::tgid_of(caller_pid);
+    if matches!(msg.tag, NET_SEND | NET_RECV) {
+        if let Some(reply) = unix_conn_io(caller_pid, msg) { return reply; }
+    }
     // Requests that give an inet stack something to do or a new timer (SYN,
     // FIN, RST, keepalive, a freed backlog slot) get a daemon pass now: the
     // daemon sleeps up to `IDLE_CAP_NS` when idle. Unix sockets never need it.
@@ -6936,6 +6939,77 @@ fn cmsg_udp_segment(ctrl: &[u8]) -> Option<usize> {
     None
 }
 
+/// Send and receive on a connected unix socket, with one look at the socket table: it is none of the kinds that the
+/// general path asks for first (netlink, packet, inet). None: take that path.
+fn unix_conn_io(pid: u32, msg: &Message) -> Option<Message> {
+    let send = msg.tag == NET_SEND;
+    if send && (arg(msg,4) != 0 || arg(msg,6) != 0) { return None; } // a destination
+    let slot = fd_to_slot(arg(msg,0) as usize)?;
+    let (conn_idx, is_a, sock_type, ofd) = {
+        let tbls = SOCK_TABLES.read();
+        let e = tbls.of(pid)?.socks.get(slot).filter(|e| e.in_use)?;
+        let SockState::UnixConnected { conn_idx, is_a } = e.state else { return None };
+        (conn_idx, is_a, e.sock_type, e.ofd)
+    };
+    let (buf_ptr, len) = (arg(msg,1) as usize, arg(msg,2) as usize);
+    if send { return unix_conn_send(conn_idx, is_a, sock_type, ofd, buf_ptr, len, true); }
+    Some(unix_conn_recv(conn_idx, is_a, sock_type, buf_ptr, len, arg(msg,3) as usize))
+}
+
+/// A send on end `is_a` of a unix connection. `plain`: the caller brings no credentials; None, with nothing sent, when an
+/// end wants them (SO_PASSCRED).
+fn unix_conn_send(conn_idx: usize, is_a: bool, sock_type: u8, ofd: u32, buf_ptr: usize, len: usize, plain: bool) -> Option<Message> {
+    // Fault the source in before UNIX_CONNS is taken (a file-backed
+    // page is read with no lock held); the ring copy under the lock
+    // is fault-tolerant for whatever this could not populate.
+    sched::uaccess::prefault(buf_ptr, len.min(RING_MAX), true);
+    let sndbuf = if sock_type == SOCK_STREAM as u8 { 0 } else { unix_sndbuf(ofd) }; // a stream has no use for it
+    let mut conns = UNIX_CONNS.lock();
+    let conn = &mut conns[conn_idx];
+    if !conn.in_use { return Some(err_reply(-32)); }
+    if plain && len > 0 && (conn.pc_a || conn.pc_b) { return None; }
+    // Peer end closed (all its aliases gone): writes raise EPIPE.
+    let peer_closed = if is_a { conn.closed_b } else { conn.closed_a };
+    if peer_closed { return Some(err_reply(-32)); } // EPIPE
+    // Half-close, per direction: our own write direction retired, or
+    // the peer's read direction retired, is EPIPE as well. The peer
+    // retiring its *write* direction is deliberately not — that only
+    // makes our recvs see EOF, and treating it as a broken pipe is the
+    // whole defect (the first send after the peer's OwnedWriteHalf
+    // dropped got EPIPE instead of going through).
+    if conn.wr_shut(is_a) || conn.rd_shut(!is_a) { return Some(err_reply(-32)); } // EPIPE
+    // `queued`: something reached the peer (a zero-length datagram
+    // is a record too, and must wake its reader).
+    let (r, queued) = if sock_type == SOCK_STREAM as u8 {
+        let r = unix_stream_write(&mut conns, conn_idx, is_a, buf_ptr, len);
+        (r, matches!(r, Ok(n) if n > 0))
+    } else {
+        let ring = if is_a { &mut conn.ring_ab } else { &mut conn.ring_ba };
+        match ring.write_dgram(buf_ptr as *const u8, len, sndbuf) {
+            Ok(Some(n)) => (Ok(n), true),
+            // No room: EAGAIN (a zero-length one too).
+            Ok(None) => { drop(conns); return Some(err_reply(-11)); }
+            Err(e) => (Err(e), false),
+        }
+    };
+    let n = match r { Ok(n) => n, Err(e) => return Some(err_reply(e)) }; // EFAULT, EMSGSIZE
+    let conn = &mut conns[conn_idx];
+    // New readable edge for the peer end.
+    if queued { conn.seq = conn.seq.wrapping_add(1); }
+    drop(conns); // release UNIX_CONNS before waking pollers (K2 lock order)
+    if queued { sched::wake_poll_key(unix_rd_key(conn_idx, !is_a)); }
+    if queued && sock_type != SOCK_STREAM as u8 { return Some(val_reply(n as u64)); }
+    // Full ring on a non-empty send (couldn't place even one byte) while
+    // the peer is still open → EAGAIN, not a bogus "sent 0 bytes".
+    // net_blocking_op only retries on -11; a 0 return reaches libwayland,
+    // which treats it as "flushed 0, tail unadvanced" and busy-loops in
+    // wl_connection_flush. Mirrors the fd-path (handle_sendmsg total==0
+    // → EAGAIN) and handle_recv's EOF-vs-EAGAIN split. (peer_closed is
+    // already false here — checked above — kept explicit per the invariant.)
+    if n == 0 && len > 0 && !peer_closed { return Some(err_reply(-11)); }
+    Some(val_reply(n as u64))
+}
+
 /// `handle_send`, with the payload optionally already in kernel memory
 /// (`kdata`, then `buf_ptr`/`len` are ignored). Only the AF_INET datagram path
 /// takes it: a multi-iovec `sendmsg` on a UDP socket must leave as ONE
@@ -6975,54 +7049,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // A gathered sendmsg datagram arrives as `kdata` (kernel memory;
             // the ring copy takes either).
             let buf_ptr = kdata.as_ref().map_or(buf_ptr, |d| d.as_ptr() as usize);
-            // Fault the source in before UNIX_CONNS is taken (a file-backed
-            // page is read with no lock held); the ring copy under the lock
-            // is fault-tolerant for whatever this could not populate.
-            sched::uaccess::prefault(buf_ptr, len.min(RING_MAX), true);
-            let sndbuf = unix_sndbuf(ofd);
-            let mut conns = UNIX_CONNS.lock();
-            let conn = &mut conns[conn_idx];
-            if !conn.in_use { return err_reply(-32); }
-            // Peer end closed (all its aliases gone): writes raise EPIPE.
-            let peer_closed = if is_a { conn.closed_b } else { conn.closed_a };
-            if peer_closed { return err_reply(-32); } // EPIPE
-            // Half-close, per direction: our own write direction retired, or
-            // the peer's read direction retired, is EPIPE as well. The peer
-            // retiring its *write* direction is deliberately not — that only
-            // makes our recvs see EOF, and treating it as a broken pipe is the
-            // whole defect (the first send after the peer's OwnedWriteHalf
-            // dropped got EPIPE instead of going through).
-            if conn.wr_shut(is_a) || conn.rd_shut(!is_a) { return err_reply(-32); } // EPIPE
-            // `queued`: something reached the peer (a zero-length datagram
-            // is a record too, and must wake its reader).
-            let (r, queued) = if sock_type == SOCK_STREAM as u8 {
-                let r = unix_stream_write(&mut conns, conn_idx, is_a, buf_ptr, len);
-                (r, matches!(r, Ok(n) if n > 0))
-            } else {
-                let ring = if is_a { &mut conn.ring_ab } else { &mut conn.ring_ba };
-                match ring.write_dgram(buf_ptr as *const u8, len, sndbuf) {
-                    Ok(Some(n)) => (Ok(n), true),
-                    // No room: EAGAIN (a zero-length one too).
-                    Ok(None) => { drop(conns); return err_reply(-11); }
-                    Err(e) => (Err(e), false),
-                }
-            };
-            let n = match r { Ok(n) => n, Err(e) => return err_reply(e) }; // EFAULT, EMSGSIZE
-            let conn = &mut conns[conn_idx];
-            // New readable edge for the peer end.
-            if queued { conn.seq = conn.seq.wrapping_add(1); }
-            drop(conns); // release UNIX_CONNS before waking pollers (K2 lock order)
-            if queued { sched::wake_poll_key(unix_rd_key(conn_idx, !is_a)); }
-            if queued && sock_type != SOCK_STREAM as u8 { return val_reply(n as u64); }
-            // Full ring on a non-empty send (couldn't place even one byte) while
-            // the peer is still open → EAGAIN, not a bogus "sent 0 bytes".
-            // net_blocking_op only retries on -11; a 0 return reaches libwayland,
-            // which treats it as "flushed 0, tail unadvanced" and busy-loops in
-            // wl_connection_flush. Mirrors the fd-path (handle_sendmsg total==0
-            // → EAGAIN) and handle_recv's EOF-vs-EAGAIN split. (peer_closed is
-            // already false here — checked above — kept explicit per the invariant.)
-            if n == 0 && len > 0 && !peer_closed { return err_reply(-11); }
-            val_reply(n as u64)
+            unix_conn_send(conn_idx, is_a, sock_type, ofd, buf_ptr, len, false).unwrap_or_else(|| err_reply(-32))
         }
         SockState::UnixPendingAccept { conn_idx, .. } => {
             // Connector (end A); connection established at connect() time. Linux
@@ -7671,6 +7698,72 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     out
 }
 
+/// A receive without a control buffer on end `is_a` of a unix connection.
+fn unix_conn_recv(conn_idx: usize, is_a: bool, sock_type: u8, buf_ptr: usize, len: usize, flags: usize) -> Message {
+    let peek = flags & MSG_PEEK != 0;
+    // Destination faulted in (and unshared from copy-on-write) before
+    // UNIX_CONNS is taken; see handle_send.
+    sched::uaccess::prefault(buf_ptr, len.min(RING_MAX), false);
+    let mut conns = UNIX_CONNS.lock();
+    if !conns[conn_idx].in_use { return val_reply(0); }
+    // Our own read direction retired (shutdown(fd, SHUT_RD)): EOF at
+    // once, queued bytes included — Linux discards them.
+    if conns[conn_idx].rd_shut(is_a) { return val_reply(0); }
+    let discard;
+    // A whole record was read (datagram sockets): its length is the
+    // answer even when 0, and recv(MSG_TRUNC) answers its full length.
+    let mut record: Option<(usize, usize)> = None;
+    let r = if sock_type == SOCK_STREAM as u8 {
+        // No control buffer: fds riding with these bytes are closed.
+        let sr = unix_stream_read_locked(&mut conns, conn_idx, is_a,
+                                         &[(buf_ptr, len)], peek, false);
+        discard = sr.discard;
+        if sr.nread == 0 && sr.fault { Err(-14) } else { Ok(sr.nread) }
+    } else {
+        let dr = unix_dgram_read_locked(&mut conns, conn_idx, is_a, buf_ptr, len, peek, false);
+        discard = dr.discard;
+        match dr.res {
+            Ok(Some((n, full))) => { record = Some((n, full)); Ok(n) }
+            Ok(None) => Ok(0),
+            Err(e) => Err(e),
+        }
+    };
+    let conn = &mut conns[conn_idx];
+    if let Some((n, full)) = record {
+        if !peek { conn.seq = conn.seq.wrapping_add(1); }
+        drop(conns);
+        for x in discard { xfer_drop(x); }
+        if !peek { sched::wake_poll_key(unix_wr_key(conn_idx, !is_a)); }
+        return val_reply((if flags & MSG_TRUNC as usize != 0 { full } else { n }) as u64);
+    }
+    // POSIX stream semantics: 0 bytes means EOF, and EOF only exists
+    // once the peer will never write again. An empty ring with a live
+    // peer is EAGAIN — returning 0 here made tokio's signal driver see
+    // "EOF on self-pipe" on its very first empty poll and panic. The
+    // peer having retired just its write direction ends the stream the
+    // same way a full close does, and must read as EOF, not an error.
+    let reply = match r {
+        Err(e) => err_reply(e), // EFAULT, nothing consumed
+        // Reset before accept (`unix_listener_gone`): reported once.
+        Ok(0) if len > 0 && is_a && conn.reset_a && !peek => {
+            conn.reset_a = false;
+            err_reply(-104) // ECONNRESET
+        }
+        Ok(0) if len > 0 && !(if is_a { conn.closed_b } else { conn.closed_a })
+                         && !conn.wr_shut(!is_a) => err_reply(-11), // EAGAIN
+        Ok(n) => val_reply(n as u64),
+    };
+    // Draining bytes frees ring space → a POLLOUT edge for the peer.
+    let consumed = matches!(r, Ok(n) if n > 0) && !peek;
+    if consumed { conn.seq = conn.seq.wrapping_add(1); }
+    drop(conns); // release UNIX_CONNS before waking pollers (K2 lock order)
+    // Fds that rode with the consumed bytes, released with no net
+    // lock held: one may be a socket.
+    for x in discard { xfer_drop(x); }
+    if consumed { sched::wake_poll_key(unix_wr_key(conn_idx, !is_a)); }
+    reply
+}
+
 fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen_ptr: usize,
                flags: usize) -> Message {
     if let Some(o) = nlsock::of(pid, fd) { return nlsock::recv(o, buf_ptr, len, addr_ptr, addrlen_ptr, flags); }
@@ -7737,67 +7830,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             }
         }
         SockState::UnixConnected { conn_idx, is_a } => {
-            // Destination faulted in (and unshared from copy-on-write) before
-            // UNIX_CONNS is taken; see handle_send.
-            sched::uaccess::prefault(buf_ptr, len.min(RING_MAX), false);
-            let mut conns = UNIX_CONNS.lock();
-            if !conns[conn_idx].in_use { return val_reply(0); }
-            // Our own read direction retired (shutdown(fd, SHUT_RD)): EOF at
-            // once, queued bytes included — Linux discards them.
-            if conns[conn_idx].rd_shut(is_a) { return val_reply(0); }
-            let discard;
-            // A whole record was read (datagram sockets): its length is the
-            // answer even when 0, and recv(MSG_TRUNC) answers its full length.
-            let mut record: Option<(usize, usize)> = None;
-            let r = if sock_type == SOCK_STREAM as u8 {
-                // No control buffer: fds riding with these bytes are closed.
-                let sr = unix_stream_read_locked(&mut conns, conn_idx, is_a,
-                                                 &[(buf_ptr, len)], peek, false);
-                discard = sr.discard;
-                if sr.nread == 0 && sr.fault { Err(-14) } else { Ok(sr.nread) }
-            } else {
-                let dr = unix_dgram_read_locked(&mut conns, conn_idx, is_a, buf_ptr, len, peek, false);
-                discard = dr.discard;
-                match dr.res {
-                    Ok(Some((n, full))) => { record = Some((n, full)); Ok(n) }
-                    Ok(None) => Ok(0),
-                    Err(e) => Err(e),
-                }
-            };
-            let conn = &mut conns[conn_idx];
-            if let Some((n, full)) = record {
-                if !peek { conn.seq = conn.seq.wrapping_add(1); }
-                drop(conns);
-                for x in discard { xfer_drop(x); }
-                if !peek { sched::wake_poll_key(unix_wr_key(conn_idx, !is_a)); }
-                return val_reply((if flags & MSG_TRUNC as usize != 0 { full } else { n }) as u64);
-            }
-            // POSIX stream semantics: 0 bytes means EOF, and EOF only exists
-            // once the peer will never write again. An empty ring with a live
-            // peer is EAGAIN — returning 0 here made tokio's signal driver see
-            // "EOF on self-pipe" on its very first empty poll and panic. The
-            // peer having retired just its write direction ends the stream the
-            // same way a full close does, and must read as EOF, not an error.
-            let reply = match r {
-                Err(e) => err_reply(e), // EFAULT, nothing consumed
-                // Reset before accept (`unix_listener_gone`): reported once.
-                Ok(0) if len > 0 && is_a && conn.reset_a && !peek => {
-                    conn.reset_a = false;
-                    err_reply(-104) // ECONNRESET
-                }
-                Ok(0) if len > 0 && !(if is_a { conn.closed_b } else { conn.closed_a })
-                                 && !conn.wr_shut(!is_a) => err_reply(-11), // EAGAIN
-                Ok(n) => val_reply(n as u64),
-            };
-            // Draining bytes frees ring space → a POLLOUT edge for the peer.
-            let consumed = matches!(r, Ok(n) if n > 0) && !peek;
-            if consumed { conn.seq = conn.seq.wrapping_add(1); }
-            drop(conns); // release UNIX_CONNS before waking pollers (K2 lock order)
-            // Fds that rode with the consumed bytes, released with no net
-            // lock held: one may be a socket.
-            for x in discard { xfer_drop(x); }
-            if consumed { sched::wake_poll_key(unix_wr_key(conn_idx, !is_a)); }
-            reply
+            unix_conn_recv(conn_idx, is_a, sock_type, buf_ptr, len, flags)
         }
         SockState::UnixPendingAccept { conn_idx, .. } => {
             // Connector (end A) before the peer accept()s: reads its inbound
