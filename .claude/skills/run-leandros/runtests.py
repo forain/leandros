@@ -78,6 +78,7 @@ Options:
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
                              vmatable host:vmatabletest.py alone (ktest=vmatable: the VMA table and its index against a page model; opt-in)
+                             tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -501,6 +502,7 @@ ALONENEW = [
                 "host:kmodflushtest.py",
                 "host:kstackracetest.py",
                 "host:vmatabletest.py",
+                "host:tlbparktest.py",
                 "host:tlbacktest.py",
                 "host:kvalowtest.py",
                 "host:ksyncsleeptest.py",
@@ -1147,6 +1149,7 @@ SUITES = {
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "vmatable": ["host:vmatabletest.py"],  # ktest=vmatable, the VMA table and its index against a page model. Opt-in.
     "vmascale": ["/bin/memtest vmascale"],  # cost of mmap+munmap with 25 000 mappings; mprotect pieces join again (also in plain memtest)
+    "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.

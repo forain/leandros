@@ -32,7 +32,7 @@ pub mod pagecache {
 
 // Nothing is parked, pinned or failed on purpose here.
 pub mod kva { pub fn drain(_wait: bool) {} }
-pub mod kstack { pub fn drain(_wait: bool) {} }
+pub mod kstack { pub fn drain(_wait: bool) {} pub fn try_drain() -> bool { false } }
 pub mod kmodwin { pub fn try_drain() {} }
 pub mod memcg { pub fn release(_addr: usize, _order: usize) {} }
 pub mod slab { pub fn mag_drain_all() {} pub fn task_dying() -> bool { false } }

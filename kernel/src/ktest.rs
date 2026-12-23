@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 24] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "vmatable"];
+const EXTRA: [&str; 25] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "vmatable", "tlbpark"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -79,6 +79,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "kstackguard" => t_kstackguard(),
             "kstackrace" => t_kstackrace(),
             "vmatable" => t_vmatable(),
+            "tlbpark" => t_tlbpark(),
             "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -282,6 +283,71 @@ fn t_vmatable() -> T {
     let left = a.regions.iter().flatten().count();
     let same = (0..64).all(|i| { let mut b = [0u8; 8]; a.read_user_buf(MMAP_BASE + i * PG, &mut b) && u64::from_le_bytes(b) == i as u64 + 1 });
     t.check(ok && cut == 64 && left == 1 && same && a.table_consistent(), &format!("mprotect: {} pieces, {} after they are equal again, data kept: {}", cut, left, same));
+    t
+}
+
+// ── tlbpark ──────────────────────────────────────────────────────────────────
+/// `ktest=tlbpark`: freed kernel stacks whose TLB flush is not acknowledged (here: every ticket is held) stay in the
+/// table where every CPU finds them, also while another CPU waits for them; the table is bounded; none of their frames
+/// is handed out before; and all come back when the flushes complete.
+fn t_tlbpark() -> T {
+    use mm::kstack::{self, Kind};
+    let mut t = T::new("tlbpark");
+    if !kstack::ready() { t.skip("kstack region not ready"); return t; }
+    let batches = kstack::max_batches();
+    // Enough to fill the table and leave a rest for the cache.
+    let n = batches * 32 + 160;
+    let mut held = Vec::new();
+    for _ in 0..n { match kstack::alloc(Kind::Task) { Some(b) => held.push(b), None => break } }
+    t.check(held.len() == n, &format!("{} of {} stacks allocated", held.len(), n));
+    kstack::drain(true);
+    kstack::set_hold_parked(true);
+    for b in held.drain(..) { kstack::free(b); }
+    let (nb, ns, nc) = (kstack::parked_batches(), kstack::parked(), kstack::cached());
+    say!("tlbpark: {} batches {} stacks parked, {} cached (table {})", nb, ns, nc, batches);
+    t.check(nb == batches && ns == batches * 32, "table full, not beyond its bound");
+    t.check(nc >= 64, "the rest stays in the cache");
+
+    // A CPU that waits for the batches must not hide them from this one.
+    let (stop, rounds) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let (s2, r2) = (stop.clone(), rounds.clone());
+    let th = kthread::spawn("ktest-tlbpark", move || {
+        while !s2.load(Ordering::Acquire) { mm::kstack::drain(true); r2.fetch_add(1, Ordering::Relaxed); kthread::cond_resched(); }
+    });
+    t.check(th.is_some(), "spawn");
+    let mut w = 0;
+    while rounds.load(Ordering::Relaxed) == 0 && w < 500 { kthread::msleep(2); w += 1; }
+    let (t0, mut looks, mut hidden) = (now(), 0u64, 0u64);
+    while now() - t0 < 300_000_000 {
+        looks += 1;
+        if kstack::parked_batches() != batches { hidden += 1; }
+        if looks % 64 == 0 { kthread::cond_resched(); }
+    }
+    t.check(hidden == 0, &format!("parked batches visible all the time ({} of {} looks missed them)", hidden, looks));
+
+    let mut got = Vec::new();
+    for _ in 0..256 { match mm::buddy::alloc(5) { Some(p) => got.push(p), None => break } }
+    let reused = got.iter().filter(|&&p| kstack::is_parked_frame(p)).count();
+    t.check(reused == 0, &format!("no frame of a parked stack handed out ({} of {})", reused, got.len()));
+    for p in got { mm::buddy::free(p, 5); }
+    // A new stack comes from the cache, not from the table.
+    let b = kstack::alloc(Kind::Task);
+    t.check(b.is_some() && kstack::parked() == batches * 32, "stacks are still allocated while the table is full");
+    if let Some(b) = b { kstack::free(b); }
+
+    stop.store(true, Ordering::Release);
+    if let Some(th) = th { t.check(th.join_timeout(5_000_000_000), "waiter ends"); }
+    let free0 = mm::buddy::free_pages();
+    kstack::set_hold_parked(false);
+    // Each free of a stack unmaps one batch while the cache is too long.
+    for _ in 0..1000 {
+        kstack::drain(true);
+        if kstack::parked() == 0 && kstack::cached() < 64 { break; }
+        if let Some(b) = kstack::alloc(Kind::Task) { kstack::free(b); }
+    }
+    t.check(kstack::parked() == 0 && kstack::cached() < 64, &format!("all came back: {} parked, {} cached", kstack::parked(), kstack::cached()));
+    let freed = mm::buddy::free_pages().saturating_sub(free0);
+    t.check(freed >= batches * 32 * 32 * 3 / 4, &format!("{} pages free again", freed));
     t
 }
 
@@ -2525,12 +2591,27 @@ fn t_kva() -> T {
         kva::free_frames(q, 0, kva::buddy_free);
         t.check(kva::parked_frames() == base_parked, "free_frames frees at once when acked");
     }
-    // Drain ordering: entries kept by a drain go BEFORE those pushed meanwhile, so the newest ticket stays last
-    // (frames attached via last_mut() must belong to the newest ticket).
+    // The newest parked entry stays the last one through drains: frames handed over later are attached to it, and
+    // its flush began after all others.
     {
-        let mut cur = alloc::vec![3u32, 4];
-        kva::restore_order(alloc::vec![1u32, 2], &mut cur);
-        t.check(cur == [1, 2, 3, 4] && cur.last() == Some(&4), "drain keeps the newest parked ticket last");
+        let base_parked = kva::parked_frames();
+        kva::set_hold_parked(true);
+        let mut frs = Vec::new();
+        for _ in 0..3 {
+            let p = mm::buddy::alloc(0).unwrap();
+            kva::set_force_unacked(true);
+            let ok = kva::vmap(&[p as u64], CacheMode::WriteBack).map_or(false, |v| kva::unmap_and_free(v, &[(p, 0)]));
+            kva::set_force_unacked(false);
+            t.check(ok, "unmap to park");
+            kva::drain(true); // completes nothing: held
+            t.check(kva::newest_parked_has(p), "the newest parked entry is last after a drain");
+            frs.push(p);
+        }
+        t.check(kva::parked_frames() == base_parked + 3, "three entries stay parked while held");
+        kva::set_hold_parked(false);
+        kva::drain(true);
+        t.check(kva::parked_frames() == 0 && kva::parked() == 0, "all released after the hold");
+        t.check(kva::lost_frames() == 0, "no frame given up");
     }
     let (live1, pages1, _) = kva::stats();
     t.check(live1 == live0 && pages1 == pages0, &format!("no mappings leaked ({} -> {} live)", live0, live1));
