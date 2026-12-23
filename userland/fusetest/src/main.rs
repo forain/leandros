@@ -19,6 +19,8 @@ mod phase10;
 mod phase11;
 mod phase12;
 mod phase13;
+mod phase14;
+mod phase15;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -289,6 +291,15 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
 
     // Without allow_other only the mounting user may use the mount (root is no exception for others).
     verdict(b"allow_other_off_eacces", as_user(1000, || stat_mode_size(b"/tmp/fusemnt/hello\0").is_none()));
+    // Nor by a descriptor that was handed over.
+    let h = open(b"/tmp/fusemnt/hello\0".as_ptr(), O_RDONLY, 0);
+    let reopen = || {
+        let mut p = *b"/proc/self/fd/000\0";
+        for (i, d) in [100, 10, 1].iter().enumerate() { p[14 + i] = b'0' + (h / d % 10) as u8; }
+        open(p.as_ptr(), O_RDONLY, 0) >= 0
+    };
+    verdict(b"allow_other_off_reopen", h >= 0 && reopen() && as_user(1000, || !reopen()));
+    if h >= 0 { close(h); }
 
     // statfs-free sanity: mount shows up
     let mut listed = false;
@@ -317,6 +328,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase11::phase11();
     phase12::phase12();
     phase13::phase13();
+    phase14::phase14();
+    phase15::phase15();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 

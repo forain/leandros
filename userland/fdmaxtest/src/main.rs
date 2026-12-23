@@ -862,6 +862,76 @@ unsafe fn t_lastclose(label: &[u8], dir: &[u8], leak_rounds: usize) {
     report(label, ok);
 }
 
+#[cfg(target_arch = "x86_64")]
+const NR_MNT: [usize; 4] = [272, 165, 166, 258]; // unshare, mount, umount2, mkdirat
+#[cfg(target_arch = "aarch64")]
+const NR_MNT: [usize; 4] = [97, 40, 39, 34];
+const MNT_ROUNDS: usize = 1500;
+
+/// A process with 100,000 open files in a mount namespace of its own, where mounts come and go: the kernel looks now and then
+/// which of the mounts that are gone an open file still belongs to. A directory of such a mount has to stay usable, also
+/// when it passes from descriptor to descriptor meanwhile. Printed, not judged: how long opens take.
+unsafe fn t_unmounts_with_many_open() {
+    let pid = fork();
+    if pid == 0 { _exit(unmounts_child()); }
+    let mut st = 0;
+    waitpid(pid, &mut st, 0);
+    if st == 77 << 8 { puts(b"unmounts_with_100000_open: SKIP (no mount namespace)\n"); return; }
+    report(b"unmounts_with_100000_open", expect(b"child status", st as isize, 0));
+}
+unsafe fn unmounts_child() -> i32 {
+    let [unshare, mount, umount2, mkdirat] = NR_MNT;
+    let (top, src, at, file) = (b"/tmp/fdmaxtest.mnt\0", b"/tmp/fdmaxtest.mnt/src\0", b"/tmp/fdmaxtest.mnt/at\0", b"/tmp/fdmaxtest.mnt/src/f\0");
+    let bind = || sc6(mount, src.as_ptr() as usize, at.as_ptr() as usize, 0, 4096 /* MS_BIND */, 0, 0);
+    closefrom(3);
+    if sc(unshare, 0x20000 /* CLONE_NEWNS */, 0, 0) != 0 { return 77; }
+    sc6(mount, 0, b"/\0".as_ptr() as usize, 0, 0x44000 /* MS_REC | MS_PRIVATE */, 0, 0);
+    for d in [&top[..], &src[..], &at[..]] { sc(mkdirat, AT_FDCWD, d.as_ptr() as usize, 0o700); }
+    let f = sc6(nr::OPENAT, AT_FDCWD, file.as_ptr() as usize, O_RDWR | O_CREAT, 0o600, 0, 0);
+    let mut ok = f >= 0;
+    if f >= 0 { close(f); }
+    // The directory whose mount goes first.
+    ok &= expect(b"bind", bind(), 0);
+    let mut dir = sc(nr::OPENAT, AT_FDCWD, at.as_ptr() as usize, O_RDONLY);
+    ok &= expect(b"lazy umount", sc(umount2, at.as_ptr() as usize, 2 /* MNT_DETACH */, 0), 0);
+    let below = |d: isize| { let r = sc(nr::OPENAT, d as usize, b"f\0".as_ptr() as usize, O_RDONLY); if r >= 0 { close(r); 0 } else { r } };
+    ok &= expect(b"file below it, before", below(dir), 0);
+    ok &= expect(b"raise soft limit", setrlimit(110_000, 524288), 0);
+    let mut n = 0isize;
+    while n < 100_000 && open_null() >= 0 { n += 1; }
+    ok &= expect(b"opened", n, 100_000);
+    let pid = if ok { fork() } else { -1 };
+    if pid == 0 {
+        for _ in 0..MNT_ROUNDS {
+            if bind() != 0 || sc(umount2, at.as_ptr() as usize, 0, 0) != 0 { _exit(1); }
+        }
+        _exit(0);
+    }
+    if pid > 0 {
+        let (mut opens, mut sum, mut max, mut slow, mut st) = (0u64, 0u64, 0u64, 0u64, 0);
+        while waitpid(pid, &mut st, 1 /* WNOHANG */) == 0 {
+            let next = sc(nr::OPENAT, dir as usize, b".\0".as_ptr() as usize, O_RDONLY);
+            if next < 0 { ok &= expect(b"the directory opened from itself", next, 0); break; }
+            close(dir);
+            dir = next;
+            let t = now_ns();
+            let fd = open_null();
+            let t = now_ns() - t;
+            if fd >= 0 { close(fd); }
+            opens += 1; sum += t; max = max.max(t); slow += (t > 1_000_000) as u64;
+        }
+        if !ok { waitpid(pid, &mut st, 0); }
+        ok &= expect(b"mounts and unmounts", st as isize, 0);
+        ok &= expect(b"file below it, after", below(dir), 0);
+        puts(b"[unmounts] opens="); putn(opens); puts(b" mean_ns="); putn(sum / opens.max(1));
+        puts(b" max_ns="); putn(max); puts(b" over_1ms="); putn(slow); puts(b"\n");
+    }
+    closefrom(3);
+    sc(NR_UNLINKAT, AT_FDCWD, file.as_ptr() as usize, 0);
+    for d in [&src[..], &at[..], &top[..]] { sc(NR_UNLINKAT, AT_FDCWD, d.as_ptr() as usize, 0x200 /* AT_REMOVEDIR */); }
+    !ok as i32
+}
+
 /// `fdmaxtest closebench`: cost of open+close of a mounted file with N other
 /// descriptors open system-wide (this process). Flat after the refcount change.
 unsafe fn closebench() {
@@ -1289,6 +1359,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     t_fork_inet_socket();
     t_lastclose(b"lastclose_tmpfs", b"/tmp", 33000);
     t_lastclose(b"lastclose_mounted", b"/root", 600);
+    t_unmounts_with_many_open();
     puts(b"--- fdmaxtest done: "); putn(FAILS as u64); puts(b" failed ---\n");
     FAILS
 }

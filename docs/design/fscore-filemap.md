@@ -46,7 +46,7 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   (f2fs remount read-only) must look for pages dirtied since; that remount is EBUSY unless no page becomes dirty
   for 10 ms.
   Going read-only is EBUSY while a file of the mount is mapped shared and writable by any process
-  (`sched::shared_writable_in`, a walk over the address spaces). `mount -o remount,ro,ro_force` (f2fs; the installer and
+  (`sched::shared_writable_in`, a walk over the address spaces). `mount -o remount,ro,f2fs_ro=force` (f2fs; the installer and
   init's shutdown use it) switches anyway: the dirty pages are written and write-protected, and a store from then on is
   a SIGBUS until the mount is read-write again.
   Because a pass does not wait for a clean file, whoever drops pages after a write-back drops only the clean ones

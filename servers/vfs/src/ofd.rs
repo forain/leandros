@@ -30,7 +30,7 @@
 //! never freed, so it can be held across a sleep; a holder or waiter pins the slot against reuse.
 
 use spin::Mutex;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use alloc::{boxed::Box, vec::Vec};
 
 /// Slots. A full COSMIC session holds a few thousand fds in total; the
@@ -55,16 +55,16 @@ const SHARDS: usize = 8;
 const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 
 /// `pos` is the description's own offset for the objects whose offset lives
-/// in neither the object nor its server: a directory's getdents cursor and a
-/// static RamFS file's read position (see the VFS's `desc_pos`). A tmpfs
-/// file has its own description table (`TMP_OFDS`), a mounted file's offset
+/// in neither the object nor its server: a directory's getdents cursor, the position of a
+/// static RamFS file, a block device, /dev/mem and the framebuffer (see the VFS's `desc_pos`). A tmpfs
+/// file has its own description table (`tmpofd`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
 /// `dev`: of a device, the node it was opened through; `name`: that node's path where the kind of the device does not tell it
 /// (a node made by mknod; boxed twice to keep the slot small).
 #[derive(Clone)]
-struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>> }
+struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>>, /** [`alloc_file`] */ wport: u32 }
 
-const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None };
+const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None, wport: 0 };
 
 /// The inode `ino` (generation `gen`) of the mount served at `port`. `ino` 0: none.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,11 +213,10 @@ impl Drop for PosGuard {
     fn drop(&mut self) { if let Some(p) = self.0 { p.m.unlock(); } }
 }
 
-/// Take the lock [`pos_of_id`] returned, and whether that took a wait. None: the caller was killed while waiting.
-pub(crate) fn pos_lock(p: &'static PosLock) -> Option<(PosGuard, bool)> {
-    let waited = !p.m.try_lock();
-    if waited && !p.m.lock_killable() { return None; }
-    Some((PosGuard(Some(p)), waited))
+/// Take the lock [`pos_of_id`] returned. None: the caller was killed while waiting.
+pub(crate) fn pos_lock(p: &'static PosLock) -> Option<PosGuard> {
+    if !p.m.try_lock() && !p.m.lock_killable() { return None; }
+    Some(PosGuard(Some(p)))
 }
 
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -235,7 +234,7 @@ fn split(id: u32) -> Option<(usize, u16)> {
 }
 
 /// A new description with one reference, or 0 when the table is full.
-pub fn alloc() -> u32 { alloc_with(0, 0, DevAt::NONE, None) }
+pub fn alloc() -> u32 { alloc_with(0, 0, DevAt::NONE, None, 0) }
 
 /// [`alloc`] for a device opened through the node `dev`, whose path is `name` if that is not the device's usual one. Without
 /// memory for the name neither is recorded: a node is never reported under another one's name.
@@ -250,7 +249,7 @@ pub fn alloc_dev(dev: DevAt, name: Option<&[u8]>) -> u32 {
         }
     };
     PORTS.fetch_or(1 << (dev.port % 64), Release);
-    alloc_with(0, 0, dev, name)
+    alloc_with(0, 0, dev, name, 0)
 }
 
 /// Ports (mod 64) of mounts through whose nodes a device was ever opened.
@@ -326,18 +325,32 @@ pub fn name_of(id: u32, out: &mut [u8]) -> usize {
     with_slot(id, |e| e.name.as_ref().map_or(0, |n| { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); n.len() })).unwrap_or(0)
 }
 
-/// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
-pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
-    let id = alloc_with(mnt, mfl, DevAt::NONE, None);
+/// The `wport` of a file no mount port serves (the built-in tmpfs).
+pub const WPORT_VFS: u32 = u32::MAX;
+
+/// [`alloc`] for an opened file. `wport`: 0, or for a file that is open for writing the port of its mount: remounting that one
+/// mount read-only asks for them.
+pub fn alloc_file(wport: u32) -> u32 { alloc_with(0, 0, DevAt::NONE, None, wport) }
+
+/// [`alloc_file`] and [`set_mnt`] of `m`, for a descriptor that gets its number afterwards.
+pub fn alloc_rec(m: Option<crate::MntRec>, wport: u32) -> u32 {
+    let id = alloc_file(wport);
+    if let Some((ns, mnt, mfl)) = m { set_mnt(id, ns, mnt, mfl); }
+    id
+}
+
+/// [`alloc_file`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
+pub fn alloc_mnt(mnt: u32, mfl: u8, wport: u32) -> u32 {
+    let id = alloc_with(mnt, mfl, DevAt::NONE, None, wport);
     if id != 0 { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
     id
 }
 
-fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>) -> u32 {
+fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>, wport: u32) -> u32 {
     let home = unsafe { sched::cpu_id() } % SHARDS;
     // The other shards only when this one is at its limit or cannot grow.
     for k in 0..SHARDS {
-        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl, dev, &mut name) { return id; }
+        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl, dev, &mut name, wport) { return id; }
     }
     static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -347,7 +360,7 @@ fn alloc_with(mnt: u32, mfl: u8, dev: DevAt, mut name: Option<Box<Box<[u8]>>>) -
 }
 
 /// A slot of shard `sh`. None: all are busy and there is no more memory, or the shard is at its limit.
-fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<[u8]>>>) -> Option<u32> {
+fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<[u8]>>>, wport: u32) -> Option<u32> {
     loop {
         let have = {
             let mut t = OFDS[sh].0.lock();
@@ -358,7 +371,7 @@ fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<
                     let next = if l + 1 >= n { 0 } else { l + 1 };
                     let i = global(sh, l);
                     if let Some(e) = t.at(l).filter(|e| e.refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0)) {
-                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take() };
+                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take(), wport };
                         let id = (e.gen as u32) << IDX_BITS | i as u32;
                         pos_refs(i, 1);
                         t.cursor = next;
@@ -427,7 +440,6 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     t.live -= 1;
     drop(t);
     drop(name);
-    crate::ofd_locks_dropped(id);
     if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
     (true, w)
 }
@@ -435,6 +447,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 /// Run the release hook for `id`, whose last reference `put_deferred` dropped
 /// with `watched` set.
 pub fn release(id: u32) {
+    crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
@@ -447,6 +460,11 @@ pub fn release(id: u32) {
 /// state must reach the other holders' copies of it.
 pub fn shared(id: u32) -> bool {
     with_slot(id, |e| e.refs > 1).unwrap_or(false)
+}
+
+/// How many fds and in-flight copies name `id`; 0 for id 0 or a dead id.
+pub fn refs(id: u32) -> u32 {
+    with_slot(id, |e| e.refs as u32).unwrap_or(0)
 }
 
 /// The description's offset (see `Slot::pos`); None for id 0 or a dead id.
@@ -464,7 +482,7 @@ pub fn live(id: u32) -> bool {
     with_slot(id, |_| ()).is_some()
 }
 
-/// Epoll registered `id`: its last `put` must call the release hook. Returns
+/// Epoll registered `id`, or it got a file lock: its last `put` must call the release hook. Returns
 /// `live(id)` as of the marking (see the kernel's epoll_ctl for the race this
 /// closes).
 pub fn mark_watched(id: u32) -> bool {
@@ -485,6 +503,8 @@ pub fn set_mnt(id: u32, ns: u16, mnt: u32, mfl: u8) {
     let old = with_slot(id, |e| {
         let old = if e.mnt != 0 && e.mns == u16::MAX { Some(e.mnt) } else { None };
         e.mnt = mnt; e.mns = ns; e.mfl = mfl;
+        // Under the slot's lock: whoever looked at the slot before this had set the flag before.
+        if ns != u16::MAX && SCANNING.load(Relaxed) { note_scanned(mnt); }
         old
     });
     let Some(old) = old else { return };
@@ -503,22 +523,89 @@ pub fn mnt_rec(id: u32) -> Option<crate::MntRec> {
     with_slot(id, |e| (e.mns, e.mnt, e.mfl)).filter(|m| m.1 != 0)
 }
 
-/// The ids of the mounts of namespaces that open files belong to, sorted. None: no memory.
-pub fn mounts_used() -> Option<alloc::vec::Vec<u32>> {
-    let mut v = alloc::vec::Vec::new();
-    loop {
-        // All shards at once, in order (nobody else holds two): a mount that passes from one description to another is not missed.
-        let t: [_; SHARDS] = core::array::from_fn(|i| OFDS[i].0.lock());
-        let used = || t.iter().flat_map(|t| t.b.iter().flatten()).flat_map(|b| b.iter())
-            .filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX).map(|e| e.mnt);
-        let n = used().count();
-        if n <= v.capacity() { v.extend(used()); break; }
-        drop(t);
-        if v.try_reserve_exact(n + 64).is_err() { return None; }
+/// The mounts of namespaces that open files belong to. They are collected a block of slots at a time, so that opens and closes
+/// go on meanwhile; the mounts that `set_mnt` records while this exists are noted beside, so that one which passes from a
+/// description not looked at yet to one behind is not missed. One at a time.
+pub struct MountsUsed { ids: Vec<u32> }
+static SCANNING: AtomicBool = AtomicBool::new(false);
+struct Noted { n: usize, over: bool, ids: [u32; 64] }
+/// Taken under a shard's lock, never the other way round.
+static NOTED: Mutex<Noted> = Mutex::new(Noted { n: 0, over: false, ids: [0; 64] });
+
+#[cold]
+fn note_scanned(mnt: u32) {
+    let mut t = NOTED.lock();
+    // The end is made under this lock: the next one begins with an empty list.
+    if !SCANNING.load(Relaxed) { return; }
+    let n = t.n;
+    if t.ids[..n].contains(&mnt) { return; }
+    if n == t.ids.len() { t.over = true; return; }
+    t.ids[n] = mnt;
+    t.n = n + 1;
+}
+
+impl MountsUsed {
+    /// None: no memory, or somebody else is at it.
+    pub fn find() -> Option<Self> {
+        if SCANNING.swap(true, AcqRel) { return None; }
+        let mut u = MountsUsed { ids: Vec::new() }; // its drop ends the noting
+        let v = &mut u.ids;
+        for sh in OFDS.iter() {
+            for k in 0..SHARD_BLOCKS {
+                let (mut got, mut n) = ([0u32; BLOCK], 0);
+                {
+                    let t = sh.0.lock();
+                    let Some(b) = &t.b[k] else { break };
+                    for e in b.iter().filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX) {
+                        if n == 0 || got[n - 1] != e.mnt { got[n] = e.mnt; n += 1; }
+                    }
+                }
+                if v.capacity() - v.len() < n {
+                    v.sort_unstable();
+                    v.dedup();
+                    if v.try_reserve(n.max(v.len())).is_err() { return None; }
+                }
+                v.extend_from_slice(&got[..n]);
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        Some(u)
     }
-    v.sort_unstable();
-    v.dedup();
-    Some(v)
+    /// `f` with the question whether an open file belongs to a mount. For mounts that are gone, and `f` holds the lock of the
+    /// list they are in: a file opened below one before it went is found or noted by then.
+    pub fn with<R>(&self, f: impl FnOnce(&dyn Fn(u32) -> bool) -> R) -> R {
+        let (over, n, ids) = { let t = NOTED.lock(); (t.over, t.n, t.ids) };
+        f(&|m| over || ids[..n].contains(&m) || self.ids.binary_search(&m).is_ok())
+    }
+}
+impl Drop for MountsUsed {
+    fn drop(&mut self) {
+        let mut t = NOTED.lock();
+        SCANNING.store(false, Release);
+        t.n = 0;
+        t.over = false;
+    }
+}
+
+/// Is a description opened through mount `mnt` of namespace `ns` still open? (umount asks; ns-0 mounts count theirs in
+/// `mnt::ns0`.)
+pub fn opened_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.mnt == mnt && e.mns == ns) }
+
+/// Is a description opened through a mount of a mount namespace (not ns-0) whose id `is` one of these still open?
+pub(crate) fn opened_in_ns(is: impl Fn(u32) -> bool) -> bool { any_open(|e| e.mnt != 0 && e.mns != 0 && e.mns != u16::MAX && is(e.mnt)) }
+
+/// Is a file open for writing that was opened through mount `mnt` of namespace `ns` (u16::MAX: a bind or alias mount of ns-0)?
+pub fn writer_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.wport != 0 && e.mnt == mnt && e.mns == ns) }
+
+/// The same for the mount of ns-0 that the file system on `port` was mounted at: a file opened through it records no mount.
+pub fn writer_on_first(port: u32) -> bool {
+    any_open(|e| e.wport == port && (e.mnt == 0 || (e.mns == u16::MAX && !crate::mnt::ns0::is_gen(e.mnt) && e.mnt != crate::MNT_GONE.1)))
+}
+
+/// Does `f` hold for an open description? The table can hold a million slots, so one block of slots is locked at a time.
+fn any_open(f: impl Fn(&Slot) -> bool) -> bool {
+    OFDS.iter().any(|s| (0..SHARD_BLOCKS).any(|b| s.0.lock().b[b].as_ref().map_or(false, |v| v.iter().any(|e| e.refs != 0 && f(e)))))
 }
 
 /// The mount flags recorded by `set_mnt` at open time.

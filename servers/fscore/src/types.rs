@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ino(pub u64);
+/// From here on a number may be a node's name inside the kernel only: what `stat` shows is `SuperOps::stat_ino`.
+pub const INO_ALIAS: u64 = 0xff << 56;
 /// Inode generation: a handle with a stale generation is ESTALE.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -217,6 +219,9 @@ impl FsFeatures {
     /// Regular-file reads go through the open handle (`FileOps::read_file` with the reader's `Cx`), not `read_user`: a
     /// decision taken at open (a gate token) reaches every read of that handle. Synth trees.
     pub const HANDLE_READ: u32 = 1 << 14;
+    /// sync(2), syncfs(2) and the last write-back before a reboot are `SuperOps::sync_fs(true)` alone: the filesystem keeps track of its
+    /// dirty pages itself (NFS). For a `REMOTE` one without this they do nothing to the whole mount (FUSE).
+    pub const OWN_SYNC: u32 = 1 << 15;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
@@ -266,6 +271,11 @@ impl FsTypeFlags {
     pub const USERNS_MOUNT: u32 = 2;
     /// Module file systems: only read-only mounts, behind the block-layer write fence.
     pub const RDONLY_ONLY: u32 = 1 << 8;
+    /// The source is a server's directory (`server:/path`), listed as given in /proc/mounts.
+    pub const NET: u32 = 1 << 10;
+    /// With `RDONLY_ONLY`: asked for read-write (`FsContext::rdonly` false) the type can do that too; it then owns the device's
+    /// write fence. The kernel asks only where the administrator allowed it.
+    pub const RW: u32 = 1 << 9;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
@@ -316,6 +326,9 @@ impl Default for Cx {
 /// `file_remove_privs` -> `notify_change` as the kernel): a `setattr` carrying it applies the mode without
 /// the caller's chmod permission checks (the writer is not the owner, and need not be).
 pub const CX_KILLPRIV: u32 = 1;
+/// A `Cx::pid` from here on is no task but a stacking mount: it names the credential registered for that mount
+/// (`vfs::ovl`). Scheduler pids stay below 4194304.
+pub const CX_STACK_PID: u32 = 0x7000_0000;
 const _: () = assert!(core::mem::size_of::<Cx>() == 160 && core::mem::align_of::<Cx>() == 8);
 impl Cx {
     pub fn root() -> Cx { Cx { caps: u64::MAX, ..Cx::default() } }

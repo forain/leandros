@@ -1,7 +1,7 @@
-//! Directory writer (lane xfsdir): dir2 in the short form (in the inode), the single-block form and
-//! the leaf form (data blocks plus one leaf1 block with the best-free table). The node form (a
-//! leaf that no longer fits one block: da btree + free-index blocks) is refused before anything is
-//! changed (`Unsupported("dir2 node form")`), as is a directory block larger than one fs block.
+//! Directory writer (lane xfsdir): dir2 in the short form (in the inode), the single-block form,
+//! the leaf form (data blocks plus one leaf1 block with the best-free table) and the node form (a
+//! leaf table that no longer fits one block: da btree + free-index blocks, `dirnode.rs`). A
+//! directory block larger than one fs block is refused before anything is changed.
 //!
 //! Written from the book (CC BY-SA, "Directory Structure") and `xfs_db` dumps of Linux-made
 //! directories; no Linux/xfsprogs source. The working method is a model: `Dir::load` reads the
@@ -13,6 +13,12 @@
 //! Entries keep their offsets inside a data block while the form stays (a removal leaves a free
 //! region, an add takes the smallest free region that fits); a change of form re-lays the entries
 //! out sequentially. Leaf tables are rebuilt from the entries (no stale entries).
+//!
+//! The node form is not read as a whole: its queries and changes read the blocks they need, which is why
+//! every method takes the log (`Src`). A directory leaves the node form when its entries fit a leaf table
+//! with a quarter of the block to spare.
+use crate::da::Src;
+use crate::dirnode::{node_store, NodeDir};
 use crate::*;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -49,6 +55,7 @@ pub enum Form {
     Sf,
     Block,
     Leaf,
+    Node,
 }
 
 type Slots = Vec<(usize, DEnt)>;
@@ -63,6 +70,8 @@ pub struct Dir {
     /// Data blocks by directory block number (None = a hole). Entries sorted by offset; "." and ".."
     /// are implicit in block 0.
     data: Vec<Option<Slots>>,
+    /// The node form's blocks (`sf` and `data` are empty then).
+    node: Option<NodeDir>,
     g: Geo,
     brk: u32,
 }
@@ -131,12 +140,34 @@ impl Dir {
                 None => None,
             });
         }
-        Ok(Dir { ino: self.ino, form: self.form, parent: self.parent, sf: try_clone_slots(&self.sf)?, data, g: self.g.clone(), brk: self.brk })
+        let node = match &self.node {
+            Some(n) => Some(n.try_clone()?),
+            None => None,
+        };
+        Ok(Dir { ino: self.ino, form: self.form, parent: self.parent, sf: try_clone_slots(&self.sf)?, data, node, g: self.g.clone(), brk: self.brk })
     }
 
     /// Every entry except "." and "..", in directory order; ENOMEM when the copy does not fit.
-    pub fn try_list(&self) -> Result<Vec<DEnt>> {
-        let mut v = try_with_cap(self.count())?;
+    pub fn list<S: Src>(&self, xl: &S) -> Result<Vec<DEnt>> {
+        let Some(n) = &self.node else { return self.own_list() };
+        let mut v = Vec::new();
+        n.each(xl, |name, ino, ftype| {
+            if name == b"." || name == b".." {
+                return Ok(());
+            }
+            try_push(&mut v, DEnt { name: try_bytes(name)?, ino, ftype })
+        })?;
+        Ok(v)
+    }
+
+    /// A piece of a directory in the node form (`NodeDir::scan`); None: it has another form.
+    pub fn scan<S: Src>(&self, xl: &S, from: u64, blocks: usize) -> Result<Option<(Vec<(u64, DEnt)>, Option<u64>)>> {
+        self.node.as_ref().map(|n| n.scan(xl, from, blocks)).transpose()
+    }
+
+    /// `list` of the forms below the node form.
+    fn own_list(&self) -> Result<Vec<DEnt>> {
+        let mut v = try_with_cap(self.own_count())?;
         match self.form {
             Form::Sf => {
                 for (_, e) in &self.sf {
@@ -157,7 +188,7 @@ impl Dir {
     /// A new empty short-form directory (the inode was just allocated).
     pub fn new_empty<D: LogDev>(xl: &XLog<D>, ino: u64, parent: u64) -> Result<Dir> {
         let ip = xl.inode_view(ino)?;
-        Ok(Dir { ino, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), g: geo(xl, &ip)?, brk: xl.dir_break })
+        Ok(Dir { ino, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), node: None, g: geo(xl, &ip)?, brk: xl.dir_break })
     }
 
     /// Read directory `ino` as the cache sees it.
@@ -168,7 +199,7 @@ impl Dir {
         }
         let g = geo(xl, &ip)?;
         let size = be64(&ip, 56) as usize;
-        let mut d = Dir { ino, form: Form::Sf, parent: 0, sf: Vec::new(), data: Vec::new(), g, brk: xl.dir_break };
+        let mut d = Dir { ino, form: Form::Sf, parent: 0, sf: Vec::new(), data: Vec::new(), node: None, g, brk: xl.dir_break };
         if ip[5] == FMT_LOCAL {
             if size > ip.len() - DINODE_CORE_SIZE {
                 return Err(LogError::Corrupt("dir: short form larger than the fork"));
@@ -176,16 +207,26 @@ impl Dir {
             d.parse_sf(&ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + size])?;
             return Ok(d);
         }
-        if ip[5] != FMT_EXTENTS {
-            return Err(LogError::Unsupported("dir2 with a btree-format data fork"));
+        if ip[5] != FMT_EXTENTS && ip[5] != FMT_BTREE {
+            return Err(LogError::Corrupt("dir: data fork format"));
         }
         let (fk, _) = load_ro(xl, ino)?;
-        if !fk.shape.is_empty() {
-            return Err(LogError::Unsupported("dir2 with a btree-format data fork"));
+        // only the node form has blocks behind the first leaf block (at least one free-index block)
+        if let Some(end) = fk.exts.last().map(|e| e.end()).filter(|&end| end > g.leafdb + 1) {
+            // one free-index entry for each block below the leaves
+            if end > (DIR2_FREE_OFFSET / g.bs as u64) + g.leafdb.div_ceil((g.bs as u64 - 64) / 2) {
+                return Err(LogError::Corrupt("dir: blocks behind the free index"));
+            }
+            d.parent = dir_parent(xl, ino)?;
+            d.form = Form::Node;
+            d.node = Some(NodeDir::new(ino, g.bs, fk.exts, xl.dir_break));
+            return Ok(d);
         }
         let sb = &xl.sb;
         let mut leaf: Option<Vec<u8>> = None;
         let mut ndata = 0u64;
+        // the leaf block has 8 bytes for every entry
+        let mut room = (g.bs - LEAF_HDR - 4) / 8;
         let mut block0 = false;
         for e in &fk.exts {
             for i in 0..e.len as u64 {
@@ -195,8 +236,6 @@ impl Dir {
                 xl.read_cached(daddr, &mut buf)?;
                 if off == g.leafdb {
                     leaf = Some(buf);
-                } else if off > g.leafdb {
-                    return Err(LogError::Unsupported("dir2 node form"));
                 } else {
                     if !xfs_core::crc::verify_cksum(&buf, DIR3_CRC_OFF) || be64(&buf, 8) != daddr || be64(&buf, 40) != ino {
                         return Err(LogError::Corrupt("dir: bad data block header"));
@@ -208,13 +247,15 @@ impl Dir {
                     block0 |= m == DIR3_BLOCK_MAGIC;
                     if off as usize >= (g.bs - LEAF_HDR - 4) / 2 {
                         // more data blocks than one leaf block can list
-                        return Err(LogError::Unsupported("dir2 node form"));
+                        return Err(LogError::Corrupt("dir: more data blocks than the leaf block can list"));
                     }
                     if d.data.len() <= off as usize {
                         d.data.try_reserve(off as usize + 1 - d.data.len()).map_err(|_| LogError::NoMemory)?;
                         d.data.resize(off as usize + 1, None);
                     }
-                    d.data[off as usize] = Some(d.parse_data(&buf, off as usize, m == DIR3_BLOCK_MAGIC)?);
+                    let s = d.parse_data(&buf, off as usize, m == DIR3_BLOCK_MAGIC)?;
+                    room = room.checked_sub(s.len()).ok_or(LogError::Corrupt("dir: more entries than the leaf block can list"))?;
+                    d.data[off as usize] = Some(s);
                     ndata += 1;
                 }
             }
@@ -234,7 +275,7 @@ impl Dir {
                     return Err(LogError::Corrupt("dir: leaf form with a block-magic data block"));
                 }
                 if be16(&l, 8) != DIR3_LEAF1_MAGIC {
-                    return Err(LogError::Unsupported("dir2 node form"));
+                    return Err(LogError::Corrupt("dir: leaf block magic"));
                 }
                 if !xfs_core::crc::verify_cksum(&l, DA3_CRC_OFF) || be64(&l, 48) != ino {
                     return Err(LogError::Corrupt("dir: bad leaf block header"));
@@ -326,43 +367,58 @@ impl Dir {
 
     /// One line for debugging: form, parent, entry counts per data block.
     pub fn describe(&self) -> alloc::string::String {
+        if let Some(n) = &self.node {
+            return alloc::format!("Node parent {} data blocks {}", self.parent, n.data_len());
+        }
         alloc::format!("{:?} parent {} sf {} blocks {:?}", self.form, self.parent, self.sf.len(), self.data.iter().map(|b| b.as_ref().map(|s| s.len())).collect::<Vec<_>>())
     }
 
     // ---- queries ----
 
-    /// Every entry except "." and "..", in directory order.
-    pub fn list(&self) -> Vec<DEnt> {
-        match self.form {
-            Form::Sf => self.sf.iter().map(|(_, e)| e.clone()).collect(),
-            _ => self.data.iter().flatten().flat_map(|s| s.iter().map(|(_, e)| e.clone())).collect(),
+    /// Entries, "." and ".." not counted.
+    pub fn count<S: Src>(&self, xl: &S) -> Result<usize> {
+        match &self.node {
+            Some(n) => Ok(n.count(xl, usize::MAX)?.saturating_sub(2)),
+            None => Ok(self.own_count()),
         }
     }
-    pub fn count(&self) -> usize {
+    fn own_count(&self) -> usize {
         match self.form {
             Form::Sf => self.sf.len(),
             _ => self.data.iter().flatten().map(|s| s.len()).sum(),
         }
     }
-    pub fn is_empty(&self) -> bool {
-        self.count() == 0
+    pub fn is_empty<S: Src>(&self, xl: &S) -> Result<bool> {
+        match &self.node {
+            Some(n) => Ok(n.count(xl, 3)? <= 2),
+            None => Ok(self.own_count() == 0),
+        }
     }
-    pub fn lookup(&self, name: &[u8]) -> Option<DEnt> {
+    pub fn lookup<S: Src>(&self, xl: &S, name: &[u8]) -> Result<Option<DEnt>> {
+        match &self.node {
+            Some(n) => n.lookup(xl, name),
+            None => self.own_lookup(name).map(DEnt::try_clone).transpose(),
+        }
+    }
+    fn own_lookup(&self, name: &[u8]) -> Option<&DEnt> {
         match self.form {
-            Form::Sf => self.sf.iter().map(|(_, e)| e).find(|e| e.name == name).cloned(),
-            _ => self.data.iter().flatten().flat_map(|s| s.iter().map(|(_, e)| e)).find(|e| e.name == name).cloned(),
+            Form::Sf => self.sf.iter().map(|(_, e)| e).find(|e| e.name == name),
+            _ => self.data.iter().flatten().flat_map(|s| s.iter().map(|(_, e)| e)).find(|e| e.name == name),
         }
     }
 
     // ---- mutators (pure: the disk changes in dir_store) ----
 
-    pub fn add(&mut self, mut e: DEnt) -> Result<()> {
+    pub fn add<S: Src>(&mut self, xl: &S, mut e: DEnt) -> Result<()> {
         check_name(&e.name)?;
         if self.brk == 6 {
             e.ftype = 0;
         }
-        if self.lookup(&e.name).is_some() {
+        if self.lookup(xl, &e.name)?.is_some() {
             return Err(LogError::Exists);
+        }
+        if let Some(n) = &mut self.node {
+            return n.add(xl, &e);
         }
         match self.form {
             Form::Sf => {
@@ -388,7 +444,12 @@ impl Dir {
         self.normalize()
     }
 
-    pub fn remove(&mut self, name: &[u8]) -> Result<DEnt> {
+    pub fn remove<S: Src>(&mut self, xl: &S, name: &[u8]) -> Result<DEnt> {
+        if let Some(n) = &mut self.node {
+            let e = n.remove(xl, name)?;
+            self.unnode(xl)?;
+            return Ok(e);
+        }
         let e = match self.form {
             Form::Sf => {
                 let i = self.sf.iter().position(|(_, e)| e.name == name).ok_or(LogError::NotFound)?;
@@ -409,8 +470,25 @@ impl Dir {
         Ok(e)
     }
 
+    /// Back to the leaf form (or a smaller one) when the entries fit it well.
+    fn unnode<S: Src>(&mut self, xl: &S) -> Result<()> {
+        let Some(n) = &self.node else { return Ok(()) };
+        let Some(nd) = n.fits_leaf(xl)? else { return Ok(()) };
+        let Some(n) = self.node.take() else { return Ok(()) };
+        let mut data = try_with_cap(nd)?;
+        for db in 0..nd {
+            data.push(if n.bl.mapped(db as u64) { Some(self.parse_data(&n.bl.peek(xl, db as u64)?, db, false)?) } else { None });
+        }
+        self.data = data;
+        self.form = Form::Leaf;
+        self.normalize()
+    }
+
     /// Point the entry `name` at another inode (same size, nothing moves).
-    pub fn replace(&mut self, name: &[u8], ino: u64, ftype: u8) -> Result<u64> {
+    pub fn replace<S: Src>(&mut self, xl: &S, name: &[u8], ino: u64, ftype: u8) -> Result<u64> {
+        if let Some(n) = &mut self.node {
+            return n.replace(xl, name, ino, ftype);
+        }
         let slot = match self.form {
             Form::Sf => self.sf.iter_mut().map(|(_, e)| e).find(|e| e.name == name),
             _ => self.data.iter_mut().flatten().flat_map(|s| s.iter_mut().map(|(_, e)| e)).find(|e| e.name == name),
@@ -423,8 +501,11 @@ impl Dir {
         Ok(old)
     }
 
-    pub fn set_parent(&mut self, parent: u64) -> Result<()> {
+    pub fn set_parent<S: Src>(&mut self, xl: &S, parent: u64) -> Result<()> {
         self.parent = parent;
+        if let Some(n) = &mut self.node {
+            return n.set_parent(xl, parent);
+        }
         self.normalize()
     }
 
@@ -461,7 +542,7 @@ impl Dir {
     }
 
     fn leaf_count(&self) -> usize {
-        self.count() + 2
+        self.own_count() + 2
     }
 
     /// Put an entry into a data block (block form first, then the leaf form's blocks).
@@ -491,7 +572,7 @@ impl Dir {
         }
         let db = self.data.iter().position(|b| b.is_none()).unwrap_or(self.data.len());
         if db as u64 >= self.g.leafdb {
-            return Err(LogError::Unsupported("dir2 node form"));
+            return Err(LogError::NoSpace);
         }
         if db == self.data.len() {
             try_push(&mut self.data, None)?;
@@ -528,7 +609,7 @@ impl Dir {
     }
 
     fn all_in_order(&self) -> Result<Vec<DEnt>> {
-        self.try_list()
+        self.own_list()
     }
 
     /// Choose the form for the current entries and fix the layout (see the module comment).
@@ -568,7 +649,7 @@ impl Dir {
                     self.data = t.data;
                     self.form = Form::Block;
                 } else {
-                    self.relayout(ents, bs)?.ok_or(LogError::Unsupported("dir2 node form"))?;
+                    self.relayout(ents, bs)?.ok_or(LogError::Corrupt("dir: leaf layout"))?;
                     self.form = Form::Leaf;
                 }
                 self.sf.clear();
@@ -597,13 +678,36 @@ impl Dir {
                     }
                 }
             }
+            // (never here: `unnode` leaves the node form first)
+            Form::Node => {}
         }
         if self.form == Form::Leaf {
             let need = LEAF_HDR + 8 * self.leaf_count() + 2 * self.data.len() + 4;
             if need > bs {
-                return Err(LogError::Unsupported("dir2 node form"));
+                self.to_node()?;
             }
         }
+        Ok(())
+    }
+
+    /// The leaf table no longer fits its block: the same data blocks under a tree and a free index.
+    fn to_node(&mut self) -> Result<()> {
+        let mut data = try_with_cap(self.data.len())?;
+        let mut bests = try_with_cap(self.data.len())?;
+        for db in 0..self.data.len() {
+            if self.data[db].is_none() {
+                data.push(None);
+                bests.push(0xffff);
+                continue;
+            }
+            // (the addresses are filled in when the block is stored)
+            let (img, best) = self.render_data(db, 0, &[0; 16]);
+            data.push(Some(img));
+            bests.push(best);
+        }
+        self.node = Some(NodeDir::convert(self.ino, self.g.bs, data, &self.leaf_entries(), &bests, self.brk)?);
+        self.data.clear();
+        self.form = Form::Node;
         Ok(())
     }
 
@@ -748,6 +852,9 @@ fn fsb_at(fk: &Fork, off: u64) -> Option<u64> {
 /// and unmapped, freed blocks cancelled, the inode's form/size, the changed blocks logged. The
 /// caller sets the times and link counts and calls `finish` on `d`.
 pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Dir) -> Result<()> {
+    if let Some(n) = &new.node {
+        return node_store(a, d, n);
+    }
     let sb = a.xl.sb.clone();
     let g = new.g;
     let ino = new.ino;
@@ -756,7 +863,8 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
     let want: Vec<u64> = match new.form {
         Form::Sf => vec![],
         Form::Block => vec![0],
-        Form::Leaf => new.data.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| i as u64).chain(core::iter::once(g.leafdb)).collect(),
+        // (a new node form was stored above)
+        Form::Leaf | Form::Node => new.data.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| i as u64).chain(core::iter::once(g.leafdb)).collect(),
     };
     let mut fk = Fork::default();
     let mut fresh: Vec<u64> = Vec::new();
@@ -784,7 +892,7 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
             }
         }
         for (off, fsb) in gone {
-            let tag = if off == g.leafdb { BLFT_DIR_LEAF1 } else if old.form == Form::Block { BLFT_DIR_BLOCK } else { BLFT_DIR_DATA };
+            let tag = if off >= DIR2_FREE_OFFSET / g.bs as u64 { BLFT_DIR_FREE } else if off >= g.leafdb { BLFT_DIR_LEAF1 } else if old.form == Form::Block { BLFT_DIR_BLOCK } else { BLFT_DIR_DATA };
             a.xl.buf_inval(a.tp, sb.fsb_daddr(fsb), bb, tag)?;
             delta += unmap_range(a, d, ino, &mut fk, off, 1)?;
             changed_map = true;
@@ -804,7 +912,7 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
     let size = match new.form {
         Form::Sf => new.sf_bytes().len() as u64,
         Form::Block => g.bs as u64,
-        Form::Leaf => new.data.len() as u64 * g.bs as u64,
+        Form::Leaf | Form::Node => new.data.len() as u64 * g.bs as u64,
     };
     {
         let sfb = if new.form == Form::Sf { Some(new.sf_bytes()) } else { None };
@@ -847,7 +955,9 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
     for (off, img, tag) in images {
         let fsb = fsb_at(&fk, off).ok_or(LogError::Corrupt("dir: block not mapped"))?;
         let daddr = sb.fsb_daddr(fsb);
-        let was_fresh = fresh.contains(&off) || (old.form == Form::Block) != (new.form == Form::Block) && off == 0;
+        let was_fresh = fresh.contains(&off) || (old.form == Form::Block) != (new.form == Form::Block) && off == 0
+            // the leaf of a node-form directory becomes the leaf form's table
+            || old.form == Form::Node && off == g.leafdb;
         let b = if was_fresh { a.xl.buf_get_new(a.tp, daddr, bb, tag)? } else { a.xl.buf_get(a.tp, daddr, bb, tag)? };
         let (lo, hi) = if was_fresh {
             (0, img.len())
@@ -907,15 +1017,23 @@ pub fn dir_lookup<D: LogDev>(xl: &XLog<D>, dp: u64, name: &[u8]) -> Result<Optio
     if name == b".." {
         return Ok(Some(DEnt { name: name.to_vec(), ino: d.parent, ftype: FT_DIR }));
     }
-    Ok(d.lookup(name))
+    d.lookup(xl, name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The forms tested here live in core.
+    struct NoSrc;
+    impl Src for NoSrc {
+        fn read_fsb(&self, _fsb: u64, _b: &mut [u8]) -> Result<u64> {
+            Err(LogError::Io)
+        }
+    }
+
     fn sf_dir(parent: u64) -> Dir {
-        Dir { ino: 128, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), g: Geo { bs: 4096, leafdb: DIR2_LEAF_OFFSET / 4096, fork_cap: 336 }, brk: 0 }
+        Dir { ino: 128, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), node: None, g: Geo { bs: 4096, leafdb: DIR2_LEAF_OFFSET / 4096, fork_cap: 336 }, brk: 0 }
     }
     fn ent(i: usize, ino: u64) -> DEnt {
         DEnt { name: alloc::format!("entry_{:06}_xxxxxxxx", i).into_bytes(), ino, ftype: FT_REG_FILE }
@@ -926,28 +1044,28 @@ mod tests {
     #[test]
     fn sf_i8count_counts_wide_inodes() {
         let mut d = sf_dir(100);
-        d.add(ent(1, 200)).unwrap();
-        d.add(ent(2, 1 << 33)).unwrap();
-        d.add(ent(3, 300)).unwrap();
-        d.add(ent(4, (1 << 34) + 5)).unwrap();
+        d.add(&NoSrc, ent(1, 200)).unwrap();
+        d.add(&NoSrc, ent(2, 1 << 33)).unwrap();
+        d.add(&NoSrc, ent(3, 300)).unwrap();
+        d.add(&NoSrc, ent(4, (1 << 34) + 5)).unwrap();
         assert_eq!(d.form, Form::Sf);
         let b = d.sf_bytes();
         assert_eq!((b[0], b[1]), (4, 2));
         // the parent counts too
         let mut d = sf_dir(1 << 32);
-        d.add(ent(1, 200)).unwrap();
-        d.add(ent(2, 201)).unwrap();
-        d.add(ent(3, 1 << 40)).unwrap();
+        d.add(&NoSrc, ent(1, 200)).unwrap();
+        d.add(&NoSrc, ent(2, 201)).unwrap();
+        d.add(&NoSrc, ent(3, 1 << 40)).unwrap();
         let b = d.sf_bytes();
         assert_eq!((b[0], b[1]), (3, 2));
         let mut d = sf_dir(1 << 32);
-        d.add(ent(1, 200)).unwrap();
-        d.add(ent(2, 201)).unwrap();
+        d.add(&NoSrc, ent(1, 200)).unwrap();
+        d.add(&NoSrc, ent(2, 201)).unwrap();
         let b = d.sf_bytes();
         assert_eq!((b[0], b[1]), (2, 1));
         // narrow: 0
         let mut d = sf_dir(100);
-        d.add(ent(1, 200)).unwrap();
+        d.add(&NoSrc, ent(1, 200)).unwrap();
         assert_eq!(d.sf_bytes()[1], 0);
     }
 
@@ -959,7 +1077,7 @@ mod tests {
         d.g.fork_cap = 1872;
         let mut went_block = false;
         for i in 0..400 {
-            d.add(DEnt { name: alloc::format!("{:03}", i).into_bytes(), ino: 1000 + i as u64, ftype: FT_REG_FILE }).unwrap();
+            d.add(&NoSrc, DEnt { name: alloc::format!("{:03}", i).into_bytes(), ino: 1000 + i as u64, ftype: FT_REG_FILE }).unwrap();
             if d.form == Form::Sf {
                 let sum: usize = d.sf.iter().map(|(_, e)| entsize(&e.name)).sum();
                 assert!(FIRST0 + sum + (d.sf.len() + 2) * 8 + 8 <= 4096, "sf over block limit at {} sum {} n {}", i, sum, d.sf.len());
@@ -980,9 +1098,9 @@ mod tests {
         for i in 0..3000 {
             let e = ent(i, 1000 + i as u64);
             live.push_back(e.name.clone());
-            d.add(e).unwrap();
+            d.add(&NoSrc, e).unwrap();
             if live.len() > 5 {
-                d.remove(&live.pop_front().unwrap()).unwrap();
+                d.remove(&NoSrc, &live.pop_front().unwrap()).unwrap();
             }
             assert_eq!(d.form, Form::Sf);
             let end = d.sf.last().map_or(FIRST0, |(o, l)| *o as usize + entsize(&l.name));

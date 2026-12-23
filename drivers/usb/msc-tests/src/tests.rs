@@ -22,12 +22,51 @@ struct Faults {
     max_lun_stall: bool,
     /// SYNCHRONIZE CACHE answers CHECK CONDITION with this sense key.
     sync_key: Option<u8>,
+    /// Additional sense code that goes with `sync_key`.
+    sync_asc: u8,
+    /// How REQUEST SENSE answers.
+    sense_reply: SenseReply,
+    modes: Modes,
+    /// START STOP UNIT: the drive accepts LoEj and keeps the medium.
+    keeps_medium: bool,
+    /// START STOP UNIT answers CHECK CONDITION with this sense key.
+    stop_key: Option<u8>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum SenseReply {
+    #[default]
+    Fixed,
+    Descriptor,
+    /// The command itself fails.
+    Refused,
+    /// This many bytes, then the end of the data stage.
+    Short(usize),
+    /// This many bytes, then zeros up to 18.
+    Padded(usize),
+}
+
+/// What MODE SENSE(6) for all pages answers after the header.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Modes {
+    /// Another page, then a caching page with WCE.
+    #[default]
+    WriteBack,
+    /// A caching page without WCE.
+    WriteThrough,
+    /// The header and a page that says nothing about a cache.
+    NoCachePage,
+    /// As `WriteBack`, but only 4 bytes are ever sent.
+    HeaderOnly,
+    /// ILLEGAL REQUEST.
+    Refused,
 }
 
 enum Stage {
     Idle,
     DataIn(Vec<u8>),
     DataOut { need: usize, lba: u64 },
+    Unmap,
     Csw { residue: u32, status: u8 },
 }
 
@@ -44,10 +83,20 @@ struct Mock {
     plain_writes: u32,
     /// INQUIRY says that the medium is removable.
     rmb: bool,
+    ejected: bool,
+    /// Byte 4 of every START STOP UNIT.
+    stops: Vec<u8>,
     max_lun: u8,
     /// LUN 0 has no medium when `max_lun > 0`.
     lun0_empty: bool,
     cap10_saturates: bool,
+    /// INQUIRY version, LBPME, and VPD pages B0 `(max, descriptors, granularity, raw alignment)` and B2 LBPU.
+    ver: u8,
+    lbpme: bool,
+    b0: Option<(u32, u32, u32, u32)>,
+    lbpu: bool,
+    unmap_reject: bool,
+    unmaps: Vec<(u64, u32)>,
     f: Faults,
     stage: Stage,
     sense: [u8; 3],
@@ -68,8 +117,8 @@ struct Mock {
 impl Mock {
     fn new(ss: usize, sectors: u64) -> Self {
         Mock {
-            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, max_lun: 0, lun0_empty: false,
-            cap10_saturates: false, f: Faults::default(), stage: Stage::Idle, sense: [0; 3],
+            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, ejected: false, stops: Vec::new(), max_lun: 0, lun0_empty: false,
+            cap10_saturates: false, ver: 0, lbpme: false, b0: None, lbpu: false, unmap_reject: false, unmaps: vec![], f: Faults::default(), stage: Stage::Idle, sense: [0; 3],
             tag: 0, lun: 0, resets: 0, clears_in: 0, clears_out: 0, halted_in: false,
             halted_out: false, cmds: vec![], max_rw_bytes: 0, skip_data: None,
         }
@@ -109,6 +158,8 @@ impl Mock {
                 if self.f.ua_turs > 0 {
                     self.f.ua_turs -= 1;
                     self.check(6, 0x29, 0)
+                } else if self.ejected {
+                    self.check(2, 0x3A, 0)
                 } else if self.f.not_ready_turs > 0 || self.f.never_ready {
                     self.f.not_ready_turs = self.f.not_ready_turs.saturating_sub(1);
                     self.check(2, 0x04, 0x01)
@@ -125,14 +176,42 @@ impl Mock {
                 s[7] = 10;
                 s[12] = self.sense[1];
                 s[13] = self.sense[2];
+                if self.f.sense_reply == SenseReply::Descriptor {
+                    s = vec![0x72, self.sense[0], self.sense[1], self.sense[2], 0, 0, 0, 0];
+                }
                 self.sense = [0; 3];
+                if let SenseReply::Short(n) | SenseReply::Padded(n) = self.f.sense_reply { s.truncate(n); }
                 s.truncate(dlen);
-                Stage::DataIn(s)
+                match self.f.sense_reply {
+                    SenseReply::Refused => Stage::Csw { residue: dlen as u32, status: 1 },
+                    SenseReply::Padded(n) => { s.truncate(n); s.resize(dlen, 0); Stage::DataIn(s) }
+                    _ => Stage::DataIn(s),
+                }
+            }
+            0x12 if cdb[1] & 1 != 0 => {
+                let d = match (cdb[2], self.b0) {
+                    (0, Some(_)) => Some(vec![0, 0, 0, 3, 0, 0xB0, 0xB2]),
+                    (0, None) => Some(vec![0, 0, 0, 1, 0]),
+                    (0xB0, Some((max, descs, gran, align))) => {
+                        let mut d = vec![0u8; 64];
+                        (d[1], d[3]) = (0xB0, 60);
+                        for (o, v) in [(20, max), (24, descs), (28, gran), (32, align)] { d[o..o + 4].copy_from_slice(&v.to_be_bytes()); }
+                        Some(d)
+                    }
+                    (0xB2, Some(_)) => Some(vec![0, 0xB2, 0, 4, 0, (self.lbpu as u8) << 7, 0, 0]),
+                    _ => None,
+                };
+                match d { Some(mut d) => { d.truncate(dlen); Stage::DataIn(d) } None => self.check(5, 0x24, 0) }
+            }
+            0x42 => {
+                assert_eq!((flags, cdb[1], dlen, u16::from_be_bytes([cdb[7], cdb[8]])), (0, 0, 24, 24));
+                if self.unmap_reject { self.check(5, 0x20, 0) } else { Stage::Unmap }
             }
             0x12 => {
                 let mut d = vec![0u8; 36];
                 d[0] = 0;
                 d[1] = (self.rmb as u8) << 7;
+                d[2] = self.ver;
                 d[8..16].copy_from_slice(b"MOCK    ");
                 d.truncate(dlen);
                 Stage::DataIn(d)
@@ -149,12 +228,23 @@ impl Mock {
                 let mut d = vec![0u8; 32];
                 d[0..8].copy_from_slice(&(self.sectors - 1).to_be_bytes());
                 d[8..12].copy_from_slice(&(self.ss as u32).to_be_bytes());
+                d[14] = (self.lbpme as u8) << 7;
                 d.truncate(dlen);
                 Stage::DataIn(d)
             }
             0x1A => {
-                let d = vec![3, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 0];
-                Stage::DataIn(d)
+                let mut d = vec![0, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 8];
+                d.extend([0; 8]); // block descriptor
+                d.extend([0x01, 10, 0xC4, 8, 0, 0, 0, 0, 0, 0, 0, 0]); // error recovery: bit 2 set is not WCE
+                d.extend([0x5C, 0x01, 0, 2, 4, 4]); // with a subpage: long header
+                if self.f.modes != Modes::NoCachePage {
+                    d.extend([0x08, 18, if self.f.modes == Modes::WriteThrough { 0 } else { 0x04 }]);
+                    d.extend([0; 17]);
+                }
+                d[0] = d.len() as u8 - 1;
+                if self.f.modes == Modes::HeaderOnly { d.truncate(4); }
+                d.truncate(dlen);
+                if self.f.modes == Modes::Refused { self.check(5, 0x24, 0) } else { Stage::DataIn(d) }
             }
             0x28 | 0x88 => {
                 assert_eq!(flags, 0x80);
@@ -199,8 +289,16 @@ impl Mock {
                     Stage::DataOut { need: dlen, lba }
                 }
             }
+            0x1B => match self.f.stop_key {
+                Some(k) => self.check(k, 0x24, 0),
+                None => {
+                    self.stops.push(cdb[4]);
+                    if cdb[4] & 2 != 0 && !self.f.keeps_medium { self.ejected = cdb[4] & 1 == 0; }
+                    Stage::Csw { residue: 0, status: 0 }
+                }
+            },
             0x35 => match self.f.sync_key {
-                Some(k) => self.check(k, 0, 0),
+                Some(k) => self.check(k, self.f.sync_asc, 0),
                 None => self.check(5, 0x20, 0), // not supported: ILLEGAL REQUEST
             },
             _ => self.check(5, 0x20, 0),
@@ -232,6 +330,12 @@ impl BulkTransport for Mock {
                 }
                 self.stage = Stage::Csw { residue: 0, status: 0 };
                 Ok(data.len())
+            }
+            Stage::Unmap => {
+                assert_eq!((data.len(), &data[..8]), (24, &[0, 22, 0, 16, 0, 0, 0, 0][..]));
+                self.unmaps.push((u64::from_be_bytes(data[8..16].try_into().unwrap()), u32::from_be_bytes(data[16..20].try_into().unwrap())));
+                self.stage = Stage::Csw { residue: 0, status: 0 };
+                Ok(24)
             }
             Stage::Csw { residue, status } if self.skip_data == Some(false) => {
                 self.skip_data = None;
@@ -677,20 +781,156 @@ fn cbw_tags_increment() {
     assert_eq!(bot.transport.0[2], bot.transport.0[0] + 2);
 }
 
+fn sync_cmds(d: &mut ScsiDisk<Mock>) -> usize { d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count() }
+
+/// A stick that says it has no write cache, or does not say, gets no SYNCHRONIZE CACHE: it may take seconds
+/// over one or fail it.
 #[test]
-fn flush_no_sense_and_recovered_are_success_and_cached() {
-    for key in [0u8, 1, 5] {
+fn flush_only_with_a_write_cache() {
+    for (modes, cache) in [(Modes::WriteBack, true), (Modes::WriteThrough, false), (Modes::NoCachePage, false),
+                           (Modes::HeaderOnly, false), (Modes::Refused, false)] {
+        let mut m = Mock::new(512, 64);
+        m.f.modes = modes;
+        m.f.sync_key = Some(3); // MEDIUM ERROR, if it is sent
+        m.dpofua = true;
+        let mut d = ready(m);
+        assert_eq!((d.write_cache(), d.supports_fua(), d.read_only()), (cache, cache, false));
+        assert_eq!(d.flush().is_err(), cache);
+        assert_eq!(sync_cmds(&mut d) != 0, cache);
+        d.write_sectors_fua(3, &[7; 512], true).unwrap();
+        assert_eq!((d.transport_mut().fua_writes, d.transport_mut().plain_writes), if cache { (1, 0) } else { (0, 1) });
+    }
+}
+
+#[test]
+fn write_protected_disk_has_nothing_to_flush() {
+    let mut m = Mock::new(512, 64);
+    m.wp = true;
+    let mut d = ready(m);
+    assert_eq!((d.read_only(), d.write_cache()), (true, false));
+    d.flush().unwrap();
+    assert_eq!(sync_cmds(&mut d), 0);
+}
+
+/// Devices that hide their cache, or choke on MODE SENSE.
+#[test]
+fn write_cache_quirks() {
+    for (vid, pid, modes, asked, cache) in [
+        (0x0480, 0xd010, Modes::WriteThrough, false, true), (0x0bc2, 0x2300, Modes::NoCachePage, true, true),
+        (0x0bc2, 0x2300, Modes::WriteThrough, true, false), (0x0951, 0x1697, Modes::WriteBack, false, false),
+        (0x1234, 0x5678, Modes::NoCachePage, true, false),
+    ] {
+        let mut m = Mock::new(512, 64);
+        m.f.modes = modes;
+        let mut d = ScsiDisk::new(m, |_| {});
+        d.set_ids(vid, pid);
+        d.init().unwrap();
+        assert_eq!((d.transport_mut().cmds.contains(&0x1A), d.write_cache()), (asked, cache), "{vid:04x}:{pid:04x}");
+    }
+}
+
+#[test]
+fn refused_flush_is_not_sent_again() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sync_key = Some(5); // ILLEGAL REQUEST
+    for _ in 0..3 { d.flush().unwrap(); }
+    assert!(d.sync_cache_unsupported());
+    assert_eq!(sync_cmds(&mut d), 1);
+}
+
+#[test]
+fn soft_error_does_not_stop_later_flushes() {
+    for key in [0u8, 1] { // NO SENSE, RECOVERED ERROR
         let mut d = ready(Mock::new(512, 64));
         d.transport_mut().f.sync_key = Some(key);
-        d.flush().unwrap();
-        assert!(d.sync_cache_unsupported(), "key {key}");
-        let n = d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count();
-        assert!(n >= 1);
-        d.flush().unwrap();
-        d.flush().unwrap();
-        let m = d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count();
-        assert_eq!(n, m, "SYNCHRONIZE CACHE re-issued after being found unsupported (key {key})");
+        d.transport_mut().f.sync_asc = 0x17; // without a code NO SENSE is a failure, see below
+        for n in 1..=3 {
+            d.flush().unwrap();
+            assert_eq!(sync_cmds(&mut d), n, "one command per flush, no retries (key {key})");
+        }
+        assert!(!d.sync_cache_unsupported(), "key {key}");
+        d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+        assert!(d.flush().is_err(), "a real error after a soft one is reported (key {key})");
     }
+}
+
+/// A flush that failed is only done when the device says so.
+#[test]
+fn flush_without_a_readable_reason_fails() {
+    use SenseReply::*;
+    for (reply, key) in [(Fixed, 0u8), (Descriptor, 0), (Refused, 1), (Short(0), 1), (Short(2), 1), (Padded(0), 1), (Padded(2), 1)] {
+        let mut d = ready(Mock::new(512, 64));
+        d.transport_mut().f.sync_key = Some(key);
+        d.transport_mut().f.sense_reply = reply;
+        assert!(d.flush().is_err());
+        assert!(!d.sync_cache_unsupported());
+        d.transport_mut().f.sense_reply = Fixed;
+        d.transport_mut().f.sync_key = Some(1);
+        d.flush().unwrap();
+    }
+}
+
+/// The write cache goes first, then the medium; what the drive did is what the caller hears.
+#[test]
+fn eject_flushes_and_tells_whether_the_medium_left() {
+    let mut d = ready(Mock::new(512, 100));
+    let from = d.transport_mut().cmds.len();
+    d.transport_mut().f.ua_turs = 1;
+    assert_eq!(d.start_stop(2).unwrap(), true);
+    let cmds: Vec<u8> = d.transport_mut().cmds[from..].iter().copied().filter(|&c| c != 0x03).collect();
+    assert_eq!(cmds, [0x35, 0x1B, 0x00, 0x00]);
+    assert_eq!(d.transport_mut().stops, [2]);
+
+    let mut d = ready(Mock::new(512, 100));
+    d.transport_mut().f.keeps_medium = true;
+    assert_eq!(d.start_stop(2).unwrap(), false);
+    assert_eq!(d.start_stop(0).unwrap(), false);
+    assert_eq!(d.start_stop(1).unwrap(), false);
+    assert_eq!(d.transport_mut().stops, [2, 0, 1]);
+}
+
+#[test]
+fn eject_stops_nothing_when_the_flush_fails_and_reports_a_refusal() {
+    let mut m = Mock::new(512, 100);
+    m.f.sync_key = Some(3);
+    let mut d = ready(m);
+    assert!(d.start_stop(2).is_err());
+    assert!(d.transport_mut().stops.is_empty() && !d.transport_mut().ejected);
+
+    let mut m = Mock::new(512, 100);
+    m.f.stop_key = Some(5);
+    let mut d = ready(m);
+    assert!(d.start_stop(2).is_err());
+    assert_eq!(d.transport_mut().cmds.iter().filter(|&&c| c == 0x1B).count(), 1);
+}
+
+#[test]
+fn descriptor_sense_is_understood() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sense_reply = SenseReply::Descriptor;
+    d.transport_mut().f.sync_key = Some(1); // RECOVERED ERROR
+    d.flush().unwrap();
+    d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+    assert_eq!(d.flush(), Err(MscErr::CheckCondition { key: 3, asc: 0, ascq: 0 }));
+    d.transport_mut().f.sync_key = Some(5); // ILLEGAL REQUEST
+    d.flush().unwrap();
+    assert!(d.sync_cache_unsupported());
+}
+
+#[test]
+fn refused_sync_cache_means_write_through() {
+    let mut d = ready(Mock::new(512, 64));
+    assert!(d.has_volatile_cache(), "a cache is assumed until the device refuses the command");
+    d.flush().unwrap(); // the mock answers ILLEGAL REQUEST
+    assert!(!d.has_volatile_cache());
+}
+
+#[test]
+fn failed_sync_cache_keeps_the_cache_volatile() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+    assert!(d.flush().is_err());
+    assert!(d.has_volatile_cache(), "a failed flush must not turn into a write-through device");
 }
 
 #[test]
@@ -819,4 +1059,88 @@ fn fua_other_illegal_request_is_not_a_fua_refusal() {
     m.fua_asc = 0x21; // LBA out of range style error, not "invalid field in CDB"
     let mut d = ready(m);
     assert!(d.write_sectors_fua(3, &[7u8; 512], true).is_err() || !d.supports_fua());
+}
+
+// ---- UNMAP ----------------------------------------------------------------
+
+fn thin() -> Mock {
+    let mut m = Mock::new(512, 100_000);
+    (m.ver, m.lbpme, m.lbpu, m.b0) = (5, true, true, Some((4096, 1, 8, 0x8000_0003)));
+    m
+}
+
+fn probed(m: Mock) -> ScsiDisk<Mock> {
+    let mut d = disk(m);
+    d.set_want_unmap(true);
+    d.init().unwrap();
+    d
+}
+
+#[test]
+fn unmap_only_when_asked_for_and_announced() {
+    // Not asked for: no optional command reaches the device.
+    let mut d = ready(thin());
+    assert_eq!(d.unmap(), None);
+    let c = &d.transport_mut().cmds;
+    assert_eq!((c.contains(&0x9E), c.iter().filter(|&&x| x == 0x12).count()), (false, 1));
+    assert_eq!(d.unmap_blocks(8, 8), Ok(false));
+
+    let u = probed(thin()).unmap().unwrap();
+    assert_eq!((u.max, u.granularity, u.alignment), (4096, 8, 3));
+
+    let change: [fn(&mut Mock); 8] = [
+        |m| m.ver = 4, |m| m.lbpme = false, |m| m.lbpu = false, |m| m.b0 = None, |m| m.wp = true,
+        |m| m.b0 = Some((0, 1, 8, 0)), |m| m.b0 = Some((4096, 0, 8, 0)), |m| m.b0 = Some((4, 1, 8, 0)),
+    ];
+    for (i, f) in change.into_iter().enumerate() {
+        let mut m = thin();
+        f(&mut m);
+        let mut d = probed(m);
+        assert_eq!(d.unmap(), None, "case {i}");
+        // The disk works all the same.
+        let mut b = [0u8; 512];
+        d.read_sectors(9, &mut b).unwrap();
+        expect(512, 9, &b);
+    }
+}
+
+#[test]
+fn unmap_command_names_exactly_the_range() {
+    let mut d = probed(thin());
+    assert_eq!(d.unmap_blocks(11, 16), Ok(true));
+    assert_eq!(d.transport_mut().unmaps, vec![(11, 16)]);
+    for (lba, n) in [(0, 0), (0, 4097), (99_999, 2), (u64::MAX, 1)] {
+        assert_eq!(d.unmap_blocks(lba, n), Err(MscErr::InvalidArg));
+    }
+    assert_eq!(d.transport_mut().unmaps.len(), 1);
+}
+
+#[test]
+fn unmap_refused_once_is_never_sent_again() {
+    let mut m = thin();
+    m.unmap_reject = true;
+    let mut d = probed(m);
+    assert_eq!(d.unmap_blocks(11, 8), Ok(false));
+    assert_eq!(d.unmap(), None);
+    assert_eq!(d.unmap_blocks(11, 8), Ok(false));
+    assert_eq!(d.transport_mut().cmds.iter().filter(|&&c| c == 0x42).count(), 1);
+}
+
+#[test]
+fn unmap_limits_from_short_or_wrong_pages() {
+    use crate::msc::scsi::unmap_limits;
+    let mut cap = [0u8; 32];
+    cap[14] = 0x80;
+    let mut b0 = [0u8; 64];
+    (b0[1], b0[3], b0[23], b0[27]) = (0xB0, 60, 100, 1);
+    let b2 = [0, 0xB2, 0, 4, 0, 0x80, 0, 0];
+    // No granularity reported: single blocks.
+    assert_eq!(unmap_limits(&cap, &b0, &b2).map(|u| (u.max, u.granularity, u.alignment)), Some((100, 1, 0)));
+    assert_eq!(unmap_limits(&cap[..14], &b0, &b2), None);
+    assert_eq!(unmap_limits(&cap, &b0[..35], &b2), None);
+    assert_eq!(unmap_limits(&cap, &b0, &b2[..5]), None);
+    assert_eq!(unmap_limits(&cap, &b2, &b0), None);
+    // Older page B0 (12 bytes) in a longer buffer.
+    b0[3] = 12;
+    assert_eq!(unmap_limits(&cap, &b0, &b2), None);
 }

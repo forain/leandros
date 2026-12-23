@@ -3,6 +3,8 @@ extern crate alloc;
 pub mod logic;
 #[path = "../../src/blockdev.rs"]
 pub mod blockdev;
+#[path = "../../src/discard.rs"]
+pub mod discard;
 #[path = "../../src/batch.rs"]
 pub mod batch;
 
@@ -431,5 +433,103 @@ mod batch_tests {
         let mut f = vec![];
         fan_out(&m, &[Ok(())], |o| f.push(o));
         assert_eq!(f, vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::blockdev::DiscardLimits;
+    use super::discard::*;
+
+    fn lim(granularity: u32, alignment: u32, max: u32) -> DiscardLimits { DiscardLimits { granularity, alignment, max } }
+
+    /// Every small case against a model that looks at single sectors: a command holds whole units only, stays inside the
+    /// request and the maximum, and all whole units of the request are covered once.
+    #[test]
+    fn pieces_against_a_sector_model() {
+        for g in 1..=9u32 { for a in 0..g { for max in [1, g - 1, g, g + 1, 3 * g + 2, 1000] { for start in 0..22u64 { for n in 0..40u64 {
+            let mut hit = vec![0u32; 80];
+            let l = lim(g, a, max);
+            for (at, c) in pieces(start, n, l, 512) {
+                assert!(c > 0 && c <= max && at >= start && at + c as u64 <= start + n, "{l:?} {start}+{n}: {at}+{c}");
+                assert!(at >= a as u64 && (at - a as u64) % g as u64 == 0 && c % g == 0, "{l:?} {start}+{n}: {at}+{c}");
+                for s in at..at + c as u64 { hit[s as usize] += 1; }
+            }
+            for u in 0..8u64 {
+                let (s, e) = (a as u64 + u * g as u64, a as u64 + (u + 1) * g as u64);
+                let want = (max >= g && s >= start && e <= start + n) as u32;
+                for x in s..e { assert_eq!(hit[x as usize], want, "{l:?} {start}+{n} sector {x}"); }
+            }
+            assert!(hit[..a as usize].iter().all(|&h| h == 0));
+        }}}}}
+    }
+
+    #[test]
+    fn pieces_ends_of_the_number_range() {
+        assert_eq!(pieces(u64::MAX - 5, 10, lim(1, 0, 8), 512).count(), 0);
+        assert_eq!(pieces(u64::MAX - 5, 5, lim(8, 0, 8), 512).count(), 0);
+        assert_eq!(pieces(0, 100, lim(0, 0, 8), 512).count(), 0);
+        assert_eq!(pieces(0, 100, lim(8, 0, 0), 512).count(), 0);
+        // An unlimited device still gets at most 1 GiB, in whole units.
+        let v: Vec<_> = pieces(1, 1 << 23, lim(3, 1, u32::MAX), 512).collect();
+        assert!(v.iter().all(|&(_, c)| c as u64 * 512 <= MAX_BYTES && c % 3 == 0) && v.len() == 5);
+        // A unit larger than the cap is never sent.
+        assert_eq!(pieces(0, 1 << 23, lim(1 << 22, 0, u32::MAX), 512).count(), 0);
+        assert_eq!(pieces(0, 1 << 20, lim(1, 0, u32::MAX), 4096).next(), Some((0, 1 << 18)));
+    }
+
+    #[test]
+    fn virtio_configuration() {
+        assert_eq!(virtio_limits(4096, 1, 8, Some(512)), Some(lim(8, 0, 4096)));
+        assert_eq!(virtio_limits(4096, 254, 0, None), Some(lim(1, 0, 4096)));
+        assert_eq!(virtio_limits(4096, 1, 1, Some(4096)), Some(lim(8, 0, 4096)));
+        assert_eq!(virtio_limits(4096, 1, 12, Some(4096)), Some(lim(24, 0, 4096)));
+        for bad in [virtio_limits(0, 1, 8, None), virtio_limits(4096, 0, 8, None), virtio_limits(4, 1, 8, None),
+                    virtio_limits(4096, 1, 8, Some(0)), virtio_limits(4096, 1, 8, Some(700)),
+                    virtio_limits(u32::MAX, 1, u32::MAX, Some(4096))] { assert_eq!(bad, None); }
+    }
+}
+
+#[cfg(test)]
+mod eject_tests {
+    use super::blockdev::{start_stop_op, Claims};
+
+    #[test]
+    fn a_power_condition_is_no_stop() {
+        for op in 0..4 { assert_eq!(start_stop_op(&[0x1B, 0, 0, 0, op, 0]), Some(op)); }
+        // ACTIVE, IDLE, STANDBY, FORCE_STANDBY_0, also with START or LOEJ
+        for pc in [0x10, 0x20, 0x30, 0xB0, 0x11, 0x12] { assert_eq!(start_stop_op(&[0x1B, 0, 0, 0, pc, 0]), None, "{pc:#x}"); }
+        // NO_FLUSH (bit 2) is not a power condition; the cache is flushed anyway.
+        assert_eq!(start_stop_op(&[0x1B, 0, 0, 0, 0x04, 0]), Some(0));
+        assert_eq!(start_stop_op(&[0x35, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_disk_is_mounted_or_ejected_never_both() {
+        let mut c = Claims::new();
+        c.mount(3).unwrap();
+        c.mount(3).unwrap();
+        assert!(c.eject(3).is_err());
+        c.eject(4).unwrap(); // another disk
+        assert!(c.mount(4).is_err() && c.eject(4).is_err());
+        c.done(3);
+        assert!(c.eject(3).is_err(), "the second mount still runs");
+        c.done(3);
+        c.eject(3).unwrap();
+        assert!(c.mount(3).is_err());
+        c.done(3);
+        c.done(4);
+        c.mount(3).unwrap();
+        c.mount(4).unwrap();
+    }
+
+    #[test]
+    fn a_full_table_refuses_and_comes_back() {
+        let mut c = Claims::new();
+        for d in 0..32 { c.mount(d).unwrap(); }
+        assert!(c.mount(99).is_err() && c.eject(99).is_err());
+        c.mount(7).unwrap();
+        c.done(8);
+        c.eject(99).unwrap();
     }
 }

@@ -209,6 +209,7 @@ dependencies = [
  "fscrc",
  "ipc",
  "mm",
+ "overlay-server",
  "sched",
  "spin",
  "vfs-server",
@@ -227,6 +228,7 @@ dependencies = [
  "fat-core",
  "fscore",
  "kmod-fs",
+ "kmod-kapi",
  "kmod-rt",
  "mm",
  "sched",
@@ -328,6 +330,7 @@ dependencies = [
  "miniz_oxide",
  "mm",
  "net-server",
+ "nfs-client",
  "nvidia-rm",
  "overlay-server",
  "pipewire-server",
@@ -374,6 +377,14 @@ version = "0.1.0"
 dependencies = [
  "kmod-rt",
  "mm",
+]
+
+[[package]]
+name = "kmod-badfscore"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-rt",
 ]
 
 [[package]]
@@ -1019,6 +1030,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mntopts"
+version = "0.1.0"
+
+[[package]]
+name = "modconf"
+version = "0.1.0"
+
+[[package]]
 name = "net-server"
 version = "0.1.0"
 dependencies = [
@@ -1037,6 +1056,27 @@ dependencies = [
 [[package]]
 name = "netctl-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nfs-client"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "ipc",
+ "net-server",
+ "nfs4",
+ "sched",
+ "spin",
+ "vfs-server",
+ "xattr",
+]
+
+[[package]]
+name = "nfs4"
+version = "0.1.0"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "nvidia-rm"
@@ -1134,6 +1174,7 @@ dependencies = [
  "mm",
  "seccomp-bpf",
  "spin",
+ "xattr",
 ]
 
 [[package]]

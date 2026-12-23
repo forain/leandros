@@ -4379,6 +4379,7 @@ mod syngate;
 mod sysnet;
 mod lotap;
 mod sa;
+pub mod ksock;
 mod msgvec;
 
 pub fn init() {
@@ -5591,7 +5592,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             let explicit_port = port != 0;
             // Ports below 1024 need CAP_NET_BIND_SERVICE (root): Linux's
             // net.ipv4.ip_unprivileged_port_start default, EACCES.
-            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) { return err_reply(-13); }
+            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) && !ksock::owns(pid) { return err_reply(-13); }
             let ip = parsed.ip;
             // A V6ONLY socket cannot take a v4-mapped address (Linux inet6_bind: EINVAL).
             if sdom == AF_INET6 && matches!(ip, IpAddress::Ipv4(_)) {
@@ -7850,9 +7851,10 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     // Sized to what is queued: a 64 KiB read() of a socket
                     // holding one segment does not zero 64 KiB.
                     let rmin = RXRESV_MIN.load(Ordering::Relaxed);
-                    if rmin != 0 && len >= rmin && socket.recv_queue() >= rmin {
+                    let trunc = flags & MSG_TRUNC as usize != 0;
+                    if trunc || (rmin != 0 && len >= rmin && socket.recv_queue() >= rmin) {
                         drop(stack);
-                        return tcp_recv_resv(pid, fd, sid, socket_handle, buf_ptr, len, peek);
+                        return tcp_recv_resv(pid, fd, sid, socket_handle, &[(buf_ptr, len)], peek, trunc);
                     }
                     let Some(mut data) = uninit_vec_upto(len.min(socket.recv_queue())) else { return err_reply(-12) };
                     // A reader draining a buffer that was more than half full
@@ -8130,9 +8132,12 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     val_reply(done as u64)
 }
 
-/// Large TCP recv (and MSG_PEEK): the mirror of `tcp_send_resv`. Commits only
-/// the bytes copied out; a peek dequeues nothing.
-fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize, peek: bool) -> Message {
+/// Large TCP recv (and MSG_PEEK) into the buffers `iovs`: the mirror of `tcp_send_resv`. Commits only
+/// the bytes copied out; a peek dequeues nothing. `trunc` (MSG_TRUNC): the bytes are counted and, unless it is a
+/// peek, dequeued, but not copied; the buffers may be NULL (Linux tcp_recvmsg).
+fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, iovs: &[(usize, usize)], peek: bool, trunc: bool) -> Message {
+    let len = iovs.iter().fold(0usize, |n, v| n.saturating_add(v.1));
+    if len == 0 { return val_reply(0); }
     let (rsv, pressure) = loop {
         let mut stack = stack_for(sid);
         let Some(ref mut s) = *stack else { return err_reply(-100) };
@@ -8154,14 +8159,23 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     };
     let mut done = 0usize;
     let mut faulted = false;
-    for sp in [rsv.spans.0, rsv.spans.1] {
-        if sp.len == 0 || done >= len { continue; }
-        let n = sp.len.min(len - done);
-        let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
-        let left = unsafe { sched::uaccess::copy_raw((buf_ptr + done) as *mut u8, sp.ptr as *const u8, n) };
-        if ct != 0 { sched::prof::nadd(6, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(7, (n - left) as u64); }
-        done += n - left;
-        if left != 0 { faulted = true; break; }
+    // The buffer being filled and how much of it is.
+    let (mut vi, mut voff) = (0usize, 0usize);
+    'copy: for sp in [rsv.spans.0, rsv.spans.1] {
+        if trunc { done += sp.len.min(len - done); continue; }
+        let mut spoff = 0usize;
+        while spoff < sp.len {
+            let Some(&(base, cap)) = iovs.get(vi) else { break 'copy };
+            if voff >= cap { vi += 1; voff = 0; continue; }
+            let n = (sp.len - spoff).min(cap - voff);
+            let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
+            let left = unsafe { sched::uaccess::copy_raw((base + voff) as *mut u8, (sp.ptr as *const u8).add(spoff), n) };
+            if ct != 0 { sched::prof::nadd(6, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(7, (n - left) as u64); }
+            done += n - left;
+            if left != 0 { faulted = true; break 'copy; }
+            spoff += n;
+            voff += n;
+        }
     }
     let mut stack = stack_for(sid);
     let Some(ref mut s) = *stack else { return err_reply(-100) };
@@ -9120,6 +9134,26 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
     let (conn_idx, is_a) = match unix_end {
         Some(e) => e,
         None => {
+            // A TCP peek fills all iovecs from one look at the queue: pasta puts the bytes it has seen before into the
+            // first one and wants the new ones in the rest.
+            if flags & MSG_PEEK != 0 && iovcnt > 1 {
+                if let Some(SockEntry { state: SockState::InetConnected { socket_handle, sid, .. }, sock_type, .. }) = sock_entry(pid, fd) {
+                    if sock_type == SOCK_STREAM as u8 {
+                        let cnt = iovcnt.min(UIO_MAXIOV);
+                        let mut iovs: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+                        if iovs.try_reserve_exact(cnt).is_err() { return err_reply(-12); }
+                        for i in 0..cnt {
+                            let iov = iov_ptr + i * 16;
+                            let (b, l) = (rd_or_efault!(iov), rd_or_efault!(iov + 8));
+                            if l > 0 && !sched::uaccess::user_range_ok(b, l) { return err_reply(-14); } // EFAULT: kernel iov_base
+                            iovs.push((b, l));
+                        }
+                        let r = tcp_recv_resv(pid, fd, sid, socket_handle, &iovs, true, flags & MSG_TRUNC as usize != 0);
+                        if net_val(&r) >= 0 { unsafe { write_msg_tail(msghdr_ptr, 0, 0); } }
+                        return r;
+                    }
+                }
+            }
             let mut total = 0isize;
             let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
             for &(base, len) in iovs.iter() {
@@ -9507,6 +9541,7 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
 /// Every other option gets its answer from the table in `abi_noop`
 /// (`not_implemented`): a hint is accepted without effect, an option whose
 /// caller relies on the effect is refused as by a Linux without the feature.
+/// SO_PEEK_OFF is one of these: it changes what MSG_PEEK returns.
 fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                      optval_ptr: usize, optlen: usize) -> Message {
     // Netlink: group membership, credentials and the receive buffer are honoured, the rest has its answer in `abi_noop`.
@@ -9531,6 +9566,10 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         if let Some(r) = packet::setsockopt(o, pid, level, optname, optval_ptr, optlen) { return r; }
     }
     const SO_REUSEADDR: usize = 2;
+    const SO_PEEK_OFF: usize = 42;
+    if level == SOL_SOCKET as usize && optname == SO_PEEK_OFF {
+        return err_reply(if sock_entry(pid, fd).is_some() { -EOPNOTSUPP } else { -9 });
+    }
     if level == SOL_SOCKET as usize && optname == SO_REUSEADDR {
         // The int is read out of user memory before any server lock is taken:
         // a demand-paging fault under SOCK_TABLES would re-enter the scheduler
@@ -10856,15 +10895,16 @@ pub fn open_sock_fds_from(pid: u32, from: usize, out: &mut [usize]) -> usize {
     n
 }
 
-/// Whether `fd` is a datagram socket (SOCK_DGRAM or SOCK_RAW): an EPIPE from
-/// one never raises SIGPIPE, as on Linux (stream and seqpacket only).
-pub fn sock_is_dgram(pid: u32, fd: usize) -> bool {
+/// Whether `fd` is a stream socket: only there does an EPIPE raise SIGPIPE. On
+/// Linux it is the protocol's send function that raises it; those of AF_UNIX
+/// SOCK_SEQPACKET and SOCK_DGRAM, which work by message, only return the error.
+pub fn sock_is_stream(pid: u32, fd: usize) -> bool {
     let pid = sched::tgid_of(pid);
     let Some(slot) = fd_to_slot(fd) else { return false };
     let tbls = SOCK_TABLES.read();
     tbls.of(pid)
         .map_or(false, |t| slot < t.socks.len() && t.socks[slot].in_use
-            && matches!(t.socks[slot].sock_type & 0xf, x if x == SOCK_DGRAM as u8 || x == 3))
+            && t.socks[slot].sock_type & 0xf == SOCK_STREAM as u8)
 }
 
 pub fn sock_is_open(pid: u32, fd: usize) -> bool {

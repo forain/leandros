@@ -10,6 +10,7 @@ extern "C" {
     fn getpid() -> i32;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn fsync(fd: i32) -> i32;
+    fn ftruncate(fd: i32, len: i64) -> i32;
     fn mremap(old: *mut u8, len: usize, new: usize, fl: i32, ...) -> *mut u8;
 }
 #[cfg(target_arch = "x86_64")]
@@ -26,9 +27,9 @@ const EPERM: i32 = 1;
 const EBADF: i32 = 9;
 const EFAULT: i32 = 14;
 const EBUSY: i32 = 16;
-const ADD_SEALS: i32 = 1033;
+pub const ADD_SEALS: i32 = 1033;
 const GET_SEALS: i32 = 1034;
-const WRITE: i32 = 8;
+pub const WRITE: i32 = 8;
 const FUTURE: i32 = 16;
 
 pub fn memfd(fill: &[u8]) -> i32 {
@@ -130,8 +131,212 @@ pub fn stores(o: &mut Out) {
         o.say(bad.is_empty(), &format!("kstore {name}"), "single", if bad.is_empty() { if prot == R { "EFAULT each time, memory as it was".into() } else { "all store".into() } } else { bad.join("; ") });
     }
     own_store(o, fro);
+    no_access(o, path);
     unsafe { for x in [sealed, plain, ro, f, fro] { close(x); } }
     let _ = std::fs::remove_file(path);
+}
+
+/// A call that reads memory without any access, with the page there and data in it.
+fn no_access(o: &mut Out, path: &str) {
+    extern "C" { fn utimensat(d: i32, p: *const std::ffi::c_char, t: *const u8, fl: i32) -> i32; }
+    let c = CString::new(path).unwrap();
+    let p = map(-1, RW, PRIVATE | 0x20).unwrap();
+    let set = || err(unsafe { utimensat(-100, c.as_ptr(), p, 0) } as i64);
+    unsafe { p.write_bytes(0, 2 * PG); }
+    let before = set();
+    assert!(unsafe { mprotect(p, 2 * PG, 0) } == 0, "mprotect: errno {}", errno());
+    let none = set();
+    assert!(unsafe { mprotect(p, 2 * PG, R) } == 0, "mprotect: errno {}", errno());
+    let after = set();
+    unsafe { munmap(p, 2 * PG); }
+    o.say((before, none, after) == (0, EFAULT, 0), "kstore utimensat from PROT_NONE", "single", format!("errno {none}, readable: {before} and {after}"));
+}
+
+pub const PARENT_SETTID: usize = 0x0010_0000;
+pub const CHILD_SETTID: usize = 0x0100_0000;
+const CHILD_CLEARTID: usize = 0x0020_0000;
+
+/// clone() of a child that ends at once: with a copy of the memory, or (`vm`) in the caller's own, as a thread is; the
+/// caller sleeps until it ended then. The child uses no stack. Its pid, or -errno.
+pub unsafe fn clone_exit(vm: bool, fl: usize, ptid: usize, ctid: usize) -> isize {
+    let fl = fl | 17 | if vm { 0x4100 } else { 0 };
+    let r: isize;
+    #[cfg(target_arch = "x86_64")]
+    std::arch::asm!("syscall", "test rax, rax", "jnz 2f", "mov eax, 60", "xor edi, edi", "syscall", "2:",
+        inlateout("rax") nr::CLONE as isize => r, inlateout("rdi") fl => _, in("rsi") 0usize, in("rdx") ptid, in("r10") ctid, in("r8") 0usize,
+        lateout("rcx") _, lateout("r11") _);
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("svc 0", "cbnz x0, 2f", "mov x8, #93", "svc 0", "2:",
+        inlateout("x8") nr::CLONE as usize => _, inlateout("x0") fl => r, in("x1") 0usize, in("x2") ptid, in("x3") 0usize, in("x4") ctid);
+    r
+}
+fn reap(c: isize) -> Result<(), String> {
+    if c <= 0 { return Err(format!("clone: errno {}", -c)); }
+    let mut st = -1;
+    let r = unsafe { waitpid(c as i32, &mut st, 0) };
+    if r as isize == c && st == 0 { Ok(()) } else { Err(format!("waitpid {r}, status {st:#x}")) }
+}
+
+/// The words that clone() stores the child's number into, and the one that the end of the child sets to 0. Linux says
+/// nothing if it cannot store: the child is made all the same.
+pub fn tid_words(o: &mut Out, dir: &str) {
+    let path = format!("{dir}/fpos-tid");
+    let f = opn(&path, O_RDWR | O_CREAT | O_TRUNC);
+    let init = vec![0xEEu8; 2 * PG];
+    write_all(f, &init);
+    let fro = opn(&path, O_RDONLY);
+    let file = || { let mut b = vec![0u8; 2 * PG]; assert!(unsafe { pread(f, b.as_mut_ptr(), 2 * PG, 0) } == 2 * PG as isize, "pread: errno {}", errno()); b };
+    let word = |p: *const u8| unsafe { (p as *const u32).read_volatile() };
+    for vm in [false, true] {
+        let how = if vm { "own memory" } else { "copy" };
+        for (what, fd, fl) in [("file mapped to read", f, SHARED), ("read-only file", fro, SHARED), ("read-only file, private", fro, PRIVATE)] {
+            for touched in [true, false] {
+                let p = map(fd, R, fl).unwrap();
+                if touched { unsafe { p.read_volatile(); p.add(PG).read_volatile(); } }
+                let mut bad = Vec::new();
+                for (w, bits) in [("ptid", PARENT_SETTID), ("ctid", CHILD_SETTID), ("ctid, cleared", CHILD_CLEARTID), ("all", PARENT_SETTID | CHILD_SETTID | CHILD_CLEARTID)] {
+                    if let Err(e) = reap(unsafe { clone_exit(vm, bits, p as usize + 8, p as usize + PG + 8) }) { bad.push(format!("{w}: {e}")); }
+                    if unsafe { std::slice::from_raw_parts(p, 2 * PG) } != &init[..] { bad.push(format!("{w}: MEMORY CHANGED")); }
+                    if file() != init { bad.push(format!("{w}: FILE CHANGED")); assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize); }
+                }
+                unsafe { munmap(p, 2 * PG); }
+                o.say(bad.is_empty(), &format!("tidwords {what}{}", if touched { "" } else { ", untouched" }), how, if bad.is_empty() { "file as it was".into() } else { bad.join("; ") });
+            }
+        }
+        // the last two bytes of the memory that may be written, and what lies behind it
+        for behind in ["nothing", "read-only file", "PROT_NONE"] {
+            let p = map(-1, RW, PRIVATE | 0x20).unwrap();
+            unsafe {
+                p.write_bytes(0xEE, 2 * PG);
+                let q = p.add(PG);
+                match behind {
+                    "nothing" => { munmap(q, PG); }
+                    "PROT_NONE" => assert!(mprotect(q, PG, 0) == 0, "mprotect: errno {}", errno()),
+                    _ => assert!(mmap(q, PG, R, SHARED | 0x10, fro, 0) == q, "mmap: errno {}", errno()),
+                }
+                let at = p as usize + PG - 2;
+                let mut bad = Vec::new();
+                for (w, bits) in [("ptid", PARENT_SETTID), ("ctid", CHILD_SETTID), ("ctid, cleared", CHILD_CLEARTID)] {
+                    if let Err(e) = reap(clone_exit(vm, bits, at, at)) { bad.push(format!("{w}: {e}")); }
+                    if std::slice::from_raw_parts(p, PG) != &init[..PG] { bad.push(format!("{w}: half of it stored")); p.write_bytes(0xEE, PG); }
+                    if file() != init { bad.push(format!("{w}: FILE CHANGED")); assert!(pwrite(f, init.as_ptr(), 2 * PG, 0) == 2 * PG as isize); }
+                }
+                munmap(p, 2 * PG);
+                o.say(bad.is_empty(), &format!("tidwords across the end, then {behind}"), how, if bad.is_empty() { "nothing stored".into() } else { bad.join("; ") });
+            }
+        }
+        // memory that may be written gets the number (and the 0, if the memory is shared with the child)
+        for what in ["anonymous", "file", "file, untouched", "file, written back"] {
+            let p = if what == "anonymous" { map(-1, RW, PRIVATE | 0x20) } else { map(f, RW, SHARED) }.unwrap();
+            let mut bad = Vec::new();
+            for clear in [false, true] {
+                let (a, b) = unsafe { (p.add(16), p.add(PG + 16)) };
+                if what != "file, untouched" { unsafe { (b as *mut u32).write_volatile(7); } }
+                if what == "file, written back" { assert!(unsafe { fsync(f) } == 0, "fsync: errno {}", errno()); }
+                let c = unsafe { clone_exit(vm, PARENT_SETTID | if clear { CHILD_CLEARTID } else { CHILD_SETTID }, a as usize, b as usize) };
+                if let Err(e) = reap(c) { bad.push(e); }
+                if word(a) != c as u32 { bad.push(format!("ptid {} for child {c}", word(a))); }
+                let want = if clear { 0 } else { c as u32 };
+                if vm && word(b) != want { bad.push(format!("ctid {} and not {want}", word(b))); }
+            }
+            unsafe { munmap(p, 2 * PG); }
+            assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
+            o.say(bad.is_empty(), &format!("tidwords writable, {what}"), how, if bad.is_empty() { "stored".into() } else { bad.join("; ") });
+        }
+        // a page behind the end of the file takes no number; the other word gets its own all the same
+        assert!(unsafe { ftruncate(f, PG as i64) } == 0, "ftruncate: errno {}", errno());
+        for (what, first) in [("parent's", true), ("child's", false)] {
+            let p = map(f, RW, SHARED).unwrap();
+            let (good, gone) = unsafe { (p.add(16), p.add(PG + 16)) };
+            let (a, b) = if first { (gone, good) } else { (good, gone) };
+            let c = unsafe { clone_exit(vm, PARENT_SETTID | CHILD_SETTID, a as usize, b as usize) };
+            let r = reap(c);
+            o.say(r.is_ok() && word(good) == c as u32, &format!("tidwords {what} word behind the end of the file"), how, format!("child {c}, the other word {}{}", word(good), r.err().map_or(String::new(), |e| format!(", {e}"))));
+            unsafe { munmap(p, 2 * PG); }
+        }
+        assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
+    }
+    // a child with a copy looks at the words itself: its number is there before it runs, and the parent's word only if the memory is shared
+    for (what, fd, fl) in [("anonymous", -1, PRIVATE | 0x20), ("anonymous, shared", -1, SHARED | 0x20), ("file, shared", f, SHARED), ("file, private", fro, PRIVATE)] {
+        for touched in [true, false] {
+            for (w, bits) in [("set", CHILD_SETTID), ("set and cleared", CHILD_SETTID | CHILD_CLEARTID), ("no ctid", 0)] {
+                let p = map(fd, RW, fl).unwrap();
+                let (a, b) = unsafe { (p.add(16) as *mut u32, p.add(PG + 16) as *mut u32) };
+                let old = if fd < 0 { 0 } else { 0xEEEE_EEEE };
+                if touched { unsafe { a.write_volatile(old); b.write_volatile(old); } }
+                let fl_ = (PARENT_SETTID | bits | 17) as i64;
+                let (rd, shared) = (|p: *mut u32| unsafe { p.read_volatile() }, fl & SHARED != 0);
+                // no memory is shared by the two, so the child may go on in this function
+                #[cfg(target_arch = "x86_64")]
+                let c = unsafe { syscall(nr::CLONE, fl_, 0usize, a, b, 0usize) };
+                #[cfg(target_arch = "aarch64")]
+                let c = unsafe { syscall(nr::CLONE, fl_, 0usize, a, 0usize, b) };
+                if c == 0 {
+                    let me = unsafe { syscall(SYS_GETTID) } as u32;
+                    let bad = (rd(b) != if bits == 0 { old } else { me }) as i32 | ((rd(a) != if shared { me } else { old }) as i32) << 1;
+                    unsafe { _exit(bad); }
+                }
+                let mut st = -1;
+                let r = if c > 0 { unsafe { waitpid(c as i32, &mut st, 0) } } else { -1 };
+                // the child was the only one with its memory, so nothing is cleared at its end
+                let want = if shared && bits != 0 { c as u32 } else { old };
+                let ok = r as i64 == c as i64 && st == 0 && rd(a) == c as u32 && rd(b) == want;
+                o.say(ok, &format!("tidwords child's own words, {what}{}, {w}", if touched { "" } else { ", untouched" }), "copy",
+                      format!("child {c}, status {st:#x} (0x100: its ctid is wrong, 0x200: its ptid), afterwards ptid {} ctid {:#x}, right is {want:#x}", rd(a), rd(b)));
+                unsafe { munmap(p, 2 * PG); }
+                assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
+            }
+        }
+    }
+    unsafe { close(f); close(fro); }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The page with the words changes under clone(): taken away, a file that may only be read, writable again. The file must
+/// stay as it is, and so must the page behind, which is new each time and may get the frame of the one that went.
+pub fn tid_race(o: &mut Out, dir: &str) {
+    let path = format!("{dir}/fpos-tidrace");
+    let f = opn(&path, O_RDWR | O_CREAT | O_TRUNC);
+    let init = vec![0xEEu8; PG];
+    write_all(f, &init);
+    let fro = opn(&path, O_RDONLY);
+    for vm in [false, true] {
+        let p = map(-1, RW, PRIVATE | 0x20).unwrap() as usize; // the words are in the first page
+        let (stop, turns, other) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let (mut n, mut e) = (0, None);
+        std::thread::scope(|s| {
+            s.spawn(|| while stop.load(SeqCst) == 0 {
+                let p = p as *mut u8;
+                unsafe {
+                    munmap(p, PG);
+                    // a new page, which may get the frame of the words
+                    let q = p.add(PG);
+                    assert!(mmap(q, PG, RW, PRIVATE | 0x20 | 0x10, -1, 0) == q, "mmap: errno {}", errno());
+                    q.write_bytes(0xA5, PG);
+                    if turns.load(SeqCst) % 2 == 0 { assert!(mmap(p, PG, R, SHARED | 0x10, fro, 0) == p, "mmap: errno {}", errno()); p.read_volatile(); }
+                    for _ in 0..200 { std::hint::spin_loop(); }
+                    if std::slice::from_raw_parts(q, PG).iter().any(|&b| b != 0xA5) { other.fetch_add(1, SeqCst); }
+                    assert!(mmap(p, PG, RW, PRIVATE | 0x20 | 0x10, -1, 0) == p, "mmap: errno {}", errno());
+                    p.write_volatile(1);
+                }
+                turns.fetch_add(1, SeqCst);
+            });
+            for i in Rounds::new(if vm { 3000 } else { 1000 }) {
+                n = i;
+                if let Err(x) = reap(unsafe { clone_exit(vm, PARENT_SETTID | CHILD_SETTID | CHILD_CLEARTID, p + 64, p + 128) }) { e = Some(x); break; }
+            }
+            stop.store(1, SeqCst);
+        });
+        let mut b = vec![0u8; PG];
+        assert!(unsafe { pread(f, b.as_mut_ptr(), PG, 0) } == PG as isize);
+        let (t, x) = (turns.load(SeqCst), other.load(SeqCst));
+        o.say(b == init && x == 0 && e.is_none(), "tidwords page changes meanwhile", if vm { "own memory" } else { "copy" },
+              format!("{n} children, {t} changes: file {}, {x} other pages changed{}", if b == init { "as it was" } else { "CHANGED" }, e.map_or(String::new(), |e| format!(", {e}"))));
+        assert!(unsafe { pwrite(f, init.as_ptr(), PG, 0) } == PG as isize);
+        unsafe { munmap(p as *mut u8, 2 * PG); }
+    }
+    unsafe { close(f); close(fro); }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// The program's own store into memory it may only read is a SIGSEGV, also when a fork shares the page.

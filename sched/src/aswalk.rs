@@ -33,6 +33,7 @@
 //!    of the copy restarts it, or comes after a mark taken before the copy), or the parent was itself such a child
 //!    and has been treated: the copy is right.
 
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use crate::runqueue;
 use crate::task::Pid;
@@ -72,6 +73,16 @@ impl ForkMark {
     #[inline]
     pub fn take(parent: &mm::vmm::AddressSpace) -> ForkMark {
         crate::ksync::must_finish_begin();
+        let epoch = Self::begin(parent);
+        // `gen` first: a walk that begins between the two loads raises `active` before `gen`, so it is
+        // seen either as walking now or as a newer generation later.
+        let gen = [GATES[0].gen.load(SeqCst), GATES[1].gen.load(SeqCst)];
+        let walking = [GATES[0].active.load(SeqCst) != 0, GATES[1].active.load(SeqCst) != 0];
+        ForkMark { gen, walking, epoch }
+    }
+    /// Count a fork that copied `a` (or into it) as under way, and tell [`maywrite`] if it asks for a mapping that is there.
+    #[inline]
+    fn begin(a: &mm::vmm::AddressSpace) -> u64 {
         let epoch = loop {
             let e = EPOCH.load(SeqCst);
             UNDER_WAY[e as usize & 1].fetch_add(1, SeqCst);
@@ -80,12 +91,24 @@ impl ForkMark {
         };
         FORKS.fetch_add(1, SeqCst); // after UNDER_WAY: whoever has not counted this one yet sees it there
         let (key, vmo) = (ASKED[0].load(SeqCst), ASKED[1].load(SeqCst));
-        if (key != 0 || vmo != 0) && parent.maps_maywrite(key, vmo) { COPIED.store(true, SeqCst); }
-        // `gen` first: a walk that begins between the two loads raises `active` before `gen`, so it is
-        // seen either as walking now or as a newer generation later.
-        let gen = [GATES[0].gen.load(SeqCst), GATES[1].gen.load(SeqCst)];
-        let walking = [GATES[0].active.load(SeqCst) != 0, GATES[1].active.load(SeqCst) != 0];
-        ForkMark { gen, walking, epoch }
+        if (key != 0 || vmo != 0) && a.maps_maywrite(key, vmo) { COPIED.store(true, SeqCst); }
+        epoch
+    }
+    /// Run `f`, which may wait for a user's filesystem server, without letting [`maywrite`] wait for this fork: it finds
+    /// `child` in [`PAUSED`] meanwhile. `f` leaves `child` alone. The other walks are not concerned: see `missed`.
+    pub fn paused(&mut self, child: &Arc<mm::vmm::AddressSpace>, f: impl FnOnce()) {
+        let listed = {
+            let mut l = PAUSED.lock();
+            l.try_reserve(1).is_ok() && { l.push(child.clone()); true }
+        };
+        // No memory for the list: then this fork is waited for, for as long as `maywrite` does that.
+        if !listed { return f(); }
+        UNDER_WAY[self.epoch as usize & 1].fetch_sub(1, SeqCst);
+        f();
+        // Counted again before the child leaves the list, so there is no moment without either.
+        self.epoch = Self::begin(child);
+        let mut l = PAUSED.lock();
+        if let Some(i) = l.iter().position(|a| Arc::ptr_eq(a, child)) { l.swap_remove(i); }
     }
     /// Could a walk of `k` have missed the child? Ask with RUN_QUEUE held, in the hold that enqueues it.
     #[inline]
@@ -122,19 +145,42 @@ impl Drop for ForkMark {
     }
 }
 
+/// The children of forks that wait in [`ForkMark::paused`].
+static PAUSED: crate::ksync::KMutex<Vec<Arc<mm::vmm::AddressSpace>>> = crate::ksync::KMutex::new(Vec::new());
+
+/// How long [`maywrite`] waits for forks. They take microseconds; more only on a machine that is short of CPUs.
+const FORK_WAIT_NS: u64 = 1_000_000_000;
+
 /// Has any process a shared mapping of the file `key` / `vmo` that may be written (`AddressSpace::maps_maywrite`)? The
 /// caller keeps new ones from being mapped, and is the only one that asks; same locking rules as [`for_each`].
 ///
 /// Then only a fork can make one. One that began before the epoch changed is waited for: its child is in the list of the
-/// walk. A later one sees what is asked and tells when the parent has such a mapping. If the walk meets a parent after it
+/// walk. One that has to bring in a page for the child's number may take for ever, if the page's filesystem has a server
+/// that does not answer; it is not waited for, its child is looked at in [`PAUSED`]. The wait ends after [`FORK_WAIT_NS`]
+/// at the latest, and for a killed caller, with "yes": there may be one.
+///
+/// A later fork sees what is asked and tells when the parent has such a mapping. If the walk meets a parent after it
 /// dropped its mapping, the fork that copied it came before that (both hold the parent's `busy`) and has told.
 pub fn maywrite(key: u64, vmo: u64) -> bool {
+    let end = crate::monotonic_ns().saturating_add(FORK_WAIT_NS);
+    let gone = |i: usize| loop {
+        if UNDER_WAY[i].load(SeqCst) == 0 { break true; }
+        if crate::monotonic_ns() >= end || crate::signal::fatal_signal_pending() { break false; }
+        crate::yield_now("fork");
+    };
+    // The forks of the epoch before this one, if the last caller gave up waiting for them: the next epoch counts in their place.
+    if !gone(EPOCH.load(SeqCst) as usize + 1 & 1) { return true; }
     COPIED.store(false, SeqCst);
     ASKED[0].store(key, SeqCst);
     ASKED[1].store(vmo, SeqCst);
     let old = EPOCH.fetch_add(1, SeqCst) as usize & 1;
-    while UNDER_WAY[old].load(SeqCst) != 0 { crate::yield_now("fork"); }
-    let found = visit_all(&mut |a| a.maps_maywrite(key, vmo) as usize) != 0;
+    if !gone(old) {
+        ASKED[0].store(0, SeqCst);
+        ASKED[1].store(0, SeqCst);
+        return true;
+    }
+    let found = visit_all(&mut |a| a.maps_maywrite(key, vmo) as usize) != 0
+        || PAUSED.lock().iter().any(|a| a.maps_maywrite(key, vmo));
     ASKED[0].store(0, SeqCst);
     ASKED[1].store(0, SeqCst);
     found || COPIED.load(SeqCst)

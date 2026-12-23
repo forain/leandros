@@ -1,4 +1,4 @@
-//! `FatRw`: a FAT12/16/32 or exFAT volume mounted read-write (kernel build only, `fat.rw=1`; design
+//! `FatRw`: a FAT12/16/32 or exFAT volume mounted read-write (`fat.rw=1`, built in or as the module; design
 //! orch/designs/fat-exfat-write.md). The file system itself, its order of writes included, is `fat_core::rw::RwFs`; this file
 //! gives it the block device, the locks and the `fscore` traits. The mount's policy is `Back`: a write allocates its clusters
 //! at once and leaves the data in the page cache, `writepages` brings it to the device.
@@ -14,14 +14,12 @@
 //! An inode that is open has a user in `RwFs`. After the last close it keeps one as long as a mapping or dirty pages need it
 //! (`St::held`, looked at by every flusher period), because an inode without users can be forgotten.
 use alloc::collections::BTreeSet;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat_core::entry::ATTR_RO;
 use fat_core::rw::{Config, Event, RwFs, Seg, Show, Stat, ROOT};
 use fat_core::{BlockDev, BlockDevMut, Error};
-use fscore::serve::Serve;
 use fscore::{
     sa, Attr, Cx, DirKind, DirSink, DirtyPage, Entry, Errno, Fh, FsContext, FsFeatures, FsInfo, Gen, Ino, Lookup, NewNode, OpenFlags, RenameFlags,
     SetAttr, StatFs, WritePolicy, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY, ENXIO,
@@ -90,7 +88,7 @@ pub(crate) struct FatRw {
     gen: AtomicU64,
     /// Writing has stopped (logged).
     dead: AtomicBool,
-    serve: spin::Once<Weak<Serve>>,
+    serve: spin::Once<kenv::ServeLink>,
 }
 
 /// The reserve for allocations under `tx`: 16 blocks of 32 KiB; a hold starts with half of it, a quarter in larger chunks.
@@ -137,7 +135,7 @@ pub fn get_tree_rw(dev: usize, ctx: &FsContext, exfat: bool) -> Result<Arc<dyn f
     bounce.try_reserve_exact(BOUNCE).map_err(|_| ENOMEM)?;
     bounce.resize(BOUNCE, 0);
     let blk = Arc::new(Blk::new(dev, ss, bytes, crate::CACHE_BYTES)?);
-    let rd = RwDev(Arc::new(RwDevIn { blk, owner: kenv::fence_owned(dev) }));
+    let rd = RwDev(Arc::new(RwDevIn { blk, owner: kenv::fence_owned(dev)? }));
     let cfg = Config {
         time_offset: o.time_offset,
         show: match o.shortname {
@@ -168,9 +166,9 @@ pub fn get_tree_rw(dev: usize, ctx: &FsContext, exfat: bool) -> Result<Arc<dyn f
         ncl: fs.cluster_count() as u64,
         ss: ss as usize,
         dev: rd,
-        io: core::array::from_fn(|_| kenv::KMutex::new(())),
-        wb: kenv::KMutex::new(bounce),
-        tx: kenv::KMutex::new(Some(St { fs, held: BTreeSet::new() })),
+        io: core::array::from_fn(|_| kenv::kmutex(())),
+        wb: kenv::kmutex(bounce),
+        tx: kenv::kmutex(Some(St { fs, held: BTreeSet::new() })),
         pool,
         gen: AtomicU64::new(0),
         dead: AtomicBool::new(false),
@@ -252,8 +250,8 @@ impl FatRw {
         }
     }
 
-    fn serve(&self) -> Option<Arc<Serve>> {
-        self.serve.get()?.upgrade()
+    fn serve(&self) -> Option<kenv::ServeRef> {
+        kenv::serve_up(self.serve.get()?)
     }
     fn key(&self, ino: u64) -> Option<u64> {
         fscore::fast::key_of(fscore::SbId(self.serve()?.sb_id()?), ino)
@@ -353,8 +351,8 @@ impl FatRw {
             r => r.map_err(wb_errno),
         }
     }
-    /// Fill the whole gap, so that the file's size can be stored. `killable`: a fatal signal of the caller ends it (EINTR).
-    fn settle(&self, ino: u64, killable: bool) -> R<()> {
+    /// Fill the whole gap, so that the file's size can be stored. EINTR as soon as `killed` says so.
+    fn settle(&self, ino: u64, killed: &dyn Fn() -> bool) -> R<()> {
         loop {
             {
                 let _wb = self.wb.lock();
@@ -362,7 +360,7 @@ impl FatRw {
                     return Ok(());
                 }
             }
-            if killable && kenv::killed() {
+            if killed() {
                 return Err(Errno(4)); // EINTR
             }
         }
@@ -431,8 +429,9 @@ impl FatRw {
         }
     }
 
-    /// The changes of the whole volume.
-    fn sync(&self, wait: bool) -> R<()> {
+    /// The changes of the whole volume. Ended by `killed` while a gap is filled, it has committed nothing: the volume on the device
+    /// is as the last commit left it, and the gap goes on being filled by the flusher or the next sync.
+    fn sync(&self, wait: bool, killed: &dyn Fn() -> bool) -> R<()> {
         {
             let _wb = self.wb.lock();
             self.with(false, |st| {
@@ -444,8 +443,7 @@ impl FatRw {
         if !self.exfat {
             let mut at = 0;
             while let Some(i) = self.with(false, |st| Ok(st.fs.next_gap(at, wait)))?.map_err(errno)? {
-                // not for a kill to end: the mount's last sync may run in a process that is being killed
-                self.settle(i, false)?;
+                self.settle(i, killed)?;
                 at = i;
             }
         }
@@ -552,10 +550,14 @@ impl fscore::SuperOps for FatRw {
         Ok(StatFs { magic, bsize: bs, blocks: self.ncl, bfree: free, bavail: free, files: 0, ffree: 0, namelen: 1530, frsize: bs, flags: 0 })
     }
     fn sync_fs(&self, wait: bool) -> R<()> {
-        self.sync(wait)
+        // not for a kill to end: the mount's last sync may run in a process that is being killed
+        self.sync(wait, &|| false)
+    }
+    fn sync_fs_killable(&self, killed: &dyn Fn() -> bool) -> R<()> {
+        self.sync(true, killed)
     }
     fn finish(&self) -> R<()> {
-        self.sync(true)?;
+        self.sync(true, &|| false)?;
         self.with(false, |st| st.fs.mark_clean(false))?.map_err(wb_errno)
     }
     fn shutdown(&self) {
@@ -567,8 +569,13 @@ impl fscore::SuperOps for FatRw {
         }
         self.stat(ino.0)
     }
-    fn bind_serve(&self, serve: Weak<dyn Any + Send + Sync>) {
-        if let Some(sv) = serve.upgrade().and_then(|a| a.downcast::<Serve>().ok()) {
+    #[cfg(not(feature = "kernel"))]
+    fn bind_kernel_serve(&self, sb: usize) {
+        self.serve.call_once(|| sb);
+    }
+    #[cfg(feature = "kernel")]
+    fn bind_serve(&self, serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {
+        if let Some(sv) = serve.upgrade().and_then(|a| a.downcast::<fscore::serve::Serve>().ok()) {
             self.serve.call_once(|| Arc::downgrade(&sv));
         }
     }
@@ -726,7 +733,7 @@ impl fscore::FileOps for FatRw {
     }
     fn fsync(&self, ino: Ino, _: Fh, _: bool) -> R<()> {
         if !self.exfat {
-            self.settle(ino.0, true)?;
+            self.settle(ino.0, &kenv::killed)?;
         }
         self.with(false, |st| st.fs.commit(true))?.map_err(wb_errno)
     }

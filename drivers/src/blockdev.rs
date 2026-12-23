@@ -65,9 +65,10 @@ pub trait BlockDevice: Send + Sync {
     /// through `read_sectors`/`write_sectors` instead). `Some(Err)` is a real failure; the pages
     /// may still be a DMA target then, so the caller must not release them.
     fn rw_pages(&self, _write: bool, _lba: u64, _pages: &[u64]) -> Option<Result<(), BlkErr>> { None }
-    /// Count of resets that confirmed the controller stopped (CC.EN = 0, RDY clear). A zero-copy
-    /// request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the value read
-    /// before it was submitted. Devices without such a reset never advance it (pages stay pinned).
+    /// Count of confirmed stops of the controller's DMA (a reset that took effect, bus mastering turned
+    /// off). A zero-copy request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the
+    /// value read after the failure: a stop before that was before the command's last submission and says
+    /// nothing about it. Devices without such a count never advance it (pages stay pinned).
     fn dma_epoch(&self) -> u64 { 0 }
     /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
     /// without data). **Contract:** when this returns `Ok`, every write that
@@ -101,6 +102,15 @@ pub trait BlockDevice: Send + Sync {
         if flags & WRITE_FUA != 0 && volatile && !self.supports_fua() { self.flush()?; }
         Ok(())
     }
+    /// Tell the device that `nsect` sectors from `lba` hold nothing of value (Linux `REQ_OP_DISCARD`: NVMe
+    /// Deallocate). What they read as afterwards is the device's choice. `Unsupported`: it cannot, nothing happened.
+    fn discard(&self, _lba: u64, _nsect: u32) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
+    /// What the device announces about [`Self::discard`]; `None`: it has none, or does not say enough to use it. The
+    /// block layer calls `discard` only with whole granules and at most `max` sectors.
+    fn discard_limits(&self) -> Option<DiscardLimits> { None }
+    /// Its requests end as requests of other entries (a loop device). Those pass the suspend gate and are flushed themselves; a
+    /// request that waited there while it is counted here would never let the count fall.
+    fn stacked(&self) -> bool { false }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass
@@ -112,13 +122,60 @@ pub trait BlockDevice: Send + Sync {
     /// it and its partitions before it reaches the driver; the VFS answers
     /// EROFS and `mount` refuses a read-write mount.
     fn read_only(&self) -> bool { false }
+    /// SCSI START STOP UNIT: `op` 0 stops the drive, 1 starts it, 2 ejects the medium, 3 loads it; the write cache is
+    /// flushed before 0 and 2. `None`: not a drive with that command. `Some(Ok(true))`: the medium has left.
+    fn start_stop(&self, _op: u8) -> Option<Result<bool, BlkErr>> { None }
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
+    /// See [`DiskDesc::special`]. Its partition table is not read either.
+    fn special(&self) -> bool { false }
+    /// The logical sector size to report (partition tables count in it): 512 for the SD card, whose driver takes 4096-byte
+    /// blocks.
+    fn logical_sector_size(&self) -> u32 { self.sector_size() }
     /// Directory below `/sys/devices` of the device the disk is on (`platform/usb1/1-3/1-3:1.0`); empty when it has none.
     /// Must not change.
     fn sys_parent(&self) -> &str { "" }
     /// Vendor and model as the device names itself; empty when unknown.
     fn product(&self) -> (&str, &str) { ("", "") }
+}
+
+/// How the registry holds a device: one that stays until the machine stops, or one that can be unplugged and is freed
+/// when its entry is retired and the last request on it has returned.
+pub enum DevRef<'a> { Fixed(&'a dyn BlockDevice), Plugged(alloc::sync::Arc<dyn BlockDevice>) }
+
+impl Clone for DevRef<'_> {
+    fn clone(&self) -> Self {
+        match self { DevRef::Fixed(d) => DevRef::Fixed(*d), DevRef::Plugged(d) => DevRef::Plugged(d.clone()) }
+    }
+}
+impl<'a> core::ops::Deref for DevRef<'a> {
+    type Target = dyn BlockDevice + 'a;
+    fn deref(&self) -> &Self::Target { match self { DevRef::Fixed(d) => *d, DevRef::Plugged(d) => &**d } }
+}
+impl<'a, D: BlockDevice + 'a> From<&'a D> for DevRef<'a> { fn from(d: &'a D) -> Self { DevRef::Fixed(d) } }
+
+/// What a retired entry has in place of its device.
+pub struct NoDisk;
+impl BlockDevice for NoDisk {
+    fn sector_size(&self) -> u32 { 512 }
+    fn capacity_sectors(&self) -> u64 { 0 }
+    fn read_sectors(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn flush(&self) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn removable(&self) -> bool { true }
+    fn name_class(&self) -> &'static str { "" }
+    fn read_only(&self) -> bool { true }
+}
+
+/// Discard geometry of a device, in its logical sectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscardLimits {
+    /// Smallest unit the device can discard; at least 1.
+    pub granularity: u32,
+    /// First sector of the first whole unit.
+    pub alignment: u32,
+    /// Most sectors in one command.
+    pub max: u32,
 }
 
 /// `write_sectors_flags`: this write's own data is durable on completion.
@@ -194,6 +251,48 @@ pub enum BlkErr {
     /// A zero-copy request timed out with no completion and the controller was not confirmed
     /// disabled since: the device may still DMA into the caller's pages (`BlockDevice::dma_epoch`).
     Hung,
+}
+
+/// What START STOP UNIT asks for (`BlockDevice::start_stop`'s `op`). `None` with a power condition (byte 4, bits 4-7): the
+/// drive ignores START and LOEJ then, and no driver here sets power conditions.
+pub fn start_stop_op(cdb: &[u8; 6]) -> Option<u8> {
+    (cdb[0] == 0x1B && cdb[4] & 0xF0 == 0).then_some(cdb[4] & 3)
+}
+
+/// Which disks are being mounted from and which are being ejected or stopped: never both. A disk is named by its index.
+/// `Err`: refused (EBUSY), also when the table is full.
+pub struct Claims([Option<(usize, Claim)>; 32]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim { Mounts(u32), Ejecting }
+
+impl Claims {
+    pub const fn new() -> Claims { Claims([None; 32]) }
+    fn slot(&mut self, disk: usize) -> Option<&mut Option<(usize, Claim)>> {
+        let i = self.0.iter().position(|e| e.is_some_and(|e| e.0 == disk)).or_else(|| self.0.iter().position(|e| e.is_none()))?;
+        self.0.get_mut(i)
+    }
+    /// A mount of `disk` or of a partition of it begins; several may run at once.
+    pub fn mount(&mut self, disk: usize) -> Result<(), ()> {
+        let s = self.slot(disk).ok_or(())?;
+        *s = match *s {
+            None => Some((disk, Claim::Mounts(1))),
+            Some((_, Claim::Mounts(n))) => Some((disk, Claim::Mounts(n + 1))),
+            Some((_, Claim::Ejecting)) => return Err(()),
+        };
+        Ok(())
+    }
+    pub fn eject(&mut self, disk: usize) -> Result<(), ()> {
+        let s = self.slot(disk).ok_or(())?;
+        if s.is_some() { return Err(()); }
+        *s = Some((disk, Claim::Ejecting));
+        Ok(())
+    }
+    /// The end of a successful `mount` or `eject`.
+    pub fn done(&mut self, disk: usize) {
+        for e in self.0.iter_mut().filter(|e| e.is_some_and(|e| e.0 == disk)) {
+            *e = match *e { Some((_, Claim::Mounts(n))) if n > 1 => Some((disk, Claim::Mounts(n - 1))), _ => None };
+        }
+    }
 }
 
 /// Index of a registry entry in slot `slot` of a table of `N` slots, `old` being the index of the
@@ -334,6 +433,50 @@ pub fn is_f2fs_block0(block0: &[u8]) -> bool {
             == F2FS_MAGIC
 }
 
+/// The UUID of a file system, as `UUID=` in /etc/fstab spells it (`blkid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsUuid {
+    /// f2fs, XFS: 32 hex digits with dashes.
+    Full([u8; 16]),
+    /// FAT, exFAT: the volume serial number, `XXXX-XXXX`.
+    Serial(u32),
+}
+
+impl FsUuid {
+    /// Is `id` this UUID? The case of the digits does not matter, their number and the dashes do.
+    pub fn matches(&self, id: &str) -> bool {
+        // (value of each byte in the order they are written, positions of the dashes)
+        let serial;
+        let (bytes, dashes): (&[u8], &[usize]) = match self {
+            FsUuid::Full(b) => (b, &[8, 13, 18, 23]),
+            FsUuid::Serial(n) => { serial = n.to_be_bytes(); (&serial, &[4]) }
+        };
+        let id = id.as_bytes();
+        if id.len() != bytes.len() * 2 + dashes.len() { return false; }
+        let mut digits = bytes.iter().flat_map(|b| [b >> 4, b & 15]);
+        id.iter().enumerate().all(|(i, &c)| if dashes.contains(&i) { c == b'-' }
+            else { digits.next().map(u32::from) == (c as char).to_digit(16) })
+    }
+}
+
+/// The UUID of the file system whose first 4096 bytes are `head`; None: not f2fs, XFS, FAT or exFAT, or it has none.
+pub fn fs_uuid(head: &[u8]) -> Option<FsUuid> {
+    if head.len() < 4096 { return None; }
+    let full = |at: usize| {
+        let b: [u8; 16] = head[at..at + 16].try_into().unwrap();
+        if b == [0; 16] { None } else { Some(FsUuid::Full(b)) }
+    };
+    let serial = |at: usize| Some(FsUuid::Serial(u32::from_le_bytes(head[at..at + 4].try_into().unwrap())));
+    if &head[..4] == b"XFSB" { return full(32); }
+    if is_f2fs_block0(head) { return full(F2FS_SB_OFFSET + 108); }
+    if head[510..512] != [0x55, 0xaa] { return None; }
+    if &head[3..11] == b"EXFAT   " { return serial(100); }
+    // The extended boot signature says that the serial number is there. FAT32 first: its field is further on.
+    if &head[82..90] == b"FAT32   " && head[66] == 0x29 { return serial(67); }
+    if &head[54..57] == b"FAT" && head[38] == 0x29 { return serial(39); }
+    None
+}
+
 /// The value of the last `root=` token on a kernel command line.
 pub fn parse_root_arg(cmdline: &str) -> Option<&str> {
     cmdline.split_ascii_whitespace()
@@ -377,6 +520,35 @@ pub fn pick_unique(matches: impl Iterator<Item = usize>) -> Result<usize, RootEr
 #[cfg(test)]
 mod root_tests {
     use super::*;
+
+    #[test]
+    fn uuids() {
+        let id: [u8; 16] = core::array::from_fn(|i| 0xf0 + i as u8);
+        let text = "f0f1f2f3-f4f5-F6F7-f8f9-fafbfcfdfeff";
+        let mut h = [0u8; 4096];
+        assert_eq!(fs_uuid(&h), None);
+        h[..4].copy_from_slice(b"XFSB");
+        assert_eq!(fs_uuid(&h), None); // no UUID
+        h[32..48].copy_from_slice(&id);
+        let u = fs_uuid(&h).unwrap();
+        assert!(u.matches(text) && !u.matches("") && !u.matches(&text[1..]) && !u.matches(&text.replace('-', "0")));
+        assert!(!u.matches("f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfefe") && !u.matches("f0f1f2f3f-4f5-f6f7-f8f9-fafbfcfdfeff"));
+        let mut h = [0u8; 4096];
+        h[F2FS_SB_OFFSET..F2FS_SB_OFFSET + 4].copy_from_slice(&F2FS_MAGIC.to_le_bytes());
+        h[F2FS_SB_OFFSET + 108..F2FS_SB_OFFSET + 124].copy_from_slice(&id);
+        assert!(fs_uuid(&h).unwrap().matches(text));
+        // FAT: the serial number is little endian on the disk.
+        for (name, at, sig, n) in [(&b"FAT32   "[..], 82, 66, 67), (b"FAT16   ", 54, 38, 39)] {
+            let mut h = [0u8; 4096];
+            h[at..at + 8].copy_from_slice(name);
+            h[n..n + 4].copy_from_slice(&[0xcd, 0xab, 0x34, 0x12]);
+            h[510..512].copy_from_slice(&[0x55, 0xaa]);
+            assert_eq!(fs_uuid(&h), None);
+            h[sig] = 0x29;
+            assert!(fs_uuid(&h).unwrap().matches("1234-abCD") && !fs_uuid(&h).unwrap().matches("1234abcd0"));
+        }
+        assert_eq!(fs_uuid(&h[..512]), None);
+    }
 
     #[test]
     fn forms() {

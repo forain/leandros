@@ -214,8 +214,8 @@ unsafe fn early_quiesce_one(pci: &PciDevice) {
 /// BIOS handoff, halt, HCRST on the controller mapped at `base`. Returns
 /// what was done (for the log line).
 unsafe fn early_halt_reset(base: usize, len: usize) -> &'static str {
-    let r = |off: usize| core::ptr::read_volatile((base + off) as *const u32);
-    let w = |off: usize, v: u32| core::ptr::write_volatile((base + off) as *mut u32, v);
+    let r = |off: usize| mmio_r32(base + off);
+    let w = |off: usize, v: u32| mmio_w32(base + off, v);
     let cap = r(0);
     if cap == 0xFFFF_FFFF { return "no response (all-ones), bus mastering off"; }
     let op = (cap & 0xFF) as usize;

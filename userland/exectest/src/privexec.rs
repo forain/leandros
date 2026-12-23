@@ -402,7 +402,7 @@ unsafe fn test_dup2_race() -> c_int {
     (!a) as c_int + (!b) as c_int
 }
 
-// ── h. set-ID and a shared filesystem context ────────────────────────────────
+// ── i. set-ID and a shared filesystem context ────────────────────────────────
 
 #[cfg(target_arch = "x86_64")]
 const NR_CLONE: c_long = 56;

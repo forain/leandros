@@ -277,8 +277,16 @@ const SYS_FTRUNCATE: usize = 77;
 /// test powers the machine off. MODE: `new` (fallocate + fsync of a new file), `inplace` (a checkpoint
 /// holds the reservation, then one write into it + fsync), `punch` (a checkpoint holds it, then a
 /// punched hole + truncate + fsync), `orphan` (reservation + one write + fsync, unlinked while open,
-/// checkpoint).
+/// checkpoint), `multi` (several files, several fsyncs each, see `rsvcut_multi`), `full` (names
+/// restored on a volume over-full with reservations, see `rsvcut_full`).
 pub unsafe fn rsvcut(dir: &[u8], mode: &[u8]) -> i32 {
+    if mode == b"multi" || mode == b"full" {
+        let r = if mode == b"multi" { rsvcut_multi(dir) } else { rsvcut_full(dir) };
+        if r != 0 { return r; }
+        out(b"SYNCED\n");
+        let ts = [60i64, 0i64];
+        loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
+    }
     let mut pb = [0u8; 256];
     let mut nb = [0u8; 32];
     nb[..3].copy_from_slice(b"rc-");
@@ -329,4 +337,75 @@ pub unsafe fn rsvcut(dir: &[u8], mode: &[u8]) -> i32 {
     out(done);
     let ts = [60i64, 0i64];
     loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
+}
+
+unsafe fn resv(fd: i32, blocks: usize) -> bool {
+    leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, 0, 0, blocks * 4096) == 0
+}
+unsafe fn fsynced(fd: i32) -> bool { leandros_libc::syscall::syscall1(SYS_FSYNC, fd as usize) == 0 }
+
+/// One replay with several records of several inodes, all with reservations: six files, each
+/// fallocate + fsync, a write into it + fsync, a punched hole + fsync (45 of 64 blocks stay reserved).
+/// The even ones are in the checkpoint already, the odd ones come with their names.
+unsafe fn rsvcut_multi(dir: &[u8]) -> i32 {
+    let mut pb = [0u8; 256];
+    let buf = [0x6du8; 4096];
+    let mut fds = [-1i32; 6];
+    for round in 0..2 {
+        for i in (round..6).step_by(2) {
+            fds[i] = open(path(&mut pb, dir, b"rcm-", Some(i as u64)), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fds[i] < 0 { out(b"FAIL rsvcut multi open\n"); return 1; }
+        }
+        if round == 0 { leandros_libc::syscall::syscall0(SYS_SYNC); }
+    }
+    for &fd in &fds { if !resv(fd, 64) || !fsynced(fd) { out(b"FAIL rsvcut multi fallocate\n"); return 1; } }
+    for &fd in &fds {
+        for b in 0..3 { if pwrite_all(fd, &buf, b * 9 * 4096) != 4096 { out(b"FAIL rsvcut multi write\n"); return 1; } }
+        if !fsynced(fd) { out(b"FAIL rsvcut multi fsync\n"); return 1; }
+    }
+    for &fd in &fds {
+        // FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+        if leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, 3, 32 * 4096, 16 * 4096) != 0 || !fsynced(fd) {
+            out(b"FAIL rsvcut multi punch\n"); return 1;
+        }
+    }
+    0
+}
+
+/// A name must come back although the replay leaves no free space. The checkpoint holds file A with
+/// 60 % of the free blocks reserved; A is then unlinked and B takes 60 % and is fsynced, so the replay
+/// has both. New files in directories of 176 to 186 names follow, one fsync each: for at least one of
+/// them the directory is at the end of its inline entries and the restored name needs new blocks.
+unsafe fn rsvcut_full(dir: &[u8]) -> i32 {
+    let mut db = [0u8; 256];
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    let (mut pb, mut sb) = ([0u8; 256], [0u8; 256]);
+    for d in 176..=186u64 {
+        let sub = path(&mut sb, dir, b"rcf-d", Some(d));
+        if mkdir(sub, 0o755) != 0 { out(b"FAIL rsvcut full mkdir\n"); return 1; }
+        let n = (0..256).take_while(|&i| *sub.add(i) != 0).count();
+        for f in 0..d {
+            let fd = open(path(&mut pb, core::slice::from_raw_parts(sub, n), b"f", Some(f)), O_CREAT | O_RDWR, 0o644);
+            if fd < 0 { out(b"FAIL rsvcut full fill\n"); return 1; }
+            close(fd);
+        }
+    }
+    let free = match crate::statfs_bfree(db.as_ptr()) { Some(v) => v as usize, None => { out(b"FAIL rsvcut full statfs\n"); return 1; } };
+    let want = free / 10 * 6;
+    let a = path(&mut pb, dir, b"rcf-a", None);
+    let fd = open(a, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 || !resv(fd, want) { out(b"FAIL rsvcut full reserve a\n"); return 1; }
+    close(fd);
+    leandros_libc::syscall::syscall0(SYS_SYNC);
+    if unlink(a) != 0 { out(b"FAIL rsvcut full unlink\n"); return 1; }
+    let fd = open(path(&mut pb, dir, b"rcf-b", None), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 || !resv(fd, want) || !fsynced(fd) { out(b"FAIL rsvcut full reserve b\n"); return 1; }
+    for d in 176..=186u64 {
+        let sub = path(&mut sb, dir, b"rcf-d", Some(d));
+        let n = (0..256).take_while(|&i| *sub.add(i) != 0).count();
+        let fd = open(path(&mut pb, core::slice::from_raw_parts(sub, n), b"new", None), O_CREAT | O_RDWR, 0o644);
+        if fd < 0 || !fsynced(fd) { out(b"FAIL rsvcut full new file\n"); return 1; }
+        close(fd);
+    }
+    0
 }

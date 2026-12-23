@@ -614,7 +614,7 @@ pub(crate) fn on_remove(idx: usize, t: &mut Task) {
         panic!("[SCHED] slot {} (pid {}) freed while claimed by cpu {}", idx, t.pid, oc - 1);
     }
     s.gen.fetch_add(1, Ordering::Release);
-    crate::fsctx::on_remove(idx);
+    if let Some(c) = crate::fsctx::on_remove(idx) { t.borrowed_cred = Some(c); }
     s.state.store(0, Ordering::Release);
     // The epoll snapshot goes with the box (dropped by the reaper outside
     // every lock); the slot is clean for its next task.

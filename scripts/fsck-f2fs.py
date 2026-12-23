@@ -599,6 +599,9 @@ class Fsck:
                                 ("valid_block_count", r64(cp, 16), self.valid_total + self.reserved)):
             if got != want:
                 e(f"{name} {got} != {want}")
+        mark = None if v.foreign() else f2fslx.resv_mark(cp)
+        if mark is not None and mark != self.reserved:
+            e(f"reservation mark {mark} != {self.reserved}")
         nfree = sum(1 for s_ in range(v.seg_cnt_main) if s_ not in cur and (r16(v.sit_raw(s_), 0) & 0x3FF) == 0)
         if r32(cp, 32) != nfree:
             e(f"free_segment_count {r32(cp, 32)} != {nfree}")

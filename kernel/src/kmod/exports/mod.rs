@@ -140,6 +140,19 @@ const _: kmod_fs::abi::FsAbiFn = kapi_fs_abi;
 const _: kmod_fs::abi::BlkRawReadFn = kapi_blk_raw_read;
 const _: kmod_fs::abi::BlkInfoFn = kapi_blk_info;
 const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
+const _: kmod_fs::abi::BlkFenceOwnFn = kapi_blk_fence_own;
+const _: kmod_fs::abi::BlkFenceReleaseFn = kapi_blk_fence_release;
+const _: kmod_fs::abi::BlkWriteFn = kapi_blk_write;
+const _: kmod_fs::abi::BlkFlushFn = kapi_blk_flush;
+const _: kmod_fs::abi::NofailNewFn = kapi_nofail_new;
+const _: kmod_fs::abi::NofailFreeFn = kapi_nofail_free;
+const _: kmod_fs::abi::NofailRefillFn = kapi_nofail_refill;
+const _: kmod_fs::abi::NofailCoalesceFn = kapi_nofail_coalesce;
+const _: kmod_fs::abi::NofailStateFn = kapi_nofail_state;
+const _: kmod_fs::abi::NofailEnterFn = kapi_nofail_enter;
+const _: kmod_fs::abi::NofailFreeFn = kapi_nofail_exit;
+const _: kmod_fs::abi::ServeWriteCachedFn = kapi_serve_write_cached;
+const _: kmod_fs::abi::ServeResizeCachedFn = kapi_serve_resize_cached;
 const _: kmod_fs::abi::KstoreOpsFn = kapi_kstore_ops;
 const _: kmod_fs::abi::CopyRawFn = kapi_copy_raw;
 const _: kmod_fs::abi::PollWakeFn = kapi_poll_wake;
@@ -147,6 +160,9 @@ const _: kmod_fs::abi::PollPrepareFn = kapi_poll_prepare_until;
 const _: kmod_fs::abi::PollWakeFn = kapi_poll_commit;
 const _: kmod_fs::abi::PollWakeFn = kapi_poll_cancel;
 const _: kmod_fs::abi::HasSignalFn = kapi_has_signal;
+const _: kmod_fs::abi::FsWaitFn = kapi_fs_wait_killable;
+const _: kmod_fs::abi::PollWakeFn = kapi_fs_wait_wake;
+const _: kmod_fs::abi::HasSignalFn = kapi_fs_dying;
 const _: kmod_fs::abi::CredOfFn = kapi_cred_of;
 const _: kmod_fs::abi::ChrdevRegisterFn = kapi_chrdev_register;
 const _: kmod_fs::abi::ChrdevUnregisterFn = kapi_chrdev_unregister;
@@ -172,6 +188,7 @@ const _: sys::WaitNotifyFn = kapi_mutex_lock;
 const _: sys::WaitNotifyFn = kapi_mutex_unlock;
 const _: sys::MutexTryFn = kapi_mutex_trylock;
 const _: sys::MutexTryFn = kapi_mutex_lock_killable;
+const _: sys::WaitNotifyFn = kapi_mutex_free;
 const _: sys::SemNewFn = kapi_sem_new;
 const _: sys::WaitTimeoutFn = kapi_sem_down_timeout;
 const _: sys::WaitNotifyFn = kapi_sem_up;
@@ -251,6 +268,7 @@ const _: kmod_abi::plat::sys_plat::BoardMacFn = kapi_board_mac;
 const _: kmod_abi::plat::sys_plat::SocSteppingFn = kapi_soc_stepping;
 const _: kmod_abi::plat::sys_plat::BoardSocFn = kapi_board_soc;
 const _: kmod_abi::plat::sys_plat::Pi5PinsFn = kapi_pi5_pins;
+const _: kmod_abi::plat::sys_plat::ProcSdRegisterFn = kapi_proc_sd_register;
 const _: kmod_abi::plat::sys_plat::SerrorCheckpointFn = kapi_serror_checkpoint;
 const _: kmod_abi::plat::sys_plat::VmapFn = kapi_vmap;
 const _: kmod_abi::plat::sys_plat::VunmapFn = kapi_vunmap;
@@ -405,6 +423,7 @@ ksymtab! {
     sym!("kapi_dma_sync", kapi_dma_sync),
     sym!("kapi_dma_coherent", kapi_dma_coherent),
     sym!("kapi_mutex_new", kapi_mutex_new),
+    sym!("kapi_mutex_free", kapi_mutex_free),
     sym!("kapi_mutex_lock", kapi_mutex_lock),
     sym!("kapi_mutex_unlock", kapi_mutex_unlock),
     sym!("kapi_mutex_trylock", kapi_mutex_trylock),
@@ -512,6 +531,19 @@ ksymtab! {
     sym!("kapi_fs_abi", kapi_fs_abi),
     sym!("kapi_blk_raw_read", kapi_blk_raw_read),
     sym!("kapi_blk_info", kapi_blk_info),
+    sym!("kapi_blk_fence_own", kapi_blk_fence_own),
+    sym!("kapi_blk_fence_release", kapi_blk_fence_release),
+    sym!("kapi_blk_write", kapi_blk_write),
+    sym!("kapi_blk_flush", kapi_blk_flush),
+    sym!("kapi_nofail_new", kapi_nofail_new),
+    sym!("kapi_nofail_free", kapi_nofail_free),
+    sym!("kapi_nofail_refill", kapi_nofail_refill),
+    sym!("kapi_nofail_coalesce", kapi_nofail_coalesce),
+    sym!("kapi_nofail_state", kapi_nofail_state),
+    sym!("kapi_nofail_enter", kapi_nofail_enter),
+    sym!("kapi_nofail_exit", kapi_nofail_exit),
+    sym!("kapi_serve_write_cached", kapi_serve_write_cached),
+    sym!("kapi_serve_resize_cached", kapi_serve_resize_cached),
     sym!("kapi_free_bytes", kapi_free_bytes),
     sym!("kapi_kstore_ops", kapi_kstore_ops),
     sym!("kapi_copy_raw", kapi_copy_raw),
@@ -521,6 +553,9 @@ ksymtab! {
     sym!("kapi_poll_commit", kapi_poll_commit),
     sym!("kapi_poll_cancel", kapi_poll_cancel),
     sym!("kapi_has_signal", kapi_has_signal),
+    sym!("kapi_fs_wait_killable", kapi_fs_wait_killable),
+    sym!("kapi_fs_wait_wake", kapi_fs_wait_wake),
+    sym!("kapi_fs_dying", kapi_fs_dying),
     sym!("kapi_cred_of", kapi_cred_of),
     sym!("kapi_i2c_adapter_register", kapi_i2c_adapter_register),
     sym!("kapi_i2c_adapter_unregister", kapi_i2c_adapter_unregister),
@@ -627,6 +662,7 @@ ksymtab! {
     sym!("kapi_rp1_irq_request", kapi_rp1_irq_request),
     sym!("kapi_rp1_irq_free", kapi_rp1_irq_free),
     sym!("kapi_pi5_pins", kapi_pi5_pins),
+    sym!("kapi_proc_sd_register", kapi_proc_sd_register),
     sym!("kapi_msi_supported", kapi_msi_supported),
     sym!("kapi_irq_free", kapi_irq_free),
     sym!("kapi_msix_disable", kapi_msix_disable),

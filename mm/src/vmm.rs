@@ -102,9 +102,14 @@ pub struct VmaRegion {
     /// mapping (`mremap`), and to name it in `/proc/<pid>/maps`. An absent
     /// page of such a VMA (zapped by truncation) raises SIGBUS.
     pub vmo:       u64,
+    /// The mount a built-in memory file was opened through, for as long as it is mapped (0: none; see `AddressSpace::set_via`).
+    pub via:       u64,
     /// Adaptive fault-around state (page-cache hit path only), see [`FaState`].
     pub fa:        FaState,
 }
+
+/// Did any mapping ever get a mount ([`AddressSpace::set_via`])? Else there is nothing to look for.
+pub static ANY_VIA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Per-VMA fault-around history, mutated under the address-space lock the fault holds.
 #[derive(Clone, Copy, Default)]
@@ -547,13 +552,30 @@ pub type FileWfaultAroundFn = fn(file_cap: usize) -> bool;
 static FILE_WFA_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub fn set_file_wfault_around_hook(f: FileWfaultAroundFn) { FILE_WFA_HOOK.store(f as usize, Ordering::Release); }
 static FILE_WNEAR_HOOK: AtomicUsize = AtomicUsize::new(0);
-pub fn set_file_wnear_hook(f: FileMkwriteFn) { FILE_WNEAR_HOOK.store(f as usize, Ordering::Release); }
-/// A fault-around neighbour may be mapped writable without a store only if its page is already charged.
-fn file_wnear_ok(file_cap: usize, pgoff: u64) -> bool {
+/// Which of the `n` (at most 64) pages from `pgoff` on, the neighbours of a write fault, may be mapped writable without a store
+/// of their own: bit `i` for page `pgoff + i`. One call for the whole window, so the file system is found and locked once.
+pub type FileWnearFn = fn(file_cap: usize, pgoff: u64, n: usize) -> u64;
+pub fn set_file_wnear_hook(f: FileWnearFn) { FILE_WNEAR_HOOK.store(f as usize, Ordering::Release); }
+fn file_wnear(file_cap: usize, pgoff: u64, n: usize) -> u64 {
     let f = FILE_WNEAR_HOOK.load(Ordering::Acquire);
-    if f == 0 { return false; }
-    let f: FileMkwriteFn = unsafe { core::mem::transmute(f) };
-    f(file_cap, pgoff)
+    if f == 0 || n == 0 { return 0; }
+    let f: FileWnearFn = unsafe { core::mem::transmute(f) };
+    f(file_cap, pgoff, n.min(64))
+}
+
+/// Put the pages of `[offset, offset + len)` into the page cache without copying them anywhere: enough for a shared mapping,
+/// which maps the cached frames themselves. Returns the valid bytes; negative: not possible for this file now, read it with
+/// [`file_read`].
+pub type FileFillFn = fn(file_cap: usize, offset: u64, len: usize) -> isize;
+static FILE_FILL_HOOK: AtomicUsize = AtomicUsize::new(0);
+pub fn set_file_fill_hook(f: FileFillFn) { FILE_FILL_HOOK.store(f as usize, Ordering::Release); }
+/// The first half of a [`FileFault`] that needs no copy (see [`FileFillFn`]); None: read into a buffer. No lock held.
+pub fn file_fill(p: &FileFault) -> Option<isize> {
+    if !p.maps_frames_only() { return None; }
+    let f = FILE_FILL_HOOK.load(Ordering::Acquire);
+    if f == 0 { return None; }
+    let f: FileFillFn = unsafe { core::mem::transmute(f) };
+    Some(f(p.cap, p.pos, p.len)).filter(|&n| n >= 0)
 }
 fn file_wfault_around(file_cap: usize) -> bool {
     let f = FILE_WFA_HOOK.load(Ordering::Acquire);
@@ -717,11 +739,16 @@ pub struct FileFault {
     pub key:     u64,
     /// The access was a write (a shared mapping then installs it writable).
     pub write:   bool,
+    /// The mapping is MAP_SHARED.
+    pub shared:  bool,
     /// [`BACKING_SHRINK_SEQ`] when the fault was planned.
     pub seq:     u64,
 }
 
 impl FileFault {
+    /// Nothing but frames of the page cache can be installed for this fault: the bytes read are of no use.
+    fn maps_frames_only(&self) -> bool { self.shared && self.key != 0 && self.eof_sigbus && self.len != 0 }
+
     /// The zeroed read buffer. When the whole window needs a contiguous block
     /// fragmented memory cannot give, the fault shrinks to its own page: the
     /// pages around it were only a bonus and fault on their own later. None:
@@ -1387,6 +1414,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         Ok(())
@@ -1466,6 +1494,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         Ok(())
@@ -1534,6 +1563,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
 
@@ -1609,6 +1639,7 @@ impl AddressSpace {
             shm:       if obj.is_some() { obj } else if is_shared { Some(crate::shmem::ShmMap::new(crate::shmem::ShmObj::new())) } else { None },
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         true
@@ -1719,6 +1750,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         true
@@ -1835,6 +1867,7 @@ impl AddressSpace {
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
+            via: 0,
             fa: FaState::default(),
         });
         true
@@ -2205,7 +2238,6 @@ impl AddressSpace {
                         return FaultPlan::Done(Fault::Oom);
                     }
                     let wa = shared_w && file_wfault_around(region.file_cap);
-                    let mut i = 1usize;
                     if !wa {
                         // Read-only neighbours: batched cache lookups. `faalign=1` maps the
                         // whole file-offset-aligned window around the fault (pages before it
@@ -2253,20 +2285,20 @@ impl AddressSpace {
                         region.fa.next = (page_idx + 1 + k) as u32;
                         if grown { FA_GROWN.fetch_add(1, Ordering::Relaxed); }
                         region.fa.win = win as u8;
-                        // The run is done: skip the per-page loop.
-                        i = FAULT_AROUND_PAGES;
-                    }
-                    while i < FAULT_AROUND_PAGES && page_idx + i < region_pages
-                        && region.lazy_pages.get(page_idx + i).copied().unwrap_or(0) == 0
-                    {
-                        let pg = match region.cache_pgoff(page_idx + i) { Some(g) => g, None => break };
-                        let phys = match crate::pagecache::lookup(key, pg, exec) { Some(p) => p, None => break };
-                        let w = wa && file_wnear_ok(region.file_cap, pg) && crate::pagecache::mark_dirty(key, pg, phys);
-                        if !region.install_cached(page_table_root, page_idx + i, phys, w) {
-                            crate::pageref::unref_or_free(phys, 0);
-                            break;
-                        }
-                        i += 1;
+                    } else {
+                        // Neighbours of a write fault on a memory-backed file: found, allowed and dirtied as one run.
+                        let mut run = [0usize; FAULT_AROUND_PAGES - 1];
+                        let mut m = 0usize;
+                        while m < run.len() && page_idx + m + 1 < region_pages
+                            && region.lazy_pages.get(page_idx + m + 1).copied().unwrap_or(0) == 0
+                            && region.cache_pgoff(page_idx + m + 1) == Some(pg0 + m as u64 + 1)
+                        { m += 1; }
+                        let got = crate::pagecache::lookup_run(key, pg0 + 1, exec, &mut run[..m]);
+                        let may = file_wnear(region.file_cap, pg0 + 1, got);
+                        let w = crate::pagecache::mark_dirty_run(key, pg0 + 1, &run[..got], may);
+                        let mut k = 0usize;
+                        while k < got && region.install_cached(page_table_root, page_idx + 1 + k, run[k], w >> k & 1 != 0) { k += 1; }
+                        for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
                     }
                     crate::lockprof::done(crate::lockprof::S_FAULT, t_fault, 1);
                     return FaultPlan::Done(Fault::Handled);
@@ -2293,6 +2325,7 @@ impl AddressSpace {
                 eof_sigbus: region.map_flags & MAP_EOF_SIGBUS != 0,
                 key,
                 write: is_write,
+                shared: region.map_flags & MAP_SHARED != 0,
                 seq: backing_seq(),
             });
         }
@@ -2435,11 +2468,15 @@ impl AddressSpace {
         // A truncate started after the read was planned: the bytes may be
         // from before it, and its zap may have passed us already. Retry.
         if backing_seq() != p.seq { return Fault::Handled; }
+        // Only cached frames were made (`file_fill`), and the mapping is another one now that may need the bytes. Retry.
+        let filled = data.is_empty() && p.maps_frames_only();
+        if filled && region.map_flags & MAP_SHARED == 0 { return Fault::Handled; }
+        let have = if filled { p.len } else { data.len() };
 
         // How many bytes are valid, and how many pages to populate.
         let (valid, pages) = if p.eof_sigbus {
             if got < 0 { return Fault::Bus; } // I/O error: SIGBUS, as on Linux
-            let valid = (got as usize).min(p.len).min(data.len());
+            let valid = (got as usize).min(p.len).min(have);
             if valid == 0 { return Fault::Bus; } // page wholly past EOF
             // Pages wholly past the end stay absent, so touching them later
             // raises SIGBUS (or reads data the file has grown into).
@@ -2449,7 +2486,7 @@ impl AddressSpace {
             // short read (file shrunk under the mapping) is SIGBUS
             // (BUS_ADRERR), as on Linux. Until 2026-10-25 it was SIGSEGV.
             if p.len != 0 && got != p.len as isize { return Fault::Bus; }
-            (p.len.min(data.len()), p.window)
+            (p.len.min(have), p.window)
         };
 
         let region_pages = (region.end - region.start) / PAGE_SIZE;
@@ -2460,6 +2497,8 @@ impl AddressSpace {
         let shared = region.map_flags & MAP_SHARED != 0;
         let exec = region.flags.contains(PageFlags::EXECUTE);
         let wa = shared && p.write && p.key != 0 && region.flags.contains(PageFlags::WRITABLE) && file_wfault_around(region.file_cap);
+        // Of a write fault on a memory-backed file: the neighbours that are writable at once (first page, one bit a page).
+        let mut near: Option<(u64, u64)> = None;
         for i in 0..pages {
             let idx = page_idx + i;
             if idx >= region_pages { break; }
@@ -2485,9 +2524,10 @@ impl AddressSpace {
                             // retried store takes the planned path with the page present, never this read again.
                             MkGate::Sleep(_) => shared_w = false,
                         }
-                    } else if wa && i > 0 && file_wnear_ok(region.file_cap, pg) {
-                        // Fault-around neighbour of a write fault on a memory-backed file: writable at once.
-                        shared_w = crate::pagecache::mark_dirty(p.key, pg, phys);
+                    } else if wa && i > 0 {
+                        let (first, may) = *near.get_or_insert_with(|| (pg, file_wnear(region.file_cap, pg, pages - i)));
+                        let bit = pg.wrapping_sub(first);
+                        if bit < 64 && may >> bit & 1 != 0 { shared_w = crate::pagecache::mark_dirty(p.key, pg, phys); }
                     }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
@@ -2930,7 +2970,7 @@ impl AddressSpace {
         let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
         let (r_end, tail_pages, right_count, flags, prot, map_flags,
              file_cap, right_off, right_len, cow, tail_written,
-             tail_shm, tail_shm_pgoff, tail_vmo) = {
+             tail_shm, tail_shm_pgoff, (tail_vmo, tail_via)) = {
             let r = self.regions[idx].as_mut().unwrap();
             if !r.try_make_lazy() { return Err(()); }
 
@@ -2983,7 +3023,7 @@ impl AddressSpace {
 
             (r_end, tail, right_count, r.flags, r.prot, r.map_flags,
              r.file_cap, right_off, right_len, r.cow, tail_w,
-             r.shm.clone(), r.shm_pgoff + split_idx, r.vmo)
+             r.shm.clone(), r.shm_pgoff + split_idx, (r.vmo, r.via))
         };
 
         // Each surviving VMA holds its own reference on the backing file.
@@ -3008,6 +3048,7 @@ impl AddressSpace {
             shm: tail_shm,
             shm_pgoff: tail_shm_pgoff,
             vmo: tail_vmo,
+            via: tail_via,
             fa: FaState { adv: head_adv, ..Default::default() },
         };
 
@@ -3478,7 +3519,7 @@ impl AddressSpace {
         const MOVE_PAGES: usize = 512;
         fn plain(r: &VmaRegion) -> bool {
             r.lazy && r.phys == 0 && r.file_cap == 0 && r.file_off == 0 && r.file_len == 0
-                && r.shm.is_none() && r.vmo == 0 && r.written.is_empty()
+                && r.shm.is_none() && r.vmo == 0 && r.via == 0 && r.written.is_empty()
                 && r.map_flags & (MAP_SHARED | MAP_ANONYMOUS) == MAP_ANONYMOUS
         }
         let (stack, heap) = (self.stack_top, self.heap_start);
@@ -3526,6 +3567,29 @@ impl AddressSpace {
             vmo_retain(r.vmo, r.map_flags);
             vmo_release(r.vmo, was);
         }
+    }
+
+    /// The new mapping at `virt` is of a file opened through mount `via`.
+    pub fn set_via(&mut self, virt: usize, via: u64) {
+        ANY_VIA.store(true, Ordering::SeqCst);
+        if let Some(r) = self.regions.iter_mut().flatten().find(|r| r.start == virt) { r.via = via; }
+    }
+
+    /// The program in this new address space was started through mount `via`: its first mapping keeps it.
+    pub fn set_image_via(&mut self, via: u64) {
+        let first = self.regions.iter().flatten().filter(|r| r.start < r.end).map(|r| r.start).min();
+        if let Some(virt) = first { self.set_via(virt, via); }
+    }
+
+    /// Mappings of files opened through a mount that `f` accepts.
+    pub fn mapped_via_any(&self, f: &dyn Fn(u64) -> bool) -> usize {
+        self.regions.iter().flatten().filter(|r| r.via != 0 && r.start < r.end && f(r.via)).count()
+    }
+
+    /// Mappings of files opened through mount `via`; with `write` those that are shared and are or can become writable.
+    pub fn mapped_via(&self, via: u64, write: bool) -> usize {
+        self.regions.iter().flatten().filter(|r| r.via == via && r.start < r.end
+            && (!write || r.map_flags & MAP_SHARED != 0 && r.map_flags & MAP_NOMAYWRITE == 0)).count()
     }
 
     /// Lazy `MAP_SHARED` mapping of a tmpfs/memfd object: the VMA only names
@@ -3746,6 +3810,12 @@ impl AddressSpace {
     pub fn zap_backing(&mut self, file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
         if (file_cap == 0 && vmo == 0) || from >= to { return 0; }
         self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), to != u64::MAX)
+    }
+
+    /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key`, private copies included.
+    pub fn zap_backing_key(&mut self, key: u64, from: u64, to: u64) -> usize {
+        if key == 0 || from >= to { return 0; }
+        self.zap_backing_if(from, to, |r| is_file_backed(r.file_cap) && r.vmo == 0 && file_key(r.file_cap) == key, false)
     }
 
     /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key` (the file's
@@ -4006,11 +4076,20 @@ impl AddressSpace {
         }
     }
 
-    /// Read data from user virtual memory into a kernel buffer.
+    /// The page of `va` lies in a device's window (a VMA of `map_device` that is not plain memory): the direct map has no
+    /// such page, so no copy may go through it.
+    fn is_device_window(&self, va: usize) -> bool {
+        self.find(va).map_or(false, |r| r.file_cap == usize::MAX)
+            && self.virt_to_phys(va).map_or(false, |p| !crate::buddy::is_ram(p, 1))
+    }
+
+    /// Read data from user virtual memory into a kernel buffer. False: a page of the range is not mapped, not present,
+    /// not accessible (PROT_NONE) or a device's window.
     pub fn read_user_buf(&self, user_va: usize, dest: &mut [u8]) -> bool {
         let mut offset = 0;
         while offset < dest.len() {
             let va = user_va + offset;
+            if self.find(va).map_or(true, |r| r.prot & PROT_ACCESS == 0) || self.is_device_window(va) { return false; }
             let phys = match self.virt_to_phys(va) {
                 Some(p) => p,
                 None => return false,
@@ -4044,6 +4123,16 @@ impl AddressSpace {
     pub fn write_setup_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, true) }
 
     fn write_buf(&mut self, user_va: usize, src: &[u8], setup: bool) -> bool {
+        let Some(end) = user_va.checked_add(src.len()) else { return false };
+        // A range over more than one page: all of them first, so that a word across the end of the writable memory
+        // is not stored by half.
+        if !setup && user_va / PAGE_SIZE != end.saturating_sub(1) / PAGE_SIZE {
+            let mut va = user_va;
+            while va < end {
+                if !self.find(va).map_or(false, |r| r.flags.contains(PageFlags::WRITABLE)) { return false; }
+                va = (va & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+            }
+        }
         let mut offset = 0;
         // Code written by the kernel (the signal return stub, a debugger's store): seen by instruction fetch too.
         let mut exec = false;
@@ -4069,6 +4158,7 @@ impl AddressSpace {
             // caller did not prefault) nothing is stored: a page changed but
             // not dirty would lose the data without a word.
             if self.is_clean_writable_file_page(va) && !self.handle_user_page_fault(va, true) { return false; }
+            if self.is_device_window(va) { return false; }
             let phys = match self.virt_to_phys(va) {
                 Some(p) => p,
                 None => return false,
@@ -4123,6 +4213,12 @@ impl AddressSpace {
         true
     }
 
+    /// Number of shared mappings of the files `caps` (sorted) that are or can become writable (Linux: a `VM_MAYWRITE`
+    /// mapping holds the file open for writing).
+    pub fn shared_may_write(&self, caps: &[usize]) -> usize {
+        self.regions.iter().flatten().filter(|r| r.start < r.end && r.map_flags & 1 != 0 && r.map_flags & MAP_NOMAYWRITE == 0
+            && is_file_backed(r.file_cap) && caps.binary_search(&r.file_cap).is_ok()).count()
+    }
     /// Is there a shared mapping of the object (page-cache key `key` or shared-memory object `vmo`, 0: none) that is
     /// writable or that mprotect may make writable?
     pub fn maps_maywrite(&self, key: u64, vmo: u64) -> bool {

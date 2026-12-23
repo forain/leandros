@@ -95,11 +95,30 @@ login, emulated aarch64) answers later than that; brush then ended, and
 cosmic-term closed with it. The query is repeated instead. A closed terminal
 still ends the shell (EOF/EIO).
 
+`0007-interp-run-a-pipeline-element-…`: an element of a pipeline that has a
+shell of its own (a group, a loop, a function, a builtin) runs beside the
+others instead of before them, so a part that fills its pipe no longer hangs
+the shell. These parts were tasks inside the shell; 0008 changes that where
+there is job control.
+
+`0008-jobs-run-the-shell-s-own-pipeline-parts-…`: with job control, a group,
+loop or function in a pipeline, and `read`, `mapfile` and `source`, are
+processes in the pipeline's process group, so ^Z, `fg`, `bg` and ^C work on
+them. fork() is not safe in a process with threads, so the shell starts itself
+again (`/proc/self/exe --job-part <fd>`) and sends its state and the syntax
+tree through a pipe (`brush-core/src/jobpart.rs`, feature `job-parts`).
+Scripts, command substitutions and `&` lists keep the tasks. When a job stops,
+a task that is left (`echo x | ...`) joins the stopped job instead of being
+waited for. Tests: `suspend_and_fg_pipeline_parts_run_by_the_shell` and
+`scripts/shjobs.py`.
+
 ## Known limits (upstream architecture, not regressions)
 
 * A background job whose first command is a builtin, a function body that
   spawns nothing, or a loop has no pid: brush runs it as an in-process task
   (bash forks a subshell). `$!` is empty and `kill %n` fails for such jobs.
+* `( ... )` that is not part of a pipeline runs inside the shell: ^Z reaches
+  only the program running in it.
 * `jobs` lists a job killed while stopped as `Stopped` until the next
   prompt reaps it (`Done`); `wait` returns immediately, so nothing is stuck.
 * `wait <pid>` is not implemented (`wait` without arguments is).

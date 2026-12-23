@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--linux] [--mkfs lxext|lx2g|lxdir]
+"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir]
 
 Crash consistency of f2fs (lane f2fsync), on a fresh 64 MiB volume attached
 as an extra disk (run id `<caller>-f2fscr`). Every iteration:
@@ -24,9 +24,14 @@ as an extra disk (run id `<caller>-f2fscr`). Every iteration:
             as long as its last fsync and all pattern; every rewritten block
             a gen that was written there and not older than the last fsynced
             one; every fsynced new file present (unless unlinked later) and
-            whole; every r<k> a whole version; then umount and fsck again
+            whole; every r<k> a whole version; the directory and the file that
+            are exchanged (RENAME_EXCHANGE) each at one of the two names, as after
+            an exchange not older than the last fsynced one; then umount and fsck again
             with --strict-leaks.
 Exit 0 iff every iteration passes.
+
+--loop: the workload only rewrites blocks, through a loop device on the file, and claims them after fsync of that
+device or an O_DSYNC write to it: a flush of a loop device must reach the file.
 
 --linux (lane f2fsp2): the whole run uses `f2fs.lxchain=1` (Linux-format fsync
 node chains) and, between the crash and the LeandrOS recovery boot, the crashed
@@ -48,6 +53,8 @@ outputs and a params.txt. The workload is deterministic in --wseed but the kill
 instant is wall-clock random, so a replay re-runs the same file mix, not the same cut.
 Re-run one failure with the params printed per iteration
 (`--wseed W --crashpt C --mode crashpt|kill --iters 1`).
+--beside: during the workload another program writes and fsyncs on the root volume the whole time, so both volumes
+write fsync records and checkpoints at once.
 """
 import imgclone
 import os
@@ -154,6 +161,15 @@ def selftest():
     c.parse("\n".join(f"N {i} 8" for i in range(0, 100) if i != 58))
     c.finish()
     assert c.lost_n == [58] and 26 in c.unlinked and 66 in c.unlinked and 67 not in c.unlinked, (c.lost_n, sorted(c.unlinked))
+    # exchanges: 3 made, 2 fsynced: after 2 (directory at p0) or 3 (file at p0), never half of one
+    c = Claims()
+    c.parse("SETUP\nY 1\nY 2\nX 2\nY 3\n")
+    assert not c.check("SX 1 2\n") and not c.check("SX 2 1\n") and c.check("SX 2 2\n") and c.check("SX 0 1\n")
+    c.parse("X 3\nA 0 8\n")
+    assert c.check("SA 0 8\nSX 1 2\n") and not c.check("SA 0 8\nSX 2 1\n")
+    c = Claims()
+    c.parse("SETUP\nY 1\nX 1\n")  # the line of a second exchange may have been lost with the kill
+    assert not c.check("SX 1 2\n")
     print("selftest: PASS")
 
 
@@ -173,6 +189,9 @@ class Claims:
         self.setup = False
         self.lost_n = []       # ids between the first and last N line whose N line never arrived
         self.inferred_u = 0    # fsynced new files taken as unlinked: their U line was lost
+        self.x_made = 0        # newest exchange announced
+        self.x_sync = 0        # newest exchange fsynced
+        self.x_last = False    # its line is the last one that arrived
 
     def finish(self):
         """Claim lines can be lost on the console (lane f2fsmiss: "N 58" and "U 26" absent from the raw
@@ -191,7 +210,7 @@ class Claims:
 
     def parse(self, text):
         for raw in text.splitlines():
-            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
+            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|X|Y|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
             if not m:
                 continue
             tag, rest = m.group(1), m.group(2).split()
@@ -199,8 +218,13 @@ class Claims:
                 v = [int(x) for x in rest]
             except ValueError:
                 continue
+            self.x_last = tag == "X"
             if tag == "SETUP":
                 self.setup = True
+            elif tag in ("X", "Y") and len(v) == 1:
+                self.x_made = max(self.x_made, v[0])
+                if tag == "X":
+                    self.x_sync = max(self.x_sync, v[0])
             elif tag == "A" and len(v) == 2:
                 self.a[v[0]] = max(self.a.get(v[0], 0), v[1])
             elif tag in ("W", "Z") and len(v) == 4:
@@ -275,6 +299,13 @@ class Claims:
                     errs.append(f"n{i}: content wrong (size {size})")
                 elif i in self.n and size != self.n[i]:
                     errs.append(f"n{i}: size {size} != fsynced {self.n[i]}")
+            elif tag == "SX" and (self.setup or self.x_made):
+                newest = self.x_made + self.x_last  # the line of one more may have been lost with the kill
+                state = {(1, 2): 0, (2, 1): 1}.get(tuple(v))
+                if state is None:
+                    errs.append(f"exchanged pair: not one directory and one file ({v})")
+                elif not any(n % 2 == state for n in range(self.x_sync, newest + 1)):
+                    errs.append(f"exchanged pair: {v}, but exchange {self.x_sync} was fsynced and {newest} is the newest")
             elif tag in ("SR", "SR_BAD"):
                 k, size, g = v
                 if tag == "SR_BAD" or self.t.get((k, g)) != size:
@@ -302,9 +333,10 @@ def main(argv):
     mkfs_v = None
     arch, iters, mode, seed, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 6, "mix", None, False
     extra_cmd = ""
-    linux = False
+    linux = loop = False
     keepfail = None
     fixed_cp = fixed_ws = None
+    beside = False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -326,10 +358,14 @@ def main(argv):
             keep = True
         elif a == "--keep-fail":
             keepfail = os.path.abspath(argv[i + 1]); i += 1
+        elif a == "--loop":
+            loop = True
         elif a == "--linux":
             linux = True
         elif a == "--mkfs":
             mkfs_v = argv[i + 1]; i += 1
+        elif a == "--beside":
+            beside = True
         else:
             sys.exit(__doc__)
         i += 1
@@ -486,6 +522,13 @@ def main(argv):
         if last:
             driver.cmd_stop()
             break
+        if beside:
+            r = run("(/bin/fsbench dbwrite /root/f2fscr-beside 300 600 >/dev/null 2>&1 &); sleep 2; "
+                    "pidof fsbench >/dev/null && test -s /root/f2fscr-beside && echo BESIDE_OK", 60)
+            if "BESIDE_OK" not in r["output"]:
+                fails.append(f"iter {it}: the writer on the root volume did not start")
+                hard_kill()
+                break
         # The workload, until the crash.
         d = f"/mnt/cr/w{it}"
         wseed = rnd.randint(1, 10 ** 9)
@@ -495,7 +538,7 @@ def main(argv):
         try:
             ser.pump(0.2)
             start = len(ser.buf)
-            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}", 10.0 * driver.wait_scale(arch))
+            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}{' loop' if loop else ''}", 10.0 * driver.wait_scale(arch))
             if how == "kill":
                 secs = rnd.uniform(4, 20)
                 ser.pump(secs)

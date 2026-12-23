@@ -280,7 +280,7 @@ fn consume(xl: &mut XLog<SimDev>, sb: &Superblock, base: &[u64], agno: u32, keep
         }
         let req = Req { minlen: 1, maxlen: (free - keep).min(MAXEXTLEN), near: None, exact: false, owner: Owner::None };
         let Some(e) = a.alloc_in_ag(agno, &req).expect("alloc") else { break };
-        d.rmap(RmapOp::Map, e, ino, rmap_pack(off, 0));
+        d.rmap(RmapOp::Map, e, ino, rmap_pack(off, 0)).unwrap();
         fk.insert(Ext { off, fsb: ((e.agno as u64) << sb.agblklog) | e.agbno as u64, len: e.len, unw: false }).expect("insert");
         off += e.len as u64;
         added += e.len as i64;

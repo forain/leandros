@@ -292,6 +292,18 @@ def main():
         check("modprobe resolves a PCI class modalias through modules.alias, -r removes it", "AL_RC=0" in o and "ALR_RC=0" in o and len(re.findall(r"^1\s*$", o, re.M)) == 1 and len(re.findall(r"^0\s*$", o, re.M)) == 1, o.strip()[-250:])
         o = run("modprobe r8169; echo ND_RC=$?; modprobe nosuchmod; echo NF_RC=$?; modprobe -q nosuchmod; echo NFQ_RC=$?; echo MT8_END")
         check("modprobe: no device -> ENODEV; unknown module: FATAL not found, -q silent, exit 1", "ND_RC=1" in o and "No such device" in o and "NF_RC=1" in o and "not found in directory" in o and "NFQ_RC=1" in o, o.strip()[-250:])
+        # modprobe.d: alias, blacklist (holds for aliases only), install and options lines; -D and -R load nothing.
+        o = run("mkdir -p /tmp/mpd; echo 'alias my-net-* virtio-net' > /tmp/mpd/a.conf; echo 'options virtio_net x=1' >> /tmp/mpd/a.conf; echo 'install fakemod echo INST-$MODPROBE_MODULE-$CMDLINE_OPTS' >> /tmp/mpd/a.conf; "
+                "modprobe -r virtio_net; modprobe -C /tmp/mpd -R my_net-0; modprobe -C /tmp/mpd -D my-net-0; grep -c '^virtio_net ' /proc/modules; modprobe -C /tmp/mpd fakemod p=1; echo MI_RC=$?; "
+                "modprobe -C /tmp/mpd my-net-0; echo MA_RC=$?; grep -c '^virtio_net ' /proc/modules; echo MT10_END")
+        check("modprobe.d alias, options and install lines; -R and -D load nothing", re.search(r"^virtio_net\s*\ninsmod /\S+virtio_net.kmod x=1\s*\n0\s*\nINST-fakemod-p=1\s*\nMI_RC=0\s*\nMA_RC=0\s*\n1\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
+        o = run("modprobe -r virtio_net; echo 'blacklist virtio_net' > /tmp/mpd/b.conf; modprobe -C /tmp/mpd my-net-0; echo BA_RC=$?; grep -c '^virtio_net ' /proc/modules; modprobe -C /tmp/mpd virtio_net; echo BN_RC=$?; "
+                "modprobe -C /tmp/mpd --first-time virtio_net; echo FT_RC=$?; grep -c '^virtio_net ' /proc/modules; echo MT11_END")
+        check("modprobe.d blacklist stops the alias, not the name; --first-time of a loaded module fails", re.search(r"^BA_RC=0\s*\n0\s*\nBN_RC=0\s*\n", o.replace("\r", ""), re.M) is not None and "Module already in kernel" in o and re.search(r"FT_RC=1\s*\n1\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
+        # -r also removes a soft dependency nobody needs any more.
+        o = run("modprobe -r virtio_net; modprobe -r nvme; rm /tmp/mpd/b.conf; echo 'softdep nvme pre: virtio_net' > /tmp/mpd/s.conf; modprobe -C /tmp/mpd nvme; grep -c '^virtio_net ' /proc/modules; "
+                "modprobe -C /tmp/mpd -r nvme; echo SR_RC=$?; grep -c '^virtio_net ' /proc/modules; rm -r /tmp/mpd; echo MT12_END")
+        check("modprobe -r removes the unused soft dependency", re.search(r"^1\s*\nSR_RC=0\s*\n0\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
         o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; exec 3<&-; echo MT9_END")
         check("modprobe -r of a busy module fails (EBUSY)", "BUSY_RC=1" in o, o.strip()[-250:])
         if arch == "aarch64":

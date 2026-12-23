@@ -2134,6 +2134,15 @@ pub fn gem_handle_live(handle: u32) -> Option<bool> {
     Some(d.get(&handle).map_or(false, |b| b.handle_live))
 }
 
+/// Live 3D contexts, buffer objects (blob, dumb, 3D) and GEM handles of every open, for /proc/kobjcount. Task context.
+pub fn obj_counts() -> (usize, usize, usize) {
+    let ctxs = VIRTGPU_CTXS.lock().iter().filter(|c| c.open_id != 0).count();
+    let blobs = BLOB_OBJS.lock().len();
+    let handles = BLOB_BUFFERS.lock().len();
+    let (dumb, live) = { let d = DUMB_BUFFERS.lock(); (d.len(), d.values().filter(|b| b.handle_live).count()) };
+    (ctxs, blobs + dumb, handles + live)
+}
+
 /// Ctrl-T census (diagnostic, `[DRMH]`): live GEM handles (blob + dumb/3D) per
 /// owning open, and the object count. An importer whose handle count only grows
 /// is holding imports of buffers whose exporters are gone. IRQ context, so

@@ -31,7 +31,7 @@ const O_APPEND: u32 = 0o2000;
 
 #[derive(Clone, Copy)]
 pub struct FuseCfg {
-    pub default_perms: bool, pub rdonly: bool, pub readdirplus: bool,
+    pub default_perms: bool, pub readdirplus: bool,
     /// Module build: only this (uid, gid) reaches the mount (no `allow_other`); the kernel enforces it at the Serve.
     pub owner: Option<(u32, u32)>,
 }
@@ -129,7 +129,10 @@ impl FuseFs {
         let c = kenv::cred_of(pid);
         Cx { pid, fsuid: c.euid, fsgid: c.egid, ..Cx::default() }
     }
-    fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid } }
+    /// The pid the daemon is told: the calling task's when the ids are those of a stacking mount (Linux: `override_creds` does
+    /// not change `current`).
+    fn pid_of(cx: &Cx) -> u32 { if cx.pid >= fscore::types::CX_STACK_PID { kenv::current_pid() } else { cx.pid } }
+    fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx) } }
 
     /// Hold node `id` for a request that names it; ESTALE when the daemon was already told to forget it.
     fn pin(&self, id: u64) -> R<Pin<'_>> {
@@ -440,7 +443,6 @@ impl SuperOps for FuseFs {
     fn info(&self) -> FsInfo {
         let mut f = FsFeatures::REMOTE | FsFeatures::XATTR;
         if !self.cfg.default_perms { f |= FsFeatures::NOPERM; }
-        if self.cfg.rdonly { f |= FsFeatures::RDONLY; }
         FsInfo { magic: FUSE_MAGIC, name: "fuse", features: FsFeatures(f), wpolicy: WritePolicy::Through, blksize: 4096,
                  max_file: i64::MAX as u64, time_gran_ns: 1, name_max: NAME_MAX as u32 }
     }
@@ -456,7 +458,7 @@ impl SuperOps for FuseFs {
     }
     /// `wait`: until the daemon has everything; the first error, EINTR when the caller is killed. Else only send what it has
     /// room for: EAGAIN while something is left or not answered.
-    fn sync_fs(&self, wait: bool) -> R<()> { self.flush_all(wait) }
+    fn sync_fs(&self, wait: bool) -> R<()> { self.flush_all(wait, wait) }
     fn umount_begin(&self) { self.tr.abort() }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.known(ino)?;
@@ -486,7 +488,7 @@ impl SuperOps for FuseFs {
     }
     /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
     #[cfg(feature = "module")]
-    fn shutdown(&self) { let _ = self.flush_all(true); self.drop_caches(2); self.tr.destroy(); }
+    fn shutdown(&self) { let _ = self.flush_all(true, false); self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();
@@ -620,7 +622,7 @@ impl InodeOps for FuseFs {
                 }
                 // The handle belongs to this open: returned directly, never parked by node id. It is in the table before the
                 // node is, so that no `drop_caches` finds the node without it.
-                self.st.lock().handles.entry((id.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(id).err.sample() });
+                self.st.lock().handles.entry((id.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx), dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(id).err.sample() });
                 let e = match self.entry_pos(&r) { Ok(e) => e, Err(er) => { self.release_now(id, Fh(fh)); return Err(er); } };
                 if fl & 3 == 0 { self.pc_drop_all(e.ino); }
                 Ok((e, Some((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))))
@@ -758,7 +760,7 @@ impl FuseFs {
             }
         };
         let since = if isdir { 0 } else { self.pc.maps.get(ino).err.sample() };
-        self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: isdir, noop, oflags: fl, wr: !isdir && flags & O_ACCMODE != 0, since });
+        self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx), dir: isdir, noop, oflags: fl, wr: !isdir && flags & O_ACCMODE != 0, since });
         // Linux fuse_finish_open: an open without KEEP_CACHE drops the cached pages (dirty ones are
         // written first); an atomic O_TRUNC open leaves an empty file.
         if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
@@ -967,7 +969,6 @@ impl FileOps for FuseFs {
     fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, cx: &Cx) -> R<u64> {
         if self.no_copy.load(Relaxed) { return Err(EOPNOTSUPP); }
         self.known(s)?; self.known(d)?;
-        if self.cfg.rdonly { return Err(EROFS); }
         self.flush_first(s)?;
         self.flush_first(d)?;
         let len = len.min(u32::MAX as u64 & !0xfff);
@@ -1000,7 +1001,6 @@ impl FileOps for FuseFs {
     }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
-        if self.cfg.rdonly { return Err(EROFS); }
         // Extending writers serialise like i_rwsem (size read + write are one step), with each other and with a truncate;
         // so does every writer of a writeback-cache file, whose size the kernel keeps.
         let mut size = self.cur_size(ino)?;

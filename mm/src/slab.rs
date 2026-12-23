@@ -646,7 +646,11 @@ pub fn set_slow_hooks(h: &'static SlowHooks) { SLOW_HOOKS.store(h as *const _ as
 /// Longest one allocation waits for memory in total.
 const SLOW_LIMIT_NS: u64 = 10_000_000_000;
 /// A nofail wait for a block of order 1..=3 in fragmented memory this long is treated as a shortage (OOM kill, then panic).
-const NOFAIL_FRAG_LIMIT_NS: u64 = 30_000_000_000;
+/// The same time after which an ordinary allocation gives up (Linux kills after a few failed rounds of compaction, well below
+/// that). The waiting task holds its file system's lock, so everybody else who writes there waits too: far below the 120 s of
+/// a hung task, and longer than two victims need to give their memory back (`sched::oom`: 3 s each), because it is also the
+/// least time between two such kills.
+const NOFAIL_FRAG_LIMIT_NS: u64 = SLOW_LIMIT_NS;
 /// Rounds after which a failure with memory above the reserve (fragmentation or a lost race, nothing to
 /// kill for) gives up.
 const BACK_ROUNDS: u32 = 4;
@@ -1188,6 +1192,25 @@ pub mod nofail {
     impl Scope<'_> {
         /// Pages this scope has taken from its pool so far.
         pub fn taken_pages(&self) -> usize { self.pool.taken_pages() - self.taken0 }
+
+        /// Leave the scope open and give a number (never 0) for it: for a caller that cannot hold a `Scope` (a module).
+        pub fn into_raw(self) -> usize {
+            let r = (self.slot + 1) << 1 | self.held as usize;
+            core::mem::forget(self);
+            r
+        }
+    }
+
+    /// End the scope behind `raw`. False: the running task has no such scope, nothing happened.
+    #[cold]
+    pub fn exit_raw(raw: usize) -> bool {
+        let (Some(slot), Some(h)) = ((raw >> 1).checked_sub(1).filter(|s| *s < SLOTS), hooks()) else { return false };
+        let id = (h.task_id)();
+        if id == 0 || SCOPE_ID[slot].load(Ordering::Relaxed) != id { return false; }
+        // SAFETY: the pool of a live scope is alive (`into_raw`'s caller answers for it).
+        let pool = unsafe { &*(SCOPE_POOL[slot].load(Ordering::Relaxed) as *const Pool) };
+        drop(Scope { held: raw & 1 != 0, slot, pool, taken0: 0, _nosend: core::marker::PhantomData });
+        true
     }
 
     /// Enter a scope if the pool holds at least `min_pages`; otherwise `Err`: the caller leaves its lock, calls

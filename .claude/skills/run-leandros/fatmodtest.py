@@ -10,7 +10,7 @@ Private CONFIG_MODULES=y CONFIG_FAT_FS=m variant of the tree. A FAT32 and an exF
   race           200x mount/read/umount of both types, memory back; then 50x load/rmmod
   blacklist      second boot with modules.blacklist=fat: mount is ENODEV, nothing loaded
   whole run      no panic / oops / data abort / Zombie in the console log
-Then fatrotest.py runs on the same variant tree (every mount there autoloads the module).
+Then fatrotest.py and fatrwtest.py run on the same variant tree (every mount there autoloads the module).
 Usage: fatmodtest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
 import glob
@@ -162,6 +162,8 @@ def main():
         check("both types listed while loaded", "vfat" in o.split("Live", 1)[-1] and "exfat" in o.split("Live", 1)[-1], "")
         o = run("kmodctl rmmod fat; echo BUSY_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; echo B_END")
         check("rmmod is EBUSY while mounted, module stays Live", re.search(r"BUSY_RC=[1-9]", o) is not None and "fat Live" in o, o.strip()[-160:])
+        o = run("mount -o remount,ro /mnt/x; echo RO_RC=$?; mount -o remount,rw /mnt/x; echo RW_RC=$?; cat /mnt/x/Long\\ Name.bin > /dev/null; echo RD_RC=$?")
+        check("remount of a module's mount: ro works, rw is refused, the files stay readable", "RO_RC=0" in o and re.search(r"RW_RC=[1-9]", o) is not None and "RD_RC=0" in o, o.strip()[-200:])
         run("umount /mnt/x")
         o = run(f"mount -t vfat -o ro {fdev} /mnt/x; echo M_RC=$?; /bin/fsmodhold fd /mnt/x/Long\\ Name.bin > /tmp/hold-fd 2>&1 & HK=$!; sleep 2; cat /tmp/hold-fd; "
                 "kmodctl rmmod fat; echo EB_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; umount /mnt/x; echo UM_RC=$?; /bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; "
@@ -207,6 +209,12 @@ def main():
         for l in [l for l in alll if re.match(r"^(FAIL|PASS|  FAIL)", l)][-12:]:
             print("    | " + l[:200])
         check("fatrotest passes with fat=m", p.returncode == 0 and any(l.startswith("PASS fatro") for l in alll), "\n".join(alll[-3:])[-300:])
+        e = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-fatrw-var", LEANDROS_TEST_ARCH=arch, FATRW_MODULE="1")
+        p = subprocess.run([sys.executable, os.path.join(VAR, ".claude/skills/run-leandros", "fatrwtest.py"), arch], capture_output=True, text=True, errors="replace", env=e, cwd=VAR, timeout=1800)
+        alll = (p.stdout + p.stderr).strip().splitlines()
+        for l in [l for l in alll if re.match(r"^\s*(FAIL|PASS)", l)][-12:]:
+            print("    | " + l[:200])
+        check("fatrwtest passes with fat=m", p.returncode == 0 and any(l.startswith("PASS fatrw") for l in alll), "\n".join(alll[-3:])[-300:])
     finally:
         try:
             d("stop", timeout=60)

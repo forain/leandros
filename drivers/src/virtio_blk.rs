@@ -1,15 +1,15 @@
-//! VirtIO block device driver (PCI transport, polling mode).
+//! VirtIO block device driver (PCI transport).
 //!
 //! [`probe_all`] enumerates every VirtIO block PCI device and returns each as
 //! a `VirtioDisk` implementing `blkdev::BlockDevice` (512-byte sectors, its
-//! own lock); the runtime registry in `blkdev.rs` owns indices, names and the
+//! own queue with one lane each for reads, writes, flushes and atomic callers); the runtime registry in `blkdev.rs` owns indices, names and the
 //! 4096-byte block façade the rest of the kernel uses.
 
 #[allow(unused_imports)]
 use leandros_lib::mmio::{MmioRd, MmioWr};
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use crate::kenv::pci::{PciDevice, find_all_devices, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
-use crate::kenv::{mm, sched};
+use crate::kenv::{mm, sched, IrqWait};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
 const VIRTIO_PCI_DEVICE_BLK_MODERN: u16 = 0x1042;
@@ -65,8 +65,7 @@ fn knobs() -> &'static Knobs {
         if let Some(ms) = crate::kenv::cmdline_opt("virtio_blk.slow_ms") {
             if ms > 0 { k.slow_ns = ms * 1_000_000; }
         }
-        // Requests run one at a time per disk; two disks racing here write
-        // the same values.
+        // Two requests racing here write the same values.
         unsafe { KNOBS = k; }
         KNOBS_STATE.store(1, Ordering::Release);
     }
@@ -96,6 +95,18 @@ const VIRTIO_BLK_T_OUT: u32 = 1; // write to device
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 /// Feature bit 9: the device has a writeback cache and supports T_FLUSH.
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6;
+/// T_DISCARD: the data is one segment, `le64 sector, le32 sectors, le32 flags` (flags 0).
+const VIRTIO_BLK_F_DISCARD: u32 = 1 << 13;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
+const DISCARD_SEG: usize = 16;
+/// The device does not know the request type.
+const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+// Byte offsets in the device configuration, valid with the feature bit of the field.
+const CFG_BLK_SIZE: usize = 20;
+const CFG_MAX_DISCARD_SECTORS: usize = 36;
+const CFG_MAX_DISCARD_SEG: usize = 40;
+const CFG_DISCARD_ALIGN: usize = 44;
 
 const VIRTQ_DESC_F_NEXT:  u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -158,8 +169,6 @@ struct VirtqUsed { flags: u16, idx: u16, ring: [VirtqUsedElem; 32] }
 struct VirtQueue {
     size: u16,
     notify_off: u16,
-    free_head: u16,
-    num_free: u16,
     last_used_idx: u16,
     desc: *mut VirtqDesc,
     avail: *mut VirtqAvail,
@@ -207,30 +216,12 @@ impl VirtQueue {
         core::ptr::write_bytes(avail as *mut u8, 0, 4096);
         core::ptr::write_bytes(used  as *mut u8, 0, 4096);
 
-        for i in 0..(size - 1) { (*desc.add(i as usize)).next = i + 1; }
-        (*desc.add((size - 1) as usize)).next = 0xFFFF;
-
         core::ptr::addr_of_mut!((*cfg).queue_desc).mmio_write(desc_phys as u64);
         core::ptr::addr_of_mut!((*cfg).queue_driver).mmio_write(avail_phys as u64);
         core::ptr::addr_of_mut!((*cfg).queue_device).mmio_write(used_phys as u64);
         core::ptr::addr_of_mut!((*cfg).queue_enable).mmio_write(1u16);
 
-        Some(Self { size, notify_off, free_head: 0, num_free: size, last_used_idx: 0, desc, avail, used })
-    }
-
-    unsafe fn alloc_desc(&mut self, addr: u64, len: u32, flags: u16) -> u16 {
-        let id = self.free_head;
-        let d = self.desc.add(id as usize);
-        self.free_head = (*d).next;
-        self.num_free -= 1;
-        (*d).addr = addr; (*d).len = len; (*d).flags = flags; (*d).next = 0;
-        id
-    }
-
-    unsafe fn chain(&mut self, from: u16, to: u16) {
-        let d = self.desc.add(from as usize);
-        (*d).flags |= VIRTQ_DESC_F_NEXT;
-        (*d).next = to;
+        Some(Self { size, notify_off, last_used_idx: 0, desc, avail, used })
     }
 
     unsafe fn submit(&mut self, head: u16) {
@@ -247,115 +238,38 @@ impl VirtQueue {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
 
-    unsafe fn free_chain(&mut self, mut head: u16) {
-        loop {
-            let d = self.desc.add(head as usize);
-            let flags = (*d).flags;
-            let next = (*d).next;
-            (*d).next = self.free_head;
-            self.free_head = head;
-            self.num_free += 1;
-            if (flags & VIRTQ_DESC_F_NEXT) != 0 { head = next; } else { break; }
-        }
-    }
-
-    /// Poll the used ring for the one in-flight request.
-    ///
-    /// The driver takes no completion interrupt: it reads the used ring
-    /// itself, so a lost IRQ cannot strand a request. Callers include the
-    /// page-fault path with IRQs masked, so every 256 polls we open an IRQ
-    /// window (as nvme does) and read `device_status`: all-ones (gone) or
-    /// NEEDS_RESET/FAILED fails at once. A request that is merely slow (a
-    /// host too loaded to schedule QEMU's block backend) is waited for, with
-    /// a warning at `slow_ns` and each doubling after. Returns whether it was
-    /// slow. On failure the request is still owned by the device, so the
-    /// caller must not touch the ring or DMA pages again.
-    unsafe fn wait_for_completion(&mut self, cfg: *mut VirtioPciCommonCfg, t0: u64, slow_ns: u64,
-                                  type_: u32, sector: u64, armed: bool) -> Result<bool, WaitErr> {
-        let mut spins: u32 = 0;
-        let used_idx = core::ptr::addr_of!((*self.used).idx);
-        let last = self.last_used_idx;
-        let armed = armed && !BLK_IRQ_DEAD.load(core::sync::atomic::Ordering::Relaxed);
-        let irq0 = BLK_IRQS.load(core::sync::atomic::Ordering::Relaxed);
-        let mut armed = armed;
-        if armed {
-            // Hybrid wait: most requests finish within microseconds, and a
-            // wfi/IPI wake costs far more than that. Spin first; park only
-            // when the device is slower than the window.
-            let win = spin_window_ns();
-            let s0 = sched::monotonic_ns();
-            let mut n = 0u32;
-            while self.last_used_idx == used_idx.read_volatile() {
-                core::hint::spin_loop();
-                n = n.wrapping_add(1);
-                if n % 16 == 0 && sched::monotonic_ns().saturating_sub(s0) >= win { break; }
-            }
-            if self.last_used_idx != used_idx.read_volatile() { armed = false; ST_SPIN_HIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
-        }
-        ST_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let parked = armed;
-        let mut warn_at = slow_ns;
-        let mut slow = false;
-        while self.last_used_idx == core::ptr::addr_of!((*self.used).idx).read_volatile() {
-            spins = spins.wrapping_add(1);
-            if armed {
-                use core::sync::atomic::Ordering::Relaxed;
-                ST_PARK.fetch_add(1, Relaxed);
-                let i0 = BLK_IRQS.load(Relaxed);
-                let p0 = sched::monotonic_ns();
-                if park_until_irq(|| used_idx.read_volatile() != last) {
-                    ST_HLT.fetch_add(1, Relaxed);
-                    let dt = sched::monotonic_ns().saturating_sub(p0);
-                    if BLK_IRQS.load(Relaxed) != i0 {
-                        ST_WAKE_IRQ.fetch_add(1, Relaxed);
-                        ST_WAKE_IRQ_NS.fetch_add(dt, Relaxed);
-                    } else {
-                        ST_WAKE_OTHER.fetch_add(1, Relaxed);
-                        ST_WAKE_OTHER_NS.fetch_add(dt, Relaxed);
-                        if used_idx.read_volatile() != last { ST_WAKE_OTHER_DONE.fetch_add(1, Relaxed); }
-                    }
-                } else {
-                    ST_RECHECK_HIT.fetch_add(1, Relaxed);
-                }
-            }
-            if armed || spins % 256 == 0 {
-                // A syscall (aarch64 reads run IRQ-masked with preemption
-                // enabled) or a page fault: take the tick.
-                irq_window_if_masked();
-                let st = core::ptr::addr_of!((*cfg).device_status).mmio_read();
-                if st == 0xFF || st & (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED) != 0 {
-                    return Err(WaitErr::Status(st));
-                }
-                let el = sched::monotonic_ns().saturating_sub(t0);
-                if el > warn_at {
-                    while warn_at <= el && warn_at != u64::MAX { warn_at = warn_at.saturating_mul(2); }
-                    slow = true;
-                    crate::kenv::pci::serial_debug(&alloc::format!(
-                        "[VIRTIO-BLK] slow request: type {} sector {} unanswered for {} ms (device_status {:#04x}); still waiting\n",
-                        type_, sector, el / 1_000_000, st));
-                }
-            }
-            if !armed { core::hint::spin_loop(); }
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    /// Take the next entry off the used ring: the head descriptor of a finished request.
+    unsafe fn pop_used(&mut self) -> Option<u32> {
+        if self.last_used_idx == core::ptr::addr_of!((*self.used).idx).read_volatile() { return None; }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Manual offset: the declared ring array is shorter than the queue.
+        let elem = (self.used as usize + 4 + (self.last_used_idx % self.size) as usize * 8) as *const u32;
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        if parked { irq_health(BLK_IRQS.load(core::sync::atomic::Ordering::Relaxed) != irq0); }
-        Ok(slow)
+        Some(elem.read_volatile())
     }
 }
 
 // ── Completion interrupt ─────────────────────────────────────────────────────
 //
-// A request waiter parks its CPU (`wfi` / `hlt`) instead of spinning on the
+// A request waiter first parks its CPU (`wfi` / `hlt`) instead of spinning on the
 // used ring; the completion interrupt (MSI-X on x86_64, the shared INTx SPI on
 // aarch64) wakes it. The interrupt may land on another CPU, so the handler
 // sends a reschedule IPI to every CPU with a parked waiter. The 100 Hz tick
 // still wakes a parked CPU, so a lost interrupt costs one tick, never a hang.
-// Callers that cannot sleep (page faults, IRQs masked) park the same way: the
-// sequence opens its own interrupt window. Boot-time requests (pid 0) spin.
+// Callers that cannot sleep park the same way: the sequence opens its own
+// interrupt window. A caller that may sleep gives its CPU away once the request
+// has run for `SLEEP_AFTER_NS` (`SLEEPERS`). Boot-time requests (pid 0) spin.
 
 /// CPUs with a parked request waiter (bit per CPU id).
 static WAITING_CPUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Tasks asleep on a slow request, and how many there are: the handler skips the
+/// wake-up when nobody sleeps. A sleeper re-checks the ring every `SLEEP_SLICE_MS`,
+/// so a lost interrupt costs one slice, never a hang.
+static SLEEPERS: IrqWait = IrqWait::new();
+static SLEEPING: AtomicU32 = AtomicU32::new(0);
+/// A request older than this puts a waiter that may sleep to sleep.
+const SLEEP_AFTER_NS: u64 = 1_000_000;
+const SLEEP_SLICE_MS: u64 = 10;
 /// Completion interrupts taken (diagnostic).
 static BLK_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Per-disk ISR status byte and INTx INTID (0 = none), for the shared-line
@@ -420,18 +334,6 @@ impl PreemptOff {
 }
 impl Drop for PreemptOff {
     fn drop(&mut self) { sched::preempt_enable(); }
-}
-
-/// A lock guard plus `PreemptOff`. Fields drop in declaration order: the guard is
-/// released first, then preemption comes back (so a reschedule never happens while
-/// the lock is still held).
-struct HeldNoPreempt<G> { g: G, _p: PreemptOff }
-impl<G: core::ops::Deref> core::ops::Deref for HeldNoPreempt<G> {
-    type Target = G::Target;
-    fn deref(&self) -> &G::Target { &self.g }
-}
-impl<G: core::ops::DerefMut> core::ops::DerefMut for HeldNoPreempt<G> {
-    fn deref_mut(&mut self) -> &mut G::Target { &mut self.g }
 }
 
 /// Park the CPU until an interrupt arrives unless `done()` already holds. The
@@ -508,15 +410,16 @@ static ST_WAKE_OTHER: AtomicU64 = AtomicU64::new(0);
 static ST_WAKE_OTHER_DONE: AtomicU64 = AtomicU64::new(0);
 static ST_WAKE_OTHER_NS: AtomicU64 = AtomicU64::new(0);
 static ST_WAKE_IRQ_NS: AtomicU64 = AtomicU64::new(0);
+static ST_SLEEP: AtomicU64 = AtomicU64::new(0);
 
 /// Append the wait statistics line to `/proc/interrupts`.
 pub fn wait_stats(w: &mut dyn core::fmt::Write) {
     use core::sync::atomic::Ordering::Relaxed;
     let _ = writeln!(w,
-        "virtio-blk wait: waits={} spin_hit={} park={} recheck_hit={} hlt={} wake_irq={} wake_other={} wake_other_done={} wake_irq_us={} wake_other_us={} irqs={}",
+        "virtio-blk wait: waits={} spin_hit={} park={} recheck_hit={} hlt={} wake_irq={} wake_other={} wake_other_done={} wake_irq_us={} wake_other_us={} irqs={} sleeps={}",
         ST_WAITS.load(Relaxed), ST_SPIN_HIT.load(Relaxed), ST_PARK.load(Relaxed), ST_RECHECK_HIT.load(Relaxed),
         ST_HLT.load(Relaxed), ST_WAKE_IRQ.load(Relaxed), ST_WAKE_OTHER.load(Relaxed), ST_WAKE_OTHER_DONE.load(Relaxed),
-        ST_WAKE_IRQ_NS.load(Relaxed) / 1000, ST_WAKE_OTHER_NS.load(Relaxed) / 1000, BLK_IRQS.load(Relaxed));
+        ST_WAKE_IRQ_NS.load(Relaxed) / 1000, ST_WAKE_OTHER_NS.load(Relaxed) / 1000, BLK_IRQS.load(Relaxed), ST_SLEEP.load(Relaxed));
 }
 
 /// Completion handler. `ctx` is 0 for a private MSI-X vector, else the INTID of
@@ -552,6 +455,7 @@ extern "C" fn virtio_blk_irq(ctx: usize) -> crate::kenv::irq::IrqReturn {
     }
     let m = WAITING_CPUS.load(SeqCst);
     if m != 0 { crate::kenv::ipi::kick_cpus(m); }
+    if SLEEPING.load(SeqCst) != 0 { SLEEPERS.notify(); }
     crate::kenv::irq::IrqReturn::Handled
 }
 
@@ -624,24 +528,22 @@ struct VirtioBlkReqHdr { type_: u32, reserved: u32, sector: u64 }
 
 // ── Per-device state ─────────────────────────────────────────────────────────
 
+/// Fixed once probed; everything a request changes is in `VirtioDisk`.
 struct VirtioBlkDevice {
     _pci: PciDevice,
     common_cfg: *mut VirtioPciCommonCfg,
     notify_cfg: *mut u32,
     notify_off_multiplier: u32,
-    queue: VirtQueue,
-    // Pre-allocated DMA pages reused per request (single-threaded polling).
-    req_phys:  usize, // 4096-byte page: [VirtioBlkReqHdr (16B)] [status (1B)]
-    data_phys: usize, // 4096-byte page: sector data
+    /// Doorbell offset of queue 0 (`VirtQueue::notify_off`).
+    queue_notify_off: u16,
     /// Device capacity in 512-byte sectors, from VIRTIO_PCI_CAP_DEVICE_CFG.
     /// 0 if the device-config capability wasn't found (capacity unknown).
     capacity_sectors: u64,
     /// VIRTIO_BLK_F_FLUSH negotiated: the host caches writes and T_FLUSH commits them.
     /// False = write-through: completed writes are durable, flush is a no-op.
     has_flush: bool,
-    /// Set when a request failed to complete (timeout or device failure);
-    /// every later request fails fast with `BlkErr::Io`.
-    dead: bool,
+    /// VIRTIO_BLK_F_DISCARD negotiated, with the limits of the device configuration.
+    discard: Option<crate::blockdev::DiscardLimits>,
     /// A completion interrupt is armed (MSI-X on x86_64, shared INTx SPI on
     /// aarch64): a waiter parks the CPU instead of spinning the used ring.
     irq_armed: bool,
@@ -757,7 +659,7 @@ impl VirtioBlkDevice {
     ///
     /// `reset_done`: if true, device_status=0 was already written in a prior
     /// pass and this function starts from ACKNOWLEDGE.
-    unsafe fn new(pci: PciDevice, reset_done: bool) -> Option<Self> {
+    unsafe fn new(pci: PciDevice, reset_done: bool) -> Option<(Self, VirtQueue)> {
         enable_pci_mmio(&pci);
         let (common_cfg, notify_cfg, notify_off_multiplier, device_cfg, isr_cfg) = walk_caps(&pci);
         let common_cfg = common_cfg?;
@@ -781,8 +683,21 @@ impl VirtioBlkDevice {
         core::ptr::addr_of_mut!((*common_cfg).device_feature_select).mmio_write(0u32);
         let dev_feat_lo = core::ptr::addr_of!((*common_cfg).device_feature).mmio_read();
         let has_flush = dev_feat_lo & VIRTIO_BLK_F_FLUSH != 0;
+        // Discard only with the limits the device names; without them the feature is left off.
+        let cfg32 = |off: usize| device_cfg.map_or(0, |p| ((p as usize + off) as *const u32).mmio_read());
+        let blk_size = dev_feat_lo & VIRTIO_BLK_F_BLK_SIZE;
+        let discard = if dev_feat_lo & VIRTIO_BLK_F_DISCARD != 0 && device_cfg.is_some() {
+            crate::discard::virtio_limits(cfg32(CFG_MAX_DISCARD_SECTORS), cfg32(CFG_MAX_DISCARD_SEG), cfg32(CFG_DISCARD_ALIGN),
+                                          (blk_size != 0).then(|| cfg32(CFG_BLK_SIZE)))
+        } else { None };
         core::ptr::addr_of_mut!((*common_cfg).driver_feature_select).mmio_write(0u32);
-        core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(if has_flush { VIRTIO_BLK_F_FLUSH } else { 0 });
+        core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(
+            if has_flush { VIRTIO_BLK_F_FLUSH } else { 0 }
+            | if discard.is_some() { VIRTIO_BLK_F_DISCARD | blk_size } else { 0 });
+        if let Some(l) = discard {
+            crate::kenv::pci::serial_debug(&alloc::format!(
+                "[VIRTIO-BLK] F_DISCARD negotiated: units of {} sectors, at most {} per request\n", l.granularity, l.max));
+        }
         crate::kenv::pci::serial_debug(if has_flush {
             "[VIRTIO-BLK] F_FLUSH negotiated: writeback cache, flush sends T_FLUSH\n"
         } else {
@@ -819,95 +734,302 @@ impl VirtioBlkDevice {
                 | VIRTIO_STATUS_DRIVER_OK,
         );
 
-        let req_phys  = mm::buddy::alloc(0)?;
-        let data_phys = mm::buddy::alloc(DATA_BUF_ORDER)?;
-        core::ptr::write_bytes(mm::phys_to_virt(req_phys)  as *mut u8, 0, 4096);
-        core::ptr::write_bytes(mm::phys_to_virt(data_phys) as *mut u8, 0,
-                               MAX_IO_BLOCKS * BLOCK_SIZE);
-
-        Some(Self {
+        let queue_notify_off = queue.notify_off;
+        Some((Self {
             _pci: pci,
             common_cfg,
             notify_cfg,
             notify_off_multiplier,
-            queue,
-            req_phys,
-            data_phys,
+            queue_notify_off,
             capacity_sectors,
             has_flush,
-            dead: false,
+            discard,
             irq_armed: false,
             isr_cfg,
-        })
+        }, queue))
     }
 
     fn notify(&self) {
         unsafe {
             let notify_addr = (self.notify_cfg as usize
-                + self.queue.notify_off as usize * self.notify_off_multiplier as usize)
+                + self.queue_notify_off as usize * self.notify_off_multiplier as usize)
                 as *mut u16;
             leandros_lib::mmio::write(notify_addr, 0);
         }
     }
+}
 
-    // Returns true on success (VIRTIO_BLK_S_OK == 0).
-    // `span` must be a non-zero multiple of 512 no larger than MAX_IO_BYTES;
-    // `buf` covers `span` bytes. `sector` is in 512-byte units.
-    fn do_io(&mut self, type_: u32, sector: u64, buf: *mut u8, span: usize) -> bool {
+// ── Lanes ─────────────────────────────────────────────────────────────────────
+//
+// The queue takes many requests at once, so no lock covers the whole disk while
+// it works. Each kind of request has its own lane: a header page, a bounce
+// buffer and three descriptors behind a sleeping FIFO mutex, held for one
+// request. A reader therefore waits for other readers only, never for a flush
+// or a throttled write that keeps the host busy for seconds. The ring itself is
+// behind a spinlock held for a few instructions per submit and per reap.
+//
+// Callers that cannot sleep share `LANE_ATOMIC`. Its holder keeps preemption off
+// and never sleeps, so on one CPU a spinning waiter always waits for a holder
+// that makes progress. The holders of the other lanes may sleep: only tasks that
+// sleep as well wait for them.
+
+const LANE_ATOMIC: usize = 0;
+const LANE_READ: usize = 1;
+const LANE_WRITE: usize = 2;
+const LANE_FLUSH: usize = 3;
+const LANES: usize = 4;
+/// `[IOLOCK]`/`[LOCKHOLD]`/`[LOCKWAIT]` names, by lane.
+const LANE_NAMES: [&str; LANES] = ["VIRTIO_BLK_ATOMIC", "VIRTIO_BLK_RD", "VIRTIO_BLK_WR", "VIRTIO_BLK_FLUSH"];
+/// Descriptors of one lane: header, status, data. Lane `i` owns `3i..3i+3`.
+const LANE_DESCS: usize = 3;
+
+/// DMA memory of one lane, owned by the holder of its mutex.
+struct Slot {
+    /// 4096-byte page: [VirtioBlkReqHdr (16B)] [status (1B)]
+    req_phys: usize,
+    /// Bounce buffer of `MAX_IO_BYTES`; 0 on the flush lane.
+    data_phys: usize,
+}
+
+struct Lane {
+    slot: sched::iolock::IoMutex<Slot>,
+    /// The request in flight has completed (set by whoever reaps the used ring).
+    done: AtomicBool,
+}
+
+/// All lanes, or just the first one when memory or the queue is too small: then
+/// every request goes through it. `None` = not even that.
+fn alloc_lanes(queue_size: u16) -> Option<alloc::vec::Vec<Lane>> {
+    if (queue_size as usize) < LANE_DESCS { return None; }
+    let want = if queue_size as usize / LANE_DESCS < LANES { 1 } else { LANES };
+    let mut mem: [Option<(usize, usize)>; LANES] = [None; LANES];
+    for (i, m) in mem.iter_mut().enumerate().take(want) {
+        let Some(req) = mm::buddy::alloc(0) else { break };
+        let data = if i == LANE_FLUSH { Some(0) } else { mm::buddy::alloc(DATA_BUF_ORDER) };
+        let Some(data) = data else { mm::buddy::free(req, 0); break };
+        unsafe {
+            core::ptr::write_bytes(mm::phys_to_virt(req) as *mut u8, 0, 4096);
+            if data != 0 { core::ptr::write_bytes(mm::phys_to_virt(data) as *mut u8, 0, MAX_IO_BYTES); }
+        }
+        *m = Some((req, data));
+    }
+    if mem.iter().any(|m| m.is_none()) {
+        for (req, data) in mem[1..].iter_mut().filter_map(|m| m.take()) {
+            mm::buddy::free(req, 0);
+            if data != 0 { mm::buddy::free(data, DATA_BUF_ORDER); }
+        }
+        crate::kenv::pci::serial_debug("[VIRTIO-BLK] small queue or no memory: one request at a time\n");
+    }
+    mem[0]?;
+    Some(mem.into_iter().zip(LANE_NAMES).filter_map(|(m, name)| {
+        let (req_phys, data_phys) = m?;
+        Some(Lane { slot: sched::iolock::IoMutex::new(0, name, Slot { req_phys, data_phys }), done: AtomicBool::new(false) })
+    }).collect())
+}
+
+// ── BlockDevice adapter ───────────────────────────────────────────────────────
+
+/// One probed virtio-blk disk as registered with `crate::blkdev`.
+pub struct VirtioDisk {
+    hw: VirtioBlkDevice,
+    ring: sched::ksync::KSpinLock<VirtQueue>,
+    /// The used ring and the driver's position in it, for a check without the ring lock.
+    used: *const VirtqUsed,
+    last_used: AtomicU16,
+    /// `LANES` of them, or one shared by everybody (`alloc_lanes`).
+    lanes: alloc::vec::Vec<Lane>,
+    /// Set when the device failed a request in flight; every later request
+    /// fails fast with `BlkErr::Io`.
+    dead: AtomicBool,
+    /// The device answered a discard with S_UNSUPP: none is sent again.
+    no_discard: AtomicBool,
+    /// Flushes started, and the highest start number that succeeded: a caller queued
+    /// behind a flush that started after it asked needs none of its own.
+    flush_started: AtomicU64,
+    flush_done: AtomicU64,
+    capacity_sectors: u64,
+}
+
+unsafe impl Send for VirtioDisk {}
+unsafe impl Sync for VirtioDisk {}
+
+impl VirtioDisk {
+    /// Something is on the used ring that nobody has reaped yet.
+    fn unreaped(&self) -> bool {
+        unsafe { core::ptr::addr_of!((*self.used).idx).read_volatile() != self.last_used.load(Ordering::Acquire) }
+    }
+
+    /// File every completion on the used ring with its lane. Skipped while
+    /// another waiter is at it.
+    fn reap(&self, me: usize) {
+        if !self.unreaped() { return; }
+        let mut others = false;
+        {
+            let Some(mut q) = self.ring.try_lock() else { return };
+            while let Some(id) = unsafe { q.pop_used() } {
+                let lane = id as usize / LANE_DESCS;
+                if let Some(l) = self.lanes.get(lane) { l.done.store(true, Ordering::Release); }
+                others |= lane != me;
+            }
+            self.last_used.store(q.last_used_idx, Ordering::Release);
+        }
+        // Its own interrupt woke the other waiter already, unless it was lost.
+        if others && SLEEPING.load(Ordering::SeqCst) != 0 { SLEEPERS.notify(); }
+    }
+
+    /// `device_status` check and slow-request report of a waiting request. Returns the time since `t0`.
+    fn check_device(&self, t0: u64, warn_at: &mut u64, slow: &mut bool, type_: u32, sector: u64) -> Result<u64, WaitErr> {
+        let st = unsafe { core::ptr::addr_of!((*self.hw.common_cfg).device_status).mmio_read() };
+        if st == 0xFF || st & (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED) != 0 {
+            return Err(WaitErr::Status(st));
+        }
+        let el = sched::monotonic_ns().saturating_sub(t0);
+        if el > *warn_at {
+            while *warn_at <= el && *warn_at != u64::MAX { *warn_at = warn_at.saturating_mul(2); }
+            *slow = true;
+            crate::kenv::pci::serial_debug(&alloc::format!(
+                "[VIRTIO-BLK] slow request: type {} sector {} unanswered for {} ms (device_status {:#04x}); still waiting\n",
+                type_, sector, el / 1_000_000, st));
+        }
+        Ok(el)
+    }
+
+    /// Wait for the request in flight on lane `me`.
+    ///
+    /// The driver reads the used ring itself, so a lost IRQ cannot strand a
+    /// request. Most requests finish within microseconds, and a wfi/IPI wake
+    /// costs far more than that: spin first, then park the CPU, and once the
+    /// request is `SLEEP_AFTER_NS` old and the caller may sleep, let the CPU run
+    /// other tasks. `device_status` is read on the way: all-ones (gone) or
+    /// NEEDS_RESET/FAILED fails at once. A request that is merely slow (a host
+    /// too loaded to schedule QEMU's block backend) is waited for, with a
+    /// warning at `slow_ns` and each doubling after. Returns whether it was
+    /// slow. On failure the request is still owned by the device, so the
+    /// caller must not touch the lane's DMA pages again.
+    fn wait_for_completion(&self, me: usize, t0: u64, slow_ns: u64, type_: u32, sector: u64, sleepable: bool) -> Result<bool, WaitErr> {
+        use Ordering::Relaxed;
+        let done = &self.lanes[me].done;
+        let armed = self.hw.irq_armed && sched::current_pid() != 0 && irq_knob_on() && !BLK_IRQ_DEAD.load(Relaxed);
+        let irq0 = BLK_IRQS.load(Relaxed);
+        let mut warn_at = slow_ns;
+        let mut slow = false;
+        ST_WAITS.fetch_add(1, Relaxed);
+        {
+            // No task switch while spinning or parked: the completion IPI finds this CPU by its bit.
+            let _p = PreemptOff::new();
+            if armed {
+                let win = spin_window_ns();
+                let s0 = sched::monotonic_ns();
+                let mut n = 0u32;
+                loop {
+                    self.reap(me);
+                    if done.load(Ordering::Acquire) { ST_SPIN_HIT.fetch_add(1, Relaxed); return Ok(false); }
+                    core::hint::spin_loop();
+                    n = n.wrapping_add(1);
+                    if n % 16 == 0 && sched::monotonic_ns().saturating_sub(s0) >= win { break; }
+                }
+            }
+            let mut spins: u32 = 0;
+            loop {
+                self.reap(me);
+                if done.load(Ordering::Acquire) {
+                    if armed { irq_health(BLK_IRQS.load(Relaxed) != irq0); }
+                    return Ok(slow);
+                }
+                spins = spins.wrapping_add(1);
+                if armed {
+                    ST_PARK.fetch_add(1, Relaxed);
+                    let i0 = BLK_IRQS.load(Relaxed);
+                    let p0 = sched::monotonic_ns();
+                    if park_until_irq(|| done.load(Ordering::Acquire) || self.unreaped()) {
+                        ST_HLT.fetch_add(1, Relaxed);
+                        let dt = sched::monotonic_ns().saturating_sub(p0);
+                        if BLK_IRQS.load(Relaxed) != i0 {
+                            ST_WAKE_IRQ.fetch_add(1, Relaxed);
+                            ST_WAKE_IRQ_NS.fetch_add(dt, Relaxed);
+                        } else {
+                            ST_WAKE_OTHER.fetch_add(1, Relaxed);
+                            ST_WAKE_OTHER_NS.fetch_add(dt, Relaxed);
+                            if done.load(Relaxed) || self.unreaped() { ST_WAKE_OTHER_DONE.fetch_add(1, Relaxed); }
+                        }
+                    } else {
+                        ST_RECHECK_HIT.fetch_add(1, Relaxed);
+                    }
+                } else {
+                    core::hint::spin_loop();
+                }
+                if armed || spins % 256 == 0 {
+                    // A syscall (aarch64 reads run IRQ-masked with preemption
+                    // enabled) or a page fault: take the tick.
+                    irq_window_if_masked();
+                    self.reap(me);
+                    if done.load(Ordering::Acquire) { continue; }
+                    let el = self.check_device(t0, &mut warn_at, &mut slow, type_, sector)?;
+                    if sleepable && el >= SLEEP_AFTER_NS { break; }
+                }
+            }
+        }
+        SLEEPING.fetch_add(1, Ordering::SeqCst);
+        let r = loop {
+            // Sampled before the ring: a completion after this look ends the wait at once.
+            let mut seen = SLEEPERS.seen();
+            self.reap(me);
+            // Somebody else had the ring lock for a moment, perhaps to submit: nobody files what is there, and no
+            // other interrupt announces it. Look again, and if the lock is still taken, soon.
+            let mut missed = !done.load(Ordering::Acquire) && self.unreaped();
+            if missed {
+                core::hint::spin_loop();
+                self.reap(me);
+                missed = self.unreaped();
+            }
+            if done.load(Ordering::Acquire) { break Ok(slow); }
+            if let Err(e) = self.check_device(t0, &mut warn_at, &mut slow, type_, sector) { break Err(e); }
+            ST_SLEEP.fetch_add(1, Relaxed);
+            SLEEPERS.wait(&mut seen, if armed && !missed { SLEEP_SLICE_MS } else { 1 });
+        };
+        SLEEPING.fetch_sub(1, Ordering::SeqCst);
+        if armed && r.is_ok() { irq_health(BLK_IRQS.load(Relaxed) != irq0); }
+        r
+    }
+
+    /// Run one request on lane `me`, whose mutex the caller holds (`slot`).
+    /// Returns true on success (VIRTIO_BLK_S_OK == 0).
+    /// `span` must be a non-zero multiple of 512 no larger than MAX_IO_BYTES;
+    /// `buf` covers `span` bytes. `sector` is in 512-byte units.
+    /// `nowait` (panic path): fail instead of waiting for the ring lock.
+    fn do_io(&self, me: usize, slot: &Slot, type_: u32, sector: u64, buf: *mut u8, span: usize, sleepable: bool, nowait: bool) -> bool {
         // FLUSH is the one request type with no data buffer: header + status
         // only. Everything else must name at least one sector.
         let is_flush = type_ == VIRTIO_BLK_T_FLUSH;
-        if !is_flush && (span == 0 || span % SECTOR != 0 || span > MAX_IO_BYTES) { return false; }
-        if self.dead { return false; }
+        let unit = if type_ == VIRTIO_BLK_T_DISCARD { DISCARD_SEG } else { SECTOR };
+        if !is_flush && (span == 0 || span % unit != 0 || span > MAX_IO_BYTES || slot.data_phys == 0) { return false; }
+        if self.dead.load(Ordering::Acquire) { return false; }
+        let lane = &self.lanes[me];
         unsafe {
             // Fill request header
-            let hdr = mm::phys_to_virt(self.req_phys) as *mut VirtioBlkReqHdr;
+            let hdr = mm::phys_to_virt(slot.req_phys) as *mut VirtioBlkReqHdr;
             (*hdr).type_ = type_;
             (*hdr).reserved = 0;
             (*hdr).sector = sector;
             // Status byte at offset 16 of the request page
-            let status_phys = self.req_phys + 16;
+            let status_phys = slot.req_phys + 16;
             let status_ptr = mm::phys_to_virt(status_phys) as *mut u8;
-            *status_ptr = 0xFF; // sentinel; device overwrites with 0=ok
+            status_ptr.write_volatile(0xFF); // sentinel; device overwrites with 0=ok
 
-            if type_ == VIRTIO_BLK_T_OUT {
+            if type_ == VIRTIO_BLK_T_OUT || type_ == VIRTIO_BLK_T_DISCARD {
                 // Copy caller data into DMA buffer before write
-                core::ptr::copy_nonoverlapping(
-                    buf,
-                    mm::phys_to_virt(self.data_phys) as *mut u8,
-                    span,
-                );
+                core::ptr::copy_nonoverlapping(buf, mm::phys_to_virt(slot.data_phys) as *mut u8, span);
             }
 
-            let d0 = {
-                let q = &mut self.queue;
-                let d0 = q.alloc_desc(self.req_phys as u64, 16, 0);
-                let d2 = q.alloc_desc(status_phys as u64, 1, VIRTQ_DESC_F_WRITE);
-                if is_flush {
-                    // No data descriptor: a FLUSH that carries one is a spec
-                    // violation and QEMU rejects the whole request.
-                    q.chain(d0, d2);
-                } else {
-                    let d1 = q.alloc_desc(
-                        self.data_phys as u64,
-                        span as u32,
-                        if type_ == VIRTIO_BLK_T_IN { VIRTQ_DESC_F_WRITE } else { 0 },
-                    );
-                    q.chain(d0, d1);
-                    q.chain(d1, d2);
-                }
-                q.submit(d0);
-                d0
-            };
             let t0 = sched::monotonic_ns();
             let k = knobs();
-            let seq = REQ_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
             let every = k.every_k != 0 && seq % k.every_k == 0;
             let injected = (k.delay_n != 0 && seq == k.delay_n) || every;
             if injected {
                 let delay_ns = if every { k.every_ns } else { k.delay_ns };
-                // Injected slow device: the request sits in the ring, unseen,
-                // for delay_ns. The wait below counts from t0.
+                // Injected slow device: the request reaches the ring
+                // delay_ns late. The wait below counts from t0.
                 crate::kenv::pci::serial_debug(&alloc::format!(
                     "[VIRTIO-BLK] inject: request #{} (type {} sector {}) delayed {} ms\n",
                     seq, type_, sector, delay_ns / 1_000_000));
@@ -916,10 +1038,29 @@ impl VirtioBlkDevice {
                     for _ in 0..256 { core::hint::spin_loop(); }
                 }
             }
-            self.notify();
-            let waited = self.queue.wait_for_completion(self.common_cfg, t0, k.slow_ns, type_, sector,
-                self.irq_armed && sched::current_pid() != 0 && irq_knob_on());
-            match waited {
+
+            let head = (me * LANE_DESCS) as u16;
+            lane.done.store(false, Ordering::Relaxed);
+            {
+                let mut q = if nowait {
+                    match self.ring.try_lock() { Some(q) => q, None => return false }
+                } else { self.ring.lock() };
+                let put = |i: u16, addr: usize, len: usize, flags: u16, next: u16| {
+                    let d = q.desc.add(i as usize);
+                    (*d).addr = addr as u64; (*d).len = len as u32; (*d).flags = flags; (*d).next = next;
+                };
+                // No data descriptor on a FLUSH: one that carries it is a spec
+                // violation and QEMU rejects the whole request.
+                put(head, slot.req_phys, 16, VIRTQ_DESC_F_NEXT, if is_flush { head + 1 } else { head + 2 });
+                put(head + 1, status_phys, 1, VIRTQ_DESC_F_WRITE, 0);
+                if !is_flush {
+                    let dir = if type_ == VIRTIO_BLK_T_IN { VIRTQ_DESC_F_WRITE } else { 0 };
+                    put(head + 2, slot.data_phys, span, VIRTQ_DESC_F_NEXT | dir, head + 1);
+                }
+                q.submit(head);
+            }
+            self.hw.notify();
+            match self.wait_for_completion(me, t0, k.slow_ns, type_, sector, sleepable) {
                 Ok(slow) => {
                     // An injected delay is spent before the wait starts, so a
                     // fast host answers inside the spin window and the wait
@@ -928,85 +1069,73 @@ impl VirtioBlkDevice {
                     if slow || (injected && el > k.slow_ns) {
                         crate::kenv::pci::serial_debug(&alloc::format!(
                             "[VIRTIO-BLK] slow request: type {} sector {} completed after {} ms (status {})\n",
-                            type_, sector, el / 1_000_000, *status_ptr));
+                            type_, sector, el / 1_000_000, status_ptr.read_volatile()));
                     }
                 }
                 Err(WaitErr::Status(st)) => {
                     // The descriptors and DMA pages stay with the device
                     // forever: it may still complete (and DMA) later, so
                     // never reuse them.
-                    self.dead = true;
+                    self.dead.store(true, Ordering::Release);
                     crate::kenv::pci::serial_debug(&alloc::format!(
                         "[VIRTIO-BLK] request type {} sector {} device failed (device_status {:#04x}); disk marked dead\n",
                         type_, sector, st));
                     return false;
                 }
             }
-            self.queue.free_chain(d0);
-
-            if type_ == VIRTIO_BLK_T_IN {
+            let ok = status_ptr.read_volatile() == 0;
+            if type_ == VIRTIO_BLK_T_DISCARD && status_ptr.read_volatile() == VIRTIO_BLK_S_UNSUPP { self.no_discard.store(true, Ordering::Release); }
+            if ok && type_ == VIRTIO_BLK_T_IN {
                 // Copy DMA buffer into caller buffer after read
-                core::ptr::copy_nonoverlapping(
-                    mm::phys_to_virt(self.data_phys) as *const u8,
-                    buf,
-                    span,
-                );
+                core::ptr::copy_nonoverlapping(mm::phys_to_virt(slot.data_phys) as *const u8, buf, span);
             }
-
-            *status_ptr == 0
+            ok
         }
     }
-}
 
-// ── BlockDevice adapter ───────────────────────────────────────────────────────
-
-/// One probed virtio-blk disk as registered with `crate::blkdev`. The device
-/// state (virtqueue + DMA bounce pages) sits behind its own lock, so I/O on
-/// vdb never waits for I/O on vdc.
-pub struct VirtioDisk {
-    /// A sleeping FIFO mutex (`sched::iolock`): the holder waits for the device, possibly for
-    /// seconds when the host is starved, and a `spin::Mutex` made every waiter spin with IRQs
-    /// masked, so CPUs missed their timer ticks (`[WDOG]`; lane f2fswatchdog). Callers that
-    /// cannot sleep spin with IRQ windows instead.
-    dev: sched::iolock::IoMutex<VirtioBlkDevice>,
-    capacity_sectors: u64,
-}
-
-impl VirtioDisk {
-    fn rw(&self, type_: u32, lba: u64, buf: *mut u8, len: usize) -> Result<(), crate::blockdev::BlkErr> {
-        self.rw_impl(type_, lba, buf, len, false)
+    /// One request of at most `MAX_IO_BYTES` on the lane of its kind.
+    /// `nowait`: fail with `Io` instead of waiting for a lane (panic path).
+    /// `flushed_before`: for a flush, `flush_started` when it was asked for.
+    fn request(&self, type_: u32, sector: u64, buf: *mut u8, span: usize, nowait: bool, flushed_before: u64) -> Result<(), crate::blockdev::BlkErr> {
+        use crate::blockdev::BlkErr;
+        let sleepable = !nowait && self.lanes.len() == LANES && sched::current_pid() != 0 && sched::irqctx::can_sleep();
+        let me = match type_ {
+            _ if !sleepable => LANE_ATOMIC,
+            VIRTIO_BLK_T_IN => LANE_READ,
+            VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_DISCARD => LANE_WRITE,
+            _ => LANE_FLUSH,
+        };
+        let lock = &self.lanes[me].slot;
+        let Some(slot) = (if nowait { lock.try_lock_nowait() } else { lock.lock_bounded() }) else { return Err(BlkErr::Io) };
+        // The holder of the atomic lane must not be preempted: on -smp 1 its
+        // non-sleeping waiters would spin with nobody left to finish the request.
+        // The preempt-off includes the long completion park (`park_until_irq`
+        // restarts the soft-lockup section per park, so a slow device is not
+        // reported as a lockup). It ends after the lane is released.
+        let _p = if sleepable { None } else { Some(PreemptOff::new()) };
+        let slot = slot; // dropped before `_p`
+        if type_ != VIRTIO_BLK_T_FLUSH {
+            return if self.do_io(me, &slot, type_, sector, buf, span, sleepable, nowait) { Ok(()) } else { Err(BlkErr::Io) };
+        }
+        if self.flush_done.load(Ordering::SeqCst) > flushed_before { return Ok(()); }
+        let mine = self.flush_started.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.do_io(me, &slot, type_, 0, buf, 0, sleepable, nowait) { return Err(BlkErr::Io); }
+        self.flush_done.fetch_max(mine, Ordering::SeqCst);
+        Ok(())
     }
-    /// `try`: fail with `Io` instead of waiting for the device lock (panic path).
-    fn rw_impl(&self, type_: u32, lba: u64, buf: *mut u8, len: usize, try_only: bool) -> Result<(), crate::blockdev::BlkErr> {
+
+    fn rw(&self, type_: u32, lba: u64, buf: *mut u8, len: usize, nowait: bool) -> Result<(), crate::blockdev::BlkErr> {
         use crate::blockdev::BlkErr;
         if len == 0 || len % SECTOR != 0 { return Err(BlkErr::BadBuffer); }
         if self.capacity_sectors != 0 && lba + (len / SECTOR) as u64 > self.capacity_sectors {
             return Err(BlkErr::OutOfRange);
         }
-        // Panic path: a single hold, never waits. Normal path: the lock is dropped and
-        // re-taken between MAX_IO_BYTES chunks (FIFO IoMutex hands it to the next
-        // waiter), so a long request never starves a queued reader. Nothing is kept
-        // across chunks: do_io uses the per-device DMA page only within one call, and a
-        // flush is a separate lock hold that orders after completed requests.
-        // The holder must not be preempted while it owns the device lock: on -smp 1 a
-        // preempted holder leaves every non-sleeping waiter spinning with no handoff to
-        // steal. The preempt-off lasts one chunk hold, including the long completion
-        // park (`park_until_irq` restarts the soft-lockup section per park, so a slow
-        // device is not reported as a lockup). Waiters still sleep and IRQs stay open.
+        // The lane is dropped and re-taken between MAX_IO_BYTES chunks (FIFO
+        // hand-off to the next waiter), so a long request never starves a queued one.
         let mut done = 0usize;
-        let mut held = if try_only {
-            match self.dev.try_lock_nowait() { Some(g) => Some(HeldNoPreempt { g, _p: PreemptOff::new() }), None => return Err(BlkErr::Io) }
-        } else { None };
         while done < len {
             let n = (len - done).min(MAX_IO_BYTES);
-            let ok = if let Some(dev) = held.as_mut() {
-                dev.do_io(type_, lba + (done / SECTOR) as u64, unsafe { buf.add(done) }, n)
-            } else {
-                let g = match self.dev.lock_bounded() { Some(g) => g, None => return Err(BlkErr::Io) };
-                let mut dev = HeldNoPreempt { g, _p: PreemptOff::new() };
-                dev.do_io(type_, lba + (done / SECTOR) as u64, unsafe { buf.add(done) }, n)
-            };
-            if !ok { return Err(BlkErr::Io); }
+            self.request(type_, lba + (done / SECTOR) as u64, unsafe { buf.add(done) }, n, nowait, 0)?;
             done += n;
         }
         Ok(())
@@ -1017,16 +1146,16 @@ impl crate::blockdev::BlockDevice for VirtioDisk {
     fn sector_size(&self) -> u32 { SECTOR as u32 }
     fn capacity_sectors(&self) -> u64 { self.capacity_sectors }
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), crate::blockdev::BlkErr> {
-        self.rw(VIRTIO_BLK_T_IN, lba, buf.as_mut_ptr(), buf.len())
+        self.rw(VIRTIO_BLK_T_IN, lba, buf.as_mut_ptr(), buf.len(), false)
     }
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), crate::blockdev::BlkErr> {
         // do_io only reads from `buf` for T_OUT (copies it into the DMA page).
-        self.rw(VIRTIO_BLK_T_OUT, lba, buf.as_ptr() as *mut u8, buf.len())
+        self.rw(VIRTIO_BLK_T_OUT, lba, buf.as_ptr() as *mut u8, buf.len(), false)
     }
-    /// Panic-path write: never waits for the device lock (nor its internal spinlock). The
+    /// Panic-path write: never waits for a lane (nor its internal spinlock) or the ring lock. The
     /// request itself still parks for its completion IRQ like any other.
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), crate::blockdev::BlkErr> {
-        self.rw_impl(VIRTIO_BLK_T_OUT, lba, buf.as_ptr() as *mut u8, buf.len(), true)
+        self.rw(VIRTIO_BLK_T_OUT, lba, buf.as_ptr() as *mut u8, buf.len(), true)
     }
     /// Commit the device's volatile write cache to stable storage.
     ///
@@ -1035,16 +1164,29 @@ impl crate::blockdev::BlockDevice for VirtioDisk {
     /// `fsync` that flushed every kernel-side buffer would still be making a
     /// promise it could not keep.
     fn flush(&self) -> Result<(), crate::blockdev::BlkErr> {
-        let mut d = self.dev.lock();
         // Without F_FLUSH the device is write-through (and sending T_FLUSH would be a spec violation).
-        if !d.has_flush { return Ok(()); }
-        if d.do_io(VIRTIO_BLK_T_FLUSH, 0, core::ptr::null_mut(), 0) {
-            Ok(())
-        } else {
-            Err(crate::blockdev::BlkErr::Io)
-        }
+        if !self.hw.has_flush { return Ok(()); }
+        // A flush that starts from here on covers every write that has completed by now.
+        let before = self.flush_started.load(Ordering::SeqCst);
+        self.request(VIRTIO_BLK_T_FLUSH, 0, core::ptr::null_mut(), 0, false, before)
     }
-    fn has_volatile_cache(&self) -> bool { self.dev.lock().has_flush }
+    fn has_volatile_cache(&self) -> bool { self.hw.has_flush }
+    fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
+        self.hw.discard.filter(|_| !self.no_discard.load(Ordering::Acquire))
+    }
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), crate::blockdev::BlkErr> {
+        use crate::blockdev::BlkErr;
+        let l = self.discard_limits().ok_or(BlkErr::Unsupported)?;
+        if nsect == 0 || nsect > l.max { return Err(BlkErr::BadBuffer); }
+        if lba.checked_add(nsect as u64).map_or(true, |end| end > self.capacity_sectors) { return Err(BlkErr::OutOfRange); }
+        let mut seg = [0u8; DISCARD_SEG];
+        seg[..8].copy_from_slice(&lba.to_le_bytes());
+        seg[8..12].copy_from_slice(&nsect.to_le_bytes());
+        // The header's sector is reserved for this type (0).
+        let r = self.request(VIRTIO_BLK_T_DISCARD, 0, seg.as_mut_ptr(), DISCARD_SEG, false, 0);
+        if r.is_err() && self.no_discard.load(Ordering::Acquire) { return Err(BlkErr::Unsupported); }
+        r
+    }
     // virtio-blk has no FUA: the default write + flush emulation applies.
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "vd" }
@@ -1077,14 +1219,22 @@ pub fn probe_all() -> alloc::vec::Vec<&'static VirtioDisk> {
                 crate::kenv::pci::serial_debug("); skipping a virtio-blk PCI function\n");
                 continue;
             }
-            if let Some(mut d) = unsafe { VirtioBlkDevice::new(pci, true) } {
+            if let Some((mut hw, queue)) = unsafe { VirtioBlkDevice::new(pci, true) } {
+                let Some(lanes) = alloc_lanes(queue.size) else { continue };
                 // The kernel command line is not handed over yet at probe time,
                 // so `virtio_blk.irq=0` is checked per wait (`irq_knob_on`).
-                unsafe { d.arm_irq(); }
-                let capacity_sectors = d.capacity_sectors;
-                let disk: &'static VirtioDisk = alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                    VirtioDisk { dev: sched::iolock::IoMutex::new(0, "VIRTIO_BLK", d), capacity_sectors },
-                ));
+                unsafe { hw.arm_irq(); }
+                let disk: &'static VirtioDisk = alloc::boxed::Box::leak(alloc::boxed::Box::new(VirtioDisk {
+                    capacity_sectors: hw.capacity_sectors,
+                    used: queue.used,
+                    last_used: AtomicU16::new(queue.last_used_idx),
+                    ring: sched::ksync::KSpinLock::new(queue),
+                    hw, lanes,
+                    dead: AtomicBool::new(false),
+                    no_discard: AtomicBool::new(false),
+                    flush_started: AtomicU64::new(0),
+                    flush_done: AtomicU64::new(0),
+                }));
                 out.push(disk);
             }
         }

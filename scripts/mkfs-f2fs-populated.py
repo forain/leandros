@@ -1750,10 +1750,20 @@ def main():
     if os.path.exists(p):
         bin_files.append(("killmt", p, 0o100755))
 
+    # mountopt: mount(8) options, fstab entries and the flags in /proc/self/mountinfo.
+    p = f"userland/mountopt/target/{_musl_triple}/release/mountopt"
+    if os.path.exists(p):
+        bin_files.append(("mountopt", p, 0o100755))
+
     # mmapfixrace: MAP_FIXED over a big range must not expose a hole to a sibling mmap.
     p = f"userland/mmapfixrace/target/{_musl_triple}/release/mmapfixrace"
     if os.path.exists(p):
         bin_files.append(("mmapfixrace", p, 0o100755))
+
+    # nfstest: the NFS client against a server of its own; build-all.sh sets the variable with CONFIG_NFS_FS=y.
+    p = f"userland/nfstest/target/{_musl_triple}/release/nfstest"
+    if os.environ.get("LEANDROS_NFSTEST") == "1" and os.path.exists(p):
+        bin_files.append(("nfstest", p, 0o100755))
 
     # tlbreuse: use-after-unmap / TLB shootdown reuse test (lane tlbreuse).
     p = f"userland/tlbreuse/target/{_musl_triple}/release/tlbreuse"

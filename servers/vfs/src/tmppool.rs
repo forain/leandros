@@ -35,12 +35,18 @@
 //! so all other fields are read and written as before.
 
 use core::ops::{Deref, DerefMut};
+use sched::share::{Limits, Payer, Refused, Shares};
 
 /// Ceiling of the growable pool (was a fixed 4096; lane tmpfsgrow, L5.8).
 /// Slot links are u16 (NIL = u16::MAX, the name index stores slot + 1) and a
 /// VMO identity keeps the slot in its low 16 bits, so 32768 is the largest
 /// power of two (the name index masks) that fits both.
 pub(crate) const MAX_TMP_FILES: usize = 32768;
+/// One user holds five eighths of the slots with files that have a name: a checkout or a build in /tmp takes many.
+pub(crate) const NAMED_SHARE: usize = MAX_TMP_FILES / 8 * 5;
+/// Another eighth is there for slots without a name (memfds, generated /proc files, unlinked files that are open), so a
+/// user with a full /tmp can still open those. The last eighth of the pool is for privileged tasks.
+pub(crate) const LIMITS: Limits = Limits { max: MAX_TMP_FILES, reserve: MAX_TMP_FILES / 8, share: NAMED_SHARE + MAX_TMP_FILES / 8 };
 /// Slots a fresh pool grows to on its first claim; every growth doubles.
 const FIRST_CAP: usize = 512;
 /// A stored path is shorter than this (PATH_MAX, NUL included).
@@ -146,6 +152,8 @@ pub(crate) struct TmpFileEntry {
     /// 64-bit object serial: unique over the whole uptime (never wraps, unlike `ino`), so it keys a named
     /// FIFO's ring: a recycled slot or a wrapped inode number never aliases a live ring.
     pub(crate) serial: u64,
+    /// The user the slot counts for: who claimed it, whoever owns the file later.
+    payer: Option<u32>,
 }
 
 impl TmpFileEntry {
@@ -154,7 +162,7 @@ impl TmpFileEntry {
                link_to: 0, link: alloc::vec::Vec::new(), len: 0,
                is_dir: false, is_fifo: false, is_link: false, is_sock: false, sock_id: 0, devtype: 0, rdev: 0,
                mode: 0, uid: 0, gid: 0,
-               atime: (0, 0), mtime: (0, 0), ctime: (0, 0), ino: 0, serial: 0 }
+               atime: (0, 0), mtime: (0, 0), ctime: (0, 0), ino: 0, serial: 0, payer: None }
     }
     #[inline] pub(crate) fn path(&self) -> &[u8] { &self.path }
     #[inline] pub(crate) fn in_use(&self) -> bool { self.in_use }
@@ -210,6 +218,9 @@ pub(crate) struct TmpPool {
     table:  alloc::vec::Vec<u16>,
     /// In-use slot count.
     count:  usize,
+    /// Slots by the user who claimed them, and those of them that have a name.
+    users:  Shares,
+    named:  Shares,
     /// Last inode number handed out; every claim takes the next one.
     next_ino: u64,
     /// Last object serial handed out (see `TmpFileEntry::serial`).
@@ -230,7 +241,7 @@ impl TmpPool {
         Self { e: Vec::new(), xattr: Vec::new(),
                parent: Vec::new(), first: Vec::new(), next: Vec::new(), prev: Vec::new(),
                hash: Vec::new(), phash: Vec::new(), nalias: Vec::new(), used: Vec::new(),
-               table: Vec::new(), count: 0, next_ino: 0, next_serial: 0 }
+               table: Vec::new(), count: 0, users: Shares::new(), named: Shares::new(), next_ino: 0, next_serial: 0 }
     }
 
     // ── growth ──────────────────────────────────────────────────────────────
@@ -391,18 +402,30 @@ impl TmpPool {
             .map(|(k, w)| k * 64 + (!*w).trailing_zeros() as usize)
     }
 
+    /// May `p` claim one more slot, for a file with a name if `named`?
+    pub(crate) fn may_claim(&self, p: Payer, named: bool) -> Result<(), Refused> {
+        if named && !p.privileged && self.named.of(p.uid) >= NAMED_SHARE { return Err(Refused::Share); }
+        LIMITS.check(p, self.users.of(p.uid), self.count)
+    }
+
     /// In-use slot count.
     pub(crate) fn count(&self) -> usize { self.count }
 
     /// Reset slot `idx` to a fresh in-use entry with `path` (all other fields
-    /// zero, no xattrs). Callers have length-checked `path` against `MAX_TMP_PATH`.
+    /// zero, no xattrs), which counts for the calling task's user. Callers have length-checked `path` against `MAX_TMP_PATH`.
     pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No) }
     /// The same for a snapshot of the kernel: an fd-owned slot that no lookup finds. `path` is only what readlink of the fd shows.
     pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap) }
     fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap) {
         let ephemeral = snap != Snap::No;
         self.release(idx);
+        let uid = sched::cred::payer().uid;
+        // No memory for a new user's count: this one goes uncounted.
+        let payer = if !self.users.add(uid) { None }
+            else if ephemeral || self.named.add(uid) { Some(uid) }
+            else { self.users.sub(uid); None };
         let e = &mut self.e[idx];
+        e.payer = payer;
         e.in_use = true;
         e.ephemeral = ephemeral;
         e.snap = snap;
@@ -424,13 +447,14 @@ impl TmpPool {
     /// the slot's VMO.
     pub(crate) fn release(&mut self, idx: usize) {
         if !self.e[idx].in_use { return; }
-        if self.e[idx].named() { self.index_remove(idx); }
+        if self.e[idx].named() { self.unname(idx); }
         let to = self.e[idx].link_to;
         if to != 0 && to - 1 < self.e.len() {
             self.nalias[to - 1] = self.nalias[to - 1].saturating_sub(1);
         }
         self.used[idx / 64] &= !(1u64 << (idx % 64));
         self.count -= 1;
+        if let Some(uid) = self.e[idx].payer { self.users.sub(uid); }
         self.e[idx] = TmpFileEntry::empty();
         self.xattr[idx] = None;
         // A directory is released only once empty (rmdir), so no child can
@@ -467,9 +491,15 @@ impl TmpPool {
         out
     }
 
+    /// Named slot `idx` leaves the index and its user's count of names.
+    fn unname(&mut self, idx: usize) {
+        self.index_remove(idx);
+        if let Some(uid) = self.e[idx].payer { self.named.sub(uid); }
+    }
+
     /// Drop a slot's name but keep the inode (see `tmp_drop_name`).
     pub(crate) fn make_nameless(&mut self, idx: usize) {
-        if self.e[idx].named() { self.index_remove(idx); }
+        if self.e[idx].named() { self.unname(idx); }
         self.e[idx].ephemeral = true;
         self.e[idx].unlinked = true;
         self.fsck("make_nameless");
@@ -598,6 +628,8 @@ impl TmpPool {
         }
         if links != total_alias { bad += 1; }
         if n != self.count { bad += 1; }
+        if self.e.iter().filter(|e| e.payer.is_some()).count() != self.users.total() { bad += 1; }
+        if self.e.iter().filter(|e| e.payer.is_some() && e.named()).count() != self.named.total() { bad += 1; }
         if self.table.iter().filter(|&&v| v != 0).count() != indexed { bad += 1; }
         let cap = self.e.len();
         for l in [self.xattr.len(), self.parent.len(), self.first.len(), self.next.len(),

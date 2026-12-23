@@ -158,6 +158,18 @@ impl ModFs {
         if !self.has_gate { a.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
         a
     }
+    /// EAGAIN unless the inode is as in `s` now.
+    fn same_now(&self, ino: Ino, s: &SetAttr) -> R<()> {
+        if s.mask & sa::IF_SAME == 0 { return Ok(()); }
+        let a = self.getattr(ino)?;
+        if s.same(a.uid, a.gid, a.mode) { Ok(()) } else { Err(EAGAIN) }
+    }
+    /// `s` for the module. One built before `xattr_change` does not know `sa::IF_SAME`: the comparison is made here, just before.
+    fn for_module(&self, ino: Ino, s: &SetAttr) -> R<SetAttr> {
+        if self.ops.xattr_change.is_some() { return Ok(*s); }
+        self.same_now(ino, s)?;
+        Ok(SetAttr { mask: s.mask & !sa::IF_SAME, ..*s })
+    }
     #[inline]
     fn se(&self, mut e: Entry) -> Entry { e.attr = self.sa(e.attr); e }
     fn sp(&self, k: &KPostAttrs) -> PostAttrs {
@@ -249,9 +261,11 @@ impl SuperOps for ModFs {
     fn atomic_trunc(&self) -> bool { self.flags & KFSI_ATOMIC_TRUNC != 0 }
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
     fn has_gate(&self) -> bool { self.has_gate }
+    fn direct_open(&self) -> bool { self.direct() }
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
     fn umount_begin(&self) { if let Some(f) = self.ops.umount_begin { f(self.sb) } }
     fn finish(&self) -> R<()> { match self.ops.finish { None => Ok(()), Some(f) => match f(self.sb) { 0 => Ok(()), r => Err(e(r)) } } }
+    fn stat_ino(&self, ino: Ino) -> u64 { self.ops.stat_ino.map_or(ino.0, |f| f(self.sb, ino.0)) }
     fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
         let mut g = BOUND.lock();
         g.retain(|b| b.0 != self.sb);
@@ -313,11 +327,13 @@ impl InodeOps for ModFs {
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let f = self.ops.setattr.ok_or(EROFS)?;
+        let sa = &self.for_module(ino, sa)?;
         let mut a = Attr::default();
         match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
     fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let Some(f) = self.ops.setattr_fh else { return self.setattr(ino, sa, cx) };
+        let sa = &self.for_module(ino, sa)?;
         let mut a = Attr::default();
         match f(self.sb, ino.0, fh.0, sa, cx, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
@@ -386,6 +402,11 @@ impl InodeOps for ModFs {
             r => Err(e(r)),
         }
     }
+    fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
+        // without the other half a pin would never end
+        match (self.ops.pin_inode, self.ops.unpin_inode) { (Some(f), Some(_)) => match f(self.sb, ino.0, gen.0) { r if r < 0 => Err(e(r)), r => Ok(r != 0) }, _ => Ok(false) }
+    }
+    fn unpin_inode(&self, ino: Ino) { if let Some(f) = self.ops.unpin_inode { f(self.sb, ino.0) } }
     fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
         let Some(f) = self.ops.link_x else { return self.link(ino, dir, name, cx).map(|x| (x, PostAttrs::NONE)) };
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
@@ -412,6 +433,14 @@ impl InodeOps for ModFs {
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
         let f = self.ops.xattr_remove.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len()) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let Some(f) = self.ops.xattr_change else {
+            self.same_now(ino, seen)?;
+            return match v { Some(v) => self.xattr_set(ino, ns, name, v, flags), None => self.xattr_remove(ino, ns, name) };
+        };
+        let (b, flags) = match v { Some(v) => (v, flags & !KXA_REMOVE), None => (&[][..], KXA_REMOVE) };
+        match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len(), b.as_ptr(), b.len(), flags, seen) { 0 => Ok(()), r => Err(e(r)) }
     }
     fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> {
         match self.ops.remote_access { None => Ok(()), Some(f) => match f(self.sb, ino.0, mask, cx) { 0 => Ok(()), r => Err(e(r)) } }
@@ -539,8 +568,8 @@ impl AddressSpaceOps for ModFs {
     fn invalidate(&self, ino: Ino, off: u64, len: u64) { if let Some(f) = self.ops.invalidate { f(self.sb, ino.0, off, len) } }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         let f = self.ops.writepages.ok_or(EOPNOTSUPP)?;
-        let v: Vec<KDirtyPage> = pages.iter().map(|p| KDirtyPage { pgoff: p.pgoff, frame_va: p.frame_va, len: p.len, _pad: 0 }).collect();
-        match f(self.sb, ino.0, v.as_ptr(), v.len()) { 0 => Ok(()), r => Err(e(r)) }
+        // One layout (asserted beside `KDirtyPage`).
+        match f(self.sb, ino.0, pages.as_ptr() as *const KDirtyPage, pages.len()) { 0 => Ok(()), r => Err(e(r)) }
     }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;

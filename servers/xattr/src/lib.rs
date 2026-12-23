@@ -166,6 +166,9 @@ pub struct Cred {
     /// through the per-capability evaluation instead. Mount roots stay gated
     /// on it (stricter than before, never looser).
     pub host_root: bool,
+    /// Kernel code that moves ACLs between file systems (an overlay's access to its layers): getxattr and setxattr carry the
+    /// kernel ids as they are stored, not those of `view`. Rights are still judged by `view`.
+    pub acl_raw: bool,
     /// Effective capabilities of the caller (every namespace). `Cred::new`
     /// gives a fsuid-0 kernel-private caller all of them.
     pub caps: u64,
@@ -184,9 +187,11 @@ pub fn chmod_filter_mode_c(cred: &Cred, meta: &FileMeta, mode: u32) -> u32 {
 impl Cred {
     pub const fn new(euid: u32, egid: u32) -> Self {
         Cred { euid, egid, ngroups: 0, groups: [0; NGROUPS_MAX],
-               host_root: euid == 0, caps: if euid == 0 { u64::MAX } else { 0 }, view: IdView::HOST }
+               host_root: euid == 0, acl_raw: false, caps: if euid == 0 { u64::MAX } else { 0 }, view: IdView::HOST }
     }
     pub const ROOT: Cred = Cred::new(0, 0);
+    /// The view that ids in an ACL are translated with for this caller.
+    pub fn acl_view(&self) -> &IdView { if self.acl_raw { &IdView::HOST } else { &self.view } }
     /// Attach the caller's namespace view and effective caps. A fsuid-0 task
     /// outside the initial user namespace is NOT host root.
     pub fn with_ns(mut self, view: IdView, caps: u64) -> Self {

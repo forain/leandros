@@ -32,6 +32,7 @@
 //!   kfail     -- opt-in (boot kmem.failinj=1): kernel-heap allocation failure injection over a syscall corpus (kfail.rs)
 //!   ckbuf     -- opt-in (boot kmem.failinj=1): inotify reads and queues, remount and umount with long lists and no block above 32 KiB (ckbuf.rs)
 //!   mntgrow   -- opt-in (boot kmem.failinj=1): mounts, namespace copies and fanotify permission events while no block above 32 KiB is to be had (mntgrow.rs)
+//!   shares    -- opt-in: tables that all users share: one user takes its part, others still get places (shares.rs)
 //!   procseq   -- opt-in (boot kmem.failinj=1): /proc files made in page-sized pieces: maps, smaps, arguments, mount and socket
 //!                tables, fanotify reads: same text for any read size, nothing cut, ENOMEM and no panic (procseq.rs); procbench times them
 //!   kfrag     -- opt-in (runtests `oomkfrag`): memory fragmented into single pages, then paths that need a large
@@ -54,6 +55,7 @@ mod memcg;
 mod procseq;
 mod ckbuf;
 mod mntgrow;
+mod shares;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,7 +84,7 @@ extern "C" {
     fn __errno_location() -> *mut i32;
     fn setuid(uid: u32) -> i32;
     fn setgid(gid: u32) -> i32;
-    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn writev(fd: i32, iov: *const Iov, cnt: i32) -> isize;
     fn readv(fd: i32, iov: *const Iov, cnt: i32) -> isize;
     fn poll(fds: *mut u8, nfds: u64, timeout: i32) -> i32;
@@ -1835,7 +1837,7 @@ fn case_knofail() -> u32 {
         println!("knofail frag wait: {} errno={e} fragwaits=+{d}", if ok { "ok" } else { "BAD" });
         if !ok { extra += 1; knofail_bad("frag wait", format!("errno={e},fragwaits={d}")); }
     }
-    // The same wait past its limit (30 s, 300 ms here): memory is free, so only the limit can start a kill. The hog must die, once;
+    // The same wait past its limit (10 s, 300 ms here): memory is free, so only the limit can start a kill. The hog must die, once;
     // the buddy stops failing when it has (or after 5 s).
     {
         cmd("nofail fraglimit 300");
@@ -2875,6 +2877,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("procseq-child") { procseq::child(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("ckbuf") { std::process::exit(ckbuf::run(&std::env::args().nth(2).unwrap_or_default())); }
     if std::env::args().nth(1).as_deref() == Some("mntgrow") { std::process::exit(mntgrow::run(&std::env::args().nth(2).unwrap_or_default())); }
+    if std::env::args().nth(1).as_deref() == Some("shares") { std::process::exit(shares::run(&std::env::args().nth(2).unwrap_or_default())); }
     if std::env::args().nth(1).as_deref() == Some("procseq") { std::process::exit(procseq::run() as i32); }
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {

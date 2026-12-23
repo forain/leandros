@@ -436,6 +436,7 @@ class Pop:
                 w32(c, 3352, log_seg[3])
                 w16(c, 3356, data_off)
                 w16(c, 3358, node_off)
+                f2fslx.mark_resv(c, 0)
                 f2fslx.seal_cp(c)
                 for t in range(6):
                     src = ssa.get(log_seg[t], bytearray(BLOCK))

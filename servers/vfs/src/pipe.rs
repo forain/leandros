@@ -95,6 +95,21 @@ pub(super) struct PipeRing {
     pub(super) w_opens:     u32,
     /// Absolute path the named FIFO was first opened through (NUL-terminated); empty for an anonymous pipe.
     pub(super) fifo_path:   alloc::vec::Vec<u8>,
+    /// The user the ring counts for in [`Rings::users`], from [`Rings::take`] until [`give_back`].
+    payer:       Option<u32>,
+    /// Owner, group and permission bits. A pipe's own (its creator, 0600, changed by fchown and fchmod); for a FIFO those of
+    /// its inode at the last open, asked only once the inode is gone.
+    pub(super) meta: xattr::FileMeta,
+}
+
+/// Until a FIFO's open has set its inode's.
+const OWNERLESS: xattr::FileMeta = xattr::FileMeta { mode: 0o600, uid: 0, gid: 0 };
+
+/// One user holds a quarter of the pipes, and their buffers an eighth of RAM (Linux `pipe-user-pages-hard`, by real user
+/// too); the last eighth of the table is for privileged tasks.
+fn pipe_limits() -> sched::share::Limits {
+    let ram = mm::buddy::total_pages() / 8 / (PIPE_RING_SIZE / 4096);
+    sched::share::Limits { max: MAX_PIPES, reserve: MAX_PIPES / 8, share: ram.clamp(1024, MAX_PIPES / 4) }
 }
 
 impl PipeRing {
@@ -106,6 +121,8 @@ impl PipeRing {
             seq: 0,
             reserved: 0, taking: 0, live: false, gen: 0,
             fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
+            payer: None,
+            meta: OWNERLESS,
         }
     }
 
@@ -169,8 +186,10 @@ impl PipeRing {
     }
 
     /// A ring from `RINGS` begins its life as a pipe.
-    fn begin(&mut self, buf: alloc::vec::Vec<u8>) {
+    fn begin(&mut self, buf: alloc::vec::Vec<u8>, payer: u32, meta: xattr::FileMeta) {
         self.buf = buf;
+        self.payer = Some(payer);
+        self.meta = meta;
         self.live = true;
         LIVE.fetch_add(1, Relaxed);
     }
@@ -221,8 +240,30 @@ struct Rings {
     made: usize,
     /// Named FIFOs: mount port, key, ring. An entry may outlive the FIFO for a moment: the ring's own fields decide.
     fifos: alloc::vec::Vec<(u32, u64, u32)>,
+    /// How many rings each user has.
+    users: sched::share::Shares,
 }
-static RINGS: Mutex<Rings> = Mutex::new(Rings { unused: alloc::vec::Vec::new(), made: 0, fifos: alloc::vec::Vec::new() });
+static RINGS: Mutex<Rings> = Mutex::new(Rings { unused: alloc::vec::Vec::new(), made: 0, fifos: alloc::vec::Vec::new(),
+    users: sched::share::Shares::new() });
+
+impl Rings {
+    /// A ring for `payer`, counted for it. Ok(None): more must be made first ([`grow`]).
+    fn take(&mut self, payer: sched::share::Payer) -> Result<Option<u32>, sched::share::Refused> {
+        pipe_limits().check(payer, self.users.of(payer.uid), self.users.total())?;
+        let Some(i) = self.unused.pop() else { return Ok(None) };
+        if !self.users.add(payer.uid) {
+            self.unused.push(i);
+            return Err(sched::share::Refused::Full);
+        }
+        Ok(Some(i))
+    }
+}
+
+/// ENFILE, and a line in the log when it was the table and not the user's share.
+pub(super) fn no_pipe(e: sched::share::Refused) -> i32 {
+    if e == sched::share::Refused::Full { report_pool_full("pipe", MAX_PIPES); }
+    -23
+}
 
 /// A pipe: the number of its ring, and the generation the ring has while it is this pipe's.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,26 +312,28 @@ fn grow(seen: usize) -> bool {
     true
 }
 
-/// A ring for pipe(2) with one end of each kind. None: the limit, or no memory.
-pub(super) fn new_pipe(buf: alloc::vec::Vec<u8>) -> Option<RingId> {
+/// A ring for pipe(2) with one end of each kind; `meta`: its owner and mode. Err: the user's share, the limit, or no memory.
+pub(super) fn new_pipe(buf: alloc::vec::Vec<u8>, payer: sched::share::Payer, meta: xattr::FileMeta) -> Result<RingId, sched::share::Refused> {
     let i = loop {
         let seen = {
             let mut t = RINGS.lock();
-            if let Some(i) = t.unused.pop() { break i as usize; }
+            if let Some(i) = t.take(payer)? { break i; }
             t.made
         };
-        if !grow(seen) { return None; }
+        if !grow(seen) { return Err(sched::share::Refused::Full); }
     };
-    let mut r = ring(i).lock();
-    r.begin(buf);
+    let mut r = ring(i as usize).lock();
+    r.begin(buf, payer.uid, meta);
     r.readers = 1;
     r.writers = 1;
-    Some(RingId { idx: i as u32, gen: r.gen })
+    Ok(RingId { idx: i, gen: r.gen })
 }
 
 /// The ring of `id`, which [`PipeRing::settle`] ended, can be used again. Not with its lock held.
 fn give_back(id: RingId) {
     let mut t = RINGS.lock();
+    let payer = ring(id.index()).lock().payer.take();
+    if let Some(uid) = payer { t.users.sub(uid); }
     if let Some(p) = t.fifos.iter().position(|f| f.2 == id.idx) { t.fifos.swap_remove(p); }
     if id.gen != u32::MAX { t.unused.push(id.idx); } // else the generations are used up
     drop(t);
@@ -298,8 +341,8 @@ fn give_back(id: RingId) {
 }
 
 /// The locked ring of the named FIFO (`port`, `key`); made when there is none, or ENXIO if not `make`. The caller
-/// registers its end before it lets the lock go.
-pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool) -> Result<(RingId, RingGuard), i32> {
+/// registers its end before it lets the lock go. A new one counts for `payer`.
+pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool, payer: sched::share::Payer) -> Result<(RingId, RingGuard), i32> {
     let mut new: Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> = None;
     loop {
         let mut t = RINGS.lock();
@@ -318,16 +361,20 @@ pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool) -> Result<
             new = Some((buf, fp));
             continue;
         }
-        if t.unused.is_empty() {
-            let seen = t.made;
-            drop(t);
-            if !grow(seen) { report_pool_full("pipe", MAX_PIPES); return Err(-23); }
-            continue;
-        }
         if t.fifos.try_reserve(1).is_err() { return Err(-23); }
-        let (Some(i), Some((buf, fp))) = (t.unused.pop(), new.take()) else { return Err(-23) };
+        let i = match t.take(payer) {
+            Ok(Some(i)) => i,
+            Ok(None) => {
+                let seen = t.made;
+                drop(t);
+                if !grow(seen) { return Err(no_pipe(sched::share::Refused::Full)); }
+                continue;
+            }
+            Err(e) => { drop(t); return Err(no_pipe(e)); }
+        };
+        let (buf, fp) = new.take().unwrap_or_default();
         let mut r = ring(i as usize).lock();
-        r.begin(buf);
+        r.begin(buf, payer.uid, OWNERLESS);
         r.fifo = key;
         r.fifo_port = port;
         r.fifo_path = fp;
@@ -339,6 +386,72 @@ pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool) -> Result<
 pub(super) fn fifo_in_use(port: u32, key: u64) -> bool {
     let t = RINGS.lock();
     t.fifos.iter().any(|f| (f.0, f.1) == (port, key) && { let r = ring(f.2 as usize).lock(); r.fifo == key && r.fifo_port == port })
+}
+
+/// Which pipe a ring is, and what its inode says: (FIFO key, its mount, (mode, owner, group)).
+type RingIdent = (u64, u32, (u16, u32, u32));
+/// None: the pipe is gone.
+pub(super) fn ring_ident(id: RingId) -> Option<RingIdent> {
+    let r = lock(id)?;
+    Some((r.fifo, r.fifo_port, (r.meta.mode, r.meta.uid, r.meta.gid)))
+}
+/// Owner, group and mode for fstat.
+pub(super) fn meta(id: RingId) -> xattr::FileMeta { lock(id).map_or(OWNERLESS, |r| r.meta) }
+
+/// fchmod (`Ok`) or fchown (`Err`, `u32::MAX` leaves the owner or the group) of the open pipe or FIFO `ring`. A FIFO's inode is
+/// changed, whatever name it has now; a pipe, or a FIFO that is gone from its file system, has its owner and mode in the ring.
+pub(super) fn ring_change(pid: u32, ring: RingId, to: Result<u32, (u32, u32)>) -> Message {
+    let Some((fifo, port, _)) = ring_ident(ring) else { return err_reply(-9) };
+    let cred = cred_of(pid);
+    if fifo != 0 {
+        let id = fifo & !(1 << 63);
+        let done = if port == TMPFS_SB {
+            let mut tmp = TMP_FILES.lock();
+            let i = tmp.iter().position(|e| e.in_use() && e.is_fifo && e.serial == id);
+            i.map(|i| {
+                let r = match to { Ok(mode) => tmp_chmod(&mut tmp, i, &cred, mode), Err((u, g)) => apply_chown(&mut tmp, i, &cred, u, g) };
+                (reply_val(&r), Some(tmp_meta(&tmp[i])))
+            })
+        } else {
+            fscore::serve::get(port).and_then(|sv| Some((sv.fifo_change(&FSCORE_HOST, id, pid, to)?, sv.fifo_meta(&FSCORE_HOST, id))))
+        };
+        if let Some((r, now)) = done {
+            if let (Some(now), Some(mut r)) = (now, lock(ring)) { r.meta = now; }
+            return make_reply(r);
+        }
+    }
+    let Some(mut r) = lock(ring) else { return err_reply(-9) };
+    let m = &mut r.meta;
+    match to {
+        Ok(mode) => {
+            if cred.euid != m.uid && !cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid) { return err_reply(-1); } // EPERM
+            m.mode = m.mode & !0o7777 | xattr::chmod_filter_mode_c(&cred, m, mode) as u16 & 0o7777;
+        }
+        Err((uid, gid)) => {
+            if !chown_ok(&cred, m.uid, m.gid, uid, gid) { return err_reply(-1); } // EPERM
+            if uid != u32::MAX { m.uid = uid; }
+            if gid != u32::MAX { m.gid = gid; }
+            m.mode &= if m.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+        }
+    }
+    ok_reply()
+}
+
+/// May `pid` open the pipe or FIFO `who` with the rights `want`? A FIFO is asked by its inode, with the mode and ACL it has now.
+pub(super) fn ring_may(pid: u32, who: &RingIdent, want: u8) -> bool {
+    let (fifo, port, (mode, uid, gid)) = *who;
+    let cred = cred_of(pid);
+    if fifo != 0 {
+        let id = fifo & !(1 << 63);
+        if port == TMPFS_SB {
+            let tmp = TMP_FILES.lock();
+            let i = tmp.iter().position(|e| e.in_use() && e.is_fifo && e.serial == id);
+            if let Some(i) = i { return tmp_may(&tmp, i, &cred, want); }
+        } else if let Some(ok) = fscore::serve::get(port).and_then(|sv| sv.fifo_may(&FSCORE_HOST, id, want, pid)) {
+            return ok;
+        }
+    }
+    xattr::may_access(&xattr::FileMeta { mode, uid, gid }, &cred, None, want)
 }
 
 /// The buffer of a new ring; allocated with no lock held.

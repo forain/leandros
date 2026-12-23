@@ -74,8 +74,8 @@ One evaluator decides every filesystem permission question: `xattr::may_access` 
 | `execve` | the execute bit on the final ELF or interpreter, not only on `#!` scripts (a `0644` ELF used to run for anyone) |
 | `access` / `faccessat` | the **real** ids, unless `AT_EACCESS` asks for the effective ones |
 | `link` to another user's file | refused unless the caller could read and write it (`protected_hardlinks`), on every filesystem |
-| Following a symlink that ends a path, in a sticky directory everyone may write to | only for the link's owner, or when the directory's owner made it (`protected_symlinks`); `EACCES`, for root too |
-| `open(O_CREAT)` of an existing file or FIFO of another user in a sticky directory everyone (or, with 2, its group) may write to | `EACCES` unless the directory's owner owns it, for root too (`protected_regular` = 2, `protected_fifos` = 1). All four rules are switched in `/proc/sys/fs/` |
+| Following a symlink that ends a path, in a sticky directory everyone may write to | only for the link's owner, or when the directory's owner made it (`protected_symlinks`); `EACCES`, for root too. `link/.` counts as ending in the link (Linux: as leading through it), because paths are normalised before the walk |
+| `open(O_CREAT)` of an existing file or FIFO of another user in a sticky directory everyone (or, with 2, its group) may write to | `EACCES` unless the directory's owner owns it, for root too (`protected_regular` = 2, `protected_fifos` = 1). For a file that is bind-mounted alone the directory of its mount point counts. All four rules are switched in `/proc/sys/fs/` |
 | `chmod`/`chown` of a tmpfs mount root | `EPERM` (root: a no-op only if unchanged) |
 
 Device nodes follow udev's defaults: block devices and `/dev/loop-control` `root:disk 0660`; evdev `root:input 0660`, and for keyboards and mice the login session on screen as well, which is stricter than Linux ([../input.md](../input.md)); the DRM primary node and `/dev/fb0` `root:video 0660`; `/dev/pipewire` `root:audio 0660`; render nodes `0666`. Before this, uid 1000 could read `/dev/vdb` raw.

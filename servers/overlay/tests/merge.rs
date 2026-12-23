@@ -108,3 +108,24 @@ fn lower_only_ro() {
     assert_eq!(n, [".", "..", "a", "b"]);
     assert_ne!(lk(&o, o.root(), "a").unwrap().ino, lk(&o, o.root(), "b").unwrap().ino); // tagged, distinct layers
 }
+
+/// `Serve` asks for access ACLs only where the file system says it has them.
+#[test]
+fn an_overlay_has_acls() {
+    let (up, lo) = (RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let f = mk(&lo, lo.root(), "f", NewNode::Reg);
+    lo.xattr_set(f, XattrNs::System, b"posix_acl_access", b"value", 0).unwrap();
+    let ro = OvlFs::new(vec![layer(&up), layer(&lo)], true, false, cx()).unwrap();
+    let rw = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("{e:?}"));
+    for (o, ronly) in [(&*ro, true), (&*rw, false)] {
+        let i = o.info().features;
+        assert!(i.has(FsFeatures::ACL) && i.has(FsFeatures::XATTR) && i.has(FsFeatures::PCREAD));
+        assert_eq!(i.has(FsFeatures::RDONLY), ronly);
+        let e = lk(o, o.root(), "f").unwrap();
+        assert_eq!(e.attr.attributes & ATTR_NO_ACL, 0);
+        let mut v = vec![];
+        o.xattr_get(e.ino, XattrNs::System, b"posix_acl_access", &mut v).unwrap();
+        assert_eq!(v, b"value");
+    }
+}

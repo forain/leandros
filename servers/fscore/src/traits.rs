@@ -27,6 +27,9 @@ pub trait SuperOps {
     fn root(&self) -> Ino;
     fn statfs(&self) -> R<StatFs>;
     fn sync_fs(&self, wait: bool) -> R<()>;
+    /// `sync_fs(true)` for a caller who may be killed while it runs (sync, syncfs, the sync before an unmount): one that can take
+    /// long asks `killed` between two steps and ends with EINTR. What is left stays for the next sync.
+    fn sync_fs_killable(&self, _killed: &dyn Fn() -> bool) -> R<()> { self.sync_fs(true) }
     fn reconfigure(&self, _ctx: &FsContext) -> R<()> { Err(EINVAL) }
     /// Handles: ESTALE on generation mismatch.
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;
@@ -46,17 +49,21 @@ pub trait SuperOps {
     /// `drop_block_caches` and reports nothing.
     fn drop_block_caches_counted(&self) -> (usize, usize) { self.drop_block_caches(); (0, 0) }
     fn shutdown(&self) {}
+    /// umount(2) with MNT_FORCE (Linux `umount_begin`), before it is known whether the mount is busy: a file system that waits for a
+    /// server ends the waiting calls and starts no new ones. Must not wait. Default: nothing, a local one has nobody to wait for.
+    fn umount_begin(&self) {}
     /// Finish the volume for reboot, poweroff, kexec and remount read-only: everything dirty is already written back
     /// (the generic layer did `writepages`), now commit it and leave the medium clean (unmount record, log covered).
     /// The mount stays usable read-only afterwards. May sleep. Default: nothing to finish.
     fn finish(&self) -> R<()> { Ok(()) }
-    /// umount(2) with MNT_FORCE, before anything else: end every wait for a server that may never answer. What is not written
-    /// is lost. May not sleep for the server.
-    fn umount_begin(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.
     fn trait_mutations(&self) -> bool { false }
+    /// `st_ino` of `ino`. A filesystem whose nodes share an inode number, or change it, gives them numbers from [`INO_ALIAS`]
+    /// on: only for those `Serve` asks (memory only then, must not sleep). A stacking filesystem asks its layers for any file
+    /// with several names.
+    fn stat_ino(&self, ino: Ino) -> u64 { ino.0 }
     /// `open` honours `O_TRUNC` itself (FUSE ATOMIC_O_TRUNC): the generic layer does not truncate first.
     fn atomic_trunc(&self) -> bool { false }
     fn remap(&self) -> Option<&dyn RemapOps> { None }
@@ -65,6 +72,9 @@ pub trait SuperOps {
     fn has_ioctl(&self) -> bool { false }
     /// `gate` is implemented and nodes may carry `ATTR_GATED` / `ATTR_GATE_WR` (a loadable module must opt in: `KFSI_GATE`).
     fn has_gate(&self) -> bool { false }
+    /// The mount's messages go to `Serve::handle` and nothing else, so the VFS may open, stat and close its files without one
+    /// (`Serve::set_direct`; a loadable module says so with `KFSI_DIRECT`).
+    fn direct_open(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
     /// `fscore.fs=<list>`; xfs/fuse only, f2fs no longer uses it); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]
@@ -155,6 +165,15 @@ pub trait InodeOps {
     /// Appends NUL-terminated full names (`user.foo\0`).
     fn xattr_list(&self, _ino: Ino, _out: &mut Vec<u8>) -> R<()> { Ok(()) }
     fn xattr_remove(&self, _ino: Ino, _ns: XattrNs, _name: &[u8]) -> R<()> { Err(EOPNOTSUPP) }
+    /// Set (`Some`) or remove an attribute, only while the inode is as in `seen` ([`SetAttr::same`]), else EAGAIN. A filesystem
+    /// that keeps attributes compares in the hold that makes the change; here it is only just before.
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        if seen.mask & sa::IF_SAME != 0 {
+            let a = self.getattr(ino)?;
+            if !seen.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
+        }
+        match v { Some(v) => self.xattr_set(ino, ns, name, v, flags), None => self.xattr_remove(ino, ns, name) }
+    }
     /// Permission gate of a node whose `Attr::attributes` carries `ATTR_GATED` (never asked for others): `Ok` lets the walk
     /// search / follow / readlink it. Runs on dcache hits too, so a cached lookup cannot bypass it.
     fn gate(&self, _ino: Ino, _a: Access, _cx: &Cx) -> R<()> { Ok(()) }
@@ -177,6 +196,8 @@ pub trait FileOps {
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
+    /// The same for another inode: an open that looks at nothing of the caller. `gen` as in `open_gen`.
+    fn open_plain(&self, _ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { None }
     /// close(2) of a descriptor (Linux `->flush`): write back and report the error to the closer.
     /// Dirty pages stay dirty when it fails. Default: nothing to flush.
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }

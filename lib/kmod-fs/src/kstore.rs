@@ -18,6 +18,10 @@ impl ModKStore {
     fn has_shrink(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, note_grown_if) + 8 }
     /// The kernel's table has `wb_epoch` and `take_dirty_from`.
     fn has_scan(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, take_dirty_from) + 8 }
+    /// The file is mapped somewhere (true when the kernel cannot say).
+    pub fn is_mapped(&self, key: u64) -> bool {
+        (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, users) + 8 || (self.ops.users)(key) != 0
+    }
     /// The kernel's table (module side only: needs the `kapi_kstore_ops` symbol).
     pub fn from_kernel() -> Self { ModKStore { ops: unsafe { &*crate::abi::sys_fsk::kapi_kstore_ops() } } }
 }

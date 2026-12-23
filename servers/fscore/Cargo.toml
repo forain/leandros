@@ -14,6 +14,8 @@ default = ["kernel"]
 kernel = ["dep:ipc"]
 # Page store over the kernel page cache (`mm::pagecache`); xfs/f2fs servers turn it on.
 kstore = ["kernel", "dep:mm", "dep:sched"]
+# The mount options of nfs and nfs4 (CONFIG_NFS_FS).
+nfs = []
 
 [dependencies]
 spin   = { workspace = true }
@@ -31,8 +33,30 @@ required-features = ["kernel"]
 name = "filemap"
 required-features = ["kernel"]
 [[test]]
+name = "open_rights"
+required-features = ["kernel"]
+[[test]]
 name = "serve_walk"
 required-features = ["kernel"]
 [[test]]
 name = "fscgen"
+required-features = ["kernel"]
+[[test]]
+name = "syncer"
+required-features = ["kernel"]
+[[test]]
+name = "pattr"
+required-features = ["kernel"]
+[[test]]
+name = "perm_all"
+required-features = ["kernel"]
+[[test]]
+name = "openfiles"
+required-features = ["kernel"]
+# A benchmark, run by hand (see the file).
+[[test]]
+name = "metabench"
+required-features = ["kernel"]
+[[test]]
+name = "small_blocks"
 required-features = ["kernel"]

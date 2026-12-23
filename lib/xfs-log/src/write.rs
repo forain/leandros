@@ -27,14 +27,14 @@
 //! intents, no concurrency, no log stripe unit, internal log only.
 use crate::items::*;
 use crate::log::*;
-use crate::replay::{crc_off, lsn_off};
+use crate::replay::{crc_off, id_offs, lsn_off};
 use crate::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
 use core::ops::Bound;
-use core::sync::atomic::{AtomicBool, Ordering as AtOrd};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtOrd};
 use xfs_core::crc::{cksum, cksum_parts, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
 use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
@@ -71,6 +71,9 @@ pub const BLFT_DIR_DATA: u16 = 11;
 pub const BLFT_DIR_LEAF1: u16 = 13;
 pub const BLFT_SYMLINK: u16 = 9;
 pub const BLFT_DIR_FREE: u16 = 12;
+/// A leaf of a node-form directory, and a node block above the leaves.
+pub const BLFT_DIR_LEAFN: u16 = 14;
+pub const BLFT_DA_NODE: u16 = 15;
 pub const BLFT_ATTR_LEAF: u16 = 16;
 /// AGF sector tag (flags 0x2800 on the AGF buffer items of a Linux log).
 pub const BLFT_AGF: u16 = 5;
@@ -146,7 +149,25 @@ struct Buf {
     /// recreates them at recovery), the buffer only has to go home. Its AIL position stays at the
     /// first checkpoint until then, so the tail cannot pass the ICREATE item.
     ordered: bool,
+    /// Tick of the last use (`XLog::touch`).
+    used: AtomicU32,
 }
+
+/// An inode in core: its disk-form bytes.
+struct CInode {
+    raw: Vec<u8>,
+    /// Tick of the last use (`XLog::touch`).
+    used: AtomicU32,
+}
+impl core::ops::Deref for CInode {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.raw
+    }
+}
+
+/// Age classes `evict_clean` tells apart.
+const AGES: usize = 64;
 
 struct CilEntry {
     /// Formatted regions, the item's format region first.
@@ -303,6 +324,10 @@ impl Txn {
     pub fn is_dirty(&self) -> bool {
         !self.bufs.is_empty() || !self.inodes.is_empty() || !self.invals.is_empty() || !self.raw.is_empty() || !self.ordered.is_empty() || !self.forgot.is_empty()
     }
+    /// Whether this transaction has locked `agno`.
+    pub fn has_ag(&self, agno: u32) -> bool {
+        self.ag_locked.contains(&agno)
+    }
     /// AGs this transaction has locked.
     pub fn locked_ags(&self) -> Vec<u32> {
         self.ag_locked.iter().copied().collect()
@@ -363,7 +388,11 @@ pub struct XLog<D: LogDev> {
     /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
     pub fault_trans_alloc: Option<u32>,
     bufs: BTreeMap<u64, Buf>,
-    inodes: BTreeMap<u64, Vec<u8>>,
+    inodes: BTreeMap<u64, CInode>,
+    /// The clock of the cache: goes on as entries come in (`new_entry`).
+    tick: u32,
+    /// Entries that came in since the last tick.
+    fresh: usize,
     rng: u64,
     /// Cached buffers and inodes above which clean ones are evicted (0 = never).
     pub cache_max: usize,
@@ -383,12 +412,15 @@ pub struct XLog<D: LogDev> {
     pub ino_break: u32,
     /// Tests: a deliberately broken variant of the directory writer (0 = none), see `dir.rs`:
     /// 1 no best-free table in data blocks, 2 leaf table unsorted, 3 (unused), 4 mkdir does not raise the parent's link count, 5 ".." not updated by a move,
-    /// 6 ftype 0 in new entries.
+    /// 6 ftype 0 in new entries, 7 the node form's parent hashes are not kept, 8 its free index is not kept, 9 a split
+    /// leaf's sibling pointer is not set.
     pub dir_break: u32,
     /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
     pub wr_break: u32,
     /// Tests: deliberately broken variants of the attribute writer (`ATTR_BREAK_*` bits), see `attr.rs`.
     pub attr_brk: u32,
+    /// An unlinked inode that a failed creation could not free again: whoever called takes it from here and frees it later.
+    pub unfreed: Option<u64>,
 }
 
 /// `attr_brk`: the attribute fork of an inode is never logged (only the core).
@@ -430,6 +462,8 @@ pub const WR_BREAK_NORESV: u32 = 2048;
 pub const WR_BREAK_NOFLOOR: u32 = 4096;
 /// `wr_break`: blocks read from the device are not verified (the old behaviour: damage is written back valid).
 pub const WR_BREAK_NOREADVERIFY: u32 = 8192;
+/// `wr_break`: the cache does not note when an entry is used (clean entries go in address order).
+pub const WR_BREAK_EVICTADDR: u32 = 16384;
 
 /// Default `cache_max`: buffers plus inodes kept in core (about 64 MiB of 8 KiB clusters).
 pub const DEFAULT_CACHE_MAX: usize = 8192;
@@ -457,6 +491,13 @@ fn check_dinode_home(raw: &[u8], ino: u64, uuid: &[u8; 16]) -> Result<()> {
         return Err(LogError::Corrupt("inode: bad checksum"));
     }
     Ok(())
+}
+
+/// The first sector of a buffer, by value.
+fn copy_sector(b: &Buf) -> [u8; BB] {
+    let mut s = [0u8; BB];
+    s.copy_from_slice(&b.data[..BB]);
+    s
 }
 
 fn round_up(v: usize, to: usize) -> usize {
@@ -573,6 +614,8 @@ impl<D: LogDev> XLog<D> {
             afork_dirty: BTreeSet::new(),
             bufs: BTreeMap::new(),
             inodes: BTreeMap::new(),
+            tick: 0,
+            fresh: 0,
             rng: 0x9e37_79b9_7f4a_7c15 ^ u64::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7]]),
             unmounted: false,
             stats: WStats::default(),
@@ -583,6 +626,7 @@ impl<D: LogDev> XLog<D> {
             dir_break: 0,
             wr_break: 0,
             attr_brk: 0,
+            unfreed: None,
         })
     }
 
@@ -634,8 +678,8 @@ impl<D: LogDev> XLog<D> {
             return;
         }
         self.sh.dropped.swap(false, AtOrd::AcqRel);
-        let gone: Vec<u64> = self.open.iter().filter(|(_, o)| o.gone.load(AtOrd::Acquire)).map(|(id, _)| *id).collect();
-        for id in gone {
+        // one at a time: this runs at the start of every call, so it must not need memory
+        while let Some(id) = self.open.iter().find(|(_, o)| o.gone.load(AtOrd::Acquire)).map(|(id, _)| *id) {
             self.close_tx(id, true);
         }
     }
@@ -657,13 +701,13 @@ impl<D: LogDev> XLog<D> {
         }
         for (ino, old) in o.snaps {
             match self.inodes.get_mut(&ino) {
-                Some(cur) if *cur != old => {
+                Some(cur) if cur.raw != old => {
                     if self.held.contains_key(&Key::Inode(ino)) {
                         // another open transaction works on the same inode: whose change it is
                         // cannot be told
                         self.sh.shut.store(true, AtOrd::Release);
                     } else {
-                        *cur = old;
+                        cur.raw = old;
                     }
                 }
                 _ => {}
@@ -830,8 +874,8 @@ impl<D: LogDev> XLog<D> {
 
     /// Note that `tp` freed `len` blocks at `start`: they stay busy until a checkpoint holding the
     /// free is durable.
-    pub fn busy_add(&mut self, tp: &mut Txn, agno: u32, start: u32, len: u32) {
-        tp.busy.push(BusyExt { agno, start, len });
+    pub fn busy_add(&mut self, tp: &mut Txn, agno: u32, start: u32, len: u32) -> Result<()> {
+        try_push(&mut tp.busy, BusyExt { agno, start, len })
     }
 
     /// Busy ranges (start, end) of an AG, sorted: this transaction's and the committed ones.
@@ -856,13 +900,15 @@ impl<D: LogDev> XLog<D> {
 
     fn hold(&mut self, tp: &mut Txn, k: Key) -> Result<()> {
         let o = self.open.get_mut(&tp.id).ok_or(LogError::Corrupt("the transaction is not open"))?;
-        if o.held.insert(k) {
-            *self.held.entry(k).or_insert(0) += 1;
+        if !o.held.contains(&k) {
+            // the copy first: without memory for it nothing is held
             if let Key::Inode(ino) = k {
                 if let Some(ip) = self.inodes.get(&ino) {
-                    o.snaps.insert(ino, ip.clone());
+                    o.snaps.insert(ino, try_bytes(ip)?);
                 }
             }
+            o.held.insert(k);
+            *self.held.entry(k).or_insert(0) += 1;
         }
         Ok(())
     }
@@ -886,7 +932,7 @@ impl<D: LogDev> XLog<D> {
             if !b.cancelled {
                 return Err(LogError::Corrupt("buffer overlaps a live cached buffer of another extent"));
             }
-            dead.push(*d);
+            try_push(&mut dead, *d)?;
         }
         for d in dead {
             self.bufs.remove(&d);
@@ -900,45 +946,88 @@ impl<D: LogDev> XLog<D> {
     /// device again afterwards; the device is current for exactly these entries because the AIL
     /// push writes home and FLUSHes before it drops an item. Entries a later transaction needs
     /// are loaded again on use.
+    /// The entries used longest ago go first, down to `keep` entries.
     pub fn evict_clean(&mut self, keep: usize) -> usize {
         self.reclaim();
+        let mut need = self.cache_len().saturating_sub(keep);
+        if need == 0 {
+            return 0;
+        }
+        // entries that can go, by age in ticks (the last class: that old or older)
+        let mut ages = [0usize; AGES];
+        for (ino, i) in &self.inodes {
+            if self.idle_inode(*ino) {
+                ages[self.age(&i.used)] += 1;
+            }
+        }
+        for (d, b) in &self.bufs {
+            if self.idle_buf(*d, b) {
+                ages[self.age(&b.used)] += 1;
+            }
+        }
+        // every class older than `edge` goes, and `need` entries of `edge` itself
+        let mut edge = AGES - 1;
+        while edge > 0 && ages[edge] < need {
+            need -= ages[edge];
+            edge -= 1;
+        }
         let mut gone = 0;
         // cursors over the maps, no list of all the keys (it grew with the cache: 64 KiB at the default limit)
         let mut cur: Option<u64> = None;
-        while let Some(ino) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+        while let Some((ino, age)) = self.inodes.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, i)| (*k, self.age(&i.used))) {
             cur = Some(ino);
-            if self.cache_len() <= keep {
-                return gone;
-            }
-            let k = Key::Inode(ino);
-            if self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k) {
+            if age < edge || (age == edge && need == 0) || !self.idle_inode(ino) {
                 continue;
             }
-            if self.fork_dirty.contains(&ino) || self.afork_dirty.contains(&ino) {
-                continue;
-            }
+            need -= (age == edge) as usize;
             self.inodes.remove(&ino);
             gone += 1;
         }
         let mut cur: Option<u64> = None;
-        while let Some(d) = self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, _)| *k) {
+        while let Some((d, age, idle)) =
+            self.bufs.range((cur.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).next().map(|(k, b)| (*k, self.age(&b.used), self.idle_buf(*k, b)))
+        {
             cur = Some(d);
-            if self.cache_len() <= keep {
-                return gone;
-            }
-            let k = Key::Buf(d);
-            if self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k) {
+            if age < edge || (age == edge && need == 0) || !idle {
                 continue;
             }
-            match self.bufs.get(&d) {
-                Some(b) if b.ordered || b.map.iter().any(|w| *w != 0) => continue,
-                None => continue,
-                _ => {}
-            }
+            need -= (age == edge) as usize;
             self.bufs.remove(&d);
             gone += 1;
         }
         gone
+    }
+
+    fn idle_inode(&self, ino: u64) -> bool {
+        let k = Key::Inode(ino);
+        !(self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k) || self.fork_dirty.contains(&ino) || self.afork_dirty.contains(&ino))
+    }
+    fn idle_buf(&self, d: u64, b: &Buf) -> bool {
+        let k = Key::Buf(d);
+        !(b.ordered || b.map.iter().any(|w| *w != 0) || self.cil.contains_key(&k) || self.ail.contains_key(&k) || self.held.contains_key(&k))
+    }
+    /// Age class of an entry last used at tick `used`.
+    fn age(&self, used: &AtomicU32) -> usize {
+        (self.tick.wrapping_sub(used.load(AtOrd::Relaxed)) as usize).min(AGES - 1)
+    }
+    /// Note a use of a cached entry. Many readers do this at once: the shared line is written once per tick only.
+    fn touch(&self, used: &AtomicU32) {
+        if used.load(AtOrd::Relaxed) != self.tick && self.wr_break & WR_BREAK_EVICTADDR == 0 {
+            used.store(self.tick, AtOrd::Relaxed);
+        }
+    }
+    /// An entry comes into the cache. The clock goes on after every 32nd part of the cache's limit, so that the ages tell
+    /// apart what was used within the last two fillings of the cache.
+    fn new_entry(&mut self) -> AtomicU32 {
+        self.fresh += 1;
+        if self.fresh > self.cache_max / 32 {
+            self.fresh = 0;
+            self.tick = self.tick.wrapping_add(1);
+        }
+        AtomicU32::new(self.now())
+    }
+    fn now(&self) -> u32 {
+        if self.wr_break & WR_BREAK_EVICTADDR == 0 { self.tick } else { 0 }
     }
 
     /// Keep the cache bounded: above `cache_max` entries evict clean ones down to three quarters.
@@ -993,9 +1082,13 @@ impl<D: LogDev> XLog<D> {
             }
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
-            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false, ordered: false });
+            let map = try_words(words)?;
+            let used = self.new_entry();
+            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map, cancelled: false, ordered: false, used });
         }
+        let now = self.now();
         let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
+        *b.used.get_mut() = now;
         if b.len_bb != len_bb {
             return Err(LogError::Corrupt("buffer length mismatch"));
         }
@@ -1039,13 +1132,13 @@ impl<D: LogDev> XLog<D> {
             // A freed block taken into use again: log the whole block, so nothing older replays
             // into it.
             let n = self.bufs.get(&daddr).map_or(0, |b| b.data.len());
-            tp.bufs.entry(daddr).or_default().push((0, n));
+            try_push(tp.bufs.entry(daddr).or_default(), (0, n))?;
         }
         if tp.invals.remove(&daddr) && !revived {
             // freed and taken again by this transaction: what it logged before the free was
             // forgotten (`buf_inval`), so the whole block is logged
             let n = self.bufs.get(&daddr).map_or(0, |b| b.data.len());
-            tp.bufs.entry(daddr).or_default().push((0, n));
+            try_push(tp.bufs.entry(daddr).or_default(), (0, n))?;
         }
         Ok(&mut self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?.data[..])
     }
@@ -1105,8 +1198,8 @@ impl<D: LogDev> XLog<D> {
 
     /// Log an intent or done item: `regions` start with its format region. Intents stay in the
     /// AIL until the done item with the same id is logged.
-    pub fn log_raw(&mut self, tp: &mut Txn, key: Key, regions: Vec<Vec<u8>>) {
-        tp.raw.push((key, regions));
+    pub fn log_raw(&mut self, tp: &mut Txn, key: Key, regions: Vec<Vec<u8>>) -> Result<()> {
+        try_push(&mut tp.raw, (key, regions))
     }
 
     /// A fresh id for an intent item.
@@ -1130,6 +1223,7 @@ impl<D: LogDev> XLog<D> {
             if !b.cancelled && o < b.data.len() {
                 if let Some(s) = b.data.get(o..o + buf.len()) {
                     buf.copy_from_slice(s);
+                    self.touch(&b.used);
                     return Ok(());
                 }
             }
@@ -1174,8 +1268,7 @@ impl<D: LogDev> XLog<D> {
         if off + len > b.data.len() || len == 0 {
             return Err(LogError::Corrupt("log_buf range"));
         }
-        tp.bufs.entry(daddr).or_default().push((off, len));
-        Ok(())
+        try_push(tp.bufs.entry(daddr).or_default(), (off, len))
     }
 
     /// (daddr, len in basic blocks, byte offset) of the inode cluster buffer holding `ino`.
@@ -1207,10 +1300,14 @@ impl<D: LogDev> XLog<D> {
             };
             check_dinode_home(&raw, ino, &self.sb.block_uuid())?;
             self.sweep_cache();
-            self.inodes.insert(ino, raw);
+            let used = self.new_entry();
+            self.inodes.insert(ino, CInode { raw, used });
         }
         self.hold(tp, Key::Inode(ino))?;
-        Ok(&mut self.inodes.get_mut(&ino).ok_or(LogError::Corrupt("inode cache"))?[..])
+        let now = self.now();
+        let i = self.inodes.get_mut(&ino).ok_or(LogError::Corrupt("inode cache"))?;
+        *i.used.get_mut() = now;
+        Ok(&mut i.raw[..])
     }
 
     /// The inode as the cache sees it now (a copy of its disk-form bytes), without holding it.
@@ -1222,6 +1319,7 @@ impl<D: LogDev> XLog<D> {
             }
         }
         if let Some(i) = self.inodes.get(&ino) {
+            self.touch(&i.used);
             return try_bytes(i);
         }
         let (daddr, len, off) = self.inode_cluster(ino);
@@ -1296,7 +1394,9 @@ impl<D: LogDev> XLog<D> {
         self.buf_evict(daddr, len_bb)?;
         self.sweep_cache();
         let words = (data.len() / BLF_CHUNK + 31) / 32;
-        self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map: vec![0; words], cancelled: false, ordered: true });
+        let map = try_words(words)?;
+        let used = self.new_entry();
+        self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map, cancelled: false, ordered: true, used });
         self.hold(tp, Key::Buf(daddr))?;
         tp.bufs.remove(&daddr);
         tp.invals.remove(&daddr);
@@ -1306,8 +1406,8 @@ impl<D: LogDev> XLog<D> {
 
     /// Log the creation of `count` inodes of `isize` bytes in `length` blocks at (`agno`, `agbno`)
     /// with generation `gen` (the ICREATE item).
-    pub fn log_icreate(&mut self, tp: &mut Txn, agno: u32, agbno: u32, count: u32, length: u32, gen: u32) {
-        let mut r = vec![0u8; 28];
+    pub fn log_icreate(&mut self, tp: &mut Txn, agno: u32, agbno: u32, count: u32, length: u32, gen: u32) -> Result<()> {
+        let mut r = try_zeroed(28)?;
         r[0..2].copy_from_slice(&LI_ICREATE.to_le_bytes());
         r[2..4].copy_from_slice(&1u16.to_le_bytes());
         r[4..8].copy_from_slice(&agno.to_be_bytes());
@@ -1317,7 +1417,7 @@ impl<D: LogDev> XLog<D> {
         r[20..24].copy_from_slice(&length.to_be_bytes());
         r[24..28].copy_from_slice(&gen.to_be_bytes());
         let id = self.new_intent_id();
-        tp.raw.push((Key::Icreate(id), vec![r]));
+        self.log_raw(tp, Key::Icreate(id), try_one(r)?)
     }
 
     /// Set the unlinked-list pointer (di_next_unlinked) of `ino` to `val`: in the in-core inode
@@ -1437,7 +1537,7 @@ impl<D: LogDev> XLog<D> {
     fn format_inode(&self, ino: u64, fork: bool, afork: bool) -> Result<CilEntry> {
         let bad = LogError::Corrupt("inode: fork geometry does not fit");
         let (daddr, len, off) = self.inode_cluster(ino);
-        let mut f = vec![0u8; 56];
+        let mut f = try_zeroed(56)?;
         f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
         f[2..4].copy_from_slice(&2u16.to_le_bytes());
         f[4..8].copy_from_slice(&ILOG_CORE.to_le_bytes());
@@ -1445,7 +1545,7 @@ impl<D: LogDev> XLog<D> {
         f[40..48].copy_from_slice(&daddr.to_le_bytes());
         f[48..52].copy_from_slice(&len.to_le_bytes());
         f[52..56].copy_from_slice(&off.to_le_bytes());
-        let mut core = vec![0u8; DINODE_CORE_SIZE];
+        let mut core = try_zeroed(DINODE_CORE_SIZE)?;
         let ip = self.inodes.get(&ino).ok_or(LogError::Corrupt("format_inode: not cached"))?;
         disk_core_to_log(ip, &mut core);
         let nr64 = be64(ip, 120) & xfs_core::inode::DIFLAG2_NREXT64 != 0;
@@ -1467,7 +1567,7 @@ impl<D: LogDev> XLog<D> {
             if nr > maxr {
                 return Err(bad);
             }
-            let mut fb = vec![0u8; 72 + nr * 16];
+            let mut fb = try_zeroed(72 + nr * 16)?;
             fb[0..4].copy_from_slice(&xfs_core::btree::MAGIC_BMBT.to_be_bytes());
             fb[4..6].copy_from_slice(&lvl.to_be_bytes());
             fb[6..8].copy_from_slice(&(nr as u16).to_be_bytes());
@@ -1485,14 +1585,14 @@ impl<D: LogDev> XLog<D> {
             let forkoff = ip[82] as usize;
             let cap = if forkoff != 0 { forkoff * 8 } else { ip.len() - DINODE_CORE_SIZE };
             let sz = (be64(ip, 56) as usize).min(cap);
-            dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)).ok_or(bad.clone())?.to_vec());
+            dreg = Some(try_bytes(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + ((sz + 3) & !3).min(cap)).ok_or(bad.clone())?)?);
             fields |= ILOG_DDATA;
         } else if fork && ip[5] == 0 {
             // device node: the number travels in the item header (ilfu_rdev, host order)
             devno = Some(be32(ip, DINODE_CORE_SIZE));
             fields |= ILOG_DEV;
         } else if fork && n > 0 {
-            dreg = Some(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE.saturating_add(n.saturating_mul(16))).ok_or(bad.clone())?.to_vec());
+            dreg = Some(try_bytes(ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE.saturating_add(n.saturating_mul(16))).ok_or(bad.clone())?)?);
             fields |= ILOG_DEXT;
         }
         let mut areg: Option<Vec<u8>> = None;
@@ -1507,17 +1607,19 @@ impl<D: LogDev> XLog<D> {
                         return Err(bad);
                     }
                     let sz = (be16(ip, a0) as usize).min(acap);
-                    areg = Some(ip.get(a0..a0 + ((sz + 3) & !3).min(acap)).ok_or(bad.clone())?.to_vec());
+                    areg = Some(try_bytes(ip.get(a0..a0 + ((sz + 3) & !3).min(acap)).ok_or(bad.clone())?)?);
                     fields |= ILOG_ADATA;
                 }
                 2 if an > 0 && an * 16 <= acap => {
-                    areg = Some(ip.get(a0..a0 + 16 * an).ok_or(bad.clone())?.to_vec());
+                    areg = Some(try_bytes(ip.get(a0..a0 + 16 * an).ok_or(bad.clone())?)?);
                     fields |= ILOG_AEXT;
                 }
                 _ => {}
             }
         }
-        let mut regions = vec![f, core];
+        let mut regions = try_with_cap(4)?;
+        regions.push(f);
+        regions.push(core);
         let mut size = 2u16;
         let mut asize = 0u16;
         let mut dsize = 0u16;
@@ -1558,12 +1660,16 @@ impl<D: LogDev> XLog<D> {
         // Phase 1 formats every item and can fail: nothing of the CIL has changed yet, so a
         // failure leaves no half-committed transaction (the transaction is dirty, the log shuts down).
         let mut items: Vec<(Key, CilEntry)> = Vec::new();
-        let r = self.format_items(&mut tp, &mut items);
+        let mut r = self.format_items(&mut tp, &mut items);
+        if self.busy.try_reserve(tp.busy.len()).is_err() {
+            r = Err(LogError::NoMemory);
+        }
         if r.is_err() {
             self.close_tx(tp.id, false);
             return Err(self.shutdown("commit: an item failed to format"));
         }
-        // Phase 2 cannot fail.
+        // Phase 2 cannot fail: no list grows past what was reserved. The map nodes (at most a few hundred bytes each)
+        // are the only memory it takes; the kernel's nofail scope serves those (design orch/designs/xfslog-mem.md).
         self.busy.append(&mut tp.busy);
         for ino in core::mem::take(&mut tp.forgot) {
             if let Some(e) = self.cil.remove(&Key::Inode(ino)) {
@@ -1600,7 +1706,7 @@ impl<D: LogDev> XLog<D> {
 
     fn format_items(&mut self, tp: &mut Txn, items: &mut Vec<(Key, CilEntry)>) -> Result<()> {
         for daddr in core::mem::take(&mut tp.ordered) {
-            items.push((Key::Buf(daddr), CilEntry { regions: Vec::new(), bytes: 0 }));
+            try_push(items, (Key::Buf(daddr), CilEntry { regions: Vec::new(), bytes: 0 }))?;
         }
         for (daddr, ranges) in core::mem::take(&mut tp.bufs) {
             let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("commit: buffer not cached"))?;
@@ -1926,7 +2032,7 @@ impl<D: LogDev> XLog<D> {
             // directory blocks: one filesystem block; data, block and free blocks carry their
             // address at 8 (short header), leaf and node blocks after the 12-byte sibling/magic
             // area at 16; CRC in both
-            BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15 => {
+            BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | BLFT_DIR_LEAFN | BLFT_DA_NODE => {
                 let d = data;
                 if d.len() != self.sb.blocksize as usize || d.len() < 64 {
                     return false;
@@ -1979,7 +2085,7 @@ impl<D: LogDev> XLog<D> {
         }
         let typed = matches!(
             tag,
-            BLFT_SB | BLFT_AGF | BLFT_AGFL | BLFT_AGI | BLFT_BTREE | BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15
+            BLFT_SB | BLFT_AGF | BLFT_AGFL | BLFT_AGI | BLFT_BTREE | BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | BLFT_DIR_LEAFN | BLFT_DA_NODE
                 | BLFT_ATTR_LEAF | BLFT_ATTR_RMT | BLFT_SYMLINK
         );
         if !typed {
@@ -1998,33 +2104,24 @@ impl<D: LogDev> XLog<D> {
     /// A metadata block recognised by its magic: CRC, own block address and filesystem uuid.
     /// An unrecognised block passes when `strict` is false (the caller's parser refuses it).
     fn check_meta(&self, daddr: u64, d: &[u8], strict: bool) -> Result<()> {
-        use xfs_core::btree::{MAGIC_BMBT, MAGIC_BNOBT, MAGIC_CNTBT, MAGIC_FINOBT, MAGIC_INOBT, MAGIC_REFCBT, MAGIC_RMAPBT};
         let bad = || LogError::Corrupt("block failed verification on read");
-        let Some(co) = crc_off(d) else {
+        let (Some(co), Some((bo, uo))) = (crc_off(d), id_offs(d, false)) else {
             return if strict { Err(bad()) } else { Ok(()) };
         };
-        // (own block address offset, uuid offset)
-        let (bo, uo) = match be32(d, 0) {
-            m @ (AGF_MAGIC | AGI_MAGIC | AGFL_MAGIC) => {
-                // an AG header names its AG, not its address
-                let (seq, sec, uo) = match m {
-                    AGF_MAGIC => (8, 1, 64),
-                    AGI_MAGIC => (8, 2, 296),
-                    _ => (4, 3, 8),
-                };
-                let ag = be32(d, seq);
-                if ag >= self.sb.agcount || self.sb.agb_daddr(ag, 0) + sec != daddr {
-                    return Err(bad());
-                }
-                (None, Some(uo))
+        // the superblock's uuid is the mount gate's business
+        let uo = (be32(d, 0) != SB_MAGIC).then_some(uo);
+        if let m @ (AGF_MAGIC | AGI_MAGIC | AGFL_MAGIC) = be32(d, 0) {
+            // an AG header names its AG, not its address
+            let (seq, sec) = match m {
+                AGF_MAGIC => (8, 1),
+                AGI_MAGIC => (8, 2),
+                _ => (4, 3),
+            };
+            let ag = be32(d, seq);
+            if ag >= self.sb.agcount || self.sb.agb_daddr(ag, 0) + sec != daddr {
+                return Err(bad());
             }
-            SB_MAGIC => (None, None),
-            MAGIC_BNOBT | MAGIC_CNTBT | MAGIC_INOBT | MAGIC_FINOBT | MAGIC_RMAPBT | MAGIC_REFCBT => (Some(H_BLKNO), Some(32)),
-            MAGIC_BMBT => (Some(24), Some(40)),
-            DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => (Some(8), Some(24)),
-            ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => (Some(40), Some(16)),
-            _ => (Some(16), Some(32)),
-        };
+        }
         if !xfs_core::crc::verify_cksum(d, co) {
             return Err(bad());
         }
@@ -2122,16 +2219,17 @@ impl<D: LogDev> XLog<D> {
                     }
                     let (daddr, len, off) = self.inode_cluster(ino);
                     let isz = self.sb.inodesize as usize;
-                    let mut ip = self.inodes.get(&ino).cloned().ok_or(LogError::Corrupt("ail: inode not cached"))?;
-                    if be16(&ip, 0) != DINODE_MAGIC || ip.len() != isz {
+                    if !self.inodes.get(&ino).is_some_and(|ip| be16(ip, 0) == DINODE_MAGIC && ip.len() == isz) {
                         return Err(self.shutdown("inode failed verification before home write"));
                     }
-                    ip[112..120].copy_from_slice(&lsn.to_be_bytes());
-                    update_cksum(&mut ip, DINODE_CRC_OFF);
                     let sweep = self.wr_break & WR_BREAK_PUSHSWEEP != 0;
                     self.buf_load_opt(daddr, len, BLFT_DINO, sweep)?;
                     let b = self.bufs.get_mut(&daddr).ok_or(LogError::Corrupt("buffer cache"))?;
-                    b.data.get_mut(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?.copy_from_slice(&ip);
+                    let ip = self.inodes.get(&ino).ok_or(LogError::Corrupt("ail: inode not cached"))?;
+                    let slot = b.data.get_mut(off as usize..off as usize + isz).ok_or(LogError::Corrupt("inode: outside its cluster"))?;
+                    slot.copy_from_slice(ip);
+                    slot[112..120].copy_from_slice(&lsn.to_be_bytes());
+                    update_cksum(slot, DINODE_CRC_OFF);
                     dirty_bufs.entry(daddr).or_insert(0);
                 }
                 Key::Buf(d) => {
@@ -2228,7 +2326,7 @@ impl<D: LogDev> XLog<D> {
 
     fn write_unmount_record(&mut self) -> Result<()> {
         let tid = self.next_rand();
-        let mut d = Vec::with_capacity(20);
+        let mut d = try_with_cap(20)?;
         put_op(&mut d, tid, 0, CLIENT_LOG, OP_UNMOUNT);
         d.extend_from_slice(&UNMOUNT_MAGIC.to_le_bytes());
         d.extend_from_slice(&[0u8; 6]);
@@ -2244,8 +2342,8 @@ impl<D: LogDev> XLog<D> {
         let (mut icount, mut ifree, mut fdblocks) = (0u64, 0u64, 0u64);
         for ag in 0..self.sb.agcount {
             let base = self.sb.agb_daddr(ag, 0);
-            let agf = self.buf_load(base + 1, 1, BLFT_AGF)?.data.clone();
-            let agi = self.buf_load(base + 2, 1, BLFT_AGI)?.data.clone();
+            let agf = copy_sector(self.buf_load(base + 1, 1, BLFT_AGF)?);
+            let agi = copy_sector(self.buf_load(base + 2, 1, BLFT_AGI)?);
             if be32(&agf, 0) != AGF_MAGIC || be32(&agi, 0) != AGI_MAGIC {
                 return Err(self.shutdown("AG header magic at unmount"));
             }

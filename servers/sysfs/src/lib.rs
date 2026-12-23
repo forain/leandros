@@ -77,7 +77,7 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
 pub fn mount(rpi5: bool) -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
-    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
     let (sb, _) = match vfs_server::mnt::sb_create("sysfs", None) { Ok(x) => x, Err(e) => return e as isize };
     let fs = Synth::with_copy("sysfs", copy, copy);
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
@@ -89,7 +89,7 @@ pub fn mount(rpi5: bool) -> isize {
     net::build(&fs);
     vt::build(&fs);
     let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };
-    let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv.clone());
     fscore::serve::set_poll_port(p);

@@ -20,7 +20,7 @@ this page.
 | `meminfo` | One-line `sysinfo` sample of buddy-allocator total/free, so a session script can read a series rather than a point |
 | `shell` | The original built-in CLI with Unix-style commands and VFS integration, on leandros-libc |
 | `aplay` | Command-line audio player (WAV, MIDI, test tone); claims the single-writer audio device, so it answers `EBUSY` while a PipeWire session holds it ([../audio.md](../audio.md)) |
-| `mount` / `umount` / `fstab` | Filesystem mount management; `mount` with no arguments lists the live VFS mount table |
+| `mount` / `umount` / `fstab` | Filesystem mount management. `mount` is ours (no util-linux in the image) and follows mount(8): `/etc/fstab` with its options, `-a` (`-t`, `-O`), `remount` on top of the present options, `/sbin/mount.<type>` helpers (`-i` skips them), exit codes 1/2/32/64; no arguments: the mounts with their flags. Devices also by `LABEL=` (f2fs), `UUID=` (f2fs, XFS, FAT) and `PARTUUID=`, looked up by the kernel; with `nofail` one that is not there is no failure. Options are parsed in [`lib/mntopts`](../../lib/mntopts), which `init` uses too |
 | `lsblk` / `lspci` / `lsusb` | Device enumeration with real block-device capacity from the kernel's block registry; `lsusb --summary` is what init prints above the login prompt |
 | `ping` | ICMP echo over the smoltcp stack: a raw socket as root, the unprivileged ICMP "ping socket" (`SOCK_DGRAM`/`IPPROTO_ICMP`) otherwise |
 | `loadkmap` | Loads a console keymap (kbd's `loadkeys -b` format) into the kernel with `KDSKBENT`; init runs it for `KEYMAP=` in `/etc/vconsole.conf` ([ports/kbd-keymaps](../../ports/kbd-keymaps/README.md)) |
@@ -41,7 +41,7 @@ Most link `leandros-libc` and are static `ET_EXEC` images ([libc.md](libc.md)).
 ### init
 
 [userland/init](../../userland/init/src/main.rs) is a `no_std` program on leandros-libc. At
-boot it mounts the f2fs root, `pivot_root`s into it, mounts `/etc/fstab`, applies
+boot it mounts the f2fs root, `pivot_root`s into it, mounts `/etc/fstab` (with its options, in the order of the file, without `noauto`, swap and `_netdev`; options of the `/` line by a remount), applies
 `/etc/vconsole.conf`, seeds `/run/user/<uid>` (0700, owned by the account) for every account
 in `/etc/passwd` plus `/run/cosmic-greeter`, and listens on `/run/user/initctl`. Then it
 supervises:

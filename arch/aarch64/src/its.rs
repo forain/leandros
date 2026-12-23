@@ -8,15 +8,14 @@
 //!
 //! # Scope
 //!
-//! * One ITS (the first discovered), one collection (ICID 0) that targets the
-//!   boot CPU's redistributor, so every LPI is delivered to the BSP. LPIs are
-//!   enabled on that single redistributor; the other CPUs never see them.
+//! * One ITS (the first discovered). Collection 0 targets the boot CPU's
+//!   redistributor and is the default; `ensure_cpu` adds a collection (and
+//!   enables LPIs) for another CPU when a vector is aimed at it.
 //! * `LPI_COUNT` LPIs (8192..8192+LPI_COUNT) with a flat LPI configuration
 //!   table of 8 KiB (IDbits = 13) and a 64 KiB pending table.
-//! * Device table: flat, DeviceID range limited to 16 bits (`MAX_DEVID_BITS`);
+//! * Device table: two-level when a flat one takes more than two pages, DeviceID range limited to 16 bits (`MAX_DEVID_BITS`);
 //!   a larger DeviceID (e.g. an IORT output offset) is refused and the driver
-//!   falls back to INTx / polling. Two-level (Indirect) device tables are not
-//!   implemented. Collection table: one page.
+//!   falls back to INTx / polling. Collection table: flat, one page.
 //! * Commands are issued synchronously (CWRITER, then wait for CREADR), under
 //!   a spin lock with IRQs masked. The queue is 4 KiB (128 commands).
 //! * DeviceID = PCI RID (`bus << 8 | dev << 3 | func`) unless an IORT ID

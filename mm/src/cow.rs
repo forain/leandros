@@ -273,7 +273,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 prot: region.prot, map_flags: region.map_flags,
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: false, written: Vec::new(),
-                shm: None, shm_pgoff: 0, vmo: region.vmo, fa: region.fa,
+                shm: None, shm_pgoff: 0, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             spent += n_pages;
             c.region += 1; c.page = 0;
@@ -383,7 +383,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: !is_shared,
                 written: dst_written,
-                shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, fa: region.fa,
+                shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             if c.copied_pinned != pinned_before {
                 // A DMA-pinned page's child copy is no longer the backing object's frame.
@@ -430,6 +430,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     shm:        region.shm.clone(),
                     shm_pgoff:  region.shm_pgoff,
                     vmo:        region.vmo,
+                    via:        region.via,
                     fa:         region.fa,
                 });
                 c.started = true;

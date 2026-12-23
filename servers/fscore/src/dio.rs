@@ -17,6 +17,10 @@ pub const DIO_MEM_ALIGN: u64 = 512;
 /// Alignment of file offset and length (`stx_dio_offset_align`): the device's logical block size.
 pub const DIO_OFFSET_ALIGN: u64 = 512;
 
+/// A user address, which has O_DIRECT's alignment contract; a kernel buffer has none. The limit is `sched::uaccess::USER_END`
+/// (this crate also builds without `sched`): the kernel's addresses start at different places on the two architectures.
+pub fn is_user(a: usize) -> bool { a < 0x0000_8000_0000_0000 }
+
 /// Linux iomap rule: EINVAL unless offset, length and buffer address are aligned.
 pub fn check_align(pos: u64, len: u64, addr: u64) -> R<()> {
     if pos & (DIO_OFFSET_ALIGN - 1) != 0 || len & (DIO_OFFSET_ALIGN - 1) != 0 || addr & (DIO_MEM_ALIGN - 1) != 0 {

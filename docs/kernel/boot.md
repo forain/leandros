@@ -175,6 +175,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 |---|---|---|---|
 | `fscore.fs=` | all on | `none`, `-xfs`, `-fuse`: keep that filesystem on its previous path (a f2fs token only logs a no-op line: its legacy path is deleted) | [fscore](../servers/fscore.md) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
+| `memfd.memfs=`, `tmpfs.builtin=` | off | `memfd.memfs=1`: memfds on memfs. `tmpfs.builtin=` `all` or a comma list of `tmp`, `shm`, `run`: these trees are memfs instances from boot | [memfs](../design/fscore-memfs.md) |
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
@@ -191,6 +192,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `pci.scan=` | (auto) | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
 | `kalloc.kill=` | `0` | `1`: a kernel allocation that must not fail and finds no memory ends the program that asked, where its site is known to allow that, instead of stopping the machine | [memory](memory.md) |
+| `usb-storage.discard=` | `0` | `1` asks USB disks for UNMAP and uses it for discard when they announce it with its limits | [filesystems](../servers/filesystems.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
@@ -199,6 +201,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `tlb.off=N` | `0` | TLB-shootdown experiment selector (test aid) | [memory](memory.md) |
 | `x86.sysret=` | `1` | `0` exits system calls with `iretq` | [arch-x86_64](arch-x86_64.md) |
 | `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
+| `pveoi=` | on | `0` sends every EOI to the APIC under KVM (no paravirtual EOI) | [arch-x86_64](arch-x86_64.md) |
 | `amdvi.off=` | `0` | `1` skips AMD-Vi detection | [arch-x86_64](arch-x86_64.md) |
 | `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
 | `its.sweep=`, `its.lab=`, `its.diag2=`, `gic.its.force=` | off | GICv3 ITS diagnostics | [arch-aarch64](arch-aarch64.md) |

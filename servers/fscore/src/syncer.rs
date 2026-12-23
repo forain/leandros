@@ -54,7 +54,7 @@ pub fn write_back_all(fm: &Fm, killable: bool) -> R<()> {
 /// single pages are also in `fm.maps.sb` for syncfs.
 pub fn sync_mount(fm: &Fm, fs: &dyn SuperOps, wait: bool) -> R<()> {
     let data = write_back_all(fm, true);
-    let meta = fs.sync_fs(wait);
+    let meta = if wait { fs.sync_fs_killable(&|| fm.store.fatal()) } else { fs.sync_fs(false) };
     data.and(meta)
 }
 

@@ -55,6 +55,7 @@ const O_RDWR: i32 = 2;
 const O_NOCTTY: i32 = 0o400;
 const LOOP_SET_FD: u64 = 0x4C00;
 const LOOP_CLR_FD: u64 = 0x4C01;
+const LOOP_CTL_ADD: u64 = 0x4C80;
 const LOOP_CTL_REMOVE: u64 = 0x4C81;
 const LOOP_CTL_GET_FREE: u64 = 0x4C82;
 
@@ -162,13 +163,29 @@ fn case_loops() -> u32 {
         if unsafe { ioctl(fd, LOOP_CLR_FD, 0) } != 0 { clr_bad += 1; }
         unsafe { close(fd); }
     }
+    // LOOP_CTL_REMOVE: EBUSY while the device is open (bound or not), and it still works; gone after the close, then ENODEV.
+    let mut busy = String::new();
+    if let Some(&(n, _)) = bound.iter().find(|b| b.0 >= 8) {
+        let path = cs(&format!("/dev/loop{n}"));
+        let rm = || if unsafe { ioctl(ctl, LOOP_CTL_REMOVE, n as u64) } < 0 { errno() } else { 0 };
+        let fd = unsafe { open(path.as_ptr(), O_RDWR, 0) };
+        let mut got = vec![rm()];
+        got.push(if unsafe { ioctl(fd, LOOP_SET_FD, bf as u64) } != 0 { errno() } else { 0 });
+        got.push(rm());
+        got.push(if unsafe { ioctl(fd, LOOP_CLR_FD, 0) } != 0 { errno() } else { 0 });
+        unsafe { close(fd); }
+        got.extend([rm(), rm()]);
+        if got != [16, 0, 16, 0, 0, 19] { busy = format!(" remove_open={got:?}"); }
+        // Back again for the loop below.
+        if unsafe { ioctl(ctl, LOOP_CTL_ADD, n as u64) } != n { busy += " add"; }
+    } else { busy = " no loop device above 7".into(); }
     let mut rm_bad = 0;
     for &(n, _) in &bound {
         if n >= 8 && unsafe { ioctl(ctl, LOOP_CTL_REMOVE, n as u64) } < 0 { rm_bad += 1; }
     }
     unsafe { close(ctl); close(bf); unlink(ip.as_ptr()); }
-    let m = format!("bound={} distinct={distinct} clr_bad={clr_bad} rm_bad={rm_bad} {why}", bound.len());
-    if bound.len() == LOOPS && distinct == LOOPS && clr_bad == 0 && rm_bad == 0 { pass("loops", m) } else { fail("loops", m) }
+    let m = format!("bound={} distinct={distinct} clr_bad={clr_bad} rm_bad={rm_bad}{busy} {why}", bound.len());
+    if bound.len() == LOOPS && distinct == LOOPS && clr_bad == 0 && rm_bad == 0 && busy.is_empty() { pass("loops", m) } else { fail("loops", m) }
 }
 
 fn case_mounts() -> u32 {

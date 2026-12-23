@@ -182,6 +182,9 @@ fn kept_drop(id: u64, recv: u64) {
     put(SlotId::from_bits(id), |q| q.recv_waiters = q.recv_waiters.saturating_sub(recv as u32), sched::request_poll_wake_key);
 }
 
+/// Live queues, unlinked ones that are still open included (for /proc/kobjcount).
+pub fn live_count() -> usize { MQS.lock().iter().flatten().count() }
+
 fn clean_name(name: &[u8]) -> Result<&[u8], isize> {
     let n = name.strip_prefix(b"/").unwrap_or(name);
     if n.is_empty() { return Err(-22); }

@@ -106,11 +106,13 @@ loads); the module's own `register_device*` replaces the placeholder, and `unreg
 later open reloads the module. `modules/fuse` declares `devnode fuse 10 229 0666`.
 
 - `fstype::get_or_load(name)` is `get` plus one retry: on a miss it asks `autoload::fs_hook`, which loads the module
-  of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (host path) and `fsopen(2)`
-  only AFTER their `may_mount` capability check, so unprivileged input never reaches the loader. Names without an
+  of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (in every mount namespace) and
+  `fsopen(2)` only AFTER their `may_mount` capability check, so unprivileged input never reaches the loader. Names without an
   `fs` row load nothing (the alias file is the allow-list; names outside `[a-z0-9_-]{1,31}`, paths and `;` never match),
   `modules.blacklist=` and `kmod=0` are honoured by `load_by_name`; the result is plain ENODEV. `fuse.<sub>` resolves to
-  the `fuse` row. Mounts inside a non-host mount namespace use `sys_mount_ns`'s own type table and do not autoload.
+  the `fuse` row. `modules.blacklist=` also takes the name of a type (`vfat` without `exfat`). Inside a non-host mount
+  namespace a type without `FS_USERNS_MOUNT` is EPERM for a caller in a user namespace, and a known type that only the host
+  namespace can mount (every Serve type) is EINVAL.
 - Character devices: `devnode_open` (open of a mknod node, major:minor) that nothing claims calls
   `autoload::char_hook`, which loads the module of the `char <major> <minor>` row, then retries the lookup once.
   The future fusemod declares `char 10 229`; fuse stays `=y` for now. fsabitest proves the path with hellofs on 10:230.
@@ -178,6 +180,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 |---|---|
 | `kapi_kstore_ops()` | `KStoreOps`, a size-prefixed table over `fscore::kstore::KSTORE` (the page cache: pin/fill/dirty/writeback/invalidate/truncate). `kmod_fs::kstore::ModKStore` is a `fscore::filemap::PageStore` over it, so `filemap::Fm` runs unchanged in a module. `fscore::filemap` now builds without the `kernel` feature (it never needed `ipc`) |
 | `kapi_copy_raw` | `sched::uaccess::copy_raw` (bytes NOT copied; user or kernel pointers) |
+| `kapi_fs_wait_killable(cond, ctx)`, `kapi_fs_wait_wake`, `kapi_fs_dying` | sleep until `cond` holds or a signal is pending that the thread will die of, for sleeping locks inside a module (the caller is in `KStoreOps::critical`); the overlay's `Waits` |
 | `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns` |
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
@@ -238,12 +241,16 @@ the one overlay-server symbol the kernel always links), resolves every layer pat
 adapter, and pins the layer ports. For `=m` it then **stages** the resolved layers (`OVL_STAGE`, token = the `ovl.stage=N` parameter of the
 `FsContext`) and calls the module type's `get_tree` through `ModType`. Three kapis carry the stage:
 
-* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro and the mounter `Cx`.
+* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro, the mounter `Cx`, and appended `redir` and `flags`
+  (`OVL_F_VOLATILE`, `OVL_F_METACOPY`).
 * `kapi_ovl_stage_layer(token, idx, &KLayer)`: takes layer `idx` once (`idx >= nlayers` = the workdir layer). A `KLayer` is the **reverse** of
   a module superblock: the kernel's `Arc<dyn Fs>` of the layer is boxed behind the same `kmod_fs::shim::OPS` table a module would export, so the
   module wraps it in the existing `ModFs` adapter and gets an `Arc<dyn Fs>` back. `fs_id` identifies the underlying object (`sb` = 0 repeats an
   earlier layer's file system), which keeps `Arc::ptr_eq` (samefs, work-on-upper check) true. The layer's page-cache `read` and dentry `notify`
   closures cross as `extern "C"` callbacks plus a `release(ctx)`.
+  `by_path` (the former padding, 0 before) says that an open file of the layer is read by its handle (`Layer::read_open`).
+  `run_as(ctx, f, arg)` and `run_always` are appended to `KLayer`: the kernel runs `f(arg)` with the mounter's credential
+  (`fscore::stack::RunAs`). An older module does not see them and leaves only its calls without a `Cx` with the caller's credential.
 * `kapi_serve_pc_inval(sb, ino, off, len)`: the overlay's own page-cache invalidation (`OvlFs::set_inval_sb`, armed in `bind_kernel_serve`).
 
 `umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EBUSY while any overlay is mounted (the module's
@@ -268,6 +275,12 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 **msync(MS_ASYNC) write-back (lane fusemsync, appended after the v6 slots).** `flush_pages(sb, ino)` is appended after `writeback` (slot 62) and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.
 
 **Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots.
+
+**Forced umount (appended after `page_mkwrite`).** `umount_begin(sb)` is `SuperOps::umount_begin`: umount(2) with MNT_FORCE calls it before it looks whether the mount is busy; the module ends the calls that wait for its server and must not wait itself. An empty slot has nobody to wait for.
+
+**Shown inode number (appended after `umount_begin`).** `stat_ino(sb, ino) -> st_ino` is `SuperOps::stat_ino`: a filesystem whose nodes share an inode number (the names of a lower hard link in an overlay) gives them numbers from `INO_ALIAS` (0xff << 56) on, and `Serve` asks for the number to show, for those only. It answers from memory; an empty slot shows the number itself.
+
+**Compared attribute changes (appended after `unpin_inode`).** `xattr_change(sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 | -errno` is `InodeOps::xattr_change`: an `xattr_set`, or with `KXA_REMOVE` in the flags an `xattr_remove`, that is made only while the inode has the owner, group and mode in `seen` (else -EAGAIN). A table with this slot also has to honour `sa::IF_SAME` in `setattr` and `setattr_fh`; for a table without it the kernel compares just before the call and clears the flag. A table with fewer slots than the kernel knows is logged at registration.
 
 ## ABI v6 (lane fsabi6)
 
@@ -295,7 +308,10 @@ an fscore `repr(C)` struct that crosses the ABI changes layout (Attr, SetAttr, E
 
 `KPostAttrs { size, valid, victim_ino, dir, dir2, victim }` is a size handshake: the kernel sets `size` to its own layout and zeroes `valid`; the
 module writes `min(size, its own)` bytes and sets a `valid` bit (`KPA_DIR/DIR2/VICTIM`) only for a part that fits. The adapter ignores bits whose
-part lies beyond the declared size. `KFsInfo.flags` gains `KFSI_DIRECT = 8` and `KFSI_FLUSH_BACK = 16` (defined here, consumed by lanes fsmodadopt and fsmodreg).
+part lies beyond the declared size. `KFsInfo.flags` gains `KFSI_DIRECT = 8` and `KFSI_FLUSH_BACK = 16` . The shim sets `KFSI_DIRECT`
+from `SuperOps::direct_open` (xfs). `KFSI_FLUSH_BACK` has no reader: the flusher takes every writable mount whose
+`wpolicy` is `Back`. `kmodpost.py lib` refuses a module that carries mutable fscore state (guard `fscore-state`): a
+module links its own copy of fscore, so such a static would not be the kernel's.
 
 **Unload safety with calls in flight.** (The invariant above is unchanged and the new slots inherit it.)
 - U1: `kill_sb` runs only when the last `Arc<ModFs>` drops, so no slot call is concurrent with it. `shutdown` may be concurrent with in-flight calls: after

@@ -5,8 +5,8 @@
 //! ([`FatType`]). The kernel owns the mount, the page cache, the dcache and the fast path.
 //!
 //! A read-only mount never writes the device, not even the dirty flag, and the block layer fences it against every other writer.
-//! A read-write mount ([`get_tree_rw`], `rwfs.rs`) exists in the kernel build only and is off unless the kernel command line
-//! says `fat.rw=1`; else the request gets EROFS, on which mount(8) falls back to read-only. `modules/fat` is read-only.
+//! A read-write mount ([`get_tree_rw`], `rwfs.rs`) is off unless the kernel command line says `fat.rw=1`; else the request gets
+//! EROFS, on which mount(8) falls back to read-only. The kernel decides that, for the built-in server and for `modules/fat`.
 //!
 //! Images and sticks are untrusted: every error is a value (EIO, EINVAL), no allocation is sized by an on-disk field
 //! without a cap, and the library never panics on any image.
@@ -18,9 +18,7 @@ mod blk;
 mod fsimpl;
 mod kenv;
 mod opts;
-#[cfg(feature = "kernel")]
 mod rwfs;
-#[cfg(feature = "kernel")]
 pub use rwfs::get_tree_rw;
 
 use alloc::sync::Arc;
@@ -56,14 +54,15 @@ impl FsType for FatType {
         if self.exfat { "exfat" } else { "vfat" }
     }
     fn flags(&self) -> FsTypeFlags {
-        FsTypeFlags(FsTypeFlags::RDONLY_ONLY | FsTypeFlags::REQUIRES_DEV)
+        FsTypeFlags(FsTypeFlags::RDONLY_ONLY | FsTypeFlags::REQUIRES_DEV | FsTypeFlags::RW)
     }
     fn params(&self) -> &'static [FsParam] {
         if self.exfat { fscore::mountapi::EXFAT } else { fscore::mountapi::VFAT }
     }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let dev = ctx.dev.ok_or(ENODEV)?;
-        get_tree(dev, ctx, self.exfat)
+        // read-write is asked for only where it is allowed (`FsTypeFlags::RW`)
+        if ctx.rdonly { get_tree(dev, ctx, self.exfat) } else { get_tree_rw(dev, ctx, self.exfat) }
     }
 }
 

@@ -429,15 +429,25 @@ pub fn must_finish_end() {
     irq_restore(f);
 }
 
-/// A `must_finish_begin` section until it is dropped. For state that others wait for or that is undone only by a `Drop` further
-/// on: without it the thread of a killed process that sleeps in between is removed where it is, and no `Drop` runs. A wait
-/// inside must end by itself or look at `signal::fatal_signal_pending` (a pending signal also ends `has_deliverable_signal`
-/// waits), else the process cannot be killed.
+/// A `must_finish_begin` section until it is dropped, for state that others wait for or that is undone only by a `Drop`
+/// further on: without it the thread of a killed process that sleeps in between is removed where it is, and no `Drop` runs.
+/// Declare it before those guards, so that it goes last. A wait inside must end by itself or look at
+/// `signal::fatal_signal_pending` (a pending signal also ends `has_deliverable_signal` waits), else the process cannot be
+/// killed. It counts for the task that made it, wherever it is dropped.
 #[must_use]
-pub struct MustFinish(core::marker::PhantomData<*const ()>);
-impl MustFinish { pub fn new() -> Self { must_finish_begin(); MustFinish(core::marker::PhantomData) } }
+pub struct MustFinish(Holder);
+impl MustFinish {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> MustFinish {
+        let f = irq_save();
+        let h = holder_irqoff();
+        klock_inc(h);
+        irq_restore(f);
+        MustFinish(h)
+    }
+}
 pub fn must_finish() -> MustFinish { MustFinish::new() }
-impl Drop for MustFinish { fn drop(&mut self) { must_finish_end(); } }
+impl Drop for MustFinish { fn drop(&mut self) { klock_dec(self.0); } }
 
 // ── waiter list (intrusive, nodes live on the waiters' stacks) ─────────────
 

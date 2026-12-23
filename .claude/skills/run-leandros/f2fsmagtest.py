@@ -70,9 +70,13 @@ def main(argv):
         o = run("exec 9</mnt/mg; umount /mnt/mg; echo PLAIN_RC=$?; exec 9<&-; grep -c ' /mnt/mg ' /proc/mounts", 120)
         p = re.search(r"PLAIN_RC=(\d+)", o)
         check("plain-umount-busy", bool(p) and p.group(1) != "0", f"rc={p.group(1) if p else '?'}")
-        # Teardown with opens in flight is MNT_FORCE (umount -f); the mount must be gone and the spinners must end.
+        # MNT_FORCE changes nothing for a local file system.
+        o = run("exec 9</mnt/mg; umount -f /mnt/mg; echo FORCE_RC=$?; exec 9<&-; grep -c ' /mnt/mg ' /proc/mounts", 120)
+        p = re.search(r"FORCE_RC=(\d+)", o)
+        check("forced-umount-busy", bool(p) and p.group(1) != "0", f"rc={p.group(1) if p else '?'}")
+        # Teardown with opens in flight is MNT_DETACH (umount -l); the mount must be gone and the spinners must end.
         o = run("for i in 1 2 3; do /bin/f2fstest magspin /mnt/mg 40 > /tmp/spin$i.log 2>&1 & done; sleep 3; "
-                "umount -f /mnt/mg; echo UMOUNT_RC=$?; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log", 300)
+                "umount -l /mnt/mg; echo UMOUNT_RC=$?; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log", 300)
         m = re.search(r"UMOUNT_RC=(\d+)", o)
         check("umount-in-flight", bool(m) and m.group(1) == "0", f"rc={m.group(1) if m else '?'}")
         check("spinners-ended", len(re.findall(r"magspin: done", o)) == 3)

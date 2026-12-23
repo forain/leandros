@@ -53,6 +53,10 @@ pub fn rp1_irq_request(n: u32, level: bool, h: kmod_abi::KIrqHandler, ctx: usize
 pub fn irq_request_spi_any(intid: u32, h: kmod_abi::KIrqHandler, ctx: usize) -> Result<(), i64> {
     match unsafe { sys_plat::kapi_irq_request_spi_any(crate::owner(), intid, h, ctx) } { l if l >= 0 => Ok(()), e => Err(e) }
 }
+/// Provide `/proc/leandros_sd` (module `sdhci` only). Err = -errno.
+pub fn proc_sd_register(f: kmod_abi::plat::KProcTextFn, ctx: usize) -> Result<(), i32> {
+    match unsafe { sys_plat::kapi_proc_sd_register(crate::owner(), f, ctx) } { 0 => Ok(()), e => Err(e) }
+}
 pub fn rp1_irq_free(n: u32) { unsafe { sys_plat::kapi_rp1_irq_free(crate::owner(), n); } }
 
 /// Result of the SDIO2 pin mux: stepping (0 C0, 1 D0), packed fsel nibbles of gpio30..35 before, register writes.

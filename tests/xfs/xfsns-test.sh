@@ -36,11 +36,10 @@ mnt_run() { # IMG CMD...: mount the image file (guarded), run CMD with the mount
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
   "$@" "$m"
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
 }
-repair_ok() { xfs_repair -n "$1" >"$W/repair.$(basename "$1").txt" 2>&1; }
+repair_ok() { xfs_repair_n "$1" >"$W/repair.$(basename "$1").txt" 2>&1; }
 export -f mnt_run repair_ok xfs_guard_image xfs_die
 # ---- 2. the script
 a="$W/script-ours.img"; l="$W/script-linux.img"

@@ -32,8 +32,7 @@ linux_replay() { # IMG DIRCHECK...: mount (replays), run the check with the moun
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.txt" || { cat "$W/mnterr.txt"; rmdir "$m"; return 1; }
   "$@" "$m"; rc=$?
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; return $rc
 }
 # After the check of a crash image the size of every file is raised (truncate, write past EOF, fallocate) past all
@@ -46,7 +45,7 @@ one_case() { # SEED K MODE N
   "$T/xfsdata" crash "$base" "$img" "$seed" "$k" "$mode" >/dev/null || { echo "FAIL crash gen $seed $k"; return 1; }
   r="$("$T/xfsdata" check-ours "$img" "$base" "$seed" "$k")" || { echo "FAIL ours: $r"; return 1; }
   r="$(linux_replay "$img" "$T/xfsdata" check-dir "$base" "$seed" "$k" 2>&1)" || { echo "FAIL linux: $r"; return 1; }
-  xfs_repair -n "$img" >"$W/repair.txt" 2>&1 || { echo "FAIL xfs_repair -n: $(tail -3 "$W/repair.txt")"; return 1; }
+  xfs_repair_n "$img" >"$W/repair.txt" 2>&1 || { echo "FAIL xfs_repair -n: $(tail -3 "$W/repair.txt")"; return 1; }
   [ "$XFS_DATA_SHAPE" = full ] && { rm -f "$img"; return 0; } # no room to write past EOF
   if [ $((n % 2)) = 0 ]; then
     r="$(grow_linux "$img")" || { echo "FAIL raise by Linux: $r"; return 1; }
@@ -59,7 +58,7 @@ one_case() { # SEED K MODE N
     r="$("$T/xfsdata" grow "$img" "$base" "$seed" "$sv" 2>&1)" || { echo "FAIL raise by us: $r"; return 1; }
   fi
   r="$(linux_replay "$img" check_grown 2>&1)" || { echo "FAIL after the raise ($([ $((n % 2)) = 0 ] && echo Linux || echo ours)): $r"; return 1; }
-  xfs_repair -n "$img" >"$W/repair.txt" 2>&1 || { echo "FAIL xfs_repair -n after the raise: $(tail -3 "$W/repair.txt")"; return 1; }
+  xfs_repair_n "$img" >"$W/repair.txt" 2>&1 || { echo "FAIL xfs_repair -n after the raise: $(tail -3 "$W/repair.txt")"; return 1; }
   grown=$((grown + 1))
   [ "${KEEP:-0}" = 1 ] || rm -f "$img"
 }

@@ -9,6 +9,9 @@
 //!   write, writev    every record written is in the file exactly once; one writev is one contiguous piece
 //!   append, appendv  the same with O_APPEND, one description
 //!   appendsep        the same with O_APPEND, one description per worker
+//!   appendmix        the same, every worker with another call: pwrite64, pwritev2 with RWF_NOWAIT or RWF_APPEND, write
+//!   appendrules      where RWF_APPEND and RWF_NOAPPEND write at the file position; sendfile and splice to a file opened
+//!                    with O_APPEND are EINVAL
 //!   seek             lseek(+n, SEEK_CUR) from every worker: every result different, none lost
 //!   seekread         half the workers seek, half read: the ranges do not overlap and add up
 //!   mapread          one worker reads with read(2) while the others map the file through the same descriptor
@@ -25,6 +28,7 @@
 //!   setappend        a writer waits for the position while O_APPEND is turned on and a second description appends: it
 //!                    appends too (Linux reads the flag after the wait), and no byte lands on another one
 //!   killcopy         SIGKILL ends a sendfile of a huge file in a process with threads at once
+//!   forkstall        clone() waits for a FUSE server to store the child's number; a seal asked for meanwhile gets an answer
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
 //!                    that was hardly ever so)
@@ -42,9 +46,24 @@
 //!                    mapping shows what the file holds, and a private page that was written stays
 //!   pipefail         pipe() fails (no number free, one free, bad address) more often than there are pipes in the system:
 //!                    nothing stays behind, and the next one works
+//!   sealexec         F_SEAL_EXEC of a memfd: no chmod changes its execute bits, an executable one can no longer be
+//!                    written, and MFD_NOEXEC_SEAL makes one that never becomes executable
+//!   lockowner        flock and F_OFD_SETLK locks belong to the open file description (dup, fork, last close), and flock and
+//!                    fcntl locks do not see each other
+//!   lockrange        POSIX locks on parts of a file: an unlock or another type in the middle splits a lock, neighbours become
+//!                    one, l_whence counts from the position or the end, and what Linux refuses is refused
+//!   lockclose        the first close of any descriptor of the file (another open, dup, dup2, a hard link) releases the
+//!                    process's POSIX locks on it, and no others; truncate, stat and execve by path release none; two
+//!                    processes with one descriptor table (CLONE_FILES) share them
+//!   flockany         flock on directories, pipes, sockets, devices and eventfds
+//!   locksignal       a signal ends the wait for a lock with EINTR, SIGKILL ends a process with threads that waits for one
+//!   lockwait         the descriptor is closed and its number given to another file while the call waits for the lock: no
+//!                    lock is left on either file; the POSIX call says EBADF
+//!   lockrace         the same for calls that lock without waiting, and fstat, fgetxattr and flistxattr never answer for the
+//!                    file that was opened later
 //!   splicewait       splice and tee wait on a pipe whose ends are closed meanwhile: the call ends, and a pipe made right
 //!                    after that is not touched
-//!   lockwait         a thread waits in fcntl(F_SETLKW), F_OFD_SETLKW or flock: a signal ends the wait (EINTR, or it goes on with
+//!   lockwaits        a thread waits in fcntl(F_SETLKW), F_OFD_SETLKW or flock: a signal ends the wait (EINTR, or it goes on with
 //!                    SA_RESTART), so does SIGKILL; when the descriptor is closed meanwhile, no lock stays behind
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
@@ -53,8 +72,12 @@
 //! usage: fpostest <dir>...          all cases in each directory (writable)
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
-//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root); which file the
-//!                                   device uses, what it allows, and binding it from two threads or under writes
+//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory, copies of a device
+//!                                   descriptor (loop, /dev/fb0, /dev/mem) share the position; which file the device uses,
+//!                                   what it allows, and binding it from two threads or under writes (root)
+//!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on its disk (refused) and on a loop device (root)
+//!        fpostest -L <dir>...       the file of a loop device taken away, changed or cut short while the device is in use (root)
+//!        fpostest -M <dir>...       file systems mounted from loop devices, one in a file on the other (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
@@ -65,9 +88,15 @@
 
 mod dup;
 mod lock;
+mod lockwait;
+mod loopmnt;
+mod loops;
 mod map;
 mod mode;
 mod seal;
+mod sealexec;
+mod stall;
+mod trim;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -90,6 +119,7 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn sendfile(out: i32, inp: i32, off: *mut i64, n: usize) -> isize;
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;
@@ -129,6 +159,13 @@ const SYS_COPY_FILE_RANGE: i64 = 285;
 const SYS_PWRITEV2: i64 = 328;
 #[cfg(target_arch = "aarch64")]
 const SYS_PWRITEV2: i64 = 287;
+#[cfg(target_arch = "x86_64")]
+const SYS_PWRITE64: i64 = 18;
+#[cfg(target_arch = "aarch64")]
+const SYS_PWRITE64: i64 = 68;
+const RWF_NOWAIT: i64 = 0x8;
+const RWF_APPEND: i64 = 0x10;
+const RWF_NOAPPEND: i64 = 0x20;
 
 const WORKERS: usize = 4;
 /// One record: 64 bytes, the first 8 its number, the rest derived from it.
@@ -162,7 +199,7 @@ impl Shared {
         assert!(p as isize != -1, "mmap shared: errno {}", errno());
         Shared { p, len }
     }
-    /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5: free for the case
+    /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5 to 7: free for the case
     fn ctl(&self, i: usize) -> &AtomicU64 { unsafe { &*(self.p as *const AtomicU64).add(i) } }
     /// Two of them, for workers that may be processes (zeros = `Turn::new()`).
     fn turn(&self, i: usize) -> &Turn { unsafe { &*(self.p.add(1024 * (i + 1)) as *const Turn) } }
@@ -797,10 +834,13 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
 
 /// A long writev holds the position; a second task waits for it with `what`; then O_APPEND is turned on and other
 /// descriptions append at the same time. `procs`: writer and waiter are processes without threads that share the
-/// description by fork. Judged are the rounds in which the long call
-/// outlasted the fcntl.
+/// description by fork. Judged are the rounds in which the long call had not written its last byte when the fcntl was
+/// over: until then it holds the position for sure. A call that merely has not returned may have given the position up
+/// already, and then the waiter may rightly write before O_APPEND is on. On a busy machine many rounds don't count, so
+/// there are more until N of them did.
 fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     const N: u64 = 50;
+    const TRIES: u64 = 4 * N;
     const BIG: usize = 16 << 20;
     const LEN: usize = 4096;
     const ADDS: usize = 200;
@@ -814,34 +854,35 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
         if w == 0 {
             let mut c = vec![b'c'; 64 * 1024];
             let iov = vec![pieces(&mut c, 64 * 1024)[0]; BIG / (64 * 1024)];
-            sh.turn(0).serve(N, || { unsafe { writev(fd, iov.as_ptr(), iov.len() as i32); } });
+            sh.turn(0).serve(TRIES, || { unsafe { writev(fd, iov.as_ptr(), iov.len() as i32); } });
         } else {
             let mut b = vec![b'w'; LEN];
             let iov = pieces(&mut b, LEN / 2);
-            sh.turn(1).serve(N, || {
+            sh.turn(1).serve(TRIES, || {
                 let r = unsafe { if what == "write" { write(fd, iov[0].base, LEN) } else { writev(fd, iov.as_ptr(), 2) } };
                 ret.store(r as u64, SeqCst);
             });
         }
     };
     let (mut hit, mut lost, mut short) = (0, 0, 0);
-    let head = || { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, 0); } b[0] };
-    let mut rnd = Rounds::new(N);
+    let at = |off: usize| { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, off as i64); } b[0] };
+    let mut rnd = Rounds::new(TRIES);
     let mut rounds = || {
         let (long, t) = (sh.turn(0), sh.turn(1));
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in &mut rnd {
+        while hit < N as usize {
+            let Some(i) = rnd.next() else { break };
             unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
             std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
-            assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, 0) } == 1, "pwrite: errno {}", errno());
+            for off in [0, BIG - 1] { assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, off as i64) } == 1, "pwrite: errno {}", errno()); }
             long.start(i);
             // Its first byte is there: it has the position.
-            while head() == b'A' && long.running(i) { std::hint::spin_loop(); }
+            while at(0) == b'A' && long.running(i) { std::hint::spin_loop(); }
             t.start(i);
             let since = std::time::Instant::now(); // Linux spins for the lock before it sleeps
             while since.elapsed().as_micros() < 300 && long.running(i) && !t.asleep() {}
             assert!(unsafe { fcntl(fd, 4, O_APPEND) } == 0, "F_SETFL: errno {}", errno());
-            let held = long.running(i) && t.running(i);
+            let held = at(BIG - 1) == b'A' && t.running(i);
             let mut n = 0;
             while n < ADDS || t.running(i) { // appends before, while and after the waiting call writes
                 assert!(unsafe { write(add, [b'x'; 64].as_ptr(), 64) } == 64, "append: errno {}", errno());
@@ -874,10 +915,84 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     } else {
         std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
     }
-    let few = hit * 2 < rnd.i as usize;
+    let few = hit * 2 < rnd.i.min(N) as usize;
     o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
-          format!("{} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", rnd.i, if few { " (TOO FEW)" } else { "" }));
+          format!("{} rounds, {hit} with the position held at the fcntl{}: {lost} with bytes lost or not appended, {short} short", rnd.i, if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Every call that appends, each worker its own one through an open of its own: no record lost or overwritten.
+fn append_mix(o: &mut Out, dir: &str, procs: bool, how: &str) {
+    const HOW: [&str; WORKERS] = ["pwrite64", "nowait", "rwf_append", "write"];
+    let p = format!("{dir}/fpos-dst");
+    let total = WORKERS * WRECS;
+    let sh = Shared::new(total);
+    unsafe { close(opn(&p, O_RDWR | O_CREAT | O_TRUNC)); }
+    together(&sh, procs, &|w| {
+        let fd = opn(&p, if HOW[w] == "rwf_append" { O_RDWR } else { O_RDWR | O_APPEND });
+        for i in 0..WRECS {
+            let mut b = rec((w * WRECS + i) as u64);
+            let v = Iov { base: b.as_mut_ptr(), len: REC };
+            let mut again = 0;
+            let n = loop {
+                let n = unsafe { match HOW[w] {
+                    // not pwrite(): musl's writes at the offset (RWF_NOAPPEND)
+                    "pwrite64" => syscall(SYS_PWRITE64, fd as i64, b.as_ptr(), REC, 0i64),
+                    "nowait" => syscall(SYS_PWRITEV2, fd as i64, &v as *const Iov, 1i64, if i % 2 == 0 { -1i64 } else { 0 }, 0i64, RWF_NOWAIT),
+                    "rwf_append" => syscall(SYS_PWRITEV2, fd as i64, &v as *const Iov, 1i64, if i % 2 == 0 { -1i64 } else { 0 }, 0i64, RWF_APPEND),
+                    _ => write(fd, b.as_ptr(), REC) as i64,
+                } };
+                if HOW[w] != "nowait" || n >= 0 { break n; }
+                // 95: tmpfs on Linux; EAGAIN every time: xfs there, when a block must be allocated
+                match errno() {
+                    11 if again < 50 => { again += 1; std::thread::yield_now(); }
+                    11 | 95 => break unsafe { write(fd, b.as_ptr(), REC) } as i64,
+                    _ => break n,
+                }
+            };
+            if n != REC as i64 { sh.err(); break; }
+        }
+        unsafe { close(fd); }
+    });
+    sh.take(&slurp(&p), total, false);
+    o.records(true, &format!("{dir} appendmix"), how, &sh, total);
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Where the calls put their bytes with O_APPEND and pwritev2's RWF_APPEND and RWF_NOAPPEND; sendfile and splice refuse O_APPEND.
+fn append_rules(o: &mut Out, dir: &str) {
+    let (p, q) = (format!("{dir}/fpos-dst"), format!("{dir}/fpos-src"));
+    let (app, plain, src) = (opn(&p, O_RDWR | O_CREAT | O_TRUNC | O_APPEND), opn(&p, O_RDWR), opn(&q, O_RDONLY));
+    let mut pp = [0i32; 2];
+    unsafe { pipe(pp.as_mut_ptr()); }
+    let e = |r: isize| if r < 0 { -errno() as isize } else { r };
+    let v2 = |fd: i32, b: &mut [u8], fl: i64| { let v = Iov { base: b.as_mut_ptr(), len: b.len() }; e(unsafe { syscall(SYS_PWRITEV2, fd as i64, &v as *const Iov, 1i64, -1i64, 0i64, fl) } as isize) };
+    let mut say = |ok: bool, m: String| o.say(ok, &format!("{dir} appendrules"), "", m);
+    let null = std::ptr::null_mut;
+    unsafe {
+        write_all(app, b"0123456789");
+        let r = e(sendfile(app, src, null(), 5));
+        say(r == -22 && lseek(src, 0, 1) == 0, format!("sendfile to an O_APPEND file: {r}"));
+        // An empty pipe: the refusal comes before any wait.
+        alarm(20);
+        let r = e(splice(pp[0], null(), app, null(), 5, 0));
+        say(r == -22, format!("splice from an empty pipe to an O_APPEND file: {r}"));
+        alarm(600);
+        write_all(pp[1], b"abc");
+        let mut off = 0i64;
+        let r = e(splice(pp[0], null(), app, &mut off, 3, 0));
+        say(r == -22 && off == 0, format!("the same with an offset: {r}"));
+        let r = e(splice(pp[0], null(), plain, null(), 3, 0));
+        say(r == 3 && slurp(&p) == b"abc3456789", format!("splice to the file opened without O_APPEND: {r}"));
+        let r = v2(plain, &mut b"XY".to_owned(), RWF_APPEND);
+        say(r == 2 && slurp(&p) == b"abc3456789XY" && lseek(plain, 0, 1) == 12, format!("RWF_APPEND at the file position: {r}, position {}", lseek(plain, 0, 1)));
+        lseek(app, 1, 0);
+        let r = v2(app, &mut b"--".to_owned(), RWF_NOAPPEND);
+        // 95: a Linux older than 6.9
+        say(r == -95 || r == 2 && slurp(&p) == b"a--3456789XY" && lseek(app, 0, 1) == 3, format!("RWF_NOAPPEND at the file position: {r}, position {}", lseek(app, 0, 1)));
+        for fd in [app, plain, src, pp[0], pp[1]] { close(fd); }
+    }
     let _ = std::fs::remove_file(&p);
 }
 
@@ -946,6 +1061,9 @@ fn loop_dev(o: &mut Out, dir: &str) {
         at_case(o, "loop", "pread", Some(&dev), procs, how);
         at_case(o, "loop", "pwrite", Some(&dev), procs, how);
     }
+    dev_copies(o, &dev, true);
+    if std::path::Path::new("/dev/fb0").exists() { dev_copies(o, "/dev/fb0", false); }
+    if std::path::Path::new("/dev/mem").exists() { dev_copies(o, "/dev/mem", false); }
     // The device holds its file: without a name and without another descriptor it stays that file, whatever is made next.
     unsafe { close(ifd); }
     std::fs::remove_file(&img).unwrap();
@@ -963,6 +1081,42 @@ fn loop_dev(o: &mut Out, dir: &str) {
     if !refused { unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); } }
     o.say(refused, "loop directory", dir, String::from("LOOP_SET_FD of a directory"));
     unsafe { close(d); close(lfd); close(ctl); }
+}
+
+/// Copies of a descriptor of the device `dev` (dup, a forked child) go on where the other one stopped; a second open has a
+/// position of its own. `io`: also with read and write, not only lseek.
+fn dev_copies(o: &mut Out, dev: &str, io: bool) {
+    const SEEK_SET: i32 = 0;
+    const SEEK_CUR: i32 = 1;
+    let path = CString::new(dev).unwrap();
+    let fd = unsafe { open(path.as_ptr(), if io { O_RDWR } else { O_RDONLY }, 0) };
+    if fd < 0 { println!("{dev} copies: SKIP (open: errno {})", errno()); return; }
+    let at = |f: i32| unsafe { lseek(f, 0, SEEK_CUR) };
+    let in_child = |f: &dyn Fn() -> bool| unsafe {
+        let p = fork();
+        if p == 0 { _exit(if f() { 0 } else { 1 }); }
+        let mut st = 0;
+        waitpid(p, &mut st, 0) == p && st == 0
+    };
+    let mut bad: Vec<String> = Vec::new();
+    let mut want = |what: &str, ok: bool| if !ok { bad.push(what.into()); };
+    let d = unsafe { dup(fd) };
+    want("lseek seen through dup", unsafe { lseek(fd, 4096, SEEK_SET) } == 4096 && at(d) == 4096);
+    want("lseek in a child", in_child(&|| at(fd) == 4096 && unsafe { lseek(fd, 8192, SEEK_SET) } == 8192) && at(fd) == 8192 && at(d) == 8192);
+    let other = opn(dev, O_RDONLY);
+    want("second open has its own", at(other) == 0 && unsafe { lseek(other, 512, SEEK_SET) } == 512 && at(fd) == 8192);
+    if io {
+        let rd = |f: i32| { let mut b = [0u8; 512]; (unsafe { read(f, b.as_mut_ptr(), 512) } == 512).then_some(b) };
+        let direct = |off: i64| { let mut b = [0u8; 512]; (unsafe { pread(other, b.as_mut_ptr(), 512, off) } == 512).then_some(b) };
+        unsafe { lseek(fd, 0, SEEK_SET); }
+        want("read, then read through dup", rd(fd).is_some() && rd(d).is_some() && rd(fd) == direct(1024) && at(d) == 1536);
+        want("read in a child", in_child(&|| rd(fd) == direct(1536)) && at(fd) == 2048);
+        let (x, y) = ([0x11u8; 512], [0x22u8; 512]);
+        want("write, then write through dup", unsafe { write(fd, x.as_ptr(), 512) == 512 && write(d, y.as_ptr(), 512) == 512 }
+            && direct(2048) == Some(x) && direct(2560) == Some(y) && at(fd) == 3072);
+    }
+    unsafe { close(other); close(d); close(fd); }
+    if bad.is_empty() { println!("{dev} copies: PASS"); } else { o.bad += 1; println!("{dev} copies: FAIL {}", bad.join("; ")); }
 }
 
 /// A loop device uses the open file it was given, not its name; it is read-only when that file was opened read-only;
@@ -1330,14 +1484,14 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 38] = ["lockwait", "splicewait", "bufgone", "openmode", "kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 50] = ["lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-M" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1362,11 +1516,14 @@ fn main() {
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
     if a.first().map(|s| s.as_str()) == Some("-8") { std::process::exit(seal::no_number_busy()); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -M dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); loop_file(&mut o, d); loop_part(&mut o, d); loop_race(&mut o, d); continue; }
+        if mode == "-t" { trim::fitrim(&mut o, d); trim::mounted(&mut o, d); trim::loop_discard(&mut o, d); continue; }
+        if mode == "-L" { loops::all(&mut o, d); continue; }
+        if mode == "-M" { loopmnt::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),
@@ -1395,9 +1552,19 @@ fn main() {
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "lockwait" => if !procs { lock::waits(&mut o, d); },
                             "kstore" => if !procs { seal::stores(&mut o); },
+                            "tidwords" => if !procs { seal::tid_words(&mut o, d); seal::tid_race(&mut o, d); },
+                            "forkstall" => if !procs { stall::fork_stall(&mut o); },
                             "sealwrite" => if !procs { seal::seals(&mut o); },
                             "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
                             "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
+                            "sealexec" => if !procs { sealexec::run(&mut o); },
+                            "lockrange" => if !procs { lock::ranges(&mut o, d); },
+                            "lockclose" => if !procs { lock::posix_close(&mut o, d); },
+                            "flockany" => if !procs { lock::any(&mut o, d); },
+                            "lockowner" => if !procs { lock::owner(&mut o, d); },
+                            "locksignal" => if !procs { lock::signal(&mut o, d); },
+                            "lockwait" => if !procs { lock::close_wait(&mut o, d); },
+                            "lockrace" => if !procs { for w in ["flock", "ofd", "posix", "fstat", "fgetxattr", "flistxattr"] { lock::close_race(&mut o, d, w); } },
                             "splicewait" => if !procs { for w in ["out of", "into", "pipe to pipe", "tee"] { dup::splice_wait(&mut o, d, w); } },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
@@ -1405,6 +1572,8 @@ fn main() {
                             "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
                             "setappend" => for w in ["write", "writev"] { set_append(&mut o, d, w, procs, how); },
                             "killcopy" => if !procs { kill_copy(&mut o, d); },
+                            "appendmix" => append_mix(&mut o, d, procs, how),
+                            "appendrules" => if !procs { append_rules(&mut o, d); },
                             "seekneg" => if !procs { seek_neg(&mut o, d); },
                             "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
                             "pread" | "pwrite" | "pwritesync" => at_case(&mut o, d, c, None, procs, how),

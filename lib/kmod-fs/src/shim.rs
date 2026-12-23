@@ -37,6 +37,7 @@ extern "C" fn t_info(sb: usize, out: *mut KFsInfo) {
     if f.has_ioctl() { flags |= KFSI_HAS_IOCTL; }
     if f.has_gate() { flags |= KFSI_GATE; }
     if f.wants_page_mkwrite() { flags |= KFSI_MKWRITE; }
+    if f.direct_open() { flags |= KFSI_DIRECT; }
     unsafe {
         *out = KFsInfo {
             magic: i.magic, features: i.features.0,
@@ -127,6 +128,10 @@ extern "C" fn t_rename(sb: usize, od: u64, on: *const u8, onl: usize, nd: u64, n
 extern "C" fn t_xattr_set(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize, v: *const u8, vlen: usize, flags: u32) -> i32 {
     rv(fs(sb).xattr_set(Ino(ino), ns_of(ns), bytes(name, nlen), bytes(v, vlen), flags), |_| ())
 }
+extern "C" fn t_xattr_change(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize, v: *const u8, vlen: usize, flags: u32, seen: *const SetAttr) -> i32 {
+    let v = if flags & KXA_REMOVE != 0 { None } else { Some(bytes(v, vlen)) };
+    rv(fs(sb).xattr_change(Ino(ino), ns_of(ns), bytes(name, nlen), v, flags & !KXA_REMOVE, unsafe { &*seen }), |_| ())
+}
 extern "C" fn t_xattr_remove(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize) -> i32 {
     rv(fs(sb).xattr_remove(Ino(ino), ns_of(ns), bytes(name, nlen)), |_| ())
 }
@@ -137,7 +142,10 @@ extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, 
 }
 extern "C" fn t_flush_pages(sb: usize, ino: u64) { fs(sb).flush_pages(Ino(ino)) }
 extern "C" fn t_umount_begin(sb: usize) { fs(sb).umount_begin() }
+extern "C" fn t_stat_ino(sb: usize, ino: u64) -> u64 { fs(sb).stat_ino(Ino(ino)) }
 extern "C" fn t_finish(sb: usize) -> i32 { rv(fs(sb).finish(), |_| ()) }
+extern "C" fn t_pin_inode(sb: usize, ino: u64, gen: u32) -> i32 { match fs(sb).pin_inode(Ino(ino), Gen(gen)) { Ok(p) => p as i32, Err(e) => -e.0 } }
+extern "C" fn t_unpin_inode(sb: usize, ino: u64) { fs(sb).unpin_inode(Ino(ino)) }
 extern "C" fn t_page_mkwrite(sb: usize, ino: u64, pgoff: u64) -> i32 { rv(fs(sb).page_mkwrite(Ino(ino), pgoff, &Cx::root()), |_| ()) }
 extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).read_fault(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
@@ -200,9 +208,9 @@ extern "C" fn t_write_direct(sb: usize, ino: u64, fh: u64, off: u64, src: *const
     match fs(sb).write_direct(Ino(ino), Fh(fh), off, bytes(src, len)) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
 extern "C" fn t_writepages(sb: usize, ino: u64, p: *const KDirtyPage, n: usize) -> i32 {
-    let ks: &[KDirtyPage] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } };
-    let v: Vec<DirtyPage> = ks.iter().map(|k| DirtyPage { pgoff: k.pgoff, frame_va: k.frame_va, len: k.len }).collect();
-    rv(fs(sb).writepages(Ino(ino), &v), |_| ())
+    // SAFETY: one layout (asserted beside `KDirtyPage`).
+    let v: &[DirtyPage] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p as *const DirtyPage, n) } };
+    rv(fs(sb).writepages(Ino(ino), v), |_| ())
 }
 extern "C" fn t_getattr_ttl(sb: usize, ino: u64, a: *mut Attr, ttl: *mut u64) -> i32 {
     rv(fs(sb).getattr_ttl(Ino(ino)), |(x, t)| unsafe { *a = x; *ttl = t })
@@ -298,7 +306,9 @@ pub static OPS: KFsOps = KFsOps {
     create_x: Some(t_create_x), create_open_x: Some(t_create_open_x), link_x: Some(t_link_x), unlink_x: Some(t_unlink_x),
     rename_x: Some(t_rename_x), fallocate_fh: Some(t_fallocate_fh), invalidate: Some(t_invalidate), getattr_acl: Some(t_getattr_acl),
     gate: Some(t_gate), drop_block_caches_counted: Some(t_drop_block_caches_counted), writeback: Some(t_writeback),
-    flush_pages: Some(t_flush_pages), finish: Some(t_finish), page_mkwrite: Some(t_page_mkwrite), umount_begin: Some(t_umount_begin),
+    flush_pages: Some(t_flush_pages), finish: Some(t_finish), page_mkwrite: Some(t_page_mkwrite), umount_begin: Some(t_umount_begin), stat_ino: Some(t_stat_ino),
+    pin_inode: Some(t_pin_inode), unpin_inode: Some(t_unpin_inode),
+    xattr_change: Some(t_xattr_change),
     ..KFsOps::EMPTY
 };
 

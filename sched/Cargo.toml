@@ -9,4 +9,5 @@ mm = { path = "../mm" }
 seccomp-bpf = { path = "../lib/seccomp-bpf" }
 lockdep-core = { path = "../lib/lockdep-core" }
 ebpf-cgdev = { path = "../lib/ebpf-cgdev" }
+xattr = { path = "../servers/xattr" }
 spin.workspace = true

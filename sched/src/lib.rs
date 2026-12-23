@@ -2361,6 +2361,29 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
 /// a break. Same locking rules as [`zap_backing_all`].
 pub fn shared_writable_in(lo: u64, hi: u64) -> bool { aswalk::any(|a| a.maps_maywrite_in(lo, hi)).unwrap_or(true) }
 
+/// [`zap_backing_all`] for every file mapping of page-cache key `key`, whichever cap it has (a file mapped by way of several mounts).
+pub fn zap_backing_key_all(key: u64, from: u64, to: u64) -> usize {
+    mm::vmm::backing_shrink_begin();
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing_key(key, from, to))
+}
+
+/// Shared mappings of the files `caps` (sorted) in any process that are or can become writable
+/// ([`mm::vmm::AddressSpace::shared_may_write`]). Same locking rules as [`zap_backing_all`].
+pub fn shared_may_write_all(caps: &[usize]) -> usize {
+    if caps.is_empty() { return 0; }
+    aswalk::for_each(aswalk::Kind::Protect, |a| a.shared_may_write(caps))
+}
+
+/// Does a process map a built-in memory file that was opened through mount `via` ([`mm::vmm::AddressSpace::mapped_via`])? Same
+/// locking rules as [`shared_may_write_all`].
+pub fn mapped_via(via: u64, write: bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via(via, write)) > 0
+}
+/// Does a process map a built-in memory file opened through a mount that `f` accepts?
+pub fn mapped_via_any(f: &dyn Fn(u64) -> bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via_any(f)) > 0
+}
+
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
@@ -3801,35 +3824,26 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
     Some(cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])))
 }
 
-/// True when any task's cwd is `prefix` or below it (umount busy check).
-/// An exited task waiting to be reaped holds no cwd or root (Linux drops its `fs_struct` in `do_exit`).
-pub fn any_cwd_under(prefix: &[u8]) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
+/// Counts every mount made: the ids of the mounts in mount namespaces, and for all when they were made, against cwds and roots.
+static MOUNT_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1000);
+/// `n` new mount ids; the first one.
+pub fn mount_ids(n: usize) -> u64 { MOUNT_IDS.fetch_add(n as u64, Ordering::SeqCst) }
+/// The id the next mount gets.
+fn mount_ids_next() -> u64 { MOUNT_IDS.load(Ordering::SeqCst) }
 
-/// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
-pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
+/// Has a task of mount namespace `mntns` its cwd or its root (a chroot keeps a mount alive like a cwd does) in the mount at `prefix`?
+/// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's count plus one,
+/// or 0 when that is not known (then the path alone counts). An exited task waiting to be reaped holds no cwd or root (Linux drops
+/// its `fs_struct` in `do_exit`).
+pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool { cwd_or_root_holder(prefix, mntns, made).is_some() }
 
-/// True when any task of mount namespace `mntns` is chrooted to `prefix` or below it (umount busy check; a chroot
-/// whose root lies inside the mount keeps it alive like a cwd does).
-pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+/// The first task that makes [`cwd_or_root_in`] true, and whether by its root (else its cwd).
+pub fn cwd_or_root_holder(prefix: &[u8], mntns: ns::NsId, made: u64) -> Option<(Pid, bool)> {
+    let within = |p: &Option<alloc::sync::Arc<[u8]>>, at: u64| at >= made
+        && p.as_ref().map_or(false, |c| c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'));
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
+    let r = rq.iter_tasks().filter(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns)
+        .find_map(|t| if within(&t.cwd, t.fs_at.0) { Some((t.pid, false)) } else if within(&t.root, t.fs_at.1) { Some((t.pid, true)) } else { None });
     r
 }
 
@@ -4085,7 +4099,8 @@ pub fn set_root(path: &[u8]) -> bool {
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
@@ -4167,10 +4182,25 @@ pub fn set_cwd(path: &[u8]) -> bool {
         let mut rq = RUN_QUEUE.lock();
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
+}
+
+/// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
+pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
+    let new = if to.len() <= 1 { None } else { Some(to.clone()) };
+    let pid = current_pid();
+    let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    {
+        let mut rq = RUN_QUEUE.lock();
+        if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
+        }
+    }
+    drop(old); // free outside RUN_QUEUE
 }
 
 /// Returns the current thread's configured alternate signal stack as
@@ -4787,6 +4817,8 @@ pub mod poll_class {
     /// key and the net daemon wakes it whenever a queued connection becomes
     /// ready for accept(), and when the listener goes away.
     pub const LISTEN: u32 = 20;
+    /// NFS client events (calls in flight, session slots, recovery): index = the event's number.
+    pub const NFS: u32 = 21;
     /// A socket's state, indexed by its open file description (servers/net
     /// `sock_state_key`): what a socket with no smoltcp object yet (unbound,
     /// bound but not listening, an ICMP socket before its first send) is
@@ -6103,10 +6135,7 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
                 if t.blocked_futex != 0 {
                     if let Some(leader) = rq.find_pid(t.tgid) {
                         if let Some(as_) = leader.address_space.as_ref() {
-                            if let Some(pa) = as_.virt_to_phys(t.blocked_futex) {
-                                out[n].futex_val = unsafe {
-                                    core::ptr::read_volatile(mm::phys_to_virt(pa) as *const u32) } as u64;
-                            }
+                            if let Some(v) = AsPeek::new(as_).and_then(|a| a.u32_at(t.blocked_futex)) { out[n].futex_val = v as u64; }
                         }
                     }
                 }
@@ -6120,11 +6149,12 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
 /// Poor man's backtrace for every parked thread of `tgid`: scan up to `words`
 /// u64s above the saved user SP and report those that land inside an
 /// executable VMA of the group's address space, plus every VMA once.
-/// Physical reads only (page-table walk via `virt_to_phys`); never faults.
+/// Reads through the VMA table and the direct map; never faults. False: a lock is taken, try again later.
 pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
     let rq = match RUN_QUEUE.try_lock() { Some(r) => r, None => return false };
     let leader = match rq.find_pid(tgid) { Some(t) => t, None => return true };
     let as_ = match leader.address_space.as_ref() { Some(a) => a, None => return true };
+    let Some(as_) = AsPeek::new(as_) else { return false };
     for r in as_.regions.iter().filter_map(|r| r.as_ref()) {
         mm::gap2::s("[VMAP] "); mm::gap2::h(r.start); mm::gap2::s("-"); mm::gap2::h(r.end);
         mm::gap2::kv(" prot=", r.prot as usize); mm::gap2::kv(" cap=", r.file_cap);
@@ -6145,8 +6175,7 @@ pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
         let mut n = 0usize;
         let mut va = sp & !7;
         while n < words {
-            let pa = match as_.virt_to_phys(va) { Some(p) => p, None => break };
-            let w = unsafe { core::ptr::read_volatile(mm::phys_to_virt(pa) as *const usize) };
+            let Some(w) = as_.word_at(va) else { break };
             if w >= 0x1000 && as_.find(w).map(|r| r.prot & 0x4 != 0).unwrap_or(false) {
                 mm::gap2::s(" "); mm::gap2::h(w);
             }
@@ -7137,8 +7166,8 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
                 now.saturating_sub(t.sc_saved_t0())
             } else { 0 };
             // Futex waiters (lane futwhy): the word, its value, the user PC/SP.
-            // Page-table walk through the leader's address space and a trap
-            // frame read only: no mm/VMA lock, no fault, nothing that blocks.
+            // Only a try of the address space's lock and a trap frame read: no
+            // fault, nothing that blocks. A busy space leaves the value out.
             let (mut fut, mut fval, mut urip, mut ursp) = (0usize, u64::MAX, 0u64, 0u64);
             if matches!(t.state, TaskState::Blocked) && t.on_cpu().is_none()
                 && t.blocked_futex != 0 && t.kernel_stack != 0 {
@@ -7149,12 +7178,10 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
                 { urip = f.rip; ursp = f.rsp; }
                 #[cfg(target_arch = "aarch64")]
                 { urip = f.elr_el1; ursp = f.sp_el0; }
-                let pa = rq.find_pid(t.tgid)
+                let v = rq.find_pid(t.tgid)
                     .and_then(|l| l.address_space.as_ref())
-                    .and_then(|a| a.virt_to_phys(fut));
-                if let Some(pa) = pa {
-                    fval = unsafe { core::ptr::read_volatile(mm::phys_to_virt(pa) as *const u32) } as u64;
-                }
+                    .and_then(|a| AsPeek::new(a)?.u32_at(fut));
+                if let Some(v) = v { fval = v as u64; }
             }
             out.push(TaskWait { pid: t.pid, tgid: t.tgid, state, sc: t.sc_saved_nr(), in_sc_ns,
                 port: t.blocked_on.unwrap_or(0), listen: t.listen.on, poll_mask: t.poll_mask,
@@ -8602,16 +8629,22 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
+            let inject = pagein_eio_injected(pid);
+            // A shared mapping of a memory-backed file needs its pages in the cache, not a copy of them.
+            let mut filled = if inject { None } else { mm::vmm::file_fill(&p) };
             // No memory for even one page: the OOM policy below decides (it never aborts the kernel).
-            if let Some(mut bounce) = p.bounce() {
+            if let Some(mut bounce) = if filled.is_some() { Some(alloc::vec::Vec::new()) } else { p.bounce() } {
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
             let mut attempt = 0u32;
             let f = loop {
             let io0 = current_block_reads();
-            let got = if p.len == 0 { 0 } else if pagein_eio_injected(pid) {
+            let got = if p.len == 0 { 0 } else if inject {
                 -5 // EIO, injected (mm.pagein_eio=<comm>)
-            } else {
+            } else if let Some(n) = filled.take() { n } else {
+                if bounce.is_empty() {
+                    match p.bounce() { Some(b) => bounce = b, None => break mm::vmm::Fault::Oom }
+                }
                 mm::vmm::file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
             };
             let major = current_block_reads() != io0;
@@ -9022,10 +9055,7 @@ pub fn dump_tasks() {
             // THAT thread". Read through the leader's VMA tables (no fault
             // possible), never through the user mapping.
             let leader_as = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref());
-            if let Some(phys) = leader_as.and_then(|a| a.virt_to_phys(t.blocked_futex)) {
-                let v = unsafe { (mm::phys_to_virt(phys) as *const u32).read_volatile() };
-                print_str("="); ph(v as usize);
-            }
+            if let Some(v) = leader_as.and_then(|a| AsPeek::new(a)?.u32_at(t.blocked_futex)) { print_str("="); ph(v as usize); }
             // A timed waiter's deadline, in ms of CLOCK_MONOTONIC: against
             // `tick=` × 10 at the top of the dump this shows a wait that will
             // outlive its caller's intent (the FUTEX_WAIT_BITSET absolute/
@@ -9072,13 +9102,12 @@ pub fn dump_tasks() {
             let is_term = DUMP_X86_RET && EXE_PATHS.try_lock().map_or(false, |tb| tb.get(t.tgid).map_or(false, |e|
                 e.ends_with(b"cosmic-term")));
             if DUMP_X86_RET && is_term && t.state == TaskState::Blocked && (f.rax == 0x119 || f.rax == 0xca) {
-                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()) {
+                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()).and_then(|a| AsPeek::new(a)) {
                     print_str("\n[TASKS]   ret:");
                     let mut shown = 0;
                     for i in 0..2048usize {
                         let va = f.rsp as usize + i * 8;
-                        let phys = match a.virt_to_phys(va) { Some(p) => p, None => break };
-                        let v = unsafe { (mm::phys_to_virt(phys) as *const u64).read_volatile() } as usize;
+                        let Some(v) = a.word_at(va) else { break };
                         if let Some(r) = a.find(v) {
                             if r.prot & mm::vmm::PROT_EXEC != 0 && mm::vmm::is_file_backed(r.file_cap) {
                                 print_str(" "); ph(v); print_str("@"); ph(r.start);
@@ -9107,13 +9136,12 @@ pub fn dump_tasks() {
             // rather than faulting. Values that look like text/stack addresses
             // only, to keep the noise down.
             if t.blocked_futex != 0 {
-                let leader_as = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref());
+                let leader_as = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()).and_then(|a| AsPeek::new(a));
                 print_str("\n[TASKS]   stack:");
                 for i in 0..48usize {
                     let va = f.sp_el0 as usize + i * 8;
-                    if let Some(phys) = leader_as.and_then(|a| a.virt_to_phys(va)) {
-                        let v = unsafe { (mm::phys_to_virt(phys) as *const u64).read_volatile() };
-                        if v >= 0x10000 && v < 0x0000_8000_0000_0000 { print_str(" "); ph(v as usize); }
+                    if let Some(v) = leader_as.as_ref().and_then(|a| a.word_at(va)) {
+                        if v >= 0x10000 && v < 0x0000_8000_0000_0000 { print_str(" "); ph(v); }
                     }
                 }
             }
@@ -9123,7 +9151,7 @@ pub fn dump_tasks() {
             // caller can be symbolised offline against the library it came
             // from. The wait with no wake is then named by fd and by frame.
             if t.state == TaskState::Blocked && f.x[8] == 0x49 && t.poll_deadline == u64::MAX {
-                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()) {
+                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()).and_then(|a| AsPeek::new(a)) {
                     print_str("\n[TASKS]   pollfds n="); pn(f.x[1] as u32); print_str(":");
                     for i in 0..(f.x[1] as usize).min(16) {
                         let mut pf = [0u8; 8];
@@ -9135,8 +9163,7 @@ pub fn dump_tasks() {
                     let mut shown = 0;
                     for i in 0..1024usize {
                         let va = f.sp_el0 as usize + i * 8;
-                        let phys = match a.virt_to_phys(va) { Some(p) => p, None => break };
-                        let v = unsafe { (mm::phys_to_virt(phys) as *const u64).read_volatile() } as usize;
+                        let Some(v) = a.word_at(va) else { break };
                         if let Some(r) = a.find(v) {
                             if r.prot & mm::vmm::PROT_EXEC != 0 && mm::vmm::is_file_backed(r.file_cap) {
                                 print_str(" "); ph(v); print_str("@"); ph(r.start);
@@ -10941,13 +10968,19 @@ pub fn exit(code: i32) -> ! {
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();
-        rq.find_pid(pid).map(|t| t.clear_child_tid).unwrap_or(0)
+        // Only if somebody else still uses the memory, as Linux's mm_release: the word of a lone process in shared
+        // memory keeps its value.
+        rq.find_pid(pid).filter(|t| t.address_space.as_ref().map_or(true, |a| alloc::sync::Arc::strong_count(a) > 1))
+            .map(|t| t.clear_child_tid).unwrap_or(0)
     };
     if clear_addr != 0 {
         let zero = 0u32;
-        let written = with_current_address_space_mut(|as_| {
+        let clear = || with_current_address_space_mut(|as_| {
             as_.write_user_buf(clear_addr, &zero.to_ne_bytes())
         }).unwrap_or(false);
+        // Not at once: the page is absent, or a clean page of a file that its filesystem prepares first. Both sleep, so
+        // they are done with the address space unlocked.
+        let written = clear() || { uaccess::prefault(clear_addr, 4, false); clear() };
         if written {
             futex_wake(clear_addr, 1);
         }
@@ -11713,6 +11746,36 @@ fn foreign_range_ok(a: &mm::vmm::AddressSpace, va: usize, len: usize, write: boo
     true
 }
 
+/// A look into an address space for the diagnostic listings, which hold RUN_QUEUE or run in an interrupt and so may not
+/// wait: None if the space is locked this moment or torn down. Without the lock the VMA table, and the frames that it
+/// names, can go away under the reader.
+struct AsPeek<'a>(&'a mm::vmm::AddressSpace);
+impl<'a> AsPeek<'a> {
+    fn new(a: &'a mm::vmm::AddressSpace) -> Option<AsPeek<'a>> {
+        if a.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return None; }
+        let g = AsPeek(a);
+        if a.closed.load(Ordering::Acquire) { None } else { Some(g) }
+    }
+    fn u32_at(&self, va: usize) -> Option<u32> {
+        let mut b = [0u8; 4];
+        if self.0.read_user_buf(va, &mut b) { Some(u32::from_ne_bytes(b)) } else { None }
+    }
+    fn word_at(&self, va: usize) -> Option<usize> {
+        let mut b = [0u8; 8];
+        if self.0.read_user_buf(va, &mut b) { Some(usize::from_ne_bytes(b)) } else { None }
+    }
+}
+impl core::ops::Deref for AsPeek<'_> {
+    type Target = mm::vmm::AddressSpace;
+    fn deref(&self) -> &mm::vmm::AddressSpace { self.0 }
+}
+impl Drop for AsPeek<'_> {
+    fn drop(&mut self) {
+        self.0.lock_epoch.fetch_add(1, Ordering::Relaxed);
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
 /// Copy `src` to user address `dst` of process `pid`. False = EFAULT.
 pub fn copy_to_task(pid: Pid, dst: usize, src: &[u8]) -> bool {
     if src.is_empty() { return true; }
@@ -11881,24 +11944,25 @@ pub(crate) fn klog_line(args: core::fmt::Arguments) {
 /// absolute path here (keyed by the calling task); the VFS then re-dispatches
 /// the operation on that path (Linux: `/var/run -> /run`).
 pub const LINK_REDIRECT_ERR: i32 = -4101;
-static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>> =
+static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)>> =
     spin::Mutex::new(alloc::vec::Vec::new());
 
 /// `walked` is the path the server was resolving (a create's parent, say),
 /// `to` where its symlink resolution led; the caller appends whatever tail of
-/// its own path `walked` did not cover.
-pub fn link_redirect_set(walked: &[u8], to: &[u8]) {
+/// its own path `walked` did not cover. `links`: how many the whole walk has
+/// followed up to there.
+pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec()));
+    t.push((me, walked.to_vec(), to.to_vec(), links));
 }
 
-/// (walked, to) of this task's pending redirect.
-pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+/// (walked, to, links) of this task's pending redirect.
+pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)> {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     let i = t.iter().position(|e| e.0 == me)?;
     let e = t.swap_remove(i);
-    Some((e.1, e.2))
+    Some((e.1, e.2, e.3))
 }

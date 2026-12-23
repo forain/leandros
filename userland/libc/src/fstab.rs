@@ -1,59 +1,70 @@
-//! Shared `/etc/fstab` line parser used by `userland/init` (post-pivot
-//! secondary mounts), `userland/mount` (`mount -a`), and `userland/fstab`
-//! (pretty-printing). Standard 6-column format:
-//! `<device> <mountpoint> <fstype> <options> <dump> <pass>`, `#`-comments
-//! and blank lines skipped. No `alloc` here (leandros-libc is `no_std`
-//! without a global allocator), so fields are fixed-size byte buffers.
+//! `/etc/fstab` for `userland/init` (the mounts after the root), `userland/mount` (`mount -a`) and `userland/fstab`: the
+//! parser of `lib/mntopts`, reading the file, and the mount(2) calls one entry stands for.
 
-const FIELD_CAP: usize = 64;
+pub use mntopts::*;
+use crate::errno::{get_errno, set_errno};
+use crate::io::{close, mount, open, read, umount2, O_RDONLY};
 
-#[derive(Debug, Clone, Copy)]
-pub struct FstabEntry {
-    pub device: [u8; FIELD_CAP],
-    pub device_len: usize,
-    pub mountpoint: [u8; FIELD_CAP],
-    pub mountpoint_len: usize,
-    pub fstype: [u8; FIELD_CAP],
-    pub fstype_len: usize,
-    pub options: [u8; FIELD_CAP],
-    pub options_len: usize,
-}
-
-impl FstabEntry {
-    pub fn device(&self) -> &str { core::str::from_utf8(&self.device[..self.device_len]).unwrap_or("") }
-    pub fn mountpoint(&self) -> &str { core::str::from_utf8(&self.mountpoint[..self.mountpoint_len]).unwrap_or("") }
-    pub fn fstype(&self) -> &str { core::str::from_utf8(&self.fstype[..self.fstype_len]).unwrap_or("") }
-    pub fn options(&self) -> &str { core::str::from_utf8(&self.options[..self.options_len]).unwrap_or("") }
-}
-
-fn fill(dst: &mut [u8; FIELD_CAP], src: &str) -> usize {
-    let n = src.len().min(FIELD_CAP);
-    dst[..n].copy_from_slice(&src.as_bytes()[..n]);
-    n
-}
-
-/// Parse one line of `/etc/fstab`. Returns `None` for comments, blank lines,
-/// or lines with fewer than 3 whitespace-separated fields.
-pub fn parse_line(line: &str) -> Option<FstabEntry> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
+/// Read the whole file `path` (NUL-terminated) into `buf`. None: it cannot be read, does not fit or is not UTF-8 (errno
+/// 27 EFBIG, 22 EINVAL) -- a table that was cut off must not look like a shorter one.
+pub unsafe fn read_text<'a>(path: *const u8, buf: &'a mut [u8]) -> Option<&'a str> {
+    let fd = open(path, O_RDONLY, 0);
+    if fd < 0 { return None; }
+    let mut n = 0usize;
+    loop {
+        if n == buf.len() { close(fd); set_errno(27); return None; }
+        let r = read(fd, buf.as_mut_ptr().add(n), buf.len() - n);
+        if r < 0 { let e = get_errno(); close(fd); set_errno(e); return None; }
+        if r == 0 { break; }
+        n += r as usize;
     }
-    let mut fields = line.split_whitespace();
-    let device = fields.next()?;
-    let mountpoint = fields.next()?;
-    let fstype = fields.next()?;
-    let options = fields.next().unwrap_or("defaults");
+    close(fd);
+    match core::str::from_utf8(&buf[..n]) { Ok(s) => Some(s), Err(_) => { set_errno(22); None } }
+}
 
-    let mut entry = FstabEntry {
-        device: [0u8; FIELD_CAP], device_len: 0,
-        mountpoint: [0u8; FIELD_CAP], mountpoint_len: 0,
-        fstype: [0u8; FIELD_CAP], fstype_len: 0,
-        options: [0u8; FIELD_CAP], options_len: 0,
+/// The mount(2) calls for one mount (`target` and the others NUL-terminated). 0, or the errno; nothing stays mounted when
+/// a later step is refused, so a mount never has fewer restrictions than were asked for.
+///
+/// * a bind mount ignores every other flag, so these need a remount of the new mount (mount(8) does the same);
+/// * a propagation type is a call of its own;
+/// * the type `auto` stands for each type of /proc/filesystems that needs a device, until one takes it.
+pub unsafe fn mount_steps(source: *const u8, target: *const u8, fstype: &[u8], p: &Parsed) -> i32 {
+    let data = if p.data.is_empty() { core::ptr::null() } else { p.data.as_ptr() };
+    let mut ty = Name::new();
+    if !ty.push(fstype) { return 22; }
+    let r = if p.flags & (ms::BIND | ms::REMOUNT) == ms::BIND {
+        const NONE: &[u8] = b"none\0";
+        let per_mount = p.flags & ms::PER_MOUNT;
+        let r = err(mount(source, target, NONE.as_ptr(), p.flags & (ms::BIND | ms::REC), core::ptr::null()));
+        if r == 0 && per_mount != 0 {
+            let r = err(mount(NONE.as_ptr(), target, NONE.as_ptr(), ms::REMOUNT | ms::BIND | per_mount, core::ptr::null()));
+            if r != 0 { umount2(target, 2); return r; }
+        }
+        r
+    } else if fstype == b"auto" && p.flags & (ms::REMOUNT | ms::MOVE) == 0 {
+        mount_auto(source, target, p.flags, data)
+    } else {
+        err(mount(source, target, ty.as_ptr(), p.flags, data))
     };
-    entry.device_len = fill(&mut entry.device, device);
-    entry.mountpoint_len = fill(&mut entry.mountpoint, mountpoint);
-    entry.fstype_len = fill(&mut entry.fstype, fstype);
-    entry.options_len = fill(&mut entry.options, options);
-    Some(entry)
+    if r != 0 || p.propagation == 0 { return r; }
+    let r = err(mount(core::ptr::null(), target, core::ptr::null(), p.propagation, core::ptr::null()));
+    if r != 0 && p.flags & ms::REMOUNT == 0 { umount2(target, 2); }
+    r
+}
+
+unsafe fn err(r: i32) -> i32 { if r < 0 { get_errno() } else { 0 } }
+
+unsafe fn mount_auto(source: *const u8, target: *const u8, flags: usize, data: *const u8) -> i32 {
+    let mut buf = [0u8; 4096];
+    let Some(list) = read_text(b"/proc/filesystems\0".as_ptr(), &mut buf) else { return get_errno() };
+    let mut last = 19; // ENODEV: no type at all
+    for t in list.lines().filter(|l| !l.starts_with("nodev")).map(str::trim).filter(|t| !t.is_empty()) {
+        let mut ty = Name::new();
+        if !ty.push(t.as_bytes()) { continue; }
+        match err(mount(source, target, ty.as_ptr(), flags, data)) {
+            22 | 19 => last = 22, // not this type
+            r => return r,
+        }
+    }
+    last
 }

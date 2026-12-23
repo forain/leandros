@@ -190,6 +190,13 @@ impl Walk<'_> {
             let total = dm.mapped_blocks() + dm.bmbt_blocks + am.mapped_blocks() + am.bmbt_blocks;
             assert_eq!(total, d.nblocks, "{path} nblocks");
             let al = fs.attr_list(&ip).unwrap_or_else(|e| panic!("attr_list {path}: {e:?}"));
+            let mut names = vec![];
+            fs.attr_names(&ip, |n, fl| {
+                names.push((n.to_vec(), fl));
+                Ok(())
+            })
+            .unwrap();
+            assert!(names.iter().map(|(n, f)| (n, *f)).eq(al.iter().map(|a| (&a.name, a.flags))), "{path}: attribute names");
             if d.has_attr_fork() {
                 let form = if d.aformat == FMT_LOCAL {
                     "sf".to_string()
@@ -275,6 +282,25 @@ impl Walk<'_> {
                     panic!("directory {path} reached twice");
                 }
                 let ents = fs.readdir(&ip).unwrap_or_else(|e| panic!("readdir {path}: {e:?}"));
+                // in pieces it is the same list
+                let m = fs.dir_map(&ip).unwrap();
+                let (mut n, mut at) = (0, 0);
+                loop {
+                    let (old, room) = (n, 1 + n % 61);
+                    fs.readdir_from(&ip, &m, at, |e, behind| {
+                        if n - old == room {
+                            return false;
+                        }
+                        assert!(behind > at && e.name == ents[n].name && e.ino == ents[n].ino && e.ftype == ents[n].ftype, "{path}: entry {n}");
+                        (n, at) = (n + 1, behind);
+                        true
+                    })
+                    .unwrap();
+                    if n == old {
+                        break;
+                    }
+                }
+                assert_eq!(n, ents.len(), "{path}: in pieces");
                 let form = fs.dir_form(&ip).unwrap();
                 *self.st.dir_forms.entry(format!("{form:?}")).or_default() += 1;
                 assert!(ents.len() >= 2 && ents[0].name == b"." && ents[0].ino == ino, "{path}: dot");

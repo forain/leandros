@@ -612,6 +612,8 @@ pub struct Task {
     /// explicit `chroot(2)`. Storing it host-absolute lets the non-chrooted
     /// path skip every root-related step and behave exactly as before.
     pub root:     Option<alloc::sync::Arc<[u8]>>,
+    /// `crate::mount_ids_next` when `cwd` and when `root` was set: they cannot lie in a mount made later, whatever their path says.
+    pub fs_at:    (u64, u64),
     /// Set by the VFS around a dispatch whose paths were resolved in mount-namespace
     /// space: filesystems must not follow symlinks themselves (they fail closed).
     pub strict_links: bool,
@@ -756,6 +758,9 @@ pub struct Task {
     /// The files an exec of this thread keeps from being written to while it loads them (`crate::exec_text_set`). Here
     /// because a thread that dies in its exec does not unwind; dropped with the task.
     pub exec_text: [Option<crate::ExeText>; 2],
+    /// What a task killed inside a file-system call had borrowed (`fsctx::borrow_cred`), put here when it leaves its slot so
+    /// that the reaper drops it outside every lock. Nothing reads it.
+    pub borrowed_cred: Option<alloc::sync::Arc<xattr::Cred>>,
 
     // ââ lane percpu ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Slot index in the run-queue table (`crate::slot::NO_SLOT` until
@@ -1009,6 +1014,7 @@ impl Task {
             heap_end: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
+            fs_at: (0, 0),
             strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
@@ -1041,6 +1047,7 @@ impl Task {
             ep_cache: None,
             kept: None,
             exec_text: [None, None],
+            borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };
@@ -1359,6 +1366,7 @@ impl Task {
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, kept)) as *mut Option<crate::TaskKept>, None);
         let exec_text_ptr = (dest as usize + core::mem::offset_of!(Task, exec_text)) as *mut [Option<crate::ExeText>; 2];
         core::ptr::write(exec_text_ptr, [None, None]);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, borrowed_cred)) as *mut Option<alloc::sync::Arc<xattr::Cred>>, None);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
         for &b in msg2 { arch_serial_putc(b); }
@@ -1470,6 +1478,7 @@ impl Task {
             heap_end: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
+            fs_at: (0, 0),
             strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
@@ -1502,6 +1511,7 @@ impl Task {
             ep_cache: None,
             kept: None,
             exec_text: [None, None],
+            borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };

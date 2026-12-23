@@ -81,6 +81,11 @@ static BT: Mutex<Vec<UsbFunction>> = Mutex::new(Vec::new());
 /// Called by enumeration for a configured Bluetooth function.
 pub fn register(f: UsbFunction) { BT.lock().push(f); }
 
+/// The device on (`hc`, `slot`) left before a driver took it.
+pub(super) fn detach(hc: &Hc, slot: u8) {
+    BT.lock().retain(|f| !(core::ptr::eq(&*f.hc, hc) && f.slot == slot));
+}
+
 /// The next enumerated Bluetooth function not yet claimed by a driver.
 pub fn take() -> Option<UsbFunction> {
     let mut v = BT.lock();
@@ -144,6 +149,7 @@ impl InPipe {
 pub struct BtUsb {
     hc: Arc<Hc>,
     slot: u8,
+    serial: u32,
     eps: BtEps,
     dci_out: usize,
     ev: InPipe,
@@ -184,9 +190,10 @@ impl BtUsb {
         let acl = Endpoint::new(ring()?, EP_TYPE_BULK_IN, e.bulk_in_mps, 0, 0, 3072)
             .with_bufs(NTDS, (e.bulk_in_mps as usize).clamp(8, 1024), dma32).ok_or("oom: buffers")?;
         let tx = Endpoint::new(ring()?, EP_TYPE_BULK_OUT, e.bulk_out_mps, 0, 0, 3072);
-        configure_eps(hc, slot, alloc::vec![(di, ev), (dbi, acl), (dbo, tx)])?;
+        f.check()?;
+        configure_eps(hc, slot, f.serial, alloc::vec![(di, ev), (dbi, acl), (dbo, tx)])?;
         let mut d = BtUsb {
-            hc: hc.clone(), slot, eps: e, dci_out: dbo,
+            hc: hc.clone(), slot, serial: f.serial, eps: e, dci_out: dbo,
             ev: InPipe { dci: di, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
             acl: InPipe { dci: dbi, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
             dead: false,
@@ -202,24 +209,28 @@ impl BtUsb {
         Ok(d)
     }
 
+    fn check(&self) -> Result<(), UsbErr> {
+        if self.dead || self.hc.lock().serial(self.slot) != self.serial { Err(UsbErr::Disconnected) } else { Ok(()) }
+    }
+
     /// One HCI command (`op_lo op_hi plen params…`, no H4 type byte) on EP0.
     pub fn send_cmd(&mut self, pkt: &[u8]) -> Result<(), UsbErr> {
-        if self.dead { return Err(UsbErr::Disconnected); }
-        control(&self.hc, self.slot, 0x20, 0, 0, self.eps.iface as u16, CtrlData::Out(pkt), CMD_TIMEOUT_MS).map(|_| ())
+        self.check()?;
+        control_on(&self.hc, self.slot, self.serial, 0x20, 0, 0, self.eps.iface as u16, CtrlData::Out(pkt), CMD_TIMEOUT_MS).map(|_| ())
     }
 
     /// A vendor control IN on EP0 (device recipient): MediaTek register reads
     /// (bRequest 0x63) and WMT answers (bRequest 1, wValue 0x30).
     pub fn vendor_in(&mut self, req: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, UsbErr> {
-        if self.dead { return Err(UsbErr::Disconnected); }
-        control(&self.hc, self.slot, 0xC0, req, value, index, CtrlData::In(buf), CMD_TIMEOUT_MS)
+        self.check()?;
+        control_on(&self.hc, self.slot, self.serial, 0xC0, req, value, index, CtrlData::In(buf), CMD_TIMEOUT_MS)
     }
 
     /// One packet on the bulk OUT endpoint (ACL data; secure-send commands in
     /// the Intel bootloader).
     pub fn send_bulk(&mut self, pkt: &[u8]) -> Result<(), UsbErr> {
-        if self.dead { return Err(UsbErr::Disconnected); }
-        bulk(&self.hc, self.slot, self.dci_out, Some(pkt), None, CMD_TIMEOUT_MS).map(|_| ())
+        self.check()?;
+        bulk(&self.hc, self.slot, self.serial, self.dci_out, Some(pkt), None, CMD_TIMEOUT_MS).map(|_| ())
     }
 
     pub fn poll(&mut self) -> BtPoll {
@@ -229,7 +240,7 @@ impl BtUsb {
             let hc = self.hc.clone();
             let Some(mut x) = hc.try_lock() else { return BtPoll::Busy };
             x.drain_events();
-            if x.dead || !x.port_connected(self.slot) {
+            if x.dead || !x.alive(self.slot, self.serial) {
                 self.dead = true;
                 return BtPoll::Gone;
             }
@@ -249,9 +260,9 @@ impl BtUsb {
             usb_log!("[USB-BT] slot {} dci {}: transfer error cc {}, resetting endpoint\n", self.slot, p.dci, cc);
             // recover_ep_inner, not recover_ep: a failed recovery must not
             // take the whole controller (and the USB root disk) down.
-            if p.recoveries > MAX_RECOVERIES || recover_ep_inner(&self.hc, self.slot, p.dci, None).is_err() {
+            if p.recoveries > MAX_RECOVERIES || recover_ep_inner(&self.hc, self.slot, self.serial, p.dci, None).is_err() {
                 usb_log!("[USB-BT] slot {} dci {}: endpoint unrecoverable\n", self.slot, p.dci);
-                quarantine_slot(&self.hc, self.slot, "BT endpoint unrecoverable");
+                quarantine_slot(&self.hc, self.slot, self.serial, "BT endpoint unrecoverable");
                 self.dead = true;
                 return BtPoll::Gone;
             }

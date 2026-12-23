@@ -30,6 +30,7 @@ pub mod time;
 pub mod ipc;
 pub mod devinfo;
 pub mod fstab;
+pub mod loopdev;
 pub mod cgsession;
 
 // Re-export every public symbol so dependents can do `use leandros_libc::*`.

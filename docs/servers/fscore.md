@@ -7,8 +7,9 @@
 | File system | Crate | Runs on fscore since | Notes |
 |---|---|---|---|
 | xfs | [`servers/xfs`](../../servers/xfs) | first user | read-write with log recovery; optional module |
-| vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), read-write in the built-in server with `fat.rw=1` (`trait_mutations`, policy `Back`, `CASEFOLD`); FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
+| vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), read-write with `fat.rw=1` (`trait_mutations`, policy `Back`, `CASEFOLD`); FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
 | ext4, ext3, ext2 | [`servers/ext4`](../../servers/ext4) | December 2026 | read-only (`RDONLY_ONLY`), log replayed in memory; `ext4` read-write in the built-in server with `ext4.rw=1` (`trait_mutations`, policy `Back`); one module `ext4.ko`, built in by default; see [filesystems.md](filesystems.md#ext4-ext3-ext2) |
+| nfs, nfs4 | [`servers/nfs`](../../servers/nfs) | December 2026 | NFS 4.2 client, `REMOTE` and `NOPERM` like FUSE; off by default; see [nfs.md](nfs.md) |
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |
@@ -27,7 +28,7 @@ Design records with the measurements behind each row are under [`docs/design/`](
 
 - **Walk.** Per component: `ENOTDIR`, search permission (ACL aware, before existence is revealed, so `EACCES` precedes `ENOENT`), name length, lookup, symlink. Relative symlinks are followed inside the volume (40 hops). An absolute target or a `..` above the volume root parks the walk and answers a redirect; the VFS re-dispatches (up to 8 redirects per call). A chroot jail inside the volume floors `..` at the jail depth.
 - **dcache.** 1024 buckets of 8 ways, positive and negative entries, per-entry time-to-live (forever for local filesystems, one second negative for remote ones such as FUSE). The epoch is the per-mount namespace generation, so mount-table and mount-namespace changes do not touch it. A filesystem invalidates **targeted** (`inval_entry(parent, name)`, `inval_inode(ino)`) for what a mutation touched, never with a global bump. An entry holds the generation of its inode beside the number: attributes are cached and loaded by number, and those of another generation are of a file that got the number after the name was removed, so the name is looked up again.
-- **Pinned inodes.** A filesystem that gives freed inode numbers out again implements `InodeOps::pin_inode(ino, generation)` / `unpin_inode`. `serve` puts them around every change that names an inode by the number a path walk found (parents of a name change included): a number that belongs to another file by now is `ESTALE`, and an inode that loses its last name meanwhile lives until the unpin. f2fs and ext4 (read-write) do; the default does not pin. After ESTALE the path is walked a second time, as on Linux. A task that is killed finishes the change first (`must_finish_begin`), because a pin that stays would keep the number for good.
+- **Pinned inodes.** A filesystem that gives freed inode numbers out again implements `InodeOps::pin_inode(ino, generation)` / `unpin_inode`. `serve` puts them around every change that names an inode by the number a path walk found (parents of a name change included): a number that belongs to another file by now is `ESTALE`, and an inode that loses its last name meanwhile lives until the unpin. f2fs, ext4 and XFS (both read-write) do; the default does not pin. After ESTALE the path is walked a second time, as on Linux. A task that is killed finishes the change first (`must_finish_begin`), because a pin that stays would keep the number for good.
 - **Per-CPU path cache.** The whole result of a successful or failed (`ENOENT`, a negative entry) path walk is cached per CPU and validated by the cache generation (`cgen`), the namespace epoch and the strict-links state, so a repeated `open`/`stat` of one path skips the walk. `fscore.pcache=0|1|verify` selects it: `0` off, `1` (default) on, `verify` re-walks every hit, compares, logs `[pcache] MISMATCH` and counts mismatches (a test aid).
 - **Walk memo.** A mount that declares a short lifetime (`/proc`: 20 ms) memoises the walk of a path for the same caller, credentials and flags while no cache changed, so `open` of `/proc/<pid>/status` does not rebuild the same nodes.
 - **Lazy credentials.** The caller's credentials and the filesystem `Cx` are built only when a check needs them (`LazyCred`). A caller whose mode/ACL/capabilities grant everything for the volume (`perm_all`) never builds them, which is exact, not a shortcut: the grant is computed from the same data.
@@ -38,6 +39,8 @@ Design records with the measurements behind each row are under [`docs/design/`](
 ### Page cache, mappings, `O_DIRECT`
 
 `fscore::filemap` is the shared page cache: filesystems implement `AddressSpaceOps` and get `read`, `write`, `mmap` faults, writeback, `fsync`/`msync` errseq reporting and `SEEK_DATA`/`SEEK_HOLE`. A filesystem that sets `FsFeatures::PCREAD` implements no `read_user`; the generic page-cache read serves it (xfs, overlay, FUSE). Writable `MAP_SHARED` mappings of a page-cache file are real shared mappings (a mapping that cannot be shared fails instead of degrading to a private copy), including FUSE. `O_DIRECT` follows Linux's alignment rule on every path. Range operations (`fallocate`, `copy_file_range`, `FICLONE`, `FIEMAP`, `chattr +i/+a`) are implemented once, with per-filesystem hooks.
+
+A page-cache key is 24 bits of superblock id over 40 bits of inode number (`fast::key_of`). Ids are used again after about 16.7 million mounts: a new mount never gets the id of a mount that is still there (also a lazily unmounted one), of one of the last 1024 that went away, or of a file that is still cached or mapped. The registry looks for that once in 4096 mounts (`fscore::sbid`), opening a file costs nothing for it.
 
 ### Mount API
 
@@ -65,9 +68,11 @@ A filesystem can be a loadable module (`XFS_FS`, `FAT_FS`, `FUSE_FS`, `OVERLAY_F
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `fscore.fs=` | all on | comma list; `none` or `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs ignores the knob and `fscore=0\|1`: its old path was deleted) |
+| `fscore.fs=` | all on | comma list; `none` or `-xfs` keeps xfs on its old server path (f2fs and FUSE ignore the knob and `fscore=0\|1`: their old paths were deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
+| `memfd.memfs=` | `0` | `1`: `memfd_create` on memfs |
+| `tmpfs.builtin=` | none | `all`, or a list of `tmp`, `shm`, `run`: the trees that exist from boot are memfs instances too |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |

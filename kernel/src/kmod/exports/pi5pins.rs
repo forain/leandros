@@ -58,3 +58,29 @@ pub extern "C" fn kapi_pi5_pins(owner: KmodId, op: u32, arg: u32, out: *mut u64)
     #[allow(unreachable_code)]
     { let _ = arg; -19 }
 }
+
+type SdText = (kmod_abi::plat::KProcTextFn, usize, alloc::sync::Arc<crate::kmod::gate::Gate>);
+static SD_TEXT: spin::Mutex<Option<SdText>> = spin::Mutex::new(None);
+
+/// `/proc/leandros_sd` of the SDHCI module: its text, read under its gate (gone when the module is).
+fn sd_text() -> Option<alloc::string::String> {
+    let (f, ctx, gate) = SD_TEXT.lock().clone()?;
+    let mut b = alloc::vec![0u8; 4096];
+    let n = gate.call(crate::kmod::gate::Class::Upper, || f(ctx, b.as_mut_ptr(), b.len()))?;
+    b.truncate(usize::try_from(n).ok()?.min(4096));
+    alloc::string::String::from_utf8(b).ok()
+}
+
+/// See `kmod_abi::plat::sys_plat::kapi_proc_sd_register`. -1 for any other module.
+#[no_mangle]
+pub extern "C" fn kapi_proc_sd_register(owner: KmodId, f: kmod_abi::plat::KProcTextFn, ctx: usize) -> i32 {
+    let owner = crate::kmod::gate::owner(owner);
+    if crate::kmod::name_str(&crate::kmod::registry::name_of(owner)) != "sdhci" { return -1; }
+    let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
+    let mut g = SD_TEXT.lock();
+    if g.is_some() { return -17; }
+    *g = Some((f, ctx, gate));
+    drop(g);
+    vfs_server::set_proc_sd(sd_text);
+    0
+}

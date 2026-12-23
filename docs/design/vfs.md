@@ -22,6 +22,10 @@ FIFO (`servers/vfs`: `fifo_open`, one pipe ring per live object, shared by all o
 - `O_RDWR` never blocks and holds both ends: the descriptor is the read end, carries a per-descriptor `rdwr` right (a
   plain `O_RDONLY` descriptor of the same ring cannot write: EBADF) and owns a writer reference released when it
   closes. It polls `POLLOUT`.
+- An open through `/proc/<pid>/fd/N` asks the inode for the access that is wanted, whichever end the descriptor has: a FIFO
+  by its mode and ACL of now, a pipe by its own owner and mode (its creator, 0600).
+- `fchmod` and `fchown`, and `chmod` and `chown` of `/proc/self/fd/N` or `/dev/stdout`, change that inode: a FIFO's by its
+  identity, not by the name it was opened with, and a pipe's own owner and mode.
 - `O_PATH` is a path handle: it never registers an end and never blocks (f2fs does not answer `FIFO_BASE` for it).
 - inotify and fanotify report the open when it is complete (`inotify_fifo_opened`), not while it waits; an open that a
   signal ends is no event (inotifytest `t_fifo_open_*`).

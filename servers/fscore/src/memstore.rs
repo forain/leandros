@@ -32,6 +32,8 @@ pub struct MemStore {
     pub mapped_rw: core::sync::atomic::AtomicBool,
     /// Fault injection: a fatal signal is pending.
     pub fatal: core::sync::atomic::AtomicBool,
+    /// Open `critical` sections.
+    pub critical: core::sync::atomic::AtomicIsize,
     /// Fake clock: `wait` advances it by `tick_ns` (0, the default: no clock).
     pub tick_ns: core::sync::atomic::AtomicU64,
     now: core::sync::atomic::AtomicU64,
@@ -48,7 +50,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), mapped_rw: Default::default(), fatal: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            fail_copy_from: Default::default(), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -231,6 +233,13 @@ impl PageStore for MemStore {
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize), (p.phys + (lo - ps) as usize) as *mut u8, (hi - lo) as usize); }
         }
     }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
+        for i in 0..n {
+            let ph = match self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&(pg + i as u64))) { Some(p) if !p.filling => p.phys, _ => return i };
+            if !self.mark_dirty(key, pg + i as u64, ph) { return i; }
+        }
+        n
+    }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         let mut g = self.inner.lock();
         let epoch = g.epoch;
@@ -335,6 +344,7 @@ impl PageStore for MemStore {
     }
     fn wait(&self) { core::hint::spin_loop(); self.now.fetch_add(self.tick_ns.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed); }
     fn now_ns(&self) -> u64 { self.now.load(core::sync::atomic::Ordering::Relaxed) }
+    fn critical(&self, enter: bool) { self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst); }
     fn fatal(&self) -> bool { self.fatal.load(core::sync::atomic::Ordering::Relaxed) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0

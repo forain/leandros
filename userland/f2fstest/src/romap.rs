@@ -1,6 +1,6 @@
 //! `f2fstest romap MNT` (card remount-ro-writable-mapping-busy): MNT is an f2fs mount point that nobody else maps files of.
 //! Remounting it read-only is EBUSY while a process has one of its files mapped shared and writable (or may make it so),
-//! also when only a forked child still does. `ro_force` switches anyway: then a store through the mapping is a SIGBUS, and
+//! also when only a forked child still does. `f2fs_ro=force` switches anyway: then a store through the mapping is a SIGBUS, and
 //! what was stored before is in the file. Processes killed while they fork do not keep the mount read-write. The mount is
 //! read-write again at the end.
 
@@ -99,14 +99,14 @@ pub unsafe fn romap(mnt: &[u8]) -> i32 {
     chk(b"after kills during fork", remnt(&mp, MS_RDONLY, b""), 0);
     chk(b"read-write after the kills", remnt(&mp, 0, b""), 0);
 
-    // ro_force.
+    // f2fs_ro=force.
     let f = path(&mut pb, mnt, b"romap_data", None);
     let fd = open(f, O_RDWR, 0);
     let m = mmap(core::ptr::null_mut(), LEN, PROT_RW, MAP_SHARED, fd, 0);
     if fd < 0 || m.is_null() || m as isize == -1 { out(b"FAIL romap second mmap\n"); return 1; }
     core::ptr::write_volatile(m.add(2 * PG), 0x44);
-    let forced = remnt(&mp, MS_RDONLY, b"ro_force\0");
-    chk(b"ro_force", forced, 0);
+    let forced = remnt(&mp, MS_RDONLY, b"f2fs_ro=force\0");
+    chk(b"f2fs_ro=force", forced, 0);
     if forced == 0 {
         chk(b"store into the page dirty before", (store_in_child(m, 2) & 0x7f) as u64, SIGBUS as u64);
         chk(b"store into a clean page", (store_in_child(m, 3) & 0x7f) as u64, SIGBUS as u64);
@@ -114,7 +114,7 @@ pub unsafe fn romap(mnt: &[u8]) -> i32 {
         syscall::syscall4(nr::PREAD, fd as usize, b.as_mut_ptr() as usize, 8, 2 * PG);
         chk(b"stored before the switch", b[0] as u64, 0x44);
         chk(b"refused store", b[5] as u64, 0x11);
-        chk(b"read-write after ro_force", remnt(&mp, 0, b""), 0);
+        chk(b"read-write after f2fs_ro=force", remnt(&mp, 0, b""), 0);
         chk(b"store after read-write", store_in_child(m, 3) as u64, 0);
         syscall::syscall4(nr::PREAD, fd as usize, b.as_mut_ptr() as usize, 8, 3 * PG);
         chk(b"its data", b[5] as u64, 0x77);

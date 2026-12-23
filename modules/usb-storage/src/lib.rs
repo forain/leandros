@@ -82,6 +82,9 @@ struct UsbDisk {
     blk_idx: AtomicUsize,
     handle: u64,
     pipe: u64,
+    /// UNMAP geometry (`usb-storage.discard=1` and the device announces it), and that the device refused it since.
+    unmap: Option<blockdev::DiscardLimits>,
+    no_unmap: AtomicBool,
 }
 
 static DISKS: spin::Mutex<Vec<&'static UsbDisk>> = spin::Mutex::new(Vec::new());
@@ -124,8 +127,42 @@ impl BlockDevice for UsbDisk {
         self.alive()?;
         let mut g = self.disk.lock();
         self.alive()?;
-        if g.sync_cache_unsupported() { return Ok(()); }
-        g.flush().map_err(map_err)
+        if !g.has_volatile_cache() { return Ok(()); }
+        let r = g.flush().map_err(map_err);
+        let refused = !g.has_volatile_cache();
+        drop(g);
+        if refused {
+            kmod_rt::kinfo!("[USB-MSC] disk (slot handle {}): SYNCHRONIZE CACHE not usable; assuming drive cache: write through. \
+                Data the device itself still caches is lost if it loses power", self.handle);
+        }
+        r
+    }
+    fn discard_limits(&self) -> Option<blockdev::DiscardLimits> {
+        self.unmap.filter(|_| !self.read_only && !self.no_unmap.load(Ordering::Acquire))
+    }
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), BlkErr> {
+        self.alive()?;
+        if self.discard_limits().is_none() { return Err(BlkErr::Unsupported); }
+        let mut g = self.disk.lock();
+        self.alive()?;
+        let r = g.unmap_blocks(lba, nsect);
+        drop(g);
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if !self.no_unmap.swap(true, Ordering::AcqRel) {
+                    kmod_rt::kinfo!("[USB-MSC] disk (slot handle {}): the device refused UNMAP; discard is off", self.handle);
+                }
+                Err(BlkErr::Unsupported)
+            }
+            Err(e) => Err(map_err(e)),
+        }
+    }
+    fn start_stop(&self, op: u8) -> Option<Result<bool, BlkErr>> {
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        let mut g = self.disk.lock();
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        Some(g.start_stop(op).map_err(map_err))
     }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
@@ -146,25 +183,36 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
     let mut disk = ScsiDisk::new(KBulk { pipe, iface: i.iface }, delay_ms);
     disk.set_atomic_probe(|| !kmod_kapi::blk::env::sched::irqctx::can_sleep());
     disk.set_ready_timeout_ms(PROBE_READY_MS);
+    disk.set_ids(i.vid, i.pid);
+    disk.set_want_unmap(kmod_kapi::blk::env::cmdline_opt("usb-storage.discard").map_or(false, |v| v != 0));
     if let Err(e) = disk.init() {
         kmod_rt::kerr!("[USB-MSC] slot {}: no usable LUN ({:?})", i.slot, e);
         kusb::bulk_close(pipe);
         return -19;
     }
     let removable = disk.removable();
+    let unmap = disk.unmap().map(|u| blockdev::DiscardLimits { granularity: u.granularity, alignment: u.alignment, max: u.max });
     let (ss, sectors, ro, lun) = (disk.sector_size(), disk.capacity_sectors(), disk.read_only(), disk.lun());
     kmod_rt::kinfo!("[USB-MSC] interface {} LUN {}: {} x {}-byte sectors{}", i.iface, lun, sectors, ss,
                     if ro { ", write-protected" } else { "" });
     let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
         disk: KMutex::new(disk), sector_size: ss, sectors, read_only: ro, removable,
         gone: AtomicBool::new(false), blk_idx: AtomicUsize::new(usize::MAX), handle: i.handle, pipe,
+        unmap, no_unmap: AtomicBool::new(false),
     }));
-    DISKS.lock().push(dev);
     match blkdev::register_on_usb(dev, i.handle) {
-        Ok(idx) => { dev.blk_idx.store(idx, Ordering::Release); 0 }
+        Ok(idx) => {
+            dev.blk_idx.store(idx, Ordering::Release);
+            // Listed last: `detach` takes a disk from the list and may free it.
+            DISKS.lock().push(dev);
+            0
+        }
         Err(e) => {
             kmod_rt::kerr!("[USB-MSC] block registration failed: {:?}", e);
             dev.gone.store(true, Ordering::Release);
+            kusb::bulk_close(pipe);
+            // Never registered, never listed: nobody else has it.
+            drop(unsafe { Box::from_raw(dev as *const UsbDisk as *mut UsbDisk) });
             -5
         }
     }
@@ -173,17 +221,19 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
 /// The device is gone: fail the disk, wait for the request on the wire (it sees the disconnect and
 /// fails), drop the block entry, close the pipe.
 extern "C" fn detach(handle: u64, _ctx: usize) {
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().iter().copied().filter(|d| d.handle == handle).collect();
-    for d in disks {
+    // Who takes a disk from the list owns it (an unplug can meet the module's exit).
+    let next = || { let mut l = DISKS.lock(); l.iter().position(|d| d.handle == handle).map(|i| l.swap_remove(i)) };
+    while let Some(d) = next() {
         d.gone.store(true, Ordering::Release);
         let t0 = kmod_kapi::sched::monotonic_ns();
         drop(d.disk.lock());
         let idx = d.blk_idx.load(Ordering::Acquire);
-        if idx != usize::MAX { kmod_kapi::blk::remove(idx as i64); }
+        let quiet = idx == usize::MAX || blkdev::remove(idx);
         kusb::bulk_close(d.pipe);
-        DISKS.lock().retain(|x| !core::ptr::eq(*x, d));
         kmod_rt::kinfo!("[USB-MSC] disk (slot handle {}) unplugged: block entry removed, drained in {} ms", handle,
                         kmod_kapi::sched::monotonic_ns().saturating_sub(t0) / 1_000_000);
+        // Unregistered and without a request inside: nobody else has it.
+        if quiet { drop(unsafe { Box::from_raw(d as *const UsbDisk as *mut UsbDisk) }); }
     }
 }
 

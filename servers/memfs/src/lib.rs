@@ -41,11 +41,29 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// `memfd.memfs=1`: memfd_create on the anonymous-file instance. Default OFF: measured slower than the VMO pool
 /// (docs/design/fscore-memfs.md, lane memfs2c) until the page-cache fault path catches up.
 static MEMFD_ON: AtomicBool = AtomicBool::new(false);
+/// `tmpfs.builtin=`: which of the tmpfs trees that exist from boot are memfs instances ([`BUILTIN_TMP`] and so on). Default
+/// none: they stay on the VFS pool until this has been through the full test run.
+static BUILTIN: AtomicU32 = AtomicU32::new(0);
+pub const BUILTIN_TMP: u32 = 1;
+pub const BUILTIN_SHM: u32 = 2;
+pub const BUILTIN_RUN: u32 = 4;
 
-/// Read the `tmpfs.memfs=` knob from the kernel command line.
+/// The value of `tmpfs.builtin=`: a comma list of `tmp`, `shm` and `run`, or `all`; anything else is ignored.
+fn parse_builtin(v: &str) -> u32 {
+    v.split(',').fold(0, |m, w| m | match w {
+        "tmp" => BUILTIN_TMP, "shm" => BUILTIN_SHM, "run" => BUILTIN_RUN,
+        "1" | "all" => BUILTIN_TMP | BUILTIN_SHM | BUILTIN_RUN,
+        _ => 0,
+    })
+}
+/// The built-in trees that are to be memfs instances (0 while memfs is off).
+pub fn builtin() -> u32 { if enabled() { BUILTIN.load(Ordering::Relaxed) } else { 0 } }
+
+/// Read the `tmpfs.memfs=`, `memfd.memfs=` and `tmpfs.builtin=` knobs from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("memfd.memfs=") { MEMFD_ON.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
+        if let Some(v) = t.strip_prefix("tmpfs.builtin=") { BUILTIN.store(parse_builtin(v), Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("tmpfs.memfs=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -192,6 +210,7 @@ const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_FUTURE_WRITE: u32 = 0x10;
+const SEAL_EXEC: u32 = 0x20;
 const SEAL_KNOWN: u32 = 0x3f;
 
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
@@ -217,6 +236,8 @@ impl St {
         let n = self.nodes.get(&ino)?;
         let mut a = n.attr;
         if a.kind() == S_IFREG { a.blocks = n.ext.n * 8; }
+        // Said here, the attributes are cached as they are; else every first use of an inode asks for the ACL as well.
+        if n.xattrs.is_empty() { a.attributes |= ATTR_NO_ACL; }
         Some(a)
     }
     fn entry(&self, ino: u64) -> Entry {
@@ -342,6 +363,9 @@ impl St {
     }
 }
 
+/// Bits `a..=b` (both below 64).
+fn bits(a: u64, b: u64) -> u64 { (u64::MAX >> (63 - (b - a))) << a }
+
 fn check_name(name: &[u8]) -> R<()> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') { return Err(EINVAL); }
     if name.len() > NAME_MAX { return Err(ENAMETOOLONG); }
@@ -369,6 +393,65 @@ impl MemFs {
         let r = st.mk(mode, 1, uid, gid, 0);
         debug_assert_eq!(r, 1);
         Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::new() })
+    }
+    /// Make a node; `open`: with one open of it already counted, as `open` does.
+    fn make(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {
+        self.rw()?;
+        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
+        let mut s = self.st.lock();
+        if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
+        if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
+        s.room_inode()?;
+        let extra = if let NewNode::Symlink(t) = &n { t.len() as u64 } else { 0 };
+        s.room_ispace(if matches!(n, NewNode::Tmpfile) { 0 } else { DENT_COST + name.len() as u64 + extra })?;
+        let (fmt, rdev) = match &n {
+            NewNode::Reg | NewNode::Tmpfile => (S_IFREG, 0),
+            NewNode::Dir => (S_IFDIR, 0),
+            NewNode::Symlink(_) => (S_IFLNK, 0),
+            NewNode::Chr(r) => (S_IFCHR, *r),
+            NewNode::Blk(r) => (S_IFBLK, *r),
+            NewNode::Fifo => (S_IFIFO, 0),
+            NewNode::Sock => (S_IFSOCK, 0),
+            NewNode::Whiteout => (S_IFCHR, 0),
+        };
+        if fmt == S_IFREG && s.next_ino >= KEY_LIMIT { return Err(ENOSPC); }
+        let (rm, um) = xattr::unpack_create_mode(mode as u64);
+        let (pmode, pgid, dacl) = {
+            let p = &s.nodes[&dir.0];
+            (p.attr.mode, p.attr.gid, if p.xattrs.is_empty() { None } else { p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned() })
+        };
+        let is_dir = fmt == S_IFDIR;
+        let cr = if fmt == S_IFLNK { None } else { Some(xattr::acl_create(dacl.as_deref(), rm, um, is_dir)) };
+        let perm = match &cr { Some(c) => c.mode as u32, None => 0o777 };
+        let mut gid = cx.fsgid;
+        let mut perm = perm;
+        if pmode & 0o2000 != 0 { gid = pgid; if is_dir { perm |= 0o2000; } }
+        let perm = cx.strip_sgid(fmt | perm, pmode, pgid) & 0o7777;
+        let ino = s.mk(fmt | perm, dir.0, cx.fsuid, gid, rdev);
+        if let Some(c) = &cr {
+            let nn = s.nodes.get_mut(&ino).unwrap();
+            let mut cost = 0u64;
+            if c.access_len > 0 { nn.xattrs.insert((3, b"posix_acl_access".to_vec()), c.access[..c.access_len].to_vec()); cost += XATTR_COST + 16 + c.access_len as u64; }
+            if c.inherit_default { if let Some(d) = &dacl { nn.xattrs.insert((3, b"posix_acl_default".to_vec()), d.clone()); cost += XATTR_COST + 17 + d.len() as u64; } }
+            s.icharge(ino, cost as i64);
+        }
+        if let NewNode::Symlink(t) = n {
+            let nd = s.nodes.get_mut(&ino).unwrap();
+            nd.link = t.to_vec();
+            nd.attr.size = t.len() as u64;
+            s.icharge(ino, t.len() as i64);
+        }
+        let mut pa = PostAttrs::NONE;
+        if matches!(n, NewNode::Tmpfile) {
+            s.nodes.get_mut(&ino).unwrap().attr.nlink = 0;
+        } else {
+            s.add(dir.0, name, ino);
+            if is_dir { s.nodes.get_mut(&dir.0).unwrap().attr.nlink += 1; }
+            s.touch_dir(dir.0);
+            pa.dir = s.attr_of(dir.0);
+        }
+        if open { if let Some(n) = s.nodes.get_mut(&ino) { n.opens += 1; } }
+        Ok((s.entry(ino), pa))
     }
     pub fn set_port(&self, p: u32) { self.port.store(p, Ordering::Relaxed); }
     /// A read-only mount refuses every mutation with EROFS (`ro` mount flag, remount).
@@ -419,14 +502,28 @@ impl MemFs {
         match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
         s.charge_all(ino, pg, pg).is_ok()
     }
-    /// Is page `pg` of `ino` already charged and writable by mapping (no new charge needed)?
-    fn page_charged(&self, ino: u64, pg: u64) -> bool {
-        if self.ro.load(Ordering::Relaxed) { return false; }
-        let s = self.st.lock();
-        match s.nodes.get(&ino) {
-            Some(n) => n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size && n.ext.hole_from(pg, pg).is_none(),
-            None => false,
+    /// Which of the `n` pages from `pg` on may a write fault next to them map writable (bit 0: `pg`)? Those already charged.
+    /// A memfd's whole window is charged at once, as far as the limit allows: its pages are in the cache already, nobody
+    /// looks for holes in it by name, and one fault then serves the window (Linux does the same with large folios).
+    /// The second value: something was charged.
+    fn pages_wnear(&self, ino: u64, pg: u64, n: usize) -> (u64, bool) {
+        if self.ro.load(Ordering::Relaxed) || n == 0 { return (0, false); }
+        let mut s = self.st.lock();
+        let Some(nd) = s.nodes.get(&ino) else { return (0, false) };
+        if nd.seals & SEAL_WRITE != 0 || pg.saturating_mul(PG) >= nd.attr.size { return (0, false); }
+        let last = (pg + n.min(64) as u64 - 1).min((nd.attr.size - 1) / PG);
+        let before = s.used;
+        if self.anon.load(Ordering::Relaxed) { let _ = s.charge_all(ino, pg, last); } // ENOSPC charges nothing
+        let ext = &s.nodes[&ino].ext;
+        let mut may = 0u64;
+        let mut p = pg;
+        while p <= last {
+            match ext.hole_from(p, last) {
+                None => { may |= bits(p - pg, last - pg); break; }
+                Some((a, b)) => { if a > p { may |= bits(p - pg, a - 1 - pg); } p = b + 1; }
+            }
         }
+        (may, s.used != before)
     }
     /// Pages in use (statfs, tests).
     pub fn used_pages(&self) -> u64 { self.st.lock().used }
@@ -629,6 +726,20 @@ impl SuperOps for MemFs {
     fn trait_mutations(&self) -> bool { true }
 }
 
+impl MemFs {
+    fn xattr_drop(&self, ino: Ino, ns: XattrNs, name: &[u8], seen: &SetAttr) -> R<()> {
+        self.rw()?;
+        let mut s = self.st.lock();
+        let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
+        let key = (ns_idx(ns), name.to_vec());
+        let v = n.xattrs.remove(&key).ok_or(ENODATA)?;
+        if ns == XattrNs::User { n.ubytes -= v.len() + key.1.len(); }
+        n.attr.ctime_ns = now();
+        s.icharge(ino.0, -((XATTR_COST + (v.len() + key.1.len()) as u64) as i64));
+        Ok(())
+    }
+}
 impl InodeOps for MemFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         let s = self.st.lock();
@@ -654,6 +765,7 @@ impl InodeOps for MemFs {
             }
             let old = n.attr.size;
             if sa.mask & sa::SIZE != 0 && n.seals != 0 && ((sa.size < old && n.seals & SEAL_SHRINK != 0) || (sa.size > old && n.seals & SEAL_GROW != 0) || (sa.size != old && n.seals & SEAL_WRITE != 0)) { return Err(EPERM); }
+            if sa.mask & sa::MODE != 0 && n.seals & SEAL_EXEC != 0 && (n.attr.mode ^ sa.mode) & 0o111 != 0 { return Err(EPERM); }
             let first_gone = (sa.size + PG - 1) / PG;
             if sa.mask & sa::SIZE != 0 && sa.size < old {
                 let nn = s.nodes.get_mut(&ino.0).unwrap();
@@ -670,6 +782,16 @@ impl InodeOps for MemFs {
                 n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777);
                 if let Some(v) = n.xattrs.get_mut(&(3, b"posix_acl_access".to_vec())) { xattr::acl_chmod_rewrite(v, (sa.mode & 0o7777) as u16); }
             }
+            // A chown drops the set-id bits and the file capabilities of the inode as it is in this hold (Linux `notify_change`
+            // under the inode lock). After the mode: one that comes with the owner may be from an earlier look, and must not
+            // bring a bit back or leave one that a chmod set since.
+            let chown = sa.mask & (sa::UID | sa::GID) != 0;
+            let mut uncharge = 0i64;
+            if chown && n.attr.kind() != S_IFDIR {
+                n.attr.mode &= if n.attr.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+                let key = (ns_idx(XattrNs::Security), b"capability".to_vec());
+                if let Some(v) = n.xattrs.remove(&key) { uncharge = (XATTR_COST + (v.len() + key.1.len()) as u64) as i64; }
+            }
             if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
             if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
             if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }
@@ -677,6 +799,7 @@ impl InodeOps for MemFs {
             if sa.mask & sa::MTIME != 0 { n.attr.mtime_ns = sa.mtime_ns; }
             if sa.mask & sa::MTIME_NOW != 0 { n.attr.mtime_ns = t; }
             n.attr.ctime_ns = if sa.mask & sa::CTIME != 0 { sa.ctime_ns } else { t };
+            if uncharge != 0 { s.icharge(ino.0, -uncharge); }
             s.attr_of(ino.0).unwrap()
         };
         if let Some(fm) = self.fm() {
@@ -712,64 +835,10 @@ impl InodeOps for MemFs {
         self.create_x(dir, name, n, mode, cx).map(|r| r.0)
     }
     fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
-        self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
+        self.make(dir, name, NewNode::Reg, mode, cx, true).map(|(e, pa)| (e, Some((Fh(1), OpenFlags(0))), pa))
     }
     fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
-        self.rw()?;
-        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
-        let mut s = self.st.lock();
-        if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
-        if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
-        s.room_inode()?;
-        let extra = if let NewNode::Symlink(t) = &n { t.len() as u64 } else { 0 };
-        s.room_ispace(if matches!(n, NewNode::Tmpfile) { 0 } else { DENT_COST + name.len() as u64 + extra })?;
-        let (fmt, rdev) = match &n {
-            NewNode::Reg | NewNode::Tmpfile => (S_IFREG, 0),
-            NewNode::Dir => (S_IFDIR, 0),
-            NewNode::Symlink(_) => (S_IFLNK, 0),
-            NewNode::Chr(r) => (S_IFCHR, *r),
-            NewNode::Blk(r) => (S_IFBLK, *r),
-            NewNode::Fifo => (S_IFIFO, 0),
-            NewNode::Sock => (S_IFSOCK, 0),
-            NewNode::Whiteout => (S_IFCHR, 0),
-        };
-        if fmt == S_IFREG && s.next_ino >= KEY_LIMIT { return Err(ENOSPC); }
-        let (rm, um) = xattr::unpack_create_mode(mode as u64);
-        let (pmode, pgid, dacl) = {
-            let p = &s.nodes[&dir.0];
-            (p.attr.mode, p.attr.gid, if p.xattrs.is_empty() { None } else { p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned() })
-        };
-        let is_dir = fmt == S_IFDIR;
-        let cr = if fmt == S_IFLNK { None } else { Some(xattr::acl_create(dacl.as_deref(), rm, um, is_dir)) };
-        let perm = match &cr { Some(c) => c.mode as u32, None => 0o777 };
-        let mut gid = cx.fsgid;
-        let mut perm = perm;
-        if pmode & 0o2000 != 0 { gid = pgid; if is_dir { perm |= 0o2000; } }
-        let perm = cx.strip_sgid(fmt | perm, pmode, pgid) & 0o7777;
-        let ino = s.mk(fmt | perm, dir.0, cx.fsuid, gid, rdev);
-        if let Some(c) = &cr {
-            let nn = s.nodes.get_mut(&ino).unwrap();
-            let mut cost = 0u64;
-            if c.access_len > 0 { nn.xattrs.insert((3, b"posix_acl_access".to_vec()), c.access[..c.access_len].to_vec()); cost += XATTR_COST + 16 + c.access_len as u64; }
-            if c.inherit_default { if let Some(d) = &dacl { nn.xattrs.insert((3, b"posix_acl_default".to_vec()), d.clone()); cost += XATTR_COST + 17 + d.len() as u64; } }
-            s.icharge(ino, cost as i64);
-        }
-        if let NewNode::Symlink(t) = n {
-            let nd = s.nodes.get_mut(&ino).unwrap();
-            nd.link = t.to_vec();
-            nd.attr.size = t.len() as u64;
-            s.icharge(ino, t.len() as i64);
-        }
-        let mut pa = PostAttrs::NONE;
-        if matches!(n, NewNode::Tmpfile) {
-            s.nodes.get_mut(&ino).unwrap().attr.nlink = 0;
-        } else {
-            s.add(dir.0, name, ino);
-            if is_dir { s.nodes.get_mut(&dir.0).unwrap().attr.nlink += 1; }
-            s.touch_dir(dir.0);
-            pa.dir = s.attr_of(dir.0);
-        }
-        Ok((s.entry(ino), pa))
+        self.make(dir, name, n, mode, cx, false)
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         self.link_x(ino, dir, name, cx).map(|r| r.0)
@@ -894,13 +963,32 @@ impl InodeOps for MemFs {
         Ok(v.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, ns, name, Some(v), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let Some(v) = v else { return self.xattr_drop(ino, ns, name, seen) };
         self.rw()?;
         if name.is_empty() { return Err(EINVAL); }
         if name.len() > 255 { return Err(ERANGE); }
         if v.len() > 65536 { return Err(E2BIG); }
+        // An access ACL and the mode are one thing: the mode shows its owner, mask and other entries, and an ACL that says no more
+        // than a mode is not stored. A set ACL replaces the old one, whatever the flags say (Linux `simple_set_acl`).
+        let access = ns == XattrNs::System && name == b"posix_acl_access";
+        let acl = if access || (ns == XattrNs::System && name == b"posix_acl_default") { Some(xattr::acl_validate(v).map_err(|_| EINVAL)?) } else { None };
+        let flags = if acl.is_some() { 0 } else { flags };
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
+        let bits = acl.as_ref().filter(|_| access).map(|a| xattr::acl_mode_bits(a) as u32 & 0o777);
+        if let (Some(bits), Some(a)) = (bits, &acl) {
+            if xattr::acl_is_trivial(a) {
+                n.attr.mode = (n.attr.mode & !0o777) | bits;
+                n.attr.ctime_ns = now();
+                if let Some(o) = n.xattrs.remove(&key) { s.icharge(ino.0, -((XATTR_COST + (o.len() + key.1.len()) as u64) as i64)); }
+                return Ok(());
+            }
+        }
         let old = n.xattrs.get(&key).map(|o| o.len() + key.1.len());
         if flags & 1 != 0 && old.is_some() { return Err(EEXIST); }
         if flags & 2 != 0 && old.is_none() { return Err(ENODATA); }
@@ -915,6 +1003,7 @@ impl InodeOps for MemFs {
         let n = s.nodes.get_mut(&ino.0).unwrap();
         n.ubytes = ub;
         n.xattrs.insert(key, v.to_vec());
+        if let Some(bits) = bits { n.attr.mode = (n.attr.mode & !0o777) | bits; }
         n.attr.ctime_ns = now();
         s.icharge(ino.0, new_cost as i64 - old_cost as i64);
         Ok(())
@@ -930,19 +1019,12 @@ impl InodeOps for MemFs {
         Ok(())
     }
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        self.rw()?;
-        let mut s = self.st.lock();
-        let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
-        let key = (ns_idx(ns), name.to_vec());
-        let v = n.xattrs.remove(&key).ok_or(ENODATA)?;
-        if ns == XattrNs::User { n.ubytes -= v.len() + key.1.len(); }
-        n.attr.ctime_ns = now();
-        s.icharge(ino.0, -((XATTR_COST + (v.len() + key.1.len()) as u64) as i64));
-        Ok(())
+        self.xattr_drop(ino, ns, name, &SetAttr::default())
     }
 }
 
 impl FileOps for MemFs {
+    fn open_plain(&self, ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { Some(self.open(ino, 0, &Cx::default())) }
     fn open(&self, ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
@@ -1056,7 +1138,7 @@ struct MemDetached(Arc<Mnt>);
 impl fscore::detach::Detached for MemDetached {
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { !idle(&self.0) }
-    fn finalize(&self) {
+    fn finalize(self: Arc<Self>) {
         {
             let mut g = DETACHED.lock();
             g.remove(&self.0.port);
@@ -1086,7 +1168,7 @@ pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bo
 
 /// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
 /// unnamed (`O_TMPFILE` on its root) and addressed by the descriptor alone.
-pub const ANON_PREFIX: &str = "/.leandros-sb/memfd";
+pub const ANON_PREFIX: &str = vfs_server::MEMFD_MOUNT;
 static ANON_UP: spin::Mutex<bool> = spin::Mutex::new(false);
 
 /// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.
@@ -1102,6 +1184,11 @@ pub fn anon_prefix() -> Option<&'static str> {
     Some(ANON_PREFIX)
 }
 
+/// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
+pub fn anon_live() -> usize {
+    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock().nodes.len().saturating_sub(1), None => 0 }
+}
+
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
@@ -1111,16 +1198,29 @@ pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, 
     mount_inner(prefix, o, uid, gid, fl, Some(sb), "tmpfs")
 }
 
+/// Make root-owned directories in the fresh instance of superblock `sb`, parents first: `(path from its root, mode)`.
+pub fn seed_dirs(sb: u32, dirs: &[(&[u8], u32)]) -> R<()> {
+    let m = MOUNTS.lock().iter().find(|m| m.outer == sb).cloned().ok_or(ENOENT)?;
+    for (path, mode) in dirs {
+        let comps = dev_comps(path);
+        let Some((last, parents)) = comps.split_last() else { continue };
+        let dir = { let s = m.fs.st.lock(); dev_walk(&s, parents).ok_or(ENOENT)?.1 };
+        m.fs.create_x(Ino(dir), last, NewNode::Dir, *mode, &Cx::root())?;
+    }
+    m.serve.bump_ns_gen();
+    Ok(())
+}
+
 /// Superblock destroy hook of a hidden memfs: the last mount node went. Open handles and mappings keep the
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
-    unmount(s, false, true);
+    unmount(s, true);
 }
 
 fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags, outer: Option<u32>, fstype: &'static str) -> isize {
     // What can fail comes first, before anything can reach the mount.
-    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
     // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
@@ -1132,7 +1232,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_
             Err(e) => { port::close(p); return e as isize; }
         },
     };
-    let sv = fscore::serve::Serve::new(fs.clone(), prefix);
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), prefix);
     fs.set_port(p);
     fs.ro.store(fl.rdonly, Ordering::Relaxed);
     sv.set_direct(true);
@@ -1149,13 +1249,14 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_
 }
 
 /// Does the memfs instance of superblock `sb` have an open file or a mapping (umount(2) without
-/// MNT_DETACH/MNT_FORCE of its last mount is EBUSY then)? False for a superblock that is not memfs.
+/// MNT_DETACH of its last mount is EBUSY then)? False for a superblock that is not memfs.
 pub fn sb_busy(sb: u32) -> bool {
     let m = { let g = MOUNTS.lock(); g.iter().find(|m| m.sb == sb || m.outer == sb).cloned() };
     m.map_or(false, |m| !idle(&m))
 }
 
-fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().find(|m| m.prefix == prefix).cloned() }
+/// The memfs on top at `prefix`: other mounts may stand under it.
+fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().rev().find(|m| m.prefix == prefix).cloned() }
 
 /// `MS_REMOUNT` of the memfs at `prefix`: `ro`/`nodev` and the `size=`/`nr_inodes=` of `data`.
 /// 0 or -errno: EBUSY going read-only with a file open for writing or mapped shared and writable, EINVAL for a limit below current use.
@@ -1192,20 +1293,20 @@ pub fn serves(port: u32) -> bool { MOUNTS.lock().iter().any(|m| m.port == port) 
 /// True when a memfs mount is at `prefix`.
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
-/// umount(2) of the memfs at `prefix`. Busy = an open file, a mapping or a task's cwd inside: EBUSY.
-/// `force` (MNT_FORCE) tears it down regardless; `detach` (MNT_DETACH) removes the path now and
+/// umount(2) of the memfs at `prefix`. Busy = an open file or a mapping: EBUSY (the caller looks for a task's cwd inside).
+/// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
-pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
+pub fn unmount(prefix: &str, detach: bool) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let held = !idle(&m);
-    if !force && !detach && (held || sched::any_cwd_under(prefix.as_bytes())) { return -16; }
+    if !detach && held { return -16; }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };
         g.remove(i);
     }
     vfs_server::unregister_mount(prefix, m.port);
-    if detach && !force && held {
+    if detach && held {
         let mut g = DETACHED.lock();
         g.insert(m.port, m.clone());
         DETACHED_N.store(g.len(), Ordering::Relaxed);
@@ -1261,6 +1362,12 @@ impl fscore::fast::FastFs for MemFast {
         let Some(m) = mnt_by_port(port) else { return -9 };
         match m.fs.read_ino(Ino(ino), pos, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
+    fn fault_fill(&self, port: u32, ino: u64, len: usize, pos: u64) -> Option<isize> {
+        let m = mnt_by_port(port)?;
+        let (size, reg) = m.fs.size_and_reg(Ino(ino)).ok()?;
+        if !reg { return None; }
+        filemap::populate(&m.fs.fm()?, Ino(ino), size, pos, len).map(|n| n as isize)
+    }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         self.pread(port, file_id, dst, len, pos, 0).unwrap_or(-9)
     }
@@ -1275,9 +1382,11 @@ impl fscore::fast::FastFs for MemFast {
         ok
     }
     fn wfault_around(&self, _port: u32) -> bool { true }
-    fn page_wnear(&self, port: u32, ino: u64, pgoff: u64) -> bool {
-        let Some(m) = mnt_by_port(port) else { return false };
-        m.fs.page_charged(ino, pgoff)
+    fn pages_wnear(&self, port: u32, ino: u64, pgoff: u64, n: usize) -> u64 {
+        let Some(m) = mnt_by_port(port) else { return 0 };
+        let (may, charged) = m.fs.pages_wnear(ino, pgoff, n);
+        if charged { m.serve.drop_inode(ino); } // st_blocks changed
+        may
     }
     fn seals(&self, port: u32, file_id: u64) -> Option<u32> {
         let m = mnt_by_port(port)?;
@@ -1297,6 +1406,9 @@ impl fscore::fast::FastFs for MemFast {
         let mut s = m.fs.st.lock();
         let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
         if n.seals & SEAL_SEAL != 0 { return -1; }
+        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+        let all = fscore::fast::SEAL_CONTENTS;
+        if bits & SEAL_EXEC != 0 && n.attr.mode & 0o111 != 0 && bits & all != all { return fscore::fast::SEALS_MORE; }
         n.seals |= bits;
         0
     }
@@ -1322,11 +1434,14 @@ impl fscore::fast::FastFs for MemFast {
     fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
     }
-    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8]) {
-        let Some(m) = mnt_by_port(port) else { return };
+    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8], seals: u32) {
+        let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
         let mut g = m.fs.st.lock();
-        if let Some(n) = g.nodes.get_mut(&ino) { n.mname = name[..name.len().min(32)].to_vec(); }
+        if let Some(n) = g.nodes.get_mut(&ino).filter(|n| n.seals == 0 && n.attr.size == 0) {
+            n.mname = name[..name.len().min(32)].to_vec();
+            n.seals = seals;
+        }
     }
     fn pin(&self, port: u32, ino: u64) {
         if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock().nodes.get_mut(&ino) { n.pins += 1; } }

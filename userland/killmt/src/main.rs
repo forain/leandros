@@ -76,6 +76,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod fsmark;
 mod proclife;
 mod cgroups;
 
@@ -782,6 +783,11 @@ fn main() {
     if let Some(failures) = args.get(2).and_then(|n| cgroups::run(n, iters)) {
         println!("--- killmt done --- failures={}", failures);
         unsafe { _exit(failures); }
+    }
+    if args.get(2).map(|s| s.as_str()) == Some("fsmark") {
+        let r = fsmark::run(iters, args.get(3).map_or("/mnt/a", |s| s.as_str()));
+        match &r { Ok(s) => println!("fsmark: PASS ({})", s), Err(e) => println!("fsmark: FAIL {}", e) }
+        unsafe { _exit(r.is_err() as i32); }
     }
     // Lane proclife's modes run by name, or all three as `proclife`; the
     // default battery runs them after the classic modes.

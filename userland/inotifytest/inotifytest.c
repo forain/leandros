@@ -20,6 +20,7 @@
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -672,7 +673,7 @@ static void t_rmdir_self(void)
     int wd = watch(ifd, "rs", IN_DELETE_SELF);
     char p[128]; path(p, "rs"); rmdir(p);
     struct got g[4]; int n = drain(ifd, g, 4);
-    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == (IN_DELETE_SELF | IN_ISDIR) && g[0].wd == wd && g[1].mask == IN_IGNORED);
+    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == IN_DELETE_SELF && g[0].wd == wd && g[1].mask == IN_IGNORED);
     close(ifd);
 }
 
@@ -684,8 +685,38 @@ static void t_move_self(void)
     ren("ms1", "ms2"); ren("msd", "mse");
     struct got g[4]; int n = drain(ifd, g, 4);
     report("t_move_self", w1 > 0 && w2 > 0 && n == 2 && g[0].mask == IN_MOVE_SELF && g[0].wd == w1
-           && g[1].mask == (IN_MOVE_SELF | IN_ISDIR) && g[1].wd == w2);
+           && g[1].mask == IN_MOVE_SELF && g[1].wd == w2);   /* Linux: no IN_ISDIR in it */
     close(ifd);
+}
+
+/* RENAME_EXCHANGE: two moves, nothing deleted; each watch follows its file, and what is in the directory with it. */
+static void t_exchange(void)
+{
+    mkd("exd"); touch("y/exf");
+    int ifd = inotify_init1(IN_NONBLOCK);
+    int wx = watch(ifd, ".", IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE), wy = watch(ifd, "y", IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE);
+    int wd = watch(ifd, "exd", IN_MOVE_SELF | IN_DELETE_SELF | IN_CREATE), wf = watch(ifd, "y/exf", IN_MOVE_SELF | IN_DELETE_SELF | IN_MODIFY);
+    char pa[128], pb[128]; path(pa, "exd"); path(pb, "y/exf");
+    if (syscall(SYS_renameat2, AT_FDCWD, pa, AT_FDCWD, pb, 2) != 0) {
+        /* The tmpfs pool has no exchange. */
+        if (errno == EINVAL && strcmp(tg, "@f2fs")) printf("t_exchange%s: SKIP (no RENAME_EXCHANGE here)\n", tg);
+        else report("t_exchange", 0);
+        close(ifd); rmdir(pa); unlink(pb);
+        return;
+    }
+    struct got g[8]; int n = drain(ifd, g, 8);
+    int ok = wx > 0 && wy > 0 && wd > 0 && wf > 0 && n == 6
+        && g[0].mask == (IN_MOVED_FROM | IN_ISDIR) && g[0].wd == wx && !strcmp(g[0].name, "exd")
+        && g[1].mask == (IN_MOVED_TO | IN_ISDIR) && g[1].wd == wy && !strcmp(g[1].name, "exf")
+        && g[2].mask == IN_MOVE_SELF && g[2].wd == wd
+        && g[3].mask == IN_MOVED_FROM && g[3].wd == wy && !strcmp(g[3].name, "exf")
+        && g[4].mask == IN_MOVED_TO && g[4].wd == wx && !strcmp(g[4].name, "exd")
+        && g[5].mask == IN_MOVE_SELF && g[5].wd == wf;
+    touch("y/exf/in"); wr("exd", "x");
+    n = drain(ifd, g, 8);
+    ok = ok && n == 2 && g[0].mask == IN_CREATE && g[0].wd == wd && !strcmp(g[0].name, "in") && g[1].mask == IN_MODIFY && g[1].wd == wf;
+    report("t_exchange", ok);
+    close(ifd); unlink(pa); rm("y/exf/in"); rmdir(pb);
 }
 
 static void t_dir_rename_then_create(void)
@@ -1300,7 +1331,7 @@ static void t_fan_hardlink(void)
 #endif
 #define FANX_ERRNO(e) (FAN_DENY | ((unsigned)(e) << 24))
 
-struct fidrec { int type; unsigned dev_lo, dev_hi, hb; int ht; unsigned long long ino; char name[64]; };
+struct fidrec { int type; unsigned dev_lo, dev_hi, hb; int ht; unsigned long long ino; unsigned gen; char name[64]; };
 struct fidev { unsigned long long mask; int fd, pid, nr; struct fidrec r[3]; };
 
 /* Parse like fsnotifywait: walk events by event_len, info records by hdr.len. */
@@ -1324,6 +1355,7 @@ static int fid_drain(int ffd, struct fidev *g, int max)
                 memcpy(&r->dev_lo, h + 4, 4); memcpy(&r->dev_hi, h + 8, 4);
                 memcpy(&r->hb, h + 12, 4); memcpy(&r->ht, h + 16, 4);
                 if (r->hb >= 8 && 20 + r->hb <= len) memcpy(&r->ino, h + 20, 8);
+                if (r->hb >= 12 && 20 + r->hb <= len) memcpy(&r->gen, h + 28, 4);
                 if ((h[0] == 2 || h[0] == 10 || h[0] == 12) && 20 + r->hb < len) snprintf(r->name, sizeof r->name, "%s", (char *)h + 20 + r->hb);
                 g[k].nr++;
             }
@@ -1431,7 +1463,6 @@ static void t_fanfid_self(void)
     if (ffd >= 0) close(ffd);
 }
 
-#include <sys/syscall.h>
 #if defined(__x86_64__)
 #define FH_N2H 303
 #define FH_OPEN 304
@@ -1489,6 +1520,48 @@ static void t_fhandle(void)
     if (pfd >= 0) close(pfd);
     if (mfd >= 0) close(mfd);
     if (ffd >= 0) close(ffd);
+}
+
+/* The handle in a FID record is the one name_to_handle_at gives, generation included, and opens the file: for the
+ * object, for its directory, and in the event of its deletion. On the root filesystem, whose generations are not 0. */
+static void t_fhandle_event(void)
+{
+    const char *d = "/root/fhevent", *p = "/root/fhevent/f";
+    mkdir(d, 0755); unlink(p);
+    int f = open(p, O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
+    struct fh20 hf, hd; int mid; memset(&hf, 0, sizeof hf); hf.hb = 20; memset(&hd, 0, sizeof hd); hd.hb = 20;
+    int nh = syscall(FH_N2H, AT_FDCWD, p, &hf, &mid, 0) == 0 && syscall(FH_N2H, AT_FDCWD, d, &hd, &mid, 0) == 0;
+    int a = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    int b = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_DFID_NAME | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    int m = a >= 0 && b >= 0 && fanotify_mark(a, FAN_MARK_ADD, FAN_ATTRIB | FAN_DELETE_SELF, AT_FDCWD, p) == 0
+         && fanotify_mark(b, FAN_MARK_ADD, FAN_ATTRIB | FAN_EVENT_ON_CHILD, AT_FDCWD, d) == 0;
+    chmod(p, 0600);
+    struct fidev ga[4], gb[4]; int nb = m ? fid_drain(b, gb, 4) : 0;
+    /* the record's own bytes open the file */
+    struct fh20 h; memset(&h, 0, sizeof h); int fd = -1, md = open(d, O_RDONLY | O_DIRECTORY);
+    int dir = 0, obj = 0;
+    for (int i = 0; nb >= 1 && i < gb[0].nr; i++) {
+        struct fidrec *r = &gb[0].r[i];
+        if (r->type == 2) dir = r->ino == hd.ino && r->gen == hd.gen;
+        if (r->type == 1) {
+            obj = r->ino == hf.ino && r->gen == hf.gen;
+            h.hb = r->hb; h.ht = r->ht; h.ino = r->ino; h.gen = r->gen;
+            fd = (int)syscall(FH_OPEN, md, &h, O_RDONLY);
+        }
+    }
+    int e = errno;
+    unlink(p);
+    int na = m ? fid_drain(a, ga, 4) : 0;
+    int gone = na == 2 && ga[0].r[0].gen == hf.gen && ga[1].mask == FAN_DELETE_SELF && ga[1].r[0].ino == hf.ino && ga[1].r[0].gen == hf.gen;
+    if (!(nh && m && dir && obj && fd >= 0 && gone))
+        printf("  fhandle_event: nh=%d m=%d nb=%d dir=%d obj=%d fd=%d e=%d na=%d gen %u/%u\n", nh, m, nb, dir, obj, fd, e, na, hf.gen, na > 0 ? ga[na - 1].r[0].gen : 0);
+    report("t_fhandle_event_generation", nh && m && dir && obj && gone);
+    report("t_fhandle_event_opens", fd >= 0);
+    if (fd >= 0) close(fd);
+    if (md >= 0) close(md);
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    rmdir(d);
 }
 
 /* Handle follows the inode: rename, hard link, delete, on directory `dir`. */
@@ -2051,7 +2124,7 @@ static void t_hl_cases(void)
     t_fan_basic(); t_fan_mount(); t_fan_child(); t_fan_remove_flush(); t_fan_einval(); t_fan_eperm();
     t_fanperm_deny(); t_fanperm_allow(); t_fanperm_access(); t_fanperm_close_allows(); t_fanperm_self(); t_fanperm_einval(); t_fan_ignore();
     t_fan_hardlink();
-    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
+    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
 }
 
@@ -2122,7 +2195,7 @@ static void l2_l3_cases(void)
 {
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
     t_dir_events(); t_dir_follow();
-    t_rmdir_self(); t_move_self(); t_dir_rename_then_create(); t_symlink_link_mknod();
+    t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
     t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();

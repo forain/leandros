@@ -58,9 +58,9 @@ static RO: AtomicBool = AtomicBool::new(false);
 fn do_remount(ro: bool) -> io::Result<()> {
     let flags = libc::MS_REMOUNT | if ro { libc::MS_RDONLY } else { 0 };
     let root = b"/\0";
-    // The running root always has files mapped for writing; without this the kernel says EBUSY. Their stores fail (SIGBUS)
-    // until the root is read-write again.
-    let data = if ro { b"ro_force\0".as_ptr() as *const libc::c_void } else { std::ptr::null() };
+    // The running system has files open and mapped for writing: a plain read-only remount is EBUSY. Stores into the mappings
+    // fail (SIGBUS) until the root is read-write again.
+    let data = if ro { b"f2fs_ro=force\0".as_ptr() as *const libc::c_void } else { std::ptr::null() };
     let r = unsafe { libc::mount(std::ptr::null(), root.as_ptr() as *const libc::c_char, std::ptr::null(), flags, data) };
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

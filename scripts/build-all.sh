@@ -1002,6 +1002,14 @@ build_mmapfixrace() {
     "$ROOT_DIR/userland/mmapfixrace/build.sh" "$arch"
 }
 
+# Function to build nfstest -- the kernel's NFS client against a server of its own over loopback (userland/nfstest).
+# Same shape as killmt.
+build_nfstest() {
+    local arch="$1"
+    echo "🧱 Building $arch nfstest..."
+    "$ROOT_DIR/userland/nfstest/build.sh" "$arch"
+}
+
 # Function to build tlbreuse -- adversarial use-after-unmap test for deferred TLB
 # shootdown (userland/tlbreuse, plain C).
 build_tlbreuse() {
@@ -1169,6 +1177,14 @@ build_sudo_rs() {
     CARGO_BUILD_WARNINGS=allow "$ROOT_DIR/ports/sudo-rs/build.sh" "$arch"
     # pam_rundir.so: the XDG_RUNTIME_DIR session module su/sudo's pam.d names.
     ARCHES="$arch" "$ROOT_DIR/ports/pam-rundir/build.sh"
+}
+
+# Function to build mountopt -- mount(8) options, fstab and the flags in mountinfo (userland/mountopt).
+# Same shape as killmt.
+build_mountopt() {
+    local arch="$1"
+    echo "🧱 Building $arch mountopt..."
+    "$ROOT_DIR/userland/mountopt/build.sh" "$arch"
 }
 
 # Function to build sudotest -- the su/sudo regression test (userland/sudotest).
@@ -1510,9 +1526,15 @@ for arch in "${ARCHS[@]}"; do
     phase build_coreutils build_coreutils "$arch"
     phase build_spawnwedge crate_step userland/spawnwedge build_spawnwedge "$arch"
     phase build_killmt crate_step userland/killmt build_killmt "$arch"
+    phase build_mountopt crate_step userland/mountopt build_mountopt "$arch"
     phase build_futextest crate_step userland/futextest build_futextest "$arch"
     phase build_pkttest crate_step userland/pkttest build_pkttest "$arch"
     phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
+    # Only an image whose kernel has the NFS client gets its test.
+    if [[ -n "$(for f in "$ROOT_DIR/.config" $(printf "$ROOT_DIR/configs/%s.config " $KCONFIG_FRAGS); do [[ -f "$f" ]] && grep '^CONFIG_NFS_FS=y' "$f"; done || true)" ]]; then
+        export LEANDROS_NFSTEST=1
+        phase build_nfstest crate_step userland/nfstest build_nfstest "$arch"
+    fi
     phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"
     phase build_schedstress crate_step userland/schedstress build_schedstress "$arch"
     phase build_nmtest crate_step userland/nmtest build_nmtest "$arch"
