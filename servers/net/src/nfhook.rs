@@ -52,15 +52,16 @@ impl Gate {
         self.own.iter().any(|o| o.0 == v6 && o.1 == *a)
     }
 
-    /// May the stack have this frame? `local`: this host sent it, it did not come through the interface.
-    pub(crate) fn rx(&mut self, f: &[u8], local: bool) -> bool { self.pass(f, true, local) }
+    /// May the stack have this frame? `via`: the interface it arrived on if that is not the
+    /// stack's own, `Ifc::LO` for one that this host sent.
+    pub(crate) fn rx(&mut self, f: &[u8], via: Option<Ifc>) -> bool { self.pass(f, true, via) }
     /// May this frame of the stack go out?
-    pub(crate) fn tx(&mut self, f: &[u8]) -> bool { self.pass(f, false, true) }
+    pub(crate) fn tx(&mut self, f: &[u8]) -> bool { self.pass(f, false, Some(Ifc::LO)) }
 
     #[cfg(test)]
     pub(crate) fn track(&self) -> &Track { &self.tr }
 
-    fn pass(&mut self, f: &[u8], rx: bool, local: bool) -> bool {
+    fn pass(&mut self, f: &[u8], rx: bool, via: Option<Ifc>) -> bool {
         if f.len() < 14 { return false; }
         let (ty, p) = (u16::from_be_bytes([f[12], f[13]]), &f[14..]);
         if !matches!(ty, 0x0800 | 0x86dd) { return true; }
@@ -73,7 +74,11 @@ impl Gate {
         let own = (self.is_own(i.v6, &src), self.is_own(i.v6, &dst));
         // What this host sends to itself goes over lo, whichever stack carries it. A frame from outside keeps the interface
         // it arrived on, whatever addresses it names (`rxcheck::from_itself` refuses most of these before).
-        let ifc = if local && own.0 && own.1 { Ifc::LO } else { self.ifc };
+        let ifc = match via {
+            Some(Ifc::LO) if !(own.0 && own.1) => self.ifc,
+            Some(v) => v,
+            None => self.ifc,
+        };
         let Some(mut m) = Pkt::of(p) else { return false };
         if rx { m.iif = ifc; } else { m.oif = ifc; }
         m.local = own.1;

@@ -27,14 +27,15 @@ pub(crate) trait Frames: smoltcp::phy::Device {
     }
     /// A token to send with, also while the device holds frames back (an answer to a frame it gave out).
     fn token(&mut self) -> Self::TxToken<'_>;
-    /// Whether this host sent the frame received last to itself: it did not come through the interface.
-    fn local(&self) -> bool { false }
+    /// How the frame received last came here: None through this stack's interface, `LO` from this host itself, else through
+    /// the interface of that stack.
+    fn via(&self) -> Option<Sid> { None }
 }
 
 impl Frames for NicDevice {
     fn frame<'a>(rx: RxToken) -> alloc::vec::Vec<u8> where Self: 'a { rx.buf }
     fn token(&mut self) -> TxToken { TxToken { netif: self.netif } }
-    fn local(&self) -> bool { self.local }
+    fn via(&self) -> Option<Sid> { self.via }
 }
 
 /// Loopback frame buffers recycled through a small per-size-class free list: one malloc and
@@ -279,8 +280,8 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
         let (f, p) = loop {
             let (rx, _) = self.dev.receive(ts)?;
             let (f, p) = D::frame_placed(rx);
-            let local = self.dev.local();
-            if self.nf.as_mut().map_or(true, |nf| nf.rx(&f, local)) { break (f, p); }
+            let via = self.dev.via();
+            if self.nf.as_mut().map_or(true, |nf| nf.rx(&f, via.and_then(vif::rule_if).map(|v| v.1))) { break (f, p); }
             frame_pool::give(f);
         };
         if p.is_none() && pure_syn(&f) {

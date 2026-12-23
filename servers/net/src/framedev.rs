@@ -60,6 +60,6 @@ impl smoltcp::phy::Device for FrameDev {
 impl Frames for FrameDev {
     fn frame<'a>(mut rx: GateRx) -> Vec<u8> where Self: 'a { core::mem::take(&mut rx.0) }
     fn token(&mut self) -> FrameTx<'_> { FrameTx(&mut self.tx) }
-    fn local(&self) -> bool { self.was_local }
+    fn via(&self) -> Option<Sid> { self.was_local.then_some(LO) }
 }
 

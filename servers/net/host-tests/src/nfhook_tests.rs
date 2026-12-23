@@ -1,9 +1,9 @@
 //! The packet filter of a stack (`nfhook.rs`): which frames pass. The flow table
 //! itself is tested in `nftrack_tests`.
 
-use crate::nfeval::{Ifc, CT_EST, CT_REL, H_FWD, H_IN, H_OUT, H_POST, H_PRE};
+use crate::nfeval::{Ifc, Pkt, CT_EST, CT_REL, H_FWD, H_IN, H_OUT, H_POST, H_PRE};
 use crate::nfhook::Gate;
-use crate::nfnl::{forget, handle};
+use crate::nfnl::{forget, forward, handle};
 use crate::nfnl_tests::*;
 use crate::nftrack_tests::{icmp, ip, l4, other, state, tcp, udp, ACK, SYN};
 
@@ -25,7 +25,7 @@ fn eth(p: &[u8]) -> Vec<u8> {
 }
 /// The gate of eth0 of `ns` at a time.
 fn gate(ns: u16, now: u64) -> Option<Gate> { Gate::new(ns, Ifc::new(b"eth0", 2), || vec![addr(false, ME), addr(true, ME)], now * SEC) }
-fn rx(ns: u16, now: u64, p: &[u8]) -> bool { gate(ns, now).unwrap().rx(&eth(p), false) }
+fn rx(ns: u16, now: u64, p: &[u8]) -> bool { gate(ns, now).unwrap().rx(&eth(p), None) }
 fn tx(ns: u16, now: u64, p: &[u8]) -> bool { gate(ns, now).unwrap().tx(&eth(p)) }
 
 fn then(mut m: Vec<Vec<u8>>, v: i32) -> Vec<Vec<u8>> { m.push(verdict(v, None)); m }
@@ -64,11 +64,11 @@ fn a_firewall_lets_answers_in() {
             // Not IP is not the filter's; cut off, or not what the frame says, is nothing.
             let mut g = gate(ns, 1).unwrap();
             let mut f = eth(&tcp(false, (PEER, 1), (ME, 22), SYN));
-            assert!(g.rx(&f, false) && !g.rx(&f[..40], false) && !g.rx(&f[..10], false));
+            assert!(g.rx(&f, None) && !g.rx(&f[..40], None) && !g.rx(&f[..10], None));
             f[12..14].copy_from_slice(&[0x86, 0xdd]);
-            assert!(!g.rx(&f, false));
+            assert!(!g.rx(&f, None));
             f[12..14].copy_from_slice(&[8, 6]);
-            assert!(g.rx(&f, false));
+            assert!(g.rx(&f, None));
             // The net server's DHCPv4 client, in the initial namespace only.
             assert_eq!(rx(ns, 1, &udp(false, (PEER, 67), (ME, 68))), ns == 0);
             assert!(!rx(ns, 1, &udp(false, (PEER, 67), (ME, 69))));
@@ -101,13 +101,45 @@ fn own_traffic_is_on_lo() {
     for v6 in [false, true] {
         let (own, other) = (tcp(v6, (ME, 4000), (ME, 80), SYN), tcp(v6, (PEER, 4000), (ME, 80), SYN));
         // The frame of this host itself, and one with the same addresses that came through eth0.
-        assert!(gate(ns, 1).unwrap().rx(&eth(&own), true) && tx(ns, 1, &own));
+        assert!(gate(ns, 1).unwrap().rx(&eth(&own), Some(Ifc::LO)) && tx(ns, 1, &own));
         assert!(!rx(ns, 1, &own));
         // Another sender is not on lo, whoever hands the frame over.
-        assert!(!gate(ns, 1).unwrap().rx(&eth(&other), true));
+        assert!(!gate(ns, 1).unwrap().rx(&eth(&other), Some(Ifc::LO)));
         assert!(!rx(ns, 1, &other) && !tx(ns, 1, &tcp(v6, (ME, 80), (PEER, 4000), SYN)));
     }
     forget(ns);
+}
+
+/// What arrives on eth1 for the address of eth0 is in the stack of eth0 and came through eth1; the same on the way through
+/// the host, and for the stack of a bridge.
+#[test]
+fn the_input_interface_is_where_a_frame_arrived() {
+    let ns = 149;
+    let (eth0, eth1, br) = (Ifc::new(b"eth0", 2), Ifc::new(b"eth1", 3), Ifc::new(b"podman0", 9));
+    let refuse = |name: &[u8]| rule("c", &then(vec![load("meta", 6), cmp(0, name)], 0));
+    for v6 in [false, true] {
+        let f = eth(&tcp(v6, (PEER, 4000), (ME, 80), SYN));
+        let own = eth(&tcp(v6, (ME, 4000), (ME, 80), SYN));
+        for hook in [H_PRE, H_IN] {
+            assert_eq!(batch(ns, &[table(), base("c", hook), refuse(b"eth1\0")]), 0);
+            let mut g = gate(ns, 1).unwrap();
+            assert!(!g.rx(&f, Some(eth1)) && g.rx(&f, None));
+            // Also with addresses of this host; only what it sent itself is on lo.
+            assert!(!g.rx(&own, Some(eth1)) && g.rx(&own, None) && g.rx(&own, Some(Ifc::LO)));
+            assert!(g.tx(&eth(&tcp(v6, (ME, 80), (PEER, 4000), SYN | ACK))));
+            forget(ns);
+            assert_eq!(batch(ns, &[table(), base("c", hook), refuse(b"podman0\0")]), 0);
+            let mut b = Gate::new(ns, br, || vec![addr(v6, ME)], SEC).unwrap();
+            assert!(!b.rx(&f, None) && b.rx(&f, Some(eth1)) && b.rx(&own, Some(Ifc::LO)));
+            forget(ns);
+        }
+        for hook in [H_PRE, H_FWD] {
+            assert_eq!(batch(ns, &[table(), base("c", hook), refuse(b"eth1\0")]), 0);
+            let through = |iif, oif| forward(ns, &mut Pkt { iif, ..Pkt::of(&f[14..]).unwrap() }, oif).is_some();
+            assert!(!through(eth1, eth0) && through(eth0, eth1) && !through(eth1, br) && through(br, eth1));
+            forget(ns);
+        }
+    }
 }
 
 #[test]
@@ -145,8 +177,8 @@ fn a_flood_does_not_displace_answered_flows() {
     assert_eq!(batch(ns, &[table(), base("in", H_IN), rule("in", &[expr("counter", &[])])]), 0);
     let mut g = gate(ns, 1).unwrap();
     let answer = |p| udp(false, (PEER, 7), (ME, p));
-    for p in 0..100 { assert!(g.tx(&eth(&udp(false, (ME, p), (PEER, 7)))) && g.rx(&eth(&answer(p)), false)); }
-    for p in 0..20_000 { assert!(g.rx(&eth(&udp(false, (PEER, p), (ME, 9000))), false)); }
+    for p in 0..100 { assert!(g.tx(&eth(&udp(false, (ME, p), (PEER, 7)))) && g.rx(&eth(&answer(p)), None)); }
+    for p in 0..20_000 { assert!(g.rx(&eth(&udp(false, (PEER, p), (ME, 9000))), None)); }
     assert!((2000..=4096).contains(&g.track().flows()), "{}", g.track().flows());
     for p in 0..100 { assert!(g.track().known(SEC, &answer(p))); }
     forget(ns);
@@ -163,7 +195,7 @@ fn give_way(ns: u16, ping: bool) {
     assert_eq!(batch(ns, &[table(), base("in", H_IN), rule("in", &[expr("counter", &[])])]), 0);
     let open = |p| {
         let mut g = gate(ns, 1).unwrap();
-        g.tx(&eth(&tcp(false, (ME, p), (PEER, 80), SYN))) && g.rx(&eth(&tcp(false, (PEER, 80), (ME, p), SYN | ACK)), false) && g.tx(&eth(&tcp(false, (ME, p), (PEER, 80), ACK)))
+        g.tx(&eth(&tcp(false, (ME, p), (PEER, 80), SYN))) && g.rx(&eth(&tcp(false, (PEER, 80), (ME, p), SYN | ACK)), None) && g.tx(&eth(&tcp(false, (ME, p), (PEER, 80), ACK)))
     };
     assert!((0..500).all(open));
     for i in 0..40_000u32 {
@@ -187,9 +219,9 @@ fn a_poll_ends_when_its_budget_is_used() {
     assert_eq!(batch(ns, &m), 0);
     let f = eth(&udp(false, (PEER, 1), (ME, 2)));
     let mut g = gate(ns, 1).unwrap();
-    let n = (0..100_000).take_while(|_| g.rx(&f, false)).count();
+    let n = (0..100_000).take_while(|_| g.rx(&f, None)).count();
     assert!((200..300).contains(&n), "{n}");
     // The next poll has a new one.
-    assert!(gate(ns, 1).unwrap().rx(&f, false));
+    assert!(gate(ns, 1).unwrap().rx(&f, None));
     forget(ns);
 }
