@@ -242,6 +242,30 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     for (ns, name) in gone { forget_ifctl(ns, &name); }
 }
 
+/// Addresses of 127.0.0.0/8 that `lo` got besides 127.0.0.1/8, by namespace. Its stack takes the whole network anyway: this is
+/// what netlink lists. A leaf lock.
+static LO_MORE: Mutex<Vec<(u16, [u8; 4], u8)>> = Mutex::new(Vec::new());
+/// Most of them in one namespace.
+const LO_MORE_MAX: usize = 64;
+
+pub(crate) fn lo_more(ns: u16) -> Vec<([u8; 4], u8)> { LO_MORE.lock().iter().filter(|x| x.0 == ns).map(|x| (x.1, x.2)).collect() }
+
+/// Give `ns`'s lo one more address. 0 or a positive errno.
+pub(crate) fn lo_add(ns: u16, addr: [u8; 4], prefix: u8, excl: bool) -> i32 {
+    if addr[0] != 127 { return 95; }
+    if (addr, prefix) == ([127, 0, 0, 1], 8) { return if excl { 17 } else { 0 }; }
+    let mut t = LO_MORE.lock();
+    if t.iter().any(|&x| x == (ns, addr, prefix)) { return if excl { 17 } else { 0 }; }
+    if t.iter().filter(|x| x.0 == ns).count() >= LO_MORE_MAX || t.try_reserve(1).is_err() { return 105; } // ENOBUFS
+    t.push((ns, addr, prefix));
+    0
+}
+
+pub(crate) fn lo_del(ns: u16, addr: [u8; 4], prefix: u8) -> i32 {
+    let mut t = LO_MORE.lock();
+    match t.iter().position(|&x| x == (ns, addr, prefix)) { Some(i) => { t.remove(i); 0 } None => 99 } // EADDRNOTAVAIL
+}
+
 /// Drop the per-interface sysctl state of a deleted link (no table lock may be held: IFCTL takes VIFS).
 pub(crate) fn forget_ifctl(ns: u16, name: &[u8; 16]) {
     let n = name.iter().position(|&c| c == 0).unwrap_or(16);
@@ -255,6 +279,7 @@ fn reap(ns: u16) -> bool {
     let _r = REAP.lock();
     if GONE[ns as usize / 64].fetch_and(!bit, Ordering::AcqRel) & bit == 0 { return false; }
     crate::nfnl::forget(ns);
+    LO_MORE.lock().retain(|x| x.0 != ns);
     let Some(st) = NETNS.lock().remove(&ns) else { return false };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();

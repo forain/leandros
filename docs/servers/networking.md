@@ -113,6 +113,7 @@ A Wi-Fi netif whose MAC is known late (Pi 5 `wifi0`, after the brcmf firmware re
 - `RTM_GETLINK` dump (name, address, broadcast, MTU, operstate), `RTM_GETADDR` and `RTM_GETROUTE` dumps (IPv4 and IPv6), `NLMSG_DONE` as its own datagram, datagrams at most 3.5 KiB. Dumps need `NLM_F_DUMP`; a non-dump `RTM_GETROUTE` gets a single `NEWROUTE`; a `GETNEIGH` dump is empty. The write requests are listed under [Network namespaces](#network-namespaces). Any other request is `NLMSG_ERROR(EOPNOTSUPP)`.
 - `recv` supports `MSG_PEEK` and `MSG_TRUNC`. An empty blocking `recv` returns `EAGAIN` (clients send first).
 - The socket ioctls `SIOCGIFNAME/CONF/FLAGS/ADDR/BRDADDR/NETMASK/MTU/HWADDR/INDEX` work on any socket fd ([`syscall.rs`](../../kernel/src/syscall.rs)); `SIOCETHTOOL` and `SIOCGIWRATE` are `EOPNOTSUPP`, an unknown name `ENODEV`.
+- `lo` takes further addresses of 127.0.0.0/8 (`RTM_NEWADDR`/`RTM_DELADDR`), up to 64 a namespace. Its stack answers for the whole network with or without them; other addresses on `lo` are `EOPNOTSUPP`, and 127.0.0.1/8 stays.
 - Ifindexes: `lo` is 1 (synthesised), netifs are id + 2. `wifi0` has an address only when configured.
 - A change (and every nfnetlink request) needs `CAP_NET_ADMIN` over the socket's network namespace from the task that sends and, when the send names no destination address, also from the one that opened the socket, else `EPERM` (Linux `netlink_net_capable`). An address that is no whole `sockaddr_nl` is `EINVAL`.
 - `userland/netlinktest` (in `regress`) covers `getifaddrs`, `if_nameindex` and `SIOCGIFCONF`.

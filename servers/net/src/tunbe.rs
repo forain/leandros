@@ -523,6 +523,7 @@ pub(crate) fn links(ns: u16) -> Vec<rtnetlink::Link> {
                 running: x.running(), oper: x.oper(),
                 tap: true, loopback: false,
                 addr: if x.admin_up { x.addrs.first().copied() } else { None },
+                more: if x.admin_up { x.addrs.iter().skip(1).copied().collect() } else { Vec::new() },
                 veth: x.kind == VifKind::Veth,
                 master: if x.master != NO_PEER { v.get(x.master as usize).and_then(|m| m.as_ref()).map_or(0, |m| m.ifindex) } else { 0 },
                 br: if x.kind == VifKind::Bridge { let c = crate::l2::cfg_get(s); Some((c.ageing, c.fwd_delay, c.stp, c.vlan)) } else { None },
@@ -948,6 +949,8 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
         RtOp::DelLink { index } => veth_delete(ns, index),
         // Linux takes an address of 0.0.0.0 and keeps nothing (__inet_insert_ifa).
         RtOp::AddAddr { index, addr: [0, 0, 0, 0], .. } => if sid_by_ifindex(ns, index).is_some() { 0 } else { 19 },
+        RtOp::AddAddr { index: 1, addr, prefix, excl } => crate::vif::lo_add(ns, addr, prefix, excl),
+        RtOp::DelAddr { index: 1, addr, prefix } => crate::vif::lo_del(ns, addr, prefix),
         RtOp::AddAddr { index, addr, prefix, excl } => {
             let (sid, addrs);
             {

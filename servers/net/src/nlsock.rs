@@ -535,8 +535,8 @@ fn live6(ns: u16) -> Snap {
     Snap { a6: a, r6: r, links, r4: rt::current_routes(ns) }
 }
 
-/// A link compared without its IPv4 address (that is an address event).
-fn link_key(l: &rt::Link) -> rt::Link { let mut k = l.clone(); k.addr = None; k }
+/// A link compared without its IPv4 addresses (those are address events).
+fn link_key(l: &rt::Link) -> rt::Link { let mut k = l.clone(); k.addr = None; k.more = Vec::new(); k }
 
 fn with_hdr(mut m: Vec<u8>, ty: u16) -> Vec<u8> {
     m[4..6].copy_from_slice(&ty.to_ne_bytes());
@@ -555,7 +555,7 @@ pub fn poll_notify() {
         let old = match SNAP.lock().get(&ns) { Some(x) => x.clone(), None => continue };
         let (olda, oldr) = (&old.a6, &old.r6);
         let same_links = old.links.len() == cur.links.len()
-            && old.links.iter().zip(&cur.links).all(|(o, c)| link_key(&o.0) == link_key(&c.0) && o.0.addr == c.0.addr && o.1 == c.1);
+            && old.links.iter().zip(&cur.links).all(|(o, c)| link_key(&o.0) == link_key(&c.0) && o.0.addrs().eq(c.0.addrs()) && o.1 == c.1);
         if cur.a6 == old.a6 && cur.r6 == old.r6 && cur.r4 == old.r4 && same_links { continue; }
         let name = |i: u32| cur.links.iter().chain(old.links.iter()).find(|l| l.0.index == i).map_or(alloc::string::String::new(), |l| l.0.name.clone());
         let mut ev: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -567,13 +567,13 @@ pub fn poll_notify() {
         }
         // IPv4 addresses.
         for (o, _) in &old.links {
-            if let Some((a, p)) = o.addr {
-                if !cur.links.iter().any(|c| c.0.index == o.index && c.0.addr == o.addr) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(o, a, p, 0, 0), 21))); }
+            for (a, p) in o.addrs() {
+                if !cur.links.iter().any(|c| c.0.index == o.index && c.0.addrs().any(|x| x == (a, p))) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(o, a, p, 0, 0), 21))); }
             }
         }
         for (c, _) in &cur.links {
-            if let Some((a, p)) = c.addr {
-                if !old.links.iter().any(|o| o.0.index == c.index && o.0.addr == c.addr) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(c, a, p, 0, 0), 20))); }
+            for (a, p) in c.addrs() {
+                if !old.links.iter().any(|o| o.0.index == c.index && o.0.addrs().any(|x| x == (a, p))) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(c, a, p, 0, 0), 20))); }
             }
         }
         for r in &old.r4 { if !cur.r4.contains(r) { ev.push((GRP_IPV4_ROUTE, with_hdr(rt::route_ent_msg(r, 0, 0), 25))); } }
