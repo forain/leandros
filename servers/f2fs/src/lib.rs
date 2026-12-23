@@ -10139,6 +10139,12 @@ impl fscore::fast::FastFs for F2fsFast {
     fn close(&self, port: u32, file_id: u64) { close_by_port(port, file_id) }
     fn pin(&self, port: u32, ino: u64) { pin_inode(port, ino as u32) }
     fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
+    // A page of a read-only mount never becomes writable (a mapping older than the switch): nobody would write it back.
+    // Without a `Serve` the mount is being torn down. The blocks of a read-write one are allocated by the write-back.
+    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::serve::get(port).map_or(true, |sv| sv.is_ro()) }
+    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize {
+        match fscore::serve::get(port) { None => -5, Some(sv) if sv.is_ro() => -30, Some(_) => 0 }
+    }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
@@ -10453,7 +10459,7 @@ const RO_QUIET_MS: u32 = 10;
 /// `busy` (asked with no lock held, again after the write-back) says whether somebody can still write: -16, as Linux
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access, the mappings stay.
 /// Before the write-back `Serve` is told that the mount is read-only: from then on no clean page becomes writable
-/// (`ServeFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is a SIGBUS. The
+/// (`F2fsFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is a SIGBUS. The
 /// same holds for a mapping made after the check.
 ///
 /// From the moment `Serve` is told until it agrees with the volume again the caller must not be reaped (`must_finish`): nobody

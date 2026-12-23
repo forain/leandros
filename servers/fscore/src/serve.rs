@@ -2322,17 +2322,22 @@ impl Serve {
             VFS_FSYNC => reply(0),
             VFS_READLINK => {
                 let full = host.cstr(a(0));
-                match self.walk(host, self.rl(full), full, false, &c, &cx) {
-                    Ok(n) => {
-                        if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
-                        if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
-                        let mut t = Vec::new();
-                        if let Err(e) = self.fs.readlink(Ino(n.ino), &mut t) { return er(e); }
-                        let k = t.len().min(a(2) as usize);
-                        if !host.put(a(1), &t[..k]) { return er(Errno(14)); }
-                        reply(k as i64)
+                let mut left = self.stale_tries();
+                loop {
+                    let n = match self.walk(host, self.rl(full), full, false, &c, &cx) { Ok(n) => n, Err(r) => return self.wr(host, r) };
+                    if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
+                    if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
+                    let mut t = Vec::new();
+                    match self.fs.readlink(Ino(n.ino), &mut t) {
+                        // Replaced since the walk: what has the name now is read.
+                        Err(e) if e == ESTALE && left > 0 => { left -= 1; self.drop_inode(n.ino); }
+                        Err(e) => return er(e),
+                        Ok(()) => {
+                            let k = t.len().min(a(2) as usize);
+                            if !host.put(a(1), &t[..k]) { return er(Errno(14)); }
+                            return reply(k as i64);
+                        }
                     }
-                    Err(r) => self.wr(host, r),
                 }
             }
             VFS_STATFS => match self.fs.statfs() {

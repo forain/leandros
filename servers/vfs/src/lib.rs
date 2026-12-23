@@ -7257,16 +7257,18 @@ fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32
     let Some(root) = (if alias { mnt::ns0::source_of(mid).filter(|r| mnt::ns0::under(path, r)) } else { Some(b"/".to_vec()) }) else { return Ok(None) };
     let jail = sched::current_root_arc();
     let floor: &[u8] = jail.as_deref().filter(|j| j.len() > 1).unwrap_or(b"");
-    let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| for c in p.split(|&c| c == b'/').filter(|c| !c.is_empty() && *c != b".").rev() { todo.push(c.to_vec()); };
+    let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| for c in p.split(|&c| c == b'/').filter(|c| !c.is_empty()).rev() { todo.push(c.to_vec()); };
     let go = |to: &[u8], todo: &[Vec<u8>]| {
         let mut p = if to == b"/" { Vec::new() } else { to.to_vec() };
-        for c in todo.iter().rev() { p.push(b'/'); p.extend_from_slice(c); }
+        for c in todo.iter().rev().filter(|c| *c != b".") { p.push(b'/'); p.extend_from_slice(c); }
         if p.is_empty() { p.push(b'/'); }
         Ok(Some(p))
     };
     let (mut todo, mut cur, mut links, mut pass) = (Vec::new(), root.clone(), 0, walks::Pass::new());
     split(if root == b"/" { path } else { &path[root.len()..] }, &mut todo);
     while let Some(c) = todo.pop() {
+        // (It stays in the list up to here: in "name/." the name is on the way, not the end of the path.)
+        if c == b"." { continue; }
         let Some(at) = (if alias { mnt::ns0::name_in(mid, &cur, None) } else { Some(cur.clone()) }) else { return Ok(None) };
         pass.step(cur.len() + 16)?;
         if c == b".." {
