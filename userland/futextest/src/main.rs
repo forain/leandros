@@ -1425,11 +1425,25 @@ fn map_at(hint: usize, fd: i32) -> *mut u8 {
     p
 }
 
+/// FUTEX_WAKE checks its address like every other operation: EINVAL when it isn't aligned, EFAULT outside user space, and a
+/// private wake at a user address nobody waits at is 0, mapped or not.
+fn wake_address() -> bool {
+    let wake = |a: usize, op: i64| -> i64 {
+        let r = unsafe { syscall(nr::FUTEX, a, op, 1i64, 0i64, 0i64, 0i64) };
+        if r < 0 { -(unsafe { *__errno_location() } as i64) } else { r }
+    };
+    let word = 0u64;
+    let a = &word as *const u64 as usize;
+    let got = [wake(a, 129), wake(a + 1, 129), wake(a + 2, 1), wake(usize::MAX - 4095, 129), wake(usize::MAX - 4095, 1), wake(4096, 129)];
+    report("wake_address", got == [0, -22, -22, -14, -14, 0], format!("{got:?}"))
+}
+
 fn main() {
     let only = std::env::args().nth(1);
     let tests: &[(&str, fn() -> bool)] = &[
         ("shared_memfd_two_maps", shared_memfd_two_maps),
         ("shared_cross_process", shared_cross_process),
+        ("wake_address", wake_address),
         ("shared_anon_fork", shared_anon_fork),
         ("private_not_shared", private_not_shared),
         ("wake_cost", wake_cost),

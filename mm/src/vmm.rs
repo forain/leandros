@@ -195,6 +195,9 @@ pub static PREFILL_PAGED: AtomicUsize = AtomicUsize::new(0);
 /// for the others (call with no address-space lock held).
 pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None)); }
 
+/// Whether any entry is queued.
+pub fn deferred_waiting() -> bool { DEFERRED_LEN.load(Ordering::Acquire) != 0 }
+
 /// Like `drain_deferred(true)` but waits only for the entries queued by
 /// address space `owner` (the caller's own unmaps); every other entry is only
 /// polled, so one munmap no longer convoys behind another process's slow ack.
@@ -701,6 +704,8 @@ pub struct MremapSource {
     pub private_anon: bool,
     /// The range ends its VMA (growing in place is possible).
     pub ends_vma: bool,
+    /// Private and writable: counts for RLIMIT_DATA.
+    pub data: bool,
 }
 
 /// Room kept free above the brk break when the heap lies in the window.
@@ -1796,7 +1801,7 @@ impl AddressSpace {
                     }
                 }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
-                    return FaultPlan::Done(Fault::Segv);
+                    return FaultPlan::Done(Fault::Oom); // no memory for its page table
                 }
                 tlb_flush_local_page(page_va);
                 region.set_written(page_idx, true);
@@ -1842,7 +1847,7 @@ impl AddressSpace {
                 // lands here); drop this CPU's copy of the entry that faulted.
                 if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
-                    return FaultPlan::Done(Fault::Segv);
+                    return FaultPlan::Done(Fault::Oom); // no memory for its page table
                 }
                 tlb_flush_local_page(page_va);
                 region.set_written(page_idx, true);
@@ -2090,7 +2095,7 @@ impl AddressSpace {
             }
             if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
                 crate::pageref::unref_or_free(phys, 0);
-                return FaultPlan::Done(Fault::Segv);
+                return FaultPlan::Done(Fault::Oom); // no memory for its page table
             }
             region.lazy_pages[page_idx] = phys;
             region.lazy_count += 1;
@@ -3176,6 +3181,7 @@ impl AddressSpace {
             private_anon: r.file_cap == 0 && r.vmo == 0 && r.shm.is_none()
                 && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0,
             ends_vma: end == r.end,
+            data: r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r),
         })
     }
 
@@ -3303,21 +3309,11 @@ impl AddressSpace {
         r.start = dest;
         r.end = dest + old_len;
         if access {
-            let mut lost: Vec<usize> = Vec::new();
             for (i, phys) in r.lazy_pages.present() {
                 // A frame still shared copy-on-write stays read-only; a
-                // clean file page too (`install_flags`).
-                let mut f = r.install_flags(i, r.flags);
-                if r.cow && crate::pageref::sharers(phys) > 1 { f = f & !PageFlags::WRITABLE; }
-                if !unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, f) } { lost.push(i); }
-            }
-            // No page table for the destination (out of memory): such a
-            // page is dropped rather than left present without a PTE.
-            for i in lost {
-                let phys = core::mem::replace(&mut r.lazy_pages[i], 0);
-                r.set_written(i, false);
-                r.lazy_count -= 1;
-                crate::pageref::unref_or_free(phys, 0);
+                // clean file page too. An entry without memory for its table
+                // is put there by the first access (`plan_fault`).
+                unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, r.pte_flags(i, phys)); }
             }
         }
         r.end = new_end;
@@ -3695,6 +3691,30 @@ impl AddressSpace {
         let mut width = usize::MAX;
         while at < end { at = self.mprotect_pages(at, end, &mut width); }
         true
+    }
+
+    /// End of the mapped part of `[at, end)` that starts at `at`: `at` itself when nothing is there.
+    /// None without memory.
+    pub fn mapped_until(&self, mut at: usize, end: usize) -> Option<usize> {
+        let inside = || self.regions.iter().flatten().filter(move |r| r.end > at && r.start < end);
+        let (mut n, mut covered) = (0, 0);
+        for r in inside() { n += 1; covered += r.end.min(end) - r.start.max(at); }
+        if covered >= end.saturating_sub(at) { return Some(end); }
+        // The table isn't in address order.
+        let mut v: Vec<(usize, usize)> = Vec::new();
+        v.try_reserve_exact(n).ok()?;
+        v.extend(inside().map(|r| (r.start, r.end)));
+        v.sort_unstable();
+        for (s, e) in v { if s > at { break; } at = e; }
+        Some(at.min(end))
+    }
+
+    /// Pages of `[at, end)` that [`Self::mem_counters`] would count as data once they are writable and doesn't count now.
+    pub fn not_data_pages(&self, at: usize, end: usize) -> usize {
+        self.regions.iter().flatten()
+            .filter(|r| r.end > at && r.start < end && r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE == 0
+                && r.file_cap != usize::MAX && !self.is_stack_vma(r))
+            .map(|r| (r.end.min(end) - r.start.max(at)) / PAGE_SIZE).sum()
     }
 
     /// First half of [`Self::mprotect`]: the VMAs of the range get their new protection, which every fault and every check from

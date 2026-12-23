@@ -3146,6 +3146,13 @@ fn shared_write_sealed(kind: Option<vfs::VnodeKind>) -> bool {
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
+    let r = sys_mmap_fd(addr, len, prot, flags, fd, off);
+    if flags & 0x10 != 0 { replaced_flush(); } // MAP_FIXED
+    r
+}
+
+fn sys_mmap_fd(addr: usize, len: usize, prot: usize,
+               flags: usize, fd: usize, off: usize) -> isize {
     if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none()); }
     // One lookup for the whole call: another thread may give the number to another file meanwhile, and the checks
     // must be those of the file that is mapped. The reference goes when the mapping has one of its own.
@@ -4121,6 +4128,12 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
     ok
 }
 
+/// After a call that replaced mappings: what was there is out of reach of every thread when the call returns, as after munmap.
+fn replaced_flush() {
+    if !mm::vmm::deferred_waiting() { return; }
+    if let Some(root) = with_current_address_space(|a| a.root()) { mm::vmm::drain_deferred_own(root); }
+}
+
 /// mremap(2), Linux semantics.
 ///
 /// The mapping is never copied: growing in place extends the VMA, and a move
@@ -4173,12 +4186,14 @@ fn sys_mremap(
         if new_addr < old_addr + old_len && new_addr + new_len > old_addr { return -22; }
     }
 
-    if new_len > old_len && !vm_limits_admit(new_len - old_len, false) { return -12; } // RLIMIT_AS
     let src = match with_current_address_space(|a| a.mremap_source(old_addr, old_len)) {
         Some(Ok(s)) => s,
         Some(Err(e)) => return e,
         None => return -14,
     };
+    // RLIMIT_AS, and RLIMIT_DATA for a private writable mapping.
+    let more = if dontunmap { new_len } else { new_len.saturating_sub(old_len) };
+    if more != 0 && !vm_limits_admit(more, src.data) { return -12; }
 
     // Shrink: the tail goes, and without MREMAP_FIXED that is all.
     if new_len < old_len {
@@ -4231,6 +4246,7 @@ fn sys_mremap(
         ps("\n");
     }
     if r < 0 { vfs::vmo_release_frames(&tail); }
+    replaced_flush();
     r
 }
 
@@ -6318,6 +6334,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         }
         1 => {
             // FUTEX_WAKE: wake up to `val` tasks sleeping on `uaddr`.
+            if uaddr & 3 != 0 { return -22; }
+            if !validate_user_buf(uaddr, 4) { return -14; }
             sched::futex_wake_keyed(uaddr, val as u32, private) as isize
         }
         3 | 4 => {
@@ -6517,16 +6535,28 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
 fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
     let a0 = addr & !(4096 - 1);
-    let e0 = a0.saturating_add((len + 4095) & !4095);
+    let mut e0 = a0.saturating_add((len + 4095) & !4095);
     let (mut at, mut width) = (e0, usize::MAX);
+    let mut hole = false;
+    let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
         // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
         if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
         if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
+        // The change goes up to the first hole, which makes the answer ENOMEM.
+        let Some(end) = as_.mapped_until(a0, e0) else { return -12 };
+        if end == a0 { return -12; }
+        // Private pages that become writable count for RLIMIT_DATA.
+        if data_lim != sched::task::RLIM_INFINITY {
+            let new = as_.not_data_pages(a0, end);
+            if new != 0 && ((as_.mem_counters().data + new) as u64).saturating_mul(4096) > data_lim { return -12; }
+        }
         // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
-        if !as_.reserve_vma_slots(a0, e0) { return -12; }
-        if !as_.mprotect_begin(addr, len, prot as u32) { return -22; } // EINVAL
+        if !as_.reserve_vma_slots(a0, end) { return -12; }
+        if !as_.mprotect_begin(a0, end - a0, prot as u32) { return -22; } // EINVAL
+        hole = end < e0;
+        e0 = end;
         at = as_.mprotect_pages(a0, e0, &mut width);
         0
     }).unwrap_or(-1);
@@ -6536,7 +6566,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
         at = with_current_address_space_mut(|as_| as_.mprotect_pages(at, e0, &mut width)).unwrap_or(e0);
     }
-    r
+    if r == 0 && hole { -12 } else { r }
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
@@ -6574,8 +6604,9 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         });
         let Some(next) = step else { return -22 };
         at = next;
+        // After the last hold too: when the call returns no thread reaches the old pages.
+        mm::vmm::drain_deferred_own(root);
         if at < end {
-            mm::vmm::drain_deferred_own(root);
             if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
             irq_window();
         }

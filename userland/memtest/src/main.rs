@@ -87,6 +87,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_truncate_followups() { f += 1; }
             if !test_mremap_linux_semantics() { f += 1; }
             if !test_prot_none_moves_nothing_behind() { f += 1; }
+            if !test_mprotect_hole() { f += 1; }
             if !test_proc_maps_names() { f += 1; }
             if !test_mremap_preserves_data() { f += 1; }
             if !test_mremap_nomove() { f += 1; }
@@ -202,6 +203,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_truncate_followups() { failures += 1; }
     if !test_mremap_linux_semantics() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
+    if !test_mprotect_hole() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
     if !test_proc_reader_vs_busy() { failures += 1; }
@@ -1294,6 +1296,26 @@ unsafe fn test_stack_overflow_segv() -> bool {
     write(STDOUT_FILENO, b"  overflow_status=".as_ptr(), 18); print_dec(st as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, st & 0x7f == 11)
+}
+
+/// mprotect over a hole is ENOMEM; the part before the hole has changed, the part behind it hasn't. Over nothing: ENOMEM.
+unsafe fn test_mprotect_hole() -> bool {
+    let name = b"mprotect_hole\0";
+    let p = mmap(core::ptr::null_mut(), 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..3 { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    munmap(p.add(PAGE) as _, PAGE);
+    let over = mprotect_raw(p, 3 * PAGE, PROT_READ);
+    let none = mprotect_raw(p.add(PAGE), PAGE, PROT_READ);
+    static mut AT: *mut u8 = core::ptr::null_mut();
+    unsafe fn store() -> i32 { core::ptr::write_volatile(AT, 2); 0 }
+    AT = p;
+    let first = in_child(store);
+    AT = p.add(2 * PAGE);
+    let last = in_child(store);
+    munmap(p as _, PAGE);
+    munmap(p.add(2 * PAGE) as _, PAGE);
+    report(name, over == -12 && none == -12 && first & 0x7f == 11 && last == 0)
 }
 
 unsafe fn mprotect_raw(p: *mut u8, len: usize, prot: i32) -> isize {
