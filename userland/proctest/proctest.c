@@ -94,6 +94,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/auxv.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -2451,6 +2452,63 @@ static void proc_write_files(void) {
     if (bad) fail(n, "%d wrong", bad); else pass(n);
 }
 
+/* user, system and idle of the first line of /proc/stat, and btime */
+static int stat_times(unsigned long long v[4]) {
+    static char b[16384];
+    unsigned long long nice;
+    if (pt_slurp("/proc/stat", b, sizeof b) <= 0 || sscanf(b, "cpu %llu %llu %llu %llu", &v[0], &nice, &v[1], &v[2]) != 4) return -1;
+    char *t = strstr(b, "\nbtime ");
+    return t && sscanf(t, "\nbtime %llu", &v[3]) == 1 ? 0 : -1;
+}
+static void spin_ms(int ms, int sys) {
+    struct timespec a, t;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    volatile unsigned x = 0;
+    char z[4096];
+    int fd = open("/dev/zero", O_RDONLY);
+    do {
+        for (int i = 0; i < 2000; i++) { if (sys) { if (read(fd, z, sizeof z) < 0) break; } else for (int k = 0; k < 500; k++) x += k; }
+        clock_gettime(CLOCK_MONOTONIC, &t);
+    } while ((t.tv_sec - a.tv_sec) * 1000 + (t.tv_nsec - a.tv_nsec) / 1000000 < ms);
+    if (fd >= 0) close(fd);
+}
+/* /proc/stat tells system calls from computing, and when the machine was started. */
+static void stat_split(void) {
+    const char *n = "stat_split";
+    unsigned long long a[4], b[4], c[4];
+    struct timespec up;
+    if (stat_times(a)) { fail(n, "no cpu or btime line"); return; }
+    clock_gettime(CLOCK_BOOTTIME, &up);
+    long long want = (long long)time(NULL) - up.tv_sec, off = (long long)a[3] - want;
+    if (off < -2 || off > 2) { fail(n, "btime %llu, now - uptime is %lld", a[3], want); return; }
+    spin_ms(1000, 1);
+    if (stat_times(b)) { fail(n, "second read"); return; }
+    spin_ms(1000, 0);
+    if (stat_times(c)) { fail(n, "third read"); return; }
+    printf("  reading /dev/zero 1 s: user +%llu system +%llu; computing 1 s: user +%llu system +%llu\n", b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1]);
+    if (b[0] < a[0] || b[1] < a[1] || c[0] < b[0] || c[1] < b[1]) { fail(n, "a figure went back"); return; }
+    /* 100 jiffies each; other tasks only add to them */
+    if (b[1] - a[1] < 40 || c[0] - b[0] < 60) { fail(n, "system +%llu while reading (want 40), user +%llu while computing (want 60)", b[1] - a[1], c[0] - b[0]); return; }
+    pass(n);
+}
+/* The vDSO and its data page have their Linux names and rights in maps. */
+static void maps_vdso(void) {
+    const char *n = "maps_vdso";
+    unsigned long at = getauxval(33); /* AT_SYSINFO_EHDR */
+    if (!at) { skip(n, "no vDSO"); return; }
+    FILE *f = fopen("/proc/self/maps", "r");
+    char l[512]; int vdso = 0, vvar = 0;
+    while (f && fgets(l, sizeof l, f)) {
+        unsigned long s, e; char pr[8] = "";
+        if (sscanf(l, "%lx-%lx %7s", &s, &e, pr) != 3) continue;
+        if (strstr(l, "[vdso]")) { vdso += s <= at && at < e && !strcmp(pr, "r-xp") ? 1 : 100; }
+        if (strstr(l, "[vvar]")) { vvar += !strcmp(pr, "r--p") ? 1 : 100; }
+    }
+    if (f) fclose(f);
+    if (vdso != 1 || vvar != 1) { fail(n, "[vdso] %d [vvar] %d (want 1 and 1)", vdso, vvar); return; }
+    pass(n);
+}
+
 static void maps_other_uid(void) {
     const char *n = "maps_other_uid";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
@@ -3056,6 +3114,8 @@ int main(int argc, char **argv) {
     environ_fdpass();
     proc_write_files();
     maps_other_uid();
+    stat_split();
+    maps_vdso();
     syscall_wchan_gate();
     mountinfo_dead_ns();
     mountinfo_unrelated_ns();

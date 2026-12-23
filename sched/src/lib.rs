@@ -9087,6 +9087,7 @@ fn scheduler_run_loop() -> ! {
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
             slot::account(idx, run_ns, sys, nr, acc, t0);
+            CPU_SYS_NS[id].fetch_add(if page_table == 0 { run_ns } else { sys.min(run_ns) }, Ordering::Relaxed);
             {
                 // ru_nvcsw / ru_nivcsw (Linux: a switch-out still runnable,
                 // sched_yield included, is involuntary).
@@ -9430,6 +9431,11 @@ fn scheduler_run_loop() -> ! {
 
 /// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi).
 static CPU_IDLE_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Nanoseconds each CPU ran system calls and tasks without a user address space. Written by that CPU at switch-back.
+static CPU_SYS_NS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+/// Cumulative kernel nanoseconds of `cpu` (/proc/stat); what runs there right now counts once it is switched out.
+pub fn cpu_sys_ns(cpu: usize) -> u64 { CPU_SYS_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 
 /// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat and /proc/uptime).
 pub fn cpu_idle_ns(cpu: usize) -> u64 {
