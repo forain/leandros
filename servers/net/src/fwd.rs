@@ -429,9 +429,7 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>) {
             stat(S_PARKED);
             st.park.push(Park { br: t.br, sbr, ip: dip, t: sched::monotonic_ns(), port: sport, frame: f });
         }
-        let r = arp_request(t.mac, t.addr, dip);
-        { let mut w = [0u8; 16]; w[..4].copy_from_slice(&dip); add_probe(&mut st, t.br, w, &r); }
-        st.inq.push_back((t.br, crate::vifsel::NO_PEER, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
+        arp_probe(&mut st, t.br, t.mac, t.addr, dip);
         drop(st);
         drivers::netdev::kick();
         return;
@@ -440,7 +438,7 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>) {
     ip_csum(&mut f, ihl);
     f[0..6].copy_from_slice(&tmac);
     f[6..12].copy_from_slice(&t.mac);
-    if st.inq.len() < 256 { st.inq.push_back((t.br, tport, f)); INQ_N.fetch_add(1, Ordering::Relaxed); }
+    push_in(&mut st, t.br, tport, f, 256);
     drop(st);
     drivers::netdev::kick();
 }
@@ -554,22 +552,46 @@ fn emit_nic(st: &mut St, now: u64, nic: u8, nh: [u8; 4], nicip: [u8; 4], nicmac:
         None => {
             stat(S_ARP_MISS);
             let first = match st.pend.iter_mut().find(|q| q.nic == nic && q.ip == nh) {
-                Some(q) => { if q.frames.len() < PEND_FRAMES { q.frames.push(f); } false }
-                None => { st.pend.push(Pend { nic, ip: nh, t: now, frames: alloc::vec![f] }); true }
+                Some(q) => { if q.frames.len() < PEND_FRAMES && q.frames.try_reserve(1).is_ok() { q.frames.push(f); } false }
+                None => {
+                    // Without memory the frame is lost; the address is asked for all the same.
+                    let mut frames = Vec::new();
+                    if frames.try_reserve(1).is_ok() && st.pend.try_reserve(1).is_ok() {
+                        frames.push(f);
+                        st.pend.push(Pend { nic, ip: nh, t: now, frames });
+                    }
+                    true
+                }
             };
-            if first { push_tx(st, nic, arp_request(nicmac, nicip, nh)); }
+            if first { if let Some(r) = arp_request(nicmac, nicip, nh) { push_tx(st, nic, r); } }
         }
     }
 }
 
 pub(crate) fn push_tx(st: &mut St, nic: u8, f: Vec<u8>) {
-    if st.txq.len() >= 256 { return; }
+    if st.txq.len() >= 256 || st.txq.try_reserve(1).is_err() { return; }
     st.txq.push_back((nic, f));
     TXQ_N.fetch_add(1, Ordering::Relaxed);
 }
 
-fn arp_request(mac: [u8; 6], ip: [u8; 4], target: [u8; 4]) -> Vec<u8> {
-    let mut r = alloc::vec![0u8; 42];
+/// Queue `f` for the bridge's poll (at most `max` waiting); lost without memory.
+pub(crate) fn push_in(st: &mut St, br: Sid, port: Sid, f: Vec<u8>, max: usize) {
+    if st.inq.len() >= max || st.inq.try_reserve(1).is_err() { return; }
+    st.inq.push_back((br, port, f));
+    INQ_N.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Ask `t`'s network for the MAC of `ip`: the request is sent now and again while a frame is parked for it.
+fn arp_probe(st: &mut St, br: Sid, mac: [u8; 6], addr: [u8; 4], ip: [u8; 4]) {
+    let Some(r) = arp_request(mac, addr, ip) else { return };
+    let mut w = [0u8; 16];
+    w[..4].copy_from_slice(&ip);
+    add_probe(st, br, w, &r);
+    push_in(st, br, crate::vifsel::NO_PEER, r, usize::MAX);
+}
+
+fn arp_request(mac: [u8; 6], ip: [u8; 4], target: [u8; 4]) -> Option<Vec<u8>> {
+    let mut r = crate::try_zeroed_vec(42)?;
     r[0..6].copy_from_slice(&[0xff; 6]);
     r[6..12].copy_from_slice(&mac);
     r[12..14].copy_from_slice(&[0x08, 0x06]);
@@ -578,7 +600,7 @@ fn arp_request(mac: [u8; 6], ip: [u8; 4], target: [u8; 4]) -> Vec<u8> {
     r[22..28].copy_from_slice(&mac);
     r[28..32].copy_from_slice(&ip);
     r[38..42].copy_from_slice(&target);
-    r
+    Some(r)
 }
 
 pub(crate) fn ct4_len(st: &St) -> usize { st.ct.len() }
@@ -614,7 +636,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     let mut st = FWD.lock();
     let any_nft = st.ct.is_empty() && crate::nfnl::has_tables(0);
     if st.ct.is_empty() && !any_nft { return false; }
-    let mut f = buf.to_vec();
+    let Some(mut f) = crate::try_copy(buf) else { return true }; // no memory: the frame is lost
     let Some(p) = parse(&mut f, buf[23] == PROTO_ICMP) else { return false };
     let now = sched::monotonic_ns();
     let key = |e: &Ct| e.nic == nic && e.proto == p.proto && e.nicip == p.dst && e.nat == p.dport
@@ -640,7 +662,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     finish(&mut f, &p);
     f[0..6].copy_from_slice(&cmac);
     f[6..12].copy_from_slice(&bmac);
-    if st.inq.len() < 256 { st.inq.push_back((br, port, f)); INQ_N.fetch_add(1, Ordering::Relaxed); }
+    push_in(&mut st, br, port, f, 256);
     drop(st);
     drivers::netdev::kick();
     true
@@ -694,7 +716,7 @@ fn icmp_error_rx(nic: u8, buf: &[u8]) -> bool {
         let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: [buf[26], buf[27], buf[28], buf[29]], dst: cip, sport: 0, dport: 0, oif: br_name(br), mark: 0, local: false, v6: None };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }
-    let mut f = buf[..14 + tot].to_vec();
+    let Some(mut f) = crate::try_copy(&buf[..14 + tot]) else { return true };
     if f[22] <= 1 { return true; }
     f[22] -= 1;
     f[30..34].copy_from_slice(&cip);
@@ -709,7 +731,7 @@ fn icmp_error_rx(nic: u8, buf: &[u8]) -> bool {
     ip_csum(&mut f, ihl);
     f[0..6].copy_from_slice(&cmac);
     f[6..12].copy_from_slice(&bmac);
-    if st.inq.len() < 256 { st.inq.push_back((br, port, f)); INQ_N.fetch_add(1, Ordering::Relaxed); }
+    push_in(&mut st, br, port, f, 256);
     drop(st);
     drivers::netdev::kick();
     true
@@ -741,7 +763,7 @@ fn hair_icmp_err(br: Sid, buf: &[u8]) -> bool {
         let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: osrc, dst: cip, sport: 0, dport: 0, oif: br_name(cbr), mark: 0, local: false, v6: None };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }
-    let mut f = buf[..14 + tot].to_vec();
+    let Some(mut f) = crate::try_copy(&buf[..14 + tot]) else { return true };
     if f[22] <= 1 { return true; }
     f[22] -= 1;
     f[30..34].copy_from_slice(&cip);
@@ -757,7 +779,7 @@ fn hair_icmp_err(br: Sid, buf: &[u8]) -> bool {
     ip_csum(&mut f, ihl);
     f[0..6].copy_from_slice(&cmac);
     f[6..12].copy_from_slice(&bmac);
-    if st.inq.len() < 256 { st.inq.push_back((cbr, cport_sid, f)); INQ_N.fetch_add(1, Ordering::Relaxed); }
+    push_in(&mut st, cbr, cport_sid, f, 256);
     drop(st);
     drivers::netdev::kick();
     true
@@ -853,9 +875,9 @@ fn expire_park(st: &mut St, now: u64) {
         let age = now.saturating_sub(st.probe[i].t);
         if age >= PEND_NS * 2 { st.probe.remove(i); continue; }
         if (st.probe[i].sent as u64) < 3 && age >= st.probe[i].sent as u64 * PEND_NS * 2 / 3 {
-            let (br, f) = (st.probe[i].br, st.probe[i].frame.clone());
+            let (br, f) = (st.probe[i].br, crate::try_copy(&st.probe[i].frame));
             st.probe[i].sent += 1;
-            st.inq.push_back((br, crate::vifsel::NO_PEER, f)); INQ_N.fetch_add(1, Ordering::Relaxed);
+            if let Some(f) = f { push_in(st, br, crate::vifsel::NO_PEER, f, usize::MAX); }
         }
         i += 1;
     }
@@ -864,14 +886,18 @@ fn expire_park(st: &mut St, now: u64) {
 /// Remember an ARP request / NS sent for a parked frame so it is resent until the park times out.
 pub(crate) fn add_probe(st: &mut St, br: Sid, ip: [u8; 16], frame: &[u8]) {
     if st.probe.iter().any(|q| q.br == br && q.ip == ip) || st.probe.len() >= PARK_TOTAL { return; }
-    st.probe.push(Probe { br, ip, t: sched::monotonic_ns(), sent: 1, frame: frame.to_vec() });
+    if st.probe.try_reserve(1).is_err() { return; }
+    let Some(frame) = crate::try_copy(frame) else { return };
+    st.probe.push(Probe { br, ip, t: sched::monotonic_ns(), sent: 1, frame });
 }
 
 /// Park a NIC frame whose container next hop has no learned MAC; `take_npark` releases it.
 pub(crate) fn park_nic(st: &mut St, br: Sid, ip: [u8; 16], v6: bool, nic: u8, now: u64, frame: &[u8]) {
     if st.npark.iter().filter(|q| q.br == br && q.ip == ip && q.v6 == v6).count() < PARK_PER_IP && st.npark.len() < PARK_TOTAL {
+        if st.npark.try_reserve(1).is_err() { return; }
+        let Some(frame) = crate::try_copy(frame) else { return };
         stat(S_PARKED);
-        st.npark.push(NPark { br, ip, v6, nic, t: now, frame: frame.to_vec() });
+        st.npark.push(NPark { br, ip, v6, nic, t: now, frame });
     }
 }
 
@@ -936,7 +962,7 @@ fn err4(sbr: Sid, port: Sid, f: &[u8], ty: u8, code: u8) {
     }
     if let Some(r) = host_icmp_err(bmac, a, f, ty, code) {
         let mut st = FWD.lock();
-        st.inq.push_back((sbr, port, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
+        push_in(&mut st, sbr, port, r, usize::MAX);
         drop(st);
         drivers::netdev::kick();
     }
@@ -947,7 +973,7 @@ fn host_icmp_err(bmac: [u8; 6], baddr: [u8; 4], f: &[u8], ty: u8, code: u8) -> O
     let ihl = ((f[14] & 0xf) as usize) * 4;
     if ihl < 20 || f.len() < 14 + ihl + 8 || (f[23] == PROTO_ICMP && icmp_error_type(f)) { return None; }
     let q = &f[14..14 + ihl + 8];
-    let mut r = alloc::vec![0u8; 14 + 20 + 8 + q.len()];
+    let mut r = crate::try_zeroed_vec(14 + 20 + 8 + q.len())?;
     r[0..6].copy_from_slice(&f[6..12]);
     r[6..12].copy_from_slice(&bmac);
     r[12..14].copy_from_slice(&[0x08, 0x00]);
@@ -1016,9 +1042,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8]) -> u8 {
         // Unknown MAC: ask for it and hold the frame; the ARP reply replays it (else the peer's retransmit finds it).
         let mut wide = [0u8; 16]; wide[..4].copy_from_slice(&cip);
         park_nic(st, t.br, wide, false, nic, now, frame);
-        let r = arp_request(t.mac, t.addr, cip);
-        add_probe(st, t.br, wide, &r);
-        st.inq.push_back((t.br, crate::vifsel::NO_PEER, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
+        arp_probe(st, t.br, t.mac, t.addr, cip);
         return 1;
     };
     st.ct.push(Ct { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
@@ -1091,9 +1115,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
                 let fr = core::mem::take(f);
                 st.park.push(Park { br: t.br, sbr: br, ip: cip, t: now, port, frame: fr });
             }
-            let r = arp_request(t.mac, t.addr, cip);
-            { let mut w = [0u8; 16]; w[..4].copy_from_slice(&cip); add_probe(&mut st, t.br, w, &r); }
-            st.inq.push_back((t.br, crate::vifsel::NO_PEER, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
+            arp_probe(&mut st, t.br, t.mac, t.addr, cip);
             drop(st);
             drivers::netdev::kick(); // else the ARP request waits for the next housekeeping tick (~450 ms)
             return true;
@@ -1149,7 +1171,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
         dbr = e.br; dport_sid = e.port;
     }
     finish(f, p);
-    if st.inq.len() < 256 { st.inq.push_back((dbr, dport_sid, core::mem::take(f))); INQ_N.fetch_add(1, Ordering::Relaxed); }
+    push_in(&mut st, dbr, dport_sid, core::mem::take(f), 256);
     drop(st);
     drivers::netdev::kick();
     true

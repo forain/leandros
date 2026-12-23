@@ -256,12 +256,19 @@ fn emit(st: &mut fwd::St, now: u64, nic: u8, nh: [u8; 16], nicip: [u8; 16], nicm
         None => {
             fwd::stat6(fwd::S6_ND_MISS);
             let first = match st.pend6.iter_mut().find(|q| q.nic == nic && q.ip == nh) {
-                Some(q) => { if q.frames.len() < 4 { q.frames.push(f); } false }
-                None => { st.pend6.push(Pend6 { nic, ip: nh, t: now, frames: alloc::vec![f] }); true }
+                Some(q) => { if q.frames.len() < 4 && q.frames.try_reserve(1).is_ok() { q.frames.push(f); } false }
+                None => {
+                    let mut frames = Vec::new();
+                    if frames.try_reserve(1).is_ok() && st.pend6.try_reserve(1).is_ok() {
+                        frames.push(f);
+                        st.pend6.push(Pend6 { nic, ip: nh, t: now, frames });
+                    }
+                    true
+                }
             };
             if first {
                 let src = if nh[0] == 0xfe { crate::ip6::ll_of(nic).unwrap_or(nicip) } else { nicip };
-                fwd::push_tx(st, nic, ns_frame(nicmac, src, nh));
+                if let Some(r) = ns_frame(nicmac, src, nh) { fwd::push_tx(st, nic, r); }
             }
         }
     }
@@ -293,13 +300,13 @@ fn route6_l3(sbr: Sid, sport: Sid, p: &P6, t: &Tgt6, mut f: Vec<u8>) {
     f[21] -= 1;
     f[0..6].copy_from_slice(&tmac);
     f[6..12].copy_from_slice(&t.mac);
-    if st.inq.len() < 256 { st.inq.push_back((t.br, tport, f)); fwd::INQ_N.fetch_add(1, Ordering::Relaxed); }
+    fwd::push_in(&mut st, t.br, tport, f, 256);
     drop(st);
     drivers::netdev::kick();
 }
 
-fn ns_frame(mac: [u8; 6], src: [u8; 16], target: [u8; 16]) -> Vec<u8> {
-    let mut f = alloc::vec![0u8; 14 + 40 + 32];
+fn ns_frame(mac: [u8; 6], src: [u8; 16], target: [u8; 16]) -> Option<Vec<u8>> {
+    let mut f = crate::try_zeroed_vec(14 + 40 + 32)?;
     f[0..6].copy_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
     f[6..12].copy_from_slice(&mac);
     f[12] = 0x86; f[13] = 0xdd;
@@ -310,7 +317,7 @@ fn ns_frame(mac: [u8; 6], src: [u8; 16], target: [u8; 16]) -> Vec<u8> {
     f[62..78].copy_from_slice(&target);
     f[78] = 1; f[79] = 1; f[80..86].copy_from_slice(&mac);
     csum6(&mut f, PROTO_ICMP6, 32);
-    f
+    Some(f)
 }
 
 fn learn(st: &mut fwd::St, nic: u8, ip: [u8; 16], mac: [u8; 6], now: u64) {
@@ -353,7 +360,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     fwd::stat6(fwd::S6_RX_L4);
     let mut st = FWD.lock();
     if st.ct6.is_empty() && !crate::nfnl::has_tables(0) { return false; }
-    let mut f = buf.to_vec();
+    let Some(mut f) = crate::try_copy(buf) else { return true }; // no memory: the frame is lost
     let Some(p) = parse(&mut f, buf[20] == PROTO_ICMP6) else { return false };
     let now = sched::monotonic_ns();
     let key = |e: &Ct6| e.nic == nic && e.proto == p.proto && e.nicip == p.dst && e.nat == p.dport
@@ -377,7 +384,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     finish(&mut f, &p);
     f[0..6].copy_from_slice(&cmac);
     f[6..12].copy_from_slice(&bmac);
-    if st.inq.len() < 256 { st.inq.push_back((br, port, f)); fwd::INQ_N.fetch_add(1, Ordering::Relaxed); }
+    fwd::push_in(&mut st, br, port, f, 256);
     drop(st);
     drivers::netdev::kick();
     true
@@ -440,10 +447,9 @@ fn rewrite_dst(f: &mut [u8], ip: [u8; 16], port: u16) {
 }
 
 fn ns_into(st: &mut fwd::St, t: &Tgt6, target: [u8; 16]) {
-    let r = ns_frame(t.mac, t.addr, target);
+    let Some(r) = ns_frame(t.mac, t.addr, target) else { return };
     fwd::add_probe(st, t.br, target, &r);
-    st.inq.push_back((t.br, crate::vifsel::NO_PEER, r));
-    fwd::INQ_N.fetch_add(1, Ordering::Relaxed);
+    fwd::push_in(st, t.br, crate::vifsel::NO_PEER, r, usize::MAX);
 }
 
 /// A new packet from the NIC to an address of this host: PREROUTING DNAT, then FORWARD must accept.
@@ -581,7 +587,7 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6) -> bool {
         dbr = e.br; dsid = e.port;
     }
     finish(f, p);
-    if st.inq.len() < 256 { st.inq.push_back((dbr, dsid, core::mem::take(f))); fwd::INQ_N.fetch_add(1, Ordering::Relaxed); }
+    fwd::push_in(&mut st, dbr, dsid, core::mem::take(f), 256);
     drop(st);
     drivers::netdev::kick();
     true
@@ -610,7 +616,7 @@ fn icmp6_err(br: Sid, port: Sid, bmac: [u8; 6], ba: [u8; 16], f: &[u8], ty: u8, 
         if !crate::nfnl::eval(0, crate::nfnl::H_OUT, &mut m).0 { return; }
     }
     let inv = &f[14..f.len().min(14 + 1232)];
-    let mut r = alloc::vec![0u8; 14 + 40 + 8 + inv.len()];
+    let Some(mut r) = crate::try_zeroed_vec(14 + 40 + 8 + inv.len()) else { return };
     r[0..6].copy_from_slice(&f[6..12]);
     r[6..12].copy_from_slice(&bmac);
     r[12] = 0x86; r[13] = 0xdd;
@@ -624,7 +630,7 @@ fn icmp6_err(br: Sid, port: Sid, bmac: [u8; 6], ba: [u8; 16], f: &[u8], ty: u8, 
     let n = 8 + inv.len();
     csum6(&mut r, PROTO_ICMP6, n);
     let mut st = FWD.lock();
-    if st.inq.len() < 256 { st.inq.push_back((br, port, r)); fwd::INQ_N.fetch_add(1, Ordering::Relaxed); }
+    fwd::push_in(&mut st, br, port, r, 256);
     drop(st);
     drivers::netdev::kick();
 }
@@ -649,7 +655,7 @@ fn icmp6_err_rx(nic: u8, buf: &[u8]) -> bool {
         let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP6, src: [0; 4], dst: [0; 4], sport: 0, dport: 0, oif: fwd::br_name(br), mark: 0, local: false, v6: Some((osrc, cip)) };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { return true; }
     }
-    let mut f = buf.to_vec();
+    let Some(mut f) = crate::try_copy(buf) else { return true };
     let plen = u16::from_be_bytes([f[18], f[19]]) as usize;
     if 54 + plen > f.len() || plen < 8 + 40 + 8 { return false; }
     f.truncate(54 + plen);
@@ -659,7 +665,7 @@ fn icmp6_err_rx(nic: u8, buf: &[u8]) -> bool {
     csum6(&mut f, PROTO_ICMP6, plen);
     f[0..6].copy_from_slice(&cmac);
     f[6..12].copy_from_slice(&bmac);
-    if st.inq.len() < 256 { st.inq.push_back((br, port, f)); fwd::INQ_N.fetch_add(1, Ordering::Relaxed); }
+    fwd::push_in(&mut st, br, port, f, 256);
     drop(st);
     drivers::netdev::kick();
     true

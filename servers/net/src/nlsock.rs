@@ -280,7 +280,7 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
         let l = match rd_usize(iov_ptr + i * 16 + 8) { Ok(v) => v, Err(_) => return err_reply(-14) };
         if data.len() + l > MAX_REQ { return err_reply(-90); }
         let at = data.len();
-        data.resize(at + l, 0);
+        if !crate::try_grow(&mut data, l) { return err_reply(-105); }
         if !ucopy_in(&mut data[at..], b) { return err_reply(-14); }
     }
     send(ofd, &data)
@@ -365,7 +365,9 @@ pub fn uevent_deliver(msg: &[u8]) {
             // init netns and netns owned by the init userns (rootful containers); rootless ones get none.
             let id = s.ns.id();
             if id != 0 && sched::ns::owner_userns(2, id) != 0 { continue; }
-            if s.q.len() < MAX_QUEUED { s.q.push_back(msg.to_vec()); } else { s.overrun = true; }
+            // No memory for a copy counts as an overrun: the reader gets ENOBUFS and knows it missed one (Linux).
+            let copy = if s.q.len() < MAX_QUEUED && s.q.try_reserve(1).is_ok() { crate::try_copy(msg) } else { None };
+            match copy { Some(c) => s.q.push_back(c), None => s.overrun = true }
             s.gen += 1; keys.push(sock_state_key(ofd));
         }
     }
