@@ -3,6 +3,7 @@
 //! **Names.** Rings are used again by later pipes, so everything outside `RINGS` names a pipe by its [`RingId`]: the ring's
 //! number and the generation it had. An open descriptor keeps its pipe. A call holds no reference (a killed thread
 //! could not give it back); it has the id, and [`lock`] finds no ring under it once the pipe is gone.
+//! What a call registers with a pipe and then waits with, reserved space or a FIFO's end, its thread has noted ([`Kept`]).
 //!
 //! **Locks.** Every ring has its own spin lock ([`lock`]), a leaf except for tee and splice between two pipes, which lock
 //! the two in index order. `RINGS` hands rings out and knows the named FIFOs; it is taken before a ring's lock, never
@@ -159,7 +160,8 @@ impl PipeRing {
         LIVE.fetch_add(1, Relaxed);
     }
     /// With no end left, unread bytes and the buffer go (into `trash`, for the caller to free after the lock). True: the
-    /// ring itself is unused too, so the caller must [`give_back`] it. A splice's reservation keeps it a little longer.
+    /// ring itself is unused too, so the caller must [`give_back`] it, and is not killed before it has. A splice's
+    /// reservation keeps it a little longer.
     fn settle(&mut self, trash: &mut (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)) -> bool {
         if !self.live || self.readers != 0 || self.writers != 0 { return false; }
         self.read_pos = 0;
@@ -173,6 +175,7 @@ impl PipeRing {
         if p.capacity() != 0 { trash.1 = p; }
         if self.reserved != 0 { return false; }
         self.live = false;
+        sched::ksync::must_finish_begin();
         self.gen = self.gen.wrapping_add(1);
         LIVE.fetch_sub(1, Relaxed);
         true
@@ -271,6 +274,8 @@ fn give_back(id: RingId) {
     let mut t = RINGS.lock();
     if let Some(p) = t.fifos.iter().position(|f| f.2 == id.idx) { t.fifos.swap_remove(p); }
     if id.gen != u32::MAX { t.unused.push(id.idx); } // else the generations are used up
+    drop(t);
+    sched::ksync::must_finish_end();
 }
 
 /// The locked ring of the named FIFO (`port`, `key`); made when there is none, or ENXIO if not `make`. The caller
@@ -328,7 +333,8 @@ pub(super) fn new_buf() -> Option<alloc::vec::Vec<u8>> {
 /// Drop one reference to a pipe endpoint (a close, or a dup2 that overwrites an
 /// already-open fd). Saturating so a stray double-close can never underflow.
 /// When the last endpoint on BOTH sides is gone, the ring ends and is given back.
-pub(super) fn pipe_drop_ref(i: RingId, is_write: bool, rdwr: bool) {
+pub(super) fn pipe_drop_ref(i: RingId, is_write: bool, rdwr: bool) { drop_end(i, is_write, rdwr, sched::wake_poll_key) }
+fn drop_end(i: RingId, is_write: bool, rdwr: bool, wake: fn(u64)) {
     let mut trash = Default::default();
     let (w_edge, r_edge, gone) = {
         let Some(mut r) = lock(i) else { return };
@@ -348,9 +354,9 @@ pub(super) fn pipe_drop_ref(i: RingId, is_write: bool, rdwr: bool) {
     // POLLERR. The ring's lock is released first (lock order: never take RUN_QUEUE
     // under a server lock). The last writer leaving is the READ end's edge
     // (EOF), the last reader leaving the WRITE end's (EPIPE/POLLERR).
-    if w_edge { sched::wake_poll_key(pipe_end_key(i, false)); }
-    if r_edge { sched::wake_poll_key(pipe_end_key(i, true)); }
     if gone { give_back(i); }
+    if w_edge { wake(pipe_end_key(i, false)); }
+    if r_edge { wake(pipe_end_key(i, true)); }
 }
 
 // ── read(2) and write(2) ──────────────────────────────────────────────────────
@@ -598,13 +604,45 @@ pub fn pipe_consume(ring: RingId, n: usize) {
 /// by exactly one [`pipe_commit`]. Until then no other writer can take that
 /// space, so a writer racing into the same pipe can no longer leave the
 /// splice holding bytes it consumed from a socket or console and has
-/// nowhere to put.
+/// nowhere to put. A thread that is killed before that ends it too ([`Kept`]).
 pub fn pipe_reserve(ring: RingId, max: usize) -> Result<usize, i32> {
     let Some(mut r) = lock(ring) else { return Err(-32) };
     if r.readers == 0 { return Err(-32); }
     let n = max.min(r.free());
     r.reserved += n;
+    if n > 0 { keep(Kept::Space(ring, n)); }
     Ok(n)
+}
+
+/// What a call has registered with a pipe while it waits. The thread's scheduler slot has it, one at a time: a thread that is
+/// killed there does not run the rest of its call. Set and cleared under the lock of what it is about, so that there is no
+/// moment without an owner, or with two.
+pub(super) enum Kept {
+    /// Bytes reserved by [`pipe_reserve`].
+    Space(RingId, usize),
+    /// The end a blocking FIFO open holds before it has a descriptor (true: the write end).
+    End(RingId, bool),
+}
+pub(super) fn keep(k: Kept) {
+    let (id, v) = match k { Kept::Space(id, n) => (id, (n as u64) << 2), Kept::End(id, w) => (id, 1 | (w as u64) << 1) };
+    // Nothing was there. (If something was, it could not be given back here: its lock may be the one held.)
+    if let Some(old) = sched::task_kept_swap(Some(sched::TaskKept::new(kept_drop, id.to_bits(), v))) { old.forget(); }
+}
+/// The call has given it back, or handed it on.
+pub(super) fn kept_done() { if let Some(k) = sched::task_kept_swap(None) { k.forget(); } }
+/// The thread is gone. Runs where a dead task is freed: no wake-up at once.
+fn kept_drop(id: u64, v: u64) {
+    let id = RingId::from_bits(id);
+    if v & 1 != 0 { return drop_end(id, v & 2 != 0, false, sched::request_poll_wake_key); }
+    let mut trash = Default::default();
+    let gone = {
+        let Some(mut r) = lock(id) else { return };
+        r.reserved = r.reserved.saturating_sub((v >> 2) as usize);
+        r.seq = r.seq.wrapping_add(1);
+        r.settle(&mut trash)
+    };
+    if gone { give_back(id); }
+    sched::request_poll_wake_key(pipe_wkey(id));
 }
 
 /// End a [`pipe_reserve`] of `reserved` bytes: append the `n <= reserved`
@@ -616,9 +654,10 @@ pub fn pipe_commit(ring: RingId, src: *const u8, n: usize, reserved: usize) -> R
     let n = n.min(reserved);
     let mut trash = Default::default();
     let (was_empty, was_full, now_writable, released, res, gone) = {
-        let Some(mut r) = lock(ring) else { return Err(-32) };
+        let Some(mut r) = lock(ring) else { kept_done(); return Err(-32) };
         let was_full = r.free() < PIPE_BUF;
         r.reserved = r.reserved.saturating_sub(reserved);
+        kept_done();
         let was_empty = r.count == 0;
         // The reservation kept this space free: it all fits.
         let res = if r.readers == 0 { Err(-32) } else if r.fill(src, n) { r.append(n); Ok(n) } else { Err(-14) };
@@ -627,10 +666,10 @@ pub fn pipe_commit(ring: RingId, src: *const u8, n: usize, reserved: usize) -> R
         let writable = r.free() >= PIPE_BUF;
         (was_empty, was_full, writable, reserved - done, res, r.settle(&mut trash))
     };
+    if gone { give_back(ring); }
     if let Ok(done) = res { pipe_filled(ring, was_empty, done); }
     // Space handed back is space a parked writer may be waiting for.
     pipe_drained(ring, was_full, now_writable, released);
-    if gone { give_back(ring); }
     res
 }
 

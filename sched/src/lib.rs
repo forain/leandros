@@ -5145,6 +5145,26 @@ pub fn ep_cache_get() -> Option<alloc::boxed::Box<dyn core::any::Any + Send>> {
     ep_cache_swap_current(None)
 }
 
+/// Something a call has registered elsewhere and must give back: `undo(a, b)` runs when this is dropped. In the thread's
+/// scheduler slot ([`task_kept_swap`]) that happens also when the thread is killed in the call and never returns. `undo`
+/// runs where dead tasks are freed: it does not sleep and takes no scheduler lock (wake with `request_poll_wake_key`).
+pub struct TaskKept { undo: fn(u64, u64), a: u64, b: u64 }
+impl TaskKept {
+    pub fn new(undo: fn(u64, u64), a: u64, b: u64) -> TaskKept { TaskKept { undo, a, b } }
+    /// It has been given back.
+    pub fn forget(self) { core::mem::forget(self) }
+}
+impl Drop for TaskKept { fn drop(&mut self) { (self.undo)(self.a, self.b) } }
+/// Put `k` into the running thread's scheduler slot; what was there comes back. Takes no lock.
+pub fn task_kept_swap(k: Option<TaskKept>) -> Option<TaskKept> {
+    let fl = ksync::irq_save();
+    let cpu = unsafe { cpu_id() };
+    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
+    let r = if i < runqueue::MAX_TASKS { slot::kept_swap(i, k) } else { if let Some(k) = k { k.forget(); } None };
+    ksync::irq_restore(fl);
+    r
+}
+
 /// Wake every task blocked on the poll wait-channel. Callers (edge publishers
 /// in net/vfs, the deadline tick, signal delivery) MUST hold no server lock —
 /// this takes RUN_QUEUE. Task context only (blocking lock); IRQ context uses

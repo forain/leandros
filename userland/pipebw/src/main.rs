@@ -22,6 +22,7 @@ extern "C" {
     pub fn fork() -> i32;
     pub fn pthread_create(t: *mut usize, attr: *const u8, f: extern "C" fn(*mut u8) -> *mut u8, arg: *mut u8) -> i32;
     pub fn signal(sig: i32, h: usize) -> usize;
+    pub fn kill(pid: i32, sig: i32) -> i32;
     pub fn pthread_join(t: usize, ret: *mut *mut u8) -> i32;
     pub fn waitpid(pid: i32, stat_loc: *mut i32, options: i32) -> i32;
     pub fn _exit(status: i32) -> !;
@@ -44,6 +45,8 @@ mod nr {
     pub const SOCKETPAIR: usize = 53;
     pub const TEE: usize = 276;
     pub const SPLICE: usize = 275;
+    pub const MKNODAT: usize = 259;
+    pub const UNLINKAT: usize = 263;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -61,6 +64,8 @@ mod nr {
     pub const SOCKETPAIR: usize = 199;
     pub const TEE: usize = 77;
     pub const SPLICE: usize = 76;
+    pub const MKNODAT: usize = 33;
+    pub const UNLINKAT: usize = 35;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -421,6 +426,48 @@ unsafe fn closed_under_calls() -> bool {
     ok
 }
 
+extern "C" fn idle(_: *mut u8) -> *mut u8 { loop { unsafe { nap(100_000); } } }
+/// A process of two threads is killed while one waits in a splice for its source, or in the open of a FIFO. What it had
+/// taken of the pipe is free again: all of its space, and the FIFO has no writer.
+unsafe fn killed_waiting() -> bool {
+    const AT: usize = -100isize as usize;
+    let fifo = b"/tmp/pipebw.fifo\0".as_ptr() as usize;
+    let b = map(PAGE, PROT_RW);
+    let (mut p, mut s, mut ok) = ([0i32; 2], [0i32; 2], true);
+    ok &= sc6(nr::PIPE2, p.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0) == 0
+        && sc6(nr::SOCKETPAIR, 1, 1, 0, s.as_mut_ptr() as usize, 0, 0) == 0;
+    for round in 0..8 {
+        sc6(nr::UNLINKAT, AT, fifo, 0, 0, 0, 0);
+        ok &= sc6(nr::MKNODAT, AT, fifo, 0o010600, 0, 0, 0) == 0;
+        let c = fork();
+        if c == 0 {
+            let mut t = 0usize;
+            pthread_create(&mut t, core::ptr::null(), idle, core::ptr::null_mut());
+            if round % 2 == 0 { splice(s[0], p[1], 1 << 20, 0); } else { sc6(nr::OPENAT, AT, fifo, 1, 0, 0, 0); }
+            _exit(1);
+        }
+        nap(20_000);
+        kill(c, 9);
+        let mut st = 0i32;
+        waitpid(c, &mut st, 0);
+        ok &= st == 9;
+        nap(20_000); // a thread that was running may be freed a moment later
+        if round % 2 == 0 {
+            // LeandrOS: 16 KiB, all of it. Linux has more.
+            for _ in 0..4 { ok &= wr(p[1], b, PAGE) == PAGE as isize; }
+            for _ in 0..4 { ok &= rd(p[0], b, PAGE) == PAGE as isize; }
+        } else {
+            let f = sc6(nr::OPENAT, AT, fifo, O_NONBLOCK, 0, 0, 0);
+            ok &= f >= 0 && rd(f as i32, b, 1) == 0;
+            close(f as i32);
+        }
+    }
+    sc6(nr::UNLINKAT, AT, fifo, 0, 0, 0, 0);
+    for f in [p[0], p[1], s[0], s[1]] { close(f); }
+    puts(if ok { b"pipebw: killed_waiting PASS\n" } else { b"pipebw: killed_waiting FAIL\n" });
+    ok
+}
+
 /// `pairs` pipes at the same time, each with its writer and reader; MB/s of all together. One lock for all pipes
 /// showed as no gain from more pairs.
 unsafe fn parallel(pairs: usize) -> u64 {
@@ -463,6 +510,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     let absent = absent_buffers();
     let atomic = atomic_writers();
     let closed = closed_under_calls();
+    let killed = killed_waiting();
     // ~500 separate VMAs (alternating protections defeat merging), touched.
     for i in 0..500 {
         let a = map(8192, if i & 1 == 0 { PROT_RW } else { PROT_R });
@@ -482,7 +530,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     }
     let fw = full_write(buf);
     puts(if fw { b"pipebw: full_write PASS\n" } else { b"pipebw: full_write FAIL\n" });
-    let ok = absent && atomic && closed && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
+    let ok = absent && atomic && closed && killed && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
     puts(if ok { b"pipebw: PASS\n" } else { b"pipebw: FAIL\n" });
     if ok { 0 } else { 1 }
 }

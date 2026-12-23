@@ -17317,6 +17317,8 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
             r.w_opens = r.w_opens.wrapping_add(1);
         }
     }
+    // The end has no descriptor while the open waits.
+    if wait.is_some() { pipe::keep(pipe::Kept::End(ring, is_write)); }
     drop(r);
     // The opposite end's arrival is a pollable edge for whoever waits on this ring.
     sched::request_poll_wake_key(pipe_rkey(ring));
@@ -17345,16 +17347,25 @@ pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32
         None => Err(-23),
         Some(tbl) => match tbl.alloc_fd() {
             None => Err(-24),
-            Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() }); Ok(fd) }
+            Some(fd) => {
+                tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() });
+                pipe::kept_done(); // the descriptor has the end now
+                Ok(fd)
+            }
         },
     };
     drop(tbls);
-    if r.is_err() { pipe_drop_ref(w.0, w.1, false); }
+    if r.is_err() { fifo_wait_abort(w); }
     r
 }
 
 /// A blocking FIFO open was interrupted: release the end it registered.
-pub fn fifo_wait_abort(w: FifoWait) { pipe_drop_ref(w.0, w.1, false); }
+pub fn fifo_wait_abort(w: FifoWait) {
+    sched::ksync::must_finish_begin();
+    pipe::kept_done();
+    pipe_drop_ref(w.0, w.1, false);
+    sched::ksync::must_finish_end();
+}
 
 /// The blocking FIFO open an open reply carries, if any.
 pub fn fifo_wait_decode(m: &Message) -> Option<FifoWait> {
