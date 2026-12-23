@@ -97,7 +97,7 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// write ios, write sectors], sectors in 512-byte units. Counted on success.
 /// Counted per slot; `IO_BASE` holds what a slot had counted when its present entry took it.
 static IO_STATS: crate::iostats::IoStats<MAX_ENTRIES> = crate::iostats::IoStats::new();
-static IO_BASE: Mutex<[([u64; crate::iostats::NSTAT], u64); MAX_ENTRIES]> = Mutex::new([([0; crate::iostats::NSTAT], 0); MAX_ENTRIES]);
+static IO_BASE: Mutex<[([u64; crate::iostats::NSTAT], u64, [u64; 3]); MAX_ENTRIES]> = Mutex::new([([0; crate::iostats::NSTAT], 0, [0; 3]); MAX_ENTRIES]);
 /// Slot of index `idx`, for `IO_STATS`.
 #[inline]
 fn st(idx: usize) -> usize { id_slot::<MAX_ENTRIES>(idx) }
@@ -113,6 +113,13 @@ fn timed(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) ->
 pub fn io_write_merges(dev_idx: usize) -> u64 {
     if get_any(dev_idx).is_none() { return 0; }
     IO_STATS.merges(st(dev_idx)).saturating_sub(IO_BASE.lock()[st(dev_idx)].1)
+}
+
+/// `[ios, sectors, ms]` of the discards of entry `dev_idx`.
+pub fn io_discards(dev_idx: usize) -> [u64; 3] {
+    if get_any(dev_idx).is_none() { return [0; 3]; }
+    let (v, base) = (IO_STATS.discards(st(dev_idx)), IO_BASE.lock()[st(dev_idx)].2);
+    [v[0].saturating_sub(base[0]), v[1].saturating_sub(base[1]), v[2].saturating_sub(base[2])]
 }
 
 /// See [`crate::iostats::NSTAT`] for the layout; entry `dev_idx`.
@@ -309,7 +316,7 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
     drop(t);
     e.path = intern_path(&name[..nlen]).ok_or(BlkErr::Full)?;
     // The slot's counters go on from the last owner: remember where this entry starts.
-    let base = (IO_STATS.get(slot), IO_STATS.merges(slot));
+    let base = (IO_STATS.get(slot), IO_STATS.merges(slot), IO_STATS.discards(slot));
     IO_BASE.lock()[slot] = base;
     let mut t = REG.lock();
     t.e[slot] = Some(e);
@@ -1224,6 +1231,38 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
         res.is_ok()
     });
     res.map_err(RawWriteErr::Io)
+}
+
+/// Largest discard sent as one request; keeps one command well within the driver's time limit.
+const DISCARD_MAX: u64 = 1 << 30;
+
+/// Discard `len` bytes at `byte_off` of entry `idx` (multiples of the sector size), with the refusals of
+/// [`raw_write_flags`]: read-only entries, the `blk.rw=` policy and every fence. Stops after a fatal signal
+/// (`Ok`: a discard is a hint). `Io(Unsupported)`: the device has no discard.
+pub fn raw_discard(idx: usize, byte_off: u64, len: u64) -> Result<(), RawWriteErr> {
+    let (mut off, mut left) = (byte_off, len);
+    while left > 0 {
+        let _io = io_enter();
+        let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
+        if e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) { return Err(RawWriteErr::ReadOnly); }
+        let ss = e.ss as u64;
+        if off % ss != 0 || left % ss != 0 { return Err(RawWriteErr::Unaligned); }
+        let n = left.min(DISCARD_MAX);
+        let (lba, cnt) = (off / ss, n / ss);
+        if e.nsectors != 0 && lba.checked_add(cnt).map_or(true, |end| end > e.nsectors) { return Err(RawWriteErr::OutOfRange); }
+        let lba = e.start.checked_add(lba).ok_or(RawWriteErr::OutOfRange)?;
+        if fence_hits(idx, off, n as usize) { return Err(RawWriteErr::Fenced); }
+        let mut res = Ok(());
+        IO_STATS.timed(st(idx), crate::iostats::Kind::Discard, n as usize, || {
+            res = e.dev.discard(lba, cnt as u32);
+            res.is_ok()
+        });
+        res.map_err(RawWriteErr::Io)?;
+        off += n;
+        left -= n;
+        if left > 0 && sched::signal::fatal_signal_pending() { break; }
+    }
+    Ok(())
 }
 
 /// Commit the device's write cache (best effort).

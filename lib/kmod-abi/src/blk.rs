@@ -35,6 +35,8 @@ pub type KBlkWaitNs = extern "C" fn(ctx: usize, pid: u32) -> u64;
 /// the caller bounces).
 pub type KBlkPages = extern "C" fn(ctx: usize, write: u32, lba: u64, pages: *const u64, npages: u32) -> i32;
 pub const KBLK_NOZC: i32 = -95;
+/// Discard `nblk` sectors at `lba`: 0 or -errno, -95 = the device cannot.
+pub type KBlkDiscard = extern "C" fn(ctx: usize, lba: u64, nblk: u32) -> i32;
 /// `KBlkOps::size` up to and including `wait_ns` (modules built before `rw_pages` existed).
 pub const KBLK_OPS_V0_SIZE: usize = core::mem::offset_of!(KBlkOps, rw_pages);
 
@@ -51,6 +53,8 @@ pub struct KBlkOps {
     pub wait_ns: Option<KBlkWaitNs>,
     /// Added after `wait_ns`: present only when `size` covers it.
     pub rw_pages: Option<KBlkPages>,
+    /// Added after `rw_pages`, same rule.
+    pub discard: Option<KBlkDiscard>,
 }
 
 pub mod sys_blk {

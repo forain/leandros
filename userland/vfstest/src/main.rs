@@ -19,6 +19,7 @@
 extern crate leandros_libc;
 use leandros_libc::*;
 mod chrootsb;
+mod discard;
 use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
@@ -886,8 +887,8 @@ unsafe fn test_proc_diskstats() -> bool {
     let a_cols = diskstats_cols();
     // Counter columns (0-based after the name): 0 reads, 3 read ms, 4 writes, 7 write ms,
     // 9 io ms, 15 flushes. Since boot there were reads, writes, flushes and time; none went
-    // backwards across the write+sync. Discards (11..14) stay 0: the block layer has no
-    // discard path, and merges (1, 5) stay 0: it never merges.
+    // backwards across the write+sync. Discards (11..14) are the business of `vfstest
+    // discard`; read merges (1) stay 0: the layer never merges reads.
     for c in [0usize, 4, 15] { if a_cols[c] == 0 { ok = false; } }
     if a_cols[3] == 0 && a_cols[7] == 0 { ok = false; }
     if a_cols[9] == 0 { ok = false; }
@@ -1172,6 +1173,7 @@ unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
     if argc >= 3 && *(*argv.add(1)) == b'c' && *(*argv.add(1)).add(8) == b'-' { return chrootsb::exe_mode((*(*argv.add(2)) - b'0') as i32); }
     if argc >= 2 && *(*argv.add(1)) == b'c' { return chrootsb::run(); }
+    if argc >= 4 && *(*argv.add(1)) == b'd' { return discard::run(*argv.add(2), *(*argv.add(3)) == b'y'); }
     let mut failures = 0;
     init_knobs(envp);
     if KNOB_ONLY_LEN != 0 {

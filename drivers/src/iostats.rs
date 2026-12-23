@@ -9,8 +9,8 @@
 //! Linux `update_io_ticks`/`part_stat_*` do. Completed counts are incremented
 //! on success only; time and in-flight cover failed requests as well.
 //!
-//! The block layer merges adjacent writes ([`IoStats::account_merges`]) but has no
-//! discard path, so the discard fields stay 0 (correct, not unimplemented).
+//! The block layer merges adjacent writes ([`IoStats::account_merges`]). Discards are counted
+//! apart ([`IoStats::discards`]); their time is part of `io_ticks` like that of any request.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,11 +35,15 @@ const WTNS: usize = 10;
 const LAST: usize = 11;
 /// Writes absorbed into another request by the block-layer batch (not in `get`).
 const MERGES: usize = 12;
-const FIELDS: usize = 13;
+/// Discards: requests, sectors, ns (not in `get`).
+const DIOS: usize = 13;
+const DSEC: usize = 14;
+const DNS: usize = 15;
+const FIELDS: usize = 16;
 
 /// Kind of request for [`IoStats::end`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Read, Write, Flush }
+pub enum Kind { Read, Write, Flush, Discard }
 
 pub struct IoStats<const N: usize>([[AtomicU64; FIELDS]; N]);
 
@@ -98,6 +102,11 @@ impl<const N: usize> IoStats<N> {
                 s[FIOS].fetch_add(1, Ordering::Relaxed);
                 s[FNS].fetch_add(dt, Ordering::Relaxed);
             }
+            Kind::Discard => {
+                s[DIOS].fetch_add(1, Ordering::Relaxed);
+                s[DSEC].fetch_add((bytes / 512) as u64, Ordering::Relaxed);
+                s[DNS].fetch_add(dt, Ordering::Relaxed);
+            }
         }
     }
 
@@ -109,6 +118,12 @@ impl<const N: usize> IoStats<N> {
     /// Writes merged into other requests on `dev_idx` (the diskstats write-merges column).
     pub fn merges(&self, dev_idx: usize) -> u64 {
         self.0.get(dev_idx).map_or(0, |s| s[MERGES].load(Ordering::Relaxed))
+    }
+
+    /// `[discard ios, sectors, ms]` of `dev_idx`.
+    pub fn discards(&self, dev_idx: usize) -> [u64; 3] {
+        self.0.get(dev_idx).map_or([0; 3], |s| [s[DIOS].load(Ordering::Relaxed), s[DSEC].load(Ordering::Relaxed),
+            s[DNS].load(Ordering::Relaxed) / 1_000_000])
     }
 
     /// Time `f` as one request of `kind`; `f` returns success.
