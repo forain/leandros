@@ -122,15 +122,21 @@ fn join(root: &[u8], rem: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The mount on mount `id` that the path `rem` enters first. A mount point further down in the same mount is covered by it:
+/// had it been made later, it would be on the mount that is entered.
+fn next_mount<'a>(t: &'a [Mnt], id: u32, rem: &[u8]) -> Option<(usize, &'a Mnt)> {
+    t.iter().enumerate()
+        .filter(|(_, m)| m.parent == id && &*m.mp != b"/" && under(rem, &m.mp))
+        .min_by_key(|(_, m)| (m.mp.len(), core::cmp::Reverse(m.id)))
+}
+
 fn walk(t: &[Mnt], path: &[u8]) -> Option<Xlat> {
     let mut cur = top_of(t, root_idx(t)?);
     let mut rem: &[u8] = path;
     let mut consumed = 0usize;
     for _ in 0..256 {
         let id = t[cur].id;
-        let best = t.iter().enumerate()
-            .filter(|(_, m)| m.parent == id && &*m.mp != b"/" && under(rem, &m.mp))
-            .max_by_key(|(_, m)| (m.mp.len(), m.id));
+        let best = next_mount(t, id, rem);
         match best {
             Some((i, m)) => { consumed += m.mp.len(); rem = &rem[m.mp.len()..]; cur = top_of(t, i); }
             None => break,
@@ -485,9 +491,7 @@ fn walk_idx(t: &[Mnt], path: &[u8]) -> Option<(usize, usize)> {
     for _ in 0..256 {
         let id = t[cur].id;
         let rem = &path[consumed..];
-        let best = t.iter().enumerate()
-            .filter(|(_, m)| m.parent == id && &*m.mp != b"/" && under(rem, &m.mp))
-            .max_by_key(|(_, m)| (m.mp.len(), m.id));
+        let best = next_mount(t, id, rem);
         match best {
             Some((i, m)) => { consumed += m.mp.len(); cur = top_of(t, i); }
             None => break,
@@ -1349,6 +1353,10 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
     out.push(("overmount_hides_children", chk(b"/a/f", b"/over/f")));
     with_ns(ns, |n| n.mnts.push(mk(6, 5, b"/", b"/over2", 0)));
     out.push(("overmount_stacked_on_root", chk(b"/a/x", b"/over2/x")));
+    // a mount above an older mount point covers it, for the walk and for what works on the mount itself
+    with_ns(ns, |n| { n.mnts.push(mk(7, 1, b"/c/d", b"/old", 0)); n.mnts.push(mk(8, 1, b"/c", b"/new", 0)); });
+    out.push(("covered_mount_point", chk(b"/c/d/x", b"/new/d/x")
+        && with_ns(ns, |n| walk_idx(&n.mnts, b"/c/d").map(|(i, l)| (n.mnts[i].id, l)) == Some((8, 2))).unwrap_or(false)));
     // copy keeps shape, new ids, sb refs
     let dst: NsId = 0xFFF1;
     let before = sb_refs(sb1);
