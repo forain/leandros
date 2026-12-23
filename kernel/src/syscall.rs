@@ -11916,7 +11916,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
         cur = base.clone();
     }
     push_path(&mut todo, raw);
-    let mut hops = 0u32;
+    let (mut hops, mut swapped) = (0u32, 0u32);
 
     while let Some(comp) = todo.pop() {
         if comp == b"." { continue; }
@@ -11956,7 +11956,11 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
-            let mut target = ns_readlink(&next, true)?;
+            let mut target = match ns_readlink(&next, true) {
+                // Another file has the name by now.
+                Err(-22 | -2) if swapped < 100 => { swapped += 1; todo.push(comp); continue; }
+                r => r?,
+            };
             if is_last {
                 let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
                 if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? { todo.push(comp); continue; }

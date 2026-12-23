@@ -1562,8 +1562,22 @@ impl Serve {
     }
 
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
-    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
+    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        let mut left = self.stale_tries();
+        loop {
+            match self.walk_once(host, rel, full, follow, c, cx, chain.as_deref_mut(), canon.as_deref_mut()) {
+                Err(Wr::E(e)) if e == ESTALE && left > 0 => left -= 1,
+                r => return r,
+            }
+        }
+    }
+    /// How often a name is looked up again when its inode was gone at the next step: another file has got the name meanwhile, which
+    /// may happen again and again. (On Linux the walk holds the inode.) A remote file system means something else by ESTALE.
+    fn stale_tries(&self) -> u32 { if crate::fast::remote(self.port.load(Relaxed)) { 0 } else { 100 } }
+
+    fn walk_once(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
+                 mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         if chain.is_none() {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
             if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
@@ -2619,24 +2633,28 @@ impl Serve {
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
     fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
-        let ino = node.ino;
-        let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
+        let mut ino = node.ino;
+        let mut r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
         let rep = |r: i64| { let mut m = reply(r); if r <= -DEVNODE_BASE && r > -FIFO_BASE { lc.node.get().put(&mut m); } m };
-        if r != ESTALE.neg() { return rep(r); }
         // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
-        // stale cached view and look the name up once more (Linux LOOKUP_REVAL).
-        self.drop_inode(ino);
-        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
-        let cred = lc.cred();
-        let mut fresh: Vec<u8> = Vec::new();
-        let walked = self.walk_open(host, full, follow, flags, cred, lc.cx(), want_canon.then_some(&mut fresh));
-        match walked {
-            Ok(n) => rep(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
-            // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
-            Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
-                self.open_create(host, msg, full, cred, lc.cx(), budget),
-            Err(r) => self.wr(host, r),
+        // stale cached view and look the name up again (Linux LOOKUP_REVAL).
+        let mut left = self.stale_tries().max(1);
+        while r == ESTALE.neg() && left > 0 {
+            left -= 1;
+            self.drop_inode(ino);
+            let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+            let cred = lc.cred();
+            let mut fresh: Vec<u8> = Vec::new();
+            let walked = self.walk_open(host, full, follow, flags, cred, lc.cx(), want_canon.then_some(&mut fresh));
+            match walked {
+                Ok(n) => { ino = n.ino; r = self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh); }
+                // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
+                Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
+                    return self.open_create(host, msg, full, cred, lc.cx(), budget),
+                Err(r) => return self.wr(host, r),
+            }
         }
+        rep(r)
     }
 
     fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
