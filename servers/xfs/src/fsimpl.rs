@@ -175,7 +175,7 @@ impl fscore::InodeOps for XfsFs {
         let at = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32);
         let chown = sa.mask & (sa::UID | sa::GID) != 0;
         // The bits that a call drops come from the file's present mode, not from the one the caller saw.
-        let drops = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && sa.mask == sa::MODE;
+        let drops = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && sa.mask & !sa::IF_SAME == sa::MODE;
         let a = xfs_log::ops_ns::SetAttr {
             mode: (sa.mask & sa::MODE != 0 && !drops && !chown).then_some((sa.mode & 0o7777) as u16),
             uid: (sa.mask & sa::UID != 0).then_some(sa.uid),
@@ -190,6 +190,10 @@ impl fscore::InodeOps for XfsFs {
             // The change can be several transactions (capability, ACL, inode). Whatever happened, the snapshot readers see goes
             // before the mutex does: after an error too, because an earlier step may be committed.
             let r = (|| {
+                if sa.mask & sa::IF_SAME != 0 {
+                    let d = Inode::from_view(&xl.sb, ino.0, xl.inode_view(ino.0)?).map_err(LogError::from)?.d;
+                    if !sa.same(d.uid, d.gid, d.mode as u32) { return Err(LogError::Busy); }
+                }
                 if chown {
                     // a changed owner removes the file capabilities (Linux does it in the same operation)
                     match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
