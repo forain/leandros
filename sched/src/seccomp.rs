@@ -54,6 +54,14 @@ impl FilterNode {
     }
 }
 
+/// A chain can have thousands of nodes: they go in a loop, not each from within the drop of the one before it.
+impl Drop for FilterNode {
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        while let Some(mut n) = next.and_then(Arc::into_inner) { next = n.prev.take(); }
+    }
+}
+
 static STRICT_SENTINEL: u8 = 0;
 fn strict_ptr() -> *mut FilterNode { &STRICT_SENTINEL as *const u8 as *mut FilterNode }
 
