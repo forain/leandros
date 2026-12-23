@@ -1486,12 +1486,29 @@ def _connect_with_retry(sock_path, retries=40, delay=0.15):
     return None
 
 
-def _read_serial_until(sentinel, timeout=120, at_prompt=False):
+class _Progress:
+    """Is a boot still getting on? Counts lines never seen before, numbers left out: a hung kernel goes on printing its
+    counters and watchdog lines, but nothing new."""
+
+    def __init__(self, now):
+        self.seen, self.rest, self.last = set(), b"", now
+
+    def feed(self, chunk, now):
+        *lines, self.rest = (self.rest + chunk).split(b"\n")
+        new = {re.sub(rb"0x[0-9a-fA-F]+|[0-9]+", b"#", l.strip()) for l in lines} - self.seen
+        if new:
+            self.seen |= new
+            self.last = now
+
+
+def _read_serial_until(sentinel, timeout=120, at_prompt=False, limit=0, quiet=30):
     """
     Connect to serial socket and read until any sentinel appears or timeout.
     `sentinel` is a str/bytes or a list of them. With `at_prompt`, a shell
-    prompt ending the stream also ends the read. Returns accumulated text,
-    or None on failure.
+    prompt ending the stream also ends the read. With `limit`, the read goes
+    on after `timeout` for as long as something new was printed in the last
+    `quiet` seconds, up to `limit` seconds. Returns accumulated text, or None
+    on failure.
     """
     if not isinstance(sentinel, (list, tuple)):
         sentinel = [sentinel]
@@ -1503,10 +1520,11 @@ def _read_serial_until(sentinel, timeout=120, at_prompt=False):
     s.setblocking(False)
     buf = b""
     lf  = open(SERIAL_LOG, "ab")
-    deadline = time.time() + timeout
+    start = time.time()
+    progress = _Progress(start)
 
     try:
-        while time.time() < deadline:
+        while (now := time.time()) < start + timeout or now < min(start + limit, progress.last + quiet):
             ready = select.select([s], [], [], 0.5)[0]
             if ready:
                 try:
@@ -1515,6 +1533,7 @@ def _read_serial_until(sentinel, timeout=120, at_prompt=False):
                         print("serial EOF (QEMU closed the socket)", file=sys.stderr)
                         break
                     buf += chunk
+                    progress.feed(chunk, time.time())
                     lf.write(chunk)
                     lf.flush()
                     if any(sb in buf for sb in sentinels):
@@ -1661,11 +1680,12 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
     _release_vnc_pick(wait_bind="-vnc" in qemu_cmd)
     # Only now is it true that a guest actually started.
     print(f"QEMU started (PID {proc.pid}, arch={arch}{', venus' if venus else ''})")
-    print("Serial socket up. Waiting for login/shell prompt (up to 120s)...")
+    print("Serial socket up. Waiting for login/shell prompt (120 s; on a busy host up to 280 s while the boot gets on)...")
     # "> " used to be a sentinel here; it matched the boot log's own
     # "[INPUT] -> keyboard (event0)" and declared the guest ready ~40 s into a
     # boot that had not yet mounted its root. Only a real prompt counts now.
-    text = _read_serial_until(["login: "], timeout=120, at_prompt=True)
+    # limit: the callers give a start 300 s or more.
+    text = _read_serial_until(["login: "], timeout=120, at_prompt=True, limit=280)
     if text is None:
         # The serial client may have attached after the prompt went by (the
         # socket chardev drops unread output); QEMU's own logfile has it all.
