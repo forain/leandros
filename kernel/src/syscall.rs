@@ -13138,7 +13138,7 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     if !memfs_server::is_mounted(t) { return None; }
     let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
     if r == 0 {
-        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        vfs::inotify_unmounted(target_str.as_bytes());
         if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
     }
     Some(r)
@@ -13151,7 +13151,6 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
     let r = fuse_server::unmount(target_str, umount_flags & 1 != 0, umount_flags & 2 != 0, &crate::fstype::spawn_unmount);
-    if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
 }
@@ -13190,7 +13189,6 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
             && crate::fsdetach::detach_f2fs(target_str, port) {
-            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
             return Some(0);

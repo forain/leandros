@@ -684,7 +684,6 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         // Path and /proc/mounts gone, but the fast-path table keeps serving open files and mappings until the final teardown.
         vfs_server::unregister_mount_keep_fast(target, port);
         crate::fsdetach::start_reaper();
-        vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
         reap_detached(); // the last file may have closed in the meantime
         kmod_fs::adapter::reap_deferred();
@@ -704,7 +703,6 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
                     m
                 };
                 vfs_server::unregister_mount_keep_fast(target, port);
-                vfs::set_mount_noexec(target.trim_end_matches('/'), false);
                 if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
                 let m2 = m.clone();
                 let rest = move || { serve_unmount_rest(&m2, None); drop(m2); kmod_fs::adapter::reap_deferred(); };
@@ -719,7 +717,6 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         }
     }
     if serve_unmount(target, port) {
-        vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
         kmod_fs::adapter::reap_deferred(); // a module callback may have held the last reference (U7)
         Some(0)

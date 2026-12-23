@@ -3918,8 +3918,12 @@ pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
     let port = reg().by_prefix(prefix.as_bytes())?.port;
     MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
 }
-/// The registered mount at exactly `prefix` (one of them, when several stand there).
-pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).copied() }
+/// The entry of the mount on top at `prefix`: the newest one.
+fn top_entry<'a>(m: &'a mut [MountEntry], prefix: &str) -> Option<&'a mut MountEntry> {
+    m.iter_mut().filter(|e| e.in_use && e.prefix == prefix).max_by_key(|e| e.mnt_id)
+}
+/// The registered mount at exactly `prefix` (the newest, when several stand there).
+pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { top_entry(&mut MOUNTS.lock(), prefix).copied() }
 
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
 pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
@@ -3934,6 +3938,7 @@ fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
     if !reg().remove(prefix.as_bytes(), port) { return false; }
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.port == port && e.prefix == prefix) { *slot = MountEntry::empty(); }
+    recount_noexec(&m);
     fuse_pc_clear();
     while m.last().map_or(false, |e| !e.in_use && e.port != SLOT_RESERVED) { m.pop(); }
     recount_tmp_nested(&*m);
@@ -3985,7 +3990,7 @@ fn mounted_inside_tmpfs(path: &[u8]) -> bool {
 pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
     let e = {
         let mut m = MOUNTS.lock();
-        let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) else { return false };
+        let Some(e) = top_entry(&mut m, prefix) else { return false };
         e.nosuid = nosuid;
         *e
     };
@@ -4033,7 +4038,7 @@ fn mount_flags(m: &MountEntry) -> u8 {
 
 /// Set or clear MS_NODEV on the mount at exactly `prefix`: its device nodes cannot be opened (EACCES).
 pub fn set_mount_nodev(prefix: &str, on: bool) {
-    let port = MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).map(|e| e.port);
+    let port = top_entry(&mut MOUNTS.lock(), prefix).map(|e| e.port);
     if let Some(sv) = port.and_then(fscore::serve::get) { sv.nodev.store(on, atomic::Ordering::Relaxed); }
 }
 
@@ -4043,7 +4048,7 @@ fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
     m.iter().filter(|e| e.in_use && {
         let pb = e.prefix.as_bytes();
         path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
-    }).max_by_key(|e| e.prefix.len()).copied()
+    }).max_by_key(|e| (e.prefix.len(), e.mnt_id)).copied()
 }
 
 /// Does backing path `path` live on a mount with MS_NOSUID? The mount is the
@@ -4095,10 +4100,10 @@ static ANY_NOEXEC: atomic::AtomicBool = atomic::AtomicBool::new(false);
 /// Record / clear MS_NOEXEC for the mount at exactly `prefix`. (An umount drops the flag with the entry.)
 pub fn set_mount_noexec(prefix: &str, on: bool) {
     let mut m = MOUNTS.lock();
-    if let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) { e.noexec = on; }
-    let any = m.iter().any(|e| e.in_use && e.noexec);
-    ANY_NOEXEC.store(any, atomic::Ordering::Release);
+    if let Some(e) = top_entry(&mut m, prefix) { e.noexec = on; }
+    recount_noexec(&m);
 }
+fn recount_noexec(m: &[MountEntry]) { ANY_NOEXEC.store(m.iter().any(|e| e.in_use && e.noexec), atomic::Ordering::Release); }
 
 /// ST_* flags statfs reports for a tmpfs path (ST_NOSUID=2, ST_NODEV=4,
 /// ST_NOEXEC=8 coincide with the MS_* bits).
