@@ -44,6 +44,8 @@
 //!                    nothing stays behind, and the next one works
 //!   splicewait       splice and tee wait on a pipe whose ends are closed meanwhile: the call ends, and a pipe made right
 //!                    after that is not touched
+//!   lockwait         a thread waits in fcntl(F_SETLKW), F_OFD_SETLKW or flock: a signal ends the wait (EINTR, or it goes on with
+//!                    SA_RESTART), so does SIGKILL; when the descriptor is closed meanwhile, no lock stays behind
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -62,6 +64,7 @@
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
 mod dup;
+mod lock;
 mod map;
 mod mode;
 mod seal;
@@ -1327,7 +1330,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 37] = ["splicewait", "bufgone", "openmode", "kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 38] = ["lockwait", "splicewait", "bufgone", "openmode", "kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1390,6 +1393,7 @@ fn main() {
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "openmode" => if !procs { mode::modes(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
+                            "lockwait" => if !procs { lock::waits(&mut o, d); },
                             "kstore" => if !procs { seal::stores(&mut o); },
                             "sealwrite" => if !procs { seal::seals(&mut o); },
                             "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },

@@ -2076,6 +2076,12 @@ impl FileRef {
         if desc { ofd::get(e.ofd); }
         FileRef { e: Some(e), held: true, desc, pin: ofd::pos_pin(e.ofd) }
     }
+    /// [`FileRef::new`] for a call on the file's locks: it keeps the description too, which owns the F_OFD_* ones.
+    fn for_lock(e: FdEntry, multi: bool) -> FileRef {
+        let mut r = FileRef::new(e, multi);
+        if r.held && !r.desc { ofd::get(e.ofd); r.desc = true; }
+        r
+    }
     /// The call has its own reference: the descriptor number means nothing any more.
     #[inline]
     pub fn is_held(&self) -> bool { self.held }
@@ -13281,13 +13287,17 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             if fscore::fast::remote(port) && mount_fdref_many(port, file_id) {
                 flushed = fscore::serve::get(port).map_or(0, |sv| sv.flush_fid(file_id as u64));
             }
+            // The process's locks go while the open-file slot is still this file's.
+            release_locks(LockKey::Mount(port, file_id), pid);
             still_referenced = mount_fdref_dec(port, file_id);
         }
-        _ => tmp_fdref_dec(&kind),
+        _ => {
+            if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
+            tmp_fdref_dec(&kind);
+        }
     }
     // Last reference anywhere → the epoll layer drops its registrations on it.
     ofd::put(closed_ofd);
-    if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
 
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
@@ -13851,9 +13861,9 @@ pub fn rekey_table(from: u32, to: u32) {
 fn retire_replaced_fd(d: Displaced, pid: u32) {
     if d.close_handle(pid) { return; }
     let (old, old_ofd) = (d.kind, d.ofd);
+    if let Some(key) = lock_key_of(&old) { release_locks(key, pid); } // while the open-file slot is still this file's
     let last = fdref_release(&old);
     ofd::put(old_ofd);
-    if let Some(key) = lock_key_of(&old) { release_locks(key, pid); }
     match old {
         VnodeKind::MountedFile { port, file_id } => {
             if last && fscore::serve::with_direct(port, |sv| sv.close_direct(file_id as u64)).is_none() {
@@ -14209,17 +14219,33 @@ fn release_locks(slot: LockKey, pid: u32) {
 
 /// Park a lock waiter: `try_grant` runs once before parking and once after
 /// the park is published, so a release between the two cannot be missed
-/// (the release wakes the published park). `Some` is the grant's reply. A
-/// signal ends the wait with -ERESTARTSYS, as on Linux.
+/// (the release wakes the published park). `Some` is the grant's reply. A signal, or the stop or end of the process, ends
+/// the wait: the caller may hold a reference to the file, which a group kill waits for.
 fn lock_wait(key: LockKey, mut try_grant: impl FnMut() -> Option<Message>) -> Message {
     loop {
         if let Some(m) = try_grant() { return m; }
         sched::block_on_poll_prepare_tag(sched::monotonic_ns() + LOCK_WAIT_BACKSTOP_NS,
                                          &sched::PollTag::keyed(&[lock_wake_key(key)], 0));
         if let Some(m) = try_grant() { sched::block_on_poll_cancel(); return m; }
-        if sched::has_deliverable_signal() { sched::block_on_poll_cancel(); return err_reply(-512); }
+        if sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending() {
+            sched::block_on_poll_cancel();
+            return err_reply(-512); // ERESTARTSYS: EINTR, or once more after an SA_RESTART handler
+        }
         sched::block_on_poll_commit();
     }
+}
+
+/// A lock of the process was granted on `r`, looked up as `fd`. If another thread has closed `fd` meanwhile, that close
+/// released the process's locks before this one was there: release them again (Linux `fcntl_setlk`). True: it was closed.
+fn lock_after_close(pid: u32, fd: usize, r: &FileRef, slot: LockKey) -> bool {
+    if !r.is_held() { return false; }
+    let ofd = r.e.map_or(0, |e| e.ofd);
+    let open = {
+        let mut tbls = TblSlot::new();
+        find_tbl(pid, &mut tbls).map_or(false, |t| t.fds.used(fd) && t.fds[fd].ofd == ofd)
+    };
+    if !open { release_locks(slot, pid); }
+    !open
 }
 
 /// Resolve an `l_whence`/`l_start`/`l_len` triple (from `struct flock`) into an
@@ -14280,7 +14306,9 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize) -> Message {
+/// `r`: the file `fd` named at the lookup.
+fn handle_fcntl_lock(pid: u32, fd: usize, r: &FileRef, cmd: usize, arg: usize) -> Message {
+    let Some(FdEntry { kind, ofd, .. }) = r.e else { return err_reply(-9) };
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
     const F_OFD_GETLK: usize = 36;
@@ -14339,9 +14367,10 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
         if cleared { locks_released(key); }
         Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
     };
-    if cmd == F_SETLK { return try_grant().unwrap_or_else(|| err_reply(-11)); } // EAGAIN
     // F_SETLKW: parked on the domain's lock tag, woken by every release.
-    lock_wait(key, try_grant)
+    let m = if cmd == F_SETLK { try_grant().unwrap_or_else(|| err_reply(-11)) } else { lock_wait(key, try_grant) }; // EAGAIN
+    if !is_ofd && reply_val(&m) == 0 && lock_after_close(pid, fd, r, slot) { return err_reply(-9); }
+    m
 }
 
 fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
@@ -14354,6 +14383,7 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
     let kind = tbl.fds[fd].kind;
+    let r = FileRef::for_lock(tbl.fds[fd], tbl.multi);
     drop(tbls);
     let pid = sched::tgid_of(pid);
     let (key, slot) = match lock_domain_of(&kind) { Some(k) => k, None => return err_reply(-22) };
@@ -14377,9 +14407,10 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
         if cleared { locks_released(key); }
         Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
     };
-    if nonblock { return try_grant().unwrap_or_else(|| err_reply(-11)); } // EWOULDBLOCK
     // Parked on the domain's lock tag, woken by every release (see F_SETLKW).
-    lock_wait(key, try_grant)
+    let m = if nonblock { try_grant().unwrap_or_else(|| err_reply(-11)) } else { lock_wait(key, try_grant) }; // EWOULDBLOCK
+    if reply_val(&m) == 0 { lock_after_close(pid, fd, &r, slot); }
+    m
 }
 
 fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
@@ -14468,10 +14499,9 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             ok_reply()
         }
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK..=F_OFD_SETLKW => {
-            let kind = tbl.fds[fd].kind;
-            let ofd = tbl.fds[fd].ofd;
+            let r = FileRef::for_lock(tbl.fds[fd], tbl.multi);
             drop(tbls);
-            handle_fcntl_lock(pid, kind, ofd, cmd, arg)
+            handle_fcntl_lock(pid, fd, &r, cmd, arg)
         }
         // Pipe capacity is fixed at PIPE_RING_SIZE. Report it honestly rather
         // than accepting a larger request we cannot satisfy: brush sizes a pipe
