@@ -11931,23 +11931,35 @@ const MS_NOSUID_BIT: usize = 2;
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst)
+    // A type that can write is asked to when this mount wants it and the administrator allowed it; get_tree sees `ctx.rdonly`.
+    let rw = fst.flags().has(fscore::FsTypeFlags::RW) && fs_rw_allowed(c.fstype);
+    let tree: RwTree<'_> = &|_, x| fst.get_tree(x);
+    mount_fstype(c, &ty, &*fst, rw.then_some(tree))
+}
+
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+fn fs_rw_allowed(fstype: &str) -> bool {
+    let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
+    crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
-/// the module path (device resolved from the source, read-only only, device fenced).
+/// the module path (device resolved from the source, read-only only, device fenced). With `fat.rw=1` on the kernel command line
+/// a read-write request is served too; the file system then owns the device's write fence.
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fs_rw_allowed("vfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fs_rw_allowed("exfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
+/// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
+type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
 
-fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
+fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType, rw: Option<RwTree<'_>>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
@@ -11957,7 +11969,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         (None, c.flags & 1 != 0, mount_point_static(c.target_str))
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
-    if ro_only && !read_only { return -30; } // EROFS
+    let rw = rw.filter(|_| !read_only).zip(dev);
+    if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
     let mut ctx = fscore::FsContext::new(c.fstype);
     ctx.source = Some(alloc::string::String::from(c.source));
     ctx.rdonly = read_only;
@@ -11969,8 +11982,12 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
-    match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
-                                     |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
+    let r = match rw {
+        Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, false, false,
+            |_port| tree(d, &ctx).map(|fs| crate::fstype::ServeBuilt { fs, ro: None, fence: Some(false) }).map_err(|e| -e.0)),
+        None => crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
+    };
+    match r {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
         Err(e) => e as isize,
     }

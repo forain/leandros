@@ -99,7 +99,7 @@ drv-hdmi-audio = ["drivers/hdmi-audio"]
 # Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead (mod-xfs-fs).
 drv-xfs-fs = ["dep:xfs-server"]
 mod-xfs-fs = []
-# FAT12/16/32 (vfat) and exFAT, read-only (lane fatread). CONFIG_FAT_FS=y; =m builds modules/fat instead (mod-fat-fs).
+# FAT12/16/32 (vfat) and exFAT; read-write with fat.rw=1. CONFIG_FAT_FS=y; =m builds modules/fat instead (mod-fat-fs).
 drv-fat-fs = ["dep:fat-server"]
 mod-fat-fs = []
 # FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.

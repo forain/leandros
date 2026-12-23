@@ -10,6 +10,15 @@ pub trait BlockDev {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()>;
 }
 
+/// A device that can be written (read-write mounts, `rw.rs`). `&self`: an implementation that needs state locks it itself.
+pub trait BlockDevMut: BlockDev {
+    /// Write `buf` at byte offset `off`; both are multiples of the volume's sector size. When it returns the data may
+    /// still sit in the device's volatile cache.
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<()>;
+    /// Everything written before this call is on stable storage when it returns.
+    fn flush(&self) -> Result<()>;
+}
+
 impl BlockDev for [u8] {
     fn len_bytes(&self) -> u64 {
         self.len() as u64

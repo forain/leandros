@@ -537,8 +537,8 @@ impl AddressSpaceOps for ModFs {
     fn invalidate(&self, ino: Ino, off: u64, len: u64) { if let Some(f) = self.ops.invalidate { f(self.sb, ino.0, off, len) } }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         let f = self.ops.writepages.ok_or(EOPNOTSUPP)?;
-        let v: Vec<KDirtyPage> = pages.iter().map(|p| KDirtyPage { pgoff: p.pgoff, frame_va: p.frame_va, len: p.len, _pad: 0 }).collect();
-        match f(self.sb, ino.0, v.as_ptr(), v.len()) { 0 => Ok(()), r => Err(e(r)) }
+        // One layout (asserted beside `KDirtyPage`).
+        match f(self.sb, ino.0, pages.as_ptr() as *const KDirtyPage, pages.len()) { 0 => Ok(()), r => Err(e(r)) }
     }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;

@@ -64,7 +64,7 @@ pub extern "C" fn kapi_dma_sync(va: usize, len: usize, dir: u32) {
 #[no_mangle]
 pub extern "C" fn kapi_dma_coherent() -> bool { mm::dma_cache::coherent() }
 
-/// Sleeping mutex. The handle is permanent. 0 on failure.
+/// Sleeping mutex. The handle lives until `kapi_mutex_free`. 0 on failure.
 #[no_mangle]
 pub extern "C" fn kapi_mutex_new(_name: *const u8, _len: usize) -> usize {
     Box::into_raw(Box::new(sched::ksync::KRawMutex::new())) as usize
@@ -74,6 +74,9 @@ pub extern "C" fn kapi_mutex_lock(h: usize) { if h != 0 { unsafe { (*(h as *cons
 #[no_mangle]
 pub extern "C" fn kapi_mutex_unlock(h: usize) { if h != 0 { unsafe { (*(h as *const sched::ksync::KRawMutex)).unlock() } } }
 
+/// Free a mutex that nobody holds or waits for.
+#[no_mangle]
+pub extern "C" fn kapi_mutex_free(h: usize) { if h != 0 { drop(unsafe { Box::from_raw(h as *mut sched::ksync::KRawMutex) }) } }
 #[no_mangle]
 pub extern "C" fn kapi_mutex_trylock(h: usize) -> bool { h != 0 && unsafe { (*(h as *const sched::ksync::KRawMutex)).try_lock() } }
 

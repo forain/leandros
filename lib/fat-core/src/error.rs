@@ -33,6 +33,24 @@ pub enum Error {
     OutOfRange,
     /// Lookup found nothing.
     NotFound,
+    /// No free cluster, or no free slot in a directory that cannot grow.
+    NoSpace,
+    /// The name exists already.
+    Exists,
+    /// The directory still has entries.
+    NotEmpty,
+    IsDir,
+    NotDir,
+    /// The format cannot store this name.
+    BadName,
+    NameTooLong,
+    /// The size is above what the format can store.
+    FileTooBig,
+    /// The volume cannot be changed (any more): a failed metadata write, or damage found while freeing.
+    ReadOnly,
+    /// Internal: the operation depends on changes that must reach the device first. The writer commits and runs it again;
+    /// callers never see it.
+    NeedCommit,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 

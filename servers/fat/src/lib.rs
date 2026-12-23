@@ -1,12 +1,12 @@
-//! FAT12/16/32 (`vfat`) and exFAT file system server, read-only (lane fatread, design orch/designs/fatfs.md lanes 2 and 3).
+//! FAT12/16/32 (`vfat`) and exFAT file system server (design orch/designs/fatfs.md).
 //!
-//! The on-disk parsing is `fat-core` (both formats behind one `Fs` trait). This crate adds the `fscore` traits
-//! ([`fsimpl`]), a sector cache for the library's tiny reads ([`blk`]), the Linux mount options ([`opts`]) and the two
-//! file system types `vfat` and `exfat` ([`FatType`]). The kernel owns the mount, the page cache, the dcache and the
-//! fast path; the type is `RDONLY_ONLY`, so a read-write mount request is refused with EROFS (mount(8) then falls back
-//! to read-only) and the block layer fences the device against every other writer while it is mounted. There is no
-//! write, flush or discard call in this crate (`kenv.rs` has none): nothing is ever written to the device, not even the
-//! dirty flag.
+//! The on-disk formats are `fat-core`. This crate adds the `fscore` traits ([`fsimpl`] for a read-only mount), a sector cache
+//! for the library's tiny reads ([`blk`]), the Linux mount options ([`opts`]) and the two file system types `vfat` and `exfat`
+//! ([`FatType`]). The kernel owns the mount, the page cache, the dcache and the fast path.
+//!
+//! A read-only mount never writes the device, not even the dirty flag, and the block layer fences it against every other writer.
+//! A read-write mount ([`get_tree_rw`], `rwfs.rs`) is off unless the kernel command line says `fat.rw=1`; else the request gets
+//! EROFS, on which mount(8) falls back to read-only. The kernel decides that, for the built-in server and for `modules/fat`.
 //!
 //! Images and sticks are untrusted: every error is a value (EIO, EINVAL), no allocation is sized by an on-disk field
 //! without a cap, and the library never panics on any image.
@@ -18,6 +18,8 @@ mod blk;
 mod fsimpl;
 mod kenv;
 mod opts;
+mod rwfs;
+pub use rwfs::get_tree_rw;
 
 use alloc::sync::Arc;
 use fscore::{Errno, Fs, FsContext, FsParam, FsType, FsTypeFlags, ENODEV, ENXIO, R};
@@ -52,14 +54,15 @@ impl FsType for FatType {
         if self.exfat { "exfat" } else { "vfat" }
     }
     fn flags(&self) -> FsTypeFlags {
-        FsTypeFlags(FsTypeFlags::RDONLY_ONLY | FsTypeFlags::REQUIRES_DEV)
+        FsTypeFlags(FsTypeFlags::RDONLY_ONLY | FsTypeFlags::REQUIRES_DEV | FsTypeFlags::RW)
     }
     fn params(&self) -> &'static [FsParam] {
         if self.exfat { fscore::mountapi::EXFAT } else { fscore::mountapi::VFAT }
     }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let dev = ctx.dev.ok_or(ENODEV)?;
-        get_tree(dev, ctx, self.exfat)
+        // read-write is asked for only where it is allowed (`FsTypeFlags::RW`)
+        if ctx.rdonly { get_tree(dev, ctx, self.exfat) } else { get_tree_rw(dev, ctx, self.exfat) }
     }
 }
 
