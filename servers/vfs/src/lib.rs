@@ -2729,20 +2729,20 @@ fn proc_pid_fd_number(path: &[u8]) -> Option<(u32, usize)> {
 /// open. Kinds with no such identity to reopen (a file on a mounted
 /// filesystem, a pipe, a device) stay ENOENT as before; a socket alias is
 /// ENXIO, as on Linux.
-fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
-    reopen_fd_kind_of(pid, pid, fd, flags, rm)
+fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
+    reopen_fd_kind_of(pid, pid, fd, flags, rm, wait)
 }
 
 /// As `reopen_fd_kind`, but fd `fd` is looked up in `target`'s table (the
 /// owner's fd table, per process) while `pid` is the opener whose
-/// credentials are checked.
+/// credentials are checked. `wait`: what a blocking open of a FIFO has to wait for.
 /// The mount tag a successful reopen hands to the new descriptor: (mount ns, mount id, mount flags).
 /// Carried per request through `handle_open_m`'s out-parameter; `dispatch_inner` applies it once the fd is installed.
 type ReopenMnt = Option<(u16, u32, u8)>;
 
-fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
+fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
     *rm = None;
-    let r = reopen_fd_kind_of_inner(pid, target, fd, flags);
+    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, wait);
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
         if let (Some((ns, mid)), Some(mfl)) = (fd_mnt(target, fd), fd_mnt_flags(target, fd)) {
@@ -2752,19 +2752,86 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Reop
     r
 }
 
-fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Result<VnodeKind, i32> {
+/// An open file of a mounted filesystem names a FIFO or device node (it was opened with O_PATH): its reply `code` to the
+/// open that is asked for now. `fd` of `target` must still be that file.
+fn reopen_node(pid: u32, target: u32, fd: usize, (port, file_id): (u32, u32), code: i64, flags: u32, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
+    let same = matches!(vfs_get_node_kind(target, fd), Some(VnodeKind::MountedFile { port: p, file_id: f }) if p == port && f == file_id);
+    if code <= -FIFO_BASE {
+        let id = (-code - FIFO_BASE) as u64;
+        if !same { fifo_ack(port, id); return Err(-2); }
+        let mut buf = [0u8; 512];
+        let n = reply_val(&handle_fd_path(target, fd, buf.as_mut_ptr() as usize, buf.len() - 1, None)).clamp(0, 511) as usize;
+        let (k, w) = fifo_open(port, id, flags, &buf[..n])?;
+        *wait = w;
+        return Ok(k);
+    }
+    if !same { return Err(-2); }
+    if node_refused(target, fd, port) { return Err(-13); }
+    let v = (-code - DEVNODE_BASE) as u64;
+    devnode_kind(pid, v >> 32 & 1 != 0, v as u32, flags)
+}
+
+/// Is the device node that `fd` names refused, on the mounted filesystem `port`? As in [`dev_refused`]: an alias or bind mount
+/// decides alone while the node lies in it.
+fn node_refused(pid: u32, fd: usize, port: u32) -> bool {
+    let Some(sv) = fscore::serve::get(port) else { return true };
+    if sv.untrusted.load(atomic::Ordering::Relaxed) { return true; }
+    let own = entry_copy(pid, fd, None).and_then(|e| ofd::mnt_of(e.ofd)).map_or(false, |(ns, mid)| {
+        if ns != u16::MAX || !mnt::ns0::is_gen(mid) { return false; }
+        let mut at = Vec::new();
+        if at.try_reserve_exact(HOST_PATH_MAX).is_err() { return false; }
+        at.resize(HOST_PATH_MAX, 0u8);
+        let n = reply_val(&handle_fd_path(pid, fd, at.as_mut_ptr() as usize, HOST_PATH_MAX, None)).clamp(0, HOST_PATH_MAX as i64) as usize;
+        at.first() == Some(&b'/') && mnt::ns0::holds_landed(mid, b"", &at[..n])
+    });
+    desc_nodev(pid, fd) || !own && sv.nodev.load(atomic::Ordering::Relaxed)
+}
+
+/// Is the mount that `fd` was opened on nodev?
+fn desc_nodev(pid: u32, fd: usize) -> bool {
+    entry_copy(pid, fd, None).map_or(false, |e| match ofd::mnt_of(e.ofd) {
+        Some((ns, mid)) => if ns == u16::MAX { alias::flags_by_id(mid) } else { mnt::flags_opt(ns, mid) }
+            .or_else(|| ofd::mnt_flags_of(e.ofd)).map_or(false, |f| f & mnt::MNT_NODEV != 0),
+        None => false,
+    })
+}
+
+/// Does `fd` name a FIFO, socket or device? Those can be written to on a read-only mount.
+fn fd_is_special(pid: u32, fd: usize) -> bool {
+    let mut st = [0u8; STAT_SIZE];
+    reply_val(&handle_fstat(pid, fd, st.as_mut_ptr() as usize)) == 0
+        && matches!(read_stat_mode(st.as_ptr() as usize) & 0o170000, 0o010000 | 0o020000 | 0o060000 | 0o140000)
+}
+
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
     let kind = match vfs_get_node_kind(target, fd) { Some(k) => k, None => return Err(-2) };
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
     // namespace remount) is EROFS, as for a path open through that mount.
     if matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. })
-        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && fd_mnt_ro(target, fd) { return Err(-30); }
+        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && fd_mnt_ro(target, fd) && !fd_is_special(target, fd) { return Err(-30); }
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             // The target may have closed `fd` since we looked (slot reuse): never truncate another file.
             if !matches!(vfs_get_node_kind(target, fd), Some(VnodeKind::TmpFile { idx: i2, .. }) if i2 == idx) { return Err(-2); }
-            reopen_tmp_idx(pid, idx, flags)
+            let (dev, fifo, serial, path) = {
+                let t = TMP_FILES.lock();
+                let e = &t[idx];
+                let mut p = alloc::vec::Vec::new();
+                if (e.devtype != 0 || e.is_fifo) && p.try_reserve_exact(e.path().len()).is_ok() { p.extend_from_slice(e.path()); }
+                (if e.devtype != 0 { Some((e.devtype == 2, e.rdev)) } else { None }, e.is_fifo, e.serial, p)
+            };
+            // O_PATH only names it.
+            if dev.is_none() && !fifo || flags & O_PATH != 0 { return reopen_tmp_idx(pid, idx, flags); }
+            reopen_tmp_idx(pid, idx, flags & !O_TRUNC)?; // the access check
+            if let Some((blk, rdev)) = dev {
+                if desc_nodev(target, fd) || tmpfs_flags_of(&path) & TMPFS_MS_NODEV != 0 { return Err(-13); }
+                return devnode_kind(pid, blk, rdev, flags);
+            }
+            let (k, w) = fifo_open(TMPFS_SB, serial, flags, &path)?;
+            *wait = w;
+            Ok(k)
         }
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom => Ok(kind),
         // A pipe: a new description on the same pipe, whose end follows the
@@ -2788,6 +2855,8 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
             if let Some(sv) = fscore::serve::get(port) {
                 // O_TRUNC runs only after the check that `fd` still names this file (see below).
                 if let Some(v) = sv.reopen_fid(&FSCORE_HOST, file_id as u64, (flags & !O_TRUNC) as u64, pid) {
+                    // A FIFO or device: the code of a node, not an errno.
+                    if v <= -DEVNODE_BASE { return reopen_node(pid, target, fd, (port, file_id), v, flags, wait); }
                     if v < 0 { return Err(v as i32); }
                     // The target may have closed `fd` (and the slot been reused) while we reopened: the new open must
                     // still be of the file `fd` named when we looked.
@@ -2813,6 +2882,9 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
             proxy.data[8..16].copy_from_slice(&((flags & !(O_CREAT | O_EXCL)) as u64).to_le_bytes());
             let reply = call_port(port, proxy);
             let id = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+            // The name leads to a FIFO or device by now, not to the file `fd` has.
+            if id <= -FIFO_BASE { fifo_ack(port, (-id - FIFO_BASE) as u64); }
+            if id <= -DEVNODE_BASE { return Err(-2); }
             if id < 0 { return Err(id as i32); }
             Ok(VnodeKind::MountedFile { port, file_id: id as u32 })
         }
@@ -4025,7 +4097,9 @@ pub fn set_mount_nodev(prefix: &str, on: bool) {
 /// The mount at exactly `prefix` was set up in another user namespace (see [`MountEntry::untrusted`]): nosuid and nodev
 /// from now on.
 pub fn set_mount_untrusted(prefix: &str) {
-    if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.prefix == prefix) { e.untrusted = true; }
+    let port = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.prefix == prefix).map(|e| { e.untrusted = true; e.port });
+    // For a bind mount of it that is still there when this mount is gone.
+    if let Some(sv) = port.and_then(fscore::serve::get) { sv.untrusted.store(true, atomic::Ordering::Relaxed); }
     set_mount_nosuid(prefix, true);
     set_mount_nodev(prefix, true);
 }
@@ -11301,7 +11375,7 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
 }
 
 /// Is a device node refused that an open of the path at `path_ptr` found, on a volume that is nodev or not (`volume`)? On an
-/// `untrusted` one ([`MountEntry::untrusted`]) always, whatever a bind mount of it says.
+/// `untrusted` one (`Serve::untrusted`) always, whatever a bind mount of it says.
 /// `landed` is the path the node really has. The flags are those of the mount the path lies in: of an alias or bind mount
 /// of the initial namespace alone, until a link has left it, else those of the volume too. A link that leads to another
 /// file system goes on by a path of its own, which is not registered.
@@ -11330,7 +11404,7 @@ fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], ra
         // The volume is being unmounted: nobody knows its flags any more.
         let Some(sv) = fscore::serve::get(port) else { return -13 };
         let volume = sv.nodev.load(atomic::Ordering::Relaxed);
-        let untrusted = MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && e.untrusted);
+        let untrusted = sv.untrusted.load(atomic::Ordering::Relaxed);
         if untrusted || !own_mount(path_ptr) { return if dev_refused(untrusted, volume, path_ptr, raw, raw) { -13 } else { r }; }
         if let Some((code, landed)) = sv.device_at(&FSCORE_HOST, raw, flags as u64, pid) {
             return if dev_refused(untrusted, volume, path_ptr, strip_trailing_slash(raw), &landed) { -13 } else { code };
@@ -11693,7 +11767,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // Firefox makes the read-only half of every shared-memory region
             // this way (a memfd reopened O_RDONLY); with ENOENT it fell back
             // to /dev/shm files whose handles its IPC then lost.
-            match reopen_fd_kind(pid, n, flags, rm) {
+            match reopen_fd_kind(pid, n, flags, rm, &mut fifo_pending) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -11704,7 +11778,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if sched::tgid_of(tpid) != sched::tgid_of(pid) && !proc_environ_allowed(pid, tpid) {
                 return err_reply(-13);
             }
-            match reopen_fd_kind_of(pid, tpid, n, flags, rm) {
+            match reopen_fd_kind_of(pid, tpid, n, flags, rm, &mut fifo_pending) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -18107,20 +18181,23 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
-    if exec_regular_only() { return err_reply(-13); } // kernel exec open: regular files only, no driver open
+    match devnode_kind(pid, is_blk, rdev, flags) {
+        Ok(kind) => install_dev_fd(pid, kind, flags),
+        Err(e) => err_reply(e),
+    }
+}
+
+/// Open the driver of a device node.
+fn devnode_kind(pid: u32, is_blk: bool, rdev: u32, flags: u32) -> Result<VnodeKind, i32> {
+    if exec_regular_only() { return Err(-13); } // kernel exec open: regular files only, no driver open
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
-    let kind = if !is_blk && (136..=143).contains(&major) {
+    if !is_blk && (136..=143).contains(&major) {
         let n = ((major - 136) * 256 + minor) as usize;
-        if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
-        VnodeKind::Pty { pair: n as u16, is_master: false }
-    } else {
-        match cdev::dev_open(pid, is_blk, major, minor, flags, None) {
-            Ok(k) => k,
-            Err(e) => return err_reply(e),
-        }
-    };
-    install_dev_fd(pid, kind, flags)
+        tty_server::pty::slave_open(n)?;
+        return Ok(VnodeKind::Pty { pair: n as u16, is_master: false });
+    }
+    cdev::dev_open(pid, is_blk, major, minor, flags, None)
 }
 
 /// Install a freshly opened device in the caller's fd table (the tail of `handle_open` for
