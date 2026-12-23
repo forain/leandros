@@ -15,6 +15,7 @@ mod nlsock;
 mod nfnl;
 mod iface;
 mod ip6;
+mod raopt;
 mod dhcp6;
 mod dhcp6time;
 mod vifsel;

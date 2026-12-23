@@ -480,6 +480,11 @@ ALONENEW = [
                 "/bin/loshardtest 4",
                 "/bin/memfstest",
                 "/bin/procdirfdtest",
+                "/bin/taskmaxtest devpts",   # suite taskmax has all cases; threads and procs need its 16 GB guest
+                "/bin/taskmaxtest limits",
+                "/bin/taskmaxtest loops",
+                "/bin/taskmaxtest mounts",
+                "/bin/taskmaxtest ptys",
                 "/bin/tcpstream 0",
                 "/bin/tcpstream 4",
                 "/bin/vdectest",
@@ -2140,6 +2145,11 @@ def run_small_split(arch, tag, rest, others, small, cmds):
     return 0 if ok else 1
 
 
+def set_cmdline(img, cmdline):
+    """Write another kernel command line into a boot image (a function of its own: failevidtest has no image)."""
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, cmdline], check=True, stdout=subprocess.DEVNULL)
+
+
 def main(argv, _claimed=False):
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -2352,8 +2362,7 @@ def main(argv, _claimed=False):
         if os.path.exists(img): os.unlink(img)
         if subprocess.run([*imgclone.CPC, src, img]).returncode != 0:
             shutil.copyfile(src, img)
-        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, cmdline],
-                       check=True, stdout=subprocess.DEVNULL)
+        set_cmdline(img, cmdline)
         os.environ["LEANDROS_DISK_IMAGE"] = img
         print(f"runtests: cmdline {cmdline!r}", flush=True)
     print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
