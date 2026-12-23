@@ -409,6 +409,9 @@ pub fn reap(mut free: impl FnMut(NsId)) {
 /// True when a dead mount namespace awaits `reap`.
 pub fn has_zombies() -> bool { ZOMBIES.iter().any(|z| z.load(Relaxed) != 0) }
 
+/// Has the last reference to namespace `id` gone? Its data may stay until `reap`.
+pub fn is_dying(id: NsId) -> bool { REFS.get(id as usize).map_or(true, |r| r.load(Acquire) == DYING) }
+
 /// Number of parked (DYING) mount namespaces.
 pub fn dying_count() -> usize { (1..NS_MAX).filter(|&i| REFS[i].load(Relaxed) == DYING).count() }
 

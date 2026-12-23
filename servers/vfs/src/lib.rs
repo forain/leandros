@@ -6202,10 +6202,10 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     let own = sched::current_mntns();
     let jail = sched::current_root_arc();
     // `floor` is the caller's chroot prefix in namespace space (empty when
-    // not chrooted, and in a foreign tree): an absolute link body re-anchors there and `..` never
+    // not chrooted, and for a path that begins outside it): an absolute link body re-anchors there and `..` never
     // climbs above it (Linux path_walk root semantics).
     let root: &[u8] = match jail.as_deref() { Some(r) if r.len() > 1 => r.strip_suffix(b"/").unwrap_or(r), _ => &[] };
-    let mut floor: &[u8] = if ns == own { root } else { &[] };
+    let mut floor: &[u8] = if ns == own && alias::under(ns_path, if root.is_empty() { b"/" } else { root }) { root } else { &[] };
     let mut todo: Vec<Vec<u8>> = ns_path.split(|&c| c == b'/').filter(|c| !c.is_empty())
         .map(|c| c.to_vec()).collect();
     todo.reverse();
@@ -6214,7 +6214,8 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     while let Some(c) = todo.pop() {
         if c == b"." { continue; }
         if c == b".." {
-            if cur.len() > floor.len() {
+            // (From outside, the way up ends at the caller's root too, when it leads there.)
+            if cur.len() > floor.len() && !(ns == own && cur == root) {
                 if let Some(i) = cur.iter().rposition(|&b| b == b'/') { cur.truncate(i); }
             }
             continue;
@@ -6240,8 +6241,9 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
                         let (p, b, mid) = ns0_place(&p);
                         return Ok(Some((0, p, b, mid)));
                     }
-                    (ns, floor) = (own, root);
+                    ns = own;
                 }
+                floor = root;
                 cur.clear();
                 cur.extend_from_slice(floor);
             }
@@ -6413,6 +6415,8 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
         cur.push(b'/');
         cur.extend_from_slice(&c);
         if cur.len() >= HOST_PATH_MAX { return Err(-36); }
+        // Another mount begins here.
+        if o.covers.iter().any(|m| **m == cur[..]) { return Err(-2); }
         // The hidden pool of superblock roots is reached only from inside.
         if !in_pool && mnt::is_sb_path(&cur) { return Err(-2); }
         // A raw procfs path never follows a magic link: those lead to that task's own root or directory, which only the
@@ -6455,7 +6459,7 @@ pub fn outside_object(p: &[u8], id: Option<(u64, u64)>) -> Result<Vec<u8>, i32> 
         reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0 && id.map_or(true, |i| i == read_stat_id(st.as_ptr() as usize))
     };
     let r = if is_it(p) { Ok(p.to_vec()) } else if id.is_none() { Err(-2) } else {
-        match walk_links_strict(b"/", p, &mnt::Outside { floor: b"/".to_vec(), is_root: true }, false, true) {
+        match walk_links_strict(b"/", p, &mnt::Outside { is_root: true, ..mnt::Outside::object(b"/") }, false, true) {
             Ok(OutPath::Below(q)) if is_it(&q) => Ok(q),
             _ => Err(-2),
         }

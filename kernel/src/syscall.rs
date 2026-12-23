@@ -7268,7 +7268,19 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // `execv("/proc/self/exe")` re-runs the binary itself (and fd/N of a
     // mounted file runs that file) instead of failing on the link.
     let kpath = match follow_magic_final(kpath) { Ok(p) => p, Err(e) => return e };
-    sys_execve_kp(kpath, argv_ptr, envp_ptr, false)
+    sys_execve_kp(kpath, (AT_FDCWD, path_ptr), argv_ptr, envp_ptr, false)
+}
+
+/// The name a `#!` interpreter gets for the script that a call named by `dirfd` and the user path `path_ptr`, as Linux: the path
+/// itself, or one through the descriptor, which has to stay open then (ENOENT).
+fn script_name(dirfd: usize, path_ptr: usize) -> Result<alloc::vec::Vec<u8>, isize> {
+    const F_GETFD: usize = 1;
+    let raw = copy_user_path(path_ptr)?;
+    if raw.first() == Some(&b'/') || dirfd == AT_FDCWD { return Ok(raw); }
+    if sys_fcntl(fd_handle(dirfd), F_GETFD, 0) & 1 != 0 { return Err(-2); }
+    let mut n = alloc::format!("/proc/self/fd/{}", dirfd).into_bytes();
+    if !raw.is_empty() { n.push(b'/'); n.extend_from_slice(&raw); }
+    Ok(n)
 }
 
 /// execveat(dirfd, path, argv, envp, flags). The path is resolved to a
@@ -7300,7 +7312,7 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
             // The fd keeps its vfsmount: noexec and nosuid of the mount it was opened on apply.
             match KPath::of_file(&at) { Ok(kp) => kp, Err(e) => return e }
         };
-        return sys_execve_kp(kp, argv_ptr, envp_ptr, cloexec & 1 != 0);
+        return sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, cloexec & 1 != 0);
     }
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
@@ -7310,10 +7322,10 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
             vfs_reply_val(&vfs::handle(&make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, b.as_mut_ptr() as u64, 8]), current_pid())) >= 0
         } else { ns_readlink(kp.ns_bytes()).is_ok() };
         if link { return -40; }
-        return sys_execve_kp(kp, argv_ptr, envp_ptr, false);
+        return sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false);
     }
     let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
-    sys_execve_kp(kp, argv_ptr, envp_ptr, false)
+    sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false)
 }
 
 /// No mount has this record: a mount outside the caller's namespace that is not known any better. nosuid, no other flag.
@@ -7348,7 +7360,7 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
         return outside_kpath(end, follow, kp.via, |k| {
             let pid = current_pid();
             // Its last component is resolved now too.
-            let out = if follow { vfs::mnt::Outside { floor: k.bytes().to_vec(), is_root: false } } else { o.clone() };
+            let out = if follow { vfs::mnt::Outside::object(k.bytes()) } else { o.clone() };
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: k.ptr(), out: Some(out), ..cx.clone() });
             (k.ctx_pid, k.outside, k.via) = (pid, true, kp.via);
         });
@@ -7367,7 +7379,7 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
     }
 }
 
-fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
+fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
     sched::prof::stamp(21);
     let mut kpath = match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e };
     let pid = current_pid();
@@ -7433,7 +7445,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // The script path as the TASK sees it: kpath is host-absolute, so a
         // chrooted caller must get the jail-relative form, or the interpreter
         // re-resolves "<root>/<root>/script" and fails with ENOENT.
-        next.push(jail_relative(kpath.ns_bytes()));
+        // A path outside the caller's tree has no name there: the one of the call then.
+        next.push(if depth > 0 || (kpath.in_own_tree() && kpath.below_root()) { jail_relative(kpath.ns_bytes()) } else {
+            match script_name(at.0, at.1) { Ok(n) => n, Err(e) => return e }
+        });
         // The previous level's interpreter name (head_args[0]) is the file we
         // just parsed and was re-added above as its own script path.
         next.extend(head_args.into_iter().skip(1));
@@ -11997,7 +12012,8 @@ fn tree_src(dfd: usize, path_ptr: usize, empty_ok: bool) -> Result<TreeSrc, isiz
         return Ok(TreeSrc::Path(fd_mount_ns_path(dfd_i as usize)?));
     }
     if let Some((fd, b"")) = proc_own_fd(&raw) { return Ok(TreeSrc::Path(fd_mount_ns_path(fd)?)); }
-    Ok(TreeSrc::Path(resolve_at_ns(dfd, &raw)?))
+    if raw[0] != b'/' && dfd_i >= 0 && FdPlace::of(dfd_i as usize).mnt.map_or(false, |(n, _, _)| n != u16::MAX && n != sched::current_mntns()) { return Err(-22); }
+    Ok(TreeSrc::Path(in_tree(KPath::from_ns(resolve_at_ns(dfd, &raw)?)?)?.ns_bytes().to_vec()))
 }
 
 /// ns 0 has no tree to clone or edit: the host namespace keeps its old answer
@@ -14724,7 +14740,7 @@ impl KPath {
     /// a link of it any more.
     fn resolved(bytes: &[u8]) -> KPath {
         let mut kp = KPath::raw(bytes);
-        if sched::current_mntns() != 0 { kp.set_outside(None, vfs::mnt::Outside { floor: bytes.to_vec(), is_root: false }); }
+        if sched::current_mntns() != 0 { kp.set_outside(None, vfs::mnt::Outside::object(bytes)); }
         kp
     }
     /// The same for the file or directory `at`, on the mount it was opened through.
@@ -14734,7 +14750,7 @@ impl KPath {
         if mns != 0 {
             let p = fd_object(at)?;
             kp = KPath::raw(&p);
-            kp.set_outside(Some(at), vfs::mnt::Outside { floor: p, is_root: false });
+            kp.set_outside(Some(at), vfs::mnt::Outside::object(&p));
         } else {
             kp = KPath::raw(at.host.as_deref().ok_or(-2isize)?);
             kp.set_via(at.via(mns, None));
@@ -14762,7 +14778,7 @@ impl KPath {
         let xl = vfs::alias::translate(&ns);
         let p = xl.as_deref().unwrap_or(&ns);
         if let Some((fd, below)) = proc_own_fd(p) {
-            if !below.is_empty() { if let Some(r) = foreign_below(below, &FdPlace::of(fd)) { return r; } }
+            if !below.is_empty() { if let Some(r) = tree_below(below, &FdPlace::of(fd)) { return r; } }
         }
         if let Some((b, via)) = proc_fd_below(p) {
             if b.len() >= HOST_PATH_MAX { return Err(-36); }
@@ -14822,7 +14838,7 @@ impl KPath {
         if let Some((fd, below)) = proc_own_fd(&ns) {
             if !below.is_empty() {
                 let at = FdPlace::of(fd);
-                if let Some(r) = foreign_below(below, &at) { return r; }
+                if let Some(r) = tree_below(below, &at) { return r; }
                 if let Some(p) = fd_ns_path(mns, &at, below) {
                     let mut kp = KPath::from_ns_mnt(p, mns)?;
                     let base = fd_ns_path(mns, &at, b"").and_then(|b| vfs::mnt::translate(mns, &b)).map(|x| x.mnt_id);
@@ -14875,8 +14891,11 @@ impl KPath {
         })
     }
 
-    /// Is `ns_bytes` a name in the caller's own mount tree?
-    fn in_own_tree(&self) -> bool { !self.outside && self.tree() == sched::current_mntns() }
+    /// Is `ns_bytes` a name in the caller's own mount tree (in a mount namespace: below its root)?
+    fn in_own_tree(&self) -> bool {
+        !self.outside && self.tree() == sched::current_mntns() && (sched::current_mntns() == 0 || self.below_root())
+    }
+    fn below_root(&self) -> bool { sched::current_root_arc().map_or(true, |r| r.len() <= 1 || vfs::alias::under(self.ns_bytes(), &r)) }
 
     /// Pointer to pass to the VFS in place of the user `path_ptr`.
     #[inline]
@@ -15131,8 +15150,8 @@ fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
     // A /proc descriptor taken from another mount tree (bwrap opens /proc before
     // it clones, then writes /proc/self/uid_map and /proc/sys/user/* through it
     // after the pivot) or whose mount was since detached keeps its own mount: its
-    // lookups never see the procfs mount, or the ro covers over /proc/sys etc.,
-    // of the namespace's current tree.
+    // lookups go by the covers over /proc/sys etc. of the tree it was opened in
+    // (`tree_below`, `vfs::mnt::bounds`), not by those of the current tree.
     if host == b"/proc" || host.starts_with(b"/proc/") {
         let gone = match at.mnt {
             Some((n, m, _)) if n == mns => m != 0 && vfs::mnt::flags_opt(n, m).is_none(),
@@ -15164,15 +15183,16 @@ fn fd_object(at: &FdPlace) -> Result<Vec<u8>, isize> {
 /// `rel` below a directory descriptor that no name in the caller's mount tree leads to, for a task in a mount namespace.
 /// The way to the last component is resolved here, the last one by whoever uses the path (`vfs` for every message, else
 /// [`ns_follow_links_ex`]). `..` ends at the root of the descriptor's mount, or with EXDEV at its directory when that is
-/// not known; an absolute symlink leads to the caller's own root.
+/// not known; an absolute symlink leads to the caller's own root. A path that enters another mount is refused.
 fn outside_below(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<KPath, isize> {
     // (A mount being made by fsmount has the filesystem's own root, and no path.)
-    let base = if vfs::fsctx_target(current_pid(), at.fd).is_ok() { host.to_vec() } else { fd_object(at)? };
-    let root = at.mnt.filter(|m| m.0 != u16::MAX).and_then(|(n, m, _)| vfs::mnt::root_of_any(n, m))
-        .filter(|r| vfs::alias::under(&base, r));
-    let o = match root {
-        Some(floor) => vfs::mnt::Outside { floor, is_root: true },
-        None => vfs::mnt::Outside { floor: base.clone(), is_root: false },
+    let (base, o) = if vfs::fsctx_target(current_pid(), at.fd).is_ok() { (host.to_vec(), vfs::mnt::Outside::object(host)) } else {
+        let base = fd_object(at)?;
+        let (root, covers) = vfs::mnt::bounds(at.mnt.map(|(n, m, _)| (n, m))).ok_or(-2isize)?;
+        let root = root.filter(|r| vfs::alias::under(&base, r));
+        let is_root = root.is_some();
+        let floor = root.unwrap_or_else(|| base.clone());
+        (base, vfs::mnt::Outside { floor, is_root, covers })
     };
     outside_kpath(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
 }
@@ -15201,23 +15221,27 @@ fn outside_kpath(end: vfs::OutPath, follow: bool, via: Option<vfs::MntRec>, mark
     }
 }
 
-/// Below a directory descriptor that was opened through ANOTHER mount namespace's tree
+/// Below a directory descriptor whose mount exists, but not where the caller's paths lead: in ANOTHER mount namespace's tree
 /// (open of /proc/<pid>/root of a sandboxed task: the portal then
-/// openat()s `.flatpak-info` below it): walk below it in that tree. None: `at` is no such one.
-fn foreign_below(rel: &[u8], at: &FdPlace) -> Option<Result<KPath, isize>> {
+/// openat()s `.flatpak-info` below it), or in the caller's own outside its chroot. Walk below it in that tree, with the
+/// mounts there. None: `at` is no such one.
+fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<KPath, isize>> {
     let (n, m, _) = at.mnt?;
     let cur = sched::current_mntns();
-    if n == u16::MAX || n == 0 || n == cur { return None; }
+    if n == u16::MAX || n == 0 { return None; }
+    let root = sched::current_root_arc().filter(|r| r.len() > 1);
+    if n == cur && root.is_none() { return None; }
     let host = at.host.as_deref()?;
-    // A /proc descriptor of another mount namespace (crun opens its
-    // procfd in the rootless user/mount namespace, then enters the
-    // container's own mount namespace and reads `self/cgroup` below
-    // it): it names no path in that tree (fd_ns_path maps /proc
-    // away), but keeps its procfs mount, so look below it by its
-    // backing path (fd_hidden_host's /proc rule) as for a detached one.
-    // The same when the namespace is gone, or the mount in it.
-    let p = if vfs::mnt::flags_opt(n, m).is_some() { fd_ns_path(n, at, b"") } else { None };
-    let Some(p) = p else { return Some(hidden_below(host.to_vec(), rel, at)) };
+    // (Also below /proc: crun opens its procfd in the rootless user/mount
+    // namespace, then enters the container's own mount namespace and reads
+    // `self/cgroup` below it.)
+    let p = match vfs::mnt::name_in(n, m, host) {
+        Some(p) if n == cur && root.map_or(true, |r| vfs::alias::under(&p, &r)) => return None,
+        Some(p) => p,
+        None if n == cur => return None,
+        // The namespace is gone, or the mount in it.
+        None => return Some(hidden_below(host.to_vec(), rel, at)),
+    };
     let rel = match rel.iter().position(|&b| b == 0) { Some(i) => &rel[..i], None => rel };
     let mut out: Vec<u8> = Vec::new();
     for c in p.split(|&b| b == b'/').chain(rel.split(|&b| b == b'/')) {
@@ -15619,7 +15643,7 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
             }).flatten();
             if let Some(b) = base { return hidden_below(b.to_vec(), &raw, at); }
         }
-        if let Some(r) = foreign_below(&raw, at) { return r; }
+        if let Some(r) = tree_below(&raw, at) { return r; }
         if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return hidden_below(h, &raw, at); }
     }
     let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, &raw, mode, dir.as_ref())?)?;

@@ -343,6 +343,22 @@ pub fn mnt_rec(id: u32) -> Option<crate::MntRec> {
     t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt, e.mfl))
 }
 
+/// The ids of the mounts of namespaces that open files belong to, sorted. None: no memory.
+pub fn mounts_used() -> Option<alloc::vec::Vec<u32>> {
+    let mut v = alloc::vec::Vec::new();
+    loop {
+        let t = OFDS.lock();
+        let used = || t.s.iter().filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX).map(|e| e.mnt);
+        let n = used().count();
+        if n <= v.capacity() { v.extend(used()); break; }
+        drop(t);
+        if v.try_reserve_exact(n + 64).is_err() { return None; }
+    }
+    v.sort_unstable();
+    v.dedup();
+    Some(v)
+}
+
 /// The mount flags recorded by `set_mnt` at open time.
 pub fn mnt_flags_of(id: u32) -> Option<u8> {
     let (i, g) = split(id)?;

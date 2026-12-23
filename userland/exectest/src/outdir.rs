@@ -5,6 +5,8 @@
 //!  c. opened in a mount namespace that is gone, also while a new namespace exists;
 //!  d. in another live mount namespace, by a caller in the first one.
 //!
+//! Mounts below the directory: a tmpfs over `cov` (file `f`: T instead of M), a read-only bind over `ro`.
+//!
 //! Symlinks below it work as on Linux: an absolute one leads to the caller's root, `..` stays in the caller's namespace, and the
 //! flags of the mount a path ends on count. Files that exist in only one of the trees tell where a call went.
 //! `exectest outdir [dir]`; needs root (or a user namespace) and /proc.
@@ -21,6 +23,7 @@ const MS_BIND: u64 = 4096;
 const MS_REC: u64 = 0x4000;
 const MS_PRIVATE: u64 = 0x40000;
 const CLONE_NEWNS: i64 = 0x20000;
+const CLONE_NEWUSER: i64 = 0x10000000;
 
 #[cfg(target_arch = "x86_64")]
 mod nr {
@@ -134,6 +137,40 @@ unsafe fn test_links(case: &[u8], own: u8, proc: bool, up: Option<u8>) {
     check(&[case, how, b"_first_root_not_seen"], r == -(ENOENT as i64), r);
 }
 
+/// The mounts over `cov` and `ro` in directory `d`.
+unsafe fn cover(d: &P) -> bool {
+    let (c, r) = (P::new(&[&d.0, b"/cov"]), P::new(&[&d.0, b"/ro"]));
+    mount(b"none\0".as_ptr(), c.p(), b"tmpfs\0".as_ptr(), 0, b"mode=755\0".as_ptr()) == 0 && put(&P::new(&[&c.0, b"/f"]), b"T")
+        && bind(&r, &r, 0) && mount(core::ptr::null(), r.p(), core::ptr::null(), MS_BIND | MS_REMOUNT | MS_RDONLY, core::ptr::null()) == 0
+}
+/// Below a directory with those mounts. They are reached, or (`gone`) only stay in the way: ENOENT.
+unsafe fn test_covers(case: &[u8], gone: bool) {
+    for proc in [false, true] {
+        let how: &[u8] = if proc { b"_proc" } else { b"" };
+        let r = first(&below(proc, b"f"), false);
+        check(&[case, how, b"_file_beside_mounts"], r == b'M' as i64, r);
+        for (n, w) in [(b"cov/f".as_slice(), b"_mount_below".as_slice()), (b"lc", b"_mount_below_by_link")] {
+            let r = first(&below(proc, n), false);
+            check(&[case, how, w], r == if gone { -(ENOENT as i64) } else { b'T' as i64 }, r);
+        }
+        let b = below(proc, b"ro/f");
+        let r = syscall(nr::OPENAT, b.fd, b.p.p(), O_RDWR, 0i64) as i64;
+        if r >= 0 { close(r as c_int); }
+        check(&[case, how, b"_read_only_bind_below"], r == if gone { -(ENOENT as i64) } else { -EROFS }, r);
+    }
+}
+/// A child that shares the descriptors runs `f` in namespaces of its own, where the mounts it finds are locked.
+unsafe fn in_child(ns: i64, f: impl FnOnce() -> bool) -> c_int {
+    let pid = syscall(nr::CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64);
+    if pid == 0 {
+        let ok = syscall(nr::UNSHARE, ns) == 0 && f();
+        _exit(!ok as c_int);
+    }
+    let mut st = -1;
+    waitpid(pid as pid_t, &mut st, 0);
+    st
+}
+
 /// Every call that takes a path, through the symlink `a` to a directory of the caller's root. File `c` exists only there.
 unsafe fn test_calls(case: &[u8], proc: bool) {
     let how: &[u8] = if proc { b"_proc_" } else { b"_" };
@@ -225,6 +262,10 @@ unsafe fn inner() -> c_int {
         && bind(&src, &P::new(&[&root.0, b"/out"]), 0)
         && bind(&P::new(&[b"/proc"]), &P::new(&[&root.0, b"/proc"]), MS_REC)
         && bind(&P::new(&[b"/proc"]), &P::new(&[&root.0, b"/j/proc"]), MS_REC)
+        && bind(&P::new(&[b"/proc"]), &P::new(&[&root.0, b"/pd"]), MS_REC)
+        && bind(&P::new(&[&src.0, b"/d/f"]), &P::new(&[&root.0, b"/pd/uptime"]), 0)
+        && cover(&P::new(&[&root.0, b"/out/d"]))
+        && mount(b"none\0".as_ptr(), P::new(&[&ro.0, b"/d/cov"]).p(), b"tmpfs\0".as_ptr(), 0, none) == 0
         && open_nine(&P::new(&[&ro.0, b"/d"]))
         && syscall(nr::PIVOT_ROOT, root.p(), P::new(&[&root.0, b"/old"]).p()) == 0
         && syscall(nr::CHDIR, b"/\0".as_ptr()) == 0
@@ -234,16 +275,13 @@ unsafe fn inner() -> c_int {
     for proc in [false, true] {
         test_links(b"detached", b'C', proc, Some(b'M'));
         test_calls(b"detached", proc);
+        // A mount that was not locked went with the one below it.
+        let r = first(&below(proc, b"cov/f"), false);
+        check(&[b"detached", if proc { b"_proc" } else { b"" }, b"_mount_below_gone"], r == b'M' as i64, r);
     }
 
     // A child that shares the descriptors opens the directory in a namespace of its own, and is gone.
-    let pid = syscall(nr::CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64);
-    if pid == 0 {
-        let ok = syscall(nr::UNSHARE, CLONE_NEWNS) == 0 && open_nine(&P::new(&[b"/out/d"]));
-        _exit(!ok as c_int);
-    }
-    let mut st = -1;
-    waitpid(pid as pid_t, &mut st, 0);
+    let mut st = in_child(CLONE_NEWNS, || open_nine(&P::new(&[b"/out/d"])));
     check(&[b"dead_ns_stage"], st == 0, st as i64);
     for proc in [false, true] { test_links(b"dead_ns", b'C', proc, Some(b'M')); }
     // A new namespace, where another file system covers the place of the directory.
@@ -269,9 +307,30 @@ unsafe fn inner() -> c_int {
     waitpid(pid, &mut st, 0);
     for fd in [up[0], end[0]] { close(fd); }
 
+    // The mounts are locked in a namespace of another user namespace: they stay where they are when it is gone.
+    let st = in_child(CLONE_NEWUSER | CLONE_NEWNS, || open_nine(&P::new(&[b"/out/d"])));
+    check(&[b"dead_ns_locked_stage"], st == 0, st as i64);
+    test_covers(b"dead_ns_locked", true);
+    in_child(CLONE_NEWNS, || true); // (another namespace is made)
+    test_covers(b"dead_ns_locked_later", true);
+    let st = in_child(CLONE_NEWUSER | CLONE_NEWNS, || {
+        let j = P::new(&[b"/j"]);
+        let ok = mount(core::ptr::null(), b"/\0".as_ptr(), core::ptr::null(), MS_REC | MS_PRIVATE, core::ptr::null()) == 0
+            && open_nine(&P::new(&[b"/out/d"])) && bind(&j, &j, MS_REC)
+            && syscall(nr::PIVOT_ROOT, j.p(), b"/j/proc\0".as_ptr()) == 0 && syscall(nr::CHDIR, b"/\0".as_ptr()) == 0
+            && syscall(nr::UMOUNT2, b"/proc\0".as_ptr(), 2i64) == 0;
+        if ok { test_covers(b"detached_locked", true); }
+        ok && FAILS == 0
+    });
+    check(&[b"detached_locked_stage"], st == 0, st as i64);
+
     let ok = open_nine(&P::new(&[b"/out/d"])) && syscall(nr::CHROOT, b"/j\0".as_ptr()) == 0 && syscall(nr::CHDIR, b"/\0".as_ptr()) == 0;
     check(&[b"chroot_stage"], ok, 0);
-    if ok { for proc in [false, true] { test_links(b"chroot", b'J', proc, None); } }
+    if !ok { return FAILS; }
+    for proc in [false, true] { test_links(b"chroot", b'J', proc, Some(b'C')); }
+    test_covers(b"chroot", false);
+    let r = first(&below(false, b"../../pd/uptime"), false);
+    check(&[b"chroot_proc_file_covered"], r == b'M' as i64, r);
     FAILS
 }
 
@@ -288,6 +347,7 @@ unsafe fn other_ns() {
         let mut b = (syscall(nr::UNSHARE, CLONE_NEWNS) == 0
             && mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, none) == 0
             && bind(&P::new(&[d, b"/s"]), &P::new(&[d, b"/m"]), 0)
+            && cover(&P::new(&[d, b"/m/d"]))
             && bind(&mark(&P::new(&[d, b"/r"]).0, b""), &mark(b"", b""), 0)) as u8;
         write(up[1], &b, 1);
         read(end[0], &mut b, 1);
@@ -301,7 +361,20 @@ unsafe fn other_ns() {
     while v > 0 { i -= 1; n[i] = b'0' + (v % 10) as u8; v /= 10; }
     let ok = b == 1 && open_nine(&P::new(&[b"/proc/", &n[i..], b"/root", d, b"/m/d"]));
     check(&[b"other_ns_stage"], ok, b as i64);
-    if ok { for proc in [false, true] { test_links(b"other_ns", b'H', proc, Some(b'C')); } }
+    if ok {
+        for proc in [false, true] { test_links(b"other_ns", b'H', proc, Some(b'C')); }
+        test_covers(b"other_ns", false);
+        // The interpreter opens the script by a name that leads there.
+        let pid = fork();
+        if pid == 0 {
+            let s = b"sc\0".as_ptr();
+            syscall(nr::EXECVEAT, FD, s, [s, core::ptr::null()].as_ptr(), ENVP.as_ptr(), 0i64);
+            _exit(1);
+        }
+        let mut st = -1;
+        waitpid(pid, &mut st, 0);
+        check(&[b"other_ns_script"], wifexited(st) && wexitstatus(st) == 7, st as i64);
+    }
     close(FD as c_int);
     for fd in [end[1], up[0], end[0]] { close(fd); }
     waitpid(pid, core::ptr::null_mut(), 0);
@@ -315,7 +388,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
         DIR = [0; 64];
         for (i, &c) in only.unwrap_or(base).iter().take_while(|&&c| c != 0).chain(b"/.outdir").enumerate() { (*core::ptr::addr_of_mut!(DIR))[i] = c; }
         let d = dir();
-        let dirs = [b"/r/old".as_slice(), b"/r/out", b"/r/proc", b"/r/j/proc", b"/m", b"/s/d"];
+        let dirs = [b"/r/old".as_slice(), b"/r/out", b"/r/proc", b"/r/j/proc", b"/m", b"/s/d/cov", b"/s/d/ro", b"/r/pd"];
         for x in dirs { mkdirs(&P::new(&[d, x])); }
         let roots = [P::new(&[]), P::new(&[d, b"/r"]), P::new(&[d, b"/r/j"]), P::new(&[d, b"/s"])];
         let mut ok = true;
@@ -325,8 +398,11 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
         }
         ok &= put(&mark(b"", b"/h"), b"H") && put(&mark(&roots[1].0, b"/c"), b"C");
         ok &= put(&P::new(&[d, b"/s/d/f"]), b"M") && put(&P::new(&[d, b"/s/x"]), b"M");
+        for x in [b"/s/d/cov/f".as_slice(), b"/s/d/ro/f"] { ok &= put(&P::new(&[d, x]), b"M"); }
+        let sc = P::new(&[d, b"/s/d/sc"]);
+        ok &= put(&sc, b"#!/bin/sh\nexit 7\n") && syscall(nr::FCHMODAT, AT_FDCWD, sc.p(), 0o755i64) == 0;
         let up = P::new(&[b"../../../../../../../../../../..", d, b"/mark"]);
-        for (t, l) in [(&mark(b"", b""), b"a"), (&mark(b"", b"/who"), b"w"), (&mark(b"", b"/new"), b"n"), (&up, b"u"), (&P::new(&[b"../x"]), b"e")] {
+        for (t, l) in [(&mark(b"", b""), b"a".as_slice()), (&mark(b"", b"/who"), b"w"), (&mark(b"", b"/new"), b"n"), (&up, b"u"), (&P::new(&[b"../x"]), b"e"), (&P::new(&[b"cov/f"]), b"lc")] {
             ok &= symlink(t.p(), P::new(&[d, b"/s/d/", l]).p()) == 0;
         }
         check(&[b"outdir_files"], ok, 0);
@@ -345,7 +421,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
             check(&[b"outdir_first_root_untouched"], left == 0, left);
         }
         f += FAILS;
-        for l in [b"a", b"w", b"n", b"u", b"e", b"f", b"g"] { unlink(P::new(&[d, b"/s/d/", l]).p()); }
+        for l in [b"a".as_slice(), b"w", b"n", b"u", b"e", b"f", b"g", b"lc", b"sc", b"cov/f", b"ro/f"] { unlink(P::new(&[d, b"/s/d/", l]).p()); }
         unlink(P::new(&[d, b"/s/x"]).p());
         for r in roots.iter().rev() {
             for n in [b"/who".as_slice(), b"/c", b"/h"] { unlink(mark(&r.0, n).p()); }
@@ -357,7 +433,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
                 for c in q.0[k..i].iter_mut() { *c = 0; }
             }
         }
-        for x in [b"/r/j/proc".as_slice(), b"/r/j", b"/r/proc", b"/r/out", b"/r/old", b"/r", b"/m", b"/s/d", b"/s", b""] { rmdir(P::new(&[d, x]).p()); }
+        for x in [b"/s/d/cov".as_slice(), b"/s/d/ro", b"/r/pd", b"/r/j/proc", b"/r/j", b"/r/proc", b"/r/out", b"/r/old", b"/r", b"/m", b"/s/d", b"/s", b""] { rmdir(P::new(&[d, x]).p()); }
         if only.is_some() { break; }
     }
     puts(if f == 0 { b"EXECTEST OUTDIR: PASS\0".as_ptr() } else { b"EXECTEST OUTDIR: FAIL\0".as_ptr() });
