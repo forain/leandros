@@ -5299,7 +5299,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
         let ofd = tbl.socks[slot].ofd;
         drop(tbls);
         if !packet::create(ofd, pid, sched::ns::netns_of(pid), sock_type & 0xf == SOCK_RAW, protocol as u16) {
-            close_key(tk(pid), slot + SOCK_FD_BASE, Close::Fd { unheld: true });
+            close_key(|| tk(pid), slot + SOCK_FD_BASE, Close::Fd { unheld: true });
             return err_reply(-105); // ENOBUFS
         }
         return val_reply((slot + SOCK_FD_BASE) as u64);
