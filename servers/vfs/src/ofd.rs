@@ -251,7 +251,7 @@ pub(crate) fn renamed(port: u32, bare: [u64; 2], old: &[u8], new: &[u8], exchang
             let (mut at, mut spare) = (0usize, None::<Box<Box<[u8]>>>);
             loop {
                 let mut gone = None;
-                let mut need = 0;
+                let (mut need, mut gen) = (0, 0);
                 {
                     let mut t = s.0.lock();
                     let Some(slots) = t.b[b].as_mut() else { break };
@@ -264,7 +264,7 @@ pub(crate) fn renamed(port: u32, bare: [u64; 2], old: &[u8], new: &[u8], exchang
                             Some(n) => moved(n, old, new).or_else(|| if exchange { moved(n, new, old) } else { None }),
                         };
                         let Some((x, y)) = to else { at += 1; continue };
-                        need = x.len() + y.len();
+                        (need, gen) = (x.len() + y.len(), e.gen);
                         let Some(mut v) = spare.take_if(|v| v.len() == need) else { break };
                         v[..x.len()].copy_from_slice(x);
                         v[x.len()..].copy_from_slice(y);
@@ -283,10 +283,13 @@ pub(crate) fn renamed(port: u32, bare: [u64; 2], old: &[u8], new: &[u8], exchang
                     spare = Some(Box::new(v.into_boxed_slice()));
                 } else {
                     let mut t = s.0.lock();
-                    if let Some(e) = t.b[b].as_mut().and_then(|x| x.get_mut(at)).filter(|e| e.dev.port == port) { e.dev = DevAt::NONE; gone = e.name.take(); }
+                    if let Some(e) = t.b[b].as_mut().and_then(|x| x.get_mut(at)).filter(|e| e.refs != 0 && e.gen == gen) {
+                        e.dev = DevAt::NONE;
+                        gone = e.name.take();
+                        at += 1;
+                    } // else another description has the slot now: look at it again
                     drop(t);
                     drop(gone);
-                    at += 1;
                 }
             }
         }
