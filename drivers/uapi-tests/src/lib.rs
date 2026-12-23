@@ -21,6 +21,12 @@ pub mod v3d_va_core;
 #[path = "../../src/drm_fmt.rs"]
 pub mod drm_fmt;
 
+#[path = "../../src/vgpu_replay.rs"]
+pub mod vgpu_replay;
+
+#[cfg(test)]
+mod vgpu_replay_tests;
+
 #[path = "../../src/drm_quota.rs"]
 pub mod drm_quota;
 

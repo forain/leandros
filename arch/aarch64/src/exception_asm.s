@@ -47,13 +47,13 @@ __exception_vectors:
     // Current EL with SPx
     ventry exc_el1_sync
     ventry exc_el1_irq
-    ventry exc_unexpected
+    ventry exc_fiq
     ventry exc_el1_serror
 
     // Lower EL using AArch64
     ventry exc_el0_sync
     ventry exc_el0_irq
-    ventry exc_unexpected
+    ventry exc_fiq
     ventry exc_el0_serror
 
     // Lower EL using AArch32
@@ -108,6 +108,10 @@ exc_el1_sync:
 
 .globl exc_el1_sync_prologue_end
 exc_el1_sync_prologue_end:
+    // The stop FIQ (gic.rs, `stop.fiq=1`) stays open where it was open.
+    tbnz x23, #6, 1f
+    msr  daifclr, #1
+1:
     mrs  x0, esr_el1
     mrs  x1, elr_el1
     mov  x2, sp
@@ -158,6 +162,12 @@ exc_el0_sync:
     mrs  x24, ttbr0_el1
     stp  x21, x22, [sp, #248]
     stp  x23, x24, [sp, #264]
+    // Open the stop FIQ (gic.rs, `stop.fiq=1`): the frame is complete.
+    adrp x25, A64_STOP_FIQ
+    ldrb w25, [x25, :lo12:A64_STOP_FIQ]
+    cbz  w25, 1f
+    msr  daifclr, #1
+1:
 
     // 3. Dispatch syscall or fault
     mrs  x0, esr_el1
@@ -199,6 +209,10 @@ exc_el1_irq:
     mrs  x24, ttbr0_el1
     stp  x21, x22, [sp, #248]
     stp  x23, x24, [sp, #264]
+    // The stop FIQ (gic.rs, `stop.fiq=1`) stays open where it was open.
+    tbnz x23, #6, 1f
+    msr  daifclr, #1
+1:
 
     mov  x0, sp
     bl   exc_el1_irq_handler
@@ -236,6 +250,12 @@ exc_el0_irq:
     mrs  x24, ttbr0_el1
     stp  x21, x22, [sp, #248]
     stp  x23, x24, [sp, #264]
+    // Open the stop FIQ (gic.rs, `stop.fiq=1`): the frame is complete.
+    adrp x25, A64_STOP_FIQ
+    ldrb w25, [x25, :lo12:A64_STOP_FIQ]
+    cbz  w25, 1f
+    msr  daifclr, #1
+1:
 
     mov  x0, sp
     bl   exc_el0_irq_handler
@@ -429,6 +449,14 @@ ovf_stack_top:
 ovf_lock:
     .space 8
 .section ".text", "ax"
+
+// The only FIQ is the stop SGI, and it never returns: it may land anywhere, also
+// where ELR/SPSR are already loaded for an eret.
+exc_fiq:
+    mrs  x0, esr_el1
+    mrs  x1, elr_el1
+    bl   exc_fiq_handler
+    b    .
 
 exc_unexpected:
     mrs  x0, esr_el1

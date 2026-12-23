@@ -655,6 +655,16 @@ pub fn shutdown(link_reset: bool) -> (alloc::string::String, Option<drivers::pci
     }
 }
 
+/// Suspend (`resume` false) and resume of the built-in virtio-sound device; a sound module has hooks of its own.
+fn sleep_hook(resume: bool) -> Result<&'static str, &'static str> {
+    match &mut STATE.lock().snd_driver {
+        Backend::Virtio(d) => if resume { d.pm_resume() } else { d.pm_suspend() },
+        _ => Ok("nothing to do"),
+    }
+}
+pub fn pm_suspend() -> Result<&'static str, &'static str> { sleep_hook(false) }
+pub fn pm_resume() -> Result<&'static str, &'static str> { sleep_hook(true) }
+
 fn tick_pump() {
     let mut ready = false;
     if let Some(mut state) = STATE.try_lock() {

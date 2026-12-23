@@ -124,6 +124,7 @@ extern "C" {
     fn evdev_vt_activated(n: u32);
     /// Tell the pollers of `/sys/class/tty/tty0/active`. Task context.
     fn sysfs_vt_switched();
+    fn kernel_ctrl_alt_del();
     /// A session on VT `n` (1-based) begins or ends, see [`GRAPHICAL_ENDS`] ff.:
     /// revoke the input devices opened on it that are not to stay. `owner` is
     /// the graphical one's process, 0 when it is dead. Task context, no lock held.
@@ -1269,23 +1270,34 @@ pub fn console_reattached() {
 /// woken to run [`poll_deferred`] itself rather than waiting for some other
 /// task's syscall return to do it.
 pub fn switch_request(n: usize) {
-    if n >= 1 && n <= VT_COUNT {
-        PENDING.store(n, Ordering::Relaxed);
-        sched::request_poll_wake_tagged(sched::POLL_TAG_VT_SWITCH);
-    }
+    if n >= 1 && n <= VT_COUNT { request(n); }
+}
+
+/// In `PENDING` instead of a VT: Ctrl+Alt+Del was pressed.
+const PENDING_CAD: usize = usize::MAX;
+
+/// Ctrl+Alt+Del restarts the machine at once (Linux `C_A_D`: reboot(2) CAD_ON/CAD_OFF, `kernel.ctrl-alt-del`), else init
+/// gets a SIGINT and decides. On until init turns it off.
+pub static CAD_ENABLED: AtomicBool = AtomicBool::new(true);
+
+fn request(what: usize) {
+    PENDING.store(what, Ordering::Relaxed);
+    sched::request_poll_wake_tagged(sched::POLL_TAG_VT_SWITCH);
 }
 
 /// Service a deferred switch and the handshake watchdog. Task context.
 ///
-/// Cheap enough for the syscall-return path: two relaxed atomic loads when
+/// Cheap enough for the syscall-return path: four relaxed atomic loads when
 /// there is nothing to do.
 pub fn poll_deferred() {
     if KBD_PENDING.load(Ordering::Relaxed) != 0 { pump_all(); }
-    if RESCUE.swap(false, Ordering::AcqRel) { rescue(); }
+    // Looked at first: a swap takes the cache line away from every other CPU, and this runs at the end of each system call.
+    if RESCUE.load(Ordering::Relaxed) && RESCUE.swap(false, Ordering::AcqRel) { rescue(); }
     if PHASE.load(Ordering::Relaxed) != PHASE_IDLE { watchdog(); }
     let n = PENDING.load(Ordering::Relaxed);
     if n == 0 { return; }
     if PENDING.compare_exchange(n, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+    if n == PENDING_CAD { return unsafe { kernel_ctrl_alt_del() }; }
     set_origin(SRC_KEY, 0);
     if switch_to(n) == EBUSY {
         // A handshake was still outstanding. Re-arm rather than drop it: the
@@ -1607,13 +1619,16 @@ const KEY_LEFTALT: u16 = 56;
 const KEY_RIGHTALT: u16 = 100;
 const KEY_F1: u16 = 59;
 const KEY_ESC: u16 = 1;
+const KEY_KPDOT: u16 = 83;
+const KEY_DELETE: u16 = 111;
 
 const MOD_CTRL: u32 = 1 << 0;
 const MOD_ALT: u32 = 1 << 1;
 
-/// Feed one evdev `EV_KEY` event to the chord recogniser.
+/// Feed one evdev `EV_KEY` event to the chord recogniser: Ctrl+Alt+Fn, and Ctrl+Alt+Del (also on the keypad), which is
+/// Linux's `Boot` key and like there works only where the kernel translates the keys.
 ///
-/// Returns true when the event was consumed as a VT switch, so the caller can
+/// Returns true when the event was consumed as one of them, so the caller can
 /// keep it out of every client's input ring — otherwise the foreground
 /// application also sees the F-key that moved the display out from under it.
 ///
@@ -1672,14 +1687,15 @@ pub fn chord_key(code: u16, value: i32) -> bool {
     }
     // Key-down only (value 1); autorepeat (2) would queue a switch per repeat.
     if value != 1 { return false; }
-    if code < KEY_F1 || code >= KEY_F1 + VT_COUNT as u16 { return false; }
+    let del = code == KEY_DELETE || code == KEY_KPDOT;
+    if !del && (code < KEY_F1 || code >= KEY_F1 + VT_COUNT as u16) { return false; }
     if CHORD_MODS.load(Ordering::Relaxed) & (MOD_CTRL | MOD_ALT) != (MOD_CTRL | MOD_ALT) {
         return false;
     }
     // The active VT's owner does its own switching when it reads the keyboard
     // itself. Divergence 3 above.
     if !kb_mode_is_text(kb_mode_active_relaxed()) { return false; }
-    switch_request((code - KEY_F1) as usize + 1);
+    if del { request(PENDING_CAD); } else { switch_request((code - KEY_F1) as usize + 1); }
     true
 }
 

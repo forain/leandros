@@ -27,7 +27,7 @@ this page is the explanation.
   ([session.md](session.md#brightness-keys-and-login1-setbrightness)).
 - **Power management is shutdown and reboot only.** Suspend, hibernate and hybrid sleep are
   `NotSupported`; logind "block" inhibitors for shutdown are accepted but not enforced
-  (COSMIC only takes handle-power-key inhibitors); no key generates Ctrl-Alt-Del yet. The
+  (COSMIC only takes handle-power-key inhibitors). The
   power applet's Lock is a no-op (no screen locker exists) and its log-out path to the greeter
   is unverified on hardware. Power off and restart from the greeter and from a user session
   work through login1.

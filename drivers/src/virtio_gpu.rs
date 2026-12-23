@@ -1,6 +1,9 @@
 #[allow(unused_imports)]
 use leandros_lib::mmio::{MmioRd, MmioWr};
+use leandros_lib::virtio_state::{self, VirtioState};
 use alloc::vec::Vec;
+use crate::kenv::pm;
+use crate::vgpu_replay::{Replay, Sent};
 use crate::kenv::pci::{PciDevice, find_device, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
@@ -166,7 +169,22 @@ pub struct VirtioGpuDevice {
     cursor_pos: (u32, u32),
     /// `false` once the cursor has been hidden with `resource_id = 0`.
     cursor_visible: bool,
+    /// Hotspot of the image shown, to show it again after a sleep.
+    cursor_hot: (u32, u32),
+
+    /// The device's setup from before a sleep (`sleep_suspend`).
+    asleep: Option<VirtioState>,
+    /// The commands that make the resources with pages of the guest behind them, in order: a sleep makes the host
+    /// forget its resources. Kept only where a suspend to RAM is possible (`replay_mode`).
+    replay: Replay,
+    replay_mode: ReplayMode,
+    /// Contexts from before a sleep (bit n = id n): the host does not know them any more.
+    ctx_ids_gone: [u64; (CTX_ID_POOL / 64) as usize],
 }
+
+/// `Undecided` until the kernel command line is known: the commands are kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayMode { Undecided, On, Off }
 
 unsafe impl Send for VirtioGpuDevice {}
 unsafe impl Sync for VirtioGpuDevice {}
@@ -575,7 +593,16 @@ const CTRLQ_DEAD_WINDOW_US: u64 = 3_000_000;
 /// `monotonic_us` until which the device is considered dead; 0 = alive.
 static CTRLQ_DEAD_UNTIL_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// From a suspend to the end of the resume the address of the common configuration, else 0. In between the device may
+/// be the running one from before, or one that was reset and must get no command.
+static ASLEEP_CFG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+fn sleep_lost() -> bool {
+    let cfg = ASLEEP_CFG.load(core::sync::atomic::Ordering::Relaxed);
+    cfg != 0 && unsafe { virtio_state::lost(cfg) }
+}
+
 fn ctrlq_dead() -> bool {
+    if sleep_lost() { return true; }
     let u = CTRLQ_DEAD_UNTIL_US.load(core::sync::atomic::Ordering::Relaxed);
     u != 0 && crate::kenv::sched::monotonic_us() < u
 }
@@ -1668,6 +1695,11 @@ impl VirtioGpuDevice {
             cursor_ready: false,
             cursor_pos: (0, 0),
             cursor_visible: false,
+            cursor_hot: (0, 0),
+            asleep: None,
+            replay: Replay::new(),
+            replay_mode: if cfg!(target_arch = "x86_64") { ReplayMode::Undecided } else { ReplayMode::Off },
+            ctx_ids_gone: [0; (CTX_ID_POOL / 64) as usize],
         };
 
         gpu.init_device();
@@ -2560,8 +2592,123 @@ impl VirtioGpuDevice {
                 (notify_cfg as usize + q.notify_off as usize * mult as usize) as *mut u16;
             notify_addr.mmio_write(0);
             CTRLQ_CMDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if self.replay_mode != ReplayMode::Off { self.note_replay(hdr_type, head, payload); }
             Ok((head_idx, fence_id))
         }
+    }
+
+    /// Remember a command that makes a resource (`vgpu_replay`), where a suspend to RAM is possible.
+    fn note_replay(&mut self, hdr_type: u32, head: &[u8], payload: &[u8]) {
+        if !Replay::makes(hdr_type) { return; }
+        if self.replay_mode == ReplayMode::Undecided && crate::kenv::cmdline_known() {
+            let on = crate::kenv::cmdline_word("pm.s3") == Some("1");
+            self.replay_mode = if on { ReplayMode::On } else { ReplayMode::Off };
+            if !on { self.replay = Replay::new(); return; }
+        }
+        self.replay.note(head, payload);
+    }
+
+    /// The command `e` that makes a resource failed for its caller, who gives the pages back.
+    fn forget_failed(&mut self, e: &Inflight) {
+        if self.replay_mode == ReplayMode::Off || !Replay::makes(e.hdr_type) { return; }
+        // The request is at least the header and the resource id long.
+        let head = unsafe { core::slice::from_raw_parts(crate::kenv::mm::phys_to_virt(e.req_phys) as *const u8, 28) };
+        self.replay.forget(Replay::resource_of(head));
+    }
+
+    fn ctx_gone(&self, id: u32) -> bool {
+        id < CTX_ID_POOL && self.ctx_ids_gone[(id / 64) as usize] & (1u64 << (id % 64)) != 0
+    }
+
+    /// The device was reset by a sleep: program it as before, end the commands it has forgotten, make the resources
+    /// again and show what was shown. Contexts cannot come back: they are lost to their owners (ECANCELED), as after
+    /// a hang of the host's GPU.
+    ///
+    /// Err: the device does not take its setup. Ok(false): not every resource is back.
+    fn set_up_again(&mut self, s: &VirtioState) -> Result<bool, ()> {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        let cfg = self.common_cfg as usize;
+        if unsafe { !virtio_state::reset(cfg) || !s.restore(cfg) } { return Err(()); }
+
+        // What the host had answered before the sleep still counts.
+        self.ctrlq_reap(true);
+        self.cursor_reap();
+        self.hold_release();
+        self.hold_stash = usize::MAX;
+        for head in 0..self.inflight.len() {
+            let Some(e) = self.inflight[head] else { continue };
+            // Its submitter, who waits without the device lock, will be told that it failed.
+            if e.sync && !(e.done && e.resp_type == VIRTIO_GPU_RESP_OK_NODATA) { self.forget_failed(&e); }
+            // Answered before the sleep: its submitter still has to fetch the reply.
+            if e.sync && e.done { continue; }
+            if e.fence_id != 0 {
+                if e.orphaned { let _ = CTX_ORPHANS_NOW.fetch_update(Relaxed, Relaxed, |v| v.checked_sub(1)); }
+                self.fence_complete(e.fence_id);
+            }
+            if e.sync {
+                // Its reply stays all zeros, which no caller takes for a success; the caller frees the chain.
+                if let Some(x) = self.inflight[head].as_mut() { x.fence_id = 0; x.done = true; x.resp_type = 0; }
+                sync_chain_done(head);
+                continue;
+            }
+            if let Some(q) = self.queues[0].as_mut() { unsafe { q.free_chain(head as u16); } }
+            self.inflight[head] = None;
+            self.release_buffers(&e, true);
+        }
+        if let Some(q) = self.queues[1].as_mut() {
+            // Cursor commands the host never took: one descriptor and one page each.
+            unsafe {
+                while q.last_used_idx != (*q.avail).idx {
+                    let slot = q.last_used_idx as usize % q.size as usize;
+                    let head = ((q.avail as usize + 4) as *const u16).add(slot).read_volatile();
+                    let phys = (*q.desc.add(head as usize)).addr;
+                    q.free_chain(head);
+                    crate::kenv::mm::buddy::free(phys as usize, 0);
+                    q.last_used_idx = q.last_used_idx.wrapping_add(1);
+                }
+            }
+        }
+        for q in self.queues.iter_mut().flatten() {
+            unsafe { virtio_state::ring_restart(q.avail as *mut u8, q.used as *mut u8, 0); }
+            q.last_used_idx = 0;
+        }
+        CTRLQ_LAST_USED.store(0, Release);
+        self.ctx_ids_parked = [0; (CTX_ID_POOL / 64) as usize];
+        for id in 1..CTX_ID_POOL {
+            let bit = 1u64 << (id % 64);
+            if self.ctx_ids_used[(id / 64) as usize] & bit == 0 { continue; }
+            self.ctx_ids_gone[(id / 64) as usize] |= bit;
+            CTX_LOST[id as usize].store(true, Release);
+        }
+        CTRLQ_DEAD_UNTIL_US.store(0, Relaxed);
+        HOST_GPU_HUNG.store(false, Relaxed);
+        unsafe { virtio_state::start(cfg); }
+        ASLEEP_CFG.store(0, Release);
+        task_reap_event();
+
+        // `cursor_init` makes this one again.
+        self.replay.forget(CURSOR_RESOURCE_ID);
+        // Not recorded a second time while they are sent. The lock is held throughout, so none can go meanwhile.
+        let mode = core::mem::replace(&mut self.replay_mode, ReplayMode::Off);
+        let mut list = core::mem::take(&mut self.replay);
+        let mut ok = list.resend(|r| {
+            let payload = if r.payload.is_empty() { None } else { Some(&r.payload[..]) };
+            match self.submit_checked(&r.head, payload, 64, false, VIRTIO_GPU_RESP_OK_NODATA) {
+                Ok(_) => Sent::Done,
+                Err(()) if ctrlq_dead() => Sent::TimedOut,
+                Err(()) => Sent::Refused,
+            }
+        });
+        self.replay = list;
+        self.replay_mode = mode;
+        // A 2D surface is complete in the guest's memory. Any other is bound again by the next frame.
+        let (id, w, h) = (core::mem::replace(&mut self.current_resource_id, 0), self.scanout_w, self.scanout_h);
+        if !ctrlq_dead() && self.replay.is_2d(id) { ok &= self.flush(id, 0, 0, w, h); }
+        if core::mem::replace(&mut self.cursor_ready, false) && self.cursor_visible && !ctrlq_dead() {
+            let ((hx, hy), (x, y)) = (self.cursor_hot, self.cursor_pos);
+            ok &= self.cursor_init() && self.cursor_present(hx, hy, x, y);
+        }
+        Ok(ok)
     }
 
     /// Make room for a chain of `need` descriptors: reap what has completed,
@@ -2659,7 +2806,7 @@ impl VirtioGpuDevice {
         fenced: bool,
     ) -> Result<(u16, u32), ()> {
         const HDR_LEN: usize = core::mem::size_of::<VirtioGpuCtrlHdr>();
-        if head.len() < HDR_LEN { return Err(()); }
+        if head.len() < HDR_LEN || sleep_lost() { return Err(()); }
         let payload = payload.unwrap_or(&[]);
         let resp_capacity = resp_capacity.max(HDR_LEN);
         let need = if payload.is_empty() { 2 } else { 3 };
@@ -2706,6 +2853,7 @@ impl VirtioGpuDevice {
             crate::kenv::pci::serial_debug("\n");
             // Leave the chain to the reaper: the host may still DMA into it.
             if let Some(e) = self.inflight[head_idx as usize].as_mut() { e.sync = false; }
+            if let Some(e) = self.inflight[head_idx as usize] { self.forget_failed(&e); }
             return Err(());
         }
 
@@ -2713,6 +2861,7 @@ impl VirtioGpuDevice {
             Some(e) => e,
             None => return Err(()),
         };
+        if e.resp_type != VIRTIO_GPU_RESP_OK_NODATA { self.forget_failed(&e); }
         let out = unsafe {
             let resp_virt = crate::kenv::mm::phys_to_virt(e.resp_phys) as *const u8;
             core::slice::from_raw_parts(resp_virt, e.resp_capacity).to_vec()
@@ -2830,6 +2979,7 @@ impl VirtioGpuDevice {
     /// has no free descriptor.  Does not wait for completion.
     fn send_cursor_command(&mut self, cmd: &VirtioGpuUpdateCursor) -> bool {
         self.cursor_reap();
+        if sleep_lost() { return false; }
 
         let notify_cfg = self.notify_cfg;
         let mult = self.notify_off_multiplier;
@@ -2976,6 +3126,7 @@ impl VirtioGpuDevice {
             padding: 0,
         };
         self.cursor_pos = (x, y);
+        self.cursor_hot = (hot_x, hot_y);
         self.cursor_visible = true;
         self.send_cursor_command(&cmd)
     }
@@ -3717,6 +3868,7 @@ impl VirtioGpuDevice {
         if cmds.is_empty() {
             return Err(Submit3dErr::Other);
         }
+        if self.ctx_gone(ctx_id) { return Err(Submit3dErr::Canceled); }
         // A ringed submit needs its own timeline: refuse what has none.
         if let Some(r) = ring_idx {
             if ctx_id as usize >= FENCE_CTXS || r as usize >= FENCE_RINGS { return Err(Submit3dErr::BadRing); }
@@ -4109,6 +4261,12 @@ pub trait GpuSync {
         // the host answers them; mark them before the id is freed so it counts
         // as parked.
         self.dev().ctx_orphan_fences(ctx_id);
+        if self.dev().ctx_gone(ctx_id) {
+            // The host forgot it in a sleep: only the id is left.
+            self.dev().ctx_ids_gone[(ctx_id / 64) as usize] &= !(1u64 << (ctx_id % 64));
+            self.dev().ctx_free_id(ctx_id);
+            return true;
+        }
         let hdr = self.dev().hdr_for(VirtioGpuCmd::CtxDestroy, ctx_id);
         let bytes = unsafe {
             core::slice::from_raw_parts(
@@ -4275,6 +4433,9 @@ pub trait GpuSync {
             padding: 0,
         };
         res_census_unref(resource_id);
+        // Before the command and whatever becomes of it: the caller frees the pages next, and a device that was reset
+        // by a sleep and is not set up again yet refuses it.
+        self.dev().replay.forget(resource_id);
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 &cmd as *const _ as *const u8,
@@ -4554,6 +4715,43 @@ pub fn present() -> bool {
     VIRTIO_GPU.lock().is_some()
 }
 
+static SLEEP: pm::SleepOps =
+    pm::SleepOps { name: "virtio-gpu", phase: pm::pm_phase::GPU, suspend: sleep_suspend, resume: sleep_resume };
+
+/// Give the host half a second to answer what it has; the setup is saved either way.
+fn sleep_suspend() -> Result<&'static str, &'static str> {
+    let end = crate::kenv::sched::monotonic_us() + 500_000;
+    loop {
+        let mut g = VIRTIO_GPU.lock();
+        let Some(gpu) = g.as_mut() else { return Ok("no device") };
+        if gpu.ctrlq_reap(true) { task_reap_event(); }
+        let busy = gpu.inflight.iter().any(|e| e.is_some());
+        if !busy || crate::kenv::sched::monotonic_us() >= end {
+            let cfg = gpu.common_cfg as usize;
+            if gpu.asleep.is_none() { gpu.asleep = Some(unsafe { VirtioState::save(cfg) }); }
+            ASLEEP_CFG.store(cfg, core::sync::atomic::Ordering::Release);
+            return Ok(if busy { "commands in flight" } else { "quiet" });
+        }
+        drop(g);
+        crate::kenv::sched::kthread::msleep(1);
+    }
+}
+
+fn sleep_resume() -> Result<&'static str, &'static str> {
+    let mut g = VIRTIO_GPU.lock();
+    let Some(gpu) = g.as_mut() else { return Ok("no device") };
+    let Some(s) = gpu.asleep else { return Ok("was not asleep") };
+    if !sleep_lost() {
+        gpu.asleep = None;
+        ASLEEP_CFG.store(0, core::sync::atomic::Ordering::Release);
+        return Ok("state kept");
+    }
+    // On an error the commands go on failing at once: `ASLEEP_CFG` stays.
+    let Ok(all) = gpu.set_up_again(&s) else { return Err("the device does not take its setup back") };
+    gpu.asleep = None;
+    if all { Ok("set up again after a reset") } else { Err("running again, but not every resource could be made again") }
+}
+
 pub fn init() {
     // CONFIG_VIRTIO_GPU=n: never probe; VIRTIO_GPU stays None and the DRM /
     // KMS layers fall back as on a machine without the device.
@@ -4565,6 +4763,7 @@ pub fn init() {
     // destroying its resources and scanout and wedging the control queue.
     if gpu.is_none() {
         *gpu = VirtioGpuDevice::new();
+        if gpu.is_some() { pm::register_sleep(&SLEEP); }
     }
 }
 

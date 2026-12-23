@@ -230,6 +230,18 @@ pub mod pm {
     pub fn shutdown_hooks(phase: u32) -> Vec<ShutdownFn> {
         HOOKS.lock().iter().filter(|e| e.1 == phase).map(|e| e.2).collect()
     }
+
+    pub use kmod_abi::{pm_phase, SleepOps};
+    static SLEEP: spin::Mutex<Vec<&'static SleepOps>> = spin::Mutex::new(Vec::new());
+    /// Register the suspend and resume hooks of a driver, once per boot.
+    pub fn register_sleep(o: &'static SleepOps) {
+        let mut l = SLEEP.lock();
+        if !l.iter().any(|x| core::ptr::eq(*x, o)) { l.push(o); }
+    }
+    /// The registered hooks of `phase`, in registration order.
+    pub fn sleep_ops(phase: u32) -> Vec<&'static SleepOps> {
+        SLEEP.lock().iter().filter(|o| o.phase == phase).copied().collect()
+    }
 }
 
 /// What the HDMI audio hardware code (`hdmi_audio::hw`) needs from the kernel; the module build

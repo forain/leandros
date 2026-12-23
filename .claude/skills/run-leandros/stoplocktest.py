@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross,resetlog] -- the machine goes down although a stopped CPU holds locks.
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross,resetlog,fiq] -- the machine goes down although a stopped CPU holds locks.
 
 Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
 virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
@@ -18,6 +18,9 @@ right before the stop. Own boots, each on a clone of the images:
   restart  panic=3 on a panic, panic=-1 on a fault: the report is complete first, then the machine boots again; also with
          every lock held by a stopped CPU, and (x86_64) when the reset itself faults (`stop.test_fault=restart`). (The
          fault part has the opposite: one of its boots runs with panic=0 and must stay.)
+
+  fiq    hold=irqmask with stop.fiq=1 (aarch64, GICv3): a CPU that spins with interrupts masked is stopped too, by a
+         kernel fault, a reboot and a power-off, and the report names none
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
   resetlog  ramlog=<free RAM>:      after `reboot` the next boot prints the device hooks' lines as `[prevreset]`, once only
@@ -189,10 +192,12 @@ def kexec(name, arch, hold):
     return verdict(f"{name} kexec", rc == 0 and held(t, hold), "" if rc == 0 else tail(t))
 
 
-def cycle(name, arch, hold, with_kexec):
-    with Vm(arch, f"stop.test_hold={hold}") as vm:
+def cycle(name, arch, hold, with_kexec, extra=""):
+    with Vm(arch, f"stop.test_hold={hold}{extra}") as vm:
         scale = driver.wait_scale(arch, "uefi")
         if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        if extra and not verdict(f"{name} stop FIQ on", "[GIC] stop FIQ on" in log()):
             return
         if with_kexec and not kexec(name, arch, hold):
             return
@@ -261,9 +266,9 @@ def panic(name, arch, hold):
             screen_check(name)
 
 
-def fault(name, arch, hold):
+def fault(name, arch, hold, extra=""):
     # panic=0 must keep the machine where it is; without the option it stays too.
-    with Vm(arch, "fault.test=60000" + (" panic=0" if hold == "irqoff" else "") + (f" stop.test_hold={hold}" if hold else "")):
+    with Vm(arch, "fault.test=60000" + (" panic=0" if hold == "irqoff" else "") + (f" stop.test_hold={hold}" if hold else "") + extra):
         scale = driver.wait_scale(arch, "uefi")
         what = r"\*\*\* KERNEL EXCEPTION \*\*\*" if arch == "x86_64" else r"\[EXC\] EL1 Sync Fault!"
         end = re.compile(r"fault\.test: deliberate kernel fault.*?--- KERNEL PANIC ---.*?" + what
@@ -333,7 +338,7 @@ def resetlog(name, arch):
 
 
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog", "fiq"]
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
@@ -364,6 +369,9 @@ def main(argv):
         restart("restart all", arch, "panic", 1, hold=ALL)
         if arch == "x86_64":  # aarch64 has PSCI alone: a fault there ends in the hardware watchdog, or stays
             restart("restart broken", arch, "fault", -1, broken=True)
+    if "fiq" in only and arch == "aarch64":
+        fault("fiq fault", arch, "irqmask", " stop.fiq=1")
+        cycle("fiq", arch, "irqmask", True, " stop.fiq=1")
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
     if "resetlog" in only:

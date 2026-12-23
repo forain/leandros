@@ -8006,8 +8006,10 @@ pub fn note_syscall_subkey(sub: u32) {
 #[inline]
 pub fn note_syscall_exit(ret: isize) {
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
-    let nr = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
+    // Only this CPU writes its entry, and not from an interrupt: no locked instruction needed.
+    let nr = CUR_SYSCALL[id].load(Ordering::Relaxed);
     if nr != NO_SYSCALL {
+        CUR_SYSCALL[id].store(NO_SYSCALL, Ordering::Relaxed);
         sysacct::exit(id, CURRENT_TGID[id].load(Ordering::Relaxed), nr, ret);
     }
     let pid = CURRENT_PID[id].load(Ordering::Relaxed);

@@ -331,6 +331,15 @@ fn enter_idmap(target: u64, a: [u64; 5], el2: u64, vbar: u64) -> ! {
     }
 }
 
+/// `stop.fiq=1`: interrupts can be masked on `cpu`; the FIQ gets there all the same and takes it the way of `on_ipi`.
+fn stop_masked(cpu: usize) {
+    log("[KEXEC] cpu");
+    dec(cpu as u64);
+    log(" has interrupts masked: stop FIQ\n");
+    arch_aarch64::exception::FIQ_STOP.store(on_ipi as fn() -> ! as usize, Ordering::Release);
+    arch_aarch64::gic::send_stop_fiq(cpu);
+}
+
 /// Set on entry to `final_cpu0`: a spin inside it (logging -> serial) must not
 /// re-enter `final_cpu0` via divert -> on_ipi.
 static FINAL: AtomicBool = AtomicBool::new(false);
@@ -472,6 +481,14 @@ pub fn stop_and_jump() -> ! {
     sched::wedge::PARK_HOOK.store(park_hook as fn() as usize, Ordering::Release);
     spin::held::set_park_hook(park_hook);
     if me == 0 { final_cpu0() }
+    if arch_aarch64::gic::stop_fiq() {
+        // CPU 0 goes on from here. Where it has interrupts masked nobody else is left to stop it.
+        let t0 = arch_aarch64::timer::monotonic_ns();
+        while !FINAL.load(Ordering::Acquire) && arch_aarch64::timer::monotonic_ns().wrapping_sub(t0) < 500_000_000 {
+            core::hint::spin_loop();
+        }
+        if !FINAL.load(Ordering::Acquire) { stop_masked(0); }
+    }
     park_off()
 }
 
@@ -502,12 +519,17 @@ fn final_cpu0() -> ! {
             w.read_volatile() != 0
         };
         let mut ok = arrived();
+        let mut fiq = arch_aarch64::gic::stop_fiq();
         while !ok && arch_aarch64::timer::monotonic_ns().wrapping_sub(t0) < 2_000_000_000 {
             core::hint::spin_loop();
             ok = arrived();
             // A SGI that landed in a window where the CPU could not take it
             // (or was lost) is sent again.
             let now = arch_aarch64::timer::monotonic_ns();
+            if !ok && fiq && now.wrapping_sub(t0) >= 500_000_000 {
+                fiq = false;
+                stop_masked(i);
+            }
             if !ok && now.wrapping_sub(resent) >= 100_000_000 {
                 resent = now;
                 arch_aarch64::gic::send_sgi(i, arch_aarch64::gic::SGI_RESCHED);
