@@ -12724,9 +12724,13 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     let fl = if hidden { vfs::MountFlags::default() } else { vfs::MountFlags::from_ms(flags) };
     match crate::fstype::serve_mount(&ty, None, mp, vfs::MountFlags { rdonly: ro, ..fl }, false, make) {
         Ok(port) => {
-            // Linux SB_I_NODEV: device nodes on a file system mounted from a user namespace do not open.
+            // Linux SB_I_NODEV: device nodes on a file system mounted from a user namespace do not open, whatever the flags of
+            // a mount of it are or become.
             if cred.view.ns != 0 {
-                if let Some(sv) = fscore::serve::get(port) { sv.nodev.store(true, core::sync::atomic::Ordering::Relaxed); }
+                if let Some(sv) = fscore::serve::get(port) {
+                    sv.nodev.store(true, core::sync::atomic::Ordering::Relaxed);
+                    sv.untrusted.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
             }
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
             // (=m: the module installs the same hook through `kapi_serve_pc_inval` once the mount is bound.)
