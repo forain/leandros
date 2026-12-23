@@ -2542,11 +2542,12 @@ pub fn steal_mounted_file(pid: u32, fd: usize) -> Option<(u32, u32)> {
 
 /// The open object behind an fd, as (kind tag, object id), for the kinds whose
 /// object is shared by `dup`/fork: two fds with the same identity name the
-/// same open file. None for kinds with no shared object id.
+/// same open file. A pipe's and a pty's id has its generation: the number alone may be another one's after the last close.
+/// None for kinds with no shared object id.
 pub fn fd_object_identity(k: &VnodeKind) -> Option<(u8, u64)> {
     match *k {
-        VnodeKind::Pipe { ring, is_write, .. } => Some((1, (ring.index() as u64) << 1 | is_write as u64)),
-        VnodeKind::Pty { pair, is_master } => Some((2, (pair.slot() as u64) << 1 | is_master as u64)),
+        VnodeKind::Pipe { ring, is_write, .. } => Some((if is_write { 9 } else { 1 }, ring.to_bits())),
+        VnodeKind::Pty { pair, is_master } => Some((if is_master { 10 } else { 2 }, pair.bits())),
         VnodeKind::TmpFile { idx, .. } => Some((3, idx as u64)),
         VnodeKind::EventFd { slot } => Some((4, slot as u64)),
         VnodeKind::Mq { slot } => Some((8, slot as u64)),

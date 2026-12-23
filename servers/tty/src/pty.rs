@@ -269,6 +269,8 @@ impl Pty {
 pub struct PairId(u64);
 const _: () = assert!(MAX_PTYS <= 1 << 16);
 impl PairId {
+    /// Slot and generation in one number: another one for every pair there ever was.
+    pub fn bits(self) -> u64 { self.0 }
     /// Index of the pair's slot, for tables kept beside the pool, inode numbers and poll tags.
     #[inline]
     pub fn slot(self) -> usize { (self.0 & 0xffff) as usize }

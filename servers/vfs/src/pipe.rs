@@ -212,7 +212,7 @@ impl RingId {
     /// The ring's number: for names and wake keys, no way to a ring.
     #[inline]
     pub fn index(self) -> usize { self.idx as usize }
-    pub(super) fn to_bits(self) -> u64 { (self.gen as u64) << 32 | self.idx as u64 }
+    pub fn to_bits(self) -> u64 { (self.gen as u64) << 32 | self.idx as u64 }
     pub(super) fn from_bits(b: u64) -> RingId { RingId { idx: b as u32, gen: (b >> 32) as u32 } }
 }
 
