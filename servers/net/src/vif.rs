@@ -48,6 +48,11 @@ pub(crate) fn sid_by_index(ns: u16, index: u32) -> Option<Sid> {
 /// The interface index of a dynamic sid in its namespace.
 pub(crate) fn index_of(sid: Sid) -> Option<u32> { VIFS.lock().get(sid as usize)?.as_ref().map(|x| x.ifindex) }
 
+/// The interface index of any stack in its namespace; 0 when a dynamic one is gone. Takes VIFS for a dynamic one.
+pub(crate) fn ifindex(sid: Sid) -> u32 {
+    if (FIRST_DYN as usize..crate::iface::SHARD_BASE).contains(&(sid as usize)) { index_of(sid).unwrap_or(0) } else { crate::iface::ifindex(sid) }
+}
+
 /// Every live dynamic sid, any namespace (for lookups by listener id, /proc).
 pub(crate) fn all_dyn_sids() -> Vec<Sid> {
     let v = VIFS.lock();

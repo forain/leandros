@@ -9046,7 +9046,7 @@ fn udp_cmsgs(recv: u8, recv6: u8, m: &RxMeta) -> alloc::vec::Vec<u8> {
     }
     if recv & RECV_PKTINFO != 0 && m.dst.is_some() {
         let mut d = [0u8; 12];
-        d[0..4].copy_from_slice(&(iface::ifindex(m.sid) as i32).to_ne_bytes());
+        d[0..4].copy_from_slice(&(vif::ifindex(m.sid) as i32).to_ne_bytes());
         d[4..8].copy_from_slice(&v4(m.spec_dst));
         d[8..12].copy_from_slice(&v4(m.dst));
         put(IPPROTO_IP, IP_PKTINFO, &d);
@@ -9068,7 +9068,7 @@ fn udp_cmsgs(recv: u8, recv6: u8, m: &RxMeta) -> alloc::vec::Vec<u8> {
                 None => [0; 16],
             };
             d[0..16].copy_from_slice(&a);
-            d[16..20].copy_from_slice(&iface::ifindex(m.sid).to_ne_bytes());
+            d[16..20].copy_from_slice(&vif::ifindex(m.sid).to_ne_bytes());
             put(IPPROTO_IPV6 as i32, IPV6_PKTINFO as i32, &d);
         }
         if recv6 & RECV6_HOPLIMIT != 0 {
