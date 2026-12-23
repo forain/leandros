@@ -889,8 +889,12 @@ static void group_O(const char *tag)
     T("ro_mount_rw", mount("none", MPT, NULL, MS_REMOUNT, NULL) == 0);
     fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);
     T("ro_mount_rw_create", fd >= 0 && write(fd, "n", 1) == 1);
+    /* in use by an open file, then by a cwd: EBUSY, also with MNT_FORCE (an overlay waits for no server) */
+    T("umount_open_ebusy", umount(MPT) == -1 && errno == EBUSY && umount2(MPT, MNT_FORCE) == -1 && errno == EBUSY && write(fd, "n", 1) == 1);
     if (fd >= 0) close(fd);
-    um();
+    T("umount_cwd_ebusy", chdir(MPT) == 0 && umount(MPT) == -1 && errno == EBUSY);
+    if (chdir("/")) printf("# chdir / failed\n");
+    T("umount_idle", umount(MPT) == 0);
 #undef T
 }
 

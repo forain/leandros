@@ -635,7 +635,7 @@ fn serve_unmount(mp: &str, port: u32) -> bool {
 }
 
 /// `UmountFn` of every Serve-based type. A mount with an open file, a mapping or a task's cwd inside is EBUSY (FUSE and
-/// xfs; overlay keeps its own rule) unless MNT_DETACH, or MNT_FORCE of a REMOTE one; MNT_DETACH removes the mount from the path tree now and
+/// overlay included) unless MNT_DETACH, or MNT_FORCE of a REMOTE one; MNT_DETACH removes the mount from the path tree now and
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
@@ -655,7 +655,7 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         let found = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
         if let Some((name, open)) = found {
             held = open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
-            if check && name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
+            if check && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
         }
     }
     if detach && !force && held {
