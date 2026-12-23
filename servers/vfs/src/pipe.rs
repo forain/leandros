@@ -53,9 +53,13 @@ pub const PIPE_BUF: usize = 4096;
 // what a runaway pipe() loop can pin: 16384 live pipes is 256 MiB of buffers.
 pub(super) const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
 
+/// A ring's memory. It is not cleared when a pipe gets it (Linux doesn't either): only the `count` bytes from `read_pos` on
+/// were written by this pipe, and nothing else may be read ([`PipeRing::peek`]).
+pub(super) type RingBuf = alloc::vec::Vec<core::mem::MaybeUninit<u8>>;
+
 pub(super) struct PipeRing {
     /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
-    pub(super) buf:         alloc::vec::Vec<u8>,
+    buf:                    RingBuf,
     pub(super) read_pos:    usize,
     pub(super) write_pos:   usize,
     pub(super) count:       usize,
@@ -158,8 +162,8 @@ impl PipeRing {
         // SAFETY: both pieces lie in `buf` (PIPE_RING_SIZE bytes while the ring has an end). The system call
         // checked that `dst` is user memory; the copy survives a fault in it.
         unsafe {
-            sched::uaccess::copy_raw_nofault(dst, self.buf.as_ptr().add(self.read_pos), first) == 0
-                && sched::uaccess::copy_raw_nofault(dst.wrapping_add(first), self.buf.as_ptr(), n - first) == 0
+            sched::uaccess::copy_raw_nofault(dst, self.buf.as_ptr().cast::<u8>().add(self.read_pos), first) == 0
+                && sched::uaccess::copy_raw_nofault(dst.wrapping_add(first), self.buf.as_ptr().cast(), n - first) == 0
         }
     }
     /// Take `n` bytes from the front.
@@ -174,8 +178,8 @@ impl PipeRing {
         let first = n.min(PIPE_RING_SIZE - self.write_pos);
         // SAFETY: as in `peek`.
         unsafe {
-            sched::uaccess::copy_raw_nofault(self.buf.as_mut_ptr().add(self.write_pos), src, first) == 0
-                && sched::uaccess::copy_raw_nofault(self.buf.as_mut_ptr(), src.wrapping_add(first), n - first) == 0
+            sched::uaccess::copy_raw_nofault(self.buf.as_mut_ptr().cast::<u8>().add(self.write_pos), src, first) == 0
+                && sched::uaccess::copy_raw_nofault(self.buf.as_mut_ptr().cast(), src.wrapping_add(first), n - first) == 0
         }
     }
     /// The `n` bytes [`fill`](Self::fill) copied are in the pipe now.
@@ -186,7 +190,7 @@ impl PipeRing {
     }
 
     /// A ring from `RINGS` begins its life as a pipe.
-    fn begin(&mut self, buf: alloc::vec::Vec<u8>, payer: u32, meta: xattr::FileMeta) {
+    fn begin(&mut self, buf: RingBuf, payer: u32, meta: xattr::FileMeta) {
         self.buf = buf;
         self.payer = Some(payer);
         self.meta = meta;
@@ -196,7 +200,7 @@ impl PipeRing {
     /// With no end left, unread bytes and the buffer go (into `trash`, for the caller to free after the lock). True: the
     /// ring itself is unused too, so the caller must [`give_back`] it, and is not killed before it has. A splice's
     /// reservation keeps it a little longer.
-    fn settle(&mut self, trash: &mut (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)) -> bool {
+    fn settle(&mut self, trash: &mut (RingBuf, alloc::vec::Vec<u8>)) -> bool {
         if !self.live || self.readers != 0 || self.writers != 0 { return false; }
         self.read_pos = 0;
         self.write_pos = 0;
@@ -313,7 +317,7 @@ fn grow(seen: usize) -> bool {
 }
 
 /// A ring for pipe(2) with one end of each kind; `meta`: its owner and mode. Err: the user's share, the limit, or no memory.
-pub(super) fn new_pipe(buf: alloc::vec::Vec<u8>, payer: sched::share::Payer, meta: xattr::FileMeta) -> Result<RingId, sched::share::Refused> {
+pub(super) fn new_pipe(buf: RingBuf, payer: sched::share::Payer, meta: xattr::FileMeta) -> Result<RingId, sched::share::Refused> {
     let i = loop {
         let seen = {
             let mut t = RINGS.lock();
@@ -343,7 +347,7 @@ fn give_back(id: RingId) {
 /// The locked ring of the named FIFO (`port`, `key`); made when there is none, or ENXIO if not `make`. The caller
 /// registers its end before it lets the lock go. A new one counts for `payer`.
 pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool, payer: sched::share::Payer) -> Result<(RingId, RingGuard), i32> {
-    let mut new: Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> = None;
+    let mut new: Option<(RingBuf, alloc::vec::Vec<u8>)> = None;
     loop {
         let mut t = RINGS.lock();
         for f in t.fifos.iter() {
@@ -455,10 +459,11 @@ pub(super) fn ring_may(pid: u32, who: &RingIdent, want: u8) -> bool {
 }
 
 /// The buffer of a new ring; allocated with no lock held.
-pub(super) fn new_buf() -> Option<alloc::vec::Vec<u8>> {
-    let mut buf = alloc::vec::Vec::new();
+pub(super) fn new_buf() -> Option<RingBuf> {
+    let mut buf = RingBuf::new();
     buf.try_reserve_exact(PIPE_RING_SIZE).ok()?;
-    buf.resize(PIPE_RING_SIZE, 0u8);
+    // SAFETY: the memory is there, and `MaybeUninit` bytes need no value.
+    unsafe { buf.set_len(PIPE_RING_SIZE); }
     Some(buf)
 }
 
@@ -853,10 +858,10 @@ pub fn pipe_to_pipe(src: RingId, dst: RingId, max: usize, peek: bool) -> Result<
         let dst_empty = d.count == 0;
         let src_full = s.free() < PIPE_BUF;
         let first = n.min(PIPE_RING_SIZE - s.read_pos);
-        if !d.fill(s.buf[s.read_pos..].as_ptr(), first) { return Err(-11); }
+        if !d.fill(s.buf[s.read_pos..].as_ptr().cast(), first) { return Err(-11); }
         d.append(first);
         if n > first {
-            if !d.fill(s.buf.as_ptr(), n - first) { return Err(-11); }
+            if !d.fill(s.buf.as_ptr().cast(), n - first) { return Err(-11); }
             d.append(n - first);
         }
         if !peek { s.consume(n); }
