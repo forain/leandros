@@ -123,7 +123,7 @@ Kernel-side CPU questions — "is this process busy, or is the kernel busy on it
 - `/proc/lockstat` carries `spin_held <sum over CPUs> <switch violations> <sleep violations>`: the count of `spin::Mutex` guards believed held. A persistent non-zero sum on an idle machine means a release path forgot to decrement ([invariants](../kernel/invariants.md#a-fault-kill-and-a-forgotten-guard-must-leave-the-lock-accounting-balanced)).
 - `sched.check=N` runs the scheduler consistency checker every N seconds; wake attribution (`kwake`, `widen`, `dlscan`, `w4scan`, `fdclose`, `fddup`) is in `/proc/wakestat` and `/proc/rqhold`.
 - `/proc/pcipm` dumps the LTR/L1SS/AER registers per PCI function, to compare a cold boot with a kexec'd one.
-- `/proc/klog` and `dmesg` (also on the Pi); after a kexec the previous kernel's last lines come back as `[prevkexec] ...`.
+- `/proc/klog` and `dmesg` (also on the Pi); after a kexec the previous kernel's last lines come back as `[prevkexec] ...`, and after a restart of the Pi as `[prevreset] ...`.
 - `[EPOLL] torn|foreign wait snapshot` lines name the failure class of a corrupted epoll snapshot ([event-loop.md](../kernel/event-loop.md#wake-keys-and-the-epoll-wait-snapshot-after-october-2026)); `[SMAP] audit:` lists raw user accesses under `pan=audit`; `[BUDDY] CORRUPT LINK` after a kexec means a bus master was left running.
 - **A kernel that wedges with all CPUs spinning:** the QEMU monitor's `info registers -a` on the hung guest (once per CPU, not polled under HVF) showed which CPUs spun in a lock's slow path and which lock; this is how the `ipcregress` livelock was found. On the Pi 5, `piwedge` diagnostics use a lock-free raw-UART path (IRQ trail, stage markers), and a panic resets the board after 5 s (`panic.reset`).
 

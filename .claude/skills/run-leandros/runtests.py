@@ -1096,7 +1096,7 @@ SUITES = {
     "powerctl": ["host:powerctltest.py"],
     "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],
-    # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks (own boots).
+    # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
     "stoplock": ["host:stoplocktest.py"],
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
     "wdt": ["host:wdttest.py"],

@@ -18,6 +18,14 @@
 //! `[prevkexec] ...` lines once memory is up ([`replay`]) and frees it.
 //!
 //! Buffer layout: magic u64, text length u32, capacity u32, then the text.
+//!
+//! The same buffer at a fixed address ([`reset_area`], Linux's ramoops) keeps
+//! the last lines of a restart. They come after the kernel log's final flush:
+//! the device hooks that stop the disk's own DMA cannot be logged to that disk.
+//! A reset leaves the RAM as it is, so the next LeandrOS boot prints them as
+//! `[prevreset] ...`. Every line is written back to RAM at once, so a restart
+//! that hangs until the watchdog ends it shows how far it came. A power cut, or
+//! another system booted in between, loses them.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -48,6 +56,44 @@ pub fn start(phys: u64) {
     ACTIVE.store(true, Ordering::Release);
 }
 
+/// Lines go to the reset area: write each back to RAM (nothing cleans it later).
+static TO_RAM: AtomicBool = AtomicBool::new(false);
+/// The reset area this boot has reserved; 0 = none.
+static RESET_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// `ramlog=<phys>` moves the reset area, `0` turns it off. Default: Pi 5 only,
+/// where the Raspberry Pi kernel's own ramoops overlay puts it; on other
+/// machines nobody promises that the firmware leaves an address alone.
+fn reset_area() -> u64 {
+    crate::cmdline_knob("ramlog").and_then(crate::parse_num)
+        .unwrap_or(if cfg!(feature = "rpi5") { 0x0b00_0000 } else { 0 })
+}
+
+/// A restart, power-off or halt begins: capture into the reset area.
+pub fn start_reset() {
+    let p = RESET_PHYS.load(Ordering::Acquire);
+    if p == 0 { return; }
+    TO_RAM.store(true, Ordering::Relaxed);
+    start(p);
+    clean(mm::phys_to_virt(p as usize), HDR);
+}
+
+/// Write `[va, va + n)` back to RAM. x86 keeps its caches coherent up to the
+/// reset of a virtual machine; there this does nothing.
+fn clean(va: usize, n: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut p = va & !63;
+        while p < va + n {
+            core::arch::asm!("dc cvac, {}", in(reg) p, options(nostack));
+            p += 64;
+        }
+        core::arch::asm!("dsb sy", options(nostack));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (va, n);
+}
+
 /// Stop without handing anything over (the kexec failed before shutdown).
 pub fn cancel() { ACTIVE.store(false, Ordering::Release); }
 
@@ -65,6 +111,10 @@ pub fn tee(b: &[u8]) {
         // Monotonic enough: `seal` writes the final value.
         core::ptr::write_volatile((va + 8) as *mut u32, (p + n) as u32);
     }
+    if TO_RAM.load(Ordering::Relaxed) {
+        clean(va + HDR + p, n);
+        clean(va, HDR);
+    }
 }
 
 /// Last thing before the purgatory jump (one CPU left): stop, write the
@@ -75,15 +125,7 @@ pub fn seal() {
     let va = VA.load(Ordering::Acquire);
     let len = POS.load(Ordering::Relaxed).min(CAP);
     unsafe { core::ptr::write_volatile((va + 8) as *mut u32, len as u32); }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let mut p = va;
-        while p < va + SIZE {
-            core::arch::asm!("dc cvac, {}", in(reg) p, options(nostack));
-            p += 64;
-        }
-        core::arch::asm!("dsb sy", options(nostack));
-    }
+    clean(va, SIZE);
 }
 
 // ── the new kernel ──────────────────────────────────────────────────────────
@@ -112,6 +154,15 @@ pub(super) fn in_available_union(bi: &boot::BootInfo, s: u64, e: u64) -> bool {
 }
 
 pub fn reserve_early(bi: &boot::BootInfo) {
+    let r = reset_area();
+    if r != 0 {
+        if r & 0xfff == 0 && r.checked_add(SIZE as u64).map_or(false, |e| in_available_union(bi, r, e)) {
+            mm::buddy::reserve_range(r as usize, r as usize + SIZE);
+            RESET_PHYS.store(r, Ordering::Release);
+        } else {
+            crate::serial_print_str("[early] ramlog: not page-aligned usable RAM, off\n");
+        }
+    }
     let Some((p, s)) = boot::kexec_prevlog() else { return };
     let ok = p & 0xfff == 0 && s >= 4096 && s <= 64 * 1024 && s & 0xfff == 0
         && in_available_union(bi, p, p + s);
@@ -134,36 +185,49 @@ pub fn reserve_early(bi: &boot::BootInfo) {
     FREEABLE.store(true, Ordering::Relaxed);
 }
 
-/// After `mm` is up: print the previous kernel's lines as `[prevkexec] ...`
-/// (console + kernel log, so they reach the persistent log), then give the
-/// pages to the allocator.
-pub fn replay() {
-    if !FREEABLE.swap(false, Ordering::AcqRel) { return; }
-    let (s, e) = (HELD[0].load(Ordering::Relaxed) as usize, HELD[1].load(Ordering::Relaxed) as usize);
-    let va = mm::phys_to_virt(s);
+/// Print the text in the `size`-byte buffer at `va`; false without the magic.
+fn print_buffer(tag: &str, va: usize, size: usize, what: &str) -> bool {
     let magic = unsafe { core::ptr::read_volatile(va as *const u64) };
     let len = unsafe { core::ptr::read_volatile((va + 8) as *const u32) } as usize;
-    if magic != MAGIC {
+    if magic != MAGIC { return false; }
+    let len = len.min(size - HDR);
+    let text = unsafe { core::slice::from_raw_parts((va + HDR) as *const u8, len) };
+    let lines = text.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count();
+    print_line(tag, alloc::format!("{} bytes, {} lines from the previous kernel's {}:", len, lines, what).as_bytes());
+    for l in text.split(|&b| b == b'\n') {
+        if !l.is_empty() { print_line(tag, l); }
+    }
+    print_line(tag, b"end");
+    true
+}
+
+/// After `mm` is up: print the previous kernel's lines as `[prevkexec] ...`
+/// or `[prevreset] ...` (console + kernel log, so they reach the persistent
+/// log). The kexec buffer then goes to the allocator, the reset area stays.
+pub fn replay() {
+    let r = RESET_PHYS.load(Ordering::Acquire);
+    if r != 0 {
+        let va = mm::phys_to_virt(r as usize);
+        // After a kexec there was no reset: what is there is older than the last boot.
+        if boot::kexec_prevlog().is_none() { print_buffer("[prevreset] ", va, SIZE, "restart"); }
+        // Once only: a later reset that writes nothing (panic, watchdog) must not show it again.
+        unsafe { core::ptr::write_volatile(va as *mut u64, 0); }
+        clean(va, HDR);
+    }
+    if !FREEABLE.swap(false, Ordering::AcqRel) { return; }
+    let (s, e) = (HELD[0].load(Ordering::Relaxed) as usize, HELD[1].load(Ordering::Relaxed) as usize);
+    if !print_buffer("[prevkexec] ", mm::phys_to_virt(s), e - s, "kexec") {
         crate::serial_print_str("[prevkexec] no log in the handed-over buffer (bad magic)\n");
-    } else {
-        let len = len.min(e - s - HDR);
-        let text = unsafe { core::slice::from_raw_parts((va + HDR) as *const u8, len) };
-        let lines = text.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count();
-        print_line(alloc::format!("{} bytes, {} lines from the previous kernel's kexec:", len, lines).as_bytes());
-        for l in text.split(|&b| b == b'\n') {
-            if !l.is_empty() { print_line(l); }
-        }
-        print_line(b"end");
     }
     let pages = mm::buddy::release_reserved(s, e);
     crate::serial_print_str(&alloc::format!("[prevkexec] buffer {:#x}-{:#x} freed ({} pages)\n", s, e, pages));
 }
 
-/// One `[prevkexec] ` line, non-printable bytes as `?`, split at 200 bytes.
-fn print_line(l: &[u8]) {
+/// One line after the 12-byte `tag`, non-printable bytes as `?`, split at 200 bytes.
+fn print_line(tag: &str, l: &[u8]) {
     for chunk in l.chunks(200) {
         let mut b = [0u8; 200 + 13];
-        b[..12].copy_from_slice(b"[prevkexec] ");
+        b[..12].copy_from_slice(tag.as_bytes());
         let mut n = 12;
         for &c in chunk {
             b[n] = if c == b'\t' || (0x20..0x7f).contains(&c) { c } else { b'?' };
