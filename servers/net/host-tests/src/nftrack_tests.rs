@@ -11,6 +11,12 @@ const SYN: u8 = 2;
 const RST: u8 = 4;
 const ACK: u8 = 16;
 
+/// Packet `i` of a protocol without ports, each from another address.
+fn other(to: u8, i: u32) -> Vec<u8> {
+    let mut p = ip(false, 0, to, 253, &[0; 8]);
+    p[13..16].copy_from_slice(&i.to_be_bytes()[1..]);
+    p
+}
 /// An IP packet; the hosts are 10.89.1.n or fd00::n.
 fn ip(v6: bool, from: u8, to: u8, l4: u8, body: &[u8]) -> Vec<u8> {
     let mut p;
@@ -157,6 +163,23 @@ fn flows_between_bridges() {
     // One closes, one more opens.
     assert!(conn(7, 1, held[0], &[RST]));
     assert!((0..64).any(|_| conn(7, 1, 200_000, &open)));
+    // Answered pings of many containers fill the table and give way; what is open stays.
+    let mut lost = 0;
+    for by in 20..36u8 {
+        for i in 0..4000u32 {
+            let id = [i as u8, (i >> 8) as u8];
+            if !(go(by, 7000, &icmp(false, by, 200, 8, &id)) && go(99, 7000, &icmp(false, 200, by, 0, &id))) { lost += 1; }
+        }
+    }
+    assert_eq!(lost, 0);
+    assert!((0..1000).all(|i| conn(10, 7000, i, &open)));
+    assert!((0..1000).all(|i| conn(8, 7000, i, &[ACK])) && (0..1000).all(|i| conn(10, 7000, i, &[ACK])));
+    assert_eq!((count(8), count(10)), (1000, 1000));
+    // Flows of other protocols live long, and give way too.
+    assert!((0..40_000).all(|i| go(40 + (i / 4000) as u8, 7100, &other(200, i))));
+    assert!((40..50).map(count).sum::<u32>() > 20_000);
+    assert!((0..1000).all(|i| conn(11, 7100, i, &open)));
+    assert!((0..1000).all(|i| conn(8, 7100, i, &[ACK])) && (0..1000).all(|i| conn(10, 7100, i, &[ACK])));
     forget_port(7);
     assert_eq!((count(7), count(8)), (0, 1000));
     assert!(conn(7, 1, 300_000, &open));

@@ -74,8 +74,9 @@ impl Flow {
             _ => 600,
         }
     }
-    /// What Linux's early drop takes: closed or closing, or never an exchange of some length.
-    fn cheap(&self, l4: u8) -> bool { self.closed() || match l4 { TCP => !self.est, _ => self.ttl(l4) <= 30 * SEC } }
+    /// What Linux's early drop takes: closed or closing, or never an exchange of some length. Only TCP and UDP know such a
+    /// thing; flows of all other protocols are cheap however long they live.
+    fn cheap(&self, l4: u8) -> bool { self.closed() || match l4 { TCP => !self.est, UDP => self.ttl(l4) <= 30 * SEC, _ => true } }
     fn closed(&self) -> bool { self.rst || self.fins == 3 }
     fn live(&self, now: u64, l4: u8) -> bool { now.saturating_sub(self.last) < self.ttl(l4) }
 }
@@ -106,14 +107,17 @@ impl Flows {
     }
 
     /// A slot for `k`: a free one, else one of a flow that is over, else in a
-    /// larger table, else the oldest one that is closed or that nobody answered.
+    /// larger table, else the oldest one that is closed or that nobody answered,
+    /// else the oldest cheap one. None only among eight long exchanges; Linux drops
+    /// the packet too when no flow can give way.
     fn slot(&mut self, now: u64, k: &Key) -> Option<usize> {
         loop {
             let r = self.set(k);
             let old = |e: &Option<(Key, Flow)>| e.as_ref().map_or(true, |(k, f)| !f.live(now, k.l4));
             if let Some(i) = r.clone().find(|&i| self.slots[i].is_some_and(|e| e.0 == *k)).or_else(|| r.clone().find(|&i| old(&self.slots[i]))) { return Some(i); }
             if self.slots.len() >= self.max || !self.grow() {
-                return r.filter(|&i| self.slots[i].is_some_and(|e| !e.1.replied || e.1.closed())).min_by_key(|&i| self.slots[i].map_or(0, |e| e.1.last));
+                return r.filter(|&i| self.slots[i].is_some_and(|(k, f)| f.cheap(k.l4)))
+                    .min_by_key(|&i| self.slots[i].map_or((false, 0), |(_, f)| (f.replied && !f.closed(), f.last)));
             }
         }
     }
