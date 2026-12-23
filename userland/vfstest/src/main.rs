@@ -4870,6 +4870,10 @@ unsafe fn fsx_fuse_ctx(fdnum: i32) -> isize {
     let fd = fsx_open(b"fuse\0");
     if fd < 0 { return -1; }
     if fsx_str(fd, b"source\0", b"vt\0") != 0 { return -1; }
+    // (Without these three a FUSE mount is EINVAL.)
+    for (k, v) in [(&b"rootmode\0"[..], &b"40000\0"[..]), (b"user_id\0", b"0\0"), (b"group_id\0", b"0\0")] {
+        if fsx_str(fd, k, v) != 0 { return -1; }
+    }
     if syscall5(SYS_FSCONFIG_RAW, fd as usize, 5, b"fd\0".as_ptr() as usize, 0, fdnum as usize) as isize != 0 { return -1; }
     if fsx_cmd(fd, FSC_CREATE) != 0 { return -1; }
     fd
