@@ -56,7 +56,7 @@ Venus is not available on macOS with any QEMU today: upstream virglrenderer's Ve
 - [console.md](console.md) — the framebuffer console: bitmap font, VT emulator, atomic writes, write-back shadow, write-combining, and how it arbitrates the scanout with DRM clients.
 - [vulkan-venus.md](vulkan-venus.md) — Vulkan through Venus: capset, render node, the kernel pieces Mesa needed, and how presenting was proven.
 - [zink-and-virgl.md](zink-and-virgl.md) — COSMIC on Zink and on virgl, the Mac GPU path, host-side workarounds, and measured performance.
-- [mesa.md](mesa.md) — the Mesa ports: how they are built and where they come from, which drivers ship, patches, the drirc file, and the v3d driver for the Raspberry Pi 5.
+- [mesa.md](mesa.md) — the Mesa packages: where they come from, which drivers ship, patches, the drirc file, and the v3d driver for the Raspberry Pi 5.
 
 ## See also
 

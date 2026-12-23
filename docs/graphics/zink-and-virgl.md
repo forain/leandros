@@ -81,7 +81,7 @@ guest Mesa virgl → virtio-gpu-gl → virglrenderer 1.3.0 → libepoxy (EGL on 
 
 The `--angle-vulkan` variant is the one the runner prefers (`~/.local/qemu-gpu-gles31` before `~/.local/qemu-gpu`), because wgpu — and so every libcosmic client — needs GLES 3.1 with storage buffers. ANGLE's Metal backend stops at ES 3.0 upstream; ANGLE on MoltenVK was capped at ES 2.0 by a single missing extension, `VK_EXT_provoking_vertex` (Metal has no last-vertex convention), and lifting that cap on Apple gives ES 3.1 with 19 vertex and 23 fragment SSBOs on an M4 Max, at the cost of flat varyings taking the first vertex. Apple's desktop GL 4.1 was a dead end (no SSBOs, no compute). The display is `egl-headless` with the pixels over VNC; the runner opens a Screen Sharing viewer.
 
-Patches carried for this host (in [`scripts/mac-qemu-gpu/patches`](../../scripts/mac-qemu-gpu/patches) and [`ports/mesa/patches`](../../ports/mesa/patches)):
+Patches carried for this host (in [`scripts/mac-qemu-gpu/patches`](../../scripts/mac-qemu-gpu/patches) and [`mesa-leandros`](https://github.com/forain/leandros-apk/tree/main/leandros/mesa-leandros)):
 
 | Patch | Problem it fixes |
 |---|---|
