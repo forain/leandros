@@ -94,6 +94,7 @@ fn on_ns_gone(id: sched::ns::NsId) {
 /// Install the hook (once, from the daemon's start).
 pub(crate) fn init() {
     sched::ns::add_ns_gone_hook(on_ns_gone);
+    sched::ns::set_new_net_hook(claim);
     sched::ns::set_lo_hook(set_lo);
     sched::ns::set_ifnames_hook(ifnames);
 }
@@ -135,7 +136,8 @@ pub(crate) fn lo_up_sid(ns: u16) -> Option<Sid> {
 }
 
 /// A previous owner of namespace id `ns` may not have been reaped yet: do it
-/// now, before the new owner creates or looks up any state under the id.
+/// now, before the new owner creates or looks up any state under the id. Runs
+/// when a namespace is created (the daemon can take up to a second).
 pub(crate) fn claim(ns: u16) {
     if reap(ns) { finish_dying(false); }
 }

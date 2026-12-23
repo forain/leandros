@@ -352,6 +352,13 @@ pub fn add_ns_gone_hook(f: fn(NsId)) {
     assert!(free, "too many namespace hooks");
 }
 
+static NEW_NET_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the callback run in the creating task for each new network
+/// namespace, before anybody can use it: the id may have been another one's
+/// a moment ago, and what is still kept for that one has to go first.
+pub fn set_new_net_hook(f: fn(NsId)) { NEW_NET_HOOK.store(f as usize, Release); }
+
 /// Owner user namespace recorded for namespace `id`.
 pub fn owner_user(id: NsId) -> NsId { if id == 0 { 0 } else { OWNER_USER[id as usize].load(Acquire) } }
 
@@ -458,6 +465,12 @@ pub fn new_flat(owner: NsId, class: u8) -> Result<NsRef, isize> {
             LO_UP[id].store(0, Release);
             netctl_reset(id);
             SLOT_USER[id].store(0, Release);
+            let h = if class == 3 { NEW_NET_HOOK.load(Acquire) } else { 0 };
+            if h != 0 {
+                // SAFETY: only `set_new_net_hook` stores here, always a `fn(NsId)`.
+                let f: fn(NsId) = unsafe { core::mem::transmute(h) };
+                f(id as NsId);
+            }
             return Ok(NsRef(id as NsId));
         }
     }
