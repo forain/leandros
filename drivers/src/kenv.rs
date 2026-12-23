@@ -131,7 +131,7 @@ pub mod drm {
         ext_event_complete, ext_event_stats, ext_present_stats, gpu_fence_irq_hint, proc_prime,
         syncobj_create, syncobj_exists, syncobj_in_fences, syncobj_install, wait_fences,
     };
-    pub use crate::drm_device_interface::{pages_alloc, pages_free};
+    pub use crate::drm_device_interface::{pages_alloc, pages_charge, pages_free};
     pub use crate::drm_vblank::vblank_handle;
     pub use crate::drm_offset::{offset_for, release as offset_release};
 }
