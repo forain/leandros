@@ -13980,7 +13980,7 @@ fn close_handle(pid: u32, h: usize) {
 /// Is handle `h` still open in thread group `tgid` (after an exec sweep or a
 /// fork that did not copy it)?
 fn handle_alive(tgid: u32, h: usize) -> bool {
-    if is_epoll_handle(h) { epoll_slot_for(h, ep_key(tgid)).is_some() }
+    if is_epoll_handle(h) { epoll_inst_for(h, ep_key(tgid)).is_some() }
     else if is_sock_handle(h) { net_server::sock_is_open(tgid, h) }
     else { true }
 }
@@ -14002,7 +14002,7 @@ const ANON_INODE_INO: u64 = 0x5000_0000;
 fn handle_stat(pid: u32, h: usize) -> Option<(u32, u64, u64)> {
     const S_IFSOCK: u32 = 0o140000;
     if is_epoll_handle(h) {
-        return epoll_slot_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
+        return epoll_inst_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
     }
     if is_sock_handle(h) {
         return net_server::fd_ofd(pid, h).map(|ofd| (S_IFSOCK | 0o777, ofd as u64, SOCKFS_DEV));
@@ -14028,7 +14028,7 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
     // Epoll fds live above the socket range, in their own table: an open one
     // is a non-socket too, a closed (or never-held) number is EBADF.
     if is_epoll_handle(fd) {
-        return Some(if epoll_slot_for(fd, ep_cur()).is_some() { -88 } else { -9 });
+        return Some(if epoll_inst_for(fd, ep_cur()).is_some() { -88 } else { -9 });
     }
     if is_sock_handle(fd) { return None; }
     Some(if vfs::fd_ofd(current_pid(), fd).is_some() { -88 } else { -9 }) // ENOTSOCK / EBADF
@@ -17664,8 +17664,8 @@ struct EpollInstance {
     /// COSMIC session that put `sys_epoll_wait` + `epoll_any_ready_nested` at
     /// 22.3% of all running guest CPU.
     hi:        u32,
-    /// `EPOLL_SEQ` value at creation: tells an `EpCache` that its slot now
-    /// holds another instance.
+    /// Its name, never used again (`ep_id`). What keeps an instance beyond one hold of `EPOLL_INSTANCES` keeps this and
+    /// finds the instance with `ep_at`.
     id:        u64,
 }
 
@@ -17677,7 +17677,31 @@ impl EpollInstance {
     }
 }
 
-/// Source of `EpollInstance::id` and `EpollInterest::mseq` (lane epollready).
+const EP_INDEX_BITS: u32 = MAX_EPOLL_INSTANCES.trailing_zeros();
+/// A new `EpollInstance::id` for slot `i`: the slot, and a count above it. Never 0.
+fn ep_id(i: usize) -> u64 {
+    static COUNT: AtomicU64 = AtomicU64::new(1);
+    COUNT.fetch_add(1, Ordering::Relaxed) << EP_INDEX_BITS | i as u64
+}
+/// The slot of instance `id`.
+fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
+/// Instance `id`, unless it is gone.
+fn ep_at(ep: &[EpollInstance], id: u64) -> Option<&EpollInstance> { ep.get(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+fn ep_at_mut(ep: &mut [EpollInstance], id: u64) -> Option<&mut EpollInstance> { ep.get_mut(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+/// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
+fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
+    let ep = EPOLL_INSTANCES.lock();
+    ep_at(&ep, id).and_then(|e| e.interests[..(e.hi as usize).min(e.interests.len())].get(i).copied())
+}
+/// An event of `it` was reported at sequence `seq`: note it, and disarm a one-shot registration.
+fn ep_fired(id: u64, it: &EpollInterest, seq: Option<u64>) {
+    let mut ep = EPOLL_INSTANCES.lock();
+    let Some(x) = ep_at_mut(&mut ep, id).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd))) else { return };
+    if let Some(s) = seq { x.last_seq = s; }
+    if it.events & EPOLLONESHOT != 0 { x.armed = false; }
+}
+
+/// Source of `EpollInterest::mseq` (lane epollready).
 static EPOLL_SEQ: AtomicU64 = AtomicU64::new(1);
 fn epoll_next_seq() -> u64 { EPOLL_SEQ.fetch_add(1, Ordering::Relaxed) }
 
@@ -17703,7 +17727,8 @@ const _: () = assert!(EPOLL_FD_BASE + MAX_EPOLL_FDS <= HANDLE_SPACE_END);
 #[derive(Clone, Copy)]
 struct EpollFdEntry {
     in_use: bool,
-    slot: u32,
+    /// `EpollInstance::id`.
+    inst: u64,
     /// Primary holder's FD_CLOEXEC (EPOLL_CLOEXEC, F_DUPFD_CLOEXEC, F_SETFD,
     /// close_range's CLOSE_RANGE_CLOEXEC): closed by execve (`epoll_exec_cloexec`).
     cloexec: bool,
@@ -17714,7 +17739,7 @@ struct EpollFdEntry {
 }
 
 impl EpollFdEntry {
-    const EMPTY: Self = Self { in_use: false, slot: 0, cloexec: false, tgid: 0, extra: 0 };
+    const EMPTY: Self = Self { in_use: false, inst: 0, cloexec: false, tgid: 0, extra: 0 };
 }
 
 /// A further holder of an epoll fd number (a fork child's copy).
@@ -17738,9 +17763,9 @@ impl EpollFdTable {
         self.extra.iter().find(|h| h.idx as usize == i && h.tgid == tgid).map(|h| h.cloexec)
     }
 
-    /// The instance slot behind number index `i`, if `tgid` holds it.
-    fn slot_for(&self, i: usize, tgid: u32) -> Option<usize> {
-        self.held(i, tgid).map(|_| self.t[i].slot as usize)
+    /// The instance behind number index `i`, if `tgid` holds it.
+    fn inst_for(&self, i: usize, tgid: u32) -> Option<u64> {
+        self.held(i, tgid).map(|_| self.t[i].inst)
     }
 
     fn set_cloexec(&mut self, i: usize, tgid: u32, v: bool) {
@@ -17749,9 +17774,9 @@ impl EpollFdTable {
         if let Some(h) = self.extra.iter_mut().find(|h| h.idx as usize == i && h.tgid == tgid) { h.cloexec = v; }
     }
 
-    /// A fresh entry for `slot`, held by `tgid` (the caller takes the
+    /// A fresh entry for instance `inst`, held by `tgid` (the caller takes the
     /// instance reference). None: the table is full.
-    fn alloc(&mut self, slot: usize, tgid: u32, cloexec: bool) -> Option<usize> {
+    fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Option<usize> {
         let i = match self.t.iter().position(|e| !e.in_use) {
             Some(i) => i,
             None => {
@@ -17760,7 +17785,7 @@ impl EpollFdTable {
                 self.t.len() - 1
             }
         };
-        self.t[i] = EpollFdEntry { in_use: true, slot: slot as u32, cloexec, tgid, extra: 0 };
+        self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0 };
         Some(i)
     }
 
@@ -17778,7 +17803,7 @@ impl EpollFdTable {
         if i >= self.t.len() || !self.t[i].in_use { return None; }
         if self.t[i].tgid == tgid {
             if self.t[i].extra == 0 {
-                let slot = self.t[i].slot as usize;
+                let slot = ep_index(self.t[i].inst);
                 self.t[i] = EpollFdEntry::EMPTY;
                 return Some(slot);
             }
@@ -17809,7 +17834,7 @@ impl EpollFdTable {
     /// whose creator is gone).
     fn any_holder_of(&self, slot: usize) -> Option<u32> {
         for (i, e) in self.t.iter().enumerate() {
-            if e.in_use && e.slot as usize == slot {
+            if e.in_use && ep_index(e.inst) == slot {
                 if e.tgid != 0 { return Some(e.tgid); }
                 if let Some(h) = self.extra.iter().find(|h| h.idx as usize == i) { return Some(h.tgid); }
             }
@@ -17825,22 +17850,22 @@ fn epoll_fd_index(epfd: usize) -> Option<usize> {
     if (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&epfd) { Some(epfd - EPOLL_FD_BASE) } else { None }
 }
 
-/// Resolve an epoll fd to its instance slot, or None if out of range/closed
+/// Resolve an epoll fd to its instance, or None if out of range/closed
 /// (by anyone). Readiness/tag helpers that do not act for a caller use this;
-/// everything a caller does through the number goes via `epoll_slot_for`.
-fn epoll_slot_of(epfd: usize) -> Option<usize> {
+/// everything a caller does through the number goes via `epoll_inst_for`.
+fn epoll_inst_of(epfd: usize) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
     let t = EPOLL_FDS.lock();
     let e = *t.t.get(i)?;
-    if e.in_use { Some(e.slot as usize) } else { None }
+    if e.in_use { Some(e.inst) } else { None }
 }
 
-/// Resolve an epoll fd to its instance slot for thread group `tgid`: None
+/// Resolve an epoll fd to its instance for thread group `tgid`: None
 /// (EBADF) unless `tgid` holds the number — it created it, dup'd it, or
 /// inherited it across fork.
-fn epoll_slot_for(epfd: usize, tgid: u32) -> Option<usize> {
+fn epoll_inst_for(epfd: usize, tgid: u32) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
-    EPOLL_FDS.lock().slot_for(i, tgid)
+    EPOLL_FDS.lock().inst_for(i, tgid)
 }
 
 /// fork/vfork: the child (`child`, its own thread group) gets a copy of
@@ -17938,10 +17963,10 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
             if arg >= vfs::fd_limit(sched::current_pid()) { return -22; } // EINVAL
             let mut ep = EPOLL_INSTANCES.lock();
             let mut t = EPOLL_FDS.lock();
-            let slot = match t.slot_for(i, tgid) { Some(s) => s, None => return -9 };
-            if !ep[slot].in_use { return -9; }
-            match t.alloc(slot, tgid, cmd == F_DUPFD_CLOEXEC) {
-                Some(n) => { ep[slot].refs += 1; (EPOLL_FD_BASE + n) as isize }
+            let inst = match t.inst_for(i, tgid) { Some(s) => s, None => return -9 };
+            let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
+            match t.alloc(inst, tgid, cmd == F_DUPFD_CLOEXEC) {
+                Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
                 None => -24, // EMFILE
             }
         }
@@ -17956,10 +17981,10 @@ fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
     let i = match epoll_fd_index(h) { Some(i) => i, None => return -9 };
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
-    let slot = match t.slot_for(i, src) { Some(s) => s, None => return -9 };
-    if !ep[slot].in_use { return -9; }
-    match t.alloc(slot, dst, cloexec) {
-        Some(n) => { ep[slot].refs += 1; (EPOLL_FD_BASE + n) as isize }
+    let inst = match t.inst_for(i, src) { Some(s) => s, None => return -9 };
+    let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
+    match t.alloc(inst, dst, cloexec) {
+        Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
         None => -24, // EMFILE
     }
 }
@@ -18002,7 +18027,7 @@ fn epoll_children(ep: &[EpollInstance], s: usize, out: &mut alloc::vec::Vec<usiz
     if !inst.in_use { return; }
     for it in inst.interests[..(inst.hi as usize).min(inst.interests.len())].iter() {
         if it.in_use && is_epoll_handle(it.fd as usize) {
-            if let Some(c) = epoll_slot_of(it.fd as usize) { out.push(c); }
+            if let Some(c) = epoll_inst_of(it.fd as usize) { out.push(ep_index(c)); }
         }
     }
 }
@@ -18082,7 +18107,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
         Some(usize::MAX) => {
-            let slot = t.t[i].slot as usize;
+            let slot = ep_index(t.t[i].inst);
             if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             0
         }
@@ -18105,7 +18130,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
 /// applet compositor, nested in calloop's, x86_64 virgl).
 fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usize) {
     let alias = if ep.get(slot).map_or(false, |s| s.in_use) {
-        t.t.iter().position(|e| e.in_use && e.slot as usize == slot).map(|j| EPOLL_FD_BASE + j)
+        t.t.iter().position(|e| e.in_use && ep_index(e.inst) == slot).map(|j| EPOLL_FD_BASE + j)
     } else { None };
     let mut changed = false;
     for inst in ep.iter_mut() {
@@ -18129,7 +18154,7 @@ fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usiz
 /// number on it: name a surviving holder as the owner, whose fd table the
 /// number-keyed (ofd 0) registrations and the holder search start from.
 fn epoll_rehome(inst: &mut EpollInstance, slot: usize, t: &EpollFdTable, gone: u32) {
-    let still = t.t.iter().enumerate().any(|(i, e)| e.in_use && e.slot as usize == slot && t.held(i, gone).is_some());
+    let still = t.t.iter().enumerate().any(|(i, e)| e.in_use && ep_index(e.inst) == slot && t.held(i, gone).is_some());
     if still { return; }
     if let Some(h) = t.any_holder_of(slot) { inst.owner_tgid = h; inst.owner_pid = h; }
 }
@@ -18202,7 +18227,7 @@ fn dump_epoll_census() {
             for (i, inst) in ep.iter().enumerate() {
                 if !inst.in_use { continue; }
                 ps("[EPI] s="); pn(i); ps(" tgid="); pn(inst.owner_tgid as usize); ps(" epfd=");
-                for (j, e) in t.t.iter().enumerate() { if e.in_use && e.slot as usize == i { pn(EPOLL_FD_BASE + j); ps(","); } }
+                for (j, e) in t.t.iter().enumerate() { if e.in_use && ep_index(e.inst) == i { pn(EPOLL_FD_BASE + j); ps(","); } }
                 ps(" :");
                 for it in inst.interests[..inst.hi as usize].iter() {
                     if !it.in_use { continue; }
@@ -18279,14 +18304,15 @@ fn sys_epoll_create1(flags: usize) -> isize {
         }
         None => { drop(t); drop(ep); report_epoll_full("instance", MAX_EPOLL_INSTANCES); return -23; } // ENFILE: global table
     };
-    match t.alloc(i, pid, flags & EPOLL_CLOEXEC != 0) {
+    let id = ep_id(i);
+    match t.alloc(id, pid, flags & EPOLL_CLOEXEC != 0) {
         Some(fd_idx) => {
             ep[i] = EpollInstance::empty();
             ep[i].in_use    = true;
             ep[i].owner_pid  = pid;
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
-            ep[i].id        = epoll_next_seq();
+            ep[i].id        = id;
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
@@ -18322,7 +18348,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // Linux's `do_epoll_ctl` order: EBADF for either fd, EPERM for a target
     // that cannot be polled, EINVAL for an epfd that is not an epoll fd or a
     // target that is the instance itself, then the op's own EEXIST/ENOENT.
-    let ep_slot = epoll_slot_for(epfd, tgid);
+    let ep_slot = epoll_inst_for(epfd, tgid);
     if ep_slot.is_none() && (epoll_fd_index(epfd).is_some() || fd_open_ofd(tgid, epfd).is_none()) {
         return -9; // EBADF
     }
@@ -18338,8 +18364,8 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     if op == CTL_ADD && fd < net_server::SOCK_FD_BASE && vfs::fd_epoll_eperm(tgid, fd) {
         return epoll_ctl_err(tgid, op, fd, -1);
     }
-    let slot = match ep_slot { Some(s) => s, None => return -22 }; // EINVAL: not an epoll fd
-    if epoll_slot_for(fd, tgid) == Some(slot) { return -22; } // EINVAL: the instance itself
+    let inst_id = match ep_slot { Some(s) => s, None => return -22 }; // EINVAL: not an epoll fd
+    if epoll_inst_for(fd, tgid) == Some(inst_id) { return -22; } // EINVAL: the instance itself
     // EPOLLEXCLUSIVE (Linux `do_epoll_ctl`): not on MOD, not on an epoll
     // target, and only with EPOLLIN/OUT/ERR/HUP/WAKEUP/ET beside it.
     let target_ep = is_epoll_handle(fd);
@@ -18348,17 +18374,17 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
         if op == CTL_ADD && (target_ep || ev.0 & !EPOLLEXCLUSIVE_OK != 0) { return -22; }
     }
     let mut ep = EPOLL_INSTANCES.lock();
-    if !ep[slot].in_use { return -9; }
+    if ep_at(&ep, inst_id).is_none() { return -9; }
     // ELOOP: an ADD of an epoll fd that would close a cycle of instances or
     // make a chain longer than EP_MAX_NESTS links (checked before EEXIST, as
     // Linux does).
     if op == CTL_ADD && target_ep {
-        if let Some(to) = epoll_slot_of(fd) {
-            if epoll_loop_check(&ep[..], slot, to) { drop(ep); return -40; }
+        if let Some(to) = epoll_inst_of(fd) {
+            if epoll_loop_check(&ep[..], ep_index(inst_id), ep_index(to)) { drop(ep); return -40; }
         }
     }
 
-    let inst = &mut ep[slot];
+    let inst = &mut ep[ep_index(inst_id)];
     let cur = inst.interests[..inst.hi as usize].iter().position(|i| i.is(fd as i32, ofd));
     let r = match (op, cur) {
         (CTL_ADD, Some(_)) => -17, // EEXIST
@@ -18433,7 +18459,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
         // bit-only versions widened unrelated parkers' masks and let the new
         // fd's wakes through to them (desktop: ~60 % of useless epoll wakes,
         // a ring naming bits no registration has).
-        let self_key = epoll_self_key(slot);
+        let self_key = epoll_self_key(inst_id);
         if cur != 0 {
             sched::wake_poll_key(self_key);
         } else {
@@ -18555,7 +18581,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
     if !validate_user_buf(events_ptr, maxevents * EPOLL_EVENT_SIZE) { return -14; }
 
     // Held by the caller's thread group: its creator, a dup, or a fork copy.
-    let slot = match epoll_slot_for(epfd, ep_cur()) {
+    let inst = match epoll_inst_for(epfd, ep_cur()) {
         Some(s) => s,
         None => return -9, // EBADF
     };
@@ -18576,7 +18602,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // crossterm's `read_position_raw`'s `Err(_) => {}` loop arm), an
         // effectively permanent hang from the caller's perspective.
         let ep = EPOLL_INSTANCES.lock();
-        if !ep[slot].in_use { return -9; }
+        if ep_at(&ep, inst).is_none() { return -9; }
     }
 
     // EPOLLET (edge-triggered) fires only when the object's per-event seq
@@ -18594,7 +18620,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         else if !infinite && deadline - now <= 2_000_000 { gd_inc(K_EP_SHORT); }
     }
     if EPOLL_READY.load(Ordering::Relaxed) {
-        return epoll_wait_ready(pid, epfd, slot, events_ptr, maxevents, infinite, deadline);
+        return epoll_wait_ready(pid, epfd, inst, events_ptr, maxevents, infinite, deadline);
     }
     let mut gd_woke = 0u64;
     loop {
@@ -18612,16 +18638,16 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // event has fired (n > 0), in which case we return before using `mask`,
         // so whenever we reach the park `mask` has seen every armed interest.
         let mut set = sched::PollSet::new();
-        set.add_key(epoll_self_key(slot)); // epoll_ctl wakes it by this key
-        // Re-read the high-water mark on every pass: a CLONE_THREAD sibling
+        set.add_key(epoll_self_key(inst)); // epoll_ctl wakes it by this key
+        // The end of the list is read anew each time: a CLONE_THREAD sibling
         // sharing this epoll fd may epoll_ctl(ADD) while we are blocked below,
         // and the new interest must be visible to the next probe.
-        let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
-        for i in 0..hi {
+        let mut i = 0;
+        while let Some(interest) = ep_item(inst, i) {
             if n >= maxevents { break; }
-            let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+            i += 1;
             if !interest.in_use || !interest.armed { continue; }
-            let (cur, seq, tag) = probe_interest(pid, slot, &interest, 0);
+            let (cur, seq, tag) = probe_interest(pid, inst, &interest, 0);
             if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, interest.fd as usize); }
             poll_set_add(&mut set, pid, &tag, 0);
             let et = interest.events & EPOLLET != 0;
@@ -18646,12 +18672,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
                     return -14;
                 }
                 if gd_stats() { gd_fd(interest.fd as usize, 0); }
-                let mut ep = EPOLL_INSTANCES.lock();
-                if let Some(j) = ep[slot].interests.iter()
-                    .position(|x| x.is(interest.fd, interest.ofd)) {
-                    if let Some(s) = seq { ep[slot].interests[j].last_seq = s; }
-                    if interest.events & EPOLLONESHOT != 0 { ep[slot].interests[j].armed = false; }
-                }
+                ep_fired(inst, &interest, seq);
                 n += 1;
             }
         }
@@ -18676,7 +18697,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         if gd_stats() && (set.mask() == 0 || set.mask() == sched::POLL_TAG_ALL) { gd_inc(K_PARKALL); }
         sched::block_on_poll_prepare_set(if infinite { u64::MAX } else { deadline }, &set);
         if poll_gen() != gen0
-            || epoll_any_ready(pid, slot) || interrupted()
+            || epoll_any_ready(pid, inst) || interrupted()
             || (!infinite && monotonic_ns() >= deadline) {
             sched::block_on_poll_cancel();
             continue;
@@ -18789,13 +18810,13 @@ impl EpEnt {
 /// or an ADD (both seen by the diff) — the invariant the ready list rests on.
 #[derive(Clone)]
 struct EpKids {
-    slot: usize,
+    /// `EpollInstance::id`.
     inst: u64,
     ents: alloc::vec::Vec<EpEnt>,
 }
 
 /// A thread's epoll snapshot of one instance, valid while its listener id is
-/// `lid` and the instance in `slot` is `inst`.
+/// `lid`.
 struct EpCache {
     /// `EP_MAGIC` while the box is live, and the owner's
     /// `sched::current_slot_tag()` at creation (lane piepollsrc): a torn
@@ -18805,7 +18826,6 @@ struct EpCache {
     /// The per-call `cand`/`recheck`/`changed` vectors while the thread sleeps
     /// (a thread killed asleep is reaped without unwinding; see `ep_cache_put`).
     scratch: (alloc::vec::Vec<bool>, alloc::vec::Vec<u32>, alloc::vec::Vec<u32>),
-    slot:  usize,
     inst:  u64,
     lid:   u32,
     ents:  alloc::vec::Vec<EpEnt>,
@@ -18835,7 +18855,6 @@ struct EpCache {
 
 /// A kept snapshot of another instance (`EpCache::others`).
 struct EpSnap {
-    slot:  usize,
     inst:  u64,
     ents:  alloc::vec::Vec<EpEnt>,
     carry: sched::WakeRing,
@@ -18951,12 +18970,11 @@ fn ep_diff(ents: &mut alloc::vec::Vec<EpEnt>, interests: &[EpollInterest], hi: u
 }
 
 /// Diff a nested registration's kids against its inner instance (`ep` held).
-/// A slot that holds another instance now starts the kids over.
 /// None: no memory for the kids (one that is ready may be missing from them).
 fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> Option<bool> {
-    let Some(inner) = ep.get(k.slot) else { k.ents.clear(); return Some(true); };
-    if inner.id != k.inst { k.ents.clear(); k.inst = inner.id; }
-    let hi = if inner.in_use { (inner.hi as usize).min(inner.interests.len()) } else { 0 };
+    // Gone: the registration is probed whole, which finds what its fd names now.
+    let Some(inner) = ep_at(ep, k.inst) else { k.ents.clear(); return Some(true); };
+    let hi = (inner.hi as usize).min(inner.interests.len());
     ep_diff(&mut k.ents, &inner.interests, hi, None)
 }
 
@@ -18965,7 +18983,7 @@ fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> Option<bool> {
 /// instance wakes its own tag bit-only, so that bit counts as a hit too.
 fn ep_kids_need(k: &EpKids, ring: Option<&sched::WakeRing>) -> bool {
     if let Some(r) = ring {
-        if r.tags & epoll_self_tag(k.slot) != 0 || r.keys().contains(&epoll_self_key(k.slot)) { return true; }
+        if r.tags & epoll_self_tag(k.inst) != 0 || r.keys().contains(&epoll_self_key(k.inst)) { return true; }
     }
     k.ents.iter().any(|e| e.used && e.armed
         && (!e.known || e.ready || ep_always(&e.tag) || ring.map_or(false, |r| ep_hit(&e.tag, r))))
@@ -18977,7 +18995,7 @@ fn ep_kids_need(k: &EpKids, ring: Option<&sched::WakeRing>) -> bool {
 fn ep_filter_add(set: &mut sched::PollSet, pid: u32, e: &EpEnt) {
     match &e.kids {
         Some(k) => {
-            set.add_key(epoll_self_key(k.slot)); // epoll_ctl wakes it by this key
+            set.add_key(epoll_self_key(k.inst)); // epoll_ctl wakes it by this key
             for x in k.ents.iter() {
                 if x.used && x.armed && x.known { poll_set_add(set, pid, &x.tag, 1); }
             }
@@ -19002,15 +19020,11 @@ fn ep_eval_kids(pid: u32, k: &mut EpKids, full: bool, ring: Option<&sched::WakeR
         if !(full || !x.known || x.ready || ep_always(&x.tag) || ring.map_or(false, |r| ep_hit(&x.tag, r))) {
             continue;
         }
-        let it = {
-            let ep = EPOLL_INSTANCES.lock();
-            if ep[k.slot].id != k.inst || j >= ep[k.slot].interests.len() { break; } // the next diff
-            ep[k.slot].interests[j]
-        };
+        let Some(it) = ep_item(k.inst, j) else { break }; // the next diff
         let x = &mut k.ents[j];
         if !it.in_use || !it.armed || it.fd != x.fd || it.ofd != x.ofd { continue; } // the next diff
         sched::wakestat::EP_INNER.fetch_add(1, Relaxed);
-        let (cur, seq, tag) = probe_interest(pid, k.slot, &it, 1);
+        let (cur, seq, tag) = probe_interest(pid, k.inst, &it, 1);
         // A twice-nested kid's answer is keyless: a ctl below it may add a
         // key whose bit it already has (see `EpCache::cgen`).
         let ch = !x.known || x.tag != tag || (nested_stale && tag.nested != 0);
@@ -19027,7 +19041,7 @@ fn ep_eval_kids(pid: u32, k: &mut EpKids, full: bool, ring: Option<&sched::WakeR
 /// mark the kids it would have probed `ready`, so the next call probes them
 /// although the wakes that named them are gone with this pass's ring.
 fn ep_kids_defer(k: &mut EpKids, full: bool, ring: Option<&sched::WakeRing>) {
-    let self_hit = ring.map_or(false, |r| r.tags & epoll_self_tag(k.slot) != 0);
+    let self_hit = ring.map_or(false, |r| r.tags & epoll_self_tag(k.inst) != 0);
     for x in k.ents.iter_mut() {
         if x.used && x.armed && (full || self_hit || ring.map_or(false, |r| ep_hit(&x.tag, r))) {
             x.ready = true;
@@ -19035,12 +19049,12 @@ fn ep_kids_defer(k: &mut EpKids, full: bool, ring: Option<&sched::WakeRing>) {
     }
 }
 
-/// The instance slot a nested registration's fd names now (as its probe
+/// The instance a nested registration's fd names now (as its probe
 /// resolves it), or None when it is no epoll fd (any more).
-fn ep_nested_slot(pid: u32, it: &EpollInterest) -> Option<usize> {
+fn ep_nested_inst(pid: u32, it: &EpollInterest) -> Option<u64> {
     if it.ofd != 0 || it.ptgid != 0 { return None; }
     let h = vfs::resolve_fd(pid, it.fd as usize);
-    if is_epoll_handle(h) { epoll_slot_of(h) } else { None }
+    if is_epoll_handle(h) { epoll_inst_of(h) } else { None }
 }
 
 /// epoll_wait on the ready-list path (see above). Same contract as the loop
@@ -19054,8 +19068,8 @@ fn ep_vec_sane<T>(v: &alloc::vec::Vec<T>) -> bool {
 
 const EP_MAGIC: u64 = 0x4570_4361_6368_6531;
 
-fn ep_cache_new(slot: usize, lid: u32) -> alloc::boxed::Box<EpCache> {
-    alloc::boxed::Box::new(EpCache { magic: EP_MAGIC, owner: sched::current_slot_tag(), slot, inst: 0, lid,
+fn ep_cache_new(inst: u64, lid: u32) -> alloc::boxed::Box<EpCache> {
+    alloc::boxed::Box::new(EpCache { magic: EP_MAGIC, owner: sched::current_slot_tag(), inst, lid,
                                      ents: alloc::vec::Vec::new(), carry: sched::WakeRing::EMPTY, cgen: 0,
                                      others: alloc::vec::Vec::new(), scratch: Default::default() })
 }
@@ -19064,14 +19078,13 @@ fn ep_cache_sane(c: &EpCache) -> bool {
     ep_vec_sane(&c.ents) && ep_vec_sane(&c.others) && c.others.iter().all(|o| ep_vec_sane(&o.ents))
 }
 
-fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxevents: usize,
+fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxevents: usize,
                     infinite: bool, deadline: u64) -> isize {
     use core::sync::atomic::Ordering::Relaxed;
     use sched::wakestat as ws;
     ws::EP_CALLS.fetch_add(1, Relaxed);
-    let self_tag = epoll_self_tag(slot);
+    let self_tag = epoll_self_tag(inst);
     let (cbox, lst) = sched::poll_listen_enter();
-    let inst_id = { EPOLL_INSTANCES.lock()[slot].id };
     let fresh = cbox.is_none();
     let mut c: alloc::boxed::Box<EpCache> = match cbox.and_then(|b| b.downcast::<EpCache>().ok()) {
         Some(c) if c.magic == EP_MAGIC && c.owner == sched::current_slot_tag() && ep_cache_sane(&c) => c,
@@ -19090,21 +19103,21 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             mmap_print_dec(pid as usize);
             serial_print_str("\n");
             core::mem::forget(c);
-            ep_cache_new(slot, 0)
+            ep_cache_new(0, 0)
         }
-        None => ep_cache_new(slot, 0),
+        None => ep_cache_new(0, 0),
     };
     // Another instance than the snapshot's, under the same listener: swap in
     // a kept snapshot of it if there is one (the current one is kept).
     if let Some((id, _)) = &lst {
-        if c.lid == *id && !(c.slot == slot && c.inst == inst_id) {
-            if let Some(k) = c.others.iter().position(|o| o.slot == slot && o.inst == inst_id) {
+        if c.lid == *id && c.inst != inst {
+            if let Some(k) = c.others.iter().position(|o| o.inst == inst) {
                 let o = c.others.remove(k);
-                let prev = EpSnap { slot: c.slot, inst: c.inst,
+                let prev = EpSnap { inst: c.inst,
                                     ents: core::mem::replace(&mut c.ents, o.ents),
                                     carry: core::mem::replace(&mut c.carry, o.carry),
                                     cgen: c.cgen };
-                c.slot = o.slot; c.inst = o.inst; c.cgen = o.cgen;
+                c.inst = o.inst; c.cgen = o.cgen;
                 if prev.inst != 0 { c.others.push(prev); }
             }
         }
@@ -19114,7 +19127,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
     let mut lid;
     let mut listen_all; // the listener's filter is still ALL (no set yet)
     match lst {
-        Some((id, ring)) if c.slot == slot && c.inst == inst_id && c.lid == id => {
+        Some((id, ring)) if c.inst == inst && c.lid == id => {
             ep_share(&mut c.others, &ring);
             let mut r = core::mem::replace(&mut c.carry, sched::WakeRing::EMPTY);
             ep_merge(&mut r, &ring);
@@ -19125,7 +19138,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             // Per-thread-group miss census by cause (/proc/sysstat pseudo
             // rows, `sched::sysacct::NR_EPOLL_MISS_*`).
             let cause = if fresh { sched::sysacct::NR_EPOLL_MISS_FIRST }
-                else if c.slot != slot || c.inst != inst_id { sched::sysacct::NR_EPOLL_MISS_INST }
+                else if c.inst != inst { sched::sysacct::NR_EPOLL_MISS_INST }
                 else { sched::sysacct::NR_EPOLL_MISS_OFF };
             sched::sysacct::note(sched::current_tgid(), cause);
             // Still listening under the snapshot's id: keep the snapshot (of
@@ -19135,7 +19148,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             let keep = match &lst {
                 Some((id, ring)) if c.lid == *id && c.inst != 0 && c.ents.iter().any(|e| e.used) => {
                     ep_share(&mut c.others, ring);
-                    let mut prev = EpSnap { slot: c.slot, inst: c.inst,
+                    let mut prev = EpSnap { inst: c.inst,
                                             ents: core::mem::take(&mut c.ents),
                                             carry: core::mem::replace(&mut c.carry, sched::WakeRing::EMPTY),
                                             cgen: c.cgen };
@@ -19151,7 +19164,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 }
                 _ => None,
             };
-            c.slot = slot; c.inst = inst_id; c.ents.clear(); c.carry = sched::WakeRing::EMPTY;
+            c.inst = inst; c.ents.clear(); c.carry = sched::WakeRing::EMPTY;
             lid = match keep {
                 Some(id) => id,
                 None => { c.others.clear(); sched::poll_listen_begin(None) }
@@ -19178,14 +19191,9 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
         // and MODified registrations are (re-)probed; removed ones dropped.
         {
             let ep = EPOLL_INSTANCES.lock();
-            let inst = &ep[slot];
-            if inst.id != c.inst {
-                // The slot holds another instance now (the fd was closed
-                // under us): start over.
-                c.ents.clear(); c.inst = inst.id; why = EpWhy::All;
-            }
-            let hi = if inst.in_use { (inst.hi as usize).min(inst.interests.len()) } else { 0 };
-            if ep_diff(&mut c.ents, &inst.interests, hi, Some(&mut cand)).is_none() { oom = true; }
+            // Gone (its last fd was closed under us): nothing is registered.
+            let items: &[EpollInterest] = ep_at(&ep, inst).map_or(&[], |e| &e.interests[..(e.hi as usize).min(e.interests.len())]);
+            if ep_diff(&mut c.ents, items, items.len(), Some(&mut cand)).is_none() { oom = true; }
             // Nested registrations: diff their kids too (no probe, no IPC);
             // a new or MODified kid makes the registration a candidate.
             let kids_on = EPOLL_KIDS.load(Relaxed);
@@ -19193,9 +19201,9 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 if oom { break; }
                 let e = &mut c.ents[i];
                 if !kids_on || !e.used || !e.known || e.tag.nested == 0 { continue; }
-                let ks = e.tag.nested as usize - 1;
+                let ks = e.tag.nested;
                 let k = e.kids.get_or_insert_with(|| alloc::boxed::Box::new(
-                    EpKids { slot: ks, inst: 0, ents: alloc::vec::Vec::new() }));
+                    EpKids { inst: ks, ents: alloc::vec::Vec::new() }));
                 match ep_diff_kids(k, &ep[..]) { Some(ch) => if ch { cand[i] = true; }, None => oom = true }
             }
         }
@@ -19247,19 +19255,15 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 c.ents[i].ready = true;
                 continue;
             }
-            let it = {
-                let ep = EPOLL_INSTANCES.lock();
-                if ep[slot].id != c.inst || i >= ep[slot].interests.len() { continue; }
-                ep[slot].interests[i]
-            };
+            let Some(it) = ep_item(inst, i) else { continue };
             let (efd, eofd) = (c.ents[i].fd, c.ents[i].ofd);
             if !it.in_use || !it.armed || it.fd != efd || it.ofd != eofd { continue; } // the next diff sees it
             ws::EP_PROBES.fetch_add(1, Relaxed);
             // A nested registration with kids: probe only the kids a wake or
             // their own state names (see `EpKids`), while its fd still names
             // that instance; else forget the kids and probe it whole.
-            if let Some(ks) = c.ents[i].kids.as_ref().map(|k| k.slot) {
-                if ep_nested_slot(pid, &it) != Some(ks) { c.ents[i].kids = None; }
+            if let Some(ks) = c.ents[i].kids.as_ref().map(|k| k.inst) {
+                if ep_nested_inst(pid, &it) != Some(ks) { c.ents[i].kids = None; }
             }
             if let Some(k) = c.ents[i].kids.as_mut() {
                 let ring = match &why_now { EpWhy::Ring(r) => Some(r), _ => None };
@@ -19282,18 +19286,14 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                     }
                     if gd_stats() { gd_fd(it.fd as usize, 0); }
                     if it.events & EPOLLONESHOT != 0 {
-                        let mut ep = EPOLL_INSTANCES.lock();
-                        if let Some(j) = ep[slot].interests.iter().position(|x| x.is(it.fd, it.ofd)) {
-                            ep[slot].interests[j].armed = false;
-                        }
-                        drop(ep);
+                        ep_fired(inst, &it, None);
                         c.ents[i].armed = false;
                     }
                     n += 1;
                 }
                 continue;
             }
-            let (cur, seq, tag) = probe_interest(pid, slot, &it, 0);
+            let (cur, seq, tag) = probe_interest(pid, inst, &it, 0);
             if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, it.fd as usize); }
             let e = &mut c.ents[i];
             if !e.known || e.tag != tag || (nested_stale && tag.nested != 0) {
@@ -19314,12 +19314,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                     efault = true; c.ents[i].ready = true; break;
                 }
                 if gd_stats() { gd_fd(it.fd as usize, 0); }
-                let mut ep = EPOLL_INSTANCES.lock();
-                if let Some(j) = ep[slot].interests.iter().position(|x| x.is(it.fd, it.ofd)) {
-                    if let Some(s) = seq { ep[slot].interests[j].last_seq = s; }
-                    if it.events & EPOLLONESHOT != 0 { ep[slot].interests[j].armed = false; }
-                }
-                drop(ep);
+                ep_fired(inst, &it, seq);
                 if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                 n += 1;
             }
@@ -19333,7 +19328,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
         ws::EP_PROBE_NS.fetch_add(t_filt.saturating_sub(t_probe), Relaxed);
         if dirty || listen_all {
             let mut set = sched::PollSet::new();
-            set.add_key(epoll_self_key(slot)); // epoll_ctl wakes it by this key
+            set.add_key(epoll_self_key(inst)); // epoll_ctl wakes it by this key
             for e in c.ents.iter_mut() {
                 e.filt = e.used && e.armed && e.known;
                 if let Some(k) = e.kids.as_mut() {
@@ -19343,7 +19338,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             }
             // The kept snapshots' registrations stay covered (see `others`).
             for o in c.others.iter() {
-                set.add_key(epoll_self_key(o.slot));
+                set.add_key(epoll_self_key(o.inst));
                 for e in o.ents.iter() {
                     if e.filt { ep_filter_add(&mut set, pid, e); }
                 }
@@ -19452,9 +19447,9 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                         mmap_print_dec(pid as usize);
                         serial_print_str(if c.magic != EP_MAGIC { " torn\n" } else { " foreign\n" });
                         core::mem::forget(c);
-                        ep_cache_new(slot, lid)
+                        ep_cache_new(inst, lid)
                     }
-                    None => ep_cache_new(slot, lid),
+                    None => ep_cache_new(inst, lid),
                 };
                 (cand, recheck, changed) = core::mem::take(&mut c.scratch);
                 woke = true;
@@ -19552,7 +19547,7 @@ fn fd_open_ofd(tgid: u32, fd: usize) -> Option<u32> {
     else if fd <= 2 { vfs::fd_ofd(tgid, fd) }
     else if fd < net_server::SOCK_FD_BASE { vfs::fd_ofd(tgid, fd) }
     else if fd < EPOLL_FD_BASE { net_server::fd_ofd(tgid, fd) }
-    else if epoll_fd_index(fd).is_some() { epoll_slot_for(fd, tgid).map(|_| 0) }
+    else if epoll_fd_index(fd).is_some() { epoll_inst_for(fd, tgid).map(|_| 0) }
     else { Some(0) }
 }
 
@@ -19574,7 +19569,7 @@ fn epoll_ofd_released(id: u32) {
     if changed { EPOLL_CTL_GEN.fetch_add(1, Ordering::AcqRel); }
 }
 
-/// Probe one registration of instance `slot` for waiter `pid`.
+/// Probe one registration of instance `inst` for waiter `pid`.
 ///
 /// A registration without a description (`ofd == 0`) is probed by number, as
 /// it always was. Otherwise it is probed through an fd that names its
@@ -19592,21 +19587,23 @@ fn epoll_ofd_released(id: u32) {
 /// queued *socket* cannot be probed that way: it reports nothing and
 /// contributes the broadcast tag, so its first fd's events are not lost once
 /// it is received.
-fn probe_interest(pid: u32, slot: usize, it: &EpollInterest, depth: u32) -> (u32, Option<u64>, sched::PollTag) {
+fn probe_interest(pid: u32, inst: u64, it: &EpollInterest, depth: u32) -> (u32, Option<u64>, sched::PollTag) {
     if it.ofd == 0 {
         return probe_fd_events_seq_nested(pid, it.fd as usize, it.events, depth);
     }
     let (ppid, pfd) = if it.ptgid != 0 { (it.ptgid, it.pfd as usize) } else { (pid, it.fd as usize) };
     if let Some(r) = probe_fd_ofd(ppid, pfd, it.events, depth, it.ofd) { return r; }
-    let owner = { EPOLL_INSTANCES.lock()[slot].owner_tgid };
+    let owner = match ep_at(&EPOLL_INSTANCES.lock(), inst) {
+        Some(e) => e.owner_tgid,
+        None => return (0, None, sched::PollTag::NONE), // gone: it reports nothing
+    };
     let holder = if (it.fd as usize) < net_server::SOCK_FD_BASE { vfs::ofd_holder(owner, it.ofd) }
                  else { net_server::ofd_holder(owner, it.ofd) };
     match holder {
         Some((t, f)) if f <= u32::MAX as usize => {
             {
                 let mut ep = EPOLL_INSTANCES.lock();
-                let n = ep[slot].hi as usize;
-                if let Some(x) = ep[slot].interests[..n].iter_mut().find(|x| x.is(it.fd, it.ofd)) {
+                if let Some(x) = ep_at_mut(&mut ep, inst).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd))) {
                     if t == owner && f == it.fd as usize { x.ptgid = 0; x.pfd = 0; }
                     else { x.ptgid = t; x.pfd = f as u32; }
                 }
@@ -19675,18 +19672,18 @@ fn epoll_watches_fd(tgid: u32, fd: usize) -> bool {
 /// Read-only readiness check for the block-loop re-probe: like the epoll_wait
 /// probe but mutates no `last_seq` and writes no user memory, so cancelling the
 /// block and looping re-delivers the edge instead of consuming it silently.
-fn epoll_any_ready(pid: u32, slot: usize) -> bool { epoll_any_ready_nested(pid, slot, 0) }
+fn epoll_any_ready(pid: u32, inst: u64) -> bool { epoll_any_ready_nested(pid, inst, 0) }
 
 /// `epoll_any_ready` with the nested-epoll recursion depth threaded through.
 /// Also the readiness definition for an epoll fd watched by an OUTER epoll or
 /// poll/select (see `poll_fd_state_nested`).
-fn epoll_any_ready_nested(pid: u32, slot: usize, depth: u32) -> bool {
-    let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
-    for i in 0..hi {
-        let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+fn epoll_any_ready_nested(pid: u32, inst: u64, depth: u32) -> bool {
+    let mut i = 0;
+    while let Some(interest) = ep_item(inst, i) {
+        i += 1;
         if !interest.in_use || !interest.armed { continue; }
         if depth > 0 { sched::wakestat::EP_INNER.fetch_add(1, Ordering::Relaxed); }
-        let (cur, seq, _tag) = probe_interest(pid, slot, &interest, depth);
+        let (cur, seq, _tag) = probe_interest(pid, inst, &interest, depth);
         if cur & POLLNVAL_EP != 0 { continue; } // closed fd: never ready (see epoll_wait_until)
         let et = interest.events & EPOLLET != 0;
         let fire = cur != 0 && (!et || match seq {
@@ -20080,22 +20077,22 @@ fn poll_fd_tag(pid: u32, fd: usize) -> sched::PollTag {
 /// refined (see `sched::PollSet`).
 fn poll_set_add(set: &mut sched::PollSet, pid: u32, tag: &sched::PollTag, depth: u32) {
     if tag.nested != 0 {
-        epoll_collect(pid, tag.nested as usize - 1, depth + 1, set);
+        epoll_collect(pid, tag.nested, depth + 1, set);
     } else {
         set.add(tag);
     }
 }
 
 /// `epoll_tag_mask` into a `PollSet`, keeping the inner interests' keys.
-fn epoll_collect(pid: u32, slot: usize, depth: u32, set: &mut sched::PollSet) {
+fn epoll_collect(pid: u32, inst: u64, depth: u32, set: &mut sched::PollSet) {
     if depth >= EPOLL_MAX_NEST { set.add_bits(sched::POLL_TAG_ALL); return; }
-    set.add_key(epoll_self_key(slot)); // epoll_ctl wakes it by this key
-    let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
-    for i in 0..hi {
-        let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+    set.add_key(epoll_self_key(inst)); // epoll_ctl wakes it by this key
+    let mut i = 0;
+    while let Some(interest) = ep_item(inst, i) {
+        i += 1;
         if !interest.in_use || !interest.armed { continue; }
         sched::wakestat::EP_INNER.fetch_add(1, Ordering::Relaxed);
-        let (_cur, _seq, tag) = probe_interest(pid, slot, &interest, depth + 1);
+        let (_cur, _seq, tag) = probe_interest(pid, inst, &interest, depth + 1);
         poll_set_add(set, pid, &tag, depth);
     }
 }
@@ -20236,19 +20233,19 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
     // `poll_fd()` IS an epoll fd) returned from `dispatch(100ms)` ~4600×/s in
     // the COSMIC panel.
     if is_epoll_handle(fd) {
-        let slot = match epoll_slot_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
+        let inst = match epoll_inst_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
         {
             // Scoped: the lock must be dropped before the recursive probe —
             // epoll_any_ready_nested re-takes it per interest (invariant
             // 82d0cc3: never hold a spinlock across a server call).
             let ep = EPOLL_INSTANCES.lock();
-            if !ep[slot].in_use { return POLLNVAL; }
+            if ep_at(&ep, inst).is_none() { return POLLNVAL; }
         }
         // Depth-bounded like Linux's EP_MAX_NESTS: an epoll instance that
         // (transitively) watches itself would otherwise recurse forever.
         // Reporting not-ready at the limit can only delay an event, never spin.
         if depth >= EPOLL_MAX_NEST { return 0; }
-        return if epoll_any_ready_nested(pid, slot, depth + 1) { POLLIN } else { 0 };
+        return if epoll_any_ready_nested(pid, inst, depth + 1) { POLLIN } else { 0 };
     }
     if fd >= net_server::SOCK_FD_BASE {
         let msg = make_vfs_msg(net_server::NET_POLL, &[fd as u64]);
@@ -20329,9 +20326,9 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     // set contributes just its own tag, which a later add wakes.
     if is_epoll_handle(fd) {
         let state = probe_fd_events_nested(pid, fd, requested, depth);
-        let tag = match epoll_slot_of(fd) {
-            Some(slot) => sched::PollTag { nested: slot as u32 + 1,
-                                           ..sched::PollTag::bits(epoll_tag_mask(pid, slot, depth)) },
+        let tag = match epoll_inst_of(fd) {
+            Some(inst) => sched::PollTag { nested: inst,
+                                           ..sched::PollTag::bits(epoll_tag_mask(pid, inst, depth)) },
             None       => sched::PollTag::ALL,
         };
         return Some((state, None, tag));
@@ -20442,31 +20439,31 @@ const POLL_REPLY_KEYS: u8 = sched::POLL_REPLY_KEYS;
 /// nothing — a later epoll_ctl ADD broadcasts). Per-interest EPOLL_INSTANCES
 /// lock, dropped before each probe (invariant 82d0cc3), mirroring
 /// `epoll_any_ready_nested`.
-fn epoll_tag_mask(pid: u32, slot: usize, depth: u32) -> u64 {
+fn epoll_tag_mask(pid: u32, inst: u64, depth: u32) -> u64 {
     if depth >= EPOLL_MAX_NEST { return sched::POLL_TAG_ALL; }
-    let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
     // The instance's own tag first: an epoll_ctl on it must reach whoever
     // watches it (see sys_epoll_ctl).
-    let mut mask = epoll_self_tag(slot);
-    for i in 0..hi {
-        let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+    let mut mask = epoll_self_tag(inst);
+    let mut i = 0;
+    while let Some(interest) = ep_item(inst, i) {
+        i += 1;
         if !interest.in_use || !interest.armed { continue; }
         sched::wakestat::EP_INNER.fetch_add(1, Ordering::Relaxed);
-        let (_cur, _seq, tag) = probe_interest(pid, slot, &interest, depth + 1);
+        let (_cur, _seq, tag) = probe_interest(pid, inst, &interest, depth + 1);
         if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, interest.fd as usize); }
         mask |= tag.bits;
     }
     mask
 }
 
-/// The tag `epoll_ctl` on instance `slot` wakes (see sys_epoll_ctl).
-fn epoll_self_tag(slot: usize) -> u64 {
-    sched::poll_tag(sched::poll_class::EPOLL, slot as u32)
+/// The tag `epoll_ctl` on instance `inst` wakes (see sys_epoll_ctl).
+fn epoll_self_tag(inst: u64) -> u64 {
+    sched::poll_tag(sched::poll_class::EPOLL, ep_index(inst) as u32)
 }
 
 /// The key of `epoll_self_tag` (epoll_ctl's wake and widening).
-fn epoll_self_key(slot: usize) -> u64 {
-    sched::poll_key(sched::poll_class::EPOLL, slot as u32)
+fn epoll_self_key(inst: u64) -> u64 {
+    sched::poll_key(sched::poll_class::EPOLL, ep_index(inst) as u32)
 }
 
 /// `[CHURN] alltag` census: which interest kinds make an epoll wait mask a
