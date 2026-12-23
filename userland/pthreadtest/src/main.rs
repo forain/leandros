@@ -220,6 +220,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_group_kill_exiting_sibling_effects() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_arch_gs_base() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_wrfsbase_fork() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_exec_fs_base_zero() { failures += 1; }
 
     puts(b"--- pthreadtest done ---\n\0".as_ptr());
     failures
@@ -361,6 +365,143 @@ unsafe fn test_arch_gs_base() -> bool {
         write(1, msg.as_ptr(), msg.len());
     }
     report(name, ok)
+}
+
+// ── 1e. FS.base set by the wrfsbase instruction ─────────────────────────────
+//
+// User mode may set its thread pointer without a system call. The kernel kept a
+// copy from the last arch_prctl(ARCH_SET_FS) and gave that to fork's child and
+// to ARCH_GET_FS. No libc call runs while the new base is loaded. Also: a non-canonical base is refused (EPERM) by ARCH_SET_FS
+// and by clone(CLONE_SETTLS); the kernel faulted when it loaded one.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_wrfsbase_fork() -> bool {
+    let name = b"wrfsbase_fork\0";
+    const ARCH_SET_FS: i64 = 0x1002;
+    const ARCH_GET_FS: i64 = 0x1003;
+    const SYS_CLONE: i64 = 56;
+    const SYS_FORK: i64 = 57;
+    const SYS_EXIT_GROUP: i64 = 231;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const NON_CANONICAL: u64 = 0x0000_8000_0000_0000;
+    let refused = syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, NON_CANONICAL) == -1;
+    let pid = syscall(SYS_CLONE, CLONE_SETTLS | 17, 0u64, 0u64, 0u64, NON_CANONICAL);
+    if pid == 0 { syscall(SYS_EXIT_GROUP, 0); }
+    let mut st: i32 = -1;
+    if pid > 0 { waitpid(pid as i32, &mut st, 0); }
+    let clone_refused = pid == -1;
+
+    let old: u64;
+    core::arch::asm!("rdfsbase {}", out(reg) old, options(nostack, nomem));
+    // A signal handler or the stack protector may still read the thread block: give it the same bytes.
+    let mut block = [0u64; 64];
+    core::ptr::copy_nonoverlapping(old as *const u64, block.as_mut_ptr(), 32);
+    let new = block.as_mut_ptr() as u64;
+    let (got_rc, got, child): (i64, u64, i64);
+    let mut out: u64 = 0;
+    core::arch::asm!("wrfsbase {}", in(reg) new, options(nostack));
+    got_rc = raw2(SYS_ARCH_PRCTL, ARCH_GET_FS as u64, &mut out as *mut u64 as u64);
+    child = raw2(SYS_FORK, 0, 0);
+    if child == 0 {
+        let mine: u64;
+        core::arch::asm!("rdfsbase {}", out(reg) mine, options(nostack, nomem));
+        raw2(SYS_EXIT_GROUP, if mine == new { 0 } else { 1 }, 0);
+    }
+    core::arch::asm!("wrfsbase {}", in(reg) old, options(nostack));
+    got = core::ptr::read_volatile(&out);
+    core::hint::black_box(&block);
+    let mut st: i32 = -1;
+    if child > 0 { waitpid(child as i32, &mut st, 0); }
+    let ok = refused && clone_refused && got_rc == 0 && got == new && child > 0 && st == 0;
+    if !ok {
+        let msg = b"[wrfsbase_fork] refused/clone/get/child mismatch: ";
+        write(1, msg.as_ptr(), msg.len());
+        for v in [refused, clone_refused, got_rc == 0 && got == new, child > 0 && st == 0] {
+            write(1, if v { b"1".as_ptr() } else { b"0".as_ptr() }, 1);
+        }
+        write(1, b"\n".as_ptr(), 1);
+    }
+    report(name, ok)
+}
+
+// ── exec starts with a thread pointer of 0 ──────────────────────────────────
+//
+// The FS base of the old program stayed in the register across execve; a program that reads it before its libc sets its own
+// saw it. A static image of a few instructions asks with ARCH_GET_FS, as the first thing it does.
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(r#"
+.section .rodata
+.global tiny_get_fs
+.global tiny_get_fs_end
+tiny_get_fs:
+    mov   edi, 0x1003          // ARCH_GET_FS
+    lea   rsi, [rsp - 16]
+    mov   eax, 158
+    syscall
+    xor   edi, edi
+    or    rax, [rsp - 16]
+    setne dil
+    mov   eax, 231             // exit_group(0 if the call answered 0 and the base is 0)
+    syscall
+tiny_get_fs_end:
+.text
+"#);
+
+/// Run `code` as a static program with one read-and-execute segment at `vaddr`. Its wait status, or None if exec refused it.
+#[cfg(target_arch = "x86_64")]
+unsafe fn exec_tiny(vaddr: u64, code: &[u8]) -> Option<i32> {
+    const SYS_MEMFD: i64 = 319;
+    const SYS_EXECVEAT: i64 = 322;
+    const SYS_EXIT_GROUP: i64 = 231;
+    const NO_EXEC: i32 = 113;
+    const HDR: usize = 0x78;
+    let mut img = [0u8; 512];
+    let len = HDR + code.len();
+    if len > img.len() { return None; }
+    img[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0");
+    img[20] = 1;                                                             // e_version
+    img[24..32].copy_from_slice(&(vaddr.wrapping_add(HDR as u64)).to_le_bytes()); // e_entry
+    img[32] = 64;                                                            // e_phoff
+    img[52] = 64; img[54] = 56; img[56] = 1; img[58] = 64;                   // e_ehsize, e_phentsize, e_phnum, e_shentsize
+    img[64] = 1; img[68] = 5;                                                // PT_LOAD, R+X
+    img[80..88].copy_from_slice(&vaddr.to_le_bytes());                       // p_vaddr
+    img[88..96].copy_from_slice(&vaddr.to_le_bytes());                       // p_paddr
+    img[96..104].copy_from_slice(&(len as u64).to_le_bytes());               // p_filesz
+    img[104..112].copy_from_slice(&(len as u64).to_le_bytes());              // p_memsz
+    img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());                 // p_align
+    img[HDR..len].copy_from_slice(code);
+    let fd = syscall(SYS_MEMFD, b"tiny\0".as_ptr(), 0u64);
+    if fd < 0 { return None; }
+    if write(fd as i32, img.as_ptr(), len) != len as isize { close(fd as i32); return None; }
+    let pid = fork();
+    if pid == 0 {
+        let argv = [b"tiny\0".as_ptr(), core::ptr::null()];
+        syscall(SYS_EXECVEAT, fd, b"\0".as_ptr(), argv.as_ptr(), argv.as_ptr().add(1), 0x1000u64 /* AT_EMPTY_PATH */);
+        syscall(SYS_EXIT_GROUP, NO_EXEC as u64);
+    }
+    close(fd as i32);
+    let mut st: i32 = -1;
+    if pid < 0 || waitpid(pid, &mut st, 0) != pid || st == NO_EXEC << 8 { return None; }
+    Some(st)
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" { static tiny_get_fs: u8; static tiny_get_fs_end: u8; }
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_exec_fs_base_zero() -> bool {
+    let (a, b) = (core::ptr::addr_of!(tiny_get_fs), core::ptr::addr_of!(tiny_get_fs_end));
+    let code = core::slice::from_raw_parts(a, b as usize - a as usize);
+    report(b"exec_fs_base_zero\0", exec_tiny(0x40_0000, code) == Some(0))
+}
+
+/// A system call that touches no thread-local (libc's wrapper writes errno).
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw2(nr: i64, a: u64, b: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") nr => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
+    r
 }
 
 // ── 1c. getrandom() never repeats back to back ──────────────────────────────
