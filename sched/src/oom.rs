@@ -121,7 +121,12 @@ fn kill(v: &Pick) {
     PENDING_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     PROG_FREE.store(mm::buddy::free_pages(), Ordering::Relaxed);
     PROG_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
-    crate::deliver_signal_to(v.pid, v.start, 9, crate::task::SigInfo::KERNEL);
+    if crate::deliver_signal_to(v.pid, v.start, 9, crate::task::SigInfo::KERNEL) != 0 {
+        // It ended by itself; its number may already be another process's, which is no victim and gives no memory back.
+        let p = v.pid as u32;
+        let _ = VICTIMS[slot].compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Free pages when the victim last made progress, and when that was (its teardown returns frames gradually).

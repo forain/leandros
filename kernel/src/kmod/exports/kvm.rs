@@ -107,6 +107,10 @@ mod imp {
     #[no_mangle] pub extern "C" fn kapi_kvm_as_root(root: *mut usize) -> bool {
         match sched::with_current_address_space(|a| a.root()) { Some(r) => { unsafe { out(root, r) }; true } None => false }
     }
+    /// The number of the current address space, which is never used again, into `*id`; false = none.
+    #[no_mangle] pub extern "C" fn kapi_kvm_as_id(id: *mut u64) -> bool {
+        match sched::with_current_address_space(|a| a.id) { Some(n) => { unsafe { out(id, n) }; true } None => false }
+    }
     /// Pin the page at `hva` and run `cb(ctx, pa)` with the address space still locked. -1 = no address space or
     /// page not present (caller prefaults and retries), else `cb`'s result (`PIN_BAD` = 1 when `mte_check` and the VMA is not MTE-capable).
     #[no_mangle]
@@ -363,7 +367,7 @@ mod syms {
     use super::imp::*;
     use kmod_abi::KSym;
     macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 30] = [
+    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 31] = [
         ks!("kapi_kvm_register", kapi_kvm_register),
         ks!("kapi_kvm_hook", kapi_kvm_hook),
         ks!("kapi_kvm_tgid_of", kapi_kvm_tgid_of),
@@ -380,6 +384,7 @@ mod syms {
         ks!("kapi_kvm_irq_save", kapi_kvm_irq_save),
         ks!("kapi_kvm_irq_restore", kapi_kvm_irq_restore),
         ks!("kapi_kvm_as_root", kapi_kvm_as_root),
+        ks!("kapi_kvm_as_id", kapi_kvm_as_id),
         ks!("kapi_kvm_pin_user_page_with", kapi_kvm_pin_user_page_with),
         ks!("kapi_kvm_map_shared", kapi_kvm_map_shared),
         ks!("kapi_kvm_buddy_alloc", kapi_kvm_buddy_alloc),

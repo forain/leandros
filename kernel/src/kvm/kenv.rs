@@ -30,6 +30,7 @@ use super::*;
 // ---- address space (closures flattened) ----
 /// Page-table root of the current address space (`None` = no address space).
 #[inline(always)] pub fn as_root() -> Option<usize> { sched::with_current_address_space(|a| a.root()) }
+#[inline(always)] pub fn as_id() -> Option<u64> { sched::with_current_address_space(|a| a.id) }
 
 pub const PIN_OK: u8 = 0;
 pub const PIN_BAD: u8 = 1;

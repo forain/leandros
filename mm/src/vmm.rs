@@ -746,6 +746,8 @@ pub struct AddressSpace {
     /// protection change). Different address spaces never have the same value, so a list of slots taken earlier
     /// ([`VmaAhead`]) is exact as long as this is equal.
     shape: u64,
+    /// Never used again, unlike the address of the page-table root: what keeps an address space by name keeps this.
+    pub id: u64,
     /// One past the top of the main thread's stack VMA (0 = unknown), so
     /// `/proc/<pid>/status` can report `VmStk` and keep the stack out of
     /// `VmData`, as Linux's VM_STACK does. Set by whoever maps the stack.
@@ -782,6 +784,7 @@ pub struct AddressSpace {
 
 /// First `shape` of the next address space.
 static SHAPE_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static AS_ID_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// Entries of the address-space teardown ring.
 pub const ASFREE_RING: usize = 256;
@@ -994,6 +997,7 @@ impl AddressSpace {
             nocache_miss: false,
             lock_epoch: core::sync::atomic::AtomicU64::new(0),
             shape: SHAPE_NEXT.fetch_add(1 << 32, Ordering::Relaxed),
+            id: AS_ID_NEXT.fetch_add(1, Ordering::Relaxed),
             stack_top: 0,
             hiwater_rss: 0,
             hiwater_vm: 0,

@@ -14,6 +14,9 @@
 //!   mqexec   -- a registration of mq_notify(3) is for the program that made it
 //!   exitexec -- a child's exit signal is for the program that made it, a later one gets SIGCHLD
 //!   pdeath   -- PR_SET_PDEATHSIG is cleared by a change of the user, and sent by who may send it
+//!   nskill   -- a process of a pid namespace reaches nobody outside it, and the namespace ends with its init
+//!   vtsession -- a virtual terminal is nobody's once its session leader ended
+//!   kvmexec  -- a virtual machine doesn't work in the next program (needs /dev/kvm; run by suite kvm)
 //!
 //! Prints `<case>: PASS|FAIL ...` and `PIDWRAPTEST: PASS` or `PIDWRAPTEST: FAIL n`; the exit status is the
 //! failure count. Needs root. Restores pid_max when done.
@@ -351,6 +354,12 @@ fn second(what: &str, fd: i32) -> i32 {
             let p = unsafe { waitpid(-1, &mut st, 0x4000_0000 /* __WALL */) };
             if p > 0 && st == 0 { 0 } else { 2 }
         }
+        "kvm" => unsafe {
+            // KVM_CREATE_VCPU and KVM_CHECK_EXTENSION of a machine the program before made: EIO.
+            let a = (ioctl(fd, 0xAE41, 0usize), errno());
+            let b = (ioctl(fd, 0xAE03, 0usize), errno());
+            if a == (-1, 5) && b == (-1, 5) { 0 } else { 3 }
+        },
         _ => 98,
     }
 }
@@ -526,6 +535,86 @@ fn case_pdeath() -> u32 {
     else { fail("pdeath", format!("cleared={cleared} from root={may} from another user={may_not} (0, 0, 1 expected)")) }
 }
 
+fn case_nskill() -> u32 {
+    let outside = unsafe { fork() };
+    if outside == 0 { ms(1500); unsafe { _exit(0) } }
+    let mut p = [0i32; 2];
+    unsafe { pipe(p.as_mut_ptr()); }
+    const CLONE_NEWPID: u64 = 0x2000_0000;
+    let init = unsafe { syscall(nr::CLONE, CLONE_NEWPID | 17, 0u64, 0u64, 0u64, 0u64) };
+    if init < 0 { let e = errno(); killreap(outside); return fail("nskill", format!("clone errno {e}")); }
+    if init == 0 {
+        unsafe {
+            if kill(outside, 0) != -1 || errno() != 3 { _exit(1); }
+            if kill(outside, 9) != -1 || errno() != 3 { _exit(2); }
+            // Everybody here: one process, not the init itself.
+            let k = fork();
+            if k == 0 { pause(); _exit(0); }
+            if kill(-1, 9) != 0 || result(k) != 1009 { _exit(3); }
+            // These end with the namespace; each holds the pipe.
+            for _ in 0..40 { if fork() == 0 { libc_close(p[0]); pause(); _exit(0); } }
+            _exit(0);
+        }
+    }
+    let r = result(init as i32);
+    unsafe { libc_close(p[1]); }
+    let mut z = [0u8; 1];
+    let eof = unsafe { read(p[0], z.as_mut_ptr(), 1) } == 0;
+    unsafe { libc_close(p[0]); }
+    let o = result(outside);
+    if r == 0 && eof && o == 0 { pass("nskill", "only processes of the namespace are reached".into()) }
+    else { fail("nskill", format!("init ended with {r}, all gone={eof}, process outside with {o}")) }
+}
+
+fn case_vtsession() -> u32 {
+    const VT: &[u8] = b"/dev/tty9\0";
+    const O_NOCTTY: i32 = 0o400;
+    // A session that takes the terminal, without force, and ends: its number and what it ended with.
+    let take = || {
+        let c = unsafe { fork() };
+        if c == 0 {
+            unsafe {
+                setsid();
+                let t = open(VT.as_ptr(), 0o2 | O_NOCTTY);
+                if t < 0 { _exit(50); }
+                if ioctl(t, 0x540E, 0i32) != 0 { _exit(errno()); }
+                let mut s = 0i32;
+                if ioctl(t, 0x5429, &mut s as *mut i32) != 0 || s != getpid() { _exit(51); }
+                _exit(0);
+            }
+        }
+        (c, result(c))
+    };
+    let (sid, a) = take();
+    // TIOCGSID: no session, or at least not the one that ended.
+    let t = unsafe { open(VT.as_ptr(), 0o2 | O_NOCTTY) };
+    let mut s = 0i32;
+    let left = unsafe { ioctl(t, 0x5429, &mut s as *mut i32) } == 0 && s == sid;
+    unsafe { libc_close(t); }
+    let (_, b) = take();
+    if (a, b, left) == (0, 0, false) { pass("vtsession", "the next session gets the terminal".into()) }
+    else { fail("vtsession", format!("first session {a}, second {b} (0, 0 expected; an errno, 50: no such terminal), still of the first: {left}")) }
+}
+
+fn case_kvmexec() -> u32 {
+    let c = unsafe { fork() };
+    if c == 0 {
+        unsafe {
+            let k = open(b"/dev/kvm\0".as_ptr(), 0o2);
+            if k < 0 { _exit(50); }
+            let vm = ioctl(k, 0xAE01, 0usize);
+            if vm < 0 || ioctl(vm, 0xAE03, 0usize) < 0 { _exit(51); }
+            fcntl(vm, 2, 0i32);
+            exec_self("kvm", vm);
+        }
+    }
+    match result(c) {
+        0 => pass("kvmexec", "the machine stays with its program".into()),
+        50 => fail("kvmexec", "no /dev/kvm".into()),
+        r => fail("kvmexec", format!("ended with {r}")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(w) = args.get(1).and_then(|a| a.strip_prefix('@')) {
@@ -535,13 +624,14 @@ fn main() {
     // pgid or sid stays held until init's 250 ms poll reaps them (case full).
     let sub = unsafe { prctl(36 /* PR_SET_CHILD_SUBREAPER */, 1u64, 0u64, 0u64, 0u64) };
     let which = std::env::args().nth(1);
-    let cases: [(&str, fn() -> u32); 11] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid), ("pidfd", case_pidfd),
+    let cases: [(&str, fn() -> u32); 14] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid), ("pidfd", case_pidfd),
         ("timertid", case_timertid), ("ttygroup", case_ttygroup), ("timerexec", case_timerexec), ("mqexec", case_mqexec),
-        ("exitexec", case_exitexec), ("pdeath", case_pdeath)];
+        ("exitexec", case_exitexec), ("pdeath", case_pdeath), ("nskill", case_nskill), ("vtsession", case_vtsession), ("kvmexec", case_kvmexec)];
     let mut failures = if sub == 0 { 0 } else { fail("subreaper", format!("prctl errno {}", errno())) };
     let mut ran = 0;
     for (n, f) in cases {
-        if which.as_deref().map_or(true, |w| w == n) { failures += f(); ran += 1; }
+        // Its suite has the device.
+        if which.as_deref().map_or(n != "kvmexec", |w| w == n) { failures += f(); ran += 1; }
     }
     if ran == 0 { failures += fail("args", "no such case".into()); }
     if failures == 0 { println!("PIDWRAPTEST: PASS"); } else { println!("PIDWRAPTEST: FAIL {failures}"); }
