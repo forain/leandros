@@ -13677,7 +13677,8 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
 
 /// Does a read-write mount of `source` as file system `ty` end with EROFS, because the type (without its `.rw=1`) or the
 /// device is only read? The volume is opened when the mount is attached, but a caller that wants to try again read-only
-/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards.
+/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards. (A read-only loop device is
+/// still found out about at the attach.)
 fn write_refused(ty: &str, source: Option<&str>) -> bool {
     use fscore::{FsType, FsTypeFlags};
     let (flags, can_rw) = match ty {
@@ -13685,10 +13686,14 @@ fn write_refused(ty: &str, source: Option<&str>) -> bool {
         "vfat" | "exfat" => (fat_server::FatType::VFAT.flags(), true),
         #[cfg(feature = "drv-ext4-fs")]
         "ext4" | "ext3" | "ext2" => (ext4_server::ExtType::EXT4.flags(), ty == "ext4"),
-        _ => match crate::fstype::get(ty).and_then(|t| t.def().module.clone()) {
-            Some(m) => { let f = m.flags(); let rw = f.has(FsTypeFlags::RW); (f, rw) }
-            None => return false,
-        },
+        _ => {
+            let Some(t) = crate::fstype::get(ty) else { return false };
+            match t.def().module.clone() {
+                Some(m) => { let f = m.flags(); let rw = f.has(FsTypeFlags::RW); (f, rw) }
+                None if t.def().flags & crate::fstype::NODEV != 0 => return false,
+                None => (FsTypeFlags(0), true),
+            }
+        }
     };
     if flags.has(FsTypeFlags::RDONLY_ONLY) && !(can_rw && fs_rw_allowed(ty)) { return true; }
     source.and_then(|s| s.strip_prefix("/dev/")).and_then(drivers::blkdev::lookup_name).is_some_and(drivers::blkdev::read_only)
