@@ -35,6 +35,7 @@
  *                        under task/<tid>/)
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
  *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
  *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
@@ -100,6 +101,8 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/mount.h>
@@ -2420,6 +2423,64 @@ static ssize_t proc_get(const char *path, char *b, size_t cap) {
     b[r > 0 ? r : 0] = 0;
     return r;
 }
+/* Settings of /proc/sys that have no effect: their value is accepted, another is EINVAL. And those that have one. */
+static int st_put(const char *path, const char *v) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return errno;
+    int e = write(fd, v, strlen(v)) == (ssize_t)strlen(v) ? 0 : errno;
+    close(fd);
+    return e;
+}
+static void sysctl_files(void) {
+    const char *n = "sysctl_files";
+    static const struct { const char *path, *val, *other; } f[] = {   /* other NULL: 0444 */
+        { "/proc/sys/vm/swappiness", "60", "10" }, { "/proc/sys/vm/panic_on_oom", "0", "1" }, { "/proc/sys/vm/dirty_ratio", "20", "5" },
+        { "/proc/sys/kernel/panic_on_oops", "1", "0" }, { "/proc/sys/kernel/keys/root_maxkeys", "1000000", "5" },
+        { "/proc/sys/kernel/keys/root_maxbytes", "25000000", "5" }, { "/proc/sys/kernel/random/entropy_avail", "256", NULL },
+        { "/proc/sys/kernel/random/poolsize", "256", NULL }, { "/proc/sys/net/ipv4/tcp_fin_timeout", "60", "30" },
+        { "/proc/sys/net/ipv4/tcp_available_congestion_control", "reno cubic", NULL }, { "/proc/sys/net/ipv4/tcp_timestamps", "0", "1" },
+        { "/proc/sys/net/core/rmem_default", "212992", "1" }, { "/proc/sys/kernel/seccomp/actions_avail", NULL, NULL },
+    };
+    char b[256];
+    int bad = 0, root = geteuid() == 0;
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) {
+        struct stat st;
+        if (stat(f[i].path, &st) || (st.st_mode & 07777) != (f[i].other ? 0644 : 0444)) { printf("  %s: mode %o\n", f[i].path, st.st_mode); bad++; }
+        if (proc_get(f[i].path, b, sizeof b) <= 0 || b[strlen(b) - 1] != '\n') { printf("  %s: %s\n", f[i].path, strerror(errno)); bad++; continue; }
+        b[strlen(b) - 1] = 0;
+        if (f[i].val && strcmp(b, f[i].val)) { printf("  %s: '%s'\n", f[i].path, b); bad++; }
+        if (!root) continue;
+        int e = st_put(f[i].path, b);
+        if (e != (f[i].other ? 0 : EACCES)) { printf("  %s: writing its value: %s\n", f[i].path, strerror(e)); bad++; }
+        if (f[i].other && (e = st_put(f[i].path, f[i].other)) != EINVAL) { printf("  %s: writing '%s': %s\n", f[i].path, f[i].other, strerror(e)); bad++; }
+    }
+    if (root) {
+        /* what `sysctl -w` and the kubelet set */
+        static const struct { const char *path, *val, *no; } w[] = {
+            { "/proc/sys/kernel/panic", "10", "x" }, { "/proc/sys/vm/overcommit_memory", "1", "2" },
+            { "/proc/sys/net/ipv4/tcp_keepalive_time", "600", "40000" }, { "/proc/sys/net/ipv4/tcp_keepalive_intvl", "30", "-1" },
+            { "/proc/sys/net/ipv4/tcp_keepalive_probes", "5", "128" }, { "/proc/sys/net/ipv4/tcp_congestion_control", "cubic", NULL },
+        };
+        enum { W = sizeof w / sizeof *w };
+        char was[W][64];
+        for (int i = 0; i < W; i++) {
+            if (proc_get(w[i].path, was[i], sizeof was[i]) <= 0) { was[i][0] = 0; printf("  %s: %s\n", w[i].path, strerror(errno)); bad++; continue; }
+            int e = st_put(w[i].path, w[i].val);
+            if (e || proc_get(w[i].path, b, sizeof b) <= 0 || strncmp(b, w[i].val, strlen(w[i].val))) { printf("  %s: set to %s: %s, reads '%s'\n", w[i].path, w[i].val, strerror(e), b); bad++; }
+            if (w[i].no && (e = st_put(w[i].path, w[i].no)) != EINVAL) { printf("  %s: writing '%s': %s\n", w[i].path, w[i].no, strerror(e)); bad++; }
+        }
+        int s = socket(AF_INET, SOCK_STREAM, 0), v[3] = { 0, 0, 0 }, own = 77;
+        socklen_t l = sizeof(int);
+        getsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &v[0], &l); getsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &v[1], &l); getsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &v[2], &l);
+        if (v[0] != 600 || v[1] != 30 || v[2] != 5) { printf("  keepalive of a socket: %d %d %d\n", v[0], v[1], v[2]); bad++; }
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &own, sizeof own); getsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &v[0], &l);
+        if (v[0] != 77) { printf("  own keepalive time: %d\n", v[0]); bad++; }
+        close(s);
+        for (int i = 0; i < W; i++) if (was[i][0] && st_put(w[i].path, was[i])) { printf("  %s: not put back\n", w[i].path); bad++; }
+    }
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
+
 /* A file without a write function: root may open it for writing, and a write is EINVAL below a process, EIO above. */
 static void proc_write_errno(void) {
     const char *n = "proc_write_errno";
@@ -3507,6 +3568,7 @@ int main(int argc, char **argv) {
     environ_fdpass();
     proc_write_files();
     proc_write_errno();
+    sysctl_files();
     maps_other_uid();
     stat_split();
     maps_vdso();

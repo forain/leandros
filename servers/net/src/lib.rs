@@ -1495,6 +1495,7 @@ struct SockOpts {
     nodelay:   bool,
     keepalive: bool,
     /// Seconds; Linux defaults and ranges (1..=32767, 1..=32767, 1..=127).
+    /// These three: 0 = not set ([`SockOpts::keep`]).
     keepidle:  u16,
     keepintvl: u16,
     keepcnt:   u8,
@@ -1612,9 +1613,16 @@ fn path_mtu_ip(sid: Sid, d: IpAddress) -> u32 {
 fn path_mtu(sid: Sid, d: smoltcp::wire::Ipv4Address) -> u32 { path_mtu_ip(sid, IpAddress::Ipv4(d)) }
 
 impl SockOpts {
+    /// Seconds before the first keepalive probe and between two, and their number: what the socket was given, else the
+    /// sysctls net.ipv4.tcp_keepalive_* of its network namespace `ns`. 0 in them counts as 1.
+    fn keep(&self, ns: u16) -> (u16, u16, u8) {
+        use sched::ns::{netctl_get, NETCTL_KEEPALIVE as K};
+        let or = |v: u16, i: usize| if v != 0 { v } else { netctl_get(ns, K + i).max(1) as u16 };
+        (or(self.keepidle, 0), or(self.keepintvl, 1), or(self.keepcnt as u16, 2) as u8)
+    }
     /// IP_MTU_DISCOVER as Linux reports it (default IP_PMTUDISC_WANT).
     fn pmtud_mode(&self) -> u8 { if self.pmtud1 == 0 { 1 } else { self.pmtud1 - 1 } }
-    const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 7200, keepintvl: 75, keepcnt: 9,
+    const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 0, keepintvl: 0, keepcnt: 0,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
                                  recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
@@ -1743,12 +1751,13 @@ fn put_sock_opts(m: &mut alloc::collections::BTreeMap<u32, SockOpts>, ofd: u32, 
 /// one probe went out before the 7875 s deadline instead of nine.
 /// `_established` is kept for the callers: the probes, unlike that timeout,
 /// never bound a handshake.
-fn apply_tcp_opts(t: &mut tcp::Socket, o: SockOpts, _established: bool) {
+fn apply_tcp_opts(t: &mut tcp::Socket, o: SockOpts, ns: u16, _established: bool) {
     use smoltcp::time::Duration;
     t.set_nagle_enabled(!o.nodelay);
     if o.keepalive {
-        let idle = Duration::from_secs(o.keepidle as u64);
-        t.set_keep_alive_probes(Some(Duration::from_secs(o.keepintvl as u64)), o.keepcnt);
+        let (idle, intvl, cnt) = o.keep(ns);
+        let idle = Duration::from_secs(idle as u64);
+        t.set_keep_alive_probes(Some(Duration::from_secs(intvl as u64)), cnt);
         // set_keep_alive winds the timer up when the interval appears, so
         // only call it on a change.
         if t.keep_alive() != Some(idle) { t.set_keep_alive(Some(idle)); }
@@ -2213,7 +2222,7 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
         SockState::InetConnected { socket_handle, sid, .. } => (socket_handle, sid),
         _ => { tbl.socks[slot].connecting = false; return 0; }
     };
-    let opts = sock_opts(tbl.socks[slot].ofd);
+    let (opts, ns) = (sock_opts(tbl.socks[slot].ofd), tbl.socks[slot].netns());
     let (st, err) = {
         let mut stack = stack_for(sid);
         match stack.as_mut() {
@@ -2226,7 +2235,7 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
                 // The handshake is over: arm the keepalive timeout that
                 // connect() held back (see apply_tcp_opts).
                 if opts.keepalive && !matches!(st, tcp::State::SynSent | tcp::State::SynReceived | tcp::State::Closed) {
-                    apply_tcp_opts(t, opts, true);
+                    apply_tcp_opts(t, opts, ns, true);
                 }
                 // After the peer's FIN the attempt had succeeded: a later
                 // error stays with the socket (`tcp_take_error`).
@@ -3383,6 +3392,7 @@ fn read_net_knobs() {
             sched::conline::puts("netd: unknown tcp.cc= value (want none|reno|cubic), using cubic\n");
         }
     }
+    sched::ns::TCP_CC.store(t::CC_MODE.load(Ordering::Relaxed), Ordering::Relaxed);
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sack") { t::SACK_MODE.store(v.min(2) as u8, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.iw") { t::CC_IW.store(v.clamp(1, 1000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
@@ -6016,7 +6026,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     set_sock_opts(tbl.socks[new_slot].ofd, o);
                     let mut stack = stack_for(from);
                     if let Some(s) = stack.as_mut() {
-                        apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(established), o, true);
+                        apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(established), o, tbl.socks[new_slot].netns(), true);
                     }
                 }
                 new_slot
@@ -6691,7 +6701,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
                 // Options set before connect(); after it, because connect()
                 // resets the socket's timers. The keepalive timeout waits for
                 // the handshake (tcp_connect_status).
-                apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), false);
+                apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), tbl.socks[slot].netns(), false);
                 if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
                 let handle = s.socket_set.add(socket);
                 tbl.socks[slot].state = SockState::InetConnected {
@@ -9784,7 +9794,7 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             if let SockState::InetConnected { socket_handle, sid, .. } = e.state {
                 let mut stack = stack_for(sid);
                 if let Some(s) = stack.as_mut() {
-                    apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(socket_handle), o, !e.connecting);
+                    apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(socket_handle), o, e.netns(), !e.connecting);
                 }
                 drop(stack);
                 drop(tbls);
@@ -10400,9 +10410,9 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             (IPPROTO_TCP, _) if !is_tcp_entry(&e) =>
                 return err_reply(if matches!(e.domain as usize, AF_UNIX | AF_INET) { -EOPNOTSUPP } else { -ENOPROTOOPT }),
             (IPPROTO_TCP, TCP_NODELAY)   => Some(sock_opts(e.ofd).nodelay as u32),
-            (IPPROTO_TCP, TCP_KEEPIDLE)  => Some(sock_opts(e.ofd).keepidle as u32),
-            (IPPROTO_TCP, TCP_KEEPINTVL) => Some(sock_opts(e.ofd).keepintvl as u32),
-            (IPPROTO_TCP, TCP_KEEPCNT)   => Some(sock_opts(e.ofd).keepcnt as u32),
+            (IPPROTO_TCP, TCP_KEEPIDLE)  => Some(sock_opts(e.ofd).keep(e.netns()).0 as u32),
+            (IPPROTO_TCP, TCP_KEEPINTVL) => Some(sock_opts(e.ofd).keep(e.netns()).1 as u32),
+            (IPPROTO_TCP, TCP_KEEPCNT)   => Some(sock_opts(e.ofd).keep(e.netns()).2 as u32),
             _ => None,
         };
         if let Some(v) = v {

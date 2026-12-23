@@ -86,6 +86,7 @@ mod plock;
 mod tmpofd;
 mod walks;
 mod procmem;
+pub mod sysctl;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
@@ -4272,10 +4273,10 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 /// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
 /// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Dmesg, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Dmesg, Overcommit, Panic, TcpCc, Def(&'static sysctl::Def), Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
-    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
+    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) | SysK::Def(sysctl::Def { ro: true, .. })) }
 }
 /// Files of `SysK::Gen`, below /proc/.
 const PROC_SYS_GEN: [&str; 5] = ["sys/fs/nr_open", "sys/fs/file-max", "sys/fs/file-nr", "sys/kernel/random/boot_id", "sys/kernel/random/uuid"];
@@ -4292,6 +4293,9 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         b"/proc/sys/vm/kfail" if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::KFail),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/kernel/dmesg_restrict" => return Some(SysK::Dmesg),
+        b"/proc/sys/kernel/panic" => return Some(SysK::Panic),
+        b"/proc/sys/vm/overcommit_memory" => return Some(SysK::Overcommit),
+        b"/proc/sys/net/ipv4/tcp_congestion_control" => return Some(SysK::TcpCc),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -4303,6 +4307,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         if let Some(i) = xattr::PROTECTED_NAMES.iter().position(|x| x.0.as_bytes() == n) { return Some(SysK::Prot(i)); }
     }
     if let Some(k) = path.strip_prefix(b"/proc/sys/net/").and_then(|r| sched::ns::netctl_find_ns(ns, r)) { return Some(SysK::Net(k)); }
+    if let Some(d) = path.strip_prefix(b"/proc/sys/").and_then(sysctl::find) { return Some(SysK::Def(d)); }
     let rem = path.strip_prefix(b"/proc/")?;
     if PROC_SYS_GEN.iter().any(|g| g.as_bytes() == rem) { return Some(SysK::Gen); }
     if !rem.starts_with(b"sys/") { return None; }
@@ -4318,6 +4323,8 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/kernel/dmesg_restrict"));
+    for f in ["sys/kernel/panic", "sys/vm/overcommit_memory", "sys/net/ipv4/tcp_congestion_control"] { v.push(alloc::string::String::from(f)); }
+    for d in sysctl::DEFS { v.push(alloc::format!("sys/{}", d.path)); }
     for f in sysvipc::ctl::FILES { v.push(alloc::format!("sys/kernel/{}", f)); }
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
@@ -4401,6 +4408,10 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
         SysK::Dmesg => out.extend_from_slice(if DMESG_RESTRICT.load(core::sync::atomic::Ordering::Relaxed) { b"1\n" } else { b"0\n" }),
+        SysK::Panic => out.extend_from_slice(alloc::format!("{}\n", sysctl::PANIC.get().map_or(0, |p| (p.0)())).as_bytes()),
+        SysK::Overcommit => { let l = oom_text(sysctl::OVERCOMMIT.load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::TcpCc => { out.extend_from_slice(sysctl::tcp_cc().as_bytes()); out.push(b'\n'); }
+        SysK::Def(d) => out.extend_from_slice(d.val.as_bytes()),
         SysK::Ipc(k) => sysvipc::ctl::show(ns, k, out),
         SysK::FailNth => {
             for (i, v) in mm::failinj::status().iter().enumerate() {
@@ -4439,7 +4450,8 @@ fn trim_nl(mut s: &[u8]) -> &[u8] {
 /// CAP_SYS_ADMIN in the initial userns.
 fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
     match k {
-        SysK::Net(_) => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
+        SysK::Net(_) | SysK::TcpCc => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
+        SysK::Def(d) if d.path.starts_with("net/") => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
         SysK::NsLim(_) => nslimit_may_write(pid, ns),
         SysK::Prot(_) => sched::host_root_of(pid),
         // As the owner of the namespace's objects may (Linux `ipc_permissions`).
@@ -4461,6 +4473,19 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
     };
     match k {
         SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-1),
+        SysK::Def(d) => if d.ro { Err(-1) } else if d.same(data) { Ok(count) } else { Err(-22) },
+        SysK::TcpCc => if trim_nl(data) == sysctl::tcp_cc().as_bytes() { Ok(count) } else { Err(-2) }, // ENOENT: no such algorithm
+        SysK::Overcommit => {
+            let v = sysctl::int(data)?;
+            if !(0..=1).contains(&v) { return Err(-22); }
+            sysctl::OVERCOMMIT.store(v as u8, core::sync::atomic::Ordering::Relaxed);
+            Ok(count)
+        }
+        SysK::Panic => {
+            let v = sysctl::int(data)?;
+            (sysctl::PANIC.get().ok_or(-22)?.1)(v);
+            Ok(count)
+        }
         SysK::Net(k) => {
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
@@ -6459,7 +6484,6 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_default", data: b"8192\n" },
     RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
-    RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
     RamEntry { path: b"/proc/sys/kernel/overflowuid", data: b"65534\n" },
