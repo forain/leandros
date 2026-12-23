@@ -4,8 +4,8 @@
 use super::*;
 use super::phase8::{daemon8, wait_ms, RELEASED};
 
-#[cfg(target_arch = "x86_64")] const SYS_TRUNCATE9: usize = 76;
-#[cfg(target_arch = "aarch64")] const SYS_TRUNCATE9: usize = 45;
+#[cfg(target_arch = "x86_64")] const SYS_FTRUNCATE9: usize = 77;
+#[cfg(target_arch = "aarch64")] const SYS_FTRUNCATE9: usize = 46;
 const M9: &[u8] = b"/tmp/fusemnt9\0";
 
 unsafe fn read1(fd: i32) -> ! { let mut b = [0u8; 16]; let r = read(fd, b.as_mut_ptr(), 16); exit(if r >= 0 { 0 } else { 1 }) }
@@ -15,7 +15,7 @@ pub unsafe fn phase9() {
     mkdir(M9.as_ptr(), 0o755);
     let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     let dp = fork();
-    if dp == 0 { daemon8(dev); }
+    if dp == 0 { daemon8(dev, 1 << 3 | 1 << 16); } // FUSE_ATOMIC_O_TRUNC | FUSE_WRITEBACK_CACHE
     let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (dev / 100 % 10) as u8; opts[4] = b'0' + (dev / 10 % 10) as u8; opts[5] = b'0' + (dev % 10) as u8;
     let m = mount(b"hang9\0".as_ptr(), M9.as_ptr(), b"fuse.hang9\0".as_ptr(), 0, opts.as_ptr());
@@ -136,22 +136,24 @@ pub unsafe fn phase9() {
     wait_ms(holder, 3000); if r == -1 { wait_ms(w, 3000); }
     close(f); close(s);
 
-    // the daemon never answers the open of "hang". An open with O_TRUNC keeps other size changes of the file out while it
-    // waits; when it is killed, a truncate goes on
-    let hang = b"/tmp/fusemnt9/hang\0";
-    let opener = child(|| { let f = open(hang.as_ptr(), O_RDWR | O_TRUNC, 0); if f >= 0 { 0 } else { 1 } });
+    // the daemon never answers an open of "trunc" with O_TRUNC. With a writeback cache such an open keeps other size changes of
+    // the file out while it waits; when it is killed, a truncate goes on. (ftruncate: truncate(2) opens the file here.)
+    let name = b"/tmp/fusemnt9/trunc\0";
+    let t = open(name.as_ptr(), O_RDWR, 0);
+    let opener = child(|| { let f = open(name.as_ptr(), O_RDWR | O_TRUNC, 0); if f >= 0 { 0 } else { 1 } });
     let held = wait_ms(opener, 300) == -1;
-    let waiter = child(|| { syscall2(SYS_TRUNCATE9, hang.as_ptr() as usize, 10); 0 });
+    let waiter = child(|| { syscall2(SYS_FTRUNCATE9, t as usize, 10); 0 });
     let waits = wait_ms(waiter, 300) == -1;
     syscall2(SYS_KILL, opener as usize, 9);
     let died = wait_ms(opener, 3000) != -1;
     let went_on = wait_ms(waiter, 3000) != -1;
-    let next = child(|| { syscall2(SYS_TRUNCATE9, hang.as_ptr() as usize, 10); 0 });
+    let next = child(|| { syscall2(SYS_FTRUNCATE9, t as usize, 10); 0 });
     let again = wait_ms(next, 3000) != -1;
     say(b"  truncating open: held="); num(held as i64); say(b" truncate waits="); num(waits as i64); say(b" open killed="); num(died as i64);
     say(b" truncate went on="); num(went_on as i64); say(b" next truncate="); num(again as i64); say(b"\n");
-    verdict(b"fuse_killed_trunc_open_frees_file", held && waits && died && went_on && again);
+    verdict(b"fuse_killed_trunc_open_frees_file", t >= 0 && held && waits && died && went_on && again);
     for (p, done) in [(waiter, went_on), (next, again)] { if !done { syscall2(SYS_KILL, p as usize, 9); wait_ms(p, 3000); } }
+    close(t);
     kill_child(dp);
     for _ in 0..40 { if umount2(M9.as_ptr(), 0) == 0 { break; } usleep(100_000); }
 }

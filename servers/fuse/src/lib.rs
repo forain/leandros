@@ -474,11 +474,13 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     }
 }
 
-/// The answer to request `unique` goes to whoever it is for. ENODEV: the connection is over; ENOENT: no such request.
+/// The answer to request `unique` goes to whoever it is for. ENODEV: the connection was ended; ENOENT: no such request, or the
+/// mount is gone (a daemon may still answer its DESTROY).
 fn deliver(open_id: u32, unique: u64, code: i32, body: Vec<u8>) -> Result<(), i64> {
     let (got, fsx) = {
         let mut g = CONNS.lock();
-        let cn = conn_by_open(&g, open_id).and_then(|ci| conn_mut(&mut g, ci)).filter(|c| !c.dead).ok_or(-19)?;
+        let cn = conn_by_open(&g, open_id).and_then(|ci| conn_mut(&mut g, ci)).ok_or(-2)?;
+        if cn.dead { return Err(-19); }
         (process_reply(cn, unique, code, body), cn.fsx.clone())
     };
     match got {
@@ -614,6 +616,15 @@ pub fn umount_begin(port: u32) {
     if let Some((ci, id)) = c { abort_g(ci, id); }
 }
 
+/// The mount of connection `ci` is gone, and the connection with it (Linux `fuse_abort_conn` at the end of an umount): from now on
+/// the daemon reads ENODEV, and its device cannot be mounted again.
+fn conn_over(mut g: spin::MutexGuard<'_, Vec<Option<Conn>>>, ci: usize, fsx: Option<Arc<fs::FuseFs>>) {
+    let reqs = g[ci].take().map_or(Vec::new(), |mut cn| cn.end());
+    drop(g);
+    give_back(fsx, reqs);
+    kenv::wake_poll();
+}
+
 /// `reqs` of a connection that is over: what was held for the requests nobody waits for goes back.
 fn give_back(fsx: Option<Arc<fs::FuseFs>>, reqs: Vec<Req>) {
     if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.op, r.held, r.unique, Err(ENOTCONN)); } }
@@ -697,9 +708,8 @@ pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
     if alive { send_destroy_wait(ci, Some(open_id)); }
     let mut g = CONNS.lock();
     if let Some(cn) = conn_g(&mut g, ci, Some(open_id)) {
-        cn.fsx = None;
-        cn.mounted = false;
-        if cn.dead { g[ci] = None; }
+        let fsx = cn.fsx.take();
+        conn_over(g, ci, fsx);
     }
 }
 
@@ -753,6 +763,8 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
         let sv = fscore::serve::Serve::in_room(room, fsx.clone(), prefix);
         if rdonly { sv.set_ro(true); } // a state of the mount, not of the file system: a remount can end it
+        // Also for the calls that do not come through `ops::dispatch`.
+        if !o.allow_other { sv.set_owner_only(o.user_id, o.group_id); }
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);
         fscore::serve::register(p, sv.clone());
@@ -854,11 +866,7 @@ impl Gone {
         let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return };
         if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
         let fsx = cn.fsx.take();
-        cn.mounted = false;
-        cn.dev = None;
-        let drop_it = cn.dead;
-        if drop_it { g[ci] = None; }
-        drop(g);
+        conn_over(g, ci, fsx.clone());
         if let Some(x) = fsx { x.pc_shutdown(); }
     }
 }
