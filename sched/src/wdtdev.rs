@@ -41,6 +41,11 @@ pub fn set_hw(identity: &'static [u8]) {
     *HW_NAME.lock() = identity;
     HW.store(true, Ordering::Release);
 }
+/// The hardware did not come back after a suspend: the softdog takes over.
+pub fn clear_hw() {
+    HW.store(false, Ordering::Release);
+    *HW_NAME.lock() = b"Software Watchdog";
+}
 /// The hardware says that it caused the last reset (WDIOF_CARDRESET).
 static CARD_RESET: AtomicBool = AtomicBool::new(false);
 pub fn set_card_reset() { CARD_RESET.store(true, Ordering::Release); }

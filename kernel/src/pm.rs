@@ -83,6 +83,19 @@ pub(crate) fn xhci_resume(f: u32) -> Result<String, String> {
     drivers::usb_hcd::pm_resume()
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fch_wdt_suspend(_: u32) -> Result<String, String> {
+    Ok(String::from(if drivers::fch_wdt::pm_suspend() { "timer stopped" } else { "not armed" }))
+}
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fch_wdt_resume(_: u32) -> Result<String, String> {
+    match drivers::fch_wdt::pm_resume() {
+        Ok(true) => Ok(String::from("timer started")),
+        Ok(false) => Ok(String::from("not armed")),
+        Err(e) => Err(alloc::format!("{}: software watchdog from now on", e)),
+    }
+}
+
 static PCI_SAVED: spin::Mutex<Option<alloc::vec::Vec<drivers::pci_pm::FnState>>> = spin::Mutex::new(None);
 
 pub(crate) fn pci_suspend(f: u32) -> Result<String, String> {

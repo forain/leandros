@@ -11,16 +11,21 @@
 //! The probe reads PCI 00:14.0 (the FCH SMBus function, where Linux finds it)
 //! and is inert on anything else: QEMU and Intel boards print one line.
 //! Fed from `sched::set_hw_watchdog_hook` (every 0.5 s on cpu0, IRQ context),
-//! the same place the Pi 5 PM watchdog is fed. A panic stops feeding, and so
+//! the same place the Pi 5 PM watchdog is fed. Another CPU that is busy and
+//! took no timer tick for 45 s stops the feeding, as on the Pi (an idle CPU is
+//! left alone: its timer may sleep). A panic stops feeding, and so
 //! does userspace that opened /dev/watchdog and missed its timeout, or a
 //! shutdown that hangs (`sched::wdtdev::kernel_may_feed`). A restart, power-off,
 //! halt or kexec that gets through stops the timer, as Linux's
-//! `watchdog_stop_on_reboot`: the next kernel need not know the watchdog.
+//! `watchdog_stop_on_reboot`: the next kernel need not know the watchdog. A
+//! suspend stops it last (nobody feeds while the machine sleeps) and the resume
+//! starts it first, so that a resume that hangs is reset.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use leandros_lib::mmio::{MmioRd, MmioWr};
 
 use crate::fch_wdt_logic as l;
+use crate::rpi_misc_logic::wdt;
 use crate::pci::{pci_read_config_32, serial_debug, serial_line};
 
 pub const IDENTITY: &[u8] = b"AMD FCH TCO Watchdog";
@@ -30,6 +35,10 @@ static TRIAL_MIN: AtomicU32 = AtomicU32::new(0);
 static PANICKED: AtomicBool = AtomicBool::new(false);
 static FED: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// For the restart after a suspend: the two register windows (mapped for good once armed) and the timeout.
+static PM_VA: AtomicUsize = AtomicUsize::new(0);
+static BASE_VA: AtomicUsize = AtomicUsize::new(0);
+static TIMEOUT_S: AtomicU32 = AtomicU32::new(0);
 /// `wdt.fch.hang=<s>` (window test only): cpu0 does `cli; hlt` from the feed hook
 /// that many seconds after boot; the hardware must reset the machine. 0 = off.
 static HANG_AT_S: AtomicU32 = AtomicU32::new(0);
@@ -53,6 +62,29 @@ fn map(phys: u64, len: usize) -> Option<usize> {
 
 /// A panic or fatal stop: stop feeding, the hardware resets after its timeout.
 pub fn panic_begin() { PANICKED.store(true, Ordering::Release); }
+
+/// Suspend hook, the last one: false when the timer does not run (it stays off then).
+pub fn pm_suspend() -> bool {
+    if WDT_VA.load(Ordering::Acquire) == 0 { return false; }
+    SUSPENDED.store(true, Ordering::Release);
+    stop()
+}
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Resume hook, the first one. The chip may have lost every register, so this is the full start-up sequence. Ok(false): the
+/// timer did not run before. Err: the hardware does not come back; the software watchdog stands behind /dev/watchdog then.
+pub fn pm_resume() -> Result<bool, &'static str> {
+    if !SUSPENDED.swap(false, Ordering::AcqRel) { return Ok(false); }
+    let (pm, base) = (PM_VA.load(Ordering::Acquire), BASE_VA.load(Ordering::Acquire));
+    match l::rearm(&mut Pm(pm), &mut Win(base), TIMEOUT_S.load(Ordering::Relaxed)) {
+        Ok(()) => { WDT_VA.store(base, Ordering::Release); Ok(true) }
+        Err(e) => {
+            ARMED.store(false, Ordering::Release);
+            sched::wdtdev::clear_hw();
+            Err(match e { l::Err::EnableFailed => "failed to enable the timer", l::Err::HwDisabled => "hardware disabled" })
+        }
+    }
+}
 
 /// Stop the timer; true (quiet) also when it never ran. No lock: cpu0 may be
 /// inside a ping (a read, then a write that would start the timer again), so
@@ -79,14 +111,18 @@ fn feed_hook() {
     let ok = l::may_feed(PANICKED.load(Ordering::Acquire), TRIAL_MIN.load(Ordering::Relaxed),
                          CONFIRMED.load(Ordering::Acquire), sched::monotonic_ns(), HOLD_UNTIL.load(Ordering::Acquire));
     let user_ok = sched::wdtdev::kernel_may_feed();
-    if ok && user_ok {
+    // This hook proves that cpu0 takes its ticks; the ages say it for the others.
+    let stuck = wdt::stuck_cpu((1..sched::active_cpu_count()).map(|c| (c, sched::wdog_tick_age_secs(c), sched::cpu_idle(c))), wdt::STUCK_SECS);
+    if ok && user_ok && stuck.is_none() {
         l::ping(&mut Win(va));
         FED.store(true, Ordering::Relaxed);
     } else if FED.swap(false, Ordering::Relaxed) {
-        serial_debug(if PANICKED.load(Ordering::Acquire) { "[WDT] fch: kernel fatal: feeding stopped, hardware reset follows\n" }
+        if let Some((cpu, secs)) = stuck {
+            serial_line(format_args!("[WDT] fch: cpu{} took no timer tick for {} s: feeding stopped, hardware reset follows unless it recovers", cpu, secs));
+        } else { serial_debug(if PANICKED.load(Ordering::Acquire) { "[WDT] fch: kernel fatal: feeding stopped, hardware reset follows\n" }
                      else if ok && sched::wdtdev::shutdown_bounded() { "[WDT] fch: the shutdown did not finish in time: feeding stopped, hardware reset follows\n" }
                      else if ok { "[WDT] fch: userspace missed its /dev/watchdog timeout: feeding stopped, hardware reset follows\n" }
-                     else { "[WDT] fch: trial not confirmed past trial.deadline: feeding stopped, hardware reset follows\n" });
+                     else { "[WDT] fch: trial not confirmed past trial.deadline: feeding stopped, hardware reset follows\n" }); }
         extern "C" { fn klog_flush_stall(); }
         unsafe { klog_flush_stall() }
     }
@@ -117,13 +153,14 @@ pub fn init(cmdline: &str) {
         None if alt != 0 => match map(alt, l::SP5100_WDT_MEM_MAP_SIZE) { Some(v) => v, None => { mm::kva::iounmap(pm_va); return } },
         None => { mm::kva::iounmap(pm_va); return }
     };
-    let r = l::arm(&mut pm, &mut Win(base), cfg.timeout_s);
-    mm::kva::iounmap(pm_va);
-    match r {
+    match l::arm(&mut pm, &mut Win(base), cfg.timeout_s) {
         Ok(fired) => {
             let hang = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("wdt.fch.hang=")).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
             HANG_AT_S.store(hang, Ordering::Relaxed);
             TRIAL_MIN.store(cfg.trial_deadline_min, Ordering::Relaxed);
+            PM_VA.store(pm_va, Ordering::Release);
+            BASE_VA.store(base, Ordering::Release);
+            TIMEOUT_S.store(cfg.timeout_s, Ordering::Relaxed);
             WDT_VA.store(base, Ordering::Release);
             ARMED.store(true, Ordering::Release);
             sched::set_hw_watchdog_hook(feed_hook);
@@ -131,12 +168,12 @@ pub fn init(cmdline: &str) {
             if fired { sched::wdtdev::set_card_reset(); }
             crate::dma_shutdown::register("fch-wdt", crate::dma_shutdown::Stage::Device, stop);
             if cfg.trial_deadline_min > 0 {
-                serial_line(format_args!("[WDT] fch armed {} s, fed from the timer tick; trial deadline {} min", cfg.timeout_s, cfg.trial_deadline_min));
+                serial_line(format_args!("[WDT] fch armed {} s, fed while all CPUs tick; trial deadline {} min", cfg.timeout_s, cfg.trial_deadline_min));
             } else {
-                serial_line(format_args!("[WDT] fch armed {} s, fed from the timer tick", cfg.timeout_s));
+                serial_line(format_args!("[WDT] fch armed {} s, fed while all CPUs tick", cfg.timeout_s));
             }
             if fired { serial_debug("[WDT] fch: previous reset was the watchdog (card reset)\n"); }
         }
-        Err(_) => serial_debug("[WDT] fch: hardware disabled\n"),
+        Err(_) => { mm::kva::iounmap(pm_va); serial_debug("[WDT] fch: hardware disabled\n"); }
     }
 }
