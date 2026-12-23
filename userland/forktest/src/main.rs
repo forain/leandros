@@ -140,6 +140,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_clone_files_exec_unshares() { failures += 1; }
     if !test_clone_files_separate() { failures += 1; }
     if !test_clone_files_exec_share() { failures += 1; }
+    if !test_clone_files_exec_io() { failures += 1; }
     if !test_failing_syscall_odd_args() { failures += 1; }
     if !test_clone_files_socket_shared() { failures += 1; }
     if !test_clone_files_close_visible() { failures += 1; }
@@ -821,6 +822,7 @@ const NR_DUP3: i64 = 292;
 
 const CLONE_FILES_FLAG: i64 = 0x400;
 const SIGCHLD_N: i64 = 17;
+const F_DUPFD: c_int = 0;
 const F_GETFD: c_int = 1;
 const CLONE_NEWNET_N: i64 = 0x4000_0000;
 const NS_NET: &[u8] = b"/proc/self/ns/net\0";
@@ -966,6 +968,49 @@ unsafe fn test_clone_files_exec_unshares() -> bool {
 }
 
 const OWN_FD: c_int = 57;
+
+/// The owner of a shared table execs while the other process uses descriptors of every kind: no call fails, and what it opens
+/// meanwhile stays open.
+unsafe fn test_clone_files_exec_io() -> bool {
+    let name = b"clone_files_exec_io\0";
+    let mut bad = 0;
+    for round in 0..40u32 {
+        let owner = fork();
+        if owner < 0 { return report(name, false); }
+        if owner == 0 {
+            let pg = shared_page() as *mut AtomicU32;
+            if pg.is_null() { _exit(96); }
+            let file = open(b"/dev/null\0".as_ptr(), 0);
+            let sock = sys(nr::SOCKET, [1, 1, 0, 0, 0, 0]) as c_int;
+            let ep = sys(nr::EPOLL_CREATE1, [0; 6]) as c_int;
+            if file < 0 || sock < 0 || ep < 0 { _exit(94); }
+            let sharer = clone_plain(CLONE_FILES_FLAG);
+            if sharer < 0 { _exit(95); }
+            if sharer == 0 {
+                for i in 0..3000u32 {
+                    (*pg).store(i + 1, Ordering::SeqCst);
+                    for (k, &fd) in [file, sock, ep].iter().enumerate() {
+                        let d = fcntl(fd, F_DUPFD, 0);
+                        if d < 0 { _exit(1 + k as c_int); }
+                        if close(d) != 0 { _exit(11 + k as c_int); }
+                    }
+                    let n = open(b"/dev/null\0".as_ptr(), 0);
+                    if n < 0 { _exit(21); }
+                    if close(n) != 0 { _exit(22); }
+                }
+                _exit(0);
+            }
+            while (*pg).load(Ordering::SeqCst) == 0 { usleep(50); }
+            usleep(round * 37);
+            let argv: [*const u8; 3] = [b"forktest\0".as_ptr(), b"--share\0".as_ptr(), core::ptr::null()];
+            let envp: [*const u8; 1] = [core::ptr::null()];
+            execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            _exit(99);
+        }
+        if reap_code(owner) != 0 { bad += 1; }
+    }
+    report(name, bad == 0)
+}
 
 /// `forktest --share`: the image that a table's owner became. It opens a file of its own under a known number; the other
 /// process, its child, reports through its exit code.

@@ -1573,9 +1573,15 @@ fn tk(pid: u32) -> u32 {
 }
 
 /// Move the socket table `from` to key `to` (the table follows its fd table).
-pub fn rekey_table(from: u32, to: u32) {
+pub fn rekey_table(from: u32, to: u32) { rekey_table_if(from, to, || true); }
+
+/// [`rekey_table`], if `rename` says so. `rename` moves the fd table and changes the key in its users, all in one hold of
+/// SOCK_TABLES: a lookup, which reads its key under that lock, finds the sockets before and after. Returns its answer.
+pub fn rekey_table_if(from: u32, to: u32, rename: impl FnOnce() -> bool) -> bool {
     let mut tbls = SOCK_TABLES.lock();
+    if !rename() { return false; }
     if let Some(t) = tbls.iter_mut().find(|t| t.in_use && t.pid == from) { t.pid = to; }
+    true
 }
 
 /// Move the socket at `slot` of table `src` into a free slot of table `dst`
@@ -1601,7 +1607,7 @@ fn find_tbl_key<'a>(key: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSo
 
 /// Duplicate socket `fd` inside table `key` (exact key), returning the new fd.
 pub fn dup_in(key: u32, fd: usize, cloexec: bool) -> isize {
-    let m = handle_dup(key, fd, cloexec, false);
+    let m = handle_dup(|| key, fd, cloexec, false);
     let b: [u8; 8] = m.data[0..8].try_into().unwrap_or([0u8; 8]);
     i64::from_le_bytes(b) as isize
 }
@@ -4831,7 +4837,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
         NET_CLOSE       => with_state_wake(caller_pid, arg(msg,0) as usize, true, ||
                                handle_close(caller_pid, arg(msg,0) as usize)),
         NET_POLL        => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32),
-        NET_DUP         => handle_dup(tk(caller_pid), arg(msg,0) as usize, arg(msg,1) != 0, arg(msg,2) != 0),
+        NET_DUP         => handle_dup(|| tk(caller_pid), arg(msg,0) as usize, arg(msg,1) != 0, arg(msg,2) != 0),
         NET_FORK_DUP    => handle_fork_dup(arg(msg,0) as u32, arg(msg,1) as u32),
         NET_EXEC_CLOEXEC => handle_exec_cloexec(arg(msg,0) as u32),
         NET_SETFL       => handle_setfl(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
@@ -9928,10 +9934,10 @@ fn handle_getfd(pid: u32, sockfd: usize) -> Message {
 /// fcntl(F_DUPFD/F_DUPFD_CLOEXEC) on a socket fd: allocate a second slot
 /// aliasing the same connection end (tokio/mio clone the fd of one
 /// socketpair end this way for their signal driver).
-fn handle_dup(key: u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
+fn handle_dup(key: impl FnOnce() -> u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
     let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
     let mut tbls = SOCK_TABLES.lock();
-    let tbl = match find_tbl_key(key, &mut *tbls) {
+    let tbl = match find_tbl_key(key(), &mut *tbls) {
         Some(t) => t, None => return err_reply(-9),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
