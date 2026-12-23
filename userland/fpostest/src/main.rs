@@ -46,6 +46,12 @@
 //!                    written, and MFD_NOEXEC_SEAL makes one that never becomes executable
 //!   lockowner        flock and F_OFD_SETLK locks belong to the open file description (dup, fork, last close), and flock and
 //!                    fcntl locks do not see each other
+//!   lockrange        POSIX locks on parts of a file: an unlock or another type in the middle splits a lock, neighbours become
+//!                    one, l_whence counts from the position or the end, and what Linux refuses is refused
+//!   lockclose        the first close of any descriptor of the file (another open, dup, dup2, a hard link) releases the
+//!                    process's POSIX locks on it, and no others; truncate, stat and execve by path release none; two
+//!                    processes with one descriptor table (CLONE_FILES) share them
+//!   flockany         flock on directories, pipes, sockets, devices and eventfds
 //!   locksignal       a signal ends the wait for a lock with EINTR, SIGKILL ends a process with threads that waits for one
 //!   lockwait         the descriptor is closed and its number given to another file while the call waits for the lock: no
 //!                    lock is left on either file; the POSIX call says EBADF
@@ -1069,7 +1075,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 37] = ["appendmix", "appendrules", "lockrace", "punchmap", "pipefail", "sealexec", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange", "lockowner", "locksignal", "lockwait"];
+const CASES: [&str; 40] = ["appendmix", "appendrules", "lockrace", "punchmap", "pipefail", "sealexec", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1130,6 +1136,9 @@ fn main() {
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "sealexec" => if !procs { sealexec::run(&mut o); },
+                            "lockrange" => if !procs { lock::ranges(&mut o, d); },
+                            "lockclose" => if !procs { lock::posix_close(&mut o, d); },
+                            "flockany" => if !procs { lock::any(&mut o, d); },
                             "lockowner" => if !procs { lock::owner(&mut o, d); },
                             "locksignal" => if !procs { lock::signal(&mut o, d); },
                             "lockwait" => if !procs { lock::close_wait(&mut o, d); },

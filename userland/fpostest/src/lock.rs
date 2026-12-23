@@ -4,6 +4,8 @@ use super::*;
 
 extern "C" {
     fn flock(fd: i32, op: i32) -> i32;
+    fn truncate(path: *const std::ffi::c_char, len: i64) -> i32;
+    fn execve(path: *const std::ffi::c_char, argv: *const *const std::ffi::c_char, envp: *const *const std::ffi::c_char) -> i32;
     fn fgetxattr(fd: i32, name: *const std::ffi::c_char, v: *mut u8, n: usize) -> isize;
     fn flistxattr(fd: i32, v: *mut u8, n: usize) -> isize;
     fn fsetxattr(fd: i32, name: *const std::ffi::c_char, v: *const u8, n: usize, flags: i32) -> i32;
@@ -17,9 +19,16 @@ extern "C" fn on_sig(_: i32) {}
 /// `struct flock` of the 64-bit architectures.
 #[repr(C)]
 struct Flk { ty: i16, whence: i16, start: i64, len: i64, pid: i32 }
+const SYS_CLONE: i64 = if cfg!(target_arch = "x86_64") { 56 } else { 220 };
+const CLONE_FILES: usize = 0x400;
+const SIGCHLD: usize = 17;
+const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 const EAGAIN: i32 = 11;
+const EBADF: i32 = 9;
+const EINVAL: i32 = 22;
+const EOVERFLOW: i32 = 75;
 
 /// Lock (`wait`: until it is free) or unlock the whole file: `flock`, `posix` (F_SETLK) or `ofd` (F_OFD_SETLK). 0 or -errno.
 fn lk(fd: i32, how: &str, on: bool, wait: bool) -> i32 {
@@ -202,4 +211,196 @@ pub fn close_race(o: &mut Out, dir: &str, what: &str) {
     close_say(o, format!("{dir} lockrace {what}"), N as usize, hit, &bad);
     unsafe { close(ka); close(kb); }
     let _ = (std::fs::remove_file(&pa), std::fs::remove_file(&pb));
+}
+
+/// F_SETLK of a range. 0 or -errno.
+fn set(fd: i32, ty: i16, whence: i16, start: i64, len: i64) -> i32 {
+    let l = Flk { ty, whence, start, len, pid: 0 };
+    if unsafe { fcntl(fd, 6, &l as *const Flk) } < 0 { -errno() } else { 0 }
+}
+/// The locks of this process on the file as another one meets them with F_GETLK: `w0-10 r10-20 w60-` and so on.
+fn seen(p: &str) -> String {
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+    let kid = unsafe { fork() };
+    if kid == 0 {
+        let (fd, mut at, mut s) = (opn(p, O_RDWR), 0, String::new());
+        for _ in 0..50 {
+            let mut l = Flk { ty: F_WRLCK, whence: 0, start: at, len: 0, pid: 0 };
+            if unsafe { fcntl(fd, 5, &mut l as *mut Flk) } < 0 { s.push_str("error"); break; }
+            if l.ty == F_UNLCK { break; }
+            if !s.is_empty() { s.push(' '); }
+            s.push_str(&format!("{}{}-", if l.ty == F_RDLCK { 'r' } else { 'w' }, l.start));
+            if l.len == 0 { break; }
+            at = l.start + l.len;
+            s.push_str(&at.to_string());
+        }
+        unsafe { write(fds[1], s.as_ptr(), s.len()); _exit(0) }
+    }
+    let mut b = [0u8; 1024];
+    let mut st = 0;
+    unsafe { close(fds[1]); waitpid(kid, &mut st, 0); }
+    let n = unsafe { read(fds[0], b.as_mut_ptr(), b.len()) }.max(0) as usize;
+    unsafe { close(fds[0]); }
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
+/// The ranges of POSIX locks: split, joined, counted from the position or the end of the file, and what is refused.
+pub fn ranges(o: &mut Out, dir: &str) {
+    let p = format!("{dir}/fpos-lock");
+    let f = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
+    write_all(f, &[b'x'; 1000]);
+    unsafe { lseek(f, 100, 0); }
+    const MAX: i64 = i64::MAX;
+    let mut step = |r: i32, want: &str, m: &str| {
+        let s = seen(&p);
+        o.say(r == 0 && s == want, &format!("{dir} lockrange"), "", format!("{m}: {r}, {s:?}"));
+    };
+    set(f, F_WRLCK, 0, 0, 100);
+    step(set(f, F_WRLCK, 0, 100, 50), "w0-150", "neighbours become one");
+    step(set(f, F_UNLCK, 0, 40, 20), "w0-40 w60-150", "unlock in the middle");
+    step(set(f, F_RDLCK, 0, 10, 10), "w0-10 r10-20 w20-40 w60-150", "shared in the middle of an exclusive one");
+    step(set(f, F_UNLCK, 0, 45, 10), "w0-10 r10-20 w20-40 w60-150", "unlock where nothing is locked");
+    step(set(f, F_WRLCK, 2, -10, 0), "w0-10 r10-20 w20-40 w60-150 w990-", "from ten bytes before the end");
+    step(set(f, F_UNLCK, 1, 5, 5), "w0-10 r10-20 w20-40 w60-105 w110-150 w990-", "unlock from the position");
+    step(set(f, F_UNLCK, 0, 40, -20), "w0-10 r10-20 w60-105 w110-150 w990-", "a negative length");
+    step(set(f, F_WRLCK, 0, 1, MAX), "w0-", "all of it, up to the largest offset");
+    step(set(f, F_UNLCK, 0, 0, 0), "", "unlock all");
+    step(set(f, F_WRLCK, 2, 0, 1), "w1000-1001", "one byte behind the end");
+    set(f, F_UNLCK, 0, 0, 0);
+    let (rd, wr) = (opn(&p, O_RDONLY), opn(&p, 1));
+    let getlk = |ty: i16| {
+        let mut l = Flk { ty, whence: 0, start: 3, len: 4, pid: 5 };
+        if unsafe { fcntl(f, 5, &mut l as *mut Flk) } < 0 { return -errno(); }
+        ((l.ty, l.start, l.len, l.pid) == (F_UNLCK, 3, 4, 5)) as i32
+    };
+    for (r, want, m) in [
+        (set(f, F_WRLCK, 0, -1, 0), -EINVAL, "start before 0"), (set(f, F_WRLCK, 1, -101, 0), -EINVAL, "before 0 from the position"),
+        (set(f, F_WRLCK, 0, 10, -11), -EINVAL, "length to before 0"), (set(f, F_WRLCK, 0, MAX, 2), -EOVERFLOW, "past the largest offset"),
+        (set(f, F_WRLCK, 2, MAX, 0), -EOVERFLOW, "the same from the end"), (set(f, F_UNLCK, 0, MAX, 2), -EOVERFLOW, "unlock past it"),
+        (set(f, 7, 0, 0, 0), -EINVAL, "no such type"), (set(f, F_WRLCK, 3, 0, 0), -EINVAL, "no such whence"),
+        (set(rd, F_WRLCK, 0, 0, 0), -EBADF, "exclusive, open for reading"), (set(wr, F_RDLCK, 0, 0, 0), -EBADF, "shared, open for writing"),
+        (getlk(F_UNLCK), -EINVAL, "F_GETLK for F_UNLCK"), (getlk(F_WRLCK), 1, "F_GETLK of a free range changes only the type"),
+    ] { o.say(r == want, &format!("{dir} lockrange"), "", format!("{m}: {r}")); }
+    unsafe { close(rd); close(wr); close(f); }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// The first close of any descriptor of a file takes the process's POSIX locks on it, and only its own, on this file.
+pub fn posix_close(o: &mut Out, dir: &str) {
+    let (p, q, h) = (format!("{dir}/fpos-lock"), format!("{dir}/fpos-b"), format!("{dir}/fpos-hard"));
+    let _ = std::fs::remove_file(&h);
+    let (f, g) = (opn(&p, O_RDWR | O_CREAT), opn(&q, O_RDWR | O_CREAT));
+    let linked = std::fs::hard_link(&p, &h).is_ok();
+    let null = opn("/dev/null", O_RDWR);
+    let mut ways: Vec<(&str, Box<dyn Fn()>)> = vec![
+        ("a second open", Box::new(|| unsafe { close(opn(&p, O_RDONLY)); })),
+        ("a dup", Box::new(|| unsafe { close(dup(f)); })),
+        ("dup2 over a second open", Box::new(|| unsafe { let n = opn(&p, O_RDONLY); dup2(null, n); close(n); })),
+    ];
+    if linked { ways.push(("a hard link", Box::new(|| unsafe { close(opn(&h, O_RDONLY)); }))); }
+    for (m, act) in &ways {
+        set(f, F_WRLCK, 0, 0, 10);
+        set(f, F_RDLCK, 0, 20, 10);
+        set(g, F_WRLCK, 0, 0, 10);
+        let before = seen(&p);
+        act();
+        let (a, b) = (seen(&p), seen(&q));
+        o.say(before == "w0-10 r20-30" && a.is_empty() && b == "w0-10", &format!("{dir} lockclose"), "", format!("{m}: {before:?}, then {a:?}, other file {b:?}"));
+        set(g, F_UNLCK, 0, 0, 0);
+    }
+    // a child has none of them, and closing its copies changes nothing for the parent
+    set(f, F_WRLCK, 0, 0, 10);
+    child(|| { unsafe { close(f); close(opn(&p, O_RDONLY)); } 0 });
+    o.say(seen(&p) == "w0-10", &format!("{dir} lockclose"), "", "a child's close leaves the parent's lock".into());
+    // a call that opens the file only for itself closes nothing of the process: its lock stays
+    let _ = std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let (c, was) = (std::ffi::CString::new(p.as_str()).unwrap(), std::env::current_dir().unwrap());
+    let ways: [(&str, &dyn Fn() -> bool); 4] = [
+        ("truncate(path)", &|| unsafe { truncate(c.as_ptr(), 100) == 0 }),
+        ("stat", &|| std::fs::metadata(&p).is_ok()),
+        // refused: the file is open for writing, or it is no program
+        ("a refused execve", &|| unsafe { let a = [c.as_ptr(), std::ptr::null()]; execve(c.as_ptr(), a.as_ptr(), a[1..].as_ptr()) == -1 }),
+        ("a child's truncate(path)", &|| child(|| unsafe { truncate(c.as_ptr(), 50) }) == 0),
+    ];
+    for (m, act) in ways {
+        let (done, s) = (act(), seen(&p));
+        o.say(done && s == "w0-10", &format!("{dir} lockclose"), "", format!("after {m} ({done}) the lock is {s:?}"));
+        set(f, F_WRLCK, 0, 0, 10);
+    }
+    let d = opn(dir, O_RDONLY);
+    let r = set(d, F_RDLCK, 0, 0, 10);
+    let done = std::env::set_current_dir(dir).is_ok();
+    // The other process asks through a descriptor for reading: F_GETLK for a write lock needs no more.
+    let held = child(|| { let l = Flk { ty: F_WRLCK, whence: 0, start: 0, len: 0, pid: 0 }; unsafe { fcntl(opn(dir, O_RDONLY), 5, &l as *const Flk); } (unsafe { std::ptr::read_volatile(&l.ty) } == F_RDLCK) as i32 });
+    let _ = std::env::set_current_dir(&was);
+    unsafe { close(d); }
+    o.say(r == 0 && done && held == 1, &format!("{dir} lockclose"), "", format!("chdir to a locked directory: lock {r}, chdir {done}, still locked {held}"));
+    // two processes with one descriptor table (CLONE_FILES) share the locks: they go with any close in it, not with an exit
+    let shared = |act: &dyn Fn()| unsafe {
+        let k = syscall(SYS_CLONE, CLONE_FILES | SIGCHLD, 0usize, 0usize, 0usize, 0usize) as i32;
+        if k == 0 { alarm(60); act(); _exit(0); }
+        let mut st = 0;
+        waitpid(k, &mut st, 0);
+    };
+    shared(&|| { set(f, F_WRLCK, 0, 20, 10); });
+    let a = seen(&p);
+    shared(&|| { set(f, F_UNLCK, 0, 0, 10); });
+    let b = seen(&p);
+    shared(&|| unsafe { close(opn(&p, O_RDONLY)); });
+    let c2 = seen(&p);
+    o.say(a == "w0-10 w20-30" && b == "w20-30" && c2.is_empty(), &format!("{dir} lockclose"), "", format!("a table of two processes: a lock of the other one {a:?}, its unlock {b:?}, its close {c2:?}"));
+    unsafe { close(f); }
+    // an flock lock stays when another open of the file is closed
+    let f = opn(&p, O_RDWR);
+    lk(f, "flock", true, false);
+    unsafe { close(opn(&p, O_RDONLY)); }
+    let x = opn(if linked { &h } else { &p }, O_RDWR);
+    o.say(locked(x, "flock"), &format!("{dir} lockclose"), "", "flock: a close of another open leaves it, a hard link meets it".into());
+    unsafe { close(x); close(f); close(g); close(null); }
+    for x in [&p, &q, &h] { let _ = std::fs::remove_file(x); }
+}
+
+/// flock on what is no regular file: a directory, pipes, sockets, devices, terminals.
+pub fn any(o: &mut Out, dir: &str) {
+    extern "C" { fn eventfd(v: u32, flags: i32) -> i32; }
+    let mut say = |r: i32, want: i32, m: &str| o.say(r == want, "flockany", "", format!("{m}: {r}"));
+    let ex = |fd: i32| lk(fd, "flock", true, false);
+    let pair = || { let mut f = [0i32; 2]; unsafe { pipe(f.as_mut_ptr()); } f };
+    let two = |a: i32, b: i32| { let r = (ex(a), ex(b)); lk(a, "flock", false, false); (r.0 == 0 && r.1 == -EAGAIN && ex(b) == 0) as i32 };
+    let (d, e) = (opn(dir, O_RDONLY), opn(dir, O_RDONLY));
+    say(two(d, e), 1, "a directory opened twice conflicts, until it is free");
+    let ([r, w], [r2, w2]) = (pair(), pair());
+    say(two(r, w), 1, "both ends of a pipe conflict");
+    say(ex(r2), 0, "another pipe");
+    let mut s = [0i32; 2];
+    unsafe { socketpair(1, 1, 0, s.as_mut_ptr()); }
+    let copy = unsafe { dup(s[0]) };
+    say(ex(s[0]), 0, "a socket");
+    say(ex(s[1]), 0, "its peer");
+    say(ex(copy), 0, "a dup of it");
+    let (n, z) = (opn("/dev/null", O_RDONLY), opn("/dev/null", O_RDWR));
+    say(two(n, z), 1, "/dev/null opened twice conflicts");
+    let zero = opn("/dev/zero", O_RDONLY);
+    say(ex(zero), 0, "/dev/zero is another file");
+    let (a, b) = unsafe { (eventfd(0, 0), eventfd(0, 0)) };
+    say(two(a, b), 1, "two eventfds conflict, as on Linux");
+    let path = opn(dir, 0o10000000);
+    say(ex(path), -EBADF, "O_PATH");
+    say(if unsafe { flock(d, 3) } < 0 { -errno() } else { 0 }, -EINVAL, "LOCK_SH | LOCK_EX");
+    say(if unsafe { flock(-1, 0) } < 0 { -errno() } else { 0 }, -EINVAL, "no operation, no descriptor");
+    say(set(r, F_WRLCK, 0, 0, 0), -EBADF, "exclusive fcntl lock on the read end of a pipe");
+    say(set(w, F_WRLCK, 0, 0, 0), 0, "and on the write end");
+    // a wait ends when the last descriptor of the holder goes
+    let kid = unsafe { fork() };
+    if kid == 0 {
+        for x in [d, e] { unsafe { close(x); } } // its copies would keep the lock
+        let f = opn(dir, O_RDONLY);
+        unsafe { alarm(20); _exit(-lk(f, "flock", true, true)) }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut st = 0;
+    unsafe { close(e); waitpid(kid, &mut st, 0); }
+    say(st, 0, "a wait for a directory");
+    for x in [d, r, w, r2, w2, s[0], s[1], copy, n, z, zero, a, b, path] { unsafe { close(x); } }
 }
