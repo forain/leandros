@@ -971,6 +971,28 @@ fn by_link_rights(t: &mut T) {
     um(&a);
 }
 
+/// Links of /tmp itself, which is no instance of its own like a mounted tmpfs, while there is a bind mount.
+fn links_in_tmp(t: &mut T) {
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let q = mnt(&["-o", "bind", &a, &b]).0;
+    let ln = |to: &str, name: &str| std::os::unix::fs::symlink(to, format!("{a}/{name}")).is_ok();
+    let ok = q == 0 && fs::write(format!("{c}/file"), "old").is_ok() && ln(&format!("{c}/file"), "mine") && ln(&format!("{c}/file"), "theirs")
+        && fs::set_permissions(&a, fs::Permissions::from_mode(0o1777)).is_ok();
+    let no = |r: std::io::Result<()>| r.err().map(errno_of);
+    let put = |dir: &str, name: &str, s: &str| no(fs::write(format!("{dir}/{name}"), s));
+    let w = [put(&a, "mine", "1"), put(&b, "mine", "2")];
+    t.check("mo_tmp_link_own", ok && w == [None, None] && fs::read_to_string(format!("{c}/file")).is_ok_and(|s| s == "2"), (ok, w));
+    if std::os::unix::fs::lchown(format!("{a}/theirs"), Some(1000), Some(1000)).is_err() { println!("mo_tmp_link_sticky: SKIP (no other user)"); }
+    else {
+        let w = [put(&a, "theirs", "3"), put(&b, "theirs", "4"), no(fs::read(format!("{a}/theirs")).map(|_| ())), no(fs::read(format!("{b}/theirs")).map(|_| ()))];
+        let kept = fs::read_to_string(format!("{c}/file")).is_ok_and(|s| s == "2");
+        t.check("mo_tmp_link_sticky", w == [Some(13); 4] && kept, (w, kept));
+    }
+    um(&b);
+    for p in [format!("{a}/mine"), format!("{a}/theirs"), format!("{c}/file")] { let _ = fs::remove_file(p); }
+    let _ = fs::set_permissions(&a, fs::Permissions::from_mode(0o755));
+}
+
 /// Links in a tmpfs that is bound elsewhere: `..` at the root of the bind mount is the directory it is mounted in, and a link can
 /// lead onto another mount in the same tmpfs.
 fn links_in_tmpfs(t: &mut T) {
@@ -1547,6 +1569,7 @@ fn main() {
     by_link(&mut t);
     by_link_rights(&mut t);
     links_lead(&mut t);
+    links_in_tmp(&mut t);
     links_in_tmpfs(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
