@@ -19,6 +19,8 @@ SELF_BOOTS = True  # in xfsrwmnt.boot()
 import xfsrwmnt as x  # noqa: E402
 
 CHECKS = []
+# (the guest image has no cmp) `same A B`: both files can be read and have the same contents.
+SAME = 'same() { X=$(sha256sum < $1 | cut -c1-64); [ ${#X} = 64 ] && [ "$X" = "$(sha256sum < $2 | cut -c1-64)" ]; }; '
 
 
 def check(name, good, detail=""):
@@ -52,13 +54,14 @@ def main():
         if not x.boot(arch, tmp, "data", knobs, [a, b]):
             return 1
         out = x.guest(
-            "A=$(findl rda); M=/mnt/a; mkdir -p $M; mount -t xfs $A $M; echo MNT=$?; "
+            SAME + "A=$(findl rda); M=/mnt/a; mkdir -p $M; mount -t xfs $A $M; echo MNT=$?; "
             "/bin/f2fstest fsx $M 6000 7 >/tmp/fsx.out 2>&1; echo FSX=$?; tail -2 /tmp/fsx.out; "
-            "dd if=/dev/urandom of=/tmp/r bs=1M count=24 2>/dev/null; cp /tmp/r $M/big; echo CP=$?; cmp /tmp/r $M/big; echo CMP=$?; "
-            "sync; echo 3 > /proc/sys/vm/drop_caches; cmp /tmp/r $M/big; echo CMPCOLD=$?; "
+            "dd if=/dev/urandom of=/tmp/r bs=1M count=24 2>/dev/null; cp /tmp/r $M/big; echo CP=$?; same /tmp/r $M/big; echo CMP=$?; same /tmp/r /bin/sh; echo CMPNOT=$?; "
+            "sync; echo 3 > /proc/sys/vm/drop_caches; same /tmp/r $M/big; echo CMPCOLD=$?; "
             "echo one > $M/app; echo two >> $M/app; echo APP=$(cat $M/app | tr '\\n' ,); "
             "cp $M/big $M/cut; truncate -s 5000001 $M/cut; truncate -s 9000000 $M/cut; "
-            "echo CUT=$(head -c 5000001 $M/cut | cmp - /tmp/r 2>&1 | grep -c EOF),$(tail -c 3999999 $M/cut | tr -d '\\0' | wc -c); "
+            "head -c 5000001 $M/cut > /tmp/c1; head -c 5000001 /tmp/r > /tmp/c2; same /tmp/c1 /tmp/c2; "
+            "echo CUT=$?,$(wc -c < /tmp/c1 | tr -d ' '),$(wc -c < $M/cut | tr -d ' '),$(tail -c 3999999 $M/cut | tr -d '\\0' | wc -c | tr -d ' '); "
             "cp /bin/busybox $M/prog 2>/dev/null || cp /bin/sh $M/prog; chmod 755 $M/prog; $M/prog sh -c 'exit 7' 2>/dev/null; R=$?; "
             "[ $R = 7 ] || { $M/prog -c 'exit 7'; R=$?; }; echo PROG=$R; "
             "mkdir $M/s; i=0; while [ $i -lt 400 ]; do echo file $i > $M/s/$i; i=$((i+1)); done; echo SMALL=$(cat $M/s/* | wc -l); "
@@ -70,26 +73,27 @@ def main():
         check("A mounts read-write", val(out, "MNT") == "0", out)
         check("fsx: write, truncate, mmap and fsync agree with a shadow buffer", val(out, "FSX") == "0", out)
         check("a copy reads back, also from the disk", (val(out, "CP"), val(out, "CMP"), val(out, "CMPCOLD")) == ("0", "0", "0"), out)
+        check("control: a file with other contents is not taken for the copy", val(out, "CMPNOT") == "1", out)
         check("append", val(out, "APP") == "one,two,", out)
-        check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "1,0", out)
+        check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "0,5000001,9000000,0", out)
         check("a program copied there runs", val(out, "PROG") == "7", out)
         check("400 small files", val(out, "SMALL") == "400", out)
         check("120 attributes on one file", val(out, "ATTRS") == "120" and "ATTR77=0" in out, out)
         held = (val(out, "HELD") or "").split(",")
         check("a file removed while open is still read", len(held) == 2 and held[0] == held[1] != "0", out)
         out = x.guest(
-            "M=/mnt/a; dd if=/dev/zero of=$M/fill bs=1M 2>/dev/null; echo FULL=$?; echo x > $M/s/late 2>/dev/null; sync; echo SYNC=$?; "
-            "rm $M/fill; echo RM=$?; sync; cp /tmp/r $M/again; echo AGAIN=$?; cmp /tmp/r $M/again; echo CMP2=$?; "
+            SAME + "M=/mnt/a; dd if=/dev/zero of=$M/fill bs=1M 2>/dev/null; echo FULL=$?; echo x > $M/s/late 2>/dev/null; sync; echo SYNC=$?; "
+            "rm $M/fill; echo RM=$?; sync; cp /tmp/r $M/again; echo AGAIN=$?; same /tmp/r $M/again; echo CMP2=$?; "
             "(cd $M && sha256sum big app cut prog again) > /tmp/sums; echo SUMS=$(sha256sum < /tmp/sums | cut -c1-64); umount $M; echo UMNT=$?; "
             "mount -t xfs $(findl rda) $M && /bin/killmt 200 fsmark $M; echo KILLMT=$?; echo LEFT=$(grep -c ' /mnt/a ' /proc/mounts); "
             "N=/mnt/b; mkdir -p $N; mount -t xfs $(findl rdb) $N; echo BMNT=$?; cp /tmp/r $N/kept; sync $N/kept; echo KEPT=$?; "
-            "echo KSUM=$(sha256sum < $N/kept | cut -c1-64); echo more > $N/lost; echo END2", timeout=1000)
+            "echo RSUM=$(sha256sum < /tmp/r | cut -c1-64); echo KSUM=$(sha256sum < $N/kept | cut -c1-64); echo more > $N/lost; echo END2", timeout=1000)
         print(out.strip()[-1000:])
         check("a full volume refuses the write, a sync works, the space comes back",
               val(out, "FULL") not in (None, "0") and val(out, "SYNC") == "0" and val(out, "RM") == "0" and val(out, "AGAIN") == "0" and val(out, "CMP2") == "0", out)
         check("umount", val(out, "UMNT") == "0", out)
         check("killmt: processes killed while they write and sync leave a volume that can be unmounted", val(out, "KILLMT") == "0" and val(out, "LEFT") == "0", out)
-        check("B: a file is written and fsynced", val(out, "BMNT") == "0" and val(out, "KEPT") == "0", out)
+        check("B: a file is written and fsynced", val(out, "BMNT") == "0" and val(out, "KEPT") == "0" and len(val(out, "KSUM") or "") == 64 and val(out, "KSUM") == val(out, "RSUM"), out)
         ksum, sums = val(out, "KSUM"), val(out, "SUMS")
         subprocess.run(["pkill", "-9", "-f", f"qemu.*{tmp}"])  # no umount: the machine dies
         stop()
