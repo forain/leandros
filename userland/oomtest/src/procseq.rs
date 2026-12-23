@@ -75,6 +75,7 @@ impl Drop for Mapped { fn drop(&mut self) { let _ = self.child.kill(); let _ = s
 /// `oomtest procseq-child <n>`: make the mappings, print where, wait to be killed.
 pub fn child(args: &[String]) -> ! {
     if args.first().is_some_and(|a| a == "churn") { churn(); }
+    if args.first().is_some_and(|a| a == "deep") { deep(); }
     let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
     let p = unsafe { mmap(std::ptr::null_mut(), (n + 2) * PG, 0, 0x22, -1, 0) };
     for i in 0..n {
@@ -211,6 +212,29 @@ fn churn() -> ! {
     }
 }
 
+/// `oomtest procseq-child deep`: 600 one-page mappings, and in their middle a file whose path, seen from outside its chroot, is
+/// longer than PATH_MAX.
+fn deep() -> ! {
+    let chain = |root: &str, n: usize| (0..n).fold(root.to_string(), |p, i| format!("{p}/{}{i:02}", "d".repeat(198)));
+    let run = || -> std::io::Result<usize> {
+        let outer = chain("/root/procseq.deep", 11);
+        std::fs::create_dir_all(&outer)?;
+        std::os::unix::fs::chroot(&outer)?;
+        std::env::set_current_dir("/")?;
+        let inner = chain("", 11);
+        std::fs::create_dir_all(&inner)?;
+        std::fs::write(format!("{inner}/file"), [7u8; PG])?;
+        let f = std::fs::File::open(format!("{inner}/file"))?;
+        let p = unsafe { mmap(std::ptr::null_mut(), 601 * PG, 0, 0x22, -1, 0) } as usize;
+        for i in 0..601 { if i != 300 { unsafe { mprotect((p + i * PG) as *mut u8, PG, if i % 2 == 0 { 1 } else { 3 }); } } }
+        let m = unsafe { mmap((p + 300 * PG) as *mut u8, PG, 1, 0x12, std::os::fd::AsRawFd::as_raw_fd(&f), 0) };
+        if m as isize == -1 { return Err(std::io::Error::last_os_error()); }
+        Ok(p)
+    };
+    match run() { Ok(p) => println!("{p:x}"), Err(e) => { println!("deep: {e}"); std::process::exit(1); } }
+    loop { unsafe { pause(); } }
+}
+
 /// The list of a process that maps and unmaps all the time, read in pieces of several sizes.
 fn changing() -> Result<(), String> {
     let m = spawn_child("churn").ok_or("no churning child")?;
@@ -281,6 +305,38 @@ fn fanotify() -> Result<(), String> {
 }
 
 fn knob(fd: i32, cmd: &str) { unsafe { lseek(fd, 0, 0); write(fd, cmd.as_ptr(), cmd.len()); } }
+
+/// Read `p` to its end with `cmd` armed; after the first ENOMEM there is memory again. The text must be `all`.
+fn resumed(p: &str, all: &[u8], kf: i32, cmd: &str, b: &mut [u8], short: &mut u32, late: &mut u32) -> Result<(), String> {
+    let fd = fd_of(p).map_err(|e| format!("{p}: errno {e}"))?;
+    let mut n = 0;
+    let mut other = [0u8; 4096];
+    let mut armed = true;
+    knob(kf, cmd);
+    let end = loop {
+        let want = 20000.min(b.len() - n);
+        let r = unsafe { read(fd, b.as_mut_ptr().add(n), want) };
+        if r < 0 {
+            let e = err();
+            if !armed || e != ENOMEM { break Err(format!("{p} ({}): errno {e} after {n} bytes", cmd.trim())); }
+            if n > 0 { *late += 1; }
+            knob(kf, "0\n");
+            armed = false;
+            continue;
+        }
+        if r == 0 { break Ok(()); }
+        if armed && (r as usize) < want && n + (r as usize) < all.len() { *short += 1; }
+        n += r as usize;
+    };
+    // An `nth` that did not fire is used up here, not by the write that disarms it.
+    if armed && cmd.starts_with("nth") { for _ in 0..60 { unsafe { lseek(fd, 0, 0); read(fd, other.as_mut_ptr(), other.len()); } } }
+    knob(kf, "0\n");
+    unsafe { close(fd); }
+    end?;
+    if b[..n] == *all { return Ok(()); }
+    let at = b[..n].iter().zip(all).position(|(x, y)| x != y).unwrap_or(n.min(all.len()));
+    Err(format!("{p} ({}): {n} bytes of {}, different from byte {at} on", cmd.trim(), all.len()))
+}
 
 fn inject(dir: &str, bad: &mut Bad) {
     let kf = { let c = CString::new(KNOB).unwrap(); unsafe { open(c.as_ptr(), 2 | 0o2000000, 0) } };
@@ -361,35 +417,28 @@ fn inject(dir: &str, bad: &mut Bad) {
     let (mut short, mut late) = (0, 0);
     for p in &seq {
         let Ok(all) = whole(p, 1 << 20) else { continue };
-        let Ok(fd) = fd_of(p) else { continue };
         for k in 0..40 {
-            unsafe { lseek(fd, 0, 0); }
-            let (mut n, mut armed) = (0, true);
-            knob(kf, &format!("size 2048 {k}\n"));
-            loop {
-                let want = 20000.min(b.len() - n);
-                let r = unsafe { read(fd, b.as_mut_ptr().add(n), want) };
-                if r < 0 {
-                    let e = err();
-                    if !armed || e != ENOMEM { bad.push(format!("{p}: memory gone after {k} allocations: errno {e}")); break; }
-                    if n > 0 { late += 1; }
-                    knob(kf, "0\n");
-                    armed = false;
-                    continue;
-                }
-                if r == 0 { break; }
-                if armed && (r as usize) < want && n + (r as usize) < all.len() { short += 1; }
-                n += r as usize;
-            }
-            knob(kf, "0\n");
-            if b[..n] != all[..] {
-                let at = b[..n].iter().zip(&all).position(|(x, y)| x != y).unwrap_or(n.min(all.len()));
-                bad.push(format!("{p}: memory gone after {k} allocations: {n} bytes of {}, different from byte {at} on", all.len()));
-                break;
+            if let Err(e) = resumed(p, &all, kf, &format!("size 2048 {k}\n"), &mut b, &mut short, &mut late) { bad.push(e); break; }
+        }
+    }
+    // A mapped file with a name of more than a page (its path goes through a chroot). If only the buffer for such names is refused,
+    // the piece fails behind lines that are already made: they must not be lost.
+    const DEEP: &str = "/root/procseq.deep";
+    let _ = std::fs::remove_dir_all(DEEP);
+    match spawn_child("deep") {
+        Some(m) => {
+            let p = format!("/proc/{}/maps", m.child.id());
+            match whole(&p, 1 << 20) {
+                Ok(all) if all.split(|&c| c == b'\n').any(|l| l.len() > 4200) => for n in 1..60 {
+                    let r = resumed(&p, &all, kf, &format!("nth {n}\n"), &mut b, &mut short, &mut late);
+                    if let Err(e) = r { bad.push(e); break; }
+                },
+                r => bad.push(format!("{p}: no line with a long name, {:?}", r.map(|t| t.len()))),
             }
         }
-        unsafe { close(fd); }
+        None => bad.push("no child with a long file name".into()),
     }
+    let _ = std::fs::remove_dir_all(DEEP);
     println!("procseq: {refused} reads got ENOMEM in the sweep; memory gone in the middle: {short} short reads, {late} ENOMEM after text");
     if short == 0 || late == 0 { bad.push("no read was stopped in the middle".into()); }
     if refused == 0 { bad.push("the sweep refused nothing".into()); }
