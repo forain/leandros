@@ -1186,7 +1186,7 @@ static IDLE_SINCE: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(Atomi
 /// The running task's signal hint is clear: no signal work can be pending
 /// for it (see `Task::sig_hint`). `false` = unknown, check under RUN_QUEUE.
 #[inline]
-pub(crate) fn current_sig_quiet() -> bool {
+pub fn current_sig_quiet() -> bool {
     let cpu = unsafe { cpu_id() }.min(MAX_CPUS - 1);
     let p = CURRENT_SIGHINT[cpu].load(Ordering::Relaxed);
     !p.is_null() && unsafe { (*p).load(Ordering::Acquire) } == 0
@@ -9644,7 +9644,9 @@ impl DeferWait {
             irqctx::raw_log(" ms for thread "); irqctx::raw_dec(target as u64);
             irqctx::raw_log(" to leave the kernel (");
             irqctx::raw_dec(ksync::klocks_held(target) as u64);
-            irqctx::raw_log(" sleeping lock(s) held/queued)\n");
+            irqctx::raw_log(" sleeping lock(s) held/queued");
+            if RUN_QUEUE.lock().find_pid(target).map_or(false, ksync::wait_node_linked) { irqctx::raw_log(", asleep on a semaphore or wait queue"); }
+            irqctx::raw_log(")\n");
         }
         let deadline = now.saturating_add(1_000_000);
         if irqctx::can_sleep() {

@@ -2983,8 +2983,9 @@ fn sys_recv(port_id: usize, msg_ptr: usize) -> isize {
                     block_on_port_cancel();
                     return -9; // EBADF — port was closed
                 }
-                // A killed process must not stay here for a message that never comes.
-                if sched::signal::fatal_signal_pending() { block_on_port_cancel(); return -4; }
+                // A killed process must not stay here for a message that never comes. The scan of its threads only when this
+                // one has signal work at all: a kill marks and wakes every thread.
+                if !sched::current_sig_quiet() && sched::signal::fatal_signal_pending() { block_on_port_cancel(); return -4; }
                 block_on_port_commit();
                 // After being woken (either by a send or by release_by_owner),
                 // re-check port existence before looping back to recv_as.

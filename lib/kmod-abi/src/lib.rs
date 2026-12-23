@@ -810,6 +810,8 @@ pub mod sys {
         pub fn kapi_current_euid() -> u32;
         pub fn kapi_host_capable(cap: u32) -> bool;
         pub fn kapi_exe_path(buf: *mut u8, cap: usize) -> isize;
+        pub fn kapi_must_finish_begin();
+        pub fn kapi_must_finish_end();
         pub fn kapi_in_irq() -> bool;
         pub fn kapi_atomic_depth() -> u32;
         pub fn kapi_sleep_forbidden_reason(buf: *mut u8, cap: usize) -> isize;

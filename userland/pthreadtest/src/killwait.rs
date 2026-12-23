@@ -5,7 +5,8 @@
 //! * `killwait_lock`: threads that take and let go of a counted lock while the killer looks at them: none may be reaped with
 //!   the lock held. The kernel widens the window (`forkyield`), and the test needs a second CPU to hit it;
 //! * `killwait_flock`, `killwait_setlkw`, `killwait_recv`: kill -9 of a process that waits for a file lock or for a message
-//!   on a kernel port.
+//!   on a kernel port;
+//! * `killwait_*_eintr`, `killwait_*_restart`: a handled signal in a wait for a file lock, without and with SA_RESTART.
 //!
 //! The first two read the counters `kill_*` of `/proc/leandros_asfree` (sched/src/killcheck.rs).
 
@@ -167,6 +168,40 @@ unsafe fn test_file_lock(posix: bool, name: &[u8]) -> bool {
     report(name, waited && t >= 0 && st == 9)
 }
 
+/// musl's struct sigaction.
+#[repr(C)]
+struct SigAction { handler: extern "C" fn(i32), mask: [u64; 16], flags: i32, restorer: usize }
+extern "C" { fn sigaction(sig: i32, new: *const SigAction, old: *mut SigAction) -> i32; }
+const SIGUSR1: i32 = 10;
+const SA_RESTART: i32 = 0x1000_0000;
+static mut HANDLED: u32 = 0;
+extern "C" fn on_usr1(_sig: i32) { unsafe { write_volatile(core::ptr::addr_of_mut!(HANDLED), 1); } }
+
+/// A handled signal in a wait for a file lock: EINTR, or with SA_RESTART the wait goes on and gets the lock.
+unsafe fn test_lock_signal(posix: bool, restart: bool, name: &[u8]) -> bool {
+    let path = b"/tmp/killwait.lock\0".as_ptr();
+    let fd = open(path, 0o102, 0o600i32); // O_RDWR | O_CREAT
+    if fd < 0 || lock(fd, posix) != 0 { return report(name, false); }
+    let child = fork();
+    if child == 0 {
+        let sa = SigAction { handler: on_usr1, mask: [0; 16], flags: if restart { SA_RESTART } else { 0 }, restorer: 0 };
+        if sigaction(SIGUSR1, &sa, core::ptr::null_mut()) != 0 { exit(6); }
+        let r = lock(open(path, 2), posix);
+        if read_volatile(core::ptr::addr_of!(HANDLED)) == 0 { exit(7); }
+        exit(if r == -4 { 4 } else if r == 0 { 5 } else { 8 }); // EINTR / got the lock / something else
+    }
+    usleep(300_000);
+    let mut st = -1;
+    syscall(nr::KILL, child as i64, SIGUSR1 as i64);
+    let t = wait_ms(child, &mut st, if restart { 500 } else { 3_000 });
+    if !posix { syscall(nr::FLOCK, fd as i64, LOCK_UN); }
+    close(fd);
+    if t < 0 { waitpid(child, &mut st, 0); }
+    if st != (if restart { 5 } else { 4 }) << 8 { ll_print(b"killwait lock_signal_status=", st as i64); }
+    // With SA_RESTART the child must still have waited half a second after the signal.
+    report(name, (t < 0) == restart && st == (if restart { 5 } else { 4 }) << 8)
+}
+
 #[repr(C, align(16))]
 struct Msg([u8; 1024]);
 
@@ -202,6 +237,9 @@ unsafe fn test_recv() -> bool {
 
 pub unsafe fn test_killwait() -> bool {
     let r = [test_nodes(), test_lock(), test_file_lock(false, b"killwait_flock\0"),
-             test_file_lock(true, b"killwait_setlkw\0"), test_recv()];
+             test_file_lock(true, b"killwait_setlkw\0"),
+             test_lock_signal(false, false, b"killwait_flock_eintr\0"), test_lock_signal(false, true, b"killwait_flock_restart\0"),
+             test_lock_signal(true, false, b"killwait_setlkw_eintr\0"), test_lock_signal(true, true, b"killwait_setlkw_restart\0"),
+             test_recv()];
     r.iter().all(|&x| x)
 }

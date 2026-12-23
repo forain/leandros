@@ -159,6 +159,7 @@ pub mod sched {
     pub mod ksync {
         pub use super::super::prims::{deadline_after, KCompletion, KRawMutex, KRawRwLock, KSemaphore, RawSpinLock};
         pub use kmod_kapi::nv::LazyMutex as KMutex;
+        pub use kmod_kapi::nv::{must_finish_begin, must_finish_end};
     }
     pub mod irqctx {
         pub use kmod_kapi::nv::{atomic_depth, can_sleep, in_irq};

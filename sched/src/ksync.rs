@@ -363,8 +363,13 @@ pub fn klocks_held(pid: Pid) -> u32 { KLOCKS[pid as usize % KLOCK_SLOTS].load(Or
 /// Must `t` leave the kernel by itself before it is reaped, stopped or frozen?
 #[inline]
 pub(crate) fn pinned(t: &crate::task::Task) -> bool {
-    klocks_held(t.pid) != 0
-        || (t.slot != crate::slot::NO_SLOT && crate::slot::SCHED[t.slot as usize].wait_node.load(Ordering::Relaxed))
+    klocks_held(t.pid) != 0 || wait_node_linked(t)
+}
+
+/// May a semaphore or a wait queue name a node on `t`'s kernel stack?
+#[inline]
+pub(crate) fn wait_node_linked(t: &crate::task::Task) -> bool {
+    t.slot != crate::slot::NO_SLOT && crate::slot::SCHED[t.slot as usize].wait_node.load(Ordering::Relaxed)
 }
 
 /// While this lives, the current task may have a node in the list of a semaphore or a wait queue ([`pinned`]). Not counted

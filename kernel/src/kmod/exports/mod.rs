@@ -125,6 +125,8 @@ const _: sys::PmRegisterFn = kapi_pm_register;
 const _: sys::PmRegister2Fn = kapi_pm_register2;
 const _: sys::VirtToPhysFn = kapi_virt_to_phys;
 const _: sys::CanSleepFn = kapi_can_sleep;
+const _: sys::YieldFn = kapi_must_finish_begin;
+const _: sys::YieldFn = kapi_must_finish_end;
 const _: sys::SleepUntilFn = kapi_sleep_until;
 const _: sys::YieldFn = kapi_yield;
 const _: sys::CanSleepFn = kapi_irqs_masked;
@@ -430,6 +432,8 @@ ksymtab! {
     sym!("kapi_current_euid", kapi_current_euid),
     sym!("kapi_host_capable", kapi_host_capable),
     sym!("kapi_exe_path", kapi_exe_path),
+    sym!("kapi_must_finish_begin", kapi_must_finish_begin),
+    sym!("kapi_must_finish_end", kapi_must_finish_end),
     sym!("kapi_in_irq", kapi_in_irq),
     sym!("kapi_atomic_depth", kapi_atomic_depth),
     sym!("kapi_sleep_forbidden_reason", kapi_sleep_forbidden_reason),
