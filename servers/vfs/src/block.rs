@@ -2447,7 +2447,7 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
 /// `st_dev` and `st_ino` of the open file `fd`, zeros when it can't be asked. Only shown.
 fn file_id(pid: u32, fd: usize) -> [u64; 2] {
     let mut st = [0u64; 20];
-    if reply_val(&super::handle_fstat(pid, fd, st.as_mut_ptr() as usize)) == 0 { [st[0], st[1]] } else { [0; 2] }
+    if reply_val(&super::handle_fstat(pid, fd, st.as_mut_ptr() as usize, None)) == 0 { [st[0], st[1]] } else { [0; 2] }
 }
 
 fn set_size(dev: u16, size: u64) {
