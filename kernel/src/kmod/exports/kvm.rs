@@ -429,4 +429,12 @@ mod syms {
         ks!("kapi_kvm_x86_run", kapi_kvm_x86_run),
         ks!("kapi_kvm_x86_kick", kapi_kvm_x86_kick),
     ];
+    #[cfg(target_arch = "aarch64")] const ARCH: usize = KVM_KSYMS_AARCH64.len();
+    #[cfg(target_arch = "x86_64")] const ARCH: usize = KVM_KSYMS_X86_64.len();
+    /// How many exports the tables above add.
+    pub(in super::super) const NEXPORTS: usize = KVM_KSYMS_ANY.len() + ARCH;
 }
+#[cfg(feature = "mod-kvm")]
+pub(super) use syms::NEXPORTS;
+#[cfg(not(feature = "mod-kvm"))]
+pub(super) const NEXPORTS: usize = 0;

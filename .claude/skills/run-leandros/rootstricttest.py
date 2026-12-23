@@ -35,12 +35,13 @@ def drv(*args, timeout=200, env=None):
 
 
 def serial(rid):
-    _, log = drv("log", timeout=30)
+    """The whole console output of the guest `rid`, and of no other: the driver's `log` reads the guest of
+    LEANDROS_RUN_ID, which here is the caller's own (up, with a mounted root)."""
     try:
-        log += open(f"/tmp/leandros-{rid}-serial-full.log", errors="replace").read()
+        with open(f"/tmp/leandros-{rid}-serial-full.log", errors="replace") as f:
+            return f.read()
     except OSError:
-        pass
-    return log
+        return ""
 
 
 def copy_sparse(src, dst, dst_off):

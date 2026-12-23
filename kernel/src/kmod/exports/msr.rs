@@ -61,3 +61,5 @@ macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_
     ks!("kapi_cpu_topo", kapi_cpu_topo),
     ks!("kapi_cpu_count", kapi_cpu_count),
 ];
+/// How many exports the table above adds.
+pub(super) const NEXPORTS: usize = MSR_KSYMS.len();

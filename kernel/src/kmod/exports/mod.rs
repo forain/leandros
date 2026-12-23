@@ -287,7 +287,7 @@ macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as
 macro_rules! ksymtab {
     (@unit $e:expr) => { () };
     ($($e:expr),* $(,)?) => {
-        /// Number of exports, counted from the table below at compile time.
+        /// Number of exports in the core table, counted from the table below at compile time.
         pub const NEXPORTS: usize = <[()]>::len(&[$(ksymtab!(@unit $e)),*]);
 
         #[used]
@@ -621,6 +621,10 @@ extern "C" {
     static __ksymtab_start: KSym;
     static __ksymtab_end: KSym;
 }
+
+/// Exports of all tables that put entries into `.ksymtab`: the core table, the MSR and the KVM ones.
+/// A linked table of another length has padding or a lost entry in it.
+pub const NEXPORTS_ALL: usize = NEXPORTS + msr::NEXPORTS + kvm::NEXPORTS;
 
 /// The linked export table, as the linker script delimits it.
 pub fn ksymtab() -> &'static [KSym] {

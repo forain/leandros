@@ -545,7 +545,8 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed.
+# Failed in parallel runs: kmodkapi compared the global free-page count, rootstrict read the console of the caller's guest too.
+# Both are fixed; they move to ALONENEW (kmodkapi) and ALONENIGHT (rootstrict, up to 1 h) after a parallel run has shown it.
 ALONEFLAKY = [
                 "host:kmodkapitest.py",
                 "host:rootstricttest.py",
