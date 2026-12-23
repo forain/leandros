@@ -162,6 +162,16 @@ g_skip3_s:
   iretw
 .globl g_skip3_e
 g_skip3_e:
+// manyvms: report the word at 0x2000 again and again
+.globl g_peek_s
+g_peek_s:
+  mov $0x80, %dx
+1:
+  mov 0x2000, %ax
+  out %ax, %dx
+  jmp 1b
+.globl g_peek_e
+g_peek_e:
 .globl g_basic_s
 g_basic_s:
   mov $0x1234, %ax
@@ -649,6 +659,7 @@ g_la_e:
 
 extern "C" {
     static g_dr_s: u8; static g_dr_e: u8; static g_hostregs_s: u8; static g_hostregs_e: u8; static g_skip2_s: u8; static g_skip2_e: u8; static g_skip3_s: u8; static g_skip3_e: u8;
+    static g_peek_s: u8; static g_peek_e: u8;
     static g_basic_s: u8; static g_basic_e: u8; static g_cpuid_s: u8; static g_cpuid_e: u8; static g_pio_s: u8; static g_pio_e: u8;
     static g_touch_s: u8; static g_touch_e: u8; static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
@@ -1316,6 +1327,36 @@ unsafe fn ph_forkvm() -> bool {
     if !expect(n, &x, b"hlt", X_HLT) { return false; }
     if mem16(&x, 0x2000) != 0xBEEF { return fail(n, b"parent guest memory", mem16(&x, 0x2000) as u64); }
     pass(n, b"a forked child cannot drive the vCPU (EIO); the parent's guest still runs on its memory")
+}
+/// Seven VMs on the same memory: a page the process gives back is gone from the tables of every one of them.
+unsafe fn ph_manyvms() -> bool {
+    extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
+    let n = b"manyvms";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(ram) = guest_ram(n, RAM) else { return false };
+    let code = code!(g_peek_s, g_peek_e);
+    core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
+    let mut xs: [Option<X>; 7] = [const { None }; 7];
+    for e in xs.iter_mut() {
+        let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+        if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+        if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+        let Some((vcpu, run)) = new_vcpu(n, vm, kvm, 0) else { return false };
+        let x = X { kvm, vm, vcpu, run, ram };
+        if !real_regs(&x, CODE) { return fail(n, b"set real-mode regs errno", errno() as u64); }
+        *e = Some(x);
+    }
+    for round in 1..=3u16 {
+        (ram.add(0x2000) as *mut u16).write_volatile(round);
+        for x in xs.iter().flatten() {
+            if !expect_io(n, x, b"peek", 0x80, true, 2) { return false; }
+            let got = (pio(x) as *const u16).read_volatile();
+            if got != round { return fail(n, b"a VM still sees the page that was given back, value", got as u64); }
+        }
+        if madvise(ram.add(0x2000) as *mut c_void, 4096, 4 /* MADV_DONTNEED */) != 0 { return fail(n, b"madvise errno", errno() as u64); }
+    }
+    pass(n, b"seven VMs of one process follow their shared memory through MADV_DONTNEED")
 }
 unsafe fn madvise_dontfork(p: *mut u8) {
     extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
@@ -2425,13 +2466,13 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 43] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 44] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
-    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop),
+    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms),
 ];
 

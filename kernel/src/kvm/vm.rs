@@ -105,8 +105,48 @@ impl Drop for Vm {
     }
 }
 
-/// Live VMs (weak: the object table owns them). The invalidate hook walks it.
-pub(super) static VMS: Mutex<Vec<Weak<Vm>>> = Mutex::new(Vec::new());
+/// A live VM (weak: the object table owns it). `seq` rises along the list and is never used again.
+pub(super) struct Listed { seq: u64, as_root: usize, vm: Weak<Vm> }
+/// Live VMs. The invalidate hook walks it, so nothing is allocated under this lock: an allocation may write pages back.
+static VMS: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
+static VM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Put `vm` on the list. False = no memory.
+fn list_vm(vm: &Arc<Vm>) -> bool {
+    let mut room: Vec<Listed> = Vec::new();
+    loop {
+        let want = {
+            let mut v = VMS.lock();
+            // Dropping a `Weak` can free the memory of a VM, never run its destructor.
+            v.retain(|l| l.vm.strong_count() > 0);
+            if v.len() == v.capacity() && room.capacity() > v.len() {
+                room.append(&mut v);
+                core::mem::swap(&mut *v, &mut room);
+            }
+            if v.len() < v.capacity() {
+                let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
+                v.push(Listed { seq, as_root: vm.as_root, vm: Arc::downgrade(vm) });
+                return true; // `v` goes first, then `room`, the old list
+            }
+            v.len() * 2 + 4
+        };
+        room = Vec::new();
+        if room.try_reserve_exact(want).is_err() { return false; }
+    }
+}
+
+/// Call `f` for every VM of the address space `as_root` (`None`: of all). No memory is needed, however many there are, and
+/// the list is not locked meanwhile. A VM made after the call began may be left out.
+pub(super) fn for_each_vm(as_root: Option<usize>, mut f: impl FnMut(&Arc<Vm>)) {
+    let (mut from, end) = (0, VM_SEQ.load(Ordering::Acquire));
+    while from < end {
+        let next = VMS.lock().iter().filter(|l| l.seq >= from && l.seq < end && as_root.map_or(true, |r| r == l.as_root))
+            .find_map(|l| l.vm.upgrade().map(|v| (l.seq, v)));
+        let Some((seq, vm)) = next else { return };
+        f(&vm);
+        from = seq + 1;
+    }
+}
 pub(super) static NVMS: AtomicUsize = AtomicUsize::new(0);
 
 /// KVM_CREATE_VM: `arg` bits 7:0 = IPA size (0 = default 40).
@@ -126,7 +166,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });
     NVMS.fetch_add(1, Ordering::AcqRel);
-    { let mut v = VMS.lock(); v.retain(|w| w.strong_count() > 0); v.push(Arc::downgrade(&vm)); }
+    if !list_vm(&vm) { return -12; }
     install(pid, K_VM, id, Obj::Vm(vm))
 }
 

@@ -92,23 +92,19 @@ fn release(e: Irqfd) {
 /// vfs eventfd-write hook: inject every GSI bound to `slot`. Like Linux, the eventfd is drained;
 /// a non-resample irqfd is an edge (line up then down), a resample one stays up until the EOI.
 fn on_eventfd_write(slot: usize) {
-    let vms: Vec<Arc<Vm>> = super::vm::VMS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    // x86: every GSI bound to the eventfd goes through its MSI route (level/edge is the route's data bit 15; the
+    // resample eventfd is signalled when the guest EOIs the vector, `apic::eoi`).
     #[cfg(target_arch = "x86_64")]
-    {
-        // x86: every GSI bound to the eventfd goes through its MSI route (level/edge is the route's data bit 15; the
-        // resample eventfd is signalled when the guest EOIs the vector, `apic::eoi`).
-        for vm in vms {
-            let gsis = { let t = vm.irqfds.lock(); if !t.has_slot(slot) { continue; } t.gsis_for(slot) };
-            vfs::eventfd_slot_drain(slot);
-            for g in gsis { vm.irqfd_fire(g); }
-        }
-        return;
-    }
+    super::vm::for_each_vm(None, |vm| {
+        let gsis = { let t = vm.irqfds.lock(); if !t.has_slot(slot) { return; } t.gsis_for(slot) };
+        vfs::eventfd_slot_drain(slot);
+        for g in gsis { vm.irqfd_fire(g); }
+    });
     #[cfg(not(target_arch = "x86_64"))]
-    for vm in vms {
+    super::vm::for_each_vm(None, |vm| {
         let hits: Vec<(u32, bool)> = {
             let t = vm.irqfds.lock();
-            if !t.has_slot(slot) { continue; }
+            if !t.has_slot(slot) { return; }
             let r = vm.routes.lock();
             t.gsis_for(slot).into_iter().map(|g| (g, match r.resolve(g) {
                 ::kvm::irqfd::Dest::Spi(p) => t.resample_routed(pure::gsi_to_intid(p), &r).iter().any(|x| x.0 == g),
@@ -117,8 +113,8 @@ fn on_eventfd_write(slot: usize) {
         };
         vfs::eventfd_slot_drain(slot);
         for (gsi, resampled) in hits {
-            fire(&vm, gsi, true);
-            if !resampled { fire(&vm, gsi, false); }
+            fire(vm, gsi, true);
+            if !resampled { fire(vm, gsi, false); }
         }
-    }
+    });
 }
