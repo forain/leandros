@@ -266,6 +266,8 @@ struct ExitRecord {
     /// The process's exit signal: not SIGCHLD makes it a "clone child" that
     /// only `__WCLONE`/`__WALL` waits collect (see [`WaitWhat::clone`]).
     exit_signal: u8,
+    /// See `Task::parent_exec_id`.
+    parent_exec_id: u32,
     /// Lane waitreap: not reportable yet (the dying task's kernel stack and
     /// Task are still being freed by its CPU); `release_exit_hold` clears it.
     hold: bool,
@@ -534,10 +536,10 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
 fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tgid: Pid, pgid: Pid,
             is_process: bool, consumed: bool, quiet: bool) {
     let acct = exit_acct(rq, pid, is_process);
-    let (exit_signal, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0), |t| (t.exit_signal, t.sid, t.start_ns));
+    let (exit_signal, parent_exec_id, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0, 0), |t| (t.exit_signal, t.parent_exec_id, t.sid, t.start_ns));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
-    let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false, start_ns });
+    let consumed = consumed || (is_process && exit_signal_for(rq, parent_tgid, exit_signal, parent_exec_id) == 17 && parent_autoreaps(rq, parent_tgid));
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, parent_exec_id, hold: false, start_ns });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -727,23 +729,31 @@ fn as_drop_pending(tgid: Pid) -> bool {
     AS_DROP_TGID.iter().any(|a| a.load(Ordering::Acquire) == tgid)
 }
 
+/// What a process that ended tells its parent: `(parent_tgid, status, uid, exit_signal, parent_exec_id)`.
+pub(crate) type ExitNotice = (Pid, ExitStatus, u32, u8, u32);
+
+/// Linux do_notify_parent: the exit signal was meant for the program that made the child. If the parent runs another one by now it
+/// gets SIGCHLD.
+fn exit_signal_for(rq: &RunQueue, parent: Pid, exit_signal: u8, parent_exec_id: u32) -> u8 {
+    if exit_signal != 17 && rq.find_pid(parent).is_some_and(|p| p.exec_id != parent_exec_id) { 17 } else { exit_signal }
+}
+
 /// Lane proclife: the parent notification of a process that has just become
-/// reportable (`group_settled`): `(parent_tgid, status, uid)`, or None if
+/// reportable (`group_settled`), or None if
 /// there is nothing to report (no exit pending for `tgid`, or no parent).
-/// `uid` stands in when the leader's slot is gone. The last field is the
-/// signal to send (the leader's `exit_signal`; 0 = none). Call with RUN_QUEUE
-/// held.
-fn group_exit_notice(rq: &RunQueue, tgid: Pid, uid: u32) -> Option<(Pid, ExitStatus, u32, u8)> {
+/// `uid` stands in when the leader's slot is gone; an `exit_signal` of 0 sends
+/// nothing. Call with RUN_QUEUE held.
+fn group_exit_notice(rq: &RunQueue, tgid: Pid, uid: u32) -> Option<ExitNotice> {
     if let Some(l) = rq.find_pid(tgid) {
         if l.eff_state() != TaskState::Zombie || l.wait_reported || l.ppid == 0 { return None; }
         let parent = rq.find_pid(l.ppid).map(|p| p.tgid).unwrap_or(l.ppid);
-        return Some((parent, ExitStatus { code: l.exit_code, term_signal: l.term_signal }, l.uid, l.exit_signal));
+        return Some((parent, ExitStatus { code: l.exit_code, term_signal: l.term_signal }, l.uid, l.exit_signal, l.parent_exec_id));
     }
     let log = EXIT_LOG.lock();
     let mut hit = None;
     for i in log.zombie_slots() {
         if let Some(r) = &log.zombies[i] {
-            if r.pid == tgid && r.is_process { hit = Some((r.parent_tgid, r.status, uid, r.exit_signal)); break; }
+            if r.pid == tgid && r.is_process { hit = Some((r.parent_tgid, r.status, uid, r.exit_signal, r.parent_exec_id)); break; }
         }
     }
     hit
@@ -762,7 +772,7 @@ fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
 /// held exit record reportable, wake the waiters and send the notice. The
 /// parent comes from the record; when no pending record is left (auto-reaped)
 /// the logged parent, then the one captured at exit.
-fn release_deferred_report(d: (Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)) {
+fn release_deferred_report(d: (Pid, Option<ExitNotice>, Pid)) {
     let (dtgid, dn, dparent) = d;
     let parent = release_exit_hold(dtgid)
         .or_else(|| exit_logged_parent(dtgid))
@@ -778,12 +788,13 @@ fn release_deferred_report(d: (Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)) {
 }
 
 /// Send a settled process's SIGCHLD and wake its waiters (no locks held).
-fn send_group_exit_notice(tgid: Pid, n: (Pid, ExitStatus, u32, u8)) {
-    let (parent, status, uid, exit_sig) = n;
+fn send_group_exit_notice(tgid: Pid, n: ExitNotice) {
+    let (parent, status, uid, exit_sig, parent_exec_id) = n;
     wake_poll_key(poll_key(poll_class::WAIT, parent));
     wake_poll_key(poll_key(poll_class::PIDFD, tgid));
     // The clone's exit signal: SIGCHLD unless clone/clone3 asked for another,
     // 0 for none at all.
+    let exit_sig = if exit_sig == 17 { 17 } else { exit_signal_for(&RUN_QUEUE.lock(), parent, exit_sig, parent_exec_id) };
     if exit_sig != 0 {
         let _ = deliver_signal_process(parent, exit_sig as u32, SigInfo::child(tgid, uid, status));
     }
@@ -1853,7 +1864,7 @@ fn reparent_children(dead_tgid: Pid) {
             });
             if handed { wake_poll_key_soon(poll_key(poll_class::WAIT, init)); }
         }
-        let mut pdeath = [(0 as Pid, 0u8); BATCH];
+        let mut pdeath = [(0 as Pid, 0u64, 0u8, 0 as ns::NsId); BATCH];
         let mut npd = 0usize;
         for &pid in &batch[..n] {
             if let Some(i) = rq.find_pid_idx(pid) {
@@ -1876,11 +1887,12 @@ fn reparent_children(dead_tgid: Pid) {
         }
         // PR_SET_PDEATHSIG (Linux forget_original_parent): every thread of
         // a moved child that set it gets one process-directed signal.
-        collect_pdeath(&rq, &batch[..n], &mut pdeath, &mut npd);
+        let sender = cred::Dying::of(&rq, dead_tgid);
+        collect_pdeath(&rq, sender.as_ref(), &batch[..n], &mut pdeath, &mut npd);
         drop(rq);
         // PR_SET_PDEATHSIG: the parent died (Linux forget_original_parent).
-        for &(pid, sig) in &pdeath[..npd] {
-            let _ = deliver_signal_process(pid, sig as u32, SigInfo::user(dead_tgid, 0));
+        for &(pid, start, sig, tn) in &pdeath[..npd] {
+            if let Some(s) = &sender { let _ = deliver_signal_to(pid, start, sig as u32, s.info(tn)); }
         }
         if !more { break; }
     }
@@ -1902,10 +1914,12 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
         let mut kids = [0 as Pid; BATCH];
         let mut nk = 0usize;
         let mut more = false;
-        let mut pdeath = [(0 as Pid, 0u8); BATCH];
+        let mut pdeath = [(0 as Pid, 0u64, 0u8, 0 as ns::NsId); BATCH];
         let mut npd = 0usize;
+        let sender;
         {
             let mut rq = RUN_QUEUE.lock();
+            sender = cred::Dying::of(&rq, pid);
             // Linux find_alive_thread: the leader if it is still running,
             // else the first live thread of the group.
             let mut new_parent = tgid;
@@ -1936,24 +1950,28 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
                 rq.note_ppid(i);
             }
             // The whole-process case: `reparent_children` delivers (once).
-            if !last { collect_pdeath(&rq, &kids[..nk], &mut pdeath, &mut npd); }
+            if !last { collect_pdeath(&rq, sender.as_ref(), &kids[..nk], &mut pdeath, &mut npd); }
         }
-        for &(child, sig) in &pdeath[..npd] {
-            let _ = deliver_signal_process(child, sig as u32, SigInfo::user(pid, 0));
+        for &(child, start, sig, tn) in &pdeath[..npd] {
+            if let Some(s) = &sender { let _ = deliver_signal_to(child, start, sig as u32, s.info(tn)); }
         }
         if !more { break; }
     }
 }
 
 /// Every live thread of the processes in `kids` that set PR_SET_PDEATHSIG
-/// contributes `(tgid, sig)`; Linux sends one process-directed signal per
-/// such thread.
-fn collect_pdeath<const N: usize>(rq: &RunQueue, kids: &[Pid], out: &mut [(Pid, u8); N], n: &mut usize) {
+/// contributes `(tgid, its start time, sig, its pid namespace)`; Linux sends one
+/// process-directed signal per such thread, if the dying parent may send it.
+fn collect_pdeath<const N: usize>(rq: &RunQueue, from: Option<&cred::Dying>, kids: &[Pid],
+                                  out: &mut [(Pid, u64, u8, ns::NsId); N], n: &mut usize) {
+    let Some(from) = from else { return };
     if kids.is_empty() { return; }
     for i in rq.live_slots() {
         if let Some(t) = rq.get(i) {
             if t.pdeath_signal != 0 && t.state != TaskState::Zombie && *n < N && kids.contains(&t.tgid) {
-                out[*n] = (t.tgid, t.pdeath_signal); *n += 1;
+                let l = rq.find_pid(t.tgid).unwrap_or(t);
+                if !from.may(l, t.pdeath_signal as u32) { continue; }
+                out[*n] = (t.tgid, l.start_ns, t.pdeath_signal, l.pidns.id()); *n += 1;
             }
         }
     }
@@ -2626,9 +2644,28 @@ pub fn clock_ts() -> (i64, i64) {
 /// answer "where did this signal come from?", because the pre-`SigInfo`
 /// behaviour — a zeroed payload — is indistinguishable from a genuine
 /// `SI_USER` `kill()` and silently misreports every other origin.
-pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize {
+pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize { deliver_thread_when(pid, signo, info, |_| 0) }
+
+/// `deliver_signal` to thread `tid` of process `tgid`, if it is still the one that started at `start_ns` ([`thread_start`]).
+pub fn deliver_signal_thread(tgid: Pid, tid: Pid, start_ns: u64, signo: u32, info: task::SigInfo) -> isize {
+    deliver_thread_when(tid, signo, info, |rq| if same_thread(rq, tgid, tid, start_ns) { 0 } else { -3 })
+}
+
+/// When thread `tid` of process `tgid` started: with the number it names the thread for good. None: no such thread.
+pub fn thread_start(tgid: Pid, tid: Pid) -> Option<u64> {
+    RUN_QUEUE.lock().find_pid(tid).filter(|t| t.tgid == tgid).map(|t| t.start_ns)
+}
+fn same_thread(rq: &RunQueue, tgid: Pid, tid: Pid, start_ns: u64) -> bool {
+    rq.find_pid(tid).is_some_and(|t| t.tgid == tgid && t.start_ns == start_ns)
+}
+
+/// `deliver_signal`, if `ok` answers 0 in the same hold of RUN_QUEUE; else its errno. A number that was looked up in an earlier hold may
+/// belong to somebody else by now.
+pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
+        let e = ok(&rq);
+        if e != 0 { return e; }
         let r = post_signal_thread(&mut rq, pid, signo, info);
         if r.1 { sync_flush(&mut rq); }
         r
@@ -2666,17 +2703,17 @@ pub fn signal_wake_key(tgid: Pid) -> u64 { poll_key(poll_class::SIGNALFD, tgid) 
 /// (`None`): its parent notification needs task context, as for the process
 /// variant. `Some(1)` = an instance was already pending on this thread, so
 /// this one coalesced into it (a POSIX timer counts that as an overrun).
-pub fn try_deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> Option<isize> {
+pub fn try_deliver_signal(tgid: Pid, pid: Pid, start_ns: u64, signo: u32, info: task::SigInfo) -> Option<isize> {
     if signo == 0 || signo > 64 { return Some(-22); }
     if signo == signal::SIGCONT { return None; }
     let bit = 1u64 << (signo - 1);
     let mut rq = RUN_QUEUE.try_lock_spin(TICK_LOCK_WAIT_NS)?;
+    if !same_thread(&rq, tgid, pid, start_ns) { return Some(-3); }
     let already = if rtq::is_rt(signo) {
         rt_timer_pending(&rq, pid, false, signo, &info)
     } else {
         rq.find_pid(pid).map_or(false, |t| t.signal_pending & bit != 0)
     };
-    let tgid = rq.find_pid(pid).map_or(pid, |t| t.tgid);
     let (ret, woke, _) = post_signal_thread(&mut rq, pid, signo, info);
     let ret = if ret == 0 && already { 1 } else { ret };
     let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(tgid));
@@ -2967,10 +3004,54 @@ fn notify_continued(tgid: Pid, ppid: Pid, uid: u32) {
 /// preferring one already Blocked (so the delivery also wakes it); only if
 /// every thread blocks it do we fall back to the leader, leaving it pending
 /// until some thread unblocks it — again exactly POSIX.
-pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize {
+pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize { deliver_process_when(tgid, signo, info, |_| 0) }
+
+/// `deliver_signal_process`, if `tgid` is still the process that started at `start_ns` ([`process_start_ns`]); else ESRCH.
+pub fn deliver_signal_to(tgid: Pid, start_ns: u64, signo: u32, info: task::SigInfo) -> isize {
+    deliver_process_when(tgid, signo, info, |rq| if same_process(rq, tgid, start_ns) { 0 } else { -3 })
+}
+
+fn same_process(rq: &RunQueue, tgid: Pid, start_ns: u64) -> bool {
+    rq.find_pid(tgid).map(|t| t.start_ns).or_else(|| exit_logged_start(tgid)) == Some(start_ns)
+}
+
+/// A process as something keeps it that sends a signal later: its number, when it started, and the program it ran.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProcRef { tgid: Pid, start_ns: u64, exec_id: u32 }
+
+impl ProcRef {
+    pub fn current() -> Option<ProcRef> {
+        let rq = RUN_QUEUE.lock();
+        let t = rq.find_pid(current_pid())?;
+        let start_ns = rq.find_pid(t.tgid).map(|l| l.start_ns).or_else(|| exit_logged_start(t.tgid))?;
+        Some(ProcRef { tgid: t.tgid, start_ns, exec_id: t.exec_id })
+    }
+    pub fn tgid(&self) -> Pid { self.tgid }
+    /// The same process, whatever program it runs now.
+    pub fn same_process(&self, o: &ProcRef) -> bool { self.tgid == o.tgid && self.start_ns == o.start_ns }
+    /// The signal, if the process is still there and runs the same program (Linux `notify_self_exec_id`). `info` names the caller,
+    /// who is shown as the receiver's pid namespace sees it.
+    pub fn signal(&self, signo: u32, mut info: task::SigInfo) -> isize {
+        let (tn, sn) = (pidns::pidns_of(self.tgid), pidns::pidns_of(current_pid()));
+        info.si_pid = pidns::view(tn, info.si_pid as Pid, sn) as i32;
+        deliver_process_when(self.tgid, signo, info, |rq| {
+            let runs = |t: &Task| t.tgid == self.tgid && t.exec_id == self.exec_id;
+            let ok = same_process(rq, self.tgid, self.start_ns) && match rq.find_pid(self.tgid) {
+                Some(l) => runs(l),
+                None => rq.live_slots().any(|i| rq.get(i).is_some_and(|t| runs(t))),
+            };
+            if ok { 0 } else { -3 }
+        })
+    }
+}
+
+/// See [`deliver_thread_when`].
+pub(crate) fn deliver_process_when(tgid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     if signo == 0 || signo > 64 { return -22; }
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
+        let e = ok(&rq);
+        if e != 0 { return e; }
         let r = post_signal_process(&mut rq, tgid, signo, info);
         if r.1 { sync_flush(&mut rq); }
         r
@@ -3196,7 +3277,14 @@ pub fn exists_probe(pid: Pid) -> isize {
 /// `pgid` — kill(-pgid) / killpg semantics. One delivery per process; the
 /// per-thread routing happens at handler-delivery time via the shared
 /// TGID action table.
-pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize {
+pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize { kill_pgrp_of(pgid, None, signo, info) }
+
+/// `kill_pgrp` for a terminal's foreground group: only members of the terminal's session `sid`. The group may be gone, and its number
+/// the one of a group elsewhere.
+pub fn kill_pgrp_in(pgid: Pid, sid: Pid, signo: u32, info: task::SigInfo) -> isize { kill_pgrp_of(pgid, Some(sid), signo, info) }
+
+fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) -> isize {
+    let member = |t: &Task| t.pgid == pgid && t.pid == t.tgid && sid.map_or(true, |s| t.sid == s);
     // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself.
     // On the heap, reserved before the lock (16 KiB as a stack array).
     let mut targets: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
@@ -3205,7 +3293,7 @@ pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize {
         let rq = RUN_QUEUE.lock();
         for i in rq.live_slots() {
             if let Some(t) = rq.get(i) {
-                if t.pgid == pgid && t.pid == t.tgid && targets.len() < targets.capacity() {
+                if member(t) && targets.len() < targets.capacity() {
                     targets.push(t.pid);
                 }
             }
@@ -3215,7 +3303,7 @@ pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize {
     if signo == 0 { return 0; } // existence probe only
     for &pid in targets.iter() {
         // Process-directed (killpg): route to an unmasked thread per process.
-        let _ = deliver_signal_process(pid, signo, info);
+        let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 });
     }
     0
 }
@@ -3401,12 +3489,13 @@ pub fn sigq_timer_new() -> Option<u16> {
     rq.rtq.reserve(payer)
 }
 
-/// Timer `timerid` of process `tgid` is gone: give its room back and drop the signal it may still have in the queue.
-pub fn sigq_timer_gone(tgid: Pid, target_tid: Pid, signo: u32, timerid: i32, token: u16) {
+/// Timer `timerid` of process `tgid` is gone: give its room back and drop the signal it may still have in the queue. `target`: the
+/// thread it signals and when that started, `(0, 0)` for the process.
+pub fn sigq_timer_gone(tgid: Pid, target: (Pid, u64), signo: u32, timerid: i32, token: u16) {
     let mut rq = RUN_QUEUE.lock();
     if rtq::is_rt(signo) {
-        if target_tid != 0 {
-            rq.rtq.drop_timer(target_tid, false, signo, timerid);
+        if target.0 != 0 {
+            if same_thread(&rq, tgid, target.0, target.1) { rq.rtq.drop_timer(target.0, false, signo, timerid); }
         } else if rq.rtq.has_timer(tgid, true, signo, timerid) {
             rq.rtq.drop_timer(tgid, true, signo, timerid);
             if !rq.rtq.has(tgid, true, signo) {
@@ -3415,6 +3504,25 @@ pub fn sigq_timer_gone(tgid: Pid, target_tid: Pid, signo: u32, timerid: i32, tok
         }
     }
     rq.rtq.unreserve(token);
+}
+
+/// execve, once the caller is the only thread: signals of the old program's timers that are still pending go with the timers (Linux
+/// `flush_itimer_signals`).
+pub fn drop_timer_signals() {
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    for signo in 1..=64u32 {
+        let bit = 1u64 << (signo - 1);
+        let rt = rtq::is_rt(signo);
+        loop {
+            let Some(t) = rq.find_pid_mut(pid) else { return };
+            let set = if rt { t.signal_pending } else { t.signal_pending | t.shared_signal_pending };
+            if set & bit == 0 || !t.signal_info[(signo - 1) as usize].is_timer() { break; }
+            if rt { rt_take_private(&mut rq, pid, signo); continue; }
+            t.signal_pending &= !bit;
+            t.shared_signal_pending &= !bit;
+        }
+    }
 }
 
 /// Give thread `pid` one more private pending instance of RT signal
@@ -4023,6 +4131,7 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
             if let Some(u) = euid { t.euid = u; }
             if let Some(g) = egid { t.egid = g; }
             t.suid = t.euid;
+            t.exec_id = EXEC_IDS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             caps::on_exec(t, euid.is_some() || egid.is_some());
             t.sgid = t.egid;
             t.fsuid = t.euid;
@@ -4038,6 +4147,9 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
     if changed { cred::bump_gen(); }
 }
 
+/// See `Task::exec_id`.
+static EXEC_IDS: AtomicU32 = AtomicU32::new(0);
+
 /// Run `f` on every live task of thread group `tgid` (RUN_QUEUE held).
 fn for_each_thread_mut(rq: &mut runqueue::RunQueue, tgid: Pid, mut f: impl FnMut(&mut task::Task)) {
     for i in rq.live_slots() {
@@ -4051,10 +4163,14 @@ fn dump_ids(t: &task::Task) -> [u32; 4] { [t.euid, t.egid, t.fsuid, t.fsgid] }
 
 /// Tail of every set*id change on the calling task (`before` = its
 /// `dump_ids` before the change): Linux `commit_creds` drops dumpable for
-/// the whole process when an effective or filesystem id moved.
+/// the whole process, and the thread's parent-death signal, when an effective
+/// or filesystem id moved.
 pub(crate) fn commit_id_change(rq: &mut runqueue::RunQueue, pid: Pid, before: [u32; 4]) {
     let (tgid, after) = match rq.find_pid(pid) { Some(t) => { fsctx::publish(t); (t.tgid, dump_ids(t)) }, None => return };
-    if after != before { for_each_thread_mut(rq, tgid, |t| t.dumpable = false); }
+    if after != before {
+        for_each_thread_mut(rq, tgid, |t| t.dumpable = false);
+        if let Some(t) = rq.find_pid_mut(pid) { t.pdeath_signal = 0; }
+    }
     cred::bump_gen();
 }
 
@@ -6506,12 +6622,19 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
 }
 
 /// CPU nanoseconds consumed by one task (`Task::cpu_ns`), 0 if unknown.
-pub fn thread_cpu_ns(pid: Pid) -> u64 {
+pub fn thread_cpu_ns(pid: Pid) -> u64 { thread_cpu_ns_when(pid, |_| true) }
+
+/// [`thread_cpu_ns`] of thread `tid` of process `tgid`, 0 once it is gone ([`thread_start`]).
+pub fn thread_cpu_ns_of(tgid: Pid, tid: Pid, start_ns: u64) -> u64 {
+    thread_cpu_ns_when(tid, |t| t.tgid == tgid && t.start_ns == start_ns)
+}
+
+fn thread_cpu_ns_when(pid: Pid, ok: impl FnOnce(&Task) -> bool) -> u64 {
     // cpu_ns_live runs under the RUN_QUEUE guard: its high-water update must
     // not land after `on_insert` reset the slot for a new thread.
     let rq = RUN_QUEUE.lock();
     let slot = match rq.find_pid(pid) {
-        Some(t) if t.slot != slot::NO_SLOT => t.slot as usize,
+        Some(t) if t.slot != slot::NO_SLOT && ok(t) => t.slot as usize,
         _ => return 0,
     };
     // Includes the dispatch in flight, like CLOCK_THREAD_CPUTIME_ID.
@@ -9344,7 +9467,7 @@ fn scheduler_run_loop() -> ! {
             // released under RQ[id] (taken inside TASKS), as on the fast
             // path; the slot is then removed after RQ[id] is dropped (TASKS
             // still held: nothing can touch an off-CPU Zombie meanwhile).
-            let mut late_notice: Option<(Pid, (Pid, ExitStatus, u32, u8))> = None;
+            let mut late_notice: Option<(Pid, ExitNotice)> = None;
             let mut late_leader: Option<alloc::boxed::Box<Task>> = None;
             let mut zombie_sole = false;
             let mut leader_sole = false;
@@ -9357,7 +9480,7 @@ fn scheduler_run_loop() -> ! {
             let mut wake: Option<(Pid, Pid)> = None;
             // Lane waitreap: (uid, parent tgid) of a finished task whose exit is
             // reported only once its stack is freed and its Task dropped.
-            let mut reap_deferred: Option<(Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)> = None;
+            let mut reap_deferred: Option<(Pid, Option<ExitNotice>, Pid)> = None;
             let zombie = {
                 let mut rq = RUN_QUEUE.lock();
                 let mut runnable = false;
@@ -10362,7 +10485,7 @@ pub fn exit(code: i32) -> ! {
                     if !lb.wait_reported && lb.ppid != 0 {
                         dn = Some((parent_of_exit(&rq, lb.ppid),
                                    ExitStatus { code: lb.exit_code, term_signal: lb.term_signal },
-                                   lb.uid, lb.exit_signal));
+                                   lb.uid, lb.exit_signal, lb.parent_exec_id));
                     }
                 }
                 None => if pid != tgid { dn = group_exit_notice(&rq, tgid, uid); },

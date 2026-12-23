@@ -8,6 +8,12 @@
 //!   full     -- with every pid in use fork fails with EAGAIN, and works again after the children are reaped
 //!   pidfd    -- a pidfd names its process only: ESRCH and POLLHUP after the reap, also when the number is in use again
 //!   settid   -- clone3 set_tid: claims a free pid, EEXIST for a live one, EINVAL at/after pid_max
+//!   timertid -- a timer that signals a thread stays silent once the thread is gone, also when the number is in use again
+//!   ttygroup -- a terminal signals its foreground group only, not a group of another session that got the number later
+//!   timerexec -- execve ends the timers of timer_create(2) and keeps those of setitimer(2)
+//!   mqexec   -- a registration of mq_notify(3) is for the program that made it
+//!   exitexec -- a child's exit signal is for the program that made it, a later one gets SIGCHLD
+//!   pdeath   -- PR_SET_PDEATHSIG is cleared by a change of the user, and sent by who may send it
 //!
 //! Prints `<case>: PASS|FAIL ...` and `PIDWRAPTEST: PASS` or `PIDWRAPTEST: FAIL n`; the exit status is the
 //! failure count. Needs root. Restores pid_max when done.
@@ -87,7 +93,7 @@ fn case_wrap() -> u32 {
     if wr_max(&LO.to_string()).is_err() { return fail("wrap", "cannot set pid_max".into()); }
     // Dead group leader whose member survives.
     let (mut pipe_l, mut pipe_s) = ([0i32; 2], [0i32; 2]);
-    extern "C" { fn pipe(f: *mut i32) -> i32; fn read(fd: i32, b: *mut u8, n: usize) -> isize; fn write(fd: i32, b: *const u8, n: usize) -> isize; }
+
     unsafe { pipe(pipe_l.as_mut_ptr()); pipe(pipe_s.as_mut_ptr()); }
     let leader = unsafe { fork() };
     if leader == 0 {
@@ -260,12 +266,278 @@ fn case_pidfd() -> u32 {
     if f == 0 { pass("pidfd", "names one process".into()) } else { fail("pidfd", note) }
 }
 
+#[repr(C)]
+struct SigEvent { value: u64, signo: i32, notify: i32, tid: i32, pad: [i32; 11] }
+#[repr(C)]
+struct ITimer { interval: [i64; 2], value: [i64; 2] }
+
+#[cfg(target_arch = "x86_64")]
+mod nr { pub const TIMER_CREATE: i64 = 222; pub const TIMER_SETTIME: i64 = 223; pub const GETTID: i64 = 186; pub const CLONE: i64 = 56; pub const TIMER_DELETE: i64 = 226; }
+#[cfg(target_arch = "aarch64")]
+mod nr { pub const TIMER_CREATE: i64 = 107; pub const TIMER_SETTIME: i64 = 110; pub const GETTID: i64 = 178; pub const CLONE: i64 = 220; pub const TIMER_DELETE: i64 = 111; }
+
+extern "C" {
+    fn setuid(u: u32) -> i32;
+    fn setitimer(which: i32, new: *const [i64; 4], old: *mut [i64; 4]) -> i32;
+    fn mq_open(name: *const u8, flags: i32, ...) -> i32;
+    fn mq_unlink(name: *const u8) -> i32;
+    fn mq_send(q: i32, b: *const u8, n: usize, prio: u32) -> i32;
+    fn mq_notify(q: i32, ev: *const SigEvent) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn signal(sig: i32, h: usize) -> usize;
+    fn posix_openpt(flags: i32) -> i32;
+    fn grantpt(fd: i32) -> i32;
+    fn unlockpt(fd: i32) -> i32;
+    fn ptsname(fd: i32) -> *const u8;
+    fn open(p: *const u8, flags: i32, ...) -> i32;
+    fn ioctl(fd: i32, req: u64, ...) -> i32;
+    fn pipe(f: *mut i32) -> i32;
+    fn read(fd: i32, b: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, b: *const u8, n: usize) -> isize;
+}
+
+fn ms(n: u64) { std::thread::sleep(std::time::Duration::from_millis(n)); }
+
+/// A one-shot timer that sends `signo` in `ms` to thread `tid`, or to the process (0). The timer's id.
+fn timer_in(ms: i64, signo: i32, tid: i32) -> Option<i64> {
+    let ev = SigEvent { value: 0, signo, notify: if tid == 0 { 0 } else { 4 }, tid, pad: [0; 11] };
+    let mut id = 0i64;
+    if unsafe { syscall(nr::TIMER_CREATE, 1i64, &ev as *const SigEvent, &mut id as *mut i64) } != 0 { return None; }
+    let v = ITimer { interval: [0, 0], value: [ms / 1000, ms % 1000 * 1_000_000] };
+    (unsafe { syscall(nr::TIMER_SETTIME, id, 0i64, &v as *const ITimer, 0i64) } == 0).then_some(id)
+}
+
+/// A child with pid `want` that runs `f`; its pid, or -errno.
+fn child_as(want: i32, f: impl FnOnce()) -> i64 {
+    let tids = [want];
+    let a = CloneArgs { exit_signal: 17, set_tid: tids.as_ptr() as u64, set_tid_size: 1, ..Default::default() };
+    for _ in 0..50 {
+        let r = unsafe { syscall(SYS_CLONE3, &a as *const CloneArgs, std::mem::size_of::<CloneArgs>()) };
+        if r == 0 { f(); unsafe { _exit(0) } }
+        if r > 0 { return r; }
+        if errno() != 17 { return -(errno() as i64); }
+        ms(20); // the number is not free yet
+    }
+    -17
+}
+
+/// The exit code of child `p`, or 1000 + the signal that ended it.
+fn result(p: i32) -> i32 {
+    let mut st = 0;
+    if unsafe { waitpid(p, &mut st, 0) } != p { return -1; }
+    if st & 0x7f != 0 { 1000 + (st & 0x7f) } else { st >> 8 & 0xff }
+}
+
+/// Runs this program again, as `what` with descriptor `fd`.
+fn exec_self(what: &str, fd: i32) -> ! {
+    use std::os::unix::process::CommandExt;
+    let _ = std::process::Command::new("/proc/self/exe").arg(format!("@{what}")).arg(fd.to_string()).exec();
+    unsafe { _exit(99) }
+}
+
+/// What the program run by `exec_self` does; its exit code.
+fn second(what: &str, fd: i32) -> i32 {
+    match what {
+        // Whatever the first program left behind had time to arrive.
+        "sleep" => { ms(700); 0 }
+        "mq" => {
+            let b = [1u8];
+            if unsafe { write(fd, b.as_ptr(), 1) } != 1 { return 1; }
+            ms(700);
+            0
+        }
+        "reap" => {
+            let mut st = 0;
+            let p = unsafe { waitpid(-1, &mut st, 0x4000_0000 /* __WALL */) };
+            if p > 0 && st == 0 { 0 } else { 2 }
+        }
+        _ => 98,
+    }
+}
+
+fn case_timertid() -> u32 {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let tid = unsafe { syscall(nr::GETTID) } as i32;
+        let _ = tx.send((tid, timer_in(500, 10, tid)));
+    });
+    let Ok((tid, Some(id))) = rx.recv() else { return fail("timertid", format!("timer_create errno {}", errno())) };
+    let _ = t.join();
+    let p = child_as(tid, || ms(1200));
+    if p != tid as i64 { return fail("timertid", format!("no process with number {tid}: {p}")); }
+    let r = result(tid);
+    let del = unsafe { syscall(nr::TIMER_DELETE, id) };
+    if r == 0 && del == 0 { pass("timertid", format!("{tid} was left alone")) } else { fail("timertid", format!("process {tid} ended with {r}, timer_delete {del}")) }
+}
+
+fn case_ttygroup() -> u32 {
+    let m = unsafe { posix_openpt(0o2) };
+    if m < 0 || unsafe { grantpt(m) != 0 || unlockpt(m) != 0 } { return fail("ttygroup", format!("openpt errno {}", errno())); }
+    let (mut up, mut dn) = ([0i32; 2], [0i32; 2]);
+    unsafe { pipe(up.as_mut_ptr()); pipe(dn.as_mut_ptr()); }
+    let mut b = [0u8; 4];
+    // The session: its foreground group is one process, which ends.
+    let s = unsafe { fork() };
+    if s == 0 {
+        unsafe {
+            setsid();
+            let t = open(ptsname(m), 0o2);
+            if t < 0 || ioctl(t, 0x540E, 0i32) != 0 { _exit(1); }
+            signal(22, 1); // SIGTTOU: ignored
+            let g = fork();
+            if g == 0 { setpgid(0, 0); pause(); _exit(0); }
+            setpgid(g, g);
+            if ioctl(t, 0x5410, &g as *const i32) != 0 { _exit(2); }
+            killreap(g);
+            write(up[1], g.to_ne_bytes().as_ptr(), 4);
+            let mut z = [0u8; 1];
+            read(dn[0], z.as_mut_ptr(), 1);
+            _exit(0);
+        }
+    }
+    unsafe { libc_close(up[1]); }
+    if unsafe { read(up[0], b.as_mut_ptr(), 4) } != 4 { return fail("ttygroup", format!("session ended with {}", result(s))); }
+    let g = i32::from_ne_bytes(b);
+    // A session elsewhere gets the number; then the terminal has ^C and a new size.
+    let p = child_as(g, || unsafe { signal(28, 0); setsid(); ms(900); });
+    ms(300);
+    let sz = [40u16, 100, 0, 0];
+    let ok = unsafe { write(m, [3u8].as_ptr(), 1) == 1 && ioctl(m, 0x5414, &sz as *const [u16; 4]) == 0 };
+    let r = if p == g as i64 { result(g) } else { -2 };
+    unsafe { write(dn[1], [1u8].as_ptr(), 1); libc_close(m); }
+    let sr = result(s);
+    if p != g as i64 { return fail("ttygroup", format!("no process with number {g}: {p}")); }
+    if ok && r == 0 && sr == 0 { pass("ttygroup", format!("group {g} of another session was left alone")) }
+    else { fail("ttygroup", format!("process {g} ended with {r}, session with {sr}, write={ok}")) }
+}
+extern "C" { #[link_name = "close"] fn libc_close(fd: i32) -> i32; }
+
+fn case_timerexec() -> u32 {
+    let a = unsafe { fork() };
+    if a == 0 { if timer_in(300, 10, 0).is_none() { unsafe { _exit(97) } } exec_self("sleep", 0); }
+    let ra = result(a);
+    // Of a thread, with a real-time signal.
+    let b = unsafe { fork() };
+    if b == 0 {
+        let me = unsafe { syscall(nr::GETTID) } as i32;
+        if timer_in(300, 40, me).is_none() { unsafe { _exit(97) } }
+        exec_self("sleep", 0);
+    }
+    let rb = result(b);
+    let c = unsafe { fork() };
+    if c == 0 {
+        let v = [0i64, 0, 0, 300_000];
+        if unsafe { setitimer(0, &v, std::ptr::null_mut()) } != 0 { unsafe { _exit(97) } }
+        exec_self("sleep", 0);
+    }
+    let rc = result(c);
+    if (ra, rb, rc) == (0, 0, 1014) { pass("timerexec", "timer_create ends, setitimer goes on".into()) }
+    else { fail("timerexec", format!("process timer {ra}, thread timer {rb}, setitimer {rc} (0, 0, 1014 expected)")) }
+}
+
+fn case_mqexec() -> u32 {
+    let name = b"/pidwraptest\0";
+    unsafe { mq_unlink(name.as_ptr()); }
+    let q = unsafe { mq_open(name.as_ptr(), 0o2 | 0o100 | 0o4000, 0o600u32, 0usize) };
+    if q < 0 { return fail("mqexec", format!("mq_open errno {}", errno())); }
+    let mut up = [0i32; 2];
+    unsafe { pipe(up.as_mut_ptr()); }
+    let reg = |sig: i32| SigEvent { value: 0, signo: sig, notify: 0, tid: 0, pad: [0; 11] };
+    // Without an execve the signal comes.
+    let a = unsafe { fork() };
+    if a == 0 { unsafe { let ev = reg(10); if mq_notify(q, &ev) != 0 { _exit(97); } write(up[1], [1u8].as_ptr(), 1); ms(900); _exit(0); } }
+    let mut b = [0u8; 8192];
+    let go = || unsafe { let mut z = [0u8; 1]; read(up[0], z.as_mut_ptr(), 1) == 1 && mq_send(q, [1u8].as_ptr(), 1, 0) == 0 };
+    let sa = go();
+    let ra = result(a);
+    extern "C" { fn mq_receive(q: i32, b: *mut u8, n: usize, prio: *mut u32) -> isize; }
+    unsafe { mq_receive(q, b.as_mut_ptr(), b.len(), std::ptr::null_mut()); }
+    let c = unsafe { fork() };
+    if c == 0 {
+        unsafe {
+            let ev = reg(10);
+            fcntl(q, 2, 0i32); // F_SETFD: stays open, and with it the registration
+            fcntl(up[1], 2, 0i32);
+            if mq_notify(q, &ev) != 0 { _exit(97); }
+        }
+        exec_self("mq", up[1]);
+    }
+    let sc = go();
+    let rc = result(c);
+    unsafe { libc_close(q); mq_unlink(name.as_ptr()); }
+    if sa && sc && (ra, rc) == (1010, 0) { pass("mqexec", "the next program is not signalled".into()) }
+    else { fail("mqexec", format!("sent={sa}/{sc}, same program {ra}, next program {rc} (1010, 0 expected)")) }
+}
+
+fn case_exitexec() -> u32 {
+    let run = |again: bool| {
+        let p = unsafe { fork() };
+        if p == 0 {
+            // A child whose exit signal is SIGUSR1, which ends a process that doesn't expect it.
+            let k = unsafe { syscall(nr::CLONE, 10u64, 0u64, 0u64, 0u64, 0u64) };
+            if k == 0 { unsafe { ms(500); _exit(0) } }
+            if k < 0 { unsafe { _exit(97) } }
+            if again { exec_self("reap", 0); }
+            unsafe { _exit(second("reap", 0)) }
+        }
+        result(p)
+    };
+    let (same, next) = (run(false), run(true));
+    if (same, next) == (1010, 0) { pass("exitexec", "SIGCHLD after execve".into()) }
+    else { fail("exitexec", format!("same program {same}, next program {next} (1010, 0 expected)")) }
+}
+
+fn case_pdeath() -> u32 {
+    let p = unsafe { fork() };
+    if p == 0 {
+        let mut v = 0i32;
+        unsafe {
+            if prctl(1, 10u64) != 0 || prctl(2, &mut v as *mut i32) != 0 || v != 10 { _exit(1); }
+            if setuid(1000) != 0 || prctl(2, &mut v as *mut i32) != 0 || v != 0 { _exit(2); }
+            _exit(0);
+        }
+    }
+    let cleared = result(p);
+    // `drop`: the parent gives up root before it ends, its child does not.
+    let orphan = |drop: bool| -> i32 {
+        let (mut up, mut z) = ([0i32; 2], [0u8; 1]);
+        unsafe { pipe(up.as_mut_ptr()); }
+        let mid = unsafe { fork() };
+        if mid == 0 {
+            let mut rdy = [0i32; 2];
+            unsafe { pipe(rdy.as_mut_ptr()); }
+            let k = unsafe { fork() };
+            if k == 0 {
+                unsafe { prctl(1, 10u64); write(rdy[1], z.as_ptr(), 1); }
+                ms(700);
+                unsafe { write(up[1], z.as_ptr(), 1); _exit(0) }
+            }
+            unsafe { read(rdy[0], z.as_mut_ptr(), 1); if drop { setuid(1000); } _exit(0) }
+        }
+        unsafe { libc_close(up[1]); }
+        reap(mid);
+        // One byte from a child that lived on, the end of the pipe from one that didn't.
+        let n = unsafe { read(up[0], z.as_mut_ptr(), 1) } as i32;
+        unsafe { libc_close(up[0]); let mut st = 0; waitpid(-1, &mut st, 0); }
+        n
+    };
+    let (may, may_not) = (orphan(false), orphan(true));
+    if (cleared, may, may_not) == (0, 0, 1) { pass("pdeath", "cleared with the user, and only from who may send it".into()) }
+    else { fail("pdeath", format!("cleared={cleared} from root={may} from another user={may_not} (0, 0, 1 expected)")) }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(w) = args.get(1).and_then(|a| a.strip_prefix('@')) {
+        std::process::exit(second(w, args.get(2).and_then(|f| f.parse().ok()).unwrap_or(-1)));
+    }
     // Orphaned grandchildren (case wrap) must reparent to us, not init, so killreap() collects them and no pid,
     // pgid or sid stays held until init's 250 ms poll reaps them (case full).
     let sub = unsafe { prctl(36 /* PR_SET_CHILD_SUBREAPER */, 1u64, 0u64, 0u64, 0u64) };
     let which = std::env::args().nth(1);
-    let cases: [(&str, fn() -> u32); 5] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid), ("pidfd", case_pidfd)];
+    let cases: [(&str, fn() -> u32); 11] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid), ("pidfd", case_pidfd),
+        ("timertid", case_timertid), ("ttygroup", case_ttygroup), ("timerexec", case_timerexec), ("mqexec", case_mqexec),
+        ("exitexec", case_exitexec), ("pdeath", case_pdeath)];
     let mut failures = if sub == 0 { 0 } else { fail("subreaper", format!("prctl errno {}", errno())) };
     let mut ran = 0;
     for (n, f) in cases {

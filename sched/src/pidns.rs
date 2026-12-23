@@ -285,19 +285,21 @@ pub fn zap(n: NsId, tgid: u32) {
             }
         }
     };
+    // Asked again in the hold in which the signal is posted: the numbers were collected in another one.
+    let inside = |rq: &crate::runqueue::RunQueue, id: u32| if rq.find_pid(id).map_or(true, |t| is_ancestor_or_eq(n, t.pidns.id())) { 0 } else { -3 };
     let kill = |v: &[(u32, u32)]| {
         let mut last = 0u32;
         for &(tid, tg) in v.iter() {
             if tg == last { continue; }
             last = tg;
             let sig = || crate::task::SigInfo::user(tgid, 0);
-            if crate::deliver_signal_process(tg, 9, sig()) != 0 {
-                let _ = crate::deliver_signal(tid, 9, sig());
+            if crate::deliver_process_when(tg, 9, sig(), |rq| inside(rq, tg)) != 0 {
+                let _ = crate::deliver_thread_when(tid, 9, sig(), |rq| inside(rq, tid));
             }
         }
         // Threads of a leaderless group: signal each one directly.
         for &(tid, tg) in v.iter() {
-            if tid != tg { let _ = crate::deliver_signal(tid, 9, crate::task::SigInfo::user(tgid, 0)); }
+            if tid != tg { let _ = crate::deliver_thread_when(tid, 9, crate::task::SigInfo::user(tgid, 0), |rq| inside(rq, tid)); }
         }
     };
     collect(&mut victims);

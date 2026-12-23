@@ -156,7 +156,7 @@ pub(crate) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
     if vm::NVMS.load(Ordering::Acquire) == 0 { return None; }
     let id = vfs::kvm_obj_of_fd(pid, fd)?;
     let Some(Obj::Vcpu(v)) = lookup(id) else { return Some(-19) }; // ENODEV: only vCPU fds map
-    if kenv::tgid_of(pid) != v.vm.tgid { return Some(-5); }
+    if !v.vm.owned(pid) { return Some(-5); }
     if flags & MAP_SHARED == 0 || prot & 4 != 0 { return Some(-22); }
     // Offset 0: the kvm_run page. Offset KVM_DIRTY_LOG_PAGE_OFFSET pages: the dirty ring (needs the
     // ring enabled before the vCPU was created; writable, userspace sets the RESET flags).

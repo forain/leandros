@@ -114,9 +114,14 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     install(pid, K_VM, id, Obj::Vm(vm))
 }
 
+impl Vm {
+    /// Is the caller the process that made the VM, still in the address space the memory slots are of (Linux: `kvm->mm`)?
+    pub fn owned(&self, pid: u32) -> bool { kenv::tgid_of(pid) == self.tgid && kenv::as_root() == Some(self.as_root) }
+}
+
 pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
-    if kenv::tgid_of(pid) != vm.tgid { return -5; } // EIO, as on Linux
+    if !vm.owned(pid) { return -5; } // EIO, as on Linux
     #[cfg(target_arch = "x86_64")]
     if let Some(r) = archm::vm_ioctl(vm, cmd, arg) { return r; }
     match cmd {

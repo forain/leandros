@@ -8476,7 +8476,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
     // Linux clears the parent-death signal when exec changes credentials.
-    if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
+    if setid_uid.is_some() || setid_gid.is_some() || at_secure { sched::set_pdeath_signal(0); }
 
     // VFS_EXEC_CLOEXEC takes the owning pid explicitly and so bypasses the
     // tgid canonicalization vfs::handle applies to ordinary calls. fd tables
@@ -8539,6 +8539,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // signal_hook_registry chained to itself on the next signal — an unbounded,
     // stack-exhausting recursion that blocked the COSMIC session launcher.
     sched::reset_handlers_on_exec(fd_owner);
+    // The timers of timer_create(2) end with the program that made them; alarm(2) and setitimer(2) go on.
+    tty_server::exec_timers(fd_owner);
 
     // Unbox in an inner scope: `replace_address_space` never returns, so a
     // `Box` still alive in this frame is never deallocated — `*new_as` as the
@@ -22689,13 +22691,13 @@ fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, t
 fn sys_mq_notify(fd: usize, sev_ptr: usize) -> isize {
     let pid = current_pid();
     let (slot, _) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
-    if sev_ptr == 0 { return vfs::mqueue::notify(pid, slot, None); }
+    if sev_ptr == 0 { return vfs::mqueue::notify(slot, None); }
     // struct sigevent { sigev_value (8), sigev_signo (4), sigev_notify (4), ... }
     let w = match ua::read_user::<[u64; 2]>(sev_ptr) { Some(v) => v, None => return -14 };
     let (value, signo, notify) = (w[0], (w[1] & 0xffff_ffff) as u32, (w[1] >> 32) as u32);
     match notify {
-        0 => { if signo == 0 || signo > 64 { return -22; } vfs::mqueue::notify(pid, slot, Some((signo, value))) }
-        1 => vfs::mqueue::notify(pid, slot, Some((0, 0))), // SIGEV_NONE
+        0 => { if signo == 0 || signo > 64 { return -22; } vfs::mqueue::notify(slot, Some((signo, value))) }
+        1 => vfs::mqueue::notify(slot, Some((0, 0))), // SIGEV_NONE
         _ => -22, // SIGEV_THREAD is a libc helper thread; not served here
     }
 }

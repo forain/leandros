@@ -613,7 +613,11 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             if zap { FORKS_REDONE[Kind::Zap as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
         };
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
-        if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
+        if let Some(p) = rq.find_pid(parent_pid) {
+            child.seccomp.inherit_from(&p.seccomp);
+            child.exec_id = p.exec_id;
+            child.parent_exec_id = p.exec_id;
+        }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -982,7 +986,11 @@ pub fn clone_thread(
         child.exit_signal = if flags & CLONE_THREAD == 0 { (flags & 0xff) as u8 } else { 0 };
         let mut rq = super::lock_rq_room(1);
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
-        if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
+        if let Some(p) = rq.find_pid(parent_pid) {
+            child.seccomp.inherit_from(&p.seccomp);
+            child.exec_id = p.exec_id;
+            child.parent_exec_id = if flags & CLONE_THREAD == 0 { p.exec_id } else { p.parent_exec_id };
+        }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);

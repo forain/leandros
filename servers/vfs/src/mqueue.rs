@@ -44,8 +44,8 @@ struct Mq {
     bytes: u64,
     msgs: Vec<Msg>, // highest priority first, FIFO within a priority
     recv_waiters: u32,
-    /// (tgid, signo, sigev_value); None = no registration.
-    notify: Option<(u32, u32, u64)>,
+    /// (who, signo, sigev_value); None = no registration.
+    notify: Option<(sched::ProcRef, u32, u64)>,
 }
 
 static MQS: Mutex<Vec<Option<Mq>>> = Mutex::new(Vec::new());
@@ -134,12 +134,14 @@ pub fn ref_inc(slot: usize) {
 /// An mqd closed: drop the reference, the notification it registered, and the
 /// queue itself once unlinked and unreferenced.
 pub fn ref_dec(slot: usize, pid: u32) {
-    let tg = sched::tgid_of(pid);
+    let (tg, me) = (sched::tgid_of(pid), sched::ProcRef::current());
     let mut mqs = MQS.lock();
     if let Some(e) = mqs.get_mut(slot) {
         if let Some(q) = e {
             q.refs = q.refs.saturating_sub(1);
-            if matches!(q.notify, Some((p, _, _)) if p == tg) { q.notify = None; }
+            // Closed by the kernel for `tg` rather than by itself: the number has to do.
+            let own = |p: sched::ProcRef| p.tgid() == tg && me.map_or(true, |m| m.tgid() != tg || m.same_process(&p));
+            if matches!(q.notify, Some((p, _, _)) if own(p)) { q.notify = None; }
             if q.refs == 0 && q.unlinked { *e = None; }
         }
     }
@@ -197,13 +199,13 @@ pub fn try_send(slot: usize, fdflags: u32, data: &[u8], prio: u32) -> Result<(),
         if was_empty && q.recv_waiters == 0 { q.notify.take() } else { None }
     };
     sched::wake_poll_key(key(slot));
-    if let Some((tg, signo, val)) = sig {
+    if let Some((to, signo, val)) = sig {
         if signo != 0 {
             let info = sched::SigInfo {
-                si_code: SI_MESGQ, si_pid: sched::current_tgid() as i32, si_uid: sched::current_euid(),
+                si_code: SI_MESGQ, si_pid: sched::current_tgid() as i32, si_uid: sched::current_uid(),
                 si_status: 0, si_addr: 0, si_value: val,
             };
-            let _ = sched::deliver_signal_process(tg, signo, info);
+            let _ = to.signal(signo, info);
         }
     }
     Ok(())
@@ -241,16 +243,16 @@ pub fn attr(slot: usize) -> (i64, i64, i64) {
 }
 
 /// mq_notify: `Some((signo, value))` registers, `None` removes.
-pub fn notify(pid: u32, slot: usize, reg: Option<(u32, u64)>) -> isize {
-    let tg = sched::tgid_of(pid);
+pub fn notify(slot: usize, reg: Option<(u32, u64)>) -> isize {
+    let Some(me) = sched::ProcRef::current() else { return -3 };
     let mut mqs = MQS.lock();
     let q = match mqs.get_mut(slot).and_then(|q| q.as_mut()) { Some(q) => q, None => return -9 };
     match reg {
         Some((s, v)) => {
             if q.notify.is_some() { return -16; } // EBUSY
-            q.notify = Some((tg, s, v));
+            q.notify = Some((me, s, v));
         }
-        None => { if matches!(q.notify, Some((p, _, _)) if p == tg) { q.notify = None; } }
+        None => { if matches!(q.notify, Some((p, _, _)) if p.same_process(&me)) { q.notify = None; } }
     }
     0
 }
@@ -267,7 +269,7 @@ pub fn readiness(slot: usize) -> (bool, bool, u64) {
 pub fn qsize_text(slot: usize) -> Vec<u8> {
     let (bytes, nt, sg, np) = match MQS.lock().get(slot) {
         Some(Some(q)) => match q.notify {
-            Some((p, s, _)) => (q.bytes, 1u32, s, p),
+            Some((p, s, _)) => (q.bytes, 1u32, s, p.tgid()),
             None => (q.bytes, 0, 0, 0),
         },
         _ => (0, 0, 0, 0),
