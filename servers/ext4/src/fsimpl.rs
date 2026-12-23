@@ -13,7 +13,7 @@ use ext4_core::{xattr, BlockDev, Error};
 use fscore::{
     Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags, RenameFlags, SetAttr, StatFs,
     WritePolicy, XattrNs, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOSPC, ENOTEMPTY, EPERM, ENODATA, ENOENT, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EROFS, ESTALE, R, S_IFBLK, S_IFCHR,
-    TTL_FOREVER,
+    TTL_FOREVER, EAGAIN,
 };
 use spin::Mutex;
 
@@ -79,6 +79,7 @@ pub(crate) fn errno(e: &Error) -> Errno {
         Error::FileTooBig => EFBIG,
         Error::TooManyLinks => Errno(31),
         Error::Perm => EPERM,
+        Error::Again => EAGAIN,
         Error::NoData => ENODATA,
         Error::ReadOnly => EROFS,
         Error::Corrupt(_) | Error::BadCrc(_) | Error::NotExt | Error::Incompat(_) => EUCLEAN,

@@ -39,6 +39,8 @@ pub enum Error {
     ReadOnly,
     /// Inside the writer: the transaction must be committed before this operation fits.
     TxFull,
+    /// The inode is not as the caller saw it: look again.
+    Again,
 }
 
 impl fmt::Display for Error {
@@ -64,6 +66,7 @@ impl fmt::Display for Error {
             Error::FileTooBig => f.write_str("file too large"),
             Error::TooManyLinks => f.write_str("too many links"),
             Error::Perm => f.write_str("not permitted"),
+            Error::Again => f.write_str("changed meanwhile"),
             Error::NoData => f.write_str("no such attribute"),
             Error::ReadOnly => f.write_str("the volume takes no changes"),
             Error::TxFull => f.write_str("transaction full"),

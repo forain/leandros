@@ -163,6 +163,15 @@ pub fn get_tree_rw(dev: usize, ctx: &FsContext) -> R<Arc<dyn fscore::Fs>> {
     }))
 }
 
+/// EAGAIN when owner, group or mode are not what the caller's rights were checked with (`IF_SAME`). In the hold that makes the change.
+fn as_seen(st: &St, ino: u32, seen: &SetAttr) -> ext4_core::Result<()> {
+    if seen.mask & sa::IF_SAME != 0 {
+        let now = attr_of(st.fs.fs(), &st.fs.stat(ino)?);
+        if !seen.same(now.uid, now.gid, now.mode) { return Err(Error::Again); }
+    }
+    Ok(())
+}
+
 impl ExtRw {
     /// Run `f` with `tx` held, small allocations covered by the pool. `strict`: ENOMEM when the pool cannot be filled, before anything
     /// changed; the paths that make memory clean run with what it holds. (The same protocol as `xfs-server`'s `Rw::locked`.)
@@ -475,8 +484,9 @@ impl fscore::InodeOps for ExtRw {
     fn unpin_inode(&self, ino: Ino) {
         fscore::FileOps::release(self, ino, Fh::default());
     }
-    fn setattr(&self, ino: Ino, a: &SetAttr, cx: &Cx) -> R<Attr> {
+    fn setattr(&self, ino: Ino, checked: &SetAttr, cx: &Cx) -> R<Attr> {
         let ino = num(ino)?;
+        let a = SetAttr { mask: checked.mask & !sa::IF_SAME, ..*checked };
         if a.mask & sa::SIZE != 0 {
             self.resize(ino, a.size)?;
         }
@@ -496,14 +506,9 @@ impl fscore::InodeOps for ExtRw {
             kill: if chown { 0o6000 } else if wrote { 0o6000 & !mode } else { 0 },
             kill_caps: chown,
         };
-        // None: the inode is not as the caller's rights were checked with.
         self.run(|st| {
-            if a.mask & sa::IF_SAME != 0 {
-                let now = attr_of(st.fs.fs(), &st.fs.stat(ino)?);
-                if !a.same(now.uid, now.gid, now.mode) {
-                    return Ok(None);
-                }
-            }
+            // Never together with a size: `resize` above did nothing then.
+            as_seen(st, ino, checked)?;
             if a.mask & !sa::SIZE != 0 {
                 let mut acl = None;
                 if let Some(m) = s.mode {
@@ -516,9 +521,8 @@ impl fscore::InodeOps for ExtRw {
                 }
                 st.fs.set_attr(ino, &Set { acl: acl.as_deref(), ..s })?;
             }
-            Ok(Some(attr_of(st.fs.fs(), &st.fs.stat(ino)?)))
-        })?
-        .ok_or(EAGAIN)
+            Ok(attr_of(st.fs.fs(), &st.fs.stat(ino)?))
+        })
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // the sink may write to user memory: collect under the lock, hand over without it
@@ -649,13 +653,23 @@ impl fscore::InodeOps for ExtRw {
         list_xattrs(&self.o, &self.run(|st| st.fs.fs().xattrs(&st.fs.stat(ino)?))?, out)
     }
     fn xattr_set(&self, ino: Ino, space: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, space, name, Some(v), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, space: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
         let ino = num(ino)?;
         let (index, name) = stored(&self.o, space, name).ok_or(EOPNOTSUPP)?;
+        let Some(v) = v else {
+            return self.run(|st| {
+                as_seen(st, ino, seen)?;
+                st.fs.set_xattr(ino, index, name, None, false, false)
+            });
+        };
         if index == xa::ACL_ACCESS {
             // the permission bits follow the ACL, and one that says no more than they do is not stored
             let s = xattr::acl_validate(v).map_err(|_| EINVAL)?;
             let acl = if xattr::acl_is_trivial(&s) { Vec::new() } else { acl_from_posix(v).map_err(|e| errno(&e))? };
             return self.run(|st| {
+                as_seen(st, ino, seen)?;
                 let mode = st.fs.stat(ino)?.mode & 0o7000 | xattr::acl_mode_bits(&s) & 0o777;
                 st.fs.set_attr(ino, &Set { mode: Some(mode), acl: Some(&acl), ..Set::default() })
             });
@@ -670,12 +684,13 @@ impl fscore::InodeOps for ExtRw {
         } else {
             v
         };
-        self.run(|st| st.fs.set_xattr(ino, index, name, Some(v), flags & 1 != 0, flags & 2 != 0))
+        self.run(|st| {
+            as_seen(st, ino, seen)?;
+            st.fs.set_xattr(ino, index, name, Some(v), flags & 1 != 0, flags & 2 != 0)
+        })
     }
     fn xattr_remove(&self, ino: Ino, space: XattrNs, name: &[u8]) -> R<()> {
-        let ino = num(ino)?;
-        let (index, name) = stored(&self.o, space, name).ok_or(EOPNOTSUPP)?;
-        self.run(|st| st.fs.set_xattr(ino, index, name, None, false, false))
+        self.xattr_change(ino, space, name, None, 0, &SetAttr::default())
     }
 }
 
