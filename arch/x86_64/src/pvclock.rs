@@ -200,7 +200,7 @@ pub fn watch(khz: u64) {
         super::cpus::log("[TSCSYNC] the host changed the TSC rate: the clock runs at the old one until reboot\n");
     }
     // SAFETY: one user, see above.
-    if let Some(degraded) = unsafe { (*core::ptr::addr_of_mut!(WATCH)).step(v) } {
+    if let Some(degraded) = unsafe { (*core::ptr::addr_of_mut!(WATCH)).step(v, || super::timer::raw_passed_clamp(limit)) } {
         DEGRADED.store(degraded, Ordering::Release);
         super::timer::update_coherence();
         sched::clock_publish(); // user mode stops or resumes reading the TSC

@@ -110,9 +110,19 @@ pub fn monotonic_ns() -> u64 {
     if m == 0 || e == 0 {
         return TICK_COUNT.load(Ordering::Relaxed).wrapping_mul(10_000_000);
     }
-    let d = rdtsc().wrapping_sub(e);
-    let v = (((d as u128) * m as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64;
+    let v = cycles_to_ns(rdtsc().wrapping_sub(e), m);
     if MONO_CLAMP.load(Ordering::Relaxed) { v.max(MONO_LAST.fetch_max(v, Ordering::AcqRel)) } else { v }
+}
+
+#[inline]
+fn cycles_to_ns(d: u64, mult: u64) -> u64 { (((d as u128) * mult as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64 }
+
+/// The plain clock of this CPU without its last `margin` TSC cycles is past every value the clamped clock has returned. With
+/// `margin` = how far apart the TSCs may be, that holds for all CPUs, and the clamp can go without time stepping back.
+pub fn raw_passed_clamp(margin: u64) -> bool {
+    let Some((e, m, _)) = clock_params() else { return false };
+    let d = rdtsc().wrapping_sub(e) as i64; // negative: a TSC that was set back behind the epoch
+    d > margin as i64 && cycles_to_ns(d as u64 - margin, m) > MONO_LAST.load(Ordering::Acquire)
 }
 
 /// The TSCs of all running CPUs share one timeline: architecturally invariant
@@ -123,8 +133,10 @@ pub fn tsc_coherent() -> bool {
     super::pvclock::aligned() || (tsc_invariant() && !super::pvclock::active())
 }
 
-/// Re-derive the clamp after the CPUs came up (or a CPU failed to align).
+/// Re-derive the clamp after the CPUs came up (or a CPU failed to align, or `pvclock::watch` changed its mind).
 pub fn update_coherence() {
+    // `MONO_LAST` stood still while there was no clamp: a new one starts at this CPU's time, not at the end of the last one.
+    if !tsc_coherent() && !MONO_CLAMP.load(Ordering::Acquire) { MONO_LAST.fetch_max(monotonic_ns(), Ordering::AcqRel); }
     MONO_CLAMP.store(!tsc_coherent(), Ordering::Release);
 }
 
