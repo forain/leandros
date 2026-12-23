@@ -1285,7 +1285,13 @@ def _disk_args(virtio_args):
     `scripts/write-usb.sh <arch> --image <img> [--gpt] [--no-cmdline]`).
     Guest writes go straight into the image files. The sticks' device ids
     are usbstick0, usbstick1... (surprise removal:
-    `driver.py qmp device_del '{"id": "usbstick1"}'`)."""
+    `driver.py qmp device_del '{"id": "usbstick1"}'`).
+
+    LEANDROS_DISK_CACHE=<mode> sets QEMU's cache mode of the virtio disks. runtests.py sets `unsafe`: a flush of the
+    guest then does not wait for the host's disk. The data still survives a killed QEMU, only not a crash of the host."""
+    cache = os.environ.get("LEANDROS_DISK_CACHE", "")
+    if cache:
+        virtio_args = [a + f",cache={cache}" if a.startswith("if=none,") and "cache=" not in a else a for a in virtio_args]
     sticks = [x for x in os.environ.get("LEANDROS_USB_STICK", "").split(",") if x]
     if not sticks:
         return _root_bus_args(virtio_args)

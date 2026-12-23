@@ -119,6 +119,7 @@ Waits scale with the accelerator: ×3 on TCG, ×1 on HVF/KVM (`LEANDROS_WAIT_SCA
 | `LEANDROS_AUDIO_WAV=<file>` | Record everything the guest plays through virtio-sound into a WAV (44.1 kHz stereo S16; the header is finalised when QEMU exits) |
 | `LEANDROS_QEMU_MEM`, `LEANDROS_SMP` | Guest RAM; CPU topology (`LEANDROS_SMP=1` rules out SMP races) |
 | `LEANDROS_TCG_THREAD=single\|multi`, `LEANDROS_X86_CPU` | TCG threading; the x86-64 TCG CPU model |
+| `LEANDROS_DISK_CACHE=<mode>` | QEMU cache mode of the virtio disks. `runtests.py` sets `unsafe`, so that a guest's fsync does not wait for the host's disk; the data survives a killed QEMU, not a host crash |
 | `LEANDROS_USB_STICK=<img>[,…]`, `LEANDROS_USB_INPUT` | Boot from USB sticks; USB HID input |
 | `LEANDROS_GPU`, `LEANDROS_QEMU_PREFIX`, `LEANDROS_NET`, `LEANDROS_MAC` | As for `run-qemu.sh` |
 
