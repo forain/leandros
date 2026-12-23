@@ -9432,6 +9432,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         sched::set_exe_path_of(fd_owner, &memfd_path, exe_mnt, None);
         drop(memfd_path); // this frame never returns
     } else {
+        vfs::exe_runs(kpath.bytes());
         sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id);
     }
     // Where argv/envp strings sit on the new stack: /proc/<pid>/cmdline and

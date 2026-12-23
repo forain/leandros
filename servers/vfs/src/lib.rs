@@ -19925,6 +19925,7 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     // A DRM reference released from a clobbered destination inode, held until
     // the TMP_FILES guard is gone (see `DMABUF_RELEASE`).
     let mut clobbered_obj: Option<u32> = None;
+    let mut clobbered = false;
     let mut tmp = TMP_FILES.lock();
     // Search on the source's parent legitimises the lookup that follows.
     let old_parent = match tmp_parent(old) { Some(p) => p, None => return err_reply(-16) };
@@ -19986,12 +19987,15 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         // but the reference is threaded out regardless rather than relying on
         // that, and it is released only once TMP_FILES is gone.
         clobbered_obj = tmp_drop_name(&mut tmp, didx, open_fds);
+        clobbered = true;
     }
 
     if !src_is_dir {
         tmp.set_path(idx, new);
         drop(tmp);
         dmabuf_release(clobbered_obj.unwrap_or(0));
+        if clobbered { pool_exe_moved(new, None); }
+        pool_exe_moved(old, Some(new));
         return ok_reply();
     }
 
@@ -20008,8 +20012,16 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     }
     drop(tmp);
     dmabuf_release(clobbered_obj.unwrap_or(0));
+    pool_exe_moved(old, Some(new));
     ok_reply()
 }
+
+/// A program was run from the tmpfs pool since the boot: until then its renames and removals have nobody to tell.
+static POOL_RAN: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// `path` is going to be the program of a process.
+pub fn exe_runs(path: &[u8]) { if is_tmp_path(path) { POOL_RAN.store(true, atomic::Ordering::Release); } }
+/// `/proc/<pid>/exe` follows a file of the pool (`sched::exe_moved`; the other file systems tell it by `fscore::textbusy::MOVED`).
+fn pool_exe_moved(old: &[u8], new: Option<&[u8]>) { if POOL_RAN.load(atomic::Ordering::Acquire) { sched::exe_moved(old, new, false); } }
 
 /// bindpin: unlinking the source of a file bind keeps the inode alive for the
 /// bind (Linux pins the dentry). The name moves to a hidden sibling and every
@@ -20112,6 +20124,7 @@ fn handle_unlink(pid: u32, path_ptr: usize) -> Message {
         // TMP_FILES gone before the device is touched (see `DMABUF_RELEASE`).
         drop(tmp);
         dmabuf_release(freed_obj.unwrap_or(0));
+        if reply_val(&reply) >= 0 { pool_exe_moved(path, None); }
         return reply;
     }
     if let Some(port) = find_mount_port(raw) {
