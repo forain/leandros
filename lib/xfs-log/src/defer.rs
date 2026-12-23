@@ -123,6 +123,120 @@ fn hdr(ty: u16, n: u32, id: u64, body: usize) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// An operation that the log has begun and not finished (`recover.rs`).
+pub(crate) struct Intent {
+    /// The item as it is in the log.
+    pub region: Vec<u8>,
+    work: Work,
+}
+enum Work {
+    Free(Vec<Extent>),
+    Rmap(Vec<RmapWork>),
+    Bmap(BuiWork),
+}
+
+impl Intent {
+    /// The unfinished item `p`. What this writer never logs is refused, as is anything outside the volume.
+    pub(crate) fn parse(sb: &xfs_core::sb::Superblock, p: &Pending) -> Result<Intent> {
+        const BAD: LogError = LogError::Corrupt("intent");
+        let [r] = p.regions.as_slice() else { return Err(LogError::Unsupported("intent with several regions")) };
+        let n = rd32(r, 4) as usize;
+        let size = match p.ty {
+            LI_EFI => 16,
+            LI_RUI | LI_BUI => 32,
+            _ => return Err(LogError::Unsupported("unfinished refcount, attribute or exchange operation")),
+        };
+        if n == 0 || n.checked_mul(size).and_then(|b| b.checked_add(16)) != Some(r.len()) {
+            return Err(BAD);
+        }
+        let ext = |fsb: u64, len: u32| -> Result<Extent> {
+            let (ag, bno) = (fsb >> sb.agblklog, fsb & ((1u64 << sb.agblklog) - 1));
+            // superblock, AGF, AGI and AGFL are nobody's to free or map
+            let hdr = (4 * 512u64).div_ceil(sb.blocksize as u64);
+            if len == 0 || ag >= sb.agcount as u64 || bno < hdr || bno + len as u64 > sb.ag_blocks(ag as u32) as u64 {
+                return Err(BAD);
+            }
+            Ok(Extent { agno: ag as u32, agbno: bno as u32, len })
+        };
+        let recs = r[16..].chunks_exact(size);
+        let work = match p.ty {
+            LI_EFI => {
+                let mut v = try_with_cap(n)?;
+                for x in recs {
+                    v.push(ext(rd64(x, 0), rd32(x, 8))?);
+                }
+                Work::Free(v)
+            }
+            LI_RUI => {
+                let mut v = try_with_cap(n)?;
+                for x in recs {
+                    let (owner, off, fl) = (rd64(x, 0), rd64(x, 16), rd32(x, 28));
+                    let op = match fl & 0xff {
+                        RUI_MAP | RUI_ALLOC => RmapOp::Map,
+                        RUI_UNMAP | RUI_FREE => RmapOp::Unmap,
+                        _ => return Err(LogError::Unsupported("unfinished reverse-mapping conversion")),
+                    };
+                    if off & !RMAP_OFF_MASK != 0 {
+                        return Err(BAD);
+                    }
+                    let mut o = off;
+                    for (bit, to) in [(RUI_UNWRITTEN, RMAP_UNWRITTEN), (RUI_ATTR_FORK, RMAP_ATTR_FORK), (RUI_BMBT, RMAP_BMBT_BLOCK)] {
+                        if fl & bit != 0 {
+                            o |= to;
+                        }
+                    }
+                    v.push(RmapWork { op, e: ext(rd64(x, 8), rd32(x, 24))?, owner, off: o });
+                }
+                Work::Rmap(v)
+            }
+            _ => {
+                let fl = rd32(r, 16 + 28);
+                if n != 1 || fl & RUI_ATTR_FORK != 0 {
+                    return Err(LogError::Unsupported("unfinished mapping change of an attribute fork"));
+                }
+                let map = match fl & 0xff {
+                    LI_BUI_MAP => true,
+                    LI_BUI_UNMAP => false,
+                    _ => return Err(BAD),
+                };
+                Work::Bmap(BuiWork { map, ino: rd64(r, 16), off: rd64(r, 32), e: ext(rd64(r, 24), rd32(r, 40))?, unw: fl & BUI_UNWRITTEN != 0 })
+            }
+        };
+        Ok(Intent { region: try_bytes(r)?, work })
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.region.len()
+    }
+    /// Do what the intent, logged again as `id`, says. What is left over of it is logged as intents of its own.
+    pub(crate) fn finish<D: LogDev>(self, xl: &mut XLog<D>, id: u64) -> Result<()> {
+        let mut d = Dfops::new();
+        d.roll_bytes = match &self.work {
+            Work::Bmap(b) => crate::bmap::fork_res(xl, b.ino, 65536, 4)?,
+            _ => 65536u32.saturating_add(self.region.len() as u32 * 2),
+        };
+        d.carry = (crate::resv::convert_step_min(xl)?, Resv::Free);
+        let mut tp = Txn::null();
+        let mut a = Alloc::new(xl, &mut tp);
+        match self.work {
+            Work::Free(v) => {
+                let mut one = try_with_cap(1)?;
+                one.push((id, try_clone(&v)?));
+                a.work(&d, Vec::new(), Vec::new(), v, None, one)?;
+            }
+            Work::Rmap(v) => a.work(&d, Vec::new(), v, Vec::new(), Some(id), Vec::new())?,
+            Work::Bmap(b) => a.work(&d, try_one((id, b))?, Vec::new(), Vec::new(), None, Vec::new())?,
+        }
+        drop(a);
+        xl.trans_commit(tp)
+    }
+}
+
+fn try_clone(v: &[Extent]) -> Result<Vec<Extent>> {
+    let mut o = try_with_cap(v.len())?;
+    o.extend_from_slice(v);
+    Ok(o)
+}
+
 impl<'a, D: LogDev> Alloc<'a, D> {
     fn fsb(&self, e: &Extent) -> u64 {
         ((e.agno as u64) << self.xl.sb.agblklog) | e.agbno as u64

@@ -22,7 +22,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(rule: &'static str, detail: impl Into<String>) -> Refusal {
+    pub(crate) fn new(rule: &'static str, detail: impl Into<String>) -> Refusal {
         Refusal { rule, detail: detail.into() }
     }
     /// The kernel log line (no newline).
@@ -53,6 +53,16 @@ fn rd<D: BlockDev>(dev: &D, daddr: u64, len: usize) -> Result<alloc::vec::Vec<u8
 
 /// Check the volume on `dev` for a read-write mount. On success the parsed superblock. Reads only.
 pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
+    gate(dev, false)
+}
+
+/// `rw_gate` for a volume as the replay of its log leaves it (`recover.rs`): the log is dirty, and inodes may wait on the unlinked
+/// lists. Everything else holds as for a clean one.
+pub(crate) fn rw_gate_recovering<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
+    gate(dev, true)
+}
+
+fn gate<D: BlockDev>(dev: &D, recovering: bool) -> Result<Superblock, Refusal> {
     let mut b = vec![0u8; 4096];
     dev.read(0, &mut b).map_err(|_| Refusal::new("superblock", "read error"))?;
     if b.get(0..4) == Some(b"XFSB") && b[101] & 0xf != 5 {
@@ -158,7 +168,7 @@ pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
         root(BtKind::Ino, agi.root, agi.level, "inobt")?;
         root(BtKind::Fino, agi.free_root, agi.free_level, "finobt")?;
         for k in 0..AGI_UNLINKED_BUCKETS {
-            if agi.unlinked[k] != u32::MAX {
+            if agi.unlinked[k] != u32::MAX && !recovering {
                 return Err(Refusal::new("unlinked", format!("AG {ag} unlinked bucket {k} holds inode {}: boot Linux to recover it", agi.unlinked[k])));
             }
         }
@@ -176,7 +186,7 @@ pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
     }
     // the log: readable and clean (valid unmount record, or head == tail)
     match Log::new(dev, &sb).and_then(|l| l.locate()) {
-        Ok(loc) if loc.is_clean() => {
+        Ok(loc) if loc.is_clean() || recovering => {
             // metadata stamped ahead of the log (a log that was zeroed or replaced): recovery after the next crash
             // would take it for newer than what we log and drop our changes; Linux refuses it too
             let head = loc.head.lsn();

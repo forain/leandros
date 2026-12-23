@@ -453,6 +453,8 @@ fork are written too.
   directory, a change beside a sync, unlinked open files; each test ends with `xfs_repair -n` and a second mount of the result. The old order of
   noting a change, an open that ignores the generation, a lookup that does not start over and a listing that stops when the
   directory shrinks are each caught.
+- `xfsrecover-test.sh [--linux] [SEEDS]`: recovery on the disk (`lib/xfs-log/src/recover.rs`), cut anywhere and
+  repeated. `--linux` (root) also lets the running kernel recover volumes on which ours was cut.
 - `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000
   names of one hash, a node-form directory made by mkfs.xfs, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
   (grow, mixed, drain; scenarios big = one directory driven through every form and back, tiny = constant log tail pushing,
