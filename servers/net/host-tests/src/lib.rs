@@ -29,6 +29,8 @@ pub(crate) mod sockfree;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod seqno_tests;
+#[cfg(test)]
 mod latestack_tests;
 #[cfg(test)]
 mod dhcp6time_tests;

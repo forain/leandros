@@ -2162,6 +2162,16 @@ fn seed_ephemeral() {
     EPH_CURSOR.store(u32::from_ne_bytes(b) % EPH_SPAN, Ordering::Relaxed);
 }
 
+/// The key of the initial TCP sequence numbers: once, before any interface.
+fn seed_seqno() { smoltcp::seqno::set_key([random_seed(), random_seed()]); }
+
+/// A seed for a new interface's generator. Not under SOCK_TABLES (`seed_ephemeral`).
+pub(crate) fn random_seed() -> u64 {
+    let mut b = [0u8; 8];
+    sched::random::fill(&mut b);
+    u64::from_ne_bytes(b)
+}
+
 /// Write a `sockaddr_in` (Linux ABI: sa_family(2) + sin_port BE(2) + sin_addr
 /// BE(4) + 8 pad) and its length. `addrlen_ptr` is in/out, as on Linux: its
 /// incoming value caps how much of the caller's buffer may be written, and it
@@ -3825,6 +3835,7 @@ pub fn init() {
     sched::register_dump_hook(dump_sockets);
     vfs::set_proc_net_gen(procnet::generate);
     seed_ephemeral();
+    seed_seqno();
     init_loopback();
     for nif in drivers::netdev::iter() { init_nic(nif); }
 }
@@ -3835,7 +3846,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
     let mut device = NicDevice::new(nif);
     let hardware_addr = HardwareAddress::Ethernet(EthernetAddress(mac));
     let mut config = Config::new(hardware_addr);
-    config.random_seed = sched::ticks() ^ sched::monotonic_ns();
+    config.random_seed = random_seed();
 
     let mut interface = Interface::new(config, &mut device, stack_now());
     interface.set_igmp_v3(true);
@@ -3924,7 +3935,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
     // loopback example uses.
     let hardware_addr = HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1]));
     let mut config = Config::new(hardware_addr);
-    config.random_seed = sched::ticks();
+    config.random_seed = random_seed();
 
     let mut interface = Interface::new(config, &mut device, stack_now());
     // v3 with no reports: `igmp3::tick` drops lo's pending work (Linux runs

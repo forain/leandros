@@ -167,7 +167,7 @@ pub(crate) use framedev::FrameDev as TapDev;
 fn make_stack(sid: Sid, mac: [u8; 6]) {
     let mut dev = TapDev { rx: VecDeque::new(), tx: Vec::new(), mtu: 1500 };
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    config.random_seed = sched::ticks() ^ sched::monotonic_ns();
+    config.random_seed = crate::random_seed();
     let mut interface = Interface::new(config, &mut dev, stack_now());
     interface.set_igmp_v3(true);
     interface.set_pmtu_scope(sid as u16);
