@@ -26,8 +26,8 @@ def fake_boot(*a, **k):
     boots.append({"mem": mem, "cmdline": os.environ.get("LEANDROS_RUN_CMDLINE", ""), "cmds": []})
     return mem != bad_mem or bad_mem is None
 def fake_serial(c, timeout=0, arch=None, raw=False):
-    if c.startswith("grep '^# sigfast'"):
-        return {"rc": 0, "status": "ok", "secs": 0.0, "output": "miss 0"}
+    if c.startswith("grep ") and "/proc/rqhold" in c:  # the guards that runtests reads after each command
+        return {"rc": 0, "status": "ok", "secs": 0.0, "output": "# sigfast miss 0\nlink_bad 0\nkill_stale_nodes 0\nkill_pinned_reaped 0\n"}
     boots[-1]["cmds"].append(c)
     return {"rc": 1 if c == bad_cmd else 0, "status": "ok", "secs": 0.0, "output": "x\n"}
 class FakeSub:
