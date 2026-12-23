@@ -156,7 +156,7 @@ pub fn offer(f: UsbFunction, bus: u8, vid: u16, pid: u16) -> Offer {
     match try_drivers(&drivers(), f, m0) {
         Ok(()) => Offer::Claimed,
         Err((f, true)) => {
-            UNCLAIMED.lock().push((m0, f));
+            requeue(m0, f);
             Offer::Kept
         }
         Err((f, false)) => Offer::NoMatch(f),
@@ -171,7 +171,7 @@ pub fn register(d: Driver) {
         let one = [d];
         match try_drivers(&one, f, m0) {
             Ok(()) => {}
-            Err((f, _)) => UNCLAIMED.lock().push((m0, f)),
+            Err((f, _)) => { requeue(m0, f); }
         }
     }
 }
@@ -204,7 +204,7 @@ pub fn reoffer_owner(owner: KmodId) {
         let one = [d];
         match try_drivers(&one, f, m0) {
             Ok(()) => {}
-            Err((f, _)) => UNCLAIMED.lock().push((m0, f)),
+            Err((f, _)) => { requeue(m0, f); }
         }
     }
 }

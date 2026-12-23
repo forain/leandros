@@ -8,8 +8,8 @@
 //! `kapi_usb_bt_*` is the USB side: it wraps `usb::xhci::btusb::BtUsb` (event interrupt endpoint, ACL
 //! bulk IN/OUT and the class command on EP0 of a function claimed through the class registry) so the
 //! btusb module never sees an xhci type.
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,14 +85,15 @@ pub const BT_RESET_ACL: u32 = 4;
 
 struct BtEntry { d: BtUsb, q: VecDeque<(bool, Vec<u8>)>, resets: u32 }
 
-/// (pipe handle, function handle, boxed `BtEntry`)
-static BTS: spin::Mutex<Vec<(u64, u64, usize)>> = spin::Mutex::new(Vec::new());
+/// (pipe handle, function handle, pipe). The device can leave while the module's thread is inside the
+/// pipe: that thread then frees it.
+static BTS: spin::Mutex<Vec<(u64, u64, super::usbfn::TaskPipe<BtEntry>)>> = spin::Mutex::new(Vec::new());
 static BT_NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Open Bluetooth pipes.
 pub(super) fn bt_pipes() -> usize { BTS.lock().len() }
 
-fn bt_ptr(p: u64) -> Option<*mut BtEntry> { BTS.lock().iter().find(|e| e.0 == p).map(|e| e.2 as *mut BtEntry) }
+fn bt_pipe(p: u64) -> Option<super::usbfn::TaskPipe<BtEntry>> { BTS.lock().iter().find(|e| e.0 == p).map(|e| e.2.clone()) }
 
 /// Configure the HCI interface (event interrupt-IN, ACL bulk IN/OUT) of the class-claimed function
 /// and start receiving. Returns the pipe handle (> 0) or -errno. Task context.
@@ -102,8 +103,9 @@ pub extern "C" fn kapi_usb_bt_open(handle: u64) -> i64 {
     match BtUsb::open(&f) {
         Ok(d) => {
             let p = BT_NEXT.fetch_add(1, Ordering::Relaxed);
-            let ptr = Box::into_raw(Box::new(BtEntry { d, q: VecDeque::new(), resets: 0 })) as usize;
-            BTS.lock().push((p, handle, ptr));
+            BTS.lock().push((p, handle, Arc::new(sched::ksync::KMutex::new(BtEntry { d, q: VecDeque::new(), resets: 0 }))));
+            // The device left meanwhile: `drop_bt` may have run before this entry was there.
+            if super::usbfn::func(handle).is_none() { kapi_usb_bt_close(p); return -19; }
             p as i64
         }
         Err(_) => -5,
@@ -117,8 +119,9 @@ pub extern "C" fn kapi_usb_bt_open(handle: u64) -> i64 {
 #[no_mangle]
 pub extern "C" fn kapi_usb_bt_poll(pipe: u64, buf: *mut u8, cap: usize, flags: *mut u32) -> isize {
     if buf.is_null() || flags.is_null() { return -22; }
-    let Some(p) = bt_ptr(pipe) else { return -19 };
-    let e = unsafe { &mut *p };
+    let Some(p) = bt_pipe(pipe) else { return -19 };
+    let mut g = p.lock();
+    let e = &mut *g;
     let mut rc = 0isize;
     if e.q.is_empty() {
         match e.d.poll() {
@@ -143,8 +146,9 @@ pub extern "C" fn kapi_usb_bt_poll(pipe: u64, buf: *mut u8, cap: usize, flags: *
 #[no_mangle]
 pub extern "C" fn kapi_usb_bt_send(pipe: u64, kind: u32, buf: *const u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 { return -22; }
-    let Some(p) = bt_ptr(pipe) else { return -19 };
-    let e = unsafe { &mut *p };
+    let Some(p) = bt_pipe(pipe) else { return -19 };
+    let mut g = p.lock();
+    let e = &mut *g;
     let s = unsafe { core::slice::from_raw_parts(buf, len) };
     let r = match kind { 0 => e.d.send_cmd(s), 1 => e.d.send_bulk(s), _ => return -22 };
     match r { Ok(()) => 0, Err(x) => super::usbfn::usb_errno(x) }
@@ -153,14 +157,12 @@ pub extern "C" fn kapi_usb_bt_send(pipe: u64, kind: u32, buf: *const u8, len: us
 /// Forget the pipe (the endpoints stay configured until the device leaves).
 #[no_mangle]
 pub extern "C" fn kapi_usb_bt_close(pipe: u64) {
-    let mut found = None;
-    BTS.lock().retain(|e| { if e.0 == pipe { found = Some(e.2); false } else { true } });
-    if let Some(p) = found { drop(unsafe { Box::from_raw(p as *mut BtEntry) }); }
+    let old = { let mut g = BTS.lock(); g.iter().position(|e| e.0 == pipe).map(|i| g.swap_remove(i)) };
+    drop(old);
 }
 
 /// Close the pipes of function `h` (device left).
 pub(super) fn drop_bt(h: u64) {
-    let mut gone = Vec::new();
-    BTS.lock().retain(|e| { if e.1 == h { gone.push(e.2); false } else { true } });
-    for p in gone { drop(unsafe { Box::from_raw(p as *mut BtEntry) }); }
+    let gone: Vec<_> = { let mut g = BTS.lock(); let (b, k) = g.drain(..).partition(|e| e.1 == h); *g = k; b };
+    drop(gone);
 }

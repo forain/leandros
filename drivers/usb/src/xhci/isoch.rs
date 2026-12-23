@@ -101,6 +101,9 @@ pub fn has_audio_streaming(cfg: &[u8]) -> bool {
 pub struct UsbFunction {
     pub hc: Arc<Hc>,
     pub slot: u8,
+    /// The device this function belongs to (`Slot::serial`): the slot id
+    /// goes to another device after this one left.
+    pub(crate) serial: u32,
     pub speed: u8,
     pub config_value: u8,
     /// The full configuration descriptor (for class-specific parsing).
@@ -108,36 +111,47 @@ pub struct UsbFunction {
 }
 
 impl UsbFunction {
+    /// `Err` when the device left, also when its slot id is in use again.
+    pub(super) fn check(&self) -> Result<(), &'static str> {
+        if self.hc.lock().alive(self.slot, self.serial) { Ok(()) } else { Err("device gone") }
+    }
+    fn check_io(&self) -> Result<(), UsbErr> { self.check().map_err(|_| UsbErr::Disconnected) }
+
     pub fn isoch_endpoints(&self) -> Vec<IsochEpDesc> { scan_isoch(&self.cfg) }
 
     /// A class/vendor request with an OUT (or no) data stage. Task context.
     pub fn control_out(&self, req_type: u8, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), UsbErr> {
+        self.check_io()?;
         let d = if data.is_empty() { CtrlData::None } else { CtrlData::Out(data) };
-        control(&self.hc, self.slot, req_type & 0x7F, req, value, index, d, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
+        control_on(&self.hc, self.slot, self.serial, req_type & 0x7F, req, value, index, d, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
     }
 
     /// A request with an IN data stage; returns the bytes received. Task context.
     pub fn control_in(&self, req_type: u8, req: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, UsbErr> {
-        control(&self.hc, self.slot, req_type | 0x80, req, value, index, CtrlData::In(buf), CLASS_CTRL_TIMEOUT_MS)
+        self.check_io()?;
+        control_on(&self.hc, self.slot, self.serial, req_type | 0x80, req, value, index, CtrlData::In(buf), CLASS_CTRL_TIMEOUT_MS)
     }
 
     /// [`control_out`](Self::control_out) with an explicit timeout (kapi). Task context.
     pub fn control_out_t(&self, req_type: u8, req: u8, value: u16, index: u16, data: &[u8], timeout_ms: u32) -> Result<(), UsbErr> {
+        self.check_io()?;
         let d = if data.is_empty() { CtrlData::None } else { CtrlData::Out(data) };
-        control(&self.hc, self.slot, req_type & 0x7F, req, value, index, d, timeout_ms).map(|_| ())
+        control_on(&self.hc, self.slot, self.serial, req_type & 0x7F, req, value, index, d, timeout_ms).map(|_| ())
     }
 
     /// [`control_in`](Self::control_in) with an explicit timeout (kapi). Task context.
     pub fn control_in_t(&self, req_type: u8, req: u8, value: u16, index: u16, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
-        control(&self.hc, self.slot, req_type | 0x80, req, value, index, CtrlData::In(buf), timeout_ms)
+        self.check_io()?;
+        control_on(&self.hc, self.slot, self.serial, req_type | 0x80, req, value, index, CtrlData::In(buf), timeout_ms)
     }
 
     /// SET_INTERFACE. Task context.
     pub fn set_interface(&self, iface: u8, alt: u8) -> Result<(), UsbErr> {
-        control(&self.hc, self.slot, 0x01, 11, alt as u16, iface as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
+        self.check_io()?;
+        control_on(&self.hc, self.slot, self.serial, 0x01, 11, alt as u16, iface as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
     }
 
-    pub fn connected(&self) -> bool { self.hc.lock().port_connected(self.slot) }
+    pub fn connected(&self) -> bool { self.check().is_ok() }
 }
 
 // ── the pipe ────────────────────────────────────────────────────────────────
@@ -170,6 +184,7 @@ struct Pending { ptr: u64, idx: u16, len: u16 }
 pub struct IsochPipe {
     hc: Arc<Hc>,
     slot: u8,
+    serial: u32,
     dci: usize,
     ep_addr: u8,
     iface: u8,
@@ -266,15 +281,16 @@ impl IsochPipe {
             .with_bufs(ntds, chunk, dma32).ok_or("oom: isoch buffers")?;
         ep.esit = esit;
         ep.events = Vec::with_capacity(2 * ntds + 8);
-        configure_eps(hc, slot, vec![(dci, ep)])?;
-        if control(hc, slot, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
-            let _ = drop_endpoint(hc, slot, dci);
+        f.check()?;
+        configure_eps(hc, slot, f.serial, vec![(dci, ep)])?;
+        if control_on(hc, slot, f.serial, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
+            let _ = drop_endpoint(hc, slot, f.serial, dci);
             return Err("SET_INTERFACE failed");
         }
         usb_log!("[USB-ISOCH] slot {} ep {:02x} ({}) iface {} alt {}: mps {} burst {} esit {} interval {} us, {} TDs of {} B\n",
                  slot, d.ep_addr, if dir_in { "in" } else { "out" }, d.iface, d.alt, mps, burst, esit, ival_us, ntds, chunk);
         Ok(IsochPipe {
-            hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface, dir_in, speed, chunk, mps, burst, esit,
+            hc: hc.clone(), slot, serial: f.serial, dci, ep_addr: d.ep_addr, iface: d.iface, dir_in, speed, chunk, mps, burst, esit,
             ival_us, fmt, acc: 0, pending: Vec::with_capacity(ntds), next_idx: 0, ntds, framed: framed && dir_in,
             fifo: vec![0u8; fifo_bytes.max(2 * chunk).next_power_of_two()], wr: 0, rd: 0, done_bytes: 0,
             flowing: false, state: State::Running, reported_gone: false, local: IsochStats::default(),
@@ -438,7 +454,7 @@ impl IsochPipe {
         let hc = self.hc.clone();
         let Some(mut x) = hc.try_lock() else { return Poll::Busy };
         x.drain_events();
-        if x.dead || !x.port_connected(self.slot) {
+        if x.dead || !x.alive(self.slot, self.serial) {
             self.state = State::Dead;
             self.reported_gone = true;
             return Poll::Gone;
@@ -514,31 +530,18 @@ impl IsochPipe {
     /// (freeing its ring and buffers). Task context.
     pub fn close(self) {
         let (hc, slot, dci) = (self.hc.clone(), self.slot, self.dci);
-        if self.state != State::Dead || hc.lock().port_connected(slot) {
-            let _ = run_cmd(&hc, ep_cmd(TRB_STOP_EP, slot, dci));
-            let _ = control(&hc, slot, 0x01, 11, 0, self.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
-        }
-        let _ = drop_endpoint(&hc, slot, dci);
+        // A device that left takes its endpoints along with its slot.
+        if !hc.lock().alive(slot, self.serial) { return; }
+        let _ = run_cmd_on(&hc, slot, self.serial, ep_cmd(TRB_STOP_EP, slot, dci));
+        let _ = control_on(&hc, slot, self.serial, 0x01, 11, 0, self.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
+        let _ = drop_endpoint(&hc, slot, self.serial, dci);
     }
 }
 
 /// Drop endpoint `dci` (Configure Endpoint with its drop flag) and free it.
-fn drop_endpoint(hc: &Arc<Hc>, slot: u8, dci: usize) -> Result<(), &'static str> {
-    let (ep, in_phys) = {
-        let mut x = hc.lock();
-        let ep = x.slot_mut(slot).and_then(|s| s.eps.get_mut(dci)).and_then(|e| e.take());
-        let p = x.build_configure_input(slot, 1 << dci, 0);
-        (ep, p)
-    };
-    let r = match in_phys {
-        Some(p) if hc.lock().port_connected(slot) =>
-            run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, p, 0, (slot as u32) << 24)).map(|_| ()).map_err(|_| "timeout"),
-        _ => Ok(()),
-    };
-    // The controller no longer owns the ring / buffers once the drop
-    // completed. If it timed out, leak them rather than free live DMA memory.
-    if r.is_err() { core::mem::forget(ep); } else { drop(ep); }
-    r
+fn drop_endpoint(hc: &Arc<Hc>, slot: u8, serial: u32, dci: usize) -> Result<(), &'static str> {
+    if dci < 2 { return Err("bad endpoint address"); }
+    drop_eps(hc, slot, serial, 1 << dci)
 }
 
 // ── registry and self-test ──────────────────────────────────────────────────
@@ -564,6 +567,7 @@ pub fn audio_count() -> usize { AUDIO.lock().len() }
 
 /// The device on (`hc`, `slot`) left: forget its function and test stream.
 pub fn detach(hc: &Hc, slot: u8) {
+    super::btusb::detach(hc, slot);
     AUDIO.lock().retain(|f| !(core::ptr::eq(&*f.hc, hc) && f.slot == slot));
     let mut t = TEST.lock();
     if t.as_ref().is_some_and(|s| core::ptr::eq(&*s.pipe.hc, hc) && s.pipe.slot == slot) {
