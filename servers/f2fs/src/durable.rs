@@ -1550,7 +1550,7 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
     let job_like = CpJob {
         dev, ver: 0, direct: Vec::new(), direct_reg: Vec::new(), jhome: Vec::new(), jimg: Vec::new(),
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
-        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(),
+        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(), evicted: false,
     };
     if total > job_like.pack_cap + 512 * next as u32 { return Err(JErr::Bad); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
