@@ -2185,6 +2185,37 @@ static void maps_other_uid(void) {
     pass(n);
 }
 
+/* The kernel's own diagnostic files are for the administrator: 0400, EACCES for others; module addresses read 0. */
+static void diag_files_root_only(void) {
+    const char *n = "diag_files_root_only";
+    static const char *f[] = { "sysstat", "kmemstat", "kobjcount", "wakestat", "epollstat", "pollfds", "rqhold", "lockstat", "lockdep", "kstackstat", "vtstat", "vtgrid" };
+    char p[64]; struct stat sb;
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        snprintf(p, sizeof p, "/proc/%s", f[i]);
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) { fail(n, "root open %s: %s", p, strerror(errno)); return; }
+        close(fd);
+        if (stat(p, &sb) || (sb.st_mode & 07777) != 0400) { fail(n, "%s mode %o", p, (unsigned)sb.st_mode); return; }
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+            snprintf(p, sizeof p, "/proc/%s", f[i]);
+            if (open(p, O_RDONLY) >= 0 || errno != EACCES) _exit(10 + (int)i);
+        }
+        FILE *m = fopen("/proc/modules", "r");
+        char l[256];
+        if (!m) _exit(2);
+        while (fgets(l, sizeof l, m)) { char *a = strstr(l, " 0x"); if (a && strspn(a + 3, "0") != strcspn(a + 3, "\n")) _exit(3); }
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
 /* procsyn10b: /proc/<pid>/syscall is gated by PTRACE_MODE_ATTACH_FSCREDS at read (Linux lock_trace); wchan reads "0" instead
  * (proc_pid_wchan, READ_FSCREDS). A same-uid reader of a non-dumpable target gets EACCES on syscall and "0" on wchan. */
 static void syscall_wchan_gate(void) {
@@ -2767,6 +2798,7 @@ int main(int argc, char **argv) {
     proc_write_files();
     maps_other_uid();
     syscall_wchan_gate();
+    diag_files_root_only();
     mountinfo_dead_ns();
     mountinfo_unrelated_ns();
     environ_after_exec();
