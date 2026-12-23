@@ -11,7 +11,7 @@ Without --remove it only lists. Taken are only the copies of module test variant
   * the process <pid> that made the variant is gone, and no process has the copy or its tree in its command line,
     environment, working directory or open files, as far as this user may read them
   * nothing in the copy changed for a day (--hours N)
-The shared m5-session-ship and all other names are never touched. Run it as the user the builds run as.
+What an interrupted --remove left half removed goes too. The shared m5-session-ship and all other names are never touched. Run it as the user the builds run as.
 """
 import argparse
 import os
@@ -23,6 +23,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = re.compile(r"m5-session-ship-((?:.*-)?[a-z0-9]+var-(?:x86_64|aarch64)-(\d+))(?:-\d+)?")
+
+# what main() renames a copy to before it removes it: .removing-<pid>-<name of a variant's copy>
+HALF = re.compile(r"\.removing-(\d+)-" + NAME.pattern)
 
 
 def trees_below(d, depth):
@@ -111,6 +114,12 @@ def main(argv):
     sums, freed, bad = {}, 0, 0
     for n in sorted(os.listdir(o.artifacts)):
         p = os.path.join(o.artifacts, n)
+        if (m := HALF.fullmatch(n)) and not alive(int(m[1])) and os.path.isdir(p) and not os.path.islink(p):
+            size, _ = look(p)
+            if o.remove:
+                shutil.rmtree(p, ignore_errors=True)
+            c = sums.setdefault("half removed before", [0, 0]); c[0] += 1; c[1] += size
+            continue
         if not n.startswith("m5-session-ship") or os.path.islink(p) or not os.path.isdir(p):
             continue
         m = NAME.fullmatch(n)

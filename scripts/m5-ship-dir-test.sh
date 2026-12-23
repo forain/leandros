@@ -35,12 +35,14 @@ C="$(dirname "$S")/m5-ship-clean.py"; D=99999999
 for n in tree-kmodvar-x86_64-$D tree-fsabivar-aarch64-$D-123 there-ovlmodvar-x86_64-$D used-kmodvar-x86_64-$D pid-kmodvar-x86_64-$$ leandros-slot9 rw-0a1b2c-x86_64; do
   cp -a "$SH" "$SH-$n"
 done
+for p in $D $$; do cp -a "$SH" "$HOME/code/leandros-artifacts/.removing-$p-m5-session-ship-x-kmodvar-x86_64-$D"; done
 mkdir -p "$T/jobs/1/there-ovlmodvar-x86_64-$D"; before="$(ls "$HOME/code/leandros-artifacts")"
 left() { ls "$HOME/code/leandros-artifacts" | sed -n 's/^m5-session-ship-//p' | cut -d- -f1,2 | tr '\n' ' '; }
 "$C" --trees "$T/jobs" --hours 0 >/dev/null; is "the clean-up only lists" "$(ls "$HOME/code/leandros-artifacts")" "$before"
 "$C" --trees "$T/jobs" --remove >/dev/null; is "a copy changed lately stays" "$(ls "$HOME/code/leandros-artifacts")" "$before"
 (cd "$SH-used-kmodvar-x86_64-$D" && exec sleep 60) & bg=$!; sleep 0.3
 "$C" --trees "$T/jobs" --hours 0 --remove >/dev/null; kill $bg
+is "a half removed copy goes, one that is being removed stays" "$(ls -A "$HOME/code/leandros-artifacts" | grep -c removing)" 1
 is "only unused variants without a tree go" "$(left)" "leandros-slot9 pid-kmodvar rw-0a1b2c there-ovlmodvar used-kmodvar "
 is "LEANDROS_M5_SHIP wins" "$(LEANDROS_M5_SHIP=/x "$S" "$T/a/tree")" /x
 rm -rf "$HOME/code/leandros" "$SH"
