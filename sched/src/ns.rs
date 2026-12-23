@@ -119,6 +119,7 @@ fn put(mut id: NsId) {
                 }
             }
         }
+        MNT_GEN[id as usize].fetch_add(1, AcqRel);
         // A cgroup namespace unpins its root cgroup (its owner userns, held as
         // PARENT, is released by the loop below).
         if CGNS_FLAG[id as usize].swap(0, AcqRel) != 0 {
@@ -368,8 +369,8 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     }
 }
 
-/// Reuse generation of each mount namespace slot: bumped by `reap` before the tree is freed, so a token that names (slot, generation)
-/// can tell its namespace is gone even after the slot was handed to another namespace.
+/// Reuse generation of each namespace slot: bumped when the namespace ends (a mount namespace: by `reap` before the tree is freed),
+/// so a token that names (slot, generation) can tell its namespace is gone even after the slot was handed to another namespace.
 static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
 pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
 
@@ -1007,6 +1008,17 @@ pub fn hold_checked(kind: u8, id: NsId) -> bool {
         if v == 0 || v & DYING != 0 { return false; }
         if r.compare_exchange(v, v + 1, AcqRel, Relaxed).is_ok() { return true; }
     }
+}
+/// A number that names namespace `id` (which the caller's task is in, or holds) for as long as the system runs: never 0, and
+/// never another namespace's, also when the slot is used again.
+pub fn token(id: NsId) -> u64 { 1 | (id as u64) << 16 | (MNT_GEN[id as usize].load(Acquire) as u64) << 32 }
+/// The namespace of link `kind` that [`token`] named, held; None when it has ended.
+pub fn by_token(kind: u8, tok: u64) -> Option<NsRef> {
+    let id = (tok >> 16) as u16;
+    if tok & 1 == 0 || !hold_checked(kind, id) { return None; }
+    let r = NsRef(id);
+    // Held now, so the generation stands still.
+    if MNT_GEN[id as usize].load(Acquire) == (tok >> 32) as u32 { Some(r) } else { None }
 }
 /// Drop a reference taken by `hold_raw`.
 pub fn put_raw(id: NsId) { drop(NsRef(id)); }

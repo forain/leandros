@@ -603,6 +603,74 @@ static void proc_sys_conf_netns(void) {
     pass(n);
 }
 
+/* An open sysctl belongs to the network namespace of whoever opened it: a task of another namespace that has the descriptor reads
+ * that value, a write from there needs the right over that namespace, and the lookups of the other namespace do not end it. */
+static void proc_sys_fd_netns(void) {
+    const char *n = "proc_sys_fd_netns";
+    char link[64] = "", p[2][200], was[2][16];
+    int fd[2] = { -1, -1 };
+    DIR *d = opendir("/proc/sys/net/ipv4/conf");
+    struct dirent *e;
+    while (d && (e = readdir(d))) if (e->d_name[0] != '.' && strcmp(e->d_name, "all") && strcmp(e->d_name, "default") && strcmp(e->d_name, "lo")) snprintf(link, sizeof link, "%s", e->d_name);
+    if (d) closedir(d);
+    /* One file every namespace has, and one that only this one has. */
+    snprintf(p[0], sizeof p[0], "/proc/sys/net/ipv4/ping_group_range");
+    snprintf(p[1], sizeof p[1], "/proc/sys/net/ipv4/conf/%s/rp_filter", link);
+    int k = link[0] ? 2 : 1;
+    for (int i = 0; i < k; i++) {
+        memset(was[i], 0, sizeof was[i]);
+        fd[i] = open(p[i], O_RDONLY);
+        if (fd[i] < 0 || pread(fd[i], was[i], sizeof was[i] - 1, 0) <= 0) { fail(n, "%s: %s", p[i], strerror(errno)); return; }
+    }
+    int go[2], done[2];
+    if (pipe(go) || pipe(done)) { fail(n, "pipe"); return; }
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char b[16], x;
+        if (unshare(CLONE_NEWNET) && unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(77);
+        for (int i = 0; i < k; i++) {
+            struct stat st;
+            memset(b, 0, sizeof b);
+            if (fstat(fd[i], &st)) _exit(20 + i);
+            if (pread(fd[i], b, sizeof b - 1, 0) <= 0) _exit(30 + i);
+            if (strcmp(b, was[i])) _exit(40 + i);
+        }
+        /* A new namespace starts with "1 0" there: the path is this namespace's file. */
+        int f = open(p[0], O_RDONLY);
+        memset(b, 0, sizeof b);
+        if (f < 0 || pread(f, b, sizeof b - 1, 0) <= 0) _exit(50);
+        if (strcmp(b, "1\t0\n")) _exit(51);
+        close(f);
+        /* Many new names below /proc: whatever tidies up there now runs in this namespace. */
+        for (int i = 0; i < 300; i++) {
+            pid_t g = fork();
+            if (g == 0) { char q[64]; struct stat st; snprintf(q, sizeof q, "/proc/%d/stat", (int)getpid()); int h = open(q, O_RDONLY); (void)stat(q, &st); _exit(h < 0); }
+            if (g < 0) _exit(60);
+            waitpid(g, NULL, 0);
+        }
+        if (write(done[1], "x", 1) != 1 || read(go[0], &x, 1) != 1) _exit(61);
+        _exit(0);
+    }
+    char x; int s = -1, bad = 0;
+    close(done[1]);
+    if (read(done[0], &x, 1) == 1) {
+        for (int i = 0; i < k && !bad; i++) {
+            char b[16] = "";
+            if (pread(fd[i], b, sizeof b - 1, 0) <= 0) { fail(n, "%s read again: %s", p[i], strerror(errno)); bad = 1; }
+            else if (strcmp(b, was[i])) { fail(n, "%s was '%s' is '%s'", p[i], was[i], b); bad = 1; }
+        }
+    }
+    (void)!write(go[1], "x", 1);
+    waitpid(c, &s, 0);
+    close(go[0]); close(go[1]); close(done[0]);
+    for (int i = 0; i < k; i++) close(fd[i]);
+    if (bad) return;
+    if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
+    if (s) { fail(n, "child status %x (link '%s')", s, link); return; }
+    pass(n);
+}
+
 /* readdir("/proc") d_ino agrees with stat() for the process directories, the dirs that are not synth-served and the
  * synth-served files; the listing has "self" and the caller's pid exactly once. */
 static void proc_root_dirino(void) {
@@ -2025,6 +2093,25 @@ static void task_dir(void) {
     snprintf(p, sizeof p, "/proc/%d/task/%d/status", me, tid);
     snprintf(want, sizeof want, "Pid:\t%d", tid);
     if (pt_slurp(p, s, sizeof s) <= 0 || !strstr(s, want)) { fail(n, "task/%d/status has no '%s'", tid, want); goto out; }
+    /* Every file of a thread directory answers below /proc/self too, also with stat and by a relative open. */
+    static const char *tf[] = { "stat", "status", "statm", "comm", "maps", "smaps", "smaps_rollup", "environ", "limits", "cgroup",
+        "mountinfo", "mounts", "wchan", "cmdline" };
+    for (unsigned i = 0; i < sizeof tf / sizeof *tf; i++) {
+        snprintf(p, sizeof p, "/proc/self/task/%d/%s", tid, tf[i]);
+        if (stat(p, &st) || !S_ISREG(st.st_mode)) { fail(n, "stat %s: %s", p, strerror(errno)); goto out; }
+        int f = open(p, O_RDONLY);
+        if (f < 0) { fail(n, "open %s: %s", p, strerror(errno)); goto out; }
+        ssize_t r = read(f, s, sizeof s - 1);
+        close(f);
+        if (r < 0) { fail(n, "read %s: %s", p, strerror(errno)); goto out; }
+        if (i == 1) { s[r] = 0; if (!strstr(s, want)) { fail(n, "%s has no '%s'", p, want); goto out; } }
+    }
+    snprintf(p, sizeof p, "/proc/self/task/%d", tid);
+    int td = open(p, O_RDONLY | O_DIRECTORY), rf = td >= 0 ? openat(td, "stat", O_RDONLY) : -1;
+    if (rf < 0) { fail(n, "openat(%s, stat): %s", p, strerror(errno)); if (td >= 0) close(td); goto out; }
+    close(rf); close(td);
+    snprintf(p, sizeof p, "/proc/self/task/%d/no_such_file", tid);
+    if (stat(p, &st) == 0 || errno != ENOENT) { fail(n, "stat %s: %s (want ENOENT)", p, strerror(errno)); goto out; }
     td_stop = 1;
     pthread_join(th, NULL);
     snprintf(p, sizeof p, "/proc/self/task/%d", tid);
@@ -2802,6 +2889,7 @@ int main(int argc, char **argv) {
     proc_root_dirino();
     proc_sys_tree();
     proc_sys_conf_netns();
+    proc_sys_fd_netns();
     exec_proc_self_exe();
     for (int i = 0; i < ndirs; i++) { fd_rename_follow(dirs[i]); fd_deleted(dirs[i]); }
 

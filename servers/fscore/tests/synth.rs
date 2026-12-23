@@ -154,6 +154,59 @@ fn per_caller_names_are_not_cached() {
     assert!(ttl(e, b"a").1.unwrap() > 0 && ttl(e, b"b").1.unwrap() > 0);
 }
 
+/// Two callers see different objects under one name: each has its node, and an open one stays what it is whoever uses it.
+struct Links { caller: AtomicU64, up: [AtomicU64; 3] }
+impl DirProvider for Links {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { self.lookup_key(&self.key(name)?) }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { if idx == 0 { self.lookup(b"eth0").map(|s| (b"eth0".to_vec(), s)) } else { None } }
+    fn per_caller(&self) -> bool { true }
+    fn key(&self, name: &[u8]) -> Option<Vec<u8>> { let mut k = vec![self.caller.load(Ordering::Relaxed) as u8]; k.extend_from_slice(name); Some(k) }
+    fn lookup_key(&self, key: &[u8]) -> Option<Spec> {
+        let ns = key[0];
+        if &key[1..] != b"eth0" || self.up[ns as usize].load(Ordering::Relaxed) == 0 { return None; }
+        Some(Spec::dir_with(Arc::new(Link(ns))).per_caller())
+    }
+}
+struct Link(u8);
+impl DirProvider for Link {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { (name == b"mtu").then(|| Spec::text(&format!("{}\n", self.0)).per_caller()) }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { if idx == 0 { Some((b"mtu".to_vec(), self.lookup(b"mtu")?)) } else { None } }
+}
+#[test]
+fn one_name_two_callers_two_nodes() {
+    let s = Synth::new("proc");
+    let l = Arc::new(Links { caller: AtomicU64::new(1), up: [AtomicU64::new(0), AtomicU64::new(1), AtomicU64::new(1)] });
+    let d = s.add_path("conf", Spec::dir_with(l.clone())).unwrap();
+    // Something that makes many short-lived names, so that the sweep runs.
+    let devs = Arc::new(Devs(Mutex::new(vec![])));
+    let e = s.add_path("devs", Spec::dir_with(devs.clone())).unwrap();
+    let cx = Cx::root();
+    let sweep = |s: &Synth| for round in 0..20 {
+        for i in 0..32 { let n: &'static str = format!("d{round}_{i}").leak(); *devs.0.lock().unwrap() = vec![n]; let f = s.lookup(Ino(e), n.as_bytes(), &cx).unwrap().ino; let (h, _) = s.open(f, 0, &cx).unwrap(); s.release(f, h); }
+    };
+    let read = |ino: Ino, fh: Fh| { let mut b = [0u8; 8]; s.read_file(ino, fh, 0, b.as_mut_ptr(), 8, &cx).map(|n| b[..n].to_vec()) };
+    let d1 = s.lookup(Ino(d), b"eth0", &cx).unwrap().ino;
+    let f1 = s.lookup(d1, b"mtu", &cx).unwrap().ino;
+    let (h1, _) = s.open(f1, 0, &cx).unwrap();
+    l.caller.store(2, Ordering::Relaxed);
+    let d2 = s.lookup(Ino(d), b"eth0", &cx).unwrap().ino;
+    assert_ne!(d1, d2);
+    assert_eq!(list(&s, d).iter().map(|x| (x.0.clone(), x.1)).collect::<Vec<_>>(), vec![(b"eth0".to_vec(), d2.0)]);
+    assert_eq!(read(f1, h1).unwrap(), b"1\n");
+    // A caller without any link: neither its lookup nor the sweep it does ends the open file of the first one.
+    l.caller.store(0, Ordering::Relaxed);
+    assert_eq!(s.lookup(Ino(d), b"eth0", &cx).err(), Some(ENOENT));
+    sweep(&s);
+    assert_eq!(read(f1, h1).unwrap(), b"1\n");
+    assert!(s.getattr(f1).is_ok() && s.getattr(d1).is_ok());
+    // Gone for everybody: the open file ends, and its node goes with the last handle.
+    l.up[1].store(0, Ordering::Relaxed);
+    assert!(read(f1, h1).is_err());
+    s.release(f1, h1);
+    assert!(s.getattr(d1).is_err());
+    assert!(s.getattr(d2).is_ok());
+}
+
 #[test]
 fn remove_static_and_chmod() {
     let s = Synth::new("sysfs");
