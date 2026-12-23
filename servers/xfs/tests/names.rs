@@ -10,7 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use xfs_log::ops_ns::{set_ns_break, NS_BREAK_NO_ACL, NS_BREAK_NO_FREE};
+use xfs_log::ops_ns::{set_ns_break, NS_BREAK_NO_ACL, NS_BREAK_NO_FREE, NS_BREAK_NO_FREE_ONCE};
 use xfs_server::{get_tree_ex, host, Knobs};
 
 fn image() -> Option<PathBuf> {
@@ -350,16 +350,17 @@ fn what_cannot_be_freed_is_tried_again() {
     end(m);
 }
 
-/// The log of a mount that ends with an unlinked inode left is not marked clean, and holds every change.
+/// The log of a mount that ends with an unlinked inode left is not marked clean, and holds every change. One failure is not the end.
 #[test]
 fn an_inode_left_at_the_end_keeps_the_log_dirty() {
     let fault = Fault::new();
-    for left in [false, true] {
+    for (brk, left) in [(0, false), (NS_BREAK_NO_FREE_ONCE, false), (NS_BREAK_NO_FREE, true)] {
         let Some(m) = mount() else { return };
-        touch(&*m.fs, m.fs.root(), "f", 5).unwrap();
+        let f = touch(&*m.fs, m.fs.root(), "f", 5).unwrap();
+        m.fs.open_gen(f.ino, 0, Some(f.gen.0), &cx(0)).unwrap();
         touch(&*m.fs, m.fs.root(), "g", 6).unwrap();
-        fault.set(if left { NS_BREAK_NO_FREE } else { 0 });
         m.fs.unlink(m.fs.root(), b"f", false, &cx(0)).unwrap();
+        fault.set(brk);
         m.fs.shutdown();
         fault.set(0);
         assert_eq!(host::sections(), 0);

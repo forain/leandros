@@ -212,6 +212,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     }
 
     fn load(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<Vec<u8>> {
+        if agbno < self.ag_hdr_blocks() || agbno >= self.xl.sb.ag_blocks(agno) {
+            return Err(LogError::Corrupt("btree block outside the AG"));
+        }
         let d = self.xl.sb.agb_daddr(agno, agbno);
         let bb = self.bb();
         let b = try_bytes(self.xl.buf_get(self.tp, d, bb, BLFT_BTREE)?)?;

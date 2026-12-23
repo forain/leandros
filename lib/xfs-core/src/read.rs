@@ -285,9 +285,10 @@ impl<D: BlockDev> Fs<D> {
     }
 
     fn check_fsb(&self, fsb: u64, nblk: u64) -> Result<()> {
+        // (all bits of the AG number: `fsb_agno` keeps 32)
         let ag = self.sb.fsb_agno(fsb);
         let bno = self.sb.fsb_agbno(fsb) as u64;
-        if ag >= self.sb.agcount || bno + nblk > self.sb.ag_blocks(ag) as u64 {
+        if fsb >> self.sb.agblklog >= self.sb.agcount as u64 || bno + nblk > self.sb.ag_blocks(ag) as u64 {
             return Err(corrupt("block number out of range"));
         }
         Ok(())

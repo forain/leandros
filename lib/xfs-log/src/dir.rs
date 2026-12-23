@@ -225,6 +225,8 @@ impl Dir {
         let sb = &xl.sb;
         let mut leaf: Option<Vec<u8>> = None;
         let mut ndata = 0u64;
+        // the leaf block has 8 bytes for every entry
+        let mut room = (g.bs - LEAF_HDR - 4) / 8;
         let mut block0 = false;
         for e in &fk.exts {
             for i in 0..e.len as u64 {
@@ -251,7 +253,9 @@ impl Dir {
                         d.data.try_reserve(off as usize + 1 - d.data.len()).map_err(|_| LogError::NoMemory)?;
                         d.data.resize(off as usize + 1, None);
                     }
-                    d.data[off as usize] = Some(d.parse_data(&buf, off as usize, m == DIR3_BLOCK_MAGIC)?);
+                    let s = d.parse_data(&buf, off as usize, m == DIR3_BLOCK_MAGIC)?;
+                    room = room.checked_sub(s.len()).ok_or(LogError::Corrupt("dir: more entries than the leaf block can list"))?;
+                    d.data[off as usize] = Some(s);
                     ndata += 1;
                 }
             }

@@ -526,6 +526,8 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
 /// so a block that is reached twice ends the walk.
 fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, n: usize, f: &mut Fork) -> Result<()> {
     let bs = xl.sb.blocksize as usize;
+    // the block lies where an extent of one block could
+    check_ext(&xl.sb, &Ext { off: 0, fsb, len: 1, unw: false }, 0)?;
     let mut b = vec![0u8; bs];
     xl.read_cached(xl.sb.fsb_daddr(fsb), &mut b)?;
     if be32(&b, 0) != MAGIC_BMBT || be64(&b, 56) != ino || be16(&b, 4) != level {

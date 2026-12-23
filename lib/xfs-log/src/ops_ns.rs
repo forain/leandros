@@ -45,6 +45,8 @@ pub const NS_BREAK_LATE_REFUSAL: u32 = 2;
 pub const NS_BREAK_NO_FREE: u32 = 3;
 /// The same, and the ACLs of a new inode find no space.
 pub const NS_BREAK_NO_ACL: u32 = 4;
+/// An unlinked inode cannot be freed at the first attempt.
+pub const NS_BREAK_NO_FREE_ONCE: u32 = 5;
 pub fn ns_break() -> u32 {
     NS_BREAK.load(Ordering::Relaxed)
 }
@@ -486,7 +488,8 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
 
 /// Free an unlinked inode.
 fn free<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
-    if matches!(ns_break(), NS_BREAK_NO_FREE | NS_BREAK_NO_ACL) {
+    let once = NS_BREAK.compare_exchange(NS_BREAK_NO_FREE_ONCE, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if once || matches!(ns_break(), NS_BREAK_NO_FREE | NS_BREAK_NO_ACL) {
         return Err(LogError::NoMemory);
     }
     inactivate(xl, ino)

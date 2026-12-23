@@ -144,6 +144,9 @@ fn extent_trees() {
     };
     let good = [v.leaf(f, &recs[..20]), v.leaf(f + 5, &recs[20..]), v.node(f + 1, 1, &[f, f + 5])];
     assert_eq!(load(50, 2, &good).0, Ok(50));
+    // the same children under block numbers with too large an AG number
+    let far = 1u64 << (32 + v.sb.agblklog);
+    refused(load(50, 2, &[v.leaf(f, &recs[..20]), v.leaf(f + 5, &recs[20..]), v.node(f + 1, 1, &[f + far, f + 5])]).0);
     refused(load(49, 2, &good).0);
     refused(load(51, 2, &good).0);
     for level in [40, 5000, u16::MAX] {
@@ -257,6 +260,37 @@ fn free_space_outside_the_ag() {
         let mut tp = xl.trans_alloc(1 << 20).unwrap();
         refused(Alloc::new(&mut xl, &mut tp).rec_ge(ag, Tree::Bno, &[0; 8]));
     }
+}
+
+/// A directory below the node form has no more entries than its one leaf block lists.
+#[test]
+fn directory_with_too_many_entries() {
+    let Some(v) = vol() else { return };
+    let mut b = vec![0u8; v.sb.blocksize as usize];
+    put(&mut b, 0, &DIR3_DATA_MAGIC.to_be_bytes());
+    put(&mut b, 8, &v.sb.fsb_daddr(v.free).to_be_bytes());
+    put(&mut b, 24, &v.sb.block_uuid());
+    put(&mut b, 40, &v.sb.rootino.to_be_bytes());
+    for (i, p) in (64..b.len()).step_by(16).enumerate() {
+        // ".", "..", then names of three bytes
+        let name: &[u8] = match i { 0 => b".", 1 => b"..", _ => &[b'a' + (i % 26) as u8, b'a' + (i / 26) as u8, b'x'] };
+        put(&mut b, p, &(v.sb.rootino + i as u64).to_be_bytes());
+        b[p + 8] = name.len() as u8;
+        put(&mut b, p + 9, name);
+        put(&mut b, p + 14, &(p as u16).to_be_bytes());
+    }
+    update_cksum(&mut b, 4);
+    let load = |n: u64| {
+        let e: Vec<u8> = (0..n).flat_map(|i| ext(i, v.free, 1)).collect();
+        let xl = v.open(|ip| data(ip, S_IFDIR, FMT_EXTENTS, n, &e), &[(v.free, b.clone())]);
+        xl.dev.1.set(0);
+        (xfs_log::dir::Dir::load(&xl, v.sb.rootino).map(|_| ()), xl.dev.1.get())
+    };
+    let (r, reads) = load(15);
+    assert_eq!(r, Err(LogError::Corrupt("dir: more entries than the leaf block can list")));
+    assert!(reads < 10, "{reads} reads");
+    // few enough: refused for another reason
+    assert_eq!(load(1).0, Err(LogError::Corrupt("dir: block form without exactly one block-magic block")));
 }
 
 #[test]

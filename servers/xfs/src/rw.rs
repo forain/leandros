@@ -200,6 +200,9 @@ impl Rw {
         })?
     }
 
+    /// Give page cache back and sleep about `ms` milliseconds. No lock held.
+    pub(crate) fn wait_for_memory(&self, ms: u64) { kenv::nopool_coalesce(&self.pool, ms); }
+
     /// Force the log and flush the device: everything committed so far is durable when this returns Ok.
     pub(crate) fn force(&self) -> core::result::Result<(), i32> {
         self.with_mode(false, |xl| {

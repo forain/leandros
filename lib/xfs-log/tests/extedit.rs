@@ -25,13 +25,22 @@ fn hit(size: usize) -> bool {
         let mut v = a.get();
         let m = match v[3] {
             0 => size >= 24 && size % 24 == 0,
-            // the lists of a loaded fork (at least FORK_SLACK extents): the other multiples of 24 in a transaction
-            // are allocations of the space code, which cannot fail
+            // the lists of a loaded fork (at least FORK_SLACK extents)
             1 => size >= 24 * 64 && size % 24 == 0,
             n => size as u64 == n,
         };
         if v[0] == 0 || !m {
             return false;
+        }
+        // The space code copies tree blocks into lists with 32 bytes for each record, so their size can be a multiple of 24 as
+        // well. The transaction is dirty by then, and in the kernel these allocations do not fail.
+        if v[3] == 1 {
+            a.set([0; 5]);
+            let inside = in_space_code();
+            a.set(v);
+            if inside {
+                return false;
+            }
         }
         v[1] += 1;
         let h = v[2] != 0 && v[1] == v[2];
@@ -42,6 +51,11 @@ fn hit(size: usize) -> bool {
         h
     })
     .unwrap_or(false)
+}
+/// Whether a function of `space.rs` (the methods of `Alloc`) is on the stack. Allocates: not while armed.
+fn in_space_code() -> bool {
+    let b = std::backtrace::Backtrace::force_capture().to_string();
+    b.lines().filter_map(|l| l.split_once(": ")).any(|(_, f)| f.trim_start_matches('<').starts_with("xfs_log::space::"))
 }
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {

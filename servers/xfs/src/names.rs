@@ -20,6 +20,8 @@ const CFG: NsCfg = NsCfg { read_only: false };
 /// Directory snapshots kept. Only of the forms below the node form, which end near 500 entries; a larger directory is never copied
 /// as a whole, its names are looked up in the log writer's blocks.
 const DIRS_MAX: usize = 64;
+/// Block maps of large directories among them: a map has 24 bytes for every extent, and a badly fragmented directory has many.
+const LARGE_MAX: usize = 4;
 /// Data blocks of a large directory listed in one hold of the mutex: the list of their names (up to 504) fits in one block of the
 /// pool (32 KiB).
 const SCAN_BLOCKS: usize = 2;
@@ -30,15 +32,19 @@ const LISTS_MAX: usize = 128;
 const LISTS_PER_DIR: usize = 8;
 /// Ticks of the periodic flusher (5 s each) until a change nobody synced goes to the log: 30 s, as Linux's xfssyncd.
 const FORCE_TICKS: usize = 6;
+/// How often the end of a mount tries to free the unlinked inodes when there is no memory, and the pause in between.
+const END_TRIES: u32 = 5;
+const END_PAUSE_MS: u64 = 64;
 
 /// A directory as the last change left it.
 pub(crate) struct Snap { parent: u64, ents: Vec<DEnt> }
 
-/// A directory under the transaction mutex.
+/// A directory as the cache holds it.
+#[derive(Clone)]
 enum Loaded {
     Small(Arc<Snap>),
-    /// The node form: only its block map and its parent are in memory.
-    Large(Dir),
+    /// The node form: only its block map and its parent are in memory. Its blocks are read under the transaction mutex.
+    Large(Arc<Dir>),
 }
 
 /// What a getdents sequence walks: the directory as it was when the sequence started.
@@ -56,7 +62,7 @@ struct Life {
 pub(crate) struct Names {
     gen: AtomicU64,
     /// Most recent last. Reserved at mount: nothing is allocated under the spin lock.
-    dirs: Mutex<Vec<(u64, Arc<Snap>)>>,
+    dirs: Mutex<Vec<(u64, Loaded)>>,
     lists: kenv::TxMutex<Vec<Listing>>,
     list_id: AtomicUsize,
     /// A sleeping lock: its maps allocate.
@@ -83,7 +89,7 @@ impl Names {
     pub(crate) fn none_unlinked(&self) -> bool { let l = self.life.lock(); l.orphans.is_empty() && l.freeing.is_empty() }
     /// Something was changed that is not in the log yet.
     pub(crate) fn note_change(&self) { let _ = self.age.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed); }
-    fn dir_get(&self, dir: u64) -> Option<Arc<Snap>> { self.dirs.lock().iter().find(|e| e.0 == dir).map(|e| e.1.clone()) }
+    fn dir_get(&self, dir: u64) -> Option<Loaded> { self.dirs.lock().iter().find(|e| e.0 == dir).map(|e| e.1.clone()) }
     fn dir_forget(&self, dir: u64) {
         let mut g = self.dirs.lock();
         let at = g.iter().position(|x| x.0 == dir);
@@ -127,16 +133,18 @@ fn iget(m: &XMount, xl: &XLog<rw::KDev>, ino: u64) -> core::result::Result<Arc<I
 }
 
 fn load(rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64) -> core::result::Result<Loaded, LogError> {
-    if let Some(s) = rw.names.dir_get(dir) { return Ok(Loaded::Small(s)); }
+    if let Some(l) = rw.names.dir_get(dir) { return Ok(l); }
     let d = Dir::load(xl, dir)?;
-    if d.form == Form::Node { return Ok(Loaded::Large(d)); }
-    let s = Arc::new(Snap { parent: d.parent, ents: d.list(xl)? });
+    let large = d.form == Form::Node;
+    let l = if large { Loaded::Large(Arc::new(d)) } else { Loaded::Small(Arc::new(Snap { parent: d.parent, ents: d.list(xl)? })) };
     let mut g = rw.names.dirs.lock();
-    let old = if g.len() >= DIRS_MAX { Some(g.remove(0)) } else { None };
-    g.push((dir, s.clone()));
+    let is_large = |e: &(u64, Loaded)| matches!(e.1, Loaded::Large(_));
+    let out = if large && g.iter().filter(|e| is_large(e)).count() >= LARGE_MAX { g.iter().position(is_large) } else if g.len() >= DIRS_MAX { Some(0) } else { None };
+    let old = out.map(|i| g.remove(i));
+    g.push((dir, l.clone()));
     drop(g);
     drop(old);
-    Ok(Loaded::Small(s))
+    Ok(l)
 }
 
 /// The inode `name` has in `s`.
@@ -163,7 +171,7 @@ fn find_now(rw: &rw::Rw, xl: &XLog<rw::KDev>, dir: u64, name: &[u8]) -> core::re
 pub(crate) fn lookup(m: &XMount, rw: &rw::Rw, dir: u64, name: &[u8]) -> R<Arc<Inode>> {
     for _ in 0..4 {
         let g0 = rw.names.gen.load(Ordering::Acquire);
-        let Some(s) = rw.names.dir_get(dir) else { break };
+        let Some(Loaded::Small(s)) = rw.names.dir_get(dir) else { break };
         let r = find(&s, dir, name).ok_or(fscore::ENOENT).and_then(|ino| m.iget(ino).map_err(e));
         if rw.names.gen.load(Ordering::Acquire) == g0 { return r; }
     }
@@ -177,7 +185,7 @@ fn scan(rw: &rw::Rw, dir: u64, mut at: u64, mut skip: usize, sink: &mut dyn DirS
     let mut any = false;
     loop {
         // (the sink may write to user memory: not under the mutex)
-        let Some((ents, next)) = rw.read(|xl| Dir::load(xl, dir)?.scan(xl, at, SCAN_BLOCKS)).map_err(e)? else { return Ok(any) };
+        let Some((ents, next)) = rw.read(|xl| match load(rw, xl, dir)? { Loaded::Large(d) => d.scan(xl, at, SCAN_BLOCKS), Loaded::Small(_) => Ok(None) }).map_err(e)? else { return Ok(any) };
         for (behind, x) in &ents {
             if skip > 0 { skip -= 1; continue; }
             if !sink.push(&x.name, Ino(x.ino), fsimpl::dirkind(x.ftype), PLACE | behind, None) { return Ok(true); }
@@ -201,7 +209,8 @@ pub(crate) fn readdir(rw: &rw::Rw, dir: u64, cookie: u64, sink: &mut dyn DirSink
         Some(l) => l,
         None => loop {
             let small = match n.dir_get(dir) {
-                Some(s) => Some(s),
+                Some(Loaded::Small(s)) => Some(s),
+                Some(Loaded::Large(_)) => None,
                 None => rw.read(|xl| Ok(match load(rw, xl, dir)? { Loaded::Small(s) => Some(s), Loaded::Large(_) => None })).map_err(e)?,
             };
             let Some(s) = small else {
@@ -268,16 +277,16 @@ pub(crate) fn close(m: &XMount, rw: &rw::Rw, ino: u64) {
     if gone { reap(m, rw, ino, false); }
 }
 
-/// Free `ino` if it has no links and nothing holds it (`end`: the mount ends, nothing can hold it).
-fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
+/// Free `ino` if it has no links and nothing holds it (`end`: the mount ends, nothing can hold it). True: there was no memory.
+fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) -> bool {
     // a task that may not sleep leaves it to the tick
-    if !kenv::in_noscope() && !kenv::can_noscope() && !end { return; }
+    if !kenv::in_noscope() && !kenv::can_noscope() && !end { return false; }
     let n = &rw.names;
     // An inode in `freeing` cannot be opened: a task killed between the locks would leave it there.
     let _whole = kenv::Finish::new();
     {
         let mut l = n.life.lock();
-        if (!end && l.opens.contains_key(&ino)) || !l.orphans.remove(&ino) { return; }
+        if (!end && l.opens.contains_key(&ino)) || !l.orphans.remove(&ino) { return false; }
         l.freeing.insert(ino);
     }
     // Asked after the inode is closed to new opens: a mapping needs an open file.
@@ -285,7 +294,7 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
         let mut l = n.life.lock();
         l.freeing.remove(&ino);
         l.orphans.insert(ino);
-        return;
+        return false;
     }
     let mut ran = false;
     let r = rw.with(|xl| {
@@ -306,7 +315,7 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
         if r.is_err() { l.orphans.insert(ino); }
         r
     });
-    let Err(err) = r else { return };
+    let Err(err) = r else { return false };
     if !ran {
         let mut l = n.life.lock();
         if l.freeing.remove(&ino) { l.orphans.insert(ino); }
@@ -314,17 +323,26 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) {
     if err != ENOMEM && err != EAGAIN && !n.reap_logged.swap(true, Ordering::Relaxed) {
         kenv::log("[XFS] an unlinked inode could not be freed, trying again later\n");
     }
+    err == ENOMEM
 }
 
 /// Free every unlinked inode nothing holds any more. True: none is left, and no other task is just freeing one.
-pub(crate) fn reap_all(m: &XMount, rw: &rw::Rw, end: bool) -> bool {
+pub(crate) fn reap_all(m: &XMount, rw: &rw::Rw, end: bool) -> bool { reap_some(m, rw, end, END_TRIES) }
+
+/// `tries`: at the end of a mount no tick comes any more, so a lack of memory is waited for here.
+fn reap_some(m: &XMount, rw: &rw::Rw, end: bool, tries: u32) -> bool {
     let list: Vec<u64> = {
         let mut l = rw.names.life.lock();
         // what another task is just freeing: whoever comes first to the mutex does it
         if end { let mut f = core::mem::take(&mut l.freeing); l.orphans.append(&mut f); }
         l.orphans.iter().copied().collect()
     };
-    for ino in list { reap(m, rw, ino, end); }
+    let mut short = false;
+    for ino in list { short |= reap(m, rw, ino, end); }
+    if short && end && tries > 1 {
+        rw.wait_for_memory(END_PAUSE_MS);
+        return reap_some(m, rw, end, tries - 1);
+    }
     rw.names.none_unlinked()
 }
 

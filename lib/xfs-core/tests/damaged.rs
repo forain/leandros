@@ -283,6 +283,8 @@ fn holes_before_far_extents() {
     }
     let ip = inode(S_IFREG, i64::MAX as u64, (FMT_EXTENTS, 1, &ext(0, 20, 1)), None);
     assert_eq!(f.read_file(&ip, i64::MAX as u64 - 100, &mut b).unwrap(), 100);
+    // an AG number of more than 32 bits
+    refused(f.fork_map(&inode(S_IFREG, 4096, (FMT_EXTENTS, 1, &ext(0, (1 << (32 + sb().agblklog)) + 20, 1)), None), false));
     // beyond the offsets an extent can have
     refused(f.fork_map(&inode(S_IFREG, 4096, (FMT_EXTENTS, 1, &ext((1 << 54) - 1, 20, 2)), None), false));
 }
