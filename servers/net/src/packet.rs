@@ -443,6 +443,17 @@ pub(crate) fn next_due(now: u64) -> Option<u64> {
     (d != u64::MAX).then(|| d.saturating_sub(now))
 }
 
+/// Let `f` wait for NIC `id`; false: no room.
+pub(crate) fn send_nic(id: u8, f: Vec<u8>) -> bool {
+    let mut q = TXQ.lock();
+    if q.len() >= TXQ_CAP || q.try_reserve(1).is_err() { return false; }
+    q.push_back((id, f));
+    TXQ_N.store(q.len(), Ordering::Release);
+    drop(q);
+    drivers::netdev::kick();
+    true
+}
+
 /// Give the frames that wait for `nif` to it; while it is down they are dropped.
 pub(crate) fn drain_tx(nif: &drivers::netdev::Netif, down: bool) {
     if TXQ_N.load(Ordering::Acquire) == 0 { return; }

@@ -42,8 +42,8 @@ pub(crate) fn neighbours(ns: u16) -> Option<Vec<Neigh>> {
     let now = stack_now();
     for sid in LO + 1..iface::SHARD_BASE as Sid {
         let Some((_, ifc)) = vif::rule_if(sid).filter(|v| v.0 == ns && v.1 != nfnl::Ifc::LO) else { continue };
-        // A tun device has no neighbours; its stack makes them up.
-        if vif::VIFS.lock()[sid as usize].as_ref().is_some_and(|v| v.kind == vifsel::VifKind::Tun) { continue; }
+        // A tun or dummy device has no neighbours; its stack makes them up.
+        if vif::VIFS.lock()[sid as usize].as_ref().is_some_and(|v| matches!(v.kind, vifsel::VifKind::Tun | vifsel::VifKind::Dummy)) { continue; }
         out.try_reserve(ROOM).ok()?;
         if let Some(s) = stack_for(sid).as_ref() {
             for n in s.interface.neighbors(now).take(ROOM) {

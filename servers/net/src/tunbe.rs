@@ -53,7 +53,7 @@ pub(crate) enum Xmit { Full, Gone }
 /// packet socket's way around the stack. As on Linux the frame is dropped without an error if the other end is down or
 /// can't take its size.
 pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<(), Xmit> {
-    let (kind, tun) = {
+    let (kind, tun, peer) = {
         let mut v = VIFS.lock();
         let x = v[sid as usize].as_ref().filter(|x| x.netns == ns && x.ifindex == ifindex).ok_or(Xmit::Gone)?;
         let (kind, tun, peer) = (x.kind, x.tun, x.peer);
@@ -66,9 +66,10 @@ pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<()
             crate::l2::push(&mut v, peer, &f, NO_PEER);
         }
         if kind == VifKind::Bridge { crate::l2::forward_in(&mut v, sid, sid, alloc::vec![core::mem::take(&mut f)]); }
-        (kind, tun)
+        (kind, tun, peer)
     };
     match kind {
+        VifKind::Vlan(id) => vlan_out(peer, id, f),
         VifKind::Tap if tun != NO_TUN => tundev::deliver(tun, f),
         VifKind::Tun if tun != NO_TUN => { f.drain(..14.min(f.len())); tundev::deliver(tun, f) }
         _ => {}
@@ -77,7 +78,62 @@ pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<()
     Ok(())
 }
 
-fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | VifKind::Veth | VifKind::Bridge) }
+fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | VifKind::Veth | VifKind::Bridge | VifKind::Dummy | VifKind::Vlan(_)) }
+
+/// IFLA_LINK of `x`: the other end of a veth, the interface below a VLAN; 0 without one.
+pub(crate) fn link_below(v: &vifsel::VifTable, x: &Vif) -> u32 {
+    if !matches!(x.kind, VifKind::Veth | VifKind::Vlan(_)) || x.peer == NO_PEER { return 0; }
+    if x.peer < FIRST_DYN { return crate::iface::ifindex(x.peer); }
+    v.get(x.peer as usize).and_then(|p| p.as_ref()).map_or(0, |p| p.ifindex)
+}
+
+// ── VLANs ────────────────────────────────────────────────────────────────────
+
+const TAG: usize = 4;
+
+/// `f` arrived on interface `low`. If it has the tag of a VLAN there, it goes to that one without the tag; true then.
+pub(crate) fn vlan_in(low: Sid, f: &[u8]) -> bool {
+    if f.len() < 14 + TAG || f[12..14] != [0x81, 0] { return false; }
+    let id = u16::from_be_bytes([f[14], f[15]]) & 0xfff;
+    {
+        let mut v = VIFS.lock();
+        let Some(to) = v.iter().position(|x| x.as_ref().is_some_and(|x| x.kind == VifKind::Vlan(id) && x.peer == low)) else { return false };
+        crate::l2::queue(&mut v, to as Sid, f.len() - TAG, NO_PEER, || {
+            let mut g = crate::try_copy(&f[TAG..])?;
+            g[..12].copy_from_slice(&f[..12]);
+            Some(g)
+        }, false);
+    }
+    drivers::netdev::kick();
+    true
+}
+
+/// A tag with VLAN id 0 carries a priority only: take it out of `f`, unless there is a VLAN 0 on `low`. The new length.
+pub(crate) fn untag(low: Sid, f: &mut [u8]) -> usize {
+    let n = f.len();
+    if n < 14 + TAG || f[12..14] != [0x81, 0] || u16::from_be_bytes([f[14], f[15]]) & 0xfff != 0 { return n; }
+    if VIFS.lock().iter().flatten().any(|x| x.kind == VifKind::Vlan(0) && x.peer == low) { return n; }
+    f.copy_within(12 + TAG.., 12);
+    n - TAG
+}
+
+/// Send `f` of VLAN `id` out of interface `low`. It is lost if that is down or has no room.
+fn vlan_out(low: Sid, id: u16, mut f: Vec<u8>) {
+    if f.len() < 14 || f.try_reserve(TAG).is_err() { return; }
+    let n = f.len();
+    f.resize(n + TAG, 0);
+    f.copy_within(12..n, 12 + TAG);
+    f[12..14].copy_from_slice(&[0x81, 0]);
+    f[14..16].copy_from_slice(&id.to_be_bytes());
+    if low < FIRST_DYN {
+        if low != crate::iface::LO { crate::packet::send_nic(low - 1, f); }
+        return;
+    }
+    let at = VIFS.lock().get(low as usize).and_then(|x| x.as_ref()).filter(|x| x.admin_up).map(at);
+    let Some(at) = at else { return };
+    if crate::packet::on(at.ns) { crate::packet::tap(&at, &f, true); }
+    let _ = xmit(low, at.ns, at.ifindex, f);
+}
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
@@ -329,14 +385,26 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
     let mut dad_next: Option<u64> = None;
     for sid in sids {
         // Drain the vif's queue before the stack lock is taken.
-        let (rx, rxsrc, mut own, mtu, h, l3, mac, peer, kind, master, at) = {
+        let (mut rx, mut rxsrc, mut own, mtu, h, l3, mac, peer, kind, master, at) = {
             let mut v = VIFS.lock();
             let Some(x) = v[sid as usize].as_mut() else { continue };
             x.pending = false;
-            let peer = if x.kind == VifKind::Veth { Some(x.peer) } else { None };
+            let peer = matches!(x.kind, VifKind::Veth | VifKind::Vlan(_)).then_some(x.peer);
             (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), core::mem::take(&mut x.own), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master, at(x))
         };
         if crate::packet::on(at.ns) { for f in &rx { crate::packet::tap(&at, f, false); } }
+        // What belongs to a VLAN on this interface leaves the queue (and a bridge's list of ports beside it).
+        let mut i = 0;
+        while i < rx.len() {
+            if !vlan_in(sid, &rx[i]) {
+                // A bridge passes the frames of its ports on as they are.
+                if master == NO_PEER { let n = untag(sid, &mut rx[i]); rx[i].truncate(n); }
+                i += 1;
+                continue;
+            }
+            rx.remove(i);
+            if i < rxsrc.len() { rxsrc.remove(i); }
+        }
         // Frames to the bridge MAC for another network may be forwarded (fwd.rs).
         let rx = if kind == VifKind::Bridge { crate::fwd::divert(sid, rx, rxsrc) } else { rx };
         // A bridge port has no stack: what its peer sent goes into the switch.
@@ -378,6 +446,14 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         if kind == VifKind::Bridge {
             for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); }
             if !dev.tx.is_empty() { crate::l2::forward(sid, sid, dev.tx); }
+            continue;
+        }
+        if let (VifKind::Vlan(id), Some(low)) = (kind, peer) {
+            for f in dev.tx { VSTATS[sid as usize].tx(f.len()); vlan_out(low, id, f); }
+            continue;
+        }
+        if kind == VifKind::Dummy {
+            for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); }
             continue;
         }
         // A veth end hands its frames to the other end.
@@ -522,7 +598,8 @@ pub(crate) fn links(ns: u16) -> Vec<rtnetlink::Link> {
                 veth: x.kind == VifKind::Veth,
                 master: if x.master != NO_PEER { v.get(x.master as usize).and_then(|m| m.as_ref()).map_or(0, |m| m.ifindex) } else { 0 },
                 br: if x.kind == VifKind::Bridge { let c = crate::l2::cfg_get(s); Some((c.ageing, c.fwd_delay, c.stp, c.vlan)) } else { None },
-                peer: if x.kind == VifKind::Veth { v.get(x.peer as usize).and_then(|p| p.as_ref()).map_or(0, |p| p.ifindex) } else { 0 },
+                peer: link_below(&v, x),
+                vlan: if let VifKind::Vlan(id) = x.kind { Some(id) } else { None }, dummy: x.kind == VifKind::Dummy,
             });
         }
     }
@@ -564,7 +641,7 @@ fn all6_of(sid: Sid) -> (Vec<([u8; 16], u8)>, bool) {
     o.extend(x.addrs6.iter().copied());
     let nm = &x.name[..name_len(&x.name)];
     let on = sched::ns::ipv6_conf(x.netns, nm, "accept_dad") != 0 && sched::ns::ipv6_conf(x.netns, nm, "dad_transmits") != 0;
-    (o, x.admin_up && x.kind != VifKind::Tun && on)
+    (o, x.admin_up && !matches!(x.kind, VifKind::Tun | VifKind::Dummy) && on)
 }
 
 /// Probes `dad_transmits` asks for on `sid`.
@@ -899,7 +976,10 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                 let Some(st) = nss.get(&ns) else { return 19 };
                 let Some(sd) = sid_of_index(st, &v, index) else { return 19 };
                 sid = sd;
-                if let Some(m) = mtu { if !(68..=65535).contains(&m) { return 22; } }
+                if let Some(m) = mtu {
+                    if !(68..=65535).contains(&m) { return 22; }
+                    if v[sid as usize].as_ref().is_some_and(|x| matches!(x.kind, VifKind::Vlan(_)) && m > vlan_mtu(&v, x.peer)) { return 34; }
+                }
                 if let Some(n) = name.as_ref() {
                     if n.is_empty() || n.len() > 15 { return 22; }
                     if v[sid as usize].as_ref().map_or(false, |x| x.admin_up) { return 16; } // EBUSY
@@ -941,7 +1021,8 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
         }
         RtOp::NewVeth { name, mtu, mac, up, master, peer } => veth_create(ns, name, mtu, mac, up, master, peer),
         RtOp::NewBridge { name, mtu, mac, up, opts } => bridge_create(ns, name, mtu, mac, up, opts),
-        RtOp::DelLink { index } => veth_delete(ns, index),
+        RtOp::NewPlain { name, mtu, mac, up, vlan, ns: nsel } => plain_create(ns, name, mtu, mac, up, vlan, nsel),
+        RtOp::DelLink { index } => link_delete(ns, index),
         // Linux takes an address of 0.0.0.0 and keeps nothing (__inet_insert_ifa).
         RtOp::AddAddr { index, addr: [0, 0, 0, 0], .. } => if sid_by_ifindex(ns, index).is_some() { 0 } else { 19 },
         RtOp::AddAddr { index, addr, prefix, excl } => {
@@ -1268,7 +1349,73 @@ fn bridge_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>,
     0
 }
 
-fn veth_delete(ns: u16, index: u32) -> i32 {
+/// The largest MTU of a VLAN on `low`. The NIC drivers send no frame longer than 1514 bytes, so there the tag counts
+/// (Linux netif_reduces_vlan_mtu).
+fn vlan_mtu(v: &vifsel::VifTable, low: Sid) -> u32 {
+    v.get(low as usize).and_then(|x| x.as_ref()).map_or(1500 - TAG as u32, |x| x.mtu)
+}
+
+/// Create a dummy interface, or with `vlan` (interface below, id) a VLAN.
+fn plain_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool,
+                vlan: Option<(u32, u16)>, nsel: rtnetlink::PeerNs) -> i32 {
+    let _f = sched::ksync::MustFinish::new();
+    let to = match resolve_peer_ns(&nsel, ns) { Ok(n) => n, Err(e) => return e };
+    if to.id() != ns && !sched::caps::ns_capable_in(sched::ns::owner_userns(1, to.id()), CAP_NET_ADMIN) { return 1; }
+    if let Some(m) = mtu { if !(68..=65535).contains(&m) { return 22; } }
+    let nic = vlan.filter(|&(i, _)| ns == 0 && (2..=FIRST_DYN as u32).contains(&i)).map(|(i, _)| (i - 1) as Sid);
+    crate::vif::claim(ns);
+    let (sid, m) = {
+        let mut nss = NETNS.lock();
+        let mut v = VIFS.lock();
+        // Under the locks: a NIC that leaves is out of the registry before `teardown_nic` looks for the VLANs on it.
+        let nic_mac = match nic {
+            Some(s) => match drivers::netdev::get(s as usize - 1) { Some(n) => n.mac(), None => return 19 },
+            None => None,
+        };
+        nss.entry(ns).or_insert_with(|| NetNsState::new(ns));
+        if nss[&ns].sids.len() + 1 > ns_sid_cap(ns) { return 23; }
+        let (kind, peer, below_mac, most) = match vlan {
+            None => (VifKind::Dummy, NO_PEER, None, 65535),
+            Some((index, id)) => {
+                let low = match nic { Some(s) => s, None => match sid_of_index(&nss[&ns], &v, index) { Some(s) => s, None => return 19 } };
+                // No Ethernet header on a tun device; a VLAN in a VLAN is not done.
+                if v[low as usize].as_ref().is_some_and(|x| matches!(x.kind, VifKind::Lo | VifKind::Tun | VifKind::Vlan(_))) { return 95; }
+                if v.iter().flatten().any(|x| x.kind == VifKind::Vlan(id) && x.peer == low) { return 17; }
+                (VifKind::Vlan(id), low, nic_mac.or(v[low as usize].as_ref().map(|x| x.mac)), vlan_mtu(&v, low))
+            }
+        };
+        if mtu.is_some_and(|m| m > most) { return 34; }
+        let base = if vlan.is_some() { "vlan%d" } else { "dummy%d" };
+        let nm = match pick_name(&nss[&ns], &v, name.as_deref().unwrap_or(base).as_bytes(), None) { Ok(n) => n, Err(e) => return e };
+        let Some(sid) = (FIRST_DYN as usize..crate::iface::SHARD_BASE).find(|&i| v[i].is_none()) else { return 23 };
+        let m = mac.or(below_mac).unwrap_or([0x02, 0x00, 0x5e, 0x13, sid as u8, 0x01]);
+        let st = nss.get_mut(&ns).unwrap();
+        let ifindex = st.next_ifindex;
+        st.next_ifindex += 1;
+        VSTATS[sid].reset();
+        v[sid] = Some(Vif {
+            netns: ns, ifindex, name: nm, kind, admin_up: up, mtu: mtu.unwrap_or(most.min(if vlan.is_some() { 65535 } else { 1500 })), mac: m,
+            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER, persist: None,
+            report: Report::new(kind, name.is_some(), mac.is_some()),
+        });
+        sync_carriers(&mut v);
+        st.sids.push(sid as Sid);
+        (sid as Sid, m)
+    };
+    make_stack(sid, m);
+    if to.id() != ns {
+        let e = move_link(ns, sid, to.id());
+        if e != 0 { crate::vif::free_vifs(&[(ns, sid)]); return e; }
+        // `move_link` takes a link down; this one was asked for as it is to be.
+        let mut v = VIFS.lock();
+        if let Some(x) = v[sid as usize].as_mut().filter(|x| x.netns == to.id()) { x.admin_up = up; }
+        sync_carriers(&mut v);
+    }
+    drivers::netdev::kick();
+    0
+}
+
+fn link_delete(ns: u16, index: u32) -> i32 {
     let mut ports: Vec<Sid> = Vec::new();
     let list = {
         let nss = NETNS.lock();
@@ -1280,9 +1427,9 @@ fn veth_delete(ns: u16, index: u32) -> i32 {
             ports = (0..v.len()).filter(|&i| v[i].as_ref().map_or(false, |p| p.master == sid)).map(|i| i as Sid).collect();
             alloc::vec![(ns, sid)]
         } else {
-        if x.kind != VifKind::Veth { return 95; }
+        if matches!(x.kind, VifKind::Tap | VifKind::Tun | VifKind::Lo) { return 95; }
         let mut l = alloc::vec![(ns, sid)];
-        if let Some(p) = v.get(x.peer as usize).and_then(|p| p.as_ref()) { l.push((p.netns, x.peer)); }
+        if x.kind == VifKind::Veth { if let Some(p) = v.get(x.peer as usize).and_then(|p| p.as_ref()) { l.push((p.netns, x.peer)); } }
         l
         }
     };

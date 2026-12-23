@@ -3953,6 +3953,10 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
     let stats = &iface::STATS[netif.id as usize];
     stats.rx(len);
     if packet::on(0) { packet::tap_nic(&netif, &buf[..len], false); }
+    // Before anything looks at the packet: a priority tag comes off, and what belongs to a VLAN goes there (its own
+    // stack checks it).
+    let len = tunbe::untag(iface::sid_of(netif.id), &mut buf[..len]);
+    if tunbe::vlan_in(iface::sid_of(netif.id), &buf[..len]) { return Rx::Elsewhere; }
     // A source address of this host (`own`), or a loopback one, is not from the wire.
     if rxcheck::from_itself(&buf[..len], own.0, own.1) {
         stats.rx_drop.fetch_add(1, Ordering::Relaxed);
@@ -4666,6 +4670,7 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack { dhcp6::reset(id as usize, s); }
     }
+    vif::free_vifs(&vif::above(&[sid]));
     ip6::detach(id as usize);
     dhcp6::detach(id as usize);
     l2::forget(sid);

@@ -8,6 +8,7 @@
 #include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/if_link.h>
+#include <linux/if_packet.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -1225,6 +1226,156 @@ static int neigh_body(void) {
     waitpid(p, NULL, 0);
     return !found ? 9 : !arp ? 10 : 0;
 }
+/* A dummy interface, or with `low` the VLAN `id` on that interface. */
+static int nl_newplain(int s, const char *name, int low, int id) {
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    struct nlb m; nl_begin(&m, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &i, sizeof i);
+    nl_attr(&m, IFLA_IFNAME, name, strlen(name) + 1);
+    char li[128], dat[32];
+    unsigned short v = id;
+    memset(li, 0, sizeof li);
+    memset(dat, 0, sizeof dat);
+    const char *kind = low ? "vlan" : "dummy";
+    int lo = nest_put(li, 0, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    if (low) {
+        nl_attr(&m, 5 /* IFLA_LINK */, &low, 4);
+        lo = nest_put(li, lo, IFLA_INFO_DATA, dat, nest_put(dat, 0, 1 /* IFLA_VLAN_ID */, &v, 2));
+    }
+    nl_attr(&m, IFLA_LINKINFO, li, lo);
+    return nl_do(s, &m);
+}
+static int up_with(int s, const char *name, const char *ip) {
+    int i = if_nametoindex(name);
+    return !i || (ip && nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, i, ip, 24)) || nl_link(s, RTM_NEWLINK, 0, i, IFF_UP, IFF_UP, 0, NULL, NULL);
+}
+static int mac_of(const char *name, unsigned char *mac) {
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    strcpy(r.ifr_name, name);
+    int s = socket(AF_INET, SOCK_DGRAM, 0), e = ioctl(s, SIOCGIFHWADDR, &r);
+    close(s);
+    memcpy(mac, r.ifr_hwaddr.sa_data, 6);
+    return e;
+}
+/* A datagram with a priority tag (VLAN id 0) from 10.95.0.1 on `ifi` to `mac`, port 7095 of 10.95.0.2: is it echoed? */
+static int prio_echo(int ifi, const unsigned char *mac) {
+    unsigned char f[14 + 4 + 20 + 8 + 4] = { 0 }, *ip = f + 18, *u = ip + 20;
+    memcpy(f, mac, 6);
+    if (mac_of("va0", f + 6)) return 0;
+    memcpy(f + 12, "\x81\0\x60\0\x08\0", 6);
+    memcpy(ip, "\x45\0\0\x20\0\x01\0\0\x40\x11\0\0\x0a\x5f\0\x01\x0a\x5f\0\x02", 20);
+    unsigned sum = 0;
+    for (int i = 0; i < 20; i += 2) sum += ip[i] << 8 | ip[i + 1];
+    sum = ~((sum & 0xffff) + (sum >> 16));
+    ip[10] = sum >> 8; ip[11] = sum;
+    memcpy(u, "\x1e\x61\x1b\xb7\0\x0c\0\0prio", 12); /* 7777 to 7095, no checksum */
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(7777) };
+    struct sockaddr_ll l = { .sll_family = AF_PACKET, .sll_ifindex = ifi, .sll_halen = 6, .sll_protocol = htons(0x8100) };
+    memcpy(l.sll_addr, mac, 6);
+    struct pollfd p = { .fd = socket(AF_INET, SOCK_DGRAM, 0), .events = POLLIN };
+    int raw = socket(AF_PACKET, SOCK_RAW, 0), got = 0;
+    char b[8];
+    if (raw >= 0 && bind(p.fd, (void *)&a, sizeof a) == 0)
+        for (int i = 0; i < 10 && !got; i++) {
+            sendto(raw, f, sizeof f, 0, (void *)&l, sizeof l);
+            got = poll(&p, 1, 300) == 1 && recv(p.fd, b, sizeof b, 0) == 4 && !memcmp(b, "prio", 4);
+        }
+    close(raw); close(p.fd);
+    return got;
+}
+/* VLANs 10 and 20 on both ends of a veth pair, the other end in its own namespace. */
+static int vlan_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), go[2], up[2];
+    char ch = 0, b[8] = { 0 };
+    if (nl_newplain(s, "du0", 0, 0) || up_with(s, "du0", "10.94.0.1")) return 3;
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "10.94.0.1", &a.sin_addr);
+    if (bind(u, (void *)&a, sizeof a)) return 4;                  /* its address is one of this host */
+    close(u);
+    if (nl_newlink_kind(s, "va0", "veth", "vb0") || pipe(go) || pipe(up)) return 5;
+    int ia = if_nametoindex("va0"), ib = if_nametoindex("vb0");
+    unsigned char mac[6];
+    if (mac_of("vb0", mac)) return 5;
+    pid_t p = fork();
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(go[0], &ch, 1) != 1) _exit(1);
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), low = if_nametoindex("vb0");
+        if (nl_newplain(t, "vb0.10", low, 10) || nl_newplain(t, "vb0.20", low, 20)) _exit(1);
+        if (up_with(t, "vb0", "10.95.0.2") || up_with(t, "vb0.10", "10.95.10.2") || up_with(t, "vb0.20", "10.95.20.2")) _exit(1);
+        int r = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in m = { .sin_family = AF_INET, .sin_port = htons(7095) };
+        if (bind(r, (void *)&m, sizeof m) || write(up[1], &ch, 1) != 1) _exit(1);
+        for (;;) {
+            struct sockaddr_in f; socklen_t fl = sizeof f; char q[8];
+            ssize_t n = recvfrom(r, q, sizeof q, 0, (void *)&f, &fl);
+            if (n > 0) sendto(r, q, n, 0, (void *)&f, fl);
+        }
+    }
+    struct ifinfomsg li;
+    memset(&li, 0, sizeof li);
+    li.ifi_index = ib;
+    struct nlb m;
+    nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+    nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &p, 4);
+    int rc = 0;
+    if (read(up[0], &ch, 1) != 1 || nl_do(s, &m) || write(go[1], &ch, 1) != 1 || read(up[0], &ch, 1) != 1) rc = 6;
+    if (!rc && (nl_newplain(s, "va0.10", ia, 10) || nl_newplain(s, "va0.20", ia, 20))) rc = 7;
+    if (!rc && !nl_newplain(s, "again", ia, 10)) rc = 8;          /* one of each id */
+    if (!rc && !nl_newplain(s, "far", ia, 4095)) rc = 9;
+    if (!rc && (up_with(s, "va0", "10.95.0.1") || up_with(s, "va0.10", "10.95.10.1") || up_with(s, "va0.20", "10.95.20.1"))) rc = 10;
+    const char *to[] = { "10.95.10.2", "10.95.20.2" };
+    for (int k = 0; k < 2 && !rc; k++) {
+        struct pollfd pf = { .fd = socket(AF_INET, SOCK_DGRAM, 0), .events = POLLIN };
+        struct sockaddr_in d = { .sin_family = AF_INET, .sin_port = htons(7095) };
+        inet_pton(AF_INET, to[k], &d.sin_addr);
+        rc = 11 + k;
+        for (int i = 0; i < 20 && rc; i++) {
+            sendto(pf.fd, "vlan", 4, 0, (void *)&d, sizeof d);
+            if (poll(&pf, 1, 300) == 1 && recv(pf.fd, b, 4, 0) == 4 && !memcmp(b, "vlan", 4)) rc = 0;
+        }
+        close(pf.fd);
+    }
+    if (!rc && !prio_echo(ia, mac)) rc = 15;
+    /* A VLAN goes with the namespace it was moved to, and its id is free again soon. */
+    if (!rc) {
+        pid_t q = fork();
+        if (q == 0) { if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1) _exit(1); pause(); _exit(0); }
+        if (nl_newplain(s, "va0.30", ia, 30) || read(up[0], &ch, 1) != 1) rc = 16;
+        li.ifi_index = if_nametoindex("va0.30");
+        nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+        nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &q, 4);
+        if (!rc && (nl_do(s, &m) || if_nametoindex("va0.30") || !nl_newplain(s, "va0.30", ia, 30))) rc = 17;
+        kill(q, SIGKILL);
+        waitpid(q, NULL, 0);
+        int e = 1;
+        for (int i = 0; i < 15 && e && !rc; i++) { e = nl_newplain(s, "va0.30", ia, 30); if (e) usleep(100000); }
+        if (!rc && e) rc = 18;
+    }
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    /* The lower interface takes its VLANs along; the peer's end may be gone with its namespace already. */
+    struct ifinfomsg di;
+    memset(&di, 0, sizeof di);
+    di.ifi_index = ia;
+    nl_begin(&m, RTM_DELLINK, 0, &di, sizeof di);
+    nl_do(s, &m);
+    for (int i = 0; i < 50 && !rc && if_nametoindex("va0"); i++) usleep(100000);
+    if (!rc && (if_nametoindex("va0") || if_nametoindex("va0.10") || if_nametoindex("va0.20"))) rc = 13;
+    if (!rc && !if_nametoindex("du0")) rc = 14;
+    return rc;
+}
+static void vlan_tests(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(vlan_body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[80];
+    snprintf(msg, sizeof msg, "dummy and vlan links (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
 /* A tap whose program closes it goes, also while it is moved to another namespace. */
 static int tap_move_body(void) {
     if (unshare(CLONE_NEWNET) != 0) return 2;
@@ -1308,6 +1459,7 @@ int main(void) {
     counter_tests();
     neigh_tests();
     tap_move_tests();
+    vlan_tests();
     rtnl_write_tests();
     nl_opener();
     mcgone();
