@@ -13,7 +13,7 @@
 //! read(2) and write(2) of the node itself stay on the caller's stack (`vfs_server::block`): nothing else is below them.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use drivers::blkdev::{BlkErr, BlockDevice};
 use sched::ksync::{KMutex, KWaitQueue};
 use vfs_server::block::{self, LoopRef};
@@ -31,7 +31,9 @@ struct Queue { first: *mut Req, last: *mut Req, stop: bool }
 // SAFETY: the requests outlive their time in the queue (`LoopDisk::run` waits for them) and their buffers are kernel memory.
 unsafe impl Send for Queue {}
 
-struct Shared { q: spin::Mutex<Queue>, work: KWaitQueue, ended: KWaitQueue, at: LoopRef }
+struct Shared { q: spin::Mutex<Queue>, work: KWaitQueue, ended: KWaitQueue, at: LoopRef,
+    /// Bytes; `LOOP_SET_CAPACITY` changes it, the next mount brings the news.
+    size: AtomicU64 }
 
 impl Shared {
     fn push(&self, r: *mut Req) {
@@ -110,15 +112,14 @@ impl LoopDisk {
         Ok(())
     }
     fn rw(&self, op: Op, lba: u64, ptr: *mut u8, len: usize) -> Result<(), BlkErr> {
-        const KERNEL: usize = 0xffff_8000_0000_0000;
         if len == 0 || len % self.sh.at.lbs as usize != 0 { return Err(BlkErr::BadBuffer); }
-        if (ptr as usize) < KERNEL { self.bounced(op, lba, ptr, len) } else { self.run(op, lba, ptr, len) }
+        if (ptr as usize) < sched::uaccess::USER_END { self.bounced(op, lba, ptr, len) } else { self.run(op, lba, ptr, len) }
     }
 }
 
 impl BlockDevice for LoopDisk {
     fn sector_size(&self) -> u32 { self.sh.at.lbs }
-    fn capacity_sectors(&self) -> u64 { self.sh.at.size / self.sh.at.lbs as u64 }
+    fn capacity_sectors(&self) -> u64 { self.sh.size.load(Ordering::Relaxed) / self.sh.at.lbs as u64 }
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlkErr> { self.rw(Op::Read, lba, buf.as_mut_ptr(), buf.len()) }
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> { self.rw(Op::Write, lba, buf.as_ptr() as *mut u8, buf.len()) }
     fn try_write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlkErr> { Err(BlkErr::Io) } // the panic path cannot wait
@@ -136,38 +137,78 @@ impl Drop for LoopDisk {
     }
 }
 
-struct Disk { at: LoopRef, idx: usize }
+struct Disk { sh: Arc<Shared>, idx: usize }
 /// In the order they were made: a volume on a loop device is mounted before a file on it can be bound to the next one.
 static DISKS: KMutex<Vec<Disk>> = KMutex::new(Vec::new());
 /// `DISKS.len()`: nothing below costs more than reading it while no loop device is mounted.
 static COUNT: AtomicUsize = AtomicUsize::new(0);
-/// mount(2) calls under way: until they end, a disk without a mount may be theirs.
-static MOUNTING: AtomicU32 = AtomicU32::new(0);
+
+/// Who mounts from which disk right now, (task, registry index): the disk has no mount yet but is in use. A task killed in
+/// the middle of its mount(2) does not come back to let go of it; `task_gone` does that. Task 0: free.
+static CLAIMS: spin::Mutex<[(u32, usize); 32]> = spin::Mutex::new([(0, 0); 32]);
+/// How many there are: all that other mounts and every task's end look at.
+static CLAIMED: AtomicUsize = AtomicUsize::new(0);
+
+fn claim(idx: usize) -> bool {
+    if sched::current_pid() == 0 { return false; }
+    masked(|| {
+        let mut c = CLAIMS.lock();
+        let Some(e) = c.iter_mut().find(|e| e.0 == 0) else { return false };
+        *e = (sched::current_pid(), idx);
+        CLAIMED.fetch_add(1, Ordering::SeqCst);
+        true
+    })
+}
+/// Were there any of `pid`?
+fn unclaim(pid: u32) -> bool {
+    if CLAIMED.load(Ordering::SeqCst) == 0 { return false; }
+    masked(|| {
+        let mut n = 0;
+        for e in CLAIMS.lock().iter_mut().filter(|e| e.0 == pid) { e.0 = 0; n += 1; }
+        CLAIMED.fetch_sub(n, Ordering::SeqCst);
+        n != 0
+    })
+}
+fn claimed(idx: usize) -> bool { masked(|| CLAIMS.lock().iter().any(|e| e.0 != 0 && e.1 == idx)) }
+
+/// The end of a task that will not run again; must not sleep.
+pub(crate) fn task_gone(pid: u32) {
+    if unclaim(pid) { crate::fsdetach::request_reap(); }
+}
 
 /// Held during a mount(2) of a file system type; disks that got no mount go when it ends.
 pub(crate) struct Mounting;
-impl Mounting {
-    pub fn begin() -> Mounting { MOUNTING.fetch_add(1, Ordering::SeqCst); Mounting }
-}
 impl Drop for Mounting {
-    fn drop(&mut self) { MOUNTING.fetch_sub(1, Ordering::SeqCst); reap(); }
+    fn drop(&mut self) { unclaim(sched::current_pid()); reap(); }
 }
 
 /// Registry index of the disk for the node `/dev/<name>`, which is made if need be. None: `name` is no loop device. Only
-/// within [`Mounting`].
+/// within [`Mounting`], which ends the caller's claim on the disk.
 pub(crate) fn find(name: &str) -> Option<Result<usize, isize>> {
     if !name.starts_with("loop") { return None; }
+    crate::fsdetach::start_reaper();
+    // Not killed between taking the node and the claim.
+    sched::ksync::must_finish_begin();
+    let r = find_claimed(name);
+    sched::ksync::must_finish_end();
+    r
+}
+
+fn find_claimed(name: &str) -> Option<Result<usize, isize>> {
     let at = match block::loop_take(name.as_bytes())? { Ok(r) => r, Err(e) => return Some(Err(e)) };
     let mut l = DISKS.lock();
-    let r = match l.iter().find(|d| d.at == at) {
-        Some(d) => { let i = d.idx; Err(Ok(i)) }
+    let r = match l.iter().find(|d| d.sh.at.same_device(&at)) {
+        Some(d) => { d.sh.size.store(at.size, Ordering::Relaxed); Err(Ok(d.idx)) }
         None => make(name, at, &mut l).map_err(Err),
     };
+    // Under DISKS: `reap` sees the disk with the claim. Without one it goes when the caller's mount ends.
+    let held = match r { Ok(i) | Err(Ok(i)) => claim(i), Err(Err(_)) => true };
     drop(l);
-    match r {
-        Ok(i) => Some(Ok(i)),
-        Err(r) => { block::loop_put(at); Some(r) } // the disk that is there has its own
-    }
+    let r = match r {
+        Ok(i) => Ok(i),
+        Err(r) => { block::loop_put(at); r } // the disk that is there has its own
+    };
+    Some(if held { r } else { Err(-12) })
 }
 
 fn make(name: &str, at: LoopRef, l: &mut Vec<Disk>) -> Result<usize, isize> {
@@ -175,13 +216,14 @@ fn make(name: &str, at: LoopRef, l: &mut Vec<Disk>) -> Result<usize, isize> {
     let name = drivers::blkdev::intern_name(name).ok_or(-12isize)?;
     let sh = Arc::new(Shared {
         q: spin::Mutex::new(Queue { first: core::ptr::null_mut(), last: core::ptr::null_mut(), stop: false }),
-        work: KWaitQueue::new(), ended: KWaitQueue::new(), at,
+        work: KWaitQueue::new(), ended: KWaitQueue::new(), at, size: AtomicU64::new(at.size),
     });
     // From here on dropping it ends the worker.
     let disk = Arc::new(LoopDisk { sh: sh.clone(), name });
-    sched::kthread::spawn(name, move || worker(sh)).ok_or(-12isize)?;
+    let work = sh.clone();
+    sched::kthread::spawn(name, move || worker(work)).ok_or(-12isize)?;
     let idx = drivers::blkdev::register_stacked(disk).map_err(|_| -12isize)?;
-    l.push(Disk { at, idx });
+    l.push(Disk { sh, idx });
     COUNT.store(l.len(), Ordering::SeqCst);
     Ok(idx)
 }
@@ -189,17 +231,26 @@ fn make(name: &str, at: LoopRef, l: &mut Vec<Disk>) -> Result<usize, isize> {
 /// Let go of the disks no mount has any more. After an unmount, without locks; sleeps.
 pub(crate) fn reap() {
     while COUNT.load(Ordering::SeqCst) != 0 {
-        let gone = {
-            let mut l = DISKS.lock();
-            if MOUNTING.load(Ordering::SeqCst) != 0 { return; } // its end comes here again
-            let Some(i) = l.iter().position(|d| !f2fs_server::dev_mounted(d.idx) && !crate::fstype::dev_mounted(d.idx)) else { return };
-            let d = l.remove(i);
-            COUNT.store(l.len(), Ordering::SeqCst);
-            drivers::blkdev::remove_disk(d.idx);
-            d
-        };
-        block::loop_put(gone.at); // the last use may close the file, and with it more
+        // Not killed between taking the disk out and letting go of the node.
+        sched::ksync::must_finish_begin();
+        let more = reap_one();
+        sched::ksync::must_finish_end();
+        if !more { return; }
     }
+}
+
+fn reap_one() -> bool {
+    let gone = {
+        let mut l = DISKS.lock();
+        // The claim first: it ends after its mount is in the lists.
+        let Some(i) = l.iter().position(|d| !claimed(d.idx) && !f2fs_server::dev_mounted(d.idx) && !crate::fstype::dev_mounted(d.idx)) else { return false };
+        let d = l.remove(i);
+        COUNT.store(l.len(), Ordering::SeqCst);
+        drivers::blkdev::remove_disk(d.idx);
+        d
+    };
+    block::loop_put(gone.sh.at); // the last use may close the file, and with it more
+    true
 }
 
 /// Registry indices, the newest first.
@@ -211,6 +262,6 @@ pub(crate) fn newest_first() -> Vec<usize> {
 /// See `loop_f2fs_ok`; true for every disk that is no loop device.
 pub(crate) fn f2fs_ok(idx: usize) -> bool {
     if COUNT.load(Ordering::SeqCst) == 0 { return true; }
-    let at = DISKS.lock().iter().find(|d| d.idx == idx).map(|d| d.at);
+    let at = DISKS.lock().iter().find(|d| d.idx == idx).map(|d| d.sh.at);
     at.map_or(true, |at| block::loop_f2fs_ok(&at))
 }

@@ -11,6 +11,7 @@ extern "C" {
 }
 const MS_RDONLY: u64 = 1;
 const MNT_DETACH: i32 = 2;
+const SET_CAPACITY: u64 = 0x4C07;
 const EBUSY: i32 = 16;
 const ENXIO: i32 = 6;
 const EOPNOTSUPP: i32 = 95;
@@ -147,6 +148,37 @@ pub fn all(o: &mut Out, dir: &str) {
     let e = umnt(&outer, 0);
     let end = free_again(a);
     o.say(e == 0 && end == ENXIO, "loop mount", "unmount frees the device", format!("errno {e}, status {end}"));
+
+    // A second mount after the file grew uses the device as before it did.
+    let (g, fg) = attach(&img);
+    let src = format!("/dev/loop{g}");
+    let first = mnt(&src, &outer, "vfat");
+    let again = mnt(&src, &inner, "vfat");
+    if again == 0 { umnt(&inner, 0); }
+    let grown = std::fs::OpenOptions::new().append(true).open(&img).and_then(|mut f| std::io::Write::write_all(&mut f, &[0; 65536])).is_ok();
+    let cap = ctl(fg, SET_CAPACITY, 0);
+    let after = mnt(&src, &inner, "vfat");
+    if after == 0 { umnt(&inner, 0); }
+    o.say(first == 0 && grown && cap == 0 && after == again, "loop mount", "second mount of a grown device", format!("errno {first}, second {again}, LOOP_SET_CAPACITY {cap}, second again {after}"));
+    unsafe { close(fg); }
+    let e = umnt(&outer, 0);
+    let end = free_again(g);
+    o.say(e == 0 && end == ENXIO, "loop mount", "the grown device is freed", format!("errno {e}, status {end}"));
+
+    // Tasks killed in the middle of mount(2) keep nothing of the device.
+    let mut stuck = 0;
+    for i in 0..40u64 {
+        let (n, fd) = attach(&img);
+        let src = format!("/dev/loop{n}");
+        let pid = unsafe { fork() };
+        if pid == 0 { loop { if mnt(&src, &outer, "vfat") == 0 { umnt(&outer, 0); } } }
+        std::thread::sleep(std::time::Duration::from_micros(2000 + 370 * i));
+        let mut st = 0;
+        unsafe { kill(pid, 9); waitpid(pid, &mut st, 0); close(fd); }
+        umnt(&outer, 0); // it may have got that far
+        if free_again(n) != ENXIO { stuck += 1; }
+    }
+    o.say(stuck == 0, "loop mount", "killed mounts keep nothing", format!("{stuck} of 40 devices still in use"));
 
     // f2fs in a file on f2fs is refused; elsewhere this, which has only the magic number, is a broken volume.
     let mut bad = vec![0u8; 1 << 20];

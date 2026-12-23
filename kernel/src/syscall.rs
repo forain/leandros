@@ -11434,7 +11434,7 @@ fn do_mount(
     // Resolve the type in the registry; each type mounts itself.
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
-    let _loops = crate::loopdisk::Mounting::begin();
+    let _loops = crate::loopdisk::Mounting;
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
 }
 

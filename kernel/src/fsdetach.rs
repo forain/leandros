@@ -20,6 +20,12 @@ pub(crate) fn kick_reap() {
     }
 }
 
+/// The same, asked for by something else than a detached mount (a loop device whose mounter died).
+pub(crate) fn request_reap() {
+    REAP_PENDING.store(true, Ordering::Release);
+    REAP_WQ.wake_one();
+}
+
 fn reaper() -> ! {
     extern "C" {
         fn arch_interrupt_save() -> usize;

@@ -1417,9 +1417,9 @@ impl Serve {
             if let Some(fh) = fh { return match self.fs.read_file(Ino(ino), fh, off, dst, len, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize }; }
         }
         let direct = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
-        if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
+        if direct && crate::dio::is_user(dst as usize) { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
         #[cfg(feature = "kstore")]
-        if direct && (dst as usize) < 0xffff_8000_0000_0000 && self.pcread && len > 0
+        if direct && crate::dio::is_user(dst as usize) && self.pcread && len > 0
             && !(self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino)) {
             return self.pc_read_direct(ino, off, dst, len);
         }
@@ -1512,8 +1512,8 @@ impl Serve {
             Some(f) => (f.ino, f.dir, f.pos, f.fh, f.flags & 0o40000 != 0), None => return er(EBADF),
         };
         if dir { return er(EISDIR); }
-        if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-        let r = if self.pcread && direct && cfg!(feature = "kstore") && (buf as usize) < 0xffff_8000_0000_0000 && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
+        let r = if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
         if r < 0 { return reply(r as i64); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = pos + r as u64; }
         reply(r as i64)

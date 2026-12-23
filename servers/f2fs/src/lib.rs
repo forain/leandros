@@ -3783,9 +3783,10 @@ fn dio_sync_cache(port: u32, ino: u32) -> bool {
     fsimpl::fm_writeback_key(port, key)
 }
 
-/// True for a kernel-half address (both architectures use the upper canonical half for the kernel).
+/// True for an address that is no user address. The kernel's half starts lower on aarch64 than on x86_64 (its direct map
+/// can be at 0xffff_0000_0000_0000).
 #[inline]
-fn is_kernel_addr(a: usize) -> bool { a >= 0xffff_8000_0000_0000 }
+fn is_kernel_addr(a: usize) -> bool { a >= sched::uaccess::USER_END }
 
 /// O_DIRECT read of `len` bytes at `pos` into `dst`.
 fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {

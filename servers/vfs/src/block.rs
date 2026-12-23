@@ -878,8 +878,13 @@ fn loop_gen(n: u8) -> u32 { LOOPS.lock()[n as usize].gen }
 
 /// A bound loop device, or a partition of one, that a mount uses. It counts like an open descriptor of the node: LOOP_CLR_FD
 /// then waits for the last close, LOOP_CTL_REMOVE and a new partition table are EBUSY.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct LoopRef { dev: u16, seq: u32, n: u8, bind: u32, start: u64, pub size: u64, pub lbs: u32, pub ro: bool }
+
+impl LoopRef {
+    /// The same node with the same file: size and block size may have changed in between (LOOP_SET_CAPACITY).
+    pub fn same_device(&self, o: &LoopRef) -> bool { (self.dev, self.seq, self.bind, self.start) == (o.dev, o.seq, o.bind, o.start) }
+}
 
 /// Take the loop device node `name` for a mount. None: no loop device; EINVAL: no file is bound to it, or an empty one.
 pub fn loop_take(name: &[u8]) -> Option<Result<LoopRef, isize>> {
