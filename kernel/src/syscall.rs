@@ -3155,6 +3155,10 @@ const MMAP_SLOW_NS: u64 = 500_000_000;
 /// File mappings at least this long are reported as `[MMAP-BIG]`.
 const MMAP_BIG_LEN: usize = 4 << 20;
 
+/// `mm.tmplazy=1`: private maps of tmpfs files are copy-on-write aliases of the file, faulted in on demand. Off: they are
+/// copied whole at mmap time (up to 256 MiB; larger ones are always aliases).
+pub static TMP_PRIVATE_LAZY: AtomicBool = AtomicBool::new(false);
+
 /// Largest single VFS read the eager file-mmap copy issues before opening an
 /// interrupt window (see the copy loop in `sys_mmap_inner`). 512 KiB is a few
 /// ms of f2fs/virtio-blk on KVM and well under a tick-watchdog period on TCG.
@@ -3688,38 +3692,45 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // private pages, and it needs no contiguous copy block. The VMA is a CoW
     // region (map_private_vmo_frames): a store, also after mprotect(PROT_WRITE)
     // or from a PROT_WRITE map, copies the page and never reaches the file.
-    let tmp_private_big_ro = flags & MAP_SHARED == 0 && eager_too_big
-        && off % mm::buddy::PAGE_SIZE == 0 && len <= ANON_MAP_MAX_BYTES;
-    if flags & MAP_SHARED != 0 || tmp_private_big_ro {
+    let tmp_private = flags & MAP_SHARED == 0 && off % mm::buddy::PAGE_SIZE == 0 && len <= ANON_MAP_MAX_BYTES;
+    let tmp_private_big_ro = tmp_private && eager_too_big;
+    // `mm.tmplazy=1`: a private map of any size is such an alias, and its pages are found on first touch: nothing is copied
+    // here, later write(2)s show in the pages it has not stored to, and past EOF it is SIGBUS.
+    let tmp_private_lazy = tmp_private && TMP_PRIVATE_LAZY.load(Ordering::Relaxed);
+    // Lazy (lane mmapB): the VMA only names the object; pages are found on first touch outside the tmpfs locks, so a
+    // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs.
+    let shared = flags & MAP_SHARED != 0;
+    let lazy_vmo = match kind {
+        Some(vfs::VnodeKind::TmpFile { idx, .. }) if (shared && len <= ANON_MAP_MAX_BYTES) || tmp_private_lazy => vfs::tmp_lazy_prepare(idx, off, len, !shared),
+        _ => None,
+    };
+    if let Some(vmo_id) = lazy_vmo {
+        tr.kind = 3;
+        if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
+        let placed = with_current_address_space_mut(|as_| {
+            let at = if flags & MAP_FIXED != 0 {
+                as_.unmap_range(virt, len);
+                virt
+            } else {
+                match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
+            };
+            let ok = if shared { as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64) }
+                     else { as_.map_private_vmo_lazy(at, len, page_flags, vmo_id, off as u64) };
+            Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
+        });
+        return match placed {
+            Some(Some((true, at))) => at as isize,
+            Some(Some((false, _))) => enomem_map_site("mmap/vmo-lazy"),
+            _ => enomem_site("mmap/vmo-lazy/no-room"),
+        };
+    }
+    if shared || tmp_private_big_ro {
         if let Some(vfs::VnodeKind::TmpFile { idx, .. }) = kind {
             // MAP_SHARED aliases the VMO frames with no copy, so the eager
             // ceiling does not apply (only the address-space cap does).
             if len > ANON_MAP_MAX_BYTES { return -22; }
             tr.kind = 3;
-            // Lazy MAP_SHARED (lane mmapB): the VMA only names the object;
-            // pages are found on first touch outside the tmpfs locks, so a
-            // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs.
-            // Dmabuf/borrowed objects and ranges past EOF keep the eager path.
-            if flags & MAP_SHARED != 0 {
-                if let Some(vmo_id) = vfs::tmp_lazy_prepare(idx, off, len) {
-                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
-                    let placed = with_current_address_space_mut(|as_| {
-                        let at = if flags & MAP_FIXED != 0 {
-                            as_.unmap_range(virt, len);
-                            virt
-                        } else {
-                            match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-                        };
-                        let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
-                        Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
-                    });
-                    return match placed {
-                        Some(Some((true, at))) => at as isize,
-                        Some(Some((false, _))) => enomem_map_site("mmap/shared-vmo-lazy"),
-                        _ => enomem_site("mmap/shared-vmo-lazy/no-room"),
-                    };
-                }
-            }
+            // Left here: dmabuf/borrowed objects and shared ranges past EOF.
             let ta = monotonic_ns();
             let acquired = vfs::vmo_acquire_frames(idx, off, len);
             tr.io_ns += monotonic_ns().wrapping_sub(ta);

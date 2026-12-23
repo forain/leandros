@@ -170,6 +170,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
+| `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand (SIGBUS past EOF) instead of a copy made at mmap time | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `pci.scan=` | (auto) | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |

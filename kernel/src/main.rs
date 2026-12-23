@@ -1936,6 +1936,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
+    syscall::TMP_PRIVATE_LAZY.store(cmdline_knob("mm.tmplazy").map_or(false, |v| v != "0"), core::sync::atomic::Ordering::Relaxed);
     let faadapt = cmdline_knob("mm.faadapt").map_or(false, |v| v != "0");
     mm::vmm::set_fault_adapt(faadapt);
     mm::vmm::set_fault_run(cmdline_knob("mm.farun").map_or(false, |v| v != "0"));

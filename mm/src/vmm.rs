@@ -3199,7 +3199,7 @@ impl AddressSpace {
         true
     }
 
-    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs:
+    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs and `mmap` (`mm.tmplazy=1`):
     /// the VMA names the object and its pages are found by the fault path, mapped read-only; the first
     /// store (after an `mprotect`) takes the ordinary CoW promotion and never reaches the file.
     pub fn map_private_vmo_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, vmo: u64, off: u64) -> bool {
@@ -3382,10 +3382,11 @@ impl AddressSpace {
     /// backing bytes start in `[from, to)`: the object lost them (truncate,
     /// hole punch). The next touch of such a page faults again, and past end
     /// of file that is SIGBUS, as on Linux (whose truncate unmaps private
-    /// copy-on-write copies too). Returns the number of pages dropped.
+    /// copy-on-write copies too; a hole punch, a range with an end, leaves
+    /// those). Returns the number of pages dropped.
     pub fn zap_backing(&mut self, file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
         if (file_cap == 0 && vmo == 0) || from >= to { return 0; }
-        self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), false)
+        self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), to != u64::MAX)
     }
 
     /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key` (the file's
@@ -3438,8 +3439,6 @@ impl AddressSpace {
                     if off >= to || (idx * PAGE_SIZE) as u64 >= extent { more = false; break; }
                     next = idx + 1;
                     if off < from { continue; }
-                    // Linux keeps a private page the mapper already CoW'd.
-                    if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
                     if off < cow_from && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
                     let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
                     unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
@@ -4406,7 +4405,7 @@ impl VmaRegion {
     fn written_applies(&self, idx: usize) -> bool {
         if self.tracks_cow_vmo() {
             // A private alias of a tmpfs object: `written` marks the
-            // pages the mapper CoW'd, which a truncate must leave alone.
+            // pages the mapper CoW'd, which a hole punch leaves alone.
             idx < self.pages()
         } else { self.tracks_written() && idx < self.file_pages() }
     }
