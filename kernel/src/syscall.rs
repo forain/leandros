@@ -5445,7 +5445,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
 /// fdatasync is still treated like fsync: the checkpoint is all-or-nothing,
 /// so collapsing them is conservative, never wrong.
 fn sys_fsync(fd: usize, kind: u64) -> isize {
-    on_file(fd, |pid, file| {
+    on_open_file(fd, |pid, file| {
         let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
         let mut r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
         // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
@@ -9163,6 +9163,11 @@ fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
 /// something else while it waited (`vfs::fd_moved`): begin again. Never returned to user space.
 const FD_MOVED: isize = -1012;
 
+/// [`on_file`] for a call that Linux refuses on an O_PATH descriptor (EBADF); its *at form with AT_EMPTY_PATH and the path
+/// /proc/self/fd/N are not refused.
+fn on_open_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
+    on_file(fd, |pid, file| if file.path_only() { -9 } else { f(pid, file) })
+}
 /// A call on the file `fd` names now: `f` works on that file to its end, also when another thread closes the number
 /// meanwhile and it (or the file's place in a server's table) goes to something else.
 fn on_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
@@ -14165,10 +14170,12 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     r
 }
 
-fn sys_fchmod(fd: usize, mode: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]);
-    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
+fn sys_fchmod(fd: usize, mode: usize) -> isize { on_open_file(fd, |pid, file| fchmod_on(pid, fd, file, mode)) }
+fn fchmod_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize) -> isize {
+    vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]), pid, file))
 }
+/// chmod of the file that `fd` names, also when it is an O_PATH descriptor.
+fn chmod_named(fd: usize, mode: usize) -> isize { on_file(fd, |pid, file| fchmod_on(pid, fd, file, mode)) }
 
 /// fchmodat2(dirfd, path, mode, flags): fchmodat with the flags argument the
 /// original syscall never had. musl tries it first for any flagged fchmodat
@@ -14180,7 +14187,7 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
     if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let empty = path_ptr == 0
             || (copy_user_path(path_ptr).map_or(false, |p| p.is_empty()));
-        if empty { return sys_fchmod(dirfd, mode); }
+        if empty { return chmod_named(dirfd, mode); }
     }
     sys_fchmodat(dirfd, path_ptr, mode, flags & AT_SYMLINK_NOFOLLOW)
 }
@@ -14189,7 +14196,7 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isi
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
         if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())) {
-            return sys_fchmod(h, mode);
+            return chmod_named(h, mode);
         }
         if let Some(fd) = proc_own_anon_fd(path.ns_bytes()) {
             let mut kb = [0u64; STAT_SIZE.div_ceil(8)];
@@ -14247,6 +14254,7 @@ fn sys_setxattr(
     is_fd: bool,
     nofollow: bool,
 ) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     if size > xattr::XATTR_SIZE_MAX { return -7; } // E2BIG
 
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
@@ -14286,6 +14294,7 @@ fn sys_getxattr(
     is_fd: bool,
     nofollow: bool,
 ) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
 
     // Filled with the xattr/mount locks held: bounced, copied out below.
@@ -14316,6 +14325,7 @@ fn sys_getxattr(
 /// NUL-joined names or -errno. `size == 0` is a length query, same as
 /// getxattr above.
 fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow: bool) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     let size = size.min(xattr::XATTR_SIZE_MAX);
     if size > 0 && !validate_user_buf(list, size) { return -14; } // EFAULT
     let mut klist: Vec<u8> = Vec::new();
@@ -14341,6 +14351,7 @@ fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow:
 
 /// removexattr(path, name) / lremovexattr / fremovexattr → 0 or -errno.
 fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
 
     let pid = current_pid();
@@ -14362,13 +14373,15 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
 
 fn sys_fchown(fd: usize, uid: usize, gid: usize) -> isize {
     let (uid, gid) = match chown_kids(uid, gid) { Some(v) => v, None => return -22 }; // EINVAL: unmapped in the caller's userns
-    fchown_kids(fd, uid, gid)
+    on_open_file(fd, |pid, file| fchown_on(pid, fd, file, uid, gid))
+}
+fn fchown_on(pid: u32, fd: usize, file: &vfs::FileRef, uid: usize, gid: usize) -> isize {
+    vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]), pid, file))
 }
 
-/// fchown with ids already translated by `chown_kids`.
+/// chown of the file that `fd` names, also when it is an O_PATH descriptor, with ids already translated by `chown_kids`.
 fn fchown_kids(fd: usize, uid: usize, gid: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]);
-    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
+    on_file(fd, |pid, file| fchown_on(pid, fd, file, uid, gid))
 }
 
 /// chown family ids are taken in the caller's namespace view; an id with no
@@ -14495,7 +14508,8 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         // futimens(fd, times): Linux accepts a NULL path here (glibc/musl
         // both use it) and acts on the descriptor.
         if dirfd == AT_FDCWD { return -14; } // EFAULT, as Linux
-        return utimens_send(vfs::VFS_FUTIMENS, dirfd as u64, at, mt);
+        // (Not on an O_PATH descriptor.)
+        return on_open_file(dirfd, |_, _| utimens_send(vfs::VFS_FUTIMENS, dirfd as u64, at, mt));
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
@@ -14539,6 +14553,7 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
 
 fn sys_flock(fd: usize, op: usize) -> isize {
     let pid = current_pid();
+    if vfs::fd_ref(pid, fd).path_only() { return -9; } // EBADF
     let msg = make_vfs_msg(vfs::VFS_FLOCK, &[fd as u64, op as u64]);
     vfs_reply_val(&vfs::handle(&msg, pid))
 }

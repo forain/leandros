@@ -1968,6 +1968,8 @@ impl FileRef {
     /// Its open flags then.
     #[inline]
     pub fn open_flags(&self) -> u32 { self.e.map_or(0, |e| e.flags) }
+    /// Opened with O_PATH: the descriptor only names the file.
+    pub fn path_only(&self) -> bool { self.open_flags() & O_PATH != 0 }
     /// It is a file (of a mounted volume, tmpfs, the initrd, a sysfs block node): the kinds that get a reference.
     #[inline]
     pub fn is_file(&self) -> bool { self.e.map_or(false, |e| is_file(&e.kind)) }
