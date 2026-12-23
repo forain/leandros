@@ -45,7 +45,7 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
     let mut add: Vec<(usize, Endpoint)> = Vec::new();
     for e in &eps {
         let dci = dci_of(e.addr);
-        if hc.lock().ep_mut(f.slot, dci).is_some() { continue; }
+        if hc.lock().ep_of(f.slot, f.serial, dci).is_some() { continue; }
         let (intr, inp) = (e.attr & 3 == 3, e.addr & 0x80 != 0);
         let ty = match (intr, inp) {
             (false, true) => EP_TYPE_BULK_IN, (false, false) => EP_TYPE_BULK_OUT,
@@ -59,9 +59,9 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
         if intr { ep.esit = mps as u32 * (burst as u32 + 1); }
         add.push((dci, ep));
     }
-    configure_eps(hc, f.slot, add)?;
+    configure_eps(hc, f.slot, f.serial, add)?;
     if set_alt || alt != 0 {
-        control(hc, f.slot, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+        control_on(hc, f.slot, f.serial, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
     }
     Ok(())
@@ -70,21 +70,21 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
 /// Whether endpoint `ep` has a transfer ring. Never true for endpoint 0,
 /// which has only control transfers.
 pub fn configured(f: &UsbFunction, ep: u8) -> bool {
-    dci_of(ep) >= 2 && f.check().is_ok() && f.hc.lock().ep_mut(f.slot, dci_of(ep)).is_some()
+    dci_of(ep) >= 2 && f.check().is_ok() && f.hc.lock().ep_of(f.slot, f.serial, dci_of(ep)).is_some()
 }
 
 /// One synchronous transfer (IN when bit 7 of `ep` is set). Ok(bytes). A short packet ends it.
 pub fn xfer(f: &UsbFunction, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
     let dci = dci_of(ep);
     if dci < 2 || f.check().is_err() { return Err(UsbErr::Disconnected); }
-    if ep & 0x80 != 0 { bulk(&f.hc, f.slot, dci, None, Some(buf), timeout_ms) }
-    else { bulk(&f.hc, f.slot, dci, Some(&*buf), None, timeout_ms) }
+    if ep & 0x80 != 0 { bulk(&f.hc, f.slot, f.serial, dci, None, Some(buf), timeout_ms) }
+    else { bulk(&f.hc, f.slot, f.serial, dci, Some(&*buf), None, timeout_ms) }
 }
 
 /// Reset the endpoint on the host side and CLEAR_FEATURE(ENDPOINT_HALT) on the device.
 pub fn clear_halt(f: &UsbFunction, ep: u8) -> Result<(), UsbErr> {
     f.check().map_err(|_| UsbErr::Disconnected)?;
-    if dci_of(ep) >= 2 { reset_ep_toggle(&f.hc, f.slot, dci_of(ep))?; }
-    control(&f.hc, f.slot, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
+    if dci_of(ep) >= 2 { reset_ep_toggle(&f.hc, f.slot, f.serial, dci_of(ep))?; }
+    control_on(&f.hc, f.slot, f.serial, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
     Ok(())
 }

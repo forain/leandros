@@ -22,6 +22,18 @@ impl HeldSlots {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bind { Probing, LeftInProbe, Bound, Detached }
 
+/// What the unload of the driver's module does with a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unload {
+    /// Run `detach` and give the function back: its device is there.
+    Detach,
+    /// Run `detach`; the device left.
+    DetachLeft,
+    /// Another thread is between two steps (the end of a probe, or a
+    /// `detach` that is done or gets parked): look again.
+    Wait,
+}
+
 impl Bind {
     /// The device left. True: the caller runs `detach` now. False: the probe
     /// is still at work and does it afterwards, or it was done already.
@@ -39,5 +51,16 @@ impl Bind {
         let left = *self == Bind::LeftInProbe || !connected;
         *self = if left { Bind::Detached } else { Bind::Bound };
         left
+    }
+
+    /// The module is being unloaded and none of its probes and detaches runs
+    /// or can start. `parked`: the device left, but the module refused the
+    /// `detach` because its unload had begun.
+    pub fn unload(&mut self, parked: bool) -> Unload {
+        match *self {
+            Bind::Bound => { *self = Bind::Detached; Unload::Detach }
+            Bind::Detached if parked => Unload::DetachLeft,
+            _ => Unload::Wait,
+        }
     }
 }
