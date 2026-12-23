@@ -659,7 +659,7 @@ SUITES = {
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
-                "/bin/oomtest failsites", "/bin/oomtest sigorder",
+                "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq",
                 "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
@@ -1035,11 +1035,13 @@ SUITES = {
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "oomknofail": ["/bin/oomtest knofail"],  # lane nofailmm: the nofail scope: pool used / empty / refill fails / atomic context, and the same probes with scopes off must fail (kmem.failinj=1, set below)
+    "procseq": ["/bin/oomtest procseq"],  # lane procbuf: /proc files made in page-sized pieces: same text for any read size, long tables whole, ENOMEM not panic (kmem.failinj=1, set below); also in regress
+    "procbench": ["/bin/oomtest procbench"],  # lane procbuf A/B microbench: ns per read of stat, maps, smaps; timing only (perfhost.sh)
     "openbench": ["/bin/oomtest openbench"],  # lane xfsnofail A/B microbench: open+close, fstat, stat from 1 process and from one per CPU; timing only (perfhost.sh)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
-    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites"],  # mm fault injection (mm.failinj=1, set below)
+    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
@@ -2267,7 +2269,7 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs

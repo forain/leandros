@@ -342,3 +342,18 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   accepted as noise. `procfs.piddirs=0` still selects the legacy path. The claim is syntactic, so dead pids are covered by the proctest
   `dead_pid` case: stat/open of `/proc/<reaped pid>`, `/proc/<pid>/status`, `/proc/self/task/<dead tid>` give ENOENT and the pid is absent
   from the `/proc` listing, identical in both modes.
+
+## No large kernel blocks (lane procbuf)
+* `maps`, `smaps`, `environ` are `Kind::Seq` (`servers/vfs/src/procmem.rs`): made about one page at a time while they are read.
+  `maps`/`smaps` go on at the next address, so entries are in order and never overlap, and a mapping that is there the whole
+  time is listed once, also while others come and go. The VMA table is not sorted, so one scan of it gives the order of the next
+  512 mappings (2048 from the second piece on when there are more). That list stays with the handle and is searched by address as
+  long as `AddressSpace::shape` is equal, a counter that moves whenever a mapping appears, goes, moves or is resized; the figures
+  of a mapping are read when its line is made. No lock is held while text is formatted or copied out.
+* `mounts`, `mountinfo`: `Kind::Pages`, a snapshot per open file in pieces; nothing is cut at 8 KiB any more.
+* The generators still behind the VFS intercepts write into `Text` and are copied piece by piece into the snapshot file. A
+  failed allocation is ENOMEM at `open`. `/proc/<pid>/cmdline` is no longer cut at 64 KiB.
+* `/proc/net/*`: the text is in pieces; the list of sockets is still one block (taken under the socket table lock), ENOMEM when
+  it cannot be had.
+* Fixed-size buffers up to 32 KiB stay (sysfs attributes, `vtstat`, `cpufreq`): the allocator retries those.
+* Test: `oomtest procseq` (suite `procseq`, also in `regress`); timing: `oomtest procbench`.

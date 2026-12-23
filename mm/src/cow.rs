@@ -181,12 +181,14 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             if src.regions[r].is_some() { if w != r { src.regions.swap(w, r); } w += 1; }
         }
         src.regions.truncate(w);
+        src.note_shape(); // slots moved
         // (no shrink_to_fit: a shrinking realloc can allocate and must not panic)
         c.dst.regions.truncate(w);
         c.dst.regions.resize(w, None);
     }
     if src.regions.len() != c.dst.regions.len() { return Err(CloneErr::Shape); }
     c.steps += 1;
+    c.dst.note_shape(); // this step fills slots of the child
     let src_root = src.root();
     let new_page_table_root = c.new_root;
     let mut spent = 0usize;

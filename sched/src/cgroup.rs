@@ -438,15 +438,32 @@ pub fn subtree_tgids(cg: CgId) -> Vec<u32> {
     v
 }
 /// Tgids directly in `cg` (the content of its `cgroup.procs`).
-pub fn direct_tgids(cg: CgId) -> Vec<u32> {
-    let rq = crate::RUN_QUEUE.lock();
-    let mut v: Vec<u32> = Vec::new();
-    for i in rq.live_slots() {
-        if let Some(t) = rq.get(i) { if t.cgroup == cg { v.push(t.tgid); } }
+/// The lowest ids above `after`, sorted, as many as `out` takes; 0 = no more. No memory is needed under the task table lock,
+/// and a list that changes between calls still gives every process that stays in the cgroup once.
+pub fn next_tgids(cg: CgId, after: u32, out: &mut [u32]) -> usize {
+    let (mut n, mut cut) = (0usize, u32::MAX);
+    {
+        let rq = crate::RUN_QUEUE.lock();
+        for i in rq.live_slots() {
+            let Some(t) = rq.get(i) else { continue };
+            if t.cgroup != cg || t.tgid <= after || t.tgid >= cut { continue; }
+            if n > 0 && out[n - 1] == t.tgid { continue; } // threads of one process often follow each other
+            if n == out.len() {
+                n = sort_dedup(out);
+                if n > out.len() / 2 { n = out.len() / 2; cut = out[n]; if t.tgid >= cut { continue; } }
+            }
+            out[n] = t.tgid;
+            n += 1;
+        }
     }
+    sort_dedup(&mut out[..n])
+}
+/// Sort `v` and move its distinct values to the front; their number.
+fn sort_dedup(v: &mut [u32]) -> usize {
     v.sort_unstable();
-    v.dedup();
-    v
+    let mut n = 0;
+    for i in 0..v.len() { if n == 0 || v[n - 1] != v[i] { v[n] = v[i]; n += 1; } }
+    n
 }
 
 // ── pids / cpu accessors for cgroupfs ────────────────────────────────────────

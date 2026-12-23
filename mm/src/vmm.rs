@@ -714,6 +714,10 @@ pub struct AddressSpace {
     /// Bumped on every release of `busy`; a chunked operation compares it
     /// across its own unlock/relock to detect a foreign holder in between.
     pub lock_epoch: core::sync::atomic::AtomicU64,
+    /// Changes whenever a VMA appears, goes, moves, is resized or changes its slot in `regions` (not when only its pages or its
+    /// protection change). Different address spaces never have the same value, so a list of slots taken earlier
+    /// ([`VmaAhead`]) is exact as long as this is equal.
+    shape: u64,
     /// One past the top of the main thread's stack VMA (0 = unknown), so
     /// `/proc/<pid>/status` can report `VmStk` and keep the stack out of
     /// `VmData`, as Linux's VM_STACK does. Set by whoever maps the stack.
@@ -745,6 +749,9 @@ pub struct AddressSpace {
     /// clone); read only by the teardown ring (`/proc/leandros_asfree`).
     pub owner_tgid: AtomicUsize,
 }
+
+/// First `shape` of the next address space.
+static SHAPE_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Entries of the address-space teardown ring.
 pub const ASFREE_RING: usize = 256;
@@ -953,6 +960,7 @@ impl AddressSpace {
             contents_released: false,
             nocache_miss: false,
             lock_epoch: core::sync::atomic::AtomicU64::new(0),
+            shape: SHAPE_NEXT.fetch_add(1 << 32, Ordering::Relaxed),
             stack_top: 0,
             hiwater_rss: 0,
             hiwater_vm: 0,
@@ -2467,6 +2475,7 @@ impl AddressSpace {
     /// the table would exceed `MAX_MAP_COUNT` entries or the heap cannot grow
     /// it; holes are always reused first so `regions.len()` bounds the count.
     fn alloc_vma_slot(&mut self) -> Option<usize> {
+        self.shape += 1;
         if let Some(i) = self.regions.iter().position(|r| r.is_none()) { return Some(i); }
         if self.regions.len() >= max_map_count() { return None; }
         self.regions.try_reserve(1).ok()?;
@@ -2587,6 +2596,7 @@ impl AddressSpace {
 
             // Left half: ends at boundary, keeps its file offset but its file
             // extent is clipped to what precedes the boundary.
+            self.shape += 1;
             r.end = boundary;
             r.lazy_count = r.lazy_pages.count_present();
             let right_off = r.file_off + split_bytes;
@@ -2711,6 +2721,7 @@ impl AddressSpace {
             }
             vmo_release(region.vmo);
             *slot = None;
+            self.shape += 1;
         }
 
         // Only a PTE that was present can be cached in a TLB (an absent
@@ -3047,6 +3058,7 @@ impl AddressSpace {
                 && p.map_flags == c.map_flags && c.lazy_count == 0 && !stack && !heap)
         };
         if !ok { return false; }
+        self.shape += 1;
         self.regions[pi].as_mut().unwrap().end = c_end;
         self.regions[ci] = None;
         true
@@ -3165,6 +3177,7 @@ impl AddressSpace {
         let r = self.regions[idx].as_mut().unwrap();
         if !r.try_make_lazy() { return -12; }
         let old_pages = r.pages();
+        self.shape += 1;
         r.end = new_end;
         r.extend_tail(pt, old_pages, tail);
         addr as isize
@@ -3214,6 +3227,7 @@ impl AddressSpace {
         };
         notify_range_invalidate(self.page_table_root, addr, old_len);
         let pt = self.page_table_root;
+        self.shape += 1;
         let mut r = self.regions[idx].take().unwrap();
         let old_pages = r.pages();
 
@@ -3907,7 +3921,7 @@ impl AddressSpace {
             && r.lazy && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0 && r.shm.is_none() && r.file_cap == 0
             && r.prot == PROT_READ | PROT_WRITE).unwrap_or(false));
         match tail {
-            Some(i) => self.regions[i].as_mut().unwrap().end = new_end,
+            Some(i) => { self.shape += 1; self.regions[i].as_mut().unwrap().end = new_end }
             None => {
                 let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
                 if !self.map_lazy(old_brk, new_end - old_brk, flags, false) {
@@ -4426,44 +4440,84 @@ impl AddressSpace {
         c
     }
 
-    /// Per-VMA figures for `/proc/<pid>/smaps`, in address order, in one go.
-    pub fn vma_census(&self, emit: &mut dyn FnMut(&VmaStat)) {
-        let mut cur = CensusCursor::default();
-        while !self.vma_census_from(&mut cur, usize::MAX, true, emit) {}
+    /// The table changed its shape (see `shape`).
+    pub(crate) fn note_shape(&mut self) { self.shape += 1; }
+
+    /// Fill `a` with the lowest VMAs that end above `from`, in address order. One scan of the unsorted table, no memory.
+    fn vmas_ahead(&self, from: usize, a: &mut VmaAhead) {
+        let cap = a.buf.len();
+        // `cut`: entries from here on are for a later scan. `max`: the highest entry kept (tables are often nearly in order: then
+        // everything after a full buffer is simply above it).
+        let (mut n, mut cut, mut max) = (0usize, u64::MAX, 0u64);
+        for (i, r) in self.regions.iter().enumerate() {
+            let Some(r) = r else { continue };
+            if r.end <= from { continue; }
+            let e = VmaAhead::entry(r.start, i);
+            if e >= cut { continue; }
+            if n == cap {
+                if e > max { cut = e; continue; }
+                // Keep the lower half.
+                let k = cap / 2;
+                a.buf.select_nth_unstable(k);
+                (n, cut) = (k, a.buf[k]);
+                max = a.buf[..k].iter().copied().max().unwrap_or(0);
+                if e >= cut { continue; }
+            }
+            a.buf[n] = e;
+            max = max.max(e);
+            n += 1;
+        }
+        a.buf[..n].sort_unstable();
+        (a.n, a.at, a.more, a.from, a.shape) = (n, 0, cut != u64::MAX, from, self.shape);
     }
 
-    /// Resumable census. Visits at most about `budget_pages` resident frames
+    /// Put `a` on the first VMA that ends above `from`, with a scan only when what it holds is not (or no longer) about that.
+    fn seek_ahead(&self, from: usize, a: &mut VmaAhead) {
+        if a.shape != self.shape || from < a.from { self.vmas_ahead(from, a); return; }
+        let first = VmaAhead::entry(from, 0);
+        a.at = a.buf[..a.n].partition_point(|&e| e < first);
+        // The one below may reach over `from`.
+        if a.at > 0 && self.regions[VmaAhead::slot(a.buf[a.at - 1])].as_ref().is_some_and(|r| r.end > from) { a.at -= 1; }
+    }
+
+    /// Resumable census, in address order from `cur.next_start` on. `emit` answers whether to go on after this VMA. Visits at most about `budget_pages` resident frames
     /// (the owner count is what `Pss` and `Shared_*` are made of), then
-    /// returns `false` with `cur` saying where to continue; `true` = done.
+    /// returns `false` with `cur` saying where to continue; `true` = no VMA is left.
     /// `pages == false` (`/proc/<pid>/maps`) skips all per-page counting. The
-    /// snapshot is not atomic across calls: if the VMA at the cursor changed
-    /// between calls it is skipped.
-    pub fn vma_census_from(&self, cur: &mut CensusCursor, budget_pages: usize, pages: bool,
-                           emit: &mut dyn FnMut(&VmaStat)) -> bool {
-        // Large with many VMAs (64 KiB at 4096): without memory the census ends with `cur.oom` set.
-        let mut order: Vec<(usize, usize)> = Vec::new();
-        if order.try_reserve_exact(self.regions.iter().filter(|r| r.is_some()).count()).is_err() { cur.oom = true; return true; }
-        order.extend(self.regions.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (r.start, i))));
-        order.sort_unstable();
+    /// snapshot is not atomic across calls, as on Linux: the walk continues at the next address, so a VMA that is there
+    /// the whole time is reported once, in order. `ahead` only saves scans: it is used as long as the table has the same shape.
+    pub fn vma_census_from(&self, cur: &mut CensusCursor, ahead: &mut VmaAhead, budget_pages: usize, pages: bool,
+                           emit: &mut dyn FnMut(&VmaStat) -> bool) -> bool {
         let mut spent = 0usize;
-        for (start, i) in order {
-            if start < cur.next_start { continue; }
-            let r = match self.regions[i].as_ref() { Some(r) => r, None => continue };
+        self.seek_ahead(cur.next_start, ahead);
+        loop {
+            if ahead.at == ahead.n {
+                if !ahead.more { return true; }
+                self.vmas_ahead(cur.next_start, ahead);
+                if ahead.n == 0 { return true; }
+            }
+            // The table cannot change in here (`busy` is held), so the slot has what the scan saw.
+            let Some(r) = self.regions[VmaAhead::slot(ahead.buf[ahead.at])].as_ref() else { ahead.at += 1; continue };
             let mut resumed = None;
-            if cur.page > 0 {
+            if cur.counted > 0 {
                 match cur.partial.take() {
-                    Some(p) if p.start == r.start && p.end == r.end => resumed = Some(p),
-                    _ => { cur.page = 0; cur.next_start = start + 1; continue; }
+                    Some(p) if p.start == r.start.max(cur.next_start) && p.end == r.end => resumed = Some(p),
+                    // Resized or replaced while its pages were counted: report what was seen of it (starting it again could go on for ever).
+                    Some(p) => { cur.counted = 0; cur.next_start = p.end; self.seek_ahead(p.end, ahead); if !emit(&p) { return false; } continue; }
+                    None => cur.counted = 0,
                 }
             }
             let kind = r.rss_kind();
+            // A VMA that grew down over what was already reported (a merge with its neighbour) is reported from there on: addresses
+            // never go back and no two ranges overlap (Linux's promise for these files).
+            let from = r.start.max(cur.next_start);
             let (mut st, first) = match resumed {
                 Some(p) => (p, false),
                 None => (VmaStat {
-                    start: r.start, end: r.end, prot: r.prot,
+                    start: from, end: r.end, prot: r.prot,
                     shared: r.map_flags & MAP_SHARED != 0,
                     file_backed: is_file_backed(r.file_cap) || r.map_flags & MAP_FILE_COPY != 0,
-                    file_off: r.file_off,
+                    file_off: r.file_off + (from - r.start) as u64,
                     is_stack: self.is_stack_vma(r),
                     is_heap: self.heap_start != 0 && r.start == self.heap_start,
                     file_cap: if is_file_backed(r.file_cap) { r.file_cap } else { 0 },
@@ -4473,11 +4527,14 @@ impl AddressSpace {
                 }, true),
             };
             if pages && kind != RssKind::None {
+                let skip = (from - r.start) / PAGE_SIZE; // pages already reported with the neighbour below
                 if first {
-                    st.rss = r.resident_pages();
+                    st.rss = if skip == 0 { r.resident_pages() }
+                             else if r.lazy { r.lazy_pages.present_from(skip).count() }
+                             else { r.resident_pages().saturating_sub(skip) };
                     st.anon = match kind {
                         RssKind::Anon => st.rss,
-                        RssKind::File => r.file_anon_split().1,
+                        RssKind::File => r.file_anon_split().1.min(st.rss), // the split is of the whole VMA
                         _ => 0,
                     };
                     if !r.lazy {
@@ -4491,11 +4548,11 @@ impl AddressSpace {
                     // Linux counts mappings (mapcount), so a shared page only
                     // one process maps is Private_* there, not Shared_*.
                     let backing = if st.shared { 1 } else { 0 };
-                    for (pi, phys) in r.lazy_pages.present_from(cur.page) {
+                    for (pi, phys) in r.lazy_pages.present_from(skip.max(cur.counted.saturating_sub(r.start) / PAGE_SIZE)) {
                         if spent >= budget_pages {
                             cur.partial = Some(st);
-                            cur.page = pi.max(1);
-                            cur.next_start = r.start;
+                            cur.counted = r.start + pi * PAGE_SIZE;
+                            cur.next_start = from;
                             return false;
                         }
                         let owners = (crate::pageref::get(phys) as usize)
@@ -4506,22 +4563,40 @@ impl AddressSpace {
                     }
                 }
             }
-            emit(&st);
             cur.next_start = r.end;
-            cur.page = 0;
+            cur.counted = 0;
+            ahead.at += 1;
+            if !emit(&st) { return false; }
         }
-        true
     }
 }
 
 /// Where a resumable [`AddressSpace::vma_census_from`] stands.
 #[derive(Default)]
 pub struct CensusCursor {
-    /// No memory for the list of VMAs: what was emitted is incomplete.
-    pub oom: bool,
+    /// The walk goes on with the lowest VMA that ends above this address.
     pub next_start: usize,
-    pub page: usize,
+    /// Not 0: the pages of that VMA below this address are counted in `partial`. An address, because the VMA may grow down meanwhile.
+    pub counted: usize,
     pub partial: Option<VmaStat>,
+}
+
+/// The next VMAs of a census in address order: the table itself is not sorted. An entry is the page number of the start (36 bits)
+/// and the slot in the table (28 bits). The size only decides how many scans of the table a long walk takes.
+pub struct VmaAhead { buf: Vec<u64>, n: usize, at: usize, more: bool, from: usize, shape: u64 }
+impl VmaAhead {
+    /// For about `want` entries; at least one page of them. None: no memory.
+    pub fn new(want: usize) -> Option<VmaAhead> {
+        const PAGE: usize = PAGE_SIZE / core::mem::size_of::<u64>();
+        let mut buf = Vec::new();
+        let n = if want > PAGE && buf.try_reserve_exact(want).is_ok() { want } else { buf.try_reserve_exact(PAGE).ok()?; PAGE };
+        buf.resize(n, 0);
+        Some(VmaAhead { buf, n: 0, at: 0, more: true, from: 0, shape: u64::MAX })
+    }
+    fn entry(start: usize, slot: usize) -> u64 { ((start / PAGE_SIZE) as u64) << 28 | slot as u64 }
+    fn slot(e: u64) -> usize { (e & 0xfff_ffff) as usize }
+    /// VMAs lie beyond what the last scan kept.
+    pub fn more(&self) -> bool { self.more }
 }
 
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the
