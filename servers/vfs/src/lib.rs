@@ -18986,6 +18986,9 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
     (r.0, r.1, r.2, dev_key)
 }
 
+const _: () = assert!(NOT_BY_PATH != sched::LINK_REDIRECT_ERR && NOT_BY_PATH != VFS_ELINKRACE && NOT_BY_PATH != mnt::moves::VFS_EMOVED
+    && NOT_BY_PATH != mnt::moves::VFS_EMOVED_FAR, "the path loop of `handle` acts on these answers itself");
+
 /// `VFS_TRUNCATE`: a file on a mount with a server is changed by its name, every other one is for the caller to open.
 fn handle_truncate(msg: &Message) -> Message {
     let (pbuf, plen) = match read_cstr_raw(arg(msg, 0) as usize) { Some(r) => r, None => return err_reply(-14) };
