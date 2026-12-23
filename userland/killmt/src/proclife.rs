@@ -18,8 +18,9 @@
 //!                 appear.
 //!   own_table   — a thread with a descriptor table of its own
 //!                 (unshare(CLONE_FILES)) spins in user mode when its process
-//!                 is killed, exits or execs, or execs itself: the files that
-//!                 only this table had are closed, or kept for its new image.
+//!                 is killed, exits or execs, or execs itself, or is the
+//!                 leader and ends before the others: the files that only
+//!                 this table had are closed, or kept for its new image.
 //!   exec_state  — a non-leader execve: the new image must find the process
 //!                 pid and tgid, the cwd, umask, ignored signal, reset
 //!                 handler and pending alarm set before the threads were
@@ -891,11 +892,12 @@ fn exec_state(iters: usize) -> Result<String, String> {
 const CLONE_FILES: u64 = 0x400;
 #[cfg(target_arch = "x86_64")]  const SYS_CLONE: u64 = 56;
 #[cfg(target_arch = "aarch64")] const SYS_CLONE: u64 = 220;
-const OWN_TABLE: [&str; 8] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
+const OWN_TABLE: [&str; 9] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
                               "execve by the thread with its own table", "execve while the leader has its own table",
                               "execve by such a thread while a CLONE_FILES child has the other table",
                               "execve by such a thread while a CLONE_FILES child that shares its table ends",
-                              "execve by the leader while a CLONE_FILES child ends"];
+                              "execve by the leader while a CLONE_FILES child ends",
+                              "pthread_exit of the leader with its own table"];
 
 /// A CLONE_FILES child that ends some time in the next 3 ms, so around the execve of its parent.
 fn short_sharer(res: i32) {
@@ -931,7 +933,7 @@ fn own_table_exec(keep: i32, gone: i32, res: i32) -> ! {
 /// Pipe write ends: only the thread with its own table keeps `own`, only the table of the others keeps `rest`. `go`: the
 /// parent's word to the CLONE_FILES child.
 fn own_table_child(variant: usize, own: i32, rest: i32, res: i32, go: i32) -> ! {
-    let leader_has = variant == 4;
+    let leader_has = variant == 4 || variant == 8;
     let step = Arc::new(AtomicUsize::new(0));
     let split = move || {
         if unsafe { syscall1(SYS_UNSHARE, CLONE_FILES) } != 0 { say(res, "unshare failed "); unsafe { _exit(98) } }
@@ -943,11 +945,16 @@ fn own_table_child(variant: usize, own: i32, rest: i32, res: i32, go: i32) -> ! 
         st.fetch_add(1, Ordering::SeqCst);
         while st.load(Ordering::SeqCst) < 2 { std::hint::spin_loop(); }
         spin_for(Duration::from_millis(1));
-        match variant { 3 | 5 => own_table_exec(own, rest, res), 6 => { short_sharer(res); own_table_exec(own, rest, res) } 4 => own_table_exec(rest, own, res), _ => spin_forever() }
+        match variant { 3 | 5 => own_table_exec(own, rest, res), 4 => own_table_exec(rest, own, res),
+            6 => { short_sharer(res); own_table_exec(own, rest, res) }
+            // The process goes on without its leader and has its files.
+            8 => { if unsafe { write(rest, b"K".as_ptr(), 1) } != 1 { say(res, "the process lost a file "); } say(res, "up"); spin_forever() }
+            _ => spin_forever() }
     });
     if leader_has {
         split();
         step.fetch_add(1, Ordering::SeqCst);
+        if variant == 8 { unsafe { syscall1(SYS_EXIT_THREAD, 0); } }
         spin_forever();
     }
     while step.load(Ordering::SeqCst) < 1 { std::hint::spin_loop(); }
@@ -999,7 +1006,7 @@ fn own_table(iters: usize) -> Result<String, String> {
         if variant == 0 { unsafe { kill(pid, SIGKILL); } }
         if variant == 5 { unsafe { write(go[1], b"g".as_ptr(), 1); } }
         // The new image holds one of the two, and has written to it.
-        let (held, closed) = match variant { 3 | 5 | 6 => (Some(own[0]), rest[0]), 2 | 4 | 7 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
+        let (held, closed) = match variant { 3 | 5 | 6 => (Some(own[0]), rest[0]), 2 | 4 | 7 | 8 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
         let (text, eof) = drain(closed, Duration::from_secs(10));
         let kept = held.map_or(true, |fd| { let mut b = 0u8; unsafe { read(fd, &mut b, 1) == 1 && b == b'K' } });
         if variant >= 2 { unsafe { kill(pid, SIGKILL); } }
