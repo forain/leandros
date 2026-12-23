@@ -2868,6 +2868,14 @@ unsafe fn pikms_planes_mode() -> i32 {
     if !report(b"PIKMS_PLANES_A_ZPOS_MUTABLE", zbad_a) { failures += 1; }
     if !report_errno(b"PIKMS_PLANES_B_HIDE", hide, hide_err) { failures += 1; }
     if !report_errno(b"PIKMS_PLANES_B_ZPOS_IMMUTABLE", zbad, if zr == 0 { 0 } else { zerr }) { failures += 1; }
+    // `pi.kms.scale=1` offers `rotation` (57), `pi.kms.yuv=1` COLOR_ENCODING (58) and COLOR_RANGE (59):
+    // valid values pass, others fail; without the option any value does.
+    let tested = |prop: u32, v: u64| { let mut a = Ab::new(); a.obj(0x40).prop(prop, v); a.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0 };
+    let has = |prop: u32| mc_has_prop(fd, 0x40, prop);
+    let rot = if has(57) { tested(57, 1) && tested(57, 4 | 0x10) && !tested(57, 2) && !tested(57, 5) } else { !tested(57, 1) };
+    let col = if has(58) && has(59) { tested(58, 2) && !tested(58, 3) && tested(59, 1) && !tested(59, 2) } else { !tested(58, 1) && !tested(59, 0) };
+    if !report(b"PIKMS_PLANES_A_ROTATION", rot) { failures += 1; }
+    if !report(b"PIKMS_PLANES_A_COLOR", col) { failures += 1; }
     if !report(b"PIKMS_PLANES_B_NOT_ON_A", wrong) { failures += 1; }
     if !report(b"PIKMS_PLANES_B_UNLIT_REFUSED", unlit) { failures += 1; }
     failures
@@ -3441,6 +3449,13 @@ unsafe fn mc_props(fd: c_int, obj: u32, ty: u32, ids: &mut [u32; 24], vals: &mut
     let mut g = G { props: ids.as_mut_ptr() as u64, values: vals.as_mut_ptr() as u64, count: 24, obj, ty, pad: 0 };
     if ioctl(fd, MC_OBJ_GETPROPERTIES, &mut g as *mut _) != 0 { return 0; }
     (g.count as usize).min(24)
+}
+
+/// Does plane `plane` have property `prop`?
+unsafe fn mc_has_prop(fd: c_int, plane: u32, prop: u32) -> bool {
+    let (mut ids, mut vals) = ([0u32; 24], [0u64; 24]);
+    let n = mc_props(fd, plane, 0xeeee_eeee, &mut ids, &mut vals);
+    ids[..n].contains(&prop)
 }
 
 fn mc_contains(hay: &[u8], needle: &[u8]) -> bool {

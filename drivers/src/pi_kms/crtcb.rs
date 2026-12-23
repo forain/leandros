@@ -591,7 +591,7 @@ fn compose(b: &mut B, p: &Prim) -> Result<Comp, DriverError> {
     if p.obj != 0 && !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
     let (cw, chh) = (b.mode.hdisplay, b.mode.vdisplay);
     let (vw, vh) = (p.w.min(cw), p.h.min(chh));
-    let req = plane::Req { fb: plane::Fb { phys: p.phys, pitch: p.pitch, w: p.w, h: p.h, argb: false, yuv: None }, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(vw), Fx16::px(vh)], x: 0, y: 0, w: vw, h: vh, alpha: 0xffff, blend: 2 };
+    let req = plane::Req { fb: plane::Fb { phys: p.phys, pitch: p.pitch, w: p.w, h: p.h, argb: false, yuv: None }, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(vw), Fx16::px(vh)], x: 0, y: 0, w: vw, h: vh, alpha: 0xffff, blend: 2, ..Default::default() };
     let placed = match plane::place(&req, cw, chh) {
         Ok(Some(pl)) => pl,
         _ => { if p.obj != 0 { dri::v3d_scanout_unref(p.obj); } return Err(DriverError::InvalidParameter); }
@@ -743,7 +743,7 @@ pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool 
     let Some(b) = g.as_mut() else { return false };
     b.slots.req[plane::CURSOR] = Some(plane::Req {
         fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true, yuv: None },
-        src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
+        src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0, ..Default::default()
     });
     b.slots.obj[plane::CURSOR] = 0;
     CURSOR_SETS.fetch_add(1, Ordering::Relaxed);

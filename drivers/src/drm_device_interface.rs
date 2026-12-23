@@ -304,6 +304,10 @@ const PROP_IN_FENCE_FD: u32 = 53;
 const PROP_ZPOS: u32 = 54;
 const PROP_ALPHA: u32 = 55;
 const PROP_BLEND: u32 = 56;
+/// Overlay planes of a backend that offers them (`gpu_kms::overlay_props`).
+const PROP_ROTATION: u32 = 57;
+const PROP_COLOR_ENCODING: u32 = 58;
+const PROP_COLOR_RANGE: u32 = 59;
 const PROP_ACTIVE: u32 = 60;
 const PROP_MODE_ID: u32 = 61;
 /// CRTC `VRR_ENABLED` (range 0..1, mutable). Stored and read back as Linux's
@@ -340,6 +344,7 @@ const DRM_MODE_PROP_RANGE: u32 = 1 << 1;
 const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
 const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
 const DRM_MODE_PROP_BLOB: u32 = 1 << 4;
+const DRM_MODE_PROP_BITMASK: u32 = 1 << 5;
 const DRM_MODE_PROP_OBJECT: u32 = 1 << 6; // DRM_MODE_PROP_TYPE(1)
 const DRM_MODE_PROP_SIGNED_RANGE: u32 = 2 << 6; // DRM_MODE_PROP_TYPE(2)
 
@@ -368,6 +373,8 @@ enum PropKind {
     /// path already shipped for "type" and what smithay's plane_type() needs
     /// (it reads the raw property value, never the enum names).
     Enum,
+    /// As an enum; an entry's value is the number of its bit.
+    Bitmask,
 }
 
 struct PropDef {
@@ -406,6 +413,9 @@ static PROPS: &[PropDef] = &[
     prop(PROP_ZPOS, b"zpos\0", PropKind::Range(0, 255)),
     prop(PROP_ALPHA, b"alpha\0", PropKind::Range(0, 0xffff)),
     prop(PROP_BLEND, b"pixel blend mode\0", PropKind::Enum),
+    prop(PROP_ROTATION, b"rotation\0", PropKind::Bitmask),
+    prop(PROP_COLOR_ENCODING, b"COLOR_ENCODING\0", PropKind::Enum),
+    prop(PROP_COLOR_RANGE, b"COLOR_RANGE\0", PropKind::Enum),
     prop(PROP_LINK_STATUS, b"link-status\0", PropKind::Enum),
     prop(PROP_NON_DESKTOP, b"non-desktop\0", PropKind::Range(0, 1)),
 ];
@@ -415,6 +425,9 @@ fn prop_enums(id: u32) -> &'static [(u64, &'static [u8])] {
     match id {
         PROP_LINK_STATUS => &[(0, b"Good\0"), (1, b"Bad\0")],
         PROP_BLEND => &[(0, b"Pre-multiplied\0"), (1, b"Coverage\0"), (2, b"None\0")],
+        PROP_ROTATION => &[(0, b"rotate-0\0"), (2, b"rotate-180\0"), (4, b"reflect-x\0"), (5, b"reflect-y\0")],
+        PROP_COLOR_ENCODING => &[(0, b"ITU-R BT.601 YCbCr\0"), (1, b"ITU-R BT.709 YCbCr\0"), (2, b"ITU-R BT.2020 YCbCr\0")],
+        PROP_COLOR_RANGE => &[(0, b"YCbCr limited range\0"), (1, b"YCbCr full range\0")],
         _ => &[],
     }
 }
@@ -430,6 +443,7 @@ fn prop_flags(kind: PropKind) -> u32 {
         PropKind::Object(..) => DRM_MODE_PROP_OBJECT,
         PropKind::Blob => DRM_MODE_PROP_BLOB,
         PropKind::Enum => DRM_MODE_PROP_ENUM,
+        PropKind::Bitmask => DRM_MODE_PROP_BITMASK,
     }
 }
 
@@ -441,7 +455,7 @@ fn prop_values(kind: PropKind) -> [u64; 2] {
         PropKind::Range(min, max) => [min, max],
         PropKind::SignedRange(min, max) => [min as u64, max as u64],
         PropKind::Object(ty) => [ty, 0],
-        PropKind::Blob | PropKind::Enum => [0, 0],
+        PropKind::Blob | PropKind::Enum | PropKind::Bitmask => [0, 0],
     }
 }
 
@@ -449,7 +463,7 @@ fn prop_value_count(kind: PropKind) -> u32 {
     match kind {
         PropKind::Range(..) | PropKind::SignedRange(..) => 2,
         PropKind::Object(..) => 1,
-        PropKind::Blob | PropKind::Enum => 0,
+        PropKind::Blob | PropKind::Enum | PropKind::Bitmask => 0,
     }
 }
 
@@ -495,11 +509,28 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
     const CONNECTOR_EDID: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_CONN_EDID];
     const CONNECTOR_X: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_LINK_STATUS, PROP_NON_DESKTOP];
     const CONNECTOR_X_EDID: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_CONN_EDID, PROP_LINK_STATUS, PROP_NON_DESKTOP];
-    const OVERLAY_PLANE: &[u32] = &[
+    // Overlays: the common part, then rotation, then the colour space of YUV buffers; what the backend offers.
+    const OVERLAY_ALL: &[u32] = &[
         PROP_TYPE, PROP_PLANE_CRTC_ID, PROP_FB_ID, PROP_SRC_X, PROP_SRC_Y, PROP_SRC_W, PROP_SRC_H,
         PROP_CRTC_X, PROP_CRTC_Y, PROP_CRTC_W, PROP_CRTC_H, PROP_FB_DAMAGE_CLIPS, PROP_IN_FORMATS,
-        PROP_IN_FENCE_FD, PROP_ZPOS, PROP_ALPHA, PROP_BLEND,
+        PROP_IN_FENCE_FD, PROP_ZPOS, PROP_ALPHA, PROP_BLEND, PROP_ROTATION, PROP_COLOR_ENCODING, PROP_COLOR_RANGE,
     ];
+    const OVERLAY_COMMON: &[u32] = OVERLAY_ALL.split_at(17).0;
+    const OVERLAY_ROT: &[u32] = OVERLAY_ALL.split_at(18).0;
+    const OVERLAY_YUV: &[u32] = &[
+        PROP_TYPE, PROP_PLANE_CRTC_ID, PROP_FB_ID, PROP_SRC_X, PROP_SRC_Y, PROP_SRC_W, PROP_SRC_H,
+        PROP_CRTC_X, PROP_CRTC_Y, PROP_CRTC_W, PROP_CRTC_H, PROP_FB_DAMAGE_CLIPS, PROP_IN_FORMATS,
+        PROP_IN_FENCE_FD, PROP_ZPOS, PROP_ALPHA, PROP_BLEND, PROP_COLOR_ENCODING, PROP_COLOR_RANGE,
+    ];
+    let overlay_plane = || -> &'static [u32] {
+        use crate::gpu_kms::{overlay_props, OVERLAY_COLOR, OVERLAY_ROTATION};
+        match (overlay_props() & OVERLAY_ROTATION != 0, overlay_props() & OVERLAY_COLOR != 0) {
+            (false, false) => OVERLAY_COMMON,
+            (true, false) => OVERLAY_ROT,
+            (false, true) => OVERLAY_YUV,
+            (true, true) => OVERLAY_ALL,
+        }
+    };
     // With a KMS backend (gpu_kms): IN_FORMATS on the primary (so smithay
     // allocates with the modifiers the backend can scan out), and a cursor
     // plane only when the backend has a hardware cursor (`gpu_kms::cursor`).
@@ -525,7 +556,7 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
             DRM_CURSOR_PLANE_ID if crate::gpu_kms::cursor().is_some() => CURSOR_PLANE,
             _ if plane_xi(obj_id).map_or(false, |(_, c)| !c) => PLANE_KMS,
             _ if plane_xi(obj_id).is_some() => CURSOR_PLANE,
-            _ if ov_index(obj_id).is_some() => OVERLAY_PLANE,
+            _ if ov_index(obj_id).is_some() => overlay_plane(),
             _ => &[],
         };
     }
@@ -4447,8 +4478,7 @@ static EXT_CONN_CRTC: [AtomicU32; crate::gpu_kms::EXT_MAX] = [const { AtomicU32:
 static PLANE_X_CRTC: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }; 2] }; 2];
 /// Overlay planes: the CRTC id each is bound to, its last request, alpha and blend.
 static OV_CRTC: [AtomicU32; OV_TOTAL] = [const { AtomicU32::new(0) }; OV_TOTAL];
-static OV_STATE: Mutex<[crate::gpu_kms::KmsOverlayReq; OV_TOTAL]> = Mutex::new([crate::gpu_kms::KmsOverlayReq {
-    token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL]);
+static OV_STATE: Mutex<[crate::gpu_kms::KmsOverlayReq; OV_TOTAL]> = Mutex::new([crate::gpu_kms::KmsOverlayReq::OFF; OV_TOTAL]);
 
 /// The console owns the scanout again (VT switch away, last close): the extra
 /// pipes go dark (their backend hook) and the core forgets their bindings.
@@ -4460,7 +4490,7 @@ fn ext_extras_off() {
     if crate::gpu_kms::extra_crtcs() == 0 { return; }
     crate::gpu_kms::console_restore_extras();
     for o in OV_CRTC.iter() { o.store(0, Ordering::Relaxed); }
-    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
+    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq::OFF; OV_TOTAL];
     EXT_OWNER.store(0, Ordering::Relaxed);
     for f in SHOWN_FB.lock().iter_mut().skip(1) { f.0 = 0; }
     for c in LAST_CURSOR_FB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
@@ -4520,6 +4550,9 @@ struct OvReq {
     alpha: Option<u16>,
     blend: Option<u8>,
     zpos: Option<u32>,
+    rotation: Option<u8>,
+    color_enc: Option<u8>,
+    color_range: Option<u8>,
 }
 
 /// One plane's worth of an atomic request. Every field is `None` when the
@@ -8951,6 +8984,9 @@ impl DrmDeviceInterface {
                 .map_or(0, |o| (o.zpos)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX) as u64)),
             PROP_ALPHA => ov_index(obj_id).map_or(0, |oi| OV_STATE.lock()[oi].alpha as u64),
             PROP_BLEND => ov_index(obj_id).map_or(0, |oi| OV_STATE.lock()[oi].blend as u64),
+            PROP_ROTATION => ov_index(obj_id).map_or(1, |oi| OV_STATE.lock()[oi].rotation as u64),
+            PROP_COLOR_ENCODING => ov_index(obj_id).map_or(1, |oi| OV_STATE.lock()[oi].color_enc as u64),
+            PROP_COLOR_RANGE => ov_index(obj_id).map_or(0, |oi| OV_STATE.lock()[oi].color_range as u64),
             PROP_PLANE_CRTC_ID if ov_index(obj_id).is_some() => OV_CRTC[ov_index(obj_id).unwrap()].load(Ordering::Relaxed) as u64,
             PROP_CONN_CRTC_ID if two => {
                 if obj_id == DRM_CONNECTOR_ID { CONN_CRTC.load(Ordering::Relaxed) as u64 }
@@ -9396,6 +9432,16 @@ impl DrmDeviceInterface {
                                 if val > 2 { return Err(DriverError::InvalidParameter); }
                                 ov[ovi.unwrap()].blend = Some(val as u8);
                             }
+                            PROP_ROTATION if ovi.is_some() && crate::gpu_kms::overlay_props() & crate::gpu_kms::OVERLAY_ROTATION != 0 => {
+                                if !crate::gpu_kms::rotation_ok(val) { return Err(DriverError::InvalidParameter); }
+                                ov[ovi.unwrap()].rotation = Some(val as u8);
+                            }
+                            PROP_COLOR_ENCODING | PROP_COLOR_RANGE if ovi.is_some() && crate::gpu_kms::overlay_props() & crate::gpu_kms::OVERLAY_COLOR != 0 => {
+                                let o = &mut ov[ovi.unwrap()];
+                                let (last, slot) = if pid == PROP_COLOR_ENCODING { (2, &mut o.color_enc) } else { (1, &mut o.color_range) };
+                                if val > last { return Err(DriverError::InvalidParameter); }
+                                *slot = Some(val as u8);
+                            }
                             // Already waited for (and validated) by the syscall layer.
                             PROP_IN_FENCE_FD if crate::gpu_kms::active() && !is_cursor_plane(obj) => {}
                             _ => return Err(DriverError::InvalidParameter),
@@ -9542,6 +9588,9 @@ impl DrmDeviceInterface {
             if let Some(v) = r.crtc_h { q.crtc_h = v; }
             if let Some(v) = ov[oi].alpha { q.alpha = v; }
             if let Some(v) = ov[oi].blend { q.blend = v; }
+            if let Some(v) = ov[oi].rotation { q.rotation = v; }
+            if let Some(v) = ov[oi].color_enc { q.color_enc = v; }
+            if let Some(v) = ov[oi].color_range { q.color_range = v; }
             q.zpos = match ov[oi].zpos { Some(z) if crate::gpu_kms::zpos_mutable(ci) => z, _ => (o.zpos)(ci, oi % crate::gpu_kms::OVERLAY_MAX) };
             // A visible overlay needs an active CRTC and a nonempty rectangle.
             if q.token != 0 {
