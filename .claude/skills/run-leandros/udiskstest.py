@@ -4,6 +4,7 @@
 udevd runs and has looked at the devices of the boot; programs can send uevents to each other (`uevtest user`). A stick with one FAT32
 partition is plugged in: udevd knows its label, the permissions of the nodes in /dev are the kernel's, udisksctl lists it. The login user
 mounts it below /run/media and reads a file, cannot mount a built-in disk, nor mount anything from outside a local session, and gio (what cosmic-files uses) shows the stick by its name.
+Types and options other than the allowed ones are refused, as are an f2fs stick and one that /etc/fstab names.
 It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick, which says that its medium
 is not removable (as USB hard disks do), works. Then the guest starts again with a
 udevd that fails at once: the login comes up as before, udisksctl answers, and no process waits for udevd.
@@ -45,6 +46,15 @@ def make_stick(path, label):
         f.write(data)
 
 
+def f2fs_volume():
+    """The first MiB of a volume that is recognised as f2fs; not one that can be mounted."""
+    b = bytearray(1 << 20)
+    struct.pack_into("<IHHIII", b, 1024, 0xF2F52010, 1, 16, 9, 3, 12)
+    b[1024 + 108:1024 + 124] = bytes(range(1, 17))
+    b[1024 + 124:1024 + 136] = "STICK3".encode("utf-16-le")
+    return bytes(b)
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
     caller = os.environ.get("LEANDROS_RUN_ID", "")
@@ -79,8 +89,12 @@ def main():
                 return o
             time.sleep(1)
 
-    def plug(n):
+    def plug(n, volume=None):
         make_stick(img, f"STICK{n}")
+        if volume:
+            with open(img, "r+b") as f:
+                f.seek(START * 512)
+                f.write(volume)
         d("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": f"st{n}", "file": {"driver": "file", "filename": img}}), timeout=60)
         d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"st{n}", "id": f"stick{n}", "removable": n == 1}), timeout=60)
         o = until(f"readlink -f /dev/disk/by-label/STICK{n}", lambda o: re.search(r"^/dev/sd[a-z]+1$", o, re.M))
@@ -130,11 +144,20 @@ def main():
         o = until("cat /tmp/udtest.out", lambda o: "RC=" in o and "cat:" not in o, 60)
         sh("sv exit /etc/service/udtest; rm -rf /etc/service/udtest")
         check("without a local session the user is refused", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
+        for opt, what in (("-t xfs", "another file system type than the one on the stick"), ("-t f2fs", "f2fs for a FAT stick"),
+                          ("-o suid", "the option suid"), ("-o dev", "the option dev")):
+            o = user(f"udisksctl mount --no-user-interaction {opt} -b /dev/{part}")
+            check(f"udisks refuses {what}", "Mounted" not in o and re.search(r"OptionNotPermitted|not allowed", o) is not None, o)
+        o = sh(f"cp -p /etc/fstab /tmp/fstab.ud; echo 'LABEL=STICK1 /mnt vfat noauto 0 0' >> /etc/fstab; sleep 1; "
+               f"su leandro -c 'udisksctl mount --no-user-interaction -b /dev/{part}' 2>&1; cat /tmp/fstab.ud > /etc/fstab; rm /tmp/fstab.ud; sleep 1")
+        check("a volume that fstab names is the administrator's", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
         o = user(f"udisksctl mount -b /dev/{part}")
         m = re.search(r"Mounted /dev/\S+ at (/run/media/leandro/STICK1)\b", o)
         if check("the login user mounts it", m is not None, o):
             o = user(f"cat {m.group(1)}/hello.txt; stat -c \"O %U\" {m.group(1)}/hello.txt")
             check("and reads a file as its owner", TEXT in o and "O leandro" in o, o)
+            o = sh("grep STICK1 /proc/mounts")
+            check("with nosuid and nodev", "nosuid" in o and "nodev" in o, o)
         src = re.search(r"^/dev/(\S+) / ", builtin, re.M)
         if check("the root disk is known", src is not None, builtin):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
@@ -155,6 +178,14 @@ def main():
         check("a second stick, not marked removable, is mounted", "/run/media/leandro/STICK2" in o, o)
         user(f"udisksctl unmount -b /dev/{part}")
         unplug(2)
+        until("test -L /dev/disk/by-label/STICK2 || echo NO''LINK", lambda o: "NOLINK" in o)
+        part = plug(3, f2fs_volume())
+        o = sh(f"udevadm info /dev/{part}") if part else "no node"
+        check("an f2fs stick is recognised", "ID_FS_TYPE=f2fs" in o, o)
+        for opt in ("", "-t vfat"):
+            o = user(f"udisksctl mount --no-user-interaction {opt} -b /dev/{part}") if part else "no node"
+            check(f"and not mounted for a user {opt}", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
+        unplug(3)
 
         # A udevd that fails at once, from the next start on.
         old = sh("cat /proc/sys/kernel/random/boot_id")

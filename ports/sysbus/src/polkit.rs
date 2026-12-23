@@ -146,7 +146,37 @@ const REMOVABLE_MEDIA: [&str; 3] = [
     "org.freedesktop.udisks2.power-off-drive",
 ];
 
-/// Static rule table; `active`: the caller belongs to the active local session. Removable media: see [`REMOVABLE_MEDIA`]. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
+const MOUNT: &str = "org.freedesktop.udisks2.filesystem-mount";
+
+/// What a user may mount. `id.type` is what udev found on the disk, not what the caller asked for. That udisks2 then uses the driver of
+/// that name is the matter of ports/udev/udisks2/mount_options.conf, which has the same list.
+const USER_FILE_SYSTEMS: [&str; 3] = ["vfat", "exfat", "ext4"];
+
+/// Is the volume in `details` one that `fstab` names? udisks2 mounts such a one where the file says and with its options, so without
+/// `nosuid,nodev`, and a label is whatever somebody wrote on the stick: it is the administrator's.
+fn in_fstab(fstab: &str, details: &HashMap<String, String>) -> bool {
+    let is = |k: &str, v: &str| details.get(k).is_some_and(|d| d.eq_ignore_ascii_case(v));
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    fstab.lines().filter_map(|l| l.split_whitespace().next()).filter(|s| !s.starts_with('#')).any(|source| {
+        let source = source.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\");
+        let tag = source.split_once('=').map(|(t, v)| (t, v.trim_matches(|c| c == '"' || c == '\'')));
+        match tag {
+            Some(("LABEL", v)) => is("id.label", v),
+            Some(("UUID", v)) => is("id.uuid", v),
+            Some(("PARTLABEL", v)) => is("partition.name", v),
+            Some(("PARTUUID", v)) => is("partition.uuid", v),
+            _ => source.starts_with("/dev/") && details.get("device").is_some_and(|d| real(d) == real(&source)),
+        }
+    })
+}
+
+/// Is it a volume that a user may mount?
+fn user_volume(details: &HashMap<String, String>, fstab: &str) -> bool {
+    details.get("id.type").is_some_and(|t| USER_FILE_SYSTEMS.contains(&t.as_str())) && !in_fstab(fstab, details)
+}
+
+/// Static rule table; `active`: the caller belongs to the active local session. Removable media: see [`REMOVABLE_MEDIA`]; which volumes
+/// may be mounted is [`user_volume`]'s matter. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
 /// root and regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
 /// prints: fprintd only acts on another user after `setusername`, which stays root-only, so a non-root caller can
 /// never enroll for someone else. Everything else: root only.
@@ -208,7 +238,7 @@ impl Authority {
         #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         action_id: String,
-        _details: HashMap<String, String>,
+        details: HashMap<String, String>,
         _flags: u32,
         _cancellation_id: String,
     ) -> (bool, bool, HashMap<String, String>) {
@@ -220,7 +250,13 @@ impl Authority {
             Some(u) if u != 0 && REMOVABLE_MEDIA.contains(&action_id.as_str()) => in_active_session(conn, &subject, u).await,
             _ => false,
         };
-        let authorized = authorize(&action_id, uid, active);
+        let authorized = authorize(&action_id, uid, active)
+            && (uid == Some(0)
+                || action_id != MOUNT
+                || match std::fs::read_to_string("/etc/fstab") {
+                    Ok(t) => user_volume(&details, &t),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound && user_volume(&details, ""),
+                });
         log(format_args!(
             "CheckAuthorization {action_id} subject={} uid={uid:?} -> {}",
             subject.0,
@@ -273,7 +309,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, proc_id, stat_start_time, subject_uid, Subject};
+    use super::{authorize, proc_id, stat_start_time, subject_uid, user_volume, Subject};
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
@@ -329,6 +365,37 @@ mod tests {
         for a in ["filesystem-mount-system", "filesystem-mount-other-seat", "filesystem-fstab", "modify-device", "modify-device-system", "open-device"] {
             assert!(!authorize(&format!("org.freedesktop.udisks2.{a}"), u, true));
         }
+    }
+
+    fn volume(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn users_mount_the_listed_file_systems_only() {
+        for t in ["vfat", "exfat", "ext4"] {
+            assert!(user_volume(&volume(&[("id.type", t)]), ""));
+        }
+        for t in ["xfs", "f2fs", "btrfs", "ntfs", "ext2", "VFAT", "auto", ""] {
+            assert!(!user_volume(&volume(&[("id.type", t)]), ""), "{t}");
+        }
+        assert!(!user_volume(&volume(&[("id.label", "vfat")]), ""), "nothing was found on the disk");
+    }
+
+    #[test]
+    fn volumes_of_fstab_are_the_administrators() {
+        let v = volume(&[
+            ("id.type", "vfat"),
+            ("id.label", "My Stick"),
+            ("id.uuid", "12AB-34CD"),
+            ("partition.uuid", "1ead0001-01"),
+            ("partition.name", "data"),
+            ("device", "/dev/null"),
+        ]);
+        for l in ["LABEL=My\\040Stick /home", "UUID=\"12ab-34cd\" /x", "PARTUUID=1ead0001-01 /x", "PARTLABEL=data /x", " /dev/null /x"] {
+            assert!(!user_volume(&v, &format!("# comment\n\n{l} auto defaults 0 0\n")), "{l}");
+        }
+        assert!(user_volume(&v, "#LABEL=My\\040Stick /a\nLABEL=other /b\nproc /proc proc\n/dev/zero /c\n"));
     }
 
     #[test]

@@ -1935,7 +1935,7 @@ def main():
 
     # udevd, udisks2, gvfs (ports/udev): our rules, the start wrapper, the bus activation files that use it, and the real libudev.
     _ud = "ports/udev"
-    for _sub, _dest in (("rules.d", "/etc/udev/rules.d"), ("system-services", "/usr/local/share/dbus-1/system-services"),
+    for _sub, _dest in (("rules.d", "/etc/udev/rules.d"), ("udisks2", "/etc/udisks2"), ("system-services", "/usr/local/share/dbus-1/system-services"),
                         ("services", "/usr/local/share/dbus-1/services")):
         _parts = _dest.split("/")[1:]
         m4_share_dirs.update("/" + "/".join(_parts[:i + 1]) for i in range(len(_parts)))
