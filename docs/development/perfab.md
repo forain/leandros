@@ -41,8 +41,10 @@ scripts/perfab/perfab.sh down
 
 * `--groups`: `micro` (syscall, ctxsw, futex, fork/exec, mmap, mmapmt (N threads x mmap 64k+touch+munmap), clock, fault, sleepjitter, memcpy, stream),
   `net` (loopback tcp/udp/rr, udp tx/rx), `blk` (the NVMe scratch disk: 4k rand r/w at 1 and 16 jobs, 128k
-  seq). `--cases` takes case names: `syscall ctxsw futex fork mmap mmapmt clock fault sleepjitter memcpy stream1
-  stream2 lo_tcp lo_udprr lo_tcprr udp_lo_tx udp_lo_rx blk_nvme`.
+  seq), `vnet` (tcp/udp-rr/tcp-rr from the guest over virtio-net to `ec2bench` servers on the host's loopback, which QEMU's user
+  network shows the guest as 10.0.2.2; QEMU's own network stack is part of every row, the same for both guests, so compare A with
+  L and do not read the numbers as the driver's limit). `--cases` takes case names: `syscall ctxsw futex fork mmap mmapmt clock fault sleepjitter memcpy stream1
+  stream2 lo_tcp lo_udprr lo_tcprr udp_lo_tx udp_lo_rx vnet_tcp vnet_udprr vnet_tcprr blk_nvme`.
 * Test two builds against the same Linux: boot only one side with `--no-a` / `--no-l`, or use
   `PERFAB_REPO=<other checkout>` for L. Extra kernel words: `PERFAB_L_CMDLINE="nvme.msix=1"`,
   `PERFAB_A_CMDLINE=...`. Seconds per timed case: `NETSECS DISKSECS MICROSECS` (5 5 1).
@@ -75,7 +77,8 @@ and hot, ns per entry), `seqread_cached/cold` (128 KiB reads), `randread_4k_cach
 (ns per 4 KiB page of a 64 MiB private file mapping), `exec_small` (fork + exec of the static binary on that
 file system), and on the writable file systems (f2fs, tmpfs) `create_unlink_t1/t4`, `write_fsync_4k`,
 `untar_sim` (2000 files of 200 B - 14 KiB in 100 directories, create/write/utimens, then rm; a synthetic
-source-tree extraction, not a real tar), `copy_rw` and `copy_file_range` (64 MiB, with the final fsync).
+source-tree extraction), `untar_tar` (the same static busybox extracts the same archive on both systems, `kernel/` and `servers/`
+of the checkout, then `rm -r`; `$PERFAB_DIR/src.tar` is made once and kept, delete it for a new one), `copy_rw` and `copy_file_range` (64 MiB, with the final fsync).
 xfs is read-only on LeandrOS, so it only gets the read rows. Not run: FUSE passthrough (no passthrough
 file system in the Linux initramfs or as an APK in LeandrOS yet) and xfs reflink copy (read-only).
 Cold rows write 3 to `/proc/sys/vm/drop_caches` first (see below); `dropcheck` is the proof row (`pass` = 1
