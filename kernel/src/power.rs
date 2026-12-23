@@ -222,11 +222,12 @@ pub fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) -> isiz
 /// first one is about to take the machine down, as Linux's
 /// `system_transition_mutex` would make it wait).
 fn shutdown_prepare(state: u8) {
+    sched::wdtdev::shutdown_grace();
     if SYSTEM_STATE.compare_exchange(SYSTEM_RUNNING, state, Ordering::AcqRel, Ordering::Acquire).is_err() {
         loop { core::hint::spin_loop(); }
     }
-    sched::wdtdev::shutdown_grace();
     phase(PH_PREPARE);
+    crate::stoptest::hang("sync");
     // Shutdown notifiers: none are registered in this kernel.
     // Device shutdown: the block layer (see the module comment).
     crate::syscall::sync_all();
@@ -710,6 +711,13 @@ fn kernel_restart() -> ! {
     phase(PH_STOPCPUS);
     stop_other_cpus();
     phase(PH_FINAL);
+    machine_restart(&cfg)
+}
+
+/// The arch's reset, nothing before it (Linux `machine_restart`).
+fn machine_restart(cfg: &RebootCfg) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    let _ = cfg;
     #[cfg(target_arch = "x86_64")]
     unsafe {
         arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), cfg.method.arch());
@@ -774,6 +782,24 @@ pub(crate) fn panic_restart() {
         arch_aarch64::power::system_reset();
         serial_print_str("[PANIC] PSCI SYSTEM_RESET failed; System halted\n");
     }
+}
+
+/// Reset now: no sync, no driver, no wait for a lock (Linux `emergency_restart`).
+/// For a watchdog whose orderly restart hangs; the disks see a power cut, which
+/// f2fs recovers from.
+pub fn emergency_restart(why: &str) -> ! {
+    drivers::framebuffer::console_nowait();
+    serial_print_str(why);
+    crate::klog::flush_stall();
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    drivers::rpi_misc::clear_trial_flag_nonblocking();
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("cli", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
+    machine_restart(&RebootCfg::from_cmdline())
 }
 
 /// `kernel_kexec`: boot the image staged by `kexec_file_load`. EINVAL when
@@ -941,6 +967,12 @@ fn kernel_halt() -> ! {
     machine_prepare();
     phase(PH_STOPCPUS);
     stop_other_cpus();
+    // Nobody feeds from here: a watchdog left running would turn the halt into a
+    // reset (Linux: `watchdog_stop_on_reboot`).
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    drivers::rpi_pm::wdt_stop_nolock();
+    #[cfg(target_arch = "x86_64")]
+    drivers::fch_wdt::stop();
     #[cfg(target_arch = "x86_64")]
     arch_x86_64::power::halt_forever();
     #[cfg(target_arch = "aarch64")]

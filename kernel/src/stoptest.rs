@@ -21,6 +21,16 @@
 use core::mem::forget;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Test knob `stop.test_hang=sync`: the shutdown sleeps for ever before its first
+/// sync, as it does on storage that no longer answers.
+pub fn hang(at: &str) {
+    let on = crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace()
+        .any(|t| t.strip_prefix("stop.test_hang=") == Some(at)));
+    if !on { return; }
+    crate::serial_print_str("[STOPTEST] shutdown hangs here (stop.test_hang)\n");
+    loop { sched::kthread::msleep(1000); }
+}
+
 /// CPU + 1 the holder spins on, 0 = not armed.
 static READY: AtomicUsize = AtomicUsize::new(0);
 static GO: AtomicBool = AtomicBool::new(false);

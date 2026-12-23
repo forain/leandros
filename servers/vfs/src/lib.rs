@@ -7793,7 +7793,8 @@ fn wdt_ioctl(cmd: usize, arg: usize) -> Message {
             let info = w::support(w::identity());
             if sched::uaccess::write_user(arg, info) { ok_reply() } else { err_reply(-14) }
         }
-        w::WDIOC_GETSTATUS | w::WDIOC_GETBOOTSTATUS => put(0),
+        w::WDIOC_GETSTATUS => put(0),
+        w::WDIOC_GETBOOTSTATUS => put(w::boot_status()),
         w::WDIOC_KEEPALIVE => { w::keepalive(); ok_reply() }
         w::WDIOC_SETTIMEOUT => {
             let Some(v) = sched::uaccess::read_user::<i32>(arg) else { return err_reply(-14) };

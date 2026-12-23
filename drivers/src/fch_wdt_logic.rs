@@ -142,6 +142,12 @@ pub fn arm(pm: &mut impl Pm8, w: &mut impl Wdt32, timeout: u32) -> Result<bool, 
     Ok(fired)
 }
 
+/// Start the timer again after a sleep that lost the register state (S3): the whole of steps 1 to 4.
+pub fn rearm(pm: &mut impl Pm8, w: &mut impl Wdt32, timeout: u32) -> Result<(), Err> {
+    pm_prepare(pm)?;
+    arm(pm, w, timeout).map(|_| ())
+}
+
 // ── Policy ───────────────────────────────────────────────────────────────
 
 /// Boot knobs. `timeout_s` 0 = off.

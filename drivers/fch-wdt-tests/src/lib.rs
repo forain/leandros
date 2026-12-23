@@ -132,6 +132,25 @@ mod tests {
     }
 
     #[test]
+    fn rearm_after_lost_state_enables_decoding_first() {
+        // S3 cleared both blocks: decoding and the second resolution must come back before the timer starts.
+        let mut pm = PmMock::default();
+        let mut w = WMock::default();
+        assert_eq!(rearm(&mut pm, &mut w, 30), Ok(()));
+        assert_eq!(writes(&pm.log), vec![(EFCH_PM_DECODEEN, EFCH_PM_DECODEEN_WDT_TMREN), (EFCH_PM_DECODEEN3, 0x03)]);
+        assert_eq!(writes(&w.log).last(), Some(&(WDT_CONTROL, WDT_ACTION_RESET | WDT_START_STOP | WDT_TRIGGER)));
+        assert_eq!(time_left(&mut w), 30);
+    }
+
+    #[test]
+    fn rearm_reports_a_block_that_stays_off() {
+        let mut pm = PmMock::default();
+        let mut w = WMock::default();
+        w.regs.insert(WDT_CONTROL, WDT_DISABLED);
+        assert_eq!(rearm(&mut pm, &mut w, 30), Err(Err::HwDisabled));
+    }
+
+    #[test]
     fn knob_parsing() {
         assert_eq!(parse(""), Config { timeout_s: 0, trial_deadline_min: 0 });
         assert_eq!(parse("quiet wdt.fch=30"), Config { timeout_s: 30, trial_deadline_min: 0 });
