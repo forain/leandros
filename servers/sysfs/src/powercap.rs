@@ -1,7 +1,7 @@
 //! `/sys/class/powercap/intel-rapl:*` (Linux layout) from the powercap provider (`drivers::powercap_shim`, lane thermdrv2):
 //! package-0 with core and uncore below it, psys beside it. A provider is built in or loaded as a module, so the
 //! directory is a provider-backed dir refreshed on `sysfs_ev::POWERCAP`; with no provider (QEMU, most VMs, non-Intel
-//! CPUs) it is empty. Files: `name`, `energy_uj`, `max_energy_range_uj` (read only) and, where the CPU has a limit,
+//! CPUs) it is empty. Files: `name`, `max_energy_range_uj` (read only), `energy_uj` (read only, root only as on Linux) and, where the CPU has a limit,
 //! `constraint_0_name` + `constraint_0_power_limit_uw` (writable, CAP_SYS_ADMIN only).
 use alloc::format;
 use alloc::sync::Arc;
@@ -73,7 +73,8 @@ fn attr(i: usize, name: &str) -> Option<Spec> {
         }
         _ => return None,
     };
-    Some(Spec::attr(show))
+    // How much energy goes when tells about the work of other processes: Linux has it 0400 since 5.10.
+    Some(Spec::attr(show).with_mode(if name == "energy_uj" { 0o400 } else { 0o444 }))
 }
 #[cfg(not(target_arch = "x86_64"))]
 fn attr(_i: usize, _name: &str) -> Option<Spec> { None }

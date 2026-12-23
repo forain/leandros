@@ -39,7 +39,7 @@ const PAGE: usize = 4096;
 pub const KVA_BASE: usize = 0xffff_f000_0000_0000;
 pub const KVA_SIZE: usize = 256 << 30;
 /// The top 16 GiB of the window belong to `kstack` (guarded kernel stacks);
-/// the ioremap/vmap allocator never hands them out.
+/// the ioremap/vmap allocator never hands them out, nor the task tables (`tasktab`) and the scattered heap (`vheap`) below them.
 pub const KSTACK_RESERVE: usize = 16 << 30;
 
 /// Cache attribute of a mapping.
@@ -153,7 +153,7 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
             return Some(KVA_BASE + off);
         }
     }
-    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE) / PAGE;
+    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE - crate::vheap::SIZE) / PAGE;
     if st.cursor / PAGE + need <= total {
         let off = st.cursor;
         st.cursor += need * PAGE;

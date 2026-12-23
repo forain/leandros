@@ -55,6 +55,23 @@ core::arch::global_asm!(
     "__uaccess_end:",
     "    mov rax, rcx",
     "    jmp __uaccess_close",
+    // The same copy for `copy_raw_nofault`: a fault in it is never resolved.
+    ".global __uaccess_nf_copy",
+    ".global __uaccess_nf_start",
+    ".global __uaccess_nf_end",
+    "__uaccess_nf_copy:",
+    "    mov rcx, rdx",
+    "    pushfq",
+    "    pop r8",
+    "    cmp byte ptr [rip + {pan}], 0",
+    "    je 2f",
+    "    stac",
+    "2:",
+    "__uaccess_nf_start:",
+    "    rep movsb",
+    "__uaccess_nf_end:",
+    "    mov rax, rcx",
+    "    jmp __uaccess_close",
     // Shared epilogue: close the window unless the caller had it open.
     ".global __uaccess_close",
     "__uaccess_close:",
@@ -153,6 +170,46 @@ core::arch::global_asm!(
     "    cbz  w5, 6f",
     "    msr  S3_0_C4_C2_3, x4",   // restore the caller's PAN
     "6:  mov x0, x2",
+    "    ret",
+    // The same for `copy_raw_nofault`: a fault in it is never resolved. x2 = bytes left, counted in whole blocks (up to
+    // 63 bytes more than were left may be reported).
+    ".global __uaccess_nf_copy",
+    ".global __uaccess_nf_start",
+    ".global __uaccess_nf_end",
+    "__uaccess_nf_copy:",
+    "    adrp x5, {pan}",
+    "    ldrb w5, [x5, :lo12:{pan}]",
+    "    cbz  w5, 0f",
+    "    mrs  x4, S3_0_C4_C2_3",   // PAN
+    "    .inst 0xd500409f",        // msr pan, #0
+    "0:",
+    "__uaccess_nf_start:",
+    "    cmp  x2, #64",
+    "    b.lo 3f",
+    "2:  ldp  x6, x7, [x1]",
+    "    ldp  x8, x9, [x1, #16]",
+    "    ldp  x10, x11, [x1, #32]",
+    "    ldp  x12, x13, [x1, #48]",
+    "    stp  x6, x7, [x0]",
+    "    stp  x8, x9, [x0, #16]",
+    "    stp  x10, x11, [x0, #32]",
+    "    stp  x12, x13, [x0, #48]",
+    "    add  x1, x1, #64",
+    "    add  x0, x0, #64",
+    "    sub  x2, x2, #64",
+    "    cmp  x2, #64",
+    "    b.hs 2b",
+    "3:  cbz  x2, __uaccess_nf_end",
+    "    ldrb w3, [x1]",
+    "    strb w3, [x0]",
+    "    add  x1, x1, #1",
+    "    add  x0, x0, #1",
+    "    sub  x2, x2, #1",
+    "    b    3b",
+    "__uaccess_nf_end:",
+    "    cbz  w5, 6f",
+    "    msr  S3_0_C4_C2_3, x4",   // restore the caller's PAN
+    "6:  mov  x0, x2",
     "    ret",
     pan = sym PAN_MODE,
 );
@@ -373,6 +430,9 @@ extern "C" {
     static __uaccess_slow: u8;
     static __uaccess_cx_start: u8;
     static __uaccess_cx_end: u8;
+    fn __uaccess_nf_copy(dst: *mut u8, src: *const u8, len: usize) -> usize;
+    static __uaccess_nf_start: u8;
+    static __uaccess_nf_end: u8;
     static __uaccess_cx_fault: u8;
     fn __uaccess_load32(addr: usize, out: *mut u32) -> u32;
     static __uaccess_ld_start: u8;
@@ -400,6 +460,15 @@ pub fn fixup(pc: usize) -> Option<usize> {
     let end = core::ptr::addr_of!(__uaccess_ld_end) as usize;
     if pc >= start && pc < end { return Some(core::ptr::addr_of!(__uaccess_ld_fault) as usize); }
     None
+}
+
+/// Where to resume after a fault on a user address at `pc` inside [`copy_raw_nofault`]. The arch handler asks before it
+/// tries to resolve a kernel-mode fault.
+#[inline]
+pub fn fixup_nofault(pc: usize) -> Option<usize> {
+    let start = core::ptr::addr_of!(__uaccess_nf_start) as usize;
+    let end = core::ptr::addr_of!(__uaccess_nf_end) as usize;
+    (pc >= start && pc < end).then_some(end)
 }
 
 /// Single-copy-atomic (acquire) load of the aligned user word at `addr`;
@@ -445,6 +514,21 @@ pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize {
     // Free shootdown ack at every user copy (one relaxed load when idle).
     mm::paging::tlb_ack_copy();
     __uaccess_copy(dst, src, len)
+}
+
+/// [`copy_raw`] for code that holds a spin lock: a fault is not resolved (that may read a file and sleep) but ends the copy.
+/// Returns the number of bytes not copied, on aarch64 possibly up to 63 too many. The caller then drops its lock and makes
+/// the page present, or copies through a buffer. Linux: `pagefault_disable` around `copy_from_user_inatomic`.
+///
+/// # Safety
+/// As [`copy_raw`].
+#[inline]
+pub unsafe fn copy_raw_nofault(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    if len == 0 { return 0; }
+    // Injected only where a page can be absent: a kernel buffer always is there.
+    if (src as usize).min(dst as usize) < USER_END && mm::failinj::fail(mm::failinj::UACCESS) { return len; }
+    mm::paging::tlb_ack_copy();
+    __uaccess_nf_copy(dst, src, len)
 }
 
 /// Copy `len` bytes from user address `src` into kernel memory at `dst`.

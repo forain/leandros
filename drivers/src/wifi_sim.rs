@@ -1111,7 +1111,7 @@ pub struct HtPipe {
 impl HtPipe {
     pub fn new(bssid: [u8; 6], own: [u8; 6], hold: u32, dup: u32, loss: u32, reorder: bool, seed: u32) -> HtPipe {
         HtPipe { bssid, own, tid: 0, seq: 100, ba: None, held: Vec::new(), lost_max: None, rng: seed | 1, hold, dup, loss,
-                 reorder, agg: wh::RxAgg::default(), guard: wf::RxGuard::new(bssid, own), ready: VecDeque::new(),
+                 reorder, agg: wh::RxAgg::default(), guard: wf::RxGuard::new(bssid, own, false), ready: VecDeque::new(),
                  last_sn: None, scratch: alloc::vec![0u8; 2048], st: PipeStats::default() }
     }
 
@@ -1225,7 +1225,7 @@ impl HtPipe {
     }
 
     fn sta_rx(&mut self, f: &[u8], now: u64) {
-        if self.guard.check_addr(f).is_err() { self.st.dropped += 1; return; }
+        if self.guard.check_addr(f).and_then(|()| self.guard.check_key(f, None)).is_err() { self.st.dropped += 1; return; }
         if self.reorder {
             if let Some((tid, sn)) = wh::qos_tid_seq(f) {
                 if let Some(Some(r)) = self.agg.tids.get_mut(tid as usize) {

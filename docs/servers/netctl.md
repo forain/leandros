@@ -97,7 +97,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 | Field | Direction | Meaning |
 |---|---|---|
 | `ifindex` | in | Filter; 0 = all |
-| `elem_size` | in | The caller's element stride; 0 = the kernel's own. Must be at least the ABI-1 element size |
+| `elem_size` | in | The caller's element stride; 0 = the kernel's own. From the ABI-1 element size up to 4096, else `EINVAL` |
 | `elem_size` | out | The kernel's element size |
 | `cap` | in | Number of elements the buffer holds |
 | `buf` | in | Pointer to the buffer |

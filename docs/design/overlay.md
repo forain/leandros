@@ -116,6 +116,12 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   persistence across remount), each for the trusted. and the userxattr (`ux`) forms, on a tmpfs instance, the legacy
   `/tmp` root and the default f2fs `/home` (the `tmproot_` and `f2fsleg_` tags are the `VfsFs` layers).
 
+### Modes and ACLs
+
+* A new object's mode and ACLs are computed from its real parent (`OvlFs::created`, `xattr::acl_create`): the caller's umask,
+  or the parent's default ACL in its place. They are set on the object in the workdir, before the rename. `work` itself
+  has no ACLs; they are removed at mount. Test: `ovlmode` (runtests.py) compares with plain f2fs.
+
 ### redirect_dir (lane ovlwrite)
 
 * `redirect_dir=on` lets a merged or lower directory be renamed instead of `EXDEV`: the directory is copied up (no data),

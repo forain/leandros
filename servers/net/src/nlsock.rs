@@ -15,7 +15,6 @@ use alloc::vec::Vec;
 
 pub const NETLINK_KOBJECT_UEVENT: usize = 15;
 const MSG_TRUNC_F: usize = 0x20;
-const MAX_REQ: usize = 64 * 1024;
 const MAX_QUEUED: usize = 64;
 const MAX_QUEUED_NF: usize = 4096;
 /// Most uevents a socket can queue, however large its receive buffer (`set_rcvbuf`).
@@ -374,11 +373,14 @@ fn send(ofd: u32, data: Vec<u8>, to: (u32, u32)) -> Message {
     val_reply(data.len() as u64)
 }
 
+/// The longest request one send takes: Linux netlink_sendmsg's `sk_sndbuf - 32`.
+fn max_req(ofd: u32) -> usize { unix_sndbuf(ofd).saturating_sub(32) }
+
 pub fn send_buf(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
-    if len > MAX_REQ { return err_reply(-90); }
+    if len > max_req(ofd) { return err_reply(-90); }
     let to = match dest(ofd, addr_ptr, addrlen) { Ok(t) => t, Err(e) => return err_reply(e) };
-    let Some(mut data) = crate::try_zeroed_vec(len) else { return err_reply(-12) };
-    if !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
+    let Some(mut data) = crate::try_zeroed_vec(len) else { return err_reply(-105) };
+    if !dcopy_in(&mut data, buf_ptr) { return err_reply(-14); }
     send(ofd, data, to)
 }
 
@@ -387,16 +389,11 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
     let to = match dest(ofd, name.0, name.1) { Ok(t) => t, Err(e) => return err_reply(e) };
     let iov_ptr = match rd_usize(msghdr_ptr + 16) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let iovcnt = match rd_usize(msghdr_ptr + 24) { Ok(v) => v, Err(_) => return err_reply(-14) };
-    let mut data = Vec::new();
-    for i in 0..iovcnt.min(UIO_MAXIOV) {
-        let b = match rd_usize(iov_ptr + i * 16) { Ok(v) => v, Err(_) => return err_reply(-14) };
-        let l = match rd_usize(iov_ptr + i * 16 + 8) { Ok(v) => v, Err(_) => return err_reply(-14) };
-        if data.len() + l > MAX_REQ { return err_reply(-90); }
-        let at = data.len();
-        data.resize(at + l, 0);
-        if !ucopy_in(&mut data[at..], b) { return err_reply(-14); }
+    let max = max_req(ofd);
+    match gather_iovs(iov_ptr, iovcnt, None, |t| t <= max) {
+        Ok(data) => send(ofd, data, to),
+        Err(e) => err_reply(e),
     }
-    send(ofd, data, to)
 }
 
 /// The next datagram (a copy; `peek` leaves it queued), or -EAGAIN.
@@ -414,7 +411,7 @@ pub fn recv(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen_ptr: 
     let g = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
     let d = &g.data;
     let n = d.len().min(len);
-    if n > 0 && !ucopy_out(buf_ptr, &d[..n]) { return err_reply(-14); }
+    if n > 0 && !dcopy_out(buf_ptr, &d[..n]) { return err_reply(-14); }
     if addr_ptr != 0 && addrlen_ptr != 0 {
         let sa = rt::sockaddr_nl(g.from, g.groups);
         let cap = sched::uaccess::read_user::<u32>(addrlen_ptr).unwrap_or(0) as usize;
@@ -428,14 +425,13 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
     let (name_ptr, iov_ptr, iovcnt) = match (rd(0), rd(16), rd(24)) {
         (Ok(a), Ok(b), Ok(c)) => (a, b, c), _ => return err_reply(-14),
     };
+    // Before a datagram is taken: a bad vector must not lose it.
+    let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
     let g = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
     let d = &g.data;
     let mut off = 0usize;
-    for i in 0..iovcnt.min(UIO_MAXIOV) {
+    for &(b, l) in iovs.iter() {
         if off >= d.len() { break; }
-        let (b, l) = match (rd_usize(iov_ptr + i * 16), rd_usize(iov_ptr + i * 16 + 8)) {
-            (Ok(b), Ok(l)) => (b, l), _ => return err_reply(-14),
-        };
         let k = l.min(d.len() - off);
         if k > 0 && !ucopy_out(b, &d[off..off + k]) { return err_reply(-14); }
         off += k;

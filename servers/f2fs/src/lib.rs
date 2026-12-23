@@ -7659,7 +7659,7 @@ fn discard_new_inode(ms: &mut MountState, ino: u32) {
     durable::node_freed(ms, ino);
 }
 
-/// Inodes pinned by the kernel's private file mappings (`pin_inode`): a
+/// Inodes pinned by a change that runs (`InodeOps::pin_inode`) and by the kernel's private file mappings (`pin_inode`): a
 /// mapping outlives the descriptor it was made from, and its pages are read
 /// on first touch, so the inode must survive an unlink/rename-over exactly as
 /// an open descriptor makes it. One entry per mapped inode (the kernel
@@ -7677,6 +7677,14 @@ pub fn page_cache_key(port: u32, ino: u32) -> u64 {
 /// Pin inode `ino` of the mount on `port` against reclaim (see MMAP_PINS).
 pub fn pin_inode(port: u32, ino: u32) {
     MMAP_PINS.lock().push((port, ino));
+}
+
+/// `pin_inode` for a request: false when there is no memory for the pin.
+fn try_pin_inode(port: u32, ino: u32) -> bool {
+    let mut pins = MMAP_PINS.lock();
+    if pins.try_reserve(1).is_err() { return false; }
+    pins.push((port, ino));
+    true
 }
 
 /// Drop one pin taken by `pin_inode`.
@@ -9170,7 +9178,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
     if others.is_empty() { return None; }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
-        || vfs_server::list_mounts().iter().any(|e| e.in_use && e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
+        || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
         || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
         return Some(-16);
     }

@@ -259,8 +259,13 @@ pub mod mm {
     use super::*;
 
     pub fn phys_to_virt(phys: usize) -> usize { unsafe { sys::kapi_phys_to_virt(phys as u64) } }
-    /// Physical address of a direct-map address (0 for a module-image address: not DMA-able).
-    pub fn virt_to_phys(va: usize) -> usize { super::sys_common::virt_to_phys(va).unwrap_or(0) as usize }
+    /// Physical address of `[va, va + len)`. `None`, and a line in the log, when there is no single one: a module-image address, or
+    /// heap memory above 4 KiB, which may consist of scattered pages. DMA buffers come from `buddy` or `atomic_pool`.
+    #[track_caller]
+    pub fn virt_to_phys_range(va: usize, len: usize) -> Option<usize> {
+        let _ = len; // the kernel refuses every address outside the direct map, and the direct map is contiguous
+        super::sys_common::virt_to_phys(va).map(|p| p as usize)
+    }
 
     /// The kernel's `mm::dma_cache` clean / invalidate over `kapi_dma_sync` (`dma_dir::CLEAN` / `INVALIDATE`; no-ops off aarch64).
     /// `va` is a direct-map or `kva` window address.
@@ -927,9 +932,28 @@ pub mod pm {
 pub mod sys_common {
     use super::*;
     use kmod_abi::KIrqHandler;
-    /// Physical address of a direct-map address, or None for a module-image address (not DMA-able).
+    /// Physical address of a direct-map address. `None`, and a line in the module's log that names the caller, for a module-image
+    /// address or heap memory in scattered pages (not DMA-able).
+    #[track_caller]
     pub fn virt_to_phys(va: usize) -> Option<u64> {
-        match unsafe { sys::kapi_virt_to_phys(va) } { u64::MAX => None, p => Some(p) }
+        let p = unsafe { sys::kapi_virt_to_phys(va) };
+        if p != u64::MAX { return Some(p); }
+        static REFUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let n = REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            // On the stack: the heap may be exhausted here. A line that is too long is cut.
+            struct Line { b: [u8; 224], n: usize }
+            impl core::fmt::Write for Line {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    for &c in s.as_bytes().iter().take(self.b.len() - self.n) { self.b[self.n] = if c.is_ascii() { c } else { b'?' }; self.n += 1; }
+                    Ok(())
+                }
+            }
+            let mut l = Line { b: [0; 224], n: 0 };
+            let _ = core::fmt::write(&mut l, format_args!("BUG: physical address asked for memory a device cannot reach as one buffer: va={:#x} from {}", va, core::panic::Location::caller()));
+            super::serial_raw(core::str::from_utf8(&l.b[..l.n]).unwrap_or(""));
+        }
+        None
     }
     pub fn can_sleep() -> bool { unsafe { sys::kapi_can_sleep() } }
     pub fn sleep_until(ns: u64) { unsafe { sys::kapi_sleep_until(ns) } }

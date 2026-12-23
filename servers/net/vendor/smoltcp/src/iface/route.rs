@@ -147,7 +147,9 @@ impl Routes {
     }
 
     pub(crate) fn lookup(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
-        assert!(addr.is_unicast());
+        if !addr.is_unicast() {
+            return None;
+        }
 
         self.storage
             .iter()
@@ -163,6 +165,8 @@ impl Routes {
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
             .map(|route| route.via_router)
+            // LEANDROS: a router that is no unicast address is no route.
+            .filter(|router| router.is_unicast())
     }
 }
 

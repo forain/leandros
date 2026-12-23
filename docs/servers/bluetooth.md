@@ -90,7 +90,7 @@ Replies / events (btd -> client):
 | 0x84 | CLOSED         | cid:u16 reason:u8 (status code) |
 | 0x85 | INCOMING       | cid:u16 bdaddr[6] psm:u16 peer_mtu:u16 |
 | 0x86 | LINK           | bdaddr[6] up:u8 incoming:u8 (BR/EDR ACL up/down; sent to LISTEN owners) |
-| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
+| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
 | 0x91 | RESULT         | op:u8 status:u8 |
 | 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead) name… |
 
@@ -100,12 +100,15 @@ Status codes: 0 ok, 1 no controller/not ready, 2 page timeout (unreachable), 3 a
 
 Semantics:
 - CONNECT brings up the ACL link if needed (Create_Connection). For any PSM other than SDP (1) the
-  link is first **authenticated + encrypted** (HID 0x11/0x13 require it): stored link key, else SSP
-  (we are IO cap NoInputNoOutput -> just-works; numeric comparison auto-accepted), else legacy
-  PIN `0000`. Then L2CAP basic mode, our MTU 672, peer MTU from its config request.
+  device must be paired (else status 3 at once) and the link is first made **secure** with the stored
+  link key ([Security rules](#h-security-rules)); a paired device's SDP channel needs that too. CONNECT never pairs.
+  Then L2CAP basic mode, our MTU 672, peer MTU from its config request.
+- PAIR opens a pairing for that one address, for at most 55 s: SSP (we are IO cap NoInputNoOutput ->
+  just-works; numeric comparison auto-accepted), else legacy PIN `0000`. For a device that is already
+  paired it checks the stored key and replaces it only if the device no longer accepts it.
 - Channels belong to the client socket that opened/accepted them; when it disconnects btd closes
   them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy).
-- Incoming channels on a listened PSM are accepted and configured by btd; the client sees INCOMING
+- Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
   only when the channel is open. Unlistened PSMs get "PSM not supported".
 - SEND payload <= peer_mtu (larger SDUs are dropped with a log line). btd fragments into ACL.
   SEND on an unknown/foreign cid answers CLOSED(cid, 8).
@@ -123,12 +126,13 @@ The COSMIC Bluetooth applet (bluer 0.17) and Settings > Bluetooth (bluez-zbus) t
 serves as the system bus) exports `/org/bluez` (AgentManager1, ProfileManager1), `/org/bluez/hci0`
 (Adapter1, only while btd reports a ready controller) and `/org/bluez/hci0/dev_AA_BB_..` (Device1),
 ObjectManager at `/`. StartDiscovery = btd SCAN in 30 s rounds (Discovering stays true) until
-StopDiscovery (10 min cap); Pair = PAIR; RemoveDevice = REMOVE; Disconnect = DISCONNECT.
-Connect on an input-class device (major class 5) appends `AA:BB:CC:DD:EE:FF` to bthid's spool
+StopDiscovery (10 min cap); Pair = PAIR (`Already Exists` for a paired device); RemoveDevice = REMOVE; Disconnect = DISCONNECT.
+Connect on an input-class device (major class 5) pairs it first if it is not paired, then appends `AA:BB:CC:DD:EE:FF` to bthid's spool
 `/run/bluetooth/bthid.connect` (bthid creates it root:bluetooth 0660) and waits up to 15 s for the link; other
 devices get an SDP channel held open until Disconnect. Connected/Paired come from btd DEVICES,
 polled every 1.5 s. Powered is a soft switch (btd keeps the controller up). Agents are accepted
-and never called (btd pairs just-works). Test: `dbus-run-session -- leandros-sysbus bluez-test`
+and never called (btd pairs just-works). When a paired device does not accept its key, Connect fails with
+`br-connection-key-missing` (as BlueZ); the user removes the device and pairs it again. Test: `dbus-run-session -- leandros-sysbus bluez-test`
 (regress), which runs `bttest serve SOCK KEYS` (btd on the scripted controller).
 
 ## D. Pi 5 transport: UART HCI bring-up (`drivers/src/bt/`)
@@ -217,10 +221,10 @@ The lanes `pibtreconn`, `pibtacl` and `pibtrole` made this reliable enough to re
   (`bdaddr`, `up`, `incoming`) to LISTEN owners, so `bthid` retries a BUSY once after 2 s and falls back to a
   connect after 3 s of silence from a LINK. A failed outgoing connect never tears down an existing session,
   duplicate PSM channels are closed, and incoming channels from unlisted addresses are closed.
-- **Security on incoming links.** A bonded device's incoming link gets `start_security` and the 20 s grace; a
-  non-SDP L2CAP request on an unencrypted link answers "pending, authentication" (channel state `WaitSecurity`)
-  and completes on encryption, or is refused with a security block. An `IO_CAP_REQUEST` with no PAIR or outgoing
-  channel is refused.
+- **Security on incoming links.** Only bonded devices (or one being paired) may connect. A bonded device's incoming
+  link gets `start_security` and the 20 s grace; a non-SDP L2CAP request on a link that is not secure yet answers
+  "pending, authentication" (channel state `WaitSecurity`) and completes when it is, or is refused with a security
+  block. The rules are in the [next section](#h-security-rules).
 - **Role.** `ACCEPT_CONN` now accepts as **central** (role `0x00`) by default; `--accept-peripheral`,
   `BTD_ACCEPT_PERIPHERAL=1` or `/etc/btd.accept-peripheral` select the old peripheral role.
 - **ACL robustness.** A new `CONN_COMPLETE` drops an older Up link for the same address (stale link), and a
@@ -231,6 +235,29 @@ The lanes `pibtreconn`, `pibtacl` and `pibtrole` made this reliable enough to re
 Status: the lane note recorded the reconnect as unverified (the pad was asleep, outbound page timeout `0x04`);
 it was later verified end to end: on 2026-10-28, on the Pi 5 good kernel `f51a46029ffb`, the 8BitDo Lite 2 gamepad
 auto-reconnected (user-confirmed). Incoming connection under role `0x00` showed `event2` and PSMs 0x11/0x13 open.
+
+## H. Security rules
+
+`lib/bt-host/src/host.rs` follows BlueZ and the Linux HCI core:
+
+- **Pairing needs the user.** Every kind of pairing (legacy PIN, SSP; SMP is always refused) is answered positively only
+  while a PAIR request for that address is open. Connections, those of `bthid` included, never count as one.
+- **Keys stay.** A stored link key is replaced only inside a PAIR request, never by a weaker kind of key (legacy PIN <
+  unauthenticated P-192 < unauthenticated P-256 < authenticated P-192 < authenticated P-256; debug keys are never taken),
+  and it stays stored until the new one has arrived. Only REMOVE deletes it.
+- **Secure link.** btd authenticated the device itself with the stored key (in whichever role; encryption or
+  authentication started by the device is no substitute), encryption is on, and the encryption key has 7 to 16 bytes
+  (`Read_Encryption_Key_Size`, read again after every key refresh). A key made with Secure Connections needs AES-CCM.
+  Channels open and carry data only on a secure link; the one exception is SDP to a device that is not paired. When
+  encryption goes off, data stops until the device has been authenticated again, for at most 10 s.
+- **Failure.** A paired device that fails any of this is disconnected (reason 0x05). Its key is kept, clients get status 3,
+  btd logs it, and after a rejected key DEVICE has flag 16.
+- **Connectable** (page scan) only while a paired device exists or a pairing is open; never discoverable (no inquiry
+  scan). Calls from other addresses are rejected.
+
+A keyboard that was reset or paired with another computer therefore stops connecting until the user removes it and
+pairs it again: Settings > Bluetooth, or `btctl remove ADDR` and `btctl pair ADDR` (`btctl devices` marks it
+"key rejected"). `btctl pair ADDR` alone also works, it replaces the key in place.
 
 ## Supervision
 

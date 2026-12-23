@@ -173,7 +173,14 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
     if rc == 0 { return Ok(()); }
     MATCHES.lock().retain(|e| e.0 != h);
     drop_func(h);
-    match Arc::try_unwrap(f) { Ok(f) => Err(f), Err(_) => Ok(()) }
+    match Arc::try_unwrap(f) {
+        Ok(f) => {
+            // The next driver must find no endpoint of this one.
+            usb::xhci::release_eps(&f.hc, f.slot, f.config_value);
+            Err(f)
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 /// Handles whose device left while the owner's Upper gate was closed (a refused unload in flight):
@@ -324,7 +331,7 @@ pub extern "C" fn kapi_usb_intr_out(pipe: u64, buf: *const u8, len: usize) -> i3
     if e.pipe.set_report_nowait(unsafe { core::slice::from_raw_parts(buf, len) }) { 0 } else { -16 }
 }
 
-/// Forget the pipe. The endpoint stays configured until the device leaves.
+/// Forget the pipe. The endpoint stays configured until the driver gives the function back or the device leaves.
 #[no_mangle]
 pub extern "C" fn kapi_usb_intr_close(pipe: u64) {
     let mut found = None;
@@ -383,7 +390,7 @@ pub extern "C" fn kapi_usb_bulk(pipe: u64, op: u32, arg: u64, buf: *mut u8, len:
     match r { Ok(n) => n as isize, Err(e) => usb_errno(e) as isize }
 }
 
-/// Forget the pipe. The endpoints stay configured until the device leaves.
+/// Forget the pipe. The endpoints stay configured until the driver gives the function back or the device leaves.
 #[no_mangle]
 pub extern "C" fn kapi_usb_bulk_close(pipe: u64) {
     let mut found = None;
@@ -406,7 +413,10 @@ pub fn usb_class_teardown(p: u64) {
         drop_func(h);
         if gone { continue; } // the device left during a refused unload: nothing to hand back
         match (m, Arc::try_unwrap(f)) {
-            (Some(m), Ok(f)) => { if !usb::class::requeue(m, f) { crate::kmod::log("[kmod] usb teardown: device already left, function dropped\n"); } }
+            (Some(m), Ok(f)) => {
+                usb::xhci::release_eps(&f.hc, f.slot, f.config_value);
+                if !usb::class::requeue(m, f) { crate::kmod::log("[kmod] usb teardown: device already left, function dropped\n"); }
+            }
             (Some(_), Err(_)) => crate::kmod::log("[kmod] usb teardown: function still referenced, not requeued\n"),
             _ => {}
         }

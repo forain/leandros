@@ -346,10 +346,15 @@ fn events_and_data_routed() {
     d.bus.fw_send(sdpcm::CHAN_GLOM, &[0; 8]);
     let mut sink = Sink::default();
     d.poll(&mut sink, 1000).unwrap();
-    assert_eq!(sink.events, vec![ev]);
+    assert_eq!(sink.events, vec![ev.clone()]);
     assert_eq!(sink.data, vec![big]);
     assert_eq!(d.sdpcm.stats.rx_glom_dropped, 1);
     assert!(!d.sdpcm.rx_pending);
+    // The channel decides, not the EtherType.
+    d.bus.fw_send_eth(sdpcm::CHAN_DATA, &ev, 0);
+    let mut sink = Sink::default();
+    d.poll(&mut sink, 1000).unwrap();
+    assert!(sink.events.is_empty() && sink.data.is_empty());
     // Nothing queued: poll returns immediately.
     let mut sink = Sink::default();
     d.poll(&mut sink, 1000).unwrap();
