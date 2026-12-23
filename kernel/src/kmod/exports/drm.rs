@@ -113,6 +113,9 @@ pub extern "C" fn kapi_drm_any_master() -> bool { drivers::drm_device_interface:
 /// HPD uevent for DRM card `minor`.
 #[no_mangle]
 pub extern "C" fn kapi_drm_hotplug(minor: u8) { evdev_server::hp_drm_change(minor) }
+/// `link-status` of extra connector `idx` goes BAD (cleared by the next modeset of it).
+#[no_mangle]
+pub extern "C" fn kapi_drm_link_bad(idx: u32) { drivers::gpu_kms::link_bad(idx as usize) }
 
 /// `[presents, present_errors, vblank_time_ns?]` as `drm_device_interface::ext_present_stats` returns them.
 #[no_mangle]

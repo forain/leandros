@@ -582,6 +582,7 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
     let mut ours = false;
     let mut vbl = false;
     let mut hpd_seen = false;
+    let mut ext_seen = false;
     if master & MASTER_DE_PIPE_A != 0 {
         let iir = m.r(DE_PIPE_IIR);
         if iir != 0 {
@@ -597,6 +598,10 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
         if master & bit != 0 {
             let v = m.r(iir);
             if v != 0 { m.w(iir, v); }
+            if v != 0 && (bit == MASTER_DE_PIPE_B || bit == MASTER_DE_PIPE_C) {
+                super::pipeb_stub::pipe_irq((bit == MASTER_DE_PIPE_C) as usize, v);
+                ext_seen = true;
+            }
             if iir == SDEIIR && v & SDE_HPD_BITS != 0 {
                 // Latch the per-port pulse status (write-1-to-clear), hand it to
                 // the i915-hpd thread. No locks here.
@@ -613,7 +618,9 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
         let _ = check(true);
         // drm_crtc_handle_vblank: the counter and the vblank start time.
         if vbl { crate::kenv::drm::vblank_handle(0, frame_now(), vblank_ts(now())); }
-    } else if hpd_seen {
+    } else if hpd_seen || ext_seen {
+        // An external monitor's flips while the panel stands still are ours too: counted as an
+        // unknown source they turned the display interrupt off after half an hour.
         IRQ_IDLE_STREAK.store(0, Ordering::Relaxed);
     } else if IRQ_IDLE_STREAK.fetch_add(1, Ordering::Relaxed) > 100_000 {
         // An interrupt source we do not handle keeps firing: leave the

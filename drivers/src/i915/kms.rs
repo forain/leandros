@@ -795,6 +795,13 @@ pub(super) fn ext_fb_regs(token: u32) -> Option<(u32, u32, u32, u32, hw::Tiling,
         if fb.tiling == hw::Tiling::YCcs { hw::plane_aux_dist(fb.offset, fb.aux_off, fb.aux_pitch)? } else { 0 }))
 }
 
+/// Is the rendering into framebuffer `token` finished (implicit sync), without waiting? A
+/// framebuffer that is gone is ready: the flip itself refuses it.
+pub(super) fn ext_fb_ready(token: u32) -> bool {
+    let fb = FBS.lock().get(token.wrapping_sub(1) as usize).copied().flatten();
+    fb.map_or(true, |fb| uapi::kms_bo_wait(fb.obj, 0))
+}
+
 /// Flush the dirty rows of a framebuffer an external pipe is about to scan out.
 pub(super) fn ext_flip_flush(token: u32) {
     let Some(fb) = FBS.lock().get(token.wrapping_sub(1) as usize).copied().flatten() else { return };

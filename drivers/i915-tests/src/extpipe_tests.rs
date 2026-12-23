@@ -318,3 +318,21 @@ fn check_cfg_judges_new_pipes_together() {
     // and a pipe the commit turns off no longer counts
     assert_eq!(x.check_cfg(&g, &[(c, None)]), Ok(()));
 }
+
+/// A flip is on screen when the counter moved and the surface shows, not before; it never waits
+/// for ever.
+#[test]
+fn flip_state_follows_the_pipe() {
+    use FlipState::*;
+    let s = Some(0x4000_0000);
+    assert_eq!(flip_state(7, 7, s, 0x4000_0000, 1000), Wait);
+    assert_eq!(flip_state(7, 8, s, 0x4100_0000, 1000), Wait);
+    assert_eq!(flip_state(7, 8, s, 0x4000_0004, 1000), Done);
+    assert_eq!(flip_state(u32::MAX, 0, s, 0x4000_0000, 1000), Done);
+    assert_eq!(flip_state(7, 10, s, 0x4100_0000, 1000), Stuck);
+    // the pipe was turned off under the flip
+    assert_eq!(flip_state(7, 7, s, 0x4000_0000, FLIP_STUCK_NS), Stuck);
+    // event only
+    assert_eq!(flip_state(7, 7, None, 0, 1000), Wait);
+    assert_eq!(flip_state(7, 8, None, 0, 1000), Done);
+}

@@ -251,6 +251,9 @@ pub fn hotplug(minor: u8) { kmod_kapi::drm::hotplug(minor) }
 /// DRM connector-change uevent for card `minor` (mirror of `drivers/src/kenv.rs`).
 pub fn drm_hotplug(minor: u8, _conn: u32) { hotplug(minor) }
 
+/// `link-status` of extra connector `idx` goes BAD (mirror of `drivers/src/kenv.rs`).
+pub fn drm_link_bad(idx: usize) { kmod_kapi::drm::link_bad(idx as u32) }
+
 /// True when some VT has a DRM master.
 pub fn any_master() -> bool { kmod_kapi::drm::any_master() }
 
