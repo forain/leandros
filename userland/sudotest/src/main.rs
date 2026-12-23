@@ -965,7 +965,7 @@ fn limit_row(text: &str, name: &str) -> Option<(String, String)> {
 /// getrlimit/setrlimit calls would refuse every su and sudo session. A limits.d
 /// file sets limits for leandro only; the session must open with exactly those,
 /// raise a hard limit the (unprivileged) caller had lowered, and leave root
-/// alone. The file is removed at the end.
+/// alone. The file is removed at the end, also when this program is killed.
 fn limits_checks(t: &mut T) {
     const F: &str = "/etc/security/limits.d/zz-sudotest.conf";
     const SHOW: &str = "cat /proc/self/limits";
@@ -991,9 +991,20 @@ fn limits_checks(t: &mut T) {
     let before = nofile(&run(As::Root, &[SU, "leandro", "-c", SHOW], &[], ""));
     let conf = "leandro soft nofile 1234\nleandro hard nofile 4321\nleandro - core 0\n";
     let _ = std::fs::create_dir_all("/etc/security/limits.d");
+    // Waits for the end of its input, which comes when this process ends, however it ends. In a group of its own, so a
+    // kill of the test's group does not take it along.
+    use std::os::unix::process::CommandExt;
+    let guard = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("read -r x; rm -f {F}")])
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn();
+    t.check("limits: a helper removes the file if the test is killed", guard.is_ok(), &none);
+    let Ok(mut guard) = guard else { return };
     let wrote = std::fs::write(F, conf).is_ok();
     t.check("limits: limits.d is writable", wrote, &none);
     if !wrote {
+        let _ = guard.wait(); // closes its input first
         return;
     }
     let ok = |o: &Out| {
@@ -1014,6 +1025,7 @@ fn limits_checks(t: &mut T) {
     let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
     t.check("limits: `nofile unlimited` becomes nr_open", o.code == 0 && nofile(&o) == pair(&nr, &nr), &o);
     let gone = std::fs::remove_file(F).is_ok();
+    let _ = guard.wait();
     let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
     t.check("limits: without the file the old limits are back", gone && before.is_some() && nofile(&o) == before, &o);
 }
