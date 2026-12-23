@@ -2722,6 +2722,43 @@ pub fn realtime_to_monotonic_ns(realtime_ns: u64) -> u64 {
     (realtime_ns as i64).saturating_sub(off).max(0) as u64
 }
 
+/// How long the machine has been asleep (S3) since boot. CLOCK_BOOTTIME counts
+/// it, CLOCK_MONOTONIC does not.
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn slept_ns() -> u64 { SLEPT_NS.load(Ordering::Relaxed) }
+
+/// CLOCK_BOOTTIME: `monotonic_ns` plus the time asleep.
+#[inline]
+pub fn boottime_ns() -> u64 { monotonic_ns().saturating_add(slept_ns()) }
+
+/// The monotonic reading at the CLOCK_BOOTTIME instant `ns` if the machine does
+/// not sleep any more (0 = already due).
+#[inline]
+pub fn boottime_to_monotonic_ns(ns: u64) -> u64 { ns.saturating_sub(slept_ns()) }
+
+/// The machine was asleep for `ns` while the monotonic clock stood still: move
+/// CLOCK_BOOTTIME and CLOCK_REALTIME on. Only the clocks: whoever waits for one
+/// of them is moved by the kernel's `clock_slept_waiters`. Any context.
+pub fn clock_slept(ns: u64) {
+    SLEPT_NS.fetch_add(ns, Ordering::Relaxed);
+    REALTIME_OFFSET_NS.fetch_add(ns as i64, Ordering::Relaxed);
+    clock_publish();
+}
+
+/// The wall-clock second the machine was booted (`btime` of /proc/stat).
+pub fn boot_epoch_secs() -> u64 {
+    REALTIME_OFFSET_NS.load(Ordering::Relaxed).saturating_sub(slept_ns() as i64).max(0) as u64 / 1_000_000_000
+}
+
+/// Set in `Task::rt_wait` when the instant is one of CLOCK_BOOTTIME.
+const WAIT_BOOTTIME: u64 = 1 << 63;
+
+/// The monotonic deadline of a `Task::rt_wait` instant.
+fn wait_to_monotonic_ns(at: u64) -> u64 {
+    if at & WAIT_BOOTTIME != 0 { boottime_to_monotonic_ns(at & !WAIT_BOOTTIME) } else { realtime_to_monotonic_ns(at) }
+}
+
 /// Nanosecond clock source registered by the kernel at boot, used to stamp
 /// filesystem inode times (UTIME_NOW etc.) so `stat` agrees with what
 /// `clock_gettime(CLOCK_REALTIME)` hands userspace. The kernel wires this to
@@ -5199,30 +5236,40 @@ pub fn block_on_poll_prepare_masked(deadline: u64, mask: u64) {
 /// clock step re-translates its deadline (`realtime_waiters_clock_was_set`).
 /// The waiter calls [`realtime_wait_done`] once its park is over.
 pub fn block_on_poll_prepare_realtime(rt_ns: u64, mask: u64) {
+    prepare_until(rt_ns.clamp(1, !WAIT_BOOTTIME), mask);
+}
+
+/// The same until the CLOCK_BOOTTIME instant `ns`, which a sleep of the machine
+/// brings nearer.
+pub fn block_on_poll_prepare_boottime(ns: u64, mask: u64) {
+    prepare_until(ns.min(!WAIT_BOOTTIME) | WAIT_BOOTTIME, mask);
+}
+
+fn prepare_until(at: u64, mask: u64) {
     let pid = current_pid();
-    let deadline = realtime_to_monotonic_ns(rt_ns).max(1);
+    let deadline = wait_to_monotonic_ns(at).max(1);
     {
         let mut rq = RUN_QUEUE.lock();
         rq.block_on_port_until(pid, POLL_WAIT_CHANNEL, deadline, mask);
-        if let Some(t) = rq.find_pid_mut(pid) { t.rt_wait = rt_ns.max(1); }
+        if let Some(t) = rq.find_pid_mut(pid) { t.rt_wait = at; }
     }
     register_poll_deadline(deadline);
 }
 
-/// The calling task is no longer waiting for a wall-clock instant.
+/// The calling task is no longer waiting for a wall-clock or boot-time instant.
 pub fn realtime_wait_done() {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.rt_wait = 0; }
 }
 
-/// The wall clock was stepped (`clock_settime`/`settimeofday`): move every
-/// parked wall-clock waiter's deadline to its instant's new monotonic
+/// The wall clock was stepped (`clock_settime`/`settimeofday`) or the machine
+/// was asleep: move every parked wall-clock and boot-time waiter's deadline to its instant's new monotonic
 /// reading, and arm the earliest. A waiter whose instant has now passed is
 /// released by the deadline service; one whose instant moved later simply
 /// stays parked longer (Linux re-programs absolute CLOCK_REALTIME hrtimers
 /// the same way in `clock_was_set`).
 pub fn realtime_waiters_clock_was_set() {
-    let min = RUN_QUEUE.lock().retarget_rt_waiters(realtime_to_monotonic_ns);
+    let min = RUN_QUEUE.lock().retarget_rt_waiters(wait_to_monotonic_ns);
     if min != u64::MAX {
         NEXT_POLL_DEADLINE.fetch_min(min, Ordering::Relaxed);
         register_poll_deadline(min);

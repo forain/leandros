@@ -530,6 +530,8 @@ fn get_or_create_console<'a>(pid: u32, tbl: &'a mut alloc::vec::Vec<ConsoleTermi
 
 #[derive(Clone, Copy)]
 struct PosixTimer {
+    /// A CLOCK_BOOTTIME timer: the time the machine sleeps counts.
+    boottime:    bool,
     in_use:      bool,
     signo:       u32,
     interval:    u64, // repeat interval in ns (0 = one-shot)
@@ -573,7 +575,7 @@ struct PosixTimer {
 
 impl PosixTimer {
     const fn new() -> Self {
-        Self { in_use: false, signo: 0, interval: 0, deadline: 0, overrun: 0, overrun_last: 0, owner_pid: 0,
+        Self { boottime: false, in_use: false, signo: 0, interval: 0, deadline: 0, overrun: 0, overrun_last: 0, owner_pid: 0,
                sigev_value: 0, target_tid: 0, target_start: 0, clock: CK_MONO, realtime: false, abs_rt: false,
                clock_of: 0, clock_start: 0, room: 0 }
     }
@@ -1086,7 +1088,9 @@ fn write_itimerspec(ptr: usize, interval_ns: u64, value_ns: u64) -> bool {
 /// `timer_create`'s clock ids (validated by the kernel's `sys_timer_create`
 /// before they get here).
 const CLOCK_REALTIME:           u32 = 0;
+const CLOCK_BOOTTIME:           u32 = 7;
 const CLOCK_REALTIME_ALARM:     u32 = 8;
+const CLOCK_BOOTTIME_ALARM:     u32 = 9;
 const CLOCK_TAI:                u32 = 11;
 
 fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u64, target_tid: u32,
@@ -1112,7 +1116,8 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
     if clock_start != 0 && OTHERS.lock().try_reserve(1).is_err() { return err_reply(-11); }
     let Some(room) = sched::sigq_timer_new() else { return err_reply(-11) }; // RLIMIT_SIGPENDING
     tbl.timers[slot] = PosixTimer { in_use: true, signo, owner_pid: pid, sigev_value, target_tid, target_start,
-                                    clock, realtime, clock_of, clock_start, room, ..PosixTimer::new() };
+                                    clock, realtime, boottime: matches!(clockid, CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM),
+                                    clock_of, clock_start, room, ..PosixTimer::new() };
     if clock_start != 0 {
         if let Some(i) = tbls[..timer_hwm()].iter().position(|t| t.in_use && t.pid == pid) {
             OTHERS.lock().push(Other { of: clock_of, owner: pid, tbl: i, idx: slot });
@@ -1191,6 +1196,8 @@ fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: boo
         let target = if t.clock == CK_MONO && t.realtime {
             t.abs_rt = true;
             sched::realtime_to_monotonic_ns(value_ns)
+        } else if t.boottime {
+            sched::boottime_to_monotonic_ns(value_ns)
         } else {
             value_ns
         };
@@ -1319,14 +1326,22 @@ pub fn service_cpu_timers(tid: u32) {
 /// `clock_was_set` re-programs them. Relative ones keep their interval.
 pub fn timers_clock_was_set(old_off: i64, new_off: i64) {
     if old_off == new_off { return; }
-    let delta = new_off.wrapping_sub(old_off);
+    timers_move(new_off.wrapping_sub(old_off), |t| t.abs_rt);
+}
+
+/// The machine was asleep for `ns`: CLOCK_BOOTTIME timers are that much nearer.
+pub fn timers_slept(ns: u64) { timers_move(ns as i64, |t| t.boottime); }
+
+/// Bring the armed timers `which` picks `delta` nearer: their clock went that far
+/// ahead of the monotonic one.
+fn timers_move(delta: i64, which: fn(&PosixTimer) -> bool) {
     let mut earliest = u64::MAX;
     {
         let mut tbls = TIMER_TABLES.lock();
         let hwm = timer_hwm();
         for tbl in tbls[..hwm].iter_mut().filter(|t| t.in_use) {
             for t in tbl.timers.iter_mut() {
-                if !t.in_use || !t.abs_rt || t.deadline == 0 { continue; }
+                if !t.in_use || !which(t) || t.deadline == 0 { continue; }
                 t.deadline = (t.deadline as i64).saturating_sub(delta).max(1) as u64;
                 earliest = earliest.min(t.deadline);
             }

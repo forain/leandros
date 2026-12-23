@@ -4889,8 +4889,9 @@ struct TimerFdEntry {
     deadline_ns:  u64,
     interval_ns:  u64,   // 0 = one-shot
     expirations:  u64,   // accumulated unread expiration count
-    /// CLOCK_REALTIME (0) or CLOCK_MONOTONIC (1): decides how a
-    /// TFD_TIMER_ABSTIME `it_value` is read at settime.
+    /// CLOCK_REALTIME (0), CLOCK_MONOTONIC (1) or CLOCK_BOOTTIME (7): decides how a
+    /// TFD_TIMER_ABSTIME `it_value` is read at settime. A sleep of the machine
+    /// moves every BOOTTIME deadline (`timerfd_slept`).
     clockid:      u32,
     /// Armed with TFD_TIMER_ABSTIME on CLOCK_REALTIME: the deadline is a wall
     /// instant, so a clock step moves the monotonic `deadline_ns` with it
@@ -10442,7 +10443,6 @@ fn gen_cgroup_writable(pid: u32, c: cgroupfs::Ctl, data: &Text) -> Option<VnodeK
 fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]) -> Option<usize> {
     let ticks = sched::ticks();
     let uptime_sec  = ticks / 100;
-    let uptime_frac = (ticks % 100) / 10; // tenths of a second
 
     // The resolver configuration follows the DHCP lease: the network's own
     // name server (QEMU's 10.0.2.3, vmnet's gateway, a LAN's DNS) answers
@@ -10592,9 +10592,11 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
 
     if path == b"/proc/uptime" {
         let mut p = 0;
-        p = write_u32(buf, p, uptime_sec as u32);
-        p = write_lit(buf, p, b".");
-        p = write_u32(buf, p, uptime_frac as u32);
+        // CLOCK_BOOTTIME: the time asleep counts.
+        let cs = sched::boottime_ns() / 10_000_000;
+        p = write_u64(buf, p, cs / 100);
+        p = write_lit(buf, p, if cs % 100 < 10 { b".0" } else { b"." });
+        p = write_u64(buf, p, cs % 100);
         p = write_lit(buf, p, b" ");
         p = write_u32(buf, p, uptime_sec as u32); // idle ≈ uptime (no SMP idle accounting)
         p = write_lit(buf, p, b".0\n");
@@ -10699,8 +10701,8 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
             p = write_lit(buf, p, b" 0 0\n");
         }
         p = write_lit(buf, p, b"btime ");
-        // When the monotonic clock was 0, by the wall clock as it is set now (so is Linux's).
-        p = write_u64(buf, p, (sched::realtime_offset_ns() / 1_000_000_000).max(0) as u64);
+        // When CLOCK_BOOTTIME was 0, by the wall clock as it is set now (so is Linux's).
+        p = write_u64(buf, p, sched::boot_epoch_secs());
         p = write_lit(buf, p, b"\nctxt ");
         p = write_u64(buf, p, sched::slot::DISPATCHES.load(core::sync::atomic::Ordering::Relaxed));
         // `processes` is forks since boot (the last pid is the best count
@@ -16729,6 +16731,8 @@ fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, 
             sched::monotonic_ns().saturating_add(value_ns)
         } else if e.clockid == TFD_CLOCK_REALTIME {
             sched::realtime_to_monotonic_ns(value_ns)
+        } else if e.clockid == TFD_CLOCK_BOOTTIME {
+            sched::boottime_to_monotonic_ns(value_ns)
         } else {
             value_ns
         };
@@ -16810,6 +16814,7 @@ const TFD_TIMER_ABSTIME: u32 = 1;
 const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
 /// The `clockid` a CLOCK_REALTIME timerfd records.
 const TFD_CLOCK_REALTIME: u32 = 0;
+const TFD_CLOCK_BOOTTIME: u32 = 7;
 
 /// The wall clock was stepped (clock_settime / settimeofday): the realtime
 /// offset went from `old_off` to `new_off` (CLOCK_REALTIME = monotonic + off).
@@ -16826,7 +16831,16 @@ const TFD_CLOCK_REALTIME: u32 = 0;
 /// Called by the kernel after the offset is stored, with no lock held.
 pub fn timerfd_clock_was_set(old_off: i64, new_off: i64) {
     if old_off == new_off { return; }
-    let delta = new_off.wrapping_sub(old_off);
+    timerfd_move(new_off.wrapping_sub(old_off), true);
+}
+
+/// The machine was asleep for `ns`: CLOCK_BOOTTIME timerfds are that much nearer.
+pub fn timerfd_slept(ns: u64) { timerfd_move(ns as i64, false); }
+
+/// Bring the armed timers of a clock that went `delta` ahead of the monotonic one
+/// nearer: the absolute CLOCK_REALTIME ones (`wall`, which also cancels those that
+/// asked for it) or the CLOCK_BOOTTIME ones.
+fn timerfd_move(delta: i64, wall: bool) {
     let now = sched::monotonic_ns();
     // (slot, moved deadline, wake now)
     let mut todo: alloc::vec::Vec<(SlotId, Option<u64>, bool)> = alloc::vec::Vec::new();
@@ -16835,14 +16849,14 @@ pub fn timerfd_clock_was_set(old_off: i64, new_off: i64) {
         for (slot, e) in pool.live() {
             let mut moved = None;
             let mut wake = false;
-            if e.armed && e.abs_realtime {
+            if e.armed && if wall { e.abs_realtime } else { e.clockid == TFD_CLOCK_BOOTTIME } {
                 // wall = mono_old + old_off = mono_new + new_off
                 let d = (e.deadline_ns as i64).saturating_sub(delta).max(1) as u64;
                 e.deadline_ns = d;
                 moved = Some(d);
                 wake = d <= now;
             }
-            if e.might_cancel {
+            if wall && e.might_cancel {
                 e.canceled = true;
                 e.cancels = e.cancels.wrapping_add(1);
                 wake = true;

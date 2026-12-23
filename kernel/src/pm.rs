@@ -34,6 +34,8 @@ pub const PM_PCI: u32 = 2;
 pub const PM_PCI_DEEP: u32 = 4;
 /// Real S3 (lane s3core): save PCI config without clobbering, restore everything unconditionally.
 pub const PM_S3: u32 = 8;
+/// The clocks count the hold time once more as time asleep, as after a real sleep (for tests).
+pub const PM_SLEPT: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -218,8 +220,13 @@ pub fn sys_pm_test(arg: usize) -> isize {
     let mut req = PmTestReq { flags: 0, hold_ms: 0, buf: 0, buf_len: 0 };
     let n = core::mem::size_of::<PmTestReq>();
     if unsafe { sched::uaccess::copy_from_user(&mut req as *mut _ as *mut u8, arg, n) } != 0 { return -14; }
-    if req.hold_ms > 60_000 || req.flags & !(PM_XHCI_HALT | PM_PCI | PM_PCI_DEEP) != 0 { return -22; }
+    if req.hold_ms > 60_000 || req.flags & !(PM_XHCI_HALT | PM_PCI | PM_PCI_DEEP | PM_SLEPT) != 0 { return -22; }
     let (ok, rep) = freeze_cycle(req.flags, req.hold_ms);
+    if ok && req.flags & PM_SLEPT != 0 {
+        let ns = req.hold_ms as u64 * 1_000_000;
+        sched::clock_slept(ns);
+        crate::syscall::clock_slept_waiters(ns);
+    }
     if req.buf != 0 && req.buf_len > 0 {
         let mut v: Vec<u8> = rep.into_bytes();
         v.truncate(req.buf_len as usize - 1);

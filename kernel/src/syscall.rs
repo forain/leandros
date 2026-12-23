@@ -1534,6 +1534,7 @@ const ERESTART_RESTARTBLOCK: isize = -516;
 /// `restart_block[0]` kinds (0 = nothing to resume).
 const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline, mask]
 const RB_NANOSLEEP: u64 = 2; // [deadline, rmtp]
+const RB_NANOSLEEP_BOOT: u64 = 5; // [CLOCK_BOOTTIME deadline, rmtp]
 const RB_POLL:      u64 = 3; // [fds_ptr, nfds, deadline (u64::MAX = none), sigmask, wb]
 const RB_SELECT:    u64 = 4; // [nfds, rfds, wfds, efds, deadline (u64::MAX = none), sigmask, wb]
 
@@ -1571,6 +1572,7 @@ fn sys_restart_syscall() -> isize {
             if monotonic_ns() >= b[1] { return 0; }
             sleep_until_ns(b[1], b[2] as usize, true)
         }
+        RB_NANOSLEEP_BOOT => sleep_until_boottime_ns(b[1], b[2] as usize, true),
         RB_POLL => {
             let nfds = b[2] as usize;
             if nfds != 0 && !validate_user_buf(b[1] as usize, nfds.saturating_mul(8)) { return -14; }
@@ -4935,8 +4937,8 @@ pub fn clock_ns_for_sched() -> u64 { realtime_ns() }
 /// sys_clock_gettime(clkid, tp_ptr).
 ///
 /// CLOCK_REALTIME (and _COARSE) is the wall clock; the CPU-time clocks are
-/// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_COARSE and BOOTTIME are all
-/// `monotonic_ns` (nothing here suspends); MONOTONIC_RAW is the counter at its
+/// real (see `Task::cpu_ns`); MONOTONIC and MONOTONIC_COARSE are
+/// `monotonic_ns`, BOOTTIME adds the time asleep; MONOTONIC_RAW is the counter at its
 /// own rate, which adjtimex does not touch; TAI is the wall clock plus the
 /// seconds adjtimex was told (0 until then). Negative ids are CPU-time clocks of
 /// other threads and processes (`cpu_clock`). Unknown ids are EINVAL, as on Linux.
@@ -4947,7 +4949,8 @@ fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => realtime_ns(),
         CLOCK_PROCESS_CPUTIME_ID => sched::process_cpu_ns(sched::current_tgid()),
         CLOCK_THREAD_CPUTIME_ID  => sched::thread_cpu_ns(current_pid()),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => monotonic_ns(),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => monotonic_ns(),
+        CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => sched::boottime_ns(), // goes on while the machine sleeps
         CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
         CLOCK_TAI => (realtime_ns() as i64).saturating_add(crate::timex::tai_offset_ns()).max(0) as u64,
         _ => match cpu_clock(clkid as i32, true) { Some(c) => c.ns, None => return -22 }, // EINVAL
@@ -4996,6 +4999,21 @@ pub fn step_realtime(new: i64) {
     // Raspberry Pi 5: keep the firmware RTC in step (Linux rtc-rpi via hwclock -w).
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::rtc_set_secs(sched::realtime_ns() / 1_000_000_000);
+}
+
+/// The machine was asleep for `ns` (`sched::clock_slept` has moved the clocks):
+/// everything that waits for CLOCK_BOOTTIME or for a wall-clock instant is that
+/// much nearer, and what became due expires now (Linux `timekeeping_resume`,
+/// `clock_was_set`, `timerfd_resume`). Task context.
+pub fn clock_slept_waiters(ns: u64) {
+    if ns == 0 { return; }
+    let new = sched::realtime_offset_ns();
+    let old = new.saturating_sub(ns as i64);
+    vfs::timerfd_clock_was_set(old, new);
+    vfs::timerfd_slept(ns);
+    tty_server::timers_clock_was_set(old, new);
+    tty_server::timers_slept(ns);
+    sched::realtime_waiters_clock_was_set();
 }
 
 /// sys_settimeofday(tv_ptr, tz_ptr) — step the wall clock from a `struct
@@ -6172,7 +6190,8 @@ const TIMER_ABSTIME: usize = 1;
 /// sys_clock_nanosleep(clockid, flags, rqtp, rmtp).
 ///
 /// The relative form is `sys_nanosleep` on every clock (a relative interval
-/// is the same length on the wall clock and the monotonic one). With
+/// is the same length on the wall clock and the monotonic one) but
+/// CLOCK_BOOTTIME, whose sleeps include the time the machine sleeps. With
 /// `TIMER_ABSTIME` the deadline is an instant on `clockid`: CLOCK_REALTIME is
 /// translated onto the monotonic clock through the current offset, everything
 /// else is read as monotonic. This used to dispatch straight to
@@ -6181,6 +6200,7 @@ const TIMER_ABSTIME: usize = 1;
 /// seconds into the future became a sleep of however long the machine has
 /// been up plus a few seconds, and a wall-clock deadline became decades.
 fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
+    if matches!(clkid as i32, 7 | 9) { return boottime_nanosleep(flags & TIMER_ABSTIME == 0, rqtp_ptr, rmtp_ptr); }
     if flags & TIMER_ABSTIME == 0 {
         return sys_nanosleep(rqtp_ptr, rmtp_ptr);
     }
@@ -6215,6 +6235,40 @@ fn sleep_until_realtime_ns(rt_ns: u64) -> isize {
         if monotonic_ns() >= deadline { return 0; }
         sched::block_on_poll_prepare_realtime(rt_ns, sched::POLL_MASK_TIMED_ONLY);
         if monotonic_ns() >= sched::realtime_to_monotonic_ns(rt_ns) || interrupted() {
+            sched::block_on_poll_cancel();
+        } else {
+            sched::block_on_poll_commit();
+        }
+        sched::realtime_wait_done();
+    }
+}
+
+/// clock_nanosleep on CLOCK_BOOTTIME (the _ALARM variant does not wake the machine).
+fn boottime_nanosleep(relative: bool, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
+    if rqtp_ptr == 0 { return 0; }
+    let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
+    if relative {
+        if ns == 0 { return 0; }
+        sleep_until_boottime_ns(sched::boottime_ns().saturating_add(ns), rmtp_ptr, true)
+    } else {
+        sleep_until_boottime_ns(ns, 0, false)
+    }
+}
+
+/// [`sleep_until_ns`] with a CLOCK_BOOTTIME deadline.
+fn sleep_until_boottime_ns(at: u64, rmtp_ptr: usize, relative: bool) -> isize {
+    loop {
+        if sched::boottime_ns() >= at { return 0; }
+        if interrupted() {
+            if !relative { return ERESTARTNOHAND; }
+            if rmtp_ptr != 0 && validate_user_buf(rmtp_ptr, 16) {
+                let _ = write_user_timespec(rmtp_ptr, at.saturating_sub(sched::boottime_ns()));
+            }
+            sched::set_restart_block([RB_NANOSLEEP_BOOT, at, rmtp_ptr as u64, 0, 0, 0, 0, 0]);
+            return ERESTART_RESTARTBLOCK;
+        }
+        sched::block_on_poll_prepare_boottime(at, sched::POLL_MASK_TIMED_ONLY);
+        if sched::boottime_ns() >= at || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
@@ -6283,8 +6337,8 @@ fn sys_sysinfo(info_ptr_user: usize) -> isize {
     let info_ptr = kb.as_mut_ptr() as usize;
 
 
-    let ticks = ticks();
-    let uptime = (ticks / 100) as i64;
+    // CLOCK_BOOTTIME rounded up, as Linux.
+    let uptime = sched::boottime_ns().div_ceil(1_000_000_000) as i64;
     // Free memory estimate from buddy allocator.
     let free_pages = mm::buddy::free_pages();
     let total_pages = mm::buddy::total_pages();
@@ -21903,11 +21957,12 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
 }
 
 fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
-    // CLOCK_REALTIME or CLOCK_MONOTONIC (Linux also takes BOOTTIME and the
-    // _ALARM variants; nothing here suspends, so BOOTTIME is MONOTONIC).
-    let clockid = match clockid {
-        CLOCK_REALTIME => CLOCK_REALTIME,
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME => CLOCK_MONOTONIC,
+    // The _ALARM variants (8, 9) run on their clock but do not wake the machine.
+    let clockid = match clockid as i32 {
+        8 | 9 if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) => return -1, // EPERM
+        0 | 8 => CLOCK_REALTIME,
+        1 => CLOCK_MONOTONIC,
+        7 | 9 => CLOCK_BOOTTIME,
         _ => return -22, // EINVAL
     };
     const TFD_NONBLOCK: u32 = 0x800;

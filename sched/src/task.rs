@@ -938,7 +938,7 @@ impl Task {
             affinity: 0,
             pdeath_signal: 0,
             fs_id: 0,
-            start_ns: crate::monotonic_ns(),
+            start_ns: crate::boottime_ns(),
             saved_sigmask: None,
             restart_block: [0; 8],
             ctx: if entry == 0 {
@@ -1402,7 +1402,7 @@ impl Task {
             affinity: 0,
             pdeath_signal: 0,
             fs_id: 0,
-            start_ns: crate::monotonic_ns(),
+            start_ns: crate::boottime_ns(),
             saved_sigmask: None,
             restart_block: [0; 8],
             ctx: crate::context::CpuContext::new_user_task_with_pt(user_entry, user_sp, kernel_stack_virt + kernel_stack_size, page_table),
