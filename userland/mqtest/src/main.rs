@@ -16,6 +16,9 @@ extern "C" {
     pub fn waitpid(pid: i32, stat: *mut i32, options: i32) -> i32;
     pub fn _exit(status: i32) -> !;
     pub fn exit(status: i32) -> !;
+    pub fn pthread_create(t: *mut usize, attr: *const u8, f: extern "C" fn(*mut u8) -> *mut u8, arg: *mut u8) -> i32;
+    pub fn pthread_join(t: usize, ret: *mut *mut u8) -> i32;
+    pub fn kill(pid: i32, sig: i32) -> i32;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -282,6 +285,78 @@ unsafe fn t_proc() {
     close(f);
 }
 
+unsafe fn in_ms(ms: i64) -> [i64; 2] { let t = now_ns() + ms * 1_000_000; [t / 1_000_000_000, t % 1_000_000_000] }
+
+/// Another process that makes one queue after the other, all with names of its own, and must get back what it sent.
+unsafe fn own_queues() -> ! {
+    loop {
+        let q = mq_open(b"/mqt_own", O_CREAT | O_EXCL | O_RDWR, Some((4, 16)));
+        if q < 0 { _exit(21); }
+        let (mut buf, mut pr) = ([0u8; 16], 0u32);
+        for m in [&b"one"[..], b"two", b"six"] { if send(q, m, 0, in_ms(2000).as_ptr() as i64) != 0 { _exit(22); } }
+        for m in [&b"one"[..], b"two", b"six"] {
+            if recv(q, &mut buf, &mut pr, in_ms(2000).as_ptr() as i64) != 3 || &buf[..3] != m { _exit(23); }
+        }
+        if mq_unlink(b"/mqt_own") != 0 { _exit(24); }
+        close(q);
+    }
+}
+
+extern "C" fn one_recv(fd: *mut u8) -> *mut u8 {
+    let (mut buf, mut pr) = ([0u8; 16], 0u32);
+    unsafe { recv(fd as i64, &mut buf, &mut pr, in_ms(100).as_ptr() as i64) as *mut u8 }
+}
+
+/// Receives that wait on queues which go away, beside the queues of another process.
+unsafe fn t_two_processes() {
+    let other = fork();
+    if other == 0 { own_queues(); }
+    let mut ok = true;
+    for _ in 0..200 {
+        mq_unlink(b"/mqt_wait");
+        let q = mq_open(b"/mqt_wait", O_CREAT | O_RDWR, Some((4, 16)));
+        let (mut t, mut r) = ([0usize; 4], core::ptr::null_mut());
+        for x in t.iter_mut() { ok &= pthread_create(x, core::ptr::null(), one_recv, q as *mut u8) == 0; }
+        let (mut buf, mut pr) = ([0u8; 16], 0u32);
+        recv(q, &mut buf, &mut pr, in_ms(5).as_ptr() as i64);
+        mq_unlink(b"/mqt_wait");
+        close(q);
+        // Nothing was sent: a time-out, or the queue was closed.
+        for x in t { pthread_join(x, &mut r); ok &= r as i64 == ETIMEDOUT || r as i64 == -9; }
+    }
+    truth(b"receive on a queue that is closed: time-out or EBADF", ok);
+    let mut st = 0;
+    check(b"the other process still works on its own queues", waitpid(other, &mut st, 1) as i64, 0);
+    kill(other, 9);
+    waitpid(other, &mut st, 0);
+    mq_unlink(b"/mqt_own");
+}
+
+/// Open against unlink of the same name.
+unsafe fn t_open_unlink() {
+    let mut kids = [0i32; 3];
+    let end = now_ns() + 2_000_000_000;
+    for (k, x) in kids.iter_mut().enumerate() {
+        *x = fork();
+        if *x != 0 { continue; }
+        while now_ns() < end {
+            let q = match k {
+                0 => { let r = mq_unlink(b"/mqt_race"); if r != 0 && r != ENOENT { _exit(31); } continue; }
+                1 => mq_open(b"/mqt_race", O_CREAT | O_RDWR | O_NONBLOCK, Some((2, 16))),
+                _ => mq_open(b"/mqt_race", O_RDWR | O_NONBLOCK, None),
+            };
+            if q == ENOENT && k == 2 { continue; }
+            if q < 0 { _exit(32); }
+            let mut attr = [0i64; 8];
+            if sc(nr::MQ_GETSETATTR, [q, 0, attr.as_mut_ptr() as i64, 0, 0, 0]) != 0 || attr[1] != 2 || attr[2] != 16 { _exit(33); }
+            close(q);
+        }
+        _exit(0);
+    }
+    for x in kids { let mut st = 0; waitpid(x, &mut st, 0); check(b"open against unlink", st as i64, 0); }
+    mq_unlink(b"/mqt_race");
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     t_priority_order();
@@ -292,6 +367,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     t_ipcns();
     t_fs();
     t_proc();
+    t_two_processes();
+    t_open_unlink();
     puts(b"--- mqtest done: "); putn(FAILS as i64); puts(b" failed ---\n");
     FAILS
 }
