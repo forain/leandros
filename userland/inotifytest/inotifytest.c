@@ -683,7 +683,7 @@ static void t_move_self(void)
     ren("ms1", "ms2"); ren("msd", "mse");
     struct got g[4]; int n = drain(ifd, g, 4);
     report("t_move_self", w1 > 0 && w2 > 0 && n == 2 && g[0].mask == IN_MOVE_SELF && g[0].wd == w1
-           && g[1].mask == (IN_MOVE_SELF | IN_ISDIR) && g[1].wd == w2);
+           && g[1].mask == IN_MOVE_SELF && g[1].wd == w2);   /* Linux: no IN_ISDIR in it */
     close(ifd);
 }
 
@@ -706,7 +706,7 @@ static void t_exchange(void)
     int ok = wx > 0 && wy > 0 && wd > 0 && wf > 0 && n == 6
         && g[0].mask == (IN_MOVED_FROM | IN_ISDIR) && g[0].wd == wx && !strcmp(g[0].name, "exd")
         && g[1].mask == (IN_MOVED_TO | IN_ISDIR) && g[1].wd == wy && !strcmp(g[1].name, "exf")
-        && (g[2].mask & ~IN_ISDIR) == IN_MOVE_SELF && g[2].wd == wd /* no IN_ISDIR on Linux, one here */
+        && g[2].mask == IN_MOVE_SELF && g[2].wd == wd
         && g[3].mask == IN_MOVED_FROM && g[3].wd == wy && !strcmp(g[3].name, "exf")
         && g[4].mask == IN_MOVED_TO && g[4].wd == wx && !strcmp(g[4].name, "exd")
         && g[5].mask == IN_MOVE_SELF && g[5].wd == wf;

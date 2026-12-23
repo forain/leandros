@@ -593,6 +593,8 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
                 if !is_self { if full != b"/" { full.push(b'/'); } full.extend_from_slice(name); }
                 Ev { wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
             } else {
+                // Only fanotify says that what moved is a directory (Linux `inotify_handle_inode_event`).
+                let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask };
                 Ev { wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
             };
             let changed = push(i, ev);
