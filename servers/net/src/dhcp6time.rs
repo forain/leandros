@@ -30,6 +30,24 @@ pub(crate) const REFUSED_WAIT: u64 = 60 * SEC;
 /// replaced would never be missed.
 pub(crate) fn names_server(msg: u8) -> bool { matches!(msg, REQUEST | RENEW) }
 
+/// Is a message with these options (code, value) one that a client with identifier `duid` takes from a server: it names both
+/// the client, with exactly this identifier, and the server (RFC 8415 16.3 and 16.10).
+pub(crate) fn for_client(options: &[(u16, &[u8])], duid: &[u8]) -> bool {
+    let first = |code| options.iter().find(|o| o.0 == code).map(|o| o.1);
+    first(1) == Some(duid) && first(2).map_or(false, |s| !s.is_empty() && s.len() <= DUID_MAX)
+}
+/// Longest DUID (RFC 8415 11.1).
+const DUID_MAX: usize = 130;
+
+/// T1 and T2 in seconds from the values of the IA_NA; 0 = the client picks 0.5 and 0.8 of `base`, the lifetime. No renewal at
+/// once, and after a `renewed` lease none for 10 s: a server cannot keep the client sending without a pause.
+pub(crate) fn renew_times(t1: u32, t2: u32, base: u32, renewed: bool) -> (u64, u64) {
+    let t1 = if t1 == 0 { base as u64 / 2 } else { t1 as u64 };
+    let t2 = if t2 == 0 { base as u64 * 4 / 5 } else { t2 as u64 };
+    let t1 = t1.max(if renewed { 10 } else { 1 });
+    (t1, t2.max(t1))
+}
+
 /// Value of the Elapsed Time option (RFC 8415 21.9): hundredths of a second since the first transmission of the exchange. A
 /// backup server answers only when it sees that the first one does not.
 pub(crate) fn elapsed(began: u64, now: u64) -> u16 { (now.saturating_sub(began) / 10_000_000).min(0xffff) as u16 }

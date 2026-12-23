@@ -265,8 +265,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         let o = opts(&g[4..]);
         with(id, |d| {
             if d.xid != xid || d.st == IDLE || d.st == DONE { return; }
-            // Our own client identifier must be echoed (RFC 8415 16.x).
-            if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if **c != duid[..] { return; } }
+            if !dhcp6time::for_client(&o, &duid) { return; }
             let status_bad = o.iter().any(|x| x.0 == 13 && x.1.len() >= 2 && (x.1[0] != 0 || x.1[1] != 0));
             // Every usable IA Address of every IA_NA (valid lifetime 0 = the server withdraws it).
             let mut ia_addrs: Vec<([u8; 16], u32, u32)> = Vec::new();
@@ -322,11 +321,8 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                         let ia_t = o.iter().find(|x| x.0 == 3 && x.1.len() >= 12)
                             .map(|x| (u32::from_be_bytes(x.1[4..8].try_into().unwrap()), u32::from_be_bytes(x.1[8..12].try_into().unwrap())))
                             .unwrap_or((0, 0));
-                        let base = if a.1 != 0 && a.1 != u32::MAX { a.1 as u64 } else { a.2 as u64 };
-                        let (mut t1, mut t2) = (ia_t.0 as u64, ia_t.1 as u64);
-                        if t1 == 0 { t1 = base / 2; }
-                        if t2 == 0 { t2 = base * 4 / 5; }
-                        if t2 < t1 { t2 = t1; }
+                        let base = if a.1 != 0 && a.1 != u32::MAX { a.1 } else { a.2 };
+                        let (t1, t2) = dhcp6time::renew_times(ia_t.0, ia_t.1, base, matches!(d.st, RENEW | REBIND));
                         let at = |t: u64, inf: bool| if inf || all_inf { u64::MAX } else { now.saturating_add(t * SEC) };
                         d.t1_at = at(t1, ia_t.0 == u32::MAX);
                         d.t2_at = at(t2, ia_t.1 == u32::MAX);

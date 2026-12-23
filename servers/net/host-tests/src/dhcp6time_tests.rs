@@ -1,6 +1,6 @@
 //! DHCPv6 information refresh time: default, 600 s floor, infinity (RFC 8415 21.23);
 //! retransmission times and counts (RFC 8415 7.6).
-use crate::dhcp6time::{elapsed, exhausted, names_server, refresh_time, rexmit_after, spread, INFO_REQUEST, REBIND, RENEW, REQUEST, SOLICIT};
+use crate::dhcp6time::{elapsed, exhausted, for_client, names_server, refresh_time, renew_times, rexmit_after, spread, INFO_REQUEST, REBIND, RENEW, REQUEST, SOLICIT};
 
 const SEC: u64 = 1_000_000_000;
 const NOW: u64 = 1_000;
@@ -82,4 +82,29 @@ fn elapsed_time() {
 fn server_identifier() {
     let named: Vec<u8> = (0..=11).filter(|m| names_server(*m)).collect();
     assert_eq!(named, [REQUEST, RENEW]);
+}
+
+/// An answer names this client and its server.
+#[test]
+fn whose_answer() {
+    let (me, server, long) = ([0u8, 3, 0, 1, 2, 0, 0, 0, 0, 5], [0u8, 3, 0, 1, 2, 0xaa, 0, 0, 0, 0x77], [1u8; 131]);
+    let (c, s) = ((1u16, &me[..]), (2u16, &server[..]));
+    assert!(for_client(&[c, s], &me));
+    assert!(for_client(&[(23, &[0; 16]), s, c], &me));
+    for bad in [&[][..], &[c], &[s], &[(1, &server[..]), s], &[(1, &me[..9]), s], &[(1, &[][..]), s], &[c, (2, &[][..])], &[c, (2, &long[..])]] {
+        assert!(!for_client(bad, &me), "{bad:?}");
+    }
+}
+
+#[test]
+fn renewal_times() {
+    // As given, or from the lifetime; T2 never before T1.
+    assert_eq!(renew_times(2, 5, 3600, false), (2, 5));
+    assert_eq!(renew_times(1800, 2880, 3600, true), (1800, 2880));
+    assert_eq!(renew_times(0, 0, 3600, false), (1800, 2880));
+    assert_eq!(renew_times(100, 50, 3600, false), (100, 100));
+    // Never at once, and not again and again.
+    assert_eq!(renew_times(0, 0, 1, false), (1, 1));
+    for t in [0, 1, 9] { assert_eq!(renew_times(t, t, 1, true), (10, 10)); }
+    assert_eq!(renew_times(u32::MAX, u32::MAX, u32::MAX, true), (u32::MAX as u64, u32::MAX as u64));
 }
