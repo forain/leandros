@@ -4929,6 +4929,15 @@ fn ro_overlay_read(dev: usize, blk: u64, b: &mut [u8; BLOCK_SIZE]) -> bool {
     mount_read(dev, blk, b)
 }
 
+/// What of a checkpoint pack could not be read.
+#[derive(Clone, Copy, PartialEq)]
+enum CpLost {
+    /// So much that it is of no use.
+    Pack,
+    /// Only the last block: the commit block is whole, but nothing says whether the checkpoint was finished.
+    Last,
+}
+
 /// Is the pack at `base` with the commit block `b` a finished checkpoint? False: torn, or none at all.
 ///
 /// Linux writes the commit block first, then the pack's other blocks, and after a flush the pack's last block, a copy of the
@@ -4938,17 +4947,22 @@ fn ro_overlay_read(dev: usize, blk: u64, b: &mut [u8; BLOCK_SIZE]) -> bool {
 /// packs are checked by the last block, which also has our fields; they are taken from there.
 /// A pack without the CRC format (an old mkfs, a pre-f2fsync kernel, e.g. a fallback boot entry that mounted this volume
 /// after us) is taken as it is: a newer one must win, or everything that kernel wrote would be dropped.
+/// With a large NAT bitmap Linux keeps the CRC in front of the bitmaps; such a pack is Linux's too, and never merged or
+/// sealed here, as its bitmaps reach to the end of the block.
 #[inline(never)]
-fn cp_check(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Result<bool, ()> {
-    let big = sb.big_cp();
-    if !big && durable::cp_is_legacy(b) { return Ok(!durable::cp_block_has_journal(b) || durable::cp_block_valid(b)); }
-    let crc_ok = |b: &[u8; BLOCK_SIZE]| durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF);
+fn cp_check(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Result<bool, CpLost> {
+    let large = cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) && r32(b, durable::CP_CHKSUM_FIELD) as usize == CP_VER_BITMAP;
+    let big = sb.big_cp() && !large;
+    if !big && !large && durable::cp_is_legacy(b) { return Ok(!durable::cp_block_has_journal(b) || durable::cp_block_valid(b)); }
+    let crc_ok = |b: &[u8; BLOCK_SIZE]| if large { durable::large_nat_crc(b) == r32(b, CP_VER_BITMAP) }
+        else { durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF) };
     if !crc_ok(b) { return Ok(false); }
-    if !big && !cp_is_foreign(sb, b) { return Ok(true); }
+    if !big && !large && !cp_is_foreign(sb, b) { return Ok(true); }
     let total = r32(b, CP_PACK_TOTAL) as u64;
     if total < 3 || total > sb.blocks_per_seg as u64 { return Ok(false); }
     let mut f = [0u8; BLOCK_SIZE];
-    if !mount_read(dev, base + total - 1, &mut f) { return Err(()); }
+    // (the private area of a `big` volume is in the last block only: without it there is nothing to go on with)
+    if !mount_read(dev, base + total - 1, &mut f) { return Err(if big { CpLost::Pack } else { CpLost::Last }); }
     if !crc_ok(&f) || r64(&f, CP_VER) != r64(b, CP_VER) { return Ok(false); }
     if big {
         b[CP_OWN_VER..durable::CP_CRC_OFF].copy_from_slice(&f[CP_OWN_VER..durable::CP_CRC_OFF]);
@@ -9636,17 +9650,23 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let pack_blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
     let mut cp_buf0 = [0u8; BLOCK_SIZE];
     let mut cp_buf1 = [0u8; BLOCK_SIZE];
-    let pack = |at: u64, b: &mut [u8; BLOCK_SIZE]| -> Result<bool, ()> {
-        if !mount_read(dev_idx, at, b) { return Err(()); }
+    let pack = |at: u64, b: &mut [u8; BLOCK_SIZE]| -> Result<bool, CpLost> {
+        if !mount_read(dev_idx, at, b) { return Err(CpLost::Pack); }
         cp_check(dev_idx, &sb, at, b)
     };
-    let (rd0, rd1) = (pack(sb.cp_blkaddr as u64, &mut cp_buf0), pack((sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1));
+    let (mut rd0, mut rd1) = (pack(sb.cp_blkaddr as u64, &mut cp_buf0), pack((sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1));
     // The pack that cannot be read may be the newest. Linux takes the other one then, also to write. Here the newest
     // checkpoint's journal may already be home in part, which the older one does not fit: good enough to look at the files.
     let whole = [&cp_buf0, &cp_buf1].map(|b| r64(b, CP_VER) != 0 && durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF));
     if rd0.is_err() || rd1.is_err() {
         // (mkfs writes the second pack as version 0, only a commit block without anything behind it)
-        if (rd0 != Ok(true) || r64(&cp_buf0, CP_VER) == 0) && (rd1 != Ok(true) || r64(&cp_buf1, CP_VER) == 0) {
+        let none = (rd0 != Ok(true) || r64(&cp_buf0, CP_VER) == 0) && (rd1 != Ok(true) || r64(&cp_buf1, CP_VER) == 0);
+        // Without another one, a pack that only lacks its last block is good enough to look at the files.
+        let last = |r, b: &[u8; BLOCK_SIZE]| none && r == Err(CpLost::Last) && r64(b, CP_VER) != 0;
+        let (l0, l1) = (last(rd0, &cp_buf0), last(rd1, &cp_buf1));
+        if l0 { rd0 = Ok(true); }
+        if l1 { rd1 = Ok(true); }
+        if none && !l0 && !l1 {
             mount_lost(dev_idx, "a checkpoint pack, and there is no other", ": not mounting\n");
             *shared_out = Some(MountRes::Failed(-5));
             return None;
@@ -9685,7 +9705,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let (ver1, mut cp1) = CpInfo::parse_pack(&cp_buf1);
     cp0.active_pack = 0;
     cp1.active_pack = 1;
-    let (ok0, ok1) = (rd0, rd1);
+    // (one of them is a checkpoint, see above; a version 0 is none to go back to either)
+    let (ok0, ok1) = (rd0 && ver0 != 0, rd1 && ver1 != 0);
     let mut pick1 = ok1 && (!ok0 || ver1 > ver0);
     // The newest addresses of up to 38 inodes and nodes are in the NAT journal only. The tables have older ones, whose blocks may
     // hold other files' data by now, and nothing tells which they are. So without it the other pack counts, read-only.
@@ -9710,17 +9731,20 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         lost = true;
         pick1 = !pick1;
     }
-    // Its journal must read back whole, else the other pack.
+    // Its journal must read back whole, else the other pack, read-only: the journal was on the disk before the commit block was
+    // written, so the disk damaged it since, and part of its blocks may be home already, which the older checkpoint does not fit.
     let mut jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                         if pick1 { &cp_buf1 } else { &cp_buf0 });
     if matches!(jnl, Err(durable::JErr::Bad)) && (if pick1 { ok0 } else { ok1 }) {
-        dbg_str("[F2FS] the newest checkpoint's journal is corrupt; using the previous checkpoint\n");
+        mount_lost(dev_idx, "the newest checkpoint's journal, which is damaged", ": read-only with the checkpoint before it. Save the data, check the disk\n");
+        if !read_only { *again = true; return None; }
+        lost = true;
         pick1 = !pick1;
         jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                     if pick1 { &cp_buf1 } else { &cp_buf0 });
     }
     // Without its journal the newest checkpoint is the one before it, as far as the journal's blocks are not home yet.
-    if matches!(jnl, Err(durable::JErr::Io)) {
+    if matches!(jnl, Err(durable::JErr::Io | durable::JErr::Bad)) {
         mount_lost(dev_idx, "the checkpoint's journal", LOST_RO);
         if !read_only { *again = true; return None; }
         lost = true;

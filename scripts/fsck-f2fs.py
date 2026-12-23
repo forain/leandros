@@ -168,7 +168,7 @@ class Vol:
             pick1 = r64(c1, 0) > r64(c0, 0)
         jn = self.journal(c1 if pick1 else c0, self.cp_blk + (pack if pick1 else 0))
         if jn is None and (ok0 if pick1 else ok1):
-            print("warning: the newest checkpoint's journal is corrupt; using the other pack")
+            print("warning: the newest checkpoint's journal is corrupt; using the other pack (LeandrOS mounts this read-only)")
             pick1 = not pick1
             jn = self.journal(c1 if pick1 else c0, self.cp_blk + (pack if pick1 else 0))
         cp = c1 if pick1 else c0
@@ -252,6 +252,13 @@ class Vol:
         """Is the pack at `at` with the commit block `c` a finished checkpoint (kernel `cp_check`)? Linux writes the
         commit block first, so in its packs the last block must have the same version."""
         big = 192 + r32(c, 156) + r32(c, 160) > 2048    # the version bitmaps reach into the private area
+        if r32(c, 132) & 0x400 and r32(c, 164) == 192:  # CP_LARGE_NAT_BITMAP_FLAG: the CRC is in front of the bitmaps
+            crc = lambda b: linux_crc(b[:192] + b[196:]) == r32(b, 192)
+            total = r32(c, 136)
+            if not crc(c) or not 3 <= total <= self.bps:
+                return False
+            f = self.blk(at + total - 1)
+            return crc(f) and r64(f, 0) == r64(c, 0)
         if cp_legacy(c) and not big:
             return r32(c, CPJ_MAGIC_OFF) != CPJ_MAGIC or cp_crc_ok(c)
         if linux_crc(c[:4092]) != r32(c, 4092):

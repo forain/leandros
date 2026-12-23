@@ -36,6 +36,8 @@ fn kernel_like() {
 }
 
 /// A RAM disk that can record what is written, block by block.
+/// Block that cannot be read (of any disk).
+static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>> }
 impl Disk {
     fn image(&self) -> Vec<u8> { self.data.lock().unwrap().clone() }
@@ -45,6 +47,7 @@ impl BlockDevice for Disk {
     fn capacity_sectors(&self) -> u64 { self.data.lock().unwrap().len() as u64 / 4096 }
     fn read_sectors(&self, lba: u64, b: &mut [u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
+        if (lba as usize..lba as usize + b.len() / 4096).contains(&UNREADABLE.load(core::sync::atomic::Ordering::Relaxed)) { return Err(BlkErr::Io); }
         b.copy_from_slice(&self.data.lock().unwrap()[o..o + b.len()]);
         Ok(())
     }
@@ -296,6 +299,64 @@ fn torn_linux_checkpoint() {
         tmp.fsck(&img, "after a torn checkpoint");
         assert_eq!(after_crash(&img, |f| lk(f, f.root(), "after").is_some() as i32), 1);
     }
+    // The last block cannot be read: with or without a finished checkpoint beside it, the volume can be looked at only.
+    let state = |img: &[u8]| after_crash_on(img, |port| {
+        let g = lock_mounts();
+        let m = g.iter().flatten().find(|m| m.port == port).unwrap();
+        m.cp.ver as i32 * 2 + m.read_only as i32
+    });
+    let mut alone = two.clone();
+    alone[p0 * B..][..B].fill(0);
+    for (img, at, ver) in [(&three, p0, 2), (&alone, p1, 2)] {
+        UNREADABLE.store(last(img, at), core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(state(img), ver * 2 + 1, "unreadable last block");
+    }
+    UNREADABLE.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+
+    // The CRC in front of the version bitmaps: checked as well, in both blocks.
+    let mut large = two.clone();
+    let mut c = get(&large, p1);
+    let fl = r32(&c, CP_CKPT_FLAGS) | cpflags::CP_LARGE_NAT_BITMAP_FLAG;
+    w32(&mut c, CP_CKPT_FLAGS, fl);
+    w32(&mut c, durable::CP_CHKSUM_FIELD, CP_VER_BITMAP as u32);
+    let crc = durable::large_nat_crc(&c);
+    w32(&mut c, CP_VER_BITMAP, crc);
+    for at in [p1, last(&two, p1)] { put(&mut large, at, &c); }
+    assert_eq!(state(&large), 2 * 2 + 1, "large bitmap");
+    for x in [p1, last(&two, p1)] {
+        let mut bad = large.clone();
+        bad[x * B + 300] ^= 1;
+        assert_eq!(state(&bad), 1 * 2, "large bitmap, wrong CRC in block {x}");
+    }
+
+    // A checkpoint of ours whose journal is damaged, beside the pack mkfs left as version 0: not that one, and read-only.
+    let (disk, f, _) = mount_image(new.clone());
+    mk(&f, f.root(), "file", false);
+    f.sync_fs(true).unwrap();
+    let mut img = disk.image();
+    assert!(r64(&get(&img, p1), CP_VER) == 2 && r32(&get(&img, p1), durable::CPJ_BLOCKS_OFF) > 0);
+    img[p0 * B..][..B].fill(0);
+    assert_eq!(state(&img) >> 1, 2);
+    img[(p1 + 1 + sb.cp_payload as usize) * B + 100] ^= 1;
+    assert_eq!(state(&img), 2 * 2 + 1, "damaged journal");
+    // With a whole checkpoint before it: that one, read-only as well, and nothing is written.
+    let (disk, f, _) = mount_image(new.clone());
+    for n in ["one", "two"] {
+        mk(&f, f.root(), n, false);
+        f.sync_fs(true).unwrap();
+    }
+    let mut img = disk.image();
+    for (at, ver) in [(p1, 2), (p0, 3)] {
+        assert!(r64(&get(&img, at), CP_VER) == ver && r32(&get(&img, at), durable::CPJ_BLOCKS_OFF) > 0);
+    }
+    assert_eq!(state(&img) >> 1, 3);
+    img[(p0 + 1 + sb.cp_payload as usize) * B + 100] ^= 1;
+    assert_eq!(state(&img), 2 * 2 + 1, "damaged journal beside a whole checkpoint");
+    let (disk, f, _) = mount_image(img.clone());
+    assert!(f.create(f.root(), b"three", NewNode::Reg, 0o644, &cx()).is_err_and(|e| e == EROFS));
+    let _ = f.sync_fs(true);
+    assert!(disk.image() == img, "a read-only mount wrote");
+
     // No finished checkpoint at all.
     let mut none = two.clone();
     for at in [p0, p1] { none[at * B + 300] ^= 1; }

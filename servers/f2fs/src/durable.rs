@@ -69,7 +69,7 @@ use alloc::vec::Vec;
 /// this design (the commit block then carries a CRC32 at `CP_CRC_OFF`).
 pub(crate) const CPJ_MAGIC: u32 = 0x314A_504C;
 pub(crate) const CPJ_MAGIC_OFF: usize = 3072;
-const CPJ_BLOCKS_OFF: usize = 3076;
+pub(crate) const CPJ_BLOCKS_OFF: usize = 3076;
 const CPJ_COUNT_OFF: usize = 3080;
 const CPJ_CRC_OFF: usize = 3084;
 const CPJ_NEXT_OFF: usize = 3088;
@@ -115,6 +115,12 @@ pub(crate) fn cp_tail(b: &[u8; BLOCK_SIZE]) -> u32 {
 }
 /// Linux's f2fs_crc32 over `data`.
 pub(crate) fn linux_crc(data: &[u8]) -> u32 { !crc32_upd(!F2FS_MAGIC, data) }
+/// Linux's checksum of a commit block that has it in front of the version bitmaps (`CP_LARGE_NAT_BITMAP_FLAG`): of all but
+/// the four bytes it is in (`f2fs_checkpoint_chksum`).
+pub(crate) fn large_nat_crc(b: &[u8; BLOCK_SIZE]) -> u32 {
+    let c = crc32_upd(!F2FS_MAGIC, &b[..crate::CP_VER_BITMAP]);
+    !crc32_upd(c, &b[crate::CP_VER_BITMAP + 4..])
+}
 /// Commit block written before lane f2fscrc (zlib CRC, full-size pack)?
 pub(crate) fn cp_is_legacy(b: &[u8; BLOCK_SIZE]) -> bool { r32(b, CP_CHKSUM_FIELD) != CP_CRC_OFF as u32 }
 /// Stamp `checksum_offset` and the Linux CRC into a finished commit block.
