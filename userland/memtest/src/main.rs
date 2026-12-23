@@ -1613,8 +1613,8 @@ unsafe fn test_el0_cache_maintenance() -> bool { true }
 /// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
 /// here, as on Linux. Each round uses other code, so an instruction cache that still holds the frames' old contents
 /// answers with an old number. Three ways to the executable page: `mprotect`; a mapping that is executable from the start,
-/// of file pages that were already cached and then written over; a store into a writable and executable private mapping,
-/// which gives the process its own copy of the page. Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
+/// of file pages that were already cached and then written over; a store into a writable private mapping, which gives the
+/// process its own copy of the page, and then `mprotect` (a writable and executable mapping is refused here, W^X). Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
 unsafe fn test_mprotect_exec_fresh_code() -> bool {
     let mut ok = true;
     for (how, name) in [&b"mprotect_exec_fresh_code\0"[..], &b"mmap_exec_fresh_code\0"[..], &b"cow_exec_fresh_code\0"[..]].iter().enumerate() {
@@ -1663,14 +1663,14 @@ unsafe fn exec_fresh_code(how: usize, name: &[u8]) -> bool {
                 if n <= 0 { break; }
                 done += n as usize;
             }
-            let prot = match how { MPROTECT => PROT_READ, COPY => PROT_READ | PROT_WRITE | PROT_EXEC, _ => PROT_READ | PROT_EXEC };
+            let prot = match how { MPROTECT => PROT_READ, COPY => PROT_READ | PROT_WRITE, _ => PROT_READ | PROT_EXEC };
             let p = mmap(core::ptr::null_mut(), PAGES * PAGE, prot, MAP_PRIVATE, fd, 0);
             close(fd);
             unlink(path.as_ptr());
             if done != PAGES * PAGE || p as isize == -1 { ok = false; puts(b"  cannot write or map the file\0".as_ptr()); break 'all; }
             if how != 1 { for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); } } // resident before the mprotect or the store
             if how == COPY { for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE + PAGE / 2), 1); } }
-            if how == MPROTECT && mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
+            if (how == MPROTECT || how == COPY) && mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
                 ok = false; puts(b"  mprotect refused\0".as_ptr()); munmap(p, PAGES * PAGE); break 'all;
             }
             for pg in 0..PAGES {
