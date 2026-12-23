@@ -1,0 +1,113 @@
+//! O_CREAT through symbolic links, and the names under which open files are reported after an unlink or a rename.
+use fscore::proto::*;
+use fscore::serve::{Host, Serve};
+use fscore::testfs::RamFs;
+use fscore::*;
+use ipc::Message;
+use std::sync::{Arc, Mutex};
+
+const CREAT: u64 = 0o100;
+const EXCL: u64 = 0o200;
+const NOFOLLOW: u64 = 0o400000;
+const EXCHANGE: u64 = 2;
+
+#[derive(Default)]
+struct H { out: Mutex<Vec<u8>>, to: Mutex<Option<Vec<u8>>> }
+impl Host for H {
+    fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
+    fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { &*(p as *const Vec<u8>) } }
+    fn put(&self, _: u64, b: &[u8]) -> bool { *self.out.lock().unwrap() = b.to_vec(); true }
+    fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, _: &[u8], to: &[u8]) { *self.to.lock().unwrap() = Some(to.to_vec()); }
+}
+struct T { sv: Arc<Serve>, h: H }
+impl T {
+    fn new() -> T { T { sv: Serve::new(RamFs::new(), "/"), h: H::default() } }
+    fn op(&self, tag: u64, paths: &[&str], extra: &[u64]) -> i64 {
+        let p: Vec<Vec<u8>> = paths.iter().map(|p| p.as_bytes().to_vec()).collect();
+        let a = p.iter().map(|v| v as *const _ as u64).chain(extra.iter().copied());
+        let mut m = Message::empty();
+        m.tag = tag;
+        for (i, x) in a.enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes()); }
+        i64::from_le_bytes(self.sv.handle(&self.h, &m, 1).data[0..8].try_into().unwrap())
+    }
+    fn open(&self, p: &str, fl: u64) -> i64 { self.op(VFS_OPEN, &[p], &[1 | fl, 0o644]) }
+    fn there(&self, p: &str) -> bool { self.op(VFS_LSTAT, &[p], &[0]) == 0 }
+    fn name(&self, fid: i64) -> String {
+        assert!(self.op(VFS_FD_PATH, &[], &[fid as u64, 1, 4096]) >= 0);
+        let b = self.h.out.lock().unwrap().clone();
+        String::from_utf8(b.split(|c| *c == 0).next().unwrap().to_vec()).unwrap()
+    }
+}
+
+/// Twice each: from the filesystem and from the caches.
+#[test]
+fn create_through_dangling_links() {
+    for warm in [false, true] {
+        let t = T::new();
+        assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+        for (target, l) in [("new", "/d/rel"), ("/e/abs", "/d/abs"), ("two", "/d/one"), ("three", "/d/two"), ("no/such", "/d/deep"), ("loop", "/d/loop")] {
+            assert_eq!(t.op(VFS_SYMLINK, &[target, l], &[]), 0);
+        }
+        if warm { for l in ["rel", "abs", "one", "two", "deep", "new", "three"] { for _ in 0..3 { t.op(VFS_STAT, &[&format!("/d/{l}")], &[0]); t.there(&format!("/d/{l}")); } } }
+        assert_eq!(t.open("/d/rel", CREAT | EXCL), -17);
+        assert_eq!(t.open("/d/rel", CREAT | NOFOLLOW), -40);
+        assert!(!t.there("/d/new"));
+        assert!(t.open("/d/rel", CREAT) >= 0);
+        assert!(t.there("/d/new"));
+        assert!(t.open("/d/one", CREAT) >= 0, "a link to a link");
+        assert!(t.there("/d/three"));
+        assert_eq!(t.open("/d/deep", CREAT), -2);
+        assert_eq!(t.open("/d/loop", CREAT), -40);
+        assert_eq!(t.open("/d/plain/", CREAT), -21);
+        assert_eq!(t.open("/none/x", CREAT), -2);
+        *t.h.to.lock().unwrap() = None;
+        assert!(t.open("/d/abs", CREAT) < 0);
+        assert_eq!(t.h.to.lock().unwrap().as_deref(), Some(&b"/e/abs"[..]), "an absolute target goes back to the vfs");
+        assert!(t.open("/d/plain", CREAT) >= 0);
+        assert_eq!(t.open("/d/plain", CREAT | EXCL), -17);
+    }
+}
+
+/// A create after an unlink, a link put in the place of a missing name, and the other way round.
+#[test]
+fn a_name_that_changes_between_creates() {
+    let t = T::new();
+    for i in 0..4 {
+        assert!(t.open("/x", CREAT) >= 0);
+        assert_eq!(t.op(VFS_UNLINK, &["/x"], &[]), 0);
+        assert_eq!(t.op(VFS_SYMLINK, &[&format!("y{i}"), "/x"], &[]), 0);
+        assert!(t.open("/x", CREAT) >= 0);
+        assert!(t.there(&format!("/y{i}")));
+        assert_eq!(t.op(VFS_UNLINK, &["/x"], &[]), 0);
+        assert!(!t.there("/x"));
+    }
+}
+
+#[test]
+fn open_files_follow_their_name() {
+    let t = T::new();
+    for d in ["/d", "/d/sub"] { assert_eq!(t.op(VFS_MKDIR, &[d], &[0o755]), 0); }
+    let (a, a2, b, s) = (t.open("/d/a", CREAT), t.open("/d/a", 0), t.open("/d/b", CREAT), t.open("/d/sub/s", CREAT));
+    assert!(a >= 0 && a2 >= 0 && b >= 0 && s >= 0);
+    assert_eq!(t.name(a), "/d/a");
+    assert_eq!(t.op(VFS_RENAME, &["/d/a", "/d/long-name-of-a"], &[0]), 0);
+    assert_eq!((t.name(a), t.name(a2)), ("/d/long-name-of-a".into(), "/d/long-name-of-a".into()));
+    assert_eq!(t.op(VFS_RENAME, &["/d/long-name-of-a", "/d/b"], &[EXCHANGE]), 0);
+    assert_eq!((t.name(a), t.name(b)), ("/d/b".into(), "/d/long-name-of-a".into()));
+    assert_eq!(t.op(VFS_RENAME, &["/d/sub", "/e"], &[0]), 0);
+    assert_eq!(t.name(s), "/e/s", "below a directory that moved");
+    // Over another open file: that one is deleted.
+    assert_eq!(t.op(VFS_RENAME, &["/e/s", "/d/b"], &[0]), 0);
+    assert_eq!((t.name(a), t.name(s)), ("/d/b (deleted)".into(), "/d/b".into()));
+    assert_eq!(t.op(VFS_CLOSE, &[], &[s as u64]), 0);
+    // The name is free of open files now; a new one gets it, and loses it.
+    let n = t.open("/d/b", 0);
+    assert_eq!(t.op(VFS_UNLINK, &["/d/b"], &[]), 0);
+    assert_eq!((t.name(n), t.name(a)), ("/d/b (deleted)".into(), "/d/b (deleted)".into()));
+    assert_eq!(t.op(VFS_UNLINK, &["/d/long-name-of-a"], &[]), 0);
+    assert_eq!(t.name(b), "/d/long-name-of-a (deleted)");
+}

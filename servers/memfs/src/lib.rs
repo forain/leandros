@@ -218,6 +218,8 @@ impl St {
         let n = self.nodes.get(&ino)?;
         let mut a = n.attr;
         if a.kind() == S_IFREG { a.blocks = n.ext.n * 8; }
+        // Said here, the attributes are cached as they are; else every first use of an inode asks for the ACL as well.
+        if n.xattrs.is_empty() { a.attributes |= ATTR_NO_ACL; }
         Some(a)
     }
     fn entry(&self, ino: u64) -> Entry {
@@ -370,6 +372,65 @@ impl MemFs {
         let r = st.mk(mode, 1, uid, gid, 0);
         debug_assert_eq!(r, 1);
         Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::new() })
+    }
+    /// Make a node; `open`: with one open of it already counted, as `open` does.
+    fn make(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {
+        self.rw()?;
+        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
+        let mut s = self.st.lock();
+        if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
+        if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
+        s.room_inode()?;
+        let extra = if let NewNode::Symlink(t) = &n { t.len() as u64 } else { 0 };
+        s.room_ispace(if matches!(n, NewNode::Tmpfile) { 0 } else { DENT_COST + name.len() as u64 + extra })?;
+        let (fmt, rdev) = match &n {
+            NewNode::Reg | NewNode::Tmpfile => (S_IFREG, 0),
+            NewNode::Dir => (S_IFDIR, 0),
+            NewNode::Symlink(_) => (S_IFLNK, 0),
+            NewNode::Chr(r) => (S_IFCHR, *r),
+            NewNode::Blk(r) => (S_IFBLK, *r),
+            NewNode::Fifo => (S_IFIFO, 0),
+            NewNode::Sock => (S_IFSOCK, 0),
+            NewNode::Whiteout => (S_IFCHR, 0),
+        };
+        if fmt == S_IFREG && s.next_ino >= KEY_LIMIT { return Err(ENOSPC); }
+        let (rm, um) = xattr::unpack_create_mode(mode as u64);
+        let (pmode, pgid, dacl) = {
+            let p = &s.nodes[&dir.0];
+            (p.attr.mode, p.attr.gid, if p.xattrs.is_empty() { None } else { p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned() })
+        };
+        let is_dir = fmt == S_IFDIR;
+        let cr = if fmt == S_IFLNK { None } else { Some(xattr::acl_create(dacl.as_deref(), rm, um, is_dir)) };
+        let perm = match &cr { Some(c) => c.mode as u32, None => 0o777 };
+        let mut gid = cx.fsgid;
+        let mut perm = perm;
+        if pmode & 0o2000 != 0 { gid = pgid; if is_dir { perm |= 0o2000; } }
+        let perm = cx.strip_sgid(fmt | perm, pmode, pgid) & 0o7777;
+        let ino = s.mk(fmt | perm, dir.0, cx.fsuid, gid, rdev);
+        if let Some(c) = &cr {
+            let nn = s.nodes.get_mut(&ino).unwrap();
+            let mut cost = 0u64;
+            if c.access_len > 0 { nn.xattrs.insert((3, b"posix_acl_access".to_vec()), c.access[..c.access_len].to_vec()); cost += XATTR_COST + 16 + c.access_len as u64; }
+            if c.inherit_default { if let Some(d) = &dacl { nn.xattrs.insert((3, b"posix_acl_default".to_vec()), d.clone()); cost += XATTR_COST + 17 + d.len() as u64; } }
+            s.icharge(ino, cost as i64);
+        }
+        if let NewNode::Symlink(t) = n {
+            let nd = s.nodes.get_mut(&ino).unwrap();
+            nd.link = t.to_vec();
+            nd.attr.size = t.len() as u64;
+            s.icharge(ino, t.len() as i64);
+        }
+        let mut pa = PostAttrs::NONE;
+        if matches!(n, NewNode::Tmpfile) {
+            s.nodes.get_mut(&ino).unwrap().attr.nlink = 0;
+        } else {
+            s.add(dir.0, name, ino);
+            if is_dir { s.nodes.get_mut(&dir.0).unwrap().attr.nlink += 1; }
+            s.touch_dir(dir.0);
+            pa.dir = s.attr_of(dir.0);
+        }
+        if open { if let Some(n) = s.nodes.get_mut(&ino) { n.opens += 1; } }
+        Ok((s.entry(ino), pa))
     }
     pub fn set_port(&self, p: u32) { self.port.store(p, Ordering::Relaxed); }
     /// A read-only mount refuses every mutation with EROFS (`ro` mount flag, remount).
@@ -666,64 +727,10 @@ impl InodeOps for MemFs {
         self.create_x(dir, name, n, mode, cx).map(|r| r.0)
     }
     fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
-        self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
+        self.make(dir, name, NewNode::Reg, mode, cx, true).map(|(e, pa)| (e, Some((Fh(1), OpenFlags(0))), pa))
     }
     fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
-        self.rw()?;
-        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
-        let mut s = self.st.lock();
-        if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
-        if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
-        s.room_inode()?;
-        let extra = if let NewNode::Symlink(t) = &n { t.len() as u64 } else { 0 };
-        s.room_ispace(if matches!(n, NewNode::Tmpfile) { 0 } else { DENT_COST + name.len() as u64 + extra })?;
-        let (fmt, rdev) = match &n {
-            NewNode::Reg | NewNode::Tmpfile => (S_IFREG, 0),
-            NewNode::Dir => (S_IFDIR, 0),
-            NewNode::Symlink(_) => (S_IFLNK, 0),
-            NewNode::Chr(r) => (S_IFCHR, *r),
-            NewNode::Blk(r) => (S_IFBLK, *r),
-            NewNode::Fifo => (S_IFIFO, 0),
-            NewNode::Sock => (S_IFSOCK, 0),
-            NewNode::Whiteout => (S_IFCHR, 0),
-        };
-        if fmt == S_IFREG && s.next_ino >= KEY_LIMIT { return Err(ENOSPC); }
-        let (rm, um) = xattr::unpack_create_mode(mode as u64);
-        let (pmode, pgid, dacl) = {
-            let p = &s.nodes[&dir.0];
-            (p.attr.mode, p.attr.gid, if p.xattrs.is_empty() { None } else { p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned() })
-        };
-        let is_dir = fmt == S_IFDIR;
-        let cr = if fmt == S_IFLNK { None } else { Some(xattr::acl_create(dacl.as_deref(), rm, um, is_dir)) };
-        let perm = match &cr { Some(c) => c.mode as u32, None => 0o777 };
-        let mut gid = cx.fsgid;
-        let mut perm = perm;
-        if pmode & 0o2000 != 0 { gid = pgid; if is_dir { perm |= 0o2000; } }
-        let perm = cx.strip_sgid(fmt | perm, pmode, pgid) & 0o7777;
-        let ino = s.mk(fmt | perm, dir.0, cx.fsuid, gid, rdev);
-        if let Some(c) = &cr {
-            let nn = s.nodes.get_mut(&ino).unwrap();
-            let mut cost = 0u64;
-            if c.access_len > 0 { nn.xattrs.insert((3, b"posix_acl_access".to_vec()), c.access[..c.access_len].to_vec()); cost += XATTR_COST + 16 + c.access_len as u64; }
-            if c.inherit_default { if let Some(d) = &dacl { nn.xattrs.insert((3, b"posix_acl_default".to_vec()), d.clone()); cost += XATTR_COST + 17 + d.len() as u64; } }
-            s.icharge(ino, cost as i64);
-        }
-        if let NewNode::Symlink(t) = n {
-            let nd = s.nodes.get_mut(&ino).unwrap();
-            nd.link = t.to_vec();
-            nd.attr.size = t.len() as u64;
-            s.icharge(ino, t.len() as i64);
-        }
-        let mut pa = PostAttrs::NONE;
-        if matches!(n, NewNode::Tmpfile) {
-            s.nodes.get_mut(&ino).unwrap().attr.nlink = 0;
-        } else {
-            s.add(dir.0, name, ino);
-            if is_dir { s.nodes.get_mut(&dir.0).unwrap().attr.nlink += 1; }
-            s.touch_dir(dir.0);
-            pa.dir = s.attr_of(dir.0);
-        }
-        Ok((s.entry(ino), pa))
+        self.make(dir, name, n, mode, cx, false)
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         self.link_x(ino, dir, name, cx).map(|r| r.0)
@@ -897,6 +904,7 @@ impl InodeOps for MemFs {
 }
 
 impl FileOps for MemFs {
+    fn open_plain(&self, ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { Some(self.open(ino, 0, &Cx::default())) }
     fn open(&self, ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
