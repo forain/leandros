@@ -9,6 +9,7 @@
 #            sha256 of content, xattrs (incl. parent pointers via xfs_io) -> OUTDIR/tree.txt
 #   replay   COPY the image, let Linux mount+replay it, then repair -n; writes the
 #            replayed copy's tree manifest and dumps to OUTDIR (reference for recovery tests)
+#   debug    a copy in the XFS_DEBUG guest: mount, xfs_scrub -n, unmount, repair -n; any assertion fails (dbgguest.sh)
 #   all      version + (logstate-appropriate) checks
 . "$(dirname "$0")/lib.sh"
 cmd="${1:?usage: oracle.sh CMD IMG [OUTDIR]}"; img="${2:?}"; out="${3:-$XFS_IMG_DIR/oracle-$(basename "$img" .img)}"
@@ -63,6 +64,7 @@ case "$cmd" in
     [ "$(logstate "$out/replayed.img")" = clean ] || xfs_die "replayed image not clean"
     "$0" dump "$out/replayed.img" "$out"; tree "$out/replayed.img" "$out"
     echo "replay reference in $out";;
+  debug) "$XFS_HERE/dbgguest.sh" check "$img" "$out/debug.log";;
   all) "$0" version "$img" "$out" && st="$(logstate "$img")" && echo "log: $st" &&
        { [ "$st" = clean ] && "$0" repair "$img" "$out" || true; } ;;
   *) xfs_die "unknown command $cmd";;
