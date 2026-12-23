@@ -9987,13 +9987,14 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
             let steal = (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
             let busy = up_j - idle - steal;
             // Kernel time is known once a task is switched out. Until then it counts as user time, but neither figure
-            // that was shown may go back: what is new since the last look is what there is to divide.
+            // that was shown may go back (`busy` can by one, from rounding): what is new since the last look is there to divide.
             static SEEN: Mutex<[(u64, u64); sched::MAX_CPUS]> = Mutex::new([(0, 0); sched::MAX_CPUS]);
             let mut g = SEEN.lock();
             let (busy0, user0) = g[c];
-            let user = busy.saturating_sub(sched::cpu_sys_ns(c) / 10_000_000).max(user0).min(user0 + busy.saturating_sub(busy0));
-            g[c] = (busy.max(busy0), user);
-            [user, busy.saturating_sub(user), idle, steal]
+            let busy = busy.max(busy0);
+            let user = busy.saturating_sub(sched::cpu_sys_ns(c) / 10_000_000).max(user0).min(user0 + (busy - busy0));
+            g[c] = (busy, user);
+            [user, busy - user, idle, steal]
         };
         let mut rows = [[0u64; 4]; sched::MAX_CPUS];
         let mut sum = [0u64; 4];
