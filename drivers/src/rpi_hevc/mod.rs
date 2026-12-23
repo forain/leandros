@@ -7,6 +7,7 @@ pub mod regs;
 pub mod job;
 #[cfg(feature = "rpi-hevc-api")]
 pub mod front;
+pub mod ctrl;
 pub mod sand;
 pub mod sand30;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]

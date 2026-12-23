@@ -576,7 +576,10 @@ fn check_slice(sps: &Sps, pps: &Pps, sh: &Slice, temporal_mvp: bool) -> Result<(
     ok(sh.slice_type <= SLICE_I)?;
     let qp = 26i32.saturating_add(pps.init_qp_minus26).saturating_add(sh.qp_delta);
     ok((-6 * sps.bit_depth_luma_minus8 as i32..=51).contains(&qp))?;
-    ok((-12..=12).contains(&sh.cb_qp_offset) && (-12..=12).contains(&sh.cr_qp_offset))?;
+    // The slice's own offset and its sum with the picture's (H.265 7.4.7.1).
+    for (slice, pic) in [(sh.cb_qp_offset, pps.cb_qp_offset), (sh.cr_qp_offset, pps.cr_qp_offset)] {
+        ok((-12..=12).contains(&slice) && (-12..=12).contains(&slice.saturating_add(pic)))?;
+    }
     ok((-6..=6).contains(&sh.beta_offset_div2) && (-6..=6).contains(&sh.tc_offset_div2))?;
     if sh.slice_type == SLICE_I { return Ok(()); }
     let nlists = if sh.slice_type == SLICE_B { 2 } else { 1 };

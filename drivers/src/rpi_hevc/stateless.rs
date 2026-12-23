@@ -18,7 +18,8 @@
 //! Struct offsets are the Linux 6.12 uapi (`v4l2-controls.h`) on LP64.
 use super::hw::{bring_up, upload_cmds, Core, DmaBuf, PicBufs, SerrorCheck};
 use super::hw::RunError;
-use super::job::{self, DpbEntry, Plan, Pps, Slice, ScalingMatrix, Sps};
+use super::job::{self, DpbEntry, Plan, Pps, Slice, Sps};
+use super::ctrl::{dpb_count, matrix_present, scaling_matrix, tile_bounds};
 use super::{sand, sand30, sizing};
 use crate::kenv::hevc::{dcache_clean_inval, mm, sched, serial_debug};
 use alloc::format;
@@ -117,39 +118,6 @@ impl Session {
 
 impl Drop for Session { fn drop(&mut self) { self.release(); } }
 
-fn tile_bounds(pps: &[u8], flags: u64, ctb_w: u32, ctb_h: u32) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
-    if flags & (1 << 11) == 0 { return Ok(job::single_tile(ctb_w, ctb_h)); }
-    let (nc, nr) = (pps[8] as usize + 1, pps[9] as usize + 1);
-    if nc > 20 || nr > 22 || nc as u32 > ctb_w || nr as u32 > ctb_h { return Err("tile count"); }
-    let bd = |n: usize, total: u32, base: usize, max: usize| -> Result<Vec<u32>, &'static str> {
-        let mut v = alloc::vec![0u32];
-        let mut acc = 0u32;
-        for i in 0..n {
-            if flags & (1 << 20) != 0 { acc = ((i as u32 + 1) * total) / n as u32; }
-            else if i + 1 < n { if i >= max { return Err("tile table"); } acc += pps[base + i] as u32 + 1; }
-            else { acc = total; }
-            // The last tile takes what the others leave, which must be something.
-            if acc > total || v.last().is_some_and(|&p| p >= acc) { return Err("tile sum"); }
-            v.push(acc);
-        }
-        Ok(v)
-    };
-    Ok((bd(nc, ctb_w, 10, 20)?, bd(nr, ctb_h, 30, 22)?))
-}
-
-fn scaling_matrix(b: &[u8]) -> ScalingMatrix {
-    let mut m = ScalingMatrix { l4: [[0; 16]; 6], l8: [[0; 64]; 6], l16: [[0; 64]; 6], dc16: [0; 6], l32: [[0; 64]; 6], dc32: [0; 6] };
-    for i in 0..6 {
-        m.l4[i].copy_from_slice(&b[i * 16..i * 16 + 16]);
-        m.l8[i].copy_from_slice(&b[96 + i * 64..96 + i * 64 + 64]);
-        m.l16[i].copy_from_slice(&b[480 + i * 64..480 + i * 64 + 64]);
-    }
-    for i in 0..2 { m.l32[i].copy_from_slice(&b[864 + i * 64..864 + i * 64 + 64]); }
-    m.dc16.copy_from_slice(&b[992..998]);
-    m.dc32[..2].copy_from_slice(&b[998..1000]);
-    m
-}
-
 /// Length of the Annex-B start code at the head of `b` (0 when there is none).
 fn start_code_len(b: &[u8]) -> usize {
     if b.starts_with(&[0, 0, 1]) { 3 } else if b.starts_with(&[0, 0, 0, 1]) { 4 } else { 0 }
@@ -200,8 +168,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
         col_bd, row_bd,
     };
     // DPB: entry i names its CAPTURE buffer by timestamp.
-    let n_dpb = dec[8] as usize;
-    if n_dpb > 16 { return Err("dpb entries"); }
+    let n_dpb = dpb_count(dec)?;
     let mut dpb = alloc::vec![DpbEntry::default(); 16];
     let mut dpb_cap: [Option<usize>; 16] = [None; 16];
     for i in 0..n_dpb {
@@ -213,7 +180,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     }
     let need_mv = jsps.temporal_mvp;
     // Without a matrix the core would use the one an earlier picture left in it.
-    if jsps.scaling_list_enabled && !f.scaling.is_some_and(|b| b.len() >= SCALING_SIZE) { return Err("no scaling matrix"); }
+    if jsps.scaling_list_enabled && !matrix_present(f.scaling) { return Err("no scaling matrix"); }
     // Slices: chunk i of `src` is [start code][NAL]; copy NALs 64-byte aligned into a DMA buffer.
     let ns = f.slices.len() / SLICE_SIZE;
     let col128 = matches!(out, Out::Col128(_));

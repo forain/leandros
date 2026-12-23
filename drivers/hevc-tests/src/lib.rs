@@ -11,6 +11,10 @@ pub mod sand30;
 pub mod sizing;
 #[path = "../../src/rpi_hevc/job.rs"]
 pub mod job;
+#[path = "../../src/rpi_hevc/ctrl.rs"]
+pub mod ctrl;
+#[cfg(test)]
+mod ctrl_tests;
 
 #[path = "../../src/rpi_hevc/front.rs"]
 pub mod front;
@@ -193,6 +197,10 @@ mod tests {
         assert_eq!(run(&|_, _, s| s.qp_delta = -26), Ok(()));
         assert_eq!(run(&|_, _, s| s.qp_delta = -27), bad);
         assert_eq!(run(&|_, _, s| s.cr_qp_offset = -13), bad);
+        assert_eq!(run(&|_, p, s| { p.cb_qp_offset = 6; s.cb_qp_offset = 6 }), Ok(()));
+        assert_eq!(run(&|_, p, s| { p.cb_qp_offset = 6; s.cb_qp_offset = 7 }), bad);
+        assert_eq!(run(&|_, p, s| { p.cr_qp_offset = -12; s.cr_qp_offset = -1 }), bad);
+        assert_eq!(run(&|_, p, s| { p.cr_qp_offset = -12; s.cr_qp_offset = 12 }), Ok(()));
         assert_eq!(run(&|_, _, s| s.tc_offset_div2 = 7), bad);
         assert_eq!(run(&|_, _, s| s.num_ref_idx_active_minus1[0] = 14), Ok(()));
         assert_eq!(run(&|_, _, s| s.num_ref_idx_active_minus1[0] = 15), bad);
