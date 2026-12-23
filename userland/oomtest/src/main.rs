@@ -57,6 +57,7 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
     fn close(fd: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn ftruncate(fd: i32, len: i64) -> i32;
@@ -2023,31 +2024,78 @@ fn case_failsites() -> u32 {
         let r = run();
         verdict("netudp", f0, r);
     }
-    // heap: the text of /proc/self/maps outgrows its buffer: ENOMEM or all of it, never an empty or short file.
+    // maps: /proc/self/maps of 6000 mappings is made in pieces of a page. (1) No heap request of 64 KiB or more is left on the way
+    // (the `heap` site refuses exactly those): with all of them refused the text is whole. (2) The requests the path does make, of
+    // half a page and up, refused from the K-th on (`size 2048 K` of the second knob, kmem.failinj=1): the reader gets ENOMEM, and
+    // with memory again the same descriptor gives the rest. A swallowed error is an early end: lines are missing.
     {
-        let f0 = fired();
-        let run = || -> Result<String, String> {
-            let m = unsafe { mmap(std::ptr::null_mut(), 6000 * 4096, 3, 0x22, -1, 0) };
-            for i in (0..6000).step_by(2) { unsafe { mprotect(m.add(i * 4096), 4096, 1); } }
-            let full = std::fs::read("/proc/self/maps").map_err(|e| e.to_string())?.iter().filter(|&&b| b == b'\n').count();
-            if full < 6000 { return Err(format!("only {full} lines without a failure")); }
-            let mut refused = 0;
-            for n in 1..=6 {
-                arm(n, "heap");
-                let r = std::fs::File::open("/proc/self/maps").and_then(|mut f| { use std::io::Read; let mut v = Vec::with_capacity(1 << 20); f.read_to_end(&mut v)?; Ok(v) });
+        const K: &str = "/proc/sys/vm/kfail";
+        let kfired = || -> Option<usize> { std::fs::read_to_string(K).ok()?.split_whitespace().skip(4).map(|v| v.parse::<usize>().ok()).sum() };
+        let kf = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2, 0) };
+        let knob = |c: &str| unsafe { pwrite(kf, c.as_ptr(), c.len(), 0) == c.len() as isize };
+        let len = 6000 * 4096;
+        let m = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) };
+        for i in (0..6000).step_by(2) { unsafe { mprotect(m.add(i * 4096), 4096, 1); } }
+        let mut buf = vec![1u8; 1 << 20];
+        // How many reads and opens answered ENOMEM (`off` gives the memory back); then the text must be there to the end.
+        let mut read_maps = |off: &dyn Fn()| -> Result<(usize, usize, usize), String> {
+            let (mut opens, mut reads, mut n) = (0, 0, 0);
+            let mut fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0, 0) };
+            if fd < 0 {
+                let e = errno();
                 off();
-                match r {
-                    Ok(v) => { let l = v.iter().filter(|&&b| b == b'\n').count(); if l + 64 < full { return Err(format!("n={n}: {l} of {full} lines and no error")); } }
-                    Err(e) if e.raw_os_error() == Some(ENOMEM) => refused += 1,
-                    Err(e) => return Err(format!("n={n}: {e}")),
-                }
+                if e != ENOMEM { return Err(format!("open: errno {e}")); }
+                opens += 1;
+                fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0, 0) };
+                if fd < 0 { return Err(format!("open with memory again: errno {}", errno())); }
             }
-            unsafe { munmap(m, 6000 * 4096); }
-            if refused == 0 { return Err("no read was refused".into()); }
-            Ok(format!("({refused} refused)"))
+            loop {
+                let r = unsafe { read(fd, buf.as_mut_ptr().add(n), (buf.len() - n).min(20000)) };
+                if r > 0 { n += r as usize; continue; }
+                if r == 0 { break; }
+                let e = errno();
+                off();
+                if e != ENOMEM || opens + reads != 0 { unsafe { close(fd); } return Err(format!("read after {n} bytes: errno {e}")); }
+                reads += 1;
+            }
+            off();
+            unsafe { close(fd); }
+            // The 6000 mappings, each once and in order.
+            let (lo, hi) = (m as usize, m as usize + len);
+            let starts: Vec<usize> = String::from_utf8_lossy(&buf[..n]).lines().filter_map(|l| usize::from_str_radix(l.split('-').next()?, 16).ok()).filter(|&a| lo <= a && a < hi).collect();
+            if starts.iter().copied().ne((lo..hi).step_by(4096)) { return Err(format!("{} of 6000 lines after {opens} + {reads} refusals and no other error", starts.len())); }
+            Ok((opens, reads, n))
+        };
+        let mut run = || -> Result<String, String> {
+            if kf < 0 { return Err(format!("no {K} (boot with kmem.failinj=1)")); }
+            read_maps(&|| ()).map_err(|e| format!("without a failure: {e}"))?;
+            let f0 = fired();
+            if !std::fs::write(P, "1+ heap").is_ok() { return Err("the heap site could not be armed".into()); }
+            let r = read_maps(&off);
+            let big = fired() - f0;
+            let (o, rd, _) = r.map_err(|e| format!("64 KiB requests refused: {e}"))?;
+            if big != 0 || o + rd != 0 { return Err(format!("{big} requests of 64 KiB or more")); }
+            let (mut opens, mut reads, mut late, mut hits) = (0, 0, 0, 0);
+            let mut k = 0;
+            loop {
+                let f0 = kfired().ok_or("the counters cannot be read")?;
+                if !knob(&format!("size 2048 {k}\n")) { return Err(format!("k={k}: the knob could not be armed")); }
+                let r = read_maps(&|| { knob("0\n"); });
+                let f = kfired().ok_or("the counters cannot be read")? - f0;
+                let (o, rd, _) = r.map_err(|e| format!("k={k}: {e}"))?;
+                if f == 0 { if o + rd != 0 { return Err(format!("k={k}: ENOMEM without a refusal")); } break; }
+                hits += 1; opens += o; reads += rd;
+                if k > 0 { late += rd; }
+                k += 1;
+                if k > 500 { return Err("no end of the requests".into()); }
+            }
+            if reads == 0 || late == 0 { return Err(format!("no read was refused ({hits} rounds with a refusal, {opens} opens, {reads} reads, {late} after the first request)")); }
+            Ok(format!("({hits} rounds with a refusal: ENOMEM from {opens} opens and {reads} reads)"))
         };
         let r = run();
-        verdict("maps", f0, r);
+        unsafe { munmap(m, len); close(kf); }
+        off();
+        match r { Ok(s) => println!("failsites: maps ok {s}"), Err(s) => { println!("failsites: FAIL maps: {s}"); bad.push("maps".into()); } }
     }
     if bad.is_empty() { pass("failsites", format!("sites={:?}", st())) } else { fail("failsites", bad.join(" ")) }
 }
