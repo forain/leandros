@@ -4689,15 +4689,9 @@ pub fn rename_mount(old: &str, port: u32, new: &'static str, fl: MountFlags) -> 
 /// mounted on /tmp/x) covers `path`.
 fn mounted_inside_tmpfs(path: &[u8]) -> bool {
     // The deepest mount covering `path` decides: a shallower mount inside a tmpfs root implies the deeper one
-    // is inside it too. Answers the common memfs-instance case without the MOUNTS lock and scan.
-    if let Some(rt) = reg().route_port(path) {
-        if rt.plen > 1 && tmpfs_root_of(&path[..rt.plen]).is_some() { return true; }
-    }
-    MOUNTS.lock().iter().any(|e| {
-        let pb = e.prefix.as_bytes();
-        e.in_use && tmpfs_root_of(pb).is_some() && path.starts_with(pb)
-            && (path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
-    })
+    // is inside it too. Only the routing table is asked, which says where the path leads: a mount enters `MOUNTS` before it and
+    // leaves it after, and meanwhile the path would be neither the mount's nor the tmpfs's.
+    reg().route_port(path).map_or(false, |rt| rt.plen > 1 && tmpfs_root_of(&path[..rt.plen]).is_some())
 }
 
 /// The file system on `port` keeps the flags of its mount too, for files that are open past an unmount.
@@ -22399,6 +22393,14 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     // check and the st_dev fill).
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let mut r = stat_common_inner(path_ptr, &pbuf[..plen], stat_ptr, follow, &mut src);
+    // A mount on a directory of a tmpfs covered the name when the directories were looked at and is gone since: now it is the
+    // tmpfs's again. (More than once only if something is mounted there and unmounted all the time.)
+    for _ in 0..8 {
+        if reply_val(&r) != STAT_AGAIN { break; }
+        src = DevSrc::Path;
+        r = stat_common_inner(path_ptr, &pbuf[..plen], stat_ptr, follow, &mut src);
+    }
+    if reply_val(&r) == STAT_AGAIN { r = err_reply(-2); }
     // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
     // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
     if let DevSrc::Port(_) = src {
@@ -22445,6 +22447,9 @@ fn stat_mount_call(port: u32, path_ptr: usize, stat_ptr: usize, follow: bool, sr
     *src = DevSrc::Port(port);
     r
 }
+
+/// [`stat_common_inner`]: a mount left while the path was looked up. Never leaves `stat_common`.
+const STAT_AGAIN: i64 = -(1 << 20);
 
 fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
     // /dev/tty is per caller (its controlling terminal), which a memfs node cannot say: answered below like /dev/console.
@@ -22669,7 +22674,9 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // tmpfs files.
         if let Some(tpath) = tmpfs_path(path) {
             let tmp = TMP_FILES.lock();
-            if let Some(idx) = tmp_find(&tmp, tpath).filter(|&i| !tmp[i].is_dir) {
+            if let Some(idx) = tmp_find(&tmp, tpath) {
+                // The directories were looked at above.
+                if tmp[idx].is_dir { return err_reply(STAT_AGAIN as i32); }
                 // Hard links share one inode, so both st_ino and st_nlink must
                 // come from the data-owning slot — `ls -i` and `stat` are how
                 // callers verify a link took, and a per-name inode number would
@@ -22723,7 +22730,11 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     }
 
     // Fall back to mounted filesystems.
-    if let Some(port) = find_mount_port(path) { return stat_mount_call(port, path_ptr, stat_ptr, follow, src); }
+    if let Some(rt) = reg().route_port(path) {
+        // The tmpfs would have answered above, had the path been its own then.
+        if tmpfs_root_of(path).is_some() && tmpfs_root_of(&path[..rt.plen]).is_none() && tmpfs_path(path).is_some() { return err_reply(STAT_AGAIN as i32); }
+        return stat_mount_call(rt.port, path_ptr, stat_ptr, follow, src);
+    }
 
     err_reply(-2) // ENOENT
 }
