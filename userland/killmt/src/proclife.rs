@@ -21,16 +21,16 @@
 //!                 is killed, exits or execs, or execs itself, or is the
 //!                 leader and ends before the others: the files that only
 //!                 this table had are closed, or kept for its new image.
+//!   exec_kidwait — a child forked by a thread that another thread's execve
+//!                 ends is still a child of the process: the new image waits
+//!                 for it and gets its exit status, not ECHILD, and after it
+//!                 has no child left.
 //!   exec_state  — a non-leader execve: the new image must find the process
 //!                 pid and tgid, the cwd, umask, ignored signal, reset
 //!                 handler and pending alarm set before the threads were
 //!                 spawned, the inherited fds through /proc/self/fd and
 //!                 /proc/<pid>/fd, and working fds of its own from a new
 //!                 thread.
-//!   exec_kidwait — a child forked by a thread that another thread's execve
-//!                 ends is still a child of the process: the new image waits
-//!                 for it and gets its exit status, not ECHILD, and after it
-//!                 has no child left.
 //!   exit_kill   — SIGKILL while a non-leader thread is inside exit(): held
 //!                 there (`exithold` of /proc/leandros_asfree) with kill() or
 //!                 tgkill() at it, or racing its raw SYS_exit; then many
@@ -1237,9 +1237,11 @@ pub fn exec_kidwait_main(args: &[String]) -> ! {
 
 /// exec_kidwait: a worker forks a child that waits at a gate, and parks; the
 /// leader, another worker, or a worker whose leader has already exited (by turns)
-/// execve()s, which ends the forking thread while its child runs.
+/// execve()s, which ends the forking thread while its child runs. In every second
+/// round the child has already ended by then.
 fn exec_kidwait(iters: usize) -> Result<String, String> {
     for it in 0..iters {
+        let ended = it % 2 == 1;
         let pid = unsafe { fork() };
         if pid < 0 { return Err(format!("fork failed at {}", it)); }
         if pid == 0 {
@@ -1251,7 +1253,8 @@ fn exec_kidwait(iters: usize) -> Result<String, String> {
                 let p = unsafe { fork() };
                 if p == 0 {
                     let mut b = 0u8;
-                    unsafe { close(gate[1]); read(gate[0], &mut b, 1); _exit(7); }
+                    if !ended { unsafe { close(gate[1]); read(gate[0], &mut b, 1); } }
+                    unsafe { _exit(7); }
                 }
                 k.store(if p > 0 { p as usize } else { usize::MAX }, Ordering::SeqCst);
                 park_forever()
@@ -1259,6 +1262,8 @@ fn exec_kidwait(iters: usize) -> Result<String, String> {
             while kid.load(Ordering::SeqCst) == 0 { thread::yield_now(); }
             let k = kid.load(Ordering::SeqCst);
             if k == usize::MAX { unsafe { _exit(44); } }
+            let zombie = || std::fs::read_to_string(format!("/proc/{}/stat", k)).map_or(false, |s| s.contains(") Z "));
+            while ended && !zombie() { thread::yield_now(); }
             let exec = move || {
                 let path = cstr("/bin/killmt");
                 let args = [cstr("killmt"), cstr("--exec-kidwait"), cstr(&k.to_string()), cstr(&gate[1].to_string())];

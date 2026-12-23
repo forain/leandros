@@ -542,7 +542,7 @@ static int t_cg_open_rights(void)
         if (open(pr, O_WRONLY) >= 0 || errno != EACCES) _exit(6);
         if (open(pr, O_RDWR) >= 0 || errno != EACCES) _exit(7);
         if (wr_fd(fd, "0") != 0) _exit(3);
-        if (cg_of(getpid(), b, sizeof b) != 0 || strcmp(b, "0::/cgt_r\n")) _exit(4);
+        if (cg_of(getpid(), b, sizeof b) <= 0 || strcmp(b, "0::/cgt_r\n")) _exit(4);
         _exit(0);
     }
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));

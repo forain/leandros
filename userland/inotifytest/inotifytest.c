@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -466,56 +467,96 @@ static void t_proc_limits(void)
     report("t_proc_limits", ok && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
-static void t_limit_instances(void)
+/* The limits count what a user has in the whole system (inotify(7): "per real user ID"), and root has instances of its own:
+ * udevd holds one. So these cases run as users that own nothing else. */
+#define LIM_UID1 61001
+#define LIM_UID2 61002
+static pid_t as_user(unsigned id, int (*body)(void))
 {
-    int fds[8], n = 0, ok;
-    lim_set(LIM_I, 4);
-    for (int i = 0; i < 4; i++) { fds[n] = inotify_init1(IN_NONBLOCK); if (fds[n] >= 0) n++; }
-    int extra = inotify_init1(IN_NONBLOCK); int e = errno;
-    ok = n == 4 && extra < 0 && e == EMFILE;
-    close(fds[0]);
-    int again = inotify_init1(IN_NONBLOCK);
-    ok = ok && again >= 0;
-    if (again >= 0) close(again);
-    for (int i = 1; i < n; i++) close(fds[i]);
-    lim_set(LIM_I, 128);
-    report("t_limit_instances", ok);
+    pid_t c = fork();
+    if (c == 0) _exit(setgid(id) || setuid(id) ? 2 : body());
+    return c;
+}
+static int user_ok(pid_t c, const char *what)
+{
+    int st = 0;
+    if (c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0) return 1;
+    printf("  %s: pid=%d st=%#x\n", what, (int)c, st);
+    return 0;
 }
 
-static void t_limit_watches(void)
+/* For the log: who holds inotify instances besides this test. */
+static void show_holders(void)
 {
-    lim_set(LIM_W, 3);
+    (void)!system("for f in /proc/[0-9]*/fd/*; do case $(readlink $f 2>/dev/null) in *inotify*) p=${f#/proc/}; p=${p%%/*};"
+                  " echo \"  inotify instance: $(cat /proc/$p/comm) ${f#/proc/} uid $(stat -c %u /proc/$p)\";; esac; done");
+}
+
+static int limit_instances_body(void)
+{
+    int fds[8], n = 0;
+    for (int i = 0; i < 4; i++) { fds[n] = inotify_init1(IN_NONBLOCK); if (fds[n] >= 0) n++; }
+    int extra = inotify_init1(IN_NONBLOCK); int e = errno;
+    if (!(n == 4 && extra < 0 && e == EMFILE)) return 3;
+    close(fds[0]);
+    return inotify_init1(IN_NONBLOCK) >= 0 ? 0 : 4;
+}
+static void t_limit_instances(void)
+{
+    show_holders();
+    int set = lim_set(LIM_I, 4) == 0;
+    int ok = user_ok(as_user(LIM_UID1, limit_instances_body), "limit_instances");
+    lim_set(LIM_I, 128);
+    report("t_limit_instances", set && ok);
+}
+
+static int limit_watches_body(void)
+{
     int ifd = inotify_init1(IN_NONBLOCK);
     int a = watch(ifd, "x", IN_CREATE), b = watch(ifd, "y", IN_CREATE), c = watch(ifd, ".", IN_CREATE);
-    int d = watch(ifd, "x/..", IN_CREATE) ;
-    mkd("z");
+    int d = watch(ifd, "x/..", IN_CREATE);   /* "." again: no new watch */
     int f = watch(ifd, "z", IN_CREATE); int ef = errno;
     inotify_rm_watch(ifd, a);
     int g = watch(ifd, "z", IN_CREATE);
+    if (!(a > 0 && b > 0 && c > 0)) return 3;
     (void)d;
-    report("t_limit_watches", a > 0 && b > 0 && c > 0 && f < 0 && ef == ENOSPC && g > 0);
-    close(ifd);
+    return f < 0 && ef == ENOSPC && g > 0 ? 0 : 4;
+}
+static void t_limit_watches(void)
+{
+    mkd("z");
+    int set = lim_set(LIM_W, 3) == 0;
+    int ok = user_ok(as_user(LIM_UID1, limit_watches_body), "limit_watches");
     lim_set(LIM_W, 65536);
+    report("t_limit_watches", set && ok);
     char p[128]; path(p, "z"); rmdir(p);
 }
 
-static void t_limit_perkuid(void)
+/* One user at the limit does not count for another. */
+static int limit_two_body(void)
 {
-    lim_set(LIM_I, 2);
+    int a = inotify_init1(IN_NONBLOCK), b = inotify_init1(IN_NONBLOCK);
+    int x = inotify_init1(IN_NONBLOCK); int e = errno;
+    return a >= 0 && b >= 0 && x < 0 && e == EMFILE ? 0 : 3;
+}
+static int limit_perkuid_body(void)
+{
     int f1 = inotify_init1(IN_NONBLOCK), f2 = inotify_init1(IN_NONBLOCK);
     int f3 = inotify_init1(IN_NONBLOCK); int e3 = errno;
-    pid_t c = fork();
-    if (c == 0) {
-        if (setgid(65534) || setuid(65534)) _exit(2);
-        int a = inotify_init1(IN_NONBLOCK), b = inotify_init1(IN_NONBLOCK);
-        int x = inotify_init1(IN_NONBLOCK);
-        _exit(a >= 0 && b >= 0 && x < 0 && errno == EMFILE ? 0 : 1);
-    }
-    int st = 0; waitpid(c, &st, 0);
-    report("t_limit_perkuid", f1 >= 0 && f2 >= 0 && f3 < 0 && e3 == EMFILE && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    if (f1 >= 0) close(f1);
-    if (f2 >= 0) close(f2);
+    if (!(f1 >= 0 && f2 >= 0 && f3 < 0 && e3 == EMFILE)) return 3;
+    kill(getpid(), SIGSTOP);   /* keeps its two while the other user has its turn */
+    return 0;
+}
+static void t_limit_perkuid(void)
+{
+    int set = lim_set(LIM_I, 2) == 0, st = 0;
+    pid_t one = as_user(LIM_UID1, limit_perkuid_body);
+    int full = one > 0 && waitpid(one, &st, WUNTRACED) == one && WIFSTOPPED(st);
+    int other = full && user_ok(as_user(LIM_UID2, limit_two_body), "limit_perkuid: second user");
+    if (full) { kill(one, SIGCONT); full = user_ok(one, "limit_perkuid: first user"); }
+    else printf("  limit_perkuid: first user st=%#x\n", st);
     lim_set(LIM_I, 128);
+    report("t_limit_perkuid", set && full && other);
 }
 
 static int wself(const char *f, const char *m)
@@ -1656,14 +1697,37 @@ static void t_fhandle_remount(void)
     if (!ok) printf("  fhandle_remount: lk=%d ul=%d sr=%d n2h=%d mounted=%d(st=%#x) open=%d e=%d\n", lk, ul, sr, n2h, mounted, stt, ok2, e);
     report("t_fhandle_f2fs_remount", ok);
 }
+/* name_to_handle_at follows the links on the way to the last name always, and the last one with AT_SYMLINK_FOLLOW only. */
+static int fh_links_in(const char *dir)
+{
+    char d[160], f[170], l[160], via[170], fl[170];
+    snprintf(d, sizeof d, "%s/fhld", dir); snprintf(f, sizeof f, "%s/f", d); snprintf(l, sizeof l, "%s/fhll", dir);
+    snprintf(via, sizeof via, "%s/f", l); snprintf(fl, sizeof fl, "%s/fl", d);
+    mkdir(d, 0755); int fd = open(f, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd);
+    unlink(l); unlink(fl);
+    int mk = fd >= 0 && symlink("fhld", l) == 0 && symlink("f", fl) == 0;
+    struct stat sf, sl; mk = mk && stat(f, &sf) == 0 && lstat(fl, &sl) == 0;
+    struct fh20 a, b, c, e; int mid;
+    memset(&a, 0, sizeof a); a.hb = 20; b = c = e = a;
+    int ra = syscall(FH_N2H, AT_FDCWD, f, &a, &mid, 0), rb = syscall(FH_N2H, AT_FDCWD, via, &b, &mid, 0);
+    int rc = syscall(FH_N2H, AT_FDCWD, fl, &c, &mid, 0x400 /* AT_SYMLINK_FOLLOW */), re = syscall(FH_N2H, AT_FDCWD, fl, &e, &mid, 0);
+    int ok = mk && ra == 0 && rb == 0 && rc == 0 && re == 0 && a.ino == sf.st_ino && b.ino == a.ino && b.gen == a.gen
+          && c.ino == a.ino && c.gen == a.gen && e.ino == sl.st_ino;
+    if (!ok) printf("  fhandle_links %s: mk=%d r=%d%d%d%d ino %llu %llu %llu %llu\n", dir, mk, ra, rb, rc, re,
+                    (unsigned long long)a.ino, (unsigned long long)b.ino, (unsigned long long)c.ino, (unsigned long long)e.ino);
+    unlink(fl); unlink(l); unlink(f); rmdir(d);
+    return ok;
+}
 static void t_fhandle_follow(void)
 {
     char d[128]; snprintf(d, sizeof d, "%s", base);
     report("t_fhandle_follow_base", fh_follow_in(d, "base"));
+    report("t_fhandle_links_tmpfs", fh_links_in("/tmp"));
     (void)!system("rm -rf /root/fhtest");   /* leftovers of older runs */
     mkdir("/root/fhtest", 0755);
     struct statfs sf; int isf2 = statfs("/root/fhtest", &sf) == 0 && (unsigned long)sf.f_type == 0xF2F52010UL;
     if (isf2) report("t_fhandle_follow_f2fs", fh_follow_in("/root/fhtest", "f2fs"));
+    if (isf2) report("t_fhandle_links_f2fs", fh_links_in("/root/fhtest"));
     /* f2fs handles carry a real, nonzero i_generation */
     char p[64] = "/root/fhtest/gen"; int f = open(p, O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
     struct fh20 h; memset(&h, 0, sizeof h); h.hb = 20; int mid;

@@ -1714,20 +1714,25 @@ fn waitv() -> bool {
 }
 
 /// A futex_waitv that fails at its last entry, while the word of the first one is
-/// being woken: each wake that found a waiter is a result of the call.
+/// being woken: each wake that found a waiter is a result of the call. The page of
+/// the last entry is unmapped when nothing is allocated any more: new memory could
+/// get its address.
 fn waitv_error() -> bool {
     static STOP: AtomicU32 = AtomicU32::new(0);
+    static RUNS: AtomicU32 = AtomicU32::new(0);
     let mut c = Check(Vec::new());
     let base = map(8192, MAP_SHARED | MAP_ANON, -1);
-    unsafe { munmap(base.add(4096), 4096); }
     let mut v: Vec<Waitv> = (0..127).map(|i| Waitv { val: 0, uaddr: base as u64 + i * 4, flags: U32_SHARED, reserved: 0 }).collect();
     v.push(Waitv { val: 0, uaddr: base as u64 + 4096, flags: U32_SHARED, reserved: 0 });
     let first = base as usize;
     let waker = thread::spawn(move || {
         let mut n = 0;
+        RUNS.store(1, SeqCst);
         while STOP.load(SeqCst) == 0 { n += futex(word(first as *mut u8), FUTEX_WAKE, 1, core::ptr::null(), 0); }
         n
     });
+    while RUNS.load(SeqCst) == 0 { thread::yield_now(); }
+    unsafe { munmap(base.add(4096), 4096); }
     let (mut woken, mut calls) = (0, 0);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(1000) {

@@ -859,11 +859,32 @@ unsafe fn test_argv() {
     let np = dir_numbers(b"/proc", &mut pids);
     let mut kthreads = 0;
     let mut bad_name = false;
+    let mut lost = false;
     let mut kpid = 0u32;
     for &p in &pids[..np] {
         let mut c = Buf::<48>::new();
         let _ = write!(c, "/proc/{}/cmdline", p);
         if read_file(c.bytes(), &mut b) != Ok(0) { continue; }
+        // A process that has ended and was not waited for has no command line either (Linux: state Z).
+        let mut sp = Buf::<48>::new();
+        let _ = write!(sp, "/proc/{}/stat", p);
+        let mut sb = [0u8; 512];
+        let sn = read_file(sp.bytes(), &mut sb).unwrap_or(0);
+        let mut sf = [&b""[..]; 24];
+        if stat_fields(&sb[..sn], &mut sf) > 1 && sf[0] == b"Z" {
+            // It must have a parent that can wait for it. One that ends passes it on first, so look again.
+            let up = parse_u64(sf[1]).unwrap_or(0);
+            let mut ub = [0u8; 32];
+            if up != 0 && read_file(comm_path(up as i32).bytes(), &mut ub).is_err() {
+                let sn = read_file(sp.bytes(), &mut sb).unwrap_or(0);
+                let mut sf = [&b""[..]; 24];
+                if stat_fields(&sb[..sn], &mut sf) > 1 && sf[0] == b"Z" && parse_u64(sf[1]) == Some(up) {
+                    lost = true;
+                    sayln!("  process {} has ended, and its parent {} is gone", p, up);
+                }
+            }
+            continue;
+        }
         kthreads += 1;
         if kpid == 0 { kpid = p; }
         let mut cb = [0u8; 32];
@@ -874,6 +895,7 @@ unsafe fn test_argv() {
         }
     }
     sayln!("  {} kernel threads", kthreads);
+    check(!lost, "each ended process has a parent that can wait for it");
     check(kthreads > 0 && !bad_name, "kernel threads: empty cmdline, a real comm (not init, no brackets)");
     if kpid != 0 {
         let mut kp = Buf::<16>::new();
