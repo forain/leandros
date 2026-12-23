@@ -15,6 +15,7 @@ right before the stop. Own boots, each on a clone of the images:
 
 Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
 """
+import glob
 import os
 import re
 import shutil
@@ -38,6 +39,7 @@ import driver  # noqa: E402
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port", "unix:" + driver.SERIAL_SOCK]
 ALL = "gpu,fb,console,heap"
+KEPT = os.path.splitext(driver.SERIAL_FULL_LOG)[0] + "-failed-"  # + the case + ".log"
 RES = []
 
 
@@ -111,8 +113,21 @@ class Vm:
     def __exit__(self, *_):
         try:
             drv("stop", timeout=120)
+            keep_log()
         finally:
             shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def keep_log():
+    """The next case writes over the serial log, so a failed one keeps a copy. runtests puts every log of this run id
+    into the evidence of a failed suite."""
+    bad = next((n for n, v in RES[keep_log.seen:] if not v), None)
+    keep_log.seen = len(RES)
+    if bad and size():
+        shutil.copyfile(driver.SERIAL_FULL_LOG, KEPT + re.sub(r"\W+", "-", bad) + ".log")
+
+
+keep_log.seen = 0
 
 
 def login(scale):
@@ -245,6 +260,8 @@ def main(argv):
             arch = a
         elif a == "--only":
             only = next(it).split(",")
+    for old in glob.glob(glob.escape(KEPT) + "*.log"):
+        os.unlink(old)
     if "gpu" in only:
         cycle("gpu", arch, "gpu", False)
     if "all" in only:
