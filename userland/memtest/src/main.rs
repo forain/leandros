@@ -132,6 +132,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             for _ in 0..n { if !test_asfree_reaper_close() { f += 1; } }
             return f;
         }
+        // `memtest userlimit`: only the end of the user address range.
+        if cstr_eq(a, b"userlimit") { return if test_user_address_limit() { 0 } else { 1 }; }
         // `memtest df [1|2|3]`: only the direction-flag check, or one part of it.
         if *a == b'd' && *a.add(1) == b'f' && *a.add(2) == 0 {
             let part = if argc >= 3 { (**argv.add(2)).wrapping_sub(b'0') as u32 } else { 0 };
@@ -178,6 +180,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_mmap_hint_is_only_a_hint() { failures += 1; }
     if !test_mmap_skips_occupied_ranges() { failures += 1; }
     if !test_mmap_fixed_noreplace() { failures += 1; }
+    if !test_user_address_limit() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
@@ -5501,4 +5504,131 @@ static mut ALT_ARG: *const u8 = core::ptr::null();
 unsafe fn print_sdec(v: isize) {
     if v < 0 { write(STDOUT_FILENO, b"-".as_ptr(), 1); }
     print_dec(v.unsigned_abs());
+}
+
+// ── No mapping reaches the end of the user address range ────────────────────
+//
+// Each call that makes a mapping refuses the first page above the limit. On x86-64 that is the last page below 2^47, which
+// Linux leaves free as well; on AArch64 the first one above 2^47. Either is an ordinary user page where the limit is missing.
+
+#[cfg(target_arch = "x86_64")]
+const USER_LIMIT: usize = 0x0000_7fff_ffff_f000;
+#[cfg(target_arch = "aarch64")]
+const USER_LIMIT: usize = 0x0000_8000_0000_0000;
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(r#"
+.section .rodata
+.global limit_exit
+.global limit_exit_end
+limit_exit:
+    xor   edi, edi
+    mov   eax, 231             // exit_group(0)
+    syscall
+limit_exit_end:
+.text
+"#);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(r#"
+.section .rodata
+.balign 4
+.global limit_exit
+.global limit_exit_end
+.global limit_brk
+.global limit_brk_end
+limit_exit:
+    mov   x0, #0
+    mov   x8, #94              // exit_group(0)
+    svc   #0
+limit_exit_end:
+limit_brk:
+    mov   x0, #0
+    mov   x8, #214             // brk(0)
+    svc   #0
+    mov   x19, x0
+    add   x0, x0, #4096        // one page more
+    svc   #0
+    cmp   x0, x19              // refused: the old break
+    cset  x0, ne
+    mov   x8, #94
+    svc   #0
+limit_brk_end:
+.text
+"#);
+extern "C" { static limit_exit: u8; static limit_exit_end: u8; }
+#[cfg(target_arch = "aarch64")]
+extern "C" { static limit_brk: u8; static limit_brk_end: u8; }
+
+/// Run the code between two labels as a static program with one read-and-execute segment at `vaddr`: its wait status, or the
+/// negative errno of the execve that refused it.
+unsafe fn exec_at(vaddr: usize, from: *const u8, to: *const u8) -> i32 {
+    const HDR: usize = 0x78;
+    const REFUSED: i32 = 100;
+    let path = b"/tmp/.memtest-userlimit\0";
+    let code = core::slice::from_raw_parts(from, to as usize - from as usize);
+    let mut img = [0u8; 512];
+    let len = HDR + code.len();
+    if len > img.len() { return -1; }
+    img[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    img[16] = 2;                                                    // ET_EXEC
+    img[18] = if cfg!(target_arch = "x86_64") { 62 } else { 183 };  // e_machine
+    img[20] = 1;                                                    // e_version
+    img[24..32].copy_from_slice(&(vaddr + HDR).to_le_bytes());      // e_entry
+    img[32] = 64;                                                   // e_phoff
+    img[52] = 64; img[54] = 56; img[56] = 1; img[58] = 64;          // e_ehsize, e_phentsize, e_phnum, e_shentsize
+    img[64] = 1; img[68] = 5;                                       // PT_LOAD, R+X
+    img[80..88].copy_from_slice(&vaddr.to_le_bytes());              // p_vaddr
+    img[88..96].copy_from_slice(&vaddr.to_le_bytes());              // p_paddr
+    img[96..104].copy_from_slice(&len.to_le_bytes());               // p_filesz
+    img[104..112].copy_from_slice(&len.to_le_bytes());              // p_memsz
+    img[113] = 0x10;                                                // p_align = 4096
+    img[HDR..len].copy_from_slice(code);
+    unlink(path.as_ptr());
+    let fd = open(path.as_ptr(), 0o1102, 0o755); // O_RDWR | O_CREAT | O_TRUNC
+    if fd < 0 { return -1; }
+    let written = write(fd, img.as_ptr(), len) == len as isize;
+    close(fd);
+    let pid = if written { fork() } else { -1 };
+    if pid == 0 {
+        let argv = [path.as_ptr(), core::ptr::null()];
+        let e = syscall3(nr::EXECVE, path.as_ptr() as usize, argv.as_ptr() as usize, argv.as_ptr().add(1) as usize);
+        syscall3(nr::EXIT_GROUP, (REFUSED - e as i32) as usize, 0, 0);
+    }
+    let mut st: i32 = -1;
+    let ok = pid > 0 && wait4(pid, &mut st, 0, core::ptr::null_mut()) == pid;
+    unlink(path.as_ptr());
+    if !ok { return -1; }
+    if st & 0x7f == 0 && (st >> 8) >= REFUSED { REFUSED - (st >> 8) } else { st }
+}
+
+unsafe fn test_user_address_limit() -> bool {
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+    const ENOEXEC: i32 = 8;
+    const ENOMEM: i32 = 12;
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    const ANON: i32 = MAP_PRIVATE | MAP_ANONYMOUS;
+    let limit = USER_LIMIT as *mut u8;
+    let mut ok = true;
+    let mut check = |what: &[u8], good: bool| if !good { puts(what.as_ptr()); ok = false; };
+    check(b"  mmap MAP_FIXED_NOREPLACE went above the limit\0", mmap(limit, PAGE, RW, ANON | MAP_FIXED_NOREPLACE, -1, 0) as isize == -1);
+    check(b"  mmap MAP_FIXED went above the limit\0", mmap(limit, PAGE, RW, ANON | MAP_FIXED, -1, 0) as isize == -1);
+    let p = mmap(limit, PAGE, RW, ANON, -1, 0);
+    check(b"  mmap with a hint above the limit is not placed elsewhere\0", p as isize != -1 && p != limit);
+    if p as isize != -1 {
+        // MREMAP_MAYMOVE | MREMAP_FIXED
+        check(b"  mremap went above the limit\0", syscall5(nr::MREMAP, p as usize, PAGE, PAGE, 3, USER_LIMIT) < 0);
+        munmap(p, PAGE);
+    }
+    let end = syscall3(nr::BRK, 0, 0, 0);
+    check(b"  brk went above the limit\0", syscall3(nr::BRK, USER_LIMIT + PAGE, 0, 0) == end);
+    let (a, b) = (core::ptr::addr_of!(limit_exit), core::ptr::addr_of!(limit_exit_end));
+    check(b"  the small program does not run at 4 MiB\0", exec_at(0x40_0000, a, b) == 0);
+    let e = exec_at(USER_LIMIT, a, b);
+    check(b"  exec of an image above the limit is not refused\0", e == -ENOEXEC || e == -ENOMEM);
+    // An image in the last page below the limit runs; its heap would begin above the limit.
+    #[cfg(target_arch = "aarch64")]
+    check(b"  brk went above the limit in a program at the end\0",
+          exec_at(USER_LIMIT - PAGE, core::ptr::addr_of!(limit_brk), core::ptr::addr_of!(limit_brk_end)) == 0);
+    report(b"user_address_limit\0", ok)
 }

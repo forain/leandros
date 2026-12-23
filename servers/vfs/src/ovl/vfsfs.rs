@@ -316,7 +316,11 @@ impl FileOps for VfsFs {
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> { self.read_path(&self.path(ino)?, off, dst, len) }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
         if fh.0 == 0 { return self.read_user(ino, off, dst, len); }
-        self.read_fd(fh.0 as usize - 1, off, dst, len)
+        match self.read_fd(fh.0 as usize - 1, off, dst, len) {
+            // Opened for writing only, and a page is written in part: the rest of it is read through an open of its own.
+            Err(e) if e == EBADF => self.read_user(ino, off, dst, len),
+            r => r,
+        }
     }
     fn write_file(&self, _ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
         if fh.0 == 0 { return Err(EBADF); }

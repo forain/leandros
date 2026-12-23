@@ -61,6 +61,7 @@ fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl
     let t = Turn::new();
     let (res, odd) = (AtomicU64::new(0), std::sync::Mutex::new(Vec::<(Got, usize)>::new()));
     let (mut hit, mut mixed, mut aim) = (0, 0, ns / 2);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut i = 0u8;
@@ -74,7 +75,7 @@ fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl
                 }, SeqCst);
             });
         });
-        for i in 1..=N {
+        for i in &mut rnd {
             unsafe { dup2(a, num); }
             t.go.store(i, SeqCst);
             dup::spin(aim);
@@ -87,10 +88,11 @@ fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl
             if r == 2 { mixed += 1; }
             aim = if r == 0 { aim + ns / 50 + 1 } else { aim.saturating_sub(ns / 50 + 1) };
         }
+        t.finish();
     });
     unsafe { close(num); }
     let v = odd.into_inner().unwrap();
-    close_say(o, what, N as usize, hit, &[(mixed, &format!("neither file's result {v:?}"))]);
+    close_say(o, what, rnd.i as usize, hit, &[(mixed, &format!("neither file's result {v:?}"))]);
 }
 
 fn file(p: &str, c: u8) -> i32 {
@@ -115,6 +117,7 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
     let map = || unsafe { mmap(std::ptr::null_mut(), LEN, R, fl, fd, 0) };
     let (addr, end, given, seen) = (AtomicU64::new(1), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let mut moved = 0;
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             addr.store(0, SeqCst);
@@ -130,7 +133,7 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
         assert!(at as isize != -1, "mmap: errno {}", errno());
         unsafe { munmap(at, LEN); }
         addr.store(at as u64, SeqCst);
-        for i in 0..N {
+        for i in &mut rnd {
             let p = map();
             if p != at { moved += 1; }
             dup::spin(i % 64 * 20);
@@ -138,8 +141,8 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
         }
         end.store(1, SeqCst);
     });
-    let (given, seen) = (given.into_inner(), seen.into_inner());
-    o.say(given == 0 && moved < N / 2 && seen > N / 100, &what, "threads", format!("{N} mappings, mprotect refused {seen} times, granted {given} times, {moved} at another address"));
+    let (given, seen, n) = (given.into_inner(), seen.into_inner(), rnd.i);
+    o.say(given == 0 && moved < n / 2 && seen > n / 100, &what, "threads", format!("{n} mappings, mprotect refused {seen} times, granted {given} times, {moved} at another address"));
 }
 
 pub fn swaps(o: &mut Out, dir: &str) {
@@ -186,12 +189,14 @@ pub fn swaps(o: &mut Out, dir: &str) {
 pub fn access(o: &mut Out, dir: &str) {
     let p = format!("{dir}/fpos-a");
     let k = file(&p, b'A');
-    let m = memfd(b'A', true);
+    let (m, m2) = (memfd(b'A', true), memfd(b'A', false));
     let (ok, no, late) = (Got::Map(b'A', 0), Got::Err(EACCES), Got::Map(b'A', EACCES));
     let bad_fd = Got::Err(EBADF);
-    for (fl, name) in [(O_RDONLY, "rdonly"), (O_WRONLY, "wronly"), (O_RDWR, "rdwr"), (O_PATH, "path"), (-1, "sealed memfd")] {
-        let fd = if fl < 0 { m } else { opn(&p, fl) };
-        let col = match fl { O_RDONLY => 0, O_WRONLY => 1, O_RDWR => 2, O_PATH => 3, _ => 4 };
+    for (fl, name) in [(O_RDONLY, "rdonly"), (O_WRONLY, "wronly"), (O_RDWR, "rdwr"), (O_PATH, "path"), (-1, "sealed memfd"),
+                       (-2, "memfd reopened rdonly"), (-3, "memfd reopened wronly"), (-4, "memfd reopened rdwr")] {
+        let again = match fl { -2 => O_RDONLY, -3 => O_WRONLY, -4 => O_RDWR, _ => -1 };
+        let fd = if again >= 0 { super::seal::reopen(m2, again) } else if fl < 0 { m } else { opn(&p, fl) };
+        let col = match fl { O_RDONLY | -2 => 0, O_WRONLY | -3 => 1, O_RDWR | -4 => 2, O_PATH => 3, _ => 4 };
         let mut bad = Vec::new();
         for (prot, map, then, want) in [
             (R, SHARED, 0, [ok, no, ok, bad_fd, ok]),
@@ -202,13 +207,13 @@ pub fn access(o: &mut Out, dir: &str) {
             (R, SHARED, R | W, [late, no, ok, bad_fd, late]),
             (R, PRIVATE, R | W, [ok, no, ok, bad_fd, ok]),
         ] {
-            let g = once(fd, prot, map, then, &[if fl < 0 { m } else { k }, k], b'm');
+            let g = once(fd, prot, map, then, &[if again >= 0 { m2 } else if fl < 0 { m } else { k }, k], b'm');
             if g != want[col] { bad.push(format!("prot {prot} flags {map} then {then}: {g:?} instead of {:?}", want[col])); }
         }
         if fd != m { unsafe { close(fd); } }
         o.say(bad.is_empty(), &format!("{dir} mapaccess {name}"), "threads", bad.join(", "));
     }
-    unsafe { close(k); close(m); }
+    unsafe { close(k); close(m); close(m2); }
     let _ = std::fs::remove_file(&p);
 }
 

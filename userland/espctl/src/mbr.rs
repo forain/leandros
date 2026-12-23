@@ -310,7 +310,7 @@ fn selftest() -> R<()> {
     };
     const MIB: u64 = 1 << 20;
     // 1. A 16 MiB image with p1 (1 MiB @1 MiB, FAT32) and p2 (2 MiB @4 MiB).
-    let img = "/tmp/mbrtool-selftest.img";
+    let img = "/run/mbrtool-selftest.img";
     {
         let f = File::create(img)?;
         f.set_len(16 * MIB)?;

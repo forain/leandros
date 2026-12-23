@@ -579,6 +579,7 @@ SUITES = {
     "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
+    "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
@@ -1256,7 +1257,7 @@ SUITES = {
     # lane v4l2gaps: the V4L2 compliance tool (Alpine v4l-utils) against the vdec-test node with asynchronous jobs.
     "v4l2comp": ["/usr/bin/v4l2-compliance -d /dev/video13"],
     # Fake UVC camera (module uvc, uvc.fake=1): the real capture path through kernel/src/v4l2/camera.rs.
-    "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
+    "uvc": ["/bin/camtest --probe", "/bin/camtest 8", "/bin/camtest --reopen"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
     "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind", "/bin/mnttest sysfspoll", "/bin/mnttest sysfsmodparam"],

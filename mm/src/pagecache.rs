@@ -765,6 +765,20 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     Some(phys)
 }
 
+/// The frames of the next cached pages of `key` from page `*from` on, holes left out, and `*from` moved behind them; how
+/// many (0: no more). They are only named: no reference is taken.
+pub fn frames_from(key: u64, from: &mut u64, out: &mut [usize]) -> usize {
+    let c = cache_lock();
+    let Some(fe) = c.files.get(&key) else { return 0 };
+    let mut n = 0;
+    for (&pg, p) in fe.pages.range(*from..).take(out.len()) {
+        out[n] = p.phys;
+        n += 1;
+        *from = pg + 1;
+    }
+    n
+}
+
 /// [`lookup`] for up to `out.len()` consecutive pages from `pgoff`: one cache-lock hold and one
 /// reference-table hold for the whole run. Returns how many frames were taken (each with a
 /// reference for the caller's mapping); stops at the first page that is not cached and up to date.

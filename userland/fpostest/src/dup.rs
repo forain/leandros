@@ -108,6 +108,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
     };
     // The close is aimed at the moment of the copy: later after a round in which it was too early, sooner after one with a copy.
     let mut aim = ns / 2;
+    let mut rnd = Rounds::new(n);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut cur = 0u64;
@@ -116,6 +117,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
                 let over = if how == "dup2" { opn(&pc, O_RDWR) } else { -1 };
                 t.inside.store(cur, SeqCst);
                 while t.go.load(SeqCst) < cur { std::hint::spin_loop(); }
+                if t.go.load(SeqCst) == u64::MAX { if how == "dup2" { unsafe { close(over); } } return; }
                 let fd = fdn.load(SeqCst) as i32;
                 if how == "fork" {
                     let p = unsafe { fork() };
@@ -141,7 +143,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
                 sh.ctl(7).store(cur, SeqCst);
             }
         });
-        for i in 1..=n {
+        for i in &mut rnd {
             while t.inside.load(SeqCst) < i { std::hint::spin_loop(); }
             let mut fd = make(true);
             if how == "std" && fd != 0 { unsafe { dup2(fd, 0); close(fd); } fd = 0; }
@@ -167,10 +169,11 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
             while sh.ctl(7).load(SeqCst) < i { std::hint::spin_loop(); }
             unsafe { close(new); close(plug); }
         }
+        t.finish();
     });
     let bad: [(usize, &str); 3] = if pipes { [(unsound, "copies of the pipe without its bytes"), (shared, "new pipes that lost theirs"), (fail, "failed")] }
         else { [(unsound, "copies without a position"), (shared, "new files that share the copy's position"), (fail, "failed")] };
-    close_say(o, format!("{dir} dupclose {how} {}", if pipes { "pipe" } else { "file" }), n as usize, hit, &bad);
+    close_say(o, format!("{dir} dupclose {how} {}", if pipes { "pipe" } else { "file" }), rnd.i as usize, hit, &bad);
     for f in fill { unsafe { close(f); } }
     if how == "std" { let f = opn("/dev/null", O_RDONLY); if f != 0 { unsafe { dup2(f, 0); close(f); } } }
     for p in [&pa, &pb, &pc, &plugf] { let _ = std::fs::remove_file(p); }
@@ -196,9 +199,10 @@ pub fn recv_race(o: &mut Out, dir: &str) {
     let got = AtomicU64::new(0);
     let mut hit = 0;
     let before = free_inodes(dir);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| t.serve(N, || got.store(pass(sk[1], None) as i64 as u64, SeqCst)));
-        for i in 1..=N {
+        for i in &mut rnd {
             let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
             let _ = std::fs::remove_file(&p);
             assert!(pass(sk[0], Some(fd)) == 0, "sendmsg: errno {}", errno());
@@ -214,6 +218,7 @@ pub fn recv_race(o: &mut Out, dir: &str) {
             if early { hit += 1; }
             t.wait(i);
         }
+        t.finish();
     });
     unsafe { close(sk[0]); close(sk[1]); }
     let mut left = 0;
@@ -223,7 +228,7 @@ pub fn recv_race(o: &mut Out, dir: &str) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if before == 0 { println!("{what}: INFO no inode count here"); return; }
-    close_say(o, what, N as usize, hit, &[(left as usize, "files never freed")]);
+    close_say(o, what, rnd.i as usize, hit, &[(left as usize, "files never freed")]);
 }
 
 /// A socket is copied while another thread closes it: a connected one by sending it over a third, a listening one by dup.
@@ -237,12 +242,13 @@ pub fn sock_race(o: &mut Out, listening: bool) {
     let to = |fd: i32, f: unsafe extern "C" fn(i32, *const u8, u32) -> i32| unsafe { f(fd, addr.as_ptr(), addr.len() as u32) };
     let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut dead) = (0, 0);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| t.serve(N, || {
             let fd = fdn.load(SeqCst) as i32;
             ret.store(if listening { unsafe { dup(fd) } } else { pass(sk[0], Some(fd)) } as i64 as u64, SeqCst);
         }));
-        for i in 1..=N {
+        for i in &mut rnd {
             let mut p = [-1i32; 2];
             if listening {
                 p[0] = unsafe { socket(1, 1, 0) };
@@ -273,9 +279,10 @@ pub fn sock_race(o: &mut Out, listening: bool) {
             }
             if p[1] >= 0 { unsafe { close(p[1]); } }
         }
+        t.finish();
     });
     unsafe { close(sk[0]); close(sk[1]); }
-    close_say(o, format!("dupclose {}", if listening { "dup listener" } else { "sendmsg socket" }), N as usize, hit, &[(dead, "copies of a socket that was gone")]);
+    close_say(o, format!("dupclose {}", if listening { "dup listener" } else { "sendmsg socket" }), rnd.i as usize, hit, &[(dead, "copies of a socket that was gone")]);
 }
 /// Write one byte without a signal when nobody is there.
 unsafe fn sendmsg_byte(fd: i32) -> isize {
@@ -334,9 +341,10 @@ pub fn change_race(o: &mut Out, dir: &str, what: &str) {
         reset(ka);
         let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
         let (mut hit, mut wrong, mut lost) = (0, 0, 0);
+        let mut rnd = Rounds::new(N);
         std::thread::scope(|s| {
             s.spawn(|| t.serve(N, || ret.store(call(fdn.load(SeqCst) as i32) as i64 as u64, SeqCst)));
-            for i in 1..=N {
+            for i in &mut rnd {
                 let fd = opn(&pa, O_RDWR);
                 fdn.store(fd as u32, SeqCst);
                 t.go.store(i, SeqCst);
@@ -354,8 +362,9 @@ pub fn change_race(o: &mut Out, dir: &str, what: &str) {
                 if b { reset(kb); }
                 unsafe { close(new); close(plug); }
             }
+            t.finish();
         });
-        close_say(o, format!("{dir} closechange {what}"), N as usize, hit, &[(wrong, "changed the new file"), (lost, "succeeded without a change")]);
+        close_say(o, format!("{dir} closechange {what}"), rnd.i as usize, hit, &[(wrong, "changed the new file"), (lost, "succeeded without a change")]);
     }
     unsafe { close(ka); close(kb); }
     let _ = (std::fs::remove_file(&pa), std::fs::remove_file(&pb));
