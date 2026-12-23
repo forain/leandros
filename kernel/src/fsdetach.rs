@@ -26,7 +26,9 @@ pub(crate) fn kick_reap() {
 /// The current task released a file or a mapping of the mount on `port`, in a context that must not sleep.
 pub(crate) fn released(port: u32) {
     fscore::detach::note(sched::current_pid(), port);
-    kick_reap(); // also with the note: this may be a kernel thread, or a task that is reaped before it settles
+    // Also with the note: a task that is reaped does not settle, and a kernel thread never does. Its note must go, also when the
+    // last mount has left the registry already.
+    if fscore::detach::noted() { request_reap(); } else { kick_reap(); }
 }
 
 /// End of every system call and of a task's exit: finish the mounts whose last user the current task was. No lock is held.

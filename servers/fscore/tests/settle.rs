@@ -4,11 +4,12 @@ use fscore::detach::{self, Detached};
 use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}, mpsc, Arc, Mutex};
 use std::time::Duration;
 
-struct Mnt { port: u32, dev: usize, files: AtomicUsize, done: AtomicUsize, remote: bool, slow: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> }
+struct Mnt { port: u32, dev: usize, files: AtomicUsize, syncs: AtomicUsize, done: AtomicUsize, remote: bool, slow: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> }
 impl Detached for Mnt {
     fn port(&self) -> u32 { self.port }
     fn dev(&self) -> Option<usize> { Some(self.dev) }
-    fn busy(&self) -> bool { self.files.load(SeqCst) != 0 }
+    fn busy(&self) -> bool { self.syncs.load(SeqCst) != 0 || self.in_use() }
+    fn in_use(&self) -> bool { self.files.load(SeqCst) != 0 }
     fn by_last_user(&self) -> bool { !self.remote }
     fn finalize(self: Arc<Self>) {
         if let Some((begun, go)) = self.slow.lock().unwrap().take() { begun.send(()).unwrap(); go.recv().unwrap(); }
@@ -17,7 +18,7 @@ impl Detached for Mnt {
     }
 }
 fn mnt(port: u32, files: usize, remote: bool) -> Arc<Mnt> {
-    let m = Arc::new(Mnt { port, dev: port as usize + 1000, files: AtomicUsize::new(files), done: AtomicUsize::new(0), remote, slow: Mutex::new(None) });
+    let m = Arc::new(Mnt { port, dev: port as usize + 1000, files: AtomicUsize::new(files), syncs: AtomicUsize::new(0), done: AtomicUsize::new(0), remote, slow: Mutex::new(None) });
     detach::register(m.clone());
     m
 }
@@ -66,6 +67,27 @@ fn the_last_user_returns_after_the_device_is_free() {
     assert!(user.join().unwrap());
     reaper.join().unwrap();
     assert_eq!((m.done.load(SeqCst), other.done.load(SeqCst)), (1, 1));
+
+    // A sync is inside when the last file closes: the close waits for its end. With another file open it does not wait.
+    let m = mnt(25, 2, false);
+    m.syncs.store(1, SeqCst);
+    assert!(!close(&m, 5) && detach::dev_busy(m.dev));
+    m.files.fetch_sub(1, SeqCst);
+    detach::note(5, m.port);
+    let mut waits = 0;
+    assert!(detach::settle(5, &mut || {
+        waits += 1;
+        assert!(detach::dev_busy(m.dev) && m.done.load(SeqCst) == 0);
+        if waits == 3 { m.syncs.store(0, SeqCst); }
+    }));
+    assert!(waits == 3 && !detach::dev_busy(m.dev) && m.done.load(SeqCst) == 1);
+    // The same, and the reaper is faster once the sync has ended.
+    let m = mnt(26, 1, false);
+    m.syncs.store(1, SeqCst);
+    m.files.fetch_sub(1, SeqCst);
+    detach::note(5, m.port);
+    detach::settle(5, &mut || { m.syncs.store(0, SeqCst); detach::reap(); });
+    assert!(!detach::dev_busy(m.dev) && m.done.load(SeqCst) == 1);
 
     // A teardown that waits for a daemon is not for the last user, which may be the daemon.
     let m = mnt(30, 1, true);

@@ -27,6 +27,9 @@ pub trait Detached: Send + Sync {
     /// May the task whose release made the mount idle finish it? False: only the reaper (a teardown that waits for a daemon,
     /// which may be that very task).
     fn by_last_user(&self) -> bool { true }
+    /// Is an open file or a mapping what makes it [`Self::busy`]? If not, it is a sync that is inside for a moment: the last user
+    /// waits for it. Under the registry lock, like `busy`.
+    fn in_use(&self) -> bool { self.busy() }
     /// Final teardown, outside the registry lock. Called once, unless it [`register`]s itself again because it could not finish.
     fn finalize(self: Arc<Self>);
 }
@@ -46,7 +49,13 @@ static FINALIZING: Mutex<Vec<(Who, u64, u32)>> = Mutex::new(Vec::new());
 /// The next number. Under the lock of `FINALIZING`.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const NO_PORT: u32 = u32::MAX;
-fn push(l: &mut Vec<(Who, u64, u32)>, who: Who, port: u32) { l.push((who, NEXT.fetch_add(1, Ordering::Relaxed), port)); }
+/// Entries of `FINALIZING` that [`settle`] may wait for (those with a port), for [`note`], which takes no lock for it. Never too
+/// low. The others do not count: an unmount that waits for a daemon can take long, and every close would leave a note.
+static FINALIZING_N: AtomicUsize = AtomicUsize::new(0);
+fn push(l: &mut Vec<(Who, u64, u32)>, who: Who, port: u32) {
+    if port != NO_PORT { FINALIZING_N.fetch_add(1, Ordering::SeqCst); }
+    l.push((who, NEXT.fetch_add(1, Ordering::Relaxed), port));
+}
 
 /// Number of detached mounts (relaxed): the gate of every hook.
 pub fn count() -> usize { N.load(Ordering::Relaxed) }
@@ -76,7 +85,11 @@ pub fn finalizing_begin(who: Who) { push(&mut FINALIZING.lock(), who, NO_PORT); 
 pub fn finalizing() -> bool { FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(_))) }
 /// The youngest entry of `who` goes: one teardown may be marked twice (by the umount that was killed and by the reaper), and
 /// [`wait_begun`] must see the old mark until both are gone.
-pub fn finalizing_end(who: Who) { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().rposition(|x| x.0 == who) { f.remove(i); } }
+pub fn finalizing_end(who: Who) {
+    let mut f = FINALIZING.lock();
+    let Some(i) = f.iter().rposition(|x| x.0 == who) else { return };
+    if f.remove(i).2 != NO_PORT { FINALIZING_N.fetch_sub(1, Ordering::SeqCst); }
+}
 /// [`finalizing_begin`] until it is dropped.
 pub struct Finalizing(Option<Who>);
 impl Finalizing {
@@ -145,7 +158,7 @@ fn take(ports: core::ops::RangeInclusive<u32>, ok: impl Fn(&dyn Detached) -> boo
     let port = *g.range(ports).find(|(_, e)| ok(&***e) && !e.busy())?.0;
     let e = g.remove(&port)?;
     push(&mut FINALIZING.lock(), Who::of(e.dev(), port), if e.by_last_user() { port } else { NO_PORT });
-    N.store(g.len(), Ordering::Relaxed);
+    N.store(g.len(), Ordering::Release); // after the mark: `note` sees one of the two
     Some(e)
 }
 fn finish(e: Arc<dyn Detached>) { let who = Who::of(e.dev(), e.port()); e.finalize(); finalizing_end(who); }
@@ -156,10 +169,11 @@ static NOTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static NOTED: AtomicUsize = AtomicUsize::new(0);
 static NOTE_AT: AtomicUsize = AtomicUsize::new(0);
 
-/// Task `task` (not 0) closed a file or dropped a mapping of the mount on `port`, any mount: [`settle`] sorts it out. Safe
-/// under any lock. The caller wakes the reaper as well, for a task that is reaped before it gets there.
+/// Task `task` (not 0) closed a file or dropped a mapping of the mount on `port`, any mount: [`settle`] sorts it out. Takes
+/// no lock, and costs two loads while no mount is detached or being finished. The caller wakes the reaper as well, for a task that is
+/// reaped before it gets there.
 pub fn note(task: u32, port: u32) {
-    if task == 0 || (count() == 0 && !finalizing()) { return; }
+    if task == 0 || (N.load(Ordering::Acquire) == 0 && FINALIZING_N.load(Ordering::Acquire) == 0) { return; }
     let v = (task as u64) << 32 | port as u64;
     if NOTES.iter().any(|n| n.load(Ordering::Relaxed) == v) { return; }
     // Counted first: the count is never too low.
@@ -189,7 +203,13 @@ pub fn settle(task: u32, pause: &mut dyn FnMut()) -> bool {
     // (Finishing one may close the last file of another.)
     while let Some(port) = unnote(|t| t == task) {
         critical(true);
-        if let Some(e) = take(port..=port, |e| e.by_last_user()) {
+        let mut mine = take(port..=port, |e| e.by_last_user());
+        // A sync is inside (or was, until now): not a user, wait for its end. The reaper may be faster then.
+        while mine.is_none() && LIST.lock().get(&port).is_some_and(|e| e.by_last_user() && !e.in_use()) {
+            pause();
+            mine = take(port..=port, |e| e.by_last_user());
+        }
+        if let Some(e) = mine {
             finish(e);
             any = true;
         } else {
