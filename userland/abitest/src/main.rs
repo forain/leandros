@@ -372,6 +372,18 @@ unsafe fn resets() {
         check(b"reset_end_so_error\0", so_error(s), 32);
         check(b"reset_end_send\0", send(s), EPIPE);
         sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        // Both ends have shut down and one is closed at once: the other hears
+        // of it, as the end of the stream or as a reset.
+        let (c, s) = pair(accepted);
+        set(s, SOL_SOCKET, 20, &[5], 16); // SO_RCVTIMEO, 5 s
+        check(b"reset_both_first\0", sc(nr::SHUTDOWN, s, 1, 0, 0, 0), 0);
+        check(b"reset_both_poll\0", poll(c, 0x2000), 0x2000);
+        check(b"reset_both_second\0", sc(nr::SHUTDOWN, c, 1, 0, 0, 0), 0);
+        reset(c);
+        let r = read(s);
+        check(b"reset_both_read\0", if r == ECONNRESET { 0 } else { r }, 0);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
     }
     sc(nr::CLOSE, l, 0, 0, 0, 0);
 }

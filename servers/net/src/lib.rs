@@ -1885,25 +1885,15 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool, reset: bool) 
         if !s.socket_set.contains(h) { continue; }
         if reset && sock_type == SOCK_STREAM as u8 && matches!(state, SockState::InetConnected { .. }) {
             let sk = s.socket_set.get_mut::<tcp::Socket>(h);
-            // The states in which Linux sends a reset (tcp_need_reset).
+            // The states in which Linux sends a reset (tcp_need_reset), and
+            // CLOSING and LAST-ACK, where our FIN may still be waiting for the
+            // daemon: the peer has to hear of the end. (In TIME_WAIT the
+            // connection has already ended, and its port stays parked.)
             if matches!(sk.state(), tcp::State::Established | tcp::State::CloseWait | tcp::State::SynReceived
-                | tcp::State::FinWait1 | tcp::State::FinWait2) {
+                | tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing | tcp::State::LastAck) {
                 sk.abort();
                 // The socket stays until the RST is out (`reap_orphans`).
                 s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
-                continue;
-            }
-            // Both sides have closed: no reset unless data is still queued,
-            // and the port is free at once here too. (In TIME_WAIT the
-            // connection has already ended, and its port stays parked.)
-            if matches!(sk.state(), tcp::State::Closing | tcp::State::LastAck) {
-                if sk.send_queue() > 0 {
-                    sk.abort();
-                    s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
-                } else {
-                    s.icmp_peeked.remove(&h);
-                    s.remove_socket(h);
-                }
                 continue;
             }
         }
