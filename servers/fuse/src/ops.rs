@@ -135,7 +135,7 @@ pub fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     // Without allow_other only the mounting user may touch the filesystem (Linux: uid AND gid; root is no exception).
     if !allow && (cred.euid != uid || cred.egid != gid) { return e(-13); }
     if let Some(sv) = serve { return sv.handle(&vfs_server::FSCORE_HOST, msg, caller); }
-    if rdonly && matches!(msg.tag, VFS_WRITE | VFS_MKDIR | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
+    if rdonly && matches!(msg.tag, VFS_WRITE | VFS_PWRITE | VFS_MKDIR | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
         | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD | VFS_CHOWN
         | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR | VFS_REMOVEXATTR
         | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS) {
@@ -201,10 +201,12 @@ fn run(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) ->
             setpos(ci, a(0), pos);
             Ok(reply(done as i64))
         }
-        VFS_WRITE => {
+        VFS_WRITE | VFS_PWRITE => {
+            let at = msg.tag == VFS_PWRITE; // [fid, buf, count, offset, append]: the position stays
             let (id, fh, dir, mut pos) = nodefile(ci, a(0))?;
             if dir { return Err(e(-21)); }
-            if a(3) != 0 { pos = rc(getattr(ci, id, Some(fh), c))?.size(); }
+            if at { pos = a(3); }
+            if a(if at { 4 } else { 3 }) != 0 { pos = rc(getattr(ci, id, Some(fh), c))?.size(); }
             let count = a(2) as usize;
             let mut done = 0usize;
             while done < count {
@@ -219,7 +221,7 @@ fn run(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) ->
                 done += w; pos += w as u64;
                 if w < n { break; }
             }
-            setpos(ci, a(0), pos);
+            if !at { setpos(ci, a(0), pos); }
             Ok(reply(done as i64))
         }
         VFS_LSEEK => {
@@ -231,6 +233,7 @@ fn run(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) ->
                 2 if !dir => rc(getattr(ci, id, Some(fh), c))?.size().wrapping_add(off),
                 _ => return Err(e(-22)),
             };
+            if (np as i64) < 0 { return Err(e(-22)); }
             setpos(ci, a(0), np);
             Ok(reply(np as i64))
         }

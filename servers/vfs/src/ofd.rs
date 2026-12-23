@@ -68,7 +68,7 @@ pub struct PosLock {
     m: sched::ksync::KRawMutex,
     /// Copy of `Slot::refs`, readable without the table lock.
     refs: AtomicU32,
-    /// Holders and waiters of `m`: the slot is not handed out again before they are gone.
+    /// Running calls with a reference (`FileRef`): the slot is not handed out again before they are gone.
     pins: AtomicU32,
 }
 
@@ -109,7 +109,12 @@ pub(crate) fn pos_shared(id: u32) -> bool {
     split(id).and_then(|(i, _)| pos_of(i)).map_or(false, |p| p.refs.load(Acquire) > 1 || p.pins.load(Relaxed) != 0)
 }
 
-/// The position lock of `id`, its slot pinned; [`pos_lock`] takes it and drops the pin. Caller as for [`pos_shared`].
+/// The position lock of `id`. Who takes it keeps the slot meanwhile: with a pin or a descriptor of its own. Caller as
+/// for [`pos_shared`], or with a pin.
+#[inline]
+pub(crate) fn pos_of_id(id: u32) -> Option<&'static PosLock> { pos_of(split(id)?.0) }
+
+/// [`pos_of_id`] with the slot pinned, until [`pos_unpin`]. Caller as for [`pos_shared`].
 #[inline]
 pub(crate) fn pos_pin(id: u32) -> Option<&'static PosLock> {
     let p = pos_of(split(id)?.0)?;
@@ -117,7 +122,6 @@ pub(crate) fn pos_pin(id: u32) -> Option<&'static PosLock> {
     Some(p)
 }
 
-/// Drop the pin of a lock that is not taken after all.
 pub(crate) fn pos_unpin(p: &'static PosLock) { p.pins.fetch_sub(1, Release); }
 
 /// Holds a description's position lock (or nothing, when it was not needed).
@@ -125,14 +129,14 @@ pub struct PosGuard(Option<&'static PosLock>);
 impl PosGuard { pub const NONE: PosGuard = PosGuard(None); }
 impl Drop for PosGuard {
     #[inline]
-    fn drop(&mut self) { if let Some(p) = self.0 { p.m.unlock(); p.pins.fetch_sub(1, Release); } }
+    fn drop(&mut self) { if let Some(p) = self.0 { p.m.unlock(); } }
 }
 
-/// Take the lock [`pos_pin`] returned. None: the caller was killed while waiting.
-pub(crate) fn pos_lock(p: &'static PosLock) -> Option<PosGuard> {
-    if p.m.lock_killable() { return Some(PosGuard(Some(p))); }
-    pos_unpin(p);
-    None
+/// Take the lock [`pos_of_id`] returned, and whether that took a wait. None: the caller was killed while waiting.
+pub(crate) fn pos_lock(p: &'static PosLock) -> Option<(PosGuard, bool)> {
+    let waited = !p.m.try_lock();
+    if waited && !p.m.lock_killable() { return None; }
+    Some((PosGuard(Some(p)), waited))
 }
 
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

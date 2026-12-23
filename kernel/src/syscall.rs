@@ -3873,6 +3873,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // syscall 9` report. Nothing is held between chunks, so the window may
     // also reschedule; the CPU is simply no longer deaf for all of it.
     let mut kill_at: usize = 4 << 20;
+    let file = vfs::fd_ref(pid, fd);
     while filled < len {
         // SIGKILL: do not finish a copy of up to 256 MiB for a dying process.
         if filled >= kill_at {
@@ -3886,12 +3887,13 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         let (phys, run) = fill.run(filled / mm::buddy::PAGE_SIZE, MMAP_READ_CHUNK / mm::buddy::PAGE_SIZE + 1);
         let want = (len - filled).min(MMAP_READ_CHUNK).min(run * mm::buddy::PAGE_SIZE - in_page);
         let dst = mm::phys_to_virt(phys) as usize + in_page;
-        let r = pread_at(pid, fd, dst, want, off + filled);
+        let r = pread_at(pid, fd, &file, dst, want, off + filled);
         if r < 0 { n = r; break; }
         if r == 0 { break; } // genuine EOF; the rest of the mapping stays zero
         filled += (r as usize).min(want);
         irq_window();
     }
+    drop(file);
     if n >= 0 { n = filled as isize; }
     tr.io_ns += monotonic_ns().wrapping_sub(tio);
     tr.bytes = filled;
@@ -4961,12 +4963,18 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize 
     // reaches f2fs (F2FS_MOUNTS held), a pipe ring or a pty — a fault there on
     // a lazy private-file page would re-enter the filesystem and deadlock.
     prefault_user(buf_ptr, count);
-    pread_at(current_pid(), fd, buf_ptr, count, offset)
+    let pid = current_pid();
+    loop {
+        let file = vfs::fd_ref(pid, fd);
+        let r = pread_at(pid, fd, &file, buf_ptr, count, offset);
+        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+    }
 }
 
 /// The positional read behind pread64(2), on an already validated (user or
 /// kernel) buffer — splice(2) with an `off_in` reads into a kernel buffer.
-fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize {
+/// `r`: the call's open file (`vfs::fd_ref`); `fd` may name another one by now.
+fn pread_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize) -> isize {
     if (offset as isize) < 0 { return -22; }
     // A file on a mounted volume: a real positional read (through the page
     // cache), the descriptor's offset untouched — threads sharing a
@@ -4974,12 +4982,11 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     // Opened without read access (O_WRONLY), or O_PATH: EBADF on every filesystem.
     const O_WRONLY: u32 = 1;
     const O_PATH: u32 = 0o10000000;
-    let closed = |fl: u32| fl & O_PATH != 0 || fl & 3 == O_WRONLY;
-    // One lookup gives a mounted file's slot and flags; only another object is looked up again.
-    let file = vfs::mounted_file_of(pid, fd);
-    if file.map(|f| f.2).or_else(|| vfs::fd_regular_flags(pid, fd)).map_or(false, closed) { return -9; }
-    if let Some((port, file_id, _)) = file {
-        if let Some(r) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return r; }
+    if let Some(fl) = r.regular_flags() {
+        if fl & O_PATH != 0 || fl & 3 == O_WRONLY { return -9; }
+    }
+    if let Some((port, file_id)) = r.mounted() {
+        if let Some(n) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return n; }
         // The filesystem has no direct path: seek/read/seek-back below.
     }
     // A block-device node or a built-in tmpfs file: positional in the VFS
@@ -4987,26 +4994,27 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     // (e2fsprogs reads bitmaps from several threads on one fd).
     {
         let m = make_vfs_msg(vfs::VFS_PREAD, &[fd as u64, buf_ptr as u64, count as u64, offset as u64]);
-        let r = vfs_reply_val(&vfs::handle(&m, pid));
-        if r as i64 != vfs::ERR_NOT_POSITIONAL { return r; }
+        let n = vfs_reply_val(&vfs::handle_held(&m, pid, r));
+        if n as i64 != vfs::ERR_NOT_POSITIONAL { return n; }
     }
     // Seek to offset, read, seek back (best-effort; position state is in VFS).
     // The position to go back to is the one before the seek: restoring the
     // seek's own result (== `offset`) used to leave every tmpfs pread with
     // its descriptor moved to the read offset. Nobody else may use the
     // position meanwhile.
-    let (_pos, _) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
+    let r = pos.on(r);
     let cur_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0, 1 /* SEEK_CUR */]);
-    let cur = vfs_reply_val(&vfs::handle(&cur_msg, pid));
+    let cur = vfs_reply_val(&vfs::handle_held(&cur_msg, pid, r));
     if cur < 0 { return cur; }
     let seek_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, offset as u64, 0 /* SEEK_SET */]);
-    let at = vfs_reply_val(&vfs::handle(&seek_msg, pid));
+    let at = vfs_reply_val(&vfs::handle_held(&seek_msg, pid, r));
     if at < 0 { return at; }
     let read_msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, buf_ptr as u64, count as u64]);
-    let n = vfs_reply_val(&vfs::handle(&read_msg, pid));
+    let n = vfs_reply_val(&vfs::handle_held(&read_msg, pid, r));
     // Restore original position.
     let back_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, cur as u64, 0]);
-    let _ = vfs::handle(&back_msg, pid);
+    let _ = vfs::handle_held(&back_msg, pid, r);
     n
 }
 
@@ -5018,11 +5026,17 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
     // As for write(2): see sys_pread64. A source with an unreadable tail
     // writes the readable prefix; EFAULT only for 0 bytes.
     prefault_user_ro(buf_ptr, count);
-    let r = pwrite_at(current_pid(), fd, buf_ptr, count, offset, 0);
-    if (r == -14 || r == 0) && count > 1 {
-        return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(current_pid(), fd, buf_ptr, l, offset, 0)).0;
+    let pid = current_pid();
+    loop {
+        // The reference is not moved out of the loop: that would be block copies in every call.
+        let file = vfs::fd_ref(pid, fd);
+        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0);
+        if r == -9 && vfs::fd_moved(pid, fd, &file) { continue; }
+        if (r == -14 || r == 0) && count > 1 {
+            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0)).0;
+        }
+        return r;
     }
-    r
 }
 
 /// The positional write behind pwrite64(2), on an already validated (user or
@@ -5031,44 +5045,46 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
 /// `ap` is the per-call append override of pwritev2: 0 follows the descriptor's
 /// O_APPEND, 1 (RWF_NOAPPEND) writes at `offset` even on an O_APPEND descriptor,
 /// 2 (RWF_APPEND) writes at end-of-file whatever the descriptor says.
-fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, ap: u64) -> isize {
+fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64) -> isize {
     if (offset as isize) < 0 { return -22; }
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
     const O_APPEND: u32 = 0o2000;
     const O_PATH: u32 = 0o10000000;
     // Opened read-only (or O_PATH): EBADF on every filesystem.
-    if let Some(fl) = vfs::fd_regular_flags(pid, fd) {
+    let flags = r.regular_flags();
+    if let Some(fl) = flags {
         if fl & O_PATH != 0 || fl & 3 == 0 { return -9; }
     }
-    if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
-        if let Some(r) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
+    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), flags) {
+        if let Some(n) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
-            if r > 0 && vfs::inotify::files_watched() { vfs::inotify_fd_event(pid, fd, vfs::inotify::IN_MODIFY); }
-            return r;
+            if n > 0 && vfs::inotify::files_watched() { vfs::inotify_fd_event(pid, fd, vfs::inotify::IN_MODIFY, Some(r)); }
+            return n;
         }
     }
     // A block-device node or a built-in tmpfs file: positional in the VFS
     // itself, so threads sharing the descriptor cannot interleave their seeks.
     {
         let m = make_vfs_msg(vfs::VFS_PWRITE, &[fd as u64, buf_ptr as u64, count as u64, offset as u64, ap]);
-        let r = vfs_reply_val(&vfs::handle(&m, pid));
-        if r as i64 != vfs::ERR_NOT_POSITIONAL { return r; }
+        let n = vfs_reply_val(&vfs::handle_held(&m, pid, r));
+        if n as i64 != vfs::ERR_NOT_POSITIONAL { return n; }
     }
     // Get current position; nobody else may use it until it is back.
-    let (_pos, _) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
+    let r = pos.on(r);
     let cur_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0u64, 1 /* SEEK_CUR */]);
-    let cur = vfs_reply_val(&vfs::handle(&cur_msg, pid));
+    let cur = vfs_reply_val(&vfs::handle_held(&cur_msg, pid, r));
     if cur < 0 { return if fd <= 2 && !vfs::fd_redirected(pid, fd) { count as isize } else { cur }; }
     // Seek to target offset.
     let seek_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, offset as u64, 0]);
-    let _ = vfs::handle(&seek_msg, pid);
+    let _ = vfs::handle_held(&seek_msg, pid, r);
     // Write.
     let write_msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64, ap]);
-    let n = vfs_reply_val(&vfs::handle(&write_msg, pid));
+    let n = vfs_reply_val(&vfs::handle_held(&write_msg, pid, r));
     // Restore position.
     let back_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, cur as u64, 0]);
-    let _ = vfs::handle(&back_msg, pid);
+    let _ = vfs::handle_held(&back_msg, pid, r);
     n
 }
 
@@ -5129,7 +5145,7 @@ fn rw_clamp(buf_ptr: usize, count: usize) -> usize {
 /// One read or write of `len` bytes at `base` on `fd` that never blocks: a
 /// socket gets MSG_DONTWAIT, a VFS object one VFS_READ/VFS_WRITE whose EAGAIN
 /// is returned instead of waited on (RWF_NOWAIT at the file position).
-fn rw_nowait(fd: usize, base: usize, len: usize, write: bool) -> isize {
+fn rw_nowait(fd: usize, file: &vfs::FileRef, base: usize, len: usize, write: bool) -> isize {
     const MSG_DONTWAIT: usize = 0x40;
     if is_sock_handle(fd) {
         return if write { sys_sendto(fd, base, len, MSG_DONTWAIT, 0, 0) }
@@ -5137,7 +5153,7 @@ fn rw_nowait(fd: usize, base: usize, len: usize, write: bool) -> isize {
     }
     let op = if write { vfs::VFS_WRITE } else { vfs::VFS_READ };
     let msg = make_vfs_msg(op, &[fd as u64, base as u64, len as u64]);
-    vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    vfs_reply_val(&vfs::handle_held(&msg, current_pid(), file))
 }
 
 /// preadv(2) (`v2 == false`) and preadv2(2). The offset is the 64-bit `pos_l`
@@ -5160,6 +5176,18 @@ fn sys_pwritev2(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usi
 
 fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usize,
                v2: bool, write: bool) -> isize {
+    let pid = current_pid();
+    loop {
+        // One open file for all pieces (and the sync), whatever becomes of the descriptor meanwhile.
+        let file = if is_sock_handle(fd) { vfs::FileRef::none() } else { vfs::fd_ref(pid, fd) };
+        let r = rw_vectored_on(fd, &file, iov_ptr, iovcnt, pos, flags, v2, write);
+        if r != FD_MOVED { return r; }
+    }
+}
+
+/// One attempt; FD_MOVED (nothing was moved): look the descriptor up again.
+fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usize,
+                  v2: bool, write: bool) -> isize {
     let pos = pos as isize;
     if v2 && flags & !RWF_SUPPORTED != 0 { return -95; } // EOPNOTSUPP
     let e = check_iov(iov_ptr, iovcnt);
@@ -5179,10 +5207,11 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
     let mut total: isize = 0;
     if pos == -1 && !nowait {
         // The descriptor's own position, blocking as the descriptor says.
-        total = if write { sys_writev(fd, iov_ptr, iovcnt) } else { sys_readv(fd, iov_ptr, iovcnt) };
+        if write && file.is_none() && fd > 2 && !is_sock_handle(fd) { return -9; } // what is opened there from now on is another file
+        total = if write { writev_on(fd, file, iov_ptr, iovcnt) } else { sys_readv(fd, iov_ptr, iovcnt) };
         if total < 0 { return total; }
     } else {
-        let _pos = if pos == -1 { match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => Some(g), Err(e) => return e } } else { None };
+        let _pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => Some(g), Err(e) => return e } } else { None };
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
             let len = iov_budget(len, total as usize);
@@ -5198,31 +5227,32 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
             if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
             let total0 = total;
             let xfer = |len: usize| -> isize { if pos == -1 {
-                rw_nowait(fd, base, len, write)
+                rw_nowait(fd, file, base, len, write)
             } else {
                 // A positional transfer never waits on readiness, only on the
                 // disk, which RWF_NOWAIT tolerates: it is a promise not to
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
                 let at = (pos as usize).saturating_add(total0 as usize);
-                if write { pwrite_at(pid, fd, base, len, at, ap) } else { pread_at(pid, fd, base, len, at) }
+                if write { pwrite_at(pid, fd, file, base, len, at, ap) } else { pread_at(pid, fd, file, base, len, at) }
             } };
             let mut n = xfer(len);
             if write && (n == -14 || n == 0) {
                 // Unreadable tail: retry with the readable prefix (slow path only).
                 n = write_retry_prefix(n, base, len, &mut |l| xfer(l)).0;
             }
+            if n == -9 && total == 0 && vfs::fd_moved(pid, fd, file) { return FD_MOVED; }
             if n < 0 { return if total > 0 { total } else { n }; }
             total = total.saturating_add(n);
             if (n as usize) < full { break; } // a short transfer ends the vector
         }
     }
-    if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+    // Of the file written, never of what the number names by now. A pipe, socket or device has nothing to make durable.
+    if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 && !is_sock_handle(fd) && file.has_storage() {
         let kind = if flags & RWF_SYNC != 0 { vfs::FSYNC_KIND_FILE } else { vfs::FSYNC_KIND_DATA };
-        let r = sys_fsync(fd, kind);
-        // A pipe or socket has nothing to make durable: fsync answers EINVAL
-        // there, and the write itself already completed.
-        if r < 0 && r != -22 { return r; }
+        let r = vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]), pid, file));
+        // EINVAL: nothing to make durable there, and the write itself already completed. EBADF without an entry: the console.
+        if r < 0 && r != -22 && !(r == -9 && file.is_none()) { return r; }
     }
     total
 }
@@ -8482,7 +8512,7 @@ fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()
 }
 
 fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> isize {
-    sys_write_impl(fd, buf_ptr, count, false)
+    sys_write_impl(fd, buf_ptr, count, None)
 }
 
 /// Linux MAX_RW_COUNT (`INT_MAX & PAGE_MASK`): read/write-family counts are
@@ -8675,12 +8705,12 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
     total as isize
 }
 
-/// `held`: the caller (writev) already holds this fd's position and append locks.
 /// write(2) on a pipe or FIFO whose last reader is gone: EPIPE, and SIGPIPE to
 /// the writing thread (default action kills it; SIG_IGN or a blocked signal
 /// leaves only the EPIPE, as on Linux).
-fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize {
-    let r = sys_write_inner(fd, buf_ptr, count, held);
+fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
+    let mut r = sys_write_inner(fd, buf_ptr, count, held);
+    while r == FD_MOVED { r = sys_write_inner(fd, buf_ptr, count, held); }
     sigpipe_if(fd, r, 0)
 }
 
@@ -8700,7 +8730,12 @@ fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
     r
 }
 
-fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize {
+/// Kernel-internal answer of one attempt of a read or write that moved nothing and whose descriptor number was given to
+/// something else while it waited (`vfs::fd_moved`): begin again. Never returned to user space.
+const FD_MOVED: isize = -1012;
+
+/// `held`: the caller (writev) holds the position and append locks; the open file, and `PosGuard::append_arg`.
+fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
     let count = rw_clamp(buf_ptr, count);
     if count == 0 { return 0; }
 
@@ -8711,6 +8746,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize
     // never-touched page (e.g. a .rodata string of a demand-paged binary).
     prefault_user(buf_ptr, pipe_prefault_len(current_pid(), fd, count, true));
     let pid = current_pid();
+    let is_file = held.map_or(false, |r| r.0.is_held()); // then the number says nothing
     match fd {
         // Only take the serial fast path if this fd hasn't been dup2'd to a
         // real VFS target (e.g. Command::output()'s pipe capture) — otherwise
@@ -8718,8 +8754,8 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize
         // reaches the pipe. See fd_redirected's doc comment. A /dev/std*
         // proxy whose target is the raw console (a dup'd stdio fd, possibly
         // dup2'd back onto 1/2) is console output too.
-        f if (matches!(f, 1 | 2) && !vfs::fd_redirected(pid, f))
-            || (f < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, f)) => {
+        f if !is_file && ((matches!(f, 1 | 2) && !vfs::fd_redirected(pid, f))
+            || (f < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, f))) => {
             // Job control (TOSTOP): a background writer of its controlling
             // console takes SIGTTOU; see console_read_check for the shape.
             let jc = tty_server::console_write_check();
@@ -8742,62 +8778,72 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: bool) -> isize
 
         _ => {
             trace_fd_route(fd, "vfs");
-            // Used where the lookup wrote it: moving it out would copy it. Under `held` it has no append key.
-            let pos = if held { Ok((vfs::PosGuard::none(), vfs::fd_nonblock(pid, fd))) } else { vfs::fd_pos_lock(pid, fd, false) };
-            let (g, nonblock) = match &pos { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            if let Some((r, ap)) = held {
+                let nonblock = r.flags().map_or_else(|| vfs::fd_nonblock(pid, fd), |f| f & 0o4000 != 0);
+                return vfs_write(pid, fd, r, ap, nonblock, buf_ptr, count);
+            }
+            // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
+            let got = vfs::fd_pos_lock(pid, fd, false);
+            let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
             let _append = append_lock_for(g).map(|m| m.lock());
-            let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64]);
-            // A full pipe answers EAGAIN. Blocking fds must wait for the reader
-            // to drain rather than surface it (mirroring the EAGAIN loop in
-            // sys_read), or any pipeline carrying more than one ring's worth of
-            // data dies with a spurious "failed to write whole buffer".
-            // POSIX/Linux: a blocking pipe write of more than PIPE_BUF keeps
-            // writing (waiting for ring space) until every byte is in. The
-            // VFS arm accepts at most the free space per call; loop here.
-            // A signal or EPIPE after partial progress returns the partial count.
-            if !nonblock && count > vfs::PIPE_BUF && vfs::pipe_end_of(pid, fd).map_or(false, |(_, w)| w) {
-                let mut done = 0usize;
-                while done < count {
-                    let rem = count - done;
-                    prefault_user(buf_ptr + done, rem.min(vfs::PIPE_RING_SIZE));
-                    let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64]);
-                    let mut n = block_until_ready(false,
-                        || vfs_reply_val(&vfs::handle(&m, pid)),
-                        || vfs_block_hint(pid, fd, true));
-                    if n == -14 || n == 0 {
-                        // Unreadable tail: write the readable prefix (slow path only).
-                        let (n2, _, short) = write_retry_prefix(n, buf_ptr + done, rem, &mut |l| {
-                            let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, l as u64]);
-                            block_until_ready(false,
-                                || vfs_reply_val(&vfs::handle(&m2, pid)),
-                                || vfs_block_hint(pid, fd, true))
-                        });
-                        n = n2;
-                        if short && n >= 0 { done += n as usize; return done as isize; }
-                    }
-                    if n < 0 { return if done > 0 { done as isize } else { n }; }
-                    if n == 0 { break; }
-                    done += n as usize;
-                }
-                return done as isize;
-            }
-            let r = block_until_ready(nonblock,
-                || vfs_reply_val(&vfs::handle(&msg, pid)),
-                || vfs_block_hint(pid, fd, true));
-            if (r == -14 || r == 0) && count > 1 {
-                // Linux copies up to the fault: a source with an unmapped or
-                // PROT_NONE tail writes the readable prefix (short count),
-                // EFAULT only for 0 bytes. Computed only after the copy failed.
-                return write_retry_prefix(r, buf_ptr, count, &mut |l| {
-                    let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, l as u64]);
-                    block_until_ready(nonblock,
-                        || vfs_reply_val(&vfs::handle(&m2, pid)),
-                        || vfs_block_hint(pid, fd, true))
-                }).0;
-            }
-            r
+            let r = vfs_write(pid, fd, g, g.append_arg(), nonblock, buf_ptr, count);
+            if r == -9 && vfs::fd_moved(pid, fd, g) { FD_MOVED } else { r }
         }
     }
+}
+
+/// The write itself, on the open file `file`; appends as `ap` says (`PosGuard::append_arg`), blocks as `nonblock` says.
+fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, ap: u64, nonblock: bool, buf_ptr: usize, count: usize) -> isize {
+    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, count as u64, ap]);
+    // A full pipe answers EAGAIN. Blocking fds must wait for the reader
+    // to drain rather than surface it (mirroring the EAGAIN loop in
+    // sys_read), or any pipeline carrying more than one ring's worth of
+    // data dies with a spurious "failed to write whole buffer".
+    // POSIX/Linux: a blocking pipe write of more than PIPE_BUF keeps
+    // writing (waiting for ring space) until every byte is in. The
+    // VFS arm accepts at most the free space per call; loop here.
+    // A signal or EPIPE after partial progress returns the partial count.
+    if !nonblock && !file.is_held() && count > vfs::PIPE_BUF && vfs::pipe_end_of(pid, fd).map_or(false, |(_, w)| w) {
+        let mut done = 0usize;
+        while done < count {
+            let rem = count - done;
+            prefault_user(buf_ptr + done, rem.min(vfs::PIPE_RING_SIZE));
+            let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64, ap]);
+            let mut n = block_until_ready(false,
+                || vfs_reply_val(&vfs::handle_held(&m, pid, file)),
+                || vfs_block_hint(pid, fd, file, true));
+            if n == -14 || n == 0 {
+                // Unreadable tail: write the readable prefix (slow path only).
+                let (n2, _, short) = write_retry_prefix(n, buf_ptr + done, rem, &mut |l| {
+                    let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, l as u64, ap]);
+                    block_until_ready(false,
+                        || vfs_reply_val(&vfs::handle_held(&m2, pid, file)),
+                        || vfs_block_hint(pid, fd, file, true))
+                });
+                n = n2;
+                if short && n >= 0 { done += n as usize; return done as isize; }
+            }
+            if n < 0 { return if done > 0 { done as isize } else { n }; }
+            if n == 0 { break; }
+            done += n as usize;
+        }
+        return done as isize;
+    }
+    let r = block_until_ready(nonblock,
+        || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
+        || vfs_block_hint(pid, fd, file, true));
+    if (r == -14 || r == 0) && count > 1 {
+        // Linux copies up to the fault: a source with an unmapped or
+        // PROT_NONE tail writes the readable prefix (short count),
+        // EFAULT only for 0 bytes. Computed only after the copy failed.
+        return write_retry_prefix(r, buf_ptr, count, &mut |l| {
+            let m2 = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, buf_ptr as u64, l as u64, ap]);
+            block_until_ready(nonblock,
+                || vfs_reply_val(&vfs::handle_held(&m2, pid, file)),
+                || vfs_block_hint(pid, fd, file, true))
+        }).0;
+    }
+    r
 }
 
 /// True when `buf` ends inside an unterminated ANSI escape sequence, so the
@@ -8835,6 +8881,10 @@ fn console_ends_mid_escape(buf: &[u8]) -> bool {
 /// case an immediately-empty queue returns EAGAIN instead. All other fds
 /// route through VFS.
 fn sys_read_impl(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize {
+    loop { let r = read_once(fd, buf_ptr, count, is_kernel); if r != FD_MOVED { return r; } }
+}
+
+fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize {
     let count = rw_clamp(buf_ptr, count);
     match fd {
         // Only take the serial fast path if fd 0 hasn't been dup2'd to a real
@@ -9015,11 +9065,12 @@ fn sys_read_impl(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> is
             // end closes — but only for blocking fds. O_NONBLOCK readers (e.g.
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
-            let pos = vfs::fd_pos_lock(pid, fd, false); // used in place, not moved out
-            let nonblock = match &pos { Ok((_, nb)) => *nb, Err(e) => return *e };
-            block_until_ready(nonblock,
-                || vfs_reply_val(&vfs::handle(&msg, pid)),
-                || vfs_block_hint(pid, fd, false))
+            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
+            let (file, nonblock) = match &got { Ok((g, nb)) => (&**g, *nb), Err(e) => return *e };
+            let r = block_until_ready(nonblock,
+                || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
+                || vfs_block_hint(pid, fd, file, false));
+            if r == -9 && vfs::fd_moved(pid, fd, file) { FD_MOVED } else { r }
         }
     }
 }
@@ -9030,6 +9081,11 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> isize {
 
 /// sys_writev(fd, iov, iovcnt) — scatter-gather write.
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
+    loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
+}
+
+/// [`sys_writev`] on the open file `r` when the call has it already.
+fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
     // Each `struct iovec` is { base: *const u8 (8 bytes), len: usize (8 bytes) }.
     let e = check_iov(iov_ptr, iovcnt);
@@ -9040,8 +9096,9 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     // check a writev to a dup2'd fd 1 bypassed the pipe and went straight to
     // the UART; and the old `_ => -9` meant a writev to any other fd (a file, a
     // pipe, a socket) failed with EBADF instead of being written at all.
-    let console = (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
-        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd));
+    // With a reference to a file the number says nothing any more.
+    let console = !r.is_held() && ((matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
+        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)));
     if console {
         // Same TOSTOP job-control gate as sys_write's console arm.
         let jc = tty_server::console_write_check();
@@ -9062,7 +9119,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let Some(tp) = net_server::tundev::device_port() {
+    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
         if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
             if port == tp {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
@@ -9089,7 +9146,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     }
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
-    if matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
+    if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
         let mut total = 0usize;
         let mut ok = iovcnt <= 1024;
         if ok {
@@ -9115,10 +9172,14 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 off += len;
             }
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
+            let now;
+            let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };
+            if file.is_held() { return FD_MOVED; } // a file by now
             let nonblock = vfs::fd_nonblock(pid, fd);
             let r = block_until_ready(nonblock,
-                || vfs_reply_val(&vfs::handle(&msg, pid)),
-                || vfs_block_hint(pid, fd, true));
+                || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
+                || vfs_block_hint(pid, fd, file, true));
+            if r == -9 && vfs::fd_moved(pid, fd, file) { return FD_MOVED; }
             return sigpipe_if(fd, r, 0);
         }
     }
@@ -9128,7 +9189,8 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     // one contiguous append (it used to be one independent append per
     // iovec, and a concurrent appender could land between them). The same
     // holds for the position of a shared description.
-    let (pos, _) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let pos = if is_sock_handle(fd) { vfs::PosGuard::none() } else { match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e } };
+    let file = pos.on(r);
     let _append = append_lock_for(&pos).map(|m| m.lock());
     let mut total: isize = sock_skip as isize;
     let mut taken = 0usize; // vector bytes consumed, for the MAX_RW_COUNT clamp
@@ -9140,7 +9202,8 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         if len == 0 { if taken == MAX_RW_COUNT { break; } continue; }
         if sock_skip >= len { sock_skip -= len; continue; }
         base += sock_skip; len -= sock_skip; sock_skip = 0;
-        let n = sys_write_impl(fd, base, len, true);
+        let n = sys_write_impl(fd, base, len, Some((file, pos.append_arg())));
+        if n == -9 && total == 0 && vfs::fd_moved(pid, fd, file) { return FD_MOVED; }
         if n < 0 { return if total > 0 { total } else { n }; }
         total = total.saturating_add(n);
         if (n as usize) < len { break; } // short write
@@ -9150,6 +9213,10 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
 
 /// sys_readv(fd, iov, iovcnt) — scatter-gather read, one iovec at a time via VFS.
 fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
+    loop { let r = readv_once(fd, iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
+}
+
+fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
     let e = check_iov(iov_ptr, iovcnt);
     if e != 0 { return e; }
@@ -9207,12 +9274,12 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                         let nonblock = vfs::fd_nonblock(pid, fd);
                         return block_until_ready(nonblock,
                             || vfs_reply_val(&net_server::tundev::readv(open_id, iov_ptr, iovcnt)),
-                            || vfs_block_hint(pid, fd, false));
+                            || vfs_block_hint(pid, fd, &vfs::FileRef::none(), false));
                     }
                 }
             }
             // One position lock for the whole vector: a readv is one piece of the file.
-            let (_pos, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+            let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
             let mut total: isize = 0;
             for i in 0..iovcnt {
                 let iov_addr = iov_ptr + i * 16;
@@ -9230,8 +9297,9 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, base as u64, len as u64]);
                 // Blocking pipe: park on EAGAIN (EINTR = short read if partial).
                 let n = block_until_ready(nonblock,
-                    || vfs_reply_val(&vfs::handle(&msg, pid)),
-                    || vfs_block_hint(pid, fd, false));
+                    || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
+                    || vfs_block_hint(pid, fd, &file, false));
+                if n == -9 && total == 0 && vfs::fd_moved(pid, fd, &file) { return FD_MOVED; }
                 if n < 0 { return if total > 0 { total } else { n }; }
                 total = total.saturating_add(n);
                 if (n as usize) < full { break; } // short read
@@ -14013,9 +14081,9 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
         }
     }
     let pid = current_pid();
-    let (_pos, _) = match vfs::fd_pos_lock(pid, fd, true) { Ok(g) => g, Err(e) => return e };
+    let (file, _) = match vfs::fd_pos_lock(pid, fd, true) { Ok(g) => g, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_GETDENTS64, &[fd as u64, kbuf.as_mut_ptr() as u64, n as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
+    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
     if r <= 0 { return r; }
     let len = (r as usize).min(n);
     if unsafe { sched::uaccess::copy_to_user(buf_ptr, kbuf.as_ptr(), len) } != 0 { return -14; }
@@ -16840,8 +16908,9 @@ fn block_until_ready_ex(nonblock: bool, first_done: bool, mut pre: Option<(u64, 
 
 /// `block_until_ready` hint for a VFS fd: its producer tag, or broadcast + one
 /// tick when the kind has no trusted tagged producer.
-fn vfs_block_hint(pid: u32, fd: usize, write: bool) -> (sched::PollTag, u64) {
-    match vfs::fd_wake_tag(pid, fd, write) {
+/// `file`: a call with a reference has a file, which has none either; the number may name anything by now.
+fn vfs_block_hint(pid: u32, fd: usize, file: &vfs::FileRef, write: bool) -> (sched::PollTag, u64) {
+    match if file.is_held() { None } else { vfs::fd_wake_tag(pid, fd, write) } {
         Some(tag) => (tag, u64::MAX),
         None => (sched::PollTag::ALL, sched::monotonic_ns() + 10_000_000),
     }
@@ -20691,7 +20760,8 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     let pid = current_pid();
     if flags != 0 { return -22; }
     if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -22; }
-    let (fi, fo) = match (vfs::copy_facts(pid, fd_in), vfs::copy_facts(pid, fd_out)) {
+    let (fin, fout) = (vfs::fd_ref(pid, fd_in), vfs::fd_ref(pid, fd_out));
+    let (fi, fo) = match (vfs::copy_facts_on(&fin), vfs::copy_facts_on(&fout)) {
         (Some(a), Some(b)) => (a, b),
         _ => return -9,
     };
@@ -20700,16 +20770,17 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         append: f.append, iflags: f.iflags, swapfile: false, size: f.size, sb: f.sb, ino: f.ino,
     };
     let (si, so) = (side(&fi), side(&fo));
-    let cur = |fd: usize| -> Result<i64, isize> {
-        let r = sys_lseek(fd, 0, 1);
+    let seek = |out: bool, off: u64, whence: usize| if out { vfs::lseek_on(pid, fd_out, &fout, off, whence) } else { vfs::lseek_on(pid, fd_in, &fin, off, whence) };
+    let cur = |out: bool| -> Result<i64, isize> {
+        let r = seek(out, 0, 1);
         if r < 0 { Err(r) } else { Ok(r as i64) }
     };
     let off_in = if off_in_ptr != 0 {
         match sched::uaccess::read_user::<i64>(off_in_ptr) { Some(v) => v, None => return -14 }
-    } else { match cur(fd_in) { Ok(v) => v, Err(e) => return e } };
+    } else { match cur(false) { Ok(v) => v, Err(e) => return e } };
     let off_out = if off_out_ptr != 0 {
         match sched::uaccess::read_user::<i64>(off_out_ptr) { Some(v) => v, None => return -14 }
-    } else { match cur(fd_out) { Ok(v) => v, Err(e) => return e } };
+    } else { match cur(true) { Ok(v) => v, Err(e) => return e } };
     // A write-only or O_APPEND destination and the like are decided on the facts above; with no
     // read access the source EBADF comes first, as in Linux.
     let len = (len as u64).min(0x7fff_f000);
@@ -20726,13 +20797,13 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     };
     // Two files of one FUSE mount: the daemon copies; ENOSYS (EOPNOTSUPP here) = the read/write loop below.
     if want > 0 {
-        if let Some(r) = vfs::copy_range_fs(pid, fd_in, off_in as u64, fd_out, off_out as u64, want) {
+        if let Some(r) = vfs::copy_range_fs(pid, &fin, off_in as u64, &fout, off_out as u64, want) {
             if r != -95 {
                 if r > 0 {
                     if off_in_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_in_ptr, off_in + r); }
-                    else { let _ = sys_lseek(fd_in, (off_in + r) as usize, 0); }
+                    else { let _ = seek(false, (off_in + r) as u64, 0); }
                     if off_out_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_out_ptr, off_out + r); }
-                    else { let _ = sys_lseek(fd_out, (off_out + r) as usize, 0); }
+                    else { let _ = seek(true, (off_out + r) as u64, 0); }
                 }
                 return r as isize;
             }
@@ -20748,12 +20819,12 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         // A SIGKILL ends a long copy between chunks; what was copied is reported.
         if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } break; }
         let n = ((want - done) as usize).min(buf.len());
-        let r = pread_at(pid, fd_in, bp, n, (off_in as u64 + done) as usize);
+        let r = pread_at(pid, fd_in, &fin, bp, n, (off_in as u64 + done) as usize);
         if r < 0 { if done == 0 { return r; } else { break; } }
         if r == 0 { break; }
         let mut put = 0usize;
         while put < r as usize {
-            let w = pwrite_at(pid, fd_out, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);
+            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);
             if w <= 0 {
                 if done + put as u64 == 0 { return if w < 0 { w } else { -5 }; }
                 break;
@@ -20765,9 +20836,9 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     }
     if done > 0 {
         if off_in_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_in_ptr, off_in + done as i64); }
-        else { let _ = sys_lseek(fd_in, (off_in as u64 + done) as usize, 0); }
+        else { let _ = seek(false, off_in as u64 + done, 0); }
         if off_out_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_out_ptr, off_out + done as i64); }
-        else { let _ = sys_lseek(fd_out, (off_out as u64 + done) as usize, 0); }
+        else { let _ = seek(true, off_out as u64 + done, 0); }
     }
     done as isize
 }
@@ -20777,6 +20848,17 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
 /// Reads from `in_fd` (seeking to *offset_ptr first if non-null) in 4 KiB
 /// chunks and writes to `out_fd`.  Updates *offset_ptr on success.
 fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) -> isize {
+    let pid = current_pid();
+    loop {
+        // The same two open files to the end, whatever becomes of the descriptors meanwhile.
+        let (fin, fout) = (vfs::fd_ref(pid, in_fd), vfs::fd_ref(pid, out_fd));
+        let r = sendfile_on(out_fd, &fout, in_fd, &fin, offset_ptr, count);
+        if r != -9 || !(vfs::fd_moved(pid, in_fd, &fin) || vfs::fd_moved(pid, out_fd, &fout)) { return r; }
+    }
+}
+
+fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::FileRef, offset_ptr: usize, count: usize) -> isize {
+    let count = count.min(MAX_RW_COUNT);
     if count == 0 { return 0; }
     let pid = current_pid();
 
@@ -20788,7 +20870,9 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     // likewise reported success having moved nothing. std's io::copy reads that
     // 0 as EOF, which is how `printf '1\n2\n3\n' | tac` copied zero bytes into
     // its temp file and never noticed.
-    for f in [in_fd, out_fd] {
+    // (With a reference to a file the number says nothing any more, here and for the console below.)
+    for (f, r) in [(in_fd, fin), (out_fd, fout)] {
+        if r.is_held() { continue; }
         if let Some(vfs::VnodeKind::Pipe { .. }) = vfs::vfs_get_node_kind(pid, f) {
             return -22; // EINVAL
         }
@@ -20823,11 +20907,11 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     // `out_fd` on the console is the common case above and must actually work,
     // so it takes the same route sys_write does. sys_write cannot simply be
     // called here: its validate_user_buf rejects the kernel-side bounce buffer.
-    if (in_fd == 0 && !vfs::fd_redirected(pid, 0)) || vfs::fd_is_console_stdio(pid, in_fd) {
+    if !fin.is_held() && ((in_fd == 0 && !vfs::fd_redirected(pid, 0)) || vfs::fd_is_console_stdio(pid, in_fd)) {
         return -22; // EINVAL
     }
-    let out_console = (matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
-        || vfs::fd_is_console_stdio(pid, out_fd);
+    let out_console = !fout.is_held() && ((matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
+        || vfs::fd_is_console_stdio(pid, out_fd));
 
     // With an offset pointer the source is read positionally and in_fd's own
     // position (and any thread sharing the descriptor) is left alone; the new
@@ -20850,16 +20934,23 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     let buf_ptr = buf.as_mut_ptr() as usize;
     let mut transferred: usize = 0;
     let mut err: isize = 0;
+    const KILL_CHECK: usize = 256 * 1024; // the check takes the run queue lock and looks at every task
+    let mut check = KILL_CHECK;
 
     while transferred < count {
+        // A SIGKILL ends a long copy between chunks: the process cannot end before the two files are let go.
+        if transferred >= check {
+            if sched::signal::fatal_signal_pending() { break; }
+            check = transferred + KILL_CHECK;
+        }
         let want = (count - transferred).min(CHUNK);
         let n = if offset_ptr != 0 {
-            pread_at(pid, in_fd, buf_ptr, want, (pos + transferred as u64) as usize)
+            pread_at(pid, in_fd, fin, buf_ptr, want, (pos + transferred as u64) as usize)
         } else {
             // Each chunk on its own: like Linux, sendfile holds no lock over the whole copy.
-            let (_pos, _) = match vfs::fd_pos_lock(pid, in_fd, false) { Ok(g) => g, Err(e) => { if transferred == 0 { err = e; } break; } };
+            let _pos = match vfs::fd_pos_lock_on(pid, in_fd, fin) { Ok(g) => g, Err(e) => { if transferred == 0 { err = e; } break; } };
             let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf_ptr as u64, want as u64]);
-            vfs_reply_val(&vfs::handle(&rmsg, pid))
+            vfs_reply_val(&vfs::handle_held(&rmsg, pid, fin))
         };
         // A read error must not masquerade as a clean end-of-input. Only a
         // genuine 0 (EOF) ends the transfer; a negative errno is reported when
@@ -20876,14 +20967,14 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
         } else {
             let wmsg = make_vfs_msg(vfs::VFS_WRITE,
                 &[out_fd as u64, buf_ptr as u64, n as u64]);
-            match vfs::fd_pos_lock(pid, out_fd, false) { Ok(_pos) => vfs_reply_val(&vfs::handle(&wmsg, pid)), Err(e) => e }
+            match vfs::fd_pos_lock_on(pid, out_fd, fout) { Ok(_pos) => vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout)), Err(e) => e }
         };
         // What was read but not written goes back: a retry (EAGAIN, or the
         // restart after ERESTARTSYS) must not skip it. (Positional reads
         // moved nothing.)
         if w < n && offset_ptr == 0 {
             let back = w.max(0) - n;
-            let _ = sys_lseek(in_fd, back as usize, 1 /* SEEK_CUR */);
+            let _ = vfs::lseek_on(pid, in_fd, fin, back as u64, 1 /* SEEK_CUR */);
         }
         if w <= 0 { if transferred == 0 && w < 0 { err = w as isize; } break; }
         transferred += w as usize;
@@ -20913,6 +21004,10 @@ const SPLICE_OTHER_EAGAIN: isize = -1011;
 /// descriptor's own O_NONBLOCK says. sys_write itself cannot take a kernel
 /// buffer (its validate_user_buf rejects one).
 fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
+    loop { let r = splice_write_once(pid, fd, buf); if r != FD_MOVED { return r; } }
+}
+
+fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
     if (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)) {
         let jc = tty_server::console_write_check();
@@ -20925,14 +21020,15 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
     if fd >= net_server::SOCK_FD_BASE && fd < EPOLL_FD_BASE {
         let msg = make_vfs_msg(net_server::NET_SEND, &[fd as u64, ptr, buf.len() as u64, 0, 0, 0]);
         return net_block_timeo(pid, fd, net_fd_nonblock(pid, fd), true,
-            || net_reply_val(&net_server::handle(&msg, pid)));
+        || net_reply_val(&net_server::handle(&msg, pid)));
     }
     if fd >= EPOLL_FD_BASE { return -22; }
     let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64]);
-    let (_pos, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
-    block_until_ready(nonblock,
-        || vfs_reply_val(&vfs::handle(&msg, pid)),
-        || vfs_block_hint(pid, fd, true))
+    let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let r = block_until_ready(nonblock,
+        || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
+        || vfs_block_hint(pid, fd, &file, true));
+    if r == -9 && vfs::fd_moved(pid, fd, &file) { FD_MOVED } else { r }
 }
 
 /// True when `fd` cannot take an explicit offset (splice's ESPIPE rule for
@@ -21038,7 +21134,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                 }
                 let kp = kbuf.as_mut_ptr() as usize;
                 let n = match oin {
-                    Some(off) => pread_at(pid, fd_in, kp, want, off as usize),
+                    Some(off) => pread_at(pid, fd_in, &vfs::fd_ref(pid, fd_in), kp, want, off as usize),
                     None => sys_read_impl(fd_in, kp, want, true),
                 };
                 let got = if n > 0 { n as usize } else { 0 };
@@ -21068,7 +21164,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                     Err(e) => break e as isize,
                 };
                 let w = match oout {
-                    Some(off) => pwrite_at(pid, fd_out, kbuf.as_ptr() as usize, n, off as usize, 0),
+                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0),
                     None => splice_write_out(pid, fd_out, &kbuf[..n]),
                 };
                 if w < 0 { break if w == -11 { SPLICE_OTHER_EAGAIN } else { w }; }
