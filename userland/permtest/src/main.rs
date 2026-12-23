@@ -380,10 +380,11 @@ unsafe fn setup(root: &[u8]) -> bool {
 unsafe fn setup_exec(root: &[u8]) -> bool {
     let src = open(b"/bin/hello\0".as_ptr(), O_RDONLY, 0);
     if !step(src >= 0, b"setup open /bin/hello") { return false; }
-    static mut BUF: [u8; 131072] = [0u8; 131072];
-    let n = read(src, core::ptr::addr_of_mut!(BUF) as *mut u8, 131072);
+    const SIZE: usize = 1 << 20;
+    static mut BUF: [u8; SIZE] = [0u8; SIZE];
+    let n = read(src, core::ptr::addr_of_mut!(BUF) as *mut u8, SIZE);
     close(src);
-    if !step(n > 0 && n < 131072, b"setup read /bin/hello") { return false; }
+    if !step(n > 0 && n < SIZE, b"setup read /bin/hello") { return false; }
     let mut ok = true;
     for (name, mode) in [(&b"/exe644\0"[..], 0o644u32), (b"/exe755\0", 0o755), (b"/exe700\0", 0o700)] {
         let path = p!(root, name);
