@@ -6200,6 +6200,13 @@ const TIMER_ABSTIME: usize = 1;
 /// seconds into the future became a sleep of however long the machine has
 /// been up plus a few seconds, and a wall-clock deadline became decades.
 fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
+    // The _ALARM clocks need CAP_WAKE_ALARM, as in Linux once the time was read.
+    if matches!(clkid as i32, 8 | 9) && rqtp_ptr != 0 {
+        if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
+        if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    }
+    // CLOCK_REALTIME_ALARM runs on CLOCK_REALTIME.
+    let clkid = if clkid as i32 == 8 { CLOCK_REALTIME } else { clkid };
     if matches!(clkid as i32, 7 | 9) { return boottime_nanosleep(flags & TIMER_ABSTIME == 0, rqtp_ptr, rmtp_ptr); }
     if flags & TIMER_ABSTIME == 0 {
         return sys_nanosleep(rqtp_ptr, rmtp_ptr);
