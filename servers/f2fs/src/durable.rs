@@ -511,7 +511,7 @@ fn dw(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if !crash_pass(dev, 1) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::write_block(dev, blk, buf);
-    crate::io_charge(crate::IO_WRITE, t0);
+    crate::io_charge(dev, crate::IO_WRITE, t0);
     r
 }
 
@@ -523,7 +523,7 @@ fn dw_commit(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if !crash_pass(dev, 1) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::write_blocks_flags(dev, blk, buf, drivers::blockdev::WRITE_FUA | drivers::blockdev::WRITE_PREFLUSH);
-    crate::io_charge(crate::IO_WRITE, t0);
+    crate::io_charge(dev, crate::IO_WRITE, t0);
     r
 }
 
@@ -622,7 +622,7 @@ fn dws(dev: usize, blk: u64, data: &[u8], cmds: &mut u32) -> bool {
                 ok &= virtio_blk::write_block(dev, at + j as u64, b.try_into().unwrap());
             }
         }
-        crate::io_charge(crate::IO_WRITE, t0c);
+        crate::io_charge(dev, crate::IO_WRITE, t0c);
     }
     ok
 }
@@ -702,7 +702,7 @@ impl<'a> WB<'a> {
                 }
                 self.ok &= ok;
             }
-            crate::io_charge(crate::IO_WRITE, self.t0);
+            crate::io_charge(self.dev, crate::IO_WRITE, self.t0);
             self.pieces.clear();
         }
         self.ok
@@ -732,7 +732,7 @@ fn dflush(dev: usize) -> bool {
     if crash_dead(dev) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::flush(dev);
-    crate::io_charge(crate::IO_FLUSH, t0);
+    crate::io_charge(dev, crate::vol::IO_FLUSH, t0);
     r
 }
 
@@ -1745,8 +1745,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, fl_bound: Vec<u32>, flushed_mode: bool,
                 tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32, evicted: bool }
     let p1 = {
-        let mut mounts = lock_mounts();
-        let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
+        let mut g = lock_vol(port)?;
+        let ms = &mut *g;
         if ms.read_only { return Some(Ok(())); }
         // R2: after a fail-stop (I/O-error state) no record is written and the fsync fails.
         if io_err(ms.dev) { return Some(Err(())); }
@@ -2031,8 +2031,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     }
     s.wb_inflight.store(false, atomic::Ordering::Release);
     // Phase 3.
-    let mut mounts = lock_mounts();
-    if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {
+    if let Some(mut g) = lock_vol(port) {
+        let ms = &mut *g;
         for (start, data) in &p1.runs {
             for q in 0..(data.len() / BLOCK_SIZE) as u64 {
                 if let Some(i) = ms.cache.find(start + q) {
@@ -2076,7 +2076,6 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             if ok { ms.dur.lx_flushed = true; } else { ms.dur.lx_open = false; }
         }
     }
-    drop(mounts);
     if torn { return Some(Err(())); }
     if ok {
         RF_COUNT.fetch_add(1, atomic::Ordering::Relaxed);

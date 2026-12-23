@@ -114,6 +114,7 @@ fn on_the_host() {
     full_volume();
     full_reservation();
     torn_linux_checkpoint();
+    volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
 }
 
@@ -275,7 +276,7 @@ fn torn_linux_checkpoint() {
     fn put(img: &mut [u8], at: usize, b: &[u8; B]) { img[at * B..][..B].copy_from_slice(b); }
     fn get(img: &[u8], at: usize) -> [u8; B] { img[at * B..][..B].try_into().unwrap() }
     fn version(img: &[u8]) -> i32 {
-        after_crash_on(img, |port| lock_mounts().iter().flatten().find(|m| m.port == port).unwrap().cp.ver as i32)
+        after_crash_on(img, |port| lock_vol(port).unwrap().cp.ver as i32)
     }
     fn mounts(img: &[u8]) -> bool {
         match unsafe { fork() } {
@@ -340,8 +341,7 @@ fn torn_linux_checkpoint() {
     }
     // The last block cannot be read: with or without a finished checkpoint beside it, the volume can be looked at only.
     let state = |img: &[u8]| after_crash_on(img, |port| {
-        let g = lock_mounts();
-        let m = g.iter().flatten().find(|m| m.port == port).unwrap();
+        let m = lock_vol(port).unwrap();
         m.cp.ver as i32 * 2 + m.read_only as i32
     });
     let mut alone = two.clone();
@@ -400,6 +400,25 @@ fn torn_linux_checkpoint() {
     let mut none = two.clone();
     for at in [p0, p1] { none[at * B + 300] ^= 1; }
     assert!(mounts(&two) && !mounts(&none));
+}
+
+/// Work on one volume goes on while another one's lock is held (this process cannot sleep: waiting for it would hang here).
+fn volumes_do_not_wait() {
+    let tmp = Tmp::new();
+    let ((_, a, pa), (disk, b, pb)) = (mount_image(tmp.mkfs()), mount_image(tmp.mkfs()));
+    {
+        let held = lock_vol(pa).unwrap();
+        mk(&b, b.root(), "other", false);
+        b.sync_fs(true).unwrap();
+        // A third one is mounted meanwhile, and closes for the held one wait in a queue of its own.
+        let (_, c, pc) = mount_image(disk.image());
+        assert!(lk(&c, c.root(), "other").is_some() && pc != pb);
+        assert!(vol::try_lock_vol(pa).is_err() && vol::try_lock_vol(pb).is_ok_and(|g| g.is_some()));
+        assert_eq!(held.port, pa);
+    }
+    mk(&a, a.root(), "own", false);
+    assert!(lk(&b, b.root(), "own").is_none());
+    assert!(lock_vol(u32::MAX).is_none() && lock_dev(usize::MAX - 1).is_none());
 }
 
 fn rename_exchange() {

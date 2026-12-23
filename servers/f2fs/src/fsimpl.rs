@@ -891,7 +891,7 @@ impl fscore::FileOps for F2fsFs {
             return if r < 0 { Err(eneg(r as i32)) } else { Ok(0) };
         }
         let m = run_mutating(self.port, |ms| {
-            act_code(VFS_IOCTL);
+            act_code(ms, VFS_IOCTL);
             ms.cred = vfs_server::cred_of(pid);
             let cred = ms.cred;
             let slot = fh.0 as usize;
@@ -1128,7 +1128,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> {
         let i = i32_of(ino)?;
         run_mutating(self.port, |ms| {
-            act_code(VFS_WRITE);
+            act_code(ms, VFS_WRITE);
             if ms.read_only { return Err(X_EROFS); }
             if crate::io_err(ms.dev) { return Err(X_EIO); } // fail-stop
             ms.req_ino = i;
@@ -1148,7 +1148,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
             let phys = mm::virt_to_phys(p.frame_va);
             let mut len = p.len as usize;
             let r = run_mutating(self.port, |ms| {
-                act_code(VFS_WRITE);
+                act_code(ms, VFS_WRITE);
                 if nat_lookup(ms, i) == 0 { return len; }
                 // A truncate (or a freed inode) that ran between the filemap's check and this lock dropped or
                 // clipped the page: writing it now would re-extend the file. Both are decided under this lock.
@@ -1174,7 +1174,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> {
         let i = match i32_of(ino) { Ok(i) => i, Err(e) => return Some(Err(e)) };
         Some(with_mount(self.port, |ms| {
-            act_code(VFS_READ);
+            act_code(ms, VFS_READ);
             match nat_lookup(ms, i) { 0 => None, a => Some(inode_size(ms.cache.read(ms.dev, a as u64))) }
         }).flatten().ok_or(X_ESTALE))
     }
@@ -1237,7 +1237,7 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
 }
 
 /// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
-/// never run under `lock_mounts()` (umount calls it before taking the lock). False: some of the pages that were dirty
+/// never run with the volume locked (umount calls it before taking the lock). False: some of the pages that were dirty
 /// at the call are not written. True says nothing about pages dirtied since: a caller that is about to refuse writes
 /// asks [`has_dirty`].
 #[must_use]

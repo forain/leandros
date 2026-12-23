@@ -21,6 +21,7 @@ use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod evictflag;
+mod vol;
 mod lxchain;
 mod resv;
 mod slotmag;
@@ -35,6 +36,8 @@ mod ownerfix;
 mod trim;
 mod trim_scan;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
+pub use vol::{lock_snapshot, locked_io_window, mount_lock_window, FsLockSnapshot};
+use vol::{act_code, each_vol, io_charge, lock_dev, lock_vol, ports_of, VolGuard, ACT_CHECKPOINT, IO_READ_DIRECT, IO_READ_MISS, IO_WRITE};
 mod fsimpl;
 
 // ── VFS protocol constants ────────────────────────────────────────────────────
@@ -1886,6 +1889,8 @@ struct MountState {
     igen:         u32,
     dev:          usize,
     port:         u32,
+    /// Its place among the mounted volumes.
+    vol:          &'static vol::Vol,
     mount_prefix: &'static str,
     /// Whether the path last mapped by `get_relative_path` carried this mount's
     /// prefix. The root volume keeps its pre-pivot_root prefix here ("/mnt"), but
@@ -2096,147 +2101,18 @@ struct DirLook { ino: u32, n: u64, at_ns: u64 }
 
 const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
-/// The mount table holds *pointers*, not inline `MountState`s, and that is a
-/// correctness requirement rather than a tidiness one.
-///
-/// Inline, an entry of this array was a whole `MountState`, so filling a slot
-/// meant constructing 71,872 B — and rustc builds that on the **stack** before
-/// moving it in. `f2fs::mount` compiled to a 155,880 B frame against a 64 KiB
-/// kernel stack with no guard page, and **stopped the x86_64 Linux box booting
-/// on both architectures**: init faulted on its own stack during the very mount
-/// this table serves, because the mount had already overwritten ~90 KB of the
-/// buddy allocation below its stack. It looked host-specific only because the
-/// Mac happened to survive the same corruption. Full account, and the four
-/// experiments that separated frame size from image size, in former work-tracker item 15.
-///
-/// Holding pointers is what breaks that link: a slot is one word, so no code
-/// path constructs a `MountState` anywhere except in place. It is also cheaper
-/// twice over — `Option<Box<..>>` is null-pointer-optimised, so all-`None` is
-/// all-zero and the static is 64 B in `.bss` instead of 574,976 B in `.data`,
-/// and the per-mount cost is now paid only by volumes actually mounted, two of
-/// eight in a normal boot.
-///
-/// `scripts/check-stack-frames.py` fails the build if any frame gets near the
-/// stack again; it is not left to whoever next edits `mount()` to remember.
-///
-/// The lock is a `sched::iolock::IoMutex`: a SLEEPING FIFO mutex (lane fsio).
-/// It used to be held across block I/O — a read on the PC's USB stick takes
-/// milliseconds per command, far longer when it queues behind a write — and
-/// its waiters park instead of spinning, so the CPUs stay available to every
-/// task that is not waiting for the filesystem (lane nvstall's ticket
-/// spinlock kept up to three of four CPUs spinning with preemption disabled:
-/// boot7, 40458 waits, 18.9 s max hold, a desktop that took minutes and a VT2
-/// shell that echoed a second late). Since lane nostall no request reads or
-/// writes the device with it held in normal operation: file data is read
-/// with the lock dropped (`read_unlocked`), metadata misses are fetched with
-/// it dropped and the request rerun (`with_mount`), and checkpoints write
-/// unlocked (`checkpoint_unlocked`). Callers must hold no spinlock (the survey of every entry point is
-/// in artifacts/notes/lane-fsio-2026-10-09.md); a caller that cannot sleep
-/// degrades to a spin with interrupt windows and `[KSYNC]` names it once.
-static F2FS_MOUNTS: sched::iolock::IoMutex<[Option<Box<MountState>>; MAX_MOUNTS]> =
-    sched::iolock::IoMutex::new_spinning(sched::lockwatch::L_F2FS, "F2FS_MOUNTS", [const { None }; MAX_MOUNTS]);
-
-type MountsInner = sched::iolock::IoGuard<'static, [Option<Box<MountState>>; MAX_MOUNTS]>;
-
-/// The mount-table guard: `IoGuard` plus what the hold spent on device I/O.
-/// On release, a hold of `LONG_HOLD_NS` or more is followed (after the lock
-/// is free, after iolock's own `[LOCKHOLD]` line) by one `[F2FS] long hold`
-/// line naming the request and splitting the time into device I/O by kind
-/// and, of that, the wait for the disk lock (lane nostall).
-struct MountsGuard { g: Option<MountsInner> }
-
-impl core::ops::Deref for MountsGuard {
-    type Target = [Option<Box<MountState>>; MAX_MOUNTS];
-    #[inline]
-    fn deref(&self) -> &Self::Target { self.g.as_ref().unwrap() }
-}
-impl core::ops::DerefMut for MountsGuard {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target { self.g.as_mut().unwrap() }
-}
-
-impl MountsGuard {
-    fn new(g: MountsInner) -> Self {
-        HOLD_T0.store(sched::monotonic_ns(), atomic::Ordering::Relaxed);
-        HOLD_WAIT0.store(drivers::usb_storage::task_disk_wait_ns(sched::current_pid()), atomic::Ordering::Relaxed);
-        for k in 0..IO_KINDS {
-            HOLD_IO_NS[k].store(0, atomic::Ordering::Relaxed);
-            HOLD_IO_N[k].store(0, atomic::Ordering::Relaxed);
-        }
-        MountsGuard { g: Some(g) }
-    }
-}
-
-impl Drop for MountsGuard {
-    fn drop(&mut self) {
-        let now = sched::monotonic_ns();
-        let held = now.saturating_sub(HOLD_T0.load(atomic::Ordering::Relaxed));
-        let mut long = held >= sched::iolock::LONG_HOLD_NS;
-        // The first few holds of the boot that did device I/O are reported
-        // whatever their length: after lane nostall that should be only the
-        // mounts (and unmount/shutdown), so anything else names a path left.
-        if !long && HOLD_IO_N.iter().any(|n| n.load(atomic::Ordering::Relaxed) != 0)
-            && FIRST_IO_HOLDS_REPORTED.fetch_add(1, atomic::Ordering::Relaxed) < 6
-        {
-            long = true;
-        }
-        let (mut io_ns, mut io_n) = ([0u64; IO_KINDS], [0u32; IO_KINDS]);
-        let mut wait = 0;
-        let mut code = 0;
-        let mut loc = 0;
-        if long {
-            loc = ACT_LOC.load(atomic::Ordering::Relaxed);
-            for k in 0..IO_KINDS {
-                io_ns[k] = HOLD_IO_NS[k].load(atomic::Ordering::Relaxed);
-                io_n[k] = HOLD_IO_N[k].load(atomic::Ordering::Relaxed);
-            }
-            wait = drivers::usb_storage::task_disk_wait_ns(sched::current_pid())
-                .saturating_sub(HOLD_WAIT0.load(atomic::Ordering::Relaxed));
-            code = ACT_CODE.load(atomic::Ordering::Relaxed);
-        }
-        drop(self.g.take());
-        if long { report_long_hold(now, held, code, loc, &io_ns, &io_n, wait); }
-    }
-}
-
-// ── Device I/O done while holding F2FS_MOUNTS (lane nostall) ──────────────────
-//
-// Every block request this server makes goes through `io_*` below, which
-// time it and, when the caller holds the mount-table lock, charge it to the
-// hold by kind. Read only by the holder's own `MountsGuard` drop.
-const IO_KINDS: usize = 4;
-const IO_READ_MISS: usize = 0;
-const IO_READ_DIRECT: usize = 1;
-const IO_WRITE: usize = 2;
-const IO_FLUSH: usize = 3;
-const IO_KIND_NAMES: [&str; IO_KINDS] = ["read-miss", "data-read", "write", "flush"];
-static HOLD_T0: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-static HOLD_WAIT0: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-static HOLD_IO_NS: [atomic::AtomicU64; IO_KINDS] = [const { atomic::AtomicU64::new(0) }; IO_KINDS];
-static HOLD_IO_N: [atomic::AtomicU32; IO_KINDS] = [const { atomic::AtomicU32::new(0) }; IO_KINDS];
-/// Block requests issued with the lock held since the last summary window.
-static LOCKED_IO_COUNT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-
-fn io_charge(kind: usize, t0: u64) {
-    let pid = sched::current_pid();
-    if pid == 0 || !F2FS_MOUNTS.is_locked() || F2FS_MOUNTS.owner_pid() != pid { return; }
-    HOLD_IO_NS[kind].fetch_add(sched::monotonic_ns().saturating_sub(t0), atomic::Ordering::Relaxed);
-    HOLD_IO_N[kind].fetch_add(1, atomic::Ordering::Relaxed);
-    LOCKED_IO_COUNT.fetch_add(1, atomic::Ordering::Relaxed);
-}
-
 fn io_read_block(kind: usize, dev: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> bool {
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::read_block(dev, blk, buf);
     if r { ro_overlay_patch(dev, blk, &mut buf[..]); }
-    io_charge(kind, t0);
+    io_charge(dev, kind, t0);
     r
 }
 
 fn io_read_blocks(kind: usize, dev: usize, blk: u64, buf: &mut [u8]) -> bool {
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::read_blocks(dev, blk, buf);
-    io_charge(kind, t0);
+    io_charge(dev, kind, t0);
     r
 }
 
@@ -2271,68 +2147,9 @@ fn io_write_block(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if !durable::crash_pass(dev, 1) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::write_block(dev, blk, buf);
-    io_charge(IO_WRITE, t0);
+    io_charge(dev, IO_WRITE, t0);
     r
 }
-
-static LAST_LONG_HOLD_REPORT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-static FIRST_IO_HOLDS_REPORTED: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-
-/// `[F2FS] long hold 1291 ms (stat): I/O under the lock 1285 ms: read-miss
-/// 2x 1285 ms; disk-lock wait 1270 ms` — printed with the lock released.
-fn report_long_hold(now: u64, held: u64, code: u64, loc: usize, io_ns: &[u64; IO_KINDS], io_n: &[u32; IO_KINDS], wait: u64) {
-    let last = LAST_LONG_HOLD_REPORT.load(atomic::Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < 1_000_000_000 { return; }
-    LAST_LONG_HOLD_REPORT.store(now, atomic::Ordering::Relaxed);
-    let total: u64 = io_ns.iter().sum();
-    dbg_str("[F2FS] long hold ");
-    dbg_dec((held / 1_000_000) as usize);
-    dbg_str(" ms (");
-    dbg_str(act_name(code));
-    if code < ACT_LOCKED && code != 0 {
-        dbg_str(" tag ");
-        dbg_dec(code as usize);
-    }
-    if loc != 0 {
-        let l = unsafe { &*(loc as *const core::panic::Location<'static>) };
-        dbg_str(" at ");
-        dbg_str(l.file());
-        dbg_str(":");
-        dbg_dec(l.line() as usize);
-    }
-    dbg_str("): I/O under the lock ");
-    dbg_dec((total / 1_000_000) as usize);
-    dbg_str(" ms:");
-    for k in 0..IO_KINDS {
-        if io_n[k] == 0 { continue; }
-        dbg_str(" ");
-        dbg_str(IO_KIND_NAMES[k]);
-        dbg_str(" ");
-        dbg_dec(io_n[k] as usize);
-        dbg_str("x ");
-        dbg_dec((io_ns[k] / 1_000_000) as usize);
-        dbg_str(" ms");
-    }
-    dbg_str("; disk-lock wait ");
-    dbg_dec((wait / 1_000_000) as usize);
-    dbg_str(" ms\n");
-}
-
-/// Open-file slots whose close arrived from a context that may not sleep
-/// while the mount table was busy (an address space torn down in the
-/// scheduler loop, munmap under the address-space lock): applied by the next
-/// `lock_mounts`.
-static PENDING_CLOSE: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::vec::Vec::new());
-
-/// Lane fsquick: `VFS_CLOSE` of an open slot while no orphan (an inode unlinked or renamed over
-/// while open) can exist is pure bookkeeping, so it is queued here without taking F2FS_MOUNTS and
-/// applied (`handle_close`, full semantics) by the next `lock_mounts`, before any request runs.
-/// `ORPHAN_HINT` = some mount's `orphans` may be non-empty (set under the lock where one is pushed,
-/// cleared under the lock when all are empty): while set, closes take the locked path.
-static ORPHAN_HINT: atomic::AtomicBool = atomic::AtomicBool::new(false);
-static PENDING_CLOSE_FD: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::vec::Vec::new());
-static PENDING_CLOSE_FD_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-const PENDING_CLOSE_FD_MAX: u32 = 64;
 
 /// Per-mount bitmap (indexed like `CP_SEQ`) of hashed inodes that are in `ms.orphans`. A close of a slot whose inode
 /// hits it takes the locked path; a miss is queued (an orphan that races is reaped within 1 s by `reap_orphans`).
@@ -2369,55 +2186,27 @@ fn orphan_rebuild(ms: &MountState) {
     for (k, v) in w.iter().enumerate() { ORPH_BITS[m][k].store(*v, atomic::Ordering::Release); }
 }
 
-/// Queue the close of `slot` without the mount lock (see `ORPHAN_HINT`); false = take the locked path.
+/// Lane fsquick: `VFS_CLOSE` of an open slot whose inode is no orphan (unlinked or renamed over while open) is pure
+/// bookkeeping, so it is queued here without the volume's lock and applied (`handle_close`, full semantics) by the next one to
+/// get it, before any request runs. False = take the locked path.
 pub(crate) fn fast_close(port: u32, slot: usize) -> bool {
-    if ORPHAN_HINT.load(atomic::Ordering::Acquire) || PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) >= PENDING_CLOSE_FD_MAX {
-        return false;
-    }
+    let Some(v) = vol::vol_of(port) else { return false };
+    if v.closes_full() { return false; }
     let Some(s) = slot_fast(port, slot) else { return false };
     // A parked slot is closed through the magazine (`mag_release`), never queued as an ordinary close.
     if s.state.load(atomic::Ordering::Relaxed) != slotmag::ST_NONE { return false; }
     if orph_hit(port, s.ino.load(atomic::Ordering::Acquire)) { return false; }
     if s.ino.swap(0, atomic::Ordering::AcqRel) == 0 { return false; }
-    let mut q = PENDING_CLOSE_FD.lock();
-    // Unmount purges the port's entries under this lock after clearing its CP_SEQ port: a mount that
-    // vanished meanwhile has nothing to close, and the entry must not outlive it.
-    if slot_fast(port, slot).is_none() { return true; }
-    q.push((port, slot as u64));
-    PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
+    // (a mount that vanished meanwhile has nothing to close)
+    v.queue_close(slot as u64, true, || slot_fast(port, slot).is_some());
     true
 }
 
-fn apply_pending_fd_closes(g: &mut MountsGuard) {
-    if PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) != 0 {
-        // take + counter reset under ONE guard: a push between them would be stranded
-        // (counter zeroed with an entry queued, slot kept allocated forever).
-        let pending = {
-            let mut q = PENDING_CLOSE_FD.lock();
-            let p = core::mem::take(&mut *q);
-            PENDING_CLOSE_FD_N.store(0, atomic::Ordering::Release);
-            p
-        };
-        for (port, slot) in pending {
-            for m in g.iter_mut() {
-                if let Some(ref mut ms) = m {
-                    if ms.port == port { ms.cache.run_bad = false; let _ = handle_close(ms, slot); }
-                }
-            }
-        }
-    }
-    if ORPHAN_HINT.load(atomic::Ordering::Acquire)
-        && g.iter().all(|m| m.as_ref().map_or(true, |ms| ms.orphans.is_empty())) {
-        ORPHAN_HINT.store(false, atomic::Ordering::Release);
-    }
-}
-
-/// drop_caches 1 and 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
-/// mount-table lock held. Returns `(dropped, kept)`.
+/// drop_caches 1 and 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, one
+/// volume after the other. Returns `(dropped, kept)`.
 fn drop_all_clean() -> (usize, usize) {
-    let mut mounts = lock_mounts();
     let (mut d, mut k) = (0, 0);
-    for ms in mounts.iter_mut().flatten() { let r = ms.cache.drop_clean(); d += r.0; k += r.1; }
+    for mut ms in each_vol() { let r = ms.cache.drop_clean(); d += r.0; k += r.1; }
     (d, k)
 }
 struct F2fsShrinker;
@@ -2435,138 +2224,6 @@ impl mm::shrink::Shrinker for F2fsShrinker {
 }
 static F2FS_SHRINKER: F2fsShrinker = F2fsShrinker;
 static F2FS_SHRINKER_REG: atomic::AtomicBool = atomic::AtomicBool::new(false);
-
-/// Take the mount-table lock (sleeping) and apply deferred closes.
-#[track_caller]
-fn lock_mounts() -> MountsGuard {
-    let loc = core::panic::Location::caller();
-    let mut g = MountsGuard::new(F2FS_MOUNTS.lock());
-    act_set(ACT_LOCKED, loc);
-    apply_pending_closes(&mut g);
-    apply_pending_fd_closes(&mut g);
-    g
-}
-
-// ── What the lock holder is doing (hung-task reports, lane loginhang) ─────────
-//
-// Written only by the F2FS_MOUNTS holder, read lock-free by the kernel's
-// hung-task detector, which must never take the lock it is reporting on.
-
-/// Generic: "holds the lock, entered at <file:line>".
-const ACT_LOCKED: u64 = 0x1_0000;
-/// A checkpoint: write-back of the dirty cache, then the commit block.
-const ACT_CHECKPOINT: u64 = 0x1_0001;
-
-static ACT_CODE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-static ACT_LOC: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
-static ACT_T0: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-static ACT_WB_TOTAL: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-static ACT_WB_DONE: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-
-fn act_set(code: u64, loc: &'static core::panic::Location<'static>) {
-    // Every lock acquisition runs this: no clock read for the plain "holds the
-    // lock" state (its age is the lock's own hold time, T0 == 0), and a store
-    // only when the value changes, so the lines stay shared between CPUs that
-    // take the lock in turn (create/unlink t4: monotonic_ns was 7% of the guest).
-    let l = loc as *const _ as usize;
-    if ACT_CODE.load(atomic::Ordering::Relaxed) != code { ACT_CODE.store(code, atomic::Ordering::Relaxed); }
-    if ACT_LOC.load(atomic::Ordering::Relaxed) != l { ACT_LOC.store(l, atomic::Ordering::Relaxed); }
-    if code == ACT_LOCKED {
-        if ACT_T0.load(atomic::Ordering::Relaxed) != 0 { ACT_T0.store(0, atomic::Ordering::Relaxed); }
-    } else {
-        ACT_T0.store(sched::monotonic_ns(), atomic::Ordering::Relaxed);
-    }
-    if ACT_WB_TOTAL.load(atomic::Ordering::Relaxed) != 0 { ACT_WB_TOTAL.store(0, atomic::Ordering::Relaxed); }
-    if ACT_WB_DONE.load(atomic::Ordering::Relaxed) != 0 { ACT_WB_DONE.store(0, atomic::Ordering::Relaxed); }
-}
-
-#[track_caller]
-fn act_code(code: u64) { act_set(code, core::panic::Location::caller()); }
-
-fn act_name(code: u64) -> &'static str {
-    match code {
-        ACT_LOCKED => "holding the lock",
-        ACT_CHECKPOINT => "checkpoint write-back",
-        VFS_OPEN => "open", VFS_READ => "read", VFS_WRITE => "write", VFS_CLOSE => "close",
-        VFS_STAT | VFS_LSTAT | VFS_FSTAT => "stat", VFS_GETDENTS64 => "getdents",
-        VFS_UNLINK => "unlink", VFS_MKDIR => "mkdir", VFS_MKNOD => "mknod", VFS_RMDIR => "rmdir",
-        VFS_RENAME => "rename", VFS_FTRUNCATE => "ftruncate", VFS_FSYNC => "fsync",
-        VFS_SYMLINK => "symlink", VFS_LINK => "link", VFS_READLINK => "readlink",
-        VFS_FALLOCATE => "fallocate", VFS_ACCESS => "access",
-        _ => "request",
-    }
-}
-
-/// The filesystem lock as the hung-task detector reports it.
-pub struct FsLockSnapshot {
-    /// Holder pid (0 = free).
-    pub owner_pid: u32,
-    /// How long the current holder has held it.
-    pub hold_ns: u64,
-    pub waiters: usize,
-    pub oldest_pid: u32,
-    pub oldest_wait_ns: u64,
-    /// e.g. "fsync (servers/f2fs/src/lib.rs:4123)".
-    pub activity: alloc::string::String,
-    pub op_age_ns: u64,
-    pub wb_total: u32,
-    pub wb_done: u32,
-}
-
-/// Lock-free snapshot of `F2FS_MOUNTS` (never takes it).
-pub fn lock_snapshot() -> FsLockSnapshot {
-    let (waiters, oldest_pid, oldest_wait_ns) = F2FS_MOUNTS.waiters();
-    let owner_pid = if F2FS_MOUNTS.is_locked() { F2FS_MOUNTS.owner_pid() } else { 0 };
-    let (_, hold_ns) = F2FS_MOUNTS.holder();
-    let code = ACT_CODE.load(atomic::Ordering::Relaxed);
-    let loc = ACT_LOC.load(atomic::Ordering::Relaxed);
-    let mut activity = alloc::string::String::from(act_name(code));
-    if code < ACT_LOCKED && code != 0 {
-        let _ = core::fmt::Write::write_fmt(&mut activity, format_args!(" (VFS tag {:#x})", code));
-    }
-    if loc != 0 {
-        let l = unsafe { &*(loc as *const core::panic::Location<'static>) };
-        let _ = core::fmt::Write::write_fmt(&mut activity, format_args!(" at {}:{}", l.file(), l.line()));
-    }
-    FsLockSnapshot {
-        owner_pid,
-        hold_ns: if owner_pid != 0 { hold_ns } else { 0 },
-        waiters, oldest_pid, oldest_wait_ns, activity,
-        op_age_ns: match ACT_T0.load(atomic::Ordering::Relaxed) { 0 => hold_ns, t0 => sched::monotonic_ns().saturating_sub(t0) },
-        wb_total: ACT_WB_TOTAL.load(atomic::Ordering::Relaxed),
-        wb_done: ACT_WB_DONE.load(atomic::Ordering::Relaxed),
-    }
-}
-
-fn apply_pending_closes(g: &mut MountsGuard) {
-    if PENDING_CLOSE.lock().is_empty() { return; }
-    let pending = core::mem::take(&mut *PENDING_CLOSE.lock());
-    for (port, file_id) in pending {
-        for slot in g.iter_mut() {
-            if let Some(ref mut ms) = slot {
-                if ms.port == port && (file_id as usize) < ms.open_files.len() {
-                    if ms.open_files[file_id as usize].parked {
-                        mag_bad();
-                        if let Some(ino) = mag_release(port, file_id as usize) { close_tail(ms, ino, true); }
-                    } else {
-                        ms.open_files[file_id as usize].in_use = false;
-                        slot_closed(port, file_id as usize);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// `(waits, total wait ns, max wait ns, max hold ns)` of the mount-table lock.
-pub fn mount_lock_stats() -> sched::iolock::IoLockStats {
-    F2FS_MOUNTS.stats()
-}
-
-/// Mount-table lock counters since the previous call (periodic summary).
-pub fn mount_lock_window() -> sched::iolock::IoLockWindow {
-    F2FS_MOUNTS.take_window()
-}
 
 // ── No device I/O under the lock (lane nostall, 2026-10-10) ───────────────────
 //
@@ -2951,16 +2608,16 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
     if !nostall_enabled() {
         // `f2fs.nostall=0`: metadata misses read with the lock held, as
         // before lane nostall (one run).
-        let mut mounts = lock_mounts();
-        let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
-        return Some(last_run(ms, &mut f));
+        return Some(last_run(&mut *lock_vol(port)?, &mut f));
     }
     let noio = sched::irqctx::can_sleep() && sched::current_pid() != 0;
     if !noio { note_atomic_request(); }
-    let mut mounts = lock_mounts();
-    if vfs_server::F2FS_DROP_CLEAN.swap(false, atomic::Ordering::Relaxed) {
-        for ms in mounts.iter_mut().flatten() { ms.cache.drop_clean(); }
+    if vfs_server::F2FS_DROP_CLEAN.load(atomic::Ordering::Relaxed) && vfs_server::F2FS_DROP_CLEAN.swap(false, atomic::Ordering::Relaxed) {
+        // (not here and now: this may be the I/O of a volume on a loop device, whose lock its caller has)
+        vol::drop_clean_soon();
     }
+    let mut g = lock_vol(port)?;
+    if g.drop_clean_due() { g.cache.drop_clean(); }
     let mut rounds = 0u32;
     let mut space_cps = 0u32;
     let mut pressure_cps = 0u32;
@@ -2969,7 +2626,7 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
     let mut gate: Option<DioGate> = None;
     let mut dio_refused = false;
     loop {
-        let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
+        let ms = &mut *g;
         ms.dio_ino = None;
         ms.dio_refused = dio_refused;
         if !noio || rounds >= NOIO_MAX_ROUNDS {
@@ -2997,9 +2654,9 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
                     ms.space_short = false;
                     drop(r);
                     let _ = probe_end(ms, &snap);
-                    drop(mounts);
+                    drop(g);
                     dio_refused = !dio_drain(port, ino);
-                    mounts = lock_mounts();
+                    g = lock_vol(port)?;
                     continue;
                 }
             }
@@ -3038,9 +2695,9 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
             ms.cache.cp_wanted = false;
             ms.space_short = false;
             pressure_cps += 1;
-            drop(mounts);
+            drop(g);
             let _ = checkpoint_unlocked(port, None, CpWhy::Pressure);
-            mounts = lock_mounts();
+            g = lock_vol(port)?;
             rounds += 1;
             continue;
         }
@@ -3049,9 +2706,9 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
             // (lane f2fsgc): commit those frees, then run the request again.
             ms.space_short = false;
             space_cps += 1;
-            drop(mounts);
+            drop(g);
             let _ = checkpoint_unlocked(port, None, CpWhy::Space);
-            mounts = lock_mounts();
+            g = lock_vol(port)?;
             rounds += 1;
             continue;
         }
@@ -3065,75 +2722,72 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
         extra.retain(|&b| ms.cache.find(b).is_none());
         let (ranges, k) = plan_fetch(&list);
         let mut gens = [0u32; MISS_BATCH * FETCH_MAX];
-        let mut g = 0;
+        let mut at = 0;
         for r in &ranges[..k] {
-            for j in 0..r.n { gens[g] = ms.cache.blk_gen(r.blk + j as u64); g += 1; }
+            for j in 0..r.n { gens[at] = ms.cache.blk_gen(r.blk + j as u64); at += 1; }
         }
         if k > 1 { NOIO_BATCHED.fetch_add(k as u32 - 1, atomic::Ordering::Relaxed); }
-        drop(mounts);
+        drop(g);
         let fetched = fetch_pass(dev, &ranges[..k]);
-        mounts = lock_mounts();
-        let mut ms = mounts.iter_mut().flatten().find(|m| m.port == port);
-        if let Some(ms) = ms.as_deref_mut() { ms.cache.bad_sum = NULL_BLK; }
-        let mut g = 0;
+        // (gone meanwhile: the claims on the blocks still have to be given back)
+        let mut now = lock_vol(port);
+        if let Some(ms) = now.as_deref_mut() { ms.cache.bad_sum = NULL_BLK; }
+        let mut at = 0;
         for (i, r) in ranges[..k].iter().enumerate() {
             if let Some((buf, claimed, ok)) = &fetched[i] {
                 if !*ok {
                     // Failed device read: install nothing; finish the request
                     // with the (failing) read under the lock so it gets EIO.
                     rounds = NOIO_MAX_ROUNDS;
-                } else if let Some(ms) = ms.as_deref_mut() {
+                } else if let Some(ms) = now.as_deref_mut() {
                     for j in 0..r.n {
-                        if !ms.cache.install_fetched(dev, r.blk + j as u64, &buf[j * BLOCK_SIZE..], gens[g + j]) {
+                        if !ms.cache.install_fetched(dev, r.blk + j as u64, &buf[j * BLOCK_SIZE..], gens[at + j]) {
                             NOIO_STALE.fetch_add(1, atomic::Ordering::Relaxed);
                         }
                     }
                 }
                 if *claimed { fetch_release(dev, r.blk); }
             }
-            g += r.n;
+            at += r.n;
         }
+        g = now?;
         // Everything else the doomed tree walk met uncached, 16 at a time.
         for chunk in extra.chunks(MISS_BATCH) {
             let mut l: MissList = ([(0, 0); MISS_BATCH], chunk.len());
             for (i, &b) in chunk.iter().enumerate() { l.0[i] = (b, 1); }
             let (rg, kk) = plan_fetch(&l);
-            let (m, ok) = fetch_install(port, mounts, dev, &rg[..kk]);
-            mounts = m;
+            let (m, ok) = fetch_install(port, g, dev, &rg[..kk]);
+            g = m?;
             if !ok { rounds = NOIO_MAX_ROUNDS; break; }
         }
         // An inode the request asked for has a wrong checksum: reading it again does not help. (A block of the
         // readahead window that nobody asked for does not count.)
-        if let Some(ms) = mounts.iter().flatten().find(|m| m.port == port) {
-            let b = ms.cache.bad_sum;
-            if b != NULL_BLK && (list.0[..list.1].iter().any(|m| m.0 == b) || extra.contains(&b)) { rounds = NOIO_MAX_ROUNDS; }
-        }
+        let b = g.cache.bad_sum;
+        if b != NULL_BLK && (list.0[..list.1].iter().any(|m| m.0 == b) || extra.contains(&b)) { rounds = NOIO_MAX_ROUNDS; }
         rounds += 1;
         vfs_server::F2FS_NOIO_ROUNDS.fetch_add(1, atomic::Ordering::Relaxed);
     }
 }
 
 /// Fetch `ranges` with the lock dropped and install them (the generation
-/// rule of `with_mount`); the guard back, and whether every read succeeded.
-fn fetch_install(port: u32, mut mounts: MountsGuard, dev: usize, ranges: &[FetchRange]) -> (MountsGuard, bool) {
+/// rule of `with_mount`); the guard back (None: the volume is gone), and whether every read succeeded.
+fn fetch_install(port: u32, ms: VolGuard, dev: usize, ranges: &[FetchRange]) -> (Option<VolGuard>, bool) {
     let mut gens = [0u32; MISS_BATCH * FETCH_MAX];
     let mut g = 0;
-    if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {
-        for r in ranges {
-            for j in 0..r.n { gens[g] = ms.cache.blk_gen(r.blk + j as u64); g += 1; }
-        }
+    for r in ranges {
+        for j in 0..r.n { gens[g] = ms.cache.blk_gen(r.blk + j as u64); g += 1; }
     }
     if ranges.len() > 1 { NOIO_BATCHED.fetch_add(ranges.len() as u32 - 1, atomic::Ordering::Relaxed); }
-    drop(mounts);
+    drop(ms);
     let fetched = fetch_pass(dev, ranges);
-    mounts = lock_mounts();
+    let mut now = lock_vol(port);
     let mut all_ok = true;
     let mut g = 0;
     for (i, r) in ranges.iter().enumerate() {
         if let Some((buf, claimed, ok)) = &fetched[i] {
             if !*ok {
                 all_ok = false;
-            } else if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {
+            } else if let Some(ms) = now.as_deref_mut() {
                 for j in 0..r.n {
                     if !ms.cache.install_fetched(dev, r.blk + j as u64, &buf[j * BLOCK_SIZE..], gens[g + j]) {
                         NOIO_STALE.fetch_add(1, atomic::Ordering::Relaxed);
@@ -3144,7 +2798,7 @@ fn fetch_install(port: u32, mut mounts: MountsGuard, dev: usize, ranges: &[Fetch
         }
         g += r.n;
     }
-    (mounts, all_ok)
+    (now, all_ok)
 }
 
 // ── File data generations (lock-free bulk reads) ──────────────────────────────
@@ -3251,8 +2905,7 @@ impl DioHold {
     }
     /// For blocks planned at generation `gen`: None = the plan may be stale (or no memory), plan again.
     fn renew(port: u32, ino: u32, gen: u32) -> Option<Self> {
-        let mounts = lock_mounts();
-        if !mounts.iter().flatten().any(|m| m.port == port) { return None; }
+        let _ms = lock_vol(port)?;
         if dio_gated(port, ino) || gen_slot(port, ino).load(atomic::Ordering::Acquire) != gen { return None; }
         Self::new(port, ino)
     }
@@ -3675,7 +3328,7 @@ const PC_ATIME_PERIOD_NS: u64 = 3_600_000_000_000;
 /// completed round only: a doomed round's inode block may be a scratch copy).
 fn pc_learn(port: u32, ino: u32, key: u64) -> Option<(bool, u64)> {
     with_mount(port, |ms| {
-        act_code(VFS_READ);
+        act_code(ms, VFS_READ);
         let addr = nat_lookup(ms, ino);
         if addr == 0 { return None; }
         let (mode, size) = {
@@ -3799,7 +3452,7 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
         let mut over = false; // past RLIMIT_FSIZE, not past what a file can hold
         let r = run_mutating(port, |ms| -> Result<(u64, usize), i32> {
             over = false;
-            act_code(VFS_WRITE);
+            act_code(ms, VFS_WRITE);
             ms.cred = vfs_server::cred_of(caller_pid);
             if ms.read_only { return Err(-30); } // EROFS
             if io_err(ms.dev) { return Err(-5); } // fail-stop: EIO
@@ -3886,10 +3539,7 @@ fn pcache_thread() -> ! {
 /// Background writeback of every mounted volume through fscore (errors land in the mapping/superblock errseqs).
 fn bg_flush_all(mapped: bool, max: usize) {
     if mm::pagecache::dirty_pages() == 0 { return; }
-    // Fixed array, no allocation; `F2FS_MOUNTS` has exactly `MAX_MOUNTS` slots, so no mount is left out.
-    let mut ports = [0u32; MAX_MOUNTS];
-    let mut n = 0usize;
-    for m in lock_mounts().iter().flatten() { ports[n] = m.port; n += 1; }
+    let (ports, n) = ports_of(|_| true);
     for &p in &ports[..n] {
         sched::kthread::cond_resched();
         fsimpl::flush_bg(p, mapped, max);
@@ -3918,20 +3568,14 @@ fn pc_sweep_orphans() {
 
 /// Forget the idle filemap error sequences of every mount (lane f2fsmap).
 fn sweep_maps_all() {
-    let mut ports = [0u32; MAX_MOUNTS];
-    let mut n = 0usize;
-    for m in lock_mounts().iter().flatten() { ports[n] = m.port; n += 1; }
+    let (ports, n) = ports_of(|_| true);
     for &p in &ports[..n] { fsimpl::sweep_maps(p); }
 }
 
 /// Reclaim orphans whose last holder was a mapping (lane f2fsfu): a munmap
 /// after the last close reaches no f2fs request, so nothing else frees them.
 fn reap_orphans() {
-    let mut ports = [0u32; MAX_MOUNTS];
-    let mut np = 0usize;
-    for m in lock_mounts().iter().flatten() {
-        if !m.orphans.is_empty() && !m.read_only { ports[np] = m.port; np += 1; }
-    }
+    let (ports, np) = ports_of(|m| !m.orphans.is_empty() && !m.read_only);
     for &port in &ports[..np] {
         // with_mount may run the closure again after an undo: it only reads
         // the list here, and drops the reclaimed ids in a second, I/O-free call.
@@ -3973,7 +3617,7 @@ fn reap_orphans() {
 /// the last close, which a read-only volume cannot do. Orphans nobody holds any more are reclaimed first. False on a
 /// read-only volume.
 pub fn has_held_orphans(port: u32) -> bool {
-    let any = || lock_mounts().iter().flatten().any(|m| m.port == port && !m.read_only && !m.orphans.is_empty());
+    let any = || lock_vol(port).is_some_and(|m| !m.read_only && !m.orphans.is_empty());
     if !any() { return false; }
     reap_orphans();
     any()
@@ -5442,7 +5086,7 @@ fn cp_pos(ms: &MountState) -> [u32; 6] {
 /// remount-ro, shutdown and contexts that may not sleep only.
 fn write_checkpoint(ms: &mut MountState, umount: bool) -> bool {
     if io_err(ms.dev) && !ms.read_only { return false; }
-    act_code(ACT_CHECKPOINT);
+    act_code(ms, ACT_CHECKPOINT);
     vfs_server::F2FS_CP_TOTAL.fetch_add(1, atomic::Ordering::Relaxed);
     let seq = cp_seq_begin(ms.port);
     // An unlocked checkpoint or a roll-forward fsync may still be writing:
@@ -5807,11 +5451,6 @@ fn cp_seq_done(port: u32, seq: u64) {
     if let Some(s) = cp_seq(port) { s.done.fetch_max(seq, atomic::Ordering::SeqCst); }
 }
 
-/// Block requests issued with F2FS_MOUNTS held since the previous call.
-pub fn locked_io_window() -> u32 {
-    LOCKED_IO_COUNT.swap(0, atomic::Ordering::Relaxed)
-}
-
 /// `(checkpoints, fsyncs, fsyncs served by a shared checkpoint, throttled
 /// writers, last fsync pid)` since the previous call.
 pub fn checkpoint_window() -> (u32, u32, u32, u32, u32) {
@@ -5884,9 +5523,8 @@ fn checkpoint_unlocked_ex(port: u32, need: Option<u64>, why: CpWhy, out: &mut Cp
         if !KSYNC_ONCE.swap(true, atomic::Ordering::Relaxed) {
             dbg_str("[KSYNC] f2fs: synchronous locked checkpoint for a caller that may not sleep\n");
         }
-        let mut mounts = lock_mounts();
-        if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {
-            if !flush_checkpoint(ms) { return Err(()); }
+        if let Some(mut ms) = lock_vol(port) {
+            if !flush_checkpoint(&mut ms) { return Err(()); }
         }
         return Ok(());
     }
@@ -5963,8 +5601,8 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
     vfs_server::F2FS_CP_TOTAL.fetch_add(1, atomic::Ordering::Relaxed);
     // Phase 1.
     let (mut job, seq) = {
-        let mut mounts = lock_mounts();
-        let ms = match mounts.iter_mut().flatten().find(|m| m.port == port) { Some(m) => m, None => return Ok(()) };
+        let Some(mut g) = lock_vol(port) else { return Ok(()) };
+        let ms = &mut *g;
         // A mount that went read-only after a failed write (io_err) still owes
         // the caller EIO: its dirty data never reached the medium.
         if ms.read_only { return if io_err(ms.dev) { Err(()) } else { Ok(()) }; }
@@ -5975,7 +5613,7 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
             cp_seq_done(port, seq);
             return Ok(());
         }
-        act_code(ACT_CHECKPOINT);
+        act_code(ms, ACT_CHECKPOINT);
         let job = match durable::cp_prepare(ms, false, false) {
             Ok(j) => j,
             Err(()) => {
@@ -6039,11 +5677,7 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
     if ok { cp_seq_done(port, seq); }
     // Phase 3: unpin; on a write error the blocks are dirty again (the next
     // checkpoint retries them; the commit block was not written).
-    let mut mounts = lock_mounts();
-    if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {
-        durable::cp_finish(ms, &job, &io);
-    }
-    drop(mounts);
+    if let Some(mut ms) = lock_vol(port) { durable::cp_finish(&mut ms, &job, &io); }
     // Lazy fsyncs that returned before this commit are owed another one.
     if !ok { lazy_owe(port, 1_000_000_000); }
     if ok { Ok(()) } else { Err(()) }
@@ -6420,10 +6054,10 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     let mut dead = false;
     // The checkpoint this call must see completed. No device I/O here.
     let need = {
-        let mounts = lock_mounts();
+        let ms = lock_vol(port);
         let next = next_cp_seq(port);
         let mut need = next;
-        if let Some(ms) = mounts.iter().flatten().find(|m| m.port == port) {
+        if let Some(ms) = ms.as_deref() {
             // Fail-stop: after an I/O-error drop an acked write may be gone; never report success.
             if io_err(ms.dev) && !ms.read_only { dead = true; }
             let fid = file_id as usize;
@@ -6599,11 +6233,10 @@ fn writeback_scan() {
     let mut due = [(0u32, CpWhy::Age); MAX_MOUNTS];
     let mut n = 0;
     {
-        let mounts = lock_mounts();
         let now = sched::monotonic_ns();
-        for ms in mounts.iter().flatten() {
+        for ms in each_vol() {
             let changed = ms.dirty_writes > 0 || ms.cache.ndirty > 0;
-            let pressure = ms.cache.ndirty >= ms.cache.soft_dirty() || durable::rf_high(ms);
+            let pressure = ms.cache.ndirty >= ms.cache.soft_dirty() || durable::rf_high(&ms);
             let since = if ms.dirty_writes > 0 { ms.first_dirty_ns } else { ms.last_cp_ns };
             let old = now.saturating_sub(since) >= CP_INTERVAL_NS;
             // `f2fs.fsync=lazy`: a commit promised to fsyncs that returned
@@ -7455,7 +7088,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
         // count per piece, after it pinned the piece's pages.
         let mut hold: Option<DioHold> = None;
         let plan = with_mount(port, |ms| {
-            act_code(VFS_READ);
+            act_code(ms, VFS_READ);
             runs.clear();
             let (ino, pos) = match resolve(ms) { Ok(r) => r, Err(e) => return Plan::Done(e) };
             let gen = gen_slot(port, ino).load(atomic::Ordering::Acquire);
@@ -7529,7 +7162,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
     // failing): read it through the block cache, still with the misses
     // fetched unlocked.
     with_mount(port, |ms| {
-        act_code(VFS_READ);
+        act_code(ms, VFS_READ);
         let (ino, pos) = match resolve(ms) { Ok(r) => r, Err(e) => return e };
         ms.cache.read_failed = false;
         let n = read_file_data(ms, ino, pos, dst, len);
@@ -9049,8 +8682,8 @@ fn count_before_rw(port: u32) -> Option<u64> {
     let mut c = ResvCount::default();
     loop {
         {
-            let mut mounts = lock_mounts();
-            let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
+            let mut g = lock_vol(port)?;
+            let ms = &mut *g;
             if !ms.read_only || !ms.resv_bad || ms.salvage { return None; }
             let until = sched::monotonic_ns().saturating_add(2_000_000);
             if count_reserved_step(ms, &mut c, until)? { return Some(c.total); }
@@ -9510,11 +9143,11 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_
     match (shared, r) { (Some(o), _) => o, (None, Some(p)) => MountRes::New(p), (None, None) => MountRes::Failed(-1) }
 }
 
-/// The mount-table half of mounting an already mounted device (call with the table locked): None when no instance serves
+/// The half of mounting an already mounted device that looks at it (call with the table locked): None when no instance serves
 /// `dev_idx`; otherwise the outcome. `share` None = not allowed (EBUSY); a read-only state that differs from the
 /// instance's is EBUSY; else the mount point `mp` becomes another mount of the instance.
-fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, fl: vfs_server::MountFlags, share: Option<&[u8]>) -> Option<MountRes> {
-    let ms = mounts.iter().flatten().find(|m| m.dev == dev_idx)?;
+fn shared_outcome(_t: &vol::TableGuard, dev_idx: usize, fl: vfs_server::MountFlags, share: Option<&[u8]>) -> Option<MountRes> {
+    let ms = lock_dev(dev_idx)?;
     // Its last mount is being torn down (`unmount_ex` left the lock to unregister): no new mount may join it.
     // A lazily detached instance (re-keyed under /.leandros-detached/) is fenced the same way: checked here, under the
     // lock, because `dev_detached` at the syscall level races `detach_rekey`.
@@ -9577,6 +9210,7 @@ impl Drop for Place {
         let _ = mag_teardown(self.idx);
         ro_overlay_clear(self.dev);
         port::close(self.port);
+        vol::free_place(self.idx);
     }
 }
 
@@ -9599,8 +9233,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Already mounted: share it (or refuse) before any further read of the volume.
     let _claim = loop {
         {
-            let mounts = lock_mounts();
-            if let Some(r) = shared_outcome(&mounts, dev_idx, vfs_server::MountFlags { rdonly: read_only, ..fl }, share) { *shared_out = Some(r); return None; }
+            let table = vol::TABLE.lock();
+            if let Some(r) = shared_outcome(&table, dev_idx, vfs_server::MountFlags { rdonly: read_only, ..fl }, share) { *shared_out = Some(r); return None; }
             if let Some(c) = Claim::new(dev_idx) { break c; }
         }
         // Another mount of the device runs: when it is through, this one shares its volume.
@@ -9936,14 +9570,14 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
 
     // A slot in the global mount table. The claim kept every other mount of the device out, so there is no instance of it.
     let mut place = {
-        let mounts = lock_mounts();
-        let idx = (0..MAX_MOUNTS).find(|&i| mounts[i].is_none() && CP_SEQ[i].port.load(atomic::Ordering::Acquire) == 0)?;
+        let table = vol::TABLE.lock();
+        let Some(idx) = vol::take_place(&table) else { *shared_out = Some(MountRes::Failed(-28)); return None; };
         // Nothing derived from the zeros of an earlier failed read is left either: the mark goes, and only what fails
-        // from here on counts.
+        // from here on counts. (A mount that ends meanwhile is in the table before its claim goes.)
         let others = MOUNTING.lock();
-        IO_ERR_DEVS.clear(dev_idx, mounts.iter().flatten().map(|m| m.dev).chain(others.iter().copied().filter(|&d| d != dev_idx && d != NO_DEV)));
+        IO_ERR_DEVS.clear(dev_idx, vol::devs().chain(others.iter().copied().filter(|&d| d != dev_idx && d != NO_DEV)));
         drop(others);
-        let Some(port) = port::create(owner_pid) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
+        let Some(port) = port::create(owner_pid) else { vol::free_place(idx); *shared_out = Some(MountRes::Failed(-12)); return None; };
         port::register_kernel_handler(port, f2fs_dispatch);
         let s = &CP_SEQ[idx];
         s.done.store(s.started.load(atomic::Ordering::SeqCst), atomic::Ordering::SeqCst);
@@ -9972,6 +9606,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).dev).write(dev_idx);
         core::ptr::addr_of_mut!((*p).igen).write((cp.ver as u32).wrapping_mul(0x9E37_79B1) & 0x00FF_FFFF);
         core::ptr::addr_of_mut!((*p).port).write(port);
+        core::ptr::addr_of_mut!((*p).vol).write(&vol::VOLS[place.idx]);
         core::ptr::addr_of_mut!((*p).mount_prefix).write(mount_point);
         core::ptr::addr_of_mut!((*p).rel_prefixed).write(core::sync::atomic::AtomicBool::new(false));
         core::ptr::addr_of_mut!((*p).sb).write(sb);
@@ -10143,7 +9778,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         ms.dur.ext_free = durable::count_ext_free(ms);
     }
 
-    lock_mounts()[place.idx] = Some(state);
+    vol::put_state(&vol::TABLE.lock(), place.idx, state);
     place.done = true;
     fsync_cfg_load();
     pc_configure();
@@ -10156,7 +9791,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs", vfs_server::MountFlags { rdonly: read_only, ..fl });
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
-    if let Some(ms) = lock_mounts().iter_mut().flatten().find(|m| m.port == port) { ms.mounting = false; }
+    if let Some(mut ms) = lock_vol(port) { ms.mounting = false; }
 
     Some(port)
 }
@@ -10224,16 +9859,7 @@ impl fscore::fast::FastFs for F2fsFast {
 /// Inode behind open-file slot `file_id` on the mount at `port`.
 pub fn inode_by_port(port: u32, file_id: u64) -> Option<u32> {
     let file_id = fsimpl::xl(port, file_id)?;
-    let mounts = lock_mounts();
-    for slot in mounts.iter() {
-        if let Some(ref ms) = slot {
-            if ms.port == port {
-                let idx = file_id as usize;
-                return of_ino(ms, idx).map(|x| x.0);
-            }
-        }
-    }
-    None
+    of_ino(&*lock_vol(port)?, file_id as usize).map(|x| x.0)
 }
 
 /// Positional read by inode, for the kernel's private file mappings: the
@@ -10259,30 +9885,27 @@ pub fn close_by_port(port: u32, file_id: u64) {
 fn close_slot_raw(port: u32, file_id: u64) {
     // A parked slot is closed lock-free through the magazine (this context may not sleep).
     if let Some(ino) = mag_release(port, file_id as usize) { mag_closed(port, ino); return; }
-    let mut mounts = if sched::irqctx::can_sleep() {
-        lock_mounts()
-    } else {
-        match F2FS_MOUNTS.try_lock() {
-            Some(g) => { let mut g = MountsGuard::new(g); apply_pending_closes(&mut g); apply_pending_fd_closes(&mut g); g }
-            None => { PENDING_CLOSE.lock().push((port, file_id)); return; }
-        }
-    };
-    for slot in mounts.iter_mut() {
-        if let Some(ref mut ms) = slot {
-            if ms.port == port {
-                let idx = file_id as usize;
-                if idx < ms.open_files.len() {
-                    if ms.open_files[idx].parked {
-                        mag_bad();
-                        if let Some(ino) = mag_release(port, idx) { close_tail(ms, ino, true); }
-                    } else {
-                        ms.open_files[idx].in_use = false;
-                        slot_closed(port, idx);
-                    }
-                }
+    let g = if sched::irqctx::can_sleep() { lock_vol(port) } else {
+        match vol::try_lock_vol(port) {
+            Ok(g) => g,
+            Err(()) => {
+                if let Some(v) = vol::vol_of(port) { v.queue_close(file_id, false, || vol::vol_of(port).is_some()); }
                 return;
             }
         }
+    };
+    if let Some(mut ms) = g { close_slot_in(&mut ms, file_id as usize); }
+}
+
+/// Close open-file slot `idx` of `ms`.
+fn close_slot_in(ms: &mut MountState, idx: usize) {
+    if idx >= ms.open_files.len() { return; }
+    if ms.open_files[idx].parked {
+        mag_bad();
+        if let Some(ino) = mag_release(ms.port, idx) { close_tail(ms, ino, true); }
+    } else {
+        ms.open_files[idx].in_use = false;
+        slot_closed(ms.port, idx);
     }
 }
 
@@ -10301,10 +9924,9 @@ pub struct SysfsMount {
     pub read_only: bool,
 }
 
-/// Snapshot of every mounted f2fs volume for `/sys/fs/f2fs` (process context: takes the mount table).
+/// Snapshot of every mounted f2fs volume for `/sys/fs/f2fs` (process context: takes the volumes' locks).
 pub fn sysfs_mounts() -> alloc::vec::Vec<SysfsMount> {
-    let mounts = lock_mounts();
-    mounts.iter().flatten().map(|m| {
+    each_vol().map(|m| {
         let p = virtio_blk::dev_path(m.dev);
         let bps = m.sb.blocks_per_seg.max(1) as u64;
         let used = (m.valid_blocks + bps - 1) / bps;
@@ -10325,12 +9947,12 @@ pub fn sysfs_mounts() -> alloc::vec::Vec<SysfsMount> {
 /// True when an F2FS volume is mounted on block device `dev_idx`.
 pub fn dev_mounted(dev_idx: usize) -> bool {
     // (in this order: a mount that ends meanwhile is in the table before its claim goes)
-    mounting(dev_idx) || lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
+    mounting(dev_idx) || lock_dev(dev_idx).is_some()
 }
 
 /// Is the volume on `port`, mounted at `prefix`, also shown at another mount point (`mount_shared`)?
 pub fn has_other_mounts(prefix: &str, port: u32) -> bool {
-    let dev = lock_mounts().iter().flatten().find(|m| m.port == port).map(|m| m.dev);
+    let dev = lock_vol(port).map(|m| m.dev);
     dev.is_some_and(|d| shown_elsewhere(prefix, d))
 }
 /// The same for the volume of block device `dev`.
@@ -10339,14 +9961,13 @@ fn shown_elsewhere(prefix: &str, dev: usize) -> bool { vfs_server::alias::any_f2
 /// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
 /// independent instances over one device, so the mount is refused (EBUSY).
 pub fn dev_detached(dev_idx: usize) -> bool {
-    lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx && m.mount_prefix.contains("/.leandros-detached/")))
+    lock_dev(dev_idx).is_some_and(|m| m.mount_prefix.contains("/.leandros-detached/"))
 }
 
 /// MNT_DETACH: re-key the volume on `port`, mounted at `prefix`, to a private hidden key (it stays mounted, fenced and fully live) so the
 /// path is free for a new mount. Returns the key (and the block device), which `unmount` takes at the final teardown.
 pub fn detach_rekey(prefix: &str, port: u32) -> Option<(&'static str, usize)> {
-    let mut g = lock_mounts();
-    let ms = g.iter_mut().flatten().find(|m| m.port == port && m.mount_prefix == prefix)?;
+    let mut ms = lock_vol(port).filter(|m| m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
     // attached to its mount point (the caller leaves the shared instance instead).
     if ms.unmounting || ms.mounting || shown_elsewhere(prefix, ms.dev) { return None; }
@@ -10367,18 +9988,18 @@ pub fn flush_all(port: u32) -> bool { fsimpl::flush_all(port) }
 pub fn unmount(mount_point: &str, port: u32) -> bool { unmount_ex(mount_point, port) == Some(0) }
 
 /// Another mount of the volume on `port`, mounted at `mount_point`, is still there (`mount_shared`), so the volume must outlive this one.
-/// Under the mount-table lock: the first of those takes over the instance (the registration moves to its mount point), so
+/// Under the volume's lock: the first of those takes over the instance (the registration moves to its mount point), so
 /// the last umount of any of them stops the volume. None = no other mount remains (the caller unmounts the volume
 /// as usual); Some(0) = this mount is gone, the volume lives on; Some(-16) = busy (the volume's root, a mount nested in it);
 /// Some(-12) = no memory to move the registration, this mount stays.
 pub fn leave_shared(mount_point: &str, port: u32) -> Option<isize> {
-    let mut mounts = lock_mounts();
-    let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.port == port && m.mount_prefix == mount_point))?;
-    let dev_idx = mounts[slot_idx].as_ref()?.dev;
+    let mut g = lock_vol(port).filter(|m| m.mount_prefix == mount_point)?;
+    let ms = &mut *g;
+    let dev_idx = ms.dev;
     let dev = virtio_blk::dev_path(dev_idx).as_bytes();
     let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes(), dev).into_iter().peekable();
     if others.peek().is_none() { return None; }
-    if mounts[slot_idx].as_ref().map_or(false, |m| m.mounting) { return Some(-16); }
+    if ms.mounting { return Some(-16); }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
         || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
@@ -10387,7 +10008,6 @@ pub fn leave_shared(mount_point: &str, port: u32) -> Option<isize> {
     }
     let mut nomem = false;
     for mp in others {
-        let ms = mounts[slot_idx].as_deref_mut()?;
         // The volume's flags become those of the mount that takes over.
         use vfs_server::mnt::{MNT_NODEV, MNT_NOEXEC, MNT_NOSUID, MNT_RDONLY};
         let moved = vfs_server::alias::promote(mount_point.as_bytes(), dev, &mp, |new, had, suid| {
@@ -10418,14 +10038,13 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
     // From then on the volume takes no sync(2), which waits for `_ends` instead.
     let _run = sched::ksync::MustFinish::new();
     let mut _ends = None;
-    let (mut mounts, early_sv) = loop {
+    let (g, early_sv) = loop {
         // Decided under the lock BEFORE it is left to unregister: a mount still showing the volume keeps it, and
         // `unmounting` makes every further mount of the device EBUSY until the teardown is done (re-registering the
         // Serve under F2FS_MOUNTS would deadlock against an open in flight, see `unregister_early`).
         let early_port = {
-            let mut g = lock_mounts();
-            match g.iter_mut().flatten().find(|m| m.port == port && m.mount_prefix == mount_point) {
-                Some(m) => {
+            match lock_vol(port).filter(|m| m.mount_prefix == mount_point) {
+                Some(mut m) => {
                     if m.mounting || shown_elsewhere(mount_point, m.dev) { return Some(-16); }
                     m.unmounting = true;
                     if _ends.is_none() { _ends = Some(fscore::detach::Finalizing::new(Some(m.dev))); }
@@ -10437,82 +10056,76 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
         // Wait for the FITRIM batch on its way; `unmounting` ends that FITRIM and lets no other start.
         let early_port = early_port.map(|(port, trim)| { drop(trim.lock()); port });
         let early_sv = early_port.and_then(fsimpl::unregister_early);
-        let g = lock_mounts();
-        let cur = g.iter().flatten().find(|m| m.port == port && m.mount_prefix == mount_point).map(|m| m.port);
-        if cur == early_port { break (g, early_sv); }
+        let g = lock_vol(port).filter(|m| m.mount_prefix == mount_point);
+        if g.as_ref().map(|m| m.port) == early_port { break (g, early_sv); }
         drop(g);
         if let Some(sv) = early_sv { sv.shutdown(); }
     };
-    if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.port == port && m.mount_prefix == mount_point)) {
-        // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
-        if mounts[slot_idx].as_ref().is_some_and(|m| shown_elsewhere(mount_point, m.dev)) {
-            let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
-            drop(mounts);
-            if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }
-            return Some(-16);
-        }
-        if let Some(mut ms) = mounts[slot_idx].take() {
-            fsimpl::detach(ms.port, early_sv);
-            vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
-            // Flush cache and checkpoint, marked as a clean unmount.
-            // Orphans still held by a mapping go first (lane f2fsfu).
-            if !ms.read_only {
-                reclaim_orphans_last(&mut ms);
-                orphan_rebuild(&ms);
-                // A failed checkpoint (I/O error) still tears down, like Linux; report it once.
-                if !write_checkpoint(&mut ms, true) { dbg_str("[F2FS] unmount: umount checkpoint failed\n"); }
-            }
-            if ms.cache.icsum.is_some() {
-                dbg_str("[F2FS] inode checksums at unmount: ok ");
-                dbg_dec(ICSUM_OK.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str(" bad ");
-                dbg_dec(ICSUM_BAD.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str("\n");
-            }
-            let (cpw, inpl) = cache_backstop_counts();
-            if cpw + inpl > 0 {
-                dbg_str("[F2FS] cache backstop: checkpoint-first ");
-                dbg_dec(cpw as usize);
-                dbg_str(", metadata in place ");
-                dbg_dec(inpl as usize);
-                dbg_str("\n");
-            }
-            CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
-            // The next volume at this index may be on a disk of another speed.
-            CP_SEQ[slot_idx].ewma_ns.store(0, atomic::Ordering::Relaxed);
-            CP_SEQ[slot_idx].warm.store(false, atomic::Ordering::Relaxed);
-            // The magazine and the per-index slot tables are reset for the next mount at this index (a close that
-            // resolved this mount earlier now finds the magazine owned by no one).
-            let busy = mag_teardown(slot_idx);
-            if MAG_CLAIMS.load(atomic::Ordering::Relaxed) + MAG_CONVERTS.load(atomic::Ordering::Relaxed) != 0 || MAG_BAD.load(atomic::Ordering::Relaxed) != 0 {
-                dbg_str("[F2FS] slotmag: claims "); dbg_dec(MAG_CLAIMS.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str(" converts "); dbg_dec(MAG_CONVERTS.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str(" refills "); dbg_dec(MAG_REFILLS.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str(" closes "); dbg_dec(MAG_CLOSES.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str(" busy-at-unmount "); dbg_dec(busy);
-                dbg_str(" bad "); dbg_dec(MAG_BAD.load(atomic::Ordering::Relaxed) as usize);
-                dbg_str("\n");
-            }
-            // Queued fast closes and deferred closes of this port die with the mount.
-            {
-                let mut q = PENDING_CLOSE_FD.lock();
-                q.retain(|e| e.0 != ms.port);
-                PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
-            }
-            PENDING_CLOSE.lock().retain(|e| e.0 != ms.port);
-            // The backend is detached with the mount: a mapping's later unpin would never reach
-            // us, so release its pins now.
-            MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
-            ro_overlay_clear(ms.dev);
-            trim::lost_keep(ms.dev, core::mem::take(&mut ms.trim_lost));
-            // Close IPC port (implicitly unregisters handler)
-            port::close(ms.port);
-            // Unregister from VFS
-            vfs_server::unregister_mount(mount_point, ms.port);
-            return Some(0);
-        }
+    let mut g = g?;
+    // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
+    if shown_elsewhere(mount_point, g.dev) {
+        g.unmounting = false;
+        drop(g);
+        if let Some(sv) = early_sv { fscore::serve::register(port, sv); }
+        return Some(-16);
     }
-    None
+    // `end` goes last: with it the volume's lock and its place.
+    let (mut ms, end) = g.end();
+    let slot_idx = end.idx();
+    fsimpl::detach(ms.port, early_sv);
+    vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
+    // Flush cache and checkpoint, marked as a clean unmount.
+    // Orphans still held by a mapping go first (lane f2fsfu).
+    if !ms.read_only {
+        reclaim_orphans_last(&mut ms);
+        orphan_rebuild(&ms);
+        // A failed checkpoint (I/O error) still tears down, like Linux; report it once.
+        if !write_checkpoint(&mut ms, true) { dbg_str("[F2FS] unmount: umount checkpoint failed\n"); }
+    }
+    if ms.cache.icsum.is_some() {
+        dbg_str("[F2FS] inode checksums at unmount: ok ");
+        dbg_dec(ICSUM_OK.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str(" bad ");
+        dbg_dec(ICSUM_BAD.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str("\n");
+    }
+    let (cpw, inpl) = cache_backstop_counts();
+    if cpw + inpl > 0 {
+        dbg_str("[F2FS] cache backstop: checkpoint-first ");
+        dbg_dec(cpw as usize);
+        dbg_str(", metadata in place ");
+        dbg_dec(inpl as usize);
+        dbg_str("\n");
+    }
+    CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+    // The next volume at this index may be on a disk of another speed.
+    CP_SEQ[slot_idx].ewma_ns.store(0, atomic::Ordering::Relaxed);
+    CP_SEQ[slot_idx].warm.store(false, atomic::Ordering::Relaxed);
+    // The magazine and the per-index slot tables are reset for the next mount at this index (a close that
+    // resolved this mount earlier now finds the magazine owned by no one).
+    let busy = mag_teardown(slot_idx);
+    if MAG_CLAIMS.load(atomic::Ordering::Relaxed) + MAG_CONVERTS.load(atomic::Ordering::Relaxed) != 0 || MAG_BAD.load(atomic::Ordering::Relaxed) != 0 {
+        dbg_str("[F2FS] slotmag: claims "); dbg_dec(MAG_CLAIMS.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str(" converts "); dbg_dec(MAG_CONVERTS.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str(" refills "); dbg_dec(MAG_REFILLS.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str(" closes "); dbg_dec(MAG_CLOSES.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str(" busy-at-unmount "); dbg_dec(busy);
+        dbg_str(" bad "); dbg_dec(MAG_BAD.load(atomic::Ordering::Relaxed) as usize);
+        dbg_str("\n");
+    }
+    // (queued closes die with the mount: `Ending`)
+    // The backend is detached with the mount: a mapping's later unpin would never reach
+    // us, so release its pins now.
+    MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
+    ro_overlay_clear(ms.dev);
+    trim::lost_keep(ms.dev, core::mem::take(&mut ms.trim_lost));
+    // Close IPC port (implicitly unregisters handler)
+    port::close(ms.port);
+    // Unregister from VFS
+    vfs_server::unregister_mount(mount_point, ms.port);
+    drop(ms);
+    drop(end);
+    Some(0)
 }
 
 
@@ -10539,9 +10152,9 @@ const RO_QUIET_MS: u32 = 10;
 /// From the moment `Serve` is told until it agrees with the volume again the caller must not be reaped (`must_finish`): nobody
 /// else would put it right. That part ends by itself: rounds of write-back, no new one after a fatal signal, and one checkpoint.
 pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
-    let was_ro = match lock_mounts().iter().flatten().find(|m| m.port == port) { Some(m) => m.read_only, None => return -22 };
+    let was_ro = match lock_vol(port) { Some(m) => m.read_only, None => return -22 };
     // A volume that is read-only already stays as it is, whoever has it open.
-    let done = || lock_mounts().iter().flatten().any(|m| m.port == port && m.read_only);
+    let done = || lock_vol(port).is_some_and(|m| m.read_only);
     let busy = || ro && !done() && busy.map_or(false, |b| b());
     if busy() { return -16; }
     // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
@@ -10554,7 +10167,7 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     let r = remount_locked(port, ro, &busy, counted);
     // Refused or failed: `Serve` follows what the volume is now.
     if r != 0 {
-        let now = lock_mounts().iter().flatten().find(|m| m.port == port).map(|m| m.read_only);
+        let now = lock_vol(port).map(|m| m.read_only);
         if let Some(now) = now { fsimpl::remounted(port, now); }
     }
     r
@@ -10562,11 +10175,11 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
 
 fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<u64>) -> isize {
     let mut tries = 0;
-    let mut mounts = loop {
+    let mut g = loop {
         if ro && !fsimpl::flush_all(port) { return -5; }
         if busy() { return -16; }
-        let g = lock_mounts();
-        if !ro || g.iter().flatten().any(|m| m.port == port && m.read_only) { break g; }
+        let Some(g) = lock_vol(port) else { return -22 };
+        if !ro || g.read_only { break g; }
         // Not one clean instant, which a busy writer has between two stores, but clean for a while: a store through a
         // mapping needs no lock of ours, so whoever stores all the time shows up here.
         let mut quiet = 0;
@@ -10578,74 +10191,67 @@ fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<
         if tries >= 16 { return -16; }
         if sched::signal::fatal_signal_pending() { return -4; }
     };
-    let mut found = false;
+    let ms = &mut *g;
     let mut rc: isize = 0;
-    for slot in mounts.iter_mut() {
-        if let Some(ref mut ms) = slot {
-            if ms.port == port {
-                // lxchain: a remount ro->rw commits nothing; the newest CP is
-                // this umount CP, so `settle` never opened a chain era (B).
-                if ro && !ms.read_only {
-                    if write_checkpoint(ms, true) {
-                        ms.set_ro(true);
-                    } else {
-                        ms.cp.flags &= !CP_UMOUNT_FLAG;
-                        dbg_str("[F2FS] remount ro: checkpoint failed, the mount stays read-write and is not clean\n");
-                        // Fail-stop device: read-only is all that is left.
-                        if io_err(ms.dev) { ms.set_ro(true); }
-                        rc = -5;
-                    }
-                } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
-                    // Linux-made volume: stays read-only (design f2fslxrw).
-                } else if !ro && ms.read_only && (ms.salvage || io_err(ms.dev)) {
-                    dbg_str("[F2FS] remount rw refused: a block could not be read, or the volume needs a new mount to be writable (see the mount's messages)\n");
-                    rc = -30;
-                } else if !ro && ms.read_only {
-                    ms.set_ro(false);
-                    // Before the reap: `free_block` refunds the reaped reservations.
-                    if ms.resv_bad { resv_counted(ms, counted); }
-                    // Lane f2fsorph3: the committed orphan list a read-only
-                    // mount could not reap. Reap it now, then commit, exactly
-                    // as a read-write mount does.
-                    let list = core::mem::take(&mut ms.ro_orphans);
-                    let reaped = reap_persisted_orphans(ms, &list);
-                    if reaped > 0 {
-                        dbg_str("[F2FS] orphan inodes reaped at remount: ");
-                        dbg_dec(reaped);
-                        dbg_str("\n");
-                    }
-                    // The count is maintained across the read-only mount (seeded and adjusted
-                    // exactly as at a read-write mount) and `free_block` refunds the reaped
-                    // reservations: no NAT walk unless that count underflowed or the mount would have counted (above), only the
-                    // f2fs.reservecheck=1 cross-check.
-                    if !ms.resv_bad && reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
-                        let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
-                        dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
-                        dbg_dec(ms.reserved_blocks as usize);
-                        dbg_str(" ");
-                        dbg_dec(walked as usize);
-                        dbg_str("\n");
-                    }
-                    if !list.is_empty() { write_checkpoint(ms, false); }
-                    if io_err(ms.dev) {
-                        // A block was lost meanwhile: nothing can be written, so it is not a read-write mount.
-                        ms.set_ro(true);
-                        rc = -30;
-                    }
-                }
-                found = true;
-                break;
-            }
+    // lxchain: a remount ro->rw commits nothing; the newest CP is
+    // this umount CP, so `settle` never opened a chain era (B).
+    if ro && !ms.read_only {
+        if write_checkpoint(ms, true) {
+            ms.set_ro(true);
+        } else {
+            ms.cp.flags &= !CP_UMOUNT_FLAG;
+            dbg_str("[F2FS] remount ro: checkpoint failed, the mount stays read-write and is not clean\n");
+            // Fail-stop device: read-only is all that is left.
+            if io_err(ms.dev) { ms.set_ro(true); }
+            rc = -5;
+        }
+    } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
+        // Linux-made volume: stays read-only (design f2fslxrw).
+    } else if !ro && ms.read_only && (ms.salvage || io_err(ms.dev)) {
+        dbg_str("[F2FS] remount rw refused: a block could not be read, or the volume needs a new mount to be writable (see the mount's messages)\n");
+        rc = -30;
+    } else if !ro && ms.read_only {
+        ms.set_ro(false);
+        // Before the reap: `free_block` refunds the reaped reservations.
+        if ms.resv_bad { resv_counted(ms, counted); }
+        // Lane f2fsorph3: the committed orphan list a read-only
+        // mount could not reap. Reap it now, then commit, exactly
+        // as a read-write mount does.
+        let list = core::mem::take(&mut ms.ro_orphans);
+        let reaped = reap_persisted_orphans(ms, &list);
+        if reaped > 0 {
+            dbg_str("[F2FS] orphan inodes reaped at remount: ");
+            dbg_dec(reaped);
+            dbg_str("\n");
+        }
+        // The count is maintained across the read-only mount (seeded and adjusted
+        // exactly as at a read-write mount) and `free_block` refunds the reaped
+        // reservations: no NAT walk unless that count underflowed or the mount would have counted (above), only the
+        // f2fs.reservecheck=1 cross-check.
+        if !ms.resv_bad && reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+            let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
+            dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
+            dbg_dec(ms.reserved_blocks as usize);
+            dbg_str(" ");
+            dbg_dec(walked as usize);
+            dbg_str("\n");
+        }
+        if !list.is_empty() { write_checkpoint(ms, false); }
+        if io_err(ms.dev) {
+            // A block was lost meanwhile: nothing can be written, so it is not a read-write mount.
+            ms.set_ro(true);
+            rc = -30;
         }
     }
-    drop(mounts);
-    // The VFS mount table's copy, for /proc/mounts and statfs.
-    if found && rc == 0 {
+    // The copy of the VFS mount table and those of the volume's other mounts, for /proc/mounts and statfs. Before the lock goes:
+    // an umount of the mount the volume is registered at gives it to another one (`leave_shared`), with the state it has then.
+    if rc == 0 {
         vfs_server::set_mount_rdonly_by_port(port, ro);
         if let Some(e) = vfs_server::mounts().find(|e| e.port == port) { vfs_server::alias::set_f2fs_rdonly(e.prefix.as_bytes(), e.device.as_bytes(), ro); }
-        fsimpl::remounted(port, ro);
     }
-    if found { rc } else { -22 }
+    drop(g);
+    if rc == 0 { fsimpl::remounted(port, ro); }
+    rc
 }
 
 /// The filesystem half of `kernel_power_off`/`kernel_restart`: commit every
@@ -10659,30 +10265,25 @@ pub fn shutdown_on(dev: Option<usize>) -> usize {
     let on = |m: &MountState| !m.read_only && dev.map_or(true, |d| m.dev == d);
     // Pages stored through shared mappings reach the volume first.
     if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
-        let mut ports = [0u32; MAX_MOUNTS];
-        let mut n = 0usize;
-        for m in lock_mounts().iter().flatten() { if on(m) { ports[n] = m.port; n += 1; } }
+        let (ports, n) = ports_of(on);
         for &p in &ports[..n] {
             // No page becomes writable any more: a store after the write-back is a SIGBUS.
             fsimpl::remounted(p, true);
             if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
         }
     }
-    let mut mounts = lock_mounts();
     let mut n = 0;
-    for slot in mounts.iter_mut() {
-        if let Some(ref mut ms) = slot {
-            if on(ms) {
-                reclaim_orphans_last(ms);
-                orphan_rebuild(ms);
-                // A failed commit writes no clean-unmount mark: say so, and do not count the volume as committed.
-                if write_checkpoint(ms, true) { n += 1; } else {
-                    ms.cp.flags &= !CP_UMOUNT_FLAG;
-                    dbg_str("[F2FS] shutdown: umount checkpoint FAILED, the volume is not marked clean\n");
-                }
-                ms.set_ro(true);
-            }
+    for mut g in each_vol() {
+        let ms = &mut *g;
+        if !on(ms) { continue; }
+        reclaim_orphans_last(ms);
+        orphan_rebuild(ms);
+        // A failed commit writes no clean-unmount mark: say so, and do not count the volume as committed.
+        if write_checkpoint(ms, true) { n += 1; } else {
+            ms.cp.flags &= !CP_UMOUNT_FLAG;
+            dbg_str("[F2FS] shutdown: umount checkpoint FAILED, the volume is not marked clean\n");
         }
+        ms.set_ro(true);
     }
     n
 }

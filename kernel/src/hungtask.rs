@@ -93,10 +93,6 @@ fn check(last_report: &mut u64) {
             describe_pid(&mut s, fs.owner_pid);
             let (os, od) = secs(fs.op_age_ns);
             let _ = write!(s, "; doing: {}", fs.activity);
-            if fs.wb_total != 0 {
-                let _ = write!(s, " ({} of {} blocks written, {} remaining)",
-                               fs.wb_done, fs.wb_total, fs.wb_total.saturating_sub(fs.wb_done));
-            }
             let _ = write!(s, " for {}.{} s\n", os, od);
         } else {
             s.push_str("[HUNG] F2FS_MOUNTS is free now\n");
