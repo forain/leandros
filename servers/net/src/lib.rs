@@ -1884,16 +1884,14 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool, reset: bool) 
         let Some(ref mut s) = *stack else { continue };
         if !s.socket_set.contains(h) { continue; }
         if reset && sock_type == SOCK_STREAM as u8 && matches!(state, SockState::InetConnected { .. }) {
-            let sk = s.socket_set.get_mut::<tcp::Socket>(h);
+            let sk = s.socket_set.get::<tcp::Socket>(h);
             // The states in which Linux sends a reset (tcp_need_reset), and
             // CLOSING and LAST-ACK, where our FIN may still be waiting for the
             // daemon: the peer has to hear of the end. (In TIME_WAIT the
             // connection has already ended, and its port stays parked.)
             if matches!(sk.state(), tcp::State::Established | tcp::State::CloseWait | tcp::State::SynReceived
                 | tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing | tcp::State::LastAck) {
-                sk.abort();
-                // The socket stays until the RST is out (`reap_orphans`).
-                s.orphans.push((h, sched::ticks() + RESET_TICKS));
+                s.reset_socket(h);
                 continue;
             }
         }
@@ -2955,10 +2953,12 @@ pub struct NetStack {
     /// at every poll instead.
     pub loopback_dev: Option<syngate::LoopDev>,
     /// TCP sockets whose fd is closed but whose connection is still shutting
-    /// down (FIN or RST not yet out, or not yet acknowledged), each with the
+    /// down (FIN not yet out, or not yet acknowledged), each with the
     /// tick after which it is dropped regardless. `reap_orphans` removes
     /// them once smoltcp reaches Closed or TimeWait.
     pub orphans: alloc::vec::Vec<(SocketHandle, u64)>,
+    /// Aborted TCP sockets without an owner whose RST has not left yet.
+    resets: resetq::ResetQ,
     /// Sockets freed by their owner while pinned by a ring reservation:
     /// aborted and kept until the pin drops (see `sockfree`).
     pub pinned_dead: alloc::vec::Vec<SocketHandle>,
@@ -3070,6 +3070,14 @@ impl NetStack {
     pub fn remove_socket(&mut self, h: SocketHandle) {
         if self.lo_tap.note_close(h) && self.loopback_dev.is_some() { lotap::obs_sub(); }
         sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
+    }
+
+    /// End the connection of a TCP socket that nobody owns any more with a
+    /// reset. The socket goes at once when there is none to send, else after it.
+    fn reset_socket(&mut self, h: SocketHandle) {
+        let sends = self.socket_set.try_get_mut::<tcp::Socket>(h).is_some_and(resetq::abort);
+        let gone = if sends { self.resets.push(h, sched::ticks()) } else { Some(h) };
+        if let Some(g) = gone { self.remove_socket(g); }
     }
 }
 
@@ -3229,9 +3237,6 @@ fn inet_key(sid: Sid, handle: SocketHandle) -> u64 {
 /// How long a closed TCP connection may take to finish its shutdown before
 /// its socket is dropped anyway (ticks are 10 ms).
 const ORPHAN_TICKS: u64 = 60 * 100;
-/// The same for a connection that ends with a reset: it goes out at once unless
-/// the card's queue is full or the neighbour is unknown.
-const RESET_TICKS: u64 = 3 * 100;
 
 /// Release the smoltcp socket behind a closed fd. A TCP connection ends the
 /// way close(2) ends it on Linux: a FIN after whatever was still queued to
@@ -3243,7 +3248,7 @@ const RESET_TICKS: u64 = 3 * 100;
 /// Every other socket kind is removed at once.
 fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
     use smoltcp::socket::AnySocket;
-    let mut orphan = false;
+    let (mut orphan, mut reset) = (false, false);
     if let Some(sock) = s.socket_set.socket_mut(handle) {
         // A UDP socket closed right after a send: on Linux the datagram is
         // on its way by then; here it still waits in smoltcp for the
@@ -3263,7 +3268,7 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
         if let Some(t) = tcp::Socket::downcast_mut(sock) {
             match t.state() {
                 tcp::State::Established | tcp::State::CloseWait | tcp::State::SynReceived => {
-                    if t.recv_queue() > 0 { t.abort(); } else { t.close(); }
+                    if t.recv_queue() > 0 { reset = true; } else { t.close(); }
                     orphan = true;
                 }
                 // shutdown(SHUT_WR) already sent the FIN; let it finish.
@@ -3273,7 +3278,9 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
             }
         }
     }
-    if orphan {
+    if reset {
+        s.reset_socket(handle);
+    } else if orphan {
         s.orphans.push((handle, sched::ticks() + ORPHAN_TICKS));
     } else {
         s.icmp_peeked.remove(&handle);
@@ -3383,35 +3390,32 @@ fn icmp_readable(s: &mut NetStack, h: SocketHandle) -> bool {
 }
 
 /// Drop the orphaned TCP sockets whose shutdown has finished (or timed out),
-/// and the closed UDP sockets whose last datagrams left. Runs after each
-/// daemon poll, which sends an abort's RST; when it could not (queue full,
-/// neighbour not resolved yet) the socket stays for the next one.
+/// those whose reset has left, and the closed UDP sockets whose last datagrams
+/// left. Runs after each daemon poll.
 fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
     sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
-    if s.orphans.is_empty() { return; }
     let now = sched::ticks();
+    while let Some(h) = s.resets.next_done(&s.socket_set, now) { s.remove_socket(h); }
+    if s.orphans.is_empty() { return; }
+    // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
+    // is answered with an RST, as on Linux: the writer must not stay parked on
+    // a peer that will never read.
+    let mut i = 0;
+    while i < s.orphans.len() {
+        let h = s.orphans[i].0;
+        let unread = s.socket_set.try_get::<tcp::Socket>(h).is_some_and(|t|
+            matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0);
+        if unread { s.orphans.swap_remove(i); s.reset_socket(h); } else { i += 1; }
+    }
     let set = &mut s.socket_set;
     let dead = &mut s.pinned_dead;
     let tap = &mut s.lo_tap;
     let is_lo = s.loopback_dev.is_some();
     s.orphans.retain(|&(h, deadline)| {
-        // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
-        // is answered with an RST, as on Linux: the writer must not stay
-        // parked on a peer that will never read. The next pass reaps it, after
-        // the daemon sent the RST.
-        if let Some((_, sk)) = set.iter_mut().find(|(hh, _)| *hh == h) {
-            if let Some(t) = tcp::Socket::downcast_mut(sk) {
-                if matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0 {
-                    t.abort();
-                    return true;
-                }
-            }
-        }
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
-                // A closed one that still knows its peer has an RST to send.
-                Some(t) => t.state() == tcp::State::TimeWait || t.state() == tcp::State::Closed && t.remote_endpoint().is_none(),
+                Some(t) => matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait),
                 None => if let Some(u) = udp::Socket::downcast(sk) { !u.send_pending() }
                     else if let Some(i) = icmp::Socket::downcast(sk) { !i.send_pending() }
                     else if let Some(r) = raw::Socket::downcast(sk) { !r.send_pending() }
@@ -3850,6 +3854,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
 
 mod listen;
 mod sockfree;
+mod resetq;
 mod unixdg;
 mod rxcheck;
 pub mod rxpolicy;
@@ -3926,6 +3931,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
         dhcp_handle: Some(dhcp_handle),
         loopback_dev: None,
         orphans: alloc::vec::Vec::new(),
+        resets: resetq::ResetQ::new(),
         pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
@@ -3993,6 +3999,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         dhcp_handle: None,
         loopback_dev: Some(device),
         orphans: alloc::vec::Vec::new(),
+        resets: resetq::ResetQ::new(),
         pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
@@ -5383,8 +5390,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             let drop_conn = |sid: Sid, h: SocketHandle| {
                 let mut stack = stack_for(sid);
                 if let Some(ref mut s) = *stack {
-                    s.socket_set.get_mut::<tcp::Socket>(h).abort();
-                    s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+                    s.reset_socket(h);
                 }
             };
 
@@ -5818,17 +5824,9 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
             {
                 let mut stack = stack_for(sid);
                 if let Some(s) = stack.as_mut() {
-                    let t = s.socket_set.get_mut::<tcp::Socket>(socket_handle);
-                    local = t.local_endpoint();
-                    if matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                        s.icmp_peeked.remove(&socket_handle);
-                        s.remove_socket(socket_handle);
-                    } else {
-                        // The RST leaves on the daemon's next pass; the
-                        // orphan is reaped after it (`reap_orphans`).
-                        t.abort();
-                        s.orphans.push((socket_handle, sched::ticks() + ORPHAN_TICKS));
-                    }
+                    local = s.socket_set.get::<tcp::Socket>(socket_handle).local_endpoint();
+                    s.icmp_peeked.remove(&socket_handle);
+                    s.reset_socket(socket_handle);
                 }
             }
             let addr = local.map(|l| l.addr).filter(|_| lock & BIND_ADDR_LOCK != 0)

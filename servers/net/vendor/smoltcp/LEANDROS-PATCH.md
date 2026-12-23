@@ -391,3 +391,9 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
   It replaces `icmp_errno`. `abort()` sets none.
 - `fin_received()`: the peer's FIN has arrived.
 - Test: `socket/tcp.rs`, `test_rst_error`.
+
+## tcp::Socket: abort without the buffers (2026-12-23)
+
+- `abort_and_free()`: like `abort()`, and frees both buffers at once, for a
+  socket without an owner that only waits for its RST to be sent.
+- Test: `servers/net/host-tests/src/resetq_tests.rs`.

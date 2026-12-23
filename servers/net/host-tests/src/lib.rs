@@ -28,6 +28,9 @@ pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
+#[path = "../../src/resetq.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod resetq;
 #[path = "../../src/msgvec.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod msgvec;
@@ -52,6 +55,8 @@ mod latestack_tests;
 mod dhcp6time_tests;
 #[cfg(test)]
 mod sockpin_tests;
+#[cfg(test)]
+mod resetq_tests;
 #[cfg(test)]
 mod lotap_tests;
 #[cfg(test)]

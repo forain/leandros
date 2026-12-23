@@ -1542,6 +1542,23 @@ impl<'a> Socket<'a> {
         self.set_state(State::Closed);
     }
 
+    /// LEANDROS: `abort` for a socket that nobody reads or writes any more: its
+    /// buffers are freed now, not when the RST has been sent. While a reservation
+    /// points into them (`pins`), and with loans, they stay.
+    pub fn abort_and_free(&mut self) {
+        self.abort();
+        // A retransmission due now would send the RST with an old sequence number.
+        self.timer = Timer::new();
+        if self.pins != 0 || cfg!(feature = "tcp-loan") { return; }
+        // The RST acknowledges what had arrived.
+        self.remote_seq_no += self.rx_buffer.len();
+        self.assembler = Assembler::new();
+        let (rx, tx): (&'static mut [u8], &'static mut [u8]) = (&mut [], &mut []);
+        self.rx_buffer = SocketBuffer::new(rx);
+        self.tx_buffer = SocketBuffer::new(tx);
+        self.buf_gen = self.buf_gen.wrapping_add(1);
+    }
+
     /// Return whether the socket is passively listening for incoming connections.
     ///
     /// In terms of the TCP state machine, the socket must be in the `LISTEN` state.

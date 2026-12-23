@@ -28,6 +28,7 @@ mod nr {
     pub const MMAP: i64 = 9;
     pub const CLOSE: i64 = 3;
     pub const PIPE2: i64 = 293;
+    pub const SYSINFO: i64 = 99;
     pub const MADVISE: i64 = 28;
     pub const SOCKET: i64 = 41;
     pub const SETSOCKOPT: i64 = 54;
@@ -53,6 +54,7 @@ mod nr {
     pub const MMAP: i64 = 222;
     pub const CLOSE: i64 = 57;
     pub const PIPE2: i64 = 59;
+    pub const SYSINFO: i64 = 179;
     pub const MADVISE: i64 = 233;
     pub const SOCKET: i64 = 198;
     pub const SETSOCKOPT: i64 = 208;
@@ -340,6 +342,48 @@ unsafe fn linger() {
     sc(nr::CLOSE, l, 0, 0, 0, 0);
 }
 
+/// A thousand connections that end early, one after the other, leave no memory
+/// behind: an attempt that is called off, and an established one that is reset.
+unsafe fn many_ends() {
+    let free = || -> i64 {
+        let mut s = [0u64; 16];
+        sc(nr::SYSINFO, s.as_mut_ptr() as i64, 0, 0, 0, 0);
+        (s[5] >> 20) as i64
+    };
+    let none = [0u8; 16]; // AF_UNSPEC
+    let mut a = [0u8; 16];
+    a[0] = 2; a[4] = 127; a[7] = 1;
+    let mut n = 16i32;
+    let l = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let ap = a.as_mut_ptr() as i64;
+    check(b"many_ends_listen\0", sc(nr::BIND, l, ap, 16, 0, 0) | sc(nr::LISTEN, l, 8, 0, 0, 0) | sc(nr::GETSOCKNAME, l, ap, &mut n as *mut i32 as i64, 0, 0), 0);
+    // 192.0.2.1 (documentation): nobody answers, or there is no route.
+    let mut far = [0u8; 16];
+    far[..8].copy_from_slice(&[2, 0, 0, 9, 192, 0, 2, 1]);
+    for (name, called_off) in [(&b"many_attempts\0"[..], true), (&b"many_resets\0"[..], false)] {
+        let before = free();
+        let mut bad = 0;
+        for _ in 0..1000 {
+            let c = sc(nr::SOCKET, AF_INET, SOCK_STREAM | if called_off { 0o4000 } else { 0 }, 0, 0, 0);
+            if called_off {
+                sc(nr::CONNECT, c, far.as_ptr() as i64, 16, 0, 0);
+                if sc(nr::CONNECT, c, none.as_ptr() as i64, 16, 0, 0) != 0 { bad += 1; }
+            } else {
+                if sc(nr::CONNECT, c, ap, 16, 0, 0) != 0 { bad += 1; }
+                let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+                if sc(nr::CONNECT, c, none.as_ptr() as i64, 16, 0, 0) != 0 { bad += 1; }
+                sc(nr::CLOSE, s, 0, 0, 0, 0);
+            }
+            sc(nr::CLOSE, c, 0, 0, 0, 0);
+        }
+        let used = before - free();
+        printf(b"  MB in use after a thousand: %lld\n\0".as_ptr(), used);
+        check(name, bad, 0);
+        check(name, (used > 64) as i64, 0);
+    }
+    sc(nr::CLOSE, l, 0, 0, 0, 0);
+}
+
 /// A connection that the peer resets: what had arrived is read first, then the
 /// error is reported once, by whichever of read, send and SO_ERROR asks first.
 unsafe fn resets() {
@@ -448,6 +492,7 @@ unsafe fn priorities() {
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     sockets();
     linger();
+    many_ends();
     resets();
     madvise();
     prctl();
