@@ -862,9 +862,23 @@ impl InodeOps for MemFs {
         if name.is_empty() { return Err(EINVAL); }
         if name.len() > 255 { return Err(ERANGE); }
         if v.len() > 65536 { return Err(E2BIG); }
+        // An access ACL and the mode are one thing: the mode shows its owner, mask and other entries, and an ACL that says no more
+        // than a mode is not stored. A set ACL replaces the old one, whatever the flags say (Linux `simple_set_acl`).
+        let access = ns == XattrNs::System && name == b"posix_acl_access";
+        let acl = if access || (ns == XattrNs::System && name == b"posix_acl_default") { Some(xattr::acl_validate(v).map_err(|_| EINVAL)?) } else { None };
+        let flags = if acl.is_some() { 0 } else { flags };
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         let key = (ns_idx(ns), name.to_vec());
+        let bits = acl.as_ref().filter(|_| access).map(|a| xattr::acl_mode_bits(a) as u32 & 0o777);
+        if let (Some(bits), Some(a)) = (bits, &acl) {
+            if xattr::acl_is_trivial(a) {
+                n.attr.mode = (n.attr.mode & !0o777) | bits;
+                n.attr.ctime_ns = now();
+                if let Some(o) = n.xattrs.remove(&key) { s.icharge(ino.0, -((XATTR_COST + (o.len() + key.1.len()) as u64) as i64)); }
+                return Ok(());
+            }
+        }
         let old = n.xattrs.get(&key).map(|o| o.len() + key.1.len());
         if flags & 1 != 0 && old.is_some() { return Err(EEXIST); }
         if flags & 2 != 0 && old.is_none() { return Err(ENODATA); }
@@ -879,6 +893,7 @@ impl InodeOps for MemFs {
         let n = s.nodes.get_mut(&ino.0).unwrap();
         n.ubytes = ub;
         n.xattrs.insert(key, v.to_vec());
+        if let Some(bits) = bits { n.attr.mode = (n.attr.mode & !0o777) | bits; }
         n.attr.ctime_ns = now();
         s.icharge(ino.0, new_cost as i64 - old_cost as i64);
         Ok(())

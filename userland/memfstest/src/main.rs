@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const SETGROUPS: usize = 159; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const SETGROUPS: usize = 116; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
 }
 use nr::*;
 
@@ -304,6 +304,50 @@ unsafe fn xattrs() {
     let a = setx(p, b"user.b1\0", &big, 0); let b = setx(p, b"user.b2\0", &big, 0); let c = setx(p, b"user.b3\0", &big, 0);
     verdict(b"xattr_user_budget_enospc", a == 0 && b == 0 && c == ENOSPC);
     unlinkp(p);
+}
+
+/// The access ACL and the mode are one thing on tmpfs, in both directions, as on Linux.
+unsafe fn acl_mode() {
+    const F: &[u8] = b"/tmp/memfsmnt/am\0";
+    const ACL: &[u8] = b"system.posix_acl_access\0";
+    let mk = |e: &[(u16, u16, u32)], a: &mut [u8; 64]| -> usize {
+        a[..4].copy_from_slice(&2u32.to_le_bytes());
+        for (i, e) in e.iter().enumerate() {
+            let o = 4 + i * 8;
+            a[o..o + 2].copy_from_slice(&e.0.to_le_bytes()); a[o + 2..o + 4].copy_from_slice(&e.1.to_le_bytes()); a[o + 4..o + 8].copy_from_slice(&e.2.to_le_bytes());
+        }
+        4 + e.len() * 8
+    };
+    let mode = || stat(F).map_or(0, |s| s.0 & 0o7777);
+    closef(openp(F, O_CREAT | O_RDWR, 0o600));
+    syscall4(FCHMODAT, AT_FDCWD, F.as_ptr() as usize, 0o4666, 0);
+    let (mut a, mut v) = ([0u8; 64], [0u8; 64]);
+    // user::rw- user:1000:rw- group::r-- mask::r-- other::---
+    let full = [(1, 6, !0u32), (2, 6, 1000), (4, 4, !0), (0x10, 4, !0), (0x20, 0, !0)];
+    let n = mk(&full, &mut a);
+    verdict(b"acl_set_changes_mode", setx(F, ACL, &a[..n], 0) == 0 && mode() == 0o4640);
+    syscall4(FCHMODAT, AT_FDCWD, F.as_ptr() as usize, 0o765, 0);
+    let want = mk(&[(1, 7, !0), (2, 6, 1000), (4, 4, !0), (0x10, 6, !0), (0x20, 5, !0)], &mut a);
+    verdict(b"acl_chmod_changes_mask", getx(F, ACL, &mut v) == want as isize && v[..want] == a[..want]);
+    // a new ACL replaces the old one, also with XATTR_CREATE
+    let n = mk(&full, &mut a);
+    verdict(b"acl_replaced", setx(F, ACL, &a[..n], 1) == 0 && mode() == 0o640);
+    let n = mk(&[(1, 6, !0), (4, 0, !0), (0x20, 0, !0)], &mut a);
+    verdict(b"acl_trivial_is_the_mode", setx(F, ACL, &a[..n], 0) == 0 && mode() == 0o600 && getx(F, ACL, &mut v) == -61);
+    a[0] = 1;
+    verdict(b"acl_malformed_einval", setx(F, ACL, &a[..n], 0) == -22 && mode() == 0o600);
+    // set-gid: goes for an owner outside the group
+    syscall5(FCHOWNAT, AT_FDCWD, F.as_ptr() as usize, 1000, 44, 0);
+    syscall4(FCHMODAT, AT_FDCWD, F.as_ptr() as usize, 0o2755, 0);
+    let n = mk(&[(1, 7, !0), (4, 5, !0), (0x20, 5, !0)], &mut a);
+    let pid = fork();
+    if pid == 0 {
+        syscall3(SETGROUPS, 0, 0, 0); syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+        exit(if setx(F, ACL, &a[..n], 0) == 0 && mode() == 0o755 { 0 } else { 1 });
+    }
+    let st = waitst(pid);
+    verdict(b"acl_strips_setgid", (st >> 8) & 0xff == 0 && sig_of(st) == 0);
+    unlinkp(F);
 }
 
 unsafe fn acl_inherit() {
@@ -944,7 +988,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
     tmpfile_no_name();
     if MEMFS {
         many_files(); rename_special();
-        big_file(); xattrs(); acl_inherit();
+        big_file(); xattrs(); acl_mode(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
         symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_vs_chmod(); overlay_upper(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
