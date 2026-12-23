@@ -3628,7 +3628,7 @@ fn rx_one(netif: drivers::netdev::Netif, buf: &mut [u8; 2048], pass_rx: &mut u64
     *pass_rx += 1;
     let stats = &iface::STATS[netif.id as usize];
     stats.rx(len);
-    if packet::on() { packet::tap_nic(&netif, &buf[..len], false); }
+    if packet::on(0) { packet::tap_nic(&netif, &buf[..len], false); }
     if len >= 14 {
         let eth_proto = u16::from_be_bytes([buf[12], buf[13]]);
         // A tentative address is not in the stack yet, so smoltcp drops the DAD probe another
@@ -3780,7 +3780,7 @@ impl smoltcp::phy::TxToken for TxToken {
             return result;
         }
         if transmit_allowed {
-            if packet::on() { packet::tap_nic(&self.netif, &buf, true); }
+            if packet::on(0) { packet::tap_nic(&self.netif, &buf, true); }
             if self.netif.send(&buf) {
                 stats.tx(len);
             } else {
@@ -4376,7 +4376,7 @@ pub static RX_NO_STACK_DROPS: AtomicU64 = AtomicU64::new(0);
 fn discard_rx(nif: drivers::netdev::Netif) {
     let mut buf = [0u8; 2048];
     let mut n = 0u64;
-    let show = packet::on() && !iface::admin_down(nif.id);
+    let show = packet::on(0) && !iface::admin_down(nif.id);
     while (n as usize) < rxpolicy::DISCARD_MAX {
         let Some(len) = nif.recv(&mut buf) else { break };
         // An interface without a stack yet: a DHCP client may be waiting for it.
@@ -4525,7 +4525,7 @@ pub fn net_daemon() -> ! {
                 rxpolicy::NifAction::Discard => { discard_rx(nif); continue; }
             }
             for f in fwd::take_txq(nif.id) {
-                if packet::on() { packet::tap_nic(&nif, &f, true); }
+                if packet::on(0) { packet::tap_nic(&nif, &f, true); }
                 if nif.tx_ready() && nif.send(&f) {
                     iface::STATS[nif.id as usize].tx(f.len());
                     LAST_TRAFFIC_NS.store(sched::monotonic_ns(), Ordering::Relaxed);
@@ -7592,11 +7592,11 @@ struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::tim
 
 /// Take the loopback device out of the stack for a poll, with placed segments allowed
 /// exactly while nothing but smoltcp's own sockets can see lo frames (lane loplace):
-/// no raw socket on the stack, and no packet socket.
+/// no raw socket on the stack, and no packet socket in its namespace.
 fn take_lo_dev(s: &mut NetStack) -> Option<syngate::LoopDev> {
-    let tap = packet::on();
-    let ok = s.lo_tap.lo_plain() && !tap;
     let mut dev = s.loopback_dev.take()?;
+    let tap = packet::on(dev.ns());
+    let ok = s.lo_tap.lo_plain() && !tap;
     dev.set_placed_ok(ok);
     dev.set_tap(tap);
     Some(dev)
@@ -10412,7 +10412,7 @@ fn close_key(key: u32, sockfd: usize, why: Close) -> Message {
     match removed {
         // A reference just went away, so a cycle of in-flight sockets may now
         // be unreachable.
-        Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::prune(); unix_gc(); }
+        Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::closed(ofd); unix_gc(); }
         Some(Closed::Inet(p)) => inet_put_finish(p, true),
         None => {}
     }
@@ -10845,7 +10845,7 @@ fn handle_close_all(pid: u32) -> bool {
         }
         any = true;
         match close_entry(pid, slot + SOCK_FD_BASE, Close::Exit).1 {
-            Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::prune(); }
+            Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); packet::closed(ofd); }
             // Process exit parks no TIME_WAIT port.
             Some(Closed::Inet(p)) => { had_inet = true; inet_put_finish(p, false); }
             None => {}

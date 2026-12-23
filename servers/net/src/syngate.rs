@@ -96,8 +96,8 @@ impl LoopDev {
     pub(crate) fn set_placed_ok(&mut self, ok: bool) { self.placed_ok = ok; }
     pub(crate) fn set_tap(&mut self, on: bool) { self.tap = on; }
     pub(crate) fn set_ns(&mut self, ns: u16) { self.ns = ns; }
+    pub(crate) fn ns(&self) -> u16 { self.ns }
     fn tx(&mut self) -> LoopTx<'_> { LoopTx { queue: &mut self.queue, placed_ok: self.placed_ok, tap: self.tap.then_some(self.ns) } }
-    #[cfg(test)]
     pub(crate) fn queued(&self) -> usize { self.queue.len() }
 }
 

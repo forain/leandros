@@ -49,22 +49,23 @@ pub(crate) fn at(x: &Vif) -> crate::packet::At {
 /// Why [`xmit`] didn't take a frame.
 pub(crate) enum Xmit { Full, Gone }
 
-/// Send `f`, which has an Ethernet header, out of interface `sid`: a packet socket's way around the stack. As on
-/// Linux the frame is dropped without an error if the other end is down or can't take its size.
-pub(crate) fn xmit(sid: Sid, mut f: Vec<u8>) -> Result<(), Xmit> {
+/// Send `f`, which has an Ethernet header, out of interface `sid`, if that still is `ifindex` of namespace `ns`: a
+/// packet socket's way around the stack. As on Linux the frame is dropped without an error if the other end is down or
+/// can't take its size.
+pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<(), Xmit> {
     let (kind, tun) = {
         let mut v = VIFS.lock();
-        let x = v[sid as usize].as_ref().ok_or(Xmit::Gone)?;
+        let x = v[sid as usize].as_ref().filter(|x| x.netns == ns && x.ifindex == ifindex).ok_or(Xmit::Gone)?;
         let (kind, tun, peer) = (x.kind, x.tun, x.peer);
         if kind == VifKind::Veth && peer != NO_PEER {
             let full = v[peer as usize].as_ref().is_some_and(|p| p.admin_up && p.rxq.len() >= RXQ_CAP);
             if full { return Err(Xmit::Full); }
             crate::l2::push(&mut v, peer, &f, NO_PEER);
         }
+        if kind == VifKind::Bridge { crate::l2::forward_in(&mut v, sid, sid, alloc::vec![core::mem::take(&mut f)]); }
         (kind, tun)
     };
     match kind {
-        VifKind::Bridge => crate::l2::forward(sid, sid, alloc::vec![f]),
         VifKind::Tap if tun != NO_TUN => tundev::deliver(tun, f),
         VifKind::Tun if tun != NO_TUN => { f.drain(..14.min(f.len())); tundev::deliver(tun, f) }
         _ => {}
@@ -300,7 +301,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             let peer = if x.kind == VifKind::Veth { Some(x.peer) } else { None };
             (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master, at(x))
         };
-        if crate::packet::on() { for f in &rx { crate::packet::tap(&at, f, false); } }
+        if crate::packet::on(at.ns) { for f in &rx { crate::packet::tap(&at, f, false); } }
         // Frames to the bridge MAC for another network may be forwarded (fwd.rs).
         let rx = if kind == VifKind::Bridge { crate::fwd::divert(sid, rx, rxsrc) } else { rx };
         // A bridge port has no stack: what its peer sent goes into the switch.
@@ -330,7 +331,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         loop_own(sid, mac, &mut dev.tx);
         dev.tx.extend(dadtx);
         // A tun device's neighbour discovery stays inside: its frames are shown where they leave.
-        if !l3 && crate::packet::on() { for f in &dev.tx { crate::packet::tap(&at, f, true); } }
+        if !l3 && crate::packet::on(at.ns) { for f in &dev.tx { crate::packet::tap(&at, f, true); } }
         // Stack lock released: the bridge's own frames enter the switch.
         if kind == VifKind::Bridge {
             if !dev.tx.is_empty() { crate::l2::forward(sid, sid, dev.tx); }
@@ -385,7 +386,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
                 drop(v);
                 drivers::netdev::kick();
             } else if et == 0x0800 || et == 0x86dd {
-                if crate::packet::on() { crate::packet::tap(&at, &f, true); }
+                if crate::packet::on(at.ns) { crate::packet::tap(&at, &f, true); }
                 tundev::deliver(h, f[14..].to_vec());
             }
         }

@@ -5,17 +5,21 @@
 //!
 //! Frames come from taps ([`tap`]) where an interface receives or sends one: the NIC passes of the daemon, the
 //! virtual interfaces (`tunbe::poll_all`), bridge ports (`l2::out_port`) and the loopback device. While no socket
-//! wants frames a tap is one relaxed load ([`on`]).
+//! of the interface's namespace wants frames a tap is one relaxed load ([`on`]).
 //!
-//! Locks: a tap may run with a stack lock or `VIFS` held, so [`SOCKS`] comes after those, and nothing but the
-//! allocator is taken under it. Wakes are left to the daemon ([`daemon_pass`]). User memory is never touched
-//! under it.
+//! Locks: a tap may run with a stack lock or `VIFS` held. After those comes the namespace's list ([`LISTS`]), then a
+//! socket's own lock, and nothing but the allocator is taken under it. [`ALL`] is held for a lookup only, with no
+//! other lock. Wakes are left to the daemon ([`daemon_pass`]). User memory is never touched under any of them.
+//!
+//! Any user can have a network namespace with sockets of its own, so each has a share of them ([`Place`]) and of the
+//! filters that run on every frame ([`Filter`]), and one namespace's sockets cost the frames of another nothing.
 
 use super::*;
 use crate::pktring::{self, Put, Ring};
 use crate::tunbe::Xmit;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use sched::share::{Limits, Payer, Shares};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
 use sched::uaccess::read_user;
@@ -40,7 +44,14 @@ const RCVBUF_FORCE_MAX: usize = 16 << 20;
 const OVERHEAD: usize = 256;
 /// Frames waiting for the daemon to give them to a NIC.
 const TXQ_CAP: usize = 256;
+/// Frames waiting for a loopback stack when no socket may add another.
+const LOQ_CAP: usize = 256;
 const MEMBERSHIPS_MAX: usize = 64;
+/// Sockets of all users together, and of one that isn't privileged.
+const SOCKETS: Limits = Limits { max: 4096, reserve: 1024, share: 256 };
+/// Filter instructions, in units of [`FILTER_UNIT`]: 65536 for one user.
+const FILTERS: Limits = Limits { max: 16384, reserve: 4096, share: 1024 };
+const FILTER_UNIT: usize = 64;
 /// An `ifindex` no interface has: that of a socket whose interface is gone.
 const GONE: u32 = u32::MAX;
 
@@ -74,11 +85,21 @@ struct Pkt {
 
 struct Member { ifindex: u32, ty: u16, addr: [u8; 8], alen: u16, n: u32 }
 
-struct PktSock {
+struct Sock {
     ofd: u32,
     ns: sched::ns::NsRef,
-    raw: bool,
     uid: u32,
+    /// In its namespace's list, and never again; both change under that list's lock.
+    listed: AtomicBool,
+    gone: AtomicBool,
+    s: Mutex<PktSock>,
+    _place: Place,
+}
+
+struct PktSock {
+    /// As in [`Sock`].
+    ns: u16,
+    raw: bool,
     /// Ethertype, host order; 0: no frames.
     proto: u16,
     /// 0: every interface.
@@ -87,7 +108,7 @@ struct PktSock {
     up: bool,
     /// Pending error (an errno), reported once.
     err: i32,
-    filter: Option<Arc<Vec<Insn>>>,
+    filter: Option<Filter>,
     filter_locked: bool,
     q: VecDeque<Pkt>,
     bytes: usize,
@@ -110,57 +131,156 @@ struct PktSock {
     moved: bool,
 }
 
-static SOCKS: Mutex<Vec<PktSock>> = Mutex::new(Vec::new());
-/// Length of `SOCKS`.
+/// Every socket, by description.
+static ALL: Mutex<Vec<Arc<Sock>>> = Mutex::new(Vec::new());
+/// Length of `ALL`.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
-/// Sockets that have a protocol, i.e. may want a frame.
-static ON: AtomicUsize = AtomicUsize::new(0);
-/// Some socket is `moved`.
-static MOVED: AtomicBool = AtomicBool::new(false);
+/// Sockets that have a protocol, i.e. may want a frame: the host's, and the others spread by namespace.
+static LISTS: [Mutex<Vec<Arc<Sock>>>; 64] = [const { Mutex::new(Vec::new()) }; 64];
+/// Namespaces with a socket in `LISTS`.
+static WANT: [AtomicU64; sched::ns::NS_MAX / 64] = [const { AtomicU64::new(0) }; sched::ns::NS_MAX / 64];
+/// When the daemon has to close a ring's open block, as of its last pass.
+static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 static TXQ: Mutex<VecDeque<(u8, Vec<u8>)>> = Mutex::new(VecDeque::new());
 static TXQ_N: AtomicUsize = AtomicUsize::new(0);
+static PLACES: Mutex<Shares> = Mutex::new(Shares::new());
+static FILTER_UNITS: Mutex<Shares> = Mutex::new(Shares::new());
 
-/// A frame may interest someone: the gate before every [`tap`].
-#[inline(always)]
-pub(crate) fn on() -> bool { ON.load(Ordering::Relaxed) != 0 }
+/// A user's place in the table, given back when this goes.
+struct Place(u32);
+impl Place {
+    fn take(p: Payer) -> Option<Place> {
+        let mut v = PLACES.lock();
+        if SOCKETS.check(p, v.of(p.uid), v.total()).is_err() || !v.add(p.uid) { return None; }
+        Some(Place(p.uid))
+    }
+}
+impl Drop for Place { fn drop(&mut self) { PLACES.lock().sub(self.0); } }
 
-fn recount(v: &[PktSock]) {
-    OPEN.store(v.len(), Ordering::Release);
-    ON.store(v.iter().filter(|s| s.proto != 0).count(), Ordering::Release);
+/// A socket's filter, whose length counts for the user who attached it until this goes.
+struct Filter { code: Vec<Insn>, uid: u32, units: usize }
+impl Filter {
+    fn new(code: Vec<Insn>, p: Payer) -> Option<Filter> {
+        let mut f = Filter { uid: p.uid, units: 0, code };
+        let want = f.code.len().div_ceil(FILTER_UNIT);
+        {
+            let mut v = FILTER_UNITS.lock();
+            if FILTERS.check(p, v.of(p.uid) + want - 1, v.total() + want - 1).is_err() { return None; }
+            while f.units < want && v.add(p.uid) { f.units += 1; }
+        }
+        (f.units == want).then_some(f)
+    }
+}
+impl Drop for Filter {
+    fn drop(&mut self) {
+        let mut v = FILTER_UNITS.lock();
+        for _ in 0..self.units { v.sub(self.uid); }
+    }
 }
 
-fn with<R>(ofd: u32, f: impl FnOnce(&mut PktSock) -> R) -> Option<R> { SOCKS.lock().iter_mut().find(|s| s.ofd == ofd).map(f) }
+/// A frame of namespace `ns` may interest someone: the gate before every [`tap`].
+#[inline(always)]
+pub(crate) fn on(ns: u16) -> bool { WANT[ns as usize / 64].load(Ordering::Relaxed) >> (ns % 64) & 1 != 0 }
 
-// ── sockets ──────────────────────────────────────────────────────────────────
+/// The host's namespace has a list for itself.
+fn list_of(ns: u16) -> &'static Mutex<Vec<Arc<Sock>>> { &LISTS[if ns == 0 { 0 } else { 1 + ns as usize % (LISTS.len() - 1) }] }
 
-/// State for the new description `ofd` in namespace `ns`; false without memory for it.
-pub(crate) fn create(ofd: u32, pid: u32, ns: u16, raw: bool, proto_be: u16) -> bool {
-    prune();
-    let s = PktSock {
-        ofd, ns: sched::ns::NsRef::get(ns), raw, uid: sched::euid_of(pid), proto: u16::from_be(proto_be), ifindex: 0, up: true, err: 0,
-        filter: None, filter_locked: false, q: VecDeque::new(), bytes: 0, limit: RCVBUF, packets: 0, drops: 0,
-        auxdata: false, ignore_outgoing: false, stamp: 0, members: Vec::new(), version: 0, reserve: 0, ring: None, gen: 0, moved: false,
-    };
-    let mut v = SOCKS.lock();
-    if v.try_reserve(1).is_err() { drop(v); return false; }
-    v.push(s);
-    recount(&v);
+/// A socket in use by a call. A killed task runs on until it is given back, or the socket would stay for good.
+struct Ref(Arc<Sock>, #[allow(dead_code)] sched::ksync::MustFinish);
+impl core::ops::Deref for Ref { type Target = Sock; fn deref(&self) -> &Sock { &self.0 } }
+
+fn find(ofd: u32) -> Option<Ref> {
+    let end = sched::ksync::MustFinish::new();
+    let v = ALL.lock();
+    let i = v.binary_search_by_key(&ofd, |k| k.ofd).ok()?;
+    Some(Ref(v[i].clone(), end))
+}
+
+/// The first socket with a description after `ofd`: a walk over all of them that holds no lock between two.
+fn after(ofd: u32) -> Option<Ref> {
+    let end = sched::ksync::MustFinish::new();
+    let v = ALL.lock();
+    let k = v.get(v.partition_point(|k| k.ofd <= ofd))?;
+    Some(Ref(k.clone(), end))
+}
+
+fn with<R>(ofd: u32, f: impl FnOnce(&mut PktSock) -> R) -> Option<R> { find(ofd).map(|k| f(&mut k.s.lock())) }
+
+/// Offer frames to `k` from now on. False: no memory.
+fn list(k: &Arc<Sock>) -> bool {
+    let ns = k.ns.id();
+    let mut v = list_of(ns).lock();
+    if k.listed.load(Ordering::Relaxed) || k.gone.load(Ordering::Relaxed) { return true; }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(k.clone());
+    k.listed.store(true, Ordering::Relaxed);
+    WANT[ns as usize / 64].fetch_or(1 << (ns % 64), Ordering::Release);
     true
 }
 
-/// Drop the sockets whose description is gone. Called after a close and by the daemon.
+// ── sockets ──────────────────────────────────────────────────────────────────
+
+/// State for the new description `ofd` in namespace `ns`; false without memory for it, or if the user has its share.
+pub(crate) fn create(ofd: u32, pid: u32, ns: u16, raw: bool, proto_be: u16) -> bool {
+    // A killed task runs on until the socket is in the table or everything is given back.
+    let _end = sched::ksync::MustFinish::new();
+    let payer = sched::cred::payer();
+    let Some(place) = Place::take(payer).or_else(|| { prune(); Place::take(payer) }) else { return false };
+    let proto = u16::from_be(proto_be);
+    let k = Arc::new(Sock {
+        ofd, ns: sched::ns::NsRef::get(ns), uid: sched::euid_of(pid), listed: AtomicBool::new(false), gone: AtomicBool::new(false), _place: place,
+        s: Mutex::new(PktSock {
+            ns, raw, proto, ifindex: 0, up: true, err: 0,
+            filter: None, filter_locked: false, q: VecDeque::new(), bytes: 0, limit: RCVBUF, packets: 0, drops: 0,
+            auxdata: false, ignore_outgoing: false, stamp: 0, members: Vec::new(), version: 0, reserve: 0, ring: None, gen: 0, moved: false,
+        }),
+    });
+    {
+        let mut v = ALL.lock();
+        if v.try_reserve(1).is_err() { return false; }
+        let i = v.partition_point(|x| x.ofd < ofd);
+        v.insert(i, k.clone());
+        OPEN.store(v.len(), Ordering::Release);
+    }
+    if proto != 0 && !list(&k) { remove(ofd); return false; }
+    true
+}
+
+/// Take socket `ofd` out of the tables. What it holds is freed with no lock held.
+fn remove(ofd: u32) {
+    let k = {
+        let mut v = ALL.lock();
+        let Ok(i) = v.binary_search_by_key(&ofd, |k| k.ofd) else { return };
+        let k = v.remove(i);
+        OPEN.store(v.len(), Ordering::Release);
+        k
+    };
+    let ns = k.ns.id();
+    let listed = {
+        let mut v = list_of(ns).lock();
+        k.gone.store(true, Ordering::Relaxed);
+        let x = v.iter().position(|x| Arc::ptr_eq(x, &k)).map(|i| v.swap_remove(i));
+        if x.is_some() && !v.iter().any(|x| x.ns.id() == ns) { WANT[ns as usize / 64].fetch_and(!(1 << (ns % 64)), Ordering::Release); }
+        x
+    };
+    drop((listed, k));
+}
+
+/// A reference to description `ofd` is gone: if it was the last one of a packet socket, so is that.
+pub(crate) fn closed(ofd: u32) {
+    if OPEN.load(Ordering::Acquire) == 0 || vfs::ofd::live(ofd) { return; }
+    let _end = sched::ksync::MustFinish::new();
+    remove(ofd);
+}
+
+/// Drop the sockets whose description went another way, e.g. in a message that nobody received. Called by the daemon.
 pub(crate) fn prune() {
     if OPEN.load(Ordering::Acquire) == 0 { return; }
-    loop {
-        // One at a time: what it holds is freed with no lock held.
-        let dead = {
-            let mut v = SOCKS.lock();
-            let Some(i) = v.iter().position(|s| !vfs::ofd::live(s.ofd)) else { return };
-            let s = v.swap_remove(i);
-            recount(&v);
-            s
-        };
-        drop(dead);
+    let mut at = 0;
+    while let Some(k) = after(at) {
+        at = k.ofd;
+        drop(k);
+        if !vfs::ofd::live(at) { remove(at); }
     }
 }
 
@@ -186,9 +306,10 @@ fn ethertype(ll: &[u8], net: &[u8]) -> u16 {
     if t >= 0x600 { t } else if net.starts_with(&[0xff, 0xff]) { 1 } else { 4 }
 }
 
-/// Interface `at` received (or sends: `out`) `frame`. Call it only if [`on`]. `skip`: the socket that sends it.
+/// Interface `at` received (or sends: `out`) `frame`. Call it only if [`on`].
 pub(crate) fn tap(at: &At, frame: &[u8], out: bool) { tap_from(at, frame, out, 0) }
 
+/// `skip`: the socket that sends it.
 fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
     if frame.len() < 14 { return; }
     let (ll, net) = frame.split_at(14);
@@ -199,8 +320,11 @@ fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
     let ll = if at.hat == Hat::None { &[][..] } else { ll };
     let mut ts = 0;
     let mut hit = false;
-    for s in SOCKS.lock().iter_mut() {
-        if s.proto == 0 || s.ns.id() != at.ns || s.ifindex != 0 && s.ifindex != at.ifindex || s.ofd == skip { continue; }
+    for k in list_of(at.ns).lock().iter() {
+        if k.ns.id() != at.ns || k.ofd == skip { continue; }
+        let mut s = k.s.lock();
+        let s = &mut *s;
+        if s.ifindex != 0 && s.ifindex != at.ifindex { continue; }
         // One protocol: received frames only, and those of a bridge port belong to the bridge.
         if s.proto != ETH_P_ALL && (out || at.port || s.proto != proto) || out && s.ignore_outgoing { continue; }
         let l2 = if s.raw { ll } else { &[][..] };
@@ -210,7 +334,7 @@ fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
                 ll, net, from_ll: s.raw, protocol: proto, pkttype, ifindex: at.ifindex, hatype: at.hat.arphrd(),
                 cpu: unsafe { sched::cpu_id() } as u32, random: sched::monotonic_ns() as u32 ^ (s.gen as u32).wrapping_mul(0x9e37_79b9),
             };
-            keep = keep.min(sockfilter::run(f, &pkt) as usize);
+            keep = keep.min(sockfilter::run(&f.code, &pkt) as usize);
             if keep == 0 { continue; }
         }
         let mut src = [0u8; 6];
@@ -242,7 +366,7 @@ fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
         s.moved = true;
         hit = true;
     }
-    if hit { MOVED.store(true, Ordering::Release); drivers::netdev::kick(); }
+    if hit { drivers::netdev::kick(); }
 }
 
 /// A frame on the loopback device of `ns`: Linux shows it leaving and then arriving. Its stack resolves
@@ -275,49 +399,48 @@ pub(crate) fn tap_nic(nif: &drivers::netdev::Netif, frame: &[u8], out: bool) {
 
 // ── the daemon's part ────────────────────────────────────────────────────────
 
-/// Wake whoever got packets, and tell bound sockets when their interface goes down or away. No lock held.
+/// One look at every socket: wake whoever got packets, close the ring blocks whose time is over, and tell bound
+/// sockets when their interface goes down or away. A frame that comes to one already looked at makes another pass. No
+/// lock held.
 pub(crate) fn daemon_pass() {
-    if OPEN.load(Ordering::Acquire) == 0 { return; }
-    let mut after = 0;
-    loop {
-        // Bound sockets, one by one in the order of their descriptions.
-        let next = SOCKS.lock().iter().filter(|s| s.ofd > after && s.ifindex != 0 && s.ifindex != GONE)
-            .min_by_key(|s| s.ofd).map(|s| (s.ofd, s.ns.id(), s.ifindex, s.up));
-        let Some((ofd, ns, ifindex, was_up)) = next else { break };
-        after = ofd;
-        let d = dev(ns, ifindex);
-        let up = d.as_ref().is_some_and(|d| d.up);
-        if d.is_some() && up == was_up { continue; }
-        with(ofd, |s| {
-            if s.ifindex != ifindex { return; }
-            if d.is_none() { s.ifindex = GONE; }
-            s.up = up;
-            if was_up && !up { s.err = 100; s.gen += 1; s.moved = true; MOVED.store(true, Ordering::Release); }
-        });
-    }
     let now = sched::monotonic_ns();
-    for s in SOCKS.lock().iter_mut() {
-        let losing = s.drops != 0;
-        if s.ring.as_mut().is_some_and(|r| r.expire(now, losing)) { s.gen += 1; s.moved = true; MOVED.store(true, Ordering::Release); }
-    }
-    if !MOVED.swap(false, Ordering::AcqRel) { return; }
-    loop {
-        let mut keys = [0u64; 16];
-        let mut n = 0;
-        for s in SOCKS.lock().iter_mut().filter(|s| s.moved).take(keys.len()) {
-            s.moved = false;
-            keys[n] = sock_state_key(s.ofd);
-            n += 1;
+    pktring::reap(now);
+    let mut due = u64::MAX;
+    if OPEN.load(Ordering::Acquire) != 0 {
+        // Many are bound to the same interface: what the last one's was.
+        let mut seen = (0, 0, None);
+        let mut at = 0;
+        while let Some(k) = after(at) {
+            at = k.ofd;
+            let (ifindex, was_up) = { let s = k.s.lock(); (s.ifindex, s.up) };
+            let mut state = Some(was_up);
+            if ifindex != 0 && ifindex != GONE {
+                let ns = k.ns.id();
+                if (seen.0, seen.1) != (ns, ifindex) { seen = (ns, ifindex, dev(ns, ifindex).map(|d| d.up)); }
+                state = seen.2;
+            }
+            let wake = {
+                let mut s = k.s.lock();
+                if state != Some(was_up) && s.ifindex == ifindex {
+                    if state.is_none() { s.ifindex = GONE; }
+                    s.up = state == Some(true);
+                    if was_up && !s.up { s.err = 100; s.gen += 1; s.moved = true; }
+                }
+                let losing = s.drops != 0;
+                if s.ring.as_mut().is_some_and(|r| r.expire(now, losing)) { s.gen += 1; s.moved = true; }
+                if let Some(d) = s.ring.as_ref().and_then(|r| r.due()) { due = due.min(d); }
+                core::mem::take(&mut s.moved)
+            };
+            if wake { sched::wake_poll_key(sock_state_key(at)); }
         }
-        for &k in &keys[..n] { sched::wake_poll_key(k); }
-        if n < keys.len() { return; }
     }
+    DUE.store(due, Ordering::Relaxed);
 }
 
-/// Nanoseconds until a ring's open block has to be closed.
+/// Nanoseconds until the daemon has something to do here.
 pub(crate) fn next_due(now: u64) -> Option<u64> {
-    if OPEN.load(Ordering::Acquire) == 0 { return None; }
-    SOCKS.lock().iter().filter_map(|s| s.ring.as_ref()?.due()).min().map(|d| d.saturating_sub(now))
+    let d = DUE.load(Ordering::Relaxed).min(pktring::next_reap());
+    (d != u64::MAX).then(|| d.saturating_sub(now))
 }
 
 /// Give the frames that wait for `nif` to it; while it is down they are dropped.
@@ -386,23 +509,33 @@ fn sll(proto: u16, ifindex: u32, hatype: u16, pkttype: u8, halen: u8, addr: [u8;
 
 pub(crate) fn bind(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
     let a = match read_sll(addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
-    let Some(ns) = with(ofd, |s| s.ns.id()) else { return err_reply(-9) };
+    let Some(k) = find(ofd) else { return err_reply(-9) };
+    let ns = k.ns.id();
     let up = if a.ifindex == 0 { true } else {
         match dev(ns, a.ifindex) { Some(d) => d.up, None => return err_reply(-19) } // ENODEV
     };
-    let mut v = SOCKS.lock();
-    let Some(s) = v.iter_mut().find(|s| s.ofd == ofd) else { return err_reply(-9) };
-    if a.proto != 0 { s.proto = a.proto; }
-    s.ifindex = a.ifindex;
-    s.up = up;
+    // Bound before it is offered a first frame.
+    let old = {
+        let mut s = k.s.lock();
+        let old = (s.proto, s.ifindex, s.up);
+        if a.proto != 0 { s.proto = a.proto; }
+        s.ifindex = a.ifindex;
+        s.up = up;
+        old
+    };
+    let listed = a.proto == 0 || list(&k.0);
+    let mut s = k.s.lock();
+    if !listed {
+        (s.proto, s.ifindex, s.up) = old;
+        return err_reply(-12);
+    }
     // As on Linux, binding to an interface that is down works, and the next call hears of it.
     if !up { s.err = 100; s.gen += 1; }
-    recount(&v);
     ok_reply()
 }
 
 pub(crate) fn getsockname(ofd: u32, addr_ptr: usize, addrlen_ptr: usize) -> Message {
-    let Some((ns, proto, ifindex)) = with(ofd, |s| (s.ns.id(), s.proto, s.ifindex)) else { return err_reply(-9) };
+    let Some((ns, proto, ifindex)) = with(ofd, |s| (s.ns, s.proto, s.ifindex)) else { return err_reply(-9) };
     let Some(cap) = read_user::<i32>(addrlen_ptr) else { return err_reply(-14) };
     if cap < 0 { return err_reply(-22); }
     let d = if ifindex == 0 { None } else { dev(ns, ifindex) };
@@ -416,7 +549,7 @@ pub(crate) fn getsockname(ofd: u32, addr_ptr: usize, addrlen_ptr: usize) -> Mess
 /// Send `data` as socket `ofd`; `addr`: the caller's (pointer, length), if any.
 fn send(ofd: u32, data: Vec<u8>, addr: Option<(usize, usize)>) -> Message {
     let to = match addr.map(|(p, l)| read_sll(p, l)) { Some(Ok(a)) => Some(a), Some(Err(e)) => return err_reply(e), None => None };
-    let Some((ns, raw, sproto, bound, err)) = with(ofd, |s| (s.ns.id(), s.raw, s.proto, s.ifindex, core::mem::take(&mut s.err))) else { return err_reply(-9) };
+    let Some((ns, raw, sproto, bound, err)) = with(ofd, |s| (s.ns, s.raw, s.proto, s.ifindex, core::mem::take(&mut s.err))) else { return err_reply(-9) };
     if err != 0 { return err_reply(-err); }
     let (proto, ifindex) = to.as_ref().map_or((sproto, bound), |a| (a.proto, a.ifindex));
     let Some(d) = dev(ns, ifindex) else { return err_reply(-6) }; // ENXIO
@@ -444,20 +577,20 @@ fn send(ofd: u32, data: Vec<u8>, addr: Option<(usize, usize)>) -> Message {
         f
     };
     let r = match d.dev {
-        Dev::Lo => { if on() { tap_lo_from(ns, &frame, ofd); } lo_receive(ns, frame) }
+        Dev::Lo => { if on(ns) { tap_lo_from(ns, &frame, ofd); } lo_receive(ns, frame) }
         Dev::Nic(id) => {
             {
                 let mut q = TXQ.lock();
                 if q.len() >= TXQ_CAP || q.try_reserve(1).is_err() { return err_reply(-105); } // ENOBUFS
                 // Shown to the other sockets before the daemon can get an answer to it.
-                if on() { tap_from(&d.at, &frame, true, ofd); }
+                if on(ns) { tap_from(&d.at, &frame, true, ofd); }
                 q.push_back((id, frame));
                 TXQ_N.store(q.len(), Ordering::Release);
             }
             drivers::netdev::kick();
             Ok(())
         }
-        Dev::Vif(sid) => { if on() { tap_from(&d.at, &frame, true, ofd); } tunbe::xmit(sid, frame) }
+        Dev::Vif(sid) => { if on(ns) { tap_from(&d.at, &frame, true, ofd); } tunbe::xmit(sid, ns, ifindex, frame) }
     };
     match r { Ok(()) => val_reply(len as u64), Err(Xmit::Full) => err_reply(-105), Err(Xmit::Gone) => err_reply(-6) }
 }
@@ -469,7 +602,13 @@ fn lo_receive(ns: u16, mut frame: Vec<u8>) -> Result<(), Xmit> {
     frame[..6].copy_from_slice(&LO_MAC);
     frame[6..12].copy_from_slice(&LO_MAC);
     let Some(sid) = (if ns == 0 { Some(LO) } else { vif::lo_up_sid(ns) }) else { return Err(Xmit::Gone) };
-    if let Some(d) = stack_for(sid).as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.push(frame); }
+    // The stack's own frames are not limited here: TCP windows and socket buffers are. The number may be another
+    // namespace's stack by now.
+    match stack_for(sid).as_mut().and_then(|s| s.loopback_dev.as_mut()).filter(|d| d.ns() == ns) {
+        Some(d) if d.queued() >= LOQ_CAP => return Err(Xmit::Full),
+        Some(d) => d.push(frame),
+        None => return Err(Xmit::Gone),
+    }
     drivers::netdev::kick();
     Ok(())
 }
@@ -658,7 +797,9 @@ pub(crate) fn setsockopt(ofd: u32, pid: u32, level: usize, name: usize, ptr: usi
         match name {
             SO_ATTACH_FILTER => attach(ofd, ptr, len),
             SO_DETACH_FILTER => {
+                let _end = sched::ksync::MustFinish::new();
                 let old = with(ofd, |s| if s.filter_locked { Err(-1) } else { Ok(s.filter.take()) });
+                // The old one is freed here, after the lock.
                 match old { Some(Ok(Some(_))) => Ok(()), Some(Ok(None)) => Err(-2), Some(Err(e)) => Err(e), None => Err(-9) }
             }
             SO_LOCK_FILTER => int().and_then(|v| with(ofd, |s| {
@@ -693,7 +834,9 @@ fn attach(ofd: u32, ptr: usize, len: usize) -> Result<(), i32> {
     p.try_reserve_exact(n).map_err(|_| -12)?;
     p.extend(raw.chunks_exact(8).map(|c| Insn { code: u16::from_ne_bytes([c[0], c[1]]), jt: c[2], jf: c[3], k: u32::from_ne_bytes([c[4], c[5], c[6], c[7]]) }));
     if !sockfilter::check(&p) { return Err(-22); }
-    let mut new = Some(Arc::new(p));
+    // A killed task runs on until the filter has a socket or is given back.
+    let _end = sched::ksync::MustFinish::new();
+    let mut new = Some(Filter::new(p, sched::cred::payer()).ok_or(-12)?);
     // What it replaces is freed after the lock.
     let r = with(ofd, |s| if s.filter_locked { Err(-1) } else { core::mem::swap(&mut s.filter, &mut new); Ok(()) });
     drop(new);
@@ -740,7 +883,7 @@ fn membership(ofd: u32, add: bool, ptr: usize, len: usize) -> Result<(), i32> {
     let ifindex = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
     let (ty, alen) = (u16::from_ne_bytes([b[4], b[5]]), u16::from_ne_bytes([b[6], b[7]]));
     let addr: [u8; 8] = b[8..16].try_into().unwrap();
-    let ns = with(ofd, |s| s.ns.id()).ok_or(-9)?;
+    let ns = with(ofd, |s| s.ns).ok_or(-9)?;
     if add {
         if dev(ns, ifindex).is_none() { return Err(-19); }
         if alen > 6 || ty > 3 { return Err(-22); }
@@ -811,13 +954,12 @@ pub(crate) fn getsockopt(ofd: u32, level: usize, name: usize, ptr: usize, len_pt
 /// /proc/net/packet of namespace `ns`.
 pub(crate) fn proc_packet(w: &mut dyn core::fmt::Write, ns: u16) {
     let _ = w.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
-    let mut after = 0;
-    loop {
-        // One at a time: `w` allocates.
-        let next = SOCKS.lock().iter().filter(|s| s.ofd > after && s.ns.id() == ns).min_by_key(|s| s.ofd)
-            .map(|s| (s.ofd, if s.raw { SOCK_RAW } else { SOCK_DGRAM }, s.proto, s.ifindex as i32, s.up, s.bytes, s.uid));
-        let Some((ofd, ty, proto, ifindex, up, bytes, uid)) = next else { return };
-        after = ofd;
+    let mut at = 0;
+    while let Some(k) = after(at) {
+        at = k.ofd;
+        if k.ns.id() != ns { continue; }
+        let (ofd, uid) = (k.ofd, k.uid);
+        let (ty, proto, ifindex, up, bytes) = { let s = k.s.lock(); (if s.raw { SOCK_RAW } else { SOCK_DGRAM }, s.proto, s.ifindex as i32, s.up, s.bytes) };
         let _ = writeln!(w, "0000000000000000 {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}", 3, ty, proto, ifindex,
                          (proto != 0 && up) as u8, bytes, uid, ofd);
     }

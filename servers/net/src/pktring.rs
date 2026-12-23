@@ -4,7 +4,9 @@
 //! next frame or block, which says whose it is; everything else the ring needs to know is kept in [`Ring`].
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use sched::share::{Limits, Payer};
+use spin::Mutex;
 
 const PAGE: usize = 4096;
 pub(crate) const V2: u32 = 1;
@@ -18,9 +20,99 @@ const SLL: usize = 20;
 const BLOCK_DESC: usize = 48;
 /// How long a block with packets stays open when the program names no time.
 const BLOCK_MS: u32 = 8;
-/// Pages of all rings.
-static PAGES: AtomicUsize = AtomicUsize::new(0);
 const RING_MAX: usize = 64 << 20;
+/// How often the daemon looks for pages that nothing maps any more.
+const REAP_NS: u64 = 250_000_000;
+
+/// The pages of all rings, which can't be swapped, by the user who pays for them. They count until nothing maps them.
+struct Book {
+    /// User and pages, sorted.
+    users: Vec<(u32, usize)>,
+    all: usize,
+    /// Rings that may still go to `gone`, which has room for them.
+    live: usize,
+    /// Rings that ended while they were mapped: pages, each with the ring's reference, and user.
+    gone: Vec<(Vec<usize>, u32)>,
+}
+static BOOK: Mutex<Book> = Mutex::new(Book { users: Vec::new(), all: 0, live: 0, gone: Vec::new() });
+/// Length of `gone`, and when to look at it.
+static GONE: AtomicUsize = AtomicUsize::new(0);
+static LOOK: AtomicU64 = AtomicU64::new(0);
+
+impl Book {
+    /// Count a new ring of `n` pages, at least one. All rings together get an eighth of the memory, one user a quarter of
+    /// that.
+    fn take(&mut self, p: Payer, n: usize) -> bool {
+        let max = mm::buddy::total_pages() / 8;
+        let at = self.users.binary_search_by_key(&p.uid, |u| u.0);
+        let mine = at.map_or(0, |i| self.users[i].1);
+        let limits = Limits { max, reserve: max / 4, share: max / 4 };
+        if limits.check(p, mine + n - 1, self.all + n - 1).is_err() || self.gone.try_reserve(self.live + 1).is_err() { return false; }
+        match at {
+            Ok(i) => self.users[i].1 += n,
+            Err(i) => {
+                if self.users.try_reserve(1).is_err() { return false; }
+                self.users.insert(i, (p.uid, n));
+            }
+        }
+        self.all += n;
+        self.live += 1;
+        true
+    }
+
+    /// `n` pages of `uid` are free.
+    fn give(&mut self, uid: u32, n: usize) {
+        self.all -= n;
+        let Ok(i) = self.users.binary_search_by_key(&uid, |u| u.0) else { return };
+        self.users[i].1 -= n;
+        if self.users[i].1 == 0 { self.users.remove(i); }
+    }
+}
+
+fn pay(p: Payer, n: usize) -> bool {
+    let mut b = BOOK.lock();
+    b.take(p, n)
+}
+
+/// When the daemon should call [`reap`] next.
+pub(crate) fn next_reap() -> u64 { if GONE.load(Ordering::Acquire) == 0 { u64::MAX } else { LOOK.load(Ordering::Relaxed) } }
+
+/// The daemon's part: from time to time, [`reap_all`].
+pub(crate) fn reap(now: u64) {
+    if next_reap() > now { return; }
+    LOOK.store(now + REAP_NS, Ordering::Relaxed);
+    reap_all();
+}
+
+/// Free the pages of ended rings that nothing maps any more. A killed task must run on until this returns.
+fn reap_all() {
+    let mut i = 0;
+    loop {
+        // One at a time, and freed with no lock held. Its place in `gone` stays reserved.
+        let (mut pages, uid) = {
+            let mut b = BOOK.lock();
+            if i >= b.gone.len() { return; }
+            b.live += 1;
+            b.gone.swap_remove(i)
+        };
+        let had = pages.len();
+        while let Some(&p) = pages.last() {
+            if mm::pageref::get(p) > 1 { break; }
+            pages.pop();
+            mm::pageref::unref_or_free(p, 0);
+        }
+        let mut b = BOOK.lock();
+        b.live -= 1;
+        b.give(uid, had - pages.len());
+        if !pages.is_empty() {
+            b.gone.push((pages, uid));
+            let n = b.gone.len() - 1;
+            b.gone.swap(i.min(n), n);
+            i += 1;
+        }
+        GONE.store(b.gone.len(), Ordering::Release);
+    }
+}
 
 /// Size of a frame's header structure, for PACKET_HDRLEN.
 pub(crate) fn header_len(version: u32) -> Option<u32> { match version { 0 | V2 => Some(32), V3 => Some(48), _ => None } }
@@ -39,6 +131,9 @@ pub(crate) struct Ring {
     v3: bool,
     /// Headroom before each frame (PACKET_RESERVE).
     reserve: usize,
+    /// Who pays, and for how many pages.
+    uid: u32,
+    paid: usize,
     pages: Vec<usize>,
     block_size: usize,
     block_nr: usize,
@@ -65,9 +160,19 @@ pub(crate) struct Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // A mapping has references of its own.
-        for &p in &self.pages { mm::pageref::unref_or_free(p, 0); }
-        PAGES.fetch_sub(self.pages.len(), Ordering::Relaxed);
+        let pages = core::mem::take(&mut self.pages);
+        if pages.iter().any(|&p| mm::pageref::get(p) > 1) {
+            // Mapped, so all of them are there: they are freed and no longer count when the last mapping is gone.
+            let mut b = BOOK.lock();
+            b.live -= 1;
+            b.gone.push((pages, self.uid));
+            GONE.store(b.gone.len(), Ordering::Release);
+            return;
+        }
+        for &p in &pages { mm::pageref::unref_or_free(p, 0); }
+        let mut b = BOOK.lock();
+        b.live -= 1;
+        b.give(self.uid, self.paid);
     }
 }
 
@@ -86,19 +191,22 @@ impl Ring {
         if (bs / fs).checked_mul(blocks) != Some(r.frame_nr as usize) { return Err(-22); }
         let len = bs.checked_mul(blocks).ok_or(-22)?;
         if len > RING_MAX { return Err(-12); }
+        let (p, n) = (sched::cred::payer(), len / PAGE);
+        if n == 0 { return Err(-22); }
+        if !pay(p, n) {
+            reap_all();
+            if !pay(p, n) { return Err(-12); }
+        }
         let mut ring = Ring {
-            v3, reserve, pages: Vec::new(), block_size: bs, block_nr: blocks, frame_size: fs, frame_nr: r.frame_nr as usize, head: 0,
+            v3, reserve, uid: p.uid, paid: n, pages: Vec::new(), block_size: bs, block_nr: blocks, frame_size: fs, frame_nr: r.frame_nr as usize, head: 0,
             first, next: first, last: 0, count: 0, frozen: false, freezes: 0, seq: 1,
             tov_ns: if r.tov == 0 { BLOCK_MS } else { r.tov } as u64 * 1_000_000, due: 0, ts: [0; 2],
         };
-        ring.pages.try_reserve_exact(len / PAGE).map_err(|_| -12)?;
-        for _ in 0..len / PAGE {
-            // Not swappable: all rings together get an eighth of the memory.
-            if PAGES.load(Ordering::Relaxed) >= mm::buddy::total_pages() / 8 { return Err(-12); }
+        ring.pages.try_reserve_exact(n).map_err(|_| -12)?;
+        for _ in 0..n {
             let p = mm::buddy::alloc_user(0).ok_or(-12)?;
             unsafe { (mm::phys_to_virt(p) as *mut u8).write_bytes(0, PAGE); }
             ring.pages.push(p);
-            PAGES.fetch_add(1, Ordering::Relaxed);
         }
         Ok(ring)
     }

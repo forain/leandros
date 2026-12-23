@@ -32,6 +32,7 @@ extern "C" {
     fn pipe(p: *mut c_int) -> c_int;
     fn read(fd: c_int, b: *mut c_void, n: usize) -> isize;
     fn write(fd: c_int, b: *const c_void, n: usize) -> isize;
+    fn getauxval(t: usize) -> usize;
     fn geteuid() -> u32;
     fn getegid() -> u32;
     fn setresuid(r: u32, e: u32, s: u32) -> c_int;
@@ -57,6 +58,7 @@ const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const ENXIO: i64 = 6;
 const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
 const EBUSY: i64 = 16;
 const ENODEV: i64 = 19;
 const EINVAL: i64 = 22;
@@ -778,6 +780,72 @@ fn proc_file(n: &Net, c: &mut Check) {
     c.eq("lines", hit, 1);
 }
 
+/// Limits for each user are LeandrOS's own; everything else holds on Linux too.
+fn on_leandros() -> bool { let v = unsafe { getauxval(256) }; v != 0 && v != 0xffff_ffff }
+
+/// Try for some seconds: what was closed may be given back a little later.
+fn soon(mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if f() { return true; }
+        if t0.elapsed() > Duration::from_secs(5) { return false; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Many sockets and long filters: a user gets a share of them, all of those work, and closing gives them back.
+fn share(n: &Net, c: &mut Check) {
+    let mut v: Vec<Sock> = Vec::new();
+    let mut last = 0;
+    while v.len() < 400 {
+        last = Sock::raw_open(RAW, 0);
+        if last < 0 { break; }
+        v.push(Sock(last as c_int));
+    }
+    if on_leandros() { c.eq("one more than the share", last, -ENOBUFS); }
+    c.ok("fewer than 200 sockets", v.len() >= 200);
+    c.eq("bind", v.iter().filter(|s| s.bind(&sll(n.b, TEST, None)) != 0).count(), 0);
+    let tx = v.pop().unwrap();
+    c.eq("bind the sender", tx.bind(&sll(n.a, TEST, None)), 0);
+    c.ok("send", tx.send(&frame(n.mb, n.ma, TEST, b"to all"), None) > 0);
+    c.eq("without the frame", v.iter().filter(|s| s.recv_max(100, 0, 5000).is_err()).count(), 0);
+    // The longest filter there is: 4096 instructions that load a constant, and accept.
+    let mut f: Vec<Insn> = (0..4095).map(|k| Insn { code: 0, jt: 0, jf: 0, k }).collect();
+    f.push(Insn { code: 6, jt: 0, jf: 0, k: 0xffff });
+    let r: Vec<i64> = v.iter().take(20).map(|s| s.filter(&f)).collect();
+    let ok = r.iter().take_while(|&&e| e == 0).count();
+    c.ok("fewer than 16 long filters", ok >= 16);
+    c.ok("another error than ENOMEM", r[ok..].iter().all(|&e| e == -ENOMEM));
+    if on_leandros() { c.ok("no limit for filters", ok < 20); }
+    drop(v);
+    c.ok("not given back", soon(|| (0..200).map(|_| Sock::raw_open(RAW, 0)).filter(|&s| s >= 0).map(|s| Sock(s as c_int)).collect::<Vec<_>>().len() == 200));
+    let s = Sock::open(RAW, 0);
+    c.ok("filter share not given back", soon(|| s.filter(&f) == 0));
+}
+
+/// The pages of a ring whose socket is closed count for the user until they are unmapped too.
+fn ring_mapped(_: &Net, c: &mut Check) {
+    const LEN: usize = 1 << 20;
+    let ring = || -> Result<Map, i64> {
+        let s = Sock::open(RAW, 0);
+        let v = s.set(SOL_PACKET, 10, &1i32);
+        if v != 0 { return Err(v); }
+        match s.set(SOL_PACKET, 5, &[4096u32, (LEN / 4096) as u32, 2048, (LEN / 2048) as u32]) { 0 => Map::try_new(&s, LEN), e => Err(e) }
+    };
+    let mem: usize = std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|l| l.split_whitespace().next()?.parse().ok()).unwrap_or(0) * 1024;
+    // Twice what one user can have.
+    let max = if on_leandros() { mem / 16 / LEN } else { 16 };
+    let mut v = Vec::new();
+    let mut e = 0;
+    while v.len() < max { match ring() { Ok(m) => v.push(m), Err(x) => { e = x; break; } } }
+    c.ok("fewer than 8 rings", v.len() >= 8);
+    c.ok("ring not zeroed", v.iter().all(|m| m.u32(0) == 0 && m.u32(LEN - 4) == 0));
+    if on_leandros() { c.eq("closed rings that are mapped", e, -ENOMEM); }
+    drop(v);
+    c.ok("not given back", soon(|| ring().is_ok()));
+}
+
 /// Sockets come and go while frames pass.
 fn churn(n: &Net, c: &mut Check) {
     static STOP: AtomicBool = AtomicBool::new(false);
@@ -821,7 +889,8 @@ fn main() {
     let tests: &[(&str, fn(&Net, &mut Check))] = &[
         ("raw", raw), ("dgram", dgram), ("directions", directions), ("lengths", lengths), ("filter", filter),
         ("statistics", statistics), ("errors", errors), ("membership", membership), ("control", control), ("ring_v2", ring_v2), ("ring_v3", ring_v3), ("wakes", wakes),
-        ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("churn", churn),
+        ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("share", share), ("ring_mapped", ring_mapped),
+        ("churn", churn),
         ("removed", removed),
     ];
     for (name, f) in tests {

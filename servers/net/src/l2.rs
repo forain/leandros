@@ -65,7 +65,7 @@ pub(crate) fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid)
 fn out_port(v: &mut crate::vifsel::VifTable, p: Sid, f: &[u8]) {
     let Some(x) = v[p as usize].as_ref() else { return };
     if !x.admin_up { return; }
-    if crate::packet::on() { crate::packet::tap(&crate::tunbe::at(x), f, true); }
+    if crate::packet::on(x.netns) { crate::packet::tap(&crate::tunbe::at(x), f, true); }
     let peer = x.peer;
     if peer != NO_PEER { push(v, peer, f, NO_PEER); }
 }
@@ -85,49 +85,52 @@ pub(crate) fn deliver(br: Sid, port: Sid, f: &[u8]) {
 /// Switch `frames` that entered bridge `br` at `in_port` (a port sid, or `br`
 /// itself for frames the bridge's own stack transmitted).
 pub(crate) fn forward(br: Sid, in_port: Sid, frames: Vec<Vec<u8>>) {
-    let mut any = false;
-    {
-        let mut v = VIFS.lock();
-        let Some(b) = v[br as usize].as_ref() else { return };
-        if b.kind != VifKind::Bridge || !b.admin_up { return; }
-        let bmac = b.mac;
-        let ports: Vec<Sid> = (0..v.len()).filter(|&i| v[i].as_ref()
-            .map_or(false, |x| x.master == br && x.admin_up && x.kind == VifKind::Veth)).map(|i| i as Sid).collect();
-        let mut s = L2.lock();
-        let ageing = s.cfg.iter().find(|e| e.0 == br).map_or(DEFAULT_CFG.ageing, |e| e.1.ageing) as u64;
-        let now = now_cs();
-        if s.fdb.len() >= FDB_CAP / 2 { s.fdb.retain(|e| now.saturating_sub(e.t) < ageing); }
-        for f in frames {
-            if f.len() < 14 { continue; }
-            let dst: [u8; 6] = f[0..6].try_into().unwrap();
-            let src: [u8; 6] = f[6..12].try_into().unwrap();
-            // Learn.
-            if in_port != br && src[0] & 1 == 0 && src != [0; 6] {
-                if let Some(e) = s.fdb.iter_mut().find(|e| e.br == br && e.mac == src) { e.port = in_port; e.t = now; }
-                else {
-                    if s.fdb.len() >= FDB_CAP { s.fdb.remove(0); }
-                    s.fdb.push(Ent { br, mac: src, port: in_port, t: now });
-                }
-            }
-            let flood = |v: &mut crate::vifsel::VifTable, to_bridge: bool| {
-                for &p in ports.iter().filter(|&&p| p != in_port) { out_port(v, p, &f); }
-                if to_bridge && in_port != br { push(v, br, &f, in_port); }
-            };
-            if dst[0] & 1 != 0 {
-                flood(&mut v, true);
-            } else if dst == bmac {
-                if in_port != br { push(&mut v, br, &f, in_port); }
-            } else {
-                let hit = s.fdb.iter().find(|e| e.br == br && e.mac == dst && now.saturating_sub(e.t) < ageing)
-                    .map(|e| e.port).filter(|p| ports.contains(p));
-                match hit {
-                    Some(p) if p == in_port => {}
-                    Some(p) => out_port(&mut v, p, &f),
-                    None => flood(&mut v, false),
-                }
-            }
-            any = true;
-        }
-    }
+    let any = forward_in(&mut VIFS.lock(), br, in_port, frames);
     if any { drivers::netdev::kick(); }
+}
+
+/// [`forward`] for a caller that has the table; true: call `kick` after it.
+pub(crate) fn forward_in(v: &mut crate::vifsel::VifTable, br: Sid, in_port: Sid, frames: Vec<Vec<u8>>) -> bool {
+    let mut any = false;
+    let Some(b) = v[br as usize].as_ref() else { return false };
+    if b.kind != VifKind::Bridge || !b.admin_up { return false; }
+    let bmac = b.mac;
+    let ports: Vec<Sid> = (0..v.len()).filter(|&i| v[i].as_ref()
+        .map_or(false, |x| x.master == br && x.admin_up && x.kind == VifKind::Veth)).map(|i| i as Sid).collect();
+    let mut s = L2.lock();
+    let ageing = s.cfg.iter().find(|e| e.0 == br).map_or(DEFAULT_CFG.ageing, |e| e.1.ageing) as u64;
+    let now = now_cs();
+    if s.fdb.len() >= FDB_CAP / 2 { s.fdb.retain(|e| now.saturating_sub(e.t) < ageing); }
+    for f in frames {
+        if f.len() < 14 { continue; }
+        let dst: [u8; 6] = f[0..6].try_into().unwrap();
+        let src: [u8; 6] = f[6..12].try_into().unwrap();
+        // Learn.
+        if in_port != br && src[0] & 1 == 0 && src != [0; 6] {
+            if let Some(e) = s.fdb.iter_mut().find(|e| e.br == br && e.mac == src) { e.port = in_port; e.t = now; }
+            else {
+                if s.fdb.len() >= FDB_CAP { s.fdb.remove(0); }
+                s.fdb.push(Ent { br, mac: src, port: in_port, t: now });
+            }
+        }
+        let flood = |v: &mut crate::vifsel::VifTable, to_bridge: bool| {
+            for &p in ports.iter().filter(|&&p| p != in_port) { out_port(v, p, &f); }
+            if to_bridge && in_port != br { push(v, br, &f, in_port); }
+        };
+        if dst[0] & 1 != 0 {
+            flood(v, true);
+        } else if dst == bmac {
+            if in_port != br { push(v, br, &f, in_port); }
+        } else {
+            let hit = s.fdb.iter().find(|e| e.br == br && e.mac == dst && now.saturating_sub(e.t) < ageing)
+                .map(|e| e.port).filter(|p| ports.contains(p));
+            match hit {
+                Some(p) if p == in_port => {}
+                Some(p) => out_port(v, p, &f),
+                None => flood(v, false),
+            }
+        }
+        any = true;
+    }
+    any
 }
