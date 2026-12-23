@@ -1006,7 +1006,7 @@ fn push_esc(v: &mut Text, s: &[u8]) {
 /// [`ns_mountpoint`] of mount `i`, escaped, without memory of its own (the namespace lock is held).
 fn push_mountpoint(v: &mut Text, t: &[Mnt], mut i: usize) {
     let (mut chain, mut n) = ([0u32; 256], 0);
-    while n < chain.len() {
+    for _ in 0..chain.len() { // a limit on the steps, not only on the names: a `/` mount adds none
         let m = &t[i];
         if m.parent == 0 { break; }
         if &*m.mp != b"/" { chain[n] = i as u32; n += 1; }

@@ -4499,11 +4499,14 @@ impl AddressSpace {
                 }, true),
             };
             if pages && kind != RssKind::None {
+                let skip = (from - r.start) / PAGE_SIZE; // pages already reported with the neighbour below
                 if first {
-                    st.rss = r.resident_pages();
+                    st.rss = if skip == 0 { r.resident_pages() }
+                             else if r.lazy { r.lazy_pages.present_from(skip).count() }
+                             else { r.resident_pages().saturating_sub(skip) };
                     st.anon = match kind {
                         RssKind::Anon => st.rss,
-                        RssKind::File => r.file_anon_split().1,
+                        RssKind::File => r.file_anon_split().1.min(st.rss), // the split is of the whole VMA
                         _ => 0,
                     };
                     if !r.lazy {
@@ -4517,7 +4520,7 @@ impl AddressSpace {
                     // Linux counts mappings (mapcount), so a shared page only
                     // one process maps is Private_* there, not Shared_*.
                     let backing = if st.shared { 1 } else { 0 };
-                    for (pi, phys) in r.lazy_pages.present_from(cur.page) {
+                    for (pi, phys) in r.lazy_pages.present_from(cur.page.max(skip)) {
                         if spent >= budget_pages {
                             cur.partial = Some(st);
                             cur.page = pi.max(1);

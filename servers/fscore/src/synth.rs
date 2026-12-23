@@ -54,8 +54,8 @@ pub type ShowTok = Arc<dyn Fn(&mut Vec<u8>, &Cx, u64) -> Result<(), Errno> + Sen
 #[derive(Default)]
 pub struct SeqCur { pub pos: u64, pub aux: Option<alloc::boxed::Box<dyn core::any::Any + Send>> }
 /// Appends the next whole records from `SeqCur::pos` on (about a page; a single longer record is allowed) and moves the position.
-/// `Ok(true)`: there may be more, `Ok(false)`: this was the end. Called with no lock held. After an error the position still
-/// names the first record that was not delivered, so the next read tries again.
+/// `Ok(true)`: there may be more, `Ok(false)`: this was the end. Called with no lock held. On an error the reader drops the piece
+/// and puts the position back to where it was before the call, so the next read makes the same records again.
 pub type SeqNext = Arc<dyn Fn(&mut SeqCur, &mut Vec<u8>, &Cx, u64) -> R<bool> + Send + Sync>;
 /// [`ShowTok`] into page-sized pieces; a text with `oom()` set fails the read with ENOMEM.
 pub type ShowPages = Arc<dyn Fn(&mut Text, &Cx, u64) -> R<()> + Send + Sync>;
@@ -806,9 +806,10 @@ impl Synth {
             s.buf.clear();
             if s.buf.capacity() > 2 * SEQ_PIECE { s.buf = Vec::new(); } // one long record does not keep its memory
             if s.buf.try_reserve_exact(SEQ_PIECE).is_err() { err = Some(ENOMEM); break; }
+            let pos = s.cur.pos;
             match next(&mut s.cur, &mut s.buf, cx, tok) {
                 Ok(more) => s.eof = !more,
-                Err(e) => { s.buf.clear(); err = Some(e); break; }
+                Err(e) => { s.buf.clear(); s.cur = SeqCur { pos, aux: None }; err = Some(e); break; }
             }
         }
         s.cur.aux = None;

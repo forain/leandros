@@ -3390,13 +3390,17 @@ pub fn proc_gated_open(vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Resul
 pub fn proc_gated_next(file: &[u8], tok: u64, c: &mut fscore::synth::SeqCur, out: &mut alloc::vec::Vec<u8>) -> Result<bool, i32> {
     let Some(tg) = proc_tok_target(tok) else { return Ok(false) };
     let kind = match file {
-        b"environ" => return procmem::args_next(tg, true, c, out),
-        b"maps" => MapsKind::Maps,
-        b"smaps" => MapsKind::Smaps,
-        b"smaps_rollup" => MapsKind::Rollup,
+        b"maps" => Some(MapsKind::Maps),
+        b"smaps" => Some(MapsKind::Smaps),
+        b"smaps_rollup" => Some(MapsKind::Rollup),
+        b"environ" => None,
         _ => return Ok(false),
     };
-    procmem::maps_next(tg, kind, c, out)
+    let r = match kind { Some(k) => procmem::maps_next(tg, k, c, out), None => procmem::args_next(tg, true, c, out) };
+    // An exec since the check above (the generation moves before the new address space can be seen): the piece may show the new
+    // image, perhaps a set-user-ID one the gate never allowed. Nothing of it goes out.
+    if proc_tok_target(tok).is_none() { out.clear(); return Ok(false); }
+    r
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
