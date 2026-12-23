@@ -9216,11 +9216,16 @@ pub fn leave_shared(mount_point: &str, port: u32) -> Option<isize> {
     }
     for mp in others {
         let ms = mounts[slot_idx].as_deref_mut()?;
+        // The volume's flags become those of the mount that takes over.
+        use vfs_server::{alias, mnt::{MNT_NODEV, MNT_NOEXEC}};
+        let (had, nosuid) = (alias::mount_info(&mp).map_or(0, |i| i.1), !alias::suid_at(&mp));
+        let fl = vfs_server::MountFlags { rdonly: ms.read_only, nosuid, nodev: had & MNT_NODEV != 0, noexec: had & MNT_NOEXEC != 0 };
         let moved = vfs_server::alias::promote(mount_point.as_bytes(), dev, &mp, |new| {
             let Ok(n) = core::str::from_utf8(new) else { return false };
             let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
             if !vfs_server::rename_mount(mount_point, port, n) { return false; }
             ms.mount_prefix = n;
+            vfs_server::set_mount_flags(port, fl);
             true
         });
         if moved { return Some(0); }
