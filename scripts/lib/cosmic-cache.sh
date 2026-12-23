@@ -15,7 +15,9 @@
 # the contents of the sysroot it links ($DYN_S3/sysroot-<arch>, scripts/toolchain/dyn/sysroot.sh).
 # Uncertain input => it belongs in the key: a wrong reuse is worse than a rebuild.
 #
-# Concurrency: flock on the key serialises two trees that miss at once (the loser then hits);
+# Concurrency: flock on the key serialises two trees that miss at once (the loser then hits), and
+# flock on the source tree serialises different builds in one target dir ($M6/src/<app>/target is
+# shared by all worktrees) from the removal of the old binaries until the new ones are copied out;
 # the store is temp dir + `mv -T` (store-if-absent). Prune keeps the newest COSMIC_CACHE_KEEP (6)
 # keys per binary name.
 
@@ -103,6 +105,8 @@ cosmic_cache_build() {
     exec 9>"$root/.lock-$key"; flock 9
     ok=1; for sp in "${names[@]}"; do [ -f "$dir/$sp" ] || ok=0; done
     if [ $ok = 1 ]; then echo "[cosmic-cache] hit $label $arch $k8"; exit 20; fi
+    # Always after the key's lock, never the other way round.
+    exec 8>"$root/.lock-src-$(printf '%s' "$(cd "$src" && pwd -P)" | sha1sum | cut -c1-16)"; flock 8
     echo "[cosmic-cache] miss $label $arch $k8"
     mkdir -p "$root/.last-inputs"; cp "$man" "$root/.last-inputs/$label-$arch.txt"
     for sp in "${sps[@]}"; do rm -f "${sp%%|*}"; done   # build-rust.sh's exit status does not reflect cargo's
