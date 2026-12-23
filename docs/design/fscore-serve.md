@@ -81,7 +81,7 @@ mount option `fscore=0|1` per mount.
   filesystem (`InodeOps::remote_access` = FUSE_ACCESS, ENOSYS remembered); sticky and `protected_hardlinks` run under
   NOPERM too; chmod clears S_ISGID through `chmod_filter_mode_c`; one `Serve::kill_priv` (`kill_priv_at` for the
   direct data path) drops set-id bits before write, ftruncate, O_TRUNC open, fallocate, and chown drops them
-  itself; `InodeOps::create_open` sends the caller's open flags in one CREATE and returns the handle (no per-ino
+  and `security.capability` itself; `InodeOps::create_open` sends the caller's open flags in one CREATE and returns the handle (no per-ino
   parking; EEXIST without O_EXCL drops the negative dentry and re-opens; the handle is released on EMFILE and on a
   refused entry); rename checks flags, ancestor loops (EINVAL / ENOTEMPTY), dir/non-dir types, same-inode no-op,
   sticky on both sides, MAY_WRITE on a directory moved to another parent, and only ENOENT means "no target";

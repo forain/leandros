@@ -1,0 +1,154 @@
+//! fs.protected_symlinks, protected_hardlinks, protected_regular and protected_fifos (proc(5), Documentation/admin-guide/
+//! sysctl/fs.rst): what may be followed, linked and opened with O_CREAT in directories that several users write to.
+//! Root mode; three users: root, PRIVTEST_UID and another one.
+
+use crate::sys::*;
+use core::ffi::c_void;
+
+const OTHER: u32 = 4242;
+const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
+const ELOOP: i32 = 40;
+const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
+
+extern "C" { fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
+
+struct Dir { d: Buf<96>, tag: Buf<48> }
+impl Dir { fn f(&self, n: &str) -> Buf<128> { bf!(128, "{}/{}", self.d.s(), n) } }
+
+unsafe fn try_open(p: *const u8, fl: i32) -> i64 { let fd = open(p, fl, 0o600u32); if fd >= 0 { close(fd); 0 } else { -1 } }
+/// 0 or -1 with errno, as `expect` takes it.
+unsafe fn want(d: &Dir, what: &str, r: i64, w: i32) { let e = errno(); let n = bf!(160, "sticky_{}_{}", d.tag.s(), what); set_errno(e); expect(n.s(), r, w); }
+
+/// Links, files and FIFOs of the calling user in `d`, named by `who`.
+unsafe fn fill(d: &Dir, who: &str) {
+    symlink(b"../target\0".as_ptr(), d.f(&bf!(16, "{}l", who).s()).p());
+    symlink(b"../inside\0".as_ptr(), d.f(&bf!(16, "{}d", who).s()).p());
+    symlink(b"../new\0".as_ptr(), d.f(&bf!(16, "{}n", who).s()).p());
+    let f = d.f(&bf!(16, "{}f", who).s());
+    let fd = open(f.p(), O_CREAT | O_WRONLY | O_EXCL, 0o600u32);
+    if fd >= 0 { fchmod(fd, 0o666); close(fd); }
+    let p = d.f(&bf!(16, "{}p", who).s());
+    mknod(p.p(), S_IFIFO | 0o600, 0);
+    chmod(p.p(), 0o666);
+}
+unsafe fn fill_as(a: *mut c_void) {
+    let (d, uid, who) = &*(a as *const (*const Dir, u32, &str));
+    let gid = [*uid, g()];
+    if setgroups(2, gid.as_ptr()) != 0 || setgid(*uid) != 0 || setuid(*uid) != 0 { add_fail(1); return; }
+    fill(&**d, who);
+}
+
+/// What the caller meets in a sticky directory of root's that everyone may write to. `own`, `others`: whose entries.
+unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
+    let n = |o: &str, k: &str| d.f(&bf!(16, "{}{}", o, k).s());
+    let t = |what: &str, r: i64, w: i32| want(d, bf!(96, "{}_{}", who, what).s(), r, w);
+    let mut st = Stat::new();
+    let (l, dl, new, f, p) = (n(others, "l"), n(others, "d"), n(others, "n"), n(others, "f"), n(others, "p"));
+    t("follow_other_eacces", try_open(l.p(), O_RDONLY), EACCES);
+    t("stat_other_eacces", stat(l.p(), &mut st) as i64, EACCES);
+    t("lstat_other_ok", lstat(l.p(), &mut st) as i64, 0);
+    t("nofollow_other_eloop", try_open(l.p(), O_RDONLY | O_NOFOLLOW), ELOOP);
+    t("create_through_other_eacces", try_open(new.p(), O_CREAT | O_WRONLY), EACCES);
+    // Only the last component is judged.
+    t("way_through_other_ok", try_open(bf!(160, "{}/file", dl.s()).p(), O_RDONLY), 0);
+    t("dir_link_other_eacces", try_open(dl.p(), O_RDONLY), EACCES);
+    t("open_other_ok", try_open(f.p(), O_RDWR), 0);
+    t("creat_other_eacces", try_open(f.p(), O_RDWR | O_CREAT), EACCES);
+    t("creat_excl_other_eexist", try_open(f.p(), O_RDWR | O_CREAT | O_EXCL), EEXIST);
+    t("fifo_other_ok", try_open(p.p(), O_RDWR | O_NONBLOCK), 0);
+    t("fifo_creat_other_eacces", try_open(p.p(), O_RDWR | O_NONBLOCK | O_CREAT), EACCES);
+    // One's own, and what the owner of the directory made.
+    for (o, w) in [(own, "own"), ("r", "dir_owner")] {
+        t(bf!(48, "follow_{}_ok", w).s(), try_open(n(o, "l").p(), O_RDONLY), 0);
+        t(bf!(48, "creat_{}_ok", w).s(), try_open(n(o, "f").p(), O_RDWR | O_CREAT), 0);
+        t(bf!(48, "fifo_creat_{}_ok", w).s(), try_open(n(o, "p").p(), O_RDWR | O_NONBLOCK | O_CREAT), 0);
+    }
+}
+unsafe fn guarded_user(a: *mut c_void) {
+    if drop_to(u(), g()) < 0 { out!("sticky: FAIL (drop)\n"); add_fail(1); return; }
+    let ds = &*(a as *const [Dir; 3]);
+    guarded(&ds[0], "user", "u", "o");
+    for d in &ds[1..] {
+        // Not sticky: nothing is refused. Sticky, only a group writes: files with O_CREAT are, FIFOs and links are not.
+        let sticky = d.d.s().ends_with('g');
+        want(d, "follow_other_ok", try_open(d.f("ol").p(), O_RDONLY), 0);
+        want(d, if sticky { "creat_other_eacces" } else { "creat_other_ok" }, try_open(d.f("of").p(), O_RDWR | O_CREAT), if sticky { EACCES } else { 0 });
+        want(d, "fifo_creat_other_ok", try_open(d.f("op").p(), O_RDWR | O_NONBLOCK | O_CREAT), 0);
+    }
+    let k = bf!(64, "/proc/sys/fs/protected_{}", NAMES[0].0);
+    want(&ds[0], "sysctl_read_user_eacces", try_open(k.p(), O_RDONLY), EACCES);
+}
+
+/// The value of a sysctl, or 0.
+unsafe fn knob(i: usize) -> u8 {
+    let fd = open(bf!(64, "/proc/sys/fs/protected_{}", NAMES[i].0).p(), O_RDONLY);
+    let mut b = [0u8; 8];
+    if fd < 0 || read(fd, b.as_mut_ptr() as *mut c_void, 8) != 2 || b[1] != b'\n' { b[0] = 0; }
+    if fd >= 0 { close(fd); }
+    b[0]
+}
+unsafe fn knob_set(i: usize, v: u8) -> i64 {
+    let fd = open(bf!(64, "/proc/sys/fs/protected_{}", NAMES[i].0).p(), O_WRONLY);
+    if fd < 0 { return -1; }
+    let r = write(fd, [v, b'\n'].as_ptr() as *const c_void, 2);
+    let e = errno(); close(fd); set_errno(e);
+    if r == 2 { 0 } else { -1 }
+}
+
+unsafe fn cases_in(base: &str, fs: &str) {
+    let top = bf!(80, "{}/privtest.{}.prot", base, getpid());
+    let mk = |k: &str| Dir { d: bf!(96, "{}/{}", top.s(), k), tag: bf!(48, "{}_{}", fs, match k { "s" => "sticky", "g" => "group", _ => "plain" }) };
+    let ds = [mk("s"), mk("p"), mk("g")];
+    if mkdir(top.p(), 0o755) != 0 { skip(bf!(64, "sticky_{}", fs).s(), "cannot create a directory"); return; }
+    let put = |n: &str| { let fd = open(bf!(128, "{}/{}", top.s(), n).p(), O_CREAT | O_WRONLY, 0o644u32); if fd >= 0 { close(fd); } };
+    put("target");
+    let inside = bf!(128, "{}/inside", top.s());
+    mkdir(inside.p(), 0o755);
+    put("inside/file");
+    for (d, m) in ds.iter().zip([0o1777u32, 0o777, 0o1770]) {
+        mkdir(d.d.p(), 0o700);
+        chown(d.d.p(), 0, g());
+        chmod(d.d.p(), m);
+        fill(d, "r");
+        for (uid, who) in [(u(), "u"), (OTHER, "o")] {
+            let mut a = (d as *const Dir, uid, who);
+            add_fail(in_child(fill_as, &mut a as *mut _ as *mut c_void));
+        }
+    }
+    add_fail(in_child(guarded_user, &ds as *const _ as *mut c_void));
+    // Root is no exception.
+    let s = &ds[0];
+    want(s, "root_follow_other_eacces", try_open(s.f("ol").p(), O_RDONLY), EACCES);
+    want(s, "root_creat_other_eacces", try_open(s.f("of").p(), O_RDWR | O_CREAT), EACCES);
+    want(s, "root_create_through_other_eacces", try_open(s.f("on").p(), O_CREAT | O_WRONLY), EACCES);
+    want(s, "root_open_other_ok", try_open(s.f("of").p(), O_RDWR), 0);
+    let new = bf!(128, "{}/new", top.s());
+    want(s, "nothing_created", access(new.p(), 0) as i64, ENOENT);
+    // Switched off, each rule is gone.
+    for (i, f, fl) in [(0, "ol", O_RDONLY), (2, "of", O_RDWR | O_CREAT), (3, "op", O_RDWR | O_NONBLOCK | O_CREAT)] {
+        let old = knob(i);
+        if knob_set(i, b'0') == 0 {
+            want(s, bf!(48, "{}_off_ok", NAMES[i].0).s(), try_open(s.f(f).p(), fl), 0);
+            knob_set(i, if old != 0 { old } else { NAMES[i].1 });
+        }
+    }
+    for d in &ds {
+        for w in ["r", "u", "o"] { for k in ["l", "d", "n", "f", "p"] { unlink(d.f(bf!(16, "{}{}", w, k).s()).p()); } }
+        rmdir(d.d.p());
+    }
+    unlink(new.p()); unlink(bf!(128, "{}/target", top.s()).p()); unlink(bf!(128, "{}/file", inside.s()).p());
+    rmdir(inside.p()); rmdir(top.p());
+}
+
+pub unsafe fn root_sticky_cases() {
+    if u() == OTHER || g() == OTHER { skip("sticky_*", "PRIVTEST_UID is the other user"); return; }
+    for (i, (n, on, bad)) in NAMES.iter().enumerate() {
+        let v = knob(i);
+        check(bf!(64, "protected_{}_default", n).s(), v == *on, "not the usual value");
+        expect(bf!(64, "protected_{}_range_einval", n).s(), knob_set(i, *bad), EINVAL);
+        check(bf!(64, "protected_{}_kept", n).s(), knob(i) == v, "changed by a refused write");
+    }
+    cases_in("/tmp", "tmp");
+    cases_in("/dev/shm", "shm");
+    cases_in("/home", "home");
+}
