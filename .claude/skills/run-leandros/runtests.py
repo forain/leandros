@@ -151,7 +151,7 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
   ledger RUNTESTS_FLAKE_LEDGER (default /data/bq-logs/flake-ledger.tsv: date, suite, arch, ref, tries).
   A failed attempt leaves no fail/ evidence of its own: a pass on retry leaves only the ledger row; if the last attempt
   fails too, its single fail/<NN>-<name>/ dir holds attempts-tail.txt (the earlier attempts' last 60 lines).
-  Commands in NO_RETRY (fpostest) are never retried: one failed attempt is the verdict.
+  Commands in NO_RETRY (fpostest, f2fsdiotest) are never retried: one failed attempt is the verdict.
   RUNTESTS_FORCE_FAIL_ONCE=<regex> (tests only) fails the first attempt of matching commands.
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
@@ -790,6 +790,7 @@ SUITES = {
                 # A late-answering virtio-blk lock holder must not leave other CPUs without timer ticks
                 # (lane f2fswatchdog; own boot, ~2.5 min).
                 "host:blkstealtest.py",
+                "host:f2fsdiotest.py", "host:f2fsdiotest.py --dev nvme",
                 "host:f2fsgctest.py",  # default factor 8: the 2026-11-15 statfs/ENOSPC bug only showed at churn round 27
                 # Vulkan swapchain on a Wayland surface presented to cosmic-comp (--venus, x86_64 only; own boot, ~3 min).
                 "host:vkwltest.py",
@@ -1006,6 +1007,8 @@ SUITES = {
     "f2fsckpt": PARTS["host:f2fsckpttest.py"],
     "trialwatch": PARTS["host:trialwatchtest.py"],
     "f2fsgc": ["host:f2fsgctest.py"],
+    # Blocks freed under a running O_DIRECT read, on a small slow volume where they are used again at once (own boots).
+    "f2fsdio": ["host:f2fsdiotest.py", "host:f2fsdiotest.py --dev nvme"],
     "a64acpi": ["host:a64acpitest.py"],
     "blank": ["host:blanktest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
@@ -1283,12 +1286,13 @@ HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
+HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 
 
 # A failure of these is never load: they count lost and repeated bytes of races, so one bad attempt is a bug and a pass
 # on the retry must not hide it.
-NO_RETRY = re.compile(r"/bin/fpostest\b")
+NO_RETRY = re.compile(r"/bin/fpostest\b|host:f2fsdiotest\.py")
 
 
 def flaky_evidence(rdir, cmd, attempt, r, fails):
