@@ -1104,6 +1104,35 @@ pub fn rollback<D: Disk>(f: &mut Fat<D>) -> R<String> {
     Ok(format!("rolled back: s{} -> s{}", cur, p))
 }
 
+/// `boot_partition=` as the firmware reads `autoboot.txt` for a boot that asks
+/// for no partition: the last value in `[all]` or before the first section.
+/// Values under any other filter (`[tryboot]`, ...) are not for a plain boot.
+pub fn autoboot_partition(txt: &[u8]) -> Option<u32> {
+    let (mut all, mut p) = (true, None);
+    for l in String::from_utf8_lossy(txt).lines() {
+        let l = l.split('#').next().unwrap_or("").trim();
+        if let Some(sec) = l.strip_prefix('[') {
+            all = sec.trim_end_matches(']').trim().eq_ignore_ascii_case("all");
+        } else if let Some(v) = l.strip_prefix("boot_partition=") {
+            if all { p = v.trim().parse().ok(); }
+        }
+    }
+    p
+}
+
+/// What a plain reboot or a power cycle boots. The file decides between the two
+/// systems of a dual-boot card; if it is lost, LeandrOS starts instead of Linux.
+fn autoboot_line<D: Disk>(f: &mut Fat<D>) -> R<String> {
+    let Some(en) = f.lookup("autoboot.txt")? else {
+        return Ok("autoboot.txt absent: a plain reboot boots this partition (LeandrOS)\n".into());
+    };
+    let t = f.read_file(&en)?;
+    Ok(match autoboot_partition(&t) {
+        Some(p) => format!("autoboot.txt len={} boot_partition={}: a plain reboot boots partition {}\n", t.len(), p, p),
+        None => format!("autoboot.txt len={} without a boot_partition for a plain boot: this partition (LeandrOS) boots\n", t.len()),
+    })
+}
+
 pub fn status<D: Disk>(f: &mut Fat<D>, sys: &dyn Sys) -> R<String> {
     let st = load(f)?;
     let mut s = String::new();
@@ -1111,6 +1140,7 @@ pub fn status<D: Disk>(f: &mut Fat<D>, sys: &dyn Sys) -> R<String> {
     s += &format!("fat32 spc={} data0={} clusters={} free={} ({} MiB) data0%8={}\n", f.spc, f.data0, f.ncl, free, free as u64 * f.cluster_bytes() >> 20, f.data0 % 8);
     s += &format!("config.txt len={} sha8={} os_prefix={}\n", st.cfg.len(), &sha(&st.cfg)[..8], st.cur.map_or("none".into(), |n| format!("slots/s{}/", n)));
     s += &format!("tryboot.txt os_prefix={} pending-sectors={:?}\n", st.tb_slot.map_or("none".into(), |n| format!("slots/s{}/", n)), diff_sectors(&st.cfg, &st.tb));
+    s += &autoboot_line(f)?;
     for (n, i) in st.infos.iter().enumerate() {
         s += &format!("s{} state={} tag={} klen={} k8={} ilen={} i8={}\n", n, i.state, i.tag, i.klen, i.kernel.get(..8).unwrap_or("-"), i.ilen, i.initrd.get(..8).unwrap_or("-"));
     }

@@ -512,8 +512,20 @@ fn power_loss_body(c: Card) {
         no_secret(&er);
         let st = status(&mut f, &s1).unwrap();
         assert!(st.contains("MISMATCH"));
+        assert!(st.contains("autoboot.txt absent"), "{}", st);
         no_secret(&st);
     }
+}
+
+#[test]
+fn autoboot_partition_as_the_firmware_reads_it() {
+    let p = |t: &str| autoboot_partition(t.as_bytes());
+    assert_eq!(p("[all]\nboot_partition=3\n"), Some(3));
+    assert_eq!(p("boot_partition=2\r\n[tryboot]\r\nboot_partition=1\r\n"), Some(2));
+    assert_eq!(p("[tryboot]\nboot_partition=1\n[ALL]\nboot_partition=3 # Linux\n"), Some(3));
+    assert_eq!(p("[tryboot]\nboot_partition=1\n"), None);
+    assert_eq!(p("#boot_partition=3\n"), None);
+    assert_eq!(p(""), None);
 }
 
 #[test]
