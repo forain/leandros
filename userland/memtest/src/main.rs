@@ -48,6 +48,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == 0 { lazy_child(false); }
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
+        // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
+        if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() { 0 } else { 1 }; }
         // `memtest leak`: only the per-death residual check.
         if *a == b'l' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'k' {
             if argc >= 3 { ALT_TRUE = *argv.add(2); }
@@ -4930,6 +4932,76 @@ unsafe fn private_map_ops(mib: usize, rounds: usize) -> bool {
     ok
 }
 
+#[cfg(target_arch = "x86_64")] const SYS_FALLOCATE_TL: usize = 285;
+#[cfg(target_arch = "aarch64")] const SYS_FALLOCATE_TL: usize = 47;
+
+/// `mm.tmplazy=1`: a private map of a small tmpfs file behaves as on Linux: SIGBUS past EOF, write(2) shows in pages not
+/// stored to, MADV_DONTNEED gives the file's bytes again, a truncate takes the private copies past the new end too, a hole
+/// punch does not, a tail grown by mremap never lets a store through to the file, and mapping alone costs no memory.
+unsafe fn test_private_tmpfs_lazy() -> bool {
+    let name = b"private_tmpfs_lazy\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    const N: usize = 40; // more than one fault-around window
+    let path = b"/tmp/.tmplazy\0";
+    let fd = pc_make_file(path, N, 0x31);
+    if fd < 0 { say(b"  create failed\0"); return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let byte = |pg: usize| { let mut b = [0u8; 1]; if pread_all(fd, pg * PAGE, b.as_mut_ptr(), 1) { b[0] as i32 } else { -1 } };
+    let p = mmap(core::ptr::null_mut(), (N + 2) * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if p as isize == -1 { say(b"  map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let rd = |pg: usize| core::ptr::read_volatile(p.add(pg * PAGE)) as i32;
+    chk((0..N).all(|i| rd(i) == byte(i)), b"  wrong data\0");
+    chk(child_signal(|| { let _ = rd(N); }) == 7, b"  read past EOF did not SIGBUS\0");
+    chk(child_signal(|| { core::ptr::write_volatile(p.add((N + 1) * PAGE), 1); }) == 7, b"  store past EOF did not SIGBUS\0");
+    // A private store, and a later write(2) to both kinds of pages.
+    let b3 = byte(3);
+    core::ptr::write_volatile(p.add(3 * PAGE), 0xEE);
+    chk(rd(3) == 0xEE && byte(3) == b3, b"  private store reached the file\0");
+    chk(fd_fill_page(fd, 3, 0x51) && fd_fill_page(fd, 4, 0x52), b"  write failed\0");
+    chk(rd(3) == 0xEE, b"  write(2) replaced a private copy\0");
+    chk(rd(4) == 0x52, b"  write(2) not visible in a clean page\0");
+    chk(madvise_raw(p, N * PAGE, MADV_DONTNEED) == 0 && rd(3) == 0x51 && rd(4) == 0x52, b"  MADV_DONTNEED: not the file\0");
+    // Punch pages 5 and 6: 5 has a private copy.
+    core::ptr::write_volatile(p.add(5 * PAGE), 0xE5);
+    let _ = rd(6);
+    chk(syscall5(SYS_FALLOCATE_TL, fd as usize, 3, 5 * PAGE, 2 * PAGE, 0) == 0, b"  punch failed\0");
+    chk(rd(5) == 0xE5, b"  punch took a private copy\0");
+    chk(rd(6) == 0, b"  punched page is not zero\0");
+    // Truncate below a private copy, then grow back.
+    core::ptr::write_volatile(p.add(20 * PAGE), 0xE0);
+    chk(syscall2(SYS_FTRUNCATE_NR, fd as usize, 10 * PAGE) == 0, b"  truncate failed\0");
+    chk(child_signal(|| { let _ = rd(20); }) == 7, b"  private copy past the new end did not SIGBUS\0");
+    chk(child_signal(|| { let _ = rd(12); }) == 7, b"  clean page past the new end did not SIGBUS\0");
+    chk(rd(9) == byte(9), b"  page before the new end lost\0");
+    chk(syscall2(SYS_FTRUNCATE_NR, fd as usize, N * PAGE) == 0 && rd(20) == 0 && rd(12) == 0, b"  regrown pages are not zeros\0");
+    munmap(p as _, (N + 2) * PAGE);
+    // mremap: the new pages are the file's, and stay private.
+    let p = mmap(core::ptr::null_mut(), 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    let q = syscall5(nr::MREMAP, p as usize, 8 * PAGE, 16 * PAGE, MREMAP_MAYMOVE, 0);
+    if q > 0 {
+        let q = q as usize as *mut u8;
+        let b9 = byte(9);
+        chk(core::ptr::read_volatile(q.add(9 * PAGE)) as i32 == b9, b"  mremap tail: wrong data\0");
+        core::ptr::write_volatile(q.add(9 * PAGE), 0xD9);
+        core::ptr::write_volatile(q.add(10 * PAGE), 0xDA);
+        chk(byte(9) == b9 && byte(10) == 0, b"  mremap tail: store reached the file\0");
+        munmap(q as _, 16 * PAGE);
+    } else { chk(false, b"  mremap failed\0"); }
+    // 64 MiB mapped, one page touched.
+    chk(syscall2(SYS_FTRUNCATE_NR, fd as usize, 64 << 20) == 0, b"  growing failed\0");
+    let free0 = free_ram();
+    let p = mmap(core::ptr::null_mut(), 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if p as isize == -1 { chk(false, b"  64 MiB map failed\0"); } else {
+        core::ptr::write_volatile(p.add(30 << 20), 1);
+        chk(free_ram() + (16 << 20) > free0, b"  the map was copied\0");
+        munmap(p as _, 64 << 20);
+    }
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
 /// [`private_map_ops`] with contiguous memory at hand (the fragmented case is part of `private_tmpfs_fragmented`).
 unsafe fn test_private_tmpfs_ops() -> bool {
     report(b"private_tmpfs_ops\0", private_map_ops(8, 12))
@@ -5102,8 +5174,8 @@ unsafe fn test_big_shared_map() -> bool {
     report(b"big_shared_map\0", ok)
 }
 
-/// ftruncate below an aliased private map: pages the mapper CoW'd keep their
-/// data (Linux); untouched pages past the new EOF are SIGBUS.
+/// ftruncate below an aliased private map: SIGBUS past the new EOF, for the pages the mapper CoW'd too (Linux's truncate
+/// unmaps private copies, as `truncate_mapped_sigbus` checks for other files); a copy below the new end stays.
 unsafe fn test_big_private_truncate() -> bool {
     const MIB: usize = 1 << 20;
     let size = 300 * MIB;
@@ -5118,8 +5190,10 @@ unsafe fn test_big_private_truncate() -> bool {
     if bad(p) { say(b"  private map failed\0"); close(fd); unlink(path.as_ptr()); return report(b"big_private_truncate\0", false); }
     let cowed = [4 * PAGE, 10 * PAGE, size / 2];
     for &o in &cowed { core::ptr::write_volatile(p.add(o), 0x5A); }
+    core::ptr::write_volatile(p.add(PAGE), 0x5B);
     if syscall2(SYS_FTRUNCATE_NR, fd as usize, 2 * PAGE) != 0 { say(b"  shrink failed\0"); ok = false; }
-    for &o in &cowed { if core::ptr::read_volatile(p.add(o)) != 0x5A { say(b"  CoW'd page lost by truncate\0"); ok = false; } }
+    for &o in &cowed { if child_signal(|| { let _ = core::ptr::read_volatile(p.add(o)); }) != 7 { say(b"  CoW'd page past EOF not SIGBUS\0"); ok = false; } }
+    if core::ptr::read_volatile(p.add(PAGE)) != 0x5B { say(b"  CoW'd page below EOF lost by truncate\0"); ok = false; }
     // An untouched page past EOF is SIGBUS.
     let pid = fork();
     if pid == 0 {
@@ -5135,9 +5209,8 @@ unsafe fn test_big_private_truncate() -> bool {
     report(b"big_private_truncate\0", ok)
 }
 
-/// fork() of an aliased private map, then ftruncate in the parent: the
-/// parent's CoW'd page P and the child's own CoW'd page Q both survive in the
-/// child; an untouched page past EOF is SIGBUS.
+/// fork() of an aliased private map, then ftruncate in the parent: past EOF everything is SIGBUS in both, the parent's
+/// CoW'd page P and the child's own CoW'd page Q included; the CoW'd pages below EOF stay, each side's its own.
 unsafe fn test_big_private_fork_truncate() -> bool {
     const MIB: usize = 1 << 20;
     let size = 300 * MIB;
@@ -5154,14 +5227,17 @@ unsafe fn test_big_private_fork_truncate() -> bool {
     if bad(p) || bad(flag) { say(b"  map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
     let (pp, qq, rr) = (4 * PAGE, 10 * PAGE, 20 * PAGE);
     core::ptr::write_volatile(p.add(pp), 0xA1);
+    core::ptr::write_volatile(p, 0xA0);
     let pid = fork();
     if pid == 0 {
         let mut bits = 0u8;
         core::ptr::write_volatile(p.add(qq), 0xB2);
+        core::ptr::write_volatile(p.add(PAGE), 0xB1);
         core::ptr::write_volatile(flag, 1);
         while core::ptr::read_volatile(flag) != 2 {}
-        if core::ptr::read_volatile(p.add(qq)) != 0xB2 { bits |= 1; }
-        if core::ptr::read_volatile(p.add(pp)) != 0xA1 { bits |= 2; }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add(qq)); }) != 7 { bits |= 1; }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add(pp)); }) != 7 { bits |= 2; }
+        if core::ptr::read_volatile(p.add(PAGE)) != 0xB1 || core::ptr::read_volatile(p) != 0xA0 { bits |= 4; }
         core::ptr::write_volatile(flag.add(1), bits);
         core::ptr::write_volatile(flag, 3);
         let _ = core::ptr::read_volatile(p.add(rr));
@@ -5169,12 +5245,14 @@ unsafe fn test_big_private_fork_truncate() -> bool {
     }
     while core::ptr::read_volatile(flag) != 1 {}
     if syscall2(SYS_FTRUNCATE_NR, fd as usize, 2 * PAGE) != 0 { say(b"  shrink failed\0"); ok = false; }
-    if core::ptr::read_volatile(p.add(pp)) != 0xA1 { say(b"  parent P lost\0"); ok = false; }
+    if child_signal(|| { let _ = core::ptr::read_volatile(p.add(pp)); }) != 7 { say(b"  parent P past EOF not SIGBUS\0"); ok = false; }
+    if core::ptr::read_volatile(p) != 0xA0 || core::ptr::read_volatile(p.add(PAGE)) != 0 { say(b"  parent's pages below EOF wrong\0"); ok = false; }
     core::ptr::write_volatile(flag, 2);
     while core::ptr::read_volatile(flag) != 3 {}
     let bits = core::ptr::read_volatile(flag.add(1));
-    if bits & 1 != 0 { say(b"  child Q lost by parent truncate\0"); ok = false; }
-    if bits & 2 != 0 { say(b"  child inherited P lost by truncate\0"); ok = false; }
+    if bits & 1 != 0 { say(b"  child Q past EOF not SIGBUS\0"); ok = false; }
+    if bits & 2 != 0 { say(b"  child inherited P past EOF not SIGBUS\0"); ok = false; }
+    if bits & 4 != 0 { say(b"  child's copies below EOF lost\0"); ok = false; }
     let mut st: i32 = 0;
     wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
     if st & 0x7f != 7 { say(b"  untouched page past EOF not SIGBUS\0"); ok = false; }

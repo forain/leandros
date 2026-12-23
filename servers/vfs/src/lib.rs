@@ -913,10 +913,11 @@ pub fn vmo_release(id: u64) {
 /// for a dmabuf/borrowed object, or a range reaching past EOF (a fault
 /// there would be SIGBUS, which the eager path never raised).
 pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u64> {
-    tmp_lazy_prepare(tmpfile_owner_of(pid, fd)?, off, len)
+    tmp_lazy_prepare(tmpfile_owner_of(pid, fd)?, off, len, false)
 }
 /// [`vmo_lazy_prepare`] for the tmpfs file `idx`, which the caller holds ([`FileRef`]).
-pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
+/// `past_eof`: a range that reaches past EOF is fine (a private mapping: SIGBUS there, as on Linux).
+pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize, past_eof: bool) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
     let end = off.checked_add(len)?.checked_add(4095)? & !4095;
     let tmp = TMP_FILES.lock();
@@ -927,7 +928,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
         vmos[idx] = Some(v);
     }
     let vmo = vmos[idx].as_mut().unwrap();
-    if vmo.borrowed || ((vmo.len + 4095) & !4095) < end { return None; }
+    if vmo.borrowed || (!past_eof && ((vmo.len + 4095) & !4095) < end) { return None; }
     Some(vmo_assign_id(vmo, idx))
 }
 

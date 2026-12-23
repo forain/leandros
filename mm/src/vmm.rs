@@ -678,6 +678,8 @@ pub struct MremapSource {
     pub private_anon: bool,
     /// The range ends its VMA (growing in place is possible).
     pub ends_vma: bool,
+    /// A private copy-on-write alias of `vmo`: its new pages fault in, no frames are passed for them.
+    pub cow_alias: bool,
 }
 
 /// Room kept free above the brk break when the heap lies in the window.
@@ -3104,7 +3106,7 @@ impl AddressSpace {
         true
     }
 
-    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs:
+    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs and `mmap` (`mm.tmplazy=1`):
     /// the VMA names the object and its pages are found by the fault path, mapped read-only; the first
     /// store (after an `mprotect`) takes the ordinary CoW promotion and never reaches the file.
     pub fn map_private_vmo_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, vmo: u64, off: u64) -> bool {
@@ -3141,6 +3143,7 @@ impl AddressSpace {
             private_anon: r.file_cap == 0 && r.vmo == 0 && r.shm.is_none()
                 && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0,
             ends_vma: end == r.end,
+            cow_alias: r.tracks_cow_vmo(),
         })
     }
 
@@ -3166,7 +3169,7 @@ impl AddressSpace {
             if old_end > r.end { return -14; }
             if old_end != r.end || r.file_cap == usize::MAX || new_end > USER_VA_END
                 || new_end <= old_end
-                || (r.vmo != 0 && tail.len() != (new_end - old_end) / PAGE_SIZE)
+                || (r.vmo != 0 && !(r.tracks_cow_vmo() && tail.is_empty()) && tail.len() != (new_end - old_end) / PAGE_SIZE)
             {
                 return -12;
             }
@@ -3207,7 +3210,7 @@ impl AddressSpace {
         if self.overlap_end(dest, new_len).is_some() { return -12; }
         let src = match self.mremap_source(addr, old_len) { Ok(s) => s, Err(e) => return e };
         let grow_pages = (new_len - old_len) / PAGE_SIZE;
-        if src.vmo != 0 && tail.len() != grow_pages { return -12; }
+        if src.vmo != 0 && !(src.cow_alias && tail.is_empty()) && tail.len() != grow_pages { return -12; }
         if dontunmap && !src.private_anon { return -22; }
         if src.device {
             // A device aperture is never split or grown (Linux: EFAULT for a
@@ -3304,10 +3307,11 @@ impl AddressSpace {
     /// backing bytes start in `[from, to)`: the object lost them (truncate,
     /// hole punch). The next touch of such a page faults again, and past end
     /// of file that is SIGBUS, as on Linux (whose truncate unmaps private
-    /// copy-on-write copies too). Returns the number of pages dropped.
+    /// copy-on-write copies too; a hole punch, a range with an end, leaves
+    /// those). Returns the number of pages dropped.
     pub fn zap_backing(&mut self, file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
         if (file_cap == 0 && vmo == 0) || from >= to { return 0; }
-        self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), false)
+        self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), to != u64::MAX)
     }
 
     /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key` (the file's
@@ -3320,6 +3324,7 @@ impl AddressSpace {
 
     /// Works through each VMA in batches, so what it needs does not grow with the mapping; without memory for a batch's
     /// list it uses one on the stack and waits for each flush itself. A truncate must not fail, whatever memory there is.
+    /// `keep_cow`: a page of a private mapping that was already copied on write stays.
     fn zap_backing_if(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> bool, keep_cow: bool) -> usize {
         const BATCH: usize = 4096;
         let pt = self.page_table_root;
@@ -3359,8 +3364,6 @@ impl AddressSpace {
                     if off >= to || (idx * PAGE_SIZE) as u64 >= extent { more = false; break; }
                     next = idx + 1;
                     if off < from { continue; }
-                    // Linux keeps a private page the mapper already CoW'd.
-                    if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
                     if keep_cow && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
                     let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
                     unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
@@ -4275,7 +4278,7 @@ impl VmaRegion {
     fn written_applies(&self, idx: usize) -> bool {
         if self.tracks_cow_vmo() {
             // A private alias of a tmpfs object: `written` marks the
-            // pages the mapper CoW'd, which a truncate must leave alone.
+            // pages the mapper CoW'd, which a hole punch leaves alone.
             idx < self.pages()
         } else { self.tracks_written() && idx < self.file_pages() }
     }
