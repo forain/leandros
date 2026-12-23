@@ -186,7 +186,9 @@ impl HevcBe {
         for (r, f) in refs.iter_mut().zip(self.frames.iter()) {
             if let Some(f) = f { if f.geom.w == g.w && f.geom.h == g.h { *r = (f.phys(), f.phys().saturating_add(chroma_off)); } }
         }
-        let col = job.plan.dpbno_col.and_then(|s| self.frames.get(s)).and_then(|f| f.as_ref()).map_or(0, |f| f.mv_phys());
+        // 0 (no such picture, or one of another size) makes `run` refuse the job.
+        let col = job.plan.dpbno_col.and_then(|s| self.frames.get(s)).and_then(|f| f.as_ref())
+            .filter(|f| f.geom.w == g.w && f.geom.h == g.h).map_or(0, |f| f.mv_phys());
         let mut result = Ok(());
         for attempt in 0..8 {
             let (Some(pu), Some(coeff), Some(cmds)) = (sh.pu.as_ref(), sh.coeff.as_ref(), sh.cmds.as_ref()) else { return false };
