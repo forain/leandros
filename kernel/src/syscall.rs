@@ -23121,16 +23121,18 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
 
 fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
     // The _ALARM variants (8, 9) run on their clock but do not wake the machine.
-    let clockid = match clockid as i32 {
-        8 | 9 if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) => return -1, // EPERM
-        0 | 8 => CLOCK_REALTIME,
-        1 => CLOCK_MONOTONIC,
-        7 | 9 => CLOCK_BOOTTIME,
+    let (clock, alarm) = match clockid as i32 {
+        0 => (CLOCK_REALTIME, false),
+        1 => (CLOCK_MONOTONIC, false),
+        7 => (CLOCK_BOOTTIME, false),
+        8 => (CLOCK_REALTIME, true),
+        9 => (CLOCK_BOOTTIME, true),
         _ => return -22, // EINVAL
     };
     const TFD_NONBLOCK: u32 = 0x800;
     const TFD_CLOEXEC: u32 = 0x80000;
     if flags as u32 & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 { return -22; }
+    if alarm && !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
     let pid = current_pid();
     // flags carries TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). It MUST
     // be recorded on the fd: the `polling` crate (calloop's poller) creates its
@@ -23139,7 +23141,7 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
     // kernel read path yield-spins on EAGAIN, pinning the caller's thread in the
     // read instead of letting its event loop poll other fds — which is exactly
     // how a single-threaded compositor stops accepting wayland clients.
-    let msg = make_vfs_msg(vfs::VFS_TIMERFD_CREATE, &[flags as u64, clockid as u64]);
+    let msg = make_vfs_msg(vfs::VFS_TIMERFD_CREATE, &[flags as u64, clock as u64, alarm as u64]);
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -23171,6 +23173,9 @@ const TFD_TIMER_CANCEL_ON_SET: usize = 2;
 ///
 /// `old_value_ptr`, if given, receives the timer's previous setting exactly as
 /// timerfd_gettime would report it, before the new one is armed.
+///
+/// A timer on an _ALARM clock is set only by a caller with CAP_WAKE_ALARM,
+/// whoever created it (EPERM), as on Linux.
 fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> isize {
     if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 { return -22; } // EINVAL
     if new_ptr == 0 || !validate_user_buf(new_ptr, 32) { return -14; } // EFAULT
@@ -23191,7 +23196,10 @@ fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) 
     if old_ptr != 0 {
         if !validate_user_buf(old_ptr, 32) { return -14; }
         // The vfs writes the itimerspec straight into user memory, so the
-        // fetch has to happen while the old setting is still in place.
+        // fetch has to happen while the old setting is still in place. A
+        // caller who may not set the timer gets none (the vfs asks again).
+        let e = vfs::timerfd_may_set(pid, fd);
+        if e != 0 { return e as isize; }
         let gmsg = make_vfs_msg(vfs::VFS_TIMERFD_GETTIME, &[fd as u64, old_ptr as u64]);
         let r = vfs_reply_val(&vfs::handle(&gmsg, pid));
         if r < 0 { return r; }

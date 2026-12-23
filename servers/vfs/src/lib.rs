@@ -5292,6 +5292,8 @@ struct TimerFdEntry {
     /// TFD_TIMER_ABSTIME `it_value` is read at settime. A sleep of the machine
     /// moves every BOOTTIME deadline (`timerfd_slept`).
     clockid:      u32,
+    /// Created on the _ALARM variant of `clockid`: to set it needs CAP_WAKE_ALARM.
+    alarm:        bool,
     /// Armed with TFD_TIMER_ABSTIME on CLOCK_REALTIME: the deadline is a wall
     /// instant, so a clock step moves the monotonic `deadline_ns` with it
     /// (`timerfd_clock_was_set`), as a Linux CLOCK_REALTIME hrtimer does.
@@ -5309,8 +5311,8 @@ struct TimerFdEntry {
 }
 
 impl TimerFdEntry {
-    const fn new(clockid: u32) -> Self {
-        Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid,
+    const fn new(clockid: u32, alarm: bool) -> Self {
+        Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid, alarm,
                abs_realtime: false, might_cancel: false, canceled: false, cancels: 0 }
     }
     /// Recompute the pending-expiration count against the monotonic clock, folding any missed periods into `expirations`
@@ -8492,7 +8494,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_FANOTIFY_INIT    => handle_fanotify_init(caller_pid, arg(msg,0) as u32, arg(msg,1) as u32),
         VFS_FANOTIFY_MARK    => handle_fanotify_mark(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, arg(msg,2) as u32, arg(msg,3), arg(msg,4) as usize),
         VFS_INOTIFY_RM       => handle_inotify_rm(caller_pid, arg(msg,0) as usize, arg(msg,1) as i32),
-        VFS_TIMERFD_CREATE   => handle_timerfd_create(caller_pid, arg(msg,0) as u32, arg(msg,1) as u32),
+        VFS_TIMERFD_CREATE   => handle_timerfd_create(caller_pid, arg(msg,0) as u32, arg(msg,1) as u32, arg(msg,2) != 0),
         VFS_TIMERFD_SETTIME  => handle_timerfd_settime(caller_pid, arg(msg,0) as usize,
                                                         arg(msg,1) as u64, arg(msg,2) as u64,
                                                         arg(msg,3) as u32),
@@ -17857,14 +17859,14 @@ fn handle_inotify_rm(pid: u32, fd: usize, wd: i32) -> Message {
     match inotify::rm(inst, wd) { Ok(()) => ok_reply(), Err(e) => err_reply(e) }
 }
 
-fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
+fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32, alarm: bool) -> Message {
     // Preserve TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). The polling
     // crate (calloop's poller) reads its timeout timerfd expecting EAGAIN before
     // it fires; without the recorded O_NONBLOCK the kernel read yield-spins,
     // pinning a single-threaded compositor's event loop.
     let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
     let _f = sched::ksync::MustFinish::new(); // until a descriptor has the reference
-    let Some(id) = TIMERFDS.lock().add(MAX_TIMERFDS, TimerFdEntry::new(clockid)) else {
+    let Some(id) = TIMERFDS.lock().add(MAX_TIMERFDS, TimerFdEntry::new(clockid, alarm)) else {
         report_pool_full("timerfd", MAX_TIMERFDS);
         return err_reply(-23);
     };
@@ -17883,6 +17885,25 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
     };
     if r < 0 { TIMERFDS.lock().put(id); return err_reply(r); }
     val_reply(r as u64)
+}
+
+/// The timerfd behind `fd`: EBADF, EINVAL for another kind of file.
+fn timerfd_slot(pid: u32, fd: usize) -> Result<SlotId, i32> {
+    let mut tbls = TblSlot::new();
+    let tbl = find_tbl(pid, &mut tbls).ok_or(-9)?;
+    if !tbl.fds.used(fd) { return Err(-9); }
+    match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => Ok(slot), _ => Err(-22) }
+}
+
+/// The errno timerfd_settime on `fd` fails with whatever the new setting is, or 0. The caller is the current task.
+pub fn timerfd_may_set(pid: u32, fd: usize) -> i32 {
+    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return e };
+    let alarm = TIMERFDS.lock().get(slot).map(|e| e.alarm);
+    match alarm {
+        None => -9,
+        Some(true) if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) => -1,
+        _ => 0,
+    }
 }
 
 /// Arm (or disarm, `value_ns == 0`) a timerfd.
@@ -17912,12 +17933,14 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
 fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, flags: u32) -> Message {
     let absolute = flags & TFD_TIMER_ABSTIME != 0;
     let (value_ns, interval_ns) = (value_ns.min(TIMERFD_NEVER), interval_ns.min(TIMERFD_NEVER));
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    let slot = match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => slot, _ => return err_reply(-22) };
-    drop(tbls);
+    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return err_reply(e) };
     let mut pool = TIMERFDS.lock();
+    if pool.get(slot).is_some_and(|e| e.alarm) {
+        // Not under the pool's lock, which the timer interrupt tries. `alarm` never changes.
+        drop(pool);
+        if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return err_reply(-1); }
+        pool = TIMERFDS.lock();
+    }
     let Some(e) = pool.get(slot) else { return err_reply(-9) };
     let realtime_abs = absolute && e.clockid == TFD_CLOCK_REALTIME;
     e.might_cancel = realtime_abs && flags & TFD_TIMER_CANCEL_ON_SET != 0;
@@ -18074,11 +18097,7 @@ fn timerfd_move(delta: i64, wall: bool) {
 
 fn handle_timerfd_gettime(pid: u32, fd: usize, out_ptr: usize) -> Message {
     if out_ptr == 0 { return err_reply(-14); }
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    let slot = match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => slot, _ => return err_reply(-22) };
-    drop(tbls);
+    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return err_reply(e) };
     let Some((remaining_ns, interval_ns)) = timerfd_with(slot, |e| {
         (if e.armed { e.deadline_ns.saturating_sub(sched::monotonic_ns()) } else { 0 }, e.interval_ns)
     }) else { return err_reply(-9) };

@@ -157,6 +157,39 @@ unsafe fn alarm_clocks_need_the_capability() -> bool {
     pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0
 }
 
+/// A timerfd on an _ALARM clock is set only with CAP_WAKE_ALARM, whoever created it: a child without the capability gets
+/// EPERM from settime, also for disarming, and no old value; it may still read the timer. Another clock is not concerned.
+pub unsafe fn test_timerfd_alarm_settime() -> bool {
+    let name = b"timerfd_alarm_settime\0";
+    if syscall(pnr::GETEUID) != 0 { return report(name, true); } // needs root
+    let mut ok = true;
+    for clk in [7 as c_long, 8, 9] {
+        let tfd = syscall(nr::TIMERFD_CREATE, clk, TFD_NONBLOCK) as c_int;
+        if tfd < 0 || !tfd_arm(tfd, 0, 60_000_000_000) { ok = false; close(tfd); continue; }
+        let pid = fork();
+        if pid == 0 {
+            let want = if clk == 7 { 0 } else { -1 };
+            let mut bad = syscall(pnr::SETUID, 65534 as c_long) != 0;
+            for v in [30_000_000_000, 0] {
+                let its = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(v) };
+                let mut old = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(-1) };
+                let untouched = ts_to_ns(&old.it_value);
+                bad |= tfd_settime(tfd, 0, &its, &mut old) != want;
+                bad |= (ts_to_ns(&old.it_value) == untouched) != (want != 0);
+            }
+            bad |= tfd_gettime(tfd).is_none();
+            _exit(bad as c_int);
+        }
+        let mut st: c_int = -1;
+        ok &= pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0;
+        // The child's calls changed nothing on the alarm clocks.
+        let left = tfd_gettime(tfd).map_or(0, |i| ts_to_ns(&i.it_value));
+        ok &= if clk == 7 { left == 0 } else { left > 30_000_000_000 };
+        close(tfd);
+    }
+    report(name, ok)
+}
+
 // ── TIMER_ABSTIME ──────────────────────────────────────────────────────────
 //
 // timer_settime ignored the flag, so an absolute instant was armed as a
