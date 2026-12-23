@@ -26,12 +26,17 @@
 //!   A dispatch with zero workgroups in any dimension is not started (HW reads 0 as 65536).
 //! - hang: every `HANG_TIMEOUT_NS` the running CT's CA/RA must have moved, else reset (GMP stop,
 //!   SMS reset, re-init) and the job's fence signals with the job marked failed.
+//! - dependency: a job at the head of the pipeline whose in-fences do not signal within
+//!   `DEP_TIMEOUT_NS` fails (fence signalled, no reset: nothing of it runs on the GPU). One pipeline
+//!   serves every client, so an endless wait would stop them all.
 use super::ctx::CtxRef;
 use super::regs::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 pub const HANG_TIMEOUT_NS: u64 = 500_000_000;
+/// How long the head job may wait for its dependencies while the GPU stands idle.
+pub const DEP_TIMEOUT_NS: u64 = 10_000_000_000;
 /// Hub TFUC, remapped into the core-bit word `service` takes (core INT bits stop at bit 6).
 pub const EV_TFU_DONE: u32 = 1 << 31;
 pub const OVERFLOW_BYTES: u32 = 256 * 1024;
@@ -166,6 +171,8 @@ pub struct Stats {
     /// Page-table switches done / refused (flush timeout: the job was failed, not started).
     pub switches: u64,
     pub switch_fail: u64,
+    /// Jobs failed because a dependency did not signal within `DEP_TIMEOUT_NS`.
+    pub dep_timeouts: u64,
 }
 
 pub struct ClQueue {
@@ -179,6 +186,8 @@ pub struct ClQueue {
     pub hang_regs: [u32; 12],
     /// Page table in `MMU_PT_PA_BASE` (0 = the kernel one: boot, after every reset).
     cur_pt: u64,
+    /// Since when the head of the pipeline waits for a dependency (0 = it does not).
+    dep_since: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +243,9 @@ impl ClQueue {
     pub const fn new() -> Self {
         ClQueue { hang_regs: [0; 12], pending: VecDeque::new(), run: None, retired: VecDeque::new(), chunks: Vec::new(), stats: Stats {
             submitted: 0, completed: 0, bin_done: 0, render_done: 0, outomem: 0, overflow_fail: 0,
-            timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0 },
-            cur_pt: 0 }
+            timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0,
+            dep_timeouts: 0 },
+            cur_pt: 0, dep_since: 0 }
     }
 
     pub fn cur_pt(&self) -> u64 { self.cur_pt }
@@ -340,6 +350,27 @@ impl ClQueue {
             self.reset(regs, env);
         }
         self.pump(regs, env);
+        if self.dep_since != 0 && env.now_ns().wrapping_sub(self.dep_since) >= DEP_TIMEOUT_NS {
+            self.fail_waiting(regs, env);
+            self.pump(regs, env);
+        }
+    }
+
+    /// `pump` left the head job waiting for a dependency (`dep_since` is set): the job fails. The
+    /// GPU is idle, and what the job's bin half wrote is used by nothing else: no reset.
+    fn fail_waiting(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
+        self.dep_since = 0;
+        if self.run.is_none() {
+            let job = match self.pending.pop_front() { Some(j) => j, None => return };
+            self.run = Some(Running { job, phase: Phase::WaitRender, deadline: 0, ca: 0, ra: 0 });
+        }
+        self.stats.dep_timeouts += 1;
+        self.finish(regs, env, false);
+    }
+
+    /// The head job waits for a dependency: remember since when.
+    fn note_wait(&mut self, env: &dyn QueueEnv) {
+        if self.dep_since == 0 { self.dep_since = env.now_ns().max(1); }
     }
 
     /// Kills the running job (fence signalled, `ok = false`) and resets the GPU.
@@ -447,7 +478,8 @@ impl ClQueue {
                     // With no bin job the in_sync_bcl dependencies gate the render job instead.
                     let ready = Self::deps_done(env, &r.job.render_deps)
                         && (r.job.has_bin() || Self::deps_done(env, &r.job.bin_deps));
-                    if !ready { return; }
+                    if !ready { self.note_wait(env); return; }
+                    self.dep_since = 0;
                     if !r.job.has_render() {
                         self.finish(regs, env, true);
                         continue;
@@ -459,7 +491,8 @@ impl ClQueue {
                 None => {
                     let head = match self.pending.front() { Some(j) => j, None => return };
                     if head.kind != JobKind::Cl {
-                        if !Self::deps_done(env, &head.bin_deps) { return; }
+                        if !Self::deps_done(env, &head.bin_deps) { self.note_wait(env); return; }
+                        self.dep_since = 0;
                         match self.switch_for_head(regs, env) {
                             Switch::Busy => return,
                             Switch::Failed => { self.fail_head(regs, env); continue; }
@@ -480,7 +513,8 @@ impl ClQueue {
                         self.finish(regs, env, true);
                         continue;
                     }
-                    if head.has_bin() && !Self::deps_done(env, &head.bin_deps) { return; }
+                    if head.has_bin() && !Self::deps_done(env, &head.bin_deps) { self.note_wait(env); return; }
+                    self.dep_since = 0;
                     match self.switch_for_head(regs, env) {
                         Switch::Busy => return,
                         Switch::Failed => { self.fail_head(regs, env); continue; }

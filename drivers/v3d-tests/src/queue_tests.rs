@@ -231,6 +231,73 @@ fn render_only_job_honours_bin_deps() {
 }
 
 #[test]
+fn render_dependency_that_never_signals_fails_the_job() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.add_chunk(0x10_0000);
+    let mut j = job(10, true);
+    j.render_deps = vec![4];
+    q.push(j).unwrap();
+    q.push(job(11, false)).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_OUTOMEM);
+    q.service(&g, &e, INT_FLDONE);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    e.adv(DEP_TIMEOUT_NS - 1000);
+    q.tick(&g, &e);
+    assert_eq!(q.phase(), Some(Phase::WaitRender), "not yet due");
+    g.clear();
+    e.adv(2000);
+    q.tick(&g, &e);
+    assert_eq!((q.stats.dep_timeouts, q.stats.resets, q.stats.timeouts), (1, 0, 0));
+    assert_eq!(*e.signalled.borrow(), vec![10], "the fence still signals");
+    assert!(!q.take_retired().unwrap().ok);
+    assert_eq!(q.free_chunks(), 1, "the overflow chunk is back in the pool");
+    assert_eq!(q.phase(), Some(Phase::Render), "the next job runs");
+    assert!(g.wrote(B::Core, CLE_CT1QEA));
+}
+
+#[test]
+fn head_dependency_that_never_signals_fails_only_that_job() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let (mut a, mut b, mut c) = (job(1, true), tfu_job(2), csd_job(3, 1));
+    a.bin_deps = vec![90];
+    b.bin_deps = vec![91];
+    c.bin_deps = vec![1];
+    for j in [a, b, c] { q.push(j).unwrap(); }
+    q.service(&g, &e, 0);
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1]);
+    // The second job's wait starts only now: it gets the whole time.
+    e.adv(DEP_TIMEOUT_NS / 2);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1]);
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1, 2]);
+    assert_eq!(q.phase(), Some(Phase::Csd));
+    assert_eq!((q.stats.dep_timeouts, q.stats.resets), (2, 0));
+}
+
+#[test]
+fn a_wait_that_ended_does_not_count_for_the_next_one() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let mut j = job(10, true);
+    j.bin_deps = vec![3];
+    j.render_deps = vec![4];
+    q.push(j).unwrap();
+    q.service(&g, &e, 0);
+    e.adv(DEP_TIMEOUT_NS - 1000);
+    e.done.borrow_mut().insert(3);
+    q.tick(&g, &e);
+    q.service(&g, &e, INT_FLDONE);
+    e.adv(2000);
+    q.tick(&g, &e);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    assert_eq!(q.stats.dep_timeouts, 0);
+}
+
+#[test]
 fn hang_without_progress_resets_and_fails_the_job() {
     let (g, e, mut q) = (Gpu::new(), Env::new(), q());
     q.push(job(1, true)).unwrap();
