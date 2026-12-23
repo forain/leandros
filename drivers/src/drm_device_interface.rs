@@ -5028,9 +5028,9 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
     let r = loop {
         if !pending(ids) { break Ok(()); }
         if sched::monotonic_ns() >= deadline_ns { break Err(DriverError::Busy); }
-        if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
+        if sched::has_deliverable_signal() || must_leave() { break Err(DriverError::Errno(4)); }
         syncobj_park(wait_poll_deadline(deadline_ns, ext));
-        if !pending(ids) || sched::monotonic_ns() >= deadline_ns || sched::has_deliverable_signal() {
+        if !pending(ids) || sched::monotonic_ns() >= deadline_ns || sched::has_deliverable_signal() || must_leave() {
             sched::block_on_poll_cancel();
             continue;
         }
@@ -5041,6 +5041,12 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
     sa::FENCE_SLEEP_NS.fetch_add(t1.saturating_sub(t_park), Ordering::Relaxed);
     fence_wait_note(t1.saturating_sub(t0), true);
     r
+}
+
+/// The caller holds something it must give back itself (`ksync::must_finish_begin`)
+/// and its process is ending or being stopped, which waits for it.
+fn must_leave() -> bool {
+    sched::ksync::klocks_held(sched::current_pid()) != 0 && sched::signal::stop_or_exit_pending()
 }
 
 /// Default busy-spin budget of a GPU fence wait, us (Linux i915 busywaits
