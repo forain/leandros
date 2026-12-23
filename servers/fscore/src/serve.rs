@@ -60,6 +60,8 @@ pub trait Host: Sync {
     fn cred(&self, pid: u32) -> xattr::Cred;
     /// The real ids (access(2) without AT_EACCESS). Default: the effective credentials.
     fn real_cred(&self, pid: u32) -> xattr::Cred { self.cred(pid) }
+    /// The task's real, effective and saved uids and gids; `None`: it acts with other credentials now (an overlay's).
+    fn res_ids(&self, _pid: u32) -> Option<([u32; 3], [u32; 3])> { None }
     fn cstr<'a>(&self, p: u64) -> &'a [u8];
     fn put(&self, dst: u64, src: &[u8]) -> bool;
     fn write_stat(&self, ptr: u64, ino: u64, a: &Attr);
@@ -89,6 +91,13 @@ pub trait Host: Sync {
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
     /// `get` telling a refused allocation (ENOMEM) from a faulting source (EFAULT).
     fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, Errno> { self.get(src, n).ok_or(EFAULT) }
+}
+
+/// May `caller` use a mount that belongs to `uid`/`gid` alone (FUSE without `allow_other`)? Linux
+/// `fuse_permissible_uidgid`: the real, effective and saved ids must all be the owner's, so the daemon can neither watch
+/// nor stall a set-id program that the owner starts.
+pub fn owner_ok(host: &dyn Host, caller: u32, c: &xattr::Cred, uid: u32, gid: u32) -> bool {
+    c.euid == uid && c.egid == gid && host.res_ids(caller).map_or(true, |(u, g)| u == [uid; 3] && g == [gid; 3])
 }
 
 /// Total live `FifoIds` entries over every mount (`/proc/kobjcount` `fifoids`).
@@ -1525,7 +1534,7 @@ impl Serve {
         }
         let c = host.cred(caller);
         let gate = self.owner_gate.load(SeqCst);
-        if gate != 0 && msg.tag != VFS_CLOSE && (c.euid != ((gate >> 32) & 0x7fff_ffff) as u32 || c.egid != gate as u32) { return er(EACCES); }
+        if gate != 0 && !crate::proto::open_file_io(msg.tag) && !owner_ok(host, caller, &c, ((gate >> 32) & 0x7fff_ffff) as u32, gate as u32) { return er(EACCES); }
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         if self.fs.trait_mutations() {
@@ -1542,7 +1551,9 @@ impl Serve {
                 // The VFS asks a remote filesystem (FUSE) for the readiness of open file a(0): (revents, edge seq).
                 let Some((ino, _dir, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
                 let seq = self.fs.poll_seq(); // before the probe: a notify in between must read as newer than this answer
-                match self.fs.poll(Ino(ino), fh, 0x1 | 0x4 | 0x2 | 0x40 | 0x100) {
+                // a(2): the events the caller waits for (Linux `poll_requested_events`); 0 = not known, all of them.
+                let ev = match a(2) as u32 & 0x27c7 { 0 => 0x1 | 0x4 | 0x2 | 0x40 | 0x100, e => e } | 0x8 | 0x10;
+                match self.fs.poll(Ino(ino), fh, ev) {
                     Ok(ev) => { let mut m = reply(ev as i64); m.data[8..16].copy_from_slice(&seq.to_le_bytes()); m }
                     Err(e) => er(e),
                 }

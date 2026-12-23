@@ -170,6 +170,12 @@ pub const POLLOUT: u32 = 0x0004;
 pub const POLLERR: u32 = 0x0008;
 pub const POLLHUP: u32 = 0x0010;
 
+/// Requests that only do I/O on an open file (or close it). A mount that only its owner may use answers them for whoever
+/// holds the descriptor, as Linux FUSE without `allow_other` does: the check is made at the open.
+pub fn open_file_io(tag: u64) -> bool {
+    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_CLOSE)
+}
+
 /// ino_path(ino) -> canonical path: VFS asks an f2fs mount for the path of an inode (was VFS_INO_PATH_F2FS in vfs).
 pub const VFS_INO_PATH:        u64 = 0x7B;
 

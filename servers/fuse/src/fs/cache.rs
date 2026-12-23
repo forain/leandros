@@ -341,8 +341,8 @@ impl FuseFs {
         let back = self.wb_on();
         let policy = if back { WritePolicy::Back } else { WritePolicy::Through };
         if back {
-            // balance_dirty never writes back the inode being written (nobody else does either: FUSE has
-            // no flusher), so a single big file would fill the cache with dirty pages: throttle it here.
+            // balance_dirty never writes back the inode being written (the flusher does only every 5 s),
+            // so a single big file would fill the cache with dirty pages: throttle it here.
             if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
                 if KSTORE.dirty_in(key, key) + len / PG + 2 > KSTORE.dirty_limit() { let _ = self.flush_inode(ino, None); }
             }

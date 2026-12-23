@@ -11461,7 +11461,14 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
+    fn any_dev(_: usize) -> bool { true }
+    // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
+        let d = match blk_mount_args(c, any_dev) { Ok((d, ..)) => d, Err(e) => return e };
+        if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
+        Some(d)
+    } else { None };
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -11972,7 +11979,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
+    // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
+    if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12695,7 +12703,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
 #[cfg(feature = "drv-fuse-fs")]
-fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
+fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     const MS_RDONLY: usize = 1;
     const MS_NOSUID: usize = 2;
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
@@ -12718,7 +12726,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     };
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
-    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
+    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0, dev);
     if r == 0 { crate::fstype::start_remote_flusher(); }
     if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
@@ -19879,14 +19887,15 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
 /// (VFS for fd < `net_server::SOCK_FD_BASE`, net otherwise) or, for fd 0-2,
 /// the same evdev/serial/always-writable checks the console already used.
 /// Returns the fd's true POLLIN/POLLOUT/POLLERR/POLLHUP/POLLNVAL state.
-fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0) }
+fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0, 0) }
 
 /// `poll_fd_state` with the nested-epoll recursion depth threaded through.
 /// `depth` is 0 for a poll/select/epoll_wait interest named directly by
-/// userspace, and one higher for each epoll fd traversed to reach it.
-fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
+/// userspace, and one higher for each epoll fd traversed to reach it. `events`: what the caller waits for (0: not known),
+/// for a file system that passes it on; the answer is the whole state.
+fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`).
-    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0) { return ev; }
+    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0, events) { return ev; }
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
@@ -19979,7 +19988,7 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
     const POLLERR:  u32 = 0x0008;
     const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
-    let state = poll_fd_state_nested(pid, fd, depth);
+    let state = poll_fd_state_nested(pid, fd, depth, requested);
     (state & requested) | (state & (POLLERR | POLLHUP | POLLNVAL))
 }
 
@@ -20018,7 +20027,7 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     const POLLNVAL_D: u32 = 0x0020;
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`),
     // answered as the VFS_POLL arm at the bottom would.
-    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd) {
+    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd, requested) {
         let masked = (state & requested) | (state & (POLLERR_D | POLLHUP_D | POLLNVAL_D));
         return Some((masked, Some(seq), tag));
     }

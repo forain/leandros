@@ -94,9 +94,14 @@ pub fn is_pinned(name: &str) -> bool {
     TYPES.lock().iter().find(|s| s.def.name == name).map_or(false, |s| s.pins.load(Ordering::Acquire) != 0)
 }
 
-/// Look a type up by name (`fuse.<subtype>` is the `fuse` type) and pin it.
+/// The type of `fuse.<subtype>` and `fuseblk.<subtype>` is the part before the dot.
+fn base_name(name: &str) -> &str {
+    match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name }
+}
+
+/// Look a type up by name (without its subtype) and pin it.
 pub fn get(name: &str) -> Option<TypeRef> {
-    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    let base = base_name(name);
     let g = TYPES.lock();
     let s = g.iter().find(|s| s.def.name == base)?;
     s.pins.fetch_add(1, Ordering::AcqRel);
@@ -108,7 +113,7 @@ pub fn get(name: &str) -> Option<TypeRef> {
 /// ENODEV stays the caller's answer when nothing loads (unknown name, no alias, blacklisted, kmod=0).
 pub fn get_or_load(name: &str) -> Option<TypeRef> {
     if let Some(t) = get(name) { return Some(t); }
-    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    let base = base_name(name);
     // A concurrent rmmod can drop the module between our load and the pin (the type is unpinned until `get`
     // succeeds): reload a few times instead of failing with ENODEV while the module is autoloadable.
     for _ in 0..8 {
@@ -164,6 +169,10 @@ pub fn init() {
     let _ = register(tmpfs);
     #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), None));
+    // FUSE on a block device, which the mount claims; umount(2) goes through `fuse`. Only the built-in server has it.
+    #[cfg(feature = "drv-fuse-fs")]
+    let _ = register(def("fuseblk", 0, Some(sc::mount_fuse), None, None));
+    #[cfg(not(feature = "drv-fuse-fs"))]
     let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
     let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), Some(remount_serve)));
@@ -206,8 +215,10 @@ impl fscore::detach::Detached for ServeDetached {
     fn finalize(&self) { serve_finalize(&self.0, self.1); }
 }
 
-/// True when a Serve-mounted volume sits on block-device entry `dev`. Lock order: MOUNTS -> detach registry -> finalizing.
+/// True when a Serve-mounted volume or a `fuseblk` mount sits on block-device entry `dev`. Lock order: MOUNTS -> detach registry -> finalizing.
 pub fn dev_mounted(dev: usize) -> bool {
+    #[cfg(feature = "drv-fuse-fs")]
+    if fuse_server::dev_mounted(dev) { return true; }
     MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) || fscore::detach::dev_busy(dev)
 }
 

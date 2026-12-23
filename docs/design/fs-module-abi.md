@@ -224,7 +224,8 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   Farm: `RG_KCFG=fusemod regress3.sh <ref> x86_64 --suite fusemod --suite fuse`.
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
-  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk`.
+  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk` (EINVAL under `=m`; the
+  built-in server has it).
 ## Overlay as a module (lane ovlmod, step 8 of fskmod-plan)
 
 `OVERLAY_FS` is a tristate (default y). `=y` registers the `overlay` type in `fstype::init` (`drv-overlay-fs`); `=m` (`mod-overlay-fs`) builds

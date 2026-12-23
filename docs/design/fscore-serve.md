@@ -44,7 +44,8 @@ implementing the fscore traits. The old path walker (`ops.rs::run`) stays select
 mount option `fscore=0|1` per mount.
 
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
-  `init()`, `dead()`. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
+  `init()`, `dead()`. The node a request names (`FuseFs::call`; a second one is held with `pin`) is not FORGOTten before
+  the answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
   implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
   no `Cx` in the trait, use the calling task).
 * **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
@@ -67,7 +68,9 @@ mount option `fscore=0|1` per mount.
   validated: `NOTIFY_INVAL_INODE`/`INVAL_ENTRY`/`DELETE` only for node ids the table knows, names checked, wire
   lengths bounded; they call `Serve::inval_inode`/`inval_entry` (targeted, `inval_seq` guards racing inserts).
   STORE/RETRIEVE/POLL stay for lane fuse2.
-* **Access**: without `allow_other` only the mounting uid AND gid may use the mount (root is no exception);
+* **Access**: without `allow_other` only the mounting uid AND gid may use the mount (root is no exception): the real,
+  effective and saved ids must all be the owner's (`serve::owner_ok`, Linux `fuse_permissible_uidgid`). Read, write, seek,
+  getdents, fsync, fallocate, poll and close work for whoever holds the descriptor (`proto::open_file_io`);
   without `default_permissions` the daemon decides access (`FsFeatures::NOPERM`: fscore skips mode-bit checks,
   `Serve::mayf`), with it fscore checks mode bits/sticky/ownership before the trait call.
 * **Generic additions in fscore** (opt-in, xfs unchanged): `SuperOps::trait_mutations` makes `Serve` route
@@ -92,7 +95,9 @@ mount option `fscore=0|1` per mount.
   least recently answered half is FORGOTten (no full `drop_caches` per lookup). Trailing slashes never reach the
   filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
-  daemon. The data path is described in "FUSE data path" below; POLL, IOCTL and COPY_FILE_RANGE are still open.
+  daemon. The data path is described in "FUSE data path" below.
+* **`fuseblk`** (built-in FUSE only): the source is a block device and the mount claims it, EBUSY both ways against every
+  other mount of the device (`fuse_server::dev_mounted`). The daemon does the I/O through its own descriptor.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
   request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
@@ -123,7 +128,8 @@ mount option `fscore=0|1` per mount.
   write, fallocate, unmount, and the dirty throttle; then the kernel's mtime/ctime is pushed with SETATTR and the
   overlay dropped. Writeback `WRITE`s carry a 30 s deadline (a dead connection fails them at once): the page is dropped
   and the error is recorded in the inode's errseq (seen once per handle by fsync/flush), so a silent daemon cannot
-  wedge a flush for good. There is no background writeback thread yet (open edge), writers are throttled by `balance_dirty`.
+  wedge a flush for good. The kernel thread `fuse-flush` writes what stayed dirty for a 5 s round; writers are throttled
+  by `balance_dirty`.
   Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
   `HANDLE_KILLPRIV` negotiation is needed.
 * **Notify**: `INVAL_INODE` with `off < 0` = attributes only, `len 0` = to EOF; pages are dropped only when none are
@@ -147,9 +153,9 @@ mount option `fscore=0|1` per mount.
   daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES
   otherwise); DIRECT_IO files are ENODEV shared. An executable image is still read eagerly (`can_exec` false); exec needs an x
   bit and respects `MS_NOEXEC` (host namespace FUSE mounts record it: `vfs::set_mount_noexec`).
-* **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
-  for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
-  treats mounted files as always ready); `STORE` does not extend the size.
+* **POLL, IOCTL, COPY_FILE_RANGE**: `FUSE_POLL` carries the events the caller waits for plus POLLERR and POLLHUP, and asks
+  for `NOTIFY_POLL`. An ioctl is restricted (sizes from the command number); `FUSE_IOCTL_RETRY` in its answer is EIO, as on
+  Linux, where only CUSE devices have unrestricted ones. ENOSYS to these, FALLOCATE and RENAME2 is remembered.
 * **Tests** (`/bin/fusetest` phase 4, key `fuse`): counting daemon, mount A (write-through) and mount B (WRITEBACK_CACHE,
   noexec): `fuse4_mmap_read`, `_exec`, `_exec_without_x_bit`, `_noexec_mount`, `_mmap_shared_write_on_rdonly_fd_eacces`,
   `_readahead_few_reads`, `_cached_reread_no_reads`, keep_cache / no_keep_cache / direct_io, `_write_through_immediate`,

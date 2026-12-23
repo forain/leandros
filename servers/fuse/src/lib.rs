@@ -49,6 +49,9 @@ pub(crate) struct OFile {
 pub(crate) struct Conn {
     pub open_id: u32,
     pub mounted: bool,
+    /// The block device a `fuseblk` mount claims.
+    #[cfg(feature = "kernel")]
+    pub dev: Option<usize>,
     pub port: u32,
     pub prefix: &'static str,
     pub dead: bool,
@@ -331,6 +334,7 @@ pub fn dev_open(open_id: u32) {
         init: transport::InitInfo::default(), default_perms: false,
         #[cfg(feature = "kernel")] serve: None,
         fsx: None,
+        #[cfg(feature = "kernel")] dev: None,
     };
     match g.iter().position(|c| c.is_none()) {
         Some(i) => g[i] = Some(cn),
@@ -561,12 +565,29 @@ pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::Fu
 #[cfg(feature = "module")]
 pub fn mod_reset() { let mut g = CONNS.lock(); g.clear(); g.shrink_to_fit(); }
 
-/// Attach the daemon's device open `open_id` to a new mount at `prefix`.
+/// Does a `fuseblk` mount claim block device `dev`?
+#[cfg(feature = "kernel")]
+pub fn dev_mounted(dev: usize) -> bool { CONNS.lock().iter().flatten().any(|c| c.dev == Some(dev)) }
+
+/// Attach the daemon's device open `open_id` to a new mount at `prefix`. `dev`: the block device it claims (`fuseblk`;
+/// EBUSY when another FUSE mount has it).
 #[cfg(feature = "kernel")]
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
-             o: &MountOpts, rdonly: bool) -> isize {
+             o: &MountOpts, rdonly: bool, dev: Option<usize>) -> isize {
     let Some(p) = port::create(0) else { return -12 };
-    let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => { port::close(p); return e as isize; } };
+    if dev.is_some() {
+        let mut g = CONNS.lock();
+        let busy = g.iter().flatten().any(|c| c.dev == dev);
+        match conn_by_open(&g, open_id).and_then(|i| conn_mut(&mut g, i)) {
+            Some(c) if !busy && !c.mounted => c.dev = dev,
+            _ => { drop(g); port::close(p); return if busy { -16 } else { -22 }; }
+        }
+    }
+    let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => {
+        if dev.is_some() { let mut g = CONNS.lock(); if let Some(c) = conn_by_open(&g, open_id).and_then(|i| conn_mut(&mut g, i)) { c.dev = None; } }
+        port::close(p);
+        return e as isize;
+    } };
     port::register_kernel_handler(p, ops::dispatch);
     if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
         let cfg = fs::FuseCfg { default_perms: o.default_permissions, rdonly, readdirplus: true, owner: None };
@@ -609,6 +630,7 @@ pub fn unmount(prefix: &str, force: bool) -> isize {
     if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
     let fsx = cn.fsx.take();
     cn.mounted = false;
+    cn.dev = None;
     cn.files.clear();
     let drop_it = cn.dead;
     if drop_it { g[ci] = None; }
