@@ -137,9 +137,12 @@ pub(crate) const CPJ_ORPHAN_MAX: usize = (CP_CRC_OFF - CPJ_ORPHAN_OFF) / 4;
 /// Write the mount's orphan list into commit block `cp` (at most
 /// `CPJ_ORPHAN_MAX`; the rest leak on a crash, as every orphan did before).
 pub(crate) fn put_orphans(ms: &MountState, cp: &mut [u8; BLOCK_SIZE]) {
-    let n = ms.orphans.len().min(CPJ_ORPHAN_MAX);
+    let mut n = 0;
+    for &ino in ms.orphans.iter().chain(&ms.stuck).take(CPJ_ORPHAN_MAX) {
+        w32(cp, CPJ_ORPHAN_OFF + 4 * n, ino);
+        n += 1;
+    }
     w32(cp, CPJ_ORPHAN_CNT_OFF, n as u32);
-    for (q, &ino) in ms.orphans[..n].iter().enumerate() { w32(cp, CPJ_ORPHAN_OFF + 4 * q, ino); }
 }
 
 /// The orphan list of commit block `cp` (empty for a pre-LPJ1 pack).
@@ -416,9 +419,17 @@ static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
 
+/// `dev` is the volume last mounted under /mnt/ (tests): the one injected failures may hit.
+pub(crate) fn is_test_volume(dev: usize) -> bool { RFDROP_DEV.load(atomic::Ordering::Relaxed) == dev }
+
+/// The volume at `mount_point` is being mounted: injected failures hit it from here on, if it is under /mnt/.
+pub(crate) fn test_volume(dev: usize, mount_point: &str) {
+    if mount_point.starts_with("/mnt/") { RFDROP_DEV.store(dev, atomic::Ordering::SeqCst); }
+}
+
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
-    RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
+    test_volume(dev, mount_point);
     if let Some(m @ (1 | 2 | 3)) = drivers::nvidia_probe::cmdline_opt("f2fs.cpfail") {
         CPFAIL_MODE.store(m as u8, atomic::Ordering::SeqCst);
         CPFAIL_DEV.store(dev, atomic::Ordering::SeqCst);
@@ -465,8 +476,11 @@ fn cpunk_hit(dev: usize) -> bool {
     true
 }
 
-/// False: the write must be dropped and fail (the simulated power cut).
+/// Asked before every write. False: the write must be dropped and fail: the simulated power cut, or a volume with a
+/// failed read. That read may have been one of the checkpoint that is now being written: a SIT block it could not read
+/// looks like 55 free segments, and its journal would land on live files.
 pub(crate) fn crash_pass(dev: usize, nblocks: u64) -> bool {
+    if crate::io_err(dev) { return false; }
     if CRASH_DEV.load(atomic::Ordering::Relaxed) != dev { return true; }
     let left = CRASH_LEFT.load(atomic::Ordering::SeqCst);
     if left >= nblocks {
@@ -1226,6 +1240,9 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     // Buffers (all allocations before any slot changes; none is left for `cp_write`).
     let pack = 1 - ms.dur.durable_pack;
     let sums = crate::lx_tail_ok(ms, &logs);
+    // One of the SIT blocks read above failed: which blocks are dead and which segments are free is not known. Nothing
+    // has changed yet.
+    if crate::io_err(ms.dev) { return Err(()); }
     let mut tail: Option<Vec<u8>> = None;
     if sums || ms.dur.tail_dirty[pack as usize] {
         let mut t: Vec<u8> = Vec::new();
@@ -1500,17 +1517,27 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
 
 // ── Mount: journal replay ────────────────────────────────────────────────────
 
+/// Why something a mount needs is not there.
+pub(crate) enum JErr {
+    /// It was read and is wrong (torn or foreign): the other pack's may do.
+    Bad,
+    /// The disk did not give it: it may be fine, and newer than everything else on the volume.
+    Io,
+    /// It says nothing about the volume: the mount must be refused, or it would drop what was not read.
+    NoMem,
+}
+
 /// Read the journal of the pack whose commit block is `cpb` (at `base`) and
-/// check its CRC. Ok((homes, images, rf_start)); Err if it is corrupt.
+/// check its CRC. Ok((homes, images, rf_start)).
 pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_SIZE])
-    -> Result<(Vec<u32>, Vec<u8>, u32), ()>
+    -> Result<(Vec<u32>, Vec<u8>, u32), JErr>
 {
     let pack_blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
     if !cp_block_has_journal(cpb) { return Ok((Vec::new(), Vec::new(), 1)); }
     let total = r32(cpb, CPJ_BLOCKS_OFF);
     let j = r32(cpb, CPJ_COUNT_OFF) as usize;
     let next = r32(cpb, CPJ_NEXT_OFF) as usize;
-    if next > CPJ_EXT_MAX || j > total as usize { return Err(()); }
+    if next > CPJ_EXT_MAX || j > total as usize { return Err(JErr::Bad); }
     let ext: Vec<u64> = (0..next).map(|q| sb.main_blkaddr as u64
         + r32(cpb, CPJ_EXT_OFF + 4 * q) as u64 * sb.blocks_per_seg as u64).collect();
     let job_like = CpJob {
@@ -1518,104 +1545,104 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
         umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(),
     };
-    if total > job_like.pack_cap + 512 * next as u32 { return Err(()); }
+    if total > job_like.pack_cap + 512 * next as u32 { return Err(JErr::Bad); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
-    if h + j != total as usize { return Err(()); }
+    if h + j != total as usize { return Err(JErr::Bad); }
     let mut crc = 0u32;
-    let mut homes = Vec::new();
+    let mut homes: Vec<u32> = Vec::new();
     let mut imgs: Vec<u8> = Vec::new();
-    if imgs.try_reserve_exact(j * BLOCK_SIZE).is_err() { return Err(()); }
+    if imgs.try_reserve_exact(j * BLOCK_SIZE).is_err() || homes.try_reserve_exact(h * JIX_PER_BLK).is_err() { return Err(JErr::NoMem); }
     let mut buf = [0u8; BLOCK_SIZE];
     for k in 0..total {
-        if !virtio_blk::read_block(dev, jaddr(&job_like, k), &mut buf) { return Err(()); }
+        if !crate::mount_read(dev, jaddr(&job_like, k), &mut buf) { return Err(JErr::Io); }
         crc = crc32_upd(crc, &buf);
         if (k as usize) < h {
-            if r32(&buf, 0) != JIX_MAGIC { return Err(()); }
+            if r32(&buf, 0) != JIX_MAGIC { return Err(JErr::Bad); }
             let n = (r32(&buf, 4) as usize).min(JIX_PER_BLK);
             for q in 0..n { homes.push(r32(&buf, JIX_HDR + 4 * q)); }
         } else {
             imgs.extend_from_slice(&buf);
         }
     }
-    if crc != r32(cpb, CPJ_CRC_OFF) || homes.len() != j { return Err(()); }
+    if crc != r32(cpb, CPJ_CRC_OFF) || homes.len() != j { return Err(JErr::Bad); }
     let rf_start = if next == 0 && 1 + total < pack_blks { 1 + total } else { 0 };
     Ok((homes, imgs, rf_start))
 }
 
 /// Put the journal's images home. Read-write: write only the blocks whose
-/// home differs, then flush. Read-only: install them as dirty cache blocks
-/// (never written; reads see the committed state).
-pub(crate) fn replay_journal(ms: &mut MountState, homes: &[u32], imgs: &[u8]) -> usize {
+/// home differs, then flush (always). Read-only: install them as dirty cache blocks
+/// (never written; reads see the committed state). Err: not every block is on
+/// the medium. The journal is then still the only good copy, and the caller
+/// must not go on to a checkpoint, which would drop it.
+pub(crate) fn replay_journal(ms: &mut MountState, homes: &[u32], imgs: &[u8]) -> Result<usize, ()> {
     let mut rewritten = 0;
     for (q, &h) in homes.iter().enumerate() {
         let img: &[u8; BLOCK_SIZE] = imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
-        let same = { let cur = ms.cache.read(ms.dev, h as u64); cur[..] == img[..] };
-        if same { continue; }
+        // A home that cannot be read is not the image: writing it may give the block back.
+        if crate::peek_block(ms, h as u64, |cur| cur == &img[..]) == Some(true) { continue; }
         rewritten += 1;
         if ms.read_only {
             ms.cache.write(ms.dev, h as u64, img);
         } else {
-            virtio_blk::write_block(ms.dev, h as u64, img);
+            if is_test_volume(ms.dev) && mm::failinj::fail(mm::failinj::F2FS_HOME) || !virtio_blk::write_block(ms.dev, h as u64, img) { return Err(()); }
             if let Some(i) = ms.cache.find(h as u64) { ms.cache.data_mut(i).copy_from_slice(img); }
         }
     }
-    if rewritten > 0 && !ms.read_only { virtio_blk::flush(ms.dev); }
-    rewritten
+    // Always, also when every home has its image already: a replay whose flush failed may have written them, and then
+    // they are still only in the disk's cache.
+    if !homes.is_empty() && !ms.read_only
+        && (is_test_volume(ms.dev) && mm::failinj::fail(mm::failinj::F2FS_HOME) || !virtio_blk::flush(ms.dev)) { return Err(()); }
+    Ok(rewritten)
 }
 
 // ── Roll-forward fsync ───────────────────────────────────────────────────────
 
-/// The block tree of `ino` as the cache has it: (nid, address) of every node
-/// (inode, xattr, dnodes, indirect nodes) and every data block as (address,
-/// owner nid, slot in the owner: the SSA entry's ofs_in_node).
-fn tree(ms: &mut MountState, ino: u32) -> (Vec<(u32, u32)>, Vec<(u32, u32, u16)>) {
-    let mut nodes = Vec::new();
-    let mut data = Vec::new();
-    let ia = nat_lookup(ms, ino);
-    if ia == 0 { return (nodes, data); }
-    nodes.push((ino, ia));
-    let ib = read_block_copy(ms, ia);
-    for i in 0..inode_max_direct(&ib) {
-        let a = inode_get_blkaddr(&ib, i);
-        if a != 0 { data.push((a, ino, i as u16)); }
-    }
-    let x = r32(&ib, I_XATTR_NID);
-    if x != 0 { let a = nat_lookup(ms, x); if a != 0 { nodes.push((x, a)); } }
-    fn dnode(ms: &mut MountState, nid: u32, nodes: &mut Vec<(u32, u32)>, data: &mut Vec<(u32, u32, u16)>) {
-        if nid == 0 { return; }
-        let a = nat_lookup(ms, nid);
-        if a == 0 { return; }
-        nodes.push((nid, a));
-        let b = read_block_copy(ms, a);
-        for i in 0..ADDRS_PER_BLOCK { let d = dnode_get_blkaddr(&b, i); if d != 0 { data.push((d, nid, i as u16)); } }
-    }
-    fn indirect(ms: &mut MountState, nid: u32, nodes: &mut Vec<(u32, u32)>, data: &mut Vec<(u32, u32, u16)>) {
-        if nid == 0 { return; }
-        let a = nat_lookup(ms, nid);
-        if a == 0 { return; }
-        nodes.push((nid, a));
-        let b = read_block_copy(ms, a);
-        for i in 0..ADDRS_PER_BLOCK { dnode(ms, dnode_get_blkaddr(&b, i), nodes, data); }
-    }
-    dnode(ms, inode_get_nid(&ib, 0), &mut nodes, &mut data);
-    dnode(ms, inode_get_nid(&ib, 1), &mut nodes, &mut data);
-    indirect(ms, inode_get_nid(&ib, 2), &mut nodes, &mut data);
-    indirect(ms, inode_get_nid(&ib, 3), &mut nodes, &mut data);
-    let dn = inode_get_nid(&ib, 4);
-    if dn != 0 {
-        let a = nat_lookup(ms, dn);
-        if a != 0 {
-            nodes.push((dn, a));
-            let b = read_block_copy(ms, a);
-            for i in 0..ADDRS_PER_BLOCK { indirect(ms, dnode_get_blkaddr(&b, i), &mut nodes, &mut data); }
-        }
-    }
-    (nodes, data)
+/// The block tree of `ino` as the cache has it (`sane::walk` checks every node). None: it cannot be had, and the mount's
+/// `no_slot` (no memory) or `run_bad` (an unreadable or damaged node) says so: nothing of the roll-forward may be written.
+fn tree(ms: &mut MountState, ino: u32) -> Option<crate::sane::Tree> {
+    let max = ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
+    let r = crate::sane::tree(&mut crate::Cached(ms), ino, max);
+    tree_ok(ms, ino, r)
 }
 
-/// Number of `NEW_ADDR` (fallocate reservation) slots in a `tree()` data list.
+fn tree_ok<T>(ms: &mut MountState, ino: u32, r: Result<T, crate::sane::Bad>) -> Option<T> {
+    use crate::sane::Bad;
+    match r {
+        Ok(x) => return Some(x),
+        Err(Bad::NoMem) => ms.cache.no_slot = true,
+        Err(Bad::Wrong) => crate::bad_node(ms, ino, ino),
+        Err(Bad::Io) => {}
+    }
+    ms.cache.run_bad = true;
+    None
+}
+
+/// Number of `NEW_ADDR` (fallocate reservation) slots in a tree's data list.
 fn count_resv(data: &[(u32, u32, u16)]) -> u64 {
     data.iter().filter(|d| d.0 == crate::NEW_ADDR).count() as u64
+}
+
+/// The addresses of a tree, sorted, with `more`.
+fn addrs(t: &crate::sane::Tree, more: &[u32]) -> Result<Vec<u32>, crate::sane::Bad> {
+    crate::sane::sorted(t.nodes.iter().map(|x| x.1).chain(t.data.iter().map(|x| x.0)).chain(more.iter().copied()))
+}
+
+/// A file's tree before (`old`) and after its records: note which blocks it dropped and took, and forget the nodes it dropped.
+/// The old addresses.
+fn tree_diff(ms: &mut MountState, ino: u32, old: &crate::sane::Tree, pre: &[u32], new: &crate::sane::Tree,
+             frees: &mut Vec<u32>, uses: &mut Vec<u32>) -> Option<Vec<u32>> {
+    use crate::sane::{minus, sorted};
+    let r = (|| {
+        let (old_a, new_a) = (addrs(old, pre)?, addrs(new, &[])?);
+        minus(&old_a, &new_a, frees)?;
+        minus(&new_a, &old_a, uses)?;
+        Ok((old_a, sorted(new.nodes.iter().map(|x| x.0))?))
+    })();
+    let (old_a, ids) = tree_ok(ms, ino, r)?;
+    ms.reserved_blocks += count_resv(&new.data);
+    crate::resv_release(ms, count_resv(&old.data));
+    for &(nid, _) in &old.nodes { if ids.binary_search(&nid).is_err() { nat_clear(ms, nid); } }
+    Some(old_a)
 }
 
 /// lxchain: report a violated invariant once and close the era (fail closed).
@@ -2050,7 +2077,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
 // ── Mount: roll-forward recovery ─────────────────────────────────────────────
 
 /// One record read back at mount.
-struct Rec { ino: u32, pino: u32, dentry: bool, nodes: Vec<(u32, u32)>, imgs: Vec<u8>,
+pub(crate) struct Rec { ino: u32, pino: u32, dentry: bool, nodes: Vec<(u32, u32)>, imgs: Vec<u8>,
              pos: u32, flags: u32, dents: Vec<(u32, u32)> }
 
 /// Check the data entries of the last record `l`: the address of the first block whose content does
@@ -2076,21 +2103,33 @@ fn rec_data_missing(dev: usize, l: &Rec) -> Option<u32> {
     None
 }
 
-/// Records of era `ver` in pack `base` from `start`; returns them and the
-/// block after the last valid one.
-fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> (Vec<Rec>, u32, u32) {
+/// The records behind a checkpoint, the block after the last valid one and the next sequence number.
+pub(crate) type Records = (Vec<Rec>, u32, u32);
+
+/// [`read_records`] of the pack `pack` of checkpoint `ver`, whose Linux tail has `tail` blocks, for [`recover`]. Read before the
+/// mount changes anything: they are what fsync promised, so a mount that cannot have them must not write.
+pub(crate) fn records_of(dev: usize, sb: &SbInfo, pack: u8, ver: u64, rf_start: u32, tail: u32) -> Result<Records, JErr> {
+    let blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
+    let base = (sb.cp_blkaddr + pack as u32 * blks + sb.cp_payload) as u64;
+    read_records(dev, base, rf_start, blks - sb.cp_payload - tail, ver)
+}
+
+/// Records of era `ver` in pack `base` from `start`. `Io`: the disk did not give a block that may hold a record, so where they
+/// end is not known.
+fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> Result<Records, JErr> {
     let mut out = Vec::new();
     let mut pos = start;
     let mut seq = 0u32;
     let mut hdr = [0u8; BLOCK_SIZE];
     while start != 0 && pos + 1 <= end {
-        if !virtio_blk::read_block(dev, base + pos as u64, &mut hdr) { break; }
+        if !crate::mount_read(dev, base + pos as u64, &mut hdr) { return Err(JErr::Io); }
         if r32(&hdr, 0) != RF_MAGIC || r64(&hdr, 8) != ver || r32(&hdr, 16) != seq { break; }
         let n = r32(&hdr, 20) as usize;
         let dcnt = r16(&hdr, RF_DCNT_OFF) as usize;
         if n == 0 || n > RF_MAX_NODES || n + dcnt > RF_MAX_NODES || pos + 1 + n as u32 > end { break; }
-        let mut imgs = alloc::vec![0u8; n * BLOCK_SIZE];
-        if !virtio_blk::read_blocks(dev, base + pos as u64 + 1, &mut imgs) { break; }
+        let mut imgs = crate::zeroed::<u8>(n * BLOCK_SIZE).ok_or(JErr::NoMem)?;
+        out.try_reserve(1).map_err(|_| JErr::NoMem)?;
+        if crate::meta_read_fails(dev) || !virtio_blk::read_blocks(dev, base + pos as u64 + 1, &mut imgs) { return Err(JErr::Io); }
         let want = r32(&hdr, 24);
         let mut h0 = hdr;
         w32(&mut h0, 24, 0);
@@ -2105,7 +2144,7 @@ fn read_records(dev: usize, base: u64, start: u32, end: u32, ver: u64) -> (Vec<R
         pos += 1 + n as u32;
         seq += 1;
     }
-    (out, pos, seq)
+    Ok((out, pos, seq))
 }
 
 /// lx: make the segment of main-area block `a` a node (hot node) or data
@@ -2136,8 +2175,8 @@ fn label_is(ms: &mut MountState, name: &[u8]) -> bool {
 
 /// Roll the durable pack's records forward into the cache (called at mount,
 /// after the journal replay, before the mount checkpoint). Returns how many
-/// records were applied.
-pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
+/// records were applied. `records`: what [`records_of`] read.
+pub(crate) fn recover(ms: &mut MountState, records: Records, rf_start: u32, tail: u32) -> u32 {
     // Test only (`f2fs.ownerbug=1`, lane f2fsowner): the pre-113ac8964 NAT record (owner = nid), to make damaged images.
     // =2 also gives the first replayed non-inode node a footer owner no inode has (damage ownerfix must refuse).
     // Only on the test's own volume (label `f2fsown-test`, mounted under /mnt): left on a command line it damages nothing.
@@ -2149,9 +2188,8 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
         _ => 0,
     };
     let mut own_bug_foot = own_bug == 2;
-    let base = pack_base(ms, ms.dur.durable_pack);
     let end = pack_blocks(ms) - ms.sb.cp_payload - tail;
-    let (mut recs, mut next, mut seq) = read_records(ms.dev, base, rf_start, end, ms.dur.durable_ver);
+    let (mut recs, mut next, mut seq) = records;
     // V1: only the last record can have outrun its data (every earlier record is proven durable by
     // the valid record after it).
     if rf_verify_enabled() {
@@ -2188,8 +2226,9 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
     ms.cache.eseal.used = false;
     eseal_arm(ms);
     if recs.is_empty() { return 0; }
-    let mut inos: Vec<u32> = Vec::new();
-    for r in &recs { if !inos.contains(&r.ino) { inos.push(r.ino); } }
+    let by = crate::lxchain::grouped(recs.iter().map(|r| r.ino));
+    let Some(by) = by else { ms.cache.no_slot = true; return 0 };
+    let mut files = 0;
     // Three phases (lane f2fsrecov). Every record's blocks were allocated
     // after the checkpoint, so the checkpointed SIT still calls them free and
     // the logs' write pointers sit right before them. Restoring a name
@@ -2204,49 +2243,44 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
     let mut frees: Vec<u32> = Vec::new();
     let mut uses: Vec<u32> = Vec::new();
     let mut dentries: Vec<(u32, u32)> = Vec::new();
-    for &ino in &inos {
-        let (old_n, old_d) = tree(ms, ino);
+    // (a file whose tree is damaged is left as it is, which only a read-only mount sees: `tree`)
+    for g in by.chunk_by(|a, b| a.0 == b.0) {
+        files += 1;
+        let ino = recs[g[0].0 as usize].ino;
+        let Some(old) = tree(ms, ino) else { continue };
         let mut dentry = None;
-        for r in recs.iter().filter(|r| r.ino == ino) {
+        let mut foot = None;
+        for r in g.iter().map(|&(_, i)| &recs[i as usize]) {
             for (q, &(nid, addr)) in r.nodes.iter().enumerate() {
                 let img: &[u8; BLOCK_SIZE] = r.imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
                 if addr < ms.sb.main_blkaddr || nid == 0 { continue; }
                 if own_bug_foot && nid != r.ino {
                     own_bug_foot = false;
-                    let mut tmp = *img;
-                    w32(&mut tmp, NODE_FOOTER + 4, 0x00F0_0000);
-                    ms.cache.write(ms.dev, addr as u64, &tmp);
-                } else {
-                    ms.cache.write(ms.dev, addr as u64, img);
+                    foot = Some(addr);
                 }
+                ms.cache.write(ms.dev, addr as u64, img);
                 if own_bug != 0 { crate::nat_update(ms, nid, addr); } else { crate::nat_update_owned(ms, nid, Some(r.ino), addr); }
                 if nid >= ms.cp.next_free_nid { ms.cp.next_free_nid = nid + 1; }
             }
             if r.dentry { dentry = Some(r.pino); }
         }
-        let (new_n, new_d) = tree(ms, ino);
-        ms.reserved_blocks += count_resv(&new_d);
-        crate::resv_release(ms, count_resv(&old_d));
-        let old_a: BTreeSet<u32> = old_n.iter().map(|x| x.1).chain(old_d.iter().map(|x| x.0)).collect();
-        let new_a: BTreeSet<u32> = new_n.iter().map(|x| x.1).chain(new_d.iter().map(|x| x.0)).collect();
-        frees.extend(old_a.difference(&new_a).copied());
-        uses.extend(new_a.difference(&old_a).copied());
+        let Some(new) = tree(ms, ino) else { continue };
+        let Some(old_a) = tree_diff(ms, ino, &old, &[], &new, &mut frees, &mut uses) else { continue };
+        if let Some(a) = foot { w32(ms.cache.get_mut(ms.dev, a as u64), NODE_FOOTER + 4, 0x00F0_0000); }
         // lx: the summaries and segment types of the replayed blocks. They
         // were set in the cache when the blocks were allocated and lost with
         // it; fsck.f2fs checks every valid block's SSA entry (owner nid,
         // ofs_in_node, version) and each segment's SIT type class.
-        for &(nid, a) in &new_n {
-            if old_a.contains(&a) { continue; }
+        for &(nid, a) in &new.nodes {
+            if old_a.binary_search(&a).is_ok() { continue; }
             lx_type_class(ms, a, true);
             crate::ssa_set(ms, a, nid, 0, None);
         }
-        for &(a, nid, ofs) in &new_d {
-            if old_a.contains(&a) { continue; }
+        for &(a, nid, ofs) in &new.data {
+            if old_a.binary_search(&a).is_ok() { continue; }
             lx_type_class(ms, a, false);
             crate::ssa_set(ms, a, nid, ofs, None);
         }
-        let new_ids: BTreeSet<u32> = new_n.iter().map(|x| x.0).collect();
-        for &(nid, _) in &old_n { if !new_ids.contains(&nid) { nat_clear(ms, nid); } }
         if let Some(p) = dentry { dentries.push((ino, p)); }
     }
     for &a in &frees { sit_set(ms, a, false); }
@@ -2255,7 +2289,7 @@ pub(crate) fn recover(ms: &mut MountState, rf_start: u32, tail: u32) -> u32 {
     dbg_str("[F2FS] roll-forward: ");
     dbg_dec(recs.len());
     dbg_str(" fsync record(s) of ");
-    dbg_dec(inos.len());
+    dbg_dec(files);
     dbg_str(" file(s) recovered (area ");
     dbg_dec(rf_start as usize);
     dbg_str("..");
@@ -2277,15 +2311,18 @@ pub(crate) struct LxChain { pub addr: u32, pub nid: u32, pub ino: u32, pub ofs: 
 /// file's name is restored from its DENT-marked inode page. Returns the number
 /// of node blocks adopted.
 pub(crate) fn recover_linux(ms: &mut MountState, chain: &[LxChain]) -> u32 {
-    let mut inos: Vec<u32> = Vec::new();
-    for e in chain { if !inos.contains(&e.ino) { inos.push(e.ino); } }
+    let by = crate::lxchain::grouped(chain.iter().map(|e| e.ino));
+    let Some(by) = by else { ms.cache.no_slot = true; return 0 };
+    let mut files = 0;
     let mut frees: Vec<u32> = Vec::new();
     let mut uses: Vec<u32> = Vec::new();
     let mut dentries: Vec<(u32, u32)> = Vec::new();
-    for &ino in &inos {
-        let (old_n, old_d) = tree(ms, ino);
+    for g in by.chunk_by(|a, b| a.0 == b.0) {
+        files += 1;
+        let ino = chain[g[0].0 as usize].ino;
+        let Some(old) = tree(ms, ino) else { continue };
         let mut dentry = None;
-        for e in chain.iter().filter(|e| e.ino == ino) {
+        for e in g.iter().map(|&(_, i)| &chain[i as usize]) {
             crate::nat_update_owned(ms, e.nid, Some(e.ino), e.addr);
             if e.nid >= ms.cp.next_free_nid { ms.cp.next_free_nid = e.nid + 1; }
             if e.dent {
@@ -2297,41 +2334,34 @@ pub(crate) fn recover_linux(ms: &mut MountState, chain: &[LxChain]) -> u32 {
         // Linux never flushed (an fsync writes only the inode and dnodes):
         // build the path to each (Linux's get_dnode_of_data(ALLOC_NODE)).
         let mut pre: Vec<u32> = Vec::new();
-        for e in chain.iter().filter(|e| e.ino == ino && e.ofs > 2 && e.ofs != crate::NODE_OFS_XATTR) {
+        for e in g.iter().map(|&(_, i)| &chain[i as usize]).filter(|e| e.ofs > 2 && e.ofs != crate::NODE_OFS_XATTR) {
             if let Err(why) = lx_attach(ms, ino, e.ofs, e.nid, &mut pre) {
                 dbg_str("[F2FS] roll-forward: dnode "); dbg_dec(e.nid as usize);
                 dbg_str(" not linked: "); dbg_str(why); dbg_str("\n");
             }
         }
-        let (new_n, new_d) = tree(ms, ino);
-        ms.reserved_blocks += count_resv(&new_d);
-        crate::resv_release(ms, count_resv(&old_d));
+        let Some(new) = tree(ms, ino) else { continue };
         // `pre`: allocated (SIT, SSA, segment type done by the allocator) above.
-        let old_a: BTreeSet<u32> = old_n.iter().map(|x| x.1).chain(old_d.iter().map(|x| x.0)).chain(pre.iter().copied()).collect();
-        let new_a: BTreeSet<u32> = new_n.iter().map(|x| x.1).chain(new_d.iter().map(|x| x.0)).collect();
-        frees.extend(old_a.difference(&new_a).copied());
-        uses.extend(new_a.difference(&old_a).copied());
-        for &(nid, a) in &new_n {
-            if old_a.contains(&a) { continue; }
+        let Some(old_a) = tree_diff(ms, ino, &old, &pre, &new, &mut frees, &mut uses) else { continue };
+        for &(nid, a) in &new.nodes {
+            if old_a.binary_search(&a).is_ok() { continue; }
             lx_type_class(ms, a, true);
             crate::ssa_set(ms, a, nid, 0, None);
         }
         // Linux check_index_in_prev_nodes: a recovered data block the
         // checkpoint had under another slot loses that stale pointer first.
-        for &(a, nid, ofs) in &new_d {
-            if old_a.contains(&a) { continue; }
+        for &(a, nid, ofs) in &new.data {
+            if old_a.binary_search(&a).is_ok() { continue; }
             if crate::drop_prev_owner(ms, a, nid, ofs) {
                 dbg_str("[F2FS] roll-forward: block "); dbg_dec(a as usize);
                 dbg_str(" taken from its checkpoint owner\n");
             }
         }
-        for &(a, nid, ofs) in &new_d {
-            if old_a.contains(&a) { continue; }
+        for &(a, nid, ofs) in &new.data {
+            if old_a.binary_search(&a).is_ok() { continue; }
             lx_type_class(ms, a, false);
             crate::ssa_set(ms, a, nid, ofs, None);
         }
-        let new_ids: BTreeSet<u32> = new_n.iter().map(|x| x.0).collect();
-        for &(nid, _) in &old_n { if !new_ids.contains(&nid) { nat_clear(ms, nid); } }
         if let Some(p) = dentry { dentries.push((ino, p)); }
     }
     for &a in &frees { sit_set(ms, a, false); }
@@ -2340,7 +2370,7 @@ pub(crate) fn recover_linux(ms: &mut MountState, chain: &[LxChain]) -> u32 {
     dbg_str("[F2FS] Linux roll-forward: ");
     dbg_dec(chain.len());
     dbg_str(" node(s) of ");
-    dbg_dec(inos.len());
+    dbg_dec(files);
     dbg_str(" file(s) recovered\n");
     chain.len() as u32
 }
@@ -2386,6 +2416,8 @@ fn lx_attach(ms: &mut MountState, ino: u32, ofs: u32, nid: u32, pre: &mut Vec<u3
             crate::ssa_set(ms, a, cur, 0, None);
             pre.push(a);
         }
+        let b = read_block_copy(ms, a);
+        if !crate::own_node(ms, &b, cur, ino, nofs) { return Err("damaged node"); }
         let child = if k + 1 == depth { nid } else {
             let c = { let b = ms.cache.read(ms.dev, a as u64); dnode_get_blkaddr(b, idx) };
             if c != 0 { c } else { take_nid(ms).ok_or("no nid")? }
@@ -2430,7 +2462,7 @@ fn recover_dentry_in(ms: &mut MountState, ino: u32, pino: u32) -> Result<(), &'s
             let b = ms.cache.get_mut(ms.dev, ca as u64);
             w32(b, INO_LINKS, links - 1);
         } else {
-            free_inode_data_and_nodes(ms, cur);
+            if !free_inode_data_and_nodes(ms, cur) { return Err("the older file's tree is damaged"); }
             free_block(ms, ca);
             node_freed(ms, cur);
         }
@@ -2518,6 +2550,7 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     }
     let ext_segs = &ext_arr[..ext_n];
     let logs = crate::linux_logs(ms, ext_segs);
+    if crate::io_err(ms.dev) { return false; } // as in `cp_prepare`
     let mut ext = [0u64; CPJ_EXT_MAX];
     for (q, &sg) in ext_segs.iter().enumerate() {
         ext[q] = main + sg as u64 * ms.sb.blocks_per_seg as u64;

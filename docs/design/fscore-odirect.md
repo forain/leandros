@@ -52,10 +52,20 @@
   `oflag=direct` clears O_DIRECT before its last short block.
 * **O_SYNC / O_DSYNC**: a successful write on such a mounted fd runs the fsync / fdatasync path (`FSYNC_KIND_FILE`
   / `FSYNC_KIND_DATA`). O_DIRECT alone gives no durability (no device cache flush), as on Linux.
-* **Stale direct read**: `DIO_INFLIGHT` counts unlocked direct reads per hashed inode (like `inode_dio_wait`);
-  truncate and free wait (bounded) for it before freeing blocks, and a read that is not fresh zeroes the user range
-  before redoing, so another file's data is never left in the buffer.
+* **Stale direct read**: `DIO_TAB` counts the direct-read device commands in flight per inode (like `inode_dio_wait`);
+  truncate, `PUNCH_HOLE` and `ZERO_RANGE` wait for them before they free blocks, with the mount lock dropped and new
+  ones of the file kept out (`DioGate`), and one in flight keeps an unlinked inode like an open descriptor.
+  * Only the command is counted (`DioHold`): the buffer is pinned before it and a bounce buffer copied out after it, so
+    a fault on the user's memory (a FUSE file that does not answer) cannot hold up a truncate. A read of 32 KiB or more
+    takes the count per piece (at most 512 KiB) and plans again when the file changed. Linux keeps `i_dio_count` over
+    the whole request, page faults included.
+  * A command that timed out keeps its count, like its page pins, until the controller was stopped (`dma_epoch`).
+    Truncate and punch then give up after 10 s with EIO and free nothing.
 * Kernel-buffer callers (sendfile / copy_file_range / splice, kernel-half addresses) skip the user alignment rule and
   use the buffered path.
 * Tests: `f2fstest odirect` adds F_SETFL set/clear + F_GETFL on direct and buffered fds, O_DSYNC/O_SYNC writes, and a
-  200-round truncate/reuse race against direct reads (no pattern-2 bytes).
+  200-round truncate/reuse race against direct reads (no pattern-2 bytes; `NO VERDICT` when no freed block was used
+  again, the usual case on a large volume).
+* `f2fsdiotest.py` (suite `f2fsdio`, `--dev virtio|nvme`): `f2fstest odreuse` on a nearly full 64 MiB volume with slow
+  reads frees a file's blocks (punch, zero range, truncate) under a direct read, writes another file into them (checked
+  with FIEMAP) and watches the reader's buffer.

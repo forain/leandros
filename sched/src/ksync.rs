@@ -365,10 +365,18 @@ pub fn must_finish_begin() { klock_inc(crate::current_pid()) }
 /// End of a `must_finish_begin` section.
 pub fn must_finish_end() { klock_dec(crate::current_pid()) }
 
-/// A `must_finish_begin` section that ends when this is dropped.
-pub struct MustFinish(());
-impl MustFinish { pub fn new() -> Self { must_finish_begin(); MustFinish(()) } }
-impl Drop for MustFinish { fn drop(&mut self) { must_finish_end() } }
+/// A `must_finish_begin` section for as long as it lives: for code whose own guards (`Drop`) others depend on. A thread that a
+/// group kill reaps in the kernel never runs them. Declare it before those guards, so that it goes last.
+pub struct MustFinish(Pid);
+impl MustFinish {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> MustFinish {
+        let pid = crate::current_pid();
+        klock_inc(pid);
+        MustFinish(pid)
+    }
+}
+impl Drop for MustFinish { fn drop(&mut self) { klock_dec(self.0); } }
 
 // ── waiter list (intrusive, nodes live on the waiters' stacks) ─────────────
 

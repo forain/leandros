@@ -31,6 +31,9 @@ const X_ENODATA: E = fscore::ENODATA;
 const X_EOPNOTSUPP: E = fscore::EOPNOTSUPP;
 const X_ENAMETOOLONG: E = fscore::ENAMETOOLONG;
 const X_EOVERFLOW: E = fscore::EOVERFLOW;
+const X_EUCLEAN: E = Errno(-crate::EUCLEAN);
+/// Not for a caller: a large directory was looked at in part, the request goes on where [`Seen`] says.
+const X_MORE: E = Errno(4095);
 
 
 pub(crate) struct F2fsFs {
@@ -51,21 +54,43 @@ impl F2fsFs {
     }
     pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro, since: Mutex::new(alloc::collections::BTreeMap::new()), since_used: core::sync::atomic::AtomicBool::new(false) } }
 
-    /// A read-only request: the mount lock, no write-back policy.
+    /// A read-only request: the mount lock, no write-back policy. EIO when a block it needed could not be read.
     fn rd<T>(&self, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
-        with_mount(self.port, |ms| f(ms)).unwrap_or(Err(X_EIO))
+        with_mount_e(self.port, |ms| f(ms)).unwrap_or_else(|e| Err(eneg(e)))
     }
 
     /// A request that may dirty the volume: caller credentials published, EROFS on a read-only mount,
-    /// then the write-back policy (`dispatch_locked`'s).
+    /// then the write-back policy (`dispatch_locked`'s). EIO, with nothing changed, when a block it needed could not
+    /// be read: the check is `with_mount_st`'s, for every inode, node, NAT, SIT and directory block alike.
     fn wr<T>(&self, pid: u32, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
-        run_mutating(self.port, |ms| {
+        run_mutating_e(self.port, |ms| {
             ms.cred = vfs_server::cred_of(pid);
             ms.req_ino = 0;
             if ms.read_only { return Err(X_EROFS); }
             if crate::io_err(ms.dev) { return Err(X_EIO); } // fail-stop
             f(ms)
-        }).unwrap_or(Err(X_EIO))
+        }).unwrap_or_else(|e| Err(eneg(e)))
+    }
+
+    /// `wr` for a request that may have to find a directory empty: a large one takes several holds of the lock. The last of
+    /// them, which changes something, has seen that no name was added since the first.
+    fn wr_seen<T>(&self, pid: u32, mut f: impl FnMut(&mut MountState, &mut Seen) -> R<T>) -> R<T> {
+        // Between two holds of the lock nothing else keeps a killed thread until fscore's guards (pins, `Changing`) are dropped.
+        let _finish = sched::ksync::MustFinish::new();
+        let mut seen = Seen::default();
+        let r = loop {
+            match self.wr(pid, |ms| f(ms, &mut seen)) { Err(X_MORE) => {} r => break r }
+            if sched::signal::fatal_signal_pending() { break Err(Errno(4)); }
+            if core::mem::take(&mut seen.full) { nap(1_000_000); } else { sched::kthread::cond_resched(); }
+        };
+        if seen.look != 0 {
+            let _ = self.rd(|ms| {
+                let l = &mut ms.dir_looks[seen.at];
+                if l.n == seen.look { l.ino = 0; }
+                Ok(())
+            });
+        }
+        r
     }
 }
 
@@ -150,9 +175,7 @@ fn drop_name(ms: &mut MountState, ino: u32, iblkaddr: u32) {
         let iblk = ms.cache.get_mut(ms.dev, iblkaddr as u64);
         w32(iblk, INO_LINKS, 0);
         nat_update(ms, ino, iblkaddr);
-        mm::pagecache::set_orphan(page_cache_key(ms.port, ino));
-        if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
-        crate::orphan_note(ms, ino);
+        crate::orphan_add(ms, ino);
     } else {
         free_inode_data_and_nodes(ms, ino);
         free_block(ms, iblkaddr);
@@ -225,7 +248,107 @@ fn mk_node(ms: &mut MountState, parent: u32, name: &[u8], node: &NewNode<'_>, mo
     Ok(new_ino)
 }
 
-fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<()> {
+/// Names of a directory, all in one arena (no allocation per entry).
+#[derive(Default)]
+struct Names {
+    names: Vec<u8>,
+    /// (name offset, name length, inode, type, cookie of the next entry)
+    ents: Vec<(u32, u16, u32, u8, u64)>,
+    /// The look at the directory stopped before its end: the cookie to go on with.
+    more: Option<u64>,
+}
+
+/// Up to `room` names of directory `d` from `cookie` on, from at most `DIR_STEPS` places of its block map.
+fn read_names(ms: &mut MountState, d: u32, cookie: u64, room: usize) -> R<Names> {
+    let mut o = Names { names: Vec::with_capacity(room.min(128) * 12), ents: Vec::with_capacity(room.min(128)), more: None };
+    let iblkaddr = nat_lookup(ms, d);
+    if iblkaddr == 0 { return Err(X_ESTALE); }
+    let iblk_copy = crate::read_block_copy(ms, iblkaddr);
+    if !inode_is_dir(&iblk_copy) { return Err(X_ENOTDIR); }
+    let inl = lx_inline_dir(&iblk_copy);
+    let (ist, ien) = inline_area(&iblk_copy);
+    let (inr, ibm, ieo, ino_) = inline_dentry_layout(ien - ist);
+    let len = if inl { 1 } else { crate::dir_len(ms, &iblk_copy, d) };
+    let per_blk = if inl { inr as u64 } else { NR_DENTRY_IN_BLK as u64 };
+    if per_blk == 0 { return Ok(o); }
+    let mut at = cookie / per_blk;
+    let mut slot_idx = (cookie % per_blk) as usize;
+    let mut steps = 0;
+    while at < len && !ms.cache.poisoned() {
+        if steps == crate::DIR_STEPS { o.more = Some(at * per_blk + slot_idx as u64); return Ok(o); }
+        steps += 1;
+        let phys = if inl { 1 } else {
+            let (raw, span) = crate::slot_span(ms, d, at);
+            let phys = data_addr(raw);
+            if phys == 0 { at += if raw == 0 { span } else { 1 }; slot_idx = 0; continue; }
+            phys
+        };
+        let blk_base = at * per_blk;
+        let dblk: &[u8; BLOCK_SIZE] = if inl { &iblk_copy } else { ms.cache.read(ms.dev, phys as u64) };
+        let (bm_base, ent_base, nm_base, nbm) = if inl { (ist, ist + ieo, ist + ino_, ibm) }
+            else { (0, DENTRY_ENTRIES_OFF, DENTRY_NAMES_OFF, DENTRY_BITMAP_SIZE) };
+        while (slot_idx as u64) < per_blk {
+            let (byte, bit) = (slot_idx / 8, slot_idx % 8);
+            if byte >= nbm { break; }
+            if (dblk[bm_base + byte] & (1 << bit)) == 0 { slot_idx += 1; continue; }
+            let e_off = ent_base + slot_idx * DENTRY_ENTRY_SIZE;
+            let child = r32(dblk, e_off + 4);
+            let name_len = r16(dblk, e_off + 8) as usize;
+            let ftype = ft_to_dt(dblk[e_off + 10]);
+            let n_off = nm_base + slot_idx * DENTRY_SLOT_LEN;
+            if name_len == 0 { slot_idx += 1; continue; }
+            let used = name_len.div_ceil(DENTRY_SLOT_LEN);
+            if name_len > crate::sane::NAME_LEN || (slot_idx + used) as u64 > per_blk {
+                // No name (Linux f2fs_fill_dentries). The names before it are good; the next call starts here.
+                if o.ents.is_empty() { ms.cache.damaged(); }
+                return Ok(o);
+            }
+            o.ents.push((o.names.len() as u32, name_len as u16, child, ftype, blk_base + (slot_idx + used) as u64));
+            o.names.extend_from_slice(&dblk[n_off..n_off + name_len]);
+            slot_idx += used;
+            if o.ents.len() >= room { return Ok(o); }
+        }
+        at += 1;
+        slot_idx = 0;
+    }
+    Ok(o)
+}
+
+/// How far a directory was found empty: its inode, the entry of `MountState::dir_looks` with its number, the next block. `full`: no
+/// entry was free.
+#[derive(Default)]
+struct Seen { ino: u32, at: usize, look: u64, next: u64, full: bool }
+
+/// An entry nobody continued for so long belongs to nobody (`wr_seen` frees its own).
+const LOOK_LOST_NS: u64 = 10_000_000_000;
+
+/// ENOTEMPTY unless directory `ino` is empty; `X_MORE` after a part of it.
+fn dir_empty(ms: &mut MountState, ino: u32, seen: &mut Seen) -> R<()> {
+    let l = ms.dir_looks[seen.at];
+    let goes_on = seen.look != 0 && (l.ino, l.n) == (ino, seen.look) && seen.ino == ino;
+    match dir_scan(ms, ino, if goes_on { seen.next } else { 0 }) {
+        DirScan::Name => Err(X_ENOTEMPTY),
+        DirScan::Empty => Ok(()),
+        DirScan::More(next) => {
+            if ms.cache.poisoned() { return Err(X_MORE); }
+            let now = sched::monotonic_ns();
+            if !goes_on {
+                // No free entry: no step forward now, but the looks that have one end some time.
+                let free = ms.dir_looks.iter().position(|l| l.ino == 0 || now.saturating_sub(l.at_ns) > LOOK_LOST_NS);
+                seen.full = free.is_none();
+                let Some(at) = free else { return Err(X_MORE) };
+                ms.dir_look_n += 1;
+                ms.dir_looks[at] = crate::DirLook { ino, n: ms.dir_look_n, at_ns: now };
+                *seen = Seen { ino, at, look: ms.dir_look_n, next, full: false };
+            }
+            ms.dir_looks[seen.at].at_ns = now;
+            seen.next = next;
+            Err(X_MORE)
+        }
+    }
+}
+
+fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool, seen: &mut Seen) -> R<()> {
     let ino = dir_lookup(ms, parent, name);
     if ino == 0 { return Err(X_ENOENT); }
     let iblkaddr = nat_lookup(ms, ino);
@@ -235,7 +358,7 @@ fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<
     // Linux may_delete: an immutable directory, an append-only directory and an immutable/append-only victim.
     if iflags_of(ms, parent) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { return Err(X_EPERM); }
     check_not_frozen(ms, ino).map_err(eneg)?;
-    if rmdir && !dir_is_empty(ms, ino) { return Err(X_ENOTEMPTY); }
+    if rmdir { dir_empty(ms, ino, seen)?; }
     if !dir_remove_entry(ms, parent, name) { return Err(X_ENOENT); }
     durable::ns_note(ms, ino, false);
     if rmdir {
@@ -247,8 +370,7 @@ fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<
         } else {
             let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
             w32(b, INO_LINKS, 0);
-            if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
-        crate::orphan_note(ms, ino);
+            crate::orphan_add(ms, ino);
         }
     } else {
         drop_name(ms, ino, iblkaddr);
@@ -257,7 +379,7 @@ fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<
     Ok(())
 }
 
-fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R<()> {
+fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8], seen: &mut Seen) -> R<()> {
     if nn.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
     let ino = dir_lookup(ms, op, on);
     if ino == 0 { return Err(X_ENOENT); }
@@ -276,7 +398,7 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
         let dd = { let b = ms.cache.read(ms.dev, dia as u64); inode_is_dir(b) };
         if is_dir && !dd { return Err(X_ENOTDIR); }
         if !is_dir && dd { return Err(X_EISDIR); }
-        if dd && !dir_is_empty(ms, dst_ino) { return Err(X_ENOTEMPTY); }
+        if dd { dir_empty(ms, dst_ino, seen)?; }
         if !dir_remove_entry(ms, np, nn) { return Err(X_ENOENT); }
         durable::ns_note(ms, dst_ino, false);
         if dd {
@@ -286,9 +408,10 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
                 free_block(ms, dia);
                 durable::node_freed(ms, dst_ino);
             } else {
+                // Still open: an orphan until its last holder is gone, as in `unlink_core`.
                 let b = ms.cache.get_mut(ms.dev, dia as u64);
                 w32(b, INO_LINKS, 0);
-                if !ms.orphans.contains(&dst_ino) { ms.orphans.push(dst_ino); }
+                crate::orphan_add(ms, dst_ino);
                 crate::orphan_note(ms, dst_ino);
             }
         } else {
@@ -324,18 +447,25 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
 fn truncate_ino(ms: &mut MountState, ino: u32, length: u64) -> R<()> {
     if is_dir_ino(ms, ino) { return Err(X_EISDIR); }
     check_not_frozen(ms, ino).map_err(eneg)?;
+    if iflags_of(ms, ino) & FS_COMPR_FL != 0 { return Err(X_EOPNOTSUPP); }
     kill_setid(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return Err(X_ESTALE); }
     let old_size = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_size(b) };
     if length < old_size {
+        if !dio_quiesce(ms, ino) { return Err(X_EIO); }
         truncate_to(ms, ino, length);
         let iblkaddr = nat_lookup(ms, ino);
         let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
         inode_touch_mtime(b);
         nat_update(ms, ino, iblkaddr);
     } else {
+        // Inline data has no room for more than a part of a block (Linux converts here too).
+        let over = { let b = ms.cache.read(ms.dev, iblkaddr as u64); b[INO_INLINE] & F2FS_INLINE_DATA != 0 && { let (st, en) = inline_area(b); length > (en - st) as u64 } };
+        if over && !lx_convert_inline(ms, ino) { return Err(X_ENOSPC); }
+        let iblkaddr = nat_lookup(ms, ino);
         let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+        inline_tail_zero(b, old_size);
         w64(b, INO_SIZE, length);
         inode_touch_mtime(b);
         nat_update(ms, ino, iblkaddr);
@@ -475,63 +605,24 @@ impl fscore::InodeOps for F2fsFs {
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let d = i32_of(dir)?;
         let room = sink.room().clamp(1, 1024);
-        // Names go into one arena (no allocation per entry): (name offset, name len, child, type, next).
-        let (names, ents): (Vec<u8>, Vec<(u32, u16, u32, u8, u64)>) = self.rd(|ms| {
-            let mut names: Vec<u8> = Vec::with_capacity(room.min(128) * 12);
-            let mut out: Vec<(u32, u16, u32, u8, u64)> = Vec::with_capacity(room.min(128));
-            let iblkaddr = nat_lookup(ms, d);
-            if iblkaddr == 0 { return Err(X_ESTALE); }
-            let iblk_copy = {
-                let b = ms.cache.read(ms.dev, iblkaddr as u64);
-                let mut c = [0u8; BLOCK_SIZE]; c.copy_from_slice(b); c
+        let mut at = cookie;
+        loop {
+            let ((r, wrong), bad) = with_mount_st(self.port, |ms| { let r = read_names(ms, d, at, room); (r, ms.cache.corrupt) }).ok_or(X_EIO)?;
+            // A directory block that cannot be read ends the list there; the next call, which starts at it, gets the error.
+            let n = match r {
+                Ok(n) if !bad || !n.ents.is_empty() => n,
+                _ if bad => return Err(if wrong { X_EUCLEAN } else { X_EIO }),
+                r => r?,
             };
-            if !inode_is_dir(&iblk_copy) { return Err(X_ENOTDIR); }
-            let inl = lx_inline_dir(&iblk_copy);
-            let (ist, ien) = inline_area(&iblk_copy);
-            let (inr, ibm, ieo, ino_) = inline_dentry_layout(ien - ist);
-            let fsize = inode_size(&iblk_copy);
-            let n_data_blks = if inl { 1 } else { fsize.div_ceil(BLOCK_SIZE as u64) as usize };
-            let per_blk = if inl { inr as u64 } else { NR_DENTRY_IN_BLK as u64 };
-            let first_blk = (cookie / per_blk) as usize;
-            for blk_idx in first_blk..n_data_blks {
-                if ms.cache.poisoned() { break; }
-                let blk_base = blk_idx as u64 * per_blk;
-                let mut slot_idx = if blk_idx == first_blk { (cookie - blk_base) as usize } else { 0 };
-                let phys = if inl { 1 } else { inode_logical_to_phys(ms, d, blk_idx as u64) };
-                if phys == 0 { continue; }
-                let dblk: &[u8; BLOCK_SIZE] = if inl { &iblk_copy } else {
-                    let x = ms.cache.read(ms.dev, phys as u64);
-                    unsafe { &*(x as *const [u8; BLOCK_SIZE]) }
-                };
-                let (bm_base, ent_base, nm_base, nbm) = if inl { (ist, ist + ieo, ist + ino_, ibm) }
-                    else { (0, DENTRY_ENTRIES_OFF, DENTRY_NAMES_OFF, DENTRY_BITMAP_SIZE) };
-                while (slot_idx as u64) < per_blk {
-                    let byte = slot_idx / 8;
-                    let bit = slot_idx % 8;
-                    if byte >= nbm { break; }
-                    if (dblk[bm_base + byte] & (1 << bit)) == 0 { slot_idx += 1; continue; }
-                    let e_off = ent_base + slot_idx * DENTRY_ENTRY_SIZE;
-                    let child = r32(dblk, e_off + 4);
-                    let name_len = r16(dblk, e_off + 8) as usize;
-                    let ftype = ft_to_dt(dblk[e_off + 10]);
-                    let n_off = nm_base + slot_idx * DENTRY_SLOT_LEN;
-                    if name_len == 0 { slot_idx += 1; continue; }
-                    let used = ((name_len + DENTRY_SLOT_LEN - 1) / DENTRY_SLOT_LEN).max(1);
-                    let next = blk_base + (slot_idx + used) as u64;
-                    if n_off + name_len <= BLOCK_SIZE {
-                        out.push((names.len() as u32, name_len as u16, child, ftype, next));
-                        names.extend_from_slice(&dblk[n_off..n_off + name_len]);
-                    }
-                    slot_idx += used;
-                    if out.len() >= room { return Ok((names, out)); }
-                }
+            for &(off, len, child, dt, next) in &n.ents {
+                if !sink.push(&n.names[off as usize..off as usize + len as usize], Ino(child as u64), kind_of_dt(dt), next, None) { break; }
             }
-            Ok((names, out))
-        })?;
-        for (off, len, child, dt, next) in ents {
-            if !sink.push(&names[off as usize..off as usize + len as usize], Ino(child as u64), kind_of_dt(dt), next, None) { break; }
+            if !n.ents.is_empty() { return Ok(()); }
+            match n.more { Some(next) => at = next, None => return Ok(()) }
+            // Only holes and empty blocks so far: the other requests get the lock before it goes on.
+            if sched::signal::fatal_signal_pending() { return Err(Errno(4)); }
+            sched::kthread::cond_resched();
         }
-        Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let i = i32_of(ino)?;
@@ -539,7 +630,10 @@ impl fscore::InodeOps for F2fsFs {
             let a = nat_lookup(ms, i);
             if a == 0 { return Err(X_ESTALE); }
             if inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT != S_IFLNK { return Err(X_EINVAL); }
-            Ok(read_link_target(ms, i))
+            let t = read_link_target(ms, i);
+            // The target is file data: a failed read stops nothing, but it is not an empty target either.
+            if ms.cache.read_failed { return Err(X_EIO); }
+            Ok(t)
         })?;
         out.extend_from_slice(&t);
         Ok(())
@@ -602,29 +696,29 @@ impl fscore::InodeOps for F2fsFs {
     }
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
         let d = i32_of(dir)?;
-        self.wr(cx.pid, |ms| unlink_core(ms, d, name, rmdir))
+        self.wr_seen(cx.pid, |ms, seen| unlink_core(ms, d, name, rmdir, seen))
     }
     fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
         let d = i32_of(dir)?;
-        self.wr(cx.pid, |ms| {
-            unlink_core(ms, d, name, rmdir)?;
+        self.wr_seen(cx.pid, |ms, seen| {
+            unlink_core(ms, d, name, rmdir, seen)?;
             Ok(PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE })
         })
     }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
         if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
         let (o, n) = (i32_of(od)?, i32_of(nd)?);
-        self.wr(cx.pid, |ms| {
+        self.wr_seen(cx.pid, |ms, seen| {
             if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
-            rename_core(ms, o, on, n, nn)
+            rename_core(ms, o, on, n, nn, seen)
         })
     }
     fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {
         if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
         let (o, n) = (i32_of(od)?, i32_of(nd)?);
-        self.wr(cx.pid, |ms| {
+        self.wr_seen(cx.pid, |ms, seen| {
             if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
-            rename_core(ms, o, on, n, nn)?;
+            rename_core(ms, o, on, n, nn, seen)?;
             Ok(PostAttrs { dir: attr_of(ms, o).ok(), dir2: if n != o { attr_of(ms, n).ok() } else { None }, victim: None })
         })
     }
@@ -731,7 +825,7 @@ impl fscore::FileOps for F2fsFs {
         let can_write = fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
         // Only a plain read-only open may take a slot from the magazine (lane f2fsmag, `f2fs.fastopen=3`).
         let mag = !can_write && fl & O_DIRECT == 0 && crate::mag_enabled();
-        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl, gen, false)) } else { with_mount(port, |ms| open_slot(ms, i, fl, gen, mag)) }
+        let r = if can_write { run_mutating(port, |ms| open_slot(ms, i, fl, gen, false)) } else { with_mount_ok(port, |ms| open_slot(ms, i, fl, gen, mag)) }
             .unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
         self.note_since(r as u64, sample);
@@ -758,7 +852,9 @@ impl fscore::FileOps for F2fsFs {
             crate::mag_closed(self.port, ino);
         } else if crate::fast_close(self.port, fh.0 as usize) {
         } else if sched::irqctx::can_sleep() {
-            let _ = with_mount(self.port, |ms| handle_close(ms, fh.0));
+            // The reclaim of an unlinked inode that cannot be read takes the close back with it: close the slot alone
+            // then (`reap_orphans` keeps trying).
+            if with_mount_ok(self.port, |ms| handle_close(ms, fh.0)).is_none() { close_slot_raw(self.port, fh.0); }
         } else {
             close_slot_raw(self.port, fh.0);
         }
@@ -980,7 +1076,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
             });
             // The write-back changed size/blocks/mtime behind `Serve`'s cached attributes.
             inode_changed(self.port, i);
-            if r == Some(usize::MAX) { return Err(X_EIO); }
+            if r == Some(usize::MAX) || r.is_none() { return Err(X_EIO); }
             if r != Some(len) { return Err(X_ENOSPC); }
         }
         Ok(())
@@ -1175,6 +1271,8 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
     let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
     if fmt == S_IFREG {
         let f = iflags_of(ms, i);
+        // Linux `f2fs_file_open` without the feature.
+        if f & FS_COMPR_FL != 0 { return Err(X_EOPNOTSUPP); }
         if f & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return Err(X_EPERM); }
         if f & FS_APPEND_FL != 0 && (trunc || (writable && fl & O_APPEND == 0)) { return Err(X_EPERM); }
         if (writable || trunc) && !lx_convert_inline(ms, i) { return Err(X_ENOSPC); }
