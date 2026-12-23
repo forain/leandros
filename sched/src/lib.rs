@@ -79,7 +79,7 @@ pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
 pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
-pub use futex::{futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_has_waiters, futex_pi_queued, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -9346,7 +9346,7 @@ fn scheduler_run_loop() -> ! {
             if let Some(l) = late_leader.take() { finish_reaped_leader(l, leader_sole); }
             if let Some(t) = zombie {
                 // Killed on its way into a futex wait: still in the table.
-                if t.group_killed { futex::remove_waiter(t.pid); }
+                if t.group_killed { futex::remove_waiter(t.pid); } else { futex::owner_died(t.pid); }
                 if asfree::any_armed() { asfree::drop_delay(t.tgid); }
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
@@ -10057,6 +10057,8 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // keyed by `tgid`, which now names the (running) caller, and a stale
     // slot would swallow a future wake for the new image.
     futex::remove_waiter(tgid);
+    // The caller's own old number names nobody any more.
+    futex::owner_died(old_pid);
 
     if let Some(t) = reaped {
         strict_gone(&t);
@@ -10270,6 +10272,8 @@ pub fn exit(code: i32) -> ! {
         // status are looking at the same death and must agree.
         send_group_exit_notice(tgid, n);
     }
+    // A leader that leaves before its threads isn't reaped for long.
+    futex::owner_died(pid);
     // A sleeping lock above may have parked this task Blocked and woken it
     // Ready: re-assert Zombie so the dispatch loop reaps it at this switch-out.
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
