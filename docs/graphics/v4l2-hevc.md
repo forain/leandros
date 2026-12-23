@@ -32,6 +32,8 @@ Exposed exactly like Linux's `rpi-hevc-dec` (rpi-6.12.y): OUTPUT `V4L2_PIX_FMT_H
 
 The core decodes into frames of its own and copies each one into the CAPTURE buffer. With **`hevc.zerocopy=1`** on the kernel command line (off by default, not yet tried on hardware) an `NC12` frame is decoded straight into its CAPTURE buffer and later pictures read their references there, as Linux does; that saves one frame copy per picture and one frame of memory per buffer. It applies to MMAP buffers that lie below 4 GiB (they are allocated there) and have at least 64 KiB behind the frame for a guard pattern; every other buffer is decoded the old way, and both kinds mix. If the guard of a CAPTURE buffer is damaged the frame gets `V4L2_BUF_FLAG_ERROR` and the session goes back to copying. After a hardware timeout the CAPTURE buffers are never freed, because the core may still write to them.
 
+**Main10.** With **`hevc.main10=1`** (off by default, not yet tried on hardware) the stateless node decodes 10-bit 4:2:0 streams: once the client has set a 10-bit SPS, `ENUM_FMT` offers `NC30` (three samples per 32-bit word, 96 samples per 128-byte column) and nothing else, as Linux does. Without it a 10-bit stream finds no format of its depth and the client decodes in software. The stateful node stays 8-bit.
+
 ### Stateful: `/dev/video20`
 
 OUTPUT `HEVC` (an Annex-B byte stream, any chunking), CAPTURE linear `NV12` (the SAND frame is converted per frame). This is what FFmpeg's `hevc_v4l2m2m` and Firefox's V4L2 probe need. The OUTPUT buffer size scales with the frame (4 to 16 MiB) and honours a larger client request. At most **two sessions** decode at once; a third open fails with `EBUSY`. Anything outside what the hardware does (10-bit/Main10, non-4:2:0) is refused at format negotiation, so a client falls back to software decoding instead of getting corrupt frames. A hostile or damaged stream produces `V4L2_BUF_FLAG_ERROR`, never a fault: the parsing front end is panic-free, bounds-checked and fuzzed on the host.
@@ -47,7 +49,7 @@ Correctness was measured against software decoding with `framecrc`: the full cli
 
 ## Limitations
 
-- Only 8-bit 4:2:0 HEVC is decoded in hardware; Main10 falls back to software.
+- Only 8-bit 4:2:0 HEVC is decoded in hardware; Main10 falls back to software (stateless node: unless `hevc.main10=1`).
 - Two stateful sessions at a time.
 - The Pi can only be tested on hardware; QEMU runs the framework through `vdectest`, `camtest` and `v4l2-compliance`, and the QEMU suites SKIP the HEVC hardware cases.
 - mpv and VLC from Alpine link the stock `libavcodec.so.63` and do not use the Pi hwaccel.

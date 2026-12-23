@@ -13,7 +13,7 @@ pub const SCALING_SIZE: usize = 1000;
 pub const DECODE_SIZE: usize = 328;
 
 pub enum Out<'a> {
-    /// `NV12_COL128`: the SAND frame as is (`sand::frame_bytes`).
+    /// `NV12_COL128` / `NV12_10_COL128`: the SAND frame as is (`sand::frame_bytes` / `sand30::frame_bytes`).
     Col128(&'a mut [u8]),
     /// Linear NV12: luma at 0 with `bpl`, interleaved chroma at `uv_off`.
     Nv12 { dst: &'a mut [u8], bpl: usize, uv_off: usize },
@@ -36,6 +36,8 @@ pub struct FrameIn<'a> {
     /// CAPTURE buffer to decode into, and the timestamp (ns) of every CAPTURE buffer's frame by index.
     pub cap_idx: usize,
     pub cap_ts: &'a [u64],
+    /// The CAPTURE format is `NV12_10_COL128` (10-bit samples); a stream of the other depth is refused.
+    pub sand30: bool,
     /// Memory of the CAPTURE buffers by index, when the decoder may write `NV12_COL128` frames straight into
     /// them and read references from them. Empty: it decodes into frames of its own and copies.
     pub cap_bufs: &'a [CapBuf],

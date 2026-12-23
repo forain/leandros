@@ -13,7 +13,7 @@ use super::m2m::{self, CtrlDef, DecodeJob, Frame, M2mDriver, FOURCC_NV12};
 use super::*;
 use super::hevc_core as stateless;
 use core::sync::atomic::AtomicBool;
-use drivers::rpi_hevc::sand;
+use drivers::rpi_hevc::{sand, sand30};
 
 const CID_SPS: u32 = 0x00A4_0A90;
 const CID_PPS: u32 = 0x00A4_0A91;
@@ -26,6 +26,7 @@ const CID_ENTRY_POINT_OFFSETS: u32 = 0x00A4_0A97;
 
 const FOURCC_HEVC_SLICE: u32 = u32::from_le_bytes(*b"S265");
 pub(crate) const FOURCC_NC12: u32 = u32::from_le_bytes(*b"NC12");
+const FOURCC_NC30: u32 = u32::from_le_bytes(*b"NC30");
 const MAX_SLICES: i64 = 600;
 
 const DYN: u32 = 0x800;
@@ -44,10 +45,17 @@ static CTRLS: [CtrlDef; 8] = [
 
 static FORMATS: [(u32, &str); 2] = [(FOURCC_NC12, "Y/UV 4:2:0 (128b cols)"), (FOURCC_NV12, "Y/UV 4:2:0")];
 
+/// For a 10-bit SPS, as Linux: the packed 10-bit columns and nothing else.
+static FORMATS_10: [(u32, &str); 1] = [(FOURCC_NC30, "10-bit Y/UV 4:2:0 (128b cols)")];
+
 static SESSIONS: sched::ksync::KMutex<Vec<(u32, stateless::Session)>> = sched::ksync::KMutex::new(Vec::new());
 
-/// `hevc.zerocopy=1`: NC12 frames are decoded straight into the CAPTURE buffers (as Linux). Off by default.
+/// `hevc.zerocopy=1`: SAND frames are decoded straight into the CAPTURE buffers (as Linux). Off by default.
 static ZEROCOPY: AtomicBool = AtomicBool::new(false);
+
+/// `hevc.main10=1`: Main10 streams are decoded into NC30. Off by default (not tried on hardware): a 10-bit
+/// stream then finds no CAPTURE format of its depth and the client decodes in software.
+static MAIN10: AtomicBool = AtomicBool::new(false);
 
 struct RpiHevc;
 static DRIVER: RpiHevc = RpiHevc;
@@ -65,7 +73,15 @@ impl M2mDriver for RpiHevc {
     fn out_size(&self, w: u32, h: u32) -> u32 { (w * h).clamp(256 << 10, 8 << 20) }
     fn cap_layout(&self, w: u32, h: u32) -> (u32, u32, u32, u32) { self.cap_layout_for(FOURCC_NV12, w, h) }
     fn cap_formats(&self) -> &'static [(u32, &'static str)] { &FORMATS }
+    fn cap_formats_for(&self, ctrls: &[(u32, Vec<u8>)]) -> &'static [(u32, &'static str)] {
+        let ten = ctrls.iter().any(|(id, v)| *id == CID_SPS && v.len() >= stateless::SPS_SIZE && v[6] == 2 && v[7] == 2);
+        if ten && MAIN10.load(Ordering::Relaxed) { &FORMATS_10 } else { &FORMATS }
+    }
     fn cap_layout_for(&self, fourcc: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        if fourcc == FOURCC_NC30 {
+            // As NC12, with 96 samples in a column of 128 bytes; Linux reports the width in whole columns.
+            return (sand30::col_rows(h), sand30::frame_bytes(w, h) as u32, sand30::linux_width(w), sand30::luma_rows(h));
+        }
         if fourcc == FOURCC_NC12 {
             // One plane. rpi-ffmpeg turns `bytesperline` into DRM SAND128_COL_HEIGHT, the rows between two
             // columns (luma then chroma rows, so 3/2 of the luma rows), and puts the chroma plane `height * 128`
@@ -98,9 +114,9 @@ impl M2mDriver for RpiHevc {
         let bufs: Vec<stateless::CapBuf> = if ZEROCOPY.load(Ordering::Relaxed) {
             j.caps.iter().map(|&(phys, cap)| stateless::CapBuf { phys, cap }).collect()
         } else { Vec::new() };
-        let fin = stateless::FrameIn { cap_bufs: &bufs, keep: &keep, src: j.src, sps, pps, slices, scaling: get(CID_SCALING_MATRIX), dec, cap_idx: j.cap_idx, cap_ts: j.cap_ts };
+        let fin = stateless::FrameIn { sand30: j.fourcc == FOURCC_NC30, cap_bufs: &bufs, keep: &keep, src: j.src, sps, pps, slices, scaling: get(CID_SCALING_MATRIX), dec, cap_idx: j.cap_idx, cap_ts: j.cap_ts };
         let (w, h, bpl, fourcc) = (j.w, j.h, j.bpl as usize, j.fourcc);
-        let out = if fourcc == FOURCC_NC12 { stateless::Out::Col128(&mut *j.dst) }
+        let out = if fourcc == FOURCC_NC12 || fourcc == FOURCC_NC30 { stateless::Out::Col128(&mut *j.dst) }
                   else { stateless::Out::Nv12 { dst: &mut *j.dst, bpl, uv_off: bpl * h as usize } };
         let _ = w;
         let mut l = SESSIONS.lock();
@@ -124,6 +140,10 @@ pub(super) fn init(_port: u32) {
     if cmd.split_ascii_whitespace().any(|t| t == "hevc.zerocopy=1") {
         ZEROCOPY.store(true, Ordering::Relaxed);
         drivers::pci::serial_debug("[hevc] v4l2: zero-copy NC12 capture on\n");
+    }
+    if cmd.split_ascii_whitespace().any(|t| t == "hevc.main10=1") {
+        MAIN10.store(true, Ordering::Relaxed);
+        drivers::pci::serial_debug("[hevc] v4l2: Main10 (NC30 capture) on\n");
     }
     m2m::register(DEV_HEVC, &DRIVER);
     // Raspberry Pi OS: /dev/video19 (rpi-hevc-dec) behind a media device.
