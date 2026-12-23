@@ -4,7 +4,9 @@
 udevd runs and has looked at the devices of the boot; programs can send uevents to each other (`uevtest user`). A stick with one FAT32
 partition is plugged in: udevd knows its label, the permissions of the nodes in /dev are the kernel's, udisksctl lists it. The login user
 mounts it below /run/media and reads a file, cannot mount a built-in disk, nor mount anything from outside a local session, and gio (what cosmic-files uses) shows the stick by its name.
-Types and options other than the allowed ones are refused, as are an f2fs stick and one that /etc/fstab names.
+Types and options other than the allowed ones are refused, as are an f2fs stick and one that /etc/fstab names, a user logged in over
+ssh or on a virtual terminal that is not on the screen, an unmounted partition of a built-in disk, and formatting. Neither ejecting nor
+switching off touches a stick that is mounted, and what one user mounted stays mounted when another one tries.
 It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick, which says that its medium
 is not removable (as USB hard disks do), works. Then the guest starts again with a
 udevd that fails at once: the login comes up as before, udisksctl answers, and no process waits for udevd.
@@ -17,14 +19,17 @@ import json
 import os
 import re
 import struct
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, HERE)
 import fatimg  # noqa: E402
+import sshsmoke  # noqa: E402
 
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 START = 2048  # first sector of the partition
@@ -62,8 +67,12 @@ def main():
     img = os.path.join(REPO, f"udisks-{rid}.img")
     env = dict(os.environ, LEANDROS_RUN_ID=rid)
     # A mouse is there from the start: a controller without any device at boot is another test.
-    env["LEANDROS_QEMU_EXTRA"] = "-device qemu-xhci,id=xhs -device usb-mouse,bus=xhs.0,id=m0"
+    # And a second built-in disk, with a partition that nobody mounts.
+    inner = os.path.join(REPO, f"udisks-{rid}-inner.img")
+    env["LEANDROS_QEMU_EXTRA"] = ("-device qemu-xhci,id=xhs -device usb-mouse,bus=xhs.0,id=m0 "
+                                  f"-drive if=none,id=inner,format=raw,file={inner} -device virtio-blk-pci,drive=inner,disable-legacy=on")
     fails = []
+    tmp = tempfile.mkdtemp(prefix="udiskstest-")
 
     def d(*a, timeout=200):
         p = subprocess.run(DRV + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
@@ -89,6 +98,25 @@ def main():
                 return o
             time.sleep(1)
 
+    def denied(o):
+        return "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None
+
+    def call(path, method, args='"{}"'):
+        return user(f"gdbus call --system --timeout 30 --dest org.freedesktop.UDisks2 --object-path /org/freedesktop/UDisks2/{path} "
+                    f"--method org.freedesktop.UDisks2.{method} {args}")
+
+    def drive_of(node):
+        m = re.search(r"Drive:\s+'/org/freedesktop/UDisks2/(drives/\w+)'", sh(f"udisksctl info -b /dev/{node}"))
+        return m.group(1) if m else "drives/none"
+
+    def vt_login():
+        """Log in on VT 2 with the keyboard and leave /tmp/vt.sh running there."""
+        names = {" ": "spc", "/": "slash", ".": "dot", "\n": "ret"}
+        for line in ("leandro\n", "leandro\n", "sh /tmp/vt.sh\n"):
+            for c in line:
+                d("chord", names.get(c, c), timeout=30)
+            time.sleep(4)
+
     def plug(n, volume=None):
         make_stick(img, f"STICK{n}")
         if volume:
@@ -105,6 +133,7 @@ def main():
         d("qmp", "device_del", json.dumps({"id": f"stick{n}"}), timeout=60)
 
     try:
+        make_stick(inner, "INNER")
         d("stop", timeout=60)
         if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
             print("FAIL udisks: boot or login")
@@ -151,6 +180,46 @@ def main():
         o = sh(f"cp -p /etc/fstab /tmp/fstab.ud; echo 'LABEL=STICK1 /mnt vfat noauto 0 0' >> /etc/fstab; sleep 1; "
                f"su leandro -c 'udisksctl mount --no-user-interaction -b /dev/{part}' 2>&1; cat /tmp/fstab.ud > /etc/fstab; rm /tmp/fstab.ud; sleep 1")
         check("a volume that fstab names is the administrator's", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
+        o = call(f"block_devices/{part}", "Block.Format", 'vfat "{}"')
+        check("a user cannot format the stick", denied(o), o)
+        o = sh(f"udevadm info /dev/{part}")
+        check("and it was not formatted", "ID_FS_LABEL=STICK1" in o, o)
+
+        # Logged in over ssh: a session, but not one at the machine.
+        host = re.search(r"^(\S+) (\d+)$", d("ssh-target")[1], re.M)
+        if check("there is an ssh client and a target", shutil.which("ssh") is not None and host is not None):
+            ssh = sshsmoke.Ssh(host.group(1), int(host.group(2)), tmp)
+
+            def remote(c):
+                try:
+                    return "\n".join(ssh.run("leandro", c, password="leandro", timeout=90)[1:])
+                except subprocess.TimeoutExpired:
+                    return "timeout"
+            o = remote("id -un; echo $SSH_CONNECTION")
+            check("the user can log in over ssh", "leandro" in o and re.search(r"\d+ 22$", o, re.M) is not None, o)
+            o = remote(f"udisksctl mount --no-user-interaction -b /dev/{part} 2>&1")
+            check("over ssh the user cannot mount it", denied(o), o)
+            o = remote(f"udisksctl power-off --no-user-interaction -b /dev/{disk} 2>&1")
+            check("nor switch it off", denied(o) and "NONODE" not in sh(f"test -e /dev/{disk} || echo NO''NODE"), o)
+
+        # On a virtual terminal: only while it is on the screen.
+        sh("rm -f /tmp/vt.*; printf 'tty > /tmp/vt.id\\nid -un >> /tmp/vt.id\\nfor i in 1 2; do\\nuntil [ -e /tmp/vt.go$i ]; do sleep 1; done\\n"
+           f"udisksctl mount --no-user-interaction -b /dev/{part} > /tmp/vt.o$i 2>&1\\necho RC=$? >> /tmp/vt.o$i\\ndone\\n"
+           f"udisksctl unmount -b /dev/{part}\\necho > /tmp/vt.done\\n' > /tmp/vt.sh; chmod 644 /tmp/vt.sh; vttest chvt 2")
+        time.sleep(2)
+        vt_login()
+        o = until("cat /tmp/vt.id", lambda o: re.search(r"^leandro$", o, re.M), 20)
+        if check("the user logs in on virtual terminal 2", re.search(r"^/dev/tty2$", o, re.M) is not None and re.search(r"^leandro$", o, re.M) is not None, o):
+            o = sh("vttest chvt 3; echo RC''3=$?; touch /tmp/vt.go1")
+            hidden = "RC3=0" in o
+            o = until("cat /tmp/vt.o1", lambda o: re.search(r"^RC=\d", o, re.M), 60)
+            check("hidden, its user cannot mount", hidden and denied(o) and re.search(r"^RC=\d", o, re.M) is not None, o)
+            sh("vttest chvt 2; touch /tmp/vt.go2")
+            o = until("cat /tmp/vt.o2", lambda o: re.search(r"^RC=\d", o, re.M), 60)
+            check("on the screen, the same process can", "Mounted" in o, o)
+            until("test -e /tmp/vt.done && echo DO''NE", lambda o: "DONE" in o, 30)
+        sh("vttest chvt 1; rm -f /tmp/vt.*")
+
         o = user(f"udisksctl mount -b /dev/{part}")
         m = re.search(r"Mounted /dev/\S+ at (/run/media/leandro/STICK1)\b", o)
         if check("the login user mounts it", m is not None, o):
@@ -158,14 +227,30 @@ def main():
             check("and reads a file as its owner", TEXT in o and "O leandro" in o, o)
             o = sh("grep STICK1 /proc/mounts")
             check("with nosuid and nodev", "nosuid" in o and "nodev" in o, o)
+            for what, o in (("ejecting", call(drive_of(disk), "Drive.Eject")), ("switching off", call(drive_of(disk), "Drive.PowerOff"))):
+                n = sh("grep -c STICK1 /proc/mounts")
+                check(f"{what} is refused while it is mounted", re.search(r"DeviceBusy|in use", o) is not None and re.search(r"^1$", n, re.M) is not None, o + n)
         src = re.search(r"^/dev/(\S+) / ", builtin, re.M)
         if check("the root disk is known", src is not None, builtin):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
-            check("a built-in disk is refused", "Mounted" not in o and re.search(r"NotAuthorized|AlreadyMounted|Not authorized|already mounted", o) is not None, o)
+            check("the root disk is refused", "Mounted" not in o and re.search(r"NotAuthorized|AlreadyMounted|Not authorized|already mounted", o) is not None, o)
 
             o = sh(f"udevadm info /dev/{src.group(1)}; echo MA''RK; udevadm info /dev/{part}; cat /run/udev/rules.d/75-system-disk.rules")
             mine, _, stick = o.partition("MARK")
             check("the disk the system runs from is the system's, the stick is not", "UDISKS_SYSTEM=1" in mine and "E: UDISKS_SYSTEM" not in stick, o)
+
+        # A built-in disk that is not the system's own: its partition is not mounted, so nothing but the rules is in the way.
+        o = until("readlink -f /dev/disk/by-label/INNER", lambda o: re.search(r"^/dev/vd[a-z]+1$", o, re.M))
+        m = re.search(r"^/dev/(vd[a-z]+1)$", o, re.M)
+        if check("the second built-in disk is there", m is not None, o):
+            node = m.group(1)
+            o = sh("cat /proc/mounts")
+            check("and not mounted", f"/dev/{node} " not in o, o)
+            o = user(f"udisksctl mount --no-user-interaction -b /dev/{node}")
+            check("a user cannot mount a built-in disk", denied(o) and "lready" not in o, o)
+            o = sh(f"udisksctl mount -b /dev/{node}")
+            check("root can", "Mounted" in o, o)
+            sh(f"udisksctl unmount -b /dev/{node}")
 
         unplug(1)
         o = until(f"grep -c STICK1 /proc/mounts; test -e /dev/{disk} || echo NO''DE; test -L /dev/disk/by-label/STICK1 || echo NO''LINK",
@@ -177,6 +262,22 @@ def main():
         o = user(f"udisksctl mount -b /dev/{part}") if part else "no node"
         check("a second stick, not marked removable, is mounted", "/run/media/leandro/STICK2" in o, o)
         user(f"udisksctl unmount -b /dev/{part}")
+        # Left mounted by somebody else (root here).
+        o = sh(f"udisksctl mount -b /dev/{part}") if part else "no node"
+        if check("another user mounts it", "/run/media/root/STICK2" in o, o):
+            drive = drive_of(part[:-1])
+            o = user(f"udisksctl unmount --no-user-interaction -b /dev/{part}")
+            check("a user cannot unmount it", denied(o), o)
+            for what, method in (("eject", "Drive.Eject"), ("switch off", "Drive.PowerOff")):
+                o = call(drive, method)
+                check(f"nor {what} it", re.search(r"DeviceBusy|in use|NotAuthorized|Not authorized", o) is not None, o)
+            o = sh("grep STICK2 /proc/mounts")
+            check("it is still mounted", "/run/media/root/STICK2" in o, o)
+            sh(f"udisksctl unmount -b /dev/{part}")
+            # Allowed now. Whether the drive obeys is not the matter of this suite (the USB driver has no START STOP UNIT).
+            for what, method in (("eject", "Drive.Eject"), ("switch off", "Drive.PowerOff")):
+                o = call(drive, method)
+                check(f"unmounted, a user may {what} it", re.search(r"\(\)|UDisks2\.Error", o) is not None and not denied(o) and "DeviceBusy" not in o, o)
         unplug(2)
         until("test -L /dev/disk/by-label/STICK2 || echo NO''LINK", lambda o: "NOLINK" in o)
         part = plug(3, f2fs_volume())
@@ -203,9 +304,10 @@ def main():
             d("stop", timeout=60)
         except subprocess.TimeoutExpired:
             pass
-        for f in (img, img + ".part"):
+        for f in (img, img + ".part", inner, inner + ".part"):
             if os.path.exists(f):
                 os.unlink(f)
+        shutil.rmtree(tmp, ignore_errors=True)
     print(("FAIL udisks_" + arch + ": " + ", ".join(fails)) if fails else f"PASS udisks_{arch}")
     return 1 if fails else 0
 
