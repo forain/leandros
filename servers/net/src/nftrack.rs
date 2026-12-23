@@ -74,8 +74,9 @@ impl Flow {
             _ => 600,
         }
     }
-    /// What Linux's early drop takes: closed or closing, or never an exchange of some length.
-    fn cheap(&self, l4: u8) -> bool { self.closed() || match l4 { TCP => !self.est, _ => self.ttl(l4) <= 30 * SEC } }
+    /// What Linux's early drop takes: closed or closing, or never an exchange of some length. Only TCP and UDP know such a
+    /// thing; flows of all other protocols are cheap however long they live.
+    fn cheap(&self, l4: u8) -> bool { self.closed() || match l4 { TCP => !self.est, UDP => self.ttl(l4) <= 30 * SEC, _ => true } }
     fn closed(&self) -> bool { self.rst || self.fins == 3 }
     fn live(&self, now: u64, l4: u8) -> bool { now.saturating_sub(self.last) < self.ttl(l4) }
 }
