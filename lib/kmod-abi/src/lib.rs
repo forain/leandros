@@ -264,7 +264,7 @@ pub struct KSndOps {
 pub type KPmFn = extern "C" fn(ctx: usize, buf: *mut u8, cap: usize) -> i32;
 
 /// Power-management phases (`KPmOps::phase`). The kernel orders hooks by phase for each operation
-/// (suspend: INPUT, GPU, NET, WIFI, BLOCK, USB, PCI; resume is the reverse).
+/// (suspend: INPUT, GPU, SOUND, NET, WIFI, BLOCK, USB, PCI; resume is the reverse).
 pub mod pm_phase {
     pub const INPUT: u32 = 1;
     pub const GPU: u32 = 2;
@@ -295,6 +295,17 @@ pub struct KPmOps {
     /// Module unload only (rmmod), run before the device goes inert; never at reboot.
     pub unload_quiesce: Option<KPmFn>,
 }
+
+/// Hooks of a driver whose device must be set up again after a sleep. Both run in task context, and `suspend` before
+/// the PCI configuration is saved, `resume` after it is back. The text goes to the kernel log.
+pub struct SleepOps {
+    pub name: &'static str,
+    /// `pm_phase::*`.
+    pub phase: u32,
+    pub suspend: fn() -> Result<&'static str, &'static str>,
+    pub resume: fn() -> Result<&'static str, &'static str>,
+}
+
 /// Interrupt handler: returns 1 when handled, 0 when the interrupt was not the device's.
 pub type KIrqHandler = extern "C" fn(ctx: usize) -> u32;
 /// Set in the key `kapi_irq_request_msi` / `kapi_irq_request_msix` return (and `kapi_irq_free` takes) when

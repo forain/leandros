@@ -9,7 +9,8 @@
 use leandros_lib::mmio::{MmioRd, MmioWr};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use crate::kenv::pci::{PciDevice, find_all_devices, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
-use crate::kenv::{mm, sched, IrqWait};
+use crate::kenv::{mm, pm, sched, IrqWait};
+use leandros_lib::virtio_state::{self, VirtioState};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
 const VIRTIO_PCI_DEVICE_BLK_MODERN: u16 = 0x1042;
@@ -848,6 +849,8 @@ pub struct VirtioDisk {
     flush_started: AtomicU64,
     flush_done: AtomicU64,
     capacity_sectors: u64,
+    /// The device's setup from before a sleep.
+    asleep: spin::Mutex<Option<VirtioState>>,
 }
 
 unsafe impl Send for VirtioDisk {}
@@ -1040,11 +1043,12 @@ impl VirtioDisk {
             }
 
             let head = (me * LANE_DESCS) as u16;
-            lane.done.store(false, Ordering::Relaxed);
             {
                 let mut q = if nowait {
                     match self.ring.try_lock() { Some(q) => q, None => return false }
                 } else { self.ring.lock() };
+                // Under the ring lock: a resume ends the requests that are on the ring, never one that is not yet.
+                lane.done.store(false, Ordering::Relaxed);
                 let put = |i: u16, addr: usize, len: usize, flags: u16, next: u16| {
                     let d = q.desc.add(i as usize);
                     (*d).addr = addr as u64; (*d).len = len as u32; (*d).flags = flags; (*d).next = next;
@@ -1234,10 +1238,70 @@ pub fn probe_all() -> alloc::vec::Vec<&'static VirtioDisk> {
                     no_discard: AtomicBool::new(false),
                     flush_started: AtomicU64::new(0),
                     flush_done: AtomicU64::new(0),
+                    asleep: spin::Mutex::new(None),
                 }));
                 out.push(disk);
             }
         }
     }
+    if !out.is_empty() {
+        *DISKS.lock() = out.clone();
+        pm::register_sleep(&SLEEP);
+    }
     out
+}
+
+// ── Sleep ─────────────────────────────────────────────────────────────────────
+//
+// The block layer's gate is closed around both hooks, so the lanes are idle. A request that got past the gate all the
+// same is ended with an error (its status byte still holds the sentinel): the reset device has forgotten it.
+
+static DISKS: spin::Mutex<alloc::vec::Vec<&'static VirtioDisk>> = spin::Mutex::new(alloc::vec::Vec::new());
+static SLEEP: pm::SleepOps = pm::SleepOps { name: "virtio-blk", phase: pm::pm_phase::BLOCK, suspend, resume };
+
+fn suspend() -> Result<&'static str, &'static str> {
+    for d in DISKS.lock().iter() {
+        let mut a = d.asleep.lock();
+        if a.is_none() { *a = Some(unsafe { VirtioState::save(d.hw.common_cfg as usize) }); }
+    }
+    Ok("quiet")
+}
+
+impl VirtioDisk {
+    /// Program the reset device as before the sleep, with empty rings.
+    fn set_up_again(&self, s: &VirtioState) -> bool {
+        let cfg = self.hw.common_cfg as usize;
+        let mut q = self.ring.lock();
+        unsafe {
+            if !s.restore(cfg) { return false; }
+            virtio_state::ring_restart(q.avail as *mut u8, q.used as *mut u8, 0);
+            q.last_used_idx = 0;
+            self.last_used.store(0, Ordering::Release);
+            for l in &self.lanes { l.done.store(true, Ordering::Release); }
+            virtio_state::start(cfg);
+        }
+        true
+    }
+}
+
+fn resume() -> Result<&'static str, &'static str> {
+    let disks = DISKS.lock();
+    let lost: alloc::vec::Vec<&'static VirtioDisk> =
+        disks.iter().filter(|d| unsafe { virtio_state::lost(d.hw.common_cfg as usize) }).copied().collect();
+    // All of them are reset before one is set up, as in `probe_all`.
+    let mut bad = false;
+    for d in &lost { bad |= unsafe { !virtio_state::reset(d.hw.common_cfg as usize) }; }
+    for d in disks.iter() {
+        let Some(s) = d.asleep.lock().take() else { continue };
+        if !lost.iter().any(|l| core::ptr::eq(*l, *d)) { continue; }
+        if !d.set_up_again(&s) {
+            // Its requests fail at once instead of waiting for ever.
+            d.dead.store(true, Ordering::Release);
+            for l in &d.lanes { l.done.store(true, Ordering::Release); }
+            bad = true;
+        }
+    }
+    if SLEEPING.load(Ordering::SeqCst) != 0 { SLEEPERS.notify(); }
+    if bad { Err("a disk does not take its setup back; it is out of use") }
+    else if !lost.is_empty() { Ok("set up again after a reset") } else { Ok("state kept") }
 }

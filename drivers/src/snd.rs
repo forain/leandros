@@ -5,6 +5,7 @@ use crate::kenv::{pci, DriverError};
 use crate::kenv::mm::{phys_to_virt, buddy};
 use crate::kenv::mm::paging::{map_kernel_device, PageFlags};
 use leandros_lib;
+use leandros_lib::virtio_state::{self, VirtioState};
 use core::sync::atomic::{self, Ordering};
 
 pub const VIRTIO_SND_VENDOR_ID: u16 = 0x1AF4;
@@ -132,6 +133,10 @@ pub struct VirtioSnd {
     last_freq: u32, last_channels: u8,
     dbg_first_completion: bool, dbg_ring_full: bool,
     dbg_min_level: u16,
+    /// Set from the suspend to the end of the resume, when `initialized` is false.
+    asleep: Option<VirtioState>,
+    /// The stream ran at the suspend, or was asked for since.
+    resume_stream: bool,
 }
 
 unsafe impl Send for VirtioSnd {}
@@ -147,7 +152,45 @@ impl VirtioSnd {
             last_freq: 44100, last_channels: 2,
             dbg_first_completion: false, dbg_ring_full: false,
             dbg_min_level: 0xFFFF,
+            asleep: None, resume_stream: false,
         }
+    }
+
+    /// Before a sleep: nothing is sent to the device until `pm_resume`.
+    pub fn pm_suspend(&mut self) -> Result<&'static str, &'static str> {
+        if !self.initialized { return Ok("no device"); }
+        self.asleep = Some(unsafe { VirtioState::save(self.common_cfg) });
+        self.resume_stream = self.stream_active;
+        self.initialized = false;
+        Ok("quiet")
+    }
+
+    /// After the wake: a device that was reset is set up again, and its stream is started.
+    pub fn pm_resume(&mut self) -> Result<&'static str, &'static str> {
+        let Some(s) = self.asleep else { return Ok("no device") };
+        let cfg = self.common_cfg;
+        unsafe {
+            if !virtio_state::lost(cfg) {
+                self.asleep = None;
+                self.initialized = true;
+                if self.resume_stream && !self.stream_active { self.reconfigure_stream(0, self.last_freq, self.last_channels); }
+                return Ok("state kept");
+            }
+            if !virtio_state::reset(cfg) || !s.restore(cfg) { return Err("the device does not take its setup back"); }
+            for q in self.vqs.iter_mut().flatten() {
+                virtio_state::ring_restart(q.avail as *mut u8, q.used as *mut u8, 0);
+                for i in 0..q.size {
+                    (*q.desc.add(i as usize)).next = (i + 1) % q.size;
+                    (*q.desc.add(i as usize)).flags = 0;
+                }
+                q.last_avail_idx = 0; q.last_used_idx = 0; q.free_head = 0; q.num_free = q.size;
+            }
+            virtio_state::start(cfg);
+        }
+        self.asleep = None;
+        self.initialized = true;
+        if self.resume_stream { self.reconfigure_stream(0, self.last_freq, self.last_channels); }
+        Ok("set up again after a reset")
     }
 
     unsafe fn init_device(&mut self) -> Result<(), DriverError> {
@@ -310,6 +353,11 @@ impl VirtioSnd {
     pub fn reconfigure_stream(&mut self, stream_id: u32, freq: u32, channels: u8) {
         self.stream_active = false;
         self.stream_started = false;
+        if self.asleep.is_some() {
+            self.last_freq = freq;
+            self.last_channels = channels;
+            self.resume_stream = true;
+        }
         if !self.initialized { return; }
         let rate = match freq { 11025=>2, 22050=>4, 44100=>6, 48000=>7, _=>6 };
         pci::serial_debug("[SND] reconfigure: freq=");

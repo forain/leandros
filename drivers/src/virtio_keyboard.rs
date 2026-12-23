@@ -5,7 +5,8 @@ use leandros_lib::mmio::{MmioRd, MmioWr};
 use spin::Mutex;
 // Kernel APIs come through `kenv` so the same source builds as a module (kmod-kapi shim).
 use crate::kenv::pci::{PciDevice, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
-use crate::kenv::{irq, mm};
+use crate::kenv::{irq, mm, pm};
+use leandros_lib::virtio_state::{self, VirtioState};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
 const VIRTIO_PCI_DEVICE_INPUT: u16 = 0x1052; // modern virtio-input
@@ -112,6 +113,8 @@ pub struct VirtioKeyboardDevice {
 
     queue: Option<VirtioQueue>,
     event_buffer_phys: usize,
+    /// Set from the suspend to the end of the resume: no event is taken.
+    asleep: Option<VirtioState>,
 }
 
 unsafe impl Send for VirtioKeyboardDevice {}
@@ -299,6 +302,7 @@ impl VirtioKeyboardDevice {
             evdev_index,
             queue: None,
             event_buffer_phys: 0,
+            asleep: None,
         };
 
         kbd.init_device();
@@ -399,6 +403,7 @@ impl VirtioKeyboardDevice {
     }
 
     pub fn poll(&mut self) {
+        if self.asleep.is_some() { return; }
         let evdev_index = self.evdev_index;
         let q = match &mut self.queue {
             Some(q) => q,
@@ -489,6 +494,41 @@ impl VirtioKeyboardDevice {
             }
         }
     }
+}
+
+static SLEEP: pm::SleepOps = pm::SleepOps { name: "virtio-input", phase: pm::pm_phase::INPUT, suspend, resume };
+
+fn suspend() -> Result<&'static str, &'static str> {
+    for d in VIRTIO_INPUTS.lock().iter_mut() {
+        if d.asleep.is_none() { d.asleep = Some(unsafe { VirtioState::save(d.common_cfg as usize) }); }
+    }
+    Ok("quiet")
+}
+
+fn resume() -> Result<&'static str, &'static str> {
+    let (mut again, mut bad) = (false, false);
+    for d in VIRTIO_INPUTS.lock().iter_mut() {
+        let Some(s) = d.asleep else { continue };
+        let cfg = d.common_cfg as usize;
+        unsafe {
+            if virtio_state::lost(cfg) {
+                if !virtio_state::reset(cfg) || !s.restore(cfg) { bad = true; continue; }
+                if let Some(q) = d.queue.as_mut() {
+                    virtio_state::ring_restart(q.avail as *mut u8, q.used as *mut u8, q.size);
+                    q.last_used_idx = 0;
+                }
+                virtio_state::start(cfg);
+                if let Some(q) = d.queue.as_ref() {
+                    let notify = d.notify_cfg as usize + q.notify_off as usize * d.notify_off_multiplier as usize;
+                    (notify as *mut u16).mmio_write(0);
+                }
+                again = true;
+            }
+        }
+        d.asleep = None;
+    }
+    if bad { Err("a device does not take its setup back") }
+    else if again { Ok("set up again after a reset") } else { Ok("state kept") }
 }
 
 /// Probe the virtio-input device config for EV_ABS support (tablet vs keyboard).
@@ -653,6 +693,7 @@ pub fn init() {
         *inputs = probed;
     }
     for d in inputs.iter() { crate::kenv::input::note_virtio_node(d.evdev_index); }
+    if !inputs.is_empty() { pm::register_sleep(&SLEEP); }
     crate::kenv::pci::serial_debug("[INPUT] bound=");
     crate::kenv::pci::serial_debug_hex(inputs.len() as u32);
     crate::kenv::pci::serial_debug("\n");

@@ -2,8 +2,8 @@
 """s3guesttest.py [arch] [tag]: suspend to RAM and back in a guest (x86_64).
 
 SELF_BOOTS: runs `runtests.py --suite s3guest` in a VM of its own with `pm.s3=1 nosmp`. The guest part is
-`/bin/suspendtest --s3`: it arms the RTC alarm, sleeps, and checks clocks, timers, steal time and disks after the wake. This script
-then reads the kernel's log of the sleep: a real resume, the devices back, and on KVM the clock record of the boot CPU registered
+`/bin/suspendtest --s3`: it arms the RTC alarm, sleeps, and checks clocks, timers, steal time and disks after the wake, twice. This script
+then reads the kernel's log of the sleeps: real resumes, every virtio device set up again, and on KVM the clock record of the boot CPU registered
 again. The boot is time-bounded: a guest that does not wake up is a FAIL. Exit 0 iff everything passed.
 """
 import glob
@@ -31,10 +31,16 @@ def judge(log):
     """(name, ok, detail) of what the kernel says about the sleep."""
     lines = [x for x in log.splitlines() if "[PM]" in x or "[TSCSYNC] resume" in x]
     has = lambda s: any(s in x for x in lines)
-    wake = next((x for x in lines if "RESUMED from S3" in x), "no line")
+    wakes = [x.strip() for x in lines if "RESUMED from S3" in x]
+    # The hooks of the real sleeps: a virtio device was reset, so "state kept" would mean that nobody noticed.
+    asleep = log.split("RESUMED from S3", 1)[1].splitlines() if wakes else []
+    hooks = [x.strip() for x in asleep if "[PM] resume " in x]
+    virtio = [x for x in hooks if "resume virtio-" in x]
+    bad = [x for x in hooks if "FAILED" in x] + [x for x in virtio if "set up again" not in x]
     out = [("s3_core_restore", has("core restore done"), ""),
-           ("s3_resumed", "RESUMED from S3" in wake and "RTC 1" in wake, wake.strip()[-150:]),
-           ("s3_complete", has("S3: resume complete"), ""),
+           ("s3_resumed_twice", len(wakes) == 2 and all("RTC 1" in x for x in wakes), f"{len(wakes)} wakes; {wakes[-1][-150:] if wakes else ''}"),
+           ("s3_complete", sum("S3: resume complete" in x for x in lines) >= 3, ""),
+           ("s3_devices", sum("resume virtio-blk" in x for x in virtio) == 2 and not bad, "; ".join(bad)[-300:]),
            ("s3_canary", not has("S3 VERIFY FAILED"), ""),
            ("s3_no_panic", "KERNEL PANIC" not in log, "")]
     pv = [x.strip() for x in lines if "[TSCSYNC] resume" in x]

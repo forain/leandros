@@ -4,7 +4,7 @@
 #![no_std]
 
 mod kenv {
-    pub use kmod_kapi::{mm, pci, sched};
+    pub use kmod_kapi::{mm, pci, pm, sched};
 }
 
 #[path = "../../../drivers/src/virtio_rng.rs"]

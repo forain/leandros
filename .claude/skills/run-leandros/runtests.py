@@ -1355,7 +1355,7 @@ SUITES = {
     # switch on cpu1 (x86_64; own boot via cmdline timer.dead_delay=1); the CPU's tick must survive.
     "deadtimer": ["/bin/timertest deadtick"],
     "deadtimerhost": ["host:deadtimertest.py"],
-    # Suspend to RAM and back (x86_64): the guest part alone (needs pm.s3=1 nosmp, one per boot), and with its own boot.
+    # Suspend to RAM and back (x86_64): the guest part alone (needs pm.s3=1 nosmp), and with its own boot.
     "s3guest": ["/bin/suspendtest --s3"],
     "s3guesthost": ["host:s3guesttest.py"],
     # Virtio-blk I/O error completion: a mapped-page fault must SIGBUS, read() EIO (own boots, ~22 s; in regress).

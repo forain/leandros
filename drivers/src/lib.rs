@@ -130,6 +130,8 @@ pub mod drm_offset;
 pub mod drm_class;
 /// Pure DRM sync-object state (binary + timeline); host-tested in drivers/uapi-tests.
 pub mod syncobj_core;
+/// Commands that make the virtio-gpu resources again after a sleep; host-tested in drivers/uapi-tests.
+pub mod vgpu_replay;
 pub mod hostvis_core;
 pub mod v3d_va_core;
 /// V3D `SUBMIT_CPU` parsing and CPU job byte work; host-tested in drivers/v3d-tests.
