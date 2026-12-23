@@ -36,6 +36,10 @@ import sshsmoke  # noqa: E402
 
 RES = []
 
+# The device hooks run between phase 4 and phase 5. Each of the three texts is written in one piece, but not always at the
+# start of a line: another task may have printed half a line (statistics, in pieces) on that CPU just before.
+DEVICE_SHUTDOWN = re.compile(r"\[POWER\] phase 4 .*?\[POWER\] device-shutdown: quiesced \d+ hook.*?\[POWER\] phase 5 ", re.S)
+
 
 def step(name, ok, detail=""):
     RES.append((name, bool(ok)))
@@ -215,11 +219,10 @@ def run(arch, scale):
     step("user_reboot_cmd", m and m.group(1) == uid and m.group(2) == "authorised"
          and "System is going down" in text, m.group(0) if m else text.strip()[-200:])
     t = time.time()
-    while time.time() - t < 30 * scale and "[POWER] device-shutdown:" not in log_since(mark):
+    while time.time() - t < 30 * scale and not DEVICE_SHUTDOWN.search(log_since(mark)):
         time.sleep(1)
     text = log_since(mark)
-    step("reboot_device_shutdown", re.search(r"\[POWER\] phase 4 .*\n(?:.*\n)*?\[POWER\] device-shutdown: quiesced \d+ hook", text)
-         and "[POWER] phase 5 " in text.split("[POWER] device-shutdown:", 1)[-1],
+    step("reboot_device_shutdown", DEVICE_SHUTDOWN.search(text),
          "device-shutdown line between phase 4 and phase 5" if "[POWER] device-shutdown:" in text else "no device-shutdown line")
     ser.close()
     if not step("boot3", root_login()):
