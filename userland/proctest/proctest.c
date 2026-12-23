@@ -68,6 +68,10 @@
  *                        with limit 0, for a process that is not dumpable and
  *                        for SIGTERM; WCOREDUMP and CLD_DUMPED say which
  *   core_pattern         %p, %s, %e and %% in the name            [root]
+ *   sched_policy         policy, priority and reset-on-fork are kept, inherited
+ *                        and reported; sched_setattr / sched_getattr  [root]
+ *   sched_rt             a FIFO thread runs before a fair one on its CPU, and
+ *                        leaves it a part (boot option sched.rt=1)    [root]
  *   stop_leaderless      SIGSTOP/SIGCONT of a child whose leader pthread_exited:
  *                        WUNTRACED/WCONTINUED + SIGCHLD CLD_STOPPED/CONTINUED
  *   stop_thread_sigchld  a worker thread takes SIGTSTP: the parent (not the
@@ -1700,6 +1704,123 @@ static void core_pattern(void) {
     snprintf(want, sizeof want, "%s/proctest.%d.%d%%", dir, SIGQUIT, (int)p);
     int there = unlink(want) == 0;
     if (rmdir(dir) || !ok || !there || !WCOREDUMP(st)) fail(n, "set %d, status %#x, file %s: %s", ok, st, want, there ? "there" : "missing");
+    else pass(n);
+}
+
+/* ---- scheduling policies. Raw calls: musl's wrappers only return ENOSYS. */
+struct sattr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t dl[3]; uint32_t util[2]; uint64_t more; };
+
+static int set_policy(int policy, int prio) { return syscall(SYS_sched_setscheduler, 0, policy, &prio); }
+
+/* Fields 18 (priority), 19 (nice), 40 (rt_priority), 41 (policy) of our stat. */
+static int stat_sched(int v[4]) {
+    char b[1024], *p;
+    int fd = open("/proc/self/stat", O_RDONLY);
+    ssize_t l = fd < 0 ? -1 : read(fd, b, sizeof b - 1);
+    if (fd >= 0) close(fd);
+    if (l <= 0) return -1;
+    b[l] = 0;
+    if (!(p = strrchr(b, ')'))) return -1;
+    p++;
+    for (int f = 3, k = 0; f <= 41; f++) {
+        if (!(p = strchr(p, ' '))) return -1;
+        p++;
+        if (f == 18 || f == 19 || f == 40 || f == 41) v[k++] = atoi(p);
+    }
+    return 0;
+}
+
+static int sched_policy_child(void) {
+    int prio = -1, v[4], st;
+    struct sattr a;
+    struct timespec ts;
+    if (syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER) return 1;
+    if (set_policy(SCHED_FIFO, 0) != -1 || errno != EINVAL) return 2;
+    if (set_policy(SCHED_OTHER, 1) != -1 || errno != EINVAL) return 3;
+    if (set_policy(SCHED_RR | 0x40000000, 7)) return 4;
+    if (syscall(SYS_sched_getscheduler, 0) != (SCHED_RR | 0x40000000)) return 5;
+    if (syscall(SYS_sched_getparam, 0, &prio) || prio != 7) return 6;
+    if (syscall(SYS_sched_rr_get_interval, 0, &ts) || ts.tv_sec || ts.tv_nsec != 100000000) return 7;
+    if (stat_sched(v) || v[0] != -8 || v[1] != 0 || v[2] != 7 || v[3] != SCHED_RR) return 8;
+    /* Reset on fork: the child is an ordinary one. */
+    pid_t p = fork();
+    if (p == 0) _exit(syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER);
+    if (p < 0 || waitpid(p, &st, 0) != p || st) return 9;
+    /* sched_setparam changes the priority alone. */
+    prio = 9;
+    if (syscall(SYS_sched_setparam, 0, &prio) || syscall(SYS_sched_getscheduler, 0) != (SCHED_RR | 0x40000000)) return 10;
+    if (set_policy(SCHED_FIFO, 3)) return 11;
+    p = fork();
+    if (p == 0) _exit(syscall(SYS_sched_getscheduler, 0) != SCHED_FIFO || syscall(SYS_sched_getparam, 0, &prio) || prio != 3);
+    if (p < 0 || waitpid(p, &st, 0) != p || st) return 12;
+    memset(&a, 0xff, sizeof a);
+    if (syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) || a.size != 56 || a.policy != SCHED_FIFO || a.flags || a.prio != 3 || a.nice) return 13;
+    a = (struct sattr){ .size = 48, .policy = SCHED_BATCH, .nice = 5 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0)) return 14;
+    if (stat_sched(v) || v[0] != 25 || v[1] != 5 || v[2] || v[3] != SCHED_BATCH) return 15;
+    /* 8: keep the policy. */
+    a = (struct sattr){ .size = 48, .policy = SCHED_FIFO, .flags = 8, .nice = 6 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0) || syscall(SYS_sched_getscheduler, 0) != SCHED_BATCH) return 16;
+    if (syscall(SYS_sched_getattr, 0, &a, 48, 0) || a.size != 48 || a.nice != 6) return 17;
+    a = (struct sattr){ .size = sizeof a, .more = 1 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0) != -1 || errno != E2BIG || a.size < 48) return 18;
+    if (syscall(SYS_sched_getattr, 0, &a, 40, 0) != -1 || errno != EINVAL) return 19;
+    /* Without rights: a real-time policy may be left, not taken. */
+    struct rlimit none = { 0, 0 };
+    if (set_policy(SCHED_FIFO, 2) || setrlimit(RLIMIT_RTPRIO, &none) || setresuid(65534, 65534, 65534)) return 20;
+    if (set_policy(SCHED_FIFO, 1)) return 21;
+    if (set_policy(SCHED_FIFO, 2) != -1 || errno != EPERM) return 22;
+    if (set_policy(SCHED_OTHER, 0)) return 23;
+    if (set_policy(SCHED_RR, 1) != -1 || errno != EPERM) return 24;
+    return 0;
+}
+
+static void sched_policy(void) {
+    const char *n = "sched_policy";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int st = -1;
+    pid_t p = fork();
+    if (p == 0) _exit(sched_policy_child());
+    if (p < 0 || waitpid(p, &st, 0) != p) fail(n, "fork: %s", strerror(errno));
+    else if (st) fail(n, "status %#x, step %d", st, WEXITSTATUS(st));
+    else pass(n);
+}
+
+static void sched_rt(void) {
+    const char *n = "sched_rt";
+    static char b[1 << 16];
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    size_t l = 0;
+    int fd = open("/proc/rqhold", O_RDONLY);
+    for (ssize_t r; fd >= 0 && l < sizeof b - 1 && (r = read(fd, b + l, sizeof b - 1 - l)) > 0;) l += r;
+    if (fd >= 0) close(fd);
+    b[l] = 0;
+    if (!strstr(b, " rt 1 ")) { skip(n, "sched.rt is off"); return; }
+    cpu_set_t was, one;
+    if (sched_getaffinity(0, sizeof was, &was)) { fail(n, "sched_getaffinity: %s", strerror(errno)); return; }
+    int cpu = CPU_SETSIZE - 1;
+    while (cpu > 0 && !CPU_ISSET(cpu, &was)) cpu--;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    /* Two spinners on one CPU for 3 s: 0 fair, 1 FIFO. */
+    volatile unsigned long *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (c == MAP_FAILED) { fail(n, "mmap: %s", strerror(errno)); return; }
+    pid_t p[2];
+    for (int i = 0; i < 2; i++) {
+        p[i] = fork();
+        if (p[i]) continue;
+        if (sched_setaffinity(0, sizeof one, &one) || (i && set_policy(SCHED_FIFO, 10))) _exit(1);
+        struct timespec t;
+        for (;;) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); c[i * 8] = t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+    }
+    sleep(1);
+    unsigned long a0 = c[0], a1 = c[8];
+    sleep(3);
+    unsigned long d0 = c[0] - a0, d1 = c[8] - a1;
+    for (int i = 0; i < 2; i++) if (p[i] > 0) { kill(p[i], SIGKILL); waitpid(p[i], NULL, 0); }
+    munmap((void *)c, 4096);
+    /* 95 to 5, with room for a busy host. */
+    if (d1 < 4 * d0 || d0 == 0) fail(n, "in 3 s the fair one ran %lu ms, the FIFO one %lu ms", d0, d1);
     else pass(n);
 }
 
@@ -3422,6 +3543,8 @@ int main(int argc, char **argv) {
     pdeathsig_exec(1);
     core_dump();
     core_pattern();
+    sched_policy();
+    sched_rt();
     stop_leaderless();
     stop_thread_sigchld();
     clone_fs_threads(dirs[0]);

@@ -70,6 +70,8 @@ pub struct SchedSlot {
     /// count it as load), 2 = a `sched_yield` is in progress (becomes 1 at switch-out).
     /// Written only by the running task / its switch-out, never while queued.
     pub yl: AtomicU8,
+    /// Real-time priority, 0 = the fair class (`rt`). Written under `RQ[cpu]` while the task is not queued.
+    pub rt: AtomicU8,
     pub on_cpu: AtomicU32,
     /// Home CPU: whose queue the task is on / joins when it becomes Ready.
     pub cpu: AtomicU32,
@@ -159,6 +161,10 @@ pub struct SchedSlot {
     pub mem_refused: AtomicU32,
     /// sched_setaffinity mask mirror (CPU i = bit i; 0 = every CPU).
     pub aff: AtomicU64,
+    /// Order among real-time tasks of one priority; 0 = gets one when it is queued (`rt::joins`).
+    pub rt_seq: AtomicU64,
+    /// SCHED_RR: ticks left of its turn; 0 for the others.
+    pub rr: AtomicU8,
     /// The thread's epoll snapshot (lane percpu2; was `Task::ep_cache`
     /// under TASKS: ~11k TASKS holds/s during video playback). OWNER-ONLY:
     /// read and written only by the task itself while it holds the run
@@ -422,6 +428,7 @@ pub(crate) fn charge(idx: usize, run_ns: u64) {
     if v >= s.vd.load(Ordering::Relaxed) {
         s.vd.store(v + Task::slice_vt(w as u32), Ordering::Relaxed);
     }
+    if s.rt.load(Ordering::Relaxed) != 0 { crate::rt::note_run(my_cpu() as usize, run_ns); }
 }
 
 // ── Run-guard owner accounting ──────────────────────────────────────────────
@@ -598,6 +605,10 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.kill_woken.store(false, Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
+    let (rt, rr) = t.sched.slot();
+    s.rt.store(rt, Ordering::Relaxed);
+    s.rr.store(rr, Ordering::Relaxed);
+    s.rt_seq.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);
     s.run.hw.store(0, Ordering::Relaxed);
     s.run.run_t0.store(0, Ordering::Release);

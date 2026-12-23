@@ -1174,6 +1174,9 @@ mod nr {
     pub const SCHED_GETAFFINITY:   usize = 123;
     pub const SCHED_GET_PRIORITY_MAX: usize = 125;
     pub const SCHED_GET_PRIORITY_MIN: usize = 126;
+    pub const SCHED_RR_GET_INTERVAL: usize = 127;
+    pub const SCHED_SETATTR:       usize = 274;
+    pub const SCHED_GETATTR:       usize = 275;
     // Note the AArch64/asm-generic ordering is the reverse of x86-64's.
     pub const SETPRIORITY:         usize = 140;
     pub const GETPRIORITY:         usize = 141;
@@ -1478,6 +1481,9 @@ mod nr {
     pub const SCHED_GETAFFINITY:   usize = 204;
     pub const SCHED_GET_PRIORITY_MAX: usize = 146;
     pub const SCHED_GET_PRIORITY_MIN: usize = 147;
+    pub const SCHED_RR_GET_INTERVAL: usize = 148;
+    pub const SCHED_SETATTR:       usize = 314;
+    pub const SCHED_GETATTR:       usize = 315;
     // Reversed relative to AArch64 — see the note there. There is no `nice`
     // syscall on x86-64 (34 is `pause`); it is i386-only, and musl implements
     // nice(3) on top of get/setpriority.
@@ -2948,7 +2954,13 @@ fn dispatch_inner(
         // ── Scheduling policy/affinity ────────────────────────────────────────
         SCHED_SETSCHEDULER => sys_sched_setscheduler(a0, Some(a1), a2),
         SCHED_SETPARAM     => sys_sched_setscheduler(a0, None, a1),
-        SCHED_GETSCHEDULER => 0, // SCHED_OTHER = 0
+        SCHED_GETSCHEDULER => match sched_of(a0) {
+            Ok((p, _)) => (p.policy as u32 | if p.reset { SCHED_RESET_ON_FORK } else { 0 }) as isize,
+            Err(e) => e,
+        },
+        SCHED_SETATTR      => sys_sched_setattr(a0, a1, a2),
+        SCHED_GETATTR      => sys_sched_getattr(a0, a1, a2, a3),
+        SCHED_RR_GET_INTERVAL => sys_sched_rr_get_interval(a0, a1),
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
@@ -10639,13 +10651,91 @@ fn sys_getpriority(which: usize, who: usize) -> isize {
     }
 }
 
-/// sys_sched_getparam(pid, param_ptr) — fill sched_param with priority 0.
+const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+
+/// Policy and nice value of the thread that a sched_*(2) call names (0 = the caller), or the error.
+fn sched_of(pid: usize) -> Result<(sched::rt::Policy, i8), isize> {
+    if (pid as i32) < 0 { return Err(-22); }
+    sched::cred::sched_get(sched::pidns::arg(pid as u32)?).ok_or(-3)
+}
+
+/// sched_getparam(2): `struct sched_param { int sched_priority; }`.
 fn sys_sched_getparam(pid: usize, param_ptr: usize) -> isize {
-    if let Err(e) = sched::pidns::arg(pid as u32) { return e; }
-    // struct sched_param { int sched_priority; } = 4 bytes
-    if param_ptr != 0 && validate_user_buf(param_ptr, 4) {
-        let _ = sched::uaccess::write_user::<i32>(param_ptr, 0);
+    if param_ptr == 0 { return -22; }
+    let (p, _) = match sched_of(pid) { Ok(p) => p, Err(e) => return e };
+    if !validate_user_buf(param_ptr, 4) || !ua::write_user::<i32>(param_ptr, p.prio as i32) { return -14; }
+    0
+}
+
+/// sched_rr_get_interval(2): the turn of an RR thread, 0 for FIFO, the slice of a fair one.
+fn sys_sched_rr_get_interval(pid: usize, ts: usize) -> isize {
+    let (p, _) = match sched_of(pid) { Ok(p) => p, Err(e) => return e };
+    let ns = match p.policy {
+        sched::rt::SCHED_FIFO => 0,
+        sched::rt::SCHED_RR => sched::rt::RR_SLICE_NS,
+        _ => sched::rt::FAIR_SLICE_NS,
+    };
+    if !validate_user_buf(ts, 16) || !ua::write_user::<[u64; 2]>(ts, [ns / 1_000_000_000, ns % 1_000_000_000]) { return -14; }
+    0
+}
+
+/// `struct sched_attr`: as first published, and with the utilisation hints.
+const SCHED_ATTR_VER0: usize = 48;
+const SCHED_ATTR_SIZE: usize = 56;
+const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
+
+/// sched_setattr(2). SCHED_DEADLINE (EINVAL) and utilisation hints (EOPNOTSUPP) are not there.
+fn sys_sched_setattr(pid: usize, uattr: usize, flags: usize) -> isize {
+    const KEEP_POLICY: u64 = 0x08;
+    const KEEP_PARAMS: u64 = 0x10;
+    const UTIL_CLAMP: u64 = 0x60;
+    const ALL: u64 = 0x7f;
+    if uattr == 0 || (pid as i32) < 0 || flags as u32 != 0 { return -22; }
+    if !validate_user_buf(uattr, SCHED_ATTR_VER0) { return -14; }
+    let Some(size) = ua::read_user::<u32>(uattr) else { return -14 };
+    let size = if size == 0 { SCHED_ATTR_VER0 } else { size as usize };
+    // E2BIG tells the size that is known here.
+    let too_big = || if ua::write_user::<u32>(uattr, SCHED_ATTR_SIZE as u32) { -7 } else { -14 };
+    if !(SCHED_ATTR_VER0..=4096).contains(&size) { return too_big(); }
+    if !validate_user_buf(uattr, size) { return -14; }
+    let mut raw = [0u8; SCHED_ATTR_SIZE];
+    if unsafe { ua::copy_from_user(raw.as_mut_ptr(), uattr, size.min(SCHED_ATTR_SIZE)) } != 0 { return -14; }
+    let mut off = SCHED_ATTR_SIZE;
+    while off < size {
+        let mut rest = [0u8; 256];
+        let n = (size - off).min(rest.len());
+        if unsafe { ua::copy_from_user(rest.as_mut_ptr(), uattr + off, n) } != 0 { return -14; }
+        if rest.iter().any(|&b| b != 0) { return too_big(); }
+        off += n;
     }
+    let u32_at = |o: usize| u32::from_ne_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+    let (policy, nice, prio) = (u32_at(4), u32_at(16) as i32, u32_at(20));
+    let fl = u32_at(8) as u64 | (u32_at(12) as u64) << 32;
+    if (policy as i32) < 0 || fl & !ALL != 0 { return -22; }
+    if fl & UTIL_CLAMP != 0 { return if size < SCHED_ATTR_SIZE { -22 } else { -95 }; }
+    let keep = fl & KEEP_PARAMS != 0;
+    let req = sched::cred::SchedReq {
+        policy: if fl & KEEP_POLICY != 0 { None } else { Some(policy) },
+        prio: if keep { None } else { Some(i32::try_from(prio).unwrap_or(-1)) },
+        nice: if keep { None } else { Some(nice.clamp(-20, 19) as i8) },
+        reset: if fl & KEEP_POLICY != 0 { None } else { Some(fl & SCHED_FLAG_RESET_ON_FORK != 0) },
+    };
+    match sched::pidns::arg(pid as u32) { Ok(p) => sched::cred::sched_set(p, req), Err(e) => e }
+}
+
+/// sched_getattr(2).
+fn sys_sched_getattr(pid: usize, uattr: usize, size: usize, flags: usize) -> isize {
+    let size = size as u32 as usize;
+    if uattr == 0 || !(SCHED_ATTR_VER0..=4096).contains(&size) || flags as u32 != 0 { return -22; }
+    let (p, nice) = match sched_of(pid) { Ok(p) => p, Err(e) => return e };
+    let n = size.min(SCHED_ATTR_SIZE);
+    let mut raw = [0u8; SCHED_ATTR_SIZE];
+    raw[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+    raw[4..8].copy_from_slice(&(p.policy as u32).to_ne_bytes());
+    raw[8..16].copy_from_slice(&(if p.reset { SCHED_FLAG_RESET_ON_FORK } else { 0 }).to_ne_bytes());
+    if p.is_rt() { raw[20..24].copy_from_slice(&(p.prio as u32).to_ne_bytes()); }
+    else { raw[16..20].copy_from_slice(&(nice as i32).to_ne_bytes()); }
+    if !validate_user_buf(uattr, n) || unsafe { ua::copy_to_user(uattr, raw.as_ptr(), n) } != 0 { return -14; }
     0
 }
 
@@ -11356,16 +11446,19 @@ fn sys_prlimit64(
 }
 
 /// sched_setscheduler(pid, policy, param) and sched_setparam(pid, param)
-/// (`policy == None`). Admission only — see `sched::cred::sched_policy_check`.
+/// (`policy == None`). Who may ask for what: `sched::cred::sched_set`.
 fn sys_sched_setscheduler(pid: usize, policy: Option<usize>, param_ptr: usize) -> isize {
-    let pid = match sched::pidns::arg(pid as u32) { Ok(k) => k as usize, Err(e) => return e };
-    const SCHED_RESET_ON_FORK: usize = 0x4000_0000;
     if (pid as i32) < 0 || param_ptr == 0 { return -22; } // EINVAL
+    if policy.is_some_and(|p| (p as i32) < 0) { return -22; }
+    let pid = match sched::pidns::arg(pid as u32) { Ok(k) => k, Err(e) => return e };
     if !validate_user_buf(param_ptr, 4) { return -14; }
     let prio = match ua::read_user::<i32>(param_ptr) { Some(v) => v, None => return -14 };
-    let policy = policy.map(|p| ((p as u32 as i32) as usize & !SCHED_RESET_ON_FORK) as u32);
-    if let Some(p) = policy { if (p as i32) < 0 { return -22; } }
-    sched::cred::sched_policy_check(pid as u32, policy, prio)
+    sched::cred::sched_set(pid, sched::cred::SchedReq {
+        policy: policy.map(|p| p as u32 & !SCHED_RESET_ON_FORK),
+        prio: Some(prio),
+        nice: None,
+        reset: policy.map(|p| p as u32 & SCHED_RESET_ON_FORK != 0),
+    })
 }
 
 // ── VFS syscall implementations ───────────────────────────────────────────────

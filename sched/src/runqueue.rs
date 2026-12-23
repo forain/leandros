@@ -695,6 +695,8 @@ impl RunQueue {
             Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) && !crate::cpuq::is_held(c) => c,
             _ => Self::select_cpu(home, aff),
         };
+        let prio = s.rt.load(Ordering::Relaxed);
+        let target = if prio == 0 { target } else { crate::rt::to_end(idx); crate::rt::cpu_for(target, aff, prio) };
         let src_ref = g.wake_ref(idx);
         if target != home {
             drop(g);
@@ -716,6 +718,8 @@ impl RunQueue {
         crate::prof::ctr(if prefer.is_some() { if target == unsafe { crate::cpu_id() } { 0 } else { 1 } } else { 2 });
         if target != unsafe { crate::cpu_id() } && crate::cpu_is_idle(target) {
             crate::prof::ctr(4);
+            *kicks |= 1u64 << target;
+        } else if prio != 0 && crate::rt::runs_below(target, prio) {
             *kicks |= 1u64 << target;
         }
     }
@@ -794,6 +798,29 @@ impl RunQueue {
         s.w_base.store(w.max(1), Ordering::Relaxed);
         s.weight.store(crate::cgweight::effective(w, s.m_cg.load(Ordering::Relaxed)), Ordering::Relaxed);
         crate::slot::place(idx, g.place_floor());
+    }
+
+    /// Task `idx` has another policy (`Task::sched`, TASKS held): its queue learns of it, and its CPU picks again.
+    pub fn repolicy(&mut self, idx: usize) {
+        let Some((p, w)) = self.tasks[idx].as_deref().map(|t| (t.sched, t.weight)) else { return };
+        let s = &crate::slot::SCHED[idx];
+        let mut g = crate::cpuq::lock_slot(idx);
+        let was = s.rt.load(Ordering::Relaxed);
+        let queued = g.remove(idx);
+        let (rt, rr) = p.slot();
+        s.rt.store(rt, Ordering::Relaxed);
+        s.rr.store(rr, Ordering::Relaxed);
+        s.rt_seq.store(0, Ordering::Relaxed);
+        s.w_base.store(w.max(1), Ordering::Relaxed);
+        s.weight.store(crate::cgweight::effective(w, s.m_cg.load(Ordering::Relaxed)), Ordering::Relaxed);
+        // Back in the fair class: the time it had before the others is not held against it.
+        if was != 0 && rt == 0 { s.vr.store(g.place_floor(), Ordering::Relaxed); }
+        crate::slot::place(idx, g.place_floor());
+        if queued { g.insert(idx); }
+        let (c, runs) = (g.cpu(), s.on_cpu.load(Ordering::Acquire));
+        drop(g);
+        if runs != 0 { if was > rt { crate::trigger_preempt(runs as usize - 1); } }
+        else if queued && rt != 0 && crate::rt::runs_below(c, rt) { crate::trigger_preempt(c); }
     }
 
     /// Rule R4 for a caller that must know the outcome: under TASKS and the

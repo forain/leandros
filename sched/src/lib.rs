@@ -54,6 +54,7 @@ pub mod wakestat;
 pub mod pcsample;
 pub mod sysacct;
 pub mod runqueue;
+pub mod rt;
 pub mod ring;
 pub mod signal;
 pub mod random;
@@ -4253,7 +4254,6 @@ pub fn get_nice_for(target: NiceTarget) -> Option<i8> {
 /// so renicing cannot be abused to mint a fresh lag credit.
 pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
     let nice = nice.clamp(-20, 19);
-    let weight = task::nice_to_weight(nice);
     let mut rq = RUN_QUEUE.lock();
     let mut found = false;
     for i in rq.live_slots() {
@@ -4261,7 +4261,7 @@ pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
         if !is_match { continue; }
         if let Some(t) = rq.get_mut(i) {
             t.priority = nice;
-            t.weight   = weight;
+            t.weight   = t.sched.weight(nice);
             found = true;
         }
         rq.place_home(i);
@@ -7487,7 +7487,7 @@ pub fn irq_window() {
 /// `sched_yield(2)`: mark the running task's dispatch as ending in a yield (the tick
 /// balance then treats it as light, `slot::SchedSlot::yl`) and give up the CPU.
 pub fn sched_yield_hint() {
-    if let Some(i) = current_slot_idx() { slot::slot(i).yl.store(2, Ordering::Relaxed); }
+    if let Some(i) = current_slot_idx() { slot::slot(i).yl.store(2, Ordering::Relaxed); rt::to_end(i); }
     yield_now("syscall_yield");
 }
 

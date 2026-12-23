@@ -542,7 +542,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         }
 
         // ── Step 6: gather parent credentials ────────────────────────────────
-        let (rlimits, affinity);
+        let (rlimits, affinity, policy);
         // One run-queue hold for all the inherited ids (this used to be nine).
         let (pmm, caps, puser, oom_adj, persona, pnet, pipc, pmnt, putsns) = {
             let rq = super::RUN_QUEUE.lock();
@@ -567,6 +567,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 let leader = rq.find_pid(t.tgid).unwrap_or(t);
                 rlimits = leader.rlimits;
                 affinity = t.affinity;
+                    policy = t.sched;
                 let (hs, he) = leader.address_space.as_ref()
                     .map(|a| (a.heap_start, a.heap_end))
                     .unwrap_or((0, 0));
@@ -647,8 +648,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // every task at nice 0, so without this a `nice -n 10 sh -c ...` lost
         // the niceness at the first fork — i.e. for everything the shell
         // actually ran.
-        child.priority      = nice;
-        child.weight        = task::nice_to_weight(nice);
+        (child.sched, child.priority) = policy.child(nice);
+        child.weight        = child.sched.weight(child.priority);
         // umask is inherited too. Task::new_* hardcodes 0o022, so a child of a
         // process that had set its own mask silently reverted to the default.
         child.umask         = umask;
@@ -982,7 +983,7 @@ pub fn clone_thread(
         }
 
         // ── Collect parent credentials and page table ─────────────────────────
-        let (rlimits, affinity);
+        let (rlimits, affinity, policy);
         let pmm = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mm_userns.id()).unwrap_or(0);
         let (caps, puser) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.caps, t.userns.id())).unwrap_or((crate::caps::ROOT_CAPS, 0));
@@ -1004,6 +1005,7 @@ pub fn clone_thread(
                     let leader = rq.find_pid(t.tgid).unwrap_or(t);
                     rlimits = leader.rlimits;
                     affinity = t.affinity;
+                    policy = t.sched;
                     let (hs, he) = leader.address_space.as_ref()
                         .map(|a| (a.heap_start, a.heap_end))
                         .unwrap_or((0, 0));
@@ -1088,8 +1090,8 @@ pub fn clone_thread(
         child.cwd        = cwd;
         // See fork_current: nice is inherited. On Linux it is per-thread, so a
         // new thread starts at its creator's value rather than the group's.
-        child.priority   = nice;
-        child.weight     = task::nice_to_weight(nice);
+        (child.sched, child.priority) = policy.child(nice);
+        child.weight     = child.sched.weight(child.priority);
         child.umask      = umask;
         child.root       = root;
         child.fs_at      = fs_at;

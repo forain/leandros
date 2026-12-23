@@ -333,6 +333,8 @@ pub struct Task {
     pub pid:          Pid,
     pub state:        TaskState,
     pub priority:     i8,
+    /// sched_setscheduler(2) (`rt`).
+    pub sched:        crate::rt::Policy,
     // Lane percpu: the run guard (`on_cpu`), the EEVDF entity (vruntime,
     // vdeadline), the CPU-time counters (`cpu_ns`, `sys_ns`) and the saved
     // syscall clock live in `crate::slot::SCHED[self.slot]`, where the
@@ -939,6 +941,7 @@ impl Task {
             pid,
             state: TaskState::Ready,
             priority: 0,
+            sched: crate::rt::Policy::NORMAL,
             weight: nice_to_weight(0),
             dead_cpu_ns: 0,
             dead_sys_ns: 0,
@@ -1191,6 +1194,7 @@ impl Task {
 
         let priority_ptr = (dest as usize + core::mem::offset_of!(Task, priority)) as *mut i8;
         core::ptr::write_volatile(priority_ptr, 0);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, sched)) as *mut crate::rt::Policy, crate::rt::Policy::NORMAL);
 
         let weight_ptr = (dest as usize + core::mem::offset_of!(Task, weight)) as *mut u32;
         core::ptr::write_volatile(weight_ptr, nice_to_weight(0));
@@ -1416,6 +1420,7 @@ impl Task {
             pid,
             state: TaskState::Ready,
             priority: 0,
+            sched: crate::rt::Policy::NORMAL,
             weight: nice_to_weight(0),
             dead_cpu_ns: 0,
             dead_sys_ns: 0,

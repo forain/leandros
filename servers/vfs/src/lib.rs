@@ -12928,7 +12928,14 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_u64(buf, p, ch.cpu_ns.saturating_sub(ch.sys_ns) / 10_000_000);
         p = write_lit(buf, p, b" ");
         p = write_u64(buf, p, ch.sys_ns / 10_000_000);
-        p = write_lit(buf, p, b" 20 0 ");
+        let (pol, nice) = sched::cred::sched_get(pid).unwrap_or((sched::rt::Policy::NORMAL, 0));
+        // 18 priority: 20 + nice, or -1 - the real-time priority; 19 nice.
+        let prio = if pol.is_rt() { -1 - pol.prio as i32 } else { 20 + nice as i32 };
+        for v in [prio, nice as i32] {
+            p = write_lit(buf, p, if v < 0 { b" -" } else { b" " });
+            p = write_u32(buf, p, v.unsigned_abs());
+        }
+        p = write_lit(buf, p, b" ");
         p = write_u32(buf, p, threads); // 20
         p = write_lit(buf, p, b" 0 "); // 21 itrealvalue
         // 22 starttime: when the task named was created, in clock ticks
@@ -12947,8 +12954,12 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_u64(buf, p, mc.size as u64 * 4096); // 23 vsize, bytes
         p = write_lit(buf, p, b" ");
         p = write_u64(buf, p, mc.rss() as u64); // 24 rss, pages
-        // 25 rsslim, 26..52
-        p = write_lit(buf, p, b" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        // 25 rsslim, 26..39, 40 rt_priority, 41 policy, 42..52
+        p = write_lit(buf, p, b" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ");
+        p = write_u32(buf, p, pol.prio as u32);
+        p = write_lit(buf, p, b" ");
+        p = write_u32(buf, p, pol.policy as u32);
+        p = write_lit(buf, p, b" 0 0 0 0 0 0 0 0 0 0 0\n");
         return Some(p);
     }
 
