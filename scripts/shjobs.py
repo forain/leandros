@@ -372,6 +372,39 @@ def scenario_kill_job(con):
     alive(con, "kill %1")
 
 
+def scenario_parts_run_by_shell(con):
+    """Pipeline parts that are not programs (group, function, loop, `read`)
+    stop, continue and end with the pipeline, and see the shell's state."""
+    settle(con)
+    con.submit("v=42; a=(one two); f() { sleep 3; echo fn-$1-$v-${a[1]}; }", timeout=8)
+    for label, cmd, want in (
+            ("group", "{ sleep 3; echo grp-$v; } | cat", rb"grp-42\n"),
+            ("function", "f x | cat", rb"fn-x-42-two\n"),
+            ("loop", "for i in 1 2; do sleep 2; echo lp-$i; done | cat", rb"lp-1\n(.*\n)*lp-2\n"),
+            ("group reading", "echo hi | { sleep 3; read w; echo rd-$w; }", rb"rd-hi\n")):
+        settle(con)
+        con.line(cmd)
+        time.sleep(1.0 * scale)
+        con.raw(b"\x1a")  # ^Z
+        check(f"{label}: ^Z stops the pipeline",
+              con.expect(rb"\[1\]\+?\s*Stopped", timeout=8) is not None, tail(con))
+        con.expect_prompt(timeout=6)
+        con.clear()
+        con.line("fg")
+        check(f"{label}: fg continues it to its end",
+              con.expect(want, timeout=25) is not None and con.expect_prompt(timeout=15), tail(con))
+        out = con.submit("jobs", timeout=8)
+        check(f"{label}: no job is left", out is not None and b"Stopped" not in out, tail(con))
+        alive(con, label)
+    # Nothing but builtins: only the part's own process can take ^C and ^Z.
+    settle(con)
+    con.line("while :; do :; done | cat")
+    time.sleep(1.0 * scale)
+    con.raw(b"\x03")
+    check("loop of builtins: ^C ends it", con.expect_prompt(timeout=10), tail(con))
+    alive(con, "loop ^C")
+
+
 def main():
     global scale
     args = sys.argv[1:]
@@ -398,7 +431,7 @@ def main():
     alive(con, "start")
     for sc in (scenario_background_pid, scenario_pipeline_stop_fg, scenario_pipeline_stop_bg,
                scenario_last_exits_first, scenario_pipeline_error_path, scenario_ctrl_c_pipeline,
-               scenario_kill_job):
+               scenario_kill_job, scenario_parts_run_by_shell):
         try:
             sc(con)
         except Exception as e:  # keep going; the summary is what matters
