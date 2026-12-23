@@ -5633,7 +5633,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
                 let at = (pos as usize).saturating_add(total0 as usize);
-                if write { pwrite_at(pid, fd, file, base, len, at, ap, true) } else { pread_at(pid, fd, file, base, len, at) }
+                if write { pwrite_at(pid, fd, file, base, len, at, ap, nowait) } else { pread_at(pid, fd, file, base, len, at) }
             } };
             let mut n = xfer(len);
             if write && (n == -14 || n == 0) {

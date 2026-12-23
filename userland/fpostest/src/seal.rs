@@ -138,10 +138,13 @@ pub fn stores(o: &mut Out) {
 
 /// A call that reads memory without any access, with the page there and data in it.
 fn no_access(o: &mut Out, path: &str) {
-    extern "C" { fn utimensat(d: i32, p: *const std::ffi::c_char, t: *const u8, fl: i32) -> i32; }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_UTIMENSAT: i64 = 280;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_UTIMENSAT: i64 = 88;
     let c = CString::new(path).unwrap();
     let p = map(-1, RW, PRIVATE | 0x20).unwrap();
-    let set = || err(unsafe { utimensat(-100, c.as_ptr(), p, 0) } as i64);
+    let set = || err(unsafe { syscall(SYS_UTIMENSAT, -100i64, c.as_ptr(), p, 0i64) }); // utimensat() of musl looks at the times itself
     unsafe { p.write_bytes(0, 2 * PG); }
     let before = set();
     assert!(unsafe { mprotect(p, 2 * PG, 0) } == 0, "mprotect: errno {}", errno());
