@@ -12894,9 +12894,10 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
 /// CONFIG_OVERLAY_FS=n: no such file system, also when a module of that name registers (it was built for another kernel).
 #[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
 pub(crate) fn mount_overlay(_c: &MountCall<'_>) -> isize { -19 }
+#[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+fn ovl_mount_at(_data_m: MStr, _flags: usize, _target: &str, _hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> { Err(-19) }
 
 /// A killable wait on `q`: until `cond()` (true), or a signal the thread will die of is pending (false).
-#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 pub(crate) fn ovl_wait(q: &sched::ksync::KWaitQueue, mut cond: impl FnMut() -> bool) -> bool {
     let mut ok = false;
     q.wait_event_killable_deadline(|| { ok = cond(); ok || sched::signal::ending_signal_pending() }, u64::MAX);
@@ -12954,6 +12955,7 @@ fn ovl_sb_busy(sb: vfs::mnt::SbId) -> bool {
 /// dirops); layers may be on any mounted file system. Without an upper layer, or with `ro`, it is read-only.
 /// `hidden`: `target` is a hidden superblock root (a mount namespace's overlay).
 /// Returns its mount point and, when it marked the workdir (`volatile`), what `overlay_server::unmark_volatile` takes.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
     ovl_prune_stale();
     // Linux takes one page of options; containers/storage's four absolute paths are already past 256 bytes.

@@ -276,6 +276,7 @@ impl Pty {
         self.seq = self.seq.wrapping_add(1);
         self.gen = self.gen.wrapping_add(1);
         self.vt = 0;
+        self.payer = 0;
     }
 
     /// Hang the slave side up: every slave descriptor opened so far is dead,
