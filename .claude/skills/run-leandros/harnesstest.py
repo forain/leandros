@@ -67,6 +67,13 @@ os.environ.pop("RUNTESTS_AUTO_HOSTFWD")  # user-pinned rule: no silent re-pick
 check("hostfwd_pinned_not_retried", not runtests.boot_and_login("aarch64", "tcg", "none", 1, 1) and sum(1 for c in calls if c[0] == "start") == 2)
 runtests.subprocess.run = _real_run
 
+# The desktop stays off for tests that need the DRM card for themselves, also when the card is a fake one.
+alone = runtests.needs_the_card_alone
+check("fake_card_runs_without_the_desktop", all(alone("none", "i915.fake=2 i915.kms=1", runtests.SUITES[s]) for s in
+      ("i915fake", "i915crtc2", "i915multi", "i915hotplug", "i915fence", "i915infence")) and alone("none", "amdgpu.fake=1", runtests.SUITES["amdfake"]))
+check("real_card_runs_without_the_desktop", alone("virgl", None, ["/bin/vttest"]) and alone("venus", "", ["/bin/venustest"]))
+check("no_card_or_no_such_test_changes_nothing", not alone("none", "vdec.test=1", ["/bin/vttest"]) and not alone("virgl", None, ["/bin/true"]))
+
 # The monitor of a QEMU that ends: a fake one, with a real process in the place of QEMU.
 tmp = tempfile.mkdtemp(prefix="hmon")
 for name in ("MONITOR_SOCK", "PID_FILE", "QEMU_STDERR_LOG", "SERIAL_SOCK", "QMP_SOCK_FILE"):

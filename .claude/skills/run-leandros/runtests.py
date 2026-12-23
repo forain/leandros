@@ -2134,6 +2134,19 @@ def run_small_split(arch, tag, rest, others, small, cmds):
     return 0 if ok else 1
 
 
+# Tests that must be the only client of the DRM card. The desktop starts on every card it can use, and a fake one from
+# the kernel command line counts: its compositor is then DRM master and VT 1 is in KD_GRAPHICS.
+#  * a commit or SET_MASTER of drmsmoke / i915test is refused (EACCES, EBUSY) on a correct kernel
+#  * vttest's graphics_mode and master_* cases fail for the same reason
+#  * the counts of window spans, blobs and free context slots (venustest, drmsmoke) see the compositor's own objects
+CARD_ALONE = re.compile(r"\b(venustest|drmsmoke|vttest|i915test|amdfaketest)\b")
+
+
+def needs_the_card_alone(gpu, cmdline, cmds):
+    has_card = gpu in ("venus", "virgl") or re.search(r"\b(i915|amdgpu)\.fake=[1-9]", cmdline or "")
+    return bool(has_card) and any(CARD_ALONE.search(c) for c in cmds)
+
+
 def main(argv, _claimed=False):
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -2301,14 +2314,7 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
-    # vttest wants the console and the DRM master for itself too: with the greeter up, VT 1 is in KD_GRAPHICS and its
-    # compositor is master, so graphics_mode and the master_* cases fail on a correct kernel.
-    # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
-    # free context slots) need to be the only GPU client: with a GPU device
-    # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same
-    # resources concurrently and turn every count check into a false leak.
-    if gpu in ("venus", "virgl") and any(("venustest" in c or "drmsmoke" in c or "/bin/vttest" in c) for c in cmds) \
-            and "nvrm.desktop" not in (cmdline or ""):
+    if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.
     if gpu in ("venus", "virgl") and any(("venustest" in c or "drmsmoke" in c) for c in cmds) \
