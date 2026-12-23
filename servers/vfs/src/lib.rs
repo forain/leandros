@@ -11515,7 +11515,10 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if flags & 0o3 != 0 { return err_reply(-21); }
             VnodeKind::RamFile { data: PROC_SELF_FDINFO_DIR, pos: 0, is_dir: true }
         } else if let Some(t) = lookup_path.strip_prefix(b"/proc/.memfd-exe/").and_then(proc_parse_num) {
-            // open("/proc/self/exe") of a task running a memfd image.
+            // open("/proc/self/exe") of a task running a memfd image. The kernel's own name for it, but the rights are
+            // asked here, where every open of it arrives: the rule of the `exe` link, and no writing to a running image.
+            if let Err(e) = proc_ptrace_gate(pid, t) { return err_reply(e); }
+            if flags & O_PATH == 0 && flags & (0o3 | O_TRUNC) != 0 { return err_reply(-26); } // ETXTBSY
             match exe_memfd_kind(pid, t, flags) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
