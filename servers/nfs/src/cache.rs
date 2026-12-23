@@ -91,10 +91,13 @@ impl NfsFs {
     }
 
     /// Write the dirty pages of `ino` back. With `fh`, also report the errors of earlier write-back that this handle has not seen.
-    pub(crate) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> {
-        let mut all = true;
+    pub(crate) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> { self.write_out(ino, fh).0 }
+    /// [`NfsFs::flush_inode`], and the error of pages that could not be written: they are gone, and only this and the handles
+    /// that ask later know of it.
+    fn write_out(&self, ino: Ino, fh: Option<Fh>) -> (R<()>, Option<Errno>) {
+        let mut p = filemap::Pass::default();
         let dirty = self.dirty(ino);
-        if dirty { self.with_fm(ino, None, WritePolicy::Back, |fm, k| all = filemap::writeback_all(fm, k, k)); }
+        if dirty { self.with_fm(ino, None, WritePolicy::Back, |fm, k| p = filemap::writeback_all_pass(fm, k, k, false)); }
         let mut res = Ok(());
         if let (Some(fh), Some(m)) = (fh, self.maps.peek(ino)) {
             let _ = self.node(ino.0, |n| if let Some(h) = n.handles.get_mut(&fh.0) { res = m.err.check(&mut h.since); });
@@ -104,8 +107,7 @@ impl NfsFs {
             if let Some(o) = keep { self.c.close_soon(&o); self.reap(ino); }
         }
         if dirty { self.sv.drop_inode(ino.0); }
-        res?;
-        if all { Ok(()) } else { Err(EIO) }
+        (res.and(if p.deferred == 0 { Ok(()) } else { Err(EIO) }), p.err)
     }
     fn inos(&self, f: impl Fn(&crate::fs::Node) -> bool) -> Vec<u64> { self.st.lock().nodes.iter().filter(|(_, n)| f(n)).map(|(i, _)| *i).collect() }
     /// Everything, also after an error; the first one is the answer.
@@ -113,13 +115,15 @@ impl NfsFs {
         let mut res = Ok(());
         for i in self.inos(|n| n.cached || n.local.is_some()) {
             // Deferred pages again, a bounded number of times.
-            let mut r = Ok(());
+            let (mut r, mut lost) = (Ok(()), None);
             for _ in 0..4 {
                 if self.env.killed() { return Err(Errno(4)); }
-                r = if self.dirty(Ino(i)) { self.flush_inode(Ino(i), None) } else { Ok(()) };
+                if !self.dirty(Ino(i)) { r = Ok(()); break; }
+                let (now, e) = self.write_out(Ino(i), None);
+                (r, lost) = (now, lost.or(e));
                 if r.is_ok() { break; }
             }
-            res = res.and(r);
+            res = res.and(lost.map_or(r, Err));
         }
         res
     }
