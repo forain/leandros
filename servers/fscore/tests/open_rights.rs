@@ -124,3 +124,39 @@ fn noatime_is_for_the_owner() {
     assert_eq!(sv.reopen_fid(&Users, fd as u64, O_NOATIME, 2), Some(-1));
     assert!(open(2, O_NOATIME | 0o10000000) >= 0, "a path handle reads nothing");
 }
+
+/// In a sticky directory nobody else removes or moves away a file, however the names change at the same time.
+#[test]
+fn sticky_directory_keeps_a_new_file() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (_fs, sv) = mount();
+    let done = AtomicBool::new(false);
+    let (x, y) = (p("/mnt/pub/x"), p("/mnt/pub/y"));
+    let make = |pid, n: &std::ffi::CString| call(&sv, pid, VFS_OPEN, &[n.as_ptr() as u64, O_RDWR | 0o300, 0o600]);
+    std::thread::scope(|s| {
+        // User 1 makes the file, and removes or moves whatever is there.
+        s.spawn(|| {
+            let mut i = 0u32;
+            while !done.load(SeqCst) {
+                let fd = make(1, &x);
+                if fd >= 0 { call(&sv, 1, VFS_CLOSE, &[fd as u64]); }
+                i += 1;
+                if i % 2 == 0 { call(&sv, 1, VFS_UNLINK, &[x.as_ptr() as u64]); }
+                else { call(&sv, 1, VFS_RENAME, &[x.as_ptr() as u64, y.as_ptr() as u64, 0]); call(&sv, 1, VFS_UNLINK, &[y.as_ptr() as u64]); }
+            }
+        });
+        let (mut made, mut lost) = (0u32, 0u32);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < end {
+            let fd = make(2, &x);
+            if fd < 0 { continue; }
+            made += 1;
+            for _ in 0..50 { std::hint::spin_loop(); }
+            if call(&sv, 2, VFS_UNLINK, &[x.as_ptr() as u64]) != 0 { lost += 1; }
+            call(&sv, 2, VFS_CLOSE, &[fd as u64]);
+        }
+        done.store(true, SeqCst);
+        assert!(made > 100, "the second user hardly got a turn: {made}");
+        assert_eq!(lost, 0, "of {made} files");
+    });
+}

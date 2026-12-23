@@ -273,6 +273,31 @@ impl Files {
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
+/// Locks for the names of sticky directories, by inode number.
+const NAME_LOCKS: usize = 16;
+/// A lock that is held across calls of the filesystem: it sleeps.
+struct NameLock {
+    #[cfg(feature = "kstore")] l: sched::ksync::KRawMutex,
+    #[cfg(not(feature = "kstore"))] l: core::sync::atomic::AtomicBool,
+}
+#[cfg(feature = "kstore")]
+impl NameLock {
+    const fn new() -> NameLock { NameLock { l: sched::ksync::KRawMutex::new() } }
+    /// False: the caller was killed while it waited.
+    fn lock(&self) -> bool { self.l.lock_killable() }
+    fn unlock(&self) { self.l.unlock() }
+}
+/// Host tests and builds without the scheduler.
+#[cfg(not(feature = "kstore"))]
+impl NameLock {
+    const fn new() -> NameLock { NameLock { l: core::sync::atomic::AtomicBool::new(false) } }
+    fn lock(&self) -> bool { while self.l.swap(true, SeqCst) { core::hint::spin_loop(); } true }
+    fn unlock(&self) { self.l.store(false, SeqCst) }
+}
+/// The locks of up to two directories, see [`Serve::hold_names`].
+struct NameHold<'a>([Option<&'a NameLock>; 2]);
+impl Drop for NameHold<'_> { fn drop(&mut self) { for l in self.0.iter().rev().flatten() { l.unlock(); } } }
+
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
 
 /// The owner of the inode, or CAP_FOWNER over it: who may read without a trace (O_NOATIME, Linux `inode_owner_or_capable`).
@@ -330,6 +355,8 @@ pub struct Serve {
     /// Reads of this mount need the reader's pid only: `VFS_READ` gets a `Cx` without credentials.
     pub lean_read: core::sync::atomic::AtomicBool,
     walk_memo: Mutex<Vec<WMemo>>,
+    /// See [`Serve::hold_names`].
+    names: [NameLock; NAME_LOCKS],
     ns_gen: AtomicU64,
     /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
     /// outside state (/proc owners follow task credentials) drops its cached entries when that state moves.
@@ -530,7 +557,7 @@ impl Serve {
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
@@ -789,6 +816,24 @@ impl Serve {
             Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(None),
             Err(_) => Err(EIO),
         }
+    }
+
+    /// Keep the names in the sticky ones of directories `a` and `b` on their inodes until the guard goes, from the lookup that
+    /// the sticky rule is asked for to the removal, which goes by name. A name gets another inode only after it was removed or
+    /// replaced, so unlink, rmdir and rename take this and a create need not. Two locks are taken in the order of the array.
+    /// Not on a REMOTE mount: the holder of a lock cannot be killed, and the wait for its server may never end.
+    fn hold_names(&self, a: &Node, b: &Node) -> Result<NameHold<'_>, Wr> {
+        let mut h = NameHold([None, None]);
+        if self.info.features.has(FsFeatures::REMOTE) { return Ok(h); }
+        let at = |n: &Node| (n.v.attr.mode & 0o1000 != 0).then_some(n.ino as usize % NAME_LOCKS);
+        let (x, y) = (at(a), at(b));
+        let (first, second) = if x <= y { (x, y) } else { (y, x) };
+        for (i, k) in [first, second.filter(|_| x != y)].into_iter().enumerate() {
+            let Some(k) = k else { continue };
+            if !self.names[k].lock() { return Err(Wr::E(Errno(4))); } // EINTR; `h` gives back the first
+            h.0[i] = Some(&self.names[k]);
+        }
+        Ok(h)
     }
 
     /// Cached attributes + ACL of `ino` (`seed`: attributes the filesystem just returned).

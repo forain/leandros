@@ -265,6 +265,7 @@ impl Serve {
                 let rmdir = msg.tag == VFS_RMDIR;
                 let full = host.cstr(a(0));
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, false)?;
+                let _names = self.hold_names(&p, &p)?;
                 // Look the name up (needs search permission on the parent) before the write check:
                 // a missing name is ENOENT even in a directory the caller cannot modify.
                 if !self.mayf(c, &p.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
@@ -303,6 +304,7 @@ impl Serve {
                 let ow = self.parent_walk(host, of, c, cx, false)?;
                 let nw = self.parent_walk(host, nf, c, cx, false)?;
                 let (op, on, np, nn) = (&ow.p, &ow.name, &nw.p, &nw.name);
+                let _names = self.hold_names(op, np)?;
                 if !self.mayf(c, &op.v, xattr::MAY_EXEC) || !self.mayf(c, &np.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
                 let src = self.lookup_child(host, op.ino, on, cx)?;
                 let dst = match self.lookup_child(host, np.ino, nn, cx) {
