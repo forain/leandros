@@ -9170,7 +9170,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
     if others.is_empty() { return None; }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
-        || vfs_server::list_mounts().iter().any(|e| e.in_use && e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
+        || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
         || vfs_server::alias::any_mountpoint_below(mount_point.as_bytes()) {
         return Some(-16);
     }
