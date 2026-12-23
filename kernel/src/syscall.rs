@@ -14739,7 +14739,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let magic = proc_magic(path.bytes(), b"cwd").map_or(false, |(_, r)| r.is_empty())
         || proc_magic(path.bytes(), b"root").map_or(false, |(_, r)| r.is_empty());
     let path = match follow_magic_final(path) { Ok(p) => p, Err(e) => return e };
-    if magic && path.tree() == sched::current_mntns() { sched::set_cwd(path.ns_bytes()); return 0; }
+    if magic && !path.outside && path.tree().0 == sched::current_mntns() { sched::set_cwd(path.ns_bytes()); return 0; }
     // The cwd is a path of the caller's mount tree.
     if !path.in_own_tree() { return if magic { -13 } else { -2 }; }
 
@@ -15582,22 +15582,9 @@ fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T
     }
 }
 
-/// Where /proc/<pid>/root (`is_root`) or /proc/<pid>/cwd leads, with the mount namespace that path is one of: not always the
-/// caller's. None: no such process or no directory. EACCES: the caller may not follow it, or it leads into the first
-/// namespace, whose tree is not to be seen from another one.
+/// See `vfs_server::proc_hop`.
 fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, sched::ns::NsId), isize>> {
-    if sched::exists_probe(pid) != 0 { return None; }
-    proc_linked(pid, || {
-        // The path and its namespace have to belong together: the process may change both, without an execve.
-        loop {
-            let tm = sched::ns::mntns_of(pid);
-            if tm == 0 && sched::current_mntns() != 0 { return Err(-13); }
-            let p = if is_root { Some(sched::root_arc_of(pid).unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..]))) } else { sched::cwd_arc_of(pid) };
-            if sched::ns::mntns_of(pid) == tm { return Ok(p.map(|p| (p, tm))); }
-            if sched::signal::fatal_signal_pending() { return Err(-4); }
-            irq_window();
-        }
-    }).transpose()
+    vfs_server::proc_hop(pid, is_root).map(|r| r.map_err(|e| e as isize))
 }
 
 /// Is the text of a link of `pid` a path of the caller's tree? In another namespace it would name another directory.

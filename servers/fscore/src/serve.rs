@@ -78,8 +78,9 @@ pub trait Host: Sync {
     fn redirect(&self, walked: &[u8], to: &[u8]);
     /// [`Host::redirect`] of a walk that has followed `links` links, those of [`Host::links_used`] included.
     fn redirect_after(&self, walked: &[u8], to: &[u8], _links: u32) { self.redirect(walked, to) }
-    /// The links that the call followed before this walk: it goes on after a redirect.
-    fn links_used(&self) -> u32 { 0 }
+    /// The links that the call followed before this walk of `full`: it goes on after a redirect. A call with two paths has one count
+    /// for each, told apart by where `full` lies in memory (as [`Host::cstr`] gave it).
+    fn links_used(&self, _full: &[u8]) -> u32 { 0 }
     /// The walk of `full` stands in the directory `dir` (host paths, `dir` without links) and goes on to `name`, or up by `..`. Where
     /// something else is mounted, by another way than the text of `full` says: the path there, for a redirect.
     fn step_leads(&self, _full: &[u8], _dir: &[u8], _name: &[u8]) -> Option<Vec<u8>> { None }
@@ -1108,7 +1109,7 @@ impl Serve {
                     return Some(Ok(node));
                 }
                 if next.is_none() && Self::follow_denied(&cur.v, &node.v, || lc.cred()) { return Some(Err(Wr::E(EACCES))); }
-                if hops >= 4 || host.links_used() != 0 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
+                if hops >= 4 || host.links_used(rel) != 0 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
                 let mut t = Vec::new();
                 if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
@@ -1163,7 +1164,7 @@ impl Serve {
                 return r;
             }
         }
-        self.walk_links(host, rel, full, follow, c, cx, chain, canon, &mut host.links_used())
+        self.walk_links(host, rel, full, follow, c, cx, chain, canon, &mut host.links_used(full))
     }
 
     /// The general walk; `links` counts what it follows.
@@ -1309,7 +1310,7 @@ impl Serve {
     pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<(Vec<u8>, u32), Option<Errno>> {
         let lc = LazyCred::new(host, pid);
         let mut at: Vec<u8> = Vec::new();
-        let mut links = host.links_used();
+        let mut links = host.links_used(full);
         let r = self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links);
         let n = r.map_err(|e| match e { Wr::E(e) => Some(e), Wr::Redirect => None })?;
         if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
@@ -2055,7 +2056,7 @@ impl Serve {
                             if host.strict_links() { return er(Errno(4100)); }
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
-                                host.redirect_after(&normalize(full), &t, host.links_used() + 1);
+                                host.redirect_after(&normalize(full), &t, host.links_used(full) + 1);
                                 return reply(LINK_REDIRECT_ERR);
                             }
                             let mut nf: Vec<u8> = match full.iter().rposition(|&x| x == b'/') { Some(i) => full[..i].to_vec(), None => Vec::new() };

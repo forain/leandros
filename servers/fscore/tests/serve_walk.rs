@@ -1,7 +1,9 @@
 //! Host tests for `serve::Serve::walk`: chroot jail floor and fail-closed ACL loading.
 use fscore::serve::{Host, Serve, Wr};
 use fscore::testfs::RamFs;
+use fscore::proto::VFS_LINK;
 use fscore::*;
+use ipc::Message;
 use std::sync::{Arc, Mutex};
 
 struct FakeHost { jail: Vec<u8>, redirects: Mutex<Vec<(Vec<u8>, Vec<u8>)>> }
@@ -586,7 +588,7 @@ fn links_count_over_redirects() {
         fn strict_links(&self) -> bool { false }
         fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
         fn redirect_after(&self, _: &[u8], _: &[u8], n: u32) { self.after.lock().unwrap().push(n); }
-        fn links_used(&self) -> u32 { self.used }
+        fn links_used(&self, _: &[u8]) -> u32 { self.used }
     }
     let fs = RamFs::new();
     let (root, cx) = (fs.root(), Cx::root());
@@ -598,6 +600,40 @@ fn links_count_over_redirects() {
     assert_eq!(run(38, "/mnt/l2"), (Ok(40), vec![]));
     assert_eq!(run(39, "/mnt/l2"), (Err(Some(40)), vec![]));
     assert_eq!(run(5, "/mnt/out"), (Err(None), vec![6]));
+}
+
+/// Each path of a call with two starts with its own count: the walk hands the path on as it got it.
+#[test]
+fn two_paths_have_two_counts() {
+    struct H { base: FakeHost, used: Mutex<Vec<(usize, u32)>> }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { core::ffi::CStr::from_ptr(p as *const _).to_bytes() } }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn links_used(&self, full: &[u8]) -> u32 { self.used.lock().unwrap().iter().find(|u| u.0 == full.as_ptr() as usize).map_or(99, |u| u.1) }
+    }
+    let fs = RamFs::new();
+    let (root, cx) = (fs.root(), Cx::root());
+    let dir = fs.create(root, b"dir", NewNode::Dir, 0o755, &cx).unwrap().ino;
+    fs.create(dir, b"f", NewNode::Reg, 0o644, &cx).unwrap();
+    for (n, t) in [(&b"l1"[..], &b"dir"[..]), (b"l2", b"l1"), (b"l3", b"l2")] { fs.create(root, n, NewNode::Symlink(t), 0o777, &cx).unwrap(); }
+    let sv = Serve::new(fs, "/mnt");
+    let (from, to) = (c"/mnt/l1/f", c"/mnt/l3/g");
+    let run = |a: u32, b: u32| {
+        let h = H { base: FakeHost::new(""), used: Mutex::new(vec![(from.as_ptr() as usize, a), (to.as_ptr() as usize, b)]) };
+        let mut m = Message::empty();
+        m.tag = VFS_LINK;
+        m.data[..8].copy_from_slice(&(from.as_ptr() as u64).to_le_bytes());
+        m.data[8..16].copy_from_slice(&(to.as_ptr() as u64).to_le_bytes());
+        i64::from_le_bytes(sv.handle(&h, &m, 1).data[..8].try_into().unwrap())
+    };
+    assert_eq!((run(40, 0), run(0, 38)), (-40, -40));
+    assert_eq!(run(39, 37), 0);
 }
 
 /// With a nosymfollow mount somewhere the typed calls answer paths without a link and leave every link to the general path.

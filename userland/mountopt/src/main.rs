@@ -259,6 +259,25 @@ fn nosymfollow(t: &mut T) {
     }
 }
 
+/// The longest paths, names of one letter: no link and no ELOOP on a nosymfollow mount, nor behind a link that leads there.
+fn nosymfollow_deep(t: &mut T) {
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let r = (mnt(&["-t", "tmpfs", "none", &a]).0, mnt(&["-t", "tmpfs", "none", &c]).0, mnt(&["-o", "bind", &a, &b]).0);
+    let way = "/d".repeat(1900);
+    let made = fs::create_dir_all(format!("{a}{way}")).and_then(|_| fs::write(format!("{a}{way}/f"), "x"));
+    let q = (remount_bind(&a, 256), remount_bind(&b, 256));
+    t.check("mo_nosymfollow_deep_mounts", r == (0, 0, 0) && q == (0, 0) && made.is_ok(), (r, q, made));
+    for (kind, at) in [("own", &a), ("bind", &b)] {
+        let from = format!("{c}/{kind}");
+        let ok = std::os::unix::fs::symlink(at, &from).is_ok();
+        let r = [at, &from].map(|p| (fs::read(format!("{p}{way}/f")).err().map(errno_of), fs::rename(format!("{p}{way}/f"), format!("{p}{way}/g")).and_then(|_| fs::rename(format!("{p}{way}/g"), format!("{p}{way}/f"))).err().map(errno_of)));
+        t.check(&format!("mo_nosymfollow_deep_{kind}"), ok && r == [(None, None); 2], r);
+    }
+    um(&b);
+    um(&a);
+    um(&c);
+}
+
 /// A link outside leads onto a nosymfollow bind mount and to a second link there: that one is ELOOP, a file there is not. Once for
 /// a link on another mounted file system and once for one in /tmp itself; the source's own links are free.
 fn nosymfollow_second(t: &mut T) {
@@ -980,6 +999,13 @@ fn links_lead(t: &mut T) {
     t.check("mo_lead_count_two", e == (Some(20), None), e);
     t.check("mo_lead_dots_time", t0.elapsed().as_secs() < 30, t0.elapsed());
     for i in 0..42 { let _ = (fs::remove_file(format!("{a}/k{i}")), fs::remove_file(format!("{a}/w{i}"))); }
+    // (30 links that change the mount in one, 11 in the file system in the other.)
+    let ok = ln("sub", "e0") && ln("sub", "f0") && (1..30).all(|i| ln(&format!("{c}/../a/e{}", i - 1), &format!("e{i}"))) && (1..11).all(|i| ln(&format!("f{}", i - 1), &format!("f{i}")))
+        && fs::write(format!("{a}/sub/one"), "").is_ok();
+    let e = (fs::hard_link(format!("{a}/e29/one"), format!("{a}/f10/two")).err().map(errno_of), fs::rename(format!("{a}/f10/two"), format!("{a}/e29/three")).err().map(errno_of));
+    t.check("mo_lead_count_each", ok && e == (None, None) && fs::metadata(format!("{a}/sub/three")).is_ok(), (ok, e));
+    for i in 0..30 { let _ = (fs::remove_file(format!("{a}/e{i}")), fs::remove_file(format!("{a}/f{i}"))); }
+    let _ = (fs::remove_file(format!("{a}/sub/one")), fs::remove_file(format!("{a}/sub/three")));
     // Another process's directory behind a link.
     let pid = unsafe { fork() };
     if pid == 0 { let _ = std::env::set_current_dir(format!("{a}/sub")); loop { unsafe { pause(); } } }
@@ -987,6 +1013,15 @@ fn links_lead(t: &mut T) {
     for _ in 0..500 { if here() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
     let ok = here() && ln(&format!("/proc/{pid}/cwd/../beside"), "cwdup") && fs::write(format!("{a}/beside"), "it").is_ok();
     t.check("mo_lead_dots_other_cwd", ok && r("cwdup") == Ok("it".into()), (ok, r("cwdup")));
+    // Its descriptors are not for everybody: `..` is looked for in that directory too.
+    let ok = ln(&format!("/proc/{pid}/fd/../status"), "fdup");
+    let root = r("fdup").is_ok();
+    t.check("mo_lead_dots_own_fd", ok && root, (ok, root));
+    let e = in_child(|| {
+        if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { return 200; }
+        r("fdup").map_or_else(|e| e, |_| 0)
+    });
+    if e == 200 { println!("mo_lead_dots_other_fd: SKIP (no other user)"); } else { t.check("mo_lead_dots_other_fd", e == 13, e); }
     unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); }
     // Out of a read-only bind mount.
     let ok = ln(&c, "out") && ln(&format!("{c}/file"), "file") && ln("sub/../../c/rel", "rel") && ln("sub", "stay") && fs::write(format!("{c}/old"), "1").is_ok();
@@ -1381,6 +1416,7 @@ fn main() {
     own_ro(&mut t);
     nosymfollow(&mut t);
     nosymfollow_second(&mut t);
+    nosymfollow_deep(&mut t);
     noatime_per_mount(&mut t);
     noexec_per_mount(&mut t);
     per_mount_more(&mut t);
