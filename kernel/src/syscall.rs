@@ -12357,7 +12357,7 @@ fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usi
     let device = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
     fn destroy(root: &[u8]) { if let Ok(r) = core::str::from_utf8(root) { let _ = umount_overlay(r, 2); } } // MNT_DETACH
-    let (sb, root) = vfs::mnt::sb_create("overlay", Some(destroy));
+    let (sb, root) = match vfs::mnt::sb_create("overlay", Some(destroy)) { Ok(x) => x, Err(e) => return e as isize };
     let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true), Err(_) => Err(-22) };
     let r = r.and_then(|(_, marked)| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| {
         // The mounter's credential is still registered here: the overlay goes with its superblock, below.
