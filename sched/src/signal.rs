@@ -863,8 +863,8 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
                         false
                     } else {
                         // One holding a sleeping kernel lock runs on until it has let
-                        // go; its switch-back (`stop_pending`, klocks 0) parks it.
-                        crate::ksync::klocks_held(t.pid) == 0
+                        // go; its switch-back (`stop_pending`, no longer pinned) parks it.
+                        !crate::ksync::pinned(t)
                             && matches!(t.state, crate::task::TaskState::Ready | crate::task::TaskState::Blocked)
                     }
                 }

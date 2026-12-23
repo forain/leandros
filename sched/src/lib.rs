@@ -2846,7 +2846,7 @@ pub fn freeze_group(tgid: Pid) {
                     slot::mark_sb_slow(t.slot);
                     t.sig_kick();
                     // A sleeping-lock holder parks at its switch-back once it has let go.
-                    ksync::klocks_held(t.pid) == 0 && matches!(t.state, TaskState::Ready | TaskState::Blocked)
+                    !ksync::pinned(t) && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                 }
                 None => false,
             };
@@ -9178,8 +9178,8 @@ fn scheduler_run_loop() -> ! {
                         // until SIGCONT. The flag stays set; the stop happens
                         // at a later switch-out or at the signal check on the
                         // way back to user space.
-                        let klocks = ksync::klocks_held(t.pid);
-                        if t.stop_pending && klocks == 0
+                        let pinned = ksync::pinned(t);
+                        if t.stop_pending && !pinned
                             && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                         {
                             t.set_state(TaskState::Stopped);
@@ -9192,7 +9192,7 @@ fn scheduler_run_loop() -> ! {
                         // for whatever wait it parked in); it parks for good
                         // at its return to user space and the killer's next
                         // round reaps it (`GroupKillStep::Deferred`).
-                        if t.state == TaskState::Zombie && t.group_killed && klocks != 0 {
+                        if t.state == TaskState::Zombie && t.group_killed && pinned {
                             t.set_state(TaskState::Ready);
                             percpu::pexit_bump();
                         }
@@ -9668,7 +9668,7 @@ fn wake_deferred_siblings() {
         let Some(tgid) = rq.find_pid(me).map(|t| t.tgid) else { return };
         for i in rq.live_slots() {
             if let Some(t) = rq.get_mut(i) {
-                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::klocks_held(t.pid) != 0 {
+                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::pinned(t) {
                     t.set_state(TaskState::Ready);
                     woke = true;
                 }
@@ -9884,7 +9884,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // Lane loginhang: a leader inside kernel code holding (or queued for) a
     // sleeping lock is not taken over in place (see `GroupKillStep::Deferred`).
     if let Some(l) = rq.get(lidx) {
-        if ksync::klocks_held(l.pid) != 0 { return GroupKillStep::Deferred(l.pid); }
+        if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
     }
     let had_vfork = {
         // Off-CPU (Ready, Blocked or parked Stopped): nothing executes on
@@ -10461,8 +10461,8 @@ pub enum GroupKillStep {
     /// spin; its own dispatch loop will reap it once it stops running.
     Kicking,
     /// Every remaining member is inside kernel code holding (or queued for) a
-    /// sleeping lock (`ksync::klocks_held`): `F2FS_MOUNTS`, a USB disk lock,
-    /// an RM mutex. Reaping it in place would leave that lock owned by a dead
+    /// sleeping lock, or asleep on a semaphore or wait queue
+    /// (`ksync::pinned`): `F2FS_MOUNTS`, a USB disk lock, an RM mutex. Reaping it in place would leave that lock owned by a dead
     /// pid (or its wait node linked from a freed kernel stack) for ever. It is
     /// left running; it finishes its kernel work, and parks at its return to
     /// user space (`signal::deliver_pending_signals` sees the group dying),
@@ -10531,7 +10531,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
                 // shared-memory TID word) depend on. It cannot return to user
                 // mode, so waiting for it (`Deferred`) is safe. A Zombie one (a
                 // delayed leader, or a member past its steps) is reaped as before.
-                if ksync::klocks_held(t.pid) != 0 || (t.exiting && t.state != TaskState::Zombie) {
+                if ksync::pinned(t) || (t.exiting && t.state != TaskState::Zombie) {
                     if deferred == 0 { deferred = t.pid; }
                     continue;
                 }
