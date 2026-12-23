@@ -62,7 +62,10 @@ pub mod rseq;
 pub mod membarrier;
 pub mod rtq;
 pub mod bpfcg;
+pub mod ptrace;
 pub mod seccomp;
+pub mod seccomp_notify;
+pub mod landlock;
 pub mod task;
 pub mod uaccess;
 // Kernel facilities for in-kernel drivers (lane kfacil, 2026-10-07): IRQ
@@ -95,7 +98,7 @@ pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_w
 pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
 pub use futex::{futex_has_waiters, futex_pi_queued, futex_pi_leave, futex_pi_taken, futex_pi_owner_gone, owner_execs as futex_owner_execs, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
-               CLD_STOPPED, CLD_CONTINUED,
+               CLD_TRAPPED, CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
                TRAP_BRKPT, TRAP_TRACE};
 
@@ -619,6 +622,7 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
 /// `quiet`: the report is deferred (`notice_deferred`), its release wakes the waiters.
 fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tgid: Pid, pgid: Pid,
             is_process: bool, consumed: bool, quiet: bool) {
+    ptrace::on_death(rq, pid, pgid, status, parent_tgid);
     let acct = exit_acct(rq, pid, is_process);
     let (exit_signal, parent_exec_id, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0, 0), |t| (t.exit_signal, t.parent_exec_id, t.sid, t.start_ns));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
@@ -2206,6 +2210,7 @@ pub fn proc_stat_of(pid: Pid) -> Option<(Pid, Pid, Pid, u8)> {
     let leader_stopped = leader.map(|l| l.stop_signal != 0).unwrap_or(false);
     let letter = match t.eff_state() {
         TaskState::Zombie  => b'Z',
+        _ if ptrace::trapped(t) => b't',
         TaskState::Stopped => b'T',
         _ if leader_stopped => b'T',
         TaskState::Blocked => b'S',
@@ -2902,6 +2907,8 @@ fn begin_fatal(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, directed: bool
     let Some(tgid) = rq.find_pid(pid).filter(|t| !t.kthread).map(|t| t.tgid) else { return false };
     let Some(l) = rq.find_pid(tgid) else { return false };
     if tgid == 1 || l.group_dying != 0 { return false; }
+    // Its tracer sees any other signal first.
+    if !kill && ptrace::enabled() && rq.thread_slots(tgid).any(|i| rq.get(i).map_or(false, |t| t.tgid == tgid && ptrace::linked(t))) { return false; }
     if !kill && (signal::SIG_COREDUMP & bit != 0 || l.signal_actions[(signo - 1) as usize].handler != 0 || pidns::is_ns_init(l)) {
         return false;
     }
@@ -3219,9 +3226,13 @@ fn on_signal_generated(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32)
                 if t.tgid != tgid { continue; }
                 // The cgroup freezer outlives SIGCONT; only SIGKILL breaks it.
                 if t.frozen && signo == signal::SIGCONT { continue; }
+                if signo == signal::SIGKILL { ptrace::kill_stop(t); }
                 t.stop_pending = false;
                 t.frozen = false;
-                if signo == signal::SIGCONT { t.signal_pending &= !signal::SIGDFL_STOP; }
+                if signo == signal::SIGCONT {
+                    t.signal_pending &= !signal::SIGDFL_STOP;
+                    if ptrace::on_sigcont(t, &mut made_ready) { continue; }
+                }
                 if t.state == TaskState::Stopped {
                     t.set_state(TaskState::Ready);
                     signal::clear_block_fields(t);
@@ -3294,9 +3305,11 @@ pub fn thaw_group(tgid: Pid) {
         if let Some(t) = rq.get_mut(i) {
             if t.tgid != tgid || !t.frozen { continue; }
             t.frozen = false;
-            if job_stopped { continue; }
-            t.stop_pending = false;
-            if t.state == TaskState::Stopped {
+            // A traced thread takes the group's stop at its return to user mode, not here.
+            let traced = ptrace::linked(t);
+            if job_stopped && !traced { continue; }
+            if !job_stopped { t.stop_pending = false; }
+            if t.state == TaskState::Stopped && !ptrace::trapped(t) {
                 t.set_state(TaskState::Ready);
                 signal::clear_block_fields(t);
             }
@@ -3529,7 +3542,8 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                 // discarded on the next return to user space, as before;
                 // sigwait / signalfd consumers mask it and are woken by
                 // the signal key instead.
-                let discarded = group_discards(rq, tgid, signo);
+                let discarded = group_discards(rq, tgid, signo)
+                    && !chosen.and_then(|i| rq.get(i)).map_or(false, ptrace::linked);
                 if let Some(slot) = chosen.filter(|_| !discarded) {
                     if let Some(t) = rq.get_mut(slot) {
                         if t.state == TaskState::Blocked {
@@ -4449,6 +4463,8 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
             t.suid = t.euid;
             t.exec_id = EXEC_IDS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             caps::on_exec(t, euid.is_some() || egid.is_some());
+            // The credentials are decided: a tracer is judged by them from here on.
+            t.exec_guard = false;
             t.sgid = t.egid;
             t.fsuid = t.euid;
             t.fsgid = t.egid;
@@ -4958,6 +4974,10 @@ pub mod poll_class {
     pub const SYSVIPC: u32 = 34;
     /// The killer of a thread group, indexed by its tgid: a member has left its system call (`killunwind`).
     pub const GROUP_EXIT: u32 = 35;
+    /// A seccomp listener descriptor, indexed by the listener's id.
+    pub const SECCOMP: u32 = 36;
+    /// A thread that waits for a listener's answer, or for a descriptor it passes to one, indexed by its tid.
+    pub const SECCOMP_THREAD: u32 = 37;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -6849,6 +6869,9 @@ pub enum WaitTry {
     /// The third field is the child's totals as the wait collected them
     /// (wait4's `rusage`; zero for a non-consuming peek).
     Reaped(Pid, ExitStatus, ChildAcct),
+    /// A thread the caller's process traces has stopped for it: (tid, code), the
+    /// code being bits 8 and up of the wait status. Reported whatever the flags.
+    Trapped(Pid, u32),
     /// A matching child is stopped by job control: (pid, stop signal). Only
     /// reported when [`WaitWhat::stopped`] is set; consumed once per stop.
     Stopped(Pid, u32),
@@ -6962,13 +6985,15 @@ fn wait_scan_inner(rq: &mut RunQueue, sel: WaitSel, caller_tgid: Pid, consume: b
         }
     };
 
+    let (tracee, mut found_live) = ptrace::wait_scan(rq, caller_tgid, matches, what.exited, consume);
+    if let Some(r) = tracee { return r; }
+
     // Both phases run under one RUN_QUEUE hold, taking EXIT_LOG inside it —
     // the same lock order as the scheduler's zombie reap (which logs the
     // exit and removes the slot under RUN_QUEUE). Scanning the two under
     // separate lock acquisitions had a TOCTOU: a child reaped between the
     // exit-log read and the queue read appeared in neither, and a blocking
     // wait4 spuriously returned ECHILD for a child that just exited.
-    let mut found_live = false;
     // Phase 1: already-recycled children in the exit log. First, because it
     // is where nearly every exit is by the time the parent looks, and it costs
     // the exited children only, not the running ones. A wait without WEXITED
@@ -7063,7 +7088,10 @@ fn wait_scan_inner(rq: &mut RunQueue, sel: WaitSel, caller_tgid: Pid, consume: b
         if unsettled {
             // Job-control reports live on the leader: a stop not yet handed
             // to a waiter, or a resume not yet collected with WCONTINUED.
-            if what.stopped && stop_sig != 0 && !stop_reported && stopped.is_none() {
+            // Whoever traces its child hears of the stops of its threads instead.
+            if what.stopped && stop_sig != 0 && !stop_reported && stopped.is_none()
+                && !rq.get(i).map_or(false, |t| ptrace::traced_by(rq, t, caller_tgid))
+            {
                 stopped = Some((i, pid, stop_sig as u32));
             }
             if what.continued && cont_pending && continued.is_none() {
@@ -10062,6 +10090,9 @@ fn scheduler_run_loop() -> ! {
             }
             drop(q);
             slot::SB_SLOW.fetch_add(1, Ordering::Relaxed);
+            // A single-stepping thread asks for this path: the next one on this CPU must not step.
+            #[cfg(target_arch = "aarch64")]
+            ptrace::step_unload();
 
             // Slow switch-back, under TASKS: resolve the task's final state
             // (deferred stop, group kill, exit), release the run guard and
@@ -10088,6 +10119,8 @@ fn scheduler_run_loop() -> ! {
             let zombie = {
                 let mut rq = RUN_QUEUE.lock();
                 let mut runnable = false;
+                let teardown = rq.get(idx).filter(|t| t.stop_pending && ptrace::linked(t))
+                    .and_then(|t| rq.find_pid(t.tgid)).map_or(false, |l| l.group_exit_owner != 0 && l.group_exit_owner != pid);
                 let zinfo = match rq.get_mut(idx) {
                     Some(t) if t.pid == pid => {
                         // A sibling took SIGSTOP while this thread was on
@@ -10102,8 +10135,11 @@ fn scheduler_run_loop() -> ! {
                         // until SIGCONT. The flag stays set; the stop happens
                         // at a later switch-out or at the signal check on the
                         // way back to user space.
+                        // Nor a traced one, which stops on its way back to user
+                        // mode, unless it is frozen or an execve asks for it.
                         let pinned = ksync::pinned(t);
                         if t.stop_pending && !pinned
+                            && (t.frozen || teardown || !ptrace::linked(t))
                             && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                         {
                             t.set_state(TaskState::Stopped);
@@ -10778,6 +10814,7 @@ fn wake_group(tgid: Pid, who: Wake) {
                     seen += 1;
                 }
                 // A stop or a freeze does not hold a dying thread (Linux: SIGKILL wakes both).
+                ptrace::kill_stop(t);
                 t.stop_pending = false;
                 t.frozen = false;
                 match t.state {
@@ -11075,6 +11112,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     };
     if had_vfork { rq.unblock_port(VFORK_WAIT_CHANNEL); }
 
+    ptrace::before_takeover(&mut rq, pid, tgid);
     // Copy out what the caller inherits, then exchange the pids.
     let (ppid, pgid, sid, creds, actions, shared_pending, pending, info, stop, reply_port, wait_reported) = {
         let l = rq.get(lidx).unwrap();
@@ -11086,6 +11124,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     };
     let rlimits = rq.get(lidx).unwrap().rlimits; // per process: lives on the leader
     let start_ns = rq.get(lidx).unwrap().start_ns; // so does the start time: it is the same process (Linux de_thread)
+    let ptracer = rq.get(lidx).unwrap().ptracer;
     // The old leader never runs its own exit: the caller walks its robust
     // list (owner TID `tgid`) before the address space is replaced.
     robust::stash(tgid, tgid, core::mem::take(&mut rq.get_mut(lidx).unwrap().robust_list));
@@ -11108,6 +11147,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
         let me = rq.get_mut(me_idx).unwrap();
         me.rlimits = rlimits;
         me.start_ns = start_ns;
+        me.ptracer = ptracer;
         me.pid  = tgid;
         me.ppid = ppid; me.pgid = pgid; me.sid = sid;
         // The thread's exit_signal was 0: as the leader it reports with
@@ -11244,6 +11284,7 @@ pub fn exit(code: i32) -> ! {
             signal::park_for_group_exit();
         }
         if let Some(t) = rq.find_pid_mut(pid) { t.exiting = true; }
+        ptrace::on_exit(&mut rq, pid);
         let mut last = true;
         for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) {
@@ -11280,6 +11321,8 @@ pub fn exit(code: i32) -> ! {
     // holds: mark them FUTEX_OWNER_DIED and wake a waiter, before the
     // clear_child_tid wake, as Linux's mm_release does.
     robust::release_current();
+    seccomp::release_current();
+    landlock::release_current();
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();
@@ -11973,6 +12016,7 @@ pub fn replace_address_space(
         // A non-canonical ELF entry would #GP the iretq in ring 0.
         #[cfg(target_arch = "x86_64")]
         if entry as u64 >= (1u64 << 47) { exit_group_signal(11); }
+        if ptrace::current_traced() { ptrace::exec_return(entry, user_sp); }
         arch_execve_return(entry, user_sp);
     }
 }
@@ -12042,13 +12086,16 @@ pub static FOREIGN_TASK_COPIES: AtomicU64 = AtomicU64::new(0);
 /// when `pid` has none, `Some(Err(()))` when it is the caller's own (use
 /// `uaccess`), `Some(Ok(r))` otherwise.
 fn with_foreign_task_as<R>(pid: Pid, f: impl FnOnce(&mut mm::vmm::AddressSpace) -> R) -> Option<Result<R, ()>> {
-    let a = task_as(pid)?;
+    let w = alloc::sync::Arc::downgrade(&task_as(pid)?);
+    with_foreign_as(&w, pid, f)
+}
+
+/// [`with_foreign_task_as`] on the address space `w`, found before; `pid` is for the log.
+fn with_foreign_as<R>(w: &alloc::sync::Weak<mm::vmm::AddressSpace>, pid: Pid, f: impl FnOnce(&mut mm::vmm::AddressSpace) -> R) -> Option<Result<R, ()>> {
     let cur = CURRENT_AS[unsafe { cpu_id() }].load(Ordering::Acquire);
-    if core::ptr::eq(cur, alloc::sync::Arc::as_ptr(&a)) { return Some(Err(())); }
+    if core::ptr::eq(cur, w.as_ptr()) { return Some(Err(())); }
     FOREIGN_TASK_COPIES.fetch_add(1, Ordering::Relaxed);
-    let w = alloc::sync::Arc::downgrade(&a);
-    drop(a);
-    let a = acquire_foreign_as(&w, pid)?;
+    let a = acquire_foreign_as(w, pid)?;
     lockwatch::note_hold(lockwatch::L_AS_BUSY, true);
     // Exclusive under `busy`, as `lock_leader_address_space` hands it out.
     let p = alloc::sync::Arc::as_ptr(&a) as *mut mm::vmm::AddressSpace;
@@ -12122,6 +12169,119 @@ pub fn copy_from_task(pid: Pid, src: usize, dst: &mut [u8]) -> bool {
         None => false,
         Some(Ok(ok)) => ok,
         Some(Err(())) => unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 },
+    }
+}
+
+/// A stopped task's memory, for its debugger: a page that is not there yet is brought in as the task's own access would
+/// (sleeps). Others may share the memory and run: every step looks at the mapping again.
+pub(crate) struct TraceeMem { space: alloc::sync::Weak<mm::vmm::AddressSpace>, pid: Pid }
+
+enum MemStep { Done(bool), Again, Plan(mm::vmm::FaultPlan) }
+
+impl MemStep {
+    /// Under the address space's `busy`: the file of a plan that is carried out without it stays open meanwhile.
+    fn plan(p: mm::vmm::FaultPlan) -> MemStep {
+        use mm::vmm::{Fault, FaultPlan};
+        match &p {
+            FaultPlan::Done(Fault::Handled) => return MemStep::Again,
+            FaultPlan::Done(_) => return MemStep::Done(false),
+            FaultPlan::Read(f) => mm::vmm::file_retain(f.cap),
+            FaultPlan::Mkwrite(f) => mm::vmm::file_retain(f.cap),
+            FaultPlan::Vmo(_) => {}
+        }
+        MemStep::Plan(p)
+    }
+}
+
+impl TraceeMem {
+    /// The memory `t` runs in. Under RUN_QUEUE, in the hold that decided that the caller may have it: an execve that comes
+    /// later gives the task other memory, not the caller.
+    pub(crate) fn of(rq: &RunQueue, t: &Task) -> Option<TraceeMem> {
+        let a = t.address_space.as_ref().or_else(|| rq.find_pid(t.tgid)?.address_space.as_ref())?;
+        Some(TraceeMem { space: alloc::sync::Arc::downgrade(a), pid: t.pid })
+    }
+
+    /// Bytes within one page.
+    pub(crate) fn read(&self, src: usize, dst: &mut [u8]) -> bool {
+        if dst.is_empty() { return true; }
+        let n = dst.len();
+        self.each(src, |a| {
+            if !foreign_range_ok(a, src, n, false) { return MemStep::Done(false); }
+            // A mapped device is not for reading by others (Linux: no access to VM_IO and VM_PFNMAP).
+            if let Some(p) = a.virt_to_phys(src) {
+                return MemStep::Done(mm::buddy::is_ram(p, n) && a.read_user_buf(src, dst));
+            }
+            MemStep::plan(a.plan_user_page_fault(src, false))
+        }).unwrap_or_else(|()| unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 })
+    }
+
+    /// Bytes within one page, also into code (see `debug_store`).
+    pub(crate) fn write(&self, dst: usize, src: &[u8]) -> bool {
+        if src.is_empty() { return true; }
+        self.each(dst, |a| {
+            if !uaccess::user_range_ok(dst, src.len()) || dst == 0 { return MemStep::Done(false); }
+            match a.debug_store(dst, src) {
+                mm::vmm::DebugStore::Done => MemStep::Done(true),
+                mm::vmm::DebugStore::Refused => MemStep::Done(false),
+                mm::vmm::DebugStore::Fault(p) => MemStep::plan(p),
+            }
+        }).unwrap_or_else(|()| unsafe { uaccess::copy_to_user(dst, src.as_ptr(), src.len()) == 0 })
+    }
+
+    /// `step` until it is done, each time after bringing in the page it asked for. Err: the task runs in the caller's own
+    /// memory (its vfork child).
+    fn each(&self, va: usize, mut step: impl FnMut(&mut mm::vmm::AddressSpace) -> MemStep) -> Result<bool, ()> {
+        // Each round ends the access or brings the page in; it can be taken away again only so often.
+        for _ in 0..16 {
+            match with_foreign_as(&self.space, self.pid, &mut step) {
+                None => return Ok(false),
+                Some(Err(())) => return Err(()),
+                Some(Ok(MemStep::Done(ok))) => return Ok(ok),
+                Some(Ok(MemStep::Again)) => {}
+                Some(Ok(MemStep::Plan(p))) => if !self.bring_in(va, p) { return Ok(false); },
+            }
+        }
+        Ok(false)
+    }
+
+    fn bring_in(&self, va: usize, plan: mm::vmm::FaultPlan) -> bool {
+        use mm::vmm::{Fault, FaultPlan};
+        match plan {
+            FaultPlan::Done(f) => f == Fault::Handled,
+            FaultPlan::Read(mut p) => {
+                let cap = p.cap;
+                // A shared mapping of a memory-backed file gets its pages into the cache, not a copy of them.
+                let filled = mm::vmm::file_fill(&p);
+                let ok = if filled.is_some() { Some(alloc::vec::Vec::new()) } else { p.bounce() }.map_or(false, |mut b| {
+                    let got = match filled {
+                        Some(n) => n,
+                        None if p.len == 0 => 0,
+                        None => mm::vmm::file_read(p.cap, p.pos, b.as_mut_ptr(), p.len),
+                    };
+                    matches!(with_foreign_as(&self.space, self.pid, |a| a.install_file_fault(&p, &b, got)), Some(Ok(Fault::Handled)))
+                });
+                mm::vmm::file_release(cap);
+                ok
+            }
+            FaultPlan::Mkwrite(p) => {
+                let ok = mm::vmm::file_mkwrite_sleep(p.cap, p.pgoff)
+                    && matches!(with_foreign_as(&self.space, self.pid, |a| a.finish_mkwrite(va, &p)), Some(Ok(Fault::Handled)));
+                mm::vmm::file_release(p.cap);
+                ok
+            }
+            FaultPlan::Vmo(mut p) => {
+                let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
+                // Only the page itself: nobody runs through the ones around it.
+                p.win_va = p.page_va;
+                p.win_n = 1;
+                let (k, _) = mm::vmm::vmo_pages(p.vmo, p.off, &mut frames[..1]);
+                let frames = &frames[..k];
+                match with_foreign_as(&self.space, self.pid, |a| a.install_vmo_fault(&p, frames)) {
+                    Some(Ok(f)) => f == Fault::Handled,
+                    _ => { for &f in frames { mm::pageref::unref_or_free(f, 0); } false }
+                }
+            }
+        }
     }
 }
 

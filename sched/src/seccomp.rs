@@ -14,7 +14,8 @@
 //! (`check_filter`, `run_stack`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use crate::seccomp_notify::{Answer, Listener};
 
 /// Interrupt windows opened from inside filter evaluation (test probe, shown
 /// in /proc/<pid>/status as `Seccomp_irq_windows`).
@@ -40,23 +41,27 @@ pub struct FilterNode {
     pub depth: u32,
     /// SECCOMP_FILTER_FLAG_LOG.
     pub log: bool,
+    /// Who answers this filter's `SECCOMP_RET_USER_NOTIF`; one per chain.
+    pub listener: Option<Arc<Listener>>,
 }
 
 impl FilterNode {
     /// New node on top of `prev`; `None` if the per-path budget is exceeded.
-    pub fn push(prog: Program, prev: Option<Arc<FilterNode>>, log: bool)
+    pub fn push(prog: Program, prev: Option<Arc<FilterNode>>, log: bool, listener: Option<Arc<Listener>>)
         -> Option<Arc<FilterNode>>
     {
         let (pi, d) = prev.as_ref().map(|p| (p.path_insns, p.depth)).unwrap_or((0, 0));
         let path_insns = pi.checked_add(prog.len() as u32 + 4)?;
         if path_insns > MAX_INSNS_PER_PATH { return None; }
-        Some(Arc::new(FilterNode { prog, prev, path_insns, depth: d + 1, log }))
+        if let Some(l) = &listener { l.attach(); }
+        Some(Arc::new(FilterNode { prog, prev, path_insns, depth: d + 1, log, listener }))
     }
 }
 
 /// A chain can have thousands of nodes: they go in a loop, not each from within the drop of the one before it.
 impl Drop for FilterNode {
     fn drop(&mut self) {
+        if let Some(l) = &self.listener { l.detach(); }
         let mut next = self.prev.take();
         while let Some(mut n) = next.and_then(Arc::into_inner) { next = n.prev.take(); }
     }
@@ -69,14 +74,21 @@ fn strict_ptr() -> *mut FilterNode { &STRICT_SENTINEL as *const u8 as *mut Filte
 /// `Arc::into_raw` of the newest node (the slot owns one strong count).
 pub struct SeccompSlot {
     head: AtomicPtr<FilterNode>,
+    /// `ptrace::{TRACED, SYSCALLS, STEP}`: beside the filter head, so that the system call path looks at one cache line for both.
+    trace: AtomicU32,
 }
 
 impl SeccompSlot {
-    pub const fn new() -> Self { Self { head: AtomicPtr::new(core::ptr::null_mut()) } }
+    pub const fn new() -> Self { Self { head: AtomicPtr::new(core::ptr::null_mut()), trace: AtomicU32::new(0) } }
 
-    /// Lock-free fast-path test: any seccomp state at all?
+    /// Lock-free fast-path test: any seccomp state at all, or a tracer?
     #[inline]
-    pub fn active(&self) -> bool { !self.head.load(Ordering::Acquire).is_null() }
+    pub fn active(&self) -> bool { !self.head.load(Ordering::Acquire).is_null() || self.trace() != 0 }
+
+    #[inline]
+    pub fn trace(&self) -> u32 { self.trace.load(Ordering::Acquire) }
+    /// Under RUN_QUEUE.
+    pub(crate) fn set_trace(&self, bits: u32) { self.trace.store(bits, Ordering::Release); }
 
     pub fn mode(&self) -> u32 {
         let p = self.head.load(Ordering::Acquire);
@@ -124,6 +136,15 @@ impl SeccompSlot {
         Self::release(old);
     }
 
+    /// Take the filters out (caller holds RUN_QUEUE; the owning thread never returns to user space). The caller drops them
+    /// after the lock.
+    fn take(&self) -> Option<Arc<FilterNode>> {
+        let p = self.head.load(Ordering::Acquire);
+        if p.is_null() || p == strict_ptr() { return None; }
+        self.head.store(core::ptr::null_mut(), Ordering::Release);
+        Some(unsafe { Arc::from_raw(p) })
+    }
+
     fn release(p: *mut FilterNode) {
         if !p.is_null() && p != strict_ptr() {
             unsafe { drop(Arc::from_raw(p as *const FilterNode)); }
@@ -156,6 +177,18 @@ impl SeccompSlot {
         });
         Some(seccomp_bpf::run_stack_ticked(chain, d, &mut || { IRQ_WINDOWS.fetch_add(1, Ordering::Relaxed); crate::irq_window() }))
     }
+
+    /// The listener of the filter whose `SECCOMP_RET_USER_NOTIF` won: the newest that says so. Owning thread only.
+    fn listener(&self, d: &SeccompData) -> Option<Arc<Listener>> {
+        let mut it = self.head();
+        while let Some(c) = it {
+            crate::irq_window();
+            let ret = seccomp_bpf::run_ticked(&c.prog, d, &mut || crate::irq_window());
+            if ret & SECCOMP_RET_ACTION_FULL == SECCOMP_RET_USER_NOTIF { return c.listener.clone(); }
+            it = c.prev.as_deref();
+        }
+        None
+    }
 }
 
 // ── Install + syscall hook (lane sechook, S3) ──────────────────────────────
@@ -174,13 +207,17 @@ pub const AUDIT_ARCH_NATIVE: u32 = 0xc000_00b7;
 pub const FLAG_TSYNC: u32 = 1;
 pub const FLAG_LOG: u32 = 2;
 pub const FLAG_SPEC_ALLOW: u32 = 4;
+pub const FLAG_NEW_LISTENER: u32 = 8;
 pub const FLAG_TSYNC_ESRCH: u32 = 16;
+pub const FLAG_WAIT_KILLABLE_RECV: u32 = 32;
 const ESRCH: isize = 3;
 
 const SIGKILL: u32 = 9;
 const SIGSYS: u32 = 31;
+const EINTR: isize = 4;
 const EACCES: isize = 13;
 const EFAULT: isize = 14;
+const EBUSY: isize = 16;
 const EINVAL: isize = 22;
 const ENOSYS: isize = 38;
 
@@ -203,12 +240,20 @@ pub fn set_mode_strict() -> isize {
     }
 }
 
+/// Known flags in a combination Linux takes.
+pub fn filter_flags_ok(flags: u32) -> bool {
+    let has = |f: u32| flags & f != 0;
+    flags & !(FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_NEW_LISTENER | FLAG_TSYNC_ESRCH | FLAG_WAIT_KILLABLE_RECV) == 0
+        // ESRCH only makes sense with TSYNC. Both a tid and a descriptor as the result: TSYNC must say ESRCH instead.
+        && (!has(FLAG_TSYNC_ESRCH) || has(FLAG_TSYNC))
+        && (!(has(FLAG_TSYNC) && has(FLAG_NEW_LISTENER)) || has(FLAG_TSYNC_ESRCH))
+        && (!has(FLAG_WAIT_KILLABLE_RECV) || has(FLAG_NEW_LISTENER))
+}
+
 /// seccomp(SECCOMP_SET_MODE_FILTER, flags, fprog) / prctl(PR_SET_SECCOMP, 2,
-/// fprog) with `flags = 0`. `fprog` is a user `struct sock_fprog`.
-pub fn set_mode_filter(flags: u32, fprog: usize) -> isize {
-    if flags & !(FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH) != 0 { return -EINVAL; }
-    // ESRCH only makes sense with TSYNC (Linux).
-    if flags & FLAG_TSYNC_ESRCH != 0 && flags & FLAG_TSYNC == 0 { return -EINVAL; }
+/// fprog) with `flags = 0`. `fprog` is a user `struct sock_fprog`. `listener`: the one made for `FLAG_NEW_LISTENER`.
+pub fn set_mode_filter(flags: u32, fprog: usize, listener: Option<Arc<Listener>>) -> isize {
+    if !filter_flags_ok(flags) || (flags & FLAG_NEW_LISTENER != 0) != listener.is_some() { return -EINVAL; }
     let mut hdr = [0u8; 16]; // { u16 len; pad; u64 filter }
     if unsafe { crate::uaccess::copy_from_user(hdr.as_mut_ptr(), fprog, 16) } != 0 { return -EFAULT; }
     let len = u16::from_ne_bytes([hdr[0], hdr[1]]) as usize;
@@ -228,7 +273,14 @@ pub fn set_mode_filter(flags: u32, fprog: usize) -> isize {
     let tgid = t.tgid;
     let nnp = t.no_new_privs;
     let old_head: *const FilterNode = t.seccomp.head().map_or(core::ptr::null(), |h| h as *const _);
-    let node = match FilterNode::push(prog, t.seccomp.head_arc(), flags & FLAG_LOG != 0) {
+    if listener.is_some() {
+        let mut n = t.seccomp.head();
+        while let Some(c) = n {
+            if c.listener.is_some() { return -EBUSY; }
+            n = c.prev.as_deref();
+        }
+    }
+    let node = match FilterNode::push(prog, t.seccomp.head_arc(), flags & FLAG_LOG != 0, listener) {
         Some(n) => n,
         None => return -12, // ENOMEM: path budget exceeded (Linux)
     };
@@ -272,7 +324,7 @@ pub fn set_mode_filter(flags: u32, fprog: usize) -> isize {
 pub fn action_avail(action: u32) -> isize {
     match action {
         SECCOMP_RET_KILL_PROCESS | SECCOMP_RET_KILL_THREAD | SECCOMP_RET_TRAP | SECCOMP_RET_ERRNO
-        | SECCOMP_RET_TRACE | SECCOMP_RET_LOG | SECCOMP_RET_ALLOW => 0,
+        | SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF | SECCOMP_RET_LOG | SECCOMP_RET_ALLOW => 0,
         _ => -95, // EOPNOTSUPP
     }
 }
@@ -309,8 +361,20 @@ fn on_syscall_slow(s: &SeccompSlot, nr: usize, args: [usize; 6], ip: u64) -> Opt
         SECCOMP_RET_ALLOW => None,
         SECCOMP_RET_LOG => { log_syscall(nr); None }
         SECCOMP_RET_ERRNO => Some(-(data.min(4095) as isize)),
-        // No tracer / no listener attached: Linux answers ENOSYS.
-        SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(-ENOSYS),
+        // No tracer attached: Linux answers ENOSYS.
+        SECCOMP_RET_TRACE => Some(-ENOSYS),
+        // Nor a listener.
+        SECCOMP_RET_USER_NOTIF => match s.listener(&d) {
+            None => Some(-ENOSYS),
+            Some(l) => match l.ask(&d) {
+                Answer::Run => None,
+                Answer::Return(r) => Some(r),
+                Answer::Interrupted => {
+                    if nr <= i32::MAX as usize { crate::signal::note_syscall_restart(nr, args[0], true); }
+                    Some(-EINTR)
+                }
+            },
+        },
         // The syscall is not executed. SIGSYS is forced with Linux's siginfo;
         // the frame return register holds Linux's "rolled back" value (x86:
         // the syscall number, which chromium's handler checks against REG_RAX;
@@ -335,6 +399,13 @@ fn on_syscall_slow(s: &SeccompSlot, nr: usize, args: [usize; 6], ip: u64) -> Opt
         }
         _ => { log_syscall(nr); crate::exit_group_signal(SIGSYS) } // KILL_PROCESS + unknown
     }
+}
+
+/// The calling thread ends: its filters go now, not with the last look at its remains (a listener learns of it).
+pub(crate) fn release_current() {
+    if crate::current_seccomp().is_none() { return; }
+    let old = { let rq = crate::RUN_QUEUE.lock(); rq.find_pid(crate::current_pid()).and_then(|t| t.seccomp.take()) };
+    drop(old);
 }
 
 fn log_syscall(nr: usize) {

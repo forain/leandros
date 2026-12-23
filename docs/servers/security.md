@@ -131,7 +131,7 @@ The project's broader list of desktop limitations lives in [../desktop/limitatio
 | Some rlimits only stored | `RLIMIT_CORE`, `MEMLOCK`, `MSGQUEUE`, `LOCKS` and `RSS` can be set and read but have no effect (there are no core dumps). |
 | No `passwd(1)` | Passwords are set when the image is built or by editing `/etc/shadow`. |
 | Keyboard ioctls | VT keymap writes need `CAP_SYS_TTY_CONFIG`; Linux also lets the VT's controlling user write them. |
-| No `ptrace` | `ENOSYS`, so there is no hole there. (The `ptrace` *access rule* guards `/proc/<pid>` and `pidfd_getfd`; see namespaces.md.) |
+| `ptrace` is off | Answers `ENOSYS` unless the machine is started with `yama.ptrace_scope=<0-3>`. With it the access rule is Linux's, asked at attach and again for every access to memory; see [../kernel/processes.md](../kernel/processes.md#ptrace). |
 
 ## Code and tests
 

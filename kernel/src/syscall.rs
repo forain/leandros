@@ -41,6 +41,8 @@ use vfs_server as vfs;
 mod coredump;
 #[path = "syncfile_ioctl.rs"]
 mod syncfile_ioctl;
+#[path = "landlock.rs"]
+mod landlock;
 #[path = "sysvipc.rs"]
 pub(crate) mod sysvipc;
 #[path = "v4l2/mod.rs"]
@@ -1071,6 +1073,7 @@ mod nr {
     pub const BPF:            usize = 280;
     pub const PRCTL:          usize = 167;
     pub const PERSONALITY:    usize = 92;
+    pub const PTRACE:         usize = 117;
     pub const MADVISE:        usize = 233;
     pub const MSYNC:          usize = 227;
     pub const MLOCK:          usize = 228;
@@ -1209,6 +1212,9 @@ mod nr {
     pub const STATMOUNT: usize = 457;
     pub const LISTMOUNT: usize = 458;
     pub const MOUNT_SETATTR: usize = 442;
+    pub const LANDLOCK_CREATE_RULESET: usize = 444;
+    pub const LANDLOCK_ADD_RULE: usize = 445;
+    pub const LANDLOCK_RESTRICT_SELF: usize = 446;
     pub const PIDFD_SEND_SIGNAL:   usize = 424;
     pub const PIDFD_GETFD:         usize = 438;
     pub const RT_SIGTIMEDWAIT:     usize = 137;
@@ -1359,6 +1365,7 @@ mod nr {
     pub const BPF:            usize = 321;
     pub const PRCTL:          usize = 157;
     pub const PERSONALITY:    usize = 135;
+    pub const PTRACE:         usize = 101;
     pub const MADVISE:        usize = 28;
     pub const MSYNC:          usize = 26;
     pub const MLOCK:          usize = 149;
@@ -1518,6 +1525,9 @@ mod nr {
     pub const STATMOUNT: usize = 457;
     pub const LISTMOUNT: usize = 458;
     pub const MOUNT_SETATTR: usize = 442;
+    pub const LANDLOCK_CREATE_RULESET: usize = 444;
+    pub const LANDLOCK_ADD_RULE: usize = 445;
+    pub const LANDLOCK_RESTRICT_SELF: usize = 446;
     pub const PIDFD_SEND_SIGNAL:   usize = 424;
     pub const PIDFD_GETFD:         usize = 438;
     pub const RT_SIGTIMEDWAIT:     usize = 128;
@@ -1593,17 +1603,26 @@ pub extern "C" fn syscall_dispatch(
     mm::paging::tlb_service_pending();
     sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
-    if sched::current_seccomp().is_some() {
+    let (mut number, mut a0) = (number, a0);
+    let mut traced = None;
+    if let Some(slot) = sched::current_seccomp() {
         let ip = if frame_ptr == 0 { 0 } else {
             let uf = unsafe { &*(frame_ptr as *const sched::context::UserFrame) };
             #[cfg(target_arch = "x86_64")] { uf.rip }
             #[cfg(target_arch = "aarch64")] { uf.elr_el1 }
         };
-        if let Some(r) = sched::seccomp::on_syscall(number, [a0, a1, a2, a3, a4, a5], ip) {
+        if slot.trace() != 0 {
+            let ret;
+            (number, a0, ret) = traced_dispatch(number, [a0, a1, a2, a3, a4, a5], ip, frame_ptr);
+            traced = Some(ret);
+        } else if let Some(r) = sched::seccomp::on_syscall(number, [a0, a1, a2, a3, a4, a5], ip) {
             return r;
         }
     }
-    let ret = dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    let ret = match traced {
+        None => dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr),
+        Some(r) => r,
+    };
     sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
@@ -1625,6 +1644,39 @@ pub extern "C" fn syscall_dispatch(
         return -4;
     }
     ret
+}
+
+/// The system call of a traced thread: it stops before seccomp has seen the call and again with the result, if its tracer asked
+/// for that. A thread that is killed in the first stop does not make the call; should it get back to user mode before it ends,
+/// it repeats it. The tracer may change number, arguments and result. Returns the number and first argument for a restart of
+/// the call (RT_SIGRETURN: it is not restarted) and the result.
+#[cold]
+#[inline(never)]
+fn traced_dispatch(mut number: usize, mut a: [usize; 6], mut ip: u64, frame_ptr: usize) -> (usize, usize, isize) {
+    use sched::ptrace::{self, Entry};
+    let first = a[0];
+    let mut skip = None;
+    if sched::current_seccomp().map_or(false, |s| s.trace() & ptrace::SYSCALLS != 0) {
+        match ptrace::syscall_enter(frame_ptr, number) {
+            Entry::Die => return (number, first, ERESTARTSYS),
+            Entry::Skip(ret) => skip = Some(ret),
+            Entry::Call(nr) => {
+                number = nr;
+                (a, ip) = ptrace::call_args(frame_ptr);
+            }
+        }
+    }
+    ptrace::step_pause(frame_ptr);
+    // Seccomp judges the call that is really made.
+    let ret = match skip.or_else(|| sched::seccomp::on_syscall(number, a, ip)) {
+        Some(r) => r,
+        None => {
+            if matches!(number, EXIT | EXIT_GROUP) { ptrace::exit_event(frame_ptr, (a[0] as u64 & 0xff) << 8); }
+            dispatch(number, a[0], a[1], a[2], a[3], a[4], a[5], frame_ptr)
+        }
+    };
+    let (ret, again) = ptrace::syscall_exit(frame_ptr, if number == RT_SIGRETURN { usize::MAX } else { number }, ret);
+    (if again { number } else { RT_SIGRETURN }, first, ret)
 }
 
 /// `sched.errtrace=<comm>`: one line per failing syscall of a matching task.
@@ -1666,7 +1718,7 @@ fn errtrace_log(number: usize, ret: isize, a0: usize, a1: usize, a2: usize) {
 /// used by blocking read/write/send/recv/wait4/waitid. Timed waits
 /// (nanosleep, poll, select, epoll_wait, sigsuspend, sigtimedwait) return a
 /// plain EINTR, as on Linux, whatever SA_RESTART says.
-const ERESTARTSYS: isize = -512;
+pub(crate) const ERESTARTSYS: isize = -512;
 /// Linux -ERESTARTNOHAND: restarted only when no handler runs (a stop and
 /// continue, or a signal another thread took); EINTR whenever a handler runs,
 /// SA_RESTART or not. Used by timed FUTEX_WAIT, which Linux answers with
@@ -2847,6 +2899,8 @@ fn dispatch_inner(
         #[cfg(not(target_arch = "aarch64"))]
         ACCESS      => sys_faccessat(AT_FDCWD, a0, a1, 0),
 
+        // What is mounted where is part of what a Landlock rule means.
+        MOUNT | UMOUNT2 | PIVOT_ROOT | MOVE_MOUNT if sched::landlock::confined() => -1,
         MOUNT       => mnt_event(sys_mount(a0, a1, a2, a3, a4)),
         UMOUNT2     => mnt_event(sys_umount2(a0, a1)),
         PIVOT_ROOT  => mnt_event(sys_pivot_root(a0, a1)),
@@ -2909,6 +2963,9 @@ fn dispatch_inner(
         ALARM        => sys_alarm(a0),
         GETRANDOM    => sys_getrandom(a0, a1, a2),
         SECCOMP      => sys_seccomp(a0, a1, a2),
+        LANDLOCK_CREATE_RULESET => landlock::sys_create_ruleset(a0, a1, a2),
+        LANDLOCK_ADD_RULE => landlock::sys_add_rule(a0, a1, a2, a3),
+        LANDLOCK_RESTRICT_SELF => landlock::sys_restrict_self(a0, a1),
         BPF          => crate::bpf::sys_bpf(a0, a1, a2),
         PRCTL        => sys_prctl(a0, a1, a2, a3, a4),
         MADVISE      => sys_madvise(a0, a1, a2),
@@ -3075,6 +3132,7 @@ fn dispatch_inner(
         // ── Misc ──────────────────────────────────────────────────────────────
         UNAME      => sys_uname(a0),
         PERSONALITY => sched::personality(a0 as u32) as isize,
+        PTRACE => sched::ptrace::sys_ptrace(a0, a1, a2, a3),
         PRLIMIT64  => sys_prlimit64(a0, a1, a2, a3),
         // Linux exit_group(2) kills every thread in the calling process, not
         // just the caller. `sched::exit_group` owns that sequence (single
@@ -4738,7 +4796,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
                 if rusage != 0 && write_rusage(rusage, &RusageVals::of_child(&acct)) != 0 { return -14; }
                 return pid as isize;
             }
-            sched::WaitTry::Stopped(pid, sig) => {
+            sched::WaitTry::Trapped(pid, sig) | sched::WaitTry::Stopped(pid, sig) => {
                 if !write_status(stopped_status(sig)) { return -14; }
                 return pid as isize;
             }
@@ -4869,6 +4927,9 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
                 // disagreement this file owned.
                 if !nowait { pidfd_reaped_wake(pid); }
                 return write_info(pid, status.si_code(), status.si_status());
+            }
+            sched::WaitTry::Trapped(pid, code) => {
+                return write_info(pid, sched::CLD_TRAPPED, code as i32);
             }
             sched::WaitTry::Stopped(pid, sig) => {
                 return write_info(pid, sched::CLD_STOPPED, sig as i32);
@@ -5255,6 +5316,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_NAME: usize = 15;
     const PR_GET_NAME: usize = 16;
     const PR_SET_DUMPABLE: usize = 4;
+    const PR_SET_PTRACER: usize = 0x59616d61; // "Yama"
     const PR_GET_DUMPABLE: usize = 3;
     const PR_GET_AUXV: usize = 0x4155_5856; // "AUXV"
     const PR_SET_MM: usize = 35;
@@ -5321,6 +5383,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         }
         // Linux accepts only SUID_DUMP_DISABLE (0) and SUID_DUMP_USER (1)
         // here. The flag gates the ptrace-attach check (pidfd_getfd).
+        PR_SET_PTRACER => sched::ptrace::set_ptracer(arg2),
         PR_SET_DUMPABLE => match arg2 { 0 | 1 => { sched::set_dumpable(arg2 == 1); 0 } _ => -22 },
         // The signal this process gets when the thread that created it
         // exits (sched::thread_children_on_exit / reparent_children).
@@ -5368,18 +5431,22 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         PR_GET_SECCOMP => sched::seccomp::current_mode() as isize,
         PR_SET_SECCOMP => match arg2 {
             1 if a3 == 0 => sched::seccomp::set_mode_strict(),
-            2 => sched::seccomp::set_mode_filter(0, a3),
+            2 => sched::seccomp::set_mode_filter(0, a3, None),
             _ => -22,
         },
         _ => abi_noop::prctl(option) as isize,
     }
 }
 
-/// seccomp(2): STRICT, FILTER (no TSYNC/NEW_LISTENER yet) and GET_ACTION_AVAIL.
+/// seccomp(2): STRICT, FILTER, GET_ACTION_AVAIL and GET_NOTIF_SIZES.
 fn sys_seccomp(op: usize, flags: usize, args: usize) -> isize {
     match op {
         0 => if flags == 0 && args == 0 { sched::seccomp::set_mode_strict() } else { -22 },
-        1 => sched::seccomp::set_mode_filter(flags as u32, args),
+        1 => crate::seccomp_fd::set_filter(flags as u32, args),
+        3 => {
+            if flags != 0 { return -22; }
+            if sched::uaccess::write_user(args, crate::seccomp_fd::SIZES) { 0 } else { -14 }
+        }
         2 => {
             if flags != 0 || !validate_user_buf(args, 4) { return -22; }
             let mut a = [0u8; 4];
@@ -7830,6 +7897,8 @@ fn open_elf_interp(kp: &KPath, path: &str, pid: u32, text: &ExecText) -> Result<
     if held_mount(&p, kp).0 { return Err(-13); }
     let perm = held_exec_perm(&mut p, pid);
     if perm != 0 { return Err(perm); }
+    let perm = landlock::exec(&p);
+    if perm != 0 { return Err(perm); }
     text.hold(&p)?;
     Ok(p)
 }
@@ -8369,7 +8438,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
                 match ExecProbe::open(cur, pid) {
                     Ok(p) => p,
-                    Err(0) => break, // no such file: the initrd is asked below
+                    // No such file: the initrd is asked below. (Landlock knows no path in there.)
+                    Err(0) => if sched::landlock::confined() { return -2 } else { break },
                     Err(e) => return e,
                 }
             }
@@ -8379,6 +8449,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         if noexec { return -13; } // EACCES
         // Script, binary or interpreter: not while somebody has it open for writing.
         let perm = held_exec_perm(&mut p, pid);
+        if perm != 0 { return perm; }
+        let perm = landlock::exec(&p);
         if perm != 0 { return perm; }
         if let Err(e) = text.hold(&p) { return e; }
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
@@ -8429,7 +8501,10 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // never the script itself. Applied past the point of no return below.
     nosuid |= !own && path_ignores_setid(&kpath);
     let mut exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
+    // From here to `exec_commit_ids` nobody attaches; a tracer that is there already may cost the program its set-ID bits.
+    let trace_guard = sched::ptrace::exec_begin();
     let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
+    if trace_guard.as_ref().map_or(false, |g| g.limited()) { (setid_uid0, setid_gid0) = (None, None); }
     if setid_uid0.is_some() || setid_gid0.is_some() {
         if let Some(p) = probe.as_mut() {
             // The path can be swapped between its check and the open. So a grant needs the held inode to pass the full
@@ -8530,6 +8605,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             // By the descriptor only if it still has that file.
             if own && Some(vfs::read_stat_id(p.st.as_ptr() as usize)) != exe_id { return -23; } // ENFILE
             let perm = held_exec_perm(&mut p, pid);
+            if perm != 0 { return perm; }
+            let perm = landlock::exec(&p);
             if perm != 0 { return perm; }
             let (noexec, held_nosuid) = held_mount(&p, &kpath);
             if noexec { return -13; }
@@ -11474,17 +11551,27 @@ fn sys_sched_setscheduler(pid: usize, policy: Option<usize>, param_ptr: usize) -
 /// `resolve_user_path` rejects.  Every user-facing entry point resolves first
 /// and then lands here.
 fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
-    let pid = current_pid();
+    vfs_open_finish(&vfs_open_start(path_ptr, flags, mode), path_ptr, flags)
+}
+
+/// The open itself; [`vfs_open_finish`] makes the result of the call out of the answer.
+#[inline]
+fn vfs_open_start(path_ptr: usize, flags: usize, mode: usize) -> Message {
     let msg = make_vfs_msg(vfs::VFS_OPEN, &[path_ptr as u64, flags as u64,
                                             pack_create_mode(mode)]);
-    let reply = vfs::handle(&msg, pid);
-    let fd = vfs_reply_val(&reply);
+    vfs::handle(&msg, current_pid())
+}
+
+#[inline]
+fn vfs_open_finish(reply: &Message, path_ptr: usize, flags: usize) -> isize {
+    let pid = current_pid();
+    let fd = vfs_reply_val(reply);
     // A blocking FIFO open (O_RDONLY with no writer yet, O_WRONLY with no reader yet) has registered its
     // end and says so in its reply; the open completes only once the other end shows up. The wait parks
     // on the ring's poll key (no spinning). A signal aborts it: the registered end is closed again and
     // ERESTARTSYS lets SA_RESTART re-run the open (stop signals are not turned into EINTR).
     if fd >= 0 {
-        if let Some(w) = vfs::fifo_wait_decode(&reply) {
+        if let Some(w) = vfs::fifo_wait_decode(reply) {
             while !vfs::fifo_wait_ready(w) {
                 if interrupted() {
                     vfs::fifo_wait_abort(w);
@@ -11675,7 +11762,8 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     // With O_PATH every flag but these is ignored (Linux build_open_flags): nothing is created or truncated.
     const O_PATH: usize = 0o10000000;
     if uflags & O_PATH != 0 { uflags &= O_PATH | 0o200000 /* O_DIRECTORY */ | 0o400000 /* O_NOFOLLOW */ | 0o2000000 /* O_CLOEXEC */; }
-    if vfs::op::open_flags_ok(uflags as u32) {
+    let confined = uflags & O_PATH == 0 && sched::landlock::confined();
+    if !confined && vfs::op::open_flags_ok(uflags as u32) {
         if let Some(r) = open_fast(dirfd, path_ptr, uflags) {
             if fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
             return r;
@@ -11685,6 +11773,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     if uflags & OPEN_O_CREAT != 0 {
         if let Some(e) = creat_slash_check(dirfd, path_ptr) { return e; }
     }
+    if confined { return landlock::open(dirfd, path_ptr, uflags, mode, 0); }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let flags = uflags;
     let path = if flags & OPEN_O_NOFOLLOW == 0 {
@@ -11964,6 +12053,8 @@ const RESOLVE_NO_SYMLINKS:   u64 = 0x04;
 const RESOLVE_BENEATH:       u64 = 0x08;
 const RESOLVE_IN_ROOT:       u64 = 0x10;
 const RESOLVE_CACHED:        u64 = 0x20;
+/// Not openat2's: a final `/proc/self/fd/N` or `/proc/<pid>/ns/<name>` that would be followed is the result itself.
+const RESOLVE_KEEP_FD:       u64 = 1 << 32;
 
 /// openat2(dirfd, path, how, size) — `struct open_how { u64 flags; u64 mode;
 /// u64 resolve; }`, size-versioned like every extensible-struct syscall.
@@ -12032,6 +12123,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
         if let Some(e) = creat_slash_check(dirfd, path_ptr) { return e; }
     }
     let resolve = resolve & !RESOLVE_CACHED;
+    if flags & O_PATH == 0 && sched::landlock::confined() { return landlock::open(dirfd, path_ptr, flags, mode as usize, resolve); }
     if resolve == 0 {
         let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
         let path = if flags & O_NOFOLLOW == 0 {
@@ -12061,7 +12153,10 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
 /// lstat a namespace path: `Ok(st_mode, st_dev)` or the errno. Synthetic
 /// trees that only answer stat (parts of /proc) are stat'ed instead: they
 /// hold no symlinks a walk could follow.
-fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
+fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> { ns_lstat_id(ns).map(|(mode, dev, _)| (mode, dev)) }
+
+/// [`ns_lstat`] with st_ino: (st_mode, st_dev, st_ino).
+fn ns_lstat_id(ns: &[u8]) -> Result<(u32, u64, u64), isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
     let mut st = [0u8; STAT_SIZE];
     let m = make_vfs_msg(vfs::VFS_LSTAT, &[kp.ptr() as u64, st.as_mut_ptr() as u64]);
@@ -12074,11 +12169,11 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
     // The /proc/<pid> directories are generated on demand and not every one
     // answers stat; they are directories all the same.
     if r < 0 && in_proc {
-        return Ok((0o040555, 0));
+        return Ok((0o040555, 0, 0));
     }
     if r < 0 { return Err(r); }
-    let dev = u64::from_ne_bytes(st[0..8].try_into().unwrap());
-    Ok((vfs::read_stat_mode(st.as_ptr() as usize), dev))
+    let (dev, ino, mode, _, _) = stat_ident(&st);
+    Ok((mode, dev, ino))
 }
 
 /// The body of symlink `ns` (namespace path). `follow`: to follow it, which is ELOOP when its mount is nosymfollow.
@@ -12196,6 +12291,10 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
         if is_magic_link(&next) && (is_last && !follow_final) == false {
             if resolve & RESOLVE_NO_MAGICLINKS != 0 { return Err(-40); }
             if scoped { return Err(-18); }
+            if resolve & RESOLVE_KEEP_FD != 0 && is_last {
+                let b = backing_of(&next).unwrap_or_else(|| next.clone());
+                if proc_ns_link(&b).is_some() || proc_own_fd(&b).map_or(false, |(_, below)| below.is_empty()) { cur = next; break; }
+            }
         }
         let (mode, dev) = match ns_lstat(&next) {
             Ok(x) => x,
@@ -12243,11 +12342,14 @@ fn close_sock_alias_target(pid: u32, sock: usize, maybe_held: bool) {
     let _ = net_server::handle(&msg, pid);
 }
 
-fn sys_close(fd: usize) -> isize { close_fd(fd, false) }
+pub(crate) fn sys_close(fd: usize) -> isize { close_fd(fd, false) }
 
 /// Close a descriptor that the kernel opened itself for the length of a call: the process keeps its POSIX locks on that
 /// file, which the program never opened here.
-fn close_opened(fd: usize) -> isize { close_fd(fd, true) }
+pub(crate) fn close_opened(fd: usize) -> isize { close_fd(fd, true) }
+
+/// Another file is about to get the number `fd`: the epoll registrations under it go, as in dup3.
+pub(crate) fn epoll_forget(fd: usize) { if !fd_private() { epoll_release_fd(current_pid(), ep_cur(), fd); } }
 
 fn close_fd(fd: usize, internal: bool) -> isize {
     let pid = current_pid();
@@ -13872,7 +13974,7 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
     if !ok { return -22; }
     if cmd == CMD_CREATE || cmd == CMD_RECONFIGURE {
         let phase = match vfs::fsctx::with(id, |c| c.phase) { Some(p) => p, None => return -9 };
-        return if cmd == CMD_CREATE { fsctx_create(id, phase) } else { fsctx_reconfigure(id, phase) };
+        return if cmd == CMD_CREATE { fsctx_create(id, phase) } else if sched::landlock::confined() { -1 } else { fsctx_reconfigure(id, phase) };
     }
     let key = match copy_user_str(key_ptr, 256) { Ok(k) => k, Err(e) => return e };
     let key = match core::str::from_utf8(&key) { Ok(k) => k, Err(_) => return -22 };
@@ -16133,7 +16235,7 @@ fn dup_handle(pid: u32, h: usize, cloexec: bool) -> isize {
 /// descriptor onto a child's stdio — exactly what posix_spawn's file actions do
 /// for every shell redirection — produced a redirection that execve then
 /// immediately closed.
-fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
+pub(crate) fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     let pid = current_pid();
     const O_CLOEXEC: usize = 0x8_0000;
     // newfd == u64::MAX: any free number, as sys_dup.
@@ -16146,7 +16248,7 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
         // epoll registrations of an ordinary file, keyed by the number, go
         // before that (Linux keys them by file, and the file that lands on
         // newfd was never registered).
-        let forget = || if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); };
+        let forget = || epoll_forget(newfd);
         let r = if oldfd != newfd && (is_sock_handle(old) || is_epoll_handle(old)) {
             // A socket or epoll fd onto `newfd`: a new handle on the same
             // object, installed there. (Firefox's child launch: dup2(ipc_socket,
@@ -16215,15 +16317,23 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
 }
 
 fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> isize {
-    let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
-    let pid = current_pid();
-    let msg = make_vfs_msg(vfs::VFS_MKDIR, &[path.ptr() as u64, pack_create_mode(mode)]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    with_new_name(dirfd, path_ptr, 0o040000, |path| {
+        let msg = make_vfs_msg(vfs::VFS_MKDIR, &[path.ptr() as u64, pack_create_mode(mode)]);
+        vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    })
+}
+
+/// `make` a file of type `ftype` (the S_IFMT bits) with the name that a path of the call says.
+fn with_new_name(dirfd: usize, path_ptr: usize, ftype: u32, make: impl Fn(&KPath) -> isize) -> isize {
+    if sched::landlock::confined() { return landlock::create(dirfd, path_ptr, ftype, make); }
+    match resolve_at_path_ex(dirfd, path_ptr, PathMode::Create) { Ok(p) => make(&p), Err(e) => e }
 }
 
 fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: usize, dev: usize) -> isize {
-    let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
+    with_new_name(dirfd, path_ptr, mode as u32 & 0o170000, |path| mknod_at(path, mode, dev))
+}
 
+fn mknod_at(path: &KPath, mode: usize, dev: usize) -> isize {
     // Linux `may_mknod`/`vfs_mknod`: regular files, FIFOs and sockets are open
     // to everyone; character and block devices need CAP_MKNOD in the initial
     // user namespace -- except the whiteout (char 0:0), which anyone may make
@@ -16260,9 +16370,10 @@ fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: usize, dev: usize) -> isize 
 /// name is cwd-resolved.
 fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> isize {
     let target = match read_user_cstr_kpath(target_ptr) { Ok(p) => p, Err(e) => return e };
-    let link   = match resolve_at_path_ex(newdirfd, linkpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
-    let msg = make_vfs_msg(vfs::VFS_SYMLINK, &[target.ptr() as u64, link.ptr() as u64]);
-    vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    with_new_name(newdirfd, linkpath_ptr, 0o120000, |link| {
+        let msg = make_vfs_msg(vfs::VFS_SYMLINK, &[target.ptr() as u64, link.ptr() as u64]);
+        vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    })
 }
 
 /// linkat(olddirfd, oldpath, newdirfd, newpath, flags) — create a hard link.
@@ -16292,6 +16403,7 @@ fn sys_linkat(
         },
         _ => None,
     };
+    if sched::landlock::confined() { return landlock::link(olddirfd, oldpath_ptr, by_fd, of.is_some(), newdirfd, newpath_ptr); }
     let new = |old: &KPath, src: u64, file: Option<&vfs::FileRef>| {
         let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
         let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64, src, bare as u64]);
@@ -16321,12 +16433,14 @@ fn sys_linkat(
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
     const AT_REMOVEDIR: usize = 0x200;
-    let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
-    if path.other_root { return -16; } // EBUSY
-    let pid = current_pid();
-    let tag = if flags & AT_REMOVEDIR != 0 { vfs::VFS_RMDIR } else { vfs::VFS_UNLINK };
-    let msg = make_vfs_msg(tag, &[path.ptr() as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    let rmdir = flags & AT_REMOVEDIR != 0;
+    let go = |path: &KPath| {
+        if path.other_root { return -16; } // EBUSY
+        let msg = make_vfs_msg(if rmdir { vfs::VFS_RMDIR } else { vfs::VFS_UNLINK }, &[path.ptr() as u64]);
+        vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    };
+    if sched::landlock::confined() { return landlock::remove(dirfd, path_ptr, rmdir, go); }
+    match resolve_at_path_ex(dirfd, path_ptr, PathMode::Last) { Ok(p) => go(&p), Err(e) => e }
 }
 
 fn sys_chdir(path_ptr: usize) -> isize {
@@ -18464,6 +18578,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         return vfs_reply_val(&vfs::handle(&msg, pid));
     }
 
+    if (cmd >> 8) & 0xff == crate::seccomp_fd::IOC_TYPE {
+        if let Some(l) = vfs::seccomp_of_fd(pid, fd) { return crate::seccomp_fd::ioctl(l, cmd as u32, arg); }
+    }
+
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
     if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0xc018_5879 | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
         let file = vfs::fd_ref(pid, fd);
@@ -19422,6 +19540,8 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
             if at.host.as_deref().map_or(false, |h| !h.ends_with(b" (deleted)")) { ua.host = Some(KPath::of_file(&at)?); return Ok(Some(ua)); }
         }
     }
+    // The bind of a confined thread: `net_addr_call` does the rest.
+    if !follow && sched::landlock::confined() { return Ok(Some(ua)); }
     // Mount-namespace tasks: links resolve in namespace space (bind names the
     // node itself, so its final component is not followed).
     ua.host = Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?);
@@ -19432,9 +19552,18 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
 /// `unix_sockaddr_backing`) in arg 3.
 fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     let host = match unix_sockaddr_backing(addr_ptr, addrlen, tag != net_server::NET_BIND) { Ok(h) => h, Err(e) => return e };
-    let ua = host.as_ref().map(|k| k.for_server());
-    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, unix_addr_word(&ua)]);
-    net_reply_val(&net_server::handle(&msg, current_pid()))
+    let call = |ua: Option<&KUnixAddr>| {
+        let ua = ua.map(|k| k.for_server());
+        let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, unix_addr_word(&ua)]);
+        net_reply_val(&net_server::handle(&msg, current_pid()))
+    };
+    // A pathname without its path.
+    if let Some(ua) = host.as_ref().filter(|u| tag == net_server::NET_BIND && u.host.is_none() && u.name[0] != 0 && sched::landlock::confined()) {
+        let name = &ua.name[..ua.len.min(ua.name.len())];
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        return landlock::bind(name, |kp| call(Some(&KUnixAddr { name: ua.name, len: ua.len, host: Some(kp) })));
+    }
+    call(host.as_ref())
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
@@ -23124,6 +23253,7 @@ fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize 
     if !validate_user_buf(fh_ptr, 20) { return -14; }
     let (nb, ty): (u32, i32) = (ur(fh_ptr), ur(fh_ptr + 4));
     if nb != 12 || ty != 0x4c { return -22; }
+    if sched::landlock::confined() { return -13; } // no path to judge
     let ino: u64 = ur(fh_ptr + 8);
     let d = mount_fd as u32 as i32 as isize as usize;
     let mut cwd = None;
@@ -23516,6 +23646,14 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
                 newdirfd: usize, new_path_ptr: usize, flags: usize) -> isize {
     // NOREPLACE (1) | EXCHANGE (2) | WHITEOUT (4); EXCHANGE goes with neither of the others.
     if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) { return -22; } // EINVAL
+    let go = |old: &KPath, new: &KPath| {
+        if old.other_root || new.other_root { return -16; } // EBUSY
+        let msg = make_vfs_msg(vfs::VFS_RENAME, &[old.ptr() as u64, new.ptr() as u64, flags as u64]);
+        vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    };
+    if sched::landlock::confined() {
+        return landlock::rename(olddirfd, old_path_ptr, newdirfd, new_path_ptr, flags & 2 != 0, go);
+    }
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     if old.other_root || new.other_root { return -16; } // EBUSY
@@ -23530,10 +23668,7 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
             }
         }
     }
-    let pid = current_pid();
-    let msg = make_vfs_msg(vfs::VFS_RENAME,
-                           &[old.ptr() as u64, new.ptr() as u64, flags as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    go(&old, &new)
 }
 
 /// sys_truncate(path_ptr, length) — set a file's size by path.
@@ -24726,6 +24861,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             child_stack,
             tls: if flags & CLONE_SETTLS != 0 { Some(tls as u64) } else { None },
             exit_signal: (flags & CSIGNAL) as u8,
+            untraced: flags & CLONE_UNTRACED != 0,
             set_tid: req.set_tid,
             share_fs: flags & CLONE_FS != 0,
             sibling: flags & CLONE_PARENT != 0,

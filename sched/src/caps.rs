@@ -260,7 +260,8 @@ pub fn on_exec(t: &mut Task, setid: bool) {
     if setid { t.caps[AMB] = 0; }
     // Linux cap_bprm_creds_from_file under no_new_privs: the new permitted set
     // may not exceed the old one (no privilege gain on exec).
-    if t.no_new_privs { p &= t.caps[1]; }
+    // The same under a tracer that has no CAP_SYS_PTRACE.
+    if t.no_new_privs || crate::ptrace::limits_exec(t) { p &= t.caps[1]; }
     let amb = t.caps[AMB] & t.caps[1] & t.caps[2];
     t.caps[AMB] = amb;
     p |= amb;

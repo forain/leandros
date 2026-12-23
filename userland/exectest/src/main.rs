@@ -34,6 +34,8 @@
 //! 14. privexec.rs (`exectest privexec` alone): an unprivileged caller's attacks on exec — execute-only images not
 //!     dumpable, AT_SECURE, nosuid through symlinks, no exec-open fd leak, symlink flips and sibling dup2 swaps never
 //!     lend set-id, errno cases.
+//! 15. tracecases.rs (`exectest ptrace <off|0|1|2|3>` alone, on a kernel started with that `yama.ptrace_scope`): who may trace
+//!     whom, and the stops strace needs. Not part of the plain run.
 //!
 //! Shape as sigtest2: musl crt1 -> main entry, "<name>: PASS"/"<name>: FAIL at
 //! step N" per check, "EXECTEST: PASS"/"EXECTEST: FAIL <n>" summary, exit
@@ -54,6 +56,8 @@ use core::ffi::c_void;
 mod outdir;
 mod privexec;
 mod interp;
+mod tracecases;
+mod gdbcases;
 
 type c_int = i32;
 type c_long = i64;
@@ -165,6 +169,12 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc > 1 && cstr_is(*argv.add(1), b"outdir\0") {
         let only = if argc > 2 { Some(core::ffi::CStr::from_ptr(*argv.add(2) as *const _).to_bytes()) } else { None };
         return outdir::run_all(only);
+    }
+    // `exectest ptrace <off|gdb|0|1|2|3>`: ptrace(2) under the scope the kernel was started with.
+    if argc > 2 && cstr_is(*argv.add(1), b"ptrace\0") {
+        let f = tracecases::run_all(*argv.add(2));
+        puts(if f == 0 { b"EXECTEST PTRACE: PASS\0".as_ptr() } else { b"EXECTEST PTRACE: FAIL\0".as_ptr() });
+        return f;
     }
     if argc > 1 { redir_stage(*argv.add(1)); }
     // `exectest bgfd`: only the background-child fd survival cases (L5.6).

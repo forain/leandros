@@ -112,6 +112,8 @@ pub(crate) fn before_exit(signo: u32) {
     if hook.is_null() || !crate::irqctx::can_sleep() { return; }
     let pid = crate::current_pid();
     if pid == 0 { return; }
+    // The file is made without a Landlock check, so a confined thread leaves none.
+    if crate::landlock::confined() { return; }
     let (limit, info) = {
         let rq = RUN_QUEUE.lock();
         let Some(t) = rq.find_pid(pid) else { return };

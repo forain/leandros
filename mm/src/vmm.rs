@@ -806,6 +806,14 @@ pub enum FaultPlan {
     Mkwrite(MkwriteFault),
 }
 
+/// Outcome of [`AddressSpace::debug_store`].
+pub enum DebugStore {
+    Done,
+    Refused,
+    /// The page has to be brought in first: carry the plan out and call again.
+    Fault(FaultPlan),
+}
+
 /// The page a sleeping `page_mkwrite` is needed for.
 #[derive(Clone, Copy, Debug)]
 pub struct MkwriteFault {
@@ -2138,81 +2146,7 @@ impl AddressSpace {
                 return FaultPlan::Done(Fault::Handled);
             }
 
-            // Serialize the get→copy→dec promotion against clone_as and
-            // against promotions in the sibling address space — see
-            // cow::COW_LOCK's doc comment.
-            let t_promo = crate::paging::tlbstat::now_ns();
-            let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
-            let refcount = crate::pageref::sharers(lazy_phys);
-            if refcount <= 1 {
-                // Sole remaining owner: same frame, read-only → writable. A
-                // permission upgrade needs no break-before-make and no remote
-                // flush (a stale read-only entry elsewhere only re-faults and
-                // lands here); drop this CPU's copy of the entry that faulted.
-                if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
-                if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
-                    return FaultPlan::Done(Fault::Oom); // no memory for its page table
-                }
-                tlb_flush_local_page(page_va);
-                region.set_written(page_idx, true);
-                crate::paging::tlbstat::COW_REUSE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                return FaultPlan::Done(Fault::Handled);
-            }
-            let new_phys = match buddy_alloc_user(0) {
-                Some(p) => p,
-                None    => return FaultPlan::Done(Fault::Oom), // OOM
-            };
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    crate::phys_to_virt(lazy_phys) as *const u8,
-                    crate::phys_to_virt(new_phys)  as *mut u8,
-                    PAGE_SIZE,
-                );
-            }
-            // Allocation tags (MTE guest memory) follow the data: Linux copy_highpage -> mte_copy_page_tags.
-            crate::mtetag::copy_tags(lazy_phys, new_phys);
-            // Break-before-make with ONE flush: the output address changes,
-            // which AArch64 only permits through an invalid entry plus TLB
-            // invalidation, and which on x86 must not let one thread's CPU
-            // keep reading the old frame while another already writes the new
-            // one. Clear, flush this page on every CPU that may cache this
-            // address space (x86: only CPUs with this root loaded — none but
-            // this one for a single-threaded process; AArch64: one broadcast
-            // `tlbi vaae1is`), then install. invalid → valid needs no second
-            // flush on either architecture (neither caches a not-present or
-            // translation-faulting entry). A sibling thread touching the page
-            // meanwhile faults and waits for this address space's `busy`.
-            // Until 2026-09-25 this did an all-CPU shootdown both before and
-            // after the install.
-            if !region.reserve_written(page_idx) {
-                buddy_free(new_phys, 0);
-                return FaultPlan::Done(Fault::Oom);
-            }
-            // A new frame with old code in it: a store next to instructions must not send a sibling thread into whatever
-            // the instruction caches still hold of the frame.
-            if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
-            unsafe { unmap_page(page_table_root, page_va); }
-            tlb_flush_range(page_table_root, page_va, 1);
-            // The frame changes: see `RangeInvalidateFn`.
-            notify_range_invalidate(page_table_root, page_va, PAGE_SIZE);
-            if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
-                buddy_free(new_phys, 0);
-                return FaultPlan::Done(Fault::Oom);
-            }
-            region.lazy_pages[page_idx] = new_phys;
-            region.set_written(page_idx, true);
-            // Drop our reference to the shared frame only now that no CPU can
-            // still reach it through this address space: the other owner may
-            // reuse it in place (and write it) as soon as it is sole owner.
-            // `unref_or_free`, not `dec`: if the other owner already dropped its reference
-            // (exit/unmap) the entry is gone and we are the last owner, and `dec` leaked the frame.
-            crate::pageref::unref_or_free(lazy_phys, 0);
-            {
-                use crate::paging::tlbstat as ts;
-                ts::COW_COPY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                ts::add(&ts::COW_COPY_NS, &ts::COW_COPY_MAX_NS, ts::now_ns().saturating_sub(t_promo));
-            }
-            return FaultPlan::Done(Fault::Handled);
+            return FaultPlan::Done(region.promote(page_table_root, page_idx, lazy_phys));
         }
 
         // ── Absent page ───────────────────────────────────────────────────────
@@ -4239,6 +4173,38 @@ impl AddressSpace {
         true
     }
 
+    /// A debugger's store into one page: also where the user may read but not write, if the mapping is private. The page then
+    /// becomes the process's own copy and keeps its protection (Linux `FOLL_FORCE`). A shared mapping is written only where
+    /// the user may write it, a device never.
+    pub fn debug_store(&mut self, va: usize, src: &[u8]) -> DebugStore {
+        let root = self.page_table_root;
+        let page_va = va & !(PAGE_SIZE - 1);
+        if src.len() > PAGE_SIZE - (va - page_va) { return DebugStore::Refused; }
+        let present = self.virt_to_phys(va).is_some();
+        let mkwrite = self.wants_mkwrite(page_va);
+        let Some(r) = self.regions.iter_mut().flatten().find(|r| va >= r.start && va < r.end) else { return DebugStore::Refused };
+        if r.file_cap == usize::MAX || r.prot & PROT_ACCESS == 0 { return DebugStore::Refused; }
+        if r.flags.contains(PageFlags::WRITABLE) {
+            if !present || mkwrite { return DebugStore::Fault(self.plan_user_page_fault(va, true)); }
+            return if self.write_user_buf(va, src) { DebugStore::Done } else { DebugStore::Refused };
+        }
+        let private = r.map_flags & MAP_SHARED == 0 && r.shm.is_none() && (r.vmo == 0 || r.tracks_cow_vmo());
+        if !private || r.prot & PROT_WRITE != 0 || !r.try_make_lazy() { return DebugStore::Refused; }
+        let idx = (page_va - r.start) / PAGE_SIZE;
+        let phys = r.lazy_pages.get(idx).copied().unwrap_or(0);
+        if phys == 0 { return DebugStore::Fault(self.plan_user_page_fault(va, false)); }
+        if !crate::buddy::is_ram(phys, PAGE_SIZE) || r.promote(root, idx, phys) != Fault::Handled { return DebugStore::Refused; }
+        let exec = r.flags.contains(PageFlags::EXECUTE);
+        let phys = r.lazy_pages[idx] + (va - page_va);
+        // SAFETY: the frame is this mapping's alone and `src` ends inside it.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), crate::phys_to_virt(phys) as *mut u8, src.len()); }
+        if exec {
+            crate::pagecache::clean_for_exec(phys, 0, src.len());
+            crate::pagecache::invalidate_icache();
+        }
+        DebugStore::Done
+    }
+
     /// Tag the VMAs overlapping `[addr, addr+len)` as mapping a file from a
     /// noexec mount ([`MAP_NOEXEC_MOUNT`]); mprotect then refuses PROT_EXEC.
     pub fn mark_noexec_mount(&mut self, addr: usize, len: usize) -> bool {
@@ -4876,6 +4842,87 @@ pub const MAP_FILE_COPY: u32 = 1 << 29;
 impl VmaRegion {
     fn pages(&self) -> usize { (self.end - self.start) / PAGE_SIZE }
 
+    /// Resident page `page_idx` (frame `lazy_phys`) becomes this mapping's own: copied while it has another owner, otherwise
+    /// kept, and mapped with the region's protection either way.
+    fn promote(&mut self, page_table_root: usize, page_idx: usize, lazy_phys: usize) -> Fault {
+        let page_va = self.start + page_idx * PAGE_SIZE;
+        // Serialize the get→copy→dec promotion against clone_as and
+        // against promotions in the sibling address space — see
+        // cow::COW_LOCK's doc comment.
+        let t_promo = crate::paging::tlbstat::now_ns();
+        let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
+        let refcount = crate::pageref::sharers(lazy_phys);
+        if refcount <= 1 {
+            // Sole remaining owner: same frame, read-only → writable. A
+            // permission upgrade needs no break-before-make and no remote
+            // flush (a stale read-only entry elsewhere only re-faults and
+            // lands here); drop this CPU's copy of the entry that faulted.
+            if !self.reserve_written(page_idx) { return Fault::Oom; }
+            if !unsafe { map_page(page_table_root, page_va, lazy_phys, self.flags) } {
+                return Fault::Oom; // no memory for its page table
+            }
+            tlb_flush_local_page(page_va);
+            self.set_written(page_idx, true);
+            crate::paging::tlbstat::COW_REUSE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return Fault::Handled;
+        }
+        let new_phys = match buddy_alloc_user(0) {
+            Some(p) => p,
+            None    => return Fault::Oom,
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::phys_to_virt(lazy_phys) as *const u8,
+                crate::phys_to_virt(new_phys)  as *mut u8,
+                PAGE_SIZE,
+            );
+        }
+        // Allocation tags (MTE guest memory) follow the data: Linux copy_highpage -> mte_copy_page_tags.
+        crate::mtetag::copy_tags(lazy_phys, new_phys);
+        // Break-before-make with ONE flush: the output address changes,
+        // which AArch64 only permits through an invalid entry plus TLB
+        // invalidation, and which on x86 must not let one thread's CPU
+        // keep reading the old frame while another already writes the new
+        // one. Clear, flush this page on every CPU that may cache this
+        // address space (x86: only CPUs with this root loaded — none but
+        // this one for a single-threaded process; AArch64: one broadcast
+        // `tlbi vaae1is`), then install. invalid → valid needs no second
+        // flush on either architecture (neither caches a not-present or
+        // translation-faulting entry). A sibling thread touching the page
+        // meanwhile faults and waits for this address space's `busy`.
+        // Until 2026-09-25 this did an all-CPU shootdown both before and
+        // after the install.
+        if !self.reserve_written(page_idx) {
+            buddy_free(new_phys, 0);
+            return Fault::Oom;
+        }
+        // A new frame with old code in it: a store next to instructions must not send a sibling thread into whatever
+        // the instruction caches still hold of the frame.
+        if self.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
+        unsafe { unmap_page(page_table_root, page_va); }
+        tlb_flush_range(page_table_root, page_va, 1);
+        // The frame changes: see `RangeInvalidateFn`.
+        notify_range_invalidate(page_table_root, page_va, PAGE_SIZE);
+        if !unsafe { map_page(page_table_root, page_va, new_phys, self.flags) } {
+            buddy_free(new_phys, 0);
+            return Fault::Oom;
+        }
+        self.lazy_pages[page_idx] = new_phys;
+        self.set_written(page_idx, true);
+        // Drop our reference to the shared frame only now that no CPU can
+        // still reach it through this address space: the other owner may
+        // reuse it in place (and write it) as soon as it is sole owner.
+        // `unref_or_free`, not `dec`: if the other owner already dropped its reference
+        // (exit/unmap) the entry is gone and we are the last owner, and `dec` leaked the frame.
+        crate::pageref::unref_or_free(lazy_phys, 0);
+        {
+            use crate::paging::tlbstat as ts;
+            ts::COW_COPY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ts::add(&ts::COW_COPY_NS, &ts::COW_COPY_MAX_NS, ts::now_ns().saturating_sub(t_promo));
+        }
+        Fault::Handled
+    }
+
     /// After `end` moved up (mremap grow): a mmap(2) file mapping's span is
     /// its extent (EOF is checked at fault time). The new pages of every kind
     /// fault in; those of a tmpfs/memfd VMA too: the fault knows the object's
@@ -4929,7 +4976,7 @@ impl VmaRegion {
     /// the object/cache no longer co-owns (sharers <= 1: truncated away, so detached from the file).
     /// The caller has checked: private, not WRITABLE, knob on.
     ///
-    /// INVARIANT: any forced-write path into a private page (ptrace POKE, /proc/pid/mem,
+    /// INVARIANT: any forced-write path into a private page (`debug_store`, a future /proc/pid/mem or
     /// process_vm_writev) must set `written` for it, or fork would skip a modified private page
     /// and the child would refault the file's data instead of the parent's.
     pub(crate) fn fork_skippable(&self, idx: usize, phys: usize) -> bool {

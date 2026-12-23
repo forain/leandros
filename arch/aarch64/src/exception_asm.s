@@ -307,6 +307,8 @@ ret_to_user:
 ret_to_user_fork:
     mov  x0, #0
     str  x0, [sp, #0]
+    mov  x0, sp
+    bl   ptrace_first_return    // a traced child stops before its first instruction
     b    ret_to_user
 
 .globl arch_execve_return

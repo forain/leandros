@@ -199,6 +199,8 @@ pub struct ForkOpts {
     pub child_stack: usize,
     /// CLONE_SETTLS: the child's TLS base instead of the parent's.
     pub tls: Option<u64>,
+    /// CLONE_UNTRACED: a tracer of the parent does not get the child.
+    pub untraced: bool,
     /// The signal the parent gets when the child exits (SIGCHLD; 0 = none).
     pub exit_signal: u8,
     /// clone3 `set_tid`: the child's pid, already reserved by the caller
@@ -231,7 +233,7 @@ pub struct ForkOpts {
 
 impl Default for ForkOpts {
     fn default() -> Self {
-        ForkOpts { start: ChildStart::default(), vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, sibling: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
+        ForkOpts { start: ChildStart::default(), vfork: false, untraced: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, sibling: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
     }
 }
 
@@ -328,6 +330,9 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
         let adm = super::fork_admission(true, opts.start.into);
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
+        // ptrace(2): the event this fork is, and the box for a child that is traced as well.
+        let trace_ev = if opts.untraced { 0 } else { crate::ptrace::fork_kind(opts.vfork, opts.exit_signal) };
+        let mut trace_box = match crate::ptrace::fork_prepare(trace_ev) { Ok(b) => b, Err(e) => return e };
         // Every pid below pid_max in use: EAGAIN before any work.
         let child_pid = match opts.set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
@@ -758,10 +763,12 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) {
             child.seccomp.inherit_from(&p.seccomp);
+            child.landlock = p.landlock.clone();
             child.exec_id = p.exec_id;
             child.parent_exec_id = p.exec_id;
         }
         if opts.sibling { join_siblings(&rq, parent_pid, &mut child); }
+        crate::ptrace::fork_link(&mut rq, parent_pid, &mut child, trace_ev, &mut trace_box);
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -818,7 +825,11 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         // CLONE_VFORK without CLONE_VM: the child has its own copy of the
         // memory, but the parent still waits for its exec or exit (Linux).
-        if opts.vfork { vfork_wait(child_pid); }
+        crate::ptrace::fork_event(frame_ptr, trace_ev, child_pid);
+        if opts.vfork {
+            vfork_wait(child_pid);
+            crate::ptrace::vfork_done(frame_ptr, child_pid);
+        }
 
         child_pid as isize
     }
@@ -891,6 +902,7 @@ pub fn clone_thread(
     const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
     const CLONE_VFORK:          usize = 0x0000_4000;
     const CLONE_FS:             usize = 0x0000_0200;
+    const CLONE_UNTRACED:       usize = 0x0080_0000;
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
@@ -910,6 +922,8 @@ pub fn clone_thread(
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
         let adm = super::fork_admission(flags & CLONE_THREAD == 0, start.into);
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
+        let trace_ev = if flags & CLONE_UNTRACED != 0 { 0 } else { crate::ptrace::fork_kind(flags & CLONE_VFORK != 0, flags as u8) };
+        let mut trace_box = match crate::ptrace::fork_prepare(trace_ev) { Ok(b) => b, Err(e) => return e };
         let child_pid = match set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
         // ── Allocate child kernel stack ───────────────────────────────────────
@@ -1144,10 +1158,12 @@ pub fn clone_thread(
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) {
             child.seccomp.inherit_from(&p.seccomp);
+            child.landlock = p.landlock.clone();
             child.exec_id = p.exec_id;
             child.parent_exec_id = if flags & CLONE_THREAD == 0 { p.exec_id } else { p.parent_exec_id };
         }
         if flags & (CLONE_PARENT | CLONE_THREAD) == CLONE_PARENT { join_siblings(&rq, parent_pid, &mut child); }
+        crate::ptrace::fork_link(&mut rq, parent_pid, &mut child, trace_ev, &mut trace_box);
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -1198,7 +1214,11 @@ pub fn clone_thread(
         // posix_spawn even runs it on a buffer inside the parent's stack
         // frame — so letting the parent run early means both sides corrupt
         // each other's stack. No EINTR here: vfork isn't restartable.
-        if flags & CLONE_VFORK != 0 { vfork_wait(child_pid); }
+        crate::ptrace::fork_event(frame_ptr, trace_ev, child_pid);
+        if flags & CLONE_VFORK != 0 {
+            vfork_wait(child_pid);
+            crate::ptrace::vfork_done(frame_ptr, child_pid);
+        }
 
         child_pid as isize
     }
