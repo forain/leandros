@@ -21,8 +21,8 @@ impl Host for Users {
     fn redirect(&self, _: &[u8], _: &[u8]) {}
 }
 
-/// A file system that lets another change in before the next `setattr` or `xattr_change`.
-struct Between { inner: Arc<RamFs>, first: Mutex<Option<SetAttr>> }
+/// A file system that lets another change in before the next `setattr` or (not with `late`) `xattr_change`.
+struct Between { inner: Arc<RamFs>, first: Mutex<Option<SetAttr>>, late: bool }
 impl Between {
     fn other(&self, i: Ino) {
         let first = self.first.lock().unwrap().take();
@@ -45,7 +45,7 @@ impl InodeOps for Between {
         self.inner.setattr(i, s, cx)
     }
     fn xattr_change(&self, i: Ino, ns: XattrNs, n: &[u8], v: Option<&[u8]>, f: u32, seen: &SetAttr) -> R<()> {
-        self.other(i);
+        if !self.late { self.other(i); }
         self.inner.xattr_change(i, ns, n, v, f, seen)
     }
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
@@ -65,7 +65,7 @@ fn race(uid: u32, mode: u32, first: SetAttr, op: impl Fn(&Serve, u64, Ino) -> i6
     let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
     ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid, gid: uid, ..SetAttr::default() }, &Cx::root()).unwrap();
     ram.setattr(f, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &Cx::root()).unwrap();
-    let fs = Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)) });
+    let fs = Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: false });
     let sv = Serve::new(fs, "/mnt");
     let name = std::ffi::CString::new("/mnt/f").unwrap();
     let r = op(&sv, name.as_ptr() as u64, f);
@@ -132,6 +132,33 @@ fn times_and_acls_of_a_file_given_away_are_refused() {
     assert_eq!(race(1, 0o644, owner(2), remove).0, -1);
     let user = c"user.a".as_ptr() as u64;
     assert_eq!(race(1, 0o600, owner(2), |sv, f, _| call(sv, 1, VFS_SETXATTR, &[f, user, 0, 0, 0])).0, -13);
+}
+
+/// Setting an ACL takes set-gid from a file whose group the caller is not in. A change that comes between the two steps stays, and
+/// the ACL is not set twice (XATTR_CREATE would find the first).
+#[test]
+fn the_set_gid_step_of_an_acl_keeps_a_change_that_came_first() {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(1u16, 7u16), (4, 5), (0x20, 5)] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let run = |first: SetAttr| {
+        let ram = RamFs::new();
+        let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
+        ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid: 1, gid: 9, ..SetAttr::default() }, &Cx::root()).unwrap();
+        ram.setattr(f, &mode(0o2755), &Cx::root()).unwrap();
+        let sv = Serve::new(Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: true }), "/mnt");
+        let (path, name) = (c"/mnt/f".as_ptr() as u64, c"system.posix_acl_access".as_ptr() as u64);
+        let r = call(&sv, 1, VFS_SETXATTR, &[path, name, acl.as_ptr() as u64, acl.len() as u64, 1]);
+        let a = ram.getattr(f).unwrap();
+        (r, a.uid, a.gid, a.mode & 0o7777)
+    };
+    assert_eq!(run(mode(0o2755)), (0, 1, 9, 0o755), "nothing came between");
+    assert_eq!(run(mode(0o600)), (0, 1, 9, 0o600));
+    assert_eq!(run(mode(0o2700)), (0, 1, 9, 0o700));
+    assert_eq!(run(SetAttr { mask: sa::UID, uid: 2, ..SetAttr::default() }), (0, 2, 9, 0o2755), "the new owner's file");
 }
 
 /// A sender that checked the rights itself is told that the file changed, and nothing is done.

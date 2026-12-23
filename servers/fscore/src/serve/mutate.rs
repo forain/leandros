@@ -201,12 +201,21 @@ impl Serve {
     /// A remote filesystem's server decides that itself.
     fn acl_drop_sgid(&self, n: &Node, c: &xattr::Cred, cx: &Cx) -> R<()> {
         if self.info.features.has(FsFeatures::REMOTE) || self.noperm { return Ok(()); }
-        let at = self.fs.getattr(Ino(n.ino))?;
-        let cur = at.mode & 0o7777;
-        let mode = xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur);
-        if mode == cur { return Ok(()); }
-        // (as the caller: who may set the ACL may change the mode, and `CX_KILLPRIV` keeps set-gid without group execute)
-        self.fs.setattr(Ino(n.ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx).map(|_| ())
+        // It repeats by itself: the ACL is set, and a second try of the whole call would find it there (XATTR_CREATE).
+        for _ in 0..1000 {
+            let at = self.fs.getattr(Ino(n.ino))?;
+            // Given away since: a chown has its own rule for the bit, and the caller has no say any more.
+            if at.uid != n.v.attr.uid { return Ok(()); }
+            let cur = at.mode & 0o7777;
+            let mode = xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur);
+            if mode == cur { return Ok(()); }
+            // (as the caller: who may set the ACL may change the mode, and `CX_KILLPRIV` keeps set-gid without group execute)
+            match self.fs.setattr(Ino(n.ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }.if_same(&at), cx) {
+                Err(e) if e == EAGAIN => if dying() { return Err(Errno(4)); }, // EINTR: nobody sees it
+                r => return r.map(|_| ()),
+            }
+        }
+        Err(EBUSY) // not EAGAIN: that would start the whole call again
     }
 
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
