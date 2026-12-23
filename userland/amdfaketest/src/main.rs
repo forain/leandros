@@ -58,6 +58,7 @@ extern "C" {
     pub fn kill(pid: c_int, sig: c_int) -> c_int;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn usleep(us: u32) -> c_int;
+    pub fn clock_gettime(clk: c_int, ts: *mut i64) -> c_int;
     pub fn _exit(code: c_int) -> !;
 }
 
@@ -173,6 +174,9 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> usize {
         if n < 0 { 0 } else { n as usize }
     }
 }
+
+/// CLOCK_MONOTONIC in ms.
+fn now_ms() -> u64 { let mut t = [0i64; 2]; unsafe { clock_gettime(1, t.as_mut_ptr()) }; t[0] as u64 * 1000 + t[1] as u64 / 1_000_000 }
 
 /// `MemFree` of /proc/meminfo in KiB.
 fn mem_free_kb() -> u64 {
@@ -475,6 +479,22 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
             let s = submit(fd, ctx, 0, VA2, (FILLS * 20) as u32, AMDGPU_HW_IP_DMA, 0, 0);
             let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_DMA, ip_instance: 0, ring: 0, ctx_id: ctx };
             report(b"softcp_endless_fill_fence_etime", s == Ok(3) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 62));
+            // The same job from another process, a second one waiting behind it: a kill ends both at once.
+            let (mut pids, mut stt) = ([0; 2], 0);
+            let t0 = now_ms();
+            for (i, p) in pids.iter_mut().enumerate() {
+                *p = fork();
+                // The children share the open file, and with it the context and the mapping.
+                if *p == 0 { let _ = submit(fd, ctx, 0, VA2, (FILLS * 20) as u32, AMDGPU_HW_IP_DMA, 0, 0); _exit(0); }
+                usleep(300_000 * (2 - i as u32));
+            }
+            let mut killed = pids[0] > 0 && pids[1] > 0;
+            for &p in &[pids[1], pids[0]] {
+                if p > 0 { kill(p, 9); killed &= waitpid(p, &mut stt, 0) == p && stt & 0x7f == 9; }
+            }
+            let ms = now_ms() - t0;
+            note(b"kill of a running and a waiting submission, ms", ms);
+            report(b"cs_running_and_waiting_die_on_kill", killed && ms < 6000);
             munmap(bp as *mut c_void, 8 << 20);
         }
         let mut bc = [big, 0u32];

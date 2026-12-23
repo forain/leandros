@@ -77,6 +77,10 @@ pub extern "C" fn kapi_mutex_unlock(h: usize) { if h != 0 { unsafe { (*(h as *co
 #[no_mangle]
 pub extern "C" fn kapi_mutex_trylock(h: usize) -> bool { h != 0 && unsafe { (*(h as *const sched::ksync::KRawMutex)).try_lock() } }
 
+/// Lock; false when the caller has been killed meanwhile.
+#[no_mangle]
+pub extern "C" fn kapi_mutex_lock_killable(h: usize) -> bool { h != 0 && unsafe { (*(h as *const sched::ksync::KRawMutex)).lock_killable() } }
+
 /// `sched::ksync::must_finish_begin` / `_end`: the calling thread holds something that only it can give back.
 #[no_mangle]
 pub extern "C" fn kapi_must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }

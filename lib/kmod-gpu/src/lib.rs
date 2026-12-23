@@ -157,6 +157,7 @@ pub mod sched {
         impl<T> KMutex<T> {
             pub const fn new(v: T) -> Self { Self(kmod_kapi::ksync::KMutex::new("gpu", v)) }
             pub fn lock(&self) -> kmod_kapi::ksync::KMutexGuard<'_, T> { self.0.lock() }
+            pub fn lock_killable(&self) -> Option<kmod_kapi::ksync::KMutexGuard<'_, T>> { self.0.lock_killable() }
             pub fn try_lock(&self) -> Option<kmod_kapi::ksync::KMutexGuard<'_, T>> { self.0.try_lock() }
         }
     }

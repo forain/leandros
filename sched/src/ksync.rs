@@ -949,6 +949,11 @@ impl<T> KMutex<T> {
     pub fn try_lock(&self) -> Option<KMutexGuard<'_, T>> {
         if self.raw.try_lock() { Some(KMutexGuard { m: self }) } else { None }
     }
+    /// `None`: the caller has been killed and leaves the kernel ([`KRawMutex::lock_killable`]).
+    #[track_caller]
+    pub fn lock_killable(&self) -> Option<KMutexGuard<'_, T>> {
+        if self.raw.lock_killable() { Some(KMutexGuard { m: self }) } else { None }
+    }
     /// Lock queueing as `class` says ([`KRawMutex::lock_class`]), no timeout.
     #[track_caller]
     pub fn lock_class(&self, class: LockClass) -> KMutexGuard<'_, T> {

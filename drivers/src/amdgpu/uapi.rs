@@ -654,7 +654,8 @@ impl softcp::GpuMem for VmMem {
         if self.spent < RESCHED_BYTES { return true; }
         self.spent = 0;
         crate::kenv::sched::kthread::cond_resched();
-        crate::kenv::sched::monotonic_ns() < self.deadline
+        // A killed process does not wait for its job, and nobody waits for the job of a killed process.
+        crate::kenv::sched::monotonic_ns() < self.deadline && !crate::kenv::sched::signal::fatal_signal_pending_fast()
     }
     /// Log each unknown PM4 opcode (0..255) or SDMA op (0x100 + op | sub << 8) once per boot.
     fn unknown(&mut self, sdma: bool, op: u32) {
@@ -757,7 +758,8 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
     // the walk returns. An IB it could not finish leaves its error on the fence (WAIT_CS returns it).
     // One submission at a time, like a ring; `STATE` stays free for everybody else.
     {
-        let _ring = RING.lock();
+        // Up to JOB_TIMEOUT_NS for each submission ahead.
+        let Some(_ring) = RING.lock_killable() else { return Err(EINTR) };
         let mut mem = VmMem::new(open_id);
         for (i, ib) in ibs.iter().enumerate() {
             let limit = 1 << 22;
@@ -780,6 +782,7 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
                 }
                 s
             };
+            if crate::kenv::sched::signal::fatal_signal_pending_fast() { return Err(EINTR); }
             if i == 0 { seq = s; }
             if let softcp::Outcome::Done(stt) = r {
                 ulog!(2, "open {}: soft CP ip {} ring {}: {} dwords, {} stores, {} fences, {} chains, {} skipped", open_id, ib.ip, ib.ring, stt.dwords, stt.stores, stt.fences, stt.chains, stt.skipped);

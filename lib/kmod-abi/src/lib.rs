@@ -607,6 +607,8 @@ pub mod sys {
         pub fn kapi_mutex_lock(h: usize);
         pub fn kapi_mutex_unlock(h: usize);
         pub fn kapi_mutex_trylock(h: usize) -> bool;
+        /// Like `kapi_mutex_lock`, but a kill of the caller ends the wait: false, not locked.
+        pub fn kapi_mutex_lock_killable(h: usize) -> bool;
         /// Until the matching `false` a kill of the group lets the calling thread run on (`ksync::must_finish_begin`).
         pub fn kapi_must_finish(on: bool);
         /// The calling process has been killed: a long loop must end.
