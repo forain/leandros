@@ -102,6 +102,7 @@ PRIME-exported dmabufs use the same mechanism (`/tmp/dmabuf:<n>`, unlinked immed
 ### Pipes and descriptor-only objects
 
 - **Pipes**: 128 rings (`MAX_PIPES`) of 16 KiB, `PIPE_BUF` = 4096 atomic writes. Each end is reference-counted, so EOF, `POLLHUP` and `EPIPE` fire only when the *last* fd on that end closes — which keeps shell pipelines correct across `fork`. `close` wakes the peer.
+- **Status flags** (`O_NONBLOCK`, `O_APPEND`, `O_DIRECT` ...) belong to the open file: `F_SETFL`, `FIONBIO` and `mq_setattr` change every descriptor of it (`status_everywhere`), and one that is in a socket message when it is received (`ofd::status`).
 - **eventfd** (1024, global), **timerfd** (256, monotonic, `TFD_TIMER_ABSTIME`), **signalfd** and **inotify** (see [inotify](#inotify)). All honour `O_NONBLOCK` and `*_CLOEXEC` at creation and keep refcounted pool slots, so `dup`'d fds do not alias each other.
 - **pidfd** (`PidFd { pid }`): no pool, since pids are never reused; readable once the process has exited (see [../kernel/processes.md](../kernel/processes.md#pidfds)).
 - **Readiness** is computed from real state (`VFS_POLL`): ring occupancy and endpoint counts, the eventfd counter, timer expiry, process exit. See [../kernel/event-loop.md](../kernel/event-loop.md).

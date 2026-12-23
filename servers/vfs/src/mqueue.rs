@@ -305,14 +305,17 @@ pub fn path_name(path: &[u8]) -> Option<&[u8]> {
     if rest.is_empty() { None } else { Some(rest) }
 }
 
-/// mq_setattr: the only mutable attribute is O_NONBLOCK on this mqd.
+/// mq_setattr: the only mutable attribute is O_NONBLOCK, of the open queue: every descriptor of it (dup, fork) sees it.
 pub fn set_nonblock(pid: u32, fd: usize, on: bool) {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
-    if let Some(tbl) = find_tbl(pid, &mut tbls) {
-        if tbl.fds.used(fd) {
-            let f = tbl.fds[fd].flags;
-            tbl.fds[fd].flags = if on { f | O_NONBLOCK } else { f & !O_NONBLOCK };
-        }
-    }
+    let Some(tbl) = find_tbl(pid, &mut tbls) else { return };
+    if !tbl.fds.used(fd) { return; }
+    let f = tbl.fds[fd].flags;
+    let f = if on { f | O_NONBLOCK } else { f & !O_NONBLOCK };
+    tbl.fds[fd].flags = f;
+    let id = tbl.fds[fd].ofd;
+    ofd::set_status(id, f & crate::SETFL_MASK);
+    drop(tbls);
+    crate::status_everywhere(id);
 }
