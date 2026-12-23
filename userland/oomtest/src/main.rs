@@ -9,6 +9,7 @@
 //!                300 sleeping children) and the top allocation sites
 //!   forkbomb  -- fork sleeping children until fork fails (cap 20000)
 //!   hog       -- mmap + touch anonymous memory until killed or ENOMEM
+//!   memfd_fault -- pages of a shared memfd mapping touched while a process holds all memory: that one is killed, no SIGBUS
 //!   threads   -- spawn parked threads until spawn fails (cap 40000)
 //!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
 //!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
@@ -306,6 +307,41 @@ fn case_hog() -> u32 {
         }
     });
     verdict("hog", st, cnt, er, secs, "MiB")
+}
+
+/// The pages of a shared memfd mapping are touched while another process holds all memory: the page fault has to get the
+/// holder stopped and go on, as with anonymous memory. It raised SIGBUS.
+fn case_memfd_fault() -> u32 {
+    extern "C" { fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32; }
+    let k = kmem();
+    let want = ((k.reserve * 4096) as usize).max(32 << 20); // more than the holder leaves
+    let mut hp = [0i32; 2];
+    if unsafe { pipe(hp.as_mut_ptr()) } != 0 { return fail("memfd_fault", format!("pipe: errno {}", errno())); }
+    let hog = unsafe { fork() };
+    if hog == 0 { unsafe { close(hp[0]); } hog_hold(hp[1], k.reserve, 2048); }
+    let mut b = 0u8;
+    unsafe { close(hp[1]); }
+    let held = unsafe { read(hp[0], &mut b, 1) } == 1;
+    unsafe { close(hp[0]); }
+    if !held { let st = reap(hog); return fail("memfd_fault", format!("the holder ended before it held memory (status {st:#x})")); }
+    let (st, cnt, er, secs) = supervised(|| {
+        let fd = unsafe { memfd_create(c"oomtest".as_ptr(), 0) };
+        if fd < 0 || unsafe { ftruncate(fd, want as i64) } != 0 { return (0, errno()); }
+        let p = unsafe { mmap(std::ptr::null_mut(), want, 3, 1, fd, 0) };
+        if p as isize == -1 { return (0, errno()); }
+        for o in (0..want).step_by(4096) { unsafe { p.add(o).write_volatile(0x5a); } }
+        let ok = (0..want).step_by(4096).filter(|&o| unsafe { p.add(o).read_volatile() } == 0x5a).count();
+        (ok, 0)
+    });
+    let mut hst = 0;
+    for _ in 0..100 {
+        if unsafe { waitpid(hog, &mut hst, 1) } == hog { break; }
+        hst = -1;
+        thread::sleep(Duration::from_millis(50));
+    }
+    if hst == -1 { unsafe { kill(hog, SIGKILL); } reap(hog); }
+    let m = format!("{cnt} of {} pages, errno {er}, status {st:#x}, holder status {hst:#x}, {secs:.1}s", want / 4096);
+    if st == 0 && cnt == want / 4096 && signaled(hst) == Some(SIGKILL) { pass("memfd_fault", m) } else { fail("memfd_fault", m) }
 }
 
 fn case_threads() -> u32 {
@@ -2677,6 +2713,7 @@ fn main() {
     if on("bounds") { f += case_bounds(); }
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
+    if on("memfd_fault") { f += case_memfd_fault(); }
     if on("threads") { f += case_threads(); }
     if on("sparse_tables") { f += case_sparse_tables(); }
     if on("mapcount") { f += case_mapcount(); }
