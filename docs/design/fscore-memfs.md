@@ -106,6 +106,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   the copy, and `write_at` takes the next bytes through a stack buffer filled with no lock held. `/proc/sys/vm/failnth`
   site `uaccess` (`mm.failinj=1`) injects it. Nor does the write wait for a page another task fills: it stops with EAGAIN
   after a few rounds and `write_at` (and `punch`) waits with no lock held (site `pgbusy`).
+* The built-in tmpfs pool (`servers/vfs`) follows the same rule for its global `TMP_FILES`/`TMP_VMOS` locks, for reads too:
+  `vmo_copy_in`/`vmo_copy_out` never fault, `tmp_write_bounce`/`tmp_read_bounce` take the next bytes through a stack buffer.
 * A read-only (`ro`, remount ro, fspick reconfigure) memfs refuses every mutation with EROFS from the trait layer.
 
 ## Lane memfs2 (2026-12-09): hidden instances, O_TMPFILE, default ON
