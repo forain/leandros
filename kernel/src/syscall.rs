@@ -3307,6 +3307,8 @@ fn sys_mmap_fd(addr: usize, len: usize, prot: usize,
     let pid = current_pid();
     loop {
         let file = vfs::fd_ref(pid, fd);
+        // As Linux, for every kind of file and before any other check: what was opened with O_PATH is not mapped.
+        if file.path_only() { return -9; } // EBADF
         let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
         if r == MMAP_AGAIN && sched::signal::fatal_signal_pending() { return -4; } // no caller sees it
         if r != MMAP_AGAIN && (r != -9 || !vfs::fd_moved(pid, fd, &file)) { return r; }
@@ -3539,13 +3541,11 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     const PROT_WRITE: usize = 0x2;
     const O_WRONLY: u32 = 1;
     const O_RDWR: u32 = 2;
-    const O_PATH: u32 = 0o10000000;
     let kind = file.kind();
     let acc = file.access_mode();
     // As Linux, whatever the file system: a mapping needs a file that may be read, a writable shared one a file that
     // may be written too.
     if file.is_file() {
-        if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
         if !file.allows(false) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
 

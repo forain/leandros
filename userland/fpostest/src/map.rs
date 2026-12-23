@@ -20,6 +20,7 @@ const X: i32 = 4;
 const SHARED: i32 = 1;
 const PRIVATE: i32 = 2;
 const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EFAULT: i32 = 14;
@@ -259,6 +260,31 @@ pub fn access(o: &mut Out, dir: &str) {
     }
     unsafe { close(k); close(m); close(m2); }
     let _ = std::fs::remove_file(&p);
+    path_handles(o, dir);
+}
+
+/// A descriptor opened with O_PATH only names its file: mmap says EBADF whatever the file is, and before it looks at the
+/// length. Devices that are not there are passed over; /dev/zero always is.
+fn path_handles(o: &mut Out, dir: &str) {
+    let zero = opn("/dev/zero", O_RDWR);
+    let again = format!("/proc/self/fd/{zero}");
+    let mut bad = Vec::new();
+    for p in ["/dev/zero", &again, "/dev/null", "/dev/fb0", "/dev/dri/card0", "/dev/dri/renderD128", "/dev/video0", "/dev/snd/controlC0", dir] {
+        let c = std::ffi::CString::new(p).unwrap();
+        let fd = unsafe { open(c.as_ptr(), O_PATH, 0) };
+        if fd < 0 {
+            if errno() != ENOENT || p == "/dev/zero" || p == again { bad.push(format!("open {p}: errno {}", errno())); }
+            continue;
+        }
+        for (len, prot, fl) in [(LEN, R, SHARED), (LEN, R, PRIVATE), (LEN, R | W, SHARED), (LEN, R | W, PRIVATE), (0, R, SHARED)] {
+            let a = unsafe { mmap(std::ptr::null_mut(), len, prot, fl, fd, 0) };
+            let e = if a as isize == -1 { errno() } else { unsafe { munmap(a, len); } 0 };
+            if e != EBADF { bad.push(format!("{p} len {len} prot {prot} flags {fl}: errno {e} instead of {EBADF}")); }
+        }
+        unsafe { close(fd); }
+    }
+    unsafe { close(zero); }
+    o.say(bad.is_empty(), &format!("{dir} mapaccess path handles"), "threads", bad.join(", "));
 }
 
 /// pipe() fails more often than there are pipes in the system, then one more must work.
