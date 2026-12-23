@@ -89,6 +89,9 @@ struct BtEntry { d: BtUsb, q: VecDeque<(bool, Vec<u8>)>, resets: u32 }
 static BTS: spin::Mutex<Vec<(u64, u64, usize)>> = spin::Mutex::new(Vec::new());
 static BT_NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// Open Bluetooth pipes.
+pub(super) fn bt_pipes() -> usize { BTS.lock().len() }
+
 fn bt_ptr(p: u64) -> Option<*mut BtEntry> { BTS.lock().iter().find(|e| e.0 == p).map(|e| e.2 as *mut BtEntry) }
 
 /// Configure the HCI interface (event interrupt-IN, ACL bulk IN/OUT) of the class-claimed function

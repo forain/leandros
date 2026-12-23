@@ -8504,7 +8504,7 @@ fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
 
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
-/// its `put` shows up as a count that does not return to baseline.
+/// its `put` shows up as a count that does not return to baseline. `KOBJ_EXTRA` adds what drivers hold.
 fn gen_kobjcount() -> Option<VnodeKind> {
     let pipes = PIPE_RINGS.lock().iter().filter(|r| r.readers > 0 || r.writers > 0).count();
     let evfd = EVENTFD_REFS.lock().iter().filter(|&&r| r > 0).count();
@@ -8514,7 +8514,7 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
     // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
-    struct Sb { b: [u8; 192], n: usize }
+    struct Sb { b: [u8; 512], n: usize }
     impl core::fmt::Write for Sb {
         fn write_str(&mut self, t: &str) -> core::fmt::Result {
             let k = t.len().min(self.b.len() - self.n);
@@ -8523,10 +8523,12 @@ fn gen_kobjcount() -> Option<VnodeKind> {
             Ok(())
         }
     }
-    let mut sb = Sb { b: [0; 192], n: 0 };
+    let mut sb = Sb { b: [0; 512], n: 0 };
     let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
         pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
         fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+    let extra = *KOBJ_EXTRA.lock();
+    if let Some(f) = extra { f(&mut sb); }
     proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
@@ -15482,6 +15484,10 @@ pub fn install_bpf_prog(pid: u32, id: u32) -> isize {
 /// KVM object reference hooks (set once by the kernel's kvm module; unset = no-ops).
 static KVM_OBJ_GET: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 static KVM_OBJ_PUT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+/// More `name count` lines for /proc/kobjcount, from what this crate cannot see (USB pipes, GPU objects). No allocation.
+static KOBJ_EXTRA: spin::Mutex<Option<fn(&mut dyn core::fmt::Write)>> = spin::Mutex::new(None);
+pub fn set_kobj_extra(f: fn(&mut dyn core::fmt::Write)) { *KOBJ_EXTRA.lock() = Some(f); }
+
 static KVM_OBJ_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
 pub fn set_kvm_hooks(get: fn(u32), put: fn(u32), count: fn() -> usize) {

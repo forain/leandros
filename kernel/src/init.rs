@@ -372,6 +372,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
+        let _ = write!(w, "usb_dev {}\n", usb::device_count());
+        crate::kmod::exports::usb_counts(w);
+        let (ctxs, objs, handles) = drivers::drm_device_interface::obj_counts();
+        let _ = write!(w, "gpu_ctx {}\ngpu_bo {}\ngpu_handle {}\n", ctxs, objs, handles);
+    });
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
