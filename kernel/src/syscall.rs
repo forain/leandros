@@ -16384,9 +16384,10 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            return match sched::exe_path(sched::tgid_of(pid), &mut kb) {
-                Some(len) => reply(&host_to_view(&kb[..len])),
-                None      => reply(b"/bin/init"),
+            // A file bound over another name is one file with two names: the one it was run by.
+            return match sched::exe_path_of(sched::tgid_of(pid), &mut kb) {
+                Some((len, m, _)) => reply(&host_to_view_hint(&kb[..len], match m { Some((ns, id, _)) if ns == sched::current_mntns() => id, _ => 0 })),
+                None => reply(b"/bin/init"),
             };
         }
     }
