@@ -6985,8 +6985,6 @@ fn sys_readlink(path: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The most of a link's target that [`backing_readlink`] reads.
-const LINK_READ_MAX: usize = 512;
 
 /// Readlink of one backing path on any filesystem; `None` when it is not a link.
 fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> { backing_link(backing).ok() }
