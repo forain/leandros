@@ -18,11 +18,12 @@
 - **Connection and calls.** One connection per mount, one session. Every request sits in a session slot, so a request repeated after a lost connection is carried out once. A `hard` mount (default) waits for the server for ever, but a killed process stops waiting; `soft` gives `EIO` and `softerr` `ETIMEDOUT` after `timeo` and `retrans`.
 - **Server restart.** The thread `nfs-state` renews the lease, makes a new session or client ID when the server asks for it, and reclaims the open files during the grace period. A file that cannot be reclaimed gives `EIO` from then on.
 - **Consistency** is close-to-open, as on Linux: `open()` asks the server and drops cached pages if the file changed; `close()`, `fsync()` and `msync()` return when the data is on the server's stable storage. In between, attributes are cached for 3 to 60 s (files) and 30 to 60 s (directories), changed with `acregmin` and its relatives, `actimeo` or `noac`.
-- **Writing.** Dirty pages stay in the page cache until close, fsync, or the periodic round. Small write-backs go as one stable write, larger ones as unstable writes plus COMMIT; a changed write verifier (the server restarted and lost them) sends the data again.
+- **Writing.** Dirty pages stay in the page cache until close, fsync, or the periodic round. Small write-backs go as one stable write, larger ones as unstable writes plus COMMIT; a changed write verifier (the server restarted and lost them) sends the data again. `sync(2)`, `syncfs(2)` and a reboot write everything back too. An append asks the server for the size first, so that clients that take turns do not overwrite each other; two at the same moment still can, as on Linux.
 - **Permissions** are the server's: each open and each directory search asks it (answers are kept as long as the attributes). A process whose user may not read a file does not get it from another user's cache either.
-- **Removed while open.** If the server does not keep such files, the file is renamed to `.nfs<number>` and removed after the last close.
+- **Removed while open.** If the server does not keep such files, the file is renamed to `.nfs<number>` and removed after the last close, by the user who removed it.
 - **Inode numbers** are the server's below 2^39. Larger numbers, and files on other file systems below the export, get a number of this mount, which is not the same after the next mount.
 - Also used where the server has them: SEEK (`SEEK_DATA`, `SEEK_HOLE`), ALLOCATE and DEALLOCATE (`fallocate`), COPY (`copy_file_range`), `user.*` extended attributes (RFC 8276).
+- **Memory and killed programs.** A mount remembers at most 65536 files and directories besides those in use. A killed program leaves only between requests; its request is seen through by `nfs-state`.
 
 Replies are untrusted input: every length is checked before memory is taken, and a reply that does not decode is an error of that call, not of the kernel.
 

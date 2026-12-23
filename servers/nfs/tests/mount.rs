@@ -410,6 +410,66 @@ fn two_writers_one_append() {
     fs.shutdown();
 }
 
+/// A directory without an end does not fill the memory; directories are forgotten as well.
+#[test]
+fn many_names() {
+    let s = Server::new();
+    let n = 3 * kenv::MAX_NODES;
+    for i in 0..n { s.put(ROOT_INO, format!("n{i:06}").as_bytes(), if i % 2 == 0 { ft::DIR } else { ft::REG }, 0o755, b""); }
+    let m = mount(&s, "");
+    let mut seen = 0;
+    let mut at = 0;
+    loop {
+        let mut l = Names { v: Vec::new(), last: at, room: 200 };
+        m.readdir(m.root(), at, true, &mut l).unwrap();
+        if l.v.is_empty() { break; }
+        at = l.last;
+        seen += l.v.len();
+        assert!(m.node_count() <= kenv::MAX_NODES + 512, "{}", m.node_count());
+    }
+    assert_eq!(seen, n + 2);
+    assert!(m.lookup(m.root(), b"n000000", &root()).is_ok());
+}
+
+/// Two clients append in turn: nothing is overwritten.
+#[test]
+fn two_clients_append() {
+    let s = Server::new();
+    let (a, b) = (mount(&s, ""), mount(&s, ""));
+    let (ia, ha) = create(&a, a.root(), b"log");
+    let ib = b.lookup(b.root(), b"log", &root()).unwrap().ino;
+    let (hb, _) = b.open(ib, 1, &root()).unwrap();
+    let mut want = Vec::new();
+    for i in 0..20u32 {
+        let l = format!("line {i}\n");
+        let (fs, ino, fh) = if i % 2 == 0 { (&a, ia, ha) } else { (&b, ib, hb) };
+        assert_eq!(fs.write_append(ino, fh, l.as_ptr(), l.len(), &root()).unwrap(), (l.len(), want.len() as u64));
+        fs.fsync(ino, fh, false).unwrap();
+        want.extend_from_slice(l.as_bytes());
+    }
+    close(&a, ia, ha);
+    close(&b, ib, hb);
+    assert_eq!(cat(&a, b"log"), want);
+}
+
+/// sync(2) and syncfs(2) reach the server, by the generic layer; an error is told.
+#[test]
+fn sync_writes_back() {
+    let s = Server::new();
+    let m = mount(&s, "");
+    let (ino, fh) = create(&m, m.root(), b"f");
+    write(&m, ino, fh, 0, b"data").unwrap();
+    let id = s.find(ROOT_INO, b"f").unwrap();
+    assert_eq!(s.stable(id), b"");
+    let mut msg = ipc::Message::empty();
+    msg.tag = proto::VFS_FSYNC;
+    msg.data[8..16].copy_from_slice(&proto::FSYNC_KIND_SYNC.to_le_bytes());
+    let r = m.sv.handle(kenv::host(), &msg, 1);
+    assert_eq!(i64::from_le_bytes(r.data[..8].try_into().unwrap()), 0);
+    assert_eq!(s.stable(id), b"data");
+    close(&m, ino, fh);
+}
+
 #[test]
 fn options() {
     let p = |src: &str, o: &str| {

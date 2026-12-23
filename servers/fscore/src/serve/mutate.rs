@@ -143,7 +143,8 @@ impl Serve {
             VFS_WRITE | VFS_PWRITE => return Some(self.m_write(host, msg, c, cx)),
             // sync(2) (kind 0, no arguments) and syncfs(2): the whole mount, not the file with id 0. A REMOTE mount (FUSE) keeps its own
             // sync handlers and the old message semantics.
-            VFS_FSYNC if (a(1) == FSYNC_KIND_SYNC || a(1) == FSYNC_KIND_SYNCFS) && !self.info.features.has(FsFeatures::REMOTE) => (|| { self.sync_msg(msg)?; Ok(0) })(),
+            VFS_FSYNC if (a(1) == FSYNC_KIND_SYNC || a(1) == FSYNC_KIND_SYNCFS)
+                && (!self.info.features.has(FsFeatures::REMOTE) || self.info.features.has(FsFeatures::OWN_SYNC)) => (|| { self.sync_msg(msg)?; Ok(0) })(),
             VFS_FSYNC => (|| {
                 self.fsync_msg(a(0), a(1) == 2)?;
                 Ok(0)

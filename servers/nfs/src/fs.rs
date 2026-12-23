@@ -16,11 +16,12 @@ use nfs4::proto::{acc, ft, st as nst, valid_name, OPEN_READ, OPEN_WRITE};
 use nfs4::{Client, Cred, Env, Error, Event, FileHandle, Open};
 use spin::Mutex;
 
-use crate::kenv;
+use crate::kenv::{self, MAX_NODES};
 use crate::opts::Opts;
 
 pub const NFS_MAGIC: u32 = 0x6969;
-const MAX_NODES: usize = 1 << 16;
+/// Nodes forgotten in one go when there are too many.
+const TRIM: usize = 2048;
 /// Page-cache keys have 40 bits for the inode number. Numbers from here on are ours, for files whose own number is larger, is taken,
 /// or belongs to another file system of the server.
 const PRIV_BASE: u64 = 1 << 39;
@@ -41,8 +42,13 @@ pub(crate) struct Hd {
 #[derive(Clone, Copy)]
 pub(crate) struct Local { pub size: u64, pub mtime_ns: i64 }
 
+/// A file to remove: directory, name, and who removed it first.
+type Silly = (FileHandle, Vec<u8>, Cred);
+
 pub(crate) struct Node {
     pub fh: FileHandle, pub kind: u32,
+    /// Last use for a request.
+    used: u64,
     attr: Attr, change: u64, expires: u64, life: u64,
     /// When the attributes were applied; an answer asked for earlier than that is old.
     stamp: u64,
@@ -60,11 +66,13 @@ pub(crate) struct Node {
     /// Has pages in the cache.
     pub cached: bool,
     /// Renamed instead of removed while open: (directory, name) to remove after the last close.
-    silly: Option<(FileHandle, Vec<u8>)>,
+    silly: Option<Silly>,
 }
 impl Node { fn idle(&self) -> bool { self.handles.is_empty() && self.keep.is_none() && self.local.is_none() && self.silly.is_none() } }
 
-pub(crate) struct St { pub nodes: BTreeMap<u64, Node>, by_fh: BTreeMap<FileHandle, u64>, next_priv: u64, next_fh: u64, removals: Vec<(FileHandle, Vec<u8>)> }
+pub(crate) struct St { pub nodes: BTreeMap<u64, Node>, by_fh: BTreeMap<FileHandle, u64>, next_priv: u64, next_fh: u64, removals: Vec<Silly>,
+    /// More nodes than this: some are forgotten.
+    trim_at: usize }
 
 /// Shared with the flush thread, which must not keep the mount alive.
 pub(crate) struct Flusher {
@@ -112,6 +120,7 @@ fn attr_of(a: &Attrs, gen: u32) -> Attr {
 
 impl NfsFs {
     pub fn mount(env: Arc<dyn Env>, o: Opts) -> R<Arc<NfsFs>> {
+        let _f = kenv::Finish::new();
         let r = kenv::random();
         let mut owner = b"LeandrOS NFSv4.2 ".to_vec();
         for b in r { owner.extend_from_slice(&[b"0123456789abcdef"[(b >> 4) as usize], b"0123456789abcdef"[(b & 15) as usize]]); }
@@ -121,7 +130,7 @@ impl NfsFs {
         let c = Client::start(env.clone(), cfg).map_err(eno)?;
         let (fh, a) = match c.mount_root(&o.path) { Ok(x) => x, Err(e) => { c.stop(); return Err(eno(e)); } };
         let mut fs = NfsFs {
-            c, env, o, st: Mutex::new(St { nodes: BTreeMap::new(), by_fh: BTreeMap::new(), next_priv: PRIV_BASE, next_fh: 1, removals: Vec::new() }),
+            c, env, o, st: Mutex::new(St { nodes: BTreeMap::new(), by_fh: BTreeMap::new(), next_priv: PRIV_BASE, next_fh: 1, removals: Vec::new(), trim_at: MAX_NODES }),
             sv: kenv::ServeBind::new(), maps: Mappings::new(), gates: Mutex::new(Default::default()), gate_ev: Event::new(),
             fl: Arc::new(Flusher { ev: Event::new(), all: AtomicBool::new(false), stop: AtomicBool::new(false), running: AtomicBool::new(false) }),
             root: 0, fsid: a.fsid, unlinked: AtomicU64::new(0), fragile: AtomicUsize::new(0), down: AtomicBool::new(false),
@@ -153,7 +162,9 @@ impl NfsFs {
         Cred::new(c.euid, c.egid, &c.groups[..(c.ngroups as usize).min(c.groups.len())])
     }
     pub(crate) fn node<T>(&self, ino: u64, f: impl FnOnce(&mut Node) -> T) -> R<T> { self.st.lock().nodes.get_mut(&ino).map(f).ok_or(ESTALE) }
-    pub(crate) fn fh(&self, ino: Ino) -> R<FileHandle> { self.node(ino.0, |n| n.fh) }
+    pub(crate) fn fh(&self, ino: Ino) -> R<FileHandle> { let now = self.env.now_ns(); self.node(ino.0, |n| { n.used = now; n.fh }) }
+    /// Nodes in the table (tests, statistics).
+    pub fn node_count(&self) -> usize { self.st.lock().nodes.len() }
     /// The server no longer knows the object: nothing cached about it is worth keeping.
     pub(crate) fn failed(&self, ino: Ino, e: Error) -> Errno {
         let e = self.err(e);
@@ -239,6 +250,7 @@ impl NfsFs {
     /// The node of file handle `fh`, made if needed, with fresh attributes.
     fn enter(&self, fh: &FileHandle, a: &Attrs, name: Option<(u64, &[u8])>, asked: u64) -> R<Entry> {
         if !a.usable() { return Err(EIO); }
+        self.trim(false);
         let mut old = None;
         let ino = {
             let mut s = self.st.lock();
@@ -259,7 +271,7 @@ impl NfsFs {
                     old = s.nodes.remove(&ino);
                     if let Some(o) = &old { s.by_fh.remove(&o.fh); }
                     s.by_fh.insert(*fh, ino);
-                    s.nodes.insert(ino, Node { fh: *fh, kind: kind_of(a.ftype), attr: attr_of(a, gen_of(fh)), change: a.change, expires: 0, life: 0, stamp: 0, mine: false,
+                    s.nodes.insert(ino, Node { fh: *fh, kind: kind_of(a.ftype), used: asked, attr: attr_of(a, gen_of(fh)), change: a.change, expires: 0, life: 0, stamp: 0, mine: false,
                         access: Vec::new(), name: None, link: None, verf: [0; 8], handles: BTreeMap::new(), keep: None, local: None, cached: false, silly: None });
                     ino
                 }
@@ -281,19 +293,21 @@ impl NfsFs {
         self.enter(fh, &a, name, asked)
     }
 
-    /// Forget nodes nobody uses: all but directories, or (over the limit) a part of the oldest.
+    /// Forget nodes nobody uses: all but directories, or (over the limit) some of those that were not used for the longest time.
+    /// A directory comes back by a new walk: the working directory of a task is a path.
     fn trim(&self, all: bool) {
         let gone: Vec<(u64, bool)> = {
             let mut s = self.st.lock();
-            if !all && s.nodes.len() <= MAX_NODES { return; }
+            if !all && s.nodes.len() <= s.trim_at { return; }
             let mut v: Vec<(u64, u64)> = Vec::new();
             if v.try_reserve_exact(s.nodes.len()).is_err() { return; }
-            // Directories stay: a working directory is known by its number only.
-            v.extend(s.nodes.iter().filter(|(_, n)| n.kind != S_IFDIR && n.idle()).map(|(i, n)| (n.stamp, *i)));
-            if !all { v.sort_unstable(); v.truncate(MAX_NODES / 4); }
+            v.extend(s.nodes.iter().filter(|(i, n)| **i != self.root && n.idle() && !(all && n.kind == S_IFDIR)).map(|(i, n)| (n.stamp.max(n.used), *i)));
+            if !all && v.len() > TRIM { v.select_nth_unstable(TRIM); v.truncate(TRIM); }
             let mut out = Vec::new();
             if out.try_reserve_exact(v.len()).is_err() { return; }
             for (_, i) in v { if let Some(n) = s.nodes.remove(&i) { s.by_fh.remove(&n.fh); out.push((i, n.cached)); } }
+            // Most are in use: do not look through all of them again for each new one.
+            s.trim_at = MAX_NODES.max(s.nodes.len() + TRIM / 2);
             out
         };
         if gone.is_empty() { return; }
@@ -405,8 +419,8 @@ impl NfsFs {
         if queued { nfs4::env::signal(&*self.env, &self.fl.ev); }
     }
     pub(crate) fn remove_silly(&self) {
-        while let Some((d, n)) = { let mut s = self.st.lock(); s.removals.pop() } {
-            let _ = self.c.remove(&Cred::ROOT, &d, &n);
+        while let Some((d, n, cred)) = { let mut s = self.st.lock(); s.removals.pop() } {
+            let _ = self.c.remove(&cred, &d, &n);
             let ino = self.st.lock().by_fh.get(&d).copied();
             if let Some(i) = ino { self.expire(Ino(i), true); }
         }
@@ -427,7 +441,7 @@ impl NfsFs {
         self.dir_changed(dir, ci);
         self.expire(Ino(ino), true);
         // Closed in the meantime: `reap` has run already and will not come again.
-        if self.node(ino, |n| { n.silly = Some((d, new)); n.name = None; n.handles.is_empty() })? { self.reap(Ino(ino)); }
+        if self.node(ino, |n| { n.silly = Some((d, new, *cred)); n.name = None; n.handles.is_empty() })? { self.reap(Ino(ino)); }
         Ok(true)
     }
 
@@ -474,7 +488,7 @@ fn flush_loop(env: &dyn Env, fl: &Flusher, w: &Weak<NfsFs>) {
         let seen = fl.ev.seq();
         if fl.stop.load(Acquire) { return; }
         let Some(fs) = w.upgrade() else { return };
-        if fl.all.swap(false, AcqRel) { fs.flush_all(); }
+        if fl.all.swap(false, AcqRel) { let _ = fs.flush_all(); }
         fs.flush_kept();
         fs.remove_silly();
         drop(fs);
@@ -487,7 +501,7 @@ impl NfsFs {
     /// End of the mount: write back, forget the pages, return the state, stop the threads.
     fn teardown(&self) {
         if self.down.swap(true, AcqRel) { return; }
-        self.flush_all();
+        let _ = self.flush_all();
         self.remove_silly();
         self.fl.stop.store(true, Release);
         nfs4::env::signal(&*self.env, &self.fl.ev);
@@ -508,32 +522,32 @@ impl NfsFs {
 }
 
 impl SuperOps for NfsFs {
-    fn info(&self) -> FsInfo {
+    fn info(&self) -> FsInfo { let _f = kenv::Finish::new();
         let l = self.c.limits();
-        let mut f = FsFeatures::REMOTE | FsFeatures::NOPERM;
+        let mut f = FsFeatures::REMOTE | FsFeatures::NOPERM | FsFeatures::OWN_SYNC;
         if l.xattr { f |= FsFeatures::XATTR; }
         if self.o.rdonly { f |= FsFeatures::RDONLY; }
         FsInfo { magic: NFS_MAGIC, name: "nfs4", features: FsFeatures(f), wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: l.name_max }
     }
     fn root(&self) -> Ino { Ino(self.root) }
-    fn statfs(&self) -> R<StatFs> {
+    fn statfs(&self) -> R<StatFs> { let _f = kenv::Finish::new();
         let a = self.c.statfs(&Self::cred_now(), &self.fh(Ino(self.root))?).map_err(|e| self.err(e))?;
         Ok(StatFs { magic: NFS_MAGIC, bsize: 4096, blocks: a.space_total / 4096, bfree: a.space_free / 4096, bavail: a.space_avail / 4096, files: a.files_total,
                     ffree: a.files_free, namelen: self.c.limits().name_max, frsize: 4096, flags: 0 })
     }
     /// `wait` = sync(2) and umount. Otherwise the periodic round, shared with other file systems: it must not wait for our server.
-    fn sync_fs(&self, wait: bool) -> R<()> {
-        if wait { self.flush_all(); return Ok(()); }
+    fn sync_fs(&self, wait: bool) -> R<()> { let _f = kenv::Finish::new();
+        if wait { return self.flush_all(); }
         self.fl.all.store(true, Release);
         nfs4::env::signal(&*self.env, &self.fl.ev);
         Ok(())
     }
-    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> { let a = self.attr(ino)?.0; if a.gen == gen.0 { Ok(a) } else { Err(ESTALE) } }
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> { let _f = kenv::Finish::new(); let a = self.attr(ino)?.0; if a.gen == gen.0 { Ok(a) } else { Err(ESTALE) } }
     fn trait_mutations(&self) -> bool { true }
     fn has_gate(&self) -> bool { true }
-    fn bind_serve(&self, s: Weak<dyn core::any::Any + Send + Sync>) { self.sv.bind(s); }
-    fn drop_caches(&self, _level: u32) { self.drop_all_pages(); self.trim(true); }
-    fn evict(&self, ino: Ino, _n: u64) {
+    fn bind_serve(&self, s: Weak<dyn core::any::Any + Send + Sync>) { let _f = kenv::Finish::new(); self.sv.bind(s); }
+    fn drop_caches(&self, _level: u32) { let _f = kenv::Finish::new(); self.drop_all_pages(); self.trim(true); }
+    fn evict(&self, ino: Ino, _n: u64) { let _f = kenv::Finish::new();
         let cached = {
             let mut s = self.st.lock();
             let Some(n) = s.nodes.get(&ino.0) else { return };
@@ -545,14 +559,13 @@ impl SuperOps for NfsFs {
         };
         if cached { self.forget_pages(ino.0); }
     }
-    fn shutdown(&self) { self.teardown(); }
+    fn shutdown(&self) { let _f = kenv::Finish::new(); self.teardown(); }
 }
 
 impl InodeOps for NfsFs {
-    fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { match self.lookup2(dir, name, cx)? { Lookup::Pos(e) => Ok(e), Lookup::Neg(_) => Err(ENOENT) } }
-    fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+    fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { let _f = kenv::Finish::new(); match self.lookup2(dir, name, cx)? { Lookup::Pos(e) => Ok(e), Lookup::Neg(_) => Err(ENOENT) } }
+    fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> { let _f = kenv::Finish::new();
         name_err(name)?;
-        self.trim(false);
         let (fh, t) = (self.fh(dir)?, self.env.now_ns());
         match self.c.lookup(&Self::cred(cx), &fh, name) {
             Ok(n) => self.enter(&n.fh, &n.attrs.ok_or(EIO)?, Some((dir.0, name)), t).map(Lookup::Pos),
@@ -560,12 +573,12 @@ impl InodeOps for NfsFs {
             Err(e) => Err(self.failed(dir, e)),
         }
     }
-    fn getattr(&self, ino: Ino) -> R<Attr> { self.attr(ino).map(|x| x.0) }
-    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> { self.attr(ino) }
-    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.ro()?; self.do_setattr(ino, None, sa, cx) }
-    fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.ro()?; self.do_setattr(ino, Some(fh), sa, cx) }
+    fn getattr(&self, ino: Ino) -> R<Attr> { let _f = kenv::Finish::new(); self.attr(ino).map(|x| x.0) }
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> { let _f = kenv::Finish::new(); self.attr(ino) }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { let _f = kenv::Finish::new(); self.ro()?; self.do_setattr(ino, None, sa, cx) }
+    fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { let _f = kenv::Finish::new(); self.ro()?; self.do_setattr(ino, Some(fh), sa, cx) }
 
-    fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
+    fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> { let _f = kenv::Finish::new();
         let cred = Self::cred_now();
         let (fh, up, mut verf) = self.node(dir.0, |n| (n.fh, n.name.as_ref().map(|x| x.0), n.verf))?;
         // READDIR has no "." and ".."; the server's cookies are all above 2, so 1 and 2 are free for them.
@@ -607,7 +620,7 @@ impl InodeOps for NfsFs {
             at = r.last;
         }
     }
-    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> { let _f = kenv::Finish::new();
         self.attr(ino)?; // drops the cached target if the link changed
         let (fh, hit) = self.node(ino.0, |n| (n.fh, n.link.clone()))?;
         let t = match hit {
@@ -622,7 +635,7 @@ impl InodeOps for NfsFs {
         out.extend_from_slice(&t);
         Ok(())
     }
-    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> { let _f = kenv::Finish::new();
         self.ro()?;
         if let NewNode::Reg = n {
             let (e, h) = self.create_open(dir, name, mode, 2, cx)?;
@@ -646,7 +659,7 @@ impl InodeOps for NfsFs {
         self.dir_changed(dir, r.cinfo);
         self.enter_opt(&r.fh, r.attrs, Some((dir.0, name)), t, &cred)
     }
-    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> { let _f = kenv::Finish::new();
         self.ro()?;
         name_err(name)?;
         let (fh, cred, t) = (self.fh(dir)?, Self::cred(cx), self.env.now_ns());
@@ -656,7 +669,7 @@ impl InodeOps for NfsFs {
         let e = match self.enter_opt(&o.fh, o.attrs, Some((dir.0, name)), t, &cred) { Ok(e) => e, Err(e) => { self.c.close_soon(&o.open); return Err(e); } };
         Ok((e, Some((self.hold(e.ino, o, cred, wr, false)?, OpenFlags(0)))))
     }
-    fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> {
+    fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> { let _f = kenv::Finish::new();
         let dir = self.node(ino.0, |n| n.kind == S_IFDIR)?;
         let mut want = 0;
         if mask & 4 != 0 { want |= acc::READ; }
@@ -664,8 +677,8 @@ impl InodeOps for NfsFs {
         if mask & 1 != 0 { want |= if dir { acc::LOOKUP } else { acc::EXECUTE }; }
         self.allowed(ino, &Self::cred(cx), want)
     }
-    fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> { if a == Access::Search { self.allowed(ino, &Self::cred(cx), acc::LOOKUP) } else { Ok(()) } }
-    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+    fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> { let _f = kenv::Finish::new(); if a == Access::Search { self.allowed(ino, &Self::cred(cx), acc::LOOKUP) } else { Ok(()) } }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { let _f = kenv::Finish::new();
         self.ro()?;
         name_err(name)?;
         let (src, d, cred) = (self.fh(ino)?, self.fh(dir)?, Self::cred(cx));
@@ -676,7 +689,7 @@ impl InodeOps for NfsFs {
         let a = self.c.getattr(&cred, &src).map_err(|e| self.failed(ino, e))?;
         self.enter(&src, &a, Some((dir.0, name)), t)
     }
-    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> { let _f = kenv::Finish::new();
         self.ro()?;
         name_err(name)?;
         let cred = Self::cred(cx);
@@ -687,7 +700,7 @@ impl InodeOps for NfsFs {
         self.unlinked.store(self.env.now_ns(), Relaxed);
         Ok(())
     }
-    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { let _f = kenv::Finish::new();
         self.ro()?;
         name_err(on)?;
         name_err(nn)?;
@@ -704,28 +717,28 @@ impl InodeOps for NfsFs {
         self.unlinked.store(self.env.now_ns(), Relaxed);
         Ok(())
     }
-    fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
+    fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> { let _f = kenv::Finish::new();
         self.xattr_ok(ns)?;
         let v = self.c.getxattr(&Self::cred_now(), &self.fh(ino)?, name).map_err(|e| self.failed(ino, e))?;
         out.try_reserve(v.len()).map_err(|_| ENOMEM)?;
         out.extend_from_slice(&v);
         Ok(v.len())
     }
-    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> { let _f = kenv::Finish::new();
         self.ro()?;
         self.xattr_ok(ns)?;
         self.c.setxattr(&Self::cred_now(), &self.fh(ino)?, name, v, flags & 3).map_err(|e| self.failed(ino, e))?;
         self.expire(ino, true);
         Ok(())
     }
-    fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+    fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> { let _f = kenv::Finish::new();
         if !self.c.limits().xattr { return Ok(()); }
         let v = self.c.listxattr(&Self::cred_now(), &self.fh(ino)?, b"user.").map_err(|e| self.failed(ino, e))?;
         out.try_reserve(v.len()).map_err(|_| ENOMEM)?;
         out.extend_from_slice(&v);
         Ok(())
     }
-    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> { let _f = kenv::Finish::new();
         self.ro()?;
         self.xattr_ok(ns)?;
         self.c.removexattr(&Self::cred_now(), &self.fh(ino)?, name).map_err(|e| self.failed(ino, e))?;
@@ -737,25 +750,26 @@ impl InodeOps for NfsFs {
 impl NfsFs { fn xattr_ok(&self, ns: XattrNs) -> R<()> { if ns == XattrNs::User && self.c.limits().xattr { Ok(()) } else { Err(EOPNOTSUPP) } } }
 
 impl FileOps for NfsFs {
-    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.do_open(ino, flags, cx) }
-    fn flush(&self, ino: Ino, fh: Fh) -> R<()> { if self.node(ino.0, |n| n.handles.get(&fh.0).is_some_and(|h| h.wr))? { self.flush_inode(ino, Some(fh)) } else { Ok(()) } }
-    fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode(ino, None); }
-    fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh) }
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { let _f = kenv::Finish::new(); self.do_open(ino, flags, cx) }
+    fn flush(&self, ino: Ino, fh: Fh) -> R<()> { let _f = kenv::Finish::new(); if self.node(ino.0, |n| n.handles.get(&fh.0).is_some_and(|h| h.wr))? { self.flush_inode(ino, Some(fh)) } else { Ok(()) } }
+    fn flush_pages(&self, ino: Ino) { let _f = kenv::Finish::new(); let _ = self.flush_inode(ino, None); }
+    fn release(&self, ino: Ino, fh: Fh) { let _f = kenv::Finish::new(); self.do_release(ino, fh) }
     /// Changes of directories are on the server's disk when their request is answered; write-back leaves nothing unstable behind.
-    fn fsync(&self, ino: Ino, fh: Fh, _datasync: bool) -> R<()> { if self.node(ino.0, |n| n.kind == S_IFREG)? { self.flush_inode(ino, Some(fh)) } else { Ok(()) } }
-    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> { self.read_at(ino, fh, off, dst, len) }
-    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+    fn fsync(&self, ino: Ino, fh: Fh, _datasync: bool) -> R<()> { let _f = kenv::Finish::new(); if self.node(ino.0, |n| n.kind == S_IFREG)? { self.flush_inode(ino, Some(fh)) } else { Ok(()) } }
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> { let _f = kenv::Finish::new(); self.read_at(ino, fh, off, dst, len) }
+    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> { let _f = kenv::Finish::new();
         self.ro()?;
         let _g = self.gate_of(ino)?;
         self.write_at(ino, fh, off, src, len, cx)
     }
-    fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
+    fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> { let _f = kenv::Finish::new();
         self.ro()?;
         let _g = self.gate_of(ino)?;
-        let size = self.attr(ino)?.0.size;
+        // The end as the server knows it now: another client may have appended. (What was not written back yet is counted too.)
+        let size = self.fetch(ino)?.0.size;
         Ok((self.write_at(ino, fh, size, src, len, cx)?, size))
     }
-    fn fallocate_fh(&self, ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> {
+    fn fallocate_fh(&self, ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> { let _f = kenv::Finish::new();
         self.ro()?;
         // Plain allocation, or a hole that keeps the size: what the protocol has, and Linux offers.
         let punch = match mode { 0 => false, 3 => true, _ => return Err(EOPNOTSUPP) };
@@ -768,7 +782,7 @@ impl FileOps for NfsFs {
         self.sv.drop_inode(ino.0);
         Ok(())
     }
-    fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, _cx: &Cx) -> R<u64> {
+    fn copy_file_range(&self, s: Ino, sfh: Fh, so: u64, d: Ino, dfh: Fh, doff: u64, len: u64, _cx: &Cx) -> R<u64> { let _f = kenv::Finish::new();
         self.ro()?;
         // Only one of two gates may be held at a time; the source is flushed before.
         self.flush_inode(s, None)?;
@@ -781,7 +795,7 @@ impl FileOps for NfsFs {
         self.sv.drop_inode(d.0);
         Ok(n)
     }
-    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
+    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> { let _f = kenv::Finish::new();
         if off >= size { return Err(ENXIO); }
         self.flush_inode(ino, None)?;
         let o = self.open_of(ino, fh, false)?;
@@ -795,4 +809,4 @@ impl FileOps for NfsFs {
     }
 }
 
-impl AddressSpaceOps for NfsFs { fn invalidate(&self, ino: Ino, _off: u64, _len: u64) { self.drop_clean_pages(ino); } }
+impl AddressSpaceOps for NfsFs { fn invalidate(&self, ino: Ino, _off: u64, _len: u64) { let _f = kenv::Finish::new(); self.drop_clean_pages(ino); } }

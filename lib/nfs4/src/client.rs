@@ -315,7 +315,9 @@ impl Client {
                 if s.stop == 2 { s.conn = None; drop(s); c.shutdown(); return Err(ENOTCONN); }
             }
             Err(_) => {
-                { let mut s = self.st.lock(); s.connecting = false; s.next_try = self.env.now_ns() + s.back; s.back = (s.back * 2).min(30 * SEC); }
+                // (Not for a caller that was killed meanwhile: that says nothing about the server.)
+                let killed = self.env.killed();
+                { let mut s = self.st.lock(); s.connecting = false; if !killed { s.next_try = self.env.now_ns() + s.back; s.back = (s.back * 2).min(30 * SEC); } }
                 signal(&*self.env, &self.chg);
             }
         }
@@ -663,6 +665,7 @@ impl Client {
     /// Like `run` for a request that names open files (one or two): if the server lost an open, it is regained and the request repeated.
     pub fn run_open<T>(&self, os: &[&Open], sh: Shape, build: &dyn Fn(&mut Ops, &[Stateid; 2]), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
         let mut tries = 0;
+        let end = match self.cfg.soft { Some(n) => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), None => u64::MAX };
         loop {
             // The stateids must be those of the session the request finally runs in, so they are read while building.
             let used = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -679,14 +682,14 @@ impl Client {
             match r {
                 Err(e) if e.is_state() && tries < 5 => {
                     tries += 1;
-                    for (o, u) in os.iter().zip(&used) { self.regain(o, u.load(Ordering::Relaxed))?; }
+                    for (o, u) in os.iter().zip(&used) { self.regain(o, u.load(Ordering::Relaxed), end)?; }
                 }
                 r => return r,
             }
         }
     }
 
-    fn regain(&self, o: &Open, used: u32) -> Res<()> {
+    fn regain(&self, o: &Open, used: u32, end: u64) -> Res<()> {
         loop {
             let seen = self.chg.seq();
             {
@@ -697,7 +700,9 @@ impl Client {
             }
             self.ask(0, need::CHECK);
             self.give_up(Who::User)?;
-            self.env.wait(&self.chg, seen, self.env.now_ns() + SEC);
+            let now = self.env.now_ns();
+            if now >= end { return Err(Error::Os(ETIMEDOUT)); }
+            self.env.wait(&self.chg, seen, end.min(now + SEC));
         }
     }
 
@@ -716,6 +721,9 @@ impl Client {
 
     /// OPEN with `target` as the current file handle; `how` encodes `openflag4` and `open_claim4`.
     pub(crate) fn open_with(&self, cred: &Cred, target: &FileHandle, access: u32, how: &dyn Fn(&mut Enc)) -> Res<Opened> {
+        // Closes nobody waited for: who opens more files helps with them, so that they do not pile up.
+        let late = { let mut s = self.st.lock(); if s.late.len() >= 64 { s.late.pop() } else { None } };
+        if let Some(l) = late { if !self.send_close(Who::User, &l) { self.close_later(l); } }
         // Room for the entry first, so nothing can fail once the server has opened the file.
         self.reserve_open()?;
         let owner = self.owners.fetch_add(1, Ordering::Relaxed);
@@ -765,11 +773,8 @@ impl Client {
         let _ = self.run_as(who, cred, Shape::ONCE, None, &|b| { b.putfh(fh); sid.enc(b.op(op::DELEGRETURN)); }, &|r| { r.op(op::PUTFH)?; r.op(op::DELEGRETURN) });
     }
 
-    /// Close without waiting, as Linux does: the state thread sends it. Only with many of them pending the caller has to wait.
-    pub fn close_soon(&self, o: &Arc<Open>) {
-        let full = self.st.lock().late.len() >= 64;
-        self.close_how(o, full && !self.env.killed());
-    }
+    /// Close without waiting, as Linux does: the state thread sends it.
+    pub fn close_soon(&self, o: &Arc<Open>) { self.close_how(o, false); }
     /// Close; a task that may not wait leaves the work to the state thread. Closing cannot fail for the user.
     pub fn close(&self, o: &Arc<Open>) { self.close_how(o, !self.env.killed()) }
     fn close_how(&self, o: &Arc<Open>, wait: bool) {

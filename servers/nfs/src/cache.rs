@@ -108,11 +108,20 @@ impl NfsFs {
         if all { Ok(()) } else { Err(EIO) }
     }
     fn inos(&self, f: impl Fn(&crate::fs::Node) -> bool) -> Vec<u64> { self.st.lock().nodes.iter().filter(|(_, n)| f(n)).map(|(i, _)| *i).collect() }
-    pub(crate) fn flush_all(&self) {
+    /// Everything, also after an error; the first one is the answer.
+    pub(crate) fn flush_all(&self) -> R<()> {
+        let mut res = Ok(());
         for i in self.inos(|n| n.cached || n.local.is_some()) {
             // Deferred pages again, a bounded number of times.
-            for _ in 0..4 { if !self.dirty(Ino(i)) || self.flush_inode(Ino(i), None).is_ok() || self.env.killed() { break; } }
+            let mut r = Ok(());
+            for _ in 0..4 {
+                if self.env.killed() { return Err(Errno(4)); }
+                r = if self.dirty(Ino(i)) { self.flush_inode(Ino(i), None) } else { Ok(()) };
+                if r.is_ok() { break; }
+            }
+            res = res.and(r);
         }
+        res
     }
     /// What files closed by their last writer still have to write.
     pub(crate) fn flush_kept(&self) { for i in self.inos(|n| n.keep.is_some()) { let _ = self.flush_inode(Ino(i), None); } }
@@ -124,7 +133,7 @@ impl NfsFs {
         let _ = self.node(ino, |n| { n.cached = false; n.local = None; });
     }
     pub(crate) fn drop_all_pages(&self) {
-        self.flush_all();
+        let _ = self.flush_all();
         for i in self.inos(|n| n.cached) {
             let used = self.node(i, |n| !n.handles.is_empty()).unwrap_or(false);
             if used || self.dirty(Ino(i)) { self.drop_clean_pages(Ino(i)); } else { self.forget_pages(i); }

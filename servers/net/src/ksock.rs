@@ -82,6 +82,8 @@ impl KSock {
             if self.shut.load(Ordering::Acquire) { return Err(107); }
             let r = f();
             if r != EAGAIN { return check(r).map(|n| n as usize); }
+            // A killed caller does not wait (a part of the record may be sent: the connection is given up).
+            if sched::signal::fatal_signal_pending() { return Err(4); }
             let now = sched::monotonic_ns();
             if now >= deadline { return Err(ETIMEDOUT); }
             let gen = sched::poll_retag_gen();

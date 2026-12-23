@@ -36,6 +36,15 @@ impl ServeBind {
     }
 }
 
+/// While one lives the task is not taken down in the middle of its work, even when its process is killed: requests, the sender's
+/// turn, slots and gates have others waiting for them. What waits looks at `Env::killed` and ends soon.
+pub struct Finish(());
+impl Finish {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Finish { finish_begin(); Finish(()) }
+}
+impl Drop for Finish { fn drop(&mut self) { finish_end(); } }
+
 #[cfg(feature = "kernel")]
 mod imp {
     use super::*;
@@ -53,6 +62,10 @@ mod imp {
     /// # Safety
     /// The kernel side must be valid for `n` bytes.
     pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, n: usize) -> usize { unsafe { sched::uaccess::copy_raw(dst, src, n) } }
+    pub fn finish_begin() { sched::ksync::must_finish_begin() }
+    pub fn finish_end() { sched::ksync::must_finish_end() }
+    /// Nodes of one mount at most, apart from those in use.
+    pub const MAX_NODES: usize = 1 << 16;
     pub fn cred_of(pid: u32) -> xattr::Cred { vfs_server::cred_of(pid) }
     pub fn current_pid() -> u32 { sched::current_pid() as u32 }
     pub fn realtime_ns() -> u64 { sched::realtime_ns() }
@@ -119,6 +132,9 @@ mod imp {
         static CRED: RefCell<xattr::Cred> = RefCell::new(xattr::Cred::new(0, 0));
         static EXEC: Cell<bool> = const { Cell::new(false) };
     }
+    pub fn finish_begin() {}
+    pub fn finish_end() {}
+    pub const MAX_NODES: usize = 4096;
     pub fn cred_of(_pid: u32) -> xattr::Cred { CRED.with(|c| c.borrow().clone()) }
     pub fn current_pid() -> u32 { 1 }
     pub fn realtime_ns() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) }

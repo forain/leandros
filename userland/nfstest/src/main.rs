@@ -23,6 +23,7 @@ extern "C" {
     fn umount2(dst: *const c_char, flags: c_int) -> c_int;
     fn mmap(a: *mut c_void, n: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(a: *mut c_void, n: usize) -> c_int;
+    fn sync();
     fn msync(a: *mut c_void, n: usize, flags: c_int) -> c_int;
 }
 const MNT: &str = "/tmp/nfsmnt";
@@ -184,6 +185,45 @@ fn server_restart(s: &Arc<Server>) -> Res {
     want("server data", s.stable(s.find(ROOT_INO, b"restart").unwrap_or(0)) == data)?;
     want("read back", e("read", fs::read(p("restart")))? == data)
 }
+/// sync(2) writes back what no program has closed.
+fn sync_all(s: &Arc<Server>) -> Res {
+    let data = pattern(50_000);
+    let mut f = e("create", File::create(p("synced")))?;
+    e("write", f.write_all(&data))?;
+    unsafe { sync() };
+    want("server data", s.stable(s.find(ROOT_INO, b"synced").unwrap_or(0)) == data)
+}
+/// A process with threads is killed while they use the mount and the server does not answer: the mount goes on for the others.
+fn killed_in_a_call(s: &Arc<Server>) -> Res {
+    let me = e("own program", std::env::current_exe())?;
+    for i in 0..4u64 {
+        let mut c = e("start", Command::new(&me).arg("--busy").spawn())?;
+        std::thread::sleep(Duration::from_millis(300));
+        for o in [op::OPEN, op::GETATTR, op::WRITE] { s.fault(o, Fault::Silent); }
+        std::thread::sleep(Duration::from_millis(100 + 70 * i));
+        e("kill", c.kill())?;
+        e("wait", c.wait())?;
+        let t = Instant::now();
+        let n = format!("after-{i}");
+        e("write", fs::write(p(&n), b"alive"))?;
+        want("read back", e("read", fs::read(p(&n)))? == b"alive")?;
+        for k in 0..4 { let _ = fs::write(p(&format!("busy-{k}")), b"x"); }
+        want("the mount answers soon", t.elapsed() < Duration::from_secs(20))?;
+    }
+    Ok(())
+}
+/// The process that `killed_in_a_call` kills.
+fn busy() -> ! {
+    for k in 0..4 {
+        std::thread::spawn(move || loop {
+            let n = p(&format!("busy-{k}"));
+            if let Ok(mut f) = OpenOptions::new().append(true).create(true).open(&n) { let _ = f.write_all(&[7; 5000]); }
+            let _ = fs::metadata(&n);
+            let _ = fs::remove_file(&n);
+        });
+    }
+    loop { std::thread::sleep(Duration::from_secs(1)); }
+}
 fn busy_and_unmount(s: &Arc<Server>) -> Res {
     let f = e("open", File::open(p("big")))?;
     want("umount with an open file is EBUSY", umount_it(0) == EBUSY)?;
@@ -195,6 +235,7 @@ fn busy_and_unmount(s: &Arc<Server>) -> Res {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--true") { return; }
+    if std::env::args().nth(1).as_deref() == Some("--busy") { busy(); }
     let srv = Server::new();
     let l = TcpListener::bind("127.0.0.1:0").expect("listen");
     let port = l.local_addr().expect("address").port();
@@ -207,9 +248,9 @@ fn main() {
         ENODEV => { println!("nfstest: SKIP (this kernel has no NFS client)"); return; }
         n => { println!("mount: FAIL (errno {n})"); exit(1); }
     }
-    let cases: [(&str, fn(&Arc<Server>) -> Res); 11] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
+    let cases: [(&str, fn(&Arc<Server>) -> Res); 13] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
         ("directories", directories), ("mapping", mapping), ("removed_while_open", removed_while_open), ("permissions", permissions), ("execute", execute),
-        ("server_restart", server_restart), ("busy_and_unmount", busy_and_unmount)];
+        ("server_restart", server_restart), ("sync", sync_all), ("killed_in_a_call", killed_in_a_call), ("busy_and_unmount", busy_and_unmount)];
     let mut bad = 0;
     for (n, f) in cases {
         match f(&srv) { Ok(()) => println!("nfs_{n}: PASS"), Err(w) => { bad += 1; println!("nfs_{n}: FAIL ({w})"); } }
