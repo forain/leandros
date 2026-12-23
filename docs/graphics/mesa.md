@@ -76,7 +76,7 @@ The zig route was replaced because the GPU drivers needed a C++ runtime and (for
 
 llvmpipe was built (Alpine, LLVM 19) when software rendering was still the plan, and crashed at screen creation on LeandrOS while the identical binary ran on Linux. The root cause was the kernel, not LLVM: `sys_mmap` honoured a non-`MAP_FIXED` address hint verbatim and its bump allocator did not account for hinted mappings, so a later unhinted allocation collided with a JIT region and failed with `ENOMEM`. Linux treats the hint as advisory (now fixed: `cb5a466`). A separate "null `__DRI*` extension" crash was likewise the kernel: `mincore` was a stub returning success, so Mesa's `_eglPointerIsDereferenceable((void*)3)` said yes and misread a `wl_egl_window` version field as a pointer (`30a4cb9`). Both are lessons in reading a userland crash as a kernel conformance bug first.
 
-With the [GPU-only policy](README.md#gpu-only-rendering-policy), a faster software renderer stopped being a goal; softpipe is kept only so a guest without host 3D can still run headless tests, and a COSMIC session on it requires an explicit opt-in.
+With the [GPU-only policy](README.md#gpu-only-rendering-policy), a faster software renderer stopped being a goal; softpipe is kept only so a guest without host 3D can still run headless tests, and a COSMIC session on it requires an explicit opt-in. `kms_swrast` needs card0: the render node refuses dumb buffers and framebuffers as Linux does.
 
 ### Packaging landmines
 

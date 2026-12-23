@@ -38,9 +38,14 @@ impl EventQ {
         let mut u = [0u8; 64];
         u[0..4].copy_from_slice(&data0.to_le_bytes());
         let ev = Ev { ty, id, u, seq: s.seq.wrapping_sub(1), ts_ns: monotonic_ns() };
+        self.push(ev);
+        true
+    }
+
+    /// Queue `ev`; a full queue loses its oldest event.
+    fn push(&mut self, ev: Ev) {
         if self.q.len() >= MAX_QUEUED { self.q.pop_front(); }
         self.q.push_back(ev);
-        true
     }
 
     /// The initial V4L2_EVENT_CTRL of a SEND_INITIAL subscription (changes = value|flags|range).
@@ -56,7 +61,8 @@ impl EventQ {
         p32(&mut u, 24, max as u32);
         p32(&mut u, 28, step as u32);
         p32(&mut u, 32, def as u32);
-        self.q.push_back(Ev { ty: EVENT_CTRL_T, id, u, seq: s.seq.wrapping_sub(1), ts_ns: monotonic_ns() });
+        let ev = Ev { ty: EVENT_CTRL_T, id, u, seq: s.seq.wrapping_sub(1), ts_ns: monotonic_ns() };
+        self.push(ev);
     }
 
     /// `sup` = whether this device generates `ty`.

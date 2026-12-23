@@ -29,7 +29,7 @@
 //! than what a fixed inline buffer per slot could afford.
 //!
 //! The fields those structures are derived from — `path`, `in_use`,
-//! `ephemeral`, `link_to` — are private to this module, and an entry cannot
+//! `ephemeral`, `snap`, `link_to` — are private to this module, and an entry cannot
 //! be built outside it, so every change to them goes through a `TmpPool`
 //! method and the index cannot drift. `TmpPool` derefs to the entry slice,
 //! so all other fields are read and written as before.
@@ -64,6 +64,30 @@ pub(crate) enum TmpMnt {
     Gone(u8),
 }
 
+/// What the kernel made a slot for. Nothing a program does to a file, its name included, changes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Snap {
+    /// Not a snapshot: a file, directory, memfd, ...
+    No,
+    /// Text or directory of /proc; `System`: `PSYS_ORIGIN` has its path.
+    Proc,
+    System,
+    /// Text of a cgroup file.
+    Cgroup,
+    /// A file of /proc or of a cgroup opened for writing: what a write sets.
+    Set(SnapSet),
+}
+/// With the thread, slot or file it is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapSet {
+    Comm(u32), Oom(u32),
+    /// uid_map, gid_map, setgroups.
+    NsMap(usize),
+    Cgroup(sched::cgroup::CgId, crate::cgroupfs::F),
+    NetCtl(usize), NsLimit(usize), Inotify(usize),
+    Hvs, Duid, DrmHold, Timer, AsFree, DropCaches, CallTrace,
+}
+
 type XattrArena = [u8; xattr::TMP_XATTR_ARENA];
 /// What a slot without an arena reads as: no attributes.
 static EMPTY_XATTR: XattrArena = [0u8; xattr::TMP_XATTR_ARENA];
@@ -80,6 +104,7 @@ pub(crate) struct TmpFileEntry {
     /// remain). Owned by the fd rather than by a name: invisible to lookup and
     /// to getdents64, and freed on close (see `tmp_release_ephemeral`).
     ephemeral: bool,
+    snap:     Snap,
     /// Lost its name while still referenced (`make_nameless`): readlink of
     /// a descriptor reads `<path> (deleted)`, as Linux d_path.
     unlinked: bool,
@@ -124,7 +149,7 @@ pub(crate) struct TmpFileEntry {
 
 impl TmpFileEntry {
     const fn empty() -> Self {
-        Self { path: alloc::vec::Vec::new(), in_use: false, ephemeral: false, unlinked: false, on: TmpMnt::Off,
+        Self { path: alloc::vec::Vec::new(), in_use: false, ephemeral: false, snap: Snap::No, unlinked: false, on: TmpMnt::Off,
                link_to: 0, link: alloc::vec::Vec::new(), len: 0,
                is_dir: false, is_fifo: false, is_link: false, is_sock: false, sock_id: 0, devtype: 0, rdev: 0,
                mode: 0, uid: 0, gid: 0,
@@ -133,6 +158,7 @@ impl TmpFileEntry {
     #[inline] pub(crate) fn path(&self) -> &[u8] { &self.path }
     #[inline] pub(crate) fn in_use(&self) -> bool { self.in_use }
     #[inline] pub(crate) fn ephemeral(&self) -> bool { self.ephemeral }
+    #[inline] pub(crate) fn snap(&self) -> Snap { self.snap }
     #[inline] pub(crate) fn unlinked(&self) -> bool { self.unlinked }
     /// Raw hard-link field: owner + 1, or 0 when this slot owns its bytes.
     #[inline] pub(crate) fn link_to(&self) -> usize { self.link_to }
@@ -368,13 +394,17 @@ impl TmpPool {
     pub(crate) fn count(&self) -> usize { self.count }
 
     /// Reset slot `idx` to a fresh in-use entry with `path` (all other fields
-    /// zero, no xattrs). `ephemeral` claims it as an fd-owned, unnamed slot.
-    /// Callers have length-checked `path` against `MAX_TMP_PATH`.
-    pub(crate) fn claim(&mut self, idx: usize, path: &[u8], ephemeral: bool) {
+    /// zero, no xattrs). Callers have length-checked `path` against `MAX_TMP_PATH`.
+    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No) }
+    /// The same for a snapshot of the kernel: an fd-owned slot that no lookup finds. `path` is only what readlink of the fd shows.
+    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap) }
+    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap) {
+        let ephemeral = snap != Snap::No;
         self.release(idx);
         let e = &mut self.e[idx];
         e.in_use = true;
         e.ephemeral = ephemeral;
+        e.snap = snap;
         e.unlinked = false;
         self.next_ino = (self.next_ino + 1) % 0x1000_0000;
         e.ino = 0x2000_0000 + self.next_ino;
