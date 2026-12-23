@@ -5336,38 +5336,49 @@ impl TblSlot {
 
 /// Lock `pid`'s table into `slot` (reusing it if it already holds that
 /// table). None: the process has no table (or it exited).
-fn find_tbl<'a>(pid: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
-    let pid = tbl_key(pid);
-    if !slot.holds(pid) {
-        let t = table_ref(pid)?;
-        slot.lock(t);
-        if !slot.holds(pid) {
-            // A dead table: from a stale cache entry, or the process exited
-            // after the lookup. Ask the map once more.
-            slot.release();
-            let t = table_ref_uncached(pid)?;
-            slot.lock(t);
-            if !slot.holds(pid) { slot.release(); return None; }
-        }
+fn find_tbl<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
+    loop {
+        let pid = tbl_key(who);
+        let found = lock_tbl(pid, slot);
+        // The owner of a shared table may have left it to the others since the key was read, and have a new one under it.
+        if tbl_key(who) == pid { return if found { Some(slot.get()) } else { None }; }
+        slot.release();
     }
-    Some(slot.get())
+}
+
+/// Lock the table with the key `pid` into `slot`. false: there is none.
+fn lock_tbl(pid: u32, slot: &mut TblSlot) -> bool {
+    if slot.holds(pid) { return true; }
+    let Some(t) = table_ref(pid) else { return false };
+    slot.lock(t);
+    if slot.holds(pid) { return true; }
+    // A dead table: from a stale cache entry, or the process exited after the
+    // lookup. Ask the map once more.
+    slot.release();
+    let Some(t) = table_ref_uncached(pid) else { return false };
+    slot.lock(t);
+    if !slot.holds(pid) { slot.release(); return false; }
+    true
 }
 
 /// `find_tbl`, creating an empty table for a process that has none. A table
 /// whose process exited while this waited for its lock is dead; the retry
 /// then finds no table in the map and creates one, as the old global lock
 /// would have.
-fn get_or_create<'a>(pid: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
-    let pid = tbl_key(pid);
-    if find_tbl(pid, slot).is_some() { return Some(slot.get()); }
-    for _ in 0..4 {
-        if slot.holds(pid) { break; }
-        let t = table_ref_or_create(pid);
-        slot.lock(t);
-        if slot.holds(pid) { break; }
+fn get_or_create<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTable> {
+    loop {
+        let pid = tbl_key(who);
+        let mut found = lock_tbl(pid, slot);
+        for _ in 0..4 {
+            if found { break; }
+            let t = table_ref_or_create(pid);
+            slot.lock(t);
+            found = slot.holds(pid);
+            if !found { slot.release(); }
+        }
+        if tbl_key(who) == pid { return if found { Some(slot.get()) } else { None }; } // as in `find_tbl`
         slot.release();
     }
-    if slot.holds(pid) { Some(slot.get()) } else { None }
 }
 
 /// [`with_tbl`] for an exact table id, with no thread translation.
@@ -14849,7 +14860,11 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         drop(tbls);
         let mine = if !lless && thread_view { find_tbl(pid, &mut TblSlot::new()).map_or(0, |t| collect(t)) } else { 0 };
         let nfds = if !lless && !thread_view {
-            with_tbl_raw(leader_key(tgt), &mut collect).unwrap_or(0)
+            loop {
+                let key = leader_key(tgt);
+                let n = with_tbl_raw(key, &mut collect).unwrap_or(0);
+                if leader_key(tgt) == key { break n; } // as in `find_tbl`
+            }
         } else { mine };
         let fds = &fdbuf[..nfds];
         let (mut tbls2, mut own2) = (TblSlot::new(), None);
