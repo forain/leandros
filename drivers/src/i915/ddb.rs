@@ -93,6 +93,17 @@ mod tests {
 /// a transition WM only with IPC). `clk` pixel rate kHz, `ddb` the plane's
 /// DDB blocks. Fixed16 math as Linux's (values * 65536).
 pub fn skl_plane_wm(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
+    skl_plane_wm_lx(lat, clk, htot, width, ddb, false)
+}
+
+/// The same for an X-tiled plane: every enabled level's latency is 15 us longer (Linux
+/// `skl_compute_plane_wm`, the gen9 memory bandwidth workaround `skl_needs_memory_bw_wa`) and a
+/// line has no extra block (`skl_compute_wm_params`, below display version 10).
+pub fn skl_plane_wm_x(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
+    skl_plane_wm_lx(lat, clk, htot, width, ddb, true)
+}
+
+fn skl_plane_wm_lx(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32, x_tiled: bool) -> [u32; 9] {
     const CPP: u64 = 4;
     const BLK: u64 = 512;
     let mut out = [0u32; 9];
@@ -100,11 +111,12 @@ pub fn skl_plane_wm(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -
     let htot = htot as u64;
     let bytes_per_line = width as u64 * CPP;
     // Linear: DIV_ROUND_UP(bytes, 512) + 1.
-    let pbpl = (bytes_per_line + BLK - 1) / BLK + 1;
+    let pbpl = (bytes_per_line + BLK - 1) / BLK + !x_tiled as u64;
     let linetime_us = (htot * 1000 + clk - 1) / clk;
     for level in 0..8 {
         let latency = lat[level] as u64;
         if latency == 0 { break; }
+        let latency = if x_tiled { latency + 15 } else { latency };
         // skl_wm_method1: latency * rate * cpp / (1000 * 512), fixed16.
         let m1 = (latency * clk * CPP << 16) / (1000 * BLK);
         // skl_wm_method2: DIV_ROUND_UP(latency * rate, htotal * 1000) * pbpl.
@@ -180,22 +192,20 @@ pub fn skl_plane_wm_y_rc(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u
 
 /// Watermarks of a primary plane that may be scanned out linear, X-tiled or
 /// Y-tiled by the same modeset (the modifier of a later flip is not known when
-/// they are programmed): per level the larger of the linear and the Y-tiled
-/// blocks and lines, enabled only where both fit. Safe for every modifier;
+/// they are programmed): per level the largest of the linear, X-tiled and Y-tiled
+/// blocks and lines, enabled only where all fit. Safe for every modifier;
 /// linear and X-tiled pay with possibly fewer enabled levels, never an underrun.
 pub fn skl_plane_wm_scanout(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
-    let l = skl_plane_wm(lat, clk, htot, width, ddb);
     // Render-compressed Y (CCS) is among the modifiers a later flip may use.
-    let y = skl_plane_wm_y_rc(lat, clk, htot, width, ddb, true);
-    // Y level 0 does not fit (only a very wide pipe with a tiny DDB share):
+    let all = [skl_plane_wm(lat, clk, htot, width, ddb), skl_plane_wm_x(lat, clk, htot, width, ddb), skl_plane_wm_y_rc(lat, clk, htot, width, ddb, true)];
+    // Level 0 of a tiled one does not fit (only a very wide pipe with a tiny DDB share):
     // keep the linear levels so the modeset still works.
-    if y[0] >> 31 == 0 { return l; }
+    if all.iter().any(|w| w[0] >> 31 == 0) { return all[0]; }
     let mut out = [0u32; 9];
     for i in 0..8 {
-        if l[i] >> 31 == 0 || y[i] >> 31 == 0 { break; }
-        let blocks = (l[i] & 0x3FF).max(y[i] & 0x3FF);
-        let lines = (l[i] >> 14 & 0x1F).max(y[i] >> 14 & 0x1F);
-        out[i] = 1 << 31 | lines << 14 | blocks;
+        if all.iter().any(|w| w[i] >> 31 == 0) { break; }
+        let max = |f: fn(u32) -> u32| all.iter().map(|w| f(w[i])).max().unwrap_or(0);
+        out[i] = 1 << 31 | max(|v| v >> 14 & 0x1F) << 14 | max(|v| v & 0x3FF);
     }
     out
 }
