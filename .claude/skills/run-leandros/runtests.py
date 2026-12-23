@@ -1521,6 +1521,7 @@ HOST_TIMEOUTS["ext4rotest.py"] = 3600
 HOST_TIMEOUTS["ext4rwtest.py"] = 3600
 HOST_TIMEOUTS["ext4modtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
+HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
 HOST_TIMEOUTS["suitetest.py"] = 1800
 HOST_TIMEOUTS["s3guesttest.py"] = 900
 HOST_TIMEOUTS["batlowtest.py"] = 2100  # own line: the table above conflicts in every merge
