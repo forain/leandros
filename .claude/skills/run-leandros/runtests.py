@@ -840,6 +840,8 @@ SUITES = {
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],
+    # Boot self test of keyed poll wakes: a colliding key wakes nobody, the real one does (own boot: sched.keyselftest=1).
+    "keysel": ["/bin/sh -c 'i=0; while [ $i -lt 90 ]; do dmesg | grep -q \"KEYSELFTEST. result=\" && break; sleep 1; i=$((i+1)); done; dmesg | grep KEYSELFTEST; dmesg | grep -q \"KEYSELFTEST. result=PASS\"'"],
     # Scheduler fairness / latency across CPUs (lane starvefix): relative-lag migration must keep CPU hogs fair
     # (schedstress fair), wakes prompt, and no spinner starved.
     "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
@@ -2302,6 +2304,8 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
+    if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same
