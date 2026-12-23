@@ -289,8 +289,21 @@ const fn level_span(level: u32) -> u64 {
     1u64 << (12 + 9 * (3 - level))
 }
 
+/// Table frames that [`Stage2::unmap_keep`] took out of the tree. A CPU may still walk them through what its TLB holds of the
+/// levels above, so they go back with [`Stage2::free_tables`], after the TLB flush.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tables(u64);
+impl Tables {
+    /// None were taken out.
+    pub fn is_empty(&self) -> bool { self.0 == 0 }
+}
+
 pub struct Stage2<A: FrameAlloc, F: PteFormat = Arm64S2> {
     alloc: A,
+    /// List of the frames taken out by the unmap that runs. Each is empty but for its first entry, which has the address of
+    /// the next one: a page address is an invalid entry, so a CPU that looks finds nothing mapped.
+    dead: u64,
     geo: Geometry,
     root_pa: u64,
     root: *mut u64,
@@ -313,7 +326,7 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
             alloc.free_pages(pa, geo.root_pages);
             return Err((S2Err::RootAlign, alloc));
         }
-        Ok(Stage2 { alloc, geo, root_pa: pa, root: p, leaves: 0, _f: core::marker::PhantomData })
+        Ok(Stage2 { alloc, dead: 0, geo, root_pa: pa, root: p, leaves: 0, _f: core::marker::PhantomData })
     }
 
     pub fn geometry(&self) -> Geometry { self.geo }
@@ -487,15 +500,33 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
         true
     }
 
+    /// [`unmap_keep`](Self::unmap_keep) for tables that no CPU uses: the empty ones are freed at once.
+    pub fn unmap(&mut self, ipa: u64, len: u64, f: impl FnMut(u64)) -> usize {
+        let (n, t) = self.unmap_keep(ipa, len, f);
+        self.free_tables(t);
+        n
+    }
+
+    /// Free tables that were taken out before the last TLB flush.
+    pub fn free_tables(&mut self, t: Tables) {
+        let mut pa = t.0;
+        while pa != 0 {
+            let next = unsafe { self.alloc.ptr(pa).read_volatile() };
+            self.alloc.free(pa);
+            pa = next;
+        }
+    }
+
     /// Unmap `[ipa, ipa+len)` (page aligned; clamped to the IPA space),
-    /// calling `f(pa)` for every page that was mapped, then freeing table
-    /// frames that became empty (never the root). Returns the page count.
-    /// The caller must invalidate the TLB for the range before reusing or
-    /// freeing the frames reported to `f`.
-    pub fn unmap(&mut self, ipa: u64, len: u64, mut f: impl FnMut(u64)) -> usize {
-        if len == 0 || ipa % PAGE_SIZE != 0 { return 0; }
+    /// calling `f(pa)` for every page that was mapped, and take out the table
+    /// frames that became empty (never the root). Returns the page count and
+    /// the tables. The caller must invalidate the TLB for the range before it
+    /// reuses or frees the frames reported to `f` or the tables, also when
+    /// there were only tables.
+    pub fn unmap_keep(&mut self, ipa: u64, len: u64, mut f: impl FnMut(u64)) -> (usize, Tables) {
+        if len == 0 || ipa % PAGE_SIZE != 0 { return (0, Tables(0)); }
         let limit = 1u64 << self.geo.ipa_bits;
-        if ipa >= limit { return 0; }
+        if ipa >= limit { return (0, Tables(0)); }
         let end = ipa.saturating_add(len).min(limit);
         let end = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut count = 0usize;
@@ -512,13 +543,18 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
                 let empty = self.unmap_table(child_pa, sl + 1, base, ipa, end, &mut f, &mut count);
                 if empty {
                     unsafe { self.root.add(i).write_volatile(0); }
-                    self.alloc.free(child_pa);
+                    self.take_out(child_pa);
                 }
             }
             i += 1;
         }
         self.leaves -= count;
-        count
+        (count, Tables(core::mem::take(&mut self.dead)))
+    }
+
+    fn take_out(&mut self, pa: u64) {
+        unsafe { self.alloc.ptr(pa).write_volatile(self.dead); }
+        self.dead = pa;
     }
 
     /// Returns true when the table at `pa` is entirely empty afterwards.
@@ -540,7 +576,7 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
                 let child = F::addr(e);
                 if self.unmap_table(child, level + 1, eb, start, end, f, count) {
                     unsafe { table.add(i).write_volatile(0); }
-                    self.alloc.free(child);
+                    self.take_out(child);
                 } else {
                     any_left = true;
                 }

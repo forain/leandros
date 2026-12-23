@@ -199,6 +199,23 @@ macro_rules! shared_s2_tests {
             }
 
             #[test]
+            fn empty_tables_stay_until_they_are_freed() {
+                let (mut s, a) = mk(40);
+                for i in 0..3u64 { s.map(0x4000_0000 + i * 0x20_0000, 0x9000_0000, Perm::RW, Attr::Normal).unwrap(); }
+                let live = a.live();
+                let (n, t) = s.unmap_keep(0, 1 << 40, |_| ());
+                assert_eq!(n, 3);
+                assert!(!t.is_empty());
+                assert_eq!(a.live(), live, "a CPU may still walk them");
+                // The next user of the tree does not get in the way.
+                s.map(0x4000_0000, 0x9000_0000, Perm::RW, Attr::Normal).unwrap();
+                s.free_tables(t);
+                assert_eq!(a.live(), $roots + $tables);
+                assert!(s.unmap_keep(0x8000_0000, 4096, |_| panic!()).1.is_empty());
+                assert_eq!(s.walk(0x4000_0000), Some((0x9000_0000, Perm::RW)));
+            }
+
+            #[test]
             fn unmap_partial_keeps_neighbours() {
                 let (mut s, a) = mk(40);
                 for i in 0..4u64 { s.map(0x4000_0000 + i * 4096, 0x9000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
