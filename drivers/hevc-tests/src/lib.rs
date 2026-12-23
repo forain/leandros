@@ -1,4 +1,4 @@
-//! Host tests for the HEVC phase-1 command builder; `job.rs` and `regs.rs` are included verbatim.
+//! Host tests for the HEVC phase-1 command builder; the `rpi_hevc` files are included verbatim.
 extern crate alloc;
 
 #[path = "../../src/rpi_hevc/regs.rs"]
@@ -12,6 +12,11 @@ pub mod sizing;
 #[path = "../../src/rpi_hevc/job.rs"]
 pub mod job;
 
+#[path = "../../src/rpi_hevc/front.rs"]
+pub mod front;
+
+#[cfg(test)]
+mod front_ts_tests;
 #[cfg(test)]
 mod sand30_tests;
 

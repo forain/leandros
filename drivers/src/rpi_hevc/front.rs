@@ -92,7 +92,11 @@ pub struct Front {
     announced: Option<Geom>,
     pic: Option<PendingPic>,
     carry: Vec<u8>,
+    /// Timestamp of the buffer the carried NAL started in: its picture's, whatever follows.
+    carry_ts: Ts,
     backlog: Vec<u8>,
+    /// The first bytes of the backlog that come from a carried NAL, and their timestamp.
+    backlog_head: (usize, Ts),
     backlog_ts: Ts,
     backlog_more: bool,
     info: VecDeque<(u32, Ts, bool)>,
@@ -129,7 +133,7 @@ fn offset_in(data: &[u8], nal: &[u8]) -> usize {
 impl Front {
     pub fn new() -> Front {
         Front {
-            announced: None, pic: None, carry: Vec::new(), backlog: Vec::new(), backlog_ts: (0, 0), backlog_more: false,
+            announced: None, pic: None, carry: Vec::new(), carry_ts: (0, 0), backlog: Vec::new(), backlog_head: (0, (0, 0)), backlog_ts: (0, 0), backlog_more: false,
             info: VecDeque::new(), scratch: alloc::vec![0u8; 65536], skip_pic: false,
         }
     }
@@ -176,16 +180,17 @@ impl Front {
             return out;
         }
         if self.carry.is_empty() {
-            self.process(seq, data, ts, more, be, &mut out);
+            self.process(seq, data, (0, ts), ts, more, be, &mut out);
         } else {
             if self.carry.len().saturating_add(data.len()) > MAX_CARRY {
                 self.carry.clear();
                 out.damaged = true;
-                self.process(seq, data, ts, more, be, &mut out);
+                self.process(seq, data, (0, ts), ts, more, be, &mut out);
             } else {
                 let mut joined = core::mem::take(&mut self.carry);
+                let head = (joined.len(), self.carry_ts);
                 joined.extend_from_slice(data);
-                self.process(seq, &joined, ts, more, be, &mut out);
+                self.process(seq, &joined, head, ts, more, be, &mut out);
             }
         }
         out
@@ -197,33 +202,39 @@ impl Front {
         let data = core::mem::take(&mut self.backlog);
         if data.is_empty() { return out; }
         let (ts, more) = (self.backlog_ts, self.backlog_more);
-        self.process(seq, &data, ts, more, be, &mut out);
+        let head = self.backlog_head;
+        self.process(seq, &data, head, ts, more, be, &mut out);
         out
     }
 
     fn finish_carry(&mut self, seq: &mut Sequencer, be: &mut dyn Backend, out: &mut Outcome) {
         let c = core::mem::take(&mut self.carry);
-        if !c.is_empty() { self.process(seq, &c, (0, 0), false, be, out); }
+        if !c.is_empty() { self.process(seq, &c, (0, self.carry_ts), self.carry_ts, false, be, out); }
     }
 
-    fn process(&mut self, seq: &mut Sequencer, data: &[u8], ts: Ts, more: bool, be: &mut dyn Backend, out: &mut Outcome) {
+    /// `head`: a NAL starting in the first `head.0` bytes was carried over from an earlier buffer and
+    /// has the timestamp `head.1`; the rest has `ts`.
+    #[allow(clippy::too_many_arguments)]
+    fn process(&mut self, seq: &mut Sequencer, data: &[u8], head: (usize, Ts), ts: Ts, more: bool, be: &mut dyn Backend, out: &mut Outcome) {
         let mut count = 0usize;
         for nal in split_annexb(data) {
             count += 1;
             if count > MAX_NALS { out.damaged = true; break; }
             let off = offset_in(data, nal);
+            let nal_ts = if off < head.0 { head.1 } else { ts };
             if more && data.get(off.saturating_add(nal.len())..).is_some_and(|t| t.iter().all(|b| *b == 0)) {
                 // The chunk ends inside this NAL: carry it (with its start code) to the next chunk.
                 if let Some(tail) = data.get(off.saturating_sub(3)..) {
-                    if tail.len() <= MAX_CARRY { self.carry = tail.to_vec(); } else { out.damaged = true; }
+                    if tail.len() <= MAX_CARRY { self.carry = tail.to_vec(); self.carry_ts = nal_ts; } else { out.damaged = true; }
                 }
                 return;
             }
-            if let Some(g) = self.nal(seq, nal, ts, be, out) {
+            if let Some(g) = self.nal(seq, nal, nal_ts, be, out) {
                 // Hold the rest (starting at this NAL) until the consumer has reconfigured.
                 let rest = data.get(off.saturating_sub(3)..).unwrap_or(&[]);
                 if rest.len() <= MAX_CARRY {
                     self.backlog = rest.to_vec();
+                    self.backlog_head = (head.0.saturating_sub(off.saturating_sub(3)), head.1);
                     self.backlog_ts = ts;
                     self.backlog_more = more;
                 } else {
