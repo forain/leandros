@@ -279,10 +279,10 @@ pub fn install(o: &Opts) -> Result<(), String> {
     disk.sync_all().map_err(io)?;
     copy::flush_dev(&disk);
 
-    // 7. personalize the verified copy (account, time zone, keyboard)
-    if let Some(s) = &o.setup {
+    // 7. the verified copy gets its own identity, and account, time zone and keyboard if asked
+    {
         let node = crate::setup::ensure_part_node(&target, 2, layout.root.0 * gpt::SECTOR, layout.root.1 * gpt::SECTOR)?;
-        crate::setup::apply(&node, s, &out).map_err(|e| format!("personalize: {}", e))?;
+        crate::setup::apply(&node, o.setup.as_ref(), &out)?;
         disk.sync_all().map_err(io)?;
         copy::flush_dev(&disk);
     }

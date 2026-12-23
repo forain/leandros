@@ -11,7 +11,7 @@ python3 scripts/remote.py status            # kernel, uptime, cmdline, boot entr
 ```
 
 - The key is `~/.ssh/leandros_remote` (`LEANDROS_REMOTE_KEY` overrides; `remote.py keygen` creates it). `write-usb.sh` copies its public half to the ESP as `/leandros/authorized_keys`, and `espctl boot` imports it into `/root/.ssh` on every boot. Root logs in by key only. `remote.py setup` prints the one-time steps when no key is on the stick.
-- Host keys are kept in `~/.ssh/leandros_known_hosts`; a re-flashed stick has a new one (`remote.py forget-host`).
+- Host keys are kept in `~/.ssh/leandros_known_hosts`; a re-flashed stick has a new one, and so has a system installed from a stick (`remote.py forget-host`).
 - The machine gets its address by DHCP, on Ethernet or on Wi-Fi with the saved profiles ([../servers/netctl.md](../servers/netctl.md)). The console line `DHCP configured, address: X (ifname)` is printed once per interface.
 - `LEANDROS_REMOTE=qemu` reads the SLIRP port forward that the QEMU driver recorded for `LEANDROS_RUN_ID`. Use `LEANDROS_NET=user` for it: under `socket_vmnet` a macOS host cannot reach the guest. A stick image built with `scripts/write-usb.sh <arch> --image <img>` and booted with `LEANDROS_USB_STICK=<img>` has the laptop's ESP, log partition and boot entries.
 

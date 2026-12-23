@@ -750,11 +750,11 @@ pub fn install(o: &Opts) -> Result<(), String> {
     }
     anchor_rw.sync_all().map_err(io)?;
     copy::flush_dev(&anchor_rw);
-    if let Some(st) = &o.setup {
+    {
         // The root partition is inside the still-open gap window.
         let pno = ng.used().iter().find(|(_, e)| e.first == layout.root.0).map_or(0, |(i, _)| *i as u32 + 1);
         let node = crate::setup::ensure_part_node(&target, pno, layout.root.0 * S, layout.root.1 * S)?;
-        crate::setup::apply(&node, st, &out).map_err(|e| format!("personalize: {}", e))?;
+        crate::setup::apply(&node, o.setup.as_ref(), &out)?;
         anchor_rw.sync_all().map_err(io)?;
         copy::flush_dev(&anchor_rw);
     }
@@ -1095,9 +1095,9 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     anchor_rw.sync_all().map_err(io)?;
     copy::flush_dev(&anchor_rw);
 
-    if let Some(st) = &o.setup {
+    {
         let node = crate::setup::ensure_part_node(&target, n(&set.root) as u32, set.root.first * S, len(&set.root))?;
-        crate::setup::apply(&node, st, &out).map_err(|e| format!("personalize: {}", e))?;
+        crate::setup::apply(&node, o.setup.as_ref(), &out)?;
         anchor_rw.sync_all().map_err(io)?;
         copy::flush_dev(&anchor_rw);
     }

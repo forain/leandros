@@ -113,19 +113,19 @@ All lines carry `"ev"`. Errors go to stdout as an `error` event in JSON mode
 | `disk` (`list`) | `name`, `dev`, `size` (bytes), `model` (may be empty), `bus` (`nvme`/`virtio`/`sd`/`mmc`), `removable`, `ro`, `boot`, `eligible`, `reason` (empty when eligible; `boot disk`, `has mounted partitions`, `too small`, `read-only`, `removable`), `parts`: `[{n, kind, size}]` |
 | `plan` | `target`, `bus`, `size`, `root_partuuid`, `*_start`/`*_sectors` for `esp`, `root`, `home`, `log` (512-byte sectors), `f2fs_bytes`, `nvme_rw` |
 | `conf` (`--dry-run`) | `old`, `new` text of the boot ESP limine.conf |
-| `step` | `name` (`gpt`, `esp`, `log`, `home`, `root`, `verify`), `pct` 0-100. Emitted in that order. While `root` runs, `/` is read-only. |
+| `step` | `name` (`gpt`, `esp`, `log`, `home`, `root`, `verify`, `identity`, with setup flags `personalize`), `pct` 0-100. Emitted in that order. While `root` runs, `/` is read-only. |
 | `info` | `msg` |
 | `done` | `target`, `root_partuuid`, `disk_guid`, `root_sha256` (`{"ev":"done","dry_run":true}` for a dry run) |
 | `error` | `msg` |
 
 Source layout: `plan.rs` (disks, eligibility, layout), `gpt.rs`, `esp.rs`
 (FAT32 + conf rewrite), `copy.rs` (root block copy), `mkhome.rs` (home head),
-`install.rs` (the flow). `dev.rs`, `disks.rs`, `conf.rs` are espctl's, included
+`identity.rs` (host keys, machine id and logs of the copy), `install.rs` (the flow). `dev.rs`, `disks.rs`, `conf.rs` are espctl's, included
 by path. Acceptance test: `scripts/installer-test.sh aarch64 virtio`.
 
 ## Account, time zone and keyboard (`setup`)
 
-Any install mode (`--dry-run` included) takes these flags; without them nothing changes (the image account
+Any install mode (`--dry-run` included) takes these flags; without them no account or setting changes (the image account
 `leandro` keeps its password, root keeps its password, no `personalize` step):
 
 ```
@@ -136,7 +136,7 @@ Any install mode (`--dry-run` included) takes these flags; without them nothing 
 Everything is validated (`lib/instsetup`) before any disk write. `--user` needs a password source (a `$6$` crypt
 string in a 0600 file owned by root or the sudo caller, or one plaintext line on stdin; never argv). With an account
 change root is locked (`!` prefix) unless `--keep-root-password`. After the root copy and its verification the target
-root is mounted rw, `passwd group shadow subuid subgid`, `timezone localtime vconsole.conf`, the X11 keyboard conf and
+root is mounted rw, the identity of the running system is removed from it (every install, step `identity`), `passwd group shadow subuid subgid`, `timezone localtime vconsole.conf`, the X11 keyboard conf and
 the COSMIC `xkb_config` default are rewritten atomically, and it is unmounted (`{"ev":"step","name":"personalize"}`;
 `done` gains `"personalized":true`). A fresh `/home` carries `/home/<user>` (`mkhome --user`). `--reinstall --keep-home`
 refuses a `--user` that differs from the existing account. `--autologin` only edits `greetd.conf` (`[initial_session]`).

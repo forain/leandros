@@ -431,15 +431,29 @@ pub fn ensure_part_node(whole: &str, pno: u32, start: u64, len: u64) -> Result<S
     Err(format!("{node} did not appear"))
 }
 
-/// Personalize the copied root on `part` (e.g. /dev/vda2): mount rw, rewrite, unmount.
-pub fn apply(part: &str, s: &Setup, out: &Out) -> Result<(), String> {
-    out.step("personalize", 0);
+/// Make the copied root on `part` (e.g. /dev/vda2) a system of its own: mount rw, remove the
+/// identity of the running system, with setup flags rewrite account, zone and keyboard, unmount.
+pub fn apply(part: &str, s: Option<&Setup>, out: &Out) -> Result<(), String> {
+    let root = Path::new(MNT);
+    out.step("identity", 0);
     let mut m = Mounted::new(part, MNT, false)?;
-    let r = apply_to_root(Path::new(MNT), s, |p| out.step("personalize", p.min(95)));
+    let mut r = crate::identity::renew(root).map_err(|e| format!("identity: {e}"));
+    if r.is_ok() {
+        for k in crate::identity::kept(root) {
+            out.info(&format!("The installed system keeps {k}"));
+        }
+        out.step("identity", 100);
+        if let Some(s) = s {
+            out.step("personalize", 0);
+            r = apply_to_root(root, s, |p| out.step("personalize", p.min(95))).map_err(|e| format!("personalize: {e}"));
+        }
+    }
     let u = m.unmount();
     r?;
     u?;
-    out.step("personalize", 100);
+    if s.is_some() {
+        out.step("personalize", 100);
+    }
     Ok(())
 }
 

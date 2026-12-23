@@ -107,6 +107,11 @@ if $REMOTE run "leandros-install install --target /dev/$BOOTDISK --yes" >"$WORK/
 fi
 grep -q "boot disk" "$WORK/refuse.log" || { cat "$WORK/refuse.log"; fail "refusal without 'boot disk'"; }
 ok "install onto /dev/$BOOTDISK refused (boot disk)"
+# Host key and machine id of the running system; the dbus service may make the id a little after sshd is up.
+ident_of() {
+    $REMOTE run 'i=0; while [ ! -s /etc/machine-id ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; echo "hostkey=$(cat /etc/ssh/ssh_host_ed25519_key.pub)"; echo "machineid=$(cat /etc/machine-id)"' | tr -d '\r'
+}
+IDENT_STICK="$(ident_of)"
 $REMOTE run "leandros-install install --target $TARGET_DEV --dry-run --json" > "$WORK/dry.log"
 grep -q '"ev":"done","dry_run":true' "$WORK/dry.log" || fail "dry run did not finish"
 ok "dry run"
@@ -200,6 +205,14 @@ ok "userland up (login stage reached)"
 grep -aq "\[BLK\] boot disk: GPT disk GUID $DISK_GUID" "$WORK/alone.log" || fail "serial log: boot disk GUID is not the target's ($DISK_GUID)"
 grep -aq "\[KLOG\] logging to ${TARGET_DEV}${PSEP}3" "$WORK/alone.log" || fail "serial log: klog not on the target's p3"
 ok "serial log: boot disk GUID and klog partition are the target's"
+# The stick's host key and machine id must not have come along.
+IDENT="$(ident_of)"
+for k in hostkey machineid; do
+    a="$(echo "$IDENT_STICK" | grep "^$k=")"; b="$(echo "$IDENT" | grep "^$k=")"
+    [ "${#a}" -gt 30 ] && [ "${#b}" -gt 30 ] || fail "$k missing on the stick or on the target"
+    [ "$a" != "$b" ] || fail "the installed system has the stick's $k"
+done
+ok "the installed system has its own host key and machine id"
 grep -aq 'panic' "$WORK/alone.log" && fail "panic in the serial log"
 stop_vm
 

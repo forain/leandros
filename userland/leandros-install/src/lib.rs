@@ -19,6 +19,7 @@ pub mod copy;
 pub mod dualboot;
 pub mod esp;
 pub mod gpt;
+pub mod identity;
 pub mod install;
 pub mod plan;
 pub mod progress;

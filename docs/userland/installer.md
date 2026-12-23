@@ -13,11 +13,13 @@ The backend's README is the full reference for flags and event fields; this page
 
 The backend refuses, with no override, a target that is the boot disk, has a mounted partition, is too small (about 19 GiB) or is read-only; removable disks, and every disk on USB, need `--allow-removable`. Without `--yes` nothing is written, and `--dry-run` prints the plan and the rewritten boot configuration only. While the root is copied `/` is remounted read-only. An NVMe disk the installer made writable (`BLKROSET 0`) is set read-only again when the process ends.
 
+The copied root then gets an identity of its own (`src/identity.rs`, step `identity`, with and without setup flags): SSH host keys, the machine id, the DHCPv6 identifier and the Bluetooth bonds are removed and the logs are emptied. The first boot makes a new host key, machine id and identifier. Root's `authorized_keys` and the saved Wi-Fi networks stay, and the installer says so.
+
 LeandrOS partitions carry their own type GUIDs and GPT attribute bit 63 (no-auto), so Linux `gpt-auto` never mounts them; the legacy Linux GUIDs of older sticks are still recognised by the kernel's partition scan ([filesystems.md](../servers/filesystems.md#partition-scanning)).
 
 ## Account, time zone and keyboard
 
-Any install mode takes the setup flags; without them nothing is personalized and the image's `leandro` account keeps its password:
+Any install mode takes the setup flags; without them no account or setting changes and the image's `leandro` account keeps its password:
 
 ```
 --user NAME  --full-name TEXT  --password-hash-file F | --password-stdin
