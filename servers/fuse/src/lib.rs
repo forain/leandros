@@ -486,7 +486,7 @@ fn deliver(open_id: u32, unique: u64, code: i32, body: Vec<u8>) -> Result<(), i6
     match got {
         Got::Wake => kenv::wake_class(POLL_CLASS, 1),
         Got::Left(r, res) => if let Some(f) = fsx { f.answered(r.op, r.held, unique, res.as_deref().map_err(|e| *e)) },
-        Got::Dead(reqs) => { give_back(fsx, reqs); kenv::wake_poll(); }
+        Got::Dead(reqs) => { forget_cached(&fsx); give_back(fsx, reqs); kenv::wake_poll(); }
         Got::Nothing => {}
         Got::Unknown => return Err(-2),
     }
@@ -605,9 +605,14 @@ pub(crate) fn abort_g(ci: usize, open_id: u32) {
     let fsx = cn.fsx.clone();
     if !cn.mounted { g[ci] = None; }
     drop(g);
+    forget_cached(&fsx);
     give_back(fsx, reqs);
     kenv::wake_poll();
 }
+
+/// The daemon is gone: names and attributes it once told, however long they were to be valid, answer nothing any more. A module's
+/// mount needs it, whose cache the kernel asks first; before the calls to the built-in server is its own test (`ops::dispatch`).
+fn forget_cached(fsx: &Option<Arc<fs::FuseFs>>) { if let Some(f) = fsx { f.sv.bump_ns_gen(); } }
 
 /// umount(2) with MNT_FORCE of the FUSE mount on `port`, before it is known whether it is busy (Linux `fuse_umount_begin`).
 #[cfg(feature = "kernel")]
