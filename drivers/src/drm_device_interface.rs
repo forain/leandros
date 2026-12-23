@@ -4356,7 +4356,7 @@ pub fn kernel_buf_alloc(pages: u32) -> Option<(u32, usize, usize)> {
 ///
 /// SCOPING follows the two registries' existing rules rather than inventing a
 /// third: a blob is reachable only by the open that created it (`blob_lookup` /
-/// `open_may_reach`), and a dumb buffer stays deliberately global. `None` means
+/// `open_may_reach`), and a dumb buffer likewise. `None` means
 /// "no BO this open may reach", indistinguishable from a handle that was never
 /// allocated — the same answer upstream's per-`drm_file` table gives, and it
 /// also covers the object having been torn down between the handle read and the
@@ -7220,7 +7220,7 @@ impl DrmDeviceInterface {
             DRM_IOCTL_MODE_GETCONNECTOR => { GETCONN_CALLS.fetch_add(1, Ordering::Relaxed); self.std_handle_get_connector(arg) },
             DRM_IOCTL_MODE_GETENCODER => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_encoder(&mut g, arg) },
             DRM_IOCTL_MODE_GETCRTC => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_crtc(&mut g, arg) },
-            DRM_IOCTL_MODE_CREATE_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_create_dumb(&mut g, arg, open_id) },
+            DRM_IOCTL_MODE_CREATE_DUMB => self.std_handle_create_dumb(arg, open_id),
             DRM_IOCTL_MODE_MAP_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_map_dumb(&mut g, arg, open_id) },
             // SETCRTC and PAGE_FLIP try the KMS backend first (gpu_kms,
             // "Backend framebuffers"), WITHOUT the device lock: the backend
@@ -8038,7 +8038,7 @@ impl DrmDeviceInterface {
         })
     }
 
-    fn std_handle_create_dumb(&mut self, _device: &mut DrmDevice, arg: usize, open_id: u32) -> Result<usize, DriverError> {
+    fn std_handle_create_dumb(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         with_user_struct(arg, |create: &mut drm_mode_create_dumb| {
         let buffer = DrmDumbBuffer::create(create.width, create.height, create.bpp, open_id)?;
@@ -10105,6 +10105,10 @@ impl DrmDeviceInterface {
             if frames.is_empty() { mm::buddy::free(phys, order); }
             else { for &(p, o) in frames { mm::buddy::free(p, o); } }
         };
+
+        // Zeroed before anybody can map it, the whole of every block.
+        let zero = |p: usize, o: usize| unsafe { ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096usize << o) };
+        if frames.is_empty() { zero(phys, order); } else { for &(p, o) in &frames { zero(p, o); } }
 
         let res_handle = {
             let mut guard = crate::vgpu::lock_sync();

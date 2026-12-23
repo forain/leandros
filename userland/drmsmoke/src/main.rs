@@ -1484,6 +1484,33 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
     }
     check(b"HANDLE_SCOPE_IMPORT_OWN_HANDLE", ok);
 
+    // A new buffer reads as zero, up to the end of what can be mapped.
+    let mut big = DrmModeCreateDumb::default();
+    big.width = 64; big.height = 128; big.bpp = 32; // 8 pages
+    let mut small = DrmModeCreateDumb::default();
+    small.width = 64; small.height = 80; small.bpp = 32; // 5 pages
+    let mut clean = true;
+    for _ in 0..8 {
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut big as *mut _) != 0 { clean = false; break; }
+        let p = mapped(fd, big.handle);
+        if !p.is_null() {
+            for i in 0..4096 { core::ptr::write_volatile(p.add(i), 0xA5A5_A5A5); }
+            munmap(p as *mut c_void, len);
+        }
+        destroy_dumb(fd, big.handle);
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut small as *mut _) != 0 { clean = false; break; }
+        let mut md = DrmModeMapDumb { handle: small.handle, pad: 0, offset: 0 };
+        if ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut md as *mut _) != 0 { clean = false; }
+        for l in [5 * 4096usize, 8 * 4096] {
+            let q = map_at(fd, l, md.offset);
+            if q as isize == MAP_FAILED_P { clean &= l != 5 * 4096; continue; } // the longer one may be refused
+            for i in 0..l / 4 { clean &= core::ptr::read_volatile((q as *const u32).add(i)) == 0; }
+            munmap(q as *mut c_void, l);
+        }
+        destroy_dumb(fd, small.handle);
+    }
+    check(b"DUMB_NEW_BUFFER_READS_ZERO", clean);
+
     // PRIME calls on something that is no DRM node: ENOTTY.
     let prime = |f: c_int| {
         let mut e = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
