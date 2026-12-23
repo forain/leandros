@@ -1688,6 +1688,8 @@ fn mk(id: u32, parent: u32, mp: &[u8], root: &[u8], sb: SbId) -> Result<Mnt, i32
 pub fn selftest() -> Vec<(&'static str, bool)> {
     let mut out: Vec<(&'static str, bool)> = Vec::new();
     let ns: NsId = 0xFFF0;
+    // The mounts below have the ids 1 to 8, which nobody may have been given yet: the copy made of them has to get others.
+    let _ = alloc_mnt_ids(16);
     let mk = |id, parent, mp: &[u8], root: &[u8], sb| mk(id, parent, mp, root, sb).expect("mntselftest");
     let Ok((sb1, r1)) = sb_create("tmpfs", None) else { return alloc::vec![("sb_create", false)] };
     sb_get(sb1);
