@@ -25,7 +25,12 @@ pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
+#[path = "../../src/msgvec.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod msgvec;
 
+#[cfg(test)]
+mod msgvec_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
