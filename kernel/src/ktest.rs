@@ -3034,7 +3034,7 @@ fn kmodkapi_k2a(t: &mut T) {
     use core::sync::atomic::Ordering;
     let owner = KmodId(60020);
     let reg = |k: u32, p: *const u8| exports::kapi_kms_register(owner, k, p, 0xC0DE);
-    for n in ["kapi_kms_register", "kapi_kms_set_internal_panel", "kapi_drm_hotplug", "kapi_ext_present_stats", "kapi_tmpfs_census"] {
+    for n in ["kapi_kms_register", "kapi_kms_set_internal_panel", "kapi_drm_hotplug", "kapi_drm_link_bad", "kapi_ext_present_stats", "kapi_tmpfs_census"] {
         t.check(exports::lookup(n).is_some(), "k2a export in KSYMTAB");
     }
     t.check(reg(KIND_BACKEND, core::ptr::null()) == -22 && reg(99, &k2a::BE as *const _ as *const u8) == -22, "k2a: null table / bad kind = -22");

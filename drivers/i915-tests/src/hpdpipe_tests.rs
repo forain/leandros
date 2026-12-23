@@ -54,7 +54,7 @@ fn disable_time(gone: bool) -> (u64, u32) {
     let mut b = [0u8; 16];
     b.copy_from_slice(&s.dpcd[..16]);
     sim.set_sink(1, Box::new(s.into_handle()));
-    let cfg = DpCfg { ch: 1, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, devid: 0x5917 };
+    let cfg = DpCfg { ch: 1, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, normal_late: false, devid: 0x5917 };
     let mut x = ExtPipes::new();
     x.enable_dp(&g, req(1, 1, Timing::M1080), cfg).unwrap();
     let n = std::rc::Rc::new(std::cell::Cell::new(0));

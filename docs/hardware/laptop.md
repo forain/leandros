@@ -93,6 +93,12 @@ Behaviour worth knowing:
 - **QEMU.** `i915.pipeb_stub=4` runs the real extra-pipe code on the simulated register file behind a simulated HDMI sink on DDI-B and a DP 1.2 sink on DDI-C; `i915.sim_plug=<mask>` plugs at
   boot and a root ioctl plugs, unplugs or sends a short pulse. The `i915hotplug` suite (`drmsmoke --hotplug-sim`) exercises plug, enable, retrain, unplug while lit, and replug on the other pipe.
   `i915.pipeb_test=hdmi1|hdmi2|dp1|dp2` (with `pipeb_mode=WxH`, `hdmi_dvi=0`, `dp_rate`, `dp_lanes`, `dp_tps3=0`) are the bring-up exercisers used in monitor sessions.
+- **External flips.** A flip on pipe B or C waits for its in-fences and for the rendering into its buffer, is written by the `i915-pipeb-stub` worker and completes on that pipe's own frame counter
+  and `PLANE_SURFLIVE` (woken by the pipe's flip-done or vblank interrupt). `/proc/i915 extflip:` counts flips, flips that never showed (`stuck`) and underruns per pipe.
+- **DP link loss.** A link that cannot be trained again sets the connector's `link-status` to `Bad` and sends the uevent; a modeset on it (or writing `Good`) trains it anew.
+  `i915.dp_normal_late=1` holds the idle pattern until the transcoder runs, for a sink that stays black after training.
+- **HDMI limits.** The mode list is cut at the lowest of the port's limit (VBT), a DP++ adaptor's (read at DDC address 0x40) and the sink's EDID; a DVI sink gets 165 MHz.
+  `i915.hdmi_dvi`: 1 (default) sends no infoframes, 0 always does, 2 follows the EDID.
 
 ## Wi-Fi: the Intel 8265
 

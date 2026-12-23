@@ -741,6 +741,8 @@ pub mod drm {
         unsafe { sys::kapi_kms_set_panel_edid(edid.as_ptr(), edid.len(), timing.map_or(core::ptr::null(), |t| t.as_ptr())) }
     }
     pub fn hotplug(minor: u8) { unsafe { sys::kapi_drm_hotplug(minor) } }
+    /// `link-status` of extra connector `idx` goes BAD.
+    pub fn link_bad(idx: u32) { unsafe { sys::kapi_drm_link_bad(idx) } }
     pub fn any_master() -> bool { unsafe { sys::kapi_drm_any_master() } }
     pub fn ext_present_stats() -> [u64; 3] { let mut o = [0u64; 3]; unsafe { sys::kapi_ext_present_stats(o.as_mut_ptr()) }; o }
     pub fn tmpfs_census() -> Option<[u64; 9]> { let mut o = [0u64; 9]; if unsafe { sys::kapi_tmpfs_census(o.as_mut_ptr()) } { Some(o) } else { None } }

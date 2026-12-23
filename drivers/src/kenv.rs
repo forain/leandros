@@ -168,6 +168,9 @@ pub fn hotplug(minor: u8) { ::evdev_server::hp_drm_change(minor) }
 /// here once the kernel uevent socket lands.
 pub fn drm_hotplug(minor: u8, _conn: u32) { hotplug(minor) }
 
+/// `link-status` of extra connector `idx` goes BAD (a DP link that could not be trained again).
+pub fn drm_link_bad(idx: usize) { crate::gpu_kms::link_bad(idx) }
+
 /// True when some VT has a DRM master (the module build answers through `kapi_drm_any_master`).
 pub fn any_master() -> bool { crate::drm_device_interface::any_master() }
 

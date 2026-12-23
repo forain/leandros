@@ -209,11 +209,29 @@ const PLANE_WM: u32 = 0x70240;
 const PLANE_WM_TRANS: u32 = 0x70268;
 const CUR_WM: u32 = 0x70140;
 const CUR_WM_TRANS: u32 = 0x70168;
-const DE_PIPE_IMR: u32 = 0x44404;
+pub const DE_PIPE_IMR: u32 = 0x44404;
 const DE_PIPE_IIR: u32 = 0x44408;
-const DE_PIPE_IER: u32 = 0x4440C;
+pub const DE_PIPE_IER: u32 = 0x4440C;
 /// FIFO_UNDERRUN (31) | PLANE1_FLIP_DONE (3); VBLANK belongs to flipq.
 pub const PIPE_IRQ_MASK: u32 = 1 << 31 | 1 << 3;
+pub const PIPE_VBLANK: u32 = 1 << 0;
+
+/// What an armed flip of an extra pipe is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlipState { Wait, Done, Stuck }
+
+/// Longest a flip is waited for once armed: the pipe was turned off under it (unplug, breaker).
+pub const FLIP_STUCK_NS: u64 = 100_000_000;
+
+/// A flip armed in hardware frame `armed` is on screen once the frame counter moved and
+/// PLANE_SURFLIVE shows its surface (`vblank.rs::check`, the same rule on pipe A). Three frames on
+/// without the surface, or a counter that stands still, is `Stuck`: the event is delivered anyway.
+/// `surf`: None for a commit that only wants the next vblank.
+pub fn flip_state(armed: u32, frame: u32, surf: Option<u32>, live: u32, since_ns: u64) -> FlipState {
+    let d = frame.wrapping_sub(armed);
+    if d != 0 && surf.map_or(true, |s| s & !0xFFF == live & !0xFFF) { return FlipState::Done; }
+    if d >= 3 || since_ns >= FLIP_STUCK_NS { FlipState::Stuck } else { FlipState::Wait }
+}
 
 fn pw_get_group(step: u32, p: Pw) -> Group { Group { step, ops: alloc::vec![Op::Get(p)] } }
 
@@ -497,7 +515,9 @@ impl PortDriver for HdmiPort {
         r
     }
     fn enable(&mut self, h: &dyn DispHw) -> Result<(), ExtErr> {
-        let r = self.run_steps(h, if self.dp.is_some() { &MAIN_DP } else { &MAIN });
+        let r = if self.dp.as_ref().map_or(false, |d| d.cfg.normal_late) {
+            self.run_steps(h, &[S_PLANE, S_TRANS]).and_then(|_| { dp::send_pixels(self, h); self.run_steps(h, &[S_IRQ]) })
+        } else { self.run_steps(h, if self.dp.is_some() { &MAIN_DP } else { &MAIN }) };
         if r.is_err() { self.disable(h); self.post_disable(h); }
         r
     }
@@ -782,6 +802,11 @@ impl ExtPipes {
         set_link_bad(ddi, st != LinkState::Good);
         if st != LinkState::Good { h.log(&format!("extpipe: DDI {} link {:?}: link-status BAD", ddi, st)); }
         Some(st)
+    }
+
+    /// The DP link of the lit extra pipe `idx` (0 = B) is bad: only a new enable brings it back.
+    pub fn link_is_bad(&self, idx: usize) -> bool {
+        self.ports[idx].as_ref().map_or(false, |p| p.dp.is_some() && link_bad(p.req.port))
     }
 
     fn sagv_unwind<H: DispHw + ?Sized>(&mut self, h: &H, first: bool) {

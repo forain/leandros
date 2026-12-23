@@ -367,6 +367,7 @@ ksymtab! {
     sym!("kapi_kms_register_fake_hpd", kapi_kms_register_fake_hpd),
     sym!("kapi_kms_set_panel_edid", kapi_kms_set_panel_edid),
     sym!("kapi_drm_hotplug", kapi_drm_hotplug),
+    sym!("kapi_drm_link_bad", kapi_drm_link_bad),
     sym!("kapi_ext_present_stats", kapi_ext_present_stats),
     sym!("kapi_tmpfs_census", kapi_tmpfs_census),
     sym!("kapi_boot_fb", kapi_boot_fb),

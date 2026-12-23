@@ -2760,6 +2760,16 @@ unsafe fn hotplug_sim() -> i32 {
     usleep(600_000);
     if !report(b"HP_DP_SHORT_PULSE", ok && hs_link(fd, 0x102) == 0 && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
 
+    // The link breaks for good: link-status goes BAD with a uevent. Writing GOOD (what a compositor
+    // does) once the sink trains again sets the same mode anew and the link is good.
+    hp_drain(hp);
+    let ok = fake(2, 4) && hp_wait(hp);
+    let bad = hs_link(fd, 0x102) == 1;
+    let mut fix = Ab::new();
+    fix.obj(0x102).prop(MC_P_LINK, 0);
+    let fixed = fake(2, 4) && fix.go(fd, MS) == 0;
+    if !report(b"HP_DP_LINK_BAD", ok && bad && fixed && hs_link(fd, 0x102) == 0 && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
+
     // Unplug the lit HDMI sink: uevent + disconnected, the pipe stays until the compositor disables it.
     hp_drain(hp);
     let ok = fake(1, 0) && hp_wait(hp);
