@@ -8,9 +8,9 @@
 //!
 //! Design points:
 //! - The fork is edited in core (`Fork`), then `store` writes it: extents format when it fits,
-//!   else btree format. The tree is rebuilt from the sorted extent list on every store (blocks are
-//!   reused in order, evenly filled so no block is below the minimum, siblings relinked), and only
-//!   blocks whose bytes changed are logged. Whole blocks are logged, as Linux replays them by LSN.
+//!   else btree format. An existing tree is edited locally (see `store`): only blocks whose bytes
+//!   changed are logged, so the log space follows from the edits (`fork_res`). Whole blocks are
+//!   logged, as Linux replays them by LSN.
 //! - bmbt blocks: rmap owner = the inode, packed offset 0 with the bmbt flag, allocated and freed
 //!   directly in the transaction (an RUI cannot carry the flag, see README); a freed block gets a
 //!   cancel item.
@@ -107,15 +107,19 @@ impl Room {
     ///
     /// A level of the edited tree has at most its old blocks plus one per added item: a split block held
     /// no more than it can before, so every block it splits into takes at least one added item, and
-    /// each new block is one added item of the level above. A rebuilt level is evenly filled.
+    /// each new block is one added item of the level above. A rebuilt level is evenly filled, and so is
+    /// a level that the edit puts between the old top and the root.
     fn reserve(&mut self, shape: &[Vec<Nd>], bmbt: &mut Vec<u64>, n: usize, added: usize) -> Result<()> {
         if self.maxb == 0 {
             return Ok(());
         }
-        let (mut c, mut l, mut total) = (n, 0, 0usize);
-        while c > 1 || l < shape.len() || l == 0 {
+        // `c`: blocks of the level when the tree is rebuilt; `s`: when it is edited, with the levels that
+        // the old top can put under the root
+        let (mut c, mut s, mut l, mut total) = (n, 0usize, 0, 0usize);
+        while c > 1 || s > 1 || l <= shape.len() {
             c = c.div_ceil(self.maxb);
-            let want = c.max(shape.get(l).map_or(0, |s| s.len() + added));
+            s = shape.get(l).map_or(s.div_ceil(self.maxb), |v| v.len() + added);
+            let want = c.max(s);
             if l == self.plan.len() {
                 self.plan.try_reserve(1).map_err(|_| LogError::NoMemory)?;
                 self.plan.push(Vec::new());
@@ -612,11 +616,14 @@ fn balance(g: &mut Vec<Nd>, maxb: usize, minb: usize, freed: &mut Vec<u64>) {
 
 /// The tree's new shape from its old one by local edits: every extent goes to the leaf whose key
 /// range holds it, then over- and underfull blocks are split or merged level by level, and the
-/// parents follow. False when the root would have to change height or overflow (the caller then
-/// rebuilds). `plan` has the levels of `old` and room in each.
-fn plan_stable(exts: &[Ext], old: &[Vec<Nd>], maxb: usize, rootmax: usize, plan: &mut [Vec<Nd>], freed: &mut Vec<u64>) -> bool {
+/// parents follow. A root that overflows hands its entries to a new level below it, and a root whose
+/// only child fits into it takes the child's entries: the height changes without touching the other
+/// blocks, so what a transaction logs follows from its edits, not from the size of the file (`fork_res`).
+/// Returns the levels, None when the old shape cannot be followed (the caller then rebuilds).
+/// `plan` has the levels of `old` and those `Room::reserve` adds, with room in each.
+fn plan_stable(exts: &[Ext], old: &[Vec<Nd>], maxb: usize, rootmax: usize, plan: &mut [Vec<Nd>], freed: &mut Vec<u64>) -> Option<usize> {
     if old.is_empty() || old.iter().any(|l| l.is_empty()) {
-        return false;
+        return None;
     }
     let minb = maxb / 2;
     for l in 0..old.len() {
@@ -639,11 +646,10 @@ fn plan_stable(exts: &[Ext], old: &[Vec<Nd>], maxb: usize, rootmax: usize, plan:
             let (mut p, mut left, mut last) = (0usize, old[l][0].n, 0usize);
             for ch in &lower[l - 1] {
                 while ch.fsb != NULLFSB {
-                    let Some(k) = kids.next() else { return false };
+                    let k = kids.next()?;
                     while left == 0 {
                         p += 1;
-                        let Some(x) = old[l].get(p) else { return false };
-                        left = x.n;
+                        left = old[l].get(p)?.n;
                     }
                     left -= 1;
                     if k.fsb == ch.fsb {
@@ -656,17 +662,36 @@ fn plan_stable(exts: &[Ext], old: &[Vec<Nd>], maxb: usize, rootmax: usize, plan:
         }
         balance(g, maxb, minb, freed);
     }
-    let top = plan[old.len() - 1].len();
-    !(top == 0 || top > rootmax || (old.len() >= 2 && top < 2))
+    let mut levels = old.len();
+    while plan[levels - 1].len() > rootmax {
+        let (lower, rest) = plan.split_at_mut(levels);
+        fill_even(rest.first_mut()?, lower[levels - 1].len(), maxb);
+        levels += 1;
+    }
+    while levels > 1 && plan[levels - 1].len() == 1 && plan[levels - 1][0].n <= rootmax {
+        let b = plan[levels - 1][0].fsb;
+        if b != NULLFSB {
+            freed.push(b);
+        }
+        plan[levels - 1].clear();
+        levels -= 1;
+    }
+    (!plan[levels - 1].is_empty()).then_some(levels)
+}
+
+/// The blocks of a new level over `items` entries, evenly filled. Returns how many.
+fn fill_even(g: &mut Vec<Nd>, items: usize, maxb: usize) -> usize {
+    let k = items.div_ceil(maxb);
+    g.clear();
+    g.extend((0..k).map(|i| Nd { fsb: NULLFSB, n: items / k + usize::from(i < items % k), key: 0 }));
+    k
 }
 
 /// A full rebuild, every level evenly filled. Returns the levels.
 fn plan_rebuild(n: usize, maxb: usize, rootmax: usize, plan: &mut [Vec<Nd>]) -> usize {
     let (mut items, mut l) = (n, 0);
     loop {
-        let k = items.div_ceil(maxb);
-        plan[l].clear();
-        plan[l].extend((0..k).map(|i| Nd { fsb: NULLFSB, n: items / k + usize::from(i < items % k), key: 0 }));
+        let k = fill_even(&mut plan[l], items, maxb);
         items = k;
         l += 1;
         if k <= rootmax {
@@ -709,14 +734,42 @@ pub fn lock_fork_ags<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &
     Ok(())
 }
 
-/// Log reservation (bytes) for a transaction that changes the fork of `ino`: the base plus every
-/// block of its tree (a rebuild logs them all), with slack for growth.
+/// Blocks of one tree level that `edits` changed extents can make `store` log: an edit touches the
+/// block that holds the extent and, when extents merge, the one next to it; a block that splits, or
+/// joins its neighbour, changes the new one and the sibling pointer of the next. The constant covers
+/// the two ends of a range that is cut out (what lies between them is freed, not logged).
+const fn path_blocks(edits: usize) -> usize {
+    edits.saturating_mul(4).saturating_add(8)
+}
+
+/// Log reservation (bytes) for a transaction that changes at most `extra` extents of the fork of
+/// `ino` and maps or cuts out whole ranges next to them: the base plus the tree blocks on the way to
+/// the changed extents, as Linux counts them, and never more than the whole tree with slack for growth.
+/// It does not grow with the file: a file of millions of extents can still be changed.
 pub fn fork_res<D: LogDev>(xl: &XLog<D>, ino: u64, base: u32, extra: usize) -> Result<u32> {
     if xl.wr_break & WR_BREAK_REBUILD != 0 {
         return Ok(base);
     }
-    let (fk, _) = load_ro(xl, ino)?;
-    Ok(base + ((fk.bmbt.len() + 8 + extra) * (xl.sb.blocksize as usize + 256)) as u32)
+    Ok(fork_res_of(xl, &load_ro(xl, ino)?.0, base, extra))
+}
+
+/// `fork_res` for a fork that is loaded already.
+pub fn fork_res_of<D: LogDev>(xl: &XLog<D>, fk: &Fork, base: u32, extra: usize) -> u32 {
+    let blocks = tree_log_blocks(&fk.shape, (xl.sb.blocksize as usize - BM_HDR) / 16, extra);
+    let bytes = (blocks as u64).saturating_mul(xl.sb.blocksize as u64 + 256);
+    u32::try_from(bytes).unwrap_or(u32::MAX).saturating_add(base)
+}
+
+/// Most blocks of a tree of this shape (blocks of `maxb` records) that `store` logs after `extra` edits.
+fn tree_log_blocks(shape: &[Vec<Nd>], maxb: usize, extra: usize) -> usize {
+    let all = shape.iter().map(|l| l.len()).sum::<usize>() + 8 + extra;
+    let mut path = 8; // new levels under the root
+    for l in shape {
+        // blocks below the minimum are merged by the next store wherever they are (Linux leaves none)
+        let short = if l.len() > 1 { l.iter().filter(|x| x.n < maxb / 2).count() } else { 0 };
+        path += (l.len() + extra).min(path_blocks(extra) + 3 * short);
+    }
+    all.min(path)
 }
 
 /// Write the in-core fork back into the inode (and the bmbt blocks), logging everything.
@@ -724,9 +777,9 @@ pub fn fork_res<D: LogDev>(xl: &XLog<D>, ino: u64, base: u32, extra: usize) -> R
 ///
 /// An existing tree is edited locally: extents stay in the leaf whose key range holds them, only
 /// leaves that changed are rewritten (and logged), over/underfull blocks are split or merged with
-/// the parents following, and a block that is no longer needed is freed. Only a change of the
-/// tree's height (or an overflowing root), or the first conversion from extents format, rebuilds
-/// the tree from the sorted list (blocks reused, evenly filled).
+/// the parents following, and a block that is no longer needed is freed. The tree grows and loses
+/// levels at the root. Only the first conversion from extents format builds the tree from the sorted
+/// list (evenly filled).
 ///
 /// Takes no memory of its own when the fork came from `load` and its edits were within the room reserved.
 pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, data_delta: i64) -> Result<()> {
@@ -756,13 +809,16 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     pool.clear();
     let mut levels = 0;
     if !as_extents {
-        levels = fk.shape.len();
-        if a.xl.wr_break & WR_BREAK_REBUILD != 0 || !plan_stable(&fk.exts, &fk.shape, maxb, rootmax, plan, pool) {
-            // every old block goes to the pool, the new tree takes from it
-            pool.clear();
-            pool.extend_from_slice(&fk.bmbt);
-            levels = plan_rebuild(n, maxb, rootmax, plan);
-        }
+        let edited = if a.xl.wr_break & WR_BREAK_REBUILD != 0 { None } else { plan_stable(&fk.exts, &fk.shape, maxb, rootmax, plan, pool) };
+        levels = match edited {
+            Some(l) => l,
+            None => {
+                // every old block goes to the pool, the new tree takes from it
+                pool.clear();
+                pool.extend_from_slice(&fk.bmbt);
+                plan_rebuild(n, maxb, rootmax, plan)
+            }
+        };
     } else {
         pool.extend_from_slice(&fk.bmbt);
     }
@@ -1028,4 +1084,147 @@ pub fn convert_range<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &mut Fork, off: 
     let any = !ch.is_empty();
     fk.room.changed = ch;
     Ok(any)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+
+    /// What a tree block says besides its address: its items and its neighbours.
+    type Body = (Vec<(u64, u64, u32, bool)>, u64, u64);
+
+    struct Tree {
+        exts: Vec<Ext>,
+        shape: Vec<Vec<Nd>>,
+        body: BTreeMap<u64, Body>,
+        next: u64,
+    }
+
+    impl Tree {
+        /// The store of `new`: plans, takes blocks, and returns how many blocks it had to write.
+        fn store(&mut self, new: Vec<Ext>, maxb: usize, rootmax: usize) -> usize {
+            let mut pool = Vec::new();
+            let mut plan: Vec<Vec<Nd>> = vec![Vec::new(); self.shape.len() + 3];
+            let levels = match plan_stable(&new, &self.shape, maxb, rootmax, &mut plan, &mut pool) {
+                Some(l) => l,
+                None => {
+                    assert!(self.shape.is_empty(), "an existing tree was built anew");
+                    plan_rebuild(new.len(), maxb, rootmax, &mut plan)
+                }
+            };
+            plan.truncate(levels);
+            for g in plan.iter_mut().flatten().filter(|g| g.fsb == NULLFSB) {
+                g.fsb = pool.pop().unwrap_or_else(|| {
+                    self.next += 1;
+                    self.next
+                });
+            }
+            pool.iter().for_each(|b| drop(self.body.remove(b)));
+            let (mut wrote, mut seen) = (0, 0);
+            for l in 0..levels {
+                let items: Vec<(u64, u64, u32, bool)> = if l == 0 { new.iter().map(|e| (e.off, e.fsb, e.len, e.unw)).collect() } else { plan[l - 1].iter().map(|x| (x.key, x.fsb, 0, false)).collect() };
+                let g = &mut plan[l];
+                assert_eq!(g.iter().map(|x| x.n).sum::<usize>(), items.len());
+                let mut pos = 0;
+                for i in 0..g.len() {
+                    assert!(g[i].n <= maxb && (g.len() == 1 || g[i].n >= maxb / 2), "level {l}: {} records", g[i].n);
+                    g[i].key = items[pos].0;
+                    let left = if i > 0 { g[i - 1].fsb } else { NULLFSB };
+                    let right = g.get(i + 1).map_or(NULLFSB, |x| x.fsb);
+                    let b = (items[pos..pos + g[i].n].to_vec(), left, right);
+                    pos += g[i].n;
+                    seen += 1;
+                    if self.body.get(&g[i].fsb) != Some(&b) {
+                        wrote += 1;
+                        self.body.insert(g[i].fsb, b);
+                    }
+                }
+            }
+            assert!(plan[levels - 1].len() <= rootmax);
+            assert_eq!(self.body.len(), seen, "a block is lost, or used twice");
+            (self.shape, self.exts) = (plan, new);
+            wrote
+        }
+    }
+
+    /// Single blocks at every other file block, so that nothing merges by itself.
+    fn comb(n: u64) -> Vec<Ext> {
+        (0..n).map(|i| Ext { off: i * 4, fsb: 1000 + i * 8, len: 3, unw: true }).collect()
+    }
+
+    /// Random edits: `fork_res` counts at least the blocks each one writes, while the tree grows and
+    /// loses levels.
+    #[test]
+    fn the_reservation_covers_every_edit() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        for (maxb, rootmax, n, rounds) in [(250usize, 21usize, 60_000u64, 300), (59, 9, 40_000, 600), (10, 4, 3000, 3000), (6, 3, 400, 6000)] {
+            let mut t = Tree { exts: Vec::new(), shape: Vec::new(), body: BTreeMap::new(), next: 0 };
+            t.store(comb(n), maxb, rootmax);
+            let mut heights = alloc::collections::BTreeSet::new();
+            for r in 0..rounds {
+                heights.insert(t.shape.len());
+                let mut fk = Fork { exts: t.exts.clone(), ..Default::default() };
+                let last = fk.exts.last().map_or(0, |e| e.end()).max(100);
+                // phases of growth and of removal, so that the height goes up and down
+                let grow = r / (rounds / 6).max(1) % 2 == 0;
+                let extra = match (grow, rnd(3)) {
+                    (_, 0) => {
+                        let k = 1 + rnd(32) as usize;
+                        for _ in 0..k {
+                            fk.set_unw(rnd(last), 1, rnd(2) == 0).unwrap();
+                        }
+                        2 * k
+                    }
+                    (true, _) => {
+                        let (at, k) = (rnd(last + 50), 1 + rnd(32));
+                        let mut made = 0;
+                        for off in at.. {
+                            if made == k {
+                                break;
+                            }
+                            if fk.lookup(off).is_none() {
+                                t.next += 10;
+                                fk.insert(Ext { off, fsb: t.next * 1000, len: 1, unw: true }).unwrap();
+                                made += 1;
+                            }
+                        }
+                        2 * k as usize
+                    }
+                    (false, _) => {
+                        let len = 1 + rnd(last / 6 + 1);
+                        fk.cut(rnd(last), len).unwrap();
+                        4
+                    }
+                };
+                if fk.exts.len() <= rootmax {
+                    break;
+                }
+                let bound = tree_log_blocks(&t.shape, maxb, extra);
+                let wrote = t.store(fk.exts, maxb, rootmax);
+                assert!(wrote <= bound, "maxb {maxb} round {r}: {wrote} blocks written, {bound} reserved ({extra} edits, {} extents)", t.exts.len());
+            }
+            assert!(heights.len() > 1, "maxb {maxb}: the height never changed: {heights:?}");
+        }
+    }
+
+    /// The number the reservation stands on does not follow the size of the file.
+    #[test]
+    fn millions_of_extents_need_no_more_log_than_thousands() {
+        let shape = |n: usize| {
+            let mut plan = vec![Vec::new(); 6];
+            let l = plan_rebuild(n, 251, 21, &mut plan);
+            plan.truncate(l);
+            plan
+        };
+        let (small, big) = (tree_log_blocks(&shape(200_000), 251, 64), tree_log_blocks(&shape(8_000_000), 251, 64));
+        assert!(big < small + 300 && big * 4352 < 4 << 20, "{small} {big}");
+        assert!(tree_log_blocks(&shape(300), 251, 4) <= 2 + 8 + 4);
+    }
 }

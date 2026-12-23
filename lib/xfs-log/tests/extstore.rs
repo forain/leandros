@@ -477,3 +477,60 @@ fn writeback_failing_in_a_later_batch_keeps_the_rest_dirty() {
         }
     }
 }
+
+/// The device as it is now, as an image file for `xfs_repair -n` (XFS_EXT_OUT, tests/xfs/xfsext-test.sh).
+fn dump(xl: &XLog<SimDev>, var: &str, name: &str) {
+    let (Ok(base), Ok(dir)) = (std::env::var(var), std::env::var("XFS_EXT_OUT")) else { return };
+    let out = format!("{dir}/{name}.img");
+    let st = std::process::Command::new("cp").args(["--sparse=always", &base, &out]).status().unwrap();
+    assert!(st.success());
+    let f = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+    for (d, s) in &xl.dev.ov {
+        f.write_all_at(s, d * 512).unwrap();
+    }
+}
+
+/// The log space of a change follows the change, not the file: a tree of three levels that grew by one, extent
+/// by extent, is changed with a reservation far below its size, loses its levels again, and the file is
+/// removed in chains of bounded length. The commits check the reservation (an overrun shuts the volume down).
+#[test]
+fn a_huge_file_is_changed_and_removed_with_bounded_log_space() {
+    let Some(mut xl) = open("XFS_ATTR_IMG") else { return };
+    let mut io = DataIo::new(&xl);
+    let ino = new_file(&mut xl, "huge");
+    let before = xfs_log::rwgate::live_counters(&xl).unwrap().2;
+    comb(&mut xl, &mut io, ino, 66_000);
+    let fk = load_ro(&xl, ino).unwrap().0;
+    let tree = fk.bmbt.len() as u32 * (xl.sb.blocksize + 256);
+    assert!(fk.shape.len() >= 3, "{} levels", fk.shape.len());
+    // one place, and the most scattered change a transaction makes
+    for (extra, most) in [(4, 8), (2 * STEP_EXTS, 2)] {
+        let res = fork_res(&xl, ino, 0, extra).unwrap();
+        eprintln!("{} extents, tree {} KiB, reserved for {extra} edits: {} KiB", fk.exts.len(), tree >> 10, res >> 10);
+        assert!(res < tree / most, "{res} of {tree}");
+    }
+    let far: Vec<(u64, u64)> = (0..STEP_EXTS as u64).map(|i| (4001 * i + 1, 1)).collect();
+    io.convert_size(&mut xl, ino, &far, 0, false).unwrap();
+    xl.unmount().unwrap();
+    dump(&xl, "XFS_ATTR_IMG", "huge");
+
+    let mut xl = {
+        let sb = xl.sb.clone();
+        XLog::open(xl.dev, sb).unwrap()
+    };
+    let mut io = DataIo::new(&xl);
+    // down to a few extents: the tree loses its levels one by one
+    io.unmap_blocks(&mut xl, ino, 90_000, 1 << 40).unwrap();
+    assert!(!xl.is_shutdown());
+    let left = load_ro(&xl, ino).unwrap().0;
+    assert!(left.exts.len() > 80_000 && left.shape.len() >= 3);
+    let root = xl.sb.rootino;
+    let (gone, last) = unlink(&mut xl, root, b"huge", (1_700_000_001, 0)).unwrap();
+    assert!(gone == ino && last);
+    inactivate(&mut xl, ino).unwrap();
+    xl.unmount().unwrap();
+    dump(&xl, "XFS_ATTR_IMG", "gone");
+    let after = xfs_log::rwgate::live_counters(&xl).unwrap().2;
+    // (an inode chunk may stay)
+    assert!(before - after.min(before) < 64, "{before} free blocks before, {after} after");
+}
