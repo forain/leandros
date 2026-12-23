@@ -93,6 +93,8 @@ impl Mount {
 pub struct Snapshot {
     /// The first `PIECE` mounts: all of them on nearly every system, and a lookup is a scan of one array.
     first: Vec<Arc<Mount>>,
+    /// Prefix length of each mount in `first`: for a path, most mounts are out by it alone, without a look at the mount.
+    lens: Vec<u32>,
     /// The others, `PIECE` each but for the last one.
     more: Vec<Vec<Arc<Mount>>>,
 }
@@ -105,12 +107,14 @@ impl Snapshot {
     fn with_room(n: usize) -> Box<Snapshot> {
         Box::new(Snapshot {
             first: Vec::with_capacity(n.min(PIECE)),
+            lens: Vec::with_capacity(n.min(PIECE)),
             more: (1..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect(),
         })
     }
     /// Append `m`; there must be room.
     fn put(&mut self, m: Arc<Mount>) {
-        if let Some(p) = core::iter::once(&mut self.first).chain(&mut self.more).find(|p| p.len() < p.capacity()) { p.push(m); } else { debug_assert!(false); }
+        if self.first.len() < self.first.capacity().min(self.lens.capacity()) { self.lens.push(m.prefix.len() as u32); self.first.push(m); }
+        else if let Some(p) = self.more.iter_mut().find(|p| p.len() < p.capacity()) { p.push(m); } else { debug_assert!(false); }
     }
     pub fn iter(&self) -> impl Iterator<Item = &Arc<Mount>> { self.first.iter().chain(self.more.iter().flatten()) }
     /// `iter().find(f)` for the lookups.
@@ -124,9 +128,20 @@ impl Snapshot {
     #[cold]
     #[inline(never)]
     fn find_more(&self, f: &mut dyn FnMut(&Mount) -> bool) -> Option<&Arc<Mount>> { self.more.iter().flatten().find(|m| f(m)) }
+    /// The first mount that covers `path`; `served`: that has a port.
+    #[inline]
+    fn covering(&self, path: &[u8], served: bool) -> Option<&Arc<Mount>> {
+        // A prefix ends where a component of the path ends.
+        let ends = |n: usize| n == 1 || match path.get(n) { Some(&c) => c == b'/', None => n == path.len() };
+        for (i, &n) in self.lens.iter().enumerate() {
+            if !ends(n as usize) { continue; }
+            if let Some(m) = self.first.get(i).filter(|m| (!served || m.port != 0) && m.covers(path)) { return Some(m); }
+        }
+        if self.more.is_empty() { None } else { self.find_more(&mut |m| (!served || m.port != 0) && m.covers(path)) }
+    }
     pub fn len(&self) -> usize { self.first.len() + self.more.iter().map(|p| p.len()).sum::<usize>() }
     pub fn route(&self, path: &[u8]) -> Option<Route> {
-        self.find(|m| m.covers(path)).map(|m| m.route())
+        self.covering(path, false).map(|m| m.route())
     }
 }
 
@@ -160,7 +175,7 @@ pub struct Registry {
     retired: Mutex<Vec<usize>>,
 }
 
-static EMPTY: Snapshot = Snapshot { first: Vec::new(), more: Vec::new() };
+static EMPTY: Snapshot = Snapshot { first: Vec::new(), lens: Vec::new(), more: Vec::new() };
 
 impl Registry {
     pub const fn new() -> Self {
@@ -397,7 +412,7 @@ impl Registry {
     }
     /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
     pub fn route_port(&self, path: &[u8]) -> Option<Route> {
-        self.read(|s| s.find(|m| m.port != 0 && m.covers(path)).map(|m| m.route()))
+        self.read(|s| s.covering(path, true).map(|m| m.route()))
     }
 }
 
@@ -456,6 +471,33 @@ mod tests {
             }
             assert_eq!(list(&r), want);
         }
+    }
+
+    /// The search by prefix length finds the mount that asking every one finds.
+    #[test]
+    fn covering_is_the_first_that_covers() {
+        let r = Registry::new();
+        let paths: Vec<Vec<u8>> = (0..400u32).map(|i| {
+            let mut p = Vec::new();
+            for k in 0..i % 5 { p.push(b'/'); p.extend((0..=(i >> (2 * k)) % 3).map(|j| b'a' + ((i >> (k + j)) & 1) as u8)); }
+            if p.is_empty() || i % 7 == 0 { p.push(b'/'); }
+            p
+        }).chain([b"".to_vec(), b"a".to_vec(), b"ab/a".to_vec()]).collect();
+        let check = |r: &Registry| r.read(|s| {
+            assert!(s.lens.iter().copied().eq(s.first.iter().map(|m| m.prefix.len() as u32)));
+            for p in &paths { for served in [false, true] {
+                let want = s.iter().find(|m| (!served || m.port != 0) && m.covers(p)).map(|m| m.mnt_id);
+                assert_eq!(s.covering(p, served).map(|m| m.mnt_id), want, "{:?}", core::str::from_utf8(p));
+            } }
+        });
+        check(&r);
+        for (i, p) in paths.iter().step_by(3).enumerate() {
+            r.add(p, i as u32 % 4, "x", None, 0);
+            if i % 5 == 0 { r.add_claim(p, 9, "x", 0, |rest| rest.len() % 2 == 0); }
+            if i % 9 == 0 { check(&r); }
+        }
+        for (i, p) in paths.iter().step_by(3).enumerate() { if i % 2 == 0 { r.remove(p, i as u32 % 4); } else { r.rename(p, i as u32 % 4, b"/moved"); } }
+        check(&r);
     }
 
     /// The first piece takes `PIECE` mounts, the next one starts the second; every lookup finds both ends.
