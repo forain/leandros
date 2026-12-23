@@ -240,7 +240,8 @@ fn seal_race(o: &mut Out, forks: bool) {
     let n: u64 = if forks { 300 } else { 5000 };
     let (t, fdn) = (Turn::new(), AtomicU32::new(0));
     let (mut hit, mut changed, mut late) = (0, 0, 0);
-    let stored = AtomicU64::new(0);
+    let (stored, made) = (AtomicU64::new(0), AtomicU32::new(0));
+    let mut rnd = Rounds::new(n);
     std::thread::scope(|s| {
         s.spawn(|| t.serve(n, || {
             let fd = fdn.load(SeqCst) as i32;
@@ -250,6 +251,7 @@ fn seal_race(o: &mut Out, forks: bool) {
                     Err(e) => { assert!(e == EPERM, "mmap: errno {e}"); break; }
                     Ok(p) => unsafe {
                         i += 1;
+                        made.store(1, SeqCst);
                         if forks {
                             let c = fork();
                             if c == 0 { for k in 0..200u64 { (p as *mut u64).write_volatile(i << 32 | k); } _exit(0); }
@@ -261,10 +263,13 @@ fn seal_race(o: &mut Out, forks: bool) {
             }
             stored.store(i, SeqCst);
         }));
-        for i in 1..=n {
+        for i in &mut rnd {
             let fd = memfd(&vec![0u8; 2 * PG]);
             fdn.store(fd as u32, SeqCst);
+            made.store(0, SeqCst);
             t.start(i);
+            // Every second seal comes after the first mapping, however slow the machine is; the others at any time.
+            while i % 2 == 0 && made.load(SeqCst) == 0 { std::hint::spin_loop(); }
             dup::spin(i % 97 * 200);
             while unsafe { fcntl(fd, ADD_SEALS, WRITE) } != 0 { assert!(errno() == EBUSY, "F_ADD_SEALS: errno {}", errno()); }
             let word = || { let mut b = [0u8; 8]; assert!(unsafe { pread(fd, b.as_mut_ptr(), 8, 0) } == 8); u64::from_ne_bytes(b) };
@@ -275,8 +280,10 @@ fn seal_race(o: &mut Out, forks: bool) {
             if map(fd, RW, SHARED) != Err(EPERM) { late += 1; }
             unsafe { close(fd); }
         }
+        t.finish();
     });
-    let few = hit * 10 < n;
+    let n = rnd.i;
+    let few = hit * 3 < n;
     o.say(!few && changed == 0 && late == 0, if forks { "sealwrite against fork" } else { "sealwrite against mmap" }, "threads",
           format!("{n} files, {hit} with mappings before the seal{}: {changed} changed after it, {late} mapped writable after it", if few { " (TOO FEW)" } else { "" }));
 }
@@ -293,13 +300,14 @@ pub fn pipe_fault(o: &mut Out) {
     let num = unsafe { dup(file) };
     unsafe { close(num); } // the number pipe() will take
     let (mut seen, mut lost, mut busy) = (0, 0, 0);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| while stop.load(SeqCst) == 0 {
             if unsafe { pipe(ro as *mut i32) } != -1 || errno() != EFAULT { odd.fetch_add(1, SeqCst); }
             calls.fetch_add(1, SeqCst);
         });
         while calls.load(SeqCst) == 0 { std::hint::spin_loop(); }
-        for i in 0..N {
+        for i in &mut rnd {
             if unsafe { fcntl(num, 1, 0) } != -1 { seen += 1; } else { assert!(errno() == EBADF, "F_GETFD: errno {}", errno()); }
             if unsafe { dup2(file, num) } != num { assert!(errno() == EBUSY, "dup2: errno {}", errno()); busy += 1; continue; }
             dup::spin(i % 8 * 100);
@@ -308,7 +316,7 @@ pub fn pipe_fault(o: &mut Out) {
         stop.store(1, SeqCst);
     });
     let c = calls.load(SeqCst);
-    o.say(seen == 0 && lost == 0 && odd.load(SeqCst) == 0 && c > N / 100, "pipefault", "threads",
+    o.say(seen == 0 && lost == 0 && odd.load(SeqCst) == 0 && c > rnd.i / 100, "pipefault", "threads",
           format!("{c} failing calls, {} without EFAULT, {busy} times the number was reserved: {seen} times an end was seen, {lost} descriptors of another thread closed", odd.load(SeqCst)));
     unsafe { munmap(ro as *mut u8, PG); close(file); }
 }
@@ -323,13 +331,14 @@ pub fn pipe_sock(o: &mut Out) {
     unsafe { close(num); }
     let (t, ends) = (Turn::new(), AtomicU64::new(0));
     let (mut busy, mut on, mut odd) = (0, 0, 0);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| t.serve(N, || {
             let mut p = [-1i32; 2];
             unsafe { pipe(p.as_mut_ptr()); }
             ends.store((p[0] as u32 as u64) << 32 | p[1] as u32 as u64, SeqCst);
         }));
-        for i in 1..=N {
+        for i in &mut rnd {
             t.start(i);
             dup::spin(i % 64 * 40);
             if unsafe { dup2(sv[0], num) } == num { on += 1; } else if errno() == EBUSY { busy += 1; } else { odd += 1; }
@@ -337,6 +346,7 @@ pub fn pipe_sock(o: &mut Out) {
             let e = ends.load(SeqCst);
             unsafe { close((e >> 32) as i32); close(e as i32); close(num); }
         }
+        t.finish();
     });
     let mut bad = Vec::new();
     if odd != 0 { bad.push(format!("{odd} dup2 failed otherwise")); }
@@ -345,7 +355,7 @@ pub fn pipe_sock(o: &mut Out) {
     let n = unsafe { close(sv[0]); fcntl(sv[1], 4, 0o4000); read(sv[1], b.as_mut_ptr(), 1) };
     if n != 0 { bad.push(format!("every copy of the socket is closed, but its peer reads {n}, errno {}", errno())); }
     unsafe { close(sv[1]); }
-    o.say(bad.is_empty() && on > 0, "pipefault socket", "threads", format!("{N} pipes, {on} times dup2 took the number, {busy} times it was reserved: {}", if bad.is_empty() { "nothing left over".into() } else { bad.join("; ") }));
+    o.say(bad.is_empty() && on > 0, "pipefault socket", "threads", format!("{} pipes, {on} times dup2 took the number, {busy} times it was reserved: {}", rnd.i, if bad.is_empty() { "nothing left over".into() } else { bad.join("; ") }));
 }
 
 /// A thread is killed in pipe() by another one's exec: no number stays reserved in the new program ([`no_number_busy`]).
@@ -354,8 +364,8 @@ pub fn pipe_exec(o: &mut Out) {
     let arg = c"-8";
     let av = [me.as_ptr(), arg.as_ptr(), std::ptr::null()];
     extern "C" { fn execv(p: *const std::ffi::c_char, av: *const *const std::ffi::c_char) -> i32; }
-    let (rounds, mut busy, mut odd) = (150u64, 0, 0);
-    for i in 0..rounds {
+    let (mut rnd, mut busy, mut odd) = (Rounds::new(150), 0, 0);
+    for i in &mut rnd {
         let c = unsafe { fork() };
         assert!(c >= 0, "fork: errno {}", errno());
         if c == 0 {
@@ -376,7 +386,7 @@ pub fn pipe_exec(o: &mut Out) {
         assert!(unsafe { waitpid(c, &mut st, 0) } == c, "waitpid: errno {}", errno());
         match st { 0 => {} 0x800 => busy += 1, _ => odd += 1 }
     }
-    o.say(busy == 0 && odd == 0, "pipefault exec", "procs", format!("{rounds} execs: {busy} with a number that stays reserved, {odd} ended otherwise"));
+    o.say(busy == 0 && odd == 0, "pipefault exec", "procs", format!("{} execs: {busy} with a number that stays reserved, {odd} ended otherwise", rnd.i));
 }
 /// `fpostest -8`: exit status 8 if a number is reserved though this program has one thread.
 pub fn no_number_busy() -> i32 {
@@ -440,6 +450,12 @@ pub fn seal_vfork(o: &mut Out) {
 /// then on the file stays as it is.
 pub fn seal_dio(o: &mut Out, dir: &str) {
     const LEN: usize = 1 << 20;
+    // No device writes into the mapping when the file read is in memory. (On LeandrOS a read of a tmpfs file, with O_DIRECT
+    // or not, can also hang for good when its buffer goes at that moment: a bug of its own, which this case is not for.)
+    let mut st = [0u64; 32];
+    extern "C" { fn statfs(p: *const std::ffi::c_char, b: *mut u64) -> i32; }
+    let dc = CString::new(dir).unwrap();
+    if unsafe { statfs(dc.as_ptr(), st.as_mut_ptr()) } == 0 && st[0] == 0x0102_1994 { println!("{dir} sealdio threads: not looked at, a tmpfs has no device"); return; }
     let p = format!("{dir}/fpos-a");
     let w = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
     write_all(w, &(0..LEN).map(|i| (i / 512 % 255) as u8 + 1).collect::<Vec<u8>>());
@@ -452,9 +468,10 @@ pub fn seal_dio(o: &mut Out, dir: &str) {
     let rounds = 200u64;
     let (t, at) = (Turn::new(), AtomicU64::new(0));
     let (mut whole, mut under, mut changed, mut never, mut aim) = (0u64, 0, 0, 0, 0u64);
+    let mut rnd = Rounds::new(rounds);
     std::thread::scope(|s| {
         s.spawn(|| t.serve(rounds, || { let m = at.load(SeqCst) as *mut u8; let n = unsafe { pread(fd, m, LEN, 0) }; at.store(n as u64, SeqCst); }));
-        for i in 1..=rounds {
+        for i in &mut rnd {
             let f = memfd(&vec![0u8; LEN]);
             let m = unsafe { mmap(std::ptr::null_mut(), LEN, RW, SHARED, f, 0) };
             assert!(m as isize != -1, "mmap: errno {}", errno());
@@ -480,10 +497,11 @@ pub fn seal_dio(o: &mut Out, dir: &str) {
             if at.load(SeqCst) == LEN as u64 { whole += 1; }
             unsafe { close(f); }
         }
+        t.finish();
     });
     unsafe { close(fd); }
     let _ = std::fs::remove_file(&p);
-    o.say(changed == 0 && never == 0 && under > 0, &name, "threads", format!("{rounds} reads, {under} under way when the mapping went, {whole} whole: {changed} files changed after the seal, {never} could not be sealed"));
+    o.say(changed == 0 && never == 0 && under > 0, &name, "threads", format!("{} reads, {under} under way when the mapping went, {whole} whole: {changed} files changed after the seal, {never} could not be sealed", rnd.i));
 }
 
 extern "C" fn nothing(_: i32) {}

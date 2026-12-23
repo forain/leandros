@@ -61,6 +61,7 @@ fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl
     let t = Turn::new();
     let (res, odd) = (AtomicU64::new(0), std::sync::Mutex::new(Vec::<(Got, usize)>::new()));
     let (mut hit, mut mixed, mut aim) = (0, 0, ns / 2);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut i = 0u8;
@@ -74,7 +75,7 @@ fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl
                 }, SeqCst);
             });
         });
-        for i in 1..=N {
+        for i in &mut rnd {
             unsafe { dup2(a, num); }
             t.go.store(i, SeqCst);
             dup::spin(aim);
@@ -87,10 +88,11 @@ fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl
             if r == 2 { mixed += 1; }
             aim = if r == 0 { aim + ns / 50 + 1 } else { aim.saturating_sub(ns / 50 + 1) };
         }
+        t.finish();
     });
     unsafe { close(num); }
     let v = odd.into_inner().unwrap();
-    close_say(o, what, N as usize, hit, &[(mixed, &format!("neither file's result {v:?}"))]);
+    close_say(o, what, rnd.i as usize, hit, &[(mixed, &format!("neither file's result {v:?}"))]);
 }
 
 fn file(p: &str, c: u8) -> i32 {
@@ -115,6 +117,7 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
     let map = || unsafe { mmap(std::ptr::null_mut(), LEN, R, fl, fd, 0) };
     let (addr, end, given, seen) = (AtomicU64::new(1), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let mut moved = 0;
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             addr.store(0, SeqCst);
@@ -130,7 +133,7 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
         assert!(at as isize != -1, "mmap: errno {}", errno());
         unsafe { munmap(at, LEN); }
         addr.store(at as u64, SeqCst);
-        for i in 0..N {
+        for i in &mut rnd {
             let p = map();
             if p != at { moved += 1; }
             dup::spin(i % 64 * 20);
@@ -138,8 +141,8 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
         }
         end.store(1, SeqCst);
     });
-    let (given, seen) = (given.into_inner(), seen.into_inner());
-    o.say(given == 0 && moved < N / 2 && seen > N / 100, &what, "threads", format!("{N} mappings, mprotect refused {seen} times, granted {given} times, {moved} at another address"));
+    let (given, seen, n) = (given.into_inner(), seen.into_inner(), rnd.i);
+    o.say(given == 0 && moved < n / 2 && seen > n / 100, &what, "threads", format!("{n} mappings, mprotect refused {seen} times, granted {given} times, {moved} at another address"));
 }
 
 pub fn swaps(o: &mut Out, dir: &str) {

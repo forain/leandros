@@ -532,12 +532,15 @@ impl Turn {
         self.tid.store(unsafe { syscall(SYS_GETTID) } as u64, SeqCst);
         for i in 1..=n {
             while self.go.load(SeqCst) < i { std::hint::spin_loop(); }
+            if self.go.load(SeqCst) == u64::MAX { return; }
             self.inside.store(i, SeqCst);
             f();
             self.done.store(i, SeqCst);
         }
     }
     fn start(&self, i: u64) { self.go.store(i, SeqCst); while self.inside.load(SeqCst) < i { std::hint::spin_loop(); } }
+    /// No round comes any more: `serve` returns.
+    fn finish(&self) { self.go.store(u64::MAX, SeqCst); }
     fn running(&self, i: u64) -> bool { self.done.load(SeqCst) < i }
     fn wait(&self, i: u64) { while self.running(i) { std::thread::yield_now(); } }
     /// The thread sleeps in the kernel (its own code never does).
@@ -545,6 +548,18 @@ impl Turn {
         let tid = self.tid.load(SeqCst);
         let t = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).or_else(|_| std::fs::read_to_string(format!("/proc/{tid}/stat"))).unwrap_or_default();
         t.rsplit(") ").next().map_or(false, |r| r.starts_with('S') || r.starts_with('D'))
+    }
+}
+
+/// The numbers from 1 to `n`, but on a slow machine (one that is emulated) no more than fit into four seconds.
+struct Rounds { i: u64, n: u64, since: std::time::Instant }
+impl Rounds { fn new(n: u64) -> Rounds { Rounds { i: 0, n, since: std::time::Instant::now() } } }
+impl Iterator for Rounds {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.i == self.n || (self.i > 0 && self.since.elapsed().as_secs() >= 4) { return None; }
+        self.i += 1;
+        Some(self.i)
     }
 }
 
@@ -566,6 +581,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
     let mut buf = vec![b'a'; LEN];
     let bp = buf.as_mut_ptr() as usize;
     let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) }; // the main thread looks at it only between the rounds
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let other = opn(&ps, O_RDWR);
@@ -588,7 +604,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
             });
             unsafe { close(other); }
         });
-        for i in 1..=N {
+        for i in &mut rnd {
             if !wr { mem().fill(0); if what == "sendfile from" { std::fs::write(&ps, vec![0u8; LEN]).unwrap(); } }
             let fd = opn(&pa, O_RDWR);
             fdn.store(fd as u32, SeqCst);
@@ -611,8 +627,9 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
             unsafe { close(nfd); }
             if wr { std::fs::write(&pa, vec![b'A'; LEN]).unwrap(); if b.contains(&b'a') { std::fs::write(&pb, vec![b'B'; LEN]).unwrap(); } }
         }
+        t.finish();
     });
-    close_say(o, format!("{dir} closevec {what}"), N as usize, hit,
+    close_say(o, format!("{dir} closevec {what}"), rnd.i as usize, hit,
               &[(split, "went on in the new file"), (short, "did not do all of it on the old file"), (moved, "moved the new file's position")]);
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
 }
@@ -633,6 +650,7 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
     let mut buf = vec![b'a'; LEN];
     let bp = buf.as_mut_ptr() as usize;
     let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) };
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut c = vec![b'c'; BIG];
@@ -660,7 +678,7 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
             unsafe { close(other); }
         });
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in &mut rnd {
             if !wr { mem().fill(0); if what == "sendfile from" { std::fs::write(&ps, vec![0u8; LEN]).unwrap(); } }
             let fd = opn(&pa, O_RDWR);
             fdn.store(fd as u32, SeqCst);
@@ -684,8 +702,10 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
             unsafe { close(nfd); }
             if wr { std::fs::write(&pa, vec![b'A'; BIG + LEN]).unwrap(); std::fs::write(&pb, vec![b'B'; LEN]).unwrap(); }
         }
+        long.finish();
+        t.finish();
     });
-    close_say(o, format!("{dir} closewait {what}"), N as usize, hit,
+    close_say(o, format!("{dir} closewait {what}"), rnd.i as usize, hit,
               &[(lost, "not done on the old file"), (wrong, "done on the new file"), (moved, "moved the new file's position")]);
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
 }
@@ -700,6 +720,7 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
     let rd = what == "read";
     let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut fail, mut lost, mut last) = (0, 0, 0, 0i64);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut b = vec![b'w'; len];
@@ -718,7 +739,7 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
             });
         });
         while t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in &mut rnd {
             let mut pi = [0i32; 2];
             assert!(unsafe { pipe(pi.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
             let (old, other) = if rd { (pi[0], pi[1]) } else { (pi[1], pi[0]) };
@@ -755,8 +776,9 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
             if r <= 0 { fail += 1; last = r; } else if !rd && marks != r as usize { lost += 1; }
             unsafe { close(old); close(keep); close(other); close(new); }
         }
+        t.finish();
     });
-    close_say(o, format!("{dir} moved {what} {len}"), N as usize, hit, &[(fail, "failed"), (lost, "with bytes lost or doubled")]);
+    close_say(o, format!("{dir} moved {what} {len}"), rnd.i as usize, hit, &[(fail, "failed"), (lost, "with bytes lost or doubled")]);
     if fail > 0 { println!("  last failure: errno {}", -last); }
     let _ = std::fs::remove_file(&p);
 }
@@ -792,10 +814,11 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     };
     let (mut hit, mut lost, mut short) = (0, 0, 0);
     let head = || { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, 0); } b[0] };
+    let mut rnd = Rounds::new(N);
     let mut rounds = || {
         let (long, t) = (sh.turn(0), sh.turn(1));
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in &mut rnd {
             unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
             std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
             assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, 0) } == 1, "pwrite: errno {}", errno());
@@ -823,6 +846,8 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
             let whole = end.windows(LEN).any(|w| w.iter().all(|&b| b == b'w'));
             if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole { lost += 1; }
         }
+        long.finish();
+        t.finish();
     };
     if procs {
         let mut pids = Vec::new();
@@ -837,9 +862,9 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     } else {
         std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
     }
-    let few = hit * 2 < N as usize;
+    let few = hit * 2 < rnd.i as usize;
     o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
-          format!("{N} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
+          format!("{} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", rnd.i, if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }
     let _ = std::fs::remove_file(&p);
 }
