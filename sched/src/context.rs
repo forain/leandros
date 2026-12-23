@@ -252,35 +252,14 @@ pub unsafe fn cpu_switch_to_sched(old: *mut CpuContext, new: *const CpuContext) 
 #[inline(always)]
 pub unsafe fn cpu_switch_from_sched(old: *mut CpuContext, new: *const CpuContext) { cpu_switch_to(old, new) }
 
-/// Read this CPU's *live* TLS-base register directly, rather than trusting
-/// any `Task`-side shadow copy.
-///
-/// `Task::tls_base` (see `set_fs_base`) is only kept in sync on x86-64,
-/// where `arch_prctl(ARCH_SET_FS)` traps into the kernel. AArch64 has no
-/// such syscall — musl's startup code sets TPIDR_EL0 with a plain `msr`
-/// from EL0, which the kernel never observes — so `Task::tls_base` stays 0
-/// for the whole lifetime of an AArch64 process while the hardware register
-/// is very much set. `cpu_switch_to`'s own save/restore (above) proves the
-/// register itself is always the source of truth: it round-trips the live
-/// value on every switch instead of reading back a bookkeeping field.
-/// Callers that need "what TLS base does the *currently running* task have
-/// right now" (e.g. clone()'s vfork-style fallback, which inherits the
-/// caller's TLS when CLONE_SETTLS is absent) must ask the register, not the
-/// Task struct.
+/// The TLS base of the running task, from the register. There is no copy to trust: user mode changes it without a system
+/// call, with `msr tpidr_el0` on AArch64 and with `wrfsbase` on x86-64 (`CR4.FSGSBASE` is on). `cpu_switch_to` saves and
+/// loads the register with the task. Everything that needs the value (fork, clone without CLONE_SETTLS, ARCH_GET_FS) asks here.
 #[cfg(target_arch = "x86_64")]
 pub fn current_tls_base() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        core::arch::asm!(
-            "rdmsr",
-            in("ecx") 0xC0000100u32,
-            out("eax") lo,
-            out("edx") hi,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    ((hi as u64) << 32) | (lo as u64)
+    let v: u64;
+    unsafe { core::arch::asm!("rdfsbase {}", out(reg) v, options(nomem, nostack, preserves_flags)); }
+    v
 }
 
 #[cfg(target_arch = "aarch64")]

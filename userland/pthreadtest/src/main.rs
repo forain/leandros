@@ -220,6 +220,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_group_kill_exiting_sibling_effects() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_arch_gs_base() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_wrfsbase_fork() { failures += 1; }
 
     puts(b"--- pthreadtest done ---\n\0".as_ptr());
     failures
@@ -361,6 +363,71 @@ unsafe fn test_arch_gs_base() -> bool {
         write(1, msg.as_ptr(), msg.len());
     }
     report(name, ok)
+}
+
+// ── 1e. FS.base set by the wrfsbase instruction ─────────────────────────────
+//
+// User mode may set its thread pointer without a system call. The kernel kept a
+// copy from the last arch_prctl(ARCH_SET_FS) and gave that to fork's child and
+// to ARCH_GET_FS. No libc call runs while the new base is loaded. Also: a non-canonical base is refused (EPERM) by ARCH_SET_FS
+// and by clone(CLONE_SETTLS); the kernel faulted when it loaded one.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_wrfsbase_fork() -> bool {
+    let name = b"wrfsbase_fork\0";
+    const ARCH_SET_FS: i64 = 0x1002;
+    const ARCH_GET_FS: i64 = 0x1003;
+    const SYS_CLONE: i64 = 56;
+    const SYS_FORK: i64 = 57;
+    const SYS_EXIT_GROUP: i64 = 231;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const NON_CANONICAL: u64 = 0x0000_8000_0000_0000;
+    let refused = syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, NON_CANONICAL) == -1;
+    let pid = syscall(SYS_CLONE, CLONE_SETTLS | 17, 0u64, 0u64, 0u64, NON_CANONICAL);
+    if pid == 0 { syscall(SYS_EXIT_GROUP, 0); }
+    let mut st: i32 = -1;
+    if pid > 0 { waitpid(pid as i32, &mut st, 0); }
+    let clone_refused = pid == -1;
+
+    let old: u64;
+    core::arch::asm!("rdfsbase {}", out(reg) old, options(nostack, nomem));
+    // A signal handler or the stack protector may still read the thread block: give it the same bytes.
+    let mut block = [0u64; 64];
+    core::ptr::copy_nonoverlapping(old as *const u64, block.as_mut_ptr(), 32);
+    let new = block.as_mut_ptr() as u64;
+    let (got_rc, got, child): (i64, u64, i64);
+    let mut out: u64 = 0;
+    core::arch::asm!("wrfsbase {}", in(reg) new, options(nostack));
+    got_rc = raw2(SYS_ARCH_PRCTL, ARCH_GET_FS as u64, &mut out as *mut u64 as u64);
+    child = raw2(SYS_FORK, 0, 0);
+    if child == 0 {
+        let mine: u64;
+        core::arch::asm!("rdfsbase {}", out(reg) mine, options(nostack, nomem));
+        raw2(SYS_EXIT_GROUP, if mine == new { 0 } else { 1 }, 0);
+    }
+    core::arch::asm!("wrfsbase {}", in(reg) old, options(nostack));
+    got = core::ptr::read_volatile(&out);
+    core::hint::black_box(&block);
+    let mut st: i32 = -1;
+    if child > 0 { waitpid(child as i32, &mut st, 0); }
+    let ok = refused && clone_refused && got_rc == 0 && got == new && child > 0 && st == 0;
+    if !ok {
+        let msg = b"[wrfsbase_fork] refused/clone/get/child mismatch: ";
+        write(1, msg.as_ptr(), msg.len());
+        for v in [refused, clone_refused, got_rc == 0 && got == new, child > 0 && st == 0] {
+            write(1, if v { b"1".as_ptr() } else { b"0".as_ptr() }, 1);
+        }
+        write(1, b"\n".as_ptr(), 1);
+    }
+    report(name, ok)
+}
+
+/// A system call that touches no thread-local (libc's wrapper writes errno).
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw2(nr: i64, a: u64, b: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") nr => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
+    r
 }
 
 // ── 1c. getrandom() never repeats back to back ──────────────────────────────

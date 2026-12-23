@@ -32,8 +32,6 @@ use sched::{
     replace_address_space,
     with_current_address_space, with_current_address_space_mut
 };
-#[cfg(target_arch = "x86_64")]
-use sched::{set_fs_base, get_fs_base};
 use sched::uaccess as ua;
 use mm::paging::PageFlags;
 use elf;
@@ -6483,8 +6481,8 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
                 0
             }
             ARCH_SET_FS => {
-                set_fs_base(addr as u64);
-                // Immediately write to hardware for the current task.
+                // The register refuses a non-canonical address with #GP, here and at every switch back to the task.
+                if addr >= 0x0000_8000_0000_0000 { return -1; } // EPERM: not a user address
                 unsafe {
                     core::arch::asm!(
                         "wrfsbase {v}",
@@ -6496,7 +6494,7 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
             }
             ARCH_GET_FS => {
                 if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = get_fs_base();
+                let base = sched::context::current_tls_base();
                 let _ = sched::uaccess::write_user::<u64>(addr, base);
                 0
             }
@@ -21656,6 +21654,9 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     let flags = req.flags;
     // A pidfd names a process; thread pidfds (PIDFD_THREAD) are not offered.
     if flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0 { return -22; }
+    // As for ARCH_SET_FS: loading a non-canonical FS base would fault in the context switch to the child.
+    #[cfg(target_arch = "x86_64")]
+    if flags & CLONE_SETTLS != 0 && req.tls >= 0x0000_8000_0000_0000 { return -1; } // EPERM
     // Linux's copy_process consistency rules.
     if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 { return -22; }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 { return -22; }
