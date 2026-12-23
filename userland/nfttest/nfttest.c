@@ -261,6 +261,14 @@ int main(void)
     run("nft flush ruleset 2>&1", out, sizeof out);
     run("nft add table inet t && nft add chain inet t c", out, sizeof out);
     CHECK("unsupported expression refused (limit)", run("nft add rule inet t c limit rate 1/second accept 2>&1", out, sizeof out) != 0);
+    CHECK("meta key that is not evaluated refused (cpu)", run("nft add rule inet t c meta cpu 0 drop 2>&1", out, sizeof out) != 0);
+    CHECK("header that is not evaluated refused (ether saddr)", run("nft add rule inet t c ether saddr 02:00:00:00:00:01 drop 2>&1", out, sizeof out) != 0);
+    CHECK("interfaces, flags, icmp type, flow state and mark, counter accepted",
+          run("nft add rule inet t c iifname 'pod*' oifname != eth0 counter drop 2>&1 && nft add rule inet t c iif lo accept 2>&1 && "
+              "nft add rule inet t c 'tcp flags & (syn|ack) == syn' drop 2>&1 && nft add rule inet t c icmp type echo-request accept 2>&1 && "
+              "nft add rule inet t c ct state established,related ct mark 0x1 accept 2>&1", out, sizeof out) == 0);
+    CHECK("nft -c reports what a load would refuse", run("nft -c 'add chain inet t j; add rule inet t j jump j' 2>&1", out, sizeof out) != 0
+          && run("nft list chain inet t j 2>&1", out, sizeof out) != 0);
     run("nft flush ruleset 2>&1", out, sizeof out);
 
     /* a new network namespace starts without rules, also when it gets the id of one that died with some. */

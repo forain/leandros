@@ -28,8 +28,11 @@ pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
-#[path = "../../src/nfnl.rs"]
+#[path = "../../src/nfeval.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nfeval;
+#[path = "../../src/nfnl.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 pub(crate) mod nfnl;
 /// What `nfnl` needs of the interface table.
 mod vif { pub(crate) fn claim(_ns: u16) {} }

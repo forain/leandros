@@ -57,6 +57,8 @@ struct Ct {
     kind: u8,
     /// Hairpin target: container ip/port, its bridge and port, its MAC and the bridge MAC.
     tip: [u8; 4], tport: u16, tbr: Sid, tps: Sid, tmac: [u8; 6], tbmac: [u8; 6],
+    /// `ct mark`.
+    mark: u32,
 }
 /// A frame held on a learn miss. `br` is the bridge whose ARP reply releases it, `sbr` the bridge it arrived on.
 struct Park { br: Sid, sbr: Sid, ip: [u8; 4], t: u64, port: Sid, frame: Vec<u8> }
@@ -406,8 +408,8 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
 /// TTL, then the destination's learned MAC (a miss sends an ARP request and drops this packet;
 /// the sender's retransmit finds the entry). The source address is kept.
 fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>) {
-    let n = t.name.iter().position(|&c| c == 0).unwrap_or(16);
-    if !sched::ns::forwarding(0, &t.name[..n]) { return; }
+    let n = t.ifc.name.iter().position(|&c| c == 0).unwrap_or(16);
+    if !sched::ns::forwarding(0, &t.ifc.name[..n]) { return; }
     if f[22] <= 1 { stat(S_ING_TTL); ttl_exceeded4(sbr, sport, &f); return; }
     let ihl = ((f[14] & 0xf) as usize) * 4;
     if ihl < 20 || f.len() < 14 + ihl { return; }
@@ -417,7 +419,7 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>) {
         let (sport, dport, est) = if (l4 == PROTO_TCP || l4 == PROTO_UDP) && f.len() >= o + 14 {
             (u16::from_be_bytes([f[o], f[o + 1]]), u16::from_be_bytes([f[o + 2], f[o + 3]]), l4 == PROTO_TCP && f[o + 13] & 0x12 != 0x02)
         } else { (0, 0, false) };
-        let mut m = crate::nfnl::Pkt { rel: false, est, l4, src: [f[26], f[27], f[28], f[29]], dst: [f[30], f[31], f[32], f[33]], sport, dport, oif: t.name, mark: 0, local: false, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::ct_state(est), l4, src: [f[26], f[27], f[28], f[29]], dst: [f[30], f[31], f[32], f[33]], sport, dport, iif: br_if(sbr), oif: t.ifc, raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return; }
     }
     let dip = [f[30], f[31], f[32], f[33]];
@@ -456,11 +458,15 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
     // A postrouting chain whose verdict for this packet is not masquerade (netavark's internal networks, or a
     // subnet without a masquerade rule) behaves the same way: Linux forwards it unchanged if FORWARD accepts.
     let nomasq = crate::nfnl::has_tables(0) && {
-        if !crate::nfnl::has_hook(0, crate::nfnl::H_POST) { true } else {
-            let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
+        if !crate::nfnl::has_hook(0, crate::nfnl::H_POST, 2) { true } else {
             let rp = if p.proto == PROTO_ICMP { 0 } else { p.dport };
-            let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rp, oif, mark: 0, local: false, v6: None };
-            crate::nfnl::eval(0, crate::nfnl::H_POST, &mut m).1 != crate::nfnl::Nat::Masq
+            let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_NEW, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rp, iif: br_if(br), oif: nic_if(nic), raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
+            match crate::nfnl::eval(0, crate::nfnl::H_POST, &mut m).1 {
+                crate::nfnl::Nat::Masq => false,
+                // The NIC's own address is the one replies come back to.
+                crate::nfnl::Nat::Snat(a) => if a == nicip { false } else { stat(S_ING_NFT); return },
+                _ => true,
+            }
         }
     };
     let cmac: [u8; 6] = f[6..12].try_into().unwrap();
@@ -468,28 +474,32 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
     let mut st = FWD.lock();
     USED.store(true, Ordering::Relaxed);
     sweep(&mut st, now);
-    let found = st.ct.iter_mut().find(|e| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
-        && e.rip == p.dst && e.rport == rport).map(|e| { e.last = now; e.cmac = cmac; (e.nat, e.replied, e.nicip) });
+    let found = st.ct.iter().position(|e| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
+        && e.rip == p.dst && e.rport == rport);
     let (nat, snat) = match found {
-        Some((n, rep, sip)) => {
+        Some(i) => {
+            { let e = &mut st.ct[i]; e.last = now; e.cmac = cmac; }
+            let rep = st.ct[i].replied;
             // Established flows traverse the filter hook too, so a rule added mid-flow bites.
             if crate::nfnl::has_tables(0) {
-                let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-                let mut m = crate::nfnl::Pkt { rel: false, est: rep, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rport, oif, mark: 0, local: false, v6: None };
-                if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return; }
+                let mut m = crate::nfnl::Pkt { ct: crate::nfnl::ct_state(rep), l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rport, iif: br_if(br), oif: nic_if(nic), ctmark: st.ct[i].mark, raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
+                let ok = crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0;
+                st.ct[i].mark = m.ctmark;
+                if !ok { stat(S_ING_NFT); return; }
             }
-            (n, sip)
+            (st.ct[i].nat, st.ct[i].nicip)
         }
         None => {
             // A TCP flow starts with a bare SYN only.
             if p.proto == PROTO_TCP && p.flags & 0x12 != 0x02 { return; }
             drop(st);
+            let mut mark = 0;
             // With a nat/postrouting chain loaded, outbound flows need FORWARD to accept and a masquerade
             // verdict (netavark: an internal network has none, so a leaked ip_forward=1 cannot SNAT it).
-            if nomasq || crate::nfnl::has_hook(0, crate::nfnl::H_POST) {
-                let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-                let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rport, oif, mark: 0, local: false, v6: None };
+            if nomasq || crate::nfnl::has_hook(0, crate::nfnl::H_POST, 2) {
+                let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_NEW, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rport, iif: br_if(br), oif: nic_if(nic), raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
                 if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return; }
+                mark = m.ctmark;
             }
             if nomasq {
                 // Identity entry: conntrack tracks the flow though nothing is rewritten (nicip = container address,
@@ -498,7 +508,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
                 if g.ct.len() >= CT_CAP { return; }
                 g.ct.push(Ct { proto: p.proto, nat: p.sport, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
                     rport, nic, nicip: p.src, last: now, replied: false, tst: 0, fins: 0,
-                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6] });
+                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
                 st = g;
                 stat(S_NONAT);
                 (p.sport, p.src)
@@ -519,7 +529,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
                 // sees the entry (bind_conflict) or we see its socket.
                 g.ct.push(Ct { proto: p.proto, nat: c, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
                     rport, nic, nicip, last: now, replied: false, tst: 0, fins: 0,
-                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6] });
+                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
                 drop(g);
                 if p.proto == PROTO_ICMP || !crate::host_port_busy(p.proto == PROTO_TCP, c) { pick = Some(c); break; }
                 let mut g = FWD.lock();
@@ -626,9 +636,9 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     if p.proto == PROTO_UDP { stat(S_NICRX_HIT); }
     e.last = now; e.replied = true;
     if p.proto == PROTO_TCP { tcp_step(e, p.flags, e.kind == 1); }
-    let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
+    let (cip, cport, cmac, bmac, br, port, ctmark, kind) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.mark, e.kind);
     if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: false, est: true, l4: p.proto, src: p.src, dst: cip, sport: p.sport, dport: cport, oif: br_name(br), mark: 0, local: false, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_EST, l4: p.proto, src: p.src, dst: cip, sport: p.sport, dport: cport, iif: nic_if(nic), oif: br_if(br), ctmark, reply: kind == 0, raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }
     if f[22] <= 1 { return true; }
@@ -688,10 +698,10 @@ fn icmp_error_rx(nic: u8, buf: &[u8]) -> bool {
     if buf[30..34] != e.nicip { return rej(5); }
     stat(21);
     e.last = now;
-    let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
+    let (cip, cport, cmac, bmac, br, port, ctmark) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.mark);
     // ct state related: the error quotes a tracked flow; the FORWARD hook sees it like any forwarded packet.
     if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: [buf[26], buf[27], buf[28], buf[29]], dst: cip, sport: 0, dport: 0, oif: br_name(br), mark: 0, local: false, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_REL, l4: PROTO_ICMP, src: [buf[26], buf[27], buf[28], buf[29]], dst: cip, sport: 0, dport: 0, iif: nic_if(nic), oif: br_if(br), ctmark, raw: &buf[14..], ..crate::nfnl::Pkt::BLANK };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }
     let mut f = buf[..14 + tot].to_vec();
@@ -736,9 +746,9 @@ fn hair_icmp_err(br: Sid, buf: &[u8]) -> bool {
     let mut st = FWD.lock();
     let Some(e) = st.ct.iter().find(|e| (e.kind == 2 || e.kind == 3) && e.proto == proto && e.tbr == br && e.tip == qdst && e.tport == qdp
         && if e.kind == 2 { e.nicip == qsrc && e.nat == qsp && odst == e.nicip } else { e.cip == qsrc && e.cport == qsp && odst == e.cip }) else { return false };
-    let (cip, cport, cmac, bmac, cbr, cport_sid, rip, rport, tip) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.rip, e.rport, e.tip);
+    let (cip, cport, cmac, bmac, cbr, cport_sid, rip, rport, tip, ctmark) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.rip, e.rport, e.tip, e.mark);
     if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: osrc, dst: cip, sport: 0, dport: 0, oif: br_name(cbr), mark: 0, local: false, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_REL, l4: PROTO_ICMP, src: osrc, dst: cip, sport: 0, dport: 0, iif: br_if(br), oif: br_if(cbr), ctmark, raw: &buf[14..], ..crate::nfnl::Pkt::BLANK };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }
     let mut f = buf[..14 + tot].to_vec();
@@ -934,7 +944,7 @@ fn err4(sbr: Sid, port: Sid, f: &[u8], ty: u8, code: u8) {
     let a = addrs.iter().find(|&&(a, p)| a != src && u32::from_be_bytes(a) & mask(p) == u32::from_be_bytes(src) & mask(p)).map(|x| x.0);
     let Some(a) = a else { return };
     if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: a, dst: src, sport: 0, dport: 0, oif: br_name(sbr), mark: 0, local: false, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_REL, l4: PROTO_ICMP, src: a, dst: src, sport: 0, dport: 0, iif: crate::nfnl::Ifc::NONE, oif: br_if(sbr), ..crate::nfnl::Pkt::BLANK };
         if !crate::nfnl::eval(0, crate::nfnl::H_OUT, &mut m).0 { stat(S_ING_NFT); return; }
     }
     if let Some(r) = host_icmp_err(bmac, a, f, ty, code) {
@@ -968,7 +978,7 @@ fn host_icmp_err(bmac: [u8; 6], baddr: [u8; 4], f: &[u8], ty: u8, code: u8) -> O
     Some(r)
 }
 
-struct Tgt { br: Sid, mac: [u8; 6], name: [u8; 16], addr: [u8; 4] }
+struct Tgt { br: Sid, mac: [u8; 6], ifc: crate::nfnl::Ifc, addr: [u8; 4] }
 
 /// The ns-0 bridge whose subnet holds `ip`.
 fn bridge_for(ip: [u8; 4]) -> Option<Tgt> {
@@ -978,21 +988,21 @@ fn bridge_for(ip: [u8; 4]) -> Option<Tgt> {
         if b.kind != VifKind::Bridge || b.netns != 0 { continue; }
         if let Some(&(a, p)) = b.addrs.iter().find(|&&(a, p)| a != ip && u32::from_be_bytes(a) & mask(p) == u32::from_be_bytes(ip) & mask(p)) {
             let _ = p;
-            let mut name = [0u8; 16];
-            let n = b.name.len().min(16);
-            name[..n].copy_from_slice(&b.name[..n]);
-            return Some(Tgt { br: i as Sid, mac: b.mac, name, addr: a });
+            return Some(Tgt { br: i as Sid, mac: b.mac, ifc: crate::nfnl::Ifc::new(&b.name, b.ifindex), addr: a });
         }
     }
     None
 }
 
-/// Zero-padded interface name of ns-0 bridge `br` (for `meta oifname`).
-pub(crate) fn br_name(br: Sid) -> [u8; 16] {
+/// Bridge `br` of the initial namespace as rules see it.
+pub(crate) fn br_if(br: Sid) -> crate::nfnl::Ifc {
     let v = crate::vif::VIFS.lock();
-    let mut o = [0u8; 16];
-    if let Some(b) = v.get(br as usize).and_then(|x| x.as_ref()) { let n = b.name.len().min(16); o[..n].copy_from_slice(&b.name[..n]); }
-    o
+    v.get(br as usize).and_then(|x| x.as_ref()).map_or(crate::nfnl::Ifc::NONE, |b| crate::nfnl::Ifc::new(&b.name, b.ifindex))
+}
+
+/// NIC `nic` as rules see it.
+pub(crate) fn nic_if(nic: u8) -> crate::nfnl::Ifc {
+    drivers::netdev::get(nic as usize).map_or(crate::nfnl::Ifc::NONE, |n| crate::nfnl::Ifc::new(n.name().as_bytes(), n.ifindex()))
 }
 
 fn rewrite_dst(f: &mut Vec<u8>, p: &Pkt, ip: [u8; 4], port: u16) {
@@ -1007,12 +1017,12 @@ fn is_new_flow(p: &Pkt) -> bool { p.proto == PROTO_UDP || (p.proto == PROTO_TCP 
 /// Creates an In entry. 0 = not ours (pass to the stack), 1 = dropped, 2 = entry created.
 fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8]) -> u8 {
     if !is_new_flow(p) || !crate::iface::is_nic_addr(p.dst) { return 0; }
-    let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, oif: [0; 16], mark: 0, local: true, v6: None };
+    let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_NEW, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, iif: nic_if(nic), oif: crate::nfnl::Ifc::NONE, local: true, raw: &frame[14..], ..crate::nfnl::Pkt::BLANK };
     let (acc, nat) = crate::nfnl::eval(0, crate::nfnl::H_PRE, &mut m);
     let crate::nfnl::Nat::Dnat(cip, cport) = nat else { return if acc { 0 } else { 1 } };
     let cport = if cport == 0 { p.dport } else { cport };
     let Some(t) = bridge_for(cip) else { return 1 };
-    m.dst = cip; m.dport = cport; m.oif = t.name;
+    m.dst = cip; m.dport = cport; m.oif = t.ifc;
     if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { return 1; }
     if st.ct.len() >= CT_CAP || st.ct.iter().filter(|e| e.kind == 1).count() >= CT_CAP / 2 { return 1; }
     let Some((cmac, port)) = st.lrn.iter().find(|l| l.br == t.br && l.ip == cip).map(|l| (l.mac, l.port)) else {
@@ -1026,7 +1036,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8]) -> u8 {
     };
     st.ct.push(Ct { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
         nic, nicip: p.dst, last: now, replied: false, tst: 0, fins: 0,
-        kind: 1, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6] });
+        kind: 1, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark: m.ctmark });
     2
 }
 
@@ -1039,10 +1049,9 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
         && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport) else { return false };
     e.last = now; e.replied = true;
     if p.proto == PROTO_TCP { tcp_step(e, p.flags, false); }
-    let (nic, nicip, nat) = (e.nic, e.nicip, e.nat);
+    let (nic, nicip, nat, ctmark) = (e.nic, e.nicip, e.nat, e.mark);
     if crate::nfnl::has_tables(0) {
-        let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-        let mut m = crate::nfnl::Pkt { rel: false, est: true, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, oif, mark: 0, local: false, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_EST, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, iif: br_if(br), oif: nic_if(nic), ctmark, reply: true, raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }
     if f[22] <= 1 { return true; }
@@ -1077,12 +1086,12 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
     let existed = hit.is_some();
     if hit.is_none() {
         if !is_new_flow(p) || !host_local(p.dst) || st.ct.len() >= CT_CAP { return false; }
-        let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, oif: [0; 16], mark: 0, local: true, v6: None };
+        let mut m = crate::nfnl::Pkt { ct: crate::nfnl::CT_NEW, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, iif: br_if(br), oif: crate::nfnl::Ifc::NONE, local: true, raw: &f[14..], ..crate::nfnl::Pkt::BLANK };
         let (_, nat) = crate::nfnl::eval(0, crate::nfnl::H_PRE, &mut m);
         let crate::nfnl::Nat::Dnat(cip, cport) = nat else { return false };
         let cport = if cport == 0 { p.dport } else { cport };
         let Some(t) = bridge_for(cip) else { return false };
-        m.dst = cip; m.dport = cport; m.oif = t.name;
+        m.dst = cip; m.dport = cport; m.oif = t.ifc;
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { return true; }
         // Masquerade (netavark SETMARK: same-network clients) rewrites the source; an unmarked
         // cross-network flow is DNATed and routed with the client's own address (kind 3).
@@ -1113,7 +1122,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
         let cmac: [u8; 6] = f[6..12].try_into().unwrap();
         st.ct.push(Ct { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport: p.dport,
             nic: 0, nicip: t.addr, last: now, replied: false, tst: 0, fins: 0,
-            kind: if masq { 2 } else { 3 }, tip: cip, tport: cport, tbr: t.br, tps, tmac, tbmac: t.mac });
+            kind: if masq { 2 } else { 3 }, tip: cip, tport: cport, tbr: t.br, tps, tmac, tbmac: t.mac, mark: m.ctmark });
         hit = Some(st.ct.len() - 1);
     }
     USED.store(true, Ordering::Relaxed);
@@ -1122,9 +1131,9 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
         // Established hairpin flows traverse FORWARD too (post-DNAT addresses, the target's bridge as oif).
         let e = &st.ct[i];
         let mut m = if !rev {
-            crate::nfnl::Pkt { rel: false, est: e.replied, l4: p.proto, src: p.src, dst: e.tip, sport: p.sport, dport: e.tport, oif: br_name(e.tbr), mark: 0, local: false, v6: None }
+            crate::nfnl::Pkt { ct: crate::nfnl::ct_state(e.replied), l4: p.proto, src: p.src, dst: e.tip, sport: p.sport, dport: e.tport, iif: br_if(e.br), oif: br_if(e.tbr), ctmark: e.mark, raw: &f[14..], ..crate::nfnl::Pkt::BLANK }
         } else {
-            crate::nfnl::Pkt { rel: false, est: true, l4: p.proto, src: e.tip, dst: e.cip, sport: e.tport, dport: e.cport, oif: br_name(e.br), mark: 0, local: false, v6: None }
+            crate::nfnl::Pkt { ct: crate::nfnl::CT_EST, l4: p.proto, src: e.tip, dst: e.cip, sport: e.tport, dport: e.cport, iif: br_if(e.tbr), oif: br_if(e.br), ctmark: e.mark, reply: true, raw: &f[14..], ..crate::nfnl::Pkt::BLANK }
         };
         if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
     }

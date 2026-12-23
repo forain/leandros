@@ -1,7 +1,7 @@
 //! nf_tables control plane and evaluation (`nfnl.rs`): what a commit refuses,
 //! that a refused one changes nothing, and the per-packet budget.
 
-use crate::nfnl::{dnat_ports, eval, forget, handle, has_hook, has_tables, Nat, Pkt, H_FWD, H_PRE};
+use crate::nfnl::{dnat_ports, eval, forget, handle, has_hook, has_tables, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
 use std::time::Instant;
 
 const EPERM: i32 = 1;
@@ -86,9 +86,8 @@ fn batch(ns: u16, msgs: &[Vec<u8>]) -> i32 { errno(&send(ns, msgs)) }
 fn dump(ns: u16) -> Vec<Vec<u8>> {
     [1u16, 4, 7, 10, 16].iter().flat_map(|&g| handle(ns, 1, true, &msg(10 << 8 | g, if g == 16 { 0 } else { 0x300 }, 0, &[]))).collect()
 }
-fn pkt(v6: bool, dport: u16) -> Pkt {
-    Pkt { l4: 6, src: [10, 0, 0, 1], dst: [10, 0, 0, 2], sport: 1000, dport, oif: [0; 16], mark: 0, local: false,
-          v6: v6.then_some(([1; 16], [2; 16])), est: false, rel: false }
+fn pkt(v6: bool, dport: u16) -> Pkt<'static> {
+    Pkt { l4: 6, src: [10, 0, 0, 1], dst: [10, 0, 0, 2], sport: 1000, dport, v6: v6.then_some(([1; 16], [2; 16])), ..Pkt::BLANK }
 }
 
 /// A refused batch leaves the dump, the generation included, as it was.
@@ -203,6 +202,11 @@ fn changes_need_a_batch() {
     // A batch that does not end is discarded.
     assert_eq!(errno(&handle(ns, 1, true, &[msg(0x10, 0, 0, &[]), table()].concat())), 0);
     assert!(!has_tables(ns));
+    // It is checked all the same (`nft -c`).
+    let open = |m: &[Vec<u8>]| errno(&handle(ns, 1, true, &[msg(0x10, 0, 0, &[]), m.concat()].concat()));
+    assert_eq!(open(&[table(), chain("a"), jump("a", "a")]), ELOOP);
+    assert_eq!(open(&[table(), base_policy("in", 0, 0)]), EOPNOTSUPP);
+    assert!(!has_tables(ns));
     // A second BATCH_BEGIN inside a batch: nothing is applied.
     send(ns, &[table(), msg(0x10, 0, 0, &[])]);
     assert!(!has_tables(ns));
@@ -237,7 +241,7 @@ fn hooks_and_dnat_ports_follow_the_commit() {
     let cmp = expr("cmp", &[n32(1, 1), n32(2, 0), at(3 | NEST, &at(1, &8080u16.to_be_bytes()))]);
     let port = expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]);
     assert_eq!(batch(ns, &[table(), base("pre", H_PRE), rule("pre", &[port, cmp, val(2, &[10, 9, 8, 7]), val(3, &80u16.to_be_bytes()), nat])]), 0);
-    assert!(has_hook(ns, H_PRE) && !has_hook(ns, H_FWD));
+    assert!(has_hook(ns, H_PRE, 2) && has_hook(ns, H_PRE, 10) && !has_hook(ns, H_FWD, 2));
     assert_eq!(dnat_ports(ns), [(8080, 8080)]);
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8080)), (true, Nat::Dnat([10, 9, 8, 7], 80)));
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8081)), (true, Nat::None));
@@ -286,37 +290,191 @@ fn interval_sets_match_their_ranges() {
     forget(ns);
 }
 
-/// Long expressions cost more of the budget than short ones.
-#[test]
-fn the_budget_counts_bytes() {
-    let ns = 112;
-    // 4096 runs of four rules with one expression of 8 KB.
-    let long = expr("cmp", &[n32(1, 1), n32(2, 9), at(3 | NEST, &at(1, &[0; 8000]))]);
-    let mut m = fan(4);
-    for _ in 0..4 { m.push(rule("c4", &[long.clone()])); }
-    assert_eq!(batch(ns, &m), 0);
-    assert_eq!(eval(ns, H_FWD, &mut pkt(false, 1)), (false, Nat::None));
-    // As many short ones stay within it.
-    assert_eq!(batch(ns, &[flush("c4"), rule("c4", &[ct()]), rule("c4", &[ct()]), rule("c4", &[ct()]), rule("c4", &[ct()])]), 0);
-    assert_eq!(eval(ns, H_FWD, &mut pkt(false, 1)), (true, Nat::None));
+fn cmp(op: u32, v: &[u8]) -> Vec<u8> { expr("cmp", &[n32(1, 1), n32(2, op), at(3 | NEST, &at(1, v))]) }
+fn load(kind: &str, key: u32) -> Vec<u8> { expr(kind, &[n32(1, 1), n32(2, key)]) }
+/// A 4-byte value as the packet filter compares it: host order.
+fn host(v: u32) -> [u8; 4] { v.to_ne_bytes() }
+
+/// Does the rule `m` and then drop match the packet?
+fn hits(ns: u16, m: &[Vec<u8>], p: Pkt) -> bool {
+    let mut e = m.to_vec();
+    e.push(verdict(0, None));
+    let mut p = p;
+    assert_eq!(batch(ns, &[table(), base("in", H_FWD), rule("in", &e)]), 0);
+    let hit = !eval(ns, H_FWD, &mut p).0;
     forget(ns);
+    hit
+}
+
+#[test]
+fn interfaces_match_by_name_and_index() {
+    let ns = 115;
+    for v6 in [false, true] {
+        let p = || Pkt { iif: Ifc::new(b"podman1", 17), oif: Ifc::new(b"eth0", 2), ..pkt(v6, 80) };
+        for (key, name, idx) in [(6, "podman1", 17), (7, "eth0", 2)] {
+            let mut full = [0u8; 16];
+            full[..name.len()].copy_from_slice(name.as_bytes());
+            let mut other = full;
+            other[name.len() - 1] = b'9';
+            assert!(hits(ns, &[load("meta", key), cmp(0, &full)], p()));
+            assert!(!hits(ns, &[load("meta", key), cmp(1, &full)], p()));
+            assert!(!hits(ns, &[load("meta", key), cmp(0, &other)], p()));
+            assert!(hits(ns, &[load("meta", key), cmp(1, &other)], p()));
+            // "pod*", "et*": as many bytes as there are before the star.
+            assert!(hits(ns, &[load("meta", key), cmp(0, &full[..3])], p()));
+            assert!(!hits(ns, &[load("meta", key), cmp(0, b"wl")], p()));
+            assert!(hits(ns, &[load("meta", key - 2), cmp(0, &host(idx))], p()));
+            assert!(!hits(ns, &[load("meta", key - 2), cmp(0, &host(idx + 1))], p()));
+            // No interface at this hook: no name matches.
+            assert!(!hits(ns, &[load("meta", key), cmp(0, &full)], pkt(v6, 80)));
+        }
+    }
+}
+
+#[test]
+fn packet_fields_match_what_is_in_the_packet() {
+    let ns = 116;
+    let pay = |base: u32, off: u32, len: u32| expr("payload", &[n32(1, 1), n32(2, base), n32(3, off), n32(4, len)]);
+    // An echo request, 84 bytes, TTL 63; its addresses are the ones of the record.
+    let mut ping = [0u8; 84];
+    ping[..12].copy_from_slice(&[0x45, 0, 0, 84, 1, 2, 0, 0, 63, 1, 0, 0]);
+    ping[20] = 8;
+    let p = Pkt { l4: 1, raw: &ping, sport: 77, dport: 77, ..pkt(false, 0) };
+    assert!(hits(ns, &[pay(2, 0, 1), cmp(0, &[8])], p));
+    assert!(!hits(ns, &[pay(2, 0, 1), cmp(0, &[0])], p));
+    assert!(hits(ns, &[pay(1, 8, 1), cmp(0, &[63])], p));
+    assert!(hits(ns, &[pay(1, 12, 8), cmp(0, &[10, 0, 0, 1, 10, 0, 0, 2])], p));
+    assert!(hits(ns, &[load("meta", 0), cmp(0, &host(84))], p));
+    assert!(hits(ns, &[load("meta", 1), cmp(0, &[8, 0])], p));
+    assert!(!hits(ns, &[pay(2, 80, 1), cmp(1, &[1])], p));
+    // A bare SYN: `tcp flags & (syn|ack) == syn`, the ports from the record.
+    let mut syn = [0u8; 40];
+    syn[0] = 0x45;
+    syn[9] = 6;
+    syn[33] = 2;
+    let flags = |want: u8| [pay(2, 13, 1), expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 1), at(4 | NEST, &at(1, &[0x12])), at(5 | NEST, &at(1, &[0]))]), cmp(0, &[want])];
+    let p = Pkt { raw: &syn, ..pkt(false, 80) };
+    assert!(hits(ns, &flags(2), p));
+    assert!(!hits(ns, &flags(0x12), p));
+    assert!(hits(ns, &[pay(2, 2, 2), cmp(0, &80u16.to_be_bytes())], p));
+    // IPv6: hop limit, and a transport header after an extension.
+    let mut six = [0u8; 64];
+    six[..8].copy_from_slice(&[0x60, 0, 0, 0, 0, 24, 0, 9]);
+    six[48] = 128;
+    let p = Pkt { l4: 58, raw: &six, l4off: 48, ..pkt(true, 0) };
+    assert!(hits(ns, &[pay(1, 7, 1), cmp(0, &[9])], p));
+    assert!(hits(ns, &[pay(2, 0, 1), cmp(0, &[128])], p));
+}
+
+#[test]
+fn flows_have_state_direction_and_mark() {
+    let ns = 117;
+    let state = |s: u32| [load("ct", 0), expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 4), at(4 | NEST, &at(1, &host(s))), at(5 | NEST, &at(1, &host(0)))]), cmp(1, &host(0))];
+    let est = Pkt { ct: CT_EST, reply: true, ctmark: 0x1000, ..pkt(false, 80) };
+    assert!(hits(ns, &state(CT_EST | CT_REL), est));
+    assert!(!hits(ns, &state(CT_EST | CT_REL), pkt(false, 80)));
+    assert!(hits(ns, &state(CT_REL), Pkt { ct: CT_REL, ..pkt(false, 80) }));
+    assert!(hits(ns, &[load("ct", 1), cmp(0, &[1])], est));
+    assert!(hits(ns, &[load("ct", 3), cmp(0, &host(0x1000))], est));
+    assert!(!hits(ns, &[load("ct", 3), cmp(0, &host(0x1000))], pkt(false, 80)));
+    // A mark set by one hook is there for the next.
+    let set = [expr("immediate", &[n32(1, 1), at(2 | NEST, &at(1, &host(7)))]), expr("ct", &[n32(2, 3), n32(4, 1)])];
+    assert_eq!(batch(ns, &[table(), base("pre", H_PRE), rule("pre", &set), base("fwd", H_FWD), rule("fwd", &[load("ct", 3), cmp(0, &host(7)), verdict(0, None)])]), 0);
+    let mut m = pkt(false, 80);
+    assert!(eval(ns, H_FWD, &mut m).0);
+    assert!(eval(ns, H_PRE, &mut m).0);
+    assert_eq!(m.ctmark, 7);
+    assert!(!eval(ns, H_FWD, &mut m).0);
+    forget(ns);
+}
+
+/// What is not evaluated is not taken either, and changes nothing.
+#[test]
+fn what_is_not_evaluated_is_refused() {
+    let ns = 118;
+    assert_eq!(batch(ns, &[table(), chain("a")]), 0);
+    let no = |e: Vec<u8>| refused(ns, &[rule("a", &[e])], EOPNOTSUPP);
+    let yes = |e: Vec<u8>| assert_eq!(batch(ns, &[rule("a", &[e])]), 0);
+    for key in 0..60 { if matches!(key, 0 | 1 | 3..=7 | 15 | 16) { yes(load("meta", key)) } else { no(load("meta", key)) } }
+    for key in 0..30 { if matches!(key, 0 | 1 | 3) { yes(load("ct", key)) } else { no(load("ct", key)) } }
+    for key in 0..60 { let e = expr("meta", &[n32(2, key), n32(3, 1)]); if key == 3 { yes(e) } else { no(e) } }
+    for key in 0..30 { let e = expr("ct", &[n32(2, key), n32(4, 1)]); if key == 3 { yes(e) } else { no(e) } }
+    for base in [0, 3, 4] { no(expr("payload", &[n32(1, 1), n32(2, base), n32(3, 0), n32(4, 2)])); }
+    no(expr("payload", &[n32(5, 1), n32(2, 1), n32(3, 8), n32(4, 1)]));
+    for op in [1, 2] { no(expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 4), n32(6, op), at(7 | NEST, &at(1, &1u32.to_be_bytes()))])); }
+    yes(expr("fib", &[n32(1, 1), n32(2, 3), n32(3, 2)]));
+    for (result, flags) in [(1, 2), (2, 2), (3, 1), (3, 10), (1, 9)] { no(expr("fib", &[n32(1, 1), n32(2, result), n32(3, flags)])); }
+    for name in ["limit", "log", "reject", "quota", "exthdr", "queue", "notrack", "xt"] { no(expr(name, &[])); }
+    no(verdict(3, None));
+    // Malformed ones: no register, too long for the registers, lengths that differ.
+    let bad = |e: Vec<u8>| refused(ns, &[rule("a", &[e])], EINVAL);
+    bad(expr("meta", &[n32(1, 5), n32(2, 3)]));
+    bad(expr("meta", &[n32(1, 23), n32(2, 6)]));
+    bad(cmp(0, &[0; 8000]));
+    bad(cmp(6, &[0; 4]));
+    bad(expr("payload", &[n32(1, 4), n32(2, 1), n32(3, 0), n32(4, 20)]));
+    bad(expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 4), at(4 | NEST, &at(1, &[0; 2])), at(5 | NEST, &at(1, &[0; 4]))]));
+    forget(ns);
+}
+
+#[test]
+fn counters_count_and_snat_is_seen() {
+    let ns = 119;
+    let count = expr("counter", &[at(1, &5u64.to_be_bytes()), at(2, &1u64.to_be_bytes())]);
+    let addr = expr("immediate", &[n32(1, 1), at(2 | NEST, &at(1, &[192, 0, 2, 1]))]);
+    let snat = expr("nat", &[n32(1, 0), n32(2, 2), n32(3, 1)]);
+    assert_eq!(batch(ns, &[table(), base("post", H_POST), rule("post", &[count, addr, snat])]), 0);
+    let raw = [0x45u8; 100];
+    assert_eq!(eval(ns, H_POST, &mut Pkt { raw: &raw, ..pkt(false, 80) }), (true, Nat::Snat([192, 0, 2, 1])));
+    let listed = dump(ns).concat();
+    let want = [at(1, &105u64.to_be_bytes()), at(2, &2u64.to_be_bytes())].concat();
+    assert!(listed.windows(want.len()).any(|w| w == want));
+    forget(ns);
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let d: Vec<u8> = s.bytes().filter_map(|c| (c as char).to_digit(16)).map(|d| d as u8).collect();
+    d.chunks(2).map(|c| c[0] << 4 | c[1]).collect()
 }
 
 /// What netavark 2.1.0 sends to nf_tables for a dual-stack network with
 /// `isolate=strict` and two published ports: taken as it is, in every namespace,
-/// and it isolates and translates.
+/// and it translates.
 #[test]
 fn netavark_2_is_taken() {
-    let hex = |s: &str| -> Vec<u8> {
-        let d: Vec<u8> = s.bytes().filter_map(|c| (c as char).to_digit(16)).map(|d| d as u8).collect();
-        d.chunks(2).map(|c| c[0] << 4 | c[1]).collect()
-    };
     for ns in [113, 114] {
         for b in super::netavark21::BATCHES { assert_eq!(errno(&handle(ns, 1, true, &hex(b))), 0); }
-        let to = |v6: bool, local: bool| { let mut m = pkt(v6, 8080); m.local = local; eval(ns, H_PRE, &mut m) };
-        assert_eq!(to(false, true), (true, Nat::Dnat([10, 89, 6, 2], 80)));
-        assert!(matches!(to(true, true), (true, Nat::Dnat6(a, 80)) if a[..2] == [0xfd, 0] && a[15] == 2));
-        assert_eq!(to(false, false), (true, Nat::None));
+        let to = |v6: bool, local: bool| { let mut m = pkt(v6, 8080); m.local = local; (eval(ns, H_PRE, &mut m), m.ctmark) };
+        assert_eq!(to(false, true), ((true, Nat::Dnat([10, 89, 6, 2], 80)), 0x1000));
+        assert!(matches!(to(true, true), ((true, Nat::Dnat6(a, 80)), 0x1000) if a[..2] == [0xfd, 0] && a[15] == 2));
+        assert_eq!(to(false, false), ((true, Nat::None), 0));
         forget(ns);
     }
+}
+
+/// Two networks of netavark 2.1.0 with default options: separate from each other,
+/// except for published ports; both reach the outside and get its answers.
+#[test]
+fn netavark_2_separates_networks() {
+    let ns = 120;
+    for b in super::netavark21::TWO { assert_eq!(errno(&handle(ns, 1, true, &hex(b))), 0); }
+    let (one, two, nic) = (Ifc::new(b"podman1", 17), Ifc::new(b"podman2", 18), Ifc::new(b"eth0", 2));
+    let (a, b, far) = ([10, 89, 1, 2], [10, 89, 2, 2], [192, 0, 2, 9]);
+    let fwd = |iif, src, oif, dst, ct, ctmark| eval(ns, H_FWD, &mut Pkt { iif, src, oif, dst, ct, ctmark, ..pkt(false, 80) }).0;
+    for ct in [crate::nfnl::CT_NEW, CT_EST, CT_REL] {
+        assert!(!fwd(one, a, two, b, ct, 0) && !fwd(two, b, one, a, ct, 0));
+        assert!(fwd(one, a, two, b, ct, 0x1000) && fwd(two, b, one, a, ct, 0x1000));
+        assert!(fwd(one, a, nic, far, ct, 0) && fwd(nic, far, one, a, ct, 0));
+        assert!(fwd(one, a, one, [10, 89, 1, 3], ct, 0));
+    }
+    // The published port of the second network, from the first one: the mark that lets it through comes with the translation.
+    let mut m = Pkt { iif: one, src: a, dst: [10, 89, 2, 1], local: true, ..pkt(false, 8082) };
+    assert_eq!(eval(ns, H_PRE, &mut m), (true, Nat::Dnat(b, 80)));
+    (m.dst, m.dport, m.oif) = (b, 80, two);
+    assert!(eval(ns, H_FWD, &mut m).0);
+    // Outwards the address is translated, inside a network it is not.
+    let post = |oif, dst| eval(ns, H_POST, &mut Pkt { iif: one, src: a, oif, dst, ..pkt(false, 80) }).1;
+    assert_eq!(post(nic, far), Nat::Masq);
+    assert_eq!(post(one, [10, 89, 1, 3]), Nat::None);
+    forget(ns);
 }

@@ -193,6 +193,19 @@ def main():
         srv_tcp("pbxsrv", "--network=pbx2 -p 18083:80", 80)
         rc, out = run(f"podman run --rm --network=pbx1 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
         check("podman_publish_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        # Without a published port two networks are separate (netavark 2: also with default options); inside one they are
+        # not, names are resolved, and the way out stays open.
+        rc, out = run("podman inspect pbxsrv -f '{{.NetworkSettings.Networks.pbx2.IPAddress}}' 2>&1")
+        xm = re.search(r"\d+\.\d+\.\d+\.\d+", out)
+        xip = xm.group(0) if xm else "0.0.0.0"
+        rc, out = run(f"podman run --rm --network=pbx2 {IMG} sh -c 'wget -T 10 -qO- http://pbxsrv/ 2>&1; sleep 1; wget -T 10 -qO- http://{xip}/ 2>&1'")
+        check("podman_net_inside", out.count("hello-pbxsrv") == 2, f"ip={xip} rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        rc, out = run(f"podman run --rm --network=pbx1 {IMG} sh -c 'wget -T 6 -qO- http://{xip}/ 2>&1; echo W=$?; "
+                      f"wget -T 10 -qO- http://{gw}:{port}/ 2>&1; echo O=$?'")
+        wm = re.search(r"W=(\d+)", out)
+        check("podman_net_separate", xm is not None and wm is not None and wm.group(1) != "0" and "hello-pbxsrv" not in out,
+              f"ip={xip} rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        check("podman_net_out", "hello-from-host-podbridge" in out, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
         run("podman rm -f pbxsrv >/dev/null 2>&1; podman network rm -f pbx1 pbx2 >/dev/null 2>&1")
 
         # --internal: a default route added by hand must still not leave the network.
