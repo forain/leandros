@@ -17675,11 +17675,27 @@ fn path_walk(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], mode: PathMode, dir
 fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<KPath, isize> {
     let raw = copy_user_path(path_ptr)?;
     if raw.is_empty() { return Err(-2); }
+    loop {
+        if let Some(r) = resolve_at_path_once(dirfd, &raw, mode) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
+
+/// None: the mount that `dirfd` was opened through was taken away meanwhile. The name led through it, so it says nothing now;
+/// the next look finds the directory without the mount.
+fn resolve_at_path_once(dirfd: usize, raw: &[u8], mode: PathMode) -> Option<Result<KPath, isize>> {
+    let (mut dir, mut in_mount) = (None, false);
+    let r = resolve_at_path_in(dirfd, raw, mode, &mut dir, &mut in_mount);
+    if in_mount && dir.is_some_and(|at| at.name_in_mount().is_none()) { return None; }
+    Some(r)
+}
+
+fn resolve_at_path_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: &mut Option<FdPlace>, in_mount: &mut bool) -> Result<KPath, isize> {
     let d = dirfd as u32 as i32 as isize as usize;
-    let mut dir: Option<FdPlace> = None;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
         if dirfd_is_link(d) { return Err(-20); }
         let at = &*dir.insert(FdPlace::of(d));
+        *in_mount = at.name_in_mount().is_some();
         // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
         // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
         // the filesystem's backing root, as for a /proc descriptor of another namespace.
@@ -17689,13 +17705,13 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
                 (vfs::fsctx::Phase::Mount, b"sysfs") => Some(&b"/sys"[..]),
                 _ => None,
             }).flatten();
-            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), &raw, at)?); }
+            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), raw, at)?); }
         }
-        if let Some(n) = tree_below(&raw, at) { return KPath::from_next(n?); }
-        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, &raw, at)?); }
+        if let Some(n) = tree_below(raw, at) { return KPath::from_next(n?); }
+        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, raw, at)?); }
     }
-    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, &raw, mode, dir.as_ref())?)?;
-    if let Some(at) = &dir {
+    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, raw, mode, dir.as_ref())?)?;
+    if let Some(at) = &*dir {
         // The name of the directory may not lead through the mount it was opened through (namespace 0 names a bind mount's
         // files by their source; the mount may be gone or of another namespace).
         let mns = sched::current_mntns();

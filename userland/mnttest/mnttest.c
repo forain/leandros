@@ -2622,9 +2622,14 @@ static int mro_openfd_keeps_writing(int m) {
     mkdir("/tmp/mrc", 0755);
     if (mount("/tmp/mro", "/tmp/mrc", NULL, MS_BIND, NULL) < 0) return 11;
     int fd2 = open("/tmp/mrc/f", O_RDWR); if (fd2 < 0) return 12;
-    if (mount(NULL, "/tmp/mrc", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) return 13;
-    if (write(fd2, "q", 1) != 1) { printf("  write after remount-ro errno=%d\n", errno); return 14; }
-    close(fd); close(fd2);
+    /* A file opened for writing through this very mount: EBUSY, and the file can still be written. */
+    errno = 0; if (mount(NULL, "/tmp/mrc", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0 || errno != EBUSY) { printf("  remount with a writer errno=%d\n", errno); return 13; }
+    if (write(fd2, "q", 1) != 1) { printf("  write after the refused remount errno=%d\n", errno); return 14; }
+    close(fd2);
+    /* One opened through another mount of the same files is in nobody's way. */
+    if (mount(NULL, "/tmp/mrc", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) return 16;
+    if (write(fd, "q", 1) != 1) return 17;
+    close(fd);
     errno = 0; if (open("/tmp/mrc/f", O_RDWR) >= 0 || errno != EROFS) return 15;
     return 0;
 }
@@ -3973,7 +3978,7 @@ static void mro_suite(void) {
     report("mntnosuid_bind_ignores_setuid", nn_in_child(mns_nosuid_bind, 0));
     report("mntro_ro_bind_erofs", nn_in_child(mro_erofs, 0));
     report("mntro_exists_is_eexist_not_erofs", nn_in_child(mro_eexist_first, 0));
-    report("mntro_rw_fd_survives_remount_ro", nn_in_child(mro_openfd_keeps_writing, 0));
+    report("mntro_remount_ro_busy_with_writer", nn_in_child(mro_openfd_keeps_writing, 0));
     report("mntro_fd_attr_erofs", nn_in_child(mro_fd_attr, 0));
     report("mntro_noexec_eacces", nn_in_child(mro_noexec, 0));
     report("mntro_nodev_eacces", nn_in_child(mro_nodev, 0));
@@ -4529,7 +4534,7 @@ static int e7x_ns0_gen(int m) {
     if (mount(NULL, "/tmp/e7x/gn", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) { umount("/tmp/e7x/gn"); return 14; }
     int d = open("/tmp/e7x/gn", O_RDONLY | O_DIRECTORY);
     if (d < 0) { umount("/tmp/e7x/gn"); return 15; }
-    if (umount("/tmp/e7x/gn") < 0) { close(d); return 16; }
+    if (umount("/tmp/e7x/gn") == 0 || errno != EBUSY || umount2("/tmp/e7x/gn", MNT_DETACH) < 0) { close(d); return 16; }
     if (mount("/tmp/e7x/src", "/tmp/e7x/gn", NULL, MS_BIND, NULL) < 0) { close(d); return 17; }
     errno = 0; int fd = openat(d, "gx", O_CREAT | O_WRONLY, 0644);
     if (fd >= 0 || errno != EROFS) { printf("  detached ro dirfd errno=%d\n", errno); rc = 18; if (fd >= 0) { close(fd); unlink("/tmp/e7x/src/gx"); } }
@@ -4553,7 +4558,7 @@ static int e7x_ns0_many(int m) {
     if (mount(NULL, "/tmp/e7x/mn", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) { umount("/tmp/e7x/mn"); return 14; }
     int d = open("/tmp/e7x/mn", O_RDONLY | O_DIRECTORY);
     if (d < 0) { umount("/tmp/e7x/mn"); return 15; }
-    if (umount("/tmp/e7x/mn") < 0) { close(d); return 16; }
+    if (umount("/tmp/e7x/mn") == 0 || errno != EBUSY || umount2("/tmp/e7x/mn", MNT_DETACH) < 0) { close(d); return 16; }
     /* well over the old 256-entry cap of removed flagged mounts, each with a dirfd opened and closed */
     for (int i = 0; i < 300 && !rc; i++) {
         if (mount("/tmp/e7x/src", "/tmp/e7x/mn", NULL, MS_BIND, NULL) < 0) { rc = 17; break; }
