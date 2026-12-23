@@ -36,11 +36,27 @@ pub fn register(mnt_id: u32, cred: xattr::Cred) -> u32 {
     pid
 }
 
-/// A pseudo-pid with host root's credential, for the kernel's own changes on a layer.
-fn kernel_pid() -> u32 {
-    static PID: spin::Once<u32> = spin::Once::new();
-    *PID.call_once(|| register(real::KERNEL_ID, xattr::Cred::ROOT))
+/// A mounter's credential with another task's file ids (Linux `ovl_setup_cred_for_create`): what is created as this
+/// pseudo-pid is that task's from the start.
+pub struct Creator(u32);
+/// Mount ids from here to the self-test's are those of creators.
+const CREATOR_BASE: u32 = 0x0800_0000;
+const CREATOR_IDS: u32 = 0x0400_0000;
+static CREATORS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+impl Creator {
+    /// EOVERFLOW (75): the ids do not exist in the mounter's user namespace.
+    pub fn new(mounter: u32, uid: u32, gid: u32) -> Result<Creator, i32> {
+        let c = crate::cred_of(mounter);
+        if !c.view.maps_k(0, uid) || !c.view.maps_k(1, gid) { return Err(75); }
+        let mut n = xattr::Cred::new(uid, gid);
+        (n.groups, n.ngroups) = (c.groups, c.ngroups);
+        let id = CREATOR_BASE + CREATORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % CREATOR_IDS;
+        register(id, n.with_ns(c.view, c.caps));
+        Ok(Creator(id))
+    }
+    pub fn pid(&self) -> u32 { pseudo_pid(self.0) }
 }
+impl Drop for Creator { fn drop(&mut self) { unregister(self.0); } }
 
 /// Forget mount `mnt_id`: drop the credential and tear down the pseudo-pid's
 /// transient fd table (closing anything a real op left open).
@@ -65,8 +81,9 @@ pub fn cred_override(pid: u32) -> Option<xattr::Cred> {
 }
 
 /// RAII window during which the current thread's `cred_of` answers another credential. Re-entrant (restores the previous
-/// one). The credential is kept with the task (`sched::fsctx`), not here by its number: a thread killed inside the window
-/// never drops the guard, and what it had borrowed must not wait for the next owner of its tid.
+/// one). A thread killed inside the window leaves it before it is reaped (`must_finish_begin`), so what `prev` counts is given
+/// back. The credential is kept with the task (`sched::fsctx`), not here by its number: whatever becomes of the thread, the
+/// next owner of its tid must not find it.
 pub struct Guard { prev: Option<Arc<xattr::Cred>> }
 
 /// The current thread runs as the mounter registered for `pseudo`; as nobody when that mount is gone.
@@ -79,14 +96,20 @@ pub fn enter(pseudo: u32) -> Guard {
 /// for the caller).
 pub fn enter_root() -> Guard { borrow(ROOT.call_once(|| Arc::new(xattr::Cred::ROOT)).clone()) }
 
-fn borrow(cred: Arc<xattr::Cred>) -> Guard { Guard { prev: sched::fsctx::borrow_cred(Some(cred)) } }
+fn borrow(cred: Arc<xattr::Cred>) -> Guard {
+    sched::ksync::must_finish_begin();
+    Guard { prev: sched::fsctx::borrow_cred(Some(cred)) }
+}
 
 static ROOT: spin::Once<Arc<xattr::Cred>> = spin::Once::new();
 static NOBODY: spin::Once<Arc<xattr::Cred>> = spin::Once::new();
 fn nobody() -> xattr::Cred { xattr::Cred::new(65534, 65534) }
 
 impl Drop for Guard {
-    fn drop(&mut self) { drop(sched::fsctx::borrow_cred(self.prev.take())); }
+    fn drop(&mut self) {
+        drop(sched::fsctx::borrow_cred(self.prev.take()));
+        sched::ksync::must_finish_end();
+    }
 }
 
 /// Selftest body for `/proc/sys/fs/ovl_selftest`: appends "PASS name" or

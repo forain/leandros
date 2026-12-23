@@ -8,18 +8,20 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
+mod lock;
 pub mod opts;
 mod write;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use alloc::vec::Vec;
 use spin::Mutex;
 
 use fscore::stack::Layer;
 use fscore::*;
 
+pub use lock::Waits;
 pub use opts::{parse as parse_opts, OvlOpts};
 
 /// `OVERLAYFS_SUPER_MAGIC`.
@@ -31,6 +33,21 @@ pub(crate) struct Node {
     pub(crate) stack: Mutex<Vec<(u16, Ino)>>,
     /// (parent overlay ino, name).
     pub(crate) parent: Mutex<(u64, Vec<u8>)>,
+    /// Its name was removed: a copy-up (an open descriptor changes the file) has no place to publish the copy at. Changed
+    /// with `parent` locked.
+    pub(crate) gone: AtomicBool,
+    /// Of a directory: changes of its names so far. A lookup that began before one may not record what it found.
+    pub(crate) changes: AtomicU32,
+    /// Of a directory, held while its names change (Linux: the inode's rwsem). See `lock.rs`.
+    pub(crate) dirl: AtomicBool,
+    /// Held while the object is copied up or loses its name (Linux: `ovl_inode_lock`).
+    pub(crate) cpl: AtomicBool,
+}
+impl Node {
+    fn new(stack: Vec<(u16, Ino)>, parent: (u64, Vec<u8>)) -> Arc<Node> {
+        Arc::new(Node { stack: Mutex::new(stack), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
+            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
+    }
 }
 
 struct Ent { name: Vec<u8>, ino: u64, kind: DirKind }
@@ -65,8 +82,11 @@ pub struct OvlFs {
     pub(crate) cx: Cx,
     pub(crate) st: Mutex<St>,
     pub(crate) seq: AtomicU64,
-    /// One mutation at a time (copy-up and the namespace operations).
-    pub(crate) mu: Mutex<()>,
+    /// Who waits for the locks in the nodes and for `ren`. The spin locks here and in the nodes are for the tables only: a
+    /// layer call may sleep, so none of them is held across one.
+    pub(crate) waits: lock::Waiting,
+    /// Held by a rename from one directory to another: the tree of directories stands still.
+    pub(crate) ren: AtomicBool,
     /// Drops the cached pages `(ino, off, len)` of the overlay's own page cache (installed by the kernel glue).
     pub(crate) inval: Mutex<Option<Arc<dyn Fn(u64, u64, u64) + Send + Sync>>>,
     /// Module build: `(sb, ino, off, len)` page-cache invalidation through the kernel superblock handle, armed by `bind_kernel_serve`.
@@ -91,6 +111,9 @@ impl OvlFs {
 
     /// Module glue: the invalidation routed through the kernel's superblock handle; `bind_kernel_serve(sb)` turns it into `set_inval`.
     pub fn set_inval_sb(&self, f: Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>) { *self.inval_sb.lock() = Some(f); }
+
+    /// The kernel's sleep and wake-up for the write side's locks; without it (host tests) a thread that must wait spins.
+    pub fn set_waits(&self, w: Arc<dyn Waits>) { self.waits.set(w); }
 
     pub(crate) fn do_inval(&self, ino: u64, off: u64, len: u64) {
         let f = self.inval.lock().clone();
@@ -117,17 +140,18 @@ impl OvlFs {
             };
         }
         let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(true), samefs, cx: mounter, st: Mutex::new(St::default()),
-            seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
+            seq: AtomicU64::new(1), waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
             // an earlier directory with the same (recycled) inode number, or by a lookup before this mount.
             fs.ne(w.root, b"work"); fs.nt(w.root);
+            fs.own_work()?;
             fs.clean_work();
         }
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();
-        fs.st.lock().nodes.insert(rino, Arc::new(Node { stack: Mutex::new(stack), parent: Mutex::new((rino, Vec::new())) }));
+        fs.st.lock().nodes.insert(rino, Node::new(stack, (rino, Vec::new())));
         Ok(fs)
     }
 
@@ -233,62 +257,10 @@ impl SuperOps for OvlFs {
 impl InodeOps for OvlFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         let dn = self.node(dir.0)?;
-        if self.rw {
-            let cached = self.st.lock().dents.get(&(dir.0, name.to_vec())).copied();
-            if let Some(i) = cached {
-                if let Ok(n) = self.node(i) {
-                    let (li, r) = self.top(&n);
-                    if let Ok(a) = self.layers[li].reading(|fs| fs.getattr(r)) {
-                        return Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER });
-                    }
-                }
-            }
-        }
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
-        let mut hit: Vec<(u16, Ino)> = Vec::new();
-        let mut top: Option<(u16, Entry)> = None;
-        for &(li, rino) in &dstack {
-            let xwh = self.dir_xwh(li, rino);
-            match self.layers[li as usize].fs.lookup(rino, name, &self.cx) {
-                Err(e) if e == ENOENT => continue,
-                Err(e) => return Err(e),
-                Ok(e) => {
-                    let a = e.attr;
-                    if self.is_wh(li, xwh, &e) { break; }
-                    if top.is_none() {
-                        top = Some((li, e));
-                        hit.push((li, e.ino));
-                        // An upper directory carrying `overlay.redirect` merges with the lower directories at that
-                        // path, not with the ones at its own name.
-                        if self.has_upper && li == 0 && a.kind() == S_IFDIR && self.redirect_follow.load(Ordering::Relaxed) {
-                            if let Some(r) = self.redirect_of(e.ino) {
-                                let lows = self.resolve_redirect(&r, &dstack, name);
-                                hit.extend(lows);
-                                break;
-                            }
-                        }
-                        // A non-directory, or an opaque directory, ends the merge.
-                        if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
-                    } else {
-                        // Lower copies merge only while they are directories; anything else is hidden.
-                        if a.kind() != S_IFDIR { break; }
-                        hit.push((li, e.ino));
-                        if self.is_opaque(li, e.ino) { break; }
-                    }
-                }
-            }
-        }
-        let (li, mut e) = top.ok_or(ENOENT)?;
-        let ino = self.tag(li, e.ino);
-        {
-            let mut st = self.st.lock();
-            st.nodes.entry(ino).or_insert_with(|| Arc::new(Node { stack: Mutex::new(hit), parent: Mutex::new((dir.0, name.to_vec())) }));
-            if self.rw { st.dents.insert((dir.0, name.to_vec()), ino); }
-        }
-        e.ino = Ino(ino);
-        e.entry_ttl_ns = TTL_FOREVER;
-        e.attr_ttl_ns = TTL_FOREVER;
-        Ok(e)
+        // The layers are asked without a lock. When the directory changed meanwhile the answer may be the old one, and is not
+        // recorded; after a few rounds it is passed on all the same, as of the time the lookup began.
+        for _ in 0..4 { if let Some(r) = self.lookup_once(&dn, dir, name, true) { return r; } }
+        self.lookup_once(&dn, dir, name, false).unwrap_or(Err(EIO))
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
         let n = self.node(ino.0)?;
@@ -340,6 +312,95 @@ impl InodeOps for OvlFs {
     fn xattr_remove(&self, i: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
         self.w_xattr(i, |fs, up| fs.xattr_remove(up, ns, name))
+    }
+}
+
+impl OvlFs {
+    /// One attempt of `lookup`; None: `dir` changed under it (only with `strict`).
+    fn lookup_once(&self, dn: &Arc<Node>, dir: Ino, name: &[u8], strict: bool) -> Option<R<Entry>> {
+        let began = dn.changes.load(Ordering::SeqCst);
+        if self.rw {
+            let key = (dir.0, name.to_vec());
+            let cached = self.st.lock().dents.get(&key).copied();
+            if let Some(i) = cached {
+                if let Ok(n) = self.node(i) {
+                    let (li, r) = self.top(&n);
+                    if let Ok(a) = self.layers[li].reading(|fs| fs.getattr(r)) {
+                        if strict && !self.rehome(dn, began, &n, dir.0, name) { return None; }
+                        return Some(Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }));
+                    }
+                }
+            }
+        }
+        let (hit, li, mut e) = match self.lookup_layers(dn, name) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+        let ino = self.tag(li, e.ino);
+        let (new, key) = (Node::new(hit, (dir.0, name.to_vec())), (dir.0, name.to_vec()));
+        let n = {
+            let mut st = self.st.lock();
+            // Under `st`, where `changed` counts: either this sees the change, or the change removes the name entered here.
+            let same = dn.changes.load(Ordering::SeqCst) == began;
+            if strict && !same { return None; }
+            if self.rw && same { st.dents.insert(key, ino); }
+            st.nodes.entry(ino).or_insert(new).clone()
+        };
+        if strict && !self.rehome(dn, began, &n, dir.0, name) { return None; }
+        e.ino = Ino(ino);
+        e.entry_ttl_ns = TTL_FOREVER;
+        e.attr_ttl_ns = TTL_FOREVER;
+        Some(Ok(e))
+    }
+
+    /// A lower file whose first name was removed lives on under its other link `dir/name`: that is where a copy-up goes now.
+    /// False: the directory `dn` changed since its counter was `began`.
+    fn rehome(&self, dn: &Node, began: u32, n: &Node, dir: u64, name: &[u8]) -> bool {
+        if n.gone.load(Ordering::SeqCst) {
+            let mut to = (dir, name.to_vec());
+            let _st = self.st.lock();
+            if dn.changes.load(Ordering::SeqCst) != began { return false; }
+            let mut p = n.parent.lock();
+            if n.gone.swap(false, Ordering::SeqCst) { core::mem::swap(&mut *p, &mut to); }
+        }
+        dn.changes.load(Ordering::SeqCst) == began
+    }
+
+    /// What the layers hold as `name` in directory `dn`: the copies to merge (top first), the layer and entry of the top one.
+    fn lookup_layers(&self, dn: &Node, name: &[u8]) -> R<(Vec<(u16, Ino)>, u16, Entry)> {
+        let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
+        let mut hit: Vec<(u16, Ino)> = Vec::new();
+        let mut top: Option<(u16, Entry)> = None;
+        for &(li, rino) in &dstack {
+            let xwh = self.dir_xwh(li, rino);
+            match self.layers[li as usize].fs.lookup(rino, name, &self.cx) {
+                Err(e) if e == ENOENT => continue,
+                Err(e) => return Err(e),
+                Ok(e) => {
+                    let a = e.attr;
+                    if self.is_wh(li, xwh, &e) { break; }
+                    if top.is_none() {
+                        top = Some((li, e));
+                        hit.push((li, e.ino));
+                        // An upper directory carrying `overlay.redirect` merges with the lower directories at that
+                        // path, not with the ones at its own name.
+                        if self.has_upper && li == 0 && a.kind() == S_IFDIR && self.redirect_follow.load(Ordering::Relaxed) {
+                            if let Some(r) = self.redirect_of(e.ino) {
+                                let lows = self.resolve_redirect(&r, &dstack, name);
+                                hit.extend(lows);
+                                break;
+                            }
+                        }
+                        // A non-directory, or an opaque directory, ends the merge.
+                        if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
+                    } else {
+                        // Lower copies merge only while they are directories; anything else is hidden.
+                        if a.kind() != S_IFDIR { break; }
+                        hit.push((li, e.ino));
+                        if self.is_opaque(li, e.ino) { break; }
+                    }
+                }
+            }
+        }
+        let (li, e) = top.ok_or(ENOENT)?;
+        Ok((hit, li, e))
     }
 }
 
@@ -406,7 +467,7 @@ impl FileOps for OvlFs {
         if flags & 3 != 0 || flags & 0o1000 != 0 {
             if !self.rw { return Err(EROFS); }
             // O_TRUNC discards the data: no need to copy it.
-            let up = self.copy_up_locked(ino.0, flags & 0o1000 == 0)?;
+            let up = self.copy_up(ino.0, flags & 0o1000 == 0)?;
             n = self.node(ino.0)?;
             li = 0; r = up;
             let _ = &n;
@@ -420,7 +481,8 @@ impl FileOps for OvlFs {
         Ok((Fh(id), of))
     }
     fn release(&self, _ino: Ino, fh: Fh) {
-        if let Some(f) = self.st.lock().files.remove(&fh.0) { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
+        let f = self.st.lock().files.remove(&fh.0); // the lock is not held in the layer's `release`
+        if let Some(f) = f { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
     }
     fn flush(&self, _ino: Ino, fh: Fh) -> R<()> {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].reading(|fs| fs.flush(f.1, f.2)), None => Ok(()) }

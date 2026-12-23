@@ -12,10 +12,28 @@ use alloc::vec::Vec;
 use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget, RunAs};
 use fscore::*;
 use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO};
+use kmod_fs::kstore::ModKStore;
 use kmod_fs::{shim, ModFs};
 use kmod_rt::{kerr, kinfo};
 
 kmod_rt::module! { name: "overlay", init: init, exit: exit, alias: ["fs overlay"] }
+
+/// The kernel's sleep and wake-up for the overlay's locks.
+struct KernelWaits(ModKStore);
+impl overlay_server::Waits for KernelWaits {
+    fn critical(&self, on: bool) { filemap::PageStore::critical(&self.0, on) }
+    fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool {
+        extern "C" fn ask(c: usize) -> u32 {
+            // SAFETY: `c` is the reference below, alive and used by this thread alone until the kernel returns.
+            let cond = unsafe { &mut *(c as *mut &mut dyn FnMut() -> bool) };
+            cond() as u32
+        }
+        let mut cond = cond;
+        unsafe { sys_fsk::kapi_fs_wait_killable(Some(ask), &mut cond as *mut &mut dyn FnMut() -> bool as usize) != 0 }
+    }
+    fn killed(&self) -> bool { filemap::PageStore::fatal(&self.0) }
+    fn wake(&self) { unsafe { sys_fsk::kapi_fs_wait_wake() } }
+}
 
 struct OvlType;
 static TYPE: OvlType = OvlType;
@@ -90,6 +108,7 @@ impl FsType for OvlType {
         }?;
         // `st.redir` is 0 from an older kernel (its shorter struct never writes it): default follow, never create. See KOvlStage.
         if st.redir & 8 != 0 { built.set_redirect(st.redir & 1 != 0, st.redir & 2 != 0); }
+        built.set_waits(Arc::new(KernelWaits(ModKStore::from_kernel())));
         built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
         Ok(built)
     }
