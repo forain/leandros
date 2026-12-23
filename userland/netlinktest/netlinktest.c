@@ -813,6 +813,58 @@ static void v6_tests(void) {
     close(u);
 }
 
+// The lengths and addresses of a message, as netlink_sendmsg, netlink_recvmsg
+// and getsockname judge them.
+static void msg_lengths(void) {
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE);
+    struct req r;
+    memset(&r, 0, sizeof r);
+    r.h.nlmsg_len = sizeof r;
+    r.h.nlmsg_type = RTM_GETLINK;
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    struct iovec v[2] = { { &r, 5 }, { (char *)&r + 5, sizeof r - 5 } };
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = v;
+    m.msg_iovlen = 2;
+    CHECK("sendmsg gathers a request", sendmsg(s, &m, 0) == (ssize_t)sizeof r);
+
+    // A bad vector is refused before a datagram is taken.
+    static char buf[16384];
+    void *bad = (void *)-4096L;
+    struct iovec rv = { bad, 4096 };
+    struct msghdr rm;
+    memset(&rm, 0, sizeof rm);
+    rm.msg_iov = &rv;
+    rm.msg_iovlen = 1;
+    errno = 0;
+    CHECK("recvmsg: bad iovec is EFAULT", recvmsg(s, &rm, 0) == -1 && errno == EFAULT);
+    rv.iov_base = buf;
+    rv.iov_len = sizeof buf;
+    ssize_t n = recvmsg(s, &rm, 0);
+    CHECK("recvmsg: the reply is still there", n > 0 && ((struct nlmsghdr *)buf)->nlmsg_type == RTM_NEWLINK);
+
+    int small = 4096, got = 0;
+    socklen_t gl = sizeof got;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    getsockopt(s, SOL_SOCKET, SO_SNDBUF, &got, &gl);
+    v[1].iov_base = buf;
+    v[1].iov_len = got;
+    errno = 0;
+    CHECK("sendmsg over SO_SNDBUF is EMSGSIZE", sendmsg(s, &m, 0) == -1 && errno == EMSGSIZE);
+    v[1].iov_len = (size_t)-1;
+    errno = 0;
+    CHECK("sendmsg: iovec beyond user memory", sendmsg(s, &m, 0) == -1 && (errno == EFAULT || errno == EINVAL));
+    m.msg_iovlen = 1025;
+    errno = 0;
+    CHECK("sendmsg: too many iovecs is EMSGSIZE", sendmsg(s, &m, 0) == -1 && errno == EMSGSIZE);
+
+    socklen_t l = sizeof(struct sockaddr_nl);
+    errno = 0;
+    CHECK("getsockname: bad address is EFAULT", getsockname(s, bad, &l) == -1 && errno == EFAULT);
+    close(s);
+}
+
 int main(void) {
     rtnl_write_tests();
     v6_tests();
@@ -1058,6 +1110,7 @@ int main(void) {
     close(u);
 
 
+    msg_lengths();
     printf("netlinktest: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;
 }
