@@ -273,7 +273,9 @@ impl Device {
         if le {
             return Err(BzError::NotSupported("LE connections are not supported yet".into()));
         }
-        if connected && (hid || self.sh.held.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&a.0)) {
+        // A link alone is not enough: the one left over from pairing ends when
+        // nobody uses it. The HID host ignores a request for a device it has.
+        if connected && self.sh.held.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&a.0) {
             return Ok(());
         }
         log(format_args!("connect {a} ({})", if hid { "HID" } else { "generic" }));
