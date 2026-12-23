@@ -114,7 +114,7 @@ fn dir_meta(ns: u64) -> xattr::FileMeta {
 fn live(mqs: &mut [Option<Mq>], id: SlotId) -> Option<&mut Mq> { mqs.get_mut(id.index())?.as_mut().filter(|q| q.id == id) }
 
 /// Drop one reference of `id`; `also` runs on the queue. It goes with the last one once it has no name.
-fn put(id: SlotId, also: impl FnOnce(&mut Mq)) {
+fn put(id: SlotId, also: impl FnOnce(&mut Mq), wake: fn(u64)) {
     let gone = {
         let mut mqs = MQS.lock();
         let Some(q) = live(&mut mqs, id) else { return };
@@ -124,11 +124,12 @@ fn put(id: SlotId, also: impl FnOnce(&mut Mq)) {
         mqs[id.index()].take()
     };
     drop(gone);
-    sched::wake_poll_key(key(id)); // a call that waits for it has no reference
+    wake(key(id));
 }
 
-/// The queue one call works on. The task runs on until this is dropped or the call waits ([`MqRef::pause`]).
-pub struct MqRef { id: SlotId, flags: u32, held: bool }
+/// The queue one call works on, with a reference on it. The task runs on until this is dropped, except where the call waits
+/// ([`MqRef::pause`]).
+pub struct MqRef { id: SlotId, flags: u32, paused: bool, recv: bool }
 impl MqRef {
     /// The queue behind the mqd `fd`.
     pub fn of_fd(pid: u32, fd: usize) -> Result<MqRef, isize> {
@@ -136,30 +137,50 @@ impl MqRef {
         let tbl = find_tbl(sched::tgid_of(pid), &mut tbls).ok_or(-9isize)?;
         if !tbl.fds.used(fd) { return Err(-9); }
         let VnodeKind::Mq { slot: id } = tbl.fds[fd].kind else { return Err(-9) };
-        if tbl.fds[fd].flags & O_PATH != 0 { return Err(-9); }
-        let mut q = MqRef { id, flags: tbl.fds[fd].flags, held: false };
-        if q.resume() { Ok(q) } else { Err(-9) }
+        let flags = tbl.fds[fd].flags;
+        if flags & O_PATH != 0 { return Err(-9); }
+        sched::ksync::must_finish_begin();
+        if !ref_inc(id) { sched::ksync::must_finish_end(); return Err(-9); }
+        Ok(MqRef { id, flags, paused: false, recv: false })
     }
     pub fn id(&self) -> SlotId { self.id }
     /// The descriptor's flags at the lookup.
     pub fn flags(&self) -> u32 { self.flags }
-    /// Give the reference back before a wait: a task that is killed there does not run the rest of its call.
-    pub fn pause(&mut self) {
-        if !core::mem::replace(&mut self.held, false) { return; }
-        put(self.id, |_| {});
+    /// The call waits, or copies user memory: a task that is killed there does not run the rest of it, so its scheduler
+    /// slot has the reference. `recv`: it waits for a message, and a registered notification is not due.
+    pub fn pause(&mut self, recv: bool) {
+        if self.paused { return; }
+        (self.paused, self.recv) = (true, recv);
+        {
+            let mut mqs = MQS.lock();
+            if let Some(q) = live(&mut mqs, self.id) { q.recv_waiters += recv as u32; }
+            // Nothing was there: a call waits for one thing at a time.
+            let k = sched::TaskKept::new(kept_drop, self.id.to_bits(), recv as u64);
+            if let Some(old) = sched::task_kept_swap(Some(k)) { old.forget(); }
+        }
         sched::ksync::must_finish_end();
     }
-    /// Take it again. False: the queue is gone.
-    #[must_use]
-    pub fn resume(&mut self) -> bool {
-        if self.held { return true; }
+    /// The call goes on.
+    pub fn resume(&mut self) {
+        if !self.paused { return; }
+        self.paused = false;
         sched::ksync::must_finish_begin();
-        self.held = ref_inc(self.id);
-        if !self.held { sched::ksync::must_finish_end(); }
-        self.held
+        let mut mqs = MQS.lock();
+        if let Some(k) = sched::task_kept_swap(None) { k.forget(); }
+        if let Some(q) = live(&mut mqs, self.id) { q.recv_waiters = q.recv_waiters.saturating_sub(self.recv as u32); }
     }
 }
-impl Drop for MqRef { fn drop(&mut self) { self.pause(); } }
+impl Drop for MqRef {
+    fn drop(&mut self) {
+        self.resume();
+        put(self.id, |_| {}, sched::wake_poll_key);
+        sched::ksync::must_finish_end();
+    }
+}
+/// A thread was killed while its call was paused. Runs where a dead task is freed: no wake-up at once.
+fn kept_drop(id: u64, recv: u64) {
+    put(SlotId::from_bits(id), |q| q.recv_waiters = q.recv_waiters.saturating_sub(recv as u32), sched::request_poll_wake_key);
+}
 
 fn clean_name(name: &[u8]) -> Result<&[u8], isize> {
     let n = name.strip_prefix(b"/").unwrap_or(name);
@@ -261,7 +282,7 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
             tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
             fd
         }
-        None => { drop(tbls); put(id, |_| {}); return -24; } // EMFILE
+        None => { drop(tbls); put(id, |_| {}, sched::wake_poll_key); return -24; } // EMFILE
     };
     fd as isize
 }
@@ -280,7 +301,7 @@ pub fn ref_inc(id: SlotId) -> bool { live(&mut MQS.lock(), id).map(|q| q.refs +=
 /// queue itself once unlinked and unreferenced.
 pub fn ref_dec(id: SlotId, pid: u32) {
     let tg = sched::tgid_of(pid);
-    put(id, |q| if matches!(q.notify, Some((p, _, _)) if p == tg) { q.notify = None; });
+    put(id, |q| if matches!(q.notify, Some((p, _, _)) if p == tg) { q.notify = None; }, sched::wake_poll_key);
 }
 
 pub fn unlink(pid: u32, name: &[u8]) -> isize {
@@ -350,12 +371,6 @@ pub fn try_recv(id: SlotId, fdflags: u32, cap: usize) -> Result<(Vec<u8>, u32), 
     };
     sched::wake_poll_key(key(id));
     Ok(r)
-}
-
-pub fn recv_waiter(id: SlotId, add: bool) {
-    if let Some(q) = live(&mut MQS.lock(), id) {
-        if add { q.recv_waiters += 1 } else { q.recv_waiters = q.recv_waiters.saturating_sub(1) }
-    }
 }
 
 /// (mq_maxmsg, mq_msgsize, mq_curmsgs)

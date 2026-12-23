@@ -544,6 +544,52 @@ unsafe fn t_two_processes() {
     mq_unlink(b"/mqt_own");
 }
 
+/// A receiver that waits has the queue until it returns; one that was killed does not count as waiting.
+unsafe fn t_waiting_receiver() {
+    let q = mq_open(b"/mqt_rest", O_CREAT | O_RDWR, Some((4, 16)));
+    let (mut t, mut r) = (0usize, core::ptr::null_mut());
+    check(b"a thread that receives", pthread_create(&mut t, core::ptr::null(), one_recv_long, q as *mut u8) as i64, 0);
+    sleep_ms(100);
+    mq_unlink(b"/mqt_rest");
+    check(b"send to the removed queue", send(q, b"last", 0, 0), 0);
+    close(q);
+    pthread_join(t, &mut r);
+    check(b"the waiting receiver gets it", r as i64, 4);
+
+    let q = mq_open(b"/mqt_kill", O_CREAT | O_RDWR | O_NONBLOCK, Some((4, 16)));
+    let k = fork();
+    if k == 0 {
+        one_recv_long(mq_open(b"/mqt_kill", O_RDWR, None) as *mut u8);
+        _exit(1);
+    }
+    sleep_ms(100);
+    kill(k, 9);
+    let mut st = 0;
+    waitpid(k, &mut st, 0);
+    let set: u64 = 1 << (34 - 1);
+    sc(nr::SIGPROCMASK, [0, &set as *const u64 as i64, 0, 8, 0, 0]);
+    let sev: [u64; 8] = [7, 34, 0, 0, 0, 0, 0, 0]; // SIGEV_SIGNAL, signal 34
+    // The slot of a killed thread is freed a moment after the wait.
+    let mut got = 0;
+    for _ in 0..20 {
+        let (mut buf, mut pr) = ([0u8; 16], 0u32);
+        sc(nr::MQ_NOTIFY, [q, sev.as_ptr() as i64, 0, 0, 0, 0]);
+        send(q, b"n", 0, 0);
+        let ts = [0i64, 100_000_000];
+        got = sc(nr::SIGTIMEDWAIT, [&set as *const u64 as i64, 0, ts.as_ptr() as i64, 8, 0, 0]);
+        recv(q, &mut buf, &mut pr, 0);
+        if got == 34 { break; }
+    }
+    check(b"notification after a receiver was killed", got, 34);
+    close(q);
+    mq_unlink(b"/mqt_kill");
+}
+unsafe fn sleep_ms(ms: i64) { let t = [ms / 1000, ms % 1000 * 1_000_000]; sc(nr::PPOLL, [0, 0, t.as_ptr() as i64, 0, 0, 0]); }
+extern "C" fn one_recv_long(fd: *mut u8) -> *mut u8 {
+    let (mut buf, mut pr) = ([0u8; 16], 0u32);
+    unsafe { recv(fd as i64, &mut buf, &mut pr, in_ms(5000).as_ptr() as i64) as *mut u8 }
+}
+
 /// Open against unlink of the same name.
 unsafe fn t_open_unlink() {
     let mut kids = [0i32; 3];
@@ -585,6 +631,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     t_dead_namespaces();
     t_two_processes();
     t_open_unlink();
+    t_waiting_receiver();
     puts(b"--- mqtest done: "); putn(FAILS as i64); puts(b" failed ---\n");
     FAILS
 }

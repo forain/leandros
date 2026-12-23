@@ -16,6 +16,8 @@ impl SlotId {
         static MADE: AtomicU64 = AtomicU64::new(1);
         SlotId(MADE.fetch_add(1, Relaxed) << IDX_BITS | idx as u64)
     }
+    pub fn to_bits(self) -> u64 { self.0 }
+    pub fn from_bits(b: u64) -> SlotId { SlotId(b) }
     #[inline]
     pub fn index(self) -> usize { (self.0 & (MAX_SLOTS as u64 - 1)) as usize }
 }

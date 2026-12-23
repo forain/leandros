@@ -21875,8 +21875,8 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
 
 const MQ_NONBLOCK: u32 = 0o4000;
 
-/// The end of an mq call's wait. Read first, as on Linux; the calls copy user memory without a reference on the queue,
-/// with which the task could not be killed while a page comes.
+/// The end of an mq call's wait. Read first, as on Linux; the calls copy user memory with the queue paused or let go:
+/// the task could not be killed otherwise while a page comes.
 fn mq_deadline(ts_ptr: usize) -> Result<u64, isize> {
     if ts_ptr == 0 { return Ok(u64::MAX); }
     read_user_timespec(ts_ptr).map(sched::realtime_to_monotonic_ns)
@@ -21892,8 +21892,7 @@ fn mq_blocking<T>(q: &mut vfs::mqueue::MqRef, deadline: u64, recv: bool,
         if q.flags() & MQ_NONBLOCK != 0 { return Err(-11); }
         if monotonic_ns() >= deadline { return Err(-110); } // ETIMEDOUT
         if interrupted() { return Err(-4); }
-        if recv { vfs::mqueue::recv_waiter(q.id(), true); }
-        q.pause();
+        q.pause(recv);
         sched::block_on_poll_prepare_until(deadline);
         let (r, w, _) = vfs::mqueue::readiness(q.id());
         if (if recv { r } else { w }) || monotonic_ns() >= deadline || interrupted() {
@@ -21901,9 +21900,7 @@ fn mq_blocking<T>(q: &mut vfs::mqueue::MqRef, deadline: u64, recv: bool,
         } else {
             sched::block_on_poll_commit();
         }
-        // Gone: the descriptor was closed and the queue has no name any more.
-        if !q.resume() { return Err(-9); }
-        if recv { vfs::mqueue::recv_waiter(q.id(), false); }
+        q.resume();
     }
 }
 
@@ -21934,13 +21931,13 @@ fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: 
     if len > (1 << 20) { return -90; }
     // EMSGSIZE against the queue's mq_msgsize before the copy buffer exists.
     if vfs::mqueue::msgsize_of(q.id()).map_or(false, |m| len as i64 > m) { return -90; }
-    q.pause();
+    q.pause(false);
     let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
         if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), msg_ptr as *const u8, len) } != 0 { return -14; }
     }
-    if !q.resume() { return -9; }
+    q.resume();
     match mq_blocking(&mut q, deadline, false, |id| vfs::mqueue::try_send(id, fl, &mut data, prio as u32)) {
         Ok(()) => 0,
         Err(e) => e,
