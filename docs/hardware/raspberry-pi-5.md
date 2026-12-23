@@ -460,7 +460,7 @@ firmware sets up HDMI then. `ports/greetd/data/gpu-env` selects the v3d path whe
 a non-software renderer and the Broadcom Vulkan ICD is in the image: GL is native `v3d`, and clients use wgpu on Vulkan
 (`v3dv`), because wgpu's GLES backend cannot run on v3d (it needs vertex-shader storage buffers, which v3d does
 not offer). The `v3dv` WSI needs a DRM display fd, and there is no separate display device, so a Mesa patch
-([ports/mesa/patches/0003-v3dv-single-device-display-fd.patch](../../ports/mesa/patches/0003-v3dv-single-device-display-fd.patch))
+([0003-v3dv-single-device-display-fd.patch](https://github.com/forain/leandros-apk/blob/main/leandros/mesa-leandros/0003-v3dv-single-device-display-fd.patch))
 opens the v3d primary node as the display fd; see [graphics/mesa.md](../graphics/mesa.md). The 1080p60 pixel clock is
 148500 kHz (lane pidisp: the firmware leaves `VERTA0.VFP` at 0 on the 2712 block, so the porch comes from the alt words). Measured on the card
 kernel (lane pimeasure): over 13154 flip events of an idle desktop none was 8 ms or more late (worst 4.9 ms, `missed` 0); a Firefox WebGL
@@ -751,9 +751,9 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
 - **Lost interrupts.** A core or hub SPI that is asserted while `INT_STS` is empty is stuck: the driver names it (`core=281 stuck`) and polls from then on. The tick also sweeps
   `INT_STS` in IRQ mode so a lost done interrupt cannot hang every job (`v3d.sweep=0` disables that, for diagnostics). A kexec under GPU load used to leave `SMS_REE_CS.INTERRUPT` latched;
   V3D now quiesces GMP AXI traffic before the boot SMS reset and in the kexec shutdown.
-- **Mesa limits for 4K.** `v3dv` reports 8192 and renders up to 7680 with Mesa patch `0004` and `V3D_WEBGPU_OVERRIDE=1`, which `gpu-env` exports on v3d (wgpu clients otherwise fail
-  device creation on the 4096 limit). cosmic-comp's blur capture asks GL for a 4140x2460 texture at 3840x2160, so patch `0005` and `ports/mesa/data/01-leandros-v3d.conf` (a `drirc.d`
-  file) raise the non-MSAA texture limit to 7680 for it; without that, every frame failed and the swapchain was re-created 40 times a second.
+- **Mesa limits for 4K.** `v3dv` reports 8192 and renders up to 7680 with `V3D_WEBGPU_OVERRIDE=1` (Mesa 26.3 and newer), which `gpu-env` exports on v3d (wgpu clients otherwise fail
+  device creation on the 4096 limit). cosmic-comp's blur capture asks GL for a 4140x2460 texture at 3840x2160, so patch `0004` of the `mesa-leandros` package (an
+  entry in Mesa's `drirc.d` defaults) raises the non-MSAA texture limit to 7680 for it; without that, every frame failed and the swapchain was re-created 40 times a second.
 
 ## KVM on the Pi
 

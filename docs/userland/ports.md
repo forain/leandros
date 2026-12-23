@@ -14,7 +14,7 @@ Three shapes recur, and each port's recipe says which it uses:
 |---|---|---|
 | **Cross-built from source, static musl** | busd, greetd, `leandros-sysbus`, brush, coreutils | `cargo +nightly` for `*-unknown-linux-musl`, `-C relocation-model=static`, Rust's or Alpine's musl ([libc.md](libc.md#static-musl)); each port's `build.sh` owns its toolchain details |
 | **Cross-built from source, dynamic musl** | COSMIC, Mesa, the libseat/libudev shims, pop-launcher, xdg-desktop-portal-cosmic | the shared toolchain in the artifacts tree (`build-rust.sh`, `gen-cargo-config.sh`, merged sysroots); meson cross files for C libraries |
-| **Repackaged from Alpine (edge)** | Firefox, PipeWire + WirePlumber, the xdg-desktop-portal frontend, the GPU Mesa stage | `apk add` inside Alpine of the lock's release (edge) for the target architecture (a podman/docker container on the host, a chroot staged with `apk.static` inside LeandrOS — see [In-guest builds](#in-guest-builds-apk-without-containers)), collect the `DT_NEEDED` closure, keep the ELFs as Alpine built them (no soname rewrite or SSP shim for PipeWire, GStreamer, the portal and the GPU Mesa stage; Firefox and git still rewrite), write a rootfs-shaped tree to `ports/<name>/out/<arch>/` that mkfs overlays |
+| **Repackaged from Alpine (edge)** | Firefox, PipeWire + WirePlumber, the xdg-desktop-portal frontend | `apk add` inside Alpine of the lock's release (edge) for the target architecture (a podman/docker container on the host, a chroot staged with `apk.static` inside LeandrOS — see [In-guest builds](#in-guest-builds-apk-without-containers)), collect the `DT_NEEDED` closure, keep the ELFs as Alpine built them (no soname rewrite or SSP shim for PipeWire, GStreamer, the portal and the GPU Mesa stage; Firefox and git still rewrite), write a rootfs-shaped tree to `ports/<name>/out/<arch>/` that mkfs overlays |
 
 Repackaging was chosen where compiling the upstream C/C++ stack would have been the whole
 project (Gecko, GLib): the same binaries run on Linux, and LeandrOS's job is to be Linux enough
@@ -174,7 +174,7 @@ Known gaps:
 
 | Port | Contents | Notes |
 |---|---|---|
-| [mesa](../../ports/mesa/) | the GPU Mesa ship-set: Zink, virgl and softpipe gallium drivers (+ v3d for the Raspberry Pi 5), the Venus Vulkan ICD and loader, built in an Alpine container; two patches; `gpuprobe` | [NOTES.md](../../ports/mesa/NOTES.md), [../graphics/mesa.md](../graphics/mesa.md) |
+| [mesa](../../ports/mesa/) | libdrm, libffi and libwayland for the cross sysroot, and the stack-protector guard; Mesa itself is the package `mesa-leandros` | [README.md](../../ports/mesa/README.md), [../graphics/mesa.md](../graphics/mesa.md) |
 | [gl-stack](../../ports/gl-stack/) | GL support libraries, the shared cross toolchain wrappers and meson cross files, and test clients (`kmscube`); the history of the first dynamic binaries | [NOTES.md](../../ports/gl-stack/NOTES.md) |
 | [input-stack](../../ports/input-stack/) | the **libseat / libudev shims** (libinput, libevdev, mtdev, libxkbcommon, pixman, libdisplay-info, xkeyboard-config are Alpine packages: `ports/alpine/world`, -dev halves via `scripts/alpine-dev.py`) | [NOTES.md](../../ports/input-stack/NOTES.md), [../input.md](../input.md) |
 | [busd](../../ports/busd/) | the session D-Bus broker actually used, and its five patches | [README.md](../../ports/busd/README.md), [../desktop/session.md](../desktop/session.md#busd) |
@@ -223,13 +223,13 @@ Known gaps:
   shared objects, because their consumers bind a C ABI, and need only `libc.so`. Their limits — no seatd broker, so the
   greeter's compositor must stay root — are recorded in
   [../desktop/limitations.md](../desktop/limitations.md#login-and-privilege).
-- **mesa**: Mesa 25.3.6, no LLVM. The early softpipe-only stage was built on the Mac with
-  clang; the current GPU stage (Zink, virgl, softpipe, the Venus ICD, optionally v3d and
-  NVK) is built natively in an Alpine container. Patch `0001` makes EGL report a missing
+- **mesa**: Mesa comes from the packages `mesa-leandros-*` of the LeandrOS APK repository
+  ([source](https://github.com/forain/leandros-apk/tree/main/leandros/mesa-leandros)). Its patch `0001` makes EGL report a missing
   robust-access extension as `EGL_BAD_ATTRIBUTE`, so wgpu-hal retries without robustness on
   hosts like ANGLE/Metal; patch `0002` stops virgl emitting triangle fans on GLES hosts,
   because ANGLE-on-MoltenVK draws only the first triangle of a fan (which painted magenta
-  over Firefox and settings windows on the Mac).
+  over Firefox and settings windows on the Mac). `ports/mesa` keeps small builds for the cross
+  sysroot; all four patches are listed in [../graphics/mesa.md](../graphics/mesa.md#patches).
 
 ### The desktop
 
