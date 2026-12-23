@@ -404,8 +404,56 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     Ok(())
 }
 
-/// Free an inode that lost its last link (and is on the unlinked list): first its blocks in a
-/// transaction of their own, then, in the next one, off the list and back to the free inodes.
+/// Most extents `inactivate` frees in one chain: every roll logs the intents of what is left again, so
+/// what a chain writes to the log grows with the square of it.
+const FREE_BATCH: usize = 256;
+
+/// Free the blocks of an unlinked regular file from its end, `FREE_BATCH` extents per chain, until one
+/// chain can take the rest. After a crash in between, the inode is still on the unlinked list, with the
+/// extents that are left. The list is read once: nothing else changes the file between the chains.
+fn shorten_fork<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+    let mut held: Option<Fork> = None;
+    loop {
+        let n = match &held {
+            Some(fk) => fk.exts.len(),
+            None => load_ro(xl, ino)?.0.exts.len(),
+        };
+        if n <= FREE_BATCH {
+            return Ok(());
+        }
+        let list = (FREE_BATCH * 96) as u32;
+        let res = match &held {
+            Some(fk) => fork_res_of(xl, fk, RES_BASE, 8),
+            None => res_for(xl, ino, 8)?,
+        };
+        // whole extents go from the end: the block map only shrinks, it needs no block
+        let blocks = crate::resv::inactivate_blocks(xl, ino, FREE_BATCH as u64)?;
+        let mut tp = xl.trans_alloc_blocks(res.saturating_add(list), blocks, Resv::Free)?;
+        let mut d = Dfops::new();
+        d.roll_bytes = 65536u32.saturating_add(list);
+        let mut fk = match held.take() {
+            Some(mut fk) => {
+                xl.inode_mut(&mut tp, ino)?;
+                fk.reserve(FORK_SLACK)?;
+                fk
+            }
+            None => load(xl, &mut tp, ino)?,
+        };
+        let lo = fk.exts[n - FREE_BATCH].off;
+        let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, &[(lo, u64::MAX)])?;
+        let removed = unmap_range(&mut a, &mut d, ino, &mut fk, lo, u64::MAX >> 1)?;
+        store(&mut a, &mut d, ino, &mut fk, removed)?;
+        a.finish(&mut d)?;
+        drop(a);
+        xl.trans_commit(tp)?;
+        held = Some(fk);
+    }
+}
+
+/// Free an inode that lost its last link (and is on the unlinked list): first its blocks (`shorten_fork`,
+/// then a transaction of their own for the rest), then, in the next one, off the list and back to the
+/// free inodes.
 pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     let ip = xl.inode_view(ino)?;
     if be32(&ip, 16) != 0 {
@@ -415,6 +463,9 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     let sb = xl.sb.clone();
     let (bb, bs) = ((sb.blocksize / 512) as u32, sb.blocksize as u64);
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
+        if mode == S_IFREG {
+            shorten_fork(xl, ino)?;
+        }
         let (fk0, _) = load_ro(xl, ino)?;
         if !fk0.exts.is_empty() {
             // the intents of the chain carry one EFI and one RUI record per extent, and every roll
