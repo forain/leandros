@@ -108,6 +108,24 @@ unsafe fn knob_set(i: usize, v: u8) -> i64 {
     if r == 2 { 0 } else { -1 }
 }
 
+/// Who may write the settings is a matter of the user id, not of capabilities: root without any may, another user with
+/// CAP_SYS_ADMIN may not.
+unsafe fn knob_writer_child(_a: *mut c_void) {
+    let mut hdr = crate::CapHdr { version: 0x20080522, pid: 0 };
+    let mut caps = [crate::CapData { eff: 0, perm: 0, inh: 0 }; 2];
+    if sc!(SYS_CAPGET, &mut hdr as *mut crate::CapHdr, caps.as_mut_ptr()) != 0 { skip("protected_writer_*", "capget failed"); return; }
+    let v = knob(0);
+    // The effective set goes with the user id; the permitted one stays while the saved id is 0.
+    if setresuid(u32::MAX, u(), u32::MAX) != 0 || sc!(SYS_CAPSET, &mut hdr as *mut crate::CapHdr, caps.as_mut_ptr()) != 0 {
+        check("protected_writer_setup", false, "cannot be another user with capabilities"); return;
+    }
+    expect("protected_write_user_with_caps_eacces", knob_set(0, v), EACCES);
+    if setresuid(u32::MAX, 0, u32::MAX) != 0 { check("protected_writer_back", false, "cannot be root again"); return; }
+    for c in &mut caps { c.eff = 0; }
+    if sc!(SYS_CAPSET, &mut hdr as *mut crate::CapHdr, caps.as_mut_ptr()) != 0 { check("protected_writer_drop", false, "capset failed"); return; }
+    expect("protected_write_root_without_caps_ok", knob_set(0, v), 0);
+}
+
 unsafe fn cases_in(base: &str, fs: &str) {
     let top = bf!(80, "{}/privtest.{}.prot", base, getpid());
     let mk = |k: &str| Dir { d: bf!(96, "{}/{}", top.s(), k), tag: bf!(48, "{}_{}", fs, match k { "s" => "sticky", "g" => "group", _ => "plain" }) };
@@ -168,6 +186,7 @@ pub unsafe fn root_sticky_cases() {
         expect(bf!(64, "protected_{}_range_einval", n).s(), knob_set(i, *bad), EINVAL);
         check(bf!(64, "protected_{}_kept", n).s(), knob(i) == v, "changed by a refused write");
     }
+    add_fail(in_child(knob_writer_child, core::ptr::null_mut()));
     cases_in("/tmp", "tmp");
     cases_in("/dev/shm", "shm");
     cases_in("/home", "home");

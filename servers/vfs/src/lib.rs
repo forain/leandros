@@ -3821,11 +3821,13 @@ fn trim_nl(mut s: &[u8]) -> &[u8] {
 }
 /// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_open`) and again at store, of the task that writes: net
 /// sysctls need CAP_NET_ADMIN over the owner userns of the file's netns `ns`, the limits of user namespace `ns`
-/// `nslimit_may_write`, the rest CAP_SYS_ADMIN in the initial userns.
+/// `nslimit_may_write`, `fs/protected_*` root of the initial userns whatever its capabilities (Linux: global uid 0), the rest
+/// CAP_SYS_ADMIN in the initial userns.
 fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
     match k {
         SysK::Net(_) => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
         SysK::NsLim(_) => nslimit_may_write(pid, ns),
+        SysK::Prot(_) => sched::host_root_of(pid),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
     }
 }
@@ -8118,6 +8120,13 @@ fn tmp_owner(tmp: &[TmpFileEntry], idx: usize) -> usize {
 
 /// Number of aliases pointing at data-owning slot `owner`.
 /// O(1): the pool counts aliases as `link_to` is set and slots are freed.
+/// The target of the symlink in slot `idx`, which a hard link shares with it: never more than the text that is stored,
+/// whatever the length field says.
+fn tmp_link_text(tmp: &TmpPool, idx: usize) -> &[u8] {
+    let e = &tmp[tmp_owner(tmp, idx)];
+    &e.link[..e.len.min(e.link.len())]
+}
+
 fn tmp_alias_count(tmp: &TmpPool, owner: usize) -> usize {
     tmp.alias_count(owner)
 }
@@ -8526,8 +8535,8 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
                 if !(is_last && !follow_final) {
                     if let Some(idx) = tmp_find(&tmp, &path[..comp_end]) {
                         if tmp[idx].is_link {
-                            let tlen = tmp[idx].len.min(TMP_LINK_MAX);
-                            let target: Vec<u8> = tmp[idx].link[..tlen].to_vec();
+                            let target: Vec<u8> = tmp_link_text(&tmp, idx).to_vec();
+                            let tlen = target.len();
                             found = Some((comp_start, comp_end, target, tlen));
                             break;
                         }
@@ -18556,8 +18565,9 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
         let tmp = TMP_FILES.lock();
         return match tmp_find(&tmp, path) {
             Some(idx) if tmp[idx].is_link => {
-                let n = tmp[idx].len.min(buf_len);
-                unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, tmp[idx].link.as_ptr(), n); }
+                let t = tmp_link_text(&tmp, idx);
+                let n = t.len().min(buf_len);
+                unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, t.as_ptr(), n); }
                 val_reply(n as u64)
             }
             Some(_) => err_reply(-22), // EINVAL — exists, not a link

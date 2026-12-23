@@ -246,12 +246,11 @@ fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
     let r = rem.clone();
     let store: StoreTok = Arc::new(move |d: &[u8], cx: &fscore::types::Cx, tok: u64| vfs_server::proc_sys_store(&r, cx.pid, tok, d).map_err(errno));
     // Writers depend on the caller's namespaces (netns owner, own userns owner), which the generic owner/mode check cannot
-    // express: the open gate applies the same rule as the store; the mode stays Linux's 0644.
+    // express: the open gate applies the same rule as the store. The mode is Linux's: 0644, and 0600 for `fs/protected_*`.
     let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
         fscore::types::Access::Open(fl) => vfs_server::proc_sys_open(&rem, cx.pid, fl & 3 != 0, at).map_err(errno),
         _ => Ok(0),
     });
-    // Linux lets only root read `fs/protected_*`.
     let mode = if root_only { 0o600 } else { 0o644 };
     Spec::attr_tok_rw(show, store).with_mode(mode).gated(gate).gate_decides_write()
 }
