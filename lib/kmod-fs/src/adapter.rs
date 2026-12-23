@@ -385,6 +385,11 @@ impl InodeOps for ModFs {
             r => Err(e(r)),
         }
     }
+    fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
+        // without the other half a pin would never end
+        match (self.ops.pin_inode, self.ops.unpin_inode) { (Some(f), Some(_)) => match f(self.sb, ino.0, gen.0) { r if r < 0 => Err(e(r)), r => Ok(r != 0) }, _ => Ok(false) }
+    }
+    fn unpin_inode(&self, ino: Ino) { if let Some(f) = self.ops.unpin_inode { f(self.sb, ino.0) } }
     fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<(Entry, PostAttrs)> {
         let Some(f) = self.ops.link_x else { return self.link(ino, dir, name, cx).map(|x| (x, PostAttrs::NONE)) };
         let mut o = core::mem::MaybeUninit::<Entry>::zeroed();

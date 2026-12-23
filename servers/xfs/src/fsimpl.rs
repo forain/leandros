@@ -188,6 +188,11 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
+    /// A pin is an open without a handle: an inode that loses its last name meanwhile stays until the unpin.
+    fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
+        match &self.m.rw { Some(rw) => names::open(&self.m, rw, ino.0, Some(gen.0)).map(|_| true), None => Ok(false) }
+    }
+    fn unpin_inode(&self, ino: Ino) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); } }
     fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, _cx: &fscore::Cx) -> R<Attr> {
         // The caller's rights (ownership, CAP_FOWNER/CAP_CHOWN, the set-gid rule of chmod, write access for UTIME_NOW) are checked
         // by the generic serve layer before this call; the library applies the change and the set-id kill of a chown.

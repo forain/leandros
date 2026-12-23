@@ -82,12 +82,15 @@ pub struct Room {
     root: Vec<u8>,
     /// The pieces one conversion changes.
     changed: Vec<Ext>,
+    /// File blocks [start, end) of all extents that the edits since the shape was read changed, added or removed: `store` does
+    /// not look at a leaf outside of it. None: not known (the fork was not loaded, or edited past the methods of `Fork`).
+    dirty: Option<(u64, u64)>,
 }
 
 /// Memory only: a copy starts without any, and it is no part of the value.
 impl Clone for Room {
     fn clone(&self) -> Room {
-        Room { maxb: self.maxb, added: self.added, ..Default::default() }
+        Room { maxb: self.maxb, added: self.added, dirty: self.dirty, ..Default::default() }
     }
 }
 impl PartialEq for Room {
@@ -156,25 +159,41 @@ fn joins(a: &Ext, b: &Ext) -> bool {
 }
 
 /// Sort and merge neighbours that continue each other in file and disk, with equal state. In place:
-/// nothing is allocated.
-pub fn norm(v: &mut Vec<Ext>) {
+/// nothing is allocated. Returns the file blocks [start, end) of what changed ((0, 0): nothing).
+pub fn norm(v: &mut Vec<Ext>) -> (u64, u64) {
+    let mut ch = (0, 0);
     if !v.windows(2).all(|w| w[0].off <= w[1].off) {
         v.sort_unstable_by_key(|e| e.off);
+        ch = (0, u64::MAX);
     }
     let mut w = 0;
     for r in 0..v.len() {
         let e = v[r];
         if w > 0 && joins(&v[w - 1], &e) {
             v[w - 1].len += e.len;
+            ch = hull(ch, v[w - 1].off, v[w - 1].end());
         } else {
             v[w] = e;
             w += 1;
         }
     }
     v.truncate(w);
+    ch
+}
+
+/// The smallest range with `r` ((x, x): empty) and [off, end).
+fn hull(r: (u64, u64), off: u64, end: u64) -> (u64, u64) {
+    if r.0 == r.1 { (off, end) } else { (r.0.min(off), r.1.max(end)) }
 }
 
 impl Fork {
+    /// The extents in [off, end) change: called with the outer ends of all of them, before and after.
+    fn touch(&mut self, off: u64, end: u64) {
+        if let Some(d) = &mut self.room.dirty {
+            *d = hull(*d, off, end);
+        }
+    }
+
     /// Make room for `extra` more extents (nothing changes when this fails). Call it before the
     /// transaction changes anything; the edits below then never allocate.
     pub fn reserve(&mut self, extra: usize) -> Result<()> {
@@ -267,6 +286,7 @@ impl Fork {
             acc.len += self.exts[i].len;
             last = i + 1;
         }
+        self.touch(acc.off, acc.end());
         if first == last {
             self.exts.insert(first, acc);
         } else {
@@ -290,6 +310,7 @@ impl Fork {
             return;
         }
         let (first, last) = (self.exts[i], self.exts[j - 1]);
+        self.touch(first.off, last.end());
         let head = (first.off < off).then(|| Ext { off: first.off, fsb: first.fsb, len: (off - first.off) as u32, unw: first.unw });
         let tail = (last.end() > end).then(|| Ext { off: end, fsb: last.fsb + (end - last.off), len: (last.end() - end) as u32, unw: last.unw });
         for k in i..j {
@@ -340,6 +361,7 @@ impl Fork {
     fn split_at(&mut self, i: usize, at: u64) {
         let e = self.exts[i];
         self.room.added += 1;
+        self.touch(e.off, e.end());
         self.exts[i] = Ext { len: (at - e.off) as u32, ..e };
         self.exts.insert(i + 1, Ext { off: at, fsb: e.fsb + (at - e.off), len: (e.end() - at) as u32, unw: e.unw });
     }
@@ -389,6 +411,7 @@ impl Fork {
         }
         // the state of the extents inside changed: merge them with each other and the two outside
         let (lo, hi) = (i.saturating_sub(1 + ls), (j + 1 + rs).min(self.exts.len()));
+        self.touch(self.exts[lo].off, self.exts[hi - 1].end());
         let mut w = lo;
         for r in lo..hi {
             let x = self.exts[r];
@@ -423,6 +446,7 @@ pub fn load<D: LogDev>(xl: &mut XLog<D>, tp: &mut Txn, ino: u64) -> Result<Fork>
     let mut fk = parse(xl, ino, &ip)?;
     let bs = xl.sb.blocksize as usize;
     fk.room.maxb = (bs - BM_HDR) / 16;
+    fk.room.dirty = Some((0, 0));
     cap(&mut fk.room.block, bs)?;
     cap(&mut fk.room.root, ip.len())?;
     cap(&mut fk.room.changed, FORK_SLACK)?;
@@ -778,12 +802,17 @@ fn tree_log_blocks(shape: &[Vec<Nd>], maxb: usize, extra: usize) -> usize {
 /// An existing tree is edited locally: extents stay in the leaf whose key range holds them, only
 /// leaves that changed are rewritten (and logged), over/underfull blocks are split or merged with
 /// the parents following, and a block that is no longer needed is freed. The tree grows and loses
-/// levels at the root. Only the first conversion from extents format builds the tree from the sorted
+/// levels at the root. A leaf that no edit came near (`Room::dirty`) is not even looked at: a store costs
+/// the list in memory, not every leaf of the file. Only the first conversion from extents format builds the tree from the sorted
 /// list (evenly filled).
 ///
 /// Takes no memory of its own when the fork came from `load` and its edits were within the room reserved.
 pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, data_delta: i64) -> Result<()> {
-    norm(&mut fk.exts);
+    let merged = norm(&mut fk.exts);
+    if merged.0 != merged.1 {
+        fk.touch(merged.0, merged.1);
+    }
+    let dirty = fk.room.dirty;
     let sb = a.xl.sb.clone();
     let bs = sb.blocksize as usize;
     let bb = sb.blocksize / 512;
@@ -854,8 +883,31 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
                 return Err(LogError::Corrupt("bmap: tree plan does not cover its items"));
             }
             let mut pos = 0;
+            // the leaves as they were, in the same order, up to the one looked for (a block of the pool can stand anywhere: then
+            // no leaf after it is found, and all are compared)
+            let old: &[Nd] = if l == 0 { fk.shape.first().map_or(&[], |v| v) } else { &[] };
+            let mut o = 0;
             for i in 0..k {
                 let (cnt, fsb) = (lv[i].n, lv[i].fsb);
+                let mut same = false;
+                if let (Some(d), true) = (dirty, l == 0 && cnt > 0) {
+                    while o < old.len() && old[o].fsb != fsb {
+                        o += 1;
+                    }
+                    if let Some(was) = old.get(o) {
+                        let (first, last) = (fk.exts[pos].off, fk.exts[pos + cnt - 1].end());
+                        let nb_old = |j: Option<usize>| j.and_then(|j| old.get(j)).map(|x| x.fsb);
+                        let nb_new = |j: Option<usize>| j.and_then(|j| lv.get(j)).map(|x| x.fsb);
+                        same = was.n == cnt && was.key == first && (d.0 == d.1 || last <= d.0 || first >= d.1)
+                            && nb_old(o.checked_sub(1)) == nb_new(i.checked_sub(1)) && nb_old(o.checked_add(1)) == nb_new(i.checked_add(1));
+                    }
+                }
+                // (debug builds, the tests, compare all the same)
+                if same && !cfg!(debug_assertions) {
+                    lv[i].key = fk.exts[pos].off;
+                    pos += cnt;
+                    continue;
+                }
                 nb.clear();
                 nb.resize(bs, 0);
                 nb[0..4].copy_from_slice(&MAGIC_BMBT.to_be_bytes());
@@ -887,6 +939,7 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
                 nb[32..40].copy_from_slice(&cur[32..40]);
                 nb[64..68].copy_from_slice(&cur[64..68]);
                 if cur[..] != nb[..] {
+                    debug_assert!(!same, "bmap: a leaf outside the edited range changed");
                     cur.copy_from_slice(nb);
                     a.xl.log_buf(a.tp, daddr, 0, bs)?;
                 }
@@ -932,6 +985,7 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     ip[64..72].copy_from_slice(&(nblocks as u64).to_be_bytes());
     plan.iter_mut().for_each(|l| l.clear());
     room.added = 0;
+    room.dirty = Some((0, 0));
     fk.room = room;
     if !as_extents && BROKEN_NO_ROOT.load(core::sync::atomic::Ordering::Relaxed) {
         // broken on purpose: the root change is never logged (only the core)
