@@ -65,6 +65,8 @@ the whole run: the GPT areas and the gap, then only the ESP for the last step):
 ### Next to Windows
 
 Make the free space in Windows (Disk Management, "Shrink Volume"), then install into it with `--use-free`.
+When only the space is missing, `list` (`dualboot_reason`) and gate `G5` say which Windows volume has it and how much to
+enter there; 20 GiB stay free for Windows. A volume that is hibernated, dirty or encrypted gets no such advice.
 LeandrOS never writes an NTFS volume, a file of Windows or a firmware variable.
 
 Gate `W1` runs in every dual-boot mode, also next to a Linux that shares the disk with Windows, and refuses when a
@@ -91,8 +93,14 @@ this mode too, shows a check box.
 An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
 menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run
 ends with an `info` event that says how to add a firmware entry from Windows (`bcdedit`). Secure Boot must be off
-(not checked, the kernel does not show firmware variables). The GUI offers `--windows` when G6 is
+(gate `SB`). The GUI offers `--windows` when G6 is
 the only gate that failed and its message names the flag, and shows the last `info` line (the `bcdedit` commands). Not run on a real Windows disk yet: do `--dry-run` first.
+
+Gate `SB` runs in every mode, before a whole disk is erased too. It reads the variable `SecureBoot` where the kernel shows
+the firmware's variables (LeandrOS does not yet). Otherwise the boot loader of the running system decides, which is the one
+an installation gets: when it is unsigned and has started, the firmware does not check signatures. Only a Secure Boot that
+is on refuses; what cannot be told is `na`, not known. On a computer with Secure Boot on, the LeandrOS stick itself does not
+start: turn it off in the firmware setup first (F2, F10, Esc or Del after power-on), and note the BitLocker recovery key of a Windows before that.
 
 `--dry-run` evaluates all gates and prints the `plan` (`old_gpt`, `new_gpt`,
 `esp_files`, `cmdline_rw`, `backup_dir`) and the rewritten `limine.conf`; it

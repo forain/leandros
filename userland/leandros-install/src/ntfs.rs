@@ -11,6 +11,9 @@ const MAX_RUNS: usize = 4096;
 const MAX_INDEX_BLOCKS: usize = 4096;
 const MFT_VOLUME: u64 = 3;
 const MFT_ROOT: u64 = 5;
+const MFT_BITMAP: u64 = 6;
+/// Largest cluster bitmap that is read (64 TiB with clusters of 4 KiB).
+const MAX_BITMAP: u64 = 2 << 30;
 const AT_ATTRIBUTE_LIST: u32 = 0x20;
 const AT_VOLUME_NAME: u32 = 0x60;
 const AT_VOLUME_INFORMATION: u32 = 0x70;
@@ -319,6 +322,31 @@ impl<'a, F: Read + Seek> Vol<'a, F> {
         Ok(None)
     }
 
+    /// Bytes of the clusters that no file has.
+    fn free(&mut self) -> Result<u64, String> {
+        let rec = self.mft_record(MFT_BITMAP)?;
+        let list = attrs(&rec)?;
+        let a = list.iter().find(|a| a.kind == AT_DATA && a.name.is_empty()).ok_or("the NTFS volume has no cluster bitmap")?;
+        let clusters = self.bytes / self.cluster;
+        let len = clusters.div_ceil(8);
+        if a.data_size()? < len || len > MAX_BITMAP {
+            return Err("bad size of the NTFS cluster bitmap".into());
+        }
+        let map = if a.non_resident() { runs(a)? } else { Vec::new() };
+        let (mut free, mut off) = (0u64, 0u64);
+        while off < len {
+            let n = (len - off).min(MAX_RECORD);
+            let mut b = if a.non_resident() { self.read_runs(&map, off, n)? } else { a.value()?.get(off as usize..(off + n) as usize).ok_or("NTFS bitmap cut off")?.to_vec() };
+            off += n;
+            if off == len && clusters % 8 != 0 {
+                // Bits after the last cluster are not space.
+                *b.last_mut().unwrap() |= 0xFFu8 << (clusters % 8);
+            }
+            free += b.iter().map(|v| v.count_zeros() as u64).sum::<u64>();
+        }
+        Ok(free * self.cluster)
+    }
+
     fn hibernation(&mut self) -> Result<Hibernation, String> {
         let Some(n) = self.find_in_root("hiberfil.sys")? else { return Ok(Hibernation::No) };
         let rec = self.mft_record(n)?;
@@ -377,6 +405,11 @@ pub fn state<F: Read + Seek>(f: &mut F, base: u64, len: u64) -> Result<State, St
     Ok(State { label, dirty: v.dirty()?, hibernation: v.hibernation()?, windows })
 }
 
+/// Free bytes of the NTFS volume at byte `base` of `f`, `len` bytes long.
+pub fn free<F: Read + Seek>(f: &mut F, base: u64, len: u64) -> Result<u64, String> {
+    Vol::open(f, base, len)?.free()
+}
+
 #[cfg(test)]
 pub(crate) mod testimg {
     //! A minimal NTFS volume: 4 KiB clusters, 1 KiB records, the MFT in two extents.
@@ -395,6 +428,8 @@ pub(crate) mod testimg {
         pub initialized: Option<u64>,
         /// A volume without an installed Windows.
         pub data: bool,
+        /// $Bitmap in a cluster of its own.
+        pub bitmap_on_disk: bool,
     }
 
     fn seal(b: &mut [u8], usa: usize) {
@@ -506,7 +541,7 @@ pub(crate) mod testimg {
         vi[10..12].copy_from_slice(&s.vol_flags.to_le_bytes());
         let name: Vec<u8> = "Disk C".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         put(3, record(&[attr(0x60, "", Some(&name), None), attr(0x70, "", Some(&vi), None)]));
-        let hib = |c| entry(6, "hiberfil.sys", c);
+        let hib = |c| entry(7, "hiberfil.sys", c);
         let mut top = vec![entry(4, "Windows", None)];
         if !s.data {
             top.insert(0, entry(7, "Program Files", None));
@@ -530,10 +565,18 @@ pub(crate) mod testimg {
             } else {
                 attr(0x80, "", None, Some((&[0x11, 4, 60, 0], 16384, s.initialized.unwrap_or(16384))))
             };
-            put(6, record(&[a]));
+            put(7, record(&[a]));
         }
+        // 255 clusters (the last one has the copy of the boot sector), 100 of them in use. Bit 255 is clear, but it is not space.
+        let mut bm = vec![0u8; 32];
+        bm[..12].fill(0xFF);
+        bm[12] = 0x0F;
+        put(6, record(&[if s.bitmap_on_disk { attr(0x80, "", None, Some((&[0x11, 1, 70, 0], 32, 32))) } else { attr(0x80, "", Some(&bm), None) }]));
         if let Some(h) = s.hiber.as_ref().filter(|h| h.len() >= 512) {
             d[60 * CL..60 * CL + h.len()].copy_from_slice(h);
+        }
+        if s.bitmap_on_disk {
+            d[70 * CL..70 * CL + 32].copy_from_slice(&bm);
         }
         if s.subnode {
             let mut b = vec![0u8; CL];
@@ -582,6 +625,20 @@ mod tests {
         assert!(st(&Spec { vol_flags: 1, ..Default::default() }).unwrap().dirty);
         assert!(st(&Spec { vol_flags: 0x4000, ..Default::default() }).unwrap().dirty);
         assert!(!st(&Spec { vol_flags: 0x8000, ..Default::default() }).unwrap().dirty);
+    }
+
+    #[test]
+    fn free_space() {
+        for bitmap_on_disk in [false, true] {
+            let d = build(&Spec { bitmap_on_disk, ..Default::default() });
+            assert_eq!(free(&mut Cursor::new(d), 0, LEN), Ok((255 - 100) * 4096));
+        }
+        // The bitmap is shorter than the volume.
+        let mut d = build(&Spec { bitmap_on_disk: true, ..Default::default() });
+        let rec = 30 * 4096 + 2 * 1024;
+        let size = rec + 0x38 + 0x30;
+        d[size] = 31;
+        assert!(free(&mut Cursor::new(d), 0, LEN).unwrap_err().contains("size"));
     }
 
     #[test]
