@@ -215,7 +215,14 @@ pub mod hw {
     /// were already on their way.
     fn writes_ended(b: &PicBufs) -> bool {
         let sums = || -> alloc::vec::Vec<u64> {
-            [b.pu, b.coeff].into_iter().chain(b.extra.iter().copied()).map(|d| { d.flush(); sizing::checksum(d.bytes()) }).collect()
+            let mut v: alloc::vec::Vec<u64> = [b.pu, b.coeff].into_iter().chain(b.extra.iter().copied())
+                .map(|d| { d.flush(); sizing::checksum(d.bytes()) }).collect();
+            if b.direct_len != 0 {
+                let va = mm::phys_to_virt(b.out_y as usize) as usize;
+                crate::kenv::hevc::dcache_clean_inval(va, b.direct_len);
+                v.push(sizing::checksum(unsafe { core::slice::from_raw_parts(va as *const u8, b.direct_len) }));
+            }
+            v
         };
         let first = sums();
         pause_ms(100);
