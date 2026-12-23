@@ -155,7 +155,7 @@ def main():
                 bad = ["the guest part did not finish: " + o[-300:]]
             else:
                 io_fails = site == "f2fsmeta" or site == "f2fstailio" and str(n).endswith("+")
-                lost = io_fails and op == "umount"
+                lost = io_fails and op.endswith("umount")
                 bad = linux_check(imgs[c], (m.group(1) == "ok" and not lost) or op == "coldtrim", op.startswith("big"))
                 if logged[c] != int(lost):
                     bad.append(f"{logged[c]} failed umount checkpoints in the kernel log, want {int(lost)}")
