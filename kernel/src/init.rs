@@ -319,7 +319,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
             (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
-        start_stop: |i, op| {
+        start_stop: |i, cdb| {
+            let Some(op) = drivers::blockdev::start_stop_op(&cdb) else { return -25 };
+            let _claim = if op & 1 == 0 { match drivers::blkdev::claim_eject(i) { Some(c) => Some(c), None => return -16 } } else { None };
             let mounted = |x: usize| f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x);
             // Linux lets a disk go with its mounts (only a CD drive answers EBUSY); here nothing is lost by accident.
             if op & 1 == 0 && (drivers::blkdev::busy_range(i).is_some() || mounted(i) || drivers::blkdev::part_indices(i).into_iter().any(mounted)) { return -16; }

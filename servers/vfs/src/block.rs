@@ -142,9 +142,9 @@ pub struct DiskOps {
     /// A filesystem is mounted on partition `pno` of whole disk `idx`
     /// (`pno` 0: on any partition of it).
     pub part_mounted: fn(usize, u32) -> bool,
-    /// START STOP UNIT on whole disk `idx`: 0 stop, 1 start, 2 eject, 3 load. EBUSY for 0 and 2 while a filesystem on it is
-    /// mounted, ENOTTY for a disk without the command.
-    pub start_stop: fn(usize, u8) -> isize,
+    /// The START STOP UNIT command `cdb` for whole disk `idx`. EBUSY for a stop or an eject while a filesystem on it is mounted
+    /// or a mount is under way, ENOTTY for a disk without the command and for a power condition.
+    pub start_stop: fn(usize, [u8; 6]) -> isize,
 }
 
 /// NVMe controller identity (model / serial strings are already trimmed).
@@ -1683,7 +1683,7 @@ pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, wr: bool, cmd: usize, arg: usize) 
 
 /// START STOP UNIT for an open node, for `CDROMEJECT`, `CDROMCLOSETRAY` and [`SG_IO`]. Linux: a partition passes such
 /// commands on to the disk only with CAP_SYS_RAWIO.
-fn start_stop(pid: u32, backing: Backing, op: u8) -> isize {
+fn start_stop(pid: u32, backing: Backing, cdb: [u8; 6]) -> isize {
     let disk = match backing {
         Backing::Disk(i) => i,
         Backing::Part { parent, .. } if sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_RAWIO) => match BDEVS.lock()[parent as usize].backing {
@@ -1692,7 +1692,7 @@ fn start_stop(pid: u32, backing: Backing, op: u8) -> isize {
         },
         _ => return ENOTTY,
     };
-    ops().map_or(ENOTTY, |o| (o.start_stop)(disk as usize, op))
+    ops().map_or(ENOTTY, |o| (o.start_stop)(disk as usize, cdb))
 }
 
 /// `struct sg_io_hdr` (64 bit).
@@ -1738,7 +1738,7 @@ fn sg_io(pid: u32, backing: Backing, dev: u16, wr: bool, arg: usize) -> isize {
     if !wr { return -1; } // EPERM
     let r = match (cmd[0], h.cmd_len) {
         (0x35, 10) => flush_dev(dev),
-        _ => match start_stop(pid, backing, cmd[4] & 3) {
+        _ => match start_stop(pid, backing, cmd) {
             r @ (-16 | ENOTTY) => return r,
             r => r,
         },
@@ -1870,8 +1870,8 @@ fn ioctl_inner(pid: u32, ofd_id: u32, dev: u16, wr: bool, cmd: usize, arg: usize
             _ => 0,
         },
         BLKFLSBUF => flush_dev(dev),
-        CDROMEJECT => start_stop(pid, backing, 2),
-        CDROMCLOSETRAY => start_stop(pid, backing, 3),
+        CDROMEJECT => start_stop(pid, backing, [0x1B, 0, 0, 0, 2, 0]),
+        CDROMCLOSETRAY => start_stop(pid, backing, [0x1B, 0, 0, 0, 3, 0]),
         SG_IO => sg_io(pid, backing, dev, wr, arg),
         BLKPG => blkpg(dev, arg),
         LOOP_SET_FD | LOOP_CLR_FD | LOOP_SET_STATUS64 | LOOP_GET_STATUS64

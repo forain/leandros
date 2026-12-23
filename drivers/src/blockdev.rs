@@ -199,6 +199,48 @@ pub enum BlkErr {
     Hung,
 }
 
+/// What START STOP UNIT asks for (`BlockDevice::start_stop`'s `op`). `None` with a power condition (byte 4, bits 4-7): the
+/// drive ignores START and LOEJ then, and no driver here sets power conditions.
+pub fn start_stop_op(cdb: &[u8; 6]) -> Option<u8> {
+    (cdb[0] == 0x1B && cdb[4] & 0xF0 == 0).then_some(cdb[4] & 3)
+}
+
+/// Which disks are being mounted from and which are being ejected or stopped: never both. A disk is named by its index.
+/// `Err`: refused (EBUSY), also when the table is full.
+pub struct Claims([Option<(usize, Claim)>; 32]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim { Mounts(u32), Ejecting }
+
+impl Claims {
+    pub const fn new() -> Claims { Claims([None; 32]) }
+    fn slot(&mut self, disk: usize) -> Option<&mut Option<(usize, Claim)>> {
+        let i = self.0.iter().position(|e| e.is_some_and(|e| e.0 == disk)).or_else(|| self.0.iter().position(|e| e.is_none()))?;
+        self.0.get_mut(i)
+    }
+    /// A mount of `disk` or of a partition of it begins; several may run at once.
+    pub fn mount(&mut self, disk: usize) -> Result<(), ()> {
+        let s = self.slot(disk).ok_or(())?;
+        *s = match *s {
+            None => Some((disk, Claim::Mounts(1))),
+            Some((_, Claim::Mounts(n))) => Some((disk, Claim::Mounts(n + 1))),
+            Some((_, Claim::Ejecting)) => return Err(()),
+        };
+        Ok(())
+    }
+    pub fn eject(&mut self, disk: usize) -> Result<(), ()> {
+        let s = self.slot(disk).ok_or(())?;
+        if s.is_some() { return Err(()); }
+        *s = Some((disk, Claim::Ejecting));
+        Ok(())
+    }
+    /// The end of a successful `mount` or `eject`.
+    pub fn done(&mut self, disk: usize) {
+        for e in self.0.iter_mut().filter(|e| e.is_some_and(|e| e.0 == disk)) {
+            *e = match *e { Some((_, Claim::Mounts(n))) if n > 1 => Some((disk, Claim::Mounts(n - 1))), _ => None };
+        }
+    }
+}
+
 /// Index of a registry entry in slot `slot` of a table of `N` slots, `old` being the index of the
 /// slot's last entry: slot + generation * N. The first entry of a slot has generation 0, so its index
 /// is the slot number. 2^24 generations fit into the `u32` for every table of up to 256 slots.

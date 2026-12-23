@@ -161,6 +161,10 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// The SD card is fixed and USB disks never register on this build, so
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
+/// Nothing is ejected on this build.
+pub struct DiskClaim(());
+pub fn claim_mount(_idx: usize) -> Option<DiskClaim> { Some(DiskClaim(())) }
+pub fn claim_eject(_idx: usize) -> Option<DiskClaim> { Some(DiskClaim(())) }
 pub fn start_stop(_idx: usize, _op: u8) -> isize { -25 }
 
 /// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
