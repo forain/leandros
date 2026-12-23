@@ -200,6 +200,9 @@ fn changes_need_a_batch() {
     let ns = 107;
     assert_eq!(errno(&handle(ns, 1, true, &table())), EINVAL);
     assert_eq!(errno(&handle(ns, 1, false, &[msg(0x10, 0, 0, &[]), table()].concat())), EPERM);
+    // A batch that does not end is discarded.
+    assert_eq!(errno(&handle(ns, 1, true, &[msg(0x10, 0, 0, &[]), table()].concat())), 0);
+    assert!(!has_tables(ns));
     // A second BATCH_BEGIN inside a batch: nothing is applied.
     send(ns, &[table(), msg(0x10, 0, 0, &[])]);
     assert!(!has_tables(ns));
@@ -281,4 +284,39 @@ fn interval_sets_match_their_ranges() {
     // A map lookup has nothing to evaluate it.
     refused(ns, &[rule("in", &[port, expr("lookup", &[st(1, "s"), n32(2, 1), n32(3, 0)])])], EOPNOTSUPP);
     forget(ns);
+}
+
+/// Long expressions cost more of the budget than short ones.
+#[test]
+fn the_budget_counts_bytes() {
+    let ns = 112;
+    // 4096 runs of four rules with one expression of 8 KB.
+    let long = expr("cmp", &[n32(1, 1), n32(2, 9), at(3 | NEST, &at(1, &[0; 8000]))]);
+    let mut m = fan(4);
+    for _ in 0..4 { m.push(rule("c4", &[long.clone()])); }
+    assert_eq!(batch(ns, &m), 0);
+    assert_eq!(eval(ns, H_FWD, &mut pkt(false, 1)), (false, Nat::None));
+    // As many short ones stay within it.
+    assert_eq!(batch(ns, &[flush("c4"), rule("c4", &[ct()]), rule("c4", &[ct()]), rule("c4", &[ct()]), rule("c4", &[ct()])]), 0);
+    assert_eq!(eval(ns, H_FWD, &mut pkt(false, 1)), (true, Nat::None));
+    forget(ns);
+}
+
+/// What netavark 2.1.0 sends to nf_tables for a dual-stack network with
+/// `isolate=strict` and two published ports: taken as it is, in every namespace,
+/// and it isolates and translates.
+#[test]
+fn netavark_2_is_taken() {
+    let hex = |s: &str| -> Vec<u8> {
+        let d: Vec<u8> = s.bytes().filter_map(|c| (c as char).to_digit(16)).map(|d| d as u8).collect();
+        d.chunks(2).map(|c| c[0] << 4 | c[1]).collect()
+    };
+    for ns in [113, 114] {
+        for b in super::netavark21::BATCHES { assert_eq!(errno(&handle(ns, 1, true, &hex(b))), 0); }
+        let to = |v6: bool, local: bool| { let mut m = pkt(v6, 8080); m.local = local; eval(ns, H_PRE, &mut m) };
+        assert_eq!(to(false, true), (true, Nat::Dnat([10, 89, 6, 2], 80)));
+        assert!(matches!(to(true, true), (true, Nat::Dnat6(a, 80)) if a[..2] == [0xfd, 0] && a[15] == 2));
+        assert_eq!(to(false, false), (true, Nat::None));
+        forget(ns);
+    }
 }

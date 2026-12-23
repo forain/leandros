@@ -121,6 +121,10 @@ int main(void)
     scenario("e_internal", cap_e);
     scenario("g_two_nets_a", cap_ga);
     scenario("g_two_nets_b", cap_gb);
+    /* netavark 2: connection marks, incoming interfaces in the isolation chains, IPv6. */
+    scenario("v2 one port", cap_v2port);
+    scenario("v2 dual stack, isolated, a port and a range", cap_v2dual);
+    scenario("v2 after teardown", cap_v2td);
 
     /* idempotence: netavark re-adds the skeleton on every run; nothing may duplicate. */
     run("nft flush ruleset 2>&1", out, sizeof out);

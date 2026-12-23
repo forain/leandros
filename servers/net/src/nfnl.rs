@@ -21,7 +21,6 @@ use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Bound;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use spin::Mutex;
 
 pub const NETLINK_NETFILTER: usize = 12;
@@ -189,9 +188,11 @@ const MAX_RULE_BYTES: usize = 16384;
 const MAX_LEVELS: u32 = 16;
 /// Jumps a namespace's base chains expand to when every one is taken.
 const MAX_EXPANDED_JUMPS: u64 = 65536;
-/// Expressions evaluated for one packet at one hook; the packet is dropped when
-/// they are used up.
+/// What one packet may cost at one hook: a unit for each rule, and for each
+/// expression one and another per `UNIT_BYTES` of it, as evaluating it walks its
+/// attributes. The packet is dropped when it is used up.
 const EVAL_BUDGET: u32 = 1 << 18;
+const UNIT_BYTES: usize = 128;
 /// Reply bytes of one send after which a further dump is EBUSY.
 const MAX_REPLY: usize = 1 << 20;
 /// Attempts at a commit while others change the same namespace.
@@ -596,7 +597,7 @@ fn run(real: &NfState, ns: u16, pid: u32, admin: bool, msgs: &[Hdr]) -> (Vec<Vec
     let mut replies: Vec<Vec<u8>> = Vec::new();
     // The batch: its BATCH_BEGIN and the shadow copy it changes.
     let mut batch: Option<(&Hdr, NfState)> = None;
-    let mut dirty = false;
+    let (mut dirty, mut ended) = (false, false);
     let mut bytes = 0usize;
 
     for m in msgs {
@@ -610,7 +611,7 @@ fn run(real: &NfState, ns: u16, pid: u32, admin: bool, msgs: &[Hdr]) -> (Vec<Vec
             continue;
         }
         if m.ty == BATCH_END {
-            if batch.is_some() { break; } // as Linux: one batch a send
+            if batch.is_some() { ended = true; break; } // as Linux: one batch a send
             continue;
         }
         if m.ty >> 8 != SUBSYS_NFTABLES {
@@ -636,9 +637,9 @@ fn run(real: &NfState, ns: u16, pid: u32, admin: bool, msgs: &[Hdr]) -> (Vec<Vec
             }
         }
     }
-    // A batch without END is committed when it ended with the data.
     let Some((begin, mut st)) = batch else { return (replies, None) };
-    if !dirty { return (replies, None); }
+    // As Linux: a batch without BATCH_END is discarded.
+    if !dirty || !ended { return (replies, None); }
     match finish(&mut st, ns) {
         Ok(()) => (replies, Some(st)),
         // As Linux: a refused commit is reported on the batch's first message.
@@ -721,10 +722,8 @@ fn finish(st: &mut NfState, ns: u16) -> Result<(), i32> {
 /// of loaded without effect; one that accepts or translates is taken.
 fn drop_works(family: u8, hook: u32) -> bool { hook == H_FWD && matches!(family, 1 | 2 | 10) }
 
-/// Say on the console why a ruleset was refused; the first few times only.
+/// Say on the console why a ruleset was refused: nft shows the errno only.
 fn log_refused(ns: u16, hook: u32) {
-    static SAID: AtomicU32 = AtomicU32::new(0);
-    if SAID.fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1)).is_err() { return; }
     let name = ["prerouting", "input", "forward", "output", "postrouting"].get(hook as usize).copied().unwrap_or("?");
     crate::console_line(&alloc::format!("nftables: ruleset of network namespace {} refused: a chain on hook {} drops packets, which is only evaluated for forwarded ones", ns, name));
 }
@@ -1148,7 +1147,7 @@ pub enum Nat { None, Dnat([u8; 4], u16), Dnat6([u8; 16], u16), Masq }
 #[derive(PartialEq, Clone, Copy)]
 enum Flow { Fall, Ret, Accept, Drop }
 
-/// `left`: expressions this packet may still evaluate.
+/// `left`: what this packet may still cost (`EVAL_BUDGET`).
 struct Cx<'a> { t: &'a Table, m: &'a mut Pkt, nat: Nat, depth: u32, left: u32 }
 
 fn roff(r: u32) -> usize { if r >= 8 { (r as usize - 8) * 4 } else { (r as usize).saturating_sub(1) * 16 } }
@@ -1181,16 +1180,16 @@ fn run_chain(cx: &mut Cx, name: &[u8]) -> Flow {
 
 fn run_rules(cx: &mut Cx, c: &Chain) -> Flow {
     for r in &c.rules {
-        // One for the rule itself; rule_inner takes one for each expression.
-        if !charge(cx) { return Flow::Drop; }
+        // One for the rule itself; rule_inner takes its expressions.
+        if !charge(cx, 1) { return Flow::Drop; }
         match run_rule(cx, &r.exprs) { Flow::Fall => {}, Flow::Ret => return Flow::Fall, f => return f }
     }
     Flow::Fall
 }
 
-/// Take one unit of the packet's budget; false when it is used up.
-fn charge(cx: &mut Cx) -> bool {
-    match cx.left.checked_sub(1) { Some(n) => { cx.left = n; true } None => false }
+/// Take `n` units of the packet's budget; false when it is used up.
+fn charge(cx: &mut Cx, n: usize) -> bool {
+    match cx.left.checked_sub(n as u32) { Some(n) => { cx.left = n; true } None => false }
 }
 
 fn run_rule(cx: &mut Cx, exprs: &[u8]) -> Flow {
@@ -1200,7 +1199,7 @@ fn run_rule(cx: &mut Cx, exprs: &[u8]) -> Flow {
 fn rule_inner(cx: &mut Cx, exprs: &[u8]) -> Option<Flow> {
     let mut regs = [0u8; 64];
     for (_, e) in attrs(exprs) {
-        if !charge(cx) { return Some(Flow::Drop); }
+        if !charge(cx, 1 + e.len() / UNIT_BYTES) { return Some(Flow::Drop); }
         let ea = attrs(e);
         let name = find(&ea, 1).map(cstr).unwrap_or(b"");
         let d = attrs(find(&ea, 2).unwrap_or(&[]));

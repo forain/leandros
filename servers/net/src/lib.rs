@@ -135,8 +135,13 @@ fn tx_held_episode(id: usize, now_ms: i64, held: u64) {
     }
 }
 
-/// One line on the serial console.
+/// One line on the serial console. Users can cause these: after a burst of eight, one in five seconds.
 pub(crate) fn console_line(msg: &str) {
+    const EACH_NS: u64 = 5_000_000_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = sched::monotonic_ns();
+    let take = |t: u64| (t <= now).then(|| t.max(now.saturating_sub(7 * EACH_NS)) + EACH_NS);
+    if NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, take).is_err() { return; }
     extern "C" { fn arch_serial_putc(c: u8); }
     for &b in msg.as_bytes().iter().chain(b"\n") { unsafe { arch_serial_putc(b); } }
 }
