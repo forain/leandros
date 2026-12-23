@@ -48,8 +48,8 @@ const GEN_MASK: u16 = (1 << (32 - IDX_BITS)) - 1;
 const OFD_GROW: usize = 1024;
 
 /// `pos` is the description's own offset for the objects whose offset lives
-/// in neither the object nor its server: a directory's getdents cursor and a
-/// static RamFS file's read position (see the VFS's `desc_pos`). A tmpfs
+/// in neither the object nor its server: a directory's getdents cursor, the position of a
+/// static RamFS file, a block device, /dev/mem and the framebuffer (see the VFS's `desc_pos`). A tmpfs
 /// file has its own description table (`TMP_OFDS`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
 #[derive(Clone, Copy)]
