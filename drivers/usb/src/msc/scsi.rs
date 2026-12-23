@@ -167,6 +167,14 @@ impl<T: BulkTransport> ScsiDisk<T> {
     pub fn sync_cache_unsupported(&self) -> bool {
         self.sync_cache_unsupported
     }
+    /// A completed write may still sit in a cache that `flush` can commit.
+    /// False for a write-protected medium, and once the device refused
+    /// SYNCHRONIZE CACHE: nothing can commit a cache then, so the device
+    /// counts as write-through, as Linux assumes for USB disks ("Assuming
+    /// drive cache: write through").
+    pub fn has_volatile_cache(&self) -> bool {
+        !self.read_only && !self.sync_cache_unsupported
+    }
     /// True when WRITE commands may carry the FUA bit (device reported DPOFUA
     /// and has not refused it since).
     pub fn supports_fua(&self) -> bool {
@@ -555,8 +563,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
     }
 
     /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST:
-    /// they do not have the command, so it counts as success and is not issued
-    /// again on this device. CHECK CONDITION with NO SENSE or RECOVERED ERROR
+    /// they do not have the command, so it counts as success is not issued
+    /// again on this device, and `has_volatile_cache` is false. CHECK CONDITION with NO SENSE or RECOVERED ERROR
     /// says that this one flush was carried out; it says nothing about the
     /// next, which is issued as ever.
     pub fn flush(&mut self) -> Result<(), MscErr> {

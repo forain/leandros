@@ -124,8 +124,15 @@ impl BlockDevice for UsbDisk {
         self.alive()?;
         let mut g = self.disk.lock();
         self.alive()?;
-        if g.sync_cache_unsupported() { return Ok(()); }
-        g.flush().map_err(map_err)
+        if !g.has_volatile_cache() { return Ok(()); }
+        let r = g.flush().map_err(map_err);
+        let refused = !g.has_volatile_cache();
+        drop(g);
+        if refused {
+            kmod_rt::kinfo!("[USB-MSC] disk (slot handle {}): SYNCHRONIZE CACHE not usable; assuming drive cache: write through. \
+                Data the device itself still caches is lost if it loses power", self.handle);
+        }
+        r
     }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
