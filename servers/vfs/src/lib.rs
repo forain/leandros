@@ -7784,11 +7784,11 @@ static TMP_FDREFS: [atomic::AtomicU32; MAX_TMP_FILES] =
 
 /// Open references (fd-table entries plus queued SCM_RIGHTS copies) to each
 /// block-device registry slot. Same discipline as `TMP_FDREFS`.
+static BLK_FDREFS: [atomic::AtomicU32; block::MAX_BDEV] =
+    [const { atomic::AtomicU32::new(0) }; block::MAX_BDEV];
 /// A descriptor of a block device went since `block::closed` looked last. Whoever dropped it may have been killed before
 /// it called that, so every exit of a process looks here too.
 static BLK_RELEASED: atomic::AtomicBool = atomic::AtomicBool::new(false);
-static BLK_FDREFS: [atomic::AtomicU32; block::MAX_BDEV] =
-    [const { atomic::AtomicU32::new(0) }; block::MAX_BDEV];
 
 /// Open references to each mounted-file open, keyed (port, file_id): every
 /// fd-table entry and every queued SCM_RIGHTS copy. Leaf lock. Replaces the

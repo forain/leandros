@@ -1075,7 +1075,11 @@ fn discard(dev: u16, arg: usize) -> isize {
     if lbs == 0 || off % lbs != 0 || len % lbs != 0 || len == 0 { return -22; }
     if off.checked_add(len).map_or(true, |end| end > size) { return -22; }
     // Before the check: that is for the file bound now.
-    let mut bind = if let Root::Loop(n) = root { loop_gen(n) } else { 0 };
+    let mut bind = 0;
+    if let Root::Loop(n) = root {
+        bind = loop_gen(n);
+        if bind == 0 { return -6; } // 0 would mean any binding to `loop_rq`
+    }
     if write_refused(dev, root, base + off, len) { return -1; }
     match (root, ops()) {
         (Root::Disk(i), Some(o)) => {
@@ -1097,7 +1101,10 @@ fn discard(dev: u16, arg: usize) -> isize {
 fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize, bind: &mut u32) -> isize {
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
     // Before the read-only check and the copy, which may take long: both are for the file bound now.
-    if let (0, Root::Loop(l)) = (*bind, root) { *bind = loop_gen(l); }
+    if let (0, Root::Loop(l)) = (*bind, root) {
+        *bind = loop_gen(l);
+        if *bind == 0 { return -6; } // 0 would mean any binding to `loop_rq`
+    }
     if off >= size { return if dev_read_only(dev) { WR_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed); -30 } else { -28 }; } // EROFS / ENOSPC
     let zc = zc_candidate(root, base + off, buf_ptr, len);
     let n = len.min((size - off) as usize).min(if zc { ZC_MAX } else { MAX_XFER });
