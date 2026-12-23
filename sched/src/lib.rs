@@ -51,6 +51,7 @@ pub mod runqueue;
 pub mod signal;
 pub mod random;
 pub mod rseq;
+pub mod membarrier;
 pub mod rtq;
 pub mod bpfcg;
 pub mod seccomp;

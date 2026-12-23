@@ -63,7 +63,7 @@ The two architectures have genuinely different numbers for the same call — `mi
 
 Coverage, by area (each links to the page that owns the semantics):
 
-- memory: `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `mincore`, `madvise`, `get_mempolicy`/`set_mempolicy`/`mbind` for one node ([memory.md](memory.md));
+- memory: `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `mincore`, `madvise`, `membarrier` (global and private expedited, `SYNC_CORE` on AArch64), `get_mempolicy`/`set_mempolicy`/`mbind` for one node ([memory.md](memory.md));
 - processes and threads: `clone` (incl. `CLONE_PIDFD`, `CLONE_VFORK` with or without `CLONE_VM`), `clone3`, `fork`/`vfork` (x86-64), `execve`, `exit`, `exit_group`, `wait4`, `waitid` (incl. `P_PIDFD`), `pidfd_open`/`pidfd_send_signal`/`pidfd_getfd`, `set_tid_address`, `rseq`, `prctl`, credentials, `chroot`, `pivot_root`, priorities and rlimits ([processes.md](processes.md), [threads-and-futex.md](threads-and-futex.md));
 - signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `kill`/`tkill`/`tgkill`, `rt_sigqueueinfo`, `signalfd` ([signals.md](signals.md));
 - time: `clock_gettime`, `clock_nanosleep`, `nanosleep`, POSIX timers, `timerfd`, `restart_syscall` ([time.md](time.md));
