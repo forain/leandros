@@ -390,6 +390,9 @@ pub struct Serve {
     /// invalidated, `igen[h(ino)]` when that inode's cached attributes are. A create/unlink then kills only its own
     /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
     ngen: Box<[AtomicU64]>,
+    /// Names cached by the call that made them, per shard like `ngen`. `ngen` does not move for a create, so a thread that
+    /// found or left a name missing reads this BEFORE its filesystem call and caches "missing" only while it stands still.
+    made: Box<[AtomicU64]>,
     igen: Box<[AtomicU64]>,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
     ic: Box<[Mutex<Bucket<IEnt>>]>,
@@ -593,6 +596,7 @@ impl Serve {
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
+            made: (0..GSH).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
@@ -798,21 +802,29 @@ impl Serve {
     /// the lock left a window in which a stale negative dentry was inserted after a create had invalidated it.
     /// A conditional (fill) insert also never overwrites a live entry for the key: whatever is there was put
     /// by a mutator (create, unlink, invalidation + seed) or a newer fill, and is at least as fresh as ours.
-    fn dput_if(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
+    /// `neg`: the name is missing, and `made_tk` was this before the filesystem was asked. A create that seeded the name since
+    /// then may have lost its dentry again to an invalidation of ours, so finding none here does not say that it is missing.
+    fn dput_if(&self, parent: u64, name: &[u8], ino: u64, neg: Option<u64>, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
         self.cgen.fetch_add(1, SeqCst);
-        let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
+        let e = DEnt { parent, name: name.into(), ino, neg: neg.is_some(), expires, epoch };
         {
             let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+            // Counted also when the seed is refused below: nothing else tells a thread that is about to note the name as missing.
+            let made = &self.made[fnv(parent, name) % GSH];
+            if neg.is_none() && seq.is_some_and(|q| !q.2) { made.fetch_add(1, SeqCst); }
+            let mut put = true;
             if let Some((q, now, keep, sh)) = seq {
                 if (if sh { self.ngen[fnv(parent, name) % GSH].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != q {
                     // A mutator's seed that lost the race must still retire whatever the name held (a negative
                     // dentry from before the create): dropping the seed alone would leave it stale forever.
-                    if !keep { b.v.retain(|x| !(x.parent == parent && &*x.name == name)); }
-                    return;
+                    if keep { return; }
+                    b.v.retain(|x| !(x.parent == parent && &*x.name == name));
+                    put = false;
                 }
                 if keep && b.v.iter().any(|x| x.parent == parent && &*x.name == name && x.epoch == epoch && (x.expires == TTL_FOREVER || now < x.expires)) { return; }
+                if neg.is_some_and(|m| made.load(SeqCst) != m) { return; }
             }
-            b.put(e, |x| x.parent == parent && &*x.name == name);
+            if put { b.put(e, |x| x.parent == parent && &*x.name == name); }
         }
         // And after: a path-cache fill that read the generation between the bump above and the insert saw the old
         // dentry (e.g. a negative one a create just replaced) and must not survive it.
@@ -950,7 +962,7 @@ impl Serve {
     /// (what `lookup_child` does after its filesystem call returned Neg).
     #[doc(hidden)] pub fn __test_inval_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
     #[doc(hidden)] pub fn __test_fill_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq: u64) {
-        self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((seq, host.now_ns(), true, fillg())));
+        self.dput_if(dir, name, 0, Some(self.made_tk(dir, name)), TTL_FOREVER, self.epoch(), Some((seq, host.now_ns(), true, fillg())));
     }
     /// Test hooks: the guard token a fill/seed of `(dir, name)` reads before its filesystem call, and the value a
     /// mutator that made `glob` mount-wide bumps (or `shard` bumps of the name's shard) expects at its seed.
@@ -960,7 +972,17 @@ impl Serve {
 
     /// Test hook: unlink's trailing negative dentry insert (`seq0 + 3`, checked under the bucket lock).
     #[doc(hidden)] pub fn __test_unlink_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq0: u64) {
-        self.dput_if(dir, name, 0, true, TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
+        self.dput_if(dir, name, 0, Some(self.made_tk(dir, name)), TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
+    }
+
+    /// Test hooks: what `made_tk` reads; the last step of a create's seed (after its first check); and unlink's negative dentry with
+    /// the `made` it read before its filesystem call.
+    #[doc(hidden)] pub fn __test_made(&self, dir: u64, name: &[u8]) -> u64 { self.made_tk(dir, name) }
+    #[doc(hidden)] pub fn __test_seed_last(&self, dir: u64, name: &[u8], ino: u64, expected: u64) {
+        self.dput_if(dir, name, ino, None, TTL_FOREVER, self.epoch(), Some((expected, 0, false, fillg())));
+    }
+    #[doc(hidden)] pub fn __test_unlink_neg_at(&self, host: &dyn Host, dir: u64, name: &[u8], seq0: u64, made: u64) {
+        self.dput_if(dir, name, 0, Some(made), TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
     }
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
@@ -981,15 +1003,15 @@ impl Serve {
         }
         self.stats.dmiss.fetch_add(1, Relaxed);
         let (seq, sh) = (self.seed_tk(dir, name), fillg());
-        let ep = self.epoch();
+        let (ep, made) = (self.epoch(), self.made_tk(dir, name));
         match self.fs.lookup2(Ino(dir), name, cx) {
             Ok(Lookup::Pos(ent)) => {
                 let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
-                self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true, sh)));
+                self.dput_if(dir, name, ent.ino.0, None, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true, sh)));
                 Ok(Node { ino: ent.ino.0, v })
             }
             Ok(Lookup::Neg(t)) => {
-                self.dput_if(dir, name, 0, true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)));
+                self.dput_if(dir, name, 0, Some(made), Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)));
                 Err(ENOENT)
             }
             Err(e) => Err(e),
@@ -1493,6 +1515,8 @@ impl Serve {
     #[inline] pub fn seed_tk(&self, dir: u64, name: &[u8]) -> u64 {
         if fillg() { self.ngen[fnv(dir, name) % GSH].load(SeqCst) } else { self.inval_seq.load(SeqCst) }
     }
+    /// What `made` of the name reads: for the negative dentry of a thread that asks the filesystem next.
+    #[inline] pub(crate) fn made_tk(&self, dir: u64, name: &[u8]) -> u64 { self.made[fnv(dir, name) % GSH].load(SeqCst) }
     /// What the token must read at the mutator's seed: `glob` is the number of mount-wide bumps its own invalidations
     /// make (create 1: the parent's `drop_inode`; unlink 3), `shard` the bumps of the name's own shard (only
     /// `inval_entry`/`retire_entry` move it: unlink 2).
@@ -1547,7 +1571,7 @@ impl Serve {
         if attr_ok && (!self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0) {
             self.iput_if(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((ig, now, keep, sh)));
         }
-        self.dput_if(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
+        self.dput_if(dir, name, ent.ino.0, None, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)));
     }
     pub fn close(&self, fid: u64) {
         let f = self.files.lock(fid).remove(fid);
