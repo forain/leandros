@@ -74,7 +74,7 @@ pub mod cmdline_redact;
 pub mod ovl;
 mod tmppool;
 mod pipe;
-pub use pipe::{pipe_end_of, pipe_ready, pipe_peek, pipe_consume, pipe_reserve, pipe_commit, pipe_to_pipe, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
+pub use pipe::{RingId, pipe_end_of, pipe_ready, pipe_peek, pipe_consume, pipe_reserve, pipe_commit, pipe_to_pipe, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
 use pipe::pipe_drop_ref;
 mod procmem;
 pub use fscore::text::Text;
@@ -1768,7 +1768,7 @@ pub enum VnodeKind {
     /// One end of a pipe.
     /// `rdwr`: an O_RDWR named-FIFO descriptor (a read end that also holds, and may use, the write end); `wsnap`: the
     /// ring's `w_opens` when this description opened (Linux `f_version`): POLLHUP only once a writer has come since.
-    Pipe { ring: usize, is_write: bool, rdwr: bool, wsnap: u32 },
+    Pipe { ring: RingId, is_write: bool, rdwr: bool, wsnap: u32 },
     /// One end of a pseudo-terminal pair (`/dev/ptmx` or `/dev/pts/N`).
     ///
     /// Deliberately shaped like `Pipe`: the pool, the rings and the whole
@@ -2423,7 +2423,7 @@ pub fn steal_mounted_file(pid: u32, fd: usize) -> Option<(u32, u32)> {
 /// same open file. None for kinds with no shared object id.
 pub fn fd_object_identity(k: &VnodeKind) -> Option<(u8, u64)> {
     match *k {
-        VnodeKind::Pipe { ring, is_write, .. } => Some((1, (ring as u64) << 1 | is_write as u64)),
+        VnodeKind::Pipe { ring, is_write, .. } => Some((1, (ring.index() as u64) << 1 | is_write as u64)),
         VnodeKind::Pty { pair, is_master } => Some((2, (pair as u64) << 1 | is_master as u64)),
         VnodeKind::TmpFile { idx, .. } => Some((3, idx as u64)),
         VnodeKind::EventFd { slot } => Some((4, slot as u64)),
@@ -4091,7 +4091,8 @@ fn find_mount_port(path: &[u8]) -> Option<u32> {
 fn pipe_ref_inc(kind: &VnodeKind) {
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
-            let mut r = pipe::ring(*ring).lock();
+            // Always there: the descriptor in the locked table keeps its pipe.
+            let Some(mut r) = pipe::lock(*ring) else { return };
             if *is_write { r.writers += 1; } else { r.readers += 1; }
             // An O_RDWR FIFO description holds both ends: each duplicate of it does too.
             if *rdwr { r.writers += 1; }
@@ -9813,7 +9814,7 @@ fn gen_pollfds() -> Option<VnodeKind> {
                     if let Some(m) = m { let _ = write!(s, " origin={} fence={}", m.origin, m.fence); }
                 }
                 VnodeKind::Pipe { ring, is_write, rdwr, wsnap } => {
-                    match pipe::ring(ring).try_lock() {
+                    match pipe::try_lock(ring) {
                         Some(r) => {
                             let ev = if is_write { if r.readers == 0 { POLLERR } else if r.free() >= PIPE_BUF { POLLOUT } else { 0 } }
                                      else { (if r.count > 0 { POLLIN } else { 0 }) | if r.hup(wsnap) { POLLIN | POLLHUP } else { 0 }
@@ -16242,7 +16243,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
     let bytes_avail: i32 = match &ent.kind {
         // Either end, as on Linux: the write end's count is how far ahead a
         // producer is of its reader (DOOM paces its PCM pipe to pw-cat by it).
-        VnodeKind::Pipe { ring, .. } => { let r = *ring; drop(tbls); pipe::ring(r).lock().count as i32 }
+        VnodeKind::Pipe { ring, .. } => { let r = *ring; drop(tbls); pipe::lock(r).map_or(0, |r| r.count as i32) }
         VnodeKind::Pty { pair, is_master } => {
             let (p, m) = (*pair as usize, *is_master); drop(tbls);
             tty_server::pty::readable_bytes(p, m) as i32
@@ -16371,11 +16372,11 @@ fn poll_vnode_key(kind: &VnodeKind) -> Option<u64> {
 /// what a read-end probe reports. The write end has its own key
 /// (`pipe_wkey`): until lane panelpipe both ends shared one, so every drain's
 /// write-space wake also woke the (re-parked, still empty) reader.
-fn pipe_rkey(ring: usize) -> u64 { sched::poll_key(sched::poll_class::PIPE, ring as u32) }
+fn pipe_rkey(ring: RingId) -> u64 { sched::poll_key(sched::poll_class::PIPE, ring.index() as u32) }
 /// Exact poll key of pipe ring `ring`'s WRITE end: space and reader-gone.
-fn pipe_wkey(ring: usize) -> u64 { sched::poll_key(sched::poll_class::PIPE_WR, ring as u32) }
+fn pipe_wkey(ring: RingId) -> u64 { sched::poll_key(sched::poll_class::PIPE_WR, ring.index() as u32) }
 /// The key of one end (`is_write` selects the write end).
-fn pipe_end_key(ring: usize, is_write: bool) -> u64 {
+fn pipe_end_key(ring: RingId, is_write: bool) -> u64 {
     if is_write { pipe_wkey(ring) } else { pipe_rkey(ring) }
 }
 /// Exact poll key of eventfd `slot` (see `pipe_key`).
@@ -16399,7 +16400,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
             let r = *ring;
-            let ring = pipe::ring(r).lock();
+            let Some(ring) = pipe::lock(r) else { return (POLLIN | POLLHUP, 0, 0, None) }; // closed meanwhile
             let mut ev = 0;
             if ring.count > 0 { ev |= POLLIN; }
             if ring.hup(*wsnap) { ev |= POLLIN | POLLHUP; } // EOF after a writer: read() returns 0 without blocking
@@ -16413,7 +16414,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
         }
         VnodeKind::Pipe { ring, is_write: true, .. } => {
             let r = *ring;
-            let ring = pipe::ring(r).lock();
+            let Some(ring) = pipe::lock(r) else { return (POLLERR, 0, 0, None) };
             let ev = if ring.readers == 0 {
                 POLLERR // reader gone: next write() gets EPIPE
             } else if ring.free() >= PIPE_BUF {
@@ -17266,7 +17267,7 @@ const O_NONBLOCK_FLAG: u32 = 0o4000;
 /// A blocking FIFO open in flight: `(ring, is_write, opposite-end open counter at open time)`. It travels in
 /// the open's reply ([`fifo_wait_encode`]); the open syscall waits ([`fifo_wait_ready`]); callers that cannot
 /// wait never open a FIFO (chdir/truncate stat first and refuse it).
-pub type FifoWait = (usize, bool, u32);
+pub type FifoWait = (RingId, bool, u32);
 
 /// The FIFO open answered with `payload` is over (ring registered, failed, or the reply dropped): its id is no longer PENDING.
 fn fifo_ack(sb: u32, payload: u64) {
@@ -17323,8 +17324,8 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
 }
 
 /// The path a named-FIFO ring was opened through (NUL-terminated copy), if `ring` is a named FIFO.
-fn fifo_ring_path(ring: usize) -> Option<alloc::vec::Vec<u8>> {
-    let r = pipe::ring(ring).lock();
+fn fifo_ring_path(ring: RingId) -> Option<alloc::vec::Vec<u8>> {
+    let r = pipe::lock(ring)?;
     if r.fifo == 0 || r.fifo_path.is_empty() { None } else { Some(r.fifo_path.clone()) }
 }
 
@@ -17332,7 +17333,7 @@ fn fifo_ring_path(ring: usize) -> Option<alloc::vec::Vec<u8>> {
 /// 2 (waiting for a writer), `data[16..24]` = ring, `data[24..32]` = the opposite-end counter.
 fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
     m.data[8..16].copy_from_slice(&(if w.1 { 1u64 } else { 2u64 }).to_le_bytes());
-    m.data[16..24].copy_from_slice(&(w.0 as u64).to_le_bytes());
+    m.data[16..24].copy_from_slice(&w.0.to_bits().to_le_bytes());
     m.data[24..32].copy_from_slice(&(w.2 as u64).to_le_bytes());
 }
 
@@ -17359,14 +17360,14 @@ pub fn fifo_wait_abort(w: FifoWait) { pipe_drop_ref(w.0, w.1, false); }
 pub fn fifo_wait_decode(m: &Message) -> Option<FifoWait> {
     let tag = u64::from_le_bytes(m.data[8..16].try_into().ok()?);
     if tag != 1 && tag != 2 { return None; }
-    let ring = u64::from_le_bytes(m.data[16..24].try_into().ok()?) as usize;
+    let ring = RingId::from_bits(u64::from_le_bytes(m.data[16..24].try_into().ok()?));
     let snap = u64::from_le_bytes(m.data[24..32].try_into().ok()?) as u32;
     Some((ring, tag == 1, snap))
 }
 
 /// A blocking FIFO open may complete: the opposite end is held, or was opened since this open began.
 pub fn fifo_wait_ready(w: FifoWait) -> bool {
-    let r = pipe::ring(w.0).lock();
+    let Some(r) = pipe::lock(w.0) else { return true }; // cannot be: this open holds an end
     if w.1 { r.readers > 0 || r.r_opens != w.2 } else { r.writers > 0 || r.w_opens != w.2 }
 }
 
@@ -19646,7 +19647,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
             // st_size on a FIFO is 0 on Linux; the ring index is a stable,
             // unique-per-pipe inode number, which is what `pipe:[N]` in
             // /proc/self/fd already reports.
-            (S_IFIFO | 0o600, 0, 0x1000_0000 + ring as u64)
+            (S_IFIFO | 0o600, 0, 0x1000_0000 + ring.index() as u64)
         }
         // A pty end is a character device — `isatty()` is TCGETS, but
         // `ttyname()` additionally readlinks /proc/self/fd/N and demands that
@@ -20152,7 +20153,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     err_reply(-2) // ENOENT
 }
 
-enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
+enum FdInfo { Static(&'static [u8]), Pipe(RingId), RamData(*const u8), TmpIdx(usize),
               Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
@@ -20293,7 +20294,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
         }
         FdInfo::Pipe(r) => {
             let mut b = [0u8; 32]; let pref = b"pipe:["; b[..6].copy_from_slice(pref);
-            let mut n = 6; let mut v = r;
+            let mut n = 6; let mut v = r.index();
             if v == 0 { b[n] = b'0'; n += 1; }
             else { let mut d = [0u8; 10]; let mut di = 0; while v > 0 { d[di] = b'0'+(v%10) as u8; di += 1; v /= 10; } for i in (0..di).rev() { b[n] = d[i]; n += 1; } }
             b[n] = b']'; n += 1;

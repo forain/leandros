@@ -1,6 +1,10 @@
 //! Pipe rings: the buffers behind pipe(2) and named FIFOs, with the calls splice(2) and tee(2) use.
 //!
-//! **Locks.** Every ring has its own spin lock ([`ring`]), a leaf except for tee and splice between two pipes, which lock
+//! **Names.** Rings are used again by later pipes, so everything outside `RINGS` names a pipe by its [`RingId`]: the ring's
+//! number and the generation it had. An open descriptor keeps its pipe. A call holds no reference (a killed thread
+//! could not give it back); it has the id, and [`lock`] finds no ring under it once the pipe is gone.
+//!
+//! **Locks.** Every ring has its own spin lock ([`lock`]), a leaf except for tee and splice between two pipes, which lock
 //! the two in index order. `RINGS` hands rings out and knows the named FIFOs; it is taken before a ring's lock, never
 //! after. Pollers are woken after the ring's lock is released.
 //!
@@ -74,7 +78,7 @@ pub(super) struct PipeRing {
     pub(super) reserved:    usize,
     /// In use: handed out by `RINGS` and not given back yet.
     live:        bool,
-    /// Moves when the ring is given back: a call that dropped the lock sees that the ring is another pipe's by now.
+    /// Moves when the ring is given back. No pipe gets the ring after 2^32 of them: a generation never comes back.
     gen:         u32,
     /// Non-zero while this ring is a named FIFO (key: mount port, inode); 0 for an anonymous pipe.
     /// Cleared with the last end, so a ring slot reused by pipe(2) never answers a FIFO open.
@@ -198,9 +202,29 @@ struct Rings {
 }
 static RINGS: Mutex<Rings> = Mutex::new(Rings { unused: alloc::vec::Vec::new(), made: 0, fifos: alloc::vec::Vec::new() });
 
+/// A pipe: the number of its ring, and the generation the ring has while it is this pipe's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RingId { idx: u32, gen: u32 }
+impl RingId {
+    /// The ring's number: for names and wake keys, no way to a ring.
+    #[inline]
+    pub fn index(self) -> usize { self.idx as usize }
+    pub(super) fn to_bits(self) -> u64 { (self.gen as u64) << 32 | self.idx as u64 }
+    pub(super) fn from_bits(b: u64) -> RingId { RingId { idx: b as u32, gen: (b >> 32) as u32 } }
+}
+
+/// The locked ring of pipe `id`. None: every end of it was closed, and the ring may be another pipe's by now.
+#[inline]
+pub(super) fn lock(id: RingId) -> Option<RingGuard> {
+    let r = ring(id.index()).lock();
+    if r.gen == id.gen { Some(r) } else { None }
+}
+/// [`lock`] for a report: None also when the ring is locked.
+pub(super) fn try_lock(id: RingId) -> Option<RingGuard> { ring(id.index()).try_lock().filter(|r| r.gen == id.gen) }
+
 /// Ring `i`, a number that `RINGS` handed out.
 #[inline]
-pub(super) fn ring(i: usize) -> &'static TrackedMutex<PipeRing> {
+fn ring(i: usize) -> &'static TrackedMutex<PipeRing> {
     let c = CHUNKS[i / CHUNK].load(Acquire);
     assert!(!c.is_null());
     // SAFETY: a chunk that is published holds CHUNK rings and is never freed.
@@ -226,7 +250,7 @@ fn grow(seen: usize) -> bool {
 }
 
 /// A ring for pipe(2) with one end of each kind. None: the limit, or no memory.
-pub(super) fn new_pipe(buf: alloc::vec::Vec<u8>) -> Option<usize> {
+pub(super) fn new_pipe(buf: alloc::vec::Vec<u8>) -> Option<RingId> {
     let i = loop {
         let seen = {
             let mut t = RINGS.lock();
@@ -239,26 +263,26 @@ pub(super) fn new_pipe(buf: alloc::vec::Vec<u8>) -> Option<usize> {
     r.begin(buf);
     r.readers = 1;
     r.writers = 1;
-    Some(i)
+    Some(RingId { idx: i as u32, gen: r.gen })
 }
 
-/// A ring [`PipeRing::settle`] ended can be used again. Not with its lock held.
-fn give_back(i: usize) {
+/// The ring of `id`, which [`PipeRing::settle`] ended, can be used again. Not with its lock held.
+fn give_back(id: RingId) {
     let mut t = RINGS.lock();
-    if let Some(p) = t.fifos.iter().position(|f| f.2 as usize == i) { t.fifos.swap_remove(p); }
-    t.unused.push(i as u32);
+    if let Some(p) = t.fifos.iter().position(|f| f.2 == id.idx) { t.fifos.swap_remove(p); }
+    if id.gen != u32::MAX { t.unused.push(id.idx); } // else the generations are used up
 }
 
 /// The locked ring of the named FIFO (`port`, `key`); made when there is none, or ENXIO if not `make`. The caller
 /// registers its end before it lets the lock go.
-pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool) -> Result<(usize, RingGuard), i32> {
+pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool) -> Result<(RingId, RingGuard), i32> {
     let mut new: Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> = None;
     loop {
         let mut t = RINGS.lock();
         for f in t.fifos.iter() {
             if (f.0, f.1) != (port, key) { continue; }
             let r = ring(f.2 as usize).lock();
-            if r.fifo == key && r.fifo_port == port { return Ok((f.2 as usize, r)); }
+            if r.fifo == key && r.fifo_port == port { return Ok((RingId { idx: f.2, gen: r.gen }, r)); }
         }
         if !make { return Err(-6); }
         // What a new ring needs is allocated with the lock dropped; the FIFO may have come meanwhile.
@@ -284,7 +308,7 @@ pub(super) fn fifo_ring(port: u32, key: u64, path: &[u8], make: bool) -> Result<
         r.fifo_port = port;
         r.fifo_path = fp;
         t.fifos.push((port, key, i));
-        return Ok((i as usize, r));
+        return Ok((RingId { idx: i, gen: r.gen }, r));
     }
 }
 /// Is the named FIFO open anywhere?
@@ -304,10 +328,10 @@ pub(super) fn new_buf() -> Option<alloc::vec::Vec<u8>> {
 /// Drop one reference to a pipe endpoint (a close, or a dup2 that overwrites an
 /// already-open fd). Saturating so a stray double-close can never underflow.
 /// When the last endpoint on BOTH sides is gone, the ring ends and is given back.
-pub(super) fn pipe_drop_ref(i: usize, is_write: bool, rdwr: bool) {
+pub(super) fn pipe_drop_ref(i: RingId, is_write: bool, rdwr: bool) {
     let mut trash = Default::default();
     let (w_edge, r_edge, gone) = {
-        let mut r = ring(i).lock();
+        let Some(mut r) = lock(i) else { return };
         if is_write { r.writers = r.writers.saturating_sub(1); }
         else        { r.readers = r.readers.saturating_sub(1); }
         // An O_RDWR FIFO description also holds a writer reference: it goes with the descriptor's own close.
@@ -354,24 +378,22 @@ fn fault_in(ptr: usize, len: usize, write: bool) -> usize {
 /// read(2) on ring `i`: up to PIPE_READ_MAX bytes to `dst` (user or kernel memory). `Ok(0)` is end of input, EAGAIN empty
 /// with a writer. EFAULT leaves the bytes in the pipe.
 #[inline]
-pub(super) fn read(i: usize, dst: *mut u8, count: usize) -> Result<usize, i32> {
-    match read_try(i, None, dst, count.min(PIPE_READ_MAX)) { Err(Short(n, gen)) => read_slow(i, gen, dst, n), Ok(r) => r }
+pub(super) fn read(i: RingId, dst: *mut u8, count: usize) -> Result<usize, i32> {
+    match read_try(i, dst, count.min(PIPE_READ_MAX)) { Err(Short(n)) => read_slow(i, dst, n), Ok(r) => r }
 }
 /// write(2) on ring `i`: all of `count` or EAGAIN up to PIPE_BUF bytes, what fits for more. EPIPE without a reader.
 #[inline]
-pub(super) fn write(i: usize, src: *const u8, count: usize) -> Result<usize, i32> {
-    match write_try(i, None, src, count) { Err(Short(n, gen)) => write_slow(i, gen, src, count, n), Ok(r) => r }
+pub(super) fn write(i: RingId, src: *const u8, count: usize) -> Result<usize, i32> {
+    match write_try(i, src, count) { Err(Short(n)) => write_slow(i, src, count, n), Ok(r) => r }
 }
 
-/// A copy of this many bytes met a page that is not there; nothing has happened. The ring's `gen` then.
-struct Short(usize, u32);
+/// A copy of this many bytes met a page that is not there; nothing has happened.
+struct Short(usize);
 
-/// One attempt. `gen`: the lock was dropped since the call began, and the ring must still be the same pipe. If it is not,
-/// every end is closed: end of input for a reader, no reader for a writer.
+/// One attempt. If the pipe is gone, every end is closed: end of input for a reader, no reader for a writer.
 #[inline]
-fn read_try(i: usize, gen: Option<u32>, dst: *mut u8, max: usize) -> Result<Result<usize, i32>, Short> {
-    let mut r = ring(i).lock();
-    if gen.map_or(false, |g| g != r.gen) { return Ok(Ok(0)); }
+fn read_try(i: RingId, dst: *mut u8, max: usize) -> Result<Result<usize, i32>, Short> {
+    let Some(mut r) = lock(i) else { return Ok(Ok(0)) };
     // No data yet: EAGAIN while a write end is open (the caller waits and tries again), else the end of input.
     if r.count == 0 { return Ok(if !r.no_writer() { Err(-11) } else { Ok(0) }); }
     let n = max.min(r.count);
@@ -381,7 +403,7 @@ fn read_try(i: usize, gen: Option<u32>, dst: *mut u8, max: usize) -> Result<Resu
     // rule in `write_try`), so only a drain that crosses that line
     // is a level change.
     let was_full = r.free() < PIPE_BUF;
-    if !r.peek(dst, n) { return Err(Short(n, r.gen)); }
+    if !r.peek(dst, n) { return Err(Short(n)); }
     r.consume(n);
     let now_writable = r.free() >= PIPE_BUF;
     drop(r); // before waking pollers (K2 lock order)
@@ -390,9 +412,9 @@ fn read_try(i: usize, gen: Option<u32>, dst: *mut u8, max: usize) -> Result<Resu
 }
 
 #[inline]
-fn write_try(i: usize, gen: Option<u32>, src: *const u8, count: usize) -> Result<Result<usize, i32>, Short> {
-    let mut r = ring(i).lock();
-    if r.readers == 0 || gen.map_or(false, |g| g != r.gen) { return Ok(Err(-32)); } // EPIPE
+fn write_try(i: RingId, src: *const u8, count: usize) -> Result<Result<usize, i32>, Short> {
+    let Some(mut r) = lock(i) else { return Ok(Err(-32)) };
+    if r.readers == 0 { return Ok(Err(-32)); } // EPIPE
     if count == 0 { return Ok(Ok(0)); }
     // PIPE_BUF atomicity: a write of at most PIPE_BUF bytes goes in
     // whole or not at all (EAGAIN; the kernel's blocking retry parks
@@ -408,7 +430,7 @@ fn write_try(i: usize, gen: Option<u32>, src: *const u8, count: usize) -> Result
     // and retries on EAGAIN for blocking fds (mirroring sys_read).
     if n == 0 { return Ok(Err(-11)); }
     let was_empty = r.count == 0;
-    if !r.fill(src, n) { return Err(Short(n, r.gen)); }
+    if !r.fill(src, n) { return Err(Short(n)); }
     r.append(n);
     drop(r); // before waking pollers (K2 lock order)
     pipe_filled(i, was_empty, n);
@@ -422,19 +444,19 @@ type Bounce = [u8; PIPE_BUF];
 /// caller can use of its buffer is read; EFAULT if that is nothing.
 #[cold]
 #[inline(never)]
-fn read_slow(i: usize, gen: u32, dst: *mut u8, n: usize) -> Result<usize, i32> {
+fn read_slow(i: RingId, dst: *mut u8, n: usize) -> Result<usize, i32> {
     let n = fault_in(dst as usize, n, true);
     if n == 0 { return Err(-14); }
-    match read_try(i, Some(gen), dst, n) {
+    match read_try(i, dst, n) {
         Ok(r) => r,
-        Err(Short(n, _)) => read_bounce(i, gen, dst, n),
+        Err(Short(n)) => read_bounce(i, dst, n),
     }
 }
 #[cold]
 #[inline(never)]
-fn read_bounce(i: usize, gen: u32, dst: *mut u8, n: usize) -> Result<usize, i32> {
+fn read_bounce(i: RingId, dst: *mut u8, n: usize) -> Result<usize, i32> {
     let mut b: Bounce = [0; PIPE_BUF];
-    let n = match read_try(i, Some(gen), b.as_mut_ptr(), n.min(PIPE_BUF)) { Ok(r) => r?, Err(_) => return Err(-14) };
+    let n = match read_try(i, b.as_mut_ptr(), n.min(PIPE_BUF)) { Ok(r) => r?, Err(_) => return Err(-14) };
     if n == 0 { return Ok(0); }
     // The buffer could be written a moment ago. If another thread takes it away now, these bytes are lost.
     // SAFETY: `b` holds `n` bytes; `dst` is checked by the copy.
@@ -445,24 +467,24 @@ fn read_bounce(i: usize, gen: u32, dst: *mut u8, n: usize) -> Result<usize, i32>
 /// As [`read_slow`]. A buffer that ends early is written as far as it goes.
 #[cold]
 #[inline(never)]
-fn write_slow(i: usize, gen: u32, src: *const u8, count: usize, n: usize) -> Result<usize, i32> {
+fn write_slow(i: RingId, src: *const u8, count: usize, n: usize) -> Result<usize, i32> {
     let good = fault_in(src as usize, n, false);
     if good == 0 { return Err(-14); }
     let count = if good < n { good } else { count };
-    match write_try(i, Some(gen), src, count) {
+    match write_try(i, src, count) {
         Ok(r) => r,
-        Err(_) => write_bounce(i, gen, src, count),
+        Err(_) => write_bounce(i, src, count),
     }
 }
 #[cold]
 #[inline(never)]
-fn write_bounce(i: usize, gen: u32, src: *const u8, count: usize) -> Result<usize, i32> {
+fn write_bounce(i: RingId, src: *const u8, count: usize) -> Result<usize, i32> {
     let mut b: Bounce = [0; PIPE_BUF];
     let want = count.min(PIPE_BUF);
     // SAFETY: `b` has room for `want` bytes; `src` is checked by the copy.
     let n = want - unsafe { sched::uaccess::copy_raw(b.as_mut_ptr(), src, want) };
     if n == 0 { return Err(-14); }
-    write_try(i, Some(gen), b.as_ptr(), n).unwrap_or(Err(-14))
+    write_try(i, b.as_ptr(), n).unwrap_or(Err(-14))
 }
 
 // ── splice(2) ring access ─────────────────────────────────────────────────────
@@ -478,8 +500,8 @@ fn write_bounce(i: usize, gen: u32, src: *const u8, count: usize) -> Result<usiz
 // the ring's lock itself, never with another VFS lock held, and wakes pollers
 // exactly as the read/write arms do (after the lock is released).
 
-/// The pipe end `fd` names: `(ring, is_write)`.
-pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(usize, bool)> {
+/// The pipe end `fd` names: `(pipe, is_write)`. Good for the whole call, whatever becomes of `fd`.
+pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(RingId, bool)> {
     match vfs_get_node_kind(pid, fd)? {
         VnodeKind::Pipe { ring, is_write, .. } => Some((ring, is_write)),
         _ => None,
@@ -488,15 +510,15 @@ pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(usize, bool)> {
 
 /// What a splice parked on this pipe end waits for: data or end of input on
 /// the read end, space or a vanished reader on the write end.
-pub fn pipe_ready(ring: usize, is_write: bool) -> bool {
-    let r = self::ring(ring).lock();
+pub fn pipe_ready(ring: RingId, is_write: bool) -> bool {
+    let Some(r) = lock(ring) else { return true };
     if is_write { r.readers == 0 || r.free() > 0 } else { r.count > 0 || r.no_writer() }
 }
 
 /// The wake a drain of `n` bytes owes the write end: at once only when the end turned writable, which is all a parked
 /// writer can wait for; for the rest (edge-triggered epoll) with the next tick, as in [`pipe_filled`]. Only the write end:
 /// a drain never makes the read end ready, and the reader, parked again by then, would be woken for nothing.
-fn pipe_drained(ring: usize, was_full: bool, now_writable: bool, n: usize) {
+fn pipe_drained(ring: RingId, was_full: bool, now_writable: bool, n: usize) {
     if n == 0 { return; }
     if was_full && now_writable { sched::wake_poll_key(pipe_wkey(ring)); }
     else                        { sched::request_poll_wake_key(pipe_wkey(ring)); }
@@ -541,7 +563,7 @@ fn pipe_drained(ring: usize, was_full: bool, now_writable: bool, n: usize) {
 /// extra latency at ~10 ms. Dropping it instead would be a real lost
 /// wake: POLL_SAFETY_WAKE is off and an epoll_wait(-1) waiter has no
 /// deadline, so nothing else would ever wake it.
-fn pipe_filled(ring: usize, was_empty: bool, n: usize) {
+fn pipe_filled(ring: RingId, was_empty: bool, n: usize) {
     if n == 0 { return; }
     if was_empty { sched::wake_poll_key(pipe_rkey(ring)); }
     else         { sched::request_poll_wake_key(pipe_rkey(ring)); }
@@ -550,18 +572,18 @@ fn pipe_filled(ring: usize, was_empty: bool, n: usize) {
 /// Copy up to `max` bytes from the front of `ring` into kernel memory at
 /// `dst` WITHOUT consuming them. `Ok(0)` is end of input (empty, no writer
 /// left), `Err(-11)` empty with a writer still open.
-pub fn pipe_peek(ring: usize, dst: *mut u8, max: usize) -> Result<usize, i32> {
-    let r = self::ring(ring).lock();
+pub fn pipe_peek(ring: RingId, dst: *mut u8, max: usize) -> Result<usize, i32> {
+    let Some(r) = lock(ring) else { return Ok(0) };
     if r.count == 0 { return if !r.no_writer() { Err(-11) } else { Ok(0) }; }
     let n = max.min(r.count);
     if r.peek(dst, n) { Ok(n) } else { Err(-14) }
 }
 
 /// Drop `n` bytes a [`pipe_peek`] returned, now that they were delivered.
-pub fn pipe_consume(ring: usize, n: usize) {
+pub fn pipe_consume(ring: RingId, n: usize) {
     if n == 0 { return; }
     let (was_full, now_writable, n) = {
-        let mut r = self::ring(ring).lock();
+        let Some(mut r) = lock(ring) else { return };
         let n = n.min(r.count);
         let was_full = r.free() < PIPE_BUF;
         r.consume(n);
@@ -577,8 +599,8 @@ pub fn pipe_consume(ring: usize, n: usize) {
 /// space, so a writer racing into the same pipe can no longer leave the
 /// splice holding bytes it consumed from a socket or console and has
 /// nowhere to put.
-pub fn pipe_reserve(ring: usize, max: usize) -> Result<usize, i32> {
-    let mut r = self::ring(ring).lock();
+pub fn pipe_reserve(ring: RingId, max: usize) -> Result<usize, i32> {
+    let Some(mut r) = lock(ring) else { return Err(-32) };
     if r.readers == 0 { return Err(-32); }
     let n = max.min(r.free());
     r.reserved += n;
@@ -590,11 +612,11 @@ pub fn pipe_reserve(ring: usize, max: usize) -> Result<usize, i32> {
 /// reservation back. Returns `n`, or `Err(-32)` (EPIPE) when the last reader
 /// left meanwhile (the bytes are dropped, as Linux drops a pipe's contents
 /// with its last reader).
-pub fn pipe_commit(ring: usize, src: *const u8, n: usize, reserved: usize) -> Result<usize, i32> {
+pub fn pipe_commit(ring: RingId, src: *const u8, n: usize, reserved: usize) -> Result<usize, i32> {
     let n = n.min(reserved);
     let mut trash = Default::default();
     let (was_empty, was_full, now_writable, released, res, gone) = {
-        let mut r = self::ring(ring).lock();
+        let Some(mut r) = lock(ring) else { return Err(-32) };
         let was_full = r.free() < PIPE_BUF;
         r.reserved = r.reserved.saturating_sub(reserved);
         let was_empty = r.count == 0;
@@ -617,12 +639,16 @@ pub fn pipe_commit(ring: usize, src: *const u8, n: usize, reserved: usize) -> Re
 /// input; `Err(-11)` = nothing can move now (src empty with a writer, or dst
 /// full); `Err(-32)` = `dst` has no reader. With `peek` (tee(2)) the bytes
 /// are copied but stay in `src`.
-pub fn pipe_to_pipe(src: usize, dst: usize, max: usize, peek: bool) -> Result<usize, i32> {
+pub fn pipe_to_pipe(src: RingId, dst: RingId, max: usize, peek: bool) -> Result<usize, i32> {
     if src == dst { return Err(-22); }
+    // Two pipes that had the same ring, one after the other: at least one of them is gone.
+    if src.idx == dst.idx { return if lock(dst).is_some() { Ok(0) } else { Err(-32) }; }
     let (n, src_full, src_writable, dst_empty) = {
         // The lower number first, so that two splices in opposite directions cannot wait for each other.
-        let (mut s, mut d);
-        if src < dst { s = ring(src).lock(); d = ring(dst).lock(); } else { d = ring(dst).lock(); s = ring(src).lock(); }
+        let (s, d);
+        if src.idx < dst.idx { s = lock(src); d = lock(dst); } else { d = lock(dst); s = lock(src); }
+        let Some(mut d) = d else { return Err(-32) };
+        let Some(mut s) = s else { return Ok(0) };
         if d.readers == 0 { return Err(-32); }
         if s.count == 0 { return if !s.no_writer() { Err(-11) } else { Ok(0) }; }
         let n = max.min(s.count).min(d.free());

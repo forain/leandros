@@ -1718,7 +1718,7 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
     if fd >= EPOLL_FD_BASE { return 11 << 24; }
     if fd >= net_server::SOCK_FD_BASE { return 10 << 24; }
     match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring as u32,
+        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring.index() as u32,
         Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair as u32,
         Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
         Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
@@ -21124,8 +21124,8 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
     let len = len.min(SPLICE_CHUNK);
     let pipe_nonblock = |fd: usize| flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd);
     // Read end waits for data (PIPE), write end for space (PIPE_WR).
-    let tag = |ring: usize| sched::poll_tag(sched::poll_class::PIPE, ring as u32);
-    let wtag = |ring: usize| sched::poll_tag(sched::poll_class::PIPE_WR, ring as u32);
+    let tag = |ring: vfs::RingId| sched::poll_tag(sched::poll_class::PIPE, ring.index() as u32);
+    let wtag = |ring: vfs::RingId| sched::poll_tag(sched::poll_class::PIPE_WR, ring.index() as u32);
 
     let r = match (pin, pout) {
         (Some((rin, _)), Some((rout, _))) => {
@@ -21221,7 +21221,7 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
     };
     if len == 0 { return 0; }
     let nonblock = flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd_in) || vfs::fd_nonblock(pid, fd_out);
-    let mask = sched::poll_tag(sched::poll_class::PIPE, rin as u32) | sched::poll_tag(sched::poll_class::PIPE_WR, rout as u32);
+    let mask = sched::poll_tag(sched::poll_class::PIPE, rin.index() as u32) | sched::poll_tag(sched::poll_class::PIPE_WR, rout.index() as u32);
     loop {
         match vfs::pipe_to_pipe(rin, rout, len.min(SPLICE_CHUNK), true) {
             Ok(n) => return n as isize,

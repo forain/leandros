@@ -12,7 +12,7 @@
 | mount routing | `MOUNTS`, `find_mount_port` | up to 8 mount servers (f2fs at `/` and `/data`) |
 | tmpfs | `TMP_FILES`, `TMP_VMOS`, `TMP_OFDS` | `/tmp`, `/dev/shm`, `/run/user`, `/run`; page-granular, budget = half of RAM |
 | shared memory | memfd + tmpfs VMO promotion | `wl_shm` pools are shared memfd mappings |
-| pipes | `pipe.rs`: `ring(i)`, `RINGS` | up to 131072 rings of 16 KiB, made 64 at a time, each with its own lock; endpoint-refcounted |
+| pipes | `pipe.rs`: `lock(id)`, `RINGS` | up to 131072 rings of 16 KiB, made 64 at a time, each with its own lock; endpoint-refcounted |
 | `/proc` | `gen_proc_*` | synthesised into ephemeral snapshots at open time, built in page-sized pieces (`fscore::text::Text`; no memory: ENOMEM) |
 | `/sys/class/block`, `/dev/vd*`, loops | [`block.rs`](../../servers/vfs/src/block.rs) | see [filesystems.md](filesystems.md#block-devices) |
 
@@ -101,7 +101,7 @@ PRIME-exported dmabufs use the same mechanism (`/tmp/dmabuf:<n>`, unlinked immed
 
 ### Pipes and descriptor-only objects
 
-- **Pipes** (`servers/vfs/src/pipe.rs`): rings of 16 KiB (at most `MAX_PIPES`), `PIPE_BUF` = 4096 atomic writes. Every ring has its own spin lock. User memory is copied under it only as far as its pages are present; when one is missing nothing has moved yet, the lock is dropped, the page is brought in and the copy starts again. Each end is reference-counted, so EOF, `POLLHUP` and `EPIPE` fire only when the *last* fd on that end closes — which keeps shell pipelines correct across `fork`. `close` wakes the peer.
+- **Pipes** (`servers/vfs/src/pipe.rs`): rings of 16 KiB (at most `MAX_PIPES`), `PIPE_BUF` = 4096 atomic writes. Every ring has its own spin lock. A ring is used again by later pipes, so descriptors and calls name a pipe by ring number and generation (`RingId`), compared under the ring's lock: a call that outlives its pipe finds no ring instead of the next one. User memory is copied under it only as far as its pages are present; when one is missing nothing has moved yet, the lock is dropped, the page is brought in and the copy starts again. Each end is reference-counted, so EOF, `POLLHUP` and `EPIPE` fire only when the *last* fd on that end closes — which keeps shell pipelines correct across `fork`. `close` wakes the peer.
 - **eventfd** (1024, global), **timerfd** (256, monotonic, `TFD_TIMER_ABSTIME`), **signalfd** and **inotify** (see [inotify](#inotify)). All honour `O_NONBLOCK` and `*_CLOEXEC` at creation and keep refcounted pool slots, so `dup`'d fds do not alias each other.
 - **pidfd** (`PidFd { pid }`): no pool, since pids are never reused; readable once the process has exited (see [../kernel/processes.md](../kernel/processes.md#pidfds)).
 - **Readiness** is computed from real state (`VFS_POLL`): ring occupancy and endpoint counts, the eventfd counter, timer expiry, process exit. See [../kernel/event-loop.md](../kernel/event-loop.md).
