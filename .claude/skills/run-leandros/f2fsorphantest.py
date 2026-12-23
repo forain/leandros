@@ -413,6 +413,50 @@ def main(argv):
         rc, o = fsck_out(img, strict=True)
         check(f"resvcount {how}: fsck --strict-leaks", rc == 0, o.strip()[-300:])
 
+    # A node block that cannot be read during that walk: the count stays the checkpoint's, and the volume can still be
+    # written. The sector is good again at the next boot, which counts.
+    def file_inode_block():
+        """Block of the inode of a regular file that no mount reads by itself."""
+        v = fsckmod.Vol(img)
+        for nid in range(4, 455 * 8):
+            a = v.nat(nid)
+            if a not in (0, 0xffffffff) and v.nat_ino(nid) == nid:
+                b = v.blk(a)
+                if struct.unpack_from("<H", b, 0)[0] & 0o170000 == 0o100000:
+                    return a
+        return None
+
+    n = cp_edit("old")
+    bad = file_inode_block()
+    check("resvcount bad sector: a reservation and an inode to spoil", bool(n) and bool(bad), f"{n} {bad}")
+    cfg = img + ".blkdebug"
+    with open(cfg, "w") as f:
+        f.write(f'[inject-error]\nevent = "read_aio"\niotype = "read"\nsector = "{(bad or 0) * 8}"\nerrno = "5"\n'
+                'immediately = "off"\nonce = "off"\n')
+    good_drive = os.environ["LEANDROS_QEMU_EXTRA"]
+    os.environ["LEANDROS_QEMU_EXTRA"] = (extra0 + f" -drive if=none,id=orphdisk,driver=raw,file.driver=blkdebug,file.config={cfg},"
+                                         f"file.image.driver=file,file.image.filename={img} -device {pci}").strip()
+    boot()
+    check("resvcount bad sector: mount", "MOUNT_OK" in mount())
+    log = dmesg()
+    check("resvcount bad sector: the walk hit it", "reservations could not be counted" in log, log[-300:])
+    r = run("echo x > /mnt/op/after-bad && sync && echo y >> /mnt/op/after-bad && sync && echo W_OK", 120)
+    check("resvcount bad sector: still writable", "W_OK" in r, r.strip()[-160:])
+    check("resvcount bad sector: not stopped", not any("[F2FS]" in l and "read-only" in l for l in dmesg().splitlines()))
+    check("resvcount bad sector: umount", "UMOUNT_OK" in run("umount /mnt/op && echo UMOUNT_OK", 120))
+    driver.cmd_stop()
+    os.environ["LEANDROS_QEMU_EXTRA"] = good_drive
+    os.unlink(cfg)
+    boot()
+    base = len(dmesg().splitlines())
+    check("resvcount bad sector: mount on a good disk", "MOUNT_OK" in mount())
+    check("resvcount bad sector: counted now", any("recounted from the NAT" in l for l in dmesg().splitlines()[base:]))
+    r = run("cat /mnt/op/after-bad | wc -l; umount /mnt/op && echo UMOUNT_OK", 120)
+    check("resvcount bad sector: both lines are there", "2" in r.split() and "UMOUNT_OK" in r, r.strip()[-160:])
+    driver.cmd_stop()
+    rc, o = fsck_out(img, strict=True)
+    check("resvcount bad sector: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
     # A replay that leaves the volume over-full with reservations still restores every name.
     rsv_case("full", "SYNCED")
     boot()
