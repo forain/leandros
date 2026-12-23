@@ -2124,13 +2124,14 @@ pub fn has_key_event(dev_id: u32) -> bool {
 /// EVIOCSCLOCKID. `clk` is the open's (`EvClient::clk`): the requested id plus one, 0 for
 /// never set (monotonic, the historical default here; Linux defaults to
 /// REALTIME but every libinput client sets its clock explicitly). Only
-/// CLOCK_REALTIME needs shifting; nothing here suspends, so BOOTTIME is
-/// monotonic.
+/// CLOCK_REALTIME and CLOCK_BOOTTIME (ahead by the time asleep) need shifting.
 fn restamp(evs: &mut [input_event], clk: u32) {
-    if clk != 1 { return; } // CLOCK_REALTIME (0) + 1
-    let mono = unsafe { arch_monotonic_ns() } as i128;
-    let real = sched::realtime_ns() as i128;
-    let off_us = (real - mono) / 1_000;
+    let off_us = match clk {
+        1 => (sched::realtime_ns() as i128 - unsafe { arch_monotonic_ns() } as i128) / 1_000, // CLOCK_REALTIME (0) + 1
+        8 => sched::slept_ns() as i128 / 1_000, // CLOCK_BOOTTIME (7) + 1
+        _ => 0,
+    };
+    if off_us == 0 { return; }
     for e in evs.iter_mut() {
         let us = e.time.tv_sec as i128 * 1_000_000 + e.time.tv_usec as i128 + off_us;
         let us = if us < 0 { 0 } else { us };

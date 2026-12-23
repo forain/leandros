@@ -7,7 +7,10 @@
 //   disk_after      1 MiB written, fsynced and read back after the cycle
 //   net_after       e1000e back with link (or absent); --net HOST:PORT also connects
 //   display_after   i915 plane scanning out again (or no KMS display)
-// Usage: suspendtest [--hold MS] [--xhci-halt] [--pci|--pci-deep] [--net A.B.C.D:PORT] [--dir DIR]
+// --clocks: the hold time is counted as time asleep. CLOCK_BOOTTIME, /proc/uptime
+// and the wall clock go on by it, CLOCK_MONOTONIC and btime do not, and what waits
+// for CLOCK_BOOTTIME expires at once. Sets the wall clock back at the end.
+// Usage: suspendtest --clocks | --sysfs | [--hold MS] [--xhci-halt] [--pci|--pci-deep] [--net A.B.C.D:PORT] [--dir DIR]
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,7 +21,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -96,10 +103,73 @@ static int sysfs_mode(void) {
     return fails ? 1 : 0;
 }
 
+static double now_of(clockid_t c) { struct timespec t; clock_gettime(c, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static double now_sys(clockid_t c) { struct timespec t; syscall(SYS_clock_gettime, c, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static int near_(double a, double b, double d) { return a > b - d && a < b + d; }
+static int tfd(clockid_t c, double at, int abs) {
+    int fd = timerfd_create(c, TFD_NONBLOCK);
+    struct itimerspec i = { .it_value = { (time_t)at, (long)((at - (time_t)at) * 1e9) } };
+    return fd >= 0 && timerfd_settime(fd, abs ? TFD_TIMER_ABSTIME : 0, &i, NULL) == 0 ? fd : -1;
+}
+static int due(int fd) { struct pollfd p = { fd, POLLIN, 0 }; return fd >= 0 && poll(&p, 1, 0) == 1 && p.revents & POLLIN; }
+static long btime(void) {
+    static char b[65536]; int fd = open("/proc/stat", O_RDONLY); size_t n = 0; ssize_t r;
+    if (fd < 0) return -1;
+    while (n < sizeof b - 1 && (r = read(fd, b + n, sizeof b - 1 - n)) > 0) n += r;
+    close(fd); b[n] = 0;
+    char *p = strstr(b, "\nbtime "); return p ? atol(p + 7) : -1;
+}
+static int clocks_mode(void) {
+    // The cycle takes 3 s and a little and counts for 6: 5 s from now on is over only on CLOCK_BOOTTIME.
+    struct req r = { 16, 3000, (uint64_t)(uintptr_t)rep, sizeof rep };
+    char why[160], b[64];
+    double m0 = now_of(CLOCK_MONOTONIC), o0 = now_of(CLOCK_BOOTTIME) - m0, w0 = now_of(CLOCK_REALTIME);
+    long b0 = btime();
+    int rel = tfd(CLOCK_BOOTTIME, 5, 0), at = tfd(CLOCK_BOOTTIME, m0 + o0 + 5, 1);
+    int wall = tfd(CLOCK_REALTIME, w0 + 5, 1), mono = tfd(CLOCK_MONOTONIC, 5, 0), far = tfd(CLOCK_BOOTTIME, 60, 0);
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR1); sigprocmask(SIG_BLOCK, &s, NULL);
+    timer_t t; struct sigevent se = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1 };
+    struct itimerspec i5 = { .it_value = { 5, 0 } };
+    int tok = timer_create(CLOCK_BOOTTIME, &se, &t) == 0 && timer_settime(t, 0, &i5, NULL) == 0;
+    pid_t kid = fork();
+    if (kid == 0) { struct timespec d = { 5, 0 }; _exit(clock_nanosleep(CLOCK_BOOTTIME, 0, &d, NULL) ? 1 : 0); }
+    long rc = syscall(SYS_reboot, 0xfee1deadu, 672274793u, CMD_PM_TEST, &r);
+    snprintf(why, sizeof why, "rc=%ld", rc);
+    result("cycle", rc == 0, why);
+    struct timespec ms200 = { 0, 200000000 };
+    int sig = sigtimedwait(&s, NULL, &ms200);
+    int st = -1, kr = waitpid(kid, &st, WNOHANG);
+    int d_rel = due(rel), d_at = due(at), d_wall = due(wall), d_mono = due(mono), d_far = due(far);
+    double m = now_of(CLOCK_MONOTONIC), o = now_of(CLOCK_BOOTTIME) - m, w = now_of(CLOCK_REALTIME);
+    double os = now_sys(CLOCK_BOOTTIME) - now_sys(CLOCK_MONOTONIC);
+    struct sysinfo si; sysinfo(&si);
+    double up = rd("/proc/uptime", b, sizeof b) > 0 ? atof(b) : -1;
+    long b1 = btime();
+    if (kr == 0) { kill(kid, SIGKILL); waitpid(kid, NULL, 0); }
+    struct timespec back; clock_gettime(CLOCK_REALTIME, &back); back.tv_sec -= 3; clock_settime(CLOCK_REALTIME, &back);
+    snprintf(why, sizeof why, "%.2f s, system call %.2f s ahead", o - o0, os - o0);
+    result("boottime_counts", near_(o - o0, 3, 0.1) && near_(os - o0, 3, 0.1), why);
+    snprintf(why, sizeof why, "%.2f s", m - m0);
+    result("monotonic_does_not", m - m0 >= 3 && m - m0 < 5, why);
+    result("realtime_counts", near_(w - w0, m - m0 + 3, 0.1), "");
+    snprintf(why, sizeof why, "uptime %.2f sysinfo %ld boottime %.2f", up, (long)si.uptime, m + o);
+    result("uptime", near_(up, m + o, 0.5) && near_(si.uptime, m + o, 1.5), why);
+    snprintf(why, sizeof why, "%ld then %ld", b0, b1);
+    result("btime", b0 > 0 && labs(b1 - b0) <= 1, why);
+    result("timerfd_boottime", d_rel && d_at && !d_far, "");
+    result("timerfd_realtime", d_wall, "");
+    result("timerfd_monotonic", !d_mono, "");
+    result("timer_boottime", tok && sig == SIGUSR1, "");
+    result("sleep_boottime", kr == kid && st == 0, "");
+    printf("suspendtest --clocks: %s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     struct req r = { 0, 300, (uint64_t)(uintptr_t)rep, sizeof rep };
     const char *net = NULL, *dir = "/root";
     if (argc > 1 && !strcmp(argv[1], "--sysfs")) return sysfs_mode();
+    if (argc > 1 && !strcmp(argv[1], "--clocks")) return clocks_mode();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hold") && i + 1 < argc) r.hold_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--xhci-halt")) r.flags |= 1;

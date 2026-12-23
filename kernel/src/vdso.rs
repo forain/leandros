@@ -19,11 +19,12 @@
 //! 40  u64 resolution, ns
 //! 48  u64 epoch of CLOCK_MONOTONIC_RAW
 //! 56  u64 mult of CLOCK_MONOTONIC_RAW (same shift)
+//! 64  u64 time asleep (CLOCK_BOOTTIME - CLOCK_MONOTONIC), ns
 //! ```
 //!
 //! adjtimex changes epoch and mult, never the code: the clocks it steers cost
-//! what they cost without it. MONOTONIC, BOOTTIME and the COARSE clocks are the
-//! one monotonic reading (as in the syscall); REALTIME adds the offset. The CPU-time
+//! what they cost without it. MONOTONIC and MONOTONIC_COARSE are the one
+//! monotonic reading (as in the syscall); BOOTTIME adds the time asleep, REALTIME the offset. The CPU-time
 //! clocks and anything unknown go to the real syscall, as does every call when
 //! the fast path is off: `vdso.tsc=0` on the command line, or (x86) a TSC that
 //! is neither architecturally invariant nor aligned through the KVM pvclock
@@ -70,6 +71,9 @@ vdso_sym_cgt:
     push rax
     call vdso_ns
     add rsp, 8
+    cmp edi, 7
+    jne 7f
+    add rax, [r8 + 64]
 7:  mov rcx, rax
     shr rax, 9
     movabs rdx, 0x44B82FA09B5A53
@@ -295,6 +299,10 @@ vdso_sym_cgt:
     and x9, x2, #1
     neg x9, x9
     VDSO_NS
+    cmp w0, #7
+    b.ne 7f
+    ldr x2, [x8, #64]
+    add x16, x16, x2
 7:  VDSO_SPLIT
     stp x17, x16, [x1]
     mov x0, #0
@@ -544,6 +552,8 @@ fn publish_with(change: &mut dyn FnMut()) {
         }
         (v.add(32) as *mut i64).write_volatile(sched::realtime_offset_ns());
         (v.add(40) as *mut u64).write_volatile(crate::syscall::clock_resolution_ns());
+        // Time asleep, for BOOTTIME. It only changes while no user code runs.
+        (v.add(64) as *mut u64).write_volatile(sched::slept_ns());
         core::sync::atomic::fence(Ordering::SeqCst);
         seq.store(s.wrapping_add(2), Ordering::Release);
     }
