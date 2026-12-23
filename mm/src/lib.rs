@@ -7,6 +7,7 @@
 //!   - Slab/slub-style object allocator
 
 #![no_std]
+#![feature(allocator_api)] // Arc::try_new
 
 pub mod atomic_pool;
 pub mod lockprof;

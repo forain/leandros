@@ -1,0 +1,12 @@
+[package]
+name = "sysvtest"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "sysvtest"
+path = "src/main.rs"
+
+[dependencies]
+# Linked against static musl (userland/muslrt) like polltest (musl crt1 -> main, fork).

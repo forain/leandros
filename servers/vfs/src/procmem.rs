@@ -104,7 +104,7 @@ fn vma_name(v: &VmaStat, name: &mut Vec<u8>) -> Result<usize, i32> {
 
 fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
     let n = vma_name(v, name)?;
-    // The fixed part is made in one go: three numbers of at most 16 digits and 15 characters between them.
+    // The fixed part is made in one go: three numbers of at most 16 digits, one of 10 and 14 characters between them.
     let (mut l, mut k) = ([b' '; 80], 0usize);
     let hex = |l: &mut [u8; 80], k: &mut usize, x: usize| {
         let d = (16 - x.leading_zeros() as usize / 4).max(8);
@@ -120,9 +120,16 @@ fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
     l[k + 4] = if v.shared { b's' } else { b'p' };
     k += 6;
     hex(&mut l, &mut k, if v.file_backed || v.vmo != 0 { v.file_off as usize } else { 0 });
-    l[k..k + 8].copy_from_slice(b" 00:00 0");
-    k += 8;
-    let label: &[u8] = if n > 0 { &name[..n] } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" } else { b"" };
+    l[k..k + 7].copy_from_slice(b" 00:00 ");
+    k += 7;
+    // A System V segment: its identifier as the inode, its key as the name.
+    let mut seg = *b"/SYSV00000000 (deleted)";
+    let mut ino = v.sysv.map_or(0, |(_, id)| id.max(0) as u32);
+    let mut div = 1;
+    while ino / div >= 10 { div *= 10; }
+    while div != 0 { l[k] = b'0' + (ino / div) as u8; k += 1; ino %= div; div /= 10; }
+    if let Some((key, _)) = v.sysv { for i in 0..8 { seg[5 + i] = b"0123456789abcdef"[(key as u32 >> (28 - 4 * i) & 15) as usize]; } }
+    let label: &[u8] = if n > 0 { &name[..n] } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" } else if v.sysv.is_some() { &seg } else { b"" };
     if label.is_empty() {
         l[k] = b'\n';
         w.s(&l[..k + 1]);

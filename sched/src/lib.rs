@@ -2437,6 +2437,9 @@ pub fn current_tgid() -> Pid {
     tgid_of(current_pid())
 }
 
+/// The thread group this CPU runs, without a lock; 0 in the scheduler's own context.
+pub fn cached_tgid() -> Pid { CURRENT_TGID[unsafe { cpu_id() }].load(Ordering::Relaxed) }
+
 pub fn ticks() -> u64 {
     TIMER_TICKS.load(Ordering::Relaxed)
 }

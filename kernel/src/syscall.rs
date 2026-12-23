@@ -41,6 +41,8 @@ use vfs_server as vfs;
 /// Sync-file / dma-buf fence ioctls (fd-minting, so answered here like PRIME).
 #[path = "syncfile_ioctl.rs"]
 mod syncfile_ioctl;
+#[path = "sysvipc.rs"]
+pub(crate) mod sysvipc;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(feature = "drv-kvm")]
@@ -579,9 +581,10 @@ fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
     [own, real]
 }
 
-/// Wire the mm crate's file-backed-VMA hooks to the registry above.
+/// Wire the mm crate's file-backed-VMA and shared memory hooks to the registry above and to System V IPC.
 /// Called once from kernel init, before userspace starts.
 pub fn init_exec_file_backing() {
+    sysvipc::init();
     mm::vmm::set_file_backing_hooks(exec_file_read, exec_file_retain, exec_file_release);
     mm::vmm::set_device_vma_hooks(drivers::drm_device_interface::hostvis_vma_retain,
                                   drivers::drm_device_interface::hostvis_vma_release);
@@ -987,6 +990,7 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 22;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 19;
+    pub const SHMGET: usize = 194; pub const SHMCTL: usize = 195; pub const SHMAT: usize = 196; pub const SHMDT: usize = 197;
     pub const MQ_OPEN: usize = 180; pub const MQ_UNLINK: usize = 181; pub const MQ_TIMEDSEND: usize = 182;
     pub const MQ_TIMEDRECEIVE: usize = 183; pub const MQ_NOTIFY: usize = 184; pub const MQ_GETSETATTR: usize = 185;
     pub const SIGNALFD4:      usize = 74;
@@ -1284,6 +1288,7 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 281;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 290;
+    pub const SHMGET: usize = 29; pub const SHMAT: usize = 30; pub const SHMCTL: usize = 31; pub const SHMDT: usize = 67;
     pub const MQ_OPEN: usize = 240; pub const MQ_UNLINK: usize = 241; pub const MQ_TIMEDSEND: usize = 242;
     pub const MQ_TIMEDRECEIVE: usize = 243; pub const MQ_NOTIFY: usize = 244; pub const MQ_GETSETATTR: usize = 245;
     pub const SIGNALFD4:      usize = 289;
@@ -2761,6 +2766,10 @@ fn dispatch_inner(
         MQ_TIMEDRECEIVE => sys_mq_timedreceive(a0, a1, a2, a3, a4),
         MQ_NOTIFY      => sys_mq_notify(a0, a1),
         MQ_GETSETATTR  => sys_mq_getsetattr(a0, a1, a2),
+        SHMGET         => sysvipc::shmget(a0, a1, a2),
+        SHMAT          => sysvipc::shmat(a0, a1, a2),
+        SHMDT          => sysvipc::shmdt(a0),
+        SHMCTL         => sysvipc::shmctl(a0, a1, a2),
         SIGNALFD4      => sys_signalfd4(a0, a1, a2, a3),
 
         // ── Scheduling policy/affinity ────────────────────────────────────────

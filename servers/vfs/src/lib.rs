@@ -64,6 +64,7 @@ pub mod devtmpfs;
 pub mod ofd;
 pub mod inotify;
 pub mod mqueue;
+pub mod sysvipc;
 
 /// Alias mounts (proc/devtmpfs/sysfs/bind) — how a chroot gets its /proc.
 pub mod alias;
@@ -3192,7 +3193,7 @@ fn proc_synth_owned(path: &[u8]) -> bool {
 /// `<tgid>/task/<tid>` link text).
 fn proc_open_on_synth(path: &[u8], _flags: u32) -> bool { proc_synth_owned(path) }
 
-/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
+/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, `/sysvipc/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
 /// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
 /// Whether `/proc/<pid>`, `task` and `task/<tid>` are claimed by the synth tree. ON by default; `procfs.piddirs=0` on the kernel
@@ -3207,6 +3208,9 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
+    if let Some(f) = r.strip_prefix(b"sysvipc") {
+        return f.is_empty() || f.strip_prefix(b"/").map_or(false, |f| sysvipc::PROC_FILES.iter().any(|p| p.as_bytes() == f));
+    }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
     if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
     match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || (pid_dirs_on_synth() && proc_moved_dir(f, None)), None => false }
@@ -3586,7 +3590,7 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize) }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
@@ -3600,6 +3604,7 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
     }
+    if let Some(k) = path.strip_prefix(b"/proc/sys/kernel/").and_then(sysvipc::ctl::find) { return Some(SysK::Ipc(k)); }
     if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
     if let Some(k) = inotify_sysctl(path) { return Some(SysK::Inot(k)); }
     path.strip_prefix(b"/proc/sys/net/").and_then(sched::ns::netctl_find).map(SysK::Net)
@@ -3612,6 +3617,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
+    for f in sysvipc::ctl::FILES { v.push(alloc::format!("sys/kernel/{}", f)); }
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
@@ -3642,6 +3648,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::Ipc(k) => sysvipc::ctl::show(pid, k, out),
         SysK::FailNth => {
             for (i, v) in mm::failinj::status().iter().enumerate() {
                 if i != 0 { out.push(b' '); }
@@ -3679,6 +3686,7 @@ fn sysk_may_write(k: &SysK, pid: u32) -> bool {
     match k {
         SysK::Net(_) => { let ns = sched::ns::netns_of(pid); sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) }
         SysK::NsLim(_) => nslimit_may_write(pid),
+        SysK::Ipc(_) => sysvipc::ctl::may_write(pid),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
     }
 }
@@ -3739,6 +3747,7 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             let tg = sched::tgid_of(pid) as u32;
             mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count)
         }
+        SysK::Ipc(k) => sysvipc::ctl::store(pid, k, &data[..count.min(127)]).map(|_| count),
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
         }

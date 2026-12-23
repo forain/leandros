@@ -37,7 +37,7 @@ const VERSION: &[u8] = b"Linux version 6.0.0-leandros (Leandros Project) (gcc 13
 fn claim(rem: &[u8]) -> bool { vfs_server::proc_claim(rem) }
 
 /// Top-level names the synth root lists from its own tree (the provider skips them).
-fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"sys" || NAMES.iter().any(|x| *x == n) }
+fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"sys" || n == b"sysvipc" || NAMES.iter().any(|x| *x == n) }
 
 /// `/proc/<pid>/{status,stat,statm,comm}`: the files of a process directory that live on the synth tree; the rest of the
 /// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid as the reader's pid namespace
@@ -303,6 +303,11 @@ fn caller_pid_cx() -> fscore::types::Cx { fscore::types::Cx { pid: sched::curren
 fn build(fs: &Synth) {
     let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sys"));
     build_sys(fs);
+    let _ = fs.add_ino(fscore::synth::ROOT, b"sysvipc", Spec::dir(0o555), vfs_server::proc_path_ino(b"/proc/sysvipc"));
+    for &name in vfs_server::sysvipc::PROC_FILES {
+        let spec = Spec::pages(Arc::new(move |o: &mut Text, cx: &fscore::types::Cx, _tok: u64| vfs_server::sysvipc::proc_show(name, cx.pid, o).map_err(|e| errno(e as i32))));
+        let _ = fs.add_path(&alloc::format!("sysvipc/{}", name), spec);
+    }
     let _ = fs.set_provider(fscore::synth::ROOT, Arc::new(RootProv));
     for (name, thread) in [("self", false), ("thread-self", true)] {
         let f: fscore::synth::LinkFnCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_self_link_text(thread, cx.pid, o); });

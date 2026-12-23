@@ -1,0 +1,87 @@
+//! The limits of an IPC namespace: `/proc/sys/kernel/{shmmax,shmall,shmmni}`. A new namespace starts with the defaults, not
+//! with its creator's values.
+
+use super::*;
+
+const SHMMAX: u64 = u64::MAX - (1 << 24);
+const SHMMNI: u32 = 4096;
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Largest segment in bytes, all segments of the namespace in pages, number of segments.
+    pub shmmax: u64, pub shmall: u64, pub shmmni: u32,
+}
+
+impl Limits {
+    fn new() -> Limits {
+        // Linux has no real default for `shmall` and leaves the bound to memory cgroups and swap. There is neither here, and a
+        // segment outlives its creator, so half of the memory is the default, as for a tmpfs.
+        Limits { shmmax: SHMMAX, shmall: (mm::buddy::total_pages() / 2) as u64, shmmni: SHMMNI }
+    }
+}
+
+static LIMITS: Mutex<PerNs<Limits>> = Mutex::new(PerNs::new());
+
+pub fn limits(ns: NsId) -> Limits { LIMITS.lock().find(ns).copied().unwrap_or_else(Limits::new) }
+pub(super) fn take_ns(ns: NsId) -> Option<Limits> { LIMITS.lock().remove(ns) }
+
+pub const FILES: &[&str] = &["shmmax", "shmall", "shmmni"];
+
+/// Index in [`FILES`] of `/proc/sys/kernel/<name>`.
+pub fn find(name: &[u8]) -> Option<usize> { FILES.iter().position(|f| f.as_bytes() == name) }
+
+pub fn show(pid: u32, file: usize, out: &mut Vec<u8>) {
+    let ns = sched::ns::ipcns_of(pid);
+    settle(ns);
+    let l = limits(ns);
+    let v = match FILES[file] {
+        "shmmax" => l.shmmax,
+        "shmall" => l.shmall,
+        _ => l.shmmni as u64,
+    };
+    put(out, v);
+    out.push(b'\n');
+}
+
+fn put(out: &mut Vec<u8>, mut v: u64) {
+    let (mut d, mut i) = ([0u8; 20], 20);
+    loop { i -= 1; d[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    out.extend_from_slice(&d[i..]);
+}
+
+pub fn may_write(pid: u32) -> bool {
+    sched::caps::pid_capable_in(pid, sched::ns::owner_userns(3, sched::ns::ipcns_of(pid)), CAP_SYS_ADMIN)
+}
+
+fn number(t: &[u8], max: u64) -> Result<u64, i32> {
+    if t.is_empty() { return Err(-22); }
+    let mut v = 0u64;
+    for &c in t {
+        if !c.is_ascii_digit() { return Err(-22); }
+        v = v.checked_mul(10).and_then(|v| v.checked_add((c - b'0') as u64)).ok_or(-22)?;
+    }
+    if v > max { Err(-22) } else { Ok(v) }
+}
+
+pub fn store(pid: u32, file: usize, data: &[u8]) -> Result<(), i32> {
+    let ns = sched::ns::ipcns_of(pid);
+    settle(ns);
+    let mut it = data.split(|c| c.is_ascii_whitespace()).filter(|t| !t.is_empty());
+    let mut l = limits(ns);
+    let first = it.next().ok_or(-22)?;
+    match FILES[file] {
+        "shmmax" => l.shmmax = number(first, u64::MAX)?,
+        "shmall" => l.shmall = number(first, u64::MAX)?,
+        _ => l.shmmni = number(first, IPCMNI as u64)? as u32,
+    }
+    if it.next().is_some() { return Err(-22); }
+    let mut g = LIMITS.lock();
+    let now = g.make(ns, Limits::new).map_err(|e| e as i32)?;
+    // Only the file's own value: another one may have been written meanwhile.
+    match FILES[file] {
+        "shmmax" => now.shmmax = l.shmmax,
+        "shmall" => now.shmall = l.shmall,
+        _ => now.shmmni = l.shmmni,
+    }
+    Ok(())
+}

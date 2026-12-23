@@ -282,6 +282,7 @@ pub const RLIMIT_CORE: usize = 4;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 /// `/proc/sys/fs/nr_open`: the ceiling RLIMIT_NOFILE's hard limit may be
