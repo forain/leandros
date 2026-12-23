@@ -1179,7 +1179,10 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
     pub hidden_flags: Option<u8>,
     /// The mount namespace `mnt_id` belongs to when it is not the caller's own
     /// (open of /proc/<pid>/root of a task in another namespace).
-    pub ns: Option<u16> }
+    pub ns: Option<u16>,
+    /// The mount of the descriptor or program that a /proc link on the way named: its flags apply too, and the new
+    /// descriptor belongs to it.
+    pub via: Option<crate::MntRec> }
 
 /// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
 #[repr(align(128))]
@@ -1191,9 +1194,18 @@ pub fn callctx_set(pid: u32, c: CallCtx) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     let mut g = sh.m.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
-    if v.len() >= 2 { v.remove(0); }
+    if v.len() >= 4 { v.remove(0); } // two paths of a call, and what they are being resolved to
     v.push(c);
     sh.n.store(g.len(), Ordering::Release);
+}
+
+/// Give the context of `ptr` (a new one if there is none) the mount `m` of the link that led to the path.
+pub fn callctx_via(pid: u32, ptr: usize, m: crate::MntRec) {
+    {
+        let mut g = CALLCTX[pid as usize % CC_SHARDS].m.lock();
+        if let Some(c) = g.get_mut(&pid).and_then(|v| v.iter_mut().find(|c| c.ptr == ptr)) { c.via = Some(m); return; }
+    }
+    callctx_set(pid, CallCtx { ptr, ns_path: Vec::new(), mnt_id: 0, hidden_flags: Some(0), ns: None, via: Some(m) });
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
@@ -1278,7 +1290,7 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
         && linkscan(b"/.mnttest-ls/x", b"/", true).map(|r| r.0 == 1).unwrap_or(false)));
     LINKSCANNERS.lock().retain(|e| !e.0.starts_with(b"/.mnttest-ls"));
     // callctx keyed by pid
-    callctx_set(7777, CallCtx { ptr: 5, ns_path: b"/x".to_vec(), mnt_id: 9, hidden_flags: None, ns: None });
+    callctx_set(7777, CallCtx { ptr: 5, ns_path: b"/x".to_vec(), mnt_id: 9, hidden_flags: None, ns: None, via: None });
     let g = callctx_get(7777, 5).map(|c| c.mnt_id == 9).unwrap_or(false) && callctx_get(7778, 5).is_none();
     callctx_clear(7777, 5);
     out.push(("callctx", g && callctx_get(7777, 5).is_none()));
@@ -1441,6 +1453,11 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
     for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.flags & ENFORCED); } }
     for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & ENFORCED); } }
     MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2)
+}
+
+/// What the alias mount with identity `id` shows (its backing path).
+pub fn source_by_id(id: u32) -> Option<Vec<u8>> {
+    ALIASES.lock().iter().find(|a| a.gen == id).map(|a| a.source.to_vec())
 }
 
 /// May a set-ID program run from the ns-0 mount with identity `id` (an alias mount made to honour them, or a self bind)?

@@ -2006,6 +2006,15 @@ pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
     }
 }
 
+/// [`fd_ref`], and the mount the file was opened through, from the same lookup.
+pub fn fd_ref_mnt(pid: u32, fd: usize) -> (FileRef, Option<MntRec>) {
+    let mut tbls = TblSlot::new();
+    match find_tbl(sched::tgid_of(pid), &mut tbls) {
+        Some(t) if t.fds.used(fd) => { let m = ofd::mnt_rec(t.fds[fd].ofd); (FileRef::new(t.fds[fd], t.multi), m) }
+        _ => (FileRef::none(), None),
+    }
+}
+
 /// After an EBADF: did the call without a reference to `r` only miss because the number `fd` names another description now
 /// (a dup2 while it waited)? Then the descriptor was never closed for the program: a call that has moved nothing yet
 /// starts again. It has no reference to a pipe or device on purpose: that would keep a waiting task from being stopped.
@@ -2738,28 +2747,51 @@ fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result
 /// credentials are checked.
 /// The mount tag a successful reopen hands to the new descriptor: (mount ns, mount id, mount flags).
 /// Carried per request through `handle_open_m`'s out-parameter; `dispatch_inner` applies it once the fd is installed.
-type ReopenMnt = Option<(u16, u32, u8)>;
+type ReopenMnt = Option<MntRec>;
+
+/// The mount an open file belongs to: (mount namespace, or u16::MAX for a mount of namespace 0 and for one without a
+/// table; mount id; its flags at the open).
+pub type MntRec = (u16, u32, u8);
+
+/// The flags of that mount now; those at the open when it is gone.
+pub fn mnt_rec_flags((ns, id, old): MntRec) -> u8 {
+    if ns == u16::MAX { alias::flags_by_id(id) } else { mnt::flags_opt(ns, id) }.unwrap_or(old)
+}
+
+/// The record of a file that is on no mount the caller can see: only nosuid follows from it.
+pub const MNT_GONE: MntRec = (u16::MAX, u32::MAX, 0);
+
+/// Is the mount `m` one of the calling task's mount namespace, and still there? If not no set-ID program runs from it (Linux
+/// `mnt_may_suid`).
+pub fn mnt_rec_own(m: MntRec) -> bool {
+    let cur = sched::current_mntns();
+    if m.0 == u16::MAX { cur == 0 && alias::suid_by_id(m.1) } else { m.0 == cur && mnt::flags_opt(m.0, m.1).is_some() }
+}
+
+/// What is left of the mount `m` a path began on once the path is on another mount (one further down, or behind a symlink).
+/// That one's flags count then; a path that began outside the caller's mount namespace stays nosuid.
+pub fn mnt_rec_left(m: MntRec) -> Option<MntRec> { if mnt_rec_own(m) { None } else { Some(MNT_GONE) } }
 
 fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
     *rm = None;
-    let r = reopen_fd_kind_of_inner(pid, target, fd, flags);
+    // One lookup for the file and its mount: the number may name another file by the time the open is done.
+    let (file, rec) = fd_ref_mnt(target, fd);
+    let Some(kind) = file.kind() else { return Err(-2) };
+    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, rec.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_RDONLY != 0));
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
-        if let (Some((ns, mid)), Some(mfl)) = (fd_mnt(target, fd), fd_mnt_flags(target, fd)) {
-            *rm = Some((ns, mid, mfl));
-        }
+        *rm = rec;
     }
     r
 }
 
-fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Result<VnodeKind, i32> {
-    let kind = match vfs_get_node_kind(target, fd) { Some(k) => k, None => return Err(-2) };
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, ro: bool) -> Result<VnodeKind, i32> {
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
     // namespace remount) is EROFS, as for a path open through that mount.
     if matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. })
-        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && fd_mnt_ro(target, fd) { return Err(-30); }
+        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && ro { return Err(-30); }
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             // The target may have closed `fd` since we looked (slot reuse): never truncate another file.
@@ -6160,13 +6192,20 @@ fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
 /// anchored at the namespace root). Returns the resolved namespace path, its
 /// backing path and the final mount id; `None` when the namespace has no
 /// tree. Namespace-0 tasks never come here.
-pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor: &[u8])
-    -> Result<Option<(Vec<u8>, Vec<u8>, u32)>, i32>
+///
+/// `ns` may be another namespace than the caller's (a path below one of its directories). As on Linux an absolute link
+/// leads to the caller's own root from there, so the namespace the path ends in is returned too, first; `None` also when
+/// that is namespace 0.
+pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
+    -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
-    // `floor` is the caller's chroot prefix in namespace space ("/" or "" when
-    // not chrooted): an absolute link body re-anchors there and `..` never
+    let own = sched::current_mntns();
+    let jail = sched::current_root_arc();
+    // `floor` is the caller's chroot prefix in namespace space (empty when
+    // not chrooted, and in a foreign tree): an absolute link body re-anchors there and `..` never
     // climbs above it (Linux path_walk root semantics).
-    let floor: &[u8] = if floor.len() <= 1 { &[] } else { floor.strip_suffix(b"/").unwrap_or(floor) };
+    let root: &[u8] = match jail.as_deref() { Some(r) if r.len() > 1 => r.strip_suffix(b"/").unwrap_or(r), _ => &[] };
+    let mut floor: &[u8] = if ns == own { root } else { &[] };
     let mut todo: Vec<Vec<u8>> = ns_path.split(|&c| c == b'/').filter(|c| !c.is_empty())
         .map(|c| c.to_vec()).collect();
     todo.reverse();
@@ -6192,14 +6231,21 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
-            if t.first() == Some(&b'/') { cur.clear(); cur.extend_from_slice(floor); }
+            if t.first() == Some(&b'/') {
+                if ns != own {
+                    if own == 0 { return Ok(None); }
+                    (ns, floor) = (own, root);
+                }
+                cur.clear();
+                cur.extend_from_slice(floor);
+            }
             for comp in t.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() { todo.push(comp.to_vec()); }
         }
     }
     if cur.is_empty() { cur.push(b'/'); }
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
     bindpin_verify(ns, x.mnt_id)?;
-    Ok(Some((cur, x.backing, x.mnt_id)))
+    Ok(Some((ns, cur, x.backing, x.mnt_id)))
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -6283,6 +6329,12 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
     Ok(())
 }
 
+/// The read-only and nodev flags of the mount `via` of the /proc link that led to `path`, for the call `msg`.
+fn via_check(msg: &Message, path: &[u8], via: Option<MntRec>) -> Result<(), i32> {
+    let fl = via.map_or(0, mnt_rec_flags);
+    if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, fl) } else { Ok(()) }
+}
+
 fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>, mid_out: &mut Option<u32>)
     -> Result<(), i32>
 {
@@ -6299,40 +6351,53 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // was opened on still apply (Linux: the fd keeps its vfsmount).
             if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, hf)?; }
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
-            if hf != 0 { return Ok(()); }
+            if hf != 0 { return via_check(msg, path, cx.via); }
         } else {
-        let ns = sched::current_mntns();
-        if ns != 0 { sched::set_strict_links(true); }
-        let jail = sched::current_root_arc();
-        let floor: &[u8] = jail.as_deref().unwrap_or(b"/");
-        let rr = ns_resolve_links(ns, &cx.ns_path, follow, floor);
-        if let Some((nsp, backing, mid)) = rr? {
+        // The tree the path is in: that of another namespace below one of its directories.
+        let foreign = cx.ns.filter(|&n| n != sched::current_mntns());
+        let ns = foreign.unwrap_or_else(sched::current_mntns);
+        if sched::current_mntns() != 0 { sched::set_strict_links(true); }
+        let rr = ns_resolve_links(ns, &cx.ns_path, follow);
+        if let Some((end, nsp, backing, mid)) = rr? {
+            sched::set_strict_links(true);
             *mid_out = Some(mid);
             // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
             // backing source must never be modified through the mount point.
-            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(ns, &nsp) {
+            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(end, &nsp) {
                 return Err(-16);
             }
-            let fl = mnt::flags_of(ns, mid);
+            let fl = mnt::flags_of(end, mid);
             if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &backing, fl)?; }
-            if nsp != cx.ns_path {
+            // The mount a /proc link led to counts until a symlink leaves it.
+            let via = cx.via.and_then(|m| if end == ns && mid == cx.mnt_id { Some(m) } else { mnt_rec_left(m) });
+            via_check(msg, &backing, via)?;
+            if nsp != cx.ns_path || end != ns {
                 *buf = backing;
                 buf.push(0);
                 let nptr = buf.as_ptr() as usize;
-                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None });
+                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns), via });
                 msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(nptr as u64).to_le_bytes());
                 return Ok(());
             }
         }
         }
     }
-    if !is_tmp_path(path) { return Ok(()); }
+    // (In a namespace's tree it was checked above.)
+    let via = mnt::callctx_get(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
+    if !is_tmp_path(path) { return via_check(msg, path, via); }
 
     let resolved = tmp_resolve_links(path, follow)?;
+    // A symlink may have led out of the mount.
+    let via = via.and_then(|m| match alias::source_by_id(m.1).filter(|_| m.0 == u16::MAX) {
+        Some(s) if !alias::under(&resolved, &s) => mnt_rec_left(m),
+        _ => Some(m),
+    });
+    via_check(msg, &resolved, via)?;
     if resolved[..] == raw[..rlen] { return Ok(()); }
 
     *buf = resolved;
     buf.push(0); // handlers scan for the NUL
+    if let Some(v) = via { mnt::callctx_via(pid, buf.as_ptr() as usize, v); }
     msg.data[idx * 8..idx * 8 + 8]
         .copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
     Ok(())
@@ -6805,12 +6870,17 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
-                    match cx.hidden_flags {
+                    if let Some(m) = cx.via {
+                        // On no mount of its own: with the flags of the one the path ended on.
+                        let end = if m != MNT_GONE { 0 } else {
+                            cx.hidden_flags.unwrap_or_else(|| mnt::flags_of(cx.ns.unwrap_or_else(sched::current_mntns), cx.mnt_id)) };
+                        fd_note_mnt(owner, fd as usize, m.0, m.1, mnt_rec_flags(m) | end);
+                    } else { match cx.hidden_flags {
                         // Inherit the originating mount's flags (ns MAX: no live table).
                         Some(hf) => fd_note_mnt(owner, fd as usize, u16::MAX, cx.mnt_id.max(1), hf),
                         None => { let n = cx.ns.unwrap_or_else(sched::current_mntns);
                                   fd_note_mnt(owner, fd as usize, n, cx.mnt_id, mnt::flags_of(n, cx.mnt_id)) }
-                    }
+                    } }
                 }
             }
             // A reopen through /proc/<pid>/fd/N keeps the mount of the descriptor it reopened.
@@ -6836,7 +6906,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                           arg(msg,1) as i64, arg(msg,2) as u32, h),
         VFS_PIPE         => handle_pipe(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
                                         arg(msg,2) as u32),
-        VFS_FSTAT        => handle_fstat(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
+        VFS_FSTAT        => handle_fstat(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, h),
         VFS_DUP2         => handle_dup2(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
                                         arg(msg,2) as u32 & O_CLOEXEC != 0),
         VFS_FCNTL        => handle_fcntl(caller_pid, arg(msg,0) as usize,
@@ -6858,7 +6928,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_RENAME       => handle_rename(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
                                           arg(msg,2) as usize),
         VFS_FD_PATH      => handle_fd_path(caller_pid, arg(msg,0) as usize,
-                                            arg(msg,1) as usize, arg(msg,2) as usize, None),
+                                            arg(msg,1) as usize, arg(msg,2) as usize, h),
         VFS_EVENTFD          => handle_eventfd(caller_pid, arg(msg,0) as u64, arg(msg,1) as u32),
         VFS_SIGNALFD_CREATE  => handle_signalfd_create(caller_pid, arg(msg,0) as usize, arg(msg,1) as u64, arg(msg,2) as u32),
         VFS_INOTIFY_CREATE   => handle_inotify_create(caller_pid, arg(msg,0) as u32),
@@ -8762,13 +8832,67 @@ fn gen_sysstat() -> Option<VnodeKind> {
     proc_snapshot_text(b"/tmp/.sysstat", &s)
 }
 
+/// Selftest rows: a call that holds a file (`fd_ref`, `handle_held`) gets the path and the stat of that file when its number
+/// names another one by then. The number is reused between the two steps here, so nothing depends on timing.
+fn held_selftest() -> Vec<(&'static str, bool)> {
+    let key = sched::fdkey::alloc_key();
+    let msg = |tag: u64, a: [u64; 3]| {
+        let mut m = Message::empty();
+        m.tag = tag;
+        for (i, v) in a.iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
+        m
+    };
+    let open = |p: &[u8]| reply_val(&handle_open_m(key, p.as_ptr() as usize, O_DIRECTORY, 0, &mut None));
+    let (a, b) = (open(b"/bin\0"), open(b"/\0"));
+    let ask = |fd: i64, r: &FileRef| {
+        let (mut p, mut st) = (alloc::vec![0u8; 256], [0u8; STAT_SIZE]);
+        let send = |m: Message| reply_val(&if r.is_none() { handle_as(&m, key) } else { handle_held(&m, key, r) });
+        let n = send(msg(VFS_FD_PATH, [fd as u64, p.as_mut_ptr() as u64, 256]));
+        let e = send(msg(VFS_FSTAT, [fd as u64, st.as_mut_ptr() as u64, 0]));
+        p.truncate(n.max(0) as usize);
+        (n, p, e, read_stat_id(st.as_ptr() as usize))
+    };
+    let mut out = Vec::new();
+    if a >= 0 && b >= 0 {
+        let (ia, ib) = (ask(a, &FileRef::none()), ask(b, &FileRef::none()));
+        out.push(("held_stage", ia.0 > 0 && ib.0 > 0 && ia.2 == 0 && ib.2 == 0 && ia.1 != ib.1 && ia.3 != ib.3));
+        // One user of the table: no reference, and never the other file.
+        let (r, _) = fd_ref_mnt(key, a as usize);
+        let free = dup_of(key, a);
+        let _ = handle_as(&msg(VFS_DUP2, [b as u64, a as u64, 0]), key);
+        let x = ask(a, &r);
+        out.push(("held_single_no_other_file", x.0 == -9 && x.2 == -9 && ask(a, &FileRef::none()).1 == ib.1));
+        drop(r);
+        let _ = handle_as(&msg(VFS_DUP2, [free as u64, a as u64, 0]), key);
+        // Several: the file that was held, also when the number is closed.
+        { let mut tbls = TblSlot::new(); if let Some(t) = find_tbl(key, &mut tbls) { t.multi = true; } }
+        let (r, _) = fd_ref_mnt(key, a as usize);
+        let _ = handle_as(&msg(VFS_DUP2, [b as u64, a as u64, 0]), key);
+        let x = ask(a, &r);
+        let other = ask(a, &FileRef::none());
+        out.push(("held_path_number_reused", r.is_held() && other.1 == ib.1 && x.1 == ia.1));
+        out.push(("held_stat_number_reused", r.is_held() && other.3 == ib.3 && x.2 == 0 && x.3 == ia.3));
+        let _ = handle_close(key, a as usize);
+        let x = ask(a, &r);
+        out.push(("held_number_closed", x.1 == ia.1 && x.2 == 0 && x.3 == ia.3));
+        drop(r);
+    } else { out.push(("held_stage", false)); }
+    let _ = handle_close_all(key);
+    out
+}
+/// A second number for `fd` of table `key`.
+fn dup_of(key: u32, fd: i64) -> i64 {
+    const F_DUPFD: usize = 0;
+    reply_val(&handle_fcntl(key, fd as usize, F_DUPFD, 0))
+}
+
 /// `/proc/mntselftest`: `case: PASS|FAIL` rows from the mount-tree selftest
 /// (walk/reverse/copy/registry on a synthetic tree), plus the live counters
 /// `mnt_ns_live=`, `sb_count=`.
 fn gen_mntselftest() -> Option<VnodeKind> {
     use core::fmt::Write;
     let mut s = alloc::string::String::new();
-    for (name, ok) in mnt::selftest() { let _ = writeln!(s, "{}: {}", name, if ok { "PASS" } else { "FAIL" }); }
+    for (name, ok) in mnt::selftest().into_iter().chain(held_selftest()) { let _ = writeln!(s, "{}: {}", name, if ok { "PASS" } else { "FAIL" }); }
     // mntiso-strict (D1): inside a mount namespace a tmpfs walk that meets a link in
     // a ns-resolved call must fail closed. The fixture link `/tmp/mntiso-strict-l`
     // (-> /tmp) is created by mnttest; absent fixture or ns 0 = no row.
@@ -18284,6 +18408,9 @@ const LVL_SELF_THREAD: u8 = 0xF2;
 /// (`readlinkat(fd, "")`, fstat's st_size): the same target readlink gives.
 pub fn self_link_text(pid: u32, fd: usize, out: &mut [u8; 48]) -> Option<usize> {
     let Some(VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. }) = vfs_get_node_kind(pid, fd) else { return None };
+    self_link_text_of(level, out)
+}
+fn self_link_text_of(level: u8, out: &mut [u8; 48]) -> Option<usize> {
     let mut tb = [0u8; 64];
     let n = proc_self_target(if level == LVL_SELF_THREAD { b"/proc/thread-self" } else { b"/proc/self" }, &mut tb)?;
     let t = &tb[6..n];
@@ -18561,6 +18688,9 @@ pub fn fd_mnt_flags(pid: u32, fd: usize) -> Option<u8> {
     ofd::mnt_flags_of(ofd)
 }
 
+/// The mount `pid`'s fd was opened through, if recorded.
+pub fn fd_mnt_rec(pid: u32, fd: usize) -> Option<MntRec> { fd_ref_mnt(pid, fd).1 }
+
 /// The (mount namespace, mount id) `pid`'s fd was opened through, if recorded.
 pub fn fd_mnt(pid: u32, fd: usize) -> Option<(u16, u32)> {
     let pid = sched::tgid_of(pid);
@@ -18579,10 +18709,7 @@ pub fn read_stat_id(stat_ptr: usize) -> (u64, u64) {
     unsafe { ((stat_ptr as *const u64).read_unaligned(), ((stat_ptr + 8) as *const u64).read_unaligned()) }
 }
 
-/// EROFS when `fd` was opened through a mount that is read-only now.
-fn fd_mnt_ro(pid: u32, fd: usize) -> bool { entry_copy(pid, fd, None).map_or(false, |e| desc_mnt_ro(e.ofd)) }
-
-/// [`fd_mnt_ro`] of an open file description.
+/// Was the open file description opened through a mount that is read-only now?
 fn desc_mnt_ro(ofd: u32) -> bool {
     match ofd::mnt_of(ofd) {
         Some((u16::MAX, mid)) => alias::flags_by_id(mid).or_else(|| ofd::mnt_flags_of(ofd)).map_or(false, |f| f & mnt::MNT_RDONLY != 0),
@@ -20045,11 +20172,13 @@ fn procfs_statfs() -> StatfsVals {
 /// its real type needs a per-mount "stat this open file" operation that no
 /// filesystem implements yet. That is unchanged from the previous behavior and
 /// is the one remaining gap.
-fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
+fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize, h: Held) -> Message {
+    if stat_ptr == 0 { return err_reply(-14); }
+    let Some(FdEntry { kind, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     let mut dev = None;
-    let r = handle_fstat_inner(pid, fd, stat_ptr, &mut dev);
+    let r = handle_fstat_inner(kind, stat_ptr, &mut dev);
     if reply_val(&r) == 0 {
-        if dev.is_none() { dev = fd_kind_stat_dev(pid, fd); }
+        if dev.is_none() { dev = fd_kind_stat_dev(kind); }
         fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev);
     }
     r
@@ -20062,13 +20191,7 @@ pub fn pseudo_dev(path: &[u8]) -> Option<u64> { stat_dev_of_path(path) }
 
 /// Registry dev of an fd whose vnode has no mount server behind it: the same value
 /// `stat_dev_of_path` gives the path the fd was opened from.
-fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = find_tbl(pid, &mut tbls)?;
-        if !tbl.fds.used(fd) { return None; }
-        tbl.fds[fd].kind
-    };
+fn fd_kind_stat_dev(kind: VnodeKind) -> Option<u64> {
     match kind {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 =>
             stat_dev_of_path(b"/dev/pts/0"),
@@ -20085,21 +20208,12 @@ fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
     }
 }
 
-fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
+fn handle_fstat_inner(kind: VnodeKind, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
     const S_IFIFO: u32 = 0o010000;
     const S_IFCHR: u32 = 0o020000;
     const S_IFDIR: u32 = 0o040000;
     const S_IFREG: u32 = 0o100000;
     const S_IFSOCK: u32 = 0o140000;
-
-    if stat_ptr == 0 { return err_reply(-14); }
-
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
 
     // A mounted file's real type, size and owner live in the mount server's
     // inode — only it can tell a directory fd from a regular-file fd. Proxy the
@@ -20150,7 +20264,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     if let VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. } = kind {
         let level_ino = level as u64;
         let mut t = [0u8; 48];
-        let n = self_link_text(pid, fd, &mut t).unwrap_or(0);
+        let n = self_link_text_of(level, &mut t).unwrap_or(0);
         write_stat_full(stat_ptr, 0o120777, 1, n as u64, 0x5000_0f00 + level_ino, 0, 0);
         return ok_reply();
     }

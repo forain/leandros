@@ -5735,9 +5735,11 @@ pub static SC_FOCUS2_TGID: AtomicU32 = AtomicU32::new(0);
 // PATH_MAX, as the kernel's path layer allows since lane chrootgaps: a deeper
 // executable must not read back from /proc/self/exe cut short.
 const EXE_PATH_MAX: usize = 4096;
+/// `vfs::MntRec`.
+pub type ExeMnt = (u16, u32, u8);
 struct ExePaths {
-    /// The path, and whether the mount it was run from ignores set-ID bits.
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, bool)>,
+    /// The path, and the mount it was run from (the VFS's `MntRec`).
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>)>,
 }
 impl ExePaths {
     #[inline]
@@ -5753,21 +5755,28 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_mnt(tgid, bytes, false) }
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_mnt(tgid, bytes, None) }
 
-/// [`set_exe_path`] of a program run from a mount that ignores set-ID bits (`nosuid`) or not.
-pub fn set_exe_path_mnt(tgid: Pid, bytes: &[u8], nosuid: bool) {
+/// [`set_exe_path`] of a program run from the mount `mnt`.
+pub fn set_exe_path_mnt(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, nosuid));
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt));
     drop(old);
 }
 
-/// Was `tgid`'s program run from a mount that ignores set-ID bits? `/proc/<pid>/exe` names it on that mount.
-pub fn exe_nosuid(tgid: Pid) -> bool { EXE_PATHS.lock().map.get(&tgid).map_or(false, |e| e.1) }
+/// [`exe_path`], and the mount the program was run from: `/proc/<pid>/exe` names it on that mount. Both are of the same
+/// program, whatever the process executes meanwhile.
+pub fn exe_path_mnt(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>)> {
+    let t = EXE_PATHS.lock();
+    let (p, m) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let n = p.len().min(out.len());
+    out[..n].copy_from_slice(&p[..n]);
+    Some((n, *m))
+}
 
 /// Copy `tgid`'s executable path into `out`; returns its length, or None if
 /// unset (caller falls back to "/bin/init").
