@@ -423,6 +423,24 @@ fn a_store_that_cannot_tell_fails_the_sync() {
     assert_eq!(e.dirty_of(7), 3);
 }
 
+/// msync(MS_SYNC) has an inode only. On a mount that keeps its pages in memory it writes nothing and is no error.
+#[test]
+fn msync_writes_the_files_pages_through_their_own_file_system() {
+    let (ram, sv, st) = serve_env();
+    let ino = 2; // /f
+    assert_eq!(sv.msync_with(&st, ino), Ok(()), "no local read-write mount");
+    sv.set_local_rw();
+    dirty_f(&ram, &st);
+    ram.probe.log.lock().clear();
+    assert_eq!(sv.msync_with(&st, ino), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "fsync"]);
+    dirty_f(&ram, &st);
+    ram.probe.wp_fail.store(ENOSPC.0, SeqCst);
+    assert_eq!(sv.msync_with(&st, ino), Err(ENOSPC));
+    ram.probe.wp_fail.store(0, SeqCst);
+    assert_eq!(sv.msync_with(&st, ino), Ok(()));
+}
+
 // ── fsync of one file ────────────────────────────────────────────────────────────────────────
 
 #[test]

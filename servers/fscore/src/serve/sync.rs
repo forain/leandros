@@ -86,6 +86,17 @@ impl Serve {
         data.and(seen).and(meta)
     }
 
+    /// msync(MS_SYNC) of a shared mapping of `ino`: an fsync as on Linux, but no open file is at hand, so only errors from now on
+    /// are returned. Nothing to do where no page is written back (tmpfs, read-only mounts).
+    pub fn msync_with(&self, store: &dyn PageStore, ino: u64) -> R<()> {
+        if self.info.wpolicy != WritePolicy::Back || !self.local_rw.load(Relaxed) { return Ok(()); }
+        let Some((fm, key)) = self.fm_with(store).and_then(|fm| fm.key(Ino(ino)).map(|k| (fm, k))) else { return Ok(()) };
+        let mut since = self.wb_sample(ino);
+        let data = syncer::write_back(&fm, key, key, true);
+        let meta = self.fs.fsync(Ino(ino), Fh(0), false);
+        data.and(self.maps.peek(Ino(ino)).map_or(Ok(()), |m| m.err.check(&mut since))).and(meta)
+    }
+
     /// None: the mount is being torn down, whose own sync writes everything.
     fn sync_enter<'a>(&'a self, store: &'a dyn PageStore) -> Option<Syncing<'a>> {
         store.critical(true);
@@ -232,6 +243,8 @@ impl Serve {
     /// fsync / umount / flusher / reboot / remount against the kernel page cache.
     #[cfg(feature = "kstore")]
     pub fn fsync_fid(&self, fid: u64, datasync: bool) -> R<()> { self.fsync_with(&crate::kstore::KSTORE, fid, datasync) }
+    #[cfg(feature = "kstore")]
+    pub fn msync(&self, ino: u64) -> R<()> { self.msync_with(&crate::kstore::KSTORE, ino) }
     #[cfg(feature = "kstore")]
     pub fn umount_sync(&self) -> Option<R<()>> { self.umount_sync_with(&crate::kstore::KSTORE) }
     #[cfg(feature = "kstore")]

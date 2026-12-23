@@ -4228,9 +4228,12 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     };
     let mut rc = 0isize;
     for key in keys {
-        let (port, _) = fscore::fast::port_ino_of_key(key);
+        let (port, ino) = fscore::fast::port_ino_of_key(key);
         let r = if port != 0 && fscore::fast::remote(port) {
             if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { mmap_msync_remote_async(key) }
+        } else if let Some(sv) = fscore::serve::get(port).filter(|sv| sv.info.name != "f2fs") {
+            // MS_ASYNC starts nothing, as on Linux.
+            if flags & MS_SYNC != 0 { sv.msync(ino).map_or_else(|e| e.neg() as isize, |_| 0) } else { 0 }
         } else {
             f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
         };
