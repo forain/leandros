@@ -34,6 +34,7 @@ mod hosttest;
 mod ownerfix;
 mod trim;
 mod trim_scan;
+pub use trim::set_discard;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
 mod fsimpl;
 
@@ -1998,6 +1999,8 @@ struct MountState {
     trim_lost: trim::SegMaps,
     /// How many blocks that is.
     trim_lost_n: u64,
+    /// The `discard` mount option is on: blocks that checkpoints freed and the disk was not told about yet (`trim::set_discard`).
+    trim_queue: Option<trim_scan::Queue>,
     /// Held by a running FITRIM; an unmount takes it after setting `unmounting`.
     trim_lock: trim::Lock,
     /// The allocator ran out of space this run while protected blocks
@@ -5318,7 +5321,7 @@ fn prot_snapshot(ms: &mut MountState) {
 /// protected until the next one.
 fn prot_committed(ms: &mut MountState, ok: bool) {
     if ok {
-        ms.prot_inflight.clear();
+        trim::freed(ms);
     } else {
         let f = core::mem::take(&mut ms.prot_inflight);
         for (seg, m) in f {
@@ -9963,6 +9966,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).prot_inflight).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).trim_hold).write(alloc::collections::BTreeMap::new());
         let lost = trim::lost_of(dev_idx);
+        core::ptr::addr_of_mut!((*p).trim_queue).write(None);
         core::ptr::addr_of_mut!((*p).trim_lost_n).write(trim_scan::count(&lost));
         core::ptr::addr_of_mut!((*p).trim_lost).write(lost);
         core::ptr::addr_of_mut!((*p).trim_lock).write(alloc::sync::Arc::new(sched::ksync::KMutex::new(())));

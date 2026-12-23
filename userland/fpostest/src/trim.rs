@@ -2,6 +2,8 @@
 //! while a second thread writes, syncs and reads back files of its own with O_DIRECT: nothing that is in use may change.
 //! `mounted` tries BLKDISCARD on the disk of that volume: EBUSY.
 //! `loopdiscard` discards a part of a loop device whose file is in `<dir>`: a hole in the file, the neighbours stay.
+//! `fpostest -T <dir>`: the volume of `<dir>` is mounted with `-o discard`. Deleted files are discarded by themselves, and only they; the
+//! option is shown, and `nodiscard` ends it.
 //! Root; a volume or disk without discard answers EOPNOTSUPP and fails the case.
 
 use super::*;
@@ -11,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 extern "C" {
     fn fsync(fd: i32) -> i32;
     fn setuid(uid: u32) -> i32;
+    fn sync();
+    fn mount(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, ty: *const std::ffi::c_char, fl: u64, data: *const u8) -> i32;
 }
 
 const FITRIM: u64 = 0xC018_5879;
@@ -122,6 +126,61 @@ pub fn mounted(o: &mut Out, dir: &str) {
         if let (Ok(s), Some(disk)) = (start.trim().parse::<u64>(), p.parent().and_then(|d| d.file_name())) { try_at(&format!("/dev/{}", disk.to_string_lossy()), s * 512); }
     }
     o.say(bad.is_empty(), &format!("{dir} mounted"), "single", if bad.is_empty() { format!("{dev} is busy") } else { bad });
+}
+
+/// Device, mount point and options of the mount that holds `dir`.
+fn mount_of(dir: &str) -> Option<(String, String, String)> {
+    let t = std::fs::read_to_string("/proc/mounts").ok()?;
+    t.lines().filter_map(|l| { let w: Vec<&str> = l.split(' ').collect(); (w.len() > 3).then(|| (w[0].into(), w[1].to_string(), w[3].into())) })
+        .filter(|(_, m, _)| m == "/" || dir == m || dir.starts_with(&format!("{m}/"))).max_by_key(|(_, m, _)| m.len())
+}
+
+/// Sectors of `dev` discarded since the boot.
+fn discarded(dev: &str) -> u64 {
+    let t = std::fs::read_to_string("/proc/diskstats").unwrap_or_default();
+    t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w.len() > 16 && w[2] == &dev[5..]).and_then(|w| w[16].parse().ok()).unwrap_or(0)
+}
+
+pub fn online(o: &mut Out, dir: &str) {
+    let name = format!("{dir} online");
+    let Some((dev, at, opts)) = mount_of(dir).filter(|m| m.0.starts_with("/dev/")) else { return o.say(false, &name, "single", "no device in /proc/mounts".into()) };
+    let mut bad = String::new();
+    if !opts.split(',').any(|x| x == "discard") { bad += &format!(" [mounted with {opts}, not with discard]"); }
+    let d = format!("{dir}/fpos-online");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("mkdir");
+    let (mut p, mut w) = (Box::new(Page([0; 256 * 1024])), Box::new(Page([0; 256 * 1024])));
+    // Of 128 files every second one goes, and new ones are written while the disk hears of it.
+    let mut round = |k: u64, bad: &mut String| -> u64 {
+        for i in 0..128u64 { if !put(&format!("{d}/f{i}"), k * 1000 + i, &mut p) { *bad += &format!(" [write f{i}: errno {}]", errno()); } }
+        unsafe { sync(); }
+        let before = discarded(&dev);
+        for i in (0..128).step_by(2) { let _ = std::fs::remove_file(format!("{d}/f{i}")); }
+        unsafe { sync(); }
+        let mut n = 0;
+        for i in 0..40u64 {
+            if !put(&format!("{d}/n{i}"), k * 1000 + 500 + i, &mut p) { *bad += " [write]"; }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            n = discarded(&dev) - before;
+            if n >= 8 * MB as u64 / 512 && i >= 8 { break; }
+        }
+        for i in (1..128).step_by(2) { if !same(&format!("{d}/f{i}"), k * 1000 + i, &mut p, &mut w) { *bad += &format!(" [f{i} changed]"); } }
+        for i in 0..8 { if !same(&format!("{d}/n{i}"), k * 1000 + 500 + i, &mut p, &mut w) { *bad += &format!(" [n{i}, written meanwhile, changed]"); } }
+        n * 512
+    };
+    // 16 MiB were deleted.
+    let on = round(1, &mut bad);
+    if on < 8 * MB as u64 { bad += &format!(" [only {on} bytes were discarded in 10 s]"); }
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let remount = |opt: &str| unsafe { mount(c(&dev).as_ptr(), c(&at).as_ptr(), c("f2fs").as_ptr(), 32, c(opt).as_ptr().cast()) };
+    if remount("nodiscard") != 0 { bad += &format!(" [remount: errno {}]", errno()); }
+    if mount_of(dir).is_some_and(|m| m.2.split(',').any(|x| x == "discard")) { bad += " [still shown after nodiscard]"; }
+    std::thread::sleep(std::time::Duration::from_secs(2)); // what was on its way
+    let off = round(2, &mut bad);
+    if off != 0 { bad += &format!(" [{off} bytes were discarded with nodiscard]"); }
+    if remount("discard") != 0 { bad += &format!(" [remount: errno {}]", errno()); }
+    let _ = std::fs::remove_dir_all(&d);
+    o.say(bad.is_empty(), &name, "single", if bad.is_empty() { format!("{on} bytes discarded") } else { bad });
 }
 
 pub fn loop_discard(o: &mut Out, dir: &str) {

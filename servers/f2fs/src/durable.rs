@@ -1106,7 +1106,7 @@ pub(crate) fn settle(ms: &mut MountState) {
     ms.dur.inflight_ver = 0;
     let committed = committed_slot(ms.port).map_or(false, |c| c.load(atomic::Ordering::SeqCst) >= v);
     if committed {
-        ms.prot_inflight.clear();
+        trim::freed(ms);
         let ids = core::mem::take(&mut ms.dur.nid_inflight);
         ms.dur.nid_pool.extend(ids);
         ms.dur.durable_ver = v;

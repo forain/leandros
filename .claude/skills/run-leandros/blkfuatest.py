@@ -91,7 +91,7 @@ def main():
         if dev != "nvme":
             m = "/mnt/blkfuamnt"
             runs.append(f"mkdir -p {m} && mount -t f2fs LABEL=blkfuamnt {m} && /bin/fpostest -t {m} && D=$(grep ' {m} ' /proc/mounts | cut -d' ' -f1) && "
-                        f"umount {m} && /bin/vfstest discard $D yes")
+                        f"umount {m} && mount -t f2fs -o discard LABEL=blkfuamnt {m} && /bin/fpostest -T {m} && umount {m} && /bin/vfstest discard $D yes")
         for cmd in runs:
             rc, out = drv("run", f"{cmd}; echo DISCARD_RC=$?", "300", timeout=500, env=env)
             print("\n".join(l for l in out.splitlines() if "discard" in l.lower() or "trim" in l.lower()))
