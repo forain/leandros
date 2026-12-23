@@ -216,16 +216,22 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   layers hold it (its own redirect when it already has one, else the parent's lower path plus its name), and the old name
   gets a whiteout when a lower layer has it. No `opaque` is set on a redirected directory: its lower layers come from the
   redirect, never from the lower entry at its new name.
-* Lookup of an upper directory with a redirect builds the stack from the redirect path (directories only, a whiteout or an
-  opaque directory ends it; relative values name an entry in the lower layers of the parent). `redirect_dir=follow` (and the
+* A lookup goes down the layers once (`OvlFs::lookup_layers`, `look_in`; Linux `ovl_lookup`). A redirect on a directory of any
+  layer but the lowest says where the layers BELOW that one hold it: an absolute path counts from their roots, one name takes the
+  place of the last one. So a layer in which directories were renamed, also one that Linux made, can be a lower layer of the next
+  overlay. On the way of an absolute path the directories passed count too: an opaque one or a whiteout ends the search below that
+  layer, a redirect of theirs changes the path for the layers below. The path has at most 4096 bytes: a longer one is ENAMETOOLONG
+  in a lookup and EXDEV in the rename that would make it. `redirect_dir=follow` (and the
   default) reads redirects but never creates one; with `off`/`nofollow` the lookup of a directory that has one is EPERM (Linux). An opaque
-  directory's redirect does not matter. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
+  directory's redirect does not matter. The marks of a directory are read when it is looked up: one xattr read more for a directory
+  of a lower layer that is not the lowest. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
   (layout in lib/kmod-fs/src/abi.rs; without it the module follows redirects and never creates them).
-* A redirect is a path from the lower roots or one name. With an empty component the lookup of the directory fails with EINVAL,
+* A redirect is a path from the lower roots or one name. With an empty component, or empty in a lower layer, the lookup of the directory fails with EINVAL,
   and with EACCES when the path comes to `.` or `..` (Linux too): on some file systems `..` is an entry like any other. With
   `userxattr` no redirect is followed or made (EPERM as with `nofollow`), and `redirect_dir=on|follow` is EINVAL there: every
   owner of an upper directory could write one.
 * `xino=on` is accepted (already effective: inode numbers carry the layer index when the layers are on different filesystems).
 * ovltest group `_D*_` (redirect off/on/follow/nofollow, bad redirects, `userxattr`, nested lower dir, move to another parent, re-rename keeps the original
-  path, rename back onto the whiteout, persistence across remount) plus the host test `redirect_dir_rename_of_lower_dir`.
+  path, rename back onto the whiteout, persistence across remount) plus the host tests `redirect_dir_rename_of_lower_dir` and `tests/redirects.rs` (redirects in lower
+  layers; in ovltest `_D*_lower_*`).
 

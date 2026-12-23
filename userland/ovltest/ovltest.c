@@ -869,6 +869,15 @@ static void group_S(const char *tag)
 
 
 /* ---- redirect_dir=on (lane ovlwrite): rename of a merged/lower directory records overlay.redirect ---- */
+/* U, with what was renamed on it, as a lower layer above L1; `up`: a new upper layer on top. */
+static int upper_as_lower(int up)
+{
+    char o[1400], l1[256], u[256], u2[256], w2[256];
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(u2, sizeof u2, "U2"); P(w2, sizeof w2, "W2");
+    int n = snprintf(o, sizeof o, "lowerdir=%s:%s%s", u, l1, RDIR);
+    if (up) snprintf(o + n, sizeof o - n, ",upperdir=%s,workdir=%s", u2, w2);
+    return mnt(o);
+}
 static int xattr_is(const char *rel, const char *name, const char *want)
 {
     char p[256], v[256]; P(p, sizeof p, rel);
@@ -902,6 +911,22 @@ static void group_D(const char *tag)
     { struct stat sb; P(p, sizeof p, "M/good"); T("good_redirect", UX ? lstat(p, &sb) == -1 && errno == EPERM : content_is("M/good/f", "af")); }
     T("opaque_redirect", exists("M/opq") && absent("M/opq/f"));
     um();
+    /* the same directories in a lower layer */
+    if (!UX) {
+        struct stat sb;
+        T("lower_mount", upper_as_lower(0) == 0);
+        P(p, sizeof p, "M/bad"); T("lower_bad_redirect", lstat(p, &sb) == -1 && errno == EACCES);
+        T("lower_good_redirect", content_is("M/good/f", "af") && content_is("M/good/sub/g", "ag"));
+        T("lower_opaque_redirect", exists("M/opq") && absent("M/opq/f"));
+        um();
+    } else {
+        char l1[256], u[256], o[700]; struct stat sb; P(l1, sizeof l1, "L1"); P(u, sizeof u, "U");
+        snprintf(o, sizeof o, "lowerdir=%s:%s,userxattr", u, l1);
+        T("lower_mount", mnt(o) == 0);
+        P(p, sizeof p, "M/good"); T("lower_good_redirect", lstat(p, &sb) == -1 && errno == EPERM);
+        T("lower_opaque_redirect", exists("M/opq") && absent("M/opq/f"));
+        um();
+    }
     P(p, sizeof p, "U/bad"); rmdir(p); P(p, sizeof p, "U/good"); rmdir(p); P(p, sizeof p, "U/opq"); rmdir(p);
     if (UX) {
         RDIR = ",redirect_dir=on"; T("ux_on_einval", rw_mount(0) != 0 && errno == EINVAL);
@@ -959,6 +984,28 @@ static void group_D(const char *tag)
     RDIR = ",redirect_dir=nofollow";
     T("nofollow_mount", rw_mount(0) == 0);
     { struct stat sb; P(p, sizeof p, "M/inner_out"); T("nofollow_not_followed", lstat(p, &sb) == -1 && errno == EPERM); }
+    um();
+    /* the upper layer becomes a lower one, as an image layer does: the renamed directories stay whole */
+    T("lower_nofollow_mount", upper_as_lower(0) == 0);
+    { struct stat sb; P(p, sizeof p, "M/inner_out"); T("lower_nofollow", lstat(p, &sb) == -1 && errno == EPERM); }
+    um();
+    RDIR = "";
+    T("lower_renamed_mount", upper_as_lower(0) == 0);
+    T("lower_renamed", content_is("M/inner_out/k", "tk") && absent("M/top/inner") && content_is("M/a/f", "af+") && content_is("M/a/new", "nw")
+        && content_is("M/a/sub2/g", "ag") && absent("M/a/sub"));
+    T("lower_renamed_listing", has_name("M/inner_out", "k", &n) == 1 && n == 3 && has_name("M/a", "sub2", &n) == 1 && n == 5);
+    um();
+    /* renamed again over that */
+    mkd("U2"); mkd("W2");
+    RDIR = ",redirect_dir=on";
+    T("lower_again_mount", upper_as_lower(1) == 0);
+    P(p, sizeof p, "M/inner_out"); P(q, sizeof q, "M/again");
+    T("lower_again_rename", rename(p, q) == 0 && content_is("M/again/k", "tk") && absent("M/inner_out") && xattr_is("U2/again", RX, "/inner_out"));
+    P(p, sizeof p, "M/a/sub2"); P(q, sizeof q, "M/again/sub3");
+    T("lower_again_nested", rename(p, q) == 0 && content_is("M/again/sub3/g", "ag") && absent("M/a/sub2") && absent("M/a/sub"));
+    um();
+    T("lower_again_remount", upper_as_lower(1) == 0 && content_is("M/again/k", "tk") && content_is("M/again/sub3/g", "ag") && absent("M/inner_out")
+        && absent("M/top/inner"));
     um();
     RDIR = "";
 #undef T

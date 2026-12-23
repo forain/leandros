@@ -110,7 +110,7 @@ pub struct OvlFs {
     pub(crate) userxattr: bool,
     /// `redirect_dir=on`: renaming a merged/lower directory records `overlay.redirect` instead of failing with EXDEV.
     pub(crate) redirect_on: AtomicBool,
-    /// Follow `overlay.redirect` on upper directories when building a lookup stack; otherwise a directory that has one is EPERM.
+    /// Follow `overlay.redirect` (of any layer but the lowest) in a lookup; otherwise a directory that has one is EPERM.
     pub(crate) redirect_follow: AtomicBool,
     /// `metacopy=on`.
     pub(crate) metacopy: AtomicBool,
@@ -259,42 +259,13 @@ impl OvlFs {
         self.layers[li as usize].reading(|fs| fs.xattr_get(e.ino, self.opaque_ns(), b"overlay.whiteout", &mut v)).is_ok()
     }
 
+    /// As `is_wh` for an entry `e` of directory `dir`, whose `x` is only read for a file that may be a whiteout.
+    pub(crate) fn whited(&self, li: u16, dir: Ino, e: &Entry) -> bool {
+        is_whiteout(&e.attr) || e.attr.kind() == S_IFREG && e.attr.size == 0 && self.is_wh(li, self.dir_xwh(li, dir), e)
+    }
+
     /// The `overlay.redirect` value of upper directory `ino`, if any.
     pub(crate) fn redirect_of(&self, ino: Ino) -> R<Option<Vec<u8>>> { Ok(self.marked(0, ino, b"overlay.redirect")?.filter(|v| !v.is_empty())) }
-
-    /// The lower directories a redirect names: from the lower roots along `comps` (`abs`), or a name in the lower layers of the
-    /// parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory. EACCES when it comes to `.` or `..`.
-    fn resolve_redirect(&self, abs: bool, comps: &[&[u8]], pstack: &[(u16, Ino)]) -> R<Vec<(u16, Ino)>> {
-        let mut out = Vec::new();
-        let starts: Vec<(u16, Ino)> = if !abs {
-            pstack.iter().filter(|(li, _)| !(self.has_upper && *li == 0)).copied().collect()
-        } else {
-            (if self.has_upper { 1 } else { 0 }..self.layers.len()).map(|i| (i as u16, self.layers[i].root)).collect()
-        };
-        'layers: for (li, start) in starts {
-            let fs = &self.layers[li as usize].fs;
-            let mut cur = start;
-            let mut last_opaque = false;
-            let mut hide_below = false;
-            for (ci, c) in comps.iter().enumerate() {
-                not_dots(c)?;
-                let xwh = self.dir_xwh(li, cur);
-                let e = match fs.lookup(cur, c, &self.cx) {
-                    Ok(e) => e,
-                    Err(e) if e == ENOENT || e == ENOTDIR || e == ENAMETOOLONG => continue 'layers,
-                    Err(e) => return Err(e),
-                };
-                if self.is_wh(li, xwh, &e) { break 'layers; }
-                if e.attr.kind() != S_IFDIR { continue 'layers; }
-                cur = e.ino;
-                last_opaque = self.is_opaque(li, cur);
-                if last_opaque && ci + 1 < comps.len() { hide_below = true; }
-            }
-            out.push((li, cur));
-            if last_opaque || hide_below { break; }
-        }
-        Ok(out)
-    }
 
     /// Xattr `name` of `ino` in layer `li`; None when it has none. Any other error is the caller's: a file whose data is
     /// elsewhere must not pass for one that is complete.
@@ -313,39 +284,6 @@ impl OvlFs {
     fn is_metacopy(&self, li: u16, ino: Ino, a: &Attr) -> R<bool> {
         if a.kind() != S_IFREG || a.size == 0 { return Ok(false); }
         Ok(self.marked(li, ino, b"overlay.metacopy")?.is_some())
-    }
-
-    /// The data of the metadata-only copy `ino` (layer `li`) called `name` in the directory stack `dstack`: the next file
-    /// below under that name (or its `overlay.redirect`) that is not itself metadata only. EPERM without `metacopy=on`,
-    /// EIO when the data is gone: never a file full of zeros.
-    fn find_data(&self, dstack: &[(u16, Ino)], name: &[u8], li: u16, ino: Ino) -> R<Data> {
-        if !self.metacopy.load(Ordering::Relaxed) { return Err(EPERM); }
-        let mut dirs: Vec<(u16, Ino)> = dstack.to_vec();
-        let mut name = name.to_vec();
-        let (mut li, mut ino) = (li, ino);
-        // `li` grows with every round.
-        loop {
-            let rd = self.marked(li, ino, b"overlay.redirect")?.unwrap_or_default();
-            if !rd.is_empty() {
-                let p = redirect_path(&rd)?;
-                let (last, above) = p.names.split_last().ok_or(EINVAL)?;
-                if p.abs { dirs = self.resolve_redirect(true, above, &dirs)?; }
-                name = last.to_vec();
-            }
-            let mut next = None;
-            not_dots(&name)?;
-            for &(l, d) in dirs.iter().filter(|x| x.0 > li) {
-                match self.layers[l as usize].fs.lookup(d, &name, &self.cx) {
-                    Err(e) if e == ENOENT => continue,
-                    Err(e) => return Err(e),
-                    Ok(e) if e.attr.kind() != S_IFREG || self.is_wh(l, self.dir_xwh(l, d), &e) => return Err(EIO),
-                    Ok(e) => { next = Some((l, e)); break; }
-                }
-            }
-            let (l, e) = next.ok_or(EIO)?;
-            if !self.is_metacopy(l, e.ino, &e.attr)? { return Ok(Data { li: l, ino: e.ino, gen: e.attr.gen }); }
-            li = l; ino = e.ino;
-        }
     }
 
     /// Where the data of `n` is: its top copy, or the layer below a metadata-only one.
@@ -513,7 +451,7 @@ impl OvlFs {
         }
         let (hit, data, li, mut e) = match self.lookup_layers(dn, name) { Ok(x) => x, Err(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Err(e)) };
         let mut ino = self.tag(li, e.ino);
-        let single = !self.rw || li == 0 || e.attr.is_dir();
+        let single = !self.rw || li == 0 || e.attr.kind() == S_IFDIR;
         // Without the index a copy-up breaks a hard link (Linux): the name in use gets the copy, the others keep the lower
         // file. So every name of a lower file is a node of its own. They show one inode number until then.
         let mut shown = 0;
@@ -563,53 +501,119 @@ impl OvlFs {
     }
 
     /// What the layers hold as `name` in directory `dn`: the copies to merge (top first), where the data of a metadata-only file is, the
-    /// layer and entry of the top one.
+    /// layer and entry of the top one. Every layer but the lowest may send the search in those below it elsewhere (Linux `ovl_lookup`).
     fn lookup_layers(&self, dn: &Node, name: &[u8]) -> R<(Vec<(u16, Ino)>, Option<Data>, u16, Entry)> {
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
+        if name.len() > 255 { return Err(ENAMETOOLONG); }
+        let (follow, metacopy) = (self.redirect_follow.load(Ordering::Relaxed), self.metacopy.load(Ordering::Relaxed));
+        // Where to look: in the copies of the parent, or from the layers' roots on once a redirect said an absolute path.
+        let mut dirs: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
+        let mut w = Walk { name: name.to_vec(), redirected: false, dir: false, meta: false, stop: false };
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
-        for &(li, rino) in &dstack {
-            let xwh = self.dir_xwh(li, rino);
-            match self.layers[li as usize].fs.lookup(rino, name, &self.cx) {
-                Err(e) if e == ENOENT => continue,
-                Err(e) => return Err(e),
-                Ok(e) => {
-                    let a = e.attr;
-                    if self.is_wh(li, xwh, &e) { break; }
-                    if top.is_none() {
-                        top = Some((li, e));
-                        hit.push((li, e.ino));
-                        // A non-directory, or an opaque directory, ends the merge, whatever redirect it has.
-                        if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
-                        // An upper directory carrying `overlay.redirect` merges with the lower directories at that
-                        // path, not with the ones at its own name. Where redirects are not followed such a directory is refused
-                        // (Linux): without its lower part it would look like another one.
-                        if self.has_upper && li == 0 {
-                            if let Some(r) = self.redirect_of(e.ino)? {
-                                let p = redirect_path(&r)?;
-                                if !self.redirect_follow.load(Ordering::Relaxed) { return Err(EPERM); }
-                                hit.extend(self.resolve_redirect(p.abs, &p.names, &dstack)?);
-                                break;
-                            }
-                        }
-                    } else {
-                        // Lower copies merge only while they are directories; anything else is hidden.
-                        if a.kind() != S_IFDIR { break; }
-                        hit.push((li, e.ino));
-                        if self.is_opaque(li, e.ino) { break; }
-                    }
-                }
+        let (mut data, mut any_meta, mut at_roots, mut i) = (None, false, false, 0);
+        while let Some(&(li, base)) = dirs.get(i) {
+            // Where redirects are not followed an object that has one is refused (Linux): without its lower part it would look
+            // like another one.
+            if w.redirected && !follow { return Err(EPERM); }
+            let upper = self.has_upper && li == 0;
+            let last = !upper && if follow { li as usize + 1 == self.layers.len() } else { i + 1 == dirs.len() };
+            let found = self.look_in(li, base, last, &mut w)?;
+            any_meta |= w.meta;
+            if let Some(e) = found {
+                // A copy without its data is refused, never shown as a file of zeros.
+                if !upper && any_meta && !metacopy { return Err(EPERM); }
+                if top.is_none() { top = Some((li, e)); hit.push((li, e.ino)); }
+                else if e.attr.kind() == S_IFDIR { hit.push((li, e.ino)); }
+                else if !w.meta { data = Some((Data { li, ino: e.ino, gen: e.attr.gen }, e.attr.blocks)); }
+            }
+            if w.stop { break; }
+            i += 1;
+            if !at_roots && w.name.first() == Some(&b'/') {
+                (at_roots, i) = (true, 0);
+                dirs = (li as usize + 1..self.layers.len()).map(|l| (l as u16, self.layers[l].root)).collect();
             }
         }
         let (li, mut e) = top.ok_or(ENOENT)?;
-        let data = if self.is_metacopy(li, e.ino, &e.attr)? {
-            let d = self.find_data(&dstack, name, li, e.ino)?;
-            if let Ok(b) = self.layers[d.li as usize].reading(|fs| fs.getattr(d.ino)) { e.attr.blocks = b.blocks; }
-            Some(d)
-        } else { None };
-        Ok((hit, data, li, e))
+        if w.meta { return Err(EIO); } // the data is gone
+        if let Some((_, blocks)) = data { e.attr.blocks = blocks; }
+        Ok((hit, data.map(|d| d.0), li, e))
+    }
+
+    /// One layer's part of a lookup: what is at `w.name` in layer `li`, from directory `base` on (the layer's root for an absolute
+    /// path). `w` then says what to look for in the layers below, and whether to look there at all. `last`: it is the lowest layer,
+    /// so its marks have no meaning. (Linux `ovl_lookup_layer`, `ovl_lookup_single`.)
+    fn look_in(&self, li: u16, base: Ino, last: bool, w: &mut Walk) -> R<Option<Entry>> {
+        let mut dir = base;
+        // Counted from the end: a redirect changes what is before that.
+        let mut rest = w.name.len() - (w.name.first() == Some(&b'/')) as usize;
+        loop {
+            let from = w.name.len() - rest;
+            let len = w.name[from..].iter().position(|&c| c == b'/').unwrap_or(rest);
+            let (to, end) = (from + len, len == rest);
+            if w.redirected { not_dots(&w.name[from..to])?; }
+            let e = match self.layers[li as usize].fs.lookup(dir, &w.name[from..to], &self.cx) {
+                Ok(e) => e,
+                Err(e) if e == ENOENT || e == ENAMETOOLONG => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // A whiteout, or something that cannot be merged with what is above it or has no names in it: the end of the search.
+            let isdir = e.attr.kind() == S_IFDIR;
+            if self.whited(li, dir, &e) || (end && w.meta && e.attr.kind() != S_IFREG) || (!isdir && (w.dir || !end)) {
+                w.stop = true;
+                return Ok(None);
+            }
+            let mut marks = !last;
+            if !isdir {
+                w.meta = self.is_metacopy(li, e.ino, &e.attr)?;
+                w.stop = !w.meta;
+                marks &= w.meta;
+            } else {
+                w.dir |= end;
+                // An opaque directory ends the merge, whatever redirect it has.
+                if marks && self.is_opaque(li, e.ino) { w.stop = true; marks = false; }
+            }
+            if marks {
+                if let Some(r) = self.marked(li, e.ino, b"overlay.redirect")? { w.redirect(&r, from, to)?; }
+            }
+            if end { return Ok(Some(e)); }
+            dir = e.ino;
+            rest -= len + 1;
+        }
     }
 }
+
+/// The state of a lookup on its way down the layers.
+struct Walk {
+    /// What to look for: one name in the copies of the parent directory, or a path from the layers' roots (`/a/b`).
+    name: Vec<u8>,
+    /// `name` comes from a redirect.
+    redirected: bool,
+    /// A directory was found: only directories merge with it.
+    dir: bool,
+    /// The file found last is a metadata-only copy: its data is further down.
+    meta: bool,
+    /// Nothing below counts.
+    stop: bool,
+}
+impl Walk {
+    /// The object at `name[from..to]` has the redirect `r`: in the layers below, its place is there.
+    fn redirect(&mut self, r: &[u8], from: usize, to: usize) -> R<()> {
+        // It counts from the layers' roots, so an opaque directory further up the path does not hide it.
+        if redirect_path(r)? { self.stop = false; }
+        let head = if r.starts_with(b"/") { &[][..] } else { &self.name[..from] };
+        let len = head.len() + r.len() + self.name.len() - to;
+        if len > MAX_PATH { return Err(ENAMETOOLONG); }
+        let mut n = Vec::new();
+        n.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        for part in [head, r, &self.name[to..]] { n.extend_from_slice(part); }
+        self.name = n;
+        self.redirected = true;
+        Ok(())
+    }
+}
+
+/// The longest path that a redirect may lead to: each layer can make it longer, and this is kernel memory.
+pub(crate) const MAX_PATH: usize = 4096;
 
 /// Most names of one directory, and most bytes in them. A layer may answer for ever (a FUSE server), so whoever reads a
 /// directory of a layer stops here with ENOMEM. The kernel pays for the memory.
@@ -662,13 +666,11 @@ impl DirSink for Listing {
     fn room(&self) -> usize { 1024 }
 }
 
-/// The path in an `overlay.redirect`: absolute, or one name. EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`).
-struct Redirect<'a> { abs: bool, names: Vec<&'a [u8]> }
-fn redirect_path(r: &[u8]) -> R<Redirect<'_>> {
+/// Is the `overlay.redirect` `r` an absolute path (true), or one name? EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`).
+fn redirect_path(r: &[u8]) -> R<bool> {
     let abs = r.first() == Some(&b'/');
-    let names: Vec<&[u8]> = r[abs as usize..].split(|&c| c == b'/').collect();
-    if names.iter().any(|n| n.is_empty() || n.contains(&0)) || !abs && names.len() != 1 { return Err(EINVAL); }
-    Ok(Redirect { abs, names })
+    if r[abs as usize..].split(|&c| c == b'/').any(|n| n.is_empty() || n.contains(&0)) || !abs && r.contains(&b'/') { return Err(EINVAL); }
+    Ok(abs)
 }
 /// A name from a redirect is about to be looked up in a layer: `..` is a real entry on some file systems and would lead out of
 /// the layer. EACCES for it and for `.`, as Linux (`lookup_noperm`).
