@@ -32,7 +32,7 @@
 //!
 //! ## Roll-forward fsync
 //!
-//! fsync of a regular file no longer needs a checkpoint. With CP_MUTEX held
+//! fsync of a regular file no longer needs a checkpoint. With `CpSeq::lock` held
 //! (no checkpoint in flight) it writes the file's dirty data blocks in place,
 //! flushes, appends one record to the durable pack (after its journal): a
 //! header listing `(nid, home address)` of every dirty node block of the file
@@ -414,7 +414,6 @@ fn rf_full_note() {
 /// the emergency (zero-copy) commit path. `f2fs.cpfail=2`: every `cp_prepare` fails.
 /// `f2fs.cpfail=3`: every `cp_prepare` AND every emergency commit fails (nothing
 /// is written, every block stays dirty): fsync must report EIO (lane cpseqfix).
-pub(crate) static EVICT_UNFLUSHED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
@@ -783,7 +782,7 @@ pub(crate) struct Durable {
     pub emerg_a: Vec<u32>,
     pub emerg_b: Vec<u32>,
     // ── Linux warm-node fsync chain (lane f2fsnlog1, knob `f2fs.lxchain`) ──
-    // The `lx_*` fields are read and written only under CP_MUTEX or the
+    // The `lx_*` fields are read and written only under `CpSeq::lock` or the
     // mount-time lock, and changed only in `settle` (committed branch),
     // `fsync_rf` and the two closers (`cp_finish`, `cp_emergency_in` after
     // `settle`). Nothing else may touch them (invariant M1).
@@ -1023,7 +1022,7 @@ pub(crate) fn take_nid(ms: &mut MountState) -> Option<u32> {
     // doom the request like a space shortage (`with_mount` checkpoints and
     // runs it again).
     if !ms.cache.poisoned() && (!ms.dur.nid_pending.is_empty() || !ms.dur.nid_inflight.is_empty()) {
-        if ms.cache.probe == PROBE_ON && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
+        if ms.cache.probe == PROBE_ON && !ms.cache.cp.mine() {
             ms.space_short = true;
             ms.cache.doom();
             return None;
@@ -1725,11 +1724,12 @@ fn lx_torn_hit(dev: usize) -> bool {
 /// a checkpoint. Call without the filesystem lock, in task context.
 pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     if !rf_enabled() { return None; }
-    let _cp = CP_MUTEX.lock();
+    let s = cp_seq(port)?;
+    let _cp = s.lock.lock();
     struct P1 { dev: usize, runs: Vec<(u64, Vec<u8>)>, rec: Vec<u8>, at: u64, era: u64, pos: u32,
                 chain: Vec<u8>, chain_at: u64, chain_n: u32, first: bool,
                 seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, fl_bound: Vec<u32>, flushed_mode: bool,
-                tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32 }
+                tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32, evicted: bool }
     let p1 = {
         let mut mounts = lock_mounts();
         let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
@@ -1741,7 +1741,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         // now and account a seal already consumed only after the last such read (p1_settle_used).
         ms.cache.eseal.armed = false;
         if ms.dur.rf_end == 0 { rf_full_note(); return p1_bail(ms); }
-        let done = cp_seq(port).map_or(0, |s| s.done.load(atomic::Ordering::SeqCst));
+        let done = s.done.load(atomic::Ordering::SeqCst);
         let dentry = match ms.dur.ns.get(&ino) {
             Some(&(seq, created)) if seq > done => { if created { true } else { return p1_bail(ms); } }
             _ => false,
@@ -1960,9 +1960,9 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         }
         if need > 0 { ms.dur.rf_seq += 1; }
         let at = pack_base(ms, ms.dur.durable_pack) + pos as u64;
-        WB_INFLIGHT.store(true, atomic::Ordering::Release);
+        s.wb_inflight.store(true, atomic::Ordering::Release);
         P1 { dev: ms.dev, runs, rec, at, era: ms.dur.durable_ver, pos, chain, chain_at, chain_n, first,
-             seal_rec, seal_at, nb, fl_bound, flushed_mode, tail, need }
+             seal_rec, seal_at, nb, fl_bound, flushed_mode, tail, need, evicted: ms.cache.evicted.take() }
     };
     // Phase 2: [seal, flush], data, [flush #1 if needed], chain, record, flush #2. Every step is
     // gated on `ok`; a failed seal must never be followed by the overwrite it protects.
@@ -1980,9 +1980,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     let mut wb = WB::new(p1.dev);
     if !dropped { for (start, data) in &p1.runs { if ok { wb.add(*start, data); } } }
     let has_chain = !p1.chain.is_empty();
-    let ev = EVICT_UNFLUSHED.swap(false, atomic::Ordering::AcqRel);
     // M6: the first chain write of an era is preceded by a flush, even with no data runs.
-    let f1 = ev || (has_chain && p1.first) || (!p1.runs.is_empty() && p1.flushed_mode);
+    let f1 = p1.evicted || (has_chain && p1.first) || (!p1.runs.is_empty() && p1.flushed_mode);
     if ok && f1 {
         ok &= wb.finish();
         if ok { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
@@ -2016,7 +2015,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         dbg_str("\n");
         crash_kill(p1.dev);
     }
-    WB_INFLIGHT.store(false, atomic::Ordering::Release);
+    s.wb_inflight.store(false, atomic::Ordering::Release);
     // Phase 3.
     let mut mounts = lock_mounts();
     if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {

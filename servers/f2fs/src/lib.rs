@@ -20,6 +20,7 @@ use spin::Mutex;
 use drivers::blkdev as virtio_blk;
 
 mod cpflags;
+mod evictflag;
 mod lxchain;
 mod resv;
 mod slotmag;
@@ -581,6 +582,8 @@ pub(crate) fn zeroed<T: Copy + Default>(n: usize) -> Option<alloc::vec::Vec<T>> 
 }
 
 struct BlockCache {
+    /// The volume's checkpoint lock and state.
+    cp: &'static CpSeq,
     meta: alloc::vec::Vec<SlotMeta>,
     chunks: alloc::vec::Vec<Box<[u8]>>,
     buckets: alloc::vec::Vec<u32>,
@@ -600,6 +603,8 @@ struct BlockCache {
     /// Data blocks the last roll-forward record bound that no newer record has sealed (U, lane
     /// f2fs1fl): never written in place by eviction or a checkpoint before that record is durable.
     unsealed: USet,
+    /// Blocks written in place that the next roll-forward record must not outrun.
+    evicted: evictflag::EvictFlag,
     /// The emergency seal for the last record (see `durable::ESeal`); `f2fs.eseal=0` turns it off.
     eseal: durable::ESeal,
     eseal_on: bool,
@@ -747,9 +752,10 @@ impl Drop for BlockCache {
 }
 
 impl BlockCache {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, cp: &'static CpSeq) -> Self {
         let nb = (cap * 2).next_power_of_two().max(1024);
         Self {
+            cp,
             meta: alloc::vec::Vec::new(),
             chunks: alloc::vec::Vec::new(),
             buckets: alloc::vec![NIL; nb],
@@ -761,6 +767,7 @@ impl BlockCache {
             ndirty: 0,
             npinned: 0,
             unsealed: USet::new(),
+            evicted: evictflag::EvictFlag::new(),
             eseal: durable::ESeal::new(),
             eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
             spare: None,
@@ -1207,7 +1214,7 @@ impl BlockCache {
         // `f2fs.backstop_force=N` (tests): every Nth slot a no-I/O request
         // takes goes down the checkpoint-first backstop path.
         let force = self.backstop_force;
-        if force > 0 && self.probe == PROBE_ON && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1
+        if force > 0 && self.probe == PROBE_ON && !self.cp.mine()
             && BACKSTOP_FORCE_TICK.fetch_add(1, atomic::Ordering::Relaxed) % force == force - 1 {
             return self.backstop_doom();
         }
@@ -1218,7 +1225,7 @@ impl BlockCache {
             if self.evictu_n == self.evictu {
                 dbg_str("[F2FS] evictu hit\n");
                 self.probe_abandon();
-                wait_wb_idle();
+                self.cp.wait_wb_idle();
                 return self.evict_unsealed(dev, true);
             }
         }
@@ -1229,7 +1236,7 @@ impl BlockCache {
             if self.victimfail_n == self.victimfail {
                 dbg_str("[F2FS] victimfail hit\n");
                 self.probe_abandon();
-                wait_wb_idle();
+                self.cp.wait_wb_idle();
                 if let Some(i) = dirty(self, false).or_else(|| dirty(self, true)) {
                     self.victimfail_now = true;
                     return self.write_victim(dev, i, "victimfail");
@@ -1281,7 +1288,7 @@ impl BlockCache {
             return i;
         }
         if data_victim.is_none() && self.probe == PROBE_ON
-            && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
+            && !self.cp.mine() {
             // Only metadata is left to write back: a block in place would
             // not be crash-atomic. Doom the request (it never installs a
             // block from here on) and let `with_mount` checkpoint first.
@@ -1297,7 +1304,7 @@ impl BlockCache {
         let i = match data_victim.or_else(|| pick(self, false)) {
             Some(i) => i,
             None => {
-                wait_wb_idle();
+                self.cp.wait_wb_idle();
                 // Only unsealed slots are left and the cache cannot grow (R2): seal the last
                 // record first, or stop the writer; never write an unsealed block unsealed.
                 return self.evict_unsealed(dev, false);
@@ -1324,7 +1331,7 @@ impl BlockCache {
             return usize::MAX;
         }
         // A later roll-forward record must not outrun this write.
-        durable::EVICT_UNFLUSHED.store(true, atomic::Ordering::Release);
+        self.evicted.note();
         self.set_flags(i, false, false);
         self.hash_remove(i);
         self.meta[i].blk_no = NULL_BLK;
@@ -5174,7 +5181,7 @@ fn space_exhausted(ms: &mut MountState) {
     if ms.cache.poisoned() { return; }
     // (Blocks a FITRIM holds are free again a moment later: the checkpoint gives it that time.)
     if ms.cache.probe == PROBE_ON && (prot_nonempty(ms) || !ms.trim_hold.is_empty())
-        && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
+        && !ms.cache.cp.mine() {
         ms.space_short = true;
         ms.cache.doom();
         return;
@@ -5312,7 +5319,7 @@ fn write_checkpoint(ms: &mut MountState, umount: bool) -> bool {
     // An unlocked checkpoint or a roll-forward fsync may still be writing:
     // let it finish first (its commit decides which pack is durable, and an
     // older copy of a block must not land on top of what is written here).
-    wait_wb_idle();
+    ms.cache.cp.wait_wb_idle();
     durable::settle(ms);
     // Atomic commit (lane f2fsync, see durable.rs); slots an unlocked
     // checkpoint pinned are written again too.
@@ -5582,8 +5589,9 @@ fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &Linux
 //   2. no filesystem lock: write the runs, flush the device, write the
 //      commit block, flush;
 //   3. lock held briefly: unpin.
-// Checkpoints are serialised by `CP_MUTEX` (taken before F2FS_MOUNTS, never
-// inside it). Only the synchronous checkpoint (unmount, remount-ro,
+// Checkpoints of a volume are serialised by its `CpSeq::lock` (taken before
+// F2FS_MOUNTS, never inside it, and never two of them by one task). Only the
+// synchronous checkpoint (unmount, remount-ro,
 // shutdown) writes cache blocks with the lock held, and it first waits for
 // phase 2 to finish (`wait_wb_idle`), so an older copy can never land on top
 // of a newer write. A pinned slot is never evicted (lane f2fsperf), so no
@@ -5593,15 +5601,12 @@ fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &Linux
 //
 // Group commit (lane f2fsperf): each mount counts checkpoints started (at
 // the start of phase 1, under the lock) and completed (`CP_SEQ`). An fsync
-// notes `started + 1` on arrival; once it holds CP_MUTEX, a checkpoint with
+// notes `started + 1` on arrival; once it holds the lock, a checkpoint with
 // at least that number that has completed began after the fsync's data was
 // in the cache, so the fsync returns without writing anything. Concurrent
 // fsyncs (sqlite's journal + db, several apps) therefore share one
 // checkpoint instead of queueing one each.
 
-static CP_MUTEX: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
-/// Phase 2 of an unlocked checkpoint is running.
-static WB_INFLIGHT: atomic::AtomicBool = atomic::AtomicBool::new(false);
 /// Diagnostics for the `[fslock]` summary: checkpoints, fsyncs, fsyncs
 /// that shared another's checkpoint and throttled writers since the last
 /// window, and the last fsync caller.
@@ -5611,9 +5616,20 @@ static FSYNC_SHARED: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 static THROTTLE_COUNT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 static FSYNC_LAST_PID: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
-/// Per-mount checkpoint sequence numbers (group commit). `port` 0 = unused.
+/// Per-mount checkpoint lock, state and sequence numbers (group commit). `port` 0 = unused.
 struct CpSeq {
     port: atomic::AtomicU32,
+    /// The checkpoint mutex of the volume: one checkpoint or roll-forward fsync at a time.
+    lock: sched::ksync::KMutex<()>,
+    /// Phase 2 (the device writes) of one is running. Set only with `lock` and F2FS_MOUNTS held.
+    wb_inflight: atomic::AtomicBool,
+    /// A checkpoint is running (not a roll-forward fsync).
+    running: atomic::AtomicBool,
+    /// Moving average of a checkpoint's device-write phase (ns): bounds the
+    /// delayed-commit window on fast devices (lane fsyncbatch).
+    ewma_ns: atomic::AtomicU64,
+    /// The first (cold) checkpoint of the mount has run; it is not a sample of the average.
+    warm: atomic::AtomicBool,
     started: atomic::AtomicU64,
     done: atomic::AtomicU64,
     /// Delayed group commit (lane fsyncbatch): arrival of the first fsync
@@ -5633,7 +5649,10 @@ struct CpSeq {
     last_pid: atomic::AtomicU32,
 }
 static CP_SEQ: [CpSeq; MAX_MOUNTS] = [const {
-    CpSeq { port: atomic::AtomicU32::new(0), started: atomic::AtomicU64::new(0), done: atomic::AtomicU64::new(0),
+    CpSeq { port: atomic::AtomicU32::new(0), lock: sched::ksync::KMutex::new(()),
+            wb_inflight: atomic::AtomicBool::new(false), running: atomic::AtomicBool::new(false),
+            ewma_ns: atomic::AtomicU64::new(0), warm: atomic::AtomicBool::new(false),
+            started: atomic::AtomicU64::new(0), done: atomic::AtomicU64::new(0),
             pending_t0: atomic::AtomicU64::new(0), last_end: atomic::AtomicU64::new(0),
             lazy_due: atomic::AtomicU64::new(0), inflight: atomic::AtomicU32::new(0),
             last_arr: atomic::AtomicU64::new(0), last_pid: atomic::AtomicU32::new(0) }
@@ -5672,21 +5691,26 @@ pub fn checkpoint_window() -> (u32, u32, u32, u32, u32) {
      FSYNC_LAST_PID.load(atomic::Ordering::Relaxed))
 }
 
-/// Wait until no unlocked checkpoint is in its device-write phase. Called
-/// with F2FS_MOUNTS held (synchronous checkpoints only): phase 2 needs only
-/// the disk, never this lock.
-fn wait_wb_idle() {
-    while WB_INFLIGHT.load(atomic::Ordering::Acquire) {
-        if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
-            let d = sched::monotonic_ns().saturating_add(500_000);
-            sched::block_on_poll_prepare_masked(d, sched::POLL_MASK_TIMED_ONLY);
-            if sched::monotonic_ns() >= d || !WB_INFLIGHT.load(atomic::Ordering::Acquire) {
-                sched::block_on_poll_cancel();
+impl CpSeq {
+    /// This task runs a checkpoint or roll-forward fsync of the volume.
+    fn mine(&self) -> bool { self.lock.owner_raw() == sched::current_pid() as u32 + 1 }
+
+    /// Wait until no unlocked checkpoint of the volume is in its device-write phase. Called
+    /// with F2FS_MOUNTS held (synchronous checkpoints only): phase 2 needs only
+    /// the disk, never this lock.
+    fn wait_wb_idle(&self) {
+        while self.wb_inflight.load(atomic::Ordering::Acquire) {
+            if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
+                let d = sched::monotonic_ns().saturating_add(500_000);
+                sched::block_on_poll_prepare_masked(d, sched::POLL_MASK_TIMED_ONLY);
+                if sched::monotonic_ns() >= d || !self.wb_inflight.load(atomic::Ordering::Acquire) {
+                    sched::block_on_poll_cancel();
+                } else {
+                    sched::block_on_poll_commit();
+                }
             } else {
-                sched::block_on_poll_commit();
+                core::hint::spin_loop();
             }
-        } else {
-            core::hint::spin_loop();
         }
     }
 }
@@ -5700,19 +5724,11 @@ const CP_WHY_NAMES: [&str; CP_WHYS] = ["fsync", "sync", "age", "pressure", "thro
 /// What a `checkpoint_unlocked` call did, for its caller's statistics.
 #[derive(Default, Clone, Copy)]
 struct CpOut {
-    /// Time spent waiting for CP_MUTEX.
+    /// Time spent waiting for `CpSeq::lock`.
     mutex_wait_ns: u64,
     /// This call wrote a checkpoint (false: shared one, or nothing to do).
     ran: bool,
 }
-
-/// A checkpoint (unlocked or not) is running: CP_MUTEX is held.
-static CP_RUNNING: atomic::AtomicBool = atomic::AtomicBool::new(false);
-/// Moving average of a checkpoint's device-write phase (ns): bounds the
-/// delayed-commit window on fast devices (lane fsyncbatch).
-static CP_EWMA_NS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-/// The first (cold) checkpoint since boot has run; it is not an EWMA sample.
-static CP_WARM: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 /// Checkpoint the mount behind `port` with the device writes done outside
 /// F2FS_MOUNTS (see above). With `need` (an fsync's ticket), return at once
@@ -5746,11 +5762,13 @@ fn checkpoint_unlocked_ex(port: u32, need: Option<u64>, why: CpWhy, out: &mut Cp
         return Ok(());
     }
     let tw = sched::monotonic_ns();
-    let _cp = CP_MUTEX.lock();
+    // No volume behind `port` (any more): nothing to write.
+    let Some(s) = cp_seq(port) else { return Ok(()) };
+    let _cp = s.lock.lock();
     out.mutex_wait_ns = sched::monotonic_ns().saturating_sub(tw);
-    CP_RUNNING.store(true, atomic::Ordering::SeqCst);
-    let r = checkpoint_mutex_held(port, need, why, out);
-    CP_RUNNING.store(false, atomic::Ordering::SeqCst);
+    s.running.store(true, atomic::Ordering::SeqCst);
+    let r = checkpoint_mutex_held(s, port, need, why, out);
+    s.running.store(false, atomic::Ordering::SeqCst);
     r
 }
 
@@ -5806,8 +5824,8 @@ static CP_WIN: Mutex<CpWin> = Mutex::new(CpWin {
     n: [0; CP_WHYS], blocks: [0; REGS], cmds: [0; REGS], ns: [0; REGS], flush_ns: 0, total_ns: 0, max_ns: 0,
 });
 
-fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpOut) -> Result<(), ()> {
-    if let (Some(n), Some(s)) = (need, cp_seq(port)) {
+fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, out: &mut CpOut) -> Result<(), ()> {
+    if let Some(n) = need {
         if s.done.load(atomic::Ordering::SeqCst) >= n {
             FSYNC_SHARED.fetch_add(1, atomic::Ordering::Relaxed);
             return Ok(());
@@ -5844,7 +5862,7 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
         ms.dirty_writes = 0;
         ms.last_cp_ns = sched::monotonic_ns();
         ms.last_cp_pos = cp_pos(ms);
-        WB_INFLIGHT.store(true, atomic::Ordering::Release);
+        s.wb_inflight.store(true, atomic::Ordering::Release);
         (job, seq)
     };
     out.ran = true;
@@ -5857,23 +5875,23 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
     let t_p2 = sched::monotonic_ns();
     let io = durable::cp_write(&mut job, port);
     let ok = io.ok;
-    WB_INFLIGHT.store(false, atomic::Ordering::Release);
+    s.wb_inflight.store(false, atomic::Ordering::Release);
     let t_end = sched::monotonic_ns();
     let dur = t_end.saturating_sub(t_p2);
     CP_COUNT.fetch_add(1, atomic::Ordering::Relaxed);
-    let cold = !CP_WARM.swap(true, atomic::Ordering::Relaxed);
+    let cold = !s.warm.swap(true, atomic::Ordering::Relaxed);
     {
-        // The first checkpoint after boot is cold (2-2.7 s on virtio: first
+        // The first checkpoint after a mount is cold (2-2.7 s on virtio: first
         // touch of the journal, empty caches) and says nothing about the
         // steady state that sizes the group-commit window, so it is not a
         // sample. Later outliers are clamped to 4x the average, so one slow
         // checkpoint moves it by at most 2x while a genuinely slower device
         // still converges within a few checkpoints.
-        let e = CP_EWMA_NS.load(atomic::Ordering::Relaxed);
+        let e = s.ewma_ns.load(atomic::Ordering::Relaxed);
         if !cold {
             let dur_s = if e == 0 { dur } else { dur.min(e.saturating_mul(4)) };
             let ne = if e == 0 { dur_s } else { (e * 3 + dur_s) / 4 };
-            CP_EWMA_NS.store(ne, atomic::Ordering::Relaxed);
+            s.ewma_ns.store(ne, atomic::Ordering::Relaxed);
             vfs_server::F2FS_CP_EWMA_US.store(ne / 1000, atomic::Ordering::Relaxed);
         }
         let mut w = CP_WIN.lock();
@@ -5888,7 +5906,7 @@ fn checkpoint_mutex_held(port: u32, need: Option<u64>, why: CpWhy, out: &mut CpO
         w.total_ns += dur;
         w.max_ns = w.max_ns.max(dur);
     }
-    if let Some(s) = cp_seq(port) { s.last_end.store(t_end, atomic::Ordering::SeqCst); }
+    s.last_end.store(t_end, atomic::Ordering::SeqCst);
     if ok { cp_seq_done(port, seq); }
     // Phase 3: unpin; on a write error the blocks are dirty again (the next
     // checkpoint retries them; the commit block was not written).
@@ -5999,9 +6017,9 @@ fn fsync_cfg_load() {
 
 /// The delayed-commit window now: the configured cap, but at most twice the
 /// recent checkpoint write time (a few ms on virtio, the cap on the stick).
-fn fsync_delay_ns() -> u64 {
+fn fsync_delay_ns(s: &CpSeq) -> u64 {
     let cap = FSYNC_DELAY_CAP_NS.load(atomic::Ordering::Relaxed);
-    cap.min(CP_EWMA_NS.load(atomic::Ordering::Relaxed).saturating_mul(2))
+    cap.min(s.ewma_ns.load(atomic::Ordering::Relaxed).saturating_mul(2))
 }
 
 /// `f2fs.fsync=lazy`: owe the mount a checkpoint starting within `after_ns`.
@@ -6035,12 +6053,12 @@ fn fsync_window(port: u32, s: &CpSeq, need: u64, delay: u64) -> u64 {
             break;
         }
         // Somebody started the checkpoint that covers this fsync: wait for
-        // it on CP_MUTEX (`checkpoint_unlocked`), which shares it.
+        // it on `CpSeq::lock` (`checkpoint_unlocked`), which shares it.
         if s.started.load(atomic::Ordering::SeqCst) >= need { break; }
         let now = sched::monotonic_ns();
         if now >= give_up { break; }
         let deadline = t0.max(s.last_end.load(atomic::Ordering::SeqCst)).saturating_add(delay);
-        if now >= deadline && !CP_RUNNING.load(atomic::Ordering::SeqCst) { break; }
+        if now >= deadline && !s.running.load(atomic::Ordering::SeqCst) { break; }
         let step = if now >= deadline { 5_000_000 } else { (deadline - now).min(20_000_000) };
         nap(step.max(1_000_000));
     }
@@ -6325,7 +6343,7 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
         return ok_reply();
     }
     if let (true, Some(s)) = (per_file, s) {
-        let d = fsync_delay_ns();
+        let d = fsync_delay_ns(s);
         let can_wait = sched::irqctx::can_sleep() && sched::current_pid() != 0;
         // The delay only pays when another caller can join the checkpoint:
         // one is waiting now, or another caller's fsync arrived within the
@@ -9802,7 +9820,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).dio_refused).write(false);
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
-        core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap()));
+        core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap(), &CP_SEQ[slot_idx]));
         (*p).cache.spare = Some(spare);
         (*p).cache.dev_blocks = if dev_blocks == 0 { sb.block_count } else { sb.block_count.min(dev_blocks) };
         (*p).cache.ro = read_only;
@@ -10233,6 +10251,9 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
                 dbg_str("\n");
             }
             CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+            // The next volume at this index may be on a disk of another speed.
+            CP_SEQ[slot_idx].ewma_ns.store(0, atomic::Ordering::Relaxed);
+            CP_SEQ[slot_idx].warm.store(false, atomic::Ordering::Relaxed);
             // The magazine and the per-index slot tables are reset for the next mount at this index (a close that
             // resolved this mount earlier now finds the magazine owned by no one).
             let busy = mag_teardown(slot_idx);
