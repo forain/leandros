@@ -3625,6 +3625,13 @@ impl AddressSpace {
         true
     }
 
+    /// Number of shared mappings of the files `caps` (sorted) that are or can become writable (Linux: a `VM_MAYWRITE`
+    /// mapping holds the file open for writing).
+    pub fn shared_may_write(&self, caps: &[usize]) -> usize {
+        self.regions.iter().flatten().filter(|r| r.start < r.end && r.map_flags & 1 != 0 && r.map_flags & MAP_NOMAYWRITE == 0
+            && is_file_backed(r.file_cap) && caps.binary_search(&r.file_cap).is_ok()).count()
+    }
+
     /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOMAYWRITE`]?
     pub fn range_nomaywrite(&self, addr: usize, len: usize) -> bool {
         let addr = addr & !(PAGE_SIZE - 1);

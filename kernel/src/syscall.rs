@@ -482,6 +482,21 @@ fn exec_file_wfault_around(cap: usize) -> bool {
 /// Number of program images held open on the mount on `port`.
 fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().filter(|e| e.port == port).count() }
 
+/// Can somebody still write to the volume on `port`: a file open for writing (through any of its mounts), a shared
+/// mapping of a file opened for writing, a deleted file still in use. Linux refuses to remount it read-only then
+/// (`sb_prepare_remount_readonly`). Takes address spaces: no filesystem lock held.
+fn f2fs_has_writers(port: u32) -> bool {
+    if fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) { return true; }
+    let mut caps: Vec<usize> = Vec::new();
+    {
+        let tbl = MMAP_FILES.lock();
+        let n = tbl.v.iter().flatten().filter(|e| e.port == port).count();
+        if caps.try_reserve_exact(n).is_err() { return true; } // cannot tell: as if there were one
+        caps.extend(tbl.v.iter().enumerate().filter(|(_, e)| e.map_or(false, |e| e.port == port)).map(|(i, _)| MMAP_CAP_BASE + i));
+    }
+    sched::shared_may_write_all(&caps) > 0 || f2fs_server::has_held_orphans(port)
+}
+
 /// True when a live mapping (or one being set up) still names a file of the mount on `port`.
 pub(crate) fn mmap_files_on_port(port: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
@@ -12894,9 +12909,16 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
 pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners, on the read-write side of the switch
     // (a repair of a read-only mount is EROFS). Host CAP_SYS_ADMIN, whichever remount path led here.
+    // `f2fs_ro=force`: read-only although files are open for writing (EBUSY without it, as on Linux). The emergency remount
+    // of the last step of a shutdown, and of the installer that copies the running root.
     let mut owner = None;
+    let mut force = false;
     if let Ok(ds) = data() {
         for o in ds.split(',') {
+            if let Some(v) = o.strip_prefix("f2fs_ro=") {
+                if v != "force" { return Some(-22); }
+                force = true;
+            }
             match o.strip_prefix("f2fs_owner=") {
                 Some("check") => owner = Some(false),
                 Some("repair") => owner = Some(true),
@@ -12907,7 +12929,9 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
     }
     if owner.is_some() && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Some(-1); }
     let scan = || owner.map_or(0, |repair| f2fs_server::owner_scan_by_port(port, repair) as isize);
-    let switch = || f2fs_server::remount_by_port(port, ro) as isize;
+    let writers = || f2fs_has_writers(port);
+    let busy: Option<&dyn Fn() -> bool> = if force { None } else { Some(&writers) };
+    let switch = || f2fs_server::remount_by_port(port, ro, busy) as isize;
     Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
 }
 

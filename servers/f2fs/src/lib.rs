@@ -3441,6 +3441,16 @@ fn reap_orphans() {
 }
 
 
+/// Does a file without a name live on because somebody still holds it (Linux `s_remove_count`)? Its blocks are freed at
+/// the last close, which a read-only volume cannot do. Orphans nobody holds any more are reclaimed first. False on a
+/// read-only volume.
+pub fn has_held_orphans(port: u32) -> bool {
+    let any = || lock_mounts().iter().flatten().any(|m| m.port == port && !m.read_only && !m.orphans.is_empty());
+    if !any() { return false; }
+    reap_orphans();
+    any()
+}
+
 // ── O_DIRECT (lane odirect) ───────────────────────────────────────────────────
 //
 // A descriptor opened with O_DIRECT (`SlotFast.dio`) reads and writes without the page cache:
@@ -9186,6 +9196,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
             // The mount that stays keeps its own flags, not those of the one that left.
             vfs_server::set_mount_nosuid(n, !suid);
             vfs_server::set_mount_noexec(n, flags & vfs_server::mnt::MNT_NOEXEC != 0);
+            if let Some(sv) = fscore::serve::get(ms.port) { sv.nodev.store(flags & vfs_server::mnt::MNT_NODEV != 0, atomic::Ordering::Relaxed); }
             true
         });
         if moved { return Some(0); }
@@ -9303,12 +9314,16 @@ const RO_QUIET_MS: u32 = 10;
 /// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
 /// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
 /// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
-/// Linux refuses whenever a file is open for writing or mapped shared and writable. We do not: a store that comes
-/// later than [`RO_QUIET_MS`] through such a mapping cannot be written, its fsync/msync reports EIO.
-pub fn remount_by_port(port: u32, ro: bool) -> isize {
+/// `busy` (asked with no lock held, again after the write-back) says whether somebody can still write: -16, as Linux
+/// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access; a store that
+/// comes later than [`RO_QUIET_MS`] through a shared mapping cannot be written, its fsync/msync reports EIO.
+pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
+    let busy = || ro && busy.map_or(false, |b| b());
+    if busy() { return -16; }
     let mut tries = 0;
     let mut mounts = loop {
         if ro && !fsimpl::flush_all(port) { return -5; }
+        if busy() { return -16; }
         let g = lock_mounts();
         if !ro || g.iter().flatten().any(|m| m.port == port && m.read_only) { break g; }
         // Not one clean instant, which a busy writer has between two stores, but clean for a while: a store through a

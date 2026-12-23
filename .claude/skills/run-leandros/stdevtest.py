@@ -178,6 +178,29 @@ def main():
         check("double_mount_flags_survive_promotion", g4("NOEXEC_RC") == "126" and g4("KEPT") == "1", f"{g4('NOEXEC_RC')} {g4('KEPT')}")
         check("double_mount_flags_end_with_mount", g4("U5_RC") == "0" and g4("EXEC_RC") == "0" and "DONE4" in out4,
               f"{g4('U5_RC')} {g4('EXEC_RC')} {out4.strip()[-200:] if 'DONE4' not in out4 else ''}")
+        # remount,ro is EBUSY while somebody can write, through either mount (Linux sb_prepare_remount_readonly): a file open for
+        # writing, a shared writable mapping, a deleted file in use; not for a reader. `f2fs_ro=force` goes read-only anyway.
+        rc, out5 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs /dev/{da} /mnt/dup; echo r > /mnt/sda/rd; "
+                       "opt() { grep \" $1 \" /proc/mounts | cut -d' ' -f4 | cut -d, -f1; }; R='mount -o remount,ro'; W='mount -o remount,rw'; "
+                       "exec 7>> /mnt/dup/wr; $R /mnt/sda; echo WR_A=$?; $R /mnt/dup; echo WR_B=$?; echo WR_STATE $(opt /mnt/sda); "
+                       "echo x >&7; echo WR_STILL=$?; $R,f2fs_ro=force /mnt/sda; echo FORCE=$?; echo FORCE_STATE $(opt /mnt/sda) $(opt /mnt/dup); "
+                       "echo y >&7; echo FORCE_WRITE=$?; exec 7>&-; $W /mnt/sda; "
+                       "$R,f2fs_ro=bogus /mnt/sda; echo BOGUS=$?; "
+                       "exec 7< /mnt/sda/rd; $R /mnt/sda; echo RD=$?; exec 7<&-; $W /mnt/sda; "
+                       "echo d > /mnt/sda/del; exec 7< /mnt/sda/del; rm /mnt/sda/del; $R /mnt/sda; echo DEL=$?; exec 7<&-; $R /mnt/sda; echo DEL_CLOSED=$?; $W /mnt/sda; "
+                       "/bin/pcachetest mmaphold /mnt/sda/mm MM 5 > /tmp/mm.out 2>&1 & sleep 2; $R /mnt/sda; echo MAP=$?; wait; $R /mnt/sda; echo MAP_GONE=$?; $W /mnt/sda; "
+                       "echo WRFILE $(cat /mnt/sda/wr); rm -f /mnt/sda/wr /mnt/sda/rd /mnt/sda/mm; umount /mnt/dup; umount /mnt/sda; echo DONE5", "120", timeout=200)
+        g5 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out5, re.M) or [None, ""])[1].strip()
+        bad = ("", "0")
+        check("remount_ro_open_writer_ebusy", g5("WR_A") not in bad and g5("WR_B") not in bad and g5("WR_STATE") == "rw" and g5("WR_STILL") == "0",
+              f"{g5('WR_A')} {g5('WR_B')} {g5('WR_STATE')} {g5('WR_STILL')}")
+        check("remount_ro_forced", g5("FORCE") == "0" and g5("FORCE_STATE") == "ro ro" and g5("FORCE_WRITE") not in bad and g5("WRFILE") == "x",
+              f"{g5('FORCE')} {g5('FORCE_STATE')!r} {g5('FORCE_WRITE')} {g5('WRFILE')!r}")
+        check("remount_ro_bad_option", g5("BOGUS") not in bad, g5("BOGUS"))
+        check("remount_ro_reader_ok", g5("RD") == "0", g5("RD"))
+        check("remount_ro_deleted_file_ebusy", g5("DEL") not in bad and g5("DEL_CLOSED") == "0", f"{g5('DEL')} {g5('DEL_CLOSED')}")
+        check("remount_ro_shared_mapping_ebusy", g5("MAP") not in bad and g5("MAP_GONE") == "0" and "DONE5" in out5,
+              f"{g5('MAP')} {g5('MAP_GONE')} {out5.strip()[-200:] if 'DONE5' not in out5 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)
