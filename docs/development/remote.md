@@ -23,6 +23,7 @@ python3 scripts/remote.py status            # kernel, uptime, cmdline, boot entr
 | `push <local> <remote>`, `pull <remote> <local>` | copy a file or directory, sha256-verified; `push` writes a temporary name and renames it, and skips identical files |
 | `deploy-files LOCAL:REMOTE[:MODE] …` or `--manifest F` | upload many files. A running binary keeps its old inode, so restart the process to use the new one |
 | `deploy-kernel [--kernel F] [--initrd F] [--cmdline ARGS] [--netwatch S] [--no-arm] [--reboot [--promote]]` | install the release kernel and initrd as the trial entry ([below](#trial-kernels)) |
+| `dev-sync [--dry-run] [--list]` | update the root file system of an x86-64 machine in place from the current build (the engine of `pi-sync`) |
 | `promote`, `discard` | make the trial the good entry, or drop it |
 | `espctl <args…>` | run `espctl` in the guest: `status`, `arm`, `disarm`, `default <trial\|good\|factory>`, `cmdline <slot> <args…>`, `klog [--all\|--list\|--boot N]`, `ls`/`cat`/`get`/`put`/`rm` on the ESP |
 | `logs [--out DIR]` | fetch the console log of this boot and of the four kept boots, status, partitions, `limine.conf`, `/var/log` and `/tmp/*.log` into `artifacts/remote-logs/<time>-<host>/` |
@@ -81,7 +82,7 @@ For a kernel-only A/B, build only the kernel and reuse the initrd already on the
 
 ### Taking the laptop: the lock and the verify-then-promote rule
 
-One laptop serves every lane, so deploy, measure and promote happen inside **one hold** of the orchestration directory's `lock.sh laptop` (the same script takes `qemu`, `box` and `merge` slots; stale locks from a dead pid are reclaimed). Three rules came from incidents:
+One laptop serves every lane, so deploy, measure and promote happen inside **one hold** of the laptop's lock, which `device-update.sh` takes (the lock script is not part of the repository). Three rules came from incidents:
 
 - **A trial is built from current `main`.** Merge `main` into the lane right before the build; a promotion from an older base silently drops other lanes' fixes from the good kernel. Report both the promoted hash and the `main` commit it contains.
 - **Check that the booted kernel is yours before measuring or promoting.** Another lane may have booted its own trial in between: compare `uname -v` and the slot ids with the build you deployed, and never drop the lock between that check and `promote` (a wrong promotion happened on 2026-10-28).
@@ -111,6 +112,7 @@ python3 scripts/remote.py pi-deploy [--append ARGS]    # upload to /boot/pi/tria
 python3 scripts/remote.py pi-status                    # slots, running kernel, cmdline
 python3 scripts/remote.py pi-promote                   # trial -> good, old good -> prev (only if running the trial)
 python3 scripts/remote.py pi-boot good [--append ARGS] # after a power cycle: back to the promoted kernel
+python3 scripts/remote.py pi-card status               # the card's own kernel slots (raspberry-pi-5.md)
 python3 scripts/remote.py pi-sync [--dry-run] [--list] # update the root file system in place
 ```
 
@@ -126,7 +128,7 @@ From a root SSH login, a COSMIC session can be started without touching the mach
 
 greetd then ends the greeter and starts the session as the user, exactly as a login at the keyboard does. Send `{"type":"cancel_session"}` first if a previous attempt left a session half-created. Pass the password to the client at run time (an environment variable or a prompt); never write it into a script, a log or a commit.
 
-This client exists: `/bin/greetd-login` ([userland/greetdlogin](../../userland/greetdlogin/src/main.rs)) reads the password from stdin and starts the session from `cosmic.desktop`'s `Exec=`. From the Mac, one command logs in and waits until `cosmic-comp` and `cosmic-panel` run as the user:
+This client exists: `/bin/greetd-login` ([userland/greetdlogin](../../userland/greetdlogin/src/main.rs)) reads the password from stdin and starts the session from `cosmic.desktop`'s `Exec=`. One command on the development machine logs in and waits until `cosmic-comp` and `cosmic-panel` run as the user:
 
 ```sh
 LEANDROS_REMOTE=<ip> scripts/desktop-login.sh <credentials-file>   # file: user=NAME / pass=PASSWORD lines

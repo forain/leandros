@@ -65,16 +65,19 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 ### 8. [Hardware](hardware/README.md)
 - [Virtual machines](hardware/virtual-machines.md) — QEMU, HVF/KVM/TCG, UTM
 - [Raspberry Pi 5](hardware/raspberry-pi-5.md) — building, SD card preparation, bring-up
+- [Laptop](hardware/laptop.md) — the EliteBook 840 G5
 - [PC hardware](hardware/pc.md) — USB boot, USB input, NVIDIA, r8169, HD Audio, storage on a slow stick
 - [AWS EC2](hardware/aws-ec2.md) — image and AMI tooling, ENA, IMDS first boot
 - [Drivers](hardware/drivers.md) — PCI, virtio, SDHCI, USB, Wi-Fi
 
 ### 9. [Development](development/README.md)
-- [Workflow](development/workflow.md) — machines, work lanes, the QEMU driver
+- [Workflow](development/workflow.md) — machines, work lanes, FleetCI, the QEMU driver
 - [Testing](development/testing.md) — regression suites and how to trust them
 - [Remote machines](development/remote.md) — SSH to the laptop/PC, trial kernels, `netwatch=`
 - [Debugging](development/debugging.md) — watchdog lines, task dumps, capture pitfalls
 - [Profiling](development/profiling.md) — `pcsample` and `pcprof`
+- [perfab](development/perfab.md) — LeandrOS against Linux on the same machine; [performance notes](development/README.md#pages)
+- [farmvm](development/farmvm.md) — a large guest that runs tests itself
 - [Self-hosting](development/selfhost.md) — building the kernel inside a LeandrOS guest
 - [Methodology](development/methodology.md) — measuring at the destination, refuted premises
 - [Conventions](development/conventions.md) — project rules for code and commits
