@@ -1,0 +1,208 @@
+//! Phase 11: written pages of a daemon that takes its time. Nothing is lost however long a WRITE is not answered; sync(2), a
+//! killed process, umount -l and umount -f do not wait for it; an error answer reaches every descriptor once.
+use super::*;
+use leandros_libc::syscall::{syscall0, syscall1, syscall3, syscall5};
+
+#[cfg(target_arch = "x86_64")] mod nr { pub const MSYNC: usize = 26; pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const PPOLL: usize = 271; }
+#[cfg(target_arch = "aarch64")] mod nr { pub const MSYNC: usize = 227; pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const PPOLL: usize = 73; }
+
+const M11: &[u8] = b"/tmp/fusemnt11\0";
+const F11: &[u8] = b"/tmp/fusemnt11/f\0";
+const FSZ: usize = 8192;
+/// Shared with the daemon. Words: 0 = keep WRITEs without an answer, 1 = the errno to answer them with, 2 = WRITEs that wait,
+/// 3 = RELEASEs. From byte 4096 on: the bytes of "f".
+static mut SH: *mut u32 = core::ptr::null_mut();
+unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
+unsafe fn set(i: usize, v: u32) { SH.add(i).write_volatile(v); }
+unsafe fn byte(i: usize) -> u8 { SH.cast::<u8>().add(4096 + i).read_volatile() }
+
+unsafe fn attr11(b: &mut [u8], n: u64) {
+    p64(b, 0, n); p64(b, 8, if n == 1 { 4096 } else { FSZ as u64 }); p32(b, 60, if n == 1 { 0o040755 } else { 0o100666 }); p32(b, 64, 1); p32(b, 80, 4096);
+}
+
+unsafe fn daemon11(fd: i32) -> ! {
+    static mut REQ: [u8; 70000] = [0; 70000];
+    static mut OUT: [u8; 16384] = [0; 16384];
+    static mut KEPT: [(u64, u32, u32); 64] = [(0, 0, 0); 64];
+    let mut kept = 0usize;
+    let answer = |out: &mut [u8], uniq: u64, err: i32, blen: usize| {
+        p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        write(fd, out.as_ptr(), 16 + blen);
+    };
+    loop {
+        let out = &mut *(&raw mut OUT);
+        if sh(0) == 0 && kept != 0 {
+            for i in 0..kept {
+                let (uniq, off, sz) = KEPT[i];
+                let e = -(sh(1) as i32);
+                p64(&mut out[16..], 0, sz as u64);
+                if e != 0 { answer(out, uniq, e, 0); } else {
+                    // Only now does the file have the bytes.
+                    let from = (&raw const HELD).cast::<u8>().add(i * 4096);
+                    core::ptr::copy_nonoverlapping(from, SH.cast::<u8>().add(4096 + off as usize), sz as usize);
+                    answer(out, uniq, 0, 8);
+                }
+            }
+            kept = 0;
+            set(2, 0);
+        }
+        let mut pf = [0u8; 8];
+        pf[0..4].copy_from_slice(&fd.to_le_bytes()); pf[4] = 1;
+        let ts = [0i64, 20_000_000];
+        if syscall5(nr::PPOLL, pf.as_mut_ptr() as usize, 1, ts.as_ptr() as usize, 0, 0) <= 0 { continue; }
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
+        if n < 40 { exit(0); }
+        let rq = &REQ[..n as usize];
+        let (op, uniq, node) = (u32at(rq, 4), u64at(rq, 8), u64at(rq, 16));
+        let body = &rq[40..];
+        for x in out[..256].iter_mut() { *x = 0; }
+        let (mut err, mut blen) = (0i32, 0usize);
+        match op {
+            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 4096); blen = 64; }
+            2 | 36 | 42 => continue,
+            1 if body == b"f\0" => { p64(&mut out[16..], 0, 2); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr11(&mut out[56..], 2); blen = 128; }
+            1 => err = -2,
+            3 | 4 => { p64(&mut out[16..], 0, 1000); attr11(&mut out[32..], node); blen = 104; }
+            14 => { p64(&mut out[16..], 0, 1); p32(&mut out[16..], 8, 2); blen = 16; } // FOPEN_KEEP_CACHE
+            27 => { p64(&mut out[16..], 0, 1); blen = 16; }
+            15 => {
+                let (off, sz) = (u64at(body, 8) as usize, u32at(body, 16) as usize);
+                let e = FSZ.min(off + sz);
+                for i in off..e { out[16 + i - off] = byte(i); }
+                blen = e.saturating_sub(off);
+            }
+            16 => {
+                let (off, sz) = (u64at(body, 8) as usize, u32at(body, 16) as usize);
+                if off + sz > FSZ || sz > 4096 || kept == 64 { err = -27; } else {
+                    core::ptr::copy_nonoverlapping(body[40..].as_ptr(), (&raw mut HELD).cast::<u8>().add(kept * 4096), sz);
+                    KEPT[kept] = (uniq, off as u32, sz as u32);
+                    kept += 1;
+                    set(2, kept as u32);
+                    continue;
+                }
+            }
+            18 => set(3, sh(3) + 1),
+            17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            25 | 20 | 28 | 29 | 38 => {}
+            _ => err = -38,
+        }
+        answer(out, uniq, err, blen);
+    }
+}
+static mut HELD: [u8; 64 * 4096] = [0; 64 * 4096];
+
+unsafe fn mount11() -> i32 {
+    mkdir(M11.as_ptr(), 0o755);
+    let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if fd < 0 { return -1; }
+    for i in 0..4 { set(i, 0); }
+    let pid = fork();
+    if pid == 0 { daemon11(fd); }
+    let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    o[3] = b'0' + (fd / 100 % 10) as u8; o[4] = b'0' + (fd / 10 % 10) as u8; o[5] = b'0' + (fd % 10) as u8;
+    let r = mount(b"t11\0".as_ptr(), M11.as_ptr(), b"fuse.t11\0".as_ptr(), 0, o.as_ptr());
+    close(fd);
+    if r != 0 { kill_child(pid); return -1; }
+    pid
+}
+unsafe fn until(ms: u32, f: impl Fn() -> bool) -> bool {
+    for _ in 0..ms / 10 { if f() { return true; } usleep(10_000); }
+    f()
+}
+/// A process that stores `c` at `at` through a shared mapping of "f", then runs `end` (its result is the exit status).
+unsafe fn storer(at: usize, c: u8, end: impl FnOnce(i32, *mut u8) -> i32) -> i32 {
+    let p = fork();
+    if p != 0 { return p; }
+    let f = open(F11.as_ptr(), O_RDWR, 0);
+    let m = mmap(core::ptr::null_mut(), FSZ, 3, 1, f, 0);
+    if f < 0 || m as isize == -1 { exit(99); }
+    *m.add(at) = c;
+    exit(end(f, m))
+}
+unsafe fn msync11(m: *mut u8) -> i32 { -syscall3(nr::MSYNC, m as usize, FSZ, 4) as i32 }
+
+pub unsafe fn phase11() {
+    let p = mmap(core::ptr::null_mut(), 4096 + FSZ, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
+    if p as isize == -1 { verdict(b"fuse11_shared_page", false); return; }
+    SH = p as *mut u32;
+    let dp = mount11();
+    verdict(b"fuse11_mount", dp > 0);
+    if dp <= 0 { return; }
+
+    // msync waits longer than the 30 s after which the page used to be thrown away; sync(2) does not wait for it
+    set(0, 1);
+    let w = storer(10, b'A', |_, m| unsafe { msync11(m) });
+    let sent = until(5000, || sh(2) == 1);
+    let s = fork();
+    if s == 0 { syscall0(nr::SYNC); exit(0); }
+    let synced = phase8::wait_ms(s, 8000) == 0;
+    if !synced { kill_child(s); }
+    let waits = phase8::wait_ms(w, 35_000) == -1 && byte(10) == 0;
+    set(0, 0);
+    let r = if waits { phase8::wait_ms(w, 5000) } else { -2 };
+    if r == -1 { kill_child(w); }
+    say(b"  sent="); num(sent as i64); say(b" msync="); num(r as i64); say(b" byte="); num(byte(10) as i64); say(b"\n");
+    verdict(b"fuse11_slow_answer_loses_nothing", sent && waits && r == 0 && byte(10) == b'A');
+    verdict(b"fuse11_sync_does_not_wait", synced);
+
+    // a process that is killed while it waits ends; its page arrives, and its handle is released after that
+    set(0, 1);
+    let w = storer(20, b'B', |_, m| unsafe { msync11(m) });
+    let sent = until(5000, || sh(2) == 1);
+    let rel = sh(3);
+    syscall2(SYS_KILL, w as usize, 9);
+    let died = phase8::wait_ms(w, 8000) != -1;
+    let early = sh(3) != rel || byte(20) != 0;
+    set(0, 0);
+    let came = until(20_000, || byte(20) == b'B');
+    let released = until(20_000, || sh(3) != rel);
+    say(b"  died="); num(died as i64); say(b" early="); num(early as i64); say(b" came="); num(came as i64); say(b" released="); num(released as i64); say(b"\n");
+    verdict(b"fuse11_killed_writer_loses_nothing", sent && died && !early && came && released);
+
+    // a late error: fsync of each descriptor that was open says so once
+    let (a, b) = (open(F11.as_ptr(), O_RDWR, 0), open(F11.as_ptr(), O_RDWR, 0));
+    set(0, 1); set(1, 28);
+    let w = storer(30, b'C', |_, m| unsafe { syscall3(nr::MSYNC, m as usize, FSZ, 1) as i32 }); // MS_ASYNC
+    let sent = until(20_000, || sh(2) == 1);
+    set(0, 0);
+    until(5000, || sh(2) == 0);
+    let e = [syscall1(nr::FSYNC, a as usize), syscall1(nr::FSYNC, a as usize), syscall1(nr::FSYNC, b as usize), syscall1(nr::FSYNC, b as usize)];
+    set(1, 0);
+    if phase8::wait_ms(w, 5000) == -1 { kill_child(w); }
+    close(a); close(b);
+    say(b"  fsync="); for x in e { num(x as i64); say(b" "); } say(b"\n");
+    verdict(b"fuse11_late_error_once_per_descriptor", sent && e == [-28, 0, -28, 0]);
+
+    // umount -l comes back at once, and the page still reaches the daemon
+    set(0, 1);
+    let w = storer(40, b'D', |_, m| unsafe { syscall3(nr::MSYNC, m as usize, FSZ, 1) as i32 });
+    let sent = until(20_000, || sh(2) == 1);
+    let u = fork();
+    if u == 0 { exit(if umount2(M11.as_ptr(), 2) == 0 { 0 } else { 1 }); }
+    let quick = phase8::wait_ms(u, 5000);
+    if quick == -1 { kill_child(u); }
+    let gone = stat_mode_size(F11).is_none();
+    set(0, 0);
+    let came = until(10_000, || byte(40) == b'D');
+    if phase8::wait_ms(w, 5000) == -1 { kill_child(w); }
+    say(b"  umount -l="); num(quick as i64); say(b" gone="); num(gone as i64); say(b" came="); num(came as i64); say(b"\n");
+    verdict(b"fuse11_lazy_umount_writes_the_rest", sent && quick == 0 && gone && came);
+    usleep(500_000);
+    kill_child(dp);
+
+    // umount -f ends the waits with an error
+    let dp = mount11();
+    if dp <= 0 { verdict(b"fuse11_forced_umount_ends_waits", false); return; }
+    set(0, 1);
+    let w = storer(50, b'E', |_, m| unsafe { msync11(m) });
+    let sent = until(5000, || sh(2) == 1);
+    let u = fork();
+    if u == 0 { exit(if umount2(M11.as_ptr(), 1) == 0 { 0 } else { 1 }); }
+    let quick = phase8::wait_ms(u, 5000);
+    if quick == -1 { kill_child(u); }
+    let r = phase8::wait_ms(w, 5000);
+    if r == -1 { kill_child(w); }
+    say(b"  umount -f="); num(quick as i64); say(b" msync="); num(r as i64); say(b"\n");
+    verdict(b"fuse11_forced_umount_ends_waits", sent && quick == 0 && r > 0);
+    kill_child(dp);
+}

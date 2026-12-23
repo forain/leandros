@@ -208,7 +208,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   load; the built-in server creates it itself). rmmod is EBUSY while any open file description of the device lives.
 * **mount**: `mount_module` (no block device); `fd=N` -> `kapi_fd_chrdev` -> the connection; `FuseFs` is the `Fs` the shim wraps. The type pin
   keeps the module while mounted. `umount` is EBUSY with open files (like the built-in), the kernel calls `Fs::shutdown` which FORGETs every node
-  and sends DESTROY (bounded 300 ms) before the connection is released. Mount flags `nosuid`/`noexec` now apply to every module mount.
+  and sends DESTROY (bounded 300 ms) before the connection is released. It first writes back what is dirty and waits for the daemon; `umount -f` calls the optional slot `umount_begin` before that, which aborts the connection. Mount flags `nosuid`/`noexec` now apply to every module mount.
 * **Without `allow_other`** only the mounting uid/gid reaches the mount: `kapi_serve_set_owner(sb, uid, gid)` (called from `bind_kernel_serve`) arms
   `Serve::set_owner_only`, checked at `handle` entry for every request except close (an open descriptor keeps working, as in Linux).
 * **Page cache**: `FuseFs` runs `fscore::filemap::Fm` over `ModKStore`; its key space comes from `kapi_serve_sbid` (`Serve::sb_id`). The kernel's

@@ -12860,7 +12860,7 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+    let r = fuse_server::unmount(target_str, umount_flags & 1 != 0, umount_flags & 2 != 0, &crate::fstype::spawn_unmount);
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)

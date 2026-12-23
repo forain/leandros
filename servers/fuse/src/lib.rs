@@ -82,6 +82,9 @@ pub(crate) struct Conn {
     pub seq: u64,
     /// Replies taken from the daemon so far (a stalled-writeback latch clears when this moves).
     pub nreplies: u64,
+    /// `nreplies` when the write-back of an ending process gave up waiting (`u64::MAX`: never): until the daemon answers
+    /// something again, others that end do not wait at all.
+    pub stalled: u64,
     pub init: transport::InitInfo,
     pub default_perms: bool,
     /// Requests go through `fscore::serve` over a `FuseFs` (else the legacy path walker in ops.rs).
@@ -248,7 +251,7 @@ pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], how
 
 pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2], how: &Wait) -> Result<u64, i32> {
     // What must reach the daemon never waits here: written pages and the last requests of a handle.
-    let must = how.nosig || how.keep;
+    let must = how.nosig || how.keep || how.nowait;
     let unique = loop {
         {
             let mut g = CONNS.lock();
@@ -257,14 +260,14 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
             if must || cn.left_of(c.uid) < 2 * MAX_LEFT {
                 let u = cn.next_unique; cn.next_unique += 2;
                 // Written pages may go out for somebody else than the writer.
-                let uid = if how.nosig { None } else { Some(c.uid) };
-                cn.inflight.push(Req { unique: u, op, who: Who::Caller, held, uid });
+                let uid = if how.nosig || how.nowait { None } else { Some(c.uid) };
+                let who = if how.nowait { cn.nleft += 1; Who::Left } else { Who::Caller };
+                cn.inflight.push(Req { unique: u, op, who, held, uid });
                 cn.pending.push_back(build(op, u, nodeid, c, parts));
                 cn.seq += 1;
                 break u;
             }
         }
-        if how.deadline != 0 && kenv::monotonic_ns() >= how.deadline { return Err(ETIMEDOUT); }
         if kenv::has_signal() { return Err(-4); }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
@@ -275,8 +278,8 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
     Ok(unique)
 }
 
-/// Requests the daemon has taken whose caller went away, for one user of a connection. With this many only SIGKILL and a
-/// deadline still end a wait of that user (on Linux nothing at all does once the daemon has the request, so a task never has
+/// Requests the daemon has taken whose caller went away, for one user of a connection. With this many only SIGKILL
+/// still ends a wait of that user (on Linux nothing at all does once the daemon has the request, so a task never has
 /// more than one). With twice as many their new requests wait, until a signal, for the daemon to answer some: it cannot make
 /// the kernel keep more and more of them, and nobody else notices.
 const MAX_LEFT: usize = 1024;
@@ -295,18 +298,29 @@ impl Conn {
         self.seq += 1;
     }
 }
-const ETIMEDOUT: i32 = -110;
+/// How long the write-back of a process that ends still waits for one answer, as long as the daemon answers anything at all.
+const EXIT_GRACE_NS: u64 = 1_000_000_000;
 
-/// Wait for the answer to `unique` as `how` says. After a signal or at the deadline a request the daemon has not read yet is
+/// Wait for the answer to `unique` as `how` says. After a signal a request the daemon has not read yet is
 /// taken back; one it has read stays noted as `Left` until its answer comes.
 pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> {
     // Too many were given up already: only SIGKILL counts.
     let mut full = false;
+    let start = kenv::monotonic_ns();
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
-        let late = how.deadline != 0 && kenv::monotonic_ns() >= how.deadline;
-        if late || (!how.nosig && if full { kenv::store().fatal() } else { kenv::has_signal() }) {
-            let err = if late { ETIMEDOUT } else { -4 };
+        // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
+        let end = if how.nosig {
+            kenv::store().fatal() && {
+                let mut g = CONNS.lock();
+                conn_g(&mut g, ci, gen).map_or(true, |cn| {
+                    if kenv::monotonic_ns() - start >= EXIT_GRACE_NS { cn.stalled = cn.nreplies; }
+                    cn.stalled == cn.nreplies
+                })
+            }
+        } else if full { kenv::store().fatal() } else { kenv::has_signal() };
+        if end {
+            let err = -4;
             // The request leaves the queue here and is freed after the lock.
             let mut _unread = None;
             let (left, read) = {
@@ -318,10 +332,10 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wai
                 let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
                 match at {
                     Some(k) if !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); (false, false) }
-                    _ if !late && !full && cn.left_of(c.uid) >= MAX_LEFT => { full = true; continue; }
+                    _ if !how.nosig && !full && cn.left_of(c.uid) >= MAX_LEFT => { full = true; continue; }
                     _ => {
                         cn.inflight[i].who = Who::Left; cn.nleft += 1;
-                        if at.is_none() { cn.interrupt(unique); }
+                        if at.is_none() && !how.nosig { cn.interrupt(unique); }
                         (true, at.is_none())
                     }
                 }
@@ -329,9 +343,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wai
             if read { kenv::wake_class(POLL_CLASS, 1); }
             return Err(Fail { err, left });
         }
-        let mut until = kenv::monotonic_ns() + 2_000_000;
-        if how.deadline != 0 { until = until.min(how.deadline); }
-        kenv::poll_prepare_until(until);
+        kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         if let Some(r) = take_reply(ci, gen, unique) { kenv::poll_cancel(); return r.map_err(Fail::from); }
         kenv::poll_commit();
     }
@@ -386,7 +398,7 @@ pub fn dev_open(open_id: u32) {
         open_id, mounted: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
         allow_other: false, rdonly: false, next_unique: 2, no_interrupt: false, pending: VecDeque::new(),
         inflight: Vec::new(), nleft: 0, replies: Vec::new(), init_done: false,
-        max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0,
+        max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0, stalled: u64::MAX,
         init: transport::InitInfo::default(), default_perms: false,
         #[cfg(feature = "kernel")] serve: None,
         fsx: None,
@@ -452,7 +464,7 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     drop(g);
     match got {
         Got::Wake => kenv::wake_class(POLL_CLASS, 1),
-        Got::Left(nodes) => if let Some(f) = fsx { f.answered(nodes) },
+        Got::Left(nodes, res) => if let Some(f) = fsx { f.answered(nodes, unique, res) },
         Got::Nothing => {}
         Got::Unknown => return -2,
     }
@@ -512,8 +524,9 @@ fn dev_handle(msg: &Message, _caller: u32, _port: u32) -> Message {
 enum Got {
     /// Its caller waits.
     Wake,
-    /// Its caller went away on a signal or a deadline; the nodes that were held for it.
-    Left([u64; 2]),
+    /// Its caller went away on a signal or never waited: the nodes that were held for it, and the error or the first word of
+    /// the answer (a WRITE: how much was written).
+    Left([u64; 2], Result<u32, i32>),
     Nothing,
     /// There is no such request, or not any more.
     Unknown,
@@ -539,7 +552,12 @@ fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
     }
     match cn.inflight[i].who {
         Who::Nobody => { cn.inflight.remove(i); return Got::Nothing; }
-        Who::Left => { cn.nleft -= 1; return Got::Left(cn.inflight.remove(i).held); }
+        Who::Left => {
+            cn.nleft -= 1;
+            cn.nreplies += 1;
+            let res = if err < 0 { Err(err) } else { Ok(if body.len() >= 4 { u32_at(&body, 0) } else { 0 }) };
+            return Got::Left(cn.inflight.remove(i).held, res);
+        }
         Who::Caller => {}
     }
     // A second answer before the caller took the first one.
@@ -561,7 +579,7 @@ fn abort(open_id: u32) {
     let fsx = cn.fsx.clone();
     if !cn.mounted { g[ci] = None; }
     drop(g);
-    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.held); } }
+    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.held, r.unique, Err(ENOTCONN)); } }
     kenv::wake_poll();
 }
 
@@ -614,9 +632,14 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
     Ok(ci)
 }
 
-/// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount.
+/// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount. The
+/// daemon of a `fuseblk` mount writes its device then: umount waits for the answer, as on Linux, or for SIGKILL.
 fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     let c = Cr { uid: 0, gid: 0, pid: 0 };
+    #[cfg(feature = "kernel")]
+    let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.dev.is_some());
+    #[cfg(not(feature = "kernel"))]
+    let blk = false;
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, open_id) else { return };
@@ -628,8 +651,8 @@ fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     kenv::wake_poll();
     let end = kenv::monotonic_ns() + 300_000_000;
     loop {
-        let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || cn.pending.is_empty() && cn.inflight.is_empty(), None => true } };
-        if done || kenv::monotonic_ns() > end { break; }
+        let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || if blk { !cn.inflight.iter().any(|e| e.op == DESTROY) } else { cn.pending.is_empty() && cn.inflight.is_empty() }, None => true } };
+        if done || if blk { kenv::store().fatal() } else { kenv::monotonic_ns() > end } { break; }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
     }
@@ -709,27 +732,66 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
     0
 }
 
-/// umount(2) of the FUSE mount at `prefix`. `force`: MNT_FORCE/MNT_DETACH.
+/// umount(2) of the FUSE mount at `prefix`. Written pages the daemon does not have yet: plain, wait for it (SIGKILL: EINTR and
+/// the mount stays); `force` (MNT_FORCE), abort the connection as Linux does, they are lost; `detach` (MNT_DETACH), the mount
+/// leaves the tree now and `spawn` runs the rest in a thread that waits (false: it could not, the caller waits itself).
 #[cfg(feature = "kernel")]
-pub fn unmount(prefix: &str, force: bool) -> isize {
-    let Some(ci) = ({ let g = CONNS.lock(); g.iter().position(|c| c.as_ref().map_or(false, |c| c.mounted && c.prefix == prefix)) })
-        else { return -22 };
-    let (alive, busy, p) = {
+pub fn unmount(prefix: &str, force: bool, detach: bool, spawn: &dyn Fn(alloc::boxed::Box<dyn FnOnce() + Send>) -> bool) -> isize {
+    let find = |g: &mut Vec<Option<Conn>>| g.iter().position(|c| c.as_ref().map_or(false, |c| c.mounted && c.prefix == prefix));
+    let look = || {
         let mut g = CONNS.lock();
+        let ci = find(&mut g)?;
         let cn = conn_mut(&mut g, ci).unwrap();
-        (!cn.dead, cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0), cn.port)
+        let busy = cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0);
+        Some((ci, cn.open_id, busy, cn.dead, cn.dev.is_some(), cn.fsx.clone()))
     };
-    if busy && !force { return -16; }
+    let Some((_, open_id, busy, dead, blk, fsx)) = look() else { return -22 };
+    if busy && !force && !detach { return -16; }
+    let mut later = false;
+    if force { abort(open_id); }
+    else if let Some(f) = fsx.filter(|_| !dead) {
+        use fscore::SuperOps;
+        if detach { later = f.sync_fs(false) == Err(fscore::EAGAIN) || blk; }
+        else {
+            if f.sync_fs(true) == Err(fscore::Errno(4)) { return -4; }
+            // Opened, or gone, while this waited.
+            match look() { Some((_, o, b, ..)) if o == open_id => if b { return -16; }, _ => return -22 }
+        }
+    }
+    let ci = {
+        let mut g = CONNS.lock();
+        let Some(ci) = find(&mut g) else { return -22 };
+        // Nobody finds it by its path any more.
+        conn_mut(&mut g, ci).unwrap().prefix = "";
+        ci
+    };
+    // Files that are still open keep working until the rest is done.
+    vfs_server::unregister_mount_keep_fast(prefix);
+    if !(later && spawn(alloc::boxed::Box::new(move || unmount_rest(ci)))) { unmount_rest(ci); }
+    0
+}
+
+/// The mount on connection `ci` has left the tree (a mounted connection keeps its slot): write back what is left, tell the
+/// daemon, free everything. An abort of the connection ends every wait here.
+#[cfg(feature = "kernel")]
+fn unmount_rest(ci: usize) {
+    use fscore::SuperOps;
+    let (alive, p, fsx) = {
+        let mut g = CONNS.lock();
+        let Some(cn) = conn_mut(&mut g, ci) else { return };
+        (!cn.dead, cn.port, cn.fsx.clone())
+    };
     if alive {
+        if let Some(f) = fsx { let _ = f.sync_fs(true); }
         // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
         let sv = { let mut g = CONNS.lock(); conn_mut(&mut g, ci).and_then(|c| c.serve.clone()) };
         if let Some(sv) = sv { sv.drop_caches(); }
         send_destroy_wait(ci, None);
     }
-    vfs_server::unregister_mount(prefix);
+    fscore::fast::detach(p);
     port::close(p);
     let mut g = CONNS.lock();
-    let cn = conn_mut(&mut g, ci).unwrap();
+    let Some(cn) = conn_mut(&mut g, ci) else { return };
     if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
     let fsx = cn.fsx.take();
     cn.mounted = false;
@@ -739,5 +801,4 @@ pub fn unmount(prefix: &str, force: bool) -> isize {
     if drop_it { g[ci] = None; }
     drop(g);
     if let Some(x) = fsx { x.pc_shutdown(); }
-    0
 }

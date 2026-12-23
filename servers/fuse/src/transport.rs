@@ -20,10 +20,10 @@ pub struct InitInfo {
 /// How to wait for an answer. Default: to its end or a signal.
 #[derive(Clone, Copy, Default)]
 pub struct Wait {
-    /// Monotonic ns, 0 = none: ETIMEDOUT when the server stays silent.
-    pub deadline: u64,
-    /// No signal interrupts it (writeback WRITEs): only the deadline or a dead connection ends it.
+    /// No signal interrupts it (writeback WRITEs): only a dead connection or, after a moment, the end of the process does.
     pub nosig: bool,
+    /// There is no `wait`: the request is `Left` from the start, its answer goes to `FuseFs::answered`.
+    pub nowait: bool,
     /// The server gets the request in any case (RELEASE), also when the caller stops waiting before the server read it.
     pub keep: bool,
 }
@@ -42,12 +42,12 @@ pub trait FuseTransport: Send + Sync {
     fn wait(&self, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail>;
     /// Queue a request that gets no reply (FORGET, BATCH_FORGET).
     fn post(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]);
-    /// Replies received so far (the daemon is alive and answering while this moves).
-    fn replies(&self) -> u64 { 0 }
     /// Answer a notify RETRIEVE: a `NOTIFY_REPLY` request carrying the server's `notify_unique`.
     fn reply_notify(&self, _unique: u64, _nodeid: u64, _parts: &[&[u8]]) {}
     fn init(&self) -> InitInfo;
     fn dead(&self) -> bool;
+    /// End the connection: every request fails (umount -f).
+    fn abort(&self) {}
     /// The mount is going away: DESTROY (bounded wait) and release the connection.
     fn destroy(&self) {}
 }
@@ -60,15 +60,12 @@ impl FuseTransport for DevTransport {
     fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2], how: &Wait) -> Result<u64, i32> { crate::push_g(self.ci, Some(self.open_id), op, nodeid, c, parts, held, how) }
     fn wait(&self, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> { crate::wait_g(self.ci, Some(self.open_id), unique, c, how) }
     fn post(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) { crate::post_g(self.ci, Some(self.open_id), op, nodeid, c, parts) }
-    fn replies(&self) -> u64 {
-        let mut g = crate::CONNS.lock();
-        crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(0, |c| c.nreplies)
-    }
     fn reply_notify(&self, unique: u64, nodeid: u64, parts: &[&[u8]]) { crate::notify_reply_g(self.ci, Some(self.open_id), unique, nodeid, parts) }
     fn init(&self) -> InitInfo {
         let mut g = crate::CONNS.lock();
         crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(InitInfo::default(), |c| c.init)
     }
+    fn abort(&self) { crate::abort(self.open_id) }
     #[cfg(feature = "module")]
     fn destroy(&self) { crate::conn_destroy(self.ci, self.open_id) }
     fn dead(&self) -> bool {

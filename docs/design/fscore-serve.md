@@ -134,10 +134,16 @@ mount option `fscore=0|1` per mount.
   `WRITE` with `FUSE_WRITE_CACHE` using the credentials and handle of a writable open of the inode (`writer_of`).
   Write back happens on FLUSH/release (before the handle goes), `fsync`, `sync_fs`, SETATTR, `SEEK_DATA/HOLE`, direct
   write, fallocate, unmount, and the dirty throttle; then the kernel's mtime/ctime is pushed with SETATTR and the
-  overlay dropped. Writeback `WRITE`s carry a 30 s deadline (a dead connection fails them at once): the page is dropped
-  and the error is recorded in the inode's errseq (seen once per handle by fsync/flush), so a silent daemon cannot
-  wedge a flush for good. The kernel thread `fuse-flush` writes what stayed dirty for a 5 s round; writers are throttled
-  by `balance_dirty`.
+  overlay dropped. A writeback `WRITE` waits for its answer without a limit; only an error answer or the end of the
+  connection fails it. The page is clean then and the error is recorded in the inode's errseq (seen once per handle by
+  fsync/flush). Who waits: fsync, close, a throttled writer, plain umount. SIGKILL ends that wait after at most a second
+  without an answer: the WRITE stays in `Pc::late` until it is answered, pages that were not sent stay dirty, and the
+  closed handle stays in `Pc::closing` until the daemon has them all. Who does not wait: the kernel thread `fuse-flush`
+  (writes what stayed dirty for a 5 s round, at most `MAX_BACKGROUND` batches per connection at a time), sync(2) (so
+  also suspend and shutdown; it waits for room to send, at most a second without progress), msync(MS_ASYNC),
+  `drop_caches`, RELEASE. Memory reclaim never writes FUSE pages. `umount -f` aborts the connection and loses what was not
+  written, `umount -l` leaves the rest to a thread that waits for the daemon or its end. READs and WRITEs of a range wait
+  for a `late` WRITE of it. Writers are throttled by `balance_dirty`.
   Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
   `HANDLE_KILLPRIV` negotiation is needed.
 * **Notify**: `INVAL_INODE` with `off < 0` = attributes only, `len 0` = to EOF; pages are dropped only when none are

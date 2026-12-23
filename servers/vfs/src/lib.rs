@@ -17287,7 +17287,9 @@ fn handle_sync() -> Message {
     // Collect the ports first, then release MOUNTS: call_port re-enters the
     // server, and holding the mount table across that invites a deadlock.
     let (ports, n) = ports;
+    let remote = |p: u32| fscore::serve::get(p).filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE));
     for &port in &ports[..n] {
+        if remote(port).is_some() { continue; }
         let mut proxy = Message::empty();
         proxy.tag = VFS_FSYNC;
         let _ = call_port(port, proxy);
@@ -17298,7 +17300,24 @@ fn handle_sync() -> Message {
         proxy.tag = VFS_FSYNC;
         let _ = call_port(port, proxy);
     }
+    // Last, so that no daemon keeps the others from their disk.
+    for &port in &ports[..n] { if let Some(sv) = remote(port) { sync_remote(&sv); } }
     ok_reply()
+}
+
+/// sync(2) (also of a suspend or a shutdown) of a mount whose server is a process (FUSE). As on Linux it sends what is dirty and
+/// does not wait for the answers. It waits for room to send, but only for a second without progress.
+fn sync_remote(sv: &fscore::serve::Serve) {
+    use fscore::filemap::PageStore;
+    let store = &fscore::kstore::KSTORE;
+    let dirty = || fscore::fast::key_range_of_port(sv.port()).map_or(0, |(lo, hi)| store.dirty_in(lo, hi));
+    let (mut least, mut since) = (usize::MAX, sched::monotonic_ns());
+    while sv.fs.sync_fs(false) == Err(fscore::EAGAIN) {
+        let (n, now) = (dirty(), sched::monotonic_ns());
+        if n < least { (least, since) = (n, now); }
+        if n == 0 || now - since > 1_000_000_000 || store.fatal() { return; }
+        store.wait();
+    }
 }
 
 /// sync(2) of the one mount on `port` (syncfs of an overlay syncs its layers with it). 0 or -errno.
