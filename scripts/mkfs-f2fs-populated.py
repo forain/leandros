@@ -188,8 +188,8 @@ def _check_greetd_fresh(path):
 # mtime and ctime at these offsets (servers/f2fs INO_ATIME..INO_CTIME_NS; this
 # volume format is not Linux's). Left zero, every staged file stat'ed as
 # 1970-01-01 00:00. Files copied from the host carry their source's mtime;
-# directories and generated content the build time (SOURCE_DATE_EPOCH when
-# set, for a reproducible image).
+# directories and generated content the build time (SOURCE_DATE_EPOCH; build-all.sh
+# sets it to the commit's time, for a reproducible image).
 INO_ATIME, INO_MTIME, INO_CTIME = 36, 48, 60
 BUILD_TIME = int(os.environ.get("SOURCE_DATE_EPOCH") or __import__("time").time())
 
@@ -1111,7 +1111,7 @@ def main():
                 except Exception:
                     _rev = "unknown"
                 _info = _tf.NamedTemporaryFile("w", suffix=".info", delete=False)
-                _info.write(f"{_rev} {_tm.strftime('%Y-%m-%dT%H:%M:%S')} flashed\n")
+                _info.write(f"{_rev} {_tm.strftime('%Y-%m-%dT%H:%M:%S', _tm.gmtime(BUILD_TIME))} flashed\n")
                 _info.close()
                 for _slot in ("good", "trial"):
                     _d = f"/boot/pi/{_slot}"

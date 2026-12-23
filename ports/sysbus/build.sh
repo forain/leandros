@@ -33,7 +33,7 @@ for arch in "${ARCHES[@]}"; do
   ( cd "$HERE" && \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    RUSTFLAGS="-C relocation-model=static" \
+    RUSTFLAGS="-C relocation-model=static --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
     cargo "+$PIN" build --release --locked --target "$target" )
   install -d "$SHIP/$arch/usr/libexec"
   install -m 0755 "$HERE/target/$target/release/leandros-sysbus" \

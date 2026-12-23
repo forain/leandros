@@ -271,6 +271,8 @@ build_openrm() {
 KTAG_REV="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"
 git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || KTAG_REV="$KTAG_REV-dirty"
 KTAG_TIME="$(date -u +%Y%m%dT%H%MZ)"
+# The root image carries the time of its commit, not of the build, so two builds of one commit are equal.
+KTAG_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT_DIR" log -1 --format=%ct 2>/dev/null || date +%s)}"
 
 # Cargo compares the content of the sources, not their times: a file put back with an old time (mv x.bak x, cp -p) would
 # otherwise leave the old binary, and a checkout that only renews times would compile everything again. Every cargo call
@@ -1559,7 +1561,7 @@ for arch in "${ARCHS[@]}"; do
     # The packer reports what it read. The image also names the revision (aarch64 /boot/pi/*/info).
     root_out=(--out "f2fs-data0-$arch.img" --out "f2fs-data0-$arch.img.gpu")
     [[ "${LEANDROS_IMAGE_STRICT:-0}" == 0 ]] || root_out+=(--out "f2fs-data0-$arch.img.files")
-    LEANDROS_BUILD_REV="$KTAG_REV" phase mkfs_f2fs_populated step "root-$arch" --trace yes --in "target/final-$arch" --in scripts/f2fslx \
+    LEANDROS_BUILD_REV="$KTAG_REV" SOURCE_DATE_EPOCH="$KTAG_EPOCH" phase mkfs_f2fs_populated step "root-$arch" --trace yes --in "target/final-$arch" --in scripts/f2fslx \
         "${root_out[@]}" -- \
         python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
     # The persistent /home volume (vdc): user data, so never rewritten by a
