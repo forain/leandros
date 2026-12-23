@@ -800,6 +800,12 @@ SUITES = {
                 "/bin/sh -c 'f=/tmp/ph1.$$; rm -f $f; /bin/sh -c \"true | { sleep 1; while :; do echo y; done; }; echo after >$f\" | true; sleep 3; [ -s $f ]; r=$?; rm -f $f; [ $r -eq 0 ]'",
                 # With a PIPE trap a write to a closed pipe is a plain error, the loop goes on (bash: fail1 fail2 fail3) (lane pipehang).
                 "/bin/sh -c '[ \"$({ { trap \"\" PIPE; sleep 1; for i in 1 2 3; do echo y || echo fail$i >&2; done; } | true; } 2>&1 | grep -c ^fail)\" = 3 ]'",
+                # A list in the background goes on when the shell becomes another program or ends, `exec` in it keeps the process, and `$!` of a loop can be killed.
+                "/bin/sh -c 'd=/tmp/.bgx$$; rm -f $d; (sleep 1; echo sub > $d) & exec sh -c \"sleep 4; grep -q sub $d; r=\\$?; rm -f $d; exit \\$r\"'",
+                "/bin/sh -c 'd=/tmp/.bgy$$; rm -f $d; sh -c \"{ sleep 1; echo end; } > $d 2>&1 &\"; sleep 4; grep -q end $d; r=$?; rm -f $d; exit $r'",
+                "/bin/sh -c '(exec sleep 60) & p=$!; sleep 2; kill $p || exit 1; sleep 1; ! kill -0 $p 2>/dev/null'",
+                "/bin/sh -c 'while :; do sleep 0.2; done & p=$!; sleep 1; kill $p && wait; ! kill -0 $p 2>/dev/null'",
+                "/bin/sh -c '(sleep 1; exit 3) & wait $!; [ $? -eq 3 ]'",
                 "/bin/sh -c '/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --append=x && /bin/kexec -u'",
                 # ripgrep (rg): file match, recursive dir walk, stdin, exit codes 0/1.
                 "/bin/sh -c 'rg --version >/dev/null && rg -n root /etc/passwd >/dev/null && rg -l root /etc >/dev/null && echo foo | rg -q foo && { echo foo | rg -q zzz; [ $? -eq 1 ]; }'",

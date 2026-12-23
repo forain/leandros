@@ -55,6 +55,5 @@ mkdir -p /run/udev/rules.d
         break
     done < /proc/klog
 } > /run/udev/rules.d/75-system-disk.rules
-# Not `( ... ) &`: brush runs that inside this process, and it would end with the exec below.
 sh /etc/service/udevd/run coldplug "$boot" $$ &
 exec /sbin/udevd
