@@ -20,6 +20,7 @@ pub mod powercap;
 pub mod thermal;
 pub mod tree;
 pub mod usb;
+pub mod vt;
 
 use alloc::sync::Arc;
 use ipc::{port, Message};
@@ -86,6 +87,7 @@ pub fn mount(rpi5: bool) -> isize {
     dmi::build(&fs);
     usb::build(&fs);
     net::build(&fs);
+    vt::build(&fs);
     let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);

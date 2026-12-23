@@ -216,19 +216,21 @@ struct EvClient {
     /// consumers that were robbing each other.
     open_id: u32,
     pid: u32,
-    /// VT this queue was registered on (1-based, as [`tty_server::vt::active`]
+    /// VT this queue belongs to (1-based, as [`tty_server::vt::active`]
     /// reports it), or **0 for a queue that follows the active VT** rather than
-    /// being pinned to one.
+    /// being pinned to one. See [`settle_vts`].
     ///
-    /// A compositor opens its input devices while it is foreground, so the VT
-    /// that was active at registration is the VT it belongs to; `broadcast`
-    /// then skips it while some other VT is on screen. The console tap keeps 0
+    /// That is the VT of the graphical session the reader runs in, whichever
+    /// is on screen when it opens the device; outside of one, the VT that was
+    /// active at registration. `broadcast` then skips the queue while some
+    /// other VT is on screen. The console tap keeps 0
     /// by definition — the in-kernel line discipline *is* whichever VT is
     /// active, so it can never be off-screen.
     ///
-    /// The failure mode this tag has is worth naming: a device opened while
-    /// backgrounded gets tagged with the background VT and goes silent until
-    /// that VT comes back. That is why registration logs the tag — the symptom
+    /// The failure mode this tag has is worth naming: a device opened outside
+    /// of a graphical session while another VT is on screen gets tagged with
+    /// that VT and goes silent until it comes back. That is why registration
+    /// logs the tag — the symptom
     /// is "input stopped working", and only the tag says why.
     vt: u32,
     events: [input_event; CLIENT_EVENTS],
@@ -422,10 +424,14 @@ impl EvdevState {
             None => { report_clients_full(); return None; }
         };
         let tick = self.tick;
-        // The VT this open belongs to, decided ONCE, here. The console tap
-        // follows the active VT instead of being pinned to one — see
-        // `EvClient::vt`.
-        let vt = if open_id == CONSOLE_OPEN_ID { 0 } else { tty_server::vt::active() as u32 };
+        // The VT this open belongs to, decided ONCE: by `settle_vts`, once the
+        // state lock is free. No event reaches the queue before that. The
+        // console tap follows the active VT instead of being pinned to one —
+        // see `EvClient::vt`.
+        let vt = if open_id == CONSOLE_OPEN_ID { 0 } else {
+            VT_UNSETTLED.store(true, core::sync::atomic::Ordering::Release);
+            VT_NONE_YET
+        };
         let c = &mut self.clients[slot];
         // Reset the bookkeeping only — `events` is 6 KiB and unreachable while
         // `count` is 0, so zeroing it would just be a memset on the open path.
@@ -442,7 +448,6 @@ impl EvdevState {
         c.touched = tick;
         c.revoked = false;
         c.clk = 0;
-        log_registration(dev, open_id, pid, vt);
         Some(slot)
     }
 
@@ -1465,7 +1470,46 @@ fn client_key(msg: &Message) -> (u32, u32) {
     (arg(msg, 4) as u32, arg(msg, 3) as u32)
 }
 
-pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
+pub fn handle(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
+    let r = handle_request(msg, caller_pid, target_port);
+    if VT_UNSETTLED.load(core::sync::atomic::Ordering::Acquire) { settle_vts(); }
+    r
+}
+
+/// `EvClient::vt` of a queue whose VT is not known yet: it matches none.
+const VT_NONE_YET: u32 = u32::MAX;
+/// Some queue has `VT_NONE_YET`.
+static VT_UNSETTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Give every new queue its VT: that of the graphical session its reader
+/// belongs to, whichever VT is on screen when it opens the device, else the
+/// one on screen. Outside the state lock, since the session is found through
+/// the task table.
+fn settle_vts() {
+    VT_UNSETTLED.store(false, core::sync::atomic::Ordering::Release);
+    loop {
+        let f = unsafe { arch_interrupt_save() };
+        let next = STATE.lock().clients.iter().enumerate()
+            .find(|(_, c)| c.in_use && c.vt == VT_NONE_YET)
+            .map(|(i, c)| (i, c.dev_id, c.open_id, c.pid));
+        unsafe { arch_interrupt_restore(f); }
+        let Some((i, dev, open_id, pid)) = next else { return };
+        let session = tty_server::vt::graphical_vt_of(pid);
+        let f = unsafe { arch_interrupt_save() };
+        let mut st = STATE.lock();
+        let vt = session.unwrap_or_else(tty_server::vt::active) as u32;
+        let c = &mut st.clients[i];
+        // The slot may have gone to another open meanwhile, which has its own turn.
+        if c.vt == VT_NONE_YET && c.dev_id == dev && client_matches(c, open_id, pid) && c.pid == pid {
+            c.vt = vt;
+            log_registration(dev, open_id, pid, vt);
+        }
+        drop(st);
+        unsafe { arch_interrupt_restore(f); }
+    }
+}
+
+fn handle_request(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
     let tag = msg.tag;
     let dev_id = arg(msg, 0) as usize;
 

@@ -121,6 +121,8 @@ extern "C" {
     /// `tty-server` for [`chord_key`]; naming it back directly would be a
     /// cycle.
     fn evdev_vt_activated(n: u32);
+    /// Tell the pollers of `/sys/class/tty/tty0/active`. Task context.
+    fn sysfs_vt_switched();
     /// Draw `len` bytes of a text session's output through the framebuffer
     /// console's own VT emulator and flush once. A no-op while the console is
     /// gated off. Task context only.
@@ -1445,6 +1447,8 @@ fn complete_switch(to: usize) {
         PHASE.store(PHASE_IDLE, Ordering::Relaxed);
     }
 
+    unsafe { sysfs_vt_switched() };
+
     // Wake VT_WAITACTIVE sleepers; they park on the poll wait-channel rather
     // than yield-spinning, so nothing else brings them back promptly. A
     // BROADCAST, not the DEVVT tag: `evdev_vt_activated` above queued a
@@ -1454,6 +1458,22 @@ fn complete_switch(to: usize) {
     // broadcast reaches every non-zero mask, so it also wakes the waiters
     // parked on `POLL_TAG_VT_SWITCH` (VT_WAITACTIVE, DevVt polls).
     sched::wake_poll();
+}
+
+/// The VT (1-based) of the graphical session `pid` belongs to: the one whose
+/// `KD_GRAPHICS` was set by `pid`'s process or an ancestor of it (greetd's
+/// session worker, or a compositor for its clients). `None` outside of one.
+/// Task context, no lock held.
+pub fn graphical_vt_of(pid: u32) -> Option<usize> {
+    let owners = { let m = MODES.lock(); core::array::from_fn::<u32, VT_COUNT, _>(|i| if m[i].graphics { m[i].gfx_owner } else { 0 }) };
+    if owners.iter().all(|&o| o == 0) { return None; }
+    let mut p = sched::tgid_of(pid);
+    for _ in 0..64 {
+        if p <= 1 { return None; }
+        if let Some(i) = owners.iter().position(|&o| o == p) { return Some(i + 1); }
+        p = sched::tgid_of(sched::task_ppid(p)?);
+    }
+    None
 }
 
 /// True while a `VT_PROCESS` release is outstanding: the outgoing console has

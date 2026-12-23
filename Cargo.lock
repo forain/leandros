@@ -1196,6 +1196,7 @@ dependencies = [
  "ipc",
  "sched",
  "spin",
+ "tty-server",
  "vfs-server",
 ]
 

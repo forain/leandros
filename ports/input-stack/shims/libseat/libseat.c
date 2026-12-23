@@ -16,7 +16,8 @@
  *   - switch_session() is VT_ACTIVATE when the kernel has VTs (a no-op that
  *     reports success when it does not).
  *   - The seat's VT is put in KD_GRAPHICS for the seat's lifetime (see
- *     seat_take_vt()), as seatd/logind do.
+ *     seat_take_vt()), as seatd/logind do. For a user's session greetd's
+ *     session worker has done it already (ports/greetd/session-leandros).
  *   - enable_seat is delivered exactly once, synchronously, from
  *     libseat_open_seat() — matching the plan's D3 contract and the fact that
  *     real libseat may also call back synchronously during open. Callers
@@ -45,6 +46,11 @@
  * probe fails cleanly and the shim behaves exactly as the fallback
  * paragraph above describes -- single always-active seat, disable_seat
  * never emitted. See vt_probe() for the exact rule.
+ *
+ * /dev/tty0 is root:tty 0620, so a compositor that runs as the user may not
+ * open it. It then follows the switch through /sys/class/tty/tty0/active, which
+ * everybody may read and whose pollers are told of a change (POLLPRI), as on
+ * Linux. The rest is the same; only switch_session() needs /dev/tty0.
  *
  * When the probe succeeds:
  *   - get_fd() returns the /dev/tty0 fd instead of the inert eventfd; the
@@ -81,6 +87,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 
@@ -93,11 +100,16 @@
  * currently in the foreground, regardless of which VT this process owns. */
 #define VT0_PATH "/dev/tty0"
 
+/* The same for everybody: "tty<n>\n", POLLPRI when it has changed. */
+#define VT_ACTIVE_PATH "/sys/class/tty/tty0/active"
+
 struct libseat {
 	const struct libseat_seat_listener *listener;
 	void *userdata;
 	int conn_fd;   /* eventfd; pollable, never signalled (no-VT fallback) */
-	int vt_fd;     /* VT0_PATH fd if the kernel supports it, else -1 */
+	int vt_fd;     /* readable when the active VT changes: VT0_PATH, or an epoll fd
+	                * on active_fd; -1 without VT support */
+	int active_fd; /* VT_ACTIVE_PATH when VT0_PATH may not be opened, else -1 */
 	int own_vtnr;  /* 1-based VT this seat owns, or -1 if unknown */
 	int tty_fd;    /* /dev/tty<own_vtnr>, held for KDSETMODE; -1 if none */
 	int set_graphics; /* this seat put own_vtnr into KD_GRAPHICS */
@@ -325,12 +337,12 @@ static int owned_vt_from_ctty(void) {
  * be inventing an ownership that the rest of the system does not honour.
  * What owns a VT here is the compositor, from the moment it starts. That is
  * exactly what this reads. */
-static int owned_vt_from_foreground(const struct vt_stat *st) {
-	if (st->v_active == 0 || st->v_active > MAX_NR_CONSOLES) {
-		trc("owned_vt_from_foreground: v_active=%u out of range", (unsigned)st->v_active);
+static int owned_vt_from_foreground(int active) {
+	if (active <= 0 || active > MAX_NR_CONSOLES) {
+		trc("owned_vt_from_foreground: active VT %d out of range", active);
 		return -1;
 	}
-	return (int)st->v_active;
+	return active;
 }
 
 /* Which VT does *this* seat own? Upstream seatd never has to answer this:
@@ -347,9 +359,9 @@ static int owned_vt_from_foreground(const struct vt_stat *st) {
  * future greetd/logind that does place the session on a VT wins outright
  * without this file changing.
  *
- * `st` is the VT_GETSTATE the caller has already done, which is why this
- * takes it as an argument rather than re-querying. */
-static int owned_vt(const struct vt_stat *st) {
+ * `active` is the foreground VT the caller has already asked for, which is why
+ * this takes it as an argument rather than re-querying. */
+static int owned_vt(int active) {
 	int v = owned_vt_from_env();
 	if (v > 0) {
 		trc("owned_vt: %d (from XDG_VTNR)", v);
@@ -360,7 +372,7 @@ static int owned_vt(const struct vt_stat *st) {
 		trc("owned_vt: %d (from controlling terminal)", v);
 		return v;
 	}
-	v = owned_vt_from_foreground(st);
+	v = owned_vt_from_foreground(active);
 	if (v > 0) {
 		trc("owned_vt: %d (foreground VT at open_seat)", v);
 		return v;
@@ -369,55 +381,93 @@ static int owned_vt(const struct vt_stat *st) {
 	return -1;
 }
 
-/* Probe for kernel VT support and, if present, this seat's initial active
- * state. On success: *out_active reflects whether own_vtnr is currently the
- * foreground VT, *out_own_vtnr is that VT number, and the returned fd is
- * VT0_PATH, open and the caller's to keep (poll-readable when the kernel
- * later reports a transition). On any failure -- no such device (ENOENT,
- * ENXIO, ...), a device that exists but doesn't understand VT_GETSTATE
- * (ENOTTY, EINVAL, ...), or VT ownership that stays unknowable even so --
- * returns -1 and leaves the out-params untouched; the caller falls back to
- * always-active. This is the only place that treats "no VT support" as
- * ordinary, not exceptional: everywhere else in the file simply branches on
- * vt_fd < 0.
- *
- * VT0_PATH is opened and queried *before* ownership is resolved: the
- * foreground VT is now the last-resort answer to "which VT do we own" (see
- * owned_vt_from_foreground()), so the VT_GETSTATE that used to be pure
- * overhead on the unknown-ownership path is the thing that decides it. The
- * open still fails cheaply on a kernel with no VTs, which is the case that
- * ordering was protecting. */
-static int vt_probe(unsigned int *out_active, int *out_own_vtnr) {
-	int fd = open(VT0_PATH, O_RDWR | O_CLOEXEC | O_NONBLOCK);
-	if (fd < 0) {
-		trc("vt_probe open(%s) failed errno=%d -- no VT support, always-active fallback", VT0_PATH,
-		    errno);
-		return -1;
+/* The VT on screen (1-based), or -1 with errno set. Reading active_fd also
+ * takes its pending change event. */
+static int active_vt(int vt_fd, int active_fd) {
+	if (active_fd >= 0) {
+		char buf[16];
+		ssize_t n = pread(active_fd, buf, sizeof(buf) - 1, 0);
+		if (n < 0) {
+			return -1;
+		}
+		buf[n] = '\0';
+		int v = 0;
+		if (sscanf(buf, "tty%d", &v) != 1 || v <= 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		return v;
 	}
-
 	struct vt_stat st;
 	memset(&st, 0, sizeof(st));
-	if (ioctl(fd, VT_GETSTATE, &st) != 0) {
-		trc("vt_probe ioctl(%s, VT_GETSTATE) failed errno=%d -- no VT support, always-active "
-		    "fallback",
-		    VT0_PATH, errno);
-		close(fd);
+	if (ioctl(vt_fd, VT_GETSTATE, &st) != 0) {
 		return -1;
 	}
+	return st.v_active;
+}
 
-	int vtnr = owned_vt(&st);
+/* VT_ACTIVE_PATH and an epoll fd that is readable when it changes: a sysfs file
+ * itself is always readable, and the caller of libseat_get_fd() waits for just
+ * that. 0, or -1 with errno set. */
+static int open_active_file(int *vt_fd, int *active_fd) {
+	int fd = open(VT_ACTIVE_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return -1;
+	}
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event ev = {.events = EPOLLPRI, .data.fd = fd};
+	if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) != 0) {
+		int e = errno;
+		if (ep >= 0) {
+			close(ep);
+		}
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	*vt_fd = ep;
+	*active_fd = fd;
+	return 0;
+}
+
+/* Probe for kernel VT support and, if present, this seat's VT. On success
+ * seat->vt_fd, active_fd, own_vtnr and active are set. On any failure -- no such
+ * device or file, a device that does not understand VT_GETSTATE, or VT ownership
+ * that stays unknowable even so -- the seat is left as it was and the caller
+ * falls back to always-active. This is the only place that treats "no VT
+ * support" as ordinary, not exceptional: everywhere else in the file simply
+ * branches on vt_fd < 0.
+ *
+ * The active VT is asked for *before* ownership is resolved: it is the
+ * last-resort answer to "which VT do we own" (see owned_vt_from_foreground()). */
+static void vt_probe(struct libseat *seat) {
+	int active_fd = -1;
+	int fd = open(VT0_PATH, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0) {
+		trc("vt_probe open(%s) failed errno=%d", VT0_PATH, errno);
+		if (open_active_file(&fd, &active_fd) != 0) {
+			trc("vt_probe %s failed errno=%d -- no VT support, always-active fallback",
+			    VT_ACTIVE_PATH, errno);
+			return;
+		}
+	}
+
+	int active = active_vt(fd, active_fd);
+	int vtnr = active > 0 ? owned_vt(active) : -1;
 	if (vtnr < 0) {
-		trc("vt_probe: VT ownership unknown -- no VT support, always-active fallback");
+		trc("vt_probe: active VT %d, own VT unknown -- always-active fallback", active);
 		close(fd);
-		return -1;
+		if (active_fd >= 0) {
+			close(active_fd);
+		}
+		return;
 	}
 
-	unsigned int active = (st.v_active == (unsigned short)vtnr) ? 1u : 0u;
-	trc("vt_probe -> vt_fd=%d own_vtnr=%d v_active=%u active=%u (kernel VT support detected)", fd,
-	    vtnr, (unsigned)st.v_active, active);
-	*out_active = active;
-	*out_own_vtnr = vtnr;
-	return fd;
+	seat->vt_fd = fd;
+	seat->active_fd = active_fd;
+	seat->own_vtnr = vtnr;
+	seat->active = active == vtnr;
+	trc("vt_probe -> vt_fd=%d active_fd=%d own_vtnr=%d active VT=%d", fd, active_fd, vtnr, active);
 }
 
 /* -------- the seat's VT: KD_GRAPHICS for the session's lifetime -------- */
@@ -508,6 +558,7 @@ struct libseat *libseat_open_seat(const struct libseat_seat_listener *listener, 
 	seat->userdata = userdata;
 	seat->active = 1;
 	seat->vt_fd = -1;
+	seat->active_fd = -1;
 	seat->own_vtnr = -1;
 	seat->tty_fd = -1;
 	seat->set_graphics = 0;
@@ -531,10 +582,8 @@ struct libseat *libseat_open_seat(const struct libseat_seat_listener *listener, 
 	 * ownership can't be determined; either way seat->vt_fd stays -1 and
 	 * everything below behaves exactly as it did before this probe
 	 * existed. */
-	unsigned int vt_active = 1;
-	seat->vt_fd = vt_probe(&vt_active, &seat->own_vtnr);
+	vt_probe(seat);
 	if (seat->vt_fd >= 0) {
-		seat->active = vt_active ? 1 : 0;
 		seat_take_vt(seat);
 	}
 
@@ -567,6 +616,9 @@ int libseat_close_seat(struct libseat *seat) {
 	seat_release_vt(seat);
 	if (seat->vt_fd >= 0) {
 		close(seat->vt_fd);
+	}
+	if (seat->active_fd >= 0) {
+		close(seat->active_fd);
 	}
 	free(seat);
 	return 0;
@@ -662,6 +714,10 @@ int libseat_switch_session(struct libseat *seat, int session) {
 		errno = EINVAL;
 		return -1;
 	}
+	if (seat->active_fd >= 0) {
+		errno = EACCES; /* only VT0_PATH's owner switches */
+		return -1;
+	}
 	if (ioctl(seat->vt_fd, VT_ACTIVATE, session) != 0) {
 		return -1;
 	}
@@ -710,31 +766,26 @@ int libseat_dispatch(struct libseat *seat, int timeout) {
 		return 0;
 	}
 
-	/* VT path: get_fd() returned vt_fd (VT0_PATH), so the caller believes it
-	 * is readable. Drain the notification byte first -- the read itself is
+	/* VT path: get_fd() returned vt_fd, so the caller believes it is readable.
+	 * With VT0_PATH, drain the notification byte first -- the read itself is
 	 * what clears this open's edge state, so it must happen even though the
-	 * payload isn't the thing trusted below. EAGAIN means the fd was added
-	 * to the caller's event loop but nothing is pending yet (e.g. a
-	 * spurious wakeup, or dispatch() called speculatively); that is "0
-	 * messages processed", not an error. Any other read() failure is
-	 * treated the same way defensively. */
-	unsigned char notif_byte = 0;
-	ssize_t n = read(seat->vt_fd, &notif_byte, sizeof(notif_byte));
-	if (n < 0) {
-		if (errno != EAGAIN && errno != EWOULDBLOCK) {
-			trc("dispatch seat=%p vt_fd read failed errno=%d, treating as no messages",
-			    (void *)seat, errno);
+	 * payload isn't the thing trusted below. EAGAIN means nothing is pending
+	 * (dispatch() called speculatively); that is "0 messages processed", not an
+	 * error, and any other failure is treated the same way defensively. With
+	 * active_fd, active_vt() below takes the event. */
+	if (seat->active_fd < 0) {
+		unsigned char notif_byte = 0;
+		ssize_t n = read(seat->vt_fd, &notif_byte, sizeof(notif_byte));
+		if (n <= 0) {
+			if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+				trc("dispatch seat=%p vt_fd read -> %zd errno=%d, treating as no messages",
+				    (void *)seat, n, errno);
+			}
+			return 0;
 		}
-		return 0;
-	}
-	if (n == 0) {
-		/* EOF from a device node isn't expected, but this whole path is
-		 * still new; don't turn an unexpected condition into a hard error. */
-		trc("dispatch seat=%p vt_fd read returned EOF, treating as no messages", (void *)seat);
-		return 0;
 	}
 
-	/* Re-query with VT_GETSTATE instead of trusting notif_byte. The byte
+	/* Ask for the active VT instead of trusting the byte. The byte
 	 * already carries the new active VT number, so this is a deliberate
 	 * choice, not a missed shortcut: it is the difference between tracking
 	 * *state* and tracking *events*. A query is idempotent and self-healing
@@ -749,27 +800,17 @@ int libseat_dispatch(struct libseat *seat, int timeout) {
 	 * per the correctness requirement this whole feature exists to satisfy.
 	 * One ioctl per human-triggered VT switch is not a cost worth avoiding
 	 * for that. */
-	struct vt_stat st;
-	memset(&st, 0, sizeof(st));
-	if (ioctl(seat->vt_fd, VT_GETSTATE, &st) != 0) {
-		trc("dispatch seat=%p vt_fd VT_GETSTATE failed errno=%d, treating as no messages",
-		    (void *)seat, errno);
+	int vt = active_vt(seat->vt_fd, seat->active_fd);
+	if (vt < 0) {
+		trc("dispatch seat=%p active VT unknown errno=%d, treating as no messages", (void *)seat, errno);
 		return 0;
 	}
-	if ((unsigned)notif_byte != (unsigned)st.v_active) {
-		/* Informational only: expected to happen occasionally under rapid
-		 * switching (the byte was already stale by the time we re-queried),
-		 * never a reason to distrust VT_GETSTATE. */
-		trc("dispatch seat=%p notif_byte=%u != VT_GETSTATE v_active=%u (stale notification, "
-		    "using VT_GETSTATE)",
-		    (void *)seat, (unsigned)notif_byte, (unsigned)st.v_active);
-	}
 
-	int new_active = (st.v_active == (unsigned short)seat->own_vtnr) ? 1 : 0;
+	int new_active = vt == seat->own_vtnr;
 	if (new_active == seat->active) {
-		trc("dispatch seat=%p vt notification with no state change (active=%d, v_active=%u, "
+		trc("dispatch seat=%p vt notification with no state change (active=%d, active VT=%d, "
 		    "own_vtnr=%d)",
-		    (void *)seat, seat->active, (unsigned)st.v_active, seat->own_vtnr);
+		    (void *)seat, seat->active, vt, seat->own_vtnr);
 		return 0;
 	}
 
@@ -779,8 +820,8 @@ int libseat_dispatch(struct libseat *seat, int timeout) {
 		    seat->own_vtnr);
 		seat->listener->enable_seat(seat, seat->userdata);
 	} else {
-		trc("dispatch seat=%p -> disable_seat (VT %d lost foreground to %u)", (void *)seat,
-		    seat->own_vtnr, (unsigned)st.v_active);
+		trc("dispatch seat=%p -> disable_seat (VT %d lost foreground to %d)", (void *)seat,
+		    seat->own_vtnr, vt);
 		seat->listener->disable_seat(seat, seat->userdata);
 	}
 	return 1;

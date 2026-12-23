@@ -227,6 +227,7 @@ extern "C" {
 
     pub fn open(path: *const u8, oflag: c_int, ...) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
+    pub fn pread(fd: c_int, buf: *mut c_void, count: size_t, off: i64) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
     pub fn lseek(fd: c_int, off: i64, whence: c_int) -> i64;
@@ -2616,6 +2617,80 @@ unsafe fn t_session_end() -> bool {
     report(b"session_end", st == 0 && faults == 0 && fresh && stays && bg)
 }
 
+/// `/sys/class/tty/tty0/active` names the VT on screen to any user, and a
+/// switch makes it readable as POLLPRI, through a nested epoll too (the
+/// libseat stand-in's way to wait for it).
+unsafe fn t_sysfs_active(tty0: c_int) -> bool {
+    const EPOLLPRI: u32 = 2;
+    let mut p = [-1 as c_int; 2];
+    if pipe(p.as_mut_ptr()) != 0 { return report(b"sysfs_active", false); }
+    let child = fork();
+    if child == 0 {
+        close(p[0]);
+        if setuid(1000) != 0 { exit(1); }
+        let fd = open(b"/sys/class/tty/tty0/active\0".as_ptr(), 0);
+        if fd < 0 { exit(2); }
+        let ep = epoll_create1(0);
+        let mut ev = epoll_event { events: EPOLLPRI, data: epoll_data { fd } };
+        if epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) != 0 { exit(3); }
+        let mut b = [0u8; 8];
+        if !(pread(fd, b.as_mut_ptr() as *mut c_void, 8, 0) == 5 && &b[..5] == b"tty1\n") { exit(4); }
+        if poll_in(ep, 0) { exit(5); } // nothing has happened yet
+        write(p[1], b"r".as_ptr() as *const c_void, 1);
+        if !poll_in(ep, 5000) { exit(6); }
+        if !(pread(fd, b.as_mut_ptr() as *mut c_void, 8, 0) == 5 && &b[..5] == b"tty3\n") { exit(7); }
+        if poll_in(ep, 0) { exit(8); } // reading it takes the event
+        exit(0);
+    }
+    close(p[1]);
+    let mut b = 0u8;
+    let ready = read(p[0], &mut b as *mut u8 as *mut c_void, 1) == 1;
+    if ready { sleep_ms(100); } // let it park
+    let moved = switch_to(tty0, 3);
+    let mut st: c_int = -1;
+    waitpid(child, &mut st, 0);
+    let back = switch_to(tty0, 1);
+    close(p[0]);
+    out(b"  failed step="); out_int((st >> 8) & 0xff); out(b"\n");
+    report(b"sysfs_active", ready && moved && back && st == 0)
+}
+
+/// An input device opened by a process of a graphical session belongs to that
+/// session's VT, whichever is on screen; without one, to the VT on screen.
+/// Told by the SYN_DROPPED a queue gets when its own VT comes forward.
+unsafe fn t_evdev_session_vt(tty0: c_int) -> bool {
+    let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+    if t4 < 0 { return report(b"evdev_session_vt", false); }
+    let mut got = [-1 as c_int; 2];
+    for (i, graphics) in [false, true].iter().enumerate() {
+        let set = !graphics || set_mode(t4, KD_GRAPHICS) == 0;
+        let away = switch_to(tty0, 3);
+        let child = fork();
+        if child == 0 {
+            let k = kbd();
+            if k < 0 { exit(2); }
+            let mut buf = [0u8; 24];
+            poll_in(k, 0);
+            while read(k, buf.as_mut_ptr() as *mut c_void, 24) == 24 {}
+            if !switch_to(tty0, 4) { exit(3); }
+            // struct input_event: type at 16, code at 18.
+            let mut dropped = false;
+            while read(k, buf.as_mut_ptr() as *mut c_void, 24) == 24 {
+                dropped |= buf[16..20] == [0, 0, 3, 0]; // EV_SYN, SYN_DROPPED
+            }
+            exit(dropped as c_int);
+        }
+        let mut st: c_int = -1;
+        waitpid(child, &mut st, 0);
+        if set && away && st & 0x7f == 0 { got[i] = (st >> 8) & 0xff; }
+        switch_to(tty0, 1);
+    }
+    set_mode(t4, KD_TEXT);
+    close(t4);
+    out(b"  no session="); out_int(got[0]); out(b" session="); out_int(got[1]); out(b"\n");
+    report(b"evdev_session_vt", got == [0, 1])
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -2664,7 +2739,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 58usize;
+    let total = 60usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2724,6 +2799,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_text_cursor(tty0) { passed += 1; }
     if t_config_rights(tty0) { passed += 1; }
     if t_session_end() { passed += 1; }
+    if t_sysfs_active(tty0) { passed += 1; }
+    if t_evdev_session_vt(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS
