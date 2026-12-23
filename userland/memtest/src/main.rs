@@ -110,6 +110,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_proc_maps_names() { f += 1; }
             if !test_mremap_preserves_data() { f += 1; }
             if !test_mremap_nomove() { f += 1; }
+            if !test_mremap_after_flips() { f += 1; }
             if !test_stack_demand_paged() { f += 1; }
             if !test_proc_rss_file_written() { f += 1; }
             return f;
@@ -189,6 +190,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_stack_overflow_segv() { failures += 1; }
     if !test_prot_none_faults() { failures += 1; }
     if !test_mremap_nomove() { failures += 1; }
+    if !test_mremap_after_flips() { failures += 1; }
     if !test_big_lazy_reservations() { failures += 1; }
     if !test_mmap_hint_is_only_a_hint() { failures += 1; }
     if !test_mmap_skips_occupied_ranges() { failures += 1; }
@@ -1417,6 +1419,33 @@ unsafe fn test_mremap_nomove() -> bool {
     say_kb(b" r3=", (-r3) as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, r1 == -12 && still == 7 && r2 == p as isize + PAGE as isize && r3 == -14)
+}
+
+/// A page in the middle that was made read-only and writable again and again does not keep mremap from moving the whole
+/// mapping, in this process or in a child, and /proc/self/maps shows one mapping after it.
+unsafe fn test_mremap_after_flips() -> bool {
+    let name = b"mremap_after_flips\0";
+    const MREMAP_MAYMOVE: usize = 1;
+    let p = mmap(core::ptr::null_mut(), 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..8 { core::ptr::write_volatile(p.add(i * PAGE), i as u8 + 1); }
+    let mut ok = true;
+    for _ in 0..10 {
+        ok &= mprotect_raw(p.add(3 * PAGE), PAGE, PROT_READ) == 0 && mprotect_raw(p.add(3 * PAGE), PAGE, PROT_READ | PROT_WRITE) == 0;
+    }
+    let grow = || {
+        let q = syscall5(nr::MREMAP, p as usize, 8 * PAGE, 4096 * PAGE, MREMAP_MAYMOVE, 0);
+        if q < 0 { return false; }
+        let q = q as *mut u8;
+        let good = (0..8).all(|i| core::ptr::read_volatile(q.add(i * PAGE)) == i as u8 + 1) && count_maps_in(q as usize, q as usize + 4096 * PAGE) == 1;
+        munmap(q as _, 4096 * PAGE) == 0 && good
+    };
+    let c = fork();
+    if c == 0 { exit(if grow() { 0 } else { 1 }); }
+    let mut st = -1;
+    ok &= c > 0 && wait4(c, &mut st, 0, core::ptr::null_mut()) == c && st == 0;
+    ok &= grow();
+    report(name, ok)
 }
 
 /// Large demand-paged reservations cost nothing until touched (Firefox).

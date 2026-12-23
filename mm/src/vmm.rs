@@ -47,6 +47,14 @@ pub const MAP_FIXED:     u32 = 1 << 4;
 /// the scheduler in between holds.
 pub const WALK_BUDGET: usize = 2048;
 
+/// A range whose protection changes again and again (a page of generated code, a guard page).
+#[derive(Clone, Copy)]
+struct Flip { start: usize, end: usize, calls: u8 }
+/// Ranges an address space remembers so. Each may stay a VMA of its own: up to two VMAs more than Linux would have.
+const FLIPS: usize = 8;
+/// From this call for the same range on it is not joined: change, back, change, back.
+const FLIP_CALLS: u8 = 4;
+
 /// Represents a contiguous virtual memory region within an address space.
 #[derive(Clone)]
 pub struct VmaRegion {
@@ -1001,6 +1009,9 @@ pub struct AddressSpace {
     pub owner_tgid: AtomicUsize,
     /// membarrier(2) registrations (`MEMBARRIER_CMD_REGISTER_*` bits): copied by fork, empty after execve.
     pub membarrier: core::sync::atomic::AtomicU32,
+    /// The ranges of the last mprotect calls, `flip_next` the oldest. Only a hint on what to join; a fork copies it.
+    flips: [Flip; FLIPS],
+    flip_next: usize,
 }
 
 /// First `shape` of the next address space.
@@ -1243,6 +1254,8 @@ impl AddressSpace {
             find_hint: AtomicUsize::new(0),
             owner_tgid: AtomicUsize::new(0),
             membarrier: core::sync::atomic::AtomicU32::new(0),
+            flips: [Flip { start: 0, end: 0, calls: 0 }; FLIPS],
+            flip_next: 0,
         }
     }
 
@@ -3517,6 +3530,28 @@ impl AddressSpace {
         }
         None
     }
+
+    /// `[start, end)`, not empty, just got a protection. `.0`: leave it a VMA of its own, because its protection goes back and
+    /// forth and every join is a split again at the next call, both moving the frames of the shorter neighbour. `.1`: a range
+    /// left so before that is no longer among the last ones, to be joined now.
+    pub fn protect_again(&mut self, start: usize, end: usize) -> (bool, Option<(usize, usize)>) {
+        if let Some(f) = self.flips.iter_mut().find(|f| f.start == start && f.end == end) {
+            f.calls = f.calls.saturating_add(1);
+            // Only one that is a single VMA: pieces inside it are joined.
+            return (f.calls >= FLIP_CALLS && self.index.find(start).is_some_and(|e| e.start == start && e.end == end), None);
+        }
+        let old = core::mem::replace(&mut self.flips[self.flip_next], Flip { start, end, calls: 1 });
+        self.flip_next = (self.flip_next + 1) % FLIPS;
+        (false, (old.calls >= FLIP_CALLS).then_some((old.start, old.end)))
+    }
+
+    /// May `[start, end)` hold VMAs that [`Self::protect_again`] left unjoined? For a call that wants the range in one VMA.
+    pub fn unjoined(&self, start: usize, end: usize) -> bool {
+        self.flips.iter().any(|f| f.calls >= FLIP_CALLS && f.start <= end && f.end >= start)
+    }
+
+    /// The child of a fork has the parent's VMAs, so also the unjoined ones.
+    pub(crate) fn copy_flips(&mut self, from: &Self) { (self.flips, self.flip_next) = (from.flips, from.flip_next); }
 
     /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous
     /// memory outside the heap and the main stack (these two are known by one address in them).
