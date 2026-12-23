@@ -1078,7 +1078,8 @@ pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
         LAST_PORT.store(0, atomic::Ordering::Release);
         LAST_MAP.store(core::ptr::null_mut(), atomic::Ordering::Release);
     }
-    g.remove(&port);
+    // The table itself stays (a reader may still hold the reference), what it held goes.
+    if let Some(m) = g.remove(&port) { m.clear(); }
 }
 
 /// The open-file slot (`Fh`) behind a `Serve` descriptor id; the id itself when the mount is not on `Serve`.
