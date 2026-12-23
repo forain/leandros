@@ -79,7 +79,7 @@ When no container tool answers within `LEANDROS_CT_TIMEOUT` seconds (default 20)
 | `RPI5_USBROOT=1` (with `--rpi5`) | Build the Pi 5 profile without the SD driver (`configs/rpi5_usbroot_defconfig`) for a USB-stick root; the kernel tag gets a `-usbroot` suffix |
 | `LEANDROS_KERNEL_TAG=<tag>` | Replace the default build tag (revision, dirty flag, UTC time) that appears in `uname -v` (at most 103 characters; `uname -v` shows the first 61); the device update script looks for it. `scripts/kernel-tag.py` writes it into the linked kernel, so another tag compiles nothing |
 | `LEANDROS_LIBFLATPAK_REBUILD=1`, `LEANDROS_SKIP_LIBFLATPAK=1` | Force or skip staging the `libflatpak` port that `cosmic-store` links |
-| `LEANDROS_ARTIFACTS` | The out-of-tree staging directory (default `~/code/leandros-artifacts`) |
+| `LEANDROS_ARTIFACTS` | The out-of-tree staging directory (default `~/code/leandros-artifacts`); the device scripts take their lock script `orch/box/lock3.sh` from it (`LOCK3` names another one) |
 
 The brush pin check exists because an unpatched `../brush` once shipped a `/bin/sh` whose `cmd &` was still an unstarted in-process task when the next command ran, so `daemon & exec session` dropped PipeWire from the session — on one architecture only, because only one machine's checkout lagged. Fix a mismatch with `ports/brush/sync.sh apply ../brush`.
 

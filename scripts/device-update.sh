@@ -7,7 +7,7 @@
 # rule: verify the trial id + uname and promote in the same hold).
 #
 #   laptop: remote.py deploy-kernel --reboot [--via-linux ...]  (needs LEANDROS_REMOTE; on the
-#           dual-boot laptop ALWAYS pass --via-linux forain@<ip>: its firmware default is Linux)
+#           dual-boot laptop ALWAYS pass --via-linux USER@<ip>: its firmware default is Linux)
 #           build: ./scripts/build-all.sh --arch x86_64
 #   pi:     remote.py pi-deploy (kexec)   (LEANDROS_REMOTE=pi:<ip>, or =pi with LEANDROS_PI_HOST)
 #           build: ./scripts/build-all.sh --arch aarch64 --rpi5   (never RPI5_USBROOT)
@@ -23,6 +23,7 @@
 #           otherwise leaves the good entry's args as they were (trial knobs never become
 #           defaults); `remote.py espctl cmdline good ...` changes defaults explicitly.
 #   LEANDROS_REMOTE=qemu uses the qemu lock kind and no netwatch wait (QEMU test).
+#   LOCK3=PATH: the lock script; default orch/box/lock3.sh in LEANDROS_ARTIFACTS (~/code/leandros-artifacts).
 #   DEVUPDATE_NETWATCH_WAIT=S overrides the netwatch observation window (laptop).
 set -u
 usage() { echo "usage: $0 <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only] [--append ARGS] [--persist ARGS]" >&2; exit 2; }
@@ -43,7 +44,7 @@ case $DEV in laptop|pi) ;; *) usage;; esac
 [ "$DEV" = laptop ] || [ -z "$PERSIST" ] || usage
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=/home/forain/code/leandros-artifacts/orch/box/lock3.sh
+LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
 RM="python3 $REPO/scripts/remote.py"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/device-update.XXXXXX")
 fail() { echo "DEVICE-UPDATE FAILED ($DEV): $*" >&2; echo "NOT promoted; the previous good kernel stays." >&2; exit 1; }
