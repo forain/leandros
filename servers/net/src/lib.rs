@@ -11,6 +11,7 @@ mod procnet;
 pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;
+mod addrcheck;
 mod nlsock;
 mod nfnl;
 mod iface;
@@ -4567,7 +4568,7 @@ pub fn net_daemon() -> ! {
                             // (Wi-Fi learns its own from the firmware).
                             if let Some(mac) = nif.mac() {
                                 let hw = HardwareAddress::Ethernet(EthernetAddress(mac));
-                                if s.interface.hardware_addr() != hw { s.interface.set_hardware_addr(hw); }
+                                if s.interface.hardware_addr() != hw { let _ = s.interface.set_hardware_addr(hw); }
                             }
                             dhcp_socket.reset();
                             iface::note_dhcp_restart(nif.id);

@@ -373,3 +373,9 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 - An ICMP socket bound to a UDP port looks only at the quoted port, an error may quote no more than 8 bytes.
 
 Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted; `test_established_rst_bad_seq` uses numbers inside the window. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
+## Interface addresses are checked, not asserted
+
+- `Interface::set_hardware_addr` returns `Err(AddressError)` for an address that is not unicast or not of the device's medium, `Interface::update_ip_addrs` returns false when the closure leaves an address that is neither unicast nor unspecified. Both leave the interface as it was.
+- Route and neighbor lookup answer "no route" / "rate limited" for a destination that is not unicast, a route whose router is not unicast is skipped, and a packet to the unspecified address is `NoRoute`.
+- `udp::Socket::send*` returns `Unaddressable` when the socket is bound to an address of the other family; `dispatch` drops such a datagram.
+- IGMP reports ignore a dispatch error.
