@@ -16925,6 +16925,21 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
     match resolve_at_path_ex(dirfd, path_ptr, PathMode::Last) { Ok(p) => go(&p), Err(e) => e }
 }
 
+/// The path of the directory `kp` for a working directory. /proc/self and /proc/thread-self are links to another place for each
+/// reader: the working directory is that of the caller, also for its children and for who reads /proc/<pid>/cwd.
+fn own_proc_dir(kp: &KPath) -> Vec<u8> {
+    let (ns, at) = (kp.ns_bytes(), kp.bytes());
+    let link = |l: &[u8]| at.strip_prefix(l).filter(|r| r.is_empty() || r[0] == b'/');
+    let (rest, thread) = match (link(b"/proc/self"), link(b"/proc/thread-self")) { (Some(r), _) => (r, false), (_, Some(r)) => (r, true), _ => return ns.to_vec() }; // bounded: PATH_MAX
+    // What is mounted under the names of the caller's tree may be called differently there.
+    let Some(top) = ns.strip_suffix(&at[b"/proc".len()..]) else { return ns.to_vec() }; // bounded: PATH_MAX
+    let mut v = top.to_vec(); // bounded: PATH_MAX
+    v.extend_from_slice(alloc::format!("/{}", sched::pidns::self_v(sched::current_tgid())).as_bytes());
+    if thread { v.extend_from_slice(alloc::format!("/task/{}", sched::pidns::self_v(current_pid())).as_bytes()); }
+    v.extend_from_slice(rest);
+    v
+}
+
 fn sys_chdir(path_ptr: usize) -> isize {
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
     // chdir("/proc/self/fd/N") follows the magic link, as on Linux: it is
@@ -16958,7 +16973,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0u64, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
-    let named = match &raw { Some(r) => resolve_ns(r), None => Ok(path.ns_bytes().to_vec()) }; // bounded: PATH_MAX
+    let named = match &raw { Some(r) => resolve_ns(r), None => Ok(own_proc_dir(&path)) };
     let (ns, held) = match &named { Ok(n) => held_path(n, Some(fd as usize)), Err(_) => held_path(b"/", None) };
     close_opened(fd as usize);
     if let Err(e) = named { return e; }
