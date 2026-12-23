@@ -219,6 +219,28 @@ int main(void)
     CHECK("flush chain then delete", run("nft flush chain inet t a && nft delete chain inet t b && nft delete chain inet t a", out, sizeof out) == 0);
     CHECK("delete table", run("nft delete table inet t && nft -j list ruleset | grep -vq '\"table\"'", out, sizeof out) == 0);
 
+    /* jump graph, checked at commit: a loop and more than 16 levels are refused and nothing is added. */
+    run("nft flush ruleset 2>&1", out, sizeof out);
+    rc = run("nft add table inet t && nft add chain inet t base '{ type filter hook forward priority 0; }' && "
+             "nft add chain inet t a && nft add chain inet t b && nft add rule inet t base jump a && nft add rule inet t a jump b", out, sizeof out);
+    CHECK("jump chain accepted", rc == 0);
+    run("nft list ruleset 2>&1", want, sizeof want);
+    CHECK("chain that jumps to itself refused", run("nft add rule inet t a jump a 2>&1", out, sizeof out) != 0);
+    CHECK("loop over two chains refused", run("nft add rule inet t b goto a 2>&1", out, sizeof out) != 0);
+    CHECK("jump to a base chain refused", run("nft add rule inet t b jump base 2>&1", out, sizeof out) != 0);
+    run("nft list ruleset 2>&1", got, sizeof got);
+    CHECK("ruleset unchanged after the refusals", strcmp(got, want) == 0 && strstr(got, "jump b") != NULL);
+    for (int n = 15; n <= 16; n++) {  /* the base chain is one level */
+        static char deep[8192];
+        size_t o = snprintf(deep, sizeof deep, "flush ruleset\ntable inet t {\n");
+        for (int i = n; i >= 1; i--)
+            o += snprintf(deep + o, sizeof deep - o, i == n ? "chain c%d { }\n" : "chain c%d { jump c%d; }\n", i, i + 1);
+        snprintf(deep + o, sizeof deep - o, "chain base { type filter hook forward priority 0; jump c1; }\n}\n");
+        wfile("/tmp/nft-deep.nft", deep);
+        rc = run("nft -f /tmp/nft-deep.nft 2>&1", out, sizeof out);
+        CHECK(n == 15 ? "16 levels accepted" : "17 levels refused", (rc == 0) == (n == 15));
+    }
+
     /* an expression outside the supported subset is refused loudly. */
     run("nft flush ruleset 2>&1", out, sizeof out);
     run("nft add table inet t && nft add chain inet t c", out, sizeof out);

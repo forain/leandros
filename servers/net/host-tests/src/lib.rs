@@ -25,6 +25,11 @@ pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
+#[path = "../../src/nfnl.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod nfnl;
+/// What `nfnl` needs of the interface table.
+mod vif { pub(crate) fn claim(_ns: u16) {} }
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +45,8 @@ mod lotap_tests;
 mod loplace_tests;
 #[cfg(test)]
 mod pollwake_tests;
+#[cfg(test)]
+mod nfnl_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

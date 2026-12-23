@@ -10,9 +10,15 @@
 //! is a later lane; unknown expressions are refused (EOPNOTSUPP) so it is loud.
 //!
 //! A batch is applied to a shadow copy of the namespace state and swapped in at
-//! BATCH_END (generation +1); the first error discards it.
+//! BATCH_END (generation +1); the first error discards it. The state is an
+//! immutable `Arc`: writers build the next one and readers evaluate the current
+//! one without the `NF` lock, which only covers the lookup and the swap.
+//! `finish` checks the limits and the jump graph before a state is swapped in
+//! and prepares what the datapath needs from it.
 
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -62,6 +68,11 @@ const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
+const EFBIG: i32 = 27;
+const ENOSPC: i32 = 28;
+const EMLINK: i32 = 31;
+const ELOOP: i32 = 40;
+const ENOMEM: i32 = 12;
 const EOPNOTSUPP: i32 = 95;
 const ERESTART: i32 = 85;
 
@@ -157,8 +168,40 @@ fn pack(msgs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 
 // ---- state ----------------------------------------------------------------
 
-#[derive(Clone)]
-struct Rule { handle: u64, id: u32, exprs: Vec<u8>, userdata: Option<Vec<u8>> }
+// Limits of one network namespace (Linux charges the memory to the cgroup
+// instead). Exceeding a count is ENOSPC, the bytes ENOMEM.
+const MAX_TABLES: usize = 256;
+const MAX_CHAINS: usize = 8192;
+const MAX_SETS: usize = 4096;
+const MAX_RULES: usize = 65536;
+const MAX_ELEMS: usize = 65536;
+const MAX_BYTES_INIT: usize = 32 << 20;
+const MAX_BYTES_NS: usize = 4 << 20;
+/// Charged per object on top of its variable parts.
+const OBJ_COST: usize = 256;
+/// Linux NFT_RULE_MAXEXPRS (EINVAL above).
+const MAX_EXPRS: usize = 128;
+/// Expression bytes of one rule (EFBIG above).
+const MAX_RULE_BYTES: usize = 16384;
+/// Linux NFT_JUMP_STACK_SIZE: chains on the longest path from a base chain.
+const MAX_LEVELS: u32 = 16;
+/// Jumps a namespace's base chains expand to when every one is taken.
+const MAX_EXPANDED_JUMPS: u64 = 65536;
+/// Expressions evaluated for one packet at one hook; the packet is dropped when
+/// they are used up.
+const EVAL_BUDGET: u32 = 1 << 18;
+/// Reply bytes of one send after which a further dump is EBUSY.
+const MAX_REPLY: usize = 1 << 20;
+/// Attempts at a commit while others change the same namespace.
+const COMMIT_TRIES: u32 = 16;
+
+struct Rule {
+    handle: u64, id: u32, exprs: Vec<u8>, userdata: Option<Vec<u8>>,
+    /// Chains the verdicts of `exprs` jump or go to, one entry each time.
+    jumps: Vec<Vec<u8>>,
+    /// Sets its lookups name.
+    sets: Vec<Vec<u8>>,
+}
 
 #[derive(Clone)]
 struct Chain {
@@ -166,7 +209,64 @@ struct Chain {
     /// Raw NFTA_CHAIN_HOOK body, TYPE string, POLICY (base chains only).
     hook: Option<Vec<u8>>, ctype: Option<Vec<u8>>, policy: Option<u32>,
     flags: Option<u32>, userdata: Option<Vec<u8>>,
-    rules: Vec<Rule>,
+    rules: Vec<Arc<Rule>>,
+}
+
+/// The elements of a set: in insertion order for dumps, by identity for add and
+/// delete, by value for lookups.
+#[derive(Clone, Default)]
+struct Elems {
+    next: u64,
+    /// Raw NFTA_SET_ELEM_LIST_ELEMENTS entries (bodies of each LIST_ELEM).
+    list: BTreeMap<u64, Vec<u8>>,
+    keys: BTreeMap<Vec<u8>, u64>,
+    /// Key values with the number of elements that have them.
+    vals: BTreeMap<Vec<u8>, u32>,
+    /// Lengths `vals` has or had, as bits: normally the set's key length only.
+    /// A value longer than the registers never matches and has no bit.
+    lens: u128,
+    bytes: usize,
+}
+
+/// The key value a lookup compares with.
+fn elem_val(e: &[u8]) -> Option<Vec<u8>> { find(&attrs(e), 1).and_then(dval).map(|v| v.to_vec()) }
+
+impl Elems {
+    /// False when an element with the same identity is there.
+    fn insert(&mut self, e: &[u8]) -> bool {
+        let k = elem_key(e);
+        if self.keys.contains_key(&k) { return false; }
+        self.next += 1;
+        self.keys.insert(k, self.next);
+        if let Some(v) = elem_val(e) {
+            if v.len() <= 64 { self.lens |= 1 << v.len(); }
+            *self.vals.entry(v).or_insert(0) += 1;
+        }
+        self.bytes += OBJ_COST + e.len();
+        self.list.insert(self.next, e.to_vec());
+        true
+    }
+    /// False when no element has the identity of `e`.
+    fn remove(&mut self, e: &[u8]) -> bool {
+        let Some(n) = self.keys.remove(&elem_key(e)) else { return false };
+        let Some(old) = self.list.remove(&n) else { return false };
+        self.bytes -= OBJ_COST + old.len();
+        if let Some(v) = elem_val(&old) {
+            let left = self.vals.get_mut(&v).map_or(0, |c| { *c -= 1; *c });
+            if left == 0 { self.vals.remove(&v); }
+        }
+        true
+    }
+    /// Is some element's value what the registers hold from byte `o` on?
+    fn hit(&self, regs: &[u8; 64], o: usize) -> bool {
+        let mut left = self.lens;
+        while left != 0 {
+            let len = left.trailing_zeros() as usize;
+            left &= left - 1;
+            if o + len <= 64 && self.vals.contains_key(&regs[o..o + len]) { return true; }
+        }
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -174,35 +274,51 @@ struct Set {
     name: Vec<u8>, handle: u64, id: u32,
     /// Remaining NFTA_SET_* attributes (flags, key/data type+len, policy, desc, userdata ...), raw.
     attrs: Vec<(u16, Vec<u8>)>,
-    /// Raw NFTA_SET_ELEM_LIST_ELEMENTS entries (bodies of each LIST_ELEM).
-    elems: Vec<Vec<u8>>,
+    /// NFT_SET_ANONYMOUS: goes with the last rule that uses it.
+    anon: bool,
+    elems: Elems,
 }
 
 #[derive(Clone)]
 struct Table {
     family: u8, name: Vec<u8>, handle: u64, flags: u32, userdata: Option<Vec<u8>>,
-    next_h: u64, chains: Vec<Chain>, sets: Vec<Set>,
+    next_h: u64, chains: Vec<Arc<Chain>>, sets: Vec<Arc<Set>>,
+    /// Position of each chain and set by name, as of the last commit.
+    names: Arc<Names>,
 }
 
-#[derive(Clone, Default)]
-pub struct NfState { gen: u32, next_table: u64, tables: Vec<Table> }
+#[derive(Default)]
+struct Names { chains: BTreeMap<Vec<u8>, u32>, sets: BTreeMap<Vec<u8>, u32> }
 
-static NF: Mutex<BTreeMap<u16, NfState>> = Mutex::new(BTreeMap::new());
+/// A base chain: where it hooks and where it is.
+#[derive(Clone, Copy)]
+struct Base { hook: u32, prio: i32, table: u32, chain: u32 }
+
+#[derive(Clone, Default)]
+pub struct NfState {
+    gen: u32, next_table: u64, tables: Vec<Table>,
+    /// The base chains by priority, as of the last commit.
+    base: Vec<Base>,
+    /// See `dnat_ports`.
+    dnat: Vec<(u16, u16)>,
+}
+
+static NF: Mutex<BTreeMap<u16, Arc<NfState>>> = Mutex::new(BTreeMap::new());
+
+/// The committed state of `ns`; it does not change under the reader.
+fn state(ns: u16) -> Option<Arc<NfState>> { NF.lock().get(&ns).cloned() }
 
 /// True when netns `ns` has at least one table (cheap gate for the later datapath).
 /// Does any base chain of `ns` sit on `hook`?
 pub fn has_hook(ns: u16, hook: u32) -> bool {
-    let g = NF.lock();
-    let Some(st) = g.get(&ns) else { return false };
-    st.tables.iter().filter(|t| t.family == 1 || t.family == 2).any(|t| t.chains.iter().any(|c|
-        c.hook.as_ref().map_or(false, |h| find(&attrs(h), 1).and_then(be32) == Some(hook))))
+    state(ns).map_or(false, |st| st.base.iter().any(|b| b.hook == hook && matches!(st.tables[b.table as usize].family, 1 | 2)))
 }
 
 /// Any namespace has a table: lets the datapath skip the NF lock when nothing is configured.
 /// Refreshed under the NF lock after every change (`refresh_any`).
 static NF_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn refresh_any(g: &BTreeMap<u16, NfState>) {
+fn refresh_any(g: &BTreeMap<u16, Arc<NfState>>) {
     NF_ANY.store(g.values().any(|s| !s.tables.is_empty()), core::sync::atomic::Ordering::Release);
 }
 
@@ -212,24 +328,36 @@ pub fn has_tables(ns: u16) -> bool {
 }
 
 /// Drop a dead namespace's rules.
-pub fn forget(ns: u16) { let mut g = NF.lock(); g.remove(&ns); refresh_any(&g); }
+pub fn forget(ns: u16) {
+    let mut g = NF.lock();
+    let old = g.remove(&ns);
+    refresh_any(&g);
+    drop(g);
+    drop(old); // outside the lock
+}
 
 fn find_table<'a>(st: &'a mut NfState, family: u8, name: &[u8]) -> Option<&'a mut Table> {
     st.tables.iter_mut().find(|t| t.family == family && t.name == name)
 }
 
-/// Does any `immediate` verdict (jump/goto) in `exprs` name chain `name`?
-fn rule_jumps_to(exprs: &[u8], name: &[u8]) -> bool {
-    for (t, e) in attrs(exprs) {
-        if t != 1 { continue; }
+/// What a rule's resolved expressions refer to: the chains its verdicts jump to
+/// and the sets its lookups name.
+fn refs(exprs: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (mut jumps, mut sets) = (Vec::new(), Vec::new());
+    for (_, e) in attrs(exprs) {
         let ea = attrs(e);
-        if find(&ea, 1).map(cstr) != Some(b"immediate") { continue; }
         let Some(d) = find(&ea, 2) else { continue };
-        let Some(data) = find(&attrs(d), 2) else { continue };
-        let Some(vd) = find(&attrs(data), 2) else { continue };
-        if find(&attrs(vd), 2).map(cstr) == Some(name) { return true; }
+        match find(&ea, 1).map(cstr) {
+            Some(b"immediate") => {
+                let Some(data) = find(&attrs(d), 2) else { continue };
+                let Some(vd) = find(&attrs(data), 2) else { continue };
+                if let Some(n) = find(&attrs(vd), 2) { jumps.push(cstr(n).to_vec()); }
+            }
+            Some(b"lookup") => if let Some(n) = find(&attrs(d), 1) { sets.push(cstr(n).to_vec()); },
+            _ => {}
+        }
     }
-    false
+    (jumps, sets)
 }
 
 // ---- expression resolution -----------------------------------------------
@@ -241,7 +369,9 @@ const EXPR_OK: [&[u8]; 12] = [
 /// Rewrite ID references in one rule's NFTA_RULE_EXPRESSIONS body to names.
 fn resolve_exprs(body: &[u8], t: &Table) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
-    for (ty, e) in attrs(body) {
+    let list = attrs(body);
+    if list.len() > MAX_EXPRS { return Err(EINVAL); }
+    for (ty, e) in list {
         let _ = ty; // libnftnl numbers list entries 1,2,3...; the kernel ignores the type
         let ea = attrs(e);
         let name = find(&ea, 1).map(cstr).ok_or(EINVAL)?;
@@ -258,6 +388,7 @@ fn resolve_exprs(body: &[u8], t: &Table) -> Result<Vec<u8>, i32> {
             put(&mut ne, 2 | NLA_F_NESTED, &nd);
         }
         put(&mut out, 1 | NLA_F_NESTED, &ne);
+        if out.len() > MAX_RULE_BYTES { return Err(EFBIG); }
     }
     Ok(out)
 }
@@ -291,8 +422,11 @@ fn resolve_immediate(d: &[u8], t: &Table) -> Result<Vec<u8>, i32> {
     }
     let mut nv = Vec::new();
     for (ty, b) in &va { if *ty == 1 { put(&mut nv, 1, b); } }
-    if let Some(cn) = chain {
-        if !t.chains.iter().any(|c| c.name == cn) { return Err(ENOENT); }
+    // Linux nft_verdict_init: jump and goto need a chain, other verdicts ignore one.
+    if matches!(find(&va, 1).and_then(be32).map(|c| c as i32), Some(-3 | -4)) {
+        let cn = chain.ok_or(EINVAL)?;
+        let c = t.chains.iter().find(|c| c.name == cn).ok_or(ENOENT)?;
+        if c.hook.is_some() { return Err(EOPNOTSUPP); } // a base chain is not a target
         put_str(&mut nv, 2, &cn);
     }
     let mut ndata = Vec::new();
@@ -328,19 +462,26 @@ fn table_msg(t: &Table, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
 }
 
 fn chain_use(t: &Table, c: &Chain) -> u32 {
-    let mut n = c.rules.len() as u32;
-    for oc in &t.chains { for r in &oc.rules { if rule_jumps_to(&r.exprs, &c.name) { n += 1; } } }
-    n
+    c.rules.len() as u32 + t.chains.iter().flat_map(|oc| &oc.rules).filter(|r| r.jumps.contains(&c.name)).count() as u32
 }
 
-fn chain_msg(t: &Table, c: &Chain, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+/// Rules of `t` that jump to each chain.
+fn jump_counts(t: &Table) -> BTreeMap<&[u8], u32> {
+    let mut m = BTreeMap::new();
+    for r in t.chains.iter().flat_map(|c| &c.rules) {
+        for (i, j) in r.jumps.iter().enumerate() { if !r.jumps[..i].contains(j) { *m.entry(&j[..]).or_insert(0) += 1; } }
+    }
+    m
+}
+
+fn chain_msg(t: &Table, c: &Chain, uses: u32, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
     let mut b = Vec::new();
     put_str(&mut b, 1, &t.name);
     put_be64(&mut b, 2, c.handle);
     put_str(&mut b, 3, &c.name);
     if let Some(h) = &c.hook { put(&mut b, 4 | NLA_F_NESTED, h); }
     if let Some(p) = c.policy { put_be32(&mut b, 5, p); }
-    put_be32(&mut b, 6, chain_use(t, c));
+    put_be32(&mut b, 6, uses);
     if let Some(ty) = &c.ctype { put_str(&mut b, 7, ty); }
     if let Some(f) = c.flags { put_be32(&mut b, 10, f); }
     if let Some(u) = &c.userdata { put(&mut b, 12, u); }
@@ -371,7 +512,7 @@ fn set_msg(t: &Table, s: &Set, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u
     nlmsg((SUBSYS_NFTABLES << 8) | ty, flags, seq, pid, t.family, fam_res(t.family), &b)
 }
 
-fn setelem_msg(t: &Table, s: &Set, elems: &[Vec<u8>], flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+fn setelem_msg(t: &Table, s: &Set, elems: &[&[u8]], flags: u16, seq: u32, pid: u32) -> Vec<u8> {
     let mut b = Vec::new();
     put_str(&mut b, 1, &t.name);
     put_str(&mut b, 2, &s.name);
@@ -407,82 +548,182 @@ pub fn handle(ns: u16, pid: u32, admin: bool, data: &[u8]) -> Vec<Vec<u8>> {
         off += pad4(len);
     }
 
-    let mut guard = NF.lock();
-    let real = guard.entry(ns).or_default();
-    let mut replies: Vec<Vec<u8>> = Vec::new();
-    // Shadow copy for the current batch (and for stand-alone mutating messages).
-    let mut shadow: Option<NfState> = None;
-    let mut batch = false;
-    let mut dirty = false;
+    for _ in 0..COMMIT_TRIES {
+        let base = state(ns);
+        let empty = NfState::default();
+        let (replies, next) = run(base.as_deref().unwrap_or(&empty), ns, pid, admin, &msgs);
+        let Some(next) = next else { return pack(replies) };
+        let next = Arc::new(next);
+        let mut g = NF.lock();
+        let unchanged = match (g.get(&ns), &base) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
+        if !unchanged { drop(g); continue; } // somebody else committed: again, on their state
+        let old = g.insert(ns, next);
+        refresh_any(&g);
+        drop(g);
+        drop(old); // outside the lock
+        return pack(replies);
+    }
+    msgs.first().map_or(Vec::new(), |m| pack(alloc::vec![nlerr(m.whole, pid, ERESTART)]))
+}
 
-    for m in &msgs {
+/// Process the messages of one send against `real`: the replies, and the state to
+/// commit if a batch changed something.
+fn run(real: &NfState, ns: u16, pid: u32, admin: bool, msgs: &[Hdr]) -> (Vec<Vec<u8>>, Option<NfState>) {
+    let mut replies: Vec<Vec<u8>> = Vec::new();
+    // The batch: its BATCH_BEGIN and the shadow copy it changes.
+    let mut batch: Option<(&Hdr, NfState)> = None;
+    let mut dirty = false;
+    let mut bytes = 0usize;
+
+    for m in msgs {
         if m.ty == BATCH_BEGIN {
-            batch = true;
-            shadow = Some(real.clone());
+            if batch.is_some() { batch = None; break; } // malformed: nothing is applied
             let a = attrs(m.body);
             if let Some(g) = find(&a, 1).and_then(be32) {
-                if g != real.gen { replies.push(nlerr(m.whole, pid, ERESTART)); shadow = None; break; }
+                if g != real.gen { replies.push(nlerr(m.whole, pid, ERESTART)); break; }
             }
+            batch = Some((m, real.clone()));
             continue;
         }
         if m.ty == BATCH_END {
-            if let Some(s) = shadow.take() {
-                if dirty { *real = s; real.gen = real.gen.wrapping_add(1); clear_ids(real); }
-            }
-            batch = false;
-            dirty = false;
+            if batch.is_some() { break; } // as Linux: one batch a send
             continue;
         }
         if m.ty >> 8 != SUBSYS_NFTABLES {
             if m.flags & NLM_F_ACK != 0 || m.flags & NLM_F_REQUEST != 0 { replies.push(nlerr(m.whole, pid, EOPNOTSUPP)); }
             continue;
         }
-        if !admin { replies.push(nlerr(m.whole, pid, EPERM)); if batch { shadow = None; } break; }
+        if !admin { replies.push(nlerr(m.whole, pid, EPERM)); batch = None; break; }
         let msg = m.ty & 0xff;
-        let mutating = is_mutating(msg);
-        let mut stand = false;
-        if mutating && shadow.is_none() { shadow = Some(real.clone()); stand = true; }
-        let res = {
-            let st: &mut NfState = if mutating { shadow.as_mut().unwrap() } else { &mut *real };
-            if mutating { apply(st, msg, m) } else { query(st, msg, m, pid).map(|r| { replies.extend(r); }) }
+        let res = if is_mutating(msg) {
+            match &mut batch {
+                Some((_, st)) => { let r = apply(st, msg, m); dirty |= r.is_ok(); r }
+                None => { replies.push(nlerr(m.whole, pid, EINVAL)); continue; } // as Linux: changes come in a batch
+            }
+        } else {
+            query(real, msg, m, pid, bytes > MAX_REPLY).map(|r| { bytes += r.iter().map(|x| x.len()).sum::<usize>(); replies.extend(r); })
         };
         match res {
-            Ok(()) => {
-                if mutating { dirty = true; }
-                if m.flags & NLM_F_ACK != 0 { replies.push(nlerr(m.whole, pid, 0)); }
-                if stand {
-                    let mut s = shadow.take().unwrap();
-                    clear_ids(&mut s);
-                    s.gen = s.gen.wrapping_add(1);
-                    *real = s;
-                    dirty = false;
-                }
-            }
+            Ok(()) => if m.flags & NLM_F_ACK != 0 { replies.push(nlerr(m.whole, pid, 0)); },
             Err(e) => {
                 replies.push(nlerr(m.whole, pid, e));
-                shadow = None; // abort the whole batch
+                batch = None; // abort the whole batch
                 break;
             }
         }
     }
-    // A batch with no END (or never closed) is discarded like the kernel's incomplete batch... except
-    // when it ended with the data: commit what was applied.
-    if batch {
-        if let Some(s) = shadow.take() {
-            if dirty { *real = s; real.gen = real.gen.wrapping_add(1); clear_ids(real); }
-        }
+    // A batch without END is committed when it ended with the data.
+    let Some((begin, mut st)) = batch else { return (replies, None) };
+    if !dirty { return (replies, None); }
+    match finish(&mut st, if ns == 0 { MAX_BYTES_INIT } else { MAX_BYTES_NS }) {
+        Ok(()) => (replies, Some(st)),
+        // As Linux: a refused commit is reported on the batch's first message.
+        Err(e) => { replies.insert(0, nlerr(begin.whole, pid, e)); (replies, None) }
     }
-    refresh_any(&guard);
-    drop(guard);
-    pack(replies)
 }
 
-fn clear_ids(st: &mut NfState) {
-    for t in &mut st.tables {
-        for c in &mut t.chains { c.id = 0; for r in &mut c.rules { r.id = 0; } }
-        for s in &mut t.sets { s.id = 0; }
+/// Turn the shadow copy into a state to commit, or refuse it as a whole: unused
+/// anonymous sets go, the limits and the jump graph are checked, the names, base
+/// chains and DNAT ports are indexed for the datapath, the batch ids end and the
+/// generation moves on.
+fn finish(st: &mut NfState, max_bytes: usize) -> Result<(), i32> {
+    if st.tables.len() > MAX_TABLES { return Err(ENOSPC); }
+    let (mut chains, mut sets, mut rules, mut elems, mut bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let opt = |o: &Option<Vec<u8>>| o.as_ref().map_or(0, |v| v.len());
+    let mut jumps = 0u64;
+    st.base.clear();
+    st.dnat.clear();
+    for (ti, t) in st.tables.iter_mut().enumerate() {
+        if t.sets.iter().any(|s| s.anon) {
+            let used: BTreeSet<&[u8]> = t.chains.iter().flat_map(|c| &c.rules).flat_map(|r| &r.sets).map(|n| &n[..]).collect();
+            t.sets.retain(|s| !s.anon || used.contains(&s.name[..]));
+        }
+        chains += t.chains.len();
+        sets += t.sets.len();
+        rules += t.chains.iter().map(|c| c.rules.len()).sum::<usize>();
+        elems += t.sets.iter().map(|s| s.elems.list.len()).sum::<usize>();
+        if chains > MAX_CHAINS || sets > MAX_SETS || rules > MAX_RULES || elems > MAX_ELEMS { return Err(ENOSPC); }
+        bytes += OBJ_COST + t.name.len() + opt(&t.userdata);
+        for c in &t.chains {
+            bytes += OBJ_COST + c.name.len() + opt(&c.hook) + opt(&c.ctype) + opt(&c.userdata);
+            for r in &c.rules {
+                bytes += OBJ_COST + r.exprs.len() + opt(&r.userdata)
+                    + r.jumps.iter().chain(&r.sets).map(|n| 32 + n.len()).sum::<usize>();
+            }
+        }
+        for s in &t.sets {
+            bytes += OBJ_COST + s.name.len() + s.elems.bytes + s.attrs.iter().map(|(_, a)| 32 + a.len()).sum::<usize>();
+        }
+        if bytes > max_bytes { return Err(ENOMEM); }
+        let mut names = Names::default();
+        for (i, c) in t.chains.iter().enumerate() { names.chains.insert(c.name.clone(), i as u32); }
+        for (i, s) in t.sets.iter().enumerate() { names.sets.insert(s.name.clone(), i as u32); }
+        jumps = jumps.saturating_add(check_jumps(t, &names)?);
+        if jumps > MAX_EXPANDED_JUMPS { return Err(EMLINK); }
+        t.names = Arc::new(names);
+        for (ci, c) in t.chains.iter_mut().enumerate() {
+            if let Some(h) = &c.hook {
+                let ha = attrs(h);
+                if let Some(hook) = find(&ha, 1).and_then(be32) {
+                    let prio = find(&ha, 2).and_then(be32).unwrap_or(0) as i32;
+                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32 });
+                }
+            }
+            for r in &c.rules { rule_dnat_ports(&r.exprs, &mut st.dnat); }
+            // Only objects of this batch have an id, and those are not shared.
+            if c.id != 0 || c.rules.iter().any(|r| r.id != 0) {
+                let c = Arc::make_mut(c);
+                c.id = 0;
+                for r in &mut c.rules { if let Some(r) = Arc::get_mut(r) { r.id = 0; } }
+            }
+        }
+        for s in &mut t.sets { if s.id != 0 { Arc::make_mut(s).id = 0; } }
     }
+    st.base.sort_by_key(|b| b.prio); // stable: equal priorities in table order
+    st.gen = st.gen.wrapping_add(1);
+    Ok(())
 }
+
+/// The jump graph of a table: ELOOP when a chain reaches itself, EMLINK when a
+/// path from a base chain has more than `MAX_LEVELS` chains; else how many jumps
+/// the base chains expand to. No recursion: chains are taken in topological order.
+fn check_jumps(t: &Table, names: &Names) -> Result<u64, i32> {
+    let n = t.chains.len();
+    let mut out: Vec<Vec<u32>> = alloc::vec![Vec::new(); n];
+    let mut into = alloc::vec![0u32; n];
+    for (i, c) in t.chains.iter().enumerate() {
+        for j in c.rules.iter().flat_map(|r| &r.jumps) {
+            let Some(&to) = names.chains.get(j) else { return Err(ENOENT) };
+            out[i].push(to);
+            into[to as usize] += 1;
+        }
+    }
+    let mut order: Vec<usize> = (0..n).filter(|&i| into[i] == 0).collect();
+    let mut level: Vec<u32> = t.chains.iter().map(|c| c.hook.is_some() as u32).collect();
+    let mut at = 0;
+    let mut deepest = 0;
+    while at < order.len() {
+        let i = order[at];
+        at += 1;
+        deepest = deepest.max(level[i]);
+        for &to in &out[i] {
+            let to = to as usize;
+            if level[i] > 0 { level[to] = level[to].max(level[i] + 1); }
+            into[to] -= 1;
+            if into[to] == 0 { order.push(to); }
+        }
+    }
+    if order.len() < n { return Err(ELOOP); }
+    if deepest > MAX_LEVELS { return Err(EMLINK); }
+    let mut expanded = alloc::vec![0u64; n];
+    let mut total = 0u64;
+    for &i in order.iter().rev() {
+        expanded[i] = out[i].iter().fold(0u64, |s, &to| s.saturating_add(expanded[to as usize]).saturating_add(1));
+        if t.chains[i].hook.is_some() { total = total.saturating_add(expanded[i]); }
+    }
+    Ok(total)
+}
+
 
 fn dump_done(h: &Hdr, pid: u32) -> Vec<u8> {
     let mut m = Vec::new();
@@ -495,8 +736,10 @@ fn dump_done(h: &Hdr, pid: u32) -> Vec<u8> {
     m
 }
 
-fn query(st: &mut NfState, msg: u16, h: &Hdr, pid: u32) -> Result<Vec<Vec<u8>>, i32> {
+/// `full`: the replies of this send reached `MAX_REPLY`.
+fn query(st: &NfState, msg: u16, h: &Hdr, pid: u32, full: bool) -> Result<Vec<Vec<u8>>, i32> {
     let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
+    if full { return Err(EBUSY); }
     let a = attrs(h.body);
     let fam_ok = |f: u8| h.family == 0 || h.family == f;
     let mut out = Vec::new();
@@ -527,9 +770,11 @@ fn query(st: &mut NfState, msg: u16, h: &Hdr, pid: u32) -> Result<Vec<Vec<u8>>, 
             for t in &st.tables {
                 if !fam_ok(t.family) { continue; }
                 if let Some(n) = a_table { if t.name != n { continue; } }
+                let uses = if dump { jump_counts(t) } else { BTreeMap::new() };
                 for c in &t.chains {
                     if !dump && Some(&c.name[..]) != a_chain { continue; }
-                    out.push(chain_msg(t, c, NEWCHAIN, mf, h.seq, pid));
+                    let n = if dump { c.rules.len() as u32 + uses.get(&c.name[..]).copied().unwrap_or(0) } else { chain_use(t, c) };
+                    out.push(chain_msg(t, c, n, NEWCHAIN, mf, h.seq, pid));
                 }
             }
         }
@@ -567,15 +812,15 @@ fn query(st: &mut NfState, msg: u16, h: &Hdr, pid: u32) -> Result<Vec<Vec<u8>>, 
                 for s in &t.sets {
                     if Some(&s.name[..]) != a_set { continue; }
                     // all elements of the set in datagram-sized messages
-                    let mut chunk: Vec<Vec<u8>> = Vec::new();
+                    let mut chunk: Vec<&[u8]> = Vec::new();
                     let mut sz = 0usize;
-                    for e in &s.elems {
+                    for e in s.elems.list.values() {
                         if sz + e.len() + 8 > 1800 && !chunk.is_empty() {
                             out.push(setelem_msg(t, s, &chunk, mf, h.seq, pid));
                             chunk.clear(); sz = 0;
                         }
                         sz += e.len() + 8;
-                        chunk.push(e.clone());
+                        chunk.push(e);
                     }
                     if !chunk.is_empty() || dump { out.push(setelem_msg(t, s, &chunk, mf, h.seq, pid)); }
                 }
@@ -613,6 +858,7 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             st.tables.push(Table {
                 family: fam, name: n.to_vec(), handle, flags: find(&a, 2).and_then(be32).unwrap_or(0),
                 userdata: find(&a, 6).map(|u| u.to_vec()), next_h: 0, chains: Vec::new(), sets: Vec::new(),
+                names: Arc::default(),
             });
             Ok(())
         }
@@ -635,7 +881,7 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             let existing = t.chains.iter().position(|c| name.map_or(false, |n| c.name == n) || hd.map_or(false, |x| x == c.handle));
             if let Some(i) = existing {
                 if h.flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
-                let c = &mut t.chains[i];
+                let c = Arc::make_mut(&mut t.chains[i]);
                 if c.hook.is_some() { if let Some(p) = find(&a, 5).and_then(be32) { c.policy = Some(p); } }
                 if id != 0 { c.id = id; }
                 return Ok(());
@@ -647,10 +893,10 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             if hook.is_some() && ctype.is_none() { return Err(EINVAL); }
             let policy = if hook.is_some() { Some(find(&a, 5).and_then(be32).unwrap_or(1)) } else { None };
             t.next_h += 1;
-            t.chains.push(Chain {
+            t.chains.push(Arc::new(Chain {
                 name: name.to_vec(), handle: t.next_h, id, hook, ctype, policy,
                 flags: find(&a, 10).and_then(be32), userdata: find(&a, 12).map(|u| u.to_vec()), rules: Vec::new(),
-            });
+            }));
             Ok(())
         }
         DELCHAIN => {
@@ -663,7 +909,7 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             // Like nf_tables_delchain: the chain's own rules go with it (nft_delrule_by_chain);
             // only jumps from other chains keep it busy.
             let cn = t.chains[i].name.clone();
-            let jumped = t.chains.iter().enumerate().any(|(j, oc)| j != i && oc.rules.iter().any(|r| rule_jumps_to(&r.exprs, &cn)));
+            let jumped = t.chains.iter().enumerate().any(|(j, oc)| j != i && oc.rules.iter().any(|r| r.jumps.contains(&cn)));
             if jumped { return Err(EBUSY); }
             t.chains.remove(i);
             Ok(())
@@ -677,6 +923,7 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
                 t.chains.iter().position(|c| c.name == n)
             }.ok_or(ENOENT)?;
             let exprs = resolve_exprs(find(&a, 4).unwrap_or(&[]), t)?;
+            let (jumps, sets) = refs(&exprs);
             let rid = find(&a, 9).and_then(be32).unwrap_or(0);
             let userdata = find(&a, 7).map(|u| u.to_vec());
             let mut pos = find(&a, 6).and_then(be64);
@@ -688,14 +935,14 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             // replace an existing rule by handle
             if h.flags & NLM_F_REPLACE != 0 {
                 let hd = hd_given.ok_or(EINVAL)?;
-                let c = &mut t.chains[ci];
+                let c = Arc::make_mut(&mut t.chains[ci]);
                 let i = c.rules.iter().position(|r| r.handle == hd).ok_or(ENOENT)?;
-                c.rules[i].exprs = exprs; c.rules[i].userdata = userdata; c.rules[i].id = rid;
+                c.rules[i] = Arc::new(Rule { handle: hd, id: rid, exprs, userdata, jumps, sets });
                 return Ok(());
             }
             t.next_h += 1;
-            let nr = Rule { handle: t.next_h, id: rid, exprs, userdata };
-            let c = &mut t.chains[ci];
+            let nr = Arc::new(Rule { handle: t.next_h, id: rid, exprs, userdata, jumps, sets });
+            let c = Arc::make_mut(&mut t.chains[ci]);
             let at = match pos {
                 Some(p) => {
                     let i = c.rules.iter().position(|r| r.handle == p).ok_or(ENOENT)?;
@@ -715,14 +962,14 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
                 // flush one chain, or every chain of the table
                 let mut hit = cname.is_none();
                 for c in &mut t.chains {
-                    if cname.map_or(true, |n| c.name == n) { c.rules.clear(); hit = true; }
+                    if cname.map_or(true, |n| c.name == n) { if !c.rules.is_empty() { Arc::make_mut(c).rules.clear(); } hit = true; }
                 }
                 return if hit { Ok(()) } else { Err(ENOENT) };
             }
             for c in &mut t.chains {
                 if cname.map_or(false, |n| c.name != n) { continue; }
                 if let Some(i) = c.rules.iter().position(|r| hd.map_or(false, |x| x == r.handle) || (rid != 0 && r.id == rid)) {
-                    c.rules.remove(i);
+                    Arc::make_mut(c).rules.remove(i);
                     return Ok(());
                 }
             }
@@ -736,26 +983,23 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             if let Some(n) = name {
                 if let Some(s) = t.sets.iter_mut().find(|s| s.name == n) {
                     if h.flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
-                    if id != 0 { s.id = id; }
+                    if id != 0 { Arc::make_mut(s).id = id; }
                     return Ok(());
                 }
             }
             let mut nm = name.ok_or(EINVAL)?.to_vec();
             if let Some(p) = nm.windows(2).position(|w| w == b"%d") {
-                let mut k = 0u32;
-                let cand = loop {
-                    let mut c = nm[..p].to_vec();
-                    c.extend_from_slice(alloc::format!("{}", k).as_bytes());
-                    c.extend_from_slice(&nm[p + 2..]);
-                    if !t.sets.iter().any(|s| s.name == c) { break c; }
-                    k += 1;
-                };
-                nm = cand;
+                // The lowest number no set of this name pattern has.
+                let (head, tail) = (&nm[..p], &nm[p + 2..]);
+                let used: BTreeSet<&[u8]> = t.sets.iter().filter_map(|s| s.name.strip_prefix(head)?.strip_suffix(tail)).collect();
+                let k = (0..=t.sets.len()).map(|k| alloc::format!("{}", k)).find(|k| !used.contains(k.as_bytes())).ok_or(ENOSPC)?;
+                nm = [head, k.as_bytes(), tail].concat();
             }
             t.next_h += 1;
             let mut at: Vec<(u16, Vec<u8>)> = Vec::new();
             for (ty, p) in &a { if !matches!(*ty, 1 | 2 | 10 | 15) { at.push((*ty, p.to_vec())); } }
-            t.sets.push(Set { name: nm, handle: t.next_h, id, attrs: at, elems: Vec::new() });
+            let anon = find(&a, 3).and_then(be32).unwrap_or(0) & 1 != 0;
+            t.sets.push(Arc::new(Set { name: nm, handle: t.next_h, id, attrs: at, anon, elems: Elems::default() }));
             Ok(())
         }
         DELSET => {
@@ -777,24 +1021,15 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             let si = t.sets.iter().position(|s| sname.map_or(false, |n| s.name == n) || (sid != 0 && s.id == sid)).ok_or(ENOENT)?;
             let list = find(&a, 3);
             let elems: Vec<&[u8]> = match list { Some(l) => attrs(l).into_iter().map(|x| x.1).collect(), None => Vec::new() };
-            let s = &mut t.sets[si];
+            let s = Arc::make_mut(&mut t.sets[si]);
             if msg == NEWSETELEM {
                 for e in elems {
-                    let k = elem_key(e);
-                    if s.elems.iter().any(|x| elem_key(x) == k) {
-                        if h.flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
-                        continue;
-                    }
-                    s.elems.push(e.to_vec());
+                    if !s.elems.insert(e) && h.flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
                 }
             } else if list.is_none() {
-                s.elems.clear();
+                s.elems = Elems::default();
             } else {
-                for e in elems {
-                    let k = elem_key(e);
-                    let i = s.elems.iter().position(|x| elem_key(x) == k).ok_or(ENOENT)?;
-                    s.elems.remove(i);
-                }
+                for e in elems { if !s.elems.remove(e) { return Err(ENOENT); } }
             }
             Ok(())
         }
@@ -812,19 +1047,7 @@ fn elem_key(e: &[u8]) -> Vec<u8> {
 }
 
 fn set_in_use(t: &Table, name: &[u8]) -> bool {
-    for c in &t.chains {
-        for r in &c.rules {
-            for (ty, e) in attrs(&r.exprs) {
-                if ty != 1 { continue; }
-                let ea = attrs(e);
-                if find(&ea, 1).map(cstr) != Some(b"lookup") { continue; }
-                if let Some(d) = find(&ea, 2) {
-                    if find(&attrs(d), 1).map(cstr) == Some(name) { return true; }
-                }
-            }
-        }
-    }
-    false
+    t.chains.iter().flat_map(|c| &c.rules).any(|r| r.sets.iter().any(|n| n == name))
 }
 
 #[allow(dead_code)]
@@ -862,7 +1085,8 @@ pub enum Nat { None, Dnat([u8; 4], u16), Dnat6([u8; 16], u16), Masq }
 #[derive(PartialEq, Clone, Copy)]
 enum Flow { Fall, Ret, Accept, Drop }
 
-struct Cx<'a> { t: &'a Table, m: &'a mut Pkt, nat: Nat, depth: u32 }
+/// `left`: expressions this packet may still evaluate.
+struct Cx<'a> { t: &'a Table, m: &'a mut Pkt, nat: Nat, depth: u32, left: u32 }
 
 fn roff(r: u32) -> usize { if r >= 8 { (r as usize - 8) * 4 } else { (r as usize).saturating_sub(1) * 16 } }
 
@@ -883,9 +1107,9 @@ fn rget(regs: &[u8; 64], r: u32, n: usize) -> Option<&[u8]> {
 fn dval(d: &[u8]) -> Option<&[u8]> { find(&attrs(d), 1) }
 
 fn run_chain(cx: &mut Cx, name: &[u8]) -> Flow {
-    if cx.depth > 16 { return Flow::Fall; }
+    if cx.depth > MAX_LEVELS { return Flow::Drop; } // not in a committed state
     let t = cx.t;
-    let Some(c) = t.chains.iter().find(|c| c.name == name) else { return Flow::Fall };
+    let Some(c) = t.names.chains.get(name).and_then(|&i| t.chains.get(i as usize)) else { return Flow::Fall };
     cx.depth += 1;
     let f = run_rules(cx, c);
     cx.depth -= 1;
@@ -894,9 +1118,16 @@ fn run_chain(cx: &mut Cx, name: &[u8]) -> Flow {
 
 fn run_rules(cx: &mut Cx, c: &Chain) -> Flow {
     for r in &c.rules {
+        // One for the rule itself; rule_inner takes one for each expression.
+        if !charge(cx) { return Flow::Drop; }
         match run_rule(cx, &r.exprs) { Flow::Fall => {}, Flow::Ret => return Flow::Fall, f => return f }
     }
     Flow::Fall
+}
+
+/// Take one unit of the packet's budget; false when it is used up.
+fn charge(cx: &mut Cx) -> bool {
+    match cx.left.checked_sub(1) { Some(n) => { cx.left = n; true } None => false }
 }
 
 fn run_rule(cx: &mut Cx, exprs: &[u8]) -> Flow {
@@ -906,6 +1137,7 @@ fn run_rule(cx: &mut Cx, exprs: &[u8]) -> Flow {
 fn rule_inner(cx: &mut Cx, exprs: &[u8]) -> Option<Flow> {
     let mut regs = [0u8; 64];
     for (_, e) in attrs(exprs) {
+        if !charge(cx) { return Some(Flow::Drop); }
         let ea = attrs(e);
         let name = find(&ea, 1).map(cstr).unwrap_or(b"");
         let d = attrs(find(&ea, 2).unwrap_or(&[]));
@@ -983,13 +1215,8 @@ fn rule_inner(cx: &mut Cx, exprs: &[u8]) -> Option<Flow> {
             }
             b"lookup" => {
                 let sn = find(&d, 1).map(cstr)?;
-                let set = cx.t.sets.iter().find(|s| s.name == sn)?;
-                let sreg = g(2)?;
-                let mut hit = false;
-                for el in &set.elems {
-                    let Some(k) = find(&attrs(el), 1).and_then(dval) else { continue };
-                    if rget(&regs, sreg, k.len()).map_or(false, |r| r == k) { hit = true; break; }
-                }
+                let set = cx.t.names.sets.get(sn).and_then(|&i| cx.t.sets.get(i as usize))?;
+                let hit = set.elems.hit(&regs, roff(g(2)?));
                 if hit == (g(5).unwrap_or(0) & 1 != 0) { return None; }
             }
             b"immediate" => {
@@ -1003,8 +1230,7 @@ fn rule_inner(cx: &mut Cx, exprs: &[u8]) -> Option<Flow> {
                     1 => return Some(Flow::Accept),
                     -5 => return Some(Flow::Ret),
                     -3 | -4 => {
-                        let n = find(&vd, 2).map(cstr)?.to_vec();
-                        let f = run_chain(cx, &n);
+                        let f = run_chain(cx, find(&vd, 2).map(cstr)?);
                         return Some(if f == Flow::Fall { if code == -4 { Flow::Ret } else { Flow::Fall } } else { f });
                     }
                     _ => {}
@@ -1035,49 +1261,44 @@ fn rule_inner(cx: &mut Cx, exprs: &[u8]) -> Option<Flow> {
 }
 
 /// Run every base chain of `ns` at `hook` in priority order. (accepted, nat action).
+/// A packet that uses up `EVAL_BUDGET` is dropped.
 pub fn eval(ns: u16, hook: u32, m: &mut Pkt) -> (bool, Nat) {
-    let g = NF.lock();
-    let Some(st) = g.get(&ns) else { return (true, Nat::None) };
-    let mut chains: Vec<(i32, &Table, &Chain)> = Vec::new();
-    for t in &st.tables {
-        if t.family != 1 && t.family != (if m.v6.is_some() { 10 } else { 2 }) { continue; }
-        for c in &t.chains {
-            let Some(h) = &c.hook else { continue };
-            let ha = attrs(h);
-            if find(&ha, 1).and_then(be32) == Some(hook) {
-                chains.push((find(&ha, 2).and_then(be32).unwrap_or(0) as i32, t, c));
-            }
-        }
-    }
-    chains.sort_by_key(|x| x.0);
+    match state(ns) { Some(st) => eval_in(&st, hook, m).0, None => (true, Nat::None) }
+}
+
+/// [`eval`] on one state; also the budget left.
+fn eval_in(st: &NfState, hook: u32, m: &mut Pkt) -> ((bool, Nat), u32) {
+    let fam = if m.v6.is_some() { 10 } else { 2 };
     let mut nat = Nat::None;
-    for (_, t, c) in chains {
-        let mut cx = Cx { t, m: &mut *m, nat, depth: 0 };
+    let mut left = EVAL_BUDGET;
+    for b in st.base.iter().filter(|b| b.hook == hook) {
+        let t = &st.tables[b.table as usize];
+        if t.family != 1 && t.family != fam { continue; }
+        let c = &t.chains[b.chain as usize];
+        let mut cx = Cx { t, m: &mut *m, nat, depth: 0, left };
         let f = run_rules(&mut cx, c);
         nat = cx.nat;
-        if f == Flow::Drop || (f == Flow::Fall && c.policy == Some(0)) { return (false, nat); }
+        left = cx.left;
+        if f == Flow::Drop || (f == Flow::Fall && c.policy == Some(0)) { return ((false, nat), left); }
     }
-    (true, nat)
+    ((true, nat), left)
 }
 
 /// Destination ports that some DNAT rule matches (any protocol): the SNAT allocator must not hand them out.
-pub fn dnat_ports(ns: u16) -> Vec<(u16, u16)> {
-    let g = NF.lock();
-    let mut out = Vec::new();
-    let Some(st) = g.get(&ns) else { return out };
-    for t in &st.tables { for c in &t.chains { for r in &c.rules {
-        let ex: Vec<_> = attrs(&r.exprs).into_iter().map(|(_, e)| attrs(e)).collect();
-        if !ex.iter().any(|ea| find(ea, 1).map(cstr) == Some(b"nat")) { continue; }
-        for ea in &ex {
-            let nm = find(ea, 1).map(cstr).unwrap_or(b"");
-            let Some(d) = find(ea, 2).map(attrs) else { continue };
-            let two = |v: &[u8]| if v.len() == 2 { Some(u16::from_be_bytes([v[0], v[1]])) } else { None };
-            if nm == b"cmp" {
-                if let Some(p) = find(&d, 3).and_then(dval).and_then(two) { out.push((p, p)); }
-            } else if nm == b"range" {
-                if let (Some(a), Some(b)) = (find(&d, 3).and_then(dval).and_then(two), find(&d, 4).and_then(dval).and_then(two)) { out.push((a, b)); }
-            }
+pub fn dnat_ports(ns: u16) -> Vec<(u16, u16)> { state(ns).map_or(Vec::new(), |st| st.dnat.clone()) }
+
+/// Add the ports one rule contributes to `dnat_ports`.
+fn rule_dnat_ports(exprs: &[u8], out: &mut Vec<(u16, u16)>) {
+    let ex: Vec<_> = attrs(exprs).into_iter().map(|(_, e)| attrs(e)).collect();
+    if !ex.iter().any(|ea| find(ea, 1).map(cstr) == Some(b"nat")) { return; }
+    for ea in &ex {
+        let nm = find(ea, 1).map(cstr).unwrap_or(b"");
+        let Some(d) = find(ea, 2).map(attrs) else { continue };
+        let two = |v: &[u8]| if v.len() == 2 { Some(u16::from_be_bytes([v[0], v[1]])) } else { None };
+        if nm == b"cmp" {
+            if let Some(p) = find(&d, 3).and_then(dval).and_then(two) { out.push((p, p)); }
+        } else if nm == b"range" {
+            if let (Some(a), Some(b)) = (find(&d, 3).and_then(dval).and_then(two), find(&d, 4).and_then(dval).and_then(two)) { out.push((a, b)); }
         }
-    } } }
-    out
+    }
 }
