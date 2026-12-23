@@ -1210,8 +1210,15 @@ def container_tool(arch):
 def gen_dir():
     """The container's /out. Removed also when this process is killed. What a rootful docker leaves there belongs to root: the
     container opens its directory for everybody, and a rest that cannot be removed is no reason to fail."""
-    with kill_raises(), tempfile.TemporaryDirectory(prefix="alpgen-", ignore_cleanup_errors=True) as out:
-        yield out
+    with kill_raises():
+        td = tempfile.TemporaryDirectory(prefix="alpgen-", ignore_cleanup_errors=True)
+        try:
+            yield td.name
+        finally:
+            try:
+                td.cleanup()
+            except OSError:   # older Pythons fail in spite of ignore_cleanup_errors where they may not change the mode
+                shutil.rmtree(td.name, ignore_errors=True)
 
 
 def make_generated(arch, out):

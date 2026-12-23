@@ -540,6 +540,18 @@ class Generated(Base):
         shutil.rmtree(out)
         self.assertIn("mkdir -m 777 /out/db", lk.CONTAINER_SH)
 
+    def test_unremovable_rest_with_an_older_python(self):
+        """Its TemporaryDirectory passes the error of chmod on although it is told to ignore errors."""
+        def cleanup(td):
+            td._finalizer.detach()
+            seen.append(td.name)
+            raise PermissionError(td.name)
+        seen = []
+        with unittest.mock.patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup):
+            self.make()
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(os.path.exists(seen[0]))
+
     def test_kill_leaves_no_container_and_no_directory(self):
         """A real SIGTERM to a process that waits for the container."""
         with open(self.tool, "w") as f:
