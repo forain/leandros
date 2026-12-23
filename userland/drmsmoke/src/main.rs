@@ -1483,6 +1483,21 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
         if !q.is_null() { munmap(q as *mut c_void, len); }
     }
     check(b"HANDLE_SCOPE_IMPORT_OWN_HANDLE", ok);
+
+    // PRIME calls on something that is no DRM node: ENOTTY.
+    let prime = |f: c_int| {
+        let mut e = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
+        let a = if ioctl(f, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut e as *mut _) != 0 { errno() } else { 0 };
+        let mut i = DrmPrimeHandle { handle: 0, flags: 0, fd: 0 };
+        let c = if ioctl(f, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut i as *mut _) != 0 { errno() } else { 0 };
+        (a, c)
+    };
+    let null = open(b"/dev/null\0".as_ptr(), O_RDWR);
+    let mut pp = [-1 as c_int; 2];
+    let _ = pipe(pp.as_mut_ptr());
+    check(b"PRIME_NOT_A_DRM_NODE_ENOTTY", prime(null) == (25, 25) && prime(pp[0]) == (25, 25));
+    for x in [null, pp[0], pp[1]] { if x >= 0 { close(x); } }
+    check(b"PRIME_CLOSED_FD_EBADF", prime(null) == (9, 9));
     if !p.is_null() { munmap(p as *mut c_void, len); }
     destroy_dumb(fd, h);
     close(b);

@@ -5470,6 +5470,41 @@ pub(crate) fn pin_dec(k: &VnodeKind) {
     if let VnodeKind::DynamicDevice { port, dev_id, open_id } = k { device_close(*port, *dev_id, *open_id); }
 }
 
+/// One call's reference on an open of a character device: the open does not end
+/// before it is dropped, whatever happens to the descriptor meanwhile.
+pub struct DeviceRef { kind: VnodeKind, open_id: u32 }
+
+impl DeviceRef {
+    /// The per-open cookie, never 0.
+    pub fn open_id(&self) -> u32 { self.open_id }
+}
+
+impl Drop for DeviceRef {
+    fn drop(&mut self) {
+        pin_dec(&self.kind);
+        sched::ksync::must_finish_end();
+    }
+}
+
+/// The device open behind `fd` when its device has major number `major`.
+/// EBADF for a closed descriptor, ENOTTY for any other file.
+pub fn device_ref(pid: u32, fd: usize, major: u32) -> Result<DeviceRef, isize> {
+    sched::ksync::must_finish_begin();
+    // The reference is taken with the table locked, so the open is alive.
+    let r = with_tbl(sched::tgid_of(pid), |t| {
+        let kind = t.fds.get(fd).map(|e| e.kind).ok_or(-9isize)?;
+        match kind {
+            VnodeKind::DynamicDevice { port, dev_id, open_id } if open_id != 0 && dynamic_device_major(port, dev_id) == Some(major) => {
+                pin_inc(&kind);
+                Ok(DeviceRef { kind, open_id })
+            }
+            _ => Err(-25),
+        }
+    }).unwrap_or(Err(-9));
+    if r.is_err() { sched::ksync::must_finish_end(); }
+    r
+}
+
 /// Drop one fd's reference to a dynamic-device open. The server is told
 /// (VFS_CLOSE) only when the LAST fd goes away — previously every close of a
 /// duplicate sent one, and the dup2-overwrite path sent none at all.

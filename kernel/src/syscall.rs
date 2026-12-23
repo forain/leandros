@@ -15952,6 +15952,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // `prime_export_acquire` and `install_dmabuf_vmo`).
     // struct drm_prime_handle { u32 handle@0; u32 flags@4; s32 fd@8; } = 12 bytes.
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C642D;
+    use syncfile_ioctl::DRM_MAJOR;
     const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C642E;
     if cmd == DRM_IOCTL_PRIME_HANDLE_TO_FD {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
@@ -15964,16 +15965,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         const DRM_CLOEXEC: u32 = 0x2;
         let prime_flags = match sched::uaccess::read_user::<u32>(arg + 4) { Some(v) => v, None => return -14 };
         let open_cloexec: u64 = if prime_flags & DRM_CLOEXEC != 0 { 0x8_0000 } else { 0 };
-        // Scope the lookup to the calling open, exactly as every other
-        // handle-consuming virtgpu ioctl does (b80ab5a). A card/render fd
-        // carries a per-open identity; anything else resolves to 0, which
-        // `blob_lookup` treats as "no identity to check in either direction" —
-        // the same rule the legacy Driver::handle path already relies on. Dumb
-        // buffers are unscoped either way, by the note on `open_may_reach`.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
+        // The handle is one of the open behind `fd`, which must be a DRM node.
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
         // Takes ONE reference on the BO object, which this syscall now owns and
         // must dispose of on every path: `install_dmabuf_vmo` accepts it on
         // success, `bo_release_exported` takes it back on failure. That
@@ -16076,13 +16070,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // Same TGID canonicalisation as HANDLE_TO_FD: the dmabuf fd lives in the
         // process (TGID) table, but dmabuf_obj_of indexes it directly.
         let tgid = sched::tgid_of(pid);
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
         let Some(obj) = vfs::dmabuf_obj_of(tgid, dfd as usize) else { return -22 }; // EINVAL
         // Handles belong to one open: the importer gets its own on the object,
         // or the one it already has (`prime_import_blob`, `prime_import_dumb`).
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
         let Some(handle) = drivers::drm_device_interface::prime_import_blob(obj, open_id)
             .or_else(|| drivers::drm_device_interface::prime_import_dumb(obj, open_id)) else { return -22 };
         if FD_PROVENANCE_BT { prime_import_note(open_id, handle, user_backtrace(frame_ptr)); }
