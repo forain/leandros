@@ -10712,19 +10712,17 @@ pub fn replace_address_space(
             t.page_table    = pt_root;
             t.heap_start    = heap_start;
             t.heap_end      = heap_start;
-            // Reset the TLS base so the new program starts with a clean slate.
-            // The hardware register is zeroed in arch_execve_return, but ctx.tpidr_el0
-            // (AArch64) / ctx.fs_base (x86-64) holds the kernel-visible copy used by
-            // cpu_switch_to.  If a timer IRQ fires between eret and the new program's
-            // static_init, cpu_switch_to restores from ctx, overwriting the zeroed
-            // hardware register with the previous program's stale TLS pointer.
+            // The new program starts with a TLS base of 0 (Linux `start_thread`). The
+            // register is what counts: the next switch away from this task saves it
+            // over the copy in ctx. arch_execve_return zeroes tpidr_el0 on aarch64;
+            // on x86-64 the FS base is cleared here.
             t.user_gs_base = 0;
             slot::publish(t);
             unsafe { arch_set_user_gs(0); }
             #[cfg(target_arch = "aarch64")]
             { t.ctx.tpidr_el0 = 0; }
             #[cfg(target_arch = "x86_64")]
-            { t.ctx.fs_base = 0; }
+            { t.ctx.fs_base = 0; unsafe { core::arch::asm!("wrfsbase {}", in(reg) 0u64, options(nomem, nostack, preserves_flags)); } }
             // The TID-clear address belongs to the old image (Linux drops it
             // in `mm_release` on exec). Left in place, `exit` would write a
             // zero into whatever the new image put at that address; the new
