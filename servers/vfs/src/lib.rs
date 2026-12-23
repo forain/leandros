@@ -18037,11 +18037,69 @@ fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
 // (ECONNREFUSED), as on Linux. unlink needs no hook: connect re-stats the path
 // and only honours an entry whose inode number still matches.
 
-/// (mount port, st_ino, net sock_id, path hint). The binding belongs to the INODE: connect finds it by the
+/// A bound socket node. The binding belongs to the INODE: connect finds it by the
 /// inode the path resolves to, so a rename or hard link of the node still connects. The path is only a hint
 /// for pruning a full table.
-static MOUNTED_SOCKS: Mutex<Vec<(u32, u64, u64, Vec<u8>)>> = Mutex::new(Vec::new());
-const MOUNTED_SOCKS_MAX: usize = 1024;
+struct MountedSock {
+    port:    u32,
+    ino:     u64,
+    /// The net server's listener.
+    sock_id: u64,
+    path:    Vec<u8>,
+    /// The user the entry counts for.
+    payer:   u32,
+}
+static MOUNTED_SOCKS: Mutex<Vec<MountedSock>> = Mutex::new(Vec::new());
+/// One user holds a quarter of the entries; the last eighth is for privileged tasks.
+const SOCK_LIMITS: sched::share::Limits = sched::share::Limits { max: 16384, reserve: 2048, share: 4096 };
+
+/// Is there a place for one more entry of `payer`?
+fn mounted_sock_room(payer: sched::share::Payer) -> Result<(), sched::share::Refused> {
+    let t = MOUNTED_SOCKS.lock();
+    SOCK_LIMITS.check(payer, t.iter().filter(|e| e.payer == payer.uid).count(), t.len())
+}
+
+/// Drop the entries whose node is gone or was replaced (judged by the path it was bound at): those of `uid`, or all.
+/// Each node is looked up without the lock, and its entry goes only if it still is the same one.
+fn mounted_sock_prune(uid: Option<u32>) {
+    let mut i = 0;
+    loop {
+        let (port, ino, path) = {
+            let t = MOUNTED_SOCKS.lock();
+            let Some(k) = t.iter().skip(i).position(|e| uid.map_or(true, |u| e.payer == u)) else { return };
+            i += k;
+            let e = &t[i];
+            let mut p = Vec::new();
+            if p.try_reserve_exact(e.path.len()).is_err() { return; }
+            p.extend_from_slice(&e.path);
+            (e.port, e.ino, p)
+        };
+        if matches!(mounted_lstat(port, &path), Ok((_, _, _, n)) if n == ino) { i += 1; continue; }
+        let mut t = MOUNTED_SOCKS.lock();
+        if t.get(i).map_or(false, |e| e.port == port && e.ino == ino && e.path == path) { t.swap_remove(i); } else { i += 1; }
+    }
+}
+
+/// Enter `e`, unless there is no memory or, by now, no place. An older entry of the same inode goes.
+fn mounted_sock_enter(payer: sched::share::Payer, e: MountedSock) -> bool {
+    let mut spare: Vec<MountedSock> = Vec::new();
+    loop {
+        let need = {
+            let mut t = MOUNTED_SOCKS.lock();
+            t.retain(|o| !(o.port == e.port && o.ino == e.ino));
+            if SOCK_LIMITS.check(payer, t.iter().filter(|o| o.payer == payer.uid).count(), t.len()).is_err() { return false; }
+            // The larger list was allocated without the lock; the old one goes after it is released.
+            if t.len() == t.capacity() && spare.capacity() > t.len() {
+                spare.append(&mut *t);
+                core::mem::swap(&mut *t, &mut spare);
+            }
+            if t.len() < t.capacity() { t.push(e); return true; }
+            (t.len() * 2).max(16)
+        };
+        spare = Vec::new();
+        if spare.try_reserve_exact(need).is_err() { return false; }
+    }
+}
 
 /// lstat `path` on its mount server: (mode, uid, gid, ino) or -errno.
 fn mounted_lstat(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i32> {
@@ -18112,7 +18170,7 @@ fn mounted_sock_last_link(port: u32, path: &[u8]) -> Option<u64> {
 }
 
 /// Drop the listener binding of inode `ino` on mount `port`.
-fn mounted_sock_forget(port: u32, ino: u64) { MOUNTED_SOCKS.lock().retain(|e| !(e.0 == port && e.1 == ino)); }
+fn mounted_sock_forget(port: u32, ino: u64) { MOUNTED_SOCKS.lock().retain(|e| !(e.port == port && e.ino == ino)); }
 
 fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     let port = match find_mount_port(rpath) { Some(p) => p, None => return -95 };
@@ -18121,6 +18179,14 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     if pb.try_reserve_exact(rpath.len() + 1).is_err() { return -12; }
     pb.extend_from_slice(rpath);
     pb.push(0);
+    let mut path: Vec<u8> = Vec::new();
+    if path.try_reserve_exact(rpath.len()).is_err() { return -12; }
+    path.extend_from_slice(rpath);
+    let payer = sched::cred::payer();
+    if let Err(e) = mounted_sock_room(payer) {
+        mounted_sock_prune(if e == sched::share::Refused::Share { Some(payer.uid) } else { None });
+        if mounted_sock_room(payer).is_err() { return -28; } // ENOSPC
+    }
     let packed = xattr::pack_create_mode(0o777, sched::umask(u32::MAX));
     let mut m = Message::empty();
     m.tag = VFS_MKNOD;
@@ -18131,21 +18197,13 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     let r = reply_val(&call_port(port, m));
     if r < 0 { return r as i32; } // -17 EEXIST, -2 ENOENT, -13 EACCES, -28 ENOSPC...
     let ino = match mounted_lstat(port, rpath) { Ok((_, _, _, i)) => i, Err(e) => return e };
-    let mut t = MOUNTED_SOCKS.lock();
-    t.retain(|e| !(e.0 == port && e.1 == ino));
-    if t.len() >= MOUNTED_SOCKS_MAX {
-        // Drop entries whose node is gone or was replaced (judged by the path it was bound at).
-        let snap: Vec<(u32, u64, u64, Vec<u8>)> = core::mem::take(&mut *t);
-        drop(t);
-        let keep: Vec<_> = snap.into_iter().filter(|e| {
-            matches!(mounted_lstat(e.0, &e.3), Ok((_, _, _, i)) if i == e.1)
-        }).collect();
-        t = MOUNTED_SOCKS.lock();
-        t.extend(keep);
-        if t.len() >= MOUNTED_SOCKS_MAX { return -28; }
-    }
-    t.push((port, ino, sock_id, rpath.to_vec()));
-    0
+    if mounted_sock_enter(payer, MountedSock { port, ino, sock_id, path, payer: payer.uid }) { return 0; }
+    // Others took the last places meanwhile: the node must not stay without its listener.
+    let mut m = Message::empty();
+    m.tag = VFS_UNLINK;
+    m.data[0..8].copy_from_slice(&(pb.as_ptr() as u64).to_le_bytes());
+    let _ = call_port(port, m);
+    -28
 }
 
 fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
@@ -18159,8 +18217,8 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
     let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
     if !xattr::may_access(&meta, &cred, None, xattr::MAY_WRITE) { return -13; }
     let t = MOUNTED_SOCKS.lock();
-    match t.iter().position(|e| e.0 == port && e.1 == ino) {
-        Some(i) => t[i].2 as i64,
+    match t.iter().find(|e| e.port == port && e.ino == ino) {
+        Some(e) => e.sock_id as i64,
         None => -111, // stale node: no listener
     }
 }
