@@ -178,8 +178,21 @@ pub(super) struct UsbCls {
     gate: Option<Arc<crate::kmod::gate::Gate>>, owner: KmodId,
 }
 
-/// The `Match` each claimed function was probed with (a reload re-offers the function).
-static MATCHES: spin::Mutex<alloc::vec::Vec<(u64, usb::class::Match)>> = spin::Mutex::new(alloc::vec::Vec::new());
+use usb::binding::Bind;
+
+/// The `Match` each claimed function was probed with (a reload re-offers the function), and its state.
+static MATCHES: spin::Mutex<alloc::vec::Vec<(u64, usb::class::Match, Bind)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// The device of `h` left. True: the caller runs the driver's detach. False: the probe still runs and
+/// does it when it is done, or somebody else already does.
+fn claim_detach(h: u64) -> bool {
+    MATCHES.lock().iter_mut().find(|e| e.0 == h).is_some_and(|e| e.2.leave())
+}
+
+/// The probe of `h` succeeded. True: the device left meanwhile, the caller runs the detach.
+fn probe_done(h: u64, connected: bool) -> bool {
+    MATCHES.lock().iter_mut().find(|e| e.0 == h).is_some_and(|e| e.2.probed(connected))
+}
 
 pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -> Result<(), UsbFunction> {
     let b = unsafe { &*(p as *const UsbCls) };
@@ -188,7 +201,7 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
     // The probe talks to the device through the handle, so it must exist before the call.
     FUNCS.lock().push((h, p, f.clone()));
     // The probe may ask where the device sits (`kapi_usb_dev_info`), which reads this record.
-    MATCHES.lock().push((h, *m));
+    MATCHES.lock().push((h, *m, Bind::Probing));
     let intf = KUsbIf {
         handle: h, vid: m.vid, pid: m.pid, slot: f.slot,
         class: m.class, subclass: m.subclass, protocol: m.protocol, iface: m.iface, _pad: [0; 7],
@@ -197,7 +210,10 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
         None => (b.probe)(&intf, b.ctx),
         Some(g) => g.call(crate::kmod::gate::Class::Upper, || (b.probe)(&intf, b.ctx)).unwrap_or(-19),
     };
-    if rc == 0 { return Ok(()); }
+    if rc == 0 {
+        if probe_done(h, f.connected()) { detach_handle(b, h); }
+        return Ok(());
+    }
     MATCHES.lock().retain(|e| e.0 != h);
     drop_func(h);
     match Arc::try_unwrap(f) {
@@ -226,23 +242,22 @@ pub(super) fn usb_detach_tramp(hc: &usb::xhci::Hc, slot: u8, p: usize) {
     let b = unsafe { &*(p as *const UsbCls) };
     let hs: alloc::vec::Vec<u64> = FUNCS.lock().iter()
         .filter(|e| e.1 == p && core::ptr::eq(&*e.2.hc, hc) && e.2.slot == slot).map(|e| e.0).collect();
-    for h in hs {
-        match &b.gate {
-            None => run_detach(b, h),
-            Some(g) => {
-                let ran = match b.detach {
-                    Some(d) => g.call(crate::kmod::gate::Class::Upper, || d(h, b.ctx)).is_some(),
-                    None => true,
-                };
-                if ran {
-                    MATCHES.lock().retain(|e| e.0 != h);
-                    drop_func(h);
-                } else {
-                    let mut pg = PENDING_GONE.lock();
-                    if !pg.contains(&h) { pg.push(h); }
-                }
-            }
-        }
+    for h in hs { if claim_detach(h) { detach_handle(b, h); } }
+}
+
+/// Run the driver's detach for `h` and drop the handle, once (`claim_detach`, `probe_done`).
+fn detach_handle(b: &UsbCls, h: u64) {
+    let Some(g) = &b.gate else { return run_detach(b, h) };
+    let ran = match b.detach {
+        Some(d) => g.call(crate::kmod::gate::Class::Upper, || d(h, b.ctx)).is_some(),
+        None => true,
+    };
+    if ran {
+        MATCHES.lock().retain(|e| e.0 != h);
+        drop_func(h);
+    } else {
+        let mut pg = PENDING_GONE.lock();
+        if !pg.contains(&h) { pg.push(h); }
     }
 }
 
