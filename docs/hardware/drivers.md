@@ -114,8 +114,8 @@ Drivers that do need interrupts use [irq.rs](../../drivers/src/irq.rs):
   **ITS** (lane a64its): the kernel builds the command queue and device/collection tables, maps the
   function's requester ID to a DeviceID through the ACPI IORT, and delivers each vector as an LPI.
   virtio-net and NVMe (`nvme.msix=1`) use it, `/proc/interrupts` lists the LPI counts, and
-  `gic.its=0` turns it off. Limits: a flat device table (DeviceID below 65536), delivery to the BSP
-  only, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
+  `gic.its=0` turns it off. The device table is two-level when a flat one would be too large, and a vector can be aimed
+  at any CPU (`request_msi` with a CPU; `nvme.irqaff=1` uses it), the boot CPU by default. Limits: DeviceIDs below 65536, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
   Graviton is unverified. Without an ITS `request_msi` returns `Unsupported` and drivers poll.
 - **Handler contract**: handlers run in hard-IRQ context with interrupts masked on whatever task was
   interrupted. They must not sleep; they may take `KSpinLock`s, wake waiters, queue work items, and
