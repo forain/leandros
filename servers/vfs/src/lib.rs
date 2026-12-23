@@ -3631,11 +3631,44 @@ pub fn proc_sys_claim(rem: &[u8]) -> bool {
     (rem == b"/sys" || rem.starts_with(b"/sys/")) && rem != b"/sys/fs/ovl_selftest"
 }
 
-/// Text of the owned sysctl `/proc<rem>` as seen by task `pid` (its netns / user namespace).
-pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
+/// The kind of namespace (`sched::ns` link number) whose values the sysctl `/proc<rem>` shows: network, user, or none.
+fn proc_sys_ns(rem: &[u8]) -> Option<u8> {
+    if rem.starts_with(b"/sys/net/") { Some(2) } else if rem.starts_with(b"/sys/user/") { Some(0) } else { None }
+}
+/// Open of the owned sysctl `/proc<rem>` by task `pid`: the token of the namespace its values belong to, for as long as the file is
+/// open and whoever reads it (Linux finds the table once, by the opener). 0 for the files that have none. EACCES for a write the
+/// task may not do (Linux `proc_sys_permission`). `at`: the namespace, when it is not the opener's.
+pub fn proc_sys_open(rem: &[u8], pid: u32, write: bool, at: Option<u64>) -> Result<u64, i32> {
+    let tok = match (at, proc_sys_ns(rem)) {
+        (Some(t), _) => t,
+        (None, Some(2)) => sched::ns::token(sched::ns::netns_of(pid)),
+        (None, Some(_)) => sched::ns::token(sched::ns::userns_of(pid)),
+        (None, None) => 0,
+    };
+    if write {
+        let (p, ns) = proc_sys_at(rem, tok)?;
+        if let Some(k) = proc_sys_kind(&p, ns.id()) { if !sysk_may_write(&k, pid, ns.id()) { return Err(-13); } }
+    }
+    Ok(tok)
+}
+/// The path of `/proc<rem>` and the namespace `tok` names, held (0 for a file that has none). ENOENT when the namespace has ended.
+fn proc_sys_at(rem: &[u8], tok: u64) -> Result<(alloc::vec::Vec<u8>, sched::ns::NsRef), i32> {
+    let ns = match proc_sys_ns(rem) { Some(kind) => sched::ns::by_token(kind, tok).ok_or(-2)?, None => sched::ns::NsRef::INIT };
     let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
-    let Some(k) = proc_sys_kind(&p, sched::ns::netns_of(pid)) else { return };
+    Ok((p, ns))
+}
+
+/// Text of a sysctl that cannot be written, as task `pid` sees it.
+pub fn proc_sys_show_ro(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
+    if let Ok(tok) = proc_sys_open(rem, pid, false, None) { let _ = proc_sys_show(rem, pid, tok, out); }
+}
+/// Text of the owned sysctl `/proc<rem>` in the namespace `tok` (see [`proc_sys_open`]); the names of the host are always those of
+/// the reading task `pid`, as on Linux. ENOENT when the namespace or the network link is gone.
+pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u8>) -> Result<(), i32> {
+    let (p, held) = proc_sys_at(rem, tok)?;
+    let ns = held.id();
+    let k = proc_sys_kind(&p, ns).ok_or(-2)?;
     let mut d = [0u8; 12];
     match k {
         SysK::Fixed(t) => out.extend_from_slice(t),
@@ -3646,8 +3679,8 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
             out.push(b'\n');
         }
         SysK::Gen => { proc_global_show(&p[6..], out); }
-        SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
-        SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(ns, k, &mut b); out.extend_from_slice(&b[..l]); }
+        SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(ns, c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
@@ -3675,34 +3708,30 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
             out.push(b'\n');
         }
     }
+    Ok(())
 }
 
 fn trim_nl(mut s: &[u8]) -> &[u8] {
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     s
 }
-/// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_may_write`) and again at store: net sysctls
-/// need CAP_NET_ADMIN over the netns' owner userns, the user-namespace limits `nslimit_may_write`, the rest CAP_SYS_ADMIN in
-/// the initial userns.
-fn sysk_may_write(k: &SysK, pid: u32) -> bool {
+/// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_open`) and again at store, of the task that writes: net
+/// sysctls need CAP_NET_ADMIN over the owner userns of the file's netns `ns`, the limits of user namespace `ns`
+/// `nslimit_may_write`, the rest CAP_SYS_ADMIN in the initial userns.
+fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
     match k {
-        SysK::Net(_) => { let ns = sched::ns::netns_of(pid); sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) }
-        SysK::NsLim(_) => nslimit_may_write(pid),
+        SysK::Net(_) => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
+        SysK::NsLim(_) => nslimit_may_write(pid, ns),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
     }
 }
-/// Open-time gate of the owned sysctl `/proc<rem>`: may task `pid` open it for writing (Linux `proc_sys_permission`).
-pub fn proc_sys_may_write(rem: &[u8], pid: u32) -> bool {
-    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
-    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
-    match proc_sys_kind(&p, sched::ns::netns_of(pid)) { Some(k) => sysk_may_write(&k, pid), None => true }
-}
-/// A write to the owned sysctl `/proc<rem>` by task `pid`: bytes accepted or a negative errno.
-pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
-    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
-    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
-    let k = proc_sys_kind(&p, sched::ns::netns_of(pid)).ok_or(-2)?;
-    if !sysk_may_write(&k, pid) { return Err(-13); }
+/// A write by task `pid` to the owned sysctl `/proc<rem>` in the namespace `tok` (see [`proc_sys_open`]): bytes accepted or a
+/// negative errno.
+pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usize, i32> {
+    let (p, held) = proc_sys_at(rem, tok)?;
+    let ns = held.id();
+    let k = proc_sys_kind(&p, ns).ok_or(-2)?;
+    if !sysk_may_write(&k, pid, ns) { return Err(-13); }
     let count = data.len();
     let num = |t: &[u8]| -> Result<u64, i32> {
         if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
@@ -3711,13 +3740,12 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
     match k {
         SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-13),
         SysK::Net(k) => {
-            let ns = sched::ns::netns_of(pid);
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
         }
         SysK::NsLim(c) => {
             let v = num(trim_nl(&data[..count.min(15)]))?.min(u32::MAX as u64) as u32;
-            let r = sched::ns::limit_set_in(sched::ns::userns_of(pid), c, v);
+            let r = sched::ns::limit_set_in(ns, c, v);
             if r < 0 { Err(r as i32) } else { Ok(count) }
         }
         SysK::Inot(k) => {
@@ -15417,8 +15445,7 @@ fn nslimit_sysctl(path: &[u8]) -> Option<usize> {
 
 /// Linux `set_permissions`: the limits are per user namespace; writable by
 /// CAP_SYS_ADMIN in the initial one, or by the owner of (or CAP_SYS_RESOURCE in) the caller's own.
-fn nslimit_may_write(pid: u32) -> bool {
-    let ns = sched::ns::userns_of(pid);
+fn nslimit_may_write(pid: u32, ns: u16) -> bool {
     if ns == 0 { return sched::caps::pid_capable_in(pid, 0, 21); }
     sched::caps::pid_capable_in(pid, ns, 21) || sched::caps::pid_capable_in(pid, ns, 24)
         || sched::ns::owner(ns).0 == sched::euid_of(pid)

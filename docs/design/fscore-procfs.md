@@ -364,7 +364,10 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 * New on the tree: `kernel/{hostname,domainname}` (the reader's UTS namespace), `fs/{nr_open,file-max,file-nr}`,
   `kernel/random/{boot_id,uuid}` (`SysK::Gen`), every fixed value of the RAMFS table (`SysK::Fixed`) and `net/ipv{4,6}/conf/<link>/*`
   (`ConfProv`, `LinkProv`: the links of the reader's network namespace; `DirProvider::per_caller` keeps the serve layer from remembering a name, or its
-  absence, for a second as it does for other provider names). Files without a
+  absence, for a second as it does for other provider names). An open file or directory keeps the network (`net/*`) or user
+  namespace (`user/*`) of whoever opened it, like Linux, which finds the table once: the open gate returns `sched::ns::token` and
+  `proc_sys_show`/`proc_sys_store` take it (ENOENT when that namespace has ended). `eth0` of two namespaces are two nodes
+  (`DirProvider::key`), so nothing one namespace does ends an open file of the other. Files without a
   store are 0444 and refuse a write open (EACCES) for root too, as on Linux.
 * What changes for programs: the directories list what is in them (`/proc/sys/fs` and `fs/inotify` did not exist as directories,
   `kernel`, `vm`, `user` left out every file that was not in the RAMFS table, `conf` left out the links), they are 0555, and
@@ -374,7 +377,7 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   `limits`, `cgroup`, `mountinfo`, `wchan`, `syscall`.
 * Still on the intercepts: `<pid>/{cmdline,fd,fdinfo,exe,cwd,root,ns,uid_map,gid_map,setgroups,oom_score_adj}`, `/proc/net`, the LeandrOS
   diagnostic files (`PROC_DIAG_FILES`).
-* Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns` (both also pass on Linux).
+* Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns`, `proc_sys_fd_netns`; fscore `one_name_two_callers_two_nodes`.
 
 ## The old path is gone (card procfs-synth0-tests-fail)
 * `procfs.synth=0` and `procfs.piddirs=0` are removed with the code only they reached. The old path had not been run since the default

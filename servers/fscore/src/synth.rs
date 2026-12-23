@@ -147,6 +147,12 @@ pub trait DirProvider: Send + Sync {
     /// Which names exist depends on the calling task (or changes without a notice): "no such name" is not remembered.
     /// For the names that are found, [`Spec::per_caller`] says the same.
     fn per_caller(&self) -> bool { false }
+    /// The key the child `name` is kept under when the same name is another object for another caller (a network link of the
+    /// caller's namespace): each object has its own node and inode number, an open one stays what it is whoever uses it, and
+    /// [`DirProvider::lookup_key`] finds it again without the caller. None (default): the name is the key.
+    fn key(&self, _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// The child kept under `key`, or None when it is gone for everybody. Whoever asks: the answer never depends on the caller.
+    fn lookup_key(&self, key: &[u8]) -> Option<Spec> { self.lookup(key) }
     /// Cheap liveness of child `name` for nodes whose spec does not depend on anything but existence (the owner may lag one
     /// cache lifetime): `Some(true)` lets a revalidation of a node with an unchanged token skip rebuilding its spec; `None`
     /// (the default) always runs `lookup`.
@@ -652,7 +658,7 @@ impl Synth {
             }
             nb[..plain].to_vec()
         } else { name };
-        match p.lookup(&name) {
+        match p.lookup_key(&name) {
             Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(false) }
             None => {
                 let mut st = self.st.lock();
@@ -882,7 +888,7 @@ impl InodeOps for Synth {
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok, want); self.entry_of(&st, i) }
+            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let key = p.key(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, key.as_deref().unwrap_or(name), spec, tok, want); self.entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }
@@ -971,7 +977,7 @@ impl InodeOps for Synth {
                 let st = self.st.lock();
                 let kids = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref());
                 let known = |name: &[u8]| -> Option<u64> {
-                    let ino = *kids?.dyn_ids.get(name)?;
+                    let ino = *kids?.dyn_ids.get(p.key(name).as_deref().unwrap_or(name))?;
                     let n = st.nodes.get(&ino)?;
                     if n.dead { None } else { Some(n.tok) }
                 };
@@ -982,9 +988,11 @@ impl InodeOps for Synth {
             if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
             for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
+                let key = p.key(&name);
+                let key = key.as_deref().unwrap_or(&name);
                 let ino = match spec {
-                    Some(spec) => Self::intern(&mut st, dir.0, &name, spec, tok, want),
-                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(&*name)).copied() { Some(i) => i, None => { record = false; continue } },
+                    Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want),
+                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() { Some(i) => i, None => { record = false; continue } },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;
                 if acc.len() >= LISTING_MAX { record = false; acc = Vec::new(); }
