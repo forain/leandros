@@ -9073,7 +9073,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // argument moved the value out but left the 56-byte box allocation to a
     // scope end that never comes, one slab object per exec.
     let (stay, new_as, _) = parked.back();
-    let new_as: mm::vmm::AddressSpace = *new_as;
+    let new_as: mm::vmm::AddressSpace = { let b = new_as; *b };
     // `replace_address_space` never returns, so nothing this frame still owns
     // is ever dropped: the resolved path (one or two small Vecs) leaked on
     // every successful exec until 2026-10-23 (openbugs L1.9).
