@@ -692,10 +692,10 @@ fn nomem(o: &mut Out, inject: bool) {
 
 // ── threads that never come back ────────────────────────────────────────────
 
-/// execve while other threads run in and out of recv: they go in the middle of the call, some while they are on a CPU. The
-/// new image closes the descriptor, and then the peer must see the end.
+/// execve while other threads run in and out of recv: they go in the middle of the call. On a stream one more sends a
+/// thousand empty messages per call: it goes while it is on a CPU, in the call. The new image closes the descriptor, and then the peer must see the end.
 fn exec(o: &mut Out) {
-    extern "C" { fn pipe(p: *mut i32) -> i32; }
+    extern "C" { fn pipe(p: *mut i32) -> i32; fn sendmmsg(fd: i32, v: *const u64, n: u32, f: i32) -> i32; }
     let me = std::ffi::CString::new(std::env::current_exe().unwrap().into_os_string().into_encoded_bytes()).unwrap();
     for (name, dom, ty) in [("unix stream", UNIX, STREAM), ("unix seqpacket", UNIX, SEQ), ("tcp", INET, STREAM)] {
         const N: u32 = 250;
@@ -713,6 +713,10 @@ fn exec(o: &mut Out) {
                 for _ in 0..3 {
                     let n = n.clone();
                     std::thread::spawn(move || { let mut b = [0u8; 8]; loop { unsafe { recv(fd, b.as_mut_ptr(), 1, 0) }; n.fetch_add(1, SeqCst); } });
+                }
+                if ty == STREAM {
+                    // All zero: no name, no data.
+                    std::thread::spawn(move || { let v = vec![0u64; 8 * 1000]; loop { unsafe { sendmmsg(fd, v.as_ptr(), 1000, NOSIG | DONTWAIT) }; } });
                 }
                 while n.load(SeqCst) < 30 { std::hint::spin_loop(); }
                 let t = Instant::now();
