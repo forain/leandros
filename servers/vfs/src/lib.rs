@@ -11565,6 +11565,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     // fs.protected_regular, fs.protected_fifos.
                     if create && tmp_parent(path).and_then(|p| tmp_dir_meta(&tmp, p))
                         .map_or(false, |d| xattr::create_open_denied(&d, &tmp_meta(&tmp[idx]), &cred)) { return err_reply(-13); }
+                    // A last symlink that is not to be followed is no directory, and only O_PATH opens it.
+                    if tmp[idx].is_link && flags & O_NOFOLLOW != 0 {
+                        if flags & O_DIRECTORY != 0 { return err_reply(-20); }
+                        if flags & O_PATH == 0 { return err_reply(-40); }
+                    }
                     {
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
