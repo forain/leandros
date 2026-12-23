@@ -26,7 +26,8 @@ as an extra disk (run id `<caller>-f2fscr`). Every iteration:
             one; every fsynced new file present (unless unlinked later) and
             whole; every r<k> a whole version; the directory and the file that
             are exchanged (RENAME_EXCHANGE) each at one of the two names, as after
-            an exchange not older than the last fsynced one; then umount and fsck again
+            an exchange not older than the last fsynced one; in the file that is punched and zeroed at any byte (h<e>)
+            zeros only where that was done, and everywhere where it was fsynced; then umount and fsck again
             with --strict-leaks.
 Exit 0 iff every iteration passes.
 
@@ -170,6 +171,13 @@ def selftest():
     c = Claims()
     c.parse("SETUP\nY 1\nX 1\n")  # the line of a second exchange may have been lost with the kill
     assert not c.check("SX 1 2\n")
+    # punches at any byte: the fsynced one must be there, the next one may be, half of one too, others not
+    c = Claims()
+    c.parse("HN 0\nH 0 0 8 5000\nHF 0 1\nH 0 1 20000 808\n")
+    end = "SH_END 0 49152\n"
+    assert not c.check("SH 0 8 5008\n" + end) and not c.check("SH 0 8 5008\nSH 0 20000 20480\n" + end)
+    assert c.check("SH 0 8 4096\n" + end) and c.check("SH_BAD 0 8\n" + end) and c.check("SH 0 8 5008\n") and c.check("SH 0 8 5008\nSH_END 0 4096\n")
+    assert c.check("SH 0 8 5008\nSH 0 8192 40960\n" + end) and not c.check("SH 0 8 5008\nSH 0 40000 40960\n" + end)
     print("selftest: PASS")
 
 
@@ -192,6 +200,8 @@ class Claims:
         self.x_made = 0        # newest exchange announced
         self.x_sync = 0        # newest exchange fsynced
         self.x_last = False    # its line is the last one that arrived
+        self.h = {}            # e -> {i: (from, to)}: the punches of h<e>, which was created and fsynced
+        self.h_sync = {}       # e -> how many of them were fsynced
 
     def finish(self):
         """Claim lines can be lost on the console (lane f2fsmiss: "N 58" and "U 26" absent from the raw
@@ -210,7 +220,7 @@ class Claims:
 
     def parse(self, text):
         for raw in text.splitlines():
-            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|X|Y|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
+            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|X|Y|HN|HF|H|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
             if not m:
                 continue
             tag, rest = m.group(1), m.group(2).split()
@@ -225,6 +235,12 @@ class Claims:
                 self.x_made = max(self.x_made, v[0])
                 if tag == "X":
                     self.x_sync = max(self.x_sync, v[0])
+            elif tag == "HN" and len(v) == 1:
+                self.h.setdefault(v[0], {})
+            elif tag == "H" and len(v) == 4:
+                self.h.setdefault(v[0], {})[v[1]] = (v[2], v[2] + v[3])
+            elif tag == "HF" and len(v) == 2:
+                self.h_sync[v[0]] = max(self.h_sync.get(v[0], 0), v[1])
             elif tag == "A" and len(v) == 2:
                 self.a[v[0]] = max(self.a.get(v[0], 0), v[1])
             elif tag in ("W", "Z") and len(v) == 4:
@@ -244,8 +260,36 @@ class Claims:
             elif tag == "T" and len(v) == 3:
                 self.t[(v[0], v[1])] = v[2]
 
+    def check_h(self, zeros, sizes, bad):
+        """The file that is punched and zeroed at any byte: `zeros` e -> runs of zeros, `sizes` e -> bytes."""
+        errs = []
+        if self.h and max(self.h) not in sizes and max(self.h) + 1 not in sizes:   # (its successor's line may be lost)
+            errs.append(f"h{max(self.h)}: fsynced but missing")
+        for e, size in sizes.items():
+            if e not in self.h:
+                continue   # its HN line did not arrive: it need not be whole
+            if size != 12 * 4096 or e in bad:
+                errs.append(f"h{e}: " + (f"content wrong at byte {bad[e]}" if e in bad else f"size {size}"))
+                continue
+            z = {w for a, b in zeros.get(e, []) for w in range(a, b, 8)}
+            made = self.h[e]
+            for i, (a, b) in made.items():
+                if i < self.h_sync.get(e, 0) and not z.issuperset(range(a, b, 8)):
+                    errs.append(f"h{e}: bytes {a}..{b} were fsynced as zeros and are not")
+            rest = sorted(z.difference(*(range(a, b, 8) for a, b in made.values())))
+            runs = sum(1 for n, w in enumerate(rest) if n == 0 or w != rest[n - 1] + 8)
+            # A line that did not arrive: the one being made as the machine died, or one that the console lost. What was
+            # punched before can cut such a range in pieces.
+            lost = 1 + len(set(range(max(made, default=-1) + 1)) - set(made))
+            if rest and (rest[-1] - rest[0] >= 16000 * lost or runs > lost + len(made)):
+                errs.append(f"h{e}: zeros at {rest[0]}..{rest[-1] + 8} that nobody made")
+            elif rest:
+                self.inflight += 1
+        return errs
+
     def check(self, scan):
         errs = []
+        hz, hs, hb = {}, {}, {}
         seen_n = set()
         sa = {}
         for raw in scan.splitlines():
@@ -259,6 +303,12 @@ class Claims:
                 continue
             if tag == "SA":
                 sa[v[0]] = v[1]
+            elif tag == "SH":
+                hz.setdefault(v[0], []).append((v[1], v[2]))
+            elif tag == "SH_BAD":
+                hb[v[0]] = v[1]
+            elif tag == "SH_END":
+                hs[v[0]] = v[1]
             elif tag == "SA_BAD":
                 errs.append(f"a{v[0]}: content wrong at byte {v[2]} (size {v[1]})")
             elif tag in ("SO_MISSING", "SO_SIZE") and not (self.setup or self.min_gen is not None):
@@ -310,6 +360,7 @@ class Claims:
                 k, size, g = v
                 if tag == "SR_BAD" or self.t.get((k, g)) != size:
                     errs.append(f"r{k}: not a whole version (size {size}, gen {g})")
+        errs += self.check_h(hz, hs, hb)
         for k, size in self.a.items():
             got = sa.get(k)
             if got is None:

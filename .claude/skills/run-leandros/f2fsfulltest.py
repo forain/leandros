@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsfulltest.py [aarch64|x86_64] [--iters N] [--seed S] [--keep-fail DIR]
+"""f2fsfulltest.py [aarch64|x86_64] [--iters N] [--seed S] [--keep-fail DIR] [--large]
 
 Near-full volume + metadata churn (lane f2fsfull, L4.11). On a fresh 64 MiB
 f2fs volume `f2fstest fullchurn` fills it to ~98%, then churns small files
@@ -10,6 +10,8 @@ killed at the first failure, then: fsck of the crashed image, remount,
 `f2fstest fullscan`, every fsynced file (ACK k) not being deleted must be
 present and whole, no file may be torn; umount, fsck --strict-leaks.
 Exit 0 iff all pass.
+--large: only `f2fstest fullfalloc` on a volume of 2.5 GiB: fallocate takes all of it, what does not fit is ENOSPC,
+every reserved block can be written, all of it comes back; umount, fsck --strict-leaks.
 --keep-fail DIR: for a failing iteration keep the pre-recovery crashed image, the raw workload
 console text, the scan output and a directory listing of the missing keys under DIR.
 """
@@ -52,7 +54,7 @@ def main(argv):
         return selftest()
     arch, iters, seed = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 4, int(time.time())
     keep_dir = None
-    wberr_only = False
+    wberr_only = large = False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -60,6 +62,7 @@ def main(argv):
         elif a == "--iters": iters = int(argv[i + 1]); i += 1
         elif a == "--seed": seed = int(argv[i + 1]); i += 1
         elif a == "--wberr-only": wberr_only = True
+        elif a == "--large": large = True
         elif a == "--keep-fail": keep_dir = os.path.abspath(argv[i + 1]); i += 1
         else: sys.exit(__doc__)
         i += 1
@@ -71,7 +74,7 @@ def main(argv):
     img = os.path.join(out, "full.img")
     if os.path.exists(img): os.unlink(img)
     subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img,
-                    "--size", "64M"], check=True, stdout=subprocess.DEVNULL)
+                    "--size", "2560M" if large else "64M"], check=True, stdout=subprocess.DEVNULL)
     cr.relabel(img)
     pci = "virtio-blk-pci,drive=crdisk" + (",disable-legacy=on" if arch == "aarch64" else "")
     os.environ["LEANDROS_QEMU_EXTRA"] = (f" -drive if=none,id=crdisk,format=raw,file={img} -device {pci}").strip()
@@ -105,6 +108,26 @@ def main(argv):
 
     def bad_lines(log):
         return [l for l in log.splitlines() if "F2FS" in l and ("in place" in l or "refused" in l or "emergency" in l or "read-only" in l or "impossible" in l)]
+
+    if large:
+        try:
+            boot(None)
+            if not mount():
+                fails.append("mount failed")
+            else:
+                o = unsplice(run("/bin/f2fstest fullfalloc /mnt/cr", 800))
+                print("\n".join("  " + l for l in o.splitlines() if l.startswith("FULLFALLOC")), flush=True)
+                if "FULLFALLOC all PASS" not in o: fails.append(f"the guest part failed: {o[-300:]}")
+                if "UMOUNT_OK" not in run("umount /mnt/cr && sync && echo UMOUNT_OK", 300): fails.append("umount failed")
+        finally:
+            driver.cmd_stop()
+        ok, detail = cr.fsck(img, True)
+        print(f"fsck: {'PASS' if ok else 'FAIL'}\n    {detail}", flush=True)
+        if not ok: fails.append("fsck failed")
+        os.unlink(img)
+        if os.path.exists(boot_copy): os.unlink(boot_copy)
+        print(f"f2fsfulltest: {'PASS' if not fails else 'FAIL'} {fails}")
+        return 0 if not fails else 1
 
     prev = None
     pre_img = ""

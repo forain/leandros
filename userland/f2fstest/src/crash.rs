@@ -18,8 +18,11 @@
 //!   R k g           the rename of gen g to r<k> returned (not durable)
 //!   Y n             the n-th RENAME_EXCHANGE of p0/e (first a directory) and p1/e (first a file) is about to be made
 //!   X n             ... and an fsync of the file made it durable
+//!   HN e            new file h<e> was created, filled and fsynced; h<e-1> goes after that
+//!   H e i at len    these bytes of h<e> are being punched or zeroed, the i-th time; the range begins and ends anywhere
+//!   HF e m          the first m of them were fsynced
 //!
-//! `crashscan` prints what survived (`SA`, `SO`, `SN`, `SR`, `SX` lines; `bad`
+//! `crashscan` prints what survived (`SA`, `SO`, `SN`, `SR`, `SX`, `SH` lines; `bad`
 //! marks content that is not the pattern it should be) and the harness
 //! compares it with those claims.
 //!
@@ -47,6 +50,23 @@ const ZGEN: u64 = 1 << 40;
 
 #[cfg(target_arch = "aarch64")] const SYS_RENAMEAT2: usize = 276;
 #[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT2: usize = 316;
+
+/// Bytes of a file h<e>, and how often it is punched before the next one.
+const HLEN: u64 = 12 * 4096;
+const HOPS: u64 = 24;
+fn hkey(e: u64) -> u64 { 0x400_0000_0000 + e }
+/// Make h<e> and claim it.
+unsafe fn new_h(dir: &[u8], e: u64, buf: &mut [u8]) -> Result<(), i32> {
+    let mut pb = [0u8; 256];
+    let fd = open(path(&mut pb, dir, b"h", Some(e)), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 { return Err(fail(b"CRASH create")); }
+    fill(&mut buf[..HLEN as usize], hkey(e), 0);
+    if !write_all(fd, &buf[..HLEN as usize]) { return Err(fail(b"WRITE_FAIL")); }
+    if !fsync(fd) { out(b"FSYNC_FAIL\n"); return Err(3); }
+    close(fd);
+    line(b"HN", &[e]);
+    Ok(())
+}
 
 static mut CBUF: [u8; 65536] = [0; 65536];
 
@@ -152,6 +172,8 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
         if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
         close(fd);
     }
+    if !looped { if let Err(r) = new_h(dir, 0, buf) { return r; } }
+    let (mut he, mut hn) = (0u64, 0u64);
     let mut nx = 0u64;
     let mut dev = *b"/dev/loop\0\0\0\0";
     if looped {
@@ -171,7 +193,7 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
     let mut op = 0u64;
     loop {
         op += 1;
-        let r = if looped { 40 } else { rng.below(100) };
+        let r = if looped { 40 } else { rng.below(106) };
         if r < 40 {
             // Append.
             let k = rng.below(NA as u64) as usize;
@@ -293,6 +315,28 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
                 close(fd);
                 line(b"X", &[nx]);
             }
+        } else if r >= 100 {
+            // Punch or zero bytes of h<e>, from anywhere to anywhere: the blocks at the ends stay, with zeros in them.
+            if hn == HOPS {
+                if let Err(r) = new_h(dir, he + 1, buf) { return r; }
+                unlink(path(&mut pb, dir, b"h", Some(he)));
+                he += 1;
+                hn = 0;
+                continue;
+            }
+            let at = 8 * rng.below(HLEN / 8);
+            let len = 8 * (1 + rng.below(((HLEN - at) / 8).min(2000)));
+            let mode = if rng.below(2) == 0 { 0x02 | 0x01 } else { 0x10 | 0x01 };
+            line(b"H", &[he, hn, at, len]);
+            let fd = open(path(&mut pb, dir, b"h", Some(he)), O_RDWR, 0);
+            if fd < 0 { return fail(b"CRASH open"); }
+            if leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, mode, at as usize, len as usize) != 0 { return fail(b"FALLOC_FAIL"); }
+            hn += 1;
+            if rng.below(2) == 0 {
+                if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
+                line(b"HF", &[he, hn]);
+            }
+            close(fd);
         } else {
             // Directory churn (link counts).
             let j = rng.below(6);
@@ -421,6 +465,22 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
         if nm.len() < 2 { continue; }
         let num = nm[1..].iter().try_fold(0u64, |a, &c| if c.is_ascii_digit() { Some(a * 10 + (c - b'0') as u64) } else { None });
         let Some(id) = num else { continue };
+        if nm[0] == b'h' {
+            // Every run of zeros; what is neither zero nor the pattern is wrong.
+            let n = slurp(path(&mut pb, dir, b"h", Some(id)), big).unwrap_or(0);
+            let (mut from, mut bad) = (None, None);
+            for i in 0..n / 8 {
+                let w = u64::from_le_bytes(big[i * 8..i * 8 + 8].try_into().unwrap());
+                let zero = w == 0;
+                if !zero && w != word(hkey(id), i as u64) && bad.is_none() { bad = Some(i * 8); }
+                if zero && from.is_none() { from = Some(i * 8); }
+                if !zero { if let Some(f) = from.take() { line(b"SH", &[id, f as u64, i as u64 * 8]); } }
+            }
+            if let Some(f) = from { line(b"SH", &[id, f as u64, n as u64]); }
+            if let Some(b) = bad { line(b"SH_BAD", &[id, b as u64]); }
+            line(b"SH_END", &[id, n as u64]);
+            continue;
+        }
         if nm[0] == b'n' || nm[0] == b'r' {
             let n = slurp(path(&mut pb, dir, &nm[..1], Some(id)), big).unwrap_or(0);
             let g = gen_of(&big[..n]);
