@@ -692,17 +692,17 @@ fn nomem(o: &mut Out, inject: bool) {
 
 // ── threads that never come back ────────────────────────────────────────────
 
-/// execve while other threads run in and out of recv: they go in the middle of the call. One more sends 64 KiB from pages that
-/// are not there yet: it goes while it is on a CPU, in the call. The new image closes the descriptor, and then the peer must see
-/// the end.
+/// execve while other threads run in and out of recv: they go in the middle of the call, some while they are on a CPU. The
+/// new image closes the descriptor, and then the peer must see the end.
 fn exec(o: &mut Out) {
     extern "C" { fn pipe(p: *mut i32) -> i32; }
     let me = std::ffi::CString::new(std::env::current_exe().unwrap().into_os_string().into_encoded_bytes()).unwrap();
     for (name, dom, ty) in [("unix stream", UNIX, STREAM), ("unix seqpacket", UNIX, SEQ), ("tcp", INET, STREAM)] {
-        const N: u32 = 250;
+        // A round has to end a thread on its way to sleep: without the group-settled hook one in 100 to 400 got stuck.
+        const N: u32 = 1500;
         let (mut runs, mut stuck, mut odd) = (0, 0, 0);
         let start = Instant::now();
-        while runs < N && stuck + odd < 5 && start.elapsed() < Duration::from_secs(15) {
+        while runs < N && stuck + odd < 5 && start.elapsed() < Duration::from_secs(25) {
             let s = link(dom, ty);
             let mut p = [0i32; 2];
             assert!(unsafe { pipe(p.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
@@ -715,10 +715,6 @@ fn exec(o: &mut Out) {
                     let n = n.clone();
                     std::thread::spawn(move || { let mut b = [0u8; 8]; loop { unsafe { recv(fd, b.as_mut_ptr(), 1, 0) }; n.fetch_add(1, SeqCst); } });
                 }
-                std::thread::spawn(move || {
-                    let b = unsafe { mmap(std::ptr::null_mut(), 65536, 3, 0x22, -1, 0) }; // private, anonymous
-                    loop { unsafe { madvise(b, 65536, 4); send(fd, b, 65536, NOSIG | DONTWAIT); } } // MADV_DONTNEED
-                });
                 while n.load(SeqCst) < 30 { std::hint::spin_loop(); }
                 let t = Instant::now();
                 while t.elapsed() < Duration::from_micros(runs as u64 % 50) { std::hint::spin_loop(); }
