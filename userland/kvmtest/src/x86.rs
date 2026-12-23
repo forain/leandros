@@ -319,6 +319,8 @@ g_pv_s:
   out %al, %dx
   out %al, %dx
   hlt
+  hlt
+  hlt
 .globl g_pv_e
 g_pv_e:
 .globl g_tsc_s
@@ -1399,6 +1401,17 @@ unsafe fn ph_kvmclock() -> bool {
     if !expect(n, &x, b"hlt", X_HLT) { return false; }
     let rec3: [u8; 32] = ram_bytes(&x, 0x3000);
     if rec3[29] & 2 == 0 { return fail(n, b"GUEST_STOPPED not set after KVMCLOCK_CTRL, flags", rec3[29] as u64); }
+    // A record that replaces it keeps the bit until the guest has cleared it (as on Linux).
+    let mut ver = le32(&rec3[0..]);
+    for seen in [false, true] {
+        if seen { x.ram.add(0x3000 + 29).write_volatile(rec3[29] & !2); }
+        if ioctl(x.vm, KVM_SET_CLOCK_, &set as *const ClockData) != 0 { return fail(n, b"SET_CLOCK errno", errno() as u64); }
+        if !expect(n, &x, b"next hlt", X_HLT) { return false; }
+        let r: [u8; 32] = ram_bytes(&x, 0x3000);
+        if le32(&r[0..]) == ver { return fail(n, b"record not republished after GUEST_STOPPED, version", ver as u64); }
+        ver = le32(&r[0..]);
+        if (r[29] & 2 == 0) != seen { return fail(n, if seen { b"GUEST_STOPPED came back after the guest cleared it, flags" } else { b"GUEST_STOPPED lost before the guest saw it, flags" }, r[29] as u64); }
+    }
     pass(n, b"KVM leaves, record/wall clock published and consistent with GET_CLOCK, SET_CLOCK republishes, KVMCLOCK_CTRL sets GUEST_STOPPED")
 }
 

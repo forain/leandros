@@ -115,12 +115,17 @@ fn publish(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
     // With one TSC for all CPUs the record is as good here as it was there.
     if stable && !st.pv_dirty && st.pv_gen == gen && !stale { return; }
     let mut flags = if stable { PVCLOCK_TSC_STABLE_BIT } else { 0 };
-    if st.guest_stopped { flags |= PVCLOCK_GUEST_STOPPED; st.guest_stopped = false; }
     let off = st.vmcb().control.tsc_offset;
     let begun = version_begin(st.pv_ver);
-    let Some(rec) = master.record(now, off, flags, begun) else { return };
     let gpa = st.pv_time & !1;
     let mut mem = VmMem { vm, v };
+    // The guest clears PVCLOCK_GUEST_STOPPED once it has seen it (as on Linux): a record that replaces one it hasn't read
+    // yet, because the vCPU changed CPU, must carry it again.
+    let mut old = [0u8; 1];
+    if st.guest_stopped || (mem.read(gpa + OFF_FLAGS as u64, &mut old) && old[0] & PVCLOCK_GUEST_STOPPED != 0) { flags |= PVCLOCK_GUEST_STOPPED; }
+    // Until the record is complete it stays due: a failed write is tried again on the next entry.
+    st.pv_dirty = true;
+    let Some(rec) = master.record(now, off, flags, begun) else { return };
     // Odd version + body, then the even version: a reader that raced with this retries.
     if !mem.write(gpa, &rec.to_bytes()) { return; }
     let end = version_end(begun);
@@ -129,6 +134,7 @@ fn publish(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
     st.pv_stamp = now;
     st.pv_gen = gen;
     st.pv_dirty = false;
+    st.guest_stopped = false;
 }
 
 /// pvclock_wall_clock: the real time at kvmclock = 0 (boot time of the guest clock), under the odd/even version protocol.
