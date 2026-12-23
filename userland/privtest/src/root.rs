@@ -464,8 +464,8 @@ unsafe fn root_tmpfs_flag_cases() {
         m = mmap(np, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
         check("tmpfs_noexec_mmap_read_ok", m != MAP_FAILED, "PROT_READ mapping refused on noexec");
         if m != MAP_FAILED {
-            let ok = mprotect(m, 4096, PROT_READ | PROT_EXEC) != 0 && errno() == EPERM;
-            check("tmpfs_noexec_mprotect_exec_eperm", ok, "mprotect +PROT_EXEC not EPERM");
+            let ok = mprotect(m, 4096, PROT_READ | PROT_EXEC) != 0 && errno() == EACCES; // Linux: no VM_MAYEXEC
+            check("tmpfs_noexec_mprotect_exec_eacces", ok, "mprotect +PROT_EXEC not EACCES");
             munmap(m, 4096);
         }
         let a = mmap(np, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

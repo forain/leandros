@@ -38,12 +38,12 @@ fn pass(s: i32, fd: Option<i32>) -> i32 {
 
 /// Spin for a part of `ns` that goes round with `i`: over the rounds the close falls everywhere into the call.
 fn stagger(i: u64, ns: u64) { spin(ns * (i * 37 % 64) / 64); }
-fn spin(d: u64) {
+pub fn spin(d: u64) {
     let t = std::time::Instant::now();
     while (t.elapsed().as_nanos() as u64) < d { std::hint::spin_loop(); }
 }
 /// The cost of one `f` in ns, the median of 21; what `f` returns is waited for outside of it.
-fn cost(mut f: impl FnMut() -> i32) -> u64 {
+pub fn cost(mut f: impl FnMut() -> i32) -> u64 {
     let mut v: Vec<u64> = (0..21).map(|_| {
         let t = std::time::Instant::now();
         let p = f();
@@ -56,7 +56,7 @@ fn cost(mut f: impl FnMut() -> i32) -> u64 {
     v[10]
 }
 
-/// One thread copies a descriptor with `how`, another closes the original at the same time and opens a new object.
+/// One thread copies a descriptor with `how` (`std`, `procfd`: an open of /dev/stdin, /proc/self/fd/N), another closes the original at the same time and opens a new object.
 /// A copy that was made names the old object: a file with a position of its own, or a pipe with what was written to it.
 pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
     let n: u64 = if how == "fork" { 1500 } else { 20_000 };
@@ -87,7 +87,8 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
             return if unsafe { lseek(c, 5, 0) == 5 && lseek(c, 0, 1) == 5 } { 1 } else { 2 };
         }
         let r = unsafe { read(c, b.as_mut_ptr(), 8) };
-        if r == 1 && b[0] == b'P' || r < 0 && errno() == 9 { 0 } else if r == 3 && &b[..3] == b"OLD" { 1 } else { 2 }
+        // Linux opens a pipe that lost its last descriptor meanwhile as an empty one
+        if r == 1 && b[0] == b'P' || r == 0 && matches!(how, "std" | "procfd") || r < 0 && errno() == 9 { 0 } else if r == 3 && &b[..3] == b"OLD" { 1 } else { 2 }
     };
     let plugf = format!("{dir}/fpos-p"); // takes the number, so that a copy of the new object is never right
     std::fs::write(&plugf, b"P").unwrap();
@@ -96,12 +97,14 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
     let (opened, looked) = (sh.ctl(5), sh.ctl(6)); // for the child of fork
     let (mut hit, mut unsound, mut shared, mut fail) = (0, 0, 0, 0);
     let copy = |fd: i32, over: i32| -> i32 {
-        match how { "dup" => unsafe { dup(fd) }, "dup2" => unsafe { dup2(fd, over) }, _ => unreachable!() }
+        match how { "dup" => unsafe { dup(fd) }, "std" => unsafe { open(c"/dev/stdin".as_ptr(), O_RDONLY, 0) },
+            "procfd" => unsafe { open(CString::new(format!("/proc/self/fd/{fd}")).unwrap().as_ptr(), O_RDONLY, 0) }, "dup2" => unsafe { dup2(fd, over) }, _ => unreachable!() }
     };
     let ns = match how {
         "dup2" => { let f = opn(&pa, O_RDWR); let v = cost(|| { let c = opn(&pc, O_RDWR); copy(f, c); unsafe { close(c); } 0 }); unsafe { close(f); } v }
         "fork" => cost(|| unsafe { let p = fork(); if p == 0 { _exit(0); } p }),
-        _ => 1500,
+        "dup" => 1500,
+        _ => { let f = make(true); if how == "std" { unsafe { dup2(f, 0); } } let v = cost(|| { unsafe { close(copy(f, 0)); } 0 }); unsafe { close(f); } v }
     };
     // The close is aimed at the moment of the copy: later after a round in which it was too early, sooner after one with a copy.
     let mut aim = ns / 2;
@@ -129,7 +132,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
                     let c = copy(fd, over);
                     t.done.store(cur, SeqCst);
                     while opened.load(SeqCst) < cur { std::hint::spin_loop(); }
-                    res.store(if c < 0 { if errno() == 9 { 0 } else { 3 } } else { judge(c) }, SeqCst);
+                    res.store(if c < 0 { if matches!(errno(), 9 | 2) { 0 } else { 3 } } else { judge(c) }, SeqCst);
                     // the main thread looks at the new object while the copy is still open
                     looked.store(cur, SeqCst);
                     while t.tid.load(SeqCst) < cur { std::hint::spin_loop(); }
@@ -140,7 +143,8 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
         });
         for i in 1..=n {
             while t.inside.load(SeqCst) < i { std::hint::spin_loop(); }
-            let fd = make(true);
+            let mut fd = make(true);
+            if how == "std" && fd != 0 { unsafe { dup2(fd, 0); close(fd); } fd = 0; }
             fdn.store(fd as u32, SeqCst);
             t.go.store(i, SeqCst);
             spin(aim);
@@ -168,6 +172,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
         else { [(unsound, "copies without a position"), (shared, "new files that share the copy's position"), (fail, "failed")] };
     close_say(o, format!("{dir} dupclose {how} {}", if pipes { "pipe" } else { "file" }), n as usize, hit, &bad);
     for f in fill { unsafe { close(f); } }
+    if how == "std" { let f = opn("/dev/null", O_RDONLY); if f != 0 { unsafe { dup2(f, 0); close(f); } } }
     for p in [&pa, &pb, &pc, &plugf] { let _ = std::fs::remove_file(p); }
 }
 
