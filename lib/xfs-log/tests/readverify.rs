@@ -153,7 +153,7 @@ fn inodes(xl: &XLog<SimDev>) -> Vec<Info> {
         }
         let names = attr_list(xl, ino).map(|l| l.into_iter().filter(|a| a.flags & 3 == 0).map(|a| a.name).collect()).unwrap_or_default();
         let entries = if kind == 'd' {
-            Dir::load(xl, ino).map(|d| d.list().into_iter().filter(|e| e.name != b"." && e.name != b"..").map(|e| (e.name, e.ino, e.ftype == FT_DIR)).collect()).unwrap_or_default()
+            Dir::load(xl, ino).map(|d| d.list(xl).unwrap_or_default().into_iter().filter(|e| e.name != b"." && e.name != b"..").map(|e| (e.name, e.ino, e.ftype == FT_DIR)).collect()).unwrap_or_default()
         } else {
             vec![]
         };
@@ -539,7 +539,7 @@ fn an_inode_cluster_is_never_taken_for_a_directory_block() {
     let d = Dir::load(&xl, dir).unwrap();
     let isz = xl.sb.inodesize as u64;
     let mut n = 0;
-    for e in d.list().into_iter().filter(|e| e.name.starts_with(b"f")) {
+    for e in d.list(&xl).unwrap().into_iter().filter(|e| e.name.starts_with(b"f")) {
         let before = cluster_on_device(&xl, e.ino);
         if be16(&before, 8) != 0x3df1 || xl.inode_cluster(e.ino).2 as u64 != isz {
             continue; // the second inode of a cluster whose first has the uid
@@ -567,7 +567,7 @@ fn a_cluster_pushed_without_its_inode_verifies() {
     let dir = dir_lookup(&xl, xl.sb.rootino, b"u").unwrap().unwrap().ino;
     let ino = dir_lookup(&xl, dir, b"f100").unwrap().unwrap().ino;
     // a second inode of the same unlinked bucket, so that the pointer of the first is not the end of the list
-    let ents = Dir::load(&xl, dir).unwrap().list();
+    let ents = Dir::load(&xl, dir).unwrap().list(&xl).unwrap();
     let two = ents.into_iter().find(|e| e.ino != ino && e.ino % 64 == ino % 64 && e.name.starts_with(b"f")).unwrap();
     unlink(&mut xl, &CFG, dir, &two.name, nowk(1)).unwrap();
     unlink(&mut xl, &CFG, dir, b"f100", nowk(1)).unwrap();

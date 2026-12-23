@@ -71,6 +71,9 @@ pub const BLFT_DIR_DATA: u16 = 11;
 pub const BLFT_DIR_LEAF1: u16 = 13;
 pub const BLFT_SYMLINK: u16 = 9;
 pub const BLFT_DIR_FREE: u16 = 12;
+/// A leaf of a node-form directory, and a node block above the leaves.
+pub const BLFT_DIR_LEAFN: u16 = 14;
+pub const BLFT_DA_NODE: u16 = 15;
 pub const BLFT_ATTR_LEAF: u16 = 16;
 /// AGF sector tag (flags 0x2800 on the AGF buffer items of a Linux log).
 pub const BLFT_AGF: u16 = 5;
@@ -409,7 +412,8 @@ pub struct XLog<D: LogDev> {
     pub ino_break: u32,
     /// Tests: a deliberately broken variant of the directory writer (0 = none), see `dir.rs`:
     /// 1 no best-free table in data blocks, 2 leaf table unsorted, 3 (unused), 4 mkdir does not raise the parent's link count, 5 ".." not updated by a move,
-    /// 6 ftype 0 in new entries.
+    /// 6 ftype 0 in new entries, 7 the node form's parent hashes are not kept, 8 its free index is not kept, 9 a split
+    /// leaf's sibling pointer is not set.
     pub dir_break: u32,
     /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
     pub wr_break: u32,
@@ -2025,7 +2029,7 @@ impl<D: LogDev> XLog<D> {
             // directory blocks: one filesystem block; data, block and free blocks carry their
             // address at 8 (short header), leaf and node blocks after the 12-byte sibling/magic
             // area at 16; CRC in both
-            BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15 => {
+            BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | BLFT_DIR_LEAFN | BLFT_DA_NODE => {
                 let d = data;
                 if d.len() != self.sb.blocksize as usize || d.len() < 64 {
                     return false;
@@ -2078,7 +2082,7 @@ impl<D: LogDev> XLog<D> {
         }
         let typed = matches!(
             tag,
-            BLFT_SB | BLFT_AGF | BLFT_AGFL | BLFT_AGI | BLFT_BTREE | BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | 14 | 15
+            BLFT_SB | BLFT_AGF | BLFT_AGFL | BLFT_AGI | BLFT_BTREE | BLFT_DIR_BLOCK | BLFT_DIR_DATA | BLFT_DIR_FREE | BLFT_DIR_LEAF1 | BLFT_DIR_LEAFN | BLFT_DA_NODE
                 | BLFT_ATTR_LEAF | BLFT_ATTR_RMT | BLFT_SYMLINK
         );
         if !typed {

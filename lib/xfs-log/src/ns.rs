@@ -11,7 +11,6 @@
 //! pointers, so the operations refuse a filesystem that has the feature.
 use crate::dir::*;
 use crate::*;
-use alloc::vec;
 use alloc::vec::Vec;
 use xfs_core::btree::BmbtRec;
 use xfs_core::dir::*;
@@ -32,19 +31,25 @@ pub(crate) fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result
     }
 }
 
-/// AGs a directory operation on `ino` may lock: its own and those of its mapped blocks.
+/// AGs a directory operation on `ino` may lock: its own and those of its mapped blocks. Sorted, each once: the list
+/// is as long as the volume has AGs, not as the directory has extents.
 pub(crate) fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
     let sb = &xl.sb;
-    let mut v = vec![sb.ino_agno(ino)];
+    let mut v = Vec::new();
+    let mut add = |ag: u32| match v.binary_search(&ag) {
+        Ok(_) => Ok(()),
+        Err(i) => try_insert(&mut v, i, ag),
+    };
+    add(sb.ino_agno(ino))?;
     let ip = xl.inode_view(ino)?;
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
         let (fk, _) = load_ro(xl, ino)?;
         for b in &fk.bmbt {
-            v.push(sb.fsb_agno(*b));
+            add(sb.fsb_agno(*b))?;
         }
         for e in &fk.exts {
-            v.push(sb.fsb_agno(e.fsb));
-            v.push(sb.fsb_agno(e.fsb + e.len as u64 - 1));
+            add(sb.fsb_agno(e.fsb))?;
+            add(sb.fsb_agno(e.fsb + e.len as u64 - 1))?;
         }
     }
     Ok(v)
@@ -134,7 +139,7 @@ pub(crate) fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
 pub(crate) const WIDE: u64 = 1 << 33;
 
 pub fn readdir<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<Vec<DEnt>> {
-    Ok(Dir::load(xl, dp)?.list())
+    Dir::load(xl, dp)?.list(xl)
 }
 
 /// Create a regular file or directory `name` in `dp`; the new inode number. `agpref`: the AG the inode
@@ -149,7 +154,7 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
     let is_dir = kind == S_IFDIR;
     let dir = Dir::load(xl, dp)?;
     let ft = ftype_of_mode(mode);
-    dir.try_clone()?.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
+    dir.try_clone()?.add(xl, DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::create(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -178,7 +183,7 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
         }
     };
     let mut nd = dir.try_clone()?;
-    nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
+    nd.add(&*a.xl, DEnt { name: name.to_vec(), ino, ftype: ft })?;
     if is_dir {
         let empty = Dir::new_empty(a.xl, ino, dp)?;
         dir_store(&mut a, &mut d, &empty, &empty)?;
@@ -208,7 +213,7 @@ pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: No
     }
     let dir = Dir::load(xl, dp)?;
     let mut nd = dir.try_clone()?;
-    nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) })?;
+    nd.add(xl, DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) })?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -230,12 +235,12 @@ pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: No
 pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Result<(u64, bool)> {
     refuse_parent(xl)?;
     let dir = Dir::load(xl, dp)?;
-    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    let e = dir.lookup(xl, name)?.ok_or(LogError::NotFound)?;
     if e.ftype == FT_DIR {
         return Err(LogError::IsDir);
     }
     let mut nd = dir.try_clone()?;
-    nd.remove(name)?;
+    nd.remove(xl, name)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -259,15 +264,15 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
 pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Result<u64> {
     refuse_parent(xl)?;
     let dir = Dir::load(xl, dp)?;
-    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    let e = dir.lookup(xl, name)?.ok_or(LogError::NotFound)?;
     if e.ftype != FT_DIR {
         return Err(LogError::NotDir);
     }
-    if !Dir::load(xl, e.ino)?.is_empty() {
+    if !Dir::load(xl, e.ino)?.is_empty(xl)? {
         return Err(LogError::NotEmpty);
     }
     let mut nd = dir.try_clone()?;
-    nd.remove(name)?;
+    nd.remove(xl, name)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -293,9 +298,9 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     check_name(nname)?;
     let same = odp == ndp;
     let od = Dir::load(xl, odp)?;
-    let src = od.lookup(oname).ok_or(LogError::NotFound)?;
+    let src = od.lookup(xl, oname)?.ok_or(LogError::NotFound)?;
     let nd0 = if same { od.try_clone()? } else { Dir::load(xl, ndp)? };
-    let dst = nd0.lookup(nname);
+    let dst = nd0.lookup(xl, nname)?;
     if same && oname == nname {
         return Ok(());
     }
@@ -311,7 +316,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
             if t.ftype != FT_DIR {
                 return Err(LogError::NotDir);
             }
-            if !Dir::load(xl, t.ino)?.is_empty() {
+            if !Dir::load(xl, t.ino)?.is_empty(xl)? {
                 return Err(LogError::NotEmpty);
             }
         } else if t.ftype == FT_DIR {
@@ -343,17 +348,17 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     }
     // plan every directory before the transaction dirties anything
     let mut od1 = od.try_clone()?;
-    od1.remove(oname)?;
+    od1.remove(xl, oname)?;
     let mut nd1 = if same { od1.try_clone()? } else { nd0.try_clone()? };
     if dst.is_some() {
-        nd1.remove(nname)?;
+        nd1.remove(xl, nname)?;
     }
-    nd1.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype })?;
+    nd1.add(xl, DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype })?;
     let moved = if src_dir && !same {
         let s0 = Dir::load(xl, src.ino)?;
         let mut s1 = s0.try_clone()?;
         if xl.dir_break != 5 {
-            s1.set_parent(ndp)?;
+            s1.set_parent(xl, ndp)?;
         }
         Some((s0, s1))
     } else {

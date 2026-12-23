@@ -534,7 +534,7 @@ fn enospc_in_a_directory_conversion_leaves_the_directory_whole() {
     let mut n = 0;
     loop {
         let mut c = Dir::load(&xl, d).unwrap();
-        c.add(DEnt { name: nm(n), ino: t, ftype: 1 }).unwrap();
+        c.add(&xl, DEnt { name: nm(n), ino: t, ftype: 1 }).unwrap();
         if c.form != Form::Sf {
             break;
         }

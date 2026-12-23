@@ -416,24 +416,30 @@ unbroken.
 - bmbt blocks in the rmapbt: adjacent records of one owner with the bmbt flag are merged (and split on partial unmap) without
   a file offset; `xfs_repair -n` reports "Incorrect reverse-mapping ... len 2" otherwise.
 
-## Directories and namespace operations (lane xfsdir, `lib/xfs-log/src/{dir,ns}.rs`)
+## Directories and namespace operations (lane xfsdir, `lib/xfs-log/src/{dir,dirnode,da,ns}.rs`)
 
 `Dir` (dir2 in core: entries per data block with their offsets, leaf tables rebuilt from them) is loaded from the
 buffer cache, mutated by `add`/`remove`/`replace`/`set_parent` (which pick the form: short form when the entries fit
 the inode's data fork, block form when they fit one block with its leaf table, else the leaf form with one leaf1 block
-and a best-free table) and written back by `dir_store` in the caller's transaction (blocks allocated/freed through
+and a best-free table, and the node form when that table outgrows its block) and written back by `dir_store` in the caller's transaction (blocks allocated/freed through
 bmap, freed blocks cancelled, only changed byte ranges logged, short-form bytes logged as ILOG_DDATA). `ns.rs` has the
 operations; every one plans first so a refusal changes nothing, takes all AG locks in ascending order up front, and
 keeps Linux's link counts (dir = 2 + subdirectories). `inactivate` is two transactions like Linux's: blocks freed while
 the inode is still on the AGI unlinked list, then off the list and freed.
 
+The node form (`dirnode.rs`, over the da btree of `da.rs`) is the only one not loaded as a whole: a lookup, an add or a
+removal reads the tree path, one data block and the free index, edits copies of them, and `node_store` logs the 128-byte
+chunks that differ. Our removals leave no stale leaf entries; those of Linux go when their leaf block changes. A directory
+goes back to the leaf form when its table fits with a quarter of the block to spare. Directories with a btree format data
+fork are written too.
+
 - `dirimg.sh OUT [xg]`: base image, 4 KiB blocks, no parent pointers (mkimg kind `xg`), Linux-made short/block/leaf
   directories, a symlink and a fifo. (mkfs.xfs refuses directory blocks below 4 KiB, so 1 KiB-block images have
-  dirblklog 2, which the writer refuses.)
-- `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways, node-form refusal leaves the
-  log usable, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
+  dirblklog 2, which the writer refuses.) `dirnodeimg.sh OUT [N]`: a node-form directory made by mkfs.xfs from a protofile.
+- `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000
+  names of one hash, a node-form directory made by mkfs.xfs, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
   (grow, mixed, drain; scenarios big = one directory driven through every form and back, tiny = constant log tail pushing,
-  keep = the tree stays and only inactivations finish). Checks per case: our replay = a tree state at or after the last durable
+  keep = the tree stays and only inactivations finish, node = one directory of more than 5000 entries). Checks per case: our replay = a tree state at or after the last durable
   operation (paths, inodes, types, link counts read by xfs-core), Linux replays, `find` on the live mount == our reader, repair -n
   clean, no leaked inode, counters == xfs_db; clean unmounts mount clean. `XFSDIR_BREAK_CHECK=1` runs broken variants.
 - Not caught: the missing cancel item of a freed directory block (break 3 was removed): needs a workload that reuses a freed

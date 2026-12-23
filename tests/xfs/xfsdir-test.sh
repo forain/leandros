@@ -3,6 +3,7 @@
 # inactivation of unlinked inodes in transactions (lib/xfs-log examples/xfsdir), the crash matrix of
 # xfstrans-test.sh applied to it.
 #
+# Scenario "node": one directory of more than 5000 entries (node form), mixed and drained.
 # The base image (dirimg.sh) holds Linux-made directories in the short, block and leaf forms. The
 # workload grows the tree, mixes operations (rename across directories and over existing names, hard
 # links, blocks for files), then drains everything. Every operation is checked against a model by the
@@ -17,9 +18,9 @@
 #           allocated inodes == base + reachable (nothing leaked), AGI/sb counters == xfs_db
 # Clean-unmount seeds: Linux mounts without replaying ("Ending clean mount"), repair is clean, counters
 # equal xfs_db BEFORE Linux touches the image, the tree is the final state.
-# XFSDIR_BREAK_CHECK=1 runs a small matrix against each deliberately broken variant (XFSDIR_BREAK=1,2,4,5,6; see `XLog::dir_break`:
+# XFSDIR_BREAK_CHECK=1 runs a small matrix against each deliberately broken variant (XFSDIR_BREAK=1,2,4,5,6,7,8,9; see `XLog::dir_break`:
 # 1 no best-free table, 2 unsorted leaf table, 4 mkdir keeps the parent's link count, 5 a moved directory keeps its old
-# "..", 6 ftype 0 in new entries; the loss of the cancel item of a freed directory block (3) is NOT caught: nothing in the
+# "..", 6 ftype 0 in new entries, 7..9 the node form: parent hashes, free index, sibling pointers not kept; the loss of the cancel item of a freed directory block (3) is NOT caught: nothing in the
 # workload reuses a freed directory block as unlogged data or as a new inode cluster, see tests/xfs/README.md) and requires every one to be caught.
 # Only image FILES made here are ever mounted (guarded). Passing cases delete their images.
 . "$(dirname "$0")/lib.sh"
@@ -32,7 +33,8 @@ T="$XFS_HERE/../../target/$host/release/examples"
 export T W OUT XFS_HERE XFS_IMG_DIR
 base="$XFS_IMG_DIR/dg.img"; [ -f "$base" ] || "$XFS_HERE/dirimg.sh" "$base" xg >/dev/null
 xfs_normalize_img "$base" "$XFS_IMG_DIR"
-( cd "$XFS_HERE/../.." && XFS_DIR_IMG="$base" cargo test -p xfs-log --release --target "$host" --test dir -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-dir.txt"
+nodeimg="$XFS_IMG_DIR/dgnode.img"; [ -f "$nodeimg" ] || "$XFS_HERE/dirnodeimg.sh" "$nodeimg" >/dev/null || xfs_die "dirnodeimg failed"
+( cd "$XFS_HERE/../.." && XFS_DIR_IMG="$base" XFS_DIRNODE_IMG="$nodeimg" cargo test -p xfs-log --release --target "$host" --test dir -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-dir.txt"
 grep -q 'test result: ok' "$W/cargo-dir.txt" || xfs_die "cargo test --test dir failed"
 export XFSWR_BREAK="${XFSWR_BREAK:-0}"
 # linux_replay IMG: mount (replays), list the live tree into IMG.find, umount; refuses anything that is not a plain file of ours
@@ -94,7 +96,7 @@ scencase() { # SCEN SEED K MODE
   runcase "$2" "$1" "$3" "$4" "$1-$2-$3-$4"
 }
 cleanone() {
-  s="$1"; f="$W/f$s.img"; export XFSDIR_SCEN=; [ $((s % 2)) = 0 ] && export XFSDIR_SCEN=keep
+  s="$1"; f="$W/f$s.img"; export XFSDIR_SCEN=; [ $((s % 2)) = 0 ] && export XFSDIR_SCEN=keep; [ $((s % 4)) = 3 ] && export XFSDIR_SCEN=nodekeep
   "$T/xfsdir" final "$base" "$f" "$s" >/dev/null 2>"$W/f$s.err" || { echo "ERR clean seed=$s gen: $(grep -m1 -E 'panicked' -A1 "$W/f$s.err" | tr '\n' ' ' | cut -c1-240)" >> "$OUT"; return; }
   rm -f "$W/f$s.err"
   st=PASS
@@ -117,27 +119,30 @@ seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
 seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
 # scenarios: evenly spaced crash points of two seeds per scenario (every mode)
 SC="$W/scen.txt"; : > "$SC"
-for spec in "big 2" "big 3" "tiny 5" "keep 6"; do
+# (the node scenario replays a workload of some 15000 operations per case: fewer points)
+for spec in "big 2" "big 3" "tiny 5" "keep 6" "node 7"; do
   read -r vt sd <<< "$spec"
+  pts="${SWEEP_K:-24}"; [ "$vt" = node ] && pts=$(( (pts + 2) / 3 ))
   export XFSDIR_SCEN="$vt"
   ev="$("$T/xfsdir" events "$base" $sd 2>/dev/null | awk '{print $2}')"
-  for i in $(seq 1 "${SWEEP_K:-24}"); do echo "$vt $sd $((ev * i / ${SWEEP_K:-24})) $((i % 3))" >> "$SC"; done
+  for i in $(seq 1 "$pts"); do echo "$vt $sd $((ev * i / pts)) $((i % 3))" >> "$SC"; done
 done
 unset XFSDIR_SCEN
 awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
-for sc in big tiny keep; do
+for sc in big tiny keep node; do
   t=$(grep -c " $sc-" "$OUT"); p=$(grep -c "^PASS .* $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"
 done
 echo "dir crash matrix: Linux replays ours, find == our tree, repair -n clean, counters == xfs_db $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/4"
 if [ "${XFSDIR_BREAK_CHECK:-0}" = 1 ] && [ -z "${XFSDIR_BREAK:-}" ]; then
   # Each deliberately broken variant must produce ITS expected classes (first word of the result line) and no other
   # failure class. The nested run's own results file is what is judged, never its exit status.
-  declare -A BREAKEXP=( [1]='FAIL|FAIL-find' [2]='FAIL|FAIL-find|FAIL-notclean-mount' [4]='ERR|FAIL-find' [5]='FAIL-repair' [6]='ERR' )
+  declare -A BREAKEXP=( [1]='FAIL|FAIL-find' [2]='FAIL|FAIL-find|FAIL-notclean-mount' [4]='ERR|FAIL-find' [5]='FAIL-repair' [6]='ERR'
+    [7]='ERR|FAIL|FAIL-repair|FAIL-find' [8]='ERR|FAIL|FAIL-repair|FAIL-find' [9]='ERR|FAIL|FAIL-repair|FAIL-find' )
   rm -f "$W/not-caught"
-  for b in 1 2 4 5 6; do
+  for b in 1 2 4 5 6 7 8 9; do
     bw="$W/break$b"; XFSDIR_BREAK=$b XFS_WORK="$bw" OUT="$bw/results.txt" SWEEP_K=6 XFSDIR_BREAK_CHECK=0 "$0" 8 "$JOBS" 1 >"$W/break$b.log" 2>&1
     exp="${BREAKEXP[$b]}"; r="$bw/results.txt"
     good=$(grep -c -E "^($exp)[ ]" "$r" 2>/dev/null || echo 0)

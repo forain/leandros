@@ -316,10 +316,10 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
     }
     let ft = ftype_of_mode(mode);
     if !tmp {
-        if dir.lookup(name).is_some() {
+        if dir.lookup(xl, name)?.is_some() {
             return Err(LogError::Exists);
         }
-        dir.try_clone()?.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft }).map_err(add_err)?;
+        dir.try_clone()?.add(xl, DEnt { name: name.to_vec(), ino: WIDE, ftype: ft }).map_err(add_err)?;
     }
     if is_dir && be32(&dip, 16) >= MAXLINK && ns_break() != NS_BREAK_LATE_REFUSAL {
         return Err(inv("EMLINK"));
@@ -445,7 +445,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
             nlink_add(&mut a, dp, 1)?;
         }
         let mut nd = dir.try_clone()?;
-        nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
+        nd.add(&*a.xl, DEnt { name: name.to_vec(), ino, ftype: ft })?;
         dir_store(&mut a, &mut d, &dir, &nd)?;
         crate::ns::stamp(&mut a, dp, now, &[40, 48])?;
     }
@@ -557,16 +557,16 @@ fn link_impl<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], ino
     if !same_project(&dip, &ip) {
         return Err(inv("EXDEV"));
     }
-    if dir.lookup(name).is_some() {
+    if dir.lookup(xl, name)?.is_some() {
         return Err(LogError::Exists);
     }
     if !tmp {
         let mut nd = dir.try_clone()?;
-        nd.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
+        nd.add(xl, DEnt { name: name.to_vec(), ino: WIDE, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
         return crate::ns::link(xl, dp, name, ino, now);
     }
     let mut nd = dir.try_clone()?;
-    nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
+    nd.add(xl, DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -601,7 +601,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], no
         return Err(LogError::IsDir);
     }
     nm(name)?;
-    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    let e = dir.lookup(xl, name)?.ok_or(LogError::NotFound)?;
     if e.ftype == FT_DIR {
         return Err(LogError::IsDir);
     }
@@ -624,7 +624,7 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], now
         return Err(LogError::NotEmpty);
     }
     nm(name)?;
-    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    let e = dir.lookup(xl, name)?.ok_or(LogError::NotFound)?;
     if e.ftype != FT_DIR {
         return Err(LogError::NotDir);
     }
@@ -646,9 +646,9 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
     }
     nm(oname)?;
     nm(nname)?;
-    let src = od.lookup(oname).ok_or(LogError::NotFound)?;
+    let src = od.lookup(xl, oname)?.ok_or(LogError::NotFound)?;
     let sip = child(xl, &src)?;
-    let dst = nd.lookup(nname);
+    let dst = nd.lookup(xl, nname)?;
     if let Some(t) = &dst {
         if flags & RENAME_NOREPLACE != 0 {
             return Err(LogError::Exists);
@@ -674,12 +674,12 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
         return Err(inv("EMLINK"));
     }
     if dst.is_none() {
-        // a directory that would outgrow the leaf form is a full disk (design 2.2)
+        // a directory that cannot take the name is a full disk (design 2.2)
         let mut plan = nd;
         if odp == ndp {
-            plan.remove(oname)?;
+            plan.remove(xl, oname)?;
         }
-        plan.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype }).map_err(add_err)?;
+        plan.add(xl, DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype }).map_err(add_err)?;
     }
     // Linux answers EEXIST, not ENOTEMPTY, for a target directory that has entries
     crate::ns::rename(xl, odp, oname, ndp, nname, flags & RENAME_NOREPLACE != 0, now).map_err(|e| if e == LogError::NotEmpty { LogError::Exists } else { e })

@@ -11,7 +11,8 @@
 //! block grants to files, inactivation of unlinked inodes) runs in three phases: grow, mixed, drain
 //! everything back to an empty root. After every operation the touched directories are compared with
 //! the model (XFSDIR_SELFCHECK=0 turns that off). Env XFSDIR_SCEN: "" mixed, "big" one directory is
-//! grown to the leaf form's capacity and drained again (every form change both ways).
+//! grown to the leaf form's capacity and drained again (every form change both ways), "node" one directory is grown to
+//! more than 5000 entries (node form), mixed and drained; "keep" and "nodekeep" leave out the drain.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -213,11 +214,15 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     }
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let bs = sb.blocksize as u64;
-    // entries a directory can take before the leaf form would need the node form (stay below)
-    let dircap = ((bs - 80) / 8).min(420) as usize * 3 / 5;
+    // entries of a directory: below what the leaf form holds, except in the scenario of the node form
+    let node = sc == "node" || sc == "nodekeep";
+    let dircap = if node { 8000 } else { ((bs - 80) / 8).min(420) as usize * 3 / 5 };
     let mut target = 60 + rng.below(120) as usize;
     if sc == "big" {
         target = dircap * 3 / 2;
+    }
+    if node {
+        target = 6500;
     }
     let mut mixleft = 120 + rng.below(160);
     let mut hashes = vec![m.hash()];
@@ -233,7 +238,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     loop {
         match phase {
             0 if total(&m) >= target => phase = 1,
-            1 if mixleft == 0 => phase = if sc == "keep" { 3 } else { 2 },
+            1 if mixleft == 0 => phase = if sc == "keep" || sc == "nodekeep" { 3 } else { 2 },
             3 if m.pending.is_empty() => break,
             2 if m.dirs.values().all(|d| d.is_empty()) && m.pending.is_empty() => break,
             _ => {}
@@ -260,7 +265,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
             match kind {
                 // phase 0: create a file (0) or a directory (1)
                 0 | 1 | 2..=27 | 28..=39 => {
-                    let big = sc == "big" && phase == 0 && kind != 1;
+                    let big = (sc == "big" || node) && phase == 0 && kind != 1;
                     let dp = pick_dir(&mut rng, &m, big);
                     if m.dirs[&dp].len() >= dircap {
                         did = false;
@@ -545,7 +550,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 continue;
             }
         }
-        if ops > 20000 {
+        if ops > 60000 {
             panic!("workload does not end");
         }
     }
@@ -640,7 +645,7 @@ fn main() {
             let dp = num(3);
             let d0 = Dir::load(&xl, dp).expect("load");
             let mut d1 = d0.clone();
-            d1.add(DEnt { name: b"zzz_new".to_vec(), ino: 1179903, ftype: 1 }).unwrap();
+            d1.add(&xl, DEnt { name: b"zzz_new".to_vec(), ino: 1179903, ftype: 1 }).unwrap();
             println!("before {}\nmodel  {}", d0.describe(), d1.describe());
             let mut tp = xl.trans_alloc(1 << 17).unwrap();
             let mut d = Dfops::new();
