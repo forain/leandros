@@ -6860,63 +6860,64 @@ const S_IFREG_X: u32 = 0o100000;
 impl ExecProbe {
     /// Open `path` for exec: Ok(probe) with the first bytes read; Err(-13)
     /// when it is not a regular file (FIFO, device, directory: never opened
-    /// for exec, and O_NONBLOCK so a FIFO cannot hang the open); Err(0) for
-    /// any other failure (the caller falls through to the old error path).
+    /// for exec, and O_NONBLOCK so a FIFO cannot hang the open); Err(0) when
+    /// there is no such file (the caller then looks in the initrd); another
+    /// failure (ELOOP, ENOTDIR, EIO, ...) as its errno.
     ///
     /// Like Linux's `open_exec` the open needs no read permission: an
     /// execute-only file (04711 root) still runs. The caller has checked the
     /// path's execute permission, and checks the held inode's once more.
     fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> {
         const O_NONBLOCK: usize = 0o4000;
+        let errno = |e: isize| if e == -2 { 0 } else { e };
+        // The descriptor only ever exists in this private table, which `p` closes: no other thread can put another
+        // file in its place, and a full descriptor table does not stop an exec.
+        let key = sched::fdkey::alloc_key();
+        let mut p = ExecProbe { pid, key, fd: 0, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured: false, unreadable: false };
         let mut fallback_ident: Option<(u64, u64, u32, u32, u32)> = None;
         // The open itself is the exec open: MAY_EXEC on the inode (ACL aware), no read
         // check, no credential change, and anything but a regular file is EACCES.
-        let (mut honoured, mut unreadable);
-        let mut ufd = {
-            let g = vfs::exec_open_guard();
+        let mut fd = {
+            let g = vfs::exec_open_guard(key);
             let r = open_kernel_path(path, O_NONBLOCK, 0);
-            (honoured, unreadable) = g.finish_ex();
+            (p.honoured, p.unreadable) = g.finish_ex();
             r
         };
-        if ufd == -13 {
+        if fd == -13 {
             // Only a filesystem that applied the exec semantics makes a refusal final. One that
             // ignores the exec open (FUSE, xfs=m, initrd) applied a READ check, which an
             // execute-only file fails: reopen with kernel rights, but only a regular file (the
             // VFS refuses FIFOs and devices before any open), and only the inode the path names.
-            if honoured { return Err(-13); }
-            let kp = KPath::raw(path.as_bytes());
+            if p.honoured { return Err(-13); }
+            let kp = KPath::resolved(path.as_bytes());
             let mut pst = [0u8; STAT_SIZE];
             let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
-            if vfs_reply_val(&vfs::handle(&m, pid)) < 0 { return Err(0); }
+            let r = vfs_reply_val(&vfs::handle(&m, pid));
+            if r < 0 { return Err(errno(r)); }
             if stat_ident(&pst).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
-            let _g = vfs::exec_open_guard();
+            let _g = vfs::exec_open_guard(key);
             let _r = vfs::root_cred_guard();
-            ufd = open_kernel_path(path, O_NONBLOCK, 0);
+            fd = open_kernel_path(path, O_NONBLOCK, 0);
             drop(_r);
             let _ = _g.finish();
-            if ufd < 0 { return Err(if ufd == -13 { -13 } else { 0 }); }
-            honoured = false;
-            unreadable = false; // decided from the held inode by held_exec_perm
+            p.honoured = false;
+            p.unreadable = false; // decided from the held inode by held_exec_perm
             fallback_ident = Some(stat_ident(&pst));
-        } else if ufd < 0 { return Err(0); }
-        let ufd = ufd as usize;
-        // Lift the description out of the process table at once. Anything a
-        // sibling swapped in before this is simply what we hold and judge.
-        let key = sched::fdkey::alloc_key();
-        let tf = match vfs::export_fd(sched::tgid_of(pid), ufd) {
-            Some(t) => t,
-            None => { let _ = sys_close(ufd); return Err(0); }
-        };
-        let fd = vfs::import_fd(key, tf, false);
-        let _ = sys_close(ufd);
-        if fd < 0 { vfs::drop_transfer(tf); return Err(0); }
-        let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured, unreadable };
-        if held_stat(key, p.fd, &mut p.st) < 0 { return Err(0); }
+        }
+        if fd < 0 { return Err(errno(fd)); }
+        p.fd = fd as usize;
+        p.load(fallback_ident)
+    }
+    /// The rest of an open: a regular file, the one that `ident` describes if given; stat and the first bytes.
+    fn load(self, ident: Option<(u64, u64, u32, u32, u32)>) -> Result<ExecProbe, isize> {
+        let mut p = self;
+        let r = held_stat(p.key, p.fd, &mut p.st);
+        if r < 0 { return Err(r); }
         if stat_ident(&p.st).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
-        if let Some(id) = fallback_ident { if stat_ident(&p.st) != id { return Err(-13); } }
-        let Some(mut buf) = try_zeroed(EXEC_PROBE_BUF) else { return Err(0); };
-        let got = held_read(key, p.fd, &mut buf);
-        if got < 0 { return Err(0); }
+        if let Some(id) = ident { if stat_ident(&p.st) != id { return Err(-13); } }
+        let Some(mut buf) = try_zeroed(EXEC_PROBE_BUF) else { return Err(-12); };
+        let got = held_read(p.key, p.fd, &mut buf);
+        if got < 0 { return Err(got); }
         buf.truncate(got as usize);
         p.buf = buf;
         Ok(p)
@@ -6927,6 +6928,19 @@ impl Drop for ExecProbe {
         let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[self.key as u64]);
         let _ = vfs::handle(&m, self.pid);
     }
+}
+
+/// Open the ELF interpreter (PT_INTERP) `path`, the backing path of `kp`, with the checks of the program itself, as
+/// Linux does (`open_exec`): the caller may execute it, and its mount is not noexec. The probe is what gets mapped.
+fn open_elf_interp(kp: &KPath, path: &str, pid: u32) -> Result<ExecProbe, isize> {
+    if kpath_noexec(kp) { return Err(-13); }
+    let perm = exec_permitted(kp, pid);
+    if perm != 0 { return Err(perm); }
+    let mut p = ExecProbe::open(path, pid).map_err(|e| if e == 0 { -2 } else { e })?;
+    if held_mount(&p, kp).0 { return Err(-13); }
+    let perm = held_exec_perm(&mut p, pid);
+    if perm != 0 { return Err(perm); }
+    Ok(p)
 }
 
 /// Execute permission of the caller on the HELD inode (mode, owner, group, the
@@ -6978,12 +6992,15 @@ fn held_on_noexec(p: &ExecProbe, kp: &KPath) -> bool {
         _ => vfs::path_on_noexec_mount(&h),
     })
 }
-/// Do set-ID bits not count on the mount the held file was opened on? None recorded: its file system decides.
-fn held_mnt_nosuid(p: &ExecProbe) -> bool {
-    let Some((n, m)) = vfs::fd_mnt(p.key, p.fd) else { return false };
-    if n == u16::MAX && vfs::alias::is_gen(m) { return !vfs::alias::honours_suid(m); }
-    let live = if n == u16::MAX { None } else if n != sched::current_mntns() { return true } else { vfs::mnt::flags_opt(n, m) };
-    live.or_else(|| vfs::fd_mnt_flags(p.key, p.fd)).map_or(true, |f| f & vfs::mnt::MNT_NOSUID != 0)
+/// (noexec, nosuid) of the mount the held file is on, symlinks resolved (Linux `path_noexec`, `mnt_may_suid` on the final
+/// file): the one it was opened through, and its file system. `kp` is the path it was opened by. A file without a path
+/// counts as nosuid.
+fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
+    let rec = vfs::fd_mnt_rec(p.key, p.fd);
+    let (noexec, nosuid) = mnt_exec_flags(rec);
+    let nosuid = nosuid || matches!(rec, Some((u16::MAX, m, _)) if vfs::alias::is_gen(m) && !vfs::alias::honours_suid(m))
+        || held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
+    (noexec || held_on_noexec(p, kp), nosuid)
 }
 /// MS_NOEXEC of the mount `kp` lies in: a bind mount or a further mount of a volume has its own answer.
 fn kpath_noexec(kp: &KPath) -> bool {
@@ -7069,7 +7086,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
     // MS_NOEXEC on the file's mount (mount namespaces other than the host's).
-    if kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
+    if mnt_exec_flags(kp.via).0 || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
     // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
     if kp.ctx_pid != 0 {
         if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
@@ -7087,7 +7104,14 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     let st_mode = vfs::read_stat_mode(stat_buf.as_ptr() as usize);
     if st_mode & 0o111 == 0 { -13 } else { 0 }
 }
-/// The ids a set-user-ID / set-group-ID file grants on exec: `(Some(owner),
+/// MS_NOSUID (Linux `mnt_may_suid`): the file's mount, or any alias mount the path went through, ignores the set-ID bits.
+fn path_ignores_setid(kp: &KPath) -> bool {
+    let mut crossed = false;
+    let _ = backing_walk(kp.ns_bytes(), &mut crossed);
+    crossed || mnt_exec_flags(kp.via).1 || kp.tree().0 != sched::current_mntns() || vfs::path_on_nosuid_mount(kp.bytes())
+}
+
+/// The ids a set-user-ID / set-group-ID file grants on exec, unless its mount is nosuid (`path_ignores_setid`): `(Some(owner),
 /// _)` for S_ISUID, `(_, Some(group))` for S_ISGID with the group-execute
 /// bit (without it S_ISGID means mandatory locking, not set-group-ID). None
 /// when the bit is clear, the file cannot be stat'ed, or the process set
@@ -7103,12 +7127,6 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     // Inside a user namespace the set-id bits never grant host ids (stricter than
     // Linux, which maps the owner): credentials are host ids.
     if sched::ns::current_userns() != 0 { return (None, None); }
-    // MS_NOSUID (Linux `mnt_may_suid`): the file's mount, or any alias
-    // mount the path went through, ignores the set-ID bits.
-    let mut crossed = false;
-    let _ = backing_walk(kp.ns_bytes(), &mut crossed);
-    // A mount of another mount namespace counts as nosuid.
-    if crossed || kp.tree().0 != sched::current_mntns() || vfs::path_on_nosuid_mount(kp.bytes()) { return (None, None); }
     // The mode and owner come from the very inode the loader reads (fstat of the
     // exec fd), not from a second path lookup that could name another file.
     let mut stat_buf = [0u8; STAT_SIZE];
@@ -7181,27 +7199,9 @@ pub(crate) fn read_fd_upto(fd: usize, buf: &mut [u8]) -> isize {
 /// demand-paged exec path; anything stranger falls back to the eager loader.
 const EXEC_HEADER_MAX: usize = 512 * 1024;
 
-/// Open `path` and read its ELF header + full program-header table.
-///
-/// Returns the still-open fd and the header bytes if `path` is a mounted
-/// (disk) file containing ELF magic — the preconditions for demand-paged
-/// exec.  On any failure the fd is closed and None is returned so the caller
-/// can fall back to the eager whole-file loader.
-fn open_exec_header(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
-    open_exec_header_k(path, pid, false)
-}
-
-/// `tmp`: accept a tmpfs (`TmpFile`) image instead of a file-system one (the caller maps it from the object's pages).
-fn open_exec_header_k(path: &str, pid: u32, tmp: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
-    // `path` is already absolute (sys_execve resolved it) and lives in kernel
-    // memory, so it must bypass sys_open's user-pointer validation.
-    let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-    if fd < 0 { return None; }
-    exec_header_fd(fd as usize, pid, tmp, None)
-}
-
-/// [`exec_header_fd`] for the held probe: `first` are the bytes already read from
-/// offset 0; the file stays open (the probe closes it). `tmp`: tmpfs, else mounted.
+/// The ELF header, program headers and interpreter name of the held file, when it is a mounted (disk) file, or with
+/// `tmp` a tmpfs one: what demand-paged exec needs. None: the caller reads the whole file. `first` are the bytes
+/// already read from offset 0; the file stays open (the probe closes it).
 fn exec_header_held(key: u32, fd: usize, tmp: bool, first: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     let kind = vfs::vfs_get_node_kind(key, fd);
     let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
@@ -7231,97 +7231,6 @@ fn exec_header_held(key: u32, fd: usize, tmp: bool, first: &[u8]) -> Option<allo
         hdr = held_head(key, fd, interp_end)?;
     }
     Some(hdr)
-}
-
-/// The body of `open_exec_header_k` on an fd that is already open. Takes
-/// ownership of `fd` (closed on every failure). `first`: the bytes the caller
-/// already read from offset 0 (the exec probe), reused instead of a seek + read.
-fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<u8>>) -> Option<(usize, alloc::vec::Vec<u8>)> {
-
-    // Demand paging needs a filesystem-backed file (positional reads via the
-    // mount port); anything else (ramfs, devices) uses the eager path.
-    let kind = vfs::vfs_get_node_kind(pid, fd);
-    let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
-             else { matches!(kind, Some(vfs::VnodeKind::MountedFile { .. })) };
-    if !ok {
-        let _ = sys_close(fd);
-        return None;
-    }
-
-    let (mut hdr, got) = match first {
-        Some(h) => { let n = h.len() as isize; (h, n) }
-        None => {
-            let Some(mut hdr) = try_zeroed(4096) else { let _ = sys_close(fd); return None; };
-            let _ = sys_lseek(fd, 0, 0 /* SEEK_SET */);
-            let got = read_fd_upto(fd, &mut hdr);
-            (hdr, got)
-        }
-    };
-    if got < 64 || hdr[0..4] != [0x7F, b'E', b'L', b'F'] {
-        let _ = sys_close(fd);
-        return None;
-    }
-    hdr.truncate(got as usize);
-
-    // Make sure the whole program-header table is in the buffer.
-    let phoff     = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
-    let phentsize = u16::from_le_bytes(hdr[54..56].try_into().unwrap()) as usize;
-    let phnum     = u16::from_le_bytes(hdr[56..58].try_into().unwrap()) as usize;
-    let needed = match phentsize.checked_mul(phnum).and_then(|n| n.checked_add(phoff)) {
-        Some(n) => n,
-        None    => { let _ = sys_close(fd); return None; }
-    };
-    if needed > EXEC_HEADER_MAX {
-        let _ = sys_close(fd);
-        return None;
-    }
-    if needed > hdr.len() {
-        hdr = alloc::vec![0u8; needed];
-        let _ = sys_lseek(fd, 0, 0);
-        if read_fd_upto(fd, &mut hdr) != needed as isize {
-            let _ = sys_close(fd);
-            return None;
-        }
-    }
-
-    // Ensure the PT_INTERP path string is also in the buffer.  It usually sits
-    // immediately after the program-header table, but that is not guaranteed;
-    // a dynamic binary is only ever loaded through this header, so the kernel
-    // must be able to read the interpreter path out of it (see sys_execve).
-    let mut interp_end = 0usize;
-    for i in 0..phnum {
-        let po = phoff + i * phentsize;
-        if po + 40 > hdr.len() { break; }
-        let p_type = u32::from_le_bytes(hdr[po..po + 4].try_into().unwrap());
-        if p_type == 3 /* PT_INTERP */ {
-            let p_offset = u64::from_le_bytes(hdr[po + 8..po + 16].try_into().unwrap()) as usize;
-            let p_filesz = u64::from_le_bytes(hdr[po + 32..po + 40].try_into().unwrap()) as usize;
-            interp_end = p_offset.saturating_add(p_filesz);
-        }
-    }
-    if interp_end > hdr.len() {
-        if interp_end > EXEC_HEADER_MAX {
-            let _ = sys_close(fd);
-            return None;
-        }
-        hdr = alloc::vec![0u8; interp_end];
-        let _ = sys_lseek(fd, 0, 0);
-        if read_fd_upto(fd, &mut hdr) < interp_end as isize {
-            let _ = sys_close(fd);
-            return None;
-        }
-    }
-    Some((fd, hdr))
-}
-
-fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
-    // Kernel-resident path — see open_kernel_path(); sys_open would reject it
-    // as a bad user pointer.
-    let fd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-    if fd < 0 {
-        return None;
-    }
-    read_fd_whole(fd as usize)
 }
 
 /// Read all of an open fd (closed on return). The eager exec image comes from
@@ -7359,20 +7268,16 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
     Some(buf)
 }
 
-/// Open the dynamic interpreter for demand paging: its ELF headers, and a
+/// The dynamic interpreter held as `p`, for demand paging: its ELF headers, and a
 /// private-mmap registry cap (one reference, the caller's) naming its inode.
-/// None when it is not an f2fs file (or the registry is full): the caller
+/// None when its mount cannot do that (or the registry is full): the caller
 /// falls back to the eager loader.
-fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
-    let (fd, hdr) = open_exec_header(path, pid)?;
-    let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
-            fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
-        _ => None,
-    };
-    let _ = sys_close(fd);
-    Some((cap?, hdr))
+fn interp_lazy(p: &ExecProbe) -> Option<(usize, alloc::vec::Vec<u8>)> {
+    let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
+    if !fscore::fast::can_exec(port) { return None; }
+    let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
+    let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+    Some((mmap_file_register(port, sb, ino)?, hdr))
 }
 
 /// A host-absolute *namespace* path as the calling task sees it: the chroot
@@ -7396,7 +7301,19 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // `execv("/proc/self/exe")` re-runs the binary itself (and fd/N of a
     // mounted file runs that file) instead of failing on the link.
     let kpath = match follow_magic_final(kpath) { Ok(p) => p, Err(e) => return e };
-    sys_execve_kp(kpath, argv_ptr, envp_ptr, false)
+    sys_execve_kp(kpath, (AT_FDCWD, path_ptr), argv_ptr, envp_ptr, false)
+}
+
+/// The name a `#!` interpreter gets for the script that a call named by `dirfd` and the user path `path_ptr`, as Linux: the path
+/// itself, or one through the descriptor, which has to stay open then (ENOENT).
+fn script_name(dirfd: usize, path_ptr: usize) -> Result<alloc::vec::Vec<u8>, isize> {
+    const F_GETFD: usize = 1;
+    let raw = copy_user_path(path_ptr)?;
+    if raw.first() == Some(&b'/') || dirfd == AT_FDCWD { return Ok(raw); }
+    if sys_fcntl(fd_handle(dirfd), F_GETFD, 0) & 1 != 0 { return Err(-2); }
+    let mut n = alloc::format!("/proc/self/fd/{}", dirfd).into_bytes();
+    if !raw.is_empty() { n.push(b'/'); n.extend_from_slice(&raw); }
+    Ok(n)
 }
 
 /// execveat(dirfd, path, argv, envp, flags). The path is resolved to a
@@ -7411,34 +7328,48 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         const F_GETFD: usize = 1;
         let cloexec = sys_fcntl(fd_handle(dirfd), F_GETFD, 0);
         if cloexec < 0 { return -9; } // EBADF
-        // A tmpfs inode (a memfd is nameless; fd_host_path may name its
-        // stale pool path) is exec'd through the VFS' by-identity route.
-        let host = if match vfs::vfs_get_node_kind(current_pid(), dirfd) {
-                Some(vfs::VnodeKind::TmpFile { .. }) => true,
-                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
-                _ => false,
-            } {
-            alloc::format!("/proc/self/fd/{}", dirfd).into_bytes()
-        } else {
-            match fd_host_path(dirfd) { Some(h) => h, None => return -9 }
+        // A tmpfs inode (a memfd is nameless; its path may be a stale
+        // pool path) is exec'd through the VFS' by-identity route.
+        let at = FdPlace::of(dirfd);
+        let by_id = match at.kind {
+            Some(vfs::VnodeKind::TmpFile { .. }) => true,
+            Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+            _ => false,
         };
-        // The fd keeps its vfsmount: MS_NOEXEC of the mount it was opened on applies.
-        let rec = vfs::fd_mnt(current_pid(), dirfd);
-        let nx = rec.and_then(|(n, m)| if n == u16::MAX { vfs::alias::flags_by_id(m) } else { vfs::mnt::flags_opt(n, m) }
-            .or_else(|| vfs::fd_mnt_flags(current_pid(), dirfd)));
-        if nx.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        let mut kp = KPath::raw(&host);
-        if let (Some((u16::MAX, m)), Some(f)) = (rec, nx) { if vfs::alias::is_gen(m) { kp.mnt0 = Some((m, f)); } }
-        return sys_execve_kp(kp, argv_ptr, envp_ptr, cloexec & 1 != 0);
+        let kp = if by_id {
+            let mut kp = KPath::raw(alloc::format!("/proc/self/fd/{}", dirfd).as_bytes());
+            kp.set_via(at.unrecorded());
+            kp
+        } else {
+            if at.host.is_none() { return -9; }
+            // The fd keeps its vfsmount: noexec and nosuid of the mount it was opened on apply.
+            match KPath::of_file(&at) { Ok(kp) => kp, Err(e) => return e }
+        };
+        return sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, cloexec & 1 != 0);
     }
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
         // The final component must not be a symlink: Linux gives ELOOP.
-        if ns_readlink(kp.ns_bytes(), false).is_ok() { return -40; }
-        return sys_execve_kp(kp, argv_ptr, envp_ptr, false);
+        let link = if kp.outside {
+            let mut b = [0u8; 8];
+            vfs_reply_val(&vfs::handle(&make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, b.as_mut_ptr() as u64, 8]), current_pid())) >= 0
+        } else { ns_readlink(kp.ns_bytes(), false).is_ok() };
+        if link { return -40; }
+        return sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false);
     }
     let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
-    sys_execve_kp(kp, argv_ptr, envp_ptr, false)
+    sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false)
+}
+
+/// No mount has this record: a mount outside the caller's namespace that is not known any better. nosuid, no other flag.
+use vfs::MNT_GONE;
+
+/// (noexec, nosuid) of the mount `m` for the calling task, with the flags it has now. As in Linux `mnt_may_suid`, a mount that
+/// is gone or belongs to another mount namespace is nosuid.
+fn mnt_exec_flags(m: Option<vfs::MntRec>) -> (bool, bool) {
+    let Some(m) = m else { return (false, false) };
+    let fl = vfs::mnt_rec_flags(m);
+    (fl & vfs::mnt::MNT_NOEXEC != 0, !vfs::mnt_rec_own(m) || fl & vfs::mnt::MNT_NOSUID != 0)
 }
 
 /// `fd_cloexec`: the file came from a close-on-exec fd (fexecve); a `#!`
@@ -7454,16 +7385,34 @@ fn ns_follow_links(kp: KPath) -> Result<KPath, isize> { ns_follow_links_ex(kp, t
 fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
     let cur = sched::current_mntns();
     let (mns, foreign) = kp.tree();
+    if kp.outside {
+        let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) else { return Err(-2) };
+        let Some(o) = cx.out.clone() else { return Err(-2) };
+        let i = match kp.bytes().iter().rposition(|&b| b == b'/') { Some(i) if kp.bytes() != &o.floor[..] => i, _ => return Ok(kp) };
+        let end = vfs::outside_walk(&kp.bytes()[..i.max(1)], &kp.bytes()[i + 1..], &o, follow).map_err(|e| e as isize)?;
+        return KPath::from_next(outside_next(end, follow, kp.via, |k| {
+            let pid = current_pid();
+            // Its last component is resolved now too.
+            let out = if follow { vfs::mnt::Outside::object(k.bytes()) } else { o.clone() };
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: k.ptr(), out: Some(out), ..cx.clone() });
+            (k.ctx_pid, k.outside, k.via) = (pid, true, kp.via);
+        })?);
+    }
     if mns == 0 { return Ok(kp); }
     let nsb = match foreign.or_else(|| kp.ns.clone()) { Some(n) => n, None => return Ok(kp) };
     match vfs::ns_resolve_links(mns, &nsb, follow) {
-        Ok(Some((end, nsp, _, _))) if nsp != nsb || end != mns => if end == cur { KPath::from_ns(nsp) } else { KPath::from_ns_mnt(nsp, end) },
+        Ok(Some((end, nsp, _, _))) if nsp != nsb || end != mns => {
+            let mut k = if end == cur { KPath::from_ns(nsp)? } else { KPath::from_ns_mnt(nsp, end)? };
+            let same = end == mns && k.mnt_id == kp.mnt_id;
+            if let Some(m) = kp.via.and_then(|m| if same { Some(m) } else { vfs::mnt_rec_left(m) }) { k.set_via(Some(m)); }
+            Ok(k)
+        }
         Ok(_) => Ok(kp),
         Err(e) => Err(e as isize),
     }
 }
 
-fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
+fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
     sched::prof::stamp(21);
     let mut kpath = match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e };
     let pid = current_pid();
@@ -7492,6 +7441,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut depth = 0usize;
     // The open of the final binary (or the last interpreter), kept for the loaders.
     let mut probe: Option<ExecProbe> = None;
+    // The program's mount, and whether it ignores set-ID bits.
+    let mut nosuid = false;
+    let mut exe_mnt: Option<vfs::MntRec> = None;
     loop {
         let cur = match core::str::from_utf8(kpath.bytes()) {
             Ok(s) => s,
@@ -7501,12 +7453,13 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
         let mut p = match ExecProbe::open(cur, pid) {
             Ok(p) => p,
-            Err(0) => break, // unreadable: the ELF path below reports it
-            Err(e) => return e, // not a regular file
+            Err(0) => break, // no such file: the initrd is asked below
+            Err(e) => return e,
         };
-        // MS_NOEXEC of the mount the held file is on (a file or directory symlink into one is not caught by the path).
-        if held_on_noexec(&p, &kpath) { return -13; } // EACCES
-        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
+        // The mount the held file is on (a file or directory symlink into one is not caught by the path).
+        let (noexec, held_nosuid) = held_mount(&p, &kpath);
+        if noexec { return -13; } // EACCES
+        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
         let perm = held_exec_perm(&mut p, pid);
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
@@ -7525,7 +7478,10 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // The script path as the TASK sees it: kpath is host-absolute, so a
         // chrooted caller must get the jail-relative form, or the interpreter
         // re-resolves "<root>/<root>/script" and fails with ENOENT.
-        next.push(jail_relative(kpath.ns_bytes()));
+        // A path outside the caller's tree has no name there: the one of the call then.
+        next.push(if depth > 0 || (kpath.in_own_tree() && kpath.below_root()) { jail_relative(kpath.ns_bytes()) } else {
+            match script_name(at.0, at.1) { Ok(n) => n, Err(e) => return e }
+        });
         // The previous level's interpreter name (head_args[0]) is the file we
         // just parsed and was re-added above as its own script path.
         next.extend(head_args.into_iter().skip(1));
@@ -7553,22 +7509,22 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
-    let (mut setid_uid0, mut setid_gid0) = exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st));
+    nosuid |= path_ignores_setid(&kpath);
+    let exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
+    let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
     if setid_uid0.is_some() || setid_gid0.is_some() {
         if let Some(p) = probe.as_mut() {
-            // The exec open's descriptor sits in the shared fd table until ExecProbe::open lifts it out: a sibling
-            // thread can dup2 another description (a readable set-id file it may not execute, one from a nosuid
-            // mount) onto that slot first. So a grant needs the held inode to pass the full check as the caller even
-            // when the open was honoured, and to be the inode the path names (else the image runs without it).
+            // The path can be swapped between its check and the open. So a grant needs the held inode to pass the full
+            // check as the caller even when the open was honoured, and to be the inode the path names (else the image
+            // runs without it).
             if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
-            // MS_NOSUID of the mount the held file is on: the path check in exec_setid reads `kpath` as written,
-            // so a symlink (file or directory component) into a nosuid mount escaped it.
-            let nosuid = held_mnt_nosuid(p) || held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
-            if nosuid || !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
+            if !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
         }
     }
     // Linux `would_dump`: an image the caller may not read is not dumpable.
-    let nodump = probe.as_ref().map_or(false, |p| p.unreadable);
+    let mut nodump = probe.as_ref().map_or(false, |p| p.unreadable);
+    // What /proc/<pid>/exe is, whatever its path names later.
+    let exe_id = probe.as_ref().map(|p| vfs::read_stat_id(p.st.as_ptr() as usize));
     let cur_uid = sched::current_uid();
     let cur_gid = sched::current_gid();
 
@@ -7805,7 +7761,19 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // of them, no open-file slot held) rather than EXEC_FILES. Nothing is
         // read here beyond its headers; the eager whole-file read and copy
         // below (~1 MiB of libc per exec) is only the fallback.
-        if let Some((icap, ihdr)) = open_interp_lazy(interp_path, pid) {
+        let ip = match open_elf_interp(&interp_kp, interp_path, pid) {
+            Ok(p) => p,
+            Err(e) => {
+                if e == -2 {
+                    serial_print_str("[EXEC] dynamic interpreter not found: ");
+                    serial_print_str(interp_path);
+                    serial_print_str("\n");
+                }
+                drop(new_as); return e;
+            }
+        };
+        nodump |= ip.unreadable;
+        if let Some((icap, ihdr)) = interp_lazy(&ip) {
             let r = elf::load_lazy(&ihdr, &mut new_as, icap, INTERP_BASE);
             mmap_file_ref(icap, false); // the VMAs hold their own references
             match r {
@@ -7813,17 +7781,12 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 Err(_) => { drop(new_as); return -8; }
             }
         } else {
-        match read_file_from_vfs(interp_path) {
+        match held_whole(ip.key, ip.fd) {
             Some(ibytes) => match elf::load(&ibytes, &mut new_as, INTERP_BASE) {
                 Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
                 Err(_) => { drop(new_as); return -8; }
             },
-            None => {
-                serial_print_str("[EXEC] dynamic interpreter not found: ");
-                serial_print_str(interp_path);
-                serial_print_str("\n");
-                drop(new_as); return -8;
-            }
+            None => { drop(new_as); return -8; }
         }
         }
     }
@@ -8209,9 +8172,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     if let Some(r) = memfd_ref.take() {
         let p = r.path();
         vfs::exe_pin_commit(fd_owner, r);
-        sched::set_exe_path(fd_owner, &p);
+        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None);
     } else {
-        sched::set_exe_path(fd_owner, kpath.bytes());
+        sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id);
     }
     // Where argv/envp strings sit on the new stack: /proc/<pid>/cmdline and
     // environ read them back from there (see sched::read_proc_args).
@@ -10350,7 +10313,7 @@ fn pack_create_mode(mode: usize) -> u64 {
 /// pointer silently started getting `-EFAULT`.
 fn open_kernel_path(path: &str, flags: usize, mode: usize) -> isize {
     if path.len() >= HOST_PATH_MAX { return -36; } // ENAMETOOLONG
-    let kp = KPath::raw(path.as_bytes());
+    let kp = KPath::resolved(path.as_bytes());
     vfs_open_resolved(kp.ptr(), flags, mode)
 }
 
@@ -10619,20 +10582,20 @@ fn proc_own_tmpfs_dir_fd(ns_path: &[u8]) -> Option<usize> {
     let h = fd_handle(fd);
     // Kernel-internal is-directory query on the backing path; the path is
     // never handed to anything that resolves it for the user.
-    let host = fd_host_path(h)?;
-    if host.ends_with(b" (deleted)") { return None; }
-    match kpath_is_dir(&KPath::raw(&host)) { Ok(true) => Some(h), _ => None }
+    let at = FdPlace::of(h);
+    if at.host.as_deref()?.ends_with(b" (deleted)") { return None; }
+    match kpath_is_dir(&KPath::of_file(&at).ok()?) { Ok(true) => Some(h), _ => None }
 }
 
-/// The host path of fd `fd` when it names a live directory the VFS can
+/// The path of the descriptor `at`, when it names a live directory the VFS can
 /// resolve by path; None for anything else (files keep identity reopen).
-fn fd_dir_host_path(fd: usize) -> Option<Vec<u8>> {
-    let host = fd_host_path(fd)?;
+fn fd_dir_kpath(at: &FdPlace) -> Option<KPath> {
+    let host = at.host.as_deref()?;
     if host.ends_with(b" (deleted)") { return None; }
     // The hidden tmpfs pool is never a resolution base for a user path.
-    if vfs::mnt::is_sb_path(&host) { return None; }
-    let kp = KPath::raw(&host);
-    match kpath_is_dir(&kp) { Ok(true) => Some(host), _ => None }
+    if vfs::mnt::is_sb_path(host) { return None; }
+    let kp = KPath::of_file(at).ok()?;
+    match kpath_is_dir(&kp) { Ok(true) => Some(kp), _ => None }
 }
 
 /// Follow a final `/proc/<pid>/{exe,cwd,root}` magic link, as open and stat
@@ -10653,12 +10616,16 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
             if !proc_link_allowed(pid) { return Err(-13); }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
-            return Ok(match sched::exe_path(sched::tgid_of(pid), &mut kb) {
-                Some(n) if kb[..n].starts_with(b"/memfd:") =>
-                    KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
-                Some(n) => KPath::raw(&kb[..n]),
-                None => KPath::raw(b"/bin/init"),
-            });
+            let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
+            let mut kp = match &kb[..n] {
+                b"" => KPath::raw(b"/bin/init"),
+                p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
+                p if sched::current_mntns() != 0 => KPath::resolved(&vfs::outside_object(p, id).map_err(|e| e as isize)?),
+                p => KPath::raw(p),
+            };
+            // A program without a record was run in namespace 0.
+            kp.set_via(m.or(if sched::current_mntns() != 0 { Some(MNT_GONE) } else { None }));
+            return Ok(kp);
         }
     }
     if let Some((pid, rest)) = proc_magic(b, b"cwd") {
@@ -10695,57 +10662,77 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
     if let Some((fd, below)) = proc_own_fd(b) {
         if below.is_empty() {
             // (An anonymous memfd of the memfs instance has no namespace path: it reopens by identity too.)
+            let (file, at) = FdPlace::held(fd);
             let mounted = fd < net_server::SOCK_FD_BASE && matches!(
-                vfs::vfs_get_node_kind(current_pid(), fd),
+                at.kind,
                 Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none());
             if mounted {
                 let mns = sched::current_mntns();
                 if mns != 0 {
                     // Reopen through the namespace tree so ro/nodev/mask and
                     // link resolution apply, then prove it is the same file.
-                    if let Some(p) = fd_ns_path(mns, fd, b"") {
-                        let kp2 = KPath::from_ns_mnt(p, mns)?;
+                    if let Some(p) = fd_ns_path(mns, &at, b"") {
+                        let mut kp2 = KPath::from_ns_mnt(p, mns)?;
                         let (mut a, mut b2) = ([0u8; STAT_SIZE], [0u8; STAT_SIZE]);
                         let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
                         let m2 = make_vfs_msg(vfs::VFS_STAT, &[kp2.ptr() as u64, b2.as_mut_ptr() as u64]);
-                        if vfs_reply_val(&vfs::handle(&m1, current_pid())) < 0 { return Err(-2); }
+                        if vfs_reply_val(&vfs::handle_held(&m1, current_pid(), &file)) < 0 { return Err(-2); }
                         // The dead name (unlinked or replaced) no longer reaches the file: the VFS reopens it by
                         // handle (same inode, the caller's access checked against it) through /proc/self/fd/N.
-                        let by_handle = || if by_handle_ok { Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes())) } else { Err(-2) };
+                        let by_handle = || {
+                            if !by_handle_ok { return Err(-2); }
+                            let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
+                            k.set_via(at.unrecorded());
+                            Ok(k)
+                        };
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
                         if r == -2 { return by_handle(); }
                         if r < 0 { return Err(r); }
                         if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return by_handle(); }
+                        kp2.set_via(at.via(mns, Some(kp2.mnt_id)));
                         return Ok(kp2);
                     }
                 }
-                if let Some(host) = fd_host_path(fd) {
+                if mns != 0 {
+                    return match KPath::of_file(&at) {
+                        Err(-2) if by_handle_ok => {
+                            let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
+                            k.set_via(at.unrecorded());
+                            Ok(k)
+                        }
+                        r => r,
+                    };
+                }
+                if let Some(host) = at.host.as_deref() {
                     // Unlinked or replaced: its dead path no longer names the file, the VFS reopens by handle.
-                    let hk = KPath::raw(&host);
+                    let mut hk = KPath::raw(host);
                     let (mut a, mut b2) = ([0u8; STAT_SIZE], [0u8; STAT_SIZE]);
                     let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
                     let m2 = make_vfs_msg(vfs::VFS_STAT, &[hk.ptr() as u64, b2.as_mut_ptr() as u64]);
-                    if vfs_reply_val(&vfs::handle(&m1, current_pid())) >= 0 {
+                    if vfs_reply_val(&vfs::handle_held(&m1, current_pid(), &file)) >= 0 {
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
                         if r == -2 || (r >= 0 && vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize)) {
                             if !by_handle_ok { return Err(-2); }
                             return Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()));
                         }
                     }
-                    return Ok(hk.on_mount_of(fd));
+                    hk.set_via(at.via(mns, None));
+                    return Ok(hk);
                 }
-            } else if let Some(dir) = fd_dir_host_path(fd) {
+            } else if let Some(kp) = fd_dir_kpath(&at) {
                 // A directory descriptor on a non-mounted filesystem (tmpfs,
                 // RamFS): stat/chmod/bind below the magic link act on the
                 // directory itself, as on Linux (conmon chmods its
                 // O_PATH attach-socket directory this way). Directories have
                 // no unlinked-identity case worth keeping.
-                return Ok(KPath::raw(&dir));
-            } else if !b.starts_with(b"/proc/self/fd/") {
+                return Ok(kp);
+            } else {
                 // The VFS reopens by identity only under /proc/self/fd: give
                 // it /proc/<own pid>/fd/N (the Claude Code CLI reads its task
                 // output that way) in that spelling.
-                return Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()));
+                let mut kp = if b.starts_with(b"/proc/self/fd/") { kp } else { KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()) };
+                kp.set_via(at.unrecorded());
+                return Ok(kp);
             }
         }
     }
@@ -10837,7 +10824,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     if raw.is_empty() { return -2; }
     // O_NOFOLLOW (and O_PATH|O_NOFOLLOW) acts on a final symlink itself.
     let follow_final = flags & O_NOFOLLOW == 0;
-    let ns = match resolve_scoped(dirfd, &raw, resolve, follow_final) { Ok(p) => p, Err(e) => return e };
+    let ns = match resolve_scoped(dirfd, None, &raw, resolve, follow_final) { Ok(p) => p, Err(e) => return e };
     if !follow_final && resolve & RESOLVE_NO_SYMLINKS != 0 && flags & O_PATH == 0 {
         if let Ok((m, _)) = ns_lstat(&ns) { if m & 0o170000 == 0o120000 { return -40; } }
     }
@@ -10877,9 +10864,10 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
 /// The body of symlink `ns` (namespace path). `follow`: to follow it, which is ELOOP when its mount is nosymfollow.
 fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
-    let mns = sched::current_mntns();
     if follow {
-        let no = if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
+        let mns = kp.tree().0;
+        let no = if kp.via.map_or(false, |m| vfs::mnt_rec_flags(m) & vfs::mnt::MNT_NOSYMFOLLOW != 0) { true }
+            else if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
             else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
         if no { return Err(-40); }
     }
@@ -10920,7 +10908,7 @@ fn is_magic_link(ns: &[u8]) -> bool {
 ///   scope, as Linux).
 /// * RESOLVE_NO_XDEV: every component must be on `dirfd`'s filesystem
 ///   (same st_dev), else EXDEV.
-fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) -> Result<Vec<u8>, isize> {
+fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, follow_final: bool) -> Result<Vec<u8>, isize> {
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
     const S_IFLNK: u32 = 0o120000;
@@ -10932,7 +10920,10 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
     let base: Vec<u8> = if dirfd == AT_FDCWD {
         resolve_ns(b".")?
     } else {
-        match fd_abs_path(dirfd) {
+        let mns = sched::current_mntns();
+        // This walk works on names of the caller's mount tree.
+        if mns != 0 && at.map_or_else(|| fd_hidden_host(mns, &FdPlace::of(dirfd)), |a| fd_hidden_host(mns, a)).map_or(false, |h| !vfs::alias::under(&h, b"/proc")) { return Err(-2); }
+        match at.map_or_else(|| fd_abs_path(dirfd), |a| a.abs()) {
             Some(v) => resolve_ns(&v)?,
             None => return Err(-9), // EBADF (or not a directory we can name)
         }
@@ -11182,7 +11173,7 @@ fn resolve_mount_target(target_m: MStr) -> Result<Vec<u8>, isize> {
     let target_m = match target_m { MStr::Kernel(b) => return Ok(b.to_vec()), MStr::User(p) => p };
     let p = resolve_user_path(target_m)?;
     if let Some((fd, b"")) = proc_own_fd(p.ns_bytes()) { return fd_mount_ns_path(fd); }
-    let p = ns_follow_links(p)?;
+    let p = in_tree(ns_follow_links(p)?)?;
     Ok(p.ns_bytes().to_vec())
 }
 
@@ -11247,8 +11238,12 @@ fn mount_target_kpath(target_m: MStr) -> Result<KPath, isize> {
     // (bwrap's "/oldroot" + "/proc/self/fd/N" after pivot_root): the backing
     // path is /proc/..., so the descriptor is named the same way.
     if let Some((fd, b"")) = proc_own_fd(rp.bytes()) { return KPath::from_ns(fd_mount_ns_path(fd)?); }
-    ns_follow_links(rp)
+    in_tree(ns_follow_links(rp)?)
 }
+
+/// A path for mount calls, which work on the caller's mount tree: EINVAL for one outside it, as Linux
+/// for a detached mount and one of another namespace.
+fn in_tree(kp: KPath) -> Result<KPath, isize> { if kp.in_own_tree() { Ok(kp) } else { Err(-22) } }
 
 /// A MS_BIND source spelled `/proc/self/fd/N` where N is an opened nsfs file
 /// (bwrap's `--bind /proc/self/ns/user /run/.userns` opens the source O_PATH and
@@ -12114,7 +12109,8 @@ fn tree_src(dfd: usize, path_ptr: usize, empty_ok: bool) -> Result<TreeSrc, isiz
         return Ok(TreeSrc::Path(fd_mount_ns_path(dfd_i as usize)?));
     }
     if let Some((fd, b"")) = proc_own_fd(&raw) { return Ok(TreeSrc::Path(fd_mount_ns_path(fd)?)); }
-    Ok(TreeSrc::Path(resolve_at_ns(dfd, &raw)?))
+    if raw[0] != b'/' && dfd_i >= 0 && FdPlace::of(dfd_i as usize).mnt.map_or(false, |(n, _, _)| n != u16::MAX && n != sched::current_mntns()) { return Err(-22); }
+    Ok(TreeSrc::Path(in_tree(KPath::from_ns(resolve_at_ns(dfd, &raw)?)?)?.ns_bytes().to_vec()))
 }
 
 /// ns 0 has no tree to clone or edit: the host namespace keeps its old answer
@@ -12775,7 +12771,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags as u32 as usize & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
-    let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
+    let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
     // The last mount of a memfs instance is busy while one of its files is open or mapped, or a task's cwd is inside.
     if flags & (MNT_FORCE | MNT_DETACH) == 0 {
         if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, target.ns_bytes()) {
@@ -13017,8 +13013,8 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
 /// be chrooted (Linux needs its root to be a mountpoint).
 fn sys_pivot_root_ns(mns: sched::ns::NsId, new_root_ptr: usize, put_old_ptr: usize) -> isize {
     vfs::mnt::reap();
-    let new_path = match resolve_user_path(new_root_ptr) { Ok(p) => p, Err(e) => return e };
-    let old_path = match resolve_user_path(put_old_ptr)  { Ok(p) => p, Err(e) => return e };
+    let new_path = match resolve_user_path(new_root_ptr).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
+    let old_path = match resolve_user_path(put_old_ptr).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
     if let (Some(r), _, _) = sched::current_fs_ctx() { if r.len() > 1 { return -22; } }
     let pm = match vfs::mnt::pivot_root(mns, new_path.ns_bytes(), old_path.ns_bytes()) {
         Ok(m) => m,
@@ -14311,7 +14307,7 @@ fn sys_linkat(
         _ => None,
     };
     let old = match by_fd {
-        Some(fd) => match fd_host_path(fd) { Some(h) => KPath::raw(&h), None => return -2 },
+        Some(fd) => match KPath::of_file(&FdPlace::of(fd)) { Ok(p) => p, Err(e) => return e },
         None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
     };
     let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
@@ -14341,6 +14337,8 @@ fn sys_chdir(path_ptr: usize) -> isize {
         || proc_magic(path.bytes(), b"root").map_or(false, |(_, r)| r.is_empty());
     let path = match follow_magic_final(path) { Ok(p) => p, Err(e) => return e };
     if magic { sched::set_cwd(path.ns_bytes()); return 0; }
+    // The cwd is a path of the caller's mount tree.
+    if !path.in_own_tree() { return -2; }
 
     // Check the target exists by opening it O_RDONLY. Probe the *resolved*
     // path: re-resolving the user pointer here would repeat the work, and
@@ -14422,6 +14420,8 @@ fn sys_getcwd(buf_ptr: usize, size: usize) -> isize {
 fn sys_chroot(path_ptr: usize) -> isize {
     if !sched::caps::capable(sched::caps::CAP_SYS_CHROOT) { return -1; } // EPERM
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
+    // The root is a path of the caller's mount tree.
+    if !path.in_own_tree() { return -2; }
 
     // Must exist and be a directory.
     const S_IFMT: u32 = 0o170000;
@@ -14843,6 +14843,10 @@ pub(crate) struct KPath {
     /// A place where something is mounted in another namespace, which the way there leads into: what is mounted there must not
     /// be removed by it.
     other_root: bool,
+    /// The mount of a descriptor or program whose /proc link (or number) led here: the path does not show it.
+    via: Option<vfs::MntRec>,
+    /// Outside the caller's mount tree (`vfs::mnt::CallCtx::out`): `ns_bytes` names nothing there.
+    outside: bool,
 }
 
 impl Drop for KPath {
@@ -14857,24 +14861,100 @@ impl KPath {
         let mut buf = Vec::with_capacity(bytes.len() + 1);
         buf.extend_from_slice(bytes);
         buf.push(0);
-        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, mnt0: None, other_root: false }
+        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, mnt0: None, other_root: false, via: None, outside: false }
+    }
+
+    /// The backing path of one object whose symlinks were resolved already. For a task in a mount namespace nothing follows
+    /// a link of it any more.
+    fn resolved(bytes: &[u8]) -> KPath {
+        let mut kp = KPath::raw(bytes);
+        if sched::current_mntns() != 0 { kp.set_outside(None, vfs::mnt::Outside::object(bytes)); }
+        kp
+    }
+    /// The same for the file or directory `at`, on the mount it was opened through.
+    fn of_file(at: &FdPlace) -> Result<KPath, isize> {
+        let mns = sched::current_mntns();
+        let mut kp;
+        if mns != 0 {
+            let p = fd_object(at)?;
+            kp = KPath::raw(&p);
+            kp.set_outside(Some(at), vfs::mnt::Outside::object(&p));
+        } else {
+            kp = KPath::raw(at.host.as_deref().ok_or(-2isize)?);
+            kp.set_via(at.via(mns, None));
+        }
+        Ok(kp)
+    }
+    fn set_outside(&mut self, at: Option<&FdPlace>, o: vfs::mnt::Outside) {
+        let pid = current_pid();
+        let rec = at.and_then(|a| a.mnt);
+        self.via = at.and_then(|a| a.via(sched::current_mntns(), None));
+        vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: rec.map_or(0, |x| x.1),
+            hidden_flags: Some(rec.map_or(0, vfs::mnt_rec_flags)), ns: rec.map(|x| x.0), via: self.via, out: Some(o) });
+        self.ctx_pid = pid;
+        self.outside = true;
     }
 
     /// A namespace path (host-absolute, normalised), translated through the
     /// alias mounts and the `/proc/<pid>/{root,cwd}` magic links.
     fn from_ns(ns: Vec<u8>) -> Result<KPath, isize> {
-        let mns = sched::current_mntns();
-        if mns != 0 { return KPath::from_ns_mnt(ns, mns); }
+        KPath::from_next(Next::At(ns, sched::current_mntns(), None))
+    }
+
+    /// Where the steps of a path that leads through descriptors and links outside the caller's tree end: a loop, since each
+    /// step may lead to the next descriptor. ELOOP after as many as a path may have symlinks.
+    fn from_next(mut next: Next) -> Result<KPath, isize> {
+        let cur = sched::current_mntns();
+        let mut via = None;
+        let mut dir: Option<(FdPlace, Option<u32>)> = None;
+        // The path in the caller's namespace, once a link has led into another one: that is what chdir records.
+        let mut own: Option<Vec<u8>> = None;
+        let mut links = 0;
+        loop {
+            let (ns, mns) = match next {
+                Next::At(ns, mns, v) => { via = v.or(via); (ns, mns) }
+                Next::Is(kp) => return Ok(kp.on_mnt(via)),
+            };
+            if ns.len() >= HOST_PATH_MAX { return Err(-36); }
+            match path_step(&ns, mns)? {
+                Some((n, d)) => {
+                    links += proc_links(&ns);
+                    if links > MAX_LINKS { return Err(-40); }
+                    // What is left of the mount of the descriptor before this one.
+                    if let Some((at, _)) = dir.take() { via = via.or(at.via(cur, None).and_then(vfs::mnt_rec_left)); }
+                    if let Next::At(_, to, _) = &n { if *to == cur { own = None; } else if mns == cur { own = Some(ns); } }
+                    (next, dir) = (n, d);
+                }
+                None => {
+                    let mut kp = if mns == 0 { KPath::from_ns0(ns)? } else { KPath::from_tree(ns, mns)? };
+                    if own.is_some() { kp.ns = own; }
+                    let below = dir.and_then(|(at, base)| at.via_below(mns, base, kp.mnt_id));
+                    return Ok(kp.on_mnt(below.or(via)));
+                }
+            }
+        }
+    }
+    /// With the mount `m` it was reached through, if nothing nearer is known.
+    fn on_mnt(mut self, m: Option<vfs::MntRec>) -> KPath {
+        if self.via.is_none() { self.set_via(m); }
+        self
+    }
+
+    /// The last step of [`KPath::from_ns`] in namespace 0.
+    fn from_ns0(ns: Vec<u8>) -> Result<KPath, isize> {
         // Below /proc/self/fd/N: the namespace path is where that directory
         // really is, not the magic link, so chdir does not record a path
         // that depends on fd N staying open.
+        let xl = vfs::alias::translate(&ns);
+        let p = xl.as_deref().unwrap_or(&ns);
         // (With another link below it the walk below goes on.)
-        if let Some(b) = proc_fd_below(vfs::alias::translate(&ns).as_deref().unwrap_or(&ns)).filter(|b| !proc_link_left(b)) {
+        if let Some((b, via)) = proc_fd_below(p).filter(|(b, _)| !proc_link_left(b)) {
             if b.len() >= HOST_PATH_MAX { return Err(-36); }
             let root = sched::current_root_arc();
             let ns = vfs::alias::reverse(&b, root.as_deref()).unwrap_or_else(|| b.clone());
             let mut kp = KPath::raw(&b);
             kp.ns = Some(ns);
+            kp.set_via(via);
             return Ok(kp);
         }
         // Per-mount flags of the ns-0 mount the path lies in (ro/nodev/noexec):
@@ -14888,14 +14968,14 @@ impl KPath {
         let mut at: Option<Vec<u8>> = None; // where the path lies, when a link led there
         let mut tries = 0;
         let mut other_root = false;
-        let (walked, mnt0, other) = loop {
+        let (walked, mnt0, other): (_, _, Option<vfs::MntRec>) = loop {
             let before = vfs::alias::mount_at(at.as_deref().unwrap_or(&ns));
             let (mut err, mut hop) = (0, None);
             let walked = backing_walk_ns0(&ns, &mut false, &mut err, &mut hop);
             if err != 0 { return Err(err); }
             let to = match hop {
                 // The walk took the mount and the path from one lookup.
-                Some(ProcHop { ns: p, mnt: HopMnt::Other(m, fl, top) }) => { at = Some(p); other_root = top; break (walked, None, Some((m, fl))); }
+                Some(ProcHop { ns: p, mnt: HopMnt::Other(m, top) }) => { at = Some(p); other_root = top; break (walked, None, Some(m)); }
                 Some(ProcHop { ns: p, mnt: HopMnt::At(m) }) => { at = Some(p); break (walked, m, None); }
                 Some(h) => Some(h.ns),
                 None => None,
@@ -14912,8 +14992,6 @@ impl KPath {
             let t = vfs::alias::translate(p);
             !vfs::mnt::proc_link(t.as_deref().unwrap_or(p)) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
         });
-        // The flags of another namespace's mount are applied as they are now (`mnt0` is for the mounts of this one).
-        let (mid0, fl) = mnt0.or(other.filter(|o| o.1 != 0)).unwrap_or((0, 0));
         let mut kp = match walked { Some(b) => {
             if b.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
             let mut kp = KPath::raw(&b);
@@ -14925,9 +15003,11 @@ impl KPath {
         } };
         kp.mnt0 = mnt0;
         kp.other_root = other_root;
-        if mid0 != 0 {
+        // (`mnt0` is for the mounts of this namespace.)
+        kp.set_via(other);
+        if let Some((mid0, fl)) = mnt0 {
             let pid = current_pid();
-            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: mid0, hidden_flags: Some(fl), ns: None });
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: mid0, hidden_flags: Some(fl), ns: None, via: None, out: None });
             kp.ctx_pid = pid;
         }
         Ok(kp)
@@ -14937,33 +15017,11 @@ impl KPath {
     /// namespace path goes through that namespace's mount tree, and the
     /// (pointer -> ns path, mount id) pair is published to the VFS chokepoint
     /// keyed by thread pid.
-    fn from_ns_mnt(mut ns: Vec<u8>, mut mns: sched::ns::NsId) -> Result<KPath, isize> {
+    fn from_ns_mnt(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> { KPath::from_next(Next::At(ns, mns, None)) }
+
+    /// The last step of [`KPath::from_ns_mnt`].
+    fn from_tree(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> {
         let cur = sched::current_mntns();
-        // The path in the caller's namespace, once a link has led into another one: that is what chdir records.
-        let mut own: Option<Vec<u8>> = None;
-        let mut links = 0;
-        loop {
-            // /proc/self/fd/N/<below>: the directory the fd names lives in the
-            // mount the fd was opened through, not in /proc. Resolve it as the
-            // namespace path it really is, so links, ro/nodev and masking apply.
-            // The same for a directory behind `/proc/<pid>/{root,cwd}`, which may lead into another namespace: the flags
-            // are those of the mount in the tree where the path ends.
-            let next = match proc_own_fd(&ns) {
-                // The descriptor is not looked for in another namespace's tree: it has its mount.
-                Some((fd, below)) if !below.is_empty() && mns != cur => match fd_host_path(fd) { Some(h) => return hidden_below(h, below, fd), None => return Err(-2) },
-                Some((fd, below)) if !below.is_empty() => match fd_ns_path(mns, fd, below) {
-                    Some(p) => Some((mns, p)),
-                    None => { if let Some(h) = fd_hidden_host(mns, fd) { return hidden_below(h, below, fd); } None }
-                },
-                _ => proc_dir_target(&ns, mns),
-            };
-            let Some((to, p)) = next else { break };
-            links += proc_links(&ns);
-            if links > MAX_LINKS { return Err(-40); }
-            if p.len() >= HOST_PATH_MAX { return Err(-36); }
-            if to == cur { own = None; } else if mns == cur { own = Some(core::mem::take(&mut ns)); }
-            (mns, ns) = (to, p);
-        }
         let (mut err, mut crossed) = (0, false);
         let (mut mid, mut plen) = (0u32, 0usize);
         let backing = backing_walk_m(&ns, &mut crossed, &mut err, mns, &mut mid, &mut plen);
@@ -14976,34 +15034,31 @@ impl KPath {
         kp.ns_prefix_len = plen;
         let pid = current_pid();
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: ns.clone(), mnt_id: mid, hidden_flags: None,
-            ns: if mns != cur { Some(mns) } else { None } });
+            ns: if mns != cur { Some(mns) } else { None }, via: None, out: None });
         kp.ctx_pid = pid;
-        kp.ns = Some(own.unwrap_or(ns));
+        kp.ns = Some(ns);
         Ok(kp)
     }
 
-    /// The path names a file of the mount that descriptor `fd` was opened on, whatever path leads there: the flags of that
-    /// mount count, as they are now or, if it is gone, as they were at the open.
-    fn on_mount_of(mut self, fd: usize) -> KPath {
-        let pid = current_pid();
-        let Some((n, m)) = vfs::fd_mnt(pid, fd) else { return self };
-        let live = if n == u16::MAX { vfs::alias::flags_by_id(m) } else { vfs::mnt::flags_opt(n, m) };
-        let Some(fl) = live.or_else(|| vfs::fd_mnt_flags(pid, fd)) else { return self };
-        if n == u16::MAX && vfs::alias::is_gen(m) { self.mnt0 = Some((m, fl)); }
-        if self.ctx_pid == 0 && (self.mnt0.is_some() || fl != 0) {
-            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m, hidden_flags: Some(fl), ns: None });
-            self.ctx_pid = pid;
+    /// The path was reached through a descriptor or program on mount `m` (None: nothing to say): its flags apply to the
+    /// call too, and a descriptor opened by this path belongs to it.
+    /// For a task of namespace 0 an alias or bind mount of that namespace is then the one the path lies in, whatever name
+    /// leads there; unless something else is mounted further down, which has flags of its own.
+    fn set_via(&mut self, m: Option<vfs::MntRec>) {
+        let Some(mut m) = m else { return };
+        if m.0 == u16::MAX && vfs::alias::is_gen(m.1) && sched::current_mntns() == 0 {
+            if vfs::alias::holds(m.1, self.bytes()) {
+                let fl = vfs::mnt_rec_flags(m);
+                (self.via, self.mnt0, self.ctx_pid) = (Some(m), Some((m.1, fl)), current_pid());
+                vfs::mnt::callctx_set(self.ctx_pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: None, out: None });
+                return;
+            }
+            m = match vfs::mnt_rec_left(m) { Some(l) => l, None => return };
         }
-        self
+        self.via = Some(m);
+        if self.ctx_pid == 0 { self.ctx_pid = current_pid(); }
+        vfs::mnt::callctx_via(self.ctx_pid, self.ptr(), m);
     }
-
-    /// The mount the path lies in, `(id, flags)`; None: the file system has the flags.
-    fn mount_flags(&self) -> Option<(u32, u8)> {
-        if self.ctx_pid == 0 { return self.mnt0; }
-        let c = vfs::mnt::callctx_get(self.ctx_pid, self.ptr())?;
-        Some((c.mnt_id, c.hidden_flags.unwrap_or_else(|| vfs::mnt::flags_of(c.ns.unwrap_or_else(sched::current_mntns), c.mnt_id))))
-    }
-
     /// The mount namespace whose tree the path is in, and the path there if that is not the caller's own.
     fn tree(&self) -> (sched::ns::NsId, Option<Vec<u8>>) {
         let cur = sched::current_mntns();
@@ -15013,6 +15068,21 @@ impl KPath {
             _ => (cur, None),
         }
     }
+    /// The mount the path is on, as a descriptor opened by it remembers it. None: none that has a record.
+    fn mnt(&self) -> Option<vfs::MntRec> {
+        if self.via.is_some() || self.ctx_pid == 0 { return self.via; }
+        let cx = vfs::mnt::callctx_get(self.ctx_pid, self.ptr()).filter(|c| c.mnt_id != 0)?;
+        Some(match cx.hidden_flags {
+            Some(f) => (u16::MAX, cx.mnt_id, f),
+            None => { let n = cx.ns.unwrap_or_else(sched::current_mntns); (n, cx.mnt_id, vfs::mnt::flags_of(n, cx.mnt_id)) }
+        })
+    }
+
+    /// Is `ns_bytes` a name in the caller's own mount tree (in a mount namespace: below its root)?
+    fn in_own_tree(&self) -> bool {
+        !self.outside && self.tree().0 == sched::current_mntns() && (sched::current_mntns() == 0 || self.below_root())
+    }
+    fn below_root(&self) -> bool { sched::current_root_arc().map_or(true, |r| r.len() <= 1 || vfs::alias::under(self.ns_bytes(), &r)) }
 
     /// Pointer to pass to the VFS in place of the user `path_ptr`.
     #[inline]
@@ -15149,18 +15219,18 @@ enum HopMnt {
     Look,
     /// One of namespace 0, `(id, flags)`: that of a descriptor. None: the file system has the flags.
     At(Option<(u32, u8)>),
-    /// `(id, flags)` of one that has no record in namespace 0: another mount namespace's. And: the path is where it is mounted.
-    Other(u32, u8, bool),
+    /// One of another mount namespace, or one that is not known any better. And: the path is where it is mounted.
+    Other(vfs::MntRec, bool),
 }
 
 impl HopMnt {
-    /// The mount descriptor `fd` was opened on, with its flags as they are now or, if it is gone, were at the open.
-    fn of_fd(fd: usize) -> HopMnt {
-        let pid = current_pid();
-        let Some((n, m)) = vfs::fd_mnt(pid, fd) else { return HopMnt::At(None) };
-        let live = if n == u16::MAX { vfs::alias::flags_by_id(m) } else { vfs::mnt::flags_opt(n, m) };
-        let fl = live.or_else(|| vfs::fd_mnt_flags(pid, fd)).unwrap_or(0);
-        if n == u16::MAX && vfs::alias::is_gen(m) { HopMnt::At(Some((m, fl))) } else { HopMnt::Other(m, fl, false) }
+    /// The mount a descriptor was opened on, with its flags as they are now or, if it is gone, were at the open.
+    fn of(m: Option<vfs::MntRec>) -> HopMnt {
+        match m {
+            Some(m) if m.0 == u16::MAX && vfs::alias::is_gen(m.1) => HopMnt::At(Some((m.1, vfs::mnt_rec_flags(m)))),
+            Some(m) => HopMnt::Other(m, false),
+            None => HopMnt::At(None),
+        }
     }
 }
 
@@ -15183,7 +15253,7 @@ fn backing_walk_m(ns: &[u8], crossed: &mut bool, err: &mut isize, mns: sched::ns
         if !proc_link_left(p) { break; }
         links += proc_links(p);
         if links > MAX_LINKS { *err = -40; return Some(b"/.leandros-hidden".to_vec()); }
-        if let Some(b) = proc_fd_below(p) { cur = Some(b); continue; }
+        if let Some((b, m)) = proc_fd_below(p) { *crossed |= mnt_exec_flags(m).1; cur = Some(b); continue; }
         let hit = proc_magic(p, b"root").map(|(pid, rest)| (pid, rest, true))
             .or_else(|| proc_magic(p, b"cwd").map(|(pid, rest)| (pid, rest, false)));
         let (pid, rest, is_root) = match hit { Some(h) if !h.1.is_empty() => h, _ => break };
@@ -15226,8 +15296,9 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
         if !proc_link_left(p) { break; }
         links += proc_links(p);
         if links > MAX_LINKS { *err = -40; return Some(b"/.leandros-hidden".to_vec()); }
-        if let Some(b) = proc_fd_below(p) {
-            *hop = Some(ProcHop { ns: b.clone(), mnt: proc_own_fd(p).map_or(HopMnt::At(None), |(fd, _)| HopMnt::of_fd(fd)) });
+        if let Some((b, m)) = proc_fd_below(p) {
+            *crossed |= mnt_exec_flags(m).1;
+            *hop = Some(ProcHop { ns: b.clone(), mnt: HopMnt::of(m) });
             cur = Some(b);
             continue;
         }
@@ -15254,7 +15325,7 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
         let t = if cross {
             // Another namespace's tree: translate through it (fail closed).
             match vfs::mnt::translate(tm, &v) {
-                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other(x.mnt_id, x.flags & vfs::alias::ENFORCED, v.len() > 1 && x.ns_prefix_len == v.len()); x.backing }
+                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other((tm, x.mnt_id, x.flags), v.len() > 1 && x.ns_prefix_len == v.len()); x.backing }
                 None => return Some(b"/.leandros-hidden".to_vec()),
             }
         } else {
@@ -15291,10 +15362,13 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
 /// The fd's path is its open-time path (the VFS has no dentries), so a
 /// directory renamed after it was opened is not followed; a non-directory
 /// fd ends in ENOTDIR from the filesystem, an fd with no path in ENOENT.
-fn proc_fd_below(p: &[u8]) -> Option<Vec<u8>> {
+///
+/// With it the mount that descriptor was opened through.
+fn proc_fd_below(p: &[u8]) -> Option<(Vec<u8>, Option<vfs::MntRec>)> {
     let (fd, below) = proc_own_fd(p)?;
     if below.is_empty() { return None; }
-    let mut host = fd_host_path(fd)?;
+    let at = FdPlace::of(fd);
+    let mut host = at.host?;
     // The hidden pool is reachable only through a descriptor already inside it
     // (a mount of this namespace), and then never out of its instance by "..".
     let base_in_sb = vfs::mnt::is_sb_path(&host);
@@ -15302,19 +15376,17 @@ fn proc_fd_below(p: &[u8]) -> Option<Vec<u8>> {
     if host.last() != Some(&b'/') { host.push(b'/'); }
     host.extend_from_slice(below);
     if (!base_in_sb && vfs::mnt::is_sb_path(&host)) || (base_in_sb && dotdot) {
-        return Some(b"/.leandros-hidden".to_vec());
+        return Some((b"/.leandros-hidden".to_vec(), None));
     }
-    Some(host)
+    Some((host, at.mnt))
 }
 
-/// The namespace path (in mount namespace `mns` != 0) at which fd `fd`'s file
+/// The namespace path (in mount namespace `mns` != 0) at which the file of descriptor `at`
 /// is visible, plus `below`; preferring the mount the fd was opened through.
 /// None when the fd has no path, is not visible in the namespace (opened
 /// before a pivot_root), or maps back into /proc.
-fn fd_ns_path(mns: sched::ns::NsId, fd: usize, below: &[u8]) -> Option<Vec<u8>> {
-    let host = fd_host_path(fd)?;
-    let hint = match vfs::fd_mnt(current_pid(), fd) { Some((n, m)) if n == mns => m, _ => 0 };
-    let mut p = vfs::mnt::reverse(mns, &host, hint)?;
+fn fd_ns_path(mns: sched::ns::NsId, at: &FdPlace, below: &[u8]) -> Option<Vec<u8>> {
+    let mut p = vfs::mnt::reverse(mns, at.host.as_deref()?, at.hint(mns))?;
     if p.starts_with(b"/proc/") || p == b"/proc" { return None; }
     if !below.is_empty() {
         if p.last() != Some(&b'/') { p.push(b'/'); }
@@ -15328,34 +15400,29 @@ fn fd_ns_path(mns: sched::ns::NsId, fd: usize, below: &[u8]) -> Option<Vec<u8>> 
 /// another namespace). Such a descriptor still refers to its object, so
 /// relative lookups go below its backing path; that path is never spelled
 /// into the namespace tree, where it could name a different file.
-fn fd_hidden_host(mns: sched::ns::NsId, fd: usize) -> Option<Vec<u8>> {
+fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
     if mns == 0 {
         // ns 0: a dirfd opened through a flagged (ro/nodev/noexec) alias or bind mount keeps those flags. While the mount
         // is there, the path in it says so and shows what is mounted below; afterwards walk by backing path, like a
         // hidden fd.
-        if fd_name_in_mount(fd).is_some() { return None; }
-        let fl = match vfs::fd_mnt(current_pid(), fd) {
-            Some((n, m)) if n == u16::MAX => vfs::alias::flags_by_id(m).or_else(|| vfs::fd_mnt_flags(current_pid(), fd)),
-            _ => None,
-        };
-        if fl.map_or(false, |f| f & vfs::alias::ENFORCED != 0) { return fd_host_path(fd); }
+        if at.name_in_mount().is_some() { return None; }
+        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::mnt_rec_flags(m) & vfs::alias::ENFORCED != 0) { return at.host.clone(); }
         return None;
     }
-    let host = fd_host_path(fd)?;
+    let host = at.host.clone()?;
     // A /proc descriptor taken from another mount tree (bwrap opens /proc before
     // it clones, then writes /proc/self/uid_map and /proc/sys/user/* through it
     // after the pivot) or whose mount was since detached keeps its own mount: its
-    // lookups never see the procfs mount, or the ro covers over /proc/sys etc.,
-    // of the namespace's current tree.
+    // lookups go by the covers over /proc/sys etc. of the tree it was opened in
+    // (`tree_below`, `vfs::mnt::bounds`), not by those of the current tree.
     if host == b"/proc" || host.starts_with(b"/proc/") {
-        let gone = match vfs::fd_mnt(current_pid(), fd) {
-            Some((n, m)) if n == mns => m != 0 && vfs::mnt::flags_opt(n, m).is_none(),
+        let gone = match at.mnt {
+            Some((n, m, _)) if n == mns => m != 0 && vfs::mnt::flags_opt(n, m).is_none(),
             _ => true,
         };
         if gone { return Some(host); }
     }
-    let hint = match vfs::fd_mnt(current_pid(), fd) { Some((n, m)) if n == mns => m, _ => 0 };
-    match vfs::mnt::reverse(mns, &host, hint) {
+    match vfs::mnt::reverse(mns, &host, at.hint(mns)) {
         None => Some(host),
         // Named in the namespace but outside the caller's chroot: still not
         // reachable by any path the caller can spell.
@@ -15366,33 +15433,126 @@ fn fd_hidden_host(mns: sched::ns::NsId, fd: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// True when the raw procfs path `p` crosses a `/proc/<pid|self|thread-self>`
-/// magic link: `root`/`cwd` at all, `exe`/`fd/N/..`/`map_files/..`/`ns/<x>/..`
-/// with anything below the link, also under `task/<tid>/`.
-fn proc_magic_hop(p: &[u8]) -> bool {
-    let rest = match p.strip_prefix(b"/proc/") { Some(r) => r, None => return false };
-    let mut it = rest.split(|&b| b == b'/').filter(|c| !c.is_empty());
-    let who = match it.next() { Some(w) => w, None => return false };
-    if !(who == b"self" || who == b"thread-self" || who.iter().all(|b| b.is_ascii_digit())) { return false; }
-    let mut name = match it.next() { Some(n) => n, None => return false };
-    if name == b"task" {
-        if it.next().is_none() { return false; }
-        name = match it.next() { Some(n) => n, None => return false };
+/// The backing path without symlinks of the object descriptor `at` names, for a task in a mount namespace; ENOENT when the
+/// path it was opened by leads elsewhere by now, or the number names another file.
+fn fd_object(at: &FdPlace) -> Result<Vec<u8>, isize> {
+    let host = at.host.as_deref().ok_or(-2isize)?;
+    let mut st = [0u8; STAT_SIZE];
+    let m = make_vfs_msg(vfs::VFS_FSTAT, &[at.fd as u64, st.as_mut_ptr() as u64]);
+    let id = if vfs_reply_val(&vfs::handle(&m, current_pid())) >= 0 { Some(vfs::read_stat_id(st.as_ptr() as usize)) } else { None };
+    vfs::outside_object(host, id).map_err(|e| e as isize)
+}
+
+/// `rel` below a directory descriptor that no name in the caller's mount tree leads to, for a task in a mount namespace.
+/// The way to the last component is resolved here, the last one by whoever uses the path (`vfs` for every message, else
+/// [`ns_follow_links_ex`]). `..` ends at the root of the descriptor's mount, or with EXDEV at its directory when that is
+/// not known; an absolute symlink leads to the caller's own root. A path that enters another mount is refused.
+fn outside_below(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
+    // (A mount being made by fsmount has the filesystem's own root, and no path.)
+    let (base, o) = if vfs::fsctx_target(current_pid(), at.fd).is_ok() { (host.to_vec(), vfs::mnt::Outside::object(host)) } else {
+        let base = fd_object(at)?;
+        let (root, covers) = vfs::mnt::bounds(at.mnt.map(|(n, m, _)| (n, m))).ok_or(-2isize)?;
+        let root = root.filter(|r| vfs::alias::under(&base, r));
+        let is_root = root.is_some();
+        let floor = root.unwrap_or_else(|| base.clone());
+        let nosymfollow = at.mnt.map_or(false, |m| vfs::mnt_rec_flags(m) & vfs::mnt::MNT_NOSYMFOLLOW != 0);
+        (base, vfs::mnt::Outside { floor, is_root, covers, nosymfollow })
+    };
+    outside_next(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
+}
+/// The path for where a walk that began on the mount `via` ended; `mark` notes one that is still outside.
+fn outside_next(end: vfs::OutPath, follow: bool, via: Option<vfs::MntRec>, mark: impl FnOnce(&mut KPath)) -> Result<Next, isize> {
+    match end {
+        vfs::OutPath::Below(p) => { let mut kp = KPath::raw(&p); mark(&mut kp); Ok(Next::Is(kp)) }
+        vfs::OutPath::Own(np) => {
+            let mns = sched::current_mntns();
+            let left = via.and_then(vfs::mnt_rec_left);
+            if mns == 0 {
+                let floor = sched::current_root_arc().map_or(1, |r| r.len().max(1));
+                return Ok(Next::At(vfs::normalize_abs_floor(&np, floor), 0, left));
+            }
+            match vfs::ns_resolve_links(mns, &np, follow) {
+                Ok(Some((_, nsp, _, _))) => Ok(Next::At(nsp, mns, left)),
+                Ok(None) => Err(-2),
+                Err(e) => Err(e as isize),
+            }
+        }
     }
-    let below = it.count();
-    match name {
-        b"root" | b"cwd" => true,
-        b"exe" | b"map_files" => below >= 1,
-        b"fd" | b"ns" => below >= 2,
-        _ => false,
+}
+
+/// A step on the way from a name to a [`KPath`].
+enum Next {
+    /// This path in the tree of that mount namespace, reached through that mount if any.
+    At(Vec<u8>, sched::ns::NsId, Option<vfs::MntRec>),
+    Is(KPath),
+}
+
+/// `/proc/self/fd/N/<below>`: the directory the fd names lives in the
+/// mount the fd was opened through, not in /proc. Resolve it as the
+/// namespace path it really is, so links, ro/nodev and masking apply.
+/// The same for a directory behind `/proc/<pid>/{root,cwd}`, which may lead into another namespace: the flags are those of the
+/// mount in the tree where the path ends (in namespace 0 `backing_walk_ns0` finds them).
+/// With the directory and the mount its name leads through, when its flags may count. None: `ns` is no such path.
+fn path_step(ns: &[u8], mns: sched::ns::NsId) -> Result<Option<(Next, Option<(FdPlace, Option<u32>)>)>, isize> {
+    // The procfs may be mounted elsewhere (in a chroot).
+    let xl = if proc_own_fd(ns).is_some() || !ns.windows(4).any(|w| w == b"/fd/") { None }
+        else if mns == 0 { vfs::alias::translate(ns) } else { vfs::mnt::translate(mns, ns).map(|x| x.backing) };
+    let Some((fd, below)) = proc_own_fd(xl.as_deref().unwrap_or(ns)).filter(|f| !f.1.is_empty()) else {
+        return Ok(if mns == 0 { None } else { proc_dir_target(ns, mns).map(|(to, p)| (Next::At(p, to, None), None)) });
+    };
+    let at = FdPlace::of(fd);
+    if let Some(n) = tree_below(below, &at) { return Ok(Some((n?, None))); }
+    if mns == 0 { return Ok(None); }
+    // (The descriptor is the caller's, also in another namespace's tree: it has its mount.)
+    let cur = sched::current_mntns();
+    if let Some(p) = if cur != 0 { fd_ns_path(cur, &at, below) } else { None } {
+        let base = fd_ns_path(cur, &at, b"").and_then(|b| vfs::mnt::translate(cur, &b)).map(|x| x.mnt_id);
+        return Ok(Some((Next::At(p, cur, None), Some((at, base)))));
     }
+    if mns != cur { return Ok(Some((hidden_below(at.host.clone().ok_or(-2isize)?, below, &at)?, None))); }
+    if let Some(h) = fd_hidden_host(mns, &at) { return Ok(Some((hidden_below(h, below, &at)?, None))); }
+    Ok(None)
+}
+
+/// Below a directory descriptor whose mount exists, but not where the caller's paths lead: in ANOTHER mount namespace's tree
+/// (open of /proc/<pid>/root of a sandboxed task: the portal then
+/// openat()s `.flatpak-info` below it), or in the caller's own outside its chroot. Walk below it in that tree, with the
+/// mounts there. None: `at` is no such one.
+fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
+    let (n, m, _) = at.mnt?;
+    let cur = sched::current_mntns();
+    if n == u16::MAX || n == 0 { return None; }
+    let root = sched::current_root_arc().filter(|r| r.len() > 1);
+    if n == cur && root.is_none() { return None; }
+    let host = at.host.as_deref()?;
+    // (Also below /proc: crun opens its procfd in the rootless user/mount
+    // namespace, then enters the container's own mount namespace and reads
+    // `self/cgroup` below it.)
+    let p = match vfs::mnt::name_in(n, m, host) {
+        Some(p) if n == cur && root.map_or(true, |r| vfs::alias::under(&p, &r)) => return None,
+        Some(p) => p,
+        None if n == cur => return None,
+        // The namespace is gone, or the mount in it.
+        None => return Some(hidden_below(host.to_vec(), rel, at)),
+    };
+    let rel = match rel.iter().position(|&b| b == 0) { Some(i) => &rel[..i], None => rel };
+    let mut out: Vec<u8> = Vec::new();
+    for c in p.split(|&b| b == b'/').chain(rel.split(|&b| b == b'/')) {
+        if c.is_empty() || c == b"." { continue; }
+        if c == b".." { while let Some(x) = out.pop() { if x == b'/' { break; } } continue; }
+        out.push(b'/'); out.extend_from_slice(c);
+    }
+    if out.is_empty() { out.push(b'/'); }
+    Some(Ok(Next::At(out, n, None)))
 }
 
 /// `host`/`rel` as a verbatim backing path. Lexical `..` may not climb above
 /// the descriptor's directory (EXDEV: that parent is outside the caller's
 /// tree), so a hidden fd never reaches beyond its own subtree.
-fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize> {
+/// (A task and a descriptor of namespace 0; else [`outside_below`].)
+fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
+    if sched::current_mntns() != 0 || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
     for comp in rel.split(|&b| b == b'/') {
         if comp.is_empty() || comp == b"." { continue; }
@@ -15411,26 +15571,21 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
     // cwd (and exe, fd/N/.., map_files, ns/<x>/..) land in that task's own
     // root/cwd, which only the namespace walk (backing_walk_*: ptrace gate, mount
     // namespace, chroot) can translate. Never hand them to the VFS as host paths.
-    if proc_magic_hop(&host) { return Err(-40); } // ELOOP
+    if vfs::proc_magic_hop(&host) { return Err(-40); } // ELOOP
     let mut kp = KPath::raw(&host);
-    let rec = vfs::fd_mnt(current_pid(), fd);
+    kp.set_via(at.via(sched::current_mntns(), None));
     // The fd keeps its vfsmount: enforce that mount's flags (live if the mount
-    // still exists, else as recorded at open). Unknown mount => read-only.
-    let fl = match rec {
-        Some((n, m)) if n == u16::MAX => vfs::alias::flags_by_id(m).or_else(|| vfs::fd_mnt_flags(current_pid(), fd)).unwrap_or(vfs::mnt::MNT_RDONLY),
-        Some((n, m)) => match vfs::mnt::flags_opt(n, m) {
-            Some(f) => f,
-            None => vfs::fd_mnt_flags(current_pid(), fd).unwrap_or(vfs::mnt::MNT_RDONLY),
-        },
-        None => 0, // opened outside any mount-ns tree (ns 0): no per-mount flags
-    };
-    if let Some((u16::MAX, m)) = rec { if vfs::alias::is_gen(m) { kp.mnt0 = Some((m, fl)); } }
-    if kp.mnt0.is_some() || fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
-        let pid = current_pid();
-        vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: rec.map_or(0, |x| x.1), hidden_flags: Some(fl), ns: None });
-        kp.ctx_pid = pid;
+    // still exists, else as recorded at open). Opened outside any mount-ns
+    // tree (ns 0): no per-mount flags. (`set_via` has done it for an alias or bind mount.)
+    if let Some(m) = at.mnt.filter(|m| m.0 != u16::MAX || !vfs::alias::is_gen(m.1)) {
+        let fl = vfs::mnt_rec_flags(m);
+        if fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
+            let pid = current_pid();
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: kp.via, out: None });
+            kp.ctx_pid = pid;
+        }
     }
-    Ok(kp)
+    Ok(Next::Is(kp))
 }
 
 /// `/proc/<own pid>/fd/N[/rest]` → (N, rest without its leading '/'), for
@@ -15612,50 +15767,106 @@ fn read_user_cstr_kpath(ptr: usize) -> Result<KPath, isize> {
 /// at the jail root, so without stripping it here the base would carry the
 /// prefix twice (a jailed openat(dirfd, "f") would look below
 /// "<root><root>/…" and spuriously ENOENT).
-fn fd_abs_path(fd: usize) -> Option<Vec<u8>> {
-    // Through the bind or other alias mount it was opened on, not by the source of that mount: the flags differ.
-    if let Some(p) = fd_name_in_mount(fd) {
-        return Some(match sched::current_root_arc() {
-            Some(r) if r.len() > 1 => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
-            _ => p,
-        });
-    }
-    let host = fd_host_path(fd)?;
-    // Name the fd through the mount it was opened on: bwrap's openat_in_root
-    // on /newroot after the rbind of /oldroot/ must not resolve via /oldroot.
-    let hint = match vfs::fd_mnt(current_pid(), fd) {
-        Some((n, m)) if n == sched::current_mntns() => m,
-        _ => 0,
-    };
-    Some(view_of(&host, hint, true))
-}
-
-/// The namespace path of `fd` in the alias or bind mount of namespace 0 it was opened through, below the caller's root.
-/// None: there is no such mount, or none any more, or the path is another file by now.
-fn fd_name_in_mount(fd: usize) -> Option<Vec<u8>> {
-    if sched::current_mntns() != 0 { return None; }
-    let (u16::MAX, id) = vfs::fd_mnt(current_pid(), fd)? else { return None };
-    vfs::alias::name_in(id, &fd_host_path(fd)?, sched::current_root_arc().as_deref())
-}
+fn fd_abs_path(fd: usize) -> Option<Vec<u8>> { FdPlace::of(fd).abs() }
 
 /// The host-absolute (backing) path `fd` was opened by; see [`fd_abs_path`].
-fn fd_host_path(fd: usize) -> Option<Vec<u8>> {
-    // Descriptors the VFS does not own at all (sockets, epoll) would be
-    // misinterpreted as VFS fd numbers — reject them up front.
-    if fd >= net_server::SOCK_FD_BASE { return None; }
-    let mut out: Vec<u8> = Vec::new();
-    if out.try_reserve_exact(HOST_PATH_MAX).is_err() { return None; }
-    out.resize(HOST_PATH_MAX, 0);
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH,
-                           &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, current_pid()));
-    if n <= 0 { return None; }
-    let n = n as usize;
-    // Only a real absolute path can serve as a resolution base; the synthetic
-    // names ("pipe:[7]", "eventfd", …) must not.
-    if n > HOST_PATH_MAX || out[0] != b'/' { return None; }
-    out.truncate(n);
-    Some(out)
+fn fd_host_path(fd: usize) -> Option<Vec<u8>> { FdPlace::of(fd).host }
+
+/// What a descriptor names, from one lookup: by the next one another thread may have given the number to another file.
+struct FdPlace {
+    /// The number; by now it may name another file.
+    fd: usize,
+    kind: Option<vfs::VnodeKind>,
+    /// The host-absolute (backing) path it was opened by.
+    host: Option<Vec<u8>>,
+    /// The mount it was opened through.
+    mnt: Option<vfs::MntRec>,
+}
+
+impl FdPlace {
+    fn of(fd: usize) -> FdPlace { FdPlace::held(fd).1 }
+
+    /// With the reference to the file, for a caller that has more to ask.
+    fn held(fd: usize) -> (vfs::FileRef, FdPlace) {
+        // Descriptors the VFS does not own at all (sockets, epoll) would be
+        // misinterpreted as VFS fd numbers — reject them up front.
+        if fd >= net_server::SOCK_FD_BASE { return (vfs::FileRef::none(), FdPlace { fd, kind: None, host: None, mnt: None }); }
+        let (file, mnt) = vfs::fd_ref_mnt(current_pid(), fd);
+        let host = FdPlace::host_of(fd, &file);
+        let kind = file.kind();
+        (file, FdPlace { fd, kind, host, mnt })
+    }
+
+    fn host_of(fd: usize, file: &vfs::FileRef) -> Option<Vec<u8>> {
+        // Only the console has a name without being in the table.
+        if file.is_none() && fd > 2 { return None; }
+        let mut out: Vec<u8> = Vec::new();
+        if out.try_reserve_exact(HOST_PATH_MAX).is_err() { return None; }
+        out.resize(HOST_PATH_MAX, 0);
+        let msg = make_vfs_msg(vfs::VFS_FD_PATH,
+                               &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
+        let n = vfs_reply_val(&vfs::handle_held(&msg, current_pid(), file));
+        if n <= 0 { return None; }
+        let n = n as usize;
+        // Only a real absolute path can serve as a resolution base; the synthetic
+        // names ("pipe:[7]", "eventfd", …) must not.
+        if n > HOST_PATH_MAX || out[0] != b'/' { return None; }
+        out.truncate(n);
+        if file.is_none() && out != b"/dev/console" { return None; }
+        Some(out)
+    }
+
+    /// The mount id that names the file in namespace `mns`; 0: none.
+    fn hint(&self, mns: sched::ns::NsId) -> u32 {
+        match self.mnt { Some((n, m, _)) if n == mns => m, _ => 0 }
+    }
+
+    /// The namespace path in the alias or bind mount of namespace 0 it was opened through, below the caller's root.
+    /// None: there is no such mount, or none any more, or the path is another file by now.
+    fn name_in_mount(&self) -> Option<Vec<u8>> {
+        if sched::current_mntns() != 0 { return None; }
+        let (u16::MAX, id, _) = self.mnt? else { return None };
+        vfs::alias::name_in(id, self.host.as_deref()?, sched::current_root_arc().as_deref())
+    }
+
+    /// See [`fd_abs_path`].
+    fn abs(&self) -> Option<Vec<u8>> {
+        // Through the bind or other alias mount it was opened on, not by the source of that mount: the flags differ.
+        if let Some(p) = self.name_in_mount() {
+            return Some(match sched::current_root_arc() {
+                Some(r) if r.len() > 1 => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
+                _ => p,
+            });
+        }
+        // Name the fd through the mount it was opened on: bwrap's openat_in_root
+        // on /newroot after the rbind of /oldroot/ must not resolve via /oldroot.
+        Some(view_of(self.host.as_deref()?, self.hint(sched::current_mntns()), true))
+    }
+
+    /// The mount to note on a path of this file (`KPath::set_via`) in namespace `mns`, unless the path leads through that
+    /// very mount (`shown`: the id of the one it does).
+    fn via(&self, mns: sched::ns::NsId, shown: Option<u32>) -> Option<vfs::MntRec> {
+        match self.mnt {
+            Some((n, m, _)) if n == mns && Some(m) == shown => None,
+            Some(m) => Some(m),
+            None => self.unrecorded(),
+        }
+    }
+
+    /// [`FdPlace::via`] for a path below the directory. `base`: the mount its name leads through, `end`: the one the path ends
+    /// on. In a mount further down that one's flags count, not the directory's; only what is outside the caller's namespace
+    /// stays outside.
+    /// `base` None: not known, the directory's flags count.
+    fn via_below(&self, mns: sched::ns::NsId, base: Option<u32>, end: u32) -> Option<vfs::MntRec> {
+        let m = self.via(mns, base)?;
+        if base.map_or(true, |b| b == end) { Some(m) } else { vfs::mnt_rec_left(m) }
+    }
+
+    /// The same when the VFS opens the file by its number and takes the mount from there: only what it does not know, that a
+    /// file without one was opened outside the caller's mount namespace.
+    fn unrecorded(&self) -> Option<vfs::MntRec> {
+        if self.mnt.is_none() && self.kind.is_some() && sched::current_mntns() != 0 { Some(MNT_GONE) } else { None }
+    }
 }
 
 /// Resolve an `*at()`-family path argument against its `dirfd`.
@@ -15707,10 +15918,10 @@ fn path_needs_walk(raw: &[u8]) -> (bool, bool) {
 /// Component-wise resolution of a path with a trailing slash or a `..` after a name: every name before a `..` or
 /// the final slash must exist and be a directory (or a symlink to one, followed); the result is the canonical
 /// namespace path, which `resolve_ns` then only has to vet. Cold: the plain path never gets here.
-fn path_walk(dirfd: usize, raw: &[u8], mode: PathMode, dir: bool) -> Result<Vec<u8>, isize> {
+fn path_walk(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], mode: PathMode, dir: bool) -> Result<Vec<u8>, isize> {
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
-    let res = resolve_scoped(dirfd, raw, 0, dir && mode == PathMode::Follow)?;
+    let res = resolve_scoped(dirfd, at, raw, 0, dir && mode == PathMode::Follow)?;
     if dir && mode != PathMode::Create {
         if let Ok((m, _)) = ns_lstat(&res) {
             // Followed to the end, a symlink still standing is a dangling one: ENOENT.
@@ -15725,7 +15936,9 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
     let raw = copy_user_path(path_ptr)?;
     if raw.is_empty() { return Err(-2); }
     let d = dirfd as u32 as i32 as isize as usize;
+    let mut dir: Option<FdPlace> = None;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
+        let at = &*dir.insert(FdPlace::of(d));
         // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
         // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
         // the filesystem's backing root, as for a /proc descriptor of another namespace.
@@ -15735,37 +15948,30 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
                 (vfs::fsctx::Phase::Mount, b"sysfs") => Some(&b"/sys"[..]),
                 _ => None,
             }).flatten();
-            if let Some(b) = base { return hidden_below(b.to_vec(), &raw, d); }
+            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), &raw, at)?); }
         }
-        // A directory fd opened through ANOTHER mount namespace's tree
-        // (open of /proc/<pid>/root of a sandboxed task: the portal then
-        // openat()s `.flatpak-info` below it): walk below it in that tree.
-        if let Some((n, _)) = vfs::fd_mnt(current_pid(), d) {
-            if n != u16::MAX && n != 0 && n != sched::current_mntns() {
-                // A /proc descriptor of another mount namespace (crun opens its
-                // procfd in the rootless user/mount namespace, then enters the
-                // container's own mount namespace and reads `self/cgroup` below
-                // it): it names no path in that tree (fd_ns_path maps /proc
-                // away), but keeps its procfs mount, so look below it by its
-                // backing path (fd_hidden_host's /proc rule) as for a detached one.
-                let in_proc = fd_host_path(d).map_or(false, |h| h == b"/proc" || h.starts_with(b"/proc/"));
-                if in_proc {
-                    if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
-                }
-                let p = fd_ns_path(n, d, b"").ok_or(-2isize)?;
-                let mut out: Vec<u8> = Vec::new();
-                for c in p.split(|&b| b == b'/').chain(raw.split(|&b| b == b'/')) {
-                    if c.is_empty() || c == b"." { continue; }
-                    if c == b".." { while let Some(x) = out.pop() { if x == b'/' { break; } } continue; }
-                    out.push(b'/'); out.extend_from_slice(c);
-                }
-                if out.is_empty() { out.push(b'/'); }
-                return KPath::from_ns_mnt(out, n);
-            }
-        }
-        if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
+        if let Some(n) = tree_below(&raw, at) { return KPath::from_next(n?); }
+        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, &raw, at)?); }
     }
-    KPath::from_ns(resolve_at_ns_ex(dirfd, &raw, mode)?)
+    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, &raw, mode, dir.as_ref())?)?;
+    if let Some(at) = &dir {
+        // The name of the directory may not lead through the mount it was opened through (namespace 0 names a bind mount's
+        // files by their source; the mount may be gone or of another namespace).
+        let mns = sched::current_mntns();
+        let shown = match at.mnt {
+            Some((n, m, _)) if mns == 0 => n != u16::MAX || kp.mnt().map_or(false, |k| k.1 == m),
+            Some((n, m, _)) => n == mns && vfs::mnt::flags_opt(n, m).is_some(),
+            None => mns == 0,
+        };
+        if !shown && at.host.as_deref().map_or(false, |h| vfs::alias::under(kp.bytes(), h)) {
+            let base = at.abs().and_then(|b| resolve_ns(&b).ok()).and_then(|b| {
+                if mns == 0 { Some(vfs::alias::mount_at(&b).map_or(0, |m| m.0)) } else { vfs::mnt::translate(mns, &b).map(|x| x.mnt_id) }
+            });
+            let m = at.via_below(mns, base, kp.mnt().map_or(0, |k| k.1));
+            kp.set_via(m);
+        }
+    }
+    Ok(kp)
 }
 
 /// The namespace path `raw` names relative to `dirfd` (see resolve_at_path).
@@ -15773,21 +15979,26 @@ fn resolve_at_ns(dirfd: usize, raw: &[u8]) -> Result<Vec<u8>, isize> {
     resolve_at_ns_ex(dirfd, raw, PathMode::Follow)
 }
 
-fn resolve_at_ns_ex(dirfd: usize, raw: &[u8], mode: PathMode) -> Result<Vec<u8>, isize> {
+fn resolve_at_ns_ex(dirfd: usize, raw: &[u8], mode: PathMode) -> Result<Vec<u8>, isize> { resolve_at_ns_in(dirfd, raw, mode, None) }
+
+/// `dir`: what `dirfd` names, when the caller has looked already.
+fn resolve_at_ns_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: Option<&FdPlace>) -> Result<Vec<u8>, isize> {
     // dirfd is an `int`: only the low 32 bits count (a caller passing an int
     // through a variadic syscall() leaves the upper half undefined).
     let dirfd = dirfd as u32 as i32 as isize as usize;
-    let (walk, dir) = path_needs_walk(raw);
-    if walk && (dirfd == AT_FDCWD || raw.first() == Some(&b'/') || fd_hidden_host(sched::current_mntns(), dirfd).is_none()) {
-        return resolve_ns(&path_walk(dirfd, raw, mode, dir)?);
-    }
+    let (walk, need_dir) = path_needs_walk(raw);
     // An absolute path ignores the dirfd entirely, per POSIX.
-    if dirfd == AT_FDCWD || raw.first() == Some(&b'/') { return resolve_ns(raw); }
+    if dirfd == AT_FDCWD || raw.first() == Some(&b'/') {
+        return if walk { resolve_ns(&path_walk(dirfd, None, raw, mode, need_dir)?) } else { resolve_ns(raw) };
+    }
+    let own;
+    let at = match dir { Some(a) => a, None => { own = FdPlace::of(dirfd); &own } };
     // A descriptor with no name in the caller's namespace must not have its
     // backing path reinterpreted as a namespace path (that can name another
     // file); callers that cannot walk it by backing path fail closed.
-    if fd_hidden_host(sched::current_mntns(), dirfd).is_some() { return Err(-2); }
-    let base = match fd_abs_path(dirfd) {
+    if fd_hidden_host(sched::current_mntns(), at).is_some() { return Err(-2); }
+    if walk { return resolve_ns(&path_walk(dirfd, Some(at), raw, mode, need_dir)?); }
+    let base = match at.abs() {
         Some(b) => b,
         None    => return resolve_ns(raw),
     };
@@ -17045,9 +17256,8 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     // which cannot name a socket node.
     if let Some((fd, below)) = proc_own_fd(name) {
         if below.is_empty() && fd < net_server::SOCK_FD_BASE {
-            if let Some(host) = fd_host_path(fd) {
-                if !host.ends_with(b" (deleted)") { return Ok(Some(KPath::raw(&host))); }
-            }
+            let at = FdPlace::of(fd);
+            if at.host.as_deref().map_or(false, |h| !h.ends_with(b" (deleted)")) { return Ok(Some(KPath::of_file(&at)?)); }
         }
     }
     // Mount-namespace tasks: links resolve in namespace space (bind names the
@@ -20617,16 +20827,22 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
         if flags & AT_EMPTY_PATH == 0 { return -2; }
         let d = dirfd as u32 as i32 as isize as usize;
         if d == AT_FDCWD { match resolve_ns(b".").and_then(KPath::from_ns) { Ok(k) => k.buf[..k.buf.len() - 1].to_vec(), Err(e) => return e } }
+        else if sched::current_mntns() != 0 { let at = FdPlace::of(d); if at.host.is_none() { return -9; } match fd_object(&at) { Ok(h) => h, Err(e) => return e } }
         else { match fd_host_path(d) { Some(h) => h, None => return -9 } }
     } else {
         let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
         let kp = if flags & AT_SYMLINK_FOLLOW != 0 { match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e } } else { kp };
+        let kp = match ns_follow_links_ex(kp, flags & AT_SYMLINK_FOLLOW != 0) { Ok(p) => p, Err(e) => return e };
         kp.buf[..kp.buf.len() - 1].to_vec()
     };
     let fid = flags & AT_HANDLE_FID != 0;
     // procfs, devpts, mqueue, fuse: no export operations -> EOPNOTSUPP unless
     // AT_HANDLE_FID (identity-only handle).
-    let id = match vfs::fh_ident_flags(&host, fid) { Some(i) => i, None => return -95 };
+    // Resolved above: a link that appears now is not followed.
+    let was = sched::set_strict_links(true);
+    let id = vfs::fh_ident_flags(&host, fid);
+    sched::set_strict_links(was);
+    let id = match id { Some(i) => i, None => return -95 };
     if cap < 12 { uw::<u32>(fh_ptr, 12); return -75; }
     vfs::fh_remember(id, &host);
     uw::<u32>(fh_ptr, 12);
@@ -20658,14 +20874,7 @@ fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize 
         Some(p) => {
             // As on Linux the file is opened on the mount that `mount_fd` names.
             let mut kp = KPath::raw(&p);
-            match cwd.and_then(|c| c.mount_flags()) {
-                Some((m, fl)) => {
-                    kp.ctx_pid = current_pid();
-                    vfs::mnt::callctx_set(kp.ctx_pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: m, hidden_flags: Some(fl), ns: None });
-                }
-                None if d != AT_FDCWD => kp = kp.on_mount_of(d),
-                None => {}
-            }
+            kp.set_via(if d == AT_FDCWD { cwd.and_then(|c| c.mnt()) } else { FdPlace::of(d).via(sched::current_mntns(), None) });
             vfs_open_resolved(kp.ptr(), open_flags_from_user(flags), 0)
         }
         None => -116,
