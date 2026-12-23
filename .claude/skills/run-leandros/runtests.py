@@ -768,6 +768,8 @@ SUITES = {
                 "/bin/epolltest churn 20 tfork",
                 # Nested-epoll lost-wakeup stress, panel shape (lane nestep).
                 "/bin/epolltest nest",
+                # A descriptor that becomes ready while it is added to an instance another thread is parked on.
+                "/bin/epolltest race",
                 # One open file used by several threads and processes at once: every
                 # byte, record and directory entry exactly once (lane fpos).
                 "mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",

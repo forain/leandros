@@ -39,6 +39,7 @@ mod stat;
 mod churn;
 mod nest;
 mod share;
+mod race;
 
 type c_int = i32;
 type c_long = i64;
@@ -231,6 +232,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             let tfork = argc >= 4 && *(*argv.add(3)) == b't';
             return churn::churn_main(secs, tfork);
         }
+        // `race`: a descriptor that becomes ready while it is added (see race.rs).
+        if !arg.is_null() && *arg == b'r' { return race::race_main(); }
         // `nest`: nested-epoll lost-wakeup stress (lane nestep, see nest.rs).
         if !arg.is_null() && *arg == b'n' { return nest::nest_main(); }
         // `cost` / `costbench` (lane epollcost, see cost.rs).
