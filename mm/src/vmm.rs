@@ -430,6 +430,8 @@ pub const MAP_DONTFORK: u32 = 1 << 31;
 /// and unpin. The hook must not take the address-space lock (lock order is
 /// address space, then the hypervisor's own lock).
 pub type RangeInvalidateFn = fn(as_id: usize, va: usize, len: usize);
+/// The hook allocates nothing for a range of up to this many pages: write-back tells it when memory is short.
+pub const HOOK_SMALL: usize = 64;
 static RANGE_INVALIDATE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_range_invalidate_hook(f: RangeInvalidateFn) {
@@ -2173,6 +2175,8 @@ impl AddressSpace {
             if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
             unsafe { unmap_page(page_table_root, page_va); }
             tlb_flush_range(page_table_root, page_va, 1);
+            // The frame changes: see `RangeInvalidateFn`.
+            notify_range_invalidate(page_table_root, page_va, PAGE_SIZE);
             if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
                 buddy_free(new_phys, 0);
                 return FaultPlan::Done(Fault::Oom);
@@ -3952,6 +3956,9 @@ impl AddressSpace {
             // for a written page, and the PTEs of a range that is being changed may still be the old, writable ones.
             let access = r.prot & PROT_ACCESS != 0;
             let (mut first, mut last) = (usize::MAX, 0usize);
+            // Neighbouring pages the range-invalidate hook is told about in one call: at most HOOK_SMALL, for which it needs
+            // no memory.
+            let mut run = (0usize, 0usize);
             for idx in 0..r.file_pages().min(r.lazy_pages.len()) {
                 if !r.is_written(idx) { continue; }
                 let phys = r.lazy_pages[idx];
@@ -3967,10 +3974,16 @@ impl AddressSpace {
                 } else {
                     unsafe { unmap_page(pt, va); }
                 }
+                if va != run.1 || va - run.0 >= HOOK_SMALL * PAGE_SIZE {
+                    notify_range_invalidate(pt, run.0, run.1 - run.0);
+                    run.0 = va;
+                }
+                run.1 = va + PAGE_SIZE;
                 first = first.min(va);
                 last = last.max(va);
                 n += 1;
             }
+            notify_range_invalidate(pt, run.0, run.1 - run.0);
             if first != usize::MAX {
                 if nf == flush.len() { for &(va, k) in &flush { tlb_flush_range(pt, va, k); } nf = 0; }
                 flush[nf] = (first, (last - first) / PAGE_SIZE + 1);

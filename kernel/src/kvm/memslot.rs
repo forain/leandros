@@ -185,8 +185,12 @@ unsafe fn pin_map_cb(ctx: *mut u8, pa: usize) -> u8 {
 /// ranges backed by host `[va, va+len)` of every VM bound to that address space.
 pub(super) fn invalidate(as_id: usize, va: usize, len: usize) {
     if NVMS.load(Ordering::Acquire) == 0 { return; }
-    let vms: Vec<Arc<Vm>> = VMS.lock().iter().filter_map(|w| w.upgrade()).filter(|v| v.as_root == as_id).collect();
-    for vm in vms {
+    // No allocation for the usual few VMs of a process: write-back calls this when memory is short.
+    let (mut few, mut more): ([Option<Arc<Vm>>; 4], Vec<Arc<Vm>>) = ([const { None }; 4], Vec::new());
+    for v in VMS.lock().iter().filter_map(|w| w.upgrade()).filter(|v| v.as_root == as_id) {
+        match few.iter_mut().find(|f| f.is_none()) { Some(f) => *f = Some(v), None => more.push(v) }
+    }
+    for vm in few.into_iter().flatten().chain(more) {
         let mut out = [(0u64, 0u64); KVM_NR_MEMSLOTS as usize];
         let n = vm.slots.lock().ranges_for_hva(va as u64, len as u64, &mut out);
         for &(ipa, l) in &out[..n] { vm.unmap_ipa(ipa, l); }

@@ -4075,6 +4075,44 @@ fn kvmmem_hook(as_id: usize, _va: usize, len: usize) {
     }
 }
 
+/// Write-back makes a page read-only again: the hook hears of that page and of no other.
+fn t_kvmmem_writeback(t: &mut T, a: &mut mm::vmm::AddressSpace, told: impl Fn() -> (usize, usize)) {
+    use mm::pagecache as pc;
+    use mm::paging::PageFlags;
+    use mm::vmm::{Fault, FaultPlan};
+    const P: usize = 4096;
+    let port = ipc::port::create(0).unwrap_or(0);
+    if port == 0 { t.check(false, "a port"); return; }
+    let sb = fscore::SbId(0x7f_fff1);
+    fscore::fast::attach(port, sb, &MKFS);
+    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 6) else { t.check(false, "register the file"); return };
+    let key = fscore::fast::key_of(sb, 6).unwrap_or(0);
+    pc::set_size(key, 3 * P as u64);
+    let filled = (0..3).all(|pg| match (pc::begin_fill(key, pg, 1), mm::buddy::alloc(0)) {
+        (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, pg, &[f], P) == 1,
+        _ => false,
+    });
+    let base = 0x7000_0000usize;
+    let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+    t.check(filled && a.map_shared_file(base, 3 * P, flags, cap, 0), "shared mapping of a file");
+    let stored = [base, base + 2 * P].iter().all(|&va| match a.plan_user_page_fault(va, true) {
+        FaultPlan::Mkwrite(p) => a.finish_mkwrite(va, &p) == Fault::Handled,
+        _ => false,
+    });
+    t.check(stored && pc::dirty_in(key, key) == 2, "two of its pages written");
+    let (c, b) = told();
+    t.check(a.wrprotect_cached(key, &[1]) == 0 && told() == (c, b), "write-back of a page never written: no call");
+    t.check(a.wrprotect_cached(key, &[0, 1, 2]) == 2 && told() == (c + 2, b + 2 * P), "write-back calls the hook for the pages it protects");
+    let mut v = Vec::new();
+    pc::take_dirty(key, key, true, 16, &mut v);
+    for d in &v { pc::writeback_done(d, true); }
+    a.unmap_range(base, 3 * P);
+    crate::syscall::mmap_file_ref(cap, false);
+    pc::drop_file(key);
+    fscore::fast::detach(port);
+    ipc::port::close(port);
+}
+
 fn t_kvmmem() -> T {
     use mm::vmm::AddressSpace;
     use mm::paging::PageFlags;
@@ -4177,6 +4215,24 @@ fn t_kvmmem() -> T {
     t.check(!df(&as_, base) && df(&as_, base + 4096) && df(&as_, base + 2 * 4096) && !df(&as_, base + 3 * 4096), "only the middle range is DONTFORK");
     t.check(as_.set_dontfork(base + 4096, 2 * 4096, false) == 0 && !df(&as_, base + 4096), "DOFORK clears it");
     t.check(as_.set_dontfork(base, 16 * 4096, true) == -12 && df(&as_, base), "DONTFORK over a partly unmapped range: ENOMEM, mapped part still applied");
+
+    // one page changes: a store takes a private copy of a page shared since a fork
+    let told = || (KVMMEM_CALLS.load(Ordering::Relaxed), KVMMEM_BYTES.load(Ordering::Relaxed));
+    let cb = 0x6000_0000usize;
+    let child_root = unsafe { arch_alloc_page_table_root() };
+    t.check(child_root != 0 && as_.map_lazy(cb, 2 * 4096, flags, false) && as_.prefault_range(cb, 2 * 4096).is_none(), "two pages to share");
+    if child_root != 0 {
+        let child = mm::cow::clone_as(&mut as_, child_root);
+        let old = as_.pin_user_page(cb, false).unwrap_or(0);
+        t.check(child.is_some() && old != 0 && mm::pageref::sharers(old) == 2, "read pin of a page shared with a child");
+        let (c, b) = told();
+        let done = as_.prefault_range(cb, 8).is_none();
+        t.check(done && as_.virt_to_phys(cb).map_or(false, |p| p & !4095 != old), "the store gets a frame of its own");
+        t.check(told() == (c + 1, b + 4096), "the new frame of a copied page calls the hook");
+        if old != 0 { mm::vmm::unpin_user_page(old); }
+        drop(child);
+    }
+    t_kvmmem_writeback(&mut t, &mut as_, told);
 
     KVMMEM_AS.store(0, Ordering::Relaxed);
     drop(as_);
