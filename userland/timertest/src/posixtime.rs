@@ -190,6 +190,32 @@ pub unsafe fn test_timerfd_alarm_settime() -> bool {
     report(name, ok)
 }
 
+struct ThreadTimer { tfd: c_int, ok: bool }
+extern "C" fn set_and_ask_old(arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let t = &mut *(arg as *mut ThreadTimer);
+        let its = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(20_000_000) };
+        let mut old = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(0) };
+        let set = tfd_settime(t.tfd, 0, &its, &mut old) == 0;
+        let left = ts_to_ns(&old.it_value);
+        t.ok = set && left > 0 && left <= 60_000_000_000 && tfd_readable(t.tfd, 2000);
+    }
+    core::ptr::null_mut()
+}
+/// A thread that is not the first of its process sets a timerfd and asks for the old value, as the event loops of Rust programs do
+/// (polling, async-io): it was EBADF, and they asked again for ever.
+pub unsafe fn test_timerfd_settime_thread() -> bool {
+    let name = b"timerfd_settime_thread\0";
+    let mut t = ThreadTimer { tfd: syscall(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as c_long, TFD_NONBLOCK) as c_int, ok: false };
+    if t.tfd < 0 { return report(name, false); }
+    let mut th: pthread_t = core::ptr::null_mut();
+    let ran = tfd_arm(t.tfd, 0, 60_000_000_000)
+        && pthread_create(&mut th, core::ptr::null(), set_and_ask_old, &mut t as *mut ThreadTimer as *mut c_void) == 0
+        && pthread_join(th, core::ptr::null_mut()) == 0;
+    close(t.tfd);
+    report(name, ran && t.ok)
+}
+
 // ── TIMER_ABSTIME ──────────────────────────────────────────────────────────
 //
 // timer_settime ignored the flag, so an absolute instant was armed as a
