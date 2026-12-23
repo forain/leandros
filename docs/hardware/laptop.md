@@ -116,7 +116,7 @@ The radio, its rate control and its Block Ack handling are described in [drivers
   `psmouse` runs Linux's `trackpoint_detect` (the stick answers `0xFC` to `0xE1`, so it is not a TrackPoint-protocol device) and the nodes appear in the dynamic `/sys/class/input` that libinput reads.
   The keyboard backlight is changed by the firmware itself on its Fn key and is not forwarded; there is no OS-side backlight driver because the DSDT has no named method for it.
 - **Video and WebGL.** Firefox runs WebRender on iris, WebGL on the GPU and decodes H.264 through the iHD VA-API driver (the RDD process uses no CPU ticks, against hundreds without VA-API).
-  `scripts/laptop-ffcheck.sh` is the check.
+  `scripts/laptop-ffcheck.sh` is the check; its last line and exit status say pass or fail.
 - **Time.** The TSC rate comes from CPUID `0x15`/`0x16` and the PIT measurement agrees to about 0.01 %.
 - **Storage.** The f2fs `lxchain` fsync format (`f2fs.lxchain`, default on, `=0` off) costs about 5 % more per fsync on the internal NVMe and is 2.5 times faster on a Linux-formatted volume on the USB stick.
 - **Installer.** The GUI installer window opens maximised on the laptop (the request is re-sent once the toplevel exists).

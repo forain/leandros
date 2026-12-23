@@ -140,4 +140,7 @@ panic/WDOG/oops, no netwatch reboot within its window) and `promote` in that
 same hold; on any failure nothing is promoted and it exits 1. Do not split
 deploy and promote into two lock holds.
 
+When the build also changes the root file system, add `--sync-root`: it runs `dev-sync` after the trial
+passed its checks and before the promote, so the good kernel never runs on a root that is still behind.
+
 `--trial-only` (`device-update.sh laptop <tag> --trial-only [--append ARGS] [--persist ARGS]`): same single lock hold and all checks, but NEVER promotes; prints `TRIAL OK (not promoted): ...` and leaves the good entry untouched (the trial boots once). Lanes use it to test on the device without promoting. `--append` adds trial-only cmdline args; `--persist` args survive a later `remote.py promote`.

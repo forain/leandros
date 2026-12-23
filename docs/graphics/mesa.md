@@ -93,6 +93,7 @@ The `drm_version` string-length convention elsewhere in the tree counts the trai
 
 ## Limitations and open work
 
+- Mesa is built and published by the package repository, so an image build needs the pinned packages (network or a mirror).
 - v3d: the kernel backend is real on the Pi (see [drm-kms.md](drm-kms.md#the-v3d-backend) and [pi-kms.md](pi-kms.md)) and COSMIC renders on it on a real monitor, at 4K@30 too. wgpu's GLES backend cannot run on v3d (no vertex-stage storage buffers), so `gpu-env` runs libcosmic clients on `v3dv` Vulkan there.
 - NVK ships but is only meaningful with the NVIDIA kernel bring-up (see [PC hardware](../hardware/pc.md)).
 

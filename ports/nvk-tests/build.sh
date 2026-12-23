@@ -1,6 +1,6 @@
 #!/bin/sh
 # build.sh <x86_64|aarch64|all> — build /usr/bin/nvktest, nvkmstest (the
-# KMS test) and nvgltest (GLES on GBM/EGL, when the GPU Mesa stage exists)
+# KMS test) and nvgltest (GLES on GBM/EGL, when the sysroot has Mesa)
 # in an Alpine 3.24
 # container of the target architecture (venus-lane vkrender idiom: native cc,
 # -fno-stack-protector, a local __stack_chk_guard, -ldl, then patchelf the musl
@@ -54,12 +54,18 @@ if [ "${1:-}" = "--in-container" ]; then
       ls -la /out/stage-$ARCH/usr/bin/$b
       file /out/stage-$ARCH/usr/bin/$b
     done
-    # nvgltest: GLES through GBM/EGL, linked against the GPU Mesa stage the
-    # image ships (mounted at /stage). Its libraries already name libc.so, so
-    # their own dependencies need not resolve here (--allow-shlib-undefined).
-    if [ -f /stage/usr/include/EGL/egl.h ] && [ -f /stage/usr/lib/libEGL.so.1 ]; then
+    # nvgltest: GLES through GBM/EGL, linked against the mesa-leandros
+    # packages the image ships (the cross sysroot, mounted at /stage). Only
+    # Mesa's headers and libraries are taken from there: the sysroot's libc
+    # must not shadow the container's. The libraries' own dependencies need
+    # not resolve here (--allow-shlib-undefined).
+    if [ -f /stage/usr/include/EGL/egl.h ] && [ -f /stage/usr/include/gbm.h ] \
+       && [ -f /stage/usr/lib/libEGL.so.1 ]; then
+      GL=/tmp/mesa-dev; mkdir -p $GL/include $GL/lib
+      for h in EGL GLES2 GLES3 KHR gbm.h; do cp -R /stage/usr/include/$h $GL/include/; done
+      cp -P /stage/usr/lib/libEGL.so* /stage/usr/lib/libGLESv2.so* /stage/usr/lib/libgbm.so* $GL/lib/
       cc -O2 /src/nvgltest.c -o /out/stage-$ARCH/usr/bin/nvgltest \
-        -I/stage/usr/include -L/stage/usr/lib \
+        -I$GL/include -L$GL/lib \
         -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
         -static-libgcc /tmp/ssp_guard.o -Wl,--allow-shlib-undefined \
@@ -70,7 +76,7 @@ if [ "${1:-}" = "--in-container" ]; then
       patchelf --print-needed /out/stage-$ARCH/usr/bin/nvgltest
       ls -la /out/stage-$ARCH/usr/bin/nvgltest
     else
-      echo "no GPU Mesa stage mounted at /stage: nvgltest NOT built"
+      echo "no Mesa in the sysroot (/stage): nvgltest NOT built"
       rm -f /out/stage-$ARCH/usr/bin/nvgltest
     fi
   )
@@ -102,11 +108,12 @@ build_one() {
   _arch=$1
   case "$_arch" in aarch64|x86_64) ;; *) echo "unknown arch $_arch"; return 2 ;; esac
   _log="$OUT/build-$_arch.log"
-  # The GPU Mesa stage (ports/mesa/build-gpu-stack.sh) for nvgltest's EGL /
-  # GLES / gbm headers and libraries; without it only nvktest is built.
-  _stage="${LEANDROS_GPU_STAGE:-$ART/m3-gl-stack}/gpu-stage-$_arch"
+  # The sysroot of this tree's package locks (mesa-leandros-dev and its runtime
+  # packages are among them) for nvgltest's EGL / GLES / gbm headers and
+  # libraries; without Mesa in it only nvktest and nvkmstest are built.
+  _stage="$(sh "$HERE/../../scripts/toolchain/dyn/sysroot.sh" "$_arch")/sysroot-$_arch" || return 1
   _stagemnt=""
-  if [ -d "$_stage/usr/lib" ]; then _stagemnt="-v $_stage:/stage:ro"; else echo "no GPU stage at $_stage: nvgltest will not be built"; fi
+  if [ -f "$_stage/usr/lib/libEGL.so.1" ]; then _stagemnt="-v $_stage:/stage:ro"; else echo "no Mesa in $_stage: nvgltest will not be built"; fi
   echo "building nvktest + nvgltest for $_arch with $ALPINE_TOOL (log: $_log)"
   _pkgs=$(mktemp -d "$OUT/.pkgs-$_arch.XXXXXX")
   leandros_port_pkgs "$HERE/../.." nvk-tests "$_arch" "$_arch" "$_pkgs" || { rm -rf "$_pkgs"; return 1; }
