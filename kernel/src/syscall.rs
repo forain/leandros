@@ -20864,6 +20864,9 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
         CLOCK_MONOTONIC | CLOCK_BOOTTIME => CLOCK_MONOTONIC,
         _ => return -22, // EINVAL
     };
+    const TFD_NONBLOCK: u32 = 0x800;
+    const TFD_CLOEXEC: u32 = 0x80000;
+    if flags as u32 & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 { return -22; }
     let pid = current_pid();
     // flags carries TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). It MUST
     // be recorded on the fd: the `polling` crate (calloop's poller) creates its

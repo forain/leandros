@@ -4837,7 +4837,27 @@ impl TimerFdEntry {
                abs_realtime: false, might_cancel: false, canceled: false, cancels: 0 }
     }
     const fn is_free(&self) -> bool { !self.armed && self.deadline_ns == 0 && self.expirations == 0 && !self.canceled }
+
+    /// Count what has expired by `now` and move the deadline to the next
+    /// expiry after it; a one-shot is disarmed. True if anything expired.
+    fn catch_up(&mut self, now: u64) -> bool {
+        if !self.armed || now < self.deadline_ns { return false; }
+        if self.interval_ns == 0 {
+            self.expirations = self.expirations.saturating_add(1);
+            self.armed = false;
+            return true;
+        }
+        let n = (now - self.deadline_ns) / self.interval_ns + 1;
+        self.expirations = self.expirations.saturating_add(n);
+        // The end of time, as in settime: no wrap into the past.
+        self.deadline_ns = self.deadline_ns.saturating_add(n.saturating_mul(self.interval_ns)).min(TIMERFD_NEVER);
+        true
+    }
 }
+
+/// The last instant a timer can have (Linux's KTIME_MAX): 292 years. A later
+/// one is taken as this, and the value fits an i64.
+const TIMERFD_NEVER: u64 = i64::MAX as u64;
 
 static TIMERFD_POOL: Mutex<alloc::vec::Vec<TimerFdEntry>> = Mutex::new(alloc::vec::Vec::new());
 /// Per-slot fd refcount for timerfds — same dup-aliasing hazard as EVENTFD_REFS.
@@ -4869,16 +4889,7 @@ fn timerfd_poll_expirations(slot: usize) -> u64 {
     let now = sched::monotonic_ns();
     let mut pool = TIMERFD_POOL.lock();
     let e = &mut pool[slot];
-    if e.armed && now >= e.deadline_ns {
-        let elapsed = now - e.deadline_ns;
-        let extra = if e.interval_ns > 0 { elapsed / e.interval_ns + 1 } else { 1 };
-        e.expirations += extra;
-        if e.interval_ns > 0 {
-            e.deadline_ns += extra * e.interval_ns;
-        } else {
-            e.armed = false;
-        }
-    }
+    e.catch_up(now);
     e.expirations
 }
 
@@ -16455,6 +16466,7 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
 /// every settime clears a pending cancellation.
 fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, flags: u32) -> Message {
     let absolute = flags & TFD_TIMER_ABSTIME != 0;
+    let (value_ns, interval_ns) = (value_ns.min(TIMERFD_NEVER), interval_ns.min(TIMERFD_NEVER));
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
@@ -16480,7 +16492,7 @@ fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, 
         // `.max(1)`: deadline_ns == 0 is the free-slot sentinel (`is_free`),
         // and an already-due deadline would otherwise make a live fd's slot
         // look reclaimable once its expiry has been read.
-        e.deadline_ns = deadline.max(1);
+        e.deadline_ns = deadline.clamp(1, TIMERFD_NEVER);
         e.interval_ns = interval_ns;
         e.expirations = 0;
     }
@@ -16544,16 +16556,7 @@ pub fn fold_expired_timerfds_keyed(now: u64, keys: &mut sched::WakeKeys) -> u64 
     let mut pool = match TIMERFD_POOL.try_lock() { Some(p) => p, None => return 0 };
     let mut tags = 0u64;
     for (slot, e) in pool.iter_mut().enumerate() {
-        if e.armed && now >= e.deadline_ns {
-            let elapsed = now - e.deadline_ns;
-            if e.interval_ns > 0 {
-                let extra = elapsed / e.interval_ns + 1;
-                e.expirations += extra;
-                e.deadline_ns += extra * e.interval_ns; // stays armed, next future instant
-            } else {
-                e.expirations += 1;
-                e.armed = false; // one-shot: retire (expiry preserved in `expirations`)
-            }
+        if e.catch_up(now) {
             tags |= sched::poll_tag(sched::poll_class::TIMERFD, slot as u32);
             keys.push(timerfd_key(slot));
         }
