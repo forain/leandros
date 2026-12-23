@@ -2904,6 +2904,97 @@ unsafe fn t_text_logout_graphics(tty0: c_int) -> bool {
         && after == (KD_TEXT as c_int, K_UNICODE as c_int) && b == [1, EACCES as u8])
 }
 
+/// `vttest early`, for a boot in which no graphical session with a login id has
+/// begun yet (no greeter, nothing else of this suite first): a process without
+/// a login id opens the keyboard by the node's mode, one with an id is gated,
+/// and neither its login nor a text logout takes the device from the first.
+/// The first graphical session with an id ends that.
+unsafe fn cmd_early(tty0: c_int) -> i32 {
+    let (reader, mut up) = (Reader::new(), [-1 as c_int; 2]);
+    pipe(up.as_mut_ptr());
+    // Its own process, so that the caller's login id stays.
+    let ask = |what: u8| -> c_int {
+        let c = fork();
+        if c == 0 {
+            if !no_login() { exit(200); }
+            exit(if what == 0 { reader.try_start(1000) } else { open_as_user(0, what == 2) });
+        }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        st >> 8
+    };
+    // The text login is on the VT the reader's device belongs to.
+    switch_to(tty0, 3);
+    let before = [ask(0), ask(1), ask(2)];
+    let c = fork();
+    if c == 0 {
+        setsid();
+        let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+        exit((t3 < 0 || ioctl(t3, 0x540E, 1usize as *mut c_void) != 0 || !new_login()) as c_int);
+    }
+    let mut text: c_int = -1;
+    waitpid(c, &mut text, 0);
+    sleep_ms(200); // the hangup may finish after the wait
+    let between = ask(1);
+    let worker = fork();
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        let ok = t4 >= 0 && new_login() && set_mode(t4, KD_GRAPHICS) == 0;
+        write(up[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+        loop { sleep_ms(1000); }
+    }
+    let mut b = 0u8;
+    let began = poll_in(up[0], 5000) && read(up[0], &mut b as *mut u8 as *mut c_void, 1) == 1 && b == b'y';
+    let after = [reader.verdict(), ask(1)];
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    out(b"  before (reader, no id, id):");
+    for v in before { out(b" "); out_int(v); }
+    out(b" text login="); out_int(text); out(b" then="); out_int(between);
+    out(b" session="); out_int(began as c_int); out(b" revoked="); out_int(after[0]); out(b" again="); out_int(after[1]); out(b"\n");
+    let ok = report(b"evdev_before_logins", before == [0, 0, EACCES] && text == 0 && between == 0
+        && began && after == [1, EACCES]);
+    out(b"vttest: "); out_num(ok as usize); out(b"/1\n");
+    !ok as i32
+}
+
+/// Leave the caller's login session (`4294967295` is none; root only).
+unsafe fn no_login() -> bool {
+    let fd = open(b"/proc/self/loginuid\0".as_ptr(), O_RDWR);
+    let ok = fd >= 0 && write(fd, b"4294967295".as_ptr() as *const c_void, 10) == 10;
+    close(fd);
+    ok
+}
+
+/// `vttest kbdhold <file>`: open the keyboard and write to `file`, twice a
+/// second, a count and whether it is revoked and what a second open gets.
+unsafe fn cmd_kbdhold(path: *const u8) -> i32 {
+    let k = kbd();
+    let first = if k < 0 { errno() } else { 0 };
+    let f = open(path, O_RDWR | 0o100 | 0o1000, 0o644 as c_int); // O_CREAT | O_TRUNC
+    if f < 0 { return 1; }
+    let mut n = 0;
+    loop {
+        n += 1;
+        let again = kbd();
+        let e = if again < 0 { errno() } else { close(again); 0 };
+        for (name, v) in [(&b"n="[..], n), (b" first=", first), (b" revoked=", if k < 0 { -1 } else { revoked(k) }), (b" again=", e)] {
+            write(f, name.as_ptr() as *const c_void, name.len());
+            write_int(f, v);
+        }
+        write(f, b"\n".as_ptr() as *const c_void, 1);
+        sleep_ms(500);
+    }
+}
+
+unsafe fn write_int(fd: c_int, v: c_int) {
+    let (mut t, mut i, mut u) = ([0u8; 11], 11, v.unsigned_abs());
+    loop { i -= 1; t[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+    if v < 0 { i -= 1; t[i] = b'-'; }
+    write(fd, t[i..].as_ptr() as *const c_void, t.len() - i);
+}
+
 /// A gamepad through /dev/uinput: `(uinput fd, N of its /dev/input/eventN)`.
 /// `letter`: with a letter key as well, which makes it a keyboard.
 unsafe fn make_pad(letter: bool) -> Option<(c_int, u8)> {
@@ -3149,6 +3240,13 @@ unsafe fn t_background_grab() -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
+    // Before tty0, which a user may not open.
+    if argc > 2 && arg_eq(argv, 1, b"kbdhold") { return cmd_kbdhold(*argv.add(2)); }
+    if argc > 1 && arg_eq(argv, 1, b"kbd") {
+        let e = if kbd() < 0 { errno() } else { 0 };
+        out(b"vttest kbd: "); out_int(e); out(b"\n");
+        return 0;
+    }
     // O_RDWR, not O_RDONLY: the notification read and the console write both
     // go through this fd in the sub-commands.
     let tty0 = open(b"/dev/tty0\0".as_ptr(), O_RDWR);
@@ -3175,6 +3273,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             if switch_to(tty0, arg_num(argv, 2)) { 0 } else { out(b"vttest chvt: switch failed\n"); 1 }
         } else if arg_eq(argv, 1, b"consolehold") && argc > 2 {
             cmd_consolehold(*argv.add(2))
+        } else if arg_eq(argv, 1, b"early") {
+            cmd_early(tty0)
         } else if arg_eq(argv, 1, b"kbdrep") {
             // kbdrate: set delay/period (ms), print what is in force.
             let mut r = kbd_repeat { delay: if argc > 2 { arg_num(argv, 2) as c_int } else { 0 },
@@ -3185,7 +3285,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             if rc == 0 { 0 } else { 1 }
         } else {
             out(b"usage: vttest [hold <vt> <ms> | kbmode raw|xlate | gfx <ms> \
-                  | trap <ms> | state | kbdrep <delay> <period>]\n");
+                  | trap <ms> | state | early | kbd | kbdhold <file> | kbdrep <delay> <period>]\n");
             2
         };
         close(tty0);

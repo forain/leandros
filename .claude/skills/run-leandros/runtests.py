@@ -113,6 +113,7 @@ Options:
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
                              straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs; implies --virgl: greetd needs a GL renderer)
+                             oldgreetd host:oldgreetdtest.py (a session of a greetd that writes no login id keeps its keyboard when somebody logs in over ssh; needs a boot without a greeter)
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
                              udp      /bin/udptest alone
@@ -669,7 +670,8 @@ SUITES = {
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
     # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
-    "vt": ["/bin/vttest", "/bin/ptytest", "host:ttyhanguptest.py"],
+    # Before vttest, whose graphical sessions end the state the first two are about.
+    "vt": ["host:oldgreetdtest.py", "/bin/vttest early", "/bin/vttest", "/bin/ptytest", "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
     "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
     "membarrier": ["/bin/membartest"],  # membarrier(2): query, registration, store-buffer test
@@ -1388,6 +1390,7 @@ SUITES = {
     "sshstream10": [SSHP + "sshdcfg2 --sections stream"] * 10,
     "sshwhole": ["host:sshsmoke.py"],  # the unsplit run (all phases, one boot)
     "straysweep": ["host:straysweeptest.py"],
+    "oldgreetd": ["host:oldgreetdtest.py"],
     "sshfull": ["host:sshsmoke.py --full"],
 }
 

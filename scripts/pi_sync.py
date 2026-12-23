@@ -64,6 +64,12 @@ def guarded(path):
             or path.startswith("/lib/security/"))
 
 
+def with_greetd(path):
+    """login and sshd write login ids, and a kernel may expect them from greetd then as well: they
+    are swapped together with it or not at all."""
+    return os.path.basename(path) in ("login", "sshd") and os.path.basename(os.path.dirname(path)) in ("bin", "sbin")
+
+
 def shadow_gate(t, R):
     """Run shadowfix on the target, then `shadowfix --check`; (ok, message).
     An old shadowfix without --check ignores the flag and prints nothing, so the
@@ -600,9 +606,10 @@ def main(t, R, a):
             if not lines:
                 print("up to date: 0 bytes uploaded")
             return 0
-        held = {k: [x for x in v if guarded(x[0])] for k, v in acts.items() if k != "mkdir"}
+        waits = lambda p: guarded(p) or with_greetd(p)
+        held = {k: [x for x in v if waits(x[0])] for k, v in acts.items() if k != "mkdir"}
         held["mkdir"] = []
-        rest = {k: ([x for x in v if not guarded(x[0])] if k != "mkdir" else v) for k, v in acts.items()}
+        rest = {k: ([x for x in v if not waits(x[0])] if k != "mkdir" else v) for k, v in acts.items()}
         fails = apply(t, R, rest)
         if any(held.values()):
             n = sum(len(v) for v in held.values())
@@ -612,7 +619,7 @@ def main(t, R, a):
                 R.rrun(t, f"mkdir -p {RTMP}", what="mkdir")
                 fails += apply(t, R, held)
             else:
-                fails.append(f"REFUSED: {n} PAM-dependent path(s) (sudo/su/greetd/libpam/pam.d/...) NOT swapped: "
+                fails.append(f"REFUSED: {n} PAM-dependent path(s) (sudo/su/greetd/libpam/pam.d/..., and login/sshd, which go with greetd) NOT swapped: "
                              + (msg if not ok else "earlier changes failed") )
         for f in fails[:20]:
             print("  " + f)

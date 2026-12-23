@@ -127,6 +127,7 @@ extern "C" {
     /// revoke the input devices opened on it that are not to stay. `owner` is
     /// the graphical one's process, 0 when it is dead. Task context, no lock held.
     fn evdev_vt_session(n: u32, owner: u32, what: u32);
+    fn evdev_logins_kept();
     /// Draw `len` bytes of a text session's output through the framebuffer
     /// console's own VT emulator and flush once. A no-op while the console is
     /// gated off. Task context only.
@@ -1760,7 +1761,7 @@ pub(crate) fn text_session_ended(n: u32, login: Option<u32>) {
     let ended = |l: Option<u32>| l.is_some() && l == login;
     // Its right to the VT was the terminal, which it has no more.
     let lost = |p: u32| !sched::caps::host_capable_of(p, sched::caps::CAP_SYS_TTY_CONFIG)
-        && sched::sid_of(p).try_into().map_or(true, |sid| text_vt_of(sid) != n);
+        && sched::cred::sid_of(p).try_into().map_or(true, |sid| text_vt_of(sid) != n);
     let session_ends = session != 0 && (ended(session_login) || lost(session));
     let session_stays = session != 0 && !session_ends;
     let goes = |p: u32| p != 0 && ((p == session && session_ends)
@@ -1771,6 +1772,13 @@ pub(crate) fn text_session_ended(n: u32, login: Option<u32>) {
     if gone != [0; 3] { let_go(|p| gone.contains(&p), 1 << i, true); }
     unsafe { evdev_vt_session(n, 0, TEXT_ENDS) }
 }
+
+static LOGINS_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Do this system's graphical sessions have login ids (`sched::audit`): has
+/// one with an id begun since boot? Not with a greetd that knows none, whatever
+/// login and sshd do.
+pub fn logins_kept() -> bool { LOGINS_KEPT.load(Ordering::SeqCst) }
 
 /// The login session (`sched::audit`) VT `idx` belongs to: the graphical one's,
 /// else that of the text login whose terminal it is; and whether it is graphical.
@@ -2137,6 +2145,7 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
             }
             drop(guard);
             if starts { evdev_vt_session(idx as u32 + 1, me, GRAPHICAL_STARTS); }
+            if login.is_some() && !LOGINS_KEPT.swap(true, Ordering::SeqCst) { evdev_logins_kept(); }
             0
         }
 

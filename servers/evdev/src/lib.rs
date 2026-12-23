@@ -266,7 +266,7 @@ struct EvClient {
     user: Option<u32>,
     /// It has one of the [`LEADER_CLIENTS`] places.
     leader: bool,
-    /// Opened before any login id was written (`sched::audit::kept`).
+    /// Opened by the node's mode alone, see [`open_node`].
     early: bool,
     /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
     /// means CLOCK_MONOTONIC. Events are stamped monotonic at push time and
@@ -1536,9 +1536,11 @@ const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, u
 /// the login session of any VT. A login without a VT, as over ssh, and a
 /// service have neither: EACCES.
 ///
-/// Until the first login id is written, the node's mode decides alone: the
-/// kernel may have been put on a system whose greetd and login know none.
-/// What is opened that way ends with it, see [`evdev_logins_kept`].
+/// For a process without a login id the node's mode decides alone until a
+/// graphical session with one begins (`tty_server::vt::logins_kept`): the
+/// kernel may have been put on a system whose greetd knows none, and then the
+/// compositor has none. What is opened that way ends with it, see
+/// [`evdev_logins_kept`].
 ///
 /// The queue belongs to that session's VT, or for a privileged opener to its
 /// graphical session's, else to the VT on screen.
@@ -1553,14 +1555,7 @@ fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
             let g = tty_server::vt::graphical_vt_of(pid);
             Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32,
                      system: g.is_none(), graphical: g.is_some(), user: None, early: false, leads: None }
-        } else if !sched::audit::kept() {
-            report_no_logins();
-            let g = tty_server::vt::graphical_vt_of(pid);
-            Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32, system: false,
-                     graphical: g.is_some(), user: Some(sched::euid_of(pid)), early: true, leads: None }
-        } else {
-            let Some((uid, login)) = sched::audit::of(pid).filter(|a| a.1 != sched::audit::UNSET)
-                else { return -13 }; // EACCES
+        } else if let Some((uid, login)) = sched::audit::of(pid).filter(|a| a.1 != sched::audit::UNSET) {
             let Some((vt, graphical)) = tty_server::vt::vt_of_login(login) else { return -13 };
             if !pad && vt != tty_server::vt::active() { return -13; }
             let me = (login, sched::tgid_of(pid));
@@ -1569,6 +1564,12 @@ fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
                 (l == me || (!alive && !pad)).then_some((l, me))
             });
             Opener { vt: vt as u32, system: false, graphical, user: Some(uid), early: false, leads }
+        } else {
+            if tty_server::vt::logins_kept() { return -13; }
+            report_no_logins();
+            let g = tty_server::vt::graphical_vt_of(pid);
+            Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32, system: false,
+                     graphical: g.is_some(), user: Some(sched::euid_of(pid)), early: true, leads: None }
         };
         let f = unsafe { arch_interrupt_save() };
         let done = {
@@ -1597,15 +1598,14 @@ fn report_no_logins() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if REPORTED.swap(true, Ordering::Relaxed) { return; }
-    for &b in b"\n[EVDEV] no login has written /proc/self/loginuid yet: input devices open by file mode alone (is greetd older than the kernel?)\n" {
+    for &b in b"\n[EVDEV] no graphical session has a login id yet: without one, input devices open by file mode alone (if the desktop runs, its greetd does not write /proc/self/loginuid)\n" {
         unsafe { arch_serial_putc(b); }
     }
 }
 
-/// The first login id was written (`sched::audit::kept`): what was opened by
-/// the node's mode alone is revoked, but for a graphical session's devices,
-/// which only a greetd that writes no login id can have begun before.
-/// Called by the VFS in task context with no lock held.
+/// The first graphical session with a login id has begun: what was opened by
+/// the node's mode alone is revoked, but for a graphical session's devices.
+/// Called by `tty_server::vt` in task context with no lock held.
 #[no_mangle]
 pub extern "C" fn evdev_logins_kept() {
     SESSION_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -1636,7 +1636,8 @@ static SESSION_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 /// The devices of the graphical session's process `owner` (0: it is dead) stay,
 /// those of its session too when it begins, and a [`EvClient::system`] one
 /// always. The end of a text login leaves a graphical session's alone, which
-/// may have begun meanwhile.
+/// may have begun meanwhile, and those of processes without a login id: the
+/// compositor of an older greetd has no other mark.
 ///
 /// Called by `tty_server::vt` in task context with no lock held.
 #[no_mangle]
@@ -1662,7 +1663,7 @@ pub extern "C" fn evdev_vt_session(vt: u32, owner: u32, what: u32) {
             // Still the same open, and decided on what it is now.
             if c.dev_id == dev && c.vt == vt && client_matches(c, open_id, pid) {
                 if stays { c.graphical |= what == GRAPHICAL_STARTS; }
-                else if !(what == TEXT_ENDS && c.graphical) && st.revoke(dev, open_id, pid) == 0 {
+                else if !(what == TEXT_ENDS && (c.graphical || c.early)) && st.revoke(dev, open_id, pid) == 0 {
                     tty_server::vt::stats::EV_REVOKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     woken |= 1 << dev;
                 }
