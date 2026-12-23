@@ -79,3 +79,9 @@ pp = p1 + p2
 assert len(p1) == 1  # the GTL's only address word is the tile store
 print('/// The tile store address word inside the BO (GTL): patching it aims the store anywhere.\npub const STORE_PATCH: usize = 0x%x;' % p1[0])
 print('pub const PATCHES: [usize; %d] = [%s];' % (len(pp), ', '.join('0x%x' % p for p in sorted(pp))))
+print('''
+/// Mipmap job of `/bin/v3dmmutest` (TFU_MIPS): a square RGBA8 image, its levels after the first, and the
+/// bytes these take below level 0 (`submit::mesa_chain_range`, checked in drivers/v3d-tests).
+pub const TFU_MIP_DIM: u32 = 256;
+pub const TFU_MIP_LEVELS: u32 = 8;
+pub const TFU_MIP_BELOW: u32 = 87_488;''')

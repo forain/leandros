@@ -607,3 +607,19 @@ fn tfu_mesa26_pi_firefox_jobs_accepted() {
     assert_eq!(mip.args().regs.icfg, 0x0384_0000);
     assert_eq!(mip.args().regs.ioc, 0x0040_7091);
 }
+
+#[test]
+fn v3dmmutest_mip_job_is_accepted_and_its_chain_size_is_right() {
+    use crate::v3d::selftest_cl::{TFU_MIP_BELOW, TFU_MIP_DIM as D, TFU_MIP_LEVELS as N};
+    use crate::v3d::submit::mesa_chain_range;
+    assert_eq!(mesa_chain_range(D as u64, D as u64, 4, 1, N), TFU_MIP_BELOW as u64);
+    let (src, dst) = (0x10_0000u64, 0x20_0000u64);
+    let a = TfuArgs { regs: crate::v3d::queue::TfuRegs { icfg: 4 << 16, iia: src as u32, iis: D, ioa: dst as u32 + 0x8_0000, ios: D << 16 | D,
+                                      ioc: N << 4 | 6 << 12 | (D / 8) << 16, ..Default::default() },
+                      bo_handles: [2, 1, 0, 0], ..Default::default() };
+    assert!(a.check(Some((dst, 1 << 20)), Some((src, (D * D * 4) as u64))).is_ok());
+    // Level 0 at the very start of the BO: the levels below it would leave it.
+    let mut b = a;
+    b.regs.ioa = dst as u32;
+    assert!(b.check(Some((dst, 1 << 20)), Some((src, (D * D * 4) as u64))).is_err());
+}
