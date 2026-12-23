@@ -512,6 +512,31 @@ for _whole, _parts in runtests.PARTS.items():
 check("every_part_is_in_the_full_run", {p for w in ("stoplocktest", "espresettest", "usbunplugtest", "hostcratetest") for p in runtests.PARTS[f"host:{w}.py"]}
       <= set(runtests.SUITES["regress"]) | set(runtests.SUITES["alonenight"]))
 
+# The suite mnt asks for the filesystem types the kernel was built with. The real command runs on made-up files.
+def _mnt_ok(config, listed, alias=""):
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(f"{d}/target/kconfig-x86_64")
+        os.makedirs(f"{d}/lib/modules/1")
+        for name, text in (("filesystems", "nodev\ttmpfs\n" + "".join(f"\t{t}\n" for t in listed.split())), ("lib/modules/1/modules.alias", alias)) + (
+                (("target/kconfig-x86_64/.config", config),) if config is not None else ()):
+            with open(f"{d}/{name}", "w") as f:
+                f.write(text)
+        root, driver.REPO_ROOT = driver.REPO_ROOT, d
+        try:
+            cmd = runtests.filesystems_as_built(runtests.SUITES["mnt"], "x86_64")[-1]
+        finally:
+            driver.REPO_ROOT = root
+        return subprocess.run(["sh", "-c", cmd.replace("/proc/filesystems", f"{d}/filesystems").replace("/lib/modules", f"{d}/lib/modules")]).returncode == 0
+
+
+_Y, _M = "CONFIG_XFS_FS=y\nCONFIG_EXT4_FS=y\n", "CONFIG_XFS_FS=m\nCONFIG_EXT4_FS=m\n"
+_NO = "CONFIG_XFS_FS=y\n# CONFIG_EXT4_FS is not set\n"
+check("mnt_ext2_built_in_is_listed", all(_mnt_ok(c, "xfs ext4 ext3 ext2") and not _mnt_ok(c, "xfs") for c in (_Y, None)))
+check("mnt_ext2_not_built_is_not_listed", _mnt_ok(_NO, "xfs") and not _mnt_ok(_NO, "xfs ext4 ext3 ext2"))
+check("mnt_modules_are_listed_or_have_an_alias", _mnt_ok(_M, "", "fs xfs xfs\nfs ext2 ext4\n") and _mnt_ok(_M, "xfs ext2") and not _mnt_ok(_M, "", "fs xfs xfs\n")
+      and not _mnt_ok(_M, "", "fs ext2 ext4\n"))
+check("mnt_an_unknown_type_is_not_listed", not _mnt_ok(_Y, "xfs ext2 nosuchfs"))
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

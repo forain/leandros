@@ -1063,7 +1063,7 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && grep -qw ext2 /proc/filesystems"],
+    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && grep -qw ext2 /proc/filesystems && ! grep -qw nosuchfs /proc/filesystems"],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Not run yet.
     "mountopt": ["/bin/mountopt"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
@@ -2303,6 +2303,25 @@ def kernel_cfg(arch, sym):
     return None
 
 
+def filesystems_as_built(cmds, arch):
+    """The checks of /proc/filesystems as the kernel of `arch` was built: a type that is a module (=m) is not listed
+    until its first use, so its alias counts too; ext2 without EXT4_FS must not be listed. Strict (=y) otherwise,
+    also when there is no .config to read."""
+    xfs, ext4 = kernel_cfg(arch, "XFS_FS"), kernel_cfg(arch, "EXT4_FS")
+    if ext4 is None and os.path.exists(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")):
+        cmds = [c.replace("&& grep -qw ext2 /proc/filesystems", "&& ! grep -qw ext2 /proc/filesystems") for c in cmds]
+    # Both choices look at the command as it is in SUITES: a rewrite for one type must not hide the other.
+    out = []
+    for c in cmds:
+        if "modules.alias" not in c:
+            for fs, v in (("xfs", xfs), ("ext2", ext4)):
+                if v == "m":
+                    have = f"grep -q{'w' if fs == 'ext2' else ''} {fs} /proc/filesystems"
+                    c = c.replace(have, f"({have} || grep -qs '^fs {fs}' /lib/modules/*/modules.alias)")
+        out.append(c)
+    return out
+
+
 def run_meta(arch, tag, subs, k):
     """Meta-suite: each sub-suite in its own runtests process (own shard tree, run id, TMPDIR), up to k at
     once. '=== ' lines pass through as '=== [sub] ...'. A sub-suite that prints no '=== ' line (an early
@@ -2706,9 +2725,7 @@ def main(argv, _claimed=False):
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
         cmds += SUITES[s]
-    if kernel_cfg(arch, "XFS_FS") == "m":
-        # xfs is an autoloadable module: not listed in /proc/filesystems until first use. Strict (=y) otherwise.
-        cmds = [(c if "modules.alias" in c else c.replace("grep -q xfs /proc/filesystems", "(grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias)")) for c in cmds]
+    cmds = filesystems_as_built(cmds, arch)
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
         print("\n".join(cmds))
