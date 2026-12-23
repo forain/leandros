@@ -475,12 +475,42 @@ fn links_over_mount_points_redirect() {
     assert_eq!(ino("/d/trap"), "/mnt/d/trap -> /mnt/d/m");
     // The directory a path leads to, for a `..` behind it.
     let h = H { base: FakeHost::new(""), asked: Mutex::new(vec![]), user: true };
-    let dir = |r: &str| sv.resolve_dir(&h, format!("/mnt{r}").as_bytes(), 1).map(|p| String::from_utf8(p).unwrap()).map_err(|e| e.map(|e| e.0));
+    let dir = |r: &str| sv.resolve_dir(&h, format!("/mnt{r}").as_bytes(), 1).map(|p| String::from_utf8(p.0).unwrap()).map_err(|e| e.map(|e| e.0));
     assert_eq!(dir("/d/cur"), Ok("/mnt/d/deep/low".into()));
     assert_eq!(dir("/d/shut"), Err(Some(13)));
     assert_eq!(dir("/d/back"), Err(Some(20)));
     assert_eq!(dir("/d/none"), Err(Some(2)));
     assert_eq!(dir("/d/over"), Err(None));
+    let links = |r: &str| sv.resolve_dir(&h, format!("/mnt{r}").as_bytes(), 1).map(|p| p.1).ok();
+    assert_eq!((links("/d/cur"), links("/d/deep/low")), (Some(1), Some(0)));
+}
+
+/// A walk that goes on after a redirect goes on with its count of links.
+#[test]
+fn links_count_over_redirects() {
+    struct H { base: FakeHost, used: u32, after: Mutex<Vec<u32>> }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { self.base.cstr(p) }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn redirect_after(&self, _: &[u8], _: &[u8], n: u32) { self.after.lock().unwrap().push(n); }
+        fn links_used(&self) -> u32 { self.used }
+    }
+    let fs = RamFs::new();
+    let (root, cx) = (fs.root(), Cx::root());
+    fs.create(root, b"dir", NewNode::Dir, 0o755, &cx).unwrap();
+    for (n, t) in [(&b"l1"[..], &b"dir"[..]), (b"l2", b"./l1"), (b"out", b"/else")] { fs.create(root, n, NewNode::Symlink(t), 0o777, &cx).unwrap(); }
+    let sv = Serve::new(fs, "/mnt");
+    let run = |used, p: &str| { let h = H { base: FakeHost::new(""), used, after: Mutex::new(vec![]) }; let r = sv.resolve_dir(&h, p.as_bytes(), 1).map(|r| r.1).map_err(|e| e.map(|e| e.0)); (r, h.after.into_inner().unwrap()) };
+    assert_eq!(run(0, "/mnt/l2"), (Ok(2), vec![]));
+    assert_eq!(run(38, "/mnt/l2"), (Ok(40), vec![]));
+    assert_eq!(run(39, "/mnt/l2"), (Err(Some(40)), vec![]));
+    assert_eq!(run(5, "/mnt/out"), (Err(None), vec![6]));
 }
 
 /// With a nosymfollow mount somewhere the typed calls answer paths without a link and leave every link to the general path.

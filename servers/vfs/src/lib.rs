@@ -73,6 +73,7 @@ pub mod cmdline_redact;
 /// Overlay plumbing: real-layer helpers, per-mount pseudo-pid creds.
 pub mod ovl;
 mod tmppool;
+mod walks;
 mod procmem;
 pub use fscore::text::Text;
 use procmem::MapsKind;
@@ -6560,11 +6561,16 @@ fn ns0_place(p: &[u8]) -> (Vec<u8>, Vec<u8>, u32) {
 /// last component counts when the call follows it.
 fn no_links_below(root: &[u8], path: &[u8], follow: bool) -> Result<(), i32> {
     let mut end = if root == b"/" { 0 } else { root.len() };
+    let mut work = 0;
     while end < path.len() {
         end = path[end + 1..].iter().position(|&c| c == b'/').map_or(path.len(), |i| end + 1 + i);
         if end == path.len() && !follow { break; }
+        work += end;
+        if work > 1 << 14 { walks::spent(0, core::mem::take(&mut work))?; }
         if backing_readlink(&path[..end]).is_some() { return Err(-40); }
     }
+    // (Asked again for every `..` of the path.)
+    if walks::get() != (0, 0) { walks::spent(0, work)?; }
     Ok(())
 }
 
@@ -6575,7 +6581,7 @@ fn own_mount_check(msg: &Message, path: &[u8], follow: bool) -> Result<(), i32> 
     let jail = sched::current_root_arc();
     let floor: &[u8] = jail.as_deref().filter(|j| j.len() > 1).unwrap_or(b"");
     let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| for c in p.split(|&c| c == b'/').filter(|c| !c.is_empty()).rev() { todo.push(c.to_vec()); };
-    let (mut todo, mut cur, mut hops) = (Vec::new(), Vec::new(), 0);
+    let (mut todo, mut cur, mut hops, mut work) = (Vec::new(), Vec::new(), 0, 0);
     split(path, &mut todo);
     while let Some(c) = todo.pop() {
         if c == b"." { continue; }
@@ -6589,6 +6595,8 @@ fn own_mount_check(msg: &Message, path: &[u8], follow: bool) -> Result<(), i32> 
         // A link led onto a bind or alias mount: the walk of the call notices that too and comes back with the path there.
         if hops > 0 && mnt::ns0::mount_at(&cur).is_some() { return Ok(()); }
         if todo.is_empty() && !follow { break; }
+        work += cur.len();
+        if work > 1 << 14 { walks::spent(0, core::mem::take(&mut work))?; }
         let Some(t) = backing_readlink(&cur) else { continue };
         if tmpfs_path(&cur).is_none() && mount_of_path(&cur).map_or(false, |e| e.nosymfollow) { return Err(-40); }
         hops += 1;
@@ -6596,6 +6604,7 @@ fn own_mount_check(msg: &Message, path: &[u8], follow: bool) -> Result<(), i32> 
         if t.first() == Some(&b'/') { cur.clear(); cur.extend_from_slice(floor); } else { cur.truncate(save); }
         split(&t, &mut todo);
     }
+    if walks::get() != (0, 0) { walks::spent(0, work)?; }
     if cur.is_empty() { cur.push(b'/'); }
     if tmpfs_path(&cur).is_none() && mount_of_path(&cur).map_or(false, |e| e.mnt_ro) { mnt_flag_check(msg.tag, msg, &cur, mnt::MNT_RDONLY)?; }
     Ok(())
@@ -6712,7 +6721,7 @@ fn ro_or_link(r: Result<(), i32>, msg: &Message, path: &[u8], mid: u32, walked: 
     let excl = O_CREAT | O_EXCL;
     let follow = follow && !(msg.tag == VFS_OPEN && arg(msg, 1) as u32 & excl == excl);
     match link_out(mid, path, follow)? {
-        Some(to) => { sched::link_redirect_set(&normalize_abs_floor(walked, 1), &to); Err(sched::LINK_REDIRECT_ERR) }
+        Some(to) => { sched::link_redirect_set(&normalize_abs_floor(walked, 1), &to, walks::get().0); Err(sched::LINK_REDIRECT_ERR) }
         None => r,
     }
 }
@@ -6751,10 +6760,12 @@ fn link_out(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32>
         if p.is_empty() { p.push(b'/'); }
         Ok(Some(p))
     };
-    let (mut todo, mut cur, mut links) = (Vec::new(), root.clone(), 0);
+    let (mut todo, mut cur, mut links, mut work) = (Vec::new(), root.clone(), 0, 0);
     split(if root == b"/" { path } else { &path[root.len()..] }, &mut todo);
     while let Some(c) = todo.pop() {
         let Some(at) = mnt::ns0::name_in(mid, &cur, None) else { return Ok(None) };
+        work += cur.len() + 16;
+        if work > 1 << 14 { walks::spent(0, core::mem::take(&mut work))?; }
         if c == b".." {
             if !may_search(&cur) { return Err(-13); }
             if !floor.is_empty() && at == floor { return go(floor, &todo); }
@@ -6772,7 +6783,7 @@ fn link_out(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32>
             Ok(t) => {
                 if is_tmp_path(&cur) && !may_search(&cur) { return Err(-13); }
                 links += 1;
-                if links > SYMLINK_MAX_HOPS { return Err(-40); }
+                walks::spent(1, 0)?;
                 let abs = t.first() == Some(&b'/');
                 split(&t, &mut todo);
                 if abs { return go(floor, &todo); }
@@ -6970,7 +6981,7 @@ fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut O
     if mid == 0 && own_flags() & 3 != 0 { own_mount_check(msg, &b, follow)?; }
     let mut mid = mid;
     if is_tmp_path(&b) {
-        b = tmp_resolve_links(&b, follow)?;
+        b = tmp_links_counted(&b, follow)?;
         if !is_tmp_path(&b) { let (n, at) = redirect_mount(b)?; (b, mid) = (n, at.map_or(0, |m| m.0)); }
     }
     if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && (mnt::ns0::is_root(mid, &b) || b.len() > 1 && reg().by_prefix(&b).is_some()) {
@@ -7049,7 +7060,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let via = mnt::callctx_get(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
     if !is_tmp_path(path) { return via_check(msg, path, via, path, follow); }
 
-    let mut resolved = tmp_resolve_links(path, follow)?;
+    let mut resolved = tmp_links_counted(path, follow)?;
     let left = !is_tmp_path(&resolved);
     // A link that led out of the tmpfs may have led onto a bind or alias mount: its place in the file system there, its flags,
     // and whether its own links may be followed. That can be a directory of this tmpfs again.
@@ -7063,7 +7074,8 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if !is_tmp_path(&resolved) { break; }
         hops += 1;
         if hops > SYMLINK_MAX_HOPS { return Err(-40); }
-        resolved = tmp_resolve_links(&resolved, follow)?;
+        walks::spent(0, resolved.len())?;
+        resolved = tmp_links_counted(&resolved, follow)?;
     }
     if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && !is_tmp_path(&resolved) && sched::current_mntns() == 0
         && (on.map_or(false, |m| mnt::ns0::is_root(m.0, &resolved)) || resolved.len() > 1 && reg().by_prefix(&resolved).is_some()) {
@@ -7137,6 +7149,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         let ns0 = !was_strict && sched::current_mntns() == 0;
         let mut attempt = 0;
         let mut redirects = 0u32;
+        // The links followed to where each argument is now (each path has its own limit), and the work of the call.
+        let (mut used, mut work, outer) = ([0u32; 2], 0, walks::get());
         // A filesystem answered LINK_REDIRECT_ERR: a path argument continues at
         // this absolute VFS-served path. NUL-terminated; one slot per argument
         // (rename/link may need either, or both, redirected).
@@ -7154,11 +7168,15 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             }
             let (mut i0, mut i1): (Option<u32>, Option<u32>) = (None, None);
             if ns0 && sched::strict_links() { sched::set_strict_links(false); }
+            let (mut now, mut sent_on) = (used, false);
+            let _ = walks::set((now[0], work));
             let mut r = match rewrite_one(&mut m, p0, &mut b0, &mut i0) {
                 Err(e) => err_reply(e),
                 Ok(()) => {
                     let first = ns0 && (p0.is_none() || sched::strict_links());
                     if first && p1.is_some() { sched::set_strict_links(false); }
+                    (now[0], work) = walks::get();
+                    let _ = walks::set((now[1], work));
                     match rewrite_one(&mut m, p1, &mut b1, &mut i1) {
                     Err(e) => err_reply(e),
                     Ok(()) => {
@@ -7166,11 +7184,18 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                         // rename/link across mounts is EXDEV even when both sit on one volume.
                         let xdev = matches!(m.tag, VFS_RENAME | VFS_LINK)
                             && matches!((i0, i1), (Some(a), Some(b)) if a != b);
+                        (now[1], work) = walks::get();
+                        let _ = walks::set((now[0].max(now[1]), work));
+                        sent_on = true;
                         if xdev { err_reply(-18) } else { dispatch(&m, caller_pid) }
                     }
                     }
                 },
             };
+            // What a redirect says of argument `k`: a file system went on from the larger count of the two.
+            let base = walks::get();
+            work = base.1;
+            let upto = |k: usize, links: u32| if sent_on { now[k] + links.saturating_sub(base.0) } else { links.max(now[k]) };
             // Contexts registered for the rewritten buffers die with them (a stale
             // entry would be found again when the allocator reuses the address).
             let me = sched::current_pid();
@@ -7194,8 +7219,9 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     let mut st = [0u8; STAT_SIZE];
                     if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, true)) != sched::LINK_REDIRECT_ERR as i64 { continue; }
                     if let Some(t) = sched::link_redirect_take() {
-                        sched::link_redirect_set(&t.0, &t.1);
-                        if let Some((mut n, on)) = link_redirect_next(&cur).and_then(|n| redirect_mount(n).ok()) {
+                        sched::link_redirect_set(&t.0, &t.1, 0);
+                        if let Some((mut n, on)) = link_redirect_next(&cur).and_then(|n| walks::set((upto(k, t.2), work)).then(|| redirect_mount(n).ok()).flatten()) {
+                            (used[k], work) = walks::get();
                             n.push(0);
                             rest_ctx(&mut resting[k], me, arg(msg, *i) as usize);
                             redirect_ctx(me, &n, on, resting[k].as_ref());
@@ -7215,7 +7241,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                 let taken = sched::link_redirect_take();
                 redirects += 1;
                 let mut moved = false;
-                if let (Some(t), true) = (taken, redirects <= 40) {
+                if let (Some(t), true) = (taken, redirects <= MAX_REDIRECTS) {
                     // Which argument did the walk belong to? The first whose current
                     // path carries the walked prefix (a one-path op has only one).
                     for (k, sp) in [p0, p1].iter().enumerate() {
@@ -7235,11 +7261,13 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                         if sent.len() > 1 { cands[1] = sent[..sent.len() - 1].to_vec(); }
                         let mut found: Option<Vec<u8>> = None;
                         for c in cands.iter().filter(|c| !c.is_empty()) {
-                            sched::link_redirect_set(&t.0, &t.1);
+                            sched::link_redirect_set(&t.0, &t.1, 0);
                             if let Some(n) = link_redirect_next(c) { found = Some(n); break; }
                         }
                         if let Some(n) = found {
-                            let (mut n, on) = match redirect_mount(n) { Ok(r) => r, Err(e) => { sched::set_strict_links(was_strict); clear_redir(&redir, resting); return err_reply(e); } };
+                            let next = if walks::set((upto(k, t.2), work)) { redirect_mount(n) } else { Err(-12) };
+                            (used[k], work) = walks::get();
+                            let (mut n, on) = match next { Ok(r) => r, Err(e) => { let _ = walks::set(outer); sched::set_strict_links(was_strict); clear_redir(&redir, resting); return err_reply(e); } };
                             n.push(0);
                             if let Some(old) = &redir[k] { mnt::callctx_clear(me, old.as_ptr() as usize); }
                             rest_ctx(&mut resting[k], me, arg(msg, *i) as usize);
@@ -7251,7 +7279,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     }
                 }
                 if moved { continue; }
-                r = err_reply(if redirects > 40 { -40 } else { -2 });
+                r = err_reply(if redirects > MAX_REDIRECTS { -40 } else { -2 });
             }
             if reply_val(&r) == VFS_ELINKRACE as i64 {
                 attempt += 1;
@@ -7259,6 +7287,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             }
             break r;
         };
+        let _ = walks::set(outer);
         sched::set_strict_links(was_strict);
         clear_redir(&redir, resting);
         return out;
@@ -7267,6 +7296,9 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
     if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
     r
 }
+
+/// Redirects of one call. More than links: a walk is also redirected where it comes to another mount.
+const MAX_REDIRECTS: u32 = 2 * SYMLINK_MAX_HOPS;
 
 /// The contexts of redirected paths go with the paths, and those of the caller's come back.
 fn clear_redir(redir: &[Option<Vec<u8>>; 2], resting: [Option<mnt::CallCtx>; 2]) {
@@ -7297,25 +7329,42 @@ fn redirect_ctx(me: u32, n: &[u8], on: Option<(u32, u8)>, was: Option<&mnt::Call
 fn redirect_mount(n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
     // (Its links were followed before; one that appeared since is refused by the file system.)
     if sched::current_mntns() != 0 { return Ok((normalize_abs_floor(&n, 1), None)); }
+    walks::spent(0, n.len())?;
     ns0_mount_of(dots_walked(n)?)
 }
 
 /// The path `n` of namespace 0 without `..`: each one is taken from where the names before it lead, links and mounts followed, as
-/// the walk of the caller would do it (ENOENT, ENOTDIR, EACCES, ELOOP).
+/// the walk of the caller would do it (ENOENT, ENOTDIR, EACCES, ELOOP). The links and the work count for the call (`walks`).
 fn dots_walked(mut n: Vec<u8>) -> Result<Vec<u8>, i32> {
+    if !n.split(|&b| b == b'/').any(|c| c == b"..") { return Ok(n); }
     let me = sched::current_pid();
     let jail = sched::current_root_arc();
     let floor: &[u8] = jail.as_deref().filter(|j| j.len() > 1).unwrap_or(b"");
-    let up = |p: &[u8]| if !floor.is_empty() && !(p != floor && path_under(p, floor)) { floor.to_vec() } else { ns0_parent(p).to_vec() };
-    let mut links = 0;
-    loop {
-        let Some((head, rest)) = first_dots(&n) else { return Ok(n) };
-        let join = |to: &[u8], up: &[u8]| -> Vec<u8> {
-            let mut v = [if to == b"/" { &b""[..] } else { to }, up, rest].concat();
-            if v.is_empty() { v.push(b'/'); }
-            v
-        };
-        if head == b"/" || head == floor { n = join(&head, b""); continue; }
+    // The directory above `d`, a path without links, and is it one in the same mount, reached on the way to `d`?
+    let up = |d: &[u8]| -> (Vec<u8>, bool) {
+        if !floor.is_empty() && !(d != floor && path_under(d, floor)) { return (floor.to_vec(), true); }
+        let p = ns0_parent(d);
+        let same = mnt::ns0::mount_at(p).is_none() && ns0_step(p, p, &d[d.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)..]).is_none();
+        (if p == b"/" { Vec::new() } else { p.to_vec() }, same)
+    };
+    // `n` is done up to `at`: that is `head` ("" is "/"). `known`: a directory without links, whose way was walked before.
+    let (mut at, mut head, mut known) = (0, Vec::new(), true);
+    while at < n.len() {
+        if n[at] == b'/' { at += 1; continue; }
+        let end = n[at..].iter().position(|&b| b == b'/').map_or(n.len(), |i| at + i);
+        let c = &n[at..end];
+        at = end;
+        if c == b"." { continue; }
+        if c != b".." {
+            head.push(b'/');
+            head.extend_from_slice(c);
+            if head.len() >= HOST_PATH_MAX { return Err(-36); }
+            known = false;
+            continue;
+        }
+        if head.is_empty() || head == floor { (head, known) = (floor.to_vec(), true); continue; }
+        walks::spent(0, if known { 16 } else { head.len() })?;
+        if known { (head, known) = up(&head); continue; }
         let (mut b, on) = ns0_mount_of(head.clone())?;
         match on {
             Some((id, fl)) if fl & mnt::MNT_NOSYMFOLLOW != 0 => if let Some(root) = alias::source_of(id) { no_links_below(&root, &b, true)?; },
@@ -7323,38 +7372,41 @@ fn dots_walked(mut n: Vec<u8>) -> Result<Vec<u8>, i32> {
             _ => {}
         }
         let name = |b: Vec<u8>| match on { Some((id, _)) if alias::source_of(id).map_or(false, |s| alias::under(&b, &s)) => mnt::ns0::name_in(id, &b, None).ok_or(-2), _ => Ok(b) };
-        if is_tmp_path(&b) {
+        // Where a link led: from there again, then this `..` and the rest.
+        let to = if is_tmp_path(&b) {
             // A name in it is looked for, so that it is a directory on the way, with its rights.
-            let mut r = tmp_resolve_links(&path_join(&b, b"\x01"), false)?;
+            let mut r = tmp_links_counted(&path_join(&b, b"\x01"), false)?;
             r.truncate(r.len().saturating_sub(2));
-            if r == b { n = join(&up(&head), b""); continue; }
-            n = join(&name(r)?, b"/..");
+            if r == b { (head, known) = up(&head); continue; }
+            name(r)?
         } else {
             let own = OWN_TREES[..5].contains(&first_comp(&b)) && reg().route_port(&b).map_or(true, |r| r.plen <= 1);
-            let Some(sv) = find_mount_port(&b).filter(|_| !own).and_then(fscore::serve::get) else {
-                match own_tree_link(&b, floor)? {
-                    None => { n = join(&up(&head), b""); continue; }
-                    Some(to) => n = join(&to, b"/.."),
+            match find_mount_port(&b).filter(|_| !own).and_then(fscore::serve::get) {
+                None => match own_tree_link(&b, floor)? {
+                    None => { (head, known) = up(&head); continue; }
+                    Some(to) => { walks::spent(1, 0)?; to }
+                },
+                Some(sv) => {
+                    let len = b.len();
+                    b.push(0);
+                    mnt::callctx_set(me, mnt::CallCtx { ptr: b.as_ptr() as usize, ns_path: Vec::new(), mnt_id: on.map_or(0, |m| m.0), hidden_flags: on.map(|m| m.1), ns: None, via: None, out: None });
+                    let _ = sched::link_redirect_take();
+                    let r = sv.resolve_dir(&FSCORE_HOST, &b[..len], me);
+                    mnt::callctx_clear(me, b.as_ptr() as usize);
+                    match r {
+                        Ok((d, links)) => { walks::reached(links)?; (head, known) = up(&name(d)?); continue; }
+                        Err(Some(e)) => return Err(e.neg() as i32),
+                        Err(None) => { let Some((_, to, links)) = sched::link_redirect_take() else { return Err(-2) }; walks::reached(links)?; to }
+                    }
                 }
-                links += 1;
-                if links > SYMLINK_MAX_HOPS { return Err(-40); }
-                continue;
-            };
-            let len = b.len();
-            b.push(0);
-            mnt::callctx_set(me, mnt::CallCtx { ptr: b.as_ptr() as usize, ns_path: Vec::new(), mnt_id: on.map_or(0, |m| m.0), hidden_flags: on.map(|m| m.1), ns: None, via: None, out: None });
-            let _ = sched::link_redirect_take();
-            let r = sv.resolve_dir(&FSCORE_HOST, &b[..len], me);
-            mnt::callctx_clear(me, b.as_ptr() as usize);
-            match r {
-                Ok(d) => { n = join(&up(&name(d)?), b""); continue; }
-                Err(Some(e)) => return Err(e.neg() as i32),
-                Err(None) => { let Some((_, to)) = sched::link_redirect_take() else { return Err(-2) }; n = join(&to, b"/.."); }
             }
-        }
-        links += 1;
-        if links > SYMLINK_MAX_HOPS { return Err(-40); }
+        };
+        n = [&to[..], b"/..", &n[at..]].concat();
+        (at, known) = (0, true);
+        head.clear();
     }
+    if head.is_empty() || n.ends_with(b"/") || n.ends_with(b"/.") { head.push(b'/'); }
+    Ok(head)
 }
 
 /// In a tree that the VFS serves itself (/proc, /dev, /sys): where the first link on the way to the directory `b` leads, with the
@@ -7363,12 +7415,18 @@ fn own_tree_link(b: &[u8], floor: &[u8]) -> Result<Option<Vec<u8>>, i32> {
     // The links of another process can lead into another mount namespace, which a path does not say.
     if mnt::proc_link(b) {
         let who = b.split(|&c| c == b'/').nth(2).unwrap_or(b"");
-        let me = pv(sched::tgid_of(sched::current_pid()));
-        if who != b"self" && who != b"thread-self" && core::str::from_utf8(who).ok().and_then(|w| w.parse().ok()) != Some(me) { return Err(-40); }
+        if who != b"self" && who != b"thread-self" {
+            let pid = core::str::from_utf8(who).ok().and_then(|w| w.parse().ok()).and_then(|v| sched::pidns::from_cur(v).ok()).ok_or(-2)?;
+            if sched::tgid_of(pid) != sched::tgid_of(sched::current_pid()) {
+                proc_ptrace_gate(sched::current_pid(), pid)?;
+                if sched::ns::mntns_of(pid) != 0 { return Err(-13); }
+            }
+        }
     }
     let mut end = 0;
     while end < b.len() {
         end = b[end + 1..].iter().position(|&c| c == b'/').map_or(b.len(), |i| end + 1 + i);
+        walks::spent(0, end)?;
         let mut p = b[..end].to_vec();
         p.push(0);
         let mut out = alloc::vec![0u8; 4096];
@@ -7388,22 +7446,7 @@ fn own_tree_link(b: &[u8], floor: &[u8]) -> Result<Option<Vec<u8>>, i32> {
     if read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o040000 { Ok(None) } else { Err(-20) }
 }
 
-/// `p` up to its first `..`, without `.` and empty names, and what follows it. None: it has none.
-fn first_dots(p: &[u8]) -> Option<(Vec<u8>, &[u8])> {
-    let (mut head, mut at) = (Vec::new(), 0);
-    while at < p.len() {
-        let end = p[at..].iter().position(|&b| b == b'/').map_or(p.len(), |i| at + i);
-        match &p[at..end] {
-            b"" | b"." => {}
-            b".." => { if head.is_empty() { head.push(b'/'); } return Some((head, &p[end..])); }
-            c => { head.push(b'/'); head.extend_from_slice(c); }
-        }
-        at = end + 1;
-    }
-    None
-}
-
-/// The same for a path without `..`.
+/// [`redirect_mount`] for a path without `..`.
 fn ns0_mount_of(mut n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
     if !mnt::ns0::any() { return Ok((n, None)); }
     let mut p = normalize_abs_floor(&n, 1);
@@ -8911,7 +8954,15 @@ fn dots_done(p: &[u8], floor: usize) -> Vec<u8> {
 /// have links and `..` behind them.
 /// Returns `Err(-ELOOP)` on a cycle and
 /// `Err(-ENAMETOOLONG)` if a splice overflows.
-fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
+fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> { tmp_links(input, follow_final, &mut walks::get().0) }
+/// [`tmp_resolve_links`] as a part of the call's walk.
+fn tmp_links_counted(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
+    let mut hops = walks::get().0;
+    let r = tmp_links(input, follow_final, &mut hops)?;
+    if hops != 0 { walks::reached(hops)?; }
+    Ok(r)
+}
+fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32) -> Result<Vec<u8>, i32> {
     // Jail root on tmpfs (empty = not confined here). An absolute symlink target
     // must re-anchor here, not at the tmpfs root, or a link inside a jail rooted
     // on tmpfs (`chroot /tmp/jail`) can name a path above the jail. Unjailed,
@@ -8921,7 +8972,6 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
     let floor = if jlen > 1 { jlen } else { 1 };
 
     let mut cur = normalize_abs_floor(input, floor);
-    let mut hops = 0u32;
     let start_in_sb = mnt::is_sb_path(&cur);
     // Instance root `/.leandros-sb/tmpfs/<n>` of a walk that starts in the pool:
     // hops may not leave it for another instance (relative `..` or absolute).
@@ -9006,8 +9056,8 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
         // link met here appeared after that scan (a race) — never follow it.
         if strict { return Err(VFS_ELINKRACE); }
 
-        hops += 1;
-        if hops > SYMLINK_MAX_HOPS { return Err(-40); } // ELOOP
+        *hops += 1;
+        if *hops > SYMLINK_MAX_HOPS { return Err(-40); } // ELOOP
 
         // Splice: [prefix] + target + [remainder]. An absolute target replaces
         // the prefix outright; a relative one hangs off the symlink's own
@@ -19069,7 +19119,8 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, on: &OpenMnt) -> Messag
 /// absolute) continues at the redirect target, keeping whatever tail the
 /// filesystem's walk did not cover (a create's final name).
 fn link_redirect_next(cur: &[u8]) -> Option<Vec<u8>> {
-    let (walked, to) = sched::link_redirect_take()?;
+    let (walked, to, links) = sched::link_redirect_take()?;
+    if links > walks::get().0 { walks::reached(links).ok()?; }
     let mut idx = 0;
     while idx + walked.len() <= cur.len() {
         let end = idx + walked.len();
@@ -19095,7 +19146,7 @@ fn link_redirect_next(cur: &[u8]) -> Option<Vec<u8>> {
 ///
 /// The path may lie in a mount with flags, and a link may lead into one: read-only is -30 EROFS, unless the name exists.
 /// For a task in a mount namespace the kernel has resolved the links of `path` (as for [`unix_resolve_node`]).
-pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { links_done(|| unix_on_mount(path, |on| unix_bind_node_d(pid, path, sock_id, 0, on)) as i64) as i32 }
+pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { walks::scope(|| links_done(|| unix_on_mount(path, |on| unix_bind_node_d(pid, path, sock_id, 0, on)) as i64)) as i32 }
 fn links_done(f: impl FnOnce() -> i64) -> i64 {
     if sched::current_mntns() == 0 { return f(); }
     let was = sched::set_strict_links(true);
@@ -19117,7 +19168,7 @@ fn unix_on_mount<R>(path: &[u8], f: impl FnOnce(Option<(u32, u8)>) -> R) -> R {
 
 /// The links of the old tmpfs in `path` resolved, and the mount where that ends: `on`, if there were none.
 fn unix_tmp_links(path: &[u8], follow: bool, on: Option<(u32, u8)>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
-    let r = tmp_resolve_links(path, follow)?;
+    let r = tmp_links_counted(path, follow)?;
     if r == strip_trailing_slash(path) { Ok((r, on)) } else { redirect_mount(r) }
 }
 
@@ -19353,7 +19404,7 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8], on: Option<(u32, u8)>) -> i64 {
 /// "this filesystem cannot host a socket node".
 ///
 /// No flag of a mount stops a connect: read-only does not count for sockets.
-pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { links_done(|| unix_on_mount(path, |on| unix_resolve_node_d(pid, path, 0, on))) }
+pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { walks::scope(|| links_done(|| unix_on_mount(path, |on| unix_resolve_node_d(pid, path, 0, on)))) }
 fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32, on: Option<(u32, u8)>) -> i64 {
     let (resolved, on) = match unix_tmp_links(path, true, on) {
         Ok(v)  => v,
@@ -22257,7 +22308,9 @@ impl fscore::serve::Host for FscoreHost {
     }
     // (The mounts of another namespace are found by `rewrite_one`; for its tasks those of this one do not count.)
     fn mounted_on(&self, path: &[u8]) -> bool { sched::current_mntns() == 0 && (mnt::ns0::is_mountpoint(path) || reg().by_prefix(path).is_some()) }
-    fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
+    fn redirect(&self, walked: &[u8], to: &[u8]) { self.redirect_after(walked, to, self.links_used()) }
+    fn redirect_after(&self, walked: &[u8], to: &[u8], links: u32) { sched::link_redirect_set(walked, to, links); }
+    fn links_used(&self) -> u32 { walks::get().0 }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     /// A path of the backing tree; the root of a task in a mount namespace is one of that namespace.
     fn jail_root(&self) -> Vec<u8> {

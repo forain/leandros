@@ -967,6 +967,27 @@ fn links_lead(t: &mut T) {
     let _ = fs::remove_file("/run/mountopt-lead");
     if fs::metadata("/run").map_or(0, |m| m.uid()) != unsafe { geteuid() } || !ok { println!("mo_lead_trees: SKIP (/run)"); } else { t.check("mo_lead_trees", got == ("run".into(), true, true), got); }
     let _ = (fs::remove_file(format!("{a}/data")), fs::remove_dir_all(format!("{c}/rel")), fs::remove_file(format!("{c}/cur")), fs::remove_dir_all(format!("{c}/shared")));
+    // One path follows 40 links, however often it changes the mount, and links full of `..` end soon.
+    let far = |i: usize| ln(&format!("{c}/../a/k{}", i - 1), &format!("k{i}"));
+    let long = |i: usize| ln(&format!("{}{}", "sub/../".repeat(500), if i == 1 { "k0".into() } else { format!("w{}", i - 1) }), &format!("w{i}"));
+    let ok = fs::write(format!("{a}/k0"), "end").is_ok() && (1..42).all(far) && (1..31).all(long);
+    let t0 = std::time::Instant::now();
+    let r = |p: &str| fs::read_to_string(format!("{a}/{p}")).map_err(errno_of);
+    let w = (r("k40"), r("k41"), r("w30"));
+    t.check("mo_lead_count", ok && w == (Ok("end".into()), Err(40), Ok("end".into())), (ok, w));
+    // Two paths of one call count for themselves.
+    let e = (fs::hard_link(format!("{a}/k30/../none"), format!("{a}/none")).err().map(errno_of), fs::rename(format!("{c}/../a/k0"), format!("{a}/k0")).err().map(errno_of));
+    t.check("mo_lead_count_two", e == (Some(20), None), e);
+    t.check("mo_lead_dots_time", t0.elapsed().as_secs() < 30, t0.elapsed());
+    for i in 0..42 { let _ = (fs::remove_file(format!("{a}/k{i}")), fs::remove_file(format!("{a}/w{i}"))); }
+    // Another process's directory behind a link.
+    let pid = unsafe { fork() };
+    if pid == 0 { let _ = std::env::set_current_dir(format!("{a}/sub")); loop { unsafe { pause(); } } }
+    let here = || fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|p| p.ends_with("a/sub"));
+    for _ in 0..500 { if here() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    let ok = here() && ln(&format!("/proc/{pid}/cwd/../beside"), "cwdup") && fs::write(format!("{a}/beside"), "it").is_ok();
+    t.check("mo_lead_dots_other_cwd", ok && r("cwdup") == Ok("it".into()), (ok, r("cwdup")));
+    unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); }
     // Out of a read-only bind mount.
     let ok = ln(&c, "out") && ln(&format!("{c}/file"), "file") && ln("sub/../../c/rel", "rel") && ln("sub", "stay") && fs::write(format!("{c}/old"), "1").is_ok();
     let q = mnt(&["-o", "bind,ro", &a, &b]).0;

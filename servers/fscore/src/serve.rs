@@ -71,6 +71,10 @@ pub trait Host: Sync {
     fn capable_in(&self, _pid: u32, _userns: u32, _cap: u32) -> bool { false }
     /// Park (walked path, continuation) for the VFS to re-dispatch on.
     fn redirect(&self, walked: &[u8], to: &[u8]);
+    /// [`Host::redirect`] of a walk that has followed `links` links, those of [`Host::links_used`] included.
+    fn redirect_after(&self, walked: &[u8], to: &[u8], _links: u32) { self.redirect(walked, to) }
+    /// The links that the call followed before this walk: it goes on after a redirect.
+    fn links_used(&self) -> u32 { 0 }
     /// The walk of `full` stands in the directory `dir` (host paths, `dir` without links) and goes on to `name`, or up by `..`. Where
     /// something else is mounted, by another way than the text of `full` says: the path there, for a redirect.
     fn step_leads(&self, _full: &[u8], _dir: &[u8], _name: &[u8]) -> Option<Vec<u8>> { None }
@@ -1048,7 +1052,7 @@ impl Serve {
                     if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(cp); }
                     return Some(Ok(node));
                 }
-                if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
+                if hops >= 4 || host.links_used() != 0 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
                 let mut t = Vec::new();
                 if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
@@ -1092,7 +1096,7 @@ impl Serve {
     }
 
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
-    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
+    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         if chain.is_none() {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
@@ -1103,13 +1107,18 @@ impl Serve {
                 return r;
             }
         }
+        self.walk_links(host, rel, full, follow, c, cx, chain, canon, &mut host.links_used())
+    }
+
+    /// The general walk; `links` counts what it follows.
+    fn walk_links(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
+                  mut canon: Option<&mut Vec<u8>>, links: &mut u32) -> Result<Node, Wr> {
         let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];
         let mut comps: VecDeque<Vec<u8>> = rel.split(|&b| b == b'/').map(|s| s.to_vec()).collect();
         let trailing = rel.len() > 1 && rel.last() == Some(&b'/');
         let follow = follow || trailing;
-        let mut links = 0u32;
         // Jail floor: the caller's chroot root. In this volume it is a path of `jcomps` components
         // that `..` never climbs above and absolute symlinks re-anchor at; above the volume it
         // prefixes redirected absolute targets.
@@ -1127,7 +1136,7 @@ impl Serve {
         };
         // Where the walk stands is not what `full` says any more, once a link was followed or `..` taken.
         let (asks, mut moved) = (!self.canon.load(Relaxed), false);
-        let crosses = |names: &[Vec<u8>], cp: &[u8], comps: &VecDeque<Vec<u8>>| -> bool {
+        let crosses = |names: &[Vec<u8>], cp: &[u8], comps: &VecDeque<Vec<u8>>, links: u32| -> bool {
             if !host.may_lead(cp) { return false; }
             let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
             for n in names { dir.push(b'/'); dir.extend_from_slice(n); }
@@ -1136,7 +1145,7 @@ impl Serve {
             if to == b"/" { to.clear(); }
             to.extend_from_slice(&tail(comps));
             if to.is_empty() { to.push(b'/'); }
-            host.redirect(&normalize(full), &to);
+            host.redirect_after(&normalize(full), &to, links);
             true
         };
         while let Some(cp) = comps.pop_front() {
@@ -1144,7 +1153,7 @@ impl Serve {
             if cp == b".." {
                 // Leaving a directory needs search permission on it.
                 if let Some(d) = stack.last() { if !self.mayf(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
-                if asks && crosses(&names, &cp, &comps) { return Err(Wr::Redirect); }
+                if asks && crosses(&names, &cp, &comps, *links) { return Err(Wr::Redirect); }
                 moved = true;
                 if jrel.is_some() {
                     // Jailed in this volume: never above the jail root (stays there like Linux).
@@ -1159,7 +1168,7 @@ impl Serve {
                 let t = tail(&comps);
                 to.extend_from_slice(&t);
                 if to.is_empty() { to.push(b'/'); }
-                host.redirect(&normalize(full), &to);
+                host.redirect_after(&normalize(full), &to, *links);
                 return Err(Wr::Redirect);
             }
             let last = comps.iter().all(|x| x.is_empty() || x == b".");
@@ -1168,7 +1177,7 @@ impl Serve {
             if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
-            if moved && asks && crosses(&names, &cp, &comps) { return Err(Wr::Redirect); }
+            if moved && asks && crosses(&names, &cp, &comps, *links) { return Err(Wr::Redirect); }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
                 if host.strict_links() {
@@ -1178,8 +1187,8 @@ impl Serve {
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
-                links += 1;
-                if links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
+                *links += 1;
+                if *links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
                 self.fs.readlink(Ino(node.ino), &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
@@ -1197,7 +1206,7 @@ impl Serve {
                     to.extend_from_slice(&t);
                     let tl = tail(&comps);
                     to.extend_from_slice(&tl);
-                    host.redirect(&normalize(full), &to);
+                    host.redirect_after(&normalize(full), &to, *links);
                     return Err(Wr::Redirect);
                 }
                 for s in t.split(|&b| b == b'/').rev() { comps.push_front(s.to_vec()); }
@@ -1219,11 +1228,12 @@ impl Serve {
     }
 
     /// The path without links of the directory that the host path `full` leads to for the caller `pid`, who may leave it by `..`.
-    /// Err(None): the walk goes on elsewhere, the redirect is set.
-    pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<Vec<u8>, Option<Errno>> {
+    /// Err(None): the walk goes on elsewhere, the redirect is set. With the links followed so far (as [`Host::redirect_after`]).
+    pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<(Vec<u8>, u32), Option<Errno>> {
         let lc = LazyCred::new(host, pid);
         let mut at: Vec<u8> = Vec::new();
-        let r = self.walk_inner(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at));
+        let mut links = host.links_used();
+        let r = self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links);
         let n = r.map_err(|e| match e { Wr::E(e) => Some(e), Wr::Redirect => None })?;
         if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
         if !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
@@ -1231,7 +1241,7 @@ impl Serve {
         let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
         if at != b"/" { p.extend_from_slice(&at); }
         if p.is_empty() { p.push(b'/'); }
-        Ok(p)
+        Ok((p, links))
     }
 
     fn wr(&self, host: &dyn Host, r: Wr) -> Message {
@@ -1945,7 +1955,7 @@ impl Serve {
                             if host.strict_links() { return er(Errno(4100)); }
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
-                                host.redirect(&normalize(full), &t);
+                                host.redirect_after(&normalize(full), &t, host.links_used() + 1);
                                 return reply(LINK_REDIRECT_ERR);
                             }
                             let mut nf: Vec<u8> = match full.iter().rposition(|&x| x == b'/') { Some(i) => full[..i].to_vec(), None => Vec::new() };

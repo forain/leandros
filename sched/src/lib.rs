@@ -11124,24 +11124,25 @@ pub(crate) fn klog_line(args: core::fmt::Arguments) {
 /// absolute path here (keyed by the calling task); the VFS then re-dispatches
 /// the operation on that path (Linux: `/var/run -> /run`).
 pub const LINK_REDIRECT_ERR: i32 = -4101;
-static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>> =
+static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)>> =
     spin::Mutex::new(alloc::vec::Vec::new());
 
 /// `walked` is the path the server was resolving (a create's parent, say),
 /// `to` where its symlink resolution led; the caller appends whatever tail of
-/// its own path `walked` did not cover.
-pub fn link_redirect_set(walked: &[u8], to: &[u8]) {
+/// its own path `walked` did not cover. `links`: how many the whole walk has
+/// followed up to there.
+pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec()));
+    t.push((me, walked.to_vec(), to.to_vec(), links));
 }
 
-/// (walked, to) of this task's pending redirect.
-pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+/// (walked, to, links) of this task's pending redirect.
+pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)> {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     let i = t.iter().position(|e| e.0 == me)?;
     let e = t.swap_remove(i);
-    Some((e.1, e.2))
+    Some((e.1, e.2, e.3))
 }
