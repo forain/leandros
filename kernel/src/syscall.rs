@@ -21324,9 +21324,17 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
         else if sched::current_mntns() != 0 { let at = FdPlace::of(d); if at.host.is_none() { return -9; } match fd_object(&at) { Ok(h) => h, Err(e) => return e } }
         else { match fd_host_path(d) { Some(h) => h, None => return -9 } }
     } else {
+        let follow = flags & AT_SYMLINK_FOLLOW != 0;
         let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
-        let kp = if flags & AT_SYMLINK_FOLLOW != 0 { match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e } } else { kp };
-        let kp = match ns_follow_links_ex(kp, flags & AT_SYMLINK_FOLLOW != 0) { Ok(p) => p, Err(e) => return e };
+        // Namespace 0 has no mount tree for `ns_follow_links_ex` to walk: its links are followed name by name here. Not below
+        // /proc, whose links can name a file directly.
+        let plain = sched::current_mntns() == 0 && kp.tree() == 0 && !kp.outside && !vfs::alias::under(kp.bytes(), b"/proc");
+        let kp = if plain {
+            match resolve_scoped(dirfd, None, &raw, 0, follow || path_needs_walk(&raw).1).and_then(KPath::from_ns) { Ok(p) => p, Err(e) => return e }
+        } else {
+            let kp = if follow { match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e } } else { kp };
+            match ns_follow_links_ex(kp, follow) { Ok(p) => p, Err(e) => return e }
+        };
         kp.buf[..kp.buf.len() - 1].to_vec()
     };
     let fid = flags & AT_HANDLE_FID != 0;
