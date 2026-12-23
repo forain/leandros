@@ -80,6 +80,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.4.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -90,6 +99,7 @@ name = "net-host-tests"
 version = "0.1.0"
 dependencies = [
  "smoltcp",
+ "spin",
 ]
 
 [[package]]
@@ -111,6 +121,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
 name = "smoltcp"
 version = "0.11.0"
 dependencies = [
@@ -120,6 +136,13 @@ dependencies = [
  "defmt 0.3.101",
  "heapless",
  "managed",
+]
+
+[[package]]
+name = "spin"
+version = "0.9.8"
+dependencies = [
+ "lock_api",
 ]
 
 [[package]]

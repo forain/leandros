@@ -34,6 +34,9 @@ pub(crate) struct Vif {
     pub rxq: VecDeque<Vec<u8>>,
     /// Bridge only: the port sid each `rxq` frame entered on, parallel to `rxq` (`NO_PEER` = unknown).
     pub rxsrc: VecDeque<Sid>,
+    /// Frames the stack sent to its own address, for its next poll (cap `RXQ_CAP`): the only ones
+    /// that may carry its own source address.
+    pub own: VecDeque<Vec<u8>>,
     /// Tap/Tun: the tundev handle of the attached fd (`NO_TUN` = detached persistent).
     pub tun: u32,
     /// Tap/Tun without an fd: persistent, and who may attach it again.
@@ -202,7 +205,7 @@ mod tests {
 
     fn vif(up: bool, addrs: &[([u8; 4], u8)]) -> Vif {
         Vif { netns: 1, ifindex: 2, name: [0; 16], kind: VifKind::Lo, admin_up: up, mtu: 1500, mac: [0; 6],
-              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None, report: Report::LO }
+              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None, report: Report::LO }
     }
 
     #[test]

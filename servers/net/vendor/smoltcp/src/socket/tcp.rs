@@ -2329,6 +2329,38 @@ impl<'a> Socket<'a> {
         let (payload, payload_offset) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
             State::Listen | State::SynSent => (&[][..], 0),
+            // LEANDROS: a reset counts only at the next expected sequence number,
+            // or right behind the last data that came out of order (RFC 5961 3.2,
+            // Linux tcp_validate_incoming). Elsewhere in the window it is
+            // answered with a challenge ACK, from which a peer that did reset
+            // makes the right one; outside it is dropped.
+            _ if repr.control == TcpControl::Rst
+                && segment_start != window_start
+                && !self
+                    .assembler
+                    .iter_data(0)
+                    .last()
+                    .is_some_and(|(_, end)| segment_start == window_start + end) =>
+            {
+                // The peer's FIN was the last it sent, and the reset may come
+                // from before it (Linux tcp_reset_check).
+                if segment_start == window_start - 1
+                    && matches!(self.state, State::CloseWait | State::LastAck | State::Closing)
+                {
+                    tcp_trace!("received RST at the FIN");
+                    self.set_state(State::Closed);
+                    self.tuple = None;
+                    return None;
+                }
+                net_debug!("RST not at the next sequence number");
+                if self.state != State::SynReceived
+                    && window_start < segment_start
+                    && segment_start < window_end
+                {
+                    return self.challenge_ack_reply(cx, ip_repr, repr);
+                }
+                return None;
+            }
             _ => {
                 // https://www.rfc-editor.org/rfc/rfc9293.html#name-segment-acceptability-tests
                 let segment_in_window = match (
@@ -5648,7 +5680,7 @@ mod test {
             s,
             TcpRepr {
                 control: TcpControl::Rst,
-                seq_number: REMOTE_SEQ, // Wrong seq
+                seq_number: REMOTE_SEQ + 2, // in the window, not the next
                 ack_number: None,
                 ..SEND_TEMPL
             },
@@ -5680,7 +5712,7 @@ mod test {
             time 2000,
             TcpRepr {
                 control: TcpControl::Rst,
-                seq_number: REMOTE_SEQ, // Wrong seq
+                seq_number: REMOTE_SEQ + 3, // in the window, not the next
                 ack_number: None,
                 ..SEND_TEMPL
             },
@@ -5691,6 +5723,72 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+
+    // LEANDROS: resets outside the window, at its edges, and more than the limit of
+    // challenge ACKs in a second.
+    #[test]
+    fn test_established_rst_only_at_next_seq() {
+        let rst = |seq: TcpSeqNumber| TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: seq,
+            ack_number: None,
+            ..SEND_TEMPL
+        };
+        let next = REMOTE_SEQ + 1;
+        for seq in [next - 1, next - 1000, next + 64, next + 100_000] {
+            let mut s = socket_established();
+            send!(s, rst(seq), None);
+            assert_eq!(s.state, State::Established);
+        }
+        for seq in [next + 1, next + 63] {
+            let mut s = socket_established();
+            let ack = Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(next),
+                ..RECV_TEMPL
+            });
+            send!(s, time 1000, rst(seq), ack);
+            send!(s, time 1500, rst(seq), None);
+            send!(s, time 2000, rst(seq), ack);
+            assert_eq!(s.state, State::Established);
+            send!(s, time 2001, rst(next), None);
+            assert_eq!(s.state, State::Closed);
+        }
+    }
+
+    #[test]
+    fn test_syn_received_rst_only_at_next_seq() {
+        let mut s = socket_syn_received();
+        for seq in [REMOTE_SEQ + 2, REMOTE_SEQ, REMOTE_SEQ + 100_000] {
+            send!(
+                s,
+                TcpRepr {
+                    control: TcpControl::Rst,
+                    seq_number: seq,
+                    ack_number: Some(LOCAL_SEQ),
+                    ..SEND_TEMPL
+                },
+                None
+            );
+            assert_eq!(s.state, State::SynReceived);
+        }
+    }
+
+    #[test]
+    fn test_close_wait_rst_from_before_fin() {
+        let rst = |seq: TcpSeqNumber| TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: seq,
+            ack_number: None,
+            ..SEND_TEMPL
+        };
+        let mut s = socket_close_wait();
+        send!(s, rst(REMOTE_SEQ + 1 - 1), None);
+        assert_eq!(s.state, State::CloseWait);
+        send!(s, rst(REMOTE_SEQ + 1), None);
+        assert_eq!(s.state, State::Closed);
     }
 
     // =========================================================================================//

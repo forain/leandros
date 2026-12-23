@@ -373,11 +373,12 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 - Neighbours (`Cache::expects`, `note_request`): an ARP reply or neighbour advertisement updates an entry or answers a request of the last 8 s, it adds none otherwise. A neighbour solicitation fills the cache only when it asks for an address of ours.
 - `Routes::lookup`, `Cache::lookup` and `dispatch_ip` take any address: one that is no unicast address has no route.
 - TCP: segments from or to an address that is not unicast are dropped; the peer's MSS counts as at least 48.
+- TCP resets (RFC 5961 3.2): one at the next expected sequence number, or right behind the last data received out of order, closes the connection, one elsewhere in the window gets a challenge ACK (at most one a second for each connection), one outside is dropped. After the peer's FIN the number before it counts too (Linux tcp_reset_check).
 - DHCPv4: a router and a server must be unicast addresses; T1 and T2 count only within the lease; a lease lasts at least 20 s and is renewed after 10 s at the earliest.
 - A packet that leaves in fragments is written into a part of the fragment buffer as long as itself: behind a larger earlier one the checksum of a long echo reply covered old bytes.
 - An ICMP socket bound to a UDP port looks only at the quoted port, an error may quote no more than 8 bytes.
 
-Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
+Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted; `test_established_rst_bad_seq` uses numbers inside the window. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
 
 ## Interface addresses are checked, not asserted
 

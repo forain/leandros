@@ -479,6 +479,12 @@ pub fn any_ipv4_address() -> bool {
     t.iter().take(n).any(|r| r.cfg.is_some())
 }
 
+/// Append the address of every NIC to `out`.
+pub(crate) fn nic_addrs(out: &mut alloc::vec::Vec<[u8; 4]>) {
+    let n = netdev::count().min(MAX_NETIF);
+    out.extend(IFRT.lock().iter().take(n).filter_map(|r| r.cfg.map(|c| c.addr)));
+}
+
 /// True when `d` is the address of one of the NICs.
 pub(crate) fn is_nic_addr(d: [u8; 4]) -> bool {
     let n = netdev::count().min(MAX_NETIF);

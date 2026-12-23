@@ -15,6 +15,26 @@ pub(crate) fn l4_ports(f: &[u8]) -> Option<(u16, u16)> {
     Some((u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])))
 }
 
+/// A frame from outside that no other host may send: an IPv4 or IPv6 packet from or to a loopback
+/// address, or from one of the receiver's own (`own4`, `own6`). Linux's `ip_route_input` drops
+/// them as martians, `ip6_rcv` the loopback ones. Neighbour discovery may name an own address:
+/// that is how a duplicate is found.
+pub(crate) fn from_itself(f: &[u8], own4: &[[u8; 4]], own6: &[[u8; 16]]) -> bool {
+    const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    match f.get(12..14) {
+        Some([0x08, 0x00]) => match f.get(26..34) {
+            Some(a) => a[0] == 127 || a[4] == 127 || (a[..4] != [0; 4] && own4.iter().any(|o| a[..4] == o[..])),
+            None => false,
+        },
+        Some([0x86, 0xdd]) => match f.get(22..54) {
+            Some(a) => a[..16] == LO6 || a[16..] == LO6
+                || (own6.iter().any(|o| a[..16] == o[..]) && !(f[20] == 58 && f[21] == 255)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// The ICMPv6 message of `ip` (a whole IPv6 packet, maybe with padding behind it) when it is a
 /// valid neighbour discovery one: directly behind the header, hop limit 255, code 0, right
 /// checksum (RFC 4861 6.1, 7.1).

@@ -1971,6 +1971,29 @@ static int wire_bindchk(const char *a) {
     return 0;
 }
 
+/* Datagrams from the link whose source no other host has (::1, this NIC's own address) are refused;
+ * the same one from the router's address arrives. */
+static void test_own_source_refused(void) {
+    unsigned char ll[16], u[12];
+    struct sockaddr_in6 r = router_ll(), a; memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6; a.sin6_port = htons(7755);
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (!eth0_ll(ll) || s < 0 || bind(s, (struct sockaddr *)&a, sizeof a)) { CHECK("own_source_refused", 0); if (s >= 0) close(s); return; }
+    tmo(s, 3);
+    const unsigned char *src[3] = { LOOP6, ll, r.sin6_addr.s6_addr };
+    int e = 0;
+    for (int i = 0; i < 3; i++) {
+        put16(u, 7756); put16(u + 2, 7755); put16(u + 4, sizeof u); memcpy(u + 8, i == 2 ? "peer" : "self", 4);
+        e |= nic_send6(src[i], ll, 17, 64, u, sizeof u, 0);
+    }
+    char b[16];
+    int n = recv(s, b, sizeof b, 0);
+    CHECK("own_source_refused", e == 0 && n == 4 && !memcmp(b, "peer", 4));
+    tmo(s, 1);
+    CHECK("own_source_refused_none_left", recv(s, b, sizeof b, 0) < 0);
+    close(s);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "mtu")) return wire_mtu(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "bindchk")) return wire_bindchk(argv[2]);
@@ -2034,6 +2057,7 @@ int main(int argc, char **argv) {
     test_dhcp6_two_addrs();
     test_dhcp6_duid();
     test_vif_ns_if_inet6();
+    test_own_source_refused();
     printf("ip6test: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;
 }
