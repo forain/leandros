@@ -3159,6 +3159,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     loop {
         let file = vfs::fd_ref(pid, fd);
         let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
+        if r == MMAP_AGAIN && sched::signal::fatal_signal_pending() { return -4; } // no caller sees it
         if r != MMAP_AGAIN && (r != -9 || !vfs::fd_moved(pid, fd, &file)) { return r; }
     }
 }
@@ -13862,8 +13863,18 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
     // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
-    let r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32,
-        |f| { fds = f; sched::uaccess::write_user(pipefd_ptr, f) }) as isize;
+    // The store must not wait (see `pipe_new`), so it reads no page in: that is done before, and again if the page went
+    // meanwhile. Memory that may not be written stays EFAULT.
+    let mut r = -14;
+    for _ in 0..8 {
+        prefault_user(pipefd_ptr, 8);
+        r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32, |f| {
+            fds = f;
+            let b = (f[0] as u64 | (f[1] as u64) << 32).to_ne_bytes();
+            with_current_address_space_mut(|as_| as_.write_user_buf(pipefd_ptr, &b)).unwrap_or(false)
+        }) as isize;
+        if r != -14 || with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)) != Some(true) { break; }
+    }
     if SYSCALL_TRACE_FDS && r >= 0 {
         trace_fd("pipe2 r/w", fds[0] as usize, fds[1] as usize, flags, r);
     } else {

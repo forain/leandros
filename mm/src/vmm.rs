@@ -3570,12 +3570,6 @@ impl AddressSpace {
     /// space nobody runs in yet (the sigreturn trampoline).
     pub fn write_setup_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, true) }
 
-    /// Where a kernel store to the word at `va` lands, if the user may write there and the page is present.
-    pub fn writable_phys(&self, va: usize) -> Option<usize> {
-        self.find(va).filter(|r| r.flags.contains(PageFlags::WRITABLE))?;
-        self.virt_to_phys(va)
-    }
-
     fn write_buf(&mut self, user_va: usize, src: &[u8], setup: bool) -> bool {
         let mut offset = 0;
         while offset < src.len() {

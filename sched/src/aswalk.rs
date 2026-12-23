@@ -31,7 +31,7 @@
 //!    chunks of the copy restarts it), or the parent was itself such a child
 //!    and has been treated: the copy is right.
 
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use crate::runqueue;
 use crate::task::Pid;
 use crate::RUN_QUEUE;
@@ -51,22 +51,35 @@ static GATES: [Gate; 2] = [const { Gate { active: AtomicU64::new(0), gen: Atomic
 /// Forks whose child a walk could have missed, by [`Kind`] (diagnostics).
 pub static FORKS_REDONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Forks whose copy was complete, and those whose child is in the run queue (or was given up): see [`any`].
-static COPIED: AtomicU64 = AtomicU64::new(0);
-static ENQUEUED: AtomicU64 = AtomicU64::new(0);
+/// Forks between the end of their copy and the enqueue of the child, by the parity of the [`EPOCH`] they began in.
+static UNDER_WAY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The file [`maywrite`] asks about (its two names, see `AddressSpace::maps_maywrite`; both 0: nobody asks), and whether
+/// a fork copied a mapping of it meanwhile.
+static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static COPIED: AtomicBool = AtomicBool::new(false);
 
-/// Taken by a fork under the parent's `busy`, when the copy is complete; dropped when the child is enqueued.
-pub struct ForkMark { gen: [u64; 2], walking: [bool; 2] }
+/// Taken by a fork under the parent's `busy`, when the copy is complete; dropped as soon as the child is enqueued or given
+/// up, before the parent waits for anything the child does. A thread killed in between finishes this first.
+pub struct ForkMark { gen: [u64; 2], walking: [bool; 2], epoch: u64 }
 
 impl ForkMark {
     #[inline]
-    pub fn take() -> ForkMark {
-        COPIED.fetch_add(1, SeqCst);
+    pub fn take(parent: &mm::vmm::AddressSpace) -> ForkMark {
+        crate::ksync::must_finish_begin();
+        let epoch = loop {
+            let e = EPOCH.load(SeqCst);
+            UNDER_WAY[e as usize & 1].fetch_add(1, SeqCst);
+            if EPOCH.load(SeqCst) == e { break e; }
+            UNDER_WAY[e as usize & 1].fetch_sub(1, SeqCst);
+        };
+        let (key, vmo) = (ASKED[0].load(SeqCst), ASKED[1].load(SeqCst));
+        if (key != 0 || vmo != 0) && parent.maps_maywrite(key, vmo) { COPIED.store(true, SeqCst); }
         // `gen` first: a walk that begins between the two loads raises `active` before `gen`, so it is
         // seen either as walking now or as a newer generation later.
         let gen = [GATES[0].gen.load(SeqCst), GATES[1].gen.load(SeqCst)];
         let walking = [GATES[0].active.load(SeqCst) != 0, GATES[1].active.load(SeqCst) != 0];
-        ForkMark { gen, walking }
+        ForkMark { gen, walking, epoch }
     }
     /// Could a walk of `k` have missed the child? Ask with RUN_QUEUE held, in the hold that enqueues it.
     #[inline]
@@ -76,23 +89,28 @@ impl ForkMark {
 }
 
 impl Drop for ForkMark {
-    fn drop(&mut self) { ENQUEUED.fetch_add(1, SeqCst); }
+    fn drop(&mut self) {
+        UNDER_WAY[self.epoch as usize & 1].fetch_sub(1, SeqCst);
+        crate::ksync::must_finish_end();
+    }
 }
 
-/// Does `f` hold for the address space of any process? Also for one that a fork is about to enqueue: while there is such
-/// a fork, or one copied an address space during the walk, it is asked again. `None`: forks came without a break.
-/// Same locking rules as [`for_each`].
-pub fn any(mut f: impl FnMut(&mm::vmm::AddressSpace) -> bool) -> Option<bool> {
-    for _ in 0..1000 {
-        let done = ENQUEUED.load(SeqCst);
-        let quiet = COPIED.load(SeqCst) == done;
-        if quiet {
-            if visit_all(&mut |a| f(a) as usize) != 0 { return Some(true); }
-            if COPIED.load(SeqCst) == done { return Some(false); }
-        }
-        crate::yield_now("fork");
-    }
-    None
+/// Has any process a shared mapping of the file `key` / `vmo` that may be written (`AddressSpace::maps_maywrite`)? The
+/// caller keeps new ones from being mapped, and is the only one that asks; same locking rules as [`for_each`].
+///
+/// Then only a fork can make one. One that began before the epoch changed is waited for: its child is in the list of the
+/// walk. A later one sees what is asked and tells when the parent has such a mapping. If the walk meets a parent after it
+/// dropped its mapping, the fork that copied it came before that (both hold the parent's `busy`) and has told.
+pub fn maywrite(key: u64, vmo: u64) -> bool {
+    COPIED.store(false, SeqCst);
+    ASKED[0].store(key, SeqCst);
+    ASKED[1].store(vmo, SeqCst);
+    let old = EPOCH.fetch_add(1, SeqCst) as usize & 1;
+    while UNDER_WAY[old].load(SeqCst) != 0 { crate::yield_now("fork"); }
+    let found = visit_all(&mut |a| a.maps_maywrite(key, vmo) as usize) != 0;
+    ASKED[0].store(0, SeqCst);
+    ASKED[1].store(0, SeqCst);
+    found || COPIED.load(SeqCst)
 }
 
 /// Run `f` on the address space of every process and return the sum of its results. Takes each one's `busy`:
