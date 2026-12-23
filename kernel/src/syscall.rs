@@ -1706,7 +1706,7 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
     if fd >= net_server::SOCK_FD_BASE { return 10 << 24; }
     match vfs::vfs_get_node_kind(pid, fd) {
         Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring.index() as u32,
-        Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair as u32,
+        Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair.slot() as u32,
         Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
         Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
         Some(vfs::VnodeKind::DynamicDevice { dev_id, .. }) => (5 << 24) | dev_id,
@@ -16503,7 +16503,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // as a terminal: the VT/KD set is answered for THAT VT, as Linux does
         // on any VT fd. The two command tables are disjoint (0x56xx/0x4Bxx vs
         // 0x54xx), so nothing a pty answers is shadowed.
-        let vt_n = tty_server::pty::vt_of(pair as usize);
+        let vt_n = tty_server::pty::vt_of(pair);
         if vt_n != 0 && !is_master && tty_server::vt::owns_ioctl(cmd) {
             let len = tty_server::vt::ioctl_arg_len(cmd);
             if arg != 0 && !validate_user_buf(arg, len) { return -14; }
@@ -16512,7 +16512,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // `pty::ioctl` copies through its argument with the pool lock held,
         // so it is handed a kernel bounce buffer, never the user pointer.
         return tty_ioctl_bounce(cmd, arg, |karg| unsafe {
-            tty_server::pty::ioctl(pair as usize, is_master, cmd, karg)
+            tty_server::pty::ioctl(pair, is_master, cmd, karg)
         });
     }
 

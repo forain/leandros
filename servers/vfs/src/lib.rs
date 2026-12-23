@@ -74,6 +74,7 @@ pub mod cmdline_redact;
 pub mod ovl;
 mod tmppool;
 mod pipe;
+use tty_server::pty::PairId;
 pub use pipe::{RingId, pipe_end_of, pipe_ready, pipe_peek, pipe_consume, pipe_reserve, pipe_commit, pipe_to_pipe, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
 use pipe::pipe_drop_ref;
 mod procmem;
@@ -1777,7 +1778,7 @@ pub enum VnodeKind {
     /// behaviour a pipe already has — dup2, fork inheritance, O_NONBLOCK,
     /// epoll edges, SCM_RIGHTS — therefore applies unchanged, which is why
     /// each `VnodeKind::Pipe` arm in this file has a `Pty` neighbour.
-    Pty { pair: u16, is_master: bool },
+    Pty { pair: PairId, is_master: bool },
     /// Writable entry in the TmpFiles pool (idx into TMP_FILES).
     ///
     /// `ofd` names the shared open file description (`TMP_OFDS`) whose offset
@@ -2290,7 +2291,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
             let b = sched::poll_key_bit(pipe_end_key(*ring, *is_write));
             return local(if *rdwr { b | sched::poll_key_bit(pipe_wkey(*ring)) } else { b });
         }
-        VnodeKind::Pty { pair, .. }   => return local(poll_tag(poll_class::PTY, *pair as u32)),
+        VnodeKind::Pty { pair, .. }   => return local(poll_tag(poll_class::PTY, pair.slot() as u32)),
         VnodeKind::EventFd { slot }   => return local(poll_tag(poll_class::EVENTFD, *slot as u32)),
         VnodeKind::Mq { slot }        => return local(poll_tag(poll_class::MQ, *slot as u32)),
         VnodeKind::TimerFd { slot }   => return local(poll_tag(poll_class::TIMERFD, *slot as u32)),
@@ -2436,7 +2437,7 @@ pub fn steal_mounted_file(pid: u32, fd: usize) -> Option<(u32, u32)> {
 pub fn fd_object_identity(k: &VnodeKind) -> Option<(u8, u64)> {
     match *k {
         VnodeKind::Pipe { ring, is_write, .. } => Some((1, (ring.index() as u64) << 1 | is_write as u64)),
-        VnodeKind::Pty { pair, is_master } => Some((2, (pair as u64) << 1 | is_master as u64)),
+        VnodeKind::Pty { pair, is_master } => Some((2, (pair.slot() as u64) << 1 | is_master as u64)),
         VnodeKind::TmpFile { idx, .. } => Some((3, idx as u64)),
         VnodeKind::EventFd { slot } => Some((4, slot as u64)),
         VnodeKind::Mq { slot } => Some((8, slot as u64)),
@@ -4115,7 +4116,7 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         // as "my child exited". A fork that did not bump this would fire both
         // the moment the parent closed its copy.
         VnodeKind::Pty { pair, is_master } => {
-            tty_server::pty::add_ref(*pair as usize, *is_master);
+            tty_server::pty::add_ref(*pair, *is_master);
         }
         // eventfd/timerfd slots are pooled and shared across dup'd fds; bump the
         // slot refcount so the pool entry survives until the last fd closes.
@@ -4153,7 +4154,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
             pipe_drop_ref(*ring, *is_write, *rdwr);
         }
         VnodeKind::Pty { pair, is_master } => {
-            tty_server::pty::drop_ref(*pair as usize, *is_master);
+            tty_server::pty::drop_ref(*pair, *is_master);
         }
         // Symmetric with pipe_ref_inc: a dup2/dup3 that overwrites an open
         // eventfd/timerfd fd releases its slot reference; free the slot only
@@ -5292,11 +5293,11 @@ use core::sync::atomic;
 /// Distinct from the pipe (0x1000_0000) and tmpfs (0x2000_0000) ranges.
 pub const CONSOLE_INO: u64 = 0x3000_0000;
 
-/// Inode number of one end of pty `pair`, shared by `fstat` on the fd and
+/// Inode number of one end of the pty in pool slot `slot`, shared by `fstat` on the fd and
 /// `stat` on `/dev/ptmx` / `/dev/pts/N` — `ttyname()` compares the two and
 /// treats any disagreement as "not a tty".
-fn pty_ino(pair: u16, is_master: bool) -> u64 {
-    0x4000_0000 + (pair as u64) * 2 + if is_master { 1 } else { 0 }
+fn pty_ino(slot: usize, is_master: bool) -> u64 {
+    0x4000_0000 + (slot as u64) * 2 + if is_master { 1 } else { 0 }
 }
 
 struct RamEntry { path: &'static [u8], data: &'static [u8] }
@@ -6819,9 +6820,10 @@ fn pts_meta(n: usize) -> xattr::FileMeta {
     xattr::FileMeta { mode: 0o020000 | mode, uid, gid }
 }
 
-/// A fresh pair `n` from `/dev/ptmx`, opened by `pid`.
-fn pts_meta_init(n: usize, pid: u32) {
-    let (inst, _) = tty_server::pty::ident(n);
+/// A fresh `pair` from `/dev/ptmx`, opened by `pid`.
+fn pts_meta_init(pair: PairId, pid: u32) {
+    let (inst, _) = tty_server::pty::ident(pair);
+    let n = pair.slot();
     let (uid, gid, mode) = match devpts::opts(inst) {
         Some(o) => (if o.set_uid { o.uid } else { sched::fsuid_of(pid) },
                     if o.set_gid { o.gid } else { sched::fsgid_of(pid) }, o.mode),
@@ -6902,12 +6904,12 @@ fn pts_chown(pid: u32, n: usize, uid: u32, gid: u32) -> Message {
     ok_reply()
 }
 
-/// The `N` in `/dev/pts/N`, if `path` names an allocated pty slave.
+/// The pair behind `/dev/pts/N`, if `path` names an allocated pty slave.
 ///
 /// Returns `None` for `/dev/pts` itself (the directory), for a non-numeric or
 /// multi-component tail, and for a number no live master owns — so the caller
 /// falls through to the ordinary ENOENT rather than inventing a device.
-fn pts_number(path: &[u8]) -> Option<usize> {
+fn pts_number(path: &[u8]) -> Option<PairId> {
     match devpts::parse(path)? {
         (inst, devpts::Tail::Slave(n)) => tty_server::pty::find(inst, n),
         _ => None,
@@ -10965,11 +10967,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // master's existence, so a mis-sequenced open (no `unlockpt`) fails
             // loudly instead of quietly working. The node's owner and mode
             // (`PTS_META`) decide who may open it, as for any device node.
-            if !xattr::may_access(&pts_meta(n), &cred_of(pid), None, open_mask(flags)) {
+            if !xattr::may_access(&pts_meta(n.slot()), &cred_of(pid), None, open_mask(flags)) {
                 return err_reply(-13); // EACCES
             }
             if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
-            VnodeKind::Pty { pair: n as u16, is_master: false }
+            VnodeKind::Pty { pair: n, is_master: false }
         } else if is_tmp_path(path) && !is_tmpfs_root(path) {
             // ── Writable tmpfs file (/tmp, /dev/shm, /run/user) ──────────────────
             let writable = flags & (O_WRONLY | O_RDWR) != 0;
@@ -11752,7 +11754,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                 // nothing else will ever release it. For a master that leaks the
                 // whole pair permanently (alloc sets master_refs = 1).
                 VnodeKind::Pty { pair, is_master } => {
-                    tty_server::pty::drop_ref(pair as usize, is_master);
+                    tty_server::pty::drop_ref(pair, is_master);
                 }
                 // A mount server allocated a real open-file slot for this
                 // open, and that slot is now unreachable: no fd names it, so
@@ -11973,7 +11975,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             match pipe::read(ring_idx, buf, count) { Ok(n) => val_reply(n as u64), Err(e) => err_reply(e) }
         }
         VnodeKind::Pty { pair, is_master } => {
-            let (p, m) = (*pair as usize, *is_master);
+            let (p, m) = (*pair, *is_master);
             drop(tbls); // the pty pool lock is taken inside; never nest it under FD_TABLES
             // Both directions answer -EAGAIN for "nothing yet" and 0 for a real
             // end-of-input, which is exactly the contract the pipe arm above
@@ -11982,7 +11984,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 if m { tty_server::pty::master_read(p, buf, count) }
                 else { tty_server::pty::slave_read(p, buf, count) }
             };
-            if !m && n > 0 { tty_touch(p, false); }
+            if !m && n > 0 { tty_touch(p.slot(), false); }
             make_reply(n as i64)
         }
         VnodeKind::TmpFile { .. } => {
@@ -12299,7 +12301,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             val_reply(n as u64)
         }
         VnodeKind::Pty { pair, is_master } => {
-            let (p, m) = (*pair as usize, *is_master);
+            let (p, m) = (*pair, *is_master);
             drop(tbls);
             // Which direction a write takes is the whole difference between the
             // two ends: a master write runs the *input* discipline (ISIG,
@@ -12308,7 +12310,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 if m { tty_server::pty::master_write(p, buf, count) }
                 else { tty_server::pty::slave_write(p, buf, count) }
             };
-            if !m && n > 0 { tty_touch(p, true); }
+            if !m && n > 0 { tty_touch(p.slot(), true); }
             make_reply(n as i64)
         }
         // (an O_RDWR FIFO descriptor is a read end that holds a writer reference: it may write too; a plain O_RDONLY one may not)
@@ -12864,7 +12866,7 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             pipe_drop_ref(ring, is_write, rdwr);
         }
         VnodeKind::Pty { pair, is_master } => {
-            tty_server::pty::drop_ref(pair as usize, is_master);
+            tty_server::pty::drop_ref(pair, is_master);
         }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(slot, pid); }
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
@@ -13437,7 +13439,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
             pipe_drop_ref(ring, is_write, rdwr);
         }
         VnodeKind::Pty { pair, is_master } => {
-            tty_server::pty::drop_ref(pair as usize, is_master);
+            tty_server::pty::drop_ref(pair, is_master);
         }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(slot, pid); }
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
@@ -14171,7 +14173,7 @@ pub fn pty_get_peer(pid: u32, master_fd: usize, open_flags: u32) -> isize {
         let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return -9 };
         if !tbl.fds.used(master_fd) { return -9; }
         match tbl.fds[master_fd].kind {
-            VnodeKind::Pty { pair, is_master: true } => pair as usize,
+            VnodeKind::Pty { pair, is_master: true } => pair,
             // ENOTTY on anything else, including the slave end: Linux only
             // answers this on a ptmx fd.
             _ => return -25,
@@ -14183,7 +14185,7 @@ pub fn pty_get_peer(pid: u32, master_fd: usize, open_flags: u32) -> isize {
         let slot = get_or_create(pid, &mut tbls).and_then(|tbl| {
             tbl.alloc_fd().map(|f| {
                 tbl.fds.set(f, FdEntry {
-                    kind: VnodeKind::Pty { pair: pair as u16, is_master: false },
+                    kind: VnodeKind::Pty { pair, is_master: false },
                     // Only the two flags the caller can meaningfully ask for
                     // here; the access mode is implicit (a pty end is always
                     // read-write) and the rest are creation flags.
@@ -14580,7 +14582,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
                     loop { dg[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
                     while k > 0 { k -= 1; name[nlen] = dg[k]; nlen += 1; }
                 }
-                if let Some(r) = write_dirent(buf, off, count, pty_ino(n as u16, false),
+                if let Some(r) = write_dirent(buf, off, count, pty_ino(n, false),
                                               &name[..nlen], 2 /* DT_CHR */) {
                     off += r; pos += 1;
                 } else {
@@ -16257,7 +16259,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
         // producer is of its reader (DOOM paces its PCM pipe to pw-cat by it).
         VnodeKind::Pipe { ring, .. } => { let r = *ring; drop(tbls); pipe::lock(r).map_or(0, |r| r.count as i32) }
         VnodeKind::Pty { pair, is_master } => {
-            let (p, m) = (*pair as usize, *is_master); drop(tbls);
+            let (p, m) = (*pair, *is_master); drop(tbls);
             tty_server::pty::readable_bytes(p, m) as i32
         }
         VnodeKind::RamFile { data, is_dir, .. } => {
@@ -16441,9 +16443,9 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
         // "a complete line is queued" rule, so an epoll consumer is never woken
         // for a readability the following read denies.
         VnodeKind::Pty { pair, is_master } => {
-            let (p, m) = (*pair as usize, *is_master);
+            let (p, m) = (*pair, *is_master);
             (tty_server::pty::poll_mask(p, m), tty_server::pty::seq(p),
-             sched::poll_tag(sched::poll_class::PTY, p as u32))
+             sched::poll_tag(sched::poll_class::PTY, p.slot() as u32))
         }
         // A FUSE file: the daemon answers (FUSE_POLL); FUSE_NOTIFY_POLL wakes the pollers (broadcast tag).
         VnodeKind::MountedFile { port, file_id } if fuse_port(*port) => {
@@ -17402,9 +17404,9 @@ fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Me
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
     let kind = if !is_blk && (136..=143).contains(&major) {
-        let n = ((major - 136) * 256 + minor) as usize;
+        let Some(n) = tty_server::pty::find(0, ((major - 136) * 256 + minor) as usize) else { return err_reply(-6) }; // ENXIO
         if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
-        VnodeKind::Pty { pair: n as u16, is_master: false }
+        VnodeKind::Pty { pair: n, is_master: false }
     } else {
         match cdev::dev_open(pid, is_blk, major, minor, flags, None) {
             Ok(k) => k,
@@ -17432,7 +17434,7 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32) -> Message {
         Err(e) => {
             match kind {
                 VnodeKind::DynamicDevice { port, dev_id, open_id } => device_close(port, dev_id, open_id),
-                VnodeKind::Pty { pair, is_master } => tty_server::pty::drop_ref(pair as usize, is_master),
+                VnodeKind::Pty { pair, is_master } => tty_server::pty::drop_ref(pair, is_master),
                 _ => {}
             }
             err_reply(e)
@@ -18017,7 +18019,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
             None => err_reply(-2), // ENOENT
         };
     }
-    if let Some(n) = pts_number(raw) { return pts_chmod(pid, n, mode); }
+    if let Some(n) = pts_number(raw) { return pts_chmod(pid, n.slot(), mode); }
     // Mounted filesystems (e.g. f2fs on / or /data) now persist mode changes
     // themselves — this used to be a blanket EROFS regardless of mount, which
     // is what made `chmod 640 /data/f` fail even though writes/mkdir/rm all
@@ -18106,8 +18108,8 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
             call_port(port, proxy)
         }
-        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
-            pts_chmod(pid, pair as usize, mode)
+        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 => {
+            pts_chmod(pid, pair.slot(), mode)
         }
         // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
         VnodeKind::Pipe { ring, .. } => {
@@ -18143,7 +18145,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
             None => err_reply(-2), // ENOENT
         };
     }
-    if let Some(n) = pts_number(raw) { return pts_chown(pid, n, uid, gid); }
+    if let Some(n) = pts_number(raw) { return pts_chown(pid, n.slot(), uid, gid); }
     // See handle_chmod: mounted filesystems now persist owner changes too.
     if let Some(port) = find_mount_port(raw) {
         let mut proxy = Message::empty();
@@ -18174,8 +18176,8 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             proxy.data[16..24].copy_from_slice(&(gid as u64).to_le_bytes());
             call_port(port, proxy)
         }
-        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
-            pts_chown(pid, pair as usize, uid, gid)
+        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 => {
+            pts_chown(pid, pair.slot(), uid, gid)
         }
         _ => err_reply(-1),
     }
@@ -19549,7 +19551,7 @@ fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
         tbl.fds[fd].kind
     };
     match kind {
-        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 =>
+        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 =>
             stat_dev_of_path(b"/dev/pts/0"),
         VnodeKind::Pty { .. } | VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. }
         | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom
@@ -19647,11 +19649,11 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // A pty slave reports its node's owner and mode (`PTS_META`), exactly as
     // stat("/dev/pts/N") does.
     if let VnodeKind::Pty { pair, is_master: false } = kind {
-        if tty_server::pty::vt_of(pair as usize) == 0 {
-            let m = pts_meta(pair as usize);
-            write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, pty_ino(pair, false), m.uid, m.gid,
+        if tty_server::pty::vt_of(pair) == 0 {
+            let m = pts_meta(pair.slot());
+            write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, pty_ino(pair.slot(), false), m.uid, m.gid,
                                  char_dev_rdev(&kind));
-            tty_stat_times(stat_ptr, pair as usize);
+            tty_stat_times(stat_ptr, pair.slot());
             return ok_reply();
         }
     }
@@ -19682,8 +19684,8 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         VnodeKind::Pty { pair, is_master } => {
             // A VT session's slave IS `/dev/ttyN`: same inode stat() on the
             // path reports, or ttyname() rejects it.
-            match tty_server::pty::vt_of(pair as usize) {
-                0 => (S_IFCHR | 0o620, 0, pty_ino(pair, is_master)),
+            match tty_server::pty::vt_of(pair) {
+                0 => (S_IFCHR | 0o620, 0, pty_ino(pair.slot(), is_master)),
                 n => (S_IFCHR | 0o620, 0, VT_INO_BASE + n as u64),
             }
         }
@@ -19788,8 +19790,8 @@ const TTY_NODE_FD: usize = usize::MAX;
 fn char_dev_rdev(kind: &VnodeKind) -> u64 {
     match *kind {
         VnodeKind::Pty { is_master: true, .. } => makedev(5, 2),
-        VnodeKind::Pty { pair, .. } => match tty_server::pty::vt_of(pair as usize) {
-            0 => pts_rdev(tty_server::pty::ident(pair as usize).1 as u32),
+        VnodeKind::Pty { pair, .. } => match tty_server::pty::vt_of(pair) {
+            0 => pts_rdev(tty_server::pty::ident(pair).1 as u32),
             n => makedev(4, n as u32),
         },
         VnodeKind::DevStdio { target_fd: TTY_NODE_FD } => makedev(5, 0),
@@ -19899,8 +19901,8 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if devtmpfs::on() && path == b"/dev/tty" {
         if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
             let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
-            write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n as u16, false), 0, 0, rdev);
-            tty_stat_times(stat_ptr, n);
+            write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n.slot(), false), 0, 0, rdev);
+            tty_stat_times(stat_ptr, n.slot());
             return ok_reply();
         }
     }
@@ -20026,8 +20028,8 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             if lookup_path == b"/dev/tty" {
                 if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
                     let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
-                    write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n as u16, false), 0, 0, rdev);
-                    tty_stat_times(stat_ptr, n);
+                    write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n.slot(), false), 0, 0, rdev);
+                    tty_stat_times(stat_ptr, n.slot());
                     return ok_reply();
                 }
             }
@@ -20077,9 +20079,9 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             return ok_reply();
         }
         if let Some(n) = pts_number(lookup_path) {
-            let m = pts_meta(n);
-            write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, pty_ino(n as u16, false), m.uid, m.gid, pts_rdev(tty_server::pty::ident(n).1 as u32));
-            tty_stat_times(stat_ptr, n);
+            let m = pts_meta(n.slot());
+            write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, pty_ino(n.slot(), false), m.uid, m.gid, pts_rdev(tty_server::pty::ident(n).1 as u32));
+            tty_stat_times(stat_ptr, n.slot());
             return ok_reply();
         }
         // Block device nodes. Must agree byte for byte with what `handle_fstat`
@@ -20218,8 +20220,8 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             // both ends must name the path they were opened by, not an
             // "anon_inode" placeholder.
             VnodeKind::Pty { is_master: true, .. } => FdInfo::Static(b"/dev/ptmx"),
-            VnodeKind::Pty { pair, is_master: false } => match tty_server::pty::vt_of(*pair as usize) {
-                0 => FdInfo::PtsSlave(tty_server::pty::ident(*pair as usize).1),
+            VnodeKind::Pty { pair, is_master: false } => match tty_server::pty::vt_of(*pair) {
+                0 => FdInfo::PtsSlave(tty_server::pty::ident(*pair).1),
                 2 => FdInfo::Static(b"/dev/tty2"), 3 => FdInfo::Static(b"/dev/tty3"),
                 4 => FdInfo::Static(b"/dev/tty4"), 5 => FdInfo::Static(b"/dev/tty5"),
                 _ => FdInfo::Static(b"/dev/tty6"),

@@ -45,6 +45,7 @@ mod nr {
     pub const SOCKETPAIR: usize = 53;
     pub const TEE: usize = 276;
     pub const SPLICE: usize = 275;
+    pub const IOCTL: usize = 16;
     pub const MKNODAT: usize = 259;
     pub const UNLINKAT: usize = 263;
 }
@@ -64,6 +65,7 @@ mod nr {
     pub const SOCKETPAIR: usize = 199;
     pub const TEE: usize = 77;
     pub const SPLICE: usize = 76;
+    pub const IOCTL: usize = 29;
     pub const MKNODAT: usize = 33;
     pub const UNLINKAT: usize = 35;
 }
@@ -426,6 +428,74 @@ unsafe fn closed_under_calls() -> bool {
     ok
 }
 
+/// A pty pair, both ends non-blocking, without any processing.
+unsafe fn raw_pair() -> Option<(i32, i32)> {
+    const AT: usize = -100isize as usize;
+    let m = sc6(nr::OPENAT, AT, b"/dev/ptmx\0".as_ptr() as usize, 2 | 0o400 | O_NONBLOCK, 0, 0, 0);
+    if m < 0 { return None; }
+    let (zero, mut t) = (0i32, [0u32; 16]);
+    sc6(nr::IOCTL, m as usize, 0x4004_5431 /* TIOCSPTLCK */, &zero as *const i32 as usize, 0, 0, 0);
+    let s = sc6(nr::IOCTL, m as usize, 0x5441 /* TIOCGPTPEER */, 2 | 0o400 | O_NONBLOCK, 0, 0, 0);
+    if s < 0 { close(m as i32); return None; }
+    sc6(nr::IOCTL, s as usize, 0x5401 /* TCGETS */, t.as_mut_ptr() as usize, 0, 0, 0);
+    (t[0], t[1], t[3]) = (0, 0, 0); // input, output and local flags
+    sc6(nr::IOCTL, s as usize, 0x5402 /* TCSETS */, t.as_ptr() as usize, 0, 0, 0);
+    Some((m as i32, s as i32))
+}
+static PT: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
+static PT_STOP: AtomicU32 = AtomicU32::new(0);
+extern "C" fn busy_pty(arg: *mut u8) -> *mut u8 {
+    unsafe {
+        let mut b = [b'A'; 128];
+        let end = arg as usize;
+        while PT_STOP.load(SeqCst) == 0 {
+            let fd = PT[end & 1].load(SeqCst);
+            if end < 2 { wr(fd, b.as_ptr() as usize, 128); } else { rd(fd, b.as_mut_ptr() as usize, 128); b = [b'A'; 128]; }
+        }
+    }
+    core::ptr::null_mut()
+}
+/// [`closed_under_calls`] for the two ends of a pty.
+unsafe fn pty_closed_under_calls() -> bool {
+    let t = &*(sc6(nr::MMAP, 0, PAGE, PROT_RW, 0x21, usize::MAX, 0) as *const Two);
+    let other = fork();
+    if other == 0 {
+        let (v, mut r) = ([b'V'; 256], [0u8; 512]);
+        while t.ask.load(SeqCst) != u32::MAX {
+            let Some((m, s)) = raw_pair() else { nap(20); continue };
+            let mut ok = true;
+            for (from, to) in [(s, m), (m, s)] {
+                ok &= wr(from, v.as_ptr() as usize, 256) == 256;
+                ok &= rd(to, r.as_mut_ptr() as usize, 512) == 256 && r[..256] == v;
+            }
+            if !ok { t.bad.fetch_add(1, SeqCst); }
+            t.made.fetch_add(1, SeqCst);
+            close(m);
+            close(s);
+        }
+        _exit(0);
+    }
+    let (mut ok, mut th) = (true, [0usize; 4]);
+    for (k, x) in th.iter_mut().enumerate() { ok &= pthread_create(x, core::ptr::null(), busy_pty, k as *mut u8) == 0; }
+    let t0 = now_ns();
+    while now_ns() - t0 < 2_000_000_000 {
+        let Some((m, s)) = raw_pair() else { continue };
+        PT[0].store(m, SeqCst);
+        PT[1].store(s, SeqCst);
+        wr(s, b"AAAA".as_ptr() as usize, 4);
+        close(m);
+        close(s);
+    }
+    PT_STOP.store(1, SeqCst);
+    for x in th { pthread_join(x, core::ptr::null_mut()); }
+    t.ask.store(u32::MAX, SeqCst);
+    let mut st = 0i32;
+    waitpid(other, &mut st, 0);
+    ok &= st == 0 && t.bad.load(SeqCst) == 0 && t.made.load(SeqCst) > 100;
+    puts(if ok { b"pipebw: pty_closed_under_calls PASS\n" } else { b"pipebw: pty_closed_under_calls FAIL\n" });
+    ok
+}
+
 extern "C" fn idle(_: *mut u8) -> *mut u8 { loop { unsafe { nap(100_000); } } }
 /// A process of two threads is killed while one waits in a splice for its source, or in the open of a FIFO. What it had
 /// taken of the pipe is free again: all of its space, and the FIFO has no writer.
@@ -511,6 +581,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     let atomic = atomic_writers();
     let closed = closed_under_calls();
     let killed = killed_waiting();
+    let pty = pty_closed_under_calls();
     // ~500 separate VMAs (alternating protections defeat merging), touched.
     for i in 0..500 {
         let a = map(8192, if i & 1 == 0 { PROT_RW } else { PROT_R });
@@ -530,7 +601,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     }
     let fw = full_write(buf);
     puts(if fw { b"pipebw: full_write PASS\n" } else { b"pipebw: full_write FAIL\n" });
-    let ok = absent && atomic && closed && killed && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
+    let ok = absent && atomic && closed && killed && pty && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
     puts(if ok { b"pipebw: PASS\n" } else { b"pipebw: FAIL\n" });
     if ok { 0 } else { 1 }
 }
