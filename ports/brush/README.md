@@ -115,20 +115,22 @@ waited for. Tests: `suspend_and_fg_pipeline_parts_run_by_the_shell` and
 `0009-jobs-run-lists-in-the-background-in-processes-…`: a list in the background (`( ... ) &`, `a && b &`, a loop,
 function, builtin or pipeline with `&`) was a task inside the shell and ended with it: when a script went on with `exec`, or
 just ended. It is now a process like the parts of 0008, in every shell: it has its whole state before the shell goes on,
-`$!` is its id, `kill` reaches it, and `exec` inside `( ... ) &` replaces it. A single program (`prog &`) is started as
-before; `exec` and the end of the shell wait up to 10 s until such a program has started (`prog "$(slow)" & exec other`).
-`$!` is that program and not a command in its arguments, so the shell waits for them, up to 2 s, before it goes on.
+`$!` is its id, `kill` reaches it, and `exec` inside `( ... ) &` replaces it.
 `wait PID` works (`wait $!`) and has the status of the job, also when it ended before.
 Without `/proc` (a bare chroot) the lists stay tasks. Cost: one start of brush per list. Tests: `background_jobs.yaml`, suite `regress`.
+
+`0010-jobs-every-background-command-has-its-process-at-onc`: 0009 still started a single program (`prog &`) from the shell
+itself, and waited up to 2 s for it. On a slow disk, with a FIFO (`cat <fifo &`) or a slow `"$(...)"` the shell went on with
+an empty `$!`. Now every background command gets its process first, as with `fork`, without a time limit; there it opens its
+redirections and expands its words, and the program then replaces the process, so `$!` is its id. A `<(list)` of it is a
+process too. If the process cannot be started, the shell says so and a script ends, as in bash. Without `/proc` a single
+program still has the 2 s. Cost: one start of brush per `&`.
 
 ## Known limits (upstream architecture, not regressions)
 
 * `( ... )` in the foreground that is not part of a pipeline runs inside the
   shell: ^Z reaches only the program running in it.
-* `$name &` where the name comes out of an expansion and is a function or a
-  builtin, `prog <(list) &`, `coproc`, and a program that a foreground
-  `( prog "$(slow)" & )` has not started after 2 s keep tasks inside the
-  shell, which end with it.
+* `coproc` keeps its task inside the shell, which ends with it.
 * A background list does not ignore SIGINT as bash's does without job control:
   ^C on the script ends it too.
 * An EXIT trap that a background list sets is not run.
