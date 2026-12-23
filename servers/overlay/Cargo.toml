@@ -10,3 +10,4 @@ crate-type = ["rlib"]
 [dependencies]
 spin   = { workspace = true }
 fscore = { path = "../fscore", default-features = false }
+xattr  = { path = "../xattr" }

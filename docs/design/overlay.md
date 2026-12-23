@@ -182,6 +182,14 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   Linux: a rename completes the data instead of writing a redirect on the file; file redirects written by Linux are followed.
 * ovltest group `_Z_`, host tests `metacopy_*` and `volatile_marks_the_workdir`; podman on it: suite `podovl`.
 
+### Modes and ACLs
+
+* A new object's mode and ACLs are computed from its real parent (`OvlFs::created`, `xattr::acl_create`): the caller's umask,
+  or the parent's default ACL in its place. They are set on the object in the workdir, before the rename. `work` itself
+  has no ACLs; they are removed at mount. Test: `ovlmode` (runtests.py) compares with plain f2fs.
+* Copy-up copies all ACLs and `security.*` attributes or fails, and the lower object stays (Linux `ovl_must_copy_xattr`). Of
+  the other attributes, those that the upper file system does not have or the mounter may not set are left out.
+
 ### redirect_dir (lane ovlwrite)
 
 * `redirect_dir=on` lets a merged or lower directory be renamed instead of `EXDEV`: the directory is copied up (no data),

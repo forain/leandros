@@ -1015,6 +1015,7 @@ version = "0.1.0"
 dependencies = [
  "fscore",
  "spin",
+ "xattr",
 ]
 
 [[package]]

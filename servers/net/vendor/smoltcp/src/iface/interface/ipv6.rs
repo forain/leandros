@@ -219,7 +219,11 @@ impl InterfaceInner {
                         {
                             return HopByHopResponse::Discard(param_problem());
                         }
-                        _ => unreachable!(),
+                        // LEANDROS: to a multicast address: no answer (RFC 8200 4.2).
+                        Ipv6OptionFailureType::DiscardSendUnicast
+                        | Ipv6OptionFailureType::Unknown(_) => {
+                            return HopByHopResponse::Discard(None);
+                        }
                     }
                 }
             }

@@ -70,6 +70,14 @@ pub fn unmark_volatile(work: &fscore::stack::Layer, cx: &Cx) {
 struct Changing<'a>(&'a Node);
 impl Drop for Changing<'_> { fn drop(&mut self) { self.0.changes.fetch_add(1, Ordering::SeqCst); } }
 
+/// Without these a copy would give rights that the original does not: the group bits of a mode with an ACL are the ACL's mask
+/// (Linux `ovl_must_copy_xattr`).
+fn must_copy(ns: XattrNs, name: &[u8]) -> bool {
+    ns == XattrNs::Security || ns == XattrNs::System && (name == b"posix_acl_access" || name == b"posix_acl_default")
+}
+/// The answers for any other attribute that a file system does not have, or that the mounter may not use.
+fn may_lack(e: Errno) -> bool { e == EOPNOTSUPP || e == EPERM }
+
 impl OvlFs {
     fn ufs(&self) -> &Arc<dyn Fs> { &self.layers[0].fs }
 
@@ -250,12 +258,16 @@ impl OvlFs {
         for full in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
             if full.starts_with(b"trusted.overlay.") || full.starts_with(b"user.overlay.") { continue; }
             let Some((ns, rest)) = ns_split(full) else { continue };
+            let must = must_copy(ns, rest);
             let mut v = Vec::new();
-            if src_l.reading(|fs| fs.xattr_get(src, ns, rest, &mut v)).is_err() { continue; }
+            match src_l.reading(|fs| fs.xattr_get(src, ns, rest, &mut v)) {
+                Ok(_) => {}
+                Err(e) if e == ENODATA || !must && may_lack(e) => continue,
+                Err(e) => return Err(e),
+            }
             match self.layers[0].changing(|fs| fs.xattr_set(dst, ns, rest, &v, 0)) {
-                Ok(()) => {}
-                Err(e) if e == ENOSPC => return Err(e),
-                Err(_) => {} // security./system. the mounter may not set, or a codec the upper fs lacks
+                Err(e) if must || !may_lack(e) => return Err(e),
+                _ => {}
             }
         }
         Ok(())
@@ -449,6 +461,25 @@ impl OvlFs {
 
     fn dir_empty(&self, ino: u64) -> R<bool> { Ok(self.build_snapshot(ino)?.len() <= 2) }
 
+    /// What a new object in upper directory `pup` gets (Linux `ovl_create_or_link`: `posix_acl_create` with the parent): its
+    /// permission bits, and the ACLs to set on it. `mode` is the caller's (`xattr::pack_create_mode`, with the umask). Asked here
+    /// because the object is made in the workdir: the upper file system sees neither the parent's default ACL nor the umask.
+    fn created(&self, pup: Ino, nn: &NewNode<'_>, mode: u32) -> R<(u32, Vec<(&'static [u8], Vec<u8>)>)> {
+        let mut acls = Vec::new();
+        if matches!(nn, NewNode::Symlink(_)) { return Ok((0o777, acls)); }
+        let mut dacl = Vec::new();
+        match self.layers[0].reading(|fs| fs.xattr_get(pup, XattrNs::System, b"posix_acl_default", &mut dacl)) {
+            Ok(_) => {}
+            Err(e) if e == ENODATA || e == EOPNOTSUPP => dacl.clear(),
+            Err(e) => return Err(e),
+        }
+        let (mode, umask) = xattr::unpack_create_mode(mode as u64);
+        let c = xattr::acl_create(Some(&dacl), mode, umask, matches!(nn, NewNode::Dir));
+        if c.access_len != 0 { acls.push((&b"posix_acl_access"[..], c.access[..c.access_len].to_vec())); }
+        if c.inherit_default { acls.push((&b"posix_acl_default"[..], dacl)); }
+        Ok((c.mode as u32, acls))
+    }
+
     pub(crate) fn w_create(&self, dir: Ino, name: &[u8], nn: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         if !self.rw { return Err(EROFS); }
         if matches!(nn, NewNode::Tmpfile | NewNode::Whiteout) { return Err(EOPNOTSUPP); }
@@ -460,6 +491,7 @@ impl OvlFs {
         let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
+        let (mode, acls) = self.created(pup, &nn, mode)?;
         let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
         let (is_dir, is_link) = (matches!(nn, NewNode::Dir), matches!(nn, NewNode::Symlink(_)));
         // In a setgid directory a new object takes the directory's group, a new directory the bit too (Linux
@@ -483,6 +515,7 @@ impl OvlFs {
             if mode & 0o6000 != 0 && !is_link && (chowned || e.attr.mode & 0o6000 != mode & 0o6000) {
                 fs.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: e.attr.mode & 0o1777 | mode & 0o6000, ..SetAttr::default() }, &self.cx)?;
             }
+            for (acl, v) in &acls { self.layers[0].changing(|fs| fs.xattr_set(e.ino, XattrNs::System, acl, v, 0))?; }
             if opaque {
                 self.layers[0].changing(|fs| fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.opaque", b"y", 0))?;
             }
