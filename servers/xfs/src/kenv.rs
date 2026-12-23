@@ -91,16 +91,9 @@ mod imp {
     pub fn makedev(major: u32, minor: u32) -> u64 { vfs_server::makedev(major, minor) }
 
     /// Console log line (no newline added).
-    pub fn log(s: &str) { for b in s.bytes() { unsafe { arch_serial_putc(b); } } }
+    pub fn log(s: &str) { sched::conline::puts(s) }
     /// Decimal number on the console log.
-    pub fn log_dec(mut v: u64) {
-        let mut b = [0u8; 20];
-        let mut i = b.len();
-        if v == 0 { i -= 1; b[i] = b'0'; }
-        while v > 0 { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; }
-        for &c in &b[i..] { unsafe { arch_serial_putc(c); } }
-    }
-    extern "C" { fn arch_serial_putc(c: u8); }
+    pub fn log_dec(v: u64) { sched::conline::dec(v) }
 }
 #[cfg(feature = "kernel")]
 pub use imp::*;

@@ -3649,19 +3649,9 @@ struct Run { off: usize, phys: u32, nblk: usize }
 // site names the table it actually exhausted — the same contract, and the same
 // once-per-boot budget, as `report_fd_tables_full` in servers/vfs.
 
-extern "C" { fn arch_serial_putc(c: u8); }
+fn dbg_str(msg: &str) { sched::conline::puts(msg) }
 
-fn dbg_str(msg: &str) {
-    for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) }; }
-}
-
-fn dbg_dec(mut v: usize) {
-    if v == 0 { unsafe { arch_serial_putc(b'0') }; return; }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    while v > 0 { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; }
-    for &b in &buf[i..] { unsafe { arch_serial_putc(b) }; }
-}
+fn dbg_dec(v: usize) { sched::conline::dec(v as u64) }
 
 /// A mount's open-file array is full, so `open` returns ENFILE. This is
 /// `f2fs::MAX_OPEN_FILES` — a per-mount, system-wide pool that directories

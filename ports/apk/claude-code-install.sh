@@ -44,7 +44,7 @@ SUM="${CLAUDE_CODE_SHA512:-}"
 if [ "$VER" = latest ] || [ -z "$SUM" ]; then
   META="$ROOT/tmp/claude-code-meta.json"
   say "registry lookup: $REG/$VER"
-  chroot "$ROOT" /usr/bin/curl -fsSL --retry 3 -o /tmp/claude-code-meta.json "$REG/$VER"
+  chroot "$ROOT" /usr/bin/curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /tmp/claude-code-meta.json "$REG/$VER"
   # the metadata is one JSON object; pick "version" and dist.integrity
   # (the LeandrOS root has no sed/tr/head: busybox of the Alpine root does the parsing)
   BB="chroot $ROOT /bin/busybox"
@@ -73,7 +73,7 @@ else
   say "fetch $URL"
   # Alpine's curl, inside the root: the LeandrOS image has no curl of its own.
   # It only needs DNS (alpine-sysroot copied resolv.conf) and the CA bundle.
-  chroot "$ROOT" /usr/bin/curl -fL --retry 3 -o "${TGZ#"$ROOT"}" "$URL"
+  chroot "$ROOT" /usr/bin/curl -fL --retry 5 --retry-delay 2 --retry-all-errors -o "${TGZ#"$ROOT"}" "$URL"
   echo "$SUM  ${TGZ#"$ROOT"}" > "$ROOT/tmp/claude-code.sha512"
   chroot "$ROOT" /bin/busybox sha512sum -c /tmp/claude-code.sha512
   mkdir -p "$ROOT$DEST"

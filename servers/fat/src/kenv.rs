@@ -1,5 +1,5 @@
 //! `kenv`: the kernel services the fat server uses, and the only file of this crate that names a kernel crate
-//! (`drivers`, `mm`). Everything else sees the kernel through these few functions, so the same sources build as the
+//! (`drivers`, `mm`, `sched`). Everything else sees the kernel through these few functions, so the same sources build as the
 //! loadable module `modules/fat` over a `kmod-kapi` implementation of the same set. There is no write, flush or discard
 //! call here on purpose: the server cannot change the device.
 
@@ -12,16 +12,9 @@ mod imp {
     #[inline]
     pub fn blk_geometry(dev: usize) -> Option<(u32, u64)> { drivers::blkdev::raw_geometry(dev) }
     /// Console log line (no newline added).
-    pub fn log(s: &str) { for b in s.bytes() { unsafe { arch_serial_putc(b); } } }
+    pub fn log(s: &str) { sched::conline::puts(s) }
     /// Decimal number on the console log.
-    pub fn log_dec(mut v: u64) {
-        let mut b = [0u8; 20];
-        let mut i = b.len();
-        if v == 0 { i -= 1; b[i] = b'0'; }
-        while v > 0 { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; }
-        for &c in &b[i..] { unsafe { arch_serial_putc(c); } }
-    }
-    extern "C" { fn arch_serial_putc(c: u8); }
+    pub fn log_dec(v: u64) { sched::conline::dec(v) }
 }
 #[cfg(feature = "kernel")]
 pub use imp::*;
