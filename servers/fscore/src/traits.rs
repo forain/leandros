@@ -159,6 +159,15 @@ pub trait InodeOps {
     /// Appends NUL-terminated full names (`user.foo\0`).
     fn xattr_list(&self, _ino: Ino, _out: &mut Vec<u8>) -> R<()> { Ok(()) }
     fn xattr_remove(&self, _ino: Ino, _ns: XattrNs, _name: &[u8]) -> R<()> { Err(EOPNOTSUPP) }
+    /// Set (`Some`) or remove an attribute, only while the inode is as in `seen` ([`SetAttr::same`]), else EAGAIN. A filesystem
+    /// that keeps attributes compares in the hold that makes the change; here it is only just before.
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        if seen.mask & sa::IF_SAME != 0 {
+            let a = self.getattr(ino)?;
+            if !seen.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
+        }
+        match v { Some(v) => self.xattr_set(ino, ns, name, v, flags), None => self.xattr_remove(ino, ns, name) }
+    }
     /// Permission gate of a node whose `Attr::attributes` carries `ATTR_GATED` (never asked for others): `Ok` lets the walk
     /// search / follow / readlink it. Runs on dcache hits too, so a cached lookup cannot bypass it.
     fn gate(&self, _ino: Ino, _a: Access, _cx: &Cx) -> R<()> { Ok(()) }

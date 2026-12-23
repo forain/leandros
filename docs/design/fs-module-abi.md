@@ -275,6 +275,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **Shown inode number (appended after `page_mkwrite`).** `stat_ino(sb, ino) -> st_ino` is `SuperOps::stat_ino`: a filesystem whose nodes share an inode number (the names of a lower hard link in an overlay) gives them numbers from `INO_ALIAS` (0xff << 56) on, and `Serve` asks for the number to show, for those only. It answers from memory; an empty slot shows the number itself.
 
+**Compared attribute changes (appended after `unpin_inode`).** `xattr_change(sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 | -errno` is `InodeOps::xattr_change`: an `xattr_set`, or with `KXA_REMOVE` in the flags an `xattr_remove`, that is made only while the inode has the owner, group and mode in `seen` (else -EAGAIN). A table with this slot also has to honour `sa::IF_SAME` in `setattr` and `setattr_fh`; for a table without it the kernel compares just before the call and clears the flag. A table with fewer slots than the kernel knows is logged at registration.
+
 ## ABI v6 (lane fsabi6)
 
 Design: orch/designs/fsmodabi.md. Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.

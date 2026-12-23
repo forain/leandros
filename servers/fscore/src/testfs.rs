@@ -151,6 +151,14 @@ impl SuperOps for RamFs {
     }
 }
 
+impl RamFs {
+    fn xattr_drop(&self, ino: Ino, ns: XattrNs, name: &[u8], seen: &SetAttr) -> R<()> {
+        let mut i = self.inner.lock();
+        let n = i.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
+        n.xattrs.remove(&(ns_idx(ns), name.to_vec())).map(|_| ()).ok_or(ENODATA)
+    }
+}
 impl InodeOps for RamFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         let r = {
@@ -362,10 +370,15 @@ impl InodeOps for RamFs {
         Ok(v.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, ns, name, Some(v), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let Some(v) = v else { return self.xattr_drop(ino, ns, name, seen) };
         if name.is_empty() { return Err(EINVAL); }
         if name.len() > NAME_MAX { return Err(ERANGE); }
         let mut i = self.inner.lock();
         let n = i.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
         let exists = n.xattrs.contains_key(&key);
         if flags & 1 != 0 && exists { return Err(EEXIST); }
@@ -384,9 +397,7 @@ impl InodeOps for RamFs {
         Ok(())
     }
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        let mut i = self.inner.lock();
-        let n = i.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
-        n.xattrs.remove(&(ns_idx(ns), name.to_vec())).map(|_| ()).ok_or(ENODATA)
+        self.xattr_drop(ino, ns, name, &SetAttr::default())
     }
 }
 

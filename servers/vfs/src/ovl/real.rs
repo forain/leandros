@@ -58,7 +58,9 @@ fn cz(p: &[u8]) -> Vec<u8> {
     v
 }
 
-fn call(pid: u32, tag: u64, a: &[u64]) -> Result<i64, i32> {
+fn call(pid: u32, tag: u64, a: &[u64]) -> Result<i64, i32> { call_seen(pid, tag, a, &fscore::SetAttr::default()) }
+/// A change that is made only while the file is as in `seen` (else EAGAIN).
+fn call_seen(pid: u32, tag: u64, a: &[u64], seen: &fscore::SetAttr) -> Result<i64, i32> {
     let mut m = Message::empty();
     m.tag = tag;
     for (i, v) in a.iter().enumerate() {
@@ -66,6 +68,7 @@ fn call(pid: u32, tag: u64, a: &[u64]) -> Result<i64, i32> {
     }
     // The depth is checked when an overlay is mounted, but a path can lead from a layer into a mount made below it later.
     let _nested = sched::fsctx::Nested::enter(super::MAX_DEPTH).ok_or(40)?; // ELOOP
+    fscore::serve::put_seen(&mut m, seen);
     let _g = super::enter(pid);
     let r = reply_val(&crate::handle_as(&m, pid));
     if r < 0 { Err((-r) as i32) } else { Ok(r) }
@@ -189,24 +192,24 @@ pub fn rename(pid: u32, old: &[u8], new: &[u8], noreplace: bool) -> Result<(), i
     call(pid, VFS_RENAME, &[p(&o), p(&n), if noreplace { 1 } else { 0 }]).map(|_| ())
 }
 
-pub fn chmod(pid: u32, path: &[u8], mode: u32) -> Result<(), i32> {
+pub fn chmod(pid: u32, path: &[u8], mode: u32, seen: &fscore::SetAttr) -> Result<(), i32> {
     let c = cz(path);
-    call(pid, VFS_LCHMOD, &[p(&c), mode as u64]).map(|_| ())
+    call_seen(pid, VFS_LCHMOD, &[p(&c), mode as u64], seen).map(|_| ())
 }
 
-pub fn lchown(pid: u32, path: &[u8], uid: u32, gid: u32) -> Result<(), i32> {
+pub fn lchown(pid: u32, path: &[u8], uid: u32, gid: u32, seen: &fscore::SetAttr) -> Result<(), i32> {
     let c = cz(path);
-    call(pid, VFS_LCHOWN, &[p(&c), uid as u64, gid as u64]).map(|_| ())
+    call_seen(pid, VFS_LCHOWN, &[p(&c), uid as u64, gid as u64], seen).map(|_| ())
 }
 
 /// The file ids `pid` creates with.
 pub fn ids(pid: u32) -> (u32, u32) { let c = crate::cred_of(pid); (c.euid, c.egid) }
 
 /// Set atime/mtime (sec, nsec each) without following a final symlink.
-pub fn utimens(pid: u32, path: &[u8], at: (i64, i64), mt: (i64, i64)) -> Result<(), i32> {
+pub fn utimens(pid: u32, path: &[u8], at: (i64, i64), mt: (i64, i64), seen: &fscore::SetAttr) -> Result<(), i32> {
     let c = cz(path);
-    call(pid, VFS_LUTIMENS, &[p(&c), at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64,
-                              UTIMENS_EXPLICIT]).map(|_| ())
+    call_seen(pid, VFS_LUTIMENS, &[p(&c), at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64,
+                              UTIMENS_EXPLICIT], seen).map(|_| ())
 }
 
 pub fn statfs(pid: u32, path: &[u8], out: &mut [u8; 120]) -> Result<(), i32> {
@@ -223,10 +226,10 @@ pub fn lgetxattr(pid: u32, path: &[u8], name: &[u8], buf: &mut [u8]) -> Result<u
         .map(|v| v as usize)
 }
 
-pub fn lsetxattr(pid: u32, path: &[u8], name: &[u8], val: &[u8], flags: u32) -> Result<(), i32> {
+pub fn lsetxattr(pid: u32, path: &[u8], name: &[u8], val: &[u8], flags: u32, seen: &fscore::SetAttr) -> Result<(), i32> {
     let c = cz(path);
     let n = cz(name);
-    call(pid, VFS_LSETXATTR, &[p(&c), p(&n), p(val), val.len() as u64, flags as u64]).map(|_| ())
+    call_seen(pid, VFS_LSETXATTR, &[p(&c), p(&n), p(val), val.len() as u64, flags as u64], seen).map(|_| ())
 }
 
 /// NUL-separated name list; `buf` of length 0 asks for the size only.
@@ -236,14 +239,16 @@ pub fn llistxattr(pid: u32, path: &[u8], buf: &mut [u8]) -> Result<usize, i32> {
         .map(|v| v as usize)
 }
 
-pub fn lremovexattr(pid: u32, path: &[u8], name: &[u8]) -> Result<(), i32> {
+pub fn lremovexattr(pid: u32, path: &[u8], name: &[u8], seen: &fscore::SetAttr) -> Result<(), i32> {
     let c = cz(path);
     let n = cz(name);
-    call(pid, VFS_LREMOVEXATTR, &[p(&c), p(&n)]).map(|_| ())
+    call_seen(pid, VFS_LREMOVEXATTR, &[p(&c), p(&n)], seen).map(|_| ())
 }
 
 // ── selftest ────────────────────────────────────────────────────────────────
 
+/// Whatever the file is.
+const ANY: fscore::SetAttr = fscore::SetAttr { mask: 0, mode: 0, uid: 0, gid: 0, size: 0, atime_ns: 0, mtime_ns: 0, ctime_ns: 0 };
 static NPASS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static NFAIL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -307,11 +312,11 @@ fn run_base(out: &mut Vec<u8>, base: &[u8], tag: &str) {
     t!("readlink", readlink(rp, &lnk).as_deref() == Ok(&b"target-x"[..]));
     t!("lstat-lnk", matches!(lstat(rp, &lnk), Ok(s) if s.mode & 0o170000 == 0o120000));
     // chmod / lchown / utimens
-    t!("chmod", chmod(rp, &file, 0o600).is_ok()
+    t!("chmod", chmod(rp, &file, 0o600, &ANY).is_ok()
         && matches!(lstat(rp, &file), Ok(s) if s.mode & 0o7777 == 0o600));
-    t!("lchown", lchown(rp, &file, 4242, 4343).is_ok()
+    t!("lchown", lchown(rp, &file, 4242, 4343, &ANY).is_ok()
         && matches!(lstat(rp, &file), Ok(s) if s.uid == 4242 && s.gid == 4343));
-    t!("utimens", utimens(rp, &file, (1000, 0), (2000, 0)).is_ok());
+    t!("utimens", utimens(rp, &file, (1000, 0), (2000, 0), &ANY).is_ok());
     // getdents sees the entries
     if let Ok(fd) = open(rp, &dir, 0o200000 | 0o400000, 0) {
         let mut b = alloc::vec![0u8; 2048];
@@ -336,24 +341,24 @@ fn run_base(out: &mut Vec<u8>, base: &[u8], tag: &str) {
         };
         ck(out, "get-absent", lgetxattr(rp, path, b"user.nope", &mut small) == Err(61));
         ck(out, "get-absent-probe", lgetxattr(rp, path, b"user.nope", &mut []) == Err(61));
-        ck(out, "remove-absent", lremovexattr(rp, path, b"user.nope") == Err(61));
+        ck(out, "remove-absent", lremovexattr(rp, path, b"user.nope", &ANY) == Err(61));
         ck(out, "list-empty", llistxattr(rp, path, &mut []) == Ok(0));
-        ck(out, "set", lsetxattr(rp, path, b"user.k", b"vv", 0).is_ok());
+        ck(out, "set", lsetxattr(rp, path, b"user.k", b"vv", 0, &ANY).is_ok());
         ck(out, "get", lgetxattr(rp, path, b"user.k", &mut small) == Ok(2) && &small[..2] == b"vv");
         ck(out, "list-size", llistxattr(rp, path, &mut []) == Ok(7));
         let mut lb = [0u8; 32];
         ck(out, "list", llistxattr(rp, path, &mut lb) == Ok(7) && &lb[..7] == b"user.k\0");
         ck(out, "get-other-absent", lgetxattr(rp, path, b"user.other", &mut small) == Err(61));
-        ck(out, "remove", lremovexattr(rp, path, b"user.k").is_ok());
+        ck(out, "remove", lremovexattr(rp, path, b"user.k", &ANY).is_ok());
         ck(out, "get-after-remove", lgetxattr(rp, path, b"user.k", &mut small) == Err(61));
-        ck(out, "remove-twice", lremovexattr(rp, path, b"user.k") == Err(61));
+        ck(out, "remove-twice", lremovexattr(rp, path, b"user.k", &ANY) == Err(61));
         ck(out, "list-after", llistxattr(rp, path, &mut []) == Ok(0));
     }
     // ── credential override: the unprivileged mounter ──
     // /.ovlself is 0755 root: uid 4242 may not create there, but may in 0777.
     let denied = cat(&[&dir, b"/u"]);
     t!("cred-eacces", open(up, &denied, 0o2 | 0o100, 0o644).err() == Some(13));
-    t!("cred-chmod-dir", chmod(rp, &sub, 0o777).is_ok());
+    t!("cred-chmod-dir", chmod(rp, &sub, 0o777, &ANY).is_ok());
     let uf = cat(&[&sub, b"/mine"]);
     let ufd = open(up, &uf, 0o2 | 0o100, 0o644);
     t!("cred-create", ufd.is_ok());

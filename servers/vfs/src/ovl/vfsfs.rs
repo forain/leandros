@@ -239,16 +239,16 @@ impl InodeOps for VfsFs {
     fn getattr(&self, ino: Ino) -> R<Attr> { let (p, gen) = self.bound(ino)?; Ok(attr_of(&self.st(&p)?, gen)) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         let p = self.path(ino)?;
-        if sa.mask & sa::IF_SAME != 0 {
-            // Not in one hold with the change: these calls go by path, each with a lock of its own.
-            let a = self.getattr(ino)?;
-            if !sa.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
+        // The first call by path compares in its own hold; the next one compares with what the first made of the file.
+        let mut seen = if sa.mask & sa::IF_SAME != 0 { SetAttr { mask: sa::IF_SAME, size: sa.size, ctime_ns: sa.ctime_ns, ..SetAttr::default() } } else { SetAttr::default() };
+        if sa.mask & sa::MODE != 0 {
+            real::chmod(self.pid, &p, sa.mode & 0o7777, &seen).map_err(en)?;
+            seen.ctime_ns = seen.ctime_ns & !0o7777 | (sa.mode & 0o7777) as i64;
         }
-        if sa.mask & sa::MODE != 0 { real::chmod(self.pid, &p, sa.mode & 0o7777).map_err(en)?; }
         if sa.mask & (sa::UID | sa::GID) != 0 {
             let u = if sa.mask & sa::UID != 0 { sa.uid } else { u32::MAX };
             let g = if sa.mask & sa::GID != 0 { sa.gid } else { u32::MAX };
-            real::lchown(self.pid, &p, u, g).map_err(en)?;
+            real::lchown(self.pid, &p, u, g, &seen).map_err(en)?;
         }
         if sa.mask & sa::SIZE != 0 {
             let fd = real::open(self.pid, &p, 1, 0).map_err(en)?;
@@ -257,11 +257,14 @@ impl InodeOps for VfsFs {
             r.map_err(en)?;
         }
         if sa.mask & (sa::ATIME | sa::MTIME) != 0 {
-            let s = self.st(&p)?;
-            let sp = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-            let at = if sa.mask & sa::ATIME != 0 { sp(sa.atime_ns) } else { s.atime };
-            let mt = if sa.mask & sa::MTIME != 0 { sp(sa.mtime_ns) } else { s.mtime };
-            real::utimens(self.pid, &p, at, mt).map_err(en)?;
+            let any = SetAttr::default();
+            let sp = |set: u32, is_now: u32, ns: i64| match sa.mask {
+                m if m & set == 0 => (0, crate::UTIME_OMIT),
+                m if m & is_now != 0 => sched::clock_ts(),
+                _ => (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000)),
+            };
+            let (at, mt) = (sp(sa::ATIME, sa::ATIME_NOW, sa.atime_ns), sp(sa::MTIME, sa::MTIME_NOW, sa.mtime_ns));
+            real::utimens(self.pid, &p, at, mt, if sa.mask & (sa::MODE | sa::UID | sa::GID) == 0 { &seen } else { &any }).map_err(en)?;
         }
         self.getattr(ino)
     }
@@ -324,7 +327,7 @@ impl InodeOps for VfsFs {
         if fixed || e.attr.mode & 0o7777 == perm { return Ok(e); }
         // The VFS takes the calling thread's umask off for a device, FIFO or socket (Linux: the mode is the overlay's to say).
         // As its owner: the mounter may have no right to change the mode of somebody else's object.
-        if let Err(x) = real::chmod(pid, &p, perm) {
+        if let Err(x) = real::chmod(pid, &p, perm, &SetAttr::default()) {
             let _ = if e.attr.is_dir() { real::rmdir(self.pid, &p) } else { real::unlink(self.pid, &p) };
             self.forget(&p);
             return Err(en(x));
@@ -363,7 +366,14 @@ impl InodeOps for VfsFs {
         Ok(b.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
-        real::lsetxattr(self.pid, &self.path(ino)?, &xname(ns, name), v, flags).map_err(en)
+        self.xattr_change(ino, ns, name, Some(v), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let (p, n) = (self.path(ino)?, xname(ns, name));
+        match v {
+            Some(v) => real::lsetxattr(self.pid, &p, &n, v, flags, seen),
+            None => real::lremovexattr(self.pid, &p, &n, seen),
+        }.map_err(en)
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let p = self.path(ino)?;
@@ -375,7 +385,7 @@ impl InodeOps for VfsFs {
         Ok(())
     }
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        real::lremovexattr(self.pid, &self.path(ino)?, &xname(ns, name)).map_err(en)
+        self.xattr_change(ino, ns, name, None, 0, &SetAttr::default())
     }
 }
 

@@ -212,6 +212,7 @@ def main():
             "mkdir $N/keep; i=0; while [ $i -lt 120 ]; do mkdir $N/keep/dir$i; i=$((i+1)); done; stat -c 'N_KEEPL=%h' $N/keep; "
             "xattr -w user.k v1 $N/keep; echo N_XW=$?; echo N_XR=$(xattr -p user.k $N/keep); "
             "$U 'mkdir /mnt/a/n/no' 2>/dev/null; echo N_USER=$?; "
+            "/bin/memfstest race /mnt/a/f2; echo A_RACE=$?; stat -c 'A_ST5=%a:%u:%g:%Y' /mnt/a/f2; "
             "dd if=/dev/zero of=$A bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo A_RAW=$?; "
             "mount -t xfs $A /mnt/a2 2>/dev/null; echo A_SECOND=$?; mount -t xfs -o ro $A /mnt/a2 2>/dev/null; echo A_SECOND_RO=$?; "
             "S=$(findl rws); dd if=/dev/zero of=$S bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo S_RAW=$?; "
@@ -236,6 +237,8 @@ def main():
               val(out, "A_CAP0") == "0" and val(out, "A_CAPCH") == "0" and val(out, "A_CAP1") not in (None, "0") and val(out, "A_BIG") == "0", out)
         check("A chmod of an immutable file, and by a user who is not the owner, is refused",
               val(out, "A_IMM") not in (None, "0") and val(out, "A_USER") not in (None, "0") and val(out, "A_ST4") == "644", out)
+        check("A chown against chmod: the new owner's file never gets the set-id bit",
+              val(out, "A_RACE") == "0" and val(out, "A_ST5") == "644:0:0:1000000000", out)
         refused = all(val(out, k) not in (None, "0") for k in ("A_WRITE", "A_CREATW", "A_TRUNC", "A_NONAME"))
         check("A write, truncate and creating a file for writing are refused, without leaving a name", refused, out)
 

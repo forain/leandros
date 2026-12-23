@@ -13,6 +13,7 @@ impl Host for Users {
     fn cred(&self, pid: u32) -> xattr::Cred { if pid == 0 { xattr::Cred::ROOT } else { xattr::Cred::new(pid, pid) } }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { core::ffi::CStr::from_ptr(p as *const _).to_bytes() } }
     fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn get(&self, p: u64, n: usize) -> Option<Vec<u8>> { Some(unsafe { std::slice::from_raw_parts(p as *const u8, n) }.to_vec()) }
     fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
     fn write_statfs(&self, _: u64, _: &StatFs) {}
     fn now_ns(&self) -> u64 { 0 }
@@ -20,8 +21,14 @@ impl Host for Users {
     fn redirect(&self, _: &[u8], _: &[u8]) {}
 }
 
-/// A file system that lets another change in before the next `setattr`.
+/// A file system that lets another change in before the next `setattr` or `xattr_change`.
 struct Between { inner: Arc<RamFs>, first: Mutex<Option<SetAttr>> }
+impl Between {
+    fn other(&self, i: Ino) {
+        let first = self.first.lock().unwrap().take();
+        if let Some(f) = first { self.inner.setattr(i, &f, &Cx::root()).unwrap(); }
+    }
+}
 impl SuperOps for Between {
     fn info(&self) -> FsInfo { self.inner.info() }
     fn root(&self) -> Ino { self.inner.root() }
@@ -34,9 +41,12 @@ impl InodeOps for Between {
     fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.lookup(d, n, cx) }
     fn getattr(&self, i: Ino) -> R<Attr> { self.inner.getattr(i) }
     fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> {
-        let first = self.first.lock().unwrap().take();
-        if let Some(f) = first { self.inner.setattr(i, &f, &Cx::root()).unwrap(); }
+        self.other(i);
         self.inner.setattr(i, s, cx)
+    }
+    fn xattr_change(&self, i: Ino, ns: XattrNs, n: &[u8], v: Option<&[u8]>, f: u32, seen: &SetAttr) -> R<()> {
+        self.other(i);
+        self.inner.xattr_change(i, ns, n, v, f, seen)
     }
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
     fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.inner.readlink(i, o) }
@@ -99,4 +109,50 @@ fn a_write_keeps_a_chmod_that_came_first() {
     let kill = |sv: &Serve, _, i: Ino| sv.kill_priv(&Users, i.0, &xattr::Cred::new(3, 3), &Cx::root()).map_or_else(|e| -(e.0 as i64), |_| 0);
     assert_eq!(race(1, 0o4777, mode(0o600), kill), (0, 1, 1, 0o600));
     assert_eq!(race(1, 0o4777, mode(0o4722), kill), (0, 1, 1, 0o722));
+}
+
+#[test]
+fn times_and_acls_of_a_file_given_away_are_refused() {
+    const EXPLICIT: u64 = UTIMENS_EXPLICIT;
+    let times = |sv: &Serve, f, _| call(sv, 1, VFS_UTIMENS, &[f, 5, 0, 5, 0, EXPLICIT]);
+    assert_eq!(race(1, 0o644, owner(2), times).0, -1);
+    assert_eq!(race(1, 0o644, owner(1), times).0, 0);
+    // user::rw- group::r-- other::r--
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(1u16, 6u16), (4, 4), (0x20, 4)] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let name = c"system.posix_acl_access".as_ptr() as u64;
+    let set = |sv: &Serve, f, _| call(sv, 1, VFS_SETXATTR, &[f, name, acl.as_ptr() as u64, acl.len() as u64, 0]);
+    assert_eq!(race(1, 0o644, owner(2), set).0, -1);
+    assert_eq!(race(1, 0o644, owner(1), set).0, 0);
+    let remove = |sv: &Serve, f, _| call(sv, 1, VFS_REMOVEXATTR, &[f, name]);
+    assert_eq!(race(1, 0o644, owner(2), remove).0, -1);
+    let user = c"user.a".as_ptr() as u64;
+    assert_eq!(race(1, 0o600, owner(2), |sv, f, _| call(sv, 1, VFS_SETXATTR, &[f, user, 0, 0, 0])).0, -13);
+}
+
+/// A sender that checked the rights itself is told that the file changed, and nothing is done.
+#[test]
+fn a_change_for_another_state_is_refused() {
+    let nothing = SetAttr { mask: sa::MODE, mode: 0o644, ..SetAttr::default() };
+    let r = race(1, 0o644, nothing, |sv, f, i| {
+        let was = sv.fs.getattr(i).unwrap();
+        let send = |tag, args: &[u64], a: &Attr| {
+            let mut m = Message::empty();
+            m.tag = tag;
+            for (i, v) in args.iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
+            fscore::serve::put_seen(&mut m, &SetAttr::default().if_same(a));
+            i64::from_le_bytes(sv.handle(&Users, &m, 0).data[..8].try_into().unwrap())
+        };
+        let other = Attr { uid: 9, ..was };
+        assert_eq!(send(VFS_LCHMOD, &[f, 0o600], &other), -11);
+        assert_eq!(send(VFS_LCHOWN, &[f, 3, 3], &other), -11);
+        assert_eq!(send(VFS_LUTIMENS, &[f, 5, 0, 5, 0, UTIMENS_EXPLICIT], &other), -11);
+        assert_eq!(send(VFS_LREMOVEXATTR, &[f, c"user.a".as_ptr() as u64], &other), -11);
+        send(VFS_LCHMOD, &[f, 0o600], &was)
+    });
+    assert_eq!(r, (0, 1, 1, 0o600));
 }

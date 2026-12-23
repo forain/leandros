@@ -141,7 +141,14 @@ fn ramfs_roundtrip() {
     fs.xattr_set(x.ino, XattrNs::User, b"a", b"bb", 0).unwrap();
     let mut xv = vec![];
     assert_eq!(fs.xattr_get(x.ino, XattrNs::User, b"a", &mut xv), Ok(2));
-    fs.xattr_remove(x.ino, XattrNs::User, b"a").unwrap();
+    let seen = SetAttr::default().if_same(&fs.getattr(x.ino).unwrap());
+    let other = SetAttr { ctime_ns: seen.ctime_ns ^ 1, ..seen };
+    assert_eq!(fs.xattr_change(x.ino, XattrNs::User, b"a", Some(b"c"), 0, &other), Err(EAGAIN));
+    assert_eq!(fs.xattr_change(x.ino, XattrNs::User, b"a", None, 0, &other), Err(EAGAIN));
+    fs.xattr_change(x.ino, XattrNs::User, b"a", Some(b"ccc"), 0, &seen).unwrap();
+    assert_eq!(fs.xattr_get(x.ino, XattrNs::User, b"a", &mut xv), Ok(3));
+    fs.xattr_change(x.ino, XattrNs::User, b"a", Some(b"bb"), 0, &SetAttr::default()).unwrap();
+    fs.xattr_change(x.ino, XattrNs::User, b"a", None, 0, &seen).unwrap();
     assert_eq!(fs.xattr_get(x.ino, XattrNs::User, b"a", &mut xv), Err(ENODATA));
     let sa = SetAttr { mask: sa::MODE, mode: 0o600, ..Default::default() };
     assert_eq!(fs.setattr(x.ino, &sa, &cx).unwrap().mode & 0o7777, 0o600);
