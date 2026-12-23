@@ -18,8 +18,12 @@ f2fs (`servers/f2fs`, `handle_fallocate`):
   user_blocks - valid - reserved; reserving and ordinary writes (once any reservation exists) return ENOSPC
   when valid + reserved reaches the cap. A write into a `NEW_ADDR` slot allocates the real (zeroed) block and
   consumes the reservation (i_blocks unchanged); punch/truncate refund it (`free_block(NEW_ADDR)`).
-  The checkpoint's `valid_block_count` is valid + reserved (as Linux); at mount a mismatch with the SIT
-  sum, a roll-forward or an orphan reap triggers `count_reserved_blocks` (NAT walk with `slot_span`).
+  The checkpoint's `valid_block_count` is valid + reserved (as Linux). The commit block also says that they
+  are in it, and how many (`servers/f2fs/src/resv.rs`): a mount then takes the surplus over the SIT sum as the
+  count, and roll-forward and the orphan reap adjust it. Linux and `fsck.f2fs` keep the count too, so their
+  checkpoint is trusted unless a kernel from before the mark wrote the volume last before them
+  (`resv::linux_keeps_it`). Without the mark, when it does not fit, or after a SIT repair, the mount counts with a NAT walk
+  (`count_reserved_blocks`). A release of more than is counted is logged and the next checkpoint walks first.
   `scripts/fsck-f2fs.py` counts `NEW_ADDR` in i_blocks and valid_block_count, as owner of no block.
 * PUNCH_HOLE|KEEP_SIZE frees whole blocks and zeroes the partial edge blocks; ZERO_RANGE does the
   same (a hole reads as zeros) and, without KEEP_SIZE, moves EOF to the range end. COLLAPSE/INSERT: EOPNOTSUPP.
