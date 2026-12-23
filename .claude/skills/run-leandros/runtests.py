@@ -2357,9 +2357,10 @@ def main(argv, _claimed=False):
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1 nvrm.desktop=0"
+    # The suites that show pictures need card0 to themselves: no greeter (nvrm.desktop=0).
     if "i915multi" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
     if "i915hotplug" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4 nvrm.desktop=0"
     if "i915fence" in suites and cmdline is None:
@@ -2371,7 +2372,7 @@ def main(argv, _claimed=False):
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
+        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same
