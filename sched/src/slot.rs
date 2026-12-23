@@ -124,6 +124,8 @@ pub struct SchedSlot {
     pub mm_borrowed: core::sync::atomic::AtomicBool,
     /// A `ksync` wait list names a node on this task's kernel stack (`ksync::NodeOnStack`). Written by the task alone.
     pub wait_node: core::sync::atomic::AtomicBool,
+    /// Sleeping locks the task holds or is queued for, and its `must_finish_begin` sections (`ksync::klocks_held`).
+    pub klocks: AtomicU32,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
@@ -531,6 +533,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.sb_slow.store(0, Ordering::Relaxed);
     s.yl.store(0, Ordering::Relaxed);
     s.wait_node.store(false, Ordering::Relaxed);
+    s.klocks.store(0, Ordering::Relaxed);
     s.weight.store(t.weight.max(1), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);

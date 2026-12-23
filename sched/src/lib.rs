@@ -5802,6 +5802,8 @@ pub struct TaskBrief {
     pub state: u8,
     pub on_cpu: Option<usize>,
     pub blocked_on: Option<u32>,
+    /// Sleeping locks held or queued for.
+    pub klocks: u32,
 }
 
 /// Snapshot of `pid` without waiting on the run queue for long (a bounded
@@ -5816,11 +5818,11 @@ pub fn task_brief(pid: Pid) -> Option<TaskBrief> {
                 TaskState::Blocked => b'S',
                 TaskState::Ready | TaskState::Running => b'R',
             };
-            return Some(TaskBrief { tgid: t.tgid, state, on_cpu: t.on_cpu(), blocked_on: t.blocked_on });
+            return Some(TaskBrief { tgid: t.tgid, state, on_cpu: t.on_cpu(), blocked_on: t.blocked_on, klocks: ksync::klocks_held(t) });
         }
         core::hint::spin_loop();
     }
-    Some(TaskBrief { tgid: pid, state: b'?', on_cpu: None, blocked_on: None })
+    Some(TaskBrief { tgid: pid, state: b'?', on_cpu: None, blocked_on: None, klocks: 0 })
 }
 
 // ── Thread names (/proc/<tid>/comm, prctl PR_SET_NAME/PR_GET_NAME) ──────────
@@ -9643,9 +9645,10 @@ impl DeferWait {
             irqctx::raw_log(": waiting "); irqctx::raw_dec(now.saturating_sub(self.since) / 1_000_000);
             irqctx::raw_log(" ms for thread "); irqctx::raw_dec(target as u64);
             irqctx::raw_log(" to leave the kernel (");
-            irqctx::raw_dec(ksync::klocks_held(target) as u64);
+            let (locks, node) = RUN_QUEUE.lock().find_pid(target).map_or((0, false), |t| (ksync::klocks_held(t), ksync::wait_node_linked(t)));
+            irqctx::raw_dec(locks as u64);
             irqctx::raw_log(" sleeping lock(s) held/queued");
-            if RUN_QUEUE.lock().find_pid(target).map_or(false, ksync::wait_node_linked) { irqctx::raw_log(", asleep on a semaphore or wait queue"); }
+            if node { irqctx::raw_log(", asleep on a semaphore or wait queue"); }
             irqctx::raw_log(")\n");
         }
         let deadline = now.saturating_add(1_000_000);
