@@ -30,6 +30,14 @@ fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
     None
 }
 
+/// Without these a copy would give rights that the original does not: the group bits of a mode with an ACL are the ACL's mask
+/// (Linux `ovl_must_copy_xattr`).
+fn must_copy(ns: XattrNs, name: &[u8]) -> bool {
+    ns == XattrNs::Security || ns == XattrNs::System && (name == b"posix_acl_access" || name == b"posix_acl_default")
+}
+/// The answers for any other attribute that a file system does not have, or that the mounter may not use.
+fn may_lack(e: Errno) -> bool { e == EOPNOTSUPP || e == EPERM }
+
 impl OvlFs {
     fn ufs(&self) -> &Arc<dyn Fs> { &self.layers[0].fs }
 
@@ -148,12 +156,16 @@ impl OvlFs {
         for full in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
             if full.starts_with(b"trusted.overlay.") || full.starts_with(b"user.overlay.") { continue; }
             let Some((ns, rest)) = ns_split(full) else { continue };
+            let must = must_copy(ns, rest);
             let mut v = Vec::new();
-            if sfs.xattr_get(src, ns, rest, &mut v).is_err() { continue; }
+            match sfs.xattr_get(src, ns, rest, &mut v) {
+                Ok(_) => {}
+                Err(e) if e == ENODATA || !must && may_lack(e) => continue,
+                Err(e) => return Err(e),
+            }
             match self.ufs().xattr_set(dst, ns, rest, &v, 0) {
-                Ok(()) => {}
-                Err(e) if e == ENOSPC => return Err(e),
-                Err(_) => {} // security./system. the mounter may not set, or a codec the upper fs lacks
+                Err(e) if must || !may_lack(e) => return Err(e),
+                _ => {}
             }
         }
         Ok(())
