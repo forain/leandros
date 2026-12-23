@@ -25,14 +25,21 @@ fn attr10(b: &mut [u8], n: u64) {
 }
 
 /// The reply `m[..len]` in wrong ways, each EINVAL, then whole with one writev: bit 0 = only the header, 1 = only the rest,
-/// 2 = one byte too many, 3 = less than a header, 4 = the writev took it all.
-unsafe fn wrong_writes(fd: i32, m: &[u8], len: usize) -> u32 {
+/// 2 = one byte too many, 3 = less than a header, 4 = the writev took it all; 5 = an error number that is none is EINVAL,
+/// 6 = a second answer and 7 = one that nobody asked for are ENOENT.
+unsafe fn wrong_writes(fd: i32, m: &mut [u8], len: usize) -> u32 {
     let mut got = 0;
     for (bit, (from, n)) in [(0, 16), (16, len - 16), (0, len + 1), (0, 8)].into_iter().enumerate() {
         if write(fd, m[from..].as_ptr(), n) == -1 && get_errno() == 22 { got |= 1 << bit; }
     }
+    p32(m, 4, -512i32 as u32);
+    if write(fd, m.as_ptr(), len) == -1 && get_errno() == 22 { got |= 32; }
+    p32(m, 4, 0);
     let iov = [m.as_ptr() as usize, 16, m[16..].as_ptr() as usize, len - 16];
     if syscall3(nr10::WRITEV, fd as usize, iov.as_ptr() as usize, 2) == len as isize { got |= 16; }
+    if write(fd, m.as_ptr(), len) == -1 && get_errno() == 2 { got |= 64; }
+    p64(m, 8, u64::MAX / 2);
+    if write(fd, m.as_ptr(), len) == -1 && get_errno() == 2 { got |= 128; }
     got
 }
 
@@ -171,7 +178,7 @@ pub unsafe fn phase10() {
 
     let s = stat_err(b"/tmp/fusemnt10/split\0");
     say(b"  wrong writes="); num(sh(5) as i64); say(b" open="); num(s as i64); say(b"\n");
-    verdict(b"fuse10_device_takes_whole_messages_only", s == 0 && sh(5) == 31);
+    verdict(b"fuse10_device_takes_whole_messages_only", s == 0 && sh(5) == 255);
 
     let e = [stat_err(b"/tmp/fusemnt10/root\0"), stat_err(b"/tmp/fusemnt10/d/self\0"), stat_err(b"/tmp/fusemnt10/f\0")];
     verdict(b"fuse10_reply_names_root_eio", e[0] == 5);

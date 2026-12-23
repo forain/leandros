@@ -69,6 +69,8 @@ pub(crate) struct Conn {
     pub next_unique: u64,
     pub pending: VecDeque<Vec<u8>>,
     pub inflight: Vec<Req>,
+    /// How many of `inflight` are `Who::Left`.
+    pub nleft: usize,
     pub replies: Vec<(u64, i32, Vec<u8>)>,
     pub init_done: bool,
     pub max_write: u32,
@@ -246,6 +248,8 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
         let mut g = CONNS.lock();
         let cn = conn_g(&mut g, ci, gen).ok_or(ENOTCONN)?;
         if cn.dead { return Err(ENOTCONN); }
+        // The last requests of a handle are as few as the open handles.
+        if cn.nleft >= 2 * MAX_LEFT && !matches!(op, FLUSH | RELEASE | RELEASEDIR) { return Err(ETIMEDOUT); }
         unique = cn.next_unique; cn.next_unique += 1;
         cn.inflight.push(Req { unique, op, who: Who::Caller, held });
         cn.pending.push_back(build(op, unique, nodeid, c, parts));
@@ -257,20 +261,22 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
     Ok(unique)
 }
 
-/// Requests the daemon has taken whose caller went away on a signal, for one connection. With more of them a signal no longer
-/// ends a wait (on Linux it never does once the daemon has the request), so a daemon that answers nothing cannot make the
-/// kernel keep more and more of them.
+/// Requests the daemon has taken whose caller went away, for one connection. With this many only SIGKILL and a deadline still
+/// end a wait (on Linux nothing else ever does once the daemon has the request). With twice as many the daemon does not
+/// answer: new requests fail with ETIMEDOUT, so it cannot make the kernel keep more and more of them.
 const MAX_LEFT: usize = 1024;
+const ETIMEDOUT: i32 = -110;
 
 /// Wait for the answer to `unique` as `how` says. After a signal or at the deadline a request the daemon has not read yet is
 /// taken back; one it has read stays noted as `Left` until its answer comes.
 pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> {
-    let mut nosig = how.nosig;
+    // Too many were given up already: only SIGKILL counts.
+    let mut full = false;
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         let late = how.deadline != 0 && kenv::monotonic_ns() >= how.deadline;
-        if late || (!nosig && kenv::has_signal()) {
-            let err = if late { -110 } else { -4 };
+        if late || (!how.nosig && if full { kenv::store().fatal() } else { kenv::has_signal() }) {
+            let err = if late { ETIMEDOUT } else { -4 };
             // The request leaves the queue here and is freed after the lock.
             let mut _unread = None;
             let (left, read) = {
@@ -282,8 +288,8 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wai
                 let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
                 match at {
                     Some(k) if !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); (false, false) }
-                    _ if !late && cn.inflight.iter().filter(|e| e.who == Who::Left).count() >= MAX_LEFT => { nosig = true; continue; }
-                    _ => { cn.inflight[i].who = Who::Left; (true, at.is_none()) }
+                    _ if !late && !full && cn.nleft >= MAX_LEFT => { full = true; continue; }
+                    _ => { cn.inflight[i].who = Who::Left; cn.nleft += 1; (true, at.is_none()) }
                 }
             };
             if read { post_g(ci, gen, INTERRUPT, 0, c, &[&unique.to_le_bytes()]); }
@@ -345,7 +351,7 @@ pub fn dev_open(open_id: u32) {
     let cn = Conn {
         open_id, mounted: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
         allow_other: false, rdonly: false, next_unique: 1, pending: VecDeque::new(),
-        inflight: Vec::new(), replies: Vec::new(), init_done: false,
+        inflight: Vec::new(), nleft: 0, replies: Vec::new(), init_done: false,
         max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0,
         init: transport::InitInfo::default(), default_perms: false,
         #[cfg(feature = "kernel")] serve: None,
@@ -380,16 +386,21 @@ const MAX_REPLY: usize = OUT_HDR + (1 << 20);
 const MAX_NOTE: usize = 4 << 20;
 
 /// write(2) on the device: exactly one reply or notification of the daemon, whole. Anything else is EINVAL, as on Linux:
-/// nothing is kept for a later write.
+/// nothing is kept for a later write. ENOENT: nobody asked, or the answer is there already. Without memory for the answer the
+/// request ends with ENOMEM, for the caller too: the daemon will not send it again.
 pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     if count < OUT_HDR || count > MAX_NOTE { return -22; }
     let mut h = [0u8; OUT_HDR];
     if unsafe { kenv::copy_raw(h.as_mut_ptr(), buf, OUT_HDR) } != 0 { return -14; }
     let (code, unique) = (u32_at(&h, 4) as i32, u64_at(&h, 8));
     if u32_at(&h, 0) as usize != count || unique != 0 && count > MAX_REPLY { return -22; }
+    // A server error is -1..-511.
+    if unique != 0 && (code > 0 || code <= -512) { return -22; }
     let n = count - OUT_HDR;
     let mut body: Vec<u8> = Vec::new();
-    if body.try_reserve_exact(n).is_err() { return -12; }
+    let nomem = body.try_reserve_exact(n).is_err();
+    if nomem && unique == 0 { return -12; }
+    let (code, n) = if nomem { (-12, 0) } else { (code, n) };
     body.resize(n, 0);
     if n != 0 && unsafe { kenv::copy_raw(body.as_mut_ptr(), buf.wrapping_add(OUT_HDR), n) } != 0 { return -14; }
     let mut g = CONNS.lock();
@@ -408,8 +419,9 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
         Got::Wake => kenv::wake_class(POLL_CLASS, 1),
         Got::Left(nodes) => if let Some(f) = fsx { f.answered(nodes) },
         Got::Nothing => {}
+        Got::Unknown => return -2,
     }
-    count as i64
+    if nomem { -12 } else { count as i64 }
 }
 
 /// poll(2): `(events, change counter)`.
@@ -450,13 +462,13 @@ enum Got {
     /// Its caller went away on a signal or a deadline; the nodes that were held for it.
     Left([u64; 2]),
     Nothing,
+    /// There is no such request, or not any more.
+    Unknown,
 }
 
 /// Handle one reply: `err` and `body` answer request `unique`.
-fn process_reply(cn: &mut Conn, unique: u64, mut err: i32, body: Vec<u8>) -> Got {
-    // A server error is -1..-511; anything else is a protocol violation, answered as EIO.
-    if err > 0 || err <= -512 { err = -5; }
-    let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Got::Nothing };
+fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
+    let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Got::Unknown };
     if cn.inflight[i].op == INIT {
         cn.inflight.remove(i);
         if err != 0 || u32_at(&body, 0) != 7 { cn.dead = true; return Got::Wake; }
@@ -474,11 +486,11 @@ fn process_reply(cn: &mut Conn, unique: u64, mut err: i32, body: Vec<u8>) -> Got
     }
     match cn.inflight[i].who {
         Who::Nobody => { cn.inflight.remove(i); return Got::Nothing; }
-        Who::Left => return Got::Left(cn.inflight.remove(i).held),
+        Who::Left => { cn.nleft -= 1; return Got::Left(cn.inflight.remove(i).held); }
         Who::Caller => {}
     }
     // A second answer before the caller took the first one.
-    if cn.replies.iter().any(|r| r.0 == unique) { return Got::Nothing; }
+    if cn.replies.iter().any(|r| r.0 == unique) { return Got::Unknown; }
     cn.nreplies += 1;
     cn.replies.push((unique, err, body));
     Got::Wake

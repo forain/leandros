@@ -9116,6 +9116,19 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
 const FUSE_DEV: (u32, u32) = (10, 229);
 const FUSE_MSG_MAX: usize = 4 << 20;
 
+/// There is no memory for the FUSE reply of `total` bytes in this iovec array. The daemon will not send it again, so the one
+/// who asked gets ENOMEM instead of waiting for ever: the reply's header alone, with that error.
+#[cold]
+fn fuse_reply_nomem(pid: u32, fd: usize, r: &vfs::FileRef, iov_ptr: usize, total: usize) {
+    let Some([base, len]) = ua::read_user::<[usize; 2]>(iov_ptr) else { return };
+    // fuse_out_header { u32 len; i32 error; u64 unique }. Daemons send it as one piece.
+    if len < 16 || !validate_user_buf(base, 16) { return; }
+    let Some([lens, unique]) = ua::read_user::<[u64; 2]>(base) else { return };
+    if lens as u32 as usize != total || unique == 0 { return; }
+    let m = [16 | ((-12i32) as u32 as u64) << 32, unique];
+    let _ = vfs_write(pid, fd, r, 0, true, m.as_ptr() as usize, 16);
+}
+
 /// Sum of the lengths of an iovec array; None: EFAULT.
 fn iov_total(iov_ptr: usize, iovcnt: usize) -> Option<usize> {
     let mut total = 0usize;
@@ -9185,7 +9198,13 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
             if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
                 let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
                 if total > FUSE_MSG_MAX { return -22; }
-                let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
+                let kbuf = match gather_iov(iov_ptr, iovcnt, total) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if e == -12 { fuse_reply_nomem(pid, fd, r, iov_ptr, total); }
+                        return e;
+                    }
+                };
                 return vfs_write(pid, fd, r, 0, true, kbuf.as_ptr() as usize, total);
             }
         }

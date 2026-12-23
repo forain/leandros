@@ -48,14 +48,15 @@ mount option `fscore=0|1` per mount.
   answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. That also holds when the caller
   goes away on a signal or a deadline: a request the daemon has not read is taken back, for one it has read the transport
   keeps the nodes and returns them with `FuseFs::answered` at the late answer or the end of the connection. After 1024
-  such requests signals no longer end a wait.
+  such requests only SIGKILL and deadlines end a wait, after 2048 new requests get ETIMEDOUT.
 * **Writes to `/dev/fuse`** are one whole message each, else EINVAL (header length = byte count, a reply at most 1 MiB of
-  data, a notification 4 MiB); nothing is kept between writes. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
+  data, a notification 4 MiB); nothing is kept between writes. An answer nobody waits for is ENOENT; without
+  memory for an answer its caller gets ENOMEM. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
   implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
   no `Cx` in the trait, use the calling task).
 * **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
   DO_READDIRPLUS READDIRPLUS_AUTO PARALLEL_DIROPS ABORT_ERROR MAX_PAGES SETXATTR_EXT`; only the intersection with
-  the reply is used (`InitInfo`). Server errors outside -1..-511 are EIO.
+  the reply is used (`InitInfo`). A server error outside -1..-511 is refused (EINVAL).
 * **Node table** (`FuseFs::st.nodes`): node id = `Ino`; per node `nlookup`, file type, generation. Every entry
   reply (LOOKUP, CREATE, MKDIR, MKNOD, SYMLINK, LINK, READDIRPLUS entries except `.`/`..`) is counted, also an
   entry whose attributes are invalid (given back at once with FORGET) and entries the caller's buffer could not take.
