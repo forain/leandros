@@ -129,7 +129,8 @@ ObjectManager at `/`. StartDiscovery = btd SCAN in 30 s rounds (Discovering stay
 StopDiscovery (10 min cap); Pair = PAIR (`Already Exists` for a paired device); RemoveDevice = REMOVE; Disconnect = DISCONNECT.
 Connect on an input-class device (major class 5) pairs it first if it is not paired, then appends `AA:BB:CC:DD:EE:FF` to bthid's spool
 `/run/bluetooth/bthid.connect` (bthid creates it root:bluetooth 0660) and waits up to 15 s for the link; other
-devices get an SDP channel held open until Disconnect. Connected/Paired come from btd DEVICES,
+devices (and input devices when no bthid runs) get an SDP channel held open until Disconnect. A link that is up already, such as the one
+Pair used, does not replace either: btd ends a link without channels after 5 s. Connected/Paired come from btd DEVICES,
 polled every 1.5 s. Powered is a soft switch (btd keeps the controller up). Agents are accepted
 and never called (btd pairs just-works). When a paired device does not accept its key, Connect fails with
 `br-connection-key-missing` (as BlueZ); the user removes the device and pairs it again. Test: `dbus-run-session -- leandros-sysbus bluez-test`
