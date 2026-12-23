@@ -944,10 +944,18 @@ impl VirtioDisk {
             // Sampled before the ring: a completion after this look ends the wait at once.
             let mut seen = SLEEPERS.seen();
             self.reap(me);
+            // Somebody else had the ring lock for a moment, perhaps to submit: nobody files what is there, and no
+            // other interrupt announces it. Look again, and if the lock is still taken, soon.
+            let mut missed = !done.load(Ordering::Acquire) && self.unreaped();
+            if missed {
+                core::hint::spin_loop();
+                self.reap(me);
+                missed = self.unreaped();
+            }
             if done.load(Ordering::Acquire) { break Ok(slow); }
             if let Err(e) = self.check_device(t0, &mut warn_at, &mut slow, type_, sector) { break Err(e); }
             ST_SLEEP.fetch_add(1, Relaxed);
-            SLEEPERS.wait(&mut seen, if armed { SLEEP_SLICE_MS } else { 1 });
+            SLEEPERS.wait(&mut seen, if armed && !missed { SLEEP_SLICE_MS } else { 1 });
         };
         SLEEPING.fetch_sub(1, Ordering::SeqCst);
         if armed && r.is_ok() { irq_health(BLK_IRQS.load(Relaxed) != irq0); }
