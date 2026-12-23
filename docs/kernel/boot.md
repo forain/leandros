@@ -116,7 +116,7 @@ A panic and a CPU exception in the kernel that nothing can resolve end the same 
 1. The first CPU claims the report (`fatal_claim`); any other CPU that gets here parks. Every part of what follows is begun once: when one of them faults, the nested run prints where, goes on with the parts that are left (so the other CPUs are stopped and the log is saved in any case), and ends with the reset policy.
 2. The hardware watchdog is no longer fed, the screen is taken back, and the other CPUs are stopped. On x86_64 that is an NMI and always arrives. On aarch64 it is an SGI: a CPU that waits for a lock with interrupts masked polls a hook in the wait loop, and one that spins masked on anything else is given up on after 50 ms and named in the report; the SGI stays pending and parks it as soon as it unmasks.
 3. The report goes to the console, so to the serial line, the kernel log and the screen: `--- KERNEL PANIC ---`, then the panic message and location or the exception with its registers, then `bt:` with raw return addresses.
-4. The log is written to the log partition (`klog::flush_panic`), then the board's reset policy applies (`panic.reset=` on the Pi 5, a running hardware watchdog on x86_64).
+4. The log is written to the log partition (`klog::flush_panic`), then the machine restarts or stays (`power::panic_restart`). `panic=<s>` restarts after that many seconds (negative: at once), `panic=0` stays and also stops a running hardware watchdog; `panic.reset=` is an older name. Without it the machine stays, as Linux does, unless a hardware watchdog runs; only the Pi 5 restarts by default, after 5 s. The restart uses the reset steps of a normal reboot (x86_64: ACPI reset register, 8042, 0xCF9, triple fault, in the order `reboot.method=` gives; aarch64: PSCI) and nothing of the shutdown before them.
 
 The report of a fault runs on a 64 KiB stack of its own: the exception stacks are too small for it. Before, a fault outside `panic!()` halted its CPU only; the others ran on into the locks it held, and on x86_64 the report existed on COM1 alone. Test knobs: `panic.test=<ms>`, `fault.test=<ms>`, `stop.test_hold=`, `stop.test_fault=<begin|report>`; test: `stoplocktest.py`.
 
@@ -198,6 +198,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
 | `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
+| `panic=SECS` | `0` (Pi 5: `5`) | restart after a panic; `0` stays, negative restarts at once | [boot](#panic-and-fatal-kernel-faults) |
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
 | `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |

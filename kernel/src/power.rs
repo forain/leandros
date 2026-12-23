@@ -458,6 +458,17 @@ pub fn park_this_cpu() -> ! {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResetMethod { Auto, Acpi, Cf9, Cf9Full, Kbd, Triple }
 
+#[cfg(target_arch = "x86_64")]
+impl ResetMethod {
+    fn arch(self) -> arch_x86_64::power::Method {
+        use arch_x86_64::power::Method;
+        match self {
+            ResetMethod::Auto => Method::Auto, ResetMethod::Acpi => Method::Acpi, ResetMethod::Cf9 => Method::Cf9,
+            ResetMethod::Cf9Full => Method::Cf9Full, ResetMethod::Kbd => Method::Kbd, ResetMethod::Triple => Method::Triple,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 struct RebootCfg {
@@ -691,14 +702,7 @@ fn kernel_restart() -> ! {
     let bm = quiesce_phase1(&cfg, "restart");
     serial_print_str("reboot: Restarting system\n");
     #[cfg(target_arch = "x86_64")]
-    plog(&alloc::format!("chain: {}", arch_x86_64::power::chain_text(match cfg.method {
-        ResetMethod::Auto => arch_x86_64::power::Method::Auto,
-        ResetMethod::Acpi => arch_x86_64::power::Method::Acpi,
-        ResetMethod::Cf9 => arch_x86_64::power::Method::Cf9,
-        ResetMethod::Cf9Full => arch_x86_64::power::Method::Cf9Full,
-        ResetMethod::Kbd => arch_x86_64::power::Method::Kbd,
-        ResetMethod::Triple => arch_x86_64::power::Method::Triple,
-    })));
+    plog(&alloc::format!("chain: {}", arch_x86_64::power::chain_text(cfg.method.arch())));
     crate::stoptest::arm();
     machine_prepare();
     quiesce_phase2(&cfg, &bm);
@@ -708,15 +712,7 @@ fn kernel_restart() -> ! {
     phase(PH_FINAL);
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let m = match cfg.method {
-            ResetMethod::Auto => arch_x86_64::power::Method::Auto,
-            ResetMethod::Acpi => arch_x86_64::power::Method::Acpi,
-            ResetMethod::Cf9 => arch_x86_64::power::Method::Cf9,
-            ResetMethod::Cf9Full => arch_x86_64::power::Method::Cf9Full,
-            ResetMethod::Kbd => arch_x86_64::power::Method::Kbd,
-            ResetMethod::Triple => arch_x86_64::power::Method::Triple,
-        };
-        arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), m);
+        arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), cfg.method.arch());
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -740,6 +736,43 @@ fn kernel_restart() -> ! {
         }
         serial_print_str("reboot: PSCI SYSTEM_RESET failed; System halted\n");
         arch_aarch64::power::halt_forever();
+    }
+}
+
+/// What happens after a panic (Linux `panic=`): `panic=<n>` restarts after n seconds, a negative n at once, `panic=0` stays.
+/// `panic.reset=` is the older name and wins if both are given. `None`: not given or not a number, the machine stays, but a
+/// hardware watchdog that runs already may reset it. The Pi 5 has its own default (`rpi_misc::panic_end`).
+fn panic_policy() -> Option<i64> {
+    opt("panic.reset").or_else(|| opt("panic")).and_then(|v| v.parse::<i64>().ok())
+}
+
+/// The end of a panic: the report is out and the log is saved, interrupts are masked on this CPU and the others are stopped.
+/// Restarts the machine if the command line says so; returns if it is to stay. No lock, no allocation, and nothing that
+/// needs another CPU or an interrupt: only the reset chain of a restart, not the shutdown before it.
+pub(crate) fn panic_restart() {
+    let secs = match panic_policy() {
+        None => return,
+        Some(0) => {
+            #[cfg(target_arch = "x86_64")]
+            drivers::fch_wdt::panic_stay();
+            return;
+        }
+        Some(n) => n.clamp(0, 3600) as u64,
+    };
+    say(format_args!("[PANIC] restart in {} s (panic=)\n", secs));
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        for _ in 0..secs * 10 { arch_x86_64::power::udelay(100_000); }
+        serial_print_str("[PANIC] restarting\n");
+        arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), RebootCfg::from_cmdline().method.arch());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let t0 = sched::monotonic_ns();
+        while sched::monotonic_ns().wrapping_sub(t0) < secs * 1_000_000_000 { core::hint::spin_loop(); }
+        serial_print_str("[PANIC] restarting\n");
+        arch_aarch64::power::system_reset();
+        serial_print_str("[PANIC] PSCI SYSTEM_RESET failed; System halted\n");
     }
 }
 
