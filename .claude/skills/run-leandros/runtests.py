@@ -60,7 +60,7 @@ Options:
                              kexecel2 host:kexecel2test.py alone (aarch64 TCG virtualization=on: EL2 stub kexec chains non-KVM<->KVM, incl. a Limine E2H-drop first boot (case L); needs BUILD_KVM_SIBLING=1 build)
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
-                             kvmmte   kvmtest excmte alone (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
+                             kvmmte   kvmtest excmte and mteslots (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
@@ -933,7 +933,7 @@ SUITES = {
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
     "kvm": ["/bin/kvmtest all"],
-    "kvmmte": ["/bin/kvmtest excmte"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
+    "kvmmte": ["/bin/kvmtest excmte", "/bin/kvmtest mteslots"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
     # lane svmrun: x86_64 /dev/kvm on AMD SVM (own VMM, userspace irqchip); needs CONFIG_KVM=y and an SVM-capable outer CPU
     # (nested: `-cpu host,+svm` under KVM, or TCG `-cpu max`). SKIPs without SVM.
     "kvmx86": ["/bin/kvmtest all"],

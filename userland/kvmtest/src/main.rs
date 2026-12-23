@@ -2314,6 +2314,55 @@ unsafe fn ph_s1ptwro() -> bool {
     a && b
 }
 
+// ---- mteslots: KVM_CAP_ARM_MTE while another thread unmaps slot memory -------------------------------------
+static mut SLOT_MEM: *mut c_void = null_mut();
+const SLOT_MEM_LEN: usize = 0x10_0000;
+extern "C" fn unmapper(_a: *mut c_void) -> *mut c_void {
+    unsafe {
+        while STOP.load(SeqCst) == 0 {
+            for off in (0..SLOT_MEM_LEN).step_by(0x4000) {
+                let p = SLOT_MEM.cast::<u8>().add(off);
+                p.write_volatile(1);
+                munmap(p.cast(), 0x1000);
+                mmap(p.cast(), 0x1000, 3, 0x32 /* PRIVATE | ANONYMOUS | FIXED */, -1, 0);
+            }
+        }
+    }
+    null_mut()
+}
+/// The unmap takes the address space, then the slot table; the capability check must not take them the other way round.
+/// A kernel with the wrong order hangs here (two CPUs).
+unsafe fn ph_mteslots() -> bool {
+    let n = b"mteslots";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, CAP_ARM_MTE) <= 0 { return skip(n, b"host has no MTE"); }
+    SLOT_MEM = mmap(null_mut(), SLOT_MEM_LEN, 3, 0x22, -1, 0);
+    if SLOT_MEM as isize == -1 { return fail(n, b"mmap errno", errno() as u64); }
+    STOP.store(0, SeqCst);
+    let mut th = 0usize;
+    if pthread_create(&mut th, null(), unmapper, null_mut()) != 0 { return fail(n, b"pthread_create", 0); }
+    let ok = (|| {
+        for _ in 0..200 {
+            let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+            if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+            for slot in 0..16u32 {
+                let rg = MemRegion { slot, flags: 0, gpa: 0x4000_0000 + slot as u64 * 0x1_0000, size: 0x1_0000, hva: SLOT_MEM as u64 + slot as u64 * 0x1_0000 };
+                if ioctl(vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+            }
+            let cap = EnableCap { cap: CAP_ARM_MTE as u32, flags: 0, args: [0; 4], pad: [0; 64] };
+            if ioctl(vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { return fail(n, b"ENABLE_CAP(ARM_MTE) errno", errno() as u64); }
+            close(vm);
+        }
+        true
+    })();
+    STOP.store(1, SeqCst);
+    pthread_join(th, null_mut());
+    munmap(SLOT_MEM, SLOT_MEM_LEN);
+    close(kvm);
+    ok && pass(n, b"KVM_CAP_ARM_MTE enabled 200 times while a thread unmaps and maps slot memory")
+}
+
 // ---- excmte: guest MTE (KVM_CAP_ARM_MTE) -------------------------------------------------------------------
 const REG_GCR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (1 << 7) | (0 << 3) | 6;
 #[repr(C)]
@@ -2485,7 +2534,7 @@ unsafe fn ph_excmte() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 40] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 41] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
@@ -2494,7 +2543,7 @@ const PHASES: [(&[u8], unsafe fn() -> bool); 40] = [
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
     (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
     (b"s1ptwhd", ph_s1ptwhd), (b"asidvcpu", ph_asidvcpu), (b"hostregs", ph_hostregs), (b"vcpulate", ph_vcpulate),
-    (b"excmte", ph_excmte),
+    (b"excmte", ph_excmte), (b"mteslots", ph_mteslots),
     (b"exitbench", ph_exitbench),
 ];
 

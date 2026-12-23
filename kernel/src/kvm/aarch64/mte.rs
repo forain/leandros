@@ -128,24 +128,21 @@ impl Vm {
         if !self.mte() || c.reserved != [0; 2] || c.flags & !KVM_ARM_TAGS_FROM_GUEST != 0 { return -22; }
         if c.length & 0xfff != 0 || c.guest_ipa & 0xfff != 0 || c.length > i32::MAX as u64 { return -22; }
         let from_guest = c.flags & KVM_ARM_TAGS_FROM_GUEST != 0;
-        let mut g = self.slots_lock.lock();
+        let Some(_g) = self.slots_lock.lock_killable() else { return -4 };
         // Linux: writing tags under dirty logging would need the page marked dirty, refuse.
-        let refused = || !from_guest && { let st = self.slots.lock(); (0..KVM_NR_MEMSLOTS as usize).any(|i| st.get(i).map_or(false, |s| s.logging())) };
-        if refused() { return -16; }
+        if !from_guest && { let st = self.slots.lock(); (0..KVM_NR_MEMSLOTS as usize).any(|i| st.get(i).map_or(false, |s| s.logging())) } { return -16; }
         let mut tries = 0;
         let (mut ipa, mut left, mut user) = (c.guest_ipa, c.length, c.addr as usize);
         let mut ret = 0isize;
         let mut tags = [0u8; GRANULES];
         while left > 0 {
+            kenv::preempt_check(); // up to 2 GiB of guest memory
+            if kenv::fatal_signal_pending() { ret = -4; break; }
             let Some((hva, _)) = self.slots.lock().gpa_to_hva(ipa) else { ret = -14; break };
             let Some(pa) = kenv::a64::pin_user_page(hva as usize, !from_guest) else {
-                // The fault may read a file or wait for memory: not under the spin lock. The slots may change meanwhile.
-                drop(g);
+                // The fault may read a file or wait for memory; the page may be gone again before the next pin.
                 tries += 1;
-                let ok = tries < 4 && kenv::prefault_user_page(hva as usize, !from_guest);
-                g = self.slots_lock.lock();
-                if !ok { ret = -14; break; }
-                if refused() { ret = -16; break; }
+                if tries >= 4 || !kenv::prefault_user_page(hva as usize, !from_guest) { ret = -14; break; }
                 continue;
             };
             tries = 0;
@@ -164,7 +161,6 @@ impl Vm {
             user += GRANULES;
             left -= 4096;
         }
-        drop(g);
         if left != c.length { (c.length - left) as isize } else { ret }
     }
 
@@ -173,27 +169,28 @@ impl Vm {
     /// `KVM_ENABLE_CAP(KVM_CAP_ARM_MTE)` (Linux `kvm_vm_ioctl_enable_cap`).
     pub(in super::super) fn enable_mte(&self, c: &KvmEnableCap) -> isize {
         if c.flags != 0 || !host_has_mte() { return -22; }
-        // Lock order: slots_lock -> vcpus -> (slots, address space). No holder of the address-space lock (the
-        // fault path, the mm invalidate hook) ever takes slots_lock, so there is no inversion with the
-        // `range_mte_ok` walk below. `vcpus` is held to the store: `vcpu::create` re-reads `mte` under it, so a
-        // vCPU cannot be created with a stale `en` (Linux: kvm->lock + created_vcpus).
-        let _g = self.slots_lock.lock();
+        let Some(_g) = self.slots_lock.lock_killable() else { return -4 };
+        // Slots made earlier must already be MTE-capable. Before `vcpus` is taken: the check waits for the address space,
+        // which must not happen under a spin lock. No slot can appear until slots_lock is free again, and then
+        // `set_memory_region` sees `mte`.
+        if !self.slots_mte_ok() { return -22; }
+        // `vcpus` is held to the store: `vcpu::create` re-reads `mte` under it, so a vCPU cannot be created with a stale
+        // `en` (Linux: kvm->lock + created_vcpus).
         let t = self.vcpus.lock();
         if t.iter().any(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)) { return -22; }
-        // Slots made earlier must already be MTE-capable.
-        if !self.slots_mte_ok() { return -22; }
         kenv::a64::mtetag_set_copy_hook(copy_frame_tags);
         self.mte.store(true, Ordering::Release);
         drop(t);
         0
     }
 
-    /// Every existing memslot is backed by MTE-capable host memory.
+    /// Every existing memslot is backed by MTE-capable host memory. The caller holds slots_lock, so the slots stay as they
+    /// are; `slots` itself must not be held while the address space is taken, since the invalidate hook runs with the
+    /// address space held and takes `slots`.
     pub(in super::super) fn slots_mte_ok(&self) -> bool {
-        let st = self.slots.lock();
-        (0..KVM_NR_MEMSLOTS as usize).all(|i| match st.get(i) {
-            Some(s) => Self::range_mte_ok(s.hva, s.size),
-            None => true,
+        (0..KVM_NR_MEMSLOTS as usize).all(|i| {
+            let s = self.slots.lock().get(i);
+            s.map_or(true, |s| Self::range_mte_ok(s.hva, s.size))
         })
     }
 

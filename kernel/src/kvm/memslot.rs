@@ -26,7 +26,7 @@ impl Vm {
     /// KVM_SET_USER_MEMORY_REGION. No mapping happens here; stage 2 fills lazily.
     pub(super) fn set_memory_region(&self, r: &KvmUserspaceMemoryRegion) -> isize {
         // Linux `slots_lock`: the slot update and the dirty-bitmap update are one critical section.
-        let _g = self.slots_lock.lock();
+        let Some(_g) = self.slots_lock.lock_killable() else { return -4 };
         // Linux kvm_arch_prepare_memory_region: an MTE VM needs MTE-capable backing (anonymous / shmem).
         if self.mte() && r.memory_size != 0 && !Self::range_mte_ok(r.userspace_addr, r.memory_size) { return -22; }
         let change = self.slots.lock().set(r, 1u64 << self.ipa_bits);

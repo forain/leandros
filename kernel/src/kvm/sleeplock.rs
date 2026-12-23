@@ -23,6 +23,7 @@ impl SleepLock {
             kenv::block_on_poll_commit();
         }
     }
+    #[cfg(target_arch = "aarch64")]
     /// For KVM_RUN: `None` = a signal or a group stop, return to the run loop with nothing changed.
     pub fn lock_intr(&self) -> Option<SleepGuard<'_>> { self.lock_unless(kenv::signal_pending) }
     /// For the other ioctls: `None` only when the process is dying (EINTR, which nobody sees).

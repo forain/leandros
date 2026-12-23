@@ -168,13 +168,14 @@ impl Vm {
     /// entries and write-protect those pages again. Returns the number of entries consumed.
     pub(super) fn reset_dirty_rings(&self) -> isize {
         if self.ring_bytes.load(Ordering::Acquire) == 0 { return -6; } // ENXIO
-        let _g = self.slots_lock.lock();
+        let Some(_g) = self.slots_lock.lock_killable() else { return -4 };
         let mut ents: Vec<(u32, u64)> = Vec::new();
         let mut cleared = 0isize;
         for i in 0..KVM_MAX_VCPUS as usize {
             if let Some(v) = self.vcpu(i) { if let Some(r) = v.ring.as_ref() { cleared += r.collect_reset(&mut ents) as isize; } }
         }
-        // Resolve the runs to IPA ranges first: the slot table is never taken under `s2`.
+        // Resolve the runs to IPA ranges first, `s2` is then held for the table walk only. The slots cannot change:
+        // slots_lock is held.
         // A stale entry (slot gone, no longer logging, or beyond the slot) is dropped, as Linux.
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         for (slot, first, cnt) in ::kvm::dirtyring::coalesce(&mut ents) {
@@ -219,7 +220,7 @@ impl Vm {
             cap::KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP => {
                 if c.flags != 0 || c.args[0] != 0 { return -22; }
                 // Linux: only while there is no memslot, so every logging slot has its bitmap.
-                let g = self.slots_lock.lock();
+                let Some(g) = self.slots_lock.lock_killable() else { return -4 };
                 if (0..KVM_NR_MEMSLOTS as usize).any(|i| self.slots.lock().get(i).is_some()) { return -22; }
                 self.ring_bitmap.store(true, Ordering::Release);
                 drop(g);
