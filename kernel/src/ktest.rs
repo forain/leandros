@@ -396,6 +396,8 @@ fn t_kstackguard() -> T {
         None => t.check(false, "alloc a task stack"),
     }
     // Page tables of slots that are all free go back, and come back with their guards.
+    let late = || mm::paging::tlbstat::TIMEOUTS.load(Ordering::Relaxed);
+    let late0 = late();
     let (tf0, own0) = (mm::kstack::tables_freed(), kstack_pages());
     for round in 0..4 {
         // Rounds 2 and 3: no contiguous block for a stack.
@@ -420,13 +422,22 @@ fn t_kstackguard() -> T {
         "a guarded CPU stack made of single pages");
     if let Some(b) = cpu { mm::kstack::free_cpu(b); }
     mm::kstack::set_no_blocks(false);
-    mm::kstack::drain(true);
+    let mut settled = kstack_settle();
+    // Batches that wait for their flush at the same time leave tables of groups they emptied together; those go when the groups
+    // are used and emptied again.
+    let mut again = 0;
+    while settled && mm::kstack::tables().1 > 4 && again < 8 {
+        for b in kstack_churn(&mut t) { mm::kstack::free(b); }
+        settled = kstack_settle();
+        again += 1;
+    }
+    say!("kstackguard: {} flushes a CPU was late for, {} more rounds for the page tables", late() - late0, again);
     let (tf, lost) = (mm::kstack::tables_freed() - tf0, kstack_pages() - own0);
     // 800 stacks need 200 tables; at most 64 stacks stay cached.
     t.check(tf >= 4 * 100, &format!("page tables given back ({})", tf));
     // The cache keeps up to 64 stacks; the boot goes on beside this test, so some new tasks may be there too.
     t.check(lost <= 128 * 32, &format!("pages held by kernel stacks: {} more than before", lost));
-    t.check(mm::kstack::parked() == 0 && mm::kstack::tables().1 <= 4, &format!("no stack parked, {:?} page tables (all, unused)", mm::kstack::tables()));
+    t.check(settled && mm::kstack::tables().1 <= 4, &format!("no stack parked, {:?} page tables (all, unused)", mm::kstack::tables()));
     let g = core::ptr::addr_of!(crate::EARLY_STACK) as usize;
     let boot_guarded = mm::paging::leaf_pte(root, g) == 0;
     say!("kstackguard: boot stack guard page {}", if boot_guarded { "unmapped" } else { "NOT unmapped (large-page image mapping)" });
@@ -434,6 +445,24 @@ fn t_kstackguard() -> T {
     mm::kstack::render(&mut s);
     for l in s.lines() { say!("kstackguard: {}", l); }
     t
+}
+
+/// Wait until no unmapped stack waits for its flush and the cache has its normal length; false after 10 s. One `drain` is not
+/// enough: it gives up after one bounded wait (a few ms), and a CPU answers later than that when the host of a virtual machine
+/// does not run it. The stacks stay allocated until it has answered.
+fn kstack_settle() -> bool {
+    use mm::kstack;
+    let t0 = sched::monotonic_ns();
+    loop {
+        kstack::drain(true);
+        if kstack::parked() == 0 {
+            if kstack::cached() < 64 { return true; }
+            // The cache grew while too many batches waited: each free unmaps one more.
+            if let Some(b) = kstack::alloc(kstack::Kind::Task) { kstack::free(b); }
+        }
+        if sched::monotonic_ns() - t0 > 10_000_000_000 { return false; }
+        kthread::msleep(2);
+    }
 }
 
 /// Pages the stack allocator holds now, from the page allocator's own books.
