@@ -168,9 +168,10 @@ def main():
         check("gio lists the volume by its label", "STICK1" in o, o)
 
         # The same user, but not from a login: a service started it.
+        # (The scripts here do not say `RC=`: driver.py ends every answer with such a line.)
         sh("mkdir -p /etc/service/udtest && printf '#!/bin/sh\\nexec >/tmp/udtest.out 2>&1\\n/bin/su leandro -c \"udisksctl mount "
-           f"--no-user-interaction -b /dev/{part}\"\\necho RC=$?\\nsv once .\\n' > /etc/service/udtest/run && chmod 755 /etc/service/udtest/run")
-        o = until("cat /tmp/udtest.out", lambda o: "RC=" in o and "cat:" not in o, 60)
+           f"--no-user-interaction -b /dev/{part}\"\\necho UTRC=$?\\nsv once .\\n' > /etc/service/udtest/run && chmod 755 /etc/service/udtest/run")
+        o = until("cat /tmp/udtest.out", lambda o: re.search(r"^UTRC=\d", o, re.M), 60)
         sh("sv exit /etc/service/udtest; rm -rf /etc/service/udtest")
         check("without a local session the user is refused", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
         for opt, what in (("-t xfs", "another file system type than the one on the stick"), ("-t f2fs", "f2fs for a FAT stick"),
@@ -204,7 +205,7 @@ def main():
 
         # On a virtual terminal: only while it is on the screen.
         sh("rm -f /tmp/vt.*; printf 'echo $(tty) > /tmp/vt.id\\nid -un >> /tmp/vt.id\\nfor i in 1 2; do\\nuntil [ -e /tmp/vt.go$i ]; do sleep 1; done\\n"
-           f"udisksctl mount --no-user-interaction -b /dev/{part} > /tmp/vt.o$i 2>&1\\necho RC=$? >> /tmp/vt.o$i\\ndone\\n"
+           f"udisksctl mount --no-user-interaction -b /dev/{part} > /tmp/vt.o$i 2>&1\\necho VTRC=$? >> /tmp/vt.o$i\\ndone\\n"
            f"udisksctl unmount -b /dev/{part}\\necho > /tmp/vt.done\\n' > /tmp/vt.sh; chmod 644 /tmp/vt.sh; vttest chvt 2")
         time.sleep(2)
         vt_login()
@@ -212,10 +213,10 @@ def main():
         if check("the user logs in on virtual terminal 2", re.search(r"^/dev/tty2$", o, re.M) is not None and re.search(r"^leandro$", o, re.M) is not None, o):
             o = sh("vttest chvt 3; echo RC''3=$?; touch /tmp/vt.go1")
             hidden = "RC3=0" in o
-            o = until("cat /tmp/vt.o1", lambda o: re.search(r"^RC=\d", o, re.M), 60)
-            check("hidden, its user cannot mount", hidden and denied(o) and re.search(r"^RC=\d", o, re.M) is not None, o)
+            o = until("cat /tmp/vt.o1", lambda o: re.search(r"^VTRC=\d", o, re.M), 60)
+            check("hidden, its user cannot mount", hidden and denied(o) and re.search(r"^VTRC=\d", o, re.M) is not None, o)
             sh("vttest chvt 2; touch /tmp/vt.go2")
-            o = until("cat /tmp/vt.o2", lambda o: re.search(r"^RC=\d", o, re.M), 60)
+            o = until("cat /tmp/vt.o2", lambda o: re.search(r"^VTRC=\d", o, re.M), 60)
             check("on the screen, the same process can", "Mounted" in o, o)
             until("test -e /tmp/vt.done && echo DO''NE", lambda o: "DONE" in o, 30)
         sh("vttest chvt 1; rm -f /tmp/vt.*")
@@ -230,15 +231,15 @@ def main():
             for what, o in (("ejecting", call(drive_of(disk), "Drive.Eject")), ("switching off", call(drive_of(disk), "Drive.PowerOff"))):
                 n = sh("grep -c STICK1 /proc/mounts")
                 check(f"{what} is refused while it is mounted", re.search(r"DeviceBusy|in use", o) is not None and re.search(r"^1$", n, re.M) is not None, o + n)
-            o = sh(f"eject /dev/{disk}; echo RC=$?; grep -c STICK1 /proc/mounts")
-            check("nor does the kernel eject it", "busy" in o and "RC=0" not in o and re.search(r"^1$", o, re.M) is not None, o)
-            o = user(f"eject /dev/{disk}; echo RC=$?")
-            check("a user has no access to the drive itself", "denied" in o and "RC=0" not in o, o)
+            o = sh(f"/bin/busybox.static eject /dev/{disk}; echo EJ=$?; grep -c STICK1 /proc/mounts")
+            check("nor does the kernel eject it", "busy" in o and re.search(r"^EJ=[1-9]", o, re.M) is not None and re.search(r"^1$", o, re.M) is not None, o)
+            o = user(f"/bin/busybox.static eject /dev/{disk}; echo EJ=$?")
+            check("a user has no access to the drive itself", "denied" in o and re.search(r"^EJ=[1-9]", o, re.M) is not None, o)
         builtin = sh("cat /proc/mounts")
         src = re.search(r"^/dev/(\S+) / ", builtin, re.M)
         if check("the root disk is known", src is not None, builtin):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
-            check("the root disk is refused", "Mounted" not in o and re.search(r"NotAuthorized|AlreadyMounted|Not authorized|already mounted", o) is not None, o)
+            check("the root disk is refused", not re.search(r"^Mounted ", o, re.M) and re.search(r"NotAuthorized|AlreadyMounted|Not authorized|already mounted", o) is not None, o)
 
             o = sh(f"udevadm info /dev/{src.group(1)}; echo MA''RK; udevadm info /dev/{part}; cat /run/udev/rules.d/75-system-disk.rules")
             mine, _, stick = o.partition("MARK")
