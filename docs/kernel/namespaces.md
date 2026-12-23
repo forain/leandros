@@ -148,6 +148,16 @@ Evaluation runs with interrupts masked (the kernel is not preemptible), which wi
 
 A filter installed with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns a descriptor (`sched/src/seccomp_notify.rs`, ioctls in `kernel/src/seccomp_fd.rs`). `SECCOMP_RET_USER_NOTIF` then puts the call into the listener's list and the thread to sleep, until a holder of the descriptor answers with a value, an error or "continue", or puts a descriptor into the thread's table (`SECCOMP_IOCTL_NOTIF_ADDFD`). A signal ends the wait (the call is restarted under the usual rules), with `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` only a fatal one once the call was received. The last close of the descriptor answers every waiting and later call with `ENOSYS`; the end of the last thread with the filter shows as `POLLHUP`. As on Linux, "continue" is no security boundary: the arguments in memory may have changed since they were looked at. An epoll descriptor cannot be passed with `ADDFD` (`EBADF`).
 
+## Landlock
+
+With `landlock=on` on the command line a program can take rights to files away from itself and its children, without privilege (`landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`; ABI 1, the thirteen rights to files). Without the option the calls answer `EOPNOTSUPP`. Rulesets and domains are in [`sched/src/landlock.rs`](../../sched/src/landlock.rs), the checks in [`kernel/src/landlock.rs`](../../kernel/src/landlock.rs).
+
+A confined thread takes its own way through open, execve, mkdir, mknod, symlink, link, unlink, rmdir, rename and the bind of an `AF_UNIX` name. The path is resolved to one without links, each layer is asked about the device and inode numbers of every directory from there to `/`, and the operation runs on that path without following a link. A file opened again through `/proc/<pid>/fd` and a program are judged by the name of the open file, which has to be that file still. memfds, pipes, sockets and namespaces are free. Mount calls fail with `EPERM`, `open_by_handle_at` with `EACCES`, and `may_access` refuses a look into a process that is less confined.
+
+The path may lead elsewhere between the check and the operation, whoever moves something: a thread of the sandbox, another sandbox or anybody else. So the check notes the inodes from the root of the volume to the object (`learn`), and the file system's own walk for the operation (`Serve::walk_for`) compares: it follows no link and must find the same inodes, else it changes nothing and the call begins again, after 1000 times with `EACCES` (`hold`). The operation then works on the inodes of that walk, whatever the names lead to by then. A rename also compares the two files it finds. The walks of an overlay in its layers are not compared, the one in the overlay is. Paths in the old tmpfs of the VFS (`tmpfs.memfs=0`) are refused.
+
+Different from Linux: a removed file cannot be opened again through `/proc/self/fd`; a file system on which a rule names a directory cannot be unmounted while the ruleset or a confined process exists; `O_RDONLY|O_TRUNC` through `/proc/self/fd` is refused.
+
 ## chroot and the void root
 
 `chroot(2)` needs `CAP_SYS_CHROOT` in the caller's user namespace. A chroot to anything under `/proc` (the idiom Firefox uses with `/proc/self/fdinfo`) maps to `/.leandros-void`, an empty 0555 directory: lookups below it fall to the root mount and fail, `..` clamps, and already-open descriptors keep working. The void name itself is hidden (`ENOENT`) unless the caller's root already is the void.
@@ -174,6 +184,7 @@ A mount namespace confines root-run workloads: backing paths are resolved in nam
 | Namespaces, ids, quota | [`sched/src/ns.rs`](../../sched/src/ns.rs), [`caps.rs`](../../sched/src/caps.rs), [`cred.rs`](../../sched/src/cred.rs) | `nstest`, `idmaptest`, `captest`, `chroottest` |
 | PID namespaces | [`sched/src/pidns.rs`](../../sched/src/pidns.rs) | `nstest`, `forktest`, `sigtest` |
 | Mount namespaces | [`servers/vfs/src/mnt.rs`](../../servers/vfs/src/mnt.rs), `sys_pivot_root_ns` in [`syscall.rs`](../../kernel/src/syscall.rs) | `mnttest` (incl. `pivot_suite`, `opentree_suite`), `/proc/mntselftest` |
+| Landlock | [`sched/src/landlock.rs`](../../sched/src/landlock.rs), [`kernel/src/landlock.rs`](../../kernel/src/landlock.rs) | `landlocktest`, suite `landlock` |
 | seccomp | [`sched/src/seccomp.rs`](../../sched/src/seccomp.rs), [`lib/seccomp-bpf`](../../lib/seccomp-bpf) | `seccomptest` |
 | cgroups, bpf | [`cgroup.rs`](../../sched/src/cgroup.rs), [`cgcpu.rs`](../../sched/src/cgcpu.rs), [`cgweight.rs`](../../sched/src/cgweight.rs), [`bpfcg.rs`](../../sched/src/bpfcg.rs), [`kernel/src/bpf.rs`](../../kernel/src/bpf.rs) | `cgtest`, `bpftest` |
 | Firefox sandbox | `ports/firefox/firefox.sh` | `ffsandbox.py` |

@@ -84,7 +84,7 @@ impl Serve {
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
         let mut dir = Vec::new();
-        let p = self.walk_inner(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
+        let p = self.walk_for(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) }, true)?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
         Ok(Pw { p, name: name.to_vec(), chain, trailing, dir })
     }
@@ -440,7 +440,7 @@ impl Serve {
                         if tmpf.is_none() && n.v.attr.nlink == 0 { return Err(Wr::E(ENOENT)); }
                         n
                     }
-                    None => self.walk(host, rel(self.pfx(), of), of, false, c, cx)?,
+                    None => self.walk_for(host, rel(self.pfx(), of), of, false, c, cx, None, None, true)?,
                 };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, nf, c, cx, true)?;
@@ -526,6 +526,10 @@ impl Serve {
                     Err(e) if e == ENOENT => None,
                     Err(e) => return Err(e.into()),
                 };
+                if host.watched() {
+                    let id = |n: &Node| (n.ino, n.v.attr.kind());
+                    if !host.renames(id(&src), dst.as_ref().map(id)) { return Err(Wr::E(Errno(4100))); }
+                }
                 self.dir_wx(c, op)?;
                 self.dir_wx(c, np)?;
                 let sdir = src.v.attr.is_dir();
@@ -707,7 +711,7 @@ impl Serve {
     /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
     /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let r = self.tmpfile_in(|| self.walk(host, rel(self.pfx(), full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
+        let r = self.tmpfile_in(|| self.walk_for(host, rel(self.pfx(), full), full, true, c, cx, None, None, true), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
     /// The same in the directory `dir`, which is called `path`.

@@ -168,6 +168,10 @@ pub struct SchedSlot {
     ep_cache: core::cell::UnsafeCell<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
     /// What the running call must give back (`crate::task_kept_swap`). Owner-only and moved out like `ep_cache`.
     kept: core::cell::UnsafeCell<Option<crate::TaskKept>>,
+    /// The task has a Landlock domain (`Task::landlock`). Set with the slot and by the task alone.
+    pub land: core::sync::atomic::AtomicBool,
+    /// The task's `landlock::Watch`, on its kernel stack; 0: none. Written and read by the task alone.
+    pub land_watch: AtomicUsize,
     /// Listener wake mailbox (lane percpu4): the wakes a parked epoll/poll
     /// listener had received when it was made Ready, moved out of
     /// `Task::listen.ring` by `Task::set_state` (Blocked -> Ready of a
@@ -596,6 +600,8 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.in_fault.store(false, Ordering::Relaxed);
     s.kill_seen.store(0, Ordering::Relaxed);
     s.kill_woken.store(false, Ordering::Relaxed);
+    s.land.store(t.landlock.is_some(), Ordering::Relaxed);
+    s.land_watch.store(0, Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);

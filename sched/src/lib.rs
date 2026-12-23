@@ -63,6 +63,7 @@ pub mod bpfcg;
 pub mod ptrace;
 pub mod seccomp;
 pub mod seccomp_notify;
+pub mod landlock;
 pub mod task;
 pub mod uaccess;
 // Kernel facilities for in-kernel drivers (lane kfacil, 2026-10-07): IRQ
@@ -11276,6 +11277,7 @@ pub fn exit(code: i32) -> ! {
     // clear_child_tid wake, as Linux's mm_release does.
     robust::release_current();
     seccomp::release_current();
+    landlock::release_current();
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();

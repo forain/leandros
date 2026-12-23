@@ -70,6 +70,8 @@ fn call_seen(pid: u32, tag: u64, a: &[u64], seen: &fscore::SetAttr) -> Result<i6
     let _nested = sched::fsctx::Nested::enter(super::MAX_DEPTH).ok_or(40)?; // ELOOP
     fscore::serve::put_seen(&mut m, seen);
     let _g = super::enter(pid);
+    // What Landlock checked is the way to the overlay's file, not the one in the layer.
+    let _free = sched::landlock::pause();
     let r = reply_val(&crate::handle_as(&m, pid));
     if r < 0 { Err((-r) as i32) } else { Ok(r) }
 }

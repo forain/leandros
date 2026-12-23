@@ -1998,6 +1998,8 @@ pub enum VnodeKind {
     FsCtx { id: u32 },
     /// A seccomp listener (`sched::seccomp_notify`), one reference per fd copy.
     Seccomp { id: u32 },
+    /// A Landlock ruleset (`sched::landlock`), one reference per fd copy.
+    Landlock { id: u32 },
 }
 
 // `VnodeKind` is embedded in `FdEntry`, one per open descriptor of every
@@ -2051,7 +2053,7 @@ fn no_access_mode(k: &VnodeKind) -> bool {
     matches!(k, VnodeKind::Pipe { .. } | VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. }
         | VnodeKind::Inotify { .. } | VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } | VnodeKind::PidFd { .. }
         | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::NsFd { .. } | VnodeKind::FsCtx { .. }
-        | VnodeKind::Seccomp { .. } | VnodeKind::None)
+        | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } | VnodeKind::None)
 }
 
 /// May a call read (or, with `write`, change) the contents of what `kind` is through a descriptor with these flags? The one
@@ -5041,6 +5043,7 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         VnodeKind::BpfProg { id } => { sched::bpfcg::prog_get(*id); }
         VnodeKind::FsCtx { id } => fsctx::get(*id),
         VnodeKind::Seccomp { id } => { sched::seccomp_notify::get(*id); }
+        VnodeKind::Landlock { id } => { sched::landlock::get(*id); }
         VnodeKind::KvmObj { id } => kvm_obj_get(*id),
         VnodeKind::Mq { slot } => { mqueue::ref_inc(*slot); }
         VnodeKind::TimerFd { slot } => TIMERFDS.lock().hold(*slot),
@@ -5081,6 +5084,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(*id),
         VnodeKind::FsCtx { id } => fsctx::put(*id),
         VnodeKind::Seccomp { id } => sched::seccomp_notify::put(*id),
+        VnodeKind::Landlock { id } => sched::landlock::put(*id),
         VnodeKind::KvmObj { id } => kvm_obj_put(*id),
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(*slot); }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(*slot, sched::current_pid()); }
@@ -7464,6 +7468,7 @@ fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx:
         Some(i) if path != &o.floor[..] => outside_walk(&path[..i.max(1)], &path[i + 1..], o, follow)?,
         _ => OutPath::Below(path.to_vec()),
     };
+    if sched::landlock::watched() && !matches!(&end, OutPath::Below(p) if p == path) { return Err(VFS_ELINKRACE); }
     match end {
         OutPath::Below(p) => {
             if cx.ns.is_some() { *mid_out = Some(cx.mnt_id); }
@@ -7555,6 +7560,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         // That namespace is gone, and with it the flags of the mount.
         if rr.is_none() && foreign.is_some() && mnt::translate(ns, &cx.ns_path).is_none() { return Err(-2); }
         if let Some((end, nsp, backing, mid)) = rr {
+            if end == 0 && sched::landlock::watched() && ns != 0 { return Err(VFS_ELINKRACE); }
             if end == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow, cx.via.and_then(mnt_rec_left), (nsp, backing, mid)); }
             *mid_out = Some(mid);
             ns_mnt_check(msg, end, &nsp, &backing, mid)?;
@@ -7562,6 +7568,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             let via = cx.via.and_then(|m| if end == ns && mid == cx.mnt_id { Some(m) } else { mnt_rec_left(m) });
             via_check(msg, &backing, via, path, follow)?;
             if nsp != cx.ns_path || end != ns {
+                if sched::landlock::watched() { return Err(VFS_ELINKRACE); }
                 rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns), via, out: None });
                 return Ok(());
             }
@@ -7811,7 +7818,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             }
             if reply_val(&r) == VFS_ELINKRACE as i64 {
                 attempt += 1;
-                if attempt > 100 { r = err_reply(-40); } else { continue; }
+                // (Landlock has to look at the new way first.)
+                if attempt > 100 || sched::landlock::refuse() { r = err_reply(-40); } else { continue; }
             }
             break r;
         };
@@ -9012,6 +9020,13 @@ pub fn set_tmpfs_replaced() { TMPFS_REPLACED.store(true, atomic::Ordering::Relax
 /// Return true if `path` lives under any tmpfs mount root (root or descendant).
 fn is_tmp_path(path: &[u8]) -> bool {
     tmpfs_root_of(path).is_some() && !(TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) != 0 && mounted_inside_tmpfs(path))
+}
+
+/// Is the backing path `path` in the tmpfs pool of the VFS itself (`tmpfs.memfs=0`)?
+pub fn in_old_tmpfs(path: &[u8]) -> bool { is_tmp_path(path) }
+/// Is the backing path `path` a directory that the VFS serves itself, whatever the file systems have there? Nobody can rename it.
+pub fn own_dir(path: &[u8]) -> bool {
+    RAMFS_DIRS.contains(&path) || [&b"/proc"[..], b"/sys", b"/dev"].iter().any(|r| alias::under(path, r))
 }
 
 /// Mounts whose mount point lies inside a tmpfs root (a FUSE filesystem on
@@ -14844,6 +14859,7 @@ fn handle_close(pid: u32, fd: usize, internal: bool) -> Message {
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
         VnodeKind::Seccomp { id } => sched::seccomp_notify::put(id),
+        VnodeKind::Landlock { id } => sched::landlock::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
         VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
@@ -15496,6 +15512,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
         VnodeKind::Seccomp { id } => sched::seccomp_notify::put(id),
+        VnodeKind::Landlock { id } => sched::landlock::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(slot); }
@@ -15718,7 +15735,7 @@ fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
         | VnodeKind::DevFull | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } =>
             LockKey::Other(DEV, char_dev_rdev(kind)),
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
-        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } => LockKey::Other(ANON, 0),
+        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } => LockKey::Other(ANON, 0),
         // The start time too: a later process with the same number is another file.
         VnodeKind::PidFd { pid, start } => LockKey::Other(ANON, 1 << 63 | start ^ (pid as u64) << 40),
         // Nobody can open a socket a second time: its description is as good as its inode.
@@ -17306,6 +17323,23 @@ pub fn seccomp_of_fd(pid: u32, fd: usize) -> Option<alloc::sync::Arc<sched::secc
     with_tbl(pid, |t| match t.fds.get(fd)?.kind { VnodeKind::Seccomp { id } => sched::seccomp_notify::get(id), _ => None }).flatten()
 }
 
+/// Install a descriptor of a Landlock ruleset, close-on-exec as on Linux (the caller's reference moves to it; on failure it stays).
+pub fn install_landlock(pid: u32, id: u32) -> isize {
+    let pid = sched::tgid_of(pid);
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::Landlock { id }, flags: O_CLOEXEC, in_use: true, ofd: ofd::alloc() });
+    fd as isize
+}
+
+/// The Landlock ruleset an fd names, with a descriptor reference of the caller's own (`sched::landlock::put`).
+pub fn landlock_of_fd(pid: u32, fd: usize) -> Option<alloc::sync::Arc<sched::landlock::Ruleset>> {
+    if fd >= FD_NUMBER_CEIL { return None; }
+    let pid = sched::tgid_of(pid);
+    with_tbl(pid, |t| match t.fds.get(fd)?.kind { VnodeKind::Landlock { id } => sched::landlock::get(id), _ => None }).flatten()
+}
+
 /// The fs_context an fd names: `Err(-9)` closed, `Err(-22)` another kind of fd.
 pub fn fsctx_target(pid: u32, fd: usize) -> Result<u32, i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
@@ -18563,7 +18597,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
             let (ev, seq) = sched::seccomp_notify::poll(*id);
             (ev, seq, sched::poll_key_bit(sched::seccomp_notify::key(*id)))
         }
-        VnodeKind::NsFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => (0, 0, sched::poll_tag(sched::poll_class::PIDFD, 0)),
+        VnodeKind::NsFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Landlock { .. } => (0, 0, sched::poll_tag(sched::poll_class::PIDFD, 0)),
         VnodeKind::Inotify { inst } => {
             // Never fires: accepted watches silently produce no events. Its
             // own tag, not the broadcast mask — with POLL_TAG_ALL every event
@@ -19643,7 +19677,8 @@ fn link_redirect_next(cur: &[u8]) -> Option<Vec<u8>> {
 /// The path may lie in a mount with flags, and a link may lead into one: read-only is -30 EROFS, unless the name exists.
 /// For a task in a mount namespace the kernel has resolved the links of `path` (as for [`unix_resolve_node`]).
 pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 {
-    walks::scope(|| links_done(|| unix_walk(path, |p, on| unix_bind_step(pid, p, sock_id, on).map(|r| r as i64)))) as i32
+    let r = walks::scope(|| links_done(|| unix_walk(path, |p, on| unix_bind_step(pid, p, sock_id, on).map(|r| r as i64)))) as i32;
+    if r == VFS_ELINKRACE && sched::landlock::refuse() { -40 } else { r }
 }
 fn links_done(f: impl FnOnce() -> i64) -> i64 {
     if sched::current_mntns() == 0 { return f(); }
@@ -22332,7 +22367,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
         // eventfd/timerfd/signalfd/inotify are anon-inode files and report S_IFREG.
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::Mq { .. }
         | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
-        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } => (S_IFREG | 0o600, 0, 0),
+        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } => (S_IFREG | 0o600, 0, 0),
         // An open_tree(OPEN_TREE_CLONE) descriptor (kind 4) is the cloned
         // mount's root: Linux reports the type of that root, and crun decides
         // between creating a directory or a file mount point from it.
@@ -22863,6 +22898,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::BpfProg { .. } => FdInfo::Static(b"anon_inode:bpf-prog"),
             VnodeKind::FsCtx { .. } => FdInfo::Static(b"anon_inode:[fscontext]"),
             VnodeKind::Seccomp { .. } => FdInfo::Static(b"anon_inode:seccomp notify"),
+            VnodeKind::Landlock { .. } => FdInfo::Static(b"anon_inode:[landlock-ruleset]"),
             VnodeKind::KvmObj { id } => FdInfo::Static(match id >> 28 { 1 => b"anon_inode:kvm-vm", 2 => b"anon_inode:kvm-vcpu", _ => b"anon_inode:kvm-device" }),
             VnodeKind::NsFd { .. } => FdInfo::Static(b"anon_inode:[nsfs]"),
             VnodeKind::DevUrandom => FdInfo::Static(b"/dev/urandom"),
@@ -23070,7 +23106,10 @@ impl fscore::serve::Host for FscoreHost {
         write_statfs(ptr as usize, &v);
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns() }
-    fn strict_links(&self) -> bool { sched::strict_links() }
+    fn strict_links(&self) -> bool { sched::strict_links() || sched::landlock::watched() }
+    fn watched(&self) -> bool { sched::landlock::watched() }
+    fn walked(&self, port: u32, chain: &[u64], acts: bool) -> bool { sched::landlock::walked(port, chain, acts) }
+    fn renames(&self, src: (u64, u32), dst: Option<(u64, u32)>) -> bool { sched::landlock::renames(src, dst) }
     fn capable_in(&self, pid: u32, userns: u32, cap: u32) -> bool { sched::caps::ns_capable_in_of(pid, userns as sched::ns::NsId, cap) }
     fn links_checked(&self) -> bool { own_flags() & 6 != 0 }
     fn step_leads(&self, full: &[u8], dir: &[u8], name: &[u8]) -> Option<Vec<u8>> {

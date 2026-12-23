@@ -588,6 +588,7 @@ pub enum PtraceMode {
 /// - The target is dumpable: it hasn't changed ids or executed a set-ID or unreadable image since its last ordinary exec.
 ///   Or the caller has CAP_SYS_PTRACE in the user namespace the image belongs to.
 /// - `caps_within`.
+/// - Landlock: a confined caller only looks into who is confined at least as much.
 /// - To attach, or to take something out: the Yama scope.
 pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, mode: PtraceMode) -> bool {
     if t.tgid == c.tgid { return true; }
@@ -596,7 +597,7 @@ pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task
         PtraceMode::ReadReal | PtraceMode::AttachReal => (c.uid, c.gid, c.caps[1]),
     };
     let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
-    ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t)
+    ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t) && crate::landlock::covers(&c.landlock, &t.landlock)
         && (matches!(mode, PtraceMode::ReadFs | PtraceMode::ReadReal) || crate::ptrace::scope_allows(rq, c, t))
 }
 

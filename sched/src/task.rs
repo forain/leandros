@@ -548,6 +548,8 @@ pub struct Task {
     /// seccomp filter chain head (lane seccore); inherited at clone/fork under
     /// the child-insert RUN_QUEUE hold, kept across execve.
     pub seccomp: crate::seccomp::SeccompSlot,
+    /// The newest Landlock layer; inherited and kept like the filters. Changed under RUN_QUEUE, by the thread itself.
+    pub landlock: Option<alloc::sync::Arc<crate::landlock::Domain>>,
     /// This thread as a tracee, and as a tracer (`ptrace.rs`). All under RUN_QUEUE.
     pub ptrace: Option<alloc::boxed::Box<crate::ptrace::Link>>,
     /// It traces, or traced, somebody.
@@ -1064,6 +1066,7 @@ impl Task {
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
             seccomp: crate::seccomp::SeccompSlot::new(),
+            landlock: None,
             ptrace: None, tracer_used: false, dead_tracees: Default::default(), exec_guard: false, ptracer: 0,
             listen: crate::PollListen::OFF,
             ep_cache: None,
@@ -1383,6 +1386,7 @@ impl Task {
         let seccomp_ptr = (dest as usize + core::mem::offset_of!(Task, seccomp))
             as *mut crate::seccomp::SeccompSlot;
         core::ptr::write(seccomp_ptr, crate::seccomp::SeccompSlot::new());
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, landlock)) as *mut Option<alloc::sync::Arc<crate::landlock::Domain>>, None);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, ptrace)) as *mut Option<alloc::boxed::Box<crate::ptrace::Link>>, None);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, tracer_used)) as *mut bool, false);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, dead_tracees)) as *mut crate::ptrace::DeadList, Default::default());
@@ -1540,6 +1544,7 @@ impl Task {
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
             seccomp: crate::seccomp::SeccompSlot::new(),
+            landlock: None,
             ptrace: None, tracer_used: false, dead_tracees: Default::default(), exec_guard: false, ptracer: 0,
             listen: crate::PollListen::OFF,
             ep_cache: None,

@@ -85,6 +85,14 @@ pub trait Host: Sync {
     /// The walk of `full` stands in the directory `dir` (host paths, `dir` without links) and goes on to `name`, or up by `..`. Where
     /// something else is mounted, by another way than the text of `full` says: the path there, for a redirect.
     fn step_leads(&self, _full: &[u8], _dir: &[u8], _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// Are the caller's walks looked at ([`Host::walked`])? Then none of them is answered from a cache of whole paths.
+    fn watched(&self) -> bool { false }
+    /// A walk of the caller found the inodes `chain`, from the root of the volume at `port` to the object. `acts`: the call goes on
+    /// from there to open, create, remove, rename or link; the numbers of the inodes it then works on are these. False: they are not
+    /// what the caller was allowed, and nothing may be done (`VFS_ELINKRACE`).
+    fn walked(&self, _port: u32, _chain: &[u64], _acts: bool) -> bool { true }
+    /// The same for the two files that a rename has found under its names: inode and type (S_IFMT).
+    fn renames(&self, _src: (u64, u32), _dst: Option<(u64, u32)>) -> bool { true }
     /// Can `step_leads` have an answer for `name` in some directory? Cheap: it is asked for every name behind a link.
     fn may_lead(&self, _name: &[u8]) -> bool { false }
     /// Does some mount refuse to follow links (nosymfollow)? Then a call that did not come through the VFS's own look at the path
@@ -1564,12 +1572,21 @@ impl Serve {
     }
 
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
-    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
-                      mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
+                      canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        self.walk_for(host, rel, full, follow, c, cx, chain, canon, false)
+    }
+    /// [`Serve::walk_inner`]; `acts`: what it finds is opened or changed next (see [`Host::walked`]).
+    fn walk_for(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
+                mut canon: Option<&mut Vec<u8>>, acts: bool) -> Result<Node, Wr> {
+        let watched = host.watched();
+        let mut own = Vec::new();
+        let mut chain = match chain { None if watched => Some(&mut own), c => c };
         let mut left = self.stale_tries();
         loop {
             match self.walk_once(host, rel, full, follow, c, cx, chain.as_deref_mut(), canon.as_deref_mut()) {
                 Err(Wr::E(e)) if e == ESTALE && left > 0 => left -= 1,
+                Ok(_) if watched && !host.walked(self.port.load(Relaxed), chain.as_deref().map_or(&[][..], |c| &c[..]), acts) => return Err(Wr::E(Errno(4100))),
                 r => return r,
             }
         }
@@ -1720,10 +1737,10 @@ impl Serve {
     /// fs.protected_fifos, for a file that exists and is not the caller's: by a second walk, which keeps the directory the
     /// file was found in, and whose file is the one opened.
     pub fn walk_open(&self, host: &dyn Host, full: &[u8], follow: bool, flags: u64, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
-        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut())?;
+        let n = self.walk_for(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut(), true)?;
         if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
         let mut chain = Vec::new();
-        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
+        let n = self.walk_for(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon, true)?;
         let d = match host.file_mount_dir(full) {
             None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?)),
             d => d,
@@ -2236,7 +2253,7 @@ impl Serve {
         }
         // stat/lstat: the walk takes credentials only when a directory or ACL needs them, so a path that every
         // caller may search is answered from the per-CPU path cache without building them.
-        if (msg.tag == VFS_STAT || msg.tag == VFS_LSTAT) && self.owner_gate.load(SeqCst) == 0 {
+        if (msg.tag == VFS_STAT || msg.tag == VFS_LSTAT) && self.owner_gate.load(SeqCst) == 0 && !host.watched() {
             let full = host.cstr(arg(msg, 0));
             let lc = LazyCred::new(host, caller);
             if let Some(r) = self.walk_fast(host, self.rl(full), msg.tag == VFS_STAT, &lc, None) {
@@ -2464,7 +2481,7 @@ impl Serve {
     /// [`Serve::open_direct`], and into `dev` the node when the answer is a device code.
     pub fn open_direct_node(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
-            || self.owner_gate.load(SeqCst) != 0 { return None; }
+            || self.owner_gate.load(SeqCst) != 0 || host.watched() { return None; }
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
         let lc = LazyCred::new(host, pid);
         let node = match self.walk_fast(host, self.rl(full), flags & O_NOFOLLOW == 0, &lc, None)? {
@@ -2483,7 +2500,7 @@ impl Serve {
     /// [`Serve::open_direct_node`] gives; `None`: ask there. Runs with a per-CPU flag held: no lock, no file-system call.
     pub fn open_dev_peek(&self, host: &dyn Host, full: &[u8], flags: u64) -> Option<(i64, DevNode)> {
         if flags & (O_CREAT | O_PATH | O_DIRECTORY) != 0 || PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0
-            || !self.is_direct() || self.canon.load(Relaxed) || self.nodev.load(Relaxed) || host.jailed() || host.exec_open() { return None; }
+            || !self.is_direct() || self.canon.load(Relaxed) || self.nodev.load(Relaxed) || host.jailed() || host.exec_open() || host.watched() { return None; }
         let rel = self.rl(full);
         if rel.is_empty() || rel.len() > LC_NAME || rel.last() == Some(&b'/') { return None; }
         let n = self.lc_get(PC_KEY, rel)?;
@@ -2515,7 +2532,7 @@ impl Serve {
     /// `VFS_STAT`/`VFS_LSTAT` message from the per-CPU path cache: no `Message`, no path re-read. `None`: not
     /// answerable here (owner gate, cache miss, link redirect), the caller takes the message path.
     pub fn stat_direct(&self, host: &dyn Host, full: &[u8], follow: bool, caller: u32, out: u64) -> Option<i64> {
-        if self.owner_gate.load(SeqCst) != 0 { return None; }
+        if self.owner_gate.load(SeqCst) != 0 || host.watched() { return None; }
         let lc = LazyCred::new(host, caller);
         match self.walk_fast(host, self.rl(full), follow, &lc, None)? {
             Ok(n) => { host.write_stat(out, self.shown(n.ino), &n.v.attr); Some(0) }
@@ -2528,7 +2545,7 @@ impl Serve {
     /// What `stat_direct` answers from the per-CPU path cache alone (`vfast` hit): the cached node into `out`, a cached
     /// negative as `-ENOENT`, `None` on a miss or any condition `walk_fast` would not answer from the cache.
     pub fn stat_peek(&self, host: &dyn Host, rel: &[u8], out: u64) -> Option<i64> {
-        if PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0 || !self.is_direct() || host.jailed() { return None; }
+        if PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0 || !self.is_direct() || host.jailed() || host.watched() { return None; }
         if rel.is_empty() || rel.len() > LC_NAME || (rel.len() > 1 && rel.last() == Some(&b'/')) { return None; }
         let Some(n) = self.lc_get(PC_KEY, rel) else { crate::vfast::PEEK_NOPC.fetch_add(1, Relaxed); return None; };
         if n.ino == PC_NEG { return Some(ENOENT.neg()); }
@@ -2626,7 +2643,7 @@ impl Serve {
     pub fn device_at(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<(i64, Vec<u8>, DevNode)> {
         let lc = LazyCred::new(host, pid);
         let mut at: Vec<u8> = Vec::new();
-        let node = self.walk_inner(host, self.rl(full), full, flags & O_NOFOLLOW == 0, lc.cred(), lc.cx(), None, Some(&mut at)).ok()?;
+        let node = self.walk_for(host, self.rl(full), full, flags & O_NOFOLLOW == 0, lc.cred(), lc.cx(), None, Some(&mut at), true).ok()?;
         if !matches!(node.v.attr.kind(), S_IFCHR | S_IFBLK) || flags & O_PATH != 0 { return None; }
         let code = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
         if code > -DEVNODE_BASE { return None; }

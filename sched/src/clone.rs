@@ -724,6 +724,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) {
             child.seccomp.inherit_from(&p.seccomp);
+            child.landlock = p.landlock.clone();
             child.exec_id = p.exec_id;
             child.parent_exec_id = p.exec_id;
         }
@@ -1111,6 +1112,7 @@ pub fn clone_thread(
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) {
             child.seccomp.inherit_from(&p.seccomp);
+            child.landlock = p.landlock.clone();
             child.exec_id = p.exec_id;
             child.parent_exec_id = if flags & CLONE_THREAD == 0 { p.exec_id } else { p.parent_exec_id };
         }

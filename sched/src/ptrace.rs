@@ -1057,7 +1057,8 @@ fn traceme() -> isize {
     let parent = rq.find_pid(t.tgid).map_or(0, |l| l.ppid);
     let Some(p) = rq.find_pid(parent).filter(|p| !p.kthread && !p.exiting && p.eff_state() != TaskState::Zombie) else { return EPERM };
     let scope = match SCOPE.load(Ordering::Relaxed) { 1 | 2 => true, 3 => TracerCred::of(p).capable(t.userns.id()), _ => false };
-    if linked(t) || p.tgid == t.tgid || !crate::cred::caps_within(p.caps[1], p, t) || !scope { return EPERM; }
+    if linked(t) || p.tgid == t.tgid || !crate::cred::caps_within(p.caps[1], p, t) || !scope
+        || !crate::landlock::covers(&p.landlock, &t.landlock) { return EPERM; }
     let left = link(&mut rq, me, parent, false, 0, spare);
     drop(rq);
     drop(left);

@@ -29,6 +29,7 @@ Options:
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
                              ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops, gdb's breakpoints, steps and register writes)
+                             landlock landlocktest (off) + host:landlocktest.py (Landlock ABI 1: own boot with landlock=on, on tmpfs and on the root file system)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
@@ -525,6 +526,7 @@ ALONENEW = [
                 "host:blkpgregtest.py",
                 "host:blkslowtest.py",
                 "host:ptracetest.py",
+                "host:landlocktest.py",
                 "host:blkzctest.py",
                 "host:droptest.py",
                 "host:ec2inittest.py",
@@ -1102,6 +1104,7 @@ SUITES = {
     "s3gs": ["host:s3gstest.py"],
     "heldcpu": ["host:heldcputest.py"],
     "ptrace": ["/bin/exectest ptrace off", "host:ptracetest.py"],
+    "landlock": ["/bin/landlocktest", "host:landlocktest.py"],
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
