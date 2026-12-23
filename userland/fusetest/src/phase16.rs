@@ -1,15 +1,19 @@
 //! Phase 16: what the daemon is asked.
-//! truncate(2) asks for the new size alone, mmap(2) for nothing.
+//! truncate(2) asks for the new size alone, mmap(2) for nothing. sync(2) beside an unmount.
 use super::*;
 
 #[cfg(target_arch = "x86_64")] const TRUNCATE: usize = 76;
 #[cfg(target_arch = "aarch64")] const TRUNCATE: usize = 45;
+#[cfg(target_arch = "x86_64")] const SYNC: usize = 162;
+#[cfg(target_arch = "aarch64")] const SYNC: usize = 81;
 
 const M16: &[u8] = b"/tmp/fusemnt16\0";
 const O16: &[u8] = b"/tmp/fuseovl16\0";
 /// Shared with the daemon: 0 to 63 = requests read, by opcode; the sizes from word 64 on; from byte 4096 on a page of content for each of the nodes 0 to 7.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn asked(op: usize) -> u32 { SH.add(op).read_volatile() }
+/// Word 72: while it is set the daemon answers nothing.
+const QUIET: usize = 72;
 /// Word 73: a child may go on.
 const GO: usize = 73;
 unsafe fn content(node: u64) -> *mut u8 { SH.cast::<u8>().add(4096 * (1 + node as usize)) }
@@ -33,6 +37,7 @@ unsafe fn daemon16(fd: i32) -> ! {
         let (op, uniq, node) = (u32at(rq, 4), u64at(rq, 8), u64at(rq, 16));
         let body = &rq[40..];
         if op < 64 { SH.add(op as usize).write_volatile(asked(op as usize) + 1); }
+        while asked(QUIET) != 0 { usleep(1000); }
         let out = &mut *(&raw mut OUT);
         for x in out[..256].iter_mut() { *x = 0; }
         let (mut err, mut blen) = (0i32, 0usize);
@@ -191,6 +196,44 @@ unsafe fn fork_shares_the_open() {
     verdict(b"fuse16_fork_shares_the_handle", good);
 }
 
+unsafe fn mount16(dev: i32) -> i32 {
+    let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    o[3] = b'0' + (dev / 100 % 10) as u8; o[4] = b'0' + (dev / 10 % 10) as u8; o[5] = b'0' + (dev % 10) as u8;
+    mount(b"t16\0".as_ptr(), M16.as_ptr(), b"fuse.t16\0".as_ptr(), 0, o.as_ptr())
+}
+
+/// sync(2) while a mount is taken down whose daemon takes its time: it returns, and the daemon still gets the data and the DESTROY.
+unsafe fn sync_beside_an_unmount() {
+    let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    let dp = fork();
+    if dp == 0 { daemon16(dev); }
+    let m = mount16(dev);
+    close(dev);
+    let f = open(b"/tmp/fusemnt16/f\0".as_ptr(), O_RDWR, 0);
+    let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0); // shared, read and write
+    close(f);
+    if m != 0 || f < 0 || p as isize == -1 { verdict(b"fuse16_sync_beside_an_unmount", false); umount2(M16.as_ptr(), 2); kill_child(dp); return; }
+    p.write_volatile(b'F');
+    let (writes, ends) = (asked(16), asked(38));
+    SH.add(QUIET).write_volatile(1);
+    let u = umount2(M16.as_ptr(), 2); // MNT_DETACH
+    munmap(p, 4096); // the last use: the unmount goes on
+    usleep(300_000);
+    let t = now_ns();
+    let c = fork();
+    if c == 0 { syscall1(SYNC, 0); exit(0); }
+    let (mut st, mut back) = (-1, false);
+    for _ in 0..1000 { if wait4(c, &mut st, 1, core::ptr::null_mut()) == c { back = true; break; } usleep(10_000); } // WNOHANG
+    let ms = (now_ns() - t) / 1_000_000;
+    SH.add(QUIET).write_volatile(0);
+    if !back { kill_child(c); }
+    for _ in 0..1000 { if asked(38) != ends { break; } usleep(10_000); }
+    say(b"  umount="); num(u as i64); say(b" sync ms="); num(ms); say(b" writes="); num((asked(16) - writes) as i64); say(b" destroys="); num((asked(38) - ends) as i64); say(b"\n");
+    verdict(b"fuse16_sync_beside_an_unmount", u == 0 && back && st == 0);
+    verdict(b"fuse16_the_unmount_writes_all", asked(16) != writes && asked(38) != ends);
+    kill_child(dp);
+}
+
 pub unsafe fn phase16() {
     let p = mmap(core::ptr::null_mut(), 9 * 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
     if p as isize == -1 { verdict(b"fuse16_shared_pages", false); return; }
@@ -211,9 +254,7 @@ pub unsafe fn phase16() {
         if r == 0 { umount2(M16.as_ptr(), 2); }
     }
     verdict(b"fuse16_mount_needs_its_options", refused);
-    let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
-    o[3] = b'0' + (dev / 100 % 10) as u8; o[4] = b'0' + (dev / 10 % 10) as u8; o[5] = b'0' + (dev % 10) as u8;
-    let m = mount(b"t16\0".as_ptr(), M16.as_ptr(), b"fuse.t16\0".as_ptr(), 0, o.as_ptr());
+    let m = mount16(dev);
     close(dev);
     verdict(b"fuse16_mount", m == 0);
     if m == 0 {
@@ -225,4 +266,5 @@ pub unsafe fn phase16() {
         verdict(b"fuse16_umount", umount2(M16.as_ptr(), 0) == 0);
     }
     kill_child(dp);
+    sync_beside_an_unmount();
 }
