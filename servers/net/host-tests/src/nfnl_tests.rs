@@ -1,7 +1,7 @@
 //! nf_tables control plane and evaluation (`nfnl.rs`): what a commit refuses,
 //! that a refused one changes nothing, and the per-packet budget.
 
-use crate::nfnl::{dnat_ports, eval, follow, forget, forward, handle, has_tables, routed, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
+use crate::nfnl::{dnat_ports, eval, follow, forget, forward, handle, has_tables, publish, routed, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
 use std::time::Instant;
 
 const EPERM: i32 = 1;
@@ -73,7 +73,7 @@ fn send(ns: u16, msgs: &[Vec<u8>]) -> Vec<Vec<u8>> {
     handle(ns, 1, true, &d)
 }
 /// First error of a reply, 0 without one.
-fn errno(r: &[Vec<u8>]) -> i32 {
+pub(crate) fn errno(r: &[Vec<u8>]) -> i32 {
     for d in r {
         let mut o = 0;
         while o + 20 <= d.len() {
@@ -208,7 +208,7 @@ fn changes_need_a_batch() {
     // It is checked all the same (`nft -c`).
     let open = |m: &[Vec<u8>]| errno(&handle(ns, 1, true, &[msg(0x10, 0, 0, &[]), m.concat()].concat()));
     assert_eq!(open(&[table(), chain("a"), jump("a", "a")]), ELOOP);
-    assert_eq!(open(&[table(), base_policy("in", 0, 0)]), EOPNOTSUPP);
+    assert_eq!(open(&[table(), base("in", 5)]), EOPNOTSUPP);
     assert!(!has_tables(ns));
     // A second BATCH_BEGIN inside a batch: nothing is applied.
     send(ns, &[table(), msg(0x10, 0, 0, &[])]);
@@ -252,28 +252,44 @@ fn hooks_and_dnat_ports_follow_the_commit() {
     forget(ns);
 }
 
-/// A chain whose drops would have no effect is refused, whichever way they are
-/// reached; one that only accepts is taken (netavark's INPUT).
+/// A chain can drop at each hook of the IP families, whichever way it is reached;
+/// in a family that nothing is evaluated for it is refused.
 #[test]
-fn a_drop_without_effect_is_refused() {
-    let _one = NS0.lock();
-    for ns in [0, 110] {
-        for hook in [0u32, 1, 3, 4] {
-            refused(ns, &[table(), base_policy("in", hook, 0)], EOPNOTSUPP);
-            assert_eq!(batch(ns, &[table(), base("in", hook), chain("a"), chain("b"), jump("in", "a"), jump("a", "b"),
-                                   rule("b", &[ct(), verdict(1, None)]), chain("unused"), rule("unused", &[verdict(0, None)])]), 0);
-            refused(ns, &[rule("in", &[ct(), verdict(0, None)])], EOPNOTSUPP);
-            refused(ns, &[rule("b", &[ct(), verdict(0, None)])], EOPNOTSUPP);
-            refused(ns, &[jump("b", "unused")], EOPNOTSUPP);
-            refused(ns, &[base_policy("in", hook, 0)], EOPNOTSUPP);
-            forget(ns);
-        }
-        assert_eq!(batch(ns, &[table(), base_policy("fwd", H_FWD, 0)]), 0);
-        for v6 in [false, true] { assert!(!eval(ns, H_FWD, &mut pkt(v6, 1)).0); }
+fn drops_work_at_every_hook() {
+    let ns = 110;
+    for hook in 0..5 {
+        assert_eq!(batch(ns, &[table(), base_policy("c", hook, 0)]), 0);
+        for v6 in [false, true] { assert!(!eval(ns, hook, &mut pkt(v6, 1)).0); }
+        forget(ns);
+        assert_eq!(batch(ns, &[table(), base("c", hook), chain("a"), jump("c", "a"), rule("a", &[verdict(0, None)])]), 0);
+        for v6 in [false, true] { assert!(!eval(ns, hook, &mut pkt(v6, 1)).0); }
         refused(ns, &[base("odd", 5)], EOPNOTSUPP);
         refused(ns, &[base_policy("odd", H_FWD, 2)], EINVAL);
         forget(ns);
     }
+    let arp = |ty: u16, b: &[Vec<u8>]| msg(10 << 8 | ty, 0x400, 3, &b.concat());
+    let base = |policy: u32| arp(3, &[st(1, "t"), st(3, "c"), at(4 | NEST, &[n32(1, 1), n32(2, 0)].concat()), n32(5, policy), st(7, "filter")]);
+    refused(ns, &[arp(0, &[st(1, "t")]), base(0)], EOPNOTSUPP);
+    assert_eq!(batch(ns, &[arp(0, &[st(1, "t")]), base(1)]), 0);
+    forget(ns);
+}
+
+/// The first packet to an address of this host is looked at once more by the
+/// stack, unless it is translated.
+#[test]
+fn publishing_counts_once() {
+    let ns = 147;
+    let count = |n: u64| { let w = [at(1, &(28 * n).to_be_bytes()), at(2, &n.to_be_bytes())].concat(); dump(ns).concat().windows(w.len()).any(|x| x == w) };
+    assert_eq!(batch(ns, &[table(), base("first", H_PRE), rule("first", &[expr("counter", &[])]), nat_base("pre", H_PRE), rule("pre", &and(dport(53), dnat(&[5353])))]), 0);
+    let raw = |p: u16| ip4(17, 0, &to_port(p, 8));
+    assert_eq!(publish(ns, &mut Pkt::of(&raw(54)).unwrap()), None);
+    assert!(count(0));
+    let r = raw(53);
+    let mut m = Pkt::of(&r).unwrap();
+    assert_eq!(publish(ns, &mut m), Some((true, Nat::Dnat([10, 89, 0, 2], 5353))));
+    assert_eq!((m.dst, m.dport), ([10, 89, 0, 2], 5353));
+    assert!(count(1));
+    forget(ns);
 }
 
 #[test]
@@ -435,7 +451,7 @@ fn counters_count_and_snat_is_seen() {
     forget(ns);
 }
 
-fn hex(s: &str) -> Vec<u8> {
+pub(crate) fn hex(s: &str) -> Vec<u8> {
     let d: Vec<u8> = s.bytes().filter_map(|c| (c as char).to_digit(16)).map(|d| d as u8).collect();
     d.chunks(2).map(|c| c[0] << 4 | c[1]).collect()
 }

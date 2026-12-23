@@ -6,11 +6,12 @@
 //! later ones follow the verdict on the first.
 //!
 //! `fwd` keeps the flows it translates itself. [`between`] is for the packets it
-//! routes from one bridge to another as they are.
+//! routes from one bridge to another as they are, `nfhook` for those of a stack.
 //!
-//! Locks: `BRIDGED` and a `Track` are leaves. The table grows with `try_reserve`;
+//! Locks: `BRIDGED`, `TRACKS` and a `Track` are leaves. The table grows with `try_reserve`;
 //! without memory it stays as it is.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -36,6 +37,9 @@ const WAYS: usize = 8;
 /// Flows between bridges, and what one container may have of them.
 const MAX_BRIDGED: usize = 32768;
 const EACH_BRIDGED: u32 = 4096;
+/// Flows of the stacks of one namespace.
+const MAX_FLOWS_INIT: usize = 32768;
+const MAX_FLOWS_NS: usize = 4096;
 
 /// A flow by the direction of its first packet.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,8 +94,8 @@ struct Flows {
     slots: Vec<Option<(Key, Flow)>>, max: usize, seed: u64,
     /// How many slots each sender's flows have, and what one may have.
     count: [u32; 256], each: u32, swept: u64,
-    /// Where `spare` goes on.
-    hand: usize,
+    /// Where `spare` goes on, and until when it does not look again for a sender.
+    hand: usize, rest: [u64; 256],
     /// By sender the latest verdicts on first fragments, and the next place.
     frags: Vec<(Sid, [Option<Verdict>; FRAGS], usize)>,
 }
@@ -135,10 +139,12 @@ impl Flows {
     }
 
     /// Make room among the flows of `by`, which has its share: one that is over or
-    /// closed, else the oldest cheap one in the part of the table looked at.
+    /// closed, else the oldest of the first few cheap ones. A sender without any is
+    /// refused for some milliseconds without looking, as each look costs.
     fn spare(&mut self, now: u64, by: Sid) -> bool {
+        if now < self.rest[by as usize] { return false; }
         let n = self.slots.len();
-        let mut old: Option<(usize, u64)> = None;
+        let (mut old, mut cheap): (Option<(usize, u64)>, u32) = (None, 0);
         for _ in 0..n.min(512) {
             let i = self.hand % n;
             self.hand = i + 1;
@@ -146,12 +152,17 @@ impl Flows {
             if f.by != by || !f.cheap(k.l4) && f.live(now, k.l4) { continue; }
             if f.closed() || !f.live(now, k.l4) { self.put(i, None); return true; }
             if old.map_or(true, |o| f.last < o.1) { old = Some((i, f.last)); }
+            cheap += 1;
+            if cheap == 8 { break; }
         }
         if let Some((i, _)) = old { self.put(i, None); return true; }
-        if now.saturating_sub(self.swept) < SEC { return false; }
-        self.swept = now;
-        self.sweep(|k, f| !f.live(now, k.l4));
-        self.count[by as usize] < self.each
+        if now.saturating_sub(self.swept) >= SEC {
+            self.swept = now;
+            self.sweep(|k, f| !f.live(now, k.l4));
+            if self.count[by as usize] < self.each { return true; }
+        }
+        self.rest[by as usize] = now + SEC / 200;
+        false
     }
 
     /// Twice the slots. False without memory; nothing changes then.
@@ -181,7 +192,7 @@ enum Kind { Flow(Key), Error, Untracked, Invalid }
 fn be16(b: &[u8], o: usize) -> u16 { u16::from_be_bytes([b[o], b[o + 1]]) }
 fn wide(b: &[u8]) -> [u8; 16] { let mut w = [0; 16]; w[..b.len()].copy_from_slice(b); w }
 /// Source and destination of the packet that begins with an IP header at `p[0]`.
-fn addrs(v6: bool, p: &[u8]) -> ([u8; 16], [u8; 16]) {
+pub(crate) fn addrs(v6: bool, p: &[u8]) -> ([u8; 16], [u8; 16]) {
     if v6 { (wide(&p[8..24]), wide(&p[24..40])) } else { (wide(&p[12..16]), wide(&p[16..20])) }
 }
 
@@ -221,7 +232,7 @@ fn quoted(v6: bool, q: &[u8]) -> Option<Key> {
 impl Track {
     /// Room for `max` flows, a power of two, `each` of them for one sender.
     fn new(max: usize, each: u32) -> Track {
-        Track(Mutex::new(Flows { slots: Vec::new(), max, seed: crate::flow_seed(), count: [0; 256], each, swept: 0, hand: 0, frags: Vec::new() }))
+        Track(Mutex::new(Flows { slots: Vec::new(), max, seed: crate::flow_seed(), count: [0; 256], each, swept: 0, hand: 0, rest: [0; 256], frags: Vec::new() }))
     }
 
     /// Look the packet up and note it with its flow, if there is one.
@@ -283,6 +294,11 @@ impl Track {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn flows(&self) -> usize { self.0.lock().slots.iter().flatten().count() }
+    #[cfg(test)]
+    pub(crate) fn known(&self, now: u64, p: &[u8]) -> bool { nfpkt::parse(p).is_some_and(|i| self.see(now, &i, p).ct == CT_EST) }
+
     fn first_fragment(&self, now: u64, by: Sid, k: Key, id: u32, ok: bool) {
         let mut g = self.0.lock();
         let i = match g.frags.iter().position(|f| f.0 == by) {
@@ -302,7 +318,7 @@ impl Track {
 
     /// Give `m`, the packet `i` at `p` from `by`, what is known of its flow, let
     /// `rules` decide about it and keep what follows.
-    fn judge(&self, now: u64, by: Sid, i: &Ip, p: &[u8], m: &mut Pkt, rules: impl FnOnce(&mut Pkt) -> bool) -> bool {
+    pub(crate) fn judge(&self, now: u64, by: Sid, i: &Ip, p: &[u8], m: &mut Pkt, rules: impl FnOnce(&mut Pkt) -> bool) -> bool {
         let (a, b) = addrs(i.v6, p);
         let whole = Key { v6: i.v6, l4: 0, a, b, ap: 0, bp: 0 };
         let seen = match i.frag {
@@ -323,11 +339,17 @@ impl Track {
 /// ruleset is often flushed and loaded again.
 static BRIDGED: Mutex<Option<Arc<Track>>> = Mutex::new(None);
 
+/// The flows of the stacks of each namespace whose rules needed them.
+static TRACKS: Mutex<BTreeMap<u16, Arc<Track>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn of(ns: u16) -> Arc<Track> {
+    TRACKS.lock().entry(ns).or_insert_with(|| Arc::new(Track::new(if ns == 0 { MAX_FLOWS_INIT } else { MAX_FLOWS_NS }, u32::MAX))).clone()
+}
+
 /// Namespace `ns` is gone.
 pub(crate) fn forget(ns: u16) {
-    if ns != 0 { return; }
-    let old = BRIDGED.lock().take();
-    drop(old); // outside the lock
+    let old = (TRACKS.lock().remove(&ns), if ns == 0 { BRIDGED.lock().take() } else { None });
+    drop(old); // outside the locks
 }
 
 /// Port `by` is gone, and with it the flows it started.

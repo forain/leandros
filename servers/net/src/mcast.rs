@@ -118,7 +118,7 @@ fn interface_set(sid: Sid, group: G, join: bool) -> Result<(), i32> {
     } else if sid >= iface::FIRST_DYN {
         // A tap/tun/veth stack: the IGMPv3 reporter sends through the stack's
         // own device; a v1/v2-compat report from here has no wire to take.
-        let mut dev = framedev::FrameDev { rx: Default::default(), tx: alloc::vec::Vec::new(), mtu: 1500 };
+        let mut dev = framedev::FrameDev::new(Default::default(), 0, 1500);
         if join { s.interface.join_multicast_group(&mut dev, g, now) }
         else { s.interface.leave_multicast_group(&mut dev, g, now) }
     } else {

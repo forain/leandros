@@ -1,5 +1,6 @@
 //! NETLINK_NETFILTER / NFNL_SUBSYS_NFTABLES control plane.
-//! `fwd` and `fwd6` evaluate the rules for forwarded packets and translation.
+//! `fwd` and `fwd6` evaluate the rules for forwarded packets and translation,
+//! `nfhook` for what the stacks receive and send.
 //!
 //! Objects (tables, chains, rules, anonymous/named sets and their elements) are
 //! stored per network namespace in their RESOLVED form: the IDs `nft` uses to
@@ -330,6 +331,8 @@ struct Base {
     hook: u32, prio: i32, table: u32, chain: u32,
     /// Type `nat`: sees the first packet of a flow only.
     nat: bool,
+    /// Can do more than accept and translate: it drops, counts or marks flows.
+    acts: bool,
 }
 
 #[derive(Clone, Default)]
@@ -346,7 +349,12 @@ pub struct NfState {
 static NF: Mutex<BTreeMap<u16, Arc<NfState>>> = Mutex::new(BTreeMap::new());
 
 /// The committed state of `ns`; it does not change under the reader.
-fn state(ns: u16) -> Option<Arc<NfState>> { NF.lock().get(&ns).cloned() }
+pub(crate) fn state(ns: u16) -> Option<Arc<NfState>> { NF.lock().get(&ns).cloned() }
+
+impl NfState {
+    /// Can evaluating `hook` for what a stack receives or sends have an effect?
+    pub(crate) fn acts(&self, hook: u32) -> bool { self.base.iter().any(|b| b.hook == hook && b.acts) }
+}
 
 /// Any namespace has a table: lets the datapath skip the NF lock when nothing is configured.
 /// Refreshed under the NF lock after every change (`refresh_any`).
@@ -356,9 +364,13 @@ fn refresh_any(g: &BTreeMap<u16, Arc<NfState>>) {
     NF_ANY.store(g.values().any(|s| !s.tables.is_empty()), core::sync::atomic::Ordering::Release);
 }
 
+/// False while no namespace has a table.
+#[inline]
+pub fn any_tables() -> bool { NF_ANY.load(core::sync::atomic::Ordering::Acquire) }
+
 /// True when netns `ns` has at least one table.
 pub fn has_tables(ns: u16) -> bool {
-    if !NF_ANY.load(core::sync::atomic::Ordering::Acquire) { return false; }
+    if !any_tables() { return false; }
     NF.lock().get(&ns).map_or(false, |s| !s.tables.is_empty())
 }
 
@@ -729,11 +741,13 @@ fn finish(st: &mut NfState, ns: u16) -> Result<(), i32> {
                 let ha = attrs(h);
                 if let Some(hook) = find(&ha, 1).and_then(be32) {
                     let prio = find(&ha, 2).and_then(be32).unwrap_or(0) as i32;
-                    if (g.drops[ci] || c.policy == Some(0)) && !drop_works(t.family, hook) {
-                        st.why = Some(NOT_ALL[hook.min(H_POST) as usize]);
+                    let drops = g.drops[ci] || c.policy == Some(0);
+                    let nat = c.ctype.as_deref() == Some(b"nat");
+                    if drops && !drop_works(t.family) {
+                        st.why = Some("a chain that drops in a family other than inet, ip and ip6");
                         return Err(EOPNOTSUPP);
                     }
-                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32, nat: c.ctype.as_deref() == Some(b"nat") });
+                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32, nat, acts: drops || (!nat && g.effects[ci]) });
                 }
             }
             for r in &c.rules { rule_dnat_ports(&r.exprs, &mut st.dnat); }
@@ -751,19 +765,12 @@ fn finish(st: &mut NfState, ns: u16) -> Result<(), i32> {
     Ok(())
 }
 
-/// Would a drop in a base chain of `family` on `hook` take effect? Only the
-/// forward chains of the inet, ip and ip6 families decide over every packet they
-/// are for (outside the initial namespace nothing is forwarded). The others see
-/// some translated flows only, so a ruleset that drops there is refused instead
-/// of loaded without effect; one that accepts or translates is taken.
-fn drop_works(family: u8, hook: u32) -> bool { hook == H_FWD && matches!(family, 1 | 2 | 10) }
-
-/// Why a chain that drops is refused, by hook.
-const NOT_ALL: [&str; 5] = [
-    "a prerouting chain that drops, which does not see all packets", "an input chain that drops, which does not see all packets",
-    "a chain that drops in a family other than inet, ip and ip6", "an output chain that drops, which does not see all packets",
-    "a postrouting chain that drops, which does not see all packets",
-];
+/// Is a base chain of `family` evaluated for every packet it is for? Forwarded
+/// packets pass prerouting, forward and postrouting in `fwd`, what the stacks
+/// receive prerouting and input, what they send output and postrouting, in
+/// `nfhook`. A chain of another family (arp, bridge, netdev) that drops is
+/// refused instead of loaded without effect; one that only accepts is taken.
+fn drop_works(family: u8) -> bool { matches!(family, 1 | 2 | 10) }
 
 /// Say on the console why a ruleset was refused (nft shows the errno only). Errors that
 /// tools expect while they look for what is there are not worth a line.
@@ -788,6 +795,8 @@ struct Graph {
     expanded: u64,
     /// By chain: a drop verdict is in it or in a chain it reaches.
     drops: Vec<bool>,
+    /// The same for a counter and for setting the mark of a flow.
+    effects: Vec<bool>,
 }
 
 /// The jump graph of a table: ELOOP when a chain reaches itself, EMLINK when a
@@ -823,12 +832,14 @@ fn check_jumps(t: &Table, names: &Names) -> Result<Graph, i32> {
     let mut expanded = alloc::vec![0u64; n];
     let mut total = 0u64;
     let mut drops: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| r.drops)).collect();
+    let mut effects: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| nfeval::has_effect(&r.ops))).collect();
     for &i in order.iter().rev() {
         if out[i].iter().any(|&to| drops[to as usize]) { drops[i] = true; }
+        if out[i].iter().any(|&to| effects[to as usize]) { effects[i] = true; }
         expanded[i] = out[i].iter().fold(0u64, |s, &to| s.saturating_add(expanded[to as usize]).saturating_add(1));
         if t.chains[i].hook.is_some() { total = total.saturating_add(expanded[i]); }
     }
-    Ok(Graph { expanded: total, drops })
+    Ok(Graph { expanded: total, drops, effects })
 }
 
 
@@ -1175,7 +1186,7 @@ const _: u16 = NLM_F_CREATE;
 /// Run every base chain of `ns` at `hook` in priority order. (accepted, nat action).
 /// A packet that uses up `EVAL_BUDGET` is dropped.
 pub fn eval(ns: u16, hook: u32, m: &mut Pkt) -> (bool, Nat) {
-    match state(ns) { Some(st) => eval_in(&st, hook, m), None => (true, Nat::None) }
+    match state(ns) { Some(st) => { let r = eval_in(&st, hook, m, nfeval::EVAL_BUDGET); (r.0, r.1) } None => (true, Nat::None) }
 }
 
 /// A packet to be forwarded, before anything is translated: through prerouting,
@@ -1187,14 +1198,26 @@ pub fn forward(ns: u16, m: &mut Pkt, oif: Ifc) -> Option<Nat> {
     match eval(ns, H_PRE, m) { (true, Nat::None) => routed(ns, m, oif), _ => None }
 }
 
+/// Prerouting for the first packet to an address of this host, if it translates
+/// the destination: whether it accepts, and the translation, which is in `m` then.
+/// None leaves the packet to the stack, where `nfhook` takes it through
+/// prerouting: here it was only looked at.
+pub fn publish(ns: u16, m: &mut Pkt) -> Option<(bool, Nat)> {
+    let st = state(ns)?;
+    let mut look = Pkt { again: true, ..*m };
+    if eval_in(&st, H_PRE, &mut look, nfeval::EVAL_BUDGET).1 == Nat::None { return None; }
+    let (ok, nat, _) = eval_in(&st, H_PRE, m, nfeval::EVAL_BUDGET);
+    Some((ok, nat))
+}
+
 /// The rest of the way for a packet that has passed prerouting: forward, with
 /// the TTL already lower as on Linux, and postrouting.
 pub fn routed(ns: u16, m: &mut Pkt, oif: Ifc) -> Option<Nat> {
     m.oif = oif;
     m.aged = 1;
     let Some(st) = state(ns) else { return Some(Nat::None) };
-    if !eval_in(&st, H_FWD, m).0 { return None; }
-    match eval_in(&st, H_POST, m) { (true, nat) => Some(nat), _ => None }
+    if !eval_in(&st, H_FWD, m, nfeval::EVAL_BUDGET).0 { return None; }
+    match eval_in(&st, H_POST, m, nfeval::EVAL_BUDGET) { (true, nat, _) => Some(nat), _ => None }
 }
 
 /// A packet of a known flow on its way: prerouting sees it as it came, the
@@ -1219,10 +1242,11 @@ fn redirect(m: &mut Pkt, n: Nat) {
 }
 
 /// All base chains of the hook. A destination translation is in `m` afterwards.
-fn eval_in(st: &NfState, hook: u32, m: &mut Pkt) -> (bool, Nat) {
+/// `budget`: what it may cost; the last value is what is left of it.
+pub(crate) fn eval_in(st: &NfState, hook: u32, m: &mut Pkt, budget: u32) -> (bool, Nat, u32) {
     let fam = if m.v6.is_some() { 10 } else { 2 };
     let mut nat = Nat::None;
-    let mut left = nfeval::EVAL_BUDGET;
+    let mut left = budget;
     for b in st.base.iter().filter(|b| b.hook == hook) {
         if b.nat && (m.tracked || nat != Nat::None) { continue; }
         let t = &st.tables[b.table as usize];
@@ -1231,9 +1255,9 @@ fn eval_in(st: &NfState, hook: u32, m: &mut Pkt) -> (bool, Nat) {
         let mut cx = Cx { t, m: &mut *m, nat, depth: 0, left };
         let f = nfeval::run_rules(&mut cx, c);
         if cx.nat != nat { nat = cx.nat; left = cx.left; redirect(m, nat); } else { left = cx.left; }
-        if f == Flow::Drop || (f == Flow::Fall && c.policy == Some(0)) { return (false, nat); }
+        if f == Flow::Drop || (f == Flow::Fall && c.policy == Some(0)) { return (false, nat, left); }
     }
-    (true, nat)
+    (true, nat, left)
 }
 
 /// Destination ports that some DNAT rule matches (any protocol): the SNAT allocator must not hand them out.

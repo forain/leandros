@@ -25,10 +25,17 @@ pub(crate) trait Frames: smoltcp::phy::Device {
     fn frame_placed<'a>(rx: Self::RxToken<'a>) -> (alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>) where Self: 'a {
         (Self::frame(rx), None)
     }
+    /// A token to send with, also while the device holds frames back (an answer to a frame it gave out).
+    fn token(&mut self) -> Self::TxToken<'_>;
+    /// How the frame received last came here: None through this stack's interface, `LO` from this host itself, else through
+    /// the interface of that stack.
+    fn via(&self) -> Option<Sid> { None }
 }
 
 impl Frames for NicDevice {
     fn frame<'a>(rx: RxToken) -> alloc::vec::Vec<u8> where Self: 'a { rx.buf }
+    fn token(&mut self) -> TxToken { TxToken { netif: self.netif } }
+    fn via(&self) -> Option<Sid> { self.via }
 }
 
 /// Loopback frame buffers recycled through a small per-size-class free list: one malloc and
@@ -167,6 +174,7 @@ impl Frames for LoopDev {
     fn frame_placed<'a>(mut rx: GateRx) -> (alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>) where Self: 'a {
         (core::mem::take(&mut rx.0), rx.1)
     }
+    fn token(&mut self) -> LoopTx<'_> { self.tx() }
 }
 
 /// Re-polls one stack may take in a daemon pass for held SYNs. A SYN still
@@ -180,10 +188,12 @@ pub(crate) struct SynGate<'d, D: Frames> {
     syn_taken: bool,
     /// The SYN held back for the next poll.
     held: Option<(alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>)>,
+    /// The packet filter, when the namespace has rules for this stack's packets.
+    nf: Option<nfhook::Gate>,
 }
 
 impl<'d, D: Frames> SynGate<'d, D> {
-    pub(crate) fn new(dev: &'d mut D) -> Self { Self { dev, syn_taken: false, held: None } }
+    pub(crate) fn new(dev: &'d mut D, nf: Option<nfhook::Gate>) -> Self { Self { dev, syn_taken: false, held: None, nf } }
 
     /// Whether a SYN is waiting for another poll; readies the gate for it.
     pub(crate) fn again(&mut self) -> bool {
@@ -221,9 +231,42 @@ impl smoltcp::phy::RxToken for GateRx {
     fn placed(&self) -> Option<smoltcp::phy::PlacedSpan> { self.1 }
 }
 
+/// The device's token behind the packet filter: a frame is built first and
+/// handed to the device when the rules accept it.
+pub(crate) struct GateTx<'b, T> { tx: T, nf: Option<&'b mut nfhook::Gate> }
+
+impl<T: smoltcp::phy::TxToken> smoltcp::phy::TxToken for GateTx<'_, T> {
+    #[inline]
+    fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
+        let Some(nf) = self.nf else { return self.tx.consume(len, f) };
+        let Some(mut buf) = frame_pool::take(len) else {
+            // No memory: written into a static scratch frame and dropped (packet loss).
+            static SCRATCH: spin::Mutex<[u8; 65535 + 14 + 64]> = spin::Mutex::new([0; 65535 + 14 + 64]);
+            let mut sc = SCRATCH.lock();
+            let n = len.min(sc.len());
+            return f(&mut sc[..n]);
+        };
+        buf.fill(0);
+        let r = f(&mut buf);
+        if nf.tx(&buf) { self.tx.consume(len, |b| b.copy_from_slice(&buf)); }
+        frame_pool::give(buf);
+        r
+    }
+    // The rules look at frames that are complete.
+    #[inline]
+    fn placed_ok(&self) -> bool { self.nf.is_none() && self.tx.placed_ok() }
+    #[inline]
+    fn consume_placed<R, F>(self, len: usize, span: smoltcp::phy::PlacedSpan, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
+        if self.nf.is_some() { return self.consume(len, f); }
+        self.tx.consume_placed(len, span, f)
+    }
+    #[inline]
+    fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) { self.tx.set_meta(meta) }
+}
+
 impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
     type RxToken<'b> = GateRx where Self: 'b;
-    type TxToken<'b> = D::TxToken<'b> where Self: 'b;
+    type TxToken<'b> = GateTx<'b, D::TxToken<'b>> where Self: 'b;
 
     fn receive(&mut self, ts: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         if self.held.is_some() {
@@ -231,10 +274,16 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
             let tx = self.dev.transmit(ts)?;
             self.syn_taken = true;
             if let Some((f, _)) = self.held.as_ref() { diag::rx(f, true); }
-            return self.held.take().map(|(f, p)| (GateRx(f, p), tx));
+            let nf = self.nf.as_mut();
+            return self.held.take().map(|(f, p)| (GateRx(f, p), GateTx { tx, nf }));
         }
-        let (rx, tx) = self.dev.receive(ts)?;
-        let (f, p) = D::frame_placed(rx);
+        let (f, p) = loop {
+            let (rx, _) = self.dev.receive(ts)?;
+            let (f, p) = D::frame_placed(rx);
+            let via = self.dev.via();
+            if self.nf.as_mut().map_or(true, |nf| nf.rx(&f, via.and_then(vif::rule_if).map(|v| v.1))) { break (f, p); }
+            frame_pool::give(f);
+        };
         if p.is_none() && pure_syn(&f) {
             if self.syn_taken {
                 self.held = Some((f, p));
@@ -243,10 +292,10 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
             self.syn_taken = true;
         }
         diag::rx(&f, false);
-        Some((GateRx(f, p), tx))
+        Some((GateRx(f, p), GateTx { tx: self.dev.token(), nf: self.nf.as_mut() }))
     }
 
-    fn transmit(&mut self, ts: Instant) -> Option<Self::TxToken<'_>> { self.dev.transmit(ts) }
+    fn transmit(&mut self, ts: Instant) -> Option<Self::TxToken<'_>> { Some(GateTx { tx: self.dev.transmit(ts)?, nf: self.nf.as_mut() }) }
 
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities { self.dev.capabilities() }
 }

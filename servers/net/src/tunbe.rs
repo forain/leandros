@@ -216,7 +216,7 @@ pub(crate) use framedev::FrameDev as TapDev;
 
 fn make_stack(sid: Sid, mac: [u8; 6]) {
     let ns = VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns);
-    let mut dev = TapDev { rx: VecDeque::new(), tx: Vec::new(), mtu: 1500 };
+    let mut dev = TapDev::new(VecDeque::new(), 0, 1500);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     config.random_seed = crate::random_seed();
     let mut interface = Interface::new(config, &mut dev, stack_now());
@@ -341,6 +341,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             if !rx.is_empty() { crate::l2::forward(master, sid, rx.into_iter().collect()); }
             continue;
         }
+        let local = own.len();
         // What others sent must not carry an address of this end (rxcheck.rs).
         if !rx.is_empty() {
             let (own4, own6) = own_addrs(sid);
@@ -350,7 +351,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         let (dadtx, dad_ch) = dad_step(sid, mac, &rx, sched::monotonic_ns() / 1_000_000, &mut dad_next);
         if dad_ch { resync(sid); }
         if let Some(w) = dad_next.take() { let d = smoltcp::time::Duration::from_millis(w); *next = Some(next.map_or(d, |n| n.min(d))); }
-        let mut dev = TapDev { rx, tx: Vec::new(), mtu };
+        let mut dev = TapDev::new(rx, local, mtu);
         {
             let mut g = stack_for(sid);
             if let Some(ref mut s) = *g {

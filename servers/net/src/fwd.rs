@@ -959,7 +959,7 @@ fn err4(sbr: Sid, port: Sid, f: &[u8], ty: u8, code: u8) {
         if nfnl::has_tables(0) {
             let Some(mut m) = rule_pkt(&r, Ifc::NONE, false) else { return };
             (m.ct, m.reply, m.tracked, m.oif) = (nfnl::CT_REL, true, true, br_if(sbr));
-            if !nfnl::eval(0, nfnl::H_OUT, &mut m).0 { stat(S_ING_NFT); return; }
+            if !(nfnl::eval(0, nfnl::H_OUT, &mut m).0 && nfnl::eval(0, nfnl::H_POST, &mut m).0) { stat(S_ING_NFT); return; }
         }
         let mut st = FWD.lock();
         st.inq.push_back((sbr, port, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
@@ -1035,8 +1035,8 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) ->
     if !is_new_flow(p) || !crate::iface::is_nic_addr(p.dst) { return 0; }
     let Some(mut m) = rule_pkt(frame, nic_if(nic), again) else { return 1 };
     m.local = true;
-    let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
-    let nfnl::Nat::Dnat(cip, _) = nat else { return if acc { 0 } else { 1 } };
+    let Some(asked) = nfnl::publish(0, &mut m) else { return 0 };
+    let (true, nfnl::Nat::Dnat(cip, _)) = asked else { return 1 };
     let cport = m.dport;
     let Some(t) = bridge_for(cip) else { return 1 };
     if frame[22] <= 1 { return 1; }
@@ -1109,8 +1109,8 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
         if !is_new_flow(p) || !host_local(p.dst) { return false; }
         let Some(mut m) = rule_pkt(f, br_if(br), again) else { return true };
         m.local = true;
-        let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
-        let nfnl::Nat::Dnat(cip, _) = nat else { return !acc };
+        let Some(asked) = nfnl::publish(0, &mut m) else { return false };
+        let (true, nfnl::Nat::Dnat(cip, _)) = asked else { return true };
         let (cport, Some(t)) = (m.dport, bridge_for(cip)) else { return true };
         if f[22] <= 1 { return true; }
         // Masquerade (netavark SETMARK: same-network clients) rewrites the source; an unmarked

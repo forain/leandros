@@ -46,6 +46,9 @@ pub(crate) mod tcptrack;
 #[path = "../../src/nftrack.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod nftrack;
+#[path = "../../src/nfhook.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nfhook;
 #[path = "../../src/nfnl.rs"]
 #[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 pub(crate) mod nfnl;
@@ -111,6 +114,8 @@ mod ctshare_tests;
 mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
+#[cfg(test)]
+mod nfhook_tests;
 #[cfg(test)]
 mod netavark21;
 

@@ -7,18 +7,18 @@ use crate::nftrack::{between, count, forget_port};
 
 const SEC: u64 = 1_000_000_000;
 const FIN: u8 = 1;
-const SYN: u8 = 2;
+pub(crate) const SYN: u8 = 2;
 const RST: u8 = 4;
-const ACK: u8 = 16;
+pub(crate) const ACK: u8 = 16;
 
 /// Packet `i` of a protocol without ports, each from another address.
-fn other(to: u8, i: u32) -> Vec<u8> {
+pub(crate) fn other(to: u8, i: u32) -> Vec<u8> {
     let mut p = ip(false, 0, to, 253, &[0; 8]);
     p[13..16].copy_from_slice(&i.to_be_bytes()[1..]);
     p
 }
 /// An IP packet; the hosts are 10.89.1.n or fd00::n.
-fn ip(v6: bool, from: u8, to: u8, l4: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn ip(v6: bool, from: u8, to: u8, l4: u8, body: &[u8]) -> Vec<u8> {
     let mut p;
     if v6 {
         p = vec![0x60, 0, 0, 0];
@@ -33,18 +33,18 @@ fn ip(v6: bool, from: u8, to: u8, l4: u8, body: &[u8]) -> Vec<u8> {
     p.extend_from_slice(body);
     p
 }
-fn l4(sport: u16, dport: u16, n: usize) -> Vec<u8> {
+pub(crate) fn l4(sport: u16, dport: u16, n: usize) -> Vec<u8> {
     let mut b = [sport.to_be_bytes(), dport.to_be_bytes()].concat();
     b.resize(n, 0);
     b
 }
-fn tcp(v6: bool, from: (u8, u16), to: (u8, u16), flags: u8) -> Vec<u8> {
+pub(crate) fn tcp(v6: bool, from: (u8, u16), to: (u8, u16), flags: u8) -> Vec<u8> {
     let mut b = l4(from.1, to.1, 20);
     b[13] = flags;
     ip(v6, from.0, to.0, 6, &b)
 }
-fn udp(v6: bool, from: (u8, u16), to: (u8, u16)) -> Vec<u8> { ip(v6, from.0, to.0, 17, &l4(from.1, to.1, 10)) }
-fn icmp(v6: bool, from: u8, to: u8, ty: u8, rest: &[u8]) -> Vec<u8> {
+pub(crate) fn udp(v6: bool, from: (u8, u16), to: (u8, u16)) -> Vec<u8> { ip(v6, from.0, to.0, 17, &l4(from.1, to.1, 10)) }
+pub(crate) fn icmp(v6: bool, from: u8, to: u8, ty: u8, rest: &[u8]) -> Vec<u8> {
     let mut b = [&[ty, 0, 0, 0], rest].concat();
     b.resize(b.len().max(8), 0);
     ip(v6, from, to, if v6 { 58 } else { 1 }, &b)
@@ -55,7 +55,7 @@ fn go(by: u8, now: u64, p: &[u8]) -> bool {
     between(&mut m, by, Ifc::new(b"podman2", 18), now * SEC)
 }
 
-fn state(s: u32, v: i32) -> Vec<Vec<u8>> {
+pub(crate) fn state(s: u32, v: i32) -> Vec<Vec<u8>> {
     vec![load("ct", 0), expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 4), at(4 | NEST, &at(1, &host(s))), at(5 | NEST, &at(1, &host(0)))]),
          cmp(1, &host(0)), verdict(v, None)]
 }
@@ -156,30 +156,30 @@ fn flows_between_bridges() {
     assert!((0..20_000u32).all(|i| go(6, 1, &udp(false, (6, (i >> 8) as u16 + 1), (200, i as u16)))));
     assert_eq!(count(6), 4096);
     // Open ones keep their place, so there is an end to them.
-    let held: Vec<u32> = (100_000..105_000).filter(|&i| conn(7, 1, i, &open)).collect();
+    let held: Vec<u32> = (0..5000).filter(|&i| conn(7, 1 + i as u64, 100_000 + i, &open)).map(|i| 100_000 + i).collect();
     assert_eq!(held.len(), 4096);
     assert!((0..1000).all(|i| conn(8, 1, i, &open)));
-    assert!(held.iter().all(|&i| conn(7, 1, i, &[ACK])));
+    assert!(held.iter().all(|&i| conn(7, 6000, i, &[ACK])));
     // One closes, one more opens.
-    assert!(conn(7, 1, held[0], &[RST]));
-    assert!((0..64).any(|_| conn(7, 1, 200_000, &open)));
+    assert!(conn(7, 6000, held[0], &[RST]));
+    assert!((0..64).any(|t| conn(7, 6001 + t, 200_000, &open)));
     // Answered pings of many containers fill the table and give way; what is open stays.
     let mut lost = 0;
     for by in 20..36u8 {
         for i in 0..4000u32 {
             let id = [i as u8, (i >> 8) as u8];
-            if !(go(by, 7000, &icmp(false, by, 200, 8, &id)) && go(99, 7000, &icmp(false, 200, by, 0, &id))) { lost += 1; }
+            if !(go(by, 9000, &icmp(false, by, 200, 8, &id)) && go(99, 9000, &icmp(false, 200, by, 0, &id))) { lost += 1; }
         }
     }
     assert_eq!(lost, 0);
-    assert!((0..1000).all(|i| conn(10, 7000, i, &open)));
-    assert!((0..1000).all(|i| conn(8, 7000, i, &[ACK])) && (0..1000).all(|i| conn(10, 7000, i, &[ACK])));
+    assert!((0..1000).all(|i| conn(10, 9000, i, &open)));
+    assert!((0..1000).all(|i| conn(8, 9000, i, &[ACK])) && (0..1000).all(|i| conn(10, 9000, i, &[ACK])));
     assert_eq!((count(8), count(10)), (1000, 1000));
     // Flows of other protocols live long, and give way too.
-    assert!((0..40_000).all(|i| go(40 + (i / 4000) as u8, 7100, &other(200, i))));
+    assert!((0..40_000).all(|i| go(40 + (i / 4000) as u8, 9100, &other(200, i))));
     assert!((40..50).map(count).sum::<u32>() > 20_000);
-    assert!((0..1000).all(|i| conn(11, 7100, i, &open)));
-    assert!((0..1000).all(|i| conn(8, 7100, i, &[ACK])) && (0..1000).all(|i| conn(10, 7100, i, &[ACK])));
+    assert!((0..1000).all(|i| conn(11, 9100, i, &open)));
+    assert!((0..1000).all(|i| conn(8, 9100, i, &[ACK])) && (0..1000).all(|i| conn(10, 9100, i, &[ACK])));
     forget_port(7);
     assert_eq!((count(7), count(8)), (0, 1000));
     assert!(conn(7, 1, 300_000, &open));
