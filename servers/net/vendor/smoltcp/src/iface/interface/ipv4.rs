@@ -21,12 +21,14 @@ impl InterfaceInner {
         ipv4_packet: &Ipv4Packet<&'a [u8]>,
         frag: &'a mut FragmentsBuffer,
     ) -> Option<Packet<'a>> {
-        let ipv4_repr = check!(Ipv4Repr::parse(ipv4_packet, &self.caps.checksum));
+        self.stats.count_ip(false, IpStat::InReceives);
+        let ipv4_repr = check!(Ipv4Repr::parse(ipv4_packet, &self.caps.checksum), self, false, InHdrErrors);
         // LEANDROS: the TOS byte, for IP_RECVTOS (see udp::Socket::process).
         self.rx_tos = (ipv4_packet.dscp() << 2) | ipv4_packet.ecn();
         if !self.is_unicast_v4(ipv4_repr.src_addr) && !ipv4_repr.src_addr.is_unspecified() {
             // Discard packets with non-unicast source addresses but allow unspecified
             net_debug!("non-unicast or unspecified source address");
+            self.stats.count_ip(false, IpStat::InAddrErrors);
             return None;
         }
 
@@ -35,11 +37,13 @@ impl InterfaceInner {
             if ipv4_packet.more_frags() || ipv4_packet.frag_offset() != 0 {
                 let key = FragKey::Ipv4(ipv4_packet.get_key());
 
+                self.stats.count_ip(false, IpStat::ReasmReqds);
                 let expires_at = self.now + frag.reassembly_timeout;
                 let f = match frag.assembler.get_fair(&key, expires_at, FragKey::same_source) {
                     Ok(f) => f,
                     Err(_) => {
                         net_debug!("No available packet assembler for fragmented packet");
+                        self.stats.count_ip(false, IpStat::ReasmFails);
                         return None;
                     }
                 };
@@ -60,6 +64,7 @@ impl InterfaceInner {
                     // LEANDROS: the whole datagram goes (Linux ip_frag_queue
                     // kills the queue), not just this fragment.
                     f.reset();
+                    self.stats.count_ip(false, IpStat::ReasmFails);
                     return None;
                 }
 
@@ -67,7 +72,10 @@ impl InterfaceInner {
                 // recomputed, as well as the checksum. However, we don't really use
                 // the IPv4 header after the packet is reassembled.
                 match f.assemble() {
-                    Some(payload) => payload,
+                    Some(payload) => {
+                        self.stats.count_ip(false, IpStat::ReasmOks);
+                        payload
+                    }
                     None => return None,
                 }
             } else {
@@ -130,9 +138,11 @@ impl InterfaceInner {
                     .lookup(&IpAddress::Ipv4(ipv4_repr.dst_addr), self.now)
                     .map_or(true, |router_addr| !self.has_ip_addr(router_addr))
             {
+                self.stats.count_ip(false, IpStat::InAddrErrors);
                 return None;
             }
         }
+        self.stats.count_ip(false, IpStat::InDelivers);
 
         match ipv4_repr.next_header {
             IpProtocol::Icmp => self.process_icmpv4(sockets, ip_repr, ip_payload),
@@ -142,13 +152,13 @@ impl InterfaceInner {
 
             #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
             IpProtocol::Udp => {
-                let udp_packet = check!(UdpPacket::new_checked(ip_payload));
+                let udp_packet = check!(UdpPacket::new_checked(ip_payload), self, false, UdpInErrors);
                 let udp_repr = check!(UdpRepr::parse(
                     &udp_packet,
                     &ipv4_repr.src_addr.into(),
                     &ipv4_repr.dst_addr.into(),
                     &self.checksum_caps(),
-                ));
+                ), self, false, UdpInErrors);
 
                 self.process_udp(
                     sockets,
@@ -167,6 +177,7 @@ impl InterfaceInner {
             _ if handled_by_raw_socket => None,
 
             _ => {
+                self.stats.count_ip(false, IpStat::InUnknownProtos);
                 // Send back as much of the original payload as we can.
                 let payload_len =
                     icmp_reply_payload_len(ip_payload.len(), IPV4_MIN_MTU, ipv4_repr.buffer_len());
@@ -263,8 +274,9 @@ impl InterfaceInner {
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
-        let icmp_packet = check!(Icmpv4Packet::new_checked(ip_payload));
-        let icmp_repr = check!(Icmpv4Repr::parse(&icmp_packet, &self.caps.checksum));
+        self.stats.count_ip(false, IpStat::IcmpInMsgs);
+        let icmp_packet = check!(Icmpv4Packet::new_checked(ip_payload), self, false, IcmpInErrors);
+        let icmp_repr = check!(Icmpv4Repr::parse(&icmp_packet, &self.caps.checksum), self, false, IcmpInErrors);
 
         #[cfg(feature = "socket-icmp")]
         let mut handled_by_icmp_socket = false;

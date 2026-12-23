@@ -63,6 +63,16 @@ pub(crate) fn rule_if(sid: Sid) -> Option<(u16, crate::nfnl::Ifc)> {
     Some((x.netns, if x.kind == VifKind::Lo { crate::nfnl::Ifc::LO } else { crate::nfnl::Ifc::new(&x.name, x.ifindex) }))
 }
 
+/// Is `ip` an address of namespace `ns` (not the initial one)?
+pub(crate) fn is_addr_in(ns: u16, ip: smoltcp::wire::IpAddress) -> bool {
+    use smoltcp::wire::IpAddress::*;
+    if crate::iface::is_loopback(ip) { return true; }
+    VIFS.lock().iter().flatten().any(|x| x.netns == ns && match ip {
+        Ipv4(a) => x.addrs.iter().any(|&(b, _)| b == a.0),
+        Ipv6(a) => x.addrs6.iter().any(|&(b, _)| b == a.0),
+    })
+}
+
 /// The user namespace that owns `ns`, for the CAP_NET_ADMIN check
 /// (`ns_capable(CAP_NET_ADMIN, owner_userns(netns))`). 0 for the initial one.
 pub(crate) fn owner_userns(ns: u16) -> u16 { sched::ns::owner_userns(1, ns) }
@@ -211,6 +221,7 @@ pub(crate) fn daemon_pass() {
 /// Free the given (netns, sid) vifs wherever they live: drop them from their
 /// namespace's sid list and routes, then the table slot, then the stack.
 pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
+    if list.is_empty() { return; }
     {
         let mut n = NETNS.lock();
         for &(ns, sid) in list {
@@ -220,9 +231,19 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
             }
         }
     }
+    // Nobody finds them by name or index now, so no VLAN can come to them any more: those there are go first.
+    let mut on: Vec<Sid> = Vec::new();
+    on.extend(list.iter().map(|x| x.1));
+    let up: Vec<(u16, Sid)> = above(&on).into_iter().filter(|u| !on.contains(&u.1)).collect();
+    free_vifs(&up);
     for &(_, sid) in list { crate::l2::forget(sid); }
     // No table lock is held: the stack locks are taken alone.
-    for &(_, sid) in list { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
+    for &(ns, sid) in list {
+        crate::bump_stack_gen();
+        let mut st = crate::STACKS[sid as usize].lock().take();
+        crate::bump_stack_gen();
+        if let Some(s) = st.as_mut() { crate::procstat::leave(ns, s); }
+    }
     for &(_, sid) in list { crate::mcast::forget_sid(sid, false); }
     // The VIFS slot (the sid allocator's "taken" mark) is released only after
     // the stack is gone: freeing it first let a new veth reuse the sid and have
@@ -254,8 +275,10 @@ fn reap(ns: u16) -> bool {
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();
     {
-        let v = VIFS.lock();
+        let mut v = VIFS.lock();
         for &sid in st.sids.iter() {
+            // A VLAN lets go of the interface below at once: its id there is free for a new one while this one's stack waits.
+            if let Some(x) = v[sid as usize].as_mut().filter(|x| matches!(x.kind, VifKind::Vlan(_))) { x.peer = NO_PEER; }
             if let Some(x) = v[sid as usize].as_ref() {
                 if x.kind == VifKind::Veth && x.peer != NO_PEER {
                     if let Some(p) = v[x.peer as usize].as_ref() {
@@ -270,6 +293,12 @@ fn reap(ns: u16) -> bool {
     // in DYING until their TCP traffic has drained (`finish_dying`).
     DYING.lock().push(Dying { sids: st.sids, peers, deadline: sched::ticks() + REAP_GRACE_TICKS, hard: sched::ticks() + REAP_HARD_TICKS, mark: usize::MAX });
     true
+}
+
+/// The VLANs on the interfaces `below`: they go with them (Linux vlan_device_event, NETDEV_UNREGISTER).
+pub(crate) fn above(below: &[Sid]) -> Vec<(u16, Sid)> {
+    VIFS.lock().iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| matches!(x.kind, VifKind::Vlan(_)) && below.contains(&x.peer))
+        .map(|x| (x.netns, i as Sid))).collect()
 }
 
 /// A dead namespace whose stacks are not freed yet.
@@ -389,6 +418,9 @@ fn finish_dying(force: bool) {
     };
     for x in ready {
         free_vifs(&x.peers);
+        // VLANs on them, in this namespace or another.
+        let up: Vec<(u16, Sid)> = above(&x.sids).into_iter().filter(|u| !x.sids.contains(&u.1)).collect();
+        free_vifs(&up);
         for &sid in x.sids.iter() { crate::l2::forget(sid); }
         // No stack lock is held here (VIFS/NETNS are released).
         for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }

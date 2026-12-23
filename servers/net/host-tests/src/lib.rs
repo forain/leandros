@@ -35,6 +35,12 @@ pub(crate) mod sockfree;
 #[path = "../../src/raopt.rs"]
 mod raopt; // its tests are in the file
 #[cfg(test)]
+#[path = "../../src/nldiag.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+mod nldiag;
+#[cfg(test)]
+mod nldiag_tests;
+#[cfg(test)]
 #[path = "../../src/rtnetlink.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it; its tests are in the file
 mod rtnetlink;
@@ -121,6 +127,11 @@ mod ctshare_tests;
 mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
+#[cfg(test)]
+#[path = "../../src/icmperr.rs"]
+mod icmperr;
+#[cfg(test)]
+mod icmperr_tests;
 #[cfg(test)]
 mod nfhook_tests;
 #[cfg(test)]

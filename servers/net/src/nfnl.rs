@@ -333,6 +333,8 @@ struct Base {
     nat: bool,
     /// Can do more than accept and translate: it drops, counts or marks flows.
     acts: bool,
+    /// Translates destinations.
+    dnat: bool,
 }
 
 #[derive(Clone, Default)]
@@ -354,6 +356,8 @@ pub(crate) fn state(ns: u16) -> Option<Arc<NfState>> { NF.lock().get(&ns).cloned
 impl NfState {
     /// Can evaluating `hook` for what a stack receives or sends have an effect?
     pub(crate) fn acts(&self, hook: u32) -> bool { self.base.iter().any(|b| b.hook == hook && b.acts) }
+    /// Does a chain at `hook` translate destinations?
+    pub(crate) fn dnats(&self, hook: u32) -> bool { self.base.iter().any(|b| b.hook == hook && b.dnat) }
 }
 
 /// Any namespace has a table: lets the datapath skip the NF lock when nothing is configured.
@@ -373,6 +377,9 @@ pub fn has_tables(ns: u16) -> bool {
     if !any_tables() { return false; }
     NF.lock().get(&ns).map_or(false, |s| !s.tables.is_empty())
 }
+
+/// Can a destination be translated for what netns `ns` sends itself?
+pub fn translates_out(ns: u16) -> bool { state(ns).is_some_and(|s| s.dnats(H_OUT)) }
 
 /// Drop a dead namespace's rules.
 pub fn forget(ns: u16) {
@@ -747,7 +754,7 @@ fn finish(st: &mut NfState, ns: u16) -> Result<(), i32> {
                         st.why = Some("a chain that drops in a family other than inet, ip and ip6");
                         return Err(EOPNOTSUPP);
                     }
-                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32, nat, acts: drops || (!nat && g.effects[ci]) });
+                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32, nat, acts: drops || (!nat && g.effects[ci]), dnat: nat && g.dnats[ci] });
                 }
             }
             for r in &c.rules { rule_dnat_ports(&r.exprs, &mut st.dnat); }
@@ -797,6 +804,8 @@ struct Graph {
     drops: Vec<bool>,
     /// The same for a counter and for setting the mark of a flow.
     effects: Vec<bool>,
+    /// The same for a translation of the destination.
+    dnats: Vec<bool>,
 }
 
 /// The jump graph of a table: ELOOP when a chain reaches itself, EMLINK when a
@@ -833,13 +842,15 @@ fn check_jumps(t: &Table, names: &Names) -> Result<Graph, i32> {
     let mut total = 0u64;
     let mut drops: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| r.drops)).collect();
     let mut effects: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| nfeval::has_effect(&r.ops))).collect();
+    let mut dnats: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| r.ops.iter().any(|o| matches!(o, Op::Dnat { .. })))).collect();
     for &i in order.iter().rev() {
         if out[i].iter().any(|&to| drops[to as usize]) { drops[i] = true; }
         if out[i].iter().any(|&to| effects[to as usize]) { effects[i] = true; }
+        if out[i].iter().any(|&to| dnats[to as usize]) { dnats[i] = true; }
         expanded[i] = out[i].iter().fold(0u64, |s, &to| s.saturating_add(expanded[to as usize]).saturating_add(1));
         if t.chains[i].hook.is_some() { total = total.saturating_add(expanded[i]); }
     }
-    Ok(Graph { expanded: total, drops, effects })
+    Ok(Graph { expanded: total, drops, effects, dnats })
 }
 
 

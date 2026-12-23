@@ -144,10 +144,11 @@ fn top_value(l: &Link, name: &str) -> Val {
         "dev_id" => "0x0".into(),
         "dev_port" | "link_mode" => "0".into(),
         "dormant" => { if !l.up { return Err(EINVAL); } "0".into() }
-        "duplex" => { media?; if no_link || l.kind == Kind::Bridge { "unknown".into() } else if l.full_duplex { "full".into() } else { "half".into() } }
+        "duplex" => { media?; if no_link || matches!(l.kind, Kind::Bridge | Kind::Dummy) { "unknown".into() } else if l.full_duplex { "full".into() } else { "half".into() } }
         "flags" => format!("{:#x}", l.up as u32 | match l.kind {
             Kind::Lo => 0x8,          // LOOPBACK
             Kind::Tun => 0x1090,      // POINTOPOINT NOARP MULTICAST
+            Kind::Dummy => 0x82,      // BROADCAST NOARP
             _ => 0x1002,              // BROADCAST MULTICAST
         } | if l.master != 0 { 0x300 } else { 0 }), // PROMISC ALLMULTI: a bridge port
         "ifindex" => format!("{}", l.index),
@@ -159,7 +160,7 @@ fn top_value(l: &Link, name: &str) -> Val {
         "tx_queue_len" => "1000".into(),
         "type" => (if lo { "772" } else if tun { "65534" } else { "1" }).into(),
         "uevent" => {
-            let ty = if wifi { "DEVTYPE=wlan\n" } else if l.bridge.is_some() { "DEVTYPE=bridge\n" } else { "" };
+            let ty = if wifi { "DEVTYPE=wlan\n" } else if l.bridge.is_some() { "DEVTYPE=bridge\n" } else if l.kind == Kind::Vlan { "DEVTYPE=vlan\n" } else { "" };
             format!("{ty}INTERFACE={}\nIFINDEX={}", l.name, l.index)
         }
         _ => return Err(ENODEV),

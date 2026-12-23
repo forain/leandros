@@ -359,12 +359,16 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
         TUNSETPERSIST | TUNSETOWNER | TUNSETGROUP => {
             is_attached(open_id)?;
             if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ons), CAP_NET_ADMIN) { return Err(1); }
+            // The number is one of the caller's user namespace; `Owner` holds kernel ids, as `Caller` does.
+            let id = if cmd == TUNSETPERSIST { 0 } else {
+                sched::ns::arg_id((cmd == TUNSETGROUP) as usize, ptr as u32).filter(|&k| k != u32::MAX).ok_or(22)?
+            };
             let mut o = OPENS.lock();
             let a = o.iter_mut().find(|x| x.id == open_id).and_then(|x| x.att.as_mut()).ok_or(77)?;
             match cmd {
                 TUNSETPERSIST => a.persist = ptr != 0,
-                TUNSETOWNER => a.owner = ptr as u32,
-                _ => a.group = ptr as u32,
+                TUNSETOWNER => a.owner = id,
+                _ => a.group = id,
             }
             Ok(0)
         }

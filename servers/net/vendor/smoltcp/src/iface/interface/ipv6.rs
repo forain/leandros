@@ -60,13 +60,15 @@ impl InterfaceInner {
             Duration,
         )>,
     ) -> Option<Packet<'frame>> {
-        let ipv6_repr = check!(Ipv6Repr::parse(ipv6_packet));
+        self.stats.count_ip(true, IpStat::InReceives);
+        let ipv6_repr = check!(Ipv6Repr::parse(ipv6_packet), self, true, InHdrErrors);
         // LEANDROS: the traffic class, for IPV6_RECVTCLASS (see udp::Socket::process).
         self.rx_tos = ipv6_packet.traffic_class();
 
         if !ipv6_repr.src_addr.is_unicast() {
             // Discard packets with non-unicast source addresses.
             net_debug!("non-unicast source address");
+            self.stats.count_ip(true, IpStat::InAddrErrors);
             return None;
         }
 
@@ -84,6 +86,7 @@ impl InterfaceInner {
             && !ipv6_repr.dst_addr.is_loopback()
         {
             net_trace!("packet IP address not for this interface");
+            self.stats.count_ip(true, IpStat::InAddrErrors);
             return None;
         }
 
@@ -104,20 +107,26 @@ impl InterfaceInner {
             } else {
                 let key = FragKey::Ipv6(Ipv6FragKey { src: ipv6_repr.src_addr, dst: ipv6_repr.dst_addr, ident: fr.ident });
                 let (assembler, timeout) = reasm?;
+                self.stats.count_ip(true, IpStat::ReasmReqds);
                 let f = match assembler.get_fair(&key, self.now + timeout, FragKey::same_source) {
                     Ok(f) => f,
                     Err(_) => {
                         net_debug!("No available packet assembler for fragmented packet");
+                        self.stats.count_ip(true, IpStat::ReasmFails);
                         return None;
                     }
                 };
                 if let Err(e) = f.add_fragment(data, off, !fr.more_frags, crate::iface::fragmentation::MAX_IPV6_REASSEMBLED) {
                     net_debug!("fragmentation error: {:?}", e);
                     f.reset();
+                    self.stats.count_ip(true, IpStat::ReasmFails);
                     return None;
                 }
                 match f.assemble() {
-                    Some(payload) => (IpProtocol::from(first_nh), payload),
+                    Some(payload) => {
+                        self.stats.count_ip(true, IpStat::ReasmOks);
+                        (IpProtocol::from(first_nh), payload)
+                    }
                     None => return None,
                 }
             }
@@ -125,6 +134,7 @@ impl InterfaceInner {
             (next_header, ip_payload)
         };
 
+        self.stats.count_ip(true, IpStat::InDelivers);
         #[cfg(feature = "socket-raw")]
         let handled_by_raw_socket = self.raw_socket_filter(sockets, &ipv6_repr.into(), ip_payload);
         #[cfg(not(feature = "socket-raw"))]
@@ -256,13 +266,13 @@ impl InterfaceInner {
 
             #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
             IpProtocol::Udp => {
-                let udp_packet = check!(UdpPacket::new_checked(ip_payload));
+                let udp_packet = check!(UdpPacket::new_checked(ip_payload), self, true, UdpInErrors);
                 let udp_repr = check!(UdpRepr::parse(
                     &udp_packet,
                     &ipv6_repr.src_addr.into(),
                     &ipv6_repr.dst_addr.into(),
                     &self.checksum_caps(),
-                ));
+                ), self, true, UdpInErrors);
 
                 self.process_udp(
                     sockets,
@@ -285,6 +295,7 @@ impl InterfaceInner {
             _ if ipv6_repr.dst_addr.is_multicast() => None,
 
             _ => {
+                self.stats.count_ip(true, IpStat::InUnknownProtos);
                 // Send back as much of the original payload as we can.
                 let payload_len =
                     icmp_reply_payload_len(ip_payload.len(), IPV6_MIN_MTU, ipv6_repr.buffer_len());
@@ -374,13 +385,14 @@ impl InterfaceInner {
                 }
             }
         }
-        let icmp_packet = check!(Icmpv6Packet::new_checked(ip_payload));
+        self.stats.count_ip(true, IpStat::IcmpInMsgs);
+        let icmp_packet = check!(Icmpv6Packet::new_checked(ip_payload), self, true, IcmpInErrors);
         let icmp_repr = check!(Icmpv6Repr::parse(
             &ip_repr.src_addr(),
             &ip_repr.dst_addr(),
             &icmp_packet,
             &self.caps.checksum,
-        ));
+        ), self, true, IcmpInErrors);
 
         #[cfg(feature = "socket-icmp")]
         let mut handled_by_icmp_socket = false;

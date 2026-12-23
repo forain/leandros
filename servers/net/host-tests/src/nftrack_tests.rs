@@ -1,9 +1,9 @@
 //! `ct state` for what is routed from bridge to bridge (`nftrack.rs`).
 
-use crate::nfeval::{Ifc, Pkt, CT_EST, CT_INVALID, CT_REL, H_FWD};
+use crate::nfeval::{Ifc, Nat, Pkt, CT_EST, CT_INVALID, CT_REL, H_FWD, H_POST};
 use crate::nfnl::forget;
 use crate::nfnl_tests::*;
-use crate::nftrack::{between, count, forget_port};
+use crate::nftrack::{self, between, count, forget_port, Key, Way};
 
 const SEC: u64 = 1_000_000_000;
 const FIN: u8 = 1;
@@ -50,14 +50,102 @@ pub(crate) fn icmp(v6: bool, from: u8, to: u8, ty: u8, rest: &[u8]) -> Vec<u8> {
     ip(v6, from, to, if v6 { 58 } else { 1 }, &b)
 }
 /// From the container on port `by`.
-fn go(by: u8, now: u64, p: &[u8]) -> bool {
-    let Some(mut m) = Pkt::of(p) else { return false };
-    between(&mut m, by, Ifc::new(b"podman2", 18), now * SEC)
+fn go(by: u8, now: u64, p: &[u8]) -> bool { way(by, now, p, false) == Way::Plain }
+/// `can`: its source could be translated.
+fn way(by: u8, now: u64, p: &[u8], can: bool) -> Way {
+    let Some(mut m) = Pkt::of(p) else { return Way::Drop };
+    between(&mut m, by, Ifc::new(b"podman2", 18), now * SEC, can)
 }
 
 pub(crate) fn state(s: u32, v: i32) -> Vec<Vec<u8>> {
     vec![load("ct", 0), expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 4), at(4 | NEST, &at(1, &host(s))), at(5 | NEST, &at(1, &host(0)))]),
          cmp(1, &host(0)), verdict(v, None)]
+}
+
+/// A masquerade is asked for with the first packet of a flow, and the flow is the caller's then.
+#[test]
+fn masquerade_between_bridges() {
+    let _one = NS0.lock();
+    forget(0);
+    let post = nat_base("post", H_POST);
+    assert_eq!(batch(0, &[table(), base("f", H_FWD), post, rule("post", &[expr("masq", &[])])]), 0);
+    for v6 in [false, true] {
+        let sent = udp(v6, (3, 5000), (4, 53));
+        for _ in 0..2 { assert_eq!(way(1, 1, &sent, true), Way::From(Nat::Masq)); }
+        assert_eq!(count(1), 0);
+        // One that can't be translated goes on as it is, and so does the rest of its flow.
+        assert_eq!(way(1, 1, &sent, false), Way::Plain);
+        assert_eq!((way(1, 1, &sent, true), way(2, 1, &udp(v6, (4, 53), (3, 5000)), true)), (Way::Plain, Way::Plain));
+        // What belongs to no flow is not translated.
+        assert_eq!(way(1, 1, &tcp(v6, (3, 4000), (4, 80), RST), true), Way::Plain);
+        forget(0);
+        let post = nat_base("post", H_POST);
+        assert_eq!(batch(0, &[table(), base("f", H_FWD), post, rule("post", &[expr("masq", &[])])]), 0);
+    }
+    assert_eq!(batch(0, &[rule("f", &[verdict(0, None)])]), 0);
+    assert_eq!(way(1, 1, &udp(false, (3, 5000), (4, 53)), true), Way::Drop);
+    forget(0);
+}
+
+/// The translated flows of a namespace: what is over goes when there is no room, then what nobody answered, and one
+/// sender can't have them all.
+#[test]
+fn translated_flows_have_a_limit() {
+    let t = nftrack::of(77);
+    // From host `from`, its connection `n`, to port 8080 that is port 80 here. True: it goes on.
+    let sent = |v6: bool, now: u64, from: u8, n: u32| {
+        let p = tcp(v6, (from, 1024 + n as u16), (200, 8080), SYN);
+        let (i, mut m) = (crate::nfpkt::parse(&p).unwrap(), Pkt::of(&p).unwrap());
+        let k = Key::of(&i, &p).unwrap();
+        t.judge(now * SEC, 1, &i, &p, None, &mut m, |_| true) && t.move_to(now * SEC, &k, k.sent_to((k.to().0, 80)))
+    };
+    // It is answered, and the opener goes on.
+    let talk = |now: u64, from: u8, n: u32| {
+        let me = (from, 1024 + n as u16);
+        for (p, by) in [(tcp(false, (200, 80), me, SYN | ACK), 0), (tcp(false, me, (200, 8080), ACK), 1)] {
+            let (i, mut m) = (crate::nfpkt::parse(&p).unwrap(), Pkt::of(&p).unwrap());
+            let alias = if by == 0 { t.unmoved(now * SEC, &Key::of(&i, &p).unwrap()) } else { None };
+            assert!(t.judge(now * SEC, by, &i, &p, alias, &mut m, |_| true));
+        }
+    };
+    let there = |now: u64, from: u8, n: u32| {
+        let p = tcp(false, (from, 1024 + n as u16), (200, 8080), ACK);
+        t.moved(now * SEC, &Key::of(&crate::nfpkt::parse(&p).unwrap(), &p).unwrap()).is_some()
+    };
+    // Open connections of one host.
+    for n in 0..100 { assert!(sent(false, 1, 3, n)); talk(1, 3, n); }
+    // Another host begins any number that nobody answers: it has its share, and each new one finds room.
+    assert!((0..5000).all(|n| sent(false, 2, 4, n)));
+    let (all, most) = t.translated();
+    assert!(most <= 256 && (300..=356).contains(&all), "{all} {most}");
+    // So do many hosts together; what is open stays, and a new host gets in.
+    assert!((0..8000).all(|n| sent(false, 3, 10 + (n % 100) as u8, n / 100)));
+    assert!((900..=1024).contains(&t.translated().0));
+    assert!(sent(false, 3, 5, 0) && (0..100).all(|n| there(3, 3, n)));
+    // The addresses of one IPv6 network count as one host.
+    assert!((0..1000).all(|n| sent(true, 4, 10 + (n % 100) as u8, n)));
+    assert!(t.translated().1 <= 256);
+    // Open ones are never given up, so their number ends at the share; when they are over there is room again.
+    let open = (100..400).filter(|&n| { let ok = sent(false, 5 + n as u64, 3, n); if ok { talk(5 + n as u64, 3, n); } ok }).count();
+    assert!((100..=156).contains(&open), "{open}");
+    assert!(!sent(false, 1000, 3, 500) && there(1000, 3, 0));
+    assert!((0..300).all(|n| sent(false, 600_000, 3, n)));
+    nftrack::forget(77);
+    // The table itself: one sender's open flows leave half of it to the others (each has eight places it can be in).
+    let t = nftrack::of(78);
+    let open = |from: u32, n: u32| {
+        let me = |p: &mut Vec<u8>, at: usize| p[at + 1..at + 4].copy_from_slice(&from.to_be_bytes()[1..]);
+        let mut p = [tcp(false, (1, n as u16), (200, 80), SYN), tcp(false, (200, 80), (1, n as u16), SYN | ACK), tcp(false, (1, n as u16), (200, 80), ACK)];
+        for (i, p) in p.iter_mut().enumerate() { me(p, if i == 1 { 16 } else { 12 }); }
+        p.iter().enumerate().all(|(n, p)| {
+            let (i, mut m) = (crate::nfpkt::parse(p).unwrap(), Pkt::of(p).unwrap());
+            t.judge(SEC, (n != 1) as u8, &i, p, None, &mut m, |_| true)
+        })
+    };
+    let one = (0..5000).filter(|&n| open(1, n)).count();
+    assert!((1900..=2048).contains(&one), "{one}");
+    assert!((0..200).filter(|&n| open(2, n)).count() >= 170);
+    nftrack::forget(78);
 }
 
 #[test]
