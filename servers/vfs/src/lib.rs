@@ -20666,7 +20666,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), Dev(u32, u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -20748,11 +20748,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             // A cgroupfs directory fd names its tree path, so openat/openat2
             // relative to it (crun) resolve.
             VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_cg(*dev)),
-            // Every synthesized sysfs directory (block registry and the
-            // sysclass/input/drm/cpu/ACPI overlays) names its own path, as on
-            // Linux: bwrap opens a bind source O_PATH and mounts
-            // /proc/self/fd/N, and flatpak binds /sys/block into every sandbox.
-            VnodeKind::SysBlock { dev, level, .. } => FdInfo::SysDir(*dev, *level),
+            // An O_PATH|O_NOFOLLOW descriptor of the link /proc/self or /proc/thread-self (the only other user of this
+            // kind; a directory below /sys is a `MountedFile`).
+            VnodeKind::SysBlock { level, .. } => FdInfo::Static(if *level == LVL_SELF_THREAD { b"/proc/thread-self" } else { b"/proc/self" }),
             VnodeKind::SockAlias { .. } => FdInfo::Static(b"socket:[0]"),
             VnodeKind::EpollFd { .. } => FdInfo::Static(b"anon_inode:[eventpoll]"),
             VnodeKind::SignalFd { .. } => FdInfo::Static(b"anon_inode:[signalfd]"),
@@ -20771,18 +20769,6 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             let c = p.len().min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
             val_reply(c as u64)
-        }
-        FdInfo::SysDir(dev, level) => {
-            let _ = (dev, level);
-            let p: Option<Vec<u8>> = None;
-            match p {
-                Some(p) => {
-                    let c = p.len().min(buf_len);
-                    unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
-                    val_reply(c as u64)
-                }
-                None => err_reply(-2),
-            }
         }
         FdInfo::Mounted(port, file_id) => {
             let mut proxy = Message::empty();
