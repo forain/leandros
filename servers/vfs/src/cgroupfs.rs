@@ -97,7 +97,7 @@ fn file_owner(cg: CgId, f: F) -> (u32, u32) {
     if delegatable(f) { cgroup::dir_owner(cg) } else { cgroup::dir_creator(cg) }
 }
 
-/// One move of a process, kill or freeze of a cgroup at a time (Linux `cgroup_mutex`).
+/// One write to a control file or removal of a cgroup at a time (Linux `cgroup_mutex`).
 static CHANGE: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 fn ctrl_of(f: F) -> u8 {
@@ -310,17 +310,19 @@ fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
     Some((q, p))
 }
 
-/// A write of `data` to file `f` of `cg` by `pid`; `Ok(())` or -errno.
-pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
-    if !cgroup::alive(cg) { return -19; } // ENODEV
+/// A write of `data` by `pid` to the control file `c` was opened as; 0 or -errno.
+pub fn write(pid: u32, c: Ctl, data: &[u8]) -> isize {
+    let Ctl { cg, f, gen, root } = c;
+    let _one = CHANGE.lock(); // the cgroup stays the one that was opened until the write is done
+    if !cgroup::alive(cg) || cgroup::generation(cg) != gen { return -19; } // ENODEV
     if read_only(f) { return -13; }
     let fsuid = sched::fsuid_of(pid);
     if !may_write(pid, file_owner(cg, f).0) { return -13; }
     // The limits of the cgroup a namespace starts at come from outside (Linux: nsdelegate).
-    if cg != 0 && !delegatable(f) && cg == view_root(pid) { return -1; } // EPERM
+    // What counts is the namespace the file was opened in, not the one of the writer.
+    if cg != 0 && !delegatable(f) && cg == root { return -1; } // EPERM
     // Opened before the controller was taken away: the file is gone.
     if ctrl_of(f) & !cgroup::controllers(cg) != 0 { return -19; } // ENODEV
-    let _one = if matches!(f, F::Procs | F::Threads | F::Freeze | F::Kill) { Some(CHANGE.lock()) } else { None };
     match f {
         F::Procs | F::Threads => {
             let t = match core::str::from_utf8(data).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
@@ -335,7 +337,7 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
             let anc = cgroup::common_ancestor(src, cg);
             if !may_write(pid, file_owner(anc, F::Procs).0) { return -13; }
             if !sched::host_root_of(pid) && fsuid != sched::euid_of(tgid) && fsuid != sched::ruid_of(tgid) { return -13; }
-            let r = cgroup::migrate_tgid(tgid, cg, view_root(pid));
+            let r = cgroup::migrate_tgid(tgid, cg, root);
             // The mover adopts the destination's freezer state (Linux
             // cgroup_freezer_migrate_task): into a frozen cgroup it stops, out
             // of one into a thawed cgroup it resumes.
@@ -458,8 +460,13 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
     }
 }
 
+/// A control file opened for writing: file `f` of generation `gen` of `cg`, opened in a cgroup namespace that starts
+/// at `root` (Linux: `cgroup_file_ctx.ns`).
+#[derive(Clone, Copy)]
+pub struct Ctl { cg: CgId, f: F, gen: u32, root: CgId }
+
 /// What an `open` resolves to.
-pub enum Open { Dir(CgId), Read(Text), Write(CgId, F, Text), Err(i32) }
+pub enum Open { Dir(CgId), Read(Text), Write(Ctl, Text), Err(i32) }
 
 pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
     const O_ACC: u32 = 3;
@@ -479,24 +486,25 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
             if read_only(f) || !may_write(pid, file_owner(cg, f).0) {
                 return Open::Err(-13);
             }
-            Open::Write(cg, f, read(cg, f))
+            Open::Write(Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) }, read(cg, f))
         }
     }
 }
 
-/// Fake tmpfs path of a writable snapshot: `SNAP_W` + `<cg>/<file index>`.
-pub fn snap_w_path(cg: CgId, f: F) -> String {
+/// Fake tmpfs path of a writable snapshot: `SNAP_W` + `<cg>/<file index>/<generation>/<namespace root>`.
+pub fn snap_w_path(c: Ctl) -> String {
     let mut s = String::from("/tmp/.cgw/");
-    push_u(&mut s, cg as u64); s.push('/'); push_u(&mut s, f as u64);
+    push_u(&mut s, c.cg as u64); s.push('/'); push_u(&mut s, c.f as u64);
+    s.push('/'); push_u(&mut s, c.gen as u64); s.push('/'); push_u(&mut s, c.root as u64);
     s
 }
-/// Parse a `SNAP_W` path back into (cg, file).
-pub fn parse_snap_w(p: &[u8]) -> Option<(CgId, F)> {
+/// Parse a `SNAP_W` path back.
+pub fn parse_snap_w(p: &[u8]) -> Option<Ctl> {
     let r = core::str::from_utf8(p.strip_prefix(SNAP_W)?).ok()?;
-    let (a, b) = r.split_once('/')?;
-    let cg: CgId = a.parse().ok()?;
-    let i: usize = b.parse().ok()?;
-    Some((cg, *ALL.get(i)?))
+    let mut it = r.split('/');
+    let cg: CgId = it.next()?.parse().ok()?;
+    let i: usize = it.next()?.parse().ok()?;
+    Some(Ctl { cg, f: *ALL.get(i)?, gen: it.next()?.parse().ok()?, root: it.next()?.parse().ok()? })
 }
 
 fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -530,6 +538,7 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
             if cg == view_root(pid) { return -16; }
             let p = cgroup::parent(cg);
             if !may_write(pid, cgroup::dir_owner(p).0) { return -13; }
+            let _one = CHANGE.lock();
             cgroup::remove(cg, forget_knobs)
         }
     }

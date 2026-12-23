@@ -9723,9 +9723,9 @@ fn gen_pcache() -> Option<VnodeKind> {
 
 
 /// A cgroupfs control file opened for writing: an ephemeral tmpfs slot named
-/// `cgroupfs::SNAP_W` + `<cg>/<file>`, which handle_write routes to cgroupfs.
-fn gen_cgroup_writable(cg: sched::cgroup::CgId, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
-    match proc_snapshot_text(cgroupfs::snap_w_path(cg, f).as_bytes(), data)? {
+/// `cgroupfs::SNAP_W` + what was opened, which handle_write routes to cgroupfs.
+fn gen_cgroup_writable(c: cgroupfs::Ctl, data: &Text) -> Option<VnodeKind> {
+    match proc_snapshot_text(cgroupfs::snap_w_path(c).as_bytes(), data)? {
         VnodeKind::TmpFile { idx, pos, ofd, .. } => Some(VnodeKind::TmpFile { idx, pos, writable: true, ofd }),
         k => Some(k),
     }
@@ -11283,7 +11283,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     Some(v) => v,
                     None => return err_reply(-12),
                 },
-                cgroupfs::Open::Write(cg, f, d) => match gen_cgroup_writable(cg, f, &d) {
+                cgroupfs::Open::Write(c, d) => match gen_cgroup_writable(c, &d) {
                     Some(v) => v,
                     None => return err_reply(if d.oom() { -12 } else { -23 }),
                 },
@@ -12818,11 +12818,11 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                     cgroupfs::parse_snap_w(e.path())
                 } else { None }
             };
-            if let Some((cg, f)) = cg_w {
+            if let Some(c) = cg_w {
                 let n = count.min(256);
                 let mut data = [0u8; 256];
                 if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
-                let r = cgroupfs::write(pid, cg, f, &data[..n]);
+                let r = cgroupfs::write(pid, c, &data[..n]);
                 return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
             }
             let netctl = {

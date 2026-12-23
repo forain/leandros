@@ -1231,6 +1231,59 @@ static int t_cpu_max_owner(void)
     return 0;
 }
 
+static int wr_fd(int fd, const char *s) { return write(fd, s, strlen(s)) < 0 ? -errno : 0; }
+
+/* an open control file belongs to the cgroup and the cgroup namespace it was opened in */
+static int t_cpu_open_file(void)
+{
+    /* in a namespace that starts at the cgroup; the writer has another one by then */
+    CHECK(mkdir(bp("cgt_k"), 0755) == 0 && mkdir(bp("cgt_k/sub"), 0755) == 0);
+    CHECK(wr(bp("cgt_k/cpu.max"), "50000 100000") == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        int out = open(bp("cgt_k/cpu.max"), O_WRONLY);
+        if (out < 0 || wrpid(bp("cgt_k/cgroup.procs"), getpid()) != 0) _exit(1);
+        if (unshare(CLONE_NEWCGROUP | (geteuid() ? CLONE_NEWUSER : 0)) != 0) _exit(errno == EPERM ? 77 : 2);
+        /* LeandrOS shows the namespace's own tree at once, Linux after a new mount */
+        int own = access(bp("cgt_k/cpu.max"), F_OK) != 0;
+        int in = open(own ? CGR "/cpu.max" : bp("cgt_k/cpu.max"), O_WRONLY);
+        if (in < 0) _exit(3);
+        if (wr_fd(in, "max") != -EPERM) _exit(4);
+        if (wr_fd(out, "40000 100000") != 0) _exit(5);
+        if (wrpid(own ? CGR "/sub/cgroup.procs" : bp("cgt_k/sub/cgroup.procs"), getpid()) != 0) _exit(6);
+        if (unshare(CLONE_NEWCGROUP) != 0) _exit(7);
+        if (wr_fd(in, "max") != -EPERM) _exit(8);
+        if (wr_fd(out, "30000 100000") != 0) _exit(9);
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) == 77) printf("  no namespaces here, skipped\n");
+    else {
+        if (WEXITSTATUS(st)) { printf("  namespace: step %d\n", WEXITSTATUS(st)); return 1; }
+        CHECK(file_is(bp("cgt_k/cpu.max"), "30000 100000\n"));
+    }
+    CHECK(rmdir_retry(bp("cgt_k/sub")) == 0 && rmdir_retry(bp("cgt_k")) == 0);
+
+    /* of a cgroup that is gone, also when there is a new one with its name */
+    CHECK(mkdir(bp("cgt_k"), 0755) == 0);
+    int m = open(bp("cgt_k/cpu.max"), O_WRONLY), w = open(bp("cgt_k/cpu.weight"), O_WRONLY);
+    int p = open(bp("cgt_k/cgroup.procs"), O_WRONLY), z = open(bp("cgt_k/cgroup.freeze"), O_WRONLY);
+    CHECK(m >= 0 && w >= 0 && p >= 0 && z >= 0);
+    for (int i = 0; i < 2; i++) {
+        CHECK(rmdir(bp("cgt_k")) == 0);
+        CHECK(wr_fd(m, "10000") == -ENODEV && wr_fd(w, "7") == -ENODEV);
+        CHECK(mkdir(bp("cgt_k"), 0755) == 0);
+        CHECK(wr_fd(m, "10000") == -ENODEV && wr_fd(w, "7") == -ENODEV);
+        CHECK(wr_fd(p, "0") == -ENODEV && wr_fd(z, "1") == -ENODEV);
+        CHECK(file_is(bp("cgt_k/cpu.max"), "max 100000\n") && file_is(bp("cgt_k/cpu.weight"), "100\n"));
+        CHECK(file_is(bp("cgt_k/cgroup.procs"), "") && file_is(bp("cgt_k/cgroup.freeze"), "0\n"));
+    }
+    close(m); close(w); close(p); close(z);
+    CHECK(rmdir(bp("cgt_k")) == 0);
+    return 0;
+}
+
 /* processes that come and go in a limited cgroup, and limited cgroups that come and go */
 static int t_cpu_max_churn(void)
 {
@@ -1358,6 +1411,7 @@ struct tcase { const char *n; int (*f)(void); };
 static const struct tcase cpu_cases[] = {
     { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_quota", t_cpu_max_quota },
     { "cpu_max_nested", t_cpu_max_nested }, { "cpu_max_stopped", t_cpu_max_stopped }, { "cpu_max_churn", t_cpu_max_churn }, { "cpu_max_owner", t_cpu_max_owner },
+    { "cpu_open_file", t_cpu_open_file },
     { "cpu_weight_files", t_cpu_weight_files }, { "cpu_weight_one", t_cpu_weight_one }, { "cpu_weight_two", t_cpu_weight_two },
     { "cpu_weight_nested", t_cpu_weight_nested },
 };
@@ -1417,7 +1471,7 @@ int main(int argc, char **argv)
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },
         { "cg_kill_tree", t_cg_kill_tree }, { "cg_freeze_delegate", t_cg_freeze_delegate }, { "cg_freeze_real", t_cg_freeze_real }, { "cg_freeze_join", t_cg_freeze_join },
         { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_churn", t_cpu_max_churn }, { "cpu_max_owner", t_cpu_max_owner },
-        { "cpu_weight_files", t_cpu_weight_files },
+        { "cpu_open_file", t_cpu_open_file }, { "cpu_weight_files", t_cpu_weight_files },
     };
     return run_cases(cs, sizeof cs / sizeof *cs);
 }
