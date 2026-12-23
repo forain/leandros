@@ -4,6 +4,16 @@
 # Opt-out: kernel command line `udev=0`, or a /etc/service/udevd/down file. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Coldplug: the events of the devices that were there before udevd. Then say that the data is complete (ports/udev/udev-env).
+if [ "$1" = coldplug ]; then
+    i=0
+    while [ ! -S /run/udev/control ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    [ -S /run/udev/control ] || { echo "svc: udevd: no control socket after 5 s"; exit 0; }
+    udevadm trigger --type=devices --action=add --subsystem-match=block --subsystem-match=usb
+    udevadm settle --timeout=10 || echo "svc: udevd: events still pending after 10 s"
+    : > "/run/udev/ready.$2"
+    exit 0
+fi
 if grep -qw 'udev=0' /proc/cmdline; then
     sv once .
     exit 0
@@ -43,13 +53,6 @@ mkdir -p /run/udev/rules.d
         break
     done < /proc/klog
 } > /run/udev/rules.d/75-system-disk.rules
-# Coldplug: the events of the devices that were there before udevd. Then say that the data is complete (ports/udev/udev-env).
-(
-    i=0
-    while [ ! -S /run/udev/control ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-    [ -S /run/udev/control ] || { echo "svc: udevd: no control socket after 5 s"; exit 0; }
-    udevadm trigger --type=devices --action=add --subsystem-match=block --subsystem-match=usb
-    udevadm settle --timeout=10 || echo "svc: udevd: events still pending after 10 s"
-    : > "/run/udev/ready.$boot"
-) &
+# Not `( ... ) &`: brush runs that inside this process, and it would end with the exec below.
+sh /etc/service/udevd/run coldplug "$boot" &
 exec /sbin/udevd
