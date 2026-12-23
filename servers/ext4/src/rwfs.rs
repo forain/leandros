@@ -475,19 +475,26 @@ impl fscore::InodeOps for ExtRw {
     fn unpin_inode(&self, ino: Ino) {
         fscore::FileOps::release(self, ino, Fh::default());
     }
-    fn setattr(&self, ino: Ino, a: &SetAttr, _cx: &Cx) -> R<Attr> {
+    fn setattr(&self, ino: Ino, a: &SetAttr, cx: &Cx) -> R<Attr> {
         let ino = num(ino)?;
         if a.mask & sa::SIZE != 0 {
             self.resize(ino, a.size)?;
         }
         let set = |set: u32, is_now: u32, v: i64| (a.mask & (set | is_now) != 0).then(|| time(if a.mask & is_now != 0 { kenv::now_ns() } else { v }));
+        // A change of owner, and a write (`CX_KILLPRIV`), drop set-id bits. The mode that comes with them was read before this call, and
+        // a chmod may have come in between: it is not used, the bits are taken from the file as it is when the change is made.
+        let mode = a.mode as u16 & 0o7777;
+        let chown = a.mask & (sa::UID | sa::GID) != 0;
+        let wrote = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && a.mask == sa::MODE;
         let s = Set {
-            mode: (a.mask & sa::MODE != 0).then_some(a.mode as u16 & 0o7777),
+            mode: (a.mask & sa::MODE != 0 && !chown && !wrote).then_some(mode),
             uid: (a.mask & sa::UID != 0).then_some(a.uid),
             gid: (a.mask & sa::GID != 0).then_some(a.gid),
             atime: set(sa::ATIME, sa::ATIME_NOW, a.atime_ns),
             mtime: set(sa::MTIME, sa::MTIME_NOW, a.mtime_ns),
             acl: None,
+            kill: if chown { 0o6000 } else if wrote { 0o6000 & !mode } else { 0 },
+            kill_caps: chown,
         };
         self.run(|st| {
             if a.mask & !sa::SIZE != 0 {

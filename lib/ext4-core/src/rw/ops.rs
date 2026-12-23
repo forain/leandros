@@ -34,6 +34,11 @@ pub struct Set<'a> {
     pub mtime: Option<Time>,
     /// The access ACL that goes with the new mode, in its stored form; empty: none any more.
     pub acl: Option<&'a [u8]>,
+    /// Drop those of these set-id bits that a change of owner or a write drops (Linux `setattr_should_drop_suidgid`): set-user-id, and
+    /// set-group-id where the group may execute. Taken from the mode the file has now; not for directories.
+    pub kill: u16,
+    /// Drop the file capabilities too.
+    pub kill_caps: bool,
 }
 
 /// A piece of a file: its bytes on the device; None: they read as zeros.
@@ -358,6 +363,17 @@ impl<D: BlockDevMut> RwFs<D> {
             let mut r = v.raw(ino)?;
             if let Some(m) = s.mode {
                 r.set_mode(r.mode()? & S_IFMT | m & 0o7777)?;
+            }
+            let mode = r.mode()?;
+            if s.kill != 0 && !r.is_dir()? {
+                let k = if mode & 0o2010 == 0o2010 { 0o6000 } else { 0o4000 };
+                r.set_mode(mode & !(k & s.kill))?;
+            }
+            if s.kill_caps && !r.is_dir()? && !v.fs.no_xattrs(&v.parse(&r)?) {
+                match v.xattr_in(&mut r, crate::xattr::SECURITY, b"capability", None, false, false) {
+                    Err(Error::NoData) => {}
+                    x => x?,
+                }
             }
             r.set_owner(s.uid, s.gid)?;
             if let Some(t) = s.atime {

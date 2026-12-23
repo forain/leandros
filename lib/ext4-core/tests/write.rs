@@ -614,6 +614,38 @@ fn attributes_and_nodes() {
     clean(&d, &disk.image(), "attributes");
 }
 
+/// The set-id bits go from the mode the file has, whatever the caller knew of it.
+#[test]
+fn a_new_owner_gets_no_set_id_bits() {
+    if !tools() { return; }
+    let d = dir("w-setid");
+    let disk = Disk::new(mkfs(&d, "16M", SETS[0].2));
+    let mut v = open(&disk);
+    let chown = Set { uid: Some(1), gid: Some(2), kill: 0o6000, kill_caps: true, ..Set::default() };
+    for (i, (mode, want)) in [(0o6755u16, 0o755u16), (0o4711, 0o711), (0o2755, 0o755), (0o2745, 0o2745), (0o6640, 0o2640), (0o1777, 0o1777), (0o644, 0o644)].into_iter().enumerate() {
+        let f = v.create(ROOT_INO, format!("f{i}").as_bytes(), &reg(0o100600)).unwrap();
+        v.set_xattr(f, xattr::SECURITY, b"capability", Some(&[2; 20]), false, false).unwrap();
+        v.set_xattr(f, xattr::USER, b"kept", Some(b"x"), false, false).unwrap();
+        v.set_attr(f, &Set { mode: Some(mode), ..Set::default() }).unwrap();
+        v.set_attr(f, &chown).unwrap();
+        let ip = v.stat(f).unwrap();
+        assert_eq!((ip.mode, ip.uid, ip.gid), (0o100000 | want, 1, 2), "{mode:o}");
+        let left: Vec<_> = v.fs().xattrs(&ip).unwrap().iter().map(|x| x.name.to_vec()).collect();
+        assert_eq!(left, [b"kept".to_vec()], "{mode:o}");
+    }
+    // only the bits named, and no capabilities with them
+    let f = v.create(ROOT_INO, b"w", &reg(0o106755)).unwrap();
+    v.set_attr(f, &Set { kill: 0o4000, ..Set::default() }).unwrap();
+    assert_eq!(v.stat(f).unwrap().mode, 0o102755);
+    // a directory keeps them
+    let g = v.create(ROOT_INO, b"d", &reg(0o042755)).unwrap();
+    v.set_attr(g, &chown).unwrap();
+    let ip = v.stat(g).unwrap();
+    assert_eq!((ip.mode, ip.uid), (0o042755, 1));
+    v.close().unwrap();
+    clean(&d, &disk.image(), "set-id bits");
+}
+
 #[test]
 fn refused_volumes_are_not_touched() {
     if !tools() { return; }
