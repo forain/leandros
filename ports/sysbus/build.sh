@@ -13,6 +13,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/darwin-sdk.sh"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Images are staged in a tree of their own: scripts/m5-ship-dir.sh. Only a run by hand writes into the shared one.
 SHIP="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}"
 
 case "${1:-both}" in

@@ -103,16 +103,11 @@ def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
     env = dict(os.environ)
     for k in ("LEANDROS_WIFI_CONF", "LEANDROS_AUTHORIZED_KEYS"):
         env.pop(k, None)          # never stage credentials into the manifest
-    home = os.path.expanduser("~")
     if arch != "aarch64" and not env.get("LEANDROS_M5_SHIP"):
-        # same per-worktree ship tree as build-all.sh, else a lane slot reads the shared (stale) one
-        main_ship = os.path.join(home, "code/leandros-artifacts/m5-session-ship")
-        gc = subprocess.run(["git", "-C", REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                            capture_output=True, text=True, errors="replace").stdout.strip()
-        if gc and os.path.realpath(REPO) != os.path.realpath(os.path.dirname(gc)) and os.path.isdir(main_ship):
-            wt = f"{main_ship}-{os.path.basename(REPO)}"
-            if os.path.isdir(wt):
-                env["LEANDROS_M5_SHIP"] = wt
+        # the ship tree build-all.sh uses for this source tree, else a lane slot reads the shared (stale) one
+        own = subprocess.run([os.path.join(REPO, "scripts/m5-ship-dir.sh"), REPO], capture_output=True, text=True, errors="replace").stdout.strip()
+        if own and os.path.isdir(own):
+            env["LEANDROS_M5_SHIP"] = own
     with open(log, "w") as lf:
         for fetch in (["scripts/alpine_firmware.py", "fetch", arch],):
             r = subprocess.run([sys.executable, os.path.join(REPO, fetch[0])] + fetch[1:], cwd=REPO, env=env, stdout=lf, stderr=lf)

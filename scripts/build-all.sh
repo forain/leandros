@@ -89,21 +89,11 @@ python3 "$ROOT_DIR/scripts/alpine-pins.py" ensure || exit 1
 COSMIC_FROM_SOURCE="${LEANDROS_COSMIC_FROM_SOURCE:-0}"
 export LEANDROS_COSMIC_FROM_SOURCE="$COSMIC_FROM_SOURCE"
 
-# Per-worktree m5 ship tree (sysbus/busd outputs, fonts): concurrent worktree
-# builds used to overwrite each other's ../leandros-artifacts/m5-session-ship
-# ("STALE leandros-sysbus"). The main checkout keeps the shared path; any other
-# worktree gets m5-session-ship-<dirname>, APFS-cloned from the shared tree on
-# first use. An explicit LEANDROS_M5_SHIP wins. Remove the clone with the worktree.
-if [[ -z "${LEANDROS_M5_SHIP:-}" ]]; then
-    _m5_main="$HOME/code/leandros-artifacts/m5-session-ship"
-    _gc="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || _gc=""
-    if [[ -n "$_gc" && "$(cd "$ROOT_DIR" && pwd -P)" != "$(cd "$(dirname "$_gc")" && pwd -P)" && -d "$_m5_main" ]]; then
-        _m5_wt="$_m5_main-$(basename "$ROOT_DIR")"
-        [[ -d "$_m5_wt" ]] || { cp -cpR "$_m5_main" "$_m5_wt" 2>/dev/null || cp -a "$_m5_main" "$_m5_wt"; }
-        export LEANDROS_M5_SHIP="$_m5_wt"
-        echo "m5 ship tree (per-worktree): $LEANDROS_M5_SHIP"
-    fi
-fi
+# Every source tree has its own m5 ship tree (sysbus/busd outputs, fonts): two builds on one machine used to overwrite
+# each other's staging, or stopped with "File exists". Only the main checkout uses the shared one: scripts/m5-ship-dir.sh.
+LEANDROS_M5_SHIP="$("$ROOT_DIR/scripts/m5-ship-dir.sh" --create "$ROOT_DIR")" || exit 1
+export LEANDROS_M5_SHIP
+echo "m5 ship tree: $LEANDROS_M5_SHIP"
 
 # sibling_dir NAME: the shared sibling checkout `../NAME`. A git worktree that
 # lives elsewhere (e.g. under .claude/worktrees/) has no such sibling, so fall
@@ -1302,7 +1292,7 @@ stage_dbus_session() {
     # One job per port (BUILD_JOBS>1 runs them concurrently; they are independent builds with their own
     # target dirs). busd then sysbus stay in one job: sysbus's .service files land in the busd package dir.
     echo "🚌 Building + staging D-Bus session package ($arch)..."
-    local ship="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}/$arch/usr"
+    local ship="$LEANDROS_M5_SHIP/$arch/usr"
     par_run port_busd_sysbus step "dbus-$arch" --own ports/sysbus/target --own ports/busd/.work/busd-0.5.0 --in ports/busd --in ports/dbus --crate ports/sysbus \
         --depinfo "ports/sysbus/target/$arch-unknown-linux-musl/release/*.d" \
         --out "$ship/libexec/busd" --out "$ship/bin/dbus-run-session" --out "$ship/share/dbus-1" \
