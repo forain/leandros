@@ -1852,6 +1852,8 @@ pub enum VnodeKind {
     /// No path string is stored: the pair *is* the identity, which is what
     /// keeps this variant inside the 32-byte `VnodeKind` budget below.
     SysBlock { dev: u16, level: u8, pos: u32 },
+    /// A cgroup's directory: `gen` tells it from a later one with the same number (`cgroupfs::dir_there`). `pos` as in `SysBlock`.
+    CgDir { cg: u16, gen: u32, pos: u32 },
     /// pidfd_open(2) / CLONE_PIDFD: names process `pid` (a thread-group id).
     /// No pool behind it: the number and the start time together name one
     /// process for good (`sched::process_is`), so close needs no teardown.
@@ -1912,7 +1914,7 @@ pub struct FileRef { e: Option<FdEntry>, held: bool, /** the description has a r
 type Held<'a> = Option<&'a FileRef>;
 
 fn is_file(k: &VnodeKind) -> bool {
-    matches!(k, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. })
+    matches!(k, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. })
 }
 
 /// Descriptors made by a call of their own (pipe, eventfd, socket, ...) or standing for the raw console: their flags hold no
@@ -1949,7 +1951,7 @@ impl FileRef {
         tmp_fdref_inc(&e.kind);
         if let VnodeKind::TmpFile { ofd, .. } = e.kind { tmp_ofd_get(ofd); }
         // The offset of these lives in the description (`desc_pos`); a watch finds the file through it.
-        let desc = matches!(e.kind, VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. } | VnodeKind::TmpFile { ofd: 0, .. }) || inotify::armed();
+        let desc = matches!(e.kind, VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. } | VnodeKind::TmpFile { ofd: 0, .. }) || inotify::armed();
         if desc { ofd::get(e.ofd); }
         FileRef { e: Some(e), held: true, desc, pin: ofd::pos_pin(e.ofd) }
     }
@@ -2603,7 +2605,7 @@ pub fn fd_epoll_eperm(pid: u32, fd: usize) -> bool {
     };
     match kind {
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
-        | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => true,
+        | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. } => true,
         VnodeKind::RamFile { is_dir, .. } => is_dir,
         VnodeKind::TmpFile { idx, .. } => {
             let tmp = TMP_FILES.lock();
@@ -11888,7 +11890,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if cgroupfs::is_path(lookup_path) {
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
-                cgroupfs::Open::Dir(cg) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | cg, level: cgroupfs::LVL, pos: 0 },
+                cgroupfs::Open::Dir(cg) => VnodeKind::CgDir { cg, gen: sched::cgroup::generation(cg), pos: 0 },
                 cgroupfs::Open::Read(c, d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup(c)) {
                     Some(v) => v,
                     None => return err_reply(-12),
@@ -13876,7 +13878,7 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
         }
         // A sysfs directory's `pos` is the getdents cursor, so
         // lseek(fd, 0, SEEK_SET) works as rewinddir().
-        VnodeKind::SysBlock { .. } => {
+        VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. } => {
             let new_pos = match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => dpos.wrapping_add(offset),
@@ -15172,7 +15174,7 @@ fn set_dir_pos(e: &mut FdEntry, new_pos: usize) {
     match &mut e.kind {
         VnodeKind::RamFile { pos, .. } => *pos = new_pos,
         VnodeKind::TmpFile { pos, .. }  => *pos = new_pos,
-        VnodeKind::SysBlock { pos, .. } => *pos = new_pos as u32,
+        VnodeKind::SysBlock { pos, .. } | VnodeKind::CgDir { pos, .. } => *pos = new_pos as u32,
         _ => return,
     }
     ofd::set_pos(e.ofd, new_pos as u64);
@@ -15185,7 +15187,7 @@ fn desc_pos(e: &FdEntry) -> usize {
     let local = match e.kind {
         VnodeKind::RamFile { pos, .. } => pos,
         VnodeKind::TmpFile { pos, .. } => pos,
-        VnodeKind::SysBlock { pos, .. } => pos as usize,
+        VnodeKind::SysBlock { pos, .. } | VnodeKind::CgDir { pos, .. } => pos as usize,
         _ => return 0,
     };
     if e.ofd == 0 { return local; }
@@ -15208,9 +15210,9 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
     // A synthesized sysfs directory has no path to walk and no static table to
     // sweep — the block registry is enumerated directly. Handled here rather
     // than in the sweeps below because nothing in them applies.
-    if let VnodeKind::SysBlock { dev, .. } = ent.kind {
-      if cgroupfs::is_dev(dev) {
-        let list = cgroupfs::entries(cgroupfs::dev_cg(dev));
+    if let VnodeKind::CgDir { cg, gen, .. } = ent.kind {
+        if !cgroupfs::dir_there(cg, gen) { return err_reply(-2); }
+        let list = cgroupfs::entries(cg);
         let buf = buf_ptr as *mut u8;
         let mut off = 0usize;
         let mut cur = desc_pos(&*ent);
@@ -15238,7 +15240,6 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         }
         set_dir_pos(ent, cur);
         return val_reply(off as u64);
-      }
     }
     let dpos = desc_pos(&*ent);
     let (static_path, start_pos): (&'static [u8], usize) = match &ent.kind {
@@ -16030,10 +16031,7 @@ pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::CgId, i32> {
     let pid = sched::tgid_of(pid);
     let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
     match kind {
-        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => {
-            let cg = cgroupfs::dev_cg(dev);
-            if sched::cgroup::alive(cg) { Ok(cg) } else { Err(-9) }
-        }
+        VnodeKind::CgDir { cg, gen, .. } => if cgroupfs::dir_there(cg, gen) { Ok(cg) } else { Err(-9) },
         _ => Err(-9),
     }
 }
@@ -17279,7 +17277,7 @@ fn poll_vnode_foreign(kind: &VnodeKind) -> bool {
         // The static kinds (`static_poll_tag`): no producer at all.
         | VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
         | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
-        | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. })
+        | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. })
 }
 
 /// The exact key of a vnode whose producers wake with `sched::wake_poll_key`
@@ -17393,7 +17391,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
         }
         VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
         | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
-        | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => {
+        | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. } => {
             // Always ready and never changing: a poller parks on these only
             // under EPOLLET after the first edge, or for bits they never
             // report. The broadcast tag made such a poller (and its whole
@@ -19155,8 +19153,8 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             let o = tmp_owner(&tmp, idx);
             apply_chown(&mut tmp, o, &cred, uid, gid)
         }
-        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => {
-            let r = cgroupfs::fchown_dir(pid, cgroupfs::dev_cg(dev), uid, gid);
+        VnodeKind::CgDir { cg, gen, .. } => {
+            let r = cgroupfs::fchown_dir(pid, cg, gen, uid, gid);
             if r < 0 { err_reply(r as i32) } else { ok_reply() }
         }
         VnodeKind::MountedFile { port, file_id } => {
@@ -20456,7 +20454,7 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
             VnodeKind::RamFile { data, is_dir: true, .. } if data == &b"/proc"[..] || data.starts_with(b"/proc/") => { is_proc = true; None }
             VnodeKind::MountedFile { port, .. } => Some(port),
             VnodeKind::TmpFile { idx, .. } => { tmp_idx = Some(idx); None }
-            VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => { is_cg = true; None }
+            VnodeKind::CgDir { .. } => { is_cg = true; None }
             _ => None,
         }
     };
@@ -20586,7 +20584,7 @@ fn fd_kind_stat_dev(kind: VnodeKind) -> Option<u64> {
         VnodeKind::NsFd { kind: 4, id } if mnt::is_anon(id) => None,
         VnodeKind::NsFd { .. } => stat_dev_of_path(b"/proc/self"),
         VnodeKind::SysBlock { dev, .. } if dev == SELF_LINK_DEV => stat_dev_of_path(b"/proc/self"),
-        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => stat_dev_of_path(b"/sys/fs/cgroup/x"),
+        VnodeKind::CgDir { .. } => stat_dev_of_path(b"/sys/fs/cgroup/x"),
         VnodeKind::SysBlock { .. } => stat_dev_of_path(b"/sys/x"),
         _ => None,
     }
@@ -20636,14 +20634,13 @@ fn handle_fstat_inner(kind: VnodeKind, stat_ptr: usize, dev_out: &mut Option<u64
     // A synthesized sysfs directory. musl's `fdopendir` (issued by every
     // `opendir`, and therefore by `fs::read_dir`) fstats the fd and answers
     // ENOTDIR unless this says S_IFDIR.
-    if let VnodeKind::SysBlock { dev, .. } = kind {
-        if cgroupfs::is_dev(dev) {
-            let cg = cgroupfs::dev_cg(dev);
-            let (u, g) = sched::cgroup::dir_owner(cg);
-            write_stat_full(stat_ptr, S_IFDIR | 0o755, (2 + sched::cgroup::nr_children(cg)) as u64, 0,
-                            cgroupfs::dir_ino(cg), u, g);
-            return ok_reply();
-        }
+    if let VnodeKind::CgDir { cg, gen, .. } = kind {
+        // A removed directory has no links and no owner that is still known.
+        let there = cgroupfs::dir_there(cg, gen);
+        let (u, g) = if there { sched::cgroup::dir_owner(cg) } else { (0, 0) };
+        let links = if there { 2 + sched::cgroup::nr_children(cg) as u64 } else { 0 };
+        write_stat_full(stat_ptr, S_IFDIR | 0o755, links, 0, cgroupfs::dir_ino(cg), u, g);
+        return ok_reply();
     }
     if let VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. } = kind {
         let level_ino = level as u64;
@@ -20723,7 +20720,7 @@ fn handle_fstat_inner(kind: VnodeKind, stat_ptr: usize, dev_out: &mut Option<u64
         // this arm exists only for match exhaustiveness.
         VnodeKind::DynamicDevice { .. } => return err_reply(-9),
         // Likewise handled by the early returns above.
-        VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => return err_reply(-9),
+        VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } | VnodeKind::CgDir { .. } => return err_reply(-9),
         // A pseudo-directory reports S_IFDIR with size 0. It used to report
         // S_IFREG with `size = data.len()`, i.e. the length of its own path —
         // which is what let memmap2 map `/tmp` as a 4-byte "file".
@@ -21196,7 +21193,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId, u32), SysDir(u16, u8), Dev(u32, u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -21277,7 +21274,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::MountedFile { port, file_id } => FdInfo::Mounted(*port, *file_id),
             // A cgroupfs directory fd names its tree path, so openat/openat2
             // relative to it (crun) resolve.
-            VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_cg(*dev)),
+            VnodeKind::CgDir { cg, gen, .. } => FdInfo::Cg(*cg, *gen),
             // Every synthesized sysfs directory (block registry and the
             // sysclass/input/drm/cpu/ACPI overlays) names its own path, as on
             // Linux: bwrap opens a bind source O_PATH and mounts
@@ -21344,7 +21341,8 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, b.as_ptr(), c); }
             val_reply(c as u64)
         }
-        FdInfo::Cg(cg) => {
+        FdInfo::Cg(cg, gen) => {
+            if !cgroupfs::dir_there(cg, gen) { return err_reply(-2); }
             let mut p = alloc::vec::Vec::from(cgroupfs::ROOT);
             let rel = sched::cgroup::path_rel(cg, 0);
             if rel != "/" { p.extend_from_slice(rel.as_bytes()); }

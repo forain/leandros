@@ -23,9 +23,6 @@ use alloc::collections::BTreeMap;
 use spin::Mutex;
 
 pub const ROOT: &[u8] = b"/sys/fs/cgroup";
-/// Directory descriptors are `SysBlock { dev: DEV_BASE | cg, level: LVL }`.
-pub const DEV_BASE: u16 = 0xE000;
-pub const LVL: u8 = 0xE2;
 pub const MAGIC: u64 = 0x6367_7270;
 
 static MOUNTED: AtomicBool = AtomicBool::new(false);
@@ -52,8 +49,9 @@ fn static_file(path: &[u8]) -> Option<&'static [u8]> {
     STATIC_FILES.iter().find(|(p, _)| *p == path).map(|(_, d)| *d)
 }
 
-pub fn is_dev(dev: u16) -> bool { dev & 0xFC00 == DEV_BASE }
-pub fn dev_cg(dev: u16) -> CgId { dev & 0x03FF }
+/// Is the directory that was opened as `cg` with generation `gen` (`VnodeKind::CgDir`) still there? The number of a removed one is
+/// given to another.
+pub fn dir_there(cg: CgId, gen: u32) -> bool { cgroup::alive(cg) && cgroup::generation(cg) == gen }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -568,10 +566,10 @@ pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
 }
 
 /// fchown of a directory's descriptor.
-pub fn fchown_dir(pid: u32, cg: CgId, uid: u32, gid: u32) -> isize {
+pub fn fchown_dir(pid: u32, cg: CgId, gen: u32, uid: u32, gid: u32) -> isize {
     let who = crate::cred_of(pid);
     let _one = CHANGE.lock();
-    if !cgroup::alive(cg) { return -2; }
+    if !dir_there(cg, gen) { return -2; }
     chown_dir(&who, cg, uid, gid)
 }
 
