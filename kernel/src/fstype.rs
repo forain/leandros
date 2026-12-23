@@ -756,15 +756,16 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     // What a hand-over needs, before the mount closes.
     if !crate::fsdetach::start_reaper() { return Err(-12); }
     let later = fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port)))?;
+    // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone, nor finds one there
+    // that no list has any more. One caller takes it out, for the others there is no mount. One with a block device stays there
+    // until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    if m.dev.is_none() && is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
         m.ending();
         g.remove(i);
     }
-    // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone. One with a block
-    // device stays there until its last data is written: by its entry the module of the disk's driver is known to be in use.
-    if m.dev.is_none() && is_remote(&m.serve) { vfs_server::unregister_mount_keep_fast(mp, m.port); }
     fscore::serve::unregister(m.port);
     let synced = sync_before_shutdown(&m.serve);
     if synced {
