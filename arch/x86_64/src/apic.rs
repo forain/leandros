@@ -324,7 +324,9 @@ fn base_lvts() -> [usize; 6] {
 ///
 /// **Must** be called at the end of every LAPIC interrupt handler before
 /// `iretq` / `eret`.  Writing any value to the EOI register signals EOI.
+/// Under KVM the host may have waived the write (`pveoi`).
 #[inline]
 pub fn eoi() {
+    if super::pveoi::take() { return; }
     unsafe { write(LAPIC_EOI, 0); }
 }

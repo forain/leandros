@@ -222,7 +222,7 @@ fn final_bsp() -> ! {
     log(" of ");
     hex(want | (1u64 << (me & 63)));
     log("\n");
-    if got != want && (arch_x86_64::steal::active() || arch_x86_64::pvclock::active()) {
+    if got != want && (arch_x86_64::steal::active() || arch_x86_64::pveoi::active() || arch_x86_64::pvclock::active()) {
         // A CPU still has its pv records armed and KVM keeps them across INIT:
         // jumping would let the host write into the next kernel's RAM. A full
         // reset clears the vCPU's MSRs.
