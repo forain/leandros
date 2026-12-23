@@ -163,8 +163,6 @@ fn look(ns: &[u8]) -> Try<Look> {
 /// looked at, is checked by its way: a directory of the same mount must lie on it.
 fn granted(d: &Domain, ns: &[u8], there: &Look, rights: u32) -> Try<bool> {
     let mut back = KPath::from_ns(ns.to_vec())?.bytes().to_vec(); // bounded: PATH_MAX
-    // The old tmpfs (`tmpfs.memfs=0`) tells of no walks.
-    if vfs::in_old_tmpfs(&back) { return Ok(false); }
     let mut ask = d.ask(rights);
     ask.passes(there.id);
     let (mut at, mut way) = (ns, there.way.clone());
@@ -217,8 +215,7 @@ fn object(file: &vfs::FileRef, at: &FdPlace) -> Option<(u32, u64, u64)> {
 /// It never had a path (Linux: a file of an internal mount): a memfd, a pipe, an eventfd.
 fn no_path(file: &vfs::FileRef, at: &FdPlace) -> bool {
     match at.kind {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
-        Some(_) => at.host.is_none() && !file.is_file(),
+        Some(k) => vfs::is_memfd(&k) || at.host.is_none() && !file.is_file(),
         None => false,
     }
 }
@@ -389,9 +386,7 @@ pub(super) fn exec(p: &ExecProbe) -> isize {
     let at = FdPlace {
         pid: p.key, fd: p.fd, kind: vfs::vfs_get_node_kind(p.key, p.fd), host: open_host_path(p.key, p.fd), mnt: vfs::fd_mnt_rec(p.key, p.fd), id: None,
     };
-    if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = at.kind {
-        if fscore::fast::memfd_name(port, file_id as u64).is_some() { return 0; }
-    }
+    if at.kind.map_or(false, |k| vfs::is_memfd(&k)) { return 0; }
     let (dev, ino, ..) = stat_ident(&p.st);
     run(|d| judge_file(d, &at, (dev, ino), ll::READ_FILE | ll::EXECUTE).map(|()| 0))
 }
