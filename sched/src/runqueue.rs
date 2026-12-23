@@ -1674,6 +1674,15 @@ impl RunQueue {
                                   core::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Thread `pid` of `tgid` is leaving the table: the children it forked name
+    /// it as `ppid`; from here on they name the process.
+    fn adopt_children_of(&mut self, pid: Pid, tgid: Pid) {
+        for i in self.live_slots() {
+            if self.pt_tgid[i] != tgid { continue; }
+            if let Some(t) = self.tasks[i].as_deref_mut().filter(|t| t.ppid == pid) { t.ppid = tgid; }
+        }
+    }
+
     /// Slot `i`'s parent tgid, as last recorded by `note_ppid`.
     #[inline]
     pub fn parent_tgid_hint(&self, i: usize) -> Pid { self.pt_tgid[i] }
@@ -1820,6 +1829,7 @@ impl RunQueue {
             self.listening[idx / 64] &= !(1u64 << (idx % 64));
             self.pk_port[idx] = u32::MAX;
             self.wx_sync(idx);
+            if task.pid != task.tgid { self.adopt_children_of(task.pid, task.tgid); }
             self.index_remove(task.pid);
             // Its queued RT signals die with it: nothing can dequeue them,
             // and the pid may be handed out again.
