@@ -1,12 +1,12 @@
-//! FAT12/16/32 (`vfat`) and exFAT file system server, read-only (lane fatread, design orch/designs/fatfs.md lanes 2 and 3).
+//! FAT12/16/32 (`vfat`) and exFAT file system server (design orch/designs/fatfs.md).
 //!
-//! The on-disk parsing is `fat-core` (both formats behind one `Fs` trait). This crate adds the `fscore` traits
-//! ([`fsimpl`]), a sector cache for the library's tiny reads ([`blk`]), the Linux mount options ([`opts`]) and the two
-//! file system types `vfat` and `exfat` ([`FatType`]). The kernel owns the mount, the page cache, the dcache and the
-//! fast path; the type is `RDONLY_ONLY`, so a read-write mount request is refused with EROFS (mount(8) then falls back
-//! to read-only) and the block layer fences the device against every other writer while it is mounted. There is no
-//! write, flush or discard call in this crate (`kenv.rs` has none): nothing is ever written to the device, not even the
-//! dirty flag.
+//! The on-disk formats are `fat-core`. This crate adds the `fscore` traits ([`fsimpl`] for a read-only mount), a sector cache
+//! for the library's tiny reads ([`blk`]), the Linux mount options ([`opts`]) and the two file system types `vfat` and `exfat`
+//! ([`FatType`]). The kernel owns the mount, the page cache, the dcache and the fast path.
+//!
+//! A read-only mount never writes the device, not even the dirty flag, and the block layer fences it against every other writer.
+//! A read-write mount ([`get_tree_rw`], `rwfs.rs`) exists in the kernel build only and is off unless the kernel command line
+//! says `fat.rw=1`; else the request gets EROFS, on which mount(8) falls back to read-only. `modules/fat` is read-only.
 //!
 //! Images and sticks are untrusted: every error is a value (EIO, EINVAL), no allocation is sized by an on-disk field
 //! without a cap, and the library never panics on any image.
@@ -18,6 +18,10 @@ mod blk;
 mod fsimpl;
 mod kenv;
 mod opts;
+#[cfg(feature = "kernel")]
+mod rwfs;
+#[cfg(feature = "kernel")]
+pub use rwfs::get_tree_rw;
 
 use alloc::sync::Arc;
 use fscore::{Errno, Fs, FsContext, FsParam, FsType, FsTypeFlags, ENODEV, ENXIO, R};

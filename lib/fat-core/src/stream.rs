@@ -2,6 +2,7 @@
 //! Every walk is bounded by the cluster count of the volume; no cluster number is trusted.
 use crate::dev::BlockDev;
 use crate::error::{Error, Result};
+use alloc::vec::Vec;
 
 /// A FAT entry classified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,11 +241,86 @@ fn read_raw<V: Volume + ?Sized>(v: &V, s: &Stream, off: u64, buf: &mut [u8], hin
     }
 }
 
+/// A run of adjacent clusters of a file: file cluster `fc` is device cluster `start`, for `len` clusters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ext {
+    pub fc: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The clusters of one file or directory as runs, in file order without holes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtMap {
+    v: Vec<Ext>,
+    total: u32,
+}
+
+impl ExtMap {
+    pub const fn new() -> ExtMap {
+        ExtMap { v: Vec::new(), total: 0 }
+    }
+    /// Number of clusters.
+    pub fn total(&self) -> u32 {
+        self.total
+    }
+    pub fn runs(&self) -> &[Ext] {
+        &self.v
+    }
+    pub fn first(&self) -> Option<u32> {
+        self.v.first().map(|e| e.start)
+    }
+    pub fn last(&self) -> Option<u32> {
+        self.v.last().map(|e| e.start + e.len - 1)
+    }
+    /// Append `len` clusters from `start` on.
+    pub fn push(&mut self, start: u32, len: u32) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let total = self.total.checked_add(len).ok_or(Error::TooLarge)?;
+        match self.v.last_mut() {
+            Some(l) if l.start.checked_add(l.len) == Some(start) => l.len += len,
+            _ => {
+                self.v.try_reserve(1).map_err(|_| Error::NoMem)?;
+                self.v.push(Ext { fc: self.total, start, len });
+            }
+        }
+        self.total = total;
+        Ok(())
+    }
+    /// Device cluster of file cluster `idx` and how many clusters follow it without a gap (itself included).
+    pub fn get(&self, idx: u32) -> Option<(u32, u32)> {
+        let i = self.v.partition_point(|e| e.fc <= idx).checked_sub(1)?;
+        let e = self.v.get(i)?;
+        let d = idx - e.fc;
+        (d < e.len).then(|| (e.start + d, e.len - d))
+    }
+    /// Keep the first `n` clusters; the runs cut off are handed to `gone` as (first file cluster, start, len).
+    pub fn truncate(&mut self, n: u32, mut gone: impl FnMut(u32, u32, u32)) {
+        while let Some(e) = self.v.last_mut() {
+            if e.fc + e.len <= n {
+                break;
+            }
+            let keep = n.saturating_sub(e.fc);
+            gone(e.fc + keep, e.start + keep, e.len - keep);
+            if keep > 0 {
+                e.len = keep;
+                break;
+            }
+            self.v.pop();
+        }
+        self.total = self.total.min(n);
+    }
+}
+
 /// Reads the 32-byte slots of a directory stream in order. A chain that ends before `len` simply ends the
 /// directory; a loop, a bad cluster or a directory above the cap is an error (once, then the reader is finished).
 pub struct Slots<'a, V: Volume + ?Sized> {
     v: &'a V,
     s: Stream,
+    /// The clusters are taken from here instead of from the FAT (a writer's chain that is not on the device yet).
+    ext: Option<&'a ExtMap>,
     walker: Option<Walker>,
     off: u64,
     done: bool,
@@ -252,7 +328,17 @@ pub struct Slots<'a, V: Volume + ?Sized> {
 
 impl<'a, V: Volume + ?Sized> Slots<'a, V> {
     pub fn new(v: &'a V, s: Stream) -> Self {
-        Slots { v, s, walker: None, off: 0, done: false }
+        Slots { v, s, ext: None, walker: None, off: 0, done: false }
+    }
+    /// The slots of the directory whose clusters are `ext`.
+    pub fn over(v: &'a V, ext: &'a ExtMap) -> Self {
+        let len = ext.total() as u64 * v.cluster_size();
+        let s = Stream { storage: Storage::Chain { start: 0, nfc: false }, len, valid: len };
+        Slots { v, s, ext: Some(ext), walker: None, off: 0, done: false }
+    }
+    /// Index within the directory of the slot `next_slot` returned last.
+    pub fn index(&self) -> u32 {
+        (self.off / 32).saturating_sub(1) as u32
     }
     /// (cluster size, cluster count) of the volume being read.
     pub fn volume_dims(&self) -> (u64, u32) {
@@ -282,9 +368,14 @@ impl<'a, V: Volume + ?Sized> Slots<'a, V> {
         if self.off >= self.v.dir_cap() {
             return Err(Error::TooLarge);
         }
-        let pos = match self.s.storage {
-            Storage::Fixed { off } => off.checked_add(self.off).ok_or(Error::OutOfRange)?,
-            Storage::Chain { start, nfc } => {
+        let pos = match (self.s.storage, self.ext) {
+            (Storage::Fixed { off }, _) => off.checked_add(self.off).ok_or(Error::OutOfRange)?,
+            (_, Some(x)) => {
+                let cs = self.v.cluster_size().max(1);
+                let (c, _) = x.get((self.off / cs) as u32).ok_or(Error::ChainShort)?;
+                self.v.cluster_off(c)? + self.off % cs
+            }
+            (Storage::Chain { start, nfc }, None) => {
                 let cs = self.v.cluster_size();
                 if cs == 0 {
                     return Err(Error::BadField("cluster size"));

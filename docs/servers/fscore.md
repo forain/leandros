@@ -7,7 +7,7 @@
 | File system | Crate | Runs on fscore since | Notes |
 |---|---|---|---|
 | xfs | [`servers/xfs`](../../servers/xfs) | first user | read-write with log recovery; optional module |
-| vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
+| vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), read-write in the built-in server with `fat.rw=1` (`trait_mutations`, policy `Back`, `CASEFOLD`); FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
 | ext4, ext3, ext2 | [`servers/ext4`](../../servers/ext4) | December 2026 | read-only (`RDONLY_ONLY`), log replayed in memory, one module `ext4.ko`, built in by default; see [filesystems.md](filesystems.md#ext4-ext3-ext2) |
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
