@@ -351,6 +351,11 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
         let is_translation = (0x04..=0x07).contains(&dfsc);
         let is_permission  = (0x0D..=0x0F).contains(&dfsc);
         let is_write = (esr >> 6) & 1 != 0;
+        // A copy under a spin lock: no page is brought in, the copy ends short.
+        if let Some(landing) = sched::uaccess::fixup_nofault(elr as usize) {
+            *frame.add(ELR_SLOT) = landing as u64;
+            return;
+        }
         sched::note_fault_pc(elr as usize);
         // Privileged Access Never: with PSTATE.PAN set every EL1 load/store
         // to an EL0-accessible page is a permission fault, before any CoW

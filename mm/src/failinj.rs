@@ -34,9 +34,11 @@ pub const NET_UDP: usize = 12;
 pub const F2FS_WB: usize = 13;
 /// Block write batch (`drivers::batch`): one of its tables cannot grow.
 pub const BLK_BATCH: usize = 14;
-pub const NSITES: usize = 15;
+/// A copy from user memory with a lock held (`sched::uaccess::copy_raw_nofault`) meets an absent page.
+pub const UACCESS: usize = 15;
+pub const NSITES: usize = 16;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"uaccess"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 
