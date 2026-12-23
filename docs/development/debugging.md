@@ -9,7 +9,7 @@ Check, in this order, before touching kernel code:
 1. **QEMU's stderr.** A launch refusal is not a guest hang. Since QEMU 11.1, `-accel hvf` on a GICv2 machine exits immediately with `HVF does not support GICv2 emulation`; every AArch64 boot on a Mac silently failed this way for over a week before it was read. The driver writes stderr to `/tmp/leandros-qemu-stderr.log`.
 2. **Image provenance.** A `--rpi5` or `--raspi4b` build overwrites `leandros-limine-aarch64.img`, and that kernel faults on `virt` before printing a byte ([building](../getting-started/building.md#image-provenance-pitfalls)). `run-qemu.sh` warns about images older than the source.
 3. **The CPU model.** Under TCG, AArch64's `-cpu max` advertises FEAT_LPA2 and Limine 11.4.1 wedges in its final hand-off, PC fixed on one instruction with the kernel entry in `x0`; the launchers pass `lpa2=off` ([running](../getting-started/running.md#accelerators)).
-4. **Kernel stack overflow.** Kernel stacks have no guard page. A canary in the lowest word of every kernel stack is checked on syscall return and prints `*** KERNEL STACK OVERFLOW *** pid=… syscall=…`; the build refuses frames over 48 KiB.
+4. **Kernel stack overflow.** Kernel stacks lie between unmapped guard areas ([`mm/src/kstack.rs`](../../mm/src/kstack.rs)); an overflow stops with `[KERN] kernel stack overflow cpu=…` and names the stack. The build refuses frames over 48 KiB.
 5. **Bisect with serial markers.** Early-boot hangs have been located by writing single characters to the UART at each stage of the entry assembly and `kernel_main` ([boot](../kernel/boot.md)).
 
 ## Stall diagnostics: `[WDOG]` and `[TIMER]`
@@ -69,7 +69,7 @@ Harness-side rules that follow:
 - Do not anchor a prompt regex at the end of the buffer: kernel `[FORK]` lines print after the prompt, so every command waits out its timeout (a 1 s dialog once measured as 11 s). Search for the prompt after the echoed command.
 - Do not match a completion marker that also appears in the command line; the tty's echo matches first.
 - When captured output contains `38;5;14m`, `ESC 7`/`ESC 8`, `[?25h` or a stray `78` (a cursor-position-report tail), suspect the harness before the kernel ([methodology](methodology.md)).
-- A guest has no `grep`; a probe built on it reports "no matches" for everything.
+- The guest had no `grep` for a long time (it has `rg` and `grep` now), and probes built on it reported "no matches" for everything; check that a tool exists before trusting its silence.
 
 ## Injecting input
 
@@ -94,13 +94,13 @@ The hand-written entry and exit paths (`arch/x86_64/src/syscall.rs`, `arch/aarch
 After any change to these files:
 
 1. Do not stop at "it boots". Exercise an interactive round trip whose result depends on a return value (a shell command that checks `getpid()`), on both architectures.
-2. If anything looks wrong — a garbage PID, a hang, silence — build a clean baseline to compare against rather than reasoning from the assembly: `git stash push -- <changed files>`, `./scripts/build-all.sh --arch <one>`, boot, then `git stash pop`.
+2. If anything looks wrong — a garbage PID, a hang, silence — build a clean baseline to compare against rather than reasoning from the assembly: build the parent commit in another worktree (`./scripts/build-all.sh --arch <one>`) and boot it.
 
 A related trap: a missing `cld` on kernel entry left `RFLAGS.DF` set after musl's backwards `memmove`, so kernel copies ran backwards — found only through Firefox crashing on x86-64.
 
 ## Procfs counters
 
-Kernel-side CPU questions — "is this process busy, or is the kernel busy on its behalf?" — are answered from a handful of `/proc` files. All are cumulative since boot: read twice over a fixed window and diff. The guest has no `grep`, so pull the files to the host (`remote.py pull`, or the runner's `--post` output) and analyse them there.
+Kernel-side CPU questions — "is this process busy, or is the kernel busy on its behalf?" — are answered from a handful of `/proc` files. All are cumulative since boot: read twice over a fixed window and diff. Pull the files to the host (`remote.py pull`) to compare them.
 
 | File | Lines | Use |
 |---|---|---|

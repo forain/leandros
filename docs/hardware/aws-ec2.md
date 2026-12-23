@@ -15,7 +15,6 @@ MCFG record and enumerates the extra segments with `pci::scan_extra_segments()`,
 and MSI-X (mock device), Nitro x86_64 timing without a PIT (the `nitrox86` and `nitrolevel` suites), ACPI-only aarch64
 boot (`a64acpitest`), aarch64 GICv3 ITS MSI/MSI-X and IMDSv2 first-boot setup (`ec2init`, see
 [programs.md](../userland/programs.md#ec2init-ec2-first-boot)) were verified in QEMU or against a mock device only.
-The design is in `orch/designs/design-ec2.md`.
 
 ## Real-instance results and ENA findings (2026-12-06)
 
@@ -76,7 +75,7 @@ failed). `a64itstest.py` checks the selftest, the sweep and net/NVMe MSI-X on QE
 
 ### Staged experiment `its.diag2=1` (lane ec2its2, 2026-12-06)
 
-One boot runs every hypothesis of orch/designs/its-graviton.md and prints one line per stage:
+One boot runs every hypothesis and prints one line per stage:
 `ITS diag2 C0|S1|S2|S3|S4: delivered|NO`, after an S0 dump (`[ITS2] S0 ...`: GITS_IIDR, GITS_TYPER, GICD_IIDR,
 GICD_TYPER/TYPER2 and, for both redistributors, IIDR, TYPER, CTLR, PROPBASER, PENDBASER, WAKER, read before any
 ITS or GICR write of ours). C0 pends the last SPI through GICD_ISPENDR (non-ITS delivery control); S1 is the
@@ -93,7 +92,7 @@ S0: GITS_IIDR 0x4b00043b, GICD_IIDR 0x4b00143b (product 0x4b, not the KVM vITS p
 (IDbits 15, LPIs supported, **num_LPIs field 6 = only 128 LPIs, INTID 8192..8319**), both redistributors read
 PROPBASER = PENDBASER = 0x580 before our writes (hypervisor leftovers, CTLR 0). S2: RD1's PROPBASER write is global (RD0
 followed). So IDbits 15, Linux order, MAPC+INVALL, per-AP enable and an in-range LPI (the code now honours
-num_LPIs, `usable LPIs=0x80`) all still fail; this ruled out H1/H2/H3 of orch/designs/its-graviton.md.
+num_LPIs, `usable LPIs=0x80`) all still fail; this ruled out H1/H2/H3.
 Positive control, Amazon Linux 2023 6.18 arm64 on t4g.nano: ENA and NVMe MSI-X work, per-CPU counts rise
 (`ITS-PCI-MSIX`). Its dmesg: `ITS@0x10080000: allocated 8192 Devices (indirect, esz 8, psz 64K, shr 1)`, `allocated
 8192 Interrupt Collections (flat, esz 8, psz 64K)`, `GICv3: using LPI property table`, `ITS: Using hypervisor restricted
@@ -504,7 +503,7 @@ numbers are not those of a non-burstable type.
 | udp_lo_rx/udp_rx | mpps | 0.54 (0.53-0.54)  |
 | udp_lo_tx/udp_tx | mpps | 0.54 (0.54-0.54)  |
 
-### What the baseline says (replaces the estimates in orch/designs/ec2perf.md section 3)
+### What the baseline says (replaces earlier estimates)
 
 Scores below 1.0 mean LeandrOS is behind. All numbers are medians of the tables above (t3a.micro x86_64 /
 t4g.micro aarch64).

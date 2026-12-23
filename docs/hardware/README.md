@@ -14,7 +14,7 @@ which targets exist, how far each one gets, and the drivers behind them.
 | AArch64 (QEMU raspi4b) | BCM2711 board model, `--raspi4b` | SDHCI and mailbox test path only |
 | Raspberry Pi 5 | RPi firmware flat-image load + BCM2712 DTB (`--rpi5`), or RPi UEFI + Limine | Serial console, F2FS root on the SD card (written only if it is LeandrOS's own; UHS-I SDR104 with ADMA2), Ethernet, Wi-Fi (WPA2, WPA3), USB, HDMI display through the HVS (opt-in KMS driver with modes, hotplug, planes and a second HDMI output) and COSMIC rendering on V3D, hardware HEVC decode, tryboot A/B card kernels, dual boot with Raspberry Pi OS or Batocera, USB-root profile, KVM at EL2 |
 | x86-64 real PC (UEFI) | Limine UEFI from a USB stick | Root on the stick, USB keyboard/mouse, Realtek Ethernet, Intel HD Audio; NVIDIA RTX 3070 boots GSP-RM and renders through NVK/Zink, so COSMIC and Firefox run |
-| AWS EC2 (Nitro, x86_64 and Graviton) | Limine UEFI from an EBS AMI | Image and AMI tooling, EBS NVMe quirks, the ENA driver (mock-tested, LLQ, MSI-X) and IMDS first-boot setup; unproven on a real instance ([aws-ec2.md](aws-ec2.md)) |
+| AWS EC2 (Nitro, x86_64 and Graviton) | Limine UEFI from an EBS AMI | Image and AMI tooling, EBS NVMe quirks, the ENA driver (mock-tested, LLQ, MSI-X) and IMDS first-boot setup; booted on real t3a and t4g instances ([aws-ec2.md](aws-ec2.md)) |
 | x86-64 laptop (HP EliteBook 840 G5, all Intel) | Limine UEFI from a USB stick, or the NVMe next to Linux (systemd-boot entry) | Root on the stick or the NVMe, i915 with iris/ANV so COSMIC runs (X/Y-tiled scanout), Wi-Fi with WPA3, Bluetooth, e1000e, ACPI battery/AC/backlight, I2C touchpad, webcam, microphone; external HDMI works (opt-in), DP unverified; S3 unresolved ([laptop.md](laptop.md)) |
 
 Every change must be tested on **both** architectures — cross-platform parity is a project invariant,
@@ -58,7 +58,7 @@ virtual hardware itself is described in [virtual-machines.md](virtual-machines.m
   sequencers), the 8265 Wi-Fi (HT40 and A-MSDU opt-ins, WPA3), and booting and updating next to Linux (`--via-linux`).
 - [virtual-machines.md](virtual-machines.md) — the QEMU machine models, accelerators (a Pi as a KVM host, LeandrOS as a hypervisor), HVF and the GICv3 port, the
   virtio device set, direct boot, the UTM VM on macOS, and the GPU-capable QEMU build for the Mac.
-- [aws-ec2.md](aws-ec2.md) — the EC2 image and AMI tooling, the ENA driver, Nitro timing and what is still unproven on a real instance.
+- [aws-ec2.md](aws-ec2.md) — the EC2 image and AMI tooling, the ENA driver, Nitro timing, and what real instances showed.
 - [drivers.md](drivers.md) — the `drivers` crate and its satellites (`usb`, `nvidia-rm`, `wifi`; also the r8169, Intel HD Audio, Pi 5 and i915 drivers):
   PCI, the virtio transports, interrupts, the block layer, firmware loading, and the rules every
   driver follows.

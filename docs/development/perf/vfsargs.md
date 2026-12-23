@@ -1,4 +1,6 @@
-# vfsargs: typed stat/close entries (lane vp2 of orch/designs/vfspath.md, 2026-12-12)
+# vfsargs: typed stat/close entries (lane vp2, 2026-12-12)
+
+> **Historical numbers** (2026-12-12). [vfastopen](vfastopen.md) continues this work.
 
 Base: lane/f2fshot f92b1454. x86_64 KVM, 4 vCPUs, `ec2bench fs CASE DIR 2` (2 s per row, > 1M iterations), median of
 3 boots, ns/op. tmpfs = `mount -t tmpfs /mnt/t` (a hidden memfs instance behind an ns-0 alias), f2fs = /home.

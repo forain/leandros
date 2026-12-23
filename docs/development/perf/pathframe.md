@@ -1,5 +1,7 @@
 # pathframe: framing cost of a path syscall (perf notes)
 
+> **Historical numbers** (early December 2026, noisy host). Later changes replaced parts of this path ([typed open](vfastopen.md), [stat memo](vfast.md)).
+
 Plan: kdcache-plan.md step 2 (S3 of kdcache-B.md, credsnap + portdirect of kdcache.md). Measured with
 `perfab.sh --no-a --groups fs --reps 3` on x86_64 KVM (2 vCPUs), before = lane/fsquick 004c0f69, after = this
 branch, same boot type, host load average 10-12 (noisy: IQRs overlap on several rows).
@@ -25,7 +27,7 @@ branch, same boot type, host load average 10-12 (noisy: IQRs overlap on several 
    run-queue hold (was fsids_of + groups_of + userns_of + caps_of (+ euid_of) = 4-6 holds per permission check).
    Semantics unchanged: the same fields, a consistent snapshot instead of several separate reads.
 2. `mnt::mount_at` returns at once while no alias and no self-bind exists (`ACTIVE` + new `SELF_N`);
-   `callctx_get` skips its lock while `CALLCTX` is empty (`CALLCTX_N`).
+   `callctx_get` skips its lock while `CALLCTX` is empty.
 3. `port::call_direct`: `vfs::call_port` calls a direct handler with one PORT_TABLE hold (was `send` +
    reply `send` + `recv_as` = three) and needs no reply port; real IPC queue ports take the old path.
 4. `fscore::Registry::read`: per-CPU, cache-line padded reader counters (the decrement uses the CPU recorded at

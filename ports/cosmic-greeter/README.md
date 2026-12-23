@@ -1,5 +1,8 @@
 # cosmic-greeter port (LeandrOS)
 
+> The image takes COSMIC from packages (`cosmic-leandros`, see [ports/alpine/world](../alpine/world)). This recipe is used only with
+> `LEANDROS_COSMIC_FROM_SOURCE=1` and needs the `m6-session-bins` directory, which is not published.
+
 **There is no COSMIC source patch here any more, and there should not be one
 again.** The single `.rs` change this directory used to carry
 (`0001-locker-idle-without-logind.patch`) has been retired by a staging decision

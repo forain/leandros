@@ -8,8 +8,8 @@ Development uses several machines, chosen by **accelerator**, not by architectur
 
 | Machine | Accelerators | Role |
 |---|---|---|
-| A Mac (Apple Silicon), back as a farm in December 2026 | AArch64/HVF (fast), x86-64/TCG (slow) | Was the primary development box until the work moved to the Linux desktop (2026-11-22); since December it is a second farm that runs AArch64 suites under HVF at near-native speed, with a skip list that is now empty (every suite runs there) and a lane flow of its own (a lane builds and tests on the Mac for AArch64 while the desktop keeps x86-64). `run-qemu.sh` and the QEMU driver support macOS (HVF, `caffeinate`, the GPU QEMU from `scripts/mac-qemu-gpu`, which builds libslirp 4.9.8 with a patch that returns ICMP port-unreachable to the guest for a refused UDP send on macOS, so `udptest` behaves as on Linux). |
-| A Linux desktop with an AMD GPU | x86-64/KVM (fast), AArch64/TCG (slow) | The development machine, the regress farm and the merge queue, and the real-GPU host: Venus/Zink and virgl reach a real Vulkan/OpenGL driver (RADV/radeonsi). The machine for `--venus` and GPU performance work. |
+| A Mac (Apple Silicon), back as a farm in December 2026 | AArch64/HVF (fast), x86-64/TCG (slow) | Was the primary development box until the work moved to the Linux desktop (2026-11-22); since December it is a second farm that runs AArch64 suites under HVF at near-native speed, with a skip list that is now empty (every suite runs there), and FleetCI uses it for AArch64 work. `run-qemu.sh` and the QEMU driver support macOS (HVF, `caffeinate`, the GPU QEMU from `scripts/mac-qemu-gpu`, which builds libslirp 4.9.8 with a patch that returns ICMP port-unreachable to the guest for a refused UDP send on macOS, so `udptest` behaves as on Linux). |
+| A Linux desktop with an AMD GPU | x86-64/KVM (fast), AArch64/TCG (slow) | The development machine, a FleetCI worker and the host of its server and merge queue, and the real-GPU host: Venus/Zink and virgl reach a real Vulkan/OpenGL driver (RADV/radeonsi). The machine for `--venus` and GPU performance work. |
 | A Linux laptop with an Intel iGPU | x86-64/KVM, AArch64/TCG | A second KVM host with a different GPU vendor (Venus over ANV); small, so one QEMU at a time. Useful for code-and-build lanes. |
 | A Raspberry Pi 5 | real Cortex-A76; KVM when booted into Linux | Hardware bring-up and fast AArch64 guests, over the 3-pin UART debug connector ([Raspberry Pi 5](../hardware/raspberry-pi-5.md)). |
 | A real x86-64 PC | real hardware | USB-stick boots, USB HID, the NVIDIA work ([PC hardware](../hardware/pc.md)). |
@@ -28,42 +28,53 @@ Parallel work is organised into **lanes**. A lane is one question or one fix, wi
 - a declared set of files it owns, with overlaps with other lanes named up front — two lanes once fixed the same page-table leak independently because the overlap was not named;
 - a **lane note**, `artifacts/notes/lane-<name>-<date>.md`, recording the outcome (FIXED, PARTIAL or **REFUTED** — a refuted premise is a valid and common result), the commits, the evidence per architecture and accelerator with numbers, and what is left open.
 
-A **wave** is a set of lanes started from the same `main` and merged together. Lanes are merged one at a time into an integration branch, which is then rebuilt and verified on both architectures before `main` moves: each lane compiling alone does not mean they compile together (one wave caught two cross-lane compile breaks this way — a new enum variant against another lane's exhaustive `match`). Integration verification runs the regression suites on fresh images, a graphical session on every GPU path, and the scenario checks (VT switching, power-off and restart, privilege tests), and records a GO/NO-GO per architecture. Each wave ends with a reconciliation of the [project board](https://github.com/users/forain/projects/1) and a wave note (`artifacts/notes/wave-<date>.md`).
+A **wave** is a set of lanes started from the same `main` and merged together. Lanes are merged one at a time into an integration branch, which is then rebuilt and verified on both architectures before `main` moves: each lane compiling alone does not mean they compile together (one wave caught two cross-lane compile breaks this way — a new enum variant against another lane's exhaustive `match`). For single lanes the [merge queue](#locks-the-regress-farm-and-lane-discipline) does this. Integration verification runs the regression suites on fresh images, a graphical session on every GPU path, and the scenario checks (VT switching, power-off and restart, privilege tests), and records a GO/NO-GO per architecture. Each wave ends with a reconciliation of the [project board](https://github.com/users/forain/projects/1) and a wave note (`artifacts/notes/wave-<date>.md`).
 
 On a shared machine, only stop QEMU processes you started (by PID). Note that `pkill -f qemu-system-aarch64` run over ssh matches, and kills, the ssh command itself; use a pattern such as `qemu-system-aarch6[4]`.
 
 ### Locks, the regress farm and lane discipline
 
-Scarce machines are arbitrated by lock scripts in the orchestration directory that sits next to the repository (outside it, with the lane protocol and design notes). `lock3.sh <kind> <command…>` holds a slot for the duration of the command and reclaims locks whose process died. The kinds are `box` (the Linux desktop's test slots), `laptop`, `pi` (the real devices) and `merge` (1 each). A box run, a device trial and a merge into `main` each take their slot; a hold longer than needed stalls every other lane.
+Builds, tests and merges run through [FleetCI](https://github.com/forain/fleetci), a server with one worker per machine. It builds a commit, spreads its tests over the machines that can run them, and keeps a table with one row per test. Its README describes the installation; the `fleet` command is all a lane needs. Without a FleetCI installation, run `runtests.py` directly ([testing](testing.md#running-the-suites)). The real devices (laptop, Pi) are not part of it: one trial at a time, under a lock that `device-update.sh` takes.
 
-Since the move off the Mac (2026-11-22) the Linux desktop is the development machine: lanes, the farm and the merge queue all run there, x86-64 under KVM and AArch64 under TCG.
+Since the move off the Mac (2026-11-22) the Linux desktop is the development machine: it runs x86-64 under KVM and AArch64 under TCG.
 
-**Lane worktrees.** `box/slot.sh acquire <lane>` hands a lane a fixed worktree slot (`leandros-slotN` next to the repository, branch `lane/<lane>`), `release <lane>` gives it back and `list` shows the pool. Slots are never deleted, so their `target/` directories, port outputs and images stay warm and only what changed rebuilds. A lane with no free slot stops.
+**Lane worktrees.** Lanes use a fixed pool of worktrees (`leandros-slotN` next to the repository). They are never deleted, so their `target/` directories, port outputs and images stay warm and only what changed rebuilds. A lane with no free slot stops.
 
-**The regress farm.** `box/regress3.sh <git-ref> <aarch64|x86_64> [runtests args…]` builds `<ref>` in release mode in its own tree on the desktop and runs `runtests.py` there, sharded (`--shards K`: one slot per shard, up to two shards for a lane; the merge queue takes up to three on x86-64 and six on AArch64). `regress3.sh --result <ref> <arch>` prints suites, failures and the verdict from the tree, so a dead waiter loses nothing; `--gc <ref>` removes the tree. Builds go through a content-keyed build cache (a tree of identical sources and ports reuses the finished images; the log says `build: cached` or `built`). The full default regress takes about 10 minutes for x86-64 and about 13 for AArch64. Never run two farm runs for the same ref and arch at once, pass a test command as one quoted argument, and prefer `--suite regress` or `--suite slow` over a bare run. Do not wrap `regress3.sh` or `device-update.sh` in `lock3.sh`: both take their own slots and would deadlock.
+**The regress farm.** A run takes a full commit sha, never uncommitted files:
 
-**Kernel-config runs.** `RG_KCFG=<name> regress3.sh <ref> <arch>` builds the tree with the fragment `configs/<name>.config` on top of the defconfig (`build-all.sh --kconfig <name>`), in its own tree so the default one is untouched, and fails the build if a fragment line is missing from the resolved config. With no runtests arguments it runs the `<name>gate` suite. The default kernels have no KVM, so the KVM suites only run under `RG_KCFG=kvm` (suite `kvmgate`, a meta-suite of `kvm`, `kvmv2` and `kvmvhe` with a `CONFIG_KVM` preflight, on aarch64).
+```sh
+J=$(fleet run $(git rev-parse HEAD) --suite vfs)   # repeat --suite; both architectures unless --arch is given
+fleet wait $J                                      # exit status 0 pass, 1 fail, 3 no verdict
+fleet result $J --bad-only                         # the rows that failed
+fleet logs $J --task $J.t3 --grep 'FAIL|panic'     # --raw shows compiler warnings too
+fleet evidence $J.t3 --out DIR                     # serial log and guest state of failed commands
+```
 
-**The merge queue.** A lane that is finished is queued by short (8-character) sha. The queue (`bq/batchq.sh`) takes up to four lanes that merge cleanly, builds one merge chain, pre-checks the Raspberry Pi 5 build, runs the full regress on both architectures once, checks the Pi image, and fast-forwards `main` to exactly the tested commit. A failing batch is split and retested; a lane that fails twice alone is dropped with its result kept. It uses a reserved part of the box slots (lanes use the first four, the queue up to ten). Documentation-only merges skip the tests and the push gate.
+`fleet compare $J --against <sha of main>` runs the failed commands on `main`: what fails there too is not the lane's fault. Tests that already passed for the same images and the same test files are taken over (`--fresh` runs them again). `--check rpi5` is the Pi 5 compile check and `--board rpi5` builds the Pi 5 image without tests. `infra-error` means a machine failed, not the commit. `fleet status`, `fleet jobs --state open` and `fleet flow` show machines, open jobs and throughput.
+
+**Speed tests.** `fleet perf --arch x86_64 <base sha> <commit sha> -- <guest command>` builds both commits the same way and boots them in turn on a machine that does nothing else. It fails when the commit is more than 2 % slower; the base must contain the same benchmark.
+
+**Kernel-config runs.** `fleet run <sha> --kcfg <name> --suite <suite>` builds with the fragment `configs/<name>.config` on top of the defconfig (`build-all.sh --kconfig <name>`); the build fails if a fragment line is missing from the resolved config. KVM is on in the x86-64 default kernel and off on AArch64, so the AArch64 KVM suites need `--kcfg kvm` (suite `kvmgate`, a meta-suite of `kvm`, `kvmv2`, `kvmmte` and `kvmvhe` with a `CONFIG_KVM` preflight).
+
+**The merge queue.** `fleet queue add <lane> <full sha> "<merge message>"` queues a lane that passed. The queue merges the lanes that fit together into a batch, runs the full regress on both architectures, splits a batch that fails, and moves `main` only to a commit it has tested. `fleet queue` lists it and `fleet queue history` says what it did. FleetCI never pushes: `fleet queue push-check <sha>` checks a commit before a manual push.
 
 **Device trials.** `device-update.sh --trial-only` deploys a kernel to a real device and runs all checks inside one lock hold without ever promoting it; `--append` adds trial knobs to the command line. Promotion keeps the known-good entry's arguments plus only those marked `--persist`, so trial knobs (`netwatch`, `f2fs.rf=0`, `iwlwifi.igtk=1`, `i915.extpipe=1`) never become defaults. Verify the booted trial id and the kernel's version tag before promoting.
 
 **Lane discipline learned the hard way.**
 
-- *Small lanes, short reports, fresh agents.* A lane has a tool-call budget (150 since 2026-11-27, 60 before), keeps tool output tiny, and when it runs out writes a hand-off file (done, in progress, next steps, the exact lines to change) instead of continuing in a bloated context.
-- *Lanes test one architecture; both run once per merge batch on `main`.* A lane tests x86-64 (since 2026-11-20; it was AArch64 while the work was done on the Mac). An x86-64 or hardware claim is made on the machine that can make it ([the accelerator is not the arch](methodology.md#the-accelerator-is-not-the-architecture)).
-- *Lanes do not run the full x86-64 regress, and few farm runs at once.* The merge queue runs the full regress on both architectures, so a lane runs only the suites for the code it touched (`runtests.py --suite <name>` or a single command), and at most four lanes have farm test runs going at once (a rule of 2026-11-27, to keep the farm's load low enough for the timing-sensitive suites).
+- *Small lanes, short reports.* Work that does not fit one lane ends with a hand-off note (done, in progress, next steps, the exact lines to change).
+- *Both architectures run once per merge batch.* A lane may test one of them first. An x86-64 or hardware claim is made on the machine that can make it ([the accelerator is not the arch](methodology.md#the-accelerator-is-not-the-architecture)).
+- *Lanes do not run the full regress.* The merge queue does that on both architectures, so a lane runs only the suites for the code it touched (`fleet run … --suite <name>`). FleetCI limits the open runs per lane.
 - *Check the diff before queueing a lane.* Look at `git diff --stat` against the base and at the project board for an existing item on the same topic: one lane's merge once reverted the move to Alpine edge, and a file-based tracker once collected duplicate entries that had to be cleaned out.
 - *Checking out in a primary checkout is forbidden.* A lane gets its own worktree slot; with no free slot it stops instead of using the main checkout.
 - *A lane worktree is about 4 GiB* (images are dense), and a full disk failed lanes twice. The ports' target cache grew to 236 GB once; check it first when the disk fills. The COSMIC cargo cache is pruned by deleting unit directories older than a few hours under `release/build/<crate>/`.
-- *Shared build outputs.* `build-all.sh` in a worktree (not the main checkout) uses a private, APFS-cloned `../leandros-artifacts/m5-session-ship-<worktree>` tree (sysbus/busd/fonts; override with `LEANDROS_M5_SHIP`); delete it with the worktree. The 19 GB m6 cargo targets stay shared: `m6-session-bins/build-rust.sh` takes a per-target-dir lock (`.buildlock-*`, stale-pid aware), and `LEANDROS_M6_TARGET=<dir>` opts into a private target.
+- *Shared build outputs.* `build-all.sh` in a worktree (not the main checkout) uses a private, APFS-cloned `../leandros-artifacts/m5-session-ship-<worktree>` tree (sysbus/busd/fonts; override with `LEANDROS_M5_SHIP`); delete it with the worktree. The large m6 cargo targets stay shared; `m6-session-bins/build-rust.sh` takes a lock per target directory.
 - *Never `git stash`* (the stash is shared by every worktree; a pop once applied another lane's work in progress) and never switch the branch of the main checkout: commit work in progress on the lane branch and merge `main` into it.
 - *Pushes are deliberate.* Before any push, scan the commit messages of the new range for tool-attribution trailers; one once reached the remote and had to be force-fixed.
-- Every tool call in a lane carries the lane name as a prefix in its description, so a log of many concurrent lanes can be read.
 
 ## Work items and the board
 
-Open work lives on the GitHub project board <https://github.com/users/forain/projects/1>, not in a file of the repository (the former `the project board` was retired in favour of it). One board item is one bug, gap or feature; it is a draft item with a stable key (the hidden marker `<!-- key: slug -->` at the end of its body), a title, a body with the still-open facts (files, numbers, shas, design doc), and three single-select fields.
+Open work lives on the GitHub project board <https://github.com/users/forain/projects/1>, not in a file of the repository. One board item is one bug, gap or feature; it is a draft item with a stable key (the hidden marker `<!-- key: slug -->` at the end of its body), a title, a body with the still-open facts (files, numbers, shas, design doc), and three single-select fields.
 
 **Status** (the kanban columns):
 
@@ -87,7 +98,6 @@ Rules:
 - Put a new item on the board at the right severity; one item per bug or feature, and search the board first so there is no duplicate. When a lane starts an item, move it to In Progress; when it merges, move it to Done and trim the body to what is still open (open remainders become their own Todo item).
 - Keep bodies factual and public-safe: the board and repository can be public, so no secrets, credentials, serials, addresses or network names, and security items state the facts without an exploit recipe.
 - Things that are by design, upstream-blocked, out of scope or deferred by the user are not work items; they go to [known-limits.md](known-limits.md).
-- The tool is `orch/kanban/board.py` in the orchestration directory (`sync items.json`, `add`, `move KEY STATUS`, `edit KEY`, `list [--status]`, `show KEY`, `--dry-run`); it needs a `gh` token with the `project` scope.
 
 ## The QEMU driver
 
@@ -95,13 +105,15 @@ Rules:
 
 | Command | Does |
 |---|---|
-| `start [aarch64\|x86_64] [mode] [--venus\|--virgl]` | Boot and wait for the serial prompt. `mode` is `uefi` (HVF on Apple Silicon), `uefi-tcg`, `uefi-hvf`, `direct` or `raspi4b`. Without a GPU flag the guest gets plain virtio-gpu — the headless-test path, with no greeter burning CPU. |
+| `start [aarch64\|x86_64] [mode] [--venus\|--virgl] [--no-desktop]` | Boot and wait for the serial prompt. `mode` is `uefi` (HVF on Apple Silicon), `uefi-tcg`, `uefi-hvf`, `direct` or `raspi4b`. Without a GPU flag the guest gets plain virtio-gpu — the headless-test path, with no greeter burning CPU. |
 | `login <user> <password>` | Log in on the serial console; waits for a real shell prompt with kernel lines stripped, exits 2 if none appears |
 | `cmd "<command>" [timeout]` | Send a shell command, print its output |
 | `run "<command>" [timeout] [arch]` | Run a command and report its **exit status** reliably: prints the output, then `RC=<n> status=<ok\|rc-file\|timeout\|lost>`, and exits with the command's status (124 timeout, 125 lost) |
 | `session <step_s> <cmd>…` | Pump one command per step over one held serial connection |
 | `screenshot [out.ppm]` | Capture the display (PPM, converted to PNG on macOS); over VNC for GL scanouts, which have no surface for `screendump` |
 | `chord <qcode>…`, `wheel <dir> [n] [x y]`, `qmp <cmd> [json]` | Hold a key chord (e.g. `ctrl alt f2`), scroll, or send raw QMP |
+| `state <file>` | Save the CPU registers and the kernel's task list of a guest that no longer answers |
+| `ssh-target` | Print host and port of the guest's sshd |
 | `log`, `status`, `stop` | Serial log, liveness, clean shutdown |
 
 **Never parse `cmd "<x>; echo RC=$?"` for a status.** Kernel diagnostics reach the UART unsynchronised with tty output and can land inside the `RC=` line, and a test that prints `-> ` and pauses looks like a prompt and ends the read mid-test. `run` frames the command with a nonce sentinel (`<<LRC:nonce:rc>>`, matched with kernel lines cut out), reads until that sentinel only, falls back to a status file in the guest, and types the command only after its echo is seen intact.
