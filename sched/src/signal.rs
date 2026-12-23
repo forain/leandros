@@ -796,6 +796,12 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
 
 // ── Job control: stopping and resuming a thread group ────────────────────────
 
+/// `t` was just parked as Stopped. If it ran on another CPU since the caller looked at it and took a sleeping lock, it runs
+/// on: `stop_pending` parks it once it has let go. Under RUN_QUEUE.
+pub(crate) fn stopped_or_on(t: &mut crate::task::Task) {
+    if crate::ksync::pinned(t) { t.set_state(crate::task::TaskState::Ready); } else { clear_block_fields(t); }
+}
+
 /// Reset the wait-channel bookkeeping of a task that is being taken out of
 /// `Blocked` by something other than the channel it was parked on (a stop or
 /// a continue). Leaves nothing that a later `unblock_port`/deadline scan could
@@ -875,7 +881,7 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
             // queue lock, together with the stop: a running sibling is
             // kicked and its switch-back (sb_slow) parks it.
             match rq.try_park(i, crate::task::TaskState::Stopped) {
-                Ok(()) => { if let Some(t) = rq.get_mut(i) { clear_block_fields(t); } }
+                Ok(()) => { if let Some(t) = rq.get_mut(i) { stopped_or_on(t); } }
                 Err(cpu) => { if n < kick.len() { kick[n] = Some(cpu); n += 1; } }
             }
         }

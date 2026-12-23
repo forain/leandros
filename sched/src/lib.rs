@@ -2852,7 +2852,7 @@ pub fn freeze_group(tgid: Pid) {
             };
             if !park { continue; }
             match rq.try_park(i, TaskState::Stopped) {
-                Ok(()) => { if let Some(t) = rq.get_mut(i) { signal::clear_block_fields(t); } }
+                Ok(()) => { if let Some(t) = rq.get_mut(i) { signal::stopped_or_on(t); } }
                 Err(cpu) => { if n < kick.len() { kick[n] = Some(cpu); n += 1; } }
             }
         }
@@ -9886,6 +9886,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     if let Some(l) = rq.get(lidx) {
         if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
     }
+    let was = rq.get(lidx).map_or(TaskState::Zombie, |l| l.state);
     let had_vfork = {
         // Off-CPU (Ready, Blocked or parked Stopped): nothing executes on
         // its stack. Zombie from here on, in the same hold that removes it
@@ -9908,6 +9909,11 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             drop(rq);
             trigger_preempt(lcpu);
             return GroupKillStep::Kicking;
+        }
+        // As in `kill_next_group_member`: it may have run since the look above.
+        if was != TaskState::Zombie && ksync::pinned(leader) {
+            leader.set_state(TaskState::Ready);
+            return GroupKillStep::Deferred(tgid);
         }
         killcheck::note_reap(leader);
         leader.exit_code = 0;
@@ -10508,10 +10514,11 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     };
 
     // Lane loginhang: a member holding (or queued for) a sleeping kernel lock
-    // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. With the run
-    // queue held, an off-CPU member cannot start running, so its count cannot
-    // rise between this check and the reap; an on-CPU member that takes a lock
-    // after being marked is caught by the dispatch loop's reap (`group_killed`).
+    // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. A Ready member
+    // can be picked by another CPU until it is marked Zombie (a pick does not
+    // take the run queue), so an off-CPU one is looked at again after the
+    // mark; an on-CPU member that takes a lock after being marked is caught by
+    // the dispatch loop's reap (`group_killed`).
     //
     // The leader goes last: reaping it tears down the process's fd table
     // (`run_exit_teardown(tgid)`), and a deferred sibling finishing an `open`
@@ -10552,8 +10559,17 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
         let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
+        let was = t.state;
         t.set_state(TaskState::Zombie);
-        if t.on_cpu().is_none() { killcheck::note_reap(t); }
+        if t.on_cpu().is_none() {
+            // Nobody can pick it any more. It may have run since the look above, taken a lock and been switched out.
+            // One that was a Zombie has ended and must not run again (its count can be another pid's).
+            if was != TaskState::Zombie && ksync::pinned(t) {
+                t.set_state(TaskState::Ready);
+                return GroupKillStep::Deferred(t.pid);
+            }
+            killcheck::note_reap(t);
+        }
         t.group_killed = true;
         t.exit_code = exit_code;
         // It never runs its own exit: the survivor walks its robust list.
