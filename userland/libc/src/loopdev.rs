@@ -9,7 +9,12 @@ const LOOP_CTL_GET_FREE: usize = 0x4C82;
 const MAX_LOOPS: i32 = 256;
 const LO_FLAGS_READ_ONLY: u32 = 1;
 const LO_FLAGS_AUTOCLEAR: u32 = 4;
+const ENOENT: i32 = 2;
+const EINTR: i32 = 4;
+const ENXIO: i32 = 6;
 const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
+const EROFS: i32 = 30;
 
 /// The words of `-o` that are for the loop device and not for the file system.
 #[derive(Clone, Copy, Default)]
@@ -50,13 +55,21 @@ pub unsafe fn attach(path: *const u8, o: &LoopOpts, want_ro: bool) -> Result<Att
         file = open(path, O_RDONLY | O_CLOEXEC, 0);
         if file < 0 { return Err(get_errno()); }
     }
-    // One at a time, or two of us find the file free and give it a device each. Without /run (early at boot) nobody else is there.
-    let lock = open(b"/run/mount-loop.lock\0".as_ptr(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600);
-    if lock >= 0 { flock(lock, LOCK_EX); }
-    let r = match in_use(file, o, ro) { Ok(None) => bind(file, o, ro), Ok(Some(a)) => Ok(a), Err(e) => Err(e) };
-    if lock >= 0 { close(lock); }
+    let r = alone().and_then(|_turn| match in_use(file, o, ro)? { Some(a) => Ok(a), None => bind(file, o, ro) });
     close(file);
     r
+}
+
+struct Turn(i32);
+impl Drop for Turn { fn drop(&mut self) { if self.0 >= 0 { unsafe { close(self.0); } } } }
+
+/// One at a time, or two of us find the file free and give it a device each. Without a writable /run (early at boot) nobody
+/// else is there.
+unsafe fn alone() -> Result<Turn, i32> {
+    let t = Turn(open(b"/run/mount-loop.lock\0".as_ptr(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600));
+    if t.0 < 0 { return match get_errno() { ENOENT | EROFS => Ok(t), e => Err(e) }; }
+    while flock(t.0, LOCK_EX) != 0 { let e = get_errno(); if e != EINTR { return Err(e); } }
+    Ok(t)
 }
 
 /// `/dev/loop<n>`, NUL-terminated.
@@ -78,12 +91,15 @@ unsafe fn in_use(file: i32, o: &LoopOpts, ro: bool) -> Result<Option<Attached>, 
     let end = |off: u64, limit: u64| if limit == 0 { u64::MAX } else { off.saturating_add(limit) };
     for n in 0..MAX_LOOPS {
         let dev = node(n);
-        // Open, the device keeps its file.
-        let fd = open(dev.as_ptr(), if ro { O_RDONLY } else { O_RDWR } | O_CLOEXEC, 0);
-        if fd < 0 { continue; } // not there
+        // Open, the device keeps its file. Read-only does for that, and a read-only device can be opened, too.
+        let fd = open(dev.as_ptr(), O_RDONLY | O_CLOEXEC, 0);
+        if fd < 0 { match get_errno() { ENOENT | ENXIO | ENODEV => continue, e => return Err(e) } }
         let mut a = Attached { fd, dev, ro };
         let mut i = [0u64; 29]; // struct loop_info64: lo_device, lo_inode, lo_rdevice, lo_offset, lo_sizelimit, ..., lo_flags at byte 52
-        if ioctl(fd, LOOP_GET_STATUS64, i.as_mut_ptr() as usize) != 0 || i[..2] != st[..2] { continue; }
+        if ioctl(fd, LOOP_GET_STATUS64, i.as_mut_ptr() as usize) != 0 {
+            match get_errno() { ENXIO | ENODEV => continue, e => return Err(e) } // ENXIO: it has no file
+        }
+        if i[..2] != st[..2] { continue; }
         if (i[3], i[4]) == (o.offset, o.sizelimit) {
             let len = dev.iter().position(|&c| c == 0).unwrap_or(dev.len());
             if !o.dev.is_empty() && o.dev != &dev[..len] { return Err(EBUSY); }

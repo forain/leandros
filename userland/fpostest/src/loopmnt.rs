@@ -212,6 +212,16 @@ fn twice(o: &mut Out, img: &str, outer: &str, inner: &str) {
         s.map_or(false, |s| s[8..16] == ino.to_le_bytes())
     }).count();
     let shows = |dir: &str| std::fs::metadata(format!("{dir}/inner.img")).is_ok();
+    let freed = || { for _ in 0..100 { if devices() == 0 { return true; } std::thread::sleep(std::time::Duration::from_millis(20)); } false };
+    // Read-write and mixed. Where vfat can only be read, mount(8) falls back to read-only.
+    for (a, b) in [("loop", "loop"), ("loop,ro", "loop")] {
+        let r = (mount(a, outer), devices(), mount(b, inner), devices());
+        if r.2 == 0 { umnt(inner, 0); }
+        let e = umnt(outer, 0);
+        let free = freed();
+        o.say(r.0 == 0 && r.1 == 1 && r.3 == 1 && e == 0 && free, "loop mount", &format!("one image twice, {a} and {b}"),
+              format!("(exit, devices, exit again, devices) {r:?}, umount errno {e}, device freed {free}"));
+    }
     let first = (mount("loop,ro", outer), devices(), shows(outer));
     // The device again: the file system shows the same volume a second time, or says EBUSY.
     let again = (mount("loop,ro", inner), devices());
@@ -227,7 +237,6 @@ fn twice(o: &mut Out, img: &str, outer: &str, inner: &str) {
         if r.iter().all(|&e| e != 0) { none += 1; }
         for (d, e) in [outer, inner].iter().zip(&r) { if *e == 0 { umnt(d, 0); } }
     }
-    let mut left = devices();
-    for _ in 0..100 { if left == 0 { break; } std::thread::sleep(std::time::Duration::from_millis(20)); left = devices(); }
-    o.say(most == 1 && none == 0 && left == 0, "loop mount", "one image twice at once", format!("20 rounds: at most {most} devices, {none} without a mount, {left} devices left"));
+    let free = freed();
+    o.say(most == 1 && none == 0 && free, "loop mount", "one image twice at once", format!("20 rounds: at most {most} devices, {none} without a mount, device freed {free}"));
 }
