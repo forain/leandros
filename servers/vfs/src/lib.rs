@@ -2837,6 +2837,13 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let cred = cred_of(pid);
     let snap = TMP_FILES.lock()[idx].snap();
     match snap {
+        Snap::Set(SnapSet::Cgroup(c)) if want_write => {
+            let (c, text) = cgroupfs::reopen(pid, c)?;
+            return match gen_cgroup_writable(pid, c, &text) {
+                Some(VnodeKind::TmpFile { idx, pos, ofd, .. }) => Ok(VnodeKind::TmpFile { idx, pos, writable: accmode != 0, ofd }),
+                _ => Err(if text.oom() { -12 } else { -23 }),
+            };
+        }
         // Another descriptor to write to it is for who could have opened the file itself.
         Snap::Set(w) if want_write => {
             let Some(me) = sched::ns::opener(pid) else { return Err(-13) };
@@ -10294,7 +10301,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener, file: &sched::ns::Opener) -> 
     const SYS_RESOURCE: u32 = 24;
     match w {
         SnapSet::Comm(t) | SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
-        SnapSet::Cgroup(c) => who.capable(0, CAP_DAC_OVERRIDE) || who.fsuid() == c.owner(),
+        SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
         SnapSet::NetCtl(_) => who.capable(sched::ns::owner_userns(2, file.netns()), NET_ADMIN),
         SnapSet::NsLimit(_) => match file.userns() {
             0 => who.capable(0, SYS_ADMIN),
@@ -10330,26 +10337,26 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
     let data = &data[..n];
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
-    let (userns, netns) = {
+    let (userns, netns, by) = {
         let g = SNAP_OPENERS.lock();
         let Some(op) = g.get(idx).and_then(|o| o.as_ref()) else { return err_reply(-1) };
         if let SnapSet::NsMap(k) = w {
             let r = if k == 2 { sched::ns::write_setgroups(op, pid, data) } else { sched::ns::write_map(op, pid, k, data) };
             return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
         }
-        // cgroupfs::write asks the writer itself; for oom_score_adj Linux asks it only when the value goes down.
-        let opener_only = matches!(w, SnapSet::Oom(_) | SnapSet::Cgroup(..));
+        // For oom_score_adj Linux asks the writer only when the value goes down.
+        let opener_only = matches!(w, SnapSet::Oom(_));
         if !snap_right(w, op, op) || (!opener_only && !snap_right(w, &writer, op)) {
             let sysctl = matches!(w, SnapSet::NetCtl(_) | SnapSet::NsLimit(_) | SnapSet::Inotify(_) | SnapSet::Duid | SnapSet::DropCaches);
             return err_reply(if sysctl { -1 } else { -13 }); // proc_sys_call_handler says EPERM
         }
-        (op.userns(), op.netns())
+        (op.userns(), op.netns(), op.cred())
     };
     let mut s = data;
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
-        SnapSet::Cgroup(c) => cgroupfs::write(pid, c, data),
+        SnapSet::Cgroup(c) => cgroupfs::write(pid, by, c, data),
         SnapSet::NetCtl(k) => sched::ns::netctl_set(netns, k, data),
         SnapSet::NsLimit(c) => match snap_num(s) { Some(v) => sched::ns::limit_set_in(userns, c, v), None => -22 },
         SnapSet::Inotify(k) => match snap_num(s) { Some(v) => inotify::limit_set(k, v as usize).map_or_else(|e| e as isize, |_| 0), None => -22 },

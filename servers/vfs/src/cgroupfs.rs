@@ -201,8 +201,8 @@ fn ctrl_text(mask: u8) -> String {
     s
 }
 
-/// Current text of file `f` of `cg`.
-pub fn read(cg: CgId, f: F) -> Text {
+/// Current text of file `f` of `cg`; process numbers are those of the pid namespace of `pid`, 0 for one it doesn't see.
+pub fn read(pid: u32, cg: CgId, f: F) -> Text {
     let mut s = String::new();
     match f {
         F::Procs | F::Threads => {
@@ -212,10 +212,11 @@ pub fn read(cg: CgId, f: F) -> Text {
             if ids.try_reserve_exact(1024).is_err() { t.set_oom(); return t; }
             ids.resize(1024, 0);
             let mut after = 0;
+            let view = sched::pidns::pidns_of(pid);
             loop {
                 let n = cgroup::next_tgids(cg, after, &mut ids);
                 if n == 0 || t.oom() { return t; }
-                for id in &ids[..n] { use core::fmt::Write; let _ = writeln!(t, "{id}"); }
+                for id in &ids[..n] { use core::fmt::Write; let _ = writeln!(t, "{}", sched::pidns::to_v_live(view, *id)); }
                 after = ids[n - 1];
             }
         }
@@ -307,14 +308,15 @@ fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
     Some((q, p))
 }
 
-/// A write of `data` by `pid` to the control file `c` was opened as; 0 or -errno.
-pub fn write(pid: u32, c: Ctl, data: &[u8]) -> isize {
+/// A write of `data` by `pid` to the control file `c` was opened as; 0 or -errno. `by` opened it: every right asked here is
+/// that process's as it was then, whoever writes (Linux `of->file->f_cred`). `pid` only says what the numbers in `data` mean.
+pub fn write(pid: u32, by: sched::ns::FileCred, c: Ctl, data: &[u8]) -> isize {
+    let allowed = |owner: u32| by.capable(0, sched::caps::CAP_DAC_OVERRIDE) || by.fsuid() == owner;
     let Ctl { cg, f, gen, root } = c;
     let _one = CHANGE.lock(); // the cgroup stays the one that was opened until the write is done
     if !cgroup::alive(cg) || cgroup::generation(cg) != gen { return -19; } // ENODEV
     if read_only(f) { return -13; }
-    let fsuid = sched::fsuid_of(pid);
-    if !may_write(pid, file_owner(cg, f).0) { return -13; }
+    if !allowed(file_owner(cg, f).0) { return -13; }
     // The limits of the cgroup a namespace starts at come from outside (Linux: nsdelegate).
     // What counts is the namespace the file was opened in, not the one of the writer.
     if cg != 0 && !delegatable(f) && cg == root { return -1; } // EPERM
@@ -325,15 +327,22 @@ pub fn write(pid: u32, c: Ctl, data: &[u8]) -> isize {
             let t = match core::str::from_utf8(data).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
                 Some(v) => v, None => return -22,
             };
-            let tgid = if t == 0 { sched::tgid_of(pid) } else { sched::tgid_of(t) };
-            if sched::proc_stat_of(tgid).is_none() { return -3; } // ESRCH
+            let ns = sched::pidns::pidns_of(pid);
+            let named = || -> Result<u32, isize> { Ok(sched::tgid_of(if t == 0 { pid } else { sched::pidns::from_v(ns, t)? })) };
+            let tgid = match named() { Ok(p) => p, Err(e) => return e };
+            // From the checks to the move the number stays this process's.
+            let Some(start) = sched::process_start_ns(tgid) else { return -3 }; // ESRCH
+            let _held = match sched::ProcessHold::take(tgid, start) { Ok(h) => h, Err(e) => return e };
+            // Asked again now that it is held: it could have become another one's since the first answer.
+            if named() != Ok(tgid) { return -3; }
+            if sched::proc_stat_of(tgid).is_none() { return -3; }
             let src = cgroup::cg_of(tgid);
             // Moving needs write access on the destination and on the common
-            // ancestor (Linux cgroup_procs_write_permission) and a writer
+            // ancestor (Linux cgroup_procs_write_permission) and an opener
             // that owns the target process (or is host root).
             let anc = cgroup::common_ancestor(src, cg);
-            if !may_write(pid, file_owner(anc, F::Procs).0) { return -13; }
-            if !sched::host_root_of(pid) && fsuid != sched::euid_of(tgid) && fsuid != sched::ruid_of(tgid) { return -13; }
+            if !allowed(file_owner(anc, F::Procs).0) { return -13; }
+            if !by.host_root() && by.fsuid() != sched::euid_of(tgid) && by.fsuid() != sched::ruid_of(tgid) { return -13; }
             let r = cgroup::migrate_tgid(tgid, cg, root);
             // The mover adopts the destination's freezer state (Linux
             // cgroup_freezer_migrate_task): into a frozen cgroup it stops, out
@@ -462,11 +471,6 @@ pub fn stat(pid: u32, path: &[u8]) -> Option<(u32, u32, u64, u32, u32)> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Ctl { cg: CgId, f: F, gen: u32, root: CgId }
 
-impl Ctl {
-    /// The user the file belongs to.
-    pub fn owner(self) -> u32 { file_owner(self.cg, self.f).0 }
-}
-
 /// What an `open` resolves to.
 pub enum Open { Dir(CgId), Read(Text), Write(Ctl, Text), Err(i32) }
 
@@ -483,14 +487,24 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
         Some(Node::File(cg, f)) => {
             if !wr {
                 if f == F::Kill { return Open::Err(-22); }
-                return Open::Read(read(cg, f));
+                return Open::Read(read(pid, cg, f));
             }
             if read_only(f) || !may_write(pid, file_owner(cg, f).0) {
                 return Open::Err(-13);
             }
-            Open::Write(Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) }, read(cg, f))
+            Open::Write(Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) }, read(pid, cg, f))
         }
     }
+}
+
+/// A new open for writing, by `pid`, of the file `c` was opened as (/proc/<pid>/fd/N): the rights and the namespace are those of
+/// `pid` now, nothing is taken over from the first open. The new text comes along.
+pub fn reopen(pid: u32, c: Ctl) -> Result<(Ctl, Text), i32> {
+    let _one = CHANGE.lock();
+    let Ctl { cg, f, gen, .. } = c;
+    if !cgroup::alive(cg) || cgroup::generation(cg) != gen || ctrl_of(f) & !cgroup::controllers(cg) != 0 { return Err(-19); } // ENODEV
+    if read_only(f) || !may_write(pid, file_owner(cg, f).0) { return Err(-13); }
+    Ok((Ctl { cg, f, gen, root: view_root(pid) }, read(pid, cg, f)))
 }
 
 fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {

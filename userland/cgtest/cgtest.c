@@ -491,6 +491,75 @@ static int t_cg_delegate(void)
     return 0;
 }
 
+static int wr_fd(int fd, const char *s) { return write(fd, s, strlen(s)) < 0 ? -errno : 0; }
+
+/* the rights of an open cgroup.procs are those of the process that opened it */
+static int t_cg_open_rights(void)
+{
+    CHECK(mnt() == 0);
+    if (geteuid() != 0) { printf("  not root, skipped\n"); return 0; }
+    CHECK(mkdir(CGR "/cgt_r", 0755) == 0);
+    int st;
+    char b[256];
+    /* opened by root, written by a user: allowed */
+    pid_t c = fork();
+    if (c == 0) {
+        int fd = open(CGR "/cgt_r/cgroup.procs", O_WRONLY);
+        char pw[64], pr[64];
+        snprintf(pw, sizeof pw, "/proc/self/fd/%d", fd);
+        int ro = open(pw, O_RDONLY);
+        snprintf(pr, sizeof pr, "/proc/self/fd/%d", ro);
+        if (fd < 0 || ro < 0 || setgid(1000) || setuid(1000)) _exit(1);
+        if (wr(CGR "/cgt_r/cgroup.procs", "0") != -EACCES) _exit(2);
+        if (open(pw, O_WRONLY) >= 0 || errno != EACCES) _exit(5);
+        if (open(pr, O_WRONLY) >= 0 || errno != EACCES) _exit(6);
+        if (open(pr, O_RDWR) >= 0 || errno != EACCES) _exit(7);
+        if (wr_fd(fd, "0") != 0) _exit(3);
+        if (cg_of(getpid(), b, sizeof b) != 0 || strcmp(b, "0::/cgt_r\n")) _exit(4);
+        _exit(0);
+    }
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st)) { printf("  opened by root: step %d\n", WEXITSTATUS(st)); return 1; }
+    /* opened by the user it is delegated to, written by root: a process from outside is not the user's to move */
+    CHECK(chown(CGR "/cgt_r", 1000, 1000) == 0);
+    c = fork();
+    if (c == 0) {
+        if (seteuid(1000)) _exit(1);
+        int fd = open(CGR "/cgt_r/cgroup.procs", O_WRONLY);
+        if (fd < 0 || seteuid(0)) _exit(2);
+        if (wr_fd(fd, "0") != -EACCES) _exit(3);
+        /* opened again through /proc: that is a new open, by whoever does it */
+        char q[64];
+        int w = open(CGR "/cgt_r/cgroup.procs", O_WRONLY);
+        snprintf(q, sizeof q, "/proc/self/fd/%d", w);
+        if (w < 0 || seteuid(1000)) _exit(4);
+        int w2 = open(q, O_WRONLY);
+        if (w2 < 0 || seteuid(0)) _exit(5);
+        if (wr_fd(w2, "0") != -EACCES) _exit(6);
+        if (wr_fd(w, "0") != 0) _exit(7);
+        _exit(0);
+    }
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st)) { printf("  opened by the user: step %d\n", WEXITSTATUS(st)); return 1; }
+    /* numbers are those of the pid namespace */
+    c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWPID) != 0) _exit(77);
+        pid_t in = fork();
+        if (in == 0) {
+            if (wr(CGR "/cgt_r/cgroup.procs", "1") != 0) _exit(5);
+            if (rd(CGR "/cgt_r/cgroup.procs", b, sizeof b) < 0 || strcmp(b, "1\n")) _exit(6);
+            _exit(0);
+        }
+        _exit(in > 0 && waitpid(in, &st, 0) == in && WIFEXITED(st) ? WEXITSTATUS(st) : 7);
+    }
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) == 77) printf("  no pid namespaces here, skipped\n");
+    else if (WEXITSTATUS(st)) { printf("  pid namespace: step %d\n", WEXITSTATUS(st)); return 1; }
+    CHECK(rmdir_retry(CGR "/cgt_r") == 0);
+    return 0;
+}
+
 /* pids.current must return to its baseline: CG1's charge/uncharge balance */
 static int cur(const char *path)
 {
@@ -1233,8 +1302,6 @@ static int t_cpu_max_owner(void)
     return 0;
 }
 
-static int wr_fd(int fd, const char *s) { return write(fd, s, strlen(s)) < 0 ? -errno : 0; }
-
 /* an open control file belongs to the cgroup and the cgroup namespace it was opened in */
 static int t_cpu_open_file(void)
 {
@@ -1534,7 +1601,7 @@ int main(int argc, char **argv)
         { "cg_boot_mounted", t_cg_boot_mounted }, { "cg_magic", t_cg_magic }, { "cg_mkdir_rmdir", t_cg_mkdir_rmdir },
         { "cg_files", t_cg_files }, { "cg_busy_noproc", t_cg_busy_noproc },
         { "cg_migrate", t_cg_migrate }, { "cg_cgns_rel", t_cg_cgns_rel },
-        { "cg_delegate", t_cg_delegate }, { "cg_pids_balance", t_cg_pids_balance },
+        { "cg_delegate", t_cg_delegate }, { "cg_open_rights", t_cg_open_rights }, { "cg_pids_balance", t_cg_pids_balance },
         { "cg_pids_max", t_cg_pids_max }, { "cg_proc_files", t_cg_proc_files },
         { "cg_boot_controllers", t_cg_boot_controllers }, { "cg_child_ctrl_files", t_cg_child_ctrl_files },
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },

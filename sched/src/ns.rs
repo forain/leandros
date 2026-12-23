@@ -780,7 +780,17 @@ pub struct Cr(NsId, u32, u32, u64); // user namespace, euid, egid, effective cap
 /// map file or sysctl, plus the target namespace captured at open (a counted reference,
 /// so the slot cannot be reused under the fd) and the target thread group.
 pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, net: NsRef, tns: NsRef, tgid: u32 }
+/// The credentials part of an [`Opener`] by itself, for a check behind a lock that sleeps.
+#[derive(Clone, Copy)]
+pub struct FileCred { cr: Cr, fsuid: u32 }
+impl FileCred {
+    pub fn fsuid(&self) -> u32 { self.fsuid }
+    /// Root of the host, as `host_root_of` says it of a process.
+    pub fn host_root(&self) -> bool { self.cr.0 == 0 && self.cr.1 == 0 }
+    pub fn capable(&self, target: NsId, cap: u32) -> bool { crate::caps::capable_snap(self.cr.0, self.cr.1, self.cr.3, target, cap) }
+}
 impl Opener {
+    pub fn cred(&self) -> FileCred { FileCred { cr: self.cr, fsuid: self.fsuid } }
     pub fn euid(&self) -> u32 { self.cr.1 }
     pub fn fsuid(&self) -> u32 { self.fsuid }
     pub fn userns(&self) -> NsId { self.cr.0 }
