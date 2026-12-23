@@ -220,6 +220,8 @@ pub(crate) trait StreamDec: Send {
     fn drop_output(&mut self);
     /// CAPTURE buffers are about to be made: an error (ENOMEM) if the stream cannot be decoded now.
     fn cap_ready(&self) -> Result<(), isize> { Ok(()) }
+    /// CAPTURE formats of the stream last announced; `None` = what the driver offers.
+    fn cap_formats(&self) -> Option<&'static [(u32, &'static str)]> { None }
 }
 
 
@@ -359,6 +361,8 @@ struct Ctx {
     cur: Vec<(u32, Vec<u8>)>,
     /// Streaming decoder session (real hardware decoders).
     sd: Option<Box<dyn StreamDec>>,
+    /// CAPTURE formats of the announced stream, when they differ from the driver's (`StreamDec::cap_formats`).
+    sd_fmts: Option<&'static [(u32, &'static str)]>,
     /// A source change is waiting for the frames of the old format to be delivered.
     reconf: Option<(u32, u32)>,
     /// COMPOSE rectangle set by S_SELECTION (left, top, width, height); `None` = the visible size.
@@ -395,7 +399,13 @@ fn clamp_dim(v: u32) -> u32 { v.clamp(16, MAX_DIM) }
 impl Ctx {
     fn q(&mut self, out: bool) -> &mut Queue { if out { &mut self.out } else { &mut self.cap } }
 
-    fn cap_fmts(&self) -> &'static [(u32, &'static str)] { self.drv.cap_formats_for(&self.cur) }
+    fn cap_fmts(&self) -> &'static [(u32, &'static str)] { self.sd_fmts.unwrap_or_else(|| self.drv.cap_formats_for(&self.cur)) }
+
+    /// Take the preferred CAPTURE format if the current one is not offered any more.
+    fn fit_cap_fourcc(&mut self) {
+        let fmts = self.cap_fmts();
+        if !fmts.iter().any(|f| f.0 == self.cap.fourcc) { if let Some(f) = fmts.first() { self.cap.fourcc = f.0; } }
+    }
 
     /// After a control change: a CAPTURE format that no longer fits gives way to the preferred one, unless
     /// buffers of it exist.
@@ -451,7 +461,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
             if let Err(e) = drv.open() { return reply(e as i64); }
             let sd = if drv.streaming() { match drv.open_stream() { Ok(s) => Some(s), Err(e) => return reply(e as i64) } } else { None };
             let mut c = Ctx {
-                sd, reconf: None,
+                sd, sd_fmts: None, reconf: None,
                 open, dev, prio: 2, csp: [3, 0, 0, 0], drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
                 known: false, vis_w: 640, vis_h: 480, need_cap: false, draining: false, stopped: false,
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
@@ -624,14 +634,16 @@ fn announce(c: &mut Ctx, f: Frame) {
     c.vis_h = f.h;
     c.compose = None;
     c.known = true;
-    let before = (c.cap.bpl, c.cap.size, c.cap.w, c.cap.h);
+    let before = (c.cap.fourcc, c.cap.bpl, c.cap.size, c.cap.w, c.cap.h);
+    // Another sample depth: buffers of the old format are of no use, the client sets CAPTURE up anew in any case.
+    c.fit_cap_fourcc();
     c.set_cap_dims();
     c.need_cap = true;
     // The first header of a stream: a client that already streams a CAPTURE queue of exactly the
     // announced layout (FFmpeg's hevc_v4l2m2m sets it up from the OUTPUT size before the event can
     // exist, and a header split over several buffers is only seen on a later QBUF) has nothing to
     // redo, so decoding does not wait for an acknowledgement it may never send.
-    if initial && c.cap.streaming && before == (c.cap.bpl, c.cap.size, c.cap.w, c.cap.h) { c.need_cap = false; }
+    if initial && c.cap.streaming && before == (c.cap.fourcc, c.cap.bpl, c.cap.size, c.cap.w, c.cap.h) { c.need_cap = false; }
     if !initial { finish_last(c); }
     c.ev.send(EVENT_SOURCE_CHANGE, 0, SRC_CH_RESOLUTION);
     note_wake(open_key(c.open));
@@ -661,6 +673,7 @@ fn schedule_stream(c: &mut Ctx) {
         if let Some((w, h)) = c.reconf {
             if sd.pending() == 0 {
                 c.reconf = None;
+                c.sd_fmts = sd.cap_formats();
                 announce(c, Frame { w, h, seq: 0 });
             }
             if c.reconf.is_some() { break; }
@@ -879,6 +892,7 @@ fn out_sizeimage(min: u32, req: u32) -> u32 { min.max(req.min(MAX_OUT_SIZE)) }
 fn set_out_fmt(c: &mut Ctx, w: u32, h: u32, req: u32) {
     c.compose = None;
     if let Some(sd) = c.sd.as_mut() { sd.reset(true); c.reconf = None; }
+    if c.sd_fmts.take().is_some() { c.fit_cap_fourcc(); }
     c.set_out_dims(w, h, req);
     c.vis_w = w;
     c.vis_h = h;

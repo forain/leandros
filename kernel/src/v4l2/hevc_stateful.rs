@@ -1,6 +1,6 @@
 //! `rpi-hevc-dec`: the Pi 5 HEVC decoder as a Linux-style STATEFUL V4L2 decoder.
 //!
-//! /dev/video20 (the stateless node keeps Linux's /dev/video19): OUTPUT = `HEVC` (Annex-B byte stream, any chunking), CAPTURE = linear NV12 (the
+//! /dev/video20 (the stateless node keeps Linux's /dev/video19): OUTPUT = `HEVC` (Annex-B byte stream, any chunking), CAPTURE = linear NV12, P010 for a 10-bit stream with `hevc.main10=1` (the
 //! decoder block writes SAND128 column layout, converted per frame). That is what FFmpeg's
 //! `hevc_v4l2m2m` and Firefox's V4L2 probe need. The protocol (header parse -> SOURCE_CHANGE,
 //! drain, dynamic resolution change, seek) lives in `m2m.rs`; here are the codec and the hardware.
@@ -16,9 +16,9 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
-use drivers::rpi_hevc::front::{desand_nv12, sand_layout, Backend, Front, Geom, PicJob, Sequencer, Ts};
+use drivers::rpi_hevc::front::{desand_nv12, desand_p010, frame_layout, Backend, Front, Geom, PicJob, Sequencer, Ts};
 use super::hevc_core::{self, upload_cmds, Core, DmaBuf, PicBufs, RunError};
-use drivers::rpi_hevc::{job, sizing};
+use drivers::rpi_hevc::{job, sand30, sizing};
 
 
 /// The decoder reaches memory below 4 GiB (IOMMU2 is in bypass).
@@ -165,6 +165,12 @@ fn grow(slot: &mut Option<DmaBuf>, need: usize, name: &'static str) -> bool {
 static TRACE: AtomicBool = AtomicBool::new(false);
 fn trace(msg: &str) { if TRACE.load(Ordering::Relaxed) { drivers::pci::serial_debug(msg); } }
 
+/// `hevc.main10=1`: 10-bit streams are decoded, into P010. Off by default (not tried on hardware).
+static MAIN10: AtomicBool = AtomicBool::new(false);
+const FOURCC_P010: u32 = u32::from_le_bytes(*b"P010");
+/// What a 10-bit stream is decoded into; an 8-bit one gives the default, NV12.
+static FORMATS_10: [(u32, &str); 1] = [(FOURCC_P010, "10-bit Y/UV 4:2:0")];
+
 // ── backend: stage, decode, output ──────────────────────────────────────────
 
 struct Out { f: Arc<FrameBuf>, ts: Ts, err: bool }
@@ -231,14 +237,14 @@ impl HevcBe {
         if slot >= self.frames.len() || self.staged.is_none() { return false; }
         let g = job.geom;
         if g.w == 0 || g.h == 0 || g.w > 4096 || g.h > 4096 { return false; }
-        let (cs, hh, bytes) = sand_layout(g.w, g.h);
+        let (cs, hh, bytes) = frame_layout(&g);
         let Some(y) = pool_alloc(bytes, "frame", self.session) else { return false };
         let mv = if job.need_mv { pool_alloc(sizing::colmv_picsize(g.w, g.h), "mv", self.session) } else { None };
         if job.need_mv && mv.is_none() { frame_free(y); return false; }
         let cur = Arc::new(FrameBuf { y: Some(y), mv, geom: g, session: self.session });
         let mut hwg = HW.lock();
         let Some(sh) = hwg.as_mut() else { return false };
-        let (pu_b, co_b) = sizing::pu_coeff_sizes(g.w, g.h);
+        let (pu_b, co_b) = sizing::pu_coeff_sizes(if g.ten { sand30::linux_width(g.w) } else { g.w }, g.h);
         let cmd_b = job.plan.cmds.len().saturating_mul(core::mem::size_of::<job::RpiCmd>()).saturating_add(4096);
         if !grow(&mut sh.pu, pu_b, "pu") || !grow(&mut sh.coeff, co_b, "coeff") || !grow(&mut sh.cmds, cmd_b.max(1 << 18), "cmds") { return false; }
         let Some(cmds) = sh.cmds.as_mut() else { return false };
@@ -247,11 +253,11 @@ impl HevcBe {
         let chroma_off = (hh as u64).saturating_mul(128);
         let mut refs = [(cur_y, cur_y.saturating_add(chroma_off)); 16];
         for (r, f) in refs.iter_mut().zip(self.frames.iter()) {
-            if let Some(f) = f { if f.geom.w == g.w && f.geom.h == g.h { *r = (f.phys(), f.phys().saturating_add(chroma_off)); } }
+            if let Some(f) = f { if f.geom.same_frame(&g) { *r = (f.phys(), f.phys().saturating_add(chroma_off)); } }
         }
         // A missing picture (or one of another size) is replaced by the current one, as in `refs`.
         let col = job.plan.dpbno_col.map_or(0, |s| self.frames.get(s).and_then(|f| f.as_ref())
-            .filter(|f| f.geom.w == g.w && f.geom.h == g.h).map_or(0, |f| f.mv_phys()));
+            .filter(|f| f.geom.same_frame(&g)).map_or(0, |f| f.mv_phys()));
         let col = if col == 0 && job.plan.dpbno_col.is_some() { cur.mv_phys() } else { col };
         let mut result = Ok(());
         for attempt in 0..8 {
@@ -322,7 +328,9 @@ impl Session {
             SESSIONS.fetch_sub(1, Ordering::AcqRel);
             return Err(ENOMEM);
         };
-        Ok(Session { front: Front::new(), be: HevcBe::new(), seq })
+        let mut front = Front::new();
+        front.set_main10(MAIN10.load(Ordering::Relaxed));
+        Ok(Session { front, be: HevcBe::new(), seq })
     }
 
     fn conv(o: drivers::rpi_hevc::front::Outcome) -> StreamPush {
@@ -350,8 +358,9 @@ impl StreamDec for Session {
         let Some(y) = o.f.y.as_ref() else { return Some((o.ts, true)) };
         y.flush();
         let g = o.f.geom;
-        let (cs, hh, _) = sand_layout(g.w, g.h);
-        let ok = desand_nv12(y.bytes(), cs, hh, &g, dst, bpl as usize, coded_h as usize);
+        let (cs, hh, _) = frame_layout(&g);
+        let conv = if g.ten { desand_p010 } else { desand_nv12 };
+        let ok = conv(y.bytes(), cs, hh, &g, dst, bpl as usize, coded_h as usize);
         drivers::bcm2712_dma40::dcache_clean_inval(dst.as_ptr() as usize, dst.len());
         Some((o.ts, !ok))
     }
@@ -369,11 +378,12 @@ impl StreamDec for Session {
     /// ENOMEM: the other sessions leave no room for a picture and a reference of the announced size.
     fn cap_ready(&self) -> Result<(), isize> {
         let Some(g) = self.front.announced() else { return Ok(()) };
-        if self.be.frames.iter().flatten().any(|f| f.geom.w == g.w && f.geom.h == g.h) { return Ok(()); }
-        let (_, _, bytes) = sand_layout(g.w, g.h);
+        if self.be.frames.iter().flatten().any(|f| f.geom.same_frame(&g)) { return Ok(()); }
+        let (_, _, bytes) = frame_layout(&g);
         let one = sizing::block_bytes(bytes).saturating_add(sizing::block_bytes(sizing::colmv_picsize(g.w, g.h)));
         if frames_in_use().saturating_add(one.saturating_mul(2)) <= frame_limit() { Ok(()) } else { Err(ENOMEM) }
     }
+    fn cap_formats(&self) -> Option<&'static [(u32, &'static str)]> { self.front.announced().filter(|g| g.ten).map(|_| &FORMATS_10[..]) }
 }
 
 // ── the V4L2 node ───────────────────────────────────────────────────────────
@@ -397,6 +407,10 @@ impl M2mDriver for HevcDec {
         let (bpl, ah) = (align(w, 64), align(h, 16));
         (bpl, bpl.saturating_mul(ah).saturating_mul(3) / 2, align(w, 16), ah)
     }
+    fn cap_layout_for(&self, fourcc: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        let (bpl, size, aw, ah) = self.cap_layout(w, h);
+        if fourcc == FOURCC_P010 { (bpl.saturating_mul(2), size.saturating_mul(2), aw, ah) } else { (bpl, size, aw, ah) }
+    }
     fn parse(&self, _src: &[u8], _params: Option<&[u8]>) -> Option<Frame> { None }
     fn render(&self, _f: &Frame, _dst: &mut [u8], _bpl: u32, _coded_h: u32) {}
     fn streaming(&self) -> bool { true }
@@ -410,6 +424,7 @@ pub(super) fn init(_port: u32) {
     let off = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.v4l2=0");
     if off { return; }
     TRACE.store(crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.trace=1"), Ordering::Relaxed);
+    MAIN10.store(crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.main10=1"), Ordering::Relaxed);
     m2m::register(DEV_HEVC_SF, &HEVC);
     register_node("/dev/video20", DEV_HEVC_SF, VIDEO_MAJOR, 20);
 }

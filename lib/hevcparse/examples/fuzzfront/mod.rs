@@ -13,6 +13,9 @@ pub mod sizing;
 #[allow(dead_code)]
 #[path = "../../../../drivers/src/rpi_hevc/sand.rs"]
 pub mod sand;
+#[path = "../../../../drivers/src/rpi_hevc/sand30.rs"]
+#[allow(dead_code)]
+pub mod sand30;
 #[allow(dead_code)]
 #[path = "../../../../drivers/src/rpi_hevc/front.rs"]
 pub mod front;
@@ -120,7 +123,7 @@ pub fn desand_selftest(rng: &mut Rng) {
         let h = 16 + rng.below(200) as u32 & !1;
         let (cs, hh, total) = sand_layout(w, h);
         let src: Vec<u8> = (0..total).map(|i| (i * 7 + 3) as u8).collect();
-        let g = Geom { w, h, x0: 0, y0: 0, vw: w, vh: h };
+        let g = Geom { w, h, x0: 0, y0: 0, vw: w, vh: h, ten: false };
         let bpl = (w as usize + 63) & !63;
         let dh = (h as usize + 15) & !15;
         let mut dst = vec![0u8; bpl * dh * 3 / 2];
@@ -133,7 +136,7 @@ pub fn desand_selftest(rng: &mut Rng) {
             assert_eq!(dst[dh * bpl + cy * bpl + x], src[(x / 128) * cs + (hh + cy) * 128 + x % 128]);
         }
         // hostile geometry must fail cleanly, not panic
-        let bad = Geom { w, h, x0: 3, y0: 1, vw: w * 4, vh: h * 4 };
+        let bad = Geom { w, h, x0: 3, y0: 1, vw: w * 4, vh: h * 4, ten: false };
         let _ = desand_nv12(&src, cs, hh, &bad, &mut dst, bpl, dh);
         let _ = desand_nv12(&src[..src.len() / 2], cs, hh, &g, &mut dst, bpl, dh);
     }
