@@ -144,6 +144,8 @@ static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut())
 /// lock. The terminal layer uses it to hang up the controlling terminal of a
 /// session the process led (`sid == tgid`).
 static SESSION_LEADER_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// Gives back a thread's own descriptor table (`fdkey`), nothing else.
+static OWN_TABLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 // ── Exit-code log ────────────────────────────────────────────────────────────
 
@@ -9633,7 +9635,16 @@ fn drop_tables_left(tgid: Pid) {
     // for a kernel without the hook.
     for _ in 0..=fdkey::SLOTS {
         let Some(tid) = fdkey::left_by(tgid, current_pid()) else { break };
-        run_exit_teardown(tid);
+        // Only the table: the task is gone, its number may be another's.
+        run_own_table_hook(tid);
+    }
+}
+
+fn run_own_table_hook(tid: Pid) {
+    let hook_ptr = OWN_TABLE_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
+        hook(tid);
     }
 }
 
@@ -10995,6 +11006,11 @@ where F: FnOnce(&mut mm::vmm::AddressSpace) -> R {
 
 pub fn register_session_leader_exit_hook(hook: fn(u32)) {
     SESSION_LEADER_EXIT_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// `hook(tid)` closes the descriptor table that only `tid` has, if any.
+pub fn register_own_table_hook(hook: fn(u32)) {
+    OWN_TABLE_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
 pub fn register_task_exit_hook(hook: fn(u32)) {

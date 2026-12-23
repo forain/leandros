@@ -889,8 +889,11 @@ fn exec_state(iters: usize) -> Result<String, String> {
 #[cfg(target_arch = "x86_64")]  const SYS_UNSHARE: u64 = 272;
 #[cfg(target_arch = "aarch64")] const SYS_UNSHARE: u64 = 97;
 const CLONE_FILES: u64 = 0x400;
-const OWN_TABLE: [&str; 5] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
-                              "execve by the thread with its own table", "execve while the leader has its own table"];
+#[cfg(target_arch = "x86_64")]  const SYS_CLONE: u64 = 56;
+#[cfg(target_arch = "aarch64")] const SYS_CLONE: u64 = 220;
+const OWN_TABLE: [&str; 6] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
+                              "execve by the thread with its own table", "execve while the leader has its own table",
+                              "execve by such a thread while a CLONE_FILES child has the other table"];
 
 /// `--own-table keep gone res`: the image own_table's child execs. It writes to `keep`, which its table must have, checks
 /// that the number `gone` names nothing, and lives until it is killed.
@@ -916,8 +919,9 @@ fn own_table_exec(keep: i32, gone: i32, res: i32) -> ! {
     unsafe { _exit(99) }
 }
 
-/// Pipe write ends: only the thread with its own table keeps `own`, only the table of the others keeps `rest`.
-fn own_table_child(variant: usize, own: i32, rest: i32, res: i32) -> ! {
+/// Pipe write ends: only the thread with its own table keeps `own`, only the table of the others keeps `rest`. `go`: the
+/// parent's word to the CLONE_FILES child.
+fn own_table_child(variant: usize, own: i32, rest: i32, res: i32, go: i32) -> ! {
     let leader_has = variant == 4;
     let step = Arc::new(AtomicUsize::new(0));
     let split = move || {
@@ -930,7 +934,7 @@ fn own_table_child(variant: usize, own: i32, rest: i32, res: i32) -> ! {
         st.fetch_add(1, Ordering::SeqCst);
         while st.load(Ordering::SeqCst) < 2 { std::hint::spin_loop(); }
         spin_for(Duration::from_millis(1));
-        match variant { 3 => own_table_exec(own, rest, res), 4 => own_table_exec(rest, own, res), _ => spin_forever() }
+        match variant { 3 | 5 => own_table_exec(own, rest, res), 4 => own_table_exec(rest, own, res), _ => spin_forever() }
     });
     if leader_has {
         split();
@@ -939,6 +943,15 @@ fn own_table_child(variant: usize, own: i32, rest: i32, res: i32) -> ! {
     }
     while step.load(Ordering::SeqCst) < 1 { std::hint::spin_loop(); }
     unsafe { close(own); }
+    if variant == 5 {
+        let c = unsafe { syscall4(SYS_CLONE, CLONE_FILES | 17 /* SIGCHLD */, 0, 0, 0) };
+        if c == 0 {
+            // A process of its own on the table of the leader: that table must outlive the execve.
+            let mut b = 0u8;
+            unsafe { if read(go, &mut b, 1) == 1 { write(rest, b"C".as_ptr(), 1); } _exit(0) }
+        }
+        if c < 0 { say(res, "clone failed "); }
+    }
     step.fetch_add(1, Ordering::SeqCst);
     spin_for(Duration::from_millis(2));
     match variant {
@@ -957,12 +970,12 @@ fn own_table(iters: usize) -> Result<String, String> {
     for it in 0..iters {
         let variant = it % OWN_TABLE.len();
         let fail = |what: String| Err(format!("it {}, {}: {}", it, OWN_TABLE[variant], what));
-        let (mut own, mut rest, mut rp) = ([0i32; 2], [0i32; 2], [0i32; 2]);
-        unsafe { pipe(own.as_mut_ptr()); pipe(rest.as_mut_ptr()); pipe(rp.as_mut_ptr()); }
+        let (mut own, mut rest, mut rp, mut go) = ([0i32; 2], [0i32; 2], [0i32; 2], [0i32; 2]);
+        unsafe { pipe(own.as_mut_ptr()); pipe(rest.as_mut_ptr()); pipe(rp.as_mut_ptr()); pipe(go.as_mut_ptr()); }
         let pid = unsafe { fork() };
         if pid < 0 { return fail("fork failed".to_string()); }
-        if pid == 0 { unsafe { close(own[0]); close(rest[0]); close(rp[0]); } own_table_child(variant, own[1], rest[1], rp[1]); }
-        unsafe { close(own[1]); close(rest[1]); close(rp[1]); }
+        if pid == 0 { unsafe { close(own[0]); close(rest[0]); close(rp[0]); close(go[1]); } own_table_child(variant, own[1], rest[1], rp[1], go[0]); }
+        unsafe { close(own[1]); close(rest[1]); close(rp[1]); close(go[0]); }
         // Up to the end of `res`: another table's copy of it goes with that table.
         let mut rep = String::new();
         if variant != 1 {
@@ -974,16 +987,18 @@ fn own_table(iters: usize) -> Result<String, String> {
             }
         }
         if variant == 0 { unsafe { kill(pid, SIGKILL); } }
+        if variant == 5 { unsafe { write(go[1], b"g".as_ptr(), 1); } }
         // The new image holds one of the two, and has written to it.
-        let (held, closed) = match variant { 3 => (Some(own[0]), rest[0]), 2 | 4 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
-        let (_, eof) = drain(closed, Duration::from_secs(10));
+        let (held, closed) = match variant { 3 | 5 => (Some(own[0]), rest[0]), 2 | 4 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
+        let (text, eof) = drain(closed, Duration::from_secs(10));
         let kept = held.map_or(true, |fd| { let mut b = 0u8; unsafe { read(fd, &mut b, 1) == 1 && b == b'K' } });
         if variant >= 2 { unsafe { kill(pid, SIGKILL); } }
         let st = wait_bounded(pid, 0, Duration::from_secs(20));
         let (_, end) = drain(rp[0], Duration::from_secs(10));
-        for fd in [own[0], rest[0], rp[0]] { unsafe { close(fd); } }
+        for fd in [own[0], rest[0], rp[0], go[1]] { unsafe { close(fd); } }
         if st.is_none() { return fail(format!("not reaped ({})", proc_diag(pid))); }
         if variant != 1 && rep != "up" { return fail(format!("{:?}", rep)); }
+        if variant == 5 && text != "C" { return fail("the CLONE_FILES child lost its files".to_string()); }
         if !eof { return fail("a file that only the ended thread's table had is still open".to_string()); }
         if !kept { return fail("the new image does not have the file of its thread".to_string()); }
         if !end { return fail("a pipe that the whole process had is still open after its end".to_string()); }
