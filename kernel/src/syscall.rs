@@ -990,6 +990,7 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 22;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 19;
+    pub const SEMGET: usize = 190; pub const SEMCTL: usize = 191; pub const SEMTIMEDOP: usize = 192; pub const SEMOP: usize = 193;
     pub const SHMGET: usize = 194; pub const SHMCTL: usize = 195; pub const SHMAT: usize = 196; pub const SHMDT: usize = 197;
     pub const MQ_OPEN: usize = 180; pub const MQ_UNLINK: usize = 181; pub const MQ_TIMEDSEND: usize = 182;
     pub const MQ_TIMEDRECEIVE: usize = 183; pub const MQ_NOTIFY: usize = 184; pub const MQ_GETSETATTR: usize = 185;
@@ -1288,6 +1289,7 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 281;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 290;
+    pub const SEMGET: usize = 64; pub const SEMOP: usize = 65; pub const SEMCTL: usize = 66; pub const SEMTIMEDOP: usize = 220;
     pub const SHMGET: usize = 29; pub const SHMAT: usize = 30; pub const SHMCTL: usize = 31; pub const SHMDT: usize = 67;
     pub const MQ_OPEN: usize = 240; pub const MQ_UNLINK: usize = 241; pub const MQ_TIMEDSEND: usize = 242;
     pub const MQ_TIMEDRECEIVE: usize = 243; pub const MQ_NOTIFY: usize = 244; pub const MQ_GETSETATTR: usize = 245;
@@ -2766,6 +2768,10 @@ fn dispatch_inner(
         MQ_TIMEDRECEIVE => sys_mq_timedreceive(a0, a1, a2, a3, a4),
         MQ_NOTIFY      => sys_mq_notify(a0, a1),
         MQ_GETSETATTR  => sys_mq_getsetattr(a0, a1, a2),
+        SEMGET         => sysvipc::semget(a0, a1, a2),
+        SEMOP          => sysvipc::semtimedop(a0, a1, a2, 0),
+        SEMTIMEDOP     => sysvipc::semtimedop(a0, a1, a2, a3),
+        SEMCTL         => sysvipc::semctl(a0, a1, a2, a3),
         SHMGET         => sysvipc::shmget(a0, a1, a2),
         SHMAT          => sysvipc::shmat(a0, a1, a2),
         SHMDT          => sysvipc::shmdt(a0),
@@ -10070,9 +10076,10 @@ fn fd_unshare_current() -> isize {
 
 /// sys_unshare(flags). CLONE_FS: the calling thread stops sharing cwd, root
 /// and umask with the threads (and CLONE_FS children) it shared them with.
-/// CLONE_SYSVSEM is accepted for a single-threaded caller, for which it
-/// changes nothing. CLONE_FILES gives the calling thread a private copy of
-/// the fd table it shares (`fd_unshare_current`). Namespaces are EINVAL (none
+/// CLONE_SYSVSEM: it gives up the SEM_UNDO list it shares with them, as with a
+/// new IPC namespace (`vfs::sysvipc::sem::leave`). CLONE_FILES gives the
+/// calling thread a private copy of the fd table it shares
+/// (`fd_unshare_current`). Namespaces are EINVAL (none
 /// are implemented), unknown bits too.
 fn sys_unshare(flags: usize) -> isize {
     let flags = flags as u32 as usize;
@@ -10085,6 +10092,10 @@ fn sys_unshare(flags: usize) -> isize {
     if flags & (CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) != 0 && !alone { return -22; }
     // CLONE_NEWNS needs CAP_SYS_ADMIN in the (possibly new) user namespace.
     if flags & CLONE_NEWNS != 0 && flags & CLONE_NEWUSER == 0 && !sched::caps::ns_capable(21) { return -1; }
+    // The undo list goes with CLONE_SYSVSEM, and names semaphores of the namespace that CLONE_NEWIPC leaves.
+    let undo = if flags & (CLONE_SYSVSEM | CLONE_NEWIPC) != 0 {
+        match vfs::sysvipc::sem::leave_place() { Ok(p) => Some(p), Err(e) => return e }
+    } else { None };
     let flat = flags & (CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS);
     if flat != 0 && flags & CLONE_NEWUSER == 0 && !sched::caps::ns_capable(21) { return -1; } // CAP_SYS_ADMIN
     // Linux allows these from a multithreaded caller: the namespace is per thread (Go's LockOSThread + unshare).
@@ -10107,6 +10118,7 @@ fn sys_unshare(flags: usize) -> isize {
         let r = sched::ns::unshare_flat(flat & CLONE_NEWNET != 0, flat & CLONE_NEWIPC != 0);
         if r < 0 { return r; }
     }
+    if let Some(p) = undo { vfs::sysvipc::sem::leave(p, alone); }
     if flags & CLONE_NEWUTS != 0 {
         let r = sched::ns::unshare_uts();
         if r < 0 { return r; }
@@ -15633,6 +15645,8 @@ fn undo_unborn_child(child: u32) {
 }
 
 fn vfs_close_all_for(pid: u32) {
+    // The semaphore adjustments of its SEM_UNDO operations.
+    vfs::sysvipc::sem::exit(pid);
     // A thread's private fd table dies with its last user.
     if let Some((key, _tgid, last)) = sched::fdkey::drop(pid) {
         // (A plain key names another process's table: its owner frees it.)
@@ -21286,15 +21300,19 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
     let me = current_pid();
     let alone = sched::thread_count(sched::current_tgid()) <= 1;
     let chrooted = sched::current_root_arc().is_some();
-    match vfs::nsfd_target(me, fd) {
-        Ok((kind, id)) => return sched::ns::setns_fd(kind as usize, id, nstype, alone, chrooted),
-        Err(-9) => return -9,
-        Err(_) => {}
-    }
-    match vfs::pidfd_target(me, fd) {
-        Ok(tgid) => sched::ns::setns_pid(tgid, nstype, alone, chrooted),
-        Err(e) => e as isize,
-    }
+    let undo = match vfs::sysvipc::sem::leave_place() { Ok(p) => p, Err(e) => return e };
+    let ipcns = sched::ns::ipcns_of(me);
+    let r = match vfs::nsfd_target(me, fd) {
+        Ok((kind, id)) => sched::ns::setns_fd(kind as usize, id, nstype, alone, chrooted),
+        Err(-9) => -9,
+        Err(_) => match vfs::pidfd_target(me, fd) {
+            Ok(tgid) => sched::ns::setns_pid(tgid, nstype, alone, chrooted),
+            Err(e) => e as isize,
+        },
+    };
+    // The undo list names semaphores of the namespace that was left.
+    if sched::ns::ipcns_of(me) != ipcns { vfs::sysvipc::sem::leave(undo, alone); }
+    r
 }
 
 /// pidfd_send_signal(pidfd, sig, info, flags): kill(2) / rt_sigqueueinfo(2)
@@ -21691,6 +21709,8 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     if flags & (CLONE_THREAD | CLONE_PARENT) != 0 && cur_pidns_child != cur_pidns { return -22; }
     if flags & CLONE_PARENT != 0 && cur_pidns != 0 && sched::pidns::self_v(sched::current_tgid()) == 1 { return -22; }
     if req.set_tid.is_some() && cur_pidns_child != 0 { return -22; }
+    // The SEM_UNDO list names semaphores of the parent's namespace.
+    if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM != 0 { return -22; }
     // NEWNET/NEWIPC: need CAP_SYS_ADMIN in the (possibly new) user namespace;
     // a thread or a shared-VM child cannot get its own.
     if flags & (CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) != 0 {
@@ -21782,6 +21802,9 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
     if flags & CLONE_PARENT_SETTID != 0 { prefault_user(ptid, 4); }
     if flags & CLONE_CHILD_SETTID  != 0 { prefault_user(ctid, 4); }
 
+    // The child's SEM_UNDO list, if it is not simply that of its process.
+    let mut undo = match vfs::sysvipc::sem::clone_place(flags & CLONE_THREAD != 0, flags & CLONE_SYSVSEM != 0) { Ok(p) => p, Err(e) => return e };
+
     // The child got a copy of the parent's fd table, placeholder pidfd
     // included; Linux installs the pidfd after copying the table, so the
     // child never holds it. Drop it from the child's copy.
@@ -21801,7 +21824,12 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         if flags & CLONE_THREAD == 0 && !vfs::fd_table_slot_free() { return -11; }
         let mut child = 0u32;
         let mut threaded = 0u32;
+        let mut undo_of = 0u32;
         let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, |child_pid| {
+            if let Some(p) = undo.as_mut() {
+                undo_of = child_pid;
+                p.give(child_pid, if flags & CLONE_THREAD != 0 { parent_pid } else { child_pid });
+            }
             // Real CLONE_THREAD siblings (pthread_create) share the leader's
             // tgid and, today, have no fd table of their own at all — every
             // VFS call from such a thread already resolves fds by its own
@@ -21833,6 +21861,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         if ret < 0 {
             undo_unborn_child(child);
             if threaded != 0 { let _ = sched::fdkey::drop(threaded); }
+            if undo_of != 0 { vfs::sysvipc::sem::exit(undo_of); }
         }
         ret
     } else {
@@ -21862,6 +21891,7 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         let mut child = 0u32;
         let ret = sched::fork_current_with(frame_ptr, opts, |child_pid| {
             child = child_pid;
+            if let Some(p) = undo.as_mut() { p.give(child_pid, child_pid); }
             if flags & CLONE_FILES != 0 && fd_share_with(parent_pid, child_pid) {
                 vfs::fd_table_shared(parent_pid);
                 stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);

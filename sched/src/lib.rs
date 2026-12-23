@@ -4401,6 +4401,8 @@ pub mod poll_class {
     pub const SYSFS: u32 = 32;
     /// A module-served character device with keyed polls (`kapi_chrdev_wake`), indexed by the VFS open id.
     pub const CHRDEV: u32 = 33;
+    /// A thread that waits in semop, indexed by its tid.
+    pub const SYSVIPC: u32 = 34;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

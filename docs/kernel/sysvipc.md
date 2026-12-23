@@ -1,6 +1,6 @@
 # System V IPC
 
-Shared memory segments (`shmget`, `shmat`, `shmdt`, `shmctl`), with Linux's numbers, 64-bit structures, permission rules, errors and `/proc` files on both architectures. This is the memory that PostgreSQL, X11's MIT-SHM and `fakeroot` ask for by key. POSIX message queues are a different thing ([../servers/vfs.md](../servers/vfs.md)), and so are the kernel's own ports ([ipc.md](ipc.md)).
+Shared memory segments (`shmget`, `shmat`, `shmdt`, `shmctl`) and semaphore sets (`semget`, `semop`, `semtimedop`, `semctl`), with Linux's numbers, 64-bit structures, permission rules, errors and `/proc` files on both architectures. This is what PostgreSQL, X11's MIT-SHM and `fakeroot` ask for by key. POSIX message queues are a different thing ([../servers/vfs.md](../servers/vfs.md)), and so are the kernel's own ports ([ipc.md](ipc.md)).
 
 ## Overview
 
@@ -10,7 +10,8 @@ Shared memory segments (`shmget`, `shmat`, `shmdt`, `shmctl`), with Linux's numb
 | System calls: arguments, structures, mapping | | [kernel/src/sysvipc.rs](../../kernel/src/sysvipc.rs) |
 | Memory of a segment | an `mm::shmem::ShmObj` | [mm/src/shmem.rs](../../mm/src/shmem.rs) |
 | Limits (`/proc/sys/kernel`) | `shmmax` (2^64 − 2^24 − 1 bytes), `shmall` (half of the memory, in pages), `shmmni` (4096) | `sysvipc/ctl.rs` |
-| Lists | `/proc/sysvipc/shm` | `proc_show` |
+| Semaphore limits | `/proc/sys/kernel/sem`: 32000 in a set, 1024000000 in all, 500 operations in a call, 32000 sets | `sysvipc/ctl.rs` |
+| Lists | `/proc/sysvipc/{shm,sem}` | `proc_show` |
 
 ## How it works
 
@@ -36,6 +37,18 @@ A segment's memory is the same object that is behind `mmap(MAP_SHARED | MAP_ANON
 
 `/proc/<pid>/maps` shows `/SYSV<key> (deleted)` with the identifier as the inode.
 
+### Semaphores
+
+`semop` does all of its operations or none: they are tried in order on the values themselves and taken back when one of them is not possible. If the call has to wait, it queues an entry that lives on its kernel stack. Whoever changes a semaphore then *performs* the waiting calls that have become possible, oldest first, and wakes their threads, which find their result. A woken thread therefore never competes with a newcomer, and a wake is never wasted. An entry remembers the operation it is stuck at and the value its semaphore had, so a pass over the queue costs one comparison for every thread that cannot go on. Wakes are sent after the lock is released, 32 at a time (`Wakes`); with more, the pass goes on after them.
+
+A waiting thread is inside a `must_finish` section ([scheduler.md](scheduler.md)): when its process is killed, it wakes, takes its entry out and only then goes away. A signal, a group stop and an exit of the process all end the wait with `EINTR`, which is never restarted. When a result and a signal come together, the result wins, because the semaphores have been changed already. `IPC_RMID` gives every waiter `EIDRM` before the set goes.
+
+**`SEM_UNDO`.** The adjustments are kept in the set, one array per *undo list*, and are allocated before the call can wait, so that whoever completes the call needs no memory. A list belongs to a process: threads made by `pthread_create` (`CLONE_SYSVSEM`) share it. Three cases have an entry of their own: a thread made without that flag, a process made with it (it shares its parent's list), and a thread that called `unshare(CLONE_SYSVSEM)`. The entry of a new task is reserved before the task exists (`clone_place`), so a clone that cannot have one fails instead of running without. The last owner's exit applies the list, limits the values to 0 and 32767, and lets waiting threads go on; a change of the IPC namespace does the same, and `execve` keeps the list. `SETVAL` and `SETALL` clear the adjustments of the semaphores they set.
+
+### Kernel memory
+
+Semaphore sets and undo arrays take kernel memory that no process owns. All namespaces together may use a sixteenth of the memory (`Charge`); beyond that the calls fail with `ENOMEM`.
+
 ### Locking
 
 One spin lock per kind. No user copy, address-space lock, run-queue lock or large allocation happens under it; new objects are made before it is taken and old ones are dropped after it is released. Every allocation can fail, with `ENOMEM`.
@@ -47,7 +60,8 @@ One spin lock per kind. No user copy, address-space lock, run-queue lock or larg
 - `SHM_HUGETLB` is `ENOMEM`: there are no huge page pools.
 - `SHM_LOCK` only sets the mode bit; nothing is ever swapped out.
 - `kernel.shm_rmid_forced` does not exist.
-- Inside a pid namespace, `shm_cpid` and `shm_lpid` of a process that is gone read 0.
+- Inside a pid namespace, `shm_cpid`, `shm_lpid` and `GETPID` of a process that is gone read 0.
+- If every thread of a process leaves its undo list with `unshare`, one after the other, the list is applied when the process ends, not when the last one leaves. A process with one thread applies it at once, as on Linux.
 
 ## Code and tests
 

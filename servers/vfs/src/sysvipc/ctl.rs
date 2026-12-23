@@ -1,22 +1,25 @@
-//! The limits of an IPC namespace: `/proc/sys/kernel/{shmmax,shmall,shmmni}`. A new namespace starts with the defaults, not
+//! The limits of an IPC namespace: `/proc/sys/kernel/{shmmax,shmall,shmmni,sem}`. A new namespace starts with the defaults, not
 //! with its creator's values.
 
 use super::*;
 
 const SHMMAX: u64 = u64::MAX - (1 << 24);
 const SHMMNI: u32 = 4096;
+const SEM: [u32; 4] = [32000, 1_024_000_000, 500, 32000];
 
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// Largest segment in bytes, all segments of the namespace in pages, number of segments.
     pub shmmax: u64, pub shmall: u64, pub shmmni: u32,
+    /// Semaphores in a set and in the namespace, operations of one call, sets (SEMMSL, SEMMNS, SEMOPM, SEMMNI).
+    pub sem: [u32; 4],
 }
 
 impl Limits {
     fn new() -> Limits {
         // Linux has no real default for `shmall` and leaves the bound to memory cgroups and swap. There is neither here, and a
         // segment outlives its creator, so half of the memory is the default, as for a tmpfs.
-        Limits { shmmax: SHMMAX, shmall: (mm::buddy::total_pages() / 2) as u64, shmmni: SHMMNI }
+        Limits { shmmax: SHMMAX, shmall: (mm::buddy::total_pages() / 2) as u64, shmmni: SHMMNI, sem: SEM }
     }
 }
 
@@ -25,7 +28,7 @@ static LIMITS: Mutex<PerNs<Limits>> = Mutex::new(PerNs::new());
 pub fn limits(ns: NsId) -> Limits { LIMITS.lock().find(ns).copied().unwrap_or_else(Limits::new) }
 pub(super) fn take_ns(ns: NsId) -> Option<Limits> { LIMITS.lock().remove(ns) }
 
-pub const FILES: &[&str] = &["shmmax", "shmall", "shmmni"];
+pub const FILES: &[&str] = &["shmmax", "shmall", "shmmni", "sem"];
 
 /// Index in [`FILES`] of `/proc/sys/kernel/<name>`.
 pub fn find(name: &[u8]) -> Option<usize> { FILES.iter().position(|f| f.as_bytes() == name) }
@@ -37,7 +40,12 @@ pub fn show(pid: u32, file: usize, out: &mut Vec<u8>) {
     let v = match FILES[file] {
         "shmmax" => l.shmmax,
         "shmall" => l.shmall,
-        _ => l.shmmni as u64,
+        "shmmni" => l.shmmni as u64,
+        _ => {
+            for (i, &v) in l.sem.iter().enumerate() { if i != 0 { out.push(b'\t'); } put(out, v as u64); }
+            out.push(b'\n');
+            return;
+        }
     };
     put(out, v);
     out.push(b'\n');
@@ -72,7 +80,12 @@ pub fn store(pid: u32, file: usize, data: &[u8]) -> Result<(), i32> {
     match FILES[file] {
         "shmmax" => l.shmmax = number(first, u64::MAX)?,
         "shmall" => l.shmall = number(first, u64::MAX)?,
-        _ => l.shmmni = number(first, IPCMNI as u64)? as u32,
+        "shmmni" => l.shmmni = number(first, IPCMNI as u64)? as u32,
+        _ => {
+            // As many of the four as are given.
+            l.sem[0] = number(first, i32::MAX as u64)? as u32;
+            for i in 1..4 { if let Some(t) = it.next() { l.sem[i] = number(t, if i == 3 { IPCMNI as u64 } else { i32::MAX as u64 })? as u32; } }
+        }
     }
     if it.next().is_some() { return Err(-22); }
     let mut g = LIMITS.lock();
@@ -81,7 +94,8 @@ pub fn store(pid: u32, file: usize, data: &[u8]) -> Result<(), i32> {
     match FILES[file] {
         "shmmax" => now.shmmax = l.shmmax,
         "shmall" => now.shmall = l.shmall,
-        _ => now.shmmni = l.shmmni,
+        "shmmni" => now.shmmni = l.shmmni,
+        _ => now.sem = l.sem,
     }
     Ok(())
 }

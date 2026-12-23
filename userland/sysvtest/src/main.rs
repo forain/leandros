@@ -1,5 +1,5 @@
 //! sysvtest -- System V IPC on raw system calls: identifiers, permissions, lifetimes, limits, namespaces, /proc files.
-//! `sysvtest [shm]`; without an argument every part. The same checks pass on Linux; those that need root (another user, a
+//! `sysvtest [shm|sem]`; without an argument every part. The same checks pass on Linux; those that need root (another user, a
 //! new IPC namespace) are skipped without it. Exits with the number of failed checks.
 
 #![feature(c_variadic)]
@@ -8,6 +8,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod sem;
 mod shm;
 
 extern "C" {
@@ -19,6 +20,9 @@ extern "C" {
     pub fn getpid() -> i32;
     pub fn geteuid() -> u32;
     pub fn pipe(fds: *mut i32) -> i32;
+    pub fn kill(pid: i32, signal: i32) -> i32;
+    pub fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+    pub fn usleep(us: u32) -> i32;
     pub fn execv(path: *const u8, argv: *const *const u8) -> i32;
 }
 
@@ -27,6 +31,8 @@ pub mod nr {
     pub const READ: i64 = 0; pub const WRITE: i64 = 1; pub const CLOSE: i64 = 3; pub const OPENAT: i64 = 257;
     pub const MPROTECT: i64 = 10; pub const MUNMAP: i64 = 11; pub const MREMAP: i64 = 25;
     pub const UNSHARE: i64 = 272; pub const SETGROUPS: i64 = 116; pub const SETRESGID: i64 = 119; pub const SETRESUID: i64 = 117;
+    pub const CLOCK_GETTIME: i64 = 228; pub const CLONE: i64 = 56;
+    pub const SEMGET: i64 = 64; pub const SEMOP: i64 = 65; pub const SEMCTL: i64 = 66; pub const SEMTIMEDOP: i64 = 220;
     pub const SHMGET: i64 = 29; pub const SHMAT: i64 = 30; pub const SHMCTL: i64 = 31; pub const SHMDT: i64 = 67;
 }
 #[cfg(target_arch = "aarch64")]
@@ -34,6 +40,8 @@ pub mod nr {
     pub const READ: i64 = 63; pub const WRITE: i64 = 64; pub const CLOSE: i64 = 57; pub const OPENAT: i64 = 56;
     pub const MPROTECT: i64 = 226; pub const MUNMAP: i64 = 215; pub const MREMAP: i64 = 216;
     pub const UNSHARE: i64 = 97; pub const SETGROUPS: i64 = 159; pub const SETRESGID: i64 = 149; pub const SETRESUID: i64 = 147;
+    pub const CLOCK_GETTIME: i64 = 113; pub const CLONE: i64 = 220;
+    pub const SEMGET: i64 = 190; pub const SEMOP: i64 = 193; pub const SEMCTL: i64 = 191; pub const SEMTIMEDOP: i64 = 192;
     pub const SHMGET: i64 = 194; pub const SHMAT: i64 = 196; pub const SHMCTL: i64 = 195; pub const SHMDT: i64 = 197;
 }
 
@@ -89,6 +97,11 @@ pub unsafe fn status(pid: i32) -> i64 {
     if st & 0x7f != 0 { -(st as i64 & 0x7f) } else { st as i64 >> 8 & 0xff }
 }
 pub unsafe fn in_child(f: impl FnOnce() -> i32) -> i64 { let p = child(f); status(p) }
+
+pub unsafe fn nap() { usleep(1000); }
+/// Wait for a state of another process; the alarm ends the test if it never comes.
+pub unsafe fn until(f: impl Fn() -> bool) { while !f() { nap(); } }
+pub unsafe fn now_ms() -> i64 { let mut t = [0i64; 2]; sc(nr::CLOCK_GETTIME, [1, t.as_mut_ptr() as i64, 0, 0, 0, 0]); t[0] * 1000 + t[1] / 1_000_000 }
 
 /// One byte through a pipe says "I am there" or "go on".
 pub struct Gate { r: i32, w: i32 }
@@ -156,6 +169,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let part: &[u8] = if argc > 1 { arg(argv, 1) } else { b"" };
     if part == b"after-exec" { return shm::after_exec(parse(arg(argv, 2)), parse(arg(argv, 3))); }
     if part.is_empty() || part == b"shm" { shm::run(); }
+    if part.is_empty() || part == b"sem" { sem::run(); }
     puts(b"--- sysvtest done: "); putn(FAILS as i64); puts(b" failed ---\n");
     FAILS
 }

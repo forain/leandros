@@ -2,9 +2,11 @@
 //! are in `vfs_server::sysvipc`.
 
 use super::*;
-use vfs::sysvipc::{self as ipc, ctl, shm, Caller, NewPerm, Perm, EINVAL, ENOMEM};
+use vfs::sysvipc::{self as ipc, ctl, sem, shm, Caller, NewPerm, Perm, EINVAL, ENOMEM};
 
+const E2BIG: isize = -7;
 const EFAULT: isize = -14;
+const ERANGE: isize = -34;
 
 const IPC_RMID: i32 = 0;
 const IPC_SET: i32 = 1;
@@ -163,6 +165,115 @@ fn do_shmctl(id: i32, cmd: i32, buf: usize) -> Result<i32, isize> {
         _ => Err(EINVAL),
     }
 }
+
+// ── Semaphores ───────────────────────────────────────────────────────────────
+
+const GETPID: i32 = 11;
+const GETVAL: i32 = 12;
+const GETALL: i32 = 13;
+const GETNCNT: i32 = 14;
+const GETZCNT: i32 = 15;
+const SETVAL: i32 = 16;
+const SETALL: i32 = 17;
+const SEM_STAT: i32 = 18;
+const SEM_INFO: i32 = 19;
+const SEM_STAT_ANY: i32 = 20;
+
+/// Operations of one call that need no allocation.
+const FEW: usize = 16;
+
+pub fn semget(key: usize, nsems: usize, flags: usize) -> isize {
+    ret(Caller::current().and_then(|c| sem::get(&c, key as i32, nsems as i32, flags as u32)))
+}
+
+/// semop(2) and semtimedop(2); `timeout`: 0 or a relative `struct timespec`.
+pub fn semtimedop(id: usize, ops: usize, nops: usize, timeout: usize) -> isize {
+    ret(done(do_semtimedop(id as i32, ops, nops as u32 as usize, timeout)))
+}
+
+fn do_semtimedop(id: i32, ops: usize, n: usize, timeout: usize) -> Result<(), isize> {
+    let deadline = if timeout == 0 { u64::MAX } else { deadline_after_ns(read_user_timespec(timeout)?) };
+    let c = Caller::current()?;
+    if n > ctl::limits(c.ns).sem[2] as usize { return Err(E2BIG); }
+    if n == 0 || id < 0 { return Err(EINVAL); }
+    let mut few = [sem::Op::default(); FEW];
+    let mut many = Vec::new();
+    let list = if n <= FEW { &mut few[..n] } else {
+        many.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+        many.resize(n, sem::Op::default());
+        &mut many[..]
+    };
+    // SAFETY: `list` is `n` plain structures of 6 bytes, any bytes are valid ones.
+    if unsafe { ua::copy_from_user(list.as_mut_ptr() as *mut u8, ops, core::mem::size_of_val(list)) } != 0 { return Err(EFAULT); }
+    sem::op(&c, id, list, deadline)
+}
+
+pub fn semctl(id: usize, num: usize, cmd: usize, arg: usize) -> isize { ret(do_semctl(id as i32, num as i32, cmd as i32, arg)) }
+
+fn do_semctl(id: i32, num: i32, cmd: i32, arg: usize) -> Result<i32, isize> {
+    if id < 0 { return Err(EINVAL); }
+    let c = Caller::current()?;
+    let ask = |what| sem::ask(&c, id, num, what);
+    match cmd {
+        IPC_INFO | SEM_INFO => {
+            let [msl, mns, opm, mni] = ctl::limits(c.ns).sem;
+            // semmap, semmni, semmns, semmnu, semmsl, semopm, semume, semusz, semvmx, semaem
+            let mut v = [mns, mni, mns, mns, msl, opm, 500, 20, 32767, 32767];
+            if cmd == SEM_INFO { let (sets, sems) = sem::usage(&c); v[7] = sets as u32; v[9] = sems as u32; }
+            let mut o = Out::<40>::new();
+            for (i, v) in v.into_iter().enumerate() { o.u32(4 * i, v); }
+            o.put(arg)?;
+            Ok(sem::max_index(&c))
+        }
+        IPC_STAT | SEM_STAT | SEM_STAT_ANY => {
+            let s = sem::stat(&c, id, cmd != IPC_STAT, cmd == SEM_STAT_ANY)?;
+            let mut o = Out::<SEMID_DS>::new();
+            o.perm(&c, &s.perm);
+            o.u64(48, s.otime as u64);
+            // x86_64 has a spare word behind each time.
+            let step = if SEMID_DS == 104 { 16 } else { 8 };
+            o.u64(48 + step, s.ctime as u64);
+            o.u64(48 + 2 * step, s.nsems as u64);
+            o.put(arg)?;
+            Ok(if cmd == IPC_STAT { 0 } else { s.id })
+        }
+        IPC_SET => {
+            let p = ua::read_user::<[u8; 48]>(arg).ok_or(EFAULT)?;
+            done(sem::set(&c, id, &new_perm(&c, &p)?))
+        }
+        IPC_RMID => done(sem::remove(&c, id)),
+        GETVAL => ask(sem::Ask::Value),
+        GETPID => Ok(vpid(ask(sem::Ask::Pid)? as u32) as i32),
+        GETNCNT => ask(sem::Ask::Waiting { zero: false }),
+        GETZCNT => ask(sem::Ask::Waiting { zero: true }),
+        GETALL => {
+            let v = sem::values(&c, id)?;
+            // SAFETY: the vector's own bytes.
+            if unsafe { ua::copy_to_user(arg, v.as_ptr() as *const u8, 2 * v.len()) } != 0 { return Err(EFAULT); }
+            Ok(0)
+        }
+        SETVAL => {
+            let v = u16::try_from(arg as i32).map_err(|_| ERANGE)?;
+            done(sem::set_values(&c, id, Some(num), &[v]))
+        }
+        SETALL => {
+            let n = sem::writable_len(&c, id)?;
+            let mut v: Vec<u16> = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+            v.resize(n, 0);
+            // SAFETY: as above.
+            if unsafe { ua::copy_from_user(v.as_mut_ptr() as *mut u8, arg, 2 * n) } != 0 { return Err(EFAULT); }
+            done(sem::set_values(&c, id, None, &v))
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// Size of `struct semid64_ds`.
+#[cfg(target_arch = "x86_64")]
+const SEMID_DS: usize = 104;
+#[cfg(target_arch = "aarch64")]
+const SEMID_DS: usize = 88;
 
 /// Once, at boot.
 pub fn init() { ipc::init(); }

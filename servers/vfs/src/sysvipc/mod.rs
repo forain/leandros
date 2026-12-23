@@ -1,4 +1,4 @@
-//! System V IPC: shared memory segments (`shm`) and the limits of a namespace (`ctl`).
+//! System V IPC: shared memory segments (`shm`), semaphore sets (`sem`) and the limits of a namespace (`ctl`).
 //!
 //! Every IPC namespace has its own tables and limits. An identifier is `sequence number * 32768 + slot`; the sequence
 //! number moves on whenever the slot search starts over, so an old identifier never names the next object in its slot.
@@ -10,20 +10,24 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use sched::ns::NsId;
 use spin::Mutex;
 
 pub mod ctl;
+pub mod sem;
 pub mod shm;
 
 pub const EPERM: isize = -1;
 pub const ENOENT: isize = -2;
+pub const EINTR: isize = -4;
+pub const EAGAIN: isize = -11;
 pub const ENOMEM: isize = -12;
 pub const EACCES: isize = -13;
 pub const EEXIST: isize = -17;
 pub const EINVAL: isize = -22;
 pub const ENOSPC: isize = -28;
+pub const EIDRM: isize = -43;
 
 pub const IPC_PRIVATE: i32 = 0;
 pub const IPC_CREAT: u32 = 0o1000;
@@ -202,6 +206,94 @@ fn snapshot<R>(count: impl Fn() -> usize, fill: impl Fn(&mut Vec<R>)) -> Result<
     }
 }
 
+// ── Kernel memory ────────────────────────────────────────────────────────────
+
+/// Bytes of kernel memory in semaphore sets and undo lists, of all namespaces. There is no memory cgroup to charge, and none
+/// of it goes away with the process that made it, so all together get a sixteenth of the memory.
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+/// A part of [`USED`], given back when dropped.
+struct Charge(usize);
+impl Charge {
+    fn take(n: usize) -> Result<Charge, isize> {
+        let max = mm::buddy::total_pages() / 16 * mm::buddy::PAGE_SIZE;
+        USED.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| u.checked_add(n).filter(|&u| u <= max)).map_err(|_| ENOMEM)?;
+        Ok(Charge(n))
+    }
+}
+impl Drop for Charge { fn drop(&mut self) { USED.fetch_sub(self.0, Ordering::AcqRel); } }
+
+// ── Waiting threads ──────────────────────────────────────────────────────────
+
+/// The result of a waiter that has none yet; results are 0 or a negative errno.
+const PENDING: i32 = 1;
+
+/// The calling thread cannot be taken away by the end of its process while this lives: others use its stack, and it has to
+/// leave their queue itself. A signal, a stop or an end of the process still ends the wait at once.
+struct Stay;
+impl Stay { fn new() -> Stay { sched::ksync::must_finish_begin(); Stay } }
+impl Drop for Stay { fn drop(&mut self) { sched::ksync::must_finish_end(); } }
+
+/// A waiting thread's entry, on its own stack, in the queue of the object it waits for.
+trait Entry: Sized { fn links(&mut self) -> &mut Links<Self>; }
+struct Links<N> { prev: *mut N, next: *mut N }
+impl<N> Links<N> { const fn new() -> Links<N> { Links { prev: core::ptr::null_mut(), next: core::ptr::null_mut() } } }
+
+/// Waiting threads, first come first. Every use is under the lock of the kind; an entry stays valid as long as it is linked,
+/// because its thread stays in the kernel ([`Stay`]) and takes it out before it leaves.
+struct Queue<N> { head: *mut N, tail: *mut N }
+impl<N: Entry> Queue<N> {
+    const fn new() -> Queue<N> { Queue { head: core::ptr::null_mut(), tail: core::ptr::null_mut() } }
+    fn push(&mut self, n: *mut N) {
+        // SAFETY: `n` is the caller's own entry, not linked yet; the tail is linked and so valid.
+        unsafe {
+            *(*n).links() = Links { prev: self.tail, next: core::ptr::null_mut() };
+            if self.tail.is_null() { self.head = n } else { (*self.tail).links().next = n }
+        }
+        self.tail = n;
+    }
+    fn unlink(&mut self, n: *mut N) {
+        // SAFETY: `n` is linked, so it and its neighbours are valid.
+        unsafe {
+            let Links { prev, next } = core::mem::replace((*n).links(), Links::new());
+            if prev.is_null() { self.head = next } else { (*prev).links().next = next }
+            if next.is_null() { self.tail = prev } else { (*next).links().prev = prev }
+        }
+    }
+}
+
+fn wait_key(tid: u32) -> u64 { sched::poll_key(sched::poll_class::SYSVIPC, tid) }
+
+/// Threads to wake once the lock is released.
+struct Wakes { tids: [u32; 32], n: usize }
+impl Wakes {
+    fn new() -> Wakes { Wakes { tids: [0; 32], n: 0 } }
+    fn full(&self) -> bool { self.n == self.tids.len() }
+    /// Not when it is full.
+    fn add(&mut self, tid: u32) { self.tids[self.n] = tid; self.n += 1; }
+    fn send(&mut self) {
+        for &t in &self.tids[..self.n] { sched::wake_poll_key(wait_key(t)); }
+        self.n = 0;
+    }
+}
+
+/// Sleep until `result` is there (0), or say why not: EINTR or, from `deadline` (monotonic) on, EAGAIN. A result may come
+/// in all the same until the caller has taken itself out of the queue.
+fn park(result: &AtomicI32, tid: u32, deadline: u64) -> isize {
+    let tag = sched::PollTag::keyed(&[wait_key(tid)], 0);
+    loop {
+        // Announced first, looked after that: a result between the two wakes.
+        sched::block_on_poll_prepare_tag(deadline, &tag);
+        let why = if result.load(Ordering::Acquire) != PENDING { Some(0) }
+            else if sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending() { Some(EINTR) }
+            else if sched::monotonic_ns() >= deadline { Some(EAGAIN) } else { None };
+        match why {
+            Some(e) => { sched::block_on_poll_cancel(); return e; }
+            None => sched::block_on_poll_commit(),
+        }
+    }
+}
+
 // ── Namespaces that have gone ────────────────────────────────────────────────
 
 /// One bit per IPC namespace id whose namespace has gone and whose tables are still there.
@@ -227,7 +319,7 @@ fn settle(ns: NsId) {
     let old = {
         let _g = REAP.lock();
         if !is_gone(ns) { return; }
-        let old = (ctl::take_ns(ns), shm::take_ns(ns));
+        let old = (ctl::take_ns(ns), shm::take_ns(ns), sem::take_ns(ns));
         GONE[ns as usize / 64].fetch_and(!(1 << (ns % 64)), Ordering::AcqRel);
         old
     };
@@ -255,7 +347,7 @@ pub fn init() {
 
 // ── /proc/sysvipc ────────────────────────────────────────────────────────────
 
-pub const PROC_FILES: &[&str] = &["shm"];
+pub const PROC_FILES: &[&str] = &["shm", "sem"];
 
 /// Writes text without allocating a line at a time.
 struct W<'a>(&'a mut fscore::text::Text);
@@ -271,6 +363,7 @@ pub fn proc_show(name: &str, pid: u32, out: &mut fscore::text::Text) -> Result<(
     let pns = sched::pidns::pidns_of(pid);
     match name {
         "shm" => shm::proc_show(ns, &v, pns, &mut W(out)),
+        "sem" => sem::proc_show(ns, &v, &mut W(out)),
         _ => Err(ENOENT),
     }
 }
