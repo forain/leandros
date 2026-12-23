@@ -6070,8 +6070,6 @@ const EXT_BLOCKING_WAIT_NS: u64 = 250_000_000;
 /// names only one coordinate keeps the other.
 static EXT_CURSOR_POS: AtomicU64 = AtomicU64::new(0);
 
-/// A cookie for this commit's event (nonzero), or None when the table is
-/// full (answered EBUSY).
 /// Test fault knob (lane kmsprecheck): a commit whose user_data is `KMS_KNOB_C_QUEUE` / `KMS_KNOB_C_EVENT`
 /// makes the stub backend's pipe C (xi 2) fail its flip queue / event allocation. Stub backend only.
 const KMS_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
@@ -6080,6 +6078,17 @@ fn kms_knob(px: &crate::gpu_kms::KmsPipe, xi: usize, user_data: u64, knob: u64) 
     xi == 2 && user_data == knob && px.name == "stub"
 }
 
+/// `KMS_KNOB_A_CHECK`: pipe A refuses the commit in its pre-check; `KMS_KNOB_OV_SET`: every overlay
+/// `set` of the commit fails. Only with the stub extra pipes (never registered on real hardware
+/// without `i915.fake` / `i915.extpipe`).
+const KMS_KNOB_A_CHECK: u64 = 0x4B4D_5052_4543_4B03;
+const KMS_KNOB_OV_SET: u64 = 0x4B4D_5052_4543_4B04;
+fn kms_knob_a(nx: usize, user_data: u64, knob: u64) -> bool {
+    nx == 2 && user_data == knob && crate::gpu_kms::pipe_x(2).map_or(false, |p| p.name == "stub")
+}
+
+/// A cookie for this commit's event (nonzero), or None when the table is
+/// full (answered EBUSY).
 fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     // The retry timer `ext_event_complete` may need from IRQ context is
     // created here, in task context (it allocates).
@@ -6976,6 +6985,16 @@ fn commit_fail_trace(what: &str, e: &DriverError, cfg: &crate::gpu_kms::KmsPipeC
         match e { Some((conn, t)) => c.push_str(&alloc::format!(" pipe{}=conn{} {}x{}@{}kHz", i + 2, conn, t.h[0], t.v[0], t.clock_khz)), None => c.push_str(&alloc::format!(" pipe{}=off", i + 2)) }
     }
     let line = alloc::format!("drm: atomic commit: extra-pipe {} failed: {:?};{}\n", what, e, c);
+    unsafe { klog_write_only(line.as_ptr(), line.len()); }
+}
+
+/// Part of an atomic commit the driver refused after another part was applied (see
+/// `std_handle_atomic`): the commit still succeeds. Rate-limited to 32 lines per boot.
+fn commit_late_fail(what: &str, crtc: usize, e: &DriverError) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    let line = alloc::format!("drm: atomic commit: {} of CRTC {} failed after the check: {:?}; the plane keeps its old contents\n", what, crtc + 1, e);
     unsafe { klog_write_only(line.as_ptr(), line.len()); }
 }
 
@@ -9165,8 +9184,9 @@ impl DrmDeviceInterface {
                         if let Some(t) = st.timing.as_ref() {
                             let fit = get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).map(|f| (f.width, f.height, f.pitch));
                             if let Some((fw, fh, fp)) = fit {
-                                let (hd, vd) = (t.h[0] as u32, t.v[0] as u32);
-                                if fw < hd || fh < vd || fp < hd * 4 { return Err(DriverError::InvalidParameter); }
+                                let (hd, vd) = (t.h[0] as u64, t.v[0] as u64);
+                                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0) as u64, primary_x[xi].src_y.unwrap_or(0) as u64);
+                                if (fw as u64) < sx + hd || (fh as u64) < sy + vd || (fp as u64) < (sx + hd) * 4 { return Err(DriverError::InvalidParameter); }
                             }
                         }
                     }
@@ -9191,6 +9211,12 @@ impl DrmDeviceInterface {
             if xs[xi].act != 0 {
                 if let (Some(c), Some(t)) = (xs[xi].conn, xs[xi].timing) { pipe_cfg[xi - 1] = Some((c, t)); }
             }
+        }
+        // What the extra pipes show now, for undoing a modeset that fails half way.
+        let mut old_cfg: crate::gpu_kms::KmsPipeCfg = [None, None];
+        for xi in 1..=nx {
+            if CRTC_ACTIVE[xi].load(Ordering::Relaxed) == 0 { continue; }
+            if let (Some(c), Some(t)) = (xs[xi].old_conn, blob_timing(CRTC_MODE_BLOB[xi].load(Ordering::Relaxed))) { old_cfg[xi - 1] = Some((c, t)); }
         }
         if (changes_modeset || changes_x_any) && !allow_modeset {
             return Err(DriverError::InvalidParameter);
@@ -9270,6 +9296,24 @@ impl DrmDeviceInterface {
             }
         }
 
+        // Every primary-plane flip of the commit, as its driver would judge it: asked for a real
+        // commit too, before anything is applied (Linux drm_atomic_check_only), so neither pipe A
+        // nor an extra pipe can refuse its framebuffer once another pipe's flip is queued.
+        for xi in 1..=nx {
+            if !touch_x[xi] || !xs[xi].fb { continue; }
+            let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+            if let Some(f) = crate::gpu_kms::pipe_x(xi).and_then(|p| p.flip_check) { f(xs[xi].token, sx, sy)?; }
+        }
+        let a_check = |asyn: bool| -> Result<(), DriverError> {
+            let Some(fb) = primary.fb_id.filter(|&f| f != 0 && touch_a) else { return Ok(()) };
+            match ext_fb_token(fb) {
+                0 if touch_any_x && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_none() => Err(DriverError::InvalidParameter),
+                0 => Ok(()),
+                t => crate::gpu_kms::flip().and_then(|f| f.flip_check).map_or(Ok(()), |f| f(t, primary.src_x.unwrap_or(0), primary.src_y.unwrap_or(0), asyn)),
+            }
+        };
+        a_check(false)?;
+
         // TEST_ONLY: everything above is the validation. Never present.
         // smithay issues these constantly; a spurious failure here silently
         // disables the cursor plane rather than producing a visible error.
@@ -9336,6 +9380,10 @@ impl DrmDeviceInterface {
                 }
             }
         }
+        // An asynchronous flip is judged against the buffer on screen, which the flip just waited
+        // for may have changed.
+        if flags & DRM_MODE_PAGE_FLIP_ASYNC != 0 { a_check(true)?; }
+        if kms_knob_a(nx, user_data, KMS_KNOB_A_CHECK) { return Err(DriverError::Errno(EBUSY)); }
         // Its event cookie: allocated before anything is presented, so a
         // flip that latches at once has somewhere to complete to.
         // OUT_FENCE_PTR rides the same cookie (a silent one when no event was
@@ -9358,7 +9406,7 @@ impl DrmDeviceInterface {
         }
         let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
-        // ── Extra pipes: pre-check every flip and allocate every event before ANY state is applied
+        // ── Extra pipes: allocate every event (the flips are checked above) before ANY state is applied
         // (modesets included) or any flip queued, so a failure here leaves the commit unapplied: no
         // earlier pipe's flip is queued and no event is delivered (the guard cancels the cookies).
         let ev_pre: [::core::cell::Cell<u32>; 3] = [::core::cell::Cell::new(0), ::core::cell::Cell::new(0), ::core::cell::Cell::new(0)];
@@ -9372,10 +9420,7 @@ impl DrmDeviceInterface {
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
             let out_x = take_out_fence(xi);
             if xs[xi].fb {
-                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
-                let chk = if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { Err(DriverError::Errno(EBUSY)) }
-                    else { px.flip_check.map_or(Ok(()), |f| f(xs[xi].token, sx, sy)) };
-                if let Err(e) = chk { out_flip_signal(out_x); return Err(e); }
+                if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
             }
             if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
                 if kms_knob(px, xi, user_data, KMS_KNOB_C_EVENT) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
@@ -9390,9 +9435,20 @@ impl DrmDeviceInterface {
         // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
         // with the whole desired state, else each pipe's own modeset/disable).
         // Synchronous, no DRM lock held; the driver disables before it enables.
+        // A hardware failure here is still an error to the caller, with the pipes put back.
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
         if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg).map_err(|e| { commit_fail_trace("apply", &e, &pipe_cfg); e })?; }
+            if let Some(ps) = crate::gpu_kms::pipes() {
+                if let Err(e) = (ps.apply)(&pipe_cfg) {
+                    commit_fail_trace("apply", &e, &pipe_cfg);
+                    // The core still holds the previous state: bring the hardware back to it.
+                    if let Err(e2) = (ps.apply)(&old_cfg) { commit_fail_trace("restore", &e2, &old_cfg); }
+                    if a_timing.is_some() {
+                        if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), blob_timing(cur_mode as u32)) { let _ = (m.modeset)(&t); }
+                    }
+                    return Err(e);
+                }
+            }
             else {
                 // Modesets first, then the pure disables: a failing modeset must not leave the other pipe off.
                 for pass in 0..2 {
@@ -9458,6 +9514,12 @@ impl DrmDeviceInterface {
 
         // ── Extra pipes' flips and events (lane lapdisp C1, multicrtc) ──
         // One event (and OUT_FENCE) per CRTC, each completing on its own vblank.
+        //
+        // From the first modeset or flip on the commit cannot be taken back, so it no longer fails
+        // (Linux: nothing after drm_atomic_helper_swap_state can). What a driver refuses in spite of
+        // the checks (a framebuffer removed by another thread meanwhile, a hardware error) keeps
+        // that plane as it was, is logged, and its event is still delivered.
+        let mut applied = a_timing.is_some() || changes_x_any;
         for xi in 1..=nx {
             if !touch_x[xi] { continue; }
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
@@ -9468,20 +9530,35 @@ impl DrmDeviceInterface {
                     Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
                     _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
                 };
-                if r.is_err() && ev_x != 0 { ext_event_cancel(ev_x); }
-                r?;
-                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
-            } else if ev_x != 0 {
-                (px.event)(ev_x);
+                match r {
+                    Ok(()) => { applied = true; FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
+                    Err(e) if applied => { commit_late_fail("extra pipe flip", xi, &e); if ev_x != 0 { (px.event)(ev_x); } }
+                    Err(e) => { if ev_x != 0 { ext_event_cancel(ev_x); } return Err(e); }
+                }
+            } else {
+                // Owed at the next vblank, once the overlays below are taken.
+                ev_pre[xi].set(ev_x);
             }
         }
         // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing.
         for slot in ov_reqs.iter() {
             let Some((oi, q, crtc_id)) = *slot else { continue };
             let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
-            (o.set)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
+            let ci = ov_crtc_index(oi);
+            let r = if kms_knob_a(nx, user_data, KMS_KNOB_OV_SET) { Err(DriverError::Io) }
+                else { (o.set)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q) };
+            if let Err(e) = r {
+                if !applied { return Err(e); }
+                commit_late_fail("overlay", ci, &e);
+                continue;
+            }
+            applied = true;
             OV_STATE.lock()[oi] = q;
             OV_CRTC[oi].store(crtc_id, Ordering::Relaxed);
+        }
+        for xi in 1..=nx {
+            let ev_x = ev_pre[xi].replace(0);
+            if ev_x != 0 { if let Some(px) = crate::gpu_kms::pipe_x(xi) { (px.event)(ev_x); } }
         }
         if !touch_a { return Ok(0); }
 
@@ -9492,6 +9569,7 @@ impl DrmDeviceInterface {
         // be nested, in either order.
         let mut presented = false;
         let mut ext_presented = false;
+        let mut refused = false;
         if let Some(fb_id) = primary.fb_id {
             if fb_id != 0 {
                 let blob = primary.damage_blob.unwrap_or(0);
@@ -9525,8 +9603,10 @@ impl DrmDeviceInterface {
                         ext_present(fb_id, open_id, src, rects.as_deref())
                     };
                     if let Some(Err(_)) = ext {
-                        // Refused (validation): the cookie was not taken.
-                        if hw_ev != 0 { ext_event_cancel(hw_ev); hw_ev_owned.set(false); }
+                        // Refused: the cookie was not taken. It is cancelled, or completes at the
+                        // next vblank when the rest of the commit is already on its way.
+                        if applied { hw_ev_owned.set(hw_ev != 0); }
+                        else if hw_ev != 0 { ext_event_cancel(hw_ev); hw_ev_owned.set(false); }
                     }
                     ext_presented = ext.is_some();
                     let r = if let Some(r) = ext { r.map(|_| 0usize) } else {
@@ -9559,11 +9639,15 @@ impl DrmDeviceInterface {
                         FLIP_US_TOTAL
                             .fetch_add(crate::snd::monotonic_us().wrapping_sub(t0), Ordering::Relaxed);
                     }
-                    r?;
+                    let shown = r.is_ok();
+                    if let Err(e) = r {
+                        if !applied { return Err(e); }
+                        commit_late_fail("pipe A flip", 0, &e);
+                    }
                     // Counts presents that moved pixels, not atomic commits. It
                     // used to be the same number by construction, which is what
                     // made "smithay flips the primary every frame" unfalsifiable.
-                    FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                    if shown { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
                     if DRM_STATS {
                         let now = crate::snd::monotonic_us();
                         mm::gap2::s("[FLIP] t_us="); mm::gap2::h(now as usize);
@@ -9572,11 +9656,14 @@ impl DrmDeviceInterface {
                         mm::gap2::kv(" n=", FLIPS_SUBMITTED.load(Ordering::Relaxed) as usize);
                         mm::gap2::nl();
                     }
-                    presented = true;
+                    presented = shown;
+                    refused = !shown;
                 }
 
-                LAST_PRIMARY_FB.store(fb_id, Ordering::Relaxed);
-                LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
+                if !refused {
+                    LAST_PRIMARY_FB.store(fb_id, Ordering::Relaxed);
+                    LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
+                }
             }
         }
 

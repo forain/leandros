@@ -143,6 +143,14 @@ fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErro
     r
 }
 
+/// What `f_queue` refuses: a dead token, a source offset outside the framebuffer.
+fn f_flip_check(token: u32, src_x: u32, src_y: u32, _asyn: bool) -> Result<(), DriverError> {
+    let g = FBS.lock();
+    let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+    if src_x >= fb.w || src_y >= fb.h { return Err(DriverError::InvalidParameter); }
+    Ok(())
+}
+
 fn f_event(ev: u32) { if pk() { crate::pi_kms::event(ev) } else { crate::hvs_plane::event(ev) } }
 fn f_busy() -> bool {
     let b = if pk() { crate::pi_kms::busy() } else { crate::hvs_plane::busy() };
@@ -168,9 +176,9 @@ fn pk_frame() -> (u32, u64) { crate::pi_kms::frame() }
 fn pk_vbl(on: bool) -> bool { crate::pi_kms::vblank_enable(on) }
 
 static PIKMS: Sink = Sink { name: "pikms", mode: pk_mode, present: hvs_never_copy, flip: Some(pk_flip) };
-static PIKMS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: Some(pk_frame), wait_frame: None, vblank_enable: Some(pk_vbl), queue_fenced: None };
+static PIKMS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: Some(pk_frame), wait_frame: None, vblank_enable: Some(pk_vbl), queue_fenced: None, flip_check: Some(f_flip_check) };
 
-static HVS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None };
+static HVS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None, flip_check: Some(f_flip_check) };
 
 // ---- pi_kms planes (overlays + cursor) ----------------------------------------------------------
 

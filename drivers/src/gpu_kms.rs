@@ -133,6 +133,10 @@ pub struct KmsFlip {
     /// teardown or the console hand-off cancels it. `None`: the DRM layer
     /// waits the fences in the ioctl.
     pub queue_fenced: Option<fn(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError>>,
+    /// Everything `queue` (`asyn`: `queue_async`) refuses about the framebuffer, without queueing:
+    /// the core asks before it applies any part of a commit, so a multi-CRTC commit pipe A cannot
+    /// take changes nothing (Linux `atomic_check`). `None`: nothing beyond the core's own checks.
+    pub flip_check: Option<fn(token: u32, src_x: u32, src_y: u32, asyn: bool) -> Result<(), DriverError>>,
 }
 
 /// Where a cursor image comes from: a backend framebuffer (`token`), or the
@@ -480,8 +484,9 @@ pub struct KmsPipe {
     /// The console owns the scanout again: turn the pipe off. Lock-free.
     pub console_restore: Option<fn()>,
     /// Pre-check of a flip `queue` would accept: an `Ok` here means `queue` with the same arguments
-    /// cannot fail (the core calls it for every touched pipe before queueing any, so a multi-CRTC
-    /// commit is all-or-nothing). `None`: nothing to check beyond what the core already does.
+    /// cannot fail (the core calls it for every touched pipe before applying anything, TEST_ONLY
+    /// included, so a multi-CRTC commit is all-or-nothing). `None`: nothing to check beyond what
+    /// the core already does.
     pub flip_check: Option<fn(token: u32, src_x: u32, src_y: u32) -> Result<(), DriverError>>,
 }
 

@@ -575,14 +575,15 @@ impl ExtPipes {
 
     /// Allocation of every lit pipe for `widths` (None = off). Err when a
     /// pipe's level-0 watermark does not fit (Linux -EINVAL from skl_build_pipe_wm).
-    fn allocs<H: DispHw + ?Sized>(&self, h: &H, widths: [u32; 3], new: Option<&HdmiReq>) -> Result<[Option<PlaneAlloc>; 3], ExtErr> {
+    /// `new`: the requests of pipes about to change; the others keep their lit timing.
+    fn allocs<H: DispHw + ?Sized>(&self, h: &H, widths: [u32; 3], new: &[HdmiReq]) -> Result<[Option<PlaneAlloc>; 3], ExtErr> {
         let mut out = [None; 3];
         for p in 0..3 {
             if widths[p] == 0 { continue; }
             let Some((plane, cursor)) = skl_ddb_plan(DDB_SIZE, &widths, p, 0) else { return Err(ExtErr::NoDdb) };
             let blocks = plane.1 - plane.0;
             let wm = if p == 0 { h.a_wm(blocks) } else {
-                let t = match new { Some(r) if r.pipe as usize == p => r.t, _ => self.ports[p - 1].as_ref().ok_or(ExtErr::Inval)?.req.t };
+                let t = match new.iter().find(|r| r.pipe as usize == p) { Some(r) => r.t, None => self.ports[p - 1].as_ref().ok_or(ExtErr::Inval)?.req.t };
                 h.plane_wm(t.clock, t.ht, t.hd, blocks)
             };
             if wm.map_or(true, |w| w[0] >> 31 == 0) { return Err(ExtErr::Wm); }
@@ -594,15 +595,15 @@ impl ExtPipes {
     /// Everything `enable_hdmi` would reject, without touching hardware
     /// (backs TEST_ONLY).
     pub fn check_hdmi<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq) -> Result<(u32, Params), ExtErr> {
-        self.check_hdmi_ex(h, r, false)
+        self.check_hdmi_ex(h, r, None)
     }
 
-    /// `replace`: the pipe's own live port is going away first (a mode change:
-    /// drop, then enable), so it is not Busy.
-    fn check_hdmi_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, replace: bool) -> Result<(u32, Params), ExtErr> {
+    /// `all`: the whole state a commit asks for (every pipe that is on afterwards). Pipes it leaves
+    /// out or changes are dropped before anything is enabled, so what is lit now does not count.
+    fn check_hdmi_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, all: Option<&[HdmiReq]>) -> Result<(u32, Params), ExtErr> {
         if self.tripped { return Err(ExtErr::Tripped); }
         if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
-        self.check_free(r, replace)?;
+        self.check_free(r, all)?;
         let mut lim = 300_000u32;
         if r.max_tmds_khz != 0 { lim = lim.min(r.max_tmds_khz); }
         if r.cdclk_khz != 0 { lim = lim.min(r.cdclk_khz); }
@@ -610,16 +611,29 @@ impl ExtPipes {
         if t.clock == 0 || t.clock > lim || t.hd == 0 || t.ht <= t.hd || t.vd == 0 || t.vt <= t.vd || r.pitch < t.hd * 4 { return Err(ExtErr::Inval); }
         let p = wrpll::calculate(t.clock, wrpll::REF_KHZ).ok_or(ExtErr::NoPll)?;
         let id = self.dplls.peek(Self::busy_dplls(h)).ok_or(ExtErr::NoPll)?;
-        self.allocs(h, self.widths(h, Some(r), None), Some(r))?;
+        self.check_ddb(h, r, all)?;
         Ok((id, p))
     }
 
-    /// The pipe and DDI of `r` are free (or, with `replace`, only held by this pipe's own port).
-    fn check_free(&self, r: &HdmiReq, replace: bool) -> Result<(), ExtErr> {
-        let own = r.pipe as usize - 1;
-        if self.ports[own].is_some() && !replace { return Err(ExtErr::Busy); }
-        let other = self.ports.iter().enumerate().any(|(i, p)| p.as_ref().map_or(false, |p| p.req.port == r.port) && !(replace && i == own));
-        if other { return Err(ExtErr::Busy); }
+    /// The pipe and DDI of `r` are free, or (with `all`) no other pipe of the commit wants the DDI.
+    fn check_free(&self, r: &HdmiReq, all: Option<&[HdmiReq]>) -> Result<(), ExtErr> {
+        let taken = match all {
+            Some(a) => a.iter().any(|q| q.pipe != r.pipe && q.port == r.port),
+            None => self.ports[r.pipe as usize - 1].is_some() || self.ports.iter().flatten().any(|p| p.req.port == r.port),
+        };
+        if taken { Err(ExtErr::Busy) } else { Ok(()) }
+    }
+
+    /// The DDB split and level-0 watermarks of every pipe once `r` (or the whole of `all`) is on.
+    fn check_ddb<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, all: Option<&[HdmiReq]>) -> Result<(), ExtErr> {
+        match all {
+            Some(a) => {
+                let mut w = [h.a_width(), 0, 0];
+                for q in a { w[q.pipe as usize] = q.t.hd; }
+                self.allocs(h, w, a)?;
+            }
+            None => { self.allocs(h, self.widths(h, Some(r), None), core::slice::from_ref(r))?; }
+        }
         Ok(())
     }
 
@@ -629,13 +643,14 @@ impl ExtPipes {
         (1..=2).contains(&r.pipe) && self.ports[r.pipe as usize - 1].as_ref().map_or(false, |p| p.req.port == r.port && p.req.t == r.t)
     }
 
-    /// TEST_ONLY for a whole commit: every entry (HDMI, or DP with its config)
-    /// that is not already lit as asked must be enableable once its pipe's
-    /// current port (if any) has been dropped.
+    /// TEST_ONLY for a whole commit: `reqs` holds every extra pipe that is on afterwards (HDMI, or
+    /// DP with its config). Each one not already lit as asked must be enableable beside the others,
+    /// after the pipes the commit changes or leaves out have been dropped, as the apply does it.
     pub fn check_cfg<H: DispHw + ?Sized>(&self, h: &H, reqs: &[(HdmiReq, Option<dp::DpCfg>)]) -> Result<(), ExtErr> {
+        let all: Vec<HdmiReq> = reqs.iter().map(|q| q.0).collect();
         for (r, d) in reqs {
             if self.lit_as_asked(r) { continue; }
-            match d { Some(c) => self.check_dp_ex(h, r, c, true).map(|_| ())?, None => self.check_hdmi_ex(h, r, true).map(|_| ())? }
+            match d { Some(c) => self.check_dp_ex(h, r, c, Some(&all)).map(|_| ())?, None => self.check_hdmi_ex(h, r, Some(&all)).map(|_| ())? }
         }
         Ok(())
     }
@@ -696,13 +711,13 @@ impl ExtPipes {
     /// Everything `enable_dp` would reject, without touching hardware: the
     /// DPLL (any of 1..3), the link configuration and the DDB plan.
     pub fn check_dp<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg) -> Result<(u32, dp_train::Link), ExtErr> {
-        self.check_dp_ex(h, r, cfg, false)
+        self.check_dp_ex(h, r, cfg, None)
     }
 
-    fn check_dp_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg, replace: bool) -> Result<(u32, dp_train::Link), ExtErr> {
+    fn check_dp_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg, all: Option<&[HdmiReq]>) -> Result<(u32, dp_train::Link), ExtErr> {
         if self.tripped { return Err(ExtErr::Tripped); }
         if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
-        self.check_free(r, replace)?;
+        self.check_free(r, all)?;
         let t = &r.t;
         if t.clock == 0 || t.hd == 0 || t.ht <= t.hd || t.vd == 0 || t.vt <= t.vd || r.pitch < t.hd * 4 { return Err(ExtErr::Inval); }
         if r.cdclk_khz != 0 && t.clock > r.cdclk_khz {
@@ -714,7 +729,7 @@ impl ExtPipes {
             return Err(ExtErr::Inval);
         };
         let id = self.dplls.peek(Self::busy_dplls(h)).ok_or(ExtErr::NoPll)?;
-        self.allocs(h, self.widths(h, Some(r), None), Some(r))?;
+        self.check_ddb(h, r, all)?;
         Ok((id, link))
     }
 
@@ -729,7 +744,7 @@ impl ExtPipes {
         let idx = r.pipe as usize - 1;
         let first = self.ports.iter().all(|p| p.is_none());
         let widths = self.widths(h, Some(&r), None);
-        let allocs = self.allocs(h, widths, Some(&r))?;
+        let allocs = self.allocs(h, widths, core::slice::from_ref(&r))?;
         let alloc = allocs[r.pipe as usize].ok_or(ExtErr::Inval)?;
         self.dplls.owner[id as usize - 1] = Some(idx as u8);
         let mut port = mk(alloc);
@@ -776,7 +791,7 @@ impl ExtPipes {
     /// Grow the remaining pipes back to their share (after a disable).
     fn regrow<H: DispHw + ?Sized>(&mut self, h: &H) -> Result<(), ExtErr> {
         let widths = self.widths(h, None, None);
-        let allocs = self.allocs(h, widths, None)?;
+        let allocs = self.allocs(h, widths, &[])?;
         self.transition(h, &allocs, None)
     }
 

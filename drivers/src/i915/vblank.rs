@@ -289,6 +289,13 @@ fn queue_fenced(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Res
     queue_full(token, src_x, src_y, ev, false, ids)
 }
 
+/// `KmsFlip::flip_check`: what `queue_full` refuses about the framebuffer.
+fn flip_check(token: u32, src_x: u32, src_y: u32, asyn: bool) -> Result<(), DriverError> {
+    let mut r = kms::prepare(token, src_x, src_y)?;
+    if asyn { kms::make_async(&mut r)?; }
+    Ok(())
+}
+
 fn fences_done(ids: &[u64]) -> bool {
     ids.is_empty() || crate::kenv::drm::wait_fences(ids, 0).is_ok()
 }
@@ -416,7 +423,7 @@ fn wait_frame(target: u32, timeout_ns: u64) -> Option<(u32, u64)> {
     }
 }
 
-static FLIP: KmsFlip = KmsFlip { queue, event, busy, wait_idle, queue_async: Some(queue_async), frame: Some(frame), wait_frame: Some(wait_frame), vblank_enable: Some(vblank_enable), queue_fenced: Some(queue_fenced) };
+static FLIP: KmsFlip = KmsFlip { queue, event, busy, wait_idle, queue_async: Some(queue_async), frame: Some(frame), wait_frame: Some(wait_frame), vblank_enable: Some(vblank_enable), queue_fenced: Some(queue_fenced), flip_check: Some(flip_check) };
 
 // ── console / framebuffer lifetime ──────────────────────────────────────────
 

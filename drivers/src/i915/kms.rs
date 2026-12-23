@@ -787,17 +787,22 @@ pub(super) fn prepare(token: u32, src_x: u32, src_y: u32) -> Result<FlipRegs, Dr
 }
 
 /// A client framebuffer scanned out by an external pipe: (PLANE_SURF GGTT address,
-/// pitch, width, height). Flushes the dirty rows for the display engine.
-pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32, hw::Tiling, u32)> {
+/// pitch, width, height, tiling, PLANE_AUX_DIST).
+pub(super) fn ext_fb_regs(token: u32) -> Option<(u32, u32, u32, u32, hw::Tiling, u32)> {
     let slot = token.wrapping_sub(1) as usize;
     let fb = FBS.lock().get(slot).copied().flatten()?;
+    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height, fb.tiling,
+        if fb.tiling == hw::Tiling::YCcs { hw::plane_aux_dist(fb.offset, fb.aux_off, fb.aux_pitch)? } else { 0 }))
+}
+
+/// Flush the dirty rows of a framebuffer an external pipe is about to scan out.
+pub(super) fn ext_flip_flush(token: u32) {
+    let Some(fb) = FBS.lock().get(token.wrapping_sub(1) as usize).copied().flatten() else { return };
     if uapi::kms_bo_needs_clflush(fb.obj) {
         uapi::kms_bo_take_dirty(fb.obj);
         flush_for_display(fb.phys + fb.offset as u64, hw::fb_bytes(fb.pitch, fb.height, fb.tiling));
         if fb.tiling == hw::Tiling::YCcs { flush_for_display(fb.phys + fb.aux_off as u64, hw::ccs_aux_bytes(fb.aux_pitch, fb.height)); }
     }
-    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height, fb.tiling,
-        if fb.tiling == hw::Tiling::YCcs { hw::plane_aux_dist(fb.offset, fb.aux_off, fb.aux_pitch)? } else { 0 }))
 }
 
 /// PLANE_CTL async-flip bit (skl..kbl, bit 9).

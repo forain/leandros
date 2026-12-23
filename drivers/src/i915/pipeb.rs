@@ -645,7 +645,6 @@ pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(),
     let mut reqs = alloc::vec::Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
-        if st.cur[pipe] == Some((*conn, t.clock_khz, t.h[0], t.v[0])) { continue; } // already lit as asked
         let Some(rd) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         reqs.push(rd);
     }
@@ -713,27 +712,36 @@ fn black_surf(size: u64) -> Option<u32> {
     Some(*gaddr as u32)
 }
 
+/// The scanout registers of framebuffer `token` on real pipe `pipe`: what a flip needs, resolved
+/// without touching the hardware (the pre-check of a commit asks it too).
+pub(super) struct ExtFlip { surf: u32, stride: u32, offset: u32, w: u32, h: u32, pitch: u32, tiling: super::hw::Tiling, aux: u32 }
+
+/// `token` is the backend framebuffer token (1-based slot), not an address. A framebuffer the plane
+/// cannot show is EINVAL, as Linux's skl_plane_check: no such framebuffer (a dumb buffer has no GGTT
+/// slot), a stride the register cannot hold, render decompression on pipe C or panned.
+pub(super) fn real_flip_regs(pipe: u32, token: u32, sx: u32, sy: u32) -> Result<ExtFlip, crate::DriverError> {
+    use super::hw;
+    let (surf, pitch, w, h, tiling, aux) = super::kms::ext_fb_regs(token).ok_or(crate::DriverError::InvalidParameter)?;
+    if tiling == hw::Tiling::YCcs && (!hw::skl_plane_has_ccs(pipe, 0) || sx != 0 || sy != 0) { return Err(crate::DriverError::InvalidParameter); }
+    if sx >= w || sy >= h { return Err(crate::DriverError::InvalidParameter); }
+    let stride = hw::plane_stride_reg(pitch, tiling).ok_or(crate::DriverError::InvalidParameter)?;
+    Ok(ExtFlip { surf, stride, offset: hw::plane_offset_reg(sx, sy), w: w - sx, h: h - sy, pitch, tiling, aux })
+}
+
 /// A client flip on real pipe `pipe` (1 = B, 2 = C): point plane 1 at the new surface.
-pub(super) fn real_flip(pipe: u32, token: u32) {
+/// Stride, size and offset first, PLANE_SURF last, which arms the others.
+pub(super) fn real_flip(pipe: u32, token: u32, sx: u32, sy: u32) -> Result<(), crate::DriverError> {
     let m = super::kms::mmio();
-    if m.va == 0 { return; }
-    // `token` is the backend framebuffer token (1-based slot), not an address: program the
-    // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
-    // then PLANE_SURF last, which arms the others.
-    let Some((surf, pitch, fw, fh, t, aux)) = super::kms::ext_flip_prep(token) else { return };
-    // Render decompression only on pipes A and B (skl_plane_has_ccs: not pipe C).
-    if t == super::hw::Tiling::YCcs && !super::hw::skl_plane_has_ccs(pipe, 0) {
-        ilog!("drm: extpipe: pipe {} fb {}: Y_TILED_CCS not supported on this pipe; flip dropped", pipe + 1, token);
-        return;
-    }
-    let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
+    if m.va == 0 { return Err(crate::DriverError::NotFound); }
+    let ExtFlip { surf, stride, offset, w: fw, h: fh, pitch, tiling: t, aux } = real_flip_regs(pipe, token, sx, sy)?;
+    super::kms::ext_flip_flush(token);
     let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
     let (w, h) = (fw.min(mw), fh.min(mh));
     if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
     let base = 0x70000 + 0x1000 * pipe;
     m.w(base + 0x188, stride);
     m.w(base + 0x190, (h - 1) << 16 | (w - 1));
-    m.w(base + 0x1A4, 0);
+    m.w(base + 0x1A4, offset);
     m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), aux);
     m.w(base + (super::hw::PLANE_AUX_OFFSET_1_A - 0x70000), 0);
     m.w(base + 0x180, (m.r(base + 0x180) & !super::hw::PLANE_CTL_TILING_MASK) | super::hw::plane_ctl_tiling_bits(t));
@@ -743,6 +751,7 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: pipe {} real_flip CCS post-SURF", pipe + 1)); }
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
     super::kms::crc_log_ext(pipe, token, t, fw, fh, pitch);
+    Ok(())
 }
 
 /// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the
@@ -768,6 +777,7 @@ pub(super) fn real_fb_destroy(token: u32) {
         // The black buffer has no aux surface: render decompression off first.
         m.w(base + 0x180, m.r(base + 0x180) & !super::hw::PLANE_CTL_RENDER_DECOMP);
         m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), 0);
+        m.w(base + 0x1A4, 0);
         m.w(base + 0x19C, surf);
         crate::kenv::sched::kthread::msleep(40);
         ilog!("drm: extpipe: pipe {} fb {} destroyed while on screen: plane back to the black buffer", ['B', 'C'][i], token);
