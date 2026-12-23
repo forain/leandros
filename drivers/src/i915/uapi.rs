@@ -946,9 +946,18 @@ fn with_bo<R>(open_id: u32, handle: u32, f: impl FnOnce(&mut Bo) -> Result<R, i3
 /// A reference on an object for a system call that uses its pages after it let
 /// go of `STATE`. A group kill reaps a waiting thread without running `Drop`,
 /// so the thread also counts as one that must finish: the kill waits for it.
-struct BoHold { obj: u32 }
+pub(super) struct BoHold { obj: u32 }
 
 impl BoHold {
+    /// Keep the live object `obj` (object ids are never reused).
+    pub(super) fn of_obj(obj: u32) -> Option<BoHold> {
+        crate::kenv::sched::ksync::must_finish_begin();
+        let held = STATE.lock().bos.get_mut(&obj).filter(|b| !b.dead).map(|b| b.holds += 1).is_some();
+        if held { return Some(BoHold { obj }); }
+        crate::kenv::sched::ksync::must_finish_end();
+        None
+    }
+
     /// Look `handle` up, let `f` read the object, and keep a reference if it answers `Ok`.
     fn get<R>(open_id: u32, handle: u32, f: impl FnOnce(&mut Bo) -> Result<R, i32>) -> Result<(BoHold, R), i32> {
         crate::kenv::sched::ksync::must_finish_begin();
