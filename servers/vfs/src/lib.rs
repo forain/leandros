@@ -6785,6 +6785,9 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
 
 /// A mount whose backing root is `prefix` went away (umount, superblock death).
 pub fn inotify_unmounted(prefix: &[u8]) { inotify::unmounted(prefix); }
+/// A volume that stays mounted elsewhere left the mount point `old`: its watches and open-file notes follow it to `new`
+/// (Linux sends IN_UNMOUNT when the superblock goes, not when one of its mounts does).
+pub fn inotify_mount_moved(old: &[u8], new: &[u8]) { inotify::renamed(old, new); }
 
 fn dispatch(msg: &Message, caller_pid: u32) -> Message {
     if inotify::armed() { return inotify_hooks(msg, caller_pid, None); }
@@ -8187,7 +8190,9 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(r.fstype.as_bytes());
         // Alias mounts are always nosuid (see alias.rs).
         w.extend_from_slice(b" ");
-        write_alias_opts(w, fl);
+        // A read-only volume makes every mount of it `ro` here (Linux `__mnt_is_readonly`).
+        let sb_ro = alias_f2fs_sb(r).map_or(false, |(_, ro)| ro);
+        write_alias_opts(w, if sb_ro { fl | mnt::MNT_RDONLY } else { fl });
         w.extend_from_slice(b" 0 0\n");
     });
     // The built-in mqueue tree (served at /dev/mqueue like /dev/pts) is a mount
@@ -8220,6 +8225,13 @@ fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias:
         }
     });
     if !ok { w.set_oom(); }
+}
+
+/// The instance an ns-0 f2fs mount at `r` shows: its `st_dev` and whether it is read-only.
+fn alias_f2fs_sb(r: &alias::Row) -> Option<(u64, bool)> {
+    if r.fstype != "f2fs" { return None; }
+    let src = alias::f2fs_source_at(&r.mountpoint)?;
+    MOUNTS.lock().iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).map(|e| (e.dev, e.rdonly))
 }
 
 /// Per-mount options of an ns-0 alias/bind mount: `ro`/`rw`, `nosuid`, then
@@ -8317,10 +8329,11 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(b" ");
         text_u32(w, root_id);
         w.extend_from_slice(b" ");
-        // A tmpfs instance shows its superblock's device number (as Linux
+        // A tmpfs instance or a further mount of an f2fs volume shows its superblock's device number (as Linux
         // does); other aliases keep the synthetic `0:<mount id>`.
-        match r.sb.and_then(mnt::sb_dev) {
-            Some(d) => { let (ma, mi) = dev_major_minor(d as u64); text_u32(w, ma); w.extend_from_slice(b":"); text_u32(w, mi); }
+        let f2 = alias_f2fs_sb(r);
+        match r.sb.and_then(mnt::sb_dev).map(|d| d as u64).or(f2.map(|f| f.0)) {
+            Some(d) => { let (ma, mi) = dev_major_minor(d); text_u32(w, ma); w.extend_from_slice(b":"); text_u32(w, mi); }
             None => { w.extend_from_slice(b"0:"); text_u32(w, mount_id); }
         }
         w.extend_from_slice(b" / ");
@@ -8333,7 +8346,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(r.fstype.as_bytes());
         w.extend_from_slice(b" ");
         w.extend_from_slice(&r.device);
-        w.extend_from_slice(b" rw\n");
+        w.extend_from_slice(if f2.map_or(false, |f| f.1) { b" ro\n" } else { b" rw\n" });
         mount_id += 1;
     });
     // cgroup2, once mounted (the initial-namespace line only).

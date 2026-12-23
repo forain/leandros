@@ -1563,6 +1563,31 @@ pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<Vec<u8>> {
     ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| a.source.clone())
 }
 
+/// Open file descriptions opened through the alias with generation `gen`.
+fn open_refs(gen: u32) -> usize { MREFS.lock().iter().find(|d| d.0 == gen).map_or(0, |d| d.1 as usize) }
+
+/// Open file descriptions opened through the alias mounted exactly at `mountpoint`.
+pub fn opened_at(mountpoint: &[u8]) -> usize {
+    let gen = ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint).map(|a| a.gen);
+    gen.map_or(0, open_refs)
+}
+
+/// Open file descriptions opened through any further mount of the f2fs instance at `source`.
+pub fn opened_through_f2fs_mounts_of(source: &[u8]) -> usize {
+    let gens: Vec<u32> = ALIASES.lock().iter().filter(|a| a.fstype == "f2fs" && a.source == source).map(|a| a.gen).collect();
+    gens.into_iter().map(open_refs).sum()
+}
+
+/// The f2fs instance at `source` went read-only or read-write: its further mounts say the same.
+pub fn set_f2fs_rdonly(source: &[u8], ro: bool) {
+    let mut hit = false;
+    for a in ALIASES.lock().iter_mut().filter(|a| a.fstype == "f2fs" && a.source == source) {
+        a.flags = if ro { a.flags | super::MNT_RDONLY } else { a.flags & !super::MNT_RDONLY };
+        hit = true;
+    }
+    if hit { fscore::vfast::bump(); recount(); }
+}
+
 /// Does some alias mount point (any kind) lie below `prefix`? (Mounts nested inside a volume.)
 pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
     ALIASES.lock().iter().any(|a| a.mountpoint != prefix && under(&a.mountpoint, prefix))
@@ -1571,10 +1596,10 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
 
 /// The instance served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
 /// keeps it alive): the alias at `mp` becomes the instance's place, `new` = the backing path of the directory `mp` stands on.
-/// `f(new)` moves the mount registration; it runs with the alias table locked, so no path translates between the
+/// `f(new, flags, suid)` moves the mount registration (`flags`/`suid`: the alias's own); it runs with the alias table locked, so no path translates between the
 /// move and the retargeting of every other alias that showed `old`. False (nothing changed) when no such alias is left
 /// (it was unmounted meanwhile), `new` would lie inside the volume itself, or `f` refuses.
-pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
+pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, bool) -> bool) -> bool {
     let mut t = ALIASES.lock();
     let Some(idx) = t.iter().position(|a| a.fstype == "f2fs" && a.mountpoint == mp && a.source == old) else { return false };
     // The directory the alias covers: `mp` translated through every OTHER alias.
@@ -1587,7 +1612,7 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
         }
     }
     // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
-    if under(&cur, old) || under(old, &cur) || !f(&cur) { return false; }
+    if under(&cur, old) || under(old, &cur) || !f(&cur, t[idx].flags, t[idx].suid) { return false; }
     let gone = t.remove(idx);
     detach(gone.gen, gone.flags);
     for a in t.iter_mut() { if under(&a.source, old) { a.source = rebase(&a.source, old, &cur); } }

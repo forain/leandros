@@ -2197,6 +2197,13 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
+/// Shared mappings of the files `caps` (sorted) in any process that are or can become writable
+/// ([`mm::vmm::AddressSpace::shared_may_write`]). Same locking rules as [`zap_backing_all`].
+pub fn shared_may_write_all(caps: &[usize]) -> usize {
+    if caps.is_empty() { return 0; }
+    aswalk::for_each(aswalk::Kind::Protect, |a| a.shared_may_write(caps))
+}
+
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
