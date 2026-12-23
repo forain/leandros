@@ -96,10 +96,15 @@ impl<const HB: usize, const NCH: usize, const KEEP: usize> Slots<HB, NCH, KEEP> 
             if s.sb.load(Acquire) != sb { continue; }
             let port = s.port.load(Relaxed);
             fence(Acquire);
-            // Superblock ids are never given twice: still the same one, so the port is its port.
+            // An id is given again only when no slot names it: still the same one, so the port is its port.
             if s.sb.load(Relaxed) == sb { return port; }
         }
         0
+    }
+
+    /// Every superblock a slot names.
+    pub fn each_sb(&self, mut f: impl FnMut(u32)) {
+        for i in 1..=self.len.load(Acquire) as u32 { f(self.slot(i).sb.load(Acquire)); }
     }
 
     /// Slots in use or dead.

@@ -42,6 +42,8 @@ fn find(port: u32) -> Option<(SbId, &'static dyn FastFs)> {
 pub fn sb_of(port: u32) -> Option<SbId> { find(port).map(|x| x.0) }
 /// Superblock id `port` was last bound to, alive or not (`None` also for a mount that is gone for long).
 pub fn sb_bound(port: u32) -> Option<SbId> { SLOTS.get(port).map(|h| SbId(h.sb)) }
+/// Every superblock id some slot knows, of mounts and of those that went away last.
+pub fn each_sb(f: impl FnMut(u32)) { SLOTS.each_sb(f) }
 /// True when `port`'s filesystem has a backend attached.
 pub fn attached(port: u32) -> bool { find(port).is_some() }
 

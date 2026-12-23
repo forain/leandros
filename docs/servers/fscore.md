@@ -36,7 +36,7 @@ Design records with the measurements behind each row are under [`docs/design/`](
 
 `fscore::filemap` is the shared page cache: filesystems implement `AddressSpaceOps` and get `read`, `write`, `mmap` faults, writeback, `fsync`/`msync` errseq reporting and `SEEK_DATA`/`SEEK_HOLE`. A filesystem that sets `FsFeatures::PCREAD` implements no `read_user`; the generic page-cache read serves it (xfs, overlay, FUSE). Writable `MAP_SHARED` mappings of a page-cache file are real shared mappings (a mapping that cannot be shared fails instead of degrading to a private copy), including FUSE. `O_DIRECT` follows Linux's alignment rule on every path. Range operations (`fallocate`, `copy_file_range`, `FICLONE`, `FIEMAP`, `chattr +i/+a`) are implemented once, with per-filesystem hooks.
 
-A page-cache key is 24 bits of superblock id over 40 bits of inode number (`fast::key_of`). Ids are not used again, so after about 16.7 million mounts since boot the files of further mounts have no key: they are read without the cache, writes through the page cache are `EIO` and they cannot be mapped. Older mounts are not affected; a reboot starts from the beginning.
+A page-cache key is 24 bits of superblock id over 40 bits of inode number (`fast::key_of`). Ids are used again after about 16.7 million mounts: a new mount never gets the id of a mount that is still there (also a lazily unmounted one), of one of the last 1024 that went away, or of a file that is still cached or mapped. The registry looks for that once in 4096 mounts (`fscore::sbid`), opening a file costs nothing for it.
 
 ### Mount API
 

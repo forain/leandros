@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use spin::{Mutex, MutexGuard};
 
 use crate::traits::Fs;
+use crate::sbid::{self, Ids};
 use crate::types::{FsInfo, SbId};
 
 /// Placeholder for the per-mount dentry cache (lane 5).
@@ -139,7 +140,7 @@ impl Snapshot {
 }
 
 struct Writer {
-    next_sb: u32,
+    ids: Ids,
     next_mnt: u32,
     /// Bit n = anonymous minor n in use.
     anon: Vec<u64>,
@@ -177,7 +178,7 @@ impl Registry {
             epoch: AtomicUsize::new(0),
             readers: [const { [const { Cnt(AtomicUsize::new(0)) }; RD_CPUS] }; 2],
             retired: Mutex::new(Vec::new()),
-            w: Mutex::new(Writer { next_sb: 1, next_mnt: MNT_ID_FIRST, anon: Vec::new() }),
+            w: Mutex::new(Writer { ids: Ids::new(), next_mnt: MNT_ID_FIRST, anon: Vec::new() }),
         }
     }
 
@@ -259,14 +260,42 @@ impl Registry {
     }
     /// [`Registry::begin`] with the memory from `room`; `None` when that has none.
     fn begin_with(&self, extra: usize, room: impl Fn(usize) -> Option<Box<Snapshot>>) -> Option<(MutexGuard<'_, Writer>, &Snapshot, Box<Snapshot>)> {
+        let mut full = 0;
         loop {
             let n = self.len() + extra;
             let new = room(n)?;
-            let w = self.w.lock();
+            let mut w = self.w.lock();
+            // A new mount needs a superblock id: once in 4096 mounts look which ones of the next 4096 are free.
+            if extra != 0 && !w.ids.ready() && full < sbid::WINS {
+                let mut used = w.ids.next();
+                drop(w);
+                self.mark_used(&mut used);
+                w = self.w.lock();
+                w.ids.refill(&used);
+                if !w.ids.ready() { full += 1; continue; }
+            }
             let p = self.cur.load(SeqCst);
             // SAFETY: only a writer frees a snapshot, and writers are serialized by `w`, which the caller holds as long as the reference.
             let cur = if p.is_null() { &EMPTY } else { unsafe { &*p } };
             if cur.len() + extra <= n { return Some((w, cur, new)); }
+        }
+    }
+
+    /// Everything that may still know a page-cache key with one of the ids `u` is about. A mapping that outlived its mount has its
+    /// entry in the page cache.
+    #[cold]
+    #[inline(never)]
+    fn mark_used(&self, u: &mut sbid::Used) {
+        self.read(|s| for m in s.iter() { u.mark(m.id.0); });
+        crate::fast::each_sb(|sb| u.mark(sb));
+        #[cfg(feature = "kstore")]
+        {
+            let mut id = u.first().max(1);
+            while let Some(sb) = crate::fast::key_of(SbId(id), 0).and_then(mm::pagecache::next_key).map(|k| (k >> 40) as u32 - 1) {
+                if sb > u.last() { break; }
+                u.mark(sb);
+                id = sb + 1;
+            }
         }
     }
 
@@ -292,10 +321,10 @@ impl Registry {
     fn number(w: &mut Writer, m: &mut Arc<Mount>, dev: Option<u64>) -> Route {
         let (dev, anon) = match dev { Some(d) => (d, false), None => (Self::anon_alloc(w), true) };
         let (maj, min) = dev_major_minor(dev);
+        let id = w.ids.take().unwrap_or(sbid::NONE);
         if let Some(m) = Arc::get_mut(m) { // always: nobody else has it yet
-            (m.id, m.mnt_id, m.dev, m.fsid, m.anon) = (SbId(w.next_sb), w.next_mnt, dev, [maj, min], anon);
+            (m.id, m.mnt_id, m.dev, m.fsid, m.anon) = (SbId(id), w.next_mnt, dev, [maj, min], anon);
         }
-        w.next_sb += 1;
         w.next_mnt += 1;
         m.route()
     }
@@ -442,6 +471,24 @@ mod tests {
         assert_eq!(r.by_port(11).unwrap().id, mnt.id);
         assert_eq!(r.by_dev(mnt.dev).unwrap().port, 11);
         assert_eq!(mnt.fsid, [254, 2]);
+    }
+
+    /// Superblock ids start again after the last one that has a page-cache key, without the ids of mounts that are still there.
+    #[test]
+    fn superblock_ids_go_round() {
+        let r = Registry::new();
+        let id = |p: &[u8]| r.add(p, 5, "tmpfs", None, 0).id.0;
+        assert_eq!((id(b"/a"), id(b"/b"), id(b"/c")), (1, 2, 3));
+        assert!(r.remove(b"/b", 5));
+        r.w.lock().ids = Ids::near_the_end();
+        let mut last = sbid::LAST - sbid::WIN + 1;
+        for _ in 0..sbid::WIN - 1 {
+            let n = id(b"/x");
+            assert_eq!(n, last + 1);
+            assert!(crate::fast::key_of(SbId(n), 1).is_some() && r.remove(b"/x", 5));
+            last = n;
+        }
+        assert_eq!((id(b"/d"), id(b"/e")), (2, 4));
     }
 
     /// The order after every kind of change is the one a stable sort by falling prefix length gives.
