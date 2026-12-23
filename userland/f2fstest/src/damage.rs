@@ -3,7 +3,7 @@
 //! full of their first letter. The requests that meet damage fail, and the volume goes on.
 
 use leandros_libc::*;
-use leandros_libc::syscall::{syscall2, syscall4};
+use leandros_libc::syscall::{syscall1, syscall2, syscall4};
 use crate::churn::{out, out_dec, errno, path};
 
 #[cfg(target_arch = "aarch64")] const NR_TRUNCATE: usize = 45;
@@ -12,6 +12,8 @@ use crate::churn::{out, out_dec, errno, path};
 #[cfg(not(target_arch = "aarch64"))] const NR_PREAD: usize = 17;
 #[cfg(target_arch = "aarch64")] const NR_PWRITE: usize = 68;
 #[cfg(not(target_arch = "aarch64"))] const NR_PWRITE: usize = 18;
+#[cfg(target_arch = "aarch64")] const NR_FSYNC: usize = 82;
+#[cfg(not(target_arch = "aarch64"))] const NR_FSYNC: usize = 74;
 const EIO: i64 = 5;
 const EUCLEAN: i64 = 117;
 const EOPNOTSUPP: i64 = 95;
@@ -19,7 +21,8 @@ const LEN: usize = 3 * 4096;
 
 static mut BUF: [u8; 16384] = [0; 16384];
 
-/// The raw system call: -errno for an error.
+/// The raw system calls: -errno for an error.
+unsafe fn fsync(fd: i32) -> i64 { syscall1(NR_FSYNC, fd as usize) as i64 }
 unsafe fn trunc(p: *const u8, len: usize) -> i64 { syscall2(NR_TRUNCATE, p as usize, len) as i64 }
 unsafe fn io(nr: usize, fd: i32, n: usize, at: usize) -> i64 { syscall4(nr, fd as usize, core::ptr::addr_of_mut!(BUF) as usize, n, at) as i64 }
 fn damaged(r: i64) -> bool { r == -EIO || r == -EUCLEAN }
@@ -45,7 +48,7 @@ pub unsafe fn damage(dir: &[u8]) -> i32 {
         check(b"its block cannot be read", damaged(r), r);
         core::ptr::write_bytes(buf, b'w', 100);
         let r = io(NR_PWRITE, fd, 100, 4096 + 50);
-        let r = if r < 0 { r } else if fsync(fd) != 0 { -(errno() as i64) } else { r };
+        let r = if r < 0 { r } else { let s = fsync(fd); if s < 0 { s } else { r } };
         check(b"nor written", damaged(r), r);
         close(fd);
     }
@@ -81,7 +84,7 @@ pub unsafe fn damage(dir: &[u8]) -> i32 {
     let fd = open(p.as_ptr(), O_RDWR | O_CREAT, 0o644);
     core::ptr::write_bytes(buf, b'n', 5000);
     let r = io(NR_PWRITE, fd, 5000, 0);
-    let s = if fd >= 0 { fsync(fd) as i64 } else { -1 };
+    let s = if fd >= 0 { fsync(fd) } else { -1 };
     check(b"the volume can still be written", r == 5000 && s == 0, r.min(s));
     close(fd);
     out(if fails == 0 { b"DAMAGE all PASS\n" } else { b"DAMAGE all FAIL\n" });
