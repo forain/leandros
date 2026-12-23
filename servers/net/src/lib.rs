@@ -11,6 +11,7 @@ mod procnet;
 pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;
+mod addrcheck;
 mod nlsock;
 mod nfnl;
 mod iface;
@@ -3969,7 +3970,7 @@ fn apply_lease(nif: drivers::netdev::Netif, addr: smoltcp::wire::Ipv4Cidr,
         if let Some(ref mut s) = *stack {
             ip6::replace_v4(&mut s.interface, Some(IpCidr::new(IpAddress::Ipv4(addr.address()), addr.prefix_len())));
             if let Some(gateway) = router {
-                s.interface.routes_mut().add_default_ipv4_route(gateway).unwrap();
+                let _ = s.interface.routes_mut().add_default_ipv4_route(gateway);
             }
         }
     }
@@ -4345,7 +4346,7 @@ pub fn net_daemon() -> ! {
                             // (Wi-Fi learns its own from the firmware).
                             if let Some(mac) = nif.mac() {
                                 let hw = HardwareAddress::Ethernet(EthernetAddress(mac));
-                                if s.interface.hardware_addr() != hw { s.interface.set_hardware_addr(hw); }
+                                if s.interface.hardware_addr() != hw { let _ = s.interface.set_hardware_addr(hw); }
                             }
                             dhcp_socket.reset();
                             iface::note_dhcp_restart(nif.id);

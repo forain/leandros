@@ -222,7 +222,10 @@ impl Cache {
     }
 
     pub(crate) fn lookup(&self, protocol_addr: &IpAddress, timestamp: Instant) -> Answer {
-        assert!(protocol_addr.is_unicast());
+        // LEANDROS: no such neighbor can exist, so nothing is asked for either.
+        if !protocol_addr.is_unicast() {
+            return Answer::RateLimited;
+        }
 
         if let Some(&Neighbor {
             expires_at,

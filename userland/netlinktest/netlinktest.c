@@ -403,6 +403,50 @@ static int nl_newlink_kind(int s, const char *name, const char *kind, const char
     nl_attr(&m, IFLA_LINKINFO, li, lo);
     return nl_do(s, &m);
 }
+/* An interface takes only addresses it can have, and a refused request changes nothing. */
+static int sioc_addr(int u, unsigned long cmd, const char *ifn, const char *ip) {
+    struct ifreq ifr; memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, ifn);
+    struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+    sin->sin_family = AF_INET; inet_pton(AF_INET, ip, &sin->sin_addr);
+    return ioctl(u, cmd, &ifr) == 0 ? 0 : errno;
+}
+static int addrcheck_body(void) {
+    int bad = 0;
+#define A(name, cond) do { if (cond) printf("PASS %s\n", name); else { bad++; printf("FAIL %s\n", name); } } while (0)
+    static const unsigned char group[6] = { 1, 0, 0x5e, 0, 0, 1 }, zero[6], all[6] = { 255, 255, 255, 255, 255, 255 },
+                               good[6] = { 2, 0, 0, 0, 7, 1 };
+    struct linfo was, now;
+    alarm(30);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) { printf("FAIL unshare\n"); return 1; }
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), u = socket(AF_INET, SOCK_DGRAM, 0);
+    A("addr veth create", nl_newlink_kind(s, "ac0", "veth", "ac1") == 0);
+    int i0 = if_nametoindex("ac0"), i1 = if_nametoindex("ac1");
+    A("addr veth up", i0 && i1 && nl_link(s, RTM_SETLINK, 0, i0, IFF_UP, IFF_UP, 0, NULL, NULL) == 0
+      && nl_link(s, RTM_SETLINK, 0, i1, IFF_UP, IFF_UP, 0, NULL, NULL) == 0);
+    get_link(s, i0, &was);
+    A("addr link group refused", nl_link(s, RTM_SETLINK, 0, i0, 0, 0, 0, group, NULL) == EADDRNOTAVAIL);
+    A("addr link broadcast refused", nl_link(s, RTM_SETLINK, 0, i0, 0, 0, 0, all, NULL) == EADDRNOTAVAIL);
+    A("addr link zero refused", nl_link(s, RTM_SETLINK, 0, i0, 0, 0, 0, zero, NULL) == EADDRNOTAVAIL);
+    get_link(s, i0, &now);
+    A("addr link unchanged", was.found && now.found && !memcmp(was.mac, now.mac, 6));
+    A("addr link set", nl_link(s, RTM_SETLINK, 0, i0, 0, 0, 0, good, NULL) == 0);
+    get_link(s, i0, &now);
+    A("addr link reads back", !memcmp(now.mac, good, 6));
+    A("addr ipv4 set", nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, i0, "10.80.0.1", 24) == 0);
+    A("addr ipv4 group ioctl refused", sioc_addr(u, SIOCSIFADDR, "ac0", "224.0.0.1") == EINVAL);
+    A("addr netmask with holes refused", sioc_addr(u, SIOCSIFNETMASK, "ac0", "255.0.255.0") == EINVAL);
+    A("addr ipv4 group refused", nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, i0, "224.0.0.1", 24) == EINVAL);
+    A("addr ipv4 unchanged", has_addr(s, i0, "10.80.0.1") && !has_addr(s, i0, "224.0.0.1"));
+    A("addr group gateway refused", nl_route(s, RTM_NEWROUTE, NLM_F_CREATE, "10.81.0.0", 24, "224.0.0.2", i0) != 0
+      && !has_route(s, "10.81.0.0", 24, NULL));
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9) };
+    inet_pton(AF_INET, "10.80.0.2", &to.sin_addr);
+    A("addr stack still sends", sendto(u, "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1);
+    A("addr ioctl 0.0.0.0 removes", sioc_addr(u, SIOCSIFADDR, "ac0", "0.0.0.0") == 0 && !has_addr(s, i0, "10.80.0.1"));
+#undef A
+    return bad;
+}
 static int rtnlev_body(void) {
     int bad = 0;
 #define E(name, cond) do { if (cond) printf("PASS %s\n", name); else { bad++; printf("FAIL %s (errno %d)\n", name, errno); } } while (0)
@@ -484,6 +528,11 @@ static void rtnl_write_tests(void) {
     if (c == 0) { int bad = rtnlev_body(); fflush(stdout); _exit(bad ? 1 : 0); }
     waitpid(c, &st, 0);
     CHECK("rtnl_events_immediate", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    fflush(stdout);
+    c = fork();
+    if (c == 0) { int bad = addrcheck_body(); fflush(stdout); _exit(bad ? 1 : 0); }
+    waitpid(c, &st, 0);
+    CHECK("rtnl_address_checks", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     fflush(stdout);
     c = fork();
     if (c == 0) { int bad = bwrap_lo_body(); fflush(stdout); _exit(bad); }

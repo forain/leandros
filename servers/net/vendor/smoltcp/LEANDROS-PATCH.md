@@ -354,3 +354,10 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 ## SocketSet::try_reserve_slot (fallible growth)
 
 `SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.
+
+## Interface addresses are checked, not asserted
+
+- `Interface::set_hardware_addr` returns `Err(AddressError)` for an address that is not unicast or not of the device's medium, `Interface::update_ip_addrs` returns false when the closure leaves an address that is neither unicast nor unspecified. Both leave the interface as it was.
+- Route and neighbor lookup answer "no route" / "rate limited" for a destination that is not unicast, a route whose router is not unicast is skipped, and a packet to the unspecified address is `NoRoute`.
+- `udp::Socket::send*` returns `Unaddressable` when the socket is bound to an address of the other family; `dispatch` drops such a datagram.
+- IGMP reports ignore a dispatch error.

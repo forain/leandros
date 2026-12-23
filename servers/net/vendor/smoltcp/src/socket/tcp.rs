@@ -2158,7 +2158,7 @@ impl<'a> Socket<'a> {
                 let (lp, rp) = self.tuple.map(|t| (t.local.port, t.remote.port)).unwrap_or((0, 0));
                 let h = SYN_HEAD.load(AtomicOrdering::Relaxed);
                 let e = &SYN_RING[h % 32];
-                let delta = (repr.seq_number - rcv_nxt) as i32;
+                let delta = repr.seq_number.0.wrapping_sub(rcv_nxt.0);
                 e[0].store((self.state as u64) | ((lp as u64) << 8) | ((rp as u64) << 24), AtomicOrdering::Relaxed);
                 e[1].store((delta as u32 as u64) | ((self.rx_buffer.len() as u64) << 32), AtomicOrdering::Relaxed);
                 e[2].store((diag_now - self.diag_born_ms) as u64, AtomicOrdering::Relaxed);
