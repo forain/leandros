@@ -18,15 +18,9 @@ const STA_NANO: i64 = 0x2000;
 const CLOCK_MONOTONIC_RAW: clockid_t = 4;
 const CLOCK_TAI: clockid_t = 11;
 
-/// The state of the clock, or -errno.
-unsafe fn call(t: &mut Timex) -> i64 {
-    let r = syscall(nr::ADJTIMEX, t.as_mut_ptr() as c_long);
-    if r < 0 { -(*__errno_location() as i64) } else { r }
-}
-unsafe fn call_on(clock: i64, t: *mut Timex) -> i64 {
-    let r = syscall(nr::CLOCK_ADJTIME, clock, t as c_long);
-    if r < 0 { -(*__errno_location() as i64) } else { r }
-}
+/// The state of the clock, or -errno (`rt::syscall` hands out what the kernel answers).
+unsafe fn call(t: &mut Timex) -> i64 { syscall(nr::ADJTIMEX, t.as_mut_ptr() as c_long) }
+unsafe fn call_on(clock: i64, t: *mut Timex) -> i64 { syscall(nr::CLOCK_ADJTIME, clock, t as c_long) }
 fn tx(modes: i64) -> Timex { let mut t = [0; 26]; t[0] = modes; t }
 unsafe fn raw_ns() -> i64 { let mut ts = core::mem::zeroed::<timespec>(); clock_gettime(CLOCK_MONOTONIC_RAW, &mut ts); ts_to_ns(&ts) }
 
