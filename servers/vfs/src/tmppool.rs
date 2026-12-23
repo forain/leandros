@@ -67,7 +67,8 @@ pub(crate) enum Snap {
 /// With the thread or file it is about. (The files of /proc/sys and comm are nodes of the synth tree, not snapshots.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapSet {
-    Oom(u32),
+    /// Its number and start time (`sched::task_start_ns`).
+    Oom(u32, u64),
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
     Cgroup(sched::cgroup::CgKey, crate::cgroupfs::F),

@@ -2414,6 +2414,18 @@ static void proc_write_files(void) {
     }
     int st = 0; waitpid(p, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("  comm, oom_score_adj: child st=%#x\n", st); bad++; }
+    /* the file is about that process: once it is gone a write fails, whoever has the number now */
+    int g[2]; char gp[48];
+    if (pipe(g) == 0) {
+        p = fork();
+        if (p == 0) { char x; close(g[1]); read(g[0], &x, 1); _exit(0); }
+        snprintf(gp, sizeof gp, "/proc/%d/oom_score_adj", p);
+        int o = open(gp, O_WRONLY);
+        close(g[0]); close(g[1]); waitpid(p, &st, 0);
+        errno = 0;
+        if (o < 0 || write(o, "100", 3) != -1 || errno != ESRCH) { printf("  oom_score_adj of a process that is gone: %s (want ESRCH)\n", strerror(errno)); bad++; }
+        if (o >= 0) close(o);
+    }
     /* without the right */
     p = fork();
     if (p == 0) {
@@ -2426,7 +2438,7 @@ static void proc_write_files(void) {
             if (open(path, O_WRONLY) >= 0 || errno != EACCES) { printf("  %s: open as uid 1000: %s\n", path, strerror(errno)); e++; }
             if (f[i].own || fds[i] < 0) continue;
             errno = 0;
-            if (write(fds[i], "0", 1) != -1 || (errno != EPERM && errno != EACCES)) { printf("  %s: write as uid 1000: %s\n", path, strerror(errno)); e++; }
+            if (write(fds[i], "0", 1) != -1 || (errno != EPERM && (errno != EACCES || !strncmp(path, "/proc/sys/", 10)))) { printf("  %s: write as uid 1000: %s\n", path, strerror(errno)); e++; }
             snprintf(lp, sizeof lp, "/proc/self/fd/%d", fds[i]);
             if (open(lp, O_WRONLY) >= 0) { printf("  %s: opened again as uid 1000\n", path); e++; }
         }

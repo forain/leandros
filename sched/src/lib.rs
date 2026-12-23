@@ -1758,12 +1758,12 @@ pub fn personality(want: u32) -> u32 {
 pub fn oom_score_adj_of(pid: Pid) -> Option<i32> { RUN_QUEUE.lock().find_pid(pid).map(|t| t.oom_score_adj) }
 
 /// Write /proc/<pid>/oom_score_adj on every thread of `pid`'s group. Lowering
-/// the value needs CAP_SYS_RESOURCE (Linux oom_score_adj_min rule).
-pub fn set_oom_score_adj(caller: Pid, pid: Pid, v: i32) -> isize {
+/// the value needs CAP_SYS_RESOURCE (Linux oom_score_adj_min rule). ESRCH when `pid` is not the task that started at `start` any more.
+pub fn set_oom_score_adj(caller: Pid, pid: Pid, start: u64, v: i32) -> isize {
     if !(-1000..=1000).contains(&v) { return -22; }
     let cap = RUN_QUEUE.lock().find_pid(caller).map_or(false, |t| t.userns.id() == 0 && t.caps[0] >> 24 & 1 != 0); // CAP_SYS_RESOURCE in the initial userns (Linux capable())
     let mut rq = RUN_QUEUE.lock();
-    let tgid = match rq.find_pid(pid) { Some(t) => { if v < t.oom_score_adj && !cap { return -13; } t.tgid } None => return -3 };
+    let tgid = match rq.find_pid(pid).filter(|t| t.start_ns == start) { Some(t) => { if v < t.oom_score_adj && !cap { return -13; } t.tgid } None => return -3 };
     for i in rq.live_slots() {
         if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.oom_score_adj = v; } }
     }
@@ -9922,6 +9922,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
          l.reply_port, l.wait_reported)
     };
     let rlimits = rq.get(lidx).unwrap().rlimits; // per process: lives on the leader
+    let start_ns = rq.get(lidx).unwrap().start_ns; // so does the start time: it is the same process (Linux de_thread)
     // The old leader never runs its own exit: the caller walks its robust
     // list (owner TID `tgid`) before the address space is replaced.
     robust::stash(tgid, tgid, core::mem::take(&mut rq.get_mut(lidx).unwrap().robust_list));
@@ -9943,6 +9944,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     {
         let me = rq.get_mut(me_idx).unwrap();
         me.rlimits = rlimits;
+        me.start_ns = start_ns;
         me.pid  = tgid;
         me.ppid = ppid; me.pgid = pgid; me.sid = sid;
         // The thread's exit_signal was 0: as the leader it reports with

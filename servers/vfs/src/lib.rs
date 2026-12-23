@@ -3768,14 +3768,14 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
     let (p, held) = proc_sys_at(rem, tok)?;
     let ns = held.id();
     let k = proc_sys_kind(&p, ns).ok_or(-2)?;
-    if !sysk_may_write(&k, pid, ns) { return Err(-13); }
+    if !sysk_may_write(&k, pid, ns) { return Err(-1); } // EPERM, as from Linux's proc_sys_call_handler
     let count = data.len();
     let num = |t: &[u8]| -> Result<u64, i32> {
         if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
         Ok(t.iter().fold(0u64, |v, &d| v.saturating_mul(10).saturating_add((d - b'0') as u64)))
     };
     match k {
-        SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-13),
+        SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-1),
         SysK::Net(k) => {
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
@@ -10164,7 +10164,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     use sched::caps::CAP_DAC_OVERRIDE;
     const SYS_ADMIN: u32 = 21;
     match w {
-        SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
+        SnapSet::Oom(t, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
         SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || cg.hold().is_some_and(|h| who.fsuid() == sched::cgroup::dir_owner(h.id()).0),
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
@@ -10193,6 +10193,8 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     let data = &data[..n];
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
     // The cgroup may be gone, and its number may be another one's.
+    // So may the process.
+    if let SnapSet::Oom(t, start) = w { if sched::task_start_ns(t) != Some(start) { return err_reply(-3); } }
     let held = if let SnapSet::Cgroup(k, _) = w { let Some(h) = k.hold() else { return err_reply(-19) }; Some(h) } else { None };
     {
         let g = SNAP_OPENERS.lock();
@@ -10202,7 +10204,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
         }
         // cgroupfs::write asks the writer itself; for oom_score_adj Linux asks it only when the value goes down.
-        let opener_only = matches!(w, SnapSet::Oom(_) | SnapSet::Cgroup(..));
+        let opener_only = matches!(w, SnapSet::Oom(..) | SnapSet::Cgroup(..));
         if !snap_right(w, op) || (!opener_only && !snap_right(w, &writer)) {
             return err_reply(-13);
         }
@@ -10212,10 +10214,10 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
         SnapSet::Cgroup(_, f) => held.as_ref().map_or(-19, |h| cgroupfs::write(pid, h.id(), f, data)),
-        SnapSet::Oom(tid) => {
+        SnapSet::Oom(tid, start) => {
             let (neg, digits) = match s.split_first() { Some((b'-', d)) => (true, d), _ => (false, s) };
             match snap_num(digits) {
-                Some(v) => { let v = v.min(i32::MAX as u32) as i32; sched::set_oom_score_adj(pid, tid, if neg { -v } else { v }) }
+                Some(v) => { let v = v.min(i32::MAX as u32) as i32; sched::set_oom_score_adj(pid, tid, start, if neg { -v } else { v }) }
                 None => -22,
             }
         }
@@ -10562,8 +10564,9 @@ fn oom_text(v: i32, out: &mut [u8; 12]) -> usize {
 /// A writable snapshot of `/proc/<pid>/oom_score_adj`: the digits go to `sched::set_oom_score_adj`.
 fn gen_proc_oom_writable(pid: u32, tid: u32) -> Option<VnodeKind> {
     let mut data = [0u8; 12];
+    let start = sched::task_start_ns(tid)?;
     let l = oom_text(sched::oom_score_adj_of(tid).unwrap_or(0), &mut data);
-    snap_writable(pid, b"/tmp/.proc_oom", SnapSet::Oom(tid), &data[..l])
+    snap_writable(pid, b"/tmp/.proc_oom", SnapSet::Oom(tid, start), &data[..l])
 }
 
 /// `/proc/<pid|self>/{uid_map,gid_map,setgroups}` → (thread group, 0|1|2).
