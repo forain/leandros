@@ -14958,6 +14958,12 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
             // A directory has no tmpfs description: its cursor is the
             // generic description's (`desc_pos`).
             let generic = *tofd == 0 && TMP_FILES.lock()[idx].is_dir;
+            // From the start of a file: neither its size nor the old offset matters, so the pool stays unlocked.
+            if whence == SEEK_SET && !generic {
+                if offset < 0 { return err_reply(-22); }
+                tmp_pos_set(&mut ent.kind, offset as usize);
+                return val_reply(offset as u64);
+            }
             let cur = if generic { dpos } else { tmp_pos_get(&ent.kind) as i64 };
             let tmp = TMP_FILES.lock();
             let file_len = tmp[idx].len as i64;
@@ -20791,7 +20797,9 @@ fn tmp_has_setid(tmp: &[TmpFileEntry], idx: usize) -> bool {
 
 /// Remove the file capabilities (`security.capability`) of the data-owning slot `o`. Unlike the set-ID bits they go whoever
 /// writes or changes the owner (Linux `security_inode_killpriv`).
+#[inline]
 fn tmp_kill_filecap(tmp: &mut TmpPool, o: usize) {
+    if !tmp.has_xattr(o) { return; } // nearly every file: nothing to search
     if xattr::find(&tmp.xattr(o)[..], xattr::IDX_SECURITY, b"capability").is_none() { return; }
     let _ = xattr::remove(&mut tmp.xattr_mut(o)[..], xattr::IDX_SECURITY, b"capability");
     tmp_touch_ctime(&mut tmp[o]);

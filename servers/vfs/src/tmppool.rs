@@ -595,6 +595,8 @@ impl TmpPool {
 
     // ── xattrs ──────────────────────────────────────────────────────────────
 
+    /// False: slot `idx` never had an extended attribute (true says nothing).
+    #[inline] pub(crate) fn has_xattr(&self, idx: usize) -> bool { self.xattr[idx].is_some() }
     /// Slot `idx`'s xattr arena; all zero (no attributes) when it has none.
     #[inline] pub(crate) fn xattr(&self, idx: usize) -> &XattrArena {
         self.xattr[idx].as_deref().unwrap_or(&EMPTY_XATTR)
