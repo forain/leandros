@@ -41,6 +41,8 @@
 //!                   read-only one is EACCES, write(2) is EPERM
 //!   mprotect_wb     written back while the mapping is read-only (mprotect): a
 //!                   store after it is writable again reaches the disk
+//!   mprotect_wb_large  a large mapping goes read-only and back again and again while another process
+//!                   writes the file back and a third one, in the same address space, stores: no store is lost
 //!   sync_hot_pages  sync(2) while a process keeps dirtying the pages of a file
 //!                   that sorts first: a page of a later file is on the disk
 //!
@@ -62,6 +64,7 @@ mod nr {
     pub const MSYNC: usize = 227;
     pub const MPROTECT: usize = 226;
     pub const KILL: usize = 129;
+    pub const EXIT: usize = 93;
 }
 #[cfg(not(target_arch = "aarch64"))]
 mod nr {
@@ -72,6 +75,7 @@ mod nr {
     pub const MSYNC: usize = 26;
     pub const MPROTECT: usize = 10;
     pub const KILL: usize = 62;
+    pub const EXIT: usize = 60;
 }
 
 const PROT_READ: i32 = 1;
@@ -1074,6 +1078,98 @@ unsafe fn t_mprotect_wb() -> bool {
     report(name, true)
 }
 
+const WB_PAGES: usize = 6144;
+static mut WB_SRC: i32 = -1;
+static mut WB_MAP: *mut u8 = core::ptr::null_mut();
+static WB_STOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[repr(align(16))]
+#[allow(dead_code)] // used by address
+struct WbStack([u8; 32768]);
+static mut WB_STACK: WbStack = WbStack([0; 32768]);
+
+/// The storing process of `t_mprotect_wb_large`. It stores with pread(2), which fails while the page is read-only and raises no
+/// signal; each page gets the same byte in the file and in `BUF`, the model.
+unsafe extern "C" fn wb_storer() -> ! {
+    let mut round = 0usize;
+    while WB_STOP.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        round += 1;
+        for pg in (0..WB_PAGES).rev().step_by(61) {
+            let v = (round * 7 + pg) as u8 | 1;
+            if pwrite(WB_SRC, &v, 1, 0) != 1 { syscall2(nr::EXIT, 1, 0); }
+            if pread(WB_SRC, WB_MAP.add(pg * PS + 5), 1, 0) == 1 { buf()[pg] = v; }
+        }
+    }
+    syscall2(nr::EXIT, 0, 0);
+    loop {}
+}
+
+/// clone(CLONE_VM | SIGCHLD): `wb_storer` on `WB_STACK`.
+unsafe fn wb_start() -> isize {
+    let top = (&raw mut WB_STACK as *mut u8).add(32768);
+    let r: isize;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("syscall", "test rax, rax", "jnz 2f", "xor ebp, ebp", "call r12", "ud2", "2:",
+        in("r12") wb_storer as usize, inout("rax") 56isize => r, in("rdi") 0x111, in("rsi") top, in("rdx") 0, in("r10") 0, in("r8") 0,
+        out("rcx") _, out("r11") _, options(nostack));
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("svc #0", "cbnz x0, 2f", "blr x9", "brk #1", "2:",
+        in("x9") wb_storer as usize, in("x8") 220, inout("x0") 0x111isize => r, in("x1") top, in("x2") 0, in("x3") 0, in("x4") 0, options(nostack));
+    r
+}
+
+unsafe fn t_mprotect_wb_large() -> bool {
+    let name = b"mprotect_wb_large";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_mpl.bin\0";
+    let len = WB_PAGES * PS;
+    unlink(path.as_ptr());
+    let fd = open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 || ftruncate(fd, len) != 0 { return why(name, b"create", 0); }
+    WB_SRC = syscall2(NR_MEMFD_CREATE, b"pcsrc\0".as_ptr() as usize, 0) as i32;
+    if WB_SRC < 0 { close(fd); return why(name, b"memfd", 0); }
+    let syncer = fork();
+    if syncer == 0 { loop { fsync(fd); } }
+    let map = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { syscall2(nr::KILL, syncer as usize, 9); close(fd); return why(name, b"mmap", get_errno() as u64); }
+    WB_MAP = map;
+    for pg in 0..WB_PAGES { core::ptr::write_volatile(map.add(pg * PS + 5), 1); buf()[pg] = 1; }
+    WB_STOP.store(0, core::sync::atomic::Ordering::Release);
+    let storer = wb_start();
+    let mut bad = 0isize;
+    if storer > 0 {
+        for i in 0..120 {
+            // PROT_READ and PROT_NONE in turn, then writable.
+            let r = syscall3(nr::MPROTECT, map as usize, len, (i & 1) as usize) | syscall3(nr::MPROTECT, map as usize, len, 3);
+            if r != 0 { bad = r; break; }
+            msleep(5);
+        }
+        WB_STOP.store(1, core::sync::atomic::Ordering::Release);
+        let mut st = 0;
+        wait4(storer as i32, &mut st, 0, core::ptr::null_mut());
+        if st != 0 && bad == 0 { bad = st as isize; }
+    }
+    syscall2(nr::KILL, syncer as usize, 9);
+    let mut st = 0;
+    wait4(syncer, &mut st, 0, core::ptr::null_mut());
+    let synced = fsync(fd);
+    munmap(map, len);
+    close(fd);
+    close(WB_SRC);
+    let mut lost = 0u64;
+    let dropped = poke(b"/proc/sys/vm/drop_caches\0", b"1");
+    let fd = open(path.as_ptr(), O_RDONLY, 0);
+    for pg in 0..WB_PAGES {
+        let mut b = [0u8; 1];
+        if pread(fd, b.as_mut_ptr(), 1, pg * PS + 5) != 1 || b[0] != buf()[pg] { lost += 1; }
+    }
+    close(fd);
+    unlink(path.as_ptr());
+    if storer <= 0 { return why(name, b"clone", (-storer) as u64); }
+    if bad != 0 || synced != 0 || !dropped { return why(name, b"mprotect, storer, fsync or drop_caches", bad as u64); }
+    if lost != 0 { return why(name, b"pages whose last store is not on the disk:", lost); }
+    report(name, true)
+}
+
 unsafe fn t_sync_hot_pages() -> bool {
     let name = b"sync_hot_pages";
     if !shared_maps_cached(name) { return true; }
@@ -1249,7 +1345,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_sync_hot_pages] {
+                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_mprotect_wb_large, t_sync_hot_pages] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -1260,7 +1356,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
               t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_sync_hot_pages, t_big_evict] {
+              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_mprotect_wb_large, t_sync_hot_pages, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));

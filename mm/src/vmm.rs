@@ -2948,6 +2948,8 @@ impl AddressSpace {
         let mut next = hi;
         let mut left = WALK_BUDGET;
         let mut released: Vec<usize> = Vec::new();
+        // End of the highest page dropped: the VMAs come in any order.
+        let mut top = lo;
         for region in self.regions.iter_mut().flatten() {
             if region.end <= lo || region.start >= hi || !select(region) || !region.has_pages() { continue; }
             let (start, from) = (region.start, region.start.max(lo));
@@ -2967,6 +2969,7 @@ impl AddressSpace {
             let stopped = region.lazy_pages.take_range((from - start) / PAGE_SIZE, (to - start) / PAGE_SIZE, left, |i, phys| {
                 unsafe { unmap_page(pt, start + i * PAGE_SIZE); }
                 if let Some(w) = written.get_mut(i / 64) { *w &= !(1u64 << (i % 64)); }
+                top = top.max(start + (i + 1) * PAGE_SIZE);
                 released.push(phys);
                 n += 1;
             });
@@ -2983,7 +2986,7 @@ impl AddressSpace {
             }
         }
         if !released.is_empty() {
-            let t = tlb_flush_range_start(pt, lo, (next.max(lo + PAGE_SIZE) - lo) / PAGE_SIZE);
+            let t = tlb_flush_range_start(pt, lo, (top - lo) / PAGE_SIZE);
             free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
         }
         next
@@ -3428,9 +3431,9 @@ impl AddressSpace {
                 // Never written back: its pages are the data, and stay writable.
                 None => if file_wfault_around(r.file_cap) { continue; },
             }
-            // A mapping that is read-only now (mprotect) has no writable PTE, but its pages must be forgotten as
-            // written all the same: mprotect back to writable installs a writable PTE for a written page.
-            let writable = r.flags.contains(PageFlags::WRITABLE);
+            // A mapping that is read-only now (mprotect) is treated the same: mprotect back to writable installs a writable PTE
+            // for a written page, and the PTEs of a range that is being changed may still be the old, writable ones.
+            let access = r.prot & PROT_ACCESS != 0;
             let (mut first, mut last) = (usize::MAX, 0usize);
             for idx in 0..r.file_pages().min(r.lazy_pages.len()) {
                 if !r.is_written(idx) { continue; }
@@ -3440,10 +3443,13 @@ impl AddressSpace {
                     match r.cache_pgoff(idx) { Some(pg) if pgoffs.binary_search(&pg).is_ok() => {} _ => continue }
                 }
                 r.set_written(idx, false);
-                if !writable { continue; }
                 let va = r.start + idx * PAGE_SIZE;
-                let fl = r.install_flags(idx, r.flags) & !PageFlags::WRITABLE;
-                unsafe { map_page(pt, va, phys, fl); }
+                if access {
+                    let fl = r.install_flags(idx, r.flags) & !PageFlags::WRITABLE;
+                    unsafe { map_page(pt, va, phys, fl); }
+                } else {
+                    unsafe { unmap_page(pt, va); }
+                }
                 first = first.min(va);
                 last = last.max(va);
                 n += 1;
@@ -3745,7 +3751,8 @@ impl AddressSpace {
         let pt = self.page_table_root;
         let mut next = hi;
         let mut left = WALK_BUDGET;
-        let mut touched = false;
+        // End of the highest page changed: the VMAs come in any order.
+        let mut top = lo;
         for region in self.regions.iter().flatten() {
             if region.end <= lo || region.start >= hi || !region.has_pages() { continue; }
             let (first, last) = ((region.start.max(lo) - region.start) / PAGE_SIZE, (region.end.min(hi) - region.start) / PAGE_SIZE);
@@ -3757,8 +3764,8 @@ impl AddressSpace {
             let mut one = |i: usize, phys: usize| {
                 if left == 0 { return false; }
                 left -= 1;
-                touched = true;
                 let page_va = region.start + i * PAGE_SIZE;
+                top = top.max(page_va + PAGE_SIZE);
                 if no_access { unsafe { unmap_page(pt, page_va); } return true; }
                 unsafe { map_page(pt, page_va, phys, region.pte_flags(i, phys)); }
                 true
@@ -3770,7 +3777,7 @@ impl AddressSpace {
             };
             if let Some(i) = stopped { next = next.min(region.start + i * PAGE_SIZE); }
         }
-        if touched { tlb_flush_range(pt, lo, (next.max(lo + PAGE_SIZE) - lo) / PAGE_SIZE); }
+        tlb_flush_range(pt, lo, (top - lo) / PAGE_SIZE);
         next
     }
 
