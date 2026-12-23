@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
+use crate::nfnl::{self, Ifc};
 use crate::vifsel::{Sid, VifKind};
 
 pub(crate) const PROTO_ICMP: u8 = 1;
@@ -57,6 +58,8 @@ struct Ct {
     kind: u8,
     /// Hairpin target: container ip/port, its bridge and port, its MAC and the bridge MAC.
     tip: [u8; 4], tport: u16, tbr: Sid, tps: Sid, tmac: [u8; 6], tbmac: [u8; 6],
+    /// `ct mark`.
+    mark: u32,
 }
 /// A frame held on a learn miss. `br` is the bridge whose ARP reply releases it, `sbr` the bridge it arrived on.
 struct Park { br: Sid, sbr: Sid, ip: [u8; 4], t: u64, port: Sid, frame: Vec<u8> }
@@ -219,6 +222,7 @@ pub(crate) fn ct_len() -> usize { let mut g = FWD.lock(); let now = sched::monot
 /// Drop every entry that belongs to bridge `sid` or entered through port `sid` (it went away).
 pub(crate) fn forget(sid: Sid) {
     if !USED.load(Ordering::Relaxed) { return; }
+    crate::nftrack::forget_port(sid);
     let mut g = FWD.lock();
     g.ct.retain(|e| e.br != sid && e.port != sid && e.tbr != sid && e.tps != sid);
     g.lrn.retain(|l| l.br != sid && l.port != sid);
@@ -353,24 +357,25 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
     if !on4 && !on6 { return rx; }
     let mut keep = VecDeque::with_capacity(rx.len());
     let aligned = rxsrc.len() == rx.len();
-    let nft = crate::nfnl::has_tables(0);
-    let mut work: VecDeque<(Sid, Vec<u8>)> = rx.into_iter().enumerate()
-        .map(|(i, f)| (if aligned { rxsrc[i] } else { crate::vifsel::NO_PEER }, f)).collect();
+    let nft = nfnl::has_tables(0);
+    // With each frame: whether it waited for a neighbour, so the rules have seen it.
+    let mut work: VecDeque<(Sid, Vec<u8>, bool)> = rx.into_iter().enumerate()
+        .map(|(i, f)| (if aligned { rxsrc[i] } else { crate::vifsel::NO_PEER }, f, false)).collect();
     {
         let mut st = FWD.lock();
         if !st.replay.is_empty() || !st.park.is_empty() {
             expire_park(&mut st, sched::monotonic_ns());
             let mut i = 0;
-            while i < st.replay.len() { if st.replay[i].0 == br { let (_, p, f) = st.replay.remove(i); work.push_back((p, f)); } else { i += 1; } }
+            while i < st.replay.len() { if st.replay[i].0 == br { let (_, p, f) = st.replay.remove(i); work.push_back((p, f, true)); } else { i += 1; } }
         }
     }
-    while let Some((port, mut f)) = work.pop_front() {
+    while let Some((port, mut f, again)) = work.pop_front() {
         if (nft || on4 || on6) && port != crate::vifsel::NO_PEER && port != br {
             if let Some(ip) = learn(br, port, bmac, &f) { requeue(br, unpark(br, ip), &mut work); }
             if let Some(ip) = crate::fwd6::learn_c(br, port, bmac, &f) { requeue(br, crate::fwd6::unpark(br, ip), &mut work); }
         }
         if on6 && f.len() >= 54 && f[12] == 0x86 && f[13] == 0xdd && f[0..6] == bmac && port != crate::vifsel::NO_PEER && port != br {
-            match crate::fwd6::divert(br, port, bmac, f) { Some(back) => keep.push_back(back), None => {} }
+            match crate::fwd6::divert(br, port, bmac, f, again) { Some(back) => keep.push_back(back), None => {} }
             continue;
         }
         if !on4 || f.len() < 34 || f[0..6] != bmac || f[12] != 0x08 || f[13] != 0 {
@@ -382,7 +387,7 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
         if nft && port != crate::vifsel::NO_PEER && port != br && (f[23] == PROTO_TCP || f[23] == PROTO_UDP)
             && addrs.iter().any(|&(a, p)| a != src && u32::from_be_bytes(a) & mask(p) == u32::from_be_bytes(src) & mask(p)) {
             if let Some(p) = parse(&mut f, false) {
-                if reply_in(br, port, &mut f, &p) || hair(br, port, bmac, &mut f, &p) { continue; }
+                if reply_in(br, port, &mut f, &p) || hair(br, port, bmac, &mut f, &p, again) { continue; }
             }
         }
         if nft && port != crate::vifsel::NO_PEER && port != br && f[23] == PROTO_ICMP && icmp_error_type(&f) && hair_icmp_err(br, &f) { continue; }
@@ -397,10 +402,10 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
         if port == crate::vifsel::NO_PEER || port == br { continue; }
         // Another ns-0 bridge's network: route as a plain IP router, no NAT (ip_forward on both sides).
         if let Some(t) = bridge_for(dst) {
-            if t.br != br { route_l3(br, port, &t, f); continue; }
+            if t.br != br { route_l3(br, port, &t, f, again); continue; }
         }
         let Some(p) = parse(&mut f, false) else { continue };
-        ingress(br, port, bmac, f, p);
+        ingress(br, port, bmac, f, p, again);
     }
     keep
 }
@@ -408,20 +413,19 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
 /// Routed forward (no NAT) of an IPv4 frame from one ns-0 bridge into another's network: FORWARD hook,
 /// TTL, then the destination's learned MAC (a miss sends an ARP request and drops this packet;
 /// the sender's retransmit finds the entry). The source address is kept.
-fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>) {
-    let n = t.name.iter().position(|&c| c == 0).unwrap_or(16);
-    if !sched::ns::forwarding(0, &t.name[..n]) { return; }
+fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>, again: bool) {
+    let n = t.ifc.name.iter().position(|&c| c == 0).unwrap_or(16);
+    if !sched::ns::forwarding(0, &t.ifc.name[..n]) { return; }
     if f[22] <= 1 { stat(S_ING_TTL); ttl_exceeded4(sbr, sport, &f); return; }
     let ihl = ((f[14] & 0xf) as usize) * 4;
     if ihl < 20 || f.len() < 14 + ihl { return; }
-    if crate::nfnl::has_tables(0) {
-        let l4 = f[23];
-        let o = 14 + ihl;
-        let (sport, dport, est) = if (l4 == PROTO_TCP || l4 == PROTO_UDP) && f.len() >= o + 14 {
-            (u16::from_be_bytes([f[o], f[o + 1]]), u16::from_be_bytes([f[o + 2], f[o + 3]]), l4 == PROTO_TCP && f[o + 13] & 0x12 != 0x02)
-        } else { (0, 0, false) };
-        let mut m = crate::nfnl::Pkt { rel: false, est, l4, src: [f[26], f[27], f[28], f[29]], dst: [f[30], f[31], f[32], f[33]], sport, dport, oif: t.name, mark: 0, local: false, v6: None };
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return; }
+    if nfnl::has_tables(0) {
+        // One whose headers are cut off is dropped: no rule could say what it is.
+        let Some(mut m) = rule_pkt(&f, br_if(sbr), again) else { stat(S_ING_NFT); return };
+        let len = m.raw.len();
+        // The source address is kept, whatever postrouting asks for.
+        if !crate::nftrack::between(&mut m, sport, t.ifc, sched::monotonic_ns()) { stat(S_ING_NFT); return; }
+        f.truncate(14 + len);
     }
     let dip = [f[30], f[31], f[32], f[33]];
     let mut st = FWD.lock();
@@ -448,52 +452,49 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>) {
     drivers::netdev::kick();
 }
 
-fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
+fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: bool) {
     if p.proto == PROTO_UDP { stat(S_ING_UDP); }
     if f[22] <= 1 { stat(S_ING_TTL); ttl_exceeded4(br, port, &f); return; } // TTL exhausted
     let Some((nic, nh, nicip)) = crate::iface::nic_route(p.dst) else { stat(S_ING_NOROUTE); return };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return };
     let now = sched::monotonic_ns();
-    // Nftables is loaded but no nat/postrouting chain exists: nothing may masquerade, so the packet is
-    // routed to the NIC subnet with its source address kept (Linux ip_forward without a NAT rule).
-    // A postrouting chain whose verdict for this packet is not masquerade (netavark's internal networks, or a
-    // subnet without a masquerade rule) behaves the same way: Linux forwards it unchanged if FORWARD accepts.
-    let nomasq = crate::nfnl::has_tables(0) && {
-        if !crate::nfnl::has_hook(0, crate::nfnl::H_POST) { true } else {
-            let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-            let rp = if p.proto == PROTO_ICMP { 0 } else { p.dport };
-            let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rp, oif, mark: 0, local: false, v6: None };
-            crate::nfnl::eval(0, crate::nfnl::H_POST, &mut m).1 != crate::nfnl::Nat::Masq
-        }
-    };
+    let tables = nfnl::has_tables(0);
+    let Some(mut m) = rule_pkt(&f, br_if(br), again) else { return };
     let cmac: [u8; 6] = f[6..12].try_into().unwrap();
     let rport = if p.proto == PROTO_ICMP { 0 } else { p.dport };
     let mut st = FWD.lock();
     USED.store(true, Ordering::Relaxed);
     sweep(&mut st, now);
-    let found = st.ct.iter_mut().find(|e| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
-        && e.rip == p.dst && e.rport == rport).map(|e| { e.last = now; e.cmac = cmac; (e.nat, e.replied, e.nicip) });
+    let found = st.ct.iter().position(|e| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
+        && e.rip == p.dst && e.rport == rport);
     let (nat, snat) = match found {
-        Some((n, rep, sip)) => {
-            // Established flows traverse the filter hook too, so a rule added mid-flow bites.
-            if crate::nfnl::has_tables(0) {
-                let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-                let mut m = crate::nfnl::Pkt { rel: false, est: rep, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rport, oif, mark: 0, local: false, v6: None };
-                if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return; }
+        Some(i) => {
+            { let e = &mut st.ct[i]; e.last = now; e.cmac = cmac; }
+            let rep = st.ct[i].replied;
+            // Established flows go past the rules too, so one added mid-flow bites.
+            if tables {
+                (m.ct, m.ctmark) = (nfnl::ct_state(rep), st.ct[i].mark);
+                let ok = nfnl::follow(0, &mut m, None, nic_if(nic));
+                st.ct[i].mark = m.ctmark;
+                if !ok { stat(S_ING_NFT); return; }
             }
-            (n, sip)
+            (st.ct[i].nat, st.ct[i].nicip)
         }
         None => {
             // A TCP flow starts with a bare SYN only.
             if p.proto == PROTO_TCP && p.flags & 0x12 != 0x02 { return; }
             drop(st);
-            // With a nat/postrouting chain loaded, outbound flows need FORWARD to accept and a masquerade
-            // verdict (netavark: an internal network has none, so a leaked ip_forward=1 cannot SNAT it).
-            if nomasq || crate::nfnl::has_hook(0, crate::nfnl::H_POST) {
-                let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-                let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: rport, oif, mark: 0, local: false, v6: None };
-                if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return; }
-            }
+            // Tables are loaded and no postrouting rule masquerades the packet (no such chain, one that leaves it alone as
+            // for netavark's internal networks, or a subnet without a rule): Linux forwards it with its source address if
+            // FORWARD accepts it.
+            let nomasq = tables && match nfnl::forward(0, &mut m, nic_if(nic)) {
+                None => { stat(S_ING_NFT); return }
+                Some(nfnl::Nat::Masq) => false,
+                // The NIC's own address is the one replies come back to.
+                Some(nfnl::Nat::Snat(a)) => if a == nicip { false } else { stat(S_ING_NFT); return },
+                Some(_) => true,
+            };
+            let mark = m.ctmark;
             if nomasq {
                 // Identity entry: conntrack tracks the flow though nothing is rewritten (nicip = container address,
                 // nat = container port), so replies and ICMP errors match it like a masqueraded one.
@@ -501,13 +502,13 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
                 if g.ct.len() >= CT_CAP { return; }
                 g.ct.push(Ct { proto: p.proto, nat: p.sport, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
                     rport, nic, nicip: p.src, last: now, replied: false, tst: 0, fins: 0,
-                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6] });
+                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
                 st = g;
                 stat(S_NONAT);
                 (p.sport, p.src)
             } else {
             let mut pick = None;
-            let claimed = if crate::nfnl::has_tables(0) { crate::nfnl::dnat_ports(0) } else { Vec::new() };
+            let claimed = if nfnl::has_tables(0) { nfnl::dnat_ports(0) } else { Vec::new() };
             for _ in 0..16 {
                 let mut g = FWD.lock();
                 if g.ct.len() >= CT_CAP { return; }
@@ -522,7 +523,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt) {
                 // sees the entry (bind_conflict) or we see its socket.
                 g.ct.push(Ct { proto: p.proto, nat: c, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
                     rport, nic, nicip, last: now, replied: false, tst: 0, fins: 0,
-                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6] });
+                    kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
                 drop(g);
                 if p.proto == PROTO_ICMP || !crate::host_port_busy(p.proto == PROTO_TCP, c) { pick = Some(c); break; }
                 let mut g = FWD.lock();
@@ -604,8 +605,9 @@ fn sweep(st: &mut St, now: u64) {
 
 /// NIC rx hook, before smoltcp. Learns ARP and un-NATs replies of forwarded
 /// flows. True = the frame was taken and must not reach the NIC's stack.
-pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
-    if buf.len() >= 54 && buf[12] == 0x86 && buf[13] == 0xdd { return crate::fwd6::nic_rx(nic, buf); }
+/// `again`: it waited for a neighbour, so the rules have seen it.
+pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
+    if buf.len() >= 54 && buf[12] == 0x86 && buf[13] == 0xdd { return crate::fwd6::nic_rx(nic, buf, again); }
     if !USED.load(Ordering::Relaxed) || buf.len() < 34 { return false; }
     if buf[12] == 0x08 && buf[13] == 0x06 { arp_learn(nic, buf); return false; }
     if buf[12] == 0x08 && buf[13] == 0x00 && buf[23] == PROTO_ICMP && icmp_error_type(buf) {
@@ -615,26 +617,31 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     if buf[12] != 0x08 || buf[13] != 0x00 || (buf[23] != PROTO_UDP && buf[23] != PROTO_ICMP && buf[23] != PROTO_TCP) { return false; }
     if buf[23] == PROTO_UDP { stat(S_NICRX_UDP); }
     let mut st = FWD.lock();
-    let any_nft = st.ct.is_empty() && crate::nfnl::has_tables(0);
+    let any_nft = st.ct.is_empty() && nfnl::has_tables(0);
     if st.ct.is_empty() && !any_nft { return false; }
     let mut f = buf.to_vec();
     let Some(p) = parse(&mut f, buf[23] == PROTO_ICMP) else { return false };
     let now = sched::monotonic_ns();
     let key = |e: &Ct| e.nic == nic && e.proto == p.proto && e.nicip == p.dst && e.nat == p.dport
         && e.rip == p.src && (p.proto == PROTO_ICMP || e.rport == p.sport) && e.kind < 2;
-    if !st.ct.iter().any(|e| key(e)) {
-        match new_in(&mut st, nic, &p, now, buf) { 0 => return false, 1 => return true, _ => {} }
+    let first = !st.ct.iter().any(|e| key(e));
+    if first {
+        match new_in(&mut st, nic, &p, now, &f, again) { 0 => return false, 1 => return true, _ => {} }
     }
     let Some(e) = st.ct.iter_mut().find(|e| key(e)) else { if p.proto == PROTO_UDP { stat(S_NICRX_MISS); } return false };
     if p.proto == PROTO_UDP { stat(S_NICRX_HIT); }
     e.last = now; e.replied = true;
     if p.proto == PROTO_TCP { tcp_step(e, p.flags, e.kind == 1); }
     let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
-    if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: false, est: true, l4: p.proto, src: p.src, dst: cip, sport: p.sport, dport: cport, oif: br_name(br), mark: 0, local: false, v6: None };
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
-    }
     if f[22] <= 1 { return true; }
+    // `new_in` has asked the rules about the first packet.
+    if !first && nfnl::has_tables(0) {
+        let Some(mut m) = rule_pkt(&f, nic_if(nic), again) else { return true };
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_EST, e.kind == 0, e.mark, crate::iface::is_nic_addr(p.dst));
+        let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat(cip, cport)), br_if(br));
+        e.mark = m.ctmark;
+        if !ok { stat(S_ING_NFT); return true; }
+    }
     f[22] -= 1;
     f[30..34].copy_from_slice(&cip);
     let o = 14 + p.ihl;
@@ -692,13 +699,17 @@ fn icmp_error_rx(nic: u8, buf: &[u8]) -> bool {
     stat(21);
     e.last = now;
     let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
+    if buf[22] <= 1 { return true; }
     // ct state related: the error quotes a tracked flow; the FORWARD hook sees it like any forwarded packet.
-    if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: [buf[26], buf[27], buf[28], buf[29]], dst: cip, sport: 0, dport: 0, oif: br_name(br), mark: 0, local: false, v6: None };
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
+    if nfnl::has_tables(0) {
+        let Some(mut m) = rule_pkt(buf, nic_if(nic), false) else { return true };
+        // As Linux: an error about a packet goes the other way than the packet.
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, e.kind == 0, e.mark, crate::iface::is_nic_addr(m.dst));
+        let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat(cip, 0)), br_if(br));
+        e.mark = m.ctmark;
+        if !ok { stat(S_ING_NFT); return true; }
     }
     let mut f = buf[..14 + tot].to_vec();
-    if f[22] <= 1 { return true; }
     f[22] -= 1;
     f[30..34].copy_from_slice(&cip);
     f[i + 12..i + 16].copy_from_slice(&cip);
@@ -737,15 +748,18 @@ fn hair_icmp_err(br: Sid, buf: &[u8]) -> bool {
     let odst = [buf[30], buf[31], buf[32], buf[33]];
     let osrc = [buf[26], buf[27], buf[28], buf[29]];
     let mut st = FWD.lock();
-    let Some(e) = st.ct.iter().find(|e| (e.kind == 2 || e.kind == 3) && e.proto == proto && e.tbr == br && e.tip == qdst && e.tport == qdp
+    let Some(e) = st.ct.iter_mut().find(|e| (e.kind == 2 || e.kind == 3) && e.proto == proto && e.tbr == br && e.tip == qdst && e.tport == qdp
         && if e.kind == 2 { e.nicip == qsrc && e.nat == qsp && odst == e.nicip } else { e.cip == qsrc && e.cport == qsp && odst == e.cip }) else { return false };
     let (cip, cport, cmac, bmac, cbr, cport_sid, rip, rport, tip) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.rip, e.rport, e.tip);
-    if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: osrc, dst: cip, sport: 0, dport: 0, oif: br_name(cbr), mark: 0, local: false, v6: None };
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
+    if buf[22] <= 1 { return true; }
+    if nfnl::has_tables(0) {
+        let Some(mut m) = rule_pkt(buf, br_if(br), false) else { return true };
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, true, e.mark, e.kind == 2);
+        let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat(cip, 0)), br_if(cbr));
+        e.mark = m.ctmark;
+        if !ok { stat(S_ING_NFT); return true; }
     }
     let mut f = buf[..14 + tot].to_vec();
-    if f[22] <= 1 { return true; }
     f[22] -= 1;
     f[30..34].copy_from_slice(&cip);
     if osrc == tip { f[26..30].copy_from_slice(&rip); }
@@ -816,7 +830,7 @@ pub(crate) fn drain_in() {
         drop(st);
         for (sbr, port, f) in ex { unreach4(sbr, port, &f); }
         for (sbr, port, f) in ex6 { crate::fwd6::unreach6(sbr, port, &f); }
-        for (nic, f) in nr { nic_rx(nic, &f); } // NIC frames released by a learned neighbour
+        for (nic, f) in nr { nic_rx(nic, &f, true); } // NIC frames released by a learned neighbour
     }
     if INQ_N.load(Ordering::Relaxed) == 0 { return; }
     let q: Vec<(Sid, Sid, Vec<u8>)> = { let mut st = FWD.lock(); INQ_N.store(0, Ordering::Relaxed); st.inq.drain(..).collect() };
@@ -910,10 +924,10 @@ fn unpark(br: Sid, ip: [u8; 4]) -> Vec<(Sid, Sid, Vec<u8>)> {
 
 /// Replay released frames: ones that arrived on this bridge go back to the front of its work queue,
 /// others are handed to their own bridge's next `divert` pass.
-pub(crate) fn requeue(br: Sid, list: Vec<(Sid, Sid, Vec<u8>)>, work: &mut VecDeque<(Sid, Vec<u8>)>) {
+pub(crate) fn requeue(br: Sid, list: Vec<(Sid, Sid, Vec<u8>)>, work: &mut VecDeque<(Sid, Vec<u8>, bool)>) {
     let mut other = false;
     for (sbr, port, f) in list.into_iter().rev() {
-        if sbr == br { work.push_front((port, f)); } else { FWD.lock().replay.push((sbr, port, f)); other = true; }
+        if sbr == br { work.push_front((port, f, true)); } else { FWD.lock().replay.push((sbr, port, f)); other = true; }
     }
     if other { drivers::netdev::kick(); }
 }
@@ -936,11 +950,12 @@ fn err4(sbr: Sid, port: Sid, f: &[u8], ty: u8, code: u8) {
     let src = [f[26], f[27], f[28], f[29]];
     let a = addrs.iter().find(|&&(a, p)| a != src && u32::from_be_bytes(a) & mask(p) == u32::from_be_bytes(src) & mask(p)).map(|x| x.0);
     let Some(a) = a else { return };
-    if crate::nfnl::has_tables(0) {
-        let mut m = crate::nfnl::Pkt { rel: true, est: true, l4: PROTO_ICMP, src: a, dst: src, sport: 0, dport: 0, oif: br_name(sbr), mark: 0, local: false, v6: None };
-        if !crate::nfnl::eval(0, crate::nfnl::H_OUT, &mut m).0 { stat(S_ING_NFT); return; }
-    }
     if let Some(r) = host_icmp_err(bmac, a, f, ty, code) {
+        if nfnl::has_tables(0) {
+            let Some(mut m) = rule_pkt(&r, Ifc::NONE, false) else { return };
+            (m.ct, m.reply, m.tracked, m.oif) = (nfnl::CT_REL, true, true, br_if(sbr));
+            if !nfnl::eval(0, nfnl::H_OUT, &mut m).0 { stat(S_ING_NFT); return; }
+        }
         let mut st = FWD.lock();
         st.inq.push_back((sbr, port, r)); INQ_N.fetch_add(1, Ordering::Relaxed);
         drop(st);
@@ -971,7 +986,10 @@ fn host_icmp_err(bmac: [u8; 6], baddr: [u8; 4], f: &[u8], ty: u8, code: u8) -> O
     Some(r)
 }
 
-struct Tgt { br: Sid, mac: [u8; 6], name: [u8; 16], addr: [u8; 4] }
+struct Tgt { br: Sid, mac: [u8; 6], ifc: Ifc, addr: [u8; 4] }
+
+/// The IP packet in frame `f` for the rules, came in through `iif`.
+pub(crate) fn rule_pkt(f: &[u8], iif: Ifc, again: bool) -> Option<nfnl::Pkt<'_>> { Some(nfnl::Pkt { iif, again, ..nfnl::Pkt::of(f.get(14..)?)? }) }
 
 /// The ns-0 bridge whose subnet holds `ip`.
 fn bridge_for(ip: [u8; 4]) -> Option<Tgt> {
@@ -981,21 +999,21 @@ fn bridge_for(ip: [u8; 4]) -> Option<Tgt> {
         if b.kind != VifKind::Bridge || b.netns != 0 { continue; }
         if let Some(&(a, p)) = b.addrs.iter().find(|&&(a, p)| a != ip && u32::from_be_bytes(a) & mask(p) == u32::from_be_bytes(ip) & mask(p)) {
             let _ = p;
-            let mut name = [0u8; 16];
-            let n = b.name.len().min(16);
-            name[..n].copy_from_slice(&b.name[..n]);
-            return Some(Tgt { br: i as Sid, mac: b.mac, name, addr: a });
+            return Some(Tgt { br: i as Sid, mac: b.mac, ifc: Ifc::new(&b.name, b.ifindex), addr: a });
         }
     }
     None
 }
 
-/// Zero-padded interface name of ns-0 bridge `br` (for `meta oifname`).
-pub(crate) fn br_name(br: Sid) -> [u8; 16] {
+/// Bridge `br` of the initial namespace as rules see it.
+pub(crate) fn br_if(br: Sid) -> Ifc {
     let v = crate::vif::VIFS.lock();
-    let mut o = [0u8; 16];
-    if let Some(b) = v.get(br as usize).and_then(|x| x.as_ref()) { let n = b.name.len().min(16); o[..n].copy_from_slice(&b.name[..n]); }
-    o
+    v.get(br as usize).and_then(|x| x.as_ref()).map_or(Ifc::NONE, |b| Ifc::new(&b.name, b.ifindex))
+}
+
+/// NIC `nic` as rules see it.
+pub(crate) fn nic_if(nic: u8) -> Ifc {
+    drivers::netdev::get(nic as usize).map_or(Ifc::NONE, |n| Ifc::new(n.name().as_bytes(), n.ifindex()))
 }
 
 fn rewrite_dst(f: &mut Vec<u8>, p: &Pkt, ip: [u8; 4], port: u16) {
@@ -1008,15 +1026,17 @@ fn is_new_flow(p: &Pkt) -> bool { p.proto == PROTO_UDP || (p.proto == PROTO_TCP 
 
 /// A new packet from the NIC to an address of this host: PREROUTING DNAT, then FORWARD must accept.
 /// Creates an In entry. 0 = not ours (pass to the stack), 1 = dropped, 2 = entry created.
-fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8]) -> u8 {
+fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) -> u8 {
     if !is_new_flow(p) || !crate::iface::is_nic_addr(p.dst) { return 0; }
-    let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, oif: [0; 16], mark: 0, local: true, v6: None };
-    let (acc, nat) = crate::nfnl::eval(0, crate::nfnl::H_PRE, &mut m);
-    let crate::nfnl::Nat::Dnat(cip, cport) = nat else { return if acc { 0 } else { 1 } };
-    let cport = if cport == 0 { p.dport } else { cport };
+    let Some(mut m) = rule_pkt(frame, nic_if(nic), again) else { return 1 };
+    m.local = true;
+    let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
+    let nfnl::Nat::Dnat(cip, _) = nat else { return if acc { 0 } else { 1 } };
+    let cport = m.dport;
     let Some(t) = bridge_for(cip) else { return 1 };
-    m.dst = cip; m.dport = cport; m.oif = t.name;
-    if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { return 1; }
+    if frame[22] <= 1 { return 1; }
+    // The source address is kept, whatever postrouting asks for.
+    if nfnl::routed(0, &mut m, t.ifc).is_none() { return 1; }
     if st.ct.len() >= CT_CAP || st.ct.iter().filter(|e| e.kind == 1).count() >= CT_CAP / 2 { return 1; }
     let Some((cmac, port)) = st.lrn.iter().find(|l| l.br == t.br && l.ip == cip).map(|l| (l.mac, l.port)) else {
         // Unknown MAC: ask for it and hold the frame; the ARP reply replays it (else the peer's retransmit finds it).
@@ -1029,13 +1049,13 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8]) -> u8 {
     };
     st.ct.push(Ct { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
         nic, nicip: p.dst, last: now, replied: false, tst: 0, fins: 0,
-        kind: 1, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6] });
+        kind: 1, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark: m.ctmark });
     2
 }
 
 /// A container's packet answering an In flow: source becomes nicip:H, out of the NIC.
 fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
-    if !USED.load(Ordering::Relaxed) && !crate::nfnl::has_tables(0) { return false; }
+    if !USED.load(Ordering::Relaxed) && !nfnl::has_tables(0) { return false; }
     let mut st = FWD.lock();
     let now = sched::monotonic_ns();
     let Some(e) = st.ct.iter_mut().find(|e| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
@@ -1043,12 +1063,14 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
     e.last = now; e.replied = true;
     if p.proto == PROTO_TCP { tcp_step(e, p.flags, false); }
     let (nic, nicip, nat) = (e.nic, e.nicip, e.nat);
-    if crate::nfnl::has_tables(0) {
-        let mut oif = [0u8; 16]; oif[..4].copy_from_slice(b"eth0");
-        let mut m = crate::nfnl::Pkt { rel: false, est: true, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, oif, mark: 0, local: false, v6: None };
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
-    }
     if f[22] <= 1 { return true; }
+    if nfnl::has_tables(0) {
+        let Some(mut m) = rule_pkt(f, br_if(br), false) else { return true };
+        (m.ct, m.reply, m.ctmark) = (nfnl::CT_EST, true, e.mark);
+        let ok = nfnl::follow(0, &mut m, None, nic_if(nic));
+        e.mark = m.ctmark;
+        if !ok { stat(S_ING_NFT); return true; }
+    }
     let Some((_, nh, _)) = crate::iface::nic_route(p.dst) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     f[22] -= 1;
@@ -1066,7 +1088,7 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
 
 /// Hairpin: container -> an address of this host with a DNAT rule. The target gets the packet from the
 /// egress bridge's own address (masquerade, as netavark's SETMARK rules ask) and a NAT port.
-fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
+fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool) -> bool {
     let now = sched::monotonic_ns();
     let mut st = FWD.lock();
     let mut hit = st.ct.iter().position(|e| (e.kind == 2 || e.kind == 3) && e.proto == p.proto && e.br == br && e.port == port
@@ -1080,16 +1102,21 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
     let existed = hit.is_some();
     if hit.is_none() {
         if !is_new_flow(p) || !host_local(p.dst) || st.ct.len() >= CT_CAP { return false; }
-        let mut m = crate::nfnl::Pkt { rel: false, est: false, l4: p.proto, src: p.src, dst: p.dst, sport: p.sport, dport: p.dport, oif: [0; 16], mark: 0, local: true, v6: None };
-        let (_, nat) = crate::nfnl::eval(0, crate::nfnl::H_PRE, &mut m);
-        let crate::nfnl::Nat::Dnat(cip, cport) = nat else { return false };
-        let cport = if cport == 0 { p.dport } else { cport };
-        let Some(t) = bridge_for(cip) else { return false };
-        m.dst = cip; m.dport = cport; m.oif = t.name;
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { return true; }
+        let Some(mut m) = rule_pkt(f, br_if(br), again) else { return true };
+        m.local = true;
+        let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
+        let nfnl::Nat::Dnat(cip, _) = nat else { return !acc };
+        let (cport, Some(t)) = (m.dport, bridge_for(cip)) else { return false };
+        if f[22] <= 1 { return true; }
         // Masquerade (netavark SETMARK: same-network clients) rewrites the source; an unmarked
         // cross-network flow is DNATed and routed with the client's own address (kind 3).
-        let masq = crate::nfnl::eval(0, crate::nfnl::H_POST, &mut m).1 == crate::nfnl::Nat::Masq;
+        let masq = match nfnl::routed(0, &mut m, t.ifc) {
+            None => { stat(S_ING_NFT); return true }
+            // Also for another address of this host (podman's outbound_addr): the target answers to the bridge's.
+            Some(nfnl::Nat::Masq | nfnl::Nat::Snat(_)) => true,
+            Some(_) => false,
+        };
+        let mark = m.ctmark;
         let Some((tmac, tps)) = st.lrn.iter().find(|l| l.br == t.br && l.ip == cip).map(|l| (l.mac, l.port)) else {
             if st.park.iter().filter(|q| q.br == t.br && q.ip == cip).count() < PARK_PER_IP && st.park.len() < PARK_TOTAL {
                 // Hold the SYN until the ARP reply teaches us the MAC; `divert` replays it (also across bridges).
@@ -1104,7 +1131,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
             drivers::netdev::kick(); // else the ARP request waits for the next housekeeping tick (~450 ms)
             return true;
         };
-        let claimed = crate::nfnl::dnat_ports(0);
+        let claimed = nfnl::dnat_ports(0);
         let mut cand = None;
         if !masq { cand = Some(0); } else {
         for _ in 0..NAT_SPAN {
@@ -1116,22 +1143,28 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt) -> bool {
         let cmac: [u8; 6] = f[6..12].try_into().unwrap();
         st.ct.push(Ct { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport: p.dport,
             nic: 0, nicip: t.addr, last: now, replied: false, tst: 0, fins: 0,
-            kind: if masq { 2 } else { 3 }, tip: cip, tport: cport, tbr: t.br, tps, tmac, tbmac: t.mac });
+            kind: if masq { 2 } else { 3 }, tip: cip, tport: cport, tbr: t.br, tps, tmac, tbmac: t.mac, mark });
         hit = Some(st.ct.len() - 1);
     }
     USED.store(true, Ordering::Relaxed);
     let i = hit.unwrap();
-    if existed && crate::nfnl::has_tables(0) {
-        // Established hairpin flows traverse FORWARD too (post-DNAT addresses, the target's bridge as oif).
-        let e = &st.ct[i];
-        let mut m = if !rev {
-            crate::nfnl::Pkt { rel: false, est: e.replied, l4: p.proto, src: p.src, dst: e.tip, sport: p.sport, dport: e.tport, oif: br_name(e.tbr), mark: 0, local: false, v6: None }
-        } else {
-            crate::nfnl::Pkt { rel: false, est: true, l4: p.proto, src: e.tip, dst: e.cip, sport: e.tport, dport: e.cport, oif: br_name(e.br), mark: 0, local: false, v6: None }
-        };
-        if !crate::nfnl::eval(0, crate::nfnl::H_FWD, &mut m).0 { stat(S_ING_NFT); return true; }
-    }
     if f[22] <= 1 { return true; }
+    if existed && nfnl::has_tables(0) {
+        // Established hairpin flows go past the rules too (in FORWARD with the translated destination).
+        let e = &mut st.ct[i];
+        let Some(mut m) = rule_pkt(f, br_if(br), again) else { return true };
+        m.ctmark = e.mark;
+        let (to, oif) = if !rev {
+            (m.ct, m.local) = (nfnl::ct_state(e.replied), true);
+            (nfnl::Nat::Dnat(e.tip, e.tport), e.tbr)
+        } else {
+            (m.ct, m.reply, m.local) = (nfnl::CT_EST, true, e.kind == 2);
+            (nfnl::Nat::Dnat(e.cip, e.cport), e.br)
+        };
+        let ok = nfnl::follow(0, &mut m, Some(to), br_if(oif));
+        e.mark = m.ctmark;
+        if !ok { stat(S_ING_NFT); return true; }
+    }
     f[22] -= 1;
     let o = 14 + p.ihl;
     let e = &mut st.ct[i];

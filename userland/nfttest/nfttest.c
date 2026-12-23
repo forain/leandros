@@ -121,6 +121,10 @@ int main(void)
     scenario("e_internal", cap_e);
     scenario("g_two_nets_a", cap_ga);
     scenario("g_two_nets_b", cap_gb);
+    /* netavark 2: connection marks, incoming interfaces in the isolation chains, IPv6. */
+    scenario("v2 one port", cap_v2port);
+    scenario("v2 dual stack, isolated, a port and a range", cap_v2dual);
+    scenario("v2 after teardown", cap_v2td);
 
     /* idempotence: netavark re-adds the skeleton on every run; nothing may duplicate. */
     run("nft flush ruleset 2>&1", out, sizeof out);
@@ -219,10 +223,57 @@ int main(void)
     CHECK("flush chain then delete", run("nft flush chain inet t a && nft delete chain inet t b && nft delete chain inet t a", out, sizeof out) == 0);
     CHECK("delete table", run("nft delete table inet t && nft -j list ruleset | grep -vq '\"table\"'", out, sizeof out) == 0);
 
+    /* jump graph, checked at commit: a loop and more than 16 levels are refused and nothing is added. */
+    run("nft flush ruleset 2>&1", out, sizeof out);
+    rc = run("nft add table inet t && nft add chain inet t base '{ type filter hook forward priority 0; }' && "
+             "nft add chain inet t a && nft add chain inet t b && nft add rule inet t base jump a && nft add rule inet t a jump b", out, sizeof out);
+    CHECK("jump chain accepted", rc == 0);
+    run("nft list ruleset 2>&1", want, sizeof want);
+    CHECK("chain that jumps to itself refused", run("nft add rule inet t a jump a 2>&1", out, sizeof out) != 0);
+    CHECK("loop over two chains refused", run("nft add rule inet t b goto a 2>&1", out, sizeof out) != 0);
+    CHECK("jump to a base chain refused", run("nft add rule inet t b jump base 2>&1", out, sizeof out) != 0);
+    run("nft list ruleset 2>&1", got, sizeof got);
+    CHECK("ruleset unchanged after the refusals", strcmp(got, want) == 0 && strstr(got, "jump b") != NULL);
+    for (int n = 15; n <= 16; n++) {  /* the base chain is one level */
+        static char deep[8192];
+        size_t o = snprintf(deep, sizeof deep, "flush ruleset\ntable inet t {\n");
+        for (int i = n; i >= 1; i--)
+            o += snprintf(deep + o, sizeof deep - o, i == n ? "chain c%d { }\n" : "chain c%d { jump c%d; }\n", i, i + 1);
+        snprintf(deep + o, sizeof deep - o, "chain base { type filter hook forward priority 0; jump c1; }\n}\n");
+        wfile("/tmp/nft-deep.nft", deep);
+        rc = run("nft -f /tmp/nft-deep.nft 2>&1", out, sizeof out);
+        CHECK(n == 15 ? "16 levels accepted" : "17 levels refused", (rc == 0) == (n == 15));
+    }
+
+    /* a chain whose drops would have no effect is refused, not loaded in vain; forward chains filter, others may accept. */
+    run("nft flush ruleset 2>&1", out, sizeof out);
+    CHECK("input chain with policy drop refused",
+          run("printf 'table inet fw { chain in { type filter hook input priority 0; policy drop; tcp dport 22 accept; } }' | nft -f - 2>&1", out, sizeof out) != 0);
+    CHECK("output chain with a drop rule refused",
+          run("printf 'table inet fw { chain o { type filter hook output priority 0; tcp dport 25 drop; } }' | nft -f - 2>&1", out, sizeof out) != 0);
+    CHECK("nothing of them is listed", run("nft list ruleset 2>&1", got, sizeof got) == 0 && strstr(got, "table") == NULL);
+    CHECK("forward chain with policy drop accepted",
+          run("printf 'table inet fw { chain f { type filter hook forward priority 0; policy drop; tcp dport { 80-90, 443 } accept; } }' | nft -f - 2>&1", out, sizeof out) == 0);
+    CHECK("input chain that accepts accepted",
+          run("nft add chain inet fw in '{ type filter hook input priority 0; policy accept; }' && nft add rule inet fw in tcp dport 22 accept", out, sizeof out) == 0);
+
     /* an expression outside the supported subset is refused loudly. */
     run("nft flush ruleset 2>&1", out, sizeof out);
     run("nft add table inet t && nft add chain inet t c", out, sizeof out);
     CHECK("unsupported expression refused (limit)", run("nft add rule inet t c limit rate 1/second accept 2>&1", out, sizeof out) != 0);
+    CHECK("meta key that is not evaluated refused (cpu)", run("nft add rule inet t c meta cpu 0 drop 2>&1", out, sizeof out) != 0);
+    CHECK("header that is not evaluated refused (ether saddr)", run("nft add rule inet t c ether saddr 02:00:00:00:00:01 drop 2>&1", out, sizeof out) != 0);
+    CHECK("interfaces, flags, icmp type, flow state and mark, counter accepted",
+          run("nft add rule inet t c iifname 'pod*' oifname != eth0 counter drop 2>&1 && nft add rule inet t c iif lo accept 2>&1 && "
+              "nft add rule inet t c 'tcp flags & (syn|ack) == syn' drop 2>&1 && nft add rule inet t c icmp type echo-request accept 2>&1 && "
+              "nft add rule inet t c ct state established,related ct mark 0x1 accept 2>&1", out, sizeof out) == 0);
+    CHECK("dnat to a range of ports accepted, to a range of addresses refused",
+          run("nft add table ip t2 2>&1 && nft add chain ip t2 p '{ type nat hook prerouting priority -100 ; }' 2>&1 && "
+              "nft add rule ip t2 p tcp dport 5000-5002 dnat to 10.9.9.9:5000-5002 2>&1", out, sizeof out) == 0
+          && run("nft add rule ip t2 p dnat to 10.9.9.8-10.9.9.9 2>&1", out, sizeof out) != 0
+          && run("nft delete table ip t2 2>&1", out, sizeof out) == 0);
+    CHECK("nft -c reports what a load would refuse", run("nft -c 'add chain inet t j; add rule inet t j jump j' 2>&1", out, sizeof out) != 0
+          && run("nft list chain inet t j 2>&1", out, sizeof out) != 0);
     run("nft flush ruleset 2>&1", out, sizeof out);
 
     /* a new network namespace starts without rules, also when it gets the id of one that died with some. */

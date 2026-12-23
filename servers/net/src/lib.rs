@@ -13,6 +13,9 @@ pub mod pollwake;
 pub mod rtnetlink;
 mod addrcheck;
 mod nlsock;
+mod nfeval;
+mod nfpkt;
+mod nftrack;
 mod nfnl;
 mod iface;
 mod ip6;
@@ -134,6 +137,20 @@ fn tx_held_episode(id: usize, now_ms: i64, held: u64) {
         let _ = (id, held);
         for &b in b"netd: tx held >2 s (see tx_held in /proc/net)\n" { unsafe { arch_serial_putc(b); } }
     }
+}
+
+/// The secret of the flow table (`nftrack`).
+fn flow_seed() -> u64 { let mut b = [0u8; 8]; sched::random::fill(&mut b); u64::from_ne_bytes(b) }
+
+/// One line on the serial console. Users can cause these: after a burst of eight, one in five seconds.
+pub(crate) fn console_line(msg: &str) {
+    const EACH_NS: u64 = 5_000_000_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = sched::monotonic_ns();
+    let take = |t: u64| (t <= now).then(|| t.max(now.saturating_sub(7 * EACH_NS)) + EACH_NS);
+    if NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, take).is_err() { return; }
+    extern "C" { fn arch_serial_putc(c: u8); }
+    for &b in msg.as_bytes().iter().chain(b"\n") { unsafe { arch_serial_putc(b); } }
 }
 
 fn dbg(msg: &str) {
@@ -3677,7 +3694,7 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
         }
     }
 
-    if fwd::nic_rx(netif.id, &buf[..len]) { return Rx::Elsewhere; }
+    if fwd::nic_rx(netif.id, &buf[..len], false) { return Rx::Elsewhere; }
     let mut data = alloc::vec![0u8; len];
     data.copy_from_slice(&buf[..len]);
     // Weak host: a unicast packet for another interface's address
@@ -6100,13 +6117,13 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
             let d = a.0;
             if !fwd::host_local(d) { return (ip, ep) }
             let src = if d[0] == 127 { [127, 0, 0, 1] } else { d };
-            (nfnl::Pkt { rel: false, est: false, l4, src, dst: d, sport: 0, dport: ep.port, oif: [0; 16], mark: 0, local: true, v6: None }, false)
+            (nfnl::Pkt { l4, src, dst: d, dport: ep.port, oif: nfnl::Ifc::LO, local: true, ..nfnl::Pkt::BLANK }, false)
         }
         IpAddress::Ipv6(a) => {
             let d = a.0;
             let lo = d == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
             if !lo && !ip6::is_host6(&d) { return (ip, ep) }
-            (nfnl::Pkt { rel: false, est: false, l4, src: [0; 4], dst: [0; 4], sport: 0, dport: ep.port, oif: [0; 16], mark: 0, local: true, v6: Some((d, d)) }, true)
+            (nfnl::Pkt { l4, dport: ep.port, oif: nfnl::Ifc::LO, local: true, v6: Some((d, d)), ..nfnl::Pkt::BLANK }, true)
         }
     };
     let (acc, nat) = nfnl::eval(0, nfnl::H_OUT, &mut m);
