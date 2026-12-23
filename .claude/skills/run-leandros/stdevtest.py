@@ -155,6 +155,29 @@ def main():
               f"{g3('FDU_RC')} {g3('FDLINK')!r} stray={g3('STRAY')}")
         check("double_mount_alias_cwd_ebusy", g3("CWDB_RC") not in ("", "0") and g3("FDU2_RC") == "0" and g3("FDU3_RC") == "0" and "DONE3" in out3,
               f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
+        # Each mount is a mount of its own (card f2fs-double-mount-leftovers): the volume's device number in mountinfo, own
+        # flags, `ro` of the volume shown at both, files opened through one keep that one busy and not the other, and the
+        # flags of the one that stays survive the umount of the first.
+        rc, out4 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs -o nosuid,noexec /dev/{da} /mnt/dup; "
+                       "echo MIDEV $(grep -E ' /mnt/(sda|dup) ' /proc/self/mountinfo | cut -d' ' -f3 | sort -u | wc -l); "
+                       "opt() { grep \" $1 \" /proc/mounts | cut -d' ' -f4 | cut -d, -f1; }; "
+                       "mount -o remount,ro /mnt/sda; echo RO1 $(opt /mnt/sda) $(opt /mnt/dup); "
+                       "mount -o remount,rw /mnt/sda; echo RW1 $(opt /mnt/sda) $(opt /mnt/dup); echo z > /mnt/dup/own; echo RW1_WRITE=$?; "
+                       "exec 7< /mnt/dup/own; umount /mnt/dup; echo OPEN_DUP=$?; exec 7<&-; "
+                       "exec 7< /mnt/sda/own; umount /mnt/sda; echo OPEN_SDA=$?; exec 7<&-; "
+                       "printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/t; chmod 755 /mnt/sda/t; umount /mnt/sda; echo U4_RC=$?; "
+                       "/mnt/dup/t 2>/dev/null; echo NOEXEC_RC=$?; echo KEPT $(grep ' /mnt/dup ' /proc/mounts | grep -c nosuid); "
+                       f"umount /mnt/dup; echo U5_RC=$?; mount -t f2fs /dev/{da} /mnt/dup; /mnt/dup/t; echo EXEC_RC=$?; "
+                       "rm -f /mnt/dup/t /mnt/dup/own; umount /mnt/dup; echo DONE4", "120", timeout=200)
+        g4 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out4, re.M) or [None, ""])[1].strip()
+        check("double_mount_mountinfo_dev", g4("MIDEV") == "1", g4("MIDEV"))
+        check("double_mount_ro_shown_at_both", g4("RO1") == "ro ro" and g4("RW1") == "rw rw" and g4("RW1_WRITE") == "0",
+              f"{g4('RO1')!r} {g4('RW1')!r} {g4('RW1_WRITE')}")
+        check("double_mount_open_file_ebusy", g4("OPEN_DUP") not in ("", "0") and g4("OPEN_SDA") not in ("", "0") and g4("U4_RC") == "0",
+              f"{g4('OPEN_DUP')} {g4('OPEN_SDA')} {g4('U4_RC')}")
+        check("double_mount_flags_survive_promotion", g4("NOEXEC_RC") == "126" and g4("KEPT") == "1", f"{g4('NOEXEC_RC')} {g4('KEPT')}")
+        check("double_mount_flags_end_with_mount", g4("U5_RC") == "0" and g4("EXEC_RC") == "0" and "DONE4" in out4,
+              f"{g4('U5_RC')} {g4('EXEC_RC')} {out4.strip()[-200:] if 'DONE4' not in out4 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)

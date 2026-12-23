@@ -479,6 +479,9 @@ fn exec_file_wfault_around(cap: usize) -> bool {
     fscore::fast::wfault_around(e.port)
 }
 
+/// Number of program images held open on the mount on `port`.
+fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().filter(|e| e.port == port).count() }
+
 /// True when a live mapping (or one being set up) still names a file of the mount on `port`.
 pub(crate) fn mmap_files_on_port(port: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
@@ -11276,8 +11279,9 @@ fn do_mount(
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
             core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
         };
-        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
-        if vfs::mount_at_prefix(t).is_none() {
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance
+        // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, below).
+        if flags & 4096 == 0 && vfs::mount_at_prefix(t).is_none() {
             let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
                 .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
             if let Some(e) = inst {
@@ -11985,7 +11989,12 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
             vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
             0
         }
-        f2fs_server::MountRes::Attached => 0,
+        f2fs_server::MountRes::Attached => {
+            // The further mount's own flags (its nosuid is set with the attachment).
+            let fl = ns0_mnt_flags(c.flags & !1 | read_only as usize);
+            if fl != 0 { vfs::alias::set_flags(c.target.ns_bytes(), fl); }
+            0
+        }
         f2fs_server::MountRes::Busy => -16, // EBUSY
         f2fs_server::MountRes::Failed(e) => e,
     }
@@ -12751,6 +12760,8 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let t = target_path.ns_bytes();
         let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
         if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
+        // Files opened through this mount (the whole volume's are not its business). Mappings carry no mount: not seen.
+        if vfs::alias::opened_at(t) != 0 { return -16; }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
@@ -12800,15 +12811,22 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
     let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
     let plain = !force && !detach;
     // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
-    // goes away, and only a task whose cwd/root lies below THIS mount point makes that busy (open files are the volume's).
+    // goes away, and only a cwd or root below THIS mount point or a file opened through it makes that busy.
+    let left = || if let Some(p) = vfs::mount_prefix_by_port(port) {
+        vfs::inotify_mount_moved(target_str.as_bytes(), p.as_bytes());
+    };
     if f2fs_server::has_other_mounts(target_str) {
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
             if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
+            // Open files record the further mount they were opened through; the rest came through this one. Program
+            // images record none: not counted. The further mounts first: a close in between then only hides a file.
+            let others = vfs::alias::opened_through_f2fs_mounts_of(target_str.as_bytes()) + exec_files_on_port(port);
+            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others { return Some(-16); }
         }
         if let Some(r) = f2fs_server::leave_shared(target_str) {
-            if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+            if r == 0 { left(); }
             return Some(r);
         }
     }
@@ -12833,7 +12851,9 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         }
         // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
         if f2fs_server::has_other_mounts(target_str) {
-            return Some(f2fs_server::leave_shared(target_str).unwrap_or(-16));
+            let r = f2fs_server::leave_shared(target_str).unwrap_or(-16);
+            if r == 0 { left(); }
+            return Some(r);
         }
     }
     let range = fscore::fast::key_range_of_port(port);
@@ -12849,6 +12869,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         Some(0) => {
             // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.
             if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
+            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
             if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
             Some(0)
         }

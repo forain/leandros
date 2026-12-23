@@ -9176,11 +9176,16 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
     }
     for mp in others {
         let ms = mounts[slot_idx].as_deref_mut()?;
-        let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new| {
+        let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new, flags, suid| {
+            // Read-only on this mount alone (a bind remount): the volume has no such state to take over.
+            if flags & vfs_server::mnt::MNT_RDONLY != 0 && !ms.read_only { return false; }
             let Ok(n) = core::str::from_utf8(new) else { return false };
             let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
             if !vfs_server::rename_mount(mount_point, n) { return false; }
             ms.mount_prefix = n;
+            // The mount that stays keeps its own flags, not those of the one that left.
+            vfs_server::set_mount_nosuid(n, !suid);
+            vfs_server::set_mount_noexec(n, flags & vfs_server::mnt::MNT_NOEXEC != 0);
             true
         });
         if moved { return Some(0); }
@@ -9371,7 +9376,11 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
     }
     drop(mounts);
     // The VFS mount table's copy, for /proc/mounts and statfs.
-    if found && rc == 0 { vfs_server::set_mount_rdonly_by_port(port, ro); fsimpl::remounted(port, ro); }
+    if found && rc == 0 {
+        vfs_server::set_mount_rdonly_by_port(port, ro);
+        if let Some(p) = vfs_server::mount_prefix_by_port(port) { vfs_server::alias::set_f2fs_rdonly(p.as_bytes(), ro); }
+        fsimpl::remounted(port, ro);
+    }
     if found { rc } else { -22 }
 }
 
