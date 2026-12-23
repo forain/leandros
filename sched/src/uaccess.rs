@@ -531,6 +531,14 @@ pub unsafe fn copy_raw_nofault(dst: *mut u8, src: *const u8, len: usize) -> usiz
     __uaccess_nf_copy(dst, src, len)
 }
 
+/// Store `v` at user address `ptr` as [`copy_raw_nofault`] does. False: not stored, or only a part of it if `ptr` is not
+/// aligned; also for a bad address.
+#[inline]
+pub fn write_user_u32_nofault(ptr: usize, v: u32) -> bool {
+    // SAFETY: the source is `v`; the destination is user memory, and the copy handles a fault.
+    ptr != 0 && user_range_ok(ptr, 4) && unsafe { copy_raw_nofault(ptr as *mut u8, v.to_ne_bytes().as_ptr(), 4) } == 0
+}
+
 /// Copy `len` bytes from user address `src` into kernel memory at `dst`.
 /// Returns the number of bytes not copied (`len` for a bad range).
 ///

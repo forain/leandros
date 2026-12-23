@@ -21777,12 +21777,11 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
 fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -> isize {
     let CloneReq { flags, stack: child_stack, ptid, ctid, tls, .. } = *req;
 
-    // The tid words are stored through the VMA tables inside clone_thread
-    // (no user access under RUN_QUEUE), which cannot fault a lazy page in.
-    // Make them resident here, with no lock held. musl's `&new->tid` shares
-    // a page with the `struct pthread` it has just initialised, so this is
-    // normally a no-op, but a pointer into an untouched mapping would
-    // otherwise be silently skipped.
+    // The tid words are stored under RUN_QUEUE, where no page can be brought
+    // in (`TidWords` in sched::clone lets go of the lock for that). Make them
+    // resident here, with no lock held: normally a no-op, as musl's
+    // `&new->tid` shares a page with the `struct pthread` it has just
+    // initialised.
     if flags & CLONE_PARENT_SETTID != 0 { prefault_user(ptid, 4); }
     if flags & CLONE_CHILD_SETTID  != 0 { prefault_user(ctid, 4); }
 

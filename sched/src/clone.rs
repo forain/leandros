@@ -180,8 +180,8 @@ pub struct ForkOpts {
     /// Mount namespace for the child; 0 = inherit the parent's.
     pub mntns: crate::ns::NsId,
     pub utsns: crate::ns::NsId,
-    /// CLONE_PARENT_SETTID: the word in the parent's memory that gets the child's tid (0 = none). The caller prefaults it
-    /// and `set_ctid`; an address that cannot be stored to is ignored, as on Linux.
+    /// CLONE_PARENT_SETTID: the word in the parent's memory that gets the child's tid (0 = none). It and
+    /// `set_ctid` should be present: they are stored under a spin lock at first; an address that cannot be stored to is ignored, as on Linux.
     pub ptid: usize,
     /// CLONE_CHILD_SETTID: the word in the child's memory that gets its tid (0 = none).
     pub set_ctid: usize,
@@ -206,6 +206,43 @@ fn join_fs_group(rq: &mut crate::runqueue::RunQueue, parent: u32, child: &mut ta
     child.cwd = p.cwd.clone();
     child.root = p.root.clone();
     child.umask = p.umask;
+}
+
+/// The tid words that clone stores in the caller's memory: (address or 0, value). Linux stores them when nothing can fail
+/// any more and before the child runs, and ignores an address that cannot be stored to. That moment is a hold of
+/// RUN_QUEUE, where no page can be brought in; if one is missing or was written back, the hold is given up for it.
+struct TidWords { words: [(usize, u32); 2], tries: u32 }
+
+impl TidWords {
+    fn new(words: [(usize, u32); 2]) -> Self {
+        let mut t = TidWords { words, tries: 0 };
+        // A word in two pages is stored whole or not at all: both must be writable.
+        if t.words.iter().any(|w| w.0 % mm::buddy::PAGE_SIZE > mm::buddy::PAGE_SIZE - 4) { t.keep_writable(); }
+        t
+    }
+    fn keep_writable(&mut self) {
+        for w in self.words.iter_mut().filter(|w| w.0 != 0) {
+            if super::with_current_address_space_mut(|a| a.range_writable(w.0, 4)) != Some(true) { w.0 = 0; }
+        }
+    }
+    /// With RUN_QUEUE held, in the hold that enqueues the child. False: let go of it, call [`Self::page_in`], start over.
+    fn store(&self) -> bool {
+        self.words.iter().all(|&(va, v)| va == 0 || crate::uaccess::write_user_u32_nofault(va, v)) || self.tries >= 8
+    }
+    /// Make the pages present and writable, as the caller's own store would; forget a word whose memory may not be written.
+    fn page_in(&mut self) {
+        // Reading a file may sleep, and a thread killed meanwhile has a half made child to give back.
+        let _finish = crate::ksync::MustFinish::new();
+        self.tries += 1;
+        for &(va, _) in &self.words { super::prefault_current_range(va, 4, false); }
+        self.keep_writable();
+    }
+}
+
+/// Will the hold of RUN_QUEUE that was to enqueue a child of `parent` refuse it?
+fn refused_locked(rq: &crate::runqueue::RunQueue, parent: u32, new_process: bool, pidns: crate::ns::NsId) -> bool {
+    super::group_exiting_locked(rq, parent) || super::admit_locked(rq, new_process) != 0
+        || (pidns != 0 && crate::ns::pid_dead_in_chain(pidns))
 }
 
 /// [`fork_current`] with clone flags applied (see [`ForkOpts`]).
@@ -597,28 +634,26 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         before_enqueue(child_pid);
         if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); }
 
-        // The tid words, before the child can run. The parent's is stored after the copy, so the child does not see it
-        // in memory that is not shared.
-        let put = |va: usize, v: u32| {
-            let _ = super::with_current_address_space_mut(|a| a.write_user_buf(va, &v.to_ne_bytes()));
-        };
-        if opts.ptid != 0 { put(opts.ptid, child_pid); }
+        // The tid words. The parent's is stored after the copy, so the child does not see it in memory that is not shared.
+        let own = (opts.ptid, child_pid);
+        let mut shared = (0, 0);
         if opts.set_ctid != 0 {
             // The child's own view: 1 when it is about to become a namespace init.
             let v = if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid };
             if let Some(a) = child.address_space.as_ref() {
                 // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
                 let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
-                // Shared memory is stored to through the parent, whose page the caller prefaulted: a file's page may
-                // need its filesystem first, and the walks over all address spaces do not find the child yet.
+                // Shared memory is stored to through the parent: a file's page may need its filesystem first, and the
+                // walks over all address spaces do not find the child yet.
                 match a.find(opts.set_ctid).map(|r| r.map_flags & mm::vmm::MAP_SHARED != 0) {
-                    Some(true) => put(opts.set_ctid, v),
+                    Some(true) => shared = (opts.set_ctid, v),
                     Some(false) => { let _ = a.write_user_buf(opts.set_ctid, &v.to_ne_bytes()); }
                     None => {}
                 }
             }
         }
         child.clear_child_tid = opts.clear_ctid;
+        let mut words = TidWords::new([own, shared]);
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
@@ -628,7 +663,12 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             use crate::aswalk::{Kind, FORKS_REDONE};
             let protect = !protected && walks.missed(Kind::Protect);
             let zap = !zapped && walks.missed(Kind::Zap);
-            if !(protect || zap) { break rq; }
+            if !(protect || zap) {
+                if refused_locked(&rq, parent_pid, true, pidns_target) || words.store() { break rq; }
+                drop(rq);
+                words.page_in();
+                continue;
+            }
             // A write-back or a truncate went through all processes while this child was in none of them. Do to the
             // whole child what the walk did to its pages; after that no walk of that kind has anything to do in it.
             drop(rq);
@@ -893,19 +933,14 @@ pub fn clone_thread(
         };
 
 
-        // Write child PID to ctid (CLONE_CHILD_SETTID) and ptid
-        // (CLONE_PARENT_SETTID). Both land before the child is enqueued, so
-        // neither side can observe a stale word: under CLONE_VM the parent's
-        // store is the child's view too.
-        // The caller prefaults the words. A bad pointer is ignored, as on Linux.
-        let put = |va: usize, v: u32| {
-            let _ = super::with_current_address_space_mut(|a| a.write_user_buf(va, &v.to_ne_bytes()));
-        };
-        if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-            // The child's own view: 1 when it is about to become a namespace init.
-            put(ctid, if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid });
-        }
-        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 { put(ptid, child_pid); }
+        // The tid words (CLONE_PARENT_SETTID, CLONE_CHILD_SETTID) are stored before the child is enqueued, so neither side
+        // can observe a stale one: under CLONE_VM the parent's store is the child's view too. The child's own number is
+        // 1 when it is about to become a namespace init, and comes second, as on Linux.
+        let mut words = TidWords::new([
+            (if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 }, child_pid),
+            (if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
+             if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid }),
+        ]);
 
         // ── Build and enqueue child task ──────────────────────────────────────
         let mut child = task::Task::new_kernel(
@@ -1003,7 +1038,12 @@ pub fn clone_thread(
         // fork/vfork, anything for clone, 0 for none); a thread never does.
         child.mm_borrowed = flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0;
         child.exit_signal = if flags & CLONE_THREAD == 0 { (flags & 0xff) as u8 } else { 0 };
-        let mut rq = super::lock_rq_room(1);
+        let mut rq = loop {
+            let rq = super::lock_rq_room(1);
+            if refused_locked(&rq, parent_pid, flags & CLONE_THREAD == 0, pidns_target) || words.store() { break rq; }
+            drop(rq);
+            words.page_in();
+        };
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
         if super::group_exiting_locked(&rq, parent_pid) {
