@@ -10069,7 +10069,7 @@ pub(crate) fn ns0_mountpoints() -> Result<Vec<Vec<u8>>, i32> {
     for r in TMPFS_ROOTS.iter() { push(&mut v, r.to_vec())?; }
     for p in [&b"/proc"[..], b"/dev", b"/dev/pts", b"/sys"] { push(&mut v, p.to_vec())?; }
     for (mp, ..) in alias::entries()? { push(&mut v, mp)?; }
-    for mp in alias::self_binds()? { push(&mut v, mp)?; }
+    for (mp, _) in alias::self_binds()? { push(&mut v, mp)?; }
     v.sort_unstable(); v.dedup(); // the stable sort allocates
     Ok(v)
 }
@@ -10844,25 +10844,25 @@ pub(crate) fn ns0_snapshot() -> Result<Vec<mnt::Mnt>, i32> {
 /// `nssb`: gets (mount point, superblock) of every bound nsfs file.
 fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mnt>, i32> {
     use fscore::room::{boxed, copy, push};
-    // (ns mountpoint, backing root, fstype, device, flags, place in the list)
-    let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8, usize)> = Vec::new();
-    let mut add = |mp: &[u8], root: &[u8], fs: &'static str, dev: &[u8], fl: u8| -> Result<(), i32> {
+    // (ns mountpoint, backing root, fstype, device, flags, place in the list, when it was made)
+    let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8, usize, u64)> = Vec::new();
+    let mut add = |mp: &[u8], root: &[u8], fs: &'static str, dev: &[u8], fl: u8, made: u64| -> Result<(), i32> {
         let n = raw.len() + 1;
-        push(&mut raw, (copy(mp)?, copy(root)?, fs, copy(dev)?, fl, n))
+        push(&mut raw, (copy(mp)?, copy(root)?, fs, copy(dev)?, fl, n, made))
     };
     let mut have_root = false;
     for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
         let fl = mount_flags(&m);
-        add(m.prefix.as_bytes(), m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl)?;
+        add(m.prefix.as_bytes(), m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl, m.made)?;
     }
-    if !have_root { add(b"/", b"/", "rootfs", b"rootfs", 0)?; } // the shortest one, so first after the sort
-    for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", 0)?; }
+    if !have_root { add(b"/", b"/", "rootfs", b"rootfs", 0, 0)?; } // the shortest one, so first after the sort
+    for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", 0, 0)?; }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         if p == b"/dev" { continue; }
-        add(p, p, fs, fs.as_bytes(), 0)?;
+        add(p, p, fs, fs.as_bytes(), 0, 0)?;
     }
-    for (mp, src, fs, dev) in alias::entries()? {
+    for (mp, src, fs, dev, made) in alias::entries()? {
         // A bound nsfs file: the copy takes its own namespace reference,
         // owned by a superblock of its own (dropped with the last copy).
         if let Some((_, id)) = alias::ns_src(&src) {
@@ -10872,12 +10872,12 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
             match mnt::nsfs_sb_new(id) { Ok(sb) => nssb.push((mp, sb)), Err(e) => { sched_ns_put(id); return Err(e); } }
         }
         let xf = alias::shown_flags(&mp);
-        add(&mp, &src, fs, &dev, mnt::MNT_NOSUID | xf)?;
+        add(&mp, &src, fs, &dev, mnt::MNT_NOSUID | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
-    for mp in alias::self_binds()? {
+    for (mp, made) in alias::self_binds()? {
         let xf = alias::shown_flags(&mp);
-        add(&mp, &mp, "none", b"none", mnt::MNT_NOSUID | xf)?;
+        add(&mp, &mp, "none", b"none", mnt::MNT_NOSUID | xf, made)?;
     }
     // Parents: the deepest earlier-or-equal mountpoint covering ours (the
     // root first, so "/" is its own tree root and later duplicates overmount).
@@ -10895,7 +10895,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
             }
         };
         let pg = mnt::ns0_prop(&r.0);
-        let mut m = mnt::Mnt { id: base + i as u32, parent: pid, mp: boxed(rel)?, root: boxed(&r.1)?,
+        let mut m = mnt::Mnt { id: base + i as u32, made: r.6, parent: pid, mp: boxed(rel)?, root: boxed(&r.1)?,
             sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1))
                 .or_else(|| if alias::ns_src(&r.1).is_some() { nssb.iter().find(|e| e.0 == r.0).map(|e| e.1) } else { None }).unwrap_or(0), flags: r.4, locked: 0, group: pg.0, master: pg.1, unbindable: pg.2, fstype: r.2,
             device: boxed(&r.3)?, opts: Default::default(), pin: None, vgen: 0 };

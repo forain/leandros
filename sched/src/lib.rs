@@ -2277,6 +2277,10 @@ pub fn shared_may_write_all(caps: &[usize]) -> usize {
 pub fn mapped_via(via: u64, write: bool) -> bool {
     mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via(via, write)) > 0
 }
+/// Does a process map a built-in memory file opened through a mount that `f` accepts?
+pub fn mapped_via_any(f: &dyn Fn(u64) -> bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via_any(f)) > 0
+}
 
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping

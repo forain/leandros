@@ -563,6 +563,11 @@ pub(crate) fn mmap_files_on_port(port: u32) -> bool {
 pub(crate) fn mapped_through(ns: u16, mnt: u32) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
 }
+/// Is a file mapped that was opened through a mount with an id in `first..first + n` of any namespace but the first?
+pub(crate) fn mapped_in_ns(first: u32, n: u32) -> bool {
+    let is = |ns: u16, id: u32| ns != 0 && ns != u16::MAX && id.wrapping_sub(first) < n;
+    MMAP_FILES.lock().v.iter().flatten().any(|e| is(e.via.mnt.0, e.via.mnt.1)) || sched::mapped_via_any(&|v| is((v >> 32) as u16, v as u32))
+}
 /// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
 fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
 
@@ -8146,6 +8151,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // The held handle stays open (tmp_hold) until the image is loaded.
     let mut tmp_img: Option<u64> = None; // vmo
     let mut tmp_hold: Option<ExecProbe> = None;
+    let img_via = match &probe { Some(p) if tmpkind => via_word(exec_mnt(p.key, p.fd, &kpath)), _ => 0 };
     if exec_cap == 0 && tmpkind {
         if let Some(p) = probe.take() {
             if let Some(hdr) = exec_header_held(p.key, p.fd, true, &p.buf) {
@@ -8293,6 +8299,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // below runs the loader again and would otherwise reset heap_start to sit
     // after INTERP_BASE (768 MiB) instead of after the ~2 MiB main image.
     let main_heap = new_as.heap_start;
+    // A program in a built-in memory file keeps the mount it was started through busy (one of a file system has its entry in
+    // EXEC_FILES or MMAP_FILES).
+    if img_via != 0 { new_as.set_image_via(img_via); }
 
     // ── Dynamic interpreter (PT_INTERP) ────────────────────────────────────────
     // A dynamic binary names an interpreter (musl's ld.so, itself ET_DYN). The
