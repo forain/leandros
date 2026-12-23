@@ -358,7 +358,11 @@ mod tests {
         assert!(r.get("fuse.sshfs").is_some());
         assert_eq!(r.get("fuseblk.ntfs").map(|t| t.name()), Some("fuseblk"));
         assert!(r.get("fusey.x").is_none());
-        assert!(r.get("ext4").is_none());
+        for t in ["ext2", "ext3", "ext4"] {
+            let f = r.get(t).unwrap().flags().0;
+            assert!(f & FsTypeFlags::REQUIRES_DEV != 0 && f & FsTypeFlags::USERNS_MOUNT == 0, "{t}");
+        }
+        assert!(r.get("btrfs").is_none());
         assert_eq!(r.register(Arc::new(Legacy(&BUILTIN[0]))), Err(EEXIST));
         let mut c = FsContext::new("tmpfs");
         c.set_string(TMPFS, "source", "x").unwrap();
