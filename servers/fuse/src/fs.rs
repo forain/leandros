@@ -685,13 +685,18 @@ impl FileOps for FuseFs {
         self.fallocate_fh(ino, fh, mode, off, len, &Self::cx_now())
     }
     fn fallocate_fh(&self, ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
+        const KEEP_SIZE: u32 = 1;
+        const PUNCH_HOLE: u32 = 2;
+        const ZERO_RANGE: u32 = 0x10;
         self.known(ino)?;
+        // Linux fuse_file_fallocate: the modes that move data (COLLAPSE_RANGE, INSERT_RANGE) never reach the daemon.
+        if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 { return Err(EOPNOTSUPP); }
         let mut b = [0u8; 32];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p64(&mut b, 16, len); p32(&mut b, 24, mode);
         let _ = self.flush_inode(ino, None);
         self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b])?;
-        // Hole punch / zero / collapse / insert change data under the cache; a size extension changes attributes.
-        if mode & (2 | 8 | 0x10 | 0x20) != 0 { self.pc_drop_all(ino); }
+        // Hole punch and zero range change data under the cache; a size extension changes attributes.
+        if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { self.pc_hole(ino, off, len); }
         self.sv.drop_inode(ino.0);
         Ok(())
     }
