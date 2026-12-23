@@ -688,7 +688,8 @@ unsafe fn symlink_exchange() {
     syscall3(SYMLINKAT, b"/tmp/memfsx\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/lnk_tmp\0".as_ptr() as usize);
     let x1 = rn(b"/tmp/memfsmnt/lnk_f2fs/a\0", b"/tmp/memfsmnt/lnk_f2fs/b\0", 2);
     let w1 = rn(b"/tmp/memfsmnt/lnk_f2fs/a\0", b"/tmp/memfsmnt/lnk_f2fs/b\0", 4);
-    verdict(b"symlink_f2fs_exchange_einval", x1 == EINVAL && w1 == EINVAL && &rd(b"/home/.memfsx/a\0") == b"AAAA" && &rd(b"/home/.memfsx/b\0") == b"BBBB");
+    // f2fs exchanges names, and has no whiteouts.
+    verdict(b"symlink_f2fs_exchange", x1 == 0 && w1 == EINVAL && &rd(b"/home/.memfsx/a\0") == b"BBBB" && &rd(b"/home/.memfsx/b\0") == b"AAAA");
     let x2 = rn(b"/tmp/memfsmnt/lnk_tmp/a\0", b"/tmp/memfsmnt/lnk_tmp/b\0", 2);
     let w2 = rn(b"/tmp/memfsmnt/lnk_tmp/a\0", b"/tmp/memfsmnt/lnk_tmp/b\0", 4);
     verdict(b"symlink_tmpfs_exchange_einval", x2 == EINVAL && w2 == EINVAL && &rd(b"/tmp/memfsx/a\0") == b"AAAA" && &rd(b"/tmp/memfsx/b\0") == b"BBBB");

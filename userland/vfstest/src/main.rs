@@ -1582,7 +1582,8 @@ unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8], flags: &[usize]
         write(fd, d.as_ptr(), 3);
         close(fd);
     }
-    let refused = flags.iter().all(|&f| syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, f) == -22);
+    let refused = flags.iter().all(|&f| syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, f)
+        == if f == 5 { -17 } else { -22 }); // NOREPLACE | WHITEOUT: that the new name exists is seen first, as on Linux
     let rb = |p: &[u8; 64]| -> [u8; 3] {
         let mut x = [0u8; 3];
         let fd = open(p.as_ptr(), O_RDONLY, 0);
