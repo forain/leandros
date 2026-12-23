@@ -8007,9 +8007,11 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
     let (noexec, nosuid) = mnt_exec_flags(rec);
     let own = vfs::fd_mount_flags(p.key, p.fd);
     let nosuid = nosuid || own & vfs::mnt::MNT_NOSUID != 0;
-    // A bind or alias mount of namespace 0 decides about noexec alone.
+    // A bind or alias mount of namespace 0 decides about noexec alone, a further mount of a volume about nosuid too: what the
+    // flags of the volume say is its first mount's.
     match kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h))) {
-        Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0, nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id)),
+        Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0,
+            !vfs::alias::suid_volume(id) && (nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id))),
         None => (noexec || own & vfs::mnt::MNT_NOEXEC != 0, nosuid),
     }
 }
@@ -12119,6 +12121,12 @@ fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
             else if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
             else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
         if no { return Err(-40); }
+        // A descriptor of the caller's: the walk goes on by the name the caller knows the file by. What the file system calls it
+        // may be a path in a mount that has no name of its own, and `..` from there leads nowhere.
+        if let Some((fd, b"")) = proc_own_fd(kp.bytes()) {
+            let at = FdPlace::of(fd);
+            if fd_hidden_host(mns, &at).is_none() { if let Some(p) = at.abs() { return Ok(p); } }
+        }
     }
     let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
@@ -12246,7 +12254,13 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             };
             if is_last {
                 let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
-                if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? { todo.push(comp); continue; }
+                if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? {
+                    // A file has the name by now: no link was followed.
+                    swapped += 1;
+                    if swapped < 100 { hops -= 1; }
+                    todo.push(comp);
+                    continue;
+                }
             }
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }

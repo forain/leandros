@@ -367,9 +367,16 @@ impl FileTab {
 /// The open-file table in `FSHARDS` shards (lane vp5): a file id is `shard << 16 | slot`, so open/close on different CPUs
 /// take different locks. An open picks the shard of its CPU; every later access finds it again from the id.
 const FSHARDS: usize = 8;
+/// Answer of an open that came when the mount was just ending ([`Serve::shut_unless`]), never seen by user space: the VFS
+/// translates the path again and no longer comes to this mount.
+pub const VFS_ESHUT: i32 = -4102;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
-struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>);
+///
+/// The flag: the mount ends, no file is entered any more. It is looked at under the lock of the shard, which [`Serve::shut_unless`]
+/// takes after setting it to count the files: either that one sees the file, or the opener the flag.
+struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
+    core::sync::atomic::AtomicBool);
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -380,10 +387,11 @@ fn npath(p: &[u8]) -> usize {
 }
 impl FShard {
     /// Memory for more slots is taken without the lock, under which the heap could not wait for it.
-    fn insert(&self, f: &mut Option<OFile>) -> Result<usize, Errno> {
+    fn insert(&self, f: &mut Option<OFile>, shut: &core::sync::atomic::AtomicBool) -> Result<usize, Errno> {
         let (mut chunk, mut spare) = (None, Vec::new());
         loop {
             let mut g = self.0.lock();
+            if shut.load(SeqCst) { return Err(Errno(-VFS_ESHUT)); }
             if let Some(i) = g.insert(f) { return Ok(i); }
             if g.len() >= FMAX { return Err(Errno(24)); }
             let n = g.v.len() + 1;
@@ -399,7 +407,7 @@ impl FShard {
     }
 }
 impl Files {
-    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, core::sync::atomic::AtomicBool::new(false)) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
@@ -415,7 +423,7 @@ impl Files {
         let (mut f, mut err) = (Some(f), Errno(24));
         for k in 0..FSHARDS {
             let s = (s0 + k) % FSHARDS;
-            match self.0[s].insert(&mut f) { Ok(i) => return Ok(s << 16 | i), Err(e) => if err != ENOMEM { err = e } }
+            match self.0[s].insert(&mut f, &self.2) { Ok(i) => return Ok(s << 16 | i), Err(e) => if err != ENOMEM { err = e } }
         }
         class.fetch_sub(1, SeqCst);
         Err(err)
@@ -2001,6 +2009,15 @@ impl Serve {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    /// The unmount is about to end the mount for good: no file is opened from here on. False, and nothing has changed: a file is
+    /// open, or `used` finds another user.
+    #[must_use]
+    pub fn shut_unless(&self, used: impl FnOnce() -> bool) -> bool {
+        self.files.2.store(true, SeqCst);
+        let free = self.open_files() == 0 && !used();
+        if !free { self.files.2.store(false, SeqCst); }
+        free
+    }
     /// Inode and path (cut to 128 bytes) of one open file, for reports.
     pub fn an_open_file(&self) -> Option<(u64, [u8; 128], usize)> {
         self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().next().map(|f| {
