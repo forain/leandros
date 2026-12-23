@@ -1816,6 +1816,11 @@ fn sock_netns(pid: u32, slot: usize) -> u16 {
         .map(|e| e.netns()).unwrap_or_else(|| sched::ns::netns_of(pid))
 }
 
+/// The network namespace of the socket `fd`, None when it is not open. An
+/// interface ioctl works there, whatever namespace the caller is in now. The
+/// caller keeps the reference as long as it uses the id, and holds no net lock.
+pub fn fd_netns(pid: u32, fd: usize) -> Option<sched::ns::NsRef> { sock_entry(pid, fd).map(|e| e.ns.clone()) }
+
 fn fd_to_slot(fd: usize) -> Option<usize> {
     if fd >= SOCK_FD_BASE && fd < SOCK_FD_END { Some(fd - SOCK_FD_BASE) } else { None }
 }
@@ -9252,7 +9257,7 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         match optname {
             // As Linux: marking needs CAP_NET_ADMIN or CAP_NET_RAW over the network namespace.
             SO_MARK => {
-                let owner = sched::ns::owner_userns(1, sched::ns::netns_of(pid));
+                let owner = sched::ns::owner_userns(1, e.netns());
                 if !sched::caps::ns_capable_in_of(pid, owner, sched::caps::CAP_NET_RAW)
                     && !sched::caps::ns_capable_in_of(pid, owner, 12 /* CAP_NET_ADMIN */) { return err_reply(-1); }
             }

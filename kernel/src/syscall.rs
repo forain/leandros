@@ -16760,7 +16760,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         && net_server::rtnetlink::is_if_ioctl(cmd as u32)
     {
         use net_server::rtnetlink as nl;
-        let links = nl::current_links(sched::ns::netns_of(pid as u32));
+        // The socket's namespace, not the caller's (Linux sock_net).
+        // `ns_ref` keeps it to the end, also when the socket is closed meanwhile.
+        let Some(ns_ref) = net_server::fd_netns(pid, fd) else { return -9 };
+        let ns = ns_ref.id();
+        let links = nl::current_links(ns);
         if cmd as u32 == nl::SIOCGIFCONF {
             // struct ifconf { int ifc_len; (pad) char *ifc_buf; }
             if arg == 0 { return -14; }
@@ -16777,10 +16781,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         if arg == 0 || !validate_user_buf(arg, nl::IFREQ_LEN) { return -14; }
         let mut ifr = match sched::uaccess::read_user::<[u8; nl::IFREQ_LEN]>(arg) { Some(v) => v, None => return -14 };
-        // A tun/tap of the caller's netns (/dev/net/tun): flags, address,
+        // A tun/tap of that netns (/dev/net/tun): flags, address,
         // netmask and MTU are set on its vif; any other name falls through.
         if matches!(cmd as u32, 0x8914 | 0x8916 | 0x891c | 0x8922) {
-            if let Some(r) = net_server::tunbe::sock_set(sched::ns::netns_of(pid as u32), cmd as u32, &ifr) {
+            if let Some(r) = net_server::tunbe::sock_set(ns, cmd as u32, &ifr) {
                 return r as isize;
             }
         }
@@ -16788,7 +16792,6 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             // Only a netns's own `lo` has an admin state to set (the same
             // LO_UP netlink RTM_NEWLINK uses); needs CAP_NET_ADMIN over the
             // netns owner's user namespace.
-            let ns = sched::ns::netns_of(pid as u32);
             let owner = sched::ns::owner_userns(2, ns);
             if !sched::caps::ns_capable_in(owner, 12) { return -1; }
             let n = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
@@ -17520,6 +17523,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if fd <= 2 && !console_proxy && !vfs::fd_is_console_stdio(pid, fd) {
         return ENOTTY;
     }
+    // Nothing above took it, and the TTY server does not look at the
+    // descriptor: one that is not open is EBADF, whatever the command. A socket
+    // or an epoll instance arrives as its handle, so it is open.
+    if fd > 2 && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
 
     // termios/winsize are copied with CONSOLE_TERMIOS held: bounce them.
     tty_ioctl_bounce(cmd, arg, |karg| {
@@ -21505,6 +21512,9 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
         CLOCK_MONOTONIC | CLOCK_BOOTTIME => CLOCK_MONOTONIC,
         _ => return -22, // EINVAL
     };
+    const TFD_NONBLOCK: u32 = 0x800;
+    const TFD_CLOEXEC: u32 = 0x80000;
+    if flags as u32 & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 { return -22; }
     let pid = current_pid();
     // flags carries TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). It MUST
     // be recorded on the fd: the `polling` crate (calloop's poller) creates its

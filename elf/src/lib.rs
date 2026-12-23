@@ -55,6 +55,8 @@ const ELFCLASS64:    u8      = 2;
 const ELFDATA2LSB:   u8      = 1;
 const ET_EXEC:       u16     = 2;
 const ET_DYN:        u16     = 3;
+/// Size of one ELF64 program header.
+const PHDR_SIZE:     u16     = 56;
 const PT_LOAD:       u32     = 1;
 const PT_INTERP:     u32     = 3;
 
@@ -74,21 +76,19 @@ const EM_TARGET: u16 = 0;
 
 #[inline]
 fn r16(b: &[u8], off: usize) -> Option<u16> {
-    if off + 2 > b.len() { return None; }
-    Some(u16::from_le_bytes([b[off], b[off + 1]]))
+    let a: [u8; 2] = b.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(a))
 }
 
 #[inline]
 fn r32(b: &[u8], off: usize) -> Option<u32> {
-    if off + 4 > b.len() { return None; }
-    let a: [u8; 4] = b[off..off + 4].try_into().ok()?;
+    let a: [u8; 4] = b.get(off..off.checked_add(4)?)?.try_into().ok()?;
     Some(u32::from_le_bytes(a))
 }
 
 #[inline]
 fn r64(b: &[u8], off: usize) -> Option<u64> {
-    if off + 8 > b.len() { return None; }
-    let a: [u8; 8] = b[off..off + 8].try_into().ok()?;
+    let a: [u8; 8] = b.get(off..off.checked_add(8)?)?.try_into().ok()?;
     Some(u64::from_le_bytes(a))
 }
 
@@ -118,6 +118,8 @@ fn parse_ehdr(b: &[u8]) -> Result<Ehdr, ElfError> {
 
     if e_type != ET_EXEC && e_type != ET_DYN { return Err(ElfError::NotExecutable); }
     if e_machine != EM_TARGET { return Err(ElfError::UnsupportedArch); }
+    // As Linux (load_elf_phdrs): entries of any other size are no ELF64 table.
+    if e_phentsize != PHDR_SIZE { return Err(ElfError::BadProgramHeader); }
 
     Ok(Ehdr { e_type, e_machine, e_entry, e_phoff, e_phentsize, e_phnum })
 }
@@ -131,6 +133,17 @@ struct Phdr {
     p_vaddr:  u64,
     p_filesz: u64,
     p_memsz:  u64,
+}
+
+impl Phdr {
+    /// Is this PT_LOAD to be mapped? False for an empty one, an error when it
+    /// holds more bytes than it has memory for or its extent wraps around.
+    fn check_load(&self) -> Result<bool, ElfError> {
+        if self.p_filesz > self.p_memsz { return Err(ElfError::BadProgramHeader); }
+        if self.p_offset.checked_add(self.p_filesz).is_none() { return Err(ElfError::SegmentOverflow); }
+        if self.p_vaddr.checked_add(self.p_memsz).is_none() { return Err(ElfError::SegmentOverflow); }
+        Ok(self.p_memsz != 0)
+    }
 }
 
 fn parse_phdr(b: &[u8], off: usize) -> Result<Phdr, ElfError> {
@@ -208,8 +221,7 @@ pub fn load(bytes: &[u8], as_: &mut AddressSpace, bias: usize) -> Result<ElfInfo
         if ph.p_type == PT_INTERP {
             interp = Some((ph.p_offset as usize, ph.p_filesz as usize));
         }
-        if ph.p_type != PT_LOAD { continue; }
-        if ph.p_memsz == 0      { continue; }
+        if ph.p_type != PT_LOAD || !ph.check_load()? { continue; }
 
         // ET_DYN images are position-independent: every PT_LOAD is placed at
         // `bias + p_vaddr`.  `bias` is 0 for ET_EXEC, so this collapses to the
@@ -368,8 +380,7 @@ pub fn load_lazy(
         if ph.p_type == PT_INTERP {
             interp = Some((ph.p_offset as usize, ph.p_filesz as usize));
         }
-        if ph.p_type != PT_LOAD { continue; }
-        if ph.p_memsz == 0      { continue; }
+        if ph.p_type != PT_LOAD || !ph.check_load()? { continue; }
 
         let vaddr   = (ph.p_vaddr as usize).wrapping_add(bias);
         let memsz   = ph.p_memsz  as usize;
@@ -399,7 +410,7 @@ pub fn load_lazy(
         let file_off = (foffset as u64)
             .checked_sub(page_offset as u64)
             .ok_or(ElfError::BadProgramHeader)?;
-        let file_len = (filesz + page_offset) as u64;
+        let file_len = filesz.checked_add(page_offset).ok_or(ElfError::SegmentOverflow)? as u64;
 
         if !as_.map_lazy_file(page_vaddr, map_size, flags, file_cap, file_off, file_len) {
             return Err(ElfError::MappingFailed);
@@ -464,7 +475,7 @@ pub fn load_lazy_vmo(
     for i in 0..phnum {
         let ph = parse_phdr(header, phoff + i * phentsize)?;
         if ph.p_type == PT_INTERP { interp = Some((ph.p_offset as usize, ph.p_filesz as usize)); }
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 { continue; }
+        if ph.p_type != PT_LOAD || !ph.check_load()? { continue; }
         let vaddr = (ph.p_vaddr as usize).wrapping_add(bias);
         let (memsz, filesz, foffset) = (ph.p_memsz as usize, ph.p_filesz as usize, ph.p_offset as usize);
         if first_load { load_base = vaddr.wrapping_sub(foffset); first_load = false; }

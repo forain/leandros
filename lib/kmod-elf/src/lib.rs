@@ -54,6 +54,7 @@ pub enum ElfErr {
     AbiVersion,
     BuildId,
     InitNotRx,
+    ExitNotRx,
     Overflow,
 }
 
@@ -207,13 +208,18 @@ pub fn validate(img: &[u8], ex: &Expect) -> Result<Plan, ElfErr> {
             return Err(ElfErr::OutsideSlot);
         }
     }
-    let in_rx = segs
-        .iter()
-        .take(n)
-        .flatten()
-        .any(|s| s.perm == Perm::RX && hdr.init >= s.vaddr && hdr.init < s.vaddr + s.memsz);
-    if !in_rx {
+    let in_rx = |a: u64| {
+        segs.iter()
+            .take(n)
+            .flatten()
+            .any(|s| s.perm == Perm::RX && a >= s.vaddr && a < s.vaddr + s.memsz)
+    };
+    if !in_rx(hdr.init) {
         return Err(ElfErr::InitNotRx);
+    }
+    // 0: the module has none and stays loaded
+    if hdr.exit != 0 && !in_rx(hdr.exit) {
+        return Err(ElfErr::ExitNotRx);
     }
     Ok(Plan { hdr, segs, nsegs: n })
 }
