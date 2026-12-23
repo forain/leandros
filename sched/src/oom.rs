@@ -141,7 +141,8 @@ enum Judge {
     SelfHeld,
     /// It still has its address space and its time is not up: wait for it.
     Wait,
-    /// Its address space is closed, the frames are on the way: wait while free memory grows.
+    /// Its address space is closed and the frames are on the way, or it is another process that needs longer than its time to get
+    /// there: wait while free memory grows.
     Settle,
     /// Nothing more to expect from it.
     Over,
@@ -151,7 +152,8 @@ enum Judge {
 fn judge(gone: bool, own: bool, scoped: bool, age: u64) -> Judge {
     if gone { return if age < 2 * GRACE_NS { Judge::Settle } else { Judge::Over }; }
     if own && scoped && age >= SELF_GRACE_NS { return Judge::SelfHeld; }
-    if age < if own { SELF_GRACE_NS } else { GRACE_NS } { Judge::Wait } else { Judge::Over }
+    if age < if own { SELF_GRACE_NS } else { GRACE_NS } { return Judge::Wait; }
+    if !own && age < 2 * GRACE_NS { Judge::Settle } else { Judge::Over }
 }
 
 /// Self test (kernel tests): a condemned task that waits for memory inside a nofail scope is given up after `SELF_GRACE_NS`, and
@@ -166,7 +168,8 @@ pub fn self_held_failures() -> alloc::vec::Vec<&'static str> {
         ("own victim in a scope, long after", judge(false, true, true, 100 * g) == Judge::SelfHeld),
         ("own victim outside a scope", judge(false, true, false, s) == Judge::Over),
         ("foreign victim, asked from a scope", judge(false, false, true, s) == Judge::Wait),
-        ("foreign victim, grace over", judge(false, false, true, g) == Judge::Over),
+        ("foreign victim, grace over", judge(false, false, true, g) == Judge::Settle),
+        ("foreign victim, twice the grace over", judge(false, false, true, 2 * g) == Judge::Over),
         ("teardown under way", judge(true, true, true, s) == Judge::Settle),
         ("teardown over", judge(true, false, false, 2 * g) == Judge::Over),
     ].iter().filter(|c| !c.1).map(|c| c.0).collect()
@@ -194,7 +197,8 @@ fn victim_pending(me: Pid) -> bool {
     if v == Judge::Wait { return true; }
     if v == Judge::Settle {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
-        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64).
+        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64). A victim with many threads may
+        // need longer than the grace to get there: as long as memory comes back nobody else is judged.
         let free = mm::buddy::free_pages();
         if free > PROG_FREE.load(Ordering::Relaxed) {
             PROG_FREE.store(free, Ordering::Relaxed);
