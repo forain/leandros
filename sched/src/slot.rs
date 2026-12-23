@@ -134,6 +134,8 @@ pub struct SchedSlot {
     /// which runs only after the guard was released (AcqRel CAS in
     /// `release`, Acquire load in `on_remove`), so the two never overlap.
     ep_cache: core::cell::UnsafeCell<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
+    /// What the running call must give back (`crate::task_kept_swap`). Owner-only and moved out like `ep_cache`.
+    kept: core::cell::UnsafeCell<Option<crate::TaskKept>>,
     /// Listener wake mailbox (lane percpu4): the wakes a parked epoll/poll
     /// listener had received when it was made Ready, moved out of
     /// `Task::listen.ring` by `Task::set_state` (Blocked -> Ready of a
@@ -149,7 +151,7 @@ pub struct SchedSlot {
     lm: core::cell::UnsafeCell<(u32, crate::WakeRing)>,
 }
 
-// SAFETY: every field but `ep_cache` and `lm` is atomic; `ep_cache` is
+// SAFETY: every field but `ep_cache`, `kept` and `lm` is atomic; `ep_cache` and `kept` are
 // owner-only (see its doc), so no two CPUs ever access it at the same time;
 // `lm` is published through `lm_full` (see its doc).
 unsafe impl Sync for SchedSlot {}
@@ -564,6 +566,8 @@ pub(crate) fn on_remove(idx: usize, t: &mut Task) {
     // SAFETY: the run guard is clear (checked above), so the owner is gone.
     let c = unsafe { (*s.ep_cache.get()).take() };
     if c.is_some() { t.ep_cache = c; }
+    // SAFETY: as above.
+    t.kept = unsafe { (*s.kept.get()).take() };
     t.slot = NO_SLOT;
 }
 
@@ -610,6 +614,12 @@ pub(crate) fn ep_cache_swap(idx: usize, c: Option<alloc::boxed::Box<dyn core::an
     -> Option<alloc::boxed::Box<dyn core::any::Any + Send>> {
     // SAFETY: owner-only field, see `SchedSlot::ep_cache`.
     unsafe { core::mem::replace(&mut *SCHED[idx].ep_cache.get(), c) }
+}
+
+/// [`ep_cache_swap`] for `SchedSlot::kept`.
+pub(crate) fn kept_swap(idx: usize, k: Option<crate::TaskKept>) -> Option<crate::TaskKept> {
+    // SAFETY: owner-only field, see `SchedSlot::ep_cache`.
+    unsafe { core::mem::replace(&mut *SCHED[idx].kept.get(), k) }
 }
 
 /// Dispatch claims the run guard of `idx` for `cpu` (under `RQ[cpu]`).

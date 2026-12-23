@@ -208,6 +208,8 @@ struct Pty {
     /// slave prints is drained into the VT's text plane instead of being read
     /// by a terminal emulator. See the "Text sessions" block in `vt.rs`.
     vt: u8,
+    /// The name of the pair that is, or was last, in this slot.
+    id: PairId,
 }
 
 impl Pty {
@@ -237,6 +239,7 @@ impl Pty {
             sid: 0,
             seq: 0,
             vt: 0,
+            id: PairId(0),
         }
     }
 
@@ -259,33 +262,62 @@ impl Pty {
     }
 }
 
-/// The pair table: boxed pairs, grown on demand by [`PtyTab::free_idx`]. An
-/// index past the end reads and writes a permanent never-in-use sentinel, which
-/// is what an unallocated slot of the old static array looked like.
-struct PtyTab { v: alloc::vec::Vec<alloc::boxed::Box<Pty>>, dummy: Option<alloc::boxed::Box<Pty>> }
+/// Names a pair, not its slot: the slot is used again when both ends are gone, the name is not. A call that still has the
+/// name of a pair that is gone finds the never-in-use sentinel of [`PtyTab`], not the slot's next pair. Low 16 bits: the
+/// slot. The rest counts all pairs ever made; 48 bits last for years of nothing but opening pairs. Never 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PairId(u64);
+const _: () = assert!(MAX_PTYS <= 1 << 16);
+impl PairId {
+    /// Index of the pair's slot, for tables kept beside the pool, inode numbers and poll tags.
+    #[inline]
+    pub fn slot(self) -> usize { (self.0 & 0xffff) as usize }
+    pub(crate) fn to_bits(self) -> u64 { self.0 }
+    /// None for 0.
+    pub(crate) fn from_bits(b: u64) -> Option<PairId> { if b == 0 { None } else { Some(PairId(b)) } }
+}
+
+/// The pair table: boxed pairs, grown on demand by [`PtyTab::take`]. The name of
+/// a pair that is gone reads and writes a permanent never-in-use sentinel.
+struct PtyTab { v: alloc::vec::Vec<alloc::boxed::Box<Pty>>, dummy: Option<alloc::boxed::Box<Pty>>, made: u64 }
 
 impl PtyTab {
-    const fn new() -> Self { Self { v: alloc::vec::Vec::new(), dummy: None } }
+    const fn new() -> Self { Self { v: alloc::vec::Vec::new(), dummy: None, made: 0 } }
     fn iter(&self) -> core::slice::Iter<'_, alloc::boxed::Box<Pty>> { self.v.iter() }
     fn iter_mut(&mut self) -> core::slice::IterMut<'_, alloc::boxed::Box<Pty>> { self.v.iter_mut() }
-    /// A free slot, appending a fresh pair when every existing one is busy.
-    fn free_idx(&mut self) -> Option<usize> {
+    /// The first pair `f` holds for.
+    fn find(&self, f: impl FnMut(&alloc::boxed::Box<Pty>) -> bool) -> Option<PairId> {
+        self.v.iter().position(f).map(|i| self.v[i].id)
+    }
+    /// A new pair, reset and in use, in a free slot; a slot is appended when every existing one is busy.
+    fn take(&mut self) -> Option<PairId> {
         if self.dummy.is_none() { self.dummy = Some(alloc::boxed::Box::new(Pty::new())); }
-        if let Some(i) = self.v.iter().position(|p| !p.in_use) { return Some(i); }
-        if self.v.len() >= MAX_PTYS || self.v.try_reserve(1).is_err() { return None; }
-        self.v.push(alloc::boxed::Box::new(Pty::new()));
-        Some(self.v.len() - 1)
+        let i = match self.v.iter().position(|p| !p.in_use) {
+            Some(i) => i,
+            None => {
+                if self.v.len() >= MAX_PTYS || self.v.try_reserve(1).is_err() { return None; }
+                self.v.push(alloc::boxed::Box::new(Pty::new()));
+                self.v.len() - 1
+            }
+        };
+        self.made += 1;
+        let p = &mut self.v[i];
+        p.id = PairId(self.made << 16 | i as u64);
+        p.in_use = true;
+        p.reset();
+        Some(p.id)
     }
 }
-impl core::ops::Index<usize> for PtyTab {
+impl core::ops::Index<PairId> for PtyTab {
     type Output = Pty;
-    fn index(&self, i: usize) -> &Pty {
-        match self.v.get(i) { Some(b) => b, None => self.dummy.as_deref().expect("pty sentinel") }
+    fn index(&self, i: PairId) -> &Pty {
+        match self.v.get(i.slot()) { Some(b) if b.id == i => b, _ => self.dummy.as_deref().expect("pty sentinel") }
     }
 }
-impl core::ops::IndexMut<usize> for PtyTab {
-    fn index_mut(&mut self, i: usize) -> &mut Pty {
-        if i < self.v.len() { &mut self.v[i] } else { self.dummy.as_deref_mut().expect("pty sentinel") }
+impl core::ops::IndexMut<PairId> for PtyTab {
+    fn index_mut(&mut self, i: PairId) -> &mut Pty {
+        if self.v.get(i.slot()).map_or(false, |b| b.id == i) { &mut self.v[i.slot()] }
+        else { self.dummy.as_deref_mut().expect("pty sentinel") }
     }
 }
 
@@ -300,31 +332,28 @@ static PAIR_VT: [core::sync::atomic::AtomicU8; MAX_PTYS] =
 
 /// The VT (2..=6) `pair` backs, or 0.
 #[inline]
-pub fn vt_of(pair: usize) -> usize {
-    if pair >= MAX_PTYS { return 0; }
-    PAIR_VT[pair].load(core::sync::atomic::Ordering::Acquire) as usize
+pub fn vt_of(pair: PairId) -> usize {
+    PAIR_VT[pair.slot()].load(core::sync::atomic::Ordering::Acquire) as usize
 }
 
 /// Allocate the pair that backs virtual console `n`, with the kernel holding
 /// its master end for good. Unlocked, so the slave opens straight away, and
 /// sized to the console grid.
-pub fn alloc_vt(n: u8, rows: u16, cols: u16) -> Option<usize> {
+pub fn alloc_vt(n: u8, rows: u16, cols: u16) -> Option<PairId> {
     let mut ptys = PTYS.lock();
-    let idx = ptys.free_idx()?;
-    let p = &mut ptys[idx];
-    p.in_use = true;
-    p.reset();
+    let id = ptys.take()?;
+    let p = &mut ptys[id];
     p.locked = false;
     p.vt = n;
     p.winsize = [rows, cols, 0, 0];
-    PAIR_VT[idx].store(n, core::sync::atomic::Ordering::Release);
-    Some(idx)
+    PAIR_VT[id.slot()].store(n, core::sync::atomic::Ordering::Release);
+    Some(id)
 }
 
 /// Feed keyboard bytes for a VT into its input discipline (ISIG, canonical
 /// editing, echo) — the write a terminal emulator would make on the master.
 /// Returns how many were consumed.
-pub fn kernel_input(pair: usize, bytes: &[u8]) -> usize {
+pub fn kernel_input(pair: PairId, bytes: &[u8]) -> usize {
     if bytes.is_empty() { return 0; }
     // SAFETY: a kernel buffer, readable for its whole length.
     let n = unsafe { master_write_k(pair, bytes.as_ptr(), bytes.len()) };
@@ -333,8 +362,7 @@ pub fn kernel_input(pair: usize, bytes: &[u8]) -> usize {
 
 /// Take up to `out.len()` bytes of the slave's output (plus echo) — the read a
 /// terminal emulator would make on the master. Never blocks, never errors.
-pub fn drain_output(pair: usize, out: &mut [u8]) -> usize {
-    if pair >= MAX_PTYS { return 0; }
+pub fn drain_output(pair: PairId, out: &mut [u8]) -> usize {
     let n = {
         let mut ptys = PTYS.lock();
         let p = &mut ptys[pair];
@@ -347,14 +375,13 @@ pub fn drain_output(pair: usize, out: &mut [u8]) -> usize {
         n
     };
     if n > 0 {
-        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     }
     n
 }
 
 /// Number of slave fds open on `pair`.
-pub fn slave_refs(pair: usize) -> u32 {
-    if pair >= MAX_PTYS { return 0; }
+pub fn slave_refs(pair: PairId) -> u32 {
     let ptys = PTYS.lock();
     if ptys[pair].in_use { ptys[pair].slave_refs } else { 0 }
 }
@@ -408,37 +435,29 @@ pub fn session_leader_exited(sid: u32) {
 
 // ── allocation / lifetime ────────────────────────────────────────────────────
 
-/// Allocate a pair for a fresh `open("/dev/ptmx")`. Returns the pty number,
-/// which is both the `TIOCGPTN` answer and the `N` in `/dev/pts/N`.
-pub fn alloc() -> Option<usize> {
-    alloc_in(0)
-}
-
-/// `alloc` inside devpts instance `inst`: the lowest free number of that
-/// instance's own index space. The pool slot is shared by all instances.
-pub fn alloc_in(inst: u32) -> Option<usize> {
+/// Allocate a pair for a fresh `open` of the `ptmx` of devpts instance `inst`: it gets the lowest free number of that
+/// instance's own index space ([`ident`]), which is both the `TIOCGPTN` answer and the `N` in `/dev/pts/N`. The pool is
+/// shared by all instances.
+pub fn alloc_in(inst: u32) -> Option<PairId> {
     let mut ptys = PTYS.lock();
-    let idx = ptys.free_idx()?;
+    let id = ptys.take()?;
     let mut num = 0u16;
-    while ptys.iter().any(|p| p.in_use && p.inst == inst && p.num == num) { num += 1; }
-    ptys[idx].in_use = true;
-    ptys[idx].reset();
-    ptys[idx].inst = inst;
-    ptys[idx].num = num;
-    Some(idx)
+    while ptys.iter().any(|p| p.in_use && p.id != id && p.inst == inst && p.num == num) { num += 1; }
+    ptys[id].inst = inst;
+    ptys[id].num = num;
+    Some(id)
 }
 
-/// Instance number and in-instance number of pool slot `pair`.
-pub fn ident(pair: usize) -> (u32, u16) {
-    if pair >= MAX_PTYS { return (0, 0); }
+/// Instance number and in-instance number of `pair`.
+pub fn ident(pair: PairId) -> (u32, u16) {
     let ptys = PTYS.lock();
     (ptys[pair].inst, ptys[pair].num)
 }
 
-/// The pool slot of pty `num` in devpts instance `inst`, if its master is live.
-pub fn find(inst: u32, num: usize) -> Option<usize> {
+/// The pair of pty `num` in devpts instance `inst`, if its master is live.
+pub fn find(inst: u32, num: usize) -> Option<PairId> {
     let ptys = PTYS.lock();
-    ptys.iter().position(|p| p.in_use && p.master_refs > 0 && p.vt == 0
+    ptys.find(|p| p.in_use && p.master_refs > 0 && p.vt == 0
                              && p.inst == inst && p.num as usize == num)
 }
 
@@ -448,19 +467,6 @@ pub fn each_in(inst: u32, mut f: impl FnMut(usize)) {
     for p in ptys.iter() {
         if p.in_use && p.master_refs > 0 && p.vt == 0 && p.inst == inst { f(p.num as usize); }
     }
-}
-
-/// True if `n` names a pair with a live master — the precondition for
-/// `open("/dev/pts/n")` to resolve at all.
-pub fn exists(n: usize) -> bool {
-    if n >= MAX_PTYS {
-        return false;
-    }
-    let ptys = PTYS.lock();
-    // A VT's pair is reachable only as `/dev/ttyN`, never as `/dev/pts/M`:
-    // the kernel is its master, and a second name would let any process open
-    // somebody's console session by enumerating /dev/pts.
-    ptys[n].in_use && ptys[n].master_refs > 0 && ptys[n].vt == 0
 }
 
 /// The pair that owns session `sid` as its controlling terminal.
@@ -475,12 +481,12 @@ pub fn exists(n: usize) -> bool {
 /// emulator driving the pty never sees, while the emulator's window stays
 /// blank. Only a pair with a live master counts, so a session whose emulator
 /// has exited falls back to the console rather than resurrecting a dead pair.
-pub fn ctty_for_sid(sid: u32) -> Option<usize> {
+pub fn ctty_for_sid(sid: u32) -> Option<PairId> {
     if sid == 0 {
         return None;
     }
     let ptys = PTYS.lock();
-    ptys.iter().position(|p| p.in_use && p.master_refs > 0 && p.sid == sid)
+    ptys.find(|p| p.in_use && p.master_refs > 0 && p.sid == sid)
 }
 
 /// True when session `sid`'s controlling terminal was a pty that has since
@@ -502,12 +508,12 @@ pub fn sid_ctty_hung_up(sid: u32) -> bool {
 /// Session `sid`'s controlling pty for `/proc/<pid>/stat` (tty_nr, tpgid):
 /// `(pair, vt, foreground pgrp)`. A VT pair counts (the kernel is its
 /// master); a hung-up one does not (Linux detaches the terminal on hangup).
-pub fn ctty_of_sid(sid: u32) -> Option<(usize, u8, u32)> {
+pub fn ctty_of_sid(sid: u32) -> Option<(PairId, u8, u32)> {
     if sid == 0 {
         return None;
     }
     let ptys = PTYS.lock();
-    let i = ptys.iter().position(|p| {
+    let i = ptys.find(|p| {
         p.in_use && p.sid == sid && !p.hungup && (p.vt != 0 || p.master_refs > 0)
     })?;
     Some((i, ptys[i].vt, ptys[i].pgrp))
@@ -525,10 +531,7 @@ pub fn each_allocated(mut f: impl FnMut(usize)) {
 
 /// A new fd now refers to this end (dup, fork, SCM_RIGHTS, or the original
 /// open).
-pub fn add_ref(pair: usize, is_master: bool) {
-    if pair >= MAX_PTYS {
-        return;
-    }
+pub fn add_ref(pair: PairId, is_master: bool) {
     let mut ptys = PTYS.lock();
     if !ptys[pair].in_use {
         return;
@@ -542,10 +545,7 @@ pub fn add_ref(pair: usize, is_master: bool) {
 
 /// Open the slave end. EIO while the pair is still `TIOCSPTLCK`-locked, ENXIO
 /// if the master is gone.
-pub fn slave_open(pair: usize) -> Result<(), i32> {
-    if pair >= MAX_PTYS {
-        return Err(-6); // ENXIO
-    }
+pub fn slave_open(pair: PairId) -> Result<(), i32> {
     let mut ptys = PTYS.lock();
     let p = &mut ptys[pair];
     if !p.in_use || p.master_refs == 0 {
@@ -562,10 +562,7 @@ pub fn slave_open(pair: usize) -> Result<(), i32> {
 
 /// Drop one reference. The last master reference hangs the slave side up; the
 /// last reference of either kind once both are gone frees the pair.
-pub fn drop_ref(pair: usize, is_master: bool) {
-    if pair >= MAX_PTYS {
-        return;
-    }
+pub fn drop_ref(pair: PairId, is_master: bool) {
     let pending = {
         let mut ptys = PTYS.lock();
         let p = &mut ptys[pair];
@@ -613,7 +610,7 @@ pub fn drop_ref(pair: usize, is_master: bool) {
         pending
     };
     pending.fire();
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
 }
 
 // ── job control ──────────────────────────────────────────────────────────────
@@ -633,7 +630,7 @@ enum JobOp {
 /// [`crate::jobctl::check`], which may stop the caller and come back with
 /// `Retry` once the group is continued — hence the loop. A pair with no
 /// controlling session or no foreground group applies no job control.
-fn job_control(pair: usize, op: JobOp) -> isize {
+fn job_control(pair: PairId, op: JobOp) -> isize {
     const TOSTOP: u32 = 0x0100;
     loop {
         let (sid, pgrp, tostop) = {
@@ -666,10 +663,7 @@ fn job_control(pair: usize, op: JobOp) -> isize {
 ///
 /// # Safety
 /// `buf` must be readable for `count` bytes in the caller's address space.
-unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
-    if pair >= MAX_PTYS {
-        return -5;
-    }
+unsafe fn slave_write_k(pair: PairId, buf: *const u8, count: usize) -> isize {
     // Job control first, with no lock held: a background writer of its
     // controlling terminal takes SIGTTOU when the terminal has TOSTOP, and
     // the stop that implies parks this thread inside `check_write`.
@@ -721,7 +715,7 @@ unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
     // paint it now, in the writer's context, before returning.
     let vt = vt_of(pair);
     if vt != 0 { crate::vt::flush_output(vt); }
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     n as isize
 }
 
@@ -729,8 +723,8 @@ unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
 ///
 /// # Safety
 /// `buf` must be writable for `count` bytes in the caller's address space.
-unsafe fn master_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
-    if pair >= MAX_PTYS || count == 0 {
+unsafe fn master_read_k(pair: PairId, buf: *mut u8, count: usize) -> isize {
+    if count == 0 {
         return 0;
     }
     let mut ptys = PTYS.lock();
@@ -760,7 +754,7 @@ unsafe fn master_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
     drop(ptys);
     // Draining frees space — a slave blocked writing a long output has a new
     // POLLOUT edge.
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     n as isize
 }
 
@@ -831,10 +825,7 @@ fn commit_line(p: &mut Pty) {
 ///
 /// # Safety
 /// `buf` must be readable for `count` bytes in the caller's address space.
-unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
-    if pair >= MAX_PTYS {
-        return -5;
-    }
+unsafe fn master_write_k(pair: PairId, buf: *const u8, count: usize) -> isize {
     let pending;
     let n;
     {
@@ -980,7 +971,7 @@ unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
         // Echo for a console lands in `to_master` like any other output.
         let vt = vt_of(pair);
         if vt != 0 { crate::vt::flush_output(vt); }
-        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     }
     if n == 0 && count > 0 {
         return -11; // EAGAIN — input queue full, nothing consumed
@@ -994,8 +985,8 @@ unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
 ///
 /// # Safety
 /// `buf` must be writable for `count` bytes in the caller's address space.
-unsafe fn slave_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
-    if pair >= MAX_PTYS || count == 0 {
+unsafe fn slave_read_k(pair: PairId, buf: *mut u8, count: usize) -> isize {
+    if count == 0 {
         return 0;
     }
     // A background process reading its controlling terminal is stopped with
@@ -1059,7 +1050,7 @@ unsafe fn slave_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
     }
     p.seq = p.seq.wrapping_add(1);
     drop(ptys);
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     n as isize
 }
 
@@ -1067,10 +1058,7 @@ unsafe fn slave_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
 
 /// Poll mask for one end. Mirrors the read paths exactly, or an epoll consumer
 /// wakes on a readability the following `read` denies.
-pub fn poll_mask(pair: usize, is_master: bool) -> u32 {
-    if pair >= MAX_PTYS {
-        return POLLERR;
-    }
+pub fn poll_mask(pair: PairId, is_master: bool) -> u32 {
     // Same as `slave_read`: readiness must include keystrokes still queued on
     // the IRQ side, or a poller parks on input that is already there.
     if !is_master {
@@ -1108,10 +1096,7 @@ pub fn poll_mask(pair: usize, is_master: bool) -> u32 {
 }
 
 /// Bytes a `FIONREAD` on this end would report.
-pub fn readable_bytes(pair: usize, is_master: bool) -> usize {
-    if pair >= MAX_PTYS {
-        return 0;
-    }
+pub fn readable_bytes(pair: PairId, is_master: bool) -> usize {
     let ptys = PTYS.lock();
     let p = &ptys[pair];
     if !p.in_use {
@@ -1125,10 +1110,7 @@ pub fn readable_bytes(pair: usize, is_master: bool) -> usize {
 }
 
 /// Poll-edge counter, for the same edge-triggered epoll bookkeeping pipes use.
-pub fn seq(pair: usize) -> u64 {
-    if pair >= MAX_PTYS {
-        return 0;
-    }
+pub fn seq(pair: PairId) -> u64 {
     PTYS.lock()[pair].seq
 }
 
@@ -1163,10 +1145,7 @@ const TIOCSIG: usize = 0x4004_5436;
 ///
 /// # Safety
 /// `arg` is a userspace pointer for the commands that take one.
-pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isize {
-    if pair >= MAX_PTYS {
-        return -25; // ENOTTY
-    }
+pub unsafe fn ioctl(pair: PairId, is_master: bool, cmd: usize, arg: usize) -> isize {
     // Sampled before the pool lock is taken. `current_sid_pgid` takes the
     // scheduler's run-queue lock, and PTYS → RUN_QUEUE is exactly the
     // inversion the `Pending` dance at the end of this function exists to
@@ -1426,7 +1405,7 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
     }
     pending.fire();
     if committed {
-        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     }
     // Report pgrp/sid in the caller's pid-namespace view (needs RUN_QUEUE, so
     // after the pool lock is dropped; `arg` is the kernel bounce copy).
@@ -1440,10 +1419,7 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
 }
 
 /// The pty's current window size, for a `TIOCGWINSZ` answered elsewhere.
-pub fn winsize(pair: usize) -> (u16, u16) {
-    if pair >= MAX_PTYS {
-        return (24, 80);
-    }
+pub fn winsize(pair: PairId) -> (u16, u16) {
     let ptys = PTYS.lock();
     (ptys[pair].winsize[0], ptys[pair].winsize[1])
 }
@@ -1457,8 +1433,8 @@ pub fn winsize(pair: usize) -> (u16, u16) {
 /// Bounce size: one chunk per pass of a `_k` body.
 const BOUNCE: usize = 16 * 1024;
 
-unsafe fn write_user_chunks(pair: usize, buf: *const u8, count: usize,
-                            body: unsafe fn(usize, *const u8, usize) -> isize) -> isize {
+unsafe fn write_user_chunks(pair: PairId, buf: *const u8, count: usize,
+                            body: unsafe fn(PairId, *const u8, usize) -> isize) -> isize {
     if count == 0 { return body(pair, buf, 0); }
     let mut kbuf = alloc::vec![0u8; count.min(BOUNCE)];
     let mut total = 0usize;
@@ -1475,8 +1451,8 @@ unsafe fn write_user_chunks(pair: usize, buf: *const u8, count: usize,
     total as isize
 }
 
-unsafe fn read_user_chunk(pair: usize, buf: *mut u8, count: usize,
-                          body: unsafe fn(usize, *mut u8, usize) -> isize) -> isize {
+unsafe fn read_user_chunk(pair: PairId, buf: *mut u8, count: usize,
+                          body: unsafe fn(PairId, *mut u8, usize) -> isize) -> isize {
     let mut kbuf = alloc::vec![0u8; count.min(BOUNCE)];
     let r = body(pair, kbuf.as_mut_ptr(), kbuf.len());
     if r > 0 && sched::uaccess::copy_to_user(buf as usize, kbuf.as_ptr(), r as usize) != 0 {
@@ -1489,7 +1465,7 @@ unsafe fn read_user_chunk(pair: usize, buf: *mut u8, count: usize,
 ///
 /// # Safety
 /// `buf` is a user address of the calling task (checked by the copy).
-pub unsafe fn slave_write(pair: usize, buf: *const u8, count: usize) -> isize {
+pub unsafe fn slave_write(pair: PairId, buf: *const u8, count: usize) -> isize {
     write_user_chunks(pair, buf, count, slave_write_k)
 }
 
@@ -1497,7 +1473,7 @@ pub unsafe fn slave_write(pair: usize, buf: *const u8, count: usize) -> isize {
 ///
 /// # Safety
 /// See [`slave_write`].
-pub unsafe fn master_write(pair: usize, buf: *const u8, count: usize) -> isize {
+pub unsafe fn master_write(pair: PairId, buf: *const u8, count: usize) -> isize {
     write_user_chunks(pair, buf, count, master_write_k)
 }
 
@@ -1505,7 +1481,7 @@ pub unsafe fn master_write(pair: usize, buf: *const u8, count: usize) -> isize {
 ///
 /// # Safety
 /// See [`slave_write`].
-pub unsafe fn slave_read(pair: usize, buf: *mut u8, count: usize) -> isize {
+pub unsafe fn slave_read(pair: PairId, buf: *mut u8, count: usize) -> isize {
     read_user_chunk(pair, buf, count, slave_read_k)
 }
 
@@ -1513,6 +1489,6 @@ pub unsafe fn slave_read(pair: usize, buf: *mut u8, count: usize) -> isize {
 ///
 /// # Safety
 /// See [`slave_write`].
-pub unsafe fn master_read(pair: usize, buf: *mut u8, count: usize) -> isize {
+pub unsafe fn master_read(pair: PairId, buf: *mut u8, count: usize) -> isize {
     read_user_chunk(pair, buf, count, master_read_k)
 }

@@ -148,7 +148,7 @@ pub fn sleep_forbidden_reason() -> Option<&'static str> {
     if crate::lockwatch::as_busy_held_here() { return Some("address-space busy flag"); }
     let me = cpu();
     for id in 1..crate::lockwatch::N_LOCKS as u8 {
-        if crate::lockwatch::holder(id) == Some(me) {
+        if crate::lockwatch::held_by(id, me) {
             return Some(crate::lockwatch::name(id));
         }
     }

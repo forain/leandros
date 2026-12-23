@@ -657,19 +657,6 @@ fn prefault_user_ro(ptr: usize, len: usize) {
     sched::prefault_current_range(ptr, len, true);
 }
 
-/// Bytes of a read/write buffer worth prefaulting for `fd`: a pipe read
-/// delivers at most PIPE_READ_MAX and a pipe write accepts at most the ring,
-/// so prefaulting a 1 MiB buffer per call is pure overhead (256 pages x VMA scans).
-fn pipe_prefault_len(pid: u32, fd: usize, count: usize, write: bool) -> usize {
-    // One lookup less for every small read and write: nothing to cut there.
-    let most = if write { vfs::PIPE_RING_SIZE } else { vfs::PIPE_READ_MAX };
-    if count <= most || vfs::is_handle(fd) { return count; }
-    match vfs::pipe_end_of(pid, fd) {
-        Some(_) => most,
-        None => count,
-    }
-}
-
 // ── VFS call helper ───────────────────────────────────────────────────────────
 
 /// Build a VFS message with up to 7 u64 arguments packed into data[].
@@ -1718,8 +1705,8 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
     if fd >= EPOLL_FD_BASE { return 11 << 24; }
     if fd >= net_server::SOCK_FD_BASE { return 10 << 24; }
     match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring as u32,
-        Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair as u32,
+        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring.index() as u32,
+        Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair.slot() as u32,
         Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
         Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
         Some(vfs::VnodeKind::DynamicDevice { dev_id, .. }) => (5 << 24) | dev_id,
@@ -8762,7 +8749,8 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
     // fault inside the filesystem (its lock held) would deadlock, and the
     // fd 1/2 fast path's read_user_buf would fail with EFAULT on a
     // never-touched page (e.g. a .rodata string of a demand-paged binary).
-    prefault_user(buf_ptr, pipe_prefault_len(current_pid(), fd, count, true));
+    // Not for a pipe: it takes what it needs, see `vfs::PosGuard::is_pipe`.
+    let prefault = || prefault_user(buf_ptr, count);
     let pid = current_pid();
     let is_file = held.map_or(false, |r| r.0.is_held()); // then the number says nothing
     match fd {
@@ -8780,6 +8768,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
             if jc != 0 { return jc; }
 
             trace_fd_route(fd, "console");
+            prefault();
             console_write_from_user(pid, fd, buf_ptr, count)
         }
 
@@ -8788,6 +8777,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         // driver writes its self-pipe (a socketpair end) with plain write().
         // Blocking sockets loop on a full ring; O_NONBLOCK ones see EAGAIN.
         f if is_sock_handle(f) => {
+            prefault();
             let msg = make_vfs_msg(net_server::NET_SEND,
                 &[fd as u64, buf_ptr as u64, count as u64, 0, 0, 0]);
             net_block_lazy(pid, fd, false, true,
@@ -8797,12 +8787,14 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         _ => {
             trace_fd_route(fd, "vfs");
             if let Some((r, ap)) = held {
+                if !r.is_pipe() { prefault(); }
                 let nonblock = r.flags().map_or_else(|| vfs::fd_nonblock(pid, fd), |f| f & 0o4000 != 0);
                 return vfs_write(pid, fd, r, ap, nonblock, buf_ptr, count);
             }
             // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
             let got = vfs::fd_pos_lock(pid, fd, false);
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            if !g.is_pipe() { prefault(); }
             let _append = append_lock_for(g).map(|m| m.lock());
             let r = vfs_write(pid, fd, g, g.append_arg(), nonblock, buf_ptr, count);
             if r == -9 && vfs::fd_moved(pid, fd, g) { FD_MOVED } else { r }
@@ -9061,29 +9053,29 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                 || net_reply_val(&net_server::handle(&msg, pid)))
         }
         _ => {
+            if !is_kernel && count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
+            let pid = current_pid();
+            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
+            let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            let file = &**g;
             let mut count = count;
-            if !is_kernel {
-                if count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
-                if count != 0 && !user_buf_writable(buf_ptr, count) {
+            // A pipe checks and brings in the pages it fills itself.
+            if !is_kernel && count != 0 && !g.is_pipe() {
+                if !user_buf_writable(buf_ptr, count) {
                     // Linux copies up to the fault: a short count, EFAULT only for 0 bytes.
                     count = user_prefix_len(buf_ptr, count, true);
                     if count == 0 { return -14; }
                 }
                 // Demand-page any not-yet-faulted pages in the destination buffer
                 // so the VFS can copy directly without taking a kernel-mode fault.
-                if count != 0 {
-                    prefault_user(buf_ptr, pipe_prefault_len(current_pid(), fd, count, false));
-                }
+                prefault_user(buf_ptr, count);
             }
-            let pid = current_pid();
             let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, buf_ptr as u64, count as u64]);
             // Pipe read: VFS returns -EAGAIN when write end is open but empty.
             // Block (park on the fd's wake tag) until data arrives or the write
             // end closes — but only for blocking fds. O_NONBLOCK readers (e.g.
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
-            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
-            let (file, nonblock) = match &got { Ok((g, nb)) => (&**g, *nb), Err(e) => return *e };
             let r = block_until_ready(nonblock,
                 || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
                 || vfs_block_hint(pid, fd, file, false));
@@ -9306,11 +9298,13 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 if !validate_user_buf(base, len) { return -14; }
                 let full = len;
                 let mut len = len;
-                if !user_buf_writable(base, len) {
-                    len = user_prefix_len(base, len, true);
-                    if len == 0 { return if total > 0 { total } else { -14 }; }
+                if !file.is_pipe() {
+                    if !user_buf_writable(base, len) {
+                        len = user_prefix_len(base, len, true);
+                        if len == 0 { return if total > 0 { total } else { -14 }; }
+                    }
+                    prefault_user(base, len);
                 }
-                prefault_user(base, pipe_prefault_len(pid, fd, len, false));
                 let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, base as u64, len as u64]);
                 // Blocking pipe: park on EAGAIN (EINTR = short read if partial).
                 let n = block_until_ready(nonblock,
@@ -16499,7 +16493,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // as a terminal: the VT/KD set is answered for THAT VT, as Linux does
         // on any VT fd. The two command tables are disjoint (0x56xx/0x4Bxx vs
         // 0x54xx), so nothing a pty answers is shadowed.
-        let vt_n = tty_server::pty::vt_of(pair as usize);
+        let vt_n = tty_server::pty::vt_of(pair);
         if vt_n != 0 && !is_master && tty_server::vt::owns_ioctl(cmd) {
             let len = tty_server::vt::ioctl_arg_len(cmd);
             if arg != 0 && !validate_user_buf(arg, len) { return -14; }
@@ -16508,7 +16502,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // `pty::ioctl` copies through its argument with the pool lock held,
         // so it is handed a kernel bounce buffer, never the user pointer.
         return tty_ioctl_bounce(cmd, arg, |karg| unsafe {
-            tty_server::pty::ioctl(pair as usize, is_master, cmd, karg)
+            tty_server::pty::ioctl(pair, is_master, cmd, karg)
         });
     }
 
@@ -21114,8 +21108,8 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
     let len = len.min(SPLICE_CHUNK);
     let pipe_nonblock = |fd: usize| flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd);
     // Read end waits for data (PIPE), write end for space (PIPE_WR).
-    let tag = |ring: usize| sched::poll_tag(sched::poll_class::PIPE, ring as u32);
-    let wtag = |ring: usize| sched::poll_tag(sched::poll_class::PIPE_WR, ring as u32);
+    let tag = |ring: vfs::RingId| sched::poll_tag(sched::poll_class::PIPE, ring.index() as u32);
+    let wtag = |ring: vfs::RingId| sched::poll_tag(sched::poll_class::PIPE_WR, ring.index() as u32);
 
     let r = match (pin, pout) {
         (Some((rin, _)), Some((rout, _))) => {
@@ -21211,7 +21205,7 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
     };
     if len == 0 { return 0; }
     let nonblock = flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd_in) || vfs::fd_nonblock(pid, fd_out);
-    let mask = sched::poll_tag(sched::poll_class::PIPE, rin as u32) | sched::poll_tag(sched::poll_class::PIPE_WR, rout as u32);
+    let mask = sched::poll_tag(sched::poll_class::PIPE, rin.index() as u32) | sched::poll_tag(sched::poll_class::PIPE_WR, rout.index() as u32);
     loop {
         match vfs::pipe_to_pipe(rin, rout, len.min(SPLICE_CHUNK), true) {
             Ok(n) => return n as isize,

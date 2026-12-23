@@ -249,7 +249,7 @@ pub fn ptmx_open(pid: u32, inst: u32, flags: u32) -> Result<VnodeKind, i32> {
         return Err(-13); // EACCES
     }
     match tty_server::pty::alloc_in(inst) {
-        Some(pair) => { pts_meta_init(pair, pid); Ok(VnodeKind::Pty { pair: pair as u16, is_master: true }) }
+        Some(pair) => { pts_meta_init(pair, pid); Ok(VnodeKind::Pty { pair, is_master: true }) }
         // ENOSPC, as Linux's devpts answers at its pty limit.
         None => { report_pool_full("pty", tty_server::pty::MAX_PTYS); Err(-28) }
     }
@@ -281,7 +281,7 @@ fn builtin_open(b: Bi, pid: u32, flags: u32, via: Option<&[u8]>) -> Result<Vnode
                 _ if flags & O_PATH != 0 => VnodeKind::DevStdio { target_fd: TTY_NODE_FD },
                 Some(n) => {
                     if let Err(e) = tty_server::pty::slave_open(n) { return Err(e); }
-                    VnodeKind::Pty { pair: n as u16, is_master: false }
+                    VnodeKind::Pty { pair: n, is_master: false }
                 }
                 None if tty_server::console_is_ctty_of(sid) => VnodeKind::DevStdio { target_fd: 0 },
                 None => return Err(-6), // ENXIO
@@ -292,7 +292,7 @@ fn builtin_open(b: Bi, pid: u32, flags: u32, via: Option<&[u8]>) -> Result<Vnode
         Bi::Vt(vt) if vt >= 2 => {
             // VT 2..6 carries a text session of its own: the fd is that pty pair's slave.
             match tty_server::vt::session_open(vt as usize) {
-                Ok(pair) => VnodeKind::Pty { pair: pair as u16, is_master: false },
+                Ok(pair) => VnodeKind::Pty { pair, is_master: false },
                 Err(e) => return Err(e),
             }
         }

@@ -16,8 +16,14 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+
 extern "C" {
     pub fn fork() -> i32;
+    pub fn pthread_create(t: *mut usize, attr: *const u8, f: extern "C" fn(*mut u8) -> *mut u8, arg: *mut u8) -> i32;
+    pub fn signal(sig: i32, h: usize) -> usize;
+    pub fn kill(pid: i32, sig: i32) -> i32;
+    pub fn pthread_join(t: usize, ret: *mut *mut u8) -> i32;
     pub fn waitpid(pid: i32, stat_loc: *mut i32, options: i32) -> i32;
     pub fn _exit(status: i32) -> !;
     pub fn exit(status: i32) -> !;
@@ -34,6 +40,14 @@ mod nr {
     pub const PIPE2: usize = 293;
     pub const CLOCK_GETTIME: usize = 228;
     pub const NANOSLEEP: usize = 35;
+    pub const SENDTO: usize = 44;
+    pub const RECVFROM: usize = 45;
+    pub const SOCKETPAIR: usize = 53;
+    pub const TEE: usize = 276;
+    pub const SPLICE: usize = 275;
+    pub const IOCTL: usize = 16;
+    pub const MKNODAT: usize = 259;
+    pub const UNLINKAT: usize = 263;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -46,6 +60,14 @@ mod nr {
     pub const PIPE2: usize = 59;
     pub const CLOCK_GETTIME: usize = 113;
     pub const NANOSLEEP: usize = 101;
+    pub const SENDTO: usize = 206;
+    pub const RECVFROM: usize = 207;
+    pub const SOCKETPAIR: usize = 199;
+    pub const TEE: usize = 77;
+    pub const SPLICE: usize = 76;
+    pub const IOCTL: usize = 29;
+    pub const MKNODAT: usize = 33;
+    pub const UNLINKAT: usize = 35;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -271,6 +293,251 @@ unsafe fn atomic_writers() -> bool {
     ok
 }
 
+const O_NONBLOCK: usize = 0o4000;
+const MSG_DONTWAIT: usize = 0x40;
+unsafe fn close(fd: i32) { sc6(nr::CLOSE, fd as usize, 0, 0, 0, 0, 0); }
+unsafe fn nap(us: usize) { let ts = [0usize, us * 1000]; sc6(nr::NANOSLEEP, ts.as_ptr() as usize, 0, 0, 0, 0, 0); }
+unsafe fn splice(i: i32, o: i32, n: usize, fl: usize) -> isize { sc6(nr::SPLICE, i as usize, 0, o as usize, 0, n, fl) }
+
+/// Shared by the test and its other process: what the other one is asked for, and what it has answered.
+#[repr(C)]
+struct Two { ask: AtomicU32, done: AtomicU32, bad: AtomicU32, made: AtomicU32 }
+/// The other process: it has nothing in common with the test but `t`. A page of 'V' that goes into a pipe of its own must
+/// come out again, all of it and nothing else. While `ask` is odd it holds a full pipe; at 0xffff_fffe it goes on without
+/// being asked, until 0xffff_ffff.
+unsafe fn neighbour(t: &Two) -> ! {
+    let (src, dst) = (map(PAGE, PROT_RW), map(PAGE, PROT_RW));
+    core::ptr::write_bytes(src as *mut u8, b'V', PAGE);
+    let mut seen = 0;
+    loop {
+        let a = t.ask.load(SeqCst);
+        if a == u32::MAX { _exit(0); }
+        if a != u32::MAX - 1 && (a & 1 == 0 || a == seen) { core::hint::spin_loop(); nap(20); continue; }
+        seen = a;
+        let mut p = [0i32; 2];
+        if sc6(nr::PIPE2, p.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0) < 0 { continue; }
+        let mut ok = wr(p[1], src, PAGE) == PAGE as isize;
+        if a != u32::MAX - 1 {
+            t.done.store(a, SeqCst);
+            while t.ask.load(SeqCst) == a { nap(20); }
+        }
+        ok &= rd(p[0], dst, PAGE) == PAGE as isize && (0..PAGE).all(|k| *((dst + k) as *const u8) == b'V');
+        ok &= rd(p[0], dst, PAGE) == -11;
+        if !ok { t.bad.fetch_add(1, SeqCst); }
+        t.made.fetch_add(1, SeqCst);
+        close(p[0]);
+        close(p[1]);
+        t.done.store(seen + 1, SeqCst);
+    }
+}
+
+static SP: [AtomicI32; 4] = [const { AtomicI32::new(-1) }; 4];
+static STOP: AtomicU32 = AtomicU32::new(0);
+extern "C" fn one_splice(_: *mut u8) -> *mut u8 {
+    unsafe { splice(SP[0].load(SeqCst), SP[1].load(SeqCst), PAGE, 0) as *mut u8 }
+}
+/// Everything a thread can do to the pipe that is just being closed and made again.
+extern "C" fn busy(arg: *mut u8) -> *mut u8 {
+    unsafe {
+        let b = map(PAGE, PROT_RW);
+        core::ptr::write_bytes(b as *mut u8, b'A', PAGE);
+        let mut k = arg as usize;
+        while STOP.load(SeqCst) == 0 {
+            let f = |i: usize| SP[i].load(SeqCst);
+            match k % 5 {
+                0 => { wr(f(1), b, 100); }
+                1 => { rd(f(0), b, PAGE); core::ptr::write_bytes(b as *mut u8, b'A', PAGE); }
+                2 => { splice(f(0), f(3), PAGE, 2); }
+                3 => { sc6(nr::TEE, f(2) as usize, f(1) as usize, PAGE, 2, 0, 0); }
+                _ => { splice(f(2), f(1), PAGE, 2); }
+            }
+            k += 1;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// A call that works on a pipe while other threads close it must never reach the pipe another process gets next.
+unsafe fn closed_under_calls() -> bool {
+    let t = &*(sc6(nr::MMAP, 0, PAGE, PROT_RW, 0x21 /* SHARED|ANON */, usize::MAX, 0) as *const Two);
+    let other = fork();
+    if other == 0 { neighbour(t); }
+    let b = map(PAGE, PROT_RW);
+    core::ptr::write_bytes(b as *mut u8, b'A', PAGE);
+    let (mut ok, mut ask, mut met) = (true, 1u32, 0);
+    signal(13, 1); // no SIGPIPE
+    // The splice has seen the page and waits for a full socket; its pipe is closed, the other process makes one, and the
+    // splice ends.
+    for _ in 0..50 {
+        let (mut p, mut s) = ([0i32; 2], [0i32; 2]);
+        if sc6(nr::PIPE2, p.as_mut_ptr() as usize, 0, 0, 0, 0, 0) < 0
+            || sc6(nr::SOCKETPAIR, 1, 1, 0, s.as_mut_ptr() as usize, 0, 0) < 0 { ok = false; break; }
+        while sc6(nr::SENDTO, s[0] as usize, b, PAGE, MSG_DONTWAIT, 0, 0) > 0 {}
+        ok &= wr(p[1], b, PAGE) == PAGE as isize;
+        SP[0].store(p[0], SeqCst);
+        SP[1].store(s[0], SeqCst);
+        let (mut th, mut ret) = (0usize, core::ptr::null_mut());
+        if pthread_create(&mut th, core::ptr::null(), one_splice, core::ptr::null_mut()) != 0 { ok = false; break; }
+        nap(10_000);
+        close(p[0]);
+        close(p[1]);
+        t.ask.store(ask, SeqCst);
+        while t.done.load(SeqCst) != ask { nap(20); }
+        let d = map(PAGE, PROT_RW);
+        for _ in 0..20 { while sc6(nr::RECVFROM, s[1] as usize, d, PAGE, MSG_DONTWAIT, 0, 0) > 0 {} nap(200); }
+        close(s[1]); // whatever it still waits for
+        pthread_join(th, &mut ret);
+        met += (ret as isize > 0) as u32; // else the thread came too late
+        t.ask.store(ask + 1, SeqCst);
+        while t.done.load(SeqCst) != ask + 1 { nap(20); }
+        ask += 2;
+        close(s[0]);
+        sc6(nr::MUNMAP, d, PAGE, 0, 0, 0, 0);
+    }
+    ok &= met >= 25;
+    let first = t.bad.load(SeqCst);
+    // Both at full speed.
+    t.ask.store(u32::MAX - 1, SeqCst);
+    let mut q = [0i32; 2];
+    ok &= sc6(nr::PIPE2, q.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0) == 0;
+    SP[2].store(q[0], SeqCst);
+    SP[3].store(q[1], SeqCst);
+    let mut th = [0usize; 5];
+    for (k, x) in th.iter_mut().enumerate() { ok &= pthread_create(x, core::ptr::null(), busy, k as *mut u8) == 0; }
+    let t0 = now_ns();
+    while now_ns() - t0 < 2_000_000_000 {
+        let mut p = [0i32; 2];
+        if sc6(nr::PIPE2, p.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0) < 0 { continue; }
+        SP[0].store(p[0], SeqCst);
+        SP[1].store(p[1], SeqCst);
+        wr(p[1], b, 200);
+        close(p[0]);
+        close(p[1]);
+    }
+    STOP.store(1, SeqCst);
+    for x in th { pthread_join(x, core::ptr::null_mut()); }
+    t.ask.store(u32::MAX, SeqCst);
+    let mut st = 0i32;
+    waitpid(other, &mut st, 0);
+    close(q[0]);
+    close(q[1]);
+    let bad = t.bad.load(SeqCst);
+    if bad != 0 { puts(b"pipebw: foreign or lost bytes, waiting splice "); putn(first as u64); puts(b", all "); putn(bad as u64); puts(b"\n"); }
+    ok &= st == 0 && bad == 0 && t.made.load(SeqCst) > 100;
+    puts(if ok { b"pipebw: closed_under_calls PASS\n" } else { b"pipebw: closed_under_calls FAIL\n" });
+    ok
+}
+
+/// A pty pair, both ends non-blocking, without any processing.
+unsafe fn raw_pair() -> Option<(i32, i32)> {
+    const AT: usize = -100isize as usize;
+    let m = sc6(nr::OPENAT, AT, b"/dev/ptmx\0".as_ptr() as usize, 2 | 0o400 | O_NONBLOCK, 0, 0, 0);
+    if m < 0 { return None; }
+    let (zero, mut t) = (0i32, [0u32; 16]);
+    sc6(nr::IOCTL, m as usize, 0x4004_5431 /* TIOCSPTLCK */, &zero as *const i32 as usize, 0, 0, 0);
+    let s = sc6(nr::IOCTL, m as usize, 0x5441 /* TIOCGPTPEER */, 2 | 0o400 | O_NONBLOCK, 0, 0, 0);
+    if s < 0 { close(m as i32); return None; }
+    sc6(nr::IOCTL, s as usize, 0x5401 /* TCGETS */, t.as_mut_ptr() as usize, 0, 0, 0);
+    (t[0], t[1], t[3]) = (0, 0, 0); // input, output and local flags
+    sc6(nr::IOCTL, s as usize, 0x5402 /* TCSETS */, t.as_ptr() as usize, 0, 0, 0);
+    Some((m as i32, s as i32))
+}
+static PT: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
+static PT_STOP: AtomicU32 = AtomicU32::new(0);
+extern "C" fn busy_pty(arg: *mut u8) -> *mut u8 {
+    unsafe {
+        let mut b = [b'A'; 128];
+        let end = arg as usize;
+        while PT_STOP.load(SeqCst) == 0 {
+            let fd = PT[end & 1].load(SeqCst);
+            if end < 2 { wr(fd, b.as_ptr() as usize, 128); } else { rd(fd, b.as_mut_ptr() as usize, 128); b = [b'A'; 128]; }
+        }
+    }
+    core::ptr::null_mut()
+}
+/// [`closed_under_calls`] for the two ends of a pty.
+unsafe fn pty_closed_under_calls() -> bool {
+    let t = &*(sc6(nr::MMAP, 0, PAGE, PROT_RW, 0x21, usize::MAX, 0) as *const Two);
+    let other = fork();
+    if other == 0 {
+        let (v, mut r) = ([b'V'; 256], [0u8; 512]);
+        while t.ask.load(SeqCst) != u32::MAX {
+            let Some((m, s)) = raw_pair() else { nap(20); continue };
+            let mut ok = true;
+            for (from, to) in [(s, m), (m, s)] {
+                ok &= wr(from, v.as_ptr() as usize, 256) == 256;
+                ok &= rd(to, r.as_mut_ptr() as usize, 512) == 256 && r[..256] == v;
+            }
+            if !ok { t.bad.fetch_add(1, SeqCst); }
+            t.made.fetch_add(1, SeqCst);
+            close(m);
+            close(s);
+        }
+        _exit(0);
+    }
+    let (mut ok, mut th) = (true, [0usize; 4]);
+    for (k, x) in th.iter_mut().enumerate() { ok &= pthread_create(x, core::ptr::null(), busy_pty, k as *mut u8) == 0; }
+    let t0 = now_ns();
+    while now_ns() - t0 < 2_000_000_000 {
+        let Some((m, s)) = raw_pair() else { continue };
+        PT[0].store(m, SeqCst);
+        PT[1].store(s, SeqCst);
+        wr(s, b"AAAA".as_ptr() as usize, 4);
+        close(m);
+        close(s);
+    }
+    PT_STOP.store(1, SeqCst);
+    for x in th { pthread_join(x, core::ptr::null_mut()); }
+    t.ask.store(u32::MAX, SeqCst);
+    let mut st = 0i32;
+    waitpid(other, &mut st, 0);
+    ok &= st == 0 && t.bad.load(SeqCst) == 0 && t.made.load(SeqCst) > 100;
+    puts(if ok { b"pipebw: pty_closed_under_calls PASS\n" } else { b"pipebw: pty_closed_under_calls FAIL\n" });
+    ok
+}
+
+extern "C" fn idle(_: *mut u8) -> *mut u8 { loop { unsafe { nap(100_000); } } }
+/// A process of two threads is killed while one waits in a splice for its source, or in the open of a FIFO. What it had
+/// taken of the pipe is free again: all of its space, and the FIFO has no writer.
+unsafe fn killed_waiting() -> bool {
+    const AT: usize = -100isize as usize;
+    let fifo = b"/tmp/pipebw.fifo\0".as_ptr() as usize;
+    let b = map(PAGE, PROT_RW);
+    let (mut p, mut s, mut ok) = ([0i32; 2], [0i32; 2], true);
+    ok &= sc6(nr::PIPE2, p.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0) == 0
+        && sc6(nr::SOCKETPAIR, 1, 1, 0, s.as_mut_ptr() as usize, 0, 0) == 0;
+    for round in 0..8 {
+        sc6(nr::UNLINKAT, AT, fifo, 0, 0, 0, 0);
+        ok &= sc6(nr::MKNODAT, AT, fifo, 0o010600, 0, 0, 0) == 0;
+        let c = fork();
+        if c == 0 {
+            let mut t = 0usize;
+            pthread_create(&mut t, core::ptr::null(), idle, core::ptr::null_mut());
+            if round % 2 == 0 { splice(s[0], p[1], 1 << 20, 0); } else { sc6(nr::OPENAT, AT, fifo, 1, 0, 0, 0); }
+            _exit(1);
+        }
+        nap(20_000);
+        kill(c, 9);
+        let mut st = 0i32;
+        waitpid(c, &mut st, 0);
+        ok &= st == 9;
+        nap(20_000); // a thread that was running may be freed a moment later
+        if round % 2 == 0 {
+            // LeandrOS: 16 KiB, all of it. Linux has more.
+            for _ in 0..4 { ok &= wr(p[1], b, PAGE) == PAGE as isize; }
+            for _ in 0..4 { ok &= rd(p[0], b, PAGE) == PAGE as isize; }
+        } else {
+            let f = sc6(nr::OPENAT, AT, fifo, O_NONBLOCK, 0, 0, 0);
+            ok &= f >= 0 && rd(f as i32, b, 1) == 0;
+            close(f as i32);
+        }
+    }
+    sc6(nr::UNLINKAT, AT, fifo, 0, 0, 0, 0);
+    for f in [p[0], p[1], s[0], s[1]] { close(f); }
+    puts(if ok { b"pipebw: killed_waiting PASS\n" } else { b"pipebw: killed_waiting FAIL\n" });
+    ok
+}
+
 /// `pairs` pipes at the same time, each with its writer and reader; MB/s of all together. One lock for all pipes
 /// showed as no gain from more pairs.
 unsafe fn parallel(pairs: usize) -> u64 {
@@ -312,6 +579,9 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     }
     let absent = absent_buffers();
     let atomic = atomic_writers();
+    let closed = closed_under_calls();
+    let killed = killed_waiting();
+    let pty = pty_closed_under_calls();
     // ~500 separate VMAs (alternating protections defeat merging), touched.
     for i in 0..500 {
         let a = map(8192, if i & 1 == 0 { PROT_RW } else { PROT_R });
@@ -331,7 +601,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     }
     let fw = full_write(buf);
     puts(if fw { b"pipebw: full_write PASS\n" } else { b"pipebw: full_write FAIL\n" });
-    let ok = absent && atomic && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
+    let ok = absent && atomic && closed && killed && pty && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
     puts(if ok { b"pipebw: PASS\n" } else { b"pipebw: FAIL\n" });
     if ok { 0 } else { 1 }
 }
