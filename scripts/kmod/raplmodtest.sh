@@ -17,7 +17,7 @@ P=/sys/class/powercap/intel-rapl:0
 python3 "$RT" "$arch" rp1 --cmdline "kmod.stage=1 rapl.sim=1" \
   "cat /proc/modules | grep intel_rapl; ls /sys/class/powercap; echo NAME=\$(cat $P/name) E1=\$(cat $P/energy_uj) E2=\$(cat $P/energy_uj) RANGE=\$(cat $P/max_energy_range_uj); echo CORE=\$(cat $P/intel-rapl:0:0/name) LIM=\$(cat $P/constraint_0_power_limit_uw) CN=\$(cat $P/constraint_0_name)" \
   "echo 50000000 > $P/constraint_0_power_limit_uw; echo WRITE_RC=\$?; echo LIM2=\$(cat $P/constraint_0_power_limit_uw); echo 0 > $P/constraint_0_power_limit_uw; echo ZERO_RC=\$?; echo junk > $P/constraint_0_power_limit_uw; echo JUNK_RC=\$?; echo 7 > $P/energy_uj; echo ROWRITE_RC=\$?" \
-  "su leandro -c 'echo 40000000 > $P/constraint_0_power_limit_uw'; echo USERWRITE_RC=\$?; echo LIM3=\$(cat $P/constraint_0_power_limit_uw)" \
+  "su leandro -c 'echo 40000000 > $P/constraint_0_power_limit_uw'; echo USERWRITE_RC=\$?; su leandro -c 'cat $P/energy_uj'; echo USERENERGY_RC=\$?; su leandro -c 'cat $P/max_energy_range_uj'; echo USERRANGE_RC=\$?; echo LIM3=\$(cat $P/constraint_0_power_limit_uw)" \
   "kmodctl unload intel_rapl; echo UNLOAD_RC=\$?; echo AFTER=[\$(ls /sys/class/powercap)]; kmodctl load intel_rapl; echo RELOAD_RC=\$?; ls /sys/class/powercap; echo E3=\$(cat $P/energy_uj)" \
   "rm -f /tmp/rpstop; (while [ ! -f /tmp/rpstop ]; do cat $P/energy_uj $P/intel-rapl:0:0/energy_uj /sys/class/powercap/*/name >/dev/null 2>&1; ls /sys/class/powercap /sys/class/powercap/intel-rapl:0 >/dev/null 2>&1; done; echo READER_DONE) & for i in \$(seq 1 $N); do kmodctl unload intel_rapl >/dev/null 2>&1 || echo UNLOADFAIL \$i; kmodctl load intel_rapl >/dev/null 2>&1 || echo LOADFAIL \$i; done; touch /tmp/rpstop; sleep 2; echo RPLOOP_DONE; echo FINAL=\$(cat $P/name); echo END_DONE" > /dev/null 2>&1
 L="${FFSESSION_OUT}/tests-rp1/serial-full.log"
@@ -33,6 +33,8 @@ nocheck 'ZERO_RC=0' "zero limit refused"
 nocheck 'JUNK_RC=0' "garbage limit refused"
 nocheck 'ROWRITE_RC=0' "energy_uj is read only"
 nocheck 'USERWRITE_RC=0' "non-root limit write refused"
+check 'USERENERGY_RC=[1-9]' "energy_uj is for root only"
+check 'USERRANGE_RC=0' "the other files are for everybody"
 check 'LIM3=50000000' "limit unchanged by the refused writer"
 check 'UNLOAD_RC=0' "unload"
 check 'AFTER=\[\]' "powercap tree empty after unload"

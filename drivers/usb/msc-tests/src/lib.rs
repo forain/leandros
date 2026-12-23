@@ -16,7 +16,14 @@ pub mod msc;
 #[path = "../../src/hubproto.rs"]
 pub mod hubproto;
 
+extern crate alloc;
+
+#[path = "../../src/cfgdesc.rs"]
+pub mod cfgdesc;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod cfgdesc_tests;
 #[cfg(test)]
 mod hubproto_tests;

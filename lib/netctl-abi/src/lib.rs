@@ -193,6 +193,7 @@ pub mod errno {
     /// Profile uuid not loaded.
     pub const ENOENT: i32 = 2;
     /// Bad user pointer.
+    pub const ENOMEM: i32 = 12;
     pub const EFAULT: i32 = 14;
     /// Unknown ifindex, or the interface is of the wrong kind for the command.
     pub const ENODEV: i32 = 19;

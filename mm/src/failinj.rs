@@ -36,9 +36,11 @@ pub const F2FS_WB: usize = 13;
 pub const BLK_BATCH: usize = 14;
 /// Descriptor tables: a chunk or the list of chunks, the lists fork and unshare make of a table, and the socket and epoll tables.
 pub const FDTAB: usize = 15;
-pub const NSITES: usize = 16;
+/// A copy from user memory with a lock held (`sched::uaccess::copy_raw_nofault`) meets an absent page.
+pub const UACCESS: usize = 16;
+pub const NSITES: usize = 17;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

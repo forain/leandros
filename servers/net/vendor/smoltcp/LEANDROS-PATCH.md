@@ -356,3 +356,31 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 ## SocketSet::try_reserve_slot (fallible growth)
 
 `SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.
+
+## Received packets are checked as on Linux
+
+- Hop-by-hop options (`process_hopbyhop`): every option is looked at, also behind the first `IPV6_HBH_MAX_OPTIONS`; for a multicast destination an option of type `11` drops the packet without an answer; the Parameter Problem pointer is the place of the option. An unknown next header in a multicast packet gets no error.
+- Fragments (`PacketAssembler::add_fragment`, IPv4 and IPv6): a repeated fragment is ignored, an overlapping one or one past the end drops the datagram, a datagram in one IPv6 fragment needs no reassembly slot. `PacketAssemblerSet::get_fair`: when all slots are used the sender with the most of them gives up its oldest.
+- Neighbours (`Cache::expects`, `note_request`): an ARP reply or neighbour advertisement updates an entry or answers a request of the last 8 s, it adds none otherwise. A neighbour solicitation fills the cache only when it asks for an address of ours.
+- `Routes::lookup`, `Cache::lookup` and `dispatch_ip` take any address: one that is no unicast address has no route.
+- TCP: segments from or to an address that is not unicast are dropped; the peer's MSS counts as at least 48.
+- DHCPv4: a router and a server must be unicast addresses; T1 and T2 count only within the lease; a lease lasts at least 20 s and is renewed after 10 s at the earliest.
+- A packet that leaves in fragments is written into a part of the fragment buffer as long as itself: behind a larger earlier one the checksum of a long echo reply covered old bytes.
+- An ICMP socket bound to a UDP port looks only at the quoted port, an error may quote no more than 8 bytes.
+
+Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
+
+## Interface addresses are checked, not asserted
+
+- `Interface::set_hardware_addr` returns `Err(AddressError)` for an address that is not unicast or not of the device's medium, `Interface::update_ip_addrs` returns false when the closure leaves an address that is neither unicast nor unspecified. Both leave the interface as it was.
+- Route and neighbor lookup answer "no route" / "rate limited" for a destination that is not unicast, a route whose router is not unicast is skipped, and a packet to the unspecified address is `NoRoute`.
+- `udp::Socket::send*` returns `Unaddressable` when the socket is bound to an address of the other family; `dispatch` drops such a datagram.
+- IGMP reports ignore a dispatch error.
+
+## icmp::Socket: queued messages are checked (2026-12-23)
+
+- `dispatch` opens a queued message with `new_checked` and drops one that is
+  shorter than its header, as `raw::Socket` does.
+- `endpoint()` returns what the socket is bound to; the net server writes a
+  ping socket's identifier into its requests.
+- Tests: `socket/icmp.rs`, `test_queued_messages`.
