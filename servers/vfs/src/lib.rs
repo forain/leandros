@@ -4072,6 +4072,13 @@ pub const PIPE_BUF: usize = 4096;
 // what a runaway pipe() loop can pin: 16384 live pipes is 256 MiB of buffers.
 const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
 
+/// One user holds a quarter of the pipes, and their buffers an eighth of RAM (Linux `pipe-user-pages-hard`, by real user
+/// too); the last eighth of the table is for privileged tasks.
+fn pipe_limits() -> sched::share::Limits {
+    let ram = mm::buddy::total_pages() / 8 / (PIPE_RING_SIZE / 4096);
+    sched::share::Limits { max: MAX_PIPES, reserve: MAX_PIPES / 8, share: ram.clamp(1024, MAX_PIPES / 4) }
+}
+
 struct PipeRing {
     /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
     buf:         alloc::vec::Vec<u8>,
@@ -4107,6 +4114,8 @@ struct PipeRing {
     w_opens:     u32,
     /// Absolute path the named FIFO was first opened through (NUL-terminated); empty for an anonymous pipe.
     fifo_path:   alloc::vec::Vec<u8>,
+    /// The user the ring counts for in [`Rings::users`], from [`Rings::take`] until its last end is closed.
+    payer:       Option<u32>,
 }
 
 impl PipeRing {
@@ -4118,6 +4127,7 @@ impl PipeRing {
             seq: 0,
             reserved: 0,
             fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
+            payer: None,
         }
     }
 
@@ -4180,8 +4190,59 @@ impl PipeRing {
     }
 }
 
-static PIPE_RINGS: sched::lockwatch::TrackedMutex<alloc::vec::Vec<PipeRing>> =
-    sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_PIPE_RINGS, alloc::vec::Vec::new());
+/// The rings, and how many of them each user has.
+struct Rings {
+    v:     alloc::vec::Vec<PipeRing>,
+    users: sched::share::Shares,
+    /// Every ring below has a payer, so the search for a free one starts here.
+    low:   usize,
+}
+
+impl core::ops::Deref for Rings {
+    type Target = [PipeRing];
+    #[inline] fn deref(&self) -> &[PipeRing] { &self.v }
+}
+impl core::ops::DerefMut for Rings {
+    #[inline] fn deref_mut(&mut self) -> &mut [PipeRing] { &mut self.v }
+}
+
+impl Rings {
+    /// A free ring for `payer`, which gets `buf`. The caller opens an end of it in the same hold.
+    fn take(&mut self, payer: sched::share::Payer, buf: alloc::vec::Vec<u8>) -> Result<usize, sched::share::Refused> {
+        use sched::share::Refused::Full;
+        pipe_limits().check(payer, self.users.of(payer.uid), self.users.total())?;
+        while self.v.get(self.low).map_or(false, |r| r.payer.is_some()) { self.low += 1; }
+        // A splice may still have space reserved in a ring that lost its last end: it stays free, but isn't handed out yet.
+        let i = match self.v[self.low..].iter().position(|r| r.payer.is_none() && r.count == 0 && r.reserved == 0) {
+            Some(i) => self.low + i,
+            None => {
+                if self.v.len() >= MAX_PIPES || self.v.try_reserve(1).is_err() { return Err(Full); }
+                self.v.push(PipeRing::new());
+                self.v.len() - 1
+            }
+        };
+        if !self.users.add(payer.uid) { return Err(Full); }
+        self.v[i].payer = Some(payer.uid);
+        self.v[i].buf = buf;
+        Ok(i)
+    }
+
+    /// The last end of `ring` is closed.
+    fn give_back(&mut self, ring: usize) {
+        if let Some(uid) = self.v[ring].payer.take() { self.users.sub(uid); }
+        self.low = self.low.min(ring);
+    }
+}
+
+/// ENFILE, and a line in the log when it was the table and not the user's share.
+fn no_pipe(e: sched::share::Refused) -> i32 {
+    if e == sched::share::Refused::Full { report_pool_full("pipe", MAX_PIPES); }
+    -23
+}
+
+static PIPE_RINGS: sched::lockwatch::TrackedMutex<Rings> =
+    sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_PIPE_RINGS,
+        Rings { v: alloc::vec::Vec::new(), users: sched::share::Shares::new(), low: 0 });
 
 /// Bump the reader/writer refcount for a pipe endpoint when an fd referring to
 /// it is duplicated (dup, dup2, fork inheritance). No-op for non-pipe fds.
@@ -4261,6 +4322,7 @@ fn pipe_drop_ref(ring: usize, is_write: bool, rdwr: bool) {
             rings[ring].w_opens   = 0;
             // The buffer goes with the last end; a new pipe allocates its own.
             rings[ring].buf       = alloc::vec::Vec::new();
+            rings.give_back(ring);
         }
         (w_edge, r_edge)
     };
@@ -13507,17 +13569,12 @@ fn handle_pipe(pid: u32, rfd_ptr: usize, wfd_ptr: usize, flags: u32) -> Message 
         let mut buf = alloc::vec::Vec::new();
         if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return err_reply(-23); }
         buf.resize(PIPE_RING_SIZE, 0u8);
+        let payer = sched::cred::payer();
         let mut rings = PIPE_RINGS.lock();
-        let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
-        let i = match found {
-            Some(i) => i,
-            None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
-                rings.push(PipeRing::new());
-                rings.len() - 1
-            }
-            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return err_reply(-23) }
+        let i = match rings.take(payer, buf) {
+            Ok(i) => i,
+            Err(e) => { drop(rings); return err_reply(no_pipe(e)) }
         };
-        rings[i].buf = buf;
         rings[i].readers = 1;
         rings[i].writers = 1;
         i
@@ -17735,6 +17792,7 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
     let is_write = acc == 1;
     let key = id | (1u64 << 63);
     let mut buf: Option<alloc::vec::Vec<u8>> = None;
+    let payer = sched::cred::payer();
     let mut rings = PIPE_RINGS.lock();
     let ring = loop {
         if let Some(i) = rings.iter().position(|r| r.fifo == key && r.fifo_port == sb) { break i; }
@@ -17750,16 +17808,10 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
             rings = PIPE_RINGS.lock();
             continue;
         };
-        let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
-        let i = match found {
-            Some(i) => i,
-            None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
-                rings.push(PipeRing::new());
-                rings.len() - 1
-            }
-            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return Err(-23); }
+        let i = match rings.take(payer, b) {
+            Ok(i) => i,
+            Err(e) => { drop(rings); return Err(no_pipe(e)); }
         };
-        rings[i].buf = b;
         rings[i].fifo = key;
         rings[i].fifo_port = sb;
         let mut fp = alloc::vec::Vec::new();
