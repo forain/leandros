@@ -13675,12 +13675,33 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
     res
 }
 
+/// Does a read-write mount of `source` as file system `ty` end with EROFS, because the type (without its `.rw=1`) or the
+/// device is only read? The volume is opened when the mount is attached, but a caller that wants to try again read-only
+/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards.
+fn write_refused(ty: &str, source: Option<&str>) -> bool {
+    use fscore::{FsType, FsTypeFlags};
+    let (flags, can_rw) = match ty {
+        #[cfg(feature = "drv-fat-fs")]
+        "vfat" | "exfat" => (fat_server::FatType::VFAT.flags(), true),
+        #[cfg(feature = "drv-ext4-fs")]
+        "ext4" | "ext3" | "ext2" => (ext4_server::ExtType::EXT4.flags(), ty == "ext4"),
+        _ => match crate::fstype::get(ty).and_then(|t| t.def().module.clone()) {
+            Some(m) => { let f = m.flags(); let rw = f.has(FsTypeFlags::RW); (f, rw) }
+            None => return false,
+        },
+    };
+    if flags.has(FsTypeFlags::RDONLY_ONLY) && !(can_rw && fs_rw_allowed(ty)) { return true; }
+    source.and_then(|s| s.strip_prefix("/dev/")).and_then(drivers::blkdev::lookup_name).is_some_and(drivers::blkdev::read_only)
+}
+
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
-/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT).
+/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT; EROFS, see `write_refused`).
 fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
     use vfs::fsctx::Phase;
     if phase != Phase::Config { return -16; }
     let denied = !may_mount();
+    let Some((ty, source, ro)) = vfs::fsctx::with(id, |c| (c.ty.name, c.cx.source.clone(), c.cx.ro_req == Some(true))) else { return -9 };
+    let no_write = !ro && write_refused(ty, source.as_deref());
     vfs::fsctx::with(id, |c| {
         let flags = c.ty.flags;
         let r = if flags & fscore::FsTypeFlags::REQUIRES_DEV != 0 && c.cx.source.is_none() {
@@ -13689,6 +13710,8 @@ fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
             c.cx.log_error("Operation not permitted"); -1
         } else if flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) {
             c.cx.log_error("Operation not permitted"); -1
+        } else if no_write {
+            c.cx.log_error("Can't be mounted read-write"); -30
         } else { 0 };
         c.phase = if r == 0 { Phase::Created } else { Phase::Failed };
         r
