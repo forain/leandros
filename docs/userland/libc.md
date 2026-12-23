@@ -73,7 +73,7 @@ executable loads at its bias, a `PT_INTERP` interpreter is mapped at `INTERP_BAS
 
 Building that musl world on macOS had two traps worth recording:
 
-- The dynamic world compiles with clang against the merged sysroot and links with
+- The dynamic world compiles with clang against a sysroot of its own (`scripts/toolchain/dyn/sysroot.sh`) and links with
   `ld.lld` directly (`scripts/toolchain/dyn/musl-dyn-link.sh`); the retired zig toolchain
   forced static linking and refused `-Wl,-dynamic-linker`.
 - The retired zig toolchain injected `libcompiler_rt`, whose *weak* `memcpy`/`memset`/libm symbols collide with

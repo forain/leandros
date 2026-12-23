@@ -11,9 +11,8 @@
 # Key = sha1 over: this lib + the calling script + extra files (patches, ssp_guard.c, ...),
 # extra text (features, flags), the source tree contents (all files except target/.cargo/.git,
 # plus git HEAD and status when it is a checkout, plus out-of-tree `path = "../x"` deps),
-# the generated .cargo/config.toml, build-rust.sh + gen-cargo-config.sh + toolchain wrappers and
-# linker, rustc/cargo versions, the build env (CARGO*, RUST*, CC*, CFLAGS*, PKG_CONFIG*, ...), and
-# a listing (path, type, size, mtime, link target) of the m3-gl-stack/sysroot-<arch> it links.
+# the generated .cargo/config.toml, the C wrappers and linker of $M6/toolchain (the caller names the build scripts it uses), rustc/cargo versions, the build env (CARGO*, RUST*, CC*, CFLAGS*, PKG_CONFIG*, ...), and
+# the contents of the sysroot it links ($DYN_S3/sysroot-<arch>, scripts/toolchain/dyn/sysroot.sh).
 # Uncertain input => it belongs in the key: a wrong reuse is worse than a rebuild.
 #
 # Concurrency: flock on the key serialises two trees that miss at once (the loser then hits);
@@ -34,16 +33,13 @@ _cc_tree_hash() { # <dir> -> content hash of the source tree
 _cc_manifest() { # <label> <arch> <srcdir> <extra text> <extra files> -> the exact text that is hashed
   local label="$1" arch="$2" src="$3" text="$4" files="$5" m6 s3 f d
   m6="${M6:-$HOME/code/leandros-artifacts/m6-session-bins}"
-  s3="${DYN_S3:-$HOME/code/leandros-artifacts/m3-gl-stack}"
+  s3="${DYN_S3:?cosmic-cache.sh: set DYN_S3 (scripts/toolchain/dyn/sysroot.sh <arch>)}"
   {
     echo "label=$label arch=$arch text=$text"
-    for f in "${BASH_SOURCE[0]}" "${BASH_SOURCE[2]:-$0}" $files \
-             "$m6/build-rust.sh" "$m6/gen-cargo-config.sh" "$m6"/toolchain/*-linux-musl-*; do
+    for f in "${BASH_SOURCE[0]}" "${BASH_SOURCE[2]:-$0}" $files "$m6"/toolchain/*-linux-musl-*; do
       [ -f "$f" ] && echo "file $(basename "$f") $(sha1sum < "$f" | cut -c1-40)"
     done
-    # the real generator and linker the wrappers point at
-    f=$(grep -o '/[^" ]*gen-cargo-config.sh' "$m6/gen-cargo-config.sh" 2>/dev/null | head -1)
-    [ -f "$f" ] && echo "gen $(sha1sum < "$f" | cut -c1-40)"
+    # the real linker the wrapper points at
     [ -e "$m6/toolchain/ld.lld" ] && echo "ld $(stat -L -c '%s %Y' "$m6/toolchain/ld.lld")"
     echo "src $(_cc_tree_hash "$src")"
     for d in $(grep -ho 'path *= *"\.\./[^"]*"' "$src/Cargo.toml" 2>/dev/null | sed 's/.*"\(.*\)"/\1/'); do
@@ -54,9 +50,7 @@ _cc_manifest() { # <label> <arch> <srcdir> <extra text> <extra files> -> the exa
     env | grep -E '^(CARGO|RUST|CC|CXX|AR|CFLAGS|CXXFLAGS|LDFLAGS|PKG_CONFIG|SDKROOT|DYN_|LEANDROS_WGPU)' \
       | grep -v '^CARGO_HOME=\|^RUSTUP_HOME=\|^CARGO_BUILD_JOBS=\|^CARGO_TERM_' | LC_ALL=C sort
     echo "sysroot"
-    # By CONTENT, not mtimes: alpine-dev.py re-extracts files and re-creates
-    # symlinks (and rewrites its stamp) on every build even when nothing
-    # changed, which gave every tree a new key. Links by target, files by sha1;
+    # By CONTENT, not mtimes. Links by target, files by sha1;
     # memoized on the (path size mtime) listing so an unchanged sysroot is not
     # rehashed for every app.
     _sr="$s3/sysroot-$arch"

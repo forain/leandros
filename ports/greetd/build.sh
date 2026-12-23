@@ -70,7 +70,7 @@ for arch in ${ARCHES:-aarch64 x86_64}; do
   # ports/alpine/<arch>.lock), loaded at run time next to pam_unix & friends.
   source "$HERE/../../scripts/lib/realpam.sh"
   realpam_stub "$arch" "$WORK/linkstub-$arch"
-  DYN_TC="$HERE/../../scripts/toolchain/dyn" sh "$HERE/../../scripts/toolchain/dyn/gen-cargo-config.sh" "$SRC" >/dev/null
+  DYN_TC="$HERE/../../scripts/toolchain/dyn" sh "$HERE/../../scripts/toolchain/dyn/gen-cargo-config.sh" "$SRC" "$arch" >/dev/null
   sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK/linkstub-$arch\",|" "$SRC/.cargo/config.toml"
   (
     cd "$SRC"

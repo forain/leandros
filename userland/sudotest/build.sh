@@ -24,7 +24,7 @@ echo "Building sudotest for $arch ($target_triple)..."
 source "$ROOT_DIR/scripts/lib/realpam.sh"
 WORK="$HERE/target/linkstub-$arch"
 realpam_stub "$arch" "$WORK"
-DYN_TC="$ROOT_DIR/scripts/toolchain/dyn" sh "$ROOT_DIR/scripts/toolchain/dyn/gen-cargo-config.sh" "$HERE" >/dev/null
+DYN_TC="$ROOT_DIR/scripts/toolchain/dyn" sh "$ROOT_DIR/scripts/toolchain/dyn/gen-cargo-config.sh" "$HERE" "$arch" >/dev/null
 sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK\",|" "$HERE/.cargo/config.toml"
 (
     cd "$HERE"
