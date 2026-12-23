@@ -581,6 +581,16 @@ pub struct SlowHooks {
     pub now_ns: fn() -> u64,
     /// The running task may use the last part of the reserve without waiting (`sched::kalloc_may_dip`).
     pub may_dip: fn() -> bool,
+    /// The running task is being killed (`sched::signal::fatal_signal_pending`).
+    pub dying: fn() -> bool,
+}
+
+/// Is the running task being killed? What it still allocates it needs to reach its end.
+#[cold]
+pub(crate) fn task_dying() -> bool {
+    let h = SLOW_HOOKS.load(Ordering::Acquire);
+    // SAFETY: set once, to a static.
+    !h.is_null() && !crate::atomic_pool::in_irq_context() && unsafe { ((*h).dying)() }
 }
 
 static SLOW_HOOKS: core::sync::atomic::AtomicPtr<SlowHooks> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());

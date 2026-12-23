@@ -225,13 +225,26 @@ pub fn alloc_user(order: usize) -> Option<usize> {
     if free_pages() < need {
         drain_kernel_parked();
         crate::pagecache::emergency_reclaim(need.min(4096));
-        if free_pages() < need {
+        if free_pages() < need && !dying_may_take(1 << order) {
             USER_REFUSED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
     }
     alloc(order)
 }
+
+/// A program being killed (the victim of the OOM killer, for one) that asks for `pages` in the middle of a system call has the
+/// reserve down to its last quarter, like Linux's `oom_reserves_allowed`: it ends when it gets them, and until then its own
+/// memory stays taken and another program would be stopped in its place.
+#[cold]
+fn dying_may_take(pages: usize) -> bool {
+    if free_pages() < reserve_pages() / 4 + pages || !crate::slab::task_dying() { return false; }
+    DYING_TOOK.fetch_add(pages, Ordering::Relaxed);
+    true
+}
+static DYING_TOOK: AtomicUsize = AtomicUsize::new(0);
+/// Pages of the reserve that tasks being killed took.
+pub fn dying_took() -> usize { DYING_TOOK.load(Ordering::Relaxed) }
 
 /// Could a user-driven fill of `pages` more frames finish without dipping into
 /// the reserve, counting the page cache that can be given back? Asked before
@@ -276,6 +289,7 @@ pub fn user_budget(want: usize) -> usize {
     crate::pagecache::emergency_reclaim((res + want).min(4096));
     let free = free_pages();
     if free > res { return (free - res).min(want); }
+    if dying_may_take(1) { return 1; }
     USER_REFUSED.fetch_add(1, Ordering::Relaxed);
     0
 }

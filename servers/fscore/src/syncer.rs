@@ -101,6 +101,13 @@ pub fn flush_tick(fm: &Fm, fs: &dyn SuperOps, st: &mut FlushState, now: u64, ro:
     w + f
 }
 
+/// Memory is short: write the mount's dirty data now, whatever its age, at most `max` pages. Returns the pages written. The
+/// server's log is left alone: that costs memory and frees none.
+pub fn flush_now(fm: &Fm, ro: bool, max: usize) -> usize {
+    if ro || fm.policy != WritePolicy::Back { return 0; }
+    match range(fm) { Some((lo, hi)) => filemap::writeback(fm, lo, hi, max, true).0, None => 0 }
+}
+
 // ── finalise ─────────────────────────────────────────────────────────────────────────────────────
 
 /// One mount to finish at reboot.

@@ -8623,6 +8623,9 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_dying_took "); w.i(mm::buddy::dying_took() as isize);
+    w.s("\noom_wb_rounds "); w.i(sched::oom::wb::rounds() as isize);
+    w.s("\noom_wb_pages "); w.i(sched::oom::wb::pages() as isize);
     w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);

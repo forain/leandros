@@ -133,6 +133,12 @@ impl Serve {
         }
     }
 
+    /// See [`syncer::flush_now`].
+    pub fn flush_now_with(&self, store: &dyn PageStore, max: usize) -> usize {
+        let Some(_g) = self.sync_enter() else { return 0 };
+        self.fm_with(store).map_or(0, |fm| syncer::flush_now(&fm, self.is_ro(), max))
+    }
+
     /// Finish the mount for reboot, poweroff or kexec: no more mutations, everything written back, the server told to
     /// finish. The mount stays visible and read-only.
     pub fn finalize_with(&self, store: &dyn PageStore) -> R<()> {
@@ -182,6 +188,8 @@ impl Serve {
     pub fn fsync_fid(&self, fid: u64, datasync: bool) -> R<()> { self.fsync_with(&crate::kstore::KSTORE, fid, datasync) }
     #[cfg(feature = "kstore")]
     pub fn umount_sync(&self) -> R<()> { self.umount_sync_with(&crate::kstore::KSTORE) }
+    #[cfg(feature = "kstore")]
+    pub fn flush_now(&self, max: usize) -> usize { self.flush_now_with(&crate::kstore::KSTORE, max) }
     #[cfg(feature = "kstore")]
     pub fn flush_tick(&self, st: &mut syncer::FlushState, now: u64) -> usize { self.flush_tick_with(&crate::kstore::KSTORE, st, now) }
     #[cfg(feature = "kstore")]

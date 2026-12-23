@@ -35,7 +35,7 @@ pub mod kva { pub fn drain(_wait: bool) {} }
 pub mod kstack { pub fn drain(_wait: bool) {} }
 pub mod kmodwin { pub fn try_drain() {} }
 pub mod memcg { pub fn release(_addr: usize, _order: usize) {} }
-pub mod slab { pub fn mag_drain_all() {} }
+pub mod slab { pub fn mag_drain_all() {} pub fn task_dying() -> bool { false } }
 pub mod kfail { pub fn fail_order(_order: usize) -> bool { false } }
 pub mod pageref {
     pub fn any_pinned(_phys: usize, _len: usize) -> bool { false }
