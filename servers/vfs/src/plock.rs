@@ -23,10 +23,11 @@ pub enum LockKey {
     Other(u8, u64),
 }
 
-/// Who holds or asks for a lock on `key`. `ofd` != 0: an open file description (flock, OFD locks), else process `pid`.
-/// `flock`: the lock is of flock(2), which has no conflict with the fcntl ones.
+/// Who holds or asks for a lock on `key`. `ofd` != 0: an open file description (flock, OFD locks), else the descriptor
+/// table `files`, which is a process's own unless it was made with CLONE_FILES (Linux: `current->files`).
+/// `flock`: the lock is of flock(2), which has no conflict with the fcntl ones. `pid` is only what F_GETLK reports.
 #[derive(Clone, Copy, Debug)]
-pub struct Owner { pub key: LockKey, pub flock: bool, pub pid: u32, pub ofd: u32 }
+pub struct Owner { pub key: LockKey, pub flock: bool, pub pid: u32, pub files: u64, pub ofd: u32 }
 
 /// `[start, end)`; an `end` of `u64::MAX` is the end of the file, however long it gets.
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +36,7 @@ pub struct Lock { pub by: Owner, pub start: u64, pub end: u64, pub exclusive: bo
 impl Lock {
     fn of(&self, o: &Owner) -> bool {
         self.by.key == o.key && self.by.flock == o.flock
-            && if o.ofd != 0 { self.by.ofd == o.ofd } else { self.by.ofd == 0 && self.by.pid == o.pid }
+            && if o.ofd != 0 { self.by.ofd == o.ofd } else { self.by.ofd == 0 && self.by.files == o.files }
     }
 }
 
@@ -105,8 +106,15 @@ impl Table {
         Some(key)
     }
 
-    /// Does process `pid` hold any POSIX lock?
-    pub fn has_posix(&self, pid: u32) -> bool { self.v.iter().any(|l| l.by.ofd == 0 && l.by.pid == pid) }
+    /// Does descriptor table `files` hold any POSIX lock?
+    pub fn has_posix(&self, files: u64) -> bool { self.v.iter().any(|l| l.by.ofd == 0 && l.by.files == files) }
+
+    /// A POSIX lock of descriptor table `files` on any file, dropped with all it has on that file.
+    pub fn drop_files(&mut self, files: u64) -> Option<LockKey> {
+        let by = self.v.iter().find(|l| l.by.ofd == 0 && l.by.files == files)?.by;
+        self.drop_owner(&by);
+        Some(by.key)
+    }
 }
 
 /// The range of a `struct flock` as `[start, end)`, `base` being the offset that its `l_whence` stands for. Err: errno.

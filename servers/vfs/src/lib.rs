@@ -10,7 +10,7 @@
 //! | VFS_OPEN        | path_ptr   | flags     | mode    | fd or -errno        |
 //! | VFS_READ        | fd         | buf_ptr   | count   | bytes or -errno     |
 //! | VFS_WRITE       | fd         | buf_ptr   | count   | bytes written        |
-//! | VFS_CLOSE       | fd         | 0         | 0       | 0 or -errno         |
+//! | VFS_CLOSE       | fd         | internal  | 0       | 0 or -errno         |
 //! | VFS_STAT        | path_ptr   | stat_ptr  | 0       | 0 or -errno         |
 //! | VFS_LSEEK       | fd         | offset    | whence  | new offset or -errno|
 //! | VFS_PIPE        | rfd_ptr    | wfd_ptr   | 0       | 0 or -errno         |
@@ -2645,12 +2645,12 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
-        let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd));
+        let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd, tbl.files));
         if replaced.is_some() { tbl.fds.clear_counted(fd); }
         tbl.fds.set(fd, handle_entry(h));
         replaced
     };
-    if let Some((old, old_ofd)) = replaced { posix_locks_closed(&old, pid); let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
+    if let Some((old, old_ofd, files)) = replaced { posix_locks_closed(&old, files); let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
     fd as isize
 }
 
@@ -5146,8 +5146,11 @@ impl core::ops::IndexMut<usize> for FdVec {
 struct ProcFdTable {
     /// The table's id: the tgid, or a private id (`sched::fdkey`).
     pid:   u32,
-    /// The owning process (tgid); POSIX locks are held under it.
+    /// The owning process (tgid).
     owner: u32,
+    /// Holds the POSIX locks set through this table (`plock::Owner`): no other table ever has it, and it stays when the
+    /// table gets another id.
+    files: u64,
     fds:   FdVec,
     /// RLIMIT_NOFILE soft limit: no descriptor at or above it can be created.
     /// Mirrors the task's rlimit (`set_fd_limit`), so the fd-creating paths
@@ -5162,9 +5165,13 @@ struct ProcFdTable {
     multi: bool,
 }
 
+/// The next `ProcFdTable::files`.
+static NEXT_FILES: atomic::AtomicU64 = atomic::AtomicU64::new(1);
+fn new_files() -> u64 { NEXT_FILES.fetch_add(1, atomic::Ordering::Relaxed) }
+
 impl ProcFdTable {
     fn new(pid: u32) -> Self {
-        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false }
+        Self { pid, owner: pid, files: new_files(), fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false }
     }
 
     /// The exclusive upper bound for new descriptor numbers.
@@ -6661,7 +6668,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             if perm_after && v >= 0 {
                 if let Some(p) = &path {
                     let pr = fan_perm(p, FAN_OPEN_PERM, false);
-                    if pr != 0 { let _ = handle_close(pid, v as usize); return err_reply(pr); }
+                    if pr != 0 { let _ = handle_close(pid, v as usize, true); return err_reply(pr); }
                 }
             }
             if let Some(p) = path {
@@ -6835,7 +6842,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                        arg(msg,2) as usize, arg(msg,3), false, 0, h),
         VFS_PWRITE       => handle_pio(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
                                         arg(msg,2) as usize, arg(msg,3), true, arg(msg,4), h),
-        VFS_CLOSE        => handle_close(caller_pid, arg(msg,0) as usize),
+        VFS_CLOSE        => handle_close(caller_pid, arg(msg,0) as usize, arg(msg,1) != 0),
         VFS_STAT         => { let r = handle_stat(arg(msg,0) as usize, arg(msg,1) as usize); if reply_val(&r) >= 0 { bindpin_orphan_nlink(arg(msg,0) as usize, arg(msg,1) as usize); } r }
         VFS_STATFS       => handle_statfs(arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_FSTATFS      => handle_fstatfs(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
@@ -13285,7 +13292,9 @@ fn fdkind_idx(k: &VnodeKind) -> usize {
     }
 }
 
-fn handle_close(pid: u32, fd: usize) -> Message {
+/// `internal`: the kernel closes what it opened itself for the length of a call (truncate(2), exec's look at a program).
+/// On Linux such a file never is in the table, so its close releases none of the process's POSIX locks.
+fn handle_close(pid: u32, fd: usize, internal: bool) -> Message {
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
@@ -13293,9 +13302,10 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     let kind = tbl.fds[fd].kind;
     FDCLOSE[fdkind_idx(&kind)].fetch_add(1, atomic::Ordering::Relaxed);
     let closed_ofd = tbl.fds[fd].ofd;
+    let files = tbl.files;
     tbl.fds.clear_counted(fd);
     drop(tbls);
-    posix_locks_closed(&kind, pid);
+    if !internal { posix_locks_closed(&kind, files); }
     // The object's reference goes after the table lock; for a mounted file the same step says whether another descriptor
     // (a dup, a queued copy) still names the open-file slot.
     let mut still_referenced = false;
@@ -13648,7 +13658,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
         // A closed one is EBADF like any other free number.
         if !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
         if oldfd != newfd {
-            let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
+            let (replaced, files) = (tbl.fds.get(newfd).map(|e| (e.kind, e.ofd)), tbl.files);
             if replaced.is_some() { tbl.fds.clear_counted(newfd); }
             tbl.fds.set(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
@@ -13657,7 +13667,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
                 ofd:    ofd::alloc(),
             });
             drop(tbls);
-            if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
+            if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, files); }
             return val_reply(newfd as u64);
         }
         return val_reply(newfd as u64); // dup2(console, itself)
@@ -13667,7 +13677,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // entry); copying it here would make two entries share one handle.
     if handle_of(&tbl.fds[oldfd].kind).is_some() { return err_reply(-9); }
     // dup2 silently closes newfd first if it was open; drop its pipe ref.
-    let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
+    let (replaced, files) = (tbl.fds.get(newfd).map(|e| (e.kind, e.ofd)), tbl.files);
     // The new copy's references come before the replaced one's go: dup2(a, b) where b already names a's description
     // must not see it die in between.
     desc_ref_inc(&tbl.fds[oldfd]);
@@ -13677,7 +13687,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     if cloexec { tbl.fds[newfd].flags |= O_CLOEXEC; }
     else       { tbl.fds[newfd].flags &= !O_CLOEXEC; }
     drop(tbls);
-    if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
+    if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, files); }
     val_reply(newfd as u64)
 }
 
@@ -13842,7 +13852,7 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
     {
         let mut tbls = TblSlot::new();
         let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
-        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false };
+        let child = ProcFdTable { pid: dst_key, owner, files: new_files(), fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false };
         // The copy holds a second fd on every inherited pipe endpoint, so its
         // reader/writer refcount must go up: otherwise the parent closing its copy
         // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice
@@ -13874,10 +13884,10 @@ pub fn rekey_table(from: u32, to: u32) {
 }
 
 /// dup2/dup3 implicitly closes the replaced newfd (its table entry left with `clear_counted`): drop the per-object
-/// reference, release the process's POSIX locks on it, send the mount's VFS_CLOSE when it was the last reference to
+/// reference, release the POSIX locks of table `files` on it, send the mount's VFS_CLOSE when it was the last reference to
 /// the open-file slot, and drop the other kinds' refs as `pipe_ref_dec`. Caller must NOT hold the table lock.
-fn retire_replaced_fd(old: VnodeKind, old_ofd: u32, pid: u32) {
-    posix_locks_closed(&old, pid);
+fn retire_replaced_fd(old: VnodeKind, old_ofd: u32, files: u64) {
+    posix_locks_closed(&old, files);
     let last = fdref_release(&old);
     ofd::put(old_ofd);
     match old {
@@ -13953,9 +13963,11 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // Collect first, release after dropping the table lock: release_vnode takes
     // PIPE_RINGS and may call out to a device port.
     let mut closed: alloc::vec::Vec<FdEntry> = alloc::vec::Vec::new();
+    let mut files = 0;
     {
         let mut tbls = TblSlot::new();
         if let Some(t) = find_tbl(pid, &mut tbls) {
+            files = t.files;
             let doomed: alloc::vec::Vec<usize> = t.fds.iter_used()
                 .filter(|(_, f)| f.flags & O_CLOEXEC != 0).map(|(i, _)| i).collect();
             for i in doomed { closed.push(t.fds.clear_counted(i)); }
@@ -13967,7 +13979,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // `$(...)` read_to_string and every `a | b` reader blocked forever waiting
     // for a writer count that could no longer reach zero.
     for e in closed {
-        if !matches!(e.kind, VnodeKind::None) { posix_locks_closed(&e.kind, pid); let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
+        if !matches!(e.kind, VnodeKind::None) { posix_locks_closed(&e.kind, files); let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
     }
     ok_reply()
 }
@@ -13977,10 +13989,10 @@ fn handle_close_all(pid: u32) -> Message {
     if let Some(t) = gone {
         // Out of the map; a caller that looked the table up before this and
         // locks it after sees it dead and installs nothing (`TblSlot::holds`).
-        let owner = {
+        let (owner, files) = {
             let mut g = t.lock();
             g.dead = true;
-            g.owner
+            (g.owner, g.files)
         };
         // One entry at a time, closed with the table unlocked: no buffer, so
         // an exit under memory pressure closes every descriptor. The table is
@@ -13994,10 +14006,14 @@ fn handle_close_all(pid: u32) -> Message {
                 from = fd[0] + 1;
                 g.fds.clear_counted(fd[0])
             };
-            posix_locks_closed(&e.kind, owner);
+            posix_locks_closed(&e.kind, files);
             ofd::put(e.ofd);
             let last = fdref_release(&e.kind);
             release_vnode(e.kind, owner, last);
+        }
+        // Nothing is left but a lock on a file whose volume went away meanwhile.
+        if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 {
+            while let Some(key) = with_locks(|t| t.drop_files(files)) { locks_released(key); }
         }
         drop(t);
     }
@@ -14010,8 +14026,9 @@ fn handle_close_all(pid: u32) -> Message {
 // one file share a lock domain. The table is `plock`. As on Linux, flock() and
 // fcntl() locks never see each other. A flock() lock and an OFD lock belong to the
 // open file description: every descriptor that names it (a dup, a child's copy) may
-// release it, and the last close does. A POSIX fcntl lock belongs to the process,
-// which loses all it has on a file as soon as it closes any descriptor of the file.
+// release it, and the last close does. A POSIX fcntl lock belongs to the descriptor
+// table (one per process, but CLONE_FILES makes two share it): all it has on a file
+// go as soon as any descriptor of the file is closed in it.
 //
 // A call holds the file while it finds out what to lock, but not while it waits
 // for the lock: that may take for ever, and a task with a reference cannot be
@@ -14099,18 +14116,6 @@ fn mounted_iflags(port: u32, file_id: u32) -> u32 {
     match fscore::serve::get(port) { Some(sv) => sv.iflags_of_file(file_id as u64, sched::monotonic_ns()), None => 0 }
 }
 
-fn mounted_ino(port: u32, file_id: u32) -> Option<u64> {
-    let mut st = [0u8; 160];
-    let mut proxy = Message::empty();
-    proxy.tag = VFS_FSTAT;
-    proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-    proxy.data[8..16].copy_from_slice(&(st.as_mut_ptr() as u64).to_le_bytes());
-    let r = call_port(port, proxy);
-    if reply_val(&r) != 0 { return None; }
-    let ino = u64::from_le_bytes(st[8..16].try_into().unwrap());
-    if ino == 0 { None } else { Some(ino) }
-}
-
 /// The file that locks on a descriptor of `kind` and description `ofd` are on (Linux: its inode). None: no locks here.
 ///
 /// The files of eventfd, timerfd and the like share one inode on Linux, so locks on two of them conflict; so they do here.
@@ -14127,9 +14132,9 @@ fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
         // A hard link has a slot of its own.
         VnodeKind::TmpFile { idx, .. } => LockKey::Tmp(tmp_owner(&TMP_FILES.lock(), idx)),
         VnodeKind::MountedFile { port, file_id } => {
-            // A remote filesystem is not asked: its daemon may never answer, and a close comes here too.
-            let ino = if fscore::fast::remote(port) { fscore::serve::get(port).and_then(|sv| sv.file_info(file_id as u64)).map(|f| f.0) }
-                      else { mounted_ino(port, file_id) };
+            // From the table of open files, not from the file system: a close comes here too, with the descriptor out of
+            // its table already, and must not sleep (a task killed there would keep the reference for ever).
+            let ino = fscore::serve::get(port).and_then(|sv| sv.file_info(file_id as u64)).map(|f| f.0);
             ino.map_or(LockKey::Mount(port, file_id), |i| LockKey::Ino(port, i))
         }
         VnodeKind::Pipe { ring, .. } => LockKey::Other(PIPE, ring as u64),
@@ -14187,15 +14192,15 @@ pub(crate) fn ofd_locks_dropped(id: u32) {
     }
 }
 
-/// Process `pid` closed a descriptor of `kind`, which is out of the table: its POSIX locks on that file go, whatever
-/// descriptors of the file it still has. Before the descriptor's reference to the file does, so that the file can still
-/// be told. A process without such locks pays for one look at the table, and nobody does while there are no locks at all.
-fn posix_locks_closed(kind: &VnodeKind, pid: u32) {
+/// A descriptor of `kind` was closed in descriptor table `files`, and is out of it: the table's POSIX locks on that file
+/// go, whatever descriptors of the file it still has. Before the descriptor's reference to the file does, so that the file
+/// can still be told. Does not sleep. A table without such locks costs one look, and while there are no locks at all
+/// nobody looks.
+fn posix_locks_closed(kind: &VnodeKind, files: u64) {
     if LOCKS_LIVE.load(atomic::Ordering::Acquire) == 0 { return; }
-    let pid = sched::tgid_of(pid);
-    if !LOCKS.lock().has_posix(pid) { return; }
+    if !LOCKS.lock().has_posix(files) { return; }
     let Some(key) = lock_key(kind, 0) else { return };
-    if with_locks(|t| t.drop_owner(&LockOwner { key, flock: false, pid, ofd: 0 })) { locks_released(key); }
+    if with_locks(|t| t.drop_owner(&LockOwner { key, flock: false, pid: 0, files, ofd: 0 })) { locks_released(key); }
 }
 
 /// Get a lock: `try_grant` is the attempt, `Some` its reply. With `wait` the
@@ -14292,8 +14297,8 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-/// `e`: what `fd` named, `hold`: the reference to it, `multi`: other tasks use the descriptor table.
-fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool, cmd: usize, arg: usize) -> Message {
+/// `e`: what `fd` named, `hold`: the reference to it, `multi`: other tasks use the descriptor table, `files`: the table's.
+fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool, files: u64, cmd: usize, arg: usize) -> Message {
     let ofd = e.ofd;
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
@@ -14305,7 +14310,7 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
     if e.flags & 0o10000000 != 0 { return err_reply(-9); } // O_PATH
     let pid = sched::tgid_of(pid);
     let Some(key) = lock_key(&e.kind, ofd) else { return err_reply(-22) }; // EINVAL
-    let me = LockOwner { key, flock: false, pid, ofd: if is_ofd { ofd } else { 0 } };
+    let me = LockOwner { key, flock: false, pid, files, ofd: if is_ofd { ofd } else { 0 } };
     let (l_type, l_whence, l_start, l_len, l_pid) = match read_flock(arg) {
         Some(v) => v, None => return err_reply(-14), // EFAULT
     };
@@ -14384,7 +14389,7 @@ fn flock_on(pid: u32, e: Option<FdEntry>, hold: FileRef, op: u32) -> Message {
     let ofd = e.ofd;
     if ofd == 0 { return err_reply(-37); } // ENOLCK: no description, no owner
     let Some(key) = lock_key(&e.kind, ofd) else { return err_reply(-22) };
-    let me = LockOwner { key, flock: true, pid: sched::tgid_of(pid), ofd };
+    let me = LockOwner { key, flock: true, pid: sched::tgid_of(pid), files: 0, ofd };
 
     let Some(exclusive) = want else {
         if with_locks(|t| t.drop_owner(&me)) { locks_released(key); }
@@ -14490,10 +14495,10 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             ok_reply()
         }
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK..=F_OFD_SETLKW => {
-            let (e, multi) = (tbl.fds[fd], tbl.multi);
+            let (e, multi, files) = (tbl.fds[fd], tbl.multi, tbl.files);
             let hold = FileRef::new(e, multi);
             drop(tbls);
-            handle_fcntl_lock(pid, fd, e, hold, multi, cmd, arg)
+            handle_fcntl_lock(pid, fd, e, hold, multi, files, cmd, arg)
         }
         // Pipe capacity is fixed at PIPE_RING_SIZE. Report it honestly rather
         // than accepting a larger request we cannot satisfy: brush sizes a pipe
@@ -16310,7 +16315,7 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
         let bad = unsafe { sched::uaccess::copy_raw(buf.add(done), md.as_ptr(), MD) != 0
                            || sched::uaccess::copy_raw(buf.add(done + MD), info.as_ptr(), info.len()) != 0 };
         if bad {
-            if efd >= 0 { let _ = handle_close(pid, efd as usize); }
+            if efd >= 0 { let _ = handle_close(pid, efd as usize, true); }
             if done == 0 { return err_reply(-14); }
             break;
         }
@@ -20946,18 +20951,20 @@ pub mod op {
         !names.contains(path) && find_in_initrd(path).is_none()
     }
 
-    /// `close(2)` of descriptor `fd` for task `caller`: `vfs::handle(VFS_CLOSE)` without the `Message`.
-    pub fn close(caller: u32, fd: usize) -> isize {
+    /// `close(2)` of descriptor `fd` for task `caller`: `vfs::handle(VFS_CLOSE)` without the `Message`. `internal`: see
+    /// `handle_close`.
+    pub fn close(caller: u32, fd: usize, internal: bool) -> isize {
         // An armed inotify/fanotify hooks the close (IN_CLOSE_*): that stays on the message chain.
         if inotify::armed() {
             let mut m = Message::empty();
             m.tag = VFS_CLOSE;
             m.data[0..8].copy_from_slice(&(fd as u64).to_le_bytes());
+            m.data[8] = internal as u8;
             return reply_val(&handle(&m, caller)) as isize;
         }
         let pid = sched::tgid_of(caller);
         if devtmpfs::on() && devtmpfs::pending() { devtmpfs::settle(); }
-        reply_val(&handle_close(pid, fd)) as isize
+        reply_val(&handle_close(pid, fd, internal)) as isize
     }
 
     pub enum OpenRes {

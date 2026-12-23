@@ -6887,10 +6887,10 @@ impl ExecProbe {
         let key = sched::fdkey::alloc_key();
         let tf = match vfs::export_fd(sched::tgid_of(pid), ufd) {
             Some(t) => t,
-            None => { let _ = sys_close(ufd); return Err(0); }
+            None => { let _ = close_opened(ufd); return Err(0); }
         };
         let fd = vfs::import_fd(key, tf, false);
-        let _ = sys_close(ufd);
+        let _ = close_opened(ufd);
         if fd < 0 { vfs::drop_transfer(tf); return Err(0); }
         let mut p = ExecProbe { pid, key, fd: fd as usize, buf: alloc::vec::Vec::new(), st: [0u8; STAT_SIZE], honoured, unreadable };
         if held_stat(key, p.fd, &mut p.st) < 0 { return Err(0); }
@@ -7208,21 +7208,21 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
     let ok = if tmp { matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) }
              else { matches!(kind, Some(vfs::VnodeKind::MountedFile { .. })) };
     if !ok {
-        let _ = sys_close(fd);
+        let _ = close_opened(fd);
         return None;
     }
 
     let (mut hdr, got) = match first {
         Some(h) => { let n = h.len() as isize; (h, n) }
         None => {
-            let Some(mut hdr) = try_zeroed(4096) else { let _ = sys_close(fd); return None; };
+            let Some(mut hdr) = try_zeroed(4096) else { let _ = close_opened(fd); return None; };
             let _ = sys_lseek(fd, 0, 0 /* SEEK_SET */);
             let got = read_fd_upto(fd, &mut hdr);
             (hdr, got)
         }
     };
     if got < 64 || hdr[0..4] != [0x7F, b'E', b'L', b'F'] {
-        let _ = sys_close(fd);
+        let _ = close_opened(fd);
         return None;
     }
     hdr.truncate(got as usize);
@@ -7233,17 +7233,17 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
     let phnum     = u16::from_le_bytes(hdr[56..58].try_into().unwrap()) as usize;
     let needed = match phentsize.checked_mul(phnum).and_then(|n| n.checked_add(phoff)) {
         Some(n) => n,
-        None    => { let _ = sys_close(fd); return None; }
+        None    => { let _ = close_opened(fd); return None; }
     };
     if needed > EXEC_HEADER_MAX {
-        let _ = sys_close(fd);
+        let _ = close_opened(fd);
         return None;
     }
     if needed > hdr.len() {
         hdr = alloc::vec![0u8; needed];
         let _ = sys_lseek(fd, 0, 0);
         if read_fd_upto(fd, &mut hdr) != needed as isize {
-            let _ = sys_close(fd);
+            let _ = close_opened(fd);
             return None;
         }
     }
@@ -7265,13 +7265,13 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
     }
     if interp_end > hdr.len() {
         if interp_end > EXEC_HEADER_MAX {
-            let _ = sys_close(fd);
+            let _ = close_opened(fd);
             return None;
         }
         hdr = alloc::vec![0u8; interp_end];
         let _ = sys_lseek(fd, 0, 0);
         if read_fd_upto(fd, &mut hdr) < interp_end as isize {
-            let _ = sys_close(fd);
+            let _ = close_opened(fd);
             return None;
         }
     }
@@ -7293,7 +7293,7 @@ fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
 fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
     let size = sys_lseek(fd_usize, 0, 2 /* SEEK_END */);
     if size < 0 {
-        let _ = sys_close(fd_usize);
+        let _ = close_opened(fd_usize);
         return None;
     }
     let size_usize = size as usize;
@@ -7303,7 +7303,7 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
     const EAGER_READ_MAX: usize = 1 << 30;
     let mut buf = alloc::vec::Vec::<u8>::new();
     if size_usize > EAGER_READ_MAX || buf.try_reserve_exact(size_usize).is_err() {
-        let _ = sys_close(fd_usize);
+        let _ = close_opened(fd_usize);
         return None;
     }
     buf.resize(size_usize, 0);
@@ -7313,13 +7313,13 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
     while total_read < size_usize {
         let r = sys_read_impl(fd_usize, buf.as_mut_ptr().wrapping_add(total_read) as usize, size_usize - total_read, true);
         if r <= 0 {
-            let _ = sys_close(fd_usize);
+            let _ = close_opened(fd_usize);
             return None;
         }
         total_read += r as usize;
     }
     
-    let _ = sys_close(fd_usize);
+    let _ = close_opened(fd_usize);
     Some(buf)
 }
 
@@ -7335,7 +7335,7 @@ fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)
                 .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
         _ => None,
     };
-    let _ = sys_close(fd);
+    let _ = close_opened(fd);
     Some((cap?, hdr))
 }
 
@@ -10431,7 +10431,7 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
             same = r1 == r2 && (r1 < 0 || a == b);
         }
     }
-    if fd2 >= 0 { sys_close(fd2 as usize); }
+    if fd2 >= 0 { close_opened(fd2 as usize); }
     if !same && fscore::vfast::note_mismatch() == 0 {
         let mut kb = [0u8; 256];
         let n = copy_user_cstr_small(path_ptr, &mut kb).unwrap_or(0);
@@ -10979,7 +10979,13 @@ fn close_sock_alias_target(pid: u32, sock: usize) {
     let _ = net_server::handle(&msg, pid);
 }
 
-fn sys_close(fd: usize) -> isize {
+fn sys_close(fd: usize) -> isize { close_fd(fd, false) }
+
+/// Close a descriptor that the kernel opened itself for the length of a call: the process keeps its POSIX locks on that
+/// file, which the program never opened here.
+fn close_opened(fd: usize) -> isize { close_fd(fd, true) }
+
+fn close_fd(fd: usize, internal: bool) -> isize {
     let pid = current_pid();
     let h = fd_handle(fd);
     if h == vfs::BAD_FD { return -9; } // a raw handle number is no descriptor
@@ -11007,7 +11013,7 @@ fn sys_close(fd: usize) -> isize {
         // hung cosmic-term's exit in tokio's blocking-pool shutdown).
         if !fd_private() { epoll_release_fd(pid, ep_cur(), fd); }
     }
-    vfs::op::close(pid, fd)
+    vfs::op::close(pid, fd, internal)
 }
 
 /// Real Linux `struct stat` size: 144 bytes on x86-64, but only 128 on
@@ -13270,7 +13276,7 @@ fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usi
     if trace { sc_stat_path_trace(path.bytes(), sr, t1 - t0, t2 - t1, monotonic_ns() - t2); }
     if fd < 0 { return fd; }
     let r = fstat_into(fd as usize, statbuf_ptr, user_dest);
-    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]);
+    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64, 1 /* internal */]);
     let _ = vfs::handle(&cmsg, pid);
     r
 }
@@ -14239,7 +14245,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0u64, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
-    sys_close(fd as usize);
+    close_opened(fd as usize);
 
     sched::set_cwd(path.ns_bytes());
     0
@@ -20771,7 +20777,7 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
     let r = sys_ftruncate(fd as usize, length);
-    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]);
+    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64, 1 /* internal */]);
     let _ = vfs::handle(&cmsg, pid);
     r
 }

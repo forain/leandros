@@ -8,7 +8,7 @@ mod tests {
     use super::plock::*;
 
     const K: LockKey = LockKey::Ino(7, 1);
-    fn posix(pid: u32) -> Owner { Owner { key: K, flock: false, pid, ofd: 0 } }
+    fn posix(pid: u32) -> Owner { Owner { key: K, flock: false, pid, files: pid as u64, ofd: 0 } }
     /// What another process meets: (start, end, exclusive), one after the other.
     fn seen(t: &Table) -> Vec<(u64, u64, bool)> {
         let (mut v, mut at) = (vec![], 0);
@@ -50,6 +50,19 @@ mod tests {
         assert!(t.has_posix(1) && !t.has_posix(2));
         assert!(t.drop_owner(&a) && !t.drop_owner(&a) && !t.has_posix(1) && t.len() == 2);
         assert_eq!((t.drop_ofd(5), t.drop_ofd(5), t.len()), (Some(K), None, 0));
+    }
+
+    #[test]
+    fn owner_is_the_table() {
+        // Two processes that share a descriptor table share its locks.
+        let mut t = Table::new();
+        let (a, b) = (posix(1), Owner { pid: 2, ..posix(1) });
+        t.set(&a, 0, 10, Some(true)).unwrap();
+        assert!(t.conflict(&b, 0, 10, true).is_none());
+        assert_eq!(t.set(&b, 0, 5, None), Ok(true));
+        assert_eq!(seen(&t), [(5, 10, true)]);
+        t.set(&Owner { key: LockKey::Ino(7, 2), ..b }, 0, 5, Some(true)).unwrap();
+        assert!(t.drop_files(1).is_some() && t.drop_files(1).is_some() && t.drop_files(1).is_none() && t.len() == 0);
     }
 
     /// Against one byte per offset.

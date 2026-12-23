@@ -4,6 +4,8 @@ use super::*;
 
 extern "C" {
     fn flock(fd: i32, op: i32) -> i32;
+    fn truncate(path: *const std::ffi::c_char, len: i64) -> i32;
+    fn execve(path: *const std::ffi::c_char, argv: *const *const std::ffi::c_char, envp: *const *const std::ffi::c_char) -> i32;
     fn fgetxattr(fd: i32, name: *const std::ffi::c_char, v: *mut u8, n: usize) -> isize;
     fn flistxattr(fd: i32, v: *mut u8, n: usize) -> isize;
     fn fsetxattr(fd: i32, name: *const std::ffi::c_char, v: *const u8, n: usize, flags: i32) -> i32;
@@ -17,6 +19,9 @@ extern "C" fn on_sig(_: i32) {}
 /// `struct flock` of the 64-bit architectures.
 #[repr(C)]
 struct Flk { ty: i16, whence: i16, start: i64, len: i64, pid: i32 }
+const SYS_CLONE: i64 = if cfg!(target_arch = "x86_64") { 56 } else { 220 };
+const CLONE_FILES: usize = 0x400;
+const SIGCHLD: usize = 17;
 const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
@@ -308,6 +313,43 @@ pub fn posix_close(o: &mut Out, dir: &str) {
     set(f, F_WRLCK, 0, 0, 10);
     child(|| { unsafe { close(f); close(opn(&p, O_RDONLY)); } 0 });
     o.say(seen(&p) == "w0-10", &format!("{dir} lockclose"), "", "a child's close leaves the parent's lock".into());
+    // a call that opens the file only for itself closes nothing of the process: its lock stays
+    let _ = std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let (c, was) = (std::ffi::CString::new(p.as_str()).unwrap(), std::env::current_dir().unwrap());
+    let ways: [(&str, &dyn Fn() -> bool); 4] = [
+        ("truncate(path)", &|| unsafe { truncate(c.as_ptr(), 100) == 0 }),
+        ("stat", &|| std::fs::metadata(&p).is_ok()),
+        // refused: the file is open for writing, or it is no program
+        ("a refused execve", &|| unsafe { let a = [c.as_ptr(), std::ptr::null()]; execve(c.as_ptr(), a.as_ptr(), a[1..].as_ptr()) == -1 }),
+        ("a child's truncate(path)", &|| child(|| unsafe { truncate(c.as_ptr(), 50) }) == 0),
+    ];
+    for (m, act) in ways {
+        let (done, s) = (act(), seen(&p));
+        o.say(done && s == "w0-10", &format!("{dir} lockclose"), "", format!("after {m} ({done}) the lock is {s:?}"));
+        set(f, F_WRLCK, 0, 0, 10);
+    }
+    let d = opn(dir, O_RDONLY);
+    let r = set(d, F_RDLCK, 0, 0, 10);
+    let done = std::env::set_current_dir(dir).is_ok();
+    // The other process asks through a descriptor for reading: F_GETLK for a write lock needs no more.
+    let held = child(|| { let l = Flk { ty: F_WRLCK, whence: 0, start: 0, len: 0, pid: 0 }; unsafe { fcntl(opn(dir, O_RDONLY), 5, &l as *const Flk); } (unsafe { std::ptr::read_volatile(&l.ty) } == F_RDLCK) as i32 });
+    let _ = std::env::set_current_dir(&was);
+    unsafe { close(d); }
+    o.say(r == 0 && done && held == 1, &format!("{dir} lockclose"), "", format!("chdir to a locked directory: lock {r}, chdir {done}, still locked {held}"));
+    // two processes with one descriptor table (CLONE_FILES) share the locks: they go with any close in it, not with an exit
+    let shared = |act: &dyn Fn()| unsafe {
+        let k = syscall(SYS_CLONE, CLONE_FILES | SIGCHLD, 0usize, 0usize, 0usize, 0usize) as i32;
+        if k == 0 { alarm(60); act(); _exit(0); }
+        let mut st = 0;
+        waitpid(k, &mut st, 0);
+    };
+    shared(&|| { set(f, F_WRLCK, 0, 20, 10); });
+    let a = seen(&p);
+    shared(&|| { set(f, F_UNLCK, 0, 0, 10); });
+    let b = seen(&p);
+    shared(&|| unsafe { close(opn(&p, O_RDONLY)); });
+    let c2 = seen(&p);
+    o.say(a == "w0-10 w20-30" && b == "w20-30" && c2.is_empty(), &format!("{dir} lockclose"), "", format!("a table of two processes: a lock of the other one {a:?}, its unlock {b:?}, its close {c2:?}"));
     unsafe { close(f); }
     // an flock lock stays when another open of the file is closed
     let f = opn(&p, O_RDWR);

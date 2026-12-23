@@ -44,7 +44,8 @@
 //!   lockrange        POSIX locks on parts of a file: an unlock or another type in the middle splits a lock, neighbours become
 //!                    one, l_whence counts from the position or the end, and what Linux refuses is refused
 //!   lockclose        the first close of any descriptor of the file (another open, dup, dup2, a hard link) releases the
-//!                    process's POSIX locks on it, and no others
+//!                    process's POSIX locks on it, and no others; truncate, stat and execve by path release none; two
+//!                    processes with one descriptor table (CLONE_FILES) share them
 //!   flockany         flock on directories, pipes, sockets, devices and eventfds
 //!   locksignal       a signal ends the wait for a lock with EINTR, SIGKILL ends a process with threads that waits for one
 //!   lockwait         the descriptor is closed and its number given to another file while the call waits for the lock: no
