@@ -1918,6 +1918,9 @@ def main():
             m5_exec_files.append(("/usr/sbin", _n, _kmod_host))
     m4_share_dirs.add("/usr/sbin")
     m5_exec_files.append(("/usr/sbin", "shadowfix", p))
+    # fprint-login: turns the fingerprint line of /etc/pam.d/leandros-fprint on or off.
+    m5_exec_files.append(("/usr/sbin", "fprint-login", os.path.normpath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "ports", "pam-rundir", "data", "fprint-login"))))
 
     # leandros-install: the installer backend (userland/leandros-install),
     # run as root (the GUI goes through sudo): list disks, install to one.

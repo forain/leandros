@@ -4,9 +4,9 @@
 # Shipped EMPTY: no fingerprint module is installed, so every login goes
 # straight to the password (pam_unix over /etc/shadow, unchanged).
 #
-# When pam_fprintd.so exists (Alpine fprintd-pam, plus a running fprintd) the
-# leandros-fprint apk enables the single line below. It must stay `sufficient`
-# with a leading `-` (a missing module is skipped silently):
+# Once fprintd and fprintd-pam are installed, `fprint-login enable` (root) turns
+# the last line on and `fprint-login disable` turns it off. It must stay
+# `sufficient` with a leading `-` (a missing module is skipped silently):
 #   - a fingerprint match authenticates the user;
 #   - anything else (no reader, no prints, timeout, wrong finger, a module that
 #     errors or crashes) falls through to base-auth, which still demands the
@@ -14,4 +14,4 @@
 # Never use `optional` or `sufficient` WITHOUT base-auth below it, and never put
 # the password stack after a `required` module that can be permissive.
 #
-#-auth      sufficient     pam_fprintd.so
+#-auth      sufficient     pam_fprintd.so max-tries=3 timeout=10
