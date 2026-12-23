@@ -6,8 +6,8 @@
 //!   area), so QEMU can run the whole bring-up with no card. It needs the two firmware files in
 //!   `/lib/firmware/mediatek/` (patch + RAM, staged by `ports/alpine/firmware.list`) and the mounted root.
 //! * PCI 14c3:0608 (and 14c3:7961): the module autoloads for the real card but stays DORMANT. It logs that the
-//!   card was found and returns -19, touching nothing. Real-hardware bring-up (BAR0 + below-4 GiB DMA glue) is
-//!   the bare-metal windows BM1/BM2 and needs the user's explicit OK (project board, MT7921).
+//!   card was found and returns -19, touching nothing. `mt7921=1 mt7921.test=bm1|bm2|bm3` runs one bare-metal
+//!   trial (src/pci.rs), hands the card back and returns -19 as well. There is no network use of the card yet.
 //!
 //! On success a `wifi` netif (driver `mt7921`, no radio yet) carries the `mt7921:` line, which the net server
 //! appends to `/proc/net/wifi` and `/proc/net/nic`. Unloading, rebooting and kexec run the shutdown order of
@@ -25,11 +25,13 @@ use spin::Mutex;
 #[path = "../../../drivers/src/mt76/mod.rs"]
 #[allow(dead_code)]
 mod mt76;
+mod pci;
 
 use mt76::bus::SharedMem;
 use mt76::dma::{Dev, Layout};
 use mt76::op::{self, HwInfo};
-use mt76::sim::{Sim, SimConfig};
+use mt76::mcu::ScanReq;
+use mt76::sim::{Sec, Sim, SimAp, SimConfig, StaticAir};
 
 kmod_rt::module! {
     name: "mt7921",
@@ -49,6 +51,8 @@ type SimDev = Dev<Sim<SharedMem>, SharedMem>;
 struct Up {
     dev: SimDev,
     info: HwInfo,
+    /// Networks the bring-up scan heard.
+    nets: usize,
 }
 // SAFETY: the mock's memory is an Rc only this module's state owns; every access is under STATE's lock.
 unsafe impl Send for Up {}
@@ -79,6 +83,14 @@ fn read_fw(path: &str) -> Result<Vec<u8>, i32> {
     }
 }
 
+/// Two networks for the mock's radio, one per band.
+fn sim_air() -> StaticAir {
+    let ap = |ssid: &str, last, band, chan, sec| SimAp {
+        ssid: ssid.as_bytes().to_vec(), bssid: [0x02, 0x57, 0x53, 0, 0, last], band, chan, rssi: -50, sec, hidden: false,
+    };
+    StaticAir::new(alloc::vec![ap("sim-24", 1, 1, 6, Sec::Wpa2Psk), ap("sim-5", 2, 2, 149, Sec::Sae)])
+}
+
 fn init_sim() -> i32 {
     let patch = match read_fw(PATCH) { Ok(v) => v, Err(e) => return e };
     let ram = match read_fw(RAM) { Ok(v) => v, Err(e) => return e };
@@ -92,7 +104,13 @@ fn init_sim() -> i32 {
         Ok(info) => {
             kmod_rt::kinfo!("{}", info.proc_line());
             kmod_rt::kinfo!("mt7921: sim: firmware running");
-            *STATE.lock() = Some(Up { dev, info });
+            dev.r.bus.set_air(alloc::boxed::Box::new(sim_air()));
+            let req = ScanReq { active: true, chans: op::world_channels(), ..Default::default() };
+            let nets = match op::hw_scan(&mut dev, &mut 0, &req, 10_000) {
+                Ok(l) => l.len(),
+                Err(e) => { kmod_rt::kerr!("mt7921: sim: scan failed: {:?}", e); 0 }
+            };
+            *STATE.lock() = Some(Up { dev, info, nets });
             0
         }
         Err(e) => {
@@ -138,7 +156,7 @@ extern "C" fn link_gen(_: usize) -> u32 { 0 }
 extern "C" fn info(_: usize, buf: *mut u8, cap: usize) -> usize {
     let s = match STATE.try_lock() {
         Some(g) => match g.as_ref() {
-            Some(u) => alloc::format!("driver: mt7921\n{}\nmt7921_state: sim, firmware running, no radio registered yet\n", u.info.proc_line()),
+            Some(u) => alloc::format!("driver: mt7921\n{}\nmt7921_state: sim, firmware running, no radio registered yet\nmt7921_scan: {} networks\n", u.info.proc_line(), u.nets),
             None => String::new(),
         },
         None => String::new(),
@@ -153,6 +171,19 @@ static OPS: kmod_kapi::netdev::KNetifOps = kmod_kapi::netdev::KNetifOps {
 
 extern "C" fn pm_shutdown(_: usize, buf: *mut u8, cap: usize) -> i32 {
     match do_shutdown() { Some(m) => copy_out(&m, buf, cap) as i32, None => 0 }
+}
+
+/// Reads the firmware the stage needs before the card is touched.
+fn trial(d: &kmod_kapi::pci::PciDevice, name: &str, stage: pci::Stage) {
+    let (mut patch, mut ram) = (Vec::new(), Vec::new());
+    if stage > pci::Stage::Identify {
+        let (Ok(p), Ok(r)) = (read_fw(PATCH), read_fw(RAM)) else {
+            kmod_rt::kerr!("mt7921: {}: FAIL: firmware files missing, card not touched", name);
+            return;
+        };
+        (patch, ram) = (p, r);
+    }
+    pci::trial(d, stage, name, patch, ram);
 }
 
 fn init() -> i32 {
@@ -178,9 +209,14 @@ fn init() -> i32 {
     } else {
         // Dormant: identify the card and leave it alone.
         let real = kmod_kapi::pci::find_device(0x14c3, 0x0608).or_else(|| kmod_kapi::pci::find_device(0x14c3, 0x7961));
+        let on = knob(cl, "mt7921") == Some("1");
+        let test = knob(cl, "mt7921.test").filter(|_| on);
         if let Some(d) = real {
-            kmod_rt::kwarn!("mt7921: {:04x}:{:04x} at {:02x}:{:02x}.{} found; dormant, the card is not touched (real-hardware bring-up is the BM1/BM2 window lane)",
-                d.vendor_id, d.device_id, d.bus, d.dev, d.func);
+            match test.and_then(|t| Some((t, pci::Stage::parse(t)?))) {
+                Some((name, stage)) => trial(&d, name, stage),
+                None => kmod_rt::kwarn!("mt7921: {:04x}:{:04x} at {:02x}:{:02x}.{} found; dormant, the card is not touched (trials: mt7921=1 mt7921.test=bm1|bm2|bm3)",
+                    d.vendor_id, d.device_id, d.bus, d.dev, d.func),
+            }
         }
         -19
     };

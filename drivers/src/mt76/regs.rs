@@ -127,6 +127,9 @@ pub const SWDEF_MODE: u32 = 0x41f23c;
 pub const SWDEF_NORMAL_MODE: u32 = 0;
 pub const HW_CHIPID: u32 = 0x7001_0200;
 pub const HW_REV: u32 = 0x7001_0204;
+/// `MT_HW_BOUND`: bit 7 set on a chip whose id reads 0x7961 = MT7920.
+pub const HW_BOUND: u32 = 0x7001_0020;
+pub const HW_BOUND_MT7920: u32 = 1 << 7;
 pub const CONN_ON_LPCTL: u32 = 0x7c06_0010;
 pub const PCIE_LPCR_HOST_SET_OWN: u32 = 1 << 0;
 pub const PCIE_LPCR_HOST_CLR_OWN: u32 = 1 << 1;
@@ -141,6 +144,38 @@ pub const TOP_LPCR_HOST_DRV_OWN: u32 = 1 << 1;
 pub const WFSYS_SW_RST_B_REG: u32 = 0x1800_0140;
 pub const WFSYS_SW_RST_B: u32 = 1 << 0;
 pub const WFSYS_SW_INIT_DONE: u32 = 1 << 4;
+
+// ---- MAC registers (`mt7921_mac_init`, `mt792x_mac_init_band`) --------------------
+
+pub const MDP_DCR0: u32 = 0x820c_d000;
+pub const MDP_DCR0_DAMSDU_EN: u32 = 1 << 15;
+pub const MDP_DCR1: u32 = 0x820c_d004;
+/// `MT_MDP_DCR1_MAX_RX_LEN` and `MT_DMA_DCR0_MAX_RX_LEN`: bits 15:3.
+pub const MAX_RX_LEN_MASK: u32 = 0xfff8;
+pub const MAX_RX_LEN_SHIFT: u32 = 3;
+pub const WTBL_UPDATE: u32 = 0x820d_4230;
+pub const WTBL_UPDATE_WLAN_IDX: u32 = 0x3ff;
+pub const WTBL_UPDATE_ADM_COUNT_CLEAR: u32 = 1 << 12;
+pub const WTBL_UPDATE_BUSY: u32 = 1 << 31;
+/// Band 1's copy of a band 0 `0x820e_xxxx` MAC register sits 0x10000 above it.
+pub const fn band_reg(base0: u32, band: u32) -> u32 {
+    base0 + band * 0x1_0000
+}
+pub const TMAC_CTCR0: u32 = 0x820e_40f4;
+pub const TMAC_CTCR0_INS_DDLMT_REFTIME: u32 = 0x3f;
+pub const TMAC_CTCR0_INS_DDLMT_EN: u32 = 1 << 17;
+pub const TMAC_CTCR0_INS_DDLMT_VHT_SMPDU_EN: u32 = 1 << 18;
+pub const RMAC_MIB_TIME0: u32 = 0x820e_53c4;
+pub const RMAC_MIB_AIRTIME0: u32 = 0x820e_5380;
+pub const RMAC_MIB_RXTIME_EN: u32 = 1 << 30;
+pub const DMA_DCR0: u32 = 0x820e_7000;
+pub const DMA_DCR0_RXD_G5_EN: u32 = 1 << 23;
+pub const WTBLOFF_TOP_RSCR: u32 = 0x820e_9008;
+pub const RSCR_RCPI_MODE: u32 = 3 << 30;
+pub const RSCR_RCPI_PARAM: u32 = 3 << 24;
+pub const MIB_SCR1: u32 = 0x820e_d004;
+pub const MIB_TXDUR_EN: u32 = 1 << 8;
+pub const MIB_RXDUR_EN: u32 = 1 << 9;
 
 // ---- the chip-address remap ---------------------------------------------------
 

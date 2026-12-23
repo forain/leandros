@@ -116,6 +116,7 @@ def main():
             check(f"load #{i}: /proc/net/wifi has the chip/rev/firmware/MAC line", line_re.search(o) is not None, o.strip()[-300:])
             o2 = run("cat /proc/net/nic | grep -a -A1 -B3 mt7921 | head -n 12; echo NIC2_END")
             check(f"load #{i}: wifi netif of driver mt7921 in /proc/net/nic", "mt7921_state: sim" in o2, o2.strip()[-300:])
+            check(f"load #{i}: the scan found the mock's two networks", "mt7921_scan: 2 networks" in o2, o2.strip()[-300:])
             o = run("kmodctl rmmod mt7921; echo RM_RC=$?; n=$(grep '^mt7921 ' /proc/modules | wc -l); echo LISTED=$((n)); "
                     "grep -a -c '^mt7921:' /proc/net/wifi; echo RM_END", 150)
             check(f"unload #{i}: rmmod rc 0", "RM_RC=0" in o, o.strip()[-200:])

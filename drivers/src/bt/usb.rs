@@ -10,7 +10,7 @@
 //!
 //! Firmware: /lib/firmware/intel/ibt-<variant>-<revid>.{sfi,ddc}
 //! (Alpine linux-firmware-intel, ports/alpine/firmware.list). Command line: `bt=0` skips the driver,
-//! `btusb.fw=0` skips the Intel/MediaTek download (controller used as found).
+//! `bt.skip=<vendor id, hex>` leaves one vendor's controllers alone, `btusb.fw=0` skips the Intel/MediaTek download (controller used as found).
 //! MediaTek firmware: /lib/firmware/mediatek/BT_RAM_CODE_MT7961_1[a]_2_hdr.bin.
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -140,10 +140,11 @@ impl btmtk::Link for Link<'_> {
 pub fn start(cmdline: &str, on_ready: fn(port: u32)) {
     if opt(cmdline, "bt") == Some("0") { return; }
     let fw = opt(cmdline, "btusb.fw") != Some("0");
+    let skip = opt(cmdline, "bt.skip").and_then(|v| u16::from_str_radix(v, 16).ok());
     // Enumeration at boot is synchronous (usb_hcd::init ran first): no
     // function now = no thread (a returning kthread upsets ps, see run()).
     let Some(f) = btusb::take() else { return };
-    if sched::kthread::spawn("btusb", move || { run(f, fw, on_ready); park() }).is_none() {
+    if sched::kthread::spawn("btusb", move || { run(f, fw, skip, on_ready); park() }).is_none() {
         log("thread spawn failed");
     }
 }
@@ -152,10 +153,11 @@ pub fn start(cmdline: &str, on_ready: fn(port: u32)) {
 /// leaves a /proc entry that breaks ps (pstest "ps -ax" / "ps x" cases).
 fn park() -> ! { loop { sched::kthread::msleep(3_600_000); } }
 
-fn run(f: usb::xhci::isoch::UsbFunction, fw: bool, on_ready: fn(port: u32)) {
+fn run(f: usb::xhci::isoch::UsbFunction, fw: bool, skip: Option<u16>, on_ready: fn(port: u32)) {
     let (vid, pid) = usb::devices().iter().find(|d| d.slot == f.slot && d.class == 0xE0)
         .map_or((0, 0), |d| (d.vendor, d.product));
     log(&format!("controller {:04x}:{:04x} on slot {}", vid, pid, f.slot));
+    if skip == Some(vid) { return log("left alone (bt.skip)"); }
     let mut d = match BtUsb::open(&f) {
         Ok(d) => d,
         Err(e) => return log(&format!("fail stage=open {}", e)),

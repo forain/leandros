@@ -132,6 +132,8 @@ pub enum Q {
 }
 
 const NQ: usize = 6;
+/// Pauses (1 ms on the real bus) `send_firmware` waits for one free download descriptor.
+const FWDL_ROOM_POLLS: u32 = 1000;
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
@@ -897,7 +899,21 @@ impl<B: Mmio, P: DmaPool> Dev<B, P> {
     /// `__mt76_mcu_send_firmware`: `FW_SCATTER` chunks of `4096 - headroom`.
     fn send_firmware(&mut self, data: &[u8]) -> Result<(), DmaErr> {
         for ch in data.chunks(4096 - mcu::MCU_TXD_LEN) {
-            self.mcu_send(mcu::mcu_cmd(cmd::FW_SCATTER), ch, false)?;
+            // The RAM code is more chunks than the ring has descriptors, and the
+            // host queues faster than the chip copies: wait for room.
+            let mut left = FWDL_ROOM_POLLS;
+            loop {
+                match self.mcu_send(mcu::mcu_cmd(cmd::FW_SCATTER), ch, false) {
+                    Err(DmaErr::QueueFull) if left > 0 => {
+                        left -= 1;
+                        self.r.bus.pause();
+                    }
+                    r => {
+                        r?;
+                        break;
+                    }
+                }
+            }
         }
         // let the ring drain before the next request (Linux does this from the TX-done interrupt)
         self.tx_cleanup(Q::TxFwdl, false);

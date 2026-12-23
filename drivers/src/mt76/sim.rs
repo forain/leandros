@@ -73,6 +73,7 @@ pub mod reg {
 
     pub const HW_CHIPID: u32 = 0x7001_0200;
     pub const HW_REV: u32 = 0x7001_0204;
+    pub const HW_BOUND: u32 = 0x7001_0020;
     pub const CONN_ON_LPCTL: u32 = 0x7c06_0010;
     pub const LPCR_HOST_SET_OWN: u32 = 1 << 0;
     pub const LPCR_HOST_CLR_OWN: u32 = 1 << 1;
@@ -260,6 +261,8 @@ pub struct Faults {
     pub assert_on: Option<u32>,
     /// Never post TX-free notifications (the host must not leak tokens silently).
     pub no_tx_free: bool,
+    /// The download ring takes one descriptor per 16 register reads instead of all at once.
+    pub slow_fwdl: bool,
 }
 
 #[derive(Clone)]
@@ -277,6 +280,10 @@ pub struct SimConfig {
     pub alpha2: [u8; 2],
     /// Number of station records (WTBL entries).
     pub wtbl_size: u16,
+    /// Efuse byte `MT_EE_HW_TYPE` (bit 0: chip package).
+    pub hw_type: u8,
+    /// `MT_HW_BOUND` (bit 7: this is an MT7920).
+    pub hw_bound: u32,
 }
 
 impl Default for SimConfig {
@@ -291,6 +298,8 @@ impl Default for SimConfig {
             scan_dwell: 2,
             alpha2: *b"00",
             wtbl_size: 20,
+            hw_type: 0,
+            hw_bound: 0,
         }
     }
 }
@@ -1149,6 +1158,19 @@ impl<M: DmaMem> Sim<M> {
     }
 
     fn kick_tx(&mut self, q: usize) {
+        if self.faults.slow_fwdl {
+            if q == TXQ_FWDL {
+                return; // `rr` feeds it
+            }
+            if q == TXQ_MCU_WM && self.tx[q].cidx != self.tx[q].didx {
+                // the ROM answers a command after the data queued before it
+                self.consume_tx(TXQ_FWDL, u32::MAX);
+            }
+        }
+        self.consume_tx(q, u32::MAX);
+    }
+
+    fn consume_tx(&mut self, q: usize, mut max: u32) {
         if self.tx[q].cidx == self.tx[q].didx {
             return;
         }
@@ -1159,7 +1181,8 @@ impl<M: DmaMem> Sim<M> {
         if self.glo_cfg & reg::GLO_CFG_TX_DMA_EN == 0 {
             return; // picked up when the engine is enabled
         }
-        while self.tx[q].didx != self.tx[q].cidx {
+        while self.tx[q].didx != self.tx[q].cidx && max > 0 {
+            max -= 1;
             let r = self.tx[q];
             let da = r.base as u64 + r.didx as u64 * DESC_LEN;
             let Some((buf0, ctrl, buf1, _info)) = self.desc_read(da) else { return };
@@ -1585,6 +1608,15 @@ impl<M: DmaMem> Sim<M> {
                     }
                     Some(mk_event(reid(c.id), c.seq, 0, 0, 0, &[]))
                 }
+                mcu::ce::SET_CLC => {
+                    if p.len() < 76 || le16(p, 2) as usize != p.len() {
+                        self.errors.push(SimErr::State("SET_CLC length"));
+                    }
+                    // 4 bytes, then struct mt7921_clc_info_tlv: every channel range allowed
+                    let mut r = alloc::vec![0u8; 4 + 68];
+                    r[8] = 0x1f;
+                    Some(mk_event(reid(c.id), c.seq, 0, 0, 0, &r))
+                }
                 _ => {
                     self.unknown_cmds.push(c.key);
                     Some(mk_event(reid(c.id), c.seq, 0, 0, 0, &[]))
@@ -1594,7 +1626,17 @@ impl<M: DmaMem> Sim<M> {
                 if c.ext_id as u32 != ext::EFUSE_BUFFER_MODE && c.wa {
                     self.unknown_cmds.push(c.key);
                 }
-                Some(mk_event(0xed, c.seq, 0, c.ext_id, 0, &[]))
+                let mut p = p.to_vec();
+                if c.ext_id as u32 == ext::EFUSE_ACCESS && p.len() >= 24 {
+                    // struct mt7921_mcu_eeprom_info: the same layout both ways
+                    p[4] = 1;
+                    if le32(&p, 0) == mcu::EE_HW_TYPE & !15 {
+                        p[8 + (mcu::EE_HW_TYPE & 15) as usize] = self.cfg.hw_type;
+                    }
+                } else {
+                    p.clear();
+                }
+                Some(mk_event(0xed, c.seq, 0, c.ext_id, 0, &p))
             }
             Class::Plain => {
                 // PATCH_*/FW_START after the firmware runs: harmless acks, but stray.
@@ -1750,7 +1792,7 @@ impl<M: DmaMem> Sim<M> {
                     let Some(s) = st.as_mut() else { return self.fail("STA_REC state without a station record") };
                     s.state = t[8];
                 }
-                STA_REC_KEY_V2 => {
+                mcu::STA_REC_KEY_V2 => {
                     // struct sta_rec_sec: add, n_cipher, rsv[2], key[2] {cipher_id, cipher_len, key_id, key_len, key[32]}
                     if t.len() < 8 {
                         self.errors.push(SimErr::BadTlv { tag });
@@ -1875,9 +1917,6 @@ impl<M: DmaMem> Sim<M> {
         0
     }
 }
-
-/// `STA_REC_KEY_V2` tag (`enum STA_REC_*` position 17).
-pub const STA_REC_KEY_V2: u16 = 17;
 
 /// The `MCU_UNI_EVENT_ROC` grant, as `mt7921_mcu_uni_roc_event` reads it.
 pub fn roc_grant_event(bss: u8, token: u8, chan: u8, reqtype: u8, interval_ms: u32) -> Vec<u8> {
@@ -2011,6 +2050,9 @@ impl<M: DmaMem> Mmio for Sim<M> {
     fn rr(&mut self, addr: u32) -> u32 {
         self.now += 1;
         self.run_timers();
+        if self.faults.slow_fwdl && self.now % 16 == 0 {
+            self.consume_tx(TXQ_FWDL, 1);
+        }
         let Some(chip) = self.to_chip(addr) else {
             self.errors.push(SimErr::BadRegAddr { addr, write: false });
             return 0xffff_ffff;
@@ -2022,6 +2064,7 @@ impl<M: DmaMem> Mmio for Sim<M> {
             reg::HIF_REMAP_L1 => self.l1,
             reg::HW_CHIPID => CHIP_ID,
             reg::HW_REV => CHIP_REV,
+            reg::HW_BOUND => self.cfg.hw_bound,
             reg::CONN_ON_LPCTL => {
                 if self.drv_own {
                     0
@@ -2053,7 +2096,7 @@ impl<M: DmaMem> Mmio for Sim<M> {
         }
         match chip {
             reg::HIF_REMAP_L1 => self.l1 = val & 0xffff,
-            reg::HW_CHIPID | reg::HW_REV => {}
+            reg::HW_CHIPID | reg::HW_REV | reg::HW_BOUND => {}
             reg::CONN_ON_LPCTL => {
                 if val & reg::LPCR_HOST_CLR_OWN != 0 {
                     self.drv_own = true;

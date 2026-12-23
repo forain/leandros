@@ -355,7 +355,7 @@ The NVMe driver keeps many commands in flight per controller: one I/O queue pair
 
 ## MediaTek MT7921 (work in progress)
 
-`modules/mt7921` (`CONFIG_MT7921` tristate, default `n`) holds a dormant PCI probe for 14c3:0608 / 14c3:7961, the mt76 operational-mode bring-up, the connac2 MCU command layer (command ids, UNI TXD, sequence numbers 1 to 15, RXD and event routing, firmware download, capability and BSS commands) and the MT7961 patch and RAM firmware, staged from Alpine with the licence files of every shipped firmware (sha256-pinned). It runs against a simulator (`mt7921.sim=1`); there is no scan or association on real hardware yet.
+`modules/mt7921` (`CONFIG_MT7921` tristate, default `n`) holds a dormant PCI probe for 14c3:0608 / 14c3:7961, the mt76 operational-mode bring-up, the connac2 MCU command layer (command ids, UNI TXD, sequence numbers 1 to 15, RXD and event routing, firmware download, capability and BSS commands) and the MT7961 patch and RAM firmware, staged from Alpine with the licence files of every shipped firmware (sha256-pinned). It also builds the hardware scan, the country list, and the BSS, station, key and block-ack requests. It runs against a simulator (`mt7921.sim=1`: bring-up and one scan). On the real card `mt7921=1 mt7921.test=bm1|bm2|bm3` runs one trial and hands the card back: `bm1` handshake and chip id, `bm2` firmware download and MAC address, `bm3` MAC set-up and a listen-only scan (never run on hardware yet). There is no association yet.
 
 ## AMD GPU userspace (December 2026)
 
