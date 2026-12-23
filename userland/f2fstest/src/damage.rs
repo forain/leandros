@@ -45,7 +45,7 @@ pub unsafe fn damage(dir: &[u8]) -> i32 {
         check(b"a file with a wrong address opens", fd >= 0, -(errno() as i64));
         if fd < 0 { continue; }
         let r = io(NR_PREAD, fd, 4096, 4096);
-        check(b"its block cannot be read", damaged(r), r);
+        check(b"its block cannot be read", r == -EUCLEAN, r);
         core::ptr::write_bytes(buf, b'w', 100);
         let r = io(NR_PWRITE, fd, 100, 4096 + 50);
         let r = if r < 0 { r } else { let s = fsync(fd); if s < 0 { s } else { r } };
