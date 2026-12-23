@@ -7,6 +7,7 @@ use core::ffi::c_void;
 
 const OTHER: u32 = 4242;
 const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
+const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 };
 const O_PATH: i32 = 0o10000000;
 const ELOOP: i32 = 40;
 const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
@@ -55,11 +56,9 @@ unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
         t(bf!(48, "nofollow_write_{}_eloop", w).s(), try_open(l.p(), O_WRONLY | O_NOFOLLOW), ELOOP);
         t(bf!(48, "nofollow_path_{}_ok", w).s(), try_open(l.p(), O_PATH | O_NOFOLLOW), 0);
     }
-    if !d.tag.s().starts_with("home") {
-        let fd = open(n(own, "l").p(), O_PATH | O_NOFOLLOW);
-        t("reopen_link_eloop", try_open(bf!(48, "/proc/self/fd/{}", fd).p(), O_RDONLY), ELOOP);
-        close(fd);
-    }
+    let fd = open(n(own, "l").p(), O_PATH | O_NOFOLLOW);
+    t("reopen_link_eloop", try_open(bf!(48, "/proc/self/fd/{}", fd).p(), O_RDONLY), ELOOP);
+    close(fd);
     t("create_through_other_eacces", try_open(new.p(), O_CREAT | O_WRONLY), EACCES);
     // Only the last component is judged.
     t("way_through_other_ok", try_open(bf!(160, "{}/file", dl.s()).p(), O_RDONLY), 0);
@@ -255,6 +254,16 @@ unsafe fn cases_in(base: &str, fs: &str) {
     for private in [false, true] {
         let mut b = Bound { d: s, top: &top, private };
         add_fail(in_child(bound, &mut b as *mut _ as *mut c_void));
+    }
+    let file = bf!(128, "{}/target", top.s());
+    want(s, "directory_of_file_enotdir", try_open(file.p(), O_RDONLY | O_DIRECTORY), ENOTDIR);
+    want(s, "path_directory_of_file_enotdir", try_open(file.p(), O_PATH | O_DIRECTORY), ENOTDIR);
+    // A last symlink with O_NOFOLLOW, one that nothing guards.
+    let l = ds[1].f("rl");
+    for (n, fl, w) in [("rdonly_eloop", O_RDONLY, ELOOP), ("trunc_eloop", O_WRONLY | O_TRUNC, ELOOP), ("creat_eloop", O_WRONLY | O_CREAT, ELOOP),
+                       ("creat_excl_eexist", O_WRONLY | O_CREAT | O_EXCL, EEXIST), ("directory_enotdir", O_DIRECTORY, ENOTDIR),
+                       ("path_ok", O_PATH, 0), ("path_directory_enotdir", O_PATH | O_DIRECTORY, ENOTDIR)] {
+        want(&ds[1], bf!(48, "nofollow_{}", n).s(), try_open(l.p(), fl | O_NOFOLLOW), w);
     }
     // Switched off, each rule is gone.
     for (i, f, fl) in [(0, "ol", O_RDONLY), (2, "of", O_RDWR | O_CREAT), (3, "op", O_RDWR | O_NONBLOCK | O_CREAT)] {
