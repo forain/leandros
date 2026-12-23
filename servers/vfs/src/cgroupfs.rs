@@ -17,6 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fscore::text::Text;
 use core::sync::atomic::{AtomicBool, Ordering};
+use sched::cgcpu;
 use sched::cgroup::{self, CgId, C_ALL, C_CPU, C_IO, C_MEMORY, C_PIDS, CTRL_NAMES, UNLIMITED};
 use alloc::collections::BTreeMap;
 use spin::Mutex;
@@ -64,12 +65,14 @@ pub enum F {
     Type, Events, PidsCurrent, PidsMax, PidsPeak, PidsEvents,
     MemCurrent, MemMax, MemHigh, MemLow, MemMin, MemSwapMax, MemSwapCurrent, MemEvents, MemStat,
     MemOomGroup, CpuMax, CpuWeight, CpuStat, IoMax, IoWeight, IoStat, Freeze, Kill,
+    // New files at the end: the position is part of the inode number.
+    CpuMaxBurst,
 }
-const ALL: [F; 31] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F::MaxDepth,
+const ALL: [F; 32] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F::MaxDepth,
     F::MaxDescendants, F::Stat, F::Type, F::Events, F::PidsCurrent, F::PidsMax, F::PidsPeak,
     F::PidsEvents, F::MemCurrent, F::MemMax, F::MemHigh, F::MemLow, F::MemMin, F::MemSwapMax,
     F::MemSwapCurrent, F::MemEvents, F::MemStat, F::MemOomGroup, F::CpuMax, F::CpuWeight,
-    F::CpuStat, F::IoMax, F::IoWeight, F::IoStat, F::Freeze, F::Kill];
+    F::CpuStat, F::IoMax, F::IoWeight, F::IoStat, F::Freeze, F::Kill, F::CpuMaxBurst];
 
 /// Stored (not enforced) controller knobs, keyed by (cgroup, file index).
 static KNOBS: Mutex<BTreeMap<(CgId, u8), String>> = Mutex::new(BTreeMap::new());
@@ -78,7 +81,7 @@ pub fn forget_knobs(cg: CgId) { KNOBS.lock().retain(|k, _| k.0 != cg); }
 fn ctrl_of(f: F) -> u8 {
     match f {
         F::PidsCurrent | F::PidsMax | F::PidsPeak | F::PidsEvents => C_PIDS,
-        F::CpuMax | F::CpuWeight => C_CPU,
+        F::CpuMax | F::CpuMaxBurst | F::CpuWeight => C_CPU,
         F::IoMax | F::IoWeight | F::IoStat => C_IO,
         F::MemCurrent | F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax
         | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::MemOomGroup => C_MEMORY,
@@ -87,7 +90,7 @@ fn ctrl_of(f: F) -> u8 {
 }
 fn stored(f: F) -> bool {
     matches!(f, F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax | F::MemOomGroup
-        | F::CpuMax | F::CpuWeight | F::IoMax | F::IoWeight | F::Freeze)
+        | F::CpuWeight | F::IoMax | F::IoWeight | F::Freeze)
 }
 fn knob_default(f: F) -> &'static str {
     match f {
@@ -95,7 +98,6 @@ fn knob_default(f: F) -> &'static str {
         F::MemLow | F::MemMin | F::MemOomGroup | F::MemCurrent | F::MemSwapCurrent => "0\n",
         F::MemEvents => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
         F::MemStat => "anon 0\nfile 0\n",
-        F::CpuMax => "max 100000\n",
         F::CpuWeight => "100\n",
         F::Freeze => "0\n",
         F::IoWeight => "default 100\n",
@@ -115,7 +117,7 @@ fn fname(f: F) -> &'static str {
         F::MemLow => "memory.low", F::MemMin => "memory.min", F::MemSwapMax => "memory.swap.max",
         F::MemSwapCurrent => "memory.swap.current", F::MemEvents => "memory.events",
         F::MemStat => "memory.stat", F::MemOomGroup => "memory.oom.group",
-        F::CpuMax => "cpu.max", F::CpuWeight => "cpu.weight", F::CpuStat => "cpu.stat",
+        F::CpuMax => "cpu.max", F::CpuMaxBurst => "cpu.max.burst", F::CpuWeight => "cpu.weight", F::CpuStat => "cpu.stat",
         F::IoMax => "io.max", F::IoWeight => "io.weight", F::IoStat => "io.stat",
         F::Freeze => "cgroup.freeze", F::Kill => "cgroup.kill",
     }
@@ -224,6 +226,17 @@ pub fn read(cg: CgId, f: F) -> Text {
             s.push_str("\nuser_usec "); push_u(&mut s, u / 1000);
             s.push_str("\nsystem_usec "); push_u(&mut s, k / 1000);
             s.push('\n');
+            if cg == 0 || cgroup::controllers(cg) & C_CPU != 0 {
+                let names = ["nr_periods", "nr_throttled", "throttled_usec", "nr_bursts", "burst_usec"];
+                for (n, v) in names.iter().zip(cgcpu::stat(cg)) { s.push_str(n); s.push(' '); push_u(&mut s, v); s.push('\n'); }
+            }
+        }
+        F::CpuMax => {
+            let (q, p, _) = cgcpu::limit(cg);
+            if q == cgcpu::NO_QUOTA { s.push_str("max") } else { push_u(&mut s, q) }
+            s.push(' '); push_u(&mut s, p); s.push('\n');
+        }
+        F::CpuMaxBurst => { push_u(&mut s, cgcpu::limit(cg).2); s.push('\n');
         }
         F::PidsEvents => { s.push_str("max "); push_u(&mut s, cgroup::pids_events_max(cg) as u64); s.push('\n'); }
         _ => match KNOBS.lock().get(&(cg, f as u8)) {
@@ -258,6 +271,20 @@ fn parse_limit(d: &[u8]) -> Result<u32, isize> {
     let t = core::str::from_utf8(d).map_err(|_| -22isize)?.trim();
     if t == "max" { return Ok(UNLIMITED); }
     match t.parse::<u32>() { Ok(v) if v != UNLIMITED => Ok(v), _ => Err(-22) }
+}
+
+/// "QUOTA [PERIOD]" or "max [PERIOD]", us. As with Linux's sscanf the period is kept if no number follows.
+fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
+    let mut it = core::str::from_utf8(d).ok()?.split_whitespace();
+    let q = match it.next()? {
+        "max" => cgcpu::NO_QUOTA,
+        t => t.parse::<u64>().ok().filter(|&v| v != cgcpu::NO_QUOTA)?,
+    };
+    let p = it.next().and_then(|t| {
+        let n = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if n == 0 { None } else { Some(t[..n].parse::<u64>().unwrap_or(u64::MAX)) }
+    });
+    Some((q, p))
 }
 
 /// A write of `data` to file `f` of `cg` by `pid`; `Ok(())` or -errno.
@@ -307,6 +334,11 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
         }
         F::MaxDepth => match parse_limit(data) { Ok(v) => { cgroup::set_max_depth(cg, v); 0 } Err(e) => e },
         F::MaxDescendants => match parse_limit(data) { Ok(v) => { cgroup::set_max_descendants(cg, v); 0 } Err(e) => e },
+        F::CpuMax => match parse_cpu_max(data) { Some((q, p)) => cgcpu::set_limit(cg, Some(q), p, None), None => -22 },
+        F::CpuMaxBurst => match core::str::from_utf8(data).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+            Some(b) => cgcpu::set_limit(cg, None, None, Some(b)),
+            None => -22,
+        },
         F::PidsMax => match parse_limit(data) { Ok(v) => { cgroup::set_pids_max(cg, v); 0 } Err(e) => e },
         _ if stored(f) => {
             let Ok(t) = core::str::from_utf8(data) else { return -22 };

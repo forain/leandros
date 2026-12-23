@@ -2,6 +2,8 @@
 //! migration rules and the pids/cpu counters. The cgroupfs that exposes it
 //! (lane CG2) is a thin layer over this API.
 //!
+//! The cpu controller's limits are in `cgcpu.rs`.
+//!
 //! Hot state is atomic arrays in the `ns.rs` style, usable under RUN_QUEUE.
 //! Cold state (names, owners) sits behind one `Mutex<CgTree>` that is only
 //! taken from VFS-side operations (create/remove/lookup/path). Lock order:
@@ -118,6 +120,8 @@ pub fn freeze_effective(mut cg: CgId) -> bool {
 pub fn alive(cg: CgId) -> bool {
     cg == 0 || ((cg as usize) < CG_MAX && ALIVE[cg as usize].load(Acquire) == 1)
 }
+/// Alive, or just being made or removed.
+pub(crate) fn used(cg: CgId) -> bool { cg == 0 || ALIVE[cg as usize % CG_MAX].load(Acquire) != 0 }
 pub fn generation(cg: CgId) -> u32 { if cg == 0 { 1 } else { GEN[cg as usize % CG_MAX].load(Acquire) } }
 pub fn parent(cg: CgId) -> CgId { PARENT[cg as usize % CG_MAX].load(Acquire) }
 pub fn depth(cg: CgId) -> u8 { DEPTH[cg as usize % CG_MAX].load(Acquire) }
@@ -231,6 +235,7 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
             DEAD_SYS_NS[i].store(0, Release);
             STAT_USER_NS[i].store(0, Release);
             STAT_SYS_NS[i].store(0, Release);
+            crate::cgcpu::reset(i as CgId);
             GEN[i].fetch_add(1, AcqRel);
             t.names[i] = String::from(name);
             t.owner[i] = (uid, gid);
@@ -275,6 +280,7 @@ pub fn remove(cg: CgId) -> isize {
         if a == 0 { break; }
         a = parent(a);
     }
+    crate::cgcpu::reset(cg);
     t.names[cg as usize].clear();
     ALIVE[cg as usize].store(0, Release);
     crate::bpfcg::cg_released(cg);
@@ -304,6 +310,12 @@ pub fn set_subtree_control(cg: CgId, add: u8, del: u8) -> isize {
     }
     SUBTREE[cg as usize].store(new, Release);
     drop(rq);
+    // Without the controller a child has no limit; it gets the defaults back.
+    if del & cur & C_CPU != 0 {
+        for i in 1..CG_MAX {
+            if ALIVE[i].load(Acquire) == 1 && PARENT[i].load(Acquire) == cg { crate::cgcpu::reset(i as CgId); }
+        }
+    }
     0
 }
 
@@ -435,6 +447,8 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
             DEAD_USER_NS[src as usize].fetch_add(u, AcqRel);
             DEAD_SYS_NS[src as usize].fetch_add(s, AcqRel);
             t.cgroup = dst;
+            crate::slot::SCHED[i].m_cg.store(dst, Release);
+            crate::cgcpu::wake(i, t);
         }
     }
     0

@@ -31,6 +31,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef CLONE_NEWCGROUP
@@ -873,6 +874,13 @@ static const char *bp(const char *f)
     return b[i];
 }
 
+static long long now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
+}
+
 /* field `k` of a cpu.stat file, -1 if it is missing */
 static long long stat_of(const char *file, const char *k)
 {
@@ -958,9 +966,228 @@ static int t_cpu_stat(void)
     return 0;
 }
 
+static int file_is(const char *file, const char *want)
+{
+    char b[128];
+    if (rd(file, b, sizeof b) < 0 || strcmp(b, want)) { printf("  %s: \"%s\", not \"%s\"\n", file, b, want); return 0; }
+    return 1;
+}
+
+/* what cpu.max and cpu.max.burst accept, and their defaults */
+static int t_cpu_max_files(void)
+{
+    CHECK(mkdir(bp("cgt_l"), 0755) == 0);
+    const char *m = "cgt_l/cpu.max", *b = "cgt_l/cpu.max.burst";
+    CHECK(file_is(bp(m), "max 100000\n") && file_is(bp(b), "0\n"));
+    CHECK(wr(bp(m), "50000") == 0 && file_is(bp(m), "50000 100000\n"));
+    CHECK(wr(bp(m), "20000 50000\n") == 0 && file_is(bp(m), "20000 50000\n"));
+    CHECK(wr(bp(m), "30000") == 0 && file_is(bp(m), "30000 50000\n"));     /* the period stays */
+    static const char *const bad[] = { "500", "999 100000", "1000 999", "1000 1000001", "x", "-1", "17592186044416" };
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        if (wr(bp(m), bad[i]) != -EINVAL) { printf("  \"%s\" is accepted\n", bad[i]); return 1; }
+    }
+    CHECK(file_is(bp(m), "30000 50000\n"));
+    CHECK(wr(bp(b), "30001") == -EINVAL && wr(bp(b), "x") == -EINVAL);      /* not above the quota */
+    CHECK(wr(bp(b), "30000") == 0 && file_is(bp(b), "30000\n"));
+    CHECK(wr(bp(m), "20000 50000") == -EINVAL);
+    CHECK(wr(bp(m), "max") == 0 && file_is(bp(m), "max 50000\n"));
+    CHECK(wr(bp(b), "0") == 0);
+    CHECK(stat_of(bp("cgt_l/cpu.stat"), "nr_periods") >= 0 && stat_of(bp("cgt_l/cpu.stat"), "nr_throttled") >= 0);
+    CHECK(stat_of(bp("cgt_l/cpu.stat"), "throttled_usec") >= 0 && stat_of(bp("cgt_l/cpu.stat"), "nr_bursts") >= 0);
+    CHECK(stat_of(bp("cgt_l/cpu.stat"), "burst_usec") >= 0);
+    /* no controller, no file; and a limit does not outlive the controller */
+    CHECK(mkdir(bp("cgt_l/c"), 0755) == 0);
+    struct stat st;
+    CHECK(stat(bp("cgt_l/c/cpu.max"), &st) == -1 && errno == ENOENT);
+    CHECK(stat_of(bp("cgt_l/c/cpu.stat"), "nr_periods") == -1 && stat_of(bp("cgt_l/c/cpu.stat"), "usage_usec") == 0);
+    CHECK(wr(bp("cgt_l/cgroup.subtree_control"), "+cpu") == 0);
+    CHECK(wr(bp("cgt_l/c/cpu.max"), "10000 100000") == 0);
+    CHECK(wr(bp("cgt_l/cgroup.subtree_control"), "-cpu") == 0);
+    CHECK(wr(bp("cgt_l/cgroup.subtree_control"), "+cpu") == 0);
+    CHECK(file_is(bp("cgt_l/c/cpu.max"), "max 100000\n"));
+    CHECK(rmdir_retry(bp("cgt_l/c")) == 0 && rmdir_retry(bp("cgt_l")) == 0);
+    /* nor a cgroup of the same name */
+    CHECK(mkdir(bp("cgt_l"), 0755) == 0 && file_is(bp(m), "max 100000\n") && rmdir(bp("cgt_l")) == 0);
+    return 0;
+}
+
+/* `n` processes that compute for ever, in the cgroup of `procs` from their first loop on */
+static int loops_in(const char *procs, pid_t *p, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int go[2];
+        if (pipe(go) != 0) return -1;
+        p[i] = fork();
+        if (p[i] == 0) {
+            char z;
+            close(go[1]);
+            (void)!read(go[0], &z, 1);
+            for (volatile unsigned long x = 0;; x = x + 1) { }
+        }
+        int r = p[i] < 0 ? -1 : wrpid(procs, p[i]);
+        close(go[0]);
+        close(go[1]);
+        if (r != 0) return -1;
+    }
+    return 0;
+}
+static void end_all(pid_t *p, int n)
+{
+    for (int i = 0; i < n; i++) kill(p[i], SIGKILL);
+    for (int i = 0; i < n; i++) waitpid(p[i], NULL, 0);
+}
+
+/* permille of one CPU the cgroup of `file` (a cpu.stat) uses during `ms` */
+static int share_of(const char *file, int ms)
+{
+    char f[640];
+    snprintf(f, sizeof f, "%s", file);
+    long long t0 = now_us(), u0 = stat_of(f, "usage_usec");
+    usleep(ms * 1000);
+    long long t1 = now_us(), u1 = stat_of(f, "usage_usec");
+    return (int)((u1 - u0) * 1000 / (t1 - t0));
+}
+#define NEAR(v, want, tol) do { int v_ = (v); if (v_ < (want) - (tol) || v_ > (want) + (tol)) { \
+    printf("  FAIL line %d: %s = %d permille, not %d +- %d\n", __LINE__, #v, v_, want, tol); fflush(stdout); return 1; } } while (0)
+
+/* 20 ms in 100 ms are 20 % of a CPU, for one loop as for four; lifting the limit frees stopped tasks at once */
+static int t_cpu_max_quota(void)
+{
+    CHECK(mkdir(bp("cgt_x"), 0755) == 0);
+    pid_t p[4];
+    CHECK(wr(bp("cgt_x/cpu.max"), "20000 100000") == 0);
+    CHECK(loops_in(bp("cgt_x/cgroup.procs"), p, 1) == 0);
+    usleep(200000);
+    NEAR(share_of(bp("cgt_x/cpu.stat"), 3000), 200, 30);
+    CHECK(loops_in(bp("cgt_x/cgroup.procs"), p + 1, 3) == 0);
+    usleep(200000);
+    NEAR(share_of(bp("cgt_x/cpu.stat"), 3000), 200, 30);
+    long long n = stat_of(bp("cgt_x/cpu.stat"), "nr_periods"), t = stat_of(bp("cgt_x/cpu.stat"), "nr_throttled");
+    CHECK(n >= 50 && n <= 80 && t >= 45 && t <= n && stat_of(bp("cgt_x/cpu.stat"), "throttled_usec") > 2000000);
+    /* a long period: the tasks are stopped nearly all the time and must not wait for its end */
+    CHECK(wr(bp("cgt_x/cpu.max"), "10000 1000000") == 0);
+    usleep(400000);
+    CHECK(wr(bp("cgt_x/cpu.max"), "max 100000") == 0);
+    CHECK(share_of(bp("cgt_x/cpu.stat"), 400) > 500);
+    end_all(p, 4);
+    CHECK(rmdir_retry(bp("cgt_x")) == 0);
+    return 0;
+}
+
+/* the limit of a parent holds for the sum of its children, whatever they allow themselves */
+static int t_cpu_max_nested(void)
+{
+    CHECK(mkdir(bp("cgt_y"), 0755) == 0);
+    CHECK(wr(bp("cgt_y/cgroup.subtree_control"), "+cpu") == 0);
+    CHECK(mkdir(bp("cgt_y/a"), 0755) == 0 && mkdir(bp("cgt_y/b"), 0755) == 0);
+    CHECK(wr(bp("cgt_y/cpu.max"), "50000 100000") == 0);
+    CHECK(wr(bp("cgt_y/a/cpu.max"), "80000 100000") == 0);
+    pid_t p[2];
+    CHECK(loops_in(bp("cgt_y/a/cgroup.procs"), p, 1) == 0);
+    usleep(200000);
+    NEAR(share_of(bp("cgt_y/a/cpu.stat"), 2000), 500, 50);
+    /* the other way round: the child's own limit is the smaller one */
+    CHECK(wr(bp("cgt_y/a/cpu.max"), "10000 100000") == 0);
+    CHECK(loops_in(bp("cgt_y/b/cgroup.procs"), p + 1, 1) == 0);
+    usleep(200000);
+    long long a0 = stat_of(bp("cgt_y/a/cpu.stat"), "usage_usec"), t0 = now_us();
+    NEAR(share_of(bp("cgt_y/cpu.stat"), 2000), 500, 50);
+    long long a1 = stat_of(bp("cgt_y/a/cpu.stat"), "usage_usec"), t1 = now_us();
+    NEAR((int)((a1 - a0) * 1000 / (t1 - t0)), 100, 30);
+    end_all(p, 2);
+    CHECK(rmdir_retry(bp("cgt_y/a")) == 0 && rmdir_retry(bp("cgt_y/b")) == 0 && rmdir_retry(bp("cgt_y")) == 0);
+    return 0;
+}
+
+/* a stopped task can be killed, frozen and moved away, and it holds no lock of the kernel */
+static int t_cpu_max_stopped(void)
+{
+    CHECK(mkdir(bp("cgt_w"), 0755) == 0);
+    CHECK(wr(bp("cgt_w/cpu.max"), "1000 1000000") == 0);
+    CHECK(mkdir(bp("cgt_free"), 0755) == 0);
+    pid_t p;
+    for (int i = 0; i < 3; i++) {           /* SIGKILL ends it, on Linux in the next period */
+        CHECK(loops_in(bp("cgt_w/cgroup.procs"), &p, 1) == 0);
+        usleep(100000);
+        long long t0 = now_us();
+        end_all(&p, 1);
+        CHECK(now_us() - t0 < 2500000);
+    }
+    /* a process that is stopped while it works in a directory does not keep others out of it */
+    char d[] = "/tmp/cgtXXXXXX", f[64];
+    CHECK(mkdtemp(d) != NULL);
+    int go[2];
+    char z;
+    CHECK(pipe(go) == 0);
+    p = fork();
+    if (p == 0) {
+        (void)!read(go[0], &z, 1);
+        snprintf(f, sizeof f, "%s/a", d);
+        for (;;) { int fd = open(f, O_CREAT | O_RDWR, 0600); (void)!write(fd, d, 8); close(fd); unlink(f); }
+    }
+    CHECK(wrpid(bp("cgt_w/cgroup.procs"), p) == 0 && write(go[1], "x", 1) == 1);
+    usleep(100000);
+    snprintf(f, sizeof f, "%s/b", d);
+    long long worst = 0;
+    for (int i = 0; i < 300; i++) {
+        long long t0 = now_us();
+        int fd = open(f, O_CREAT | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        close(fd);
+        CHECK(unlink(f) == 0);
+        long long t = now_us() - t0;
+        if (t > worst) worst = t;
+        usleep(1000);
+    }
+    end_all(&p, 1);
+    CHECK(worst < 400000);
+    snprintf(f, sizeof f, "%s/a", d);
+    unlink(f);
+    CHECK(rmdir(d) == 0);
+    /* freeze and thaw while it is stopped, then out into a cgroup without a limit: it runs on at once */
+    CHECK(loops_in(bp("cgt_w/cgroup.procs"), &p, 1) == 0);
+    usleep(100000);
+    CHECK(wr(bp("cgt_w/cgroup.freeze"), "1") == 0);
+    int ok = 0;
+    char b[128];
+    for (int i = 0; i < 60 && !ok; i++) {
+        if (rd(bp("cgt_w/cgroup.events"), b, sizeof b) > 0 && strstr(b, "frozen 1")) ok = 1; else usleep(50000);
+    }
+    CHECK(ok && wr(bp("cgt_w/cgroup.freeze"), "0") == 0);
+    usleep(50000);
+    CHECK(wrpid(bp("cgt_free/cgroup.procs"), p) == 0);
+    CHECK(share_of(bp("cgt_free/cpu.stat"), 400) > 500);
+    end_all(&p, 1);
+    CHECK(rmdir_retry(bp("cgt_w")) == 0 && rmdir_retry(bp("cgt_free")) == 0);
+    return 0;
+}
+
+/* processes that come and go in a limited cgroup, and limited cgroups that come and go */
+static int t_cpu_max_churn(void)
+{
+    for (int i = 0; i < 30; i++) {
+        CHECK(mkdir(bp("cgt_v"), 0755) == 0);
+        CHECK(wr(bp("cgt_v/cpu.max"), "5000 20000") == 0);
+        pid_t c = fork();
+        if (c == 0) {
+            if (wrpid(bp("cgt_v/cgroup.procs"), getpid()) != 0) _exit(1);
+            for (int k = 0; k < 10; k++) {
+                pid_t g = fork();
+                if (g == 0) { burn_us(500); _exit(0); }
+                if (!wait_ok(g)) _exit(2);
+            }
+            _exit(0);
+        }
+        CHECK(wait_ok(c));
+        CHECK(rmdir_retry(bp("cgt_v")) == 0);
+    }
+    return 0;
+}
+
 struct tcase { const char *n; int (*f)(void); };
 static const struct tcase cpu_cases[] = {
-    { "cpu_stat", t_cpu_stat },
+    { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_quota", t_cpu_max_quota },
+    { "cpu_max_nested", t_cpu_max_nested }, { "cpu_max_stopped", t_cpu_max_stopped }, { "cpu_max_churn", t_cpu_max_churn },
 };
 
 static int run_cases(const struct tcase *cs, unsigned n)
@@ -1017,7 +1244,7 @@ int main(int argc, char **argv)
         { "cg_boot_controllers", t_cg_boot_controllers }, { "cg_child_ctrl_files", t_cg_child_ctrl_files },
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },
         { "cg_kill_tree", t_cg_kill_tree }, { "cg_freeze_delegate", t_cg_freeze_delegate }, { "cg_freeze_real", t_cg_freeze_real }, { "cg_freeze_join", t_cg_freeze_join },
-        { "cpu_stat", t_cpu_stat },
+        { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_churn", t_cpu_max_churn },
     };
     return run_cases(cs, sizeof cs / sizeof *cs);
 }
