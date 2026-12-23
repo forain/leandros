@@ -48,6 +48,7 @@ extern "C" fn ks_update_cached(key: u64, pos: u64, src: *const u8, len: usize) {
     if len != 0 { KSTORE.update_cached(key, pos, unsafe { core::slice::from_raw_parts(src, len) }) }
 }
 extern "C" fn ks_mark_dirty(key: u64, pg: u64, phys: usize) -> u32 { KSTORE.mark_dirty(key, pg, phys) as u32 }
+extern "C" fn ks_dirty_run(key: u64, pg: u64, n: usize, token: u32) -> usize { KSTORE.dirty_run(key, pg, n, token) }
 extern "C" fn ks_take_dirty(lo: u64, hi: u64, mapped: u32, max: usize, out: *mut KWbPage, cap: usize) -> usize {
     let mut n = 0usize;
     // SAFETY: `out` has room for `cap` entries and at most `cap` pages are handed over.
@@ -105,7 +106,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall, fatal: ks_fatal,
     wb_epoch: ks_wb_epoch, take_dirty_from: ks_take_dirty_from,
     shrink_seq: ks_shrink_seq, set_size_if: ks_set_size_if, note_grown_if: ks_note_grown_if,
-    users: ks_users,
+    users: ks_users, dirty_run: ks_dirty_run,
 };
 
 #[no_mangle]

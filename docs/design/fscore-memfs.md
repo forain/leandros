@@ -199,7 +199,7 @@ Changes (all in the shared cache, so f2fs on fscore benefits too):
 * `pagecache::read_copy` + `filemap::read_ex`: cached bytes are copied into an 8 KiB kernel bounce buffer under ONE cache-lock hold, then
   moved to the user with no lock held (a user copy may fault, so it cannot run under the lock). No pins on the cached read path.
 * `pagecache::write_copy`: a write to a cached page bounces the user bytes, then copies into the frame and marks it dirty under one lock
-  hold; a freshly filled page is dirtied by `dirty_at` instead of pin + `mark_dirty` + unpin. A new page no longer zeroes the span the
+  hold; a freshly filled page is dirtied by `dirty_run` instead of pin + `mark_dirty` + unpin. A new page no longer zeroes the span the
   copy overwrites.
 * `pagecache::lookup_run`: the read-only fault-around neighbours of a cached mmap fault are looked up in one cache-lock and one
   `PAGE_REFS` hold.

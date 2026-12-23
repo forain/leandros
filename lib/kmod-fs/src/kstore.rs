@@ -16,6 +16,7 @@ impl ModKStore {
     pub const fn new(ops: &'static KStoreOps) -> Self { ModKStore { ops } }
     /// The kernel's table has `shrink_seq`, `set_size_if` and `note_grown_if`.
     fn has_shrink(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, note_grown_if) + 8 }
+    fn has_dirty_run(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, dirty_run) + 8 }
     /// The kernel's table has `wb_epoch` and `take_dirty_from`.
     fn has_scan(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, take_dirty_from) + 8 }
     /// The file is mapped somewhere (true when the kernel cannot say).
@@ -83,6 +84,12 @@ impl PageStore for ModKStore {
         true
     }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) { (self.ops.update_cached)(key, pos, src.as_ptr(), src.len()) }
+    fn dirty_filled(&self, key: u64, pg: u64, token: u32) -> Option<bool> {
+        if self.has_dirty_run() { Some((self.ops.dirty_run)(key, pg, 1, token) == 1) } else { None }
+    }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize {
+        if self.has_dirty_run() { (self.ops.dirty_run)(key, pg, n, token) } else { 0 }
+    }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.mark_dirty)(key, pg, phys) != 0 }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut b = [WbPage::EMPTY; 8];

@@ -104,8 +104,9 @@ pub trait PageStore: Sync {
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
     /// Copy kernel bytes into a cached page and dirty it under the store's lock, no pin (None: unsupported).
     fn write_copy(&self, _key: u64, _pg: u64, _poff: usize, _src: &[u8]) -> Option<bool> { None }
-    /// Dirty the cached page whatever its frame (None: unsupported).
-    fn dirty_at(&self, _key: u64, _pg: u64) -> Option<bool> { None }
+    /// Dirty the cached page if fill `token` published it. False: it is another page meanwhile, or none (None: unsupported, the
+    /// caller copies its bytes once more into the page it pins).
+    fn dirty_filled(&self, _key: u64, _pg: u64, _token: u32) -> Option<bool> { None }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>);
     /// [`take_dirty`](Self::take_dirty) into a fixed buffer; returns the pages taken. 0 must mean "no dirty page
     /// there", never "no memory" (write-back would take it for done), so a real store allocates nothing here.
@@ -164,8 +165,8 @@ pub trait PageStore: Sync {
     fn critical(&self, _enter: bool) {}
     /// Dirty the `n` cached pages from `pg` on, whatever their frames (they were just filled). Returns how many, up to the
     /// first that is not cached. (Last in the trait: modules are built against its order.)
-    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
-        (0..n).take_while(|&i| self.dirty_at(key, pg + i as u64) == Some(true)).count()
+    fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize {
+        (0..n).take_while(|&i| self.dirty_filled(key, pg + i as u64, token) == Some(true)).count()
     }
 }
 
@@ -594,11 +595,12 @@ fn user_in(fm: &Fm, dst: *mut u8, src: *const u8, n: usize) -> usize {
 }
 
 /// Fill page `pg` for a write: the user bytes land in the frame BEFORE it is published, so a lock-free
-/// reader or a mapping never sees the zero/old content first. Ok(copied): the page is published (caller marks
-/// it dirty when copied > 0). A short copy into a page that was not read from the fs (Zero) aborts the fill:
+/// reader or a mapping never sees the zero/old content first. Ok((copied, token)): the page is published (caller marks
+/// it dirty when copied > 0: until then it can leave the cache and be read in anew without the user's bytes, even into the same
+/// frame, so the caller names the token of the fill). A short copy into a page that was not read from the fs (Zero) aborts the fill:
 /// publishing zeros would clobber valid disk data, so nothing is cached and Ok(0) comes back.
 fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src: *const u8, n: usize)
-    -> Result<usize, FillErr>
+    -> Result<(usize, u32), FillErr>
 {
     let st = fm.store;
     // A write cannot be served uncached: it uses the fault policy (only a real shortage refuses).
@@ -618,12 +620,12 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     let left = user_in(fm, unsafe { ptr.add(poff) }, src, n);
     if left != 0 && mode == Mode::Zero {
         st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
-        return Ok(0);
+        return Ok((0, token));
     }
     st.flush(ptr, PG);
     st.end_fill(key, token, pg, &[base], PG);
     st.critical(false);
-    Ok(n - left)
+    Ok((n - left, token))
 }
 
 /// New whole pages written as one run by a memory-backed file.
@@ -661,7 +663,7 @@ fn write_run(fm: &Fm, key: u64, pg: u64, src: *const u8, want: usize) -> usize {
         let mut frames = [0usize; WRITE_RUN];
         for (i, f) in frames[..whole].iter_mut().enumerate() { *f = base + i * PG; }
         st.end_fill(key, token, pg, &frames[..whole], whole * PG);
-        done = st.dirty_run(key, pg, whole);
+        done = st.dirty_run(key, pg, whole, token);
     }
     st.critical(false);
     done
@@ -723,10 +725,12 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let mut attempts = 0u32;
         let mut stalls = 0u32;
         let mut stall_end = 0u64;
-        let mut prefilled: Option<usize> = None;
         let copied = loop {
             attempts += 1;
-            if attempts > if mem { MEM_TRIES } else { 64 } { break Err(if mem { EAGAIN } else { EIO }); }
+            if attempts > if mem { MEM_TRIES } else { 10_000 } { break Err(if mem { EAGAIN } else { EIO }); }
+            // Someone drops the clean pages of the file all the time (drop_caches, fadvise): each new page can go before it is
+            // dirty. That is no error; the next one stays, or the one after a pause.
+            if !mem && attempts > 64 { if st.fatal() { break Err(EINTR); } st.wait(); }
             let mut one = [0usize; 1];
             match st.pin_run(key, pg, &mut one) {
                 Run::Busy if mem => { spin_a_moment(); continue; }
@@ -734,9 +738,9 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                 Run::Busy => { attempts -= 1; if st.fatal() { break Err(EINTR); } st.wait(); continue; }
                 Run::Miss => {
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
-                        Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached
-                        Ok(c) if c == n && st.dirty_at(key, pg) == Some(true) => break Ok(c),
-                        Ok(c) => { prefilled = Some(c); continue; }
+                        Ok((0, _)) => break Ok(0), // faulting source, nothing to dirty
+                        Ok((c, token)) if st.dirty_filled(key, pg, token) == Some(true) => break Ok(c),
+                        Ok(_) => continue, // it may have left the cache already: copy again, into whatever is there now
                         Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { if mem { spin_a_moment(); } else { st.wait(); } continue; }
                         Err(FillErr::NoRoom) => {
                             // A real shortage (the reserve). tmpfs holds a spin lock around this write, so it
@@ -767,10 +771,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                 Run::Hit(_) => {}
             }
             let frame = one[0];
-            let c = match prefilled.take() {
-                Some(c) => c, // the bytes are already in the frame
-                None => n - user_in(fm, unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
-            };
+            let c = n - user_in(fm, unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n);
             let ok = c == 0 || st.mark_dirty(key, pg, frame);
             st.unpin(&one);
             if !ok { continue; } // the page left the cache under us: redo it
