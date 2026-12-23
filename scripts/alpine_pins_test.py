@@ -743,6 +743,24 @@ class Follow(Base):
                      entry("zlib", "2.0", prov="so:libz.so.2=2.0"), entry("viewer", "1.1", "so:libLLVM.so.23.2"),
                      entry("mesa-leandros", "1.0", "so:libLLVM.so.23.1", repo="leandros")])
 
+    def test_own_packages_against_the_index(self):
+        """`own` sees a soname Alpine moved on from, also in one of our packages that no lock names, before any image build."""
+        def index(av):
+            self.alpine([entry("app", "1.0"), entry("libav", av, prov="so:libavutil.so.%s=%s" % (av, av)),
+                         entry("ffmpeg-leandros", "8.0", "so:libavutil.so.60 so:libheld.so.1 app>=1.0", repo="leandros")])
+        self.write("held", "so:libheld.so.1\n")
+        self.lock([("app", "1.0", "main")])
+        index("60")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pins.cmd_own(False), 0)
+        index("61")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pins.cmd_own(False), 1)
+        for a in self.ARCHS:
+            self.assertIn("own package behind: ffmpeg-leandros 8.0 needs so:libavutil.so.60, Alpine has so:libavutil.so.61 (libav 61); "
+                          "rebuild it in forain/leandros-apk (%s)" % a, out.getvalue())
+        self.assertNotIn("libheld", out.getvalue())
+
     def test_own_package_behind_a_soname_bump(self):
         """The provider of the old soname stays, with what it needs itself, and so does the Alpine package that moved on."""
         self.llvm()
