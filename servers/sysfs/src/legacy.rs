@@ -12,6 +12,13 @@ use vfs_server::{block, sysclass};
 
 const BUF: usize = 16384;
 
+/// Registration number of the disk or partition below `/sys/class/block` that `rel` names or belongs to; 0: none.
+pub fn block_token(rel: &str) -> u64 {
+    let mut p = String::from("/sys/class/block/");
+    p.push_str(rel);
+    block::sysfs_node_id(p.as_bytes()).map_or(0, |(_, g)| g as u64)
+}
+
 /// Directory provider for the VFS-synthesised directory at `path`. `skip` are names the static tree
 /// already carries (the legacy listing repeats them).
 pub struct Legacy { pub path: String, pub skip: &'static [&'static str] }
@@ -61,7 +68,7 @@ pub fn node(path: &str) -> Option<Spec> {
 }
 
 /// The `idx`-th raw entry name of directory `path`.
-fn raw_entry(path: &[u8], idx: usize) -> Option<Vec<u8>> {
+pub fn raw_entry(path: &[u8], idx: usize) -> Option<Vec<u8>> {
     let mut name = [0u8; sysclass::NAME_LEN];
     if sysclass::is_tables_dir(path) {
         let (n, _) = sysclass::dirent(sysclass::SC_TABLES, sysclass::LVL_SC_CLASS, idx, &mut name)?;

@@ -1,0 +1,17 @@
+[package]
+name = "kmod-ext4"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+kmod-rt    = { path = "../../lib/kmod-rt" }
+kmod-fs    = { path = "../../lib/kmod-fs" }
+kmod-kapi  = { path = "../../lib/kmod-kapi" }
+fscore     = { path = "../../servers/fscore", default-features = false }
+ext4-server = { path = "../../servers/ext4", default-features = false, features = ["module"] }
+spin       = { workspace = true }

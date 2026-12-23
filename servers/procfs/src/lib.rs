@@ -329,7 +329,7 @@ fn build_sys(fs: &Synth) {
     }
 }
 
-struct Mnt { #[allow(dead_code)] port: u32 }
+struct Mnt { #[allow(dead_code)] port: u32, fs: Arc<Synth> }
 static MOUNT: Mutex<Option<Mnt>> = Mutex::new(None);
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
@@ -372,7 +372,9 @@ fn build(fs: &Synth) {
     }
     for n in NAMES {
         let spec = if *n == b"mounts" {
-            Spec::pages(Arc::new(|o: &mut Text, cx: &fscore::types::Cx, _tok: u64| { vfs_server::proc_mounts_show(cx.pid, o); Ok(()) }))
+            // The opener's mount namespace, as `/proc/self/mounts` (Linux makes this name a link to it).
+            Spec::pages(Arc::new(|o: &mut Text, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_mnt_show(false, tok, o); Ok(()) }))
+                .gated(Arc::new(|a, cx: &fscore::types::Cx| Ok(match a { fscore::types::Access::Open(_) => vfs_server::proc_mnt_token(cx.pid), _ => 0 })))
         } else if *n == b"cmdline" {
             let name: &'static [u8] = n;
             let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_show_cx(name, cx.pid, o); });
@@ -403,6 +405,14 @@ fn memo_key() -> Option<u64> {
     Some(g << 24 | c)
 }
 
+/// A mount, unmount, move, remount or change of propagation in mount namespace `ns` succeeded: `poll` on an open `mounts` or
+/// `mountinfo` file that shows this namespace reports `POLLPRI | POLLERR` once. Process context, no VFS lock held.
+pub fn mounts_changed(ns: sched::ns::NsId) {
+    sched::ns::mnt_event(ns);
+    let fs = MOUNT.lock().as_ref().map(|m| m.fs.clone());
+    if let Some(fs) = fs { fs.notify_pages(); }
+}
+
 /// Mount the partial /proc. Idempotent; 0 or -errno.
 pub fn mount() -> isize {
     let mut g = MOUNT.lock();
@@ -410,6 +420,8 @@ pub fn mount() -> isize {
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
     fs.set_caller_pid(caller_pid_cx);
+    fs.set_page_events(vfs_server::proc_mnt_version); // mounts and mountinfo report changes of their mount table (`mounts_changed`)
+    fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
     // Claimed pid directories are remembered as current while nothing they derive from moves: the task table (names, start
     // times, zombies), credentials and ownership (`CRED_GEN`), and the caller (names are resolved in its pid namespace).
@@ -417,7 +429,7 @@ pub fn mount() -> isize {
     fs.set_memo_key(memo_key);
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
-    let mut sv = fscore::serve::Serve::new(fs, "/proc");
+    let mut sv = fscore::serve::Serve::new(fs.clone(), "/proc");
     // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
     // after fork or when passed to another one.
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -428,8 +440,9 @@ pub fn mount() -> isize {
     sv.set_direct_open(true);
     sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
+    fscore::serve::set_poll_port(p);
     port::register_kernel_handler(p, dispatch);
     if !vfs_server::register_partial_mount("/proc", p, "proc", claim) { return -22; }
-    *g = Some(Mnt { port: p });
+    *g = Some(Mnt { port: p, fs });
     0
 }

@@ -179,6 +179,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4-core"
+version = "0.1.0"
+dependencies = [
+ "fscrc",
+]
+
+[[package]]
+name = "ext4-server"
+version = "0.1.0"
+dependencies = [
+ "drivers",
+ "ext4-core",
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "mm",
+ "sched",
+ "spin",
+ "xattr",
+]
+
+[[package]]
 name = "f2fs-server"
 version = "0.1.0"
 dependencies = [
@@ -207,6 +229,7 @@ dependencies = [
  "kmod-fs",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
 ]
 
@@ -288,6 +311,7 @@ dependencies = [
  "drm-server",
  "elf",
  "evdev-server",
+ "ext4-server",
  "f2fs-server",
  "fat-server",
  "fscore",
@@ -435,6 +459,18 @@ dependencies = [
  "kmod-kapi",
  "kmod-rt",
  "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-ext4"
+version = "0.1.0"
+dependencies = [
+ "ext4-server",
+ "fscore",
+ "kmod-fs",
+ "kmod-kapi",
+ "kmod-rt",
  "spin",
 ]
 

@@ -195,7 +195,7 @@ pub fn fs_release(handle: u64) -> bool {
 #[no_mangle]
 pub extern "C" fn kapi_blk_raw_read(dev: u64, off: u64, buf: *mut u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 { return -22; }
-    if dev as usize >= drivers::blkdev::device_count() { return -6; }
+    if drivers::blkdev::describe(dev as usize).is_none() { return -6; }
     let b = unsafe { core::slice::from_raw_parts_mut(buf, len) };
     if drivers::blkdev::raw_read(dev as usize, off, b) { 0 } else { -5 }
 }

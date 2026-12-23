@@ -274,6 +274,8 @@ struct UsbDisk {
     sector_size: u32,
     sectors: u64,
     read_only: bool,
+    /// INQUIRY RMB (`BlockDevice::removable`).
+    removable: bool,
     /// One "write refused" log line per disk, not one per block.
     warned_ro: AtomicBool,
     /// WRITE commands may carry FUA (MODE SENSE DPOFUA, not refused since).
@@ -327,6 +329,10 @@ struct UsbDisk {
     bus: u8,
     /// xHCI slot id (unique per device, also behind hubs).
     slot: u8,
+    /// `BlockDevice::sys_parent`: the interface's directory below /sys/devices (`sysfs_server::devtree`).
+    sys_parent: alloc::string::String,
+    vendor: alloc::string::String,
+    model: alloc::string::String,
 }
 
 /// `usb-storage.fua=0` on the kernel command line disables FUA on every stick (write +
@@ -792,6 +798,8 @@ impl UsbDisk {
 }
 
 impl BlockDevice for UsbDisk {
+    fn sys_parent(&self) -> &str { &self.sys_parent }
+    fn product(&self) -> (&str, &str) { (&self.vendor, &self.model) }
     fn sector_size(&self) -> u32 { self.sector_size }
     fn capacity_sectors(&self) -> u64 { self.sectors }
 
@@ -884,7 +892,7 @@ impl BlockDevice for UsbDisk {
         r
     }
 
-    fn removable(&self) -> bool { true }
+    fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
 }
 
@@ -1141,12 +1149,15 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
         log_dec(ss as u64);
         serial_debug(if ro { "-byte sectors, write-protected" } else { "-byte sectors" });
         serial_debug(if fua_ok { ", FUA\n" } else { "\n" });
+        let removable = disk.removable();
         let index = DISKS.lock().len();
+        let (sys_parent, vendor, model) = usb::disk_place(loc.0, loc.1, iface).unwrap_or_default();
         let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
             disk: KMutex::new(disk),
             sector_size: ss,
             sectors,
             read_only: ro,
+            removable,
             warned_ro: AtomicBool::new(false),
             fua_ok: AtomicBool::new(fua_ok),
             index,
@@ -1176,6 +1187,9 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
             blk_idx: AtomicUsize::new(usize::MAX),
             bus: loc.0,
             slot: loc.1,
+            sys_parent,
+            vendor,
+            model,
         }));
         DISKS.lock().push(dev);
         match blkdev::register(dev) {

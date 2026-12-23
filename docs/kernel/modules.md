@@ -165,7 +165,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 - **Unload only with an `exit`.** A module without one (see "Unloading modules") cannot be removed; a module that registered a thread, IRQ or device cannot be torn down safely. A failed `init` is the only path that releases a slot. For example, with a radio present the iwlwifi radio thread pins the module, so unloading it would only ever be clean with no device.
 - **Crash-time and boot-critical paths stay in the kernel.** Panic output, the persistent kernel log, kexec's device quiesce, and the console cannot depend on a loadable driver. Where such a hook is needed from a module (shutdown, suspend, kexec quiesce), it is registered through the kapi power-management table and ordered by phase.
 - **Per-driver reductions**, to keep the first versions simple:
-  - `usb-storage` is a *lean* variant: no `IoWindow` (atomic-context I/O), no `usbms.*` latency knobs, no hungtask `inflight`/lock-owner reporting, no iostat counters, no background poll for not-yet-ready LUNs (it waits 3 s for ready, then declines the interface). USB root on `=m` is untested.
+  - `usb-storage` is a *lean* variant: no `IoWindow` (atomic-context I/O), no `usbms.*` latency knobs, no hungtask `inflight`/lock-owner reporting, no iostat counters, no background poll for not-yet-ready LUNs (it waits 3 s for ready, then declines the interface). USB root on `=m` is untested. No shipped configuration uses it (every defconfig has `USB_STORAGE=y` and `MODULES` off). It gives the kernel the handle of its interface (`KBlkDesc::usb_handle`), so its disks have the same place in `/sys/devices` as those of the built-in driver.
   - `usb-hid` binds only boot-protocol keyboards and mice, names devices generically (not by product string), and the `=y` HID class path in xhci enumeration is unchanged.
   - `bt` supports the USB transport only; detach is passive (the pump sees `Gone` on its next poll and marks `/dev/hci0` dead); a probe on a device without a complete HCI interface returns `-19` and the kernel keeps the interface.
   - `virtio-net` as a module reports `rx_irq_count` as 0 in `/proc/net` (the counter reads the stub).
@@ -191,6 +191,10 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 ## FAT as fat.kmod
 
 `FAT_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_FAT_FS=m` builds `modules/fat` from the same `servers/fat` crate as the built-in server, with its `kenv.rs` seam over `kapi_blk_raw_read`, `kapi_blk_info` and `kapi_free_bytes` (the module is read-only, so it uses no write call; `fat.rw=1` applies to the built-in server only). One module registers both `vfat` and `exfat` (aliases `fs vfat` and `fs exfat`), so `mount -t vfat` and `mount -t exfat` autoload it; `rmmod fat` is EBUSY while a volume is mounted. Both types are `RDONLY_ONLY`: a read-write mount request answers `EROFS` and the system `mount` reports a read-only device. Test: `runtests --suite fatmod` (private `=m` build, as `fsmod`); `scripts/kmod/kmodpost.py` allows the `fat-server` and `fat-core` crates as module dependencies.
+
+## ext4 as ext4.kmod
+
+`EXT4_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_EXT4_FS=m` builds `modules/ext4` (slots 524-531) from the same `servers/ext4` crate as the built-in server, with the same small `kenv.rs` seam as FAT. One module registers `ext4`, `ext3` and `ext2` (aliases `fs ext4`, `fs ext3`, `fs ext2`), all `RDONLY_ONLY` (`ext4.rw=1` needs the built-in server); `rmmod ext4` is EBUSY while a volume is mounted. Test: `runtests --suite ext4mod`.
 
 ## Unloading modules
 

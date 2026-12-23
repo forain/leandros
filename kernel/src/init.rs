@@ -261,7 +261,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         serial_print_str("\n");
     }
     static DISK_OPS: vfs_server::block::DiskOps = vfs_server::block::DiskOps {
-        disk_count: || drivers::blkdev::device_count(),
+        disk_slots: || drivers::blkdev::device_count(),
+        disk_at: |slot| drivers::blkdev::id_at(slot),
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
@@ -283,8 +284,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             gone: d.gone,
             special: d.special,
             ident: nvme_ident(&d),
+            sys_parent: d.sys_parent,
+            product: d.product,
         }),
-        removed_gen: || drivers::blkdev::removed_generation(),
+        registry_gen: || drivers::blkdev::registry_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
         busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
@@ -341,7 +344,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
-        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name,
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
     }).collect());
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers

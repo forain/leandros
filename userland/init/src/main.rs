@@ -135,6 +135,9 @@ unsafe fn reap_vt_login(pid: i32) -> bool {
 //
 // Protocol: one line, "poweroff", "reboot" or "halt"; one line back, "ok" (the
 // shutdown begins once the connection is closed) or "denied"/"invalid".
+// A fourth request, "session <pid>", changes nothing: "ok" when that process
+// belongs to the active local session, else "denied". The polkit service
+// (ports/sysbus) asks it for the actions Linux allows with `allow_active`.
 
 const INITCTL_PATH: &[u8] = b"/run/user/initctl\0";
 
@@ -219,6 +222,14 @@ unsafe fn initctl_poll(ctl: i32, dm_pid: i32, login_pid: i32) -> Option<PowerAct
     }
     let line = &buf[..n];
     let line = match line.iter().position(|&b| b == b'\n') { Some(i) => &line[..i], None => line };
+    if let Some(pid) = line.strip_prefix(b"session ") {
+        let yes = !pid.is_empty() && pid.iter().all(|b| b.is_ascii_digit())
+            && parse_u32(pid).map_or(false, |p| in_active_session(p, dm_pid, login_pid));
+        let answer: &[u8] = if yes { b"ok\n" } else { b"denied\n" };
+        write(c, answer.as_ptr(), answer.len());
+        close(c);
+        return None;
+    }
     let action = match line {
         b"poweroff" => Some(PowerAction::PowerOff),
         b"reboot" => Some(PowerAction::Reboot),
@@ -292,6 +303,82 @@ unsafe fn in_local_session(pid: u32, dm_pid: i32, login_pid: i32) -> bool {
         if sid > 1 && is_login(sid) { return true; }
         p = ppid;
         depth += 1;
+    }
+    false
+}
+
+/// The VT the graphical login runs on (`XDG_VTNR` in ports/greetd/data/profile).
+const DM_VT: u32 = 1;
+
+/// The VT on the screen, or `None` when there are no VTs.
+unsafe fn foreground_vt() -> Option<u32> {
+    const VT_GETSTATE: usize = 0x5603;
+    const O_NOCTTY: i32 = 0o400;
+    let fd = open(b"/dev/tty0\0".as_ptr(), O_NOCTTY | O_CLOEXEC as i32, 0);
+    if fd < 0 { return None; }
+    // struct vt_stat { unsigned short v_active, v_signal, v_state; }
+    let mut st = [0u16; 3];
+    let r = syscall3(nr::IOCTL, fd as usize, VT_GETSTATE, st.as_mut_ptr() as usize);
+    close(fd);
+    if r == 0 { Some(st[0] as u32) } else { None }
+}
+
+/// True when `pid` belongs to a local session (`in_local_session`) that is active, which for logind means: its VT is on the
+/// screen. The serial console has no VT and is always active.
+///
+/// The desktop starts programs detached: their parent is init and their session is their own, so nothing links them to their
+/// login. polkit has the same case with the services of `systemd --user` and takes the user's graphical session then; so does
+/// this, when the topmost ancestor belongs to the user (what came through sshd or another service has root's there).
+unsafe fn in_active_session(pid: u32, dm_pid: i32, login_pid: i32) -> bool {
+    let shown = |vt: u32| foreground_vt().map_or(true, |v| v == vt);
+    let dm = |p: u32| dm_pid > 0 && p == dm_pid as u32;
+    let Some(uid) = proc_uid(pid) else { return false };
+    let mut p = pid;
+    for _ in 0..64 {
+        let Some((_state, ppid, _pgid, sid)) = proc_stat(p) else { return false };
+        for q in [p, sid] {
+            if dm(q) { return shown(DM_VT); }
+            if login_pid > 0 && q == login_pid as u32 { return true; }
+            let vts = &*core::ptr::addr_of!(VT_LOGIN_PID);
+            if let Some(i) = vts.iter().position(|&v| v > 0 && v as u32 == q) {
+                return shown(VT_LOGIN_FIRST as u32 + i as u32);
+            }
+        }
+        if ppid <= 1 { break; }
+        p = ppid;
+    }
+    if dm_pid <= 0 || proc_uid(p) != Some(uid) || proc_stat(p).map_or(true, |s| s.1 != 1) || !shown(DM_VT) { return false; }
+    // Is the user logged in graphically: is one of the display manager's descendants theirs?
+    let fd = open(b"/proc\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return false; }
+    #[repr(align(8))]
+    struct Buf([u8; 2048]);
+    let mut buf = Buf([0; 2048]);
+    let mut found = false;
+    while !found {
+        let n = syscall3(nr::GETDENTS64, fd as usize, buf.0.as_mut_ptr() as usize, buf.0.len()) as isize;
+        if n <= 0 { break; }
+        let mut rest = &buf.0[..n as usize];
+        // struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[]; }
+        while rest.len() > 19 && !found {
+            let len = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
+            if len <= 19 || len > rest.len() { break; }
+            let name = &rest[19..len];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            rest = &rest[len..];
+            found = parse_u32(name).map_or(false, |q| proc_uid(q) == Some(uid) && descends(q, &dm));
+        }
+    }
+    close(fd);
+    found
+}
+
+/// One of `pid` and its ancestors is `of`.
+unsafe fn descends(pid: u32, of: &dyn Fn(u32) -> bool) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        if of(p) { return true; }
+        match proc_stat(p) { Some((_, up, _, _)) if up > 1 => p = up, _ => return false }
     }
     false
 }
@@ -1641,6 +1728,19 @@ unsafe fn proc_tgid(pid: u32) -> Option<u32> {
     let v: &[u8] = &line[5..];
     let start = v.iter().position(|&b| b != b'\t' && b != b' ')?;
     parse_u32(&v[start..])
+}
+
+/// The real uid from `/proc/<pid>/status` (`Uid:`).
+unsafe fn proc_uid(pid: u32) -> Option<u32> {
+    let mut path = [0u8; 32];
+    let mut p = 0;
+    for &b in b"/proc/" { path[p] = b; p += 1; }
+    p += fmt_u32(&mut path[p..], pid);
+    for &b in b"/status\0" { path[p] = b; p += 1; }
+    let mut buf = [0u8; 512];
+    let n = read_file(&path[..p], &mut buf);
+    let line = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(b"Uid:"))?;
+    parse_u32(line[4..].split(|b| b.is_ascii_whitespace()).find(|f| !f.is_empty())?)
 }
 
 /// `/proc/nvrm_state` (absent | probing | ready | failed) equals `want`.

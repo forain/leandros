@@ -65,6 +65,7 @@ than fixes, an unbounded output queue in cosmic-session's launch-pad.
 
 **Power-off** requests arrive as one line (`poweroff|reboot|halt`) on `/run/user/initctl` and are
 authorised from `SO_PEERCRED` ([../desktop/session.md](../desktop/session.md#shut-down-and-restart)).
+`session <pid>` on the same socket asks whether a process belongs to the active local session (`ok` or `denied`).
 
 ### sshd
 

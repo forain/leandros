@@ -1,0 +1,5 @@
+# LeandrOS: replaces eudev's file of the same name.
+# Look at a partition again after a program wrote to it. Not for whole disks: udevd would read their partition table again each
+# time, also while an installer is still writing it.
+ACTION!="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", OPTIONS+="watch"
+ACTION!="remove", SUBSYSTEM=="block", KERNEL=="loop*", ENV{ID_BLOCK_SUBSYSTEM}="loop"

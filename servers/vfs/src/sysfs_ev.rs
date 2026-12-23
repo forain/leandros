@@ -30,8 +30,12 @@ pub fn emit(areas: u32) {
     DIRTY.fetch_or(areas, Ordering::AcqRel);
 }
 
-/// The pending areas, cleared.
-pub fn take() -> u32 { DIRTY.swap(0, Ordering::AcqRel) }
+/// The pending areas, cleared. A disk the block registry has not mirrored yet counts: whoever got its
+/// uevent looks here first.
+pub fn take() -> u32 {
+    if crate::block::stale() { crate::block::settle(); }
+    DIRTY.swap(0, Ordering::AcqRel)
+}
 
 /// `/sys/kernel/uevent_seqnum`.
 pub fn seq() -> u64 { SEQ.load(Ordering::Relaxed) }
