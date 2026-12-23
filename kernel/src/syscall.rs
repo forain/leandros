@@ -11561,9 +11561,11 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
 /// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
 /// registered for the generic (VFS path) layer adapter.
 static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, u32, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     let mut st: Vec<&[u8]> = Vec::new();
     for c in p.split(|&b| b == b'/') {
@@ -11578,6 +11580,7 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
 /// goes through the generic `VfsFs` adapter over the VFS path operations. Err = errno.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
     let mut abs: Vec<u8> = Vec::new();
     if !path.starts_with('/') {
@@ -11677,8 +11680,13 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
     }
 }
 
+/// CONFIG_OVERLAY_FS=n: no such file system, also when a module of that name registers (it was built for another kernel).
+#[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+pub(crate) fn mount_overlay(_c: &MountCall<'_>) -> isize { -19 }
+
 /// mount -t overlay. With `upperdir`/`workdir` the overlay is writable (copy-up, whiteouts, dirops); layers may be on
 /// any mounted file system. Without an upper layer, or with `ro`, it is read-only.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let Ok(ds) = core::str::from_utf8(&data) else { return -22 };
