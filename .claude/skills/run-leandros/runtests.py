@@ -505,7 +505,8 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --rfnid", 0.03)]),
     # The shares of these are estimates (boots and fixed waits of the cases) until the parts have been run.
     ("host:stoplocktest.py", [
-        ("host:stoplocktest.py --only gpu,all,cross,resetlog,fiq", 0.15),
+        ("host:stoplocktest.py --only gpu,all,cross,resetlog", 0.12),
+        ("host:stoplocktest.py --only fiq", 0.05),  # by itself: a skip of its own where there is no GICv3
         ("host:stoplocktest.py --only panic", 0.2),
         ("host:stoplocktest.py --only fault", 0.22),
         ("host:stoplocktest.py --only nested", 0.21),
@@ -1626,11 +1627,12 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
-# Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL. On any other
+# Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3. On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py"}
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
+HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
 # virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
@@ -1909,7 +1911,7 @@ def host_run(c, timeout, arch=None, scale=1.0):
         if note and os.path.exists(note):
             return {"rc": r.returncode or 1, "status": "ok", "secs": round(time.time() - t0, 1), "output": out +
                     f"\nFAIL {script}: it starts its own VM, but runtests did not know and has its shared VM up. Put SELF_BOOTS = True into the script.\n"}
-        st = "skip" if SKIP_ALLOWED and script in HOST_NEEDS_GL and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
+        st = "skip" if SKIP_ALLOWED and (script in HOST_NEEDS_GL or c in HOST_NEEDS_GICV3) and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
         if r.returncode == 0 and re.search(r"^pod\w*: SKIP no alpine image", out, re.M):

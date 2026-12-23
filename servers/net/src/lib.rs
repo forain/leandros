@@ -5668,9 +5668,9 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             if ip6::needs_scope(ip) {
                 if let Err(e) = ip6::scope_sid(sock_netns(pid, slot), parsed.scope) { return err_reply(e); }
             }
-            // A fresh network namespace has only a DOWN loopback: no address
-            // can be bound but the wildcard.
-            if !ip.is_unspecified() && sock_netns(pid, slot) != 0 && vif::lo_up_sid(sock_netns(pid, slot)).is_none() { return err_reply(-99); }
+            // The loopback of a fresh network namespace is DOWN and has no
+            // address yet. Those of its other interfaces are looked up below.
+            if is_loopback_addr(ip) && sock_netns(pid, slot) != 0 && vif::lo_up_sid(sock_netns(pid, slot)).is_none() { return err_reply(-99); }
 
             // An address no interface owns is EADDRNOTAVAIL on Linux. INADDR_ANY
             // and 127.0.0.0/8 always bind; anything else must be an address the

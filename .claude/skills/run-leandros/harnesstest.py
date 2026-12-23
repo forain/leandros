@@ -182,6 +182,9 @@ check("own_vm_declared", all(runtests.self_boots("host:" + s) for s in ("deadtim
 check("importing_the_driver_alone_is_no_own_vm", not runtests.self_boots("host:evclocktest.py") and not runtests.self_boots("/bin/sh"))
 _tests = {c.split()[0][len("host:"):] for v in runtests.SUITES.values() for c in v if c.startswith("host:")}
 check("no_marker_left_in_a_comment", not [s for s in _tests - {"harnesstest.py"} if re.search(r"^ *#.*SELF_BOOTS|SELF_BOOTS:", open(os.path.join(HERE, s), encoding="utf-8").read(), re.M)])
+# A script that runs runtests.py starts a VM through it, which the search for a VM start does not see.
+_runs = [s for s in _tests if re.search(r"""sys\.executable, [^\n]*["']runtests\.py["']""", open(os.path.join(HERE, s), encoding="utf-8").read())]
+check("a_test_that_runs_runtests_has_its_own_vm", "s3guesttest.py" in _runs and not [s for s in _runs if not runtests.self_boots("host:" + s)])
 _d = tempfile.mkdtemp()
 _note = os.path.join(_d, "note")
 _run = lambda env: subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "start", "x86_64"], capture_output=True, text=True, errors="replace",

@@ -18633,7 +18633,7 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32, alarm: bool) -> Mes
     val_reply(r as u64)
 }
 
-/// The timerfd behind `fd`: EBADF, EINVAL for another kind of file.
+/// The timerfd behind `fd` of process `pid`: EBADF, EINVAL for another kind of file.
 fn timerfd_slot(pid: u32, fd: usize) -> Result<SlotId, i32> {
     let mut tbls = TblSlot::new();
     let tbl = find_tbl(pid, &mut tbls).ok_or(-9)?;
@@ -18641,9 +18641,10 @@ fn timerfd_slot(pid: u32, fd: usize) -> Result<SlotId, i32> {
     match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => Ok(slot), _ => Err(-22) }
 }
 
-/// The errno timerfd_settime on `fd` fails with whatever the new setting is, or 0. The caller is the current task.
+/// The errno timerfd_settime on `fd` fails with whatever the new setting is, or 0. The caller is the current task, `pid`
+/// any thread of it: this is called directly, not through [`handle`], which goes from the thread to its process.
 pub fn timerfd_may_set(pid: u32, fd: usize) -> i32 {
-    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return e };
+    let slot = match timerfd_slot(sched::tgid_of(pid), fd) { Ok(s) => s, Err(e) => return e };
     let alarm = TIMERFDS.lock().get(slot).map(|e| e.alarm);
     match alarm {
         None => -9,
@@ -19368,6 +19369,9 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
     };
     (r.0, r.1, r.2, dev_key)
 }
+
+const _: () = assert!(NOT_BY_PATH != sched::LINK_REDIRECT_ERR && NOT_BY_PATH != VFS_ELINKRACE && NOT_BY_PATH != mnt::moves::VFS_EMOVED
+    && NOT_BY_PATH != mnt::moves::VFS_EMOVED_FAR, "the path loop of `handle` acts on these answers itself");
 
 /// `VFS_TRUNCATE`: a file on a mount with a server is changed by its name, every other one is for the caller to open.
 fn handle_truncate(msg: &Message) -> Message {

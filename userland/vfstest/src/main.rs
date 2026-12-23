@@ -1968,6 +1968,13 @@ unsafe fn kobj_settles(k: usize, want: i64) -> bool {
         if kobj_read().map_or(false, |c| c[k] == want) { return true; }
         sched_yield();
     }
+    // Wrong. For whoever looks for the cause: by how much, and whether it is late or lost.
+    let show = |s: &[u8]| { write(1, s.as_ptr(), s.len()); print_num(kobj_read().map_or(0, |c| c[k].max(0)) as u64); };
+    write(1, b"INFO: kobjcount expected ".as_ptr(), 25);
+    print_num(want.max(0) as u64);
+    show(b"INFO: kobjcount is ");
+    usleep(2_000_000);
+    show(b"INFO: kobjcount 2 s later ");
     false
 }
 

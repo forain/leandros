@@ -799,7 +799,10 @@ pub fn umount_begin(port: u32) {
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
-    let port = vfs_server::top_mount_at(target)?.port;
+    let e = vfs_server::top_mount_at(target)?;
+    // `umount_overlay` gives back the layers too. This function is asked first, by the types registered before it.
+    if e.fstype == "overlay" { return None; }
+    let port = e.port;
     if !MOUNTS.lock().iter().any(|m| m.port == port) { return None; } // another type's
     umount_serve_port(target, port, flags)
 }

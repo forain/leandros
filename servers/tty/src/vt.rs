@@ -1600,9 +1600,11 @@ fn wait_active(n: usize) -> isize {
         // wake this tag. The deadline is only the backstop that keeps the
         // handshake watchdog (`poll_deferred`) running on an otherwise idle
         // system; it used to be 20 ms on a broadcast mask, so every poll wake
-        // in the system woke this waiter too.
-        sched::block_on_poll_prepare_masked(sched::monotonic_ns() + 100_000_000,
-                                            sched::POLL_TAG_VT_SWITCH);
+        // in the system woke this waiter too. Foreign: every wake of the tag
+        // goes by its bit, so a keyed one (a pipe or socket whose key happens
+        // to have the same bit) is never for this waiter.
+        sched::block_on_poll_prepare_tag(sched::monotonic_ns() + 100_000_000,
+                                         &sched::PollTag::foreign(sched::POLL_TAG_VT_SWITCH));
         if active_idx() == want {
             sched::block_on_poll_cancel();
             return 0;

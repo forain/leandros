@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """cadtest.py [aarch64|x86_64]: Ctrl-Alt-Del on a text console.
 
-SELF_BOOTS. On VT 2 the keys (QMP) make init restart the machine in order; after `echo 1 > /proc/sys/kernel/ctrl-alt-del`
+On VT 2 the keys (QMP) make init restart the machine in order; after `echo 1 > /proc/sys/kernel/ctrl-alt-del`
 the kernel restarts it without init. Without Ctrl and Alt the key does nothing. Boots image clones. Exit 0 iff all passed.
 """
 import os

@@ -87,7 +87,7 @@ pin on the type.
 ## Mounting
 
 `kapi_fs_register` adds an `fstype::FsTypeDef` whose `mount` is `syscall::mount_module`: it resolves the
-device (when the type has `REQUIRES_DEV` or the source is `/dev/...`) like the built-in block file
+device (when the type has `REQUIRES_DEV`; for any other type the source is only a name, as in Linux) like the built-in block file
 systems, splits the option string into `FsContext.params`, calls `get_tree` and hands the result to
 `fstype::serve_mount`. Umount is `fstype::umount_serve`.
 
