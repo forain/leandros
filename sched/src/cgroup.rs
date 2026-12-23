@@ -263,6 +263,14 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
 /// Its accumulated CPU time moves to the parent.
 pub fn remove(cg: CgId) -> isize {
     if cg == 0 { return E_INVAL; }
+    // Until the node is free again a kill waits: nobody else would finish the removal.
+    crate::ksync::must_finish_begin();
+    let r = remove_node(cg);
+    crate::ksync::must_finish_end();
+    r
+}
+
+fn remove_node(cg: CgId) -> isize {
     let mut t = TREE.lock();
     init_tree(&mut t);
     if !alive(cg) { return E_NODEV; }

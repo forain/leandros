@@ -172,6 +172,52 @@ fn removed() -> Result<(), String> {
     want(left == 0, || format!("{left} bytes charged after the last user ended"))
 }
 
+/// A process ends, by itself or by SIGKILL, while one of its threads removes a cgroup that still has pages: the cgroup is there
+/// or it is gone, and a parent whose children are gone can be removed.
+fn removal_cut() -> Result<(), String> {
+    let p = Cg::new(ROOT, "oomt7")?;
+    put(&p.f("cgroup.subtree_control"), "+memory")?;
+    let d = p.f("sub");
+    let mut cut = 0;
+    for i in 0..150u64 {
+        fs::create_dir(&d).map_err(|e| format!("round {i}: mkdir {d}: {e}"))?;
+        // The pages stay charged: they belong to this process too.
+        let mem = unsafe { mmap(std::ptr::null_mut(), MIB, 3, 0x21, -1, 0) };
+        if mem as isize == -1 { return Err(format!("mmap: errno {}", errno())); }
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            if put(&format!("{d}/cgroup.procs"), "0").is_err() { unsafe { _exit(1) } }
+            for o in (0..MIB).step_by(4096) { unsafe { mem.add(o).write_volatile(1); } }
+            unsafe { _exit(0) }
+        }
+        let st = reap(pid);
+        want(st == 0, || format!("round {i}: status {st:#x}"))?;
+        want(num(&format!("{d}/memory.current")) > 0, || format!("round {i}: nothing is charged after the process ended"))?;
+        let by_kill = i % 2 == 1;
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            let dir = d.clone();
+            let going = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let g = going.clone();
+            std::thread::spawn(move || {
+                g.store(true, std::sync::atomic::Ordering::Release);
+                let _ = fs::remove_dir(&dir);
+            });
+            while !going.load(std::sync::atomic::Ordering::Acquire) { std::hint::spin_loop(); }
+            let t = std::time::Instant::now();
+            while t.elapsed() < std::time::Duration::from_micros(i * 40) { std::hint::spin_loop(); }
+            unsafe { if by_kill { crate::kill(std::process::id() as i32, 9); } _exit(0) }
+        }
+        let st = reap(pid);
+        want(if by_kill { signaled(st) == Some(9) } else { st == 0 }, || format!("round {i}: status {st:#x} of the process that ends"))?;
+        if fs::metadata(&d).is_ok() { cut += 1; fs::remove_dir(&d).map_err(|e| format!("round {i}: rmdir {d}: {e}"))?; }
+        unsafe { munmap(mem, MIB); }
+    }
+    println!("memcg_removal_cut: the end came before the removal in {cut} of 150 rounds");
+    // A child that is neither there nor gone would keep its parent.
+    fs::remove_dir(&p.0).map_err(|e| format!("rmdir of the parent: {e}"))
+}
+
 pub fn run() -> u32 {
     if !std::path::Path::new(ROOT).join("cgroup.controllers").exists() { return crate::fail("memcg", format!("no cgroup2 at {ROOT}")); }
     if !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|w| w == "memcg=1") {
@@ -179,7 +225,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed)] {
+                      ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad
