@@ -7891,7 +7891,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         let e = match udp_recv_err(pid, fd, !peek) { Ok(e) => e, Err(x) => return err_reply(x) };
         let n = e.payload.len().min(len);
         if n > 0 && !dcopy_out(buf_ptr, &e.payload[..n]) { return err_reply(-14); }
-        if addr_ptr != 0 && addrlen_ptr != 0 { sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, e.dst); }
+        if addr_ptr != 0 && addrlen_ptr != 0 && !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, e.dst) { return err_reply(-14); }
         return val_reply((if flags & MSG_TRUNC as usize != 0 { e.payload.len() } else { n }) as u64);
     }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
@@ -7936,8 +7936,8 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             };
             match r {
                 Ok((n, full, endpoint)) => {
-                    if addr_ptr != 0 && addrlen_ptr != 0 {
-                        sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint);
+                    if addr_ptr != 0 && addrlen_ptr != 0 && !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint) {
+                        return err_reply(-14);
                     }
                     val_reply((if flags & MSG_TRUNC as usize != 0 { full } else { n }) as u64)
                 }
@@ -8011,7 +8011,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     // On the loopback stack a bulk read (16 KiB or more queued) polls, so the window update (and the ACK
                     // of a segment that is still waiting out its delay) leaves with the read, not on
                     // a later daemon pass: a sender parked on a full window resumes at once.
-                    let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
+                    let pressure = !peek && (socket.read_opens_window() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
                     // MSG_PEEK copies without dequeuing. It used to be ignored,
                     // so a peek consumed the bytes it reported.
                     let r = if peek { socket.peek_slice(&mut data) } else { socket.recv_slice(&mut data) };
@@ -8045,9 +8045,8 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     if addr_ptr != 0 && addrlen_ptr != 0 {
                         // ICMP has no port.
                         let (sa, n) = sa::encode(sock_domain, from_addr, 0, 0);
-                        let cap = sched::uaccess::read_user::<u32>(addrlen_ptr).unwrap_or(0) as usize;
-                        ucopy_out(addr_ptr, &sa[..cap.min(n)]);
-                        wr_user(addrlen_ptr, n as u32);
+                        let Some(cap) = sched::uaccess::read_user::<u32>(addrlen_ptr) else { return err_reply(-14) };
+                        if !ucopy_out(addr_ptr, &sa[..n.min(cap as usize)]) || !wr_user(addrlen_ptr, n as u32) { return err_reply(-14); }
                     }
                     val_reply(n as u64)
                 }
@@ -8301,7 +8300,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, iovs: &[(usize,
             }
             return err_reply(-11);
         }
-        let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
+        let pressure = !peek && (socket.read_opens_window() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
         match socket.recv_reserve(len.min(socket.recv_queue())) {
             Ok(r) => break (r, pressure),
             Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("rx-resv"); }
@@ -9146,7 +9145,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
                 if !ucopy_out(b, &e.payload[off..off + k]) { return err_reply(-14); }
                 off += k;
             }
-            if name_ptr != 0 { sa::write(sock_dom(pid, fd), name_ptr, msghdr_ptr + 8, e.dst); }
+            if name_ptr != 0 && !sa::write(sock_dom(pid, fd), name_ptr, msghdr_ptr + 8, e.dst) { return err_reply(-14); }
             let v6 = sock_dom(pid, fd) == AF_INET6;
             let mut c = alloc::vec::Vec::new();
             c.extend_from_slice(&(e.errno as u32).to_ne_bytes());
@@ -9196,9 +9195,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
             off += k;
         }
         let from = meta.from;
-        if name_ptr != 0 {
-            sa::write(sock_dom(pid, fd), name_ptr, msghdr_ptr + 8, from);
-        }
+        if name_ptr != 0 && !sa::write(sock_dom(pid, fd), name_ptr, msghdr_ptr + 8, from) { return err_reply(-14); }
         let truncated = full > data.len();
         // IP_PKTINFO / IP_RECVTTL / IP_RECVTOS / UDP_GRO: whole control
         // messages that fit, MSG_CTRUNC for the rest (Linux put_cmsg).
