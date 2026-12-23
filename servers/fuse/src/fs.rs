@@ -193,7 +193,10 @@ impl FuseFs {
 
     /// [`call`](Self::call) that nobody waits for.
     pub(super) fn send(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<()> {
-        let p = self.pin(nodeid).ok();
+        self.send_held(self.pin(nodeid).ok(), op, nodeid, cr, parts)
+    }
+    /// [`send`](Self::send) of a request about the node `p` holds, if it is known.
+    fn send_held(&self, p: Option<Pin<'_>>, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<()> {
         let m = crate::message(op, nodeid, cr, parts).map_err(eno)?;
         self.tr.push(m, [p.as_ref().map_or(0, |p| p.id), 0], &Wait { nowait: true, ..Wait::default() }).map_err(eno)?;
         core::mem::forget(p); // until `answered`
@@ -548,18 +551,18 @@ impl InodeOps for FuseFs {
             Ok(r) => {
                 if r.len() < ENTRY_SZ + 16 { return Err(EIO); }
                 let (fh, fl) = (u64_at(&r, ENTRY_SZ), u32_at(&r, ENTRY_SZ + 8));
-                let e = match self.entry_pos(&r).and_then(|e| if e.attr.kind() == S_IFREG { Ok(e) } else { Err(EIO) }) {
-                    Ok(e) => e,
-                    Err(er) => {
-                        // The server opened a handle for an entry we refuse: give it back.
-                        let mut b = [0u8; 24];
-                        p64(&mut b, 0, fh);
-                        if u64_at(&r, 0) != 0 { let _ = self.call(RELEASE, u64_at(&r, 0), &cr, &[&b]); }
-                        return Err(er);
-                    }
-                };
-                // The handle belongs to this open: returned directly, never parked by node id.
-                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(e.ino).err.sample() });
+                let id = Ino(u64_at(&r, 0));
+                if id.0 <= 1 || !matches!(attr_of(&r[40..ENTRY_SZ], 0), Ok(a) if a.kind() == S_IFREG) {
+                    // The server opened a handle for an entry we refuse: give it back, before a FORGET of the node.
+                    let mut b = [0u8; 24];
+                    p64(&mut b, 0, fh);
+                    if id.0 != 0 { let _ = self.send(RELEASE, id.0, &cr, &[&b]); }
+                    return self.entry_pos(&r).and(Err(EIO));
+                }
+                // The handle belongs to this open: returned directly, never parked by node id. It is in the table before the
+                // node is, so that no `drop_caches` finds the node without it.
+                self.st.lock().handles.entry((id.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(id).err.sample() });
+                let e = match self.entry_pos(&r) { Ok(e) => e, Err(er) => { self.release_now(id, Fh(fh)); return Err(er); } };
                 if fl & 3 == 0 { self.pc_drop_all(e.ino); }
                 Ok((e, Some((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))))
             }
@@ -666,6 +669,8 @@ impl FuseFs {
     /// OPEN / OPENDIR; `dir` forces OPENDIR (internal readdir handle).
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
         self.known(ino)?;
+        // Until the handle is in the table, which holds the node from then on: `drop_caches` may come between the answer and that.
+        let _pin = self.pin(ino.0)?;
         let isdir = dir || self.is_dir(ino);
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
         if !isdir && flags & O_TRUNC != 0 { self.flush_first(ino)?; }
@@ -708,6 +713,8 @@ impl FuseFs {
 
     /// The handle goes. Nobody waits for the answer, as on Linux.
     pub(super) fn release_now(&self, ino: Ino, fh: Fh) {
+        // The handle held the node; from here on this does, until RELEASE is answered.
+        let pin = self.pin(ino.0).ok();
         let hd = {
             let mut s = self.st.lock();
             let k = (ino.0, fh.0);
@@ -721,7 +728,7 @@ impl FuseFs {
         let cr = Cr { uid: h.uid, gid: h.gid, pid: h.pid };
         let mut b = [0u8; 24];
         p64(&mut b, 0, fh.0);
-        let _ = self.send(if h.dir { RELEASEDIR } else { RELEASE }, ino.0, &cr, &[&b]);
+        let _ = self.send_held(pin, if h.dir { RELEASEDIR } else { RELEASE }, ino.0, &cr, &[&b]);
     }
 
     fn readdir_at(&self, dir: Ino, fh: u64, cookie: u64, cr: &Cr, sink: &mut dyn DirSink) -> R<()> {
