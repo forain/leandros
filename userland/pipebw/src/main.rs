@@ -44,7 +44,9 @@ mod nr {
     pub const RECVFROM: usize = 45;
     pub const SOCKETPAIR: usize = 53;
     pub const TEE: usize = 276;
+    pub const FCNTL: usize = 72;
     pub const SPLICE: usize = 275;
+    pub const VMSPLICE: usize = 278;
     pub const IOCTL: usize = 16;
     pub const MKNODAT: usize = 259;
     pub const UNLINKAT: usize = 263;
@@ -64,7 +66,9 @@ mod nr {
     pub const RECVFROM: usize = 207;
     pub const SOCKETPAIR: usize = 199;
     pub const TEE: usize = 77;
+    pub const FCNTL: usize = 25;
     pub const SPLICE: usize = 76;
+    pub const VMSPLICE: usize = 75;
     pub const IOCTL: usize = 29;
     pub const MKNODAT: usize = 33;
     pub const UNLINKAT: usize = 35;
@@ -428,6 +432,53 @@ unsafe fn closed_under_calls() -> bool {
     ok
 }
 
+/// While a splice writes what it found at the front of a pipe, another reader gets EAGAIN; what went is gone from the pipe,
+/// what did not go is still there. vmsplice moves what fits.
+unsafe fn splice_has_the_front() -> bool {
+    let (b, d) = (map(PAGE, PROT_RW), map(PAGE, PROT_RW));
+    core::ptr::write_bytes(b as *mut u8, b'A', PAGE);
+    signal(13, 1); // no SIGPIPE
+    let mut ok = true;
+    for deliver in [true, false] {
+        let (mut p, mut s) = ([0i32; 2], [0i32; 2]);
+        if sc6(nr::PIPE2, p.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0) < 0
+            || sc6(nr::SOCKETPAIR, 1, 1, 0, s.as_mut_ptr() as usize, 0, 0) < 0 { return false; }
+        while sc6(nr::SENDTO, s[0] as usize, b, PAGE, MSG_DONTWAIT, 0, 0) > 0 {}
+        ok &= wr(p[1], b, PAGE) == PAGE as isize;
+        SP[0].store(p[0], SeqCst);
+        SP[1].store(s[0], SeqCst);
+        let (mut th, mut ret) = (0usize, core::ptr::null_mut());
+        if pthread_create(&mut th, core::ptr::null(), one_splice, core::ptr::null_mut()) != 0 { return false; }
+        nap(50_000);
+        ok &= rd(p[0], d, PAGE) == -11;
+        ok &= wr(p[1], b, 100) == 100;
+        ok &= rd(p[0], d, PAGE) == -11;
+        if deliver { for _ in 0..50 { while sc6(nr::RECVFROM, s[1] as usize, d, PAGE, MSG_DONTWAIT, 0, 0) > 0 {} nap(1000); } }
+        close(s[1]);
+        pthread_join(th, &mut ret);
+        let ret = ret as isize;
+        ok &= if deliver { ret > 0 } else { ret < 0 };
+        let mut left = 0;
+        loop { let n = rd(p[0], d, PAGE); if n <= 0 { ok &= n == -11; break; } left += n; }
+        ok &= left == PAGE as isize + 100 - ret.max(0);
+
+        let iov = [b, 60, b, 40];
+        let vm = |fd: i32, iov: &[usize; 4]| sc6(nr::VMSPLICE, fd as usize, iov.as_ptr() as usize, 2, 0, 0, 0);
+        ok &= vm(p[1], &iov) == 100;
+        ok &= vm(p[0], &[d, 30, d + 30, 100]) == 100 && *(d as *const [u8; 100]) == [b'A'; 100];
+        ok &= vm(p[0], &iov) == -11;
+        let mut n = 0;
+        loop { let r = vm(p[1], &[b, PAGE, b, 100]); if r <= 0 { ok &= r == -11; break; } n += r; }
+        ok &= n == sc6(nr::FCNTL, p[0] as usize, 1032 /* F_GETPIPE_SZ */, 0, 0, 0, 0);
+        close(p[0]);
+        ok &= vm(p[1], &iov) == -32;
+        close(p[1]);
+        close(s[0]);
+    }
+    puts(if ok { b"pipebw: splice_has_the_front PASS\n" } else { b"pipebw: splice_has_the_front FAIL\n" });
+    ok
+}
+
 /// A pty pair, both ends non-blocking, without any processing.
 unsafe fn raw_pair() -> Option<(i32, i32)> {
     const AT: usize = -100isize as usize;
@@ -580,6 +631,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     let absent = absent_buffers();
     let atomic = atomic_writers();
     let closed = closed_under_calls();
+    let front = splice_has_the_front();
     let killed = killed_waiting();
     let pty = pty_closed_under_calls();
     // ~500 separate VMAs (alternating protections defeat merging), touched.
@@ -601,7 +653,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u
     }
     let fw = full_write(buf);
     puts(if fw { b"pipebw: full_write PASS\n" } else { b"pipebw: full_write FAIL\n" });
-    let ok = absent && atomic && closed && killed && pty && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
+    let ok = absent && atomic && closed && front && killed && pty && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
     puts(if ok { b"pipebw: PASS\n" } else { b"pipebw: FAIL\n" });
     if ok { 0 } else { 1 }
 }

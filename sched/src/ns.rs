@@ -1030,14 +1030,17 @@ pub fn put_raw(id: NsId) { drop(NsRef(id)); }
 /// reading it. `None` when the task does not exist. Kinds without a per-task
 /// table (mnt, uts, cgroup) yield the initial namespace 0.
 pub fn grab(pid: u32, kind: usize) -> Option<NsId> {
+    grab_ref(pid, kind).map(|r| { let id = r.id(); core::mem::forget(r); id })
+}
+/// [`grab`], the reference as a value.
+pub fn grab_ref(pid: u32, kind: usize) -> Option<NsRef> {
     let rq = crate::RUN_QUEUE.lock();
     let t = rq.find_pid(pid)?;
     let id = match kind {
         0 => t.userns.id(), 1 => t.pidns.id(), 2 => t.netns.id(), 3 => t.ipcns.id(),
         7 => t.pidns_child.id(), 5 => t.utsns.id(), 4 => t.mntns.id(), 6 => t.cgns.id(), _ => 0,
     };
-    core::mem::forget(NsRef::get(id));
-    Some(id)
+    Some(NsRef::get(id))
 }
 
 pub const CLONE_NEWNS: usize = 0x0002_0000;

@@ -23,7 +23,7 @@ mod imp {
     #[inline] pub fn realtime_ns() -> u64 { sched::realtime_ns() }
     #[inline] pub fn wake_poll() { sched::wake_poll() }
     #[inline] pub fn wake_class(class: u32, index: u32) { sched::wake_poll_tagged(sched::poll_tag(class, index)) }
-    #[inline] pub fn has_signal() -> bool { sched::has_deliverable_signal() }
+    #[inline] pub fn has_signal() -> bool { sched::signal::wait_cut_short() }
     #[inline] pub fn poll_prepare_until(ns: u64) { sched::block_on_poll_prepare_until(ns) }
     #[inline] pub fn poll_commit() { sched::block_on_poll_commit() }
     #[inline] pub fn poll_cancel() { sched::block_on_poll_cancel() }

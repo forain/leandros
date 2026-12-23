@@ -77,7 +77,7 @@ pub mod ovl;
 mod tmppool;
 mod pipe;
 use tty_server::pty::PairId;
-pub use pipe::{RingId, pipe_end_of, pipe_ready, pipe_peek, pipe_consume, pipe_reserve, pipe_commit, pipe_to_pipe, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
+pub use pipe::{RingId, pipe_end_of, pipe_ready, pipe_take, pipe_taken, pipe_reserve, pipe_commit, pipe_to_pipe, pipe_space, pipe_read, pipe_write, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
 use pipe::pipe_drop_ref;
 mod procmem;
 pub use fscore::text::Text;
@@ -2017,6 +2017,16 @@ pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
     }
 }
 
+/// [`fd_ref`] for a handler, whose `pid` names the table already.
+#[inline]
+fn held_file(pid: u32, fd: usize) -> FileRef {
+    let mut tbls = TblSlot::new();
+    match find_tbl(pid, &mut tbls) {
+        Some(t) if t.fds.used(fd) => FileRef::new(t.fds[fd], t.multi),
+        _ => FileRef::none(),
+    }
+}
+
 /// After an EBADF: did the call without a reference to `r` only miss because the number `fd` names another description now
 /// (a dup2 while it waited)? Then the descriptor was never closed for the program: a call that has moved nothing yet
 /// starts again. It has no reference to a pipe or device on purpose: that would keep a waiting task from being stopped.
@@ -2654,6 +2664,7 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
 pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
     if fd >= FD_NUMBER_CEIL || !is_handle(h) { return -9; } // EBADF
     let pid = sched::tgid_of(pid);
+    let _f = sched::ksync::MustFinish::new(); // as in handle_close
     let replaced = {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
@@ -5002,7 +5013,7 @@ pub fn fd_count_all() -> usize {
 // into an in-flight `TransferFd`, so a scan sees zero references during the
 // window an SCM_RIGHTS descriptor is queued.
 //
-// So each open of a dynamic device takes a slot here, and the slot id travels
+// So each open of a dynamic device has an entry here, and its id travels
 // inside the `VnodeKind` — copied for free by every path that copies an fd
 // entry, refcounted by the same `pipe_ref_inc`/`pipe_ref_dec` pair that already
 // refcounts pipe endpoints and eventfd/timerfd pool slots.
@@ -5013,42 +5024,43 @@ pub fn fd_count_all() -> usize {
 // 1024 -> grown on demand up to this ceiling (lane fdmax).
 const MAX_DEVICE_OPENS: usize = 1 << 16;
 
-/// Parked value for a slot whose VFS_CLOSE is still in flight to the server.
-/// The allocator only takes slots reading 0, so this keeps a concurrent open
-/// from reusing (and thereby aliasing) an identity the server is still tearing
-/// down.
+/// The count of an open whose VFS_CLOSE is still in flight to the server: it
+/// counts against the limit until the server has torn it down.
 const DEVICE_OPEN_CLOSING: u32 = u32::MAX;
 
-static DEVICE_OPEN_REFS: Mutex<alloc::vec::Vec<u32>> = Mutex::new(alloc::vec::Vec::new());
+/// (id, references), sorted by id. Ids count up, so one that is gone names nothing until 2^32 opens later.
+static DEVICE_OPEN_REFS: Mutex<alloc::vec::Vec<(u32, u32)>> = Mutex::new(alloc::vec::Vec::new());
 
-/// Claim a fresh open identity, returning `slot + 1` so that 0 is an
-/// unambiguous "this vnode carries no open id". 0 is also returned when the
+/// Claim a fresh open identity. 0 ("this vnode carries no open id") when the
 /// table is full (caller answers ENFILE).
 fn device_open_alloc() -> u32 {
-    let mut refs = DEVICE_OPEN_REFS.lock();
-    match refs.iter().position(|&r| r == 0) {
-        Some(i) => { refs[i] = 1; (i + 1) as u32 }
-        None if refs.len() < MAX_DEVICE_OPENS && refs.try_reserve(1).is_ok() => {
-            refs.push(1);
-            refs.len() as u32
-        }
-        None    => 0,
+    static NEXT: atomic::AtomicU32 = atomic::AtomicU32::new(1);
+    let mut t = DEVICE_OPEN_REFS.lock();
+    if t.len() >= MAX_DEVICE_OPENS || t.try_reserve(1).is_err() { return 0; }
+    loop {
+        let id = NEXT.fetch_add(1, atomic::Ordering::Relaxed);
+        if id == 0 { continue; }
+        // The end of the table, but for ids that went round.
+        if let Err(i) = t.binary_search_by_key(&id, |e| e.0) { t.insert(i, (id, 1)); return id; }
     }
 }
 
-/// Index of a live open id, or None for the untracked id 0 / an out-of-range id.
-fn device_open_idx(open_id: u32) -> Option<usize> {
-    if open_id == 0 { return None; }
-    let i = (open_id - 1) as usize;
-    if i < DEVICE_OPEN_REFS.lock().len() { Some(i) } else { None }
+/// The references of a live open; None for the untracked id 0 or one that is gone.
+fn device_open_refs(t: &mut [(u32, u32)], open_id: u32) -> Option<&mut u32> {
+    t.binary_search_by_key(&open_id, |e| e.0).ok().map(|i| &mut t[i].1)
+}
+
+/// The open is over (or never began): its entry goes.
+fn device_open_free(open_id: u32) {
+    let mut t = DEVICE_OPEN_REFS.lock();
+    if let Ok(i) = t.binary_search_by_key(&open_id, |e| e.0) { t.remove(i); }
 }
 
 /// One more fd now refers to this open (dup/dup2/dup3/F_DUPFD, fork
 /// inheritance, or an SCM_RIGHTS descriptor in flight).
 fn device_open_inc(open_id: u32) {
-    if let Some(i) = device_open_idx(open_id) {
-        let mut refs = DEVICE_OPEN_REFS.lock();
-        if refs[i] != DEVICE_OPEN_CLOSING { refs[i] = refs[i].saturating_add(1); }
+    if let Some(r) = device_open_refs(&mut DEVICE_OPEN_REFS.lock(), open_id) {
+        if *r != DEVICE_OPEN_CLOSING { *r = r.saturating_add(1); }
     }
 }
 
@@ -5068,13 +5080,13 @@ pub(crate) fn pin_dec(k: &VnodeKind) {
 /// Caller must NOT hold FD_TABLES: this makes an IPC round-trip to the device
 /// server, which re-enters the VFS.
 fn device_close(port: u32, dev_id: u32, open_id: u32) {
-    let idx = device_open_idx(open_id);
-    if let Some(i) = idx {
-        let mut refs = DEVICE_OPEN_REFS.lock();
-        if refs[i] == DEVICE_OPEN_CLOSING { return; }
-        refs[i] = refs[i].saturating_sub(1);
-        if refs[i] != 0 { return; }
-        refs[i] = DEVICE_OPEN_CLOSING;
+    if open_id != 0 {
+        let mut t = DEVICE_OPEN_REFS.lock();
+        let Some(r) = device_open_refs(&mut t, open_id) else { return };
+        if *r == DEVICE_OPEN_CLOSING { return; }
+        *r = r.saturating_sub(1);
+        if *r != 0 { return; }
+        *r = DEVICE_OPEN_CLOSING;
     }
     FDCLOSE[7].fetch_add(1, atomic::Ordering::Relaxed);
     let mut close_msg = Message::empty();
@@ -5082,9 +5094,8 @@ fn device_close(port: u32, dev_id: u32, open_id: u32) {
     close_msg.data[0..8].copy_from_slice(&(dev_id as u64).to_le_bytes());
     close_msg.data[8..16].copy_from_slice(&(open_id as u64).to_le_bytes());
     let _ = call_port(port, close_msg);
-    // Free the slot only after the close has been delivered — the server drops
-    // state keyed by this open_id inside that call.
-    if let Some(i) = idx { DEVICE_OPEN_REFS.lock()[i] = 0; }
+    // The entry goes after the close has been delivered: the server drops its state inside that call.
+    device_open_free(open_id);
 }
 
 static INITRD_BASE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
@@ -9754,9 +9765,9 @@ fn gen_pollfds() -> Option<VnodeKind> {
                 }
                 VnodeKind::Pipe { ring, is_write, rdwr, wsnap } => {
                     match pipe::try_lock(ring) {
-                        Some(r) => {
+                        Some(mut r) => {
                             let ev = if is_write { if r.readers == 0 { POLLERR } else if r.free() >= PIPE_BUF { POLLOUT } else { 0 } }
-                                     else { (if r.count > 0 { POLLIN } else { 0 }) | if r.hup(wsnap) { POLLIN | POLLHUP } else { 0 }
+                                     else { r.read_events(wsnap)
                                             | if rdwr && r.free() >= PIPE_BUF { POLLOUT } else { 0 } };
                             let _ = write!(s, " rev={:#x}", ev);
                         }
@@ -12761,7 +12772,8 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
-    
+    // From taking the entry out until its references are dropped the task runs on, also when its group ends.
+    let _f = sched::ksync::MustFinish::new(); 
     let kind = tbl.fds[fd].kind;
     FDCLOSE[fdkind_idx(&kind)].fetch_add(1, atomic::Ordering::Relaxed);
     let closed_ofd = tbl.fds[fd].ofd;
@@ -13085,6 +13097,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // A target at or past RLIMIT_NOFILE is EBADF (Linux), even for an open
     // oldfd.
     if newfd >= tbl.cap() { return err_reply(-9); }
+    let _f = sched::ksync::MustFinish::new(); // as in handle_close
     if !tbl.fds[oldfd].in_use {
         // Untracked fd 0-2 = raw console — same implicit /dev/stdio proxy
         // rule as handle_alloc_fd (e.g. dup2(dup-of-stdout, 1) round trips).
@@ -13383,6 +13396,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // Collect first, release after dropping the table lock: release_vnode takes
     // a pipe ring and may call out to a device port.
     let mut closed: alloc::vec::Vec<FdEntry> = alloc::vec::Vec::new();
+    let _f = sched::ksync::MustFinish::new(); // as in handle_close
     {
         let mut tbls = TblSlot::new();
         if let Some(t) = find_tbl(pid, &mut tbls) {
@@ -14988,7 +15002,8 @@ pub fn nsfs_bind_source(path: &[u8], caller: u32) -> Result<Option<Vec<u8>>, isi
 /// The synthetic bind source of an opened nsfs file (`fd` of `pid`), taking a
 /// namespace reference; None when `fd` is not an nsfs file.
 pub fn nsfd_bind_source(pid: u32, fd: usize) -> Option<Vec<u8>> {
-    let (k, id) = nsfd_target(pid, fd).ok()?;
+    let t = nsfd_target(pid, fd).ok()?;
+    let (k, id) = (t.kind, t.id());
     sched::ns::hold_raw(id);
     let mut v = alias::NS_SRC.to_vec();
     push_dec(&mut v, k as u32); v.push(b'/'); push_dec(&mut v, id as u32);
@@ -15000,16 +15015,22 @@ fn push_dec(v: &mut Vec<u8>, mut n: u32) {
     while i > 0 { i -= 1; v.push(d[i]); }
 }
 
-/// The namespace an nsfs-like fd names: `Ok((kind, id))`, `Err(-9)` closed,
-/// `Err(-22)` an open fd of another kind.
-pub fn nsfd_target(pid: u32, fd: usize) -> Result<(u8, u16), i32> {
+/// The namespace an nsfs-like fd named, held until this is dropped: the descriptor may be closed meanwhile. The task runs
+/// on until then, also when its group ends.
+pub struct NsHold { pub kind: u8, ns: sched::ns::NsRef, _f: sched::ksync::MustFinish }
+impl NsHold { pub fn id(&self) -> u16 { self.ns.id() } }
+
+/// The namespace an nsfs-like fd names: `Err(-9)` closed, `Err(-22)` an open fd of another kind.
+pub fn nsfd_target(pid: u32, fd: usize) -> Result<NsHold, i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
     let pid = sched::tgid_of(pid);
-    let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
-    match kind {
-        VnodeKind::NsFd { kind, id } => Ok((kind, id)),
-        _ => Err(-22),
-    }
+    with_tbl(pid, |t| match t.fds.get(fd)?.kind {
+        VnodeKind::NsFd { kind, id } => {
+            let _f = sched::ksync::MustFinish::new();
+            Some(Ok(NsHold { kind, ns: sched::ns::NsRef::get(id), _f })) // the descriptor has a reference
+        }
+        _ => Some(Err(-22)),
+    }).flatten().unwrap_or(Err(-9))
 }
 
 /// Install an fs_context fd (the caller's context reference moves to the fd).
@@ -16020,6 +16041,8 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
     // resolve and open the backing file, and every arm touches user memory
     // through `arg`, which must be able to demand-page.
     if let VnodeKind::NsFd { kind, id } = ent.kind {
+        let _f = sched::ksync::MustFinish::new();
+        let _ns = sched::ns::NsRef::get(id); // the descriptor has a reference
         drop(tbls);
         return make_reply(ns_ioctl(pid, kind, id, cmd, arg) as i64);
     }
@@ -16254,10 +16277,8 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
             let r = *ring;
-            let Some(ring) = pipe::lock(r) else { return (POLLIN | POLLHUP, 0, 0, None) }; // closed meanwhile
-            let mut ev = 0;
-            if ring.count > 0 { ev |= POLLIN; }
-            if ring.hup(*wsnap) { ev |= POLLIN | POLLHUP; } // EOF after a writer: read() returns 0 without blocking
+            let Some(mut ring) = pipe::lock(r) else { return (POLLIN | POLLHUP, 0, 0, None) }; // closed meanwhile
+            let mut ev = ring.read_events(*wsnap); // EOF after a writer: read() returns 0 without blocking
             let mut tag = sched::poll_key_bit(pipe_rkey(r));
             if *rdwr {
                 // An O_RDWR FIFO descriptor is also its own write end.
@@ -17617,6 +17638,9 @@ const LVL_SELF_THREAD: u8 = 0xF2;
 /// (`readlinkat(fd, "")`, fstat's st_size): the same target readlink gives.
 pub fn self_link_text(pid: u32, fd: usize, out: &mut [u8; 48]) -> Option<usize> {
     let Some(VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. }) = vfs_get_node_kind(pid, fd) else { return None };
+    self_link_target(level, out)
+}
+fn self_link_target(level: u8, out: &mut [u8; 48]) -> Option<usize> {
     let mut tb = [0u8; 64];
     let n = proc_self_target(if level == LVL_SELF_THREAD { b"/proc/thread-self" } else { b"/proc/self" }, &mut tb)?;
     let t = &tb[6..n];
@@ -18800,12 +18824,8 @@ fn handle_fsetxattr(pid: u32, fd: usize, name_ptr: usize,
 }
 
 fn handle_fgetxattr(pid: u32, fd: usize, name_ptr: usize, val_ptr: usize, size: usize) -> Message {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
+    let file = held_file(pid, fd); // to the end of the call
+    let Some(kind) = file.kind() else { return err_reply(-9) };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
@@ -18820,12 +18840,8 @@ fn handle_fgetxattr(pid: u32, fd: usize, name_ptr: usize, val_ptr: usize, size: 
 }
 
 fn handle_flistxattr(pid: u32, fd: usize, list_ptr: usize, size: usize) -> Message {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
+    let file = held_file(pid, fd); // to the end of the call
+    let Some(kind) = file.kind() else { return err_reply(-9) };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let euid = sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN);
@@ -19264,11 +19280,10 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
     let mut is_cg = false;
     let mut is_ns = false;
     let mut is_proc = false;
+    let file = held_file(pid, fd); // to the end of the call
     let port = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        match tbl.fds[fd].kind {
+        let Some(kind) = file.kind() else { return err_reply(-9) };
+        match kind {
             VnodeKind::NsFd { .. } => { is_ns = true; None }
             // /proc and its pseudo-directories (data = the directory's own path).
             VnodeKind::RamFile { data, is_dir: true, .. } if data == &b"/proc"[..] || data.starts_with(b"/proc/") => { is_proc = true; None }
@@ -19376,9 +19391,11 @@ fn procfs_statfs() -> StatfsVals {
 /// is the one remaining gap.
 fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
     let mut dev = None;
-    let r = handle_fstat_inner(pid, fd, stat_ptr, &mut dev);
+    let file = held_file(pid, fd); // to the end of the call
+    let Some(kind) = file.kind() else { return err_reply(-9) };
+    let r = handle_fstat_inner(pid, kind, stat_ptr, &mut dev);
     if reply_val(&r) == 0 {
-        if dev.is_none() { dev = fd_kind_stat_dev(pid, fd); }
+        if dev.is_none() { dev = fd_kind_stat_dev(kind); }
         fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev);
     }
     r
@@ -19391,13 +19408,7 @@ pub fn pseudo_dev(path: &[u8]) -> Option<u64> { stat_dev_of_path(path) }
 
 /// Registry dev of an fd whose vnode has no mount server behind it: the same value
 /// `stat_dev_of_path` gives the path the fd was opened from.
-fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = find_tbl(pid, &mut tbls)?;
-        if !tbl.fds.used(fd) { return None; }
-        tbl.fds[fd].kind
-    };
+fn fd_kind_stat_dev(kind: VnodeKind) -> Option<u64> {
     match kind {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 =>
             stat_dev_of_path(b"/dev/pts/0"),
@@ -19414,7 +19425,7 @@ fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
     }
 }
 
-fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
+fn handle_fstat_inner(pid: u32, kind: VnodeKind, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
     const S_IFIFO: u32 = 0o010000;
     const S_IFCHR: u32 = 0o020000;
     const S_IFDIR: u32 = 0o040000;
@@ -19423,12 +19434,6 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
 
     if stat_ptr == 0 { return err_reply(-14); }
 
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
 
     // A mounted file's real type, size and owner live in the mount server's
     // inode — only it can tell a directory fd from a regular-file fd. Proxy the
@@ -19485,7 +19490,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     if let VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. } = kind {
         let level_ino = level as u64;
         let mut t = [0u8; 48];
-        let n = self_link_text(pid, fd, &mut t).unwrap_or(0);
+        let n = self_link_target(level, &mut t).unwrap_or(0);
         write_stat_full(stat_ptr, 0o120777, 1, n as u64, 0x5000_0f00 + level_ino, 0, 0);
         return ok_reply();
     }

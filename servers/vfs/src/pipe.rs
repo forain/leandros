@@ -77,6 +77,9 @@ pub(super) struct PipeRing {
     /// ([`pipe_reserve`]): free space no other writer may take, so every
     /// byte such a splice consumed from a socket or console has room here.
     pub(super) reserved:    usize,
+    /// A splice(2) has copied the bytes at the front and is writing them where they go ([`pipe_take`]): until it knows how
+    /// many went, nobody else reads. 0: no; [`TAKING`], or [`AWAITED`] when a reader was told to wait for it.
+    taking:      u8,
     /// In use: handed out by `RINGS` and not given back yet.
     live:        bool,
     /// Moves when the ring is given back. No pipe gets the ring after 2^32 of them: a generation never comes back.
@@ -101,9 +104,20 @@ impl PipeRing {
             read_pos: 0, write_pos: 0, count: 0,
             readers: 0, writers: 0,
             seq: 0,
-            reserved: 0, live: false, gen: 0,
+            reserved: 0, taking: 0, live: false, gen: 0,
             fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
         }
+    }
+
+    /// A splice has the front of the pipe: a reader (or poller of the read end) waits until that is over.
+    pub(super) fn busy(&mut self) -> bool {
+        if self.taking != 0 { self.taking = AWAITED; }
+        self.taking != 0
+    }
+    /// The readiness of the read end, opened at `wsnap`: EPOLLIN for bytes or the end of input, EPOLLHUP.
+    pub(super) fn read_events(&mut self, wsnap: u32) -> u32 {
+        if self.busy() { return 0; }
+        (if self.count > 0 { POLLIN } else { 0 }) | if self.hup(wsnap) { POLLIN | POLLHUP } else { 0 }
     }
 
     /// True when a read on an empty ring returns EOF: no writer (Linux `pipe_read`; a non-blocking reader
@@ -167,6 +181,7 @@ impl PipeRing {
         self.read_pos = 0;
         self.write_pos = 0;
         self.count = 0;
+        self.taking = 0;
         self.fifo = 0;
         self.r_opens = 0;
         self.w_opens = 0;
@@ -187,6 +202,9 @@ impl PipeRing {
 /// Own cache lines: two busy pipes next to each other do not slow each other down.
 #[repr(align(64))]
 struct PipeLock(TrackedMutex<PipeRing>);
+/// `PipeRing::taking`.
+const TAKING: u8 = 1;
+const AWAITED: u8 = 2;
 type RingGuard = TrackedGuard<'static, PipeRing>;
 
 /// Rings are made this many at a time and never freed, so a ring's address holds for ever.
@@ -400,6 +418,7 @@ struct Short(usize);
 #[inline]
 fn read_try(i: RingId, dst: *mut u8, max: usize) -> Result<Result<usize, i32>, Short> {
     let Some(mut r) = lock(i) else { return Ok(Ok(0)) };
+    if r.busy() { return Ok(Err(-11)); }
     // No data yet: EAGAIN while a write end is open (the caller waits and tries again), else the end of input.
     if r.count == 0 { return Ok(if !r.no_writer() { Err(-11) } else { Ok(0) }); }
     let n = max.min(r.count);
@@ -517,8 +536,8 @@ pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(RingId, bool)> {
 /// What a splice parked on this pipe end waits for: data or end of input on
 /// the read end, space or a vanished reader on the write end.
 pub fn pipe_ready(ring: RingId, is_write: bool) -> bool {
-    let Some(r) = lock(ring) else { return true };
-    if is_write { r.readers == 0 || r.free() > 0 } else { r.count > 0 || r.no_writer() }
+    let Some(mut r) = lock(ring) else { return true };
+    if is_write { r.readers == 0 || r.free() > 0 } else { !r.busy() && (r.count > 0 || r.no_writer()) }
 }
 
 /// The wake a drain of `n` bytes owes the write end: at once only when the end turned writable, which is all a parked
@@ -576,27 +595,44 @@ fn pipe_filled(ring: RingId, was_empty: bool, n: usize) {
 }
 
 /// Copy up to `max` bytes from the front of `ring` into kernel memory at
-/// `dst` WITHOUT consuming them. `Ok(0)` is end of input (empty, no writer
-/// left), `Err(-11)` empty with a writer still open.
-pub fn pipe_peek(ring: RingId, dst: *mut u8, max: usize) -> Result<usize, i32> {
-    let Some(r) = lock(ring) else { return Ok(0) };
+/// `dst` for a splice that writes them somewhere. `Ok(0)` is end of input
+/// (empty, no writer left), `Err(-11)` empty with a writer still open. After
+/// `Ok(n)`, n > 0, other readers wait until [`pipe_taken`] says how many of the
+/// bytes went, or the thread is killed ([`Kept`]): on Linux the pipe is locked
+/// as long.
+pub fn pipe_take(ring: RingId, dst: *mut u8, max: usize) -> Result<usize, i32> {
+    let Some(mut r) = lock(ring) else { return Ok(0) };
+    if r.busy() { return Err(-11); }
     if r.count == 0 { return if !r.no_writer() { Err(-11) } else { Ok(0) }; }
     let n = max.min(r.count);
-    if r.peek(dst, n) { Ok(n) } else { Err(-14) }
+    if !r.peek(dst, n) { return Err(-14); }
+    if n > 0 { r.taking = TAKING; keep(Kept::Take(ring)); }
+    Ok(n)
 }
 
-/// Drop `n` bytes a [`pipe_peek`] returned, now that they were delivered.
-pub fn pipe_consume(ring: RingId, n: usize) {
-    if n == 0 { return; }
-    let (was_full, now_writable, n) = {
-        let Some(mut r) = lock(ring) else { return };
+/// Ends a [`pipe_take`]: `n` of its bytes were delivered, the rest stays.
+pub fn pipe_taken(ring: RingId, n: usize) {
+    let (was_full, now_writable, n, wake) = {
+        let Some(mut r) = lock(ring) else { kept_done(); return };
+        let wake = r.taking == AWAITED;
+        r.taking = 0;
+        kept_done();
         let n = n.min(r.count);
         let was_full = r.free() < PIPE_BUF;
         r.consume(n);
-        (was_full, r.free() >= PIPE_BUF, n)
+        (was_full, r.free() >= PIPE_BUF, n, wake && (r.count > 0 || r.no_writer()))
     };
+    if wake { sched::wake_poll_key(pipe_rkey(ring)); }
     pipe_drained(ring, was_full, now_writable, n);
 }
+
+/// The bytes vmsplice(2) can add to `ring` now. EPIPE without a reader.
+pub fn pipe_space(ring: RingId) -> Result<usize, i32> {
+    match lock(ring) { Some(r) if r.readers != 0 => Ok(r.free()), _ => Err(-32) }
+}
+/// [`read`] and [`write`] on a pipe the call has found already.
+pub fn pipe_read(ring: RingId, dst: usize, count: usize) -> Result<usize, i32> { read(ring, dst as *mut u8, count) }
+pub fn pipe_write(ring: RingId, src: usize, count: usize) -> Result<usize, i32> { write(ring, src as *const u8, count) }
 
 /// Reserve up to `max` bytes of free space in `ring` for a splice that is
 /// about to read its source; returns how many were reserved (0 when full)
@@ -620,11 +656,13 @@ pub fn pipe_reserve(ring: RingId, max: usize) -> Result<usize, i32> {
 pub(super) enum Kept {
     /// Bytes reserved by [`pipe_reserve`].
     Space(RingId, usize),
+    /// The front of the pipe ([`pipe_take`]).
+    Take(RingId),
     /// The end a blocking FIFO open holds before it has a descriptor (true: the write end).
     End(RingId, bool),
 }
 pub(super) fn keep(k: Kept) {
-    let (id, v) = match k { Kept::Space(id, n) => (id, (n as u64) << 2), Kept::End(id, w) => (id, 1 | (w as u64) << 1) };
+    let (id, v) = match k { Kept::Space(id, n) => (id, (n as u64) << 2), Kept::End(id, w) => (id, 1 | (w as u64) << 1), Kept::Take(id) => (id, 2) };
     // Nothing was there. (If something was, it could not be given back here: its lock may be the one held.)
     if let Some(old) = sched::task_kept_swap(Some(sched::TaskKept::new(kept_drop, id.to_bits(), v))) { old.forget(); }
 }
@@ -634,6 +672,11 @@ pub(super) fn kept_done() { if let Some(k) = sched::task_kept_swap(None) { k.for
 fn kept_drop(id: u64, v: u64) {
     let id = RingId::from_bits(id);
     if v & 1 != 0 { return drop_end(id, v & 2 != 0, false, sched::request_poll_wake_key); }
+    if v == 2 {
+        if let Some(mut r) = lock(id) { r.taking = 0; }
+        sched::request_poll_wake_key(pipe_rkey(id));
+        return;
+    }
     let mut trash = Default::default();
     let gone = {
         let Some(mut r) = lock(id) else { return };
@@ -689,6 +732,7 @@ pub fn pipe_to_pipe(src: RingId, dst: RingId, max: usize, peek: bool) -> Result<
         let Some(mut d) = d else { return Err(-32) };
         let Some(mut s) = s else { return Ok(0) };
         if d.readers == 0 { return Err(-32); }
+        if s.busy() { return Err(-11); }
         if s.count == 0 { return if !s.no_writer() { Err(-11) } else { Ok(0) }; }
         let n = max.min(s.count).min(d.free());
         if n == 0 { return Err(-11); }

@@ -133,6 +133,17 @@ pub fn has_deliverable_signal() -> bool {
     has_deliverable_signal_locked(&rq, pid)
 }
 
+/// Should a wait for a user-space server end early: a signal for the caller, or its group is ending. A close holds a
+/// `ksync::must_finish_begin` section over such a wait, and no signal says that the group ends.
+pub fn wait_cut_short() -> bool {
+    if super::has_deliverable_signal() { return true; }
+    let pid = super::current_pid();
+    if pid == 0 || super::current_sig_quiet() || super::ksync::klocks_held(pid) == 0 { return false; }
+    let rq = super::RUN_QUEUE.lock();
+    let Some(t) = rq.find_pid(pid) else { return false };
+    rq.find_pid(t.tgid).map_or(false, |l| l.group_exit_owner != 0 && l.group_exit_owner != pid)
+}
+
 /// The calling thread must leave the kernel soon although no signal may be
 /// posted to it: its group is being stopped, or another thread is ending the
 /// process. `signal_pending()` is true for both on Linux. A long syscall that

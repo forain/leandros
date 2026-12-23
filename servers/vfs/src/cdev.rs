@@ -327,7 +327,7 @@ fn port_open(pid: u32, port: u32, dev_id: u32, notify_open: bool, flags: u32) ->
         let r = call_port(port, m);
         let rv = i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8]));
         if rv < 0 {
-            if let Some(i) = device_open_idx(open_id) { DEVICE_OPEN_REFS.lock()[i] = 0; }
+            device_open_free(open_id);
             return Err(rv as i32);
         }
     }
