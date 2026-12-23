@@ -49,13 +49,13 @@ The classic lost-wake race is: CPU A reads `*uaddr == val` and decides to sleep;
 2. **Re-check** — read `*uaddr` with no kernel lock held (a fault is serviceable) and compare with the expected value.
 3. **Commit** — take `FUTEX_TABLE` again. If the slot was claimed in the window (`woken`), a wake was aimed at this waiter: deregister and return 0. If the value moved, deregister and return `EAGAIN`. Otherwise mark the task `Blocked` under `RUN_QUEUE`, still inside the `FUTEX_TABLE` hold, and yield.
 
-Behind the `MAX_TASKS` plain slots lie 4096 more, in the same bucket chains, for waits that need more: a bit mask other than `FUTEX_BITSET_MATCH_ANY`, the target of `FUTEX_WAIT_REQUEUE_PI`, and `futex_waitv`, which takes one slot per futex. With none free such a call answers `ENOMEM`. A plain `FUTEX_WAIT` or `FUTEX_WAKE` never looks at a mask: a plain slot stands for "any bit", and the masked wake is a separate instance of the same code.
+Behind the `MAX_TASKS` plain slots lie 16384 more, in the same bucket chains, for waits that need more: a bit mask other than `FUTEX_BITSET_MATCH_ANY`, the target of `FUTEX_WAIT_REQUEUE_PI`, and `futex_waitv`, which takes one slot per futex. With none free, or with 8192 in use by one user other than root, such a call answers `ENOMEM`. A plain `FUTEX_WAIT` or `FUTEX_WAKE` never looks at a mask: a plain slot stands for "any bit", and the masked wake is a separate instance of the same code.
 
-`FUTEX_WAKE` therefore *claims* slots (`woken = true`) instead of freeing them; the waiter frees its own slot on every exit path, and `remove_waiter` covers a thread force-killed while parked. A claimed slot is invisible to further wakes, so one `FUTEX_WAKE(n=1)` never consumes two waiters. The `woken` flag also decides the return value: 0 if and only if a wake claimed the waiter; `ETIMEDOUT` only when none did *and* the deadline has passed. Lock order is always `FUTEX_TABLE → RUN_QUEUE`.
+`FUTEX_WAKE` therefore *claims* slots (`woken = true`) instead of freeing them; the waiter frees its own slot on every exit path, and `remove_waiter` covers a thread force-killed while parked or just before it parks (the dispatch loop reaps that one). If the killed thread had been woken to take a free PI lock, `remove_waiter` wakes the next locker in its place. A claimed slot is invisible to further wakes, so one `FUTEX_WAKE(n=1)` never consumes two waiters. The `woken` flag also decides the return value: 0 if and only if a wake claimed the waiter; `ETIMEDOUT` only when none did *and* the deadline has passed. Lock order is always `FUTEX_TABLE → RUN_QUEUE`.
 
 ### Keying
 
-A `FUTEX_PRIVATE_FLAG` futex is keyed by `(tgid, uaddr)` (`key_matches`): the threads of a group share one address space, and the same address in another process is a different futex. Shared (non-private) futexes match by address alone; a physical-address key is deferred.
+The key is `FutexKey` (`futex_key`, like Linux's `get_futex_key`). A `FUTEX_PRIVATE_FLAG` futex, or one in a private mapping, is keyed by (thread group, address): the same address in another process is a different futex. In a shared mapping the key is (object, offset): the shared anonymous object, the tmpfs/memfd object or the page-cache file, so mappings at different addresses meet. Only device memory and files without cached pages are keyed by physical address. A waiter holds no reference on the object; the identities of anonymous and tmpfs objects are serial numbers that are never used again, so a waiter whose mapping has gone can't be woken through a later object.
 
 ### Operations
 
@@ -70,6 +70,8 @@ A `FUTEX_PRIVATE_FLAG` futex is keyed by `(tgid, uaddr)` (`key_matches`): the th
 | `FUTEX_WAKE_OP` | 5 | Change `*uaddr2`, wake `val` waiters of `uaddr`, and `val2` of `uaddr2` if the old value compares. The change is made before the wakes, with no lock held |
 | `FUTEX_WAIT_REQUEUE_PI`, `FUTEX_CMP_REQUEUE_PI` | 11, 12 | A condition variable with a PI mutex (below) |
 | anything else | | `ENOSYS` |
+
+An unaligned word is `EINVAL` and one outside user space `EFAULT`, also for the wakes, which don't read it. As on Linux a wake count of 0 or less releases one waiter. The kernel exchanges a lock word (`FUTEX_UNLOCK_PI`, `FUTEX_CMP_REQUEUE_PI`) or the word of `FUTEX_WAKE_OP` with a bounded number of attempts, with chances for others to run in between; a word that never holds still gives `EAGAIN`.
 
 `futex_waitv(2)` (number 449) waits on up to 128 32-bit futexes, private or shared, with an absolute timeout on `CLOCK_MONOTONIC` or `CLOCK_REALTIME`, and returns the index of one that was woken (the last one if there are several, as on Linux). All its slots are registered before the values are read. Its entries are on the caller's kernel stack and in the futex table only, so `remove_waiter` is all the cleanup for a task killed in it.
 
@@ -170,11 +172,10 @@ Two October 2026 hangs and a leak were not kernel bugs, and are recorded here be
 
 ## Limitations and open work
 
-- **Shared futexes are keyed by virtual address**, not physical page: two processes sharing a `MAP_SHARED` futex word at *different* addresses will not wake each other, and non-private waiters at the same address in unrelated processes can be woken spuriously (harmless — waiters re-check).
 - No robust-list support (`set_robust_list` is not implemented): a thread that dies holding a robust mutex is not recovered.
 - PI futexes have no priority inheritance and no fair handoff.
 - `futex_wake`, `futex_wait` and `futex_requeue` (454 to 456) are not implemented, nor are NUMA futexes.
-- The 4096 slots for masks, requeue-PI and `futex_waitv` are shared by the whole system, without a limit per user.
+- The slots for masks, requeue-PI and `futex_waitv` are limited to 16384 for the system and 8192 for a user (counted by `uid % 1024`); Linux has no such limit.
 - A `CLOCK_REALTIME` `BITSET` deadline is translated to monotonic once, so a clock step while the waiter is stopped is not re-applied on the restart.
 - rseq: flags in the critical-section descriptor and in the area are ignored and the section still aborts. Linux 7.2 does the same (checked 2026-10-20); 6.x made unknown bits a SIGSEGV.
 
@@ -188,7 +189,7 @@ Two October 2026 hangs and a leak were not kernel bugs, and are recorded here be
 | rseq registration, cpu_id updates, critical-section abort | [sched/src/rseq.rs](../../sched/src/rseq.rs) |
 | Restart block, `CLEARTID` wake on exit | [sched/src/lib.rs](../../sched/src/lib.rs) |
 
-Regression suites: `futextest` (keying, robust lists, PI hand-off, `wake_bitset`, `wake_op`, `requeue_pi`, `waitv`, `waitv_killed`); `pthreadtest` (create/join, contended mutex, condvar, TSD destructors, cleanup handlers); `smpwaketest` (lost-wake probes under SMP load); `spawnwedge` (`CLONE_PARENT_SETTID` and fork/`posix_spawn` from threads); `sigtest` futex cases (`futex_wait_restart_stress`, `futex_timed_signal_stress`, `futex_wait_bitset_signal`, wake-race; `sigtest futex N` and `sigtest futexab N` run them in loops); `sigtest stoprem` (timed waits resume the original deadline after stop/continue); `wakepolltest` (`FUTEX_WAIT_BITSET` absolute and past-deadline); `timertest futex_wait_relative_3ms`; `syscalltest` rseq cases (registration rules, `cpu_id`, abort on signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime).
+Regression suites: `futextest` (keying, robust lists, PI hand-off, `wake_bitset`, `wake_op`, `busy_word`, `requeue_pi`, `waitv`, `waitv_killed`); `pthreadtest` (create/join, contended mutex, condvar, TSD destructors, cleanup handlers); `smpwaketest` (lost-wake probes under SMP load); `spawnwedge` (`CLONE_PARENT_SETTID` and fork/`posix_spawn` from threads); `sigtest` futex cases (`futex_wait_restart_stress`, `futex_timed_signal_stress`, `futex_wait_bitset_signal`, wake-race; `sigtest futex N` and `sigtest futexab N` run them in loops); `sigtest stoprem` (timed waits resume the original deadline after stop/continue); `wakepolltest` (`FUTEX_WAIT_BITSET` absolute and past-deadline); `timertest futex_wait_relative_3ms`; `syscalltest` rseq cases (registration rules, `cpu_id`, abort on signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime).
 
 ## See also
 

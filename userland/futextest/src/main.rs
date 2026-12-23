@@ -1508,6 +1508,21 @@ fn wake_bitset() -> bool {
     c.eq("timeout", futex(&W, FUTEX_WAIT_BITSET | FUTEX_PRIVATE, 0, &mono_plus(30), 4), -(ETIMEDOUT as i64));
     c.eq("value", futex(&W, FUTEX_WAIT_BITSET | FUTEX_PRIVATE, 7, &mono_plus(5000), 4), -EAGAIN);
     c.eq("nobody left", wake(u32::MAX), 0);
+    // A count of 0 or less releases one waiter.
+    let w: Vec<Waiter> = (0..4).map(|_| wait(2)).collect();
+    for (op, n) in [(FUTEX_WAKE, 0), (FUTEX_WAKE_BITSET, 0), (FUTEX_WAKE, u32::MAX), (FUTEX_WAKE_BITSET, i32::MIN as u32)] {
+        c.eq(&format!("op {} count {}", op, n as i32), futex(&W, op | FUTEX_PRIVATE, n, core::ptr::null(), 2), 1);
+    }
+    for x in w { c.eq("waiter", x.result(), 0); }
+    // The address is looked at although a wake doesn't read it.
+    for op in [FUTEX_WAKE, FUTEX_WAKE_BITSET] {
+        for private in [0, FUTEX_PRIVATE] {
+            let at = |a: usize| futex(a as *const AtomicU32, op | private, 1, core::ptr::null(), 1);
+            c.eq(&format!("op {} unaligned", op), at(&W as *const _ as usize + 2), -EINVAL);
+            c.eq(&format!("op {} outside user space", op), at(0xffff_8000_0000_0000), -EFAULT);
+        }
+    }
+    c.eq("negative requeue", futex6(&W, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 0, u32::MAX as usize, &W, 0), -EINVAL);
     c.report("wake_bitset")
 }
 
@@ -1612,6 +1627,32 @@ fn requeue_pi() -> bool {
     c.report("requeue_pi")
 }
 
+/// FUTEX_UNLOCK_PI and FUTEX_WAKE_OP come to an end while another thread keeps
+/// changing the word.
+fn busy_word() -> bool {
+    static L: AtomicU32 = AtomicU32::new(0);
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let h: Vec<_> = (0..2).map(|_| thread::spawn(|| while STOP.load(SeqCst) == 0 { L.fetch_xor(FUTEX_WAITERS, SeqCst); })).collect();
+    let t0 = Instant::now();
+    let mut n = 0;
+    while n < 2000 && t0.elapsed() < Duration::from_secs(5) {
+        n += 1;
+        L.store(gettid(), SeqCst);
+        let r = futex(&L, FUTEX_UNLOCK_PI | FUTEX_PRIVATE, 0, core::ptr::null(), 0);
+        c.ok("unlock", r == 0 || r == -EAGAIN);
+        c.ok("still owned", r != 0 || L.load(SeqCst) & TID_MASK == 0);
+        // Add 1 to the word, no wake for its value.
+        let r = futex6(&STOP, FUTEX_WAKE_OP | FUTEX_PRIVATE, 1, 1, &L, 1 << 28 | 1 << 12);
+        c.ok("wake op", r == 0 || r == -EAGAIN);
+        if c.0.len() > 3 { break; }
+    }
+    c.ok("too slow", t0.elapsed() < Duration::from_secs(30));
+    STOP.store(1, SeqCst);
+    for x in h { let _ = x.join(); }
+    c.report("busy_word")
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Waitv { val: u64, uaddr: u64, flags: u32, reserved: u32 }
@@ -1669,8 +1710,9 @@ fn waitv() -> bool {
 }
 
 /// 40 processes with two threads in futex_waitv on 128 shared words each are
-/// killed. No waiter may be left on the words, and the kernel must still have
-/// room for a wait on 128.
+/// killed, then 200 with eight threads that are just on their way into the call.
+/// No waiter may be left on the words, and the kernel must still have room for a
+/// wait on 128.
 fn waitv_killed() -> bool {
     let mut c = Check(Vec::new());
     let base = map(4096, MAP_SHARED | MAP_ANON, -1);
@@ -1692,6 +1734,30 @@ fn waitv_killed() -> bool {
         thread::sleep(Duration::from_millis(10));
         unsafe { kill(pid, SIGKILL); }
         c.eq(&format!("round {} status", round), wait_child(pid) as i64, 128 + SIGKILL as i64);
+    }
+    for round in 0..200u64 {
+        ready.store(0, SeqCst);
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            for _ in 0..8 {
+                let w = v.clone();
+                // Short timeouts: in and out of the call all the time.
+                thread::spawn(move || -> () {
+                    loop {
+                        waitv_call(&w, 0, Some(Timespec { tv_sec: 0, tv_nsec: 1 }), 1);
+                        waitv_call(&w, 0, Some(mono_plus(1)), 1);
+                    }
+                });
+            }
+            ready.store(1, SeqCst);
+            waitv_call(&v, 0, None, 1);
+            unsafe { _exit(1); }
+        }
+        c.ok("child not ready", spin_until(ready, 10000));
+        thread::sleep(Duration::from_micros(round * 37 % 3000));
+        unsafe { kill(pid, SIGKILL); }
+        c.eq(&format!("entering, round {} status", round), wait_child(pid) as i64, 128 + SIGKILL as i64);
+        if c.0.len() > 3 { break; }
     }
     let left: i64 = (0..128).map(|i| futex(word(unsafe { base.add(i * 4) }), FUTEX_WAKE, 1000, core::ptr::null(), 0)).sum();
     c.eq("waiters left", left, 0);
@@ -1734,6 +1800,7 @@ fn main() {
         ("pi_dead_owner", pi_dead_owner),
         ("wake_bitset", wake_bitset),
         ("wake_op", wake_op),
+        ("busy_word", busy_word),
         ("requeue_pi", requeue_pi),
         ("waitv", waitv),
         ("waitv_killed", waitv_killed),

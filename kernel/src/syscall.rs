@@ -6204,6 +6204,19 @@ fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realti
     ERESTART_RESTARTBLOCK
 }
 
+/// Is `uaddr` an address for a futex word? It has to be in user space even for a
+/// wake, which doesn't read it: the kernel's own futexes have keys as well. NULL is
+/// left to the access, since a private wake on it is no error.
+fn futex_word_ok(uaddr: usize) -> Result<(), isize> {
+    if uaddr & 3 != 0 { return Err(-22); }
+    if !ua::user_range_ok(uaddr, 4) { return Err(-14); }
+    Ok(())
+}
+
+/// How many waiters FUTEX_WAKE and its relatives release for the count `n`:
+/// Linux compares after each wake, so 0 and negative counts stand for one.
+fn futex_wake_count(n: u32) -> u32 { (n as i32).max(1) as u32 }
+
 fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: usize, val3: usize) -> isize {
     // Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256). The
     // clock flag matters for FUTEX_WAIT_BITSET only: its absolute deadline is
@@ -6221,6 +6234,7 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
     // reuses freed ranges per address space two processes running the same
     // code lay their heaps out at the same addresses (lane vmreuse2).
     let private = op & FUTEX_PRIVATE_FLAG != 0;
+    if let Err(e) = futex_word_ok(uaddr) { return e; }
     match cmd {
         // FUTEX_WAIT and FUTEX_WAIT_BITSET. The bitset form has a mask in
         // val3 that FUTEX_WAKE_BITSET compares with its own; the libcs pass
@@ -6254,7 +6268,6 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // deliberately does NOT happen under the FUTEX_TABLE lock: the
             // read can take a demand-paging fault, and `handle_page_fault`
             // re-enters the scheduler.  See the sched::futex module docs.
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             let mask = if cmd == FUTEX_WAIT_BITSET { val3 as u32 } else { u32::MAX };
             if mask == 0 { return -22; }
             // timeout_ptr is a `struct timespec`; NULL means no timeout (block
@@ -6315,23 +6328,21 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         }
         1 => {
             // FUTEX_WAKE: wake up to `val` tasks sleeping on `uaddr`.
-            sched::futex_wake_keyed(uaddr, val as u32, private) as isize
+            sched::futex_wake_keyed(uaddr, futex_wake_count(val as u32), private)
         }
         10 => {
             // FUTEX_WAKE_BITSET: only waiters whose mask meets val3.
             if val3 as u32 == 0 { return -22; }
-            sched::futex_wake_bitset(uaddr, val as u32, private, val3 as u32)
+            sched::futex_wake_bitset(uaddr, futex_wake_count(val as u32), private, val3 as u32)
         }
         5 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
             futex_wake_op(uaddr, uaddr2, val as u32, timeout_ptr as u32, val3 as u32, private)
         }
         11 => {
             // FUTEX_WAIT_REQUEUE_PI: the timeout is absolute, as for
             // FUTEX_WAIT_BITSET.
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
             if uaddr == uaddr2 { return -22; }
             let mut realtime = None;
             let mut deadline = None;
@@ -6359,15 +6370,14 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         }
         12 => {
             // FUTEX_CMP_REQUEUE_PI: wakes exactly one, moves up to val2 more.
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
             if val as u32 != 1 || (timeout_ptr as i32) < 0 || uaddr == uaddr2 { return -22; }
             futex_cmp_requeue_pi(uaddr, uaddr2, timeout_ptr as u32, val3 as u32, private)
         }
         3 | 4 => {
             // FUTEX_REQUEUE = 3, FUTEX_CMP_REQUEUE = 4
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if (val as i32) < 0 || (timeout_ptr as i32) < 0 { return -22; }
             if cmd == 4 {
                 let current = match sched::uaccess::read_user::<u32>(uaddr) { Some(v) => v, None => return -14 };
                 if current != val3 as u32 {
@@ -6379,7 +6389,6 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         // FUTEX_LOCK_PI = 6, FUTEX_UNLOCK_PI = 7, FUTEX_TRYLOCK_PI = 8,
         // FUTEX_LOCK_PI2 = 13: see futex_lock_pi.
         6 | 13 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             // LOCK_PI's timeout is an absolute CLOCK_REALTIME instant (the
             // flag is implied); LOCK_PI2's is CLOCK_MONOTONIC unless
             // FUTEX_CLOCK_REALTIME is passed.
@@ -6396,11 +6405,9 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             futex_lock_pi(uaddr, private, deadline, false)
         }
         8 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_lock_pi(uaddr, private, None, true)
         }
         7 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_unlock_pi(uaddr, private)
         }
         _ => -38, // ENOSYS
@@ -6418,26 +6425,46 @@ fn futex_wake_op(uaddr: usize, uaddr2: usize, n: u32, n2: u32, enc: u32, private
     let sext12 = |v: u32| ((v << 20) as i32) >> 20;
     let mut arg = sext12(enc >> 12);
     if enc >> 31 != 0 { arg = 1i32 << (arg & 31); }
-    let cmparg = sext12(enc);
     // Bad addresses are reported before anything is changed.
     if let Err(e) = sched::futex_key(uaddr, private) { return e; }
     if let Err(e) = sched::futex_key(uaddr2, private) { return e; }
-    let old = loop {
-        let Some(old) = ua::load_user_u32(uaddr2) else { return -14 };
+    // Killed after the change and before the wakes, the caller would leave the
+    // waiters of another process asleep. The exchange has a bound, since the
+    // word can be changed all the time; outside of the section it goes on.
+    let mut tries = 0u32;
+    sched::ksync::must_finish_begin();
+    let r = loop {
+        if tries == 1 << 17 { break -11; }
+        tries += 1;
+        if tries % 128 == 0 {
+            sched::ksync::must_finish_end();
+            sched::kthread::cond_resched();
+            if sched::signal::stop_or_exit_pending() { return -11; }
+            sched::ksync::must_finish_begin();
+        }
+        let Some(old) = ua::load_user_u32(uaddr2) else { break -14 };
         let new = match (enc >> 28) & 7 {
             0 => arg as u32,
             1 => old.wrapping_add(arg as u32),
             2 => old | arg as u32,
             3 => old & !(arg as u32),
             4 => old ^ arg as u32,
-            _ => return -38,
+            _ => break -38,
         };
         match ua::cmpxchg_user_u32(uaddr2, old, new) {
-            None => return -14,
-            Some(seen) if seen == old => break old as i32,
-            Some(_) => {}
+            None => break -14,
+            Some(seen) if seen == old => {}
+            Some(_) => continue,
         }
+        break futex_wake_op_wakes(uaddr, uaddr2, n, n2, old as i32, enc, private);
     };
+    sched::ksync::must_finish_end();
+    r
+}
+
+/// The second half of [`futex_wake_op`], with the word's `old` value.
+fn futex_wake_op_wakes(uaddr: usize, uaddr2: usize, n: u32, n2: u32, old: i32, enc: u32, private: bool) -> isize {
+    let cmparg = ((enc << 20) as i32) >> 20;
     let hit = match (enc >> 24) & 15 {
         0 => old == cmparg,
         1 => old != cmparg,
@@ -6447,9 +6474,9 @@ fn futex_wake_op(uaddr: usize, uaddr2: usize, n: u32, n2: u32, enc: u32, private
         5 => old >= cmparg,
         _ => return -38,
     };
-    let a = sched::futex_wake_keyed(uaddr, n, private);
+    let a = sched::futex_wake_keyed(uaddr, futex_wake_count(n), private);
     if a < 0 || !hit { return a; }
-    let b = sched::futex_wake_keyed(uaddr2, n2, private);
+    let b = sched::futex_wake_keyed(uaddr2, futex_wake_count(n2), private);
     if b < 0 { a } else { a + b }
 }
 
@@ -6528,7 +6555,14 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     let cas = |old: u32, new: u32| -> Result<bool, isize> {
         match ua::cmpxchg_user_u32(uaddr, old, new) { Some(s) => Ok(s == old), None => Err(-14) }
     };
+    let mut rounds = 0u32;
     loop {
+        // The word can be changed all the time: stay interruptible.
+        rounds = rounds.wrapping_add(1);
+        if rounds % 128 == 0 {
+            sched::kthread::cond_resched();
+            if sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending() { return ERESTARTSYS; }
+        }
         let w = match ua::load_user_u32(uaddr) { Some(v) => v, None => return -14 };
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 {
@@ -6580,9 +6614,10 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
 }
 
 /// Make the owner of the PI lock word at `uaddr` unlock through the kernel.
-/// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task.
+/// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task, EAGAIN if
+/// the word kept changing.
 fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
-    loop {
+    for _ in 0..128 {
         let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 { return Ok(false); }
@@ -6594,6 +6629,7 @@ fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
         if w & FUTEX_WAITERS != 0 { return Ok(true); }
         if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Ok(true); }
     }
+    Err(-11)
 }
 
 /// FUTEX_CMP_REQUEUE_PI: the waiters of FUTEX_WAIT_REQUEUE_PI on `uaddr` become

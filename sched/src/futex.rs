@@ -6,8 +6,8 @@
 //! virtual address) — the threads of a group share one address space, and
 //! the same address in another process is a different futex. A shared futex
 //! in a `MAP_SHARED` mapping is (backing object, offset): the shared
-//! anonymous object, the page-cache file, or (memfd/tmpfs frames) the
-//! physical byte — so two processes, or two mappings of one object at
+//! anonymous object, the page-cache file, the memfd/tmpfs object, or (device
+//! memory) the physical byte — so two processes, or two mappings of one object at
 //! different addresses, meet on the same futex. Kernel addresses (the
 //! kernel's own futex-backed mutexes, `mutex.rs`) are global.
 //!
@@ -56,7 +56,7 @@ use spin::Mutex;
 /// The identity of a futex (see the module docs and [`futex_key`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FutexKey {
-    /// 0: (thread group `a`, address `b`); 1..=3: shared memory, see
+    /// 0: (thread group `a`, address `b`); 1..=3 and 5: shared memory, see
     /// `mm::vmm::AddressSpace::futex_backing`; 4: kernel address `b`.
     kind: u8,
     a:    u64,
@@ -142,9 +142,15 @@ const MAX_FUTEX_WAITERS: usize = crate::runqueue::MAX_TASKS;
 const NIL: u16 = u16::MAX;
 /// Further slots, behind the ones of the plain waiters, for the waits that need
 /// more than [`FutexWaiter`] holds (a bit mask, a requeue target) or more than
-/// one slot per task (futex_waitv). They are first come, first served: with none
-/// left such a call answers ENOMEM, and a plain wait is not affected.
-const EXT_WAITERS: usize = 4096;
+/// one slot per task (futex_waitv). With none left, or [`EXT_PER_USER`] of them
+/// in use by the caller's user, such a call answers ENOMEM; a plain wait is not
+/// affected.
+const EXT_WAITERS: usize = 16384;
+/// Of the `EXT_WAITERS` slots, those that one user (other than root) can have:
+/// 64 threads in a futex_waitv of 128 futexes.
+const EXT_PER_USER: u16 = 8192;
+/// Users are counted by `uid % EXT_USERS`; two that meet there share the limit.
+const EXT_USERS: usize = 1024;
 const ALL_WAITERS: usize = MAX_FUTEX_WAITERS + EXT_WAITERS;
 const _: () = assert!(ALL_WAITERS < NIL as usize && MAX_FUTEX_WAITERS % 64 == 0 && EXT_WAITERS % 64 == 0);
 /// FUTEX_BITSET_MATCH_ANY: the mask of every waiter in a plain slot.
@@ -156,11 +162,13 @@ struct WaitAux {
     /// FUTEX_WAIT_BITSET's mask: FUTEX_WAKE_BITSET skips the waiter if it has
     /// no bit in common with its own.
     mask:   u32,
+    /// The user that the slot is counted for.
+    uid:    u32,
     /// FUTEX_WAIT_REQUEUE_PI: the lock word it may be requeued to.
     target: FutexKey,
 }
 
-const AUX_NONE: WaitAux = WaitAux { mask: MATCH_ANY, target: FutexKey { kind: KEY_KERNEL, a: 0, b: 0 } };
+const AUX_NONE: WaitAux = WaitAux { mask: MATCH_ANY, uid: 0, target: FutexKey { kind: KEY_KERNEL, a: 0, b: 0 } };
 
 /// Hash buckets, keyed by the futex key.
 const FUTEX_BUCKETS: usize = 256;
@@ -185,6 +193,8 @@ struct FutexTable {
     used: [u64; ALL_WAITERS / 64],
     /// Of slot `MAX_FUTEX_WAITERS + i`.
     aux: [WaitAux; EXT_WAITERS],
+    /// Slots with a [`WaitAux`] in use, by `uid % EXT_USERS`.
+    by_user: [u16; EXT_USERS],
 }
 
 #[inline]
@@ -203,6 +213,7 @@ impl FutexTable {
             tail: [NIL; FUTEX_BUCKETS],
             used: [0; ALL_WAITERS / 64],
             aux: [AUX_NONE; EXT_WAITERS],
+            by_user: [0; EXT_USERS],
         }
     }
 
@@ -237,11 +248,15 @@ impl FutexTable {
         Some(i)
     }
 
-    /// [`insert`](Self::insert) into the slots with a [`WaitAux`].
+    /// [`insert`](Self::insert) into the slots with a [`WaitAux`]; `None` also
+    /// if the user has [`EXT_PER_USER`] already.
     fn insert_ext(&mut self, w: FutexWaiter, aux: WaitAux) -> Option<usize> {
+        let user = aux.uid as usize % EXT_USERS;
+        if aux.uid != 0 && self.by_user[user] >= EXT_PER_USER { return None; }
         let k = (MAX_FUTEX_WAITERS / 64..ALL_WAITERS / 64).find(|&k| self.used[k] != u64::MAX)?;
         let i = k * 64 + (!self.used[k]).trailing_zeros() as usize;
         self.aux[i - MAX_FUTEX_WAITERS] = aux;
+        self.by_user[user] += 1;
         self.used[i / 64] |= 1u64 << (i % 64);
         self.slot[i] = Some(w);
         self.link_tail(i);
@@ -258,6 +273,9 @@ impl FutexTable {
         self.unlink(i);
         self.slot[i] = None;
         self.used[i / 64] &= !(1u64 << (i % 64));
+        if i >= MAX_FUTEX_WAITERS {
+            self.by_user[self.aux[i - MAX_FUTEX_WAITERS].uid as usize % EXT_USERS] -= 1;
+        }
     }
 
     /// Move waiter `i` to `key2`'s chain (at its tail).
@@ -346,7 +364,7 @@ pub fn futex_wait_bitset(uaddr: usize, expected: u32, deadline: Option<u64>, rt:
                          mask: u32) -> isize {
     let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
     if mask == MATCH_ANY { return wait_key(key, uaddr, expected, deadline, rt, PI_NO, None); }
-    wait_key(key, uaddr, expected, deadline, rt, PI_NO, Some(&WaitAux { mask, ..AUX_NONE }))
+    wait_key(key, uaddr, expected, deadline, rt, PI_NO, Some(&WaitAux { mask, uid: super::current_uid(), ..AUX_NONE }))
 }
 
 /// [`futex_wait_requeue_pi`]'s "you were moved to the lock word, and nobody
@@ -365,7 +383,7 @@ pub fn futex_wait_requeue_pi(uaddr: usize, expected: u32, deadline: Option<u64>,
     let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
     let target = match futex_key(uaddr2, private) { Ok(k) => k, Err(e) => return e };
     if key == target { return -22; }
-    wait_key(key, uaddr, expected, deadline, rt, PI_WAIT_RQ, Some(&WaitAux { mask: MATCH_ANY, target }))
+    wait_key(key, uaddr, expected, deadline, rt, PI_WAIT_RQ, Some(&WaitAux { mask: MATCH_ANY, uid: super::current_uid(), target }))
 }
 
 /// [`futex_wait_intr`]'s result for a FUTEX_LOCK_PI waiter that
@@ -669,11 +687,12 @@ fn waitv_clear(tbl: &mut FutexTable, ents: &mut [WaitvEntry], pid: u32) {
 /// that a task killed in here needs.
 pub fn futex_wait_multiple(ents: &mut [WaitvEntry], mono_deadline: Option<u64>, rt: Option<u64>) -> isize {
     let pid = current_pid();
+    let aux = WaitAux { uid: super::current_uid(), ..AUX_NONE };
     let mut err = 0;
     for e in ents.iter_mut() {
         let key = match futex_key(e.uaddr, e.private) { Ok(k) => k, Err(n) => { err = n; break; } };
         let w = FutexWaiter { pid, uaddr: e.uaddr, key, pi: PI_NO, handoff: 0, woken: false, tidy: false };
-        match FUTEX_TABLE.lock().insert_ext(w, AUX_NONE) {
+        match FUTEX_TABLE.lock().insert_ext(w, aux) {
             Some(i) => e.idx = i as u16,
             None    => { err = -12; break; }
         }
@@ -928,8 +947,11 @@ pub fn futex_has_waiters(uaddr: usize, private: bool, except: u32) -> bool {
 /// killed before the commit (its slot vanishes) has the lock handed on to
 /// the next one, or released: only the owner ever rewrites the TID bits, so
 /// the word can still be rewritten safely.
+///
+/// User space can change the word all the time, so the exchange has a bound.
+/// After it the claim is taken back, and the whole is tried again later; -EAGAIN
+/// if that doesn't help either, or if the caller is being killed.
 pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
-    const WAITERS: u32 = 0x8000_0000;
     const TID_MASK: u32 = 0x3fff_ffff;
     let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
     // The word is only touched through the fault-tolerant uaccess helpers,
@@ -939,6 +961,23 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
         Some(w) if w & TID_MASK != tid => return -1, // EPERM
         Some(_) => {}
     }
+    for _ in 0..1000 {
+        // Killed between the steps, the caller would leave the claimed waiter
+        // asleep for good.
+        crate::ksync::must_finish_begin();
+        let r = unlock_pi_round(uaddr, key);
+        crate::ksync::must_finish_end();
+        if let Some(r) = r { return r; }
+        crate::kthread::cond_resched();
+        if super::signal::stop_or_exit_pending() { break; }
+    }
+    -11
+}
+
+/// The steps of [`futex_unlock_pi`]. `None`: the word kept changing, and nothing
+/// is claimed.
+fn unlock_pi_round(uaddr: usize, key: FutexKey) -> Option<isize> {
+    const WAITERS: u32 = 0x8000_0000;
     loop {
         // Step 1: claim the first unclaimed PI waiter.
         let pick = {
@@ -961,28 +1000,29 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
         };
         // Step 2: the word names the new owner (or nobody). Only the owner
         // changes the TID bits; lockers only add FUTEX_WAITERS, so retry the
-        // cas until it lands. FUTEX_OWNER_DIED goes with the old ownership.
+        // cas (up to a bound). FUTEX_OWNER_DIED goes with the old ownership.
+        // An unreadable word ends it too: step 3 still releases the waiter.
         let new = match pick { Some((_, p)) => crate::pidns::own_v(p) | WAITERS, None => 0 };
-        let mut faulted = false;
-        loop {
-            let Some(w) = crate::uaccess::load_user_u32(uaddr) else { faulted = true; break };
-            match crate::uaccess::cmpxchg_user_u32(uaddr, w, new) {
-                Some(seen) if seen == w => break,
-                Some(_) => continue,
-                None => { faulted = true; break }
-            }
-        }
-        let _ = faulted; // the hand-off below still releases the picked waiter
+        let done = (0..128).any(|_| {
+            let Some(w) = crate::uaccess::load_user_u32(uaddr) else { return true };
+            crate::uaccess::cmpxchg_user_u32(uaddr, w, new).is_none_or(|seen| seen == w)
+        });
         let Some((idx, pid)) = pick else {
+            if !done { return None; }
             wake_key::<false>(key, 1, MATCH_ANY);
-            return 0;
+            return Some(0);
         };
-        // Step 3: commit and release the new owner.
+        // Step 3: commit and release the new owner; or take the claim back, and
+        // the waiter, made runnable all the same, queues again.
         let committed = {
             let mut tbl = FUTEX_TABLE.lock();
             let mut rq  = RUN_QUEUE.lock();
             let ours = match tbl.slot[idx].as_mut() {
-                Some(w) if w.pid == pid && w.handoff == 1 => { w.handoff = 2; true }
+                Some(w) if w.pid == pid && w.handoff == 1 => {
+                    w.woken = done;
+                    w.handoff = if done { 2 } else { 0 };
+                    true
+                }
                 _ => false,
             };
             if ours {
@@ -991,6 +1031,7 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
                         t.set_state(TaskState::Ready);
                         t.blocked_futex = 0;
                         t.poll_deadline = u64::MAX;
+                        t.rt_wait = 0;
                     }
                 }
                 rq.flush_woken();
@@ -999,8 +1040,9 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
         };
         if committed {
             super::wake_up_an_idle_cpu();
-            return 0;
+            return done.then_some(0);
         }
+        if !done { return None; }
         // The claimed waiter was torn down before it could take the lock:
         // hand it to the next one.
     }
@@ -1017,18 +1059,28 @@ pub fn task_exists(pid: u32) -> bool {
 ///
 /// Used when a thread is force-killed while `Blocked` in `futex_wait` (e.g.
 /// a sibling reaped by `exit_group`'s group-kill loop, see
-/// `kill_next_group_member` in lib.rs) — its `FUTEX_TABLE` slot would
+/// `kill_next_group_member` in lib.rs), or reaped by the dispatch loop because
+/// the kill came just before its switch — its `FUTEX_TABLE` slot would
 /// otherwise linger forever since it will never reach the wake path itself.
+///
+/// A locker of a PI lock that was woken to take the free lock, and never will,
+/// passes that wake on: the next one in the queue has no other.
 pub fn remove_waiter(pid: u32) {
+    let mut pass = None;
     let mut tbl = FUTEX_TABLE.lock();
     for k in 0..tbl.used.len() {
         let mut bits = tbl.used[k];
         while bits != 0 {
             let i = k * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if tbl.slot[i].map(|w| w.pid) == Some(pid) { tbl.free(i); }
+            let Some(w) = tbl.slot[i] else { continue };
+            if w.pid != pid { continue; }
+            if w.woken && w.handoff == 0 && w.pi & PI_LOCKER != 0 { pass = Some(w.key); }
+            tbl.free(i);
         }
     }
+    drop(tbl);
+    if let Some(key) = pass { wake_key::<false>(key, 1, MATCH_ANY); }
 }
 
 /// Requeue waiters from `uaddr` to `uaddr2`.
