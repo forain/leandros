@@ -47,7 +47,9 @@ struct Shared {
 
 static HW: sched::ksync::KMutex<Option<Shared>> = sched::ksync::KMutex::new(None);
 static HW_FAILED: AtomicBool = AtomicBool::new(false);
-static POOL: Mutex<Vec<DmaBuf>> = Mutex::new(Vec::new());
+/// Buffers of finished frames, each with the session that filled it.
+static POOL: Mutex<Vec<(u64, DmaBuf)>> = Mutex::new(Vec::new());
+static NEXT_SESSION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 /// Two decode sessions at a time (a `Sequencer` is ~250 KiB, so they are static).
 static SEQS: [sched::ksync::KMutex<Sequencer>; 2] = [sched::ksync::KMutex::new(Sequencer::new()), sched::ksync::KMutex::new(Sequencer::new())];
 static SEQ_USED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -67,6 +69,7 @@ struct FrameBuf {
     y: Option<DmaBuf>,
     mv: Option<DmaBuf>,
     geom: Geom,
+    session: u64,
 }
 
 impl FrameBuf {
@@ -78,19 +81,26 @@ impl Drop for FrameBuf {
     fn drop(&mut self) {
         let mut pool = POOL.lock();
         for b in [self.y.take(), self.mv.take()].into_iter().flatten() {
-            if pool.len() < POOL_MAX { pool.push(b); } else { b.free(); }
+            if pool.len() < POOL_MAX { pool.push((self.session, b)); } else { b.free(); }
         }
     }
 }
 
-/// Pooled frame/mv buffers are matched on their page-rounded usable length and their name.
-fn pool_alloc(len: usize, name: &'static str) -> Option<DmaBuf> {
-    {
+/// Pooled frame/mv buffers are matched on their page-rounded usable length and their name. One that
+/// `session` filled itself comes back as it is, any other one zeroed.
+fn pool_alloc(len: usize, name: &'static str, session: u64) -> Option<DmaBuf> {
+    let found = {
         let mut pool = POOL.lock();
         let want = sizing::align_up(len.max(1), 4096);
-        if let Some(i) = pool.iter().position(|b| b.len == want && b.name == name) { return Some(pool.swap_remove(i)); }
+        let fits = |b: &DmaBuf| b.len == want && b.name == name;
+        pool.iter().position(|(s, b)| *s == session && fits(b)).or_else(|| pool.iter().position(|(_, b)| fits(b))).map(|i| pool.swap_remove(i))
+    };
+    let Some((owner, mut b)) = found else { return DmaBuf::alloc_named(len, DMA_LIMIT, name) };
+    if owner != session {
+        b.bytes_mut().fill(0);
+        b.flush();
     }
-    DmaBuf::alloc_named(len, DMA_LIMIT, name)
+    Some(b)
 }
 
 /// Make `slot` at least `need` bytes (never shrinks). The hardware must be idle (or the buffer leaked).
@@ -116,10 +126,12 @@ struct HevcBe {
     staged: Option<DmaBuf>,
     /// The hardware may still be writing (timeout/overrun): nothing it was given is ever freed.
     leaked: bool,
+    /// Names this session's buffers in `POOL`.
+    session: u64,
 }
 
 impl HevcBe {
-    fn new() -> HevcBe { HevcBe { frames: core::array::from_fn(|_| None), outq: VecDeque::new(), staged: None, leaked: false } }
+    fn new() -> HevcBe { HevcBe { session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed), frames: core::array::from_fn(|_| None), outq: VecDeque::new(), staged: None, leaked: false } }
     fn unstage(&mut self) { if let Some(b) = self.staged.take() { b.free(); } }
 }
 
@@ -171,10 +183,10 @@ impl HevcBe {
         let g = job.geom;
         if g.w == 0 || g.h == 0 || g.w > 4096 || g.h > 4096 { return false; }
         let (cs, hh, bytes) = sand_layout(g.w, g.h);
-        let Some(y) = pool_alloc(bytes, "frame") else { return false };
-        let mv = if job.need_mv { pool_alloc(sizing::colmv_picsize(g.w, g.h), "mv") } else { None };
+        let Some(y) = pool_alloc(bytes, "frame", self.session) else { return false };
+        let mv = if job.need_mv { pool_alloc(sizing::colmv_picsize(g.w, g.h), "mv", self.session) } else { None };
         if job.need_mv && mv.is_none() { y.free(); return false; }
-        let cur = Arc::new(FrameBuf { y: Some(y), mv, geom: g });
+        let cur = Arc::new(FrameBuf { y: Some(y), mv, geom: g, session: self.session });
         let mut hwg = HW.lock();
         let Some(sh) = hwg.as_mut() else { return false };
         let (pu_b, co_b) = sizing::pu_coeff_sizes(g.w, g.h);
@@ -293,14 +305,15 @@ impl StreamDec for Session {
     fn pending(&self) -> usize { self.be.outq.len() }
     fn take(&mut self, dst: &mut [u8], bpl: u32, coded_h: u32) -> Option<((u64, u64), bool)> {
         let o = self.be.outq.pop_front()?;
-        if dst.is_empty() { return Some((o.ts, true)); }
+        // A picture that failed has no image to show: the buffer goes out empty, with the error flag.
+        if dst.is_empty() || o.err { return Some((o.ts, true)); }
         let Some(y) = o.f.y.as_ref() else { return Some((o.ts, true)) };
         y.flush();
         let g = o.f.geom;
         let (cs, hh, _) = sand_layout(g.w, g.h);
         let ok = desand_nv12(y.bytes(), cs, hh, &g, dst, bpl as usize, coded_h as usize);
         drivers::bcm2712_dma40::dcache_clean_inval(dst.as_ptr() as usize, dst.len());
-        Some((o.ts, o.err || !ok))
+        Some((o.ts, !ok))
     }
     fn drain(&mut self) {
         let Some(m) = self.seq.and_then(|i| SEQS.get(i)) else { return };
